@@ -65,7 +65,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | LX | Linux ABI and agent kernel | `linux-abi` | 3 | 23 |
 | IT | Integration and benchmarks | all | 2–3 | 9 |
 
-The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49), which all feed M7. §3 has every dependency.
+The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49): FS40 and HV40 feed M1 and M2, and the rest feed M7. §3 has every dependency.
 
 ```mermaid
 flowchart LR
@@ -116,7 +116,7 @@ Proofs do not wait for M7. The two Verus model tasks, FS40 and HV40, are gates f
 | **M3: First agent boot** | `cvm-hv` boots Partition 0 and one agent on a plain VM, and the agent runs a binary from its encrypted SnapFS root, with its output on the host console. | IT02 | 19 |
 | **M4: Agent workloads** | 64 agents run together; networking and durability hold under injected faults; Python, Node.js, and build workloads run. | IT03, IT04, IT05, LX32 | 20 |
 | **M5: Checkpoint, restore, fork** | An agent is checkpointed, restored, resumed, and forked through the full publication protocol. | IT06, CK10, CK13, CK30 | 18 |
-| **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, and DEKs are released only against attestation. | IT07, IT08 | 8 |
+| **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, DEKs are released only against attestation, and no agent output reaches the host. | IT07, IT08 | 8 |
 | **M7: Verified and measured** | Every proof and model-checking task is complete, and the §7.2 workload matrix is measured on the 64-agent layout. | IT09 and every other task in band 40–49 | 19 |
 | **M8: Bare metal** | `cvm-hv` boots on bare metal with a static IOMMU. | HV26 | 2 |
 
@@ -162,7 +162,7 @@ flowchart TD
 | `WS03-ci-verus-kani` | Pinned Verus and Kani versions, a `verify` CI job, and one placeholder proof and one harness that pass. Documents the local commands. | WS01 | S | M0 | §4.3 |
 | `WS04-hv-abi-hypercalls` | † `hv-abi`: the eight `HvCall` numbers and their register convention, `MmuOp`, `MmuProgress`, `ProtFlags`, status codes, `PAGE_SIZE`, and `MMU_WORK_BUDGET`. Size and offset tests pin every `#[repr(C)]` layout. | WS01 | S | M0 | §3.2 |
 | `WS05-hv-abi-shared-pages` | † `hv-abi`: the 64-byte `VcpuSharedState`, the four event bits, the boot-info page (`ram_len`, segment bounds, IPv4 config, `ext_mtu`, `ext_mss`, `hold_reserve_blocks`, TSC scale, `init` command line), the `[STATIC_DMA_ARENA]` layout (rings, `MmuOp` staging array, snapshot control queue, console ring), and byte codecs for `SnapAck`, `SnapRelease`, and `SnapRevoke`. | WS04 | M | M0 | §3.1, §4.2, §5, §6.3 |
-| `WS06-hv-abi-p0-interface` | † `hv-abi` types for the Partition 0 privileged interface: attestation report request, event injection, bounce I/O submission, `SnapCommitAck` delivery, console output, and partition slot reset and reload. | WS04 | S | M0 | §3.2 |
+| `WS06-hv-abi-p0-interface` | † `hv-abi` types for the Partition 0 privileged interface: attestation report request, event injection, bounce I/O submission, `SnapCommitAck` delivery, partition slot reset and reload, and console output. The console output call exists only under the `test-console` build feature, which is off by default and which no confidential launch profile enables, because the host is untrusted (§8). | WS04 | S | M0 | §3.2, §8 |
 
 ### 3.2 FR: Guest frame
 
@@ -460,7 +460,7 @@ flowchart TD
 | `HV14-run-user-asid` | Copies and checks the register frame, enters the user ASID, and returns to the kernel ASID on an L2 `SYSCALL`, a `#PF`, or any unmasked event. | HV07, HV10, HV12 | M | M2 | §3.2, §3.3 |
 | `HV15-events-timer-halt` | Maps `VcpuSharedState`; `SetTimer` and `EV_TIMER`; `PollOrHalt` as `CLI`, check, `STI; HLT`; paravirtual clock parameters. | HV11 | M | M2 | §3.2, §5, §7.1 |
 | `HV16-dma-notify` | Sets the serving worker's pending bit, fences, reads that worker's `poll_active`, and sends an IPI only when it reads 0. | HV15 | S | M2 | §3.2, §7.1 |
-| `HV17-p0-interface-events` | The Partition 0 call gate with a caller check, event injection that interrupts an agent running user code, `SnapCommitAck` delivery, and console output to the serial port. A QEMU test injects an unmasked event into a running user ASID and checks that control returns to the kernel ASID with the event pending. | HV14, HV16, WS06 | M | M2 | §3.2 |
+| `HV17-p0-interface-events` | The Partition 0 call gate with a caller check, event injection that interrupts an agent running user code, `SnapCommitAck` delivery, and, only under `test-console`, console output to the serial port. A QEMU test injects an unmasked event into a running user ASID and checks that control returns to the kernel ASID with the event pending. | HV14, HV16, WS06 | M | M2 | §3.2 |
 | `HV18-bounce-io` | † The `L0_SWIOTLB` arena, bounce I/O submission for Partition 0, and the upstream virtio transport. | HV17 | L | M3 | §3.2, §3.3 |
 | `HV19-partition-lifecycle` | † Scrub, reload, and restart of a static partition slot at Partition 0's request. | HV17 | M | M4 | §2.1, §5 |
 | `HV20-snp-boot-vc` | SEV-SNP: `PVALIDATE` at boot, the GHCB protocol, `#VC` on its IST stack, and the shared RMP attribute only on `L0_SWIOTLB`. Behind the default `tee` feature. | HV18 | L | M6 | §2.2, §3.3 |
@@ -544,7 +544,7 @@ flowchart TD
 | `IO12-l3-forwarder` | † Per-agent L3 forwarding, upstream neighbor resolution, and the egress filter. | IO11 | M | M4 | §5, §8 |
 | `IO13-gro-receive` | Coalesces in-order external TCP segments into super-segments for the guest. | IO11 | S | M4 | §7.1 |
 | `IO14-p0-net-tls` | Partition 0's own TCP/IP endpoint and `rustls` client, used for the object store, coordinator, and KMS. | IO11 | M | M5 | §7.3 |
-| `IO15-console-drain` | Drains each agent's console ring and forwards the bytes, tagged with the agent's ID, through the console output call. | IO02 | S | M3 | §5 |
+| `IO15-console-drain` | Drains each agent's console ring. Under `test-console` it forwards the bytes, tagged with the agent's ID, through the console output call; in every other build it discards them, so agent output never reaches the host. | IO02 | S | M3 | §5, §8 |
 | `IO40-kani-fuzz-parsers` | Kani harnesses for ring and GSO parsing; fuzzing of `hdr_len`, `gso_size`, checksum offsets, and fragmented IPv4 against the validator. | IO10, WS03 | S | M7 | §4.3, §9 |
 | `IO41-model-check-sleep` | Model check of two workers with agents routed to each, plus the agent-side `used_event` mirror. No doorbell or completion may be lost. | IO03, VG02, WS03 | M | M7 | §7.1, §9 |
 | `IO42-verus-dfa-flush` | Verus: the dual-check zeroize-and-halt invariant and the flush group-commit state machine. | IO06, IO08, WS03 | M | M7 | §4.3 |
@@ -617,6 +617,7 @@ These tasks bind DEK release to the measured Partition 0 (§8.1). KM01 owns the 
 ```mermaid
 flowchart TD
     WS06(["WS06"]):::ext
+    IO07(["IO07"]):::ext
     IO14(["IO14"]):::ext
     KM01["KM01<br/>Boot identity, REPORT_DATA"]
     KM02["KM02<br/>Mock KMS"]
@@ -624,7 +625,7 @@ flowchart TD
     KM04["KM04<br/>KMS network transport"]
     WS06 --> KM01
     KM01 --> KM02
-    KM02 --> KM03
+    KM02 & IO07 --> KM03
     KM03 & IO14 --> KM04
     classDef ext stroke-dasharray: 4 3
 ```
@@ -633,7 +634,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `KM01-boot-identity-report-data` | The Partition 0 boot identity: one HPKE recipient key pair and one signing key pair, generated once at boot and exposed as handles. `REPORT_DATA` construction for the `"skyuos/p0-kms/v1"` and `"skyuos/p0-coord/v1"` tags, an evidence container, and a verifier for test evidence. | WS06 | S | M5 | §6.5, §8.1 |
 | `KM02-mock-kms` | A mock KMS that performs every check in §8.1 step 4, including nonce freshness, exporter binding, proof of possession, and the placement grant, and releases DEKs under HPKE. | KM01 | M | M5 | §8.1 |
-| `KM03-kms-client-dek-table` | The KMS session under the boot identity, and DEK unwrap into the tenant DEK table, on `aws-lc-rs`. Meets the three §8.1 acceptance criteria against the mock over an in-memory TLS session. | KM02 | M | M5 | §8.1 |
+| `KM03-kms-client-dek-table` | The KMS session under the boot identity, and DEK unwrap into the tenant DEK table, on `aws-lc-rs`. The table implements IO07's key-table trait, and a test checks that the volume codec encrypts under the released key. Meets the three §8.1 acceptance criteria against the mock over an in-memory TLS session. | KM02, IO07 | M | M5 | §7.1, §8.1 |
 | `KM04-kms-transport` | The KMS session over Partition 0's TLS endpoint, with the exporter value taken from the live session. | KM03, IO14 | S | M6 | §8.1 |
 
 ### 3.9 NET: Guest networking
@@ -664,7 +665,7 @@ flowchart TD
 
 ### 3.10 LX: Linux ABI and agent kernel
 
-The design budgets `linux-abi` at 8,000–10,000 lines. LX01–LX17 are built against the mock frame. LX18 links the real kernel with block storage and the console. LX15 and LX17 then add networking and checkpointing to that binary, and LX30–LX32 run real binaries after the first boot (IT02).
+The design budgets `linux-abi` at 8,000–10,000 lines. LX01–LX17 are built against the mock frame. LX18 links the real kernel with block storage and the console (LX19). LX15 and LX17 then add networking and checkpointing to that binary, and LX30–LX32 run real binaries after the first boot (IT02).
 
 ```mermaid
 flowchart TD
@@ -737,7 +738,7 @@ flowchart TD
 | `LX06-file-syscalls` | Mounts the SnapFS root. `openat`, `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `statx`, `getdents64`, `fsync`, and the directory syscalls over `FsOps`. | LX05, FS14 | L | M3 | §5 |
 | `LX07-file-mmap-fault-around` | `MAP_PRIVATE` file mappings from the block cache, with 16-page fault-around in one `MmuBatch`. | LX04, LX06 | M | M3 | §5, §7.1 |
 | `LX08-execve-elf` | Static and dynamic ELF loading, `auxv` and stack setup, and batched pre-population. | LX07 | M | M3 | §5, §7.1 |
-| `LX09-fork-exit-wait` | `clone3` for processes and threads, one batch per ASID on `fork`, `exit_group` tear-down in bounded calls, `wait4`, and at most 63 user ASIDs. | LX04, LX05 | L | M4 | §3.2, §5 |
+| `LX09-fork-exit-wait` | `clone3` for processes and threads, one batch per ASID on `fork`, multi-task `exit` and `exit_group` with tear-down in bounded calls, `wait4`, and at most 63 user ASIDs. | LX04, LX05 | L | M4 | §3.2, §5 |
 | `LX10-scheduler-timers` | Task run queue on one vCPU, `clock_gettime`, `nanosleep`, `EV_TIMER` preemption, and halt when idle. | LX01 | M | M3 | §4.2, §5 |
 | `LX11-signals` | `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, and `tgkill`. | LX09, LX10 | M | M4 | §5 |
 | `LX12-futex-rseq` | `futex`, `rseq`, `set_tid_address`, robust lists, and `arch_prctl`. | LX09, LX10 | M | M4 | §5 |
@@ -747,7 +748,7 @@ flowchart TD
 | `LX16-misc-syscalls` | `getrandom`, `uname`, identity and limit calls, `/dev/null`, `/dev/urandom`, and the `/proc` entries that runtimes read. | LX06 | M | M4 | §5 |
 | `LX17-checkpoint-doorbell` | Routes `EV_SNAP_DOORBELL` to the SnapFS checkpoint step and `ack_snapshot_commit`, applies `SnapRelease`, and links this path into the agent kernel. | LX18, FS22 | S | M5 | §6.3 |
 | `LX18-agent-kernel` | The agent kernel ELF: `ostd-hv`, `virtio-guest` (block), `snapfs-core`, and `linux-abi` linked together, mounting the root volume and starting `init` from the boot-info command line. LX15 and LX17 add networking and checkpointing to this binary. | LX08, LX10, LX19, FR04, FR05, VG03 | M | M3 | §4, §5 |
-| `LX19-console-exit-status` | Standard streams backed by the console ring, and `init`'s exit status written there when it exits. | LX05 | S | M3 | §5 |
+| `LX19-console-exit-status` | Standard streams backed by the console ring. `exit` and `exit_group` for a single task, with `init`'s exit status published to the ring exactly once; LX09 adds multi-task tear-down and `wait4`. | LX05 | S | M3 | §5 |
 | `LX30-ltp-subset` | An LTP subset, selected and running in CI under QEMU. | IT02, LX11, LX13, LX16 | M | M4 | §9 |
 | `LX31-runtime-python-node` | Unmodified `glibc` and `musl` builds of Python and Node.js pass smoke suites that cover files, processes, threads, timers, and sockets. | LX30, LX12, LX15 | M | M4 | §5, §9 |
 | `LX32-runtime-builds` | `cargo build`, `gcc`, `pip install`, and `npm install` complete, fetching packages over the network. | LX31, IT04 | M | M4 | §9 |
@@ -799,8 +800,8 @@ flowchart TD
     IT02 & LX15 & NET02 & IO12 & IO13 --> IT04
     IT02 & FS19 --> IT05
     IT02 & HV19 & LX17 & CK11 --> IT06
-    IT02 & HV21 & HV24 & KM04 --> IT07
-    IT02 & HV23 & HV24 & KM04 --> IT08
+    IT04 & HV21 & HV24 & KM04 --> IT07
+    IT04 & HV23 & HV24 & KM04 --> IT08
     IT03 & IT05 & IT06 & IT07 & LX32 & IO08 & CK10 --> IT09
     classDef ext stroke-dasharray: 4 3
 ```
@@ -808,14 +809,14 @@ flowchart TD
 | Task | Scope and exit test | Depends on | Size | Milestone | Design |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `IT01-virtio-loopback` | Host test that joins the `virtio-guest` drivers to the Partition 0 block and net backends over one shared arena. | VG03, VG04, IO04, IO10 | M | M2 | §7.1 |
-| `IT02-first-boot` | On QEMU/KVM, `cvm-hv` boots Partition 0 and one agent, which runs a static binary from its SnapFS root; the binary's output and exit status appear on the host console. A fixture encrypts the FS28 image through the IO07 volume codec under a fixed test DEK and volume ID, and the agent mounts it through the normal read path. IT03, IT05, and IT06 reuse the fixture. | HV18, HV30, LX18, IO09, IO15, FS28 | M | M3 | §2.2 |
+| `IT02-first-boot` | On QEMU/KVM with `test-console`, `cvm-hv` boots Partition 0 and one agent, which runs a static binary from its SnapFS root. The binary prints a marker and exits with a known nonzero status, and both must appear on the host console. A fixture encrypts the FS28 image through the IO07 volume codec under a fixed test DEK and volume ID, and the agent mounts it through the normal read path. IT03, IT05, and IT06 reuse the fixture. | HV18, HV30, LX18, IO09, IO15, FS28 | M | M3 | §2.2 |
 | `IT03-multi-agent` | 64 agents on the §7.3 core and memory layout. Restarting one agent leaves the others running. | IT02, HV19 | M | M4 | §7.3 |
 | `IT04-network-e2e` | Identical TCP payloads arrive over a 1,500-byte path with upstream TSO on and off. UDP and QUIC datagrams never exceed `ext_mtu`. | IT02, LX15, NET02, IO12, IO13 | M | M4 | §7.1, §9 |
 | `IT05-durability-e2e` | Injected upstream write and flush errors, and a crash between write and flush completion. Every `fsync` acknowledged through the intent log survives. | IT02, FS19 | M | M4 | §7.1, §9 |
 | `IT06-checkpoint-e2e` | Checkpoint, restore, resume with `AcquireWriter`, and `Fork` across two instances, against the mock store and coordinator. | IT02, HV19, LX17, CK11 | L | M5 | §6.5, §9 |
-| `IT07-snp-bringup` | Boot on SEV-SNP hardware, and attested DEK release over the network from a test KMS that verifies the hardware evidence. | IT02, HV21, HV24, KM04 | M | M6 | §2.2, §8.1 |
-| `IT08-tdx-bringup` | Boot on TDX hardware, and attested DEK release over the network from a test KMS that verifies the hardware evidence. | IT02, HV23, HV24, KM04 | M | M6 | §2.2, §8.1 |
-| `IT09-benchmarks` | The §7.2 workload matrix on the 64-agent layout, measured on a plain VM and on SEV-SNP, with the TSO and no-TSO paths reported separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion as three separate numbers. | IT03, IT05, IT06, IT07, LX32, IO08, CK10 | M | M7 | §7.2 |
+| `IT07-snp-bringup` | Boot on SEV-SNP hardware without `test-console`. A test KMS that verifies the hardware evidence releases a DEK over the network; the root volume mounts under that key, which differs from the IT02 fixture key, and stays unavailable when release is denied. The agent reports over the network, and its stdout marker must not appear on the host console. | IT04, HV21, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
+| `IT08-tdx-bringup` | Boot on TDX hardware without `test-console`. A test KMS that verifies the hardware evidence releases a DEK over the network; the root volume mounts under that key, which differs from the IT02 fixture key, and stays unavailable when release is denied. The agent reports over the network, and its stdout marker must not appear on the host console. | IT04, HV23, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
+| `IT09-benchmarks` | The §7.2 workload matrix on the 64-agent layout, measured on a plain VM and on SEV-SNP, with the TSO and no-TSO paths reported separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion as three separate numbers. The pin number is labeled as a mock-coordinator measurement, not a replicated Raft commit. | IT03, IT05, IT06, IT07, LX32, IO08, CK10 | M | M7 | §7.2 |
 
 ## 4. Points the design leaves open
 
@@ -830,7 +831,7 @@ Planning the work showed places where the design names a mechanism without speci
 | SnapFS on-disk formats | Only `BlkPtr` has a byte layout (§6.1). The uberblock, dnode, directory, `alloc_tree`, and deadlist need one too. | FS05, FS07, FS10, FS13, FS15 |
 | Per-agent volumes | The design treats each agent's disk as one logical volume (§6, §7.1) but does not say how volumes are placed on the upstream devices. | IO04 |
 | Guest addressing and egress | Every guest uses `10.0.2.2/30` (§5), and §8 names L3 egress filtering in Partition 0. Address translation and the filter policy are not specified. | IO12 |
-| Standard streams and agent control | The design has no console device and no channel for starting a workload in an agent or collecting its output. | WS05, WS06 |
+| Standard streams and agent control | The design has no console device and no channel for starting a workload in an agent or collecting its output. The plan adds a console ring and an `init` command line, and forwards console output to the host only in the plain-VM test configuration. | WS05, WS06 |
 | Partition 0's `unsafe` surface | §4.3 allows `unsafe` in `partition0-io` only for thin crypto FFI. Partition 0 also needs a call shim into `cvm-hv`, raw arena access, and `VAES` intrinsics. | IO01, IO08 |
 | Coordinator wire protocol | §6.5 defines the coordinator's operations and their semantics, but not a wire format. | CK13 |
 
