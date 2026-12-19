@@ -1,12 +1,12 @@
 # Technical Design Document: Full-Stack Verifiable Rust Micro-Hypervisor, MicroVM Kernel & SnapFS for Confidential Agent Workloads
 
-**Status:** Draft v4 (Full-Stack Co-Design + Cross-Layer Batching & Packing Model; revised after review of Draft v3) for External Review
+**Status:** Draft v5 (Full-Stack Co-Design + Cross-Layer Batching & Packing Model; revised after reviews of Drafts v3 and v4) for External Review
 
 **Date:** December 2026
 
 **Target Environment:** Co-Designed Separation Micro-Hypervisor (`cvm-hv`) & Paravirtualized Agent MicroVMs across Attested Confidential VMs (AMD SEV-SNP / Intel TDX), Regular Cloud VMs, and Bare-Metal Hosts
 
-**Verification Status:** No proofs have landed yet. Where §§2–4 and §8 say that `cvm-hv`, `ostd-hv`, or a safe-Rust crate *guarantees*, *confines*, or *isolates* something, the statement is a **verification target** scheduled in §9, not an established result. Appendix A lists the changes since Draft v3.
+**Verification Status:** No proofs have landed yet. Where §§2–4 and §8 say that `cvm-hv`, `ostd-hv`, or a safe-Rust crate *guarantees*, *confines*, or *isolates* something, the statement is a **verification target** scheduled in §9, not an established result. Appendix A lists the changes since Draft v3, and Appendix B the changes since Draft v4.
 
 ## 1. Executive Summary
 
@@ -113,7 +113,7 @@ General-purpose hypervisors (KVM + QEMU/Firecracker) exceed 100,000 LoC largely 
 | **MMIO & Instruction Decoding** | \~15,000+ LoC decoding variable-length x86 instructions on EPT/`#PF` traps to emulate `virtio-mmio` registers. | **0 LoC:** Guest invokes explicit `HvCall::DmaNotify(dev_queue_mask)` register hypercall. | Removes x86 instruction decoder and guest instruction-pointer page walks from proof scope. |
 | **Virtual MMU / Shadow Paging** | \~12,000+ LoC write-protecting guest PTE frames, trapping PTE writes, and maintaining reverse maps (`rmap`). | **\~650 LoC Direct & Batched PV-MMU:** Guest calls `MmuMap`, `MmuUnmap`, or `MmuBatch`. `cvm-hv` owns all `CR3` frames exclusively. | Reduces MMU safety to a bounds check (`gpa < part.ram_len`) over a bounded loop ($\le 64$ leaf-PTE updates per call, §3.2) plus tree invariants. |
 | **vCPU Boot & CPU Modes** | 16-bit Real Mode $\to$ 32-bit Protected Mode $\to$ 64-bit Long Mode, BIOS/ACPI, GDT/LDT/TSS emulation. | **\~250 LoC 64-Bit ELF Loader:** Copies validated 64-bit ELF segments into partition RAM and enters 64-bit `CPL3` directly. | Restricts architectural CPU specification to 64-bit Long Mode (`CPL3` guests, `CPL0` `cvm-hv`). |
-| **Interrupts & Timers** | Virtual Local APIC, IOAPIC, 8259 PIC, PIT/HPET, MSI-X tables, IRR/ISR priority matrices. | **\~200 LoC Shared Event Page:** One 64-byte `VcpuSharedState` struct per partition (`pending_events`, `evt_masked`, `poll_active`). | Guest masks events during syscalls via a 1-cycle memory write; Partition 0 elides IPIs when `poll_active == 1`. Masking defers guest event delivery only; the `cvm-hv` host quantum still preempts (§4.2). |
+| **Interrupts & Timers** | Virtual Local APIC, IOAPIC, 8259 PIC, PIT/HPET, MSI-X tables, IRR/ISR priority matrices. | **\~200 LoC Shared Event Page:** One 64-byte `VcpuSharedState` struct per vCPU (`pending_events`, `evt_masked`, `poll_active`): one per agent partition, and one per Partition 0 worker core. | Guest masks events during syscalls via a 1-cycle memory write; `cvm-hv` elides the doorbell IPI to a Partition 0 worker whose `poll_active == 1` (§7.1). Masking defers guest event delivery only; the `cvm-hv` host quantum still preempts (§4.2). |
 | **Host Physical Memory & SMP** | Dynamic `memslot` interval trees, cross-core page-table locks, TLB shootdown IPI storms. | **\~350 LoC Static HPA Slices & Share-Nothing Cores:** Partition $i$ owns `[base_hpa_i, base_hpa_i + len_i)` pinned to one physical core's scheduler pool. | `GPA -> HPA` is `base_hpa_i + gpa`; zero cross-core locks or IPI shootdown proofs inside `cvm-hv`. |
 
 ### 3.2 The 8-Hypercall Guest-to-Hypervisor ABI (With Batching)
@@ -123,7 +123,7 @@ All interactions between an agent partition's `ostd-hv` frame (`ASID 0`) and `cv
 ```rust
 /// Every guest-installable leaf is one 4 KiB page; one `MmuOp` touches exactly one page.
 pub const PAGE_SIZE: u64 = 4096;
-/// Maximum leaf-PTE updates `cvm-hv` performs in one `MmuUnmap` or `MmuBatch` call.
+/// Maximum work units `cvm-hv` performs in one `MmuUnmap` or `MmuBatch` call (see below).
 pub const MMU_WORK_BUDGET: u32 = 64;
 
 #[repr(C)]
@@ -132,40 +132,43 @@ pub struct MmuOp {
     pub vaddr: u64,  // 4 KiB-aligned, below 2^47 (never in the entry area, §3.3)
     pub gpa: u64,    // Target GPA for MAP/PROTECT; must be 0 for UNMAP
     pub flags: u32,  // MAP | UNMAP | PROTECT + ProtFlags (R/W/X)
-    pub asid: u16,
-    pub pad: u16,
+    pub pad: u32,    // must be 0; the target ASID is a MmuBatch argument, not per op
 }
 
 /// Returned by `MmuMap`, `MmuUnmap`, and `MmuBatch`.
 #[repr(C)]
 pub struct MmuProgress {
-    pub done: u32,   // MmuBatch: ops [0, done) applied; MmuUnmap: pages [0, done) unmapped
-    pub status: u32, // OK, or the error (EINVAL, ENOMEM) that stopped the call at `done`
+    pub done: u32,         // MmuBatch: ops [0, done) applied
+    pub status: u32,       // OK, or the error (EINVAL, ENOMEM) that stopped the call
+    pub resume_vaddr: u64, // MmuUnmap: first address not yet processed (== end when finished)
 }
 
 #[repr(u64)]
 pub enum HvCall {
-    /// Install or update a single 4 KiB leaf PTE in `asid` (0 = L2 Kernel, 1..K = L2 Processes).
+    /// Install or update a single 4 KiB leaf PTE in user `asid` (1..K = L2 Processes).
+    /// `asid = 0` is rejected with EINVAL: the kernel ASID is mapped statically at partition creation.
     /// Fails with ENOMEM when the agent's page-table quota (§7.3) is exhausted.
     MmuMap { asid: u16, vaddr: u64, gpa: u64, prot: ProtFlags },
 
-    /// Unmap at most `MMU_WORK_BUDGET` pages of `[vaddr, vaddr + len)` in `asid`, front to back.
-    /// The caller re-issues with `vaddr + done * PAGE_SIZE` until the range is covered.
+    /// Unmap `[vaddr, vaddr + len)` in user `asid` front to back, spending at most `MMU_WORK_BUDGET`
+    /// work units. The caller re-issues from `resume_vaddr` until it reaches `vaddr + len`.
     MmuUnmap { asid: u16, vaddr: u64, len: u64 },
 
-    /// Apply up to 64 queued one-page `MmuOp` entries from `[STATIC_DMA_ARENA]` offset `batch_dma_off`,
-    /// in order, in a single Ring-0 transition and single `INVPCID` flush (amortizes fork/exec/mmap storms).
-    /// Stops at the first invalid op.
-    MmuBatch { batch_dma_off: u32, count: u16 },
+    /// Apply up to 64 queued one-page `MmuOp` entries, all in user `asid`, from `[STATIC_DMA_ARENA]`
+    /// offset `batch_dma_off`, in order, in a single Ring-0 transition and a single `INVPCID` flush of
+    /// that ASID's PCID (amortizes fork/exec/mmap storms). Stops at the first invalid op.
+    MmuBatch { asid: u16, batch_dma_off: u32, count: u16 },
 
-    /// Switch hardware CR3 to L2 user `asid` and resume user execution from `regs_gpa`.
-    /// A later L2 SYSCALL, #PF, or guest timer event restores `asid = 0` (L2 Kernel entry);
+    /// Switch hardware CR3 to L2 user `asid` and resume user execution from the register frame at
+    /// `regs_gpa`. Returns to the kernel ASID immediately, without entering user mode, if any unmasked
+    /// `pending_events` bit is set. Afterwards, an L2 SYSCALL, #PF, or *any* guest event
+    /// (`EV_TIMER`, `EV_VIRTIO_*`, `EV_SNAP_DOORBELL`) restores `asid = 0` (L2 Kernel entry);
     /// host-quantum expiry instead suspends the partition with no guest-visible event (§4.2).
     RunUserAsid { asid: u16, regs_gpa: u64 },
 
     /// Bitmask doorbell notifying Partition 0 of queued descriptors across `virtio-blk` / `virtio-net`
     /// (invoked ONLY when `VIRTIO_RING_F_EVENT_IDX` indicates Partition 0 is sleeping).
-    /// Always sets Partition 0's pending bit; elides only the IPI (§7.1, pipeline 2).
+    /// Always sets the pending bit of the Partition 0 worker that serves this agent; elides only the IPI (§7.1, pipeline 2).
     DmaNotify { dev_queue_mask: u32 },
 
     /// Arm this partition's guest timer, delivered as `EV_TIMER` (nanoseconds monotonic).
@@ -182,7 +185,15 @@ pub enum HvCall {
 }
 ```
 
-**Per-call work bound and partial progress.** Each MMU hypercall performs at most `MMU_WORK_BUDGET` = 64 leaf-PTE updates. Each update may also allocate or free at most three intermediate tables, charged to the agent's page-table quota (§7.3). Each call ends with exactly one TLB invalidation. Worst-case Ring-0 time per call is therefore fixed, whatever byte length a guest requests. `MmuProgress` reports how far a call got. Ops or pages in `[0, done)` are fully applied, and their stale translations were invalidated (single-context `INVPCID` for the target PCID) before the hypercall returned. Nothing at or after `done` has changed. After a partial call, the caller resumes from `done`, so `munmap` and `exit_group` tear down large ranges as a sequence of bounded calls.
+**Per-call work bound and partial progress.** Each MMU hypercall spends at most `MMU_WORK_BUDGET` = 64 work units. One unit is one leaf-PTE slot examined (whether it was present or already empty), or one absent upper-level entry skipped as a whole. A sparse `MmuUnmap` range therefore costs time in proportion to what it examines, not to its byte length. Each unit may also allocate or free at most three intermediate tables, charged to the agent's page-table quota (§7.3). Each call ends with exactly one TLB invalidation. Every op in a call targets the single ASID named in the call, so one single-context `INVPCID` for that ASID's PCID covers everything the call changed. A `fork` that write-protects the parent and maps the child therefore issues one batch per ASID. Worst-case Ring-0 time per call is fixed, whatever range a guest requests.
+
+`MmuProgress` reports how far a call got. For `MmuBatch`, ops in `[0, done)` are fully applied; for `MmuUnmap`, everything below `resume_vaddr` is unmapped. Their stale translations were invalidated before the hypercall returned, and nothing beyond that point has changed. After a partial call, the caller resumes from `done` or `resume_vaddr`, so `munmap` and `exit_group` tear down large ranges as a sequence of bounded calls.
+
+**Kernel ASID.** `asid = 0` is mapped once, at partition creation, with the 2 MiB leaves described in §7.3. No hypercall can modify it, and `MmuMap`, `MmuUnmap`, `MmuBatch`, and `RunUserAsid` reject `asid = 0` with `EINVAL`. The MMU walker therefore only ever meets 4 KiB leaves in the tables it changes, and it never has to split a large page.
+
+**No double fetches.** Partition 0 maps every agent's `[STATIC_DMA_ARENA]` read-write and runs concurrently on other cores, so arena contents can change while `cvm-hv` reads them. `cvm-hv` copies the whole `MmuOp[count]` array into a per-core Ring-0 buffer before validating any op, and it validates and applies only that copy. It does the same for the `RunUserAsid` register frame, which it also checks before returning to user mode (§3.3). Partition 0 follows the same copy-then-validate rule for every record it reads from an agent's arena, including `SnapAck` and `virtio` descriptors.
+
+**Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate, small privileged interface that `cvm-hv` accepts only when the caller is Partition 0. It covers three operations: requesting attestation reports (§8.1), injecting event bits into an agent's `VcpuSharedState`, and submitting `L0_SWIOTLB` bounce I/O. No agent can reach it.
 
 ### 3.3 Four Machine Invariants Targeted for Verification in `cvm-hv`
 
@@ -193,15 +204,22 @@ Because `cvm-hv` contains no dynamic general-purpose heap, filesystem, network s
 
 2. **Hardware Page-Table & Static IOMMU Confinement:**
    Each hardware `CR3` root belonging to Partition $k$ ($k \ge 1$) divides its virtual address space into two disjoint parts:
-   * **Guest-installable range** (the canonical lower half, below $2^{47}$): every valid leaf PTE resolves exclusively to a physical frame $p \in R_k$, enforces user privilege (`U/S = 1`), and never aliases `cvm-hv` text, stacks, page-table pool frames, the entry area, or `L0_SWIOTLB`. This covers leaves installed via `MmuMap` or `MmuBatch` and the static `asid = 0` mapping built at partition creation. `MmuBatch` reuses this confinement lemma by induction.
-   * **Supervisor entry area** (one fixed upper-half PML4 slot, `ENTRY_AREA_VA`): on x86-64, `SYSCALL` selects the `LSTAR` entry point, and interrupts and exceptions select IDT entries. Neither installs a different `CR3`, so the first Ring-0 instructions must be fetchable through the calling partition's own tables. Every partition root therefore shares one `cvm-hv`-owned, supervisor-only (`U/S = 0`) subtree in this slot. That subtree maps only the following:
+   * **Guest-installable range** (the canonical lower half, below $2^{47}$): every valid leaf PTE resolves exclusively to a physical frame $p \in R_k$, enforces user privilege (`U/S = 1`), and never aliases `cvm-hv` text, stacks, page-table pool frames, the entry area, or `L0_SWIOTLB`. This covers 4 KiB leaves installed via `MmuMap` or `MmuBatch` in user ASIDs, and the static 2 MiB `asid = 0` mapping built at partition creation, which no hypercall can change. `MmuBatch` reuses this confinement lemma by induction.
+   * **Supervisor entry area** (a fixed range `ENTRY_AREA_VA` in the top 2 GiB of the upper half): on x86-64, `SYSCALL` selects the `LSTAR` entry point, and interrupts and exceptions select IDT entries. Neither installs a different `CR3`, so the first Ring-0 instructions must be fetchable through the calling partition's own tables. Each physical core has its own `cvm-hv`-owned, supervisor-only (`U/S = 0`) entry-area subtree, and every root of a partition scheduled on core $c$ (each Partition 0 worker has its own roots) points this range at core $c$'s subtree. Partitions are statically pinned to cores (§3.1), so the mapping never changes. The subtree maps only the following:
      * the entry/exit trampoline (read-execute);
      * the GDT, IDT, and TSS (read-only);
-     * small per-core entry stacks (read-write, non-executable).
+     * the per-core trampoline metadata page (read-write, non-executable): `cvm-hv`'s private `CR3` value, a scratch slot for the interrupted `RSP`, and the top of `cvm-hv`'s private per-core stack;
+     * the per-core `SYSCALL` entry stack and one dedicated IST stack each for `#NMI`, `#DB`, `#DF`, `#MC`, and `#VC` (SEV-SNP) or `#VE` (TDX) (read-write, non-executable).
 
-     The trampoline switches to `cvm-hv`'s private `CR3` before it touches any other state, and reverses the sequence on return. It copies the hardware-pushed frame to `cvm-hv`'s private stack and clears the entry stack before switching partitions, so the entry area holds no long-lived secrets. No hypercall accepts a `vaddr` in this slot. Partitions can never write the slot's PML4 entry or anything in its subtree.
+     **No `SWAPGS`, so no polarity question.** Every per-core datum sits at a fixed virtual address in the core's own subtree, and the top 2 GiB placement lets the trampoline address it with sign-extended 32-bit absolute operands. The entry path therefore never reads or swaps `GSBASE`; guest `FSBASE`/`GSBASE` are saved and restored only on the partition-switch path, with `RDGSBASE`/`WRGSBASE`. `SYSCALL` entry stores the guest `RSP` in the scratch slot, loads the entry stack, and switches to the private `CR3`. `IA32_FMASK` clears `TF`, `IF`, `AC`, and `DF` on `SYSCALL`, so no single-step or interrupt can land in that window.
 
-   On bare metal, immutable boot-time IOMMU tables restrict PCIe DMA exclusively to `L0_SWIOTLB` / `Partition D`. Linux's [page-table isolation entry area](https://docs.kernel.org/6.12/arch/x86/pti.html) uses the same split. The Phase 2 proof covers entry and return through the trampoline from both the kernel ASID (`asid = 0`) and process ASIDs. It includes `SYSCALL`, page-fault, timer-interrupt, and `#VC`/`#VE` entry.
+     **IST stacks and nesting.** `#NMI`, `#DB`, `#DF`, `#MC`, and `#VC`/`#VE` always arrive on their own IST stacks. That includes arriving inside the `SYSCALL` window, and a CPL3 guest raising `#VC` directly (for example with `CPUID`) on the partition's own `CR3`. Each handler copies its hardware frame to `cvm-hv`'s private stack before doing anything that could raise another exception. Before that copy, the `#NMI`, `#MC`, and `#DF` handlers execute nothing that can raise `#VC` or `#VE`: no `CPUID`, no intercepted MSR access, no MMIO. A nested `#VC` therefore cannot overwrite a live IST frame, and an `IRETQ` from a nested handler cannot unmask NMIs early.
+
+     **Safe return.** Before `SYSRET`, `cvm-hv` checks that the return `RIP` is canonical and below $2^{47}$, and that `RFLAGS` has `IF = 1`, `TF = RF = NT = AC = 0`, and `IOPL = 0`. This avoids Intel's Ring-0 `#GP` on a non-canonical `RCX` after the guest `RSP` is live. A register frame that fails these checks is rejected: `RunUserAsid` returns `EINVAL`, and the return to the guest kernel's fixed entry point always passes. Resuming a context that a host-quantum interrupt saved uses `IRETQ` from `cvm-hv`'s own stack instead, because hardware-pushed frames are canonical by construction.
+
+     The trampoline switches to `cvm-hv`'s private `CR3` before it touches any other state, and reverses the sequence on return. It clears the entry and IST stacks before switching partitions, so the entry area holds no long-lived secrets. No hypercall accepts a `vaddr` in this range. Partitions can never write its PML4 entry or anything in its subtree.
+
+   On bare metal, immutable boot-time IOMMU tables restrict PCIe DMA exclusively to `L0_SWIOTLB` / `Partition D`. Linux's [page-table isolation entry area](https://docs.kernel.org/6.12/arch/x86/pti.html) uses the same split. The Phase 2 proof covers the whole `ENTRY_AREA_VA` subtree, and entry and return through the trampoline from both the kernel ASID (`asid = 0`) and process ASIDs. It includes `SYSCALL`/`SYSRET`, page-fault, timer-interrupt, IST (`#NMI`, `#DB`, `#DF`, `#MC`), and `#VC`/`#VE` entry.
 
 3. **Register & SIMD Context Non-Interference:**
    Switching execution from Partition $i$ to Partition $j$ deterministically (whether at a hypercall, an exception, or host-quantum expiry, §4.2) saves and overwrites all general-purpose registers, `FSBASE`/`GSBASE`, and `XSAVE` FPU/AVX state from Partition $j$'s private descriptor before `SYSRET`/`IRETQ`.
@@ -276,12 +294,12 @@ pub trait VerifiedFrame {
 
 | Layer / Crate | `unsafe` Allowed? | Approx. Size | Primary Verification Properties | Tooling |
 | :--- | :--- | :--- | :--- | :--- |
-| **`cvm-hv` (Micro-Hypervisor)** | Yes (Ring 0 / `VMPL0`) | \~3.5k–5k LoC | Spatial HPA partition disjointness, `CR3` leaf PTE confinement in the guest-installable range (`U/S = 1` across `MmuMap` & `MmuBatch`), supervisor-only entry area and entry/return across all ASIDs, $\le 64$ leaf updates per MMU call, non-postponable host quantum, GPR/`XSAVE` scrub/restore, `L0_SWIOTLB`-only shared RMP bit. | Verus (page-table & partition ghost state) + Kani (`#VC`/GHCB & batch bounds) |
-| **`partition0-io` (Service)** | No (except thin crypto FFI) | \~9k–13k LoC | `virtio` backend ring & 64 KiB GSO bounds safety, batched DFA dual-execution (`Decrypt(Encrypt(P)) == P`) zeroize-and-halt invariant, guest `FLUSH` completed only after a covering upstream flush (§7.1), poll-to-sleep recheck (no lost doorbells), manifest-complete and epoch-fenced root pinning (§6.5). | Verus (DFA & batch flush state machine) + Kani (ring/GSO parsers) + `aws-lc-rs` |
+| **`cvm-hv` (Micro-Hypervisor)** | Yes (Ring 0 / `VMPL0`) | \~3.5k–5k LoC | Spatial HPA partition disjointness, `CR3` leaf PTE confinement in the guest-installable range (`U/S = 1` across `MmuMap` & `MmuBatch`), supervisor-only per-core entry area with IST entry and checked `SYSRET` return across all ASIDs, $\le 64$ work units per MMU call on one user ASID (kernel ASID immutable), copy-before-validate for arena inputs, non-postponable host quantum, GPR/`XSAVE` scrub/restore, `L0_SWIOTLB`-only shared RMP bit. | Verus (page-table & partition ghost state) + Kani (`#VC`/GHCB & batch bounds) |
+| **`partition0-io` (Service)** | No (except thin crypto FFI) | \~9k–13k LoC | `virtio` backend ring & 64 KiB GSO bounds safety, batched DFA dual-execution (`Decrypt(Encrypt(P)) == P`) zeroize-and-halt invariant, guest `FLUSH` completed only after a covering upstream flush (§7.1), per-worker poll-to-sleep recheck (no lost doorbells), `virtio_net_hdr` validation, per-tenant packfile keying, manifest-complete and epoch-fenced root pinning with key-authenticated callers (§6.5). | Verus (DFA & batch flush state machine) + Kani (ring/GSO parsers) + `aws-lc-rs` |
 | **`ostd-hv` (Guest Frame)** | Yes (`CPL3` `asid = 0`) | \~850 LoC | Disjointness of `TypedMem`, `DmaArena`, and `UserSpace` mappings; `MmuBatch` array bounds (`count <= 64`); bounds-checked user copies. | Verus + Kani |
 | **`virtio-guest`** | No | \~1.0k LoC | Fixed 256-slot descriptor index modular safety (`idx & 0xFF`), `EVENT_IDX` notification suppression soundness (no lost wakeups, including one descriptor published during the device's poll-to-sleep transition, §7.1), no double-free. | Kani (bounded model checking) + Verus (ring progress & free-list) |
-| **`snapfs-core`** | No | \~4.5k LoC | Crash atomicity across Uberblock commits & Intent Log group-commits (including log wrap, §6.4), no reuse of blocks reachable from the recovery root or a send hold (§6.2), Merkle `phys_blake3` integrity, Deadlist block conservation, logical equivalence of `recv(R, send(A, B))` and `B` for a verified ancestor `A` (§6.3). | Verus (tree-to-block refinement proof) + power-loss differential fuzzing |
-| **`net-core`** | No | \~2.0k LoC | Panic-free L3/L4 parsing up to 64 KiB virtual MTU, bounded socket buffer memory allocation, TCP state compliance. | Kani (packet parser harnesses) + property testing |
+| **`snapfs-core`** | No | \~4.5k LoC | Crash atomicity across Uberblock commits & Intent Log group-commits (including log wrap, §6.4), no reuse of blocks reachable from the recovery root or any send hold, via a single release path (§6.2), keyed intent-log records with no sequence gaps (§6.4), canonical tree height, Merkle `phys_blake3` integrity, Deadlist block conservation, logical equivalence of `recv(R, send(A, B))` and `B` for a verified ancestor `A` (§6.3). | Verus (tree-to-block refinement proof) + power-loss differential fuzzing |
+| **`net-core`** | No | \~2.0k LoC | Panic-free L3/L4 parsing of up to 64 KiB TCP super-frames with untrusted `virtio_net_hdr` fields (`hdr_len`, `gso_size`, checksum offsets) validated (§7.1), bounded socket buffer memory allocation, TCP state compliance. | Kani (packet parser harnesses) + property testing |
 | **`linux-abi`** | No | \~8k–10k LoC | FD capability isolation, deadlock-free `epoll`/`futex` wait queues, ELF loader `MmuBatch` population bounds, POSIX `errno` conformance. | Verus (FD & task isolation) + Linux Test Project (LTP) subset |
 
 ## 5. Pure-Guest Simplifications & Pruned Linux ABI
@@ -291,7 +309,7 @@ pub trait VerifiedFrame {
 * **Pinned Virtio 1.2 Split-Ring Profile:** Hardcodes `QUEUE_SIZE = 256`, omitting legacy ring layouts, indirect descriptors, and trapped MMIO config probing. Every device negotiates exactly `VIRTIO_F_VERSION_1 | VIRTIO_RING_F_EVENT_IDX` plus the per-device bits below. A device that does not offer them fails initialization; there is no fallback.
   * `virtio-blk`: `VIRTIO_BLK_F_FLUSH`, in writeback mode (`VIRTIO_BLK_F_CONFIG_WCE` is not negotiated). A write completion means only that the data reached Partition 0's upstream device. It does not mean the data is stable. Stability requires a successful `VIRTIO_BLK_T_FLUSH` (§7.1, pipeline 4).
   * `virtio-net`: `VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_GUEST_TSO4`. Each 64 KiB super-frame carries a `virtio_net_hdr` with its segmentation size and checksum offsets (§7.1, pipeline 3).
-* **Point-to-Point 64 KiB Super-Frame L3 Networking:** Guest IPv4 addressing (`10.0.2.2/30`, gateway `10.0.2.1`, virtual MTU `65535`) and the external path MSS `ext_mss` come from the boot-info page. Operating at L3 omits ARP, Neighbor Discovery, DHCP, VLANs, multicast, raw sockets, and `iptables`/`nftables`.
+* **Point-to-Point 64 KiB Super-Frame L3 Networking:** Guest IPv4 addressing (`10.0.2.2/30`, gateway `10.0.2.1`), the interface MTU `ext_mtu` (the external path MTU, for example 1,500), and `ext_mss` (`ext_mtu` − 40) come from the boot-info page. Only TCP uses 64 KiB GSO/GRO super-frames on the ring (§7.1, pipeline 3). Operating at L3 omits ARP, Neighbor Discovery, DHCP, VLANs, multicast, raw sockets, and `iptables`/`nftables`.
 * **Single Direct Block Cache (No Swap or Double Caching):** Memory management omits swap and `kswapd`. `SnapFS` owns one fixed-size array-backed Clock block cache; `read`/`write` syscalls copy straight between user buffers and cached `SnapFS` blocks, while `MAP_PRIVATE` executable faults populate frames in batches (up to 16 read-ahead pages via `MmuBatch`).
 * **Pruned Syscall ABI (\~120–140 Syscalls):** Supports unmodified `glibc`/`musl` binaries for Python, Node.js, Go, Rust, and coreutils (`mmap`, `mprotect`, `munmap`, `brk`, `clone3`, `execve`, `wait4`, `futex`, `rseq`, `arch_prctl`, `openat`, `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `statx`, `getdents64`, `epoll_*`, `eventfd2`, `pipe2`, `socket`, `connect`, `bind`, `listen`, `accept4`, `sendto`, `recvfrom`, `clock_gettime`, `nanosleep`, `getrandom`), omitting `io_uring`, `bpf`, System V IPC, kernel modules, and nested `namespaces`/`cgroups`.
 
@@ -351,7 +369,8 @@ Decoders reject nonzero reserved bytes or undefined `flags` bits. Both the guest
 Each pointer carries two digests:
 
 * **Physical digest** (`phys_blake3`) covers the exact stored bytes, including child pointers' offsets and birth TXGs. Every read verifies it, so it authenticates placement as well as content.
-* **Logical digest** (`logical_blake3`) is the BLAKE3-128 of the block's *logical projection*, with domain separation between leaf blocks and pointer-bearing blocks. For a leaf data block, the projection is its uncompressed content. A block that embeds `BlkPtr`s (an indirect block, a dnode block, or the object-set root) is projected by replacing every embedded pointer with `(level, object type, logical_blake3)`, where a hole projects to zeros, and by dropping any physical space-accounting fields. Offsets, birth TXGs, physical lengths, compression choices, and physical digests therefore have no effect, and two trees with the same dataset content in different places have equal logical digests. All-zero leaves are always stored as holes, so sparse and explicit zeros cannot diverge. CoW commit computes both digests while it rewrites each parent; it never reads unchanged children to do so.
+* **Logical digest** (`logical_blake3`) is the BLAKE3-128 of the block's *logical projection*, with domain separation between leaf blocks and pointer-bearing blocks. For a leaf data block, the projection is its uncompressed content. A block that embeds `BlkPtr`s (an indirect block, a dnode block, or the object-set root) is projected by replacing every embedded pointer with `(level, object type, logical_blake3)`, where a hole projects to zeros, and by dropping any physical space-accounting fields and each dnode's object generation number. Offsets, birth TXGs, generations, physical lengths, compression choices, and physical digests therefore have no effect, and two trees with the same dataset content in different places have equal logical digests. All-zero leaves are always stored as holes, so sparse and explicit zeros cannot diverge.
+* **Canonical tree height.** Because the projection includes each pointer's `level`, the shape of every object's tree must be a function of its content. An object's height (`nlevels`) is always the minimum that addresses its highest non-hole block, or 1 for an empty object. When a write grows an object past its current height, the commit adds levels; when a truncation or hole punch lowers the highest non-hole block, the same commit collapses the tree to the new minimum. Sender and receiver therefore always agree on height for equal content. CoW commit computes both digests while it rewrites each parent; it never reads unchanged children to do so.
 
 ### 6.2 Birth-TXG & Deadlist Snapshot Lifetime Model
 
@@ -386,15 +405,19 @@ SnapFS must keep three kinds of root readable. Their lifetimes differ even when 
 
 1. **CoW Overwrite Rule in `curr_txg`:** When block `bp` is overwritten while $S_{\text{latest}}$ is the newest user snapshot:
    * If `bp.birth_txg <= latest_snap_txg`, append `bp` to `Deadlist[S_latest]`.
-   * Otherwise, the `alloc_tree` that `curr_txg` writes records `bp` as free. In memory, though, `bp` joins the allocatable pool only when nothing can still read it:
-     * If `bp` was born in `curr_txg` itself, it is **immediately allocatable**, because no durable root or hold can reference it.
-     * If an active send hold with `hold.txg >= bp.birth_txg` exists, `bp` goes to **`HeldForSend[newest such hold]`**.
-     * Otherwise, `bp` goes to **`DeferredFree[curr_txg]`**. It becomes allocatable only after the uberblock for `curr_txg` and its flush complete, because only then does the recovery root stop referencing it.
+   * Otherwise, the `alloc_tree` that `curr_txg` writes records `bp` as free, and `bp` takes the **release path** below.
 
-   When a hold is released, each of its blocks moves to the next older hold that still covers it. Failing that, it moves to `DeferredFree` for the TXG that freed it, or straight to the allocatable pool if that TXG is already durable.
+   **Release path.** Every block that leaves on-disk use goes through this one function, `release(bp, freeing_txg)`. That includes overwrites under Rule 1, blocks returned by snapshot deletion under Rule 2, and blocks whose hold is released or revoked. In memory, `bp` joins the allocatable pool only when nothing can still read it:
+   * If `bp` was born in `curr_txg` itself, it is **immediately allocatable**, because no durable root or hold can reference it.
+   * If any active send hold has `hold.txg >= bp.birth_txg`, `bp` goes to **`HeldForSend[newest such hold]`**. This test is deliberately conservative: it may retain a block that the hold's tree no longer references, but it never releases one the hold still needs.
+   * Otherwise, `bp` goes to **`DeferredFree[freeing_txg]`**. It becomes allocatable only after the uberblock for `freeing_txg` and its flush complete, because only then does the recovery root stop referencing it. If that TXG is already durable, `bp` is allocatable at once.
+
+   When a hold is released or revoked, each of its blocks re-enters `release` with that hold excluded, so it moves to the next older hold that still covers it or on toward `DeferredFree`.
 
    *Example:* The latest snapshot is at TXG 100, and the last durable root is at 101. A block born in 101 and overwritten in 102 is recorded as free by TXG 102 but sits in `DeferredFree[102]`. If power fails before uberblock 102 is durable, recovery opens root 101 and finds that block intact. Phase 1 crash tests include this sequence (§9).
-2. **$O(\vert\text{Deadlist}\vert)$ Snapshot Deletion Rule:** When deleting $S_k$ (with retained predecessor $S_{k-1}$): blocks in `Deadlist[S_k]` with `bp.birth_txg > S_{k-1}.txg` return to `alloc_tree` through `DeferredFree` of the deleting TXG; older blocks merge into `Deadlist[S_{k-1}]`. A deletion waits while any send hold newer than $S_k$ is active, so deadlist blocks never bypass a hold.
+2. **$O(\vert\text{Deadlist}\vert)$ Snapshot Deletion Rule:** When deleting $S_k$ (with retained predecessor $S_{k-1}$): blocks in `Deadlist[S_k]` with `bp.birth_txg > S_{k-1}.txg` (every block, if $S_k$ is the oldest snapshot) are recorded as free in `alloc_tree` and take the release path with `freeing_txg` set to the deleting TXG; older blocks merge into `Deadlist[S_{k-1}]`. Deletion never waits on holds, and a hold of any age still protects its blocks, because the release path checks every active hold.
+
+   *Counterexample that Draft v4 allowed:* `bp` is born at TXG 90, send hold $H_{95}$ pins $R_{95}$, and user snapshot $S_{100}$ is created. At TXG 105, `bp` is overwritten and appended to `Deadlist[S_100]`, since 90 ≤ 100. At TXG 106, $S_{100}$ is deleted. Draft v4 waited only for holds newer than $S_{100}$, so it returned `bp` to the allocatable pool once TXG 106 flushed, while $H_{95}$ still referenced it. Under the release path, `bp` goes to `HeldForSend[H_95]`, because 95 ≥ 90. Phase 1 includes this sequence (§9).
 3. **Verus Set-Partition Invariant:** At every committed TXG boundary, every physical block $b \in [2080, N - 32)$ belongs to **exactly one** disjoint on-disk set: `LiveReachable`, `Deadlist[S_k]`, or `FreeAllocTree`. In memory, `FreeAllocTree` = `Allocatable` ⊎ `DeferredFree` ⊎ `HeldForSend`, and no block reachable from the recovery root or from a send-hold root is in `Allocatable`.
 
 ### 6.3 Partition-0 Cooperative Incremental `send` / `recv` to Object Stores
@@ -411,14 +434,22 @@ $$
 
 **Ancestry precondition for the birth-TXG fast path.** Subtrees with `bp.birth_txg <= base_txg` are pruned in $O(1)$. The pruning is sound only when the base is an ancestor of the target *in the sending pool's own history*. The pool's live dataset must have passed through the base tree at local TXG `base_txg` and then reached the target by CoW alone, with no restore, `recv`, rollback, or branch switch in between. Only then was every block born at or before `base_txg` already present in the base. Counterexample: two branches fork at TXG 100, and branch B rewrites a leaf at 105 and keeps it through 120. `send(A@110 → B@120)` would skip that leaf because 105 ≤ 110, even though A never had it. Partition 0 therefore records, per agent, the one base the fast path may use: the agent's last pinned manifest and the local TXG at which the pool's tree matched it. Partition 0 sets this record when a checkpoint is pinned or a stream is received, and it clears the record when the pool is rolled back or switched to another branch. Siblings are sent from their common ancestor if the receiver holds it; otherwise they get a full send.
 
-**Stream header and receiver check.** Every stream begins with a header naming the target manifest's lineage, physical root, and logical digest. An incremental stream's header also names the exact base `ManifestId` and that base's logical digest. Before applying any record, `recv` checks two things: that Partition 0's record shows the receiving pool's live tree as the result of that base manifest, and that the pool's root `logical_blake3` equals the base's logical digest. If either check fails, it rejects the stream without modifying state. Holes in rewritten indirect blocks are sent as FREE records, so deletions replay. After applying the stream, `recv` commits locally and compares its new root's `logical_blake3` with the target's. On a mismatch, it discards the received TXG.
+**Stream header and receiver check.** Every stream begins with a header naming the target manifest's lineage, physical root, and logical digest. An incremental stream's header also names the exact base `ManifestId` and that base's logical digest. Before applying any record, `recv` checks two things: that Partition 0's record shows the receiving pool's live tree as the result of that base manifest, and that the pool's root `logical_blake3` equals the base's logical digest. If either check fails, it rejects the stream without modifying state.
+
+**Stream records.** Deletions and shrinking objects need explicit records, not only holes inside rewritten indirect blocks:
+
+* `OBJECT { id, type, size, nlevels, attrs }` describes every dnode whose block changed since the base. Each dnode carries a generation number (the local TXG that created the object). If an object's generation is newer than `base_txg`, the object was created, or its slot reused, after the base. In that case the sender marks the record *replace* and sends the whole object, and `recv` frees any existing object in that slot before creating the new one. Otherwise `recv` updates the object in place, and if `size` shrank it frees every block past the new end and collapses the tree to the canonical height (§6.1).
+* `FREEOBJECTS { first, count }` covers every empty dnode slot in a rewritten dnode block, so that unlinked objects and their subtrees are freed.
+* `WRITE { id, block, data }` and `FREE { id, first_block, count }` cover data blocks born after `base_txg` and holes in rewritten indirect blocks.
+
+**Commit and base bookkeeping.** `recv` applies a whole stream in one local TXG. It then compares its new root's `logical_blake3` with the target's, and on a mismatch it discards that TXG. On success, Partition 0 records the *receiving pool's* local commit TXG as that agent's fast-path base. A manifest's `sender_txg` is sender-local and informational only (§6.5). It is never used as `base_txg` by another pool: a pool restored at local TXG 1 from a manifest with `sender_txg = 500` would otherwise prune the next 499 local TXGs of writes.
 
 **Send holds.** Before acknowledging a checkpoint, the guest places a send hold on the committed root. The root and all of its descendants then stay readable while Partition 0 streams them, regardless of uberblock ring wrap or later overwrites (§6.2).
 
 1. On `EV_SNAP_DOORBELL`, the guest commits TXG $t$ in the order tree blocks, `FLUSH`, uberblock, `FLUSH`. Before running any further operation, it creates hold $H_t$ on root $R_t$ and writes `SnapAck { lineage_id, txg: t, root: BlkPtr, hold_id }` into the snapshot control queue in `[STATIC_DMA_ARENA]`. Only then does it call `HvCall::SnapCommitAck`. The streamer starts from `root.offset_blocks` and checks every block it reads against its parent's `phys_blake3`. It never re-reads the uberblock ring.
 2. Partition 0 releases the hold by posting `SnapRelease { hold_id, outcome }` and raising `EV_SNAP_DOORBELL`. It does so once it has read every block the stream needs (the stream is fully staged), or when it cancels the send. Release does not wait for the remote pin.
 3. Each agent has at most two active holds. A checkpoint tick that arrives while two are outstanding is acknowledged as `skipped` and folded into the next tick.
-4. Blocks retained only by holds are capped at `hold_reserve_blocks`, which the boot-info page sets (default: 10% of the data region). When a write would exceed that cap, or the allocator would otherwise run out of space, the guest **revokes** its oldest hold. It posts `SnapRevoke { hold_id }`, notifies Partition 0, and returns the hold's blocks through the normal deferred-free path. Guest writes continue. Revocation is safe even if Partition 0 does not cooperate: any reused block the streamer reads fails `phys_blake3` verification, the send aborts, and nothing is pinned. The next checkpoint is sent incrementally from the agent's last *pinned* manifest, which the guest does not need to keep locally.
+4. Blocks retained only by holds are capped at `hold_reserve_blocks`, which the boot-info page sets (default: 10% of the data region). When a write would exceed that cap, or the allocator would otherwise run out of space, the guest **revokes** holds from oldest to newest until the retained blocks fit under the cap and the allocation can proceed. Revoking only the oldest hold is not enough: blocks overwritten after a newer hold was created sit in that newer hold's set, so the oldest hold may free nothing. For each revoked hold, the guest posts `SnapRevoke { hold_id }`, notifies Partition 0, and returns the hold's blocks through the release path. Guest writes continue. Revocation is safe even if Partition 0 does not cooperate: any reused block the streamer reads fails `phys_blake3` verification, the send aborts, and nothing is pinned. The next checkpoint is sent incrementally from the agent's last *pinned* manifest, which the guest does not need to keep locally.
 5. Holds are volatile. A guest restart drops them all (their blocks are already free on disk), and Partition 0 cancels any in-flight send for that guest.
 
 ```mermaid
@@ -450,13 +481,15 @@ sequenceDiagram
 
 ### 6.4 Intent Log Ring, Replay Watermark & `fsync`
 
-The 8 MiB intent log (blocks 32..2079) is a ring of self-identifying records. Each record carries a monotonically increasing 64-bit sequence number, the TXG it belongs to, and a BLAKE3-128 checksum. Records hold their data inline. A write larger than half the ring goes through a TXG commit instead of the log.
+The 8 MiB intent log (blocks 32..2079) is a ring of self-identifying, variable-length records. Every record starts on a 4 KiB block boundary and carries a monotonically increasing 64-bit sequence number, the TXG it belongs to, its length in blocks, and a 128-bit MAC. Records hold their data inline, including untrusted user file data. A write larger than half the ring goes through a TXG commit instead of the log.
 
-* **Replay watermark.** The uberblock for TXG $t$ records `log_replay_from` $W_t$, the sequence number of the first record whose operation is *not* contained in tree $t$. Recovery opens the newest valid uberblock and replays records with contiguous sequence numbers starting at $W_t$. It stops at the first missing, stale, or corrupt record. Records below $W_t$ are never replayed, so each acknowledged operation is applied exactly once.
+* **Replay watermark and head.** The uberblock for TXG $t$ records three log fields: `log_replay_from` $W_t$, the sequence number of the first record whose operation is *not* contained in tree $t$; `log_head_block`, the ring block where record $W_t$ starts; and `log_key`, described next. Recovery opens the newest valid uberblock, starts at `log_head_block`, and replays records with contiguous sequence numbers starting at $W_t$, following each record's length to find the next. It stops at the first record that is missing, has an unexpected sequence number, or fails its MAC. Records below $W_t$ are never replayed, so each acknowledged operation is applied exactly once.
+* **Keyed records.** Each record's MAC is keyed BLAKE3-128 under `log_key` over `(seq, start_block, header, payload)`. An unkeyed checksum is not enough: stale inline user data left in the ring by an earlier wrap could contain a crafted header with `seq == W_t` and a matching checksum, which recovery would replay as a forged operation. `log_key` is a fresh 256-bit secret that the guest kernel generates each time it opens the pool. Before it writes the first log record of that session, the kernel commits a TXG whose uberblock carries the new key. No syscall exposes the key, and every record written in an earlier session, including any record recovery chose not to replay, fails the new key's MAC and can never be resurrected. A per-session key suffices, and avoids the problem a per-TXG key would create: records written while TXG $t+1$ is still committing would be keyed under a value that recovery from uberblock $t$ could not know.
 * **Tail advance.** A ring slot becomes reusable only when every record in it has a sequence number below $W_d$, where $d$ is the newest *durable* uberblock. Flushing the log itself never makes slots reusable.
 * **`fsync` with a full ring.** Sometimes the records an `fsync` needs do not fit in the reusable space. The `fsync` then forces a TXG commit (tree blocks, `FLUSH`, uberblock with the new watermark, `FLUSH`), which makes the pending operations durable in the tree itself, and returns once that commit completes. If the commit fails, `fsync` returns `EIO` and acknowledges nothing (§7.1, pipeline 4). No `fsync` ever overwrites a record at or above $W_d$.
+* **No sequence gaps.** An `fsync` that covers record $k$ is acknowledged only once every record at or below $k$ is durable, so acknowledged records always form a contiguous prefix. Any failed write to the intent log fails the volume, exactly as a failed `FLUSH` does (§7.1, pipeline 4). Otherwise a failed append at $k$, followed by an acknowledged $k + 1$, would leave a gap that stops recovery at $k$ and silently loses $k + 1$.
 
-Phase 1 exercises this with a tiny-ring fixture (for example, eight blocks) so that the log wraps within a few operations. With crashes injected at every write and flush boundary, every acknowledged operation must appear exactly once in the recovered state.
+Phase 1 exercises this with a tiny-ring fixture (for example, eight blocks) so that the log wraps within a few operations. With crashes injected at every write and flush boundary, every acknowledged operation must appear exactly once in the recovered state. The fixture also plants crafted record headers inside user file data, crashes before the record at `log_head_block` is rewritten, and injects a failed log write; none of these may replay a forged record or lose an acknowledged one.
 
 ### 6.5 Checkpoint Manifests, Remote Pins & Writer Epochs
 
@@ -467,9 +500,9 @@ A successful remote pin certifies two things: the checkpoint can be restored fro
 ```rust
 pub struct CheckpointManifest {
     pub lineage_id: [u8; 16],
-    pub seq: u64,                      // base.seq + 1; 0 for a lineage's first manifest
-    pub writer_epoch: u64,             // fencing epoch from AcquireWriter
-    pub sender_txg: u64,               // sender's local TXG (birth-TXG cutoff for its next send)
+    pub seq: u64,                      // base.seq + 1 whenever base is Some; 0 only when base is None
+    pub writer_epoch: u64,             // fencing epoch from AcquireWriter or Fork
+    pub sender_txg: u64,               // sender-local TXG; informational, never a base for another pool
     pub root_phys_blake3: [u8; 16],    // sender's physical root
     pub root_logical_blake3: [u8; 16], // placement-independent dataset digest (§6.3)
     pub base: Option<ManifestId>,      // None for a full send
@@ -484,7 +517,9 @@ pub struct CheckpointManifest {
 
 **Pin semantics.** `PinRoots` carries a batch of independent per-agent compare-and-set operations, each `(lineage_id, writer_epoch, expected_head, new_head)`. The coordinator advances a lineage's head only if the current head equals `expected_head` and `writer_epoch` equals the lineage's current epoch. One agent's failure does not affect the others in the batch. Retries are keyed by manifest identity: if the head already equals `new_head`, recorded with the same `expected_head` and epoch, the coordinator returns success without publishing anything new. A lost reply is therefore harmless.
 
-**Writer epochs.** Attestation proves that an instance runs approved code. It does not decide which of two correctly attested instances may continue a lineage, and both may read the same authentic checkpoint. To *resume* writing, an instance calls `AcquireWriter(lineage_id, expected_head, instance_key)`. The coordinator atomically checks that the head still equals `expected_head`, increments the lineage's writer epoch, and binds the new epoch to `instance_key`. Every later `PinRoots` entry carries that epoch, so the previous writer is fenced out. An instance that opens a checkpoint other than the current head either stays read-only or calls `Fork(parent_lineage, manifest)`, which starts a new lineage at epoch 1 whose first manifest names the forked one as its base.
+**Writer epochs.** Attestation proves that an instance runs approved code. It does not decide which of two correctly attested instances may continue a lineage, and both may read the same authentic checkpoint. To *resume* writing, an instance calls `AcquireWriter(lineage_id, expected_head, instance_key)`. The coordinator atomically checks that the head still equals `expected_head`, increments the lineage's writer epoch, and binds the new epoch to `instance_key`. Every later `PinRoots` entry carries that epoch, so the previous writer is fenced out. An instance that opens a checkpoint other than the current head either stays read-only or calls `Fork(parent_lineage, manifest, instance_key)`. `Fork` creates a new lineage whose head is initialized to the forked manifest, at epoch 1 bound to `instance_key`. The new lineage's first `PinRoots` therefore uses `expected_head` = the forked manifest, and its first manifest has `base` = the forked manifest and `seq` = forked `seq` + 1, so the rule that a pinned manifest's `base` is the current head needs no special case.
+
+**Caller authentication.** `instance_key` is the signing key Partition 0 generates at boot. The coordinator accepts `AcquireWriter`, `Fork`, and `PinRoots` only over a session in which Partition 0 has proven possession of that key, and it applies each `PinRoots` entry only if the session's key is the one bound to the lineage's current epoch, not merely if the request carries the right epoch number. Partition 0 attests the key to the coordinator the same way it attests to the KMS (§8.1), except that `REPORT_DATA` uses the separate domain tag `"skyuos/p0-coord/v1"`, so evidence produced for one protocol cannot be replayed into the other.
 
 **Coordinator rollback is out of scope.** The coordinator is a Raft group of attested replicas with independent storage. This design assumes an adversary cannot restore a majority of them to older state. A deployment that cannot accept that assumption must anchor writer epochs in an independent monotonic reference, such as a hardware monotonic counter or an append-only transparency log. Partition 0 must then refuse to pin after any coordinator recovery until the latest epoch has been re-established against that reference.
 
@@ -500,7 +535,7 @@ Phase 3 tests this protocol against a mock store and coordinator:
 | :--- | :--- | :--- |
 | **Locally durable** | `fsync` returns: the intent-log append (or a forced TXG commit) and a covering `FLUSH` have both completed successfully (§6.4, §7.1). | That any remote copy exists. |
 | **Remotely restorable** | `PinRoots` commits a manifest whose packfiles, index, and base were all published first (§6.5). | That any instance may write after restoring it. |
-| **Authorized to advance** | `AcquireWriter` returns a new writer epoch for this instance (§6.5). | That this instance's later writes are durable or pinned. |
+| **Authorized to advance** | `AcquireWriter` or `Fork` returns a new writer epoch bound to this instance's key (§6.5). | That this instance's later writes are durable or pinned. |
 
 ## 7. Runtime Performance Model, Cross-Layer Batching & Host Packing
 
@@ -513,7 +548,7 @@ flowchart LR
     subgraph L2Guest["Agent Partition k (CPL3 Guest)"]
         SysB["1. VM Batcher<br/>execve / fork / munmap<br/>(Up to 64 PTEs/call)"]
         BlkB["2. SnapFS TXG &<br/>Intent-Log Coalescer<br/>(64KiB–256KiB extents)"]
-        NetB["3. 64KiB Virtual MTU<br/>TCP Super-Frames<br/>(~45x fewer ring ops)"]
+        NetB["3. 64KiB TCP GSO<br/>Super-Frames<br/>(~45x fewer ring ops)"]
     end
 
     subgraph Ring0["cvm-hv (CPL0)"]
@@ -539,22 +574,33 @@ flowchart LR
 2. **Lockless `EVENT_IDX` Adaptive Ring Polling & Doorbell Elision:**
    * *Bottleneck:* Under sustained I/O load, `HvCall::DmaNotify` transitions and cross-core IPIs between agent cores and Partition 0 cores dominate per-IOPS overhead.
    * *Mechanism:* Partition 0 workers run an adaptive poll loop over active agents' `[STATIC_DMA_ARENA]` `virtio` rings (staying in hot polling mode for 50 µs after any descriptor activity before sleeping). While polling, Partition 0 advances Virtio's `avail_event` threshold—suppressing `HvCall::DmaNotify` inside `virtio-guest` completely so streaming block and network I/O crosses between agent and Partition 0 with **zero hypercalls and zero interrupts**.
+   * *Per-worker event state:* Partition 0 runs one worker per dedicated core (two in §7.3), and each worker has its own `VcpuSharedState`, with its own `pending_events` and `poll_active`. `cvm-hv` holds a static agent-to-worker routing table: each agent's queues are served by exactly one worker, and that agent's `DmaNotify` sets a bit in, and IPIs, only that worker. With a single shared `poll_active`, Core 1 could pass its recheck and halt while Core 0 set the flag for its own agents. A later `DmaNotify` for one of Core 1's agents would then see `poll_active == 1`, elide the IPI, and leave Core 1 asleep indefinitely.
    * *Poll-to-sleep transition (no lost doorbells):* A guest can publish its last descriptor just after the worker's final empty check, while a stale `avail_event` still suppresses the doorbell. If the worker then sleeps, no further traffic may ever wake it. Before sleeping, a worker therefore runs these steps:
-     1. For **every** queue it serves, it sets `avail_event` to the `avail.idx` it has consumed, arming a doorbell for the next descriptor. It also clears `poll_active`, so `cvm-hv` stops eliding IPIs.
-     2. It issues a full fence (`MFENCE`).
-     3. It re-reads every queue's `avail.idx`. If any queue advanced, it goes back to polling.
-     4. Otherwise, it calls `PollOrHalt`.
+     1. It takes (atomically swaps to zero) its own `pending_events`, and handles anything it found. It never clears `pending_events` after this step.
+     2. For **every** queue it serves, it sets `avail_event` to the `avail.idx` it has consumed, arming a doorbell for the next descriptor. It also clears its own `poll_active`, so `cvm-hv` stops eliding IPIs to it.
+     3. It issues a full fence (`MFENCE`).
+     4. It re-reads every queue's `avail.idx`. If any queue advanced, it sets `poll_active` again and goes back to polling.
+     5. Otherwise, it calls `PollOrHalt`.
 
-     The guest mirrors the order: it publishes `avail.idx`, issues a full fence, then reads `avail_event` to decide whether to notify. `DmaNotify` always sets Partition 0's `pending_events` bit, and `PollOrHalt` returns immediately if a bit is already set. A doorbell that arrives between step 3 and the halt therefore stays pending instead of being lost. Linux's [`vhost_enable_notify`](https://codebrowser.dev/linux/linux/drivers/vhost/vhost.c.html#3219) performs the same device-side recheck. The §4.3 progress check models the one-descriptor case: a single descriptor published concurrently with the sleep transition must be consumed with no further traffic.
+     The guest mirrors the order: it publishes `avail.idx`, issues a full fence, then reads `avail_event` to decide whether to notify. `DmaNotify` atomically sets the worker's `pending_events` bit, issues a full fence, then reads that worker's `poll_active`, and sends an IPI only if it reads 0. `PollOrHalt` in `cvm-hv` executes `CLI`, checks `pending_events`, and returns if any bit is set; otherwise it executes `STI; HLT`, whose one-instruction interrupt shadow guarantees that an IPI arriving after the check wakes the `HLT` instead of being taken before it. A doorbell that arrives between step 4 and the halt therefore stays pending instead of being lost.
+   * *Agent-side mirror:* Completions flow the other way through the same protocol. Before an agent calls `PollOrHalt`, it sets each queue's `used_event` to the `used.idx` it has consumed, issues a full fence, and re-reads `used.idx`, going back to work if any advanced. Partition 0 publishes `used.idx`, issues a full fence, reads `used_event`, and injects `EV_VIRTIO_BLK` or `EV_VIRTIO_NET` when the notification is due. Injection sets the agent's `pending_events` bit and, if the agent is running user code, interrupts it so that `RunUserAsid` returns to the kernel ASID (§3.2). Linux's [`vhost_enable_notify`](https://codebrowser.dev/linux/linux/drivers/vhost/vhost.c.html#3219) performs the same device-side recheck. The §4.3 progress check models the one-descriptor case: a single descriptor published concurrently with the sleep transition must be consumed with no further traffic.
 
-3. **64 KiB L3 Virtual Super-Frames (Two Hops; the Second Is Offload-Dependent):**
+3. **64 KiB L3 TCP GSO Super-Frames (Two Hops; the Second Is Offload-Dependent):**
    * *Bottleneck:* A 1-vCPU `smoltcp` stack processing 1,500-byte packets hits per-packet framing limits around 2–4 Gbps.
-   * *Hop 1 (guest ↔ Partition 0):* Because the guest-to-Partition-0 `virtio-net` link is an in-memory L3 pipe, its virtual MTU is fixed at **65,535 bytes**. `net-core` emits and consumes TCP super-segments of up to 64 KiB, cutting guest packet-processing iterations by \~45$\times$. Each transmitted super-segment carries a `virtio_net_hdr` with three things: `gso_type = VIRTIO_NET_HDR_GSO_TCPV4`; `gso_size` set to the connection's effective MSS; and `VIRTIO_NET_HDR_F_NEEDS_CSUM` with `csum_start`/`csum_offset` for the partial TCP checksum (the negotiated bits are in §5). The guest's effective MSS never exceeds `ext_mss` from the boot-info page (external path MTU − 40), and the guest advertises that value in its SYN. The 65,535-byte link MTU never sets the MSS. Partition 0 treats the header as untrusted. It drops super-segments whose `gso_size` exceeds `ext_mss` or whose checksum offsets fall outside the packet, and it clamps the MSS option in SYN and SYN-ACK segments in both directions. On receive, Partition 0 coalesces in-order external segments into super-segments (GRO) for the guest.
-   * *Hop 2 (Partition 0 ↔ external NIC):* A 64 KiB link MTU does not make the external NIC accept segmentation requests. If the upstream `virtio-net` device negotiated `VIRTIO_NET_F_HOST_TSO4` and `VIRTIO_NET_F_CSUM` ([Virtio 1.2 §5.1.6](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)), Partition 0 forwards each validated super-segment with a rewritten `virtio_net_hdr` and lets the device segment it. Otherwise, Partition 0 segments in software into `ext_mss`-sized segments and computes their checksums. The guest behaves identically either way; only Partition 0's CPU cost differs, and benchmarks report the two paths separately.
+   * *Interface MTU vs. ring frame size:* The guest's IP interface MTU is `ext_mtu`, the external path MTU from the boot-info page (for example 1,500), *not* 64 KiB. UDP, QUIC, and ICMP stacks size their datagrams from the interface MTU, so they never emit a packet that the external path cannot carry; UDP segmentation offload is not negotiated in this draft. Only TCP uses large frames: the `virtio-net` ring carries TCP GSO/GRO super-frames of up to 64 KiB, the same way Linux TSO works behind a 1,500-byte interface.
+   * *Hop 1 (guest ↔ Partition 0):* The guest-to-Partition-0 link is an in-memory L3 pipe: each frame is a `virtio_net_hdr` followed directly by the IPv4 header, with no Ethernet header. `net-core` emits and consumes TCP super-segments of up to 64 KiB, cutting guest packet-processing iterations by \~45$\times$. Each transmitted super-segment carries a `virtio_net_hdr` with `gso_type = VIRTIO_NET_HDR_GSO_TCPV4`; `hdr_len`, the length of the IPv4 and TCP headers, which [Virtio 1.2 §5.1.6.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) requires whenever `gso_type` is not `NONE`; `gso_size` set to the connection's effective MSS; and `VIRTIO_NET_HDR_F_NEEDS_CSUM` with `csum_start`/`csum_offset` for the partial TCP checksum (the negotiated bits are in §5). The guest's effective MSS never exceeds `ext_mss` (`ext_mtu` − 40), and the guest advertises that value in its SYN. Partition 0 treats the header as untrusted and drops any super-segment that fails these checks:
+     * `hdr_len` equals the parsed IPv4 `IHL` × 4 plus TCP data offset × 4;
+     * `0 < gso_size <= ext_mss`;
+     * the IPv4 header is unfragmented (`MF = 0`, fragment offset 0) and its total length matches the buffer;
+     * `csum_start` equals `IHL` × 4 and `csum_offset` is 16, the TCP checksum field.
+
+     Partition 0 also clamps the MSS option in SYN and SYN-ACK segments in both directions. On receive, it coalesces in-order external segments into super-segments (GRO) for the guest.
+   * *Hop 2 (Partition 0 ↔ external NIC):* A 64 KiB TCP super-frame does not make the external NIC accept segmentation requests. Partition 0 prepends a 14-byte Ethernet header for the upstream device, so it adds 14 to `csum_start` and `hdr_len` when it rewrites the `virtio_net_hdr`. If the upstream `virtio-net` device negotiated `VIRTIO_NET_F_HOST_TSO4` and `VIRTIO_NET_F_CSUM` ([Virtio 1.2 §5.1.6](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)), Partition 0 forwards each validated super-segment with a rewritten `virtio_net_hdr` and lets the device segment it. Otherwise, Partition 0 segments in software into `ext_mss`-sized segments and computes their checksums. The guest behaves identically either way; only Partition 0's CPU cost differs, and benchmarks report the two paths separately.
 
 4. **Multi-Agent Group-Commit & Vectorized VAES DFA Pipelining:**
    * *Bottleneck:* Independent 4 KiB `fsync` calls across 64 concurrent agents trigger serialized L0 storage flushes and scalar AES stalls.
    * *Mechanism:* Inside the guest, `SnapFS` merges adjacent dirty cache blocks into contiguous 64–256 KiB extents and coalesces concurrent thread `fsync`s into one Intent Log append. Across agents, Partition 0's harvester drains pending block writes from *all* active agent rings in one sweep, interleaves 8 blocks wide across AVX-512 `VAES` registers (`Encrypt` pass immediately followed by in-register `Decrypt` + `vpcmpeqq` DFA check before L1d cache eviction), and submits the writes as one coalesced `L0_SWIOTLB` scatter-gather batch to the L0 NVMe/EBS queue, followed by one flush per backing device as described next.
+   * *Disk cipher mode:* SnapFS rewrites the same LBAs in place: the uberblock ring (blocks 0..31 and the mirror), the intent-log ring (blocks 32..2079), and reused CoW blocks. The local cipher is therefore XTS-AES-256, keyed per agent volume from the tenant's DEK (HKDF with the volume ID), with the 4 KiB block's LBA as the tweak. XTS has no nonce to reuse on an overwrite; its known limit is that an observer can tell which 16-byte units of an LBA changed between writes, which this design accepts. Integrity comes from SnapFS itself, not the cipher: `phys_blake3` for tree blocks (§6.1), the keyed intent-log MAC (§6.4), and the uberblock checksum. No CTR or GCM mode keyed by LBA is used anywhere, because in-place overwrites would reuse its nonces. The DFA dual check decrypts each XTS output and compares it with the plaintext.
    * *Durability contract:* A guest `fsync` succeeds only after two things have completed successfully: its intent-log append (or forced TXG commit, §6.4), and a `VIRTIO_BLK_T_FLUSH` that covers it. Partition 0 completes a guest write once the encrypted write has completed on the upstream device. That completion does not imply stability ([Virtio 1.2 §5.2.6](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)). A guest `FLUSH` covers the writes the guest saw complete before it submitted the flush. Partition 0 group-commits flushes per backing device:
      1. It waits for every covered upstream write to complete.
      2. It issues one upstream flush (virtio-blk `FLUSH` or NVMe `Flush`) to each backing device those writes reached.
@@ -565,7 +611,8 @@ flowchart LR
 
 5. **Object-Store Packfile Bundling & Batched Control-Plane Fencing:**
    * *Bottleneck:* Uploading thousands of 4 KiB delta extents as individual S3 `PUT` requests and individual consensus transactions creates severe HTTP/TLS overhead and Raft amplification.
-   * *Mechanism:* Partition 0 bundles compressed `SnapFS::send` extents into **4–16 MiB content-indexed AEAD Packfiles** (cutting S3 request costs and TLS framing overhead by $>1000\times$) and aggregates per-agent `(lineage_id, writer_epoch, expected_head, new_head)` compare-and-set operations for all agents checkpointed during a 10–50 ms tick into a **single batched RPC** to the control-plane Raft leader (§6.5).
+   * *Mechanism:* Partition 0 bundles compressed `SnapFS::send` extents into **content-indexed AEAD Packfiles of up to 16 MiB** (cutting S3 request costs and TLS framing overhead by $>1000\times$) and aggregates per-agent `(lineage_id, writer_epoch, expected_head, new_head)` compare-and-set operations for all agents checkpointed during a 10–50 ms tick into a **single batched RPC** to the control-plane Raft leader (§6.5). Only the pin RPC is shared across tenants.
+   * *Per-tenant packfiles and keying:* Every packfile holds extents from exactly one tenant; no packfile ever mixes tenants. Partition 0 closes a tenant's packfile when it reaches 16 MiB or when the tick ends, whichever comes first. A low-rate tenant therefore uploads smaller objects rather than delaying its pin until a packfile fills, and 4–16 MiB is the size reached under load, not a floor. Each packfile is sealed with AES-256-GCM in 64 KiB chunks under a per-packfile key, HKDF(tenant DEK, `"skyuos/pack/v1"` ‖ pack ID). Because each key encrypts only one packfile, the chunk index can serve as the nonce without repeating. The associated data binds tenant, lineage, pack ID, and chunk index. Garbage collection works tenant by tenant without rewriting other tenants' data, and destroying a tenant's DEK crypto-shreds every packfile it ever wrote.
 
 ### 7.2 Estimated End-to-End Runtime Overhead Matrix
 
@@ -578,7 +625,7 @@ The estimates below model runtime overhead relative to native bare-metal Linux o
 | **Build & Package Storms** (`pip`/`npm install`, `cargo`/`gcc`, heavy `fork`/`exec`) | \~6%–14% | \~20%–38% | **\~9%–18%** | `HvCall::MmuBatch` + 16-page fault-around cuts PV-MMU transitions by \~5–10$\times$ |
 | **Cloud Networked Block I/O** (SQLite `fsync`, `git` on EBS `gp3` / GCP PD) | \~2%–6% | \~8%–18% | **\~3%–8%** | Multi-agent L0 flush group-commit + `EVENT_IDX` polling hides \~4 µs VAES+BLAKE3 cost |
 | **Local PCIe 4/5 NVMe Bulk Writes** (Multi-GB sequential streams at 4–6 GB/s) | \~6%–12% | \~35%–50% (1 P0 core) | **\~10%–18%** (2 P0 VAES workers) | Interleaved AVX-512 `VAES` dual-check reaches \~3–3.5 GB/s/core; scales across P0 cores |
-| **High-Rate Intra-VPC Networking** (10 Gbps TCP bulk transfer) | \~5%–12% | \~25%–40% | **\~8%–15%** | 64 KiB virtual L3 MTU removes the 1,500B guest framing bottleneck; assumes upstream TSO (Partition 0 software segmentation without it is reported separately) |
+| **High-Rate Intra-VPC Networking** (10 Gbps TCP bulk transfer) | \~5%–12% | \~25%–40% | **\~8%–15%** | 64 KiB TCP GSO super-frames remove the 1,500B guest framing bottleneck; assumes upstream TSO (Partition 0 software segmentation without it is reported separately) |
 | **Sub-Minute Agent Checkpoint** (`SnapFS` TXG commit + S3 packfile delta) | \~1–3 ms guest pause | \~2–5 ms guest pause | **\~1–3 ms guest pause** | Async Partition 0 `send` + packfile upload + batched Raft root pin runs off guest CPU |
 
 ### 7.3 Reference Host CPU & RAM Packing Budget (64-Agent CVM Node)
@@ -618,8 +665,8 @@ Because agent sandboxes run 1-vCPU cooperative partitions without duplicated gue
 Hardware attestation identifies the outer CVM's launch image. An acceptable launch digest and SMT policy alone do not show that the peer on a KMS connection is *this boot's* Partition 0. That binding is part of this design, not something the firmware supplies; on SEV-SNP, for example, [`REPORT_DATA` is guest-supplied](https://www.amd.com/content/dam/amd/en/documents/developer/56860.pdf#page=58).
 
 1. **Measured Partition 0 image.** The Partition 0 image is part of the initial image that the hardware measures at launch, together with `cvm-hv`. `cvm-hv` loads Partition 0 only from that measured region, so the launch digest identifies both.
-2. **Who can request evidence.** Only `cvm-hv` holds the attestation channel: the SEV-SNP VM platform communication keys (VMPCKs) in the secrets page, or the TDX `TDG.MR.REPORT` call path. Neither is mapped into any partition. `cvm-hv` accepts report requests from Partition 0 alone; no agent hypercall reaches this path.
-3. **Recipient binding.** At boot, Partition 0 generates an ephemeral HPKE recipient key pair and an ephemeral signing key pair, and neither private key ever leaves its memory. For each KMS session, the KMS sends a fresh nonce $N$ over server-authenticated TLS. Partition 0 asks `cvm-hv` for a report over both public keys, $N$, and the session's TLS exporter value. `cvm-hv` sets `REPORT_DATA` = SHA-512(`"skyuos/p0-kms/v1"` ‖ HPKE public key ‖ signing public key ‖ $N$ ‖ TLS exporter value). Only `cvm-hv` produces reports, and it uses this domain tag only for Partition 0 requests, so a report with this tag speaks for Partition 0.
+2. **Who can request evidence.** Only `cvm-hv` holds the attestation channel: the SEV-SNP VM platform communication keys (VMPCKs) in the secrets page, or the TDX `TDG.MR.REPORT` call path. Neither is mapped into any partition. `cvm-hv` accepts report requests only through the Partition 0 interface (§3.2); no agent hypercall reaches this path. On TDX, the resulting TDREPORT is then converted into a signed quote by the Quoting Enclave through `GetQuote`; the host relays that request but cannot forge the quote.
+3. **Recipient binding.** At boot, Partition 0 generates an ephemeral HPKE recipient key pair and an ephemeral signing key pair, and neither private key ever leaves its memory. For each KMS session, the KMS sends a fresh nonce $N$ over server-authenticated TLS. Partition 0 asks `cvm-hv` for a report over both public keys, $N$, and the session's TLS exporter value. `cvm-hv` sets `REPORT_DATA` = SHA-512(`"skyuos/p0-kms/v1"` ‖ HPKE public key ‖ signing public key ‖ $N$ ‖ TLS exporter value). Only `cvm-hv` produces reports, and it uses this domain tag only for Partition 0 requests, so a report with this tag speaks for Partition 0. Attestation to the coordinator (§6.5) uses the distinct tag `"skyuos/p0-coord/v1"`, so evidence produced for one protocol cannot be replayed into the other.
 4. **KMS checks.** The KMS verifies the report's signature chain and minimum TCB, the allowed launch digest, `POLICY[SMT] == 0`, and that debugging is disabled. It checks that $N$ is its own unexpired, unused nonce and that `REPORT_DATA` recomputes from the presented public keys and the current session's exporter value. It verifies possession by checking a signature from the reported signing key over the session transcript. It then authorizes the tenant: the coordinator must have issued a short-lived placement grant that assigns this tenant's agents to the Partition 0 identified by these keys.
 5. **Release.** The KMS returns each DEK encrypted to the HPKE recipient key, with the tenant and key identifiers as associated data.
 
@@ -638,6 +685,9 @@ Phase 3 acceptance criteria:
   * **Deferred reuse (§6.2):** latest snapshot at TXG 100, durable root at 101, a block born in 101 overwritten in 102, and a crash before uberblock 102 is durable. Root 101 must read back intact.
   * **Intent-log wrap (§6.4):** on a tiny-ring fixture, every acknowledged operation appears exactly once after recovery.
   * **Flush ordering:** a crash between write completions and `FLUSH` completion. Every operation whose `fsync` succeeded must be present.
+  * **Older hold vs. snapshot deletion (§6.2):** `bp` born at TXG 90, hold $H_{95}$, snapshot $S_{100}$, `bp` overwritten at 105, $S_{100}$ deleted at 106. `bp` must stay unallocatable until $H_{95}$ is released, and $H_{95}$'s stream must verify. A variant with two active holds checks that revocation proceeds oldest to newest until the reserve is met.
+  * **Forged and gapped log records (§6.4):** crafted record headers planted in user file data, a crash before the record at `log_head_block` is rewritten, and an injected log-write failure. No forged record may replay, and no acknowledged record may be lost.
+  * **Object lifecycle in `send`/`recv` (§6.3):** grow a file past a level boundary and truncate it back, unlink an object and reuse its dnode slot, and punch holes. The receiver's logical digest must match the sender's after each incremental, and a pool restored from a manifest with a large `sender_txg` must still send all of its own later writes.
 * **Checkpoint acceptance test:** pause `send` mid-stream, then drive the guest through a full 32-slot uberblock ring wrap with overwrites, and inject a crash at each write or flush boundary. Compare the state recovered after intent-log replay with the oracle's durable operations. Then restore each checkpoint published to a mock object store and compare its root `logical_blake3` with the pinned manifest's.
 * **`recv` placement independence:** receive onto deliberately different free-space layouts, then apply a second incremental and compare logical digests. `recv` must reject a stream whose base does not match the receiver, and sibling branches must fall back to a common-ancestor or full send (§6.3).
 * Complete Verus proofs for Deadlist block conservation (no leaks; no reuse of blocks reachable from the recovery root, a send hold, or a snapshot), atomic Uberblock ring recovery with exactly-once intent-log replay, and logical equivalence $L(\text{recv}(R, \text{send}(A, B))) = L(B)$ under the preconditions $L(R) = L(A)$ and $A \preceq B$ (§6.3).
@@ -645,15 +695,18 @@ Phase 3 acceptance criteria:
 ### Phase 2: `cvm-hv` Micro-Hypervisor (`MmuBatch`), `ostd-hv` Frame & `EVENT_IDX` `virtio-guest`
 * Implement `cvm-hv` (\~3,500–5,000 LoC) with per-core share-nothing static HPA pools, direct + batched PV-MMU (`MmuMap`/`MmuUnmap`/`MmuBatch`), `VcpuSharedState` event pages, and `L0_SWIOTLB` (plus static UEFI IOMMU setup for bare-metal targets).
 * Complete Verus proofs for the four `cvm-hv` separation invariants: spatial HPA disjointness; inductive `CR3` `U/S = 1` PTE confinement over `MmuBatch` in the guest-installable range; GPR/`XSAVE` context non-interference; and `L0_SWIOTLB` RMP isolation. The confinement proof covers the supervisor-only entry area and entry and return through it from both the kernel and process ASIDs, including `SYSCALL`, page-fault, timer-interrupt, and `#VC`/`#VE` entry (§3.3).
-* Prove the per-call MMU work bound and partial-progress contract (§3.2), and that the host quantum preempts every partition regardless of `evt_masked` or `SetTimer` (§4.2).
+* Prove the per-call MMU work bound (including holes and skipped upper-level entries), the partial-progress contract, one-ASID-per-call invalidation, immutability of the kernel ASID, and copy-before-validate for arena inputs (§3.2). Prove that the host quantum preempts every partition regardless of `evt_masked` or `SetTimer` (§4.2).
+* Prove that every IST and `SYSCALL` entry reaches `cvm-hv`'s private `CR3` without using `GSBASE` or raising a nested `#VC`/`#VE`, and that every `SYSRET` sees a canonical `RIP` and sanitized `RFLAGS` (§3.3).
 * Bring up `ostd-hv` (\~850 LoC) and verify `virtio-guest` 256-slot descriptor ring safety and `EVENT_IDX` wakeup soundness in Kani and Verus, including a single descriptor published during the device's poll-to-sleep transition (§7.1).
 
 ### Phase 3: Partition 0 Multi-Tenant Batcher & Guest `linux-abi` / 64 KiB `net-core`
 * Implement Partition 0 adaptive-polling `virtio` backends, 64 KiB GSO segmentation bridge, 8-block interleaved `VAES` DFA storage engine, S3 AEAD packfile bundler, and batched Raft control-plane root pinning.
 * Bring up the 1-vCPU run-to-completion `linux-abi` (\~130 syscalls with `MmuBatch` `execve`/fault-around integration) and 64 KiB L3 `net-core`, benchmarking unmodified Python, Node.js, and Rust build workloads against the Linux Test Project (LTP) conformance suite.
 * Test the guest `FLUSH` group-commit and failure propagation (§7.1, pipeline 4) with injected upstream write and flush errors, and with crashes between write and flush completion.
-* Check that identical TCP payloads arrive through a 1,500-byte external path with upstream TSO on and off; report throughput for each path separately (§7.1, pipeline 3).
-* Exercise manifest publication, pinning, and writer epochs against a mock object store and coordinator (§6.5), and meet the KMS recipient-binding acceptance criteria (§8.1).
+* Check that identical TCP payloads arrive through a 1,500-byte external path with upstream TSO on and off; report throughput for each path separately (§7.1, pipeline 3). Check that UDP and QUIC datagrams never exceed `ext_mtu`, and fuzz `virtio_net_hdr` fields (`hdr_len`, `gso_size`, checksum offsets, fragmented IPv4) against the Partition 0 validator.
+* Model-check the two-worker Partition 0 sleep protocol with agents routed to each worker, and the agent-side `used_event` mirror: no doorbell or completion may be lost (§7.1, pipeline 2).
+* Check per-tenant packfile isolation: no packfile carries two tenants' extents, and destroying one tenant's DEK leaves every other tenant's checkpoints restorable (§7.1, pipeline 5).
+* Exercise manifest publication, pinning, writer epochs, and `Fork` against a mock object store and coordinator (§6.5), including requests signed by a key other than the epoch's bound key and coordinator evidence replayed to the KMS. Meet the KMS recipient-binding acceptance criteria (§8.1).
 
 ## Appendix A: Changes Since Draft v3
 
@@ -671,3 +724,18 @@ Draft v4 answers the technical review of Draft v3. Each item names the section t
 * **Virtio profile and I/O contracts (§5, §7.1).** The profile pins `VIRTIO_BLK_F_FLUSH` and the `virtio-net` offload bits. The design now specifies the durability contract for `fsync`, the poll-to-sleep recheck, and both network hops, including the path without upstream TSO.
 * **Page-table budget (§7.3).** Page tables have an explicit per-agent quota, mapping limits, and a large-page policy. The packing numbers changed to match.
 * **DEK release (§8.1).** Tenant keys go only to a Partition 0 recipient key bound into fresh hardware evidence.
+
+## Appendix B: Changes Since Draft v4
+
+Draft v5 answers the second technical review, of Draft v4. Each item names the section that changed.
+
+* **MMU ABI (§3.2).** The target ASID is a per-call argument, so one single-context `INVPCID` covers every change. The immutable 2 MiB kernel ASID (`asid = 0`) is rejected by every MMU hypercall. Holes and skipped upper-level entries count against the 64-unit work budget, and `MmuUnmap` reports `resume_vaddr`. `cvm-hv` copies arena inputs before validating them.
+* **Partition 0 interface (§3.2, §8.1).** Partition 0 has a separate privileged interface for attestation, event injection, and bounce I/O. On TDX, quotes come from the Quoting Enclave via `GetQuote`.
+* **Entry area (§3.3).** Each core has its own entry-area subtree at a fixed address, so the entry path never uses `SWAPGS`. `#NMI`, `#DB`, `#DF`, `#MC`, and `#VC`/`#VE` run on dedicated IST stacks. `SYSRET` requires a canonical `RIP` and sanitized `RFLAGS`, and the trampoline metadata page is part of the mapped inventory.
+* **Event delivery (§3.2, §7.1).** `VcpuSharedState` is per vCPU, with one per Partition 0 worker and static agent-to-worker routing. The sleep protocol pins when `pending_events` is taken, and the `CLI`/`STI; HLT` halt sequence. The agent-side `used_event` mirror is specified, and `RunUserAsid` returns to the kernel on any pending event.
+* **Snapshot deletion and holds (§6.2).** Every freed block, including blocks released by snapshot deletion, goes through one release path that checks every active hold. Revocation proceeds from the oldest hold to the newest until the reserve is met.
+* **`send`/`recv` (§§6.1, 6.3).** Tree height is canonical, and object generations are excluded from the logical digest. Streams carry explicit `OBJECT`, `FREEOBJECTS`, and `FREE` records. `sender_txg` is informational only; the fast-path base is always the local pool's TXG.
+* **Intent log (§6.4).** The uberblock records `log_head_block` and a per-session secret `log_key`, and records are MAC'd under that key. Any intent-log write failure fails the volume, so acknowledged records form a contiguous prefix.
+* **Forks and coordinator authentication (§6.5).** `Fork` initializes the new lineage's head to the forked manifest, and `seq` is always `base.seq + 1`. Coordinator calls are authenticated by the bound `instance_key`, with a separate attestation domain tag.
+* **Networking (§5, §7.1).** The guest interface MTU is the external path MTU; only TCP uses 64 KiB GSO super-frames. Partition 0 validates `hdr_len` and the other untrusted header fields, and adjusts offsets when it adds the Ethernet header.
+* **Storage keying (§7.1).** Local disk encryption is XTS-AES-256 with an LBA tweak. Packfiles are per tenant and sealed under per-packfile keys derived from the tenant DEK.
