@@ -142,6 +142,31 @@ pub enum DeadlistError {
     EmptyIndirectBlock,
     /// Non-hole deadlist tree referenced a leaf block with `entry_count == 0`.
     EmptyLeafBlock,
+    /// Indirect block contained a non-hole child pointer after a sparse hole.
+    ChildAfterHole {
+        /// Child block offset appearing after a hole.
+        block: BlockId,
+        /// Indirect slot index containing the offending child.
+        slot: usize,
+    },
+    /// Non-final leaf or indirect node was not filled to capacity.
+    UnderfilledNonFinalNode {
+        /// Offending node block offset.
+        block: BlockId,
+        /// Tree level of the offending node (`0` = leaf).
+        level: u8,
+        /// Actual entry or child count.
+        count: usize,
+        /// Required full capacity (`63` for leaves, `64` for indirects).
+        expected: usize,
+    },
+    /// Root indirect block had only one child (non-minimal tree height).
+    NonMinimalTreeHeight {
+        /// Actual root level stored in `BlkPtr`.
+        root_level: u8,
+        /// Minimum required root level for this entry count.
+        min_level: u8,
+    },
     /// Two deadlist tree pointer slots referenced the same physical block offset.
     DuplicateTreeNode {
         /// Duplicated tree-node block offset.
@@ -281,6 +306,28 @@ impl fmt::Display for DeadlistError {
             Self::NonCanonicalHole => f.write_str("non-canonical hole BlkPtr in deadlist tree"),
             Self::EmptyIndirectBlock => f.write_str("deadlist indirect block contains only holes"),
             Self::EmptyLeafBlock => f.write_str("non-hole deadlist tree contains an empty leaf"),
+            Self::ChildAfterHole { block, slot } => write!(
+                f,
+                "deadlist indirect slot {slot} contains non-hole block {} after a hole",
+                block.get()
+            ),
+            Self::UnderfilledNonFinalNode {
+                block,
+                level,
+                count,
+                expected,
+            } => write!(
+                f,
+                "non-final deadlist node block {} (level {level}) has {count} entries/children (expected {expected})",
+                block.get()
+            ),
+            Self::NonMinimalTreeHeight {
+                root_level,
+                min_level,
+            } => write!(
+                f,
+                "deadlist root level {root_level} exceeds minimal required height {min_level}"
+            ),
             Self::DuplicateTreeNode { block } => {
                 write!(f, "duplicate deadlist tree node block {}", block.get())
             }
@@ -575,6 +622,8 @@ pub fn load_deadlist_with_nodes(
         layout,
         &root_bp,
         root_bp.level,
+        true,
+        true,
         snap_txg,
         max_txg,
         io,
@@ -583,6 +632,14 @@ pub fn load_deadlist_with_nodes(
         &mut visited_nodes,
         &mut node_bps,
     )?;
+
+    let min_level = minimal_deadlist_level(entries.len());
+    if root_bp.level != min_level {
+        return Err(DeadlistError::NonMinimalTreeHeight {
+            root_level: root_bp.level,
+            min_level,
+        });
+    }
 
     for bp in &entries {
         if visited_nodes.contains(&bp.offset_blocks) {
@@ -809,11 +866,25 @@ fn validate_deadlist_entries_sorted(
     Ok(())
 }
 
+/// Returns the minimal tree root level required to store `entry_count` deadlist
+/// entries under maximal left-to-right packing (`63` per leaf, `64` per indirect).
+fn minimal_deadlist_level(entry_count: usize) -> u8 {
+    let mut nodes = entry_count.div_ceil(MAX_DEADLIST_ENTRIES_PER_LEAF);
+    let mut level: u8 = 0;
+    while nodes > 1 {
+        nodes = nodes.div_ceil(BLKPTRS_PER_INDIRECT);
+        level = level.saturating_add(1);
+    }
+    level
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_deadlist_node(
     layout: &PoolLayout,
     bp: &BlkPtr,
     expected_level: u8,
+    is_root: bool,
+    is_trailing: bool,
     snap_txg: Txg,
     max_txg: Txg,
     io: &mut impl BlockIo,
@@ -870,6 +941,14 @@ fn load_deadlist_node(
         if leaf_entries.is_empty() {
             return Err(DeadlistError::EmptyLeafBlock);
         }
+        if !is_trailing && leaf_entries.len() < MAX_DEADLIST_ENTRIES_PER_LEAF {
+            return Err(DeadlistError::UnderfilledNonFinalNode {
+                block: bp.offset_blocks,
+                level: 0,
+                count: leaf_entries.len(),
+                expected: MAX_DEADLIST_ENTRIES_PER_LEAF,
+            });
+        }
         for entry in leaf_entries {
             if !layout.is_data_block(entry.offset_blocks) {
                 return Err(DeadlistError::EntryOutOfDataRegion {
@@ -897,15 +976,24 @@ fn load_deadlist_node(
         return Ok(());
     }
 
+    let mut children = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
     let mut non_hole_count = 0usize;
-    for slot in 0..BLKPTRS_PER_INDIRECT {
+    let mut saw_hole = false;
+    for (slot, child_out) in children.iter_mut().enumerate() {
         let start = slot * BLKPTR_LEN;
         let child = BlkPtr::decode_from_slice(&plain[start..start + BLKPTR_LEN])?;
         if child.is_hole() {
             if child != BlkPtr::hole() {
                 return Err(DeadlistError::NonCanonicalHole);
             }
+            saw_hole = true;
             continue;
+        }
+        if saw_hole {
+            return Err(DeadlistError::ChildAfterHole {
+                block: child.offset_blocks,
+                slot,
+            });
         }
         if child.birth_txg > bp.birth_txg {
             return Err(DeadlistError::ChildBirthAfterParent {
@@ -914,11 +1002,34 @@ fn load_deadlist_node(
                 parent_birth: bp.birth_txg,
             });
         }
+        *child_out = child;
         non_hole_count += 1;
+    }
+    if non_hole_count == 0 {
+        return Err(DeadlistError::EmptyIndirectBlock);
+    }
+    if is_root && non_hole_count == 1 {
+        return Err(DeadlistError::NonMinimalTreeHeight {
+            root_level: bp.level,
+            min_level: expected_level - 1,
+        });
+    }
+    if !is_trailing && non_hole_count < BLKPTRS_PER_INDIRECT {
+        return Err(DeadlistError::UnderfilledNonFinalNode {
+            block: bp.offset_blocks,
+            level: expected_level,
+            count: non_hole_count,
+            expected: BLKPTRS_PER_INDIRECT,
+        });
+    }
+    for (slot, child) in children.iter().enumerate().take(non_hole_count) {
+        let child_is_trailing = is_trailing && (slot + 1 == non_hole_count);
         load_deadlist_node(
             layout,
-            &child,
+            child,
             expected_level - 1,
+            false,
+            child_is_trailing,
             snap_txg,
             max_txg,
             io,
@@ -927,9 +1038,6 @@ fn load_deadlist_node(
             visited_nodes,
             node_bps,
         )?;
-    }
-    if non_hole_count == 0 {
-        return Err(DeadlistError::EmptyIndirectBlock);
     }
     Ok(())
 }
@@ -1584,8 +1692,12 @@ mod tests {
         );
 
         // Indirect node checks: child birth > parent birth, duplicate node, cross-leaf unsorted, empty indirect.
+        // Use full 63-entry leaves so duplicate/unsorted checks are not masked by UnderfilledNonFinalNode.
+        let c0_entries: Vec<BlkPtr> = (0..MAX_DEADLIST_ENTRIES_PER_LEAF)
+            .map(|i| sample_entry(b(60 + i as u64).get(), 2, i as u8))
+            .collect();
         let mut c0 = [0u8; BLOCK_SIZE];
-        encode_deadlist_leaf(&[sample_entry(b(40).get(), 2, 1)], &mut c0).unwrap();
+        encode_deadlist_leaf(&c0_entries, &mut c0).unwrap();
         let c0_bp = write_encoded_node(
             &mut io,
             b(4),
@@ -1594,8 +1706,11 @@ mod tests {
             0,
             ObjectType::Deadlist,
         );
+        let c1_entries: Vec<BlkPtr> = (0..MAX_DEADLIST_ENTRIES_PER_LEAF)
+            .map(|i| sample_entry(b(20 + i as u64).get(), 2, i as u8))
+            .collect();
         let mut c1 = [0u8; BLOCK_SIZE];
-        encode_deadlist_leaf(&[sample_entry(b(30).get(), 2, 2)], &mut c1).unwrap();
+        encode_deadlist_leaf(&c1_entries, &mut c1).unwrap();
         let c1_bp = write_encoded_node(
             &mut io,
             b(5),
@@ -1642,7 +1757,7 @@ mod tests {
             Err(DeadlistError::DuplicateTreeNode { block: b(5) })
         );
 
-        // Cross-leaf unsorted (40 then 30).
+        // Cross-leaf unsorted (c0 ends at b(122), c1 starts at b(20)).
         let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
         ptrs[0] = c0_bp;
         ptrs[1] = c1_bp;
@@ -1657,8 +1772,8 @@ mod tests {
         assert_eq!(
             load_deadlist(&layout, unsorted_parent, Txg::new(3), Txg::new(3), &mut io),
             Err(DeadlistError::EntriesNotStrictlySorted {
-                prev_offset: b(40),
-                next_offset: b(30)
+                prev_offset: b(122),
+                next_offset: b(20)
             })
         );
 
@@ -2345,6 +2460,189 @@ mod tests {
     }
 
     #[test]
+    fn canonical_tree_shape_rejections() {
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let d0 = layout.data_start();
+        let b = |off: u64| BlockId::new(d0.get() + off);
+
+        let full_entries: Vec<BlkPtr> = (0..MAX_DEADLIST_ENTRIES_PER_LEAF)
+            .map(|i| sample_entry(b(20 + i as u64).get(), 2, i as u8))
+            .collect();
+        let mut full_leaf = [0u8; BLOCK_SIZE];
+        encode_deadlist_leaf(&full_entries, &mut full_leaf).unwrap();
+        let full_bp = write_encoded_node(
+            &mut io,
+            b(0),
+            encode_data_block(&full_leaf, false),
+            Txg::new(2),
+            0,
+            ObjectType::Deadlist,
+        );
+
+        let mut short_leaf = [0u8; BLOCK_SIZE];
+        encode_deadlist_leaf(&[sample_entry(b(15).get(), 2, 0xAA)], &mut short_leaf).unwrap();
+        let short_bp = write_encoded_node(
+            &mut io,
+            b(1),
+            encode_data_block(&short_leaf, false),
+            Txg::new(2),
+            0,
+            ObjectType::Deadlist,
+        );
+
+        let mut tail_leaf = [0u8; BLOCK_SIZE];
+        encode_deadlist_leaf(&[sample_entry(b(90).get(), 2, 0xBB)], &mut tail_leaf).unwrap();
+        let tail_bp = write_encoded_node(
+            &mut io,
+            b(2),
+            encode_data_block(&tail_leaf, false),
+            Txg::new(2),
+            0,
+            ObjectType::Deadlist,
+        );
+
+        // (1) Non-hole child after a sparse hole at indirect level 1.
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[1] = full_bp;
+        let hole_first_bp = write_encoded_node(
+            &mut io,
+            b(3),
+            encode_indirect_block(&ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        assert_eq!(
+            load_deadlist(&layout, hole_first_bp, Txg::new(2), Txg::new(2), &mut io),
+            Err(DeadlistError::ChildAfterHole {
+                block: b(0),
+                slot: 1
+            })
+        );
+
+        // Also reject non-hole after hole following a valid leading child.
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[0] = full_bp;
+        ptrs[2] = tail_bp;
+        let gapped_bp = write_encoded_node(
+            &mut io,
+            b(4),
+            encode_indirect_block(&ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        assert_eq!(
+            load_deadlist(&layout, gapped_bp, Txg::new(2), Txg::new(2), &mut io),
+            Err(DeadlistError::ChildAfterHole {
+                block: b(2),
+                slot: 2
+            })
+        );
+
+        // (2) Underfilled non-final leaf (1 entry < 63, followed by trailing leaf).
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[0] = short_bp;
+        ptrs[1] = tail_bp;
+        let underfilled_parent = write_encoded_node(
+            &mut io,
+            b(5),
+            encode_indirect_block(&ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        assert_eq!(
+            load_deadlist(
+                &layout,
+                underfilled_parent,
+                Txg::new(2),
+                Txg::new(2),
+                &mut io
+            ),
+            Err(DeadlistError::UnderfilledNonFinalNode {
+                block: b(1),
+                level: 0,
+                count: 1,
+                expected: MAX_DEADLIST_ENTRIES_PER_LEAF
+            })
+        );
+
+        // (3) Over-tall root: single leaf wrapped in a level-1 indirect root.
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[0] = short_bp;
+        let overtall_bp = write_encoded_node(
+            &mut io,
+            b(6),
+            encode_indirect_block(&ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        assert_eq!(
+            load_deadlist(&layout, overtall_bp, Txg::new(2), Txg::new(2), &mut io),
+            Err(DeadlistError::NonMinimalTreeHeight {
+                root_level: 1,
+                min_level: 0
+            })
+        );
+
+        // (4) Underfilled non-final indirect block (level 1 with only 2 children under level-2 root).
+        let mut l1_a_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_a_ptrs[0] = full_bp;
+        l1_a_ptrs[1] = tail_bp;
+        let l1_a_bp = write_encoded_node(
+            &mut io,
+            b(7),
+            encode_indirect_block(&l1_a_ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        let mut extra_leaf = [0u8; BLOCK_SIZE];
+        encode_deadlist_leaf(&[sample_entry(b(100).get(), 2, 0xCC)], &mut extra_leaf).unwrap();
+        let extra_bp = write_encoded_node(
+            &mut io,
+            b(8),
+            encode_data_block(&extra_leaf, false),
+            Txg::new(2),
+            0,
+            ObjectType::Deadlist,
+        );
+        let mut l1_b_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_b_ptrs[0] = extra_bp;
+        let l1_b_bp = write_encoded_node(
+            &mut io,
+            b(9),
+            encode_indirect_block(&l1_b_ptrs, false).unwrap(),
+            Txg::new(2),
+            1,
+            ObjectType::Deadlist,
+        );
+        let mut l2_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l2_ptrs[0] = l1_a_bp;
+        l2_ptrs[1] = l1_b_bp;
+        let l2_bp = write_encoded_node(
+            &mut io,
+            b(10),
+            encode_indirect_block(&l2_ptrs, false).unwrap(),
+            Txg::new(2),
+            2,
+            ObjectType::Deadlist,
+        );
+        assert_eq!(
+            load_deadlist(&layout, l2_bp, Txg::new(2), Txg::new(2), &mut io),
+            Err(DeadlistError::UnderfilledNonFinalNode {
+                block: b(7),
+                level: 1,
+                count: 2,
+                expected: BLKPTRS_PER_INDIRECT
+            })
+        );
+    }
+
+    #[test]
     fn deadlist_error_display_and_error_trait() {
         let errs = [
             DeadlistError::BadMagic(*b"BADMAGIC"),
@@ -2384,6 +2682,20 @@ mod tests {
             DeadlistError::NonCanonicalHole,
             DeadlistError::EmptyIndirectBlock,
             DeadlistError::EmptyLeafBlock,
+            DeadlistError::ChildAfterHole {
+                block: BlockId::new(9),
+                slot: 1,
+            },
+            DeadlistError::UnderfilledNonFinalNode {
+                block: BlockId::new(9),
+                level: 0,
+                count: 1,
+                expected: 63,
+            },
+            DeadlistError::NonMinimalTreeHeight {
+                root_level: 1,
+                min_level: 0,
+            },
             DeadlistError::DuplicateTreeNode {
                 block: BlockId::new(9),
             },
