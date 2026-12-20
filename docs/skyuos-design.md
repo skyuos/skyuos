@@ -487,6 +487,29 @@ Each pointer carries two digests:
 
 **`ObjectType` tags** (stored in `BlkPtr::flags` bits 8–15 and dnode headers): `0 = None` (free/hole), `1 = MetaDnode`, `2 = FileData`, `3 = Directory`, `4 = Symlink`, `5 = AllocTree`, `6 = Deadlist`, `7 = ObjSetRoot`.
 
+**`Dnode` layout (256 bytes, little-endian).** A 4 KiB dnode block holds exactly `DNODES_PER_BLOCK = 16` dnodes with no block header. `MAX_NLEVELS = 5` (fan-out 64 gives span $64^{\text{nlevels}-1}$ blocks, covering up to 64 GiB per object). Free slots (`obj_type = None`) must be canonical all-zero (`nlevels = 0`, `root_bp = BlkPtr::hole()`, zero metadata and reserved bytes). Non-free dnodes require `1 <= nlevels <= 5` and, when `root_bp` is non-hole, `root_bp.level == nlevels - 1` and `root_bp.obj_type == obj_type`.
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 1 | `obj_type` | `u8` (`ObjectType`; `0 = None`/free) |
+| 1 | 1 | `nlevels` | `u8` (`0` iff free; `1..=5` otherwise) |
+| 2 | 2 | reserved0 | zero |
+| 4 | 4 | `mode` | `u32` LE |
+| 8 | 8 | `size` | `u64` LE |
+| 16 | 8 | `generation` | `u64` LE (excluded from `DOMAIN_DNODE_BLOCK` logical digest) |
+| 24 | 4 | `uid` | `u32` LE |
+| 28 | 4 | `gid` | `u32` LE |
+| 32 | 4 | `nlink` | `u32` LE |
+| 36 | 4 | `flags` | `u32` LE |
+| 40 | 8 | `atime_ns` | `u64` LE |
+| 48 | 8 | `mtime_ns` | `u64` LE |
+| 56 | 8 | `ctime_ns` | `u64` LE |
+| 64 | 64 | `root_bp` | encoded `BlkPtr` |
+| 128 | 8 | `used_blocks` | `u64` LE (excluded from `DOMAIN_DNODE_BLOCK` logical digest) |
+| 136 | 120 | reserved1 | zero |
+
+`DOMAIN_DNODE_BLOCK` hashes each dnode's 72-byte logical projection (`obj_type`, `nlevels`, `mode`, `size`, `uid`, `gid`, `nlink`, `flags`, `atime_ns`, `mtime_ns`, `ctime_ns`, and `(root_bp.level, root_bp.obj_type, root_bp.logical_blake3)` or 18 zero bytes if hole; free dnodes project to 72 zero bytes), explicitly omitting `generation`, `used_blocks`, and all physical `BlkPtr` fields (`offset_blocks`, `birth_txg`, `phys_len_sectors`, `compression`, `phys_blake3`).
+
 **`SnapshotSlot` layout (192 bytes, little-endian).** Inactive slots (`index >= snapshot_count`) MUST be all zeros.
 
 | Offset | Size | Field | Encoding |
