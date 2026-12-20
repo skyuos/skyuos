@@ -92,6 +92,13 @@ pub const DIRENT64_HEADER_LEN: usize = 19;
 /// Maximum per-iteration kernel scratch buffer size for file read/write loops (64 KiB).
 pub const MAX_IO_CHUNK: usize = PREEMPT_COPY_CHUNK;
 
+/// Maximum payload staged atomically for a single `O_APPEND` `write`/`writev` call (16 MiB).
+///
+/// Larger `O_APPEND` requests perform a short write of at most this many bytes so
+/// staging remains bounded while EOF selection and `FsOps::write` stay atomic
+/// across cooperative preemption points (design §4.2).
+pub const MAX_APPEND_STAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Number of entries fetched per `FsOps::readdir` pagination call.
 const READDIR_BATCH_SIZE: usize = 32;
 
@@ -1001,8 +1008,105 @@ pub fn sys_write_file<F: VerifiedFrame, S: FsOps>(
     sys_write_file_with_preempt(frame, task, fds, fs, fd, buf_va, len, |_, _| Ok(()))
 }
 
-/// Handles Linux `write(fd, buf_va, len)` for regular files, honoring `O_APPEND` and advancing
-/// the shared OFD offset.
+/// Copies up to `len` bytes from `[buf_va, buf_va + len)` into `staged` in [`MAX_IO_CHUNK`]
+/// slices, running `on_preempt_point` between consecutive chunks.
+///
+/// Returns `Ok(true)` if all `len` bytes were staged, `Ok(false)` if a preemption or user-copy
+/// error occurred after at least one byte was already staged (so callers can commit the partial
+/// prefix atomically), or `Err(err)` if an error occurred before any byte was staged.
+fn stage_from_user_into<F, P>(
+    frame: &mut F,
+    task: &Task,
+    buf_va: u64,
+    len: usize,
+    staged: &mut Vec<u8>,
+    on_preempt_point: &mut P,
+) -> Result<bool, Errno>
+where
+    F: VerifiedFrame,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+{
+    if let Err(err) = validate_user_range(buf_va, len) {
+        return if staged.is_empty() {
+            Err(err)
+        } else {
+            Ok(false)
+        };
+    }
+    let mut copied = 0usize;
+    while copied < len {
+        if !staged.is_empty() && drain_preempt_point(frame, on_preempt_point).is_err() {
+            return Ok(false);
+        }
+        let chunk = (len - copied).min(MAX_IO_CHUNK);
+        let src_va = match buf_va.checked_add(copied as u64) {
+            Some(va) => va,
+            None => {
+                return if staged.is_empty() {
+                    Err(Errno::EFAULT)
+                } else {
+                    Ok(false)
+                };
+            }
+        };
+        let base = staged.len();
+        if staged.try_reserve(chunk).is_err() {
+            return if staged.is_empty() {
+                Err(Errno::ENOMEM)
+            } else {
+                Ok(false)
+            };
+        }
+        staged.resize(base + chunk, 0);
+        if let Err(err) = copy_from_user_chunked(
+            frame,
+            task.asid(),
+            src_va,
+            &mut staged[base..base + chunk],
+            &mut *on_preempt_point,
+        ) {
+            staged.truncate(base);
+            return if staged.is_empty() {
+                Err(err)
+            } else {
+                Ok(false)
+            };
+        }
+        copied += chunk;
+    }
+    Ok(true)
+}
+
+/// Atomically samples EOF and appends `staged` in a single non-preemptible step.
+fn commit_atomic_append<S: FsOps>(
+    fs: &mut S,
+    fds: &mut FDTable,
+    fd: i32,
+    handle: ObjHandle,
+    staged: &[u8],
+    now_ns: u64,
+) -> Result<u64, Errno> {
+    if staged.is_empty() {
+        return Ok(0);
+    }
+    let start_off = fs.getattr(handle).map_err(Errno::from)?.size;
+    let written = fs
+        .write(handle, start_off, staged, now_ns)
+        .map_err(Errno::from)?;
+    if written > 0 {
+        if let Ok(ofd) = fds.get_mut(fd) {
+            ofd.offset = start_off.saturating_add(written as u64);
+        }
+    }
+    Ok(written as u64)
+}
+
+/// Handles Linux `write(fd, buf_va, len)` for regular files, honoring `O_APPEND` atomically and
+/// advancing the shared OFD offset.
+///
+/// For `O_APPEND` writes, up to [`MAX_APPEND_STAGE_BYTES`] bytes are staged across cooperative
+/// preemption points before EOF selection and `FsOps::write` execute together without yielding,
+/// preventing concurrent `O_APPEND` writers from overwriting each other's chunks.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_write_file_with_preempt<F, S, P>(
     frame: &mut F,
@@ -1024,11 +1128,20 @@ where
     if len == 0 {
         return Ok(0);
     }
-    let start_off = if is_append {
-        fs.getattr(handle).map_err(Errno::from)?.size
-    } else {
-        fds.get(fd)?.offset
-    };
+    if is_append {
+        let to_stage = len.min(MAX_APPEND_STAGE_BYTES);
+        let mut staged = Vec::new();
+        let _ = stage_from_user_into(
+            frame,
+            task,
+            buf_va,
+            to_stage,
+            &mut staged,
+            &mut on_preempt_point,
+        )?;
+        return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
+    }
+    let start_off = fds.get(fd)?.offset;
     let now_ns = frame.wall_clock_ns();
     let written = write_range_from_user(
         frame,
@@ -1305,8 +1418,12 @@ pub fn sys_writev_file<F: VerifiedFrame, S: FsOps>(
     sys_writev_file_with_preempt(frame, task, fds, fs, fd, iov_va, iovcnt, |_, _| Ok(()))
 }
 
-/// Handles Linux `writev(fd, iov_va, iovcnt)` for regular files, honoring `O_APPEND` and advancing
-/// the shared OFD offset.
+/// Handles Linux `writev(fd, iov_va, iovcnt)` for regular files, honoring `O_APPEND` atomically and
+/// advancing the shared OFD offset.
+///
+/// For `O_APPEND` writes, up to [`MAX_APPEND_STAGE_BYTES`] bytes across the vector entries are
+/// staged across cooperative preemption points before EOF selection and `FsOps::write` execute
+/// together without yielding.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_writev_file_with_preempt<F, S, P>(
     frame: &mut F,
@@ -1330,11 +1447,44 @@ where
         return Ok(0);
     }
 
-    let start_off = if is_append {
-        fs.getattr(handle).map_err(Errno::from)?.size
-    } else {
-        fds.get(fd)?.offset
-    };
+    if is_append {
+        let mut staged = Vec::new();
+        for iov in iovs {
+            if iov.iov_len == 0 {
+                continue;
+            }
+            let remaining = MAX_APPEND_STAGE_BYTES.saturating_sub(staged.len());
+            if remaining == 0 {
+                break;
+            }
+            let iov_len = usize::try_from(iov.iov_len).unwrap_or(usize::MAX);
+            let to_stage = iov_len.min(remaining);
+            match stage_from_user_into(
+                frame,
+                task,
+                iov.iov_base,
+                to_stage,
+                &mut staged,
+                &mut on_preempt_point,
+            ) {
+                Ok(true) => {
+                    if to_stage < iov_len {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(err) => {
+                    if !staged.is_empty() {
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
+    }
+
+    let start_off = fds.get(fd)?.offset;
     let now_ns = frame.wall_clock_ns();
     let mut total_written = 0u64;
     for iov in iovs {
@@ -3285,5 +3435,345 @@ mod tests {
         assert_eq!(buf[18], DT_REG);
         assert_eq!(&buf[19..24], b"abcde");
         assert!(buf[24..32].iter().all(|&b| b == 0));
+    }
+
+    struct SharedFs<S>(Rc<core::cell::RefCell<S>>);
+
+    impl<S: FsOps> FsOps for SharedFs<S> {
+        fn root(&self) -> ObjHandle {
+            self.0.borrow().root()
+        }
+
+        fn lookup_at(
+            &mut self,
+            parent: ObjHandle,
+            name: &[u8],
+        ) -> Result<snapfs_core::DirEntry, FsError> {
+            self.0.borrow_mut().lookup_at(parent, name)
+        }
+
+        fn getattr(&mut self, handle: ObjHandle) -> Result<FileAttr, FsError> {
+            self.0.borrow_mut().getattr(handle)
+        }
+
+        fn setattr(
+            &mut self,
+            handle: ObjHandle,
+            attr: snapfs_core::SetAttr,
+        ) -> Result<FileAttr, FsError> {
+            self.0.borrow_mut().setattr(handle, attr)
+        }
+
+        fn read(
+            &mut self,
+            handle: ObjHandle,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, FsError> {
+            self.0.borrow_mut().read(handle, offset, buf)
+        }
+
+        fn write(
+            &mut self,
+            handle: ObjHandle,
+            offset: u64,
+            data: &[u8],
+            now_ns: u64,
+        ) -> Result<usize, FsError> {
+            self.0.borrow_mut().write(handle, offset, data, now_ns)
+        }
+
+        fn truncate(
+            &mut self,
+            handle: ObjHandle,
+            new_size: u64,
+            now_ns: u64,
+        ) -> Result<(), FsError> {
+            self.0.borrow_mut().truncate(handle, new_size, now_ns)
+        }
+
+        fn create(
+            &mut self,
+            parent: ObjHandle,
+            name: &[u8],
+            meta: CreateAttrs,
+        ) -> Result<ObjHandle, FsError> {
+            self.0.borrow_mut().create(parent, name, meta)
+        }
+
+        fn mkdir(
+            &mut self,
+            parent: ObjHandle,
+            name: &[u8],
+            meta: CreateAttrs,
+        ) -> Result<ObjHandle, FsError> {
+            self.0.borrow_mut().mkdir(parent, name, meta)
+        }
+
+        fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+            self.0.borrow_mut().unlink(parent, name, now_ns)
+        }
+
+        fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+            self.0.borrow_mut().rmdir(parent, name, now_ns)
+        }
+
+        fn rename(
+            &mut self,
+            src_dir: ObjHandle,
+            src_name: &[u8],
+            dst_dir: ObjHandle,
+            dst_name: &[u8],
+            now_ns: u64,
+        ) -> Result<(), FsError> {
+            self.0
+                .borrow_mut()
+                .rename(src_dir, src_name, dst_dir, dst_name, now_ns)
+        }
+
+        fn readdir(
+            &mut self,
+            dir: ObjHandle,
+            cursor: Option<&[u8]>,
+            max_entries: usize,
+        ) -> Result<snapfs_core::ReaddirPage, FsError> {
+            self.0.borrow_mut().readdir(dir, cursor, max_entries)
+        }
+
+        fn fsync(
+            &mut self,
+            handle: ObjHandle,
+            now_ns: u64,
+        ) -> Result<snapfs_core::TxgCommitResult, FsError> {
+            self.0.borrow_mut().fsync(handle, now_ns)
+        }
+
+        fn sync(&mut self, now_ns: u64) -> Result<snapfs_core::TxgCommitResult, FsError> {
+            self.0.borrow_mut().sync(now_ns)
+        }
+    }
+
+    #[test]
+    fn o_append_write_and_writev_stay_atomic_across_preemption() {
+        let mut h = Harness::new();
+        let path_va = USER_BASE;
+        let w1_va = USER_BASE + 0x1000; // 18 pages = 72 KiB (> MAX_IO_CHUNK)
+        let w2_va = USER_BASE + 0x1000 + 20 * PAGE_SIZE;
+        let iov_va = USER_BASE + 0x1000 + 22 * PAGE_SIZE;
+        let unmapped = USER_BASE + USER_PAGES * PAGE_SIZE;
+
+        h.put_cstr(path_va, b"/append.log");
+        let fd1 = sys_openat(
+            &mut h.frame,
+            &h.task,
+            &mut h.fds,
+            &mut h.fs,
+            &mut h.ctx,
+            AT_FDCWD,
+            path_va,
+            O_RDWR | O_CREAT | O_APPEND,
+            0o644,
+        )
+        .unwrap() as i32;
+        let fd2 = sys_openat(
+            &mut h.frame,
+            &h.task,
+            &mut h.fds,
+            &mut h.fs,
+            &mut h.ctx,
+            AT_FDCWD,
+            path_va,
+            O_WRONLY | O_APPEND,
+            0,
+        )
+        .unwrap() as i32;
+        let OfdKind::File(handle) = h.fds.get(fd1).unwrap().kind else {
+            panic!("expected OfdKind::File");
+        };
+
+        let len1 = MAX_IO_CHUNK + 4096; // 68 KiB (forces preemption between chunk 1 and chunk 2)
+        let payload1 = vec![b'A'; len1];
+        let payload2 = b"INTERLEAVED!";
+        h.put_bytes(w1_va, &payload1);
+        h.put_bytes(w2_va, payload2);
+
+        let shared = Rc::new(core::cell::RefCell::new(h.fs));
+        let mut fs_main = SharedFs(Rc::clone(&shared));
+        let injected = Cell::new(false);
+        let mut fds2 = FDTable::default();
+        let fd2_alt = fds2
+            .alloc(
+                OpenFileDesc::new(OfdKind::File(handle), OpenFlags::WRONLY | OpenFlags::APPEND),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+
+        // 1. O_APPEND write: another O_APPEND writer runs at the 64 KiB preemption point.
+        assert_eq!(
+            sys_write_file_with_preempt(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut fs_main,
+                fd1,
+                w1_va,
+                len1,
+                |frame, _| {
+                    if !injected.replace(true) {
+                        let mut fs_inter = SharedFs(Rc::clone(&shared));
+                        sys_write_file(
+                            frame,
+                            &h.task,
+                            &mut fds2,
+                            &mut fs_inter,
+                            fd2_alt,
+                            w2_va,
+                            payload2.len(),
+                        )
+                        .unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            len1 as u64
+        );
+        assert!(injected.get());
+
+        // Both ranges must survive intact in valid serialization: [payload2][payload1].
+        let mut actual = vec![0u8; payload2.len() + len1];
+        assert_eq!(
+            shared.borrow_mut().read(handle, 0, &mut actual).unwrap(),
+            actual.len()
+        );
+        assert_eq!(&actual[..payload2.len()], payload2);
+        assert_eq!(&actual[payload2.len()..], &payload1[..]);
+        assert_eq!(h.fds.get(fd1).unwrap().offset, actual.len() as u64);
+
+        // 2. O_APPEND writev: another O_APPEND writer runs at the preemption point between iovecs.
+        let put = |frame: &mut MockFrame, va: u64, bytes: &[u8]| {
+            frame
+                .user_space_mut()
+                .copy_to_user(h.task.asid(), va, bytes)
+                .unwrap();
+        };
+        let put_iovs = |frame: &mut MockFrame, va: u64, iovs: &[IoVec]| {
+            let mut raw = Vec::with_capacity(iovs.len() * IOVEC_SIZE);
+            for iov in iovs {
+                raw.extend_from_slice(&iov.to_le_bytes());
+            }
+            frame
+                .user_space_mut()
+                .copy_to_user(h.task.asid(), va, &raw)
+                .unwrap();
+        };
+        let p_vec1 = vec![b'B'; MAX_IO_CHUNK];
+        let p_vec2 = vec![b'C'; 2048];
+        let p_inter = b"VEC_INTER!";
+        put(&mut h.frame, w1_va, &p_vec1);
+        put(&mut h.frame, w1_va + MAX_IO_CHUNK as u64, &p_vec2);
+        put(&mut h.frame, w2_va, p_inter);
+        put_iovs(
+            &mut h.frame,
+            iov_va,
+            &[
+                IoVec {
+                    iov_base: w1_va,
+                    iov_len: p_vec1.len() as u64,
+                },
+                IoVec {
+                    iov_base: w1_va + MAX_IO_CHUNK as u64,
+                    iov_len: p_vec2.len() as u64,
+                },
+            ],
+        );
+
+        let base_len = actual.len() as u64;
+        injected.set(false);
+        assert_eq!(
+            sys_writev_file_with_preempt(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut fs_main,
+                fd1,
+                iov_va,
+                2,
+                |frame, _| {
+                    if !injected.replace(true) {
+                        let mut fs_inter = SharedFs(Rc::clone(&shared));
+                        sys_write_file(
+                            frame,
+                            &h.task,
+                            &mut fds2,
+                            &mut fs_inter,
+                            fd2_alt,
+                            w2_va,
+                            p_inter.len(),
+                        )
+                        .unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            (p_vec1.len() + p_vec2.len()) as u64
+        );
+        assert!(injected.get());
+
+        let mut tail = vec![0u8; p_inter.len() + p_vec1.len() + p_vec2.len()];
+        assert_eq!(
+            shared
+                .borrow_mut()
+                .read(handle, base_len, &mut tail)
+                .unwrap(),
+            tail.len()
+        );
+        assert_eq!(&tail[..p_inter.len()], p_inter);
+        assert_eq!(
+            &tail[p_inter.len()..p_inter.len() + p_vec1.len()],
+            &p_vec1[..]
+        );
+        assert_eq!(&tail[p_inter.len() + p_vec1.len()..], &p_vec2[..]);
+
+        // 3. O_APPEND writev where second iovec faults still atomically appends first iovec.
+        let before_partial = base_len + tail.len() as u64;
+        put(&mut h.frame, w2_va, b"PART");
+        put_iovs(
+            &mut h.frame,
+            iov_va,
+            &[
+                IoVec {
+                    iov_base: w2_va,
+                    iov_len: 4,
+                },
+                IoVec {
+                    iov_base: unmapped,
+                    iov_len: 8,
+                },
+            ],
+        );
+        assert_eq!(
+            sys_writev_file(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut fs_main,
+                fd2,
+                iov_va,
+                2
+            )
+            .unwrap(),
+            4
+        );
+        let mut partial_check = [0u8; 4];
+        assert_eq!(
+            shared
+                .borrow_mut()
+                .read(handle, before_partial, &mut partial_check)
+                .unwrap(),
+            4
+        );
+        assert_eq!(&partial_check, b"PART");
     }
 }
