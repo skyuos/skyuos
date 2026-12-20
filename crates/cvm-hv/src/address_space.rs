@@ -1,9 +1,9 @@
-//! Per-partition kernel, Partition 0, and user-ASID address spaces
+//! Per-partition kernel, Partition 0 (per-worker), and user-ASID address spaces
 //! (`HV08-partition-address-spaces`, design §3.3 & §7.3).
 //!
 //! This module is pure, `#![no_std]`, zero-heap, and forbids `unsafe` code.
 //! It reuses `HV02` ([`crate::partition_map`]), `HV03` ([`crate::page_table`]),
-//! and `HV04` ([`crate::entry_area`]) verbatim:
+//! and `HV04` ([`crate::entry_area`]) directly:
 //!
 //! - Backing storage and frame allocation use [`PageTableMemory`] wrapped in
 //!   [`QuotaTrackedMem`] against each partition's [`PtQuota`]
@@ -11,22 +11,27 @@
 //! - **Agent kernel-ASID root (`asid = 0`, `pcid = 0`)**:
 //!   - Maps `[KERNEL_TYPED_MEM]` at `vaddr = gpa` with 4 KiB user leaves
 //!     (`U/S = 1`) via [`PageTableRoot::map_4k`], enforcing W^X and supporting a
-//!     code/data split via caller-supplied [`ProtFlags`] callback or
-//!     [`KernelTypedProtLayout`].
+//!     code/data split via caller-supplied [`ProtFlags`] callback,
+//!     [`split_code_data_prot`], or [`KernelTypedProtLayout`].
 //!   - Maps `[STATIC_DMA_ARENA]` and `[USER_AND_CACHE_UNTYPED]` at `vaddr = gpa`
 //!     with 2 MiB user leaves (`U/S = 1`, `RW`, `NX`) via
 //!     [`PageTableRoot::map_static_2m`], verifying 2 MiB alignment.
 //!   - Links physical core `c`'s supervisor-only entry-area `PDPT` at
 //!     `PML4[511]` via [`link_entry_area`].
-//! - **Partition 0 root (`asid = 0`, `pcid = 0`)**:
-//!   - Maps Partition 0's own slice `R_0` at `vaddr = 0..R_0.len` with 2 MiB user
-//!     leaves (`U/S = 1`, `RW`, `NX`).
-//!   - Maps every agent partition `k`'s `[STATIC_DMA_ARENA]` sub-slice `D_k` at
-//!     [`p0_dma_window_va`] (`R_0.len + (k - 1) * AGENT_DMA_ARENA_SIZE`) with
-//!     2 MiB user leaves (`U/S = 1`, `RW`, `NX`).
+//! - **Partition 0 per-worker roots (`asid = 0`, `pcid = 0`)**:
+//!   - Builds one `PML4` root per configured Partition 0 worker
+//!     (`0..map.p0_worker_count`), each linked to that worker core's
+//!     supervisor-only entry-area `PDPT` at `PML4[511]` and all charged to
+//!     Partition 0's single [`PtQuota`] (§3.3).
+//!   - Maps Partition 0's own slice `R_0` using [`P0ProtLayout`] (optional 4 KiB
+//!     `R-X`/`R--`/`RW-` ELF prefix for `CPL3` entry in `HV09`, plus 2 MiB
+//!     `U/S = 1`, `RW`, `NX` leaves for the remainder of `R_0`).
+//!   - Maps every configured agent partition `k`'s `[STATIC_DMA_ARENA]`
+//!     sub-slice `D_k` at [`p0_dma_window_va`]
+//!     (`R_0.len + (k - 1) * AGENT_DMA_ARENA_SIZE`) with 2 MiB user leaves
+//!     (`U/S = 1`, `RW`, `NX`).
 //!   - Maps **zero** private agent frames (`[KERNEL_TYPED_MEM]` or
 //!     `[USER_AND_CACHE_UNTYPED]`).
-//!   - Links the worker core's supervisor-only entry-area `PDPT` at `PML4[511]`.
 //! - **User-ASID roots (`1..=MAX_USER_ASIDS`, i.e., `1..=63`)**:
 //!   - Allocates a fresh `PML4` root from the agent's [`PtQuota`] with explicit
 //!     `pcid = asid` (rejecting `0`, `> MAX_USER_ASIDS`, and duplicate active
@@ -38,9 +43,30 @@
 //!     without freeing the shared entry-area subtree, and frees the `PML4` root
 //!     back to the partition quota.
 //!
-//! All `PML4` root frames count toward the owning partition's [`PtQuota`]; the
-//! shared per-core entry-area subtree (`PDPT`/`PD`/`PT`) belongs to `cvm-hv`'s
-//! own reservation (§7.3).
+//! # PCID & TLB Flush Obligations
+//!
+//! PCIDs are **partition-local** (`0` for kernel/Partition 0 roots, `1..=63` for
+//! user ASIDs) and therefore alias across partitions scheduled on the same
+//! physical core and across destroyed/reused ASIDs:
+//! - `HV10`/`HV11` **must** flush the TLB when switching between partitions
+//!   (never setting `CR3` bit 63 no-flush across a partition boundary).
+//! - `HV14` **must** execute `INVPCID` for the target PCID before freeing or
+//!   reusing a destroyed user ASID.
+//!
+//! # Teardown Cost
+//!
+//! [`PartitionAddressSpace::destroy_user_asid`] and
+//! [`PartitionAddressSpace::destroy_all`] can walk up to ~2,047 page-table
+//! frames and are intended for partition lifecycle/reset paths; `HV13`/`HV14`
+//! must not invoke full teardown synchronously on a bounded hypercall path
+//! without preemption.
+//!
+//! # Ownership
+//!
+//! [`PartitionAddressSpace`] and [`AddressSpaceSet`] deliberately do **not**
+//! implement `Clone` so page-table frame ownership cannot be duplicated.
+//! [`PartitionAddressSpace::destroy_all`] consumes `self` by value, and
+//! [`AddressSpaceSet::destroy_partition`] removes the slot before freeing.
 
 #![forbid(unsafe_code)]
 
@@ -59,7 +85,7 @@ use crate::page_table::{
 };
 use crate::partition_map::{
     HpaRange, PartitionKind, PartitionMapError, PartitionSlice, StaticPartitionMap,
-    AGENT_DMA_ARENA_SIZE, MAX_PARTITIONS,
+    AGENT_DMA_ARENA_SIZE, MAX_AGENTS, MAX_P0_WORKERS, MAX_PARTITIONS,
 };
 
 /// Number of `PML4` slots spanning the user canonical lower half `[0, USER_VA_LIMIT)`.
@@ -68,16 +94,23 @@ pub const USER_PML4_ENTRIES: usize = (USER_VA_LIMIT / PML4_SPAN) as usize;
 /// Number of user ASID slots per agent partition (`1..=MAX_USER_ASIDS`).
 pub const USER_ASID_SLOTS: usize = MAX_USER_ASIDS as usize;
 
-/// Returns the deterministic virtual address inside Partition 0's address space
-/// where agent `partition_id`'s `[STATIC_DMA_ARENA]` (`D_k`) is mapped.
+/// Returns the deterministic virtual address slot inside Partition 0's address
+/// space reserved for agent `partition_id`'s `[STATIC_DMA_ARENA]` (`D_k`).
 ///
-/// Agent windows are placed starting at `dma_window_base` (which must be 2 MiB-aligned)
-/// at slot `(partition_id - 1) * AGENT_DMA_ARENA_SIZE`, keeping addresses stable even
-/// for sparse agent ID sets. Returns `None` if `partition_id` is `0`, `dma_window_base`
-/// is misaligned, or the resulting window overflows or reaches [`USER_VA_LIMIT`].
+/// This is pure slot arithmetic keyed by `partition_id`
+/// (`dma_window_base + (partition_id - 1) * AGENT_DMA_ARENA_SIZE`), so it
+/// computes an address even for unconfigured gaps in sparse ID layouts. To
+/// query only arenas that are actually mapped in a live Partition 0 address
+/// space, use [`PartitionAddressSpace::p0_agent_dma_va`].
+///
+/// Returns `None` if `partition_id` is `0`, `> MAX_AGENTS`, `dma_window_base` is
+/// not 2 MiB-aligned, or the window overflows or exceeds [`USER_VA_LIMIT`].
 #[must_use]
 pub const fn p0_dma_window_va(dma_window_base: u64, partition_id: u16) -> Option<u64> {
-    if partition_id == 0 || (dma_window_base & (LARGE_PAGE_SIZE - 1)) != 0 {
+    if partition_id == 0
+        || (partition_id as usize) > MAX_AGENTS
+        || (dma_window_base & (LARGE_PAGE_SIZE - 1)) != 0
+    {
         return None;
     }
     let Some(slot) = partition_id.checked_sub(1) else {
@@ -145,12 +178,70 @@ impl KernelTypedProtLayout {
     }
 }
 
+/// W^X protection layout for Partition 0's own slice `R_0`.
+///
+/// Maps `[0, typed_len)` with 4 KiB user leaves (`R-X` `.text` in `[0, text_end)`,
+/// `R--` `.rodata` in `[text_end, rodata_end)`, and `RW-` `.data`/`.bss` in
+/// `[rodata_end, typed_len)`), and maps `[typed_len, R_0.len)` with 2 MiB `RW-`/`NX`
+/// user leaves. All agent DMA arenas `D_k` are always mapped 2 MiB `RW-`/`NX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct P0ProtLayout {
+    /// Length of the 4 KiB-mapped prefix of `R_0` (2 MiB-aligned, `<= R_0.len`).
+    pub typed_len: u64,
+    /// Exclusive end GPA of `R-X` `.text` (4 KiB-aligned, `<= rodata_end`).
+    pub text_end: u64,
+    /// Exclusive end GPA of `R--` `.rodata` (4 KiB-aligned, `<= typed_len`).
+    pub rodata_end: u64,
+}
+
+impl P0ProtLayout {
+    /// Convenience layout mapping all of `R_0` with 2 MiB `RW-`/`NX` leaves.
+    #[must_use]
+    pub const fn data_only() -> Self {
+        Self {
+            typed_len: 0,
+            text_end: 0,
+            rodata_end: 0,
+        }
+    }
+
+    /// Validates alignment and ordering against Partition 0's slice length `r0_len`.
+    pub const fn validate(&self, r0_len: u64) -> Result<(), AddressSpaceError> {
+        if (self.typed_len & (LARGE_PAGE_SIZE - 1)) != 0
+            || (self.text_end & (PAGE_SIZE - 1)) != 0
+            || (self.rodata_end & (PAGE_SIZE - 1)) != 0
+            || self.text_end > self.rodata_end
+            || self.rodata_end > self.typed_len
+            || self.typed_len > r0_len
+        {
+            return Err(AddressSpaceError::InvalidAddress);
+        }
+        Ok(())
+    }
+
+    /// Returns the W^X [`ProtFlags`] for the 4 KiB page at `gpa` inside `[0, typed_len)`.
+    #[must_use]
+    pub const fn prot_for_gpa(&self, gpa: u64) -> ProtFlags {
+        if gpa < self.text_end {
+            ProtFlags::READ.union(ProtFlags::EXEC)
+        } else if gpa < self.rodata_end {
+            ProtFlags::READ
+        } else {
+            ProtFlags::READ.union(ProtFlags::WRITE)
+        }
+    }
+}
+
 /// Descriptor for one active `CR3` root belonging to a partition.
+///
+/// `pcid` is **partition-local** (`0` for kernel/Partition 0 roots, `1..=63` for
+/// user ASIDs). `HV10`/`HV11` must flush the TLB when switching partitions on a
+/// core, and `HV14` must execute `INVPCID` before reusing a destroyed user ASID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AsidRoot {
     /// Partition-local ASID (`0` for kernel / Partition 0, `1..=MAX_USER_ASIDS` for user).
     pub asid: u16,
-    /// Hardware PCID encoded in `CR3[11:0]` (`0` for kernel / Partition 0, `1..=63` for user).
+    /// Partition-local hardware PCID encoded in `CR3[11:0]` (`0` or `1..=63`).
     pub pcid: u16,
     /// 4 KiB-aligned physical address of the `PML4` root frame.
     pub root_hpa: FrameId,
@@ -173,6 +264,11 @@ pub enum AddressSpaceError {
     MissingPartition0,
     /// The requested partition ID is absent or is not an agent partition.
     InvalidAgentPartition { partition_id: u16 },
+    /// The requested partition slot in [`AddressSpaceSet`] is already initialized.
+    PartitionAlreadyInitialized { partition_id: u16 },
+    /// `worker_entry_area_pdpts.len()` does not equal `map.p0_worker_count`, or
+    /// contains duplicate/invalid `PDPT` frame addresses.
+    InvalidWorkerEntryAreas { expected: usize, provided: usize },
     /// Per-partition `pt_quota_frames` or the backing page-table pool was exhausted.
     QuotaExhausted,
     /// A lower-level page-table operation returned a non-`Enomem` error.
@@ -194,7 +290,8 @@ pub enum AddressSpaceError {
     Isolation(IsolationError),
 }
 
-/// Error returned by [`verify_partition_isolation`] and [`verify_root_isolation`].
+/// Error returned by [`verify_partition_isolation`], [`verify_static_root_isolation`],
+/// and [`verify_root_isolation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolationError {
     /// `root_hpa` is not a valid nonzero 4 KiB-aligned 52-bit physical frame address.
@@ -208,6 +305,19 @@ pub enum IsolationError {
     MissingUserBit { vaddr: u64 },
     /// A `PML4E` or `PDPTE` unexpectedly has `PS = 1`.
     UnexpectedHugeUpperEntry { vaddr: u64 },
+    /// A present leaf is both writable and executable (`W+X`).
+    WritableExecutableLeaf { vaddr: u64 },
+    /// A static 2 MiB DMA or untyped leaf is missing the `NX` bit.
+    UnexpectedExecutableDataLeaf { vaddr: u64 },
+    /// A static root used the wrong leaf size (`4 KiB` vs `2 MiB`) for `vaddr`.
+    UnexpectedLeafSize { vaddr: u64, is_huge: bool },
+    /// A static root mapped `vaddr` to an unexpected physical address.
+    UnexpectedPhysicalMapping {
+        partition_id: u16,
+        vaddr: u64,
+        expected_hpa: u64,
+        actual_hpa: u64,
+    },
     /// A present leaf resolves outside the partition's allowed physical range(s).
     UnauthorizedPhysicalFrame {
         partition_id: u16,
@@ -225,19 +335,44 @@ pub enum IsolationError {
     AliasesAgentPrivateMemory { agent_id: u16, vaddr: u64, hpa: u64 },
     /// The address space refers to a partition missing from (or mismatched with) the map.
     UnknownPartition { partition_id: u16 },
+    /// A required root (agent `asid = 0` or Partition 0 worker root) is missing.
+    MissingKernelRoot {
+        partition_id: u16,
+        worker_idx: usize,
+    },
+}
+
+/// Static-root expectations enforced by [`verify_static_root_isolation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticRootExpectation {
+    /// Agent `asid = 0`: 4 KiB leaves only in `[0, kernel_typed_len)`, 2 MiB leaves
+    /// only in `[kernel_typed_len, R_k.len)`, exact `hpa = R_k.base + vaddr`,
+    /// `NX` required on all 2 MiB leaves.
+    AgentKernel,
+    /// Partition 0 worker root: 4 KiB leaves only in `[0, r0_prot.typed_len)`, 2 MiB
+    /// leaves in `[r0_prot.typed_len, R_0.len)` and mapped `D_k` windows, exact
+    /// `hpa = expected(vaddr)`, `NX` required on all 2 MiB leaves.
+    Partition0 {
+        dma_window_base: u64,
+        r0_prot: P0ProtLayout,
+        mapped_agents_mask: u64,
+    },
 }
 
 /// Owns all `CR3` roots and the page-table frame quota for one static partition.
 ///
-/// For agents (`partition_id >= 1`), `kernel_root_hpa` holds `asid = 0` (`pcid = 0`)
-/// and `user_roots` tracks up to [`MAX_USER_ASIDS`] (`63`) user ASIDs. For Partition 0
-/// (`partition_id == 0`), `kernel_root_hpa` holds the Partition 0 root mapping
-/// `R_0 ∪ ⋃D_k`, and `user_roots` remains permanently empty.
+/// - For agents (`partition_id >= 1`), `agent_root` holds `asid = 0` (`pcid = 0`)
+///   and `user_roots` tracks up to [`MAX_USER_ASIDS`] (`63`) user ASIDs.
+/// - For Partition 0 (`partition_id == 0`), `p0_worker_roots[0..p0_worker_count]`
+///   holds one `asid = 0` root per worker core (each linked to its core's
+///   entry-area `PDPT` at `PML4[511]`, all sharing Partition 0's single
+///   [`PtQuota`]), and `user_roots` remains permanently empty.
 ///
-/// Because [`PageTableMemory`] is borrowed per operation rather than owned, callers
-/// must explicitly reclaim frames via [`Self::destroy_user_asid`] or
+/// This type intentionally does **not** implement `Clone`. Because
+/// [`PageTableMemory`] is borrowed per operation rather than owned, callers must
+/// explicitly reclaim frames via [`Self::destroy_user_asid`] or
 /// [`Self::destroy_all`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PartitionAddressSpace {
     partition_id: u16,
     kind: PartitionKind,
@@ -245,9 +380,14 @@ pub struct PartitionAddressSpace {
     kernel_typed_len: u64,
     dma_offset: u64,
     p0_dma_window_base: u64,
-    entry_area_pdpt_hpa: FrameId,
+    p0_mapped_agents_mask: u64,
+    p0_prot_layout: P0ProtLayout,
+    p0_worker_count: usize,
+    p0_worker_roots: [Option<NonZeroU64>; MAX_P0_WORKERS],
+    p0_worker_entry_pdpts: [Option<NonZeroU64>; MAX_P0_WORKERS],
+    agent_entry_area_pdpt: Option<NonZeroU64>,
+    agent_root: Option<NonZeroU64>,
     quota: PtQuota,
-    kernel_root_hpa: FrameId,
     user_roots: [Option<NonZeroU64>; USER_ASID_SLOTS],
 }
 
@@ -259,7 +399,7 @@ impl PartitionAddressSpace {
     /// - Maps `[STATIC_DMA_ARENA]` and `[USER_AND_CACHE_UNTYPED]` with 2 MiB user
     ///   leaves (`U/S = 1`, `RW`, `NX`), enforcing 2 MiB alignment.
     /// - Links `entry_area_pdpt_hpa` at `PML4[511]` and verifies entry-area and
-    ///   upper-half invariants.
+    ///   strict static isolation invariants.
     ///
     /// On any failure (including [`AddressSpaceError::QuotaExhausted`]), all newly
     /// allocated frames are reclaimed before returning so zero frames leak.
@@ -281,10 +421,11 @@ impl PartitionAddressSpace {
             .filter(|p| p.kind == PartitionKind::Agent)
             .ok_or(AddressSpaceError::InvalidAgentPartition { partition_id })?;
 
+        let ea_pdpt = validate_nonzero_frame(entry_area_pdpt_hpa)?;
         let mut quota = PtQuota::new(slice.pt_quota_frames as usize);
-        let root_hpa = {
+        let root_nz = {
             let mut tracked = QuotaTrackedMem::new(mem, &mut quota);
-            build_agent_kernel_root(&mut tracked, &slice, entry_area_pdpt_hpa, prot_for_gpa)?
+            build_agent_kernel_root(&mut tracked, &slice, ea_pdpt.get(), prot_for_gpa)?
         };
 
         let space = Self {
@@ -294,50 +435,111 @@ impl PartitionAddressSpace {
             kernel_typed_len: slice.kernel_typed_len,
             dma_offset: slice.dma_offset,
             p0_dma_window_base: 0,
-            entry_area_pdpt_hpa,
+            p0_mapped_agents_mask: 0,
+            p0_prot_layout: P0ProtLayout::data_only(),
+            p0_worker_count: 0,
+            p0_worker_roots: [None; MAX_P0_WORKERS],
+            p0_worker_entry_pdpts: [None; MAX_P0_WORKERS],
+            agent_entry_area_pdpt: Some(ea_pdpt),
+            agent_root: Some(root_nz),
             quota,
-            kernel_root_hpa: root_hpa,
             user_roots: [None; USER_ASID_SLOTS],
         };
 
         if let Err(err) = verify_partition_isolation(mem, map, &space) {
-            let mut q = space.quota;
-            let mut tracked = QuotaTrackedMem::new(mem, &mut q);
-            reclaim_and_free_root(&mut tracked, root_hpa);
+            space.destroy_all(mem);
             return Err(AddressSpaceError::Isolation(err));
         }
 
         Ok(space)
     }
 
-    /// Builds Partition 0's `asid = 0` root mapping `R_0` and every agent's `[STATIC_DMA_ARENA]`
-    /// sub-slice `D_k` with 2 MiB user leaves (`U/S = 1`, `RW`, `NX`).
+    /// Builds Partition 0's per-worker `asid = 0` roots (one per worker in
+    /// `0..map.p0_worker_count`, each linked to its corresponding entry-area `PDPT`
+    /// in `worker_entry_area_pdpts` and charged to Partition 0's single [`PtQuota`]).
     ///
-    /// Zero private agent frames (`[KERNEL_TYPED_MEM]` or `[USER_AND_CACHE_UNTYPED]`) are
-    /// mapped. Links the worker core's `entry_area_pdpt_hpa` at `PML4[511]`.
+    /// Each root maps `R_0` using `r0_prot` (optional 4 KiB W^X ELF prefix plus
+    /// 2 MiB `RW-`/`NX` remainder) and every configured agent's `[STATIC_DMA_ARENA]`
+    /// sub-slice `D_k` with 2 MiB user leaves (`U/S = 1`, `RW`, `NX`). Zero private
+    /// agent frames are mapped.
     ///
     /// On any failure (including [`AddressSpaceError::QuotaExhausted`]), all newly
-    /// allocated frames are reclaimed before returning so zero frames leak.
+    /// allocated frames across all workers built so far are reclaimed before returning.
     pub fn new_partition0<M: PageTableMemory>(
         mem: &mut M,
         map: &StaticPartitionMap,
-        entry_area_pdpt_hpa: FrameId,
+        worker_entry_area_pdpts: &[FrameId],
+        r0_prot: P0ProtLayout,
     ) -> Result<Self, AddressSpaceError> {
         map.validate().map_err(AddressSpaceError::PartitionMap)?;
         let p0 = map
             .p0_slice()
             .copied()
             .ok_or(AddressSpaceError::MissingPartition0)?;
+        r0_prot.validate(p0.hpa.len)?;
+
+        if worker_entry_area_pdpts.len() != map.p0_worker_count {
+            return Err(AddressSpaceError::InvalidWorkerEntryAreas {
+                expected: map.p0_worker_count,
+                provided: worker_entry_area_pdpts.len(),
+            });
+        }
+
+        let mut p0_worker_entry_pdpts = [None; MAX_P0_WORKERS];
+        for (idx, &pdpt) in worker_entry_area_pdpts.iter().enumerate() {
+            let nz = validate_nonzero_frame(pdpt).map_err(|_| {
+                AddressSpaceError::InvalidWorkerEntryAreas {
+                    expected: map.p0_worker_count,
+                    provided: worker_entry_area_pdpts.len(),
+                }
+            })?;
+            if worker_entry_area_pdpts[..idx].contains(&pdpt) {
+                return Err(AddressSpaceError::InvalidWorkerEntryAreas {
+                    expected: map.p0_worker_count,
+                    provided: worker_entry_area_pdpts.len(),
+                });
+            }
+            p0_worker_entry_pdpts[idx] = Some(nz);
+        }
+
         let dma_window_base = p0.hpa.len;
         if (dma_window_base & (LARGE_PAGE_SIZE - 1)) != 0 {
             return Err(AddressSpaceError::InvalidAddress);
         }
 
+        let mapped_agents_mask = compute_mapped_agents_mask(map);
         let mut quota = PtQuota::new(p0.pt_quota_frames as usize);
-        let root_hpa = {
-            let mut tracked = QuotaTrackedMem::new(mem, &mut quota);
-            build_partition0_root(&mut tracked, map, &p0, dma_window_base, entry_area_pdpt_hpa)?
-        };
+        let mut p0_worker_roots = [None; MAX_P0_WORKERS];
+
+        for worker_idx in 0..map.p0_worker_count {
+            let ea_pdpt = match p0_worker_entry_pdpts[worker_idx] {
+                Some(nz) => nz.get(),
+                None => {
+                    return Err(AddressSpaceError::InvalidWorkerEntryAreas {
+                        expected: map.p0_worker_count,
+                        provided: worker_entry_area_pdpts.len(),
+                    });
+                }
+            };
+            let built = {
+                let mut tracked = QuotaTrackedMem::new(mem, &mut quota);
+                build_partition0_root(&mut tracked, map, &p0, dma_window_base, r0_prot, ea_pdpt)
+            };
+            match built {
+                Ok(root_nz) => {
+                    p0_worker_roots[worker_idx] = Some(root_nz);
+                }
+                Err(err) => {
+                    let mut tracked = QuotaTrackedMem::new(mem, &mut quota);
+                    for prev in p0_worker_roots[..worker_idx].iter_mut() {
+                        if let Some(prev_root) = prev.take() {
+                            reclaim_and_free_root(&mut tracked, prev_root.get());
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
         let space = Self {
             partition_id: 0,
@@ -346,16 +548,19 @@ impl PartitionAddressSpace {
             kernel_typed_len: 0,
             dma_offset: 0,
             p0_dma_window_base: dma_window_base,
-            entry_area_pdpt_hpa,
+            p0_mapped_agents_mask: mapped_agents_mask,
+            p0_prot_layout: r0_prot,
+            p0_worker_count: map.p0_worker_count,
+            p0_worker_roots,
+            p0_worker_entry_pdpts,
+            agent_entry_area_pdpt: None,
+            agent_root: None,
             quota,
-            kernel_root_hpa: root_hpa,
             user_roots: [None; USER_ASID_SLOTS],
         };
 
         if let Err(err) = verify_partition_isolation(mem, map, &space) {
-            let mut q = space.quota;
-            let mut tracked = QuotaTrackedMem::new(mem, &mut q);
-            reclaim_and_free_root(&mut tracked, root_hpa);
+            space.destroy_all(mem);
             return Err(AddressSpaceError::Isolation(err));
         }
 
@@ -374,20 +579,81 @@ impl PartitionAddressSpace {
         self.kind
     }
 
-    /// Returns this partition's `asid = 0` (`pcid = 0`) root descriptor.
+    /// Returns the `asid = 0` (`pcid = 0`) root for `worker_idx`.
+    ///
+    /// - For agents, `worker_idx == 0` returns the agent's kernel-ASID root.
+    /// - For Partition 0, `0..self.p0_worker_count()` returns that worker core's root.
     #[must_use]
-    pub const fn kernel_root(&self) -> AsidRoot {
-        AsidRoot {
-            asid: 0,
-            pcid: 0,
-            root_hpa: self.kernel_root_hpa,
+    pub const fn kernel_root(&self, worker_idx: usize) -> Option<AsidRoot> {
+        let root_opt = match self.kind {
+            PartitionKind::Agent => {
+                if worker_idx == 0 {
+                    self.agent_root
+                } else {
+                    None
+                }
+            }
+            PartitionKind::Partition0 => {
+                if worker_idx < self.p0_worker_count {
+                    self.p0_worker_roots[worker_idx]
+                } else {
+                    None
+                }
+            }
+        };
+        match root_opt {
+            Some(nz) => Some(AsidRoot {
+                asid: 0,
+                pcid: 0,
+                root_hpa: nz.get(),
+            }),
+            None => None,
         }
     }
 
-    /// Returns the shared per-core entry-area `PDPT` frame linked at `PML4[511]`.
+    /// Convenience accessor returning an agent partition's `asid = 0` (`pcid = 0`) root,
+    /// or `None` for Partition 0.
     #[must_use]
-    pub const fn entry_area_pdpt_hpa(&self) -> FrameId {
-        self.entry_area_pdpt_hpa
+    pub const fn agent_kernel_root(&self) -> Option<AsidRoot> {
+        match self.kind {
+            PartitionKind::Agent => self.kernel_root(0),
+            PartitionKind::Partition0 => None,
+        }
+    }
+
+    /// Returns the number of Partition 0 worker roots (`0` for agent partitions).
+    #[must_use]
+    pub const fn p0_worker_count(&self) -> usize {
+        match self.kind {
+            PartitionKind::Partition0 => self.p0_worker_count,
+            PartitionKind::Agent => 0,
+        }
+    }
+
+    /// Returns the shared per-core entry-area `PDPT` frame linked at `PML4[511]` for
+    /// `worker_idx` (or `worker_idx == 0` for agent partitions).
+    #[must_use]
+    pub const fn entry_area_pdpt_hpa(&self, worker_idx: usize) -> Option<FrameId> {
+        let opt = match self.kind {
+            PartitionKind::Agent => {
+                if worker_idx == 0 {
+                    self.agent_entry_area_pdpt
+                } else {
+                    None
+                }
+            }
+            PartitionKind::Partition0 => {
+                if worker_idx < self.p0_worker_count {
+                    self.p0_worker_entry_pdpts[worker_idx]
+                } else {
+                    None
+                }
+            }
+        };
+        match opt {
+            Some(nz) => Some(nz.get()),
+            None => None,
+        }
     }
 
     /// Returns the partition's current [`PtQuota`] accounting snapshot.
@@ -396,10 +662,20 @@ impl PartitionAddressSpace {
         &self.quota
     }
 
-    /// Returns a mutable reference to the partition's [`PtQuota`] for `HV12`/`HV13`
-    /// user leaf mutations using [`QuotaTrackedMem`].
-    pub fn quota_mut(&mut self) -> &mut PtQuota {
+    /// Returns a mutable reference to the partition's [`PtQuota`] for crate-internal
+    /// `HV12`/`HV13` user leaf mutations using [`QuotaTrackedMem`].
+    #[allow(dead_code)]
+    pub(crate) fn quota_mut(&mut self) -> &mut PtQuota {
         &mut self.quota
+    }
+
+    /// Returns Partition 0's configured `R_0` W^X protection layout, or `None` for agents.
+    #[must_use]
+    pub const fn p0_prot_layout(&self) -> Option<P0ProtLayout> {
+        match self.kind {
+            PartitionKind::Partition0 => Some(self.p0_prot_layout),
+            PartitionKind::Agent => None,
+        }
     }
 
     /// Returns the base VA of Partition 0's agent DMA window area, or `None` for agents.
@@ -411,14 +687,19 @@ impl PartitionAddressSpace {
         }
     }
 
-    /// Returns the VA inside Partition 0 where agent `agent_id`'s `[STATIC_DMA_ARENA]`
-    /// is mapped, or `None` if called on an agent partition or if `agent_id` is invalid.
+    /// Returns the mapped virtual address inside Partition 0 for agent `agent_id`'s
+    /// `[STATIC_DMA_ARENA]`, or `None` if called on an agent partition, if `agent_id`
+    /// is out of range, or if `agent_id` is absent from the configured partition map
+    /// (e.g., gap ID `2` in a sparse `[1, 3]` layout).
     #[must_use]
     pub const fn p0_agent_dma_va(&self, agent_id: u16) -> Option<u64> {
-        match self.kind {
-            PartitionKind::Partition0 => p0_dma_window_va(self.p0_dma_window_base, agent_id),
-            PartitionKind::Agent => None,
+        if !matches!(self.kind, PartitionKind::Partition0) {
+            return None;
         }
+        if !is_agent_mapped(self.p0_mapped_agents_mask, agent_id) {
+            return None;
+        }
+        p0_dma_window_va(self.p0_dma_window_base, agent_id)
     }
 
     /// Looks up an active user-ASID root (`1..=MAX_USER_ASIDS`).
@@ -439,12 +720,13 @@ impl PartitionAddressSpace {
         self.user_roots.iter().filter(|slot| slot.is_some()).count()
     }
 
-    /// Allocates a new empty user-ASID root (`1..=MAX_USER_ASIDS`) with `pcid = asid`,
-    /// charging the `PML4` frame to this partition's quota and linking `PML4[511]` to
-    /// the core's supervisor-only entry-area `PDPT`.
+    /// Allocates a new empty user-ASID root (`1..=MAX_USER_ASIDS`) with
+    /// partition-local `pcid = asid`, charging the `PML4` frame to this partition's
+    /// quota and linking `PML4[511]` to the core's supervisor-only entry-area `PDPT`.
     ///
     /// Rejects Partition 0, `asid == 0`, `asid > MAX_USER_ASIDS`, duplicate active ASIDs,
-    /// and quota exhaustion without leaking frames.
+    /// and quota exhaustion without leaking frames. `HV14` must invalidate the PCID
+    /// with `INVPCID` before reusing a previously destroyed ASID.
     pub fn create_user_asid<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -457,11 +739,16 @@ impl PartitionAddressSpace {
         if self.user_roots[slot].is_some() {
             return Err(AddressSpaceError::AsidAlreadyActive { asid });
         }
+        let ea_pdpt = self
+            .agent_entry_area_pdpt
+            .ok_or(AddressSpaceError::InvalidAddress)?
+            .get();
 
         let mut tracked = QuotaTrackedMem::new(mem, &mut self.quota);
-        let root_hpa = alloc_nonzero_root(&mut tracked, self.entry_area_pdpt_hpa)?;
+        let root_nz = alloc_nonzero_root(&mut tracked, ea_pdpt)?;
+        let root_hpa = root_nz.get();
 
-        if let Err(err) = link_entry_area(&mut tracked, root_hpa, self.entry_area_pdpt_hpa) {
+        if let Err(err) = link_entry_area(&mut tracked, root_hpa, ea_pdpt) {
             tracked.free_frame(root_hpa);
             return Err(map_pt_err(err));
         }
@@ -472,8 +759,7 @@ impl PartitionAddressSpace {
             return Err(AddressSpaceError::Isolation(IsolationError::EntryArea(err)));
         }
 
-        let nonzero = NonZeroU64::new(root_hpa).ok_or(AddressSpaceError::InvalidAddress)?;
-        self.user_roots[slot] = Some(nonzero);
+        self.user_roots[slot] = Some(root_nz);
         Ok(AsidRoot {
             asid,
             pcid: asid,
@@ -486,6 +772,7 @@ impl PartitionAddressSpace {
     /// `live_count` reclamation) and returning the `PML4` frame to the partition quota.
     ///
     /// The shared per-core entry-area `PDPT` at `PML4[511]` is unlinked without being freed.
+    /// Callers must issue `INVPCID` for `asid` before reusing it on bare metal (`HV14`).
     pub fn destroy_user_asid<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -508,31 +795,40 @@ impl PartitionAddressSpace {
         Ok(root_hpa)
     }
 
-    /// Destroys all active user-ASID roots and the partition's `asid = 0` root,
-    /// returning every charged page-table frame back to the partition quota.
+    /// Consumes this address space, destroying all active user-ASID roots and all
+    /// kernel / Partition 0 worker roots and returning every charged page-table frame
+    /// back to the partition quota.
     ///
-    /// The shared per-core entry-area `PDPT` at `PML4[511]` is never freed.
-    pub fn destroy_all<M: PageTableMemory>(&mut self, mem: &mut M) {
+    /// The shared per-core entry-area `PDPT` frames at `PML4[511]` are never freed.
+    pub fn destroy_all<M: PageTableMemory>(mut self, mem: &mut M) {
         if self.kind == PartitionKind::Agent {
             for asid in 1..=MAX_USER_ASIDS {
                 if self.user_root(asid).is_some() {
                     let _ = self.destroy_user_asid(mem, asid);
                 }
             }
-        }
-        if self.kernel_root_hpa != 0 {
-            let root_hpa = self.kernel_root_hpa;
-            self.kernel_root_hpa = 0;
+            if let Some(root_nz) = self.agent_root.take() {
+                let mut tracked = QuotaTrackedMem::new(mem, &mut self.quota);
+                reclaim_and_free_root(&mut tracked, root_nz.get());
+            }
+        } else {
             let mut tracked = QuotaTrackedMem::new(mem, &mut self.quota);
-            reclaim_and_free_root(&mut tracked, root_hpa);
+            for slot in &mut self.p0_worker_roots {
+                if let Some(root_nz) = slot.take() {
+                    reclaim_and_free_root(&mut tracked, root_nz.get());
+                }
+            }
         }
+        debug_assert_eq!(self.quota.used_frames(), 0);
     }
 }
 
 /// Fixed-capacity table storing [`PartitionAddressSpace`] entries indexed directly
 /// by `partition_id` (`0..MAX_PARTITIONS`), supporting sparse agent ID sets with
 /// zero heap allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Deliberately does **not** implement `Clone` so frame ownership remains unique.
+#[derive(Debug, PartialEq, Eq)]
 pub struct AddressSpaceSet {
     slots: [Option<PartitionAddressSpace>; MAX_PARTITIONS],
 }
@@ -552,30 +848,32 @@ impl AddressSpaceSet {
         }
     }
 
-    /// Initializes Partition 0's root in slot `0`.
+    /// Initializes Partition 0's per-worker roots in slot `0`.
     ///
-    /// Returns [`AddressSpaceError::MissingPartition0`] if slot `0` is absent from `map`,
-    /// or [`AddressSpaceError::AsidAlreadyActive`] if Partition 0 is already initialized.
+    /// Returns [`AddressSpaceError::PartitionAlreadyInitialized`] if slot `0` is
+    /// already occupied.
     pub fn init_partition0<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
         map: &StaticPartitionMap,
-        entry_area_pdpt_hpa: FrameId,
+        worker_entry_area_pdpts: &[FrameId],
+        r0_prot: P0ProtLayout,
     ) -> Result<&mut PartitionAddressSpace, AddressSpaceError> {
         if self.slots[0].is_some() {
-            return Err(AddressSpaceError::AsidAlreadyActive { asid: 0 });
+            return Err(AddressSpaceError::PartitionAlreadyInitialized { partition_id: 0 });
         }
-        let space = PartitionAddressSpace::new_partition0(mem, map, entry_area_pdpt_hpa)?;
+        let space =
+            PartitionAddressSpace::new_partition0(mem, map, worker_entry_area_pdpts, r0_prot)?;
         self.slots[0] = Some(space);
-        match self.slots[0].as_mut() {
-            Some(s) => Ok(s),
-            None => Err(AddressSpaceError::MissingPartition0),
-        }
+        self.slots[0]
+            .as_mut()
+            .ok_or(AddressSpaceError::MissingPartition0)
     }
 
     /// Initializes agent `partition_id`'s kernel-ASID root in slot `partition_id`.
     ///
-    /// Works with sparse agent IDs (e.g., `[1, 3]`). Rejects duplicate initialization.
+    /// Works with sparse agent IDs (e.g., `[1, 3]`). Returns
+    /// [`AddressSpaceError::PartitionAlreadyInitialized`] on duplicate initialization.
     pub fn init_agent<M, F>(
         &mut self,
         mem: &mut M,
@@ -593,7 +891,7 @@ impl AddressSpaceSet {
             return Err(AddressSpaceError::InvalidAgentPartition { partition_id });
         }
         if self.slots[idx].is_some() {
-            return Err(AddressSpaceError::AsidAlreadyActive { asid: 0 });
+            return Err(AddressSpaceError::PartitionAlreadyInitialized { partition_id });
         }
         let space = PartitionAddressSpace::new_agent(
             mem,
@@ -603,9 +901,26 @@ impl AddressSpaceSet {
             prot_for_gpa,
         )?;
         self.slots[idx] = Some(space);
-        match self.slots[idx].as_mut() {
-            Some(s) => Ok(s),
-            None => Err(AddressSpaceError::InvalidAgentPartition { partition_id }),
+        self.slots[idx]
+            .as_mut()
+            .ok_or(AddressSpaceError::InvalidAgentPartition { partition_id })
+    }
+
+    /// Removes partition `partition_id` from its slot and destroys all of its roots,
+    /// returning `true` if a partition was present and destroyed.
+    pub fn destroy_partition<M: PageTableMemory>(
+        &mut self,
+        partition_id: u16,
+        mem: &mut M,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(usize::from(partition_id)) else {
+            return false;
+        };
+        if let Some(space) = slot.take() {
+            space.destroy_all(mem);
+            true
+        } else {
+            false
         }
     }
 
@@ -647,7 +962,7 @@ impl AddressSpaceSet {
     /// Destroys every initialized partition address space and clears all slots.
     pub fn destroy_all<M: PageTableMemory>(&mut self, mem: &mut M) {
         for slot in &mut self.slots {
-            if let Some(mut space) = slot.take() {
+            if let Some(space) = slot.take() {
                 space.destroy_all(mem);
             }
         }
@@ -655,15 +970,9 @@ impl AddressSpaceSet {
 }
 
 /// Verifies spatial isolation, `U/S = 1` lower-half confinement, upper-half cleanliness,
-/// and [`verify_entry_area_invariants`] for the kernel/P0 root and every active user-ASID
-/// root belonging to `space`.
-///
-/// - For agent `k`: every present lower-half leaf resolves exclusively inside `R_k`
-///   (never `hv_reserved`, `swiotlb`, `pt_pool`, or `R_j` for `j != k`).
-/// - For Partition 0: every present lower-half leaf resolves exclusively inside
-///   `R_0 ∪ ⋃D_k` (never any agent's `[KERNEL_TYPED_MEM]` or `[USER_AND_CACHE_UNTYPED]`).
-/// - For every root: `ENTRY_AREA_VA` passes [`verify_entry_area_invariants`] and no other
-///   `PML4` slot at or above `USER_PML4_ENTRIES` (`256`) is present.
+/// W^X, exact static-root `hpa == expected(vaddr)` / leaf-granularity rules, and
+/// [`verify_entry_area_invariants`] for all kernel / worker roots and all active
+/// user-ASID roots belonging to `space`.
 pub fn verify_partition_isolation<M: PageTableMemory>(
     mem: &M,
     map: &StaticPartitionMap,
@@ -676,12 +985,48 @@ pub fn verify_partition_isolation<M: PageTableMemory>(
             partition_id: space.partition_id,
         })?;
 
-    verify_root_isolation(mem, map, part, space.kernel_root_hpa)?;
-
-    if space.kind == PartitionKind::Agent {
-        for asid in 1..=MAX_USER_ASIDS {
-            if let Some(root) = space.user_root(asid) {
-                verify_root_isolation(mem, map, part, root.root_hpa)?;
+    match space.kind {
+        PartitionKind::Agent => {
+            let root = space
+                .agent_kernel_root()
+                .ok_or(IsolationError::MissingKernelRoot {
+                    partition_id: space.partition_id,
+                    worker_idx: 0,
+                })?;
+            verify_static_root_isolation(
+                mem,
+                map,
+                part,
+                root.root_hpa,
+                StaticRootExpectation::AgentKernel,
+            )?;
+            for asid in 1..=MAX_USER_ASIDS {
+                if let Some(user_root) = space.user_root(asid) {
+                    verify_root_isolation(mem, map, part, user_root.root_hpa)?;
+                }
+            }
+        }
+        PartitionKind::Partition0 => {
+            if space.p0_worker_count != map.p0_worker_count {
+                return Err(IsolationError::MissingKernelRoot {
+                    partition_id: 0,
+                    worker_idx: space.p0_worker_count,
+                });
+            }
+            let expected = StaticRootExpectation::Partition0 {
+                dma_window_base: space.p0_dma_window_base,
+                r0_prot: space.p0_prot_layout,
+                mapped_agents_mask: space.p0_mapped_agents_mask,
+            };
+            for worker_idx in 0..space.p0_worker_count {
+                let root =
+                    space
+                        .kernel_root(worker_idx)
+                        .ok_or(IsolationError::MissingKernelRoot {
+                            partition_id: 0,
+                            worker_idx,
+                        })?;
+                verify_static_root_isolation(mem, map, part, root.root_hpa, expected)?;
             }
         }
     }
@@ -689,12 +1034,36 @@ pub fn verify_partition_isolation<M: PageTableMemory>(
     Ok(())
 }
 
-/// Verifies isolation and entry-area invariants for a single `CR3` root belonging to `part`.
+/// Verifies isolation, W^X, exact static-root `hpa == expected(vaddr)`, leaf size
+/// (`4 KiB` only inside the typed prefix, `2 MiB` everywhere else), and
+/// `NX` on all 2 MiB DMA/untyped leaves for a static `asid = 0` or Partition 0 root.
+pub fn verify_static_root_isolation<M: PageTableMemory>(
+    mem: &M,
+    map: &StaticPartitionMap,
+    part: &PartitionSlice,
+    root_hpa: FrameId,
+    expectation: StaticRootExpectation,
+) -> Result<(), IsolationError> {
+    verify_root_with_expectation(mem, map, part, root_hpa, Some(expectation))
+}
+
+/// Verifies isolation, W^X, `U/S = 1`, upper-half cleanliness, and entry-area
+/// invariants for any single `CR3` root belonging to `part` (e.g., user ASIDs).
 pub fn verify_root_isolation<M: PageTableMemory>(
     mem: &M,
     map: &StaticPartitionMap,
     part: &PartitionSlice,
     root_hpa: FrameId,
+) -> Result<(), IsolationError> {
+    verify_root_with_expectation(mem, map, part, root_hpa, None)
+}
+
+fn verify_root_with_expectation<M: PageTableMemory>(
+    mem: &M,
+    map: &StaticPartitionMap,
+    part: &PartitionSlice,
+    root_hpa: FrameId,
+    static_expectation: Option<StaticRootExpectation>,
 ) -> Result<(), IsolationError> {
     if root_hpa == 0 || !is_valid_phys_4k(root_hpa) {
         return Err(IsolationError::InvalidRootAddress);
@@ -750,7 +1119,19 @@ pub fn verify_root_isolation<M: PageTableMemory>(
                 }
                 if pde.is_huge() {
                     let hpa = pde.addr() & !(LARGE_PAGE_SIZE - 1);
-                    verify_leaf_allowed(map, part, va2, hpa, LARGE_PAGE_SIZE)?;
+                    if pde.is_writable() && !pde.is_nx() {
+                        return Err(IsolationError::WritableExecutableLeaf { vaddr: va2 });
+                    }
+                    verify_leaf_allowed(
+                        map,
+                        part,
+                        va2,
+                        hpa,
+                        LARGE_PAGE_SIZE,
+                        true,
+                        pde.is_nx(),
+                        static_expectation,
+                    )?;
                     continue;
                 }
 
@@ -764,7 +1145,19 @@ pub fn verify_root_isolation<M: PageTableMemory>(
                     if !pte.is_user() {
                         return Err(IsolationError::MissingUserBit { vaddr: va1 });
                     }
-                    verify_leaf_allowed(map, part, va1, pte.addr(), PAGE_SIZE)?;
+                    if pte.is_writable() && !pte.is_nx() {
+                        return Err(IsolationError::WritableExecutableLeaf { vaddr: va1 });
+                    }
+                    verify_leaf_allowed(
+                        map,
+                        part,
+                        va1,
+                        pte.addr(),
+                        PAGE_SIZE,
+                        false,
+                        pte.is_nx(),
+                        static_expectation,
+                    )?;
                 }
             }
         }
@@ -773,12 +1166,16 @@ pub fn verify_root_isolation<M: PageTableMemory>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_leaf_allowed(
     map: &StaticPartitionMap,
     part: &PartitionSlice,
     vaddr: u64,
     hpa: u64,
     len: u64,
+    is_huge: bool,
+    is_nx: bool,
+    static_expectation: Option<StaticRootExpectation>,
 ) -> Result<(), IsolationError> {
     let leaf = HpaRange::new(hpa, len);
     if leaf.end().is_none() {
@@ -822,35 +1219,152 @@ fn verify_leaf_allowed(
                     });
                 }
             }
-            Ok(())
-        }
-        PartitionKind::Partition0 => {
-            if part.hpa.contains_range(&leaf) {
-                return Ok(());
-            }
-            for agent in map.partitions[..limit].iter().flatten() {
-                if agent.kind != PartitionKind::Agent {
-                    continue;
+            if matches!(static_expectation, Some(StaticRootExpectation::AgentKernel)) {
+                let expected_huge = vaddr >= part.kernel_typed_len;
+                if is_huge != expected_huge {
+                    return Err(IsolationError::UnexpectedLeafSize { vaddr, is_huge });
                 }
-                if let Some(dma) = map.agent_dma_hpa(agent.partition_id) {
-                    if dma.contains_range(&leaf) {
-                        return Ok(());
-                    }
+                if is_huge && !is_nx {
+                    return Err(IsolationError::UnexpectedExecutableDataLeaf { vaddr });
                 }
-                if leaf.overlaps(&agent.hpa) {
-                    return Err(IsolationError::AliasesAgentPrivateMemory {
-                        agent_id: agent.partition_id,
+                let expected_hpa = part.hpa.base.checked_add(vaddr).ok_or(
+                    IsolationError::UnauthorizedPhysicalFrame {
+                        partition_id: part.partition_id,
                         vaddr,
                         hpa,
+                        len,
+                    },
+                )?;
+                if vaddr >= part.hpa.len || hpa != expected_hpa {
+                    return Err(IsolationError::UnexpectedPhysicalMapping {
+                        partition_id: part.partition_id,
+                        vaddr,
+                        expected_hpa,
+                        actual_hpa: hpa,
                     });
                 }
             }
-            Err(IsolationError::UnauthorizedPhysicalFrame {
-                partition_id: part.partition_id,
-                vaddr,
-                hpa,
-                len,
-            })
+            Ok(())
+        }
+        PartitionKind::Partition0 => {
+            // Always verify allowed HPA set and reject private agent memory first.
+            let in_r0 = part.hpa.contains_range(&leaf);
+            let mut in_any_dma = false;
+            if !in_r0 {
+                for agent in map.partitions[..limit].iter().flatten() {
+                    if agent.kind != PartitionKind::Agent {
+                        continue;
+                    }
+                    if let Some(dma) = map.agent_dma_hpa(agent.partition_id) {
+                        if dma.contains_range(&leaf) {
+                            in_any_dma = true;
+                            break;
+                        }
+                    }
+                    if leaf.overlaps(&agent.hpa) {
+                        return Err(IsolationError::AliasesAgentPrivateMemory {
+                            agent_id: agent.partition_id,
+                            vaddr,
+                            hpa,
+                        });
+                    }
+                }
+                if !in_any_dma {
+                    return Err(IsolationError::UnauthorizedPhysicalFrame {
+                        partition_id: part.partition_id,
+                        vaddr,
+                        hpa,
+                        len,
+                    });
+                }
+            }
+
+            if let Some(StaticRootExpectation::Partition0 {
+                dma_window_base,
+                r0_prot,
+                mapped_agents_mask,
+            }) = static_expectation
+            {
+                if vaddr < part.hpa.len {
+                    let expected_huge = vaddr >= r0_prot.typed_len;
+                    if is_huge != expected_huge {
+                        return Err(IsolationError::UnexpectedLeafSize { vaddr, is_huge });
+                    }
+                    if is_huge && !is_nx {
+                        return Err(IsolationError::UnexpectedExecutableDataLeaf { vaddr });
+                    }
+                    let expected_hpa = part.hpa.base.checked_add(vaddr).ok_or(
+                        IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        },
+                    )?;
+                    if hpa != expected_hpa {
+                        return Err(IsolationError::UnexpectedPhysicalMapping {
+                            partition_id: 0,
+                            vaddr,
+                            expected_hpa,
+                            actual_hpa: hpa,
+                        });
+                    }
+                } else {
+                    if !is_huge {
+                        return Err(IsolationError::UnexpectedLeafSize { vaddr, is_huge });
+                    }
+                    if !is_nx {
+                        return Err(IsolationError::UnexpectedExecutableDataLeaf { vaddr });
+                    }
+                    let rel = vaddr - dma_window_base;
+                    let slot = rel / AGENT_DMA_ARENA_SIZE;
+                    let agent_id_u64 = slot.saturating_add(1);
+                    if agent_id_u64 > (MAX_AGENTS as u64) {
+                        return Err(IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        });
+                    }
+                    let agent_id = agent_id_u64 as u16;
+                    if !is_agent_mapped(mapped_agents_mask, agent_id) {
+                        return Err(IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        });
+                    }
+                    let Some(dma_hpa) = map.agent_dma_hpa(agent_id) else {
+                        return Err(IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        });
+                    };
+                    let off_in_dma = rel % AGENT_DMA_ARENA_SIZE;
+                    let expected_hpa = dma_hpa.base.checked_add(off_in_dma).ok_or(
+                        IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        },
+                    )?;
+                    if hpa != expected_hpa {
+                        return Err(IsolationError::UnexpectedPhysicalMapping {
+                            partition_id: 0,
+                            vaddr,
+                            expected_hpa,
+                            actual_hpa: hpa,
+                        });
+                    }
+                }
+            }
+
+            Ok(())
         }
     }
 }
@@ -860,12 +1374,13 @@ fn build_agent_kernel_root<M, F>(
     slice: &PartitionSlice,
     entry_area_pdpt_hpa: FrameId,
     prot_for_gpa: F,
-) -> Result<FrameId, AddressSpaceError>
+) -> Result<NonZeroU64, AddressSpaceError>
 where
     M: PageTableMemory,
     F: Fn(u64) -> ProtFlags,
 {
-    let root_hpa = alloc_nonzero_root(mem, entry_area_pdpt_hpa)?;
+    let root_nz = alloc_nonzero_root(mem, entry_area_pdpt_hpa)?;
+    let root_hpa = root_nz.get();
     if let Err(err) = link_entry_area(mem, root_hpa, entry_area_pdpt_hpa) {
         mem.free_frame(root_hpa);
         return Err(map_pt_err(err));
@@ -874,24 +1389,15 @@ where
     let rw_nx = ProtFlags::READ.union(ProtFlags::WRITE);
 
     // 1. Map [KERNEL_TYPED_MEM] with 4 KiB user leaves (U/S = 1), enforcing W^X.
-    let mut gpa = 0u64;
-    while gpa < slice.kernel_typed_len {
-        let prot = prot_for_gpa(gpa);
-        if prot == ProtFlags::NONE
-            || (prot.contains(ProtFlags::WRITE) && prot.contains(ProtFlags::EXEC))
-        {
-            reclaim_and_free_root(mem, root_hpa);
-            return Err(AddressSpaceError::InvalidKernelProt { gpa, prot });
-        }
-        let Some(hpa) = slice.hpa.base.checked_add(gpa) else {
-            reclaim_and_free_root(mem, root_hpa);
-            return Err(AddressSpaceError::InvalidAddress);
-        };
-        if let Err(err) = PageTableRoot::map_4k(mem, root_hpa, gpa, hpa, prot) {
-            reclaim_and_free_root(mem, root_hpa);
-            return Err(map_pt_err(err));
-        }
-        gpa += PAGE_SIZE;
+    if let Err(err) = map_typed_4k_range(
+        mem,
+        root_hpa,
+        slice.hpa.base,
+        slice.kernel_typed_len,
+        prot_for_gpa,
+    ) {
+        reclaim_and_free_root(mem, root_hpa);
+        return Err(err);
     }
 
     // 2. Map [STATIC_DMA_ARENA] with 2 MiB user leaves (U/S = 1, RW, NX).
@@ -938,7 +1444,7 @@ where
         }
     }
 
-    Ok(root_hpa)
+    Ok(root_nz)
 }
 
 fn build_partition0_root<M: PageTableMemory>(
@@ -946,9 +1452,11 @@ fn build_partition0_root<M: PageTableMemory>(
     map: &StaticPartitionMap,
     p0: &PartitionSlice,
     dma_window_base: u64,
+    r0_prot: P0ProtLayout,
     entry_area_pdpt_hpa: FrameId,
-) -> Result<FrameId, AddressSpaceError> {
-    let root_hpa = alloc_nonzero_root(mem, entry_area_pdpt_hpa)?;
+) -> Result<NonZeroU64, AddressSpaceError> {
+    let root_nz = alloc_nonzero_root(mem, entry_area_pdpt_hpa)?;
+    let root_hpa = root_nz.get();
     if let Err(err) = link_entry_area(mem, root_hpa, entry_area_pdpt_hpa) {
         mem.free_frame(root_hpa);
         return Err(map_pt_err(err));
@@ -956,13 +1464,32 @@ fn build_partition0_root<M: PageTableMemory>(
 
     let rw_nx = ProtFlags::READ.union(ProtFlags::WRITE);
 
-    // 1. Map Partition 0's own slice R_0 at vaddr = 0..R_0.len with 2 MiB user leaves.
-    if let Err(err) = map_identity_2m_range(mem, root_hpa, p0.hpa.base, 0, p0.hpa.len, rw_nx) {
-        reclaim_and_free_root(mem, root_hpa);
-        return Err(err);
+    // 1. Map Partition 0's optional 4 KiB W^X ELF prefix [0, r0_prot.typed_len).
+    if r0_prot.typed_len > 0 {
+        if let Err(err) = map_typed_4k_range(mem, root_hpa, p0.hpa.base, r0_prot.typed_len, |gpa| {
+            r0_prot.prot_for_gpa(gpa)
+        }) {
+            reclaim_and_free_root(mem, root_hpa);
+            return Err(err);
+        }
     }
 
-    // 2. Map every agent partition k's [STATIC_DMA_ARENA] sub-slice D_k with 2 MiB RW/NX leaves.
+    // 2. Map remainder of Partition 0's own slice R_0 with 2 MiB RW/NX user leaves.
+    if r0_prot.typed_len < p0.hpa.len {
+        if let Err(err) = map_identity_2m_range(
+            mem,
+            root_hpa,
+            p0.hpa.base,
+            r0_prot.typed_len,
+            p0.hpa.len,
+            rw_nx,
+        ) {
+            reclaim_and_free_root(mem, root_hpa);
+            return Err(err);
+        }
+    }
+
+    // 3. Map every agent partition k's [STATIC_DMA_ARENA] sub-slice D_k with 2 MiB RW/NX leaves.
     let limit = map.partition_count.min(MAX_PARTITIONS);
     for agent in map.partitions[..limit].iter().flatten() {
         if agent.kind != PartitionKind::Agent {
@@ -986,7 +1513,38 @@ fn build_partition0_root<M: PageTableMemory>(
         }
     }
 
-    Ok(root_hpa)
+    Ok(root_nz)
+}
+
+fn map_typed_4k_range<M, F>(
+    mem: &mut M,
+    root_hpa: FrameId,
+    hpa_base: u64,
+    len: u64,
+    prot_for_gpa: F,
+) -> Result<(), AddressSpaceError>
+where
+    M: PageTableMemory,
+    F: Fn(u64) -> ProtFlags,
+{
+    if (len & (PAGE_SIZE - 1)) != 0 || len > USER_VA_LIMIT {
+        return Err(AddressSpaceError::InvalidAddress);
+    }
+    let mut gpa = 0u64;
+    while gpa < len {
+        let prot = prot_for_gpa(gpa);
+        if prot == ProtFlags::NONE
+            || (prot.contains(ProtFlags::WRITE) && prot.contains(ProtFlags::EXEC))
+        {
+            return Err(AddressSpaceError::InvalidKernelProt { gpa, prot });
+        }
+        let hpa = hpa_base
+            .checked_add(gpa)
+            .ok_or(AddressSpaceError::InvalidAddress)?;
+        PageTableRoot::map_4k(mem, root_hpa, gpa, hpa, prot).map_err(map_pt_err)?;
+        gpa += PAGE_SIZE;
+    }
+    Ok(())
 }
 
 fn map_identity_2m_range<M: PageTableMemory>(
@@ -1001,9 +1559,9 @@ fn map_identity_2m_range<M: PageTableMemory>(
         return Err(AddressSpaceError::InvalidAddress);
     }
     let len = end_gpa - start_gpa;
-    let Some(phys_start) = hpa_base.checked_add(start_gpa) else {
-        return Err(AddressSpaceError::InvalidAddress);
-    };
+    let phys_start = hpa_base
+        .checked_add(start_gpa)
+        .ok_or(AddressSpaceError::InvalidAddress)?;
     map_linear_2m_range(mem, root_hpa, start_gpa, phys_start, len, prot)
 }
 
@@ -1021,9 +1579,9 @@ fn map_linear_2m_range<M: PageTableMemory>(
     {
         return Err(AddressSpaceError::InvalidAddress);
     }
-    let Some(vaddr_end) = vaddr_start.checked_add(len) else {
-        return Err(AddressSpaceError::InvalidAddress);
-    };
+    let vaddr_end = vaddr_start
+        .checked_add(len)
+        .ok_or(AddressSpaceError::InvalidAddress)?;
     if hpa_start.checked_add(len).is_none() || vaddr_end > USER_VA_LIMIT {
         return Err(AddressSpaceError::InvalidAddress);
     }
@@ -1044,19 +1602,51 @@ fn map_linear_2m_range<M: PageTableMemory>(
     Ok(())
 }
 
+fn validate_nonzero_frame(hpa: FrameId) -> Result<NonZeroU64, AddressSpaceError> {
+    if !is_valid_phys_4k(hpa) {
+        return Err(AddressSpaceError::InvalidAddress);
+    }
+    NonZeroU64::new(hpa).ok_or(AddressSpaceError::InvalidAddress)
+}
+
 fn alloc_nonzero_root<M: PageTableMemory>(
     mem: &mut M,
     entry_area_pdpt_hpa: FrameId,
-) -> Result<FrameId, AddressSpaceError> {
+) -> Result<NonZeroU64, AddressSpaceError> {
     if entry_area_pdpt_hpa == 0 || !is_valid_phys_4k(entry_area_pdpt_hpa) {
         return Err(AddressSpaceError::InvalidAddress);
     }
     let root_hpa = mem.alloc_zeroed_frame().map_err(map_pt_err)?;
-    if root_hpa == 0 || !is_valid_phys_4k(root_hpa) || root_hpa == entry_area_pdpt_hpa {
+    let Some(root_nz) = NonZeroU64::new(root_hpa) else {
+        mem.free_frame(root_hpa);
+        return Err(AddressSpaceError::InvalidAddress);
+    };
+    if !is_valid_phys_4k(root_hpa) || root_hpa == entry_area_pdpt_hpa {
         mem.free_frame(root_hpa);
         return Err(AddressSpaceError::InvalidAddress);
     }
-    Ok(root_hpa)
+    Ok(root_nz)
+}
+
+fn compute_mapped_agents_mask(map: &StaticPartitionMap) -> u64 {
+    let limit = map.partition_count.min(MAX_PARTITIONS);
+    let mut mask = 0u64;
+    for part in map.partitions[..limit].iter().flatten() {
+        if part.kind == PartitionKind::Agent
+            && part.partition_id >= 1
+            && (part.partition_id as usize) <= MAX_AGENTS
+        {
+            mask |= 1u64 << (part.partition_id - 1);
+        }
+    }
+    mask
+}
+
+const fn is_agent_mapped(mask: u64, agent_id: u16) -> bool {
+    if agent_id == 0 || (agent_id as usize) > MAX_AGENTS {
+        return false;
+    }
+    (mask & (1u64 << (agent_id - 1))) != 0
 }
 
 const fn user_asid_slot(asid: u16) -> Option<usize> {
@@ -1104,6 +1694,31 @@ fn reclaim_user_lower_half<M: PageTableMemory>(mem: &mut M, root_hpa: FrameId) {
     }
 }
 
+fn reclaim_table_subtree<M: PageTableMemory>(mem: &mut M, table_hpa: FrameId, level: u8) {
+    let entries = if level == 4 {
+        USER_PML4_ENTRIES
+    } else {
+        ENTRIES_PER_TABLE
+    };
+    for idx in 0..entries {
+        if mem.live_count(table_hpa) == 0 {
+            break;
+        }
+        let entry = PageTableEntry(mem.read_entry(table_hpa, idx));
+        if !entry.is_present() {
+            continue;
+        }
+        if level > 1 && !entry.is_huge() {
+            let child = entry.addr();
+            reclaim_table_subtree(mem, child, level - 1);
+            mem.free_frame(child);
+        }
+        mem.write_entry(table_hpa, idx, 0);
+        let next = mem.live_count(table_hpa).saturating_sub(1);
+        mem.set_live_count(table_hpa, next);
+    }
+}
+
 fn reclaim_static_lower_half<M: PageTableMemory>(mem: &mut M, root_hpa: FrameId) {
     let has_entry_area =
         PageTableEntry(mem.read_entry(root_hpa, ENTRY_AREA_PML4_INDEX)).is_present();
@@ -1111,7 +1726,6 @@ fn reclaim_static_lower_half<M: PageTableMemory>(mem: &mut M, root_hpa: FrameId)
     if mem.live_count(root_hpa) <= target_live {
         return;
     }
-
     for i4 in 0..USER_PML4_ENTRIES {
         if mem.live_count(root_hpa) <= target_live {
             break;
@@ -1120,56 +1734,14 @@ fn reclaim_static_lower_half<M: PageTableMemory>(mem: &mut M, root_hpa: FrameId)
         if !pml4e.is_present() {
             continue;
         }
-        let pdpt_hpa = pml4e.addr();
         if !pml4e.is_huge() {
-            for i3 in 0..ENTRIES_PER_TABLE {
-                if mem.live_count(pdpt_hpa) == 0 {
-                    break;
-                }
-                let pdpte = PageTableEntry(mem.read_entry(pdpt_hpa, i3));
-                if !pdpte.is_present() {
-                    continue;
-                }
-                let pd_hpa = pdpte.addr();
-                if !pdpte.is_huge() {
-                    for i2 in 0..ENTRIES_PER_TABLE {
-                        if mem.live_count(pd_hpa) == 0 {
-                            break;
-                        }
-                        let pde = PageTableEntry(mem.read_entry(pd_hpa, i2));
-                        if !pde.is_present() {
-                            continue;
-                        }
-                        if !pde.is_huge() {
-                            let pt_hpa = pde.addr();
-                            for i1 in 0..ENTRIES_PER_TABLE {
-                                if mem.live_count(pt_hpa) == 0 {
-                                    break;
-                                }
-                                let pte = PageTableEntry(mem.read_entry(pt_hpa, i1));
-                                if pte.is_present() {
-                                    mem.write_entry(pt_hpa, i1, 0);
-                                    let c = mem.live_count(pt_hpa).saturating_sub(1);
-                                    mem.set_live_count(pt_hpa, c);
-                                }
-                            }
-                            mem.free_frame(pt_hpa);
-                        }
-                        mem.write_entry(pd_hpa, i2, 0);
-                        let c = mem.live_count(pd_hpa).saturating_sub(1);
-                        mem.set_live_count(pd_hpa, c);
-                    }
-                    mem.free_frame(pd_hpa);
-                }
-                mem.write_entry(pdpt_hpa, i3, 0);
-                let c = mem.live_count(pdpt_hpa).saturating_sub(1);
-                mem.set_live_count(pdpt_hpa, c);
-            }
-            mem.free_frame(pdpt_hpa);
+            let pdpt = pml4e.addr();
+            reclaim_table_subtree(mem, pdpt, 3);
+            mem.free_frame(pdpt);
         }
         mem.write_entry(root_hpa, i4, 0);
-        let c = mem.live_count(root_hpa).saturating_sub(1);
-        mem.set_live_count(root_hpa, c);
+        let next = mem.live_count(root_hpa).saturating_sub(1);
+        mem.set_live_count(root_hpa, next);
     }
 }
 
@@ -1185,12 +1757,14 @@ mod tests {
     extern crate std;
 
     use std::collections::BTreeMap;
+    use std::vec::Vec;
 
-    use crate::entry_area::{build_entry_area_pdpt, EntryAreaFrames, ENTRY_AREA_VA, STACK_PAGES};
-    use crate::page_table::{encode_static_leaf_2m, PTE_HUGE, PTE_NX, PTE_USER, PTE_WRITABLE};
-    use crate::partition_map::{
-        PtFramePool, AGENT_FIXED_KERNEL_MEM, MAX_P0_WORKERS, P0_PT_QUOTA_FRAMES,
+    use crate::entry_area::{build_entry_area_pdpt, EntryAreaFrames, ENTRY_AREA_VA};
+    use crate::page_table::{
+        encode_static_leaf_2m, pd_index, pdpt_index, pml4_index, pt_index, PTE_HUGE, PTE_NX,
+        PTE_USER, PTE_WRITABLE,
     };
+    use crate::partition_map::{PtFramePool, AGENT_FIXED_KERNEL_MEM, P0_PT_QUOTA_FRAMES};
 
     use super::*;
 
@@ -1298,7 +1872,6 @@ mod tests {
         let idt_hpa = next();
         let meta_hpa = next();
         let mut stack = || [next(), next(), next(), next()];
-        let _ = STACK_PAGES;
         EntryAreaFrames {
             trampoline_hpa,
             gdt_tss_hpa,
@@ -1313,7 +1886,8 @@ mod tests {
         }
     }
 
-    /// Valid map with sparse agent IDs `[1, 3]` (ID `2` intentionally absent).
+    /// Valid map with sparse agent IDs `[1, 3]` (ID `2` intentionally absent)
+    /// and a single Partition 0 worker core `0`.
     fn sparse_agent_map(
         agent_quota: u32,
         p0_quota: u32,
@@ -1370,6 +1944,60 @@ mod tests {
         }
     }
 
+    /// Valid map with 2 Partition 0 worker cores (`0` and `1`) and agents `1` and `2`.
+    fn two_worker_p0_map(p0_quota: u32) -> StaticPartitionMap {
+        let mut p0_worker_cores = [0u16; MAX_P0_WORKERS];
+        p0_worker_cores[0] = 0;
+        p0_worker_cores[1] = 1;
+
+        let agent_len = LARGE_PAGE_SIZE + AGENT_DMA_ARENA_SIZE + 2 * LARGE_PAGE_SIZE;
+        let mut partitions = [None; MAX_PARTITIONS];
+        partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(0x0800_0000, 8 * LARGE_PAGE_SIZE), // 16 MiB R_0
+            dma_offset: 0,
+            kernel_typed_len: 0,
+            core_id: 0,
+            p0_worker_id: 0,
+            pt_quota_frames: p0_quota,
+        });
+        partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(0x0A00_0000, agent_len),
+            dma_offset: LARGE_PAGE_SIZE,
+            kernel_typed_len: LARGE_PAGE_SIZE,
+            core_id: 2,
+            p0_worker_id: 0,
+            pt_quota_frames: 64,
+        });
+        partitions[2] = Some(PartitionSlice {
+            partition_id: 2,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(0x0E00_0000, agent_len),
+            dma_offset: LARGE_PAGE_SIZE,
+            kernel_typed_len: LARGE_PAGE_SIZE,
+            core_id: 3,
+            p0_worker_id: 1,
+            pt_quota_frames: 64,
+        });
+
+        let total_quota_bytes = ((p0_quota as u64) + 128) * PAGE_SIZE;
+        let pool_len = total_quota_bytes.div_ceil(LARGE_PAGE_SIZE) * LARGE_PAGE_SIZE;
+
+        StaticPartitionMap {
+            hv_reserved: HpaRange::new(0x0020_0000, 4 * LARGE_PAGE_SIZE),
+            swiotlb: HpaRange::new(0x00A0_0000, 4 * LARGE_PAGE_SIZE),
+            pt_pool: PtFramePool::new(HpaRange::new(0x04A0_0000, pool_len)),
+            p0_worker_cores,
+            p0_worker_count: 2,
+            total_cores: 4,
+            partitions,
+            partition_count: 3,
+        }
+    }
+
     #[test]
     fn agent_kernel_asid_16m_typed_mem_uses_8_leaf_pts_and_2m_rest() {
         let map = sparse_agent_map(2048, P0_PT_QUOTA_FRAMES, AGENT_FIXED_KERNEL_MEM);
@@ -1378,7 +2006,7 @@ mod tests {
         let mut mem = TestPtMem::new(4096);
         let ea_pdpt = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
             .expect("entry area build");
-        assert_eq!(mem.live_frames(), 3); // PDPT + PD + PT shared across core roots
+        assert_eq!(mem.live_frames(), 3);
 
         let layout = KernelTypedProtLayout {
             text_end: 4 * 1024 * 1024,
@@ -1386,25 +2014,24 @@ mod tests {
         };
         assert_eq!(layout.validate(AGENT_FIXED_KERNEL_MEM), Ok(()));
 
-        let mut space = PartitionAddressSpace::new_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
+        let space = PartitionAddressSpace::new_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
             layout.prot_for_gpa(gpa)
         })
         .expect("agent 1 kernel root");
 
         // 1 PML4 + 1 PDPT + 1 PD + 8 PT (for 16 MiB kernel typed mem) = 11 frames.
         assert_eq!(space.quota().used_frames(), 11);
-        assert_eq!(space.kernel_root().asid, 0);
-        assert_eq!(space.kernel_root().pcid, 0);
-        assert_eq!(
-            space.kernel_root().cr3_value(),
-            space.kernel_root().root_hpa
-        );
+        let kroot = space.agent_kernel_root().expect("agent kernel root");
+        assert_eq!(kroot.asid, 0);
+        assert_eq!(kroot.pcid, 0);
+        assert_eq!(kroot.cr3_value(), kroot.root_hpa);
+        assert_eq!(space.kernel_root(1), None);
+        assert_eq!(space.entry_area_pdpt_hpa(0), Some(ea_pdpt));
         assert_eq!(mem.live_frames(), 3 + 11);
 
-        let root = space.kernel_root().root_hpa;
+        let root = kroot.root_hpa;
         let agent1 = map.partition(1).expect("agent 1");
 
-        // .text is 4 KiB R-X U/S=1
         let (hpa, flags) = PageTableRoot::translate(&mem, root, 0x0).expect("text mapped");
         assert_eq!(hpa, agent1.hpa.base);
         assert_eq!(
@@ -1412,7 +2039,6 @@ mod tests {
             PTE_USER
         );
 
-        // .rodata is 4 KiB R-- NX U/S=1
         let (hpa, flags) = PageTableRoot::translate(&mem, root, 4 * 1024 * 1024).expect("rodata");
         assert_eq!(hpa, agent1.hpa.base + 4 * 1024 * 1024);
         assert_eq!(
@@ -1420,7 +2046,6 @@ mod tests {
             PTE_USER | PTE_NX
         );
 
-        // .data is 4 KiB RW- NX U/S=1
         let (hpa, flags) = PageTableRoot::translate(&mem, root, 6 * 1024 * 1024).expect("data");
         assert_eq!(hpa, agent1.hpa.base + 6 * 1024 * 1024);
         assert_eq!(
@@ -1428,7 +2053,6 @@ mod tests {
             PTE_USER | PTE_WRITABLE | PTE_NX
         );
 
-        // [STATIC_DMA_ARENA] is 2 MiB RW- NX U/S=1
         let dma_va = agent1.dma_offset;
         let (hpa, flags) = PageTableRoot::translate(&mem, root, dma_va).expect("dma mapped");
         assert_eq!(hpa, agent1.hpa.base + dma_va);
@@ -1437,7 +2061,6 @@ mod tests {
             PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE
         );
 
-        // [USER_AND_CACHE_UNTYPED] is 2 MiB RW- NX U/S=1
         let untyped_va = dma_va + AGENT_DMA_ARENA_SIZE;
         let (hpa, flags) =
             PageTableRoot::translate(&mem, root, untyped_va).expect("untyped mapped");
@@ -1447,24 +2070,20 @@ mod tests {
             PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE
         );
 
-        // Entry area passes invariants and translates as supervisor-only.
         assert_eq!(verify_entry_area_invariants(&mem, root), Ok(()));
         let (_, ea_flags) = PageTableRoot::translate(&mem, root, ENTRY_AREA_VA).expect("ea");
         assert_eq!(ea_flags & PTE_USER, 0);
 
-        // Isolation holds.
         assert_eq!(verify_partition_isolation(&mem, &map, &space), Ok(()));
         mem.assert_live_counts_exact();
 
         space.destroy_all(&mut mem);
-        assert_eq!(space.quota().used_frames(), 0);
-        assert_eq!(mem.live_frames(), 3); // shared entry area preserved
+        assert_eq!(mem.live_frames(), 3);
     }
 
     #[test]
-    fn sparse_ids_partition0_maps_r0_and_d1_d3_only() {
+    fn sparse_ids_partition0_maps_r0_and_d1_d3_and_strict_isolation_catches_corruptions() {
         let mut map = sparse_agent_map(64, 64, LARGE_PAGE_SIZE);
-        // Place agent 3's DMA after a 2 MiB gap to also cover split user_untyped mapping.
         if let Some(a3) = map.partitions[2].as_mut() {
             a3.dma_offset = LARGE_PAGE_SIZE * 2;
         }
@@ -1476,25 +2095,40 @@ mod tests {
 
         let mut set = AddressSpaceSet::new();
         let p0_root = set
-            .init_partition0(&mut mem, &map, ea_pdpt)
+            .init_partition0(&mut mem, &map, &[ea_pdpt], P0ProtLayout::data_only())
             .expect("p0 init")
-            .kernel_root();
+            .kernel_root(0)
+            .expect("p0 worker 0 root");
         let a1_root = set
             .init_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
                 split_code_data_prot(gpa, PAGE_SIZE * 16)
             })
             .expect("agent 1 init")
-            .kernel_root();
+            .agent_kernel_root()
+            .expect("a1 root");
         let a3_root = set
             .init_agent(&mut mem, &map, 3, ea_pdpt, |gpa| {
                 split_code_data_prot(gpa, PAGE_SIZE * 16)
             })
             .expect("agent 3 init")
-            .kernel_root();
+            .agent_kernel_root()
+            .expect("a3 root");
 
         assert_eq!(set.len(), 3);
         assert!(set.get(2).is_none());
         assert_eq!(set.verify_all_isolation(&mem, &map), Ok(()));
+
+        // Duplicate init uses dedicated error variant.
+        assert_eq!(
+            set.init_partition0(&mut mem, &map, &[ea_pdpt], P0ProtLayout::data_only())
+                .err(),
+            Some(AddressSpaceError::PartitionAlreadyInitialized { partition_id: 0 })
+        );
+        assert_eq!(
+            set.init_agent(&mut mem, &map, 1, ea_pdpt, |_| ProtFlags::READ)
+                .err(),
+            Some(AddressSpaceError::PartitionAlreadyInitialized { partition_id: 1 })
+        );
 
         // Verify agent 3's pre-DMA untyped gap is mapped 2 MiB RW- NX.
         let a3 = map.partition(3).expect("agent 3");
@@ -1503,55 +2137,86 @@ mod tests {
         assert_eq!(gap_hpa, a3.hpa.base + LARGE_PAGE_SIZE);
         assert_eq!(gap_flags & PTE_HUGE, PTE_HUGE);
 
-        // Verify Partition 0 maps R_0, D_1, and D_3 (and NOT gap ID 2).
+        // Astra 4991109948: p0_agent_dma_va returns None for unconfigured gap ID 2.
         let p0_space = set.get(0).expect("p0 space");
         let p0_slice = map.p0_slice().expect("p0 slice");
+        let p0_base = p0_space.p0_dma_window_base().expect("dma base");
+        assert_eq!(p0_space.p0_agent_dma_va(0), None);
+        assert_eq!(p0_space.p0_agent_dma_va(2), None);
+        assert_eq!(p0_space.p0_agent_dma_va(65), None);
+
+        let d1_va = p0_space.p0_agent_dma_va(1).expect("d1 mapped");
+        let d1_hpa = map.agent_dma_hpa(1).expect("d1 hpa");
         let (hpa, flags) = PageTableRoot::translate(&mem, p0_root.root_hpa, 0).expect("R_0 mapped");
         assert_eq!(hpa, p0_slice.hpa.base);
         assert_eq!(
             flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
             PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE
         );
-
-        let d1_va = p0_space.p0_agent_dma_va(1).expect("d1 va");
-        let d1_hpa = map.agent_dma_hpa(1).expect("d1 hpa");
+        let (hpa, flags) =
+            PageTableRoot::translate(&mem, p0_root.root_hpa, d1_va).expect("D_1 mapped");
+        assert_eq!(hpa, d1_hpa.base);
         assert_eq!(
-            PageTableRoot::translate(&mem, p0_root.root_hpa, d1_va).map(|(a, _)| a),
-            Some(d1_hpa.base)
+            flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
+            PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE
         );
 
-        let d2_va = p0_space.p0_agent_dma_va(2).expect("d2 va");
+        // Use pure arithmetic helper for negative translation check of gap ID 2.
+        let d2_va = p0_dma_window_va(p0_base, 2).expect("d2 slot arithmetic");
         assert_eq!(
             PageTableRoot::translate(&mem, p0_root.root_hpa, d2_va),
             None
         );
 
-        let d3_va = p0_space.p0_agent_dma_va(3).expect("d3 va");
+        let d3_va = p0_space.p0_agent_dma_va(3).expect("d3 mapped");
         let d3_hpa = map.agent_dma_hpa(3).expect("d3 hpa");
         assert_eq!(
             PageTableRoot::translate(&mem, p0_root.root_hpa, d3_va).map(|(a, _)| a),
             Some(d3_hpa.base)
         );
 
-        // Confirm zero private agent frames appear anywhere in Partition 0's lower half.
-        let private_a1_typed = map.partition(1).expect("agent 1").hpa.base;
-        let private_a1_untyped = d1_hpa.end().expect("d1 end");
-        let private_a3_typed = a3.hpa.base;
-        for va in (0..(d3_va + AGENT_DMA_ARENA_SIZE)).step_by(LARGE_PAGE_SIZE as usize) {
-            if let Some((phys, _)) = PageTableRoot::translate(&mem, p0_root.root_hpa, va) {
-                assert_ne!(phys, private_a1_typed);
-                assert_ne!(phys, private_a1_untyped);
-                assert_ne!(phys, private_a3_typed);
-            }
-        }
+        // Negative test 1: P0 D_1 window repointed at D_3 -> UnexpectedPhysicalMapping.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                p0_root.root_hpa,
+                d1_va,
+                d3_hpa.base,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, p0_space),
+            Err(IsolationError::UnexpectedPhysicalMapping {
+                partition_id: 0,
+                vaddr: d1_va,
+                expected_hpa: d1_hpa.base,
+                actual_hpa: d3_hpa.base,
+            })
+        );
+        // Restore D_1.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                p0_root.root_hpa,
+                d1_va,
+                d1_hpa.base,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+                true,
+            ),
+            Ok(())
+        );
 
-        // Verify isolation detector catches injected private-agent mapping in Partition 0.
+        // Negative test 2: private agent frame mapped in P0 -> AliasesAgentPrivateMemory.
+        let a1 = map.partition(1).expect("agent 1");
         assert_eq!(
             PageTableRoot::map_static_2m(
                 &mut mem,
                 p0_root.root_hpa,
                 d2_va,
-                private_a1_typed,
+                a1.hpa.base,
                 ProtFlags::READ.union(ProtFlags::WRITE),
                 true,
             ),
@@ -1562,18 +2227,94 @@ mod tests {
             Err(IsolationError::AliasesAgentPrivateMemory {
                 agent_id: 1,
                 vaddr: d2_va,
-                hpa: private_a1_typed,
+                hpa: a1.hpa.base,
             })
         );
 
-        // Confirm agent 1 root rejects accessing agent 3's slice via detector.
+        // Negative test 3: W+X 2 MiB leaf planted in agent 1 root -> WritableExecutableLeaf.
         let a1_space = set.get(1).expect("agent 1 space");
+        let a1_untyped_va = a1.dma_offset + AGENT_DMA_ARENA_SIZE;
+        let a1_untyped_hpa = a1.hpa.base + a1_untyped_va;
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                a1_root.root_hpa,
+                a1_untyped_va,
+                a1_untyped_hpa,
+                ProtFlags::READ
+                    .union(ProtFlags::WRITE)
+                    .union(ProtFlags::EXEC),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, a1_space),
+            Err(IsolationError::WritableExecutableLeaf {
+                vaddr: a1_untyped_va,
+            })
+        );
+
+        // Negative test 4: RW alias of agent 1 kernel text at untyped GPA -> UnexpectedPhysicalMapping.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                a1_root.root_hpa,
+                a1_untyped_va,
+                a1.hpa.base,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, a1_space),
+            Err(IsolationError::UnexpectedPhysicalMapping {
+                partition_id: 1,
+                vaddr: a1_untyped_va,
+                expected_hpa: a1_untyped_hpa,
+                actual_hpa: a1.hpa.base,
+            })
+        );
+
+        // Negative test 5: executable 2 MiB data leaf -> UnexpectedExecutableDataLeaf.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                a1_root.root_hpa,
+                a1_untyped_va,
+                a1_untyped_hpa,
+                ProtFlags::READ.union(ProtFlags::EXEC),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, a1_space),
+            Err(IsolationError::UnexpectedExecutableDataLeaf {
+                vaddr: a1_untyped_va,
+            })
+        );
+        // Restore untyped leaf to RW/NX.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                a1_root.root_hpa,
+                a1_untyped_va,
+                a1_untyped_hpa,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+                true,
+            ),
+            Ok(())
+        );
+
+        // Negative test 6: cross-agent mapping -> UnauthorizedPhysicalFrame.
         assert_eq!(
             PageTableRoot::map_static_2m(
                 &mut mem,
                 a1_root.root_hpa,
                 0x4000_0000,
-                private_a3_typed,
+                a3.hpa.base,
                 ProtFlags::READ,
                 true,
             ),
@@ -1584,12 +2325,44 @@ mod tests {
             Err(IsolationError::UnauthorizedPhysicalFrame {
                 partition_id: 1,
                 vaddr: 0x4000_0000,
-                hpa: private_a3_typed,
+                hpa: a3.hpa.base,
                 len: LARGE_PAGE_SIZE,
             })
         );
 
-        // Confirm detector catches upper-half PML4 mapping outside ENTRY_AREA_PML4_INDEX.
+        // Negative test 7: wrong leaf size (4 KiB inside untyped region) -> UnexpectedLeafSize.
+        let a3_pdpt = PageTableEntry(mem.read_entry(a3_root.root_hpa, pml4_index(0))).addr();
+        let a3_pd = PageTableEntry(mem.read_entry(a3_pdpt, pdpt_index(0))).addr();
+        let a3_untyped_va = a3.dma_offset + AGENT_DMA_ARENA_SIZE;
+        let saved_pde = mem.read_entry(a3_pd, pd_index(a3_untyped_va));
+        let fake_pt = mem.alloc_zeroed_frame().expect("fake pt");
+        mem.write_entry(
+            fake_pt,
+            pt_index(a3_untyped_va),
+            crate::page_table::encode_user_leaf_4k(
+                a3.hpa.base + a3_untyped_va,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+            ),
+        );
+        mem.set_live_count(fake_pt, 1);
+        mem.write_entry(
+            a3_pd,
+            pd_index(a3_untyped_va),
+            crate::page_table::encode_intermediate(fake_pt, true),
+        );
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, set.get(3).expect("agent 3")),
+            Err(IsolationError::UnexpectedLeafSize {
+                vaddr: a3_untyped_va,
+                is_huge: false,
+            })
+        );
+        mem.write_entry(a3_pd, pd_index(a3_untyped_va), saved_pde);
+        mem.write_entry(fake_pt, pt_index(a3_untyped_va), 0);
+        mem.set_live_count(fake_pt, 0);
+        mem.free_frame(fake_pt);
+
+        // Negative test 8: upper-half PML4 mapping outside ENTRY_AREA_PML4_INDEX.
         mem.write_entry(
             a3_root.root_hpa,
             300,
@@ -1611,11 +2384,153 @@ mod tests {
 
         set.destroy_all(&mut mem);
         assert!(set.is_empty());
-        assert_eq!(mem.live_frames(), 3); // only shared entry-area PDPT/PD/PT remain
+        assert_eq!(mem.live_frames(), 3);
     }
 
     #[test]
-    fn user_asids_1_to_63_create_reject_invalid_and_reclaim_all_frames() {
+    fn partition0_two_workers_with_wx_r0_prefix_and_shared_quota() {
+        let map = two_worker_p0_map(64);
+        assert_eq!(map.validate(), Ok(()));
+
+        let mut mem = TestPtMem::new(1024);
+        let ea0 = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
+            .expect("core 0 entry area");
+        let ea1 = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0034_0000))
+            .expect("core 1 entry area");
+        assert_eq!(mem.live_frames(), 6);
+
+        let r0_prot = P0ProtLayout {
+            typed_len: LARGE_PAGE_SIZE,
+            text_end: 512 * 1024,
+            rodata_end: 1024 * 1024,
+        };
+        assert_eq!(r0_prot.validate(8 * LARGE_PAGE_SIZE), Ok(()));
+
+        let p0 = PartitionAddressSpace::new_partition0(&mut mem, &map, &[ea0, ea1], r0_prot)
+            .expect("two-worker p0");
+        assert_eq!(p0.p0_worker_count(), 2);
+        assert_eq!(p0.agent_kernel_root(), None);
+        assert_eq!(p0.kernel_root(2), None);
+        assert_eq!(p0.entry_area_pdpt_hpa(0), Some(ea0));
+        assert_eq!(p0.entry_area_pdpt_hpa(1), Some(ea1));
+        assert_eq!(p0.entry_area_pdpt_hpa(2), None);
+
+        let r0 = p0.kernel_root(0).expect("worker 0 root").root_hpa;
+        let r1 = p0.kernel_root(1).expect("worker 1 root").root_hpa;
+        assert_ne!(r0, r1);
+
+        // Each worker root: PML4 + PDPT + PD + 1 PT (for 2 MiB typed_len) = 4 frames; 2 * 4 = 8 total.
+        assert_eq!(p0.quota().used_frames(), 8);
+        assert_eq!(mem.live_frames(), 6 + 8);
+
+        // Confirm each worker root links its own core's entry-area PDPT at PML4[511].
+        let p0_ea0 = PageTableEntry(mem.read_entry(r0, ENTRY_AREA_PML4_INDEX)).addr();
+        let p0_ea1 = PageTableEntry(mem.read_entry(r1, ENTRY_AREA_PML4_INDEX)).addr();
+        assert_eq!(p0_ea0, ea0);
+        assert_eq!(p0_ea1, ea1);
+
+        // Confirm W^X 4 KiB leaves in R_0 prefix + 2 MiB RW/NX remainder & D_k.
+        let p0_slice = map.p0_slice().expect("p0 slice");
+        let (hpa, flags) = PageTableRoot::translate(&mem, r0, 0).expect("p0 text");
+        assert_eq!(hpa, p0_slice.hpa.base);
+        assert_eq!(
+            flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
+            PTE_USER
+        );
+        let (_, ro_flags) = PageTableRoot::translate(&mem, r0, 512 * 1024).expect("p0 rodata");
+        assert_eq!(
+            ro_flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
+            PTE_USER | PTE_NX
+        );
+        let (_, data_flags) = PageTableRoot::translate(&mem, r0, 1024 * 1024).expect("p0 data");
+        assert_eq!(
+            data_flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
+            PTE_USER | PTE_WRITABLE | PTE_NX
+        );
+        let (_, rest_flags) = PageTableRoot::translate(&mem, r0, LARGE_PAGE_SIZE).expect("p0 2m");
+        assert_eq!(
+            rest_flags & (PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE),
+            PTE_USER | PTE_WRITABLE | PTE_NX | PTE_HUGE
+        );
+
+        assert_eq!(verify_partition_isolation(&mem, &map, &p0), Ok(()));
+        mem.assert_live_counts_exact();
+
+        // Rollback test: quota = 7 lets worker 0 succeed (4 frames) and fails worker 1 -> zero leak.
+        let tight_map = two_worker_p0_map(7);
+        assert_eq!(
+            PartitionAddressSpace::new_partition0(&mut mem, &tight_map, &[ea0, ea1], r0_prot).err(),
+            Some(AddressSpaceError::QuotaExhausted)
+        );
+        assert_eq!(mem.live_frames(), 6 + 8);
+
+        // Wrong worker entry-area count rejected.
+        assert_eq!(
+            PartitionAddressSpace::new_partition0(&mut mem, &map, &[ea0], r0_prot).err(),
+            Some(AddressSpaceError::InvalidWorkerEntryAreas {
+                expected: 2,
+                provided: 1,
+            })
+        );
+        // Duplicate worker entry-area PDPT rejected.
+        assert_eq!(
+            PartitionAddressSpace::new_partition0(&mut mem, &map, &[ea0, ea0], r0_prot).err(),
+            Some(AddressSpaceError::InvalidWorkerEntryAreas {
+                expected: 2,
+                provided: 2,
+            })
+        );
+
+        p0.destroy_all(&mut mem);
+        assert_eq!(mem.live_frames(), 6);
+    }
+
+    #[test]
+    fn destroy_partition_removes_slot_and_allows_reinitialization() {
+        let map = sparse_agent_map(64, 64, LARGE_PAGE_SIZE);
+        let mut mem = TestPtMem::new(1024);
+        let ea_pdpt = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
+            .expect("entry area build");
+        assert_eq!(mem.live_frames(), 3);
+
+        let mut set = AddressSpaceSet::new();
+        assert!(!set.destroy_partition(1, &mut mem));
+
+        let used_initial = set
+            .init_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
+                split_code_data_prot(gpa, PAGE_SIZE * 4)
+            })
+            .expect("init agent 1")
+            .quota()
+            .used_frames();
+        assert_eq!(used_initial, 4);
+        assert_eq!(mem.live_frames(), 3 + 4);
+
+        // Destroy removes slot completely (Astra 4991109951).
+        assert!(set.destroy_partition(1, &mut mem));
+        assert!(set.get(1).is_none());
+        assert_eq!(set.len(), 0);
+        assert_eq!(mem.live_frames(), 3);
+        mem.assert_live_counts_exact();
+
+        // Reinitialize same partition ID cleanly.
+        let used_reinit = set
+            .init_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
+                split_code_data_prot(gpa, PAGE_SIZE * 4)
+            })
+            .expect("reinit agent 1")
+            .quota()
+            .used_frames();
+        assert_eq!(used_reinit, used_initial);
+        assert_eq!(mem.live_frames(), 3 + 4);
+        assert_eq!(set.verify_all_isolation(&mem, &map), Ok(()));
+
+        set.destroy_all(&mut mem);
+        assert_eq!(mem.live_frames(), 3);
+    }
+
+    #[test]
+    fn user_asids_1_to_63_create_reject_invalid_and_reclaim_populated_asid() {
         let map = sparse_agent_map(128, 32, LARGE_PAGE_SIZE);
         let mut mem = TestPtMem::new(1024);
         let ea_pdpt = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
@@ -1626,9 +2541,8 @@ mod tests {
         })
         .expect("agent 1");
         let base_used = space.quota().used_frames();
-        assert_eq!(base_used, 4); // PML4 + PDPT + PD + 1 PT
+        assert_eq!(base_used, 4);
 
-        // Reject invalid ASIDs: 0 and 64.
         assert_eq!(
             space.create_user_asid(&mut mem, 0),
             Err(AddressSpaceError::InvalidAsid { asid: 0 })
@@ -1650,56 +2564,57 @@ mod tests {
             Err(AddressSpaceError::AsidNotActive { asid: 1 })
         );
 
-        // Allocate all 63 user ASIDs.
         for asid in 1..=MAX_USER_ASIDS {
             let root = space.create_user_asid(&mut mem, asid).expect("create asid");
             assert_eq!(root.asid, asid);
             assert_eq!(root.pcid, asid);
             assert_eq!(root.cr3_value(), root.root_hpa | u64::from(asid));
             assert_eq!(verify_entry_area_invariants(&mem, root.root_hpa), Ok(()));
-            // Lower half starts empty.
             assert_eq!(PageTableRoot::translate(&mem, root.root_hpa, 0x1000), None);
         }
         assert_eq!(space.active_user_asids(), 63);
         assert_eq!(space.quota().used_frames(), base_used + 63);
 
-        // Reject duplicate active ASID.
         assert_eq!(
             space.create_user_asid(&mut mem, 7),
             Err(AddressSpaceError::AsidAlreadyActive { asid: 7 })
         );
 
-        // Install user 4 KiB leaves into ASID 7 (low + near USER_VA_LIMIT) charged to quota.
+        // Populate ASID 7 across 4 disjoint PML4 subtrees and multiple leaves.
         let asid7 = space.user_root(7).expect("asid 7").root_hpa;
         let agent1 = map.partition(1).expect("agent 1");
         let leaf_hpa = agent1.hpa.base + agent1.dma_offset + AGENT_DMA_ARENA_SIZE;
+        let test_vas = [
+            0x4000,
+            0x5000,
+            0x20_0000,
+            PML4_SPAN + 0x1000,
+            100 * PML4_SPAN + 0x2000,
+            USER_VA_LIMIT - PAGE_SIZE,
+        ];
         {
             let mut tracked = QuotaTrackedMem::new(&mut mem, space.quota_mut());
-            assert_eq!(
-                PageTableRoot::map_4k(&mut tracked, asid7, 0x4000, leaf_hpa, ProtFlags::READ),
-                Ok(true)
-            );
-            assert_eq!(
-                PageTableRoot::map_4k(
-                    &mut tracked,
-                    asid7,
-                    USER_VA_LIMIT - PAGE_SIZE,
-                    leaf_hpa + PAGE_SIZE,
-                    ProtFlags::READ.union(ProtFlags::WRITE),
-                ),
-                Ok(true)
-            );
+            for (i, &va) in test_vas.iter().enumerate() {
+                assert_eq!(
+                    PageTableRoot::map_4k(
+                        &mut tracked,
+                        asid7,
+                        va,
+                        leaf_hpa + (i as u64) * PAGE_SIZE,
+                        ProtFlags::READ,
+                    ),
+                    Ok(true)
+                );
+            }
         }
-        // Two disjoint subtrees added 2 * (PDPT + PD + PT) = 6 frames.
-        assert_eq!(space.quota().used_frames(), base_used + 63 + 6);
+        // 4 PML4 subtrees -> 4 PDPT + 4 PD + 5 PT = 13 frames.
+        assert_eq!(space.quota().used_frames(), base_used + 63 + 13);
         assert_eq!(verify_partition_isolation(&mem, &map, &space), Ok(()));
 
-        // Tear down ASID 7 and confirm all 6 intermediate frames + PML4 are reclaimed.
         assert_eq!(space.destroy_user_asid(&mut mem, 7), Ok(asid7));
         assert_eq!(space.quota().used_frames(), base_used + 62);
         assert!(space.user_root(7).is_none());
 
-        // Tear down all remaining user ASIDs cleanly.
         for asid in 1..=MAX_USER_ASIDS {
             if asid != 7 {
                 assert!(space.destroy_user_asid(&mut mem, asid).is_ok());
@@ -1709,8 +2624,13 @@ mod tests {
         assert_eq!(space.quota().used_frames(), base_used);
         mem.assert_live_counts_exact();
 
-        // Partition 0 refuses user ASIDs.
-        let mut p0 = PartitionAddressSpace::new_partition0(&mut mem, &map, ea_pdpt).expect("p0");
+        let p0 = PartitionAddressSpace::new_partition0(
+            &mut mem,
+            &map,
+            &[ea_pdpt],
+            P0ProtLayout::data_only(),
+        );
+        let mut p0 = p0.expect("p0");
         assert_eq!(
             p0.create_user_asid(&mut mem, 1),
             Err(AddressSpaceError::UnsupportedForPartition0)
@@ -1726,27 +2646,74 @@ mod tests {
     }
 
     #[test]
-    fn quota_exhaustion_rolls_back_without_leaking_frames() {
-        let ea_frames = sample_entry_area_frames(0x0030_0000);
+    fn quota_exhaustion_and_midrange_invalid_prot_roll_back_zero_leaks() {
         let mut mem = TestPtMem::new(1024);
-        let ea_pdpt = build_entry_area_pdpt(&mut mem, &ea_frames).expect("entry area build");
+        let ea_pdpt = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
+            .expect("entry area build");
         assert_eq!(mem.live_frames(), 3);
 
-        // Agent 1 needs 4 frames (PML4 + PDPT + PD + 1 PT for 2 MiB typed mem).
-        // With quota = 3, it must fail with QuotaExhausted and leak zero frames.
         let small_quota_map = sparse_agent_map(3, 2, LARGE_PAGE_SIZE);
-        let err = PartitionAddressSpace::new_agent(&mut mem, &small_quota_map, 1, ea_pdpt, |gpa| {
-            split_code_data_prot(gpa, PAGE_SIZE)
-        });
-        assert_eq!(err, Err(AddressSpaceError::QuotaExhausted));
+        assert_eq!(
+            PartitionAddressSpace::new_agent(&mut mem, &small_quota_map, 1, ea_pdpt, |gpa| {
+                split_code_data_prot(gpa, PAGE_SIZE)
+            })
+            .err(),
+            Some(AddressSpaceError::QuotaExhausted)
+        );
         assert_eq!(mem.live_frames(), 3);
 
-        // Partition 0 needs 3 frames (PML4 + PDPT + PD). With quota = 2, rollback cleanly.
-        let p0_err = PartitionAddressSpace::new_partition0(&mut mem, &small_quota_map, ea_pdpt);
-        assert_eq!(p0_err, Err(AddressSpaceError::QuotaExhausted));
+        assert_eq!(
+            PartitionAddressSpace::new_partition0(
+                &mut mem,
+                &small_quota_map,
+                &[ea_pdpt],
+                P0ProtLayout::data_only(),
+            )
+            .err(),
+            Some(AddressSpaceError::QuotaExhausted)
+        );
         assert_eq!(mem.live_frames(), 3);
 
-        // Also test quota exhaustion on create_user_asid (quota = 4 fills exactly kernel root).
+        // Mid-range NONE and W+X callbacks roll back all already-installed pages.
+        let ok_map = sparse_agent_map(16, 16, LARGE_PAGE_SIZE);
+        let mid_gpa = 128 * PAGE_SIZE;
+        assert_eq!(
+            PartitionAddressSpace::new_agent(&mut mem, &ok_map, 1, ea_pdpt, |gpa| {
+                if gpa == mid_gpa {
+                    ProtFlags::READ
+                        .union(ProtFlags::WRITE)
+                        .union(ProtFlags::EXEC)
+                } else {
+                    ProtFlags::READ
+                }
+            })
+            .err(),
+            Some(AddressSpaceError::InvalidKernelProt {
+                gpa: mid_gpa,
+                prot: ProtFlags::READ
+                    .union(ProtFlags::WRITE)
+                    .union(ProtFlags::EXEC),
+            })
+        );
+        assert_eq!(mem.live_frames(), 3);
+
+        assert_eq!(
+            PartitionAddressSpace::new_agent(&mut mem, &ok_map, 1, ea_pdpt, |gpa| {
+                if gpa == mid_gpa {
+                    ProtFlags::NONE
+                } else {
+                    ProtFlags::READ
+                }
+            })
+            .err(),
+            Some(AddressSpaceError::InvalidKernelProt {
+                gpa: mid_gpa,
+                prot: ProtFlags::NONE,
+            })
+        );
+        assert_eq!(mem.live_frames(), 3);
+
+        // Quota exhaustion on create_user_asid leaves active count and frames untouched.
         let exact_map = sparse_agent_map(4, 3, LARGE_PAGE_SIZE);
         let mut space = PartitionAddressSpace::new_agent(&mut mem, &exact_map, 1, ea_pdpt, |gpa| {
             split_code_data_prot(gpa, PAGE_SIZE)
@@ -1761,33 +2728,44 @@ mod tests {
         assert_eq!(mem.live_frames(), before);
         assert_eq!(space.active_user_asids(), 0);
 
-        // Reject W+X and NONE kernel typed prot without leaking.
-        let ok_map = sparse_agent_map(16, 16, LARGE_PAGE_SIZE);
-        assert_eq!(
-            PartitionAddressSpace::new_agent(&mut mem, &ok_map, 1, ea_pdpt, |_| {
-                ProtFlags::READ
-                    .union(ProtFlags::WRITE)
-                    .union(ProtFlags::EXEC)
-            })
-            .err(),
-            Some(AddressSpaceError::InvalidKernelProt {
-                gpa: 0,
-                prot: ProtFlags::READ
-                    .union(ProtFlags::WRITE)
-                    .union(ProtFlags::EXEC),
-            })
-        );
-        assert_eq!(
-            PartitionAddressSpace::new_agent(&mut mem, &ok_map, 1, ea_pdpt, |_| ProtFlags::NONE)
-                .err(),
-            Some(AddressSpaceError::InvalidKernelProt {
-                gpa: 0,
-                prot: ProtFlags::NONE,
-            })
-        );
-
         space.destroy_all(&mut mem);
         assert_eq!(mem.live_frames(), 3);
         mem.assert_live_counts_exact();
+    }
+
+    #[test]
+    fn reference_64_agent_layout_builds_verifies_and_tears_down_cleanly() {
+        let map = StaticPartitionMap::reference_64_agent_layout(0x0010_0000_0000);
+        assert_eq!(map.validate(), Ok(()));
+
+        let mut mem = TestPtMem::new(200_000);
+        let mut core_eas = Vec::with_capacity(map.total_cores as usize);
+        for core in 0..(map.total_cores as u64) {
+            let frames = sample_entry_area_frames(0x0030_0000 + core * 0x0004_0000);
+            core_eas.push(build_entry_area_pdpt(&mut mem, &frames).expect("core entry area"));
+        }
+        let ea_frames_total = (map.total_cores as usize) * 3;
+        assert_eq!(mem.live_frames(), ea_frames_total);
+
+        let mut set = AddressSpaceSet::new();
+        let p0_eas = [core_eas[0], core_eas[1]];
+        set.init_partition0(&mut mem, &map, &p0_eas, P0ProtLayout::data_only())
+            .expect("p0 init");
+
+        for agent_id in 1..=MAX_AGENTS as u16 {
+            let core_id = map.partition(agent_id).expect("agent").core_id as usize;
+            set.init_agent(&mut mem, &map, agent_id, core_eas[core_id], |gpa| {
+                split_code_data_prot(gpa, 2 * 1024 * 1024)
+            })
+            .expect("agent init");
+        }
+
+        assert_eq!(set.len(), 65);
+        assert_eq!(set.verify_all_isolation(&mem, &map), Ok(()));
+        mem.assert_live_counts_exact();
+
+        set.destroy_all(&mut mem);
+        assert!(set.is_empty());
+        assert_eq!(mem.live_frames(), ea_frames_total);
     }
 }
