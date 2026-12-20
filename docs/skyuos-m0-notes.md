@@ -41,7 +41,15 @@ _Pending._
 
 ## WS04
 
-_Pending._
+- Branch: `gemini/WS04-hv-abi-hypercalls`
+- Scope: Added `crates/hv-abi/src/hypercall.rs` (re-exported from `src/lib.rs`) defining the agent hypercall ABI (`HvCallNumber` `0..=7`, `0x0100..` reserved for Partition 0 in `WS06`), `HvStatus`, `ProtFlags`, `MmuOpKind`, `MmuOp`, `MmuProgress`, `HvCall` with `SYSCALL` register encode/decode, `UserRegs` (160 B), `UserExitReason`, and `UserExitInfo` (24 B), plus layout tests (`size_of`, `align_of`, `offset_of!`). Amended `docs/skyuos-design.md` §3.2 (`†`).
+- Constants: `PAGE_SIZE = 4096`, `LARGE_PAGE_SIZE = 2 MiB`, `MMU_WORK_BUDGET = 64`, `USER_VA_LIMIT = 1 << 47`, `KERNEL_ASID = 0`, `MAX_USER_ASIDS = 63`, `MMU_OP_PROT_MASK = 0x7`, `MMU_OP_KIND_SHIFT = 8`, `MMU_OP_KIND_MASK = 0x300`.
+- Key ABI note: `HvCall::from_raw_regs` enforces framing only (call number, zero-extended narrow args, unused arg regs `== 0`, valid `ProtFlags`); semantic checks (`asid == 0`, `asid > MAX_USER_ASIDS`, `count > 64`, `gpa >= ram_len`) belong in the hypervisor dispatcher.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p hv-abi`
+  - `CARGO_BUILD_JOBS=2 cargo check -p hv-abi --target x86_64-unknown-none`
 
 ## WS05
 

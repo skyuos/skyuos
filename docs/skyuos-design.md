@@ -193,6 +193,34 @@ pub enum HvCall {
 
 **No double fetches.** Partition 0 maps every agent's `[STATIC_DMA_ARENA]` read-write and runs concurrently on other cores, so arena contents can change while `cvm-hv` reads them. `cvm-hv` copies the whole `MmuOp[count]` array into a per-core Ring-0 buffer before validating any op, and it validates and applies only that copy. It does the same for the `RunUserAsid` register frame, which it also checks before returning to user mode (§3.3). Partition 0 follows the same copy-then-validate rule for every record it reads from an agent's arena, including `SnapAck` and `virtio` descriptors.
 
+#### Hypercall Calling Convention
+
+Agent hypercalls enter `cvm-hv` via x86-64 `SYSCALL` (never passing arguments in `RCX` or `R11`, which hardware overwrites with the return `RIP` and `RFLAGS`). Call numbers `0..=7` belong to the agent ABI; `0x0100..` is reserved for the privileged Partition 0 interface. Fixed ABI constants in `crates/hv-abi` are `PAGE_SIZE = 4096`, `LARGE_PAGE_SIZE = 2 MiB`, `MMU_WORK_BUDGET = 64`, `USER_VA_LIMIT = 2^47`, `KERNEL_ASID = 0`, and `MAX_USER_ASIDS = 63`.
+
+| Call (`RAX`) | `RDI` (`arg0`) | `RSI` (`arg1`) | `RDX` (`arg2`) | `R10` (`arg3`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` `MmuMap` | `asid: u16` | `vaddr: u64` | `gpa: u64` | `prot: ProtFlags (u32)` |
+| `1` `MmuUnmap` | `asid: u16` | `vaddr: u64` | `len: u64` | `0` |
+| `2` `MmuBatch` | `asid: u16` | `batch_dma_off: u32` | `count: u16` | `0` |
+| `3` `RunUserAsid` | `asid: u16` | `regs_gpa: u64` | `0` | `0` |
+| `4` `DmaNotify` | `dev_queue_mask: u32` | `0` | `0` | `0` |
+| `5` `SetTimer` | `deadline_ns: u64` | `0` | `0` | `0` |
+| `6` `PollOrHalt` | `0` | `0` | `0` | `0` |
+| `7` `SnapCommitAck` | `ack_dma_off: u32` | `0` | `0` | `0` |
+
+Narrow arguments (`u16`/`u32`) are zero-extended; nonzero upper bits or nonzero unused argument registers are rejected with `EINVAL`. Unknown call numbers return `ENOSYS`.
+
+* **Outputs:** `RAX` always carries `HvStatus` zero-extended to `u64` (upper 32 bits are `0`).
+  * MMU calls (`MmuMap`, `MmuUnmap`, `MmuBatch`) return `RDX = MmuProgress.done as u64` (upper 32 bits `0`) and `RSI = MmuProgress.resume_vaddr`:
+    * `MmuMap`: `done = 1` on `HvStatus::Ok` (`0` on error), `resume_vaddr = 0`.
+    * `MmuBatch`: `done` = count of ops `[0, done)` applied before completion or stopping error, `resume_vaddr = 0`.
+    * `MmuUnmap`: `done = 0`, `resume_vaddr` = first unprocessed virtual address (`vaddr + len` when complete; `0` on pre-scan `EINVAL` when no range scanning occurred).
+  * `RunUserAsid`: `RDX`, `RSI`, and `RDI` carry `UserExitInfo` and the guest `UserRegs` frame at `regs_gpa` is updated in place **only when `RAX == HvStatus::Ok`**, with `RDX = (exit_reason as u64) | ((vector as u64) << 32)`, `RSI = fault_addr`, and `RDI = error_code`. On any error (`RAX != HvStatus::Ok`), `RDX = RSI = RDI = 0` and `UserRegs` is untouched; callers must check `RAX` before interpreting `RDX`, because `UserExitReason::Syscall == 0`.
+* **Clobbered / preserved registers:** Hardware clobbers `RCX` and `R11`. Caller-saved `RAX`, `RDI`, `RSI`, `RDX`, `R8`, `R9`, and `R10` are clobbered, and `cvm-hv` zeroes any unused caller-saved output register before returning. Callee-saved `RBX`, `RBP`, `R12..R15`, and `RSP` are preserved.
+* **`HvStatus` codes (`#[repr(u32)]`):** `Ok = 0`, `Eperm = 1`, `Eio = 5`, `Enomem = 12`, `Efault = 14`, `Ebusy = 16`, `Einval = 22`, `Enosys = 38`.
+* **`MmuOp.flags` bit layout (`u32`):** bits `0..3` hold `ProtFlags` (`READ = 1 << 0`, `WRITE = 1 << 1`, `EXEC = 1 << 2`, `NONE = 0`); bits `8..10` hold `MmuOpKind` (`Map = 1`, `Unmap = 2`, `Protect = 3`); all other bits and `MmuOp.pad` must be `0`. `vaddr` must be 4 KiB-aligned and `< USER_VA_LIMIT`; `Unmap` requires `gpa == 0` and `prot == 0`; `Map` and `Protect` require a 4 KiB-aligned `gpa`.
+* **`UserRegs` and `UserExitInfo`:** `UserRegs` (`#[repr(C)]`, 160 bytes) stores all 16 GPRs (`rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15`) followed by `rip`, `rflags`, `fs_base`, and `gs_base` (20 `u64` fields). `UserExitInfo` (`#[repr(C)]`, 24 bytes) carries `reason: u32` (`UserExitReason`: `Syscall = 0`, `PageFault = 1`, `Exception = 2`, `PendingEvent = 3`), `vector: u32`, `fault_addr: u64`, and `error_code: u64`.
+
 **Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate, small privileged interface that `cvm-hv` accepts only when the caller is Partition 0. It covers three operations: requesting attestation reports (§8.1), injecting event bits into an agent's `VcpuSharedState`, and submitting `L0_SWIOTLB` bounce I/O. No agent can reach it.
 
 ### 3.3 Four Machine Invariants Targeted for Verification in `cvm-hv`
