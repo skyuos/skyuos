@@ -267,7 +267,22 @@ _Pending._
 
 ## HV09
 
-_Pending._
+- Branch: `gemini/HV09-elf-loader`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs` (`HV08` carry-over):
+    - `AddressSpaceSet::verify_all_isolation` now checks `usize::from(space.partition_id()) == slot_idx` before invoking `verify_partition_isolation`.
+    - `verify_leaf_allowed` replaces `vaddr - dma_window_base` with `checked_sub`, returning `IsolationError::UnauthorizedPhysicalFrame` on underflow (e.g., if a caller passes a forged `dma_window_base > R_0.len`).
+    - Added unit tests `verify_all_isolation_rejects_slot_index_mismatch` and `verify_static_root_isolation_rejects_dma_window_base_underflow`.
+  - `crates/cvm-hv/src/elf_loader.rs` (explicitly re-exported from `crates/cvm-hv/src/lib.rs`, no glob; `#![no_std]`, zero heap):
+    - Pure safe ELF64 parser & validator (`validate_elf64` returning borrowed `ValidatedElf<'a>` with zero panics on untrusted bytes): checks magic `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT` (both `e_ident` and `e_version`), `ET_EXEC`, `EM_X86_64`, `e_ehsize >= 64`, `e_phentsize >= 56`, `e_phnum > 0`, checked `e_phoff + e_phnum * e_phentsize <= len`, and canonical user `e_entry < USER_VA_LIMIT`.
+    - `PT_LOAD` validation (up to `MAX_LOAD_SEGMENTS = 16`, non-`PT_LOAD` skipped): rejects `W+X` (`PF_W | PF_X`), empty permission mask, `p_filesz > p_memsz`, `p_memsz == 0`, checked `p_offset + p_filesz <= len`, checked canonical `p_vaddr + p_memsz <= USER_VA_LIMIT` (and page-rounded `page_end <= USER_VA_LIMIT`), non-power-of-two `p_align`, `(p_vaddr ^ p_offset) & (p_align - 1) != 0`, 4 KiB page-range overlaps across segments, zero `PT_LOAD` segments, and `e_entry` outside an executable `PT_LOAD` segment.
+    - Host-testable `PartitionRam` trait, pure safe little-endian `encode_boot_info_page` / `decode_boot_info_page` (with compile-time `offset_of!(BootInfo, ...)` checks and `BootInfo::validate()`), `ValidatedElf::prot_for_kernel_page` for direct composition with `HV08`'s `PartitionAddressSpace::new_agent`, `stage_elf_into_ram`, and `load_elf_image` (validates `PT_LOAD` and `BootInfo` confinement inside `[KERNEL_TYPED_MEM]` with non-overlap against `VcpuSharedState` and segments, maps `PT_LOAD` pages with exact W^X `U/S = 1` flags and `BootInfo` strictly `R--`/`NX` via `HV03`'s `PageTableRoot::map_4k` with full rollback on error before mutating RAM, zero-fills each full mapped page range covering BSS and sub-page padding, copies `p_filesz`, and writes the encoded `BootInfo` page).
+    - `build_cpl3_entry_frame` constructs the initial `CPL3` `IretqFrame` (`CS = 0x23`, `SS = 0x1B`, `RFLAGS = 0x202`, 16-byte-aligned nonzero canonical `RSP < USER_VA_LIMIT`) and validates it through `HV06`'s `validate_iretq_frame`.
+    - Bare-metal `enter_cpl3(entry_frame)` delegates to `HV06`'s `iretq_resume` on the currently active `CR3` without attempting an unsafe `mov cr3; call` across unmapped `cvm-hv` `.text`.
+  - Host unit tests cover valid multi-segment ELF64 (`R-X` `.text`, `R--` `.rodata`, `RW-` `.data` + BSS spanning 2 pages with sub-page offset and `0xAA` poison verification), `PT_NOTE` skipping, exact W^X & read-only `BootInfo` PTE flags, `prot_for_kernel_page`, malformed headers, `p_filesz > p_memsz`, integer overflows in `p_offset + p_filesz` and `p_vaddr + p_memsz`, `W+X`, alignment, page overlaps, non-exec `e_entry`, `TooManySegments`, `EmptySegment`, `EmptySegmentPermissions`, kernel-range `p_vaddr`, `BootInfo` round-trip/overlaps/bounds, mapping quota rollback leaving RAM untouched, `stage_elf_into_ram`, and `build_cpl3_entry_frame`.
+- Gotchas:
+  - `cvm-hv` `.text` lives in the boot identity map (`hv_cr3[c]`), not in guest roots; therefore `enter_cpl3` delegates to `HV06`'s `iretq_resume` on the active `CR3` and does **not** switch `CR3` itself. Full `CR3` switch + `RDI = boot_info_va` + GPR scrubbing + `IRETQ` must execute from `ENTRY_AREA_TRAMPOLINE_VA` (wired with `HV10`'s context switch).
+  - `cvm-hv`'s QEMU boot smoke binary is unchanged so `scripts/run-qemu-hv.sh` continues to print `BOOT_BANNER`, `ENTRY_AREA_BANNER`, and `SYSCALL_BANNER` and exit `33`.
 
 ## HV10
 
@@ -342,7 +357,18 @@ _Pending._
 
 ## IO02
 
-_Pending._
+- Branch: `gemini/IO02-device-ring`
+- Scope:
+  - `crates/partition0-io/src/device_ring.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation on the hot path):
+    - Reuses `hv_abi::VRING_*` layout constants (`desc` `+0x0000`, `avail` `+0x1000`, `used` `+0x2000`, 12 KiB `VIRTIO_QUEUE_META_SIZE`, `VRING_QUEUE_SIZE = 256`, `VRING_RING_MASK = 0xFF`) directly so `virtio-guest` and `partition0-io` share one ABI definition.
+    - Descriptor validation & copy-then-validate: `RawDesc` (`decode`, `validate`), `ValidatedDesc` (`is_writable`, `is_readable`), `DescriptorChain` (`new`, `clear`, `head`, `len`, `is_empty`, `as_slice`, `get`, `total_bytes`), `ChainError`, and `DeviceRingError`. Every descriptor is copied once into a private stack `[u8; 16]` via `runtime::copy_then_validate` before decoding/checking flags (`VRING_DESC_F_NEXT | VRING_DESC_F_WRITE` only; `VRING_DESC_F_INDIRECT` rejected), non-zero length, checked `(addr, len)` arithmetic against `data_region`, `arena.len()`, and `STATIC_DMA_ARENA_SIZE`, bounded chain length (`<= 256`), cycle detection, and in-flight aliasing using compact 256-bit `DescBitmap`s.
+    - Non-`Clone` `DeviceSplitRing` (`new`, `from_regions`, `reset`, `pop_avail_into`, `pop_avail`, `complete_used_deferred`, `should_notify_used`, `should_notify_pending_used`, `flush_used_notifications`, `flush_used_notifications_with_frame`, `notify_used_if_due`, `complete_used`, `complete_used_and_notify`, `complete_used_with_frame`, plus `EVENT_IDX` helpers `read_avail_idx`, `read_used_event`, `write_avail_event`, `arm_avail_event`, `has_pending_avail` for `IO03`). Rejects `partition_id == 0`, empty/unknown `event_mask` bits, unaligned/OOB ring metadata, and `data_region` empty/overflowing/OOB/overlapping the ring metadata slot. Maintains private shadow `chain_next` links and `in_flight_desc`/`in_flight_head` bitmaps so completion never re-reads guest-mutable DMA.
+    - Completion publishing & notification: `need_event(new_idx, old_idx, event_idx)` (`new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)`), `EventInjector` trait, and `P0FrameEventInjector` adapter over `P0Frame::inject_agent_event`. Writes `used.ring[slot]`, emits `fence(Ordering::Release)`, publishes wrapping `used.idx` with `Release`, emits `arena.fence_seq_cst()`, reads `avail.used_event`, and injects the event bit when due. Tracks `last_used_notified` and `unchecked_used_publications` (saturating at `FULL_IDX_WRAP = 65_536`) mirroring `VG02`: short-circuits with zero DMA/fences when `0`, forces notification (while preserving `fence_seq_cst` -> `read_used_event`) when saturated across a full `u16` wrap, and clears only after `read_used_event` and any required `inject_event` succeed.
+    - Unit tests (8 tests in `device_ring::tests`): `hv_abi` layout & constructor rejection matrix, mock guest <-> `DeviceSplitRing` <-> `MockP0Frame` round-trip, `TearingCountingArena` single-fetch TOCTOU & `used_idx -> fence_seq_cst -> used_event` ordering check, malformed/cyclic/indirect/unknown-flag/zero-len/overflow/OOB/too-long/aliasing/truncated-arena rejection + output zeroing + no in-flight leak, invalid `avail.idx` forward jump / backwards rejection, `need_event` & ring wrap-around across `u16::MAX -> 0` (single + batched deferred completion), post-publish `EventInjector` error retention (verifying `unchecked_used_publications` preserved), and full 65,536-wrap saturation regression (testing `flush_used_notifications`, `complete_used_and_notify`, `notify_used_if_due(0, 0)`, DMA/injector error retry retention, zero-op follow-up, and `reset`).
+- Gotchas:
+  - On `DeviceRingError::MalformedChain`, `pop_avail_into` zeroes `out`, leaves no descriptor from the rejected chain in flight, increments `dropped_chains`, and advances `last_avail_idx` past the poisoned `avail.ring` slot so workers cannot livelock.
+  - On `complete_used*` / `flush_used_notifications`, if reading `avail.used_event` or `EventInjector::inject_event` fails **after** `used.idx` has been published, `used_idx` remains advanced and the chain remains released while `unchecked_used_publications` stays preserved (including at `65_536`) so retries never drop a wakeup.
+  - `Cargo.toml` / `Cargo.lock` were intentionally left untouched (tests use a `MockGuestRing` directly over `hv_abi::VRING_*` constants to avoid parallel `Cargo.lock` conflicts).
 
 ## IO04
 

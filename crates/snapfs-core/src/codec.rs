@@ -335,7 +335,7 @@ pub fn encode_indirect_block(
 /// Worst-case LZ4 output buffer size required by `lz4_flex::block::compress_into`.
 const LZ4_SCRATCH_LEN: usize = lz4_flex::block::get_maximum_output_size(BLOCK_SIZE);
 
-fn encode_with_logical(
+pub(crate) fn encode_with_logical(
     plain: &[u8; BLOCK_SIZE],
     logical_blake3: [u8; 16],
     try_lz4: bool,
