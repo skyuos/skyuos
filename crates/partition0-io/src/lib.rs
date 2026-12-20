@@ -83,9 +83,9 @@ pub use upstream_blk::{
 };
 pub use volume_crypto::{
     derive_volume_xts_key, dual_check_enabled, FixedKeyTestProvider, VolumeCrypto,
-    VolumeCryptoError, VolumeDek, VolumeKeyTable, VolumeXtsKey, XtsAes256, XTS_AES_KEY_LEN,
-    XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN, XTS_HKDF_SALT,
-    XTS_KEY_LEN, XTS_SECTOR_SIZE,
+    VolumeCryptoError, VolumeDek, VolumeGuard, VolumeKeyTable, VolumeXtsKey, XtsAes256,
+    XTS_AES_KEY_LEN, XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN,
+    XTS_HKDF_SALT, XTS_KEY_LEN, XTS_SECTOR_SIZE,
 };
 
 #[cfg(test)]

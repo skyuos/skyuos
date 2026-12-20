@@ -412,14 +412,23 @@ pub fn derive_volume_xts_key(
 }
 
 type FaultHook<'a> = &'a mut dyn FnMut(usize, &mut [u8; XTS_BLOCK_LEN]);
+#[cfg(feature = "dual-check-crypto")]
+type TweakFaultHook<'a, 'b> = &'a mut (dyn FnMut(&mut [u8; XTS_BLOCK_LEN]) + 'b);
 
 struct XtsKeySchedule {
     data_cipher: Aes256,
     tweak_cipher: Aes256Enc,
+    /// Independently instantiated key schedules used only for the DFA
+    /// decrypt-and-compare verification pass so a fault in the forward `K1` or
+    /// `K2` schedule cannot silently mask itself.
+    #[cfg(feature = "dual-check-crypto")]
+    verify_data_cipher: aes::Aes256Dec,
+    #[cfg(feature = "dual-check-crypto")]
+    verify_tweak_cipher: Aes256Enc,
 }
 
-// Both `Aes256` and `Aes256Enc` (with `aes/zeroize`) wipe their expanded key
-// schedules via `zeroize::zeroize_flat_type` inside their `Drop` impls.
+// `Aes256`, `Aes256Enc`, and `Aes256Dec` (with `aes/zeroize`) wipe their
+// expanded key schedules via `zeroize::zeroize_flat_type` inside `Drop`.
 impl ZeroizeOnDrop for XtsKeySchedule {}
 
 /// IEEE P1619 XTS-AES-256 cipher instance with zeroizing key schedules and
@@ -444,10 +453,18 @@ impl XtsAes256 {
         k2.copy_from_slice(&key[XTS_AES_KEY_LEN..]);
         let data_cipher = Aes256::new((&*k1).into());
         let tweak_cipher = Aes256Enc::new((&*k2).into());
+        #[cfg(feature = "dual-check-crypto")]
+        let verify_data_cipher = aes::Aes256Dec::new((&*k1).into());
+        #[cfg(feature = "dual-check-crypto")]
+        let verify_tweak_cipher = Aes256Enc::new((&*k2).into());
         Self {
             schedule: Some(XtsKeySchedule {
                 data_cipher,
                 tweak_cipher,
+                #[cfg(feature = "dual-check-crypto")]
+                verify_data_cipher,
+                #[cfg(feature = "dual-check-crypto")]
+                verify_tweak_cipher,
             }),
             halted: false,
         }
@@ -494,7 +511,14 @@ impl XtsAes256 {
         tweak: u128,
         data: &mut [u8],
     ) -> Result<(), VolumeCryptoError> {
-        self.encrypt_data_unit_inner(tweak, data, None)
+        #[cfg(feature = "dual-check-crypto")]
+        {
+            self.encrypt_data_unit_inner(tweak, data, None, None)
+        }
+        #[cfg(not(feature = "dual-check-crypto"))]
+        {
+            self.encrypt_data_unit_inner(tweak, data, None)
+        }
     }
 
     /// Test/fault-injection variant of [`Self::encrypt_data_unit`].
@@ -512,7 +536,26 @@ impl XtsAes256 {
     where
         F: FnMut(usize, &mut [u8; XTS_BLOCK_LEN]),
     {
-        self.encrypt_data_unit_inner(tweak, data, Some(&mut fault_hook))
+        self.encrypt_data_unit_inner(tweak, data, Some(&mut fault_hook), None)
+    }
+
+    /// Test/fault-injection variant of [`Self::encrypt_data_unit`] that injects
+    /// a fault directly into the forward `K2`-encrypted tweak block before the
+    /// forward encryption pass.
+    ///
+    /// Proves that the independent verification tweak computation catches `K2`
+    /// / tweak-register faults. **For DFA fault-injection testing only.**
+    #[cfg(feature = "dual-check-crypto")]
+    pub fn encrypt_data_unit_with_tweak_fault_hook<F>(
+        &mut self,
+        tweak: u128,
+        data: &mut [u8],
+        mut tweak_fault_hook: F,
+    ) -> Result<(), VolumeCryptoError>
+    where
+        F: FnMut(&mut [u8; XTS_BLOCK_LEN]),
+    {
+        self.encrypt_data_unit_inner(tweak, data, None, Some(&mut tweak_fault_hook))
     }
 
     fn encrypt_data_unit_inner(
@@ -520,6 +563,7 @@ impl XtsAes256 {
         tweak: u128,
         data: &mut [u8],
         #[cfg(feature = "dual-check-crypto")] mut fault_hook: Option<FaultHook<'_>>,
+        #[cfg(feature = "dual-check-crypto")] tweak_fault_hook: Option<TweakFaultHook<'_, '_>>,
         #[cfg(not(feature = "dual-check-crypto"))] _fault_hook: Option<FaultHook<'_>>,
     ) -> Result<(), VolumeCryptoError> {
         if self.halted {
@@ -535,6 +579,18 @@ impl XtsAes256 {
         schedule
             .tweak_cipher
             .encrypt_block((&mut *tweak_bytes).into());
+
+        #[cfg(feature = "dual-check-crypto")]
+        let mut verify_tweak = {
+            if let Some(hook) = tweak_fault_hook {
+                hook(&mut tweak_bytes);
+            }
+            let mut vt = Zeroizing::new(tweak.to_le_bytes());
+            schedule
+                .verify_tweak_cipher
+                .encrypt_block((&mut *vt).into());
+            vt
+        };
 
         #[cfg(feature = "dual-check-crypto")]
         let mut diff = 0u8;
@@ -553,11 +609,15 @@ impl XtsAes256 {
                 if let Some(hook) = fault_hook.as_deref_mut() {
                     hook(block_idx, block);
                 }
+                diff |= ct_diff(&*tweak_bytes, &*verify_tweak);
                 let mut recovered = Zeroizing::new(*block);
-                xor_block(&mut recovered, &tweak_bytes);
-                schedule.data_cipher.decrypt_block((&mut *recovered).into());
-                xor_block(&mut recovered, &tweak_bytes);
+                xor_block(&mut recovered, &verify_tweak);
+                schedule
+                    .verify_data_cipher
+                    .decrypt_block((&mut *recovered).into());
+                xor_block(&mut recovered, &verify_tweak);
                 diff |= ct_diff(&*orig, &*recovered);
+                gf128_mul_alpha(&mut verify_tweak);
             }
             #[cfg(not(feature = "dual-check-crypto"))]
             let _ = block_idx;
@@ -612,7 +672,14 @@ impl XtsAes256 {
         start_block_lba: u64,
         data: &mut [u8],
     ) -> Result<(), VolumeCryptoError> {
-        self.encrypt_blocks_inner(start_block_lba, data, None)
+        #[cfg(feature = "dual-check-crypto")]
+        {
+            self.encrypt_blocks_inner(start_block_lba, data, None, None)
+        }
+        #[cfg(not(feature = "dual-check-crypto"))]
+        {
+            self.encrypt_blocks_inner(start_block_lba, data, None)
+        }
     }
 
     /// Test/fault-injection variant of [`Self::encrypt_blocks`].
@@ -630,7 +697,23 @@ impl XtsAes256 {
     where
         F: FnMut(usize, &mut [u8; XTS_BLOCK_LEN]),
     {
-        self.encrypt_blocks_inner(start_block_lba, data, Some(&mut fault_hook))
+        self.encrypt_blocks_inner(start_block_lba, data, Some(&mut fault_hook), None)
+    }
+
+    /// Test/fault-injection variant of [`Self::encrypt_blocks`] that injects a
+    /// fault into the forward `K2`-encrypted tweak block for each 4 KiB unit.
+    /// **For DFA fault-injection testing only.**
+    #[cfg(feature = "dual-check-crypto")]
+    pub fn encrypt_blocks_with_tweak_fault_hook<F>(
+        &mut self,
+        start_block_lba: u64,
+        data: &mut [u8],
+        mut tweak_fault_hook: F,
+    ) -> Result<(), VolumeCryptoError>
+    where
+        F: FnMut(&mut [u8; XTS_BLOCK_LEN]),
+    {
+        self.encrypt_blocks_inner(start_block_lba, data, None, Some(&mut tweak_fault_hook))
     }
 
     fn encrypt_blocks_inner(
@@ -638,6 +721,7 @@ impl XtsAes256 {
         start_block_lba: u64,
         data: &mut [u8],
         mut fault_hook: Option<FaultHook<'_>>,
+        #[cfg(feature = "dual-check-crypto")] mut tweak_fault_hook: Option<TweakFaultHook<'_, '_>>,
     ) -> Result<(), VolumeCryptoError> {
         if self.halted {
             return Err(VolumeCryptoError::CryptoHalted);
@@ -664,7 +748,8 @@ impl XtsAes256 {
                         }
                     });
                     let hook_ref = adapted.as_mut().map(|f| f as FaultHook<'_>);
-                    self.encrypt_data_unit_inner(u128::from(lba), unit, hook_ref)
+                    let tweak_ref = tweak_fault_hook.as_deref_mut();
+                    self.encrypt_data_unit_inner(u128::from(lba), unit, hook_ref, tweak_ref)
                 }
                 #[cfg(not(feature = "dual-check-crypto"))]
                 {
@@ -810,19 +895,30 @@ impl<K: VolumeKeyTable> VolumeCrypto<K> {
         self.key_table
     }
 
-    /// Derives a per-volume [`XtsAes256`] handle for `volume_id`.
-    ///
-    /// Hot-path callers (such as `IO09`) may hold the handle for the duration
-    /// of a single batch sweep and drop it afterward; if a dual-check mismatch
-    /// occurs on the handle, callers should also invoke
-    /// [`Self::halt_and_zeroize`] on this engine.
-    pub fn open_volume(&self, volume_id: u64) -> Result<XtsAes256, VolumeCryptoError> {
+    fn derive_cipher(&self, volume_id: u64) -> Result<XtsAes256, VolumeCryptoError> {
         if self.is_halted() {
             return Err(VolumeCryptoError::CryptoHalted);
         }
         let dek = self.key_table.get_volume_dek(volume_id)?;
         let xts_key = derive_volume_xts_key(dek.as_bytes(), volume_id)?;
         Ok(XtsAes256::from_volume_key(&xts_key))
+    }
+
+    /// Opens a scoped, borrowing [`VolumeGuard`] for `volume_id` so hot-path
+    /// callers (such as `IO09`) can reuse one derived XTS key schedule across a
+    /// sweep without ever detaching from the engine's global halt/zeroize latch.
+    ///
+    /// Any [`VolumeCryptoError::DualCheckMismatch`] observed through the guard
+    /// immediately zeroizes the guard's key schedule, calls
+    /// [`VolumeKeyTable::halt_and_zeroize`], and latches this engine halted
+    /// across all volumes.
+    pub fn open_volume(&mut self, volume_id: u64) -> Result<VolumeGuard<'_, K>, VolumeCryptoError> {
+        let cipher = self.derive_cipher(volume_id)?;
+        Ok(VolumeGuard {
+            crypto: self,
+            volume_id,
+            cipher,
+        })
     }
 
     /// Encrypts one or more 4 KiB blocks for `volume_id` in place.
@@ -832,15 +928,8 @@ impl<K: VolumeKeyTable> VolumeCrypto<K> {
         start_block_lba: u64,
         data: &mut [u8],
     ) -> Result<(), VolumeCryptoError> {
-        let mut cipher = self.open_volume(volume_id)?;
-        let res = cipher.encrypt_blocks(start_block_lba, data);
-        if matches!(
-            res,
-            Err(VolumeCryptoError::DualCheckMismatch | VolumeCryptoError::CryptoHalted)
-        ) {
-            self.halt_and_zeroize();
-        }
-        res
+        let mut guard = self.open_volume(volume_id)?;
+        guard.encrypt_blocks(start_block_lba, data)
     }
 
     /// Test/fault-injection variant of [`Self::encrypt_blocks`].
@@ -857,15 +946,27 @@ impl<K: VolumeKeyTable> VolumeCrypto<K> {
     where
         F: FnMut(usize, &mut [u8; XTS_BLOCK_LEN]),
     {
-        let mut cipher = self.open_volume(volume_id)?;
-        let res = cipher.encrypt_blocks_with_fault_hook(start_block_lba, data, fault_hook);
-        if matches!(
-            res,
-            Err(VolumeCryptoError::DualCheckMismatch | VolumeCryptoError::CryptoHalted)
-        ) {
-            self.halt_and_zeroize();
-        }
-        res
+        let mut guard = self.open_volume(volume_id)?;
+        guard.encrypt_blocks_with_fault_hook(start_block_lba, data, fault_hook)
+    }
+
+    /// Test/fault-injection variant of [`Self::encrypt_blocks`] that corrupts
+    /// the forward `K2`-encrypted tweak block before encryption.
+    ///
+    /// **For DFA fault-injection testing only.**
+    #[cfg(feature = "dual-check-crypto")]
+    pub fn encrypt_blocks_with_tweak_fault_hook<F>(
+        &mut self,
+        volume_id: u64,
+        start_block_lba: u64,
+        data: &mut [u8],
+        tweak_fault_hook: F,
+    ) -> Result<(), VolumeCryptoError>
+    where
+        F: FnMut(&mut [u8; XTS_BLOCK_LEN]),
+    {
+        let mut guard = self.open_volume(volume_id)?;
+        guard.encrypt_blocks_with_tweak_fault_hook(start_block_lba, data, tweak_fault_hook)
     }
 
     /// Decrypts one or more 4 KiB blocks for `volume_id` in place.
@@ -875,7 +976,7 @@ impl<K: VolumeKeyTable> VolumeCrypto<K> {
         start_block_lba: u64,
         data: &mut [u8],
     ) -> Result<(), VolumeCryptoError> {
-        let cipher = self.open_volume(volume_id)?;
+        let cipher = self.derive_cipher(volume_id)?;
         cipher.decrypt_blocks(start_block_lba, data)
     }
 
@@ -908,6 +1009,177 @@ impl<K: VolumeKeyTable + fmt::Debug> fmt::Debug for VolumeCrypto<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VolumeCrypto")
             .field("key_table", &self.key_table)
+            .field("halted", &self.is_halted())
+            .finish()
+    }
+}
+
+/// Scoped, borrowing handle returned by [`VolumeCrypto::open_volume`].
+///
+/// Reuses one derived [`XtsAes256`] key schedule for the duration of a single
+/// volume sweep while guaranteeing that any dual-check failure immediately
+/// zeroizes the schedule, calls [`VolumeKeyTable::halt_and_zeroize`], and
+/// latches the parent [`VolumeCrypto`] halted across all volumes.
+pub struct VolumeGuard<'a, K: VolumeKeyTable> {
+    crypto: &'a mut VolumeCrypto<K>,
+    volume_id: u64,
+    cipher: XtsAes256,
+}
+
+impl<K: VolumeKeyTable> VolumeGuard<'_, K> {
+    /// Returns the `volume_id` bound to this guard.
+    #[inline]
+    #[must_use]
+    pub const fn volume_id(&self) -> u64 {
+        self.volume_id
+    }
+
+    /// Returns `true` if this guard or its parent engine has latched halted.
+    #[inline]
+    #[must_use]
+    pub fn is_halted(&self) -> bool {
+        self.cipher.is_halted() || self.crypto.is_halted()
+    }
+
+    /// Returns `true` if live AES key schedules are still held.
+    #[inline]
+    #[must_use]
+    pub const fn has_key_material(&self) -> bool {
+        self.cipher.has_key_material()
+    }
+
+    /// Immediately zeroizes this guard's schedules and halts the parent engine
+    /// and backing [`VolumeKeyTable`].
+    pub fn halt_and_zeroize(&mut self) {
+        self.cipher.halt_and_zeroize();
+        self.crypto.halt_and_zeroize();
+    }
+
+    fn propagate_halt(
+        &mut self,
+        res: Result<(), VolumeCryptoError>,
+    ) -> Result<(), VolumeCryptoError> {
+        if matches!(
+            res,
+            Err(VolumeCryptoError::DualCheckMismatch | VolumeCryptoError::CryptoHalted)
+        ) {
+            self.halt_and_zeroize();
+        }
+        res
+    }
+
+    /// Encrypts one or more 4 KiB blocks for [`Self::volume_id`] in place.
+    pub fn encrypt_blocks(
+        &mut self,
+        start_block_lba: u64,
+        data: &mut [u8],
+    ) -> Result<(), VolumeCryptoError> {
+        if self.is_halted() {
+            self.halt_and_zeroize();
+            return Err(VolumeCryptoError::CryptoHalted);
+        }
+        let res = self.cipher.encrypt_blocks(start_block_lba, data);
+        self.propagate_halt(res)
+    }
+
+    /// Test/fault-injection variant of [`Self::encrypt_blocks`].
+    ///
+    /// **For DFA fault-injection testing only.**
+    #[cfg(feature = "dual-check-crypto")]
+    pub fn encrypt_blocks_with_fault_hook<F>(
+        &mut self,
+        start_block_lba: u64,
+        data: &mut [u8],
+        fault_hook: F,
+    ) -> Result<(), VolumeCryptoError>
+    where
+        F: FnMut(usize, &mut [u8; XTS_BLOCK_LEN]),
+    {
+        if self.is_halted() {
+            self.halt_and_zeroize();
+            return Err(VolumeCryptoError::CryptoHalted);
+        }
+        let res = self
+            .cipher
+            .encrypt_blocks_with_fault_hook(start_block_lba, data, fault_hook);
+        self.propagate_halt(res)
+    }
+
+    /// Test/fault-injection variant of [`Self::encrypt_blocks`] that corrupts
+    /// the forward `K2`-encrypted tweak block before encryption.
+    ///
+    /// **For DFA fault-injection testing only.**
+    #[cfg(feature = "dual-check-crypto")]
+    pub fn encrypt_blocks_with_tweak_fault_hook<F>(
+        &mut self,
+        start_block_lba: u64,
+        data: &mut [u8],
+        tweak_fault_hook: F,
+    ) -> Result<(), VolumeCryptoError>
+    where
+        F: FnMut(&mut [u8; XTS_BLOCK_LEN]),
+    {
+        if self.is_halted() {
+            self.halt_and_zeroize();
+            return Err(VolumeCryptoError::CryptoHalted);
+        }
+        let res = self.cipher.encrypt_blocks_with_tweak_fault_hook(
+            start_block_lba,
+            data,
+            tweak_fault_hook,
+        );
+        self.propagate_halt(res)
+    }
+
+    /// Decrypts one or more 4 KiB blocks for [`Self::volume_id`] in place.
+    pub fn decrypt_blocks(
+        &mut self,
+        start_block_lba: u64,
+        data: &mut [u8],
+    ) -> Result<(), VolumeCryptoError> {
+        if self.is_halted() {
+            self.halt_and_zeroize();
+            return Err(VolumeCryptoError::CryptoHalted);
+        }
+        let res = self.cipher.decrypt_blocks(start_block_lba, data);
+        self.propagate_halt(res)
+    }
+
+    /// Encrypts an 8-sector-aligned buffer for [`Self::volume_id`] in place.
+    pub fn encrypt_sectors(
+        &mut self,
+        start_sector: u64,
+        data: &mut [u8],
+    ) -> Result<(), VolumeCryptoError> {
+        let start_block_lba = sector_to_block_lba(start_sector)?;
+        self.encrypt_blocks(start_block_lba, data)
+    }
+
+    /// Decrypts an 8-sector-aligned buffer for [`Self::volume_id`] in place.
+    pub fn decrypt_sectors(
+        &mut self,
+        start_sector: u64,
+        data: &mut [u8],
+    ) -> Result<(), VolumeCryptoError> {
+        let start_block_lba = sector_to_block_lba(start_sector)?;
+        self.decrypt_blocks(start_block_lba, data)
+    }
+}
+
+impl<K: VolumeKeyTable> Drop for VolumeGuard<'_, K> {
+    fn drop(&mut self) {
+        if self.cipher.is_halted() {
+            self.crypto.halt_and_zeroize();
+        }
+        self.cipher.halt_and_zeroize();
+    }
+}
+
+impl<K: VolumeKeyTable> fmt::Debug for VolumeGuard<'_, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VolumeGuard")
+            .field("volume_id", &self.volume_id)
+            .field("has_key_material", &self.has_key_material())
             .field("halted", &self.is_halted())
             .finish()
     }
@@ -1533,5 +1805,104 @@ mod tests {
         assert_ne!(buf, orig);
         crypto.decrypt_blocks(5, 0, &mut buf).expect("decrypt");
         assert_eq!(buf, orig);
+    }
+
+    #[cfg(feature = "dual-check-crypto")]
+    #[test]
+    fn dual_check_tweak_fault_zeroizes_and_halts() {
+        // 1. Direct XtsAes256 tweak-encryption fault detection.
+        let mut cipher = XtsAes256::new(&sequential_key());
+        let mut unit = [0x55u8; XTS_DATA_UNIT_SIZE];
+        let err = cipher
+            .encrypt_data_unit_with_tweak_fault_hook(77, &mut unit, |tweak_blk| {
+                tweak_blk[0] ^= 0x01;
+            })
+            .unwrap_err();
+        assert_eq!(err, VolumeCryptoError::DualCheckMismatch);
+        assert!(unit.iter().all(|&b| b == 0), "output buffer zeroized");
+        assert!(cipher.is_halted());
+        assert!(!cipher.has_key_material());
+        assert_eq!(
+            cipher.encrypt_data_unit(77, &mut unit).unwrap_err(),
+            VolumeCryptoError::CryptoHalted
+        );
+
+        // 2. VolumeCrypto tweak fault halts engine and zeroizes VolumeKeyTable.
+        let mut provider = FixedKeyTestProvider::new([0x66u8; XTS_DEK_LEN]).expect("provider");
+        provider
+            .insert_volume(301, [0x77u8; XTS_DEK_LEN])
+            .expect("insert 301");
+        let mut crypto = VolumeCrypto::new(provider);
+        let mut buf = vec![0x88u8; XTS_DATA_UNIT_SIZE * 2];
+        let mut call = 0usize;
+        let err = crypto
+            .encrypt_blocks_with_tweak_fault_hook(301, 4, &mut buf, |tweak_blk| {
+                call += 1;
+                if call == 2 {
+                    tweak_blk[15] ^= 0x80;
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err, VolumeCryptoError::DualCheckMismatch);
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(crypto.is_halted());
+        assert!(crypto.key_table().is_halted());
+        assert!(!crypto.key_table().has_live_keys());
+        assert_eq!(
+            crypto.encrypt_blocks(302, 0, &mut buf).unwrap_err(),
+            VolumeCryptoError::CryptoHalted
+        );
+    }
+
+    #[cfg(feature = "dual-check-crypto")]
+    #[test]
+    fn dual_check_volume_guard_mismatch_halts_engine_globally() {
+        let mut provider = FixedKeyTestProvider::new([0x12u8; XTS_DEK_LEN]).expect("provider");
+        provider
+            .insert_volume(101, [0x34u8; XTS_DEK_LEN])
+            .expect("insert 101");
+        provider
+            .insert_volume(202, [0x56u8; XTS_DEK_LEN])
+            .expect("insert 202");
+        let mut crypto = VolumeCrypto::new(provider);
+
+        let mut buf = vec![0xaau8; XTS_DATA_UNIT_SIZE];
+        {
+            let mut guard = crypto.open_volume(101).expect("open 101");
+            assert_eq!(guard.volume_id(), 101);
+            assert!(guard.has_key_material());
+            let err = guard
+                .encrypt_blocks_with_fault_hook(3, &mut buf, |idx, blk| {
+                    if idx == 5 {
+                        blk[2] ^= 0x04;
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err, VolumeCryptoError::DualCheckMismatch);
+            assert!(buf.iter().all(|&b| b == 0));
+            assert!(guard.is_halted());
+            assert!(!guard.has_key_material());
+            assert_eq!(
+                guard.encrypt_blocks(3, &mut buf).unwrap_err(),
+                VolumeCryptoError::CryptoHalted
+            );
+        }
+
+        // Dropping the guard leaves the parent engine and VolumeKeyTable halted.
+        assert!(crypto.is_halted());
+        assert!(crypto.key_table().is_halted());
+        assert!(!crypto.key_table().has_live_keys());
+        assert_eq!(
+            crypto.open_volume(202).unwrap_err(),
+            VolumeCryptoError::CryptoHalted
+        );
+        assert_eq!(
+            crypto.encrypt_blocks(202, 0, &mut buf).unwrap_err(),
+            VolumeCryptoError::CryptoHalted
+        );
+        assert_eq!(
+            crypto.decrypt_blocks(202, 0, &mut buf).unwrap_err(),
+            VolumeCryptoError::CryptoHalted
+        );
     }
 }
