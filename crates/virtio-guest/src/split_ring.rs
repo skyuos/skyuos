@@ -935,6 +935,10 @@ fn zero_queue_slot<D: UntypedSliceOps>(base_offset: usize, dma: &D) -> Result<()
     Ok(())
 }
 
+#[cfg(kani)]
+#[path = "kani_harnesses.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     extern crate std;
