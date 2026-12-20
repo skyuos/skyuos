@@ -422,8 +422,38 @@ impl MeasuredRegion {
     }
 }
 
-/// Trusted descriptor of the immutable measured Partition 0 launch-image region
-/// and its pinned SHA-256 integrity digest (design §8.1).
+/// Trusted, opaque descriptor of the immutable measured Partition 0 launch-image
+/// region and its pinned SHA-256 integrity digest (design §8.1).
+///
+/// External callers cannot construct this type directly from raw addresses,
+/// stack/heap buffers, or leaked allocations; outside `#[cfg(test)]`, the only
+/// constructors are the bare-metal linker-authenticated helpers
+/// `measured_p0_descriptor_from_linker` and `embedded_p0_bytes_from_linker`,
+/// which validate read-only `.rodata` containment, `.data`/`.bss` disjointness,
+/// and [`StaticPartitionMap`] `hv_reserved`/RAM isolation.
+///
+/// ```compile_fail
+/// use cvm_hv::{sha256_digest, MeasuredP0Descriptor, MeasuredRegion};
+/// let buf = Box::leak(vec![0u8; 4096].into_boxed_slice());
+/// let reg = MeasuredRegion::from_slice(buf).unwrap();
+/// let _ = MeasuredP0Descriptor::new(reg, reg, sha256_digest(buf));
+/// ```
+///
+/// ```compile_fail
+/// use cvm_hv::{sha256_digest, MeasuredP0Descriptor};
+/// let buf: &'static [u8] = Box::leak(vec![0u8; 4096].into_boxed_slice());
+/// let _ = MeasuredP0Descriptor::from_static_slice(buf, sha256_digest(buf));
+/// ```
+///
+/// ```compile_fail
+/// use cvm_hv::{MeasuredP0Descriptor, MeasuredRegion};
+/// let reg = MeasuredRegion::new(0x1000, 0x2000).unwrap();
+/// let _ = MeasuredP0Descriptor {
+///     rodata_region: reg,
+///     p0_region: reg,
+///     expected_digest: [0; 32],
+/// };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeasuredP0Descriptor {
     rodata_region: MeasuredRegion,
@@ -432,9 +462,10 @@ pub struct MeasuredP0Descriptor {
 }
 
 impl MeasuredP0Descriptor {
-    /// Constructs a descriptor, verifying that `p0_region` lies strictly within
-    /// the read-only `rodata_region`.
-    pub const fn new(
+    /// Private constructor used strictly by `arch::measured_p0_descriptor_from_linker`
+    /// and unit tests after verifying read-only launch-image provenance.
+    #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+    const fn new(
         rodata_region: MeasuredRegion,
         p0_region: MeasuredRegion,
         expected_digest: P0ImageDigest,
@@ -449,9 +480,10 @@ impl MeasuredP0Descriptor {
         })
     }
 
-    /// Constructs a descriptor bound to an immutable `'static` slice after
-    /// checking that its SHA-256 digest matches `expected_digest`.
-    pub fn from_static_slice(
+    /// Test-only helper bound to an immutable `'static` slice after checking
+    /// that its SHA-256 digest matches `expected_digest`.
+    #[cfg(test)]
+    fn from_static_slice(
         slice: &'static [u8],
         expected_digest: P0ImageDigest,
     ) -> Result<Self, MeasuredP0Error> {
@@ -484,6 +516,18 @@ impl MeasuredP0Descriptor {
         &self.expected_digest
     }
 
+    fn p0_hpa_range(&self) -> Result<HpaRange, MeasuredP0Error> {
+        let start = u64::try_from(self.p0_region.start())
+            .map_err(|_| MeasuredP0Error::InvalidMeasuredRegion)?;
+        let len = u64::try_from(self.p0_region.len())
+            .map_err(|_| MeasuredP0Error::InvalidMeasuredRegion)?;
+        let range = HpaRange::new(start, len);
+        if range.end().is_none() {
+            return Err(MeasuredP0Error::InvalidMeasuredRegion);
+        }
+        Ok(range)
+    }
+
     /// Verifies that `self.p0_region` (interpreted as an identity-mapped HPA
     /// range inside `cvm-hv`) lies completely within `map.hv_reserved` and does
     /// not overlap `swiotlb`, `pt_pool`, Partition 0 writable RAM, or any agent
@@ -493,7 +537,7 @@ impl MeasuredP0Descriptor {
         map: &StaticPartitionMap,
     ) -> Result<(), MeasuredP0Error> {
         map.validate()?;
-        let p0_hpa = HpaRange::new(self.p0_region.start() as u64, self.p0_region.len() as u64);
+        let p0_hpa = self.p0_hpa_range()?;
         if !map.hv_reserved.contains_range(&p0_hpa) {
             return Err(MeasuredP0Error::OverlapsPartitionRam);
         }
@@ -504,6 +548,27 @@ impl MeasuredP0Descriptor {
             if p0_hpa.overlaps(&part.hpa) {
                 return Err(MeasuredP0Error::OverlapsPartitionRam);
             }
+        }
+        Ok(())
+    }
+
+    /// Verifies both [`Self::verify_disjoint_from_ram`] and that the
+    /// destination Partition 0 slice `[slice_base_hpa, slice_base_hpa + ram_len)`
+    /// lies strictly inside `map.p0_slice().hpa` without aliasing `self.p0_region`.
+    fn verify_dest_slice_disjoint(
+        &self,
+        map: &StaticPartitionMap,
+        slice_base_hpa: u64,
+        ram_len: u64,
+    ) -> Result<(), MeasuredP0Error> {
+        self.verify_disjoint_from_ram(map)?;
+        let p0_hpa = self.p0_hpa_range()?;
+        let p0_slice = map
+            .p0_slice()
+            .ok_or(MeasuredP0Error::InvalidMeasuredRegion)?;
+        let dest = HpaRange::new(slice_base_hpa, ram_len);
+        if dest.end().is_none() || !p0_slice.hpa.contains_range(&dest) || p0_hpa.overlaps(&dest) {
+            return Err(MeasuredP0Error::OverlapsPartitionRam);
         }
         Ok(())
     }
@@ -528,17 +593,22 @@ impl MeasuredP0Descriptor {
     }
 }
 
-/// Verifies Partition 0 launch-image provenance and digest, then stages the ELF
+/// Verifies Partition 0 launch-image provenance, [`StaticPartitionMap`]
+/// `hv_reserved`/RAM disjointness, and SHA-256 digest, then stages the ELF
 /// segments and encoded [`BootInfo`] page into `ram` using `HV09`'s loader.
 ///
 /// Rejects:
 /// - `boot_info.partition_id != 0` ([`MeasuredP0Error::WrongPartitionId`])
+/// - invalid `map` ([`MeasuredP0Error::PartitionMap`])
+/// - measured source outside `hv_reserved` or overlapping `swiotlb`, `pt_pool`,
+///   or any partition RAM slice ([`MeasuredP0Error::OverlapsPartitionRam`])
 /// - any external, mutable, stack/heap, or out-of-bounds buffer
 ///   ([`MeasuredP0Error::UnmeasuredSource`] / [`MeasuredP0Error::OutOfMeasuredBounds`])
 /// - digest mismatches ([`MeasuredP0Error::DigestMismatch`])
 /// - malformed ELF images or invalid placement ([`MeasuredP0Error::Elf`])
 pub fn stage_partition0_image<R: PartitionRam>(
     descriptor: &MeasuredP0Descriptor,
+    map: &StaticPartitionMap,
     candidate_bytes: &[u8],
     boot_info: &BootInfo,
     boot_info_gpa: u64,
@@ -551,16 +621,24 @@ pub fn stage_partition0_image<R: PartitionRam>(
             actual: boot_info.partition_id,
         });
     }
+    descriptor.verify_disjoint_from_ram(map)?;
     let elf = descriptor.verify_p0_bytes(candidate_bytes)?;
     let loaded = stage_elf_into_ram_inner(&elf, boot_info, boot_info_gpa, initial_rsp, ram)?;
     Ok(loaded)
 }
 
-/// Verifies Partition 0 launch-image provenance and digest, then maps and loads
-/// the ELF segments and read-only [`BootInfo`] page using `HV09`'s loader.
+/// Verifies Partition 0 launch-image provenance, [`StaticPartitionMap`]
+/// `hv_reserved`/RAM disjointness, destination slice bounds, and SHA-256
+/// digest, then maps and loads the ELF segments and read-only [`BootInfo`] page
+/// using `HV09`'s loader.
 ///
 /// Rejects:
 /// - `boot_info.partition_id != 0` ([`MeasuredP0Error::WrongPartitionId`])
+/// - invalid `map` ([`MeasuredP0Error::PartitionMap`])
+/// - measured source outside `hv_reserved`, overlapping `swiotlb`/`pt_pool`/any
+///   partition RAM slice, or destination `[slice_base_hpa, slice_base_hpa + boot_info.ram_len)`
+///   outside `map.p0_slice().hpa` or aliasing the measured source
+///   ([`MeasuredP0Error::OverlapsPartitionRam`])
 /// - any external, mutable, stack/heap, or out-of-bounds buffer
 ///   ([`MeasuredP0Error::UnmeasuredSource`] / [`MeasuredP0Error::OutOfMeasuredBounds`])
 /// - digest mismatches ([`MeasuredP0Error::DigestMismatch`])
@@ -569,6 +647,7 @@ pub fn stage_partition0_image<R: PartitionRam>(
 #[allow(clippy::too_many_arguments)]
 pub fn load_partition0_image<M: PageTableMemory, R: PartitionRam>(
     descriptor: &MeasuredP0Descriptor,
+    map: &StaticPartitionMap,
     candidate_bytes: &[u8],
     boot_info: &BootInfo,
     boot_info_gpa: u64,
@@ -584,6 +663,7 @@ pub fn load_partition0_image<M: PageTableMemory, R: PartitionRam>(
             actual: boot_info.partition_id,
         });
     }
+    descriptor.verify_dest_slice_disjoint(map, slice_base_hpa, boot_info.ram_len)?;
     let elf = descriptor.verify_p0_bytes(candidate_bytes)?;
     let loaded = load_elf_image_inner(
         &elf,
@@ -599,12 +679,13 @@ pub fn load_partition0_image<M: PageTableMemory, R: PartitionRam>(
 }
 
 /// Unified partition-image loader that enforces measured launch-image loading
-/// for Partition 0 (`boot_info.partition_id == 0`) and delegates agent
-/// partitions (`boot_info.partition_id != 0`) directly to `HV09`'s
-/// [`load_elf_image`].
+/// and mandatory [`StaticPartitionMap`] disjointness for Partition 0
+/// (`boot_info.partition_id == 0`), and delegates agent partitions
+/// (`boot_info.partition_id != 0`) directly to `HV09`'s [`load_elf_image`].
 #[allow(clippy::too_many_arguments)]
 pub fn load_partition_image_checked<M: PageTableMemory, R: PartitionRam>(
     p0_descriptor: &MeasuredP0Descriptor,
+    map: &StaticPartitionMap,
     candidate_bytes: &[u8],
     boot_info: &BootInfo,
     boot_info_gpa: u64,
@@ -617,6 +698,7 @@ pub fn load_partition_image_checked<M: PageTableMemory, R: PartitionRam>(
     if boot_info.partition_id == 0 {
         return load_partition0_image(
             p0_descriptor,
+            map,
             candidate_bytes,
             boot_info,
             boot_info_gpa,
@@ -643,6 +725,8 @@ pub fn load_partition_image_checked<M: PageTableMemory, R: PartitionRam>(
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod arch {
+    use crate::partition_map::StaticPartitionMap;
+
     use super::{MeasuredP0Descriptor, MeasuredP0Error, MeasuredRegion, P0ImageDigest};
 
     extern "C" {
@@ -665,9 +749,11 @@ pub mod arch {
 
     /// Reads the page-aligned `.rodata.p0_image` bounds exported by
     /// `crates/cvm-hv/linker.ld`, verifies containment inside read-only
-    /// `.rodata` and disjointness from writable `.data`/`.bss`, and constructs
-    /// a [`MeasuredP0Descriptor`] pinned to `expected_digest`.
+    /// `.rodata`, disjointness from writable `.data`/`.bss`, and
+    /// [`StaticPartitionMap`] `hv_reserved`/RAM isolation, and constructs an
+    /// unforgeable [`MeasuredP0Descriptor`] pinned to `expected_digest`.
     pub fn measured_p0_descriptor_from_linker(
+        map: &StaticPartitionMap,
         expected_digest: P0ImageDigest,
     ) -> Result<MeasuredP0Descriptor, MeasuredP0Error> {
         let (rodata_start, rodata_end, p0_start, p0_end, data_start, data_end, bss_start, bss_end) = (
@@ -698,6 +784,7 @@ pub mod arch {
                 return Err(MeasuredP0Error::RegionNotContained);
             }
         }
+        desc.verify_disjoint_from_ram(map)?;
         Ok(desc)
     }
 
@@ -708,16 +795,17 @@ pub mod arch {
     /// [`super::load_partition0_image`] if the ELF image is smaller than the
     /// 4 KiB-padded linker region.
     pub fn embedded_p0_bytes_from_linker(
+        map: &StaticPartitionMap,
         expected_digest: P0ImageDigest,
     ) -> Result<(MeasuredP0Descriptor, &'static [u8]), MeasuredP0Error> {
-        let desc = measured_p0_descriptor_from_linker(expected_digest)?;
+        let desc = measured_p0_descriptor_from_linker(map, expected_digest)?;
         let len = desc.p0_region().len();
         if len > (isize::MAX as usize) {
             return Err(MeasuredP0Error::InvalidMeasuredRegion);
         }
         // Safety: `desc.p0_region()` was validated non-empty, page-aligned,
-        // confined to read-only `PF_R` `.rodata`, disjoint from `.data`/`.bss`,
-        // and bounded by `isize::MAX`.
+        // confined to read-only `PF_R` `.rodata`, disjoint from `.data`/`.bss`
+        // and all partition RAM slices in `map`, and bounded by `isize::MAX`.
         let bytes =
             unsafe { core::slice::from_raw_parts(desc.p0_region().start() as *const u8, len) };
         Ok((desc, bytes))
@@ -995,6 +1083,63 @@ mod tests {
         }
     }
 
+    fn host_map_for_measured_buf(backing: &[u8], ram_len: u64) -> StaticPartitionMap {
+        let align = LARGE_PAGE_SIZE;
+        let mask = align - 1;
+        let start = backing.as_ptr() as u64;
+        let end = start.checked_add(backing.len() as u64).unwrap();
+        let hv_base = start & !mask;
+        let hv_end = (end + mask) & !mask;
+        let hv_len = hv_end - hv_base;
+        let p0_len = (ram_len + mask) & !mask;
+
+        let swiotlb_base = hv_end;
+        let swiotlb_len = 64 * 1024 * 1024;
+        let pt_base = swiotlb_base + swiotlb_len;
+        let pt_len = 4 * 1024 * 1024;
+        let p0_base = pt_base + pt_len;
+        let agent_base = p0_base + p0_len;
+        let agent_len = 64 * 1024 * 1024;
+
+        let mut p0_worker_cores = [0u16; MAX_P0_WORKERS];
+        p0_worker_cores[0] = 0;
+
+        let mut partitions = [None; MAX_PARTITIONS];
+        partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(p0_base, p0_len),
+            dma_offset: 0,
+            kernel_typed_len: 0,
+            core_id: 0,
+            p0_worker_id: 0,
+            pt_quota_frames: 512,
+        });
+        partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(agent_base, agent_len),
+            dma_offset: AGENT_FIXED_KERNEL_MEM,
+            kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+            core_id: 1,
+            p0_worker_id: 0,
+            pt_quota_frames: 512,
+        });
+
+        let map = StaticPartitionMap {
+            hv_reserved: HpaRange::new(hv_base, hv_len),
+            swiotlb: HpaRange::new(swiotlb_base, swiotlb_len),
+            pt_pool: PtFramePool::new(HpaRange::new(pt_base, pt_len)),
+            p0_worker_cores,
+            p0_worker_count: 1,
+            total_cores: 2,
+            partitions,
+            partition_count: 2,
+        };
+        assert_eq!(map.validate(), Ok(()));
+        map
+    }
+
     #[test]
     fn sha256_matches_nist_fips_180_4_vectors() {
         assert_eq!(
@@ -1069,10 +1214,11 @@ mod tests {
 
         let kernel_len = 16 * 1024 * 1024;
         let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 4 * LARGE_PAGE_SIZE;
+        let map = host_map_for_measured_buf(&backing, ram_len);
         let boot_info = boot_info_for(0, ram_len, kernel_len);
         let boot_info_gpa = 0x2000u64;
         let initial_rsp = 0x20_0000u64;
-        let slice_base_hpa = 0x0500_0000u64;
+        let slice_base_hpa = map.p0_slice().unwrap().hpa.base;
 
         let mut pt_mem = TestPtMem::new();
         let root_hpa = pt_mem.alloc_zeroed_frame().unwrap();
@@ -1080,6 +1226,7 @@ mod tests {
 
         let loaded = load_partition0_image(
             &desc,
+            &map,
             &backing,
             &boot_info,
             boot_info_gpa,
@@ -1155,12 +1302,14 @@ mod tests {
 
         let kernel_len = 16 * 1024 * 1024;
         let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 4 * LARGE_PAGE_SIZE;
+        let map = host_map_for_measured_buf(&measured, ram_len);
         let boot_info = boot_info_for(0, ram_len, kernel_len);
         let mut ram = VecRam::filled(ram_len as usize, 0xAA);
 
         // External copy must be rejected even though its digest and ELF are valid.
         let err = stage_partition0_image(
             &desc,
+            &map,
             &external_copy,
             &boot_info,
             0x2000,
@@ -1171,9 +1320,10 @@ mod tests {
         assert!(ram.bytes.iter().all(|&b| b == 0xAA));
 
         // Authentic measured slice succeeds.
-        let loaded =
-            stage_partition0_image(&desc, &measured, &boot_info, 0x2000, 0x20_0000, &mut ram)
-                .expect("stage measured P0 succeeds");
+        let loaded = stage_partition0_image(
+            &desc, &map, &measured, &boot_info, 0x2000, 0x20_0000, &mut ram,
+        )
+        .expect("stage measured P0 succeeds");
         assert_eq!(loaded.mapped_pages, 0);
         assert_eq!(loaded.segment_count, 3);
     }
@@ -1256,6 +1406,9 @@ mod tests {
 
         let kernel_len = 16 * 1024 * 1024;
         let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 4 * LARGE_PAGE_SIZE;
+        let map = host_map_for_measured_buf(&measured, ram_len);
+        let p0_base = map.p0_slice().unwrap().hpa.base;
+        let agent_base = map.partition(1).unwrap().hpa.base;
         let p0_info = boot_info_for(0, ram_len, kernel_len);
         let agent_info = boot_info_for(1, ram_len, kernel_len);
 
@@ -1277,14 +1430,22 @@ mod tests {
                 &mut pt_mem,
                 &mut ram,
                 root_hpa,
-                0x0500_0000,
+                p0_base,
             ),
             Err(ElfError::Partition0RequiresMeasuredImage)
         );
 
         // P0-only loaders must reject non-zero agent partition_id.
         assert_eq!(
-            stage_partition0_image(&desc, &measured, &agent_info, 0x2000, 0x20_0000, &mut ram),
+            stage_partition0_image(
+                &desc,
+                &map,
+                &measured,
+                &agent_info,
+                0x2000,
+                0x20_0000,
+                &mut ram
+            ),
             Err(MeasuredP0Error::WrongPartitionId {
                 expected: 0,
                 actual: 1,
@@ -1293,6 +1454,7 @@ mod tests {
         assert_eq!(
             load_partition0_image(
                 &desc,
+                &map,
                 &measured,
                 &agent_info,
                 0x2000,
@@ -1300,7 +1462,7 @@ mod tests {
                 &mut pt_mem,
                 &mut ram,
                 root_hpa,
-                0x0600_0000,
+                agent_base,
             ),
             Err(MeasuredP0Error::WrongPartitionId {
                 expected: 0,
@@ -1312,6 +1474,7 @@ mod tests {
         assert_eq!(
             load_partition_image_checked(
                 &desc,
+                &map,
                 &agent_elf_bytes,
                 &p0_info,
                 0x2000,
@@ -1319,12 +1482,13 @@ mod tests {
                 &mut pt_mem,
                 &mut ram,
                 root_hpa,
-                0x0500_0000,
+                p0_base,
             ),
             Err(MeasuredP0Error::UnmeasuredSource)
         );
         let agent_loaded = load_partition_image_checked(
             &desc,
+            &map,
             &agent_elf_bytes,
             &agent_info,
             0x2000,
@@ -1332,10 +1496,92 @@ mod tests {
             &mut pt_mem,
             &mut ram,
             root_hpa,
-            0x0600_0000,
+            agent_base,
         )
         .expect("agent load delegates cleanly to HV09");
         assert_eq!(agent_loaded.mapped_pages, 4);
+    }
+
+    #[test]
+    fn load_and_stage_reject_measured_region_overlapping_destination_ram() {
+        let backing = sample_elf_bytes();
+        let digest = sha256_digest(&backing);
+        let region = MeasuredRegion::from_slice(&backing).unwrap();
+        let desc = MeasuredP0Descriptor::new(region, region, digest).unwrap();
+
+        let kernel_len = 16 * 1024 * 1024;
+        let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 4 * LARGE_PAGE_SIZE;
+        let valid_map = host_map_for_measured_buf(&backing, ram_len);
+        let p0_base = valid_map.p0_slice().unwrap().hpa.base;
+        let boot_info = boot_info_for(0, ram_len, kernel_len);
+
+        let mut pt_mem = TestPtMem::new();
+        let root_hpa = pt_mem.alloc_zeroed_frame().unwrap();
+        let mut ram = VecRam::filled(ram_len as usize, 0xDD);
+
+        // 1. Descriptor whose p0_region overlaps Partition 0's destination RAM slice.
+        let p0_slice = valid_map.p0_slice().unwrap().hpa;
+        let overlap_region =
+            MeasuredRegion::new(p0_slice.base as usize, (p0_slice.base + 0x4000) as usize).unwrap();
+        let overlap_desc =
+            MeasuredP0Descriptor::new(overlap_region, overlap_region, digest).unwrap();
+        assert_eq!(
+            stage_partition0_image(
+                &overlap_desc,
+                &valid_map,
+                &backing,
+                &boot_info,
+                0x2000,
+                0x20_0000,
+                &mut ram,
+            ),
+            Err(MeasuredP0Error::OverlapsPartitionRam)
+        );
+        assert_eq!(
+            load_partition0_image(
+                &overlap_desc,
+                &valid_map,
+                &backing,
+                &boot_info,
+                0x2000,
+                0x20_0000,
+                &mut pt_mem,
+                &mut ram,
+                root_hpa,
+                p0_base,
+            ),
+            Err(MeasuredP0Error::OverlapsPartitionRam)
+        );
+        assert!(ram.bytes.iter().all(|&b| b == 0xDD));
+        assert_eq!(pt_mem.frames.len(), 1); // Only root frame allocated.
+
+        // 2. Valid descriptor, but caller passes a destination slice_base_hpa aliasing hv_reserved / measured source.
+        assert_eq!(
+            load_partition0_image(
+                &desc,
+                &valid_map,
+                &backing,
+                &boot_info,
+                0x2000,
+                0x20_0000,
+                &mut pt_mem,
+                &mut ram,
+                root_hpa,
+                valid_map.hv_reserved.base,
+            ),
+            Err(MeasuredP0Error::OverlapsPartitionRam)
+        );
+        // 3. Valid descriptor, but caller passes an invalid StaticPartitionMap (overlapping hv_reserved & P0 RAM).
+        let mut bad_map = valid_map.clone();
+        bad_map.hv_reserved = bad_map.p0_slice().unwrap().hpa;
+        assert!(matches!(
+            stage_partition0_image(
+                &desc, &bad_map, &backing, &boot_info, 0x2000, 0x20_0000, &mut ram,
+            ),
+            Err(MeasuredP0Error::PartitionMap(_))
+        ));
+        assert!(ram.bytes.iter().all(|&b| b == 0xDD));
+        assert_eq!(pt_mem.frames.len(), 1);
     }
 
     #[test]
