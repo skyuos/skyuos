@@ -16,6 +16,7 @@ pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
 pub mod upstream_blk;
+pub mod volume_crypto;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -79,6 +80,12 @@ pub use upstream_blk::{
     UpstreamBlkReq, UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS,
     DEFAULT_MAX_IN_FLIGHT_DESCS, DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES,
     VIRTIO_BLK_F_CONFIG_WCE,
+};
+pub use volume_crypto::{
+    derive_volume_xts_key, dual_check_enabled, FixedKeyTestProvider, VolumeCrypto,
+    VolumeCryptoError, VolumeDek, VolumeGuard, VolumeKeyTable, VolumeXtsKey, XtsAes256,
+    XTS_AES_KEY_LEN, XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN,
+    XTS_HKDF_SALT, XTS_KEY_LEN, XTS_SECTOR_SIZE,
 };
 
 #[cfg(test)]

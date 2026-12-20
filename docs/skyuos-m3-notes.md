@@ -45,7 +45,22 @@ _Pending._
 
 ## IO07
 
-_Pending._
+- Branch: `gemini/IO07-xts-volume-crypto`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, minimal `Cargo.lock` addition):
+  - `crates/partition0-io/Cargo.toml`: Added default-off feature `dual-check-crypto = []` (plain VMs leave it off per design §2.2; confidential VMs enable `--features dual-check-crypto`) and `aes = { version = "0.9", default-features = false, features = ["zeroize"] }` (locking only `aes 0.9.4`, `cipher 0.5.2`, `cpubits 0.1.1`, `inout 0.2.6`, sharing `crypto-common 0.2` / `hybrid-array 0.4` / `cpufeatures 0.3` / `zeroize 1.9` with existing `sha2 0.11`).
+  - `crates/partition0-io/src/volume_crypto.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - **Data unit & tweak (§7.1):** `XTS_SECTOR_SIZE` (`512`), `XTS_DATA_UNIT_SIZE` (`4096` = 8 sectors, matching `SnapFS` blocks and `VolumeExtent` alignment), `XTS_BLOCK_LEN` (`16`), `XTS_KEY_LEN` (`64`), `XTS_AES_KEY_LEN` (`32`), `XTS_DEK_LEN` (`32`), `XTS_HKDF_SALT`, `XTS_HKDF_INFO_DOMAIN`, `dual_check_enabled()`.
+    - **HKDF-SHA256 keying:** `derive_volume_xts_key(tenant_dek, volume_id) -> Result<VolumeXtsKey, VolumeCryptoError>` reuses existing `sha2::Sha256` (RFC 5869, zero heap allocation, rejects all-zero DEK and `K1 == K2`). `VolumeDek` (`from_plaintext_dek` bridge from `mock_kms::PlaintextDek`) and `VolumeXtsKey` are `Zeroize` + `ZeroizeOnDrop` with redacted `Debug`.
+    - **Key-table trait & test fixture:** `VolumeKeyTable` (`get_volume_dek(volume_id)`, `halt_and_zeroize()`, `is_halted()`) and `FixedKeyTestProvider` (`new(dek)`, `empty()`, `insert_volume(volume_id, dek)`, `has_live_keys()`) for tests and `IT02` fixtures until `KM03` lands.
+    - **Cipher & engine:** `XtsAes256` (`new`, `from_volume_key`, `encrypt_data_unit`/`decrypt_data_unit` for any 16 B-aligned unit `>= 16 B`, `encrypt_blocks`/`decrypt_blocks` for 4 KiB block LBAs, `encrypt_sectors`/`decrypt_sectors` enforcing 8-sector alignment and translating `sector / 8` to block LBA tweak, `halt_and_zeroize`, `is_halted`, `has_key_material`), `VolumeCrypto<K: VolumeKeyTable>` (`new`, `open_volume`, `encrypt_blocks`/`decrypt_blocks`, `encrypt_sectors`/`decrypt_sectors`, `halt_and_zeroize`, `is_halted`), and borrowing `VolumeGuard<'a, K>` returned by `open_volume` (automatically propagating any `DualCheckMismatch` to `VolumeCrypto::halt_and_zeroize()` + `VolumeKeyTable::halt_and_zeroize()`).
+    - **DFA dual-check (`--features dual-check-crypto`):** Instantiates independent verification `Aes256Dec` and `Aes256Enc` tweak schedules so a fault in forward `K1`/`K2` or the tweak register cannot mask itself. Recomputes the verification tweak independently from the original LBA tweak, compares both tweak and scalar-decrypted plaintext in constant time across the entire data unit. On any mismatch, zeroizes the entire caller buffer, zeroizes and drops all AES key schedules, calls `VolumeKeyTable::halt_and_zeroize()`, latches halted across all volumes (returning `VolumeCryptoError::CryptoHalted` on subsequent ops), and returns `VolumeCryptoError::DualCheckMismatch`. Feature-gated `*_with_fault_hook` and `*_with_tweak_fault_hook` helpers inject ciphertext and tweak faults for tests.
+- Notes for downstream tasks:
+  - `IO09`: Use `VolumeCrypto<K>` (or `open_volume(volume_id)` returning a borrowing `VolumeGuard` per sweep; mismatches automatically halt the engine and zeroize the key table) with `encrypt_sectors`/`decrypt_sectors` or `encrypt_blocks`/`decrypt_blocks`.
+  - `KM03`: Implement `VolumeKeyTable` on the production tenant DEK table (`get_volume_dek` returns `CryptoHalted` after `halt_and_zeroize`). `VolumeCrypto` derives per-volume keys on demand so key rotations take effect without stale cached keys.
+  - `IT02`: Use `FixedKeyTestProvider::new(fixture_dek)` + `VolumeCrypto` to encrypt the `FS28` image under the fixed test DEK and volume ID; the guest reads back through the same codec.
+- Gotchas:
+  - Design §7.1 specifies 4 KiB blocks (`XTS_DATA_UNIT_SIZE = 4096`) with the 4 KiB block LBA (`sector / 8`) as the tweak; `encrypt_sectors`/`decrypt_sectors` reject non-8-sector-aligned starts or non-4 KiB lengths. Use `encrypt_data_unit`/`decrypt_data_unit` for 512-byte or sub-block IEEE P1619 vectors.
+  - `XtsAes256::new` intentionally accepts arbitrary 64-byte keys (including IEEE P1619 Vector 10's all-zero key), whereas `derive_volume_xts_key` and `FixedKeyTestProvider` reject all-zero DEKs (`VolumeCryptoError::DegenerateKey`).
 
 ## IO09
 
