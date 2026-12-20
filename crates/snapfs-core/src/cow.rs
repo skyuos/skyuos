@@ -20,18 +20,29 @@
 //! - **Monotonic `birth_txg`:** every newly written leaf or indirect block is
 //!   stamped with `curr_txg`, which must satisfy `curr_txg >= root_bp.birth_txg`
 //!   for non-hole trees.
-//! - **No wasted collapse allocations:** height collapse runs top-down along a
-//!   `slot == 0` chain when all slots `1..64` are holes, so collapsing indirect
-//!   blocks are freed without allocating throwaway intermediate nodes.
+//! - **Rollback visibility:** every newly allocated block is pushed into the
+//!   `allocated` vector **before** `BlockIo::write_blocks` runs, and any error
+//!   returns [`CowFailure`] carrying all partial allocations so callers can
+//!   roll them back without leaking blocks.
+//! - **EOF & canonical dnode checks:** callers must pass valid dnodes with
+//!   `size <= MAX_ADDRESSABLE_BYTES`, `nlevels == 1` whenever `root_bp` is a
+//!   hole, and non-hole `root_bp` inside `[data_start, data_end)`.
+//!   [`cow_write_blocks`] forbids shrinking `size` and non-zero writes past
+//!   `ceil(final_size / BLOCK_SIZE)`.
+//! - **Bounded stack usage:** per-level 64-entry `BlkPtr` scratch arrays and
+//!   4 KiB block buffers live in a single heap-allocated scratch struct per CoW
+//!   pass so 5-level recursion stays well under a 64 KiB `no_std` stack.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 
 use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTRS_PER_INDIRECT, BLKPTR_LEN};
 use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{
-    encode_data_block, encode_indirect_block, is_all_zero_block, CodecError, EncodedBlock,
+    encode_data_block, encode_indirect_block_into, is_all_zero_block, CodecError, EncodedBlock,
 };
 use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError, MAX_NLEVELS};
 use crate::tree::{read_object_block, read_verified_block, TreeError};
@@ -44,6 +55,33 @@ const MAX_ADDRESSABLE_BLOCKS: u64 = 1u64 << (6 * (MAX_NLEVELS - 1) as u32);
 /// Maximum addressable logical file size in bytes at [`MAX_NLEVELS`] (64 GiB).
 const MAX_ADDRESSABLE_BYTES: u64 = MAX_ADDRESSABLE_BLOCKS * BLOCK_SIZE as u64;
 
+/// Errors returned by [`BlockAllocator::alloc_block`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BlockAllocError {
+    /// No free blocks remain in the pool's data region.
+    NoSpace,
+    /// Underlying allocator or storage I/O error.
+    Io(BlockIoError),
+}
+
+impl fmt::Display for BlockAllocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSpace => f.write_str("no free space available in pool"),
+            Self::Io(err) => write!(f, "block allocator I/O error: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for BlockAllocError {}
+
+impl From<BlockIoError> for BlockAllocError {
+    #[inline]
+    fn from(err: BlockIoError) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Decoupled physical block allocator interface used by CoW tree rewrites.
 ///
 /// `FS08` depends only on this trait so it compiles and tests independently of
@@ -54,7 +92,7 @@ const MAX_ADDRESSABLE_BYTES: u64 = MAX_ADDRESSABLE_BLOCKS * BLOCK_SIZE as u64;
 /// region is rejected with [`CowError::InvalidAllocation`].
 pub trait BlockAllocator {
     /// Allocates one free 4 KiB block in the pool's CoW data region.
-    fn alloc_block(&mut self) -> Result<BlockId, BlockIoError>;
+    fn alloc_block(&mut self) -> Result<BlockId, BlockAllocError>;
 }
 
 /// Execution context shared by CoW mutations within a single transaction group.
@@ -110,11 +148,61 @@ pub struct CowCommit {
     pub allocated: Vec<BlkPtr>,
 }
 
+/// Failure returned by CoW operations, bundling the root-cause [`CowError`]
+/// together with every block allocated prior to (or at) the failure so callers
+/// can roll them back without leaking space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CowFailure {
+    /// Root cause of the CoW failure.
+    pub error: CowError,
+    /// Blocks allocated before (or at) the failure, including the block whose
+    /// `write_blocks` call failed.
+    pub allocated: Vec<BlkPtr>,
+}
+
+impl Deref for CowFailure {
+    type Target = CowError;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.error
+    }
+}
+
+impl fmt::Display for CowFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.allocated.is_empty() {
+            write!(f, "{}", self.error)
+        } else {
+            write!(
+                f,
+                "{} ({} block(s) allocated before failure require rollback)",
+                self.error,
+                self.allocated.len()
+            )
+        }
+    }
+}
+
+impl core::error::Error for CowFailure {}
+
+impl From<CowError> for CowFailure {
+    #[inline]
+    fn from(error: CowError) -> Self {
+        Self {
+            error,
+            allocated: Vec::new(),
+        }
+    }
+}
+
 /// Errors returned by Copy-on-Write object tree operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CowError {
     /// Underlying [`BlockIo`] error.
     Io(BlockIoError),
+    /// Block allocator ran out of free space.
+    NoSpace,
     /// Block encoding, decoding, or digest verification error.
     Codec(CodecError),
     /// Block pointer validation or codec error.
@@ -130,10 +218,29 @@ pub enum CowError {
     InvalidAllocation(BlockId),
     /// Attempted to mutate a free (`ObjectType::None`) dnode.
     FreeDnode,
+    /// Dnode had a hole `root_bp` with non-canonical `nlevels != 1`.
+    NonCanonicalHoleRoot {
+        /// Invalid height found on an empty dnode.
+        nlevels: u8,
+    },
     /// Logical block index exceeded the maximum span for [`MAX_NLEVELS`].
     BlockIndexOutOfRange(u64),
     /// Logical byte size exceeded the maximum file size for [`MAX_NLEVELS`].
     SizeOutOfRange(u64),
+    /// [`cow_write_blocks`] received a `new_size` smaller than `dnode.size`.
+    SizeShrinkNotAllowed {
+        /// Current `dnode.size`.
+        current: u64,
+        /// Smaller `new_size` requested.
+        requested: u64,
+    },
+    /// A non-zero write targeted a block at or beyond `ceil(final_size / BLOCK_SIZE)`.
+    WritePastEof {
+        /// Offending logical block index.
+        block_idx: u64,
+        /// Effective file size in bytes.
+        size: u64,
+    },
     /// Caller-supplied `curr_txg` was strictly less than an existing block's `birth_txg`.
     BirthTxgRegression {
         /// Existing tree root `birth_txg`.
@@ -147,6 +254,7 @@ impl fmt::Display for CowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "CoW block I/O error: {err}"),
+            Self::NoSpace => f.write_str("CoW allocation failed: no free space"),
             Self::Codec(err) => write!(f, "CoW block codec error: {err}"),
             Self::BlkPtr(err) => write!(f, "CoW BlkPtr error: {err}"),
             Self::Dnode(err) => write!(f, "CoW dnode error: {err}"),
@@ -156,12 +264,24 @@ impl fmt::Display for CowError {
                 write!(f, "allocator returned invalid data block: {}", block.get())
             }
             Self::FreeDnode => f.write_str("cannot mutate a free dnode"),
+            Self::NonCanonicalHoleRoot { nlevels } => write!(
+                f,
+                "hole root_bp must have canonical nlevels == 1, found {nlevels}"
+            ),
             Self::BlockIndexOutOfRange(idx) => {
                 write!(f, "logical block index out of range for MAX_NLEVELS: {idx}")
             }
             Self::SizeOutOfRange(size) => {
                 write!(f, "object size out of range for MAX_NLEVELS: {size}")
             }
+            Self::SizeShrinkNotAllowed { current, requested } => write!(
+                f,
+                "cow_write_blocks cannot shrink size from {current} to {requested}; use cow_truncate"
+            ),
+            Self::WritePastEof { block_idx, size } => write!(
+                f,
+                "non-zero write to block {block_idx} exceeds EOF for size {size}"
+            ),
             Self::BirthTxgRegression { existing, curr_txg } => write!(
                 f,
                 "curr_txg {} is older than existing root birth_txg {}",
@@ -178,6 +298,16 @@ impl From<BlockIoError> for CowError {
     #[inline]
     fn from(err: BlockIoError) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<BlockAllocError> for CowError {
+    #[inline]
+    fn from(err: BlockAllocError) -> Self {
+        match err {
+            BlockAllocError::NoSpace => Self::NoSpace,
+            BlockAllocError::Io(io) => Self::Io(io),
+        }
     }
 }
 
@@ -240,20 +370,44 @@ pub const fn canonical_nlevels(highest_non_hole_block: Option<u64>) -> u8 {
     MAX_NLEVELS
 }
 
+/// Heap-backed scratch buffers for a single CoW pass so recursive calls never
+/// place 4 KiB pointer arrays or block buffers on the `no_std` stack.
+struct CowScratch {
+    level_ptrs: Box<[[BlkPtr; BLKPTRS_PER_INDIRECT]]>,
+    plain: Box<[u8; BLOCK_SIZE]>,
+    io_scratch: Box<[u8; BLOCK_SIZE]>,
+}
+
+impl CowScratch {
+    fn new() -> Self {
+        let mut level_ptrs = Vec::with_capacity(MAX_NLEVELS as usize);
+        level_ptrs.resize_with(MAX_NLEVELS as usize, || {
+            [BlkPtr::hole(); BLKPTRS_PER_INDIRECT]
+        });
+        Self {
+            level_ptrs: level_ptrs.into_boxed_slice(),
+            plain: Box::new([0u8; BLOCK_SIZE]),
+            io_scratch: Box::new([0u8; BLOCK_SIZE]),
+        }
+    }
+}
+
 /// Writes (or overwrites) a single 4 KiB logical block at `block_idx` in `dnode`.
 ///
 /// - All-zero `data` is stored as a sparse hole per §6.1, freeing any previous
 ///   non-hole block and collapsing tree height even when `new_size` is `None`.
-/// - If `new_size` is `Some(sz)`, sets `dnode.size = sz`; if `None`, preserves
-///   `dnode.size` (needed for in-place hole overwrites like the §6.3
-///   counterexample).
+/// - If `new_size` is `Some(sz)`, sets `dnode.size = sz` (must be `>= dnode.size`);
+///   if `None`, preserves `dnode.size` (needed for in-place hole overwrites like
+///   the §6.3 counterexample).
+/// - Non-zero writes at or beyond `ceil(final_size / BLOCK_SIZE)` are rejected
+///   with [`CowError::WritePastEof`].
 pub fn cow_write_block<D: BlockIo, A: BlockAllocator>(
     dnode: &Dnode,
     block_idx: u64,
     data: &[u8; BLOCK_SIZE],
     new_size: Option<u64>,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<CowCommit, CowError> {
+) -> Result<CowCommit, CowFailure> {
     cow_write_blocks(dnode, &[(block_idx, data)], new_size, ctx)
 }
 
@@ -268,17 +422,24 @@ pub fn cow_write_blocks<D: BlockIo, A: BlockAllocator>(
     writes: &[(u64, &[u8; BLOCK_SIZE])],
     new_size: Option<u64>,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<CowCommit, CowError> {
+) -> Result<CowCommit, CowFailure> {
     validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
     if let Some(sz) = new_size {
         if sz > MAX_ADDRESSABLE_BYTES {
-            return Err(CowError::SizeOutOfRange(sz));
+            return Err(CowError::SizeOutOfRange(sz).into());
+        }
+        if sz < dnode.size {
+            return Err(CowError::SizeShrinkNotAllowed {
+                current: dnode.size,
+                requested: sz,
+            }
+            .into());
         }
     }
 
     for &(idx, _) in writes {
         if idx >= MAX_ADDRESSABLE_BLOCKS {
-            return Err(CowError::BlockIndexOutOfRange(idx));
+            return Err(CowError::BlockIndexOutOfRange(idx).into());
         }
     }
 
@@ -286,7 +447,19 @@ pub fn cow_write_blocks<D: BlockIo, A: BlockAllocator>(
     sorted.sort_by_key(|&(idx, _)| idx);
     dedup_keep_last(&mut sorted);
 
-    let current_span = max_blocks_for_nlevels(dnode.nlevels)?;
+    let final_size = new_size.unwrap_or(dnode.size);
+    let max_blocks_for_size = final_size.div_ceil(BLOCK_SIZE as u64);
+    for &(idx, data) in &sorted {
+        if idx >= max_blocks_for_size && !is_all_zero_block(data) {
+            return Err(CowError::WritePastEof {
+                block_idx: idx,
+                size: final_size,
+            }
+            .into());
+        }
+    }
+
+    let current_span = max_blocks_for_nlevels(dnode.nlevels).map_err(CowError::from)?;
     // Out-of-span all-zero writes are no-ops and must not grow the tree.
     sorted.retain(|&(idx, data)| idx < current_span || !is_all_zero_block(data));
 
@@ -304,7 +477,7 @@ pub fn cow_punch_hole<D: BlockIo, A: BlockAllocator>(
     first_block: u64,
     count: u64,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<CowCommit, CowError> {
+) -> Result<CowCommit, CowFailure> {
     validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
 
     if count == 0 || dnode.root_bp.is_hole() {
@@ -315,7 +488,7 @@ pub fn cow_punch_hole<D: BlockIo, A: BlockAllocator>(
         });
     }
 
-    let span = max_blocks_for_nlevels(dnode.nlevels)?;
+    let span = max_blocks_for_nlevels(dnode.nlevels).map_err(CowError::from)?;
     if first_block >= span {
         return Ok(CowCommit {
             dnode: *dnode,
@@ -338,19 +511,56 @@ pub fn cow_punch_hole<D: BlockIo, A: BlockAllocator>(
 ///     indices `>= ceil(new_size / BLOCK_SIZE)`.
 ///   - Performs the tail rewrite and tail-range clearing in a single CoW pass,
 ///     collapsing the tree to canonical height.
-/// - When extending (`new_size > dnode.size`): updates `dnode.size = new_size`
-///   without allocating blocks (new bytes are sparse holes).
+/// - When extending (`new_size > dnode.size`):
+///   - Zeroes any nonzero bytes past old EOF inside an existing partial tail
+///     block (turning it into a hole if all zeros), then sets
+///     `dnode.size = new_size`.
 pub fn cow_truncate<D: BlockIo, A: BlockAllocator>(
     dnode: &Dnode,
     new_size: u64,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<CowCommit, CowError> {
+) -> Result<CowCommit, CowFailure> {
     validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
     if new_size > MAX_ADDRESSABLE_BYTES {
-        return Err(CowError::SizeOutOfRange(new_size));
+        return Err(CowError::SizeOutOfRange(new_size).into());
     }
 
-    if new_size > dnode.size || dnode.root_bp.is_hole() {
+    if dnode.root_bp.is_hole() {
+        let mut updated = *dnode;
+        updated.size = new_size;
+        return Ok(CowCommit {
+            dnode: updated,
+            freed: Vec::new(),
+            allocated: Vec::new(),
+        });
+    }
+
+    if new_size > dnode.size {
+        let old_tail_off = (dnode.size % BLOCK_SIZE as u64) as usize;
+        if old_tail_off != 0 {
+            let old_tail_idx = dnode.size / BLOCK_SIZE as u64;
+            let mut tail_buf = Box::new([0u8; BLOCK_SIZE]);
+            read_object_block(
+                ctx.io,
+                ctx.cache,
+                ctx.layout,
+                dnode,
+                old_tail_idx,
+                &mut tail_buf,
+            )
+            .map_err(CowError::from)?;
+            if tail_buf[old_tail_off..].iter().any(|&b| b != 0) {
+                tail_buf[old_tail_off..].fill(0);
+                let tail_write = (old_tail_idx, &*tail_buf);
+                return cow_apply(
+                    dnode,
+                    core::slice::from_ref(&tail_write),
+                    None,
+                    Some(new_size),
+                    ctx,
+                );
+            }
+        }
         let mut updated = *dnode;
         updated.size = new_size;
         return Ok(CowCommit {
@@ -363,7 +573,7 @@ pub fn cow_truncate<D: BlockIo, A: BlockAllocator>(
     let keep_blocks = new_size.div_ceil(BLOCK_SIZE as u64);
     let tail_off = (new_size % BLOCK_SIZE as u64) as usize;
 
-    let mut tail_buf = [0u8; BLOCK_SIZE];
+    let mut tail_buf = Box::new([0u8; BLOCK_SIZE]);
     let mut tail_write: Option<(u64, &[u8; BLOCK_SIZE])> = None;
 
     if tail_off != 0 {
@@ -375,14 +585,15 @@ pub fn cow_truncate<D: BlockIo, A: BlockAllocator>(
             dnode,
             tail_idx,
             &mut tail_buf,
-        )?;
+        )
+        .map_err(CowError::from)?;
         if tail_buf[tail_off..].iter().any(|&b| b != 0) {
             tail_buf[tail_off..].fill(0);
             tail_write = Some((tail_idx, &tail_buf));
         }
     }
 
-    let span = max_blocks_for_nlevels(dnode.nlevels)?;
+    let span = max_blocks_for_nlevels(dnode.nlevels).map_err(CowError::from)?;
     let clear_range = if keep_blocks < span {
         Some((keep_blocks, span))
     } else {
@@ -406,7 +617,16 @@ fn validate_dnode_for_cow(
         return Err(CowError::FreeDnode);
     }
     dnode.validate()?;
-    if !dnode.root_bp.is_hole() {
+    if dnode.size > MAX_ADDRESSABLE_BYTES {
+        return Err(CowError::SizeOutOfRange(dnode.size));
+    }
+    if dnode.root_bp.is_hole() {
+        if dnode.nlevels != 1 {
+            return Err(CowError::NonCanonicalHoleRoot {
+                nlevels: dnode.nlevels,
+            });
+        }
+    } else {
         if !layout.is_data_block(dnode.root_bp.offset_blocks) {
             return Err(CowError::Tree(TreeError::OutOfDataRegion(
                 dnode.root_bp.offset_blocks,
@@ -483,7 +703,7 @@ fn cow_apply<D: BlockIo, A: BlockAllocator>(
     clear_range: Option<(u64, u64)>,
     new_size: Option<u64>,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<CowCommit, CowError> {
+) -> Result<CowCommit, CowFailure> {
     let mut freed = Vec::new();
     let mut allocated = Vec::new();
 
@@ -513,7 +733,9 @@ fn cow_apply<D: BlockIo, A: BlockAllocator>(
         NodeSource::OnDisk(dnode.root_bp)
     };
 
-    let result = cow_mutate_node(
+    let mut scratch = CowScratch::new();
+
+    let outcome = cow_mutate_node(
         root_level,
         0,
         root_source,
@@ -522,23 +744,41 @@ fn cow_apply<D: BlockIo, A: BlockAllocator>(
         obj_type,
         true,
         ctx,
+        &mut scratch.level_ptrs,
+        &mut scratch.plain,
+        &mut scratch.io_scratch,
         &mut freed,
         &mut allocated,
-    )?;
+    )
+    .and_then(|result| {
+        finalize_root(
+            result,
+            obj_type,
+            ctx,
+            &mut scratch.level_ptrs[0],
+            &mut scratch.plain,
+            &mut scratch.io_scratch,
+            &mut freed,
+        )
+    });
 
-    let (new_root, new_nlevels) = finalize_root(result, obj_type, ctx, &mut freed)?;
-    updated.root_bp = new_root;
-    updated.nlevels = new_nlevels;
-    updated.used_blocks = updated
-        .used_blocks
-        .saturating_add(allocated.len() as u64)
-        .saturating_sub(freed.len() as u64);
+    match outcome {
+        Ok((new_root, new_nlevels)) => {
+            updated.root_bp = new_root;
+            updated.nlevels = new_nlevels;
+            updated.used_blocks = updated
+                .used_blocks
+                .saturating_add(allocated.len() as u64)
+                .saturating_sub(freed.len() as u64);
 
-    Ok(CowCommit {
-        dnode: updated,
-        freed,
-        allocated,
-    })
+            Ok(CowCommit {
+                dnode: updated,
+                freed,
+                allocated,
+            })
+        }
+        Err(error) => Err(CowFailure { error, allocated }),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,6 +791,9 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
     obj_type: u8,
     can_collapse: bool,
     ctx: &mut CowCtx<'_, D, A>,
+    level_ptrs: &mut [[BlkPtr; BLKPTRS_PER_INDIRECT]],
+    plain: &mut [u8; BLOCK_SIZE],
+    io_scratch: &mut [u8; BLOCK_SIZE],
     freed: &mut Vec<BlkPtr>,
     allocated: &mut Vec<BlkPtr>,
 ) -> Result<NodeResult, CowError> {
@@ -577,7 +820,9 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
             return match source {
                 NodeSource::Empty => Ok(NodeResult::Unchanged(BlkPtr::hole())),
                 NodeSource::OnDisk(bp) | NodeSource::Wrapped(bp) => {
-                    collect_subtree_blocks(&bp, bp.level, obj_type, ctx, freed)?;
+                    collect_subtree_blocks(
+                        &bp, bp.level, obj_type, ctx, level_ptrs, plain, io_scratch, freed,
+                    )?;
                     Ok(NodeResult::Cleared)
                 }
             };
@@ -619,20 +864,27 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
         };
     }
 
-    // Indirect level (level >= 1).
+    // Indirect level (level >= 1). Split scratch so `ptrs` holds this level's
+    // 64 entries and `lower_levels` serves recursive calls for `0..level`.
+    let (lower_levels, rest) = level_ptrs.split_at_mut(level as usize);
+    let ptrs = &mut rest[0];
+
     let child_level = level - 1;
     let child_span = 1u64 << (6 * child_level as u32);
 
-    let (old_bp, mut ptrs, wrapped_inner) = match source {
-        NodeSource::Empty => (None, [BlkPtr::hole(); BLKPTRS_PER_INDIRECT], None),
+    let (old_bp, wrapped_inner) = match source {
+        NodeSource::Empty => {
+            *ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+            (None, None)
+        }
         NodeSource::OnDisk(bp) => {
-            let loaded = read_indirect_ptrs(&bp, level, obj_type, ctx)?;
-            (Some(bp), loaded, None)
+            read_indirect_ptrs(&bp, level, obj_type, ctx, ptrs, plain, io_scratch)?;
+            (Some(bp), None)
         }
         NodeSource::Wrapped(inner) => {
-            let mut arr = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
-            arr[0] = inner;
-            (None, arr, Some(inner))
+            *ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+            ptrs[0] = inner;
+            (None, Some(inner))
         }
     };
 
@@ -679,6 +931,9 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
             obj_type,
             false,
             ctx,
+            lower_levels,
+            plain,
+            io_scratch,
             freed,
             allocated,
         )?;
@@ -715,6 +970,9 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
             obj_type,
             slot0_can_collapse,
             ctx,
+            lower_levels,
+            plain,
+            io_scratch,
             freed,
             allocated,
         )?
@@ -760,11 +1018,19 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
     // Ensure slot 0 is at exact `child_level` when materializing a growth wrapper.
     let mut slot0_bp = slot0_res.to_bp();
     if !slot0_bp.is_hole() && slot0_bp.level < child_level {
-        slot0_bp = materialize_wrapped(child_level, slot0_bp, obj_type, ctx, allocated)?;
+        slot0_bp = materialize_wrapped(
+            child_level,
+            slot0_bp,
+            obj_type,
+            ctx,
+            &mut lower_levels[0],
+            plain,
+            allocated,
+        )?;
     }
     ptrs[0] = slot0_bp;
 
-    let new_bp = write_indirect(level, obj_type, &ptrs, ctx, allocated)?;
+    let new_bp = write_indirect(level, obj_type, ptrs, plain, ctx, allocated)?;
     if let Some(old) = old_bp {
         freed.push(old);
     }
@@ -778,12 +1044,14 @@ fn materialize_wrapped<D: BlockIo, A: BlockAllocator>(
     mut bp: BlkPtr,
     obj_type: u8,
     ctx: &mut CowCtx<'_, D, A>,
+    wrap_ptrs: &mut [BlkPtr; BLKPTRS_PER_INDIRECT],
+    plain: &mut [u8; BLOCK_SIZE],
     allocated: &mut Vec<BlkPtr>,
 ) -> Result<BlkPtr, CowError> {
     while bp.level < target_level {
-        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
-        ptrs[0] = bp;
-        bp = write_indirect(bp.level + 1, obj_type, &ptrs, ctx, allocated)?;
+        *wrap_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        wrap_ptrs[0] = bp;
+        bp = write_indirect(bp.level + 1, obj_type, wrap_ptrs, plain, ctx, allocated)?;
     }
     Ok(bp)
 }
@@ -794,6 +1062,9 @@ fn finalize_root<D: BlockIo, A: BlockAllocator>(
     result: NodeResult,
     obj_type: u8,
     ctx: &mut CowCtx<'_, D, A>,
+    ptrs: &mut [BlkPtr; BLKPTRS_PER_INDIRECT],
+    plain: &mut [u8; BLOCK_SIZE],
+    io_scratch: &mut [u8; BLOCK_SIZE],
     freed: &mut Vec<BlkPtr>,
 ) -> Result<(BlkPtr, u8), CowError> {
     if let NodeResult::Written(bp) = result {
@@ -807,7 +1078,7 @@ fn finalize_root<D: BlockIo, A: BlockAllocator>(
         if bp.level == 0 {
             return Ok((bp, 1));
         }
-        let ptrs = read_indirect_ptrs(&bp, bp.level, obj_type, ctx)?;
+        read_indirect_ptrs(&bp, bp.level, obj_type, ctx, ptrs, plain, io_scratch)?;
         if ptrs[1..].iter().all(BlkPtr::is_hole) {
             freed.push(bp);
             bp = ptrs[0];
@@ -819,11 +1090,15 @@ fn finalize_root<D: BlockIo, A: BlockAllocator>(
 
 /// Collects every non-hole [`BlkPtr`] (leaves and indirect blocks) inside the
 /// subtree rooted at `bp` into `freed`. Leaf blocks are never read from disk.
+#[allow(clippy::too_many_arguments)]
 fn collect_subtree_blocks<D: BlockIo, A: BlockAllocator>(
     bp: &BlkPtr,
     expected_level: u8,
     obj_type: u8,
     ctx: &mut CowCtx<'_, D, A>,
+    level_ptrs: &mut [[BlkPtr; BLKPTRS_PER_INDIRECT]],
+    plain: &mut [u8; BLOCK_SIZE],
+    io_scratch: &mut [u8; BLOCK_SIZE],
     freed: &mut Vec<BlkPtr>,
 ) -> Result<(), CowError> {
     if bp.is_hole() {
@@ -831,10 +1106,21 @@ fn collect_subtree_blocks<D: BlockIo, A: BlockAllocator>(
     }
     validate_ptr(bp, expected_level, obj_type, ctx.layout)?;
     if expected_level > 0 {
-        let ptrs = read_indirect_ptrs(bp, expected_level, obj_type, ctx)?;
-        for child in &ptrs {
+        let (lower_levels, rest) = level_ptrs.split_at_mut(expected_level as usize);
+        let ptrs = &mut rest[0];
+        read_indirect_ptrs(bp, expected_level, obj_type, ctx, ptrs, plain, io_scratch)?;
+        for child in ptrs.iter() {
             if !child.is_hole() {
-                collect_subtree_blocks(child, expected_level - 1, obj_type, ctx, freed)?;
+                collect_subtree_blocks(
+                    child,
+                    expected_level - 1,
+                    obj_type,
+                    ctx,
+                    lower_levels,
+                    plain,
+                    io_scratch,
+                    freed,
+                )?;
             }
         }
     }
@@ -873,19 +1159,19 @@ fn read_indirect_ptrs<D: BlockIo, A: BlockAllocator>(
     expected_level: u8,
     expected_obj_type: u8,
     ctx: &mut CowCtx<'_, D, A>,
-) -> Result<[BlkPtr; BLKPTRS_PER_INDIRECT], CowError> {
+    ptrs_out: &mut [BlkPtr; BLKPTRS_PER_INDIRECT],
+    plain: &mut [u8; BLOCK_SIZE],
+    io_scratch: &mut [u8; BLOCK_SIZE],
+) -> Result<(), CowError> {
     if bp.is_hole() {
-        return Ok([BlkPtr::hole(); BLKPTRS_PER_INDIRECT]);
+        *ptrs_out = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        return Ok(());
     }
     validate_ptr(bp, expected_level, expected_obj_type, ctx.layout)?;
-
-    let mut plain = [0u8; BLOCK_SIZE];
-    let mut scratch = [0u8; BLOCK_SIZE];
-    read_verified_block(ctx.io, ctx.cache, ctx.layout, bp, &mut plain, &mut scratch)?;
+    read_verified_block(ctx.io, ctx.cache, ctx.layout, bp, plain, io_scratch)?;
 
     let (slots, _) = plain.as_chunks::<BLKPTR_LEN>();
-    let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
-    for (slot_bytes, dst) in slots.iter().zip(ptrs.iter_mut()) {
+    for (slot_bytes, dst) in slots.iter().zip(ptrs_out.iter_mut()) {
         let child = BlkPtr::decode(slot_bytes)?;
         if !child.is_hole() {
             validate_ptr(&child, expected_level - 1, expected_obj_type, ctx.layout)?;
@@ -898,28 +1184,25 @@ fn read_indirect_ptrs<D: BlockIo, A: BlockAllocator>(
         }
         *dst = child;
     }
-    Ok(ptrs)
+    Ok(())
 }
 
 fn write_indirect<D: BlockIo, A: BlockAllocator>(
     level: u8,
     obj_type: u8,
     ptrs: &[BlkPtr; BLKPTRS_PER_INDIRECT],
+    plain: &mut [u8; BLOCK_SIZE],
     ctx: &mut CowCtx<'_, D, A>,
     allocated: &mut Vec<BlkPtr>,
 ) -> Result<BlkPtr, CowError> {
-    let encoded = encode_indirect_block(ptrs, ctx.try_lz4)?;
+    let encoded = encode_indirect_block_into(ptrs, ctx.try_lz4, plain)?;
     if matches!(encoded, EncodedBlock::Hole) {
         return Ok(BlkPtr::hole());
     }
-    let mut plain = [0u8; BLOCK_SIZE];
-    let (slots, _) = plain.as_chunks_mut::<BLKPTR_LEN>();
-    for (bp, dst) in ptrs.iter().zip(slots.iter_mut()) {
-        bp.encode(dst)?;
-    }
-    write_encoded_block(encoded, &plain, level, obj_type, ctx, allocated)
+    write_encoded_block(encoded, plain, level, obj_type, ctx, allocated)
 }
 
+#[inline(never)]
 fn write_encoded_block<D: BlockIo, A: BlockAllocator>(
     encoded: EncodedBlock,
     plain: &[u8; BLOCK_SIZE],
@@ -957,8 +1240,9 @@ fn write_encoded_block<D: BlockIo, A: BlockAllocator>(
     let mut tmp = [0u8; BLKPTR_LEN];
     bp.encode(&mut tmp)?;
 
-    ctx.io.write_blocks(block_id, &phys_bytes)?;
+    // Record before write_blocks so any I/O error still exposes this block for rollback.
     allocated.push(bp);
+    ctx.io.write_blocks(block_id, &phys_bytes)?;
 
     let provenance = BlockProvenance::from_blkptr(&bp);
     match ctx.cache.insert_verified(block_id, plain, provenance, None) {
@@ -971,7 +1255,7 @@ fn write_encoded_block<D: BlockIo, A: BlockAllocator>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeSet;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::vec;
 
     use super::*;
@@ -982,6 +1266,7 @@ mod tests {
         blocks: Vec<[u8; BLOCK_SIZE]>,
         reads: Vec<BlockId>,
         writes: Vec<BlockId>,
+        fail_write_after: Option<usize>,
     }
 
     impl CountingMemIo {
@@ -990,6 +1275,7 @@ mod tests {
                 blocks: vec![[0u8; BLOCK_SIZE]; num_blocks as usize],
                 reads: Vec::new(),
                 writes: Vec::new(),
+                fail_write_after: None,
             }
         }
 
@@ -1018,6 +1304,12 @@ mod tests {
             let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
             let base = start.get() as usize;
             for i in 0..count {
+                if let Some(ref mut remaining) = self.fail_write_after {
+                    if *remaining == 0 {
+                        return Err(BlockIoError::IoError);
+                    }
+                    *remaining -= 1;
+                }
                 self.writes.push(BlockId::new(start.get() + i as u64));
                 self.blocks[base + i].copy_from_slice(&buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
             }
@@ -1054,9 +1346,9 @@ mod tests {
     }
 
     impl BlockAllocator for BumpAllocator {
-        fn alloc_block(&mut self) -> Result<BlockId, BlockIoError> {
+        fn alloc_block(&mut self) -> Result<BlockId, BlockAllocError> {
             if self.next >= self.end {
-                return Err(BlockIoError::OutOfBounds);
+                return Err(BlockAllocError::NoSpace);
             }
             let id = BlockId::new(self.next);
             self.next += self.step;
@@ -1098,6 +1390,40 @@ mod tests {
         buf
     }
 
+    fn count_live_blocks(
+        io: &mut CountingMemIo,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+        dnode: &Dnode,
+    ) -> u64 {
+        fn walk(
+            io: &mut CountingMemIo,
+            cache: &mut BlockCache,
+            layout: &PoolLayout,
+            bp: &BlkPtr,
+        ) -> u64 {
+            if bp.is_hole() {
+                return 0;
+            }
+            if bp.level == 0 {
+                return 1;
+            }
+            let mut plain = [0u8; BLOCK_SIZE];
+            let mut scratch = [0u8; BLOCK_SIZE];
+            read_verified_block(io, cache, layout, bp, &mut plain, &mut scratch).unwrap();
+            let (slots, _) = plain.as_chunks::<BLKPTR_LEN>();
+            let mut count = 1u64;
+            for slot in slots {
+                let child = BlkPtr::decode(slot).unwrap();
+                if !child.is_hole() {
+                    count += walk(io, cache, layout, &child);
+                }
+            }
+            count
+        }
+        walk(io, cache, layout, &dnode.root_bp)
+    }
+
     #[test]
     fn canonical_nlevels_boundaries() {
         assert_eq!(canonical_nlevels(None), 1);
@@ -1113,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn height_growth_1_to_2_to_3_across_fanout_64_boundaries() {
+    fn height_growth_1_to_5_and_collapse_across_fanout_64_boundaries() {
         let layout = make_layout(256);
         let mut io = CountingMemIo::new(layout.total_blocks());
         let mut cache = BlockCache::new(32).unwrap();
@@ -1144,7 +1470,7 @@ mod tests {
             assert_eq!(c.dnode.root_bp.level, 1);
             assert_eq!(c.dnode.root_bp.birth_txg, Txg::new(2));
             assert_eq!(c.freed.len(), 0);
-            assert_eq!(c.allocated.len(), 2); // leaf 63 + indirect level 1
+            assert_eq!(c.allocated.len(), 2);
             assert_eq!(c.dnode.used_blocks, 3);
             dnode = c.dnode;
         }
@@ -1159,7 +1485,7 @@ mod tests {
             assert_eq!(c.dnode.root_bp.level, 2);
             assert_eq!(c.dnode.root_bp.birth_txg, Txg::new(3));
             assert_eq!(c.freed.len(), 0);
-            assert_eq!(c.allocated.len(), 3); // leaf 64 + ind1_b + ind2
+            assert_eq!(c.allocated.len(), 3);
             assert_eq!(c.dnode.used_blocks, 6);
             dnode = c.dnode;
         }
@@ -1178,11 +1504,11 @@ mod tests {
             .unwrap();
             assert_eq!(c.dnode.nlevels, 3);
             assert_eq!(c.dnode.root_bp.level, 2);
-            assert_eq!(c.freed.len(), 1); // old ind2
+            assert_eq!(c.freed.len(), 1);
             dnode = c.dnode;
         }
 
-        // Block 4096 -> grows to nlevels = 4 (materializing wrapped slot 0 without reading it).
+        // Block 4096 -> grows to nlevels = 4.
         let b4096 = tagged_block(0x46);
         {
             let mut ctx = CowCtx::new(&layout, Txg::new(5), true, &mut io, &mut cache, &mut alloc);
@@ -1200,6 +1526,24 @@ mod tests {
             dnode = c.dnode;
         }
 
+        // Block 16_777_215 (max addressable block 64^4 - 1) -> grows to nlevels = 5.
+        let bmax = tagged_block(0xFE);
+        {
+            let mut ctx = CowCtx::new(&layout, Txg::new(6), true, &mut io, &mut cache, &mut alloc);
+            let c = cow_write_block(
+                &dnode,
+                MAX_ADDRESSABLE_BLOCKS - 1,
+                &bmax,
+                Some(MAX_ADDRESSABLE_BYTES),
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(c.dnode.nlevels, MAX_NLEVELS);
+            assert_eq!(c.dnode.root_bp.level, MAX_NLEVELS - 1);
+            assert_eq!(c.dnode.root_bp.birth_txg, Txg::new(6));
+            dnode = c.dnode;
+        }
+
         // Verify all written blocks and sparse holes read back identically.
         let mut out = [0u8; BLOCK_SIZE];
         for (idx, expected) in [
@@ -1208,12 +1552,27 @@ mod tests {
             (64, b64),
             (4_095, b4095),
             (4_096, b4096),
+            (MAX_ADDRESSABLE_BLOCKS - 1, bmax),
         ] {
             read_object_block(&mut io, &mut cache, &layout, &dnode, idx, &mut out).unwrap();
             assert_eq!(out, expected, "mismatch at block {idx}");
         }
         read_object_block(&mut io, &mut cache, &layout, &dnode, 17, &mut out).unwrap();
         assert_eq!(out, [0u8; BLOCK_SIZE]);
+
+        // Collapse straight from nlevels = 5 down to nlevels = 1 via hole punch.
+        let c_collapse = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(7), true, &mut io, &mut cache, &mut alloc);
+            cow_punch_hole(&dnode, 1, MAX_ADDRESSABLE_BLOCKS - 1, &mut ctx).unwrap()
+        };
+        assert_eq!(c_collapse.dnode.nlevels, 1);
+        assert_eq!(c_collapse.dnode.used_blocks, 1);
+        assert_eq!(
+            count_live_blocks(&mut io, &mut cache, &layout, &c_collapse.dnode),
+            1
+        );
+        read_object_block(&mut io, &mut cache, &layout, &c_collapse.dnode, 0, &mut out).unwrap();
+        assert_eq!(out, b0);
     }
 
     #[test]
@@ -1231,11 +1590,9 @@ mod tests {
             cow_write_blocks(&dnode, &[(0, &b0), (1, &b1)], None, &mut ctx).unwrap()
         };
         assert_eq!(c1.dnode.nlevels, 2);
-        // Allocated: leaf 0, leaf 1, indirect level 1.
         let leaf1_block = c1.allocated[1].offset_blocks;
         assert_ne!(leaf1_block, c1.allocated[0].offset_blocks);
 
-        // Cold cache so any read of leaf 1 would definitely hit CountingMemIo.
         cache.clear_unpinned();
         io.clear_counts();
 
@@ -1245,11 +1602,10 @@ mod tests {
             cow_write_block(&c1.dnode, 0, &b0_new, None, &mut ctx).unwrap()
         };
 
-        // Only the indirect block may be read; neither old leaf 0 nor sibling leaf 1 is read.
         assert_eq!(io.reads, vec![c1.dnode.root_bp.offset_blocks]);
         assert!(!io.reads.contains(&leaf1_block));
         assert_eq!(c2.dnode.nlevels, 2);
-        assert_eq!(c2.freed.len(), 2); // old leaf 0 + old indirect
+        assert_eq!(c2.freed.len(), 2);
 
         let mut out = [0u8; BLOCK_SIZE];
         read_object_block(&mut io, &mut cache, &layout, &c2.dnode, 0, &mut out).unwrap();
@@ -1259,11 +1615,57 @@ mod tests {
     }
 
     #[test]
+    fn cached_and_cold_indirect_reads_agree_compressed_and_uncompressed() {
+        for try_lz4 in [false, true] {
+            let layout = make_layout(128);
+            let mut io = CountingMemIo::new(layout.total_blocks());
+            let mut cache = BlockCache::new(16).unwrap();
+            let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+            let b0 = tagged_block(0x21);
+            let b5 = tagged_block(0x43);
+            let b70 = tagged_block(0x65);
+
+            let c = {
+                let mut ctx = CowCtx::new(
+                    &layout,
+                    Txg::new(1),
+                    try_lz4,
+                    &mut io,
+                    &mut cache,
+                    &mut alloc,
+                );
+                cow_write_blocks(
+                    &empty_file_dnode(80 * BLOCK_SIZE as u64),
+                    &[(0, &b0), (5, &b5), (70, &b70)],
+                    None,
+                    &mut ctx,
+                )
+                .unwrap()
+            };
+
+            let mut cold_cache = BlockCache::new(16).unwrap();
+            let mut warm_out = [0u8; BLOCK_SIZE];
+            let mut cold_out = [0u8; BLOCK_SIZE];
+            for (idx, expected) in [(0, b0), (5, b5), (70, b70)] {
+                read_object_block(&mut io, &mut cache, &layout, &c.dnode, idx, &mut warm_out)
+                    .unwrap();
+                read_object_block(
+                    &mut io,
+                    &mut cold_cache,
+                    &layout,
+                    &c.dnode,
+                    idx,
+                    &mut cold_out,
+                )
+                .unwrap();
+                assert_eq!(warm_out, expected);
+                assert_eq!(cold_out, expected);
+            }
+        }
+    }
+
+    #[test]
     fn section_6_3_counterexample_zero_overwrite_collapses_without_size_change() {
-        // Object with size = 256 KiB, block 0 = "a", block 10 = "b" (nlevels = 2).
-        // Overwriting block 10 with all zeros WITHOUT changing `size` must collapse
-        // to nlevels = 1 with root_bp pointing straight at unchanged block 0, and
-        // old indirect + old block 10 in `freed`.
         let size_256k = 256 * 1024;
         let layout = make_layout(128);
         let mut io = CountingMemIo::new(layout.total_blocks());
@@ -1349,8 +1751,8 @@ mod tests {
         let b0 = tagged_block(0x31);
         let mut b1 = [0u8; BLOCK_SIZE];
         b1[100] = 0xAA;
-        b1[2000] = 0xBB; // Past partial tail cutoff of 512 bytes.
-        let b130 = tagged_block(0x82); // nlevels = 3
+        b1[2000] = 0xBB;
+        let b130 = tagged_block(0x82);
 
         let c1 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
@@ -1365,8 +1767,7 @@ mod tests {
         assert_eq!(c1.dnode.nlevels, 3);
         let used_initial = c1.dnode.used_blocks;
 
-        // 1. Truncate into middle of block 1 (4096 + 512): zeroes bytes 512..4096 of block 1,
-        //    frees block 130 + its indirects, collapses 3 -> 2.
+        // 1. Truncate into middle of block 1 (4096 + 512).
         let c2 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
             cow_truncate(&c1.dnode, BLOCK_SIZE as u64 + 512, &mut ctx).unwrap()
@@ -1381,8 +1782,7 @@ mod tests {
         read_object_block(&mut io, &mut cache, &layout, &c2.dnode, 130, &mut out).unwrap();
         assert_eq!(out, [0u8; BLOCK_SIZE]);
 
-        // 2. Truncate to 4096 + 50: bytes 0..50 of block 1 are all zero, so block 1 becomes
-        //    a hole and the tree collapses 2 -> 1!
+        // 2. Truncate to 4096 + 50: block 1 becomes all-zero hole -> collapses 2 -> 1.
         let c3 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(3), false, &mut io, &mut cache, &mut alloc);
             cow_truncate(&c2.dnode, BLOCK_SIZE as u64 + 50, &mut ctx).unwrap()
@@ -1395,7 +1795,7 @@ mod tests {
         read_object_block(&mut io, &mut cache, &layout, &c3.dnode, 1, &mut out).unwrap();
         assert_eq!(out, [0u8; BLOCK_SIZE]);
 
-        // 3. Truncate to 0: frees remaining leaf, root_bp becomes hole, used_blocks == 0.
+        // 3. Truncate to 0: root becomes hole, used_blocks == 0.
         let c4 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(4), false, &mut io, &mut cache, &mut alloc);
             cow_truncate(&c3.dnode, 0, &mut ctx).unwrap()
@@ -1406,6 +1806,33 @@ mod tests {
         assert_eq!(c4.dnode.used_blocks, 0);
         assert_eq!(c4.freed.len(), 1);
         assert!(used_initial >= 4);
+    }
+
+    #[test]
+    fn truncate_extend_zeroes_partial_tail_past_old_eof() {
+        let layout = make_layout(128);
+        let mut io = CountingMemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(16).unwrap();
+        let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+
+        // Construct a file with size = 100 whose leaf has nonzero garbage past byte 100.
+        let mut dirty_tail = [0u8; BLOCK_SIZE];
+        dirty_tail[10] = 0x11;
+        dirty_tail[500] = 0xEE;
+        let c1 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            cow_write_block(&empty_file_dnode(100), 0, &dirty_tail, Some(100), &mut ctx).unwrap()
+        };
+
+        let c2 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+            cow_truncate(&c1.dnode, 2000, &mut ctx).unwrap()
+        };
+        assert_eq!(c2.dnode.size, 2000);
+        let mut out = [0u8; BLOCK_SIZE];
+        read_object_block(&mut io, &mut cache, &layout, &c2.dnode, 0, &mut out).unwrap();
+        assert_eq!(out[10], 0x11);
+        assert!(out[100..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1432,12 +1859,9 @@ mod tests {
             .unwrap()
         };
         assert_eq!(c1.dnode.nlevels, 3);
-        // 5 leaves + 4 level-1 indirects (slots 0, 1, 2, 3) + 1 level-2 indirect = 10 blocks.
         assert_eq!(c1.allocated.len(), 10);
         assert_eq!(c1.dnode.used_blocks, 10);
 
-        // Punch [10, 193): clears b10, entire slot 1 (b64 + ind1_1), entire slot 2 (b129 + ind1_2),
-        // entire slot 3 (b192 + ind1_3), plus ind1_0 and ind2 -> collapses straight to nlevels = 1 (b0)!
         let c2 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(2), true, &mut io, &mut cache, &mut alloc);
             cow_punch_hole(&c1.dnode, 10, 183, &mut ctx).unwrap()
@@ -1453,7 +1877,6 @@ mod tests {
         let all_alloc: BTreeSet<BlockId> = c1.allocated.iter().map(|bp| bp.offset_blocks).collect();
         assert_eq!(all_freed, all_alloc);
 
-        // Punching an already-hole range is a zero-write no-op.
         io.clear_counts();
         let c3 = {
             let mut ctx = CowCtx::new(&layout, Txg::new(3), true, &mut io, &mut cache, &mut alloc);
@@ -1536,7 +1959,6 @@ mod tests {
         let mut cache = BlockCache::new(16).unwrap();
         let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
 
-        // Duplicate writes: last entry wins (non-zero -> zero -> hole).
         let b5 = tagged_block(0x55);
         let zeros = [0u8; BLOCK_SIZE];
         let c1 = {
@@ -1553,16 +1975,54 @@ mod tests {
         assert_eq!(c1.dnode.nlevels, 1);
         assert!(c1.allocated.is_empty());
 
-        // Out-of-range block index rejected.
+        // Out-of-range block index, free dnode, non-canonical hole root, oversize dnode,
+        // shrinking new_size, and write past EOF are all rejected cleanly.
         {
             let mut ctx = CowCtx::new(&layout, Txg::new(5), false, &mut io, &mut cache, &mut alloc);
             assert_eq!(
-                cow_write_block(&c1.dnode, MAX_ADDRESSABLE_BLOCKS, &b5, None, &mut ctx),
-                Err(CowError::BlockIndexOutOfRange(MAX_ADDRESSABLE_BLOCKS))
+                cow_write_block(&c1.dnode, MAX_ADDRESSABLE_BLOCKS, &b5, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::BlockIndexOutOfRange(MAX_ADDRESSABLE_BLOCKS)
             );
             assert_eq!(
-                cow_write_block(&Dnode::free(), 0, &b5, None, &mut ctx),
-                Err(CowError::FreeDnode)
+                cow_write_block(&Dnode::free(), 0, &b5, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::FreeDnode
+            );
+            let mut bad_hole = empty_file_dnode(0);
+            bad_hole.nlevels = 2;
+            assert_eq!(
+                cow_write_block(&bad_hole, 0, &zeros, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::NonCanonicalHoleRoot { nlevels: 2 }
+            );
+            let oversize = empty_file_dnode(MAX_ADDRESSABLE_BYTES + 1);
+            assert_eq!(
+                cow_write_block(&oversize, 0, &zeros, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::SizeOutOfRange(MAX_ADDRESSABLE_BYTES + 1)
+            );
+            assert_eq!(
+                cow_write_block(&c1.dnode, 0, &b5, Some(BLOCK_SIZE as u64), &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::SizeShrinkNotAllowed {
+                    current: 6 * BLOCK_SIZE as u64,
+                    requested: BLOCK_SIZE as u64,
+                }
+            );
+            assert_eq!(
+                cow_write_block(&c1.dnode, 6, &b5, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::WritePastEof {
+                    block_idx: 6,
+                    size: 6 * BLOCK_SIZE as u64,
+                }
             );
         }
 
@@ -1588,18 +2048,20 @@ mod tests {
                 &mut alloc,
             );
             assert_eq!(
-                cow_write_block(&c2.dnode, 0, &zeros, None, &mut ctx),
-                Err(CowError::BirthTxgRegression {
+                cow_write_block(&c2.dnode, 0, &zeros, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::BirthTxgRegression {
                     existing: Txg::new(20),
                     curr_txg: Txg::new(19),
-                })
+                }
             );
         }
 
         // Allocator returning BlockId::HOLE or out-of-data-region block is rejected.
         struct BadAlloc(BlockId);
         impl BlockAllocator for BadAlloc {
-            fn alloc_block(&mut self) -> Result<BlockId, BlockIoError> {
+            fn alloc_block(&mut self) -> Result<BlockId, BlockAllocError> {
                 Ok(self.0)
             }
         }
@@ -1614,10 +2076,63 @@ mod tests {
                 &mut bad_alloc,
             );
             assert_eq!(
-                cow_write_block(&c2.dnode, 0, &b5, None, &mut ctx),
-                Err(CowError::InvalidAllocation(bad))
+                cow_write_block(&c2.dnode, 0, &b5, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::InvalidAllocation(bad)
             );
         }
+    }
+
+    #[test]
+    fn no_space_and_io_error_return_partial_allocations_for_rollback() {
+        let layout = make_layout(128);
+        let mut io = CountingMemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(16).unwrap();
+
+        let b0 = tagged_block(0x11);
+        let b1 = tagged_block(0x22);
+        let b64 = tagged_block(0x33);
+
+        // 1. Allocator runs out of space after 2 blocks while writing a 3-level batch.
+        let end_2 = layout.data_start().checked_add(2).unwrap();
+        let mut small_alloc = BumpAllocator::new(layout.data_start(), end_2);
+        let failure = {
+            let mut ctx = CowCtx::new(
+                &layout,
+                Txg::new(1),
+                false,
+                &mut io,
+                &mut cache,
+                &mut small_alloc,
+            );
+            cow_write_blocks(
+                &empty_file_dnode(65 * BLOCK_SIZE as u64),
+                &[(0, &b0), (1, &b1), (64, &b64)],
+                None,
+                &mut ctx,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(failure.error, CowError::NoSpace);
+        assert_eq!(failure.allocated.len(), 2);
+
+        // 2. BlockIo fails on the 2nd write: failure.allocated still includes BOTH the
+        //    1st written block AND the 2nd block whose write failed.
+        let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+        io.fail_write_after = Some(1);
+        let io_failure = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+            cow_write_blocks(
+                &empty_file_dnode(65 * BLOCK_SIZE as u64),
+                &[(0, &b0), (1, &b1), (64, &b64)],
+                None,
+                &mut ctx,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(io_failure.error, CowError::Io(BlockIoError::IoError));
+        assert_eq!(io_failure.allocated.len(), 2);
     }
 
     #[test]
@@ -1643,10 +2158,11 @@ mod tests {
             bad_dnode.root_bp.offset_blocks = bad_off;
             io.clear_counts();
             let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
-            // Writing block 1 would wrap root_bp into NodeSource::Wrapped; must fail before any I/O.
             assert_eq!(
-                cow_write_block(&bad_dnode, 1, &b1, None, &mut ctx),
-                Err(CowError::Tree(TreeError::OutOfDataRegion(bad_off)))
+                cow_write_block(&bad_dnode, 1, &b1, None, &mut ctx)
+                    .unwrap_err()
+                    .error,
+                CowError::Tree(TreeError::OutOfDataRegion(bad_off))
             );
             assert!(io.reads.is_empty());
             assert!(io.writes.is_empty());
@@ -1660,7 +2176,6 @@ mod tests {
         let mut cache = BlockCache::new(1).unwrap();
         let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
 
-        // Fill and pin the single cache slot so insert_verified skips caching newly written blocks.
         let pinned_key = layout.data_start().checked_add(120).unwrap();
         cache
             .insert(pinned_key, &[0xAA; BLOCK_SIZE], false, None)
@@ -1681,7 +2196,190 @@ mod tests {
             .unwrap()
         };
         assert_eq!(c.dnode.nlevels, 2);
-        // Fresh tree write with pinned cache must perform zero reads (no re-read of written root).
         assert!(io.reads.is_empty());
+    }
+
+    #[test]
+    fn randomized_model_check_canonical_height_used_blocks_and_logical_digest() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+
+        const MAX_BLOCK: u64 = 140; // Spans nlevels 1, 2, and 3.
+        let layout = make_layout(4096);
+
+        for seed in 0u64..10 {
+            let mut rng = Rng(seed.wrapping_mul(0xDEAD_BEEF_CAFE_BABE) ^ 0x1234_5678);
+            let mut io = CountingMemIo::new(layout.total_blocks());
+            let mut cache = BlockCache::new(64).unwrap();
+            let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+            let mut dnode = empty_file_dnode(0);
+            let mut model: BTreeMap<u64, [u8; BLOCK_SIZE]> = BTreeMap::new();
+            let mut ref_size = 0u64;
+
+            for step in 0u64..60 {
+                let txg = Txg::new(step + 1);
+                let op = rng.next() % 5;
+                match op {
+                    0 | 1 => {
+                        // Single block write (occasionally all zeros).
+                        let idx = rng.next() % MAX_BLOCK;
+                        let needed_size = (idx + 1) * BLOCK_SIZE as u64;
+                        let new_size = if needed_size > ref_size {
+                            Some(needed_size)
+                        } else {
+                            None
+                        };
+                        let data = if rng.next().is_multiple_of(4) {
+                            [0u8; BLOCK_SIZE]
+                        } else {
+                            tagged_block((rng.next() & 0xFE) as u8 | 1)
+                        };
+                        let mut ctx = CowCtx::new(
+                            &layout,
+                            txg,
+                            step.is_multiple_of(2),
+                            &mut io,
+                            &mut cache,
+                            &mut alloc,
+                        );
+                        dnode = cow_write_block(&dnode, idx, &data, new_size, &mut ctx)
+                            .unwrap()
+                            .dnode;
+                        if let Some(sz) = new_size {
+                            ref_size = sz;
+                        }
+                        if is_all_zero_block(&data) {
+                            model.remove(&idx);
+                        } else {
+                            model.insert(idx, data);
+                        }
+                    }
+                    2 => {
+                        // Batch write of 1..=4 blocks.
+                        let n = (rng.next() % 4) + 1;
+                        let mut items = Vec::with_capacity(n as usize);
+                        let mut max_idx = 0u64;
+                        for _ in 0..n {
+                            let idx = rng.next() % MAX_BLOCK;
+                            max_idx = max_idx.max(idx);
+                            let data = if rng.next().is_multiple_of(3) {
+                                [0u8; BLOCK_SIZE]
+                            } else {
+                                tagged_block((rng.next() & 0xFE) as u8 | 1)
+                            };
+                            items.push((idx, data));
+                        }
+                        let needed_size = (max_idx + 1) * BLOCK_SIZE as u64;
+                        let new_size = if needed_size > ref_size {
+                            Some(needed_size)
+                        } else {
+                            None
+                        };
+                        let refs: Vec<(u64, &[u8; BLOCK_SIZE])> =
+                            items.iter().map(|(i, d)| (*i, d)).collect();
+                        let mut ctx =
+                            CowCtx::new(&layout, txg, true, &mut io, &mut cache, &mut alloc);
+                        dnode = cow_write_blocks(&dnode, &refs, new_size, &mut ctx)
+                            .unwrap()
+                            .dnode;
+                        if let Some(sz) = new_size {
+                            ref_size = sz;
+                        }
+                        for (idx, data) in items {
+                            if is_all_zero_block(&data) {
+                                model.remove(&idx);
+                            } else {
+                                model.insert(idx, data);
+                            }
+                        }
+                    }
+                    3 => {
+                        // Hole punch preserving size.
+                        let first = rng.next() % MAX_BLOCK;
+                        let count = (rng.next() % 80) + 1;
+                        let end = first.saturating_add(count);
+                        let mut ctx =
+                            CowCtx::new(&layout, txg, false, &mut io, &mut cache, &mut alloc);
+                        dnode = cow_punch_hole(&dnode, first, count, &mut ctx)
+                            .unwrap()
+                            .dnode;
+                        model.retain(|&idx, _| idx < first || idx >= end);
+                    }
+                    _ => {
+                        // Truncate (shrink or extend, including partial-block offsets).
+                        let new_sz = rng.next() % (MAX_BLOCK * BLOCK_SIZE as u64);
+                        let mut ctx =
+                            CowCtx::new(&layout, txg, true, &mut io, &mut cache, &mut alloc);
+                        dnode = cow_truncate(&dnode, new_sz, &mut ctx).unwrap().dnode;
+                        if new_sz < ref_size {
+                            let keep = new_sz.div_ceil(BLOCK_SIZE as u64);
+                            model.retain(|&idx, _| idx < keep);
+                            let tail_off = (new_sz % BLOCK_SIZE as u64) as usize;
+                            if tail_off != 0 {
+                                let tail_idx = keep - 1;
+                                if let Some(buf) = model.get_mut(&tail_idx) {
+                                    buf[tail_off..].fill(0);
+                                    if is_all_zero_block(buf) {
+                                        model.remove(&tail_idx);
+                                    }
+                                }
+                            }
+                        }
+                        ref_size = new_sz;
+                    }
+                }
+
+                // Check invariants after every single op.
+                let expected_nlevels = canonical_nlevels(model.keys().next_back().copied());
+                assert_eq!(dnode.nlevels, expected_nlevels, "seed={seed} step={step}");
+                assert_eq!(dnode.size, ref_size, "seed={seed} step={step}");
+                if model.is_empty() {
+                    assert!(dnode.root_bp.is_hole());
+                    assert_eq!(dnode.used_blocks, 0);
+                } else {
+                    assert_eq!(dnode.root_bp.level, dnode.nlevels - 1);
+                    let live = count_live_blocks(&mut io, &mut cache, &layout, &dnode);
+                    assert_eq!(dnode.used_blocks, live, "seed={seed} step={step}");
+                }
+            }
+
+            // Verify every block 0..MAX_BLOCK matches reference model.
+            let mut out = [0u8; BLOCK_SIZE];
+            for idx in 0..MAX_BLOCK {
+                read_object_block(&mut io, &mut cache, &layout, &dnode, idx, &mut out).unwrap();
+                let expected = model.get(&idx).copied().unwrap_or([0u8; BLOCK_SIZE]);
+                assert_eq!(out, expected, "seed={seed} idx={idx}");
+            }
+
+            // Verify placement- & TXG-independent logical_blake3 against a freshly built tree.
+            let mut io2 = CountingMemIo::new(layout.total_blocks());
+            let mut cache2 = BlockCache::new(64).unwrap();
+            let start2 = layout.data_start().checked_add(13).unwrap();
+            let mut alloc2 = BumpAllocator::with_step(start2, layout.data_end(), 2);
+            let refs: Vec<(u64, &[u8; BLOCK_SIZE])> = model.iter().map(|(k, v)| (*k, v)).collect();
+            let mut ctx2 = CowCtx::new(
+                &layout,
+                Txg::new(999),
+                false,
+                &mut io2,
+                &mut cache2,
+                &mut alloc2,
+            );
+            let rebuilt =
+                cow_write_blocks(&empty_file_dnode(ref_size), &refs, None, &mut ctx2).unwrap();
+            assert_eq!(dnode.nlevels, rebuilt.dnode.nlevels);
+            assert_eq!(
+                dnode.root_bp.logical_blake3,
+                rebuilt.dnode.root_bp.logical_blake3
+            );
+        }
     }
 }
