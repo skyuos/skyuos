@@ -550,7 +550,10 @@ mod boot {
                 .expect("install core 0 exception stubs");
             cvm_hv::run_user::arch::install_run_user_trampoline(frames.trampoline_hpa)
                 .expect("install core 0 run_user trampoline");
-            let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            cvm_hv::p0_gate::arch::install_event_irq_stubs(frames.trampoline_hpa)
+                .expect("install core 0 event IRQ stubs");
+            let mut idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            cvm_hv::p0_gate::arch::install_event_irq_gates(&mut idt);
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 0 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
@@ -1188,7 +1191,10 @@ mod boot {
         out
     }
 
-    fn test_core0_run_user_asid(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
+    fn test_core0_run_user_asid(
+        hv_cr3_0: u64,
+        entry_area_pdpt_hpa: u64,
+    ) -> cvm_hv::address_space::AsidRoot {
         use cvm_hv::address_space::AsidRoot;
         use cvm_hv::context_switch::{
             HardwareMsrBackend, SavedGprs, SegmentBases, XsaveConfig, XCR0_SSE, XCR0_X87,
@@ -1498,6 +1504,7 @@ mod boot {
             .restore(&mut msr)
             .expect("restore zero HV segment bases");
         assert_eq!(USER_CODE64_SELECTOR, 0x23);
+        user_root
     }
 
     static CORE0_SHARED_STATE: cvm_hv::events_timer::AtomicVcpuSharedState =
@@ -1582,6 +1589,310 @@ mod boot {
         CORE0_SHARED_STATE.reset_zeroed();
     }
 
+    static CORE0_ACTIVE_USERS: cvm_hv::p0_gate::ActiveUserTracker =
+        cvm_hv::p0_gate::ActiveUserTracker::new();
+    static IRQ_INJECT_FIRED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    struct NoopEventIpi;
+    impl cvm_hv::p0_gate::EventIpiSender for NoopEventIpi {
+        fn send_event_ipi(
+            &mut self,
+            _target_core_id: u16,
+        ) -> Result<(), cvm_hv::p0_gate::P0GateError> {
+            Ok(())
+        }
+    }
+
+    struct SmokeP0Mem;
+    impl cvm_hv::p0_gate::P0MemIo for SmokeP0Mem {
+        fn read_p0_bytes(&self, _gpa: u64, _dst: &mut [u8]) -> Result<(), HvStatus> {
+            Err(HvStatus::Efault)
+        }
+        fn write_p0_bytes(&mut self, _gpa: u64, _src: &[u8]) -> Result<(), HvStatus> {
+            Err(HvStatus::Efault)
+        }
+    }
+
+    fn build_core0_p0_smoke_map() -> cvm_hv::partition_map::StaticPartitionMap {
+        use cvm_hv::partition_map::{
+            HpaRange, PartitionKind, PartitionSlice, PtFramePool, StaticPartitionMap,
+            AGENT_FIXED_KERNEL_MEM, MAX_P0_WORKERS, MAX_PARTITIONS,
+        };
+        let mut map = StaticPartitionMap {
+            hv_reserved: HpaRange::new(0x0200_0000, 0x0080_0000),
+            swiotlb: HpaRange::new(0x0280_0000, 0x0080_0000),
+            pt_pool: PtFramePool::new(HpaRange::new(0x0300_0000, 0x0100_0000)),
+            p0_worker_cores: [0; MAX_P0_WORKERS],
+            p0_worker_count: 1,
+            total_cores: 1,
+            partitions: [None; MAX_PARTITIONS],
+            partition_count: 2,
+        };
+        map.partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(0x0400_0000, 0x0100_0000),
+            core_id: 0,
+            p0_worker_id: 0,
+            kernel_typed_len: 0,
+            dma_offset: 0,
+            pt_quota_frames: 64,
+        });
+        map.partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(0x0500_0000, 0x0300_0000),
+            core_id: 0,
+            p0_worker_id: 0,
+            kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+            dma_offset: AGENT_FIXED_KERNEL_MEM,
+            pt_quota_frames: 64,
+        });
+        map
+    }
+
+    fn test_event_irq_handler(
+        vector: u8,
+        _frame: &cvm_hv::exceptions::ExceptionFrame,
+        _gprs: &cvm_hv::exceptions::SavedExceptionGprs,
+    ) -> bool {
+        // Safety: hv_cr3[0] maps LAPIC_DEFAULT_BASE RW-, NX, PCD, PWT, U/S=0.
+        let lapic = unsafe { Lapic::from_mmio_base(LAPIC_DEFAULT_BASE) };
+        lapic.send_eoi();
+
+        if vector != LAPIC_TIMER_VECTOR {
+            return false;
+        }
+
+        let map = build_core0_p0_smoke_map();
+        let mut no_ipi = NoopEventIpi;
+        let out = cvm_hv::p0_gate::handle_inject_agent_event(
+            &map,
+            0, // Partition 0 caller
+            0, // core 0
+            1, // target agent 1 (running user ASID on core 0)
+            hv_abi::EV_VIRTIO_BLK,
+            &CORE0_SHARED_STATE,
+            None,
+            &CORE0_ACTIVE_USERS,
+            &mut no_ipi,
+        )
+        .expect("HV17 live InjectAgentEvent in timer ISR");
+        assert!(out.interrupted_user_asid);
+        assert!(!out.ipi_sent);
+        assert_eq!(
+            out.pending_events & hv_abi::EV_VIRTIO_BLK,
+            hv_abi::EV_VIRTIO_BLK
+        );
+        IRQ_INJECT_FIRED.store(true, Ordering::Release);
+        CORE0_ACTIVE_USERS.take_local_interrupt(0)
+    }
+
+    fn test_core0_p0_gate_and_event_inject(
+        hv_cr3_0: u64,
+        user_root: cvm_hv::address_space::AsidRoot,
+        lapic: &Lapic,
+    ) {
+        use cvm_hv::context_switch::{HardwareMsrBackend, SavedGprs, SegmentBases, XsaveConfig};
+        use cvm_hv::events_timer::SharedStateOps;
+        use cvm_hv::p0_gate::{dispatch_p0_call, NoP0Extension, SnapAckQueueTable};
+        use cvm_hv::run_user::arch::execute_user_asid_via_trampoline;
+        use cvm_hv::syscall::{HypercallRegs, HypercallResult, RFLAGS_ALWAYS_1, RFLAGS_IF};
+        use hv_abi::{UserExitReason, EV_VIRTIO_BLK};
+
+        const USER_CODE_VA: u64 = 0x0040_0000;
+        const USER_SPIN_OFF: u64 = 0x200;
+        const USER_SPIN_VA: u64 = USER_CODE_VA + USER_SPIN_OFF;
+        const USER_STACK_RSP: u64 = 0x0040_1F00;
+        const HV_FS_SENTINEL: u64 = 0x0000_0000_0071_3333;
+        const HV_GS_SENTINEL: u64 = 0x0000_0000_0071_4444;
+        const HV_XMM0_SENTINEL: [u64; 2] = [0x2222_3333_4444_5555, 0x6666_7777_8888_9999];
+        const HV_MXCSR_SENTINEL: u32 = 0x1F80;
+
+        // 1. Verify Partition 0 call gate rejects agent callers uniformly with Eperm
+        //    across 0x0100..=0x0107 (including 0x0106 regardless of `test-console`).
+        let map = build_core0_p0_smoke_map();
+        let agent_shared = [None, Some(&CORE0_SHARED_STATE)];
+        let queues = SnapAckQueueTable::new();
+        let mut p0_mem = SmokeP0Mem;
+        let mut ipi = NoopEventIpi;
+        let mut ext = NoP0Extension;
+        #[cfg(feature = "test-console")]
+        let mut console = cvm_hv::p0_gate::SerialConsoleSink;
+
+        for call_nr in 0x0100u64..=0x0107u64 {
+            let regs = HypercallRegs {
+                rax: call_nr,
+                rdi: 0xDEAD_BEEF,
+                rsi: 0xCAFE,
+                rdx: 0x1234,
+                r10: 0x5678,
+                ..HypercallRegs::default()
+            };
+            let res = dispatch_p0_call(
+                &map,
+                1, // agent caller
+                0,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &CORE0_ACTIVE_USERS,
+                &queues,
+                &mut p0_mem,
+                &mut ipi,
+                &mut ext,
+                #[cfg(feature = "test-console")]
+                &mut console,
+            );
+            assert_eq!(res, HypercallResult::status(HvStatus::Eperm));
+        }
+
+        #[cfg(not(feature = "test-console"))]
+        {
+            let regs = HypercallRegs {
+                rax: 0x0106,
+                ..HypercallRegs::default()
+            };
+            let res = dispatch_p0_call(
+                &map,
+                0, // Partition 0 caller
+                0,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &CORE0_ACTIVE_USERS,
+                &queues,
+                &mut p0_mem,
+                &mut ipi,
+                &mut ext,
+            );
+            assert_eq!(res, HypercallResult::status(HvStatus::Enosys));
+        }
+
+        // 2. Write a tiny CPL3 loop into USER_SMOKE_PAGES code page (+0x200):
+        //      mov ebx, 0x12345678   (5 bytes)
+        //      mov r12d, 0xCAFEBABE  (6 bytes)
+        //      1: jmp 1b             (2 bytes)
+        let spin_code: [u8; 13] = [
+            0xBB, 0x78, 0x56, 0x34, 0x12, // mov ebx, 0x12345678
+            0x41, 0xBC, 0xBE, 0xBA, 0xFE, 0xCA, // mov r12d, 0xCAFEBABE
+            0xEB, 0xFE, // jmp .
+        ];
+        let code_hpa = (USER_SMOKE_PAGES.0.get() as u64) + 4 * PAGE_SIZE;
+        // Safety: code_hpa is an identity-mapped `.bss` page owned exclusively by core 0.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                spin_code.as_ptr(),
+                (code_hpa + USER_SPIN_OFF) as *mut u8,
+                spin_code.len(),
+            );
+        }
+
+        CORE0_SHARED_STATE.reset_zeroed();
+        IRQ_INJECT_FIRED.store(false, Ordering::Release);
+        assert!(CORE0_ACTIVE_USERS
+            .try_enter_user_asid(0, 1, &CORE0_SHARED_STATE)
+            .expect("enter user ASID tracking"));
+
+        // Safety: core 0 runs at CPL0 with SSE/XSAVE enabled.
+        let mut msr = unsafe { HardwareMsrBackend::new() };
+        let hv_segments = SegmentBases {
+            fs_base: HV_FS_SENTINEL,
+            gs_base: HV_GS_SENTINEL,
+            kernel_gs_base: 0,
+        };
+        hv_segments
+            .restore(&mut msr)
+            .expect("seed HV segment bases for HV17");
+        write_xmm0_raw(&HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
+
+        let xsave_cfg = XsaveConfig::sse_default();
+        // Safety: core 0 owns SMOKE_USER_XSAVE and SMOKE_OUT_XSAVE exclusively.
+        let (user_xsave, out_xsave) = unsafe {
+            let u = (*SMOKE_USER_XSAVE.0.get()).assume_init_mut();
+            let o = (*SMOKE_OUT_XSAVE.0.get()).assume_init_mut();
+            (u, o)
+        };
+
+        // Install IRQ handler and arm unmasked one-shot LAPIC timer (~1 ms) so
+        // the timer ISR fires while core 0 executes CPL3 inside `user_root`.
+        cvm_hv::p0_gate::arch::register_event_irq_handler(test_event_irq_handler);
+        let ticks = ns_to_lapic_ticks(1_000_000, 62_500_000).expect("valid timer ticks");
+        lapic
+            .configure_timer(
+                DCR_DIV_BY_16,
+                LAPIC_TIMER_VECTOR,
+                TimerMode::OneShot,
+                false, // unmasked!
+                ticks,
+            )
+            .expect("arm unmasked LAPIC timer for HV17");
+
+        let spin_gprs =
+            SavedGprs::new_user_entry(USER_SPIN_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        // Safety: core 0 runs on hv_cr3[0] with IF=0; iretq enables IF=1 in CPL3.
+        let exit = unsafe {
+            execute_user_asid_via_trampoline(
+                user_root,
+                &spin_gprs,
+                &SegmentBases::zeroed(),
+                user_xsave,
+                out_xsave,
+                &xsave_cfg,
+            )
+        }
+        .expect("HV17 QEMU event-injection round-trip");
+
+        // Re-mask timer and clear handler immediately after returning to hv_cr3[0].
+        lapic
+            .configure_timer(
+                DCR_DIV_BY_16,
+                LAPIC_TIMER_VECTOR,
+                TimerMode::OneShot,
+                true,
+                0,
+            )
+            .expect("remask LAPIC timer");
+        cvm_hv::p0_gate::arch::clear_event_irq_handler();
+
+        // Safety: reading CR3 at CPL0.
+        assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
+        assert!(IRQ_INJECT_FIRED.load(Ordering::Acquire));
+        assert_eq!(exit.reason, UserExitReason::PendingEvent);
+        assert!(
+            exit.gprs.rip >= USER_SPIN_VA && exit.gprs.rip <= USER_SPIN_VA + 11,
+            "unexpected interrupted RIP {:#x}",
+            exit.gprs.rip
+        );
+        if exit.gprs.rip == USER_SPIN_VA + 11 {
+            assert_eq!(exit.gprs.rbx, 0x1234_5678);
+            assert_eq!(exit.gprs.r12, 0xCAFE_BABE);
+        }
+        assert_eq!(
+            CORE0_SHARED_STATE.load_pending_events(Ordering::Acquire) & EV_VIRTIO_BLK,
+            EV_VIRTIO_BLK
+        );
+        assert_eq!(SegmentBases::save(&msr), hv_segments);
+        assert_eq!(read_xmm0_raw(), HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
+
+        CORE0_ACTIVE_USERS.exit_user_asid(0, 1);
+        assert!(
+            !CORE0_ACTIVE_USERS
+                .try_enter_user_asid(0, 1, &CORE0_SHARED_STATE)
+                .expect("re-check pending event blocks reentry"),
+            "must refuse user ASID re-entry while unmasked EV_VIRTIO_BLK is pending"
+        );
+        CORE0_SHARED_STATE.reset_zeroed();
+        SegmentBases::zeroed()
+            .restore(&mut msr)
+            .expect("restore zero HV segment bases");
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
@@ -1597,9 +1908,11 @@ mod boot {
         cvm_hv::serial::write_str(cvm_hv::SYSCALL_BANNER);
         cvm_hv::serial::write_str("\n");
 
-        test_core0_run_user_asid(hv_cr3_0, entry_area_pdpt_hpa);
+        let user_root = test_core0_run_user_asid(hv_cr3_0, entry_area_pdpt_hpa);
         cvm_hv::serial::write_str(cvm_hv::RUN_USER_BANNER);
         cvm_hv::serial::write_str("\n");
+
+        test_core0_p0_gate_and_event_inject(hv_cr3_0, user_root, &lapic);
 
         if topo.logical_cpus >= 2 {
             let target_apic_id =
@@ -1615,6 +1928,8 @@ mod boot {
         cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::EVENTS_TIMER_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::P0_GATE_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }

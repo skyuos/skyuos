@@ -15,6 +15,7 @@ pub mod lapic;
 pub mod measured_p0;
 pub mod mmu_batch;
 pub mod mmu_map;
+pub mod p0_gate;
 pub mod page_table;
 pub mod partition_map;
 pub mod run_user;
@@ -78,6 +79,22 @@ pub use mmu_map::{
     mmu_map, mmu_map_progress, validate_user_prot_bits, InvpcidDescriptor, InvpcidKind,
     TlbInvalidator, PCID_MASK,
 };
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use p0_gate::send_event_ipi_via_lapic;
+#[cfg(all(feature = "test-console", target_arch = "x86_64", target_os = "none"))]
+pub use p0_gate::SerialConsoleSink;
+pub use p0_gate::{
+    check_caller_permission, dispatch_p0_call, dispatch_unified_hypercall,
+    encode_snap_ack_notice_le, handle_inject_agent_event, handle_poll_snap_commit_acks,
+    handle_snap_commit_ack, validate_event_ipi_vector, validate_snap_ack_dma_off,
+    ActiveUserTracker, DmaArenaReader, EventIpiSender, InjectEventOutcome, LapicEventIpiSender,
+    NoP0Extension, P0ExtensionHandler, P0GateError, P0MemIo, SnapAckQueue, SnapAckQueueTable,
+    SnapCommitAckOutcome, UnifiedDispatchCtx, EVENT_INJECT_IPI_VECTOR, EVENT_IRQ_DOORBELL_STUB_VA,
+    EVENT_IRQ_INJECT_STUB_VA, EVENT_IRQ_STUB_MAX_LEN, EVENT_IRQ_STUB_OFFSET, EVENT_IRQ_STUB_STRIDE,
+    EVENT_IRQ_TIMER_STUB_VA, MAX_SNAP_ACK_QUEUE, SNAP_ACK_NOTICE_LEN,
+};
+#[cfg(feature = "test-console")]
+pub use p0_gate::{handle_console_write, ConsoleSink, MAX_CONSOLE_WRITE_LEN};
 pub use page_table::*;
 pub use run_user::{
     decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
@@ -136,6 +153,10 @@ pub const RUN_USER_BANNER: &str = "cvm-hv: run_user_asid cpl3 ok";
 /// Serial banner printed once `VcpuSharedState`, paravirtual TSC clock
 /// parameters, `SetTimer`/`EV_TIMER`, and `PollOrHalt` pass boot smoke checks.
 pub const EVENTS_TIMER_BANNER: &str = "cvm-hv: events/timer/pv-clock ok";
+
+/// Serial banner printed once the Partition 0 call gate (`Eperm` check) and
+/// live user-ASID unmasked event injection check pass on core 0.
+pub const P0_GATE_BANNER: &str = "cvm-hv: p0 gate/event inject ok";
 
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].

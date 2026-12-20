@@ -1,0 +1,2712 @@
+//! Partition 0 privileged call gate, event injection into running user ASIDs,
+//! `SnapCommitAck` delivery, unified hypercall dispatcher, and feature-gated
+//! `test-console` serial output (`HV17-p0-interface-events`, design §3.2, §3.3, §8).
+//!
+//! # Security Invariants
+//!
+//! 1. **Uniform caller check (§3.2):** Any non-Partition-0 caller
+//!    (`caller_partition_id != 0`) attempting any call number `RAX >= P0_CALL_BASE`
+//!    (`0x0100`) is rejected uniformly with [`HvStatus::Eperm`] (`rdx = rsi = rdi = 0`)
+//!    **before** argument decoding or feature-gated dispatch of `0x0106`, so an
+//!    agent cannot probe whether `test-console` is enabled. Conversely, Partition 0
+//!    attempting agent-only calls (`0..=4`, `7`) is rejected with [`HvStatus::Eperm`].
+//! 2. **Copy-then-validate for DMA / Partition 0 inputs (§3.2):** `SnapCommitAck`
+//!    copies the full 128-byte `SnapAck` wire record from the caller's
+//!    `SNAP_CTRL_G2P_DATA` slot into a private stack buffer before decoding via
+//!    `hv_abi::SnapAck::decode`. `ConsoleWrite` (when `test-console` is enabled)
+//!    copies bounded chunks from Partition 0 memory before writing to serial.
+//! 3. **Ordered event injection into running user ASIDs:** Paired with
+//!    [`ActiveUserTracker::try_enter_user_asid`] (`store(pid, Release)` ->
+//!    `fence(SeqCst)` -> check `has_unmasked_pending_events`),
+//!    [`handle_inject_agent_event`] publishes into `VcpuSharedState::pending_events`,
+//!    emits `fence(SeqCst)`, checks `!evt_masked`, and interrupts the target if
+//!    it is running a user ASID (direct local-interrupt flag on the same core, or
+//!    fixed-mode IPI on [`EVENT_INJECT_IPI_VECTOR`] across cores).
+//! 4. **Default-off `test-console` (§8):** `ConsoleWrite` (`0x0106`),
+//!    [`ConsoleSink`], and [`handle_console_write`] exist **only** under
+//!    `#[cfg(feature = "test-console")]`. Confidential builds keep it disabled
+//!    so zero console-write code is compiled and `0x0106` returns [`HvStatus::Enosys`]
+//!    to Partition 0 (`Eperm` to agents).
+
+use core::cell::UnsafeCell;
+use core::fmt;
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, Ordering};
+
+use hv_abi::{
+    HvCall, HvCallNumber, HvStatus, P0Call, SnapAck, SnapCommitAckNotice, SnapCtrlError,
+    P0_CALL_BASE, P0_EV_SNAP_ACK, SNAP_ACK_LEN, SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_SLOT_SIZE,
+};
+
+use crate::address_space::AddressSpaceSet;
+use crate::context_switch::XsaveArea;
+use crate::context_switch::XsaveConfig;
+use crate::dma_notify::{
+    dispatch_dma_notify_call, resolve_dma_notify_route, send_fixed_ipi_with, DmaNotifyError,
+    DoorbellIpiSender, WorkerDoorbellTable, DEFAULT_IPI_IDLE_SPINS, DOORBELL_IPI_VECTOR,
+};
+use crate::events_timer::{
+    dispatch_timer_or_halt_call, has_unmasked_pending_events, inject_guest_event,
+    valid_event_mask_for_partition, EventsError, HaltCpuBackend, SharedStateOps,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+use crate::lapic::Lapic;
+use crate::lapic::{
+    IcrAccess, LapicError, LAPIC_TIMER_VECTOR, SVR_SPURIOUS_VECTOR, XAPIC_BROADCAST_ID,
+};
+use crate::mmu_batch::{mmu_batch_progress, mmu_unmap_progress, DmaOpReader};
+use crate::mmu_map::{mmu_map_progress, TlbInvalidator};
+use crate::page_table::PageTableMemory;
+use crate::partition_map::{
+    PartitionKind, StaticPartitionMap, MAX_AGENTS, MAX_CORES, MAX_P0_WORKERS,
+};
+use crate::run_user::{run_user_asid, run_user_result_to_hypercall, UserRunBackend};
+use crate::scheduler::{CoreScheduler, QuantumTimerBackend};
+use crate::smp::{PerCoreState, UNREPORTED_APIC_ID};
+use crate::syscall::{HypercallRegs, HypercallResult};
+
+/// Default interrupt vector assigned to cross-core user-ASID event injection IPIs (`0x42`).
+///
+/// Distinct from exceptions (`0..32`), [`LAPIC_TIMER_VECTOR`] (`0x40`),
+/// [`DOORBELL_IPI_VECTOR`] (`0x41`), and [`SVR_SPURIOUS_VECTOR`] (`0xFF`).
+pub const EVENT_INJECT_IPI_VECTOR: u8 = 0x42;
+
+/// Number of buffered [`SnapCommitAckNotice`] entries per Partition 0 worker.
+pub const MAX_SNAP_ACK_QUEUE: usize = 64;
+
+/// Maximum bytes accepted per `P0Call::ConsoleWrite` invocation (`test-console` only).
+#[cfg(feature = "test-console")]
+pub const MAX_CONSOLE_WRITE_LEN: usize = 4096;
+
+/// Encoded byte length of one [`SnapCommitAckNotice`] (`8` bytes).
+pub const SNAP_ACK_NOTICE_LEN: usize = size_of::<SnapCommitAckNotice>();
+
+/// Byte offset inside the 4 KiB `ENTRY_AREA_TRAMPOLINE_VA` page where `HV17`'s
+/// external-IRQ/IPI `CR3`-switching stubs (`0x40`, `0x41`, `0x42`) are installed.
+///
+/// Placed strictly between `HV14`'s `run_user` trampoline (`[0x500..0x640)`) and
+/// `HV07`'s exception/IST stubs (`[0x800..0x1000)`).
+pub const EVENT_IRQ_STUB_OFFSET: usize = 0x640;
+
+/// Maximum byte size reserved for `HV17`'s external-IRQ/IPI stubs (`[0x640..0x800)`).
+pub const EVENT_IRQ_STUB_MAX_LEN: usize = 0x1C0;
+
+/// Fixed stride in bytes between consecutive IRQ entry shims (`0x40`, `0x41`, `0x42`).
+pub const EVENT_IRQ_STUB_STRIDE: usize = 16;
+
+/// Virtual address of the `LAPIC_TIMER_VECTOR` (`0x40`) entry stub in `ENTRY_AREA_VA`.
+pub const EVENT_IRQ_TIMER_STUB_VA: u64 =
+    crate::entry_area::ENTRY_AREA_TRAMPOLINE_VA + (EVENT_IRQ_STUB_OFFSET as u64);
+/// Virtual address of the `DOORBELL_IPI_VECTOR` (`0x41`) entry stub in `ENTRY_AREA_VA`.
+pub const EVENT_IRQ_DOORBELL_STUB_VA: u64 =
+    EVENT_IRQ_TIMER_STUB_VA + (EVENT_IRQ_STUB_STRIDE as u64);
+/// Virtual address of the `EVENT_INJECT_IPI_VECTOR` (`0x42`) entry stub in `ENTRY_AREA_VA`.
+pub const EVENT_IRQ_INJECT_STUB_VA: u64 =
+    EVENT_IRQ_DOORBELL_STUB_VA + (EVENT_IRQ_STUB_STRIDE as u64);
+
+const FIRST_EXTERNAL_VECTOR: u8 = 32;
+
+const _: () = {
+    assert!(SNAP_ACK_NOTICE_LEN == 8);
+    assert!(EVENT_INJECT_IPI_VECTOR >= FIRST_EXTERNAL_VECTOR);
+    assert!(EVENT_INJECT_IPI_VECTOR != LAPIC_TIMER_VECTOR);
+    assert!(EVENT_INJECT_IPI_VECTOR != DOORBELL_IPI_VECTOR);
+    assert!(EVENT_INJECT_IPI_VECTOR != SVR_SPURIOUS_VECTOR);
+    assert!(EVENT_IRQ_STUB_OFFSET >= crate::run_user::RUN_USER_STUB_OFFSET);
+    assert!(
+        EVENT_IRQ_STUB_OFFSET + EVENT_IRQ_STUB_MAX_LEN <= crate::exceptions::EXCEPTION_STUB_OFFSET
+    );
+    assert!(MAX_SNAP_ACK_QUEUE > 0);
+};
+
+/// Errors returned by `HV17` Partition 0 call gate, event injection,
+/// `SnapCommitAck` delivery, and feature-gated `test-console` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P0GateError {
+    /// Non-Partition-0 caller invoked a privileged Partition 0 call (`>= 0x0100`).
+    NotPartition0 { caller_partition_id: u16 },
+    /// Partition 0 invoked an agent-only call (`0..=4`, `7`).
+    Partition0NotAllowed,
+    /// Target or agent partition ID is outside `1..=MAX_AGENTS` or unmapped.
+    InvalidAgentPartition { partition_id: u16 },
+    /// Event mask sets bits outside the target agent's valid event mask.
+    InvalidEventMask { mask: u32, valid: u32 },
+    /// Target agent's pinned physical core is missing or out of bounds.
+    InvalidTargetCore { core_id: u16 },
+    /// Target agent's `VcpuSharedState` handle was not supplied.
+    MissingAgentSharedState { partition_id: u16 },
+    /// Serving Partition 0 worker index is out of bounds or missing shared state.
+    MissingWorkerState { worker_id: u16 },
+    /// `ack_dma_off` is not 128-byte aligned or falls outside `SNAP_CTRL_G2P_DATA`.
+    InvalidSnapAckOffset { ack_dma_off: u32 },
+    /// Copied `SnapAck` wire record failed `hv_abi::SnapAck::decode`.
+    InvalidSnapAckRecord(SnapCtrlError),
+    /// Serving Partition 0 worker's bounded `SnapCommitAck` queue is full.
+    SnapAckQueueFull { worker_id: u16 },
+    /// Partition 0 buffer GPA is misaligned, overflows, or exits `R_0`.
+    InvalidP0Buffer { gpa: u64, len: usize },
+    /// `ConsoleWrite` length exceeds [`MAX_CONSOLE_WRITE_LEN`].
+    #[cfg(feature = "test-console")]
+    ConsoleWriteTooLarge { len: usize },
+    /// Event-injection IPI vector collides with reserved, timer, doorbell, or spurious vectors.
+    InvalidIpiVector { vector: u8 },
+    /// Target physical core is offline during cross-core event-injection IPI.
+    TargetCoreOffline { core_id: u16 },
+    /// Target physical core APIC ID disagreed with `PerCoreState::apic_id`.
+    ApicIdMismatch {
+        core_id: u16,
+        expected: u32,
+        actual: u32,
+    },
+    /// Underlying `HV15` events/timer error.
+    Events(EventsError),
+    /// Underlying `HV16` doorbell/routing error.
+    DmaNotify(DmaNotifyError),
+    /// Underlying Local APIC error.
+    Lapic(LapicError),
+    /// Underlying hypercall status error.
+    Hv(HvStatus),
+}
+
+impl fmt::Display for P0GateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NotPartition0 {
+                caller_partition_id,
+            } => write!(
+                f,
+                "partition {caller_partition_id} may not invoke Partition 0 calls"
+            ),
+            Self::Partition0NotAllowed => {
+                write!(f, "Partition 0 may not invoke agent-only hypercalls")
+            }
+            Self::InvalidAgentPartition { partition_id } => {
+                write!(f, "invalid or unmapped agent partition ID {partition_id}")
+            }
+            Self::InvalidEventMask { mask, valid } => {
+                write!(
+                    f,
+                    "invalid agent event mask {mask:#x} (valid bits {valid:#x})"
+                )
+            }
+            Self::InvalidTargetCore { core_id } => {
+                write!(f, "invalid target physical core ID {core_id}")
+            }
+            Self::MissingAgentSharedState { partition_id } => {
+                write!(f, "missing VcpuSharedState for agent {partition_id}")
+            }
+            Self::MissingWorkerState { worker_id } => {
+                write!(f, "missing state for Partition 0 worker {worker_id}")
+            }
+            Self::InvalidSnapAckOffset { ack_dma_off } => {
+                write!(f, "invalid SnapAck DMA offset {ack_dma_off:#x}")
+            }
+            Self::InvalidSnapAckRecord(err) => {
+                write!(f, "malformed SnapAck record: {err:?}")
+            }
+            Self::SnapAckQueueFull { worker_id } => {
+                write!(f, "SnapCommitAck queue full for P0 worker {worker_id}")
+            }
+            Self::InvalidP0Buffer { gpa, len } => {
+                write!(
+                    f,
+                    "invalid Partition 0 buffer range [{gpa:#x}, +{len} bytes)"
+                )
+            }
+            #[cfg(feature = "test-console")]
+            Self::ConsoleWriteTooLarge { len } => {
+                write!(
+                    f,
+                    "ConsoleWrite length {len} exceeds limit {MAX_CONSOLE_WRITE_LEN}"
+                )
+            }
+            Self::InvalidIpiVector { vector } => {
+                write!(f, "invalid event-injection IPI vector {vector:#x}")
+            }
+            Self::TargetCoreOffline { core_id } => {
+                write!(f, "target physical core {core_id} is offline")
+            }
+            Self::ApicIdMismatch {
+                core_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "core {core_id} APIC ID mismatch (expected {expected}, reported {actual})"
+            ),
+            Self::Events(err) => write!(f, "events error: {err}"),
+            Self::DmaNotify(err) => write!(f, "dma_notify error: {err}"),
+            Self::Lapic(err) => write!(f, "LAPIC error: {err:?}"),
+            Self::Hv(status) => write!(f, "hypervisor status: {status:?}"),
+        }
+    }
+}
+
+impl core::error::Error for P0GateError {}
+
+impl From<EventsError> for P0GateError {
+    fn from(err: EventsError) -> Self {
+        Self::Events(err)
+    }
+}
+
+impl From<DmaNotifyError> for P0GateError {
+    fn from(err: DmaNotifyError) -> Self {
+        Self::DmaNotify(err)
+    }
+}
+
+impl From<SnapCtrlError> for P0GateError {
+    fn from(err: SnapCtrlError) -> Self {
+        Self::InvalidSnapAckRecord(err)
+    }
+}
+
+impl From<LapicError> for P0GateError {
+    fn from(err: LapicError) -> Self {
+        Self::Lapic(err)
+    }
+}
+
+impl From<HvStatus> for P0GateError {
+    fn from(status: HvStatus) -> Self {
+        Self::Hv(status)
+    }
+}
+
+impl From<P0GateError> for HvStatus {
+    fn from(err: P0GateError) -> Self {
+        match err {
+            P0GateError::NotPartition0 { .. } | P0GateError::Partition0NotAllowed => Self::Eperm,
+            P0GateError::SnapAckQueueFull { .. } => Self::Ebusy,
+            P0GateError::Events(inner) => inner.into(),
+            P0GateError::DmaNotify(inner) => inner.into(),
+            P0GateError::Lapic(LapicError::IcrDeliveryTimeout) => Self::Eio,
+            P0GateError::Hv(status) => status,
+            P0GateError::InvalidAgentPartition { .. }
+            | P0GateError::InvalidEventMask { .. }
+            | P0GateError::InvalidTargetCore { .. }
+            | P0GateError::MissingAgentSharedState { .. }
+            | P0GateError::MissingWorkerState { .. }
+            | P0GateError::InvalidSnapAckOffset { .. }
+            | P0GateError::InvalidSnapAckRecord(_)
+            | P0GateError::InvalidP0Buffer { .. }
+            | P0GateError::InvalidIpiVector { .. }
+            | P0GateError::TargetCoreOffline { .. }
+            | P0GateError::ApicIdMismatch { .. }
+            | P0GateError::Lapic(_) => Self::Einval,
+            #[cfg(feature = "test-console")]
+            P0GateError::ConsoleWriteTooLarge { .. } => Self::Einval,
+        }
+    }
+}
+
+/// Validates an interrupt vector for cross-core event-injection IPIs.
+///
+/// Rejects reserved exceptions (`0..32`), [`LAPIC_TIMER_VECTOR`],
+/// [`DOORBELL_IPI_VECTOR`], and [`SVR_SPURIOUS_VECTOR`].
+pub const fn validate_event_ipi_vector(vector: u8) -> Result<(), P0GateError> {
+    if vector < FIRST_EXTERNAL_VECTOR
+        || vector == LAPIC_TIMER_VECTOR
+        || vector == DOORBELL_IPI_VECTOR
+        || vector == SVR_SPURIOUS_VECTOR
+    {
+        return Err(P0GateError::InvalidIpiVector { vector });
+    }
+    Ok(())
+}
+
+/// Strict caller-separation gate checked before any argument decoding (design §3.2).
+///
+/// - Any `caller_partition_id != 0` with `call_nr >= P0_CALL_BASE` is rejected
+///   uniformly with [`HvStatus::Eperm`] (never revealing whether `0x0106`
+///   `test-console` is compiled in).
+/// - Partition 0 (`caller_partition_id == 0`) calling agent-only hypercalls
+///   (`0..=4`, `7`) is rejected with [`HvStatus::Eperm`].
+/// - Partition 0 calling `SetTimer` (`5`), `PollOrHalt` (`6`), or `>= P0_CALL_BASE`
+///   is permitted through the gate (unknown numbers later yield [`HvStatus::Enosys`]).
+pub const fn check_caller_permission(
+    caller_partition_id: u16,
+    call_nr: u64,
+) -> Result<(), HvStatus> {
+    if call_nr >= P0_CALL_BASE {
+        if caller_partition_id != 0 {
+            return Err(HvStatus::Eperm);
+        }
+        return Ok(());
+    }
+    if caller_partition_id == 0 {
+        // Partition 0 may only invoke SetTimer (5) and PollOrHalt (6) in the agent range.
+        match call_nr {
+            0..=4 | 7 => return Err(HvStatus::Eperm),
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// Tracks which agent partition (if any) is currently executing a user ASID on
+/// each physical core, plus a same-core pending-interrupt return flag.
+///
+/// Paired with `SeqCst` fencing on both [`Self::try_enter_user_asid`] and
+/// [`handle_inject_agent_event`], this guarantees that an unmasked event
+/// injected either before or during user-ASID execution always forces a return
+/// to the kernel ASID with the event pending.
+pub struct ActiveUserTracker {
+    /// `0` = idle / kernel ASID; `1..=MAX_AGENTS` = executing that agent's user ASID.
+    active_partition: [AtomicU16; MAX_CORES],
+    /// Direct return flag set when `InjectAgentEvent` targets the calling core itself.
+    local_interrupt: [AtomicBool; MAX_CORES],
+}
+
+impl Default for ActiveUserTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActiveUserTracker {
+    /// Returns an idle [`ActiveUserTracker`] suitable for static `.bss`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active_partition: [const { AtomicU16::new(0) }; MAX_CORES],
+            local_interrupt: [const { AtomicBool::new(false) }; MAX_CORES],
+        }
+    }
+
+    /// Atomically publishes that `core_id` is entering `partition_id`'s user
+    /// ASID, executes a `SeqCst` barrier, and checks for unmasked pending events.
+    ///
+    /// Returns `true` if safe to enter the user ASID, or `false` if an unmasked
+    /// event is already pending (clearing the active slot back to `0` without
+    /// consuming any pending event bits).
+    pub fn try_enter_user_asid<S: SharedStateOps + ?Sized>(
+        &self,
+        core_id: u16,
+        partition_id: u16,
+        shared: &S,
+    ) -> Result<bool, P0GateError> {
+        let Some(slot) = self.active_partition.get(usize::from(core_id)) else {
+            return Err(P0GateError::InvalidTargetCore { core_id });
+        };
+        if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
+            return Err(P0GateError::InvalidAgentPartition { partition_id });
+        }
+        if let Some(flag) = self.local_interrupt.get(usize::from(core_id)) {
+            flag.store(false, Ordering::Release);
+        }
+        slot.store(partition_id, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if has_unmasked_pending_events(partition_id, shared) {
+            slot.store(0, Ordering::Release);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Clears `core_id`'s active user-ASID slot when returning to the kernel ASID.
+    pub fn exit_user_asid(&self, core_id: u16, partition_id: u16) {
+        if let Some(slot) = self.active_partition.get(usize::from(core_id)) {
+            let _ = slot.compare_exchange(partition_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks `core_id` as requiring immediate same-core return from user ASID.
+    pub fn request_local_interrupt(&self, core_id: u16) {
+        if let Some(flag) = self.local_interrupt.get(usize::from(core_id)) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Atomically reads and clears `core_id`'s same-core interrupt flag.
+    #[must_use]
+    pub fn take_local_interrupt(&self, core_id: u16) -> bool {
+        self.local_interrupt
+            .get(usize::from(core_id))
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
+
+    /// Returns the agent partition ID currently executing a user ASID on `core_id`,
+    /// or `0` if none.
+    #[must_use]
+    pub fn active_partition(&self, core_id: u16) -> u16 {
+        self.active_partition
+            .get(usize::from(core_id))
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+}
+
+/// Outcome of handling `P0Call::InjectAgentEvent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InjectEventOutcome {
+    /// Target agent partition ID (`1..=MAX_AGENTS`).
+    pub target_partition: u16,
+    /// Target agent's pinned physical CPU core.
+    pub target_core_id: u16,
+    /// Valid pending event mask observed after publishing `event_mask`.
+    pub pending_events: u32,
+    /// `true` iff the injected event was unmasked and targeted a running user ASID.
+    pub interrupted_user_asid: bool,
+    /// `true` iff a cross-core fixed-mode IPI was sent to `target_core_id`.
+    pub ipi_sent: bool,
+}
+
+/// Backend hook sending a fixed-mode event-injection IPI to a physical core
+/// currently executing an agent's user ASID.
+pub trait EventIpiSender {
+    /// Sends a fixed-delivery event-injection IPI to `target_core_id`.
+    fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError>;
+}
+
+/// Hardware xAPIC [`EventIpiSender`] reusing `HV16`'s [`send_fixed_ipi_with`]
+/// and `HV05`'s [`PerCoreState`].
+pub struct LapicEventIpiSender<'a, A: IcrAccess + ?Sized> {
+    icr: &'a A,
+    per_core: &'a [PerCoreState],
+    vector: u8,
+    max_idle_spins: u64,
+}
+
+impl<'a, A: IcrAccess + ?Sized> LapicEventIpiSender<'a, A> {
+    /// Constructs a validated [`LapicEventIpiSender`] using
+    /// [`EVENT_INJECT_IPI_VECTOR`] and [`DEFAULT_IPI_IDLE_SPINS`].
+    pub fn new(icr: &'a A, per_core: &'a [PerCoreState], vector: u8) -> Result<Self, P0GateError> {
+        validate_event_ipi_vector(vector)?;
+        Ok(Self {
+            icr,
+            per_core,
+            vector,
+            max_idle_spins: DEFAULT_IPI_IDLE_SPINS,
+        })
+    }
+
+    /// Overrides the ICR delivery-status idle spin limit.
+    #[must_use]
+    pub const fn with_max_idle_spins(mut self, max_idle_spins: u64) -> Self {
+        self.max_idle_spins = max_idle_spins;
+        self
+    }
+
+    /// Returns the configured fixed-delivery interrupt vector.
+    #[must_use]
+    pub const fn vector(&self) -> u8 {
+        self.vector
+    }
+}
+
+impl<A: IcrAccess + ?Sized> EventIpiSender for LapicEventIpiSender<'_, A> {
+    fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError> {
+        let core = self.per_core.get(usize::from(target_core_id)).ok_or(
+            P0GateError::InvalidTargetCore {
+                core_id: target_core_id,
+            },
+        )?;
+        if !core.is_online() {
+            return Err(P0GateError::TargetCoreOffline {
+                core_id: target_core_id,
+            });
+        }
+        let reported = core.reported_apic_id();
+        if reported != UNREPORTED_APIC_ID && reported != core.apic_id {
+            return Err(P0GateError::ApicIdMismatch {
+                core_id: target_core_id,
+                expected: core.apic_id,
+                actual: reported,
+            });
+        }
+        let dest_apic_id = u8::try_from(core.apic_id)
+            .map_err(|_| P0GateError::Lapic(LapicError::InvalidDestApicId(XAPIC_BROADCAST_ID)))?;
+        send_fixed_ipi_with(self.icr, dest_apic_id, self.vector, self.max_idle_spins)?;
+        Ok(())
+    }
+}
+
+/// Validates and handles `P0Call::InjectAgentEvent { target_partition, event_mask }`.
+///
+/// - Rejects any caller other than Partition 0 with [`P0GateError::NotPartition0`]
+///   (`HvStatus::Eperm`).
+/// - Validates `target_partition` exists as an agent in `map` (`1..=MAX_AGENTS`).
+/// - Validates `event_mask` fits within `valid_event_mask_for_partition(target_partition)`.
+/// - Publishes `event_mask` into `target_shared` (delegating to `HV15`'s
+///   [`inject_guest_event`] when `target_scheduler` is supplied), executes a
+///   `SeqCst` fence, and checks `!evt_masked` and `active_users`.
+/// - If `event_mask != 0`, target events are unmasked, and `target_partition` is
+///   actively executing a user ASID on `target_core_id`:
+///   - sets the same-core local-interrupt flag when `target_core_id == caller_core_id`, or
+///   - invokes `ipi_sender.send_event_ipi(target_core_id)` across cores.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_inject_agent_event<S, I>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    caller_core_id: u16,
+    target_partition: u16,
+    event_mask: u32,
+    target_shared: &S,
+    mut target_scheduler: Option<&mut CoreScheduler>,
+    active_users: &ActiveUserTracker,
+    ipi_sender: &mut I,
+) -> Result<InjectEventOutcome, P0GateError>
+where
+    S: SharedStateOps + ?Sized,
+    I: EventIpiSender + ?Sized,
+{
+    if caller_partition_id != 0 {
+        return Err(P0GateError::NotPartition0 {
+            caller_partition_id,
+        });
+    }
+    if target_partition == 0 || usize::from(target_partition) > MAX_AGENTS {
+        return Err(P0GateError::InvalidAgentPartition {
+            partition_id: target_partition,
+        });
+    }
+    let slice = map
+        .partition(target_partition)
+        .filter(|p| p.kind == PartitionKind::Agent)
+        .ok_or(P0GateError::InvalidAgentPartition {
+            partition_id: target_partition,
+        })?;
+    let target_core_id = slice.core_id;
+    if target_core_id >= map.total_cores || usize::from(target_core_id) >= MAX_CORES {
+        return Err(P0GateError::InvalidTargetCore {
+            core_id: target_core_id,
+        });
+    }
+
+    let valid = valid_event_mask_for_partition(target_partition);
+    if (event_mask & !valid) != 0 {
+        return Err(P0GateError::InvalidEventMask {
+            mask: event_mask,
+            valid,
+        });
+    }
+
+    let pending_events = if let Some(sched) = target_scheduler.as_mut() {
+        inject_guest_event(sched, target_partition, target_shared, event_mask)?
+    } else {
+        if event_mask != 0 {
+            target_shared.raise_events(event_mask);
+        }
+        target_shared.load_pending_events(Ordering::Acquire) & valid
+    };
+
+    // Store-load barrier paired with `ActiveUserTracker::try_enter_user_asid`.
+    fence(Ordering::SeqCst);
+
+    let mut interrupted_user_asid = false;
+    let mut ipi_sent = false;
+    if event_mask != 0
+        && !target_shared.load_evt_masked()
+        && active_users.active_partition(target_core_id) == target_partition
+    {
+        interrupted_user_asid = true;
+        if target_core_id == caller_core_id {
+            active_users.request_local_interrupt(target_core_id);
+        } else {
+            ipi_sender.send_event_ipi(target_core_id)?;
+            ipi_sent = true;
+        }
+    }
+
+    Ok(InjectEventOutcome {
+        target_partition,
+        target_core_id,
+        pending_events,
+        interrupted_user_asid,
+        ipi_sent,
+    })
+}
+
+/// Validates that `ack_dma_off` is 128-byte aligned and covers a full
+/// [`SNAP_ACK_LEN`]-byte slot inside [`SNAP_CTRL_G2P_DATA`].
+pub const fn validate_snap_ack_dma_off(ack_dma_off: u32) -> Result<usize, P0GateError> {
+    let off = ack_dma_off as usize;
+    if !off.is_multiple_of(SNAP_CTRL_G2P_SLOT_SIZE) {
+        return Err(P0GateError::InvalidSnapAckOffset { ack_dma_off });
+    }
+    if !SNAP_CTRL_G2P_DATA.contains_range(off, SNAP_ACK_LEN) {
+        return Err(P0GateError::InvalidSnapAckOffset { ack_dma_off });
+    }
+    Ok(off)
+}
+
+/// Single-pass copy seam for reading untrusted bytes from an agent's
+/// `[STATIC_DMA_ARENA]` before validation (design §3.2 "No double fetches").
+pub trait DmaArenaReader {
+    /// Copies `dst.len()` bytes starting at `arena_offset` into `dst`.
+    fn copy_arena_bytes(&self, arena_offset: usize, dst: &mut [u8]) -> Result<(), HvStatus>;
+}
+
+/// Memory copy seam for validated Partition 0 GPA ranges (`R_0`).
+pub trait P0MemIo {
+    /// Copies `dst.len()` bytes from Partition 0 GPA `gpa` into `dst`.
+    fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus>;
+    /// Copies `src` into Partition 0 GPA `gpa`.
+    fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus>;
+}
+
+struct SnapAckRingInner {
+    buf: [SnapCommitAckNotice; MAX_SNAP_ACK_QUEUE],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl SnapAckRingInner {
+    const fn new() -> Self {
+        Self {
+            buf: [SnapCommitAckNotice {
+                partition_id: 0,
+                reserved: 0,
+                ack_dma_off: 0,
+            }; MAX_SNAP_ACK_QUEUE],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+}
+
+struct SpinGuard<'a>(&'a AtomicBool);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Cache-line-aligned bounded MPSC queue holding pending [`SnapCommitAckNotice`]
+/// entries for one Partition 0 worker core.
+#[repr(C, align(64))]
+pub struct SnapAckQueue {
+    lock: AtomicBool,
+    inner: UnsafeCell<SnapAckRingInner>,
+}
+
+// Safety: `inner` is accessed exclusively while holding `lock` (`Acquire`/`Release`).
+unsafe impl Send for SnapAckQueue {}
+unsafe impl Sync for SnapAckQueue {}
+
+impl Default for SnapAckQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SnapAckQueue {
+    /// Creates an empty [`SnapAckQueue`] suitable for static `.bss`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(SnapAckRingInner::new()),
+        }
+    }
+
+    fn acquire(&self) -> SpinGuard<'_> {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        SpinGuard(&self.lock)
+    }
+
+    /// Attempts to enqueue `notice`; returns `false` if the queue is full.
+    #[must_use]
+    pub fn push(&self, notice: SnapCommitAckNotice) -> bool {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        let inner = unsafe { &mut *self.inner.get() };
+        if inner.len == MAX_SNAP_ACK_QUEUE {
+            return false;
+        }
+        inner.buf[inner.head] = notice;
+        inner.head = (inner.head + 1) % MAX_SNAP_ACK_QUEUE;
+        inner.len += 1;
+        true
+    }
+
+    /// Drains up to `out.len()` queued notices in FIFO order.
+    pub fn pop_into(&self, out: &mut [SnapCommitAckNotice]) -> usize {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        let inner = unsafe { &mut *self.inner.get() };
+        let count = out.len().min(inner.len);
+        for slot in out.iter_mut().take(count) {
+            *slot = inner.buf[inner.tail];
+            inner.tail = (inner.tail + 1) % MAX_SNAP_ACK_QUEUE;
+            inner.len -= 1;
+        }
+        count
+    }
+
+    /// Returns the current queued notice count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        unsafe { (*self.inner.get()).len }
+    }
+
+    /// Returns `true` when no notices are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clears all queued notices (for quiesced resets/tests).
+    pub fn reset(&self) {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.head = 0;
+        inner.tail = 0;
+        inner.len = 0;
+    }
+}
+
+/// Per-worker table of [`SnapAckQueue`]s covering all `MAX_P0_WORKERS` slots.
+pub struct SnapAckQueueTable {
+    queues: [SnapAckQueue; MAX_P0_WORKERS],
+}
+
+impl Default for SnapAckQueueTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SnapAckQueueTable {
+    /// Creates an empty [`SnapAckQueueTable`] suitable for static `.bss`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            queues: [const { SnapAckQueue::new() }; MAX_P0_WORKERS],
+        }
+    }
+
+    /// Returns the queue for `worker_id`, or `None` if `worker_id >= MAX_P0_WORKERS`.
+    #[must_use]
+    pub fn queue(&self, worker_id: u16) -> Option<&SnapAckQueue> {
+        self.queues.get(usize::from(worker_id))
+    }
+}
+
+/// Outcome of handling `HvCall::SnapCommitAck { ack_dma_off }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapCommitAckOutcome {
+    /// Serving Partition 0 worker index.
+    pub worker_id: u16,
+    /// Pinned physical core of the serving worker.
+    pub target_core_id: u16,
+    /// Validated decoded `SnapAck` record copied once from `[STATIC_DMA_ARENA]`.
+    pub ack: SnapAck,
+    /// `true` iff `poll_active == 0` after raising `P0_EV_SNAP_ACK` and a doorbell IPI was sent.
+    pub ipi_sent: bool,
+}
+
+/// Handles agent-callable `HvCall::SnapCommitAck { ack_dma_off }` (design §3.2, §6.3).
+///
+/// 1. Rejects Partition 0 callers (`Eperm`) and resolves the serving worker via
+///    `HV16`'s [`resolve_dma_notify_route`].
+/// 2. Validates `ack_dma_off` is 128-byte aligned and inside `SNAP_CTRL_G2P_DATA`.
+/// 3. Copies 128 bytes once into a private stack buffer and decodes via
+///    [`SnapAck::decode`].
+/// 4. Enqueues [`SnapCommitAckNotice`] into the serving worker's [`SnapAckQueue`].
+/// 5. Raises [`P0_EV_SNAP_ACK`] on the serving worker's `VcpuSharedState` using
+///    `raise_events_and_check_poll_active` and sends a doorbell IPI iff `poll_active == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_snap_commit_ack<S, R, I>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    ack_dma_off: u32,
+    arena_reader: &R,
+    ack_queues: &SnapAckQueueTable,
+    worker_shared: &[&S],
+    ipi_sender: &mut I,
+) -> Result<SnapCommitAckOutcome, P0GateError>
+where
+    S: SharedStateOps + ?Sized,
+    R: DmaArenaReader + ?Sized,
+    I: DoorbellIpiSender + ?Sized,
+{
+    let route = resolve_dma_notify_route(map, caller_partition_id)?;
+    let off = validate_snap_ack_dma_off(ack_dma_off)?;
+
+    // Copy-then-validate: read all 128 bytes once before decoding.
+    let mut raw = [0u8; SNAP_ACK_LEN];
+    arena_reader.copy_arena_bytes(off, &mut raw)?;
+    let ack = SnapAck::decode(&raw)?;
+
+    let queue = ack_queues
+        .queue(route.worker_id)
+        .ok_or(P0GateError::MissingWorkerState {
+            worker_id: route.worker_id,
+        })?;
+    let shared =
+        worker_shared
+            .get(usize::from(route.worker_id))
+            .ok_or(P0GateError::MissingWorkerState {
+                worker_id: route.worker_id,
+            })?;
+
+    let notice = SnapCommitAckNotice {
+        partition_id: caller_partition_id,
+        reserved: 0,
+        ack_dma_off,
+    };
+    if !queue.push(notice) {
+        return Err(P0GateError::SnapAckQueueFull {
+            worker_id: route.worker_id,
+        });
+    }
+
+    let worker_polling = shared.raise_events_and_check_poll_active(P0_EV_SNAP_ACK);
+    let ipi_sent = if !worker_polling {
+        ipi_sender.send_doorbell_ipi(route.target_core_id)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(SnapCommitAckOutcome {
+        worker_id: route.worker_id,
+        target_core_id: route.target_core_id,
+        ack,
+        ipi_sent,
+    })
+}
+
+fn validate_p0_buffer(
+    map: &StaticPartitionMap,
+    gpa: u64,
+    byte_len: usize,
+    align: usize,
+) -> Result<(), P0GateError> {
+    let p0 = map
+        .p0_slice()
+        .ok_or(P0GateError::MissingWorkerState { worker_id: 0 })?;
+    if align > 1 && !(gpa as usize).is_multiple_of(align) {
+        return Err(P0GateError::InvalidP0Buffer { gpa, len: byte_len });
+    }
+    let len_u64 =
+        u64::try_from(byte_len).map_err(|_| P0GateError::InvalidP0Buffer { gpa, len: byte_len })?;
+    let end = gpa
+        .checked_add(len_u64)
+        .ok_or(P0GateError::InvalidP0Buffer { gpa, len: byte_len })?;
+    if end > p0.hpa.len {
+        return Err(P0GateError::InvalidP0Buffer { gpa, len: byte_len });
+    }
+    Ok(())
+}
+
+/// Encodes a [`SnapCommitAckNotice`] into its 8-byte little-endian wire form.
+#[must_use]
+pub const fn encode_snap_ack_notice_le(notice: SnapCommitAckNotice) -> [u8; SNAP_ACK_NOTICE_LEN] {
+    let pid = notice.partition_id.to_le_bytes();
+    let res = notice.reserved.to_le_bytes();
+    let off = notice.ack_dma_off.to_le_bytes();
+    [
+        pid[0], pid[1], res[0], res[1], off[0], off[1], off[2], off[3],
+    ]
+}
+
+/// Handles `P0Call::PollSnapCommitAcks { out_gpa, cap }` for Partition 0.
+pub fn handle_poll_snap_commit_acks<M: P0MemIo + ?Sized>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    worker_id: u16,
+    out_gpa: u64,
+    cap: u16,
+    ack_queues: &SnapAckQueueTable,
+    p0_mem: &mut M,
+) -> Result<usize, P0GateError> {
+    if caller_partition_id != 0 {
+        return Err(P0GateError::NotPartition0 {
+            caller_partition_id,
+        });
+    }
+    let byte_len =
+        usize::from(cap)
+            .checked_mul(SNAP_ACK_NOTICE_LEN)
+            .ok_or(P0GateError::InvalidP0Buffer {
+                gpa: out_gpa,
+                len: usize::MAX,
+            })?;
+    if cap == 0 {
+        return Ok(0);
+    }
+    validate_p0_buffer(map, out_gpa, byte_len, align_of::<SnapCommitAckNotice>())?;
+
+    let queue = ack_queues
+        .queue(worker_id)
+        .ok_or(P0GateError::MissingWorkerState { worker_id })?;
+
+    let mut remaining = usize::from(cap);
+    let mut written = 0usize;
+    let mut chunk = [SnapCommitAckNotice::default(); 16];
+    let mut wire = [0u8; 16 * SNAP_ACK_NOTICE_LEN];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let got = queue.pop_into(&mut chunk[..want]);
+        if got == 0 {
+            break;
+        }
+        for (i, &notice) in chunk[..got].iter().enumerate() {
+            let start = i * SNAP_ACK_NOTICE_LEN;
+            wire[start..start + SNAP_ACK_NOTICE_LEN]
+                .copy_from_slice(&encode_snap_ack_notice_le(notice));
+        }
+        let dst_gpa = out_gpa + (written * SNAP_ACK_NOTICE_LEN) as u64;
+        p0_mem.write_p0_bytes(dst_gpa, &wire[..got * SNAP_ACK_NOTICE_LEN])?;
+        written += got;
+        remaining -= got;
+        if got < want {
+            break;
+        }
+    }
+    Ok(written)
+}
+
+/// Output sink for `P0Call::ConsoleWrite` (compiled only under `test-console`).
+#[cfg(feature = "test-console")]
+pub trait ConsoleSink {
+    /// Emits `bytes` tagged with `agent_partition` to the host test console.
+    fn write_console(&mut self, agent_partition: u16, bytes: &[u8]) -> Result<(), HvStatus>;
+}
+
+/// Serial COM1 sink implementing [`ConsoleSink`] (compiled only under `test-console`).
+#[cfg(all(feature = "test-console", target_arch = "x86_64", target_os = "none"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SerialConsoleSink;
+
+#[cfg(all(feature = "test-console", target_arch = "x86_64", target_os = "none"))]
+impl ConsoleSink for SerialConsoleSink {
+    fn write_console(&mut self, _agent_partition: u16, bytes: &[u8]) -> Result<(), HvStatus> {
+        let mut port = crate::serial::SerialPort::com1();
+        for &b in bytes {
+            if b == b'\n' {
+                port.write_byte(b'\r');
+            }
+            port.write_byte(b);
+        }
+        Ok(())
+    }
+}
+
+/// Handles `P0Call::ConsoleWrite { agent_partition, buf_gpa, len }`.
+///
+/// Compiled **only** under the default-off `test-console` feature (§8).
+#[cfg(feature = "test-console")]
+pub fn handle_console_write<M, C>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    agent_partition: u16,
+    buf_gpa: u64,
+    len: u32,
+    p0_mem: &M,
+    console: &mut C,
+) -> Result<(), P0GateError>
+where
+    M: P0MemIo + ?Sized,
+    C: ConsoleSink + ?Sized,
+{
+    if caller_partition_id != 0 {
+        return Err(P0GateError::NotPartition0 {
+            caller_partition_id,
+        });
+    }
+    if agent_partition == 0
+        || usize::from(agent_partition) > MAX_AGENTS
+        || map
+            .partition(agent_partition)
+            .is_none_or(|p| p.kind != PartitionKind::Agent)
+    {
+        return Err(P0GateError::InvalidAgentPartition {
+            partition_id: agent_partition,
+        });
+    }
+    let len_usize = usize::try_from(len)
+        .map_err(|_| P0GateError::ConsoleWriteTooLarge { len: len as usize })?;
+    if len_usize > MAX_CONSOLE_WRITE_LEN {
+        return Err(P0GateError::ConsoleWriteTooLarge { len: len_usize });
+    }
+    if len_usize == 0 {
+        return Ok(());
+    }
+    validate_p0_buffer(map, buf_gpa, len_usize, 1)?;
+
+    // Copy-then-write in bounded stack chunks so Partition 0 cannot mutate bytes mid-write.
+    let mut scratch = [0u8; 256];
+    let mut off = 0usize;
+    while off < len_usize {
+        let take = (len_usize - off).min(scratch.len());
+        let src_gpa = buf_gpa
+            .checked_add(off as u64)
+            .ok_or(P0GateError::InvalidP0Buffer {
+                gpa: buf_gpa,
+                len: len_usize,
+            })?;
+        p0_mem.read_p0_bytes(src_gpa, &mut scratch[..take])?;
+        console.write_console(agent_partition, &scratch[..take])?;
+        off += take;
+    }
+    Ok(())
+}
+
+/// Optional extension hook for Partition 0 calls owned by downstream tasks
+/// (`HV18` `BounceIoSubmit`/`BounceIoPoll`, `HV19` `GetAttestationReport`/`PartitionControl`).
+pub trait P0ExtensionHandler {
+    /// Handles a decoded [`P0Call`] not handled directly by `HV17`, returning
+    /// `None` if unsupported (resulting in [`HvStatus::Enosys`]).
+    fn handle_extension(&mut self, worker_id: u16, call: P0Call) -> Option<HypercallResult>;
+}
+
+/// No-op [`P0ExtensionHandler`] returning `None` (`HvStatus::Enosys`) for
+/// unimplemented `HV18`/`HV19` Partition 0 calls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoP0Extension;
+
+impl P0ExtensionHandler for NoP0Extension {
+    fn handle_extension(&mut self, _worker_id: u16, _call: P0Call) -> Option<HypercallResult> {
+        None
+    }
+}
+
+/// Dispatches privileged Partition 0 calls (`RAX >= P0_CALL_BASE`).
+///
+/// Always rejects non-Partition-0 callers uniformly with [`HvStatus::Eperm`]
+/// **before** decoding `regs` or inspecting `#[cfg(feature = "test-console")]`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_p0_call<S, M, I, E>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    caller_core_id: u16,
+    caller_worker_id: u16,
+    regs: &HypercallRegs,
+    agent_shared: &[Option<&S>],
+    target_scheduler: Option<&mut CoreScheduler>,
+    active_users: &ActiveUserTracker,
+    ack_queues: &SnapAckQueueTable,
+    p0_mem: &mut M,
+    event_ipi_sender: &mut I,
+    ext: &mut E,
+    #[cfg(feature = "test-console")] console: &mut dyn ConsoleSink,
+) -> HypercallResult
+where
+    S: SharedStateOps + ?Sized,
+    M: P0MemIo + ?Sized,
+    I: EventIpiSender + ?Sized,
+    E: P0ExtensionHandler + ?Sized,
+{
+    if check_caller_permission(caller_partition_id, regs.rax).is_err() {
+        return HypercallResult::status(HvStatus::Eperm);
+    }
+    let call = match P0Call::from_raw_regs(regs.as_raw_args()) {
+        Ok(c) => c,
+        Err(status) => return HypercallResult::status(status),
+    };
+    match call {
+        P0Call::InjectAgentEvent {
+            target_partition,
+            event_mask,
+        } => {
+            let Some(Some(shared)) = agent_shared.get(usize::from(target_partition)) else {
+                return HypercallResult::status(HvStatus::Einval);
+            };
+            match handle_inject_agent_event(
+                map,
+                caller_partition_id,
+                caller_core_id,
+                target_partition,
+                event_mask,
+                *shared,
+                target_scheduler,
+                active_users,
+                event_ipi_sender,
+            ) {
+                Ok(_) => HypercallResult::status(HvStatus::Ok),
+                Err(err) => HypercallResult::status(err.into()),
+            }
+        }
+        P0Call::PollSnapCommitAcks { out_gpa, cap } => match handle_poll_snap_commit_acks(
+            map,
+            caller_partition_id,
+            caller_worker_id,
+            out_gpa,
+            cap,
+            ack_queues,
+            p0_mem,
+        ) {
+            Ok(count) => HypercallResult::with_outputs(HvStatus::Ok, count as u64, 0, 0),
+            Err(err) => HypercallResult::status(err.into()),
+        },
+        #[cfg(feature = "test-console")]
+        P0Call::ConsoleWrite {
+            agent_partition,
+            buf_gpa,
+            len,
+        } => match handle_console_write(
+            map,
+            caller_partition_id,
+            agent_partition,
+            buf_gpa,
+            len,
+            p0_mem,
+            console,
+        ) {
+            Ok(()) => HypercallResult::status(HvStatus::Ok),
+            Err(err) => HypercallResult::status(err.into()),
+        },
+        other => ext
+            .handle_extension(caller_worker_id, other)
+            .unwrap_or_else(|| HypercallResult::status(HvStatus::Enosys)),
+    }
+}
+
+/// Unified hypercall dispatch context joining `HV12`/`HV13`/`HV14`/`HV15`/`HV16`/`HV17`
+/// for `HV30` without requiring trait-object `dyn` indirection on sized backend APIs.
+pub struct UnifiedDispatchCtx<'a, S, M, T, D, U, P, DI, EI, Q, H, N, E>
+where
+    S: SharedStateOps + ?Sized,
+    M: PageTableMemory,
+    T: TlbInvalidator,
+    D: DmaOpReader,
+    U: UserRunBackend,
+    P: P0MemIo + ?Sized,
+    DI: DoorbellIpiSender + ?Sized,
+    EI: EventIpiSender + ?Sized,
+    Q: QuantumTimerBackend + ?Sized,
+    H: HaltCpuBackend + ?Sized,
+    N: FnMut() -> u64,
+    E: P0ExtensionHandler + ?Sized,
+{
+    pub map: &'a StaticPartitionMap,
+    pub space_set: &'a mut AddressSpaceSet,
+    pub pt_mem: &'a mut M,
+    pub tlb: &'a mut T,
+    pub dma_ops: &'a mut D,
+    pub arena_reader: &'a dyn DmaArenaReader,
+    pub user_run: &'a mut U,
+    pub user_xsave: &'a mut XsaveArea,
+    pub xsave_config: &'a XsaveConfig,
+    pub scheduler: &'a mut CoreScheduler,
+    pub caller_shared: &'a S,
+    pub worker_shared: &'a [&'a S],
+    pub agent_shared: &'a [Option<&'a S>],
+    pub doorbells: &'a WorkerDoorbellTable,
+    pub ack_queues: &'a SnapAckQueueTable,
+    pub active_users: &'a ActiveUserTracker,
+    pub p0_mem: &'a mut P,
+    pub doorbell_ipi: &'a mut DI,
+    pub event_ipi: &'a mut EI,
+    pub timer_backend: &'a mut Q,
+    pub halt_cpu: &'a mut H,
+    pub now_fn: &'a mut N,
+    pub p0_ext: &'a mut E,
+    #[cfg(feature = "test-console")]
+    pub console: &'a mut dyn ConsoleSink,
+}
+
+/// Unified hypercall dispatcher enforcing §3.2 caller separation across the
+/// full agent ABI (`0..=7`) and Partition 0 ABI (`0x0100..`).
+#[allow(clippy::type_complexity)]
+pub fn dispatch_unified_hypercall<S, M, T, D, U, P, DI, EI, Q, H, N, E>(
+    caller_partition_id: u16,
+    caller_core_id: u16,
+    caller_worker_id: u16,
+    regs: &HypercallRegs,
+    ctx: &mut UnifiedDispatchCtx<'_, S, M, T, D, U, P, DI, EI, Q, H, N, E>,
+) -> HypercallResult
+where
+    S: SharedStateOps + ?Sized,
+    M: PageTableMemory,
+    T: TlbInvalidator,
+    D: DmaOpReader,
+    U: UserRunBackend,
+    P: P0MemIo + ?Sized,
+    DI: DoorbellIpiSender + ?Sized,
+    EI: EventIpiSender + ?Sized,
+    Q: QuantumTimerBackend + ?Sized,
+    H: HaltCpuBackend + ?Sized,
+    N: FnMut() -> u64,
+    E: P0ExtensionHandler + ?Sized,
+{
+    // 1. Strict caller separation BEFORE any call decoding (prevents test-console probing).
+    if check_caller_permission(caller_partition_id, regs.rax).is_err() {
+        return HypercallResult::status(HvStatus::Eperm);
+    }
+
+    // 2. Partition 0 privileged range (>= 0x0100).
+    if regs.rax >= P0_CALL_BASE {
+        return dispatch_p0_call(
+            ctx.map,
+            caller_partition_id,
+            caller_core_id,
+            caller_worker_id,
+            regs,
+            ctx.agent_shared,
+            None,
+            ctx.active_users,
+            ctx.ack_queues,
+            ctx.p0_mem,
+            ctx.event_ipi,
+            ctx.p0_ext,
+            #[cfg(feature = "test-console")]
+            ctx.console,
+        );
+    }
+
+    // 3. Agent ABI range (0..=7); unknown numbers in 8..0x0100 return Enosys.
+    let call_nr = match HvCallNumber::try_from(regs.rax) {
+        Ok(nr) => nr,
+        Err(_) => return HypercallResult::status(HvStatus::Enosys),
+    };
+
+    // 4. Shared calls permitted for both Partition 0 and agents: SetTimer (5), PollOrHalt (6).
+    if let Some(res) = dispatch_timer_or_halt_call(
+        ctx.scheduler,
+        caller_partition_id,
+        ctx.caller_shared,
+        regs,
+        ctx.now_fn,
+        ctx.timer_backend,
+        ctx.halt_cpu,
+    ) {
+        return res;
+    }
+
+    // 5. Agent-only calls (0..=4, 7); decode strictly via HvCall::from_raw_regs.
+    let call = match HvCall::from_raw_regs(regs.as_raw_args()) {
+        Ok(c) => c,
+        Err(status) => return HypercallResult::status(status),
+    };
+
+    match (call_nr, call) {
+        (
+            _,
+            HvCall::MmuMap {
+                asid,
+                vaddr,
+                gpa,
+                prot,
+            },
+        ) => {
+            let p = mmu_map_progress(
+                ctx.space_set,
+                ctx.pt_mem,
+                ctx.tlb,
+                caller_partition_id,
+                asid,
+                vaddr,
+                gpa,
+                prot.bits(),
+            );
+            HypercallResult::with_outputs(
+                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
+                u64::from(p.done),
+                p.resume_vaddr,
+                0,
+            )
+        }
+        (_, HvCall::MmuUnmap { asid, vaddr, len }) => {
+            let p = mmu_unmap_progress(
+                ctx.space_set,
+                ctx.pt_mem,
+                ctx.tlb,
+                caller_partition_id,
+                asid,
+                vaddr,
+                len,
+            );
+            HypercallResult::with_outputs(
+                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
+                u64::from(p.done),
+                p.resume_vaddr,
+                0,
+            )
+        }
+        (
+            _,
+            HvCall::MmuBatch {
+                asid,
+                batch_dma_off,
+                count,
+            },
+        ) => {
+            let p = mmu_batch_progress(
+                ctx.space_set,
+                ctx.pt_mem,
+                ctx.dma_ops,
+                ctx.tlb,
+                caller_partition_id,
+                asid,
+                batch_dma_off,
+                count,
+            );
+            HypercallResult::with_outputs(
+                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
+                u64::from(p.done),
+                p.resume_vaddr,
+                0,
+            )
+        }
+        (_, HvCall::RunUserAsid { asid, regs_gpa }) => {
+            let res = run_user_asid(
+                ctx.space_set,
+                ctx.map,
+                ctx.user_run,
+                caller_partition_id,
+                asid,
+                regs_gpa,
+                ctx.user_xsave,
+                ctx.xsave_config,
+            );
+            run_user_result_to_hypercall(res)
+        }
+        (_, HvCall::DmaNotify { .. }) => dispatch_dma_notify_call(
+            ctx.map,
+            ctx.doorbells,
+            ctx.worker_shared,
+            caller_partition_id,
+            regs,
+            ctx.doorbell_ipi,
+        )
+        .unwrap_or_else(|| HypercallResult::status(HvStatus::Enosys)),
+        (_, HvCall::SnapCommitAck { ack_dma_off }) => match handle_snap_commit_ack(
+            ctx.map,
+            caller_partition_id,
+            ack_dma_off,
+            ctx.arena_reader,
+            ctx.ack_queues,
+            ctx.worker_shared,
+            ctx.doorbell_ipi,
+        ) {
+            Ok(_) => HypercallResult::status(HvStatus::Ok),
+            Err(err) => HypercallResult::status(err.into()),
+        },
+        _ => HypercallResult::status(HvStatus::Enosys),
+    }
+}
+
+/// Convenience helper issuing a fixed-mode event-injection IPI through a live
+/// [`Lapic`] handle.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn send_event_ipi_via_lapic(
+    lapic: &Lapic,
+    per_core: &[PerCoreState],
+    target_core_id: u16,
+) -> Result<(), P0GateError> {
+    let mut sender = LapicEventIpiSender::new(lapic, per_core, EVENT_INJECT_IPI_VECTOR)?;
+    sender.send_event_ipi(target_core_id)
+}
+
+/// Bare-metal external IRQ/IPI `CR3`-switching entry stubs (`0x40`, `0x41`,
+/// `0x42`) installed into `[ENTRY_AREA_TRAMPOLINE_VA + EVENT_IRQ_STUB_OFFSET ..]`.
+///
+/// Mirrors `HV07`'s §3.3 entry contract: unconditionally saves caller `CR3`,
+/// switches to `hv_cr3[c]`, copies `ExceptionFrame` (80 B) and
+/// `SavedExceptionGprs` (120 B) onto the private stack, swaps user `XSAVE`
+/// state via `HV14`'s pure-asm helper before entering Rust, dispatches through
+/// the installed [`EventIrqHandler`], and either unwinds into
+/// `HV14`'s `cvm_hv_run_user_return` (`UserExitReason::PendingEvent`) or
+/// restores user `XSAVE` + `CR3` + GPRs and executes `IRETQ`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod arch {
+    use core::arch::global_asm;
+    use core::sync::atomic::{AtomicPtr, Ordering};
+
+    use hv_abi::HvStatus;
+
+    use super::{
+        EVENT_INJECT_IPI_VECTOR, EVENT_IRQ_DOORBELL_STUB_VA, EVENT_IRQ_INJECT_STUB_VA,
+        EVENT_IRQ_STUB_MAX_LEN, EVENT_IRQ_STUB_OFFSET, EVENT_IRQ_TIMER_STUB_VA,
+    };
+    use crate::dma_notify::DOORBELL_IPI_VECTOR;
+    use crate::entry_area::{Idt, IdtEntry, ENTRY_AREA_META_VA};
+    use crate::exceptions::{
+        ExceptionFrame, SavedExceptionGprs, CR3_ADDR_MASK, HV_PRIVATE_STACK_NEST_LIMIT,
+        STUB_ACTION_RESUME,
+    };
+    use crate::lapic::LAPIC_TIMER_VECTOR;
+    use crate::page_table::is_valid_phys_4k;
+    use crate::run_user::arch::{
+        abort_user_asid_for_pending_event, cvm_hv_run_user_xsave_restore_rearm,
+        cvm_hv_run_user_xsave_save_check,
+    };
+    use crate::syscall::{META_OFF_HV_CR3, META_OFF_HV_STACK_TOP};
+
+    /// Runtime handler invoked on `hv_cr3[c]` for external vectors `0x40`
+    /// (timer), `0x41` (doorbell IPI), and `0x42` (event-injection IPI).
+    ///
+    /// Return `true` to unwind an interrupted `CPL3` user ASID back to the
+    /// kernel/hypervisor with `UserExitReason::PendingEvent`, or `false` to
+    /// resume the interrupted context via `IRETQ`. Any LAPIC EOI must be sent
+    /// inside this handler before returning.
+    pub type EventIrqHandler =
+        fn(vector: u8, frame: &ExceptionFrame, gprs: &SavedExceptionGprs) -> bool;
+
+    static EVENT_IRQ_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// Registers the runtime [`EventIrqHandler`] for vectors `0x40..=0x42`.
+    pub fn register_event_irq_handler(handler: EventIrqHandler) {
+        EVENT_IRQ_HANDLER.store(handler as *const () as *mut (), Ordering::Release);
+    }
+
+    /// Clears any registered [`EventIrqHandler`].
+    pub fn clear_event_irq_handler() {
+        EVENT_IRQ_HANDLER.store(core::ptr::null_mut(), Ordering::Release);
+    }
+
+    /// C-ABI bridge called from [`cvm_hv_event_irq_dispatch_entry`] strictly on
+    /// `hv_cr3[c]` after user `XSAVE` state has been swapped safely.
+    ///
+    /// # Safety
+    ///
+    /// `frame_ptr` and `gprs_ptr` must point to valid, aligned private-stack copies.
+    pub unsafe extern "C" fn cvm_hv_event_irq_dispatch(
+        frame_ptr: *const ExceptionFrame,
+        gprs_ptr: *const SavedExceptionGprs,
+    ) -> u64 {
+        let frame = &*frame_ptr;
+        let gprs = &*gprs_ptr;
+        let ptr = EVENT_IRQ_HANDLER.load(Ordering::Acquire);
+        let should_abort_user = if ptr.is_null() {
+            false
+        } else {
+            // Safety: EVENT_IRQ_HANDLER stores only EventIrqHandler fn pointers.
+            let handler: EventIrqHandler = core::mem::transmute(ptr);
+            handler(frame.vector as u8, frame, gprs)
+        };
+        if should_abort_user {
+            abort_user_asid_for_pending_event(frame, gprs);
+        }
+        STUB_ACTION_RESUME
+    }
+
+    global_asm!(
+        r#"
+        .section .text.event_irq, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_event_irq_stubs_start
+        cvm_hv_event_irq_stubs_start:
+
+        // Fixed 16-byte shims for 0x40 (timer), 0x41 (doorbell), 0x42 (event inject).
+        .p2align 4
+            push 0
+            push {vec_timer}
+            jmp .Lirq_common
+        .p2align 4
+            push 0
+            push {vec_doorbell}
+            jmp .Lirq_common
+        .p2align 4
+            push 0
+            push {vec_inject}
+            jmp .Lirq_common
+        .p2align 4
+
+        .Lirq_common:
+            push rax
+            push rbx
+            push rcx
+            push rdx
+            push rsi
+            push rdi
+            push rbp
+            push r8
+            push r9
+            push r10
+            push r11
+            push r12
+            push r13
+            push r14
+            push r15
+
+            mov r12, cr3
+            push r12
+
+            mov r13, qword ptr [{meta_hv_cr3}]
+            mov cr3, r13
+
+            mov rdi, qword ptr [rsp + 128]      // vector
+            mov rsi, qword ptr [rsp + 136]      // error_code (0)
+            mov rax, qword ptr [rsp + 152]      // cs
+            xor r8d, r8d
+            test rax, 3
+            jz 1f
+            mov r8d, 1
+        1:
+            mov r14, qword ptr [{meta_hv_stack_top}]
+            mov r15, r14
+            test r8d, r8d
+            jnz 2f
+            mov rax, r12
+            movabs rcx, {cr3_addr_mask}
+            and rax, rcx
+            cmp rax, r13
+            jne 2f
+            cmp rsp, r14
+            jae 2f
+            mov rax, r14
+            sub rax, rsp
+            cmp rax, {hv_stack_nest_limit}
+            jae 2f
+            mov r15, rsp
+        2:
+            sub r15, 208
+            and r15, -16
+
+            // Copy ExceptionFrame (80 B) to [r15 + 0..80).
+            mov qword ptr [r15 + 0],  rdi
+            mov qword ptr [r15 + 8],  rsi
+            mov rax, qword ptr [rsp + 144]      // rip
+            mov qword ptr [r15 + 16], rax
+            mov rax, qword ptr [rsp + 152]      // cs
+            mov qword ptr [r15 + 24], rax
+            mov rax, qword ptr [rsp + 160]      // rflags
+            mov qword ptr [r15 + 32], rax
+            mov rax, qword ptr [rsp + 168]      // rsp
+            mov qword ptr [r15 + 40], rax
+            mov rax, qword ptr [rsp + 176]      // ss
+            mov qword ptr [r15 + 48], rax
+            mov qword ptr [r15 + 56], 0         // cr2
+            mov qword ptr [r15 + 64], r12       // saved_cr3
+            mov qword ptr [r15 + 72], r8        // from_user
+
+            // Copy SavedExceptionGprs (15 qwords) to [r15 + 80..200).
+            xor ecx, ecx
+        4:
+            mov rax, qword ptr [rsp + rcx*8 + 8]
+            mov qword ptr [r15 + rcx*8 + 80], rax
+            inc ecx
+            cmp ecx, 15
+            jne 4b
+
+            mov rbx, rsp                        // callee-saved IRQ stack ptr
+            mov rsp, r15                        // 16-byte aligned private stack
+            mov rdi, r15
+            lea rsi, [r15 + 80]
+            cld
+            call qword ptr [rip + cvm_hv_event_irq_dispatch_slot]
+
+            mov rsp, rbx
+            pop r12
+            mov cr3, r12
+
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop r11
+            pop r10
+            pop r9
+            pop r8
+            pop rbp
+            pop rdi
+            pop rsi
+            pop rdx
+            pop rcx
+            pop rbx
+            pop rax
+            add rsp, 16
+            iretq
+
+            .p2align 3
+        .global cvm_hv_event_irq_dispatch_slot
+        cvm_hv_event_irq_dispatch_slot:
+            .quad 0
+        .global cvm_hv_event_irq_stubs_end
+        cvm_hv_event_irq_stubs_end:
+
+        .section .text.event_irq_entry, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_event_irq_dispatch_entry
+        cvm_hv_event_irq_dispatch_entry:
+            // Runs strictly on hv_cr3[c] with IF = 0.
+            // Saves user XSAVE before Rust runs, and restores/re-arms on resume.
+            push r12
+            push r13
+            push r14
+            mov r12, rdi
+            mov r13, rsi
+            call {xsave_save_check}
+            mov r14, rax
+            mov rdi, r12
+            mov rsi, r13
+            call {irq_dispatch}
+            test r14, r14
+            jz 1f
+            cmp rax, {stub_action_resume}
+            jne 1f
+            call {xsave_restore_rearm}
+        1:
+            pop r14
+            pop r13
+            pop r12
+            ret
+        "#,
+        vec_timer = const LAPIC_TIMER_VECTOR as u64,
+        vec_doorbell = const DOORBELL_IPI_VECTOR as u64,
+        vec_inject = const EVENT_INJECT_IPI_VECTOR as u64,
+        meta_hv_cr3 = const (ENTRY_AREA_META_VA + META_OFF_HV_CR3 as u64) as i32,
+        meta_hv_stack_top = const (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as i32,
+        cr3_addr_mask = const CR3_ADDR_MASK,
+        hv_stack_nest_limit = const HV_PRIVATE_STACK_NEST_LIMIT,
+        stub_action_resume = const STUB_ACTION_RESUME,
+        xsave_save_check = sym cvm_hv_run_user_xsave_save_check,
+        xsave_restore_rearm = sym cvm_hv_run_user_xsave_restore_rearm,
+        irq_dispatch = sym cvm_hv_event_irq_dispatch,
+    );
+
+    extern "C" {
+        static cvm_hv_event_irq_stubs_start: u8;
+        static cvm_hv_event_irq_dispatch_slot: u8;
+        static cvm_hv_event_irq_stubs_end: u8;
+        fn cvm_hv_event_irq_dispatch_entry();
+    }
+
+    /// Returns the raw assembled `HV17` external IRQ/IPI stub bytes.
+    #[must_use]
+    pub fn event_irq_stub_bytes() -> &'static [u8] {
+        let start = core::ptr::addr_of!(cvm_hv_event_irq_stubs_start) as usize;
+        let end = core::ptr::addr_of!(cvm_hv_event_irq_stubs_end) as usize;
+        let len = end.checked_sub(start).expect("event IRQ stub end < start");
+        // Safety: symbols bracket immutable `.text.event_irq` bytes.
+        unsafe { core::slice::from_raw_parts(start as *const u8, len) }
+    }
+
+    /// Copies the `HV17` external IRQ/IPI stubs into
+    /// `trampoline_direct_va + EVENT_IRQ_STUB_OFFSET`, patches the indirect
+    /// dispatch slot, and ensures no overlap with `HV14` or `HV07`.
+    ///
+    /// # Safety
+    ///
+    /// `trampoline_direct_va` must point to the exclusively owned, writable,
+    /// 4 KiB-aligned backing frame mapped at `ENTRY_AREA_TRAMPOLINE_VA` (`R-X`).
+    pub unsafe fn install_event_irq_stubs(trampoline_direct_va: u64) -> Result<(), HvStatus> {
+        if trampoline_direct_va == 0 || !is_valid_phys_4k(trampoline_direct_va) {
+            return Err(HvStatus::Einval);
+        }
+        let run_user_len = crate::run_user::arch::run_user_trampoline_bytes().len();
+        if crate::run_user::RUN_USER_STUB_OFFSET + run_user_len > EVENT_IRQ_STUB_OFFSET {
+            return Err(HvStatus::Einval);
+        }
+        let code = event_irq_stub_bytes();
+        if code.is_empty() || code.len() > EVENT_IRQ_STUB_MAX_LEN {
+            return Err(HvStatus::Einval);
+        }
+        let dst = (trampoline_direct_va as *mut u8).add(EVENT_IRQ_STUB_OFFSET);
+        core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+
+        let start = core::ptr::addr_of!(cvm_hv_event_irq_stubs_start) as usize;
+        let slot_off = (core::ptr::addr_of!(cvm_hv_event_irq_dispatch_slot) as usize)
+            .checked_sub(start)
+            .ok_or(HvStatus::Einval)?;
+        let entry_addr = cvm_hv_event_irq_dispatch_entry as *const () as usize as u64;
+        core::ptr::write(dst.add(slot_off) as *mut u64, entry_addr);
+        Ok(())
+    }
+
+    /// Installs `DPL = 0` 64-bit interrupt gates for `LAPIC_TIMER_VECTOR` (`0x40`),
+    /// `DOORBELL_IPI_VECTOR` (`0x41`), and `EVENT_INJECT_IPI_VECTOR` (`0x42`)
+    /// pointing to `HV17`'s entry-area stubs.
+    pub fn install_event_irq_gates(idt: &mut Idt) {
+        idt.entries[usize::from(LAPIC_TIMER_VECTOR)] =
+            IdtEntry::interrupt_gate(EVENT_IRQ_TIMER_STUB_VA, 0);
+        idt.entries[usize::from(DOORBELL_IPI_VECTOR)] =
+            IdtEntry::interrupt_gate(EVENT_IRQ_DOORBELL_STUB_VA, 0);
+        idt.entries[usize::from(EVENT_INJECT_IPI_VECTOR)] =
+            IdtEntry::interrupt_gate(EVENT_IRQ_INJECT_STUB_VA, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::vec;
+    use std::vec::Vec;
+
+    use hv_abi::{
+        P0CallNumber, EV_ALL_VALID, EV_SNAP_DOORBELL, EV_TIMER, EV_VIRTIO_BLK, EV_VIRTIO_NET,
+        P0_EV_AGENT_DOORBELL, P0_EV_TIMER, PAGE_SIZE, SNAP_ACK_TAG, SNAP_BLKPTR_LEN,
+        SNAP_LINEAGE_ID_LEN, SNAP_RELEASE_TAG, USER_VA_LIMIT,
+    };
+
+    use super::*;
+    use crate::address_space::{split_code_data_prot, P0ProtLayout};
+    use crate::entry_area::{build_entry_area_pdpt, EntryAreaFrames};
+    use crate::events_timer::{AtomicVcpuSharedState, PollOrHaltOutcome};
+    use crate::lapic::{ICR_DELIVERY_FIXED, ICR_LEVEL_ASSERT, ICR_TRIGGER_EDGE};
+    use crate::mmu_map::InvpcidDescriptor;
+    use crate::mmu_map::InvpcidKind;
+    use crate::page_table::{FrameId, ENTRIES_PER_TABLE};
+    use crate::partition_map::{
+        HpaRange, PartitionSlice, PtFramePool, AGENT_DMA_ARENA_SIZE, AGENT_FIXED_KERNEL_MEM,
+    };
+    use crate::run_user::UserExitTrap;
+    use crate::scheduler::HOST_QUANTUM_NS;
+    use crate::smp::CoreState;
+
+    const BASE_HPA: u64 = 0x1000_0000;
+    const P0_RAM_SIZE: u64 = 16 * 1024 * 1024;
+    const AGENT_RAM_SIZE: u64 = 48 * 1024 * 1024;
+
+    fn test_map_two_agents() -> StaticPartitionMap {
+        use crate::partition_map::MAX_PARTITIONS;
+        let p0_base = BASE_HPA + 32 * 1024 * 1024;
+        let a1_base = p0_base + P0_RAM_SIZE;
+        let a2_base = a1_base + AGENT_RAM_SIZE;
+        let mut p0_worker_cores = [0u16; MAX_P0_WORKERS];
+        p0_worker_cores[0] = 0;
+        p0_worker_cores[1] = 1;
+        let mut partitions = [None; MAX_PARTITIONS];
+        partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(p0_base, P0_RAM_SIZE),
+            core_id: 0,
+            p0_worker_id: 0,
+            kernel_typed_len: 0,
+            dma_offset: 0,
+            pt_quota_frames: 128,
+        });
+        partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(a1_base, AGENT_RAM_SIZE),
+            core_id: 2,
+            p0_worker_id: 0,
+            kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+            dma_offset: AGENT_FIXED_KERNEL_MEM,
+            pt_quota_frames: 128,
+        });
+        partitions[2] = Some(PartitionSlice {
+            partition_id: 2,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(a2_base, AGENT_RAM_SIZE),
+            core_id: 3,
+            p0_worker_id: 1,
+            kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+            dma_offset: AGENT_FIXED_KERNEL_MEM,
+            pt_quota_frames: 128,
+        });
+        let map = StaticPartitionMap {
+            hv_reserved: HpaRange::new(BASE_HPA, 8 * 1024 * 1024),
+            swiotlb: HpaRange::new(BASE_HPA + 8 * 1024 * 1024, 8 * 1024 * 1024),
+            pt_pool: PtFramePool::new(HpaRange::new(BASE_HPA + 16 * 1024 * 1024, 16 * 1024 * 1024)),
+            p0_worker_cores,
+            p0_worker_count: 2,
+            total_cores: 4,
+            partitions,
+            partition_count: 3,
+        };
+        map.validate().expect("valid test map");
+        map
+    }
+
+    struct MockEventIpi(Vec<u16>);
+    impl EventIpiSender for MockEventIpi {
+        fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError> {
+            self.0.push(target_core_id);
+            Ok(())
+        }
+    }
+
+    struct MockDoorbellIpi(Vec<u16>);
+    impl DoorbellIpiSender for MockDoorbellIpi {
+        fn send_doorbell_ipi(&mut self, target_core_id: u16) -> Result<(), DmaNotifyError> {
+            self.0.push(target_core_id);
+            Ok(())
+        }
+    }
+
+    struct MockArena {
+        data: Vec<u8>,
+        reads: RefCell<usize>,
+        mutate_after_first_read: bool,
+    }
+    impl MockArena {
+        fn new() -> Self {
+            Self {
+                data: vec![0u8; SNAP_CTRL_G2P_DATA.end()],
+                reads: RefCell::new(0),
+                mutate_after_first_read: false,
+            }
+        }
+        fn write_at(&mut self, off: usize, bytes: &[u8]) {
+            self.data[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    impl DmaArenaReader for MockArena {
+        fn copy_arena_bytes(&self, arena_offset: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+            let end = arena_offset
+                .checked_add(dst.len())
+                .ok_or(HvStatus::Einval)?;
+            let slice = self.data.get(arena_offset..end).ok_or(HvStatus::Einval)?;
+            dst.copy_from_slice(slice);
+            *self.reads.borrow_mut() += 1;
+            let _ = self.mutate_after_first_read;
+            Ok(())
+        }
+    }
+
+    struct MockP0Mem {
+        ram: Vec<u8>,
+    }
+    impl MockP0Mem {
+        fn new(size: usize) -> Self {
+            Self {
+                ram: vec![0u8; size],
+            }
+        }
+    }
+    impl P0MemIo for MockP0Mem {
+        fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+            let start = usize::try_from(gpa).map_err(|_| HvStatus::Efault)?;
+            let end = start.checked_add(dst.len()).ok_or(HvStatus::Efault)?;
+            let slice = self.ram.get(start..end).ok_or(HvStatus::Efault)?;
+            dst.copy_from_slice(slice);
+            Ok(())
+        }
+        fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+            let start = usize::try_from(gpa).map_err(|_| HvStatus::Efault)?;
+            let end = start.checked_add(src.len()).ok_or(HvStatus::Efault)?;
+            let slice = self.ram.get_mut(start..end).ok_or(HvStatus::Efault)?;
+            slice.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "test-console")]
+    struct MockConsole(Vec<(u16, Vec<u8>)>);
+    #[cfg(feature = "test-console")]
+    impl ConsoleSink for MockConsole {
+        fn write_console(&mut self, agent_partition: u16, bytes: &[u8]) -> Result<(), HvStatus> {
+            self.0.push((agent_partition, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    struct MockIcr {
+        low: RefCell<u32>,
+        high: RefCell<u32>,
+    }
+    impl IcrAccess for MockIcr {
+        fn read_reg(&self, _offset: u32) -> u32 {
+            0
+        }
+        fn write_reg(&self, offset: u32, value: u32) {
+            if offset == crate::lapic::LAPIC_REG_ICR_HIGH {
+                *self.high.borrow_mut() = value;
+            } else if offset == crate::lapic::LAPIC_REG_ICR_LOW {
+                *self.low.borrow_mut() = value;
+            }
+        }
+    }
+
+    #[test]
+    fn caller_check_blocks_agents_uniformly_and_blocks_p0_agent_calls() {
+        // Every non-P0 caller attempting any call >= 0x0100 (including 0x0106 and 0xFFFF)
+        // gets Eperm uniformly regardless of whether `test-console` is enabled.
+        for caller in [1u16, 2, 64] {
+            for call_nr in [
+                0x0100u64, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0107, 0xFFFF,
+            ] {
+                assert_eq!(
+                    check_caller_permission(caller, call_nr),
+                    Err(HvStatus::Eperm),
+                    "agent {caller} call {call_nr:#x} must be Eperm"
+                );
+            }
+        }
+        // Partition 0 blocked from agent-only calls (0..=4, 7).
+        for call_nr in [0u64, 1, 2, 3, 4, 7] {
+            assert_eq!(check_caller_permission(0, call_nr), Err(HvStatus::Eperm));
+        }
+        // Partition 0 allowed SetTimer (5), PollOrHalt (6), and >= 0x0100.
+        for call_nr in [5u64, 6, 0x0100, 0x0101, 0x0104, 0x0106] {
+            assert_eq!(check_caller_permission(0, call_nr), Ok(()));
+        }
+        // Agent allowed 0..=7.
+        for call_nr in 0u64..=7 {
+            assert_eq!(check_caller_permission(1, call_nr), Ok(()));
+        }
+    }
+
+    #[test]
+    fn dispatch_p0_call_rejects_agents_before_decoding_even_for_0x0106() {
+        let map = test_map_two_agents();
+        let a1 = AtomicVcpuSharedState::new();
+        let agent_shared = [None, Some(&a1)];
+        let active = ActiveUserTracker::new();
+        let queues = SnapAckQueueTable::new();
+        let mut p0_mem = MockP0Mem::new(4096);
+        let mut ipi = MockEventIpi(Vec::new());
+        let mut ext = NoP0Extension;
+        #[cfg(feature = "test-console")]
+        let mut console = MockConsole(Vec::new());
+
+        for call_nr in [
+            0x0100u64, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0199,
+        ] {
+            let regs = HypercallRegs {
+                rax: call_nr,
+                rdi: 0xDEAD_BEEF_DEAD_BEEF, // garbage args must NOT produce Einval
+                rsi: 0xFFFF,
+                rdx: 0xFFFF,
+                r10: 0xFFFF,
+                ..HypercallRegs::default()
+            };
+            let res = dispatch_p0_call(
+                &map,
+                1,
+                2,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &active,
+                &queues,
+                &mut p0_mem,
+                &mut ipi,
+                &mut ext,
+                #[cfg(feature = "test-console")]
+                &mut console,
+            );
+            assert_eq!(res, HypercallResult::status(HvStatus::Eperm));
+        }
+        assert!(ipi.0.is_empty());
+        assert_eq!(a1.load_pending_events(Ordering::Acquire), 0);
+
+        // Partition 0 calling 0x0106 gets Enosys when `test-console` is disabled.
+        #[cfg(not(feature = "test-console"))]
+        {
+            let regs = HypercallRegs {
+                rax: 0x0106,
+                rdi: 1,
+                rsi: 0,
+                rdx: 0,
+                ..HypercallRegs::default()
+            };
+            let res = dispatch_p0_call(
+                &map,
+                0,
+                0,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &active,
+                &queues,
+                &mut p0_mem,
+                &mut ipi,
+                &mut ext,
+            );
+            assert_eq!(res, HypercallResult::status(HvStatus::Enosys));
+        }
+    }
+
+    #[test]
+    fn inject_agent_event_interrupts_running_user_asid_cross_and_same_core() {
+        let map = test_map_two_agents();
+        let a1 = AtomicVcpuSharedState::new();
+        let active = ActiveUserTracker::new();
+        let mut ipi = MockEventIpi(Vec::new());
+
+        // 1. Agent 1 running user ASID on core 2, unmasked -> cross-core IPI sent.
+        assert!(active.try_enter_user_asid(2, 1, &a1).unwrap());
+        let out =
+            handle_inject_agent_event(&map, 0, 0, 1, EV_VIRTIO_BLK, &a1, None, &active, &mut ipi)
+                .unwrap();
+        assert!(out.interrupted_user_asid);
+        assert!(out.ipi_sent);
+        assert_eq!(out.target_core_id, 2);
+        assert_eq!(out.pending_events, EV_VIRTIO_BLK);
+        assert_eq!(ipi.0, vec![2]);
+        assert_eq!(a1.load_pending_events(Ordering::Acquire), EV_VIRTIO_BLK);
+
+        // 2. Trying to re-enter user ASID while unmasked event is pending fails fast!
+        active.exit_user_asid(2, 1);
+        assert!(!active.try_enter_user_asid(2, 1, &a1).unwrap());
+        assert_eq!(active.active_partition(2), 0);
+
+        // 3. Same-core injection sets local interrupt flag with zero IPI.
+        a1.swap_pending_events(0, Ordering::AcqRel);
+        ipi.0.clear();
+        assert!(active.try_enter_user_asid(2, 1, &a1).unwrap());
+        let out = handle_inject_agent_event(
+            &map,
+            0,
+            2, // same core as agent 1
+            1,
+            EV_VIRTIO_NET,
+            &a1,
+            None,
+            &active,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(out.interrupted_user_asid);
+        assert!(!out.ipi_sent);
+        assert!(ipi.0.is_empty());
+        assert!(active.take_local_interrupt(2));
+        assert!(!active.take_local_interrupt(2));
+
+        // 4. Masked event latches pending_events without interrupting or sending IPI.
+        a1.swap_pending_events(0, Ordering::AcqRel);
+        a1.set_evt_masked(true);
+        let out = handle_inject_agent_event(
+            &map,
+            0,
+            0,
+            1,
+            EV_SNAP_DOORBELL,
+            &a1,
+            None,
+            &active,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(!out.interrupted_user_asid);
+        assert!(!out.ipi_sent);
+        assert!(ipi.0.is_empty());
+        assert_eq!(a1.load_pending_events(Ordering::Acquire), EV_SNAP_DOORBELL);
+
+        // 5. Rejects invalid target, non-P0 caller, and invalid event mask.
+        assert_eq!(
+            handle_inject_agent_event(&map, 1, 2, 2, EV_TIMER, &a1, None, &active, &mut ipi),
+            Err(P0GateError::NotPartition0 {
+                caller_partition_id: 1
+            })
+        );
+        assert_eq!(
+            handle_inject_agent_event(&map, 0, 0, 0, EV_TIMER, &a1, None, &active, &mut ipi),
+            Err(P0GateError::InvalidAgentPartition { partition_id: 0 })
+        );
+        assert_eq!(
+            handle_inject_agent_event(
+                &map,
+                0,
+                0,
+                1,
+                EV_ALL_VALID | (1 << 31),
+                &a1,
+                None,
+                &active,
+                &mut ipi
+            ),
+            Err(P0GateError::InvalidEventMask {
+                mask: EV_ALL_VALID | (1 << 31),
+                valid: EV_ALL_VALID
+            })
+        );
+
+        // 6. Scheduler-integrated injection flushes buffered scheduler bits too.
+        a1.swap_pending_events(0, Ordering::AcqRel);
+        a1.set_evt_masked(false);
+        let mut sched = CoreScheduler::new(2);
+        sched.register(1).unwrap();
+        sched.start(1000).unwrap();
+        let out = handle_inject_agent_event(
+            &map,
+            0,
+            0,
+            1,
+            EV_TIMER,
+            &a1,
+            Some(&mut sched),
+            &active,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(out.interrupted_user_asid);
+        assert!(out.ipi_sent);
+        assert_eq!(a1.load_pending_events(Ordering::Acquire), EV_TIMER);
+    }
+
+    #[test]
+    fn snap_commit_ack_validates_enqueues_notifies_and_drains() {
+        let map = test_map_two_agents();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let queues = SnapAckQueueTable::new();
+        let mut ipi = MockDoorbellIpi(Vec::new());
+        let mut arena = MockArena::new();
+
+        let ack = SnapAck::committed([0x11; SNAP_LINEAGE_ID_LEN], 42, 7, [0xAB; SNAP_BLKPTR_LEN]);
+        let encoded = ack.encode().unwrap();
+        let slot_off = SNAP_CTRL_G2P_DATA.offset;
+        arena.write_at(slot_off, &encoded);
+
+        // Sleeping worker -> P0_EV_SNAP_ACK raised + doorbell IPI sent.
+        let out = handle_snap_commit_ack(
+            &map,
+            1,
+            slot_off as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap();
+        assert_eq!(out.worker_id, 0);
+        assert_eq!(out.target_core_id, 0);
+        assert_eq!(out.ack, ack);
+        assert!(out.ipi_sent);
+        assert_eq!(ipi.0, vec![0]);
+        assert_eq!(w0.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+        assert_eq!(w1.load_pending_events(Ordering::Acquire), 0);
+
+        // Polling worker -> P0_EV_SNAP_ACK raised, IPI elided.
+        w1.store_poll_active(true);
+        ipi.0.clear();
+        let slot_off_2 = slot_off + SNAP_CTRL_G2P_SLOT_SIZE;
+        arena.write_at(slot_off_2, &SnapAck::skipped([0x22; 16]).encode().unwrap());
+        let out2 = handle_snap_commit_ack(
+            &map,
+            2,
+            slot_off_2 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap();
+        assert_eq!(out2.worker_id, 1);
+        assert!(!out2.ipi_sent);
+        assert!(ipi.0.is_empty());
+        assert_eq!(w1.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+
+        // Partition 0 caller rejected with Eperm.
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(
+                    &map,
+                    0,
+                    slot_off as u32,
+                    &arena,
+                    &queues,
+                    &worker_shared,
+                    &mut ipi,
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Eperm
+        );
+
+        // Unaligned, out-of-ring, and malformed SnapAck rejected with Einval.
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(
+                    &map,
+                    1,
+                    (slot_off + 64) as u32,
+                    &arena,
+                    &queues,
+                    &worker_shared,
+                    &mut ipi,
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(&map, 1, 0, &arena, &queues, &worker_shared, &mut ipi)
+                    .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(
+                    &map,
+                    1,
+                    SNAP_CTRL_G2P_DATA.end() as u32,
+                    &arena,
+                    &queues,
+                    &worker_shared,
+                    &mut ipi,
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+        let mut bad = encoded;
+        bad[0] = SNAP_RELEASE_TAG; // wrong tag
+        arena.write_at(slot_off, &bad);
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(
+                    &map,
+                    1,
+                    slot_off as u32,
+                    &arena,
+                    &queues,
+                    &worker_shared,
+                    &mut ipi,
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+        let mut bad_tag = encoded;
+        bad_tag[0] = SNAP_ACK_TAG;
+        bad_tag[2] = 0xFF; // nonzero reserved byte
+        arena.write_at(slot_off, &bad_tag);
+        assert_eq!(
+            HvStatus::from(
+                handle_snap_commit_ack(
+                    &map,
+                    1,
+                    slot_off as u32,
+                    &arena,
+                    &queues,
+                    &worker_shared,
+                    &mut ipi,
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+
+        // Drain via PollSnapCommitAcks.
+        let mut p0_mem = MockP0Mem::new(4096);
+        let count =
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 4, &queues, &mut p0_mem).unwrap();
+        assert_eq!(count, 1);
+        let got = &p0_mem.ram[0x100..0x108];
+        assert_eq!(u16::from_le_bytes([got[0], got[1]]), 1);
+        assert_eq!(u16::from_le_bytes([got[2], got[3]]), 0);
+        assert_eq!(
+            u32::from_le_bytes([got[4], got[5], got[6], got[7]]),
+            slot_off as u32
+        );
+        assert_eq!(
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 4, &queues, &mut p0_mem).unwrap(),
+            0
+        );
+        // Non-P0 rejected.
+        assert_eq!(
+            HvStatus::from(
+                handle_poll_snap_commit_acks(&map, 1, 0, 0x100, 4, &queues, &mut p0_mem)
+                    .unwrap_err()
+            ),
+            HvStatus::Eperm
+        );
+    }
+
+    #[test]
+    fn snap_ack_queue_full_returns_ebusy() {
+        let map = test_map_two_agents();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let queues = SnapAckQueueTable::new();
+        let mut ipi = MockDoorbellIpi(Vec::new());
+        let mut arena = MockArena::new();
+        let slot_off = SNAP_CTRL_G2P_DATA.offset;
+        arena.write_at(slot_off, &SnapAck::skipped([0; 16]).encode().unwrap());
+
+        for _ in 0..MAX_SNAP_ACK_QUEUE {
+            handle_snap_commit_ack(
+                &map,
+                1,
+                slot_off as u32,
+                &arena,
+                &queues,
+                &worker_shared,
+                &mut ipi,
+            )
+            .unwrap();
+        }
+        let err = handle_snap_commit_ack(
+            &map,
+            1,
+            slot_off as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap_err();
+        assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
+    }
+
+    #[cfg(feature = "test-console")]
+    #[test]
+    fn console_write_validates_bounds_and_streams_chunks() {
+        let map = test_map_two_agents();
+        let mut p0_mem = MockP0Mem::new(8192);
+        let msg: Vec<u8> = (0..300).map(|i| b'a' + (i % 26) as u8).collect();
+        p0_mem.ram[0x200..0x200 + msg.len()].copy_from_slice(&msg);
+        let mut console = MockConsole(Vec::new());
+
+        handle_console_write(&map, 0, 1, 0x200, msg.len() as u32, &p0_mem, &mut console).unwrap();
+        assert_eq!(console.0.len(), 2); // 256 + 44
+        let mut joined = Vec::new();
+        for (pid, chunk) in &console.0 {
+            assert_eq!(*pid, 1);
+            joined.extend_from_slice(chunk);
+        }
+        assert_eq!(joined, msg);
+
+        // Non-P0 caller rejected.
+        assert_eq!(
+            HvStatus::from(
+                handle_console_write(&map, 1, 1, 0x200, 4, &p0_mem, &mut console).unwrap_err()
+            ),
+            HvStatus::Eperm
+        );
+        // Oversized rejected.
+        assert_eq!(
+            HvStatus::from(
+                handle_console_write(
+                    &map,
+                    0,
+                    1,
+                    0x200,
+                    (MAX_CONSOLE_WRITE_LEN + 1) as u32,
+                    &p0_mem,
+                    &mut console
+                )
+                .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+        // Out of R_0 bounds rejected.
+        assert_eq!(
+            HvStatus::from(
+                handle_console_write(&map, 0, 1, P0_RAM_SIZE - 2, 4, &p0_mem, &mut console)
+                    .unwrap_err()
+            ),
+            HvStatus::Einval
+        );
+    }
+
+    #[test]
+    fn lapic_event_ipi_sender_encodes_vector_0x42() {
+        let mut cores = [const { PerCoreState::new(0) }; 3];
+        cores[2] = PerCoreState::new(2);
+        cores[2].configure(5, 0x1000, 0x2000);
+        cores[2].mark_starting().unwrap();
+        cores[2].mark_online().unwrap();
+
+        let icr = MockIcr {
+            low: RefCell::new(0),
+            high: RefCell::new(0),
+        };
+        let mut sender = LapicEventIpiSender::new(&icr, &cores, EVENT_INJECT_IPI_VECTOR).unwrap();
+        sender.send_event_ipi(2).unwrap();
+        assert_eq!(*icr.high.borrow(), 5u32 << 24);
+        assert_eq!(
+            *icr.low.borrow(),
+            ICR_TRIGGER_EDGE
+                | ICR_LEVEL_ASSERT
+                | ICR_DELIVERY_FIXED
+                | u32::from(EVENT_INJECT_IPI_VECTOR)
+        );
+
+        // Colliding vectors rejected.
+        assert!(LapicEventIpiSender::new(&icr, &cores, LAPIC_TIMER_VECTOR).is_err());
+        assert!(LapicEventIpiSender::new(&icr, &cores, DOORBELL_IPI_VECTOR).is_err());
+        assert!(LapicEventIpiSender::new(&icr, &cores, SVR_SPURIOUS_VECTOR).is_err());
+        assert!(LapicEventIpiSender::new(&icr, &cores, 14).is_err());
+    }
+
+    // Minimal mocks for unified dispatcher end-to-end test.
+    struct DummyPtMem {
+        frames: BTreeMap<FrameId, [u64; ENTRIES_PER_TABLE]>,
+        live: BTreeMap<FrameId, u16>,
+        next: FrameId,
+    }
+    impl DummyPtMem {
+        fn new() -> Self {
+            Self {
+                frames: BTreeMap::new(),
+                live: BTreeMap::new(),
+                next: 0x0040_0000,
+            }
+        }
+    }
+    impl PageTableMemory for DummyPtMem {
+        fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+            let hpa = self.next;
+            self.next += PAGE_SIZE;
+            self.frames.insert(hpa, [0; ENTRIES_PER_TABLE]);
+            self.live.insert(hpa, 0);
+            Ok(hpa)
+        }
+        fn free_frame(&mut self, frame_hpa: FrameId) {
+            self.frames.remove(&frame_hpa);
+            self.live.remove(&frame_hpa);
+        }
+        fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
+            self.frames[&table_hpa][index]
+        }
+        fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
+            self.frames.get_mut(&table_hpa).unwrap()[index] = entry;
+        }
+        fn live_count(&self, table_hpa: FrameId) -> u16 {
+            self.live[&table_hpa]
+        }
+        fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+            *self.live.get_mut(&table_hpa).unwrap() = count;
+        }
+    }
+    struct DummyTlb(Vec<(InvpcidKind, InvpcidDescriptor)>);
+    impl TlbInvalidator for DummyTlb {
+        fn invpcid(&mut self, kind: InvpcidKind, desc: InvpcidDescriptor) {
+            self.0.push((kind, desc));
+        }
+    }
+    struct DummyDmaOps;
+    impl DmaOpReader for DummyDmaOps {
+        fn copy_mmu_ops(&mut self, _off: u32, _out: &mut [hv_abi::MmuOp]) -> Result<(), HvStatus> {
+            Ok(())
+        }
+    }
+    struct DummyTimer;
+    impl QuantumTimerBackend for DummyTimer {
+        fn arm_deadline_ns(&mut self, _now: u64, _dl: u64) -> Result<(), LapicError> {
+            Ok(())
+        }
+        fn send_eoi(&mut self) {}
+    }
+    struct DummyHalt;
+    impl HaltCpuBackend for DummyHalt {
+        fn cli(&mut self) {}
+        fn sti_hlt_cli(&mut self) {}
+    }
+    struct DummyUserRun;
+    impl UserRunBackend for DummyUserRun {
+        fn read_user_regs(&self, _gpa: u64, _dst: &mut [u8; 160]) -> Result<(), HvStatus> {
+            Err(HvStatus::Einval)
+        }
+        fn write_user_regs(&mut self, _gpa: u64, _src: &[u8; 160]) -> Result<(), HvStatus> {
+            Err(HvStatus::Einval)
+        }
+        fn read_event_state(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn active_cr3(&self) -> u64 {
+            0x0020_0000
+        }
+        fn entry_stacks_mut(&mut self) -> crate::context_switch::CoreEntryStacks<'_> {
+            unreachable!()
+        }
+        fn enter_user_asid(
+            &mut self,
+            _user_root: crate::address_space::AsidRoot,
+            _gprs: &crate::context_switch::SavedGprs,
+            _segments: &crate::context_switch::SegmentBases,
+            _xsave: &XsaveArea,
+        ) -> UserExitTrap {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn unified_dispatcher_enforces_caller_separation_and_routes_all_calls() {
+        let map = test_map_two_agents();
+        let mut pt_mem = DummyPtMem::new();
+        let frames = EntryAreaFrames {
+            trampoline_hpa: 0x0010_0000,
+            gdt_tss_hpa: 0x0010_1000,
+            idt_hpa: 0x0010_2000,
+            meta_hpa: 0x0010_3000,
+            syscall_stack_hpas: [0x0010_4000, 0x0010_5000, 0x0010_6000, 0x0010_7000],
+            ist_nmi_stack_hpas: [0x0010_8000, 0x0010_9000, 0x0010_A000, 0x0010_B000],
+            ist_db_stack_hpas: [0x0010_C000, 0x0010_D000, 0x0010_E000, 0x0010_F000],
+            ist_df_stack_hpas: [0x0011_0000, 0x0011_1000, 0x0011_2000, 0x0011_3000],
+            ist_mc_stack_hpas: [0x0011_4000, 0x0011_5000, 0x0011_6000, 0x0011_7000],
+            ist_vc_ve_stack_hpas: [0x0011_8000, 0x0011_9000, 0x0011_A000, 0x0011_B000],
+        };
+        let pdpt0 = build_entry_area_pdpt(&mut pt_mem, &frames).unwrap();
+        let pdpt1 = build_entry_area_pdpt(&mut pt_mem, &frames).unwrap();
+        let mut space_set = AddressSpaceSet::new();
+        space_set
+            .init_partition0(
+                &mut pt_mem,
+                &map,
+                &[pdpt0, pdpt1],
+                P0ProtLayout::data_only(),
+            )
+            .unwrap();
+        space_set
+            .init_agent(&mut pt_mem, &map, 1, pdpt0, |g| {
+                split_code_data_prot(g, PAGE_SIZE)
+            })
+            .unwrap();
+
+        let mut tlb = DummyTlb(Vec::new());
+        let mut dma_ops = DummyDmaOps;
+        let mut arena = MockArena::new();
+        arena.write_at(
+            SNAP_CTRL_G2P_DATA.offset,
+            &SnapAck::skipped([0x55; 16]).encode().unwrap(),
+        );
+        let mut user_run = DummyUserRun;
+        let mut user_xsave = XsaveArea::new_clean();
+        let xsave_cfg = XsaveConfig::sse_default();
+        let mut sched = CoreScheduler::new(0);
+        sched.register(0).unwrap();
+        sched.register(1).unwrap();
+        sched.start(1000).unwrap();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let a1 = AtomicVcpuSharedState::new();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let agent_shared = [None, Some(&a1)];
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let active_users = ActiveUserTracker::new();
+        let mut p0_mem = MockP0Mem::new(4096);
+        let mut doorbell_ipi = MockDoorbellIpi(Vec::new());
+        let mut event_ipi = MockEventIpi(Vec::new());
+        let mut timer = DummyTimer;
+        let mut halt = DummyHalt;
+        let mut now_fn = || 1000u64;
+        let mut ext = NoP0Extension;
+        #[cfg(feature = "test-console")]
+        let mut console = MockConsole(Vec::new());
+
+        let mut ctx = UnifiedDispatchCtx {
+            map: &map,
+            space_set: &mut space_set,
+            pt_mem: &mut pt_mem,
+            tlb: &mut tlb,
+            dma_ops: &mut dma_ops,
+            arena_reader: &arena,
+            user_run: &mut user_run,
+            user_xsave: &mut user_xsave,
+            xsave_config: &xsave_cfg,
+            scheduler: &mut sched,
+            caller_shared: &a1,
+            worker_shared: &worker_shared,
+            agent_shared: &agent_shared,
+            doorbells: &doorbells,
+            ack_queues: &ack_queues,
+            active_users: &active_users,
+            p0_mem: &mut p0_mem,
+            doorbell_ipi: &mut doorbell_ipi,
+            event_ipi: &mut event_ipi,
+            timer_backend: &mut timer,
+            halt_cpu: &mut halt,
+            now_fn: &mut now_fn,
+            p0_ext: &mut ext,
+            #[cfg(feature = "test-console")]
+            console: &mut console,
+        };
+
+        // Agent invokes MmuMap -> Ok, done = 1.
+        let untyped_gpa = AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE;
+        let map_regs = HypercallRegs {
+            rax: HvCallNumber::MmuMap.as_u64(),
+            rdi: 1,
+            rsi: 0x4000,
+            rdx: untyped_gpa,
+            r10: hv_abi::ProtFlags::READ.bits() as u64,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &map_regs, &mut ctx),
+            HypercallResult::with_outputs(HvStatus::Ok, 1, 0, 0)
+        );
+        // Partition 0 invokes MmuMap -> Eperm.
+        assert_eq!(
+            dispatch_unified_hypercall(0, 0, 0, &map_regs, &mut ctx),
+            HypercallResult::status(HvStatus::Eperm)
+        );
+        // Agent invokes P0Call (0x0101 and 0x0106) -> Eperm.
+        let p0_inj = HypercallRegs {
+            rax: P0CallNumber::InjectAgentEvent.as_u64(),
+            rdi: 1,
+            rsi: EV_VIRTIO_BLK as u64,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &p0_inj, &mut ctx),
+            HypercallResult::status(HvStatus::Eperm)
+        );
+        // Partition 0 invokes InjectAgentEvent -> Ok.
+        assert_eq!(
+            dispatch_unified_hypercall(0, 0, 0, &p0_inj, &mut ctx),
+            HypercallResult::status(HvStatus::Ok)
+        );
+        assert_eq!(a1.load_pending_events(Ordering::Acquire), EV_VIRTIO_BLK);
+        // Agent invokes SnapCommitAck -> Ok, enqueued for P0.
+        let ack_regs = HypercallRegs {
+            rax: HvCallNumber::SnapCommitAck.as_u64(),
+            rdi: SNAP_CTRL_G2P_DATA.offset as u64,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &ack_regs, &mut ctx),
+            HypercallResult::status(HvStatus::Ok)
+        );
+        assert_eq!(w0.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+        // Partition 0 invokes PollSnapCommitAcks -> Ok, count = 1.
+        let poll_regs = HypercallRegs {
+            rax: P0CallNumber::PollSnapCommitAcks.as_u64(),
+            rdi: 0x100,
+            rsi: 4,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(0, 0, 0, &poll_regs, &mut ctx),
+            HypercallResult::with_outputs(HvStatus::Ok, 1, 0, 0)
+        );
+        // Unknown call in agent range -> Enosys.
+        let unknown = HypercallRegs {
+            rax: 99,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &unknown, &mut ctx),
+            HypercallResult::status(HvStatus::Enosys)
+        );
+        // Both P0 and agent may invoke SetTimer.
+        let set_timer = HypercallRegs {
+            rax: HvCallNumber::SetTimer.as_u64(),
+            rdi: 1000 + HOST_QUANTUM_NS,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(0, 0, 0, &set_timer, &mut ctx),
+            HypercallResult::status(HvStatus::Ok)
+        );
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &set_timer, &mut ctx),
+            HypercallResult::status(HvStatus::Ok)
+        );
+        // Confirm PollOrHalt returns Ok (event already pending).
+        let poh = HypercallRegs {
+            rax: HvCallNumber::PollOrHalt.as_u64(),
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &poh, &mut ctx),
+            HypercallResult::status(HvStatus::Ok)
+        );
+        // Keep unused imports check clean.
+        let _ = (
+            P0_EV_TIMER,
+            P0_EV_AGENT_DOORBELL,
+            USER_VA_LIMIT,
+            core::mem::size_of::<PollOrHaltOutcome>(),
+            CoreState::Online,
+            Rc::new(0u8),
+        );
+    }
+}
