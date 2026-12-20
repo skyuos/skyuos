@@ -53,7 +53,11 @@ impl core::error::Error for ObjectStoreError {}
 /// calls must observe the newly committed object.
 ///
 /// This trait is intentionally object-safe so callers (`CK06`, `CK09`, `CK10`,
-/// `FS34`) can erase concrete backends via `&dyn ObjectStore` / `&mut dyn ObjectStore`.
+/// `FS34`) can erase concrete backends via `&mut dyn ObjectStore`.
+///
+/// Read operations take `&mut self` (matching `snapfs_core::BlockIo`) so
+/// network backends (e.g., `CK10` over `rustls` streams) and deterministic
+/// one-shot fault injection require no interior mutability.
 pub trait ObjectStore {
     /// Uploads `data` under `key` and returns its [`ObjectRef`].
     ///
@@ -66,13 +70,13 @@ pub trait ObjectStore {
     ///
     /// Returns [`ObjectStoreError::InvalidKey`] for invalid keys and
     /// [`ObjectStoreError::NotFound`] if the object does not exist.
-    fn get_object(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError>;
+    fn get_object(&mut self, key: &str) -> Result<Vec<u8>, ObjectStoreError>;
 
     /// Returns metadata ([`ObjectRef`]) for `key` without returning the payload.
     ///
     /// Returns [`ObjectStoreError::InvalidKey`] for invalid keys and
     /// [`ObjectStoreError::NotFound`] if the object does not exist.
-    fn head_object(&self, key: &str) -> Result<ObjectRef, ObjectStoreError>;
+    fn head_object(&mut self, key: &str) -> Result<ObjectRef, ObjectStoreError>;
 
     /// Deletes `key` from the store.
     ///
@@ -108,11 +112,8 @@ fn build_object_ref(key: &str, data: &[u8]) -> Result<ObjectRef, ObjectStoreErro
 /// Deterministic in-memory [`ObjectStore`] with configurable one-shot fault injection.
 ///
 /// Objects are stored in a [`BTreeMap`] for deterministic iteration order and
-/// strict read-after-write visibility.
-///
-/// Because [`ObjectStore::get_object`] takes `&self`, one-shot read faults
-/// injected via [`inject_get_error`](Self::inject_get_error) are tracked using
-/// interior mutability (`core::cell::RefCell`).
+/// strict read-after-write visibility. All injected fault state lives in plain
+/// collections with no interior mutability, so `MockObjectStore` is `Send + Sync`.
 ///
 /// [`BTreeMap`]: alloc::collections::BTreeMap
 #[derive(Debug, Default)]
@@ -121,7 +122,7 @@ pub struct MockObjectStore {
     next_put_error: Option<ObjectStoreError>,
     partial_uploads: BTreeSet<String>,
     corrupt_reported_checksums: BTreeSet<String>,
-    get_errors: core::cell::RefCell<BTreeMap<String, ObjectStoreError>>,
+    get_errors: BTreeMap<String, ObjectStoreError>,
 }
 
 impl MockObjectStore {
@@ -164,7 +165,7 @@ impl MockObjectStore {
     /// Invalid keys return [`ObjectStoreError::InvalidKey`] without consuming
     /// this fault. Replaces any previously armed get error for `key`.
     pub fn inject_get_error(&mut self, key: &str, err: ObjectStoreError) {
-        self.get_errors.borrow_mut().insert(String::from(key), err);
+        self.get_errors.insert(String::from(key), err);
     }
 
     /// Clears all pending injected faults without modifying stored objects.
@@ -172,7 +173,7 @@ impl MockObjectStore {
         self.next_put_error = None;
         self.partial_uploads.clear();
         self.corrupt_reported_checksums.clear();
-        self.get_errors.borrow_mut().clear();
+        self.get_errors.clear();
     }
 
     /// Returns all currently stored object keys in sorted lexicographical order.
@@ -222,10 +223,10 @@ impl ObjectStore for MockObjectStore {
         Ok(obj_ref)
     }
 
-    fn get_object(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
+    fn get_object(&mut self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
         validate_key(key)?;
 
-        if let Some(err) = self.get_errors.borrow_mut().remove(key) {
+        if let Some(err) = self.get_errors.remove(key) {
             return Err(err);
         }
 
@@ -235,7 +236,7 @@ impl ObjectStore for MockObjectStore {
             .ok_or(ObjectStoreError::NotFound)
     }
 
-    fn head_object(&self, key: &str) -> Result<ObjectRef, ObjectStoreError> {
+    fn head_object(&mut self, key: &str) -> Result<ObjectRef, ObjectStoreError> {
         validate_key(key)?;
 
         let data = self.objects.get(key).ok_or(ObjectStoreError::NotFound)?;
@@ -554,6 +555,9 @@ mod tests {
 
     #[test]
     fn object_store_trait_is_object_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MockObjectStore>();
+
         let mut store = MockObjectStore::new();
         let dyn_store: &mut dyn ObjectStore = &mut store;
         let obj_ref = dyn_store.put_object("dyn/key", b"abc").expect("put");
