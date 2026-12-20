@@ -131,9 +131,10 @@ pub struct UpstreamLocation {
 
 /// Static per-agent volume extent on an upstream backing device (design §7.1).
 ///
-/// Both `start_sector` and `num_sectors` must be nonzero multiples of
-/// [`VIRTIO_BLK_SECTORS_PER_BLOCK`] (8 sectors = 4 KiB), and
-/// `start_sector + num_sectors` must not overflow `u64`.
+/// `start_sector` must be a multiple of [`VIRTIO_BLK_SECTORS_PER_BLOCK`]
+/// (8 sectors = 4 KiB), `num_sectors` must be a nonzero multiple of
+/// [`VIRTIO_BLK_SECTORS_PER_BLOCK`], and `start_sector + num_sectors` must not
+/// overflow `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VolumeExtent {
     /// Static upstream backing device identifier.
@@ -473,19 +474,22 @@ impl UpstreamResult {
 /// complete on the guest `used` ring **strictly after** that callback runs (or
 /// immediately with `VIRTIO_BLK_S_IOERR`/`_UNSUPP` if `submit` returns `Err`).
 pub trait UpstreamBlkTarget {
-    /// Submits a validated upstream operation.
+    /// Submits a validated upstream operation tagged with the unique monotonic
+    /// `handle` allocated by [`BlkBackend`].
     ///
     /// For [`BlkUpstreamOp::Write`], implementations should read (and if
     /// encrypting, copy/encrypt) the payload from `arena[data_offset..data_offset + data_len]`
     /// once during submission to uphold the §3.2 no-double-fetch invariant.
     ///
-    /// Returns `Ok(handle)` when the operation is accepted asynchronously, or
-    /// `Err(result)` on immediate failure.
+    /// Returns `Ok(())` when the operation is accepted asynchronously (and will
+    /// later be completed with the same `handle`), or `Err(result)` on
+    /// immediate failure.
     fn submit(
         &mut self,
         arena: &dyn UntypedSliceOps,
+        handle: UpstreamHandle,
         op: BlkUpstreamOp,
-    ) -> Result<UpstreamHandle, UpstreamResult>;
+    ) -> Result<(), UpstreamResult>;
 }
 
 /// Reason a descriptor chain was rejected synchronously before upstream I/O.
@@ -512,8 +516,6 @@ pub enum SyncRejectReason {
     Volume(VolumeError),
     /// Upstream target rejected submission synchronously.
     UpstreamSubmitRejected(UpstreamResult),
-    /// Upstream target returned an [`UpstreamHandle`] that is already in flight.
-    DuplicateUpstreamHandle(UpstreamHandle),
 }
 
 /// Outcome of polling one entry from the guest `avail` ring.
@@ -641,6 +643,7 @@ pub struct BlkBackend {
     chain: DescriptorChain,
     in_flight: [Option<InFlightReq>; VRING_QUEUE_SIZE],
     in_flight_count: usize,
+    next_handle: u64,
 }
 
 impl BlkBackend {
@@ -653,6 +656,7 @@ impl BlkBackend {
             chain: DescriptorChain::new(),
             in_flight: [None; VRING_QUEUE_SIZE],
             in_flight_count: 0,
+            next_handle: 1,
         })
     }
 
@@ -669,6 +673,9 @@ impl BlkBackend {
 
     /// Resets device ring cursors and clears all in-flight request slots for a
     /// quiesced queue.
+    ///
+    /// Preserves the monotonic upstream handle counter so stale handles from
+    /// before the reset can never alias subsequent submissions.
     pub fn reset(&mut self) {
         self.ring.reset();
         self.chain.clear();
@@ -768,32 +775,19 @@ impl BlkBackend {
             },
         };
 
-        let handle = match target.submit(arena, op) {
-            Ok(handle) => handle,
-            Err(err_res) => {
-                let status = match err_res {
-                    UpstreamResult::Unsupported => VIRTIO_BLK_S_UNSUPP,
-                    UpstreamResult::IoError | UpstreamResult::Ok => VIRTIO_BLK_S_IOERR,
-                };
-                return self.complete_sync_reject(
-                    arena,
-                    injector,
-                    head,
-                    Some(req.status_offset),
-                    status,
-                    SyncRejectReason::UpstreamSubmitRejected(err_res),
-                );
-            }
-        };
-
-        if self.in_flight.iter().flatten().any(|e| e.handle == handle) {
+        let handle = self.alloc_handle();
+        if let Err(err_res) = target.submit(arena, handle, op) {
+            let status = match err_res {
+                UpstreamResult::Unsupported => VIRTIO_BLK_S_UNSUPP,
+                UpstreamResult::IoError | UpstreamResult::Ok => VIRTIO_BLK_S_IOERR,
+            };
             return self.complete_sync_reject(
                 arena,
                 injector,
                 head,
                 Some(req.status_offset),
-                VIRTIO_BLK_S_IOERR,
-                SyncRejectReason::DuplicateUpstreamHandle(handle),
+                status,
+                SyncRejectReason::UpstreamSubmitRejected(err_res),
             );
         }
 
@@ -812,6 +806,21 @@ impl BlkBackend {
             handle,
             kind: req.kind,
         })
+    }
+
+    /// Allocates the next monotonic non-zero [`UpstreamHandle`] not currently in flight.
+    fn alloc_handle(&mut self) -> UpstreamHandle {
+        loop {
+            let raw = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1);
+            if self.next_handle == 0 {
+                self.next_handle = 1;
+            }
+            let handle = UpstreamHandle(raw);
+            if !self.in_flight.iter().flatten().any(|e| e.handle == handle) {
+                return handle;
+            }
+        }
     }
 
     /// Polls up to `max_requests` available descriptor chains, stopping early
@@ -1328,19 +1337,15 @@ mod tests {
     }
 
     struct MockUpstream {
-        next_handle: u64,
         submitted: VecDeque<RecordedOp>,
         fail_submit: Option<UpstreamResult>,
-        return_handle: Option<UpstreamHandle>,
     }
 
     impl MockUpstream {
         fn new() -> Self {
             Self {
-                next_handle: 1,
                 submitted: VecDeque::new(),
                 fail_submit: None,
-                return_handle: None,
             }
         }
     }
@@ -1349,16 +1354,12 @@ mod tests {
         fn submit(
             &mut self,
             arena: &dyn UntypedSliceOps,
+            handle: UpstreamHandle,
             op: BlkUpstreamOp,
-        ) -> Result<UpstreamHandle, UpstreamResult> {
+        ) -> Result<(), UpstreamResult> {
             if let Some(err) = self.fail_submit {
                 return Err(err);
             }
-            let handle = self.return_handle.unwrap_or_else(|| {
-                let h = UpstreamHandle(self.next_handle);
-                self.next_handle += 1;
-                h
-            });
             let captured_write = match op {
                 BlkUpstreamOp::Write {
                     data_offset,
@@ -1376,7 +1377,7 @@ mod tests {
                 op,
                 captured_write,
             });
-            Ok(handle)
+            Ok(())
         }
     }
 
@@ -1758,30 +1759,60 @@ mod tests {
             ));
         }
         upstream.fail_submit = None;
-        upstream.return_handle = Some(UpstreamHandle(77));
         guest.submit_flush(&arena, 14, 0);
         guest.submit_flush(&arena, 16, 0);
+        let (h1, h2) = {
+            let mut inj = P0FrameEventInjector(&mut frame);
+            let h1 = match backend.poll_one(&arena, &mut upstream, &mut inj).unwrap() {
+                PollOutcome::Submitted {
+                    head: 14, handle, ..
+                } => handle,
+                other => panic!("expected Submitted for head 14, got {other:?}"),
+            };
+            let h2 = match backend.poll_one(&arena, &mut upstream, &mut inj).unwrap() {
+                PollOutcome::Submitted {
+                    head: 16, handle, ..
+                } => handle,
+                other => panic!("expected Submitted for head 16, got {other:?}"),
+            };
+            assert_ne!(h1, h2);
+            assert!(h2.0 > h1.0);
+            // Complete out of order: h2 succeeds, h1 fails with IOERR.
+            let out2 = backend
+                .on_upstream_complete(&arena, &mut inj, h2, UpstreamResult::Ok)
+                .unwrap();
+            assert_eq!(out2.head, 16);
+            assert_eq!(out2.status, VIRTIO_BLK_S_OK);
+            let out1 = backend
+                .on_upstream_complete(&arena, &mut inj, h1, UpstreamResult::IoError)
+                .unwrap();
+            assert_eq!(out1.head, 14);
+            assert_eq!(out1.status, VIRTIO_BLK_S_IOERR);
+            (h1, h2)
+        };
+        assert_eq!(backend.in_flight_count(), 0);
+        assert_eq!(backend.ring().num_in_flight(), 0);
+
+        // Quiesced reset must preserve monotonic handle generation so stale handles never alias.
+        backend.reset();
+        guest.avail_idx = 0;
+        guest.last_used_idx = 0;
+        guest.submit_flush(&arena, 0, 0);
         {
             let mut inj = P0FrameEventInjector(&mut frame);
-            assert!(matches!(
-                backend.poll_one(&arena, &mut upstream, &mut inj).unwrap(),
+            let h3 = match backend.poll_one(&arena, &mut upstream, &mut inj).unwrap() {
                 PollOutcome::Submitted {
-                    head: 14,
-                    handle: UpstreamHandle(77),
-                    ..
-                }
-            ));
-            assert!(matches!(
-                backend.poll_one(&arena, &mut upstream, &mut inj).unwrap(),
-                PollOutcome::CompletedSync {
-                    head: 16,
-                    status: VIRTIO_BLK_S_IOERR,
-                    reason: SyncRejectReason::DuplicateUpstreamHandle(UpstreamHandle(77)),
-                    ..
-                }
-            ));
+                    head: 0, handle, ..
+                } => handle,
+                other => panic!("expected Submitted after reset, got {other:?}"),
+            };
+            assert!(h3.0 > h2.0 && h3.0 > h1.0);
+            assert_eq!(
+                backend.on_upstream_complete(&arena, &mut inj, h1, UpstreamResult::Ok),
+                Err(BlkBackendError::UnknownHandle(h1))
+            );
             backend
-                .on_upstream_complete(&arena, &mut inj, UpstreamHandle(77), UpstreamResult::Ok)
+                .on_upstream_complete(&arena, &mut inj, h3, UpstreamResult::Ok)
                 .unwrap();
         }
         assert_eq!(backend.in_flight_count(), 0);
