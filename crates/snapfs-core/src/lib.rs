@@ -67,7 +67,11 @@ pub use fs::{
     CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
     MAX_PATH_LEN,
 };
-pub use holds::{HoldError, HoldReleaseSummary, SendHold, SendHoldTable, MAX_SEND_HOLDS};
+pub use holds::{
+    default_hold_reserve_blocks, AllocRequirement, HoldError, HoldReleaseSummary, RevokeReport,
+    SendHold, SendHoldTable, SnapRevoke, SnapRevokeReason, DEFAULT_HOLD_RESERVE_DIVISOR,
+    MAX_SEND_HOLDS, SNAP_REVOKE_LEN, SNAP_REVOKE_TAG,
+};
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
     decode_record_header as decode_log_record_header,
