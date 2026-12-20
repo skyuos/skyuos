@@ -53,6 +53,9 @@ version = "0.1.0"
 [[package]]
 name = "snapfs-sim"
 version = "0.1.0"
+dependencies = [
+ "snapfs-core",
+]
 
 [[package]]
 name = "snapfs-tools"
