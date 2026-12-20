@@ -45,8 +45,9 @@ use crate::block_io::BlockIo;
 use crate::codec::{
     decode_from_io_block, encode_data_block, encode_indirect_block, CodecError, EncodedBlock,
 };
+use crate::release::{HoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
-use crate::uberblock::{ObjectType, PoolLayout, SnapshotError, SnapshotSlot};
+use crate::uberblock::{ObjectType, PoolLayout, SnapshotError, SnapshotSlot, MAX_SNAPSHOTS};
 
 /// Magic header bytes identifying a SnapFS deadlist leaf block.
 pub const DEADLIST_LEAF_MAGIC: [u8; 8] = *b"SKYUDL01";
@@ -222,10 +223,19 @@ pub enum DeadlistError {
         /// Attempted snapshot TXG.
         current: Txg,
     },
+    /// Active snapshot table was not strictly ascending by `txg`.
+    SnapshotsNotStrictlySorted {
+        /// Preceding snapshot TXG.
+        prev: Txg,
+        /// Current snapshot TXG that failed strict ascending order.
+        current: Txg,
+    },
     /// Cannot create a snapshot before TXG 1 has durably committed.
     NoCommittedState,
     /// Snapshot identifier counter overflowed `u64`.
     SnapIdOverflow,
+    /// Release-path error while releasing deadlist entries or node blocks (`FS12`).
+    Release(ReleaseError),
     /// Embedded [`BlkPtr`] failed validation or encoding.
     BlkPtr(BlkPtrError),
     /// Block verification or decoding failed.
@@ -242,7 +252,12 @@ impl DeadlistError {
     /// Returns `true` if this error wraps a [`BlockIoError`] from the underlying device.
     #[inline]
     pub const fn is_io_error(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Alloc(AllocError::Io(_)))
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::Alloc(AllocError::Io(_))
+                | Self::Release(ReleaseError::Alloc(AllocError::Io(_)))
+        )
     }
 }
 
@@ -381,10 +396,17 @@ impl fmt::Display for DeadlistError {
                 current.get(),
                 prev.get()
             ),
+            Self::SnapshotsNotStrictlySorted { prev, current } => write!(
+                f,
+                "snapshot table not strictly sorted: txg {} followed by {}",
+                prev.get(),
+                current.get()
+            ),
             Self::NoCommittedState => {
                 f.write_str("cannot create snapshot before first committed TXG")
             }
             Self::SnapIdOverflow => f.write_str("snapshot id counter overflowed u64"),
+            Self::Release(err) => write!(f, "deadlist release error: {err}"),
             Self::BlkPtr(err) => write!(f, "deadlist BlkPtr error: {err}"),
             Self::Codec(err) => write!(f, "deadlist codec error: {err}"),
             Self::Alloc(err) => write!(f, "deadlist allocator error: {err}"),
@@ -395,6 +417,13 @@ impl fmt::Display for DeadlistError {
 }
 
 impl core::error::Error for DeadlistError {}
+
+impl From<ReleaseError> for DeadlistError {
+    #[inline]
+    fn from(err: ReleaseError) -> Self {
+        Self::Release(err)
+    }
+}
 
 impl From<BlkPtrError> for DeadlistError {
     #[inline]
@@ -462,6 +491,49 @@ pub struct AppendDeadlistResult {
     pub old_node_bps: Vec<BlkPtr>,
     /// Total entry count stored in the updated deadlist.
     pub entry_count: usize,
+}
+
+/// Outcome of deleting a user snapshot under §6.2 Rule 2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteSnapshotResult {
+    /// Deleted snapshot slot (`S_k`).
+    pub deleted_slot: SnapshotSlot,
+    /// Updated predecessor snapshot slot (`S_{k-1}`), if `S_k` was not the oldest.
+    pub predecessor_slot: Option<SnapshotSlot>,
+    /// Deadlist entries with `birth_txg > S_{k-1}.txg` (or all entries if `S_k`
+    /// was the oldest snapshot) routed through the release path with
+    /// `freeing_txg = deleting_txg`.
+    pub released_entries: Vec<BlkPtr>,
+    /// Deadlist entries with `birth_txg <= S_{k-1}.txg` merged into `Deadlist[S_{k-1}]`.
+    pub merged_entries: Vec<BlkPtr>,
+    /// Deleted `Deadlist[S_k]` tree-node blocks and superseded
+    /// `Deadlist[S_{k-1}]` tree-node blocks routed through the release path as
+    /// pool-global metadata.
+    pub freed_node_bps: Vec<BlkPtr>,
+    /// Newly allocated `Deadlist[S_{k-1}]` tree-node blocks, if merging occurred.
+    pub new_pred_node_bps: Vec<BlkPtr>,
+    /// Deleting transaction group (`freeing_txg`) applied to released blocks.
+    pub deleting_txg: Txg,
+    /// Number of released blocks intercepted by an active send hold (`HeldForSend`).
+    pub held_count: usize,
+    /// Number of released blocks queued into `DeferredFree[deleting_txg]`.
+    pub deferred_count: usize,
+    /// Number of released blocks drained immediately (`freeing_txg <= durable_txg`).
+    pub drained_immediately_count: usize,
+    /// Number of released blocks reused immediately (`birth_txg == curr_txg`).
+    pub immediate_reuse_count: usize,
+}
+
+/// Read-only plan returned by [`prepare_snapshot_delete`] so [`crate::txg::Pool`]
+/// can stage Rule 2 merges and commits before mutating `ReleaseTracker` or `HoldHook`.
+pub(crate) struct PreparedSnapshotDelete {
+    pub(crate) deleted_slot: SnapshotSlot,
+    /// Index of `S_{k-1}` after `S_k` is removed (always `target_idx - 1`).
+    pub(crate) pred_idx: Option<usize>,
+    pub(crate) pred_slot: Option<SnapshotSlot>,
+    pub(crate) to_release: Vec<BlkPtr>,
+    pub(crate) to_merge: Vec<BlkPtr>,
+    pub(crate) deleted_node_bps: Vec<BlkPtr>,
 }
 
 /// Encodes up to [`MAX_DEADLIST_ENTRIES_PER_LEAF`] (`63`) non-hole, strictly
@@ -780,6 +852,234 @@ pub fn append_to_deadlist(
         old_node_bps: existing.node_bps,
         entry_count: merged.len(),
     })
+}
+
+/// Validates that `snapshots` is strictly ascending by `txg`, loads and
+/// strictly verifies `Deadlist[S_k]`, and partitions its entries according to
+/// §6.2 Rule 2 without mutating any state.
+pub(crate) fn prepare_snapshot_delete(
+    layout: &PoolLayout,
+    snapshots: &[SnapshotSlot],
+    target_idx: usize,
+    deleting_txg: Txg,
+    max_txg: Txg,
+    io: &mut impl BlockIo,
+) -> Result<PreparedSnapshotDelete, DeadlistError> {
+    if io.num_blocks() != layout.total_blocks() {
+        return Err(DeadlistError::LayoutMismatch);
+    }
+    validate_snapshots_ascending(snapshots)?;
+    let Some(&deleted_slot) = snapshots.get(target_idx) else {
+        return Err(DeadlistError::SnapshotNotFound);
+    };
+    if deleting_txg.get() == 0 {
+        return Err(DeadlistError::InvalidBirthTxg {
+            block: BlockId::HOLE,
+            birth_txg: deleting_txg,
+        });
+    }
+    if deleted_slot.txg > deleting_txg {
+        return Err(DeadlistError::SnapshotAfterCurrentTxg {
+            snap_txg: deleted_slot.txg,
+            curr_txg: deleting_txg,
+        });
+    }
+
+    let loaded = load_deadlist_with_nodes(
+        layout,
+        deleted_slot.deadlist_bp,
+        deleted_slot.txg,
+        max_txg,
+        io,
+    )?;
+
+    let (pred_idx, pred_slot) = if target_idx > 0 {
+        (Some(target_idx - 1), Some(snapshots[target_idx - 1]))
+    } else {
+        (None, None)
+    };
+
+    let mut to_release = Vec::new();
+    let mut to_merge = Vec::new();
+    for bp in loaded.entries {
+        if pred_slot.is_some_and(|pred| bp.birth_txg <= pred.txg) {
+            to_merge.push(bp);
+        } else {
+            to_release.push(bp);
+        }
+    }
+
+    Ok(PreparedSnapshotDelete {
+        deleted_slot,
+        pred_idx,
+        pred_slot,
+        to_release,
+        to_merge,
+        deleted_node_bps: loaded.node_bps,
+    })
+}
+
+/// Deletes the snapshot identified by `snap_id` from `(snapshots, snapshot_count)`
+/// under §6.2 Rule 2:
+///
+/// - Loads and strictly verifies `Deadlist[S_k]` (canonical shape + `phys_blake3`).
+/// - Entries with `birth_txg <= S_{k-1}.txg` merge into `Deadlist[S_{k-1}]`
+///   (strictly sorted, duplicate-free, CoW without flushing).
+/// - Entries with `birth_txg > S_{k-1}.txg` (or all entries if `S_k` is the
+///   oldest snapshot) plus deleted `Deadlist[S_k]` node blocks and superseded
+///   `Deadlist[S_{k-1}]` node blocks pass through `tracker` and `hold_hook`
+///   with `freeing_txg = deleting_txg` and `SnapshotGate::none()`.
+/// - Never waits on send holds; active holds of any age still protect their
+///   blocks because the release path checks every hold matching
+///   `bp.birth_txg <= hold.txg < deleting_txg`.
+/// - Non-I/O errors roll back `allocator` cleanly without mutating `snapshots`,
+///   `tracker`, or `hold_hook`.
+#[allow(clippy::too_many_arguments)]
+pub fn delete_snapshot<H: HoldHook>(
+    layout: &PoolLayout,
+    snapshots: &mut [SnapshotSlot; MAX_SNAPSHOTS],
+    snapshot_count: &mut u32,
+    snap_id: u64,
+    deleting_txg: Txg,
+    max_txg: Txg,
+    allocator: &mut PoolAllocator,
+    tracker: &mut ReleaseTracker,
+    hold_hook: &mut H,
+    io: &mut impl BlockIo,
+) -> Result<DeleteSnapshotResult, DeadlistError> {
+    let count = *snapshot_count as usize;
+    if count > MAX_SNAPSHOTS {
+        return Err(DeadlistError::TooManyEntries(count));
+    }
+    let Some((target_idx, _)) = find_snapshot_by_id(&snapshots[..count], snap_id) else {
+        return Err(DeadlistError::SnapshotNotFound);
+    };
+
+    let prep = prepare_snapshot_delete(
+        layout,
+        &snapshots[..count],
+        target_idx,
+        deleting_txg,
+        max_txg,
+        io,
+    )?;
+
+    let saved_allocator = allocator.clone();
+    let mut updated_pred_slot = prep.pred_slot;
+    let mut new_pred_node_bps = Vec::new();
+    let mut old_pred_node_bps = Vec::new();
+
+    if !prep.to_merge.is_empty() {
+        let Some(pred) = prep.pred_slot else {
+            return Err(DeadlistError::SnapshotNotFound);
+        };
+        let append_res = match append_to_deadlist(
+            layout,
+            pred.deadlist_bp,
+            pred.txg,
+            deleting_txg,
+            &prep.to_merge,
+            allocator,
+            io,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if !err.is_io_error() {
+                    *allocator = saved_allocator;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(slot_mut) = updated_pred_slot.as_mut() {
+            slot_mut.deadlist_bp = append_res.root_bp;
+        }
+        new_pred_node_bps = append_res.new_node_bps;
+        old_pred_node_bps = append_res.old_node_bps;
+    }
+
+    let mut freed_node_bps = Vec::with_capacity(
+        prep.deleted_node_bps
+            .len()
+            .saturating_add(old_pred_node_bps.len()),
+    );
+    freed_node_bps.extend_from_slice(&prep.deleted_node_bps);
+    freed_node_bps.extend_from_slice(&old_pred_node_bps);
+
+    // Pre-validate every block leaving on-disk use BEFORE invoking `hold_hook`
+    // or mutating `tracker`, `allocator`, or `snapshots`.
+    let mut seen_blocks = BTreeSet::new();
+    for &bp in prep.to_release.iter().chain(freed_node_bps.iter()) {
+        if !seen_blocks.insert(bp.offset_blocks) {
+            *allocator = saved_allocator;
+            return Err(DeadlistError::Release(ReleaseError::DoubleRelease {
+                block: bp.offset_blocks,
+                existing_txg: deleting_txg,
+            }));
+        }
+        if let Err(err) = tracker.validate_unmarked(bp, deleting_txg, deleting_txg, allocator) {
+            *allocator = saved_allocator;
+            return Err(DeadlistError::Release(err));
+        }
+    }
+
+    let mut held_count = 0usize;
+    let mut deferred_count = 0usize;
+    let mut drained_immediately_count = 0usize;
+    let mut immediate_reuse_count = 0usize;
+
+    for &bp in prep.to_release.iter().chain(freed_node_bps.iter()) {
+        match tracker.release_with_hook(
+            bp,
+            deleting_txg,
+            deleting_txg,
+            allocator,
+            SnapshotGate::none(),
+            hold_hook,
+        )? {
+            ReleaseOutcome::HeldForSend { .. } => held_count += 1,
+            ReleaseOutcome::Deferred { .. } => deferred_count += 1,
+            ReleaseOutcome::DrainedImmediately { .. } => drained_immediately_count += 1,
+            ReleaseOutcome::ImmediateReuse => immediate_reuse_count += 1,
+            ReleaseOutcome::SnapshotProtected => {
+                unreachable!("delete_snapshot passes SnapshotGate::none()")
+            }
+        }
+    }
+
+    if let (Some(pred_idx), Some(updated_pred)) = (prep.pred_idx, updated_pred_slot) {
+        snapshots[pred_idx] = updated_pred;
+    }
+    for i in target_idx..(count - 1) {
+        snapshots[i] = snapshots[i + 1];
+    }
+    snapshots[count - 1] = SnapshotSlot::empty();
+    *snapshot_count = (count - 1) as u32;
+
+    Ok(DeleteSnapshotResult {
+        deleted_slot: prep.deleted_slot,
+        predecessor_slot: updated_pred_slot,
+        released_entries: prep.to_release,
+        merged_entries: prep.to_merge,
+        freed_node_bps,
+        new_pred_node_bps,
+        deleting_txg,
+        held_count,
+        deferred_count,
+        drained_immediately_count,
+        immediate_reuse_count,
+    })
+}
+
+fn validate_snapshots_ascending(snapshots: &[SnapshotSlot]) -> Result<(), DeadlistError> {
+    for pair in snapshots.windows(2) {
+        if pair[1].txg <= pair[0].txg {
+            return Err(DeadlistError::SnapshotsNotStrictlySorted {
+                prev: pair[0].txg,
+                current: pair[1].txg,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Returns the index of the active snapshot with the highest `txg`, if any.
@@ -1144,6 +1444,8 @@ mod tests {
     use super::*;
     use crate::blkptr::Compression;
     use crate::block_io::validate_block_range;
+    use crate::cow::CowError;
+    use crate::objset::{ObjSet, ObjSetError};
     use crate::tree::read_object_block;
     use crate::txg::{Pool, TxgError, VolumeState};
     use crate::uberblock::MAX_SNAPSHOTS;
@@ -2807,8 +3109,13 @@ mod tests {
                 prev: Txg::new(3),
                 current: Txg::new(3),
             },
+            DeadlistError::SnapshotsNotStrictlySorted {
+                prev: Txg::new(5),
+                current: Txg::new(4),
+            },
             DeadlistError::NoCommittedState,
             DeadlistError::SnapIdOverflow,
+            DeadlistError::Release(ReleaseError::HoleBlkPtr),
             DeadlistError::Io(BlockIoError::IoError),
         ];
         for err in errs {
@@ -2817,6 +3124,1082 @@ mod tests {
         }
         assert!(DeadlistError::Io(BlockIoError::IoError).is_io_error());
         assert!(DeadlistError::Alloc(AllocError::Io(BlockIoError::IoError)).is_io_error());
+        assert!(
+            DeadlistError::Release(ReleaseError::Alloc(AllocError::Io(BlockIoError::IoError)))
+                .is_io_error()
+        );
         assert!(!DeadlistError::SnapshotNotFound.is_io_error());
+        assert!(!DeadlistError::SnapshotsNotStrictlySorted {
+            prev: Txg::new(5),
+            current: Txg::new(4),
+        }
+        .is_io_error());
+    }
+
+    fn advance_pool_to_txg(pool: &mut Pool, io: &mut TestIo, target_txg: u64, ts: &mut u64) {
+        while pool.committed_txg().get() < target_txg {
+            *ts += 10;
+            let res = pool.commit_txg(io, *ts, false, true).unwrap();
+            assert!(res.wrote_uberblock);
+        }
+        assert_eq!(pool.committed_txg(), Txg::new(target_txg));
+    }
+
+    #[test]
+    fn delete_oldest_snapshot_releases_all_entries_and_nodes_after_durability() {
+        use crate::holds::SendHoldTable;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xA1; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // TXG 1: create file and write v1.
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        let v1 = pattern_block(0x11);
+        pool.write_object_block(&mut io, file, 0, &v1, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let v1_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+
+        // Snapshot s1 at TXG 1.
+        let s1 = pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: overwrite v1 -> Deadlist[s1] holds v1_blk and TXG-1 root/meta nodes.
+        let v2 = pattern_block(0x22);
+        pool.write_object_block(&mut io, file, 0, &v2, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let s1_dl_before = load_deadlist_with_nodes(
+            &layout,
+            pool.find_snapshot("s1").unwrap().deadlist_bp,
+            s1.txg,
+            pool.committed_txg(),
+            &mut io,
+        )
+        .unwrap();
+        assert!(s1_dl_before
+            .entries
+            .iter()
+            .any(|bp| bp.offset_blocks == v1_blk));
+        assert!(!s1_dl_before.node_bps.is_empty());
+
+        // Snapshot s2 at TXG 2, overwrite at TXG 3 -> Deadlist[s2] is non-empty.
+        pool.create_snapshot("s2").unwrap();
+        let v3 = pattern_block(0x33);
+        pool.write_object_block(&mut io, file, 0, &v3, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
+        tracker.enqueue_commit_result(&c3, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let s2_dl_before = pool.read_snapshot_deadlist("s2", &mut io).unwrap();
+        assert!(!s2_dl_before.is_empty());
+
+        // TXG 4: delete oldest snapshot s1.
+        let del = pool
+            .delete_snapshot("s1", &mut io, 40, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(del.deleting_txg, Txg::new(4));
+        assert_eq!(del.deleted_slot.snap_id, s1.snap_id);
+        assert!(del.predecessor_slot.is_none());
+        assert!(del.merged_entries.is_empty());
+        assert!(del.new_pred_node_bps.is_empty());
+        assert_eq!(del.released_entries, s1_dl_before.entries);
+        assert_eq!(del.freed_node_bps, s1_dl_before.node_bps);
+        assert_eq!(del.held_count, 0);
+        assert_eq!(
+            del.deferred_count,
+            s1_dl_before.entries.len() + s1_dl_before.node_bps.len()
+        );
+        assert_eq!(pool.snapshots().len(), 1);
+        assert!(pool.find_snapshot("s1").is_none());
+        assert!(pool.find_snapshot("s2").is_some());
+
+        // Every released block & deadlist node sits in DeferredFree[4] (on_disk_free \ allocatable).
+        for bp in del.released_entries.iter().chain(del.freed_node_bps.iter()) {
+            assert!(pool.allocator().is_on_disk_free(bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+            assert_eq!(tracker.deferred_txg(bp.offset_blocks), Some(Txg::new(4)));
+        }
+
+        // After draining durable TXG 4, every released block becomes allocatable.
+        let drained = pool.drain_deferred_tracker(&mut tracker).unwrap();
+        for bp in del.released_entries.iter().chain(del.freed_node_bps.iter()) {
+            assert!(pool.allocator().is_allocatable(bp.offset_blocks));
+            assert!(drained.iter().any(|d| d.offset_blocks == bp.offset_blocks));
+        }
+
+        // Reopen from disk and verify s1 is gone, s2 and its deadlist are intact.
+        let reopened = Pool::open(&mut io, layout, Some(Txg::new(4)), 32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.snapshots().len(), 1);
+        assert!(reopened.find_snapshot("s1").is_none());
+        assert_eq!(
+            reopened.read_snapshot_deadlist("s2", &mut io).unwrap(),
+            s2_dl_before
+        );
+        assert_eq!(
+            reopened.allocator().on_disk_free_extents(),
+            pool.allocator().on_disk_free_extents()
+        );
+    }
+
+    #[test]
+    fn delete_middle_snapshot_partitions_by_predecessor_txg_and_reopens() {
+        use crate::holds::SendHoldTable;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xB2; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // TXG 1: create file A (block born at 1) + snapshot s1 @ TXG 1.
+        let file_a = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0x10),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let a_v1_blk = pool
+            .get_dnode_checked(&mut io, file_a)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: create file B (block born at 2) and commit s1 (empty deadlist).
+        let file_b = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 2)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_b,
+            0,
+            &pattern_block(0x20),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let b_v1_blk = pool
+            .get_dnode_checked(&mut io, file_b)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+
+        // Snapshot s2 @ TXG 2.
+        pool.create_snapshot("s2").unwrap();
+
+        // TXG 3: overwrite both file A (birth 1 <= s1.txg=1) and file B (birth 2 > s1.txg=1).
+        // Both go into Deadlist[s2] because s2 is S_latest.
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0xA3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_b,
+            0,
+            &pattern_block(0xB3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
+        tracker.enqueue_commit_result(&c3, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        // TXG 4: create file C, commit, snapshot s3 @ TXG 4, overwrite C at TXG 5.
+        let file_c = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 4)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_c,
+            0,
+            &pattern_block(0xC4),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c4 = pool.commit_txg(&mut io, 40, false, false).unwrap();
+        tracker.enqueue_commit_result(&c4, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        pool.create_snapshot("s3").unwrap();
+
+        pool.write_object_block(
+            &mut io,
+            file_c,
+            0,
+            &pattern_block(0xC5),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c5 = pool.commit_txg(&mut io, 50, false, false).unwrap();
+        tracker.enqueue_commit_result(&c5, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        let s1_dl_before = pool.read_snapshot_deadlist("s1", &mut io).unwrap();
+        let s2_dl_before = load_deadlist_with_nodes(
+            &layout,
+            pool.find_snapshot("s2").unwrap().deadlist_bp,
+            Txg::new(2),
+            pool.committed_txg(),
+            &mut io,
+        )
+        .unwrap();
+        let s3_dl_before = pool.read_snapshot_deadlist("s3", &mut io).unwrap();
+        assert!(s2_dl_before
+            .entries
+            .iter()
+            .any(|bp| bp.offset_blocks == a_v1_blk && bp.birth_txg == Txg::new(1)));
+        assert!(s2_dl_before
+            .entries
+            .iter()
+            .any(|bp| bp.offset_blocks == b_v1_blk && bp.birth_txg == Txg::new(2)));
+
+        // TXG 6: delete middle snapshot s2.
+        let del = pool
+            .delete_snapshot("s2", &mut io, 60, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(del.deleting_txg, Txg::new(6));
+        assert!(del
+            .merged_entries
+            .iter()
+            .any(|bp| bp.offset_blocks == a_v1_blk));
+        assert!(del
+            .released_entries
+            .iter()
+            .any(|bp| bp.offset_blocks == b_v1_blk));
+        for bp in &del.merged_entries {
+            assert!(bp.birth_txg <= Txg::new(1));
+        }
+        for bp in &del.released_entries {
+            assert!(bp.birth_txg > Txg::new(1));
+            assert!(pool.allocator().is_on_disk_free(bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+            assert_eq!(tracker.deferred_txg(bp.offset_blocks), Some(Txg::new(6)));
+        }
+        for bp in &del.freed_node_bps {
+            assert!(pool.allocator().is_on_disk_free(bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+            assert_eq!(tracker.deferred_txg(bp.offset_blocks), Some(Txg::new(6)));
+        }
+
+        // Remaining snapshots are [s1, s3]. Deadlist[s1] holds old entries + merged entries.
+        let names: Vec<_> = pool
+            .snapshots()
+            .iter()
+            .map(|s| s.name_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["s1", "s3"]);
+
+        let mut expected_s1 = s1_dl_before;
+        expected_s1.extend_from_slice(&del.merged_entries);
+        expected_s1.sort_unstable_by_key(|bp| bp.offset_blocks);
+        assert_eq!(
+            pool.read_snapshot_deadlist("s1", &mut io).unwrap(),
+            expected_s1
+        );
+        // Deadlist[s3] must NOT be polluted by s2's released blocks or deadlist nodes.
+        assert_eq!(
+            pool.read_snapshot_deadlist("s3", &mut io).unwrap(),
+            s3_dl_before
+        );
+
+        // Set-partition disjointness: deadlists vs on_disk_free.
+        let free_set: BTreeSet<BlockId> = pool
+            .allocator()
+            .on_disk_free_extents()
+            .iter()
+            .flat_map(|e| (e.start_block.get()..e.end_block().unwrap().get()).map(BlockId::new))
+            .collect();
+        for bp in expected_s1.iter().chain(s3_dl_before.iter()) {
+            assert!(!free_set.contains(&bp.offset_blocks));
+        }
+
+        // Reopen from disk and confirm persistence of merged s1 and untouched s3.
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let reopened = Pool::open(&mut io, layout, Some(Txg::new(6)), 32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.read_snapshot_deadlist("s1", &mut io).unwrap(),
+            expected_s1
+        );
+        assert_eq!(
+            reopened.read_snapshot_deadlist("s3", &mut io).unwrap(),
+            s3_dl_before
+        );
+        assert_eq!(
+            reopened.allocator().on_disk_free_extents(),
+            pool.allocator().on_disk_free_extents()
+        );
+    }
+
+    #[test]
+    fn delete_newest_snapshot_merges_into_predecessor_and_redirects_overwrites() {
+        use crate::holds::SendHoldTable;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xC3; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // TXG 1: create files A, B, C (all born at 1) + snapshot s1 @ TXG 1.
+        let file_a = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        let file_b = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        let file_c = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        for (f, seed) in [(file_a, 0x11), (file_b, 0x22), (file_c, 0x33)] {
+            pool.write_object_block(
+                &mut io,
+                f,
+                0,
+                &pattern_block(seed),
+                Some(BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+        }
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let b_v1_blk = pool
+            .get_dnode_checked(&mut io, file_b)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        let c_v1_blk = pool
+            .get_dnode_checked(&mut io, file_c)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: overwrite A -> populates Deadlist[s1]; create file D (born at 2).
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0xA2),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let file_d = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 2)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_d,
+            0,
+            &pattern_block(0xD2),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let d_v2_blk = pool
+            .get_dnode_checked(&mut io, file_d)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+
+        let s1_dl_old = load_deadlist_with_nodes(
+            &layout,
+            pool.find_snapshot("s1").unwrap().deadlist_bp,
+            Txg::new(1),
+            pool.committed_txg(),
+            &mut io,
+        )
+        .unwrap();
+
+        // Snapshot s2 @ TXG 2.
+        pool.create_snapshot("s2").unwrap();
+
+        // TXG 3: overwrite B (birth 1 <= s1.txg) and D (birth 2 > s1.txg) -> Deadlist[s2].
+        pool.write_object_block(
+            &mut io,
+            file_b,
+            0,
+            &pattern_block(0xB3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_d,
+            0,
+            &pattern_block(0xD3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
+        tracker.enqueue_commit_result(&c3, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        let s2_dl_old = load_deadlist_with_nodes(
+            &layout,
+            pool.find_snapshot("s2").unwrap().deadlist_bp,
+            Txg::new(2),
+            pool.committed_txg(),
+            &mut io,
+        )
+        .unwrap();
+
+        // TXG 4: delete newest snapshot s2.
+        let del = pool
+            .delete_snapshot("s2", &mut io, 40, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(pool.latest_snapshot().unwrap().name_str().unwrap(), "s1");
+        assert!(del
+            .merged_entries
+            .iter()
+            .any(|bp| bp.offset_blocks == b_v1_blk));
+        assert!(del
+            .released_entries
+            .iter()
+            .any(|bp| bp.offset_blocks == d_v2_blk));
+        // Superseded s1 deadlist node blocks AND deleted s2 deadlist node blocks are freed.
+        for node_bp in s1_dl_old.node_bps.iter().chain(s2_dl_old.node_bps.iter()) {
+            assert!(del
+                .freed_node_bps
+                .iter()
+                .any(|f| f.offset_blocks == node_bp.offset_blocks));
+            assert!(pool.allocator().is_on_disk_free(node_bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(node_bp.offset_blocks));
+        }
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        // TXG 5: subsequent overwrite of C (birth 1 <= s1.txg=1) must target Deadlist[s1].
+        pool.write_object_block(
+            &mut io,
+            file_c,
+            0,
+            &pattern_block(0xC5),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c5 = pool.commit_txg(&mut io, 50, false, false).unwrap();
+        tracker.enqueue_commit_result(&c5, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let s1_dl_after = pool.read_snapshot_deadlist("s1", &mut io).unwrap();
+        assert!(s1_dl_after.iter().any(|bp| bp.offset_blocks == c_v1_blk));
+        assert!(s1_dl_after.iter().any(|bp| bp.offset_blocks == b_v1_blk));
+
+        // TXG 6: subsequent overwrite of D (birth 3 > s1.txg=1) must NOT enter Deadlist[s1].
+        let d_v3_blk = pool
+            .get_dnode_checked(&mut io, file_d)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.write_object_block(
+            &mut io,
+            file_d,
+            0,
+            &pattern_block(0xD6),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c6 = pool.commit_txg(&mut io, 60, false, false).unwrap();
+        assert!(c6.freed.iter().any(|bp| bp.offset_blocks == d_v3_blk));
+        assert!(pool
+            .read_snapshot_deadlist("s1", &mut io)
+            .unwrap()
+            .iter()
+            .all(|bp| bp.offset_blocks != d_v3_blk));
+    }
+
+    #[test]
+    fn draft_v4_counterexample_hold_protects_deleted_snapshot_deadlist_block() {
+        use crate::holds::SendHoldTable;
+
+        // Exact §6.2 line 621 sequence at TXGs 90, 95, 100, 105, 106.
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xD4; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+        let mut ts = 0u64;
+
+        advance_pool_to_txg(&mut pool, &mut io, 89, &mut ts);
+
+        // TXG 90: block `bp` born at 90.
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 90)
+            .unwrap();
+        let v90 = pattern_block(0x90);
+        pool.write_object_block(&mut io, file, 0, &v90, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        ts += 10;
+        let c90 = pool.commit_txg(&mut io, ts, false, false).unwrap();
+        assert_eq!(c90.committed_txg, Txg::new(90));
+        tracker.enqueue_commit_result(&c90, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let bp_90 = pool.get_dnode_checked(&mut io, file).unwrap().root_bp;
+        assert_eq!(bp_90.birth_txg, Txg::new(90));
+
+        // TXG 95: commit R_95 and create send hold H_95 pinning R_95.
+        advance_pool_to_txg(&mut pool, &mut io, 95, &mut ts);
+        let ub95 = pool.last_uberblock().unwrap().clone();
+        let h95 = holds.create_hold(ub95.txg, ub95.root_bp).unwrap();
+        assert_eq!(ub95.txg, Txg::new(95));
+
+        // TXG 100: create user snapshot S_100.
+        advance_pool_to_txg(&mut pool, &mut io, 100, &mut ts);
+        pool.create_snapshot("s100").unwrap();
+
+        // TXG 105: overwrite `bp` -> appended to Deadlist[S_100] (since 90 <= 100).
+        advance_pool_to_txg(&mut pool, &mut io, 104, &mut ts);
+        let v105 = pattern_block(0xA5);
+        pool.write_object_block(&mut io, file, 0, &v105, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        ts += 10;
+        let c105 = pool.commit_txg(&mut io, ts, false, false).unwrap();
+        assert_eq!(c105.committed_txg, Txg::new(105));
+        tracker.enqueue_commit_result(&c105, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let dl100 = pool.read_snapshot_deadlist("s100", &mut io).unwrap();
+        assert!(dl100
+            .iter()
+            .any(|bp| bp.offset_blocks == bp_90.offset_blocks));
+
+        // TXG 106: delete S_100 while H_95 is active.
+        // Deletion MUST NOT wait on H_95, and `bp_90` MUST enter HeldForSend[H_95]
+        // (NOT allocatable!) because 90 <= 95 < 106.
+        ts += 10;
+        let del = pool
+            .delete_snapshot("s100", &mut io, ts, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(del.deleting_txg, Txg::new(106));
+        assert!(pool.find_snapshot("s100").is_none());
+        assert!(del.held_count >= 1);
+        assert_eq!(
+            holds.held_in(bp_90.offset_blocks),
+            Some((h95, Txg::new(106)))
+        );
+        assert!(pool.allocator().is_on_disk_free(bp_90.offset_blocks));
+        assert!(!pool.allocator().is_allocatable(bp_90.offset_blocks));
+        assert!(!tracker.is_deferred(bp_90.offset_blocks));
+
+        // Draining TXG 106 releases DeferredFree[106] (e.g., deadlist nodes born > 95),
+        // NOT `bp_90`.
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        assert!(!pool.allocator().is_allocatable(bp_90.offset_blocks));
+        assert_eq!(
+            holds.held_in(bp_90.offset_blocks),
+            Some((h95, Txg::new(106)))
+        );
+
+        // Held root R_95 still reads `v90` cleanly and verified.
+        let r95_objset = ObjSet::open(&ub95.root_bp, &mut io, pool.cache_mut(), &layout).unwrap();
+        let dnode_95 = r95_objset
+            .get_dnode_checked(file, &mut io, pool.cache_mut(), &layout)
+            .unwrap();
+        let mut got_95 = [0u8; BLOCK_SIZE];
+        read_object_block(
+            &mut io,
+            pool.cache_mut(),
+            &layout,
+            &dnode_95,
+            0,
+            &mut got_95,
+        )
+        .unwrap();
+        assert_eq!(got_95, v90);
+
+        // Releasing H_95 drains `bp_90` cleanly into `allocatable` (since 106 <= 106).
+        let summary = pool.release_hold(&mut holds, h95, &mut tracker).unwrap();
+        assert_eq!(summary.hold_id, h95);
+        assert_eq!(summary.drained_immediately, summary.released_blocks);
+        assert!(summary.released_blocks >= 1);
+        assert!(pool.allocator().is_allocatable(bp_90.offset_blocks));
+        assert!(!holds.is_held(bp_90.offset_blocks));
+    }
+
+    #[test]
+    fn delete_snapshot_missing_corrupt_nospace_rollback_and_io_poisoning() {
+        use crate::holds::SendHoldTable;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xE5; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // Missing snapshot rejects without mutating state or issuing I/O.
+        io.clear_faults();
+        assert_eq!(
+            pool.delete_snapshot("missing", &mut io, 1, &mut tracker, &mut holds),
+            Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound))
+        );
+        assert_eq!(
+            pool.delete_snapshot_by_id(999, &mut io, 1, &mut tracker, &mut holds),
+            Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound))
+        );
+        assert_eq!(io.write_count, 0);
+
+        // Setup: s1 @ TXG 1, s2 @ TXG 2, overwrite block born at 1 in TXG 3 -> Deadlist[s2].
+        let file_a = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0x11),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        pool.create_snapshot("s1").unwrap();
+
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        pool.create_snapshot("s2").unwrap();
+
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0x22),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
+        tracker.enqueue_commit_result(&c3, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        let s2_dl_bp = pool.find_snapshot("s2").unwrap().deadlist_bp;
+        assert!(!s2_dl_bp.is_hole());
+        let saved_free = pool.allocator().on_disk_free_extents().to_vec();
+        let saved_s1_dl = pool.find_snapshot("s1").unwrap().deadlist_bp;
+        let saved_s2_dl = pool.find_snapshot("s2").unwrap().deadlist_bp;
+
+        // 1. Corrupt Deadlist[s2] -> clean rejection, pool remains Clean, state intact.
+        let orig_dl_block = io.read_visible(s2_dl_bp.offset_blocks);
+        io.corrupt_byte(s2_dl_bp.offset_blocks, 0);
+        assert!(matches!(
+            pool.delete_snapshot("s2", &mut io, 40, &mut tracker, &mut holds),
+            Err(TxgError::Deadlist(DeadlistError::Codec(
+                CodecError::DigestMismatch
+            )))
+        ));
+        assert_eq!(pool.state(), VolumeState::Clean);
+        assert_eq!(pool.snapshots().len(), 2);
+        assert_eq!(
+            pool.allocator().on_disk_free_extents(),
+            saved_free.as_slice()
+        );
+        assert!(tracker.is_empty());
+        assert!(holds.is_empty());
+        io.write_raw_block(s2_dl_bp.offset_blocks, &orig_dl_block);
+
+        // 2. Real NoSpace rollback during Deadlist[s1] merge (exhaust free blocks).
+        // Clone device + pool so we can still test I/O poisoning cleanly afterwards.
+        let mut nospace_io = TestIo::new(layout.total_blocks());
+        nospace_io.durable = io.durable.clone();
+        let mut nospace_pool = Pool::open(&mut nospace_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        let mut nospace_tracker = ReleaseTracker::with_durable_txg(Txg::new(3));
+        let mut nospace_holds = SendHoldTable::new();
+        // Fill every remaining data block in memory via a dummy file (uncommitted).
+        let filler = nospace_pool
+            .alloc_object(&mut nospace_io, ObjectType::FileData, 0o644, 0, 0, 3)
+            .unwrap();
+        let mut idx = 0u64;
+        while nospace_pool.allocator().allocatable_blocks() > 0 {
+            let res = nospace_pool.write_object_block(
+                &mut nospace_io,
+                filler,
+                idx,
+                &pattern_block((idx as u8).wrapping_add(1)),
+                Some((idx + 1) * BLOCK_SIZE as u64),
+                false,
+            );
+            if res.is_err() {
+                break;
+            }
+            idx += 1;
+        }
+        // If growing `filler`'s indirect level stopped with 1 free block left,
+        // consume it with a single-block file so `append_to_deadlist` hits NoSpace.
+        if nospace_pool.allocator().allocatable_blocks() == 1 {
+            let f2 = nospace_pool
+                .alloc_object(&mut nospace_io, ObjectType::FileData, 0o644, 0, 0, 3)
+                .unwrap();
+            nospace_pool
+                .write_object_block(
+                    &mut nospace_io,
+                    f2,
+                    0,
+                    &pattern_block(0xEE),
+                    Some(BLOCK_SIZE as u64),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(nospace_pool.allocator().allocatable_blocks(), 0);
+        let pre_nospace_snaps = nospace_pool.snapshots().to_vec();
+        let pre_nospace_free = nospace_pool.allocator().on_disk_free_extents().to_vec();
+        let err = nospace_pool
+            .delete_snapshot(
+                "s2",
+                &mut nospace_io,
+                40,
+                &mut nospace_tracker,
+                &mut nospace_holds,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TxgError::Deadlist(DeadlistError::Alloc(AllocError::NoSpace { .. }))
+                    | TxgError::Alloc(AllocError::NoSpace { .. })
+                    | TxgError::ObjSet(ObjSetError::Cow(CowError::NoSpace))
+            ),
+            "expected NoSpace error, got {err}"
+        );
+        assert_eq!(nospace_pool.state(), VolumeState::Clean);
+        assert_eq!(nospace_pool.snapshots(), pre_nospace_snaps.as_slice());
+        assert_eq!(
+            nospace_pool.allocator().on_disk_free_extents(),
+            pre_nospace_free.as_slice()
+        );
+        assert!(nospace_tracker.is_empty());
+        assert!(nospace_holds.is_empty());
+
+        // 3. Read I/O error on Deadlist[s2] poisons volume permanently.
+        let mut read_io = TestIo::new(layout.total_blocks());
+        read_io.durable = io.durable.clone();
+        let mut read_pool = Pool::open(&mut read_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        let mut read_tracker = ReleaseTracker::with_durable_txg(Txg::new(3));
+        read_io.fail_read_block = Some(s2_dl_bp.offset_blocks);
+        let err = read_pool
+            .delete_snapshot("s2", &mut read_io, 40, &mut read_tracker, &mut holds)
+            .unwrap_err();
+        assert!(err.is_io_error());
+        assert_eq!(read_pool.state(), VolumeState::Failed);
+        assert_eq!(read_pool.committed_txg(), Txg::new(3));
+        assert_eq!(
+            read_pool.delete_snapshot("s2", &mut read_io, 41, &mut read_tracker, &mut holds),
+            Err(TxgError::VolumeFailed)
+        );
+        assert_eq!(
+            read_pool.find_snapshot("s1").unwrap().deadlist_bp,
+            saved_s1_dl
+        );
+        assert_eq!(
+            read_pool.find_snapshot("s2").unwrap().deadlist_bp,
+            saved_s2_dl
+        );
+
+        // 4. Write I/O error during Deadlist[s1] merge / commit poisons volume and
+        //    power-loss reopen recovers pre-deletion state intact.
+        let mut write_io = TestIo::new(layout.total_blocks());
+        write_io.durable = io.durable.clone();
+        let mut write_pool = Pool::open(&mut write_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        let mut write_tracker = ReleaseTracker::with_durable_txg(Txg::new(3));
+        write_io.fail_write_at = Some(0);
+        let err = write_pool
+            .delete_snapshot("s2", &mut write_io, 40, &mut write_tracker, &mut holds)
+            .unwrap_err();
+        assert!(err.is_io_error());
+        assert_eq!(write_pool.state(), VolumeState::Failed);
+        assert_eq!(write_pool.committed_txg(), Txg::new(3));
+        assert!(write_tracker.is_empty());
+        assert!(holds.is_empty());
+
+        write_io.simulate_power_loss();
+        write_io.clear_faults();
+        let reopened = Pool::open(&mut write_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.committed_txg(), Txg::new(3));
+        assert_eq!(reopened.snapshots().len(), 2);
+        assert_eq!(
+            reopened.find_snapshot("s1").unwrap().deadlist_bp,
+            saved_s1_dl
+        );
+        assert_eq!(
+            reopened.find_snapshot("s2").unwrap().deadlist_bp,
+            saved_s2_dl
+        );
+
+        // 5. Flush barrier failure poisons volume and power-loss reopen recovers s1 + s2.
+        let mut flush_io = TestIo::new(layout.total_blocks());
+        flush_io.durable = io.durable.clone();
+        let mut flush_pool = Pool::open(&mut flush_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        let mut flush_tracker = ReleaseTracker::with_durable_txg(Txg::new(3));
+        flush_io.fail_flush = true;
+        let err = flush_pool
+            .delete_snapshot("s2", &mut flush_io, 40, &mut flush_tracker, &mut holds)
+            .unwrap_err();
+        assert!(err.is_io_error());
+        assert_eq!(flush_pool.state(), VolumeState::Failed);
+        assert_eq!(flush_pool.committed_txg(), Txg::new(3));
+        assert!(flush_tracker.is_empty());
+        assert!(holds.is_empty());
+
+        flush_io.simulate_power_loss();
+        flush_io.clear_faults();
+        let reopened_flush = Pool::open(&mut flush_io, layout, Some(Txg::new(3)), 32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened_flush.committed_txg(), Txg::new(3));
+        assert_eq!(reopened_flush.snapshots().len(), 2);
+    }
+
+    #[test]
+    fn standalone_delete_snapshot_api_and_unsorted_rejection() {
+        use crate::release::NoHoldHook;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(10));
+
+        // Allocate 3 entries for s2's deadlist and 1 entry for s1's deadlist.
+        let e1 = sample_entry(alloc.allocate_one().unwrap().get(), 5, 0x11);
+        let e2 = sample_entry(alloc.allocate_one().unwrap().get(), 8, 0x22);
+        let e3 = sample_entry(alloc.allocate_one().unwrap().get(), 15, 0x33);
+        let e4 = sample_entry(alloc.allocate_one().unwrap().get(), 20, 0x44);
+
+        let dl1 = persist_deadlist(
+            &layout,
+            &[e1],
+            Txg::new(10),
+            Txg::new(12),
+            &mut alloc,
+            &mut io,
+        )
+        .unwrap();
+        let mut s2_entries = vec![e2, e3, e4];
+        s2_entries.sort_unstable_by_key(|bp| bp.offset_blocks);
+        let dl2 = persist_deadlist(
+            &layout,
+            &s2_entries,
+            Txg::new(20),
+            Txg::new(21),
+            &mut alloc,
+            &mut io,
+        )
+        .unwrap();
+
+        let mut snapshots = [SnapshotSlot::empty(); MAX_SNAPSHOTS];
+        snapshots[0] =
+            SnapshotSlot::new(1, Txg::new(10), "s1", BlkPtr::hole(), dl1.root_bp).unwrap();
+        snapshots[1] =
+            SnapshotSlot::new(2, Txg::new(20), "s2", BlkPtr::hole(), dl2.root_bp).unwrap();
+        let mut count = 2u32;
+
+        // Unsorted snapshot table must be rejected without touching state.
+        snapshots.swap(0, 1);
+        assert_eq!(
+            delete_snapshot(
+                &layout,
+                &mut snapshots,
+                &mut count,
+                2,
+                Txg::new(25),
+                Txg::new(25),
+                &mut alloc,
+                &mut tracker,
+                &mut NoHoldHook,
+                &mut io,
+            ),
+            Err(DeadlistError::SnapshotsNotStrictlySorted {
+                prev: Txg::new(20),
+                current: Txg::new(10),
+            })
+        );
+        snapshots.swap(0, 1);
+
+        // Delete s2 at TXG 25: e2 (birth 8 <= 10) merges into s1; e3 (15) & e4 (20) release.
+        let res = delete_snapshot(
+            &layout,
+            &mut snapshots,
+            &mut count,
+            2,
+            Txg::new(25),
+            Txg::new(25),
+            &mut alloc,
+            &mut tracker,
+            &mut NoHoldHook,
+            &mut io,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(res.merged_entries, vec![e2]);
+        assert_eq!(res.released_entries, vec![e3, e4]);
+        assert_eq!(snapshots[1], SnapshotSlot::empty());
+        assert_eq!(
+            load_deadlist(
+                &layout,
+                snapshots[0].deadlist_bp,
+                Txg::new(10),
+                Txg::new(25),
+                &mut io
+            )
+            .unwrap(),
+            vec![e1, e2]
+        );
+        assert_eq!(tracker.deferred_txg(e3.offset_blocks), Some(Txg::new(25)));
+        assert_eq!(tracker.deferred_txg(e4.offset_blocks), Some(Txg::new(25)));
+        assert!(!alloc.is_on_disk_free(e1.offset_blocks));
+        assert!(!alloc.is_on_disk_free(e2.offset_blocks));
+        assert!(!alloc.is_allocatable(e3.offset_blocks));
+        assert!(!alloc.is_allocatable(e4.offset_blocks));
+    }
+
+    #[test]
+    fn delete_newest_snapshot_coalesces_uncommitted_rule1_frees_and_holds() {
+        use crate::holds::SendHoldTable;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xF6; 32], 32).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // TXG 1: file A (born 1) + snapshot s1 @ TXG 1.
+        let file_a = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0x11),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let a_v1_blk = pool
+            .get_dnode_checked(&mut io, file_a)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: file B (born 2) + snapshot s2 @ TXG 2 + hold H_2.
+        let file_b = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 2)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_b,
+            0,
+            &pattern_block(0x22),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let b_v2_blk = pool
+            .get_dnode_checked(&mut io, file_b)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        let ub2 = pool.last_uberblock().unwrap().clone();
+        let h2 = holds.create_hold(ub2.txg, ub2.root_bp).unwrap();
+        pool.create_snapshot("s2").unwrap();
+
+        // TXG 3: uncommitted overwrites of BOTH file A (birth 1 <= s1.txg=1) and
+        // file B (birth 2 > s1.txg=1, covered by H_2 since 2 <= 2 < 3) right before
+        // deleting s2 at TXG 3!
+        pool.write_object_block(
+            &mut io,
+            file_a,
+            0,
+            &pattern_block(0xA3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_b,
+            0,
+            &pattern_block(0xB3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+
+        pool.delete_snapshot("s2", &mut io, 30, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(pool.latest_snapshot().unwrap().name_str().unwrap(), "s1");
+
+        // `a_v1_blk` (birth 1 <= 1) was coalesced into Deadlist[s1].
+        assert!(pool
+            .read_snapshot_deadlist("s1", &mut io)
+            .unwrap()
+            .iter()
+            .any(|bp| bp.offset_blocks == a_v1_blk));
+        // `b_v2_blk` (birth 2 > 1, 2 <= H_2 < 3) is protected in HeldForSend[H_2]!
+        assert_eq!(holds.held_in(b_v2_blk), Some((h2, Txg::new(3))));
+        assert!(pool.allocator().is_on_disk_free(b_v2_blk));
+        assert!(!pool.allocator().is_allocatable(b_v2_blk));
     }
 }

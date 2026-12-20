@@ -356,7 +356,35 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS16
 
-_Pending._
+- Branch: `gemini/FS16-snapshot-delete`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/release.rs`: added `pub(crate) ReleaseTracker::validate_unmarked` so `snapshot::delete_snapshot` pre-validates all Rule 2 released blocks atomically before invoking `HoldHook` or mutating state.
+  - `src/snapshot.rs` (exported and re-exported from `src/lib.rs`):
+    - Added `DeadlistError::SnapshotsNotStrictlySorted` and `DeadlistError::Release(ReleaseError)` (wired into `is_io_error`, `Display`, and `From<ReleaseError>`).
+    - Added `DeleteSnapshotResult` (`deleted_slot`, `predecessor_slot`, `released_entries`, `merged_entries`, `freed_node_bps`, `new_pred_node_bps`, `deleting_txg`, `held_count`, `deferred_count`, `drained_immediately_count`, `immediate_reuse_count`).
+    - Added `pub(crate) PreparedSnapshotDelete` / `prepare_snapshot_delete` (strictly verifies ascending snapshot table and `Deadlist[S_k]` canonical shape + `phys_blake3` via `load_deadlist_with_nodes`, partitioning entries by `bp.birth_txg <= S_{k-1}.txg` without mutating state).
+    - Added standalone `delete_snapshot(layout, snapshots, snapshot_count, snap_id, deleting_txg, max_txg, allocator, tracker, hold_hook, io)` implementing §6.2 Rule 2: merges `birth_txg <= S_{k-1}.txg` entries into `Deadlist[S_{k-1}]` (strictly sorted, duplicate-free), releases `birth_txg > S_{k-1}.txg` entries (or all entries if `S_k` is oldest) plus deleted `Deadlist[S_k]` and superseded `Deadlist[S_{k-1}]` node blocks through `ReleaseTracker::release_with_hook` with `freeing_txg = deleting_txg` and `SnapshotGate::none()`, never waits on send holds, and rolls back `allocator` cleanly on non-I/O errors without touching `snapshots`, `tracker`, or `hold_hook`.
+  - `src/txg.rs`:
+    - Added `TxgError::Hold(HoldError)` (with `is_io_error`, `Display`, `From<HoldError>`) and extended `TxgError::is_io_error` for `DeadlistError::Release`.
+    - Added `Pool::delete_snapshot(name, io, timestamp_ns, tracker, hold_hook)`, `Pool::delete_snapshot_by_id(snap_id, io, timestamp_ns, tracker, hold_hook)`, and `Pool::release_hold(holds, hold_id, tracker)` (reusable by `FS30`, `FS32`, and `FS41`).
+    - Refactored `Pool::commit_txg_checked` over `commit_txg_internal` so `CommitCheckOutcome` and `recv.rs` stay untouched while `delete_snapshot*` executes atomically across Phases 0b–4: removes `S_k` before Phase 1b (coalescing Rule 2 merges with any uncommitted Rule 1 frees when deleting `S_latest`), marks all Rule 2 released entries and deadlist node blocks `on_disk_free` only before `alloc_tree::persist`, pre-validates `tracker` before Barrier #1, routes every released block (and any uncommitted prior-TXG dataset free when `hold_hook` is present) through `ReleaseTracker::release_already_marked_with_hook` strictly after Barrier #2 so `tracker` and `hold_hook` stay untouched on any error, rolls back on non-I/O errors, and latches `VolumeState::Failed` on any I/O error.
+  - Unit tests (7 new tests in `snapshot::tests` + extended `deadlist_error_display_and_error_trait`):
+    - `delete_oldest_snapshot_releases_all_entries_and_nodes_after_durability`
+    - `delete_middle_snapshot_partitions_by_predecessor_txg_and_reopens` (verifying `a1 <= s1.txg` merge, `b1 > s1.txg` release, untouched `s3`, set-partition disjointness, and reopen)
+    - `delete_newest_snapshot_merges_into_predecessor_and_redirects_overwrites` (subsequent `<= s1.txg` overwrites target `s1`, `> s1.txg` go to `DeferredFree`)
+    - `draft_v4_counterexample_hold_protects_deleted_snapshot_deadlist_block` (exact §6.2 line 621 TXG `90 -> 95 -> 100 -> 105 -> 106` sequence confirming `bp_90` enters `HeldForSend[H_95]`, stays readable from `R_95`, survives `drain_deferred_tracker`, and drains cleanly after `pool.release_hold`)
+    - `delete_snapshot_missing_corrupt_nospace_rollback_and_io_poisoning` (missing name/ID, corrupt deadlist rollback, real `NoSpace` rollback, read/write/flush I/O poisoning + power-loss reopen)
+    - `standalone_delete_snapshot_api_and_unsorted_rejection`
+    - `delete_newest_snapshot_coalesces_uncommitted_rule1_frees_and_holds`
+- Notes for `FS30`, `FS32`, and `FS41`:
+  - `Pool::delete_snapshot` commits immediately at `deleting_txg = pool.curr_txg()`; callers drain `DeferredFree[deleting_txg]` afterward via `Pool::drain_deferred_tracker` and release holds via `Pool::release_hold` (or `SendHoldTable::release_hold`).
+  - `FS41` can mirror `prepare_snapshot_delete` / `delete_snapshot`: Rule 2 moves `to_merge` from `Deadlist[S_k]` into `Deadlist[S_{k-1}]`, moves `to_release` and deleted/superseded deadlist nodes into `FreeAllocTree \ Allocatable` (`HeldForSend` or `DeferredFree[deleting_txg]`), and preserves the exact §6.2 set-partition invariant.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS17
 
