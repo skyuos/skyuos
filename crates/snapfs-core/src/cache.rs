@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::iter::FusedIterator;
 
+use crate::blkptr::{BlkPtr, Compression};
 use crate::types::{BlockId, BLOCK_SIZE};
 
 /// Errors returned by [`BlockCache`] operations.
@@ -74,12 +75,37 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
+/// Physical provenance metadata binding a decoded cached block to the
+/// [`BlkPtr`] fields that authenticated it when loaded from disk.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockProvenance {
+    /// Truncated BLAKE3-128 digest of the stored physical payload.
+    pub phys_blake3: [u8; 16],
+    /// Stored physical length in 512-byte sectors.
+    pub phys_len_sectors: u16,
+    /// Compression algorithm used to decode the stored payload.
+    pub compression: Compression,
+}
+
+impl BlockProvenance {
+    /// Extracts provenance metadata from `bp`.
+    #[inline]
+    pub const fn from_blkptr(bp: &BlkPtr) -> Self {
+        Self {
+            phys_blake3: bp.phys_blake3,
+            phys_len_sectors: bp.phys_len_sectors,
+            compression: bp.compression,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 struct SlotMeta {
     key: Option<BlockId>,
     ref_bit: bool,
     dirty: bool,
     pin_count: u32,
+    verified: Option<BlockProvenance>,
 }
 
 /// Iterator over the [`BlockId`]s of all dirty entries currently held in a [`BlockCache`].
@@ -214,8 +240,33 @@ impl BlockCache {
         Some(&self.blocks[slot])
     }
 
+    /// Returns a shared reference to the cached block for `key` only if it is
+    /// resident and its stored provenance matches `provenance` exactly.
+    ///
+    /// Entries inserted without provenance (via [`Self::insert`]), invalidated
+    /// by mutation (via [`Self::get_mut_dirty`]), or carrying different
+    /// provenance are treated as cache misses without touching `ref_bit`.
+    /// Updates `hits` or `misses` in [`Self::stats`].
+    pub fn get_verified(
+        &mut self,
+        key: BlockId,
+        provenance: BlockProvenance,
+    ) -> Option<&[u8; BLOCK_SIZE]> {
+        let Some((_, slot)) = self.find_entry(key) else {
+            self.stats.misses += 1;
+            return None;
+        };
+        if self.meta[slot].verified != Some(provenance) {
+            self.stats.misses += 1;
+            return None;
+        }
+        self.stats.hits += 1;
+        self.meta[slot].ref_bit = true;
+        Some(&self.blocks[slot])
+    }
+
     /// Returns a mutable reference to the cached block for `key`, marking it both
-    /// recently referenced and dirty.
+    /// recently referenced and dirty and clearing any verified provenance.
     ///
     /// Updates `hits` or `misses` in [`Self::stats`].
     pub fn get_mut_dirty(&mut self, key: BlockId) -> Option<&mut [u8; BLOCK_SIZE]> {
@@ -227,6 +278,7 @@ impl BlockCache {
         let meta = &mut self.meta[slot];
         meta.ref_bit = true;
         meta.dirty = true;
+        meta.verified = None;
         Some(&mut self.blocks[slot])
     }
 
@@ -297,7 +349,8 @@ impl BlockCache {
     /// Inserts or updates `key` with `data` and dirty status `dirty`.
     ///
     /// - If `key` is already cached, overwrites its data, ORs `dirty` into its existing
-    ///   dirty bit, sets `ref_bit = true`, and returns `Ok(None)`.
+    ///   dirty bit, sets `ref_bit = true`, clears any verified provenance, and returns
+    ///   `Ok(None)`.
     /// - If a free slot is available, stores the block there and returns `Ok(None)`.
     /// - Otherwise checks the next unpinned Clock victim starting at the current hand. If
     ///   every slot is pinned, returns [`CacheError::CacheFullAllPinned`] without altering
@@ -313,11 +366,42 @@ impl BlockCache {
         dirty: bool,
         evicted_dirty_out: Option<&mut [u8; BLOCK_SIZE]>,
     ) -> Result<Option<EvictedEntry>, CacheError> {
+        self.insert_inner(key, data, dirty, None, evicted_dirty_out)
+    }
+
+    /// Inserts or updates a clean block `key` bound to `provenance`.
+    ///
+    /// If `key` is already resident and marked dirty, returns
+    /// [`CacheError::NeedsWriteback`] without modifying the dirty block or its
+    /// metadata. Otherwise behaves like [`Self::insert`] with `dirty = false`
+    /// and records `Some(provenance)`.
+    pub fn insert_verified(
+        &mut self,
+        key: BlockId,
+        data: &[u8; BLOCK_SIZE],
+        provenance: BlockProvenance,
+        evicted_dirty_out: Option<&mut [u8; BLOCK_SIZE]>,
+    ) -> Result<Option<EvictedEntry>, CacheError> {
+        self.insert_inner(key, data, false, Some(provenance), evicted_dirty_out)
+    }
+
+    fn insert_inner(
+        &mut self,
+        key: BlockId,
+        data: &[u8; BLOCK_SIZE],
+        dirty: bool,
+        verified: Option<BlockProvenance>,
+        evicted_dirty_out: Option<&mut [u8; BLOCK_SIZE]>,
+    ) -> Result<Option<EvictedEntry>, CacheError> {
         if let Some((_, slot)) = self.find_entry(key) {
+            if verified.is_some() && self.meta[slot].dirty {
+                return Err(CacheError::NeedsWriteback(key));
+            }
             self.blocks[slot].copy_from_slice(data);
             let meta = &mut self.meta[slot];
             meta.dirty |= dirty;
             meta.ref_bit = true;
+            meta.verified = verified;
             return Ok(None);
         }
 
@@ -328,6 +412,7 @@ impl BlockCache {
                 ref_bit: true,
                 dirty,
                 pin_count: 0,
+                verified,
             };
             self.table_insert(key, slot);
             self.len += 1;
@@ -366,6 +451,7 @@ impl BlockCache {
             ref_bit: true,
             dirty,
             pin_count: 0,
+            verified,
         };
         self.table_insert(key, victim);
         self.stats.evictions += 1;
@@ -898,6 +984,51 @@ mod tests {
         assert!(!cache.is_dirty(k3));
         assert!(cache.dirty_keys().next().is_none());
         assert_eq!(cache.mark_clean(k1), Err(CacheError::NotFound(k1)));
+        assert_invariants(&cache);
+    }
+
+    #[test]
+    fn verified_provenance_lifecycle() {
+        let mut cache = BlockCache::new(2).unwrap();
+        let k = BlockId::new(42);
+        let data = pattern_block(42);
+        let prov = BlockProvenance {
+            phys_blake3: [0x11; 16],
+            phys_len_sectors: 4,
+            compression: Compression::Lz4,
+        };
+        let other_prov = BlockProvenance {
+            phys_blake3: [0x22; 16],
+            phys_len_sectors: 4,
+            compression: Compression::Lz4,
+        };
+
+        // Insert without provenance -> get_verified misses.
+        cache.insert(k, &data, false, None).unwrap();
+        assert_eq!(cache.get_verified(k, prov), None);
+
+        // insert_verified binds provenance to clean slot.
+        cache.insert_verified(k, &data, prov, None).unwrap();
+        assert_eq!(cache.get_verified(k, prov), Some(&data));
+        assert_eq!(cache.get_verified(k, other_prov), None);
+
+        // get_mut_dirty clears provenance and makes insert_verified refuse overwrite.
+        let modified = pattern_block(99);
+        cache.get_mut_dirty(k).unwrap().copy_from_slice(&modified);
+        assert_eq!(cache.get_verified(k, prov), None);
+        assert_eq!(
+            cache.insert_verified(k, &data, prov, None),
+            Err(CacheError::NeedsWriteback(k))
+        );
+        assert!(cache.is_dirty(k));
+        assert_eq!(cache.get(k), Some(&modified));
+
+        // Regular insert clears provenance even on a clean slot.
+        cache.mark_clean(k).unwrap();
+        cache.insert_verified(k, &data, prov, None).unwrap();
+        assert_eq!(cache.get_verified(k, prov), Some(&data));
+        cache.insert(k, &modified, false, None).unwrap();
+        assert_eq!(cache.get_verified(k, prov), None);
         assert_invariants(&cache);
     }
 

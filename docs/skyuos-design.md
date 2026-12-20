@@ -487,6 +487,29 @@ Each pointer carries two digests:
 
 **`ObjectType` tags** (stored in `BlkPtr::flags` bits 8–15 and dnode headers): `0 = None` (free/hole), `1 = MetaDnode`, `2 = FileData`, `3 = Directory`, `4 = Symlink`, `5 = AllocTree`, `6 = Deadlist`, `7 = ObjSetRoot`.
 
+**`Dnode` layout (256 bytes, little-endian).** A 4 KiB dnode block holds exactly `DNODES_PER_BLOCK = 16` dnodes with no block header. `MAX_NLEVELS = 5` (fan-out 64 gives span $64^{\text{nlevels}-1}$ blocks, covering up to 64 GiB per object). Free slots (`obj_type = None`) must be canonical all-zero (`nlevels = 0`, `root_bp = BlkPtr::hole()`, zero metadata and reserved bytes). Non-free dnodes require `1 <= nlevels <= 5` and, when `root_bp` is non-hole, `root_bp.level == nlevels - 1` and `root_bp.obj_type == obj_type`.
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 1 | `obj_type` | `u8` (`ObjectType`; `0 = None`/free) |
+| 1 | 1 | `nlevels` | `u8` (`0` iff free; `1..=5` otherwise) |
+| 2 | 2 | reserved0 | zero |
+| 4 | 4 | `mode` | `u32` LE |
+| 8 | 8 | `size` | `u64` LE |
+| 16 | 8 | `generation` | `u64` LE (excluded from `DOMAIN_DNODE_BLOCK` logical digest) |
+| 24 | 4 | `uid` | `u32` LE |
+| 28 | 4 | `gid` | `u32` LE |
+| 32 | 4 | `nlink` | `u32` LE |
+| 36 | 4 | `flags` | `u32` LE |
+| 40 | 8 | `atime_ns` | `u64` LE |
+| 48 | 8 | `mtime_ns` | `u64` LE |
+| 56 | 8 | `ctime_ns` | `u64` LE |
+| 64 | 64 | `root_bp` | encoded `BlkPtr` |
+| 128 | 8 | `used_blocks` | `u64` LE (excluded from `DOMAIN_DNODE_BLOCK` logical digest) |
+| 136 | 120 | reserved1 | zero |
+
+`DOMAIN_DNODE_BLOCK` hashes each dnode's 72-byte logical projection (`obj_type`, `nlevels`, `mode`, `size`, `uid`, `gid`, `nlink`, `flags`, `atime_ns`, `mtime_ns`, `ctime_ns`, and `(root_bp.level, root_bp.obj_type, root_bp.logical_blake3)` or 18 zero bytes if hole; free dnodes project to 72 zero bytes), explicitly omitting `generation`, `used_blocks`, and all physical `BlkPtr` fields (`offset_blocks`, `birth_txg`, `phys_len_sectors`, `compression`, `phys_blake3`).
+
 **`SnapshotSlot` layout (192 bytes, little-endian).** Inactive slots (`index >= snapshot_count`) MUST be all zeros.
 
 | Offset | Size | Field | Encoding |
@@ -571,6 +594,18 @@ SnapFS must keep three kinds of root readable. Their lifetimes differ even when 
 
    *Counterexample that Draft v4 allowed:* `bp` is born at TXG 90, send hold $H_{95}$ pins $R_{95}$, and user snapshot $S_{100}$ is created. At TXG 105, `bp` is overwritten and appended to `Deadlist[S_100]`, since 90 ≤ 100. At TXG 106, $S_{100}$ is deleted. Draft v4 waited only for holds newer than $S_{100}$, so it returned `bp` to the allocatable pool once TXG 106 flushed, while $H_{95}$ still referenced it. Under the release path, `bp` goes to `HeldForSend[H_95]`, because 95 ≥ 90. Phase 1 includes this sequence (§9).
 3. **Verus Set-Partition Invariant:** At every committed TXG boundary, every physical block $b \in [2080, N - 32)$ belongs to **exactly one** disjoint on-disk set: `LiveReachable`, `Deadlist[S_k]`, or `FreeAllocTree`. In memory, `FreeAllocTree` = `Allocatable` ⊎ `DeferredFree` ⊎ `HeldForSend`, and no block reachable from the recovery root or from a send-hold root is in `Allocatable`.
+
+**On-disk `alloc_tree` encoding (`snapfs-core::alloc_tree`).** `Uberblock::alloc_tree_bp` roots a fan-out-64 CoW Merkle tree (`ObjectType::AllocTree`, `level = 0..=4`) storing `FreeAllocTree`. A sparse hole root (`BlkPtr::hole()`) represents an empty free list (pool 100% allocated). Each 4,096-byte leaf block (`level = 0`, little-endian) uses the `SKYUEX01` format:
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `magic` | `*b"SKYUEX01"` |
+| 8 | 4 | `version` | `u32` LE (`1`) |
+| 12 | 4 | `entry_count` | `u32` LE (`0..=254` at raw leaf codec; `1..=254` in every leaf of a non-hole tree) |
+| 16 | 16 | `reserved` | zero |
+| 32 | 4064 | `extents` | `entry_count` pairs of `(start_block: u64, len_blocks: u64)` LE; trailing slots `entry_count..254` all zero |
+
+Every extent must have `len_blocks >= 1`, no `u64` overflow, and lie within `[data_start, data_end)`. Extents are strictly sorted and non-adjacent (`prev.end < next.start`) both within each leaf and across leaf boundaries. Non-full leaves (`1 <= entry_count <= 254`) are permitted in multi-leaf trees (maximal 254-extent packing per leaf is not required; only `entry_count >= 1` is required for every leaf in a non-hole tree), allowing `PoolAllocator::persist` to converge across fan-out threshold cliffs when enough allocatable blocks exist (e.g., `256` or `16,322` isolated 1-block extents). Residual shape gaps (`r = 2, 66, 67`, and analogous gaps at higher levels) remain if deferred or held blocks prevent both coalescing and stepping across the gap; in those states `persist` returns `NoSpace` and rolls back cleanly. Leaf and indirect blocks reuse `codec::{encode_data_block, encode_indirect_block, decode_from_io_block}` with full `phys_blake3` verification on load. Strict decoders reject bad magic, unsupported versions, nonzero reserved header bytes, `entry_count > 254`, zero-length or overflowing extents, unsorted/overlapping/adjacent extents, nonzero trailing slots, empty leaves in non-hole trees, duplicate tree-node block offsets, tree-node blocks that overlap the tree's own free extents, out-of-region extents or block pointers, unexpected `obj_type`/`level`, non-canonical hole pointers, and all-hole indirect blocks. `PoolAllocator::persist` allocates blocks for the new tree using a batched lowest-LBA convergence loop that balances extents across non-empty leaves across threshold cliffs, encodes blocks uncompressed (`Compression::None`, `phys_len_sectors = 8`, because SnapFS allocates whole 4 KiB blocks and avoids per-call LZ4 scratch allocation in `no_std`; loaders accept both `None` and `Lz4`), writes tree blocks without flushing, and rolls back cleanly on `NoSpace` or I/O error. TXG commit (`FS11`) owns flush ordering (`tree blocks -> FLUSH -> uberblock -> FLUSH`) and block-reservation headroom policy (keeping enough allocatable blocks to persist `alloc_tree` without hitting deferred-free saturation or residual shape gaps).
 
 ### 6.3 Partition-0 Cooperative Incremental `send` / `recv` to Object Stores
 

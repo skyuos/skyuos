@@ -85,6 +85,10 @@ dependencies = [
 [[package]]
 name = "frame-mock"
 version = "0.1.0"
+dependencies = [
+ "frame-api",
+ "hv-abi",
+]
 
 [[package]]
 name = "hv-abi"
@@ -151,6 +155,7 @@ name = "snapfs-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ckpt-types",
  "lz4_flex",
 ]
 

@@ -37,9 +37,11 @@ Environment variable overrides:
 
 Both runners verify that the resolved tool matches the pinned version in `scripts/verify-versions.env` and exit with an explicit expected-vs-actual error on mismatch.
 
-Currently included smoke checks:
+Currently included checks and proofs:
 
-- **Verus:** [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
+- **Verus:**
+  - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
+  - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
 - **Kani:** `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
 
 ## Adding New Proofs and Harnesses
