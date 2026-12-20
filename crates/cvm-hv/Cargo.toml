@@ -3,3 +3,9 @@ name = "cvm-hv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "cvm-hv"
+path = "src/bin/cvm-hv.rs"
+test = false
+bench = false

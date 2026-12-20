@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LINKER_SCRIPT="${REPO_ROOT}/crates/cvm-hv/linker.ld"
+EXPECTED_BANNER="cvm-hv: PVH boot ok (64-bit long mode)"
+EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
+
+cargo rustc \
+  -p cvm-hv \
+  --target x86_64-unknown-none \
+  --bin cvm-hv \
+  -- \
+  -C relocation-model=static \
+  -C link-arg=-T"${LINKER_SCRIPT}" \
+  -C link-arg=-no-pie
+
+KERNEL_ELF="${REPO_ROOT}/target/x86_64-unknown-none/debug/cvm-hv"
+if [[ ! -f "${KERNEL_ELF}" ]]; then
+  echo "error: built kernel ELF not found at ${KERNEL_ELF}" >&2
+  exit 1
+fi
+
+# Verify ELF contains a PT_NOTE segment with Xen PVH note type 18 (XEN_ELFNOTE_PHYS32_ENTRY).
+python3 - "${KERNEL_ELF}" <<'PY'
+import struct
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = f.read()
+
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    sys.exit("error: not an ELF file")
+
+ei_class = data[4]
+ei_data = data[5]
+if ei_class != 2 or ei_data != 1:
+    sys.exit(f"error: expected ELF64 little-endian, got class={ei_class} data={ei_data}")
+
+e_phoff = struct.unpack_from("<Q", data, 32)[0]
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+
+PT_NOTE = 4
+XEN_ELFNOTE_PHYS32_ENTRY = 18
+found_pt_note = False
+found_pvh_note = False
+entry_addr = None
+
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
+        struct.unpack_from("<IIQQQQQQ", data, off)
+    )
+    if p_type != PT_NOTE:
+        continue
+    found_pt_note = True
+    cur = p_offset
+    end = p_offset + p_filesz
+    while cur + 12 <= end:
+        namesz, descsz, note_type = struct.unpack_from("<III", data, cur)
+        cur += 12
+        name_aligned = (namesz + 3) & ~3
+        desc_aligned = (descsz + 3) & ~3
+        if cur + name_aligned + desc_aligned > end:
+            break
+        name = data[cur : cur + namesz].rstrip(b"\x00")
+        desc = data[cur + name_aligned : cur + name_aligned + descsz]
+        cur += name_aligned + desc_aligned
+        if name == b"Xen" and note_type == XEN_ELFNOTE_PHYS32_ENTRY and descsz == 4:
+            found_pvh_note = True
+            entry_addr = struct.unpack("<I", desc)[0]
+            break
+
+if not found_pt_note:
+    sys.exit("error: ELF has no PT_NOTE segment")
+if not found_pvh_note:
+    sys.exit("error: ELF PT_NOTE is missing Xen XEN_ELFNOTE_PHYS32_ENTRY (type 18, descsz 4)")
+
+print(f"verified PVH ELF note: XEN_ELFNOTE_PHYS32_ENTRY={entry_addr:#x}")
+PY
+
+OUT_FILE="$(mktemp)"
+trap 'rm -f "${OUT_FILE}"' EXIT
+
+set +e
+timeout 30 qemu-system-x86_64 \
+  -machine q35 \
+  -cpu max \
+  -accel tcg \
+  -m 128M \
+  -nographic \
+  -no-reboot \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -kernel "${KERNEL_ELF}" \
+  < /dev/null > "${OUT_FILE}" 2>&1
+QEMU_EXIT=$?
+set -e
+
+echo "--- QEMU output (exit=${QEMU_EXIT}) ---"
+cat "${OUT_FILE}"
+echo "--- end QEMU output ---"
+
+if [[ "${QEMU_EXIT}" -eq 124 ]]; then
+  echo "error: QEMU timed out after 30s" >&2
+  exit 1
+fi
+
+if [[ "${QEMU_EXIT}" -ne "${EXPECTED_EXIT}" ]]; then
+  echo "error: expected QEMU exit code ${EXPECTED_EXIT} (EXIT_SUCCESS), got ${QEMU_EXIT}" >&2
+  exit 1
+fi
+
+if ! grep -qF "${EXPECTED_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01 QEMU PVH boot check passed (exit=${QEMU_EXIT})."
