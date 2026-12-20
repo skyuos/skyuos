@@ -1178,47 +1178,63 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         frame: &mut F,
         backends: &mut [BlkBackend],
     ) -> Result<usize, HarvesterError> {
-        let Some(slot) = self.devices.get_mut(&device_id) else {
+        if !self.devices.contains_key(&device_id) {
             return Err(HarvesterError::UnknownDevice { device_id });
+        }
+        let mut completions = Vec::new();
+        self.collect_device_abort(device_id, frame.bounce_staging_view(), &mut completions);
+        let delivered = self.deliver_completions(frame, backends, completions)?;
+        let _ = self.flush_notifications(frame);
+        Ok(delivered)
+    }
+
+    fn drain_in_flight_op(
+        &mut self,
+        staging_view: &impl UntypedSliceOps,
+        op: InFlightOp,
+        completions: &mut Vec<DeferredCompletion>,
+    ) {
+        match op {
+            InFlightOp::Write { members } => {
+                for m in members {
+                    zeroize_staging(staging_view, m.staging_offset, m.len as usize);
+                    self.staging_alloc.free(m.staging_offset, m.len as usize);
+                    completions.push(DeferredCompletion {
+                        partition_id: m.partition_id,
+                        guest_handle: m.guest_handle,
+                        result: UpstreamResult::IoError,
+                        read_data: None,
+                    });
+                }
+            }
+            InFlightOp::Read(r) => {
+                zeroize_staging(staging_view, r.staging_offset, r.len as usize);
+                self.staging_alloc.free(r.staging_offset, r.len as usize);
+                completions.push(DeferredCompletion {
+                    partition_id: r.partition_id,
+                    guest_handle: r.guest_handle,
+                    result: UpstreamResult::IoError,
+                    read_data: None,
+                });
+            }
+        }
+    }
+
+    fn collect_device_abort(
+        &mut self,
+        device_id: u16,
+        staging_view: &impl UntypedSliceOps,
+        completions: &mut Vec<DeferredCompletion>,
+    ) {
+        let Some(slot) = self.devices.get_mut(&device_id) else {
+            return;
         };
         let aborted_ops = slot.driver.reset();
         let aborted_flushes = slot.flush_group.reset();
 
-        let mut completions = Vec::new();
         for comp in aborted_ops {
             if let Some(op) = self.in_flight_ops.remove(&(device_id, comp.req_id)) {
-                match op {
-                    InFlightOp::Write { members } => {
-                        for m in members {
-                            zeroize_staging(
-                                frame.bounce_staging_view(),
-                                m.staging_offset,
-                                m.len as usize,
-                            );
-                            self.staging_alloc.free(m.staging_offset, m.len as usize);
-                            completions.push(DeferredCompletion {
-                                partition_id: m.partition_id,
-                                guest_handle: m.guest_handle,
-                                result: UpstreamResult::IoError,
-                                read_data: None,
-                            });
-                        }
-                    }
-                    InFlightOp::Read(r) => {
-                        zeroize_staging(
-                            frame.bounce_staging_view(),
-                            r.staging_offset,
-                            r.len as usize,
-                        );
-                        self.staging_alloc.free(r.staging_offset, r.len as usize);
-                        completions.push(DeferredCompletion {
-                            partition_id: r.partition_id,
-                            guest_handle: r.guest_handle,
-                            result: UpstreamResult::IoError,
-                            read_data: None,
-                        });
-                    }
-                }
+                self.drain_in_flight_op(staging_view, op, completions);
             }
         }
         // Also sweep any orphaned entries keyed by this device_id.
@@ -1230,41 +1246,9 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             .collect();
         for key in orphan_keys {
             if let Some(op) = self.in_flight_ops.remove(&key) {
-                match op {
-                    InFlightOp::Write { members } => {
-                        for m in members {
-                            zeroize_staging(
-                                frame.bounce_staging_view(),
-                                m.staging_offset,
-                                m.len as usize,
-                            );
-                            self.staging_alloc.free(m.staging_offset, m.len as usize);
-                            completions.push(DeferredCompletion {
-                                partition_id: m.partition_id,
-                                guest_handle: m.guest_handle,
-                                result: UpstreamResult::IoError,
-                                read_data: None,
-                            });
-                        }
-                    }
-                    InFlightOp::Read(r) => {
-                        zeroize_staging(
-                            frame.bounce_staging_view(),
-                            r.staging_offset,
-                            r.len as usize,
-                        );
-                        self.staging_alloc.free(r.staging_offset, r.len as usize);
-                        completions.push(DeferredCompletion {
-                            partition_id: r.partition_id,
-                            guest_handle: r.guest_handle,
-                            result: UpstreamResult::IoError,
-                            read_data: None,
-                        });
-                    }
-                }
+                self.drain_in_flight_op(staging_view, op, completions);
             }
         }
-
         for fc in aborted_flushes {
             completions.push(DeferredCompletion {
                 partition_id: fc.waiter.agent_id,
@@ -1273,10 +1257,85 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 read_data: None,
             });
         }
+    }
 
-        let delivered = self.deliver_completions(frame, backends, completions)?;
+    /// Fail-closed global halt transition shared by every fatal crypto error path.
+    ///
+    /// Latches halt globally, zeroizes key material/scratch/bounce staging,
+    /// resets every upstream driver and [`DeviceFlushGroup`], drains ALL
+    /// in-flight, deferred, remaining `finished_ops`, and unsubmitted sweep
+    /// descriptors to [`UpstreamResult::IoError`] (dropping any buffered
+    /// plaintext), and flushes pending guest notifications.
+    #[allow(clippy::too_many_arguments)]
+    fn halt_and_fail_all<F: P0Frame>(
+        &mut self,
+        frame: &mut F,
+        backends: &mut [BlkBackend],
+        crypto_err: VolumeCryptoError,
+        prior_completions: Vec<DeferredCompletion>,
+        remaining_finished: impl IntoIterator<Item = UpstreamBlkCompletion>,
+        device_ops: BTreeMap<u16, Vec<DrainedOp>>,
+        device_flushes: BTreeMap<u16, Vec<PendingFlush>>,
+    ) -> HarvesterError {
+        self.halted = Some(crypto_err);
+        self.crypto.halt_and_zeroize();
+        self.scratch.zeroize_bytes();
+
+        // Normalize all already-collected completions to IoError with no plaintext.
+        let mut completions = Vec::new();
+        for comp in prior_completions {
+            completions.push(DeferredCompletion {
+                partition_id: comp.partition_id,
+                guest_handle: comp.guest_handle,
+                result: UpstreamResult::IoError,
+                read_data: None,
+            });
+        }
+        for comp in self.deferred_completions.drain(..) {
+            completions.push(DeferredCompletion {
+                partition_id: comp.partition_id,
+                guest_handle: comp.guest_handle,
+                result: UpstreamResult::IoError,
+                read_data: None,
+            });
+        }
+
+        // Drain any remaining completions from the same poll batch.
+        for done in remaining_finished {
+            if let Some(op) = self.in_flight_ops.remove(&(done.device_id, done.req_id)) {
+                self.drain_in_flight_op(frame.bounce_staging_view(), op, &mut completions);
+            }
+        }
+
+        // Drain all unsubmitted sweep operations and flushes.
+        self.drain_sweep_ops_to_ioerr(
+            frame.bounce_staging_view(),
+            device_ops,
+            device_flushes,
+            &mut completions,
+        );
+
+        // Reset/abort every upstream device driver and DeviceFlushGroup.
+        let device_ids: Vec<u16> = self.devices.keys().copied().collect();
+        for device_id in device_ids {
+            self.collect_device_abort(device_id, frame.bounce_staging_view(), &mut completions);
+        }
+
+        // Defensive sweep for any remaining in-flight ops not tied to a registered device.
+        let remaining_keys: Vec<(u16, UpstreamReqId)> =
+            self.in_flight_ops.keys().copied().collect();
+        for key in remaining_keys {
+            if let Some(op) = self.in_flight_ops.remove(&key) {
+                self.drain_in_flight_op(frame.bounce_staging_view(), op, &mut completions);
+            }
+        }
+
+        // Zeroize the entire managed bounce-staging capacity.
+        zeroize_staging(frame.bounce_staging_view(), 0, self.staging_alloc.capacity);
+
+        let _ = self.deliver_completions(frame, backends, completions);
         let _ = self.flush_notifications(frame);
-        Ok(delivered)
+        HarvesterError::Crypto(crypto_err)
     }
 
     /// Executes one full multi-agent block harvesting sweep across `backends`.
@@ -1342,8 +1401,27 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         // Step 1: Fail-closed crypto halt guard.
         if self.is_halted() {
             let err = self.halted.unwrap_or(VolumeCryptoError::CryptoHalted);
-            self.halted = Some(err);
-            self.crypto.halt_and_zeroize();
+            let has_live_state = !self.in_flight_ops.is_empty()
+                || !self.deferred_completions.is_empty()
+                || self.devices.values().any(|slot| {
+                    slot.driver.active_request_count() > 0
+                        || slot.driver.pending_submit_count() > 0
+                        || slot.flush_group.has_pending_flush()
+                });
+            if has_live_state {
+                let _ = self.halt_and_fail_all(
+                    frame,
+                    backends,
+                    err,
+                    Vec::new(),
+                    core::iter::empty(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
+            } else {
+                self.halted = Some(err);
+                self.crypto.halt_and_zeroize();
+            }
             return Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
         }
 
@@ -1407,14 +1485,20 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         }
 
         let mut guest_comps = Vec::new();
-        for done in finished_ops {
+        let mut finished_iter = finished_ops.into_iter();
+        while let Some(done) = finished_iter.next() {
             match self.process_upstream_completion(frame, &done, &mut guest_comps) {
                 Ok(()) => {}
                 Err(HarvesterError::Crypto(err)) => {
-                    // Deliver already-settled error completions and flush notifications.
-                    let _ = self.deliver_completions(frame, backends, guest_comps);
-                    let _ = self.flush_notifications(frame);
-                    return Err(HarvesterError::Crypto(err));
+                    return Err(self.halt_and_fail_all(
+                        frame,
+                        backends,
+                        err,
+                        guest_comps,
+                        finished_iter,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                    ));
                 }
                 Err(err) => return Err(err),
             }
@@ -1504,12 +1588,15 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         self.pending_notifications.extend(deferred_notifs);
 
         if let Some(crypto_err) = fatal_crypto_error {
-            self.halted = Some(crypto_err);
-            self.crypto.halt_and_zeroize();
-            self.scratch.zeroize_bytes();
-            self.abort_unsubmitted_sweep_ops(frame, backends, device_ops, device_flushes);
-            let _ = self.flush_notifications(frame);
-            return Err(HarvesterError::Crypto(crypto_err));
+            return Err(self.halt_and_fail_all(
+                frame,
+                backends,
+                crypto_err,
+                Vec::new(),
+                core::iter::empty(),
+                device_ops,
+                device_flushes,
+            ));
         }
 
         self.stats.guest_writes_staged = self
@@ -1900,23 +1987,18 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         (UpstreamResult::Ok, Some(decrypted))
     }
 
-    fn abort_unsubmitted_sweep_ops<F: P0Frame>(
+    fn drain_sweep_ops_to_ioerr(
         &mut self,
-        frame: &mut F,
-        backends: &mut [BlkBackend],
+        staging_view: &impl UntypedSliceOps,
         device_ops: BTreeMap<u16, Vec<DrainedOp>>,
         device_flushes: BTreeMap<u16, Vec<PendingFlush>>,
+        completions: &mut Vec<DeferredCompletion>,
     ) {
-        let mut completions = Vec::new();
         for (_dev_id, ops) in device_ops {
             for op in ops {
                 match op {
                     DrainedOp::Write(w) => {
-                        zeroize_staging(
-                            frame.bounce_staging_view(),
-                            w.staging_offset,
-                            w.len as usize,
-                        );
+                        zeroize_staging(staging_view, w.staging_offset, w.len as usize);
                         self.staging_alloc.free(w.staging_offset, w.len as usize);
                         completions.push(DeferredCompletion {
                             partition_id: w.partition_id,
@@ -1926,11 +2008,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                         });
                     }
                     DrainedOp::Read(r) => {
-                        zeroize_staging(
-                            frame.bounce_staging_view(),
-                            r.staging_offset,
-                            r.len as usize,
-                        );
+                        zeroize_staging(staging_view, r.staging_offset, r.len as usize);
                         self.staging_alloc.free(r.staging_offset, r.len as usize);
                         completions.push(DeferredCompletion {
                             partition_id: r.partition_id,
@@ -1952,6 +2030,22 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 });
             }
         }
+    }
+
+    fn abort_unsubmitted_sweep_ops<F: P0Frame>(
+        &mut self,
+        frame: &mut F,
+        backends: &mut [BlkBackend],
+        device_ops: BTreeMap<u16, Vec<DrainedOp>>,
+        device_flushes: BTreeMap<u16, Vec<PendingFlush>>,
+    ) {
+        let mut completions = Vec::new();
+        self.drain_sweep_ops_to_ioerr(
+            frame.bounce_staging_view(),
+            device_ops,
+            device_flushes,
+            &mut completions,
+        );
         let _ = self.deliver_completions(frame, backends, completions);
     }
 
@@ -3259,5 +3353,260 @@ mod tests {
             Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted))
         );
         assert!(frame.submitted_bounce_io.is_empty());
+    }
+
+    struct ToggleHaltKeyTable {
+        inner: FixedKeyTestProvider,
+        fail_next_lookup: core::cell::Cell<bool>,
+    }
+
+    impl ToggleHaltKeyTable {
+        fn new(dek: [u8; XTS_DEK_LEN]) -> Self {
+            Self {
+                inner: FixedKeyTestProvider::new(dek).unwrap(),
+                fail_next_lookup: core::cell::Cell::new(false),
+            }
+        }
+    }
+
+    impl VolumeKeyTable for ToggleHaltKeyTable {
+        fn get_volume_dek(
+            &self,
+            volume_id: u64,
+        ) -> Result<crate::volume_crypto::VolumeDek, VolumeCryptoError> {
+            if self.fail_next_lookup.get() {
+                return Err(VolumeCryptoError::CryptoHalted);
+            }
+            self.inner.get_volume_dek(volume_id)
+        }
+
+        fn halt_and_zeroize(&mut self) {
+            self.inner.halt_and_zeroize();
+        }
+
+        fn is_halted(&self) -> bool {
+            self.inner.is_halted()
+        }
+    }
+
+    #[test]
+    fn halt_on_decrypt_aborts_remaining_finished_and_in_flight_ops() {
+        let ext1 = VolumeExtent::new(0, 0, 16).unwrap();
+        let ext2 = VolumeExtent::new(0, 16, 16).unwrap();
+        let ext3 = VolumeExtent::new(1, 0, 16).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1), (2, ext2), (3, ext3)]).unwrap();
+        let mut frame = MockP0Frame::with_arena_size(0, 3, ARENA_LEN).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1, 2, 3]).unwrap();
+        let mut backends = vec![
+            make_backend(1, ext1),
+            make_backend(2, ext2),
+            make_backend(3, ext3),
+        ];
+        let a1 = frame.clone_agent_arena(1).unwrap();
+        let a2 = frame.clone_agent_arena(2).unwrap();
+        let a3 = frame.clone_agent_arena(3).unwrap();
+        let mut g1 = MockGuest::new();
+        let mut g2 = MockGuest::new();
+        let mut g3 = MockGuest::new();
+
+        // Device 0: two reads completing in the same poll batch.
+        let (hr1, _, sr1) = g1.submit_read(&a1, 0, 4096);
+        let (hr2, _, sr2) = g2.submit_read(&a2, 0, 4096);
+        // Device 1: older write + waiting flush remaining in flight.
+        let (hw3, sw3) = g3.submit_write(&a3, 0, &vec![0x33; 4096]);
+        let (hf3, sf3) = g3.submit_flush(&a3);
+
+        let crypto = VolumeCrypto::new(ToggleHaltKeyTable::new(FIXTURE_DEK));
+        let mut harvester = BlockHarvester::new(table, crypto, HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.in_flight_op_count(), 3);
+        assert_eq!(harvester.flush_group(1).unwrap().total_waiter_count(), 1);
+
+        let submitted = core::mem::take(&mut frame.submitted_bounce_io);
+        assert_eq!(submitted.len(), 3);
+        let read_descs: Vec<BounceIoDesc> = submitted
+            .into_iter()
+            .filter(|d| d.op == BounceIoOp::Read.as_u16())
+            .collect();
+        assert_eq!(read_descs.len(), 2);
+        for d in read_descs {
+            complete_ok(&mut frame, d);
+        }
+
+        // Trip fatal CryptoHalted on the first read decrypt inside the completion batch.
+        harvester.crypto().key_table().fail_next_lookup.set(true);
+
+        let err = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .expect_err("fatal decrypt halt must fail sweep");
+        assert_eq!(err, HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
+        assert!(harvester.is_halted());
+        assert!(harvester.crypto().is_halted());
+        assert!(harvester.crypto().key_table().is_halted());
+        assert_eq!(harvester.in_flight_op_count(), 0);
+        assert_eq!(harvester.deferred_completion_count(), 0);
+        assert_eq!(harvester.device(0).unwrap().active_request_count(), 0);
+        assert_eq!(harvester.device(1).unwrap().active_request_count(), 0);
+        assert_eq!(harvester.flush_group(1).unwrap().total_waiter_count(), 0);
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+
+        // Every guest descriptor (both reads, older write, and waiting flush) gets IOERR.
+        assert_eq!(
+            g1.pop_used_status(&a1, sr1),
+            Some((hr1, 1, VIRTIO_BLK_S_IOERR))
+        );
+        assert_eq!(
+            g2.pop_used_status(&a2, sr2),
+            Some((hr2, 1, VIRTIO_BLK_S_IOERR))
+        );
+        assert_eq!(
+            g3.pop_used_status(&a3, sw3),
+            Some((hw3, 1, VIRTIO_BLK_S_IOERR))
+        );
+        assert_eq!(
+            g3.pop_used_status(&a3, sf3),
+            Some((hf3, 1, VIRTIO_BLK_S_IOERR))
+        );
+
+        // Entire bounce staging must be zeroed.
+        let mut staging_check = vec![0u8; 16 * 1024];
+        frame
+            .bounce_staging_view()
+            .read_bytes(0, &mut staging_check)
+            .unwrap();
+        assert!(staging_check.iter().all(|&b| b == 0));
+
+        // Subsequent sweep stays fail-closed.
+        assert_eq!(
+            harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends),
+            Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted))
+        );
+    }
+
+    #[cfg(feature = "dual-check-crypto")]
+    #[test]
+    fn dual_check_mismatch_aborts_older_in_flight_and_flushes() {
+        let ext1 = VolumeExtent::new(0, 0, 16).unwrap();
+        let ext2 = VolumeExtent::new(1, 0, 16).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap();
+        let mut frame = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut backends = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let a1 = frame.clone_agent_arena(1).unwrap();
+        let a2 = frame.clone_agent_arena(2).unwrap();
+        let mut g1 = MockGuest::new();
+        let mut g2 = MockGuest::new();
+
+        // Sweep 1: older write + flush on device 0 and older read on device 1 stay in flight.
+        let (hw1, sw1) = g1.submit_write(&a1, 0, &vec![0x11; 4096]);
+        let (hf1, sf1) = g1.submit_flush(&a1);
+        let (hr2, _, sr2) = g2.submit_read(&a2, 0, 4096);
+
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.in_flight_op_count(), 2);
+        assert_eq!(harvester.flush_group(0).unwrap().total_waiter_count(), 1);
+        frame.submitted_bounce_io.clear();
+
+        // Sweep 2: new writes where volume 2 trips DFA dual-check mismatch.
+        let (hw3, sw3) = g1.submit_write(&a1, 8, &vec![0x33; 4096]);
+        let (hw4, sw4) = g2.submit_write(&a2, 8, &vec![0x44; 4096]);
+
+        let err = harvester
+            .harvest_sweep_with_fault_hook(
+                &mut ctx,
+                &mut frame,
+                &mut backends,
+                |vol, _, blk, ct| {
+                    if vol == 2 && blk == 0 {
+                        ct[0] ^= 0x80;
+                    }
+                },
+            )
+            .expect_err("dual-check mismatch must halt and abort older in-flight ops");
+        assert_eq!(
+            err,
+            HarvesterError::Crypto(VolumeCryptoError::DualCheckMismatch)
+        );
+        assert!(harvester.is_halted());
+        assert!(harvester.crypto().is_halted());
+        assert!(harvester.crypto().key_table().is_halted());
+        assert!(frame.submitted_bounce_io.is_empty());
+        assert_eq!(harvester.in_flight_op_count(), 0);
+        assert_eq!(harvester.deferred_completion_count(), 0);
+        assert_eq!(harvester.device(0).unwrap().active_request_count(), 0);
+        assert_eq!(harvester.device(1).unwrap().active_request_count(), 0);
+        assert_eq!(harvester.device(0).unwrap().pending_submit_count(), 0);
+        assert_eq!(harvester.device(1).unwrap().pending_submit_count(), 0);
+        assert_eq!(harvester.flush_group(0).unwrap().total_waiter_count(), 0);
+        assert_eq!(harvester.flush_group(1).unwrap().total_waiter_count(), 0);
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+
+        // ALL 5 descriptors (older write/flush/read + new writes) receive IOERR.
+        let mut g1_used = Vec::new();
+        while let Some((head, len, _)) = g1.pop_used_status(&a1, sw1) {
+            let status_off = match head {
+                h if h == hw1 => sw1,
+                h if h == hf1 => sf1,
+                h if h == hw3 => sw3,
+                other => panic!("unexpected g1 head {other}"),
+            };
+            let mut st = [0u8; 1];
+            a1.read_bytes(status_off, &mut st).unwrap();
+            g1_used.push((head, len, st[0]));
+        }
+        g1_used.sort_unstable();
+        let mut g1_expected = vec![
+            (hw1, 1, VIRTIO_BLK_S_IOERR),
+            (hf1, 1, VIRTIO_BLK_S_IOERR),
+            (hw3, 1, VIRTIO_BLK_S_IOERR),
+        ];
+        g1_expected.sort_unstable();
+        assert_eq!(g1_used, g1_expected);
+
+        let mut g2_used = Vec::new();
+        while let Some((head, len, _)) = g2.pop_used_status(&a2, sr2) {
+            let status_off = match head {
+                h if h == hr2 => sr2,
+                h if h == hw4 => sw4,
+                other => panic!("unexpected g2 head {other}"),
+            };
+            let mut st = [0u8; 1];
+            a2.read_bytes(status_off, &mut st).unwrap();
+            g2_used.push((head, len, st[0]));
+        }
+        g2_used.sort_unstable();
+        let mut g2_expected = vec![(hr2, 1, VIRTIO_BLK_S_IOERR), (hw4, 1, VIRTIO_BLK_S_IOERR)];
+        g2_expected.sort_unstable();
+        assert_eq!(g2_used, g2_expected);
+
+        let mut staging_check = vec![0u8; 16 * 1024];
+        frame
+            .bounce_staging_view()
+            .read_bytes(0, &mut staging_check)
+            .unwrap();
+        assert!(staging_check.iter().all(|&b| b == 0));
+
+        assert_eq!(
+            harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends),
+            Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted))
+        );
     }
 }
