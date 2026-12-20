@@ -955,14 +955,22 @@ impl AddressSpaceSet {
         self.len() == 0
     }
 
-    /// Verifies [`verify_partition_isolation`] on every initialized partition in this set.
+    /// Verifies slot-index consistency and [`verify_partition_isolation`] on every
+    /// initialized partition in this set.
     pub fn verify_all_isolation<M: PageTableMemory>(
         &self,
         mem: &M,
         map: &StaticPartitionMap,
     ) -> Result<(), IsolationError> {
-        for space in self.slots.iter().flatten() {
-            verify_partition_isolation(mem, map, space)?;
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            if let Some(space) = slot {
+                if usize::from(space.partition_id()) != slot_idx {
+                    return Err(IsolationError::UnknownPartition {
+                        partition_id: space.partition_id(),
+                    });
+                }
+                verify_partition_isolation(mem, map, space)?;
+            }
         }
         Ok(())
     }
@@ -1375,7 +1383,14 @@ fn verify_leaf_allowed(
                     if !is_nx {
                         return Err(IsolationError::UnexpectedExecutableDataLeaf { vaddr });
                     }
-                    let rel = vaddr - dma_window_base;
+                    let rel = vaddr.checked_sub(dma_window_base).ok_or(
+                        IsolationError::UnauthorizedPhysicalFrame {
+                            partition_id: 0,
+                            vaddr,
+                            hpa,
+                            len,
+                        },
+                    )?;
                     let slot = rel / AGENT_DMA_ARENA_SIZE;
                     let agent_id_u64 = slot.saturating_add(1);
                     if agent_id_u64 > (MAX_AGENTS as u64) {
@@ -2847,5 +2862,67 @@ mod tests {
         set.destroy_all(&mut mem);
         assert!(set.is_empty());
         assert_eq!(mem.live_frames(), ea_frames_total);
+    }
+
+    #[test]
+    fn verify_all_isolation_rejects_slot_index_mismatch() {
+        let map = sparse_agent_map(64, 64, LARGE_PAGE_SIZE);
+        let mut mem = TestPtMem::new(1024);
+        let ea_pdpt = build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000))
+            .expect("entry area build");
+        let agent1 = PartitionAddressSpace::new_agent(&mut mem, &map, 1, ea_pdpt, |gpa| {
+            split_code_data_prot(gpa, PAGE_SIZE)
+        })
+        .expect("agent 1");
+
+        let mut set = AddressSpaceSet::new();
+        set.slots[2] = Some(agent1);
+        assert_eq!(
+            set.verify_all_isolation(&mem, &map),
+            Err(IsolationError::UnknownPartition { partition_id: 1 })
+        );
+
+        set.destroy_all(&mut mem);
+        assert_eq!(mem.live_frames(), 3);
+    }
+
+    #[test]
+    fn verify_static_root_isolation_rejects_dma_window_base_underflow() {
+        let map = two_worker_p0_map(64);
+        let mut mem = TestPtMem::new(1024);
+        let ea0 =
+            build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0030_0000)).expect("ea0");
+        let ea1 =
+            build_entry_area_pdpt(&mut mem, &sample_entry_area_frames(0x0034_0000)).expect("ea1");
+        let p0 = PartitionAddressSpace::new_partition0(
+            &mut mem,
+            &map,
+            &[ea0, ea1],
+            P0ProtLayout::data_only(),
+        )
+        .expect("p0 init");
+        let p0_slice = map.p0_slice().expect("p0 slice");
+        let r0 = p0.kernel_root(0).expect("worker 0").root_hpa;
+
+        // Caller supplies a dma_window_base past R_0.len so the first mapped DMA leaf
+        // at vaddr = R_0.len lies strictly below dma_window_base.
+        let forged_base = p0_slice.hpa.len + AGENT_DMA_ARENA_SIZE;
+        let expected = StaticRootExpectation::Partition0 {
+            dma_window_base: forged_base,
+            r0_prot: P0ProtLayout::data_only(),
+            mapped_agents_mask: p0.p0_mapped_agents_mask,
+        };
+        assert_eq!(
+            verify_static_root_isolation(&mem, &map, p0_slice, r0, expected),
+            Err(IsolationError::UnauthorizedPhysicalFrame {
+                partition_id: 0,
+                vaddr: p0_slice.hpa.len,
+                hpa: map.agent_dma_hpa(1).expect("agent 1 dma").base,
+                len: LARGE_PAGE_SIZE,
+            })
+        );
+
+        p0.destroy_all(&mut mem);
+        assert_eq!(mem.live_frames(), 6);
     }
 }

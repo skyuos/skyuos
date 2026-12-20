@@ -52,7 +52,26 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## FR05
 
-_Pending._
+- Branch: `gemini/FR05-ostd-hv-userspace`
+- Scope:
+  - `crates/ostd-hv/src/userspace.rs`: Non-`Copy`/non-`Clone` `OstdUserSpace<'a>` implementing `frame_api::VmSpaceOps` over validated `[USER_AND_CACHE_UNTYPED]` bounds (`GpaSplit::user_untyped()`), `MMU_BATCH_STAGING` in `[STATIC_DMA_ARENA]` (up to `MMU_BATCH_STAGING_CAPACITY = 64` `MmuOp` entries staged via `AtomicU32` LE stores + `fence(Ordering::Release)` without materializing `&mut [u8]`/`&mut [MmuOp]`), and a lifetime-bound `VcpuStateView<'a>`:
+    - `map_untyped`: validates `asid` (`1..=MAX_USER_ASIDS`), 4 KiB-aligned `vaddr < USER_VA_LIMIT`, `prot != ProtFlags::NONE`, and 4 KiB-aligned `gpa` within `user_untyped`; invokes `hv_mmu_map` and preserves `Ok(MmuProgress)` (including `Enomem`/`Einval`).
+    - `map_batch` / `map_batch_all`: `VmSpaceOps::map_batch` matches `frame-api` / `frame-mock/src/contract.rs` verbatim (caps each call at `<= 64` entries, validates the prefix stopping before the first invalid op so `done = idx, status = Einval` leaves suffix untouched, stages into `MMU_BATCH_STAGING`, rejects `done > valid_prefix` as `InvalidState`). Inherent `OstdUserSpace::map_batch_all` chunks arbitrarily large slices into `<= 64`-op calls and resumes from `MmuProgress::done` until completion or error (guarding `done == 0` on `Ok` with `InvalidState`).
+    - `unmap` / `unmap_all`: `VmSpaceOps::unmap` validates `asid`, page alignment, and `USER_VA_LIMIT` bounds and issues one bounded `hv_mmu_unmap` per `frame-api` / `contract.rs`. Inherent `OstdUserSpace::unmap_all` resumes from `MmuProgress::resume_vaddr` until `vaddr + len` or error (guarding non-advancing / out-of-range cursors with `InvalidState`).
+    - `protect`: validates `asid`, `vaddr`, `prot != ProtFlags::NONE`, and `gpa` within `user_untyped`, stages a single `MmuOp::protect` into `MMU_BATCH_STAGING`, and invokes `hv_mmu_batch(..., 1)`.
+    - `run_user`: validates `asid`, stages `UserRegs` in a local `UnsafeCell<UserRegs>` copy, clears `evt_masked` across `hv_run_user_asid` and unconditionally restores it via an RAII `EvtMaskGuard` (including error paths), and copies `UserRegs` back only on `Ok(UserExitInfo)`.
+    - `copy_from_user` / `copy_to_user`: backed by a bounded `#![no_std]` zero-heap permission-aware `ShadowMap` (`USER_SHADOW_MAP_CAPACITY = 256` entries, 24 B each) inside `OstdUserSpace` updated **strictly for committed `MmuProgress` prefixes** on `map_untyped`, `map_batch`/`map_batch_all`, `protect`, and `unmap`/`unmap_all`. Validates `asid`, `[user_vaddr, user_vaddr + len) <= USER_VA_LIMIT`, required permission (`ProtFlags::READ` / `ProtFlags::WRITE`), and `user_untyped` bounds **before** writing any byte, then copies page-by-page via `read_untyped`/`write_untyped` (cross-page faults leave `dst` and earlier pages untouched). On shadow capacity overflow (`> 256` active pages), new entries are dropped conservatively (existing entries remain updatable in place and `unmap` always removes matching entries) so untracked pages return `Err(FrameError::Fault)` without failing `map_*`.
+    - `read_untyped` / `write_untyped` / `zero_untyped_page` / `copy_untyped_page`: strictly bounds- and alignment-checked against `user_untyped` using `AtomicU8::from_ptr` (self-copy is a no-op; no `&[u8]`/`&mut [u8]` aliases).
+    - Host-testable `*_with` seam exercises `> 64`-op batching, partial `MmuProgress` resume, mid-batch `Einval`/`Enomem`, `unmap` partial resume, bogus-progress rejection, `MMU_BATCH_STAGING` LE encoding readback, `user_untyped` rejections, mapped `copy_from_user`/`copy_to_user` round-trips, RO protect, unmap fault, cross-page atomic fault, exec-only read fault, ASID isolation, committed-prefix shadow updates, shadow overflow, and `evt_masked` unmask/restore + `UserRegs` copy-on-success across `run_user` (including error paths).
+  - `crates/ostd-hv/src/boot.rs`: `OstdFrame` (non-`Copy`/non-`Clone`) joins `BootInfo`, `GpaSplit`, `OstdUserSpace<'static>`, `OstdDmaRegion`, and `VcpuStateView<'static>`, and implements `frame_api::VerifiedFrame`. Documented infallible method error policy: `dma_notify` / `arm_timer` / `halt_until_event` ignore hypercall errors after any mask restoration (callers needing `HvStatus` use the raw wrappers); `ack_snapshot_commit` delegates to `events_time::ack_snapshot_commit` and maps errors to `FrameError` while leaving `head` advanced on post-publish hypercall error (callers needing `ack_dma_off` for `renotify_snapshot_commit` call `events_time::ack_snapshot_commit` directly). Added pure-safe `validate_boot_info(&BootInfo)` and `unsafe OstdFrame::from_parts`; marked `init_from_boot_info` and `boot_from_ref` `unsafe` because they bind `'static` raw pointers to identity-mapped GPAs in `boot_info` (preventing safe callers from forging arbitrary GPA pointers). Added a host-backed live `VerifiedFrame` test.
+  - `crates/ostd-hv/src/hypercalls.rs`: Marked `hv_mmu_map`, `hv_mmu_unmap`, and `hv_mmu_batch` as `pub unsafe fn` with `# Safety` contracts so safe `#![forbid(unsafe_code)]` crates cannot bypass `OstdUserSpace` / `VerifiedFrame`; kept `pub unsafe fn raw_hypercall` unchanged for `HV30`.
+  - `crates/ostd-hv/src/lib.rs`: Exported `userspace`, `OstdUserSpace`, `USER_SHADOW_MAP_CAPACITY`, and `validate_boot_info`.
+  - `.github/workflows/ci.yml`: Added `cargo test -p ostd-hv --features test-util` so `VcpuStateBacking::view`'s `compile_fail` doctest runs in CI.
+- Gotchas / Handoff:
+  - **Shadow translation capacity:** `OstdUserSpace` tracks up to `USER_SHADOW_MAP_CAPACITY` (`256`) concurrent 4 KiB mappings inline (6 KiB, zero heap, no `alloc` dependency). That covers `frame_mock::contract`'s map/copy/protect/unmap, `map_batch` (80 pages), and partial `unmap` (100 pages) checks; workloads needing `> 256` simultaneously copyable pages should grow the table or route copies via `linux-abi`'s VMA mapping table over `read_untyped`/`write_untyped`.
+  - **`run_user` `Einval` mapping:** `run_user_with` maps `Err(HvStatus::Einval)` through `FrameError::from`, producing `FrameError::InvalidRange` (matching `linux-abi`'s PR #35 handling).
+  - **Bounded `VmSpaceOps` vs. `*_all` helpers:** `VmSpaceOps::map_batch` and `VmSpaceOps::unmap` perform at most one `<= 64`-unit call (matching `contract.rs`); use `OstdUserSpace::map_batch_all` / `unmap_all` for automatic chunk-and-resume loops.
+  - **`init_from_boot_info` / `boot_from_ref` are now `unsafe`:** use `validate_boot_info` for pure safe `BootInfo` validation on the host.
 
 ## VG01
 
@@ -78,7 +97,21 @@ _Pending._
 
 ## VG02
 
-_Pending._
+- Branch: `gemini/VG02-event-idx`
+- Scope:
+  - `crates/virtio-guest/src/event_idx.rs` (re-exported from `crates/virtio-guest/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, no glob re-exports):
+    - `need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool`: `const fn` implementing Virtio 1.2 §2.7.7 / §2.7.10 wrapping arithmetic (`new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)`).
+    - `HaltCheck` (`SafeToHalt` | `WorkPending { observed_used_idx: u16 }`) with `should_halt()` / `is_work_pending()` helpers so callers cannot invert the halt decision polarity.
+  - `crates/virtio-guest/src/split_ring.rs`:
+    - Added `last_avail_notified: u16` and `unchecked_avail_pushes: u32` (capped at `FULL_IDX_WRAP = 65_536`) cursors (initialized in `new` / `init_in_dma` / `init_from_region`, cleared in `reset` only after `zero_queue_slot` succeeds; `last_avail_notified` exposed via `last_avail_notified()`).
+    - `publish_avail_and_should_notify(&mut self, dma) -> Result<bool, VirtioError>`: short-circuits with `Ok(false)` and zero DMA ops only when `unchecked_avail_pushes == 0`; otherwise writes `avail.idx` with `Release` (`VRING_AVAIL_IDX_OFFSET`), issues `dma.fence_seq_cst()`, reads `used.avail_event` with `Acquire` (`VRING_USED_AVAIL_EVENT_OFFSET`), clears `unchecked_avail_pushes` and advances `last_avail_notified` only after both DMA ops succeed, and returns `saturated || need_event(avail_event, new_idx, old_idx)` so a full `65_536`-entry wrap back to `last_avail_notified` never drops a kick.
+    - `push_avail_and_should_notify(&mut self, dma, head) -> Result<bool, VirtioError>`: chains `push_avail` with the `SeqCst` barrier + `used.avail_event` check (including full-wrap saturation) without a redundant `avail.idx` store.
+    - `arm_used_event(&self, dma) -> Result<(), VirtioError>`: writes `avail.used_event = self.last_used_idx` with `Release` (`VRING_AVAIL_USED_EVENT_OFFSET`).
+    - `recheck_used_event_before_halt(&self, dma) -> Result<HaltCheck, VirtioError>`: §7.1 agent-side mirror (`arm_used_event` → `dma.fence_seq_cst()` → `Acquire`-load `used.idx` at `VRING_USED_IDX_OFFSET`), rejecting hostile jumps beyond `num_in_flight` or backwards movement with `VirtioError::InvalidUsedIndex`.
+  - Unit tests in `event_idx::tests` using a `SpyDma` wrapper over `frame_mock::MockDmaRegion` that asserts exact DMA operation ordering and injects simulated device writes strictly inside `fence_seq_cst()`: `need_event` truth table & wrap-around, `publish_avail_and_should_notify` / `push_avail_and_should_notify` suppression & firing & barrier order, single-descriptor publish vs device sleep race across `0xFFFF -> 0x0000`, DMA error preservation of `last_avail_notified` and saturated wrap counter, full `65_536`-descriptor wrap-around regression test for both `publish_avail_and_should_notify` and `push_avail_and_should_notify`, `recheck_used_event_before_halt` quiet ring / mid-barrier completion race / wrap-around / invalid `used.idx`, and `reset` clearing `last_avail_notified` and `unchecked_avail_pushes`.
+- Gotchas:
+  - Always call `publish_avail_and_should_notify` (or `push_avail_and_should_notify`) instead of calling `read_avail_event` directly after `push_avail` so the `SeqCst` store-load barrier stays strictly between writing `avail.idx` and reading `used.avail_event`.
+  - If `push_avail_and_should_notify` fails while loading `used.avail_event` after `push_avail` already committed `avail.idx`, `last_avail_notified` and `unchecked_avail_pushes` remain intact; retry with `publish_avail_and_should_notify` to avoid dropping a kick.
 
 ## VG03
 
@@ -154,7 +187,31 @@ _Pending._
 
 ## HV05
 
-_Pending._
+- Branch: `gemini/HV05-smp-bringup`
+- Scope:
+  - `crates/cvm-hv/src/lapic.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - Pure `#![no_std]` zero-heap xAPIC MMIO / x2APIC MSR constants and validators: `LAPIC_DEFAULT_BASE = 0xFEE0_0000`, `IA32_APIC_BASE_*`, `IA32_X2APIC_MSR_BASE = 0x800`, register offsets (`ID`, `VERSION`, `TPR`, `EOI`, `SVR`, `ESR`, `ICR_LOW`, `ICR_HIGH`, `LVT_TIMER`, `INITIAL_COUNT`, `CURRENT_COUNT`, `DCR`), `x2apic_msr_for_offset`, `SVR = 0x1FF` / `encode_svr`, `TimerMode` (`OneShot`, `Periodic`) / `encode_lvt_timer`, `DCR_DIV_BY_16 = 0x3` / `is_valid_dcr`, `XAPIC_BROADCAST_ID = 0xFF` rejected in `encode_icr_high` / `encode_init_icr` / `encode_sipi_icr` / `encode_sipi_icr_for_addr`, `startup_page_from_phys` (`< 1 MiB`, 4 KiB-aligned), `encode_x2apic_icr`, and overflow-safe `u128` `ns_to_lapic_ticks`.
+    - `IcrAccess` register seam + host-testable `wait_icr_idle_with` / `send_init_sipi_sipi_with` (checking ICR idle before initial INIT and propagating `LapicError::IcrDeliveryTimeout`), plus bare-metal `Lapic` MMIO handle and `read_apic_base_msr`.
+  - `crates/cvm-hv/src/smp.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - SDM-compliant `nosmt` CPUID enforcement (`verify_nosmt_topology_with`, `verify_nosmt_with`, `check_intel_topology_level`, `check_amd_threads_per_core`, `NosmtTopology`): uses Intel `EAX[4:0]` SMT shift on leaf `0x1F` (preferred) / `0xB` (not diagnostic `EBX[15:0]`), requires `CPUID(0x8000_0001).ECX[22]` (`TOPOEXT`) for AMD leaf `0x8000_001E`, fails closed on `max_basic < 1` or malformed/ambiguous nonzero leaf data (`SmpError::AmbiguousTopology`), and exposes `validate_apic_id_nosmt`, `verify_distinct_core_id`, and `check_unique_core_ids`.
+    - `#[repr(C, align(64))]` share-nothing `PerCoreState` (64 B, zero cross-core locks) with atomic CAS `CoreState` (`Offline -> Starting -> Online | Failed`) in `state: AtomicU8` and `reported_apic_id: AtomicU32`, in `[PerCoreState; MAX_CORES]` (reusing `partition_map::MAX_CORES = 64` alongside `REF_CORES = 16`). Non-atomic fields are written strictly before `Offline -> Starting` CAS + `Release` fence + SIPI; thereafter both BSP and AP hold only `&PerCoreState`.
+    - Host-testable `start_ap_with` (rejecting `core_id == 0`, `0xFF` broadcast, BSP self-SIPI, APIC ID mismatch, bad trampoline addr, and non-`Offline` CAS; marking `Failed` on ICR error; returning early on `CoreFailed`) plus bare-metal `cpuid_count`, `verify_nosmt_topology`, `verify_nosmt`, and `start_ap`.
+  - `crates/cvm-hv/src/lib.rs`: Exports/re-exports `lapic` and `smp`, adds `SMP_BANNER = "cvm-hv: smp core 0 ok"` and `AP1_ONLINE_BANNER = "cvm-hv: smp ap 1 online"`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`:
+    - Real 16→32→64 real-mode AP trampoline (`ap_trampoline_start..ap_trampoline_end`) copied to physical `0x8000` (SIPI vector `0x08`) reading `ApMailbox` at `0x9000` (`hv_cr3`, `stack_top`, `entry_rip`, `core_id`), enabling `IA32_EFER.LME | IA32_EFER.NXE` before `CR0.PG`.
+    - Dedicated `CORE1_HV_PML4` (`hv_cr3[1]` with private `PDPT` copying `PDPT[0]` and `PDPT[3]` uncacheable LAPIC MMIO), `CORE1_PT_POOL`, `CORE1_ENTRY_BACKING` (`build_entry_area_tables` + `verify_entry_area_invariants`), and 64 KiB `CORE1_STACK`.
+    - `ap_entry64(core_id)`: loads core 1's GDT/TSS/IDT (`load_core_tables`), re-checks `nosmt`, enables AP 1 LAPIC SVR (`0x1FF`), verifies distinct hardware APIC ID, publishes `reported_apic_id`, and CAS-transitions `Starting -> Online` (or `Failed`).
+    - When `topo.logical_cpus >= 2`, BSP brings up AP 1, verifies `CoreState::Online` and distinct `reported_apic_id != bsp_apic_id`, prints `cvm-hv: smp ap 1 online (apic_id=1, bsp_apic_id=0)` and `cvm-hv: smp core 0 ok`, and exits `33`. When `logical_cpus == 1` (`scripts/run-qemu-hv.sh`), skips AP 1 and exits `33`.
+- Gotchas:
+  - `partition_map::MAX_CORES` from `HV02` is `64` (`REF_TOTAL_CORES = 16`), so `smp.rs` reuses `partition_map::MAX_CORES` directly.
+  - `0xFEE0_0000` sits outside the 1 GiB boot identity map, so both `hv_cr3[0]` and `hv_cr3[1]` map that 4 KiB page explicitly with `PCD | PWT | NX | RW | P` (`U/S = 0`).
+  - Under QEMU 8.2.2 TCG:
+    - `./scripts/run-qemu-hv.sh` (`-cpu max`, 1 vCPU): `HTT == 0`, exits `33` (`BOOT_BANNER`, `ENTRY_AREA_BANNER`, `SMP_BANNER`).
+    - `-cpu Skylake-Client -smp 2,cores=2,threads=1`: exits `33` with `cvm-hv: smp ap 1 online (apic_id=1, bsp_apic_id=0)` and `cvm-hv: smp core 0 ok`.
+    - `-cpu Skylake-Client -smp 2,cores=1,threads=2`: exits `35` with `HV05 nosmt enforcement failed: SmtEnabled { threads_per_core: 2 }`.
+    - `-cpu max -smp 2,cores=2,threads=1`: TCG identifies as `AuthenticAMD` without `topoext`, so `verify_nosmt_topology` fails closed with `AmbiguousTopology` (exit `35`).
+  - `spin_delay(100_000)` in `Lapic::send_init_sipi_sipi` is uncalibrated (~0.3–1.3 ms on fast x86-64 cores) and should be replaced with a calibrated timer delay (10 ms INIT-to-SIPI / 200 µs SIPI-to-SIPI per Intel SDM Vol. 3A §8.4.4.1 / §9.4.4.1) once calibrated timers are wired.
+  - Keep `scripts/run-qemu-hv.sh` untouched (owned by `HV06` / PR #30).
 
 ## HV06
 
@@ -224,7 +281,22 @@ _Pending._
 
 ## HV09
 
-_Pending._
+- Branch: `gemini/HV09-elf-loader`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs` (`HV08` carry-over):
+    - `AddressSpaceSet::verify_all_isolation` now checks `usize::from(space.partition_id()) == slot_idx` before invoking `verify_partition_isolation`.
+    - `verify_leaf_allowed` replaces `vaddr - dma_window_base` with `checked_sub`, returning `IsolationError::UnauthorizedPhysicalFrame` on underflow (e.g., if a caller passes a forged `dma_window_base > R_0.len`).
+    - Added unit tests `verify_all_isolation_rejects_slot_index_mismatch` and `verify_static_root_isolation_rejects_dma_window_base_underflow`.
+  - `crates/cvm-hv/src/elf_loader.rs` (explicitly re-exported from `crates/cvm-hv/src/lib.rs`, no glob; `#![no_std]`, zero heap):
+    - Pure safe ELF64 parser & validator (`validate_elf64` returning borrowed `ValidatedElf<'a>` with zero panics on untrusted bytes): checks magic `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT` (both `e_ident` and `e_version`), `ET_EXEC`, `EM_X86_64`, `e_ehsize >= 64`, `e_phentsize >= 56`, `e_phnum > 0`, checked `e_phoff + e_phnum * e_phentsize <= len`, and canonical user `e_entry < USER_VA_LIMIT`.
+    - `PT_LOAD` validation (up to `MAX_LOAD_SEGMENTS = 16`, non-`PT_LOAD` skipped): rejects `W+X` (`PF_W | PF_X`), empty permission mask, `p_filesz > p_memsz`, `p_memsz == 0`, checked `p_offset + p_filesz <= len`, checked canonical `p_vaddr + p_memsz <= USER_VA_LIMIT` (and page-rounded `page_end <= USER_VA_LIMIT`), non-power-of-two `p_align`, `(p_vaddr ^ p_offset) & (p_align - 1) != 0`, 4 KiB page-range overlaps across segments, zero `PT_LOAD` segments, and `e_entry` outside an executable `PT_LOAD` segment.
+    - Host-testable `PartitionRam` trait, pure safe little-endian `encode_boot_info_page` / `decode_boot_info_page` (with compile-time `offset_of!(BootInfo, ...)` checks and `BootInfo::validate()`), `ValidatedElf::prot_for_kernel_page` for direct composition with `HV08`'s `PartitionAddressSpace::new_agent`, `stage_elf_into_ram`, and `load_elf_image` (validates `PT_LOAD` and `BootInfo` confinement inside `[KERNEL_TYPED_MEM]` with non-overlap against `VcpuSharedState` and segments, maps `PT_LOAD` pages with exact W^X `U/S = 1` flags and `BootInfo` strictly `R--`/`NX` via `HV03`'s `PageTableRoot::map_4k` with full rollback on error before mutating RAM, zero-fills each full mapped page range covering BSS and sub-page padding, copies `p_filesz`, and writes the encoded `BootInfo` page).
+    - `build_cpl3_entry_frame` constructs the initial `CPL3` `IretqFrame` (`CS = 0x23`, `SS = 0x1B`, `RFLAGS = 0x202`, 16-byte-aligned nonzero canonical `RSP < USER_VA_LIMIT`) and validates it through `HV06`'s `validate_iretq_frame`.
+    - Bare-metal `enter_cpl3(entry_frame)` delegates to `HV06`'s `iretq_resume` on the currently active `CR3` without attempting an unsafe `mov cr3; call` across unmapped `cvm-hv` `.text`.
+  - Host unit tests cover valid multi-segment ELF64 (`R-X` `.text`, `R--` `.rodata`, `RW-` `.data` + BSS spanning 2 pages with sub-page offset and `0xAA` poison verification), `PT_NOTE` skipping, exact W^X & read-only `BootInfo` PTE flags, `prot_for_kernel_page`, malformed headers, `p_filesz > p_memsz`, integer overflows in `p_offset + p_filesz` and `p_vaddr + p_memsz`, `W+X`, alignment, page overlaps, non-exec `e_entry`, `TooManySegments`, `EmptySegment`, `EmptySegmentPermissions`, kernel-range `p_vaddr`, `BootInfo` round-trip/overlaps/bounds, mapping quota rollback leaving RAM untouched, `stage_elf_into_ram`, and `build_cpl3_entry_frame`.
+- Gotchas:
+  - `cvm-hv` `.text` lives in the boot identity map (`hv_cr3[c]`), not in guest roots; therefore `enter_cpl3` delegates to `HV06`'s `iretq_resume` on the active `CR3` and does **not** switch `CR3` itself. Full `CR3` switch + `RDI = boot_info_va` + GPR scrubbing + `IRETQ` must execute from `ENTRY_AREA_TRAMPOLINE_VA` (wired with `HV10`'s context switch).
+  - `cvm-hv`'s QEMU boot smoke binary is unchanged so `scripts/run-qemu-hv.sh` continues to print `BOOT_BANNER`, `ENTRY_AREA_BANNER`, and `SYSCALL_BANNER` and exit `33`.
 
 ## HV10
 

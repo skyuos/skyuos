@@ -3,8 +3,857 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod errno;
+pub mod frame_alloc;
+pub mod run_loop;
+pub mod syscall;
+pub mod task;
+pub mod user_copy;
+
+pub use errno::Errno;
+pub use frame_alloc::{FrameAllocator, PageFrame};
+pub use run_loop::{
+    DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
+    PageFaultHandler, RunStopReason, StepOutcome,
+};
+pub use syscall::*;
+pub use task::{is_valid_user_asid, Task, TaskId, TaskState};
+pub use user_copy::{
+    copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
+    PREEMPT_COPY_CHUNK,
+};
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use std::boxed::Box;
+    use std::cell::Cell;
+    use std::string::ToString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::vec;
+    use std::vec::Vec;
+
+    use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame, VmSpaceOps};
+    use frame_mock::MockFrame;
+    use hv_abi::{
+        BootInfo, HvStatus, MmuOp, MmuProgress, ProtFlags, SnapAck, UserExitInfo, UserExitReason,
+        UserRegs, MAX_USER_ASIDS, PAGE_SIZE, USER_VA_LIMIT,
+    };
+
+    use super::*;
+
+    fn test_task(asid: u16) -> Task {
+        let tid = TaskId::new(1).unwrap();
+        Task::new(tid, tid, asid, UserRegs::default()).unwrap()
+    }
+
+    fn map_rw(frame: &mut MockFrame, asid: u16, va: u64, gpa: u64) {
+        let prot = ProtFlags::READ.union(ProtFlags::WRITE);
+        let p = frame
+            .user_space_mut()
+            .map_untyped(asid, va, gpa, prot)
+            .unwrap();
+        assert_eq!(p.status_code(), Ok(HvStatus::Ok));
+    }
+
+    struct ErrRunUserSpace {
+        err: FrameError,
+    }
+
+    impl VmSpaceOps for ErrRunUserSpace {
+        fn untyped_ram_range(&self) -> (u64, u64) {
+            (0, 0)
+        }
+
+        fn map_untyped(
+            &mut self,
+            _asid: u16,
+            _vaddr: u64,
+            _gpa: u64,
+            _prot: ProtFlags,
+        ) -> Result<MmuProgress, FrameError> {
+            Err(self.err)
+        }
+
+        fn map_batch(&mut self, _asid: u16, _ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+            Err(self.err)
+        }
+
+        fn unmap(&mut self, _asid: u16, _vaddr: u64, _len: u64) -> Result<MmuProgress, FrameError> {
+            Err(self.err)
+        }
+
+        fn protect(
+            &mut self,
+            _asid: u16,
+            _vaddr: u64,
+            _gpa: u64,
+            _prot: ProtFlags,
+        ) -> Result<MmuProgress, FrameError> {
+            Err(self.err)
+        }
+
+        fn run_user(
+            &mut self,
+            _asid: u16,
+            _regs: &mut UserRegs,
+        ) -> Result<UserExitInfo, FrameError> {
+            Err(self.err)
+        }
+
+        fn copy_from_user(
+            &self,
+            _asid: u16,
+            _user_vaddr: u64,
+            _dst: &mut [u8],
+        ) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+
+        fn copy_to_user(
+            &mut self,
+            _asid: u16,
+            _user_vaddr: u64,
+            _src: &[u8],
+        ) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+
+        fn read_untyped(&self, _gpa: u64, _dst: &mut [u8]) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+
+        fn write_untyped(&mut self, _gpa: u64, _src: &[u8]) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+
+        fn zero_untyped_page(&mut self, _gpa: u64) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+
+        fn copy_untyped_page(&mut self, _src_gpa: u64, _dst_gpa: u64) -> Result<(), FrameError> {
+            Err(self.err)
+        }
+    }
+
+    struct DummyDma;
+
+    impl UntypedSliceOps for DummyDma {
+        fn len(&self) -> usize {
+            0
+        }
+
+        fn read_bytes(&self, _off: usize, _dst: &mut [u8]) -> Result<(), FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn write_bytes(&self, _off: usize, _src: &[u8]) -> Result<(), FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn load_u16_acquire(&self, _off: usize) -> Result<u16, FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn store_u16_release(&self, _off: usize, _val: u16) -> Result<(), FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn load_u32_acquire(&self, _off: usize) -> Result<u32, FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn store_u32_release(&self, _off: usize, _val: u32) -> Result<(), FrameError> {
+            Err(FrameError::OutOfBounds)
+        }
+
+        fn fence_seq_cst(&self) {}
+    }
+
+    struct ErrRunFrame {
+        boot: BootInfo,
+        vm: ErrRunUserSpace,
+        dma: DummyDma,
+        masked: bool,
+    }
+
+    impl ErrRunFrame {
+        fn new(err: FrameError) -> Self {
+            Self {
+                boot: BootInfo::zeroed(),
+                vm: ErrRunUserSpace { err },
+                dma: DummyDma,
+                masked: true,
+            }
+        }
+    }
+
+    impl VerifiedFrame for ErrRunFrame {
+        type UserSpace = ErrRunUserSpace;
+        type DmaRegion = DummyDma;
+
+        fn boot_info(&self) -> &BootInfo {
+            &self.boot
+        }
+
+        fn user_space(&self) -> &Self::UserSpace {
+            &self.vm
+        }
+
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            &mut self.vm
+        }
+
+        fn dma_region(&self) -> &Self::DmaRegion {
+            &self.dma
+        }
+
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            &mut self.dma
+        }
+
+        fn take_pending_events(&mut self) -> EventMask {
+            EventMask::EMPTY
+        }
+
+        fn set_events_masked(&mut self, masked: bool) {
+            self.masked = masked;
+        }
+
+        fn dma_notify(&mut self, _dev_queue_mask: u32) {}
+
+        fn arm_timer(&mut self, _deadline_ns: u64) {}
+
+        fn monotonic_ns(&self) -> u64 {
+            0
+        }
+
+        fn wall_clock_ns(&self) -> u64 {
+            0
+        }
+
+        fn halt_until_event(&mut self) {}
+
+        fn ack_snapshot_commit(&mut self, _ack: &SnapAck) -> Result<(), FrameError> {
+            Err(FrameError::InvalidState)
+        }
+    }
+
     #[test]
-    fn crate_smoke() {}
+    fn errno_linux_ret_display_and_conversions() {
+        assert_eq!(Errno::EPERM.to_linux_ret(), (-1i64) as u64);
+        assert_eq!(Errno::ENOENT.to_linux_ret(), (-2i64) as u64);
+        assert_eq!(Errno::EAGAIN.to_linux_ret(), (-11i64) as u64);
+        assert_eq!(Errno::ENOMEM.to_linux_ret(), (-12i64) as u64);
+        assert_eq!(Errno::EFAULT.to_linux_ret(), (-14i64) as u64);
+        assert_eq!(Errno::EINVAL.to_linux_ret(), (-22i64) as u64);
+        assert_eq!(Errno::ENAMETOOLONG.to_linux_ret(), (-36i64) as u64);
+        assert_eq!(Errno::ENOSYS.to_linux_ret(), (-38i64) as u64);
+        assert_eq!(Errno::EINPROGRESS.to_linux_ret(), (-115i64) as u64);
+        assert_eq!(Errno::EFAULT.to_string(), "EFAULT (14)");
+
+        assert_eq!(Errno::from(HvStatus::Ok), Errno::EINVAL);
+        assert_eq!(Errno::from(HvStatus::Eperm), Errno::EPERM);
+        assert_eq!(Errno::from(HvStatus::Eio), Errno::EIO);
+        assert_eq!(Errno::from(HvStatus::Enomem), Errno::ENOMEM);
+        assert_eq!(Errno::from(HvStatus::Efault), Errno::EFAULT);
+        assert_eq!(Errno::from(HvStatus::Ebusy), Errno::EBUSY);
+        assert_eq!(Errno::from(HvStatus::Einval), Errno::EINVAL);
+        assert_eq!(Errno::from(HvStatus::Enosys), Errno::ENOSYS);
+
+        assert_eq!(
+            Errno::from(FrameError::Hypercall(HvStatus::Eio)),
+            Errno::EIO
+        );
+        assert_eq!(Errno::from(FrameError::OutOfBounds), Errno::EFAULT);
+        assert_eq!(Errno::from(FrameError::Fault), Errno::EFAULT);
+        assert_eq!(Errno::from(FrameError::Unaligned), Errno::EINVAL);
+        assert_eq!(Errno::from(FrameError::InvalidAsid), Errno::EINVAL);
+        assert_eq!(Errno::from(FrameError::InvalidRange), Errno::EINVAL);
+        assert_eq!(Errno::from(FrameError::InvalidRecord), Errno::EINVAL);
+        assert_eq!(Errno::from(FrameError::NoMemory), Errno::ENOMEM);
+        assert_eq!(Errno::from(FrameError::InvalidState), Errno::EAGAIN);
+    }
+
+    #[test]
+    fn syscall_args_uses_r10_and_default_handler_returns_enosys() {
+        let regs = UserRegs {
+            rax: SYS_MMAP,
+            rdi: 1,
+            rsi: 2,
+            rdx: 3,
+            rcx: 0xDEAD_BEEF, // clobbered by SYSCALL; must NOT be used as arg3
+            r10: 4,
+            r8: 5,
+            r9: 6,
+            ..UserRegs::default()
+        };
+        let args = SyscallArgs::from_user_regs(&regs);
+        assert_eq!(args.nr, SYS_MMAP);
+        assert_eq!(args.args, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(args.arg(3), Some(4));
+        assert_eq!(args.arg(6), None);
+
+        let mut frame = MockFrame::default();
+        let mut task = test_task(1);
+        let mut handler = DefaultSyscallHandler;
+        assert_eq!(
+            handler.handle_syscall(&mut frame, &mut task, &args),
+            Err(Errno::ENOSYS)
+        );
+    }
+
+    #[test]
+    fn task_validates_tid_and_asid() {
+        assert_eq!(TaskId::new(0), None);
+        let tid = TaskId::new(42).unwrap();
+        assert_eq!(tid.get(), 42);
+        assert_eq!(tid.to_string(), "42");
+
+        assert_eq!(
+            Task::new(tid, tid, 0, UserRegs::default()),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            Task::new(tid, tid, MAX_USER_ASIDS + 1, UserRegs::default()),
+            Err(Errno::EINVAL)
+        );
+
+        let mut task = Task::new(tid, tid, MAX_USER_ASIDS, UserRegs::default()).unwrap();
+        assert_eq!(task.asid(), MAX_USER_ASIDS);
+        assert!(task.is_runnable());
+        assert!(!task.is_terminal());
+        assert_eq!(task.set_asid(0), Err(Errno::EINVAL));
+        assert_eq!(task.asid(), MAX_USER_ASIDS);
+        task.set_asid(1).unwrap();
+        assert_eq!(task.asid(), 1);
+    }
+
+    #[test]
+    fn chunked_user_copy_drains_events_invokes_preempt_and_checks_bounds() {
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        let (ram_base, _) = frame.user_space().untyped_ram_range();
+        let asid = 1;
+        let base_va = 0x4000_0000u64;
+        let total = 2 * PREEMPT_COPY_CHUNK + 17;
+        let page_count = (total as u64).div_ceil(PAGE_SIZE);
+        for i in 0..page_count {
+            map_rw(
+                &mut frame,
+                asid,
+                base_va + i * PAGE_SIZE,
+                ram_base + i * PAGE_SIZE,
+            );
+        }
+
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let write_preempts = Cell::new(0usize);
+        copy_to_user_chunked(&mut frame, asid, base_va, &payload, |f, events| {
+            assert!(!f.events_masked());
+            assert_eq!(events, EventMask::EMPTY);
+            write_preempts.set(write_preempts.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(write_preempts.get(), 2);
+        assert!(frame.events_masked());
+
+        // Inject an event before copy_from_user_chunked; chunk boundary unmasks, drains, and re-masks.
+        frame.inject_events(EventMask::TIMER);
+        let mut out = vec![0u8; total];
+        let mut seen_events = Vec::new();
+        copy_from_user_chunked(&mut frame, asid, base_va, &mut out, |f, events| {
+            assert!(!f.events_masked());
+            seen_events.push(events);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen_events, vec![EventMask::TIMER, EventMask::EMPTY]);
+        assert!(frame.events_masked());
+        assert!(frame.take_pending_events().is_empty());
+        assert_eq!(out, payload);
+
+        // Preemption callback returning EINTR stops the copy immediately and still re-masks events.
+        frame.inject_events(EventMask::VIRTIO_BLK);
+        let mut interrupted = vec![0u8; total];
+        let calls = Cell::new(0usize);
+        let mut drained_on_err = EventMask::EMPTY;
+        assert_eq!(
+            copy_from_user_chunked(&mut frame, asid, base_va, &mut interrupted, |f, events| {
+                assert!(!f.events_masked());
+                drained_on_err = events;
+                calls.set(calls.get() + 1);
+                Err(Errno::EINTR)
+            }),
+            Err(Errno::EINTR)
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(drained_on_err, EventMask::VIRTIO_BLK);
+        assert!(frame.events_masked());
+
+        // Bounds checks: unmapped page, USER_VA_LIMIT ceiling, and u64 overflow.
+        let mut small = [0u8; 8];
+        assert_eq!(
+            copy_from_user_chunked(&mut frame, asid, 0x5000_0000, &mut small, |_, _| Ok(())),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            copy_from_user_chunked(&mut frame, asid, USER_VA_LIMIT - 4, &mut small, |_, _| Ok(
+                ()
+            )),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            copy_to_user_chunked(&mut frame, asid, u64::MAX - 2, &small, |_, _| Ok(())),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            copy_from_user_chunked(&mut frame, asid, USER_VA_LIMIT, &mut small, |_, _| Ok(())),
+            Err(Errno::EFAULT)
+        );
+
+        // Zero-length copy within range is a no-op with zero preemption callbacks.
+        let zero_calls = Cell::new(0usize);
+        copy_from_user_chunked(&mut frame, asid, base_va, &mut [], |_, _| {
+            zero_calls.set(zero_calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(zero_calls.get(), 0);
+    }
+
+    #[test]
+    fn copy_cstr_from_user_handles_cross_page_limit_and_faults() {
+        let mut frame = MockFrame::default();
+        let (ram_base, _) = frame.user_space().untyped_ram_range();
+        let asid = 2;
+        let va0 = 0x2000_0000u64;
+        let va1 = va0 + PAGE_SIZE;
+        map_rw(&mut frame, asid, va0, ram_base);
+        map_rw(&mut frame, asid, va1, ram_base + PAGE_SIZE);
+
+        // Cross-page NUL-terminated string spanning page 0 -> page 1 (page 2 stays unmapped).
+        frame
+            .user_space_mut()
+            .copy_to_user(asid, va0 + PAGE_SIZE - 5, b"hello, world\0")
+            .unwrap();
+        let s = copy_cstr_from_user(frame.user_space(), asid, va0 + PAGE_SIZE - 5, 64).unwrap();
+        assert_eq!(s, b"hello, world");
+
+        // Exact max_len succeeds; max_len - 1 returns ENAMETOOLONG.
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, va0 + PAGE_SIZE - 5, 12).unwrap(),
+            b"hello, world"
+        );
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, va0 + PAGE_SIZE - 5, 11),
+            Err(Errno::ENAMETOOLONG)
+        );
+
+        // Missing NUL within max_len returns ENAMETOOLONG.
+        frame
+            .user_space_mut()
+            .copy_to_user(asid, va0, b"abcdef")
+            .unwrap();
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, va0, 4),
+            Err(Errno::ENAMETOOLONG)
+        );
+
+        // Unmapped address returns EFAULT.
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, 0x3000_0000, 16),
+            Err(Errno::EFAULT)
+        );
+
+        // String right below USER_VA_LIMIT succeeds without reading past the limit.
+        let top_page = USER_VA_LIMIT - PAGE_SIZE;
+        map_rw(&mut frame, asid, top_page, ram_base + 2 * PAGE_SIZE);
+        frame
+            .user_space_mut()
+            .copy_to_user(asid, USER_VA_LIMIT - 4, b"ok!\0")
+            .unwrap();
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, USER_VA_LIMIT - 4, 128).unwrap(),
+            b"ok!"
+        );
+
+        // Unterminated string hitting USER_VA_LIMIT returns EFAULT.
+        frame
+            .user_space_mut()
+            .copy_to_user(asid, USER_VA_LIMIT - 4, b"nope")
+            .unwrap();
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, USER_VA_LIMIT - 4, 128),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(
+            copy_cstr_from_user(frame.user_space(), asid, USER_VA_LIMIT, 128),
+            Err(Errno::EFAULT)
+        );
+    }
+
+    struct TestSyscalls {
+        last_args: Option<SyscallArgs>,
+        seen_masked: bool,
+    }
+
+    impl SyscallHandler<MockFrame> for TestSyscalls {
+        fn handle_syscall(
+            &mut self,
+            frame: &mut MockFrame,
+            task: &mut Task,
+            args: &SyscallArgs,
+        ) -> Result<SyscallOutcome, Errno> {
+            self.last_args = Some(*args);
+            self.seen_masked = frame.events_masked();
+            match args.nr {
+                SYS_GETTID => Ok(SyscallOutcome::Return(u64::from(task.tid.get()))),
+                SYS_EXIT_GROUP => Ok(SyscallOutcome::ExitGroup(args.args[0] as i32)),
+                SYS_EXIT => Ok(SyscallOutcome::Exit(args.args[0] as i32)),
+                SYS_NANOSLEEP => Ok(SyscallOutcome::Yield(0x1234)),
+                _ => Err(Errno::ENOSYS),
+            }
+        }
+    }
+
+    struct TestFaults {
+        resolve: bool,
+        last_fault: Option<(u64, u64)>,
+    }
+
+    impl PageFaultHandler<MockFrame> for TestFaults {
+        fn handle_page_fault(
+            &mut self,
+            _frame: &mut MockFrame,
+            _task: &mut Task,
+            fault_addr: u64,
+            error_code: u64,
+        ) -> Result<(), Errno> {
+            self.last_fault = Some((fault_addr, error_code));
+            if self.resolve {
+                Ok(())
+            } else {
+                Err(Errno::EFAULT)
+            }
+        }
+    }
+
+    struct TestEvents {
+        seen: Vec<EventMask>,
+        disposition: EventDisposition,
+    }
+
+    impl EventHandler<MockFrame> for TestEvents {
+        fn handle_events(
+            &mut self,
+            _frame: &mut MockFrame,
+            _task: &mut Task,
+            events: EventMask,
+        ) -> EventDisposition {
+            self.seen.push(events);
+            self.disposition
+        }
+    }
+
+    #[test]
+    fn kernel_loop_handles_syscall_yield_exit_group_and_event_masking() {
+        let mut frame = MockFrame::default();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                let n = step_cb.fetch_add(1, Ordering::Relaxed);
+                match n {
+                    0 => {
+                        regs.rax = SYS_GETTID;
+                        regs.rip = 0x1002;
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                    1 => {
+                        assert_eq!(regs.rax, 1);
+                        regs.rax = 999; // unknown syscall -> -ENOSYS
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                    2 => {
+                        assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                        regs.rax = SYS_NANOSLEEP;
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                    3 => {
+                        assert_eq!(regs.rax, 0x1234);
+                        regs.rax = SYS_EXIT_GROUP;
+                        regs.rdi = 7;
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                    _ => {
+                        regs.rax = SYS_EXIT;
+                        regs.rdi = 3;
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                }
+            })));
+
+        let mut task = test_task(1);
+        let mut kloop = KernelLoop::new(
+            TestSyscalls {
+                last_args: None,
+                seen_masked: false,
+            },
+            TestFaults {
+                resolve: true,
+                last_fault: None,
+            },
+            TestEvents {
+                seen: Vec::new(),
+                disposition: EventDisposition::Continue,
+            },
+        );
+
+        let yielded = kloop.run_until_stop(&mut frame, &mut task, 10).unwrap();
+        assert_eq!(yielded, RunStopReason::Yielded { steps: 3 });
+        assert_eq!(task.regs.rax, 0x1234);
+        assert!(task.is_runnable());
+
+        let stop = kloop.run_until_stop(&mut frame, &mut task, 10).unwrap();
+        assert_eq!(stop, RunStopReason::ExitGroup { code: 7, steps: 1 });
+        assert_eq!(task.state, TaskState::Exited(7));
+        assert_eq!(task.regs.rip, 0x1002);
+        assert!(kloop.syscalls.seen_masked);
+        assert!(frame.events_masked());
+
+        // Subsequent step_once on an exited task returns Stopped without entering run_user.
+        assert_eq!(
+            kloop.step_once(&mut frame, &mut task).unwrap(),
+            StepOutcome::Stopped(TaskState::Exited(7))
+        );
+        assert_eq!(step.load(Ordering::Relaxed), 4);
+
+        // SYS_EXIT marks the calling thread Exited and stops the loop.
+        task.state = TaskState::Runnable;
+        assert_eq!(
+            kloop.run_until_stop(&mut frame, &mut task, 10).unwrap(),
+            RunStopReason::TaskStopped {
+                state: TaskState::Exited(3),
+                steps: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn kernel_loop_unmasks_events_drains_and_preempts_when_requested() {
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        frame.inject_events(EventMask::TIMER | EventMask::VIRTIO_BLK);
+
+        let mut task = test_task(1);
+        task.pending_events = EventMask::VIRTIO_NET;
+        let mut kloop = KernelLoop::new(
+            DefaultSyscallHandler,
+            DefaultPageFaultHandler,
+            TestEvents {
+                seen: Vec::new(),
+                disposition: EventDisposition::Preempt,
+            },
+        );
+
+        let expected = EventMask::TIMER | EventMask::VIRTIO_BLK | EventMask::VIRTIO_NET;
+        let stop = kloop.run_until_stop(&mut frame, &mut task, 5).unwrap();
+        assert_eq!(
+            stop,
+            RunStopReason::Preempted {
+                events: expected,
+                steps: 1,
+            }
+        );
+        assert_eq!(kloop.events.seen, vec![expected]);
+        assert!(frame.events_masked());
+        assert!(frame.take_pending_events().is_empty());
+        assert!(task.pending_events.is_empty());
+        assert!(task.is_runnable());
+    }
+
+    #[test]
+    fn kernel_loop_handles_run_user_einval_and_other_frame_errors() {
+        let mut kloop = KernelLoop::new(
+            DefaultSyscallHandler,
+            DefaultPageFaultHandler,
+            NoopEventHandler,
+        );
+        let bad_rip = 0xFFFF_8000_0000_0000;
+        let expected_fault = TaskState::Faulted {
+            fault_addr: bad_rip,
+            error_code: HvStatus::Einval.as_u64(),
+        };
+
+        for err in [
+            FrameError::from(HvStatus::Einval),
+            FrameError::Hypercall(HvStatus::Einval),
+        ] {
+            let mut task = test_task(1);
+            task.regs.rip = bad_rip;
+            let mut frame = ErrRunFrame::new(err);
+
+            let outcome = kloop.step_once(&mut frame, &mut task).unwrap();
+            assert_eq!(outcome, StepOutcome::Stopped(expected_fault));
+            assert_eq!(task.state, expected_fault);
+            assert!(frame.masked);
+        }
+
+        // Non-Einval frame errors propagate with events re-masked.
+        let mut task = test_task(1);
+        task.regs.rip = bad_rip;
+        let mut err_frame = ErrRunFrame::new(FrameError::Hypercall(HvStatus::Eio));
+        assert_eq!(
+            kloop.step_once(&mut err_frame, &mut task),
+            Err(FrameError::Hypercall(HvStatus::Eio))
+        );
+        assert!(err_frame.masked);
+    }
+
+    #[test]
+    fn kernel_loop_handles_page_faults_exceptions_unknown_exit_and_step_limit() {
+        let mut frame = MockFrame::default();
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_cb = Arc::clone(&seq);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                match seq_cb.fetch_add(1, Ordering::Relaxed) {
+                    0 => UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        vector: 14,
+                        fault_addr: 0x1234_5000,
+                        error_code: 0x6,
+                    },
+                    1 => UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        vector: 14,
+                        fault_addr: 0xDEAD_0000,
+                        error_code: 0x4,
+                    },
+                    2 => UserExitInfo {
+                        reason: UserExitReason::Exception as u32,
+                        vector: 6, // #UD
+                        fault_addr: 0,
+                        error_code: 0,
+                    },
+                    3 => UserExitInfo {
+                        reason: 99, // unknown exit reason
+                        vector: 0,
+                        fault_addr: 0,
+                        error_code: 0,
+                    },
+                    _ => {
+                        regs.rax = SYS_GETTID;
+                        UserExitInfo {
+                            reason: UserExitReason::Syscall as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        }
+                    }
+                }
+            })));
+
+        let mut task = test_task(1);
+        let mut kloop = KernelLoop::new(
+            TestSyscalls {
+                last_args: None,
+                seen_masked: false,
+            },
+            TestFaults {
+                resolve: true,
+                last_fault: None,
+            },
+            NoopEventHandler,
+        );
+
+        // Handled page fault leaves task runnable.
+        assert_eq!(
+            kloop.step_once(&mut frame, &mut task).unwrap(),
+            StepOutcome::PageFaultHandled {
+                fault_addr: 0x1234_5000,
+                error_code: 0x6,
+            }
+        );
+        assert!(task.is_runnable());
+        assert_eq!(kloop.page_faults.last_fault, Some((0x1234_5000, 0x6)));
+
+        // Fatal page fault marks task Faulted.
+        kloop.page_faults.resolve = false;
+        assert_eq!(
+            kloop.step_once(&mut frame, &mut task).unwrap(),
+            StepOutcome::PageFaultFatal {
+                fault_addr: 0xDEAD_0000,
+                error_code: 0x4,
+                errno: Errno::EFAULT,
+            }
+        );
+        assert_eq!(
+            task.state,
+            TaskState::Faulted {
+                fault_addr: 0xDEAD_0000,
+                error_code: 0x4,
+            }
+        );
+
+        // Architectural exception faults task safely.
+        task.state = TaskState::Runnable;
+        assert_eq!(
+            kloop.step_once(&mut frame, &mut task).unwrap(),
+            StepOutcome::Exception {
+                vector: 6,
+                fault_addr: 0,
+                error_code: 0,
+            }
+        );
+        assert!(task.is_terminal());
+
+        // Unknown exit reason returns Err(FrameError::InvalidState) with events re-masked.
+        task.state = TaskState::Runnable;
+        assert_eq!(
+            kloop.step_once(&mut frame, &mut task),
+            Err(FrameError::InvalidState)
+        );
+        assert!(frame.events_masked());
+
+        // Step limit terminates bounded loop cleanly.
+        task.state = TaskState::Runnable;
+        assert_eq!(
+            kloop.run_until_stop(&mut frame, &mut task, 3).unwrap(),
+            RunStopReason::StepLimitReached { steps: 3 }
+        );
+    }
 }
