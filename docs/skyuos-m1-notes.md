@@ -48,7 +48,18 @@ _Pending._
 
 ## FS03
 
-_Pending._
+- Branch: `gemini/FS03-sim-blockdev`
+- Scope (`crates/snapfs-sim`, `std`, `#![forbid(unsafe_code)]`, depends only on `snapfs-core`):
+  - `src/prng.rs`: deterministic `SeededRng` (`SplitMix64`) with `next_u64`, `next_bool`, bias-free rejection-sampled `gen_range_usize`, and Fisher-Yates `shuffle`.
+  - `src/blockdev.rs`: `OpKind`, `FaultTarget`, `FaultRule`, `FaultPlan` (per-kind 0-based `fail_{read,write,flush}_at`, custom `rules`, and configurable `partial_on_write_error`, defaulting to `false`), `PendingWrite`, `SubsetPolicy` (`DropAll`, `KeepAll`, `RandomSubset { seed }`), `CrashPoint`, `CrashRecorder`, and `SimBlockDev` implementing `snapfs_core::BlockIo`.
+  - `SimBlockDev` separates `durable` from volatile per-block `pending_writes`, overlays pending writes on reads, validates ranges via `validate_block_range`, keeps `durable` untouched on failed flushes (§7.1), supports `crash_power_loss`, non-destructive seeded `crash_with_subset`, `enumerate_write_boundary_images` (`KeepAll`), `enumerate_boundary_images`, and `image_at_crash_point`.
+  - `CrashRecorder` deduplicates durable images per flush/power-loss epoch so recording long sequences between flushes avoids copying the full disk on every write; toggling recording back on syncs a fresh baseline epoch.
+  - Unit tests cover read/write/flush and writeback visibility, bounds/alignment validation and `open_from_image`, `crash_power_loss`, deterministic/divergent `crash_with_subset`, crash replay at every write and flush boundary, injected read/write/flush faults, partial torn writes, and same-block reordering.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-sim`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-sim --no-deps --locked`
 
 ## FS04
 
