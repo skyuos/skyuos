@@ -10,6 +10,7 @@ pub mod blkptr;
 pub mod block_io;
 pub mod cache;
 pub mod codec;
+pub mod cow;
 pub mod dnode;
 pub mod machine;
 pub mod stream;
@@ -32,10 +33,14 @@ pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
 pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use codec::{
     decode_block, decode_from_io_block, encode_data_block, encode_indirect_block,
-    is_all_zero_block, logical_blake3_leaf, logical_blake3_ptr_entries, logical_blake3_with_domain,
-    phys_blake3_128, CodecError, EncodedBlock, DOMAIN_DNODE_BLOCK, DOMAIN_LEAF, DOMAIN_OBJSET_ROOT,
-    DOMAIN_PTR_BLOCK, LOGICAL_PTR_PROJECTION_LEN, LZ4_LEN_PREFIX, MAX_LZ4_COMPRESSED_BYTES,
-    MAX_LZ4_STORED_BYTES,
+    encode_indirect_block_into, is_all_zero_block, logical_blake3_leaf, logical_blake3_ptr_entries,
+    logical_blake3_with_domain, phys_blake3_128, CodecError, EncodedBlock, DOMAIN_DNODE_BLOCK,
+    DOMAIN_LEAF, DOMAIN_OBJSET_ROOT, DOMAIN_PTR_BLOCK, LOGICAL_PTR_PROJECTION_LEN, LZ4_LEN_PREFIX,
+    MAX_LZ4_COMPRESSED_BYTES, MAX_LZ4_STORED_BYTES,
+};
+pub use cow::{
+    canonical_nlevels, cow_punch_hole, cow_truncate, cow_write_block, cow_write_blocks,
+    BlockAllocError, BlockAllocator, CowCommit, CowCtx, CowError, CowFailure,
 };
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,

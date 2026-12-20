@@ -152,6 +152,73 @@ pub const VIRTIO_NET_TX_RING: ArenaRegion = ArenaRegion::new(0x0001_C000, 0x0000
 /// 4 KiB reserved trailing page within [`VIRTIO_QUEUE_META`].
 pub const VIRTIO_QUEUE_META_RESERVED: ArenaRegion = ArenaRegion::new(0x0001_F000, 0x0000_1000);
 
+/// Pinned Virtio 1.2 split-ring depth (design §5).
+pub const VRING_QUEUE_SIZE: usize = 256;
+
+/// Bitmask for modular split-ring indexing (`idx & VRING_RING_MASK`).
+pub const VRING_RING_MASK: u16 = 0xFF;
+
+/// Size in bytes of one Virtio 1.2 descriptor entry (`struct virtq_desc`).
+pub const VRING_DESC_SIZE: usize = 16;
+
+/// Size in bytes of one Virtio 1.2 used-ring element (`struct virtq_used_elem`).
+pub const VRING_USED_ELEM_SIZE: usize = 8;
+
+/// Required alignment in bytes for each 12 KiB Virtio queue slot base offset.
+pub const VRING_BASE_ALIGN: usize = 16;
+
+/// Byte offset of the descriptor table within a 12 KiB `VIRTIO_QUEUE_META` slot.
+pub const VRING_DESC_OFFSET: usize = 0x0000;
+
+/// Byte size of the 256-entry descriptor table (`256 * 16 = 4096` bytes).
+pub const VRING_DESC_TABLE_SIZE: usize = VRING_QUEUE_SIZE * VRING_DESC_SIZE;
+
+/// Byte offset of the available ring within a 12 KiB `VIRTIO_QUEUE_META` slot.
+///
+/// Placed on its own 4 KiB page (`+0x1000`) to satisfy Virtio alignment and avoid
+/// false sharing with the descriptor table and device-written used ring.
+pub const VRING_AVAIL_OFFSET: usize = 0x1000;
+
+/// Relative offset of `avail.flags` (`u16`) within the queue slot.
+pub const VRING_AVAIL_FLAGS_OFFSET: usize = VRING_AVAIL_OFFSET;
+
+/// Relative offset of `avail.idx` (`u16`) within the queue slot.
+pub const VRING_AVAIL_IDX_OFFSET: usize = VRING_AVAIL_OFFSET + 2;
+
+/// Relative offset of `avail.ring[0]` (`[u16; 256]`) within the queue slot.
+pub const VRING_AVAIL_RING_OFFSET: usize = VRING_AVAIL_OFFSET + 4;
+
+/// Relative offset of `avail.used_event` (`u16`) within the queue slot.
+pub const VRING_AVAIL_USED_EVENT_OFFSET: usize = VRING_AVAIL_RING_OFFSET + 2 * VRING_QUEUE_SIZE;
+
+/// Unpadded byte size of `struct virtq_avail` (`2 + 2 + 512 + 2 = 518` bytes).
+pub const VRING_AVAIL_SIZE: usize = 6 + 2 * VRING_QUEUE_SIZE;
+
+/// Byte offset of the used ring within a 12 KiB `VIRTIO_QUEUE_META` slot.
+///
+/// Placed on its own 4 KiB page (`+0x2000`) to satisfy Virtio 4-byte alignment
+/// and isolate device writes from the guest-written available ring.
+pub const VRING_USED_OFFSET: usize = 0x2000;
+
+/// Relative offset of `used.flags` (`u16`) within the queue slot.
+pub const VRING_USED_FLAGS_OFFSET: usize = VRING_USED_OFFSET;
+
+/// Relative offset of `used.idx` (`u16`) within the queue slot.
+pub const VRING_USED_IDX_OFFSET: usize = VRING_USED_OFFSET + 2;
+
+/// Relative offset of `used.ring[0]` (`[virtq_used_elem; 256]`) within the queue slot.
+pub const VRING_USED_RING_OFFSET: usize = VRING_USED_OFFSET + 4;
+
+/// Relative offset of `used.avail_event` (`u16`) within the queue slot.
+pub const VRING_USED_AVAIL_EVENT_OFFSET: usize =
+    VRING_USED_RING_OFFSET + VRING_USED_ELEM_SIZE * VRING_QUEUE_SIZE;
+
+/// Unpadded byte size of `struct virtq_used` (`2 + 2 + 2048 + 2 = 2054` bytes).
+pub const VRING_USED_SIZE: usize = 6 + VRING_USED_ELEM_SIZE * VRING_QUEUE_SIZE;
+
+/// Total byte size of each Virtio queue metadata slot (12 KiB = 3 × 4 KiB pages).
+pub const VRING_QUEUE_META_SIZE: usize = 0x3000;
+
 /// 3,968 KiB `virtio-blk` DMA data buffer area.
 pub const VIRTIO_BLK_DATA: ArenaRegion = ArenaRegion::new(0x0002_0000, 0x003E_0000);
 
@@ -257,6 +324,30 @@ const _: () = {
             + VIRTIO_QUEUE_META_RESERVED.len
             == VIRTIO_QUEUE_META.len
     );
+    assert!(VRING_QUEUE_SIZE == 256);
+    assert!(VRING_QUEUE_SIZE.is_power_of_two());
+    assert!(VRING_RING_MASK as usize == VRING_QUEUE_SIZE - 1);
+    assert!(VRING_DESC_OFFSET.is_multiple_of(VRING_BASE_ALIGN));
+    assert!(VRING_AVAIL_OFFSET.is_multiple_of(2));
+    assert!(VRING_AVAIL_IDX_OFFSET.is_multiple_of(2));
+    assert!(VRING_AVAIL_RING_OFFSET.is_multiple_of(2));
+    assert!(VRING_AVAIL_USED_EVENT_OFFSET.is_multiple_of(2));
+    assert!(VRING_USED_OFFSET.is_multiple_of(4));
+    assert!(VRING_USED_IDX_OFFSET.is_multiple_of(2));
+    assert!(VRING_USED_RING_OFFSET.is_multiple_of(4));
+    assert!(VRING_USED_AVAIL_EVENT_OFFSET.is_multiple_of(2));
+    assert!(VRING_DESC_TABLE_SIZE == 4096);
+    assert!(VRING_AVAIL_SIZE == 518);
+    assert!(VRING_USED_SIZE == 2054);
+    assert!(VRING_DESC_OFFSET + VRING_DESC_TABLE_SIZE <= VRING_AVAIL_OFFSET);
+    assert!(VRING_AVAIL_OFFSET + VRING_AVAIL_SIZE <= VRING_USED_OFFSET);
+    assert!(VRING_USED_OFFSET + VRING_USED_SIZE <= VRING_QUEUE_META_SIZE);
+    assert!(VIRTIO_BLK_RING.len == VRING_QUEUE_META_SIZE);
+    assert!(VIRTIO_NET_RX_RING.len == VRING_QUEUE_META_SIZE);
+    assert!(VIRTIO_NET_TX_RING.len == VRING_QUEUE_META_SIZE);
+    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_BLK_RING.offset, VRING_QUEUE_META_SIZE));
+    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_NET_RX_RING.offset, VRING_QUEUE_META_SIZE));
+    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_NET_TX_RING.offset, VRING_QUEUE_META_SIZE));
     assert!(STATIC_DMA_ARENA_SIZE.is_multiple_of(PAGE_SIZE as usize));
 };
 

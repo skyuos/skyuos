@@ -163,9 +163,10 @@ pub const TSS_SELECTOR: u16 = 0x28;
 
 /// Value for `IA32_STAR[47:32]`: `SYSCALL` loads `CS = 0x08`, `SS = 0x10`.
 pub const SYSCALL_STAR_KERNEL_BASE: u16 = HV_CODE64_SELECTOR;
-/// Value for `IA32_STAR[63:48]`: 64-bit `SYSRET` loads `SS = (0x10 + 8) | 3 = 0x1B`
-/// and `CS = (0x10 + 16) | 3 = 0x23`.
-pub const SYSRET_STAR_USER_BASE: u16 = 0x10;
+/// Value for `IA32_STAR[63:48]`: `0x13` (`0x10 | 3`) so 64-bit `SYSRET` loads
+/// `SS = 0x13 + 8 = 0x1B` and `CS = 0x13 + 16 = 0x23` with RPL `3` on both
+/// Intel (which ORs in `3`) and AMD SEV-SNP (which adds `8` without OR-ing RPL).
+pub const SYSRET_STAR_USER_BASE: u16 = 0x13;
 
 /// GDT descriptor: 64-bit supervisor code (`P=1, DPL=0, S=1, RX, A=1, L=1, G=1`).
 ///
@@ -1185,11 +1186,12 @@ const _: () = {
 
     // Selector / SYSRET invariants:
     //   STAR[47:32] = 0x08 -> SYSCALL CS=0x08, SS=0x10
-    //   STAR[63:48] = 0x10 -> SYSRET SS=(0x10+8)|3=0x1B, CS=(0x10+16)|3=0x23
+    //   STAR[63:48] = 0x13 -> SYSRET SS=0x13+8=0x1B, CS=0x13+16=0x23 (RPL 3 on AMD & Intel)
     assert!(SYSCALL_STAR_KERNEL_BASE == HV_CODE64_SELECTOR);
     assert!(HV_DATA_SELECTOR == SYSCALL_STAR_KERNEL_BASE + 8);
-    assert!(USER_DATA_SELECTOR == (SYSRET_STAR_USER_BASE + 8) | 3);
-    assert!(USER_CODE64_SELECTOR == (SYSRET_STAR_USER_BASE + 16) | 3);
+    assert!((SYSRET_STAR_USER_BASE & 3) == 3);
+    assert!(USER_DATA_SELECTOR == SYSRET_STAR_USER_BASE + 8);
+    assert!(USER_CODE64_SELECTOR == SYSRET_STAR_USER_BASE + 16);
     assert!(USER_CODE64_SELECTOR == USER_DATA_SELECTOR + 8);
     assert!((USER_DATA_SELECTOR & 3) == 3);
     assert!((USER_CODE64_SELECTOR & 3) == 3);
@@ -1355,8 +1357,9 @@ mod tests {
         assert_eq!(TSS_SELECTOR, 0x28);
 
         assert_eq!(HV_DATA_SELECTOR, SYSCALL_STAR_KERNEL_BASE + 8);
-        assert_eq!(USER_DATA_SELECTOR & !3, SYSRET_STAR_USER_BASE + 8);
-        assert_eq!(USER_CODE64_SELECTOR & !3, SYSRET_STAR_USER_BASE + 16);
+        assert_eq!(SYSRET_STAR_USER_BASE, 0x13);
+        assert_eq!(USER_DATA_SELECTOR, SYSRET_STAR_USER_BASE + 8);
+        assert_eq!(USER_CODE64_SELECTOR, SYSRET_STAR_USER_BASE + 16);
         assert_eq!(USER_CODE64_SELECTOR, USER_DATA_SELECTOR + 8);
         assert_eq!(USER_DATA_SELECTOR & 3, 3);
         assert_eq!(USER_CODE64_SELECTOR & 3, 3);

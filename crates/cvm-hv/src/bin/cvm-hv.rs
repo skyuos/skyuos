@@ -491,6 +491,8 @@ mod boot {
 
         // Link boot identity-mapped 1 GiB PDPT (supervisor-only, U/S=0) into hv_cr3[0] slot 0.
         let boot_pdpt_hpa = core::ptr::addr_of!(__boot_pdpt) as u64;
+        // Boot-smoke only: a live CPL3 SYSCALL overwrites kmain64's stack frames here;
+        // HV09 must point hv_stack_top at a dedicated private per-core stack before entering CPL3.
         let hv_stack_top = core::ptr::addr_of!(__boot_stack_top) as u64;
         let stub_va = core::ptr::addr_of!(hv04_fault_stub) as u64;
 
@@ -530,7 +532,7 @@ mod boot {
         let entry_area_pdpt_hpa =
             pt_mem.read_entry(hv_cr3_0, cvm_hv::entry_area::ENTRY_AREA_PML4_INDEX) & PTE_ADDR_MASK;
 
-        // Populate GDT, TSS64, IDT, and TrampolineMeta in core 0's backing frames.
+        // Populate GDT, TSS64, IDT, TrampolineMeta, and SYSCALL trampoline in core 0's backing frames.
         let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
         let tss = Tss64::for_entry_area();
         let handlers = IstHandlers {
@@ -550,6 +552,8 @@ mod boot {
 
         // Safety: backing frames are valid, 4 KiB-aligned, exclusively owned identity-mapped `.bss`.
         unsafe {
+            cvm_hv::syscall::install_trampoline(frames.trampoline_hpa)
+                .expect("install core 0 syscall trampoline");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
             core::ptr::write(tss_direct_va as *mut Tss64, tss);
             core::ptr::write(frames.idt_hpa as *mut Idt, idt);
@@ -838,15 +842,55 @@ mod boot {
         cvm_hv::halt_loop()
     }
 
+    fn init_core0_syscall() {
+        use cvm_hv::entry_area::ENTRY_AREA_TRAMPOLINE_VA;
+        use cvm_hv::syscall::{
+            configure_syscall_msrs, dispatch_hypercall, rdmsr, validate_sysret_frame,
+            HypercallRegs, HypercallResult, DEFAULT_IA32_STAR, EFER_NXE, EFER_SCE, IA32_EFER_MSR,
+            IA32_FMASK_MSR, IA32_LSTAR_MSR, IA32_STAR_MSR, RFLAGS_ALWAYS_1, RFLAGS_IF,
+            SYSCALL_FMASK,
+        };
+
+        // Safety: core 0 runs at CPL0 with HV04's GDT loaded and the trampoline
+        // already copied into ENTRY_AREA_TRAMPOLINE_VA's backing frame.
+        unsafe {
+            configure_syscall_msrs(ENTRY_AREA_TRAMPOLINE_VA)
+                .expect("configure core 0 syscall MSRs");
+            let efer = rdmsr(IA32_EFER_MSR);
+            assert_ne!(efer & EFER_SCE, 0);
+            assert_ne!(efer & EFER_NXE, 0);
+            assert_eq!(rdmsr(IA32_STAR_MSR), DEFAULT_IA32_STAR);
+            assert_eq!(rdmsr(IA32_LSTAR_MSR), ENTRY_AREA_TRAMPOLINE_VA);
+            assert_eq!(rdmsr(IA32_FMASK_MSR), SYSCALL_FMASK);
+        }
+
+        // Verify default dispatch returns Enosys and safe-return gate rejects bad frames.
+        assert_eq!(
+            dispatch_hypercall(&HypercallRegs::default()),
+            HypercallResult::status(HvStatus::Enosys)
+        );
+        assert_eq!(
+            validate_sysret_frame(0x4000, RFLAGS_IF | RFLAGS_ALWAYS_1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_sysret_frame(hv_abi::USER_VA_LIMIT, RFLAGS_IF | RFLAGS_ALWAYS_1),
+            Err(HvStatus::Einval)
+        );
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(_start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
         let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
+        init_core0_syscall();
         let (lapic, bsp_apic_id, topo) = init_core0_smp(hv_cr3_0, entry_area_pdpt_hpa);
 
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::SYSCALL_BANNER);
         cvm_hv::serial::write_str("\n");
 
         if topo.logical_cpus >= 2 {
