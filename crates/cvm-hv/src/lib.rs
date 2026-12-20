@@ -16,6 +16,7 @@ pub mod mmu_batch;
 pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
+pub mod run_user;
 pub mod scheduler;
 pub mod serial;
 pub mod smp;
@@ -69,6 +70,11 @@ pub use mmu_map::{
     TlbInvalidator, PCID_MASK,
 };
 pub use page_table::*;
+pub use run_user::{
+    decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
+    run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, PerCoreGuardTable,
+    RunUserResumeCtx, UserExitTrap, UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
+};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use scheduler::LapicQuantumTimer;
 pub use scheduler::{
@@ -113,6 +119,10 @@ pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
 /// Serial banner printed once Application Processor 1 completes bring-up and
 /// publishes a distinct APIC ID.
 pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
+
+/// Serial banner printed once the bare-metal `HV14` `RunUserAsid` trampoline
+/// completes live CPL3 `SYSCALL` and `#PF` round-trips back to `hv_cr3[0]`.
+pub const RUN_USER_BANNER: &str = "cvm-hv: run_user_asid cpl3 ok";
 
 /// Serial banner printed once `VcpuSharedState`, paravirtual TSC clock
 /// parameters, `SetTimer`/`EV_TIMER`, and `PollOrHalt` pass boot smoke checks.

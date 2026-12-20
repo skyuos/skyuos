@@ -826,6 +826,143 @@ impl IntentLogWriter {
         self.layout.log_blocks().saturating_sub(self.used_blocks)
     }
 
+    /// Initializes a writer positioned after replayed uncheckpointed records so
+    /// their ring slots remain protected from reuse until a TXG commit advances
+    /// the durable watermark past them.
+    ///
+    /// Starts with `key_committed = false` so callers must checkpoint the
+    /// replayed records and commit a fresh session `log_key` via
+    /// [`Self::rotate_and_commit_log_key`] before appending new records (§6.4).
+    pub fn from_replayed_records(
+        layout: PoolLayout,
+        watermark_seq: u64,
+        watermark_head_block: u64,
+        records: &[AppendedRecordMeta],
+    ) -> Result<Self, IntentLogError> {
+        let log_blocks = layout.log_blocks();
+        if watermark_head_block >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: watermark_head_block,
+                log_blocks,
+            });
+        }
+        let mut cursor_block = watermark_head_block;
+        let mut next_seq = watermark_seq;
+        let mut used_blocks = 0u64;
+        let mut in_flight = VecDeque::with_capacity(records.len());
+        for meta in records {
+            if meta.seq != next_seq {
+                return Err(IntentLogError::InvalidWatermark {
+                    seq: meta.seq,
+                    head_block: meta.start_block,
+                });
+            }
+            if meta.start_block != cursor_block {
+                return Err(IntentLogError::StartBlockMismatch {
+                    found: meta.start_block,
+                    expected: cursor_block,
+                });
+            }
+            if meta.len_blocks == 0 {
+                return Err(IntentLogError::InvalidLenBlocks {
+                    len_blocks: 0,
+                    expected: 1,
+                });
+            }
+            used_blocks = used_blocks
+                .checked_add(meta.len_blocks)
+                .filter(|&u| u <= log_blocks)
+                .ok_or(IntentLogError::LogRingFull {
+                    needed_blocks: meta.len_blocks,
+                    free_blocks: log_blocks.saturating_sub(used_blocks),
+                })?;
+            next_seq = next_seq.checked_add(1).ok_or(IntentLogError::SeqOverflow)?;
+            cursor_block = (cursor_block + meta.len_blocks) % log_blocks;
+            in_flight.push_back(*meta);
+        }
+        Ok(Self {
+            layout,
+            log_key: [0u8; LOG_KEY_LEN],
+            key_committed: false,
+            failed: false,
+            watermark_seq,
+            watermark_head_block,
+            write_head_block: cursor_block,
+            next_seq,
+            used_blocks,
+            in_flight,
+        })
+    }
+
+    /// Returns `true` if ring slot `slot` is strictly below the durable watermark
+    /// and may be safely overwritten by a future append.
+    pub fn is_slot_reusable(&self, slot: u64) -> Result<bool, IntentLogError> {
+        let log_blocks = self.layout.log_blocks();
+        if slot >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: slot,
+                log_blocks,
+            });
+        }
+        if self.used_blocks == 0 {
+            return Ok(true);
+        }
+        if self.used_blocks >= log_blocks {
+            return Ok(false);
+        }
+        let wm = self.watermark_head_block;
+        let dist = if slot >= wm {
+            slot - wm
+        } else {
+            log_blocks - (wm - slot)
+        };
+        Ok(dist >= self.used_blocks)
+    }
+
+    /// Verifies that every ring slot in `[start_block, start_block + len_blocks)`
+    /// (wrapping modulo `layout.log_blocks()`) lies strictly below the durable
+    /// watermark and may be safely reused.
+    pub fn check_range_reusable(
+        &self,
+        start_block: u64,
+        len_blocks: u64,
+    ) -> Result<(), IntentLogError> {
+        let log_blocks = self.layout.log_blocks();
+        if start_block >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: start_block,
+                log_blocks,
+            });
+        }
+        if len_blocks == 0 {
+            return Ok(());
+        }
+        let free_blocks = self.free_blocks();
+        if len_blocks > free_blocks {
+            return Err(IntentLogError::LogRingFull {
+                needed_blocks: len_blocks,
+                free_blocks,
+            });
+        }
+        if self.used_blocks == 0 {
+            return Ok(());
+        }
+        let wm = self.watermark_head_block;
+        let start_dist = if start_block >= wm {
+            start_block - wm
+        } else {
+            log_blocks - (wm - start_block)
+        };
+        let end_dist = start_dist.checked_add(len_blocks);
+        if start_dist < self.used_blocks || end_dist.is_none_or(|e| e > log_blocks) {
+            return Err(IntentLogError::LogRingFull {
+                needed_blocks: len_blocks,
+                free_blocks,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `true` if uncheckpointed records exist at or above `watermark_seq`.
     #[inline]
     pub fn has_uncheckpointed_records(&self) -> bool {
@@ -846,12 +983,14 @@ impl IntentLogWriter {
         }
     }
 
-    /// Rotates to `new_key` and durably commits it into the pool's uberblock
-    /// (`tree blocks -> FLUSH -> uberblock -> FLUSH`) before enabling appends.
+    /// Zeroes and flushes the free intent-log ring, rotates to `new_key`, and
+    /// durably commits it into the pool's uberblock
+    /// (`ring zero -> FLUSH -> tree blocks -> FLUSH -> uberblock -> FLUSH`)
+    /// before enabling appends.
     ///
     /// Rejects all-zero keys and refuses rotation while uncheckpointed records
-    /// remain in the ring (to avoid invalidating unapplied records under the
-    /// old key).
+    /// remain in the ring (to avoid invalidating or erasing unapplied records
+    /// under the old key).
     pub fn rotate_and_commit_log_key(
         &mut self,
         pool: &mut Pool,
@@ -864,6 +1003,9 @@ impl IntentLogWriter {
         if pool.layout() != &self.layout {
             return Err(IntentLogError::LayoutMismatch);
         }
+        if io.num_blocks() != self.layout.total_blocks() {
+            return Err(IntentLogError::LayoutMismatch);
+        }
         if is_zero_key(&new_key) {
             return Err(IntentLogError::ZeroLogKey);
         }
@@ -874,6 +1016,33 @@ impl IntentLogWriter {
         // Invalidate the current session key before attempting the commit so a
         // failed commit can never leave appends enabled under an uncommitted key.
         self.key_committed = false;
+
+        // Zero every free ring slot and flush before committing the new session
+        // key so stale records from an earlier session can never appear at the
+        // tail of the new session's log and cause a false `MacMismatch` during
+        // clean replay (§6.4). Safe because `has_uncheckpointed_records()` is
+        // guaranteed `false` above.
+        const ZERO_CHUNK_BLOCKS: usize = 16;
+        let log_blocks = self.layout.log_blocks();
+        let chunk_blocks = (log_blocks as usize).min(ZERO_CHUNK_BLOCKS);
+        let zero_buf = vec![0u8; chunk_blocks * BLOCK_SIZE];
+        let log_start = self.layout.log_start().get();
+        let mut offset = 0u64;
+        while offset < log_blocks {
+            let count = (log_blocks - offset).min(chunk_blocks as u64);
+            let bytes = (count as usize) * BLOCK_SIZE;
+            if let Err(io_err) =
+                io.write_blocks(BlockId::new(log_start + offset), &zero_buf[..bytes])
+            {
+                self.latch_failed(pool);
+                return Err(IntentLogError::Io(io_err));
+            }
+            offset += count;
+        }
+        if let Err(io_err) = io.flush() {
+            self.latch_failed(pool);
+            return Err(IntentLogError::Io(io_err));
+        }
 
         if let Err(err) = pool.set_log_key(new_key) {
             if pool.state() == VolumeState::Failed {
@@ -1098,13 +1267,7 @@ impl IntentLogWriter {
             .ok_or(IntentLogError::SeqOverflow)?;
 
         // Strictly refuse overwriting any block at or past the durable watermark.
-        let free_blocks = self.free_blocks();
-        if total_blocks > free_blocks {
-            return Err(IntentLogError::LogRingFull {
-                needed_blocks: total_blocks,
-                free_blocks,
-            });
-        }
+        self.check_range_reusable(self.write_head_block, total_blocks)?;
 
         let total_bytes = usize::try_from(total_blocks)
             .ok()
@@ -1877,13 +2040,26 @@ mod tests {
         let mut pool = Pool::new_empty(layout, [0; LOG_KEY_LEN], 16).unwrap();
         let mut writer = IntentLogWriter::new(layout, 0, 0).unwrap();
 
+        // Failing the ring-zero flush latches VolumeState::Failed with Io(_).
         io.fail_flush_at = Some(0);
         let err = writer
             .rotate_and_commit_log_key(&mut pool, &mut io, key, 100, false)
             .unwrap_err();
-        assert!(matches!(err, IntentLogError::Txg(_)));
+        assert!(matches!(err, IntentLogError::Io(BlockIoError::IoError)));
         assert!(!writer.is_key_committed());
         assert_eq!(pool.state(), VolumeState::Failed);
+
+        // Failing the TXG barrier flush after ring-zero flush latches Failed with Txg(_).
+        let mut io_txg = RecordingFaultIo::new(layout.total_blocks());
+        let mut pool_txg = Pool::new_empty(layout, [0; LOG_KEY_LEN], 16).unwrap();
+        let mut writer_txg = IntentLogWriter::new(layout, 0, 0).unwrap();
+        io_txg.fail_flush_at = Some(1);
+        let err_txg = writer_txg
+            .rotate_and_commit_log_key(&mut pool_txg, &mut io_txg, key, 100, false)
+            .unwrap_err();
+        assert!(matches!(err_txg, IntentLogError::Txg(_)));
+        assert!(!writer_txg.is_key_committed());
+        assert_eq!(pool_txg.state(), VolumeState::Failed);
 
         // Fresh pool: empty group returns AppendOutcome::Empty without I/O.
         let mut io2 = RecordingFaultIo::new(layout.total_blocks());

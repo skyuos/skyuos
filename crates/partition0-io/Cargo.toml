@@ -7,8 +7,10 @@ license.workspace = true
 [features]
 default = []
 test-console = ["p0-frame/test-console"]
+dual-check-crypto = []
 
 [dependencies]
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 blake3 = { version = "1", default-features = false }
 ckpt-types = { path = "../ckpt-types" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }

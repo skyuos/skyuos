@@ -548,6 +548,8 @@ mod boot {
                 .expect("install core 0 syscall trampoline");
             let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
                 .expect("install core 0 exception stubs");
+            cvm_hv::run_user::arch::install_run_user_trampoline(frames.trampoline_hpa)
+                .expect("install core 0 run_user trampoline");
             let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 0 exception IDT");
@@ -1001,6 +1003,503 @@ mod boot {
         );
     }
 
+    const USER_SMOKE_FRAMES: usize = 6; // PML4 + PDPT + PD + PT + code + stack
+    static USER_SMOKE_PAGES: StaticPageBuf<USER_SMOKE_FRAMES> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; USER_SMOKE_FRAMES],
+    ));
+
+    struct FixedSmokePtMem {
+        base: FrameId,
+        next: usize,
+        live: [u16; USER_SMOKE_FRAMES],
+    }
+
+    impl FixedSmokePtMem {
+        fn new(base: FrameId) -> Self {
+            Self {
+                base,
+                next: 0,
+                live: [0; USER_SMOKE_FRAMES],
+            }
+        }
+
+        fn idx(&self, hpa: FrameId) -> usize {
+            ((hpa - self.base) / PAGE_SIZE) as usize
+        }
+    }
+
+    impl PageTableMemory for FixedSmokePtMem {
+        fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+            if self.next >= 4 {
+                return Err(HvStatus::Enomem);
+            }
+            let hpa = self.base + (self.next as u64) * PAGE_SIZE;
+            self.live[self.next] = 0;
+            self.next += 1;
+            // Safety: identity-mapped `.bss` buffer owned exclusively by core 0.
+            unsafe {
+                core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_SIZE as usize);
+            }
+            Ok(hpa)
+        }
+
+        fn free_frame(&mut self, _frame_hpa: FrameId) {}
+
+        fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
+            // Safety: table_hpa is an aligned frame inside USER_SMOKE_PAGES.
+            unsafe { *(table_hpa as *const u64).add(index) }
+        }
+
+        fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
+            // Safety: table_hpa is an aligned frame inside USER_SMOKE_PAGES.
+            unsafe {
+                *(table_hpa as *mut u64).add(index) = entry;
+            }
+        }
+
+        fn live_count(&self, table_hpa: FrameId) -> u16 {
+            self.live[self.idx(table_hpa)]
+        }
+
+        fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+            let idx = self.idx(table_hpa);
+            self.live[idx] = count;
+        }
+    }
+
+    fn enable_xsave_sse_core0() {
+        use cvm_hv::context_switch::{XCR0_SSE, XCR0_X87};
+
+        let ecx: u32;
+        // Safety: CPUID leaf 1 is architecturally safe on x86-64.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 1u32 => _,
+                out("ecx") ecx,
+                out("edx") _,
+                options(nomem, preserves_flags),
+            );
+        }
+        assert_ne!(ecx & (1 << 26), 0, "QEMU CPU must advertise XSAVE");
+
+        // Safety: running at CPL0 on core 0. Clear CR0.EM/TS, set CR0.MP,
+        // enable CR4.OSFXSR | OSXMMEXCPT | OSXSAVE, and set XCR0 = X87 | SSE.
+        unsafe {
+            let mut cr0: u64;
+            core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            cr0 = (cr0 & !((1 << 2) | (1 << 3))) | (1 << 1);
+            core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            cr4 |= (1 << 9) | (1 << 10) | (1 << 18);
+            core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+
+            let xcr0 = XCR0_X87 | XCR0_SSE;
+            core::arch::asm!(
+                "xsetbv",
+                in("ecx") 0u32,
+                in("eax") xcr0 as u32,
+                in("edx") (xcr0 >> 32) as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    fn read_u64_le_at(bytes: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    }
+
+    fn write_xmm0_raw(pair: &[u64; 2]) {
+        // Safety: CR4.OSFXSR is enabled before calling this helper.
+        unsafe {
+            core::arch::asm!(
+                "movdqu xmm0, [{ptr}]",
+                ptr = in(reg) pair.as_ptr(),
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+    }
+
+    fn read_xmm0_raw() -> [u64; 2] {
+        let mut out = [0u64; 2];
+        // Safety: CR4.OSFXSR is enabled before calling this helper.
+        unsafe {
+            core::arch::asm!(
+                "movdqu [{ptr}], xmm0",
+                ptr = in(reg) out.as_mut_ptr(),
+                options(nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    struct StaticXsaveBuf(UnsafeCell<core::mem::MaybeUninit<cvm_hv::context_switch::XsaveArea>>);
+    // Safety: accessed exclusively by core 0 during boot smoke testing.
+    unsafe impl Sync for StaticXsaveBuf {}
+    static SMOKE_USER_XSAVE: StaticXsaveBuf =
+        StaticXsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+    static SMOKE_OUT_XSAVE: StaticXsaveBuf =
+        StaticXsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+
+    fn mask_legacy_pic() {
+        // SeaBIOS leaves the legacy 8259A PIC unmasked with IRQ0 mapped to
+        // vector 0x08 (colliding with #DF in long mode). Mask both PICs before
+        // entering CPL3 with RFLAGS.IF = 1.
+        // Safety: writing 0xFF to master/slave PIC IMR ports (0x21/0xA1) at CPL0.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0x21u16,
+                in("al") 0xFFu8,
+                options(nomem, nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0xA1u16,
+                in("al") 0xFFu8,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    fn read_mxcsr_raw() -> u32 {
+        let mut out = 0u32;
+        // Safety: CR4.OSFXSR is enabled before calling this helper.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr [{ptr}]",
+                ptr = in(reg) &mut out,
+                options(nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    fn test_core0_run_user_asid(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
+        use cvm_hv::address_space::AsidRoot;
+        use cvm_hv::context_switch::{
+            HardwareMsrBackend, SavedGprs, SegmentBases, XsaveConfig, XCR0_SSE, XCR0_X87,
+        };
+        use cvm_hv::entry_area::{link_entry_area, USER_CODE64_SELECTOR};
+        use cvm_hv::page_table::PageTableRoot;
+        use cvm_hv::run_user::arch::execute_user_asid_via_trampoline;
+        use cvm_hv::syscall::{RFLAGS_ALWAYS_1, RFLAGS_IF};
+        use hv_abi::{ProtFlags, UserExitReason};
+
+        const USER_CODE_VA: u64 = 0x0040_0000;
+        const USER_PF_VA: u64 = 0x0040_0100;
+        const USER_STACK_VA: u64 = 0x0040_1000;
+        const USER_STACK_RSP: u64 = USER_STACK_VA + 0xF00;
+        const FAULT_TARGET_VA: u64 = 0x0050_0040;
+        const FXSAVE_OFF_FCW: usize = 0x00;
+        const FXSAVE_OFF_MXCSR: usize = 0x18;
+        const FXSAVE_OFF_MXCSR_MASK: usize = 0x1C;
+        const FXSAVE_OFF_XMM0: usize = 0xA0;
+        const FXSAVE_OFF_XMM1: usize = 0xB0;
+        const FXSAVE_OFF_XMM2: usize = 0xC0;
+        const XSAVE_OFF_XSTATE_BV: usize = 512;
+        const HV_FS_SENTINEL: u64 = 0x0000_0000_0070_1111;
+        const HV_GS_SENTINEL: u64 = 0x0000_0000_0070_2222;
+        const HV_XMM0_SENTINEL: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        const HV_MXCSR_SENTINEL: u32 = 0x1F80;
+        const USER_FS_BASE: u64 = 0x0000_0000_0080_ABCD;
+        const USER_GS_BASE: u64 = 0x0000_0000_0081_EF01;
+        const USER_XMM0_INIT: [u64; 2] = [0x0102_0304_0506_0708, 0x1112_1314_1516_1718];
+        const USER_XMM1_DELTA: u64 = 0xA5A5_5A5A_DEAD_BEEF;
+        const USER_XMM2_SYSCALL: u64 = 0x0F1E_2D3C_4B5A_6978;
+        const USER_MXCSR_SYSCALL: u32 = 0x3FA0; // RC=round-down, PE=1
+        const USER_XMM2_PF: u64 = 0x7766_5544_3322_1100;
+        const USER_MXCSR_PF: u32 = 0x5FA1; // RC=round-up, PE=1, IE=1
+
+        mask_legacy_pic();
+        enable_xsave_sse_core0();
+
+        let base = USER_SMOKE_PAGES.0.get() as u64;
+        let code_hpa = base + 4 * PAGE_SIZE;
+        let stack_hpa = base + 5 * PAGE_SIZE;
+
+        // Build a minimal user-ASID root with zero mapping of cvm-hv .text/.bss.
+        let mut pt_mem = FixedSmokePtMem::new(base);
+        let user_pml4 = pt_mem.alloc_zeroed_frame().expect("alloc user PML4");
+        link_entry_area(&mut pt_mem, user_pml4, entry_area_pdpt_hpa)
+            .expect("link entry area into user PML4");
+
+        PageTableRoot::map_4k(
+            &mut pt_mem,
+            user_pml4,
+            USER_CODE_VA,
+            code_hpa,
+            ProtFlags::READ.union(ProtFlags::EXEC),
+        )
+        .expect("map user code page");
+        PageTableRoot::map_4k(
+            &mut pt_mem,
+            user_pml4,
+            USER_STACK_VA,
+            stack_hpa,
+            ProtFlags::READ.union(ProtFlags::WRITE),
+        )
+        .expect("map user stack page");
+        verify_entry_area_invariants(&pt_mem, user_pml4)
+            .expect("verify user root entry area invariants");
+
+        // Write tiny CPL3 test snippets into the user code page:
+        //   +0x000: mutate rbx/rbp/r12..r15 + eax/edi + xmm0/xmm1/xmm2 + mxcsr, then syscall
+        //   +0x100: mutate rbx/rbp/rdi/rsi/rdx/r12/r13 + xmm0/xmm1/xmm2 + mxcsr, then #PF
+        let delta = USER_XMM1_DELTA.to_le_bytes();
+        let x2s = USER_XMM2_SYSCALL.to_le_bytes();
+        let mxs = USER_MXCSR_SYSCALL.to_le_bytes();
+        let syscall_code: [u8; 92] = [
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 0x2A
+            0xBF, 0x34, 0x12, 0x00, 0x00, // mov edi, 0x1234
+            0xBB, 0xB1, 0xB2, 0xB3, 0xB4, // mov ebx, 0xB4B3B2B1
+            0xBD, 0xC1, 0xC2, 0xC3, 0xC4, // mov ebp, 0xC4C3C2C1
+            0x41, 0xBC, 0xD1, 0xD2, 0xD3, 0xD4, // mov r12d, 0xD4D3D2D1
+            0x41, 0xBD, 0xE1, 0xE2, 0xE3, 0xE4, // mov r13d, 0xE4E3E2E1
+            0x41, 0xBE, 0xF1, 0xF2, 0xF3, 0xF4, // mov r14d, 0xF4F3F2F1
+            0x41, 0xBF, 0x11, 0x22, 0x33, 0x44, // mov r15d, 0x44332211
+            0x49, 0xB8, delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6],
+            delta[7], // movabs r8, USER_XMM1_DELTA
+            0x66, 0x49, 0x0F, 0x6E, 0xC8, // movq xmm1, r8
+            0x66, 0x0F, 0xD4, 0xC1, // paddq xmm0, xmm1
+            0x49, 0xB9, x2s[0], x2s[1], x2s[2], x2s[3], x2s[4], x2s[5], x2s[6],
+            x2s[7], // movabs r9, USER_XMM2_SYSCALL
+            0x66, 0x49, 0x0F, 0x6E, 0xD1, // movq xmm2, r9
+            0xC7, 0x04, 0x24, mxs[0], mxs[1], mxs[2], mxs[3], // mov dword [rsp], mxcsr
+            0x0F, 0xAE, 0x14, 0x24, // ldmxcsr [rsp]
+            0x0F, 0x05, // syscall
+            0xCC, // pad check
+        ];
+        let x2p = USER_XMM2_PF.to_le_bytes();
+        let mxp = USER_MXCSR_PF.to_le_bytes();
+        let pf_code: [u8; 87] = [
+            0xBB, 0x11, 0x00, 0x00, 0x00, // mov ebx, 0x11
+            0xBD, 0x22, 0x00, 0x00, 0x00, // mov ebp, 0x22
+            0xBF, 0x33, 0x00, 0x00, 0x00, // mov edi, 0x33
+            0xBE, 0x44, 0x00, 0x00, 0x00, // mov esi, 0x44
+            0xBA, 0x55, 0x00, 0x00, 0x00, // mov edx, 0x55
+            0x41, 0xBC, 0x66, 0x00, 0x00, 0x00, // mov r12d, 0x66
+            0x41, 0xBD, 0x77, 0x00, 0x00, 0x00, // mov r13d, 0x77
+            0x49, 0xB8, delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6],
+            delta[7], // movabs r8, USER_XMM1_DELTA
+            0x66, 0x49, 0x0F, 0x6E, 0xC8, // movq xmm1, r8
+            0x66, 0x0F, 0xD4, 0xC1, // paddq xmm0, xmm1
+            0x49, 0xB9, x2p[0], x2p[1], x2p[2], x2p[3], x2p[4], x2p[5], x2p[6],
+            x2p[7], // movabs r9, USER_XMM2_PF
+            0x66, 0x49, 0x0F, 0x6E, 0xD1, // movq xmm2, r9
+            0xC7, 0x04, 0x24, mxp[0], mxp[1], mxp[2], mxp[3], // mov dword [rsp], mxcsr
+            0x0F, 0xAE, 0x14, 0x24, // ldmxcsr [rsp]
+            0xB8, 0x40, 0x00, 0x50, 0x00, // mov eax, 0x0050_0040
+        ];
+        let pf_fault_insn: [u8; 3] = [0x48, 0x8B, 0x00]; // mov rax, [rax]
+                                                         // Safety: code_hpa and stack_hpa are identity-mapped `.bss` pages owned by core 0.
+        unsafe {
+            core::ptr::write_bytes(code_hpa as *mut u8, 0xCC, PAGE_SIZE as usize);
+            core::ptr::write_bytes(stack_hpa as *mut u8, 0, PAGE_SIZE as usize);
+            core::ptr::copy_nonoverlapping(
+                syscall_code.as_ptr(),
+                code_hpa as *mut u8,
+                syscall_code.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                pf_code.as_ptr(),
+                (code_hpa + 0x100) as *mut u8,
+                pf_code.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                pf_fault_insn.as_ptr(),
+                (code_hpa + 0x100 + pf_code.len() as u64) as *mut u8,
+                pf_fault_insn.len(),
+            );
+        }
+
+        let user_root = AsidRoot {
+            asid: 1,
+            pcid: 1,
+            root_hpa: user_pml4,
+        };
+        let xsave_cfg = XsaveConfig::sse_default();
+        // Safety: core 0 owns SMOKE_USER_XSAVE and SMOKE_OUT_XSAVE exclusively in `.bss`.
+        let (user_xsave, out_xsave) = unsafe {
+            let u = (*SMOKE_USER_XSAVE.0.get()).assume_init_mut();
+            let o = (*SMOKE_OUT_XSAVE.0.get()).assume_init_mut();
+            let ub = u.as_bytes_mut();
+            ub[FXSAVE_OFF_FCW..FXSAVE_OFF_FCW + 2].copy_from_slice(&0x037Fu16.to_le_bytes());
+            ub[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4].copy_from_slice(&0x1F80u32.to_le_bytes());
+            ub[FXSAVE_OFF_MXCSR_MASK..FXSAVE_OFF_MXCSR_MASK + 4]
+                .copy_from_slice(&0xFFFFu32.to_le_bytes());
+            ub[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+                .copy_from_slice(&(XCR0_X87 | XCR0_SSE).to_le_bytes());
+            ub[FXSAVE_OFF_XMM0..FXSAVE_OFF_XMM0 + 8]
+                .copy_from_slice(&USER_XMM0_INIT[0].to_le_bytes());
+            ub[FXSAVE_OFF_XMM0 + 8..FXSAVE_OFF_XMM0 + 16]
+                .copy_from_slice(&USER_XMM0_INIT[1].to_le_bytes());
+            (u, o)
+        };
+
+        let user_segments = SegmentBases {
+            fs_base: USER_FS_BASE,
+            gs_base: USER_GS_BASE,
+            kernel_gs_base: 0,
+        };
+        let hv_segments = SegmentBases {
+            fs_base: HV_FS_SENTINEL,
+            gs_base: HV_GS_SENTINEL,
+            kernel_gs_base: 0,
+        };
+
+        // Safety: core 0 runs at CPL0 with SSE/XSAVE enabled.
+        let mut msr = unsafe { HardwareMsrBackend::new() };
+        hv_segments
+            .restore(&mut msr)
+            .expect("seed HV segment bases");
+        write_xmm0_raw(&HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
+
+        // 1. Live CPL3 SYSCALL round-trip with ALL callee-saved GPRs + RIP/RFLAGS
+        //    + FS/GS + pre-Rust XSAVE64 (XMM0/XMM1/XMM2/MXCSR) capture.
+        let entry_gprs =
+            SavedGprs::new_user_entry(USER_CODE_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
+        let exit = unsafe {
+            execute_user_asid_via_trampoline(
+                user_root,
+                &entry_gprs,
+                &user_segments,
+                user_xsave,
+                out_xsave,
+                &xsave_cfg,
+            )
+        }
+        .expect("HV14 QEMU SYSCALL round-trip");
+        // Safety: reading CR3 at CPL0.
+        assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
+        assert_eq!(SegmentBases::save(&msr), hv_segments);
+        assert_eq!(read_xmm0_raw(), HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
+
+        let expected_next_rip = USER_CODE_VA + (syscall_code.len() - 1) as u64;
+        assert_eq!(exit.reason, UserExitReason::Syscall);
+        assert_eq!(exit.gprs.rax, 0x2A);
+        assert_eq!(exit.gprs.rdi, 0x1234);
+        assert_eq!(exit.gprs.rbx, 0xB4B3_B2B1);
+        assert_eq!(exit.gprs.rbp, 0xC4C3_C2C1);
+        assert_eq!(exit.gprs.r12, 0xD4D3_D2D1);
+        assert_eq!(exit.gprs.r13, 0xE4E3_E2E1);
+        assert_eq!(exit.gprs.r14, 0xF4F3_F2F1);
+        assert_eq!(exit.gprs.r15, 0x4433_2211);
+        assert_eq!(exit.gprs.rcx, expected_next_rip);
+        assert_eq!(exit.gprs.rip, expected_next_rip);
+        assert_eq!(exit.gprs.r11, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        assert_eq!(exit.gprs.rflags, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        assert_eq!(exit.gprs.rsp, USER_STACK_RSP);
+        let user_regs = exit
+            .gprs
+            .to_user_regs(exit.segments.fs_base, exit.segments.gs_base);
+        assert_eq!(user_regs.rip, expected_next_rip);
+        assert_eq!(user_regs.rflags, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        assert_eq!(exit.segments.fs_base, USER_FS_BASE);
+        assert_eq!(exit.segments.gs_base, USER_GS_BASE);
+        let bytes = out_xsave.as_bytes();
+        assert_eq!(
+            u32::from_le_bytes([
+                bytes[FXSAVE_OFF_MXCSR],
+                bytes[FXSAVE_OFF_MXCSR + 1],
+                bytes[FXSAVE_OFF_MXCSR + 2],
+                bytes[FXSAVE_OFF_MXCSR + 3],
+            ]),
+            USER_MXCSR_SYSCALL
+        );
+        assert_eq!(
+            read_u64_le_at(bytes, FXSAVE_OFF_XMM0),
+            USER_XMM0_INIT[0].wrapping_add(USER_XMM1_DELTA)
+        );
+        assert_eq!(
+            read_u64_le_at(bytes, FXSAVE_OFF_XMM0 + 8),
+            USER_XMM0_INIT[1]
+        );
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM1), USER_XMM1_DELTA);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM1 + 8), 0);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM2), USER_XMM2_SYSCALL);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM2 + 8), 0);
+
+        // 2. Live CPL3 #PF round-trip verifying ALL live mutated GPRs + CR2
+        //    + FS/GS + pre-Rust XSAVE64 (XMM0/XMM1/XMM2/MXCSR) capture.
+        let pf_gprs =
+            SavedGprs::new_user_entry(USER_PF_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
+        let pf_exit = unsafe {
+            execute_user_asid_via_trampoline(
+                user_root,
+                &pf_gprs,
+                &user_segments,
+                user_xsave,
+                out_xsave,
+                &xsave_cfg,
+            )
+        }
+        .expect("HV14 QEMU #PF round-trip");
+        // Safety: reading CR3 at CPL0.
+        assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
+        assert_eq!(SegmentBases::save(&msr), hv_segments);
+        assert_eq!(read_xmm0_raw(), HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
+
+        assert_eq!(pf_exit.reason, UserExitReason::PageFault);
+        assert_eq!(pf_exit.frame.cr2, FAULT_TARGET_VA);
+        assert_eq!(pf_exit.frame.error_code, 0x4); // P=0, W=0, U=1
+        assert_eq!(pf_exit.gprs.rax, FAULT_TARGET_VA);
+        assert_eq!(pf_exit.gprs.rbx, 0x11);
+        assert_eq!(pf_exit.gprs.rbp, 0x22);
+        assert_eq!(pf_exit.gprs.rdi, 0x33);
+        assert_eq!(pf_exit.gprs.rsi, 0x44);
+        assert_eq!(pf_exit.gprs.rdx, 0x55);
+        assert_eq!(pf_exit.gprs.r12, 0x66);
+        assert_eq!(pf_exit.gprs.r13, 0x77);
+        assert_eq!(pf_exit.segments.fs_base, USER_FS_BASE);
+        assert_eq!(pf_exit.segments.gs_base, USER_GS_BASE);
+        let pf_bytes = out_xsave.as_bytes();
+        assert_eq!(
+            u32::from_le_bytes([
+                pf_bytes[FXSAVE_OFF_MXCSR],
+                pf_bytes[FXSAVE_OFF_MXCSR + 1],
+                pf_bytes[FXSAVE_OFF_MXCSR + 2],
+                pf_bytes[FXSAVE_OFF_MXCSR + 3],
+            ]),
+            USER_MXCSR_PF
+        );
+        assert_eq!(
+            read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM0),
+            USER_XMM0_INIT[0].wrapping_add(USER_XMM1_DELTA)
+        );
+        assert_eq!(
+            read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM0 + 8),
+            USER_XMM0_INIT[1]
+        );
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM1), USER_XMM1_DELTA);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM1 + 8), 0);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM2), USER_XMM2_PF);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM2 + 8), 0);
+
+        SegmentBases::zeroed()
+            .restore(&mut msr)
+            .expect("restore zero HV segment bases");
+        assert_eq!(USER_CODE64_SELECTOR, 0x23);
+    }
+
     static CORE0_SHARED_STATE: cvm_hv::events_timer::AtomicVcpuSharedState =
         cvm_hv::events_timer::AtomicVcpuSharedState::new();
 
@@ -1096,6 +1595,10 @@ mod boot {
         cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::SYSCALL_BANNER);
+        cvm_hv::serial::write_str("\n");
+
+        test_core0_run_user_asid(hv_cr3_0, entry_area_pdpt_hpa);
+        cvm_hv::serial::write_str(cvm_hv::RUN_USER_BANNER);
         cvm_hv::serial::write_str("\n");
 
         if topo.logical_cpus >= 2 {
