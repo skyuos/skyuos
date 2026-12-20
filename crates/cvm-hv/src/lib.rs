@@ -11,6 +11,7 @@ pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
+pub mod measured_p0;
 pub mod mmu_batch;
 pub mod mmu_map;
 pub mod page_table;
@@ -51,6 +52,13 @@ pub use events_timer::{
     TscScale, DEFAULT_FALLBACK_TSC_KHZ,
 };
 pub use lapic::*;
+pub use measured_p0::{
+    ct_eq_digest, load_partition0_image, load_partition_image_checked, sha256_digest,
+    stage_partition0_image, MeasuredP0Descriptor, MeasuredP0Error, MeasuredRegion, P0ImageDigest,
+    MEASURED_P0_SECTION, P0_IMAGE_DIGEST_LEN,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use measured_p0::{embedded_p0_bytes_from_linker, measured_p0_descriptor_from_linker};
 pub use mmu_batch::{
     decode_mmu_op_words, mmu_batch, mmu_batch_progress, mmu_unmap, mmu_unmap_progress, DmaOpReader,
 };
