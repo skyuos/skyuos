@@ -24,7 +24,7 @@ pub use hypercalls::{
     hv_set_timer, hv_snap_commit_ack, raw_hypercall,
 };
 pub use layout::{FrameBootError, GpaSplit};
-pub use userspace::OstdUserSpace;
+pub use userspace::{OstdUserSpace, USER_SHADOW_MAP_CAPACITY};
 
 #[cfg(test)]
 mod tests {

@@ -24,13 +24,24 @@
 //!
 //! # `copy_from_user` / `copy_to_user`
 //!
-//! The 8-hypercall agent ABI (`hv_abi::HvCall`) exposes no cross-ASID memory
-//! copy hypercall, and `ostd-hv` executes in `asid = 0` (`CPL3`) without
-//! hardware visibility into user ASID `1..=63` page tables. Both methods
-//! therefore validate `asid` and `[user_vaddr, user_vaddr + len)` against
-//! [`USER_VA_LIMIT`], return `Ok(())` for zero-length in-bounds slices, and
-//! return `Err(FrameError::Fault)` for nonzero-length in-bounds copies without
-//! dereferencing `user_vaddr` or modifying `dst`.
+//! Because the 8-hypercall agent ABI (`hv_abi::HvCall`) exposes no cross-ASID
+//! memory copy hypercall and `ostd-hv` executes in `asid = 0` (`CPL3`) without
+//! hardware visibility into user ASID `1..=63` page tables, [`OstdUserSpace`]
+//! maintains a bounded, `#![no_std]` zero-heap permission-aware translation
+//! table ([`USER_SHADOW_MAP_CAPACITY`] entries) mirroring only the **committed**
+//! prefixes reported by `MmuProgress` on `map_untyped`, `map_batch` (and
+//! `map_batch_all`), `protect`, and `unmap` (and `unmap_all`).
+//!
+//! Both copy methods validate `asid`, check `[user_vaddr, user_vaddr + len)`
+//! against [`USER_VA_LIMIT`], verify every covered page is tracked with
+//! `ProtFlags::READ` (for `copy_from_user`) or `ProtFlags::WRITE` (for
+//! `copy_to_user`) and lies within `[USER_AND_CACHE_UNTYPED]` **before**
+//! writing any byte, and copy page-by-page through `read_untyped` /
+//! `write_untyped`. If more than [`USER_SHADOW_MAP_CAPACITY`] concurrent pages
+//! are mapped, extra entries are dropped rather than failing `map_*` (updates
+//! to already-tracked pages still apply in place and `unmap` always removes
+//! matching entries), so `copy_from_user` / `copy_to_user` conservatively
+//! return `Err(FrameError::Fault)` for untracked pages.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("ostd-hv requires a little-endian target");
@@ -52,6 +63,11 @@ use crate::layout::GpaSplit;
 
 const MMU_OP_SIZE: usize = size_of::<MmuOp>();
 
+/// Maximum number of active 4 KiB user page translations tracked inline by
+/// [`OstdUserSpace`] (`#![no_std]`, zero heap) for `copy_from_user` /
+/// `copy_to_user`.
+pub const USER_SHADOW_MAP_CAPACITY: usize = 256;
+
 const _: () = {
     assert!(size_of::<MmuOp>() == 24);
     assert!(align_of::<MmuOp>() == 8);
@@ -61,7 +77,117 @@ const _: () = {
     assert!(offset_of!(MmuOp, pad) == 20);
     assert!(MMU_BATCH_STAGING_CAPACITY == MMU_WORK_BUDGET as usize);
     assert!(MMU_BATCH_STAGING_CAPACITY * MMU_OP_SIZE <= MMU_BATCH_STAGING.len);
+    assert!(size_of::<ShadowEntry>() == 24);
 };
+
+#[derive(Clone, Copy, Debug)]
+struct ShadowEntry {
+    vaddr: u64,
+    gpa: u64,
+    prot: ProtFlags,
+    /// `0` marks an empty slot (`1..=MAX_USER_ASIDS` are active user mappings).
+    asid: u16,
+}
+
+impl ShadowEntry {
+    const EMPTY: Self = Self {
+        vaddr: 0,
+        gpa: 0,
+        prot: ProtFlags::NONE,
+        asid: 0,
+    };
+}
+
+/// Fixed-capacity permission-aware `(asid, page_vaddr) -> (page_gpa, ProtFlags)`
+/// translation cache updated strictly from committed `MmuProgress` prefixes.
+#[derive(Debug)]
+struct ShadowMap {
+    entries: [ShadowEntry; USER_SHADOW_MAP_CAPACITY],
+    len: usize,
+}
+
+impl ShadowMap {
+    const fn new() -> Self {
+        Self {
+            entries: [ShadowEntry::EMPTY; USER_SHADOW_MAP_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn lookup(&self, asid: u16, page_vaddr: u64) -> Option<(u64, ProtFlags)> {
+        if self.len == 0 {
+            return None;
+        }
+        for entry in &self.entries {
+            if entry.asid == asid && entry.vaddr == page_vaddr {
+                return Some((entry.gpa, entry.prot));
+            }
+        }
+        None
+    }
+
+    fn record_mapping(&mut self, asid: u16, page_vaddr: u64, gpa: u64, prot: ProtFlags) {
+        let mut free_idx = None;
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            if entry.asid == asid && entry.vaddr == page_vaddr {
+                entry.gpa = gpa;
+                entry.prot = prot;
+                return;
+            }
+            if entry.asid == 0 && free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = free_idx {
+            self.entries[idx] = ShadowEntry {
+                vaddr: page_vaddr,
+                gpa,
+                prot,
+                asid,
+            };
+            self.len += 1;
+        }
+    }
+
+    fn remove_page(&mut self, asid: u16, page_vaddr: u64) {
+        if self.len == 0 {
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.asid == asid && entry.vaddr == page_vaddr {
+                *entry = ShadowEntry::EMPTY;
+                self.len -= 1;
+                return;
+            }
+        }
+    }
+
+    fn remove_range(&mut self, asid: u16, start_va: u64, end_va: u64) {
+        if self.len == 0 || end_va <= start_va {
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.asid == asid && entry.vaddr >= start_va && entry.vaddr < end_va {
+                *entry = ShadowEntry::EMPTY;
+                self.len -= 1;
+            }
+        }
+    }
+
+    fn apply_op(&mut self, asid: u16, op: &MmuOp) {
+        let Ok((kind, prot)) = decode_mmu_op_flags(op.flags) else {
+            return;
+        };
+        match kind {
+            MmuOpKind::Map | MmuOpKind::Protect => {
+                self.record_mapping(asid, op.vaddr, op.gpa, prot);
+            }
+            MmuOpKind::Unmap => {
+                self.remove_page(asid, op.vaddr);
+            }
+        }
+    }
+}
 
 /// RAII guard restoring `VcpuSharedState::evt_masked` to `true` when dropped.
 struct EvtMaskGuard<'v, 'a> {
@@ -91,6 +217,7 @@ pub struct OstdUserSpace<'a> {
     staging_dma_off: u32,
     staging_cap: usize,
     vcpu_state: VcpuStateView<'a>,
+    shadow: ShadowMap,
 }
 
 impl<'a> OstdUserSpace<'a> {
@@ -181,6 +308,7 @@ impl<'a> OstdUserSpace<'a> {
             staging_dma_off,
             staging_cap,
             vcpu_state,
+            shadow: ShadowMap::new(),
         })
     }
 
@@ -350,7 +478,14 @@ impl<'a> OstdUserSpace<'a> {
             return Err(FrameError::InvalidRange);
         }
         self.check_untyped_page(gpa)?;
-        call(asid, vaddr, gpa, prot).map_err(FrameError::from)
+        let progress = call(asid, vaddr, gpa, prot).map_err(FrameError::from)?;
+        if progress.done > 1 {
+            return Err(FrameError::InvalidState);
+        }
+        if progress.done == 1 {
+            self.shadow.record_mapping(asid, vaddr, gpa, prot);
+        }
+        Ok(progress)
     }
 
     fn map_batch_with(
@@ -383,16 +518,20 @@ impl<'a> OstdUserSpace<'a> {
 
         let staged_count = self.stage_ops(&ops[..valid_prefix])?;
         let progress = call(asid, self.staging_dma_off, staged_count).map_err(FrameError::from)?;
-        if (progress.done as usize) > valid_prefix {
+        let done = progress.done as usize;
+        if done > valid_prefix {
             return Err(FrameError::InvalidState);
+        }
+
+        // Update the guest-side translation cache strictly for the committed prefix.
+        for op in &ops[..done] {
+            self.shadow.apply_op(asid, op);
         }
 
         // If a later entry in `ops[..count]` failed local validation and the valid
         // prefix completed with `Ok`, stop at `valid_prefix` with `HvStatus::Einval`
         // matching the `frame-api` / `cvm-hv` mid-batch error contract.
-        if valid_prefix < count
-            && progress.status == HvStatus::Ok.as_u32()
-            && (progress.done as usize) == valid_prefix
+        if valid_prefix < count && progress.status == HvStatus::Ok.as_u32() && done == valid_prefix
         {
             return Ok(MmuProgress {
                 done: progress.done,
@@ -468,7 +607,12 @@ impl<'a> OstdUserSpace<'a> {
                 resume_vaddr: vaddr,
             });
         }
-        call(asid, vaddr, len).map_err(FrameError::from)
+        let progress = call(asid, vaddr, len).map_err(FrameError::from)?;
+        if progress.resume_vaddr > vaddr {
+            let committed_end = progress.resume_vaddr.min(end);
+            self.shadow.remove_range(asid, vaddr, committed_end);
+        }
+        Ok(progress)
     }
 
     fn unmap_all_with(
@@ -532,6 +676,9 @@ impl<'a> OstdUserSpace<'a> {
         if progress.done > 1 {
             return Err(FrameError::InvalidState);
         }
+        if progress.done == 1 {
+            self.shadow.record_mapping(asid, vaddr, gpa, prot);
+        }
         Ok(progress)
     }
 
@@ -565,6 +712,41 @@ impl<'a> OstdUserSpace<'a> {
             }
             Err(status) => Err(FrameError::from(status)),
         }
+    }
+
+    fn validate_user_copy_range(
+        &self,
+        asid: u16,
+        user_vaddr: u64,
+        len: usize,
+        require_write: bool,
+    ) -> Result<(), FrameError> {
+        let end = Self::check_user_range(user_vaddr, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let required = if require_write {
+            ProtFlags::WRITE
+        } else {
+            ProtFlags::READ
+        };
+        let mut cur = user_vaddr;
+        while cur < end {
+            let page_va = cur & !(PAGE_SIZE - 1);
+            let (page_gpa, prot) = self.shadow.lookup(asid, page_va).ok_or(FrameError::Fault)?;
+            if !prot.contains(required) {
+                return Err(FrameError::Fault);
+            }
+            let page_off = (cur - page_va) as usize;
+            let chunk = ((PAGE_SIZE as usize) - page_off).min((end - cur) as usize);
+            let gpa = page_gpa
+                .checked_add(page_off as u64)
+                .ok_or(FrameError::Fault)?;
+            self.untyped_offset(gpa, chunk)
+                .map_err(|_| FrameError::Fault)?;
+            cur += chunk as u64;
+        }
+        Ok(())
     }
 
     /// Stages arbitrarily large slices of [`MmuOp`] entries in `<= 64`-op chunks
@@ -661,24 +843,50 @@ impl VmSpaceOps for OstdUserSpace<'_> {
 
     fn copy_from_user(&self, asid: u16, user_vaddr: u64, dst: &mut [u8]) -> Result<(), FrameError> {
         Self::check_asid(asid)?;
-        Self::check_user_range(user_vaddr, dst.len())?;
+        self.validate_user_copy_range(asid, user_vaddr, dst.len(), false)?;
         if dst.is_empty() {
             return Ok(());
         }
-        // No cross-ASID copy hypercall exists in `hv_abi::HvCall`, and `ostd-hv`
-        // runs in `asid = 0` (`CPL3`) without hardware access to user ASID tables.
-        Err(FrameError::Fault)
+        let end = user_vaddr + dst.len() as u64;
+        let mut cur = user_vaddr;
+        let mut pos = 0usize;
+        while cur < end {
+            let page_va = cur & !(PAGE_SIZE - 1);
+            let (page_gpa, _) = self.shadow.lookup(asid, page_va).ok_or(FrameError::Fault)?;
+            let page_off = (cur - page_va) as usize;
+            let chunk = ((PAGE_SIZE as usize) - page_off).min((end - cur) as usize);
+            let gpa = page_gpa
+                .checked_add(page_off as u64)
+                .ok_or(FrameError::Fault)?;
+            self.read_untyped(gpa, &mut dst[pos..pos + chunk])?;
+            cur += chunk as u64;
+            pos += chunk;
+        }
+        Ok(())
     }
 
     fn copy_to_user(&mut self, asid: u16, user_vaddr: u64, src: &[u8]) -> Result<(), FrameError> {
         Self::check_asid(asid)?;
-        Self::check_user_range(user_vaddr, src.len())?;
+        self.validate_user_copy_range(asid, user_vaddr, src.len(), true)?;
         if src.is_empty() {
             return Ok(());
         }
-        // No cross-ASID copy hypercall exists in `hv_abi::HvCall`, and `ostd-hv`
-        // runs in `asid = 0` (`CPL3`) without hardware access to user ASID tables.
-        Err(FrameError::Fault)
+        let end = user_vaddr + src.len() as u64;
+        let mut cur = user_vaddr;
+        let mut pos = 0usize;
+        while cur < end {
+            let page_va = cur & !(PAGE_SIZE - 1);
+            let (page_gpa, _) = self.shadow.lookup(asid, page_va).ok_or(FrameError::Fault)?;
+            let page_off = (cur - page_va) as usize;
+            let chunk = ((PAGE_SIZE as usize) - page_off).min((end - cur) as usize);
+            let gpa = page_gpa
+                .checked_add(page_off as u64)
+                .ok_or(FrameError::Fault)?;
+            self.write_untyped(gpa, &src[pos..pos + chunk])?;
+            cur += chunk as u64;
+            pos += chunk;
+        }
+        Ok(())
     }
 
     fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
@@ -1596,6 +1804,402 @@ mod tests {
                 us.copy_untyped_page(gpa0, ram_end),
                 Err(FrameError::OutOfBounds)
             );
+        });
+    }
+
+    #[test]
+    fn map_copy_protect_unmap_contract_round_trip() {
+        with_test_userspace(|us, _staging, _backing| {
+            let asid = 1;
+            let va = 0x4000_0000;
+            let gpa0 = TEST_UNTYPED_GPA;
+            let gpa1 = TEST_UNTYPED_GPA + PAGE_SIZE;
+
+            let p = us
+                .map_untyped_with(
+                    asid,
+                    va,
+                    gpa0,
+                    ProtFlags::READ.union(ProtFlags::WRITE),
+                    |_, _, _, _| {
+                        Ok(MmuProgress {
+                            done: 1,
+                            status: HvStatus::Ok.as_u32(),
+                            resume_vaddr: 0,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(p.done, 1);
+
+            let payload: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(53) ^ 0x71);
+            us.copy_to_user(asid, va + 17, &payload).unwrap();
+
+            let mut readback = [0u8; 64];
+            us.copy_from_user(asid, va + 17, &mut readback).unwrap();
+            assert_eq!(readback, payload);
+
+            // Downgrade to read-only via protect.
+            let pp = us
+                .protect_with(asid, va, gpa0, ProtFlags::READ, |_, _, cnt| {
+                    assert_eq!(cnt, 1);
+                    Ok(MmuProgress {
+                        done: 1,
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(pp.done, 1);
+
+            readback.fill(0);
+            us.copy_from_user(asid, va + 17, &mut readback).unwrap();
+            assert_eq!(readback, payload);
+
+            // Writes to RO page must fault without modifying backing memory.
+            assert_eq!(
+                us.copy_to_user(asid, va + 17, &[0xFF; 8]),
+                Err(FrameError::Fault)
+            );
+            readback.fill(0);
+            us.copy_from_user(asid, va + 17, &mut readback).unwrap();
+            assert_eq!(readback, payload);
+
+            // Rejected protect (unmapped VA / mismatched GPA) leaves shadow unchanged.
+            let rej_unmapped = us
+                .protect_with(asid, va + PAGE_SIZE, gpa1, ProtFlags::READ, |_, _, _| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Einval.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(rej_unmapped.status_code(), Ok(HvStatus::Einval));
+            assert_eq!(
+                us.copy_from_user(asid, va + PAGE_SIZE, &mut readback[..4]),
+                Err(FrameError::Fault)
+            );
+
+            let rej_mismatch = us
+                .protect_with(asid, va, gpa1, ProtFlags::READ, |_, _, _| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Einval.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(rej_mismatch.status_code(), Ok(HvStatus::Einval));
+            us.copy_from_user(asid, va + 17, &mut readback).unwrap();
+            assert_eq!(readback, payload);
+
+            // Unmap removes translation so subsequent copy faults.
+            let up = us
+                .unmap_with(asid, va, PAGE_SIZE, |_, cur, len| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: cur + len,
+                    })
+                })
+                .unwrap();
+            assert_eq!(up.resume_vaddr, va + PAGE_SIZE);
+            assert_eq!(
+                us.copy_from_user(asid, va + 17, &mut readback),
+                Err(FrameError::Fault)
+            );
+        });
+    }
+
+    #[test]
+    fn copy_cross_page_boundary_and_atomic_partial_fault() {
+        with_test_userspace(|us, _staging, _backing| {
+            let asid = 2;
+            let va0 = 0x5000_0000;
+            let va1 = va0 + PAGE_SIZE;
+            let gpa0 = TEST_UNTYPED_GPA;
+            let gpa1 = TEST_UNTYPED_GPA + PAGE_SIZE;
+            let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+
+            let ok_map = |_, _, _, _| {
+                Ok(MmuProgress {
+                    done: 1,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0,
+                })
+            };
+
+            // Map page 0 RW; leave page 1 unmapped.
+            us.map_untyped_with(asid, va0, gpa0, rw, ok_map).unwrap();
+            let init = [0x12u8; 32];
+            us.copy_to_user(asid, va0 + PAGE_SIZE - 16, &init[..16])
+                .unwrap();
+
+            // Cross-page write into unmapped page 1 faults without altering page 0.
+            assert_eq!(
+                us.copy_to_user(asid, va0 + PAGE_SIZE - 16, &[0xEE; 32]),
+                Err(FrameError::Fault)
+            );
+            let mut verify0 = [0u8; 16];
+            us.read_untyped(gpa0 + PAGE_SIZE - 16, &mut verify0)
+                .unwrap();
+            assert_eq!(verify0, [0x12u8; 16]);
+
+            // Cross-page read faults without altering dst sentinel.
+            let mut dst = [0xAAu8; 32];
+            assert_eq!(
+                us.copy_from_user(asid, va0 + PAGE_SIZE - 16, &mut dst),
+                Err(FrameError::Fault)
+            );
+            assert_eq!(dst, [0xAAu8; 32]);
+
+            // ASID isolation: another ASID cannot read asid=2's mapping.
+            assert_eq!(
+                us.copy_from_user(3, va0 + PAGE_SIZE - 16, &mut verify0),
+                Err(FrameError::Fault)
+            );
+
+            // Map page 1 RO: cross-page read succeeds, cross-page write faults atomically.
+            us.map_untyped_with(asid, va1, gpa1, ProtFlags::READ, ok_map)
+                .unwrap();
+            us.write_untyped(gpa1, &[0x34u8; 16]).unwrap();
+            us.copy_from_user(asid, va0 + PAGE_SIZE - 16, &mut dst)
+                .unwrap();
+            assert_eq!(&dst[..16], &[0x12u8; 16]);
+            assert_eq!(&dst[16..], &[0x34u8; 16]);
+            assert_eq!(
+                us.copy_to_user(asid, va0 + PAGE_SIZE - 16, &[0xFF; 32]),
+                Err(FrameError::Fault)
+            );
+            us.read_untyped(gpa0 + PAGE_SIZE - 16, &mut verify0)
+                .unwrap();
+            assert_eq!(verify0, [0x12u8; 16]);
+
+            // Upgrade page 1 to RW: cross-page write succeeds across both backing pages.
+            us.protect_with(asid, va1, gpa1, rw, |_, _, _| {
+                Ok(MmuProgress {
+                    done: 1,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0,
+                })
+            })
+            .unwrap();
+            let cross: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+            us.copy_to_user(asid, va0 + PAGE_SIZE - 16, &cross).unwrap();
+            let mut back = [0u8; 32];
+            us.copy_from_user(asid, va0 + PAGE_SIZE - 16, &mut back)
+                .unwrap();
+            assert_eq!(back, cross);
+
+            // Exec-only page (no ProtFlags::READ) faults on copy_from_user.
+            let va2 = va1 + PAGE_SIZE;
+            us.map_untyped_with(
+                asid,
+                va2,
+                TEST_UNTYPED_GPA + 2 * PAGE_SIZE,
+                ProtFlags::EXEC,
+                ok_map,
+            )
+            .unwrap();
+            assert_eq!(
+                us.copy_from_user(asid, va2, &mut verify0),
+                Err(FrameError::Fault)
+            );
+        });
+    }
+
+    #[test]
+    fn shadow_map_updates_only_committed_prefixes_and_handles_overflow() {
+        with_test_userspace(|us, _staging, _backing| {
+            let asid = 1;
+            let va = 0x6000_0000;
+            let gpa0 = TEST_UNTYPED_GPA;
+            let gpa1 = TEST_UNTYPED_GPA + PAGE_SIZE;
+            let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+            let mut buf = [0u8; 4];
+
+            // Failed map_untyped (done=0 Enomem or transport Eio) must not track the page.
+            let _ = us
+                .map_untyped_with(asid, va, gpa0, rw, |_, _, _, _| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Enomem.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(
+                us.copy_from_user(asid, va, &mut buf),
+                Err(FrameError::Fault)
+            );
+            assert_eq!(
+                us.map_untyped_with(asid, va, gpa0, rw, |_, _, _, _| Err(HvStatus::Eio)),
+                Err(FrameError::Hypercall(HvStatus::Eio))
+            );
+            assert_eq!(
+                us.copy_from_user(asid, va, &mut buf),
+                Err(FrameError::Fault)
+            );
+
+            // Mid-batch local Einval at index 2 commits only [0, 2).
+            let ops_bad = [
+                MmuOp::map(va, gpa0, rw),
+                MmuOp::map(va + PAGE_SIZE, gpa1, rw),
+                MmuOp::map(USER_VA_LIMIT, gpa0, rw),
+                MmuOp::map(va + 3 * PAGE_SIZE, gpa0, rw),
+            ];
+            let p = us
+                .map_batch_with(asid, &ops_bad, |_, _, cnt| {
+                    assert_eq!(cnt, 2);
+                    Ok(MmuProgress {
+                        done: 2,
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(p.done, 2);
+            assert_eq!(p.status_code(), Ok(HvStatus::Einval));
+            us.copy_to_user(asid, va, &[1, 2, 3, 4]).unwrap();
+            us.copy_to_user(asid, va + PAGE_SIZE, &[5, 6, 7, 8])
+                .unwrap();
+            assert_eq!(
+                us.copy_from_user(asid, va + 2 * PAGE_SIZE, &mut buf),
+                Err(FrameError::Fault)
+            );
+            assert_eq!(
+                us.copy_from_user(asid, va + 3 * PAGE_SIZE, &mut buf),
+                Err(FrameError::Fault)
+            );
+
+            // Mid-batch hypervisor Enomem at done=1 commits only index 0.
+            let ops_oom = [
+                MmuOp::map(va + 4 * PAGE_SIZE, gpa0, rw),
+                MmuOp::map(va + 5 * PAGE_SIZE, gpa1, rw),
+            ];
+            let p = us
+                .map_batch_with(asid, &ops_oom, |_, _, _| {
+                    Ok(MmuProgress {
+                        done: 1,
+                        status: HvStatus::Enomem.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(p.done, 1);
+            assert_eq!(p.status_code(), Ok(HvStatus::Enomem));
+            us.copy_from_user(asid, va + 4 * PAGE_SIZE, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [1, 2, 3, 4]);
+            assert_eq!(
+                us.copy_from_user(asid, va + 5 * PAGE_SIZE, &mut buf),
+                Err(FrameError::Fault)
+            );
+
+            // Batch Protect + Unmap updates shadow accordingly.
+            let ops_mixed = [
+                MmuOp::protect(va, gpa0, ProtFlags::READ),
+                MmuOp::unmap(va + PAGE_SIZE),
+            ];
+            let p = us
+                .map_batch_with(asid, &ops_mixed, |_, _, cnt| {
+                    Ok(MmuProgress {
+                        done: u32::from(cnt),
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            assert_eq!(p.done, 2);
+            assert_eq!(us.copy_to_user(asid, va, &[9; 4]), Err(FrameError::Fault));
+            assert_eq!(
+                us.copy_from_user(asid, va + PAGE_SIZE, &mut buf),
+                Err(FrameError::Fault)
+            );
+
+            // Transport error on map_batch leaves shadow unchanged.
+            assert_eq!(
+                us.map_batch_with(asid, &[MmuOp::unmap(va)], |_, _, _| Err(HvStatus::Eio)),
+                Err(FrameError::Hypercall(HvStatus::Eio))
+            );
+            us.copy_from_user(asid, va, &mut buf).unwrap();
+            assert_eq!(buf, [1, 2, 3, 4]);
+
+            // Partial unmap removes only [vaddr, resume_vaddr); pre-scan Einval removes nothing.
+            let _ = us
+                .unmap_with(asid, va, 5 * PAGE_SIZE, |_, _, _| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Einval.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            us.copy_from_user(asid, va, &mut buf).unwrap();
+            let _ = us
+                .unmap_with(asid, va, 5 * PAGE_SIZE, |_, cur, _| {
+                    Ok(MmuProgress {
+                        done: 0,
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: cur + 2 * PAGE_SIZE,
+                    })
+                })
+                .unwrap();
+            assert_eq!(
+                us.copy_from_user(asid, va, &mut buf),
+                Err(FrameError::Fault)
+            );
+            us.copy_from_user(asid, va + 4 * PAGE_SIZE, &mut buf)
+                .unwrap();
+
+            // Overflow beyond USER_SHADOW_MAP_CAPACITY drops new entries conservatively,
+            // keeps existing entries updatable, and frees slots on unmap.
+            let base = 0x7000_0000;
+            for i in 0..(USER_SHADOW_MAP_CAPACITY + 1) {
+                let page_va = base + (i as u64) * PAGE_SIZE;
+                us.map_untyped_with(asid, page_va, gpa0, rw, |_, _, _, _| {
+                    Ok(MmuProgress {
+                        done: 1,
+                        status: HvStatus::Ok.as_u32(),
+                        resume_vaddr: 0,
+                    })
+                })
+                .unwrap();
+            }
+            let overflow_va = base + (USER_SHADOW_MAP_CAPACITY as u64) * PAGE_SIZE;
+            assert_eq!(
+                us.copy_from_user(asid, overflow_va, &mut buf),
+                Err(FrameError::Fault)
+            );
+            // Existing tracked page still updates in place when full.
+            us.protect_with(asid, base, gpa0, ProtFlags::READ, |_, _, _| {
+                Ok(MmuProgress {
+                    done: 1,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0,
+                })
+            })
+            .unwrap();
+            assert_eq!(us.copy_to_user(asid, base, &[1; 4]), Err(FrameError::Fault));
+            // Unmapping one tracked page frees a slot for the next mapping.
+            us.unmap_with(asid, base, PAGE_SIZE, |_, cur, len| {
+                Ok(MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: cur + len,
+                })
+            })
+            .unwrap();
+            us.map_untyped_with(asid, overflow_va, gpa0, rw, |_, _, _, _| {
+                Ok(MmuProgress {
+                    done: 1,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0,
+                })
+            })
+            .unwrap();
+            us.copy_from_user(asid, overflow_va, &mut buf).unwrap();
         });
     }
 }
