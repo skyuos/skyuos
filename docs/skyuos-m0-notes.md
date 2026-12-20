@@ -104,7 +104,20 @@ Shared implementation notes for Milestone M0 (*Foundations*). Each task owns its
 
 ## FR01
 
-_Pending._
+- Branch: `gemini/FR01-frame-api-traits`
+- Scope: Added `hv-abi` path dependency to `crates/frame-api/Cargo.toml` and implemented `#![no_std]` + `#![forbid(unsafe_code)]` trait contracts in `crates/frame-api/src/lib.rs`:
+  - `EventMask` (`#[repr(transparent)]`, matching `hv_abi::EV_*` and `EV_ALL_VALID`): `from_bits`, `from_bits_truncate`, `bits`, `is_empty`, `contains`, `union`, `intersection`, `insert`, `remove`, plus `BitOr`/`BitOrAssign`/`BitAnd`/`BitAndAssign`.
+  - `FrameError` (`Display` + `core::error::Error`): `Hypercall(HvStatus)`, `OutOfBounds`, `Unaligned`, `InvalidAsid`, `InvalidRange`, `Fault`, `NoMemory`, `InvalidState`, `InvalidRecord`, with `From<HvStatus>` (`Enomem -> NoMemory`, `Efault -> Fault`, `Einval -> InvalidRange`, others -> `Hypercall`) and `From<SnapCtrlError>` (`-> InvalidRecord`).
+  - `UntypedSliceOps`: `&self` bounds-checked `read_bytes`/`write_bytes`, aligned little-endian atomic `load_u16_acquire`/`store_u16_release`/`load_u32_acquire`/`store_u32_release`, and `fence_seq_cst` so shared DMA arenas (`Arc<Vec<AtomicU32>>` in `frame-mock` and volatile/atomic regions in `ostd-hv`/`p0-frame`) stay usable under `#![forbid(unsafe_code)]`.
+  - `VmSpaceOps`: `untyped_ram_range`, `map_untyped`, `map_batch` (up to `MMU_WORK_BUDGET` = 64 ops), `unmap`, `protect`, `run_user` (`regs` updated only on `Ok`), `copy_from_user`, `copy_to_user`, plus bounds/alignment-checked untyped RAM accessors (`read_untyped`, `write_untyped`, `zero_untyped_page`, `copy_untyped_page`) so safe `linux-abi` can zero, copy CoW pages, and pre-populate RO/RX pages before `map_batch`. All four MMU calls return `Ok(MmuProgress)` whenever a valid `MmuProgress` was produced (including stopping errors like `Enomem`), reserving `Err(FrameError)` for pre-call/framing/transport failures. `map_untyped`/`map_batch`/`protect` require 4 KiB-aligned GPAs inside `untyped_ram_range()` and reject `ProtFlags::NONE` (`mprotect(PROT_NONE)` uses `unmap` while retaining the GPA in VMA metadata). `protect` requires an already-present mapping matching `gpa`.
+  - `VerifiedFrame`: `UserSpace`, `DmaRegion`, `boot_info`, `user_space`/`user_space_mut`, `dma_region`/`dma_region_mut`, `take_pending_events`, `set_events_masked`, `dma_notify`, `arm_timer`, `monotonic_ns`, `wall_clock_ns(&self) -> u64` (design §4.1), `halt_until_event`, and `ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError>` using `SnapCtrlRingHeader` (`head` @ `+0`, `tail` @ `+4`) in `SNAP_CTRL_G2P_RING` as the single source of truth (Acquire-load `tail`/`head`, check capacity, write slot, Release-store `head + 1` immediately before `HvCall::SnapCommitAck`).
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p frame-api`
+  - `CARGO_BUILD_JOBS=2 cargo check -p frame-api --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p frame-api --no-deps --locked`
 
 ## FR02
 
