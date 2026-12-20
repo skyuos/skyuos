@@ -277,8 +277,10 @@ mod boot {
         PTE_WRITE_THROUGH,
     };
     use cvm_hv::smp::{
-        ap_signal_online, start_ap, verify_distinct_core_id, verify_nosmt_topology, CoreState,
-        NosmtTopology, PerCoreState, HOST_QUANTUM_NS, MAX_CORES,
+        acpi_checksum_valid, ap_signal_online, parse_madt_local_apic_ids, select_secondary_apic_id,
+        start_ap, verify_distinct_core_id, verify_nosmt_topology, CoreState, NosmtTopology,
+        PerCoreState, HOST_QUANTUM_NS, MADT_HEADER_LEN, MADT_SIGNATURE, MAX_CORES, RSDP_SIGNATURE,
+        SDT_HEADER_LEN, XEN_HVM_START_MAGIC_VALUE,
     };
     use hv_abi::{HvStatus, PAGE_SIZE};
 
@@ -728,8 +730,136 @@ mod boot {
         (lapic, bsp_apic_id, topo)
     }
 
-    fn bring_up_ap1(lapic: &Lapic, bsp_apic_id: u32, topo: NosmtTopology) -> u32 {
-        let target_apic_id: u8 = if bsp_apic_id == 0 { 1 } else { 0 };
+    const IDENTITY_MAP_LIMIT: u64 = 0x4000_0000; // 1 GiB boot identity map
+    const MAX_ACPI_TABLE_LEN: usize = 65_536;
+
+    fn read_phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
+        if addr == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len as u64)?;
+        if end > IDENTITY_MAP_LIMIT {
+            return None;
+        }
+        // Safety: boot identity-maps [0, 1 GiB); caller validates firmware table checksums/lengths.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    }
+
+    fn discover_madt_from_sdt(sdt_paddr: u64, entry_size: usize) -> Option<&'static [u8]> {
+        let hdr = read_phys_slice(sdt_paddr, SDT_HEADER_LEN)?;
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if len < SDT_HEADER_LEN || len > MAX_ACPI_TABLE_LEN {
+            return None;
+        }
+        let table = read_phys_slice(sdt_paddr, len)?;
+        if !acpi_checksum_valid(table) {
+            return None;
+        }
+        let entries = &table[SDT_HEADER_LEN..];
+        if entry_size == 0 || !entries.len().is_multiple_of(entry_size) {
+            return None;
+        }
+        let mut off = 0usize;
+        while off < entries.len() {
+            let entry_paddr = if entry_size == 8 {
+                u64::from_le_bytes([
+                    entries[off],
+                    entries[off + 1],
+                    entries[off + 2],
+                    entries[off + 3],
+                    entries[off + 4],
+                    entries[off + 5],
+                    entries[off + 6],
+                    entries[off + 7],
+                ])
+            } else {
+                u64::from(u32::from_le_bytes([
+                    entries[off],
+                    entries[off + 1],
+                    entries[off + 2],
+                    entries[off + 3],
+                ]))
+            };
+            if let Some(madt_hdr) = read_phys_slice(entry_paddr, SDT_HEADER_LEN) {
+                if madt_hdr[0..4] == MADT_SIGNATURE {
+                    let madt_len =
+                        u32::from_le_bytes([madt_hdr[4], madt_hdr[5], madt_hdr[6], madt_hdr[7]])
+                            as usize;
+                    if (MADT_HEADER_LEN..=MAX_ACPI_TABLE_LEN).contains(&madt_len) {
+                        if let Some(madt) = read_phys_slice(entry_paddr, madt_len) {
+                            if acpi_checksum_valid(madt) {
+                                return Some(madt);
+                            }
+                        }
+                    }
+                }
+            }
+            off += entry_size;
+        }
+        None
+    }
+
+    fn discover_secondary_apic_id(
+        start_info_phys: u64,
+        bsp_apic_id: u32,
+        smt_shift: u8,
+    ) -> Option<u8> {
+        let info = read_phys_slice(start_info_phys, 40)?;
+        let magic = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+        if magic != XEN_HVM_START_MAGIC_VALUE {
+            return None;
+        }
+        let rsdp_paddr = u64::from_le_bytes([
+            info[32], info[33], info[34], info[35], info[36], info[37], info[38], info[39],
+        ]);
+        let rsdp20 = read_phys_slice(rsdp_paddr, 20)?;
+        if rsdp20[0..8] != RSDP_SIGNATURE || !acpi_checksum_valid(rsdp20) {
+            return None;
+        }
+        let revision = rsdp20[15];
+        let madt = if revision >= 2 {
+            let rsdp36 = read_phys_slice(rsdp_paddr, 36)?;
+            let ext_len =
+                u32::from_le_bytes([rsdp36[20], rsdp36[21], rsdp36[22], rsdp36[23]]) as usize;
+            if !(36..=1024).contains(&ext_len) {
+                return None;
+            }
+            let full_rsdp = read_phys_slice(rsdp_paddr, ext_len)?;
+            if !acpi_checksum_valid(full_rsdp) {
+                return None;
+            }
+            let xsdt_paddr = u64::from_le_bytes([
+                rsdp36[24], rsdp36[25], rsdp36[26], rsdp36[27], rsdp36[28], rsdp36[29], rsdp36[30],
+                rsdp36[31],
+            ]);
+            if xsdt_paddr != 0 {
+                discover_madt_from_sdt(xsdt_paddr, 8)
+            } else {
+                let rsdt_paddr = u64::from(u32::from_le_bytes([
+                    rsdp20[16], rsdp20[17], rsdp20[18], rsdp20[19],
+                ]));
+                discover_madt_from_sdt(rsdt_paddr, 4)
+            }
+        } else {
+            let rsdt_paddr = u64::from(u32::from_le_bytes([
+                rsdp20[16], rsdp20[17], rsdp20[18], rsdp20[19],
+            ]));
+            discover_madt_from_sdt(rsdt_paddr, 4)
+        }?;
+
+        let mut enabled_ids = [0u32; MAX_CORES];
+        let count = parse_madt_local_apic_ids(madt, &mut enabled_ids).ok()?;
+        let capped = count.min(enabled_ids.len());
+        let selected = select_secondary_apic_id(bsp_apic_id, &enabled_ids[..capped], smt_shift)?;
+        u8::try_from(selected).ok()
+    }
+
+    fn bring_up_ap1(
+        lapic: &Lapic,
+        bsp_apic_id: u32,
+        target_apic_id: u8,
+        topo: NosmtTopology,
+    ) -> u32 {
         let _ = verify_distinct_core_id(bsp_apic_id, u32::from(target_apic_id), topo.smt_shift)
             .expect("distinct AP 1 core ID");
 
@@ -880,7 +1010,7 @@ mod boot {
     }
 
     #[no_mangle]
-    extern "C" fn kmain64(_start_info_phys: u64) -> ! {
+    extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
         let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
         init_core0_syscall();
@@ -894,7 +1024,10 @@ mod boot {
         cvm_hv::serial::write_str("\n");
 
         if topo.logical_cpus >= 2 {
-            let ap1_apic_id = bring_up_ap1(&lapic, bsp_apic_id, topo);
+            let target_apic_id =
+                discover_secondary_apic_id(start_info_phys, bsp_apic_id, topo.smt_shift)
+                    .expect("HV05: no usable secondary APIC ID discovered in ACPI MADT");
+            let ap1_apic_id = bring_up_ap1(&lapic, bsp_apic_id, target_apic_id, topo);
             cvm_hv::serial::write_fmt(format_args!(
                 "{} (apic_id={ap1_apic_id}, bsp_apic_id={bsp_apic_id})\n",
                 cvm_hv::AP1_ONLINE_BANNER

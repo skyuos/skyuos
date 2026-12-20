@@ -170,6 +170,8 @@ pub enum SmpError {
     },
     /// Underlying Local APIC validation error.
     Lapic(LapicError),
+    /// ACPI MADT table is truncated, has a bad signature/checksum, or malformed entry.
+    InvalidMadt,
 }
 
 impl From<LapicError> for SmpError {
@@ -417,6 +419,127 @@ pub fn check_unique_core_ids(apic_ids: &[u32], smt_shift: u8) -> Result<(), SmpE
         }
     }
     Ok(())
+}
+
+/// Xen PVH `hvm_start_info` magic value (`0x336E_C578`).
+pub const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336E_C578;
+
+/// ACPI RSDP 8-byte signature (`"RSD PTR "`).
+pub const RSDP_SIGNATURE: [u8; 8] = *b"RSD PTR ";
+
+/// ACPI SDT header byte length (`36`).
+pub const SDT_HEADER_LEN: usize = 36;
+
+/// ACPI MADT 4-byte signature (`"APIC"`).
+pub const MADT_SIGNATURE: [u8; 4] = *b"APIC";
+
+/// ACPI MADT header byte length (`36` SDT header + `4` LAPIC addr + `4` flags).
+pub const MADT_HEADER_LEN: usize = 44;
+
+/// ACPI MADT Interrupt Controller Structure type: Processor Local APIC (`0`).
+pub const ACPI_MADT_TYPE_LOCAL_APIC: u8 = 0;
+
+/// ACPI MADT Processor Local APIC flag: Enabled (`bit 0`).
+pub const ACPI_LAPIC_FLAG_ENABLED: u32 = 1 << 0;
+
+/// ACPI MADT Processor Local APIC flag: Online Capable (`bit 1`).
+pub const ACPI_LAPIC_FLAG_ONLINE_CAPABLE: u32 = 1 << 1;
+
+/// Validates an ACPI table/RSDP byte checksum (wrapping byte sum equals `0`).
+#[must_use]
+pub const fn acpi_checksum_valid(bytes: &[u8]) -> bool {
+    let mut sum = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        sum = sum.wrapping_add(bytes[i]);
+        i += 1;
+    }
+    sum == 0
+}
+
+/// Selects the first enabled secondary APIC ID from `enabled_apic_ids` that is
+/// valid for point-to-point xAPIC delivery (`!= 0xFF`, `<= 0xFE`), differs from
+/// `bsp_apic_id`, and maps to a distinct physical core under `smt_shift`.
+#[must_use]
+pub fn select_secondary_apic_id(
+    bsp_apic_id: u32,
+    enabled_apic_ids: &[u32],
+    smt_shift: u8,
+) -> Option<u32> {
+    for &apic_id in enabled_apic_ids {
+        if apic_id >= u32::from(crate::lapic::XAPIC_BROADCAST_ID) {
+            continue;
+        }
+        if apic_id == bsp_apic_id {
+            continue;
+        }
+        if verify_distinct_core_id(bsp_apic_id, apic_id, smt_shift).is_ok() {
+            return Some(apic_id);
+        }
+    }
+    None
+}
+
+/// Parses ACPI MADT (`"APIC"`) Processor Local APIC entries (`type 0`) into `out`,
+/// returning the total number of enabled or online-capable APIC IDs found.
+///
+/// Validates header bounds, `"APIC"` signature, SDT `length`, checksum, and
+/// every ICS entry length without panicking on malformed input.
+pub fn parse_madt_local_apic_ids(madt: &[u8], out: &mut [u32]) -> Result<usize, SmpError> {
+    if madt.len() < MADT_HEADER_LEN {
+        return Err(SmpError::InvalidMadt);
+    }
+    if madt[0..4] != MADT_SIGNATURE {
+        return Err(SmpError::InvalidMadt);
+    }
+    let length = u32::from_le_bytes([madt[4], madt[5], madt[6], madt[7]]) as usize;
+    if length < MADT_HEADER_LEN || length > madt.len() {
+        return Err(SmpError::InvalidMadt);
+    }
+    if !acpi_checksum_valid(&madt[..length]) {
+        return Err(SmpError::InvalidMadt);
+    }
+
+    let mut offset = MADT_HEADER_LEN;
+    let mut count = 0usize;
+    while offset < length {
+        if offset.checked_add(2).is_none_or(|end| end > length) {
+            return Err(SmpError::InvalidMadt);
+        }
+        let entry_type = madt[offset];
+        let entry_len = madt[offset + 1] as usize;
+        if entry_len < 2 {
+            return Err(SmpError::InvalidMadt);
+        }
+        let Some(next) = offset.checked_add(entry_len) else {
+            return Err(SmpError::InvalidMadt);
+        };
+        if next > length {
+            return Err(SmpError::InvalidMadt);
+        }
+
+        if entry_type == ACPI_MADT_TYPE_LOCAL_APIC {
+            if entry_len < 8 {
+                return Err(SmpError::InvalidMadt);
+            }
+            let apic_id = u32::from(madt[offset + 3]);
+            let flags = u32::from_le_bytes([
+                madt[offset + 4],
+                madt[offset + 5],
+                madt[offset + 6],
+                madt[offset + 7],
+            ]);
+            if (flags & (ACPI_LAPIC_FLAG_ENABLED | ACPI_LAPIC_FLAG_ONLINE_CAPABLE)) != 0 {
+                if count < out.len() {
+                    out[count] = apic_id;
+                }
+                count += 1;
+            }
+        }
+        offset = next;
+    }
+
+    Ok(count)
 }
 
 /// Decodes `threads_per_core` from AMD `CPUID` leaf `0x8000_001E` `EBX`.
@@ -1146,6 +1269,101 @@ mod tests {
             });
             assert_eq!(res, Err(SmpError::AmbiguousTopology));
         }
+    }
+
+    #[test]
+    fn select_secondary_apic_id_handles_sparse_and_invalid_ids() {
+        assert_eq!(select_secondary_apic_id(0, &[0, 2], 0), Some(2));
+        assert_eq!(select_secondary_apic_id(0, &[0], 0), None);
+        assert_eq!(select_secondary_apic_id(0, &[0xFF, 0, 0, 2], 0), Some(2));
+        assert_eq!(select_secondary_apic_id(0, &[0xFF, 0], 0), None);
+        // Under smt_shift=1, APIC ID 1 is a sibling thread of core 0 and must be skipped.
+        assert_eq!(select_secondary_apic_id(0, &[0, 1, 2], 1), Some(2));
+    }
+
+    #[test]
+    fn parse_madt_local_apic_ids_handles_enabled_disabled_and_malformed_tables() {
+        let mut madt = [0u8; MADT_HEADER_LEN + 8 + 8 + 8 + 8];
+        madt[0..4].copy_from_slice(&MADT_SIGNATURE);
+        let len_bytes = (madt.len() as u32).to_le_bytes();
+        madt[4..8].copy_from_slice(&len_bytes);
+        // Entry 0: enabled LAPIC ID 0.
+        let mut off = MADT_HEADER_LEN;
+        madt[off] = ACPI_MADT_TYPE_LOCAL_APIC;
+        madt[off + 1] = 8;
+        madt[off + 2] = 0;
+        madt[off + 3] = 0;
+        madt[off + 4..off + 8].copy_from_slice(&ACPI_LAPIC_FLAG_ENABLED.to_le_bytes());
+        off += 8;
+        // Entry 1: disabled LAPIC ID 1 (neither enabled nor online-capable).
+        madt[off] = ACPI_MADT_TYPE_LOCAL_APIC;
+        madt[off + 1] = 8;
+        madt[off + 2] = 1;
+        madt[off + 3] = 1;
+        madt[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+        off += 8;
+        // Entry 2: enabled LAPIC ID 2.
+        madt[off] = ACPI_MADT_TYPE_LOCAL_APIC;
+        madt[off + 1] = 8;
+        madt[off + 2] = 2;
+        madt[off + 3] = 2;
+        madt[off + 4..off + 8].copy_from_slice(&ACPI_LAPIC_FLAG_ONLINE_CAPABLE.to_le_bytes());
+        off += 8;
+        // Entry 3: non-LAPIC entry (type 1 I/O APIC, len 8) ignored.
+        madt[off] = 1;
+        madt[off + 1] = 8;
+
+        // Compute valid ACPI checksum in byte 9.
+        let sum = madt.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        madt[9] = 0u8.wrapping_sub(sum);
+
+        let mut ids = [0u32; 8];
+        let count = parse_madt_local_apic_ids(&madt, &mut ids).expect("valid MADT");
+        assert_eq!(count, 2);
+        assert_eq!(&ids[..count], &[0, 2]);
+        assert_eq!(select_secondary_apic_id(0, &ids[..count], 0), Some(2));
+
+        // Corrupt checksum rejected.
+        let mut bad_csum = madt;
+        bad_csum[9] = bad_csum[9].wrapping_add(1);
+        assert_eq!(
+            parse_madt_local_apic_ids(&bad_csum, &mut ids),
+            Err(SmpError::InvalidMadt)
+        );
+
+        // Truncated table rejected.
+        assert_eq!(
+            parse_madt_local_apic_ids(&madt[..madt.len() - 1], &mut ids),
+            Err(SmpError::InvalidMadt)
+        );
+
+        // Bad signature rejected.
+        let mut bad_sig = madt;
+        bad_sig[0] = b'X';
+        let sum = bad_sig
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 9)
+            .fold(0u8, |acc, (_, &b)| acc.wrapping_add(b));
+        bad_sig[9] = 0u8.wrapping_sub(sum);
+        assert_eq!(
+            parse_madt_local_apic_ids(&bad_sig, &mut ids),
+            Err(SmpError::InvalidMadt)
+        );
+
+        // Entry with entry_len < 2 rejected.
+        let mut bad_entry = madt;
+        bad_entry[MADT_HEADER_LEN + 1] = 1;
+        let sum = bad_entry
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 9)
+            .fold(0u8, |acc, (_, &b)| acc.wrapping_add(b));
+        bad_entry[9] = 0u8.wrapping_sub(sum);
+        assert_eq!(
+            parse_madt_local_apic_ids(&bad_entry, &mut ids),
+            Err(SmpError::InvalidMadt)
+        );
     }
 
     #[test]
