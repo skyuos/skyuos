@@ -681,6 +681,14 @@ pub trait FsOps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PostDirStep {
+    CommitDeltas,
+    TouchParent,
+    TouchDst,
+    FreeRemoved,
+}
+
 /// Mounted single-dataset SnapFS instance implementing [`FsOps`] over a
 /// [`Pool`] and [`BlockIo`] device `D`.
 pub struct SnapFs<D: BlockIo> {
@@ -689,6 +697,8 @@ pub struct SnapFs<D: BlockIo> {
     root_handle: ObjHandle,
     try_lz4: bool,
     auto_drain_deferred_frees: bool,
+    #[cfg(test)]
+    inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
 
 impl<D: BlockIo> fmt::Debug for SnapFs<D> {
@@ -737,6 +747,8 @@ impl<D: BlockIo> SnapFs<D> {
             root_handle,
             try_lz4,
             auto_drain_deferred_frees: true,
+            #[cfg(test)]
+            inject_post_dir_fault: None,
         })
     }
 
@@ -773,6 +785,8 @@ impl<D: BlockIo> SnapFs<D> {
             root_handle,
             try_lz4,
             auto_drain_deferred_frees: true,
+            #[cfg(test)]
+            inject_post_dir_fault: None,
         }))
     }
 
@@ -848,24 +862,64 @@ impl<D: BlockIo> SnapFs<D> {
         err
     }
 
+    /// Executes a mutating filesystem operation transactionally against a
+    /// pre-operation [`Pool`] snapshot.
+    ///
+    /// Any non-I/O error restores `objset`, `allocator`, `pending_allocated`,
+    /// `pending_freed`, and `metadata_dirty` atomically so no partial namespace
+    /// or allocation mutation can leak into a later `fsync`. Any I/O error
+    /// permanently latches [`VolumeState::Failed`].
+    fn run_atomic<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        self.ensure_mut_clean()?;
+        let snap = self.pool.txn_snapshot();
+        match f(self) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if err.is_io_error() {
+                    self.pool.fail_volume();
+                } else {
+                    self.pool.restore_txn_snapshot(snap);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn check_post_dir_fault(&mut self, step: PostDirStep) -> Result<(), FsError> {
+        if matches!(self.inject_post_dir_fault, Some((target, _)) if target == step) {
+            if let Some((_, err)) = self.inject_post_dir_fault.take() {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn check_post_dir_fault(&mut self, _step: PostDirStep) -> Result<(), FsError> {
+        Ok(())
+    }
+
     fn commit_dir_deltas(
         &mut self,
         allocated: Vec<BlkPtr>,
         freed: Vec<BlkPtr>,
     ) -> Result<(), FsError> {
+        self.check_post_dir_fault(PostDirStep::CommitDeltas)?;
         self.pool
             .record_cow_deltas(allocated, freed)
             .map_err(|e| self.latch_if_io(FsError::from(e)))
     }
 
-    fn handle_dir_failure(&mut self, failure: DirFailure) -> FsError {
+    #[inline]
+    fn map_dir_failure(&mut self, failure: DirFailure) -> FsError {
         let err = FsError::from(failure.error);
-        if err.is_io_error() {
-            self.pool.fail_volume();
-        } else {
-            self.pool.rollback_same_txg_allocations(&failure.allocated);
-        }
-        err
+        self.latch_if_io(err)
     }
 
     fn ensure_mut_clean(&self) -> Result<(), FsError> {
@@ -922,85 +976,69 @@ impl<D: BlockIo> SnapFs<D> {
         kind: DirEntryKind,
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        self.ensure_mut_clean()?;
-        validate_component(name)?;
+        self.run_atomic(|this| {
+            validate_component(name)?;
 
-        let parent_dnode = self.read_checked_mut(parent)?;
-        if parent_dnode.obj_type != ObjectType::Directory {
-            return Err(FsError::NotDirectory);
-        }
+            let parent_dnode = this.read_checked_mut(parent)?;
+            if parent_dnode.obj_type != ObjectType::Directory {
+                return Err(FsError::NotDirectory);
+            }
 
-        // Check existence before allocating so EEXIST never wastes an object ID
-        // or advances `next_generation`.
-        let existing = {
-            let (objset, cache, layout) = self.pool.split_dir_read();
-            dir::lookup(objset, parent, name, &mut self.io, cache, layout)
-        }
-        .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        if existing.is_some() {
-            return Err(FsError::AlreadyExists);
-        }
+            // Check existence before allocating so EEXIST never wastes an object ID
+            // or advances `next_generation`.
+            let existing = {
+                let (objset, cache, layout) = this.pool.split_dir_read();
+                dir::lookup(objset, parent, name, &mut this.io, cache, layout)
+            }
+            .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+            if existing.is_some() {
+                return Err(FsError::AlreadyExists);
+            }
 
-        let target = self
-            .pool
-            .alloc_object(
-                &mut self.io,
-                kind.to_object_type(),
-                meta.mode,
-                meta.uid,
-                meta.gid,
-                meta.now_ns,
-            )
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-
-        if kind == DirEntryKind::Directory {
-            let mut dir_dnode = match self.read_checked_mut(target) {
-                Ok(d) => d,
-                Err(err) => {
-                    let _ = self.pool.free_object(&mut self.io, target);
-                    return Err(err);
-                }
-            };
-            dir_dnode.nlink = 2;
-            if let Err(err) = self
+            let target = this
                 .pool
-                .update_dnode(&mut self.io, target, dir_dnode)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))
-            {
-                if !err.is_io_error() {
-                    let _ = self.pool.free_object(&mut self.io, target);
-                }
-                return Err(err);
-            }
-        }
+                .alloc_object(
+                    &mut this.io,
+                    kind.to_object_type(),
+                    meta.mode,
+                    meta.uid,
+                    meta.gid,
+                    meta.now_ns,
+                )
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
 
-        let dir_res = {
-            let try_lz4 = self.try_lz4;
-            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
-            dir::create(objset, parent, name, target, kind, &mut ctx)
-        };
-        let commit = match dir_res {
-            Ok(c) => c,
-            Err(failure) => {
-                let err = self.handle_dir_failure(failure);
-                if !err.is_io_error() {
-                    let _ = self.pool.free_object(&mut self.io, target);
-                }
-                return Err(err);
+            if kind == DirEntryKind::Directory {
+                let mut dir_dnode = this.read_checked_mut(target)?;
+                dir_dnode.nlink = 2;
+                this.pool
+                    .update_dnode(&mut this.io, target, dir_dnode)
+                    .map_err(|e| this.latch_if_io(FsError::from(e)))?;
             }
-        };
 
-        self.commit_dir_deltas(commit.allocated, commit.freed)?;
-        let nlink_delta = if kind == DirEntryKind::Directory {
-            1
-        } else {
-            0
-        };
-        self.touch_dir_timestamps(parent, nlink_delta, meta.now_ns)?;
-        Ok(target)
+            let dir_res = {
+                let try_lz4 = this.try_lz4;
+                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
+                dir::create(objset, parent, name, target, kind, &mut ctx)
+            };
+            let commit = match dir_res {
+                Ok(c) => c,
+                Err(failure) => return Err(this.map_dir_failure(failure)),
+            };
+
+            this.commit_dir_deltas(commit.allocated, commit.freed)?;
+            this.check_post_dir_fault(PostDirStep::TouchParent)?;
+            let nlink_delta = if kind == DirEntryKind::Directory {
+                1
+            } else {
+                0
+            };
+            this.touch_dir_timestamps(parent, nlink_delta, meta.now_ns)?;
+            Ok(target)
+        })
     }
 
     fn decrement_or_free_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+        self.check_post_dir_fault(PostDirStep::FreeRemoved)?;
         let mut dnode = self.read_checked_mut(handle)?;
         if dnode.obj_type == ObjectType::Directory || dnode.nlink <= 1 {
             self.pool
@@ -1053,33 +1091,34 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn setattr(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
-        self.ensure_mut_clean()?;
-        let mut dnode = self.read_checked_mut(handle)?;
-        if let Some(mode) = attr.mode {
-            dnode.mode = mode;
-        }
-        if let Some(uid) = attr.uid {
-            dnode.uid = uid;
-        }
-        if let Some(gid) = attr.gid {
-            dnode.gid = gid;
-        }
-        if let Some(flags) = attr.flags {
-            dnode.flags = flags;
-        }
-        if let Some(atime_ns) = attr.atime_ns {
-            dnode.atime_ns = atime_ns;
-        }
-        if let Some(mtime_ns) = attr.mtime_ns {
-            dnode.mtime_ns = mtime_ns;
-        }
-        if let Some(ctime_ns) = attr.ctime_ns {
-            dnode.ctime_ns = ctime_ns;
-        }
-        self.pool
-            .update_dnode(&mut self.io, handle, dnode)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        Ok(FileAttr::from_dnode(handle.id, &dnode))
+        self.run_atomic(|this| {
+            let mut dnode = this.read_checked_mut(handle)?;
+            if let Some(mode) = attr.mode {
+                dnode.mode = mode;
+            }
+            if let Some(uid) = attr.uid {
+                dnode.uid = uid;
+            }
+            if let Some(gid) = attr.gid {
+                dnode.gid = gid;
+            }
+            if let Some(flags) = attr.flags {
+                dnode.flags = flags;
+            }
+            if let Some(atime_ns) = attr.atime_ns {
+                dnode.atime_ns = atime_ns;
+            }
+            if let Some(mtime_ns) = attr.mtime_ns {
+                dnode.mtime_ns = mtime_ns;
+            }
+            if let Some(ctime_ns) = attr.ctime_ns {
+                dnode.ctime_ns = ctime_ns;
+            }
+            this.pool
+                .update_dnode(&mut this.io, handle, dnode)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+            Ok(FileAttr::from_dnode(handle.id, &dnode))
+        })
     }
 
     fn read(&mut self, handle: ObjHandle, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1123,142 +1162,146 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, FsError> {
-        self.ensure_mut_clean()?;
-        let dnode = self.read_checked_mut(handle)?;
-        match dnode.obj_type {
-            ObjectType::FileData => {}
-            ObjectType::Directory => return Err(FsError::IsDirectory),
-            _ => return Err(FsError::InvalidArgument),
-        }
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(FsError::InvalidArgument)?;
-        if end > MAX_FILE_SIZE {
-            return Err(FsError::InvalidArgument);
-        }
-
-        let start_blk = offset / BLOCK_SIZE as u64;
-        let start_off = (offset % BLOCK_SIZE as u64) as usize;
-        let last_blk = (end - 1) / BLOCK_SIZE as u64;
-        let eof_blk = dnode.size / BLOCK_SIZE as u64;
-        let eof_off = (dnode.size % BLOCK_SIZE as u64) as usize;
-        let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
-
-        let mut head_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
-        let mut tail_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
-        let mut data_pos = 0usize;
-
-        // First block: read-modify-write if unaligned or shorter than a full block.
-        let first_is_partial = start_off != 0 || data.len() < BLOCK_SIZE;
-        let first_entry = if first_is_partial {
-            let chunk = (BLOCK_SIZE - start_off).min(data.len());
-            let mut blk = Box::new([0u8; BLOCK_SIZE]);
-            if !dnode.root_bp.is_hole()
-                && start_blk < max_span_blocks
-                && start_blk * BLOCK_SIZE as u64 <= dnode.size
-            {
-                if let Err(err) = self.read_block_raw(&dnode, start_blk, &mut blk) {
-                    return Err(self.latch_if_io(err));
-                }
-                if start_blk == eof_blk && eof_off < start_off {
-                    blk[eof_off..start_off].fill(0);
-                }
+        self.run_atomic(|this| {
+            let dnode = this.read_checked_mut(handle)?;
+            match dnode.obj_type {
+                ObjectType::FileData => {}
+                ObjectType::Directory => return Err(FsError::IsDirectory),
+                _ => return Err(FsError::InvalidArgument),
             }
-            blk[start_off..start_off + chunk].copy_from_slice(&data[..chunk]);
-            data_pos = chunk;
-            head_buf = Some(blk);
-            Some(start_blk)
-        } else {
-            None
-        };
-
-        // Middle full 4 KiB blocks borrow directly from `data` with zero copy.
-        let mut middle_refs: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::new();
-        let mut cur_blk = if first_entry.is_some() {
-            start_blk + 1
-        } else {
-            start_blk
-        };
-        while data.len() - data_pos >= BLOCK_SIZE {
-            let slice: &[u8; BLOCK_SIZE] = data[data_pos..data_pos + BLOCK_SIZE]
-                .try_into()
-                .map_err(|_| FsError::InvalidArgument)?;
-            middle_refs.push((cur_blk, slice));
-            data_pos += BLOCK_SIZE;
-            cur_blk += 1;
-        }
-
-        // Last block: read-modify-write if trailing bytes are shorter than a full block.
-        let tail_rem = data.len() - data_pos;
-        if tail_rem > 0 {
-            debug_assert_eq!(cur_blk, last_blk);
-            let mut blk = Box::new([0u8; BLOCK_SIZE]);
-            if !dnode.root_bp.is_hole()
-                && last_blk < max_span_blocks
-                && last_blk * BLOCK_SIZE as u64 <= dnode.size
-            {
-                if let Err(err) = self.read_block_raw(&dnode, last_blk, &mut blk) {
-                    return Err(self.latch_if_io(err));
-                }
-                if last_blk == eof_blk && eof_off < BLOCK_SIZE {
-                    blk[eof_off..].fill(0);
-                }
+            if data.is_empty() {
+                return Ok(0);
             }
-            blk[..tail_rem].copy_from_slice(&data[data_pos..]);
-            tail_buf = Some(blk);
-        }
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or(FsError::InvalidArgument)?;
+            if end > MAX_FILE_SIZE {
+                return Err(FsError::InvalidArgument);
+            }
 
-        let mut writes: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(
-            usize::from(head_buf.is_some()) + middle_refs.len() + usize::from(tail_buf.is_some()),
-        );
-        if let (Some(idx), Some(ref blk)) = (first_entry, &head_buf) {
-            writes.push((idx, blk));
-        }
-        writes.extend_from_slice(&middle_refs);
-        if let Some(ref blk) = tail_buf {
-            writes.push((last_blk, blk));
-        }
+            let start_blk = offset / BLOCK_SIZE as u64;
+            let start_off = (offset % BLOCK_SIZE as u64) as usize;
+            let last_blk = (end - 1) / BLOCK_SIZE as u64;
+            let eof_blk = dnode.size / BLOCK_SIZE as u64;
+            let eof_off = (dnode.size % BLOCK_SIZE as u64) as usize;
+            let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
 
-        let new_size = (end > dnode.size).then_some(end);
-        self.pool
-            .write_object_blocks(&mut self.io, handle, &writes, new_size, self.try_lz4)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+            let mut head_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
+            let mut tail_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
+            let mut data_pos = 0usize;
 
-        let mut updated = self.read_checked_mut(handle)?;
-        updated.mtime_ns = now_ns;
-        updated.ctime_ns = now_ns;
-        self.pool
-            .update_dnode(&mut self.io, handle, updated)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+            // First block: read-modify-write if unaligned or shorter than a full block.
+            let first_is_partial = start_off != 0 || data.len() < BLOCK_SIZE;
+            let first_entry = if first_is_partial {
+                let chunk = (BLOCK_SIZE - start_off).min(data.len());
+                let mut blk = Box::new([0u8; BLOCK_SIZE]);
+                if !dnode.root_bp.is_hole()
+                    && start_blk < max_span_blocks
+                    && start_blk * BLOCK_SIZE as u64 <= dnode.size
+                {
+                    if let Err(err) = this.read_block_raw(&dnode, start_blk, &mut blk) {
+                        return Err(this.latch_if_io(err));
+                    }
+                    if start_blk == eof_blk && eof_off < start_off {
+                        blk[eof_off..start_off].fill(0);
+                    }
+                }
+                blk[start_off..start_off + chunk].copy_from_slice(&data[..chunk]);
+                data_pos = chunk;
+                head_buf = Some(blk);
+                Some(start_blk)
+            } else {
+                None
+            };
 
-        Ok(data.len())
+            // Middle full 4 KiB blocks borrow directly from `data` with zero copy.
+            let mut middle_refs: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::new();
+            let mut cur_blk = if first_entry.is_some() {
+                start_blk + 1
+            } else {
+                start_blk
+            };
+            while data.len() - data_pos >= BLOCK_SIZE {
+                let slice: &[u8; BLOCK_SIZE] = data[data_pos..data_pos + BLOCK_SIZE]
+                    .try_into()
+                    .map_err(|_| FsError::InvalidArgument)?;
+                middle_refs.push((cur_blk, slice));
+                data_pos += BLOCK_SIZE;
+                cur_blk += 1;
+            }
+
+            // Last block: read-modify-write if trailing bytes are shorter than a full block.
+            let tail_rem = data.len() - data_pos;
+            if tail_rem > 0 {
+                debug_assert_eq!(cur_blk, last_blk);
+                let mut blk = Box::new([0u8; BLOCK_SIZE]);
+                if !dnode.root_bp.is_hole()
+                    && last_blk < max_span_blocks
+                    && last_blk * BLOCK_SIZE as u64 <= dnode.size
+                {
+                    if let Err(err) = this.read_block_raw(&dnode, last_blk, &mut blk) {
+                        return Err(this.latch_if_io(err));
+                    }
+                    if last_blk == eof_blk && eof_off < BLOCK_SIZE {
+                        blk[eof_off..].fill(0);
+                    }
+                }
+                blk[..tail_rem].copy_from_slice(&data[data_pos..]);
+                tail_buf = Some(blk);
+            }
+
+            let mut writes: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(
+                usize::from(head_buf.is_some())
+                    + middle_refs.len()
+                    + usize::from(tail_buf.is_some()),
+            );
+            if let (Some(idx), Some(ref blk)) = (first_entry, &head_buf) {
+                writes.push((idx, blk));
+            }
+            writes.extend_from_slice(&middle_refs);
+            if let Some(ref blk) = tail_buf {
+                writes.push((last_blk, blk));
+            }
+
+            let new_size = (end > dnode.size).then_some(end);
+            this.pool
+                .write_object_blocks(&mut this.io, handle, &writes, new_size, this.try_lz4)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+
+            let mut updated = this.read_checked_mut(handle)?;
+            updated.mtime_ns = now_ns;
+            updated.ctime_ns = now_ns;
+            this.pool
+                .update_dnode(&mut this.io, handle, updated)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+
+            Ok(data.len())
+        })
     }
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
-        self.ensure_mut_clean()?;
-        let dnode = self.read_checked_mut(handle)?;
-        match dnode.obj_type {
-            ObjectType::FileData => {}
-            ObjectType::Directory => return Err(FsError::IsDirectory),
-            _ => return Err(FsError::InvalidArgument),
-        }
-        if new_size > MAX_FILE_SIZE {
-            return Err(FsError::InvalidArgument);
-        }
-        self.pool
-            .truncate_object(&mut self.io, handle, new_size, self.try_lz4)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        self.run_atomic(|this| {
+            let dnode = this.read_checked_mut(handle)?;
+            match dnode.obj_type {
+                ObjectType::FileData => {}
+                ObjectType::Directory => return Err(FsError::IsDirectory),
+                _ => return Err(FsError::InvalidArgument),
+            }
+            if new_size > MAX_FILE_SIZE {
+                return Err(FsError::InvalidArgument);
+            }
+            this.pool
+                .truncate_object(&mut this.io, handle, new_size, this.try_lz4)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
 
-        let mut updated = self.read_checked_mut(handle)?;
-        updated.mtime_ns = now_ns;
-        updated.ctime_ns = now_ns;
-        self.pool
-            .update_dnode(&mut self.io, handle, updated)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        Ok(())
+            let mut updated = this.read_checked_mut(handle)?;
+            updated.mtime_ns = now_ns;
+            updated.ctime_ns = now_ns;
+            this.pool
+                .update_dnode(&mut this.io, handle, updated)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+            Ok(())
+        })
     }
 
     fn create(
@@ -1280,39 +1323,44 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.ensure_mut_clean()?;
-        validate_component(name)?;
-        let res = {
-            let try_lz4 = self.try_lz4;
-            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
-            dir::unlink(objset, parent, name, &mut ctx)
-        };
-        let commit = match res {
-            Ok(c) => c,
-            Err(failure) => return Err(self.handle_dir_failure(failure)),
-        };
-        self.commit_dir_deltas(commit.allocated, commit.freed)?;
-        self.touch_dir_timestamps(parent, 0, now_ns)?;
-        self.decrement_or_free_object(commit.removed.handle, now_ns)
+        self.run_atomic(|this| {
+            validate_component(name)?;
+            let res = {
+                let try_lz4 = this.try_lz4;
+                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
+                dir::unlink(objset, parent, name, &mut ctx)
+            };
+            let commit = match res {
+                Ok(c) => c,
+                Err(failure) => return Err(this.map_dir_failure(failure)),
+            };
+            this.commit_dir_deltas(commit.allocated, commit.freed)?;
+            this.check_post_dir_fault(PostDirStep::TouchParent)?;
+            this.touch_dir_timestamps(parent, 0, now_ns)?;
+            this.decrement_or_free_object(commit.removed.handle, now_ns)
+        })
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.ensure_mut_clean()?;
-        validate_component(name)?;
-        let res = {
-            let try_lz4 = self.try_lz4;
-            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
-            dir::rmdir(objset, parent, name, &mut ctx)
-        };
-        let commit = match res {
-            Ok(c) => c,
-            Err(failure) => return Err(self.handle_dir_failure(failure)),
-        };
-        self.commit_dir_deltas(commit.allocated, commit.freed)?;
-        self.touch_dir_timestamps(parent, -1, now_ns)?;
-        self.pool
-            .free_object(&mut self.io, commit.removed.handle)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))
+        self.run_atomic(|this| {
+            validate_component(name)?;
+            let res = {
+                let try_lz4 = this.try_lz4;
+                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
+                dir::rmdir(objset, parent, name, &mut ctx)
+            };
+            let commit = match res {
+                Ok(c) => c,
+                Err(failure) => return Err(this.map_dir_failure(failure)),
+            };
+            this.commit_dir_deltas(commit.allocated, commit.freed)?;
+            this.check_post_dir_fault(PostDirStep::TouchParent)?;
+            this.touch_dir_timestamps(parent, -1, now_ns)?;
+            this.check_post_dir_fault(PostDirStep::FreeRemoved)?;
+            this.pool
+                .free_object(&mut this.io, commit.removed.handle)
+                .map_err(|e| this.latch_if_io(FsError::from(e)))
+        })
     }
 
     fn rename(
@@ -1323,60 +1371,64 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        self.ensure_mut_clean()?;
-        validate_component(src_name)?;
-        validate_component(dst_name)?;
+        self.run_atomic(|this| {
+            validate_component(src_name)?;
+            validate_component(dst_name)?;
 
-        let src_entry = {
-            let (objset, cache, layout) = self.pool.split_dir_read();
-            dir::lookup(objset, src_dir, src_name, &mut self.io, cache, layout)
-        }
-        .map_err(|e| self.latch_if_io(FsError::from(e)))?
-        .ok_or(FsError::NotFound)?;
+            let src_entry = {
+                let (objset, cache, layout) = this.pool.split_dir_read();
+                dir::lookup(objset, src_dir, src_name, &mut this.io, cache, layout)
+            }
+            .map_err(|e| this.latch_if_io(FsError::from(e)))?
+            .ok_or(FsError::NotFound)?;
 
-        let res = {
-            let try_lz4 = self.try_lz4;
-            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
-            dir::rename(objset, src_dir, src_name, dst_dir, dst_name, &mut ctx)
-        };
-        let commit = match res {
-            Ok(c) => c,
-            Err(failure) => return Err(self.handle_dir_failure(failure)),
-        };
-
-        let is_noop = (src_dir.id == dst_dir.id && src_name == dst_name)
-            || (commit.replaced.is_none()
-                && commit.allocated.is_empty()
-                && commit.freed.is_empty());
-        if is_noop {
-            return Ok(());
-        }
-
-        self.commit_dir_deltas(commit.allocated, commit.freed)?;
-
-        let moved_dir = src_entry.kind == DirEntryKind::Directory;
-        let replaced_dir = commit
-            .replaced
-            .as_ref()
-            .is_some_and(|e| e.kind == DirEntryKind::Directory);
-
-        if src_dir.id == dst_dir.id {
-            let delta = if replaced_dir { -1 } else { 0 };
-            self.touch_dir_timestamps(src_dir, delta, now_ns)?;
-        } else {
-            let src_delta = if moved_dir { -1 } else { 0 };
-            let dst_delta = match (moved_dir, replaced_dir) {
-                (true, false) => 1,
-                _ => 0,
+            let res = {
+                let try_lz4 = this.try_lz4;
+                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
+                dir::rename(objset, src_dir, src_name, dst_dir, dst_name, &mut ctx)
             };
-            self.touch_dir_timestamps(src_dir, src_delta, now_ns)?;
-            self.touch_dir_timestamps(dst_dir, dst_delta, now_ns)?;
-        }
+            let commit = match res {
+                Ok(c) => c,
+                Err(failure) => return Err(this.map_dir_failure(failure)),
+            };
 
-        if let Some(old) = commit.replaced {
-            self.decrement_or_free_object(old.handle, now_ns)?;
-        }
-        Ok(())
+            let is_noop = (src_dir.id == dst_dir.id && src_name == dst_name)
+                || (commit.replaced.is_none()
+                    && commit.allocated.is_empty()
+                    && commit.freed.is_empty());
+            if is_noop {
+                return Ok(());
+            }
+
+            this.commit_dir_deltas(commit.allocated, commit.freed)?;
+
+            let moved_dir = src_entry.kind == DirEntryKind::Directory;
+            let replaced_dir = commit
+                .replaced
+                .as_ref()
+                .is_some_and(|e| e.kind == DirEntryKind::Directory);
+
+            if src_dir.id == dst_dir.id {
+                let delta = if replaced_dir { -1 } else { 0 };
+                this.check_post_dir_fault(PostDirStep::TouchParent)?;
+                this.touch_dir_timestamps(src_dir, delta, now_ns)?;
+            } else {
+                let src_delta = if moved_dir { -1 } else { 0 };
+                let dst_delta = match (moved_dir, replaced_dir) {
+                    (true, false) => 1,
+                    _ => 0,
+                };
+                this.check_post_dir_fault(PostDirStep::TouchParent)?;
+                this.touch_dir_timestamps(src_dir, src_delta, now_ns)?;
+                this.check_post_dir_fault(PostDirStep::TouchDst)?;
+                this.touch_dir_timestamps(dst_dir, dst_delta, now_ns)?;
+            }
+
+            if let Some(old) = commit.replaced {
+                this.decrement_or_free_object(old.handle, now_ns)?;
+            }
+            Ok(())
+        })
     }
 
     fn readdir(
@@ -2018,5 +2070,219 @@ mod tests {
             );
             assert!(!format!("{err}").is_empty());
         }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct PoolStateSnap {
+        allocatable: u64,
+        on_disk_free: u64,
+        pending_allocated: Vec<BlkPtr>,
+        pending_freed: Vec<BlkPtr>,
+        object_count: u64,
+        next_generation: u64,
+        next_object_id: u64,
+        root_attr: FileAttr,
+    }
+
+    fn snap_state(fs: &mut SnapFs<FaultMemIo>) -> PoolStateSnap {
+        let root = fs.root();
+        let root_attr = fs.getattr(root).unwrap();
+        PoolStateSnap {
+            allocatable: fs.pool().allocator().allocatable_blocks(),
+            on_disk_free: fs.pool().allocator().on_disk_free_blocks(),
+            pending_allocated: fs.pool().pending_allocated().to_vec(),
+            pending_freed: fs.pool().pending_freed().to_vec(),
+            object_count: fs.pool().objset().object_count(),
+            next_generation: fs.pool().objset().next_generation(),
+            next_object_id: fs.pool().objset().next_object_id(),
+            root_attr,
+        }
+    }
+
+    fn assert_clean_and_unchanged(
+        fs: &mut SnapFs<FaultMemIo>,
+        before: &PoolStateSnap,
+        label: &str,
+    ) {
+        assert_eq!(
+            fs.volume_state(),
+            VolumeState::Clean,
+            "{label}: volume state"
+        );
+        let after = snap_state(fs);
+        assert_eq!(&after, before, "{label}: pool state changed after error");
+        let sync_res = fs.sync(999_999).unwrap();
+        assert!(
+            !sync_res.wrote_uberblock,
+            "{label}: failed op left dirty state committed by sync"
+        );
+    }
+
+    #[test]
+    fn dir_mutation_post_dir_fault_rolls_back_atomically() {
+        let mut fs = mount_fresh(false);
+        let d1 = fs.mkdir_path(b"/d1", dir_meta(10)).unwrap();
+        let d2 = fs.mkdir_path(b"/d2", dir_meta(11)).unwrap();
+        let empty_dir = fs.mkdir_path(b"/d1/empty", dir_meta(12)).unwrap();
+        let f_src = fs.create_path(b"/d1/src", file_meta(13)).unwrap();
+        let f_dst = fs.create_path(b"/d2/dst", file_meta(14)).unwrap();
+        fs.write(f_src, 0, b"src-bytes", 15).unwrap();
+        fs.write(f_dst, 0, b"dst-bytes", 16).unwrap();
+        fs.sync(20).unwrap();
+
+        // 1. create: CommitDeltas & TouchParent
+        for step in [PostDirStep::CommitDeltas, PostDirStep::TouchParent] {
+            let before = snap_state(&mut fs);
+            let d1_before = fs.getattr(d1).unwrap();
+            fs.inject_post_dir_fault = Some((step, FsError::NoSpace));
+            assert_eq!(
+                fs.create(d1, b"new_file", file_meta(100)),
+                Err(FsError::NoSpace)
+            );
+            assert_eq!(fs.lookup_path(b"/d1/new_file"), Err(FsError::NotFound));
+            assert_eq!(fs.getattr(d1).unwrap(), d1_before);
+            assert_clean_and_unchanged(&mut fs, &before, &format!("create/{step:?}"));
+        }
+
+        // 2. mkdir: CommitDeltas & TouchParent
+        for step in [PostDirStep::CommitDeltas, PostDirStep::TouchParent] {
+            let before = snap_state(&mut fs);
+            let d1_before = fs.getattr(d1).unwrap();
+            fs.inject_post_dir_fault = Some((step, FsError::NoSpace));
+            assert_eq!(
+                fs.mkdir(d1, b"new_dir", dir_meta(101)),
+                Err(FsError::NoSpace)
+            );
+            assert_eq!(fs.lookup_path(b"/d1/new_dir"), Err(FsError::NotFound));
+            assert_eq!(fs.getattr(d1).unwrap(), d1_before);
+            assert_clean_and_unchanged(&mut fs, &before, &format!("mkdir/{step:?}"));
+        }
+
+        // 3. unlink: CommitDeltas, TouchParent, FreeRemoved
+        for step in [
+            PostDirStep::CommitDeltas,
+            PostDirStep::TouchParent,
+            PostDirStep::FreeRemoved,
+        ] {
+            let before = snap_state(&mut fs);
+            let d1_before = fs.getattr(d1).unwrap();
+            let f_before = fs.getattr(f_src).unwrap();
+            fs.inject_post_dir_fault = Some((step, FsError::NoSpace));
+            assert_eq!(fs.unlink(d1, b"src", 102), Err(FsError::NoSpace));
+            assert_eq!(fs.lookup_path(b"/d1/src").unwrap().handle, f_src);
+            assert_eq!(fs.getattr(d1).unwrap(), d1_before);
+            assert_eq!(fs.getattr(f_src).unwrap(), f_before);
+            assert_clean_and_unchanged(&mut fs, &before, &format!("unlink/{step:?}"));
+        }
+
+        // 4. rmdir: CommitDeltas, TouchParent, FreeRemoved
+        for step in [
+            PostDirStep::CommitDeltas,
+            PostDirStep::TouchParent,
+            PostDirStep::FreeRemoved,
+        ] {
+            let before = snap_state(&mut fs);
+            let d1_before = fs.getattr(d1).unwrap();
+            let empty_before = fs.getattr(empty_dir).unwrap();
+            fs.inject_post_dir_fault = Some((step, FsError::NoSpace));
+            assert_eq!(fs.rmdir(d1, b"empty", 103), Err(FsError::NoSpace));
+            assert_eq!(fs.lookup_path(b"/d1/empty").unwrap().handle, empty_dir);
+            assert_eq!(fs.getattr(d1).unwrap(), d1_before);
+            assert_eq!(fs.getattr(empty_dir).unwrap(), empty_before);
+            assert_clean_and_unchanged(&mut fs, &before, &format!("rmdir/{step:?}"));
+        }
+
+        // 5. cross-dir rename over existing file: CommitDeltas, TouchParent, TouchDst, FreeRemoved
+        for step in [
+            PostDirStep::CommitDeltas,
+            PostDirStep::TouchParent,
+            PostDirStep::TouchDst,
+            PostDirStep::FreeRemoved,
+        ] {
+            let before = snap_state(&mut fs);
+            let d1_before = fs.getattr(d1).unwrap();
+            let d2_before = fs.getattr(d2).unwrap();
+            let dst_before = fs.getattr(f_dst).unwrap();
+            fs.inject_post_dir_fault = Some((step, FsError::NoSpace));
+            assert_eq!(
+                fs.rename(d1, b"src", d2, b"dst", 104),
+                Err(FsError::NoSpace)
+            );
+            assert_eq!(fs.lookup_path(b"/d1/src").unwrap().handle, f_src);
+            assert_eq!(fs.lookup_path(b"/d2/dst").unwrap().handle, f_dst);
+            assert_eq!(fs.getattr(d1).unwrap(), d1_before);
+            assert_eq!(fs.getattr(d2).unwrap(), d2_before);
+            assert_eq!(fs.getattr(f_dst).unwrap(), dst_before);
+            assert_clean_and_unchanged(&mut fs, &before, &format!("rename/{step:?}"));
+        }
+
+        // Verify a real subsequent rename + fsync still succeeds cleanly.
+        fs.rename(d1, b"src", d2, b"dst", 105).unwrap();
+        assert_eq!(fs.lookup_path(b"/d1/src"), Err(FsError::NotFound));
+        assert_eq!(fs.lookup_path(b"/d2/dst").unwrap().handle, f_src);
+        assert_eq!(fs.getattr(f_dst), Err(FsError::NotFound));
+        assert!(fs.sync(106).unwrap().wrote_uberblock);
+    }
+
+    #[test]
+    fn real_nospace_during_dir_and_file_ops_rolls_back_cleanly() {
+        // Minimal data region (64 blocks) so natural ENOSPC is hit quickly.
+        let layout = PoolLayout::new(136, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x77; 32], 16, 10, false).unwrap();
+        let filler = fs.create_path(b"/filler", file_meta(11)).unwrap();
+
+        // Fill data region leaving zero blocks for further writes/dirs.
+        let mut written_blocks = 0u64;
+        loop {
+            let mut blk = vec![0xA5u8; BLOCK_SIZE];
+            blk[0] = (written_blocks & 0xFF) as u8;
+            match fs.write(filler, written_blocks * BLOCK_SIZE as u64, &blk, 12) {
+                Ok(_) => written_blocks += 1,
+                Err(FsError::NoSpace) => break,
+                Err(other) => panic!("unexpected error filling pool: {other:?}"),
+            }
+        }
+        assert!(written_blocks > 0);
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+
+        // Creating a file when only 1 block remains (tree growth needed 2) uses it.
+        // Loop until `allocatable_blocks() == 0` so the next create/mkdir hits ENOSPC.
+        let mut extra = 0u64;
+        while fs.pool().allocator().allocatable_blocks() > 0 {
+            let name = format!("pad_{extra}");
+            match fs.create(fs.root(), name.as_bytes(), file_meta(15 + extra)) {
+                Ok(_) => extra += 1,
+                Err(FsError::NoSpace) => break,
+                Err(other) => panic!("unexpected error draining pool: {other:?}"),
+            }
+        }
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+
+        let before = snap_state(&mut fs);
+        assert_eq!(
+            fs.create_path(b"/overflow_file", file_meta(20)),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.lookup_path(b"/overflow_file"), Err(FsError::NotFound));
+        assert_eq!(
+            fs.mkdir_path(b"/overflow_dir", dir_meta(21)),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.lookup_path(b"/overflow_dir"), Err(FsError::NotFound));
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+        assert_eq!(snap_state(&mut fs), before);
+    }
+
+    #[test]
+    fn io_error_in_run_atomic_poisons_volume_instead_of_rolling_back() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        fs.inject_post_dir_fault =
+            Some((PostDirStep::TouchParent, FsError::Io(BlockIoError::IoError)));
+        let err = fs.create(root, b"boom", file_meta(50)).unwrap_err();
+        assert!(err.is_io_error());
+        assert_eq!(fs.volume_state(), VolumeState::Failed);
+        assert_eq!(fs.sync(51), Err(FsError::VolumeFailed));
     }
 }

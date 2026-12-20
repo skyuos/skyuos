@@ -297,6 +297,14 @@ pub struct Pool {
     metadata_dirty: bool,
 }
 
+pub(crate) struct PoolTxnSnapshot {
+    objset: ObjSet,
+    allocator: PoolAllocator,
+    pending_allocated_len: usize,
+    pending_freed_len: usize,
+    metadata_dirty: bool,
+}
+
 impl fmt::Debug for Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pool")
@@ -1171,6 +1179,24 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn txn_snapshot(&self) -> PoolTxnSnapshot {
+        PoolTxnSnapshot {
+            objset: self.objset.clone(),
+            allocator: self.allocator.clone(),
+            pending_allocated_len: self.pending_allocated.len(),
+            pending_freed_len: self.pending_freed.len(),
+            metadata_dirty: self.metadata_dirty,
+        }
+    }
+
+    pub(crate) fn restore_txn_snapshot(&mut self, snap: PoolTxnSnapshot) {
+        self.objset = snap.objset;
+        self.allocator = snap.allocator;
+        self.pending_allocated.truncate(snap.pending_allocated_len);
+        self.pending_freed.truncate(snap.pending_freed_len);
+        self.metadata_dirty = snap.metadata_dirty;
+    }
+
     fn apply_cow_commit(
         &mut self,
         io: &mut impl BlockIo,
@@ -1196,7 +1222,7 @@ impl Pool {
         Ok(())
     }
 
-    pub(crate) fn rollback_same_txg_allocations(&mut self, allocated: &[BlkPtr]) {
+    fn rollback_same_txg_allocations(&mut self, allocated: &[BlkPtr]) {
         for bp in allocated {
             if !bp.is_hole() {
                 if let Ok(ext) = Extent::new(bp.offset_blocks, 1) {
