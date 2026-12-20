@@ -3,6 +3,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod object_store;
+
+pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+
 #[cfg(test)]
 mod tests {
     #[test]

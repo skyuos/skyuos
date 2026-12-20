@@ -26,7 +26,23 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## CK02
 
-_Pending._
+- Branch: `gemini/CK02-mock-object-store`
+- Scope (`crates/partition0-io`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`):
+  - `Cargo.toml`: added `blake3 = { version = "1", default-features = false }` and `ckpt-types = { path = "../ckpt-types" }`.
+  - `src/object_store.rs`:
+    - `ObjectStoreError` (`NotFound`, `InvalidKey`, `PartialUpload`, `ChecksumMismatch`, `IoError`) implementing `core::fmt::Display` and `core::error::Error`.
+    - Object-safe `ObjectStore` trait (`put_object`, `get_object`, `head_object`, `delete_object`, all taking `&mut self` matching `snapfs_core::BlockIo` and mutable `CK10` network sessions) returning `ckpt_types::ObjectRef` with `len` and `BLAKE3-256` digest of stored bytes.
+    - `MockObjectStore` (`Send + Sync`) backed by `BTreeMap<String, Vec<u8>>` with strict read-after-write consistency, `ckpt-types` key validation (non-empty, `<= MAX_OBJECT_KEY_LEN`, no NUL bytes), inspection helpers (`keys`, `len`, `is_empty`, `contains_key`), and deterministic one-shot fault injection (`fail_next_put`, `inject_partial_upload`, `inject_corrupt_reported_checksum`, `inject_get_error` in a plain `BTreeMap`, `clear_faults`).
+    - Fault precedence: key validation runs first (never consumes faults); `fail_next_put` runs before `partial_upload`; `partial_upload` returns `PartialUpload` without committing or overwriting any existing object and without consuming `corrupt_reported_checksum`; `corrupt_reported_checksum` commits the true bytes while flipping byte 0 of the returned `ObjectRef::blake3_256` so publishers detect mismatch on confirmation.
+  - `src/lib.rs`: added `extern crate alloc;`, `pub mod object_store;`, and re-exports (`MockObjectStore`, `ObjectStore`, `ObjectStoreError`).
+  - Unit tests (10 tests in `object_store::tests`): round-trip/read-after-write/BLAKE3-256 accuracy, invalid key rejection matching `ObjectRef::validate`, one-shot `fail_next_put`, `inject_partial_upload` leaving absent keys uncommitted and existing keys untouched, `inject_corrupt_reported_checksum`, fault ordering, one-shot `inject_get_error`, `clear_faults`, `Display` + `core::error::Error`, and `dyn ObjectStore` object safety.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p partition0-io`
+  - `CARGO_BUILD_JOBS=2 cargo check -p partition0-io --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p partition0-io --no-deps --locked`
 
 ## FS01
 

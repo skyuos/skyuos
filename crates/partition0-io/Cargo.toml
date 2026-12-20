@@ -3,3 +3,7 @@ name = "partition0-io"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+ckpt-types = { path = "../ckpt-types" }

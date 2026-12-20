@@ -125,6 +125,10 @@ version = "0.1.0"
 [[package]]
 name = "partition0-io"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ckpt-types",
+]
 
 [[package]]
 name = "rustversion"
