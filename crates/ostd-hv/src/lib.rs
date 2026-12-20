@@ -12,9 +12,11 @@ pub mod layout;
 pub use boot::boot_with_entry;
 pub use boot::{boot_from_ref, init_from_boot_info, GuestEntryFn, OstdFrame};
 pub use dma::{write_snap_ack, OstdDmaRegion, G2P_HEAD_OFF, G2P_TAIL_OFF};
+#[cfg(any(test, feature = "test-util"))]
+pub use events_time::VcpuStateBacking;
 pub use events_time::{
-    ack_snapshot_commit, apply_wall_offset, arm_timer, dma_notify, halt_until_event, monotonic_ns,
-    rdtsc, scale_tsc_to_ns, wall_clock_ns, TimeSnapshot, VcpuStateBacking, VcpuStateView,
+    ack_snapshot_commit, apply_wall_offset, halt_until_event, rdtsc, renotify_snapshot_commit,
+    scale_tsc_to_ns, AckCommitError, TimeSnapshot, VcpuStateView,
 };
 pub use hypercalls::{
     hv_dma_notify, hv_mmu_batch, hv_mmu_map, hv_mmu_unmap, hv_poll_or_halt, hv_run_user_asid,

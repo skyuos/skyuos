@@ -5,6 +5,18 @@
 //! Rust aliasing/data-race UB, [`OstdDmaRegion`] never materializes `&[u8]` or
 //! `&mut [u8]` references to backing memory; every access goes through
 //! `AtomicU8`, `AtomicU16`, or `AtomicU32` raw-pointer operations.
+//!
+//! # Same-Width Atomic Requirement
+//!
+//! Under Rust's atomic memory model, unsynchronized mixed-width concurrent
+//! accesses that overlap a write are undefined behavior even when all accesses
+//! are atomic. Callers sharing DMA memory across Partition 0, `cvm-hv`, or
+//! threads must ensure every field is accessed using the same atomic width
+//! (for example, `u16` for virtio ring indices/flags, `u32` for snapshot ring
+//! cursors, and `u8` for data payload buffers).
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("ostd-hv requires a little-endian target");
 
 use core::mem::offset_of;
 use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU8, Ordering};
@@ -45,10 +57,11 @@ impl OstdDmaRegion {
     ///
     /// - `[base, base + len)` must point to valid, mapped, readable and writable
     ///   memory for the entire lifetime of the returned [`OstdDmaRegion`].
-    /// - Any concurrent access to this memory by other cores, Partition 0, or
-    ///   `cvm-hv` must be compatible with atomic byte/`u16`/`u32` operations
-    ///   and must not create conflicting non-atomic Rust references (`&[u8]` or
-    ///   `&mut [u8]`).
+    /// - Concurrent accesses by other cores, Partition 0, or `cvm-hv` must not
+    ///   create conflicting non-atomic Rust references (`&[u8]` or `&mut [u8]`)
+    ///   and must obey the **same-width atomic requirement**: no unsynchronized
+    ///   partially overlapping accesses of different widths (e.g., byte loads
+    ///   racing against `u16`/`u32` atomic stores).
     pub unsafe fn from_raw_parts(base: *mut u8, len: usize) -> Result<Self, FrameError> {
         if base.is_null() {
             return Err(FrameError::InvalidRange);
@@ -74,8 +87,8 @@ impl OstdDmaRegion {
     /// Must be called inside the guest kernel ASID where `[STATIC_DMA_ARENA]`
     /// is identity-mapped (`VA == GPA`) at `split.dma_arena()`, and the mapping
     /// must remain valid for the lifetime of the returned [`OstdDmaRegion`].
-    /// Concurrent accesses from Partition 0 / `cvm-hv` must follow the atomic
-    /// access rules documented on [`Self::from_raw_parts`].
+    /// Concurrent accesses from Partition 0 / `cvm-hv` must follow the
+    /// same-width atomic access rules documented on [`Self::from_raw_parts`].
     pub unsafe fn from_gpa_split(split: &GpaSplit) -> Result<Self, FrameError> {
         let (base_gpa, len_u64) = split.dma_arena();
         if len_u64 != STATIC_DMA_ARENA_SIZE as u64 {
@@ -85,27 +98,48 @@ impl OstdDmaRegion {
         let len = usize::try_from(len_u64).map_err(|_| FrameError::InvalidRange)?;
         let base = core::ptr::with_exposed_provenance_mut(base_addr);
         // SAFETY: Caller guarantees the identity-mapped DMA arena satisfies
-        // all `from_raw_parts` preconditions.
+        // all `from_raw_parts` preconditions including same-width atomics.
         unsafe { Self::from_raw_parts(base, len) }
     }
 
     /// Safe scoped constructor for host tests and harnesses backed by an
-    /// `AtomicU8` slice.
+    /// exclusively borrowed `AtomicU8` slice.
+    ///
+    /// Taking `&mut [AtomicU8]` guarantees no caller alias can perform
+    /// conflicting mixed-width atomic byte accesses while `f` uses `u16`/`u32`
+    /// operations on the same bytes.
     ///
     /// Returns [`FrameError::Unaligned`] if `buf` is not 4-byte aligned, or
     /// [`FrameError::InvalidRange`] if `buf.len() > STATIC_DMA_ARENA_SIZE`.
     /// Because [`OstdDmaRegion`] is neither `Copy` nor `Clone`, it cannot
     /// escape `f`.
+    ///
+    /// ```compile_fail
+    /// use core::sync::atomic::{AtomicU8, Ordering};
+    /// use frame_api::UntypedSliceOps;
+    /// use ostd_hv::OstdDmaRegion;
+    ///
+    /// #[repr(C, align(4))]
+    /// struct Aligned([AtomicU8; 8]);
+    ///
+    /// const ZERO: AtomicU8 = AtomicU8::new(0);
+    /// let mut buf = Aligned([ZERO; 8]);
+    /// let alias: &[AtomicU8] = &buf.0;
+    /// let _ = OstdDmaRegion::with_atomic_slice(&mut buf.0, |dma| {
+    ///     let _ = dma.store_u32_release(0, 0x1234_5678);
+    ///     let _ = alias[0].load(Ordering::Relaxed);
+    /// });
+    /// ```
     pub fn with_atomic_slice<R>(
-        buf: &[AtomicU8],
+        buf: &mut [AtomicU8],
         f: impl FnOnce(&Self) -> R,
     ) -> Result<R, FrameError> {
-        let base = buf.as_ptr().cast_mut().cast::<u8>();
-        // SAFETY: Every element of `buf` is an `AtomicU8` (transparent over
-        // `UnsafeCell<u8>`), so `base` carries read/write interior-mutability
-        // provenance over `[0, buf.len())` for the duration of `f`.
-        // `OstdDmaRegion` is neither `Copy` nor `Clone`, so it cannot outlive `buf`.
-        let region = unsafe { Self::from_raw_parts(base, buf.len()) }?;
+        let len = buf.len();
+        let base = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `&mut [AtomicU8]` gives exclusive access for the duration of
+        // `f`, ruling out conflicting mixed-width aliases. `OstdDmaRegion` is
+        // neither `Copy` nor `Clone`, so it cannot outlive `buf`.
+        let region = unsafe { Self::from_raw_parts(base, len) }?;
         Ok(f(&region))
     }
 
@@ -205,14 +239,17 @@ impl UntypedSliceOps for OstdDmaRegion {
 /// DMA arena byte offset (`ack_dma_off`) for
 /// [`crate::hypercalls::hv_snap_commit_ack`].
 ///
+/// This ring is single-producer (the guest agent kernel); callers must not
+/// invoke `write_snap_ack` concurrently from multiple producers.
+///
 /// [`SnapCtrlRingHeader`] at `SNAP_CTRL_G2P_RING.offset` is the single source
 /// of truth for cursor state (no shadow cursor):
 /// 1. Encode `ack` (`SnapAck::encode`), returning [`FrameError::InvalidRecord`]
 ///    on invalid payload.
 /// 2. `Acquire`-load `tail` (`+4`) and `head` (`+0`) from [`SNAP_CTRL_G2P_RING`].
 /// 3. Verify `head.wrapping_sub(tail) < SNAP_CTRL_G2P_SLOTS as u32`; if full or
-///    if occupancy is invalid (`>= 32`), return [`FrameError::InvalidState`]
-///    without modifying the ring.
+///    if occupancy is invalid (including hostile `tail > head`), return
+///    [`FrameError::InvalidState`] without modifying the ring.
 /// 4. Write the 128-byte encoded `SnapAck` at `snap_ctrl_g2p_slot_offset(head)`.
 /// 5. `Release`-store `head.wrapping_add(1)` to `SNAP_CTRL_G2P_RING.offset`.
 pub fn write_snap_ack<D: UntypedSliceOps + ?Sized>(
@@ -233,32 +270,40 @@ pub fn write_snap_ack<D: UntypedSliceOps + ?Sized>(
 }
 
 #[cfg(test)]
+pub(crate) mod test_util {
+    extern crate std;
+
+    use core::sync::atomic::AtomicU8;
+
+    /// 4-byte-aligned backing buffer for unit tests covering the full
+    /// `SNAP_CTRL_G2P_RING` (`0x1000..0x3000`).
+    #[repr(C, align(4))]
+    pub(crate) struct AlignedBuf<const N: usize>(pub(crate) [AtomicU8; N]);
+
+    impl<const N: usize> AlignedBuf<N> {
+        pub(crate) fn zeroed() -> std::boxed::Box<Self> {
+            #[allow(clippy::declare_interior_mutable_const)]
+            const ZERO: AtomicU8 = AtomicU8::new(0);
+            std::boxed::Box::new(Self([ZERO; N]))
+        }
+
+        pub(crate) fn as_mut_slice(&mut self) -> &mut [AtomicU8] {
+            &mut self.0
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     extern crate std;
     use std::vec;
 
     use hv_abi::{SNAP_ACK_LEN, SNAP_CTRL_G2P_SLOT_SIZE};
 
+    use crate::layout::test_helpers::valid_boot_info;
+
+    use super::test_util::AlignedBuf;
     use super::*;
-
-    /// 4-byte-aligned backing buffer for unit tests covering the full
-    /// `SNAP_CTRL_G2P_RING` (`0x1000..0x3000`).
-    #[repr(C, align(4))]
-    struct AlignedBuf<const N: usize>([AtomicU8; N]);
-
-    impl<const N: usize> AlignedBuf<N> {
-        fn zeroed() -> std::boxed::Box<Self> {
-            // Allocate as aligned u32s? Simpler: inline const init for small sizes
-            // via Vec<u32> isn't needed with const repeat in Rust 1.83+.
-            #[allow(clippy::declare_interior_mutable_const)]
-            const ZERO: AtomicU8 = AtomicU8::new(0);
-            std::boxed::Box::new(Self([ZERO; N]))
-        }
-
-        fn as_slice(&self) -> &[AtomicU8] {
-            &self.0
-        }
-    }
 
     fn sample_ack(txg: u64, hold_id: u64) -> SnapAck {
         let mut root = [0u8; 64];
@@ -268,9 +313,9 @@ mod tests {
     }
 
     #[test]
-    fn from_raw_parts_validates_null_alignment_and_len() {
-        let buf = AlignedBuf::<64>::zeroed();
-        let ptr = buf.as_slice().as_ptr().cast_mut().cast::<u8>();
+    fn from_raw_parts_and_gpa_split_validate_invariants() {
+        let mut buf = AlignedBuf::<64>::zeroed();
+        let ptr = buf.as_mut_slice().as_mut_ptr().cast::<u8>();
 
         assert_eq!(
             unsafe { OstdDmaRegion::from_raw_parts(core::ptr::null_mut(), 64) }.unwrap_err(),
@@ -287,12 +332,19 @@ mod tests {
         let ok = unsafe { OstdDmaRegion::from_raw_parts(ptr, 64) }.unwrap();
         assert_eq!(ok.len(), 64);
         assert!(!ok.is_empty());
+
+        // `from_gpa_split` constructs a 16 MiB region from a validated `GpaSplit`
+        // (do not dereference the simulated GPA on the host).
+        let split = GpaSplit::from_boot_info(&valid_boot_info()).unwrap();
+        let from_split = unsafe { OstdDmaRegion::from_gpa_split(&split) }.unwrap();
+        assert_eq!(from_split.len(), STATIC_DMA_ARENA_SIZE);
+        assert_eq!(from_split.base as u64, split.dma_arena().0);
     }
 
     #[test]
     fn dma_region_bytes_and_atomics_round_trip_and_check_bounds() {
-        let buf = AlignedBuf::<64>::zeroed();
-        OstdDmaRegion::with_atomic_slice(buf.as_slice(), |dma| {
+        let mut buf = AlignedBuf::<64>::zeroed();
+        OstdDmaRegion::with_atomic_slice(buf.as_mut_slice(), |dma| {
             // Byte read/write and bounds checks.
             let payload = [0x11, 0x22, 0x33, 0x44, 0x55];
             assert_eq!(dma.write_bytes(4, &payload), Ok(()));
@@ -349,14 +401,14 @@ mod tests {
         .unwrap();
 
         // Unaligned slice rejected by with_atomic_slice.
-        let unaligned = &buf.as_slice()[1..];
+        let unaligned = &mut buf.as_mut_slice()[1..];
         assert!(OstdDmaRegion::with_atomic_slice(unaligned, |_| ()).is_err());
     }
 
     #[test]
-    fn write_snap_ack_publishes_slots_rejects_full_and_wraps_u32() {
-        let buf = AlignedBuf::<0x4000>::zeroed();
-        OstdDmaRegion::with_atomic_slice(buf.as_slice(), |dma| {
+    fn write_snap_ack_publishes_slots_rejects_full_hostile_tail_and_wraps_u32() {
+        let mut buf = AlignedBuf::<0x4000>::zeroed();
+        OstdDmaRegion::with_atomic_slice(buf.as_mut_slice(), |dma| {
             // Fill all 32 slots.
             for i in 0..SNAP_CTRL_G2P_SLOTS as u32 {
                 let ack = sample_ack(i as u64 + 1, i as u64 + 100);
@@ -381,7 +433,7 @@ mod tests {
                 .unwrap();
             assert_eq!(SnapAck::decode(&slot0), Ok(sample_ack(1, 100)));
 
-            // Impossible occupancy (head - tail > 32) also rejected without mutation.
+            // Impossible occupancy (head - tail > 32) rejected without mutation.
             dma.store_u32_release(G2P_HEAD_OFF, (SNAP_CTRL_G2P_SLOTS as u32) + 1)
                 .unwrap();
             assert_eq!(write_snap_ack(dma, &extra), Err(FrameError::InvalidState));
@@ -389,6 +441,13 @@ mod tests {
                 dma.load_u32_acquire(G2P_HEAD_OFF),
                 Ok((SNAP_CTRL_G2P_SLOTS as u32) + 1)
             );
+
+            // Hostile `tail > head` (non-wrapping ahead cursor) rejected without mutation.
+            dma.store_u32_release(G2P_HEAD_OFF, 5).unwrap();
+            dma.store_u32_release(G2P_TAIL_OFF, 6).unwrap();
+            assert_eq!(write_snap_ack(dma, &extra), Err(FrameError::InvalidState));
+            assert_eq!(dma.load_u32_acquire(G2P_HEAD_OFF), Ok(5));
+            assert_eq!(dma.load_u32_acquire(G2P_TAIL_OFF), Ok(6));
 
             // Invalid Skipped payload rejected before touching ring cursors.
             let mut bad_skipped = SnapAck::skipped([0x11; 16]);
@@ -423,8 +482,8 @@ mod tests {
         .unwrap();
 
         // Undersized region fails with OutOfBounds.
-        let tiny = AlignedBuf::<0x100>::zeroed();
-        OstdDmaRegion::with_atomic_slice(tiny.as_slice(), |dma| {
+        let mut tiny = AlignedBuf::<0x100>::zeroed();
+        OstdDmaRegion::with_atomic_slice(tiny.as_mut_slice(), |dma| {
             assert_eq!(
                 write_snap_ack(dma, &sample_ack(1, 1)),
                 Err(FrameError::OutOfBounds)
@@ -434,12 +493,12 @@ mod tests {
 
         // Aligned zero-length slice succeeds with len == 0; dangling align-1 empty Vec is Unaligned.
         assert_eq!(
-            OstdDmaRegion::with_atomic_slice(&tiny.as_slice()[..0], |dma| dma.len()),
+            OstdDmaRegion::with_atomic_slice(&mut tiny.as_mut_slice()[..0], |dma| dma.len()),
             Ok(0)
         );
-        let empty = vec![];
+        let mut empty = vec![];
         assert_eq!(
-            OstdDmaRegion::with_atomic_slice(&empty, |dma| dma.len()),
+            OstdDmaRegion::with_atomic_slice(&mut empty, |dma| dma.len()),
             Err(FrameError::Unaligned)
         );
     }

@@ -14,22 +14,30 @@
 //!   4. `store(seq, even, Ordering::Release)` (publishes the completed generation)
 //! - **Reader (`ostd-hv`):**
 //!   1. `seq1 = load(seq, Ordering::Acquire)` — retry if `seq1 & 1 != 0`
-//!   2. Atomic `Relaxed` loads of all five time fields (`AtomicU64::from_ptr`
-//!      on 64-bit-atomic targets; split `AtomicU32` fallback otherwise)
-//!   3. **`fence(Ordering::Acquire)`** immediately before loading `seq2`
+//!   2. Atomic `Relaxed` loads of all five time fields (`AtomicU64::from_ptr`)
+//!   3. Sample `RDTSC` **inside** the retry loop so the timestamp and scaling
+//!      parameters belong to the same seqlock generation
+//!   4. **`fence(Ordering::Acquire)`** immediately before loading `seq2`
 //!      (roach-motel rule: an `Acquire` load on `seq2` alone would NOT stop
-//!      preceding `Relaxed` payload loads from sinking past `seq2`)
-//!   4. `seq2 = load(seq, Ordering::Relaxed)` — retry if `seq1 != seq2`
+//!      preceding `Relaxed` payload loads or `RDTSC` from sinking past `seq2`)
+//!   5. `seq2 = load(seq, Ordering::Relaxed)` — retry if `seq1 != seq2`
 
-use core::cell::UnsafeCell;
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("ostd-hv requires 64-bit atomics");
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("ostd-hv requires a little-endian target");
+
+use core::fmt;
+use core::marker::PhantomData;
 use core::mem::offset_of;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 use frame_api::{EventMask, FrameError, UntypedSliceOps};
 use hv_abi::{HvStatus, SnapAck, VcpuSharedState};
 
 use crate::dma::write_snap_ack;
-use crate::hypercalls::{hv_dma_notify, hv_poll_or_halt, hv_set_timer, hv_snap_commit_ack};
+use crate::hypercalls::{hv_poll_or_halt, hv_snap_commit_ack};
 use crate::layout::GpaSplit;
 
 /// Coherent snapshot of [`VcpuSharedState`]'s paravirtual time parameters read
@@ -50,33 +58,40 @@ pub struct TimeSnapshot {
 
 /// Safe, 64-byte-aligned backing storage for [`VcpuSharedState`] used by host
 /// tests and harnesses without creating aliased `&`/`&mut` references.
+///
+/// Gated behind `#[cfg(any(test, feature = "test-util"))]` so the test-only
+/// hypervisor-side writer mirror is omitted from production bare-metal builds.
+#[cfg(any(test, feature = "test-util"))]
 #[repr(transparent)]
 pub struct VcpuStateBacking {
-    inner: UnsafeCell<VcpuSharedState>,
+    inner: core::cell::UnsafeCell<VcpuSharedState>,
 }
 
 // SAFETY: All public accessors on `VcpuStateBacking` and `VcpuStateView`
-// access `VcpuSharedState` fields exclusively through atomic operations.
+// access `VcpuSharedState` fields exclusively through same-width atomic ops.
+#[cfg(any(test, feature = "test-util"))]
 unsafe impl Sync for VcpuStateBacking {}
 
+#[cfg(any(test, feature = "test-util"))]
 impl Default for VcpuStateBacking {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl VcpuStateBacking {
     /// Creates a zero-initialized [`VcpuStateBacking`].
     pub const fn new() -> Self {
         Self {
-            inner: UnsafeCell::new(VcpuSharedState::new()),
+            inner: core::cell::UnsafeCell::new(VcpuSharedState::new()),
         }
     }
 
     /// Creates a [`VcpuStateBacking`] initialized with `state`.
     pub const fn from_state(state: VcpuSharedState) -> Self {
         Self {
-            inner: UnsafeCell::new(state),
+            inner: core::cell::UnsafeCell::new(state),
         }
     }
 
@@ -85,12 +100,22 @@ impl VcpuStateBacking {
         self.inner.get()
     }
 
-    /// Constructs a [`VcpuStateView`] borrowing this backing storage.
-    pub fn view(&self) -> VcpuStateView {
+    /// Constructs a lifetime-bound [`VcpuStateView`] borrowing `self`.
+    ///
+    /// The returned view cannot outlive `self`:
+    ///
+    /// ```compile_fail
+    /// use ostd_hv::{VcpuStateBacking, VcpuStateView};
+    ///
+    /// fn dangling() -> VcpuStateView<'static> {
+    ///     let backing = Box::new(VcpuStateBacking::new());
+    ///     backing.view()
+    /// }
+    /// ```
+    pub fn view(&self) -> VcpuStateView<'_> {
         // SAFETY: `self.inner` is a live, 64-byte-aligned `VcpuSharedState`
-        // whose fields are accessed exclusively through atomic operations.
-        unsafe { VcpuStateView::from_ptr(self.inner.get()) }
-            .expect("VcpuStateBacking is always non-null and 64-byte aligned")
+        // valid for lifetime `'_` and accessed exclusively via atomic ops.
+        unsafe { VcpuStateView::from_ptr_unchecked(self.inner.get()) }
     }
 
     /// Publishes `snap` using the `cvm-hv` seqlock writer protocol documented
@@ -125,9 +150,9 @@ impl VcpuStateBacking {
 
             AtomicU32::from_ptr(mult_ptr).store(snap.tsc_mult, Ordering::Relaxed);
             AtomicU32::from_ptr(shift_ptr).store(snap.tsc_shift, Ordering::Relaxed);
-            store_u64_relaxed(epoch_raw_ptr, snap.tsc_epoch_raw);
-            store_u64_relaxed(epoch_ns_ptr, snap.monotonic_epoch_ns);
-            store_u64_relaxed(wall_off_ptr, snap.wall_offset_ns as u64);
+            AtomicU64::from_ptr(epoch_raw_ptr).store(snap.tsc_epoch_raw, Ordering::Relaxed);
+            AtomicU64::from_ptr(epoch_ns_ptr).store(snap.monotonic_epoch_ns, Ordering::Relaxed);
+            AtomicU64::from_ptr(wall_off_ptr).store(snap.wall_offset_ns as u64, Ordering::Relaxed);
 
             // Publish the completed even generation.
             seq_atomic.store(odd.wrapping_add(1), Ordering::Release);
@@ -143,26 +168,31 @@ impl VcpuStateBacking {
     }
 }
 
-/// Atomic raw-pointer view over a partition's [`VcpuSharedState`] page entry.
+/// Lifetime-bound atomic raw-pointer view over a partition's [`VcpuSharedState`]
+/// page entry.
 ///
 /// Avoids creating `&VcpuSharedState` or `&mut VcpuSharedState` references over
 /// memory concurrently mutated by `cvm-hv`.
 #[derive(Debug)]
-pub struct VcpuStateView {
+pub struct VcpuStateView<'a> {
     base: *mut VcpuSharedState,
+    _marker: PhantomData<&'a VcpuSharedState>,
 }
 
-impl VcpuStateView {
-    /// Constructs a [`VcpuStateView`] from a raw pointer to [`VcpuSharedState`].
+impl VcpuStateView<'static> {
+    /// Constructs a [`VcpuStateView<'static>`] from a raw pointer to
+    /// [`VcpuSharedState`].
     ///
     /// Returns [`FrameError::InvalidRange`] if `ptr` is null, or
     /// [`FrameError::Unaligned`] if `ptr` is not 64-byte aligned.
     ///
     /// # Safety
     ///
-    /// `ptr` must remain valid, mapped, readable and writable for the lifetime
-    /// of this [`VcpuStateView`], and all concurrent accesses must use compatible
-    /// atomic operations without creating conflicting non-atomic references.
+    /// `ptr` must remain valid, mapped, readable and writable for the rest of
+    /// the program (or until the caller drops the view without exposing it to
+    /// `'static` consumers), and all concurrent accesses must use compatible
+    /// same-width atomic operations without creating conflicting non-atomic
+    /// references.
     pub unsafe fn from_ptr(ptr: *mut VcpuSharedState) -> Result<Self, FrameError> {
         if ptr.is_null() {
             return Err(FrameError::InvalidRange);
@@ -170,17 +200,19 @@ impl VcpuStateView {
         if !(ptr as usize).is_multiple_of(core::mem::align_of::<VcpuSharedState>()) {
             return Err(FrameError::Unaligned);
         }
-        Ok(Self { base: ptr })
+        // SAFETY: Null and alignment verified; caller upholds lifetime and aliasing.
+        Ok(unsafe { Self::from_ptr_unchecked(ptr) })
     }
 
-    /// Constructs a [`VcpuStateView`] pointing to `split.vcpu_shared_state_gpa()`.
+    /// Constructs a [`VcpuStateView<'static>`] pointing to
+    /// `split.vcpu_shared_state_gpa()`.
     ///
     /// # Safety
     ///
     /// Must be called inside the guest kernel ASID where
     /// `split.vcpu_shared_state_gpa()` is identity-mapped (`VA == GPA`) and
     /// remains valid for the lifetime of this [`VcpuStateView`], with `cvm-hv`
-    /// accessing fields only via compatible atomic operations.
+    /// accessing fields only via compatible same-width atomic operations.
     pub unsafe fn from_gpa_split(split: &GpaSplit) -> Result<Self, FrameError> {
         let addr =
             usize::try_from(split.vcpu_shared_state_gpa()).map_err(|_| FrameError::InvalidRange)?;
@@ -189,53 +221,77 @@ impl VcpuStateView {
         // satisfies all `from_ptr` preconditions.
         unsafe { Self::from_ptr(ptr) }
     }
+}
 
+impl<'a> VcpuStateView<'a> {
+    /// # Safety
+    ///
+    /// Caller guarantees `ptr` is non-null, 64-byte aligned, valid for
+    /// lifetime `'a`, and accessed concurrently only via same-width atomics.
     #[inline]
-    fn field_ptr<T>(&self, offset: usize) -> *mut T {
-        // SAFETY: `self.base` points to a valid `VcpuSharedState` and callers
-        // only pass `offset_of!(VcpuSharedState, <field>)`.
+    unsafe fn from_ptr_unchecked(ptr: *mut VcpuSharedState) -> Self {
+        Self {
+            base: ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `offset` must equal `offset_of!(VcpuSharedState, <field>)` for a field
+    /// compatible with `T` (naturally aligned and within 64 bytes).
+    #[inline]
+    unsafe fn field_ptr<T>(&self, offset: usize) -> *mut T {
+        // SAFETY: Caller guarantees `offset` is a valid field offset for `T`.
         unsafe { self.base.cast::<u8>().add(offset) }.cast::<T>()
     }
 
     /// Atomically swaps `VcpuSharedState::pending_events` to `0` and returns the
     /// cleared bits truncated to [`EventMask::ALL_VALID`].
     pub fn take_pending_events(&self) -> EventMask {
-        let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, pending_events));
         // SAFETY: `pending_events` is a valid, 4-byte-aligned `u32` field.
-        let raw = unsafe { AtomicU32::from_ptr(ptr) }.swap(0, Ordering::AcqRel);
+        let raw = unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, pending_events));
+            AtomicU32::from_ptr(ptr).swap(0, Ordering::AcqRel)
+        };
         EventMask::from_bits_truncate(raw)
     }
 
     /// Sets (`1`) or clears (`0`) `VcpuSharedState::evt_masked`.
     pub fn set_evt_masked(&self, masked: bool) {
-        let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, evt_masked));
         // SAFETY: `evt_masked` is a valid, 4-byte-aligned `u32` field.
-        unsafe { AtomicU32::from_ptr(ptr) }.store(u32::from(masked), Ordering::Release);
+        unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, evt_masked));
+            AtomicU32::from_ptr(ptr).store(u32::from(masked), Ordering::Release);
+        }
     }
 
     /// Returns `true` if `VcpuSharedState::evt_masked` is currently nonzero.
     pub fn evt_masked(&self) -> bool {
-        let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, evt_masked));
         // SAFETY: `evt_masked` is a valid, 4-byte-aligned `u32` field.
-        unsafe { AtomicU32::from_ptr(ptr) }.load(Ordering::Acquire) != 0
+        unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, evt_masked));
+            AtomicU32::from_ptr(ptr).load(Ordering::Acquire) != 0
+        }
     }
 
-    /// Reads a consistent [`TimeSnapshot`] from [`VcpuSharedState`] using the
-    /// seqlock protocol documented at the module level.
-    ///
-    /// Spins while `seq` is odd or changes between the initial `Acquire` load
-    /// and the post-`fence(Ordering::Acquire)` `Relaxed` load.
-    pub fn read_time_snapshot(&self) -> TimeSnapshot {
-        let seq_ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, seq));
-        let mult_ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, tsc_mult));
-        let shift_ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, tsc_shift));
-        let epoch_raw_ptr = self.field_ptr::<u64>(offset_of!(VcpuSharedState, tsc_epoch_raw));
-        let epoch_ns_ptr = self.field_ptr::<u64>(offset_of!(VcpuSharedState, monotonic_epoch_ns));
-        let wall_off_ptr = self.field_ptr::<u64>(offset_of!(VcpuSharedState, wall_offset_ns));
+    fn read_time_and_tsc_with(&self, mut sample_tsc: impl FnMut() -> u64) -> (TimeSnapshot, u64) {
+        // SAFETY: All field offsets come from `offset_of!(VcpuSharedState, _)`
+        // and are naturally aligned inside the 64-byte-aligned struct.
+        let (seq_ptr, mult_ptr, shift_ptr, epoch_raw_ptr, epoch_ns_ptr, wall_off_ptr) = unsafe {
+            (
+                self.field_ptr::<u32>(offset_of!(VcpuSharedState, seq)),
+                self.field_ptr::<u32>(offset_of!(VcpuSharedState, tsc_mult)),
+                self.field_ptr::<u32>(offset_of!(VcpuSharedState, tsc_shift)),
+                self.field_ptr::<u64>(offset_of!(VcpuSharedState, tsc_epoch_raw)),
+                self.field_ptr::<u64>(offset_of!(VcpuSharedState, monotonic_epoch_ns)),
+                self.field_ptr::<u64>(offset_of!(VcpuSharedState, wall_offset_ns)),
+            )
+        };
 
         loop {
-            // SAFETY: All pointers reference naturally aligned fields inside
-            // the live 64-byte-aligned `VcpuSharedState`.
+            // SAFETY: Pointers reference live, naturally aligned fields
+            // accessed concurrently only via same-width atomics.
             let seq1 = unsafe { AtomicU32::from_ptr(seq_ptr) }.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
                 core::hint::spin_loop();
@@ -244,25 +300,41 @@ impl VcpuStateView {
 
             let tsc_mult = unsafe { AtomicU32::from_ptr(mult_ptr) }.load(Ordering::Relaxed);
             let tsc_shift = unsafe { AtomicU32::from_ptr(shift_ptr) }.load(Ordering::Relaxed);
-            let tsc_epoch_raw = unsafe { load_u64_relaxed(epoch_raw_ptr) };
-            let monotonic_epoch_ns = unsafe { load_u64_relaxed(epoch_ns_ptr) };
-            let wall_offset_ns = unsafe { load_u64_relaxed(wall_off_ptr) } as i64;
+            let tsc_epoch_raw =
+                unsafe { AtomicU64::from_ptr(epoch_raw_ptr) }.load(Ordering::Relaxed);
+            let monotonic_epoch_ns =
+                unsafe { AtomicU64::from_ptr(epoch_ns_ptr) }.load(Ordering::Relaxed);
+            let wall_offset_ns =
+                unsafe { AtomicU64::from_ptr(wall_off_ptr) }.load(Ordering::Relaxed) as i64;
+            let tsc = sample_tsc();
 
-            // Roach-motel guard: prevent the preceding `Relaxed` payload loads
-            // from sinking past the `seq2` load.
+            // Roach-motel guard: prevent preceding `Relaxed` payload loads and
+            // the `RDTSC` sample from sinking past the `seq2` load.
             fence(Ordering::Acquire);
             let seq2 = unsafe { AtomicU32::from_ptr(seq_ptr) }.load(Ordering::Relaxed);
             if seq1 == seq2 {
-                return TimeSnapshot {
-                    tsc_mult,
-                    tsc_shift,
-                    tsc_epoch_raw,
-                    monotonic_epoch_ns,
-                    wall_offset_ns,
-                };
+                return (
+                    TimeSnapshot {
+                        tsc_mult,
+                        tsc_shift,
+                        tsc_epoch_raw,
+                        monotonic_epoch_ns,
+                        wall_offset_ns,
+                    },
+                    tsc,
+                );
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// Reads a consistent [`TimeSnapshot`] from [`VcpuSharedState`] using the
+    /// seqlock protocol documented at the module level.
+    ///
+    /// Spins while `seq` is odd or changes between the initial `Acquire` load
+    /// and the post-`fence(Ordering::Acquire)` `Relaxed` load.
+    pub fn read_time_snapshot(&self) -> TimeSnapshot {
+        self.read_time_and_tsc_with(|| 0).0
     }
 
     /// Reads a coherent [`TimeSnapshot`] and converts `tsc` to monotonic nanoseconds.
@@ -277,9 +349,20 @@ impl VcpuStateView {
         )
     }
 
-    /// Returns the current monotonic timestamp in nanoseconds using [`rdtsc`].
+    /// Samples [`rdtsc`] **inside** the seqlock retry loop and returns the
+    /// current monotonic timestamp in nanoseconds.
+    ///
+    /// Note: on non-bare-metal host targets [`rdtsc`] returns `0`, so this
+    /// returns `monotonic_epoch_ns`.
     pub fn monotonic_ns(&self) -> u64 {
-        self.monotonic_ns_at(rdtsc())
+        let (snap, tsc) = self.read_time_and_tsc_with(rdtsc);
+        scale_tsc_to_ns(
+            tsc,
+            snap.tsc_epoch_raw,
+            snap.monotonic_epoch_ns,
+            snap.tsc_mult,
+            snap.tsc_shift,
+        )
     }
 
     /// Reads a single coherent [`TimeSnapshot`] and computes wall-clock
@@ -296,73 +379,36 @@ impl VcpuStateView {
         apply_wall_offset(mono, snap.wall_offset_ns)
     }
 
-    /// Returns the current wall-clock timestamp in nanoseconds using [`rdtsc`],
-    /// saturating negative results to `0`.
+    /// Samples [`rdtsc`] **inside** the seqlock retry loop and returns the
+    /// current wall-clock timestamp in nanoseconds, saturating negative results
+    /// to `0`.
+    ///
+    /// Note: on non-bare-metal host targets [`rdtsc`] returns `0`, so the
+    /// monotonic baseline equals `monotonic_epoch_ns`.
     pub fn wall_clock_ns(&self) -> u64 {
-        self.wall_clock_ns_at(rdtsc())
+        let (snap, tsc) = self.read_time_and_tsc_with(rdtsc);
+        let mono = scale_tsc_to_ns(
+            tsc,
+            snap.tsc_epoch_raw,
+            snap.monotonic_epoch_ns,
+            snap.tsc_mult,
+            snap.tsc_shift,
+        );
+        apply_wall_offset(mono, snap.wall_offset_ns)
     }
 }
 
-#[cfg(target_has_atomic = "64")]
-#[inline]
-unsafe fn load_u64_relaxed(ptr: *mut u64) -> u64 {
-    // SAFETY: Caller guarantees `ptr` is valid, 8-byte aligned, and accessed
-    // concurrently only via atomics.
-    unsafe { core::sync::atomic::AtomicU64::from_ptr(ptr) }.load(Ordering::Relaxed)
-}
-
-#[cfg(not(target_has_atomic = "64"))]
-#[inline]
-unsafe fn load_u64_relaxed(ptr: *mut u64) -> u64 {
-    let lo_ptr = ptr.cast::<u32>();
-    // SAFETY: Caller guarantees `ptr` is valid and 8-byte aligned, so both
-    // 32-bit halves are valid and 4-byte aligned. Torn reads across halves are
-    // caught by the enclosing seqlock retry.
-    let (w0, w1) = unsafe {
-        let lo = AtomicU32::from_ptr(lo_ptr).load(Ordering::Relaxed);
-        let hi = AtomicU32::from_ptr(lo_ptr.add(1)).load(Ordering::Relaxed);
-        (lo, hi)
-    };
-    #[cfg(target_endian = "little")]
-    {
-        u64::from(w0) | (u64::from(w1) << 32)
-    }
-    #[cfg(target_endian = "big")]
-    {
-        (u64::from(w0) << 32) | u64::from(w1)
-    }
-}
-
-#[cfg(target_has_atomic = "64")]
-#[inline]
-unsafe fn store_u64_relaxed(ptr: *mut u64, val: u64) {
-    // SAFETY: Caller guarantees `ptr` is valid, 8-byte aligned, and accessed
-    // concurrently only via atomics.
-    unsafe { core::sync::atomic::AtomicU64::from_ptr(ptr) }.store(val, Ordering::Relaxed);
-}
-
-#[cfg(not(target_has_atomic = "64"))]
-#[inline]
-unsafe fn store_u64_relaxed(ptr: *mut u64, val: u64) {
-    let lo_ptr = ptr.cast::<u32>();
-    #[cfg(target_endian = "little")]
-    let (w0, w1) = (val as u32, (val >> 32) as u32);
-    #[cfg(target_endian = "big")]
-    let (w0, w1) = ((val >> 32) as u32, val as u32);
-    // SAFETY: Caller guarantees `ptr` is valid and 8-byte aligned.
-    unsafe {
-        AtomicU32::from_ptr(lo_ptr).store(w0, Ordering::Relaxed);
-        AtomicU32::from_ptr(lo_ptr.add(1)).store(w1, Ordering::Relaxed);
-    }
-}
-
-/// Converts a raw `RDTSC` reading to monotonic nanoseconds using overflow-safe
-/// `u128` fixed-point saturating math.
+/// Converts a raw `RDTSC` reading to monotonic nanoseconds by delegating to
+/// [`hv_abi::VcpuSharedState::monotonic_ns_from_tsc`].
 ///
-/// - If `tsc < epoch_raw` (e.g., slight cross-core TSC skew), the elapsed delta
-///   saturates to `0` and `epoch_ns` is returned without underflow panic.
-/// - If `shift >= 64` or `mult == 0`, returns `epoch_ns` without shifting.
-/// - If the scaled delta or sum exceeds `u64::MAX`, saturates to `u64::MAX`.
+/// Single documented fallback policy:
+/// - `tsc < epoch_raw`: delta saturates to `0` and `epoch_ns` is returned
+///   (handled by `VcpuSharedState::monotonic_ns_from_tsc`).
+/// - `shift >= 64` or `mult == 0`: returns `epoch_ns` without panicking
+///   (prevents shift overflow and avoids treating an uninitialized `mult == 0`
+///   page as a zeroed clock jump).
+/// - `u64` overflow (`monotonic_ns_from_tsc` returns `None` when `shift < 64`):
+///   saturates to `u64::MAX`.
 pub const fn scale_tsc_to_ns(
     tsc: u64,
     epoch_raw: u64,
@@ -373,14 +419,15 @@ pub const fn scale_tsc_to_ns(
     if shift >= 64 || mult == 0 {
         return epoch_ns;
     }
-    let delta = tsc.saturating_sub(epoch_raw) as u128;
-    let scaled = (delta * (mult as u128)) >> shift;
-    let scaled_u64 = if scaled > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        scaled as u64
-    };
-    epoch_ns.saturating_add(scaled_u64)
+    let mut state = VcpuSharedState::new();
+    state.tsc_epoch_raw = epoch_raw;
+    state.monotonic_epoch_ns = epoch_ns;
+    state.tsc_mult = mult;
+    state.tsc_shift = shift;
+    match state.monotonic_ns_from_tsc(tsc) {
+        Some(ns) => ns,
+        None => u64::MAX,
+    }
 }
 
 /// Adds signed `wall_offset_ns` to `monotonic_ns`, saturating negative results
@@ -399,8 +446,9 @@ pub const fn apply_wall_offset(monotonic_ns: u64, wall_offset_ns: i64) -> u64 {
 /// Reads the x86-64 time-stamp counter (`RDTSC`), serialized with a preceding
 /// `LFENCE` so prior instructions retire before sampling the counter.
 ///
-/// `nomem` is intentionally omitted so LLVM cannot hoist `RDTSC` before prior
-/// seqlock memory loads.
+/// `nomem` is intentionally omitted so LLVM cannot hoist `RDTSC` before the
+/// preceding seqlock payload loads or sink it past the trailing `Acquire` fence
+/// and `seq2` load inside `read_time_and_tsc_with`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline]
 pub fn rdtsc() -> u64 {
@@ -427,29 +475,8 @@ pub fn rdtsc() -> u64 {
     0
 }
 
-/// Returns the current monotonic timestamp in nanoseconds for `state`.
-pub fn monotonic_ns(state: &VcpuStateView) -> u64 {
-    state.monotonic_ns()
-}
-
-/// Returns the current wall-clock timestamp in nanoseconds for `state`,
-/// saturating negative results to `0`.
-pub fn wall_clock_ns(state: &VcpuStateView) -> u64 {
-    state.wall_clock_ns()
-}
-
-/// Rings the coalesced multi-queue Partition 0 doorbell via [`hv_dma_notify`].
-pub fn dma_notify(dev_queue_mask: u32) -> Result<(), HvStatus> {
-    hv_dma_notify(dev_queue_mask)
-}
-
-/// Arms this partition's monotonic guest timer via [`hv_set_timer`].
-pub fn arm_timer(deadline_ns: u64) -> Result<(), HvStatus> {
-    hv_set_timer(deadline_ns)
-}
-
 fn halt_until_event_with(
-    state: &VcpuStateView,
+    state: &VcpuStateView<'_>,
     poll: impl FnOnce() -> Result<(), HvStatus>,
 ) -> Result<(), HvStatus> {
     let was_masked = state.evt_masked();
@@ -468,31 +495,94 @@ fn halt_until_event_with(
 ///
 /// Clears `VcpuSharedState::evt_masked` across the `PollOrHalt` hypercall if it
 /// was set (matching design §4.2), then restores the previous mask state upon
-/// return to L2 execution.
-pub fn halt_until_event(state: &VcpuStateView) -> Result<(), HvStatus> {
+/// return to L2 execution (including if `hv_poll_or_halt` returns an error).
+pub fn halt_until_event(state: &VcpuStateView<'_>) -> Result<(), HvStatus> {
     halt_until_event_with(state, hv_poll_or_halt)
 }
+
+/// Error returned by [`ack_snapshot_commit`] and [`renotify_snapshot_commit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckCommitError {
+    /// Encoding, ring-occupancy, or DMA write failed **before** `head` was
+    /// advanced; callers may safely retry [`ack_snapshot_commit`].
+    Publish(FrameError),
+    /// [`write_snap_ack`] already published the slot at `ack_dma_off` and
+    /// advanced `head`, but `HvCall::SnapCommitAck` returned `status`.
+    ///
+    /// Do **not** call [`ack_snapshot_commit`] again for the same record (that
+    /// would append a duplicate slot); retry notification with
+    /// [`renotify_snapshot_commit`] using `ack_dma_off`.
+    Hypercall { status: HvStatus, ack_dma_off: u32 },
+}
+
+impl From<FrameError> for AckCommitError {
+    fn from(err: FrameError) -> Self {
+        Self::Publish(err)
+    }
+}
+
+impl From<AckCommitError> for FrameError {
+    fn from(err: AckCommitError) -> Self {
+        match err {
+            AckCommitError::Publish(frame_err) => frame_err,
+            AckCommitError::Hypercall { status, .. } => Self::from(status),
+        }
+    }
+}
+
+impl fmt::Display for AckCommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Publish(err) => write!(f, "failed to publish SnapAck: {err}"),
+            Self::Hypercall {
+                status,
+                ack_dma_off,
+            } => write!(
+                f,
+                "SnapCommitAck failed ({status:?}) for already-published slot offset {ack_dma_off:#x}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for AckCommitError {}
 
 fn ack_snapshot_commit_with<D: UntypedSliceOps + ?Sized>(
     dma: &D,
     ack: &SnapAck,
     notify: impl FnOnce(u32) -> Result<(), HvStatus>,
-) -> Result<(), FrameError> {
+) -> Result<u32, AckCommitError> {
     let ack_dma_off = write_snap_ack(dma, ack)?;
-    notify(ack_dma_off).map_err(FrameError::from)
+    notify(ack_dma_off).map_err(|status| AckCommitError::Hypercall {
+        status,
+        ack_dma_off,
+    })?;
+    Ok(ack_dma_off)
 }
 
 /// Encodes `ack` into [`hv_abi::arena::SNAP_CTRL_G2P_RING`] and notifies
-/// Partition 0 via [`hv_snap_commit_ack`].
+/// Partition 0 via [`hv_snap_commit_ack`], returning the published slot's
+/// `ack_dma_off` on success.
 ///
 /// If `hv_snap_commit_ack` returns an error after [`write_snap_ack`] advances
 /// `head`, `head` remains advanced because Partition 0 may already have
-/// observed the published slot (matching `frame_api::VerifiedFrame`).
+/// observed the published slot (matching `frame_api::VerifiedFrame`), and the
+/// error returns [`AckCommitError::Hypercall`] carrying `ack_dma_off` so the
+/// caller can retry via [`renotify_snapshot_commit`] without double-publishing.
 pub fn ack_snapshot_commit<D: UntypedSliceOps + ?Sized>(
     dma: &D,
     ack: &SnapAck,
-) -> Result<(), FrameError> {
+) -> Result<u32, AckCommitError> {
     ack_snapshot_commit_with(dma, ack, hv_snap_commit_ack)
+}
+
+/// Retries `HvCall::SnapCommitAck` for a `SnapAck` slot already published at
+/// `ack_dma_off` without advancing `head` or duplicating the ring record.
+pub fn renotify_snapshot_commit(ack_dma_off: u32) -> Result<(), AckCommitError> {
+    hv_snap_commit_ack(ack_dma_off).map_err(|status| AckCommitError::Hypercall {
+        status,
+        ack_dma_off,
+    })
 }
 
 #[cfg(test)]
@@ -504,12 +594,14 @@ mod tests {
 
     use hv_abi::{snap_ctrl_g2p_slot_offset, EV_SNAP_DOORBELL, EV_TIMER, EV_VIRTIO_BLK};
 
+    use crate::dma::test_util::AlignedBuf;
     use crate::dma::{OstdDmaRegion, G2P_HEAD_OFF};
+    use crate::layout::test_helpers::valid_boot_info;
 
     use super::*;
 
     #[test]
-    fn vcpu_state_view_rejects_null_and_misaligned_pointers() {
+    fn vcpu_state_view_validates_pointers_and_gpa_split() {
         assert_eq!(
             unsafe { VcpuStateView::from_ptr(core::ptr::null_mut()) }.unwrap_err(),
             FrameError::InvalidRange
@@ -520,6 +612,10 @@ mod tests {
             unsafe { VcpuStateView::from_ptr(misaligned) }.unwrap_err(),
             FrameError::Unaligned
         );
+
+        let split = GpaSplit::from_boot_info(&valid_boot_info()).unwrap();
+        let from_split = unsafe { VcpuStateView::from_gpa_split(&split) }.unwrap();
+        assert_eq!(from_split.base as u64, split.vcpu_shared_state_gpa());
     }
 
     #[test]
@@ -529,7 +625,6 @@ mod tests {
 
         assert_eq!(view.take_pending_events(), EventMask::EMPTY);
 
-        // Set valid + unknown upper bits directly via atomic pointer.
         let pending_ptr = backing.as_ptr().cast::<u32>();
         unsafe { AtomicU32::from_ptr(pending_ptr) }.store(
             EV_TIMER | EV_VIRTIO_BLK | EV_SNAP_DOORBELL | 0xFFFF_0000,
@@ -552,6 +647,48 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_raise_and_take_events_never_lose_bits() {
+        let backing = Arc::new(VcpuStateBacking::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let bits = [
+            EventMask::TIMER,
+            EventMask::VIRTIO_BLK,
+            EventMask::VIRTIO_NET,
+            EventMask::SNAP_DOORBELL,
+        ];
+
+        let mut writers = std::vec::Vec::new();
+        for bit in bits {
+            let b = Arc::clone(&backing);
+            writers.push(thread::spawn(move || {
+                for _ in 0..25_000 {
+                    b.raise_events(bit);
+                }
+            }));
+        }
+
+        let reader_backing = Arc::clone(&backing);
+        let reader_done = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            let view = reader_backing.view();
+            let mut seen = EventMask::EMPTY;
+            while !reader_done.load(Ordering::Acquire) {
+                seen |= view.take_pending_events();
+            }
+            seen |= view.take_pending_events();
+            seen
+        });
+
+        for w in writers {
+            w.join().expect("writer panicked");
+        }
+        done.store(true, Ordering::Release);
+        let seen = reader.join().expect("reader panicked");
+        assert_eq!(seen, EventMask::ALL_VALID);
+        assert_eq!(backing.view().take_pending_events(), EventMask::EMPTY);
+    }
+
+    #[test]
     fn evt_masked_get_set_and_halt_transition() {
         let backing = VcpuStateBacking::new();
         let view = backing.view();
@@ -560,7 +697,6 @@ mod tests {
         view.set_evt_masked(true);
         assert!(view.evt_masked());
 
-        // When masked on entry, halt_until_event unmasks during poll and restores after.
         let mut saw_masked_during_poll = true;
         let res = halt_until_event_with(&view, || {
             saw_masked_during_poll = view.evt_masked();
@@ -570,7 +706,6 @@ mod tests {
         assert!(!saw_masked_during_poll);
         assert!(view.evt_masked());
 
-        // When already unmasked, stays unmasked throughout.
         view.set_evt_masked(false);
         let res = halt_until_event_with(&view, || {
             assert!(!view.evt_masked());
@@ -579,7 +714,6 @@ mod tests {
         assert_eq!(res, Err(HvStatus::Ebusy));
         assert!(!view.evt_masked());
 
-        // Restores masked even if poll returns an error.
         view.set_evt_masked(true);
         let res = halt_until_event_with(&view, || {
             assert!(!view.evt_masked());
@@ -621,40 +755,66 @@ mod tests {
         });
 
         let view = backing.view();
+        let mut bad = None;
         for _ in 0..100_000 {
             let snap = view.read_time_snapshot();
-            assert!(
-                snap == pair_a || snap == pair_b,
-                "observed torn TimeSnapshot: {snap:?}"
-            );
+            if snap != pair_a && snap != pair_b {
+                bad = Some(snap);
+                break;
+            }
         }
         done.store(true, Ordering::Relaxed);
         writer.join().expect("writer thread panicked");
+        assert_eq!(bad, None, "observed torn TimeSnapshot");
+    }
+
+    #[test]
+    fn read_time_and_tsc_resamples_tsc_on_retry() {
+        let backing = VcpuStateBacking::new();
+        let pair1 = TimeSnapshot {
+            tsc_mult: 1,
+            tsc_shift: 0,
+            tsc_epoch_raw: 100,
+            monotonic_epoch_ns: 1_000,
+            wall_offset_ns: 0,
+        };
+        let pair2 = TimeSnapshot {
+            tsc_mult: 2,
+            tsc_shift: 0,
+            tsc_epoch_raw: 200,
+            monotonic_epoch_ns: 2_000,
+            wall_offset_ns: 0,
+        };
+        backing.write_time_snapshot(&pair1);
+
+        let view = backing.view();
+        let mut calls = 0u64;
+        let (snap, tsc) = view.read_time_and_tsc_with(|| {
+            calls += 1;
+            if calls == 1 {
+                backing.write_time_snapshot(&pair2);
+                111
+            } else {
+                222
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(snap, pair2);
+        assert_eq!(tsc, 222);
     }
 
     #[test]
     fn scale_tsc_to_ns_fixed_point_skew_overflow_and_guards() {
-        // 0.5 ns/cycle: mult = 1 << 31, shift = 32
         let mult = 1u32 << 31;
         let shift = 32;
         assert_eq!(scale_tsc_to_ns(1_000, 1_000, 5_000, mult, shift), 5_000);
         assert_eq!(scale_tsc_to_ns(1_200, 1_000, 5_000, mult, shift), 5_100);
-
-        // tsc < epoch_raw saturates delta to 0 without underflow panic.
         assert_eq!(scale_tsc_to_ns(900, 1_000, 5_000, mult, shift), 5_000);
-
-        // Large delta handled cleanly in u128 without intermediate u64 overflow.
         assert_eq!(
             scale_tsc_to_ns(1_000 + (1u64 << 40), 1_000, 5_000, mult, shift),
             5_000 + (1u64 << 39)
         );
-
-        // Exact shift = 63 valid boundary.
-        assert_eq!(
-            scale_tsc_to_ns(1u64 << 63, 0, 10, 2, 63),
-            12,
-            "((2^63 * 2) >> 63) + 10 == 12"
-        );
+        assert_eq!(scale_tsc_to_ns(1u64 << 63, 0, 10, 2, 63), 12);
 
         // Guardrails: shift >= 64 or mult == 0 return epoch_ns without panicking.
         assert_eq!(scale_tsc_to_ns(2_000, 1_000, 5_000, mult, 64), 5_000);
@@ -701,19 +861,14 @@ mod tests {
         assert_eq!(view.monotonic_ns_at(150), 1_050);
         assert_eq!(view.wall_clock_ns_at(150), 0);
         assert_eq!(view.wall_clock_ns_at(700), 100);
-        assert_eq!(monotonic_ns(&view), 1_000);
-        assert_eq!(wall_clock_ns(&view), 0);
+        assert_eq!(view.monotonic_ns(), 1_000);
+        assert_eq!(view.wall_clock_ns(), 0);
     }
 
     #[test]
-    fn ack_snapshot_commit_writes_before_notifying_and_keeps_head_on_error() {
-        #[repr(C, align(4))]
-        struct Buf([core::sync::atomic::AtomicU8; 0x4000]);
-        #[allow(clippy::declare_interior_mutable_const)]
-        const ZERO: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-        let buf = std::boxed::Box::new(Buf([ZERO; 0x4000]));
-
-        OstdDmaRegion::with_atomic_slice(&buf.0, |dma| {
+    fn ack_snapshot_commit_returns_offset_on_hypercall_error_for_renotify() {
+        let mut buf = AlignedBuf::<0x4000>::zeroed();
+        OstdDmaRegion::with_atomic_slice(buf.as_mut_slice(), |dma| {
             let ack = SnapAck::committed([0x22; 16], 7, 42, [0x33; 64]);
             let mut seen_off = None;
             let mut seen_head_during_notify = None;
@@ -722,22 +877,55 @@ mod tests {
                 seen_head_during_notify = dma.load_u32_acquire(G2P_HEAD_OFF).ok();
                 Ok(())
             });
-            assert_eq!(res, Ok(()));
-            assert_eq!(seen_off, Some(snap_ctrl_g2p_slot_offset(0) as u32));
+            let expected_slot0 = snap_ctrl_g2p_slot_offset(0) as u32;
+            assert_eq!(res, Ok(expected_slot0));
+            assert_eq!(seen_off, Some(expected_slot0));
             assert_eq!(seen_head_during_notify, Some(1));
 
-            // Error from hypercall keeps `head` advanced because P0 may already see it.
+            // Error from hypercall keeps `head` advanced and returns `ack_dma_off`.
             let ack2 = SnapAck::committed([0x22; 16], 8, 43, [0x44; 64]);
+            let expected_slot1 = snap_ctrl_g2p_slot_offset(1) as u32;
             let res2 = ack_snapshot_commit_with(dma, &ack2, |_| Err(HvStatus::Ebusy));
-            assert_eq!(res2, Err(FrameError::Hypercall(HvStatus::Ebusy)));
+            assert_eq!(
+                res2,
+                Err(AckCommitError::Hypercall {
+                    status: HvStatus::Ebusy,
+                    ack_dma_off: expected_slot1,
+                })
+            );
+            assert_eq!(
+                FrameError::from(res2.unwrap_err()),
+                FrameError::Hypercall(HvStatus::Ebusy)
+            );
             assert_eq!(dma.load_u32_acquire(G2P_HEAD_OFF), Ok(2));
 
-            // Host wrappers delegate to stub hypercalls returning Enosys.
-            assert_eq!(dma_notify(1), Err(HvStatus::Enosys));
-            assert_eq!(arm_timer(100), Err(HvStatus::Enosys));
+            // Retrying via `renotify_snapshot_commit` does NOT advance `head`.
+            assert_eq!(
+                renotify_snapshot_commit(expected_slot1),
+                Err(AckCommitError::Hypercall {
+                    status: HvStatus::Enosys,
+                    ack_dma_off: expected_slot1,
+                })
+            );
+            assert_eq!(dma.load_u32_acquire(G2P_HEAD_OFF), Ok(2));
+
+            // Publish failure returns `AckCommitError::Publish` without advancing `head`.
+            let mut bad_skipped = SnapAck::skipped([0; 16]);
+            bad_skipped.txg = 1;
+            assert_eq!(
+                ack_snapshot_commit(dma, &bad_skipped),
+                Err(AckCommitError::Publish(FrameError::InvalidRecord))
+            );
+            assert_eq!(dma.load_u32_acquire(G2P_HEAD_OFF), Ok(2));
+
+            // Host wrapper delegates to stub hypercall returning Enosys + slot offset.
+            let expected_slot2 = snap_ctrl_g2p_slot_offset(2) as u32;
             assert_eq!(
                 ack_snapshot_commit(dma, &SnapAck::skipped([0; 16])),
-                Err(FrameError::Hypercall(HvStatus::Enosys))
+                Err(AckCommitError::Hypercall {
+                    status: HvStatus::Enosys,
+                    ack_dma_off: expected_slot2,
+                })
             );
             assert_eq!(dma.load_u32_acquire(G2P_HEAD_OFF), Ok(3));
         })
