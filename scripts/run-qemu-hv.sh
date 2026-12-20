@@ -3,10 +3,33 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINKER_SCRIPT="${REPO_ROOT}/crates/cvm-hv/linker.ld"
+MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_BANNER="cvm-hv: PVH boot ok (64-bit long mode)"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
 
+if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
+  export CARGO_TARGET_DIR="${PWD}/${CARGO_TARGET_DIR}"
+fi
+
+cd "${REPO_ROOT}"
+
+TARGET_DIR="$(python3 - "${MANIFEST_PATH}" <<'PY'
+import json
+import subprocess
+import sys
+
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--manifest-path", sys.argv[1], "--no-deps", "--format-version", "1"],
+        text=True,
+    )
+)
+print(meta["target_directory"])
+PY
+)"
+
 cargo rustc \
+  --manifest-path "${MANIFEST_PATH}" \
   -p cvm-hv \
   --target x86_64-unknown-none \
   --bin cvm-hv \
@@ -15,7 +38,7 @@ cargo rustc \
   -C link-arg=-T"${LINKER_SCRIPT}" \
   -C link-arg=-no-pie
 
-KERNEL_ELF="${REPO_ROOT}/target/x86_64-unknown-none/debug/cvm-hv"
+KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/debug/cvm-hv"
 if [[ ! -f "${KERNEL_ELF}" ]]; then
   echo "error: built kernel ELF not found at ${KERNEL_ELF}" >&2
   exit 1
