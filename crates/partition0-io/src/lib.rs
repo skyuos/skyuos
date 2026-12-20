@@ -6,12 +6,22 @@
 extern crate alloc;
 
 pub mod coordinator;
+pub mod identity;
 pub mod object_store;
 pub mod runtime;
 
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
     LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,
+};
+pub use identity::{
+    build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
+    AttestationEvidence, AttestationProtocolTag, AttestationReq, AttestationRespHeader,
+    BootIdentity, EntropySource, EvidencePolicy, HpkeRecipientHandle, IdentityError, LaunchDigest,
+    SharedSecretBytes, SigningKeyHandle, TestEvidenceSigner, TestEvidenceVerifier,
+    VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
+    EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
+    X25519_KEY_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
 pub use runtime::{
