@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod console;
 pub mod errno;
 pub mod fd_table;
 pub mod frame_alloc;
@@ -14,6 +15,12 @@ pub mod syscall;
 pub mod task;
 pub mod user_copy;
 
+pub use console::{
+    init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
+    sys_read_stdin, sys_write_stdio, sys_write_stdio_with_preempt, sys_writev_stdio,
+    sys_writev_stdio_with_preempt, ConsoleRingWriter, IoVec, IOVEC_SIZE, STDERR_FD, STDIN_FD,
+    STDOUT_FD, UIO_MAXIOV,
+};
 pub use errno::Errno;
 pub use fd_table::{
     FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
