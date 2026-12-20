@@ -21,10 +21,193 @@ pub use arena::RawArenaView;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use bare_metal::{invoke_p0_call, p0_syscall, BareMetalP0Frame, SyscallResult};
 
+use core::ptr::addr_of_mut;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{fence, AtomicU32, Ordering};
+
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
-    AttestationReq, BounceIoComp, BounceIoDesc, PartitionLoadSpec, PartitionOp, SnapCommitAckNotice,
+    AttestationReq, BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus, PartitionLoadSpec,
+    PartitionOp, SnapCommitAckNotice, VcpuSharedState,
 };
+
+/// Pairs a configured agent `partition_id` (`>= 1`) with its shared arena view.
+///
+/// Supports non-dense strictly increasing IDs (such as `[1, 3]`) permitted by
+/// `HV02`'s `StaticPartitionMap::validate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentArenaSlot<V> {
+    /// Static agent partition identifier (`>= 1`).
+    pub partition_id: u16,
+    /// Shared DMA arena handle for `partition_id`.
+    pub view: V,
+}
+
+impl<V> AgentArenaSlot<V> {
+    /// Constructs a new [`AgentArenaSlot`].
+    pub const fn new(partition_id: u16, view: V) -> Self {
+        Self { partition_id, view }
+    }
+}
+
+/// Validates that `slots` holds at most `u16::MAX` entries with strictly
+/// increasing nonzero partition IDs.
+pub fn validate_agent_arena_slots<V>(slots: &[AgentArenaSlot<V>]) -> Result<(), FrameError> {
+    if u16::try_from(slots.len()).is_err() {
+        return Err(FrameError::InvalidRange);
+    }
+    let mut prev = 0u16;
+    for slot in slots {
+        if slot.partition_id == 0 || slot.partition_id <= prev {
+            return Err(FrameError::InvalidRange);
+        }
+        prev = slot.partition_id;
+    }
+    Ok(())
+}
+
+/// Finds the slice index for `partition_id` in a validated strictly increasing
+/// `slots` slice.
+pub fn find_agent_arena_index<V>(slots: &[AgentArenaSlot<V>], partition_id: u16) -> Option<usize> {
+    if partition_id == 0 {
+        return None;
+    }
+    slots
+        .binary_search_by_key(&partition_id, |slot| slot.partition_id)
+        .ok()
+}
+
+/// Looks up the shared arena view for `partition_id` in a validated strictly
+/// increasing `slots` slice.
+pub fn find_agent_arena<V>(slots: &[AgentArenaSlot<V>], partition_id: u16) -> Option<&V> {
+    let idx = find_agent_arena_index(slots, partition_id)?;
+    Some(&slots[idx].view)
+}
+
+/// Dedicated untyped Partition 0 bounce-staging GPA range (`[base, base + len)`).
+///
+/// Passed to `BareMetalP0Frame::new` so [`P0Frame::submit_bounce_io`] rejects
+/// caller-chosen `buf_gpa` values that fall outside dedicated untyped memory
+/// disjoint from Partition 0's Rust stack, heap, or statics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BounceStagingRange {
+    /// Start GPA of the dedicated untyped bounce-staging region.
+    pub base: u64,
+    /// Length in bytes of the dedicated untyped bounce-staging region.
+    pub len: u64,
+}
+
+impl BounceStagingRange {
+    /// Constructs a validated [`BounceStagingRange`], rejecting empty or
+    /// overflowing ranges.
+    pub const fn new(base: u64, len: u64) -> Result<Self, FrameError> {
+        if len == 0 || base.checked_add(len).is_none() {
+            return Err(FrameError::InvalidRange);
+        }
+        Ok(Self { base, len })
+    }
+
+    /// Returns `true` if `[gpa, gpa + len)` lies completely inside this staging
+    /// range without integer overflow.
+    pub const fn contains_range(&self, gpa: u64, len: u64) -> bool {
+        let Some(range_end) = self.base.checked_add(self.len) else {
+            return false;
+        };
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        gpa >= self.base && end <= range_end
+    }
+
+    /// Validates a [`BounceIoDesc`] against both ABI rules
+    /// ([`BounceIoDesc::validate`]) and this bounce-staging range.
+    ///
+    /// For [`BounceIoOp::Flush`], `buf_gpa` and `len` must be `0`. For all
+    /// other ops, `[desc.buf_gpa, desc.buf_gpa + desc.len)` must lie completely
+    /// inside `[self.base, self.base + self.len)`.
+    pub fn validate_desc(&self, desc: &BounceIoDesc) -> Result<(), FrameError> {
+        desc.validate().map_err(FrameError::from)?;
+        let op = desc
+            .op_kind()
+            .map_err(|_| FrameError::from(HvStatus::Einval))?;
+        if op != BounceIoOp::Flush && !self.contains_range(desc.buf_gpa, u64::from(desc.len)) {
+            return Err(FrameError::from(HvStatus::Einval));
+        }
+        Ok(())
+    }
+}
+
+/// Reads a coherent `(tsc_mult, tsc_shift, tsc_epoch_raw, monotonic_epoch_ns)`
+/// snapshot from `shared_state` using its even/odd seqlock (`seq`).
+///
+/// # Writer Ordering Contract
+///
+/// The writer (`cvm-hv`) must update the time fields as follows:
+/// 1. Atomically store an odd `seq` value.
+/// 2. Execute `fence(Ordering::Release)` (or equivalent store-store barrier) so
+///    payload writes cannot be reordered ahead of the odd `seq` store.
+/// 3. Update `tsc_mult`, `tsc_shift`, `tsc_epoch_raw`, and `monotonic_epoch_ns`
+///    atomically (or with single-copy atomicity matching the reader).
+/// 4. Store the incremented even `seq` value with `Ordering::Release`, ordering
+///    all payload writes strictly before the even `seq` becomes visible.
+///
+/// # Reader Ordering
+///
+/// Loads `seq1` with `Ordering::Acquire`, reads the payload fields with relaxed
+/// atomic loads, emits `fence(Ordering::Acquire)` strictly before loading `seq2`
+/// with `Ordering::Relaxed` (preventing payload loads from sinking past `seq2`),
+/// and retries unless `seq1` is even and `seq1 == seq2`.
+///
+/// # Safety
+///
+/// `shared_state` must be non-null, properly aligned for [`VcpuSharedState`]
+/// (64 bytes), mapped, and never accessed through conflicting non-atomic Rust
+/// references while concurrent updates occur.
+pub unsafe fn read_time_snapshot(shared_state: *mut VcpuSharedState) -> (u32, u32, u64, u64) {
+    loop {
+        // SAFETY: Caller guarantees valid, 64-byte-aligned `shared_state` accessed
+        // solely via atomic operations.
+        unsafe {
+            let seq_ptr = addr_of_mut!((*shared_state).seq);
+            let seq1 = AtomicU32::from_ptr(seq_ptr).load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let tsc_mult =
+                AtomicU32::from_ptr(addr_of_mut!((*shared_state).tsc_mult)).load(Ordering::Relaxed);
+            let tsc_shift = AtomicU32::from_ptr(addr_of_mut!((*shared_state).tsc_shift))
+                .load(Ordering::Relaxed);
+            let tsc_epoch_raw = read_u64_relaxed(addr_of_mut!((*shared_state).tsc_epoch_raw));
+            let monotonic_epoch_ns =
+                read_u64_relaxed(addr_of_mut!((*shared_state).monotonic_epoch_ns));
+            // Acquire fence orders all preceding payload loads strictly before `seq2`.
+            fence(Ordering::Acquire);
+            let seq2 = AtomicU32::from_ptr(seq_ptr).load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return (tsc_mult, tsc_shift, tsc_epoch_raw, monotonic_epoch_ns);
+            }
+        }
+    }
+}
+
+#[cfg(target_has_atomic = "64")]
+unsafe fn read_u64_relaxed(ptr: *mut u64) -> u64 {
+    // SAFETY: `VcpuSharedState` is 64-byte-aligned and both time fields are at
+    // 8-byte-aligned offsets (24 and 32).
+    unsafe { AtomicU64::from_ptr(ptr).load(Ordering::Relaxed) }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+unsafe fn read_u64_relaxed(ptr: *mut u64) -> u64 {
+    // SAFETY: Caller guarantees 8-byte-aligned mapped `u64`; seqlock rejects torn reads.
+    unsafe {
+        let lo = AtomicU32::from_ptr(ptr.cast::<u32>()).load(Ordering::Relaxed);
+        let hi = AtomicU32::from_ptr(ptr.cast::<u32>().add(1)).load(Ordering::Relaxed);
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+}
 
 /// Safe interface over Partition 0's privileged `cvm-hv` hypercalls and mapped
 /// agent DMA arenas (design §3.2, §4.3, §7.1).
@@ -41,8 +224,8 @@ pub trait P0Frame {
     /// Returns the number of configured agent partitions.
     fn agent_count(&self) -> u16;
 
-    /// Returns the shared DMA arena view for `partition_id` (`1..=agent_count()`),
-    /// or `None` if `partition_id` is `0` or out of range.
+    /// Returns the shared DMA arena view for the configured `partition_id`, or
+    /// `None` if `partition_id` is `0` or not present in the partition map.
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView>;
 
     /// Atomically swaps this worker's `VcpuSharedState.pending_events` with `0`
@@ -64,10 +247,11 @@ pub trait P0Frame {
     /// Submits bounce I/O descriptors to `cvm-hv`'s `L0_SWIOTLB` ring
     /// (`P0Call::BounceIoSubmit`).
     ///
-    /// Validates all descriptors before accepting any: returns `Err` with zero
-    /// accepted descriptors if any entry is invalid, or `Ok(n)` indicating that
-    /// the prefix `[0, n)` was queued and the caller must retry `&descs[n..]`
-    /// (`n == 0` when the ring is full).
+    /// Validates all descriptors (including that non-`Flush` `buf_gpa` ranges
+    /// lie inside the dedicated untyped bounce-staging region on bare metal)
+    /// before accepting any: returns `Err` with zero accepted descriptors if
+    /// any entry is invalid, or `Ok(n)` indicating that the prefix `[0, n)` was
+    /// queued and the caller must retry `&descs[n..]` (`n == 0` when full).
     fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError>;
 
     /// Polls up to `out.len()` completed bounce I/O entries (`P0Call::BounceIoPoll`).
@@ -174,6 +358,181 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_arena_slot_validation_and_sparse_lookup() {
+        let valid = [AgentArenaSlot::new(1, "a"), AgentArenaSlot::new(3, "c")];
+        assert_eq!(validate_agent_arena_slots(&valid), Ok(()));
+        assert_eq!(find_agent_arena(&valid, 0), None);
+        assert_eq!(find_agent_arena(&valid, 1), Some(&"a"));
+        assert_eq!(find_agent_arena(&valid, 2), None);
+        assert_eq!(find_agent_arena(&valid, 3), Some(&"c"));
+        assert_eq!(find_agent_arena(&valid, 4), None);
+
+        let zero_id = [AgentArenaSlot::new(0, "z")];
+        assert_eq!(
+            validate_agent_arena_slots(&zero_id),
+            Err(FrameError::InvalidRange)
+        );
+        let dup_id = [AgentArenaSlot::new(2, "a"), AgentArenaSlot::new(2, "b")];
+        assert_eq!(
+            validate_agent_arena_slots(&dup_id),
+            Err(FrameError::InvalidRange)
+        );
+        let unsorted = [AgentArenaSlot::new(3, "c"), AgentArenaSlot::new(1, "a")];
+        assert_eq!(
+            validate_agent_arena_slots(&unsorted),
+            Err(FrameError::InvalidRange)
+        );
+    }
+
+    #[test]
+    fn bounce_staging_range_validates_bounds_overflow_and_flush() {
+        assert_eq!(
+            BounceStagingRange::new(0x1000, 0),
+            Err(FrameError::InvalidRange)
+        );
+        assert_eq!(
+            BounceStagingRange::new(u64::MAX - 4, 8),
+            Err(FrameError::InvalidRange)
+        );
+
+        let staging = BounceStagingRange::new(0x10_0000, 0x4000).unwrap();
+        let flush = BounceIoDesc {
+            op: BounceIoOp::Flush.as_u16(),
+            ..Default::default()
+        };
+        assert_eq!(staging.validate_desc(&flush), Ok(()));
+
+        let read_ok = BounceIoDesc {
+            req_id: 1,
+            buf_gpa: 0x10_0000,
+            lba: 0,
+            op: BounceIoOp::Read.as_u16(),
+            device_id: 0,
+            len: 0x4000,
+            flags: 0,
+            reserved: 0,
+        };
+        assert_eq!(staging.validate_desc(&read_ok), Ok(()));
+
+        let mut below = read_ok;
+        below.buf_gpa = 0x0F_F000;
+        assert_eq!(
+            staging.validate_desc(&below),
+            Err(FrameError::from(HvStatus::Einval))
+        );
+
+        let mut past_end = read_ok;
+        past_end.buf_gpa = 0x10_3000;
+        past_end.len = 0x2000;
+        assert_eq!(
+            staging.validate_desc(&past_end),
+            Err(FrameError::from(HvStatus::Einval))
+        );
+
+        let mut overflow = read_ok;
+        overflow.buf_gpa = u64::MAX - 16;
+        overflow.len = 64;
+        assert_eq!(
+            staging.validate_desc(&overflow),
+            Err(FrameError::from(HvStatus::Einval))
+        );
+
+        let mut bad_flush = flush;
+        bad_flush.buf_gpa = 0x10_0000;
+        assert_eq!(
+            staging.validate_desc(&bad_flush),
+            Err(FrameError::from(HvStatus::Einval))
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn seqlock_time_snapshot_never_returns_torn_pair() {
+        use core::sync::atomic::AtomicBool;
+        use std::boxed::Box;
+
+        const PAIR_A: (u32, u32, u64, u64) = (1_000_001, 20, 0x1111_2222_3333_4444, 1_000_000);
+        const PAIR_B: (u32, u32, u64, u64) = (2_000_002, 21, 0xAAAA_BBBB_CCCC_DDDD, 9_999_999);
+
+        let mut state = Box::new(VcpuSharedState {
+            tsc_mult: PAIR_A.0,
+            tsc_shift: PAIR_A.1,
+            tsc_epoch_raw: PAIR_A.2,
+            monotonic_epoch_ns: PAIR_A.3,
+            ..VcpuSharedState::new()
+        });
+        let ptr = (&mut *state as *mut VcpuSharedState) as usize;
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let writer = s.spawn(move || {
+                let ptr = ptr as *mut VcpuSharedState;
+                let mut seq = 0u32;
+                let mut use_b = true;
+                while !stop_ref.load(Ordering::Relaxed) {
+                    let pair = if use_b { PAIR_B } else { PAIR_A };
+                    use_b = !use_b;
+                    seq = seq.wrapping_add(1); // odd
+                    unsafe {
+                        AtomicU32::from_ptr(addr_of_mut!((*ptr).seq)).store(seq, Ordering::Relaxed);
+                        fence(Ordering::Release);
+                        AtomicU32::from_ptr(addr_of_mut!((*ptr).tsc_mult))
+                            .store(pair.0, Ordering::Relaxed);
+                        AtomicU32::from_ptr(addr_of_mut!((*ptr).tsc_shift))
+                            .store(pair.1, Ordering::Relaxed);
+                        #[cfg(target_has_atomic = "64")]
+                        {
+                            AtomicU64::from_ptr(addr_of_mut!((*ptr).tsc_epoch_raw))
+                                .store(pair.2, Ordering::Relaxed);
+                            AtomicU64::from_ptr(addr_of_mut!((*ptr).monotonic_epoch_ns))
+                                .store(pair.3, Ordering::Relaxed);
+                        }
+                        #[cfg(not(target_has_atomic = "64"))]
+                        {
+                            AtomicU32::from_ptr(addr_of_mut!((*ptr).tsc_epoch_raw).cast::<u32>())
+                                .store(pair.2 as u32, Ordering::Relaxed);
+                            AtomicU32::from_ptr(
+                                addr_of_mut!((*ptr).tsc_epoch_raw).cast::<u32>().add(1),
+                            )
+                            .store((pair.2 >> 32) as u32, Ordering::Relaxed);
+                            AtomicU32::from_ptr(
+                                addr_of_mut!((*ptr).monotonic_epoch_ns).cast::<u32>(),
+                            )
+                            .store(pair.3 as u32, Ordering::Relaxed);
+                            AtomicU32::from_ptr(
+                                addr_of_mut!((*ptr).monotonic_epoch_ns).cast::<u32>().add(1),
+                            )
+                            .store((pair.3 >> 32) as u32, Ordering::Relaxed);
+                        }
+                        seq = seq.wrapping_add(1); // even
+                        AtomicU32::from_ptr(addr_of_mut!((*ptr).seq)).store(seq, Ordering::Release);
+                    }
+                }
+            });
+
+            let mut saw_a = false;
+            let mut saw_b = false;
+            for _ in 0..100_000 {
+                // SAFETY: `state` stays alive for the scope and is accessed solely via atomics.
+                let snap = unsafe { read_time_snapshot(ptr as *mut VcpuSharedState) };
+                assert!(
+                    snap == PAIR_A || snap == PAIR_B,
+                    "observed torn seqlock snapshot: {snap:?}"
+                );
+                if snap == PAIR_A {
+                    saw_a = true;
+                } else {
+                    saw_b = true;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+            let _ = (saw_a, saw_b);
+        });
+    }
+
     #[cfg(feature = "mock")]
     mod mock_tests {
         use super::*;
@@ -244,6 +603,73 @@ mod tests {
         }
 
         #[test]
+        fn mock_p0_frame_supports_sparse_partition_ids() {
+            let mut frame = mock::MockP0Frame::with_partition_ids(0, &[1, 3], 4096).unwrap();
+            assert_eq!(frame.agent_count(), 2);
+            assert!(frame.agent_arena(0).is_none());
+            assert!(frame.agent_arena(2).is_none());
+
+            frame
+                .agent_arena(1)
+                .unwrap()
+                .write_bytes(0, b"agent-one")
+                .unwrap();
+            frame
+                .agent_arena(3)
+                .unwrap()
+                .write_bytes(0, b"agent-three")
+                .unwrap();
+
+            let mut buf1 = [0u8; 9];
+            frame
+                .agent_arena(1)
+                .unwrap()
+                .read_bytes(0, &mut buf1)
+                .unwrap();
+            assert_eq!(&buf1, b"agent-one");
+
+            let mut buf3 = [0u8; 11];
+            frame
+                .agent_arena(3)
+                .unwrap()
+                .read_bytes(0, &mut buf3)
+                .unwrap();
+            assert_eq!(&buf3, b"agent-three");
+
+            frame.inject_agent_event(3, EV_VIRTIO_BLK).unwrap();
+            assert_eq!(
+                frame.inject_agent_event(2, EV_VIRTIO_BLK),
+                Err(FrameError::InvalidRange)
+            );
+            assert_eq!(
+                frame.partition_control(2, PartitionOp::QueryState, None),
+                Err(FrameError::InvalidRange)
+            );
+            assert_eq!(frame.partition_control(3, PartitionOp::Start, None), Ok(0));
+            assert_eq!(
+                frame.partition_control(3, PartitionOp::QueryState, None),
+                Ok(PartitionState::Running.as_u32() as u64)
+            );
+            assert_eq!(
+                frame.partition_control(1, PartitionOp::QueryState, None),
+                Ok(PartitionState::Empty.as_u32() as u64)
+            );
+
+            assert_eq!(
+                mock::MockP0Frame::with_partition_ids(0, &[3, 1], 4096).err(),
+                Some(FrameError::InvalidRange)
+            );
+            assert_eq!(
+                mock::MockP0Frame::with_partition_ids(0, &[1, 1], 4096).err(),
+                Some(FrameError::InvalidRange)
+            );
+            assert_eq!(
+                mock::MockP0Frame::with_partition_ids(0, &[0, 2], 4096).err(),
+                Some(FrameError::InvalidRange)
+            );
+        }
+
+        #[test]
         fn mock_p0_frame_records_calls_and_enforces_contracts() {
             let mut frame = mock::MockP0Frame::with_arena_size(1, 2, 4096).unwrap();
             assert_eq!(frame.worker_id(), 1);
@@ -285,7 +711,16 @@ mod tests {
                 Err(FrameError::InvalidRange)
             );
 
-            // Bounce I/O validation and partial prefix acceptance (WS06).
+            // Bounce I/O validation, staging-range enforcement, and partial prefix acceptance (WS06).
+            frame.bounce_staging = Some(BounceStagingRange::new(0x2000, 0x2000).unwrap());
+            let mut outside_staging = valid_bounce_desc(98);
+            outside_staging.buf_gpa = 0x5000;
+            assert_eq!(
+                frame.submit_bounce_io(&[valid_bounce_desc(1), outside_staging]),
+                Err(FrameError::InvalidRange)
+            );
+            assert!(frame.submitted_bounce_io.is_empty());
+
             frame.bounce_ring_cap = 2;
             let mut invalid = valid_bounce_desc(99);
             invalid.flags = 1;

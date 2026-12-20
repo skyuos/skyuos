@@ -13,7 +13,10 @@ use hv_abi::{
     SnapCommitAckNotice, EV_ALL_VALID, STATIC_DMA_ARENA_SIZE,
 };
 
-use crate::P0Frame;
+use crate::{
+    find_agent_arena, find_agent_arena_index, validate_agent_arena_slots, AgentArenaSlot,
+    BounceStagingRange, P0Frame,
+};
 
 /// Default simulated bounce I/O submission ring capacity in [`MockP0Frame`].
 pub const DEFAULT_BOUNCE_RING_CAP: usize = 64;
@@ -170,7 +173,7 @@ impl UntypedSliceOps for MockArenaView {
 #[derive(Debug)]
 pub struct MockP0Frame {
     worker_id: u16,
-    arenas: Vec<MockArenaView>,
+    arenas: Vec<AgentArenaSlot<MockArenaView>>,
     /// Simulated `VcpuSharedState.pending_events` (`P0_EV_*`).
     pub pending_events: u32,
     /// Simulated `VcpuSharedState.poll_active`.
@@ -183,6 +186,8 @@ pub struct MockP0Frame {
     pub monotonic_ns: u64,
     /// Recorded `(target_partition, event_mask)` injections.
     pub injected_events: Vec<(u16, u32)>,
+    /// Optional dedicated bounce-staging GPA range enforced by `submit_bounce_io`.
+    pub bounce_staging: Option<BounceStagingRange>,
     /// Maximum accepted descriptors held in `submitted_bounce_io`.
     pub bounce_ring_cap: usize,
     /// Accepted bounce I/O descriptors recorded by `submit_bounce_io`.
@@ -193,7 +198,7 @@ pub struct MockP0Frame {
     pub snap_commit_acks: VecDeque<SnapCommitAckNotice>,
     /// Recorded `(target_partition, op, spec)` lifecycle calls.
     pub partition_ops: Vec<(u16, PartitionOp, Option<PartitionLoadSpec>)>,
-    /// Simulated state for each agent partition (`partition_id - 1`).
+    /// Simulated state for each configured agent slot (parallel to `arenas`).
     pub partition_states: Vec<PartitionState>,
     /// Recorded attestation requests.
     pub attestation_requests: Vec<AttestationReq>,
@@ -205,23 +210,37 @@ pub struct MockP0Frame {
 }
 
 impl MockP0Frame {
-    /// Creates a [`MockP0Frame`] with `agent_count` full-size (16 MiB) agent arenas.
+    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count` and
+    /// full-size (16 MiB) agent arenas.
     pub fn new(worker_id: u16, agent_count: u16) -> Self {
         Self::with_arena_size(worker_id, agent_count, STATIC_DMA_ARENA_SIZE)
             .expect("STATIC_DMA_ARENA_SIZE is valid")
     }
 
-    /// Creates a [`MockP0Frame`] with `agent_count` arenas of `arena_len` bytes each.
+    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count` and
+    /// arenas of `arena_len` bytes each.
     pub fn with_arena_size(
         worker_id: u16,
         agent_count: u16,
         arena_len: usize,
     ) -> Result<Self, FrameError> {
-        let count = usize::from(agent_count);
-        let mut arenas = Vec::with_capacity(count);
-        for _ in 0..count {
-            arenas.push(MockArenaView::with_len(arena_len)?);
+        let ids: Vec<u16> = (1..=agent_count).collect();
+        Self::with_partition_ids(worker_id, &ids, arena_len)
+    }
+
+    /// Creates a [`MockP0Frame`] for explicit (possibly sparse) strictly
+    /// increasing nonzero `partition_ids` with arenas of `arena_len` bytes each.
+    pub fn with_partition_ids(
+        worker_id: u16,
+        partition_ids: &[u16],
+        arena_len: usize,
+    ) -> Result<Self, FrameError> {
+        let mut arenas = Vec::with_capacity(partition_ids.len());
+        for &id in partition_ids {
+            arenas.push(AgentArenaSlot::new(id, MockArenaView::with_len(arena_len)?));
         }
+        validate_agent_arena_slots(&arenas)?;
+        let count = arenas.len();
         Ok(Self {
             worker_id,
             arenas,
@@ -231,6 +250,7 @@ impl MockP0Frame {
             poll_or_halt_calls: 0,
             monotonic_ns: 0,
             injected_events: Vec::new(),
+            bounce_staging: None,
             bounce_ring_cap: DEFAULT_BOUNCE_RING_CAP,
             submitted_bounce_io: Vec::new(),
             bounce_completions: VecDeque::new(),
@@ -244,17 +264,10 @@ impl MockP0Frame {
         })
     }
 
-    /// Checks that `partition_id` identifies an existing agent (`1..=agent_count`).
+    /// Checks that `partition_id` identifies a configured agent slot and
+    /// returns its index inside `arenas` / `partition_states`.
     fn check_agent_id(&self, partition_id: u16) -> Result<usize, FrameError> {
-        let idx = usize::from(
-            partition_id
-                .checked_sub(1)
-                .ok_or(FrameError::InvalidRange)?,
-        );
-        if idx >= self.arenas.len() {
-            return Err(FrameError::InvalidRange);
-        }
-        Ok(idx)
+        find_agent_arena_index(&self.arenas, partition_id).ok_or(FrameError::InvalidRange)
     }
 
     /// Returns a cloned handle to the shared mock arena for `partition_id`.
@@ -275,8 +288,7 @@ impl P0Frame for MockP0Frame {
     }
 
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
-        let idx = usize::from(partition_id.checked_sub(1)?);
-        self.arenas.get(idx)
+        find_agent_arena(&self.arenas, partition_id)
     }
 
     fn take_pending_events(&mut self) -> u32 {
@@ -308,7 +320,11 @@ impl P0Frame for MockP0Frame {
         }
         // Validate every descriptor before accepting any (WS06 contract).
         for desc in descs {
-            desc.validate().map_err(FrameError::from)?;
+            if let Some(staging) = self.bounce_staging {
+                staging.validate_desc(desc)?;
+            } else {
+                desc.validate().map_err(FrameError::from)?;
+            }
         }
         let avail = self
             .bounce_ring_cap

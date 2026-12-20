@@ -13,7 +13,10 @@ use hv_abi::{
 };
 
 use crate::arena::RawArenaView;
-use crate::P0Frame;
+use crate::{
+    find_agent_arena, read_time_snapshot, validate_agent_arena_slots, AgentArenaSlot,
+    BounceStagingRange, P0Frame,
+};
 
 /// Register outputs returned from `cvm-hv` after a `SYSCALL` transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,12 +104,14 @@ fn read_rdtsc() -> u64 {
 }
 
 /// Bare-metal [`P0Frame`] backed by `cvm-hv` `SYSCALL` transitions, this
-/// worker's [`VcpuSharedState`], and mapped agent [`RawArenaView`] slices.
+/// worker's [`VcpuSharedState`], mapped agent [`AgentArenaSlot`] slices, and a
+/// dedicated untyped bounce-staging GPA range.
 pub struct BareMetalP0Frame<'a> {
     worker_id: u16,
     shared_state: *mut VcpuSharedState,
-    arenas: &'a [RawArenaView],
+    arenas: &'a [AgentArenaSlot<RawArenaView>],
     va_to_gpa_offset: u64,
+    bounce_staging: BounceStagingRange,
 }
 
 impl<'a> BareMetalP0Frame<'a> {
@@ -114,83 +119,54 @@ impl<'a> BareMetalP0Frame<'a> {
     ///
     /// `va_to_gpa_offset` is subtracted from Partition 0 virtual addresses to
     /// obtain GPAs passed to `cvm-hv` (use `0` for identity-mapped RAM).
+    /// `bounce_staging` defines the sole Partition 0 GPA range permitted as
+    /// `BounceIoDesc::buf_gpa` targets in [`P0Frame::submit_bounce_io`].
     ///
     /// # Safety
     ///
     /// - `shared_state` must point to this worker's mapped, 64-byte-aligned
     ///   [`VcpuSharedState`] for lifetime `'a`, with no non-atomic Rust
     ///   references aliasing it.
-    /// - `arenas.len()` must fit in `u16` and hold agent arenas `1..=agent_count`
-    ///   at indices `0..agent_count`.
+    /// - `arenas` must have strictly increasing nonzero partition IDs matching
+    ///   the configured `StaticPartitionMap` (validated at runtime here).
+    /// - `[bounce_staging.base, bounce_staging.base + bounce_staging.len)` must
+    ///   be a dedicated, mapped, untyped Partition 0 GPA range completely
+    ///   disjoint from Rust stack, heap, code, and static data (so async
+    ///   `Read`/`NetRx` bounce completions cannot violate Rust aliasing rules).
     pub unsafe fn new(
         worker_id: u16,
         shared_state: *mut VcpuSharedState,
-        arenas: &'a [RawArenaView],
+        arenas: &'a [AgentArenaSlot<RawArenaView>],
         va_to_gpa_offset: u64,
+        bounce_staging: BounceStagingRange,
     ) -> Result<Self, FrameError> {
-        if shared_state.is_null() || u16::try_from(arenas.len()).is_err() {
+        if shared_state.is_null() {
             return Err(FrameError::InvalidRange);
         }
         if !(shared_state as usize).is_multiple_of(core::mem::align_of::<VcpuSharedState>()) {
             return Err(FrameError::Unaligned);
         }
+        validate_agent_arena_slots(arenas)?;
+        let staging = BounceStagingRange::new(bounce_staging.base, bounce_staging.len)?;
         Ok(Self {
             worker_id,
             shared_state,
             arenas,
             va_to_gpa_offset,
+            bounce_staging: staging,
         })
+    }
+
+    /// Returns the dedicated untyped bounce-staging GPA range enforced by
+    /// [`P0Frame::submit_bounce_io`].
+    pub const fn bounce_staging(&self) -> BounceStagingRange {
+        self.bounce_staging
     }
 
     fn ptr_to_gpa<T>(&self, ptr: *const T) -> Result<u64, FrameError> {
         (ptr as usize as u64)
             .checked_sub(self.va_to_gpa_offset)
             .ok_or(FrameError::InvalidRange)
-    }
-
-    fn read_time_snapshot(&self) -> (u32, u32, u64, u64) {
-        loop {
-            // SAFETY: `shared_state` is valid, 64-byte-aligned, and accessed
-            // solely via atomic loads so concurrent `cvm-hv` updates cannot race.
-            unsafe {
-                let seq_ptr = addr_of_mut!((*self.shared_state).seq);
-                let seq1 = AtomicU32::from_ptr(seq_ptr).load(Ordering::Acquire);
-                if seq1 & 1 != 0 {
-                    core::hint::spin_loop();
-                    continue;
-                }
-                let tsc_mult = AtomicU32::from_ptr(addr_of_mut!((*self.shared_state).tsc_mult))
-                    .load(Ordering::Relaxed);
-                let tsc_shift = AtomicU32::from_ptr(addr_of_mut!((*self.shared_state).tsc_shift))
-                    .load(Ordering::Relaxed);
-                let tsc_epoch_lo = AtomicU32::from_ptr(
-                    addr_of_mut!((*self.shared_state).tsc_epoch_raw).cast::<u32>(),
-                )
-                .load(Ordering::Relaxed);
-                let tsc_epoch_hi = AtomicU32::from_ptr(
-                    addr_of_mut!((*self.shared_state).tsc_epoch_raw)
-                        .cast::<u32>()
-                        .add(1),
-                )
-                .load(Ordering::Relaxed);
-                let mono_lo = AtomicU32::from_ptr(
-                    addr_of_mut!((*self.shared_state).monotonic_epoch_ns).cast::<u32>(),
-                )
-                .load(Ordering::Relaxed);
-                let mono_hi = AtomicU32::from_ptr(
-                    addr_of_mut!((*self.shared_state).monotonic_epoch_ns)
-                        .cast::<u32>()
-                        .add(1),
-                )
-                .load(Ordering::Relaxed);
-                let seq2 = AtomicU32::from_ptr(seq_ptr).load(Ordering::Acquire);
-                if seq1 == seq2 {
-                    let tsc_epoch_raw = (u64::from(tsc_epoch_hi) << 32) | u64::from(tsc_epoch_lo);
-                    let monotonic_epoch_ns = (u64::from(mono_hi) << 32) | u64::from(mono_lo);
-                    return (tsc_mult, tsc_shift, tsc_epoch_raw, monotonic_epoch_ns);
-                }
-            }
-        }
     }
 }
 
@@ -206,8 +182,7 @@ impl P0Frame for BareMetalP0Frame<'_> {
     }
 
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
-        let idx = usize::from(partition_id.checked_sub(1)?);
-        self.arenas.get(idx)
+        find_agent_arena(self.arenas, partition_id)
     }
 
     fn take_pending_events(&mut self) -> u32 {
@@ -244,14 +219,15 @@ impl P0Frame for BareMetalP0Frame<'_> {
     fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
         let count = u16::try_from(descs.len()).map_err(|_| FrameError::InvalidRange)?;
         for desc in descs {
-            desc.validate().map_err(FrameError::from)?;
+            self.bounce_staging.validate_desc(desc)?;
         }
         let desc_gpa = if count == 0 {
             0
         } else {
             self.ptr_to_gpa(descs.as_ptr())?
         };
-        // SAFETY: `descs` lives for the duration of the synchronous syscall.
+        // SAFETY: `descs` lives for the duration of the synchronous syscall, and
+        // every non-`Flush` `buf_gpa` range was validated inside `self.bounce_staging`.
         let accepted = unsafe { invoke_p0_call(P0Call::BounceIoSubmit { desc_gpa, count })? };
         let accepted = u16::try_from(accepted).map_err(|_| FrameError::InvalidRange)?;
         if accepted > count {
@@ -378,7 +354,9 @@ impl P0Frame for BareMetalP0Frame<'_> {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        let (tsc_mult, tsc_shift, tsc_epoch_raw, monotonic_epoch_ns) = self.read_time_snapshot();
+        // SAFETY: `shared_state` satisfies `read_time_snapshot`'s preconditions.
+        let (tsc_mult, tsc_shift, tsc_epoch_raw, monotonic_epoch_ns) =
+            unsafe { read_time_snapshot(self.shared_state) };
         let state = VcpuSharedState {
             tsc_mult,
             tsc_shift,
