@@ -1,5 +1,7 @@
 # SkyuOS Milestone M0 Notes
 
+**Status: M0: Foundations — COMPLETE (8/8)**
+
 Shared implementation notes for Milestone M0 (*Foundations*). Each task owns its own section below so parallel PRs edit disjoint hunks.
 
 ## Environment and Toolchain
@@ -121,4 +123,14 @@ Shared implementation notes for Milestone M0 (*Foundations*). Each task owns its
 
 ## FR02
 
-_Pending._
+- Branch: `gemini/FR02-frame-mock`
+- Scope: Added `frame-api` and `hv-abi` dependencies to `crates/frame-mock/Cargo.toml` (keeping `default = ["std"]`, `std = []`) and implemented `#![forbid(unsafe_code)]` generic contract suite + host mock in `crates/frame-mock`:
+  - `src/contract.rs` (strictly `#![no_std]`, zero heap, zero `unsafe` for `HV30` bare-metal reuse): `ContractConfig`, `ContractFailure` (`Display` + `core::error::Error`), `run_all<F: VerifiedFrame>`, and individual public check functions covering: (1) `asid = 0` rejection across all MMU/exec/copy ops (leaving `UserRegs` unchanged), (2) `vaddr >= USER_VA_LIMIT` / unaligned `vaddr`/`gpa` / GPA outside `untyped_ram_range()` / `ProtFlags::NONE` rejection, (3) `*_untyped*` accessors (including self-copy no-op and OOB/unaligned rejections), (4) `map_untyped` -> `copy_to_user`/`copy_from_user` -> `protect` -> `unmap` (RO write fault, unmapped/mismatched `protect`, post-unmap fault), (5) `map_batch` (empty batch, mid-batch invalid `vaddr`/`gpa` stop leaving prefix mapped and suffix untouched, `> 64`-op resume), (6) partial `unmap` over 100 contiguous pages, (7) sparse 2 MiB-spaced page-table quota exhaustion (`Enomem` strictly before `expected_pt_quota_frames`) and reclamation on `unmap`, (8) `DmaRegion` byte R/W + aligned atomic `u16`/`u32` acquire/release + `fence_seq_cst` + OOB/unaligned rejection, and (9) `take_pending_events` clearing, non-decreasing `monotonic_ns`, and `ack_snapshot_commit` encoding + `SnapCtrlRingHeader.head` advancement in `SNAP_CTRL_G2P_RING`.
+  - `src/mock.rs` (`#[cfg(feature = "std")]`): `MockDmaRegion` (`Clone`, `Arc<Vec<AtomicU32>>` with CAS byte/`u16` lane updates so sibling lanes never tear, true `Acquire`/`Release` + `SeqCst` fence, `pop_snap_ack` / `capture_snap_acks`), `MockUserSpace` (`MAX_USER_ASIDS = 63`, `USER_VA_LIMIT`, `[USER_AND_CACHE_UNTYPED]` disjointness, transactional 4-level page-table frame counting and reclamation against configurable `pt_quota_frames`, `MMU_WORK_BUDGET = 64` copy-before-validate `map_batch` and absent-table-skipping `unmap`, atomic cross-page validation on `copy_from_user`/`copy_to_user`, `run_user` immediate `PendingEvent` preemption when unmasked + pluggable `RunUserCallback`), and `MockFrame` (validated `BootInfo`, controllable clock/timer via `advance_ns`/`arm_timer`/`check_timer`, `inject_events`, `recorded_dma_notifies`, single-source-of-truth `SnapCtrlRingHeader` `ack_snapshot_commit` matching `FR01` ordering).
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p frame-mock`
+  - `CARGO_BUILD_JOBS=2 cargo check -p frame-mock --no-default-features --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p frame-mock --no-deps --locked`

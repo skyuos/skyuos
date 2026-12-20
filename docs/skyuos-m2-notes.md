@@ -9,7 +9,17 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## FR03
 
-_Pending._
+- Branch: `gemini/FR03-ostd-hv-boot-hypercalls`
+- Scope:
+  - `crates/ostd-hv/Cargo.toml`: Added `hv-abi` and `frame-api` path dependencies.
+  - `crates/ostd-hv/src/layout.rs` (`#![forbid(unsafe_code)]`): `FrameBootError` (`BootInfo(BootInfoError)` | `InvalidLayout`, implementing `From<BootInfoError>`, `Display`, `core::error::Error`, `From<FrameBootError> for frame_api::FrameError`) and `GpaSplit` (parses and validates `BootInfo`, enforces non-empty/4 KiB-aligned/disjoint `kernel_typed`, `dma_arena` [16 MiB, 2 MiB-aligned], `user_untyped`, and 64-byte aligned non-overlapping `vcpu_shared_state_gpa`; provides overflow-safe `gpa_in_user_untyped`, `gpa_in_dma_arena`, `gpa_in_kernel_typed`, and `dma_off_to_gpa`).
+  - `crates/ostd-hv/src/hypercalls.rs`: Typed wrappers for all 8 agent hypercalls (`hv_mmu_map`, `hv_mmu_unmap`, `hv_mmu_batch`, `unsafe hv_run_user_asid`, `hv_dma_notify`, `hv_set_timer`, `hv_poll_or_halt`, `hv_snap_commit_ack`) delegating to testable `*_with` helpers and `raw_hypercall(regs: [u64; 5]) -> [u64; 4]`. Bare-metal `x86_64-unknown-none` `raw_hypercall` unconditionally executes `asm!("syscall", ...)` with `RAX/RDI/RSI/RDX/R10` inputs, `inlateout("r10") _`, `lateout("rcx"/"r8"/"r9"/"r11") _`, no `preserves_flags`, returning `cvm-hv`'s actual `[rax, rdx, rsi, rdi]` (so `HV30` can verify `cvm-hv` rejects unknown and Partition 0 call numbers `0x0100..=0x0106`). Host stub returns `[HvStatus::Enosys, 0, 0, 0]`. `RunUserAsid` checks `RAX == HvStatus::Ok` before decoding `UserExitInfo` from `[RDI, RSI, RDX]`.
+  - `crates/ostd-hv/src/boot.rs`: `OstdFrame` (holding `BootInfo` and `GpaSplit`), host-testable `init_from_boot_info(&BootInfo) -> Result<OstdFrame, FrameBootError>` and `boot_from_ref(&BootInfo, fn(&mut OstdFrame) -> Result<(), FrameBootError>)`, `GuestEntryFn`, and bare-metal `pub unsafe fn boot_with_entry(boot_info_ptr: *const BootInfo, entry: GuestEntryFn) -> !` (zero global mutable state, zero `transmute`; downstream binaries define `#[no_mangle] _start` and `#[panic_handler]` and pass their entry callback directly).
+  - `crates/ostd-hv/src/lib.rs`: Exports `boot`, `hypercalls`, and `layout` and re-exports their primary items.
+  - Unit tests cover `GpaSplit` validation/disjointness/bounds/overflow, `init_from_boot_info`, `boot_from_ref` callback invocation/suppression, and encoding/decoding round-trips for all 8 hypercall wrappers (including `RunUserAsid` ignoring `rdx/rsi/rdi` on error returns).
+- Gotchas:
+  - Keep `inlateout("r10") r10 => _` and omit `preserves_flags` in the `SYSCALL` inline asm because `cvm-hv` clobbers caller-saved `R10` and does not promise to preserve condition codes across the hypercall boundary.
+  - `raw_hypercall` performs no local `RAX` filtering or semantic checks (`asid == 0`, `count > 64`, out-of-range GPAs, `0x0100..=0x0106`) so `HV30` conformance tests can exercise `cvm-hv`'s actual rejection paths directly; the 8 typed wrappers emit only `HvCallNumber` (`0..=7`) via `HvCall::to_raw_regs()`.
 
 ## FR04
 
@@ -84,7 +94,20 @@ _Pending._
 
 ## HV04
 
-_Pending._
+- Branch: `gemini/HV04-entry-area-core-roots`
+- Scope:
+  - `crates/cvm-hv/src/entry_area.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`):
+    - Fixed `ENTRY_AREA_VA = 0xFFFF_FFFF_C000_0000` (top 2 GiB, sign-extended 32-bit absolute addressing, 2 MiB-aligned, `PML4[511]` / `PDPT[511]` / `PD[0]`), total span `0x23000` (140 KiB, fits in a single `PT` frame).
+    - Page layout: `+0x0000` trampoline (`R-X`), `+0x1000` GDT+TSS (`R--`, `NX`), `+0x2000` 256-entry IDT (`R--`, `NX`), `+0x3000` `TrampolineMeta` (`RW-`, `NX`), unmapped 4 KiB guard pages preceding every stack plus a trailing guard, and six 16 KiB `RW-`/`NX` stacks (`SYSCALL`, `IST_NMI = 1`, `IST_DB = 2`, `IST_DF = 3`, `IST_MC = 4`, `IST_VC_VE = 5`). All remaining `PT` slots (`35..512`) are unmapped.
+    - Pure safe byte-exact descriptor encoders: `Gdt` (56 B, `SYSRET` selector offsets `USER_DATA = 0x1B` at `STAR[63:48] + 8` and `USER_CODE64 = 0x23` at `STAR[63:48] + 16`, `A = 1` pre-set on code/data descriptors, 16-byte TSS descriptor at `0x28..0x38`), `Tss64` (104 B, no `#[repr(packed)]`, `rsp0` + 5 IST tops 16-byte aligned, `iomap_base = 104`), `IdtEntry` (16 B) & `Idt` (`[IdtEntry; 256]` = 4096 B, mapping `#DB -> IST_DB`, `#NMI -> IST_NMI`, `#DF -> IST_DF`, `#MC -> IST_MC`, `#VE/#VC -> IST_VC_VE`), `TrampolineMeta` (`#[repr(C, align(64))]`, 64 B), and `DescriptorTablePointer` (10 B).
+    - `EntryAreaFrames` validation (4 KiB-aligned, 52-bit-bounded, pairwise disjoint), `encode_supervisor_leaf_4k` (rejects `W+X`), `build_entry_area_pdpt` (rollback on error/`Enomem` and table-frame aliasing checks), `link_entry_area` (for `HV08` to share core `c`'s `PDPT` at `PML4[511]` across every root pinned to core `c`), `build_entry_area_tables`, and `verify_entry_area_invariants` (checks `U/S = 0`, zero `W+X`, exact `R-X`/`R--`/`RW-` permissions, and all guards/padding absent).
+  - `crates/cvm-hv/src/gdt_idt.rs` (bare-metal `x86_64-unknown-none` only): minimal `unsafe` helpers for `enable_nxe` (`IA32_EFER.NXE`), `read_cr3`/`write_cr3`, `lgdt`, `lidt`, `ltr`, `reload_segments`, and `load_core_tables`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: builds core 0's `EntryArea`, links the boot 1 GiB identity `PDPT` (`U/S = 0`) into `hv_cr3[0]`, verifies `verify_entry_area_invariants` on `hv_cr3[0]`, enables `IA32_EFER.NXE`, loads `hv_cr3[0]`, executes `load_core_tables` (switching `GDTR` and `IDTR` onto `ENTRY_AREA_VA`), reads back `TrampolineMeta` via `ENTRY_AREA_META_VA`, prints both `BOOT_BANNER` and `cvm-hv: entry area core 0 ok`, and exits QEMU with code `33`.
+  - `scripts/run-qemu-hv.sh`: verifies both `BOOT_BANNER` and `cvm-hv: entry area core 0 ok` on QEMU exit code `33`.
+- Gotchas:
+  - A full 256-entry 64-bit IDT is exactly `256 * 16 = 4096` bytes, so GDT+TSS (`+0x1000`) and IDT (`+0x2000`) occupy two separate supervisor-only `R--` pages rather than one.
+  - `IA32_EFER.NXE` (bit 11) must be enabled before loading any `CR3` containing `PTE_NX` entries to avoid `#PF(RSVD)`.
+  - `ltr` writes the TSS descriptor Busy bit (`0x9 -> 0xB`), so `load_core_tables` executes `ltr` against the writable direct-map GDT alias and then switches `GDTR` to the read-only `ENTRY_AREA_GDT_VA` mapping (with `A = 1` pre-set on code/data descriptors).
 
 ## HV05
 
@@ -144,7 +167,20 @@ _Pending._
 
 ## HV40
 
-_Pending._
+- Branch: `gemini/HV40-verus-model-disjointness`
+- Scope:
+  - `verify/verus/hv_disjointness.rs`: pure Verus ghost model + executable-mirror proofs (zero `assume` / `admit`, `72 verified, 0 errors` on Verus `0.2026.12.13.c2ee748`):
+    - `HpaRange` (`wf`, `wf_4k`, `overlaps`, `disjoint`, `contains_range`, `contains_addr`, `contains_frame`, `contains_huge_2m`) mirroring `crates/cvm-hv/src/partition_map.rs`, with range algebra lemmas (symmetry, irreflexivity, reflexivity/transitivity of containment, monotonicity, byte/frame disjointness, and converse `lemma_no_shared_frame_implies_disjoint` for 2 MiB-aligned ranges).
+    - `PartitionKind`, `PartitionSlice` (with `kernel_typed_range`, `dma_arena_range`, `dma_arena_contains_huge_2m`, complement-based `user_untyped_contains_frame`, and `gpa_to_hpa`), `PtFramePool`, `sum_quotas`, and `StaticPartitionMap` (with `MAX_HPA_END = 1 << 52`, `USER_VA_LIMIT = 1 << 47`, `ENTRY_AREA_VA_MIN = 0xFFFF_FFFF_8000_0000`, `AGENT_FIXED_KERNEL_MEM = 16 MiB`, `AGENT_DMA_ARENA_SIZE = 16 MiB`, `MAX_PARTITIONS = 65`).
+    - Core proofs: `lemma_disjoint_slices_have_disjoint_frames`, `lemma_agent_sub_slices_disjoint_and_confined`, `lemma_pt_pool_quota_bounds`, `lemma_refinement_gpa_to_hpa`, and `lemma_pt_state_confinement` (foundation for `HV41` over `PtEntry` with `covers_frame` and `PtState` with `allowed_guest_huge_2m`, tracking full 2 MiB extents and alignment for `KERNEL_ASID` huge leaves, 4 KiB-aligned user leaves, supervisor entry-area leaves, and owned intermediate table frames in `pt_pool`).
+    - Verified executable mirrors: `is_valid_large_range`, `check_disjoint_ranges`, and `check_partition_map_disjoint`.
+    - Non-vacuity and boundary witnesses: `lemma_two_agent_witness` (P0 + 2 agents + 4 KiB `PtState` witnesses), `lemma_huge_2m_boundary_witness` (final aligned 2 MiB slot of Agent 1 and of Agent 1's DMA arena), and `lemma_huge_2m_rejects_crossing_and_unaligned_va` (rejects misaligned crossing `0x09FF_F000` and unaligned huge VA `0x0020_1000`).
+  - `scripts/run-verus.sh`: registered `verify/verus/hv_disjointness.rs` in `VERUS_FILES`.
+  - `docs/verification.md`: listed `verify/verus/hv_disjointness.rs` alongside `verify/verus/smoke.rs`.
+- Gotchas:
+  - Z3 hits `rlimit` on direct `nonlinear_arith` for `((qa + qb) * m) % m == 0`; using `vstd::arithmetic::div_mod::lemma_mod_multiples_basic` keeps verification fast and deterministic.
+  - Shifted `u64` constants (`1u64 << 52`, `1u64 << 47`) need a `by (bit_vector)` equality fact when instantiated inside concrete witness lemmas.
+  - `Set::finite()` is deprecated in Verus `0.2026.12.13.c2ee748` because all `Set` values are finite.
 
 ## IO01
 

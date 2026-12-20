@@ -5,6 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINKER_SCRIPT="${REPO_ROOT}/crates/cvm-hv/linker.ld"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_BANNER="cvm-hv: PVH boot ok (64-bit long mode)"
+EXPECTED_ENTRY_AREA_BANNER="cvm-hv: entry area core 0 ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
 
 if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
@@ -139,4 +140,9 @@ if ! grep -qF "${EXPECTED_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01 QEMU PVH boot check passed (exit=${QEMU_EXIT})."
+if ! grep -qF "${EXPECTED_ENTRY_AREA_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_ENTRY_AREA_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04 QEMU PVH boot + entry area check passed (exit=${QEMU_EXIT})."

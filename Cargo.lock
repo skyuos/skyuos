@@ -85,6 +85,10 @@ dependencies = [
 [[package]]
 name = "frame-mock"
 version = "0.1.0"
+dependencies = [
+ "frame-api",
+ "hv-abi",
+]
 
 [[package]]
 name = "hv-abi"
@@ -113,6 +117,10 @@ version = "0.1.0"
 [[package]]
 name = "ostd-hv"
 version = "0.1.0"
+dependencies = [
+ "frame-api",
+ "hv-abi",
+]
 
 [[package]]
 name = "p0-frame"

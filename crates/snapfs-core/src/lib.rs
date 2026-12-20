@@ -9,8 +9,10 @@ pub mod blkptr;
 pub mod block_io;
 pub mod cache;
 pub mod codec;
+pub mod dnode;
 pub mod machine;
 pub mod stream;
+pub mod tree;
 pub mod types;
 pub mod uberblock;
 
@@ -20,13 +22,17 @@ pub use blkptr::{
     MAX_PHYS_LEN_SECTORS,
 };
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
-pub use cache::{BlockCache, CacheError, CacheStats, DirtyKeys, EvictedEntry};
+pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use codec::{
     decode_block, decode_from_io_block, encode_data_block, encode_indirect_block,
     is_all_zero_block, logical_blake3_leaf, logical_blake3_ptr_entries, logical_blake3_with_domain,
     phys_blake3_128, CodecError, EncodedBlock, DOMAIN_DNODE_BLOCK, DOMAIN_LEAF, DOMAIN_OBJSET_ROOT,
     DOMAIN_PTR_BLOCK, LOGICAL_PTR_PROJECTION_LEN, LZ4_LEN_PREFIX, MAX_LZ4_COMPRESSED_BYTES,
     MAX_LZ4_STORED_BYTES,
+};
+pub use dnode::{
+    decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
+    Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
 };
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
@@ -38,6 +44,7 @@ pub use stream::{
     RECORD_TAG_FREE_OBJECTS, RECORD_TAG_OBJECT, RECORD_TAG_WRITE, STREAM_FULL_HEADER_LEN,
     STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_MAX_NLEVELS, STREAM_VERSION,
 };
+pub use tree::{read_object_block, read_verified_block, TreeError};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
 pub use uberblock::{
     open_newest_uberblock, write_uberblock_slot, ObjectType, PoolLayout, SnapshotError,
