@@ -70,8 +70,8 @@ def tokenize_rust(source: str) -> list[Token]:
     i = 0
     line = 1
 
-    # Handle optional Unix shebang on line 1 (but never `#![` inner attributes).
-    if source.startswith("#!") and not source.startswith("#!["):
+    # Handle optional Unix shebang on line 1 (matching rustc_lexer: never when followed by `[`).
+    if _is_shebang(source):
         while i < n and source[i] != "\n":
             i += 1
 
@@ -176,6 +176,41 @@ def tokenize_rust(source: str) -> list[Token]:
     return tokens
 
 
+def _is_shebang(source: str) -> bool:
+    """Return True if `source` starts with a Unix shebang rather than `#![...]`."""
+    if not source.startswith("#!"):
+        return False
+    n = len(source)
+    j = 2
+    while j < n:
+        ch = source[j]
+        if ch.isspace():
+            j += 1
+            continue
+        if ch == "/" and j + 1 < n and source[j + 1] == "/":
+            j += 2
+            while j < n and source[j] != "\n":
+                j += 1
+            continue
+        if ch == "/" and j + 1 < n and source[j + 1] == "*":
+            depth = 1
+            j += 2
+            while j < n and depth > 0:
+                if source[j] == "/" and j + 1 < n and source[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif source[j] == "*" and j + 1 < n and source[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth != 0:
+                return False
+            continue
+        return ch != "["
+    return True
+
+
 def _match_raw_string_prefix(source: str, i: int) -> tuple[int, int] | None:
     n = len(source)
     if source[i] == "r":
@@ -276,16 +311,34 @@ def _find_matching(tokens: Sequence[Token], open_idx: int, open_ch: str, close_c
     return None
 
 
+def _is_double_colon(tokens: Sequence[Token], start: int, end: int, idx: int) -> bool:
+    return (
+        start <= idx
+        and idx + 1 < end
+        and tokens[idx].kind == "punct"
+        and tokens[idx].value == ":"
+        and tokens[idx + 1].kind == "punct"
+        and tokens[idx + 1].value == ":"
+    )
+
+
 def _contains_top_level_lint_name(tokens: Sequence[Token], start: int, end: int, lint: str) -> bool:
-    """Check whether `lint` appears as an identifier at paren/bracket depth 0 inside tokens[start:end]."""
+    """Check whether bare `lint` appears at paren/bracket depth 0 inside tokens[start:end]."""
     depth = 0
-    for tok in tokens[start:end]:
+    for idx in range(start, end):
+        tok = tokens[idx]
         if tok.kind == "punct":
             if tok.value in ("(", "[", "{"):
                 depth += 1
             elif tok.value in (")", "]", "}"):
                 depth = max(0, depth - 1)
-        elif depth == 0 and tok.kind == "ident" and tok.value == lint:
+        elif (
+            depth == 0
+            and tok.kind == "ident"
+            and tok.value == lint
+            and not _is_double_colon(tokens, start, end, idx - 2)
+            and not _is_double_colon(tokens, start, end, idx + 1)
+        ):
             return True
     return False
 
@@ -396,12 +449,18 @@ def find_unsafe_tokens(tokens: Sequence[Token]) -> list[int]:
 
 
 def collect_crate_rs_files(
-    crate_dir: Path, other_crate_dirs: set[Path], target_dir: Path
+    crate_dir: Path,
+    other_crate_dirs: set[Path],
+    target_dir: Path,
+    extra_target_files: Sequence[Path] = (),
 ) -> list[Path]:
-    """Collect all `.rs` files in `crate_dir`, skipping `target_dir`, `.git/`, and other crate roots."""
+    """Collect all `.rs` files in `crate_dir` plus any out-of-tree target `src_path` files.
+
+    Skips `target_dir`, `.git/`, and other workspace crate roots during directory traversal.
+    """
     resolved_other = {p.resolve() for p in other_crate_dirs}
     resolved_target = target_dir.resolve()
-    files: list[Path] = []
+    files: set[Path] = set()
 
     def _walk(directory: Path) -> None:
         for entry in sorted(directory.iterdir()):
@@ -413,10 +472,14 @@ def collect_crate_rs_files(
                     continue
                 _walk(entry)
             elif entry.is_file() and entry.suffix == ".rs":
-                files.append(entry)
+                files.add(entry.resolve())
 
     _walk(crate_dir)
-    return files
+    for target_file in extra_target_files:
+        resolved = target_file.resolve()
+        if resolved.is_file() and resolved.suffix == ".rs":
+            files.add(resolved)
+    return sorted(files)
 
 
 def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[str, int]]:
@@ -462,11 +525,16 @@ def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[
 
         # 1. Verify every lib/bin target root has `#![forbid(unsafe_code)]`.
         checked_roots: set[Path] = set()
+        target_src_files: list[Path] = []
         for target in pkg.get("targets", []):
+            raw_src_path = target.get("src_path")
+            if not raw_src_path:
+                continue
+            src_path = Path(raw_src_path).resolve()
+            target_src_files.append(src_path)
             kinds = set(target.get("kind", []))
             if not (kinds & TARGET_ROOT_KINDS):
                 continue
-            src_path = Path(target["src_path"]).resolve()
             if src_path in checked_roots:
                 continue
             checked_roots.add(src_path)
@@ -483,8 +551,9 @@ def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[
                     f"{name}: {src_path} is missing top-level `#![forbid(unsafe_code)]`"
                 )
 
-        # 2. Scan all `.rs` files in the crate for `unsafe` tokens and bypass attributes.
-        for rs_file in collect_crate_rs_files(crate_dir, other_dirs, target_dir):
+        # 2. Scan all `.rs` files in the crate (plus out-of-tree target src_paths)
+        #    for `unsafe` tokens and bypass attributes.
+        for rs_file in collect_crate_rs_files(crate_dir, other_dirs, target_dir, target_src_files):
             scanned_files += 1
             try:
                 toks = _get_tokens(rs_file)
@@ -637,6 +706,10 @@ pub fn after_lifetime<'a, 'b>(a: &'a u8, b: &'b u8) -> u8 { *a + *b }
         ("outer-attr-before-forbid", "#[allow(dead_code)]\n#![forbid(unsafe_code)]\n"),
         ("cfg-attr-forbid", "#![cfg_attr(all(), forbid(unsafe_code))]\n"),
         ("outer-forbid", "#[forbid(unsafe_code)]\npub fn f() {}\n"),
+        ("scoped-forbid-foo", "#![forbid(foo::unsafe_code)]\n"),
+        ("scoped-forbid-clippy", "#![forbid(clippy::unsafe_code)]\n"),
+        ("scoped-forbid-root", "#![forbid(::unsafe_code)]\n"),
+        ("scoped-forbid-prefix", "#![forbid(unsafe_code::bar)]\n"),
     ]:
         expect_fail(
             label,
@@ -692,6 +765,44 @@ pub fn after_lifetime<'a, 'b>(a: &'a u8, b: &'b u8) -> u8 { *a + *b }
             failures.append(
                 f"[resolved-target-dir-ignored] expected 1 scanned file, got {stats['scanned_files']}"
             )
+
+    # 5d. `#!` followed by whitespace/comment and `[` is an inner attribute, NOT a shebang.
+    for label, test_src in [
+        ("shebang-space-inner-attr", "#! [allow(unused)] #[test] fn pwn() { unsafe {} }\n"),
+        ("shebang-comment-inner-attr", "#! /* c */ [allow(unused)] fn pwn() { unsafe {} }\n"),
+        ("shebang-line-comment-inner-attr", "#! // c\n[allow(unused)] fn pwn() { unsafe {} }\n"),
+    ]:
+        expect_fail(
+            label,
+            {
+                "safe-shebang": {
+                    "src/lib.rs": "#![forbid(unsafe_code)]\n",
+                    "tests/t.rs": test_src,
+                }
+            },
+            "forbidden `unsafe` token",
+        )
+
+    # 5e. Out-of-tree target `src_path` (e.g. `[[test]] path = "../../shared/ext.rs"`) is scanned.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_file(
+            root / "Cargo.toml",
+            '[workspace]\nresolver = "2"\nmembers = ["crates/safe-ext"]\n',
+        )
+        _write_file(
+            root / "crates" / "safe-ext" / "Cargo.toml",
+            '[package]\nname = "safe-ext"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[[test]]\nname = "ext"\npath = "../../shared/ext.rs"\n',
+        )
+        _write_file(
+            root / "crates" / "safe-ext" / "src" / "lib.rs",
+            "#![forbid(unsafe_code)]\n",
+        )
+        _write_file(root / "shared" / "ext.rs", "fn ext() { unsafe {} }\n")
+        errors, _ = check_workspace(root / "Cargo.toml")
+        if not any("shared/ext.rs:1: forbidden `unsafe` token" in err for err in errors):
+            failures.append(f"[external-target-src-path] expected unsafe error, got: {errors}")
 
     # 6. Binary target root also requires `#![forbid(unsafe_code)]`.
     expect_fail(
