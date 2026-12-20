@@ -14,6 +14,7 @@ pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
 pub mod run_user;
+pub mod scheduler;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
@@ -49,6 +50,14 @@ pub use run_user::{
     decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
     run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, UserExitTrap,
     UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use scheduler::LapicQuantumTimer;
+pub use scheduler::{
+    deadline_delta_to_lapic_ticks, deadline_delta_to_lapic_ticks_clamped,
+    effective_lapic_deadline_ns, evt_masked_from_shared, validate_lapic_timer_vector,
+    CoreScheduler, PartitionRunState, PartitionSlot, QuantumTimerBackend, SchedulerError,
+    TimerTickOutcome, MAX_CORE_PARTITIONS,
 };
 pub use smp::*;
 

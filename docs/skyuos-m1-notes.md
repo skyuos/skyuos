@@ -239,7 +239,31 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS11
 
-_Pending._
+- Branch: `gemini/FS11-txg-commit`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero new deps, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/alloc_tree.rs`:
+    - `FS10` carry-over: removed eager gap-stepping in `converge_lowest_lba_batched` so overshoot past `min_blocks` compacts once and delegates immediately to `finish_overshoot_loop`, preserving exact-shrink priority.
+    - Added `pub(crate) PoolAllocator::load_from_disk_with_nodes` returning loaded tree node `BlkPtr`s so `Pool::open` tracks prior `alloc_tree` blocks for CoW freeing without re-reading the tree.
+    - Added regression test `persist_overshoot_prefers_exact_shrink_over_gap_step` exercising `allocatable ⊂ on_disk_free` overshoot shrinking cleanly to 1 leaf block instead of stepping to a 3-block level-1 tree.
+  - `src/txg.rs` (exported and re-exported from `src/lib.rs`):
+    - Implemented `cow::BlockAllocator` for `PoolAllocator` via `allocate_one`.
+    - Public types: `VolumeState::{Clean, Failed}`, `TxgError` (`VolumeFailed`, `TxgOverflow`, `TxgRegression`, `LayoutMismatch`, `InvalidLogHeadBlock`, `InvalidSnapshotCount`, `OutOfDataRegion`, plus wrapped `Alloc`/`ObjSet`/`Uberblock`/`Io`/`Cache`/`Tree`/`Cow`, `is_io_error` including nested `ObjSetError::Cow(CowError::Tree(TreeError::Io(_)))`, `Display`, `core::error::Error`), `TxgCommitResult` (`committed_txg`, `uberblock`, `allocated`, `freed`, `snapshot_deadlist_candidates`, `used_blocks`, `wrote_uberblock`), and `Pool` (manual `fmt::Debug`).
+    - `Pool` manages `committed_txg`, `curr_txg`, `ObjSet`, `PoolAllocator`, `BlockCache`, `alloc_tree_bps`, `pending_allocated`, `pending_freed`, intent-log metadata (`log_key`, `log_replay_from`, `log_head_block`), snapshot table, and sticky `VolumeState`.
+    - Strict four-phase durability barrier in `Pool::commit_txg`:
+      1. Write dirty tree blocks via CoW (`ObjSet::flush` -> meta-dnode + `ObjSetRoot`, partition freed blocks so same-TXG ephemeral frees return immediately to `allocatable` and are filtered out of `TxgCommitResult::allocated`, snapshot-protected dataset frees with `birth_txg <= latest_snap_txg` stay out of `FreeAllocTree` in `snapshot_deadlist_candidates` for `FS15`, and remaining prior-TXG dataset frees plus pool-global `alloc_tree_bps` enter `on_disk_free` **only**, then `PoolAllocator::persist`).
+      2. `io.flush()` (barrier #1: all tree blocks durable before uberblock references them).
+      3. `write_uberblock_slot` (alternating slot `curr_txg % 32` in both primary and mirror rings).
+      4. `io.flush()` (barrier #2: uberblock durable before advancing `committed_txg` or draining deferred frees).
+    - Fail-volume-on-error: any write or flush error in Phases 1–4 (or during open-TXG CoW writes/frees) permanently transitions the pool to `VolumeState::Failed`, refuses all subsequent mutations/commits/drains with `TxgError::VolumeFailed`, never advances `committed_txg`, and never reuses blocks. Non-I/O errors (e.g., `NoSpace`) restore in-memory snapshots cleanly.
+    - Enforces strict `curr_txg > committed_txg`, rejects `TxgOverflow` at `u64::MAX`, skips writes/flushes on clean no-op commits (`force = false`, `wrote_uberblock = false`), and exposes `drain_deferred_free(s)` for `FS12` integration (returning only unprotected prior-TXG blocks in `TxgCommitResult::freed`).
+  - Unit tests (9 new tests in `txg::tests` + 1 in `alloc_tree::tests`): exact `[Write(tree...), Flush, Write(primary_ub), Write(mirror_ub), Flush]` order assertion, fault injection at every tree write / barrier #1 flush / primary uberblock write / mirror uberblock write / barrier #2 flush verifying permanent `VolumeState::Failed` + unchanged `committed_txg` + intact power-loss reopen, nested `ObjSet::Cow(Tree(Io))` latching `VolumeState::Failed`, snapshot protection keeping `birth_txg <= latest_snap_txg` dataset blocks out of `FreeAllocTree` while freeing pool-global `alloc_tree_bps` and newer `birth_txg > latest_snap_txg` blocks, clean no-op & forced commits, multi-TXG lifecycle (create, double-overwrite same-TXG reclaim, unique live `allocated`, free, reopen, exact `on_disk_free` & block conservation), TXG regression/overflow & 32-slot ring wrap, layout/log-head/double-free rejections, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (138 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS12
 
@@ -247,7 +271,24 @@ _Pending._
 
 ## FS13
 
-_Pending._
+- Branch: `gemini/FS13-directories`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `Cargo.toml`/`Cargo.lock` edits):
+  - `docs/skyuos-design.md` §6.1 (`†`): specified the canonical on-disk `Directory` object format (`SKYUDR01`), empty-directory representation (`size == 0`, `nlevels == 1`, `root_bp == BlkPtr::hole()`), 32-byte header, 24-byte + `name_len` zero-padded variable entries, strict raw-byte sorting, zero trailing block padding, and `DOMAIN_LEAF` determinism.
+  - `src/dir.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `DIR_MAGIC = *b"SKYUDR01"`, `DIR_VERSION = 1`, `DIR_HEADER_LEN = 32`, `DIR_ENTRY_HEADER_LEN = 24`, `MAX_DIR_NAME_LEN = 255`.
+    - Types: `DirEntryKind` (`FileData = 2`, `Directory = 3`, `Symlink = 4`), `DirEntry { name, handle: ObjHandle, kind }`, `ReaddirPage { entries, next_cursor }`, `DirCommit`, `UnlinkCommit`, `RenameCommit`, `DirError` (`Copy`, `Display`, `core::error::Error`), and `DirFailure { error, allocated }` (`Deref`, `Display`, `core::error::Error`).
+    - Validation & codecs: `validate_entry_name` (non-empty, `<= 255` bytes, no `'/'`, no `'\0'`, rejects `"."` and `".."`), `encode_dir_entries` (strictly ascending unique names, zero reserved bytes), and `decode_dir_entries` (rejects bad magic/version, `entry_count == 0` headers, nonzero reserved bytes, `ObjectId(0)`, `generation == 0`, invalid `entry_type`, invalid names, truncated data, trailing bytes, and unsorted/duplicate entries). `read_and_decode_dir` also enforces strictly zero tail padding in `[size % 4096 .. 4096]` and canonical empty `(size == 0, hole root_bp)`.
+    - Operations: `is_empty`, `lookup` (binary search), `create` (checks parent dir, target generation/type, duplicates), `unlink` (non-directories; rejects directories with `IsDirectory`), `rmdir` (checks `is_empty`, rejects non-empty with `DirectoryNotEmpty` and non-dirs with `NotDirectory`), `would_create_cycle` (BFS/DFS with visited set guarding corrupt cycles), `rename` (same-dir & cross-dir, POSIX replace rules, self-rename no-op, direct self-parenting + descendant cycle check, restores previous `dst` dnode on second staging failure), and `readdir` (key-based byte-slice cursor pagination).
+    - Block persistence diffs changed 4 KiB blocks and collapses tree height before rewriting when shrinking across an indirect-level boundary; all partial allocations from `cow_write_blocks`/`cow_truncate` or cross-dir rename are forwarded in `DirFailure::allocated` for `FS11`/`FS12` rollback.
+    - Caller/cross-pool notes: `dir.rs` owns directory entries only (`FS14` owns `nlink`, timestamps, and freeing orphaned objects via `ObjSet::free_object`). Because `entry.generation` resides inside the `Directory` leaf bytes hashed by `DOMAIN_LEAF` (unlike `Dnode::generation`, excluded from `DOMAIN_DNODE_BLOCK`), `send`/`recv` `WRITE` records replay it verbatim (§6.3); `FS26` should account for this when opening received objects whose pool-local `Dnode::generation` may differ.
+  - Unit tests (8 new tests in `dir::tests`): POSIX name rules, encode/decode round-trip & strict rejections, `lookup`/`create`/`unlink`/`rmdir` lifecycle (including empty collapse to hole, stale handle, target mismatch, duplicate, non-empty dir), same-dir & cross-dir `rename` (overwrite file->file, empty dir->empty dir, file<->dir mismatch, non-empty target, self-rename no-op, direct & descendant cycles, cross-dir failure forwarding both allocated blocks and preserving both dirs), multi-block (> 4 KiB, `nlevels >= 2`) growth/shrink + `readdir` pagination (including `max_entries == 0`), **order-independence verifying bit-for-bit identical 4 KiB blocks and `logical_blake3` digest** (fwd, rev, shuffled across TXGs), nonzero trailing padding rejection & I/O failure rollback forwarding, and `Display`/`Error` smoke test.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (136 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS14
 
@@ -311,7 +352,24 @@ _Pending._
 
 ## FS24
 
-_Pending._
+- Branch: `gemini/FS24-send-full`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/send.rs` (exported and re-exported from `src/lib.rs`):
+    - `StreamSink` trait (`type Error`, `on_header`, `on_record`), `EncodedStreamSink<F>` (single reusable `RECORD_LEN_WRITE`-byte buffer forwarding canonical wire bytes to `F: FnMut(&[u8]) -> Result<(), E>` without buffering the entire stream in RAM), `EncodeSinkError<E>`, `SendSummary { header, sender_txg, root_dir_id, record_count, object_count, write_count }`, and `SendError<E>` (`Display` + `core::error::Error`, `From` conversions for `BlkPtrError`, `DnodeError`, `ObjSetError`, `TreeError`, `StreamError`).
+    - `send_full(io, cache, layout, root_bp, lineage_id, sink)` starting strictly from an `ObjSetRoot` `BlkPtr`:
+      - Note on `FS23` header fields: `StreamHeader` carries `(lineage_id, target_root_phys, target_root_logical, base)` without `sender_txg`; `send_full` takes `lineage_id: [u8; 16]`, emits `base: None`, and returns `sender_txg: root_bp.birth_txg` in `SendSummary` for `CheckpointManifest::sender_txg` (§6.5).
+      - Rejects non-canonical hole `root_bp`, out-of-data-region pointers (`layout.is_data_block` checked before any cache lookup or I/O so primary/mirror uberblock rings and intent log are never read), `level != 0`, `obj_type != ObjSetRoot`, `phys_blake3` mismatches via `read_verified_block`, `ObjSetRoot::decode` checksum/layout failures, and `ObjSetRoot::logical_blake3` mismatches.
+      - Emits `StreamHeader` (`base: None`), meta-dnode `OBJECT` (`ObjectId::META_DNODE`, `replace: false`), every live user object (`FileData | Directory | Symlink`) in strictly ascending `ObjectId` order (`replace: true`), each object's non-hole `WRITE` blocks in strictly ascending `block_idx` order (skipping sparse holes), and `StreamRecord::End { record_count }`.
+      - Iterative fan-out-64 `TreeWalker` keeps per-level indirect buffers on the heap (`<= MAX_NLEVELS - 1 = 4` per active tree) and reuses a single `Box<[u8; BLOCK_SIZE]>` payload buffer via `core::mem::swap` for zero per-block heap allocations and `< 1 KiB` stack usage.
+      - Enforces `phys_blake3`, `BlkPtr` encoding/data-region/`level`/`obj_type`, `child.birth_txg <= parent.birth_txg` (including `meta_dnode.root_bp <= root_bp.birth_txg` and `user.root_bp <= meta_leaf.birth_txg`), canonical holes, non-all-hole indirects, canonical root height (`nlevels >= 2` must have a non-hole slot in `1..64`), non-zero leaves, `block_idx < ceil(dnode.size / BLOCK_SIZE)`, canonical free slot `0` in `meta_dnode` block `0`, and user object-type whitelist.
+  - Unit tests (6 tests in `send::tests`): empty objset full send (hole root and flushed on-disk root), multi-object full send (directory with verified LZ4 compression, 3-level sparse file with holes, 3-level 70-block mixed LZ4/incompressible file, symlink, empty file, and freed slot excluded) round-tripped through `EncodedStreamSink` + `decode_stream`, placement/TXG/compression/generation independence (byte-identical records + `End` + `logical_blake3`), single-bit corruption detection (`ObjSetRoot`, meta-dnode indirect, meta-dnode leaf, user indirect, user leaf, plus recomputed-`phys_blake3` checksum mismatch and `LogicalDigestMismatch`), `RingGuardIo` asserting zero reads to primary/mirror uberblock rings or intent log (both valid send and pre-I/O rejection of ring/log/OOB `root_bp`), and invalid pointer / non-canonical tree / sink error propagation / `Display` checks.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS25
 

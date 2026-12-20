@@ -514,6 +514,28 @@ Each pointer carries two digests:
 
 `DOMAIN_DNODE_BLOCK` hashes each dnode's 72-byte logical projection (`obj_type`, `nlevels`, `mode`, `size`, `uid`, `gid`, `nlink`, `flags`, `atime_ns`, `mtime_ns`, `ctime_ns`, and `(root_bp.level, root_bp.obj_type, root_bp.logical_blake3)` or 18 zero bytes if hole; free dnodes project to 72 zero bytes), explicitly omitting `generation`, `used_blocks`, and all physical `BlkPtr` fields (`offset_blocks`, `birth_txg`, `phys_len_sectors`, `compression`, `phys_blake3`).
 
+**`Directory` object layout (`snapfs-core::dir`, little-endian).** A directory is an `ObjectType::Directory` dnode storing a canonical contiguous byte stream of length `dnode.size`. An empty directory (`0` entries) MUST have `dnode.size == 0`, `dnode.nlevels == 1`, and `dnode.root_bp == BlkPtr::hole()`. A non-empty directory (`entry_count >= 1`) starts at stream offset `0` with a 32-byte header followed immediately by `entry_count` variable-length entries with zero inter-entry padding:
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `magic` | `*b"SKYUDR01"` |
+| 8 | 4 | `version` | `u32` LE (`1`) |
+| 12 | 4 | `entry_count` | `u32` LE (`>= 1` in non-empty canonical directories) |
+| 16 | 16 | `reserved` | zero |
+
+Each directory entry record is encoded immediately after the previous record (first entry at stream offset `32`):
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `object_id` | `u64` LE (`>= 1`; `0` / `META_DNODE` rejected) |
+| 8 | 8 | `generation` | `u64` LE (`>= 1`; target handle generation at `create`) |
+| 16 | 1 | `entry_type` | `u8` (`2 = FileData`, `3 = Directory`, `4 = Symlink`) |
+| 17 | 1 | `name_len` | `u8` (`1..=255`) |
+| 18 | 6 | `reserved` | zero |
+| 24 | `name_len` | `name` | raw POSIX bytes (no `'/'`, no `'\0'`, not `"."`, not `".."`) |
+
+Entries MUST be strictly sorted in ascending raw byte lexicographical order (`prev.name < curr.name`), rejecting duplicates and out-of-order records. `dnode.size` MUST equal `32 + sum(24 + name_len)` exactly (no trailing garbage), and unused tail bytes `[dnode.size % 4096 .. 4096]` in the final 4 KiB block MUST be zero. Decoders reject bad magic, unsupported versions, `entry_count == 0` in a header, empty dirs with nonzero size or non-hole `root_bp`, `0 < size < 32`, nonzero reserved or tail-padding bytes, invalid names, unknown `entry_type` tags, `object_id == 0`, `generation == 0`, truncated records, trailing bytes, and unsorted or duplicate names. Directory leaf blocks are encoded via `DOMAIN_LEAF` (`encode_data_block`), so identical sets of `(name, object_id, generation, entry_type)` entries produce bit-for-bit identical blocks, canonical `size` and `nlevels`, and identical `logical_blake3` digests regardless of insertion, deletion, or rename order. Note that `entry.generation` resides inside the directory leaf bytes hashed by `DOMAIN_LEAF` (unlike `Dnode::generation`, which is excluded from `DOMAIN_DNODE_BLOCK`) and is replayed verbatim by `send`/`recv` `WRITE` records (§6.3).
+
 **`SnapshotSlot` layout (192 bytes, little-endian).** Inactive slots (`index >= snapshot_count`) MUST be all zeros.
 
 | Offset | Size | Field | Encoding |
@@ -813,6 +835,7 @@ flowchart LR
 
      A guest `FLUSH` that arrives after an upstream flush was issued waits for the next one, because its covered writes may postdate the in-flight flush. Partition 0 negotiates `VIRTIO_BLK_F_FLUSH` with upstream virtio-blk devices and refuses to attach one that does not offer it.
    * *Failure propagation:* A failed upstream write completes the corresponding guest write with `VIRTIO_BLK_S_IOERR`. A failed upstream flush completes every guest `FLUSH` coalesced into it with `VIRTIO_BLK_S_IOERR`, on every affected guest. SnapFS then returns `EIO` from the pending `fsync`s and fails the volume. It accepts no further writes until it recovers from the last durable uberblock, because the durability of every write since its last successful flush is now unknown. Phase 3 injects a crash between the write completions and the flush completion. After recovery, every operation whose `fsync` succeeded must be present.
+   * *Static per-agent volume extents:* Partition 0 maps each agent's logical `virtio-blk` device to a static `VolumeExtent { device_id, start_sector, num_sectors }` on an upstream backing device. `start_sector` must be a multiple of 8 sectors and `num_sectors` must be a nonzero multiple of 8 sectors (4 KiB, matching SnapFS blocks and XTS LBA tweaks), `start_sector + num_sectors` must not overflow `u64`, and extents sharing a `device_id` must be pairwise disjoint across agents. Every guest read/write sector range is translated with checked arithmetic to `(device_id, start_sector + guest_sector)` and rejected with `VIRTIO_BLK_S_IOERR` if unaligned, overflowing, or outside the agent's extent. Guest writes and flushes complete on the guest `used` ring strictly after the corresponding upstream operation completes.
 
 5. **Object-Store Packfile Bundling & Batched Control-Plane Fencing:**
    * *Bottleneck:* Uploading thousands of 4 KiB delta extents as individual S3 `PUT` requests and individual consensus transactions creates severe HTTP/TLS overhead and Raft amplification.
