@@ -572,6 +572,18 @@ SnapFS must keep three kinds of root readable. Their lifetimes differ even when 
    *Counterexample that Draft v4 allowed:* `bp` is born at TXG 90, send hold $H_{95}$ pins $R_{95}$, and user snapshot $S_{100}$ is created. At TXG 105, `bp` is overwritten and appended to `Deadlist[S_100]`, since 90 ≤ 100. At TXG 106, $S_{100}$ is deleted. Draft v4 waited only for holds newer than $S_{100}$, so it returned `bp` to the allocatable pool once TXG 106 flushed, while $H_{95}$ still referenced it. Under the release path, `bp` goes to `HeldForSend[H_95]`, because 95 ≥ 90. Phase 1 includes this sequence (§9).
 3. **Verus Set-Partition Invariant:** At every committed TXG boundary, every physical block $b \in [2080, N - 32)$ belongs to **exactly one** disjoint on-disk set: `LiveReachable`, `Deadlist[S_k]`, or `FreeAllocTree`. In memory, `FreeAllocTree` = `Allocatable` ⊎ `DeferredFree` ⊎ `HeldForSend`, and no block reachable from the recovery root or from a send-hold root is in `Allocatable`.
 
+**On-disk `alloc_tree` encoding (`snapfs-core::alloc_tree`).** `Uberblock::alloc_tree_bp` roots a fan-out-64 CoW Merkle tree (`ObjectType::AllocTree`, `level = 0..=4`) storing `FreeAllocTree`. A sparse hole root (`BlkPtr::hole()`) represents an empty free list (pool 100% allocated). Each 4,096-byte leaf block (`level = 0`, little-endian) uses the `SKYUEX01` format:
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `magic` | `*b"SKYUEX01"` |
+| 8 | 4 | `version` | `u32` LE (`1`) |
+| 12 | 4 | `entry_count` | `u32` LE (`0..=254`) |
+| 16 | 16 | `reserved` | zero |
+| 32 | 4064 | `extents` | `entry_count` pairs of `(start_block: u64, len_blocks: u64)` LE; trailing slots `entry_count..254` all zero |
+
+Every extent must have `len_blocks >= 1`, no `u64` overflow, and lie within `[data_start, data_end)`. Extents are strictly sorted and non-adjacent (`prev.end < next.start`) both within each leaf and across leaf boundaries. Leaf and indirect blocks reuse `codec::{encode_data_block, encode_indirect_block, decode_from_io_block}` with full `phys_blake3` verification on load. Strict decoders reject bad magic, unsupported versions, nonzero reserved header bytes, `entry_count > 254`, zero-length or overflowing extents, unsorted/overlapping/adjacent extents, nonzero trailing slots, out-of-region extents or block pointers, unexpected `obj_type`/`level`, non-canonical hole pointers, and all-hole indirect blocks. `PoolAllocator::persist` allocates blocks for the new tree using a bounded convergence loop (since reserving a block removes it from `on_disk_free` and may split an extent by at most `+1`), encodes blocks uncompressed (`Compression::None`, `phys_len_sectors = 8`, because SnapFS allocates whole 4 KiB blocks and avoids per-call LZ4 scratch allocation in `no_std`; loaders accept both `None` and `Lz4`), writes tree blocks without flushing (`FS11` owns flush ordering), and rolls back cleanly on `NoSpace` or I/O error.
+
 ### 6.3 Partition-0 Cooperative Incremental `send` / `recv` to Object Stores
 
 Running `snapfs-core::send` and `recv` inside **Partition 0** keeps backup `ioctl`s, object-store TLS stacks, and DEKs completely outside agent microVMs.

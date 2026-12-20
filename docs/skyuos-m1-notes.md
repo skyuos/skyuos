@@ -163,7 +163,22 @@ _Pending._
 
 ## FS10
 
-_Pending._
+- Branch: `gemini/FS10-alloc-tree`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`):
+  - `src/alloc_tree.rs` (re-exported from `src/lib.rs`):
+    - `Extent { start_block: BlockId, len_blocks: u64 }` with `new`, `checked_end`, `end_block`, `contains_block`, `validate_in_bounds`, and `AllocError` implementing `Display` + `core::error::Error`.
+    - `SKYUEX01` 4 KiB leaf codec (`ALLOC_LEAF_MAGIC`, `ALLOC_LEAF_VERSION = 1`, `ALLOC_LEAF_HEADER_LEN = 32`, `EXTENT_ENTRY_LEN = 16`, `MAX_EXTENTS_PER_LEAF = 254`, `MAX_ALLOC_TREE_LEVEL = 4`): `encode_alloc_leaf` / `decode_alloc_leaf` strictly reject bad magic, unsupported version, nonzero reserved header bytes `[16..32]`, `entry_count > 254`, zero-length or overflowing extents, unsorted/overlapping/adjacent extents (`prev_end >= next_start`), and nonzero trailing slots.
+    - Multi-block fan-out-64 tree (`ObjectType::AllocTree`, `level = 0..=4`) reusing `codec::{encode_data_block, encode_indirect_block, decode_from_io_block}` with full `phys_blake3` verification on load. Empty free list is represented by `BlkPtr::hole()`. `persist` encodes uncompressed (`Compression::None`, `phys_len_sectors = 8`) since SnapFS allocates whole 4 KiB blocks and avoids per-call LZ4 scratch allocation in `no_std`; `load_from_disk` accepts both `None` and `Lz4`.
+    - `PoolAllocator` enforcing `allocatable ⊆ on_disk_free ⊆ [data_start, data_end)`: `new_empty_pool`, `load_from_disk` (validates device capacity, canonical holes, `obj_type`, `level`, data-region bounds, and cross-leaf strict sorting/non-adjacency; sets `allocatable = on_disk_free`), `allocate` / `allocate_one` (deterministic lowest-LBA first-fit removing from both sets), `mark_on_disk_free` (adds to `on_disk_free` only, rejects double-free / out-of-range), `make_allocatable` (moves already-`on_disk_free` blocks into `allocatable`, rejects not-free or already-allocatable), `free_immediate` (adds to both sets atomically), and `persist` (bounded convergence loop with boundary-aware fallbacks and clean rollback on `NoSpace`/encoding/I/O error; writes without flushing so `FS11` owns flush ordering; guarantees none of `allocated_bps` remain free).
+  - `docs/skyuos-design.md` §6.2 only (`†`): documented `SKYUEX01` leaf format and `alloc_tree` encoding (§6.1 untouched).
+  - Unit tests cover leaf round-trips (empty & full 254), all leaf header/extent/trailing rejections, two-set invariants (`mark_on_disk_free` / `make_allocatable` / `free_immediate` / split-on-allocate), multi-level persist + `load_from_disk` round-trip on 400 fragmented checkerboard extents, 255-extent boundary convergence (mixed and all-size-2), empty free-list hole root, rollback on `NoSpace` (including unsolvable boundary) and write error, LZ4 load path, cross-leaf adjacency/corrupt/out-of-range/wrong-type/too-deep rejection, and `Display` formatting.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS11
 
