@@ -147,6 +147,7 @@ name = "snapfs-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ckpt-types",
  "lz4_flex",
 ]
 

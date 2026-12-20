@@ -215,7 +215,26 @@ _Pending._
 
 ## FS23
 
-_Pending._
+- Branch: `gemini/FS23-stream-format`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `unsafe`):
+  - `Cargo.toml`: added `ckpt-types = { path = "../ckpt-types" }` for `ManifestId`.
+  - `src/stream.rs` (exported and re-exported from `src/lib.rs`):
+    - `StreamHeader` (`STREAM_MAGIC = *b"SKYUST01"`, `STREAM_VERSION = 1`, `lineage_id`, `target_root_phys`, `target_root_logical`, `base: Option<StreamBase>` with `0u8` = full and `1u8` + 32-byte `ckpt_types::ManifestId` + 16-byte `root_logical` = incremental; `STREAM_FULL_HEADER_LEN = 61`, `STREAM_INC_HEADER_LEN = 109`).
+    - `StreamRecord` exact little-endian codec matching `FS07` `Dnode` fields verbatim (`ObjectType` from `crate::uberblock`, omitting `generation`/`used_blocks` on wire per §6.3):
+      - `1 = Object` (64 B): validates `obj_type != ObjectType::None`, `1 <= nlevels <= 5` (`STREAM_MAX_NLEVELS`), `replace` byte in `0..=1`.
+      - `2 = FreeObjects` (17 B): validates `count >= 1` and `first.0.checked_add(count).is_some()`.
+      - `3 = Write` (4113 B, `data: Box<[u8; BLOCK_SIZE]>`): rejects all-zero payload via `crate::codec::is_all_zero_block` on both encode and decode (sparse holes must use `Free`).
+      - `4 = Free` (25 B): validates `count >= 1` and `first_block.checked_add(count).is_some()`.
+      - `5 = End` (9 B): explicit stream terminator carrying `record_count: u64`.
+    - `StreamError` (`Copy`, `Display`, `core::error::Error`) and helpers: `encode_header`/`decode_header`, `encode_record`/`decode_record`, `decode_prefix` methods on `StreamHeader` and `StreamRecord`, `encode_stream` (rejects `End` in payload slice and appends `End`), and `decode_stream` (rejects missing `End`, mismatched `End.record_count`, truncated headers/records, and trailing bytes after `End`).
+  - Unit tests cover full & incremental headers and wire layouts, all 5 record types (including `replace = false`), full/empty/incremental streams, and every rejection case (`InvalidMagic`, `UnsupportedVersion`, `InvalidBaseTag`, `InvalidRecordTag`, `InvalidBool`, `UnknownObjectType`, `InvalidObjectType(None)`, `InvalidNlevels`, `ZeroCount`, `IntegerOverflow`, `AllZeroWrite`, `MissingEndRecord`, `UnexpectedEndRecord`, `RecordCountMismatch`, `TrailingBytes`, truncation at every byte boundary, and `Display` + `core::error::Error`).
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS24
 
