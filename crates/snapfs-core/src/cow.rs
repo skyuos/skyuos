@@ -269,7 +269,7 @@ pub fn cow_write_blocks<D: BlockIo, A: BlockAllocator>(
     new_size: Option<u64>,
     ctx: &mut CowCtx<'_, D, A>,
 ) -> Result<CowCommit, CowError> {
-    validate_dnode_for_cow(dnode, ctx.curr_txg)?;
+    validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
     if let Some(sz) = new_size {
         if sz > MAX_ADDRESSABLE_BYTES {
             return Err(CowError::SizeOutOfRange(sz));
@@ -305,7 +305,7 @@ pub fn cow_punch_hole<D: BlockIo, A: BlockAllocator>(
     count: u64,
     ctx: &mut CowCtx<'_, D, A>,
 ) -> Result<CowCommit, CowError> {
-    validate_dnode_for_cow(dnode, ctx.curr_txg)?;
+    validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
 
     if count == 0 || dnode.root_bp.is_hole() {
         return Ok(CowCommit {
@@ -345,7 +345,7 @@ pub fn cow_truncate<D: BlockIo, A: BlockAllocator>(
     new_size: u64,
     ctx: &mut CowCtx<'_, D, A>,
 ) -> Result<CowCommit, CowError> {
-    validate_dnode_for_cow(dnode, ctx.curr_txg)?;
+    validate_dnode_for_cow(dnode, ctx.curr_txg, ctx.layout)?;
     if new_size > MAX_ADDRESSABLE_BYTES {
         return Err(CowError::SizeOutOfRange(new_size));
     }
@@ -397,16 +397,27 @@ pub fn cow_truncate<D: BlockIo, A: BlockAllocator>(
     cow_apply(dnode, write_slice, clear_range, Some(new_size), ctx)
 }
 
-fn validate_dnode_for_cow(dnode: &Dnode, curr_txg: Txg) -> Result<(), CowError> {
+fn validate_dnode_for_cow(
+    dnode: &Dnode,
+    curr_txg: Txg,
+    layout: &PoolLayout,
+) -> Result<(), CowError> {
     if dnode.is_free() {
         return Err(CowError::FreeDnode);
     }
     dnode.validate()?;
-    if !dnode.root_bp.is_hole() && curr_txg < dnode.root_bp.birth_txg {
-        return Err(CowError::BirthTxgRegression {
-            existing: dnode.root_bp.birth_txg,
-            curr_txg,
-        });
+    if !dnode.root_bp.is_hole() {
+        if !layout.is_data_block(dnode.root_bp.offset_blocks) {
+            return Err(CowError::Tree(TreeError::OutOfDataRegion(
+                dnode.root_bp.offset_blocks,
+            )));
+        }
+        if curr_txg < dnode.root_bp.birth_txg {
+            return Err(CowError::BirthTxgRegression {
+                existing: dnode.root_bp.birth_txg,
+                curr_txg,
+            });
+        }
     }
     Ok(())
 }
@@ -785,6 +796,9 @@ fn finalize_root<D: BlockIo, A: BlockAllocator>(
     ctx: &mut CowCtx<'_, D, A>,
     freed: &mut Vec<BlkPtr>,
 ) -> Result<(BlkPtr, u8), CowError> {
+    if let NodeResult::Written(bp) = result {
+        return Ok((bp, bp.level + 1));
+    }
     let mut bp = result.to_bp();
     loop {
         if bp.is_hole() {
@@ -1604,5 +1618,70 @@ mod tests {
                 Err(CowError::InvalidAllocation(bad))
             );
         }
+    }
+
+    #[test]
+    fn rejects_out_of_data_region_root_on_grow() {
+        let layout = make_layout(128);
+        let mut io = CountingMemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(8).unwrap();
+        let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+        let b0 = tagged_block(0x11);
+        let b1 = tagged_block(0x22);
+
+        let c1 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            cow_write_block(&empty_file_dnode(BLOCK_SIZE as u64), 0, &b0, None, &mut ctx).unwrap()
+        };
+
+        for bad_off in [
+            BlockId::new(1),
+            layout.log_start(),
+            layout.mirror_ub_start(),
+        ] {
+            let mut bad_dnode = c1.dnode;
+            bad_dnode.root_bp.offset_blocks = bad_off;
+            io.clear_counts();
+            let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+            // Writing block 1 would wrap root_bp into NodeSource::Wrapped; must fail before any I/O.
+            assert_eq!(
+                cow_write_block(&bad_dnode, 1, &b1, None, &mut ctx),
+                Err(CowError::Tree(TreeError::OutOfDataRegion(bad_off)))
+            );
+            assert!(io.reads.is_empty());
+            assert!(io.writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn finalize_root_does_not_reread_written_root_when_cache_pinned() {
+        let layout = make_layout(128);
+        let mut io = CountingMemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(1).unwrap();
+        let mut alloc = BumpAllocator::new(layout.data_start(), layout.data_end());
+
+        // Fill and pin the single cache slot so insert_verified skips caching newly written blocks.
+        let pinned_key = layout.data_start().checked_add(120).unwrap();
+        cache
+            .insert(pinned_key, &[0xAA; BLOCK_SIZE], false, None)
+            .unwrap();
+        cache.pin(pinned_key).unwrap();
+
+        let b0 = tagged_block(0x10);
+        let b1 = tagged_block(0x20);
+        io.clear_counts();
+        let c = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            cow_write_blocks(
+                &empty_file_dnode(2 * BLOCK_SIZE as u64),
+                &[(0, &b0), (1, &b1)],
+                None,
+                &mut ctx,
+            )
+            .unwrap()
+        };
+        assert_eq!(c.dnode.nlevels, 2);
+        // Fresh tree write with pinned cache must perform zero reads (no re-read of written root).
+        assert!(io.reads.is_empty());
     }
 }
