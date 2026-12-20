@@ -179,7 +179,9 @@ impl From<FsError> for Errno {
             | FsError::Dir(_)
             | FsError::ObjSet(_)
             | FsError::Tree(_)
-            | FsError::Cow(_) => Self::EIO,
+            | FsError::Cow(_)
+            | FsError::IntentLog(_)
+            | FsError::IntentOpCodec(_) => Self::EIO,
         }
     }
 }
