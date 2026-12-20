@@ -396,6 +396,14 @@ pub fn decode_block(
         return Err(CodecError::DigestMismatch);
     }
 
+    decode_verified_prefix(stored, bp, out)
+}
+
+fn decode_verified_prefix(
+    stored: &[u8],
+    bp: &BlkPtr,
+    out: &mut [u8; BLOCK_SIZE],
+) -> Result<(), CodecError> {
     match bp.compression {
         Compression::None => {
             if stored.len() != BLOCK_SIZE {
@@ -439,10 +447,15 @@ pub fn decode_block(
 /// Decodes a block from a full 4 KiB ([`BLOCK_SIZE`]) buffer returned by
 /// [`BlockIo::read_blocks`](crate::BlockIo::read_blocks).
 ///
-/// Validates that `bp.phys_len_sectors` is in `1..=8`, confirms every trailing
-/// byte past `bp.phys_len_sectors * SECTOR_SIZE` is `0` (matching the layout
-/// returned by [`EncodedBlock::io_block`]), and then delegates the exact sector
-/// prefix `&block[..bp.phys_len_sectors * SECTOR_SIZE]` to [`decode_block`].
+/// Verification order (fail closed):
+/// 1. `bp.phys_len_sectors` must be in `1..=8`.
+/// 2. `phys_blake3_128(&block[..stored_len])` must equal `bp.phys_blake3`
+///    **before** inspecting the unhashed tail (so overwritten blocks, e.g. on
+///    a revoked send hold per §6.3, consistently report
+///    [`CodecError::DigestMismatch`]).
+/// 3. Every trailing byte past `stored_len = bp.phys_len_sectors * SECTOR_SIZE`
+///    must be `0` (matching [`EncodedBlock::io_block`]).
+/// 4. Decompresses or copies the verified prefix into `out`.
 ///
 /// On error, `out` is left unmodified if validation fails before
 /// decompression.
@@ -456,11 +469,15 @@ pub fn decode_from_io_block(
     }
 
     let stored_len = bp.phys_len_sectors as usize * SECTOR_SIZE;
+    let stored = &block[..stored_len];
+    if phys_blake3_128(stored) != bp.phys_blake3 {
+        return Err(CodecError::DigestMismatch);
+    }
     if block[stored_len..].iter().any(|&b| b != 0) {
         return Err(CodecError::NonZeroPadding);
     }
 
-    decode_block(&block[..stored_len], bp, out)
+    decode_verified_prefix(stored, bp, out)
 }
 
 #[cfg(test)]
@@ -1101,10 +1118,20 @@ mod tests {
         decode_from_io_block(&read_buf, &bp, &mut decoded).unwrap();
         assert_eq!(decoded, plain);
 
-        // Nonzero byte in the unused 4 KiB tail fails without modifying out.
+        // Corrupting both the hashed prefix and the unhashed tail must report DigestMismatch.
+        let mut overwritten = read_buf;
+        overwritten[0] ^= 0x01;
+        overwritten[BLOCK_SIZE - 1] = 0x01;
+        let mut untouched = [0xCCu8; BLOCK_SIZE];
+        assert_eq!(
+            decode_from_io_block(&overwritten, &bp, &mut untouched),
+            Err(CodecError::DigestMismatch)
+        );
+        assert_eq!(untouched, [0xCCu8; BLOCK_SIZE]);
+
+        // Nonzero byte in only the unused 4 KiB tail (valid prefix digest) fails with NonZeroPadding.
         let mut dirty_tail = read_buf;
         dirty_tail[BLOCK_SIZE - 1] = 0x01;
-        let mut untouched = [0xCCu8; BLOCK_SIZE];
         assert_eq!(
             decode_from_io_block(&dirty_tail, &bp, &mut untouched),
             Err(CodecError::NonZeroPadding)
