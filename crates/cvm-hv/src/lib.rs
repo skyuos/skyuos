@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod address_space;
+pub mod context_switch;
 pub mod elf_loader;
 pub mod entry_area;
 pub mod exceptions;
@@ -20,6 +21,12 @@ pub use address_space::{
     verify_static_root_isolation, AddressSpaceError, AddressSpaceSet, AsidRoot, IsolationError,
     KernelTypedProtLayout, P0ProtLayout, PartitionAddressSpace, StaticRootExpectation,
     USER_ASID_SLOTS, USER_PML4_ENTRIES,
+};
+pub use context_switch::{
+    scrub_entry_and_ist_stacks, scrub_raw_region, scrub_slice_volatile, switch_partition_context,
+    ContextSwitchBackends, ContextSwitchError, CoreEntryStacks, GprBackend, MsrBackend,
+    PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveBackend, XsaveConfig,
+    IA32_FS_BASE_MSR, IA32_GS_BASE_MSR, IA32_KERNEL_GS_BASE_MSR,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use elf_loader::enter_cpl3;
