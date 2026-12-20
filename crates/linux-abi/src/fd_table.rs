@@ -24,6 +24,8 @@ pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
 /// Non-blocking I/O mode.
 pub const O_NONBLOCK: u32 = 0o4000;
+/// Direct I/O / packet mode for pipes (`pipe2`).
+pub const O_DIRECT: u32 = 0o40000;
 /// Set close-on-exec (`FD_CLOEXEC`) on the newly allocated descriptor slot.
 pub const O_CLOEXEC: u32 = 0o2000000;
 
@@ -38,7 +40,7 @@ pub const F_GETFD: i32 = 1;
 pub const F_SETFD: i32 = 2;
 /// `fcntl` command: return the open file description access mode and status flags.
 pub const F_GETFL: i32 = 3;
-/// `fcntl` command: update mutable file status flags (`O_APPEND`, `O_NONBLOCK`).
+/// `fcntl` command: update mutable file status flags (`O_APPEND`, `O_NONBLOCK`, `O_DIRECT`).
 pub const F_SETFL: i32 = 4;
 /// `fcntl` command: duplicate `fd` to the lowest free descriptor `>= arg` with `FD_CLOEXEC` set.
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
@@ -73,18 +75,20 @@ impl OpenFlags {
     pub const APPEND: Self = Self(O_APPEND);
     /// Non-blocking mode (shared file status flag).
     pub const NONBLOCK: Self = Self(O_NONBLOCK);
+    /// Direct / packet mode (shared file status flag; used by `pipe2`).
+    pub const DIRECT: Self = Self(O_DIRECT);
     /// Close-on-exec open flag (translated to [`FdFlags::CLOEXEC`] on the descriptor slot).
     pub const CLOEXEC: Self = Self(O_CLOEXEC);
 
     /// File status flags mutable through `fcntl(F_SETFL)`.
-    pub const STATUS_FLAGS: Self = Self(O_APPEND | O_NONBLOCK);
+    pub const STATUS_FLAGS: Self = Self(O_APPEND | O_NONBLOCK | O_DIRECT);
 
     /// Flags retained on an [`OpenFileDesc`] (access mode plus mutable status flags).
-    pub const OFD_FLAGS: Self = Self(O_ACCMODE | O_APPEND | O_NONBLOCK);
+    pub const OFD_FLAGS: Self = Self(O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT);
 
     /// All open flags defined in this module.
     pub const ALL_VALID: Self =
-        Self(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC);
+        Self(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_DIRECT | O_CLOEXEC);
 
     /// Constructs [`OpenFlags`] if no bits outside [`Self::ALL_VALID`] are set.
     pub const fn from_bits(bits: u32) -> Option<Self> {
