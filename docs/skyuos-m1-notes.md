@@ -407,7 +407,24 @@ _Pending._
 
 ## FS25
 
-_Pending._
+- Branch: `gemini/FS25-send-incremental`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/send.rs`: minimal changes adding `SendError::BirthTxgRegression { earlier, later }` (with `Display`) and marking `IndirectCursor`, `TreeWalker`, `validate_child_bp`, `decode_slot`, `is_user_object_type`, `dnode_to_object_record`, and `alloc_block_box` `pub(crate)` for reuse without duplication.
+  - `src/send_inc.rs` (exported and re-exported from `src/lib.rs` as `send_incremental`):
+    - `send_incremental(io, cache, layout, base_root_bp, base_manifest_id, base_txg, target_root_bp, lineage_id, sink) -> Result<SendSummary, SendError<S::Error>>`.
+    - Validates `base_root_bp` and `target_root_bp` (`data_region`, `level == 0`, `obj_type == ObjSetRoot`, canonical hole) and TXG monotonicity (`base_root_bp.birth_txg <= base_txg <= target_root_bp.birth_txg`, rejecting regressions with `BirthTxgRegression`) **before** any cache lookup or I/O; never reads either uberblock ring or the intent log; verifies `phys_blake3` on every block read via `read_verified_block` (reusing `base_root` when `target_root_bp == base_root_bp`).
+    - Emits `FS23` `StreamHeader` with `base: Some(StreamBase { manifest_id: base_manifest_id, root_logical: base_logical })`, always emits the meta-dnode `OBJECT` record (`ObjectId::META_DNODE`, `replace: false`) so `recv` (`FS26`) updates `meta_dnode` height/size and drops objects beyond the new `nlevels` span, and terminates with `StreamRecord::End { record_count }`.
+    - **Birth-TXG pruning:** skips every non-hole subtree (meta-dnode or user-object indirect block or leaf) whose `bp.birth_txg <= base_txg` with zero reads of either tree (checking holes *before* `birth_txg` so punched `BlkPtr::hole()` pointers with `birth_txg == 0` are never pruned).
+    - **Replace-by-generation:** uses monotonic `dnode.generation` (not `base_txg`, safe for large TXGs) and `obj_type`: live-in-base / free-in-target slots emit coalesced ascending `FREEOBJECTS` (including hole meta-dnode blocks/subtrees, clamping away `ObjectId::META_DNODE = 0`); free-in-base / live-in-target or changed `(generation, obj_type)` emit `OBJECT { replace: true }` + all target non-hole `WRITE` blocks via `send::TreeWalker` without reading the replaced base object.
+    - **In-place incremental diff & height alignment:** skips unchanged siblings in rewritten meta-dnode leaf blocks; aligns base and target trees across arbitrary height growth or collapse (`BaseNode::{None, Subtree, Indirect}` with slot-`0` spine descent) using pooled heap buffers (`<= 2 * (MAX_NLEVELS - 1)` per active tree) and a single `DiffEvent` closure; emits `WRITE` for modified/new non-hole leaves, coalesced `FREE` (even across indirect boundaries and for hole indirect subtrees) for holes introduced in rewritten pointer blocks, and `FREE { id, first_block: 0, count: 1 }` when a dnode's root pointer becomes a hole.
+  - Unit tests (8 tests in `send_inc::tests`): identical base & target (hole->hole and populated root->same root with 1 root read and 0 data reads), single-block overwrite in a 70-block `nlevels = 3` file + unchanged sibling pruning (verified 0 reads on all 69 untouched leaves and sibling), replace-by-generation + new object (`replace: true`, 0 reads of old object), `FREEOBJECTS` coalescing (single, contiguous range, full meta-dnode collapse skipping `ObjectId(0)`, and intermediate meta-dnode block hole `16..32`), `FREE` for rewritten pointer holes / root pointer hole collapse / §6.3 height-collapse counterexample (0 reads of unchanged leaf `0`) / height growth with unchanged and punched leaf `0`, `FREE` coalescing across indirect boundary + whole hole subtree (`63..192`), and large `sender_txg` (`10_000_000`) + `BirthTxgRegression` + ring/log/OOB rejection with 0 I/O + corrupt target leaf and base root `DigestMismatch`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS26
 

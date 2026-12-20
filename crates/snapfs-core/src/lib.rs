@@ -19,6 +19,7 @@ pub mod objset;
 pub mod recv;
 pub mod release;
 pub mod send;
+pub mod send_inc;
 pub mod stream;
 pub mod tree;
 pub mod txg;
@@ -85,6 +86,7 @@ pub use release::{
     HoldDecision, HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate,
 };
 pub use send::{send_full, EncodeSinkError, EncodedStreamSink, SendError, SendSummary, StreamSink};
+pub use send_inc::send_incremental;
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
     StreamBase, StreamError, StreamHeader, StreamRecord, RECORD_LEN_END, RECORD_LEN_FREE,
