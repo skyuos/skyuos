@@ -33,17 +33,23 @@ _Pending._
 
 - Branch: `gemini/VG01-split-ring-core`
 - Scope:
+  - `crates/hv-abi/src/arena.rs`: Added shared intra-slot 12 KiB Virtio 1.2 split-ring ABI constants (`VRING_QUEUE_SIZE = 256`, `VRING_RING_MASK = 0xFF`, `VRING_DESC_OFFSET = 0x0000`, `VRING_AVAIL_OFFSET = 0x1000`, `VRING_USED_OFFSET = 0x2000`, event offsets, sizes, and alignment) with compile-time assertions against `VIRTIO_BLK_RING`, `VIRTIO_NET_RX_RING`, `VIRTIO_NET_TX_RING`, and `VIRTIO_QUEUE_META` so `virtio-guest` and `IO02` share one layout ABI.
   - `crates/virtio-guest/Cargo.toml`: Added `frame-api` and `hv-abi` dependencies, plus `frame-mock` under `[dev-dependencies]`. Crate remains `#![no_std]` and `#![forbid(unsafe_code)]`.
-  - `crates/virtio-guest/src/split_ring.rs` (re-exported from `crates/virtio-guest/src/lib.rs`):
-    - Pinned profile constants: `QUEUE_SIZE = 256`, `RING_MASK = 0xFF`.
+  - `crates/virtio-guest/src/split_ring.rs` (explicitly re-exported from `crates/virtio-guest/src/lib.rs`, no glob):
+    - Re-exports `hv_abi::VRING_*` offsets and defines ergonomic aliases (`QUEUE_SIZE = 256`, `RING_MASK = 0xFF`, etc.).
     - Virtio 1.2 feature bits (`VIRTIO_F_VERSION_1`, `VIRTIO_RING_F_EVENT_IDX`, `VIRTIO_BLK_F_FLUSH`, `VIRTIO_NET_F_CSUM`, `VIRTIO_NET_F_GUEST_CSUM`, `VIRTIO_NET_F_HOST_TSO4`, `VIRTIO_NET_F_GUEST_TSO4`) and strict `const fn` negotiators `negotiate_blk_features` / `negotiate_net_features` returning `REQUIRED_BLK_FEATURES` / `REQUIRED_NET_FEATURES` with extra bits ignored and zero fallback if any required bit is missing.
-    - Page-isolated split-ring layout within each 12 KiB `VIRTIO_QUEUE_META` slot (`VIRTIO_BLK_RING`, `VIRTIO_NET_RX_RING`, `VIRTIO_NET_TX_RING`): `desc` at `+0x0000` (4096 B), `avail` at `+0x1000` (518 B + padding), `used` at `+0x2000` (2054 B + padding), verified with compile-time assertions against `hv-abi`.
-    - `SplitRing` with intrusive `[u16; 256]` free list, `free_head`, `free_count`, and `[bool; 256]` `in_use` bitmap: `alloc_desc`, `free_desc`, atomic `alloc_chain`, two-pass bounded (`<= QUEUE_SIZE`) `free_chain` rejecting cycles, out-of-range `next`, and double-free without mutating state; LE `write_desc` / `read_desc`; `push_avail` (ring store, `fence_seq_cst`, wrapping `avail.idx` release store); `pop_used` (`last_used_idx` vs `used.idx`, `fence_seq_cst`, wrapping `last_used_idx`); plus `read_avail_event`, `write_used_event`, `read_avail_idx`, `read_used_idx`, `read_avail_ring_entry`, and `zero_dma` for `VG02`.
+    - Non-`Clone` `SplitRing` with intrusive `[u16; 256]` free list, private shadow `chain_next: [u16; 256]`, `in_use: [bool; 256]`, `published: [bool; 256]`, `num_in_flight: u16`, `free_head`, and `free_count`:
+      - `init_in_dma` / `init_from_region` and quiesced `reset(&mut self, dma)` zero the 12 KiB DMA slot before resetting cursors, bitmaps, shadow links, and the free list together.
+      - `alloc_desc`, `free_desc`, atomic `alloc_chain` (links private `chain_next`), and bounded two-pass `free_chain(&mut self, head)` walking only private `chain_next` (immune to DMA splicing/mutation).
+      - `write_desc(&mut self, dma, idx, desc)` checks `idx < 256`, `in_use[idx]`, `!published[idx]`, and `next < 256` when `VRING_DESC_F_NEXT` is set, updating shadow `chain_next` only after the DMA write succeeds.
+      - `push_avail` enforces `head < 256 && in_use[head] && !published[head] && num_in_flight < 256`, writes `avail.ring`, calls `fence_seq_cst()`, release-stores wrapping `avail.idx`, and updates `published` / `num_in_flight`.
+      - `pop_used` rejects `used_idx.wrapping_sub(last_used_idx) > num_in_flight` (forward jumps and backwards movement), validates `id < 256 && published[id]`, updates `published` / `num_in_flight` / `last_used_idx`, and returns `Result<Option<UsedElem>, VirtioError>` with `UsedElem.id: u16`.
+      - Helper accessors `read_avail_event`, `write_used_event`, `read_avail_idx`, `read_used_idx`, and `read_avail_ring_entry` for `VG02`.
     - `VirtioError` implementing `From<FrameError>`, `Display`, and `core::error::Error`.
-    - Unit tests over `frame_mock::MockDmaRegion` covering layout non-overlap for all 3 queues, strict feature negotiation, full 256-slot exhaustion / LIFO reuse / double-free / out-of-range / cycle rejection, LE descriptor round-trips, `u16` `65535 -> 0` wraparound with `idx & 0xFF`, `EVENT_IDX` accessor offsets, and `VirtioError` formatting.
+    - Unit tests over `frame_mock::MockDmaRegion` covering layout non-overlap for all 3 queues, strict feature negotiation, full 256-slot exhaustion / LIFO reuse / shadow `free_chain` immunity to DMA mutation / cycle & double-free rejection, `write_desc` validation, `push_avail` / `pop_used` hostile cases (jump, backwards, `id >= 256`, unpublished, duplicate), `reset` cursor sync, `u16` `65535 -> 0` wraparound with allocated heads, `EVENT_IDX` accessor offsets, and `VirtioError` formatting.
 - Gotchas:
   - Placing `avail` at `+0x1000` and `used` at `+0x2000` aligns every subring to a 4 KiB page inside the 12 KiB `hv-abi` slot, eliminating false sharing between guest-written `avail` and Partition-0-written `used`.
-  - `pop_used` returns `Result<Option<UsedElem>, VirtioError>` so `UntypedSliceOps` bounds/alignment failures propagate explicitly rather than looking like an empty ring.
+  - `pop_used` returns `Result<Option<UsedElem>, VirtioError>` so `UntypedSliceOps` bounds/alignment failures and hostile device ring states propagate explicitly rather than looking like an empty ring.
 
 ## VG02
 

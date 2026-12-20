@@ -2,11 +2,12 @@
 //!
 //! Implements the pinned Virtio 1.2 profile specified in `docs/skyuos-design.md` §5:
 //! - Hardcoded [`QUEUE_SIZE`] = `256` with modular `idx & 0xFF` ([`RING_MASK`]) indexing.
-//! - Page-isolated subring layout inside each 12 KiB `VIRTIO_QUEUE_META` slot
-//!   (`desc` at `+0x0000`, `avail` at `+0x1000`, `used` at `+0x2000`).
+//! - Shared intra-slot layout constants imported from `hv_abi` inside each 12 KiB
+//!   `VIRTIO_QUEUE_META` slot (`desc` at `+0x0000`, `avail` at `+0x1000`, `used` at `+0x2000`).
 //! - Strict pinned feature negotiation with **no fallback**.
-//! - Descriptor free list with in-use bitmap preventing double-free, out-of-range
-//!   descriptor indices, and cyclic chains.
+//! - Descriptor free list with in-use bitmap, private shadow `chain_next` links, and
+//!   in-flight `published` tracking so `free_chain`, `push_avail`, and `pop_used` never
+//!   trust device-mutable DMA fields.
 //! - Primitive `EVENT_IDX` accessors (`read_avail_event`, `write_used_event`,
 //!   `read_avail_idx`, `read_used_idx`) so `VG02` layers notification suppression
 //!   on top without duplicating offsets.
@@ -14,15 +15,21 @@
 use core::fmt;
 
 use frame_api::{FrameError, UntypedSliceOps};
-use hv_abi::{
-    ArenaRegion, VIRTIO_BLK_RING, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_RING, VIRTIO_QUEUE_META,
+use hv_abi::ArenaRegion;
+
+pub use hv_abi::{
+    VRING_AVAIL_FLAGS_OFFSET, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_OFFSET, VRING_AVAIL_RING_OFFSET,
+    VRING_AVAIL_SIZE, VRING_AVAIL_USED_EVENT_OFFSET, VRING_BASE_ALIGN, VRING_DESC_OFFSET,
+    VRING_DESC_SIZE, VRING_DESC_TABLE_SIZE, VRING_QUEUE_META_SIZE, VRING_QUEUE_SIZE,
+    VRING_RING_MASK, VRING_USED_AVAIL_EVENT_OFFSET, VRING_USED_ELEM_SIZE, VRING_USED_FLAGS_OFFSET,
+    VRING_USED_IDX_OFFSET, VRING_USED_OFFSET, VRING_USED_RING_OFFSET, VRING_USED_SIZE,
 };
 
 /// Pinned Virtio 1.2 split-ring depth (design §5).
-pub const QUEUE_SIZE: usize = 256;
+pub const QUEUE_SIZE: usize = VRING_QUEUE_SIZE;
 
 /// Bitmask for modular ring indexing (`idx & RING_MASK`).
-pub const RING_MASK: u16 = 0xFF;
+pub const RING_MASK: u16 = VRING_RING_MASK;
 
 /// Virtio 1.2 §6: `VIRTIO_RING_F_EVENT_IDX` (bit 29).
 pub const VIRTIO_RING_F_EVENT_IDX: u64 = 1u64 << 29;
@@ -65,98 +72,64 @@ pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
 
 /// Size in bytes of one descriptor entry (`struct virtq_desc`).
-pub const DESC_SIZE: usize = 16;
+pub const DESC_SIZE: usize = VRING_DESC_SIZE;
 
 /// Size in bytes of one used-ring element (`struct virtq_used_elem`).
-pub const USED_ELEM_SIZE: usize = 8;
+pub const USED_ELEM_SIZE: usize = VRING_USED_ELEM_SIZE;
 
 /// Required alignment (bytes) for the queue base offset inside the DMA arena.
-pub const QUEUE_BASE_ALIGN: usize = 16;
+pub const QUEUE_BASE_ALIGN: usize = VRING_BASE_ALIGN;
 
 /// Byte offset of the descriptor table within a 12 KiB `VIRTIO_QUEUE_META` slot.
-pub const DESC_TABLE_OFFSET: usize = 0x0000;
+pub const DESC_TABLE_OFFSET: usize = VRING_DESC_OFFSET;
 
 /// Byte size of the 256-entry descriptor table (`256 * 16 = 4096` bytes).
-pub const DESC_TABLE_SIZE: usize = QUEUE_SIZE * DESC_SIZE;
+pub const DESC_TABLE_SIZE: usize = VRING_DESC_TABLE_SIZE;
 
 /// Byte offset of the available ring within a 12 KiB `VIRTIO_QUEUE_META` slot.
-///
-/// Placed on its own 4 KiB page (`+0x1000`) to satisfy Virtio alignment and avoid
-/// false sharing with the descriptor table and device-written used ring.
-pub const AVAIL_OFFSET: usize = 0x1000;
+pub const AVAIL_OFFSET: usize = VRING_AVAIL_OFFSET;
 
 /// Relative offset of `avail.flags` (`u16`) within the queue slot.
-pub const AVAIL_FLAGS_OFFSET: usize = AVAIL_OFFSET;
+pub const AVAIL_FLAGS_OFFSET: usize = VRING_AVAIL_FLAGS_OFFSET;
 
 /// Relative offset of `avail.idx` (`u16`) within the queue slot.
-pub const AVAIL_IDX_OFFSET: usize = AVAIL_OFFSET + 2;
+pub const AVAIL_IDX_OFFSET: usize = VRING_AVAIL_IDX_OFFSET;
 
 /// Relative offset of `avail.ring[0]` (`[u16; 256]`) within the queue slot.
-pub const AVAIL_RING_OFFSET: usize = AVAIL_OFFSET + 4;
+pub const AVAIL_RING_OFFSET: usize = VRING_AVAIL_RING_OFFSET;
 
 /// Relative offset of `avail.used_event` (`u16`) within the queue slot.
-pub const AVAIL_USED_EVENT_OFFSET: usize = AVAIL_RING_OFFSET + 2 * QUEUE_SIZE;
+pub const AVAIL_USED_EVENT_OFFSET: usize = VRING_AVAIL_USED_EVENT_OFFSET;
 
 /// Unpadded byte size of `struct virtq_avail` (`2 + 2 + 512 + 2 = 518` bytes).
-pub const AVAIL_SIZE: usize = 6 + 2 * QUEUE_SIZE;
+pub const AVAIL_SIZE: usize = VRING_AVAIL_SIZE;
 
 /// Byte offset of the used ring within a 12 KiB `VIRTIO_QUEUE_META` slot.
-///
-/// Placed on its own 4 KiB page (`+0x2000`) to satisfy Virtio 4-byte alignment
-/// and isolate device writes from the guest-written available ring.
-pub const USED_OFFSET: usize = 0x2000;
+pub const USED_OFFSET: usize = VRING_USED_OFFSET;
 
 /// Relative offset of `used.flags` (`u16`) within the queue slot.
-pub const USED_FLAGS_OFFSET: usize = USED_OFFSET;
+pub const USED_FLAGS_OFFSET: usize = VRING_USED_FLAGS_OFFSET;
 
 /// Relative offset of `used.idx` (`u16`) within the queue slot.
-pub const USED_IDX_OFFSET: usize = USED_OFFSET + 2;
+pub const USED_IDX_OFFSET: usize = VRING_USED_IDX_OFFSET;
 
 /// Relative offset of `used.ring[0]` (`[UsedElem; 256]`) within the queue slot.
-pub const USED_RING_OFFSET: usize = USED_OFFSET + 4;
+pub const USED_RING_OFFSET: usize = VRING_USED_RING_OFFSET;
 
 /// Relative offset of `used.avail_event` (`u16`) within the queue slot.
-pub const USED_AVAIL_EVENT_OFFSET: usize = USED_RING_OFFSET + USED_ELEM_SIZE * QUEUE_SIZE;
+pub const USED_AVAIL_EVENT_OFFSET: usize = VRING_USED_AVAIL_EVENT_OFFSET;
 
 /// Unpadded byte size of `struct virtq_used` (`2 + 2 + 2048 + 2 = 2054` bytes).
-pub const USED_SIZE: usize = 6 + USED_ELEM_SIZE * QUEUE_SIZE;
+pub const USED_SIZE: usize = VRING_USED_SIZE;
 
 /// Total size in bytes of each queue metadata slot (12 KiB = 3 × 4 KiB pages).
-pub const QUEUE_META_SIZE: usize = 0x3000;
+pub const QUEUE_META_SIZE: usize = VRING_QUEUE_META_SIZE;
 
-/// Sentinel marking the end of the intrusive descriptor free list.
-const FREE_LIST_END: u16 = u16::MAX;
+/// Sentinel marking the end of the intrusive descriptor free list or shadow chain.
+const CHAIN_END: u16 = u16::MAX;
 
 const _: () = {
-    assert!(QUEUE_SIZE == 256);
-    assert!(QUEUE_SIZE.is_power_of_two());
-    assert!(RING_MASK as usize == QUEUE_SIZE - 1);
-    assert!(QUEUE_SIZE < FREE_LIST_END as usize);
-
-    assert!(DESC_TABLE_OFFSET.is_multiple_of(QUEUE_BASE_ALIGN));
-    assert!(AVAIL_OFFSET.is_multiple_of(2));
-    assert!(AVAIL_IDX_OFFSET.is_multiple_of(2));
-    assert!(AVAIL_RING_OFFSET.is_multiple_of(2));
-    assert!(AVAIL_USED_EVENT_OFFSET.is_multiple_of(2));
-    assert!(USED_OFFSET.is_multiple_of(4));
-    assert!(USED_IDX_OFFSET.is_multiple_of(2));
-    assert!(USED_RING_OFFSET.is_multiple_of(4));
-    assert!(USED_AVAIL_EVENT_OFFSET.is_multiple_of(2));
-
-    assert!(DESC_TABLE_SIZE == 4096);
-    assert!(AVAIL_SIZE == 518);
-    assert!(USED_SIZE == 2054);
-
-    assert!(DESC_TABLE_OFFSET + DESC_TABLE_SIZE <= AVAIL_OFFSET);
-    assert!(AVAIL_OFFSET + AVAIL_SIZE <= USED_OFFSET);
-    assert!(USED_OFFSET + USED_SIZE <= QUEUE_META_SIZE);
-
-    assert!(VIRTIO_BLK_RING.len == QUEUE_META_SIZE);
-    assert!(VIRTIO_NET_RX_RING.len == QUEUE_META_SIZE);
-    assert!(VIRTIO_NET_TX_RING.len == QUEUE_META_SIZE);
-    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_BLK_RING.offset, QUEUE_META_SIZE));
-    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_NET_RX_RING.offset, QUEUE_META_SIZE));
-    assert!(VIRTIO_QUEUE_META.contains_range(VIRTIO_NET_TX_RING.offset, QUEUE_META_SIZE));
+    assert!(QUEUE_SIZE < CHAIN_END as usize);
 };
 
 /// Errors returned by [`SplitRing`] operations and pinned feature negotiation.
@@ -173,16 +146,31 @@ pub enum VirtioError {
     },
     /// Queue base offset is unaligned, smaller than [`QUEUE_META_SIZE`], or overflows `usize`.
     InvalidQueueLayout,
-    /// Descriptor free list does not have enough free slots.
+    /// Descriptor free list or in-flight budget is exhausted.
     QueueFull,
     /// Descriptor index is outside `0..QUEUE_SIZE`.
     InvalidDescriptorIndex(u16),
+    /// Attempted to write or publish a descriptor that is not currently allocated.
+    DescriptorNotInUse(u16),
+    /// Attempted to modify, re-publish, or free a descriptor head that is currently in flight.
+    DescriptorInFlight(u16),
     /// Attempted to free a descriptor that is not currently allocated.
     DoubleFree(u16),
     /// Descriptor chain contains a cycle or exceeds [`QUEUE_SIZE`] entries.
     DescriptorCycle(u16),
     /// Requested descriptor chain length is `0` or exceeds [`QUEUE_SIZE`].
     InvalidChainLength(usize),
+    /// Device-published `used.idx` jumped ahead by more than `num_in_flight` or moved backwards.
+    InvalidUsedIndex {
+        /// Highest wrapping `u16` `used.idx` consistent with `num_in_flight`.
+        expected_max: u16,
+        /// Raw `used.idx` read from DMA.
+        observed: u16,
+    },
+    /// Device-published `used_elem.id` is outside `0..QUEUE_SIZE`.
+    InvalidUsedDescriptorId(u32),
+    /// Device-published `used_elem.id` does not correspond to a currently published chain head.
+    UnpublishedUsedDescriptor(u16),
 }
 
 impl From<FrameError> for VirtioError {
@@ -204,9 +192,15 @@ impl fmt::Display for VirtioError {
             Self::InvalidQueueLayout => {
                 f.write_str("invalid virtio split-ring queue offset or region size")
             }
-            Self::QueueFull => f.write_str("virtio descriptor table exhausted"),
+            Self::QueueFull => f.write_str("virtio descriptor table or in-flight budget exhausted"),
             Self::InvalidDescriptorIndex(idx) => {
                 write!(f, "virtio descriptor index out of range: {idx}")
+            }
+            Self::DescriptorNotInUse(idx) => {
+                write!(f, "virtio descriptor is not allocated: {idx}")
+            }
+            Self::DescriptorInFlight(idx) => {
+                write!(f, "virtio descriptor head is currently in flight: {idx}")
             }
             Self::DoubleFree(idx) => {
                 write!(f, "virtio descriptor double-free: {idx}")
@@ -216,6 +210,19 @@ impl fmt::Display for VirtioError {
             }
             Self::InvalidChainLength(len) => {
                 write!(f, "invalid virtio descriptor chain length: {len}")
+            }
+            Self::InvalidUsedIndex {
+                expected_max,
+                observed,
+            } => write!(
+                f,
+                "invalid virtio used.idx: observed={observed}, expected_max={expected_max}"
+            ),
+            Self::InvalidUsedDescriptorId(id) => {
+                write!(f, "virtio used element descriptor id out of range: {id}")
+            }
+            Self::UnpublishedUsedDescriptor(id) => {
+                write!(f, "virtio used element id is not published: {id}")
             }
         }
     }
@@ -300,40 +307,46 @@ impl Desc {
     }
 }
 
-/// A single 8-byte Virtio 1.2 split-ring used element (`struct virtq_used_elem`).
+/// A single validated Virtio 1.2 split-ring used element (`struct virtq_used_elem`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UsedElem {
-    /// Descriptor chain head index (`0..QUEUE_SIZE`).
-    pub id: u32,
+    /// Validated descriptor chain head index (`0..QUEUE_SIZE`).
+    pub id: u16,
     /// Total bytes written by the device into writable descriptor buffer(s).
     pub len: u32,
 }
 
 /// Guest-side state for a 256-slot Virtio 1.2 split ring in `[STATIC_DMA_ARENA]`.
-#[derive(Clone, Debug)]
+///
+/// Intentionally not `Clone` so two handles cannot alias the same queue slot's
+/// descriptor free list, shadow chain table, or `avail.idx`/`last_used_idx` cursors.
+#[derive(Debug)]
 pub struct SplitRing {
     base_offset: usize,
     free_list: [u16; QUEUE_SIZE],
+    chain_next: [u16; QUEUE_SIZE],
     in_use: [bool; QUEUE_SIZE],
+    published: [bool; QUEUE_SIZE],
     free_head: u16,
     free_count: usize,
+    num_in_flight: u16,
     avail_idx: u16,
     last_used_idx: u16,
 }
 
 impl SplitRing {
-    /// Creates a new [`SplitRing`] anchored at `base_offset` within a DMA region.
+    /// Creates a new [`SplitRing`] anchored at `base_offset` within a DMA region,
+    /// assuming the 12 KiB slot is already zero-initialized.
+    ///
+    /// Prefer [`Self::init_in_dma`] or [`Self::init_from_region`] when attaching to a
+    /// DMA region that may contain stale bytes.
     ///
     /// Returns [`VirtioError::InvalidQueueLayout`] if `base_offset` is not 16-byte aligned
     /// or `base_offset + QUEUE_META_SIZE` overflows `usize`.
     pub fn new(base_offset: usize) -> Result<Self, VirtioError> {
-        if !base_offset.is_multiple_of(QUEUE_BASE_ALIGN)
-            || base_offset.checked_add(QUEUE_META_SIZE).is_none()
-        {
-            return Err(VirtioError::InvalidQueueLayout);
-        }
+        validate_base_offset(base_offset)?;
 
-        let mut free_list = [FREE_LIST_END; QUEUE_SIZE];
+        let mut free_list = [CHAIN_END; QUEUE_SIZE];
         let mut i = 0;
         while i + 1 < QUEUE_SIZE {
             free_list[i] = (i + 1) as u16;
@@ -343,18 +356,19 @@ impl SplitRing {
         Ok(Self {
             base_offset,
             free_list,
+            chain_next: [CHAIN_END; QUEUE_SIZE],
             in_use: [false; QUEUE_SIZE],
+            published: [false; QUEUE_SIZE],
             free_head: 0,
             free_count: QUEUE_SIZE,
+            num_in_flight: 0,
             avail_idx: 0,
             last_used_idx: 0,
         })
     }
 
-    /// Creates a new [`SplitRing`] from a `VIRTIO_QUEUE_META` [`ArenaRegion`].
-    ///
-    /// Validates that `region.len >= QUEUE_META_SIZE` and that `region.offset` meets
-    /// alignment and overflow checks.
+    /// Creates a new [`SplitRing`] from a `VIRTIO_QUEUE_META` [`ArenaRegion`],
+    /// assuming the 12 KiB slot is already zero-initialized.
     pub fn from_region(region: ArenaRegion) -> Result<Self, VirtioError> {
         if region.len < QUEUE_META_SIZE {
             return Err(VirtioError::InvalidQueueLayout);
@@ -362,15 +376,53 @@ impl SplitRing {
         Self::new(region.offset)
     }
 
-    /// Zero-initializes the entire 12 KiB queue metadata slot in `dma`.
-    pub fn zero_dma<D: UntypedSliceOps>(&self, dma: &D) -> Result<(), VirtioError> {
-        let zeros = [0u8; 256];
-        let mut off = 0usize;
-        while off < QUEUE_META_SIZE {
-            let chunk = zeros.len().min(QUEUE_META_SIZE - off);
-            dma.write_bytes(self.base_offset + off, &zeros[..chunk])?;
-            off += chunk;
+    /// Zero-initializes the 12 KiB metadata slot at `base_offset` in `dma` and returns
+    /// a fresh [`SplitRing`] whose guest cursors and free list match the zeroed ring.
+    pub fn init_in_dma<D: UntypedSliceOps>(
+        base_offset: usize,
+        dma: &D,
+    ) -> Result<Self, VirtioError> {
+        let ring = Self::new(base_offset)?;
+        zero_queue_slot(base_offset, dma)?;
+        Ok(ring)
+    }
+
+    /// Zero-initializes `region` in `dma` and returns a fresh [`SplitRing`] anchored
+    /// at `region.offset`.
+    pub fn init_from_region<D: UntypedSliceOps>(
+        region: ArenaRegion,
+        dma: &D,
+    ) -> Result<Self, VirtioError> {
+        if region.len < QUEUE_META_SIZE {
+            return Err(VirtioError::InvalidQueueLayout);
         }
+        Self::init_in_dma(region.offset, dma)
+    }
+
+    /// Resets a quiesced queue by zeroing its 12 KiB DMA metadata slot and then
+    /// rebuilding `avail_idx`, `last_used_idx`, `num_in_flight`, `published`,
+    /// `chain_next`, `in_use`, and the free list to their fresh-ring state.
+    ///
+    /// Callers must ensure the device is no longer accessing this queue before calling
+    /// `reset`. If zeroing returns an error, in-memory state is left unchanged and the
+    /// caller should re-initialize the slot before resuming traffic.
+    pub fn reset<D: UntypedSliceOps>(&mut self, dma: &D) -> Result<(), VirtioError> {
+        zero_queue_slot(self.base_offset, dma)?;
+
+        let mut i = 0;
+        while i + 1 < QUEUE_SIZE {
+            self.free_list[i] = (i + 1) as u16;
+            i += 1;
+        }
+        self.free_list[QUEUE_SIZE - 1] = CHAIN_END;
+        self.chain_next.fill(CHAIN_END);
+        self.in_use.fill(false);
+        self.published.fill(false);
+        self.free_head = 0;
+        self.free_count = QUEUE_SIZE;
+        self.num_in_flight = 0;
+        self.avail_idx = 0;
+        self.last_used_idx = 0;
         Ok(())
     }
 
@@ -384,10 +436,21 @@ impl SplitRing {
         self.free_count
     }
 
+    /// Returns the number of published descriptor chains currently in flight (`0..=QUEUE_SIZE`).
+    pub const fn num_in_flight(&self) -> u16 {
+        self.num_in_flight
+    }
+
     /// Returns `true` if descriptor `idx` is in range and currently allocated.
     pub const fn is_in_use(&self, idx: u16) -> bool {
         let i = idx as usize;
         i < QUEUE_SIZE && self.in_use[i]
+    }
+
+    /// Returns `true` if descriptor `idx` is in range and currently published as an in-flight head.
+    pub const fn is_published(&self, idx: u16) -> bool {
+        let i = idx as usize;
+        i < QUEUE_SIZE && self.published[i]
     }
 
     /// Returns the cached guest producer index (`avail.idx`).
@@ -402,22 +465,24 @@ impl SplitRing {
 
     /// Allocates a single descriptor index from the free list.
     pub fn alloc_desc(&mut self) -> Result<u16, VirtioError> {
-        if self.free_count == 0 || self.free_head == FREE_LIST_END {
+        if self.free_count == 0 || self.free_head == CHAIN_END {
             return Err(VirtioError::QueueFull);
         }
         let idx = self.free_head;
         let i = idx as usize;
-        debug_assert!(i < QUEUE_SIZE && !self.in_use[i]);
+        debug_assert!(i < QUEUE_SIZE && !self.in_use[i] && !self.published[i]);
         self.free_head = self.free_list[i];
-        self.free_list[i] = FREE_LIST_END;
+        self.free_list[i] = CHAIN_END;
+        self.chain_next[i] = CHAIN_END;
         self.in_use[i] = true;
         self.free_count -= 1;
         Ok(idx)
     }
 
-    /// Returns a previously allocated descriptor index to the free list (LIFO).
+    /// Returns a previously allocated, non-in-flight descriptor index to the free list (LIFO).
     ///
-    /// Rejects out-of-range indices and double-frees without modifying ring state.
+    /// Rejects out-of-range indices, double-frees, and published in-flight heads without
+    /// modifying ring state.
     pub fn free_desc(&mut self, idx: u16) -> Result<(), VirtioError> {
         let i = idx as usize;
         if i >= QUEUE_SIZE {
@@ -426,14 +491,19 @@ impl SplitRing {
         if !self.in_use[i] || self.free_count >= QUEUE_SIZE {
             return Err(VirtioError::DoubleFree(idx));
         }
+        if self.published[i] {
+            return Err(VirtioError::DescriptorInFlight(idx));
+        }
         self.in_use[i] = false;
+        self.chain_next[i] = CHAIN_END;
         self.free_list[i] = self.free_head;
         self.free_head = idx;
         self.free_count += 1;
         Ok(())
     }
 
-    /// Allocates `out.len()` descriptors atomically and writes their indices into `out`.
+    /// Allocates `out.len()` descriptors atomically, links their private shadow
+    /// `chain_next` entries (`out[0] -> out[1] -> ...`), and writes their indices into `out`.
     ///
     /// Returns the chain head (`out[0]`). On failure (empty `out`, `out.len() > QUEUE_SIZE`,
     /// or insufficient free descriptors), neither `self` nor `out` is modified.
@@ -447,19 +517,22 @@ impl SplitRing {
         for slot in out.iter_mut() {
             *slot = self.alloc_desc()?;
         }
+        for pair in out.windows(2) {
+            self.chain_next[pair[0] as usize] = pair[1];
+        }
+        if let Some(&last) = out.last() {
+            self.chain_next[last as usize] = CHAIN_END;
+        }
         Ok(out[0])
     }
 
-    /// Walks and frees a descriptor chain starting at `head`.
+    /// Walks and frees a descriptor chain starting at `head` using only private shadow
+    /// `chain_next` state (never reading device-mutable DMA memory).
     ///
-    /// Performs a bounded (`<= QUEUE_SIZE`) read-only validation walk first so any
-    /// out-of-range index, cycle, double-free, or DMA error leaves the free list
-    /// completely unchanged. Returns the number of descriptors freed.
-    pub fn free_chain<D: UntypedSliceOps>(
-        &mut self,
-        dma: &D,
-        head: u16,
-    ) -> Result<usize, VirtioError> {
+    /// Performs a bounded (`<= QUEUE_SIZE`) validation walk first so any out-of-range
+    /// index, cycle, double-free, or in-flight head leaves the free list completely
+    /// unchanged. Returns the number of descriptors freed.
+    pub fn free_chain(&mut self, head: u16) -> Result<usize, VirtioError> {
         let mut seen = [false; QUEUE_SIZE];
         let mut chain = [0u16; QUEUE_SIZE];
         let mut chain_len = 0usize;
@@ -476,16 +549,18 @@ impl SplitRing {
             if !self.in_use[i] {
                 return Err(VirtioError::DoubleFree(cur));
             }
+            if self.published[i] {
+                return Err(VirtioError::DescriptorInFlight(cur));
+            }
             seen[i] = true;
             chain[chain_len] = cur;
             chain_len += 1;
 
-            let desc = self.read_desc(dma, cur)?;
-            if (desc.flags & VRING_DESC_F_NEXT) != 0 {
-                cur = desc.next;
-            } else {
+            let next = self.chain_next[i];
+            if next == CHAIN_END {
                 break;
             }
+            cur = next;
         }
 
         // Free in reverse order so `head` ends up at the top of the LIFO free list.
@@ -495,15 +570,36 @@ impl SplitRing {
         Ok(chain_len)
     }
 
-    /// Writes `desc` into descriptor table slot `idx` in little-endian byte order.
+    /// Writes `desc` into descriptor table slot `idx` in little-endian byte order and
+    /// updates the private shadow `chain_next[idx]` entry.
+    ///
+    /// Rejects out-of-range `idx`, unallocated descriptors, published in-flight heads,
+    /// and out-of-range `desc.next` when [`VRING_DESC_F_NEXT`] is set. Shadow state is
+    /// updated only after the DMA write succeeds.
     pub fn write_desc<D: UntypedSliceOps>(
-        &self,
+        &mut self,
         dma: &D,
         idx: u16,
         desc: Desc,
     ) -> Result<(), VirtioError> {
         let off = self.desc_offset(idx)?;
+        let i = idx as usize;
+        if !self.in_use[i] {
+            return Err(VirtioError::DescriptorNotInUse(idx));
+        }
+        if self.published[i] {
+            return Err(VirtioError::DescriptorInFlight(idx));
+        }
+        let next_link = if (desc.flags & VRING_DESC_F_NEXT) != 0 {
+            if (desc.next as usize) >= QUEUE_SIZE {
+                return Err(VirtioError::InvalidDescriptorIndex(desc.next));
+            }
+            desc.next
+        } else {
+            CHAIN_END
+        };
         dma.write_bytes(off, &desc.to_le_bytes())?;
+        self.chain_next[i] = next_link;
         Ok(())
     }
 
@@ -517,6 +613,7 @@ impl SplitRing {
 
     /// Publishes descriptor chain head `head` onto `avail.ring`.
     ///
+    /// Enforces `head < QUEUE_SIZE && in_use[head] && !published[head] && num_in_flight < QUEUE_SIZE`.
     /// Writes `avail.ring[avail_idx & 0xFF] = head`, emits `dma.fence_seq_cst()`, and
     /// `Release`-stores the wrapping-incremented `avail.idx`. Returns the newly published
     /// `avail.idx`. (`VG02` layers `EVENT_IDX` notification suppression on top.)
@@ -525,8 +622,18 @@ impl SplitRing {
         dma: &D,
         head: u16,
     ) -> Result<u16, VirtioError> {
-        if (head as usize) >= QUEUE_SIZE {
+        let i = head as usize;
+        if i >= QUEUE_SIZE {
             return Err(VirtioError::InvalidDescriptorIndex(head));
+        }
+        if !self.in_use[i] {
+            return Err(VirtioError::DescriptorNotInUse(head));
+        }
+        if self.published[i] {
+            return Err(VirtioError::DescriptorInFlight(head));
+        }
+        if usize::from(self.num_in_flight) >= QUEUE_SIZE {
+            return Err(VirtioError::QueueFull);
         }
         let slot = usize::from(self.avail_idx & RING_MASK);
         let ring_off = self.base_offset + AVAIL_RING_OFFSET + slot * 2;
@@ -535,27 +642,47 @@ impl SplitRing {
         let new_idx = self.avail_idx.wrapping_add(1);
         dma.store_u16_release(self.base_offset + AVAIL_IDX_OFFSET, new_idx)?;
         self.avail_idx = new_idx;
+        self.published[i] = true;
+        self.num_in_flight += 1;
         Ok(new_idx)
     }
 
     /// Pops one completed entry from `used.ring` if `used.idx` has advanced past `last_used_idx`.
     ///
-    /// `Acquire`-loads `used.idx`, issues `dma.fence_seq_cst()`, reads
-    /// `used.ring[last_used_idx & 0xFF]`, and advances `last_used_idx` with wrapping `u16`
-    /// arithmetic.
+    /// Validates `used.idx.wrapping_sub(last_used_idx) <= num_in_flight` (rejecting both
+    /// forward jumps beyond in-flight count and backwards movement), issues
+    /// `dma.fence_seq_cst()`, reads `used.ring[last_used_idx & 0xFF]`, verifies
+    /// `id < QUEUE_SIZE && published[id]`, and only then advances `last_used_idx` and
+    /// clears `published[id]` / decrements `num_in_flight`.
     pub fn pop_used<D: UntypedSliceOps>(
         &mut self,
         dma: &D,
     ) -> Result<Option<UsedElem>, VirtioError> {
         let used_idx = self.read_used_idx(dma)?;
-        if used_idx == self.last_used_idx {
+        let pending = used_idx.wrapping_sub(self.last_used_idx);
+        if pending == 0 {
             return Ok(None);
+        }
+        if pending > self.num_in_flight {
+            return Err(VirtioError::InvalidUsedIndex {
+                expected_max: self.last_used_idx.wrapping_add(self.num_in_flight),
+                observed: used_idx,
+            });
         }
         dma.fence_seq_cst();
         let slot = usize::from(self.last_used_idx & RING_MASK);
         let elem_off = self.base_offset + USED_RING_OFFSET + slot * USED_ELEM_SIZE;
-        let id = dma.load_u32_acquire(elem_off)?;
+        let raw_id = dma.load_u32_acquire(elem_off)?;
         let len = dma.load_u32_acquire(elem_off + 4)?;
+        if raw_id >= QUEUE_SIZE as u32 {
+            return Err(VirtioError::InvalidUsedDescriptorId(raw_id));
+        }
+        let id = raw_id as u16;
+        if !self.published[id as usize] {
+            return Err(VirtioError::UnpublishedUsedDescriptor(id));
+        }
+        self.published[id as usize] = false;
+        self.num_in_flight -= 1;
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
         Ok(Some(UsedElem { id, len }))
     }
@@ -604,6 +731,26 @@ impl SplitRing {
     }
 }
 
+const fn validate_base_offset(base_offset: usize) -> Result<(), VirtioError> {
+    if !base_offset.is_multiple_of(QUEUE_BASE_ALIGN)
+        || base_offset.checked_add(QUEUE_META_SIZE).is_none()
+    {
+        return Err(VirtioError::InvalidQueueLayout);
+    }
+    Ok(())
+}
+
+fn zero_queue_slot<D: UntypedSliceOps>(base_offset: usize, dma: &D) -> Result<(), VirtioError> {
+    let zeros = [0u8; 256];
+    let mut off = 0usize;
+    while off < QUEUE_META_SIZE {
+        let chunk = zeros.len().min(QUEUE_META_SIZE - off);
+        dma.write_bytes(base_offset + off, &zeros[..chunk])?;
+        off += chunk;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -615,11 +762,11 @@ mod tests {
 
     use super::*;
 
-    fn device_push_used(dma: &MockDmaRegion, base: usize, idx: u16, elem: UsedElem) {
+    fn device_push_used(dma: &MockDmaRegion, base: usize, idx: u16, id: u32, len: u32) {
         let slot = usize::from(idx & RING_MASK);
         let elem_off = base + USED_RING_OFFSET + slot * USED_ELEM_SIZE;
-        dma.store_u32_release(elem_off, elem.id).unwrap();
-        dma.store_u32_release(elem_off + 4, elem.len).unwrap();
+        dma.store_u32_release(elem_off, id).unwrap();
+        dma.store_u32_release(elem_off + 4, len).unwrap();
         dma.fence_seq_cst();
         dma.store_u16_release(base + USED_IDX_OFFSET, idx.wrapping_add(1))
             .unwrap();
@@ -646,7 +793,6 @@ mod tests {
             assert!(avail_end <= used_start);
             assert!(used_end <= region.end());
 
-            // Verify no overlap with any other queue slot.
             for (j, other) in queues.iter().enumerate() {
                 if i != j {
                     assert!(region.end() <= other.offset || other.end() <= region.offset);
@@ -657,7 +803,6 @@ mod tests {
             assert_eq!(ring.base_offset(), region.offset);
         }
 
-        // Reject unaligned, overflowing, and undersized regions.
         assert_eq!(
             SplitRing::new(1).unwrap_err(),
             VirtioError::InvalidQueueLayout
@@ -681,7 +826,6 @@ mod tests {
             (1 << 32) | (1 << 29) | (1 << 0) | (1 << 1) | (1 << 7) | (1 << 11)
         );
 
-        // Exact match succeeds.
         assert_eq!(
             negotiate_blk_features(REQUIRED_BLK_FEATURES),
             Ok(REQUIRED_BLK_FEATURES)
@@ -691,7 +835,6 @@ mod tests {
             Ok(REQUIRED_NET_FEATURES)
         );
 
-        // Extra unrequested bits are ignored; strictly the pinned set is returned.
         let extra = (1u64 << 5) | (1u64 << 11) | (1u64 << 28) | (1u64 << 40);
         assert_eq!(
             negotiate_blk_features(REQUIRED_BLK_FEATURES | extra),
@@ -702,7 +845,6 @@ mod tests {
             Ok(REQUIRED_NET_FEATURES)
         );
 
-        // Missing ANY single required bit fails (no fallback).
         for bit in 0..64u32 {
             let mask = 1u64 << bit;
             if (REQUIRED_BLK_FEATURES & mask) != 0 {
@@ -767,12 +909,10 @@ mod tests {
     }
 
     #[test]
-    fn alloc_chain_and_free_chain_validate_cycles_and_errors() {
+    fn alloc_chain_and_free_chain_use_private_shadow_links() {
         let dma = MockDmaRegion::default();
-        let mut ring = SplitRing::from_region(VIRTIO_NET_RX_RING).unwrap();
-        ring.zero_dma(&dma).unwrap();
+        let mut ring = SplitRing::init_from_region(VIRTIO_NET_RX_RING, &dma).unwrap();
 
-        // Invalid chain lengths.
         let mut empty = [];
         assert_eq!(
             ring.alloc_chain(&mut empty),
@@ -824,13 +964,72 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(ring.free_chain(&dma, head), Ok(3));
+        assert_eq!(ring.free_chain(head), Ok(3));
         assert_eq!(ring.free_count(), QUEUE_SIZE);
         // Reverse-free keeps head at the top of the LIFO free list.
         assert_eq!(ring.alloc_desc(), Ok(head));
         ring.free_desc(head).unwrap();
 
-        // Cyclic chain is rejected without modifying free_count.
+        // Hostile DMA mutation of `desc.next` (out-of-range, cyclic, or cross-chain splice)
+        // must not affect `free_chain`, which reads only private shadow links.
+        let mut chain_a = [0u16; 2];
+        let head_a = ring.alloc_chain(&mut chain_a).unwrap();
+        let mut chain_b = [0u16; 2];
+        let head_b = ring.alloc_chain(&mut chain_b).unwrap();
+        ring.write_desc(
+            &dma,
+            chain_a[0],
+            Desc {
+                addr: 0,
+                len: 8,
+                flags: VRING_DESC_F_NEXT,
+                next: chain_a[1],
+            },
+        )
+        .unwrap();
+        ring.write_desc(
+            &dma,
+            chain_a[1],
+            Desc {
+                addr: 0,
+                len: 8,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+
+        // Corrupt chain_a[0] in DMA to splice into chain_b[0], and chain_a[1] to go out of range.
+        let spliced = Desc {
+            addr: 0,
+            len: 8,
+            flags: VRING_DESC_F_NEXT,
+            next: head_b,
+        };
+        dma.write_bytes(
+            VIRTIO_NET_RX_RING.offset + (chain_a[0] as usize) * DESC_SIZE,
+            &spliced.to_le_bytes(),
+        )
+        .unwrap();
+        let oob = Desc {
+            addr: 0,
+            len: 8,
+            flags: VRING_DESC_F_NEXT,
+            next: 999,
+        };
+        dma.write_bytes(
+            VIRTIO_NET_RX_RING.offset + (chain_a[1] as usize) * DESC_SIZE,
+            &oob.to_le_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(ring.free_chain(head_a), Ok(2));
+        assert!(ring.is_in_use(chain_b[0]));
+        assert!(ring.is_in_use(chain_b[1]));
+        assert_eq!(ring.free_chain(head_b), Ok(2));
+        assert_eq!(ring.free_count(), QUEUE_SIZE);
+
+        // Guest-side cycle in shadow chain_next is rejected without mutating free_count.
         let mut cyc = [0u16; 2];
         let cyc_head = ring.alloc_chain(&mut cyc).unwrap();
         ring.write_desc(
@@ -856,26 +1055,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ring.free_chain(&dma, cyc_head),
+            ring.free_chain(cyc_head),
             Err(VirtioError::DescriptorCycle(cyc[0]))
-        );
-        assert_eq!(ring.free_count(), QUEUE_SIZE - 2);
-
-        // Out-of-range `next` is rejected without modifying free_count.
-        ring.write_desc(
-            &dma,
-            cyc[1],
-            Desc {
-                addr: 0,
-                len: 8,
-                flags: VRING_DESC_F_NEXT,
-                next: QUEUE_SIZE as u16,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            ring.free_chain(&dma, cyc_head),
-            Err(VirtioError::InvalidDescriptorIndex(QUEUE_SIZE as u16))
         );
         assert_eq!(ring.free_count(), QUEUE_SIZE - 2);
 
@@ -893,7 +1074,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ring.free_chain(&dma, cyc_head),
+            ring.free_chain(cyc_head),
             Err(VirtioError::DoubleFree(unalloc))
         );
         assert_eq!(ring.free_count(), QUEUE_SIZE - 2);
@@ -910,7 +1091,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ring.free_chain(&dma, cyc_head), Ok(2));
+        assert_eq!(ring.free_chain(cyc_head), Ok(2));
         assert_eq!(ring.free_count(), QUEUE_SIZE);
 
         // Atomic QueueFull failure leaves `out` and free_count untouched.
@@ -926,7 +1107,7 @@ mod tests {
     #[test]
     fn desc_read_write_round_trip_and_bounds() {
         let dma = MockDmaRegion::default();
-        let ring = SplitRing::from_region(VIRTIO_NET_TX_RING).unwrap();
+        let mut ring = SplitRing::init_from_region(VIRTIO_NET_TX_RING, &dma).unwrap();
 
         let desc = Desc {
             addr: 0x0123_4567_89AB_CDEF,
@@ -934,10 +1115,33 @@ mod tests {
             flags: VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
             next: 123,
         };
+
+        // Unallocated descriptor cannot be written.
+        assert_eq!(
+            ring.write_desc(&dma, 0, desc),
+            Err(VirtioError::DescriptorNotInUse(0))
+        );
+
+        let mut slots = [0u16; QUEUE_SIZE];
+        ring.alloc_chain(&mut slots).unwrap();
         ring.write_desc(&dma, 255, desc).unwrap();
         assert_eq!(ring.read_desc(&dma, 255), Ok(desc));
 
-        // Check raw little-endian bytes directly in DMA.
+        // Out-of-range `next` when VRING_DESC_F_NEXT is set is rejected without mutating shadow.
+        assert_eq!(
+            ring.write_desc(
+                &dma,
+                255,
+                Desc {
+                    flags: VRING_DESC_F_NEXT,
+                    next: QUEUE_SIZE as u16,
+                    ..desc
+                },
+            ),
+            Err(VirtioError::InvalidDescriptorIndex(QUEUE_SIZE as u16))
+        );
+        assert_eq!(ring.chain_next[255], 123);
+
         let mut raw = [0u8; DESC_SIZE];
         dma.read_bytes(VIRTIO_NET_TX_RING.offset + 255 * DESC_SIZE, &mut raw)
             .unwrap();
@@ -958,7 +1162,6 @@ mod tests {
             Err(VirtioError::InvalidDescriptorIndex(256))
         );
 
-        // Short DMA region reports FrameError::OutOfBounds.
         let tiny = MockDmaRegion::new(16);
         assert_eq!(
             ring.read_desc(&tiny, 0),
@@ -967,10 +1170,184 @@ mod tests {
     }
 
     #[test]
-    fn avail_used_u16_wraparound_and_event_idx_accessors() {
+    fn push_avail_and_pop_used_validate_in_flight_state() {
         let dma = MockDmaRegion::default();
-        let mut ring = SplitRing::from_region(VIRTIO_BLK_RING).unwrap();
-        ring.zero_dma(&dma).unwrap();
+        let mut ring = SplitRing::init_from_region(VIRTIO_BLK_RING, &dma).unwrap();
+
+        // Pushing out-of-range or unallocated heads fails.
+        assert_eq!(
+            ring.push_avail(&dma, QUEUE_SIZE as u16),
+            Err(VirtioError::InvalidDescriptorIndex(QUEUE_SIZE as u16))
+        );
+        assert_eq!(
+            ring.push_avail(&dma, 0),
+            Err(VirtioError::DescriptorNotInUse(0))
+        );
+
+        // Allocate two descriptors; publish only `h0`.
+        let h0 = ring.alloc_desc().unwrap();
+        let h1 = ring.alloc_desc().unwrap();
+        ring.write_desc(
+            &dma,
+            h0,
+            Desc {
+                addr: 0x2_0000,
+                len: 512,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ring.push_avail(&dma, h0), Ok(1));
+        assert_eq!(ring.num_in_flight(), 1);
+        assert!(ring.is_published(h0));
+
+        // Duplicate push, in-flight write, and in-flight free are all rejected.
+        assert_eq!(
+            ring.push_avail(&dma, h0),
+            Err(VirtioError::DescriptorInFlight(h0))
+        );
+        assert_eq!(
+            ring.write_desc(&dma, h0, Desc::default()),
+            Err(VirtioError::DescriptorInFlight(h0))
+        );
+        assert_eq!(ring.free_desc(h0), Err(VirtioError::DescriptorInFlight(h0)));
+        assert_eq!(
+            ring.free_chain(h0),
+            Err(VirtioError::DescriptorInFlight(h0))
+        );
+
+        // Hostile forward `used.idx` jump (`> num_in_flight`).
+        dma.store_u16_release(VIRTIO_BLK_RING.offset + USED_IDX_OFFSET, 2)
+            .unwrap();
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::InvalidUsedIndex {
+                expected_max: 1,
+                observed: 2,
+            })
+        );
+        assert_eq!(ring.last_used_idx(), 0);
+        assert_eq!(ring.num_in_flight(), 1);
+
+        // Hostile backwards `used.idx`.
+        dma.store_u16_release(VIRTIO_BLK_RING.offset + USED_IDX_OFFSET, u16::MAX)
+            .unwrap();
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::InvalidUsedIndex {
+                expected_max: 1,
+                observed: u16::MAX,
+            })
+        );
+
+        // Hostile `id >= 256`.
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 0, QUEUE_SIZE as u32, 512);
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::InvalidUsedDescriptorId(QUEUE_SIZE as u32))
+        );
+        assert_eq!(ring.last_used_idx(), 0);
+        assert!(ring.is_published(h0));
+
+        // Hostile unpublished `id` (allocated `h1`, not pushed).
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 0, u32::from(h1), 512);
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::UnpublishedUsedDescriptor(h1))
+        );
+        assert_eq!(ring.last_used_idx(), 0);
+        assert_eq!(ring.num_in_flight(), 1);
+
+        // Hostile unpublished free `id`.
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 0, 200, 512);
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::UnpublishedUsedDescriptor(200))
+        );
+
+        // Valid completion succeeds and clears published / num_in_flight.
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 0, u32::from(h0), 512);
+        assert_eq!(ring.pop_used(&dma), Ok(Some(UsedElem { id: h0, len: 512 })));
+        assert_eq!(ring.last_used_idx(), 1);
+        assert_eq!(ring.num_in_flight(), 0);
+        assert!(!ring.is_published(h0));
+
+        // Duplicate completion fails with InvalidUsedIndex because num_in_flight == 0.
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 1, u32::from(h0), 512);
+        assert_eq!(
+            ring.pop_used(&dma),
+            Err(VirtioError::InvalidUsedIndex {
+                expected_max: 1,
+                observed: 2,
+            })
+        );
+
+        ring.free_desc(h0).unwrap();
+        ring.free_desc(h1).unwrap();
+        assert_eq!(ring.free_count(), QUEUE_SIZE);
+    }
+
+    #[test]
+    fn reset_rebuilds_cursors_and_zeroes_dma_cleanly() {
+        let dma = MockDmaRegion::default();
+        let mut ring = SplitRing::init_from_region(VIRTIO_BLK_RING, &dma).unwrap();
+
+        // Complete one request so cursors advance to 1 and DMA holds nonzero ring data.
+        let h = ring.alloc_desc().unwrap();
+        ring.write_desc(
+            &dma,
+            h,
+            Desc {
+                addr: 0x2_0000,
+                len: 512,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ring.push_avail(&dma, h), Ok(1));
+        device_push_used(&dma, VIRTIO_BLK_RING.offset, 0, u32::from(h), 512);
+        assert_eq!(ring.pop_used(&dma), Ok(Some(UsedElem { id: h, len: 512 })));
+        ring.free_desc(h).unwrap();
+
+        // Leave a stale non-zero event marker as well.
+        ring.write_used_event(&dma, 0xABCD).unwrap();
+
+        // Reset zeroes DMA and rebuilds all in-memory cursors/bitmaps/free list.
+        ring.reset(&dma).unwrap();
+        assert_eq!(ring.avail_idx(), 0);
+        assert_eq!(ring.last_used_idx(), 0);
+        assert_eq!(ring.num_in_flight(), 0);
+        assert_eq!(ring.free_count(), QUEUE_SIZE);
+        assert_eq!(ring.read_avail_idx(&dma), Ok(0));
+        assert_eq!(ring.read_used_idx(&dma), Ok(0));
+        assert_eq!(ring.read_avail_event(&dma), Ok(0));
+        assert_eq!(ring.pop_used(&dma), Ok(None));
+
+        // Fresh slot-0 publish works cleanly after reset.
+        let fresh = ring.alloc_desc().unwrap();
+        assert_eq!(fresh, 0);
+        ring.write_desc(
+            &dma,
+            fresh,
+            Desc {
+                addr: 0x2_1000,
+                len: 512,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ring.push_avail(&dma, fresh), Ok(1));
+        assert_eq!(ring.read_avail_ring_entry(&dma, 0), Ok(fresh));
+        assert_eq!(ring.num_in_flight(), 1);
+    }
+
+    #[test]
+    fn avail_used_u16_wraparound_with_allocated_heads_and_event_idx() {
+        let dma = MockDmaRegion::default();
+        let mut ring = SplitRing::init_from_region(VIRTIO_BLK_RING, &dma).unwrap();
 
         // Prime both cursors near u16::MAX to verify 65535 -> 0 wraparound with `idx & 0xFF`.
         let start = u16::MAX - 1; // 65534 (slot 254)
@@ -983,37 +1360,43 @@ mod tests {
 
         assert_eq!(ring.pop_used(&dma), Ok(None));
 
-        let heads = [10u16, 20, 30, 40];
         let expected_slots = [254u16, 255, 0, 1];
         let expected_idxs = [65535u16, 0, 1, 2];
 
-        for i in 0..heads.len() {
-            let published = ring.push_avail(&dma, heads[i]).unwrap();
+        for i in 0..expected_idxs.len() {
+            let head = ring.alloc_desc().unwrap();
+            ring.write_desc(
+                &dma,
+                head,
+                Desc {
+                    addr: 0x2_0000 + (i as u64) * 512,
+                    len: 512,
+                    flags: 0,
+                    next: 0,
+                },
+            )
+            .unwrap();
+
+            let published = ring.push_avail(&dma, head).unwrap();
             assert_eq!(published, expected_idxs[i]);
             assert_eq!(ring.avail_idx(), expected_idxs[i]);
             assert_eq!(ring.read_avail_idx(&dma), Ok(expected_idxs[i]));
             assert_eq!(
                 ring.read_avail_ring_entry(&dma, expected_slots[i]),
-                Ok(heads[i])
+                Ok(head)
             );
 
-            let elem = UsedElem {
-                id: u32::from(heads[i]),
-                len: 512 * (i as u32 + 1),
-            };
+            let len = 512 * (i as u32 + 1);
             let cur_used = start.wrapping_add(i as u16);
-            device_push_used(&dma, VIRTIO_BLK_RING.offset, cur_used, elem);
+            device_push_used(&dma, VIRTIO_BLK_RING.offset, cur_used, u32::from(head), len);
             assert_eq!(ring.read_used_idx(&dma), Ok(expected_idxs[i]));
-            assert_eq!(ring.pop_used(&dma), Ok(Some(elem)));
+            assert_eq!(ring.pop_used(&dma), Ok(Some(UsedElem { id: head, len })));
             assert_eq!(ring.last_used_idx(), expected_idxs[i]);
+            assert_eq!(ring.num_in_flight(), 0);
             assert_eq!(ring.pop_used(&dma), Ok(None));
-        }
 
-        // Reject out-of-range descriptor head on push_avail.
-        assert_eq!(
-            ring.push_avail(&dma, QUEUE_SIZE as u16),
-            Err(VirtioError::InvalidDescriptorIndex(QUEUE_SIZE as u16))
-        );
+            ring.free_desc(head).unwrap();
+        }
 
         // Verify VG02 helper accessors target exact event fields without overlap.
         ring.write_used_event(&dma, 0xABCD).unwrap();
@@ -1040,9 +1423,17 @@ mod tests {
             VirtioError::InvalidQueueLayout,
             VirtioError::QueueFull,
             VirtioError::InvalidDescriptorIndex(300),
+            VirtioError::DescriptorNotInUse(4),
+            VirtioError::DescriptorInFlight(6),
             VirtioError::DoubleFree(5),
             VirtioError::DescriptorCycle(9),
             VirtioError::InvalidChainLength(0),
+            VirtioError::InvalidUsedIndex {
+                expected_max: 1,
+                observed: 5,
+            },
+            VirtioError::InvalidUsedDescriptorId(300),
+            VirtioError::UnpublishedUsedDescriptor(2),
         ];
         for err in others {
             assert!(err.source().is_none());
