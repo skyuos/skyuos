@@ -49,6 +49,10 @@ pub const ENTRY_AREA_BANNER: &str = "cvm-hv: entry area core 0 ok";
 /// and `PerCoreState[0]` are initialized.
 pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
 
+/// Serial banner printed once Application Processor 1 completes bring-up and
+/// publishes a distinct APIC ID.
+pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
+
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
 #[must_use]

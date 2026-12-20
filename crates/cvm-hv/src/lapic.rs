@@ -159,6 +159,8 @@ pub enum LapicError {
     InvalidDivideConfig(u32),
     /// xAPIC MMIO register offset is out of range, unaligned, or has no x2APIC MSR.
     InvalidRegisterOffset(u32),
+    /// Destination xAPIC ID is reserved/broadcast (`0xFF`).
+    InvalidDestApicId(u8),
     /// Timed out waiting for the xAPIC ICR delivery-status bit to clear.
     IcrDeliveryTimeout,
 }
@@ -201,10 +203,18 @@ pub const fn is_valid_dcr(dcr: u32) -> bool {
     (dcr & !0b1011) == 0
 }
 
+/// Reserved xAPIC broadcast destination ID (`0xFF`), rejected by point-to-point IPI encoders.
+pub const XAPIC_BROADCAST_ID: u8 = 0xFF;
+
 /// Encodes the xAPIC `ICR_HIGH` register value targeting `dest_apic_id`.
-#[must_use]
-pub const fn encode_icr_high(dest_apic_id: u8) -> u32 {
-    (dest_apic_id as u32) << 24
+///
+/// Rejects the reserved xAPIC broadcast ID (`0xFF`) with
+/// [`LapicError::InvalidDestApicId`].
+pub const fn encode_icr_high(dest_apic_id: u8) -> Result<u32, LapicError> {
+    if dest_apic_id == XAPIC_BROADCAST_ID {
+        return Err(LapicError::InvalidDestApicId(dest_apic_id));
+    }
+    Ok((dest_apic_id as u32) << 24)
 }
 
 /// Encodes an x2APIC 64-bit `ICR` MSR value from `dest_apic_id` and `icr_low`.
@@ -217,15 +227,19 @@ pub const fn encode_x2apic_icr(dest_apic_id: u32, icr_low: u32) -> u64 {
 ///
 /// When `assert` is `true`, emits INIT level-assert (`0x0000_C500`); when `false`,
 /// emits INIT level-deassert (`0x0000_8500`) per Intel SDM Vol. 3A §8.4.4.1.
-#[must_use]
-pub const fn encode_init_icr(dest_apic_id: u8, assert: bool) -> (u32, u32) {
+/// Rejects `0xFF` broadcast destination IDs.
+pub const fn encode_init_icr(dest_apic_id: u8, assert: bool) -> Result<(u32, u32), LapicError> {
+    let high = match encode_icr_high(dest_apic_id) {
+        Ok(h) => h,
+        Err(err) => return Err(err),
+    };
     let level = if assert {
         ICR_LEVEL_ASSERT
     } else {
         ICR_LEVEL_DEASSERT
     };
     let low = ICR_DEST_NO_SHORTHAND | ICR_TRIGGER_LEVEL | level | ICR_DELIVERY_INIT;
-    (low, encode_icr_high(dest_apic_id))
+    Ok((low, high))
 }
 
 /// Validates a real-mode SIPI startup physical address and returns its 4 KiB
@@ -241,11 +255,15 @@ pub const fn startup_page_from_phys(phys_addr: u64) -> Result<u8, LapicError> {
 }
 
 /// Encodes an xAPIC `(icr_low, icr_high)` pair for a SIPI targeting
-/// `startup_page`, rejecting any vector `>= 256`.
+/// `startup_page`, rejecting `0xFF` broadcast IDs and any vector `>= 256`.
 pub const fn encode_sipi_icr(
     dest_apic_id: u8,
     startup_page: u32,
 ) -> Result<(u32, u32), LapicError> {
+    let high = match encode_icr_high(dest_apic_id) {
+        Ok(h) => h,
+        Err(err) => return Err(err),
+    };
     if startup_page >= MAX_STARTUP_PAGE {
         return Err(LapicError::InvalidStartupVector(startup_page));
     }
@@ -254,11 +272,11 @@ pub const fn encode_sipi_icr(
         | ICR_LEVEL_ASSERT
         | ICR_DELIVERY_STARTUP
         | startup_page;
-    Ok((low, encode_icr_high(dest_apic_id)))
+    Ok((low, high))
 }
 
-/// Validates `phys_addr` (4 KiB-aligned and `< 1 MiB`) and encodes the xAPIC
-/// `(icr_low, icr_high)` SIPI pair targeting `dest_apic_id`.
+/// Validates `phys_addr` (4 KiB-aligned and `< 1 MiB`) and `dest_apic_id`
+/// (`!= 0xFF`) and encodes the xAPIC `(icr_low, icr_high)` SIPI pair.
 pub const fn encode_sipi_icr_for_addr(
     dest_apic_id: u8,
     phys_addr: u64,
@@ -290,11 +308,89 @@ pub const fn ns_to_lapic_ticks(duration_ns: u64, timer_hz: u64) -> Option<u32> {
     Some(ticks as u32)
 }
 
+/// Minimal register-access seam for issuing Local APIC ICR sequences.
+///
+/// Implemented by bare-metal `Lapic` and by mock register arrays in host tests.
+pub trait IcrAccess {
+    /// Reads a 32-bit xAPIC register at `offset`.
+    fn read_reg(&self, offset: u32) -> u32;
+    /// Writes `value` to the 32-bit xAPIC register at `offset`.
+    fn write_reg(&self, offset: u32, value: u32);
+}
+
+/// Waits up to `max_spins` iterations for `ICR_LOW[12]` (delivery status) to clear.
+pub fn wait_icr_idle_with<A: IcrAccess + ?Sized>(access: &A, max_spins: u64) -> bool {
+    for _ in 0..max_spins {
+        if (access.read_reg(LAPIC_REG_ICR_LOW) & ICR_DELIVERY_STATUS) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Issues the INIT-SIPI-SIPI startup sequence through `access`, rejecting `0xFF`
+/// broadcast IDs, invalid/unaligned/`>= 1 MiB` startup addresses, and ICR delivery timeouts.
+///
+/// Note: callers on bare metal should supply a calibrated delay for the 10 ms
+/// INIT-to-SIPI and 200 µs SIPI-to-SIPI intervals per Intel SDM Vol. 3A §8.4.4.1.
+pub fn send_init_sipi_sipi_with<A: IcrAccess + ?Sized, D: FnMut(u64)>(
+    access: &A,
+    dest_apic_id: u8,
+    startup_phys_addr: u64,
+    mut delay: D,
+) -> Result<(), LapicError> {
+    let (sipi_low, sipi_high) = encode_sipi_icr_for_addr(dest_apic_id, startup_phys_addr)?;
+    let (init_assert_low, init_high) = encode_init_icr(dest_apic_id, true)?;
+    let (init_deassert_low, _) = encode_init_icr(dest_apic_id, false)?;
+
+    if !wait_icr_idle_with(access, 100_000) {
+        return Err(LapicError::IcrDeliveryTimeout);
+    }
+    access.write_reg(LAPIC_REG_ESR, 0);
+    access.write_reg(LAPIC_REG_ICR_HIGH, init_high);
+    access.write_reg(LAPIC_REG_ICR_LOW, init_assert_low);
+    if !wait_icr_idle_with(access, 100_000) {
+        return Err(LapicError::IcrDeliveryTimeout);
+    }
+    access.write_reg(LAPIC_REG_ICR_HIGH, init_high);
+    access.write_reg(LAPIC_REG_ICR_LOW, init_deassert_low);
+    if !wait_icr_idle_with(access, 100_000) {
+        return Err(LapicError::IcrDeliveryTimeout);
+    }
+    delay(100_000);
+
+    access.write_reg(LAPIC_REG_ICR_HIGH, sipi_high);
+    access.write_reg(LAPIC_REG_ICR_LOW, sipi_low);
+    if !wait_icr_idle_with(access, 100_000) {
+        return Err(LapicError::IcrDeliveryTimeout);
+    }
+    delay(20_000);
+
+    access.write_reg(LAPIC_REG_ICR_HIGH, sipi_high);
+    access.write_reg(LAPIC_REG_ICR_LOW, sipi_low);
+    if !wait_icr_idle_with(access, 100_000) {
+        return Err(LapicError::IcrDeliveryTimeout);
+    }
+    Ok(())
+}
+
 /// Bare-metal Local APIC handle supporting xAPIC MMIO access.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[derive(Clone, Copy, Debug)]
 pub struct Lapic {
     mmio_base: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl IcrAccess for Lapic {
+    fn read_reg(&self, offset: u32) -> u32 {
+        Lapic::read_reg(self, offset)
+    }
+
+    fn write_reg(&self, offset: u32, value: u32) {
+        Lapic::write_reg(self, offset, value);
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -373,13 +469,7 @@ impl Lapic {
 
     /// Waits up to `max_spins` iterations for the xAPIC ICR delivery-status bit to clear.
     pub fn wait_icr_idle(&self, max_spins: u64) -> bool {
-        for _ in 0..max_spins {
-            if (self.read_reg(LAPIC_REG_ICR_LOW) & ICR_DELIVERY_STATUS) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        wait_icr_idle_with(self, max_spins)
     }
 
     /// Writes an `(icr_low, icr_high)` pair to the xAPIC Interrupt Command Register.
@@ -394,41 +484,13 @@ impl Lapic {
     /// Note: uses uncalibrated `spin_delay` pauses (~0.3–1.3 ms on fast x86-64
     /// cores). Replace with a calibrated timer delay (10 ms INIT-to-SIPI,
     /// 200 µs SIPI-to-SIPI per Intel SDM Vol. 3A §8.4.4.1 / §9.4.4.1) once
-    /// live AP bring-up is wired.
+    /// calibrated timer delays are available.
     pub fn send_init_sipi_sipi(
         &self,
         dest_apic_id: u8,
         startup_phys_addr: u64,
     ) -> Result<(), LapicError> {
-        let (sipi_low, sipi_high) = encode_sipi_icr_for_addr(dest_apic_id, startup_phys_addr)?;
-        let (init_assert_low, init_high) = encode_init_icr(dest_apic_id, true);
-        let (init_deassert_low, _) = encode_init_icr(dest_apic_id, false);
-
-        if !self.wait_icr_idle(100_000) {
-            return Err(LapicError::IcrDeliveryTimeout);
-        }
-        self.write_reg(LAPIC_REG_ESR, 0);
-        self.write_icr(init_assert_low, init_high);
-        if !self.wait_icr_idle(100_000) {
-            return Err(LapicError::IcrDeliveryTimeout);
-        }
-        self.write_icr(init_deassert_low, init_high);
-        if !self.wait_icr_idle(100_000) {
-            return Err(LapicError::IcrDeliveryTimeout);
-        }
-        spin_delay(100_000);
-
-        self.write_icr(sipi_low, sipi_high);
-        if !self.wait_icr_idle(100_000) {
-            return Err(LapicError::IcrDeliveryTimeout);
-        }
-        spin_delay(20_000);
-
-        self.write_icr(sipi_low, sipi_high);
-        if !self.wait_icr_idle(100_000) {
-            return Err(LapicError::IcrDeliveryTimeout);
-        }
-        Ok(())
+        send_init_sipi_sipi_with(self, dest_apic_id, startup_phys_addr, spin_delay)
     }
 }
 
@@ -514,8 +576,26 @@ mod tests {
 
     #[test]
     fn init_and_sipi_icr_encodings_and_validators() {
-        assert_eq!(encode_init_icr(3, true), (0x0000_C500, 0x0300_0000));
-        assert_eq!(encode_init_icr(3, false), (0x0000_8500, 0x0300_0000));
+        assert_eq!(encode_icr_high(0), Ok(0x0000_0000));
+        assert_eq!(encode_icr_high(0xFE), Ok(0xFE00_0000));
+        assert_eq!(
+            encode_icr_high(0xFF),
+            Err(LapicError::InvalidDestApicId(0xFF))
+        );
+        assert_eq!(encode_init_icr(3, true), Ok((0x0000_C500, 0x0300_0000)));
+        assert_eq!(encode_init_icr(3, false), Ok((0x0000_8500, 0x0300_0000)));
+        assert_eq!(
+            encode_init_icr(0xFF, true),
+            Err(LapicError::InvalidDestApicId(0xFF))
+        );
+        assert_eq!(
+            encode_sipi_icr(0xFF, 0x08),
+            Err(LapicError::InvalidDestApicId(0xFF))
+        );
+        assert_eq!(
+            encode_sipi_icr_for_addr(0xFF, 0x8000),
+            Err(LapicError::InvalidDestApicId(0xFF))
+        );
 
         assert_eq!(startup_page_from_phys(0x0000), Ok(0));
         assert_eq!(startup_page_from_phys(0x8000), Ok(8));
@@ -559,6 +639,88 @@ mod tests {
             encode_x2apic_icr(0x1234_5678, 0x0000_4608),
             0x1234_5678_0000_4608
         );
+    }
+
+    #[test]
+    fn mock_icr_init_sipi_sipi_sequence_and_timeout() {
+        use core::cell::{Cell, RefCell};
+
+        struct MockIcr {
+            writes: RefCell<[(u32, u32); 16]>,
+            write_len: Cell<usize>,
+            always_busy: bool,
+        }
+
+        impl IcrAccess for MockIcr {
+            fn read_reg(&self, offset: u32) -> u32 {
+                if offset == LAPIC_REG_ICR_LOW && self.always_busy {
+                    ICR_DELIVERY_STATUS
+                } else {
+                    0
+                }
+            }
+
+            fn write_reg(&self, offset: u32, value: u32) {
+                let idx = self.write_len.get();
+                self.writes.borrow_mut()[idx] = (offset, value);
+                self.write_len.set(idx + 1);
+            }
+        }
+
+        let mock = MockIcr {
+            writes: RefCell::new([(0, 0); 16]),
+            write_len: Cell::new(0),
+            always_busy: false,
+        };
+        let mut delays = [0u64; 4];
+        let mut delay_count = 0usize;
+
+        let res = send_init_sipi_sipi_with(&mock, 1, 0x8000, |d| {
+            delays[delay_count] = d;
+            delay_count += 1;
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(delay_count, 2);
+        assert_eq!(delays[0], 100_000);
+        assert_eq!(delays[1], 20_000);
+
+        let expected = [
+            (LAPIC_REG_ESR, 0),
+            (LAPIC_REG_ICR_HIGH, 0x0100_0000),
+            (LAPIC_REG_ICR_LOW, 0x0000_C500), // INIT assert
+            (LAPIC_REG_ICR_HIGH, 0x0100_0000),
+            (LAPIC_REG_ICR_LOW, 0x0000_8500), // INIT de-assert
+            (LAPIC_REG_ICR_HIGH, 0x0100_0000),
+            (LAPIC_REG_ICR_LOW, 0x0000_4608), // SIPI 1 (vector 0x08)
+            (LAPIC_REG_ICR_HIGH, 0x0100_0000),
+            (LAPIC_REG_ICR_LOW, 0x0000_4608), // SIPI 2 (vector 0x08)
+        ];
+        assert_eq!(mock.write_len.get(), expected.len());
+        assert_eq!(&mock.writes.borrow()[..expected.len()], &expected);
+
+        // Broadcast 0xFF fails before any MMIO write.
+        let bcast = MockIcr {
+            writes: RefCell::new([(0, 0); 16]),
+            write_len: Cell::new(0),
+            always_busy: false,
+        };
+        assert_eq!(
+            send_init_sipi_sipi_with(&bcast, 0xFF, 0x8000, |_| {}),
+            Err(LapicError::InvalidDestApicId(0xFF))
+        );
+        assert_eq!(bcast.write_len.get(), 0);
+
+        // Busy ICR times out cleanly without issuing any write.
+        let busy = MockIcr {
+            writes: RefCell::new([(0, 0); 16]),
+            write_len: Cell::new(0),
+            always_busy: true,
+        };
+        assert_eq!(
+            send_init_sipi_sipi_with(&busy, 1, 0x8000, |_| {}),
+            Err(LapicError::IcrDeliveryTimeout)
+        );
+        assert_eq!(busy.write_len.get(), 0);
     }
 
     #[test]

@@ -2,12 +2,12 @@
 //! share-nothing per-core state (`HV05-smp-bringup`, design §3.1, §4.2, §7.3, §8).
 //!
 //! Host builds compile purely safe, `#![no_std]`, zero-heap logic so topology
-//! checks, per-core layout guarantees, and the AP `online` handshake are unit
-//! tested without bare-metal hardware.
+//! checks, per-core layout guarantees, the atomic CAS `CoreState` lifecycle,
+//! and the INIT-SIPI-SIPI protocol are unit tested without bare-metal hardware.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use crate::lapic::{startup_page_from_phys, LapicError};
+use crate::lapic::{send_init_sipi_sipi_with, startup_page_from_phys, IcrAccess, LapicError};
 pub use crate::partition_map::MAX_CORES;
 
 /// Fixed preemption quantum per core (`2 ms` in nanoseconds, design §4.2).
@@ -27,6 +27,9 @@ pub const CPUID_TOPO_LEVEL_INVALID: u32 = 0;
 
 /// Intel extended topology leaf `0xB` / `0x1F` level type for SMT.
 pub const CPUID_TOPO_LEVEL_SMT: u32 = 1;
+
+/// Intel extended topology leaf `0xB` / `0x1F` level type for Core (package logical count).
+pub const CPUID_TOPO_LEVEL_CORE: u32 = 2;
 
 /// Maximum subleaves scanned in Intel topology leaves `0xB` / `0x1F`.
 pub const MAX_TOPOLOGY_SUBLEAVES: u32 = 16;
@@ -69,6 +72,42 @@ impl CpuVendor {
     }
 }
 
+/// Verified `nosmt` topology summary extracted from `CPUID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NosmtTopology {
+    /// Logical threads per physical core (`1` when `nosmt` passes).
+    pub threads_per_core: u32,
+    /// Bit shift from `APIC ID` to physical core ID (`0` when `nosmt` passes).
+    pub smt_shift: u8,
+    /// Total logical processors reported at package/core scope (`>= 1`).
+    pub logical_cpus: u32,
+}
+
+/// Lifecycle state of a single physical CPU core stored atomically in [`PerCoreState`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreState {
+    /// Core has not been started.
+    Offline = 0,
+    /// BSP has configured the slot and is issuing INIT-SIPI-SIPI.
+    Starting = 1,
+    /// Core completed bring-up and published its distinct hardware APIC ID.
+    Online = 2,
+    /// Core bring-up failed (e.g., `nosmt`, ICR timeout, or AP check failure).
+    Failed = 3,
+}
+
+impl CoreState {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Offline,
+            1 => Self::Starting,
+            2 => Self::Online,
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// Error returned by SMP topology checks, trampoline validation, and AP startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmpError {
@@ -79,24 +118,54 @@ pub enum SmpError {
     },
     /// CPUID topology leaves are malformed, incomplete, or ambiguous with `HTT == 1`.
     AmbiguousTopology,
-    /// Requested logical core ID is `>= MAX_CORES`.
+    /// An APIC ID has nonzero SMT thread bits under `smt_shift`.
+    SmtSiblingApicId {
+        /// Offending Local APIC ID.
+        apic_id: u32,
+        /// SMT bit shift width from CPUID.
+        smt_shift: u8,
+    },
+    /// Two APIC IDs map to the same physical core ID (`apic_id >> smt_shift`).
+    DuplicateCoreId {
+        /// Colliding physical core ID.
+        core_id: u32,
+    },
+    /// Requested logical core ID is invalid (`>= MAX_CORES`, or `0` for AP startup).
     InvalidCoreId(u16),
-    /// Application Processor failed to signal `online` within the bounded timeout.
+    /// Attempted to start core `0` (BSP) as an AP.
+    InvalidTargetCore(u16),
+    /// Attempted to send INIT-SIPI-SIPI to the BSP's own APIC ID.
+    SelfSipi(u8),
+    /// Application Processor failed to signal `Online` within the bounded timeout.
     StartupTimeout {
         /// Logical core ID that failed to come online.
         core_id: u16,
         /// Target Local APIC ID.
         apic_id: u32,
     },
-    /// Attempted to start a core whose `online` flag is already set.
-    CoreAlreadyOnline(u16),
+    /// Application Processor explicitly transitioned to [`CoreState::Failed`].
+    CoreFailed {
+        /// Logical core ID that failed bring-up.
+        core_id: u16,
+        /// Target Local APIC ID.
+        apic_id: u32,
+    },
+    /// Attempted to start a core whose `state` was not [`CoreState::Offline`].
+    InvalidStateTransition {
+        /// Logical core ID.
+        core_id: u16,
+        /// Expected state before transition.
+        expected: CoreState,
+        /// Actual observed state.
+        actual: CoreState,
+    },
     /// Target APIC ID does not match the configured [`PerCoreState::apic_id`].
     ApicIdMismatch {
         /// Logical core ID.
         core_id: u16,
         /// Expected APIC ID stored in [`PerCoreState`].
         expected: u32,
-        /// Destination APIC ID passed to `start_ap`.
+        /// Actual destination or hardware-reported APIC ID.
         actual: u32,
     },
     /// Underlying Local APIC validation error.
@@ -109,18 +178,30 @@ impl From<LapicError> for SmpError {
     }
 }
 
+/// Sentinel stored in [`PerCoreState::reported_apic_id`] before a core reports in.
+pub const UNREPORTED_APIC_ID: u32 = u32::MAX;
+
 /// Cache-line-aligned, share-nothing per-core state (zero cross-core locks).
 ///
 /// Each element of `[PerCoreState; MAX_CORES]` occupies exactly one 64-byte
 /// cache line so concurrent updates on distinct cores never falsely share lines.
+///
+/// Concurrency protocol: the BSP writes non-atomic fields (`apic_id`, `hv_cr3`,
+/// `entry_area_pdpt_hpa`, `quantum_ns`) strictly before transitioning `state`
+/// from [`CoreState::Offline`] to [`CoreState::Starting`] and issuing
+/// INIT-SIPI-SIPI. Thereafter both BSP and AP hold only `&PerCoreState` and
+/// communicate strictly via `reported_apic_id` and atomic CAS transitions on
+/// `state` (`Offline -> Starting -> Online | Failed`).
 #[repr(C, align(64))]
 pub struct PerCoreState {
     /// Logical core identifier (`0..MAX_CORES`).
     pub core_id: u16,
-    /// Hardware Local APIC ID for this core.
+    /// Atomic [`CoreState`] lifecycle flag (`Offline -> Starting -> Online | Failed`).
+    pub state: AtomicU8,
+    /// Expected hardware Local APIC ID configured by BSP before startup.
     pub apic_id: u32,
-    /// Online handshake flag set with `Release` by the core and read with `Acquire`.
-    pub online: AtomicBool,
+    /// Hardware Local APIC ID published by the core itself via `Release` store.
+    pub reported_apic_id: AtomicU32,
     /// Physical address of this core's private hypervisor `CR3` root (`hv_cr3[c]`).
     pub hv_cr3: u64,
     /// Physical address of this core's supervisor entry-area `PDPT` frame.
@@ -143,8 +224,9 @@ impl PerCoreState {
     pub const fn new(core_id: u16) -> Self {
         Self {
             core_id,
+            state: AtomicU8::new(CoreState::Offline as u8),
             apic_id: 0,
-            online: AtomicBool::new(false),
+            reported_apic_id: AtomicU32::new(UNREPORTED_APIC_ID),
             hv_cr3: 0,
             entry_area_pdpt_hpa: 0,
             timer_ticks: AtomicU64::new(0),
@@ -152,22 +234,76 @@ impl PerCoreState {
         }
     }
 
-    /// Populates hardware identifiers and paging roots while keeping the core offline.
+    /// Populates hardware identifiers and paging roots while the core is offline.
     pub fn configure(&mut self, apic_id: u32, hv_cr3: u64, entry_area_pdpt_hpa: u64) {
         self.apic_id = apic_id;
         self.hv_cr3 = hv_cr3;
         self.entry_area_pdpt_hpa = entry_area_pdpt_hpa;
     }
 
-    /// Signals that this core has finished bring-up (`Release` ordering).
-    pub fn mark_online(&self) {
-        self.online.store(true, Ordering::Release);
+    /// Reads the current lifecycle [`CoreState`] (`Acquire` ordering).
+    #[must_use]
+    pub fn state(&self) -> CoreState {
+        CoreState::from_u8(self.state.load(Ordering::Acquire))
     }
 
-    /// Returns `true` if this core has published its online flag (`Acquire` ordering).
+    /// Atomically transitions `state` from `expected` to `new` (`AcqRel`/`Acquire`).
+    pub fn try_transition_state(
+        &self,
+        expected: CoreState,
+        new: CoreState,
+    ) -> Result<(), CoreState> {
+        self.state
+            .compare_exchange(
+                expected as u8,
+                new as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(CoreState::from_u8)
+    }
+
+    /// Publishes this core's hardware-observed APIC ID (`Release` ordering).
+    pub fn set_reported_apic_id(&self, apic_id: u32) {
+        self.reported_apic_id.store(apic_id, Ordering::Release);
+    }
+
+    /// Reads this core's hardware-observed APIC ID (`Acquire` ordering).
+    #[must_use]
+    pub fn reported_apic_id(&self) -> u32 {
+        self.reported_apic_id.load(Ordering::Acquire)
+    }
+
+    /// Transitions `Offline -> Starting` via atomic CAS before AP startup.
+    pub fn mark_starting(&self) -> Result<(), SmpError> {
+        self.try_transition_state(CoreState::Offline, CoreState::Starting)
+            .map_err(|actual| SmpError::InvalidStateTransition {
+                core_id: self.core_id,
+                expected: CoreState::Offline,
+                actual,
+            })
+    }
+
+    /// Transitions `Starting -> Online` via atomic CAS.
+    pub fn mark_online(&self) -> Result<(), SmpError> {
+        self.try_transition_state(CoreState::Starting, CoreState::Online)
+            .map_err(|actual| SmpError::InvalidStateTransition {
+                core_id: self.core_id,
+                expected: CoreState::Starting,
+                actual,
+            })
+    }
+
+    /// Transitions `Starting -> Failed` via atomic CAS (best-effort if already `Failed`).
+    pub fn mark_failed(&self) {
+        let _ = self.try_transition_state(CoreState::Starting, CoreState::Failed);
+    }
+
+    /// Returns `true` if this core has reached [`CoreState::Online`].
     #[must_use]
     pub fn is_online(&self) -> bool {
-        self.online.load(Ordering::Acquire)
+        self.state() == CoreState::Online
     }
 
     /// Increments this core's observed LAPIC timer tick counter and returns the new value.
@@ -194,21 +330,29 @@ pub const fn new_per_core_array() -> [PerCoreState; MAX_CORES] {
     out
 }
 
-/// Signals from an Application Processor that its local initialization completed.
-pub fn ap_signal_online(state: &PerCoreState) {
-    state.mark_online();
+/// Signals from an Application Processor that its local initialization completed,
+/// publishing its hardware-observed `hw_apic_id` before CAS `Starting -> Online`.
+pub fn ap_signal_online(state: &PerCoreState, hw_apic_id: u32) -> Result<(), SmpError> {
+    state.set_reported_apic_id(hw_apic_id);
+    state.mark_online()
 }
 
-/// Spins up to `max_spins` iterations waiting for `state.online` (`Acquire` load).
+/// Spins up to `max_spins` iterations waiting for `state` to reach [`CoreState::Online`].
 ///
-/// Returns `Err(SmpError::StartupTimeout)` if the AP does not come online within
-/// `max_spins` iterations.
+/// Returns early with [`SmpError::CoreFailed`] if the AP marks [`CoreState::Failed`],
+/// or [`SmpError::StartupTimeout`] if `max_spins` expires.
 pub fn wait_core_online(state: &PerCoreState, max_spins: u64) -> Result<(), SmpError> {
     for _ in 0..max_spins {
-        if state.is_online() {
-            return Ok(());
+        match state.state() {
+            CoreState::Online => return Ok(()),
+            CoreState::Failed => {
+                return Err(SmpError::CoreFailed {
+                    core_id: state.core_id,
+                    apic_id: state.apic_id,
+                });
+            }
+            CoreState::Offline | CoreState::Starting => core::hint::spin_loop(),
         }
-        core::hint::spin_loop();
     }
     Err(SmpError::StartupTimeout {
         core_id: state.core_id,
@@ -220,6 +364,59 @@ pub fn wait_core_online(state: &PerCoreState, max_spins: u64) -> Result<(), SmpE
 /// 4 KiB-aligned), returning its SIPI vector page index (`0..=255`).
 pub const fn validate_trampoline_addr(phys_addr: u64) -> Result<u8, LapicError> {
     startup_page_from_phys(phys_addr)
+}
+
+/// Verifies that `apic_id` has zero SMT thread bits under `smt_shift` and returns
+/// its physical core ID (`apic_id >> smt_shift`).
+pub const fn validate_apic_id_nosmt(apic_id: u32, smt_shift: u8) -> Result<u32, SmpError> {
+    if smt_shift >= 32 {
+        return Err(SmpError::AmbiguousTopology);
+    }
+    let mask = if smt_shift == 0 {
+        0
+    } else {
+        (1u32 << smt_shift) - 1
+    };
+    if (apic_id & mask) != 0 {
+        return Err(SmpError::SmtSiblingApicId { apic_id, smt_shift });
+    }
+    Ok(apic_id >> smt_shift)
+}
+
+/// Verifies that `bsp_apic_id` and `ap_apic_id` both pass [`validate_apic_id_nosmt`]
+/// and map to distinct physical core IDs, returning the AP's physical core ID.
+pub const fn verify_distinct_core_id(
+    bsp_apic_id: u32,
+    ap_apic_id: u32,
+    smt_shift: u8,
+) -> Result<u32, SmpError> {
+    let bsp_core = match validate_apic_id_nosmt(bsp_apic_id, smt_shift) {
+        Ok(id) => id,
+        Err(err) => return Err(err),
+    };
+    let ap_core = match validate_apic_id_nosmt(ap_apic_id, smt_shift) {
+        Ok(id) => id,
+        Err(err) => return Err(err),
+    };
+    if bsp_core == ap_core {
+        return Err(SmpError::DuplicateCoreId { core_id: ap_core });
+    }
+    Ok(ap_core)
+}
+
+/// Verifies that every APIC ID in `apic_ids` has zero SMT thread bits under
+/// `smt_shift` and maps to a strictly unique physical core ID (`apic_id >> smt_shift`).
+pub fn check_unique_core_ids(apic_ids: &[u32], smt_shift: u8) -> Result<(), SmpError> {
+    for (i, &apic_i) in apic_ids.iter().enumerate() {
+        let core_i = validate_apic_id_nosmt(apic_i, smt_shift)?;
+        for &apic_j in &apic_ids[..i] {
+            let core_j = validate_apic_id_nosmt(apic_j, smt_shift)?;
+            if core_i == core_j {
+                return Err(SmpError::DuplicateCoreId { core_id: core_i });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decodes `threads_per_core` from AMD `CPUID` leaf `0x8000_001E` `EBX`.
@@ -237,16 +434,22 @@ pub const fn check_amd_threads_per_core(ebx: u32) -> Result<u32, SmpError> {
     Ok(threads_per_core)
 }
 
-/// Inspects a single Intel extended topology leaf (`0xB` or `0x1F`) subleaf.
+/// Inspects a single Intel extended topology leaf (`0xB` or `0x1F`) subleaf
+/// using the architectural `EAX[4:0]` SMT shift width.
 ///
 /// Returns:
 /// - `Ok(None)` for valid non-SMT intermediate levels or the clean end sentinel.
-/// - `Ok(Some(1))` for a valid SMT level reporting exactly 1 thread per core.
-/// - `Err(SmpError::SmtEnabled)` if the SMT level reports `> 1` threads per core.
-/// - `Err(SmpError::AmbiguousTopology)` for malformed nonzero sentinel/SMT entries.
-pub const fn check_intel_topology_level(ebx: u32, ecx: u32) -> Result<Option<u32>, SmpError> {
+/// - `Ok(Some(0))` for a valid SMT level with `smt_shift == 0` (1 thread per core).
+/// - `Err(SmpError::SmtEnabled)` if `smt_shift > 0` (or `ebx > 1`).
+/// - `Err(SmpError::AmbiguousTopology)` for malformed nonzero sentinel or zero `ebx` SMT entries.
+pub const fn check_intel_topology_level(
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+) -> Result<Option<u8>, SmpError> {
     let level_type = (ecx >> 8) & 0xFF;
     let logical_processors = ebx & 0xFFFF;
+    let shift = (eax & 0x1F) as u8;
     match level_type {
         CPUID_TOPO_LEVEL_INVALID => {
             if logical_processors != 0 {
@@ -258,58 +461,65 @@ pub const fn check_intel_topology_level(ebx: u32, ecx: u32) -> Result<Option<u32
             if logical_processors == 0 {
                 return Err(SmpError::AmbiguousTopology);
             }
+            // Enforce architectural EAX[4:0] SMT shift (not diagnostic EBX[15:0]).
+            if shift > 0 {
+                return Err(SmpError::SmtEnabled {
+                    threads_per_core: 1u32 << shift,
+                });
+            }
             if logical_processors > 1 {
                 return Err(SmpError::SmtEnabled {
                     threads_per_core: logical_processors,
                 });
             }
-            Ok(Some(logical_processors))
+            Ok(Some(shift))
         }
         _ => Ok(None),
     }
 }
 
-fn scan_intel_topology_leaf<F>(leaf: u32, cpuid: &mut F) -> Result<Option<u32>, SmpError>
+fn scan_intel_topology_leaf<F>(leaf: u32, cpuid: &mut F) -> Result<Option<(u8, u32)>, SmpError>
 where
     F: FnMut(u32, u32) -> CpuidResult,
 {
-    let mut found_smt: Option<u32> = None;
+    let mut found_smt_shift: Option<u8> = None;
+    let mut logical_cpus: u32 = 1;
     let mut saw_any_level = false;
 
     for subleaf in 0..MAX_TOPOLOGY_SUBLEAVES {
         let res = cpuid(leaf, subleaf);
         let level_type = (res.ecx >> 8) & 0xFF;
         if level_type == CPUID_TOPO_LEVEL_INVALID {
-            let _ = check_intel_topology_level(res.ebx, res.ecx)?;
+            let _ = check_intel_topology_level(res.eax, res.ebx, res.ecx)?;
             if !saw_any_level {
                 return Ok(None);
             }
-            return found_smt.map_or(Err(SmpError::AmbiguousTopology), |t| Ok(Some(t)));
+            return found_smt_shift.map_or(Err(SmpError::AmbiguousTopology), |shift| {
+                Ok(Some((shift, logical_cpus)))
+            });
         }
         saw_any_level = true;
-        if let Some(threads) = check_intel_topology_level(res.ebx, res.ecx)? {
-            if found_smt.is_some() {
+        if let Some(shift) = check_intel_topology_level(res.eax, res.ebx, res.ecx)? {
+            if found_smt_shift.is_some() {
                 return Err(SmpError::AmbiguousTopology);
             }
-            found_smt = Some(threads);
+            found_smt_shift = Some(shift);
+        }
+        if level_type == CPUID_TOPO_LEVEL_CORE {
+            let count = res.ebx & 0xFFFF;
+            if count > logical_cpus {
+                logical_cpus = count;
+            }
         }
     }
 
     Err(SmpError::AmbiguousTopology)
 }
 
-/// Enforces `nosmt` (`threads_per_core == 1`) using the supplied `cpuid(leaf, subleaf)`
-/// query function.
-///
-/// Checks:
-/// - Leaf `0x1` `EDX[28]` (`HTT`): if `0`, SMT is unsupported/disabled and returns `Ok(1)`.
-/// - Intel (or fallback when `HTT == 1`): leaf `0x1F` preferred over leaf `0xB`,
-///   checking level-type `1` (SMT) logical processors per core.
-/// - AMD: leaf `0x8000_001E` (`EBX[15:8] + 1` threads per core).
-///
-/// Malformed or ambiguous nonzero topology leaves fail closed with
-/// [`SmpError::AmbiguousTopology`] without panicking.
-pub fn verify_nosmt_with<F>(mut cpuid: F) -> Result<u32, SmpError>
+/// Enforces `nosmt` (`threads_per_core == 1`, `smt_shift == 0`) using the
+/// supplied `cpuid(leaf, subleaf)` query function and returns the full
+/// [`NosmtTopology`] summary.
+pub fn verify_nosmt_topology_with<F>(mut cpuid: F) -> Result<NosmtTopology, SmpError>
 where
     F: FnMut(u32, u32) -> CpuidResult,
 {
@@ -322,9 +532,14 @@ where
     let vendor = CpuVendor::from_cpuid0(leaf0.ebx, leaf0.ecx, leaf0.edx);
     let leaf1 = cpuid(1, 0);
     if (leaf1.edx & CPUID_LEAF1_EDX_HTT) == 0 {
-        return Ok(1);
+        return Ok(NosmtTopology {
+            threads_per_core: 1,
+            smt_shift: 0,
+            logical_cpus: 1,
+        });
     }
 
+    let leaf1_logical = ((leaf1.ebx >> 16) & 0xFF).max(1);
     let max_ext = cpuid(0x8000_0000, 0).eax;
     let has_topoext = if max_ext >= 0x8000_0001 {
         (cpuid(0x8000_0001, 0).ecx & CPUID_EXT1_ECX_TOPOEXT) != 0
@@ -335,7 +550,12 @@ where
     if vendor == CpuVendor::Amd {
         if has_topoext && max_ext >= 0x8000_001E {
             let ext1e = cpuid(0x8000_001E, 0);
-            return check_amd_threads_per_core(ext1e.ebx);
+            let threads = check_amd_threads_per_core(ext1e.ebx)?;
+            return Ok(NosmtTopology {
+                threads_per_core: threads,
+                smt_shift: 0,
+                logical_cpus: leaf1_logical,
+            });
         }
         // Reject conservatively when HTT=1 on AMD without TOPOEXT / leaf 0x8000_001E.
         return Err(SmpError::AmbiguousTopology);
@@ -343,23 +563,88 @@ where
 
     // Prefer Intel V2 Extended Topology leaf 0x1F, falling back to leaf 0xB.
     if max_basic >= 0x1F {
-        if let Some(threads) = scan_intel_topology_leaf(0x1F, &mut cpuid)? {
-            return Ok(threads);
+        if let Some((smt_shift, logical_cpus)) = scan_intel_topology_leaf(0x1F, &mut cpuid)? {
+            return Ok(NosmtTopology {
+                threads_per_core: 1u32 << smt_shift,
+                smt_shift,
+                logical_cpus,
+            });
         }
     }
     if max_basic >= 0x0B {
-        if let Some(threads) = scan_intel_topology_leaf(0x0B, &mut cpuid)? {
-            return Ok(threads);
+        if let Some((smt_shift, logical_cpus)) = scan_intel_topology_leaf(0x0B, &mut cpuid)? {
+            return Ok(NosmtTopology {
+                threads_per_core: 1u32 << smt_shift,
+                smt_shift,
+                logical_cpus,
+            });
         }
     }
 
     // For non-Intel vendors that advertise TOPOEXT and expose leaf 0x8000_001E, check it as well.
     if vendor == CpuVendor::Other && has_topoext && max_ext >= 0x8000_001E {
         let ext1e = cpuid(0x8000_001E, 0);
-        return check_amd_threads_per_core(ext1e.ebx);
+        let threads = check_amd_threads_per_core(ext1e.ebx)?;
+        return Ok(NosmtTopology {
+            threads_per_core: threads,
+            smt_shift: 0,
+            logical_cpus: leaf1_logical,
+        });
     }
 
     Err(SmpError::AmbiguousTopology)
+}
+
+/// Enforces `nosmt` (`threads_per_core == 1`) using the supplied `cpuid(leaf, subleaf)`
+/// query function.
+pub fn verify_nosmt_with<F>(cpuid: F) -> Result<u32, SmpError>
+where
+    F: FnMut(u32, u32) -> CpuidResult,
+{
+    verify_nosmt_topology_with(cpuid).map(|t| t.threads_per_core)
+}
+
+/// Host-testable AP bring-up driver enforcing target-core, `0xFF`, BSP self-SIPI,
+/// `APIC ID` match, atomic `Offline -> Starting` CAS, `Release` fence,
+/// INIT-SIPI-SIPI delivery, and bounded `Online | Failed` wait.
+pub fn start_ap_with<A: IcrAccess + ?Sized, D: FnMut(u64)>(
+    access: &A,
+    state: &PerCoreState,
+    bsp_apic_id: u8,
+    dest_apic_id: u8,
+    trampoline_phys_addr: u64,
+    max_spins: u64,
+    delay: D,
+) -> Result<(), SmpError> {
+    let _ = validate_trampoline_addr(trampoline_phys_addr)?;
+    if state.core_id == 0 {
+        return Err(SmpError::InvalidTargetCore(state.core_id));
+    }
+    if dest_apic_id == crate::lapic::XAPIC_BROADCAST_ID {
+        return Err(SmpError::Lapic(LapicError::InvalidDestApicId(dest_apic_id)));
+    }
+    if dest_apic_id == bsp_apic_id {
+        return Err(SmpError::SelfSipi(dest_apic_id));
+    }
+    let actual_apic_id = u32::from(dest_apic_id);
+    if state.apic_id != actual_apic_id {
+        return Err(SmpError::ApicIdMismatch {
+            core_id: state.core_id,
+            expected: state.apic_id,
+            actual: actual_apic_id,
+        });
+    }
+
+    state.mark_starting()?;
+    // Ensure non-volatile PerCoreState::configure stores are visible before the ICR MMIO writes.
+    core::sync::atomic::fence(Ordering::Release);
+
+    if let Err(err) = send_init_sipi_sipi_with(access, dest_apic_id, trampoline_phys_addr, delay) {
+        state.mark_failed();
+        return Err(SmpError::Lapic(err));
+    }
+
+    wait_core_online(state, max_spins)
 }
 
 /// Executes the architectural `CPUID(leaf, subleaf)` instruction on bare-metal x86-64.
@@ -375,6 +660,12 @@ pub fn cpuid_count(leaf: u32, subleaf: u32) -> CpuidResult {
     }
 }
 
+/// Enforces `nosmt` against the live CPU via `CPUID` and returns the topology summary.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn verify_nosmt_topology() -> Result<NosmtTopology, SmpError> {
+    verify_nosmt_topology_with(cpuid_count)
+}
+
 /// Enforces `nosmt` against the live CPU via `CPUID`.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn verify_nosmt() -> Result<u32, SmpError> {
@@ -383,31 +674,29 @@ pub fn verify_nosmt() -> Result<u32, SmpError> {
 
 /// Issues the INIT-SIPI-SIPI sequence targeting an AP's validated real-mode
 /// trampoline page (`< 1 MiB`, 4 KiB-aligned) and waits for it to publish
-/// `state.online` via [`ap_signal_online`].
+/// `CoreState::Online` via [`ap_signal_online`].
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn start_ap(
     lapic: &crate::lapic::Lapic,
     state: &PerCoreState,
+    bsp_apic_id: u8,
     dest_apic_id: u8,
     trampoline_phys_addr: u64,
     max_spins: u64,
 ) -> Result<(), SmpError> {
-    let _ = validate_trampoline_addr(trampoline_phys_addr)?;
-    if state.is_online() {
-        return Err(SmpError::CoreAlreadyOnline(state.core_id));
-    }
-    let actual_apic_id = u32::from(dest_apic_id);
-    if state.apic_id != actual_apic_id {
-        return Err(SmpError::ApicIdMismatch {
-            core_id: state.core_id,
-            expected: state.apic_id,
-            actual: actual_apic_id,
-        });
-    }
-    // Ensure non-volatile PerCoreState::configure stores are visible before the ICR MMIO writes.
-    core::sync::atomic::fence(Ordering::Release);
-    lapic.send_init_sipi_sipi(dest_apic_id, trampoline_phys_addr)?;
-    wait_core_online(state, max_spins)
+    start_ap_with(
+        lapic,
+        state,
+        bsp_apic_id,
+        dest_apic_id,
+        trampoline_phys_addr,
+        max_spins,
+        |iters| {
+            for _ in 0..iters {
+                core::hint::spin_loop();
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -430,13 +719,15 @@ mod tests {
         assert_eq!(HOST_QUANTUM_NS, 2_000_000);
         assert_eq!(align_of::<PerCoreState>(), 64);
         assert_eq!(size_of::<PerCoreState>(), 64);
-        assert_eq!(size_of::<PerCoreState>() % 64, 0);
+        assert!(size_of::<PerCoreState>().is_multiple_of(64));
 
         let cores = new_per_core_array();
         assert_eq!(cores.len(), MAX_CORES);
         for (idx, core) in cores.iter().enumerate() {
             assert_eq!(usize::from(core.core_id), idx);
+            assert_eq!(core.state(), CoreState::Offline);
             assert!(!core.is_online());
+            assert_eq!(core.reported_apic_id(), UNREPORTED_APIC_ID);
             assert_eq!(core.quantum_ns, HOST_QUANTUM_NS);
             assert_eq!(core.timer_ticks(), 0);
         }
@@ -453,30 +744,85 @@ mod tests {
     }
 
     #[test]
-    fn ap_online_handshake_and_timeout() {
+    fn ap_cas_handshake_and_rejections() {
+        struct NoopIcr;
+        impl IcrAccess for NoopIcr {
+            fn read_reg(&self, _offset: u32) -> u32 {
+                0
+            }
+            fn write_reg(&self, _offset: u32, _value: u32) {}
+        }
+
+        let mut core0 = PerCoreState::new(0);
+        core0.configure(0, 0x0020_0000, 0x0020_1000);
+        assert_eq!(
+            start_ap_with(&NoopIcr, &core0, 0, 1, 0x8000, 8, |_| {}),
+            Err(SmpError::InvalidTargetCore(0))
+        );
+
         let mut core1 = PerCoreState::new(1);
         core1.configure(1, 0x0020_0000, 0x0020_1000);
-        assert_eq!(core1.apic_id, 1);
-        assert!(!core1.is_online());
         assert_eq!(
-            wait_core_online(&core1, 16),
+            start_ap_with(&NoopIcr, &core1, 0, 0xFF, 0x8000, 8, |_| {}),
+            Err(SmpError::Lapic(LapicError::InvalidDestApicId(0xFF)))
+        );
+        assert_eq!(
+            start_ap_with(&NoopIcr, &core1, 1, 1, 0x8000, 8, |_| {}),
+            Err(SmpError::SelfSipi(1))
+        );
+        assert_eq!(
+            start_ap_with(&NoopIcr, &core1, 0, 2, 0x8000, 8, |_| {}),
+            Err(SmpError::ApicIdMismatch {
+                core_id: 1,
+                expected: 1,
+                actual: 2
+            })
+        );
+
+        // Offline -> Starting -> timeout while still Starting.
+        assert_eq!(
+            start_ap_with(&NoopIcr, &core1, 0, 1, 0x8000, 8, |_| {}),
             Err(SmpError::StartupTimeout {
                 core_id: 1,
                 apic_id: 1
             })
         );
+        assert_eq!(core1.state(), CoreState::Starting);
+        // Re-starting while Starting is rejected by CAS.
+        assert_eq!(
+            start_ap_with(&NoopIcr, &core1, 0, 1, 0x8000, 8, |_| {}),
+            Err(SmpError::InvalidStateTransition {
+                core_id: 1,
+                expected: CoreState::Offline,
+                actual: CoreState::Starting
+            })
+        );
 
-        ap_signal_online(&core1);
+        assert_eq!(ap_signal_online(&core1, 1), Ok(()));
         assert!(core1.is_online());
+        assert_eq!(core1.reported_apic_id(), 1);
         assert_eq!(wait_core_online(&core1, 1), Ok(()));
         assert_eq!(core1.record_timer_tick(), 1);
         assert_eq!(core1.record_timer_tick(), 2);
         assert_eq!(core1.timer_ticks(), 2);
+
+        // Starting -> Failed surfaces CoreFailed immediately.
+        let mut core2 = PerCoreState::new(2);
+        core2.configure(2, 0x0020_0000, 0x0020_2000);
+        assert_eq!(core2.mark_starting(), Ok(()));
+        core2.mark_failed();
+        assert_eq!(
+            wait_core_online(&core2, 16),
+            Err(SmpError::CoreFailed {
+                core_id: 2,
+                apic_id: 2
+            })
+        );
     }
 
     #[test]
     fn nosmt_passes_when_htt_is_zero() {
-        let res = verify_nosmt_with(|leaf, _sub| match leaf {
+        let res = verify_nosmt_topology_with(|leaf, _sub| match leaf {
             0 => CpuidResult {
                 eax: 0x0B,
                 ebx: INTEL_EBX,
@@ -489,14 +835,79 @@ mod tests {
             },
             _ => CpuidResult::default(),
         });
-        assert_eq!(res, Ok(1));
+        assert_eq!(
+            res,
+            Ok(NosmtTopology {
+                threads_per_core: 1,
+                smt_shift: 0,
+                logical_cpus: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn nosmt_intel_uses_eax_smt_shift_and_checks_unique_core_ids() {
+        // EAX[4:0] = 1 with diagnostic EBX = 1 MUST still reject as SMT enabled.
+        let shift_nonzero_ebx_one = verify_nosmt_with(|leaf, sub| match (leaf, sub) {
+            (0, 0) => CpuidResult {
+                eax: 0x1F,
+                ebx: INTEL_EBX,
+                ecx: INTEL_ECX,
+                edx: INTEL_EDX,
+            },
+            (1, 0) => CpuidResult {
+                edx: CPUID_LEAF1_EDX_HTT,
+                ebx: 4 << 16,
+                ..CpuidResult::default()
+            },
+            (0x1F, 0) => CpuidResult {
+                eax: 1, // SMT shift = 1 (2 APIC ID slots per core)
+                ebx: 1, // diagnostic count misleadingly 1
+                ecx: CPUID_TOPO_LEVEL_SMT << 8,
+                edx: 0,
+            },
+            (0x1F, 1) => CpuidResult {
+                eax: 2,
+                ebx: 2,
+                ecx: (CPUID_TOPO_LEVEL_CORE << 8) | 1,
+                edx: 0,
+            },
+            _ => CpuidResult::default(),
+        });
+        assert_eq!(
+            shift_nonzero_ebx_one,
+            Err(SmpError::SmtEnabled {
+                threads_per_core: 2
+            })
+        );
+
+        // APIC ID masking and unique physical core ID verification under smt_shift = 0 and 1.
+        assert_eq!(validate_apic_id_nosmt(0, 0), Ok(0));
+        assert_eq!(validate_apic_id_nosmt(1, 0), Ok(1));
+        assert_eq!(verify_distinct_core_id(0, 1, 0), Ok(1));
+        assert_eq!(
+            verify_distinct_core_id(1, 1, 0),
+            Err(SmpError::DuplicateCoreId { core_id: 1 })
+        );
+        assert_eq!(check_unique_core_ids(&[0, 2, 4], 1), Ok(()));
+        assert_eq!(
+            check_unique_core_ids(&[0, 1], 1),
+            Err(SmpError::SmtSiblingApicId {
+                apic_id: 1,
+                smt_shift: 1
+            })
+        );
+        assert_eq!(
+            check_unique_core_ids(&[2, 2], 1),
+            Err(SmpError::DuplicateCoreId { core_id: 1 })
+        );
     }
 
     #[test]
     fn nosmt_intel_leaf_b_and_1f_accept_smt1_and_reject_smt2() {
         for &topo_leaf in &[0x0B_u32, 0x1F_u32] {
-            // SMT = 1 passes.
-            let pass = verify_nosmt_with(|leaf, sub| match (leaf, sub) {
+            // SMT = 1 passes and extracts package core count.
+            let pass = verify_nosmt_topology_with(|leaf, sub| match (leaf, sub) {
                 (0, 0) => CpuidResult {
                     eax: 0x1F,
                     ebx: INTEL_EBX,
@@ -517,12 +928,20 @@ mod tests {
                 (l, 1) if l == topo_leaf => CpuidResult {
                     eax: 2,
                     ebx: 4,
-                    ecx: (2 << 8) | 1,
+                    ecx: (CPUID_TOPO_LEVEL_CORE << 8) | 1,
                     edx: 0,
                 },
                 _ => CpuidResult::default(),
             });
-            assert_eq!(pass, Ok(1), "leaf {topo_leaf:#x} SMT=1 should pass");
+            assert_eq!(
+                pass,
+                Ok(NosmtTopology {
+                    threads_per_core: 1,
+                    smt_shift: 0,
+                    logical_cpus: 4,
+                }),
+                "leaf {topo_leaf:#x} SMT=1 should pass"
+            );
 
             // SMT = 2 rejects.
             let reject = verify_nosmt_with(|leaf, sub| match (leaf, sub) {
@@ -546,7 +965,7 @@ mod tests {
                 (l, 1) if l == topo_leaf => CpuidResult {
                     eax: 2,
                     ebx: 4,
-                    ecx: (2 << 8) | 1,
+                    ecx: (CPUID_TOPO_LEVEL_CORE << 8) | 1,
                     edx: 0,
                 },
                 _ => CpuidResult::default(),
@@ -607,12 +1026,12 @@ mod tests {
     fn nosmt_malformed_or_ambiguous_leaves_fail_closed() {
         // Intel SMT level with 0 logical processors.
         assert_eq!(
-            check_intel_topology_level(0, CPUID_TOPO_LEVEL_SMT << 8),
+            check_intel_topology_level(0, 0, CPUID_TOPO_LEVEL_SMT << 8),
             Err(SmpError::AmbiguousTopology)
         );
         // Intel invalid sentinel with nonzero logical processors.
         assert_eq!(
-            check_intel_topology_level(2, CPUID_TOPO_LEVEL_INVALID << 8),
+            check_intel_topology_level(0, 2, CPUID_TOPO_LEVEL_INVALID << 8),
             Err(SmpError::AmbiguousTopology)
         );
         // Duplicate SMT subleaf fails closed.
@@ -628,6 +1047,7 @@ mod tests {
                 ..CpuidResult::default()
             },
             (0x0B, 0) | (0x0B, 1) => CpuidResult {
+                eax: 0,
                 ebx: 1,
                 ecx: CPUID_TOPO_LEVEL_SMT << 8,
                 ..CpuidResult::default()
@@ -665,8 +1085,9 @@ mod tests {
                 ..CpuidResult::default()
             },
             0x0B => CpuidResult {
+                eax: 0,
                 ebx: 1,
-                ecx: 2 << 8, // core level forever
+                ecx: CPUID_TOPO_LEVEL_CORE << 8,
                 ..CpuidResult::default()
             },
             _ => CpuidResult::default(),
