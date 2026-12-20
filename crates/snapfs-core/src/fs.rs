@@ -1,11 +1,14 @@
 //! Value-passing [`FsOps`] filesystem interface over a single mounted SnapFS
-//! dataset (`docs/skyuos-design.md` §§4, 6.1–6.3).
+//! dataset (`docs/skyuos-design.md` §§4, 6.1–6.4, 6.6, 7.1).
 //!
-//! This module wraps [`Pool`], [`dir`], [`crate::cow`], and [`crate::tree`] into a clean
-//! value-passing surface consumed by `linux-abi` (`LX06`) and host tools
-//! (`FS28`). Until `FS19` moves durability onto the intent log,
-//! [`FsOps::fsync`] commits a TXG through the four-phase `FS11` commit path
-//! (`tree blocks -> FLUSH -> uberblock -> FLUSH`).
+//! This module wraps [`Pool`], [`IntentLogWriter`], [`dir`], [`crate::cow`],
+//! and [`crate::tree`] into a clean value-passing surface consumed by
+//! `linux-abi` (`LX06`) and host tools (`FS28`). [`FsOps::fsync`] coalesces
+//! pending dirty writes (targeting 64–256 KiB extents) and metadata mutations
+//! into a single sequence-numbered [`IntentLogWriter::append_group`] with one
+//! covering `FLUSH`. Oversized records (> half ring) and full-ring conditions
+//! force a four-phase `FS11` TXG commit (`tree blocks -> FLUSH -> uberblock ->
+//! FLUSH`).
 //!
 //! ## Caller & Failure Contract
 //!
@@ -17,18 +20,22 @@
 //!   and checks [`MAX_PATH_LEN`] (`4096`) and [`MAX_DIR_NAME_LEN`] (`255`).
 //! - Canonical SnapFS directories do not store `"."` or `".."` entries on disk;
 //!   [`FsOps::readdir`] returns sorted child entries via [`dir::ReaddirPage`].
-//! - Any I/O error during a mutating operation or [`FsOps::fsync`] /
-//!   [`FsOps::sync`] permanently transitions the underlying [`Pool`] to
-//!   [`VolumeState::Failed`]. Subsequent mutations return
-//!   [`FsError::VolumeFailed`] until the volume is reopened from disk.
+//! - Any I/O error during a mutating operation, intent-log append, ring zero,
+//!   key rotation, or [`FsOps::fsync`] / [`FsOps::sync`] permanently transitions
+//!   the underlying [`Pool`] to [`VolumeState::Failed`]. Subsequent mutations
+//!   return [`FsError::VolumeFailed`] until the volume is reopened from disk.
 //! - Non-I/O failures (e.g., [`FsError::NoSpace`], [`FsError::AlreadyExists`],
-//!   [`FsError::DirectoryNotEmpty`]) roll back same-TXG allocations and leave
-//!   the pool [`VolumeState::Clean`].
-//! - Until `FS12` (send holds) and `FS19` (intent log) integrate the full
-//!   release path, [`SnapFs`] defaults to `auto_drain_deferred_frees = true`,
-//!   draining unprotected prior-TXG `TxgCommitResult::freed` blocks into
-//!   `allocatable` immediately after a durable `commit_txg`. Snapshot-protected
-//!   blocks (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
+//!   [`FsError::DirectoryNotEmpty`]) roll back same-TXG allocations and pending
+//!   intent-log entries, leaving the pool [`VolumeState::Clean`].
+//! - [`SnapFs::open`] replays the valid contiguous intent-log prefix via
+//!   [`replay_intent_log`] (`FS18`). Use [`SnapFs::open_with_session_key`] (or
+//!   call [`SnapFs::rotate_log_key`]) to checkpoint replayed state and commit a
+//!   fresh per-session `log_key` before appending new intent-log records (§6.4).
+//! - Until `FS12` integrates send holds directly into `SnapFs`,
+//!   `auto_drain_deferred_frees` defaults to `true`, draining unprotected
+//!   prior-TXG `TxgCommitResult::freed` blocks into `allocatable` immediately
+//!   after a durable `commit_txg`. Snapshot-protected blocks
+//!   (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -42,11 +49,19 @@ use crate::dir::{
     self, DirEntry, DirEntryKind, DirError, DirFailure, ReaddirPage, MAX_DIR_NAME_LEN,
 };
 use crate::dnode::{max_blocks_for_nlevels, Dnode, MAX_NLEVELS};
+use crate::fsync::{
+    coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
+    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES,
+};
+use crate::intent_log::{
+    AppendOutcome, GroupAppendSummary, IntentLogError, IntentLogWriter, LogAppendEntry,
+};
+use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError};
 use crate::tree::{read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
-use crate::uberblock::{ObjectType, PoolLayout};
+use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
 
 /// Maximum accepted pathname length in bytes (Linux `PATH_MAX`).
 pub const MAX_PATH_LEN: usize = 4096;
@@ -202,6 +217,10 @@ pub enum FsError {
     Tree(TreeError),
     /// Wrapped [`CowError`] for lower-level CoW errors.
     Cow(CowError),
+    /// Wrapped [`IntentLogError`] for intent-log failures.
+    IntentLog(IntentLogError),
+    /// Wrapped [`IntentOpCodecError`] for intent-log payload codec errors.
+    IntentOpCodec(IntentOpCodecError),
 }
 
 impl FsError {
@@ -215,8 +234,17 @@ impl FsError {
             Self::ObjSet(err) => objset_error_is_io(err),
             Self::Tree(TreeError::Io(_)) => true,
             Self::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_))) => true,
+            Self::IntentLog(err) => intent_log_error_is_io(err),
             _ => false,
         }
+    }
+}
+
+const fn intent_log_error_is_io(err: &IntentLogError) -> bool {
+    match err {
+        IntentLogError::Io(_) | IntentLogError::VolumeFailed => true,
+        IntentLogError::Txg(txg) => txg.is_io_error(),
+        _ => false,
     }
 }
 
@@ -257,6 +285,8 @@ impl fmt::Display for FsError {
             Self::ObjSet(err) => write!(f, "filesystem ObjSet error: {err}"),
             Self::Tree(err) => write!(f, "filesystem tree error: {err}"),
             Self::Cow(err) => write!(f, "filesystem CoW error: {err}"),
+            Self::IntentLog(err) => write!(f, "filesystem intent-log error: {err}"),
+            Self::IntentOpCodec(err) => write!(f, "filesystem intent-op codec error: {err}"),
         }
     }
 }
@@ -343,12 +373,31 @@ impl From<TxgError> for FsError {
             TxgError::VolumeFailed => Self::VolumeFailed,
             TxgError::Alloc(AllocError::NoSpace { .. }) => Self::NoSpace,
             TxgError::Alloc(AllocError::Io(io)) => Self::from(io),
+            TxgError::Uberblock(UberblockError::Io(io)) => Self::from(io),
             TxgError::ObjSet(obj) => Self::from(obj),
             TxgError::Io(io) => Self::from(io),
             TxgError::Tree(tree) => Self::from(tree),
             TxgError::Cow(cow) => Self::from(cow),
             other => Self::Txg(other),
         }
+    }
+}
+
+impl From<IntentLogError> for FsError {
+    fn from(err: IntentLogError) -> Self {
+        match err {
+            IntentLogError::VolumeFailed => Self::VolumeFailed,
+            IntentLogError::Io(io) => Self::from(io),
+            IntentLogError::Txg(txg) => Self::from(txg),
+            other => Self::IntentLog(other),
+        }
+    }
+}
+
+impl From<IntentOpCodecError> for FsError {
+    #[inline]
+    fn from(err: IntentOpCodecError) -> Self {
+        Self::IntentOpCodec(err)
     }
 }
 
@@ -561,10 +610,14 @@ pub trait FsOps {
         max_entries: usize,
     ) -> Result<ReaddirPage, FsError>;
 
-    /// Persists prior mutations durably for `handle`.
+    /// Persists prior mutations durably for `handle` via the intent log
+    /// (coalescing extents and appending a contiguous sequence-numbered group),
+    /// forcing a four-phase TXG commit when an entry exceeds half the ring,
+    /// when the ring is full, or when no session `log_key` is committed yet.
     ///
-    /// Until `FS19` moves this onto the intent log, `fsync` commits a TXG via
-    /// the four-phase `FS11` commit barrier.
+    /// Returns [`TxgCommitResult`] with `wrote_uberblock == false` when durable
+    /// via the intent log (or clean no-op) and `wrote_uberblock == true` when
+    /// a TXG commit executed.
     fn fsync(&mut self, handle: ObjHandle, now_ns: u64) -> Result<TxgCommitResult, FsError>;
 
     /// Commits all pending dataset mutations as a durable TXG (no-op if clean).
@@ -690,13 +743,21 @@ enum PostDirStep {
 }
 
 /// Mounted single-dataset SnapFS instance implementing [`FsOps`] over a
-/// [`Pool`] and [`BlockIo`] device `D`.
+/// [`Pool`], [`IntentLogWriter`], and [`BlockIo`] device `D`.
 pub struct SnapFs<D: BlockIo> {
     pool: Pool,
     io: D,
+    writer: IntentLogWriter,
     root_handle: ObjHandle,
     try_lz4: bool,
     auto_drain_deferred_frees: bool,
+    coalesce_max_bytes: usize,
+    pending_log_ops: Vec<IntentOp>,
+    /// `true` when `pool.is_dirty()` reflects only mutations already durable in
+    /// the intent log (so a repeated clean `fsync` is a zero-I/O no-op).
+    log_covers_dirty: bool,
+    last_fsync_summary: Option<GroupAppendSummary>,
+    last_replay_stop_reason: Option<ReplayStopReason>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -705,17 +766,22 @@ impl<D: BlockIo> fmt::Debug for SnapFs<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapFs")
             .field("pool", &self.pool)
+            .field("writer", &self.writer)
             .field("root_handle", &self.root_handle)
             .field("try_lz4", &self.try_lz4)
             .field("auto_drain_deferred_frees", &self.auto_drain_deferred_frees)
+            .field("coalesce_max_bytes", &self.coalesce_max_bytes)
+            .field("pending_log_ops_len", &self.pending_log_ops.len())
+            .field("log_covers_dirty", &self.log_covers_dirty)
+            .field("last_replay_stop_reason", &self.last_replay_stop_reason)
             .finish()
     }
 }
 
 impl<D: BlockIo> SnapFs<D> {
     /// Formats a new empty SnapFS dataset over `io`, allocates its root
-    /// directory (`nlink = 2`, mode [`DEFAULT_ROOT_MODE`]), and durably commits
-    /// TXG 1.
+    /// directory (`nlink = 2`, mode [`DEFAULT_ROOT_MODE`]), zeroes and flushes
+    /// the intent-log ring, and durably commits TXG 1 with non-zero `log_key`.
     pub fn format(
         mut io: D,
         layout: PoolLayout,
@@ -737,26 +803,37 @@ impl<D: BlockIo> SnapFs<D> {
         root_dnode.nlink = 2;
         pool.update_dnode(&mut io, root_handle, root_dnode)?;
         pool.set_root_dir(&mut io, root_handle)?;
-        let res = pool.commit_txg(&mut io, now_ns, try_lz4, true)?;
-        if res.wrote_uberblock && !res.freed.is_empty() {
-            pool.drain_deferred_frees(&res.freed)?;
-        }
+        let mut writer = IntentLogWriter::new(layout, 0, 0)?;
+        writer.rotate_and_commit_log_key(&mut pool, &mut io, log_key, now_ns, try_lz4)?;
         Ok(Self {
             pool,
             io,
+            writer,
             root_handle,
             try_lz4,
             auto_drain_deferred_frees: true,
+            coalesce_max_bytes: COALESCE_MAX_EXTENT_BYTES,
+            pending_log_ops: Vec::new(),
+            log_covers_dirty: false,
+            last_fsync_summary: None,
+            last_replay_stop_reason: None,
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
     }
 
-    /// Opens an existing SnapFS dataset from the newest valid uberblock.
+    /// Opens an existing SnapFS dataset from the newest valid uberblock and
+    /// replays the valid contiguous intent-log prefix via
+    /// [`replay_intent_log`] (`FS18`).
     ///
     /// Returns `Ok(None)` when no valid uberblock exists and `min_txg` permits
     /// it. Rejects datasets whose `root_dir_id` is unset or does not refer to a
     /// live directory.
+    ///
+    /// Per §6.4, the session `log_key` is **not** marked committed on `open`:
+    /// reads immediately observe all replayed operations, and subsequent
+    /// `fsync` calls force a full TXG commit until [`Self::rotate_log_key`]
+    /// commits a fresh session key (or use [`Self::open_with_session_key`]).
     pub fn open(
         mut io: D,
         layout: PoolLayout,
@@ -779,21 +856,118 @@ impl<D: BlockIo> SnapFs<D> {
             return Err(FsError::NotDirectory);
         }
         let root_handle = ObjHandle::new(root_id, root_dnode.generation);
-        Ok(Some(Self {
+        let ub = pool
+            .last_uberblock()
+            .cloned()
+            .ok_or(FsError::InvalidArgument)?;
+        let replay = replay_intent_log(&mut io, &layout, &ub)?;
+        let stop_reason = replay.stop_reason;
+        let had_records = !replay.is_empty();
+        let writer = replay.into_writer(layout)?;
+
+        let mut fs = Self {
             pool,
             io,
+            writer,
             root_handle,
             try_lz4,
             auto_drain_deferred_frees: true,
+            coalesce_max_bytes: COALESCE_MAX_EXTENT_BYTES,
+            pending_log_ops: Vec::new(),
+            log_covers_dirty: had_records,
+            last_fsync_summary: None,
+            last_replay_stop_reason: Some(stop_reason),
             #[cfg(test)]
             inject_post_dir_fault: None,
-        }))
+        };
+        for rec in &replay.records {
+            let op = decode_intent_op(rec.kind, &rec.payload)?;
+            fs.apply_replayed_op(op)?;
+        }
+        Ok(Some(fs))
+    }
+
+    /// Opens an existing SnapFS dataset, replays valid intent-log records via
+    /// [`Self::open`], checkpoints any replayed state into a durable TXG, and
+    /// zeroes/flushes the ring before committing a fresh per-session
+    /// `session_log_key` (§6.4).
+    pub fn open_with_session_key(
+        io: D,
+        layout: PoolLayout,
+        min_txg: Option<Txg>,
+        session_log_key: [u8; 32],
+        cache_capacity: usize,
+        try_lz4: bool,
+        now_ns: u64,
+    ) -> Result<Option<Self>, FsError> {
+        let Some(mut fs) = Self::open(io, layout, min_txg, cache_capacity, try_lz4)? else {
+            return Ok(None);
+        };
+        fs.rotate_log_key(session_log_key, now_ns)?;
+        Ok(Some(fs))
+    }
+
+    /// Checkpoints any pending or uncheckpointed intent-log records into a
+    /// durable TXG, zeroes and flushes the free ring, and commits `new_key` in
+    /// the uberblock to enable intent-log appends for this session (§6.4).
+    pub fn rotate_log_key(&mut self, new_key: [u8; 32], now_ns: u64) -> Result<Uberblock, FsError> {
+        self.pool.ensure_clean().map_err(FsError::from)?;
+        if !self.pending_log_ops.is_empty()
+            || self.writer.has_uncheckpointed_records()
+            || self.pool.is_dirty()
+        {
+            self.checkpoint_and_sync(now_ns, false)?;
+        }
+        let ub = self
+            .writer
+            .rotate_and_commit_log_key(&mut self.pool, &mut self.io, new_key, now_ns, self.try_lz4)
+            .map_err(|e| self.latch_if_intent_io(e))?;
+        Ok(ub)
     }
 
     /// Returns the underlying pool's current health state.
     #[inline]
     pub const fn volume_state(&self) -> VolumeState {
         self.pool.state()
+    }
+
+    /// Returns an immutable reference to the [`IntentLogWriter`].
+    #[inline]
+    pub const fn log_writer(&self) -> &IntentLogWriter {
+        &self.writer
+    }
+
+    /// Returns the configured maximum coalesced write extent in bytes
+    /// (default [`COALESCE_MAX_EXTENT_BYTES`], 256 KiB).
+    #[inline]
+    pub const fn coalesce_max_bytes(&self) -> usize {
+        self.coalesce_max_bytes
+    }
+
+    /// Sets the target upper bound for coalesced write extents in bytes.
+    #[inline]
+    pub fn set_coalesce_max_bytes(&mut self, max_bytes: usize) {
+        self.coalesce_max_bytes = max_bytes.max(1);
+    }
+
+    /// Returns the number of dirty filesystem operations awaiting `fsync`.
+    #[inline]
+    pub fn pending_log_ops_len(&self) -> usize {
+        self.pending_log_ops.len()
+    }
+
+    /// Returns the [`GroupAppendSummary`] from the most recent intent-log
+    /// `fsync` append, if any.
+    #[inline]
+    pub const fn last_fsync_summary(&self) -> Option<&GroupAppendSummary> {
+        self.last_fsync_summary.as_ref()
+    }
+
+    /// Returns the [`ReplayStopReason`] recorded by [`Self::open`], if opened
+    /// from disk.
+    #[inline]
+    pub const fn last_replay_stop_reason(&self) -> Option<ReplayStopReason> {
+        self.last_replay_stop_reason
     }
 
     /// Returns whether `fsync`/`sync` automatically drain unprotected
@@ -805,8 +979,8 @@ impl<D: BlockIo> SnapFs<D> {
 
     /// Configures automatic deferred-free draining after durable commits.
     ///
-    /// `FS12` / `FS19` callers managing send holds should disable this and
-    /// route `TxgCommitResult::freed` through `release(bp, freeing_txg)`.
+    /// `FS12` callers managing send holds should disable this and route
+    /// `TxgCommitResult::freed` through `release(bp, freeing_txg)`.
     #[inline]
     pub fn set_auto_drain_deferred_frees(&mut self, enabled: bool) {
         self.auto_drain_deferred_frees = enabled;
@@ -862,19 +1036,34 @@ impl<D: BlockIo> SnapFs<D> {
         err
     }
 
+    #[inline]
+    fn latch_if_intent_io(&mut self, err: IntentLogError) -> FsError {
+        let fs_err = FsError::from(err);
+        self.latch_if_io(fs_err)
+    }
+
+    #[inline]
+    fn record_intent_op(&mut self, op: IntentOp) {
+        self.pending_log_ops.push(op);
+        self.log_covers_dirty = false;
+    }
+
     /// Executes a mutating filesystem operation transactionally against a
-    /// pre-operation [`Pool`] snapshot.
+    /// pre-operation [`Pool`] and pending-log snapshot.
     ///
     /// Any non-I/O error restores `objset`, `allocator`, `pending_allocated`,
-    /// `pending_freed`, and `metadata_dirty` atomically so no partial namespace
-    /// or allocation mutation can leak into a later `fsync`. Any I/O error
-    /// permanently latches [`VolumeState::Failed`].
+    /// `pending_freed`, `metadata_dirty`, `pending_log_ops`, and
+    /// `log_covers_dirty` atomically so no partial namespace or allocation
+    /// mutation can leak into a later `fsync`. Any I/O error permanently
+    /// latches [`VolumeState::Failed`].
     fn run_atomic<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
         let snap = self.pool.txn_snapshot();
+        let pending_len = self.pending_log_ops.len();
+        let saved_log_covers = self.log_covers_dirty;
         match f(self) {
             Ok(val) => Ok(val),
             Err(err) => {
@@ -882,6 +1071,8 @@ impl<D: BlockIo> SnapFs<D> {
                     self.pool.fail_volume();
                 } else {
                     self.pool.restore_txn_snapshot(snap);
+                    self.pending_log_ops.truncate(pending_len);
+                    self.log_covers_dirty = saved_log_covers;
                 }
                 Err(err)
             }
@@ -969,6 +1160,72 @@ impl<D: BlockIo> SnapFs<D> {
             .map_err(|e| self.latch_if_io(FsError::from(e)))
     }
 
+    fn create_entry_inner(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        kind: DirEntryKind,
+        meta: CreateAttrs,
+    ) -> Result<ObjHandle, FsError> {
+        validate_component(name)?;
+
+        let parent_dnode = self.read_checked_mut(parent)?;
+        if parent_dnode.obj_type != ObjectType::Directory {
+            return Err(FsError::NotDirectory);
+        }
+
+        // Check existence before allocating so EEXIST never wastes an object ID
+        // or advances `next_generation`.
+        let existing = {
+            let (objset, cache, layout) = self.pool.split_dir_read();
+            dir::lookup(objset, parent, name, &mut self.io, cache, layout)
+        }
+        .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        if existing.is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let target = self
+            .pool
+            .alloc_object(
+                &mut self.io,
+                kind.to_object_type(),
+                meta.mode,
+                meta.uid,
+                meta.gid,
+                meta.now_ns,
+            )
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+
+        if kind == DirEntryKind::Directory {
+            let mut dir_dnode = self.read_checked_mut(target)?;
+            dir_dnode.nlink = 2;
+            self.pool
+                .update_dnode(&mut self.io, target, dir_dnode)
+                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        }
+
+        let dir_res = {
+            let try_lz4 = self.try_lz4;
+            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
+            dir::create(objset, parent, name, target, kind, &mut ctx)
+        };
+        let commit = match dir_res {
+            Ok(c) => c,
+            Err(failure) => return Err(self.map_dir_failure(failure)),
+        };
+
+        self.commit_dir_deltas(commit.allocated, commit.freed)?;
+        self.check_post_dir_fault(PostDirStep::TouchParent)?;
+        let nlink_delta = if kind == DirEntryKind::Directory {
+            1
+        } else {
+            0
+        };
+        self.touch_dir_timestamps(parent, nlink_delta, meta.now_ns)?;
+        Ok(target)
+    }
+
     fn create_entry_object(
         &mut self,
         parent: ObjHandle,
@@ -977,64 +1234,358 @@ impl<D: BlockIo> SnapFs<D> {
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
         self.run_atomic(|this| {
-            validate_component(name)?;
-
-            let parent_dnode = this.read_checked_mut(parent)?;
-            if parent_dnode.obj_type != ObjectType::Directory {
-                return Err(FsError::NotDirectory);
-            }
-
-            // Check existence before allocating so EEXIST never wastes an object ID
-            // or advances `next_generation`.
-            let existing = {
-                let (objset, cache, layout) = this.pool.split_dir_read();
-                dir::lookup(objset, parent, name, &mut this.io, cache, layout)
-            }
-            .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-            if existing.is_some() {
-                return Err(FsError::AlreadyExists);
-            }
-
-            let target = this
-                .pool
-                .alloc_object(
-                    &mut this.io,
-                    kind.to_object_type(),
-                    meta.mode,
-                    meta.uid,
-                    meta.gid,
-                    meta.now_ns,
-                )
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-
-            if kind == DirEntryKind::Directory {
-                let mut dir_dnode = this.read_checked_mut(target)?;
-                dir_dnode.nlink = 2;
-                this.pool
-                    .update_dnode(&mut this.io, target, dir_dnode)
-                    .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-            }
-
-            let dir_res = {
-                let try_lz4 = this.try_lz4;
-                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
-                dir::create(objset, parent, name, target, kind, &mut ctx)
-            };
-            let commit = match dir_res {
-                Ok(c) => c,
-                Err(failure) => return Err(this.map_dir_failure(failure)),
-            };
-
-            this.commit_dir_deltas(commit.allocated, commit.freed)?;
-            this.check_post_dir_fault(PostDirStep::TouchParent)?;
-            let nlink_delta = if kind == DirEntryKind::Directory {
-                1
-            } else {
-                0
-            };
-            this.touch_dir_timestamps(parent, nlink_delta, meta.now_ns)?;
+            let target = this.create_entry_inner(parent, name, kind, meta)?;
+            this.record_intent_op(IntentOp::Create {
+                parent,
+                name: name.to_vec(),
+                is_dir: kind == DirEntryKind::Directory,
+                meta,
+                expected_handle: target,
+            });
             Ok(target)
         })
+    }
+
+    fn setattr_inner(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
+        let mut dnode = self.read_checked_mut(handle)?;
+        if let Some(mode) = attr.mode {
+            dnode.mode = mode;
+        }
+        if let Some(uid) = attr.uid {
+            dnode.uid = uid;
+        }
+        if let Some(gid) = attr.gid {
+            dnode.gid = gid;
+        }
+        if let Some(flags) = attr.flags {
+            dnode.flags = flags;
+        }
+        if let Some(atime_ns) = attr.atime_ns {
+            dnode.atime_ns = atime_ns;
+        }
+        if let Some(mtime_ns) = attr.mtime_ns {
+            dnode.mtime_ns = mtime_ns;
+        }
+        if let Some(ctime_ns) = attr.ctime_ns {
+            dnode.ctime_ns = ctime_ns;
+        }
+        self.pool
+            .update_dnode(&mut self.io, handle, dnode)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(FileAttr::from_dnode(handle.id, &dnode))
+    }
+
+    fn write_inner(
+        &mut self,
+        handle: ObjHandle,
+        offset: u64,
+        data: &[u8],
+        now_ns: u64,
+    ) -> Result<usize, FsError> {
+        let dnode = self.read_checked_mut(handle)?;
+        match dnode.obj_type {
+            ObjectType::FileData => {}
+            ObjectType::Directory => return Err(FsError::IsDirectory),
+            _ => return Err(FsError::InvalidArgument),
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(FsError::InvalidArgument)?;
+        if end > MAX_FILE_SIZE {
+            return Err(FsError::InvalidArgument);
+        }
+
+        let start_blk = offset / BLOCK_SIZE as u64;
+        let start_off = (offset % BLOCK_SIZE as u64) as usize;
+        let last_blk = (end - 1) / BLOCK_SIZE as u64;
+        let eof_blk = dnode.size / BLOCK_SIZE as u64;
+        let eof_off = (dnode.size % BLOCK_SIZE as u64) as usize;
+        let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
+
+        let mut head_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
+        let mut tail_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
+        let mut data_pos = 0usize;
+
+        // First block: read-modify-write if unaligned or shorter than a full block.
+        let first_is_partial = start_off != 0 || data.len() < BLOCK_SIZE;
+        let first_entry = if first_is_partial {
+            let chunk = (BLOCK_SIZE - start_off).min(data.len());
+            let mut blk = Box::new([0u8; BLOCK_SIZE]);
+            if !dnode.root_bp.is_hole()
+                && start_blk < max_span_blocks
+                && start_blk * BLOCK_SIZE as u64 <= dnode.size
+            {
+                if let Err(err) = self.read_block_raw(&dnode, start_blk, &mut blk) {
+                    return Err(self.latch_if_io(err));
+                }
+                if start_blk == eof_blk && eof_off < start_off {
+                    blk[eof_off..start_off].fill(0);
+                }
+            }
+            blk[start_off..start_off + chunk].copy_from_slice(&data[..chunk]);
+            data_pos = chunk;
+            head_buf = Some(blk);
+            Some(start_blk)
+        } else {
+            None
+        };
+
+        // Middle full 4 KiB blocks borrow directly from `data` with zero copy.
+        let mut middle_refs: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::new();
+        let mut cur_blk = if first_entry.is_some() {
+            start_blk + 1
+        } else {
+            start_blk
+        };
+        while data.len() - data_pos >= BLOCK_SIZE {
+            let slice: &[u8; BLOCK_SIZE] = data[data_pos..data_pos + BLOCK_SIZE]
+                .try_into()
+                .map_err(|_| FsError::InvalidArgument)?;
+            middle_refs.push((cur_blk, slice));
+            data_pos += BLOCK_SIZE;
+            cur_blk += 1;
+        }
+
+        // Last block: read-modify-write if trailing bytes are shorter than a full block.
+        let tail_rem = data.len() - data_pos;
+        if tail_rem > 0 {
+            debug_assert_eq!(cur_blk, last_blk);
+            let mut blk = Box::new([0u8; BLOCK_SIZE]);
+            if !dnode.root_bp.is_hole()
+                && last_blk < max_span_blocks
+                && last_blk * BLOCK_SIZE as u64 <= dnode.size
+            {
+                if let Err(err) = self.read_block_raw(&dnode, last_blk, &mut blk) {
+                    return Err(self.latch_if_io(err));
+                }
+                if last_blk == eof_blk && eof_off < BLOCK_SIZE {
+                    blk[eof_off..].fill(0);
+                }
+            }
+            blk[..tail_rem].copy_from_slice(&data[data_pos..]);
+            tail_buf = Some(blk);
+        }
+
+        let mut writes: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(
+            usize::from(head_buf.is_some()) + middle_refs.len() + usize::from(tail_buf.is_some()),
+        );
+        if let (Some(idx), Some(ref blk)) = (first_entry, &head_buf) {
+            writes.push((idx, blk));
+        }
+        writes.extend_from_slice(&middle_refs);
+        if let Some(ref blk) = tail_buf {
+            writes.push((last_blk, blk));
+        }
+
+        let new_size = (end > dnode.size).then_some(end);
+        self.pool
+            .write_object_blocks(&mut self.io, handle, &writes, new_size, self.try_lz4)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+
+        let mut updated = self.read_checked_mut(handle)?;
+        updated.mtime_ns = now_ns;
+        updated.ctime_ns = now_ns;
+        self.pool
+            .update_dnode(&mut self.io, handle, updated)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+
+        Ok(data.len())
+    }
+
+    fn truncate_inner(
+        &mut self,
+        handle: ObjHandle,
+        new_size: u64,
+        now_ns: u64,
+    ) -> Result<(), FsError> {
+        let dnode = self.read_checked_mut(handle)?;
+        match dnode.obj_type {
+            ObjectType::FileData => {}
+            ObjectType::Directory => return Err(FsError::IsDirectory),
+            _ => return Err(FsError::InvalidArgument),
+        }
+        if new_size > MAX_FILE_SIZE {
+            return Err(FsError::InvalidArgument);
+        }
+        self.pool
+            .truncate_object(&mut self.io, handle, new_size, self.try_lz4)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+
+        let mut updated = self.read_checked_mut(handle)?;
+        updated.mtime_ns = now_ns;
+        updated.ctime_ns = now_ns;
+        self.pool
+            .update_dnode(&mut self.io, handle, updated)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(())
+    }
+
+    fn unlink_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+        validate_component(name)?;
+        let res = {
+            let try_lz4 = self.try_lz4;
+            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
+            dir::unlink(objset, parent, name, &mut ctx)
+        };
+        let commit = match res {
+            Ok(c) => c,
+            Err(failure) => return Err(self.map_dir_failure(failure)),
+        };
+        self.commit_dir_deltas(commit.allocated, commit.freed)?;
+        self.check_post_dir_fault(PostDirStep::TouchParent)?;
+        self.touch_dir_timestamps(parent, 0, now_ns)?;
+        self.decrement_or_free_object(commit.removed.handle, now_ns)
+    }
+
+    fn rmdir_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+        validate_component(name)?;
+        let res = {
+            let try_lz4 = self.try_lz4;
+            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
+            dir::rmdir(objset, parent, name, &mut ctx)
+        };
+        let commit = match res {
+            Ok(c) => c,
+            Err(failure) => return Err(self.map_dir_failure(failure)),
+        };
+        self.commit_dir_deltas(commit.allocated, commit.freed)?;
+        self.check_post_dir_fault(PostDirStep::TouchParent)?;
+        self.touch_dir_timestamps(parent, -1, now_ns)?;
+        self.check_post_dir_fault(PostDirStep::FreeRemoved)?;
+        self.pool
+            .free_object(&mut self.io, commit.removed.handle)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))
+    }
+
+    fn rename_inner(
+        &mut self,
+        src_dir: ObjHandle,
+        src_name: &[u8],
+        dst_dir: ObjHandle,
+        dst_name: &[u8],
+        now_ns: u64,
+    ) -> Result<bool, FsError> {
+        validate_component(src_name)?;
+        validate_component(dst_name)?;
+
+        let src_entry = {
+            let (objset, cache, layout) = self.pool.split_dir_read();
+            dir::lookup(objset, src_dir, src_name, &mut self.io, cache, layout)
+        }
+        .map_err(|e| self.latch_if_io(FsError::from(e)))?
+        .ok_or(FsError::NotFound)?;
+
+        let res = {
+            let try_lz4 = self.try_lz4;
+            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
+            dir::rename(objset, src_dir, src_name, dst_dir, dst_name, &mut ctx)
+        };
+        let commit = match res {
+            Ok(c) => c,
+            Err(failure) => return Err(self.map_dir_failure(failure)),
+        };
+
+        let is_noop = (src_dir.id == dst_dir.id && src_name == dst_name)
+            || (commit.replaced.is_none()
+                && commit.allocated.is_empty()
+                && commit.freed.is_empty());
+        if is_noop {
+            return Ok(false);
+        }
+
+        self.commit_dir_deltas(commit.allocated, commit.freed)?;
+
+        let moved_dir = src_entry.kind == DirEntryKind::Directory;
+        let replaced_dir = commit
+            .replaced
+            .as_ref()
+            .is_some_and(|e| e.kind == DirEntryKind::Directory);
+
+        if src_dir.id == dst_dir.id {
+            let delta = if replaced_dir { -1 } else { 0 };
+            self.check_post_dir_fault(PostDirStep::TouchParent)?;
+            self.touch_dir_timestamps(src_dir, delta, now_ns)?;
+        } else {
+            let src_delta = if moved_dir { -1 } else { 0 };
+            let dst_delta = match (moved_dir, replaced_dir) {
+                (true, false) => 1,
+                _ => 0,
+            };
+            self.check_post_dir_fault(PostDirStep::TouchParent)?;
+            self.touch_dir_timestamps(src_dir, src_delta, now_ns)?;
+            self.check_post_dir_fault(PostDirStep::TouchDst)?;
+            self.touch_dir_timestamps(dst_dir, dst_delta, now_ns)?;
+        }
+
+        if let Some(old) = commit.replaced {
+            self.decrement_or_free_object(old.handle, now_ns)?;
+        }
+        Ok(true)
+    }
+
+    fn apply_replayed_op(&mut self, op: IntentOp) -> Result<(), FsError> {
+        match op {
+            IntentOp::Write {
+                handle,
+                offset,
+                data,
+                now_ns,
+            } => {
+                self.write_inner(handle, offset, &data, now_ns)?;
+            }
+            IntentOp::Truncate {
+                handle,
+                new_size,
+                now_ns,
+            } => {
+                self.truncate_inner(handle, new_size, now_ns)?;
+            }
+            IntentOp::Create {
+                parent,
+                name,
+                is_dir,
+                meta,
+                expected_handle,
+            } => {
+                let kind = if is_dir {
+                    DirEntryKind::Directory
+                } else {
+                    DirEntryKind::FileData
+                };
+                let created = self.create_entry_inner(parent, &name, kind, meta)?;
+                if created != expected_handle {
+                    return Err(FsError::InvalidArgument);
+                }
+            }
+            IntentOp::Unlink {
+                parent,
+                name,
+                is_rmdir,
+                now_ns,
+            } => {
+                if is_rmdir {
+                    self.rmdir_inner(parent, &name, now_ns)?;
+                } else {
+                    self.unlink_inner(parent, &name, now_ns)?;
+                }
+            }
+            IntentOp::Rename {
+                src_dir,
+                src_name,
+                dst_dir,
+                dst_name,
+                now_ns,
+            } => {
+                self.rename_inner(src_dir, &src_name, dst_dir, &dst_name, now_ns)?;
+            }
+            IntentOp::SetAttr { handle, attr } => {
+                self.setattr_inner(handle, attr)?;
+            }
+        }
+        Ok(())
     }
 
     fn decrement_or_free_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
@@ -1054,18 +1605,127 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(())
     }
 
-    fn commit_now(&mut self, now_ns: u64) -> Result<TxgCommitResult, FsError> {
+    #[inline]
+    fn noop_commit_result(&self) -> TxgCommitResult {
+        TxgCommitResult {
+            committed_txg: self.pool.committed_txg(),
+            uberblock: self.pool.last_uberblock().cloned(),
+            allocated: Vec::new(),
+            freed: Vec::new(),
+            snapshot_deadlist_candidates: Vec::new(),
+            used_blocks: self.pool.used_blocks(),
+            wrote_uberblock: false,
+        }
+    }
+
+    fn checkpoint_and_sync(
+        &mut self,
+        now_ns: u64,
+        clear_ring: bool,
+    ) -> Result<TxgCommitResult, FsError> {
         self.pool.ensure_clean().map_err(FsError::from)?;
+        self.writer
+            .prepare_checkpoint(&mut self.pool)
+            .map_err(|e| self.latch_if_intent_io(e))?;
         let res = self
             .pool
             .commit_txg(&mut self.io, now_ns, self.try_lz4, false)
             .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        if self.auto_drain_deferred_frees && res.wrote_uberblock && !res.freed.is_empty() {
-            self.pool
-                .drain_deferred_frees(&res.freed)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        if res.wrote_uberblock {
+            if let Some(ref ub) = res.uberblock {
+                self.writer
+                    .confirm_checkpoint(ub)
+                    .map_err(|e| self.latch_if_intent_io(e))?;
+            }
+            if self.auto_drain_deferred_frees && !res.freed.is_empty() {
+                self.pool
+                    .drain_deferred_frees(&res.freed)
+                    .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+            }
+            if clear_ring {
+                self.writer
+                    .zero_free_ring(&mut self.pool, &mut self.io)
+                    .map_err(|e| self.latch_if_intent_io(e))?;
+            }
+        } else if clear_ring && !self.writer.has_uncheckpointed_records() {
+            self.writer
+                .zero_free_ring(&mut self.pool, &mut self.io)
+                .map_err(|e| self.latch_if_intent_io(e))?;
         }
+        self.pending_log_ops.clear();
+        self.log_covers_dirty = false;
         Ok(res)
+    }
+
+    fn fsync_via_intent_log(
+        &mut self,
+        handle: ObjHandle,
+        now_ns: u64,
+    ) -> Result<TxgCommitResult, FsError> {
+        self.pool.ensure_clean().map_err(FsError::from)?;
+        let _ = self.read_checked_mut(handle)?;
+
+        if self.pending_log_ops.is_empty() {
+            if !self.pool.is_dirty() || self.log_covers_dirty {
+                return Ok(self.noop_commit_result());
+            }
+            return self.checkpoint_and_sync(now_ns, false);
+        }
+
+        // §6.4: never append new intent-log records under an uncommitted old
+        // session key (e.g., opened with `SnapFs::open` before rotating keys).
+        if !self.writer.is_key_committed() {
+            return self.checkpoint_and_sync(now_ns, false);
+        }
+
+        let max_log_record_bytes = self
+            .writer
+            .max_log_record_bytes()
+            .ok_or(FsError::IntentLog(IntentLogError::RecordTooLarge))?;
+        let eff_max = effective_coalesce_max_bytes(self.coalesce_max_bytes, max_log_record_bytes);
+        let coalesced = coalesce_intent_ops(&self.pending_log_ops, eff_max);
+        if coalesced.is_empty() {
+            self.pending_log_ops.clear();
+            return Ok(self.noop_commit_result());
+        }
+
+        let mut payloads = Vec::with_capacity(coalesced.len());
+        for op in &coalesced {
+            payloads.push(encode_intent_op(op)?);
+        }
+        let entries: Vec<LogAppendEntry<'_>> = coalesced
+            .iter()
+            .zip(payloads.iter())
+            .map(|(op, payload)| LogAppendEntry::new(op.record_kind(), payload.as_slice()))
+            .collect();
+
+        let txg = self.pool.curr_txg();
+        match self
+            .writer
+            .append_group(&mut self.pool, &mut self.io, txg, &entries)
+        {
+            Ok(AppendOutcome::Empty) => {
+                self.pending_log_ops.clear();
+                Ok(self.noop_commit_result())
+            }
+            Ok(AppendOutcome::Appended(summary)) => {
+                self.pending_log_ops.clear();
+                self.log_covers_dirty = true;
+                self.last_fsync_summary = Some(summary);
+                Ok(self.noop_commit_result())
+            }
+            Ok(AppendOutcome::BypassRequired { .. }) => {
+                // Record exceeds half the ring: commit via full TXG (§6.4 / FS17).
+                self.checkpoint_and_sync(now_ns, false)
+            }
+            Err(IntentLogError::LogRingFull { .. }) => {
+                // Ring is full (or slot reuse blocked by durable watermark):
+                // force a TXG commit advancing the watermark, clear the now-free
+                // ring, and return with zero sequence gaps.
+                self.checkpoint_and_sync(now_ns, true)
+            }
+            Err(err) => Err(self.latch_if_intent_io(err)),
+        }
     }
 }
 
@@ -1092,32 +1752,9 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
 
     fn setattr(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
         self.run_atomic(|this| {
-            let mut dnode = this.read_checked_mut(handle)?;
-            if let Some(mode) = attr.mode {
-                dnode.mode = mode;
-            }
-            if let Some(uid) = attr.uid {
-                dnode.uid = uid;
-            }
-            if let Some(gid) = attr.gid {
-                dnode.gid = gid;
-            }
-            if let Some(flags) = attr.flags {
-                dnode.flags = flags;
-            }
-            if let Some(atime_ns) = attr.atime_ns {
-                dnode.atime_ns = atime_ns;
-            }
-            if let Some(mtime_ns) = attr.mtime_ns {
-                dnode.mtime_ns = mtime_ns;
-            }
-            if let Some(ctime_ns) = attr.ctime_ns {
-                dnode.ctime_ns = ctime_ns;
-            }
-            this.pool
-                .update_dnode(&mut this.io, handle, dnode)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-            Ok(FileAttr::from_dnode(handle.id, &dnode))
+            let out = this.setattr_inner(handle, attr)?;
+            this.record_intent_op(IntentOp::SetAttr { handle, attr });
+            Ok(out)
         })
     }
 
@@ -1163,143 +1800,27 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         now_ns: u64,
     ) -> Result<usize, FsError> {
         self.run_atomic(|this| {
-            let dnode = this.read_checked_mut(handle)?;
-            match dnode.obj_type {
-                ObjectType::FileData => {}
-                ObjectType::Directory => return Err(FsError::IsDirectory),
-                _ => return Err(FsError::InvalidArgument),
+            let written = this.write_inner(handle, offset, data, now_ns)?;
+            if written > 0 {
+                this.record_intent_op(IntentOp::Write {
+                    handle,
+                    offset,
+                    data: data.to_vec(),
+                    now_ns,
+                });
             }
-            if data.is_empty() {
-                return Ok(0);
-            }
-            let end = offset
-                .checked_add(data.len() as u64)
-                .ok_or(FsError::InvalidArgument)?;
-            if end > MAX_FILE_SIZE {
-                return Err(FsError::InvalidArgument);
-            }
-
-            let start_blk = offset / BLOCK_SIZE as u64;
-            let start_off = (offset % BLOCK_SIZE as u64) as usize;
-            let last_blk = (end - 1) / BLOCK_SIZE as u64;
-            let eof_blk = dnode.size / BLOCK_SIZE as u64;
-            let eof_off = (dnode.size % BLOCK_SIZE as u64) as usize;
-            let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
-
-            let mut head_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
-            let mut tail_buf: Option<Box<[u8; BLOCK_SIZE]>> = None;
-            let mut data_pos = 0usize;
-
-            // First block: read-modify-write if unaligned or shorter than a full block.
-            let first_is_partial = start_off != 0 || data.len() < BLOCK_SIZE;
-            let first_entry = if first_is_partial {
-                let chunk = (BLOCK_SIZE - start_off).min(data.len());
-                let mut blk = Box::new([0u8; BLOCK_SIZE]);
-                if !dnode.root_bp.is_hole()
-                    && start_blk < max_span_blocks
-                    && start_blk * BLOCK_SIZE as u64 <= dnode.size
-                {
-                    if let Err(err) = this.read_block_raw(&dnode, start_blk, &mut blk) {
-                        return Err(this.latch_if_io(err));
-                    }
-                    if start_blk == eof_blk && eof_off < start_off {
-                        blk[eof_off..start_off].fill(0);
-                    }
-                }
-                blk[start_off..start_off + chunk].copy_from_slice(&data[..chunk]);
-                data_pos = chunk;
-                head_buf = Some(blk);
-                Some(start_blk)
-            } else {
-                None
-            };
-
-            // Middle full 4 KiB blocks borrow directly from `data` with zero copy.
-            let mut middle_refs: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::new();
-            let mut cur_blk = if first_entry.is_some() {
-                start_blk + 1
-            } else {
-                start_blk
-            };
-            while data.len() - data_pos >= BLOCK_SIZE {
-                let slice: &[u8; BLOCK_SIZE] = data[data_pos..data_pos + BLOCK_SIZE]
-                    .try_into()
-                    .map_err(|_| FsError::InvalidArgument)?;
-                middle_refs.push((cur_blk, slice));
-                data_pos += BLOCK_SIZE;
-                cur_blk += 1;
-            }
-
-            // Last block: read-modify-write if trailing bytes are shorter than a full block.
-            let tail_rem = data.len() - data_pos;
-            if tail_rem > 0 {
-                debug_assert_eq!(cur_blk, last_blk);
-                let mut blk = Box::new([0u8; BLOCK_SIZE]);
-                if !dnode.root_bp.is_hole()
-                    && last_blk < max_span_blocks
-                    && last_blk * BLOCK_SIZE as u64 <= dnode.size
-                {
-                    if let Err(err) = this.read_block_raw(&dnode, last_blk, &mut blk) {
-                        return Err(this.latch_if_io(err));
-                    }
-                    if last_blk == eof_blk && eof_off < BLOCK_SIZE {
-                        blk[eof_off..].fill(0);
-                    }
-                }
-                blk[..tail_rem].copy_from_slice(&data[data_pos..]);
-                tail_buf = Some(blk);
-            }
-
-            let mut writes: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(
-                usize::from(head_buf.is_some())
-                    + middle_refs.len()
-                    + usize::from(tail_buf.is_some()),
-            );
-            if let (Some(idx), Some(ref blk)) = (first_entry, &head_buf) {
-                writes.push((idx, blk));
-            }
-            writes.extend_from_slice(&middle_refs);
-            if let Some(ref blk) = tail_buf {
-                writes.push((last_blk, blk));
-            }
-
-            let new_size = (end > dnode.size).then_some(end);
-            this.pool
-                .write_object_blocks(&mut this.io, handle, &writes, new_size, this.try_lz4)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-
-            let mut updated = this.read_checked_mut(handle)?;
-            updated.mtime_ns = now_ns;
-            updated.ctime_ns = now_ns;
-            this.pool
-                .update_dnode(&mut this.io, handle, updated)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-
-            Ok(data.len())
+            Ok(written)
         })
     }
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
         self.run_atomic(|this| {
-            let dnode = this.read_checked_mut(handle)?;
-            match dnode.obj_type {
-                ObjectType::FileData => {}
-                ObjectType::Directory => return Err(FsError::IsDirectory),
-                _ => return Err(FsError::InvalidArgument),
-            }
-            if new_size > MAX_FILE_SIZE {
-                return Err(FsError::InvalidArgument);
-            }
-            this.pool
-                .truncate_object(&mut this.io, handle, new_size, this.try_lz4)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
-
-            let mut updated = this.read_checked_mut(handle)?;
-            updated.mtime_ns = now_ns;
-            updated.ctime_ns = now_ns;
-            this.pool
-                .update_dnode(&mut this.io, handle, updated)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))?;
+            this.truncate_inner(handle, new_size, now_ns)?;
+            this.record_intent_op(IntentOp::Truncate {
+                handle,
+                new_size,
+                now_ns,
+            });
             Ok(())
         })
     }
@@ -1324,42 +1845,27 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
         self.run_atomic(|this| {
-            validate_component(name)?;
-            let res = {
-                let try_lz4 = this.try_lz4;
-                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
-                dir::unlink(objset, parent, name, &mut ctx)
-            };
-            let commit = match res {
-                Ok(c) => c,
-                Err(failure) => return Err(this.map_dir_failure(failure)),
-            };
-            this.commit_dir_deltas(commit.allocated, commit.freed)?;
-            this.check_post_dir_fault(PostDirStep::TouchParent)?;
-            this.touch_dir_timestamps(parent, 0, now_ns)?;
-            this.decrement_or_free_object(commit.removed.handle, now_ns)
+            this.unlink_inner(parent, name, now_ns)?;
+            this.record_intent_op(IntentOp::Unlink {
+                parent,
+                name: name.to_vec(),
+                is_rmdir: false,
+                now_ns,
+            });
+            Ok(())
         })
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
         self.run_atomic(|this| {
-            validate_component(name)?;
-            let res = {
-                let try_lz4 = this.try_lz4;
-                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
-                dir::rmdir(objset, parent, name, &mut ctx)
-            };
-            let commit = match res {
-                Ok(c) => c,
-                Err(failure) => return Err(this.map_dir_failure(failure)),
-            };
-            this.commit_dir_deltas(commit.allocated, commit.freed)?;
-            this.check_post_dir_fault(PostDirStep::TouchParent)?;
-            this.touch_dir_timestamps(parent, -1, now_ns)?;
-            this.check_post_dir_fault(PostDirStep::FreeRemoved)?;
-            this.pool
-                .free_object(&mut this.io, commit.removed.handle)
-                .map_err(|e| this.latch_if_io(FsError::from(e)))
+            this.rmdir_inner(parent, name, now_ns)?;
+            this.record_intent_op(IntentOp::Unlink {
+                parent,
+                name: name.to_vec(),
+                is_rmdir: true,
+                now_ns,
+            });
+            Ok(())
         })
     }
 
@@ -1372,60 +1878,15 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         now_ns: u64,
     ) -> Result<(), FsError> {
         self.run_atomic(|this| {
-            validate_component(src_name)?;
-            validate_component(dst_name)?;
-
-            let src_entry = {
-                let (objset, cache, layout) = this.pool.split_dir_read();
-                dir::lookup(objset, src_dir, src_name, &mut this.io, cache, layout)
-            }
-            .map_err(|e| this.latch_if_io(FsError::from(e)))?
-            .ok_or(FsError::NotFound)?;
-
-            let res = {
-                let try_lz4 = this.try_lz4;
-                let (objset, mut ctx) = this.pool.split_cow_mut(&mut this.io, try_lz4);
-                dir::rename(objset, src_dir, src_name, dst_dir, dst_name, &mut ctx)
-            };
-            let commit = match res {
-                Ok(c) => c,
-                Err(failure) => return Err(this.map_dir_failure(failure)),
-            };
-
-            let is_noop = (src_dir.id == dst_dir.id && src_name == dst_name)
-                || (commit.replaced.is_none()
-                    && commit.allocated.is_empty()
-                    && commit.freed.is_empty());
-            if is_noop {
-                return Ok(());
-            }
-
-            this.commit_dir_deltas(commit.allocated, commit.freed)?;
-
-            let moved_dir = src_entry.kind == DirEntryKind::Directory;
-            let replaced_dir = commit
-                .replaced
-                .as_ref()
-                .is_some_and(|e| e.kind == DirEntryKind::Directory);
-
-            if src_dir.id == dst_dir.id {
-                let delta = if replaced_dir { -1 } else { 0 };
-                this.check_post_dir_fault(PostDirStep::TouchParent)?;
-                this.touch_dir_timestamps(src_dir, delta, now_ns)?;
-            } else {
-                let src_delta = if moved_dir { -1 } else { 0 };
-                let dst_delta = match (moved_dir, replaced_dir) {
-                    (true, false) => 1,
-                    _ => 0,
-                };
-                this.check_post_dir_fault(PostDirStep::TouchParent)?;
-                this.touch_dir_timestamps(src_dir, src_delta, now_ns)?;
-                this.check_post_dir_fault(PostDirStep::TouchDst)?;
-                this.touch_dir_timestamps(dst_dir, dst_delta, now_ns)?;
-            }
-
-            if let Some(old) = commit.replaced {
-                this.decrement_or_free_object(old.handle, now_ns)?;
+            let did_mutate = this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)?;
+            if did_mutate {
+                this.record_intent_op(IntentOp::Rename {
+                    src_dir,
+                    src_name: src_name.to_vec(),
+                    dst_dir,
+                    dst_name: dst_name.to_vec(),
+                    now_ns,
+                });
             }
             Ok(())
         })
@@ -1451,13 +1912,11 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn fsync(&mut self, handle: ObjHandle, now_ns: u64) -> Result<TxgCommitResult, FsError> {
-        self.pool.ensure_clean().map_err(FsError::from)?;
-        let _ = self.read_checked_mut(handle)?;
-        self.commit_now(now_ns)
+        self.fsync_via_intent_log(handle, now_ns)
     }
 
     fn sync(&mut self, now_ns: u64) -> Result<TxgCommitResult, FsError> {
-        self.commit_now(now_ns)
+        self.checkpoint_and_sync(now_ns, false)
     }
 }
 
@@ -1946,15 +2405,21 @@ mod tests {
         let f = fs.create_path(b"/persist.txt", file_meta(100)).unwrap();
         fs.write(f, 0, b"v1-durable", 101).unwrap();
         let res1 = fs.fsync(f, 200).unwrap();
-        assert!(res1.wrote_uberblock);
-        assert_eq!(res1.committed_txg, Txg::new(2));
+        assert!(!res1.wrote_uberblock);
+        assert_eq!(res1.committed_txg, Txg::new(1));
+        let summary = fs.last_fsync_summary().expect("logged group append");
+        assert_eq!(summary.first_seq, 0);
+        assert_eq!(summary.last_seq, 1);
 
-        // Clean fsync is a no-op (does not write a redundant uberblock).
+        // Clean fsync is a zero-I/O no-op (does not append or write uberblock).
+        let flushes_before = fs.io().flush_count;
         let res_noop = fs.fsync(f, 201).unwrap();
         assert!(!res_noop.wrote_uberblock);
-        assert_eq!(res_noop.committed_txg, Txg::new(2));
+        assert_eq!(res_noop.committed_txg, Txg::new(1));
+        assert_eq!(fs.io().flush_count, flushes_before);
+        assert_eq!(fs.log_writer().next_seq(), 2);
 
-        // Unsynced overwrite + new file are lost on power loss; v1 survives.
+        // Unsynced overwrite + new file are lost on power loss; v1 survives via intent log replay.
         fs.write(f, 0, b"v2-unsynced!", 202).unwrap();
         fs.create_path(b"/lost.txt", file_meta(203)).unwrap();
         let (_pool, mut io) = fs.into_parts();
@@ -1963,13 +2428,17 @@ mod tests {
         let mut reopened = SnapFs::open(io, test_layout(), None, 32, true)
             .unwrap()
             .unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::EndOfLog)
+        );
         assert_eq!(reopened.lookup_path(b"/lost.txt"), Err(FsError::NotFound));
         let rf = reopened.lookup_path(b"/persist.txt").unwrap().handle;
         let mut buf = [0u8; 32];
         let n = reopened.read(rf, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"v1-durable");
 
-        // Repeated overwrite + fsync cycles reclaim prior-TXG freed blocks cleanly.
+        // Repeated large overwrite + fsync cycles bypass into TXG commits and reclaim freed blocks.
         let big = vec![0x5Au8; BLOCK_SIZE * 4];
         for i in 0..20u64 {
             let mut blk = big.clone();
@@ -2299,5 +2768,375 @@ mod tests {
         assert_eq!(fs.volume_state(), VolumeState::Failed);
         fs.io_mut().clear_faults();
         assert_eq!(fs.sync(61), Err(FsError::VolumeFailed));
+    }
+
+    #[test]
+    fn fsync_coalesces_64k_to_256k_group_commit_with_no_sequence_gaps() {
+        // 32 primary + 256 log (1 MiB, half = 512 KiB) + 256 data + 32 mirror = 576 blocks.
+        let layout = PoolLayout::new(576, 256).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x51; 32], 64, 1_000, false).unwrap();
+
+        let f = fs.create_path(b"/big.bin", file_meta(10)).unwrap();
+        // 80 sequential 4 KiB writes = 320 KiB -> coalesces into [256 KiB, 64 KiB].
+        for i in 0..80u64 {
+            let blk = vec![(i & 0xFF) as u8; BLOCK_SIZE];
+            fs.write(f, i * BLOCK_SIZE as u64, &blk, 20 + i).unwrap();
+        }
+        assert_eq!(fs.pending_log_ops_len(), 81);
+
+        let flushes_before = fs.io().flush_count;
+        let res1 = fs.fsync(f, 200).unwrap();
+        assert!(!res1.wrote_uberblock);
+        assert_eq!(res1.committed_txg, Txg::new(1));
+        assert_eq!(fs.io().flush_count - flushes_before, 1);
+
+        let s1 = fs.last_fsync_summary().unwrap().clone();
+        // seq 0 = Create, seq 1 = 256 KiB Write, seq 2 = 64 KiB Write.
+        assert_eq!(s1.first_seq, 0);
+        assert_eq!(s1.last_seq, 2);
+        assert_eq!(s1.records.len(), 3);
+        assert_eq!(s1.records[0].seq, 0);
+        assert_eq!(s1.records[1].seq, 1);
+        assert_eq!(s1.records[2].seq, 2);
+        // 256 KiB + header = 65 blocks; 64 KiB + header = 17 blocks.
+        assert_eq!(s1.records[1].len_blocks, 65);
+        assert_eq!(s1.records[2].len_blocks, 17);
+        assert_eq!(fs.log_writer().next_seq(), 3);
+
+        // 16 more sequential 4 KiB writes = 64 KiB -> coalesces into 1 record at seq 3.
+        for i in 80..96u64 {
+            let blk = vec![(i & 0xFF) as u8; BLOCK_SIZE];
+            fs.write(f, i * BLOCK_SIZE as u64, &blk, 300 + i).unwrap();
+        }
+        let flushes_before2 = fs.io().flush_count;
+        let res2 = fs.fsync(f, 400).unwrap();
+        assert!(!res2.wrote_uberblock);
+        assert_eq!(fs.io().flush_count - flushes_before2, 1);
+        let s2 = fs.last_fsync_summary().unwrap().clone();
+        assert_eq!(s2.first_seq, 3);
+        assert_eq!(s2.last_seq, 3);
+        assert_eq!(s2.records[0].len_blocks, 17);
+        assert_eq!(fs.log_writer().next_seq(), 4);
+
+        // Crash and reopen with a fresh session key -> all 96 blocks recovered intact.
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened =
+            SnapFs::open_with_session_key(io, layout, None, [0x99; 32], 64, false, 500)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::EndOfLog)
+        );
+        assert!(reopened.log_writer().is_key_committed());
+        assert_eq!(reopened.log_writer().next_seq(), 4);
+
+        let rf = reopened.lookup_path(b"/big.bin").unwrap().handle;
+        let mut read_buf = vec![0u8; 96 * BLOCK_SIZE];
+        assert_eq!(
+            reopened.read(rf, 0, &mut read_buf).unwrap(),
+            96 * BLOCK_SIZE
+        );
+        for i in 0..96usize {
+            assert!(
+                read_buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
+                    .iter()
+                    .all(|&b| b == (i as u8)),
+                "mismatch in block {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn fsync_tiny_ring_forces_txg_commit_and_clears_ring_without_gaps() {
+        let layout = test_layout(); // 8 log blocks.
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+
+        // 4 rounds of Create + Write (2 blocks each) completely fill the 8-block ring.
+        let mut handles = Vec::new();
+        for i in 0..4u64 {
+            let name = format!("f{i}");
+            let h = fs.create(root, name.as_bytes(), file_meta(10 + i)).unwrap();
+            let data = vec![0x10 + i as u8; 100];
+            fs.write(h, 0, &data, 20 + i).unwrap();
+            let res = fs.fsync(h, 30 + i).unwrap();
+            assert!(!res.wrote_uberblock, "round {i} should fit in intent log");
+            assert_eq!(fs.log_writer().next_seq(), (i + 1) * 2);
+            handles.push(h);
+        }
+        assert_eq!(fs.log_writer().used_blocks(), 8);
+        assert_eq!(fs.log_writer().free_blocks(), 0);
+
+        // Round 5 overflows the ring -> forces TXG commit advancing watermark to seq 8 and clears ring.
+        let f4 = fs.create(root, b"f4", file_meta(50)).unwrap();
+        fs.write(f4, 0, &[0x54u8; 100], 51).unwrap();
+        let forced = fs.fsync(f4, 52).unwrap();
+        assert!(forced.wrote_uberblock);
+        assert_eq!(forced.committed_txg, Txg::new(2));
+        assert_eq!(forced.uberblock.as_ref().unwrap().log_replay_from, 8);
+        assert_eq!(fs.log_writer().used_blocks(), 0);
+        assert_eq!(fs.log_writer().free_blocks(), 8);
+        assert_eq!(fs.log_writer().next_seq(), 8);
+
+        // Next write appends cleanly onto the cleared ring at seq 8 (zero sequence gaps).
+        fs.write(f4, 100, &[0x65u8; 50], 60).unwrap();
+        let after = fs.fsync(f4, 61).unwrap();
+        assert!(!after.wrote_uberblock);
+        let s = fs.last_fsync_summary().unwrap();
+        assert_eq!(s.first_seq, 8);
+        assert_eq!(s.last_seq, 8);
+        assert_eq!(fs.log_writer().next_seq(), 9);
+
+        // Crash and reopen -> clean EndOfLog replay recovers post-checkpoint append plus all TXG 2 files.
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::EndOfLog)
+        );
+        for i in 0..4u64 {
+            let name = format!("/f{i}");
+            let h = reopened.lookup_path(name.as_bytes()).unwrap().handle;
+            let mut buf = [0u8; 100];
+            assert_eq!(reopened.read(h, 0, &mut buf).unwrap(), 100);
+            assert!(buf.iter().all(|&b| b == 0x10 + i as u8));
+        }
+        let rf4 = reopened.lookup_path(b"/f4").unwrap().handle;
+        let mut buf4 = [0u8; 150];
+        assert_eq!(reopened.read(rf4, 0, &mut buf4).unwrap(), 150);
+        assert!(buf4[..100].iter().all(|&b| b == 0x54));
+        assert!(buf4[100..].iter().all(|&b| b == 0x65));
+    }
+
+    #[test]
+    fn fsync_large_write_exceeding_half_ring_bypasses_to_txg_commit() {
+        let layout = test_layout(); // 8 blocks = 32 KiB, half ring = 16 KiB.
+        let mut fs = mount_fresh(false);
+        let f = fs.create_path(b"/large.bin", file_meta(10)).unwrap();
+        fs.write(f, 0, b"small-prefix", 11).unwrap();
+        let r1 = fs.fsync(f, 12).unwrap();
+        assert!(!r1.wrote_uberblock);
+        assert_eq!(fs.log_writer().next_seq(), 2);
+
+        // 16 KiB payload + 101 B header overhead > 16 KiB half ring -> BypassRequired -> TXG commit.
+        let big = vec![0x7Au8; 4 * BLOCK_SIZE];
+        fs.write(f, 16, &big, 20).unwrap();
+        let r2 = fs.fsync(f, 21).unwrap();
+        assert!(r2.wrote_uberblock);
+        assert_eq!(r2.committed_txg, Txg::new(2));
+        assert_eq!(fs.log_writer().used_blocks(), 0);
+        assert_eq!(fs.log_writer().free_blocks(), 8);
+        assert_eq!(fs.log_writer().next_seq(), 2);
+
+        // Crash and reopen verifies both the small logged prefix and the bypassed 16 KiB write.
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        let rf = reopened.lookup_path(b"/large.bin").unwrap().handle;
+        let mut check = vec![0u8; 16 + big.len()];
+        assert_eq!(reopened.read(rf, 0, &mut check).unwrap(), check.len());
+        assert_eq!(&check[..12], b"small-prefix");
+        assert_eq!(&check[12..16], &[0u8; 4]);
+        assert_eq!(&check[16..], big.as_slice());
+    }
+
+    #[test]
+    fn crash_reopen_replays_every_acked_write_and_metadata_op_via_fs18() {
+        let layout = PoolLayout::new(384, 64).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x33; 32], 64, 1_000, false).unwrap();
+
+        let dir = fs.mkdir_path(b"/dir", dir_meta(10)).unwrap();
+        let olddir = fs.mkdir_path(b"/olddir", dir_meta(11)).unwrap();
+        let a = fs.create_path(b"/a", file_meta(12)).unwrap();
+        let temp = fs.create_path(b"/temp", file_meta(13)).unwrap();
+        fs.write(a, 0, b"0123456789ABCDEF", 14).unwrap();
+        fs.write(a, 4, b"WXYZ", 15).unwrap(); // overlapping overwrite -> "0123WXYZ89ABCDEF"
+        fs.truncate(a, 12, 16).unwrap(); // "0123WXYZ89AB"
+        fs.setattr(
+            a,
+            SetAttr {
+                mode: Some(0o100_600),
+                uid: Some(7),
+                gid: Some(8),
+                flags: Some(3),
+                atime_ns: Some(101),
+                mtime_ns: Some(102),
+                ctime_ns: Some(103),
+            },
+        )
+        .unwrap();
+        fs.rename_path(b"/a", b"/dir/moved", 17).unwrap();
+        fs.unlink_path(b"/temp", 18).unwrap();
+        fs.rmdir_path(b"/olddir", 19).unwrap();
+        let _ = olddir;
+        let _ = temp;
+
+        let res = fs.fsync(dir, 20).unwrap();
+        assert!(!res.wrote_uberblock);
+
+        // Unsynced mutations must NOT appear after crash/reopen.
+        fs.create_path(b"/unsynced", file_meta(21)).unwrap();
+        fs.write(a, 0, b"LOST", 22).unwrap();
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::EndOfLog)
+        );
+        assert!(!reopened.log_writer().is_key_committed());
+        assert_eq!(reopened.lookup_path(b"/unsynced"), Err(FsError::NotFound));
+        assert_eq!(reopened.lookup_path(b"/a"), Err(FsError::NotFound));
+        assert_eq!(reopened.lookup_path(b"/temp"), Err(FsError::NotFound));
+        assert_eq!(reopened.lookup_path(b"/olddir"), Err(FsError::NotFound));
+
+        let moved = reopened.lookup_path(b"/dir/moved").unwrap().handle;
+        let attr = reopened.getattr(moved).unwrap();
+        assert_eq!(attr.size, 12);
+        assert_eq!(attr.mode, 0o100_600);
+        assert_eq!(attr.uid, 7);
+        assert_eq!(attr.gid, 8);
+        assert_eq!(attr.flags, 3);
+        assert_eq!(attr.atime_ns, 101);
+        assert_eq!(attr.mtime_ns, 102);
+        assert_eq!(attr.ctime_ns, 103);
+        let mut buf = [0u8; 16];
+        let n = reopened.read(moved, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"0123WXYZ89AB");
+        assert_eq!(reopened.getattr(reopened.root()).unwrap().nlink, 3);
+
+        // Without rotating the session key, fsync forces a TXG commit rather than reusing old key.
+        reopened.write(moved, 0, b"TX", 30).unwrap();
+        let r_commit = reopened.fsync(moved, 31).unwrap();
+        assert!(r_commit.wrote_uberblock);
+        assert_eq!(r_commit.committed_txg, Txg::new(2));
+
+        // Rotating the session key re-enables intent-log appends under the fresh key.
+        reopened.rotate_log_key([0x77; 32], 40).unwrap();
+        assert!(reopened.log_writer().is_key_committed());
+        reopened.write(moved, 2, b"OK", 41).unwrap();
+        let r_log = reopened.fsync(moved, 42).unwrap();
+        assert!(!r_log.wrote_uberblock);
+    }
+
+    #[test]
+    fn fsync_intent_log_write_and_flush_faults_return_eio_and_latch_volume_failed() {
+        let layout = test_layout();
+
+        // A. Intent-log write failure returns EIO, latches VolumeState::Failed, no seq advance.
+        let mut fs = mount_fresh(false);
+        let f = fs.create_path(b"/a.txt", file_meta(10)).unwrap();
+        fs.write(f, 0, b"durable-v1", 11).unwrap();
+        assert!(!fs.fsync(f, 12).unwrap().wrote_uberblock);
+        let seq_before = fs.log_writer().next_seq();
+
+        fs.write(f, 0, b"failed-v2!", 20).unwrap();
+        fs.io_mut().fail_next_write = true;
+        let err = fs.fsync(f, 21).unwrap_err();
+        assert!(matches!(err, FsError::Io(BlockIoError::IoError)));
+        assert_eq!(fs.volume_state(), VolumeState::Failed);
+        assert_eq!(fs.log_writer().next_seq(), seq_before);
+        assert_eq!(fs.pending_log_ops_len(), 1);
+        fs.io_mut().clear_faults();
+        assert_eq!(fs.write(f, 0, b"blocked", 22), Err(FsError::VolumeFailed));
+        assert_eq!(fs.fsync(f, 23), Err(FsError::VolumeFailed));
+        assert_eq!(fs.sync(24), Err(FsError::VolumeFailed));
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut rec = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        let rf = rec.lookup_path(b"/a.txt").unwrap().handle;
+        let mut buf = [0u8; 16];
+        let n = rec.read(rf, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"durable-v1");
+
+        // B. Intent-log flush failure returns EIO, latches VolumeState::Failed, no seq advance.
+        let mut fs2 = mount_fresh(false);
+        let f2 = fs2.create_path(b"/b.txt", file_meta(10)).unwrap();
+        fs2.write(f2, 0, b"durable-b1", 11).unwrap();
+        assert!(!fs2.fsync(f2, 12).unwrap().wrote_uberblock);
+        let seq_before2 = fs2.log_writer().next_seq();
+
+        fs2.write(f2, 0, b"failed-b2!", 20).unwrap();
+        fs2.io_mut().fail_next_flush = true;
+        let ferr = fs2.fsync(f2, 21).unwrap_err();
+        assert!(matches!(ferr, FsError::Io(BlockIoError::IoError)));
+        assert_eq!(fs2.volume_state(), VolumeState::Failed);
+        assert_eq!(fs2.log_writer().next_seq(), seq_before2);
+        fs2.io_mut().clear_faults();
+        assert_eq!(fs2.fsync(f2, 22), Err(FsError::VolumeFailed));
+
+        let (_pool2, mut io2) = fs2.into_parts();
+        io2.simulate_power_loss();
+        let mut rec2 = SnapFs::open(io2, layout, None, 32, false).unwrap().unwrap();
+        let rf2 = rec2.lookup_path(b"/b.txt").unwrap().handle;
+        let n2 = rec2.read(rf2, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"durable-b1");
+
+        // C. Key-rotation ring-zero failure returns EIO and latches VolumeState::Failed.
+        let mut fs3 = mount_fresh(false);
+        fs3.io_mut().fail_next_write = true;
+        let rerr = fs3.rotate_log_key([0x88; 32], 50).unwrap_err();
+        assert!(matches!(rerr, FsError::Io(BlockIoError::IoError)));
+        assert_eq!(fs3.volume_state(), VolumeState::Failed);
+        fs3.io_mut().clear_faults();
+        assert_eq!(fs3.sync(51), Err(FsError::VolumeFailed));
+
+        // D. Forced TXG commit ring-zero failure after LogRingFull returns EIO and latches Failed,
+        //    while already-committed uberblock preserves every write on reopen.
+        let mut fs4 = mount_fresh(false);
+        let root4 = fs4.root();
+        for i in 0..4u64 {
+            let name = format!("r{i}");
+            let h = fs4
+                .create(root4, name.as_bytes(), file_meta(10 + i))
+                .unwrap();
+            fs4.write(h, 0, &[0x30 + i as u8; 32], 20 + i).unwrap();
+            assert!(!fs4.fsync(h, 30 + i).unwrap().wrote_uberblock);
+        }
+        let r4 = fs4.create(root4, b"r4", file_meta(50)).unwrap();
+        fs4.write(r4, 0, b"after-full", 51).unwrap();
+        // Inject write fault after commit writes (tree + 2 UB writes) to hit `zero_free_ring`.
+        let writes_now = fs4.io().write_count;
+        // Try failing the final ring-zero write by counting: find it deterministically by checking
+        // a commit + zeroing on a clean copy.
+        let mut probe_fs = {
+            let mut p = mount_fresh(false);
+            let pr = p.root();
+            for i in 0..4u64 {
+                let name = format!("r{i}");
+                let h = p.create(pr, name.as_bytes(), file_meta(10 + i)).unwrap();
+                p.write(h, 0, &[0x30 + i as u8; 32], 20 + i).unwrap();
+                p.fsync(h, 30 + i).unwrap();
+            }
+            let pr4 = p.create(pr, b"r4", file_meta(50)).unwrap();
+            p.write(pr4, 0, b"after-full", 51).unwrap();
+            p
+        };
+        let probe_before = probe_fs.io().write_count;
+        let pr4 = probe_fs.lookup_path(b"/r4").unwrap().handle;
+        probe_fs.fsync(pr4, 52).unwrap();
+        let total_forced_writes = probe_fs.io().write_count - probe_before;
+        let ring_zero_write_idx = writes_now + total_forced_writes - 1;
+
+        fs4.io_mut().fail_write_at = Some(ring_zero_write_idx);
+        let zerr = fs4.fsync(r4, 52).unwrap_err();
+        assert!(matches!(zerr, FsError::Io(BlockIoError::IoError)));
+        assert_eq!(fs4.volume_state(), VolumeState::Failed);
+        fs4.io_mut().clear_faults();
+        assert_eq!(fs4.fsync(r4, 53), Err(FsError::VolumeFailed));
+
+        let (_pool4, mut io4) = fs4.into_parts();
+        io4.simulate_power_loss();
+        let mut rec4 = SnapFs::open(io4, layout, None, 32, false).unwrap().unwrap();
+        let rr4 = rec4.lookup_path(b"/r4").unwrap().handle;
+        let n4 = rec4.read(rr4, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n4], b"after-full");
     }
 }

@@ -334,7 +334,25 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS15
 
-_Pending._
+- Branch: `gemini/FS15-snapshots-deadlists`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `docs/skyuos-design.md` §6.2 (`†`): specified canonical on-disk deadlist format (`SKYUDL01`, fan-out-64 CoW Merkle tree with `ObjectType::Deadlist`, `level = 0..=4`, 64-byte header, up to 63 encoded 64-byte `BlkPtr` entries per 4 KiB leaf strictly sorted ascending by `offset_blocks`, `1 <= entry.birth_txg <= S_k.txg`, `1 <= node.birth_txg <= ub.txg`, `child.birth_txg <= parent.birth_txg`, maximal left-to-right packing, `Compression::None` writes / `None | Lz4` reads, strict decoder rejections, and CoW node-block freeing rules).
+  - `src/snapshot.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `DEADLIST_LEAF_MAGIC = *b"SKYUDL01"`, `DEADLIST_LEAF_VERSION = 1`, `DEADLIST_LEAF_HEADER_LEN = 64`, `DEADLIST_ENTRY_LEN = 64`, `MAX_DEADLIST_ENTRIES_PER_LEAF = 63`, `MAX_DEADLIST_TREE_LEVEL = 4`, `MAX_DEADLIST_LEAVES`, `MAX_DEADLIST_ENTRIES`.
+    - Error & result types: `DeadlistError` (`is_io_error`, `Display`, `core::error::Error`, `From` impls), `LoadedDeadlist { entries, node_bps }`, `PersistDeadlistResult { root_bp, node_bps }`, `AppendDeadlistResult { root_bp, new_node_bps, old_node_bps, entry_count }`.
+    - Leaf & tree APIs (reusable by `FS16`): `encode_deadlist_leaf`, `decode_deadlist_leaf`, `load_deadlist`, `load_deadlist_with_nodes`, `persist_deadlist`, `append_to_deadlist` (validates full `phys_blake3`, data-region bounds, `birth_txg`, strict ordering/dedup, no duplicate/self-referential tree nodes, non-empty leaves/indirects, canonical holes; rolls back `PoolAllocator` on non-I/O error).
+    - Snapshot lookup helpers: `latest_snapshot_index`, `find_snapshot_by_id`, `find_snapshot_by_name`.
+  - `src/txg.rs`:
+    - Added `TxgError::Deadlist(DeadlistError)` (wired into `is_io_error`, `Display`, `From`).
+    - Added `Pool` APIs: `snapshots`, `latest_snapshot`, `find_snapshot`, `find_snapshot_by_id`, `snapshot_root`, `open_snapshot_objset`, `create_snapshot` (enforces committed state, `MAX_SNAPSHOTS = 16`, unique name, strictly ascending TXG, monotonic `snap_id`), `read_snapshot_deadlist`, `read_snapshot_deadlist_by_id`.
+    - Wired Overwrite Rule 1 as Phase 1b' in `Pool::commit_txg`: drops ephemeral same-TXG frees from `tx_allocated` before Phase 1b' so a reused deadlist node stays in `allocated`, consumes `deadlist_freed` (`snapshot_deadlist_candidates`), calls `append_to_deadlist` on `S_latest` before `FS26`'s `validate_prior_freed`, `alloc_tree::persist`, and Barrier #1, adds `new_node_bps` to `allocated`, frees `old_node_bps` as pool-global `on_disk_free` -> `DeferredFree[curr_txg]` (never added to any deadlist), rolls back `objset`, `allocator`, `snapshots`, and `snapshot_count` on non-I/O error (incl. `NoSpace` / corrupt deadlist / tracker rejection), and latches `VolumeState::Failed` on any I/O error.
+  - Unit tests (13 new tests in `snapshot::tests`): raw `SKYUDL01` leaf round-trip & layout, all leaf rejections (magic/version/count/reserved[16..64]/trailing/hole/zero-birth/unsorted/dup/overflow), multi-level tree (`0`, `63`, `64`, `4033` entries = levels `0..=2`) + LZ4 load, strict tree rejections (incl. empty leaf/indirect, non-canonical hole root & child, `child.birth_txg > parent.birth_txg`, duplicate node, self-referential node, cross-leaf unsorted, leaf & indirect `DigestMismatch`), canonical tree-shape rejections (`ChildAfterHole`, `UnderfilledNonFinalNode` at leaf and indirect levels, `NonMinimalTreeHeight` over-tall root), `append_to_deadlist` + `NoSpace` rollback, `Pool` snapshot table limits & read-only `open_snapshot_objset`, Overwrite Rule 1 persistence/reopen/multi-snapshot chain (`S_latest` only) & old deadlist node freeing + set-partition disjointness, corrupt deadlist rollback + read I/O poisoning, write I/O poisoning, real end-to-end `NoSpace` rollback in Phase 1b', reused ephemeral block staying in `TxgCommitResult::allocated`, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (235 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS16
 
@@ -380,11 +398,49 @@ _Pending._
 
 ## FS19
 
-_Pending._
+- Branch: `gemini/FS19-fsync-group-commit`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/fsync.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `COALESCE_MIN_EXTENT_BYTES = 64 KiB`, `COALESCE_MAX_EXTENT_BYTES = 256 KiB`, `WRITE_OP_HEADER_LEN = 37`.
+    - `IntentOp` (`Write`, `Truncate`, `Create` with `expected_handle`, `Unlink` with `is_rmdir`, `Rename`, `SetAttr`) and strict LE codecs `encode_intent_op` / `decode_intent_op` (`IntentOpCodecError`, `Display` + `core::error::Error`) rejecting tag/kind mismatches, nonzero reserved bytes, invalid bools, invalid names, invalid `SetAttr` masks, nonzero unset fields, truncation, and trailing bytes.
+    - `effective_coalesce_max_bytes` (clamps coalescing cap to `ring_bytes / 2 - 101` on tiny rings while preserving the 256 KiB default on the 8 MiB ring) and `coalesce_intent_ops` (merges adjacent/overlapping same-handle writes up to `max_extent_bytes` in exact chronological overwrite order without reordering across handles/metadata barriers or splitting single oversized writes so `FS17` bypass still triggers).
+  - `src/intent_log.rs`: extracted `IntentLogWriter::zero_free_ring(&mut self, pool, io)` (strictly requires `!has_uncheckpointed_records()`, zeroes/flushes ring chunks, latches `VolumeState::Failed` on any I/O error) reused by both `rotate_and_commit_log_key` and forced full-ring checkpoints.
+  - `src/fs.rs`:
+    - Added `FsError::IntentLog(IntentLogError)` and `FsError::IntentOpCodec(IntentOpCodecError)` (updating `is_io_error`, `Display`, `From`), and mapped `TxgError::Uberblock(UberblockError::Io(io))` directly to `FsError::Io(io)` (`EIO`).
+    - `SnapFs::format` commits TXG 1 via `IntentLogWriter::rotate_and_commit_log_key` (zeroed ring + committed non-zero `log_key`).
+    - `SnapFs::open` replays the valid contiguous intent-log prefix via `FS18::replay_intent_log`, applies every replayed `IntentOp` through shared `*_inner` helpers (verifying `Create::expected_handle`), seeds `IntentLogWriter` with `replay.into_writer(layout)` (`key_committed = false`), and records `last_replay_stop_reason()`.
+    - Added `SnapFs::open_with_session_key` and `SnapFs::rotate_log_key` (checkpointing any pending/uncheckpointed records before zeroing the ring and committing the new session key per §6.4), plus accessors `log_writer()`, `coalesce_max_bytes()`, `set_coalesce_max_bytes()`, `pending_log_ops_len()`, and `last_fsync_summary()`.
+    - `run_atomic` snapshots/restores `pending_log_ops` and `log_covers_dirty` on non-I/O rollback.
+    - `FsOps::fsync` coalesces pending dirty ops and appends one contiguous sequence-numbered `IntentLogWriter::append_group` with one covering `FLUSH` (`wrote_uberblock == false`); clean repeated `fsync` is a zero-I/O no-op; `BypassRequired` (> half ring) and uncommitted session keys force a four-phase TXG commit (`checkpoint_and_sync(now_ns, false)`); `LogRingFull` forces a TXG commit advancing the watermark and zeroes/flushes the now-free ring (`checkpoint_and_sync(now_ns, true)`) with zero sequence gaps; any log/ring-zero/key-rotation/flush failure returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed`.
+    - `FsOps::sync` performs an explicit full TXG commit advancing the intent-log watermark.
+  - Notes for `FS30`/`FS31`/`FS42`/`IT05`:
+    - `FS30`/`FS31`: use `SnapFs::format` / `SnapFs::open_with_session_key` for multi-session crash fuzzing with intent-log `fsync`, and `SnapFs::open` to verify exact recovery of acknowledged prefixes (`last_replay_stop_reason()`, `log_writer().next_seq()`) without advancing the uberblock on read-only inspection.
+    - `FS42`: `zero_free_ring` enforces `!has_uncheckpointed_records()`, and `LogRingFull` checkpoints `tree -> FLUSH -> UB(new watermark) -> FLUSH` strictly before zeroing ring blocks.
+    - `IT05`: `fsync` returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed` on any intent-log write, ring-zero, key-rotation, or flush fault.
+  - Unit tests: 2 new tests in `fsync::tests` (all-variant round-trip & malformed payload rejections, 64–256 KiB coalescing/overlaps/barriers/tiny-ring cap) + updated `fsync_commits_durable_state_surviving_power_loss_and_reopen` + 5 new integration tests in `fs::tests` (64–256 KiB group commit with single flush & zero seq gaps, tiny-ring forced TXG commit + ring clear + clean `EndOfLog`, large-write bypass commit, crash/reopen replay of all 6 metadata & data ops + key rotation, and injectable write/flush/key-rotation/ring-zero faults returning `EIO` & latching `VolumeState::Failed`).
 
 ## FS20
 
-_Pending._
+- Branch: `gemini/FS20-send-holds`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero new deps, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/holds.rs` (exported and re-exported from `src/lib.rs`):
+    - `MAX_SEND_HOLDS = 2`, `HoldError` (`TooManyHolds`, `UnknownHold`, `InvalidHoldTxg`, `NonCanonicalHole`, `IdOverflow`, `DuplicateHeldBlock`, `Release(ReleaseError)` with `Display`, `core::error::Error`, `From<ReleaseError>`).
+    - `SendHold` storing `(hold_id, hold_txg, root_bp, held_blocks: Vec<(BlkPtr, Txg)>)` with original `freeing_txg` per retained block; getters `hold_id`, `hold_txg`, `root_bp`, `held_blocks`, `retained_blocks`, `is_empty`.
+    - `HoldReleaseSummary` (`hold_id`, `hold_txg`, `released_blocks`, `demoted_to_hold`, `deferred`, `drained_immediately`, `immediate_reuse`).
+    - `SendHoldTable` (`new` / `Default` starting `next_hold_id = 1` so `0` stays reserved for `SnapAck::Skipped`, keeping active holds sorted ascending by `(hold_txg, hold_id)` for oldest-to-newest `FS21` revocation and newest-first matching):
+      - `create_hold(hold_txg, root_bp)` (strictly caps at `MAX_SEND_HOLDS = 2`, rejects `hold_txg == 0`, `root_bp.birth_txg > hold_txg`, non-canonical holes, and `u64::MAX` overflow).
+      - `HoldHook::check_and_hold(bp, freeing_txg)` matching `bp.birth_txg <= hold.txg < freeing_txg` and assigning to the newest covering hold (never jumping forward into `hold.txg >= freeing_txg`; deduplicates if called directly on an already-held block).
+      - `release_hold(hold_id, curr_txg, tracker, allocator)` pre-validates all entries (including intra-hold duplicates) before removing the hold, then re-enters `ReleaseTracker::release_already_marked_with_hook` with each block's original `freeing_txg` and the released hold excluded (`SnapshotGate::none()` internally) so blocks demote only to older covering holds or drain via `DeferredFree[freeing_txg]` / `allocatable`.
+      - Inspection/accounting for `FS21` & `FS22`: `active_hold_count`, `is_empty`, `is_full`, `holds` (oldest-to-newest), `oldest_hold_id`, `get_hold`, `retained_blocks`, `hold_retained_blocks`, `is_held`, `held_in`.
+      - `drop_all()` drops all volatile holds on restart (returning dropped IDs oldest-to-newest while keeping `next_hold_id` monotonic); held blocks remain in `on_disk_free \ allocatable` on disk and recover as `allocatable` on `PoolAllocator::load_from_disk` (§6.3 step 5).
+  - `src/release.rs` (minimal helper only): added `pub(crate) ReleaseTracker::validate_already_marked` so `SendHoldTable::release_hold` pre-validates atomically without duplicating bounds/allocator checks.
+  - Unit tests (10 tests in `holds::tests`): monotonic IDs & max-2 cap & validation & `IdOverflow`, all 6 `bp.birth_txg <= hold.txg < freeing_txg` boundary cases, Draft v5 §6.2 counterexample (`H_95` -> overwrite 105 -> `H_106` -> release `H_95` skips `H_106`, both durable-immediate and deferred variants), overlapping `H_90` + `H_95` release demotion (including out-of-TXG-order insertion), §6.3 step 4 oldest-first revocation freeing 0 until newer hold revoked, Draft v4 snapshot-deletion protection + no snapshot stranding on release, full `PoolAllocator::persist` + `drop_all()` + `load_from_disk` restart recovery, atomic `release_hold` on validation errors / `DuplicateHeldBlock`, direct duplicate `check_and_hold` dedup, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS21
 
@@ -462,7 +518,29 @@ _Pending._
 
 ## FS26
 
-_Pending._
+- Branch: `gemini/FS26-recv`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched; plus `crates/snapfs-sim/tests/recv_crash.rs`):
+  - `src/recv.rs` (exported and re-exported from `src/lib.rs`):
+    - Public API for `FS27`: `recv_bytes`, `recv_bytes_with_tracker`, `recv_stream`, `recv_stream_with_tracker`, `RecvOptions` (`full`, `incremental`, `current_base`, `root_dir_id`, `try_lz4`, `timestamp_ns`), `RecvSummary` (`local_commit_txg` — always the receiver's local TXG, never `sender_txg`; `root_logical_blake3`, `root_dir_id`, counts, `commit: TxgCommitResult`, `enqueued_frees`), and `RecvError` (`is_io_error`, `Display`, `core::error::Error`, `From`).
+    - Header & base checks before mutating pool state (and before decoding the payload body in `recv_bytes`): incremental streams require both `opts.current_base == Some(base.manifest_id)` (`BaseManifestMismatch`) and `pool.objset().root().logical_blake3() == base.root_logical` (`BaseDigestMismatch`). Full streams use full-replace semantics (freeing existing user objects and clearing meta-dnode attrs inside the same atomic TXG). Rejects `DirtyPool` and `VolumeState::Failed`.
+    - Applies `OBJECT`, `FREEOBJECTS`, `WRITE`, and `FREE` records through the normal CoW write path in **one single local TXG** (batching up to 64 consecutive `WRITE`s per object via `write_object_blocks`):
+      - `OBJECT` with `replace = true` frees any existing object in that slot first, then creates the new object with a fresh monotonic generation.
+      - `OBJECT` with `replace = false` frees every block past `ceil(size / 4096)` via `truncate_object` **and** every block at or beyond `64^(nlevels - 1)` via `punch_hole` (closing the §6.3 height-collapse counterexample even when `size` is unchanged), then updates metadata attrs while preserving local generation.
+      - `OBJECT` for `ObjectId::META_DNODE` frees every object at or beyond `min(64^(nlevels - 1), ceil(size / 4096)) * DNODES_PER_BLOCK` (or all user objects when `replace = true`) and updates meta-dnode attrs.
+      - `FREEOBJECTS` skips reserved `META_DNODE` and walks only live on-disk/staged IDs in range so huge counts finish immediately; `FREE` on `META_DNODE` frees live user objects in `[first_block * 16, (first_block + count) * 16)`.
+    - Note for `FS27`: `FS23` `StreamHeader` omits `root_dir_id` while `ObjSetRoot::logical_blake3` hashes it; pass `Some(send_summary.root_dir_id)` in `RecvOptions::root_dir_id` when receiving a dataset with a nonzero `root_dir_id`.
+  - Minimal `pub(crate)` hooks:
+    - `src/objset.rs`: `DnodeAttrs`, `pending_meta_attrs` (tracked in `has_dirty`/`discard_dirty`/`flush`), `set_meta_dnode_attrs`, `set_root_dir_id_checked`, `create_object_at`, and iterative range-pruned `live_object_ids_in_range`.
+    - `src/txg.rs`: `CommitCheckOutcome`, `PoolTxSnapshot`, `has_uncommitted_dataset_changes`, `objset_mut`, `objset_and_cache_mut`, `check_txg_ready`, `snapshot_tx`/`restore_tx` (with cache invalidation of rolled-back allocations), `update_dnode_checked`, and `commit_txg_checked` verifying `objset_commit.root.logical_blake3()` against `header.target_root_logical` and pre-validating `ReleaseTracker::validate_prior_freed` **before** persisting `alloc_tree`, issuing Barrier #1 `FLUSH`, or writing any uberblock (then calling `enqueue_validated_freed` infallibly after Barrier #2).
+    - `src/release.rs`: factored `enqueue_commit_result` into `pub(crate)` `validate_prior_freed` + infallible `enqueue_validated_freed`.
+  - Tests: 10 unit tests in `recv::tests` (full `send_full -> recv` round-trip with local TXG != `sender_txg` + full-replace empty stream, incremental base `ManifestId` & digest mismatch rejection, §6.3 height-collapse counterexample freeing indirect + block 10 via `ReleaseTracker`, in-place `size` shrink + partial-tail zeroing, meta-dnode truncation + `FREEOBJECTS` incl. slot 0 & huge count, replace-then-digest-mismatch rollback leaving old root/allocator/tracker intact with zero flushes, crash/I/O fault at every write & flush boundary poisoning volume and recovering old root, validation errors + `Display`, `FREE` on `META_DNODE`/hole-root + mid-stream rollback, and conflicting/stale `ReleaseTracker` rejecting before uberblock publish with zero flushes) plus `crates/snapfs-sim/tests/recv_crash.rs` (`SimBlockDev` `DropAll`/`KeepAll` boundary enumeration, flush failures before Barrier #2, and replace-then-digest-mismatch rollback).
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo test -p snapfs-sim`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS27
 
@@ -494,4 +572,21 @@ _Pending._
 
 ## FS40
 
-_Pending._
+- Branch: `gemini/FS40-verus-pool-model`
+- Scope: standalone Verus proof file [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (matching `HV40`'s `verify/verus/hv_disjointness.rs` layout), wired into `scripts/run-verus.sh` and `docs/verification.md`. `crates/snapfs-core` stays `#![no_std]`, `#![forbid(unsafe_code)]`, and untouched (`Cargo.toml`/`Cargo.lock` untouched). Zero `assume` / `admit`.
+- Exported specs & lemmas for `FS41`, `FS42`, and `FS43`:
+  - **Layout & finite range helpers:** `PoolLayout` (`UBERBLOCK_RING_SLOTS = 32`, `DEFAULT_LOG_BLOCKS = 2048`, `MIN_LOG_BLOCKS = 4`, `MIN_DATA_BLOCKS = 64`, `DEFAULT_DATA_START = 2080`), `block_range_set`, `lemma_layout_data_region_disjoint_from_meta`, `lemma_default_layout_bounds`, `lemma_block_range_contains_iff`, `lemma_block_range_len`, `lemma_data_region_contains_iff`, `lemma_data_region_len`.
+  - **Map-of-sets helpers (Verus `0.2026.12.13` finite `Set<T>`):** `map_set_union_on`, `map_set_union`, `map_set_union_le`, `map_set_union_gt`, `map_sets_pairwise_disjoint`, `map_set_insert`, `map_set_remove`, `map_set_drain_le`, `lemma_map_set_union_contains_iff`, `lemma_map_set_union_le_contains_iff`, `lemma_map_set_union_gt_contains_iff`.
+  - **On-disk set partition invariant (§6.2 line 622):** `OnDiskPartition` (`wf`, `deadlist_union`, `in_any_set`, `in_exactly_one_set`), `lemma_on_disk_partition_exactly_one`, `lemma_on_disk_partition_conservation`.
+  - **In-memory split & root safety:** `HoldInfo`, `PoolState` (`durable_on_disk` vs staged working partition, `free_split_wf`, `roots_safe_wf`, `wf`, `at_commit_boundary`, `has_covering_hold`, `is_covering_hold`, `snapshot_protects`), `lemma_allocatable_subset_free_alloc_tree`, `lemma_free_split_conservation`.
+  - **Transition specs & preservation lemmas:** `step_init_empty` / `lemma_init_empty_wf`, `step_alloc` / `lemma_step_alloc_preserves`, `step_same_txg_free` / `lemma_step_same_txg_free_preserves`, `step_overwrite_to_deadlist` / `lemma_step_overwrite_to_deadlist_preserves`, `step_release_to_deferred` / `lemma_step_release_to_deferred_preserves`, `step_release_to_hold` / `lemma_step_release_to_hold_preserves`, `step_release_from_hold_to_deferred` / `lemma_step_release_from_hold_to_deferred_preserves`, `step_release_from_hold_to_hold` / `lemma_step_release_from_hold_to_hold_preserves`, `step_drop_send_hold` / `lemma_step_drop_send_hold_preserves`, `step_commit_txg` / `lemma_step_commit_txg_preserves`, `step_drain_durable` / `lemma_step_drain_durable_preserves`, `step_create_snapshot` / `lemma_step_create_snapshot_preserves`, `step_create_send_hold` / `lemma_step_create_send_hold_preserves`.
+  - **Tree-to-block refinement skeleton:** `GhostBlkPtr` (`wf_hole`, `wf_non_hole`), `TreeNode`, `LogicalNode`, `tree_root_bp`, `tree_level`, `tree_logical_proj`, `has_non_hole_child`, `wf_tree`, `tree_blocks_prefix`, `tree_blocks`, `tree_block_count_prefix`, `tree_block_count`, `children_no_aliasing`, `tree_no_aliasing`, `is_digest128`, `tree_digest_wf` (constrains outputs to 16 bytes), `no_collision_for_pair` (explicit pair-specific cryptographic assumption rather than universal injectivity), `lemma_hole_tree_empty_blocks`, `lemma_non_hole_tree_contains_root`, `lemma_tree_blocks_in_data_region`, `lemma_tree_no_aliasing_block_count`, `lemma_tree_root_eq_implies_same_logical_proj`, `lemma_same_logical_proj_implies_equal_digest` (unconditional forward direction), `lemma_equal_logical_root_digest_implies_same_proj` (conditional on `no_collision_for_pair`), `lemma_leaf_logical_proj_ignores_placement`, `lemma_wf_tree_birth_txg_bounded_by_root`.
+  - **Non-vacuity witness:** `lemma_pool_state_witness_and_transitions` (pure transition sequence exercising `init -> alloc -> same_txg_free -> commit -> snapshot -> overwrite_to_deadlist -> alloc -> commit -> hold -> release_to_hold -> alloc -> commit -> release_to_deferred -> commit -> drain_durable`).
+- **Verus `0.2026.12.13` notes for `FS41`/`FS42`/`FS43`:** `Set<T>` is always finite (`Set::finite()` is deprecated); build range sets via `block_range_set` and map unions via `map_set_union_on`; `Map::new` takes a `Set<K>` domain (`m.dom().filter(...)`); guard prefix recursive functions with `n <= 0 || n > children.len()` and `Seq::new` closures with `0 <= i < children.len()`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `./scripts/run-verus.sh`

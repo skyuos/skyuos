@@ -42,6 +42,7 @@ Currently included checks and proofs:
 - **Verus:**
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
+  - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
   - [`verify/verus/ostd_hv_frame.rs`](../verify/verus/ostd_hv_frame.rs) (`FR40` `ostd-hv` three-way GPA/VA disjointness, `ShadowMap` confinement, `MmuBatch` staging bounds/progress monotonicity, and bounds-checked `copy_user` proofs)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
