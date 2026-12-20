@@ -76,7 +76,20 @@ _Pending._
 
 ## IO09
 
-_Pending._
+- Branch: `gemini/IO09-harvester`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml` / `Cargo.lock` untouched):
+  - `crates/partition0-io/src/harvester.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - Constants & config: `DEFAULT_PER_AGENT_BUDGET` (`64`), `DEFAULT_MAX_COMPLETIONS_PER_SWEEP` (`128`), `HarvesterConfig`, `HarvesterStats`, `SweepReport` (with `work_count()` for `WorkerPoller::step_with_ops`), `HarvesterError`.
+    - `BlkBackendPollOps<'a, F: P0Frame>`: `PollSleepOps` adapter over `&[BlkBackend]` so `IO03`'s 5-step poll-to-sleep transition plugs directly into `BlockHarvester` loops in `IT02`.
+    - `BlockHarvester<K: VolumeKeyTable>`:
+      - `new(volume_table, crypto, config)`, `add_device(driver)` (pairs each `UpstreamBlkDriver` 1:1 with a fresh `DeviceFlushGroup`), `bind_volume(partition_id, volume_id)` (defaults to `u64::from(partition_id)`), `volume_id_for`, `is_halted`, `stats`, `volume_table`, `crypto`, `device`, `device_mut`, `flush_group`, `in_flight_op_count`, `deferred_completion_count`, `flush_notifications`, `reset_device(device_id, frame, backends)`, and `harvest_sweep(ctx, frame, backends) -> Result<SweepReport, HarvesterError>` (plus `#[cfg(feature = "dual-check-crypto")] harvest_sweep_with_fault_hook` for DFA fault-injection tests).
+      - **Pipeline per sweep:** fail-closed halt check -> worker routing/extent/staging validation -> retry deferred notifications/completions -> `drain_pending` for prior `PartialSubmit`s -> poll upstream bounce completions routed by `desc_id_device(comp.req_id)` (validating `bytes_done` and extent bounds, decrypting reads into zeroized buffers, zeroizing staging on both success and failure, resolving `DeviceFlushGroup` epochs) -> drain active agent rings via copy-once staging & `VolumeCrypto::open_volume(volume_id)` XTS-AES-256 encryption -> coalesce non-conflicting contiguous writes per upstream device (respecting `max_sg_segments`, never reordering conflicting WAW/RAW/WAR accesses) into **one `submit_batch` per upstream device** -> track admitted writes in `DeviceFlushGroup`, enqueue guest flushes, and issue at most one coalesced upstream `FLUSH` per ready device -> flush deferred `EVENT_IDX` notifications.
+      - **Fail-closed & error hygiene:** Any `DualCheckMismatch` / `CryptoHalted` zeroizes scratch & all unsubmitted staged ranges, completes pending unsubmitted descriptors with `VIRTIO_BLK_S_IOERR` without submitting upstream I/O, latches halted across the entire harvester/crypto/key table, and refuses every subsequent sweep with `CryptoHalted`. `PartialSubmit` retains admitted requests (leaving remaining segments queued for `drain_pending` on the next sweep) and rolls back/completes unsubmitted requests with `IOERR`. `BounceBufferOverlap`, `DeviceState::Failed`, and upstream `IOERR` fan out cleanly with zero leaked descriptors or staging slots.
+      - Internal `ZeroizingBytes` wrapper zeroizes heap scratch/decrypted buffers on clear and drop without enabling `zeroize/alloc` in `Cargo.toml`.
+- Notes for downstream tasks:
+  - `IT02`: **XTS LBA tweak convention:** `BlockHarvester` uses the **volume-logical 4 KiB block LBA** (`guest_sector / 8 = (location.sector - extent.start_sector) / 8`) as the IEEE P1619 XTS tweak, matching `VolumeCrypto::encrypt_blocks(volume_id, block_lba, data)` on an `FS28` image starting at block `0` regardless of the host's `VolumeExtent::start_sector`. Pair `harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends)` with `BlkBackendPollOps::new(&mut frame, &backends)` and `WorkerPoller::step_with_ops`.
+  - `CK11`: Use `bind_volume(partition_id, volume_id)` when binding opaque tenant volume IDs, and route upstream `device_id`s exclusively through `add_device` so `DeviceFlushGroup` tracks every admitted write.
+
 
 ## IO15
 

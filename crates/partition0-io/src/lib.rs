@@ -10,6 +10,7 @@ pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
 pub mod flush_group;
+pub mod harvester;
 pub mod identity;
 pub mod mock_kms;
 pub mod net_backend;
@@ -45,6 +46,10 @@ pub use device_ring::{
 pub use flush_group::{
     merge_upstream_result, DeviceFlushGroup, FlushCompletion, FlushEpochPhase, FlushGroupError,
     FlushGroupStats, FlushIssueOutcome, FlushWaiter,
+};
+pub use harvester::{
+    BlkBackendPollOps, BlockHarvester, HarvesterConfig, HarvesterError, HarvesterStats,
+    SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
