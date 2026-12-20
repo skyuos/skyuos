@@ -21,7 +21,7 @@ pub use blkptr::{
     MAX_PHYS_LEN_SECTORS,
 };
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
-pub use cache::{BlockCache, CacheError, CacheStats, DirtyKeys, EvictedEntry};
+pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use codec::{
     decode_block, decode_from_io_block, encode_data_block, encode_indirect_block,
     is_all_zero_block, logical_blake3_leaf, logical_blake3_ptr_entries, logical_blake3_with_domain,

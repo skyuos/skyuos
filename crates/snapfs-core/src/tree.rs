@@ -7,17 +7,19 @@
 //!
 //! ## Cache Coherency Invariant
 //!
-//! [`BlockCache`] stores decoded logical 4 KiB blocks keyed solely by
-//! `offset_blocks` (not `(offset_blocks, phys_blake3)`). Callers **must**
-//! invalidate a block's cache entry whenever that physical block is freed,
-//! overwritten, or reused (for example, on deferred-free drain or send-hold
-//! revocation) so stale cached bytes can never mask changed on-disk payloads.
+//! [`BlockCache`] binds every verified entry inserted by
+//! [`read_verified_block`] to its [`BlockProvenance`] (`phys_blake3`,
+//! `phys_len_sectors`, `compression`). Lookups with mismatched or missing
+//! provenance are treated as cache misses and re-verified from disk, and
+//! callers should still invalidate freed or reused blocks to reclaim cache
+//! capacity promptly and avoid serving obsolete pointers that were not
+//! invalidated after revocation.
 
 use core::fmt;
 
 use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTR_LEN};
 use crate::block_io::BlockIo;
-use crate::cache::{BlockCache, CacheError};
+use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{decode_from_io_block, CodecError};
 use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError};
 use crate::types::{BlockId, BlockIoError, BLOCK_SIZE};
@@ -126,12 +128,14 @@ impl From<CacheError> for TreeError {
 ///   `cache`.
 /// - Validates `bp` encoding constraints and checks
 ///   `layout.is_data_block(bp.offset_blocks)` before any cache lookup or I/O.
-/// - On a [`BlockCache`] hit, copies the cached logical block into `out` (see
-///   the module-level cache coherency invariant).
+/// - On a [`BlockCache`] hit matching [`BlockProvenance::from_blkptr`]`(bp)`,
+///   copies the cached logical block into `out` without performing disk I/O.
+///   Mismatched or missing provenance is treated as a cache miss.
 /// - On a cache miss, reads from `io` into `scratch`, verifies `phys_blake3`
 ///   and decodes via [`decode_from_io_block`], and performs a best-effort clean
-///   cache insert (`NeedsWriteback` and `CacheFullAllPinned` are skipped so the
-///   read path never drops dirty blocks).
+///   verified insert via [`BlockCache::insert_verified`] (`NeedsWriteback` and
+///   `CacheFullAllPinned` are skipped so dirty blocks are never overwritten or
+///   dropped).
 pub fn read_verified_block<D: BlockIo>(
     io: &mut D,
     cache: &mut BlockCache,
@@ -152,7 +156,8 @@ pub fn read_verified_block<D: BlockIo>(
         return Err(TreeError::OutOfDataRegion(bp.offset_blocks));
     }
 
-    if let Some(cached) = cache.get(bp.offset_blocks) {
+    let provenance = BlockProvenance::from_blkptr(bp);
+    if let Some(cached) = cache.get_verified(bp.offset_blocks, provenance) {
         out.copy_from_slice(cached);
         return Ok(());
     }
@@ -160,7 +165,7 @@ pub fn read_verified_block<D: BlockIo>(
     io.read_blocks(bp.offset_blocks, scratch)?;
     decode_from_io_block(scratch, bp, out)?;
 
-    match cache.insert(bp.offset_blocks, out, false, None) {
+    match cache.insert_verified(bp.offset_blocks, out, provenance, None) {
         Ok(_) | Err(CacheError::NeedsWriteback(_)) | Err(CacheError::CacheFullAllPinned) => {}
         Err(err) => return Err(TreeError::Cache(err)),
     }
@@ -684,5 +689,165 @@ mod tests {
         // Dirty block must remain intact and un-evicted.
         assert!(cache.is_dirty(dirty_key));
         assert_eq!(cache.get(dirty_key), Some(&dirty_data));
+    }
+
+    #[test]
+    fn warm_cache_rejects_mismatched_provenance_and_preserves_dirty_entries() {
+        use crate::blkptr::Compression;
+
+        let layout = make_layout();
+        let base = layout.data_start().get();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(8).unwrap();
+
+        let leaf = pattern_block(0x55);
+        let bp_leaf = store_leaf(
+            &mut io,
+            BlockId::new(base),
+            ObjectType::FileData,
+            &leaf,
+            true,
+        );
+        assert_eq!(bp_leaf.compression, Compression::Lz4);
+        assert!(bp_leaf.phys_len_sectors < 8);
+
+        let mut out = [0u8; BLOCK_SIZE];
+        let mut scratch = [0u8; BLOCK_SIZE];
+
+        // 1. Cold read populates cache with verified provenance.
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        assert_eq!(io.reads, 1);
+
+        // 2. Identical BlkPtr hits warm cache with zero disk I/O.
+        out.fill(0);
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        assert_eq!(io.reads, 1);
+
+        // 3. Flipped phys_blake3 misses warm cache and fails with DigestMismatch.
+        let mut bad_digest = bp_leaf;
+        bad_digest.phys_blake3[0] ^= 0x01;
+        assert_eq!(
+            read_verified_block(
+                &mut io,
+                &mut cache,
+                &layout,
+                &bad_digest,
+                &mut out,
+                &mut scratch
+            ),
+            Err(TreeError::Codec(CodecError::DigestMismatch))
+        );
+        assert_eq!(io.reads, 2);
+
+        // 4. Changed phys_len_sectors misses warm cache and fails verification.
+        let mut bad_len = bp_leaf;
+        bad_len.phys_len_sectors += 1;
+        assert_eq!(
+            read_verified_block(
+                &mut io,
+                &mut cache,
+                &layout,
+                &bad_len,
+                &mut out,
+                &mut scratch
+            ),
+            Err(TreeError::Codec(CodecError::DigestMismatch))
+        );
+        assert_eq!(io.reads, 3);
+
+        // 5. Changed compression misses warm cache and fails verification.
+        let mut bad_comp = bp_leaf;
+        bad_comp.compression = Compression::None;
+        // Recompute digest over the stored sector prefix so this specifically
+        // verifies compression mismatch triggers a miss and decode failure
+        // (InvalidStoredLength for sub-4 KiB Compression::None payload).
+        let stored_len = bad_comp.phys_len_sectors as usize * crate::types::SECTOR_SIZE;
+        bad_comp.phys_blake3 =
+            crate::codec::phys_blake3_128(&io.blocks[base as usize][..stored_len]);
+        assert_eq!(
+            read_verified_block(
+                &mut io,
+                &mut cache,
+                &layout,
+                &bad_comp,
+                &mut out,
+                &mut scratch
+            ),
+            Err(TreeError::Codec(CodecError::InvalidStoredLength {
+                expected: BLOCK_SIZE,
+                actual: stored_len,
+            }))
+        );
+        assert_eq!(io.reads, 4);
+
+        // 6. Original bp still hits the untouched warm verified entry with zero I/O.
+        out.fill(0);
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        assert_eq!(io.reads, 4);
+
+        // 7. Unverified clean entry inserted via cache.insert is treated as a miss.
+        let fake_clean = pattern_block(0xEE);
+        cache
+            .insert(bp_leaf.offset_blocks, &fake_clean, false, None)
+            .unwrap();
+        out.fill(0);
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        assert_eq!(io.reads, 5);
+
+        // 8. Dirty entry at the exact same offset_blocks is never overwritten.
+        let dirty_data = pattern_block(0xDD);
+        cache
+            .insert(bp_leaf.offset_blocks, &dirty_data, true, None)
+            .unwrap();
+        out.fill(0);
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        assert_eq!(io.reads, 6);
+        assert!(cache.is_dirty(bp_leaf.offset_blocks));
+        assert_eq!(cache.get(bp_leaf.offset_blocks), Some(&dirty_data));
     }
 }
