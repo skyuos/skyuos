@@ -1996,27 +1996,45 @@ pub fn discover_acpi_tables<R: AcpiTableReader + ?Sized>(
         seen_addrs[seen_count] = entry_paddr;
         seen_count += 1;
 
-        let (sig, table) = read_validated_sdt(reader, entry_paddr, None)?;
+        if entry_paddr >= MAX_HPA_END {
+            return Err(UefiAcpiError::InvalidAddressRange {
+                table: expected_sig,
+                base: entry_paddr,
+                end: entry_paddr,
+            });
+        }
+        let sig_bytes =
+            reader
+                .read_bytes(entry_paddr, 4)
+                .ok_or(UefiAcpiError::TableReadFailed {
+                    phys_addr: entry_paddr,
+                    len: 4,
+                })?;
+        let sig = [sig_bytes[0], sig_bytes[1], sig_bytes[2], sig_bytes[3]];
         match sig {
             MADT_SIGNATURE => {
                 if madt.is_some() {
                     return Err(UefiAcpiError::DuplicateTable(MADT_SIGNATURE));
                 }
+                let (_, table) = read_validated_sdt(reader, entry_paddr, Some(MADT_SIGNATURE))?;
                 madt = Some(parse_madt(table)?);
             }
             MCFG_SIGNATURE => {
                 if mcfg.is_some() {
                     return Err(UefiAcpiError::DuplicateTable(MCFG_SIGNATURE));
                 }
+                let (_, table) = read_validated_sdt(reader, entry_paddr, Some(MCFG_SIGNATURE))?;
                 mcfg = Some(parse_mcfg(table)?);
             }
             DMAR_SIGNATURE => {
                 if dmar.is_some() {
                     return Err(UefiAcpiError::DuplicateTable(DMAR_SIGNATURE));
                 }
+                let (_, table) = read_validated_sdt(reader, entry_paddr, Some(DMAR_SIGNATURE))?;
                 dmar = Some(parse_dmar(table)?);
             }
             IVRS_SIGNATURE => {
+                let _ = read_validated_sdt(reader, entry_paddr, Some(IVRS_SIGNATURE))?;
                 ivrs_present = true;
             }
             _ => {}
@@ -2811,5 +2829,40 @@ mod tests {
             parse_uefi_memory_map(&[0u8; 40], 40, 2, 0),
             Err(UefiAcpiError::UnsupportedUefiDescriptorVersion(2))
         );
+    }
+
+    #[test]
+    fn ignores_large_unrecognized_xsdt_tables_over_64k() {
+        // Ignored OEM SSDT header declaring length = 128 KiB (> MAX_ACPI_TABLE_LEN)
+        // with an intentionally invalid checksum. Only the 4-byte signature should be peeked.
+        let mut oversized_ssdt = [0u8; SDT_HEADER_LEN];
+        oversized_ssdt[0..4].copy_from_slice(b"SSDT");
+        oversized_ssdt[4..8].copy_from_slice(&(131_072u32).to_le_bytes());
+        oversized_ssdt[9] = 0xAA; // bad checksum
+
+        let mut mcfg = [0u8; MCFG_HEADER_LEN + MCFG_ALLOC_ENTRY_LEN];
+        mcfg[MCFG_HEADER_LEN..MCFG_HEADER_LEN + 8].copy_from_slice(&0xE000_0000u64.to_le_bytes());
+        mcfg[MCFG_HEADER_LEN + 11] = 0xFF;
+        finalize_sdt(&mut mcfg, MCFG_SIGNATURE, 1);
+
+        let mut xsdt = [0u8; SDT_HEADER_LEN + 16];
+        xsdt[36..44].copy_from_slice(&0x3000u64.to_le_bytes());
+        xsdt[44..52].copy_from_slice(&0x4000u64.to_le_bytes());
+        finalize_sdt(&mut xsdt, XSDT_SIGNATURE, 1);
+
+        let mut rsdp = [0u8; 36];
+        finalize_rsdp_v2(&mut rsdp, 0, 0x2000);
+
+        let mut mem = MockPhysMem::new();
+        mem.insert(0x0800, &rsdp);
+        mem.insert(0x2000, &xsdt);
+        mem.insert(0x3000, &oversized_ssdt);
+        mem.insert(0x4000, &mcfg);
+
+        let acpi = discover_acpi_tables(&mem, 0x0800).unwrap();
+        assert_eq!(acpi.scanned_table_count, 2);
+        assert!(acpi.madt.is_none());
+        assert!(acpi.dmar.is_none());
+        assert_eq!(acpi.mcfg.unwrap().entries().len(), 1);
     }
 }
