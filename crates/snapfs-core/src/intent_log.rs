@@ -160,6 +160,13 @@ pub enum IntentLogError {
     InvalidReservedBytes,
     /// Record TXG was `0`.
     InvalidTxg(Txg),
+    /// Record TXG did not match the pool's open `curr_txg`.
+    TxgMismatch {
+        /// TXG supplied by the caller.
+        found: Txg,
+        /// Open transaction group on the pool (`pool.curr_txg()`).
+        expected: Txg,
+    },
     /// Decoded `len_blocks` did not match `ceil((64 + payload_len) / 4096)`.
     InvalidLenBlocks {
         /// Encoded block count read from the header.
@@ -248,6 +255,12 @@ impl fmt::Display for IntentLogError {
             Self::InvalidTxg(txg) => {
                 write!(f, "invalid intent-log record txg: {}", txg.get())
             }
+            Self::TxgMismatch { found, expected } => write!(
+                f,
+                "intent-log record txg {} does not match pool curr_txg {}",
+                found.get(),
+                expected.get()
+            ),
             Self::InvalidLenBlocks {
                 len_blocks,
                 expected,
@@ -998,6 +1011,9 @@ impl IntentLogWriter {
     /// intent-log ring with a single [`BlockIo::flush`] covering the group.
     ///
     /// - Refuses appends before a non-zero `log_key` is durably committed.
+    /// - Requires `txg == pool.curr_txg()` (rejecting zero, stale, or future
+    ///   TXGs before any I/O so every authenticated record is bound to the open
+    ///   transaction that owns it).
     /// - Returns [`AppendOutcome::BypassRequired`] without modifying ring state
     ///   if any record's encoded size (`64 + payload_len`) exceeds `ring_bytes / 2`.
     /// - Returns [`IntentLogError::LogRingFull`] without modifying ring state if
@@ -1033,6 +1049,13 @@ impl IntentLogWriter {
         }
         if txg.get() == 0 {
             return Err(IntentLogError::InvalidTxg(txg));
+        }
+        let expected_txg = pool.curr_txg();
+        if txg != expected_txg {
+            return Err(IntentLogError::TxgMismatch {
+                found: txg,
+                expected: expected_txg,
+            });
         }
 
         let log_blocks = self.layout.log_blocks();
@@ -1934,6 +1957,89 @@ mod tests {
     }
 
     #[test]
+    fn rejects_stale_future_and_zero_txg_without_mutating_state() {
+        let layout = tiny_ring_layout();
+        let mut io = RecordingFaultIo::new(layout.total_blocks());
+        let key = test_key(0x2A);
+        let mut pool = Pool::new_empty(layout, [0; LOG_KEY_LEN], 16).unwrap();
+        let mut writer = IntentLogWriter::new(layout, 10, 0).unwrap();
+        writer
+            .rotate_and_commit_log_key(&mut pool, &mut io, key, 100, false)
+            .unwrap();
+        assert_eq!(pool.committed_txg(), Txg::new(1));
+        assert_eq!(pool.curr_txg(), Txg::new(2));
+
+        let ring_before = io.read_ring_record_bytes(layout, 0, layout.log_blocks());
+        io.clear_log();
+
+        // Zero TXG rejected.
+        assert_eq!(
+            writer.append_one(
+                &mut pool,
+                &mut io,
+                Txg::ZERO,
+                LogRecordKind::Write,
+                0,
+                b"zero"
+            ),
+            Err(IntentLogError::InvalidTxg(Txg::ZERO))
+        );
+        // Stale TXG (curr_txg - 1 == committed_txg) rejected.
+        assert_eq!(
+            writer.append_one(
+                &mut pool,
+                &mut io,
+                Txg::new(1),
+                LogRecordKind::Write,
+                0,
+                b"stale"
+            ),
+            Err(IntentLogError::TxgMismatch {
+                found: Txg::new(1),
+                expected: Txg::new(2),
+            })
+        );
+        // Future TXG (curr_txg + 1) rejected.
+        assert_eq!(
+            writer.append_one(
+                &mut pool,
+                &mut io,
+                Txg::new(3),
+                LogRecordKind::Write,
+                0,
+                b"future"
+            ),
+            Err(IntentLogError::TxgMismatch {
+                found: Txg::new(3),
+                expected: Txg::new(2),
+            })
+        );
+
+        assert_eq!(io.write_count, 0);
+        assert_eq!(io.flush_count, 0);
+        assert_eq!(pool.state(), VolumeState::Clean);
+        assert_eq!(writer.next_seq(), 10);
+        assert_eq!(writer.write_head_block(), 0);
+        assert_eq!(writer.used_blocks(), 0);
+        assert_eq!(
+            io.read_ring_record_bytes(layout, 0, layout.log_blocks()),
+            ring_before
+        );
+
+        // Exact pool.curr_txg() succeeds.
+        let curr_txg = pool.curr_txg();
+        let AppendOutcome::Appended(summary) = writer
+            .append_one(&mut pool, &mut io, curr_txg, LogRecordKind::Write, 0, b"ok")
+            .unwrap()
+        else {
+            panic!("expected Appended for matching pool.curr_txg()");
+        };
+        assert_eq!(summary.first_seq, 10);
+        assert_eq!(writer.next_seq(), 11);
+        assert_eq!(writer.used_blocks(), 1);
+    }
+
+    #[test]
     fn error_display_and_std_error_smoke() {
         let errs = [
             IntentLogError::VolumeFailed,
@@ -1945,6 +2051,10 @@ mod tests {
             IntentLogError::InvalidFlags(0x80),
             IntentLogError::InvalidReservedBytes,
             IntentLogError::InvalidTxg(Txg::ZERO),
+            IntentLogError::TxgMismatch {
+                found: Txg::new(1),
+                expected: Txg::new(2),
+            },
             IntentLogError::InvalidLenBlocks {
                 len_blocks: 3,
                 expected: 1,
