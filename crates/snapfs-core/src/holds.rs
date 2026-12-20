@@ -751,9 +751,11 @@ impl SendHoldTable {
             requirement,
             Some(req @ AllocRequirement::Contiguous(_)) if !req.is_satisfied(allocator)
         );
+        let mut extra_retained = alloc::vec![0u64; self.holds.len()];
+        let mut extra_freeable = alloc::vec![0u64; self.holds.len()];
         let mut count = 0;
 
-        for hold in &self.holds {
+        for (i, hold) in self.holds.iter().enumerate() {
             let reserve_unmet =
                 additional_held_blocks.is_some_and(|extra| retained.saturating_add(extra) > cap);
             let alloc_unmet = match requirement {
@@ -765,13 +767,35 @@ impl SendHoldTable {
                 break;
             }
             count += 1;
-            retained = retained.saturating_sub(hold.retained_blocks() as u64);
-            let freeable = hold
-                .held_blocks
-                .iter()
-                .filter(|&&(bp, freeing_txg)| bp.birth_txg == curr_txg || freeing_txg <= durable)
-                .count() as u64;
-            avail = avail.saturating_add(freeable);
+
+            // Blocks carried in from earlier revoked holds already selected `i`
+            // as their newest matching hold, so they exit when `i` is revoked.
+            retained = retained.saturating_sub(extra_retained[i]);
+            avail = avail.saturating_add(extra_freeable[i]);
+
+            for &(bp, freeing_txg) in &hold.held_blocks {
+                if bp.birth_txg == curr_txg {
+                    // `release_inner` returns same-TXG blocks before consulting HoldHook.
+                    retained = retained.saturating_sub(1);
+                    avail = avail.saturating_add(1);
+                    continue;
+                }
+                let demote_to = self.holds[i + 1..]
+                    .iter()
+                    .rposition(|h| bp.birth_txg <= h.hold_txg && h.hold_txg < freeing_txg)
+                    .map(|offset| i + 1 + offset);
+                if let Some(j) = demote_to {
+                    extra_retained[j] = extra_retained[j].saturating_add(1);
+                    if freeing_txg <= durable {
+                        extra_freeable[j] = extra_freeable[j].saturating_add(1);
+                    }
+                } else {
+                    retained = retained.saturating_sub(1);
+                    if freeing_txg <= durable {
+                        avail = avail.saturating_add(1);
+                    }
+                }
+            }
         }
         count
     }
@@ -2241,5 +2265,93 @@ mod tests {
         assert_eq!(holds.retained_blocks(), 0);
         assert!(holds.is_empty());
         assert!(alloc.is_allocatable(bp.offset_blocks));
+    }
+
+    #[test]
+    fn same_txg_demotion_prevalidates_second_hold_atomically() {
+        let layout = test_layout(); // 128 data blocks
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(0);
+
+        // Exhaust all 128 blocks so allocatable == 0 for AllocatorPressure check.
+        let mut all_blocks = Vec::with_capacity(128);
+        for _ in 0..128 {
+            all_blocks.push(alloc.allocate_one().unwrap());
+        }
+
+        let h1 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b1 = make_bp(all_blocks[0], 90);
+        // b1 sits in h1 with freeing_txg = 100 (<= durable_txg 100).
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b1,
+                    Txg::new(100),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h1 }
+        );
+
+        // Second hold shares hold_txg = 95 so revoking h1 demotes b1 into h2.
+        let h2 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b2 = make_bp(all_blocks[1], 91);
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b2,
+                    Txg::new(105),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h2 }
+        );
+
+        // Subcase A: ReserveExceeded with cap = 1. Without demotion tracking,
+        // subtracting h1's 1 block from retained (2 -> 1 <= 1) would skip
+        // pre-validating h2, remove h1, demote b1 into h2, and then fail on h2.
+        holds.set_hold_reserve_blocks(1);
+        let err_res = holds
+            .enforce_hold_reserve(0, Txg::new(104), &mut tracker, &mut alloc)
+            .unwrap_err();
+        assert!(matches!(
+            err_res,
+            HoldError::Release(ReleaseError::FreeingAfterCurrent { .. })
+        ));
+        assert_eq!(holds.active_hold_count(), 2);
+        assert_eq!(holds.hold_retained_blocks(h1), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h2), Some(1));
+        assert_eq!(holds.held_in(b1.offset_blocks), Some((h1, Txg::new(100))));
+        assert_eq!(holds.held_in(b2.offset_blocks), Some((h2, Txg::new(105))));
+
+        // Subcase B: AllocatorPressure asking for 1 block (under reserve cap).
+        // Without demotion tracking, h1's durable b1 would look freeable and skip
+        // pre-validating h2, mutating h1 before failing on h2.
+        holds.set_hold_reserve_blocks(100);
+        let err_alloc = holds
+            .reclaim_for_allocation(
+                AllocRequirement::Blocks(1),
+                Txg::new(104),
+                &mut tracker,
+                &mut alloc,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_alloc,
+            HoldError::Release(ReleaseError::FreeingAfterCurrent { .. })
+        ));
+        assert_eq!(holds.active_hold_count(), 2);
+        assert_eq!(holds.hold_retained_blocks(h1), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h2), Some(1));
+        assert_eq!(holds.held_in(b1.offset_blocks), Some((h1, Txg::new(100))));
+        assert_eq!(holds.held_in(b2.offset_blocks), Some((h2, Txg::new(105))));
+        assert_eq!(alloc.allocatable_blocks(), 0);
     }
 }
