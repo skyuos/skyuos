@@ -335,8 +335,8 @@ pub trait VerifiedFrame {
    | Offset | Length | Region | Contents |
    | :--- | :--- | :--- | :--- |
    | `0x0000_0000` | `0x0000_1000` (4 KiB) | `MMU_BATCH_STAGING` | Staging page for up to 64 `MmuOp` entries (`64 × 24 = 1536` B) |
-   | `0x0000_1000` | `0x0000_4000` (16 KiB) | `SNAP_CTRL_QUEUE` | `G2P` ring (`0x0000_1000`, 8 KiB) + `P2G` ring (`0x0000_3000`, 8 KiB); each starts with a 64 B `SnapCtrlRingHeader` (`head: u32`, `tail: u32`, `reserved: [u32; 14]`) |
-   | `0x0000_5000` | `0x0001_0000` (64 KiB) | `CONSOLE_RING` | 64 B `ConsoleRingHeader` (`head: u32`, `tail: u32`, `exit_status_valid: u32`, `exit_status: i32`, `reserved: [u32; 12]`) + `65,472` B output ring |
+   | `0x0000_1000` | `0x0000_4000` (16 KiB) | `SNAP_CTRL_QUEUE` | `G2P` ring (`0x0000_1000`, 8 KiB): 64 B `SnapCtrlRingHeader` (`head`/`tail` wrapping `u32` slot indices) @ `+0x0000`, reserved @ `+0x0040..0x1000`, 4 KiB data @ `+0x1000..0x2000` (32 × 128 B slots for `SnapAck` / zero-padded `SnapRevoke`). `P2G` ring (`0x0000_3000`, 8 KiB): 64 B header @ `+0x0000`, reserved @ `+0x0040..0x1000`, 4 KiB data @ `+0x1000..0x2000` (128 × 32 B slots for `SnapRelease`). |
+   | `0x0000_5000` | `0x0001_0000` (64 KiB) | `CONSOLE_RING` | 64 B `ConsoleRingHeader` (`head`/`tail` wrapping `u32` byte offsets, `exit_status_valid: u32`, `exit_status: i32`, `reserved: [u32; 12]`) @ `+0x0000`, reserved @ `+0x0040..0x8000`, 32 KiB (`32,768` B, power-of-two) output ring @ `+0x8000..0x10000` |
    | `0x0001_5000` | `0x0000_B000` (44 KiB) | `VIRTIO_QUEUE_META` | 4 KiB config page (`0x0001_5000`), `blk`/`net_rx`/`net_tx` 12 KiB 256-slot split rings (`0x0001_6000`, `0x0001_9000`, `0x0001_C000`), 4 KiB reserved (`0x0001_F000`) |
    | `0x0002_0000` | `0x003E_0000` (3,968 KiB) | `VIRTIO_BLK_DATA` | `virtio-blk` DMA data buffers |
    | `0x0040_0000` | `0x0060_0000` (6 MiB) | `VIRTIO_NET_RX_DATA` | 96 × 64 KiB `virtio-net` RX super-frame slots |
@@ -376,7 +376,7 @@ pub trait VerifiedFrame {
 
 #### `BootInfo` Page Layout (4,096 Bytes, `align(4096)`)
 
-Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_shift < 64`, `init_cmdline_len <= 512`, page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` outside `user_untyped` and `dma_arena`.
+Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_shift < 64`, `init_cmdline_len <= 512`, `0 < ram_len <= USER_VA_LIMIT` (page-aligned), page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` with `vcpu_shared_state_gpa + 64 <= ram_len` outside `user_untyped` and `dma_arena`.
 
 | Offset | Field | Type | Notes |
 | :--- | :--- | :--- | :--- |
@@ -550,7 +550,7 @@ These rules matter because a height collapse removes indirect blocks that the se
 4. Blocks retained only by holds are capped at `hold_reserve_blocks`, which the boot-info page sets (default: 10% of the data region). When a write would exceed that cap, or the allocator would otherwise run out of space, the guest **revokes** holds from oldest to newest until the retained blocks fit under the cap and the allocation can proceed. Revoking only the oldest hold is not enough: blocks overwritten after a newer hold was created sit in that newer hold's set, so the oldest hold may free nothing. For each revoked hold, the guest posts `SnapRevoke { hold_id }`, notifies Partition 0, and returns the hold's blocks through the release path. Guest writes continue. Revocation is safe even if Partition 0 does not cooperate: any reused block the streamer reads fails `phys_blake3` verification, the send aborts, and nothing is pinned. The next checkpoint is sent incrementally from the agent's last *pinned* manifest, which the guest does not need to keep locally.
 5. Holds are volatile. A guest restart drops them all (their blocks are already free on disk), and Partition 0 cancels any in-flight send for that guest.
 
-**Snapshot control record wire formats (`crates/hv-abi::snap_ctrl`, little-endian).** Records travel over `SNAP_CTRL_G2P_RING` (`SnapAck`, `SnapRevoke`) and `SNAP_CTRL_P2G_RING` (`SnapRelease`) in `[STATIC_DMA_ARENA]` (§4.2). Decoders reject wrong lengths, wrong tags, unknown enum bytes, and nonzero reserved bytes.
+**Snapshot control record wire formats (`crates/hv-abi::snap_ctrl`, little-endian).** Records travel in fixed aligned slots over `SNAP_CTRL_G2P_RING` (32 × 128 B slots; `SnapAck`, and `SnapRevoke` zero-padded to 128 B) and `SNAP_CTRL_P2G_RING` (128 × 32 B slots; `SnapRelease`) in `[STATIC_DMA_ARENA]` (§4.2). Ring `head`/`tail` cursors are wrapping `u32` slot indices (`idx & (SLOTS - 1)`), so every `SnapAck` referenced by `HvCall::SnapCommitAck { ack_dma_off }` is contiguous and 128-byte aligned. Decoders reject wrong lengths, wrong tags, unknown enum bytes, and nonzero reserved bytes.
 
 | Record (size) | Tag `[0]` | Kind `[1]` | Payload | Reserved (must be `0`) |
 | :--- | :--- | :--- | :--- | :--- |

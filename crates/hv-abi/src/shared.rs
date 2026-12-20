@@ -4,7 +4,7 @@
 //! Settled in `WS05-hv-abi-shared-pages` (design §3.1, §4.2, §5).
 
 use crate::arena::STATIC_DMA_ARENA_SIZE;
-use crate::hypercall::PAGE_SIZE;
+use crate::hypercall::{PAGE_SIZE, USER_VA_LIMIT};
 
 /// Guest monotonic timer expired (`HvCall::SetTimer`).
 pub const EV_TIMER: u32 = 1 << 0;
@@ -279,7 +279,10 @@ impl BootInfo {
             return Err(BootInfoError::InvalidCmdline);
         }
 
-        if self.ram_len == 0 || (self.ram_len & (PAGE_SIZE - 1)) != 0 {
+        if self.ram_len == 0
+            || (self.ram_len & (PAGE_SIZE - 1)) != 0
+            || self.ram_len > USER_VA_LIMIT
+        {
             return Err(BootInfoError::InvalidRamLen);
         }
 
@@ -321,6 +324,9 @@ impl BootInfo {
             .vcpu_shared_state_gpa
             .checked_add(state_size)
             .ok_or(BootInfoError::InvalidSharedStateGpa)?;
+        if state_end > self.ram_len {
+            return Err(BootInfoError::InvalidSharedStateGpa);
+        }
         if ranges_overlap(
             self.vcpu_shared_state_gpa,
             state_end,
@@ -341,42 +347,40 @@ impl BootInfo {
     /// Returns an iterator over the NUL-separated argument slices in `init_cmdline`.
     ///
     /// Caps inspection at [`INIT_CMDLINE_MAX`] so calling on an unvalidated page never panics.
-    /// A single trailing NUL terminator is ignored rather than yielding an empty final argument.
+    /// A single trailing NUL terminator is stripped, while empty arguments before or between
+    /// NUL separators (e.g. `b"a\0\0"` -> `[b"a", b""]`) are preserved uniformly.
     pub fn init_args(&self) -> InitArgs<'_> {
         let len = (self.init_cmdline_len as usize).min(INIT_CMDLINE_MAX);
         let mut slice = &self.init_cmdline[..len];
         if let Some(stripped) = slice.strip_suffix(&[0]) {
             slice = stripped;
         }
-        InitArgs { remaining: slice }
+        let inner = if slice.is_empty() {
+            None
+        } else {
+            Some(slice.split(is_nul as fn(&u8) -> bool))
+        };
+        InitArgs { inner }
     }
+}
+
+type NulPred = fn(&u8) -> bool;
+
+fn is_nul(b: &u8) -> bool {
+    *b == 0
 }
 
 /// Iterator yielding NUL-separated `argv` byte slices from [`BootInfo::init_cmdline`].
 #[derive(Clone, Debug)]
 pub struct InitArgs<'a> {
-    remaining: &'a [u8],
+    inner: Option<core::slice::Split<'a, u8, NulPred>>,
 }
 
 impl<'a> Iterator for InitArgs<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining.is_empty() {
-            return None;
-        }
-        match self.remaining.iter().position(|&b| b == 0) {
-            Some(pos) => {
-                let arg = &self.remaining[..pos];
-                self.remaining = &self.remaining[pos + 1..];
-                Some(arg)
-            }
-            None => {
-                let arg = self.remaining;
-                self.remaining = &[];
-                Some(arg)
-            }
-        }
+        self.inner.as_mut()?.next()
     }
 }
 
@@ -541,10 +545,10 @@ mod tests {
         let base = valid_boot_info();
         assert_eq!(base.validate(), Ok(()));
 
-        // Shared state mapped outside ram_len is also permitted.
-        let mut ext_state = base;
-        ext_state.vcpu_shared_state_gpa = base.ram_len;
-        assert_eq!(ext_state.validate(), Ok(()));
+        // Last valid 64-byte slot inside kernel_typed is accepted.
+        let mut end_state = base;
+        end_state.vcpu_shared_state_gpa = base.kernel_typed_base + base.kernel_typed_len - 64;
+        assert_eq!(end_state.validate(), Ok(()));
 
         let mut bi = base;
         bi.magic = 0;
@@ -603,6 +607,10 @@ mod tests {
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidRamLen));
 
         let mut bi = base;
+        bi.ram_len = USER_VA_LIMIT + PAGE_SIZE;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidRamLen));
+
+        let mut bi = base;
         bi.kernel_typed_base = 1;
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidSegmentBounds));
 
@@ -631,6 +639,14 @@ mod tests {
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidSharedStateGpa));
 
         let mut bi = base;
+        bi.vcpu_shared_state_gpa = base.ram_len;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidSharedStateGpa));
+
+        let mut bi = base;
+        bi.vcpu_shared_state_gpa = 0xFFFF_FFFF_FFFF_FF00;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidSharedStateGpa));
+
+        let mut bi = base;
         bi.vcpu_shared_state_gpa = !63u64;
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidSharedStateGpa));
     }
@@ -650,6 +666,20 @@ mod tests {
         let mut single_nul = BootInfo::zeroed();
         single_nul.init_cmdline_len = 1;
         assert_eq!(single_nul.init_args().count(), 0);
+
+        let mut one_arg = BootInfo::zeroed();
+        let cmd = b"a\0";
+        one_arg.init_cmdline_len = cmd.len() as u32;
+        one_arg.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+        let args: Vec<&[u8]> = one_arg.init_args().collect();
+        assert_eq!(args, std::vec![&b"a"[..]]);
+
+        let mut trailing_empty = BootInfo::zeroed();
+        let cmd = b"a\0\0";
+        trailing_empty.init_cmdline_len = cmd.len() as u32;
+        trailing_empty.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+        let args: Vec<&[u8]> = trailing_empty.init_args().collect();
+        assert_eq!(args, std::vec![&b"a"[..], &b""[..]]);
 
         let mut no_trailing_nul = BootInfo::zeroed();
         let cmd = b"/app\0arg1";
