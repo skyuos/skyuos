@@ -20,8 +20,12 @@
 //! | `32` | `4064` | `extents` | `entry_count` pairs of `(start_block: u64, len_blocks: u64)` LE; trailing slots zero |
 //!
 //! Multi-leaf trees permit non-full leaves (`1 <= entry_count <= 254`) so
-//! [`PoolAllocator::persist`] always has a fixed point across fan-out
-//! boundaries (for example, 256 isolated 1-block extents).
+//! [`PoolAllocator::persist`] eliminates threshold cliffs across fan-out
+//! boundaries when enough allocatable blocks exist (for example, `256` or
+//! `16,322` isolated 1-block extents). Residual shape gaps (`r = 2, 66, 67`,
+//! and analogous gaps at higher levels) remain unsolvable if deferred/held
+//! blocks prevent both coalescing and stepping across the gap; in that case
+//! `persist` returns [`AllocError::NoSpace`] and rolls back cleanly.
 //!
 //! Both leaf and indirect blocks are encoded via [`crate::codec`] and verified
 //! with full `phys_blake3` checking via [`decode_from_io_block`] on load.
@@ -29,6 +33,10 @@
 //! because SnapFS allocates whole 4 KiB blocks and avoiding per-call LZ4 scratch
 //! allocation keeps commits lean in `no_std`; loaders accept both
 //! `Compression::None` and `Compression::Lz4`.
+//! TXG commit (`FS11`) owns flush ordering (`tree blocks -> FLUSH -> uberblock -> FLUSH`)
+//! and headroom/block reservation policy so commits keep enough allocatable
+//! blocks to persist `alloc_tree` without saturating on deferred-free sets or
+//! residual shape gaps.
 //!
 //! ## Two-Set Invariant
 //!
@@ -826,15 +834,20 @@ impl PoolAllocator {
     ///
     /// Because allocating blocks removes them from `on_disk_free` (and may split
     /// an extent by at most `+1` when `allocatable ⊂ on_disk_free`), block
-    /// reservation runs a bounded convergence loop until
-    /// `reserved.len() == total_tree_blocks(on_disk_free.len())`. On any
-    /// `NoSpace`, encoding, or I/O error, both `on_disk_free` and `allocatable`
-    /// are rolled back cleanly to their pre-call state.
+    /// reservation runs a bounded convergence loop until some non-empty leaf
+    /// count `L` in `[ceil(E / 254), E]` has exact tree block count
+    /// `reserved.len()` (balancing extents across non-full leaves across
+    /// threshold cliffs such as `256` or `16,322` isolated extents). Residual
+    /// shape gaps (`r = 2, 66, 67`, and analogous gaps at higher levels) remain
+    /// if deferred/held blocks prevent both coalescing and stepping across the
+    /// gap. On any `NoSpace`, encoding, or I/O error, both `on_disk_free` and
+    /// `allocatable` are rolled back cleanly to their pre-call state.
     ///
     /// None of the returned `allocated_bps` remain in `on_disk_free` or
     /// `allocatable`. This function writes tree blocks via
     /// [`BlockIo::write_blocks`] without flushing; TXG commit (`FS11`) owns
-    /// flush ordering (`tree blocks -> FLUSH -> uberblock -> FLUSH`).
+    /// flush ordering (`tree blocks -> FLUSH -> uberblock -> FLUSH`) and
+    /// block-reservation headroom policy.
     pub fn persist(
         &mut self,
         layout: &PoolLayout,
@@ -851,7 +864,7 @@ impl PoolAllocator {
         let saved_on_disk_free = self.on_disk_free.clone();
         let saved_allocatable = self.allocatable.clone();
 
-        match self.persist_inner(txg, io) {
+        match self.persist_inner(txg, io, &saved_on_disk_free, &saved_allocatable) {
             Ok(res) => Ok(res),
             Err(err) => {
                 self.on_disk_free = saved_on_disk_free;
@@ -865,8 +878,11 @@ impl PoolAllocator {
         &mut self,
         txg: Txg,
         io: &mut impl BlockIo,
+        saved_on_disk_free: &[Extent],
+        saved_allocatable: &[Extent],
     ) -> Result<(BlkPtr, Vec<BlkPtr>), AllocError> {
-        let (mut reserved, leaf_count) = self.allocate_for_persist()?;
+        let (mut reserved, leaf_count) =
+            self.allocate_for_persist(saved_on_disk_free, saved_allocatable)?;
         if self.on_disk_free.is_empty() {
             debug_assert!(reserved.is_empty());
             debug_assert_eq!(leaf_count, 0);
@@ -929,13 +945,14 @@ impl PoolAllocator {
         Ok((root_bp, allocated_bps))
     }
 
-    fn allocate_for_persist(&mut self) -> Result<(Vec<BlockId>, usize), AllocError> {
-        let saved_on_disk_free = self.on_disk_free.clone();
-        let saved_allocatable = self.allocatable.clone();
-
-        // Fast path: pure lowest-LBA first-fit loop (with balanced leaf
-        // distribution across fan-out threshold cliffs).
-        match self.converge_loop(ConvergeMode::LowestLba) {
+    fn allocate_for_persist(
+        &mut self,
+        saved_on_disk_free: &[Extent],
+        saved_allocatable: &[Extent],
+    ) -> Result<(Vec<BlockId>, usize), AllocError> {
+        // Fast path: batched O(N) lowest-LBA cursor loop with single-pass
+        // compaction (plus balanced leaf distribution across threshold cliffs).
+        match self.converge_lowest_lba_batched() {
             Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
             Err(err) => return Err(err),
@@ -944,8 +961,8 @@ impl PoolAllocator {
         // Boundary fallback 1: prefer allocations that preserve or increase the
         // extent count (delta_E >= 0) so we do not drop below a 254 / 254*64^k
         // leaf-count threshold after reserving multiple blocks.
-        self.on_disk_free = saved_on_disk_free.clone();
-        self.allocatable = saved_allocatable.clone();
+        restore_from_slice(&mut self.on_disk_free, saved_on_disk_free);
+        restore_from_slice(&mut self.allocatable, saved_allocatable);
         match self.converge_loop(ConvergeMode::PreferPreserve) {
             Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
@@ -954,16 +971,16 @@ impl PoolAllocator {
 
         // Boundary fallback 2: prefer consuming exact 1-block free extents
         // (delta_E == -1) so we step below the threshold cleanly.
-        self.on_disk_free = saved_on_disk_free.clone();
-        self.allocatable = saved_allocatable.clone();
+        restore_from_slice(&mut self.on_disk_free, saved_on_disk_free);
+        restore_from_slice(&mut self.allocatable, saved_allocatable);
         match self.converge_loop(ConvergeMode::PreferCollapse) {
             Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
             Err(err) => return Err(err),
         }
 
-        self.on_disk_free = saved_on_disk_free;
-        self.allocatable = saved_allocatable;
+        restore_from_slice(&mut self.on_disk_free, saved_on_disk_free);
+        restore_from_slice(&mut self.allocatable, saved_allocatable);
         let requested = total_tree_blocks(self.on_disk_free.len())? as u64;
         Err(AllocError::NoSpace {
             requested,
@@ -971,8 +988,129 @@ impl PoolAllocator {
         })
     }
 
-    fn converge_loop(&mut self, mode: ConvergeMode) -> Result<(Vec<BlockId>, usize), AllocError> {
+    /// Selects lowest-LBA blocks using monotone cursors into `self.allocatable`
+    /// and `self.on_disk_free`, avoiding repeated O(N) `Vec::remove(0)` shifts
+    /// on heavily fragmented pools, and compacts both vectors once at the end.
+    fn converge_lowest_lba_batched(&mut self) -> Result<(Vec<BlockId>, usize), AllocError> {
+        let e0 = self.on_disk_free.len();
+        let mut e_delta: isize = 0;
         let mut reserved: Vec<BlockId> = Vec::new();
+        let max_iters = total_tree_blocks(e0)?.saturating_mul(2).saturating_add(256);
+
+        let mut alloc_idx = 0usize;
+        let mut alloc_off = 0u64;
+        let mut free_idx = 0usize;
+        // Unconsumed tail [rem_start, rem_end) of `self.on_disk_free[free_idx]`
+        // when `cur_loaded` is true. Because `reserved` is strictly ascending,
+        // earlier blocks in the same extent have already been accounted for.
+        let mut cur_loaded = false;
+        let mut rem_start = 0u64;
+        let mut rem_end = 0u64;
+
+        let mut take_next =
+            |allocatable: &[Extent], on_disk_free: &[Extent]| -> Option<(BlockId, isize)> {
+                while alloc_idx < allocatable.len() {
+                    let ext = allocatable[alloc_idx];
+                    if alloc_off < ext.len_blocks {
+                        let blk = ext.start_block.get() + alloc_off;
+                        alloc_off += 1;
+                        if alloc_off == ext.len_blocks {
+                            alloc_idx += 1;
+                            alloc_off = 0;
+                        }
+
+                        // Advance free_idx to the unique extent containing `blk`.
+                        if !cur_loaded || blk >= rem_end {
+                            while free_idx < on_disk_free.len() {
+                                let f = on_disk_free[free_idx];
+                                let f_start = f.start_block.get();
+                                let f_end = f_start + f.len_blocks;
+                                if blk < f_end {
+                                    rem_start = f_start;
+                                    rem_end = f_end;
+                                    cur_loaded = true;
+                                    break;
+                                }
+                                free_idx += 1;
+                            }
+                        }
+                        debug_assert!(cur_loaded && rem_start <= blk && blk < rem_end);
+
+                        let delta = if rem_start == blk && rem_end == blk + 1 {
+                            rem_start = rem_end;
+                            -1
+                        } else if rem_start == blk {
+                            rem_start = blk + 1;
+                            0
+                        } else if rem_end == blk + 1 {
+                            rem_end = blk;
+                            0
+                        } else {
+                            // Interior split: left half [rem_start, blk) stays behind;
+                            // right half [blk + 1, rem_end) remains for later blocks.
+                            rem_start = blk + 1;
+                            1
+                        };
+                        return Some((BlockId::new(blk), delta));
+                    }
+                    alloc_idx += 1;
+                    alloc_off = 0;
+                }
+                None
+            };
+
+        for _ in 0..max_iters {
+            let e = (e0 as isize + e_delta) as usize;
+            if let Some(leaf_count) = find_leaf_count_for_blocks(e, reserved.len())? {
+                compact_remove_sorted_blocks(&mut self.allocatable, &reserved);
+                compact_remove_sorted_blocks(&mut self.on_disk_free, &reserved);
+                return Ok((reserved, leaf_count));
+            }
+
+            let min_blocks = total_tree_blocks(e)?;
+            if reserved.len() < min_blocks {
+                let Some((blk, delta)) = take_next(&self.allocatable, &self.on_disk_free) else {
+                    return Err(AllocError::NoSpace {
+                        requested: min_blocks as u64,
+                        available: self.allocatable_blocks(),
+                    });
+                };
+                reserved.push(blk);
+                e_delta += delta;
+                continue;
+            }
+
+            // Overshoot past `min_blocks`: compact once and delegate to the
+            // rare exact-shrink / gap-stepping loop on the real vectors.
+            let max_blocks = max_tree_blocks_for_extents(e)?;
+            if reserved.len() < max_blocks {
+                if let Some((blk, delta)) = take_next(&self.allocatable, &self.on_disk_free) {
+                    reserved.push(blk);
+                    e_delta += delta;
+                    continue;
+                }
+            }
+
+            compact_remove_sorted_blocks(&mut self.allocatable, &reserved);
+            compact_remove_sorted_blocks(&mut self.on_disk_free, &reserved);
+            return self.finish_overshoot_loop(reserved, ConvergeMode::LowestLba);
+        }
+
+        Err(AllocError::NoSpace {
+            requested: total_tree_blocks((e0 as isize + e_delta) as usize)? as u64,
+            available: self.allocatable_blocks(),
+        })
+    }
+
+    fn converge_loop(&mut self, mode: ConvergeMode) -> Result<(Vec<BlockId>, usize), AllocError> {
+        self.finish_overshoot_loop(Vec::new(), mode)
+    }
+
+    fn finish_overshoot_loop(
+        &mut self,
+        mut reserved: Vec<BlockId>,
+        mode: ConvergeMode,
+    ) -> Result<(Vec<BlockId>, usize), AllocError> {
         let max_iters = total_tree_blocks(self.on_disk_free.len())?
             .saturating_mul(2)
             .saturating_add(256);
@@ -1386,6 +1524,51 @@ fn remove_from_set(set: &mut Vec<Extent>, target: Extent) {
             },
         );
     }
+}
+
+/// Restores `dst` from `src` while reusing `dst`'s existing allocation.
+#[inline]
+fn restore_from_slice(dst: &mut Vec<Extent>, src: &[Extent]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
+/// Removes a strictly sorted slice of single blocks (all assumed present in
+/// `set`) in a single O(set.len() + removed.len()) pass while preserving
+/// sorted, non-overlapping, non-adjacent invariants.
+fn compact_remove_sorted_blocks(set: &mut Vec<Extent>, removed: &[BlockId]) {
+    if removed.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(set.len());
+    let mut r_idx = 0usize;
+    for &ext in set.iter() {
+        let mut cur = ext.start_block.get();
+        let end = cur + ext.len_blocks;
+        while r_idx < removed.len() {
+            let b = removed[r_idx].get();
+            if b >= end {
+                break;
+            }
+            debug_assert!(b >= cur);
+            if b > cur {
+                out.push(Extent {
+                    start_block: BlockId::new(cur),
+                    len_blocks: b - cur,
+                });
+            }
+            cur = b + 1;
+            r_idx += 1;
+        }
+        if cur < end {
+            out.push(Extent {
+                start_block: BlockId::new(cur),
+                len_blocks: end - cur,
+            });
+        }
+    }
+    debug_assert_eq!(r_idx, removed.len());
+    *set = out;
 }
 
 #[cfg(test)]
@@ -2108,6 +2291,8 @@ mod tests {
     struct SparseBlockDev {
         total_blocks: u64,
         blocks: alloc::collections::BTreeMap<u64, [u8; BLOCK_SIZE]>,
+        fail_write_at: Option<usize>,
+        writes: usize,
     }
 
     impl SparseBlockDev {
@@ -2115,6 +2300,8 @@ mod tests {
             Self {
                 total_blocks,
                 blocks: alloc::collections::BTreeMap::new(),
+                fail_write_at: None,
+                writes: 0,
             }
         }
     }
@@ -2139,6 +2326,11 @@ mod tests {
 
         fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
             let count = crate::block_io::validate_block_range(self.num_blocks(), start, buf.len())?;
+            if self.fail_write_at == Some(self.writes) {
+                self.writes += 1;
+                return Err(BlockIoError::IoError);
+            }
+            self.writes += 1;
             for i in 0..count as usize {
                 let off = i * BLOCK_SIZE;
                 let mut blk = [0u8; BLOCK_SIZE];
@@ -2397,5 +2589,224 @@ mod tests {
             PoolAllocator::load_from_disk(&layout, l2_bp, &mut dev),
             Err(AllocError::DuplicateTreeNode { block: dup_l1_blk })
         );
+    }
+
+    #[test]
+    fn persist_converges_on_16322_isolated_singles() {
+        // 16,322 = 254 * 64 + 66: k=0..=65 -> min 68 blocks; k=66 -> E=16,256
+        // hits the 66..=67 gap, stepping to k=68 (E=16,254, L=65, level 2).
+        let count = MAX_EXTENTS_PER_LEAF * BLKPTRS_PER_INDIRECT + 66;
+        assert_eq!(count, 16_322);
+        let data_blocks = (count as u64) * 2 + 16;
+        let layout = test_layout(data_blocks);
+        let mut dev = SparseBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+
+        alloc.allocate(data_blocks).unwrap();
+        for i in 0..count as u64 {
+            alloc
+                .free_immediate(Extent::new(ds.checked_add(i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), count);
+
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(13), &mut dev).unwrap();
+        assert_eq!(root_bp.level, 2);
+        assert_eq!(bps.len(), 68);
+        assert_eq!(alloc.on_disk_free_extents().len(), count - 68);
+        assert!(
+            find_leaf_count_for_blocks(alloc.on_disk_free_extents().len(), bps.len())
+                .unwrap()
+                .is_some()
+        );
+        for bp in &bps {
+            assert!(!alloc.is_on_disk_free(bp.offset_blocks));
+            assert!(!alloc.is_allocatable(bp.offset_blocks));
+        }
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
+    }
+
+    #[test]
+    fn persist_converges_on_254_deferred_plus_3_singles() {
+        let layout = test_layout(600);
+        let mut dev = MemBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+
+        alloc.allocate(600).unwrap();
+        for i in 0..254u64 {
+            alloc
+                .mark_on_disk_free(Extent::new(ds.checked_add(i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        for i in 0..3u64 {
+            alloc
+                .free_immediate(Extent::new(ds.checked_add(520 + i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), 257);
+        assert_eq!(alloc.allocatable_blocks(), 3);
+
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(14), &mut dev).unwrap();
+        assert_eq!(root_bp.level, 1);
+        assert_eq!(bps.len(), 3);
+        assert_eq!(alloc.on_disk_free_extents().len(), 254);
+        assert_eq!(alloc.allocatable_blocks(), 0);
+        assert_invariants(&alloc);
+        for bp in &bps {
+            assert!(!alloc.is_on_disk_free(bp.offset_blocks));
+            assert!(!alloc.is_allocatable(bp.offset_blocks));
+        }
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
+    }
+
+    #[test]
+    fn load_and_persist_reject_invalid_children_and_layout_mismatch() {
+        let layout = test_layout(128);
+        let other_layout = test_layout(192);
+        let mut dev = MemBlockDev::new(layout.total_blocks());
+        let ds = layout.data_start();
+
+        // LayoutMismatch on persist and load_from_disk.
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let before = alloc.clone();
+        assert_eq!(
+            alloc.persist(&other_layout, Txg::new(1), &mut dev),
+            Err(AllocError::LayoutMismatch)
+        );
+        assert_eq!(alloc, before);
+        assert_eq!(
+            PoolAllocator::load_from_disk(&other_layout, BlkPtr::hole(), &mut dev),
+            Err(AllocError::LayoutMismatch)
+        );
+
+        // Wrong child level (level-2 indirect pointing to a level-0 leaf).
+        let leaf_blk = ds.checked_add(1).unwrap();
+        let bad_parent_blk = ds.checked_add(2).unwrap();
+        let leaf_plain =
+            encode_alloc_leaf(&[Extent::new(ds.checked_add(10).unwrap(), 1).unwrap()]).unwrap();
+        let (leaf_bp, leaf_buf) = finalize_encoded_node(
+            encode_data_block(&leaf_plain, false),
+            leaf_blk,
+            Txg::new(1),
+            0,
+        )
+        .unwrap();
+        let mut bad_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        bad_ptrs[0] = leaf_bp;
+        let (bad_parent_bp, bad_parent_buf) = finalize_encoded_node(
+            encode_indirect_block(&bad_ptrs, false).unwrap(),
+            bad_parent_blk,
+            Txg::new(1),
+            2,
+        )
+        .unwrap();
+        dev.write_blocks(leaf_blk, &leaf_buf).unwrap();
+        dev.write_blocks(bad_parent_blk, &bad_parent_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, bad_parent_bp, &mut dev),
+            Err(AllocError::InvalidTreeLevel {
+                expected: Some(1),
+                actual: 0,
+            })
+        );
+
+        // Non-canonical hole child inside an indirect block.
+        let hole_parent_blk = ds.checked_add(3).unwrap();
+        let bad_hole_child = BlkPtr {
+            birth_txg: Txg::new(1),
+            ..BlkPtr::hole()
+        };
+        let mut hole_parent_buf = [0u8; BLOCK_SIZE];
+        hole_parent_buf[..BLKPTR_LEN].copy_from_slice(&bad_hole_child.to_bytes().unwrap());
+        let hole_parent_bp = BlkPtr {
+            offset_blocks: hole_parent_blk,
+            birth_txg: Txg::new(1),
+            phys_len_sectors: 8,
+            compression: Compression::None,
+            level: 1,
+            obj_type: ObjectType::AllocTree.as_u8(),
+            phys_blake3: crate::codec::phys_blake3_128(&hole_parent_buf),
+            logical_blake3: [0u8; 16],
+        };
+        dev.write_blocks(hole_parent_blk, &hole_parent_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, hole_parent_bp, &mut dev),
+            Err(AllocError::NonCanonicalHole)
+        );
+
+        // All-hole indirect block encoded directly as raw zero bytes.
+        let empty_ind_blk = ds.checked_add(4).unwrap();
+        let all_zero = [0u8; BLOCK_SIZE];
+        let empty_ind_bp = BlkPtr {
+            offset_blocks: empty_ind_blk,
+            birth_txg: Txg::new(1),
+            phys_len_sectors: 8,
+            compression: Compression::None,
+            level: 1,
+            obj_type: ObjectType::AllocTree.as_u8(),
+            phys_blake3: crate::codec::phys_blake3_128(&all_zero),
+            logical_blake3: [0u8; 16],
+        };
+        dev.write_blocks(empty_ind_blk, &all_zero).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, empty_ind_bp, &mut dev),
+            Err(AllocError::EmptyIndirectBlock)
+        );
+    }
+
+    #[test]
+    fn persist_50k_isolated_singles_scales_and_rolls_back() {
+        const COUNT: usize = 50_000;
+        let data_blocks = (COUNT as u64) * 2 + 16;
+        let layout = test_layout(data_blocks);
+        let mut dev = SparseBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+
+        alloc.allocate(data_blocks).unwrap();
+        // Build the 50k checkerboard directly in O(N) via ordered free_immediate
+        // calls (appending at the end avoids O(N^2) test setup shifts).
+        alloc.on_disk_free.reserve(COUNT);
+        alloc.allocatable.reserve(COUNT);
+        for i in 0..COUNT as u64 {
+            let ext = Extent::new(ds.checked_add(i * 2).unwrap(), 1).unwrap();
+            alloc.on_disk_free.push(ext);
+            alloc.allocatable.push(ext);
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), COUNT);
+
+        // Forced mid-write error must roll back all 50k extents exactly.
+        let before = alloc.clone();
+        dev.fail_write_at = Some(10);
+        assert_eq!(
+            alloc.persist(&layout, Txg::new(15), &mut dev),
+            Err(AllocError::Io(BlockIoError::IoError))
+        );
+        assert_eq!(alloc.on_disk_free_extents(), before.on_disk_free_extents());
+        assert_eq!(alloc.allocatable_extents(), before.allocatable_extents());
+
+        // Succeed cleanly and round-trip from disk.
+        dev.fail_write_at = None;
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(16), &mut dev).unwrap();
+        assert_eq!(root_bp.level, 2);
+        assert!(
+            find_leaf_count_for_blocks(alloc.on_disk_free_extents().len(), bps.len())
+                .unwrap()
+                .is_some()
+        );
+        for bp in &bps {
+            assert!(!alloc.is_on_disk_free(bp.offset_blocks));
+            assert!(!alloc.is_allocatable(bp.offset_blocks));
+        }
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
+        assert_eq!(loaded.allocatable_extents(), alloc.on_disk_free_extents());
     }
 }
