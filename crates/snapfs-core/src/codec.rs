@@ -29,6 +29,22 @@
 //! presence of trailing sector zero-padding. On decode, [`decode_block`]
 //! verifies `phys_blake3` **before** touching or decompressing the payload, and
 //! rejects nonzero trailing padding bytes even if `phys_blake3` matches.
+//!
+//! ## `BlockIo` 4 KiB Buffer vs. Hashed Sector Prefix
+//!
+//! [`BlockIo`](crate::BlockIo) transfers whole 4 KiB ([`BLOCK_SIZE`]) blocks,
+//! whereas a compressed block's `phys_blake3` covers only its
+//! `phys_len_sectors * SECTOR_SIZE` prefix:
+//!
+//! - Write [`EncodedBlock::io_block`] (the full zero-padded 4 KiB buffer) to
+//!   `BlockIo::write_blocks`. Do **not** pass [`EncodedBlock::stored_bytes`]
+//!   directly to `BlockIo::write_blocks`, as a sub-4 KiB prefix fails with
+//!   [`BlockIoError::UnalignedLength`](crate::BlockIoError::UnalignedLength).
+//! - Read a full 4 KiB block from `BlockIo::read_blocks`, then decode with
+//!   [`decode_from_io_block`], which checks that trailing bytes past
+//!   `phys_len_sectors * SECTOR_SIZE` are zero and passes only the exact sector
+//!   prefix to [`decode_block`]. (Passing a 4 KiB buffer for a compressed block
+//!   directly to [`decode_block`] returns [`CodecError::InvalidStoredLength`].)
 
 use core::fmt;
 
@@ -90,8 +106,13 @@ pub enum EncodedBlock {
 }
 
 impl EncodedBlock {
-    /// Returns the exact slice of stored bytes to write to disk for
+    /// Returns the exact hashed sector-aligned prefix
+    /// (`phys_len_sectors * SECTOR_SIZE` bytes) covered by `phys_blake3` for
     /// [`EncodedBlock::Stored`], or `None` for [`EncodedBlock::Hole`].
+    ///
+    /// For compressed blocks this slice is shorter than [`BLOCK_SIZE`] and must
+    /// **not** be passed directly to [`BlockIo::write_blocks`](crate::BlockIo::write_blocks);
+    /// use [`Self::io_block`] for 4 KiB `BlockIo` writes.
     #[inline]
     pub fn stored_bytes(&self) -> Option<&[u8]> {
         match self {
@@ -106,9 +127,25 @@ impl EncodedBlock {
             }
         }
     }
+
+    /// Returns the full zero-padded 4 KiB ([`BLOCK_SIZE`]) buffer suitable for
+    /// [`BlockIo::write_blocks`](crate::BlockIo::write_blocks), or `None` for
+    /// [`EncodedBlock::Hole`].
+    ///
+    /// Bytes past `phys_len_sectors * SECTOR_SIZE` are guaranteed to be zero.
+    /// When reading the block back from `BlockIo::read_blocks`, pass the 4 KiB
+    /// buffer to [`decode_from_io_block`] (or slice `&block[..phys_len_sectors * SECTOR_SIZE]`
+    /// before calling [`decode_block`]).
+    #[inline]
+    pub fn io_block(&self) -> Option<&[u8; BLOCK_SIZE]> {
+        match self {
+            Self::Hole => None,
+            Self::Stored { phys_bytes, .. } => Some(phys_bytes),
+        }
+    }
 }
 
-/// Errors returned by [`decode_block`].
+/// Errors returned by [`decode_block`] and [`decode_from_io_block`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CodecError {
     /// `bp.phys_len_sectors` was not in `1..=8` (including `0` for a hole).
@@ -125,7 +162,8 @@ pub enum CodecError {
     DigestMismatch,
     /// LZ4 header or compressed stream was invalid or failed to decompress.
     DecompressFailed,
-    /// Trailing sector padding bytes after the compressed payload were nonzero.
+    /// Trailing zero padding after the compressed payload (or after
+    /// `phys_len_sectors * SECTOR_SIZE` in a 4 KiB `BlockIo` buffer) was nonzero.
     NonZeroPadding,
     /// Decompressed byte length did not equal [`BLOCK_SIZE`] (`4096`).
     InvalidDecodedLength(usize),
@@ -147,7 +185,7 @@ impl fmt::Display for CodecError {
             }
             Self::DigestMismatch => f.write_str("physical BLAKE3-128 digest mismatch"),
             Self::DecompressFailed => f.write_str("LZ4 decompression failed"),
-            Self::NonZeroPadding => f.write_str("nonzero trailing padding in LZ4 block"),
+            Self::NonZeroPadding => f.write_str("nonzero trailing padding in stored block"),
             Self::InvalidDecodedLength(len) => {
                 write!(
                     f,
@@ -234,6 +272,12 @@ pub fn is_all_zero_block(block: &[u8; BLOCK_SIZE]) -> bool {
 ///   returns [`EncodedBlock::Stored`] with [`Compression::Lz4`].
 /// - Otherwise stores `plain` uncompressed with [`Compression::None`] and
 ///   `phys_len_sectors = 8`.
+///
+/// **Performance note:** the pinned `lz4_flex` 0.11.7 `compress_into`
+/// allocates a zeroed boxed 4,096-entry `u16` hash table (`HashTable4KU16`,
+/// 8 KiB via `alloc`) on every call, including for incompressible blocks.
+/// Measure this cost in benchmarks before enabling compression by default;
+/// reusable per-worker compressor state can be evaluated if it dominates.
 pub fn encode_data_block(plain: &[u8; BLOCK_SIZE], try_lz4: bool) -> EncodedBlock {
     if is_all_zero_block(plain) {
         return EncodedBlock::Hole;
@@ -390,6 +434,33 @@ pub fn decode_block(
             Ok(())
         }
     }
+}
+
+/// Decodes a block from a full 4 KiB ([`BLOCK_SIZE`]) buffer returned by
+/// [`BlockIo::read_blocks`](crate::BlockIo::read_blocks).
+///
+/// Validates that `bp.phys_len_sectors` is in `1..=8`, confirms every trailing
+/// byte past `bp.phys_len_sectors * SECTOR_SIZE` is `0` (matching the layout
+/// returned by [`EncodedBlock::io_block`]), and then delegates the exact sector
+/// prefix `&block[..bp.phys_len_sectors * SECTOR_SIZE]` to [`decode_block`].
+///
+/// On error, `out` is left unmodified if validation fails before
+/// decompression.
+pub fn decode_from_io_block(
+    block: &[u8; BLOCK_SIZE],
+    bp: &BlkPtr,
+    out: &mut [u8; BLOCK_SIZE],
+) -> Result<(), CodecError> {
+    if bp.phys_len_sectors == 0 || bp.phys_len_sectors > MAX_PHYS_LEN_SECTORS {
+        return Err(CodecError::PhysLengthOutOfRange(bp.phys_len_sectors));
+    }
+
+    let stored_len = bp.phys_len_sectors as usize * SECTOR_SIZE;
+    if block[stored_len..].iter().any(|&b| b != 0) {
+        return Err(CodecError::NonZeroPadding);
+    }
+
+    decode_block(&block[..stored_len], bp, out)
 }
 
 #[cfg(test)]
@@ -912,6 +983,139 @@ mod tests {
             core::fmt::write(&mut writer, format_args!("{err}")).unwrap();
             assert!(writer.len > 0);
         }
+    }
+
+    struct DummyBlockDev<const N: usize> {
+        blocks: [[u8; BLOCK_SIZE]; N],
+        flushed: bool,
+    }
+
+    impl<const N: usize> DummyBlockDev<N> {
+        fn new() -> Self {
+            Self {
+                blocks: [[0u8; BLOCK_SIZE]; N],
+                flushed: false,
+            }
+        }
+    }
+
+    impl<const N: usize> crate::BlockIo for DummyBlockDev<N> {
+        fn num_blocks(&self) -> u64 {
+            N as u64
+        }
+
+        fn read_blocks(
+            &mut self,
+            start: BlockId,
+            buf: &mut [u8],
+        ) -> Result<(), crate::BlockIoError> {
+            let count = crate::validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            let start_idx = start.get() as usize;
+            for i in 0..count {
+                let dst = &mut buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                dst.copy_from_slice(&self.blocks[start_idx + i]);
+            }
+            Ok(())
+        }
+
+        fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), crate::BlockIoError> {
+            let count = crate::validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            let start_idx = start.get() as usize;
+            for i in 0..count {
+                let src = &buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                self.blocks[start_idx + i].copy_from_slice(src);
+            }
+            self.flushed = false;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), crate::BlockIoError> {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn block_io_compressed_round_trip_and_tail_validation() {
+        use crate::{BlockIo, BlockIoError};
+
+        assert_eq!(EncodedBlock::Hole.io_block(), None);
+
+        let plain = [42u8; BLOCK_SIZE];
+        let encoded = encode_data_block(&plain, true);
+        let (compression, phys_len_sectors, phys_blake3, logical_blake3) = match &encoded {
+            EncodedBlock::Stored {
+                compression,
+                phys_len_sectors,
+                phys_blake3,
+                logical_blake3,
+                ..
+            } => (
+                *compression,
+                *phys_len_sectors,
+                *phys_blake3,
+                *logical_blake3,
+            ),
+            EncodedBlock::Hole => panic!("expected Stored"),
+        };
+        assert_eq!(compression, Compression::Lz4);
+        assert!(phys_len_sectors < MAX_PHYS_LEN_SECTORS);
+
+        let bp = make_blkptr(
+            1,
+            7,
+            compression,
+            phys_len_sectors,
+            phys_blake3,
+            logical_blake3,
+        );
+        let mut dev = DummyBlockDev::<4>::new();
+
+        // Passing the sub-4 KiB hashed prefix directly to BlockIo fails with UnalignedLength.
+        let stored_prefix = encoded.stored_bytes().unwrap();
+        assert!(stored_prefix.len() < BLOCK_SIZE);
+        assert_eq!(
+            dev.write_blocks(bp.offset_blocks, stored_prefix),
+            Err(BlockIoError::UnalignedLength)
+        );
+
+        // Writing the full zero-padded 4 KiB io_block succeeds.
+        let io_buf = encoded.io_block().unwrap();
+        dev.write_blocks(bp.offset_blocks, io_buf).unwrap();
+        dev.flush().unwrap();
+        assert!(dev.flushed);
+
+        // Reading back a full 4 KiB block and passing it straight to decode_block fails.
+        let mut read_buf = [0u8; BLOCK_SIZE];
+        dev.read_blocks(bp.offset_blocks, &mut read_buf).unwrap();
+        let mut decoded = [0xEEu8; BLOCK_SIZE];
+        assert_eq!(
+            decode_block(&read_buf, &bp, &mut decoded),
+            Err(CodecError::InvalidStoredLength {
+                expected: phys_len_sectors as usize * SECTOR_SIZE,
+                actual: BLOCK_SIZE,
+            })
+        );
+
+        // decode_from_io_block validates the zero tail and decodes the sector prefix cleanly.
+        decode_from_io_block(&read_buf, &bp, &mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+
+        // Nonzero byte in the unused 4 KiB tail fails without modifying out.
+        let mut dirty_tail = read_buf;
+        dirty_tail[BLOCK_SIZE - 1] = 0x01;
+        let mut untouched = [0xCCu8; BLOCK_SIZE];
+        assert_eq!(
+            decode_from_io_block(&dirty_tail, &bp, &mut untouched),
+            Err(CodecError::NonZeroPadding)
+        );
+        assert_eq!(untouched, [0xCCu8; BLOCK_SIZE]);
+
+        // Hole BlkPtr is rejected cleanly.
+        assert_eq!(
+            decode_from_io_block(&read_buf, &BlkPtr::hole(), &mut untouched),
+            Err(CodecError::PhysLengthOutOfRange(0))
+        );
     }
 
     struct FixedBufWriter<'a> {
