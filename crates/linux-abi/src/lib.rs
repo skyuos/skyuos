@@ -11,6 +11,7 @@ pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
 pub mod frame_alloc;
+pub mod futex_rseq;
 pub mod page_fault;
 pub mod pipe;
 pub mod process;
@@ -47,6 +48,22 @@ pub use fd_table::{
     O_CLOEXEC, O_CREAT, O_DIRECT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
+pub use futex_rseq::{
+    read_user_timespec, read_user_u32, read_user_u64, release_clear_child_tid,
+    rseq_preempt_abort_if_in_cs, sys_arch_prctl, sys_futex, sys_futex_with_resolver,
+    sys_get_robust_list, sys_get_robust_list_from_table, sys_rseq, sys_set_robust_list,
+    sys_set_tid_address, validate_futex_addr, wake_cleared_child_tids, walk_robust_list_on_exit,
+    walk_robust_list_on_exit_with_resolver, write_user_u32, write_user_u64, FutexKey, FutexTable,
+    FutexWaitOutcome, FutexWaiter, RobustList, RobustListHead, RobustWalkReport, RseqAbi, RseqCs,
+    RseqRegistration, RseqTable, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS,
+    DEFAULT_MAX_FUTEX_WAITERS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
+    FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_TID_MASK,
+    FUTEX_WAIT, FUTEX_WAITERS, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET,
+    ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT, RSEQ_ABI_ALIGN, RSEQ_ABI_SIZE,
+    RSEQ_CS_FLAG_NO_RESTART_ON_MIGRATE, RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT,
+    RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL, RSEQ_FLAG_UNREGISTER, SYS_GET_ROBUST_LIST,
+    SYS_SET_ROBUST_LIST,
+};
 pub use page_fault::{
     resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,
     PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER, PF_ERR_WRITE,
