@@ -10,10 +10,18 @@ VERUS_FILES=(
     "verify/verus/smoke.rs"
 )
 
+resolve_abs_path() {
+    local p="$1"
+    local dir base
+    dir="$(cd "$(dirname "${p}")" && pwd -P)"
+    base="$(basename "${p}")"
+    printf '%s/%s\n' "${dir}" "${base}"
+}
+
 locate_verus() {
     if [[ -n "${VERUS_BIN:-}" ]]; then
         if [[ -x "${VERUS_BIN}" ]]; then
-            printf '%s\n' "${VERUS_BIN}"
+            resolve_abs_path "${VERUS_BIN}"
             return 0
         fi
         echo "error: VERUS_BIN is set to '${VERUS_BIN}', which is not executable" >&2
@@ -22,12 +30,12 @@ locate_verus() {
 
     local default_bin="${VERUS_HOME:-${HOME}/.local/verus-${VERUS_VERSION}}/verus-x86-linux/verus"
     if [[ -x "${default_bin}" ]]; then
-        printf '%s\n' "${default_bin}"
+        resolve_abs_path "${default_bin}"
         return 0
     fi
 
     if command -v verus >/dev/null 2>&1; then
-        command -v verus
+        resolve_abs_path "$(command -v verus)"
         return 0
     fi
 

@@ -36,21 +36,37 @@ fi
 mkdir -p "${VERUS_DIR}"
 TMP_DIR="$(mktemp -d "${VERUS_DIR}/.install-tmp.XXXXXX")"
 moved_backup=0
-moved_new=0
+preserve_backup=0
 BACKUP_SUBDIR="${TMP_DIR}/backup"
+TMP_ZIP="${TMP_DIR}/${VERUS_ARCHIVE}"
+EXTRACT_DIR="${TMP_DIR}/extract"
 
 cleanup() {
     local rc=$?
-    if (( rc != 0 && moved_backup == 1 && moved_new == 0 )) && [[ -e "${BACKUP_SUBDIR}" && ! -e "${TARGET_SUBDIR}" ]]; then
-        mv "${BACKUP_SUBDIR}" "${TARGET_SUBDIR}" || true
+    if (( rc != 0 && moved_backup == 1 && preserve_backup == 0 )) && [[ -e "${BACKUP_SUBDIR}" ]]; then
+        if [[ ! -e "${TARGET_SUBDIR}" && ! -L "${TARGET_SUBDIR}" ]]; then
+            if mv "${BACKUP_SUBDIR}" "${TARGET_SUBDIR}"; then
+                echo "Restored previous Verus installation at ${TARGET_SUBDIR}" >&2
+            else
+                preserve_backup=1
+                echo "error: rollback failed; previous Verus installation preserved at ${BACKUP_SUBDIR}" >&2
+            fi
+        else
+            preserve_backup=1
+            echo "error: cannot restore ${TARGET_SUBDIR} because path exists; previous Verus installation preserved at ${BACKUP_SUBDIR}" >&2
+        fi
     fi
-    rm -rf "${TMP_DIR}"
+
+    if (( preserve_backup == 1 )) || { (( rc != 0 )) && [[ -e "${BACKUP_SUBDIR}" ]]; }; then
+        rm -rf "${TMP_ZIP}" "${EXTRACT_DIR}"
+        echo "warning: keeping backup directory for manual recovery: ${BACKUP_SUBDIR}" >&2
+    else
+        rm -rf "${TMP_DIR}"
+    fi
 }
 trap cleanup EXIT
 
 URL="https://github.com/verus-lang/verus/releases/download/${VERUS_TAG}/${VERUS_ARCHIVE}"
-TMP_ZIP="${TMP_DIR}/${VERUS_ARCHIVE}"
-EXTRACT_DIR="${TMP_DIR}/extract"
 STAGED_SUBDIR="${EXTRACT_DIR}/verus-x86-linux"
 
 echo "Downloading ${URL}..."
@@ -80,13 +96,21 @@ if [[ -e "${TARGET_SUBDIR}" ]]; then
 fi
 
 mv "${STAGED_SUBDIR}" "${TARGET_SUBDIR}"
-moved_new=1
 
 if ! verify_output="$("${VERUS_BIN}" --version)"; then
     echo "error: newly installed Verus failed to run; rolling back" >&2
-    rm -rf "${TARGET_SUBDIR}"
+    if ! rm -rf "${TARGET_SUBDIR}"; then
+        preserve_backup=1
+        echo "error: failed to remove broken ${TARGET_SUBDIR}; previous Verus installation preserved at ${BACKUP_SUBDIR}" >&2
+        exit 1
+    fi
     if (( moved_backup == 1 )) && [[ -e "${BACKUP_SUBDIR}" ]]; then
-        mv "${BACKUP_SUBDIR}" "${TARGET_SUBDIR}"
+        if mv "${BACKUP_SUBDIR}" "${TARGET_SUBDIR}"; then
+            echo "Restored previous Verus installation at ${TARGET_SUBDIR}" >&2
+        else
+            preserve_backup=1
+            echo "error: rollback failed; previous Verus installation preserved at ${BACKUP_SUBDIR}" >&2
+        fi
     fi
     exit 1
 fi
