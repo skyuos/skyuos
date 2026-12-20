@@ -6,12 +6,18 @@
 extern crate alloc;
 
 pub mod errno;
+pub mod fd_table;
 pub mod run_loop;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
 
 pub use errno::Errno;
+pub use fd_table::{
+    FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
+    FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
     PageFaultHandler, RunStopReason, StepOutcome,

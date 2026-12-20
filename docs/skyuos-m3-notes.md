@@ -60,7 +60,20 @@ _Pending._
 
 ## LX05
 
-_Pending._
+- Branch: `gemini/LX05-fd-table`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/fd_table.rs`:
+    - Linux x86-64 flag/command constants (`O_ACCMODE`, `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `FD_CLOEXEC`, `F_DUPFD`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD_CLOEXEC`, `DEFAULT_MAX_FDS`).
+    - `OpenFlags` and `FdFlags` bitmask newtypes matching the `EventMask`/`ProtFlags` convention (`from_bits`, `from_bits_truncate`, `bits`, `contains`, `union`, `intersection`, `insert`, `remove`, bitwise operators, plus `OpenFlags::access_mode`, `is_valid_access_mode`, `is_readable`, `is_writable`, `status_flags`, `for_ofd`, `with_status_flags`).
+    - `ObjectId`, `OfdId`, `OfdKind` (`Stdin`, `Stdout`, `Stderr`, `Custom(ObjectId)`), and `OpenFileDesc<H = OfdKind>` (`kind`, `flags`, `offset`). `OpenFileDesc::new` / `with_offset` strip `O_CLOEXEC` and creation flags via `OpenFlags::for_ofd()` so `F_GETFL` never leaks per-fd or creation flags.
+    - `FDTable<H = OfdKind>`: slab-backed refcounted open file descriptions (no `Rc`/`RefCell`, sequential `&self`/`&mut self` per design §4.2) with `new`, `max_fds`, `len`, `is_empty`, `is_open`, `alloc`, `get`, `get_mut`, `ofd_id`, `ofd_refcount`, `get_fd_flags`, `set_fd_flags`, `dup`, `dup2` / `dup2_replacing`, `dup3` / `dup3_replacing`, `fcntl`, `close`, and `close_on_exec`.
+    - Unit tests covering ABI constant values, flag helpers, lowest-free-fd allocation + gap reuse + `EMFILE`, `EBADF` on negative/closed/out-of-range fds, `dup` shared OFD offset/status flags with cleared `FD_CLOEXEC`, `dup2` self-dup no-op vs atomic replacement (including same-OFD target), `dup3` validation + `O_CLOEXEC`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL` preserving access mode), `close` refcount drop, `close_on_exec` selective cleanup + OFD slot reuse, and custom generic handle type `H`.
+  - `crates/linux-abi/src/lib.rs`: Added `pub mod fd_table;` and re-exports.
+- Gotchas:
+  - `FDTable::fcntl` checks `EBADF` before decoding `cmd`/`arg`; `F_DUPFD*` rejects negative or `i32`-overflowing `min_fd` with `Errno::EINVAL` and returns `Errno::EMFILE` when no free descriptor exists in `min_fd..max_fds` (including `min_fd >= max_fds`; if LTP later checks `F_DUPFD(RLIMIT_NOFILE) == EINVAL`, revisit there).
+  - `F_SETFL` mutates only `OpenFlags::STATUS_FLAGS` (`O_APPEND | O_NONBLOCK`), preserving access mode and non-status bits; `F_SETFD` truncates to `FD_CLOEXEC`.
+  - `dup2(oldfd, newfd)` is a strict no-op preserving `FD_CLOEXEC` when `oldfd == newfd` and open; `dup3` checks `oldfd == newfd` and unknown flags (`!O_CLOEXEC`) first with `EINVAL`.
+  - Callers needing to flush/release backing resources when `dup2`/`dup3` replaces an open `newfd` whose refcount hits `0` should use `dup2_replacing` / `dup3_replacing`.
 
 ## LX06
 
