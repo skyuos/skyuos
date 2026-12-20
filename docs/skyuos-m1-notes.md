@@ -398,7 +398,26 @@ _Pending._
 
 ## FS19
 
-_Pending._
+- Branch: `gemini/FS19-fsync-group-commit`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/fsync.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `COALESCE_MIN_EXTENT_BYTES = 64 KiB`, `COALESCE_MAX_EXTENT_BYTES = 256 KiB`, `WRITE_OP_HEADER_LEN = 37`.
+    - `IntentOp` (`Write`, `Truncate`, `Create` with `expected_handle`, `Unlink` with `is_rmdir`, `Rename`, `SetAttr`) and strict LE codecs `encode_intent_op` / `decode_intent_op` (`IntentOpCodecError`, `Display` + `core::error::Error`) rejecting tag/kind mismatches, nonzero reserved bytes, invalid bools, invalid names, invalid `SetAttr` masks, nonzero unset fields, truncation, and trailing bytes.
+    - `effective_coalesce_max_bytes` (clamps coalescing cap to `ring_bytes / 2 - 101` on tiny rings while preserving the 256 KiB default on the 8 MiB ring) and `coalesce_intent_ops` (merges adjacent/overlapping same-handle writes up to `max_extent_bytes` in exact chronological overwrite order without reordering across handles/metadata barriers or splitting single oversized writes so `FS17` bypass still triggers).
+  - `src/intent_log.rs`: extracted `IntentLogWriter::zero_free_ring(&mut self, pool, io)` (strictly requires `!has_uncheckpointed_records()`, zeroes/flushes ring chunks, latches `VolumeState::Failed` on any I/O error) reused by both `rotate_and_commit_log_key` and forced full-ring checkpoints.
+  - `src/fs.rs`:
+    - Added `FsError::IntentLog(IntentLogError)` and `FsError::IntentOpCodec(IntentOpCodecError)` (updating `is_io_error`, `Display`, `From`), and mapped `TxgError::Uberblock(UberblockError::Io(io))` directly to `FsError::Io(io)` (`EIO`).
+    - `SnapFs::format` commits TXG 1 via `IntentLogWriter::rotate_and_commit_log_key` (zeroed ring + committed non-zero `log_key`).
+    - `SnapFs::open` replays the valid contiguous intent-log prefix via `FS18::replay_intent_log`, applies every replayed `IntentOp` through shared `*_inner` helpers (verifying `Create::expected_handle`), seeds `IntentLogWriter` with `replay.into_writer(layout)` (`key_committed = false`), and records `last_replay_stop_reason()`.
+    - Added `SnapFs::open_with_session_key` and `SnapFs::rotate_log_key` (checkpointing any pending/uncheckpointed records before zeroing the ring and committing the new session key per §6.4), plus accessors `log_writer()`, `coalesce_max_bytes()`, `set_coalesce_max_bytes()`, `pending_log_ops_len()`, and `last_fsync_summary()`.
+    - `run_atomic` snapshots/restores `pending_log_ops` and `log_covers_dirty` on non-I/O rollback.
+    - `FsOps::fsync` coalesces pending dirty ops and appends one contiguous sequence-numbered `IntentLogWriter::append_group` with one covering `FLUSH` (`wrote_uberblock == false`); clean repeated `fsync` is a zero-I/O no-op; `BypassRequired` (> half ring) and uncommitted session keys force a four-phase TXG commit (`checkpoint_and_sync(now_ns, false)`); `LogRingFull` forces a TXG commit advancing the watermark and zeroes/flushes the now-free ring (`checkpoint_and_sync(now_ns, true)`) with zero sequence gaps; any log/ring-zero/key-rotation/flush failure returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed`.
+    - `FsOps::sync` performs an explicit full TXG commit advancing the intent-log watermark.
+  - Notes for `FS30`/`FS31`/`FS42`/`IT05`:
+    - `FS30`/`FS31`: use `SnapFs::format` / `SnapFs::open_with_session_key` for multi-session crash fuzzing with intent-log `fsync`, and `SnapFs::open` to verify exact recovery of acknowledged prefixes (`last_replay_stop_reason()`, `log_writer().next_seq()`) without advancing the uberblock on read-only inspection.
+    - `FS42`: `zero_free_ring` enforces `!has_uncheckpointed_records()`, and `LogRingFull` checkpoints `tree -> FLUSH -> UB(new watermark) -> FLUSH` strictly before zeroing ring blocks.
+    - `IT05`: `fsync` returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed` on any intent-log write, ring-zero, key-rotation, or flush fault.
+  - Unit tests: 2 new tests in `fsync::tests` (all-variant round-trip & malformed payload rejections, 64–256 KiB coalescing/overlaps/barriers/tiny-ring cap) + updated `fsync_commits_durable_state_surviving_power_loss_and_reopen` + 5 new integration tests in `fs::tests` (64–256 KiB group commit with single flush & zero seq gaps, tiny-ring forced TXG commit + ring clear + clean `EndOfLog`, large-write bypass commit, crash/reopen replay of all 6 metadata & data ops + key rotation, and injectable write/flush/key-rotation/ring-zero faults returning `EIO` & latching `VolumeState::Failed`).
 
 ## FS20
 
