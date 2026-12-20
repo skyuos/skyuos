@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    # Safe crates (#![forbid(unsafe_code)])
+    "crates/hv-abi",
+    "crates/frame-api",
+    "crates/frame-mock",
+    "crates/ckpt-types",
+    "crates/snapfs-core",
+    "crates/snapfs-sim",
+    "crates/snapfs-tools",
+    "crates/virtio-guest",
+    "crates/net-core",
+    "crates/linux-abi",
+    "crates/partition0-io",
+    # Crates allowed to contain unsafe (docs/skyuos-design.md §4.3)
+    "crates/ostd-hv",
+    "crates/cvm-hv",
+    "crates/p0-frame",
+    "crates/p0-vaes",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
