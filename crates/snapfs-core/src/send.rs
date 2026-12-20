@@ -215,6 +215,13 @@ pub enum SendError<E> {
         /// Object type found in the dnode.
         obj_type: ObjectType,
     },
+    /// Base TXG exceeded target root `birth_txg` (or base root `birth_txg` exceeded `base_txg`).
+    BirthTxgRegression {
+        /// Earlier TXG bound that should have been `<= later`.
+        earlier: Txg,
+        /// Later TXG bound that violated monotonicity.
+        later: Txg,
+    },
     /// Record counter, block index, or object ID arithmetic overflowed `u64`.
     IntegerOverflow,
     /// Embedded [`BlkPtr`] validation or decoding error.
@@ -284,6 +291,12 @@ impl<E: fmt::Display> fmt::Display for SendError<E> {
                 f,
                 "object {} has non-user object type {obj_type:?}",
                 id.get()
+            ),
+            Self::BirthTxgRegression { earlier, later } => write!(
+                f,
+                "birth TXG regression: expected {} <= {}",
+                earlier.get(),
+                later.get()
             ),
             Self::IntegerOverflow => f.write_str("integer overflow during full send"),
             Self::BlkPtr(err) => write!(f, "send BlkPtr error: {err}"),
@@ -539,20 +552,20 @@ pub fn send_full<D: BlockIo, S: StreamSink>(
     })
 }
 
-struct IndirectCursor {
-    buf: Box<[u8; BLOCK_SIZE]>,
-    level: u8,
-    base_block: u64,
-    next_slot: usize,
+pub(crate) struct IndirectCursor {
+    pub(crate) buf: Box<[u8; BLOCK_SIZE]>,
+    pub(crate) level: u8,
+    pub(crate) base_block: u64,
+    pub(crate) next_slot: usize,
 }
 
-struct TreeWalker<'a, D: BlockIo> {
-    io: &'a mut D,
-    cache: &'a mut BlockCache,
-    layout: &'a PoolLayout,
-    scratch: &'a mut [u8; BLOCK_SIZE],
-    stack: &'a mut Vec<IndirectCursor>,
-    free_bufs: &'a mut Vec<Box<[u8; BLOCK_SIZE]>>,
+pub(crate) struct TreeWalker<'a, D: BlockIo> {
+    pub(crate) io: &'a mut D,
+    pub(crate) cache: &'a mut BlockCache,
+    pub(crate) layout: &'a PoolLayout,
+    pub(crate) scratch: &'a mut [u8; BLOCK_SIZE],
+    pub(crate) stack: &'a mut Vec<IndirectCursor>,
+    pub(crate) free_bufs: &'a mut Vec<Box<[u8; BLOCK_SIZE]>>,
 }
 
 impl<D: BlockIo> TreeWalker<'_, D> {
@@ -564,7 +577,7 @@ impl<D: BlockIo> TreeWalker<'_, D> {
         self.free_bufs.push(buf);
     }
 
-    fn visit_non_hole_blocks<E, F>(
+    pub(crate) fn visit_non_hole_blocks<E, F>(
         &mut self,
         obj_id: ObjectId,
         dnode: &Dnode,
@@ -811,7 +824,7 @@ impl<D: BlockIo> TreeWalker<'_, D> {
     }
 }
 
-fn validate_child_bp<E>(
+pub(crate) fn validate_child_bp<E>(
     layout: &PoolLayout,
     bp: &BlkPtr,
     expected_level: u8,
@@ -852,7 +865,10 @@ fn validate_child_bp<E>(
 }
 
 #[inline]
-fn decode_slot<E>(indirect: &[u8; BLOCK_SIZE], slot_idx: usize) -> Result<BlkPtr, SendError<E>> {
+pub(crate) fn decode_slot<E>(
+    indirect: &[u8; BLOCK_SIZE],
+    slot_idx: usize,
+) -> Result<BlkPtr, SendError<E>> {
     let off = slot_idx * BLKPTR_LEN;
     let slice: &[u8; BLKPTR_LEN] = indirect[off..off + BLKPTR_LEN]
         .try_into()
@@ -861,7 +877,7 @@ fn decode_slot<E>(indirect: &[u8; BLOCK_SIZE], slot_idx: usize) -> Result<BlkPtr
 }
 
 #[inline]
-const fn is_user_object_type(obj_type: ObjectType) -> bool {
+pub(crate) const fn is_user_object_type(obj_type: ObjectType) -> bool {
     matches!(
         obj_type,
         ObjectType::FileData | ObjectType::Directory | ObjectType::Symlink
@@ -869,7 +885,7 @@ const fn is_user_object_type(obj_type: ObjectType) -> bool {
 }
 
 #[inline]
-fn dnode_to_object_record(id: ObjectId, dnode: &Dnode, replace: bool) -> StreamRecord {
+pub(crate) fn dnode_to_object_record(id: ObjectId, dnode: &Dnode, replace: bool) -> StreamRecord {
     StreamRecord::Object {
         id,
         obj_type: dnode.obj_type,
@@ -888,7 +904,7 @@ fn dnode_to_object_record(id: ObjectId, dnode: &Dnode, replace: bool) -> StreamR
 }
 
 #[inline]
-fn alloc_block_box() -> Box<[u8; BLOCK_SIZE]> {
+pub(crate) fn alloc_block_box() -> Box<[u8; BLOCK_SIZE]> {
     vec![0u8; BLOCK_SIZE]
         .into_boxed_slice()
         .try_into()

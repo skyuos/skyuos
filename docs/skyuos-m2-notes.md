@@ -400,7 +400,36 @@ _Pending._
 
 ## HV15
 
-_Pending._
+- Branch: `gemini/HV15-events-timer-halt`
+- Scope:
+  - `crates/cvm-hv/src/events_timer.rs` (explicitly re-exported from `crates/cvm-hv/src/lib.rs`, `#![no_std]`, zero-heap; `scheduler.rs`, `address_space.rs`, `elf_loader.rs`, `syscall.rs`, and `Cargo.lock` untouched):
+    - **`VcpuSharedState` validation, mapping, and atomic access:**
+      - `valid_event_mask_for_partition(partition_id)` (asserts `EV_TIMER == P0_EV_TIMER` and `EV_ALL_VALID == P0_EV_ALL_VALID` at compile time).
+      - `validate_vcpu_shared_state_gpa(slice, gpa) -> Result<u64, EventsError>`: enforces 64-byte alignment, overflow-safe bounds strictly within `[KERNEL_TYPED_MEM]` for agents (disjoint from `[STATIC_DMA_ARENA]` and `[USER_AND_CACHE_UNTYPED]`) or `R_0` for Partition 0, returning `slice.hpa.base + gpa`.
+      - `map_vcpu_shared_state_page(mem, root_hpa, slice, gpa)` (maps the containing 4 KiB page `U/S = 1, RW-, NX` via `PageTableRoot::map_4k` or validates an existing mapping) and `verify_vcpu_shared_state_mapping(mem, root_hpa, slice, gpa)` (accepts 4 KiB or 2 MiB user `RW-`/`NX` leaves pointing to the exact expected HPA, rejecting supervisor/huge-mismatch/RO/exec leaves).
+      - `SharedStateOps` trait (same-width atomic ops + default `has_unmasked_pending` and `raise_events_and_check_poll_active` for `HV16` `DmaNotify`: `fetch_or(AcqRel)` → `fence(SeqCst)` → `poll_active.load(Acquire)`).
+      - Zero-`unsafe` 64-byte-aligned `AtomicVcpuSharedState` (compile-time size/align/`offset_of!` assertions matching `hv_abi::VcpuSharedState`) for host tests and `.bss` cells, plus `RawVcpuSharedState` (`unsafe from_ptr` / `unsafe from_hpa` using `AtomicU32::from_ptr` / `AtomicU64::from_ptr` without creating `&VcpuSharedState`/`&mut VcpuSharedState` references).
+    - **Paravirtual clock parameters (`tsc_scale`, `BootInfo` fields, `RDTSC` conversion):**
+      - `TscScale` (`from_tsc_khz` pure integer `u128` selecting largest `shift < 64` with `mult` in `1..=u32::MAX`, `validate`, `from_boot_info`, `apply_to_boot_info`, overflow-safe `cycles_to_ns`).
+      - `PvClockParams` (`new`, `validate`, `monotonic_ns_from_tsc` delegating to `hv_abi::VcpuSharedState::monotonic_ns_from_tsc`, `wall_clock_ns_from_tsc` with `i128` saturation matching `FR04`, continuous `reepoch`, `apply_to_boot_info`, `publish_to` using the exact `FR04`/`IO01` writer ordering `odd Relaxed` → `fence(Release)` → payload `Relaxed` → `even Release`, paired with `read_time_params` enforcing `fence(Acquire)` before `seq2`).
+      - `tsc_khz_from_cpuid(leaf15, leaf16)` + `DEFAULT_FALLBACK_TSC_KHZ` (`2_000_000` kHz = 2 GHz).
+    - **`SetTimer` and `EV_TIMER` delivery (`HV11` host quantum strictly unmaskable):**
+      - `handle_set_timer` / `handle_set_timer_with_backend` returning `SetTimerOutcome`: `deadline_ns == 0` cancels without raising events; `0 < deadline_ns <= now_ns` expires immediately (disarming guest deadline, latching `EV_TIMER` in both `CoreScheduler` and `VcpuSharedState`, keeping LAPIC armed at the 2 ms host quantum); `deadline_ns > now_ns` arms/re-arms while capping the physical LAPIC deadline via `effective_lapic_deadline_ns` so `host_quantum_deadline_ns` is never postponed or disarmed.
+      - `deliver_timer_tick_events(scheduler, current_shared, now_ns)`: syncs `evt_masked` from `VcpuSharedState`, runs `CoreScheduler::on_lapic_timer_tick`, raises `EV_TIMER` into `VcpuSharedState` **only** when `outcome.guest_timer_expired == true` (host preemption delivers zero guest events).
+      - `inject_guest_event(scheduler, partition_id, shared, mask)` (validates mask against `valid_event_mask_for_partition`, latches in both `CoreScheduler` and `VcpuSharedState`) and `has_unmasked_pending_events(partition_id, shared)`.
+    - **`PollOrHalt` (`CLI` → check → `STI; HLT; CLI`):**
+      - `HaltCpuBackend` seam, `PollOrHaltOutcome` (`ReturnedImmediately` | `HaltedAndWoke`), and `poll_or_halt_with_backend`: executes `cli()`, syncs `evt_masked`, checks elapsed guest timer expiry and `pending_events & valid_mask`, returns immediately without halting when any valid bit is set (leaving bits set until taken by the guest), otherwise executes `sti_hlt_cli()` and re-checks timer expiry + `pending_events`.
+      - Bare-metal `events_timer::arch`: `HardwareHaltCpu` (`cli` and single indivisible `sti; hlt; cli` asm block, both omitting `nomem` so LLVM cannot reorder event loads across the interrupt shadow), `rdtsc()` (`lfence; rdtsc; lfence` omitting `nomem`), and `detect_tsc_khz()`.
+    - **Hypercall adapter for `HV17`/`HV30`:** `dispatch_timer_or_halt_call` decodes `HvCall::SetTimer` (`5`) and `HvCall::PollOrHalt` (`6`) via `HvCall::from_raw_regs` (rejecting nonzero unused registers with `HvStatus::Einval`) for both Partition 0 and agents, returning `None` for all other call numbers.
+    - `EventsError` implements `Display`, `core::error::Error`, `From<SchedulerError>`, `From<LapicError>`, `From<HvStatus>`, and `From<EventsError> for HvStatus`.
+  - `crates/cvm-hv/src/lib.rs`: Exports `events_timer`, re-exports its public items (bare-metal `arch` items gated on `x86_64-unknown-none`), and adds `EVENTS_TIMER_BANNER = "cvm-hv: events/timer/pv-clock ok"`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs` & `scripts/run-qemu-hv.sh`: Added `init_core0_events_timer()` boot smoke check verifying live `detect_tsc_khz()`, `rdtsc()`, `AtomicVcpuSharedState` seqlock publish/readback, far-future `SetTimer` leaving `HOST_QUANTUM_NS` intact, immediate past `SetTimer` latching `EV_TIMER`, and `poll_or_halt_with_backend` with `HardwareHaltCpu` returning immediately without halting; prints `EVENTS_TIMER_BANNER` and asserts it on QEMU exit `33`.
+  - Host unit tests in `events_timer::tests` cover GPA validation and 4 KiB/2 MiB page-table mapping (idempotency, wrong HPA, RO/exec/supervisor rejections), `VcpuSharedState` event mask/pending/`poll_active`/`RawVcpuSharedState` parity, `SetTimer` arm/re-arm/cancel/past-deadline vs 2 ms host quantum isolation, `EV_TIMER` unmasked delivery & masked latching, `PollOrHalt` immediate return vs `STI; HLT; CLI` wakeup (event and timer), `dispatch_timer_or_halt_call` ABI validation, `TscScale` / `PvClockParams` / `BootInfo` / CPUID `0x15`/`0x16` / wall saturation / continuous `reepoch`, multi-threaded seqlock tear-freedom, and `EventsError` formatting/`HvStatus` mapping.
+- Gotchas / Handoff (`HV16`, `HV17`, `HV30`):
+  - **Bare-metal `STI; HLT` safety:** Always keep `sti` and `hlt` adjacent inside a single `asm!` block without `nomem` (as in `HardwareHaltCpu::sti_hlt_cli`); splitting them into two `asm!` blocks can break x86-64's one-instruction interrupt shadow and introduce a lost wakeup. Trailing `cli` restores `IF = 0` for the `SYSCALL` return path.
+  - **`HV16` (`DmaNotify`):** Call `SharedStateOps::raise_events_and_check_poll_active(P0_EV_AGENT_DOORBELL)` on the serving Partition 0 worker's `VcpuSharedState`, sending a doorbell IPI only when it returns `false` (`poll_active == 0`).
+  - **`HV17` / `HV30`:** Compose `dispatch_timer_or_halt_call` inside the hypercall dispatcher (it accepts `SetTimer`/`PollOrHalt` for both Partition 0 and agents and returns `None` for other call numbers); use `inject_guest_event` for `P0Call::InjectAgentEvent` and `has_unmasked_pending_events` for `RunUserAsid` early-return checks.
+  - `cvm-hv`'s `init_core0_events_timer()` smoke test intentionally exercises `PollOrHalt`'s immediate-return path (with `EV_TIMER` pending) because `HV05` leaves the LAPIC timer masked until `HV17` wires the live timer ISR.
 
 ## HV16
 
@@ -498,4 +527,20 @@ _Pending._
 
 ## IT01
 
-_Pending._
+- Branch: `gemini/IT01-virtio-loopback`
+- Scope:
+  - `crates/partition0-io/Cargo.toml`: Added workspace path `[dev-dependencies]` on `snapfs-core` and `virtio-guest` (no external crates; `Cargo.lock` updated with workspace-internal edges only). Reused existing `p0-frame` `mock` feature (`MockArenaView`, `Arc<Vec<AtomicU32>>`) so both guest and Partition 0 endpoints share one zero-`unsafe` 16 MiB `[STATIC_DMA_ARENA]` buffer without needing `frame-mock`.
+  - `crates/partition0-io/tests/virtio_loopback.rs` (`#![forbid(unsafe_code)]`, 7 integration tests, zero production code changes):
+    - `blk_read_write_batch_and_flush_deferred_ordering`: `VirtioBlk` <-> `BlkBackend` over non-zero `VolumeExtent::start_sector = 128` covering single R/W, multi-request scatter-gather `write_batch`/`read_batch` (>64 KiB split across slots) with out-of-order reverse completion, and `FLUSH` deferred completion ordering (`used.idx` held until `on_upstream_complete` fires).
+    - `blk_ioerr_unsupp_out_of_extent_and_boundary_checks`: async/sync `IOERR` and `UNSUPP` propagation, truncated upstream read payload -> `IOERR`, partial error drain in `read_batch`, P0-side out-of-extent rejection (zero upstream I/O), guest-side out-of-bounds/unaligned rejection (zero ring traffic), and clean slot recovery with zero leaks.
+    - `blk_loopback_wraps_past_256_requests`: 300 write/read cycles (600 requests, wrapping past the 256-slot split ring) verifying byte integrity and zero leaks.
+    - `net_tx_rx_64k_tokens_offload_checks_drops_and_token_generation`: `VirtioNetDevice` <-> `VirtioNetBackend` covering plain, TCP/UDP `NEEDS_CSUM`, 16 KiB `GSO_TCPV4`, and max-size 64 KiB (`12 + 65_524`) tokens; all four §7.1 `IO10` rejection checks plus raw-injected missing `NEEDS_CSUM`, invalid upstream RX dropped before popping a guest RX descriptor, oversized `65_525`-byte RX payload (`BufferTooSmall` -> `InvalidUsedLength`), `num_buffers = 2` guest rejection, zero slot leaks, and linear `RxToken` OOB read guard + generation advancement across repost/reuse.
+    - `net_bidirectional_tcp_mss_clamping`: bidirectional SYN (even-aligned) and SYN-ACK (odd `NOP`-aligned) clamping verified against full RFC 1071 TCP checksums, `NEEDS_CSUM` partial checksum preservation, RX `DATA_VALID`, and `mss <= ext_mss` no-op in both directions.
+    - `event_idx_wakeup_sleep_and_full_65536_wraparound`: `SplitRing` <-> `DeviceSplitRing` `EVENT_IDX` wakeup/sleep and `recheck_used_event_before_halt` across 600 round-trips plus full `65_536`-entry unchecked wrap-around saturation regression verifying both guest `publish_avail_and_should_notify` and P0 `flush_used_notifications` still force a wakeup.
+    - `cross_ring_isolation_blk_and_net_concurrent`: verifies pairwise disjointness of all 6 canonical `hv_abi` ring/data regions and runs block write + net TX (plain, `GSO_TCPV4`, SYN) + net RX (plain, max 64 KiB, SYN-ACK) concurrently in flight on the same shared arena, checking byte integrity, strict `EV_VIRTIO_BLK` / `EV_VIRTIO_NET` event isolation, and quiesced `VirtioNetDevice::reset` leaving block ring/data untouched (plus raw missing-`NEEDS_CSUM` TX rejection).
+- Findings / Gotchas:
+  - **No guest↔P0 integration bugs found**; all 11 safe crates remain `#![forbid(unsafe_code)]` with zero production changes.
+  - **`need_event` parameter order:** `virtio_guest::need_event(event_idx, new_idx, old_idx)` and `partition0_io::need_event(new_idx, old_idx, event_idx)` differ in parameter order, but both implement the identical Virtio 1.2 §2.7.10 expression and every internal call site matches its own signature.
+  - **Max RX frame length asymmetry:** `partition0-io::net_backend` permits `NET_MAX_PACKET_SIZE = 65_536` (`MAX_NET_FRAME_LEN = 65_548`), whereas `virtio-guest::net` caps L3 payloads at `NET_MAX_PAYLOAD_LEN = 65_524` (`12 + 65_524 = 65_536`). A `65_525`-byte upstream RX payload is rejected cleanly by P0 with `NetDropReason::BufferTooSmall` (`used.len = 0`), and the guest returns `NetError::InvalidUsedLength { observed: 0 }` with zero slot leak.
+  - **`num_buffers` on RX:** `partition0-io::net_backend` forwards `hdr.num_buffers` verbatim without rejecting `> 1`; `virtio-guest::net` rejects `num_buffers > 1` with `NetError::InvalidNumBuffers` and frees the slot cleanly.
+

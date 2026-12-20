@@ -6,10 +6,12 @@ pub mod address_space;
 pub mod context_switch;
 pub mod elf_loader;
 pub mod entry_area;
+pub mod events_timer;
 pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
+pub mod measured_p0;
 pub mod mmu_batch;
 pub mod mmu_map;
 pub mod page_table;
@@ -38,7 +40,25 @@ pub use elf_loader::{
     stage_elf_into_ram, validate_elf64, Elf64Header, ElfError, LoadSegment, LoadedPartition,
     PartitionRam, ValidatedElf, MAX_LOAD_SEGMENTS,
 };
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use events_timer::arch::{detect_tsc_khz, rdtsc, HardwareHaltCpu};
+pub use events_timer::{
+    deliver_timer_tick_events, dispatch_timer_or_halt_call, handle_set_timer,
+    handle_set_timer_with_backend, has_unmasked_pending_events, inject_guest_event,
+    map_vcpu_shared_state_page, poll_or_halt_with_backend, tsc_khz_from_cpuid,
+    valid_event_mask_for_partition, validate_vcpu_shared_state_gpa,
+    verify_vcpu_shared_state_mapping, AtomicVcpuSharedState, EventsError, HaltCpuBackend,
+    PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome, SharedStateOps,
+    TscScale, DEFAULT_FALLBACK_TSC_KHZ,
+};
 pub use lapic::*;
+pub use measured_p0::{
+    ct_eq_digest, load_partition0_image, load_partition_image_checked, sha256_digest,
+    stage_partition0_image, MeasuredP0Descriptor, MeasuredP0Error, MeasuredRegion, P0ImageDigest,
+    MEASURED_P0_SECTION, P0_IMAGE_DIGEST_LEN,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use measured_p0::{embedded_p0_bytes_from_linker, measured_p0_descriptor_from_linker};
 pub use mmu_batch::{
     decode_mmu_op_words, mmu_batch, mmu_batch_progress, mmu_unmap, mmu_unmap_progress, DmaOpReader,
 };
@@ -93,6 +113,10 @@ pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
 /// Serial banner printed once Application Processor 1 completes bring-up and
 /// publishes a distinct APIC ID.
 pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
+
+/// Serial banner printed once `VcpuSharedState`, paravirtual TSC clock
+/// parameters, `SetTimer`/`EV_TIMER`, and `PollOrHalt` pass boot smoke checks.
+pub const EVENTS_TIMER_BANNER: &str = "cvm-hv: events/timer/pv-clock ok";
 
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
