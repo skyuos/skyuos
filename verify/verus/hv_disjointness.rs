@@ -112,6 +112,14 @@ impl HpaRange {
         frame % PAGE_SIZE == 0
             && Self::contains_range(self, HpaRange { base: frame, len: PAGE_SIZE })
     }
+
+    /// True iff `base` is 2 MiB-aligned and the entire 2 MiB extent
+    /// `[base, base + LARGE_PAGE_SIZE)` lies within `self`.
+    pub open spec fn contains_huge_2m(self, base: u64) -> bool {
+        base % LARGE_PAGE_SIZE == 0
+            && (self.base as nat) <= base as nat
+            && (base as nat) + (LARGE_PAGE_SIZE as nat) <= self.end_nat()
+    }
 }
 
 /// Helper: bitmask alignment for `LARGE_PAGE_SIZE` equals modulo alignment.
@@ -379,6 +387,12 @@ impl PartitionSlice {
     /// Membership in `[STATIC_DMA_ARENA]` for an agent.
     pub open spec fn dma_arena_contains_frame(self, frame: u64) -> bool {
         self.kind == PartitionKind::Agent && self.dma_arena_range().contains_frame(frame)
+    }
+
+    /// True iff the entire 2 MiB extent `[base, base + LARGE_PAGE_SIZE)` lies in an agent's
+    /// `[STATIC_DMA_ARENA]`.
+    pub open spec fn dma_arena_contains_huge_2m(self, base: u64) -> bool {
+        self.kind == PartitionKind::Agent && self.dma_arena_range().contains_huge_2m(base)
     }
 
     /// True iff `self` satisfies all single-partition invariants checked by
@@ -803,6 +817,34 @@ pub struct PtEntry {
     pub is_huge_2m: bool,
 }
 
+impl PtEntry {
+    /// True iff 4 KiB frame `f` is covered by this leaf entry.
+    ///
+    /// For a 4 KiB leaf, only `phys_frame` is covered; for a 2 MiB huge leaf, every
+    /// 4 KiB-aligned frame in `[phys_frame, phys_frame + LARGE_PAGE_SIZE)` is covered.
+    pub open spec fn covers_frame(self, f: u64) -> bool {
+        if !self.is_huge_2m {
+            f == self.phys_frame
+        } else {
+            f % PAGE_SIZE == 0
+                && self.phys_frame as nat <= f as nat
+                && (f as nat) + (PAGE_SIZE as nat)
+                    <= (self.phys_frame as nat) + (LARGE_PAGE_SIZE as nat)
+        }
+    }
+}
+
+/// Helper: every 4 KiB frame covered by a confined entry lies inside `outer`.
+proof fn lemma_covers_frame_in_range(outer: HpaRange, e: PtEntry, f: u64)
+    requires
+        e.covers_frame(f),
+        e.is_huge_2m ==> outer.contains_huge_2m(e.phys_frame),
+        !e.is_huge_2m ==> outer.contains_frame(e.phys_frame),
+    ensures
+        outer.contains_frame(f),
+{
+}
+
 /// True iff `va` lies in the guest-installable lower half (`va < 2^47`).
 pub open spec fn is_user_va(va: u64) -> bool {
     va < USER_VA_LIMIT
@@ -824,7 +866,7 @@ pub struct PtState {
 }
 
 impl PtState {
-    /// True iff `f` is a valid target frame for Partition `owner`'s lower-half mappings.
+    /// True iff `f` is a valid 4 KiB target frame for Partition `owner`'s lower-half mappings.
     ///
     /// - Agents (`owner >= 1`) may map only frames strictly inside their own slice `R_owner`.
     /// - Partition 0 (`owner == 0`) may map frames inside `R_0` or any agent `k`'s
@@ -842,6 +884,25 @@ impl PtState {
         }
     }
 
+    /// True iff the entire 2 MiB extent `[base, base + LARGE_PAGE_SIZE)` is a valid target
+    /// for Partition `owner`'s lower-half huge-leaf mappings.
+    ///
+    /// - Agents (`owner >= 1`) may map only 2 MiB extents strictly inside `R_owner`.
+    /// - Partition 0 (`owner == 0`) may map 2 MiB extents strictly inside `R_0` or any
+    ///   agent `k`'s `[STATIC_DMA_ARENA]` (`D_k`).
+    pub open spec fn allowed_guest_huge_2m(map: StaticPartitionMap, owner: int, base: u64) -> bool
+        recommends
+            0 <= owner < map.partitions.len(),
+    {
+        if owner == 0 {
+            map.partitions[0].hpa.contains_huge_2m(base)
+                || exists|k: int| 1 <= k < map.partitions.len()
+                    && (#[trigger] map.partitions[k]).dma_arena_contains_huge_2m(base)
+        } else {
+            map.partitions[owner].hpa.contains_huge_2m(base)
+        }
+    }
+
     /// Well-formedness and confinement invariant for a `CR3` root owned by `partitions[owner]`.
     pub open spec fn wf(self, map: StaticPartitionMap, owner: int) -> bool {
         0 <= owner < map.partitions.len()
@@ -852,17 +913,25 @@ impl PtState {
             // Every mapped virtual address lies in either the lower half or ENTRY_AREA_VA.
             && (forall|va: u64| self.mappings.contains_key(va) ==>
                 is_user_va(va) || is_entry_area_va(va))
-            // Lower-half confinement (Invariant 2, §3.3).
+            // Lower-half confinement (Invariant 2, §3.3), covering full 2 MiB extents for huge leaves.
             && (forall|va: u64| self.mappings.contains_key(va) && is_user_va(va) ==> ({
                 let e = #[trigger] self.mappings[va];
                 e.is_user
-                    && Self::allowed_guest_frame(map, owner, e.phys_frame)
-                    && (e.is_huge_2m ==> self.asid == KERNEL_ASID)
+                    && if e.is_huge_2m {
+                        self.asid == KERNEL_ASID
+                            && va % LARGE_PAGE_SIZE == 0
+                            && (va as nat) + (LARGE_PAGE_SIZE as nat) <= USER_VA_LIMIT as nat
+                            && Self::allowed_guest_huge_2m(map, owner, e.phys_frame)
+                    } else {
+                        va % PAGE_SIZE == 0
+                            && Self::allowed_guest_frame(map, owner, e.phys_frame)
+                    }
             }))
-            // Supervisor entry-area confinement (§3.3): U/S = 0, inside hv_reserved, no W+X.
+            // Supervisor entry-area confinement (§3.3): 4 KiB-aligned, U/S = 0, inside hv_reserved, no W+X.
             && (forall|va: u64| self.mappings.contains_key(va) && is_entry_area_va(va) ==> ({
                 let e = #[trigger] self.mappings[va];
-                !e.is_user
+                va % PAGE_SIZE == 0
+                    && !e.is_user
                     && !e.is_huge_2m
                     && !(e.is_writable && e.is_executable)
                     && map.hv_reserved.contains_frame(e.phys_frame)
@@ -873,12 +942,13 @@ impl PtState {
 /// Confinement consequence for any well-formed `PtState` on a valid `StaticPartitionMap`:
 /// 1. Every intermediate table frame (and `root_frame`) is disjoint from `hv_reserved`,
 ///    `swiotlb`, and every partition slice `R_k`.
-/// 2. Every lower-half leaf of an agent `k >= 1` never aliases `hv_reserved`, `swiotlb`,
-///    `pt_pool`, or any other partition `j != k`.
-/// 3. Every lower-half leaf of Partition 0 never aliases `hv_reserved`, `swiotlb`, `pt_pool`,
-///    or any agent's `kernel_typed_mem` or `user_untyped`.
-/// 4. Every entry-area leaf is supervisor-only (`!is_user`), non-W+X, and disjoint from
-///    `swiotlb`, `pt_pool`, and all partition slices `R_k`.
+/// 2. Every constituent 4 KiB frame `f` covered by any lower-half leaf (4 KiB or 2 MiB) of an
+///    agent `k >= 1` never aliases `hv_reserved`, `swiotlb`, `pt_pool`, or any other partition `j != k`.
+/// 3. Every constituent 4 KiB frame `f` covered by any lower-half leaf (4 KiB or 2 MiB) of
+///    Partition 0 never aliases `hv_reserved`, `swiotlb`, `pt_pool`, or any agent's
+///    `kernel_typed_mem` or `user_untyped`.
+/// 4. Every entry-area leaf is 4 KiB-aligned, supervisor-only (`!is_user`), non-W+X, and
+///    disjoint from `swiotlb`, `pt_pool`, and all partition slices `R_k`.
 pub proof fn lemma_pt_state_confinement(
     map: StaticPartitionMap,
     owner: int,
@@ -899,27 +969,30 @@ pub proof fn lemma_pt_state_confinement(
                     && !map.swiotlb.contains_frame(t)
                     && (forall|k: int| 0 <= k < map.partitions.len() ==>
                         !(#[trigger] map.partitions[k]).hpa.contains_frame(t)),
-        // 2. Agent lower-half mappings are strictly confined to R_owner.
-        owner >= 1 ==> forall|va: u64|
-            pt.mappings.contains_key(va) && is_user_va(va) ==> ({
-                let f = (#[trigger] pt.mappings[va]).phys_frame;
+        // 2. Every 4 KiB frame covered by an agent lower-half leaf is strictly confined to R_owner.
+        owner >= 1 ==> forall|va: u64, f: u64|
+            pt.mappings.contains_key(va)
+                && is_user_va(va)
+                && #[trigger] pt.mappings[va].covers_frame(f)
+            ==>
                 !map.hv_reserved.contains_frame(f)
                     && !map.swiotlb.contains_frame(f)
                     && !map.pt_pool.hpa.contains_frame(f)
                     && (forall|j: int| 0 <= j < map.partitions.len() && j != owner ==>
-                        !(#[trigger] map.partitions[j]).hpa.contains_frame(f))
-            }),
-        // 3. Partition 0 lower-half mappings never expose any agent's kernel_typed or user_untyped.
-        owner == 0 ==> forall|va: u64|
-            pt.mappings.contains_key(va) && is_user_va(va) ==> ({
-                let f = (#[trigger] pt.mappings[va]).phys_frame;
+                        !(#[trigger] map.partitions[j]).hpa.contains_frame(f)),
+        // 3. Every 4 KiB frame covered by a Partition 0 lower-half leaf never exposes any agent's
+        //    kernel_typed_mem or user_untyped.
+        owner == 0 ==> forall|va: u64, f: u64|
+            pt.mappings.contains_key(va)
+                && is_user_va(va)
+                && #[trigger] pt.mappings[va].covers_frame(f)
+            ==>
                 !map.hv_reserved.contains_frame(f)
                     && !map.swiotlb.contains_frame(f)
                     && !map.pt_pool.hpa.contains_frame(f)
                     && (forall|k: int| 1 <= k < map.partitions.len() ==>
                         !(#[trigger] map.partitions[k]).kernel_typed_contains_frame(f)
-                            && !map.partitions[k].user_untyped_contains_frame(f))
-            }),
+                            && !map.partitions[k].user_untyped_contains_frame(f)),
         // 4. Supervisor entry-area mappings are disjoint from swiotlb, pt_pool, and all R_k.
         forall|va: u64|
             pt.mappings.contains_key(va) && is_entry_area_va(va) ==> ({
@@ -964,34 +1037,43 @@ pub proof fn lemma_pt_state_confinement(
 
     if owner >= 1 {
         lemma_agent_sub_slices_disjoint_and_confined(map, owner);
-        assert forall|va: u64|
-            pt.mappings.contains_key(va) && is_user_va(va) implies ({
-                let f = (#[trigger] pt.mappings[va]).phys_frame;
+        assert forall|va: u64, f: u64|
+            pt.mappings.contains_key(va)
+                && is_user_va(va)
+                && #[trigger] pt.mappings[va].covers_frame(f)
+            implies
                 !map.hv_reserved.contains_frame(f)
                     && !map.swiotlb.contains_frame(f)
                     && !map.pt_pool.hpa.contains_frame(f)
                     && (forall|j: int| 0 <= j < map.partitions.len() && j != owner ==>
                         !(#[trigger] map.partitions[j]).hpa.contains_frame(f))
-            })
         by {
-            let f = pt.mappings[va].phys_frame;
+            let e = pt.mappings[va];
+            lemma_covers_frame_in_range(map.partitions[owner].hpa, e, f);
             assert(map.partitions[owner].hpa.contains_frame(f));
         };
     } else {
-        assert forall|va: u64|
-            pt.mappings.contains_key(va) && is_user_va(va) implies ({
-                let f = (#[trigger] pt.mappings[va]).phys_frame;
+        assert forall|va: u64, f: u64|
+            pt.mappings.contains_key(va)
+                && is_user_va(va)
+                && #[trigger] pt.mappings[va].covers_frame(f)
+            implies
                 !map.hv_reserved.contains_frame(f)
                     && !map.swiotlb.contains_frame(f)
                     && !map.pt_pool.hpa.contains_frame(f)
                     && (forall|k: int| 1 <= k < map.partitions.len() ==>
                         !(#[trigger] map.partitions[k]).kernel_typed_contains_frame(f)
                             && !map.partitions[k].user_untyped_contains_frame(f))
-            })
         by {
-            let f = pt.mappings[va].phys_frame;
-            assert(PtState::allowed_guest_frame(map, 0, f));
-            if map.partitions[0].hpa.contains_frame(f) {
+            let e = pt.mappings[va];
+            let in_p0 = if e.is_huge_2m {
+                map.partitions[0].hpa.contains_huge_2m(e.phys_frame)
+            } else {
+                map.partitions[0].hpa.contains_frame(e.phys_frame)
+            };
+            if in_p0 {
+                lemma_covers_frame_in_range(map.partitions[0].hpa, e, f);
+                assert(map.partitions[0].hpa.contains_frame(f));
                 assert(map.region_at(3) == map.partitions[0].hpa);
                 lemma_disjoint_slices_have_disjoint_frames(map, 3, 0, f);
                 lemma_disjoint_slices_have_disjoint_frames(map, 3, 1, f);
@@ -1011,9 +1093,25 @@ pub proof fn lemma_pt_state_confinement(
                     }
                 };
             } else {
-                let src_k = choose|k: int| 1 <= k < map.partitions.len()
-                    && (#[trigger] map.partitions[k]).dma_arena_contains_frame(f);
+                let src_k = if e.is_huge_2m {
+                    assert(exists|k: int| 1 <= k < map.partitions.len()
+                        && (#[trigger] map.partitions[k]).dma_arena_contains_huge_2m(e.phys_frame));
+                    choose|k: int| 1 <= k < map.partitions.len()
+                        && (#[trigger] map.partitions[k]).dma_arena_contains_huge_2m(e.phys_frame)
+                } else {
+                    assert(exists|k: int| 1 <= k < map.partitions.len()
+                        && (#[trigger] map.partitions[k]).dma_arena_contains_frame(e.phys_frame));
+                    choose|k: int| 1 <= k < map.partitions.len()
+                        && (#[trigger] map.partitions[k]).dma_arena_contains_frame(e.phys_frame)
+                };
+                lemma_covers_frame_in_range(map.partitions[src_k].dma_arena_range(), e, f);
                 lemma_agent_sub_slices_disjoint_and_confined(map, src_k);
+                assert(map.partitions[src_k].dma_arena_range().contains_frame(f));
+                lemma_contains_range_monotone_frames(
+                    map.partitions[src_k].hpa,
+                    map.partitions[src_k].dma_arena_range(),
+                    f,
+                );
                 assert(map.partitions[src_k].hpa.contains_frame(f));
                 assert forall|k: int| 1 <= k < map.partitions.len() implies
                     !(#[trigger] map.partitions[k]).kernel_typed_contains_frame(f)
@@ -1207,17 +1305,9 @@ pub fn check_partition_map_disjoint(ranges: &[HpaRange]) -> (ok: bool)
 // Non-vacuity witness: P0 + 2 agents + hv_reserved + swiotlb + pt_pool
 // ---------------------------------------------------------------------------
 
-/// Concrete two-agent `StaticPartitionMap` mirroring `small_valid_map()` in
-/// `crates/cvm-hv/src/partition_map.rs`, proving that `StaticPartitionMap::wf()`
-/// and `PtState::wf()` are satisfiable (non-vacuous).
-pub proof fn lemma_two_agent_witness()
-    ensures
-        exists|map: StaticPartitionMap|
-            map.wf()
-                && map.partitions.len() == 3
-                && (exists|pt0: PtState, pt1: PtState|
-                    pt0.wf(map, 0) && pt1.wf(map, 1)),
-{
+/// Shared concrete two-agent `StaticPartitionMap` mirroring `small_valid_map()` in
+/// `crates/cvm-hv/src/partition_map.rs`.
+pub open spec fn two_agent_witness_map() -> StaticPartitionMap {
     let hv_reserved = HpaRange { base: 0x0020_0000, len: 0x0080_0000 };     // 8 MiB: [2 MiB, 10 MiB)
     let swiotlb = HpaRange { base: 0x00A0_0000, len: 0x0400_0000 };         // 64 MiB: [10 MiB, 74 MiB)
     let pt_pool = PtFramePool {
@@ -1239,8 +1329,8 @@ pub proof fn lemma_two_agent_witness()
         partition_id: 1,
         kind: PartitionKind::Agent,
         hpa: HpaRange { base: 0x0600_0000, len: 0x0400_0000 },              // 64 MiB: [96 MiB, 160 MiB)
-        dma_offset: AGENT_FIXED_KERNEL_MEM,
-        kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+        dma_offset: AGENT_FIXED_KERNEL_MEM,                                 // [0x0700_0000, 0x0800_0000)
+        kernel_typed_len: AGENT_FIXED_KERNEL_MEM,                           // [0x0600_0000, 0x0700_0000)
         core_id: 2,
         p0_worker_id: 0,
         pt_quota_frames: 512,
@@ -1257,8 +1347,23 @@ pub proof fn lemma_two_agent_witness()
         pt_quota_frames: 512,
     };
 
-    let parts = seq![p0, a1, a2];
-    let map = StaticPartitionMap { hv_reserved, swiotlb, pt_pool, partitions: parts };
+    StaticPartitionMap { hv_reserved, swiotlb, pt_pool, partitions: seq![p0, a1, a2] }
+}
+
+/// Proves `two_agent_witness_map()` satisfies `StaticPartitionMap::wf()`.
+proof fn lemma_two_agent_witness_map_wf()
+    ensures
+        two_agent_witness_map().wf(),
+        two_agent_witness_map().partitions.len() == 3,
+{
+    let map = two_agent_witness_map();
+    let hv_reserved = map.hv_reserved;
+    let swiotlb = map.swiotlb;
+    let pt_pool = map.pt_pool;
+    let p0 = map.partitions[0];
+    let a1 = map.partitions[1];
+    let a2 = map.partitions[2];
+    let parts = map.partitions;
 
     // Unroll the 3-element quota sum: 512 + 512 + 512 == 1536 == (6 MiB / 4 KiB).
     assert(sum_quotas_prefix(parts, 0) == 0);
@@ -1271,6 +1376,13 @@ pub proof fn lemma_two_agent_witness()
     lemma_max_hpa_end_value();
     assert((1u64 << 47u64) == 0x0000_8000_0000_0000u64) by (bit_vector);
 
+    assert(hv_reserved.base == 0x0020_0000u64 && hv_reserved.len == 0x0080_0000u64);
+    assert(swiotlb.base == 0x00A0_0000u64 && swiotlb.len == 0x0400_0000u64);
+    assert(pt_pool.hpa.base == 0x04A0_0000u64 && pt_pool.hpa.len == 0x0060_0000u64);
+    assert(LARGE_PAGE_SIZE == 0x0020_0000u64);
+    assert(hv_reserved.base % LARGE_PAGE_SIZE == 0 && hv_reserved.len % LARGE_PAGE_SIZE == 0);
+    assert(swiotlb.base % LARGE_PAGE_SIZE == 0 && swiotlb.len % LARGE_PAGE_SIZE == 0);
+    assert(pt_pool.hpa.base % LARGE_PAGE_SIZE == 0 && pt_pool.hpa.len % LARGE_PAGE_SIZE == 0);
     assert(map.hv_reserved.wf());
     assert(map.swiotlb.wf());
     assert(map.pt_pool.wf());
@@ -1294,10 +1406,23 @@ pub proof fn lemma_two_agent_witness()
     };
 
     assert(map.wf());
+}
 
-    // Construct non-trivial PtState witnesses for Partition 0 (mapping agent 1's DMA frame
-    // plus a supervisor-only entry-area trampoline page) and Agent 1 (mapping its own
-    // user frame plus the same supervisor-only entry-area page).
+/// Concrete two-agent `StaticPartitionMap` proving that `StaticPartitionMap::wf()`
+/// and `PtState::wf()` are satisfiable (non-vacuous), for both 4 KiB and 2 MiB leaves.
+pub proof fn lemma_two_agent_witness()
+    ensures
+        exists|map: StaticPartitionMap|
+            map.wf()
+                && map.partitions.len() == 3
+                && (exists|pt0: PtState, pt1: PtState|
+                    pt0.wf(map, 0) && pt1.wf(map, 1)),
+{
+    lemma_two_agent_witness_map_wf();
+    assert((1u64 << 47u64) == 0x0000_8000_0000_0000u64) by (bit_vector);
+    let map = two_agent_witness_map();
+    let a1 = map.partitions[1];
+
     let entry_trampoline_va: u64 = 0xFFFF_FFFF_C000_0000;
     let entry_trampoline_pa: u64 = 0x0020_0000; // inside hv_reserved
     let a1_dma_frame: u64 = 0x0700_0000;        // inside a1.dma_arena
@@ -1354,6 +1479,147 @@ pub proof fn lemma_two_agent_witness()
     lemma_pt_state_confinement(map, 1, pt1);
     lemma_agent_sub_slices_disjoint_and_confined(map, 1);
     lemma_agent_sub_slices_disjoint_and_confined(map, 2);
+}
+
+/// Positive witness for full 2 MiB huge-leaf mappings in `asid == KERNEL_ASID`:
+/// - Agent 1 maps its final aligned 2 MiB slot `[0x09E0_0000, 0x0A00_0000)`.
+/// - Partition 0 maps the final aligned 2 MiB slot `[0x07E0_0000, 0x0800_0000)` of Agent 1's DMA arena.
+pub proof fn lemma_huge_2m_boundary_witness()
+    ensures
+        exists|map: StaticPartitionMap, pt0_kern: PtState, pt1_kern: PtState|
+            map.wf()
+                && pt0_kern.wf(map, 0)
+                && pt1_kern.wf(map, 1),
+{
+    lemma_two_agent_witness_map_wf();
+    let map = two_agent_witness_map();
+    let a1 = map.partitions[1];
+    assert((1u64 << 47u64) == 0x0000_8000_0000_0000u64) by (bit_vector);
+
+    let a1_last_2m: u64 = 0x09E0_0000;      // [0x09E0_0000, 0x0A00_0000), ends exactly at a1.end
+    let a1_dma_last_2m: u64 = 0x07E0_0000;  // [0x07E0_0000, 0x0800_0000), ends exactly at a1.dma_arena.end
+
+    let pt0_kern = PtState {
+        asid: KERNEL_ASID,
+        root_frame: 0x04A0_4000,
+        mappings: Map::empty().insert(0x0020_0000u64, PtEntry {
+            phys_frame: a1_dma_last_2m,
+            is_user: true,
+            is_writable: true,
+            is_executable: false,
+            is_huge_2m: true,
+        }),
+        owned_tables: Set::empty().insert(0x04A0_5000u64),
+    };
+
+    let pt1_kern = PtState {
+        asid: KERNEL_ASID,
+        root_frame: 0x04A0_6000,
+        mappings: Map::empty().insert(0x0020_0000u64, PtEntry {
+            phys_frame: a1_last_2m,
+            is_user: true,
+            is_writable: true,
+            is_executable: false,
+            is_huge_2m: true,
+        }),
+        owned_tables: Set::empty().insert(0x04A0_7000u64),
+    };
+
+    assert(pt0_kern.owned_tables.len() == 1);
+    assert(pt1_kern.owned_tables.len() == 1);
+    assert(a1.dma_arena_contains_huge_2m(a1_dma_last_2m));
+    assert(PtState::allowed_guest_huge_2m(map, 0, a1_dma_last_2m));
+    assert(a1.hpa.contains_huge_2m(a1_last_2m));
+    assert(pt0_kern.wf(map, 0));
+    assert(pt1_kern.wf(map, 1));
+
+    lemma_pt_state_confinement(map, 0, pt0_kern);
+    lemma_pt_state_confinement(map, 1, pt1_kern);
+}
+
+/// Negative rejection proofs:
+/// 1. A 2 MiB huge leaf at `0x09FF_F000` (the last 4 KiB of Agent 1, misaligned and crossing
+///    into Agent 2 at `0x0A00_0000`) is rejected by `PtState::wf(map, 1)`.
+/// 2. A 2 MiB huge leaf mapped at an unaligned virtual address (`0x0020_1000`) is rejected.
+pub proof fn lemma_huge_2m_rejects_crossing_and_unaligned_va()
+    ensures
+        ({
+            let map = two_agent_witness_map();
+            let crossing_pt = PtState {
+                asid: KERNEL_ASID,
+                root_frame: 0x04A0_8000,
+                mappings: Map::empty().insert(0x0020_0000u64, PtEntry {
+                    phys_frame: 0x09FF_F000u64,
+                    is_user: true,
+                    is_writable: true,
+                    is_executable: false,
+                    is_huge_2m: true,
+                }),
+                owned_tables: Set::empty(),
+            };
+            let unaligned_va_pt = PtState {
+                asid: KERNEL_ASID,
+                root_frame: 0x04A0_8000,
+                mappings: Map::empty().insert(0x0020_1000u64, PtEntry {
+                    phys_frame: 0x09E0_0000u64,
+                    is_user: true,
+                    is_writable: true,
+                    is_executable: false,
+                    is_huge_2m: true,
+                }),
+                owned_tables: Set::empty(),
+            };
+            map.wf() && !crossing_pt.wf(map, 1) && !unaligned_va_pt.wf(map, 1)
+        }),
+{
+    lemma_two_agent_witness_map_wf();
+    assert((1u64 << 47u64) == 0x0000_8000_0000_0000u64) by (bit_vector);
+    let map = two_agent_witness_map();
+    let crossing_pt = PtState {
+        asid: KERNEL_ASID,
+        root_frame: 0x04A0_8000,
+        mappings: Map::empty().insert(0x0020_0000u64, PtEntry {
+            phys_frame: 0x09FF_F000u64,
+            is_user: true,
+            is_writable: true,
+            is_executable: false,
+            is_huge_2m: true,
+        }),
+        owned_tables: Set::empty(),
+    };
+    let unaligned_va_pt = PtState {
+        asid: KERNEL_ASID,
+        root_frame: 0x04A0_8000,
+        mappings: Map::empty().insert(0x0020_1000u64, PtEntry {
+            phys_frame: 0x09E0_0000u64,
+            is_user: true,
+            is_writable: true,
+            is_executable: false,
+            is_huge_2m: true,
+        }),
+        owned_tables: Set::empty(),
+    };
+
+    if crossing_pt.wf(map, 1) {
+        let va: u64 = 0x0020_0000u64;
+        assert(crossing_pt.mappings.contains_key(va));
+        assert(is_user_va(va));
+        let e = crossing_pt.mappings[va];
+        assert(e.is_huge_2m);
+        assert(PtState::allowed_guest_huge_2m(map, 1, e.phys_frame));
+        assert(map.partitions[1].hpa.contains_huge_2m(0x09FF_F000u64));
+        assert(false);
+    }
+
+    if unaligned_va_pt.wf(map, 1) {
+        let va: u64 = 0x0020_1000u64;
+        assert(unaligned_va_pt.mappings.contains_key(va));
+        assert(is_user_va(va));
+        let e = unaligned_va_pt.mappings[va];
+        assert(e.is_huge_2m);
+        assert(va % LARGE_PAGE_SIZE == 0);
+        assert(false);
+    }
 }
 
 } // verus!
