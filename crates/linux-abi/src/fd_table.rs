@@ -344,8 +344,8 @@ impl fmt::Display for OfdId {
 ///
 /// [`FDTable`] is generic over `H = OfdKind`, so downstream subsystems (`LX06`, `LX07`, `LX08`,
 /// `LX13`, `LX14`, `LX15`, `LX19`) can either use typed variants ([`OfdKind::Pipe`],
-/// [`OfdKind::EventFd`]), reference external objects via [`OfdKind::Custom`], or instantiate
-/// `FDTable<MyHandle>` directly without modifying `FDTable`.
+/// [`OfdKind::EventFd`], [`OfdKind::Epoll`]), reference external objects via [`OfdKind::Custom`],
+/// or instantiate `FDTable<MyHandle>` directly without modifying `FDTable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfdKind {
     /// Standard input stream.
@@ -358,6 +358,8 @@ pub enum OfdKind {
     Pipe(ObjectId),
     /// Linux `eventfd` counter object managed by [`crate::eventfd::EventFdTable`].
     EventFd(ObjectId),
+    /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
+    Epoll(ObjectId),
     /// Opaque identifier referencing a backing kernel object managed outside [`FDTable`].
     Custom(ObjectId),
 }
@@ -508,6 +510,26 @@ impl<H> FDTable<H> {
     /// Returns the internal [`OfdId`] shared by `fd` and all of its duplicates.
     pub fn ofd_id(&self, fd: i32) -> Result<OfdId, Errno> {
         Ok(self.slot(fd)?.ofd_id)
+    }
+
+    /// Returns the live [`OpenFileDesc`] referenced by `ofd_id`, or `None` if all descriptors
+    /// sharing that open file description have been closed.
+    pub fn ofd_by_id(&self, ofd_id: OfdId) -> Option<&OpenFileDesc<H>> {
+        self.ofds
+            .get(ofd_id.0)
+            .and_then(Option::as_ref)
+            .map(|entry| &entry.desc)
+    }
+
+    /// Returns a currently open descriptor number referencing `ofd_id`, if any exists.
+    pub fn find_fd_for_ofd(&self, ofd_id: OfdId) -> Option<i32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(idx, slot)| match slot {
+                Some(s) if s.ofd_id == ofd_id => i32::try_from(idx).ok(),
+                _ => None,
+            })
     }
 
     /// Returns the number of open descriptors currently sharing `fd`'s open file description.
@@ -691,6 +713,33 @@ impl<H> FDTable<H> {
             }
         }
         self.trim_trailing_empty_slots();
+        closed
+    }
+
+    /// Iterates over each live unique [`OpenFileDesc`] stored in this table (once per open file
+    /// description, regardless of how many `dup`'d descriptor slots reference it).
+    ///
+    /// Useful during `fork` when duplicating an [`FDTable`] across processes so external backing
+    /// tables (e.g. `PipeTable::retain_ofd`, `EventFdTable::retain_ofd`) increment their
+    /// reference counts exactly once per shared description.
+    pub fn unique_ofds(&self) -> impl Iterator<Item = &OpenFileDesc<H>> {
+        self.ofds
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|e| &e.desc))
+    }
+
+    /// Closes every open descriptor in this table (for process exit) and returns all live unique
+    /// [`OpenFileDesc`] values so callers can release external backing resources.
+    pub fn close_all(&mut self) -> Vec<OpenFileDesc<H>> {
+        self.slots.clear();
+        self.open_count = 0;
+        let mut closed = Vec::new();
+        for slot in &mut self.ofds {
+            if let Some(entry) = slot.take() {
+                closed.push(entry.desc);
+            }
+        }
+        self.free_ofds.clear();
         closed
     }
 

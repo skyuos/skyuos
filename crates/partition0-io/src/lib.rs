@@ -9,6 +9,7 @@ pub mod blk_backend;
 pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
+pub mod flush_group;
 pub mod identity;
 pub mod mock_kms;
 pub mod net_backend;
@@ -16,6 +17,7 @@ pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
 pub mod upstream_blk;
+pub mod volume_crypto;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -39,6 +41,10 @@ pub use device_ring::{
     need_event, ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector,
     P0FrameEventInjector, RawDesc, ValidatedDesc, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT,
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+pub use flush_group::{
+    merge_upstream_result, DeviceFlushGroup, FlushCompletion, FlushEpochPhase, FlushGroupError,
+    FlushGroupStats, FlushIssueOutcome, FlushWaiter,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
@@ -79,6 +85,12 @@ pub use upstream_blk::{
     UpstreamBlkReq, UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS,
     DEFAULT_MAX_IN_FLIGHT_DESCS, DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES,
     VIRTIO_BLK_F_CONFIG_WCE,
+};
+pub use volume_crypto::{
+    derive_volume_xts_key, dual_check_enabled, FixedKeyTestProvider, VolumeCrypto,
+    VolumeCryptoError, VolumeDek, VolumeGuard, VolumeKeyTable, VolumeXtsKey, XtsAes256,
+    XTS_AES_KEY_LEN, XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN,
+    XTS_HKDF_SALT, XTS_KEY_LEN, XTS_SECTOR_SIZE,
 };
 
 #[cfg(test)]

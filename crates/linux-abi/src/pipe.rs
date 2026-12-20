@@ -1054,6 +1054,27 @@ impl PipeTable {
         Ok(queue.detach_watcher(watcher_id))
     }
 
+    /// Detaches `watcher_id` from the pipe wait queue identified by `queue_id`, even if the
+    /// descriptor slot referencing that pipe end has already been closed or reused in `FDTable`.
+    pub fn detach_watcher_by_queue(
+        &mut self,
+        queue_id: WaitQueueId,
+        watcher_id: WatcherId,
+    ) -> bool {
+        if queue_id.kind() != WaitQueueKind::Pipe {
+            return false;
+        }
+        for pipe in self.pipes.values_mut() {
+            if pipe.read_queue().id() == queue_id {
+                return pipe.read_queue_mut().detach_watcher(watcher_id);
+            }
+            if pipe.write_queue().id() == queue_id {
+                return pipe.write_queue_mut().detach_watcher(watcher_id);
+            }
+        }
+        false
+    }
+
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
         let OfdKind::Pipe(id) = ofd.kind else {

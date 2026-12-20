@@ -14,13 +14,17 @@ pub mod cow;
 pub mod dir;
 pub mod dnode;
 pub mod fs;
+pub mod fsync;
+pub mod holds;
 pub mod intent_log;
 pub mod intent_log_replay;
 pub mod machine;
 pub mod objset;
+pub mod recv;
 pub mod release;
 pub mod send;
 pub mod send_inc;
+pub mod snapshot;
 pub mod stream;
 pub mod tree;
 pub mod txg;
@@ -65,6 +69,12 @@ pub use fs::{
     CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
     MAX_PATH_LEN,
 };
+pub use fsync::{
+    coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
+    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, COALESCE_MIN_EXTENT_BYTES,
+    WRITE_OP_HEADER_LEN,
+};
+pub use holds::{HoldError, HoldReleaseSummary, SendHold, SendHoldTable, MAX_SEND_HOLDS};
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
     decode_record_header as decode_log_record_header,
@@ -86,11 +96,23 @@ pub use objset::{
     MAX_META_DNODE_BYTES, MAX_OBJECT_COUNT, OBJSET_ROOT_CHECKSUM_LEN, OBJSET_ROOT_CHECKSUM_OFFSET,
     OBJSET_ROOT_LEN, OBJSET_ROOT_MAGIC, OBJSET_ROOT_VERSION,
 };
+pub use recv::{
+    recv_bytes, recv_bytes_with_tracker, recv_stream, recv_stream_with_tracker, RecvError,
+    RecvOptions, RecvSummary,
+};
 pub use release::{
     HoldDecision, HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate,
 };
 pub use send::{send_full, EncodeSinkError, EncodedStreamSink, SendError, SendSummary, StreamSink};
 pub use send_inc::send_incremental;
+pub use snapshot::{
+    append_to_deadlist, decode_deadlist_leaf, encode_deadlist_leaf, find_snapshot_by_id,
+    find_snapshot_by_name, latest_snapshot_index, load_deadlist, load_deadlist_with_nodes,
+    persist_deadlist, AppendDeadlistResult, DeadlistError, LoadedDeadlist, PersistDeadlistResult,
+    DEADLIST_ENTRY_LEN, DEADLIST_LEAF_HEADER_LEN, DEADLIST_LEAF_MAGIC, DEADLIST_LEAF_VERSION,
+    MAX_DEADLIST_ENTRIES, MAX_DEADLIST_ENTRIES_PER_LEAF, MAX_DEADLIST_LEAVES,
+    MAX_DEADLIST_TREE_LEVEL,
+};
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
     StreamBase, StreamError, StreamHeader, StreamRecord, RECORD_LEN_END, RECORD_LEN_FREE,
