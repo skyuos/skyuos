@@ -514,6 +514,28 @@ Each pointer carries two digests:
 
 `DOMAIN_DNODE_BLOCK` hashes each dnode's 72-byte logical projection (`obj_type`, `nlevels`, `mode`, `size`, `uid`, `gid`, `nlink`, `flags`, `atime_ns`, `mtime_ns`, `ctime_ns`, and `(root_bp.level, root_bp.obj_type, root_bp.logical_blake3)` or 18 zero bytes if hole; free dnodes project to 72 zero bytes), explicitly omitting `generation`, `used_blocks`, and all physical `BlkPtr` fields (`offset_blocks`, `birth_txg`, `phys_len_sectors`, `compression`, `phys_blake3`).
 
+**`Directory` object layout (`snapfs-core::dir`, little-endian).** A directory is an `ObjectType::Directory` dnode storing a canonical contiguous byte stream of length `dnode.size`. An empty directory (`0` entries) MUST have `dnode.size == 0`, `dnode.nlevels == 1`, and `dnode.root_bp == BlkPtr::hole()`. A non-empty directory (`entry_count >= 1`) starts at stream offset `0` with a 32-byte header followed immediately by `entry_count` variable-length entries with zero inter-entry padding:
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `magic` | `*b"SKYUDR01"` |
+| 8 | 4 | `version` | `u32` LE (`1`) |
+| 12 | 4 | `entry_count` | `u32` LE (`>= 1` in non-empty canonical directories) |
+| 16 | 16 | `reserved` | zero |
+
+Each directory entry record is encoded immediately after the previous record (first entry at stream offset `32`):
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `object_id` | `u64` LE (`>= 1`; `0` / `META_DNODE` rejected) |
+| 8 | 8 | `generation` | `u64` LE (`>= 1`; target handle generation at `create`) |
+| 16 | 1 | `entry_type` | `u8` (`2 = FileData`, `3 = Directory`, `4 = Symlink`) |
+| 17 | 1 | `name_len` | `u8` (`1..=255`) |
+| 18 | 6 | `reserved` | zero |
+| 24 | `name_len` | `name` | raw POSIX bytes (no `'/'`, no `'\0'`, not `"."`, not `".."`) |
+
+Entries MUST be strictly sorted in ascending raw byte lexicographical order (`prev.name < curr.name`), rejecting duplicates and out-of-order records. `dnode.size` MUST equal `32 + sum(24 + name_len)` exactly (no trailing garbage), and unused tail bytes `[dnode.size % 4096 .. 4096]` in the final 4 KiB block MUST be zero. Decoders reject bad magic, unsupported versions, `entry_count == 0` in a header, empty dirs with nonzero size or non-hole `root_bp`, `0 < size < 32`, nonzero reserved or tail-padding bytes, invalid names, unknown `entry_type` tags, `object_id == 0`, `generation == 0`, truncated records, trailing bytes, and unsorted or duplicate names. Directory leaf blocks are encoded via `DOMAIN_LEAF` (`encode_data_block`), so identical sets of `(name, object_id, generation, entry_type)` entries produce bit-for-bit identical blocks, canonical `size` and `nlevels`, and identical `logical_blake3` digests regardless of insertion, deletion, or rename order. Note that `entry.generation` resides inside the directory leaf bytes hashed by `DOMAIN_LEAF` (unlike `Dnode::generation`, which is excluded from `DOMAIN_DNODE_BLOCK`) and is replayed verbatim by `send`/`recv` `WRITE` records (§6.3).
+
 **`SnapshotSlot` layout (192 bytes, little-endian).** Inactive slots (`index >= snapshot_count`) MUST be all zeros.
 
 | Offset | Size | Field | Encoding |

@@ -11,6 +11,7 @@ pub mod block_io;
 pub mod cache;
 pub mod codec;
 pub mod cow;
+pub mod dir;
 pub mod dnode;
 pub mod machine;
 pub mod objset;
@@ -42,6 +43,12 @@ pub use codec::{
 pub use cow::{
     canonical_nlevels, cow_punch_hole, cow_truncate, cow_write_block, cow_write_blocks,
     BlockAllocError, BlockAllocator, CowCommit, CowCtx, CowError, CowFailure,
+};
+pub use dir::{
+    create, decode_dir_entries, encode_dir_entries, is_empty, lookup, readdir, rename, rmdir,
+    unlink, validate_entry_name, would_create_cycle, DirCommit, DirEntry, DirEntryKind, DirError,
+    DirFailure, ReaddirPage, RenameCommit, UnlinkCommit, DIR_ENTRY_HEADER_LEN, DIR_HEADER_LEN,
+    DIR_MAGIC, DIR_VERSION, MAX_DIR_NAME_LEN,
 };
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
