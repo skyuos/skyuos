@@ -143,6 +143,19 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(id1.as_bytes(), blake3::hash(&enc1).as_bytes());
 
+        let multi = sample_incremental_manifest(
+            9,
+            vec![
+                sample_obj("pack/a", 1024, 0x11),
+                sample_obj("pack/b", 2048, 0x22),
+                sample_obj("pack/c", 4096, 0x33),
+            ],
+        );
+        let (encoded, id) = multi.encode_with_id().expect("encode_with_id");
+        assert_eq!(encoded, multi.encode().expect("encode"));
+        assert_eq!(id, multi.manifest_id().expect("manifest_id"));
+        assert_eq!(id.as_bytes(), blake3::hash(&encoded).as_bytes());
+
         let mut mutated = base_m.clone();
         mutated.lineage_id[0] ^= 1;
         assert_ne!(mutated.manifest_id().unwrap(), id1);

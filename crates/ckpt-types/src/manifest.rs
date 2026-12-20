@@ -285,11 +285,16 @@ impl CheckpointManifest {
         })
     }
 
-    /// Computes the [`ManifestId`] as `BLAKE3-256` of [`Self::encode`].
-    pub fn manifest_id(&self) -> Result<ManifestId, ManifestError> {
+    /// Encodes this manifest and computes its [`ManifestId`] over the same buffer.
+    pub fn encode_with_id(&self) -> Result<(Vec<u8>, ManifestId), ManifestError> {
         let encoded = self.encode()?;
         let digest = blake3::hash(&encoded);
-        Ok(ManifestId::from_bytes(*digest.as_bytes()))
+        Ok((encoded, ManifestId::from_bytes(*digest.as_bytes())))
+    }
+
+    /// Computes the [`ManifestId`] as `BLAKE3-256` of [`Self::encode`].
+    pub fn manifest_id(&self) -> Result<ManifestId, ManifestError> {
+        self.encode_with_id().map(|(_, id)| id)
     }
 }
 
