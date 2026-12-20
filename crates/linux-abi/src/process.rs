@@ -721,6 +721,13 @@ struct WaiterEntry {
     target_pid: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitPeek {
+    waiter_tgid: TaskId,
+    waiter_pgid: TaskId,
+    zombie: Option<(TaskId, ExitStatus)>,
+}
+
 impl WaiterEntry {
     fn matches_child(self, parent_tgid: TaskId, child_tgid: TaskId, child_pgid: TaskId) -> bool {
         if self.waiter_tgid != parent_tgid {
@@ -771,22 +778,22 @@ fn validate_user_writable(vmas: &VmMapSet, addr: u64, len: usize) -> Result<(), 
     Ok(())
 }
 
-/// Writes `bytes` to user memory in `asid`, triggering demand-zero or CoW fault resolution on any
-/// covered page before calling [`VmSpaceOps::copy_to_user`].
-fn write_user_bytes_with_cow<S: VmSpaceOps>(
+/// Validates `[addr, addr + len)` is writable and resolves any covered [`PageSlot::DemandZero`]
+/// or CoW pages so subsequent [`VmSpaceOps::copy_to_user`] stores will not trap on page faults.
+fn ensure_user_writable_with_cow<S: VmSpaceOps>(
     space: &mut S,
     alloc: &mut FrameAllocator,
     vmas: &mut VmMapSet,
     asid: u16,
     addr: u64,
-    bytes: &[u8],
+    len: usize,
 ) -> Result<(), Errno> {
-    if bytes.is_empty() {
+    if len == 0 {
         return Ok(());
     }
-    validate_user_writable(vmas, addr, bytes.len())?;
+    validate_user_writable(vmas, addr, len)?;
 
-    let last_byte = addr + (bytes.len() as u64 - 1);
+    let last_byte = addr + (len as u64 - 1);
     let mut page_va = align_down_page(addr);
     let last_page = align_down_page(last_byte);
     while page_va <= last_page {
@@ -820,6 +827,23 @@ fn write_user_bytes_with_cow<S: VmSpaceOps>(
         page_va = page_va.checked_add(PAGE_SIZE).ok_or(Errno::EFAULT)?;
     }
 
+    Ok(())
+}
+
+/// Writes `bytes` to user memory in `asid`, triggering demand-zero or CoW fault resolution on any
+/// covered page before calling [`VmSpaceOps::copy_to_user`].
+fn write_user_bytes_with_cow<S: VmSpaceOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    asid: u16,
+    addr: u64,
+    bytes: &[u8],
+) -> Result<(), Errno> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    ensure_user_writable_with_cow(space, alloc, vmas, asid, addr, bytes.len())?;
     space.copy_to_user(asid, addr, bytes).map_err(Errno::from)
 }
 
@@ -1339,63 +1363,8 @@ impl ProcessTable {
             (parent_as_id, asid)
         };
 
-        // Write CLONE_PARENT_SETTID (in parent's ASID, breaking CoW if forked).
-        if parent_settid {
-            let res = {
-                let parent_as = self
-                    .addr_spaces
-                    .get_mut(parent_as_id.0)
-                    .and_then(Option::as_mut);
-                match parent_as {
-                    Some(entry) => write_user_u32_with_cow(
-                        space,
-                        alloc,
-                        &mut entry.vmas,
-                        entry.asid,
-                        args.parent_tid,
-                        child_tid.get(),
-                    ),
-                    None => Err(Errno::EINVAL),
-                }
-            };
-            if let Err(err) = res {
-                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
-                self.rollback_sighand_alloc(child_sh_id, share_sighand);
-                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
-                self.pids.free(child_tid);
-                return Err(err);
-            }
-        }
-
-        // Write CLONE_CHILD_SETTID (in child's ASID, breaking CoW if forked).
-        if child_settid {
-            let res = {
-                let child_as = self
-                    .addr_spaces
-                    .get_mut(child_as_id.0)
-                    .and_then(Option::as_mut);
-                match child_as {
-                    Some(entry) => write_user_u32_with_cow(
-                        space,
-                        alloc,
-                        &mut entry.vmas,
-                        entry.asid,
-                        args.child_tid,
-                        child_tid.get(),
-                    ),
-                    None => Err(Errno::EINVAL),
-                }
-            };
-            if let Err(err) = res {
-                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
-                self.rollback_sighand_alloc(child_sh_id, share_sighand);
-                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
-                self.pids.free(child_tid);
-                return Err(err);
-            }
-        }
-
-        // Prepare child register frame (child returns 0 in RAX).
+        // Prepare child register frame (child returns 0 in RAX) and construct `Task` before
+        // writing any user memory words so no later validation error can leave a stray TID.
         child_regs.rax = 0;
         if args.stack != 0 {
             child_regs.rsp = args.stack + args.stack_size;
@@ -1422,6 +1391,113 @@ impl ProcessTable {
         };
         if child_cleartid {
             child_task.clear_child_tid = args.child_tid;
+        }
+
+        // Phase 1: pre-resolve DemandZero/CoW pages for both TID pointers before modifying either.
+        if parent_settid {
+            let res = {
+                let parent_as = self
+                    .addr_spaces
+                    .get_mut(parent_as_id.0)
+                    .and_then(Option::as_mut);
+                match parent_as {
+                    Some(entry) => ensure_user_writable_with_cow(
+                        space,
+                        alloc,
+                        &mut entry.vmas,
+                        entry.asid,
+                        args.parent_tid,
+                        4,
+                    ),
+                    None => Err(Errno::EINVAL),
+                }
+            };
+            if let Err(err) = res {
+                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
+                self.rollback_sighand_alloc(child_sh_id, share_sighand);
+                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
+                self.pids.free(child_tid);
+                return Err(err);
+            }
+        }
+        if child_settid {
+            let res = {
+                let child_as = self
+                    .addr_spaces
+                    .get_mut(child_as_id.0)
+                    .and_then(Option::as_mut);
+                match child_as {
+                    Some(entry) => ensure_user_writable_with_cow(
+                        space,
+                        alloc,
+                        &mut entry.vmas,
+                        entry.asid,
+                        args.child_tid,
+                        4,
+                    ),
+                    None => Err(Errno::EINVAL),
+                }
+            };
+            if let Err(err) = res {
+                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
+                self.rollback_sighand_alloc(child_sh_id, share_sighand);
+                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
+                self.pids.free(child_tid);
+                return Err(err);
+            }
+        }
+
+        // Phase 2: write CLONE_PARENT_SETTID (saving old bytes so a failed CLONE_CHILD_SETTID
+        // store restores parent memory cleanly) and then CLONE_CHILD_SETTID.
+        let parent_asid_for_tid = self
+            .addr_spaces
+            .get(parent_as_id.0)
+            .and_then(Option::as_ref)
+            .map(|e| e.asid);
+        let mut saved_parent_tid: Option<(u16, [u8; 4])> = None;
+        if parent_settid {
+            let res = match parent_asid_for_tid {
+                Some(p_asid) => {
+                    let mut old = [0u8; 4];
+                    match space.copy_from_user(p_asid, args.parent_tid, &mut old) {
+                        Ok(()) => match space.copy_to_user(
+                            p_asid,
+                            args.parent_tid,
+                            &child_tid.get().to_le_bytes(),
+                        ) {
+                            Ok(()) => {
+                                saved_parent_tid = Some((p_asid, old));
+                                Ok(())
+                            }
+                            Err(e) => Err(Errno::from(e)),
+                        },
+                        Err(e) => Err(Errno::from(e)),
+                    }
+                }
+                None => Err(Errno::EINVAL),
+            };
+            if let Err(err) = res {
+                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
+                self.rollback_sighand_alloc(child_sh_id, share_sighand);
+                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
+                self.pids.free(child_tid);
+                return Err(err);
+            }
+        }
+        if child_settid {
+            let res = space
+                .copy_to_user(child_asid, args.child_tid, &child_tid.get().to_le_bytes())
+                .map_err(Errno::from);
+            if let Err(err) = res {
+                if let Some((p_asid, old)) = saved_parent_tid {
+                    let _ = space.copy_to_user(p_asid, args.parent_tid, &old);
+                }
+                self.rollback_addr_space_alloc(space, alloc, child_as_id, share_vm);
+                self.rollback_sighand_alloc(child_sh_id, share_sighand);
+                self.rollback_fd_table_alloc(child_fd_id, share_files, &retained_ofds, ofd_hook);
+                self.pids.free(child_tid);
+                return Err(err);
+            }
         }
 
         let child_rec = ProcessRecord {
@@ -1654,6 +1730,160 @@ impl ProcessTable {
         pid: i32,
         options: u32,
     ) -> Result<WaitResult, Errno> {
+        let peek = self.peek_wait4(waiter_tid, pid, options)?;
+        if let Some((child_tgid, status)) = peek.zombie {
+            self.commit_reap(waiter_tid, peek.waiter_tgid, child_tgid);
+            return Ok(WaitResult::Reaped {
+                pid: child_tgid,
+                wstatus: status.to_wstatus(),
+                status,
+            });
+        }
+        if (options & WNOHANG) != 0 {
+            self.waiters.remove(&waiter_tid);
+            return Ok(WaitResult::NoHang);
+        }
+        self.waiters.insert(
+            waiter_tid,
+            WaiterEntry {
+                waiter_tid,
+                waiter_tgid: peek.waiter_tgid,
+                waiter_pgid: peek.waiter_pgid,
+                target_pid: pid,
+            },
+        );
+        Ok(WaitResult::Blocked)
+    }
+
+    /// Syscall-level `wait4(pid, wstatus_ptr, options, rusage_ptr)` wrapper writing `wstatus`
+    /// and zeroing `rusage` (if non-zero) in the caller's address space.
+    ///
+    /// Selection is separated from commit: all fallible fault-resolution and user-memory writes
+    /// succeed strictly before the zombie is removed and its PID freed, so an `ENOMEM`/`EFAULT`
+    /// never loses a child's exit status. If the `rusage` write fails after `wstatus` was written,
+    /// the prior `wstatus` bytes are restored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sys_wait4<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        scheduler: &mut Scheduler,
+        waiter_tid: TaskId,
+        pid: i32,
+        wstatus_ptr: u64,
+        options: u32,
+        rusage_ptr: u64,
+    ) -> Result<SyscallOutcome, Errno> {
+        if (options & !WAIT4_VALID_OPTIONS) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        // Pre-validate output user buffers before touching waiter state or reaping.
+        let as_id = self.tasks.get(&waiter_tid).ok_or(Errno::ESRCH)?.addr_space;
+        {
+            let entry = self
+                .addr_spaces
+                .get(as_id.0)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EINVAL)?;
+            if wstatus_ptr != 0 {
+                validate_user_writable(&entry.vmas, wstatus_ptr, 4)?;
+            }
+            if rusage_ptr != 0 {
+                validate_user_writable(&entry.vmas, rusage_ptr, RUSAGE_SIZE)?;
+            }
+        }
+
+        let peek = self.peek_wait4(waiter_tid, pid, options)?;
+        if let Some((reaped, status)) = peek.zombie {
+            let wstatus = status.to_wstatus();
+            // Phase 1: resolve DemandZero/CoW pages for both output buffers before writing either.
+            let asid = {
+                let entry = self
+                    .addr_spaces
+                    .get_mut(as_id.0)
+                    .and_then(Option::as_mut)
+                    .ok_or(Errno::EINVAL)?;
+                if wstatus_ptr != 0 {
+                    ensure_user_writable_with_cow(
+                        space,
+                        alloc,
+                        &mut entry.vmas,
+                        entry.asid,
+                        wstatus_ptr,
+                        4,
+                    )?;
+                }
+                if rusage_ptr != 0 {
+                    ensure_user_writable_with_cow(
+                        space,
+                        alloc,
+                        &mut entry.vmas,
+                        entry.asid,
+                        rusage_ptr,
+                        RUSAGE_SIZE,
+                    )?;
+                }
+                entry.asid
+            };
+
+            // Phase 2: write `wstatus` (saving old bytes for rollback) and zero `rusage`.
+            let mut saved_wstatus: Option<[u8; 4]> = None;
+            if wstatus_ptr != 0 {
+                let mut old = [0u8; 4];
+                space
+                    .copy_from_user(asid, wstatus_ptr, &mut old)
+                    .map_err(Errno::from)?;
+                space
+                    .copy_to_user(asid, wstatus_ptr, &(wstatus as u32).to_le_bytes())
+                    .map_err(Errno::from)?;
+                saved_wstatus = Some(old);
+            }
+            if rusage_ptr != 0 {
+                let zeros = [0u8; RUSAGE_SIZE];
+                if let Err(err) = space.copy_to_user(asid, rusage_ptr, &zeros) {
+                    if let Some(old) = saved_wstatus {
+                        let _ = space.copy_to_user(asid, wstatus_ptr, &old);
+                    }
+                    return Err(Errno::from(err));
+                }
+            }
+
+            // Phase 3: commit reap strictly after all fallible user writes succeed.
+            self.commit_reap(waiter_tid, peek.waiter_tgid, reaped);
+            return Ok(SyscallOutcome::Return(u64::from(reaped.get())));
+        }
+
+        if (options & WNOHANG) != 0 {
+            self.waiters.remove(&waiter_tid);
+            return Ok(SyscallOutcome::Return(0));
+        }
+
+        self.waiters.insert(
+            waiter_tid,
+            WaiterEntry {
+                waiter_tid,
+                waiter_tgid: peek.waiter_tgid,
+                waiter_pgid: peek.waiter_pgid,
+                target_pid: pid,
+            },
+        );
+        if let Some(rec) = self.tasks.get_mut(&waiter_tid) {
+            rec.task.state = TaskState::Blocked;
+        }
+        if scheduler.current_id() == Some(waiter_tid) {
+            let _ = scheduler.block_current();
+        } else if let Some(t) = scheduler.task_mut(waiter_tid) {
+            t.state = TaskState::Blocked;
+        }
+        Ok(SyscallOutcome::Yield(0))
+    }
+
+    fn peek_wait4(
+        &mut self,
+        waiter_tid: TaskId,
+        pid: i32,
+        options: u32,
+    ) -> Result<WaitPeek, Errno> {
         if (options & !WAIT4_VALID_OPTIONS) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -1671,7 +1901,7 @@ impl ProcessTable {
             .collect();
 
         let mut matched_any = false;
-        let mut zombie_child: Option<(TaskId, ExitStatus)> = None;
+        let mut zombie: Option<(TaskId, ExitStatus)> = None;
         for child_tgid in children {
             let Some(child_tg) = self.thread_groups.get(&child_tgid) else {
                 continue;
@@ -1682,7 +1912,7 @@ impl ProcessTable {
             matched_any = true;
             if child_tg.zombie {
                 let status = child_tg.exit_status.unwrap_or(ExitStatus::Exited(0));
-                zombie_child = Some((child_tgid, status));
+                zombie = Some((child_tgid, status));
                 break;
             }
         }
@@ -1691,118 +1921,20 @@ impl ProcessTable {
             self.waiters.remove(&waiter_tid);
             return Err(Errno::ECHILD);
         }
-
-        if let Some((child_tgid, status)) = zombie_child {
-            self.waiters.remove(&waiter_tid);
-            if let Some(parent_tg) = self.thread_groups.get_mut(&waiter_tgid) {
-                parent_tg.children.remove(&child_tgid);
-            }
-            self.thread_groups.remove(&child_tgid);
-            self.pids.free(child_tgid);
-            return Ok(WaitResult::Reaped {
-                pid: child_tgid,
-                wstatus: status.to_wstatus(),
-                status,
-            });
-        }
-
-        if (options & WNOHANG) != 0 {
-            self.waiters.remove(&waiter_tid);
-            return Ok(WaitResult::NoHang);
-        }
-
-        self.waiters.insert(
-            waiter_tid,
-            WaiterEntry {
-                waiter_tid,
-                waiter_tgid,
-                waiter_pgid,
-                target_pid: pid,
-            },
-        );
-        Ok(WaitResult::Blocked)
+        Ok(WaitPeek {
+            waiter_tgid,
+            waiter_pgid,
+            zombie,
+        })
     }
 
-    /// Syscall-level `wait4(pid, wstatus_ptr, options, rusage_ptr)` wrapper writing `wstatus`
-    /// and zeroing `rusage` (if non-zero) in the caller's address space before reaping.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sys_wait4<S: VmSpaceOps>(
-        &mut self,
-        space: &mut S,
-        alloc: &mut FrameAllocator,
-        scheduler: &mut Scheduler,
-        waiter_tid: TaskId,
-        pid: i32,
-        wstatus_ptr: u64,
-        options: u32,
-        rusage_ptr: u64,
-    ) -> Result<SyscallOutcome, Errno> {
-        if (options & !WAIT4_VALID_OPTIONS) != 0 {
-            return Err(Errno::EINVAL);
+    fn commit_reap(&mut self, waiter_tid: TaskId, waiter_tgid: TaskId, child_tgid: TaskId) {
+        self.waiters.remove(&waiter_tid);
+        if let Some(parent_tg) = self.thread_groups.get_mut(&waiter_tgid) {
+            parent_tg.children.remove(&child_tgid);
         }
-        // Pre-validate output user buffers before reaping so an invalid pointer never drops a zombie.
-        let as_id = self.tasks.get(&waiter_tid).ok_or(Errno::ESRCH)?.addr_space;
-        {
-            let entry = self
-                .addr_spaces
-                .get(as_id.0)
-                .and_then(Option::as_ref)
-                .ok_or(Errno::EINVAL)?;
-            if wstatus_ptr != 0 {
-                validate_user_writable(&entry.vmas, wstatus_ptr, 4)?;
-            }
-            if rusage_ptr != 0 {
-                validate_user_writable(&entry.vmas, rusage_ptr, RUSAGE_SIZE)?;
-            }
-        }
-
-        match self.wait4(waiter_tid, pid, options)? {
-            WaitResult::Reaped {
-                pid: reaped,
-                wstatus,
-                ..
-            } => {
-                let entry = self
-                    .addr_spaces
-                    .get_mut(as_id.0)
-                    .and_then(Option::as_mut)
-                    .ok_or(Errno::EINVAL)?;
-                if wstatus_ptr != 0 {
-                    write_user_u32_with_cow(
-                        space,
-                        alloc,
-                        &mut entry.vmas,
-                        entry.asid,
-                        wstatus_ptr,
-                        wstatus as u32,
-                    )?;
-                }
-                if rusage_ptr != 0 {
-                    let zeros = [0u8; RUSAGE_SIZE];
-                    write_user_bytes_with_cow(
-                        space,
-                        alloc,
-                        &mut entry.vmas,
-                        entry.asid,
-                        rusage_ptr,
-                        &zeros,
-                    )?;
-                }
-                Ok(SyscallOutcome::Return(u64::from(reaped.get())))
-            }
-            WaitResult::NoHang => Ok(SyscallOutcome::Return(0)),
-            WaitResult::Blocked => {
-                if let Some(rec) = self.tasks.get_mut(&waiter_tid) {
-                    rec.task.state = TaskState::Blocked;
-                }
-                if scheduler.current_id() == Some(waiter_tid) {
-                    let _ = scheduler.block_current();
-                } else if let Some(t) = scheduler.task_mut(waiter_tid) {
-                    t.state = TaskState::Blocked;
-                }
-                Ok(SyscallOutcome::Yield(0))
-            }
-        }
+        self.thread_groups.remove(&child_tgid);
+        self.pids.free(child_tgid);
     }
 
     fn terminate_single_thread<S: VmSpaceOps>(
@@ -2290,9 +2422,11 @@ mod tests {
         inner: &'a mut MockUserSpace,
         batch_calls: Vec<(u16, usize)>,
         unmap_calls: Vec<(u16, u64, u64)>,
+        copy_to_user_calls: usize,
         max_batch_done: Option<u32>,
         max_unmap_pages: Option<u64>,
         fail_batch_for_asid: Option<(u16, usize)>,
+        fail_copy_to_user_on_call: Option<usize>,
     }
 
     impl<'a> SpyVmSpace<'a> {
@@ -2301,9 +2435,11 @@ mod tests {
                 inner: frame.user_space_mut(),
                 batch_calls: Vec::new(),
                 unmap_calls: Vec::new(),
+                copy_to_user_calls: 0,
                 max_batch_done: None,
                 max_unmap_pages: None,
                 fail_batch_for_asid: None,
+                fail_copy_to_user_on_call: None,
             }
         }
     }
@@ -2393,6 +2529,10 @@ mod tests {
             user_vaddr: u64,
             src: &[u8],
         ) -> Result<(), FrameError> {
+            self.copy_to_user_calls += 1;
+            if self.fail_copy_to_user_on_call == Some(self.copy_to_user_calls) {
+                return Err(FrameError::Fault);
+            }
             self.inner.copy_to_user(asid, user_vaddr, src)
         }
 
@@ -3100,6 +3240,208 @@ mod tests {
         procs
             .exit_group(frame.user_space_mut(), &mut alloc, child, 0)
             .unwrap();
+        procs
+            .exit_group(frame.user_space_mut(), &mut alloc, init, 0)
+            .unwrap();
+        assert_eq!(alloc.free_pages(), alloc.total_pages());
+    }
+
+    #[test]
+    fn clone3_parent_settid_restores_parent_word_when_child_settid_fails() {
+        let mut frame = MockFrame::default();
+        let (mut alloc, mut procs, init) = setup_init(&mut frame);
+        let parent_tid_va = 0x2000_0100u64;
+        let child_tid_va = 0x2000_0200u64;
+        let sentinel = 0xCAFE_BABEu32;
+        frame
+            .user_space_mut()
+            .copy_to_user(1, parent_tid_va, &sentinel.to_le_bytes())
+            .unwrap();
+
+        let args = CloneArgs {
+            flags: CLONE_PARENT_SETTID | CLONE_CHILD_SETTID,
+            parent_tid: parent_tid_va,
+            child_tid: child_tid_va,
+            exit_signal: SIGCHLD as u64,
+            ..CloneArgs::default()
+        };
+
+        // Fail the second copy_to_user (child_tid store after parent_tid store succeeded).
+        let mut spy = SpyVmSpace::new(&mut frame);
+        spy.fail_copy_to_user_on_call = Some(2);
+        assert_eq!(
+            procs.clone3(&mut spy, &mut alloc, init, &args),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(spy.copy_to_user_calls, 3); // parent write, failing child write, parent restore
+        assert_eq!(procs.live_asid_count(), 1);
+        assert_eq!(procs.task_count(), 1);
+        assert_eq!(procs.addr_space_count(), 1);
+        assert_eq!(procs.fd_table_count(), 1);
+        assert_eq!(procs.sighand_count(), 1);
+
+        let mut p_val = [0u8; 4];
+        frame
+            .user_space()
+            .copy_from_user(1, parent_tid_va, &mut p_val)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(p_val), sentinel);
+
+        // Also test DemandZero ENOMEM on child_tid page before either store runs.
+        let dz_va = 0x2000_4000u64;
+        let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+        let flags = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED;
+        let as_id = procs.process(init).unwrap().addr_space;
+        procs
+            .addr_space_mut(as_id)
+            .unwrap()
+            .1
+            .mmap_demand_zero(
+                frame.user_space_mut(),
+                &mut alloc,
+                1,
+                dz_va,
+                PAGE_SIZE,
+                rw,
+                flags,
+            )
+            .unwrap();
+        let mut drained = Vec::new();
+        while let Ok(f) = alloc.alloc() {
+            drained.push(f);
+        }
+        let dz_args = CloneArgs {
+            flags: CLONE_PARENT_SETTID | CLONE_CHILD_SETTID,
+            parent_tid: parent_tid_va,
+            child_tid: dz_va,
+            exit_signal: SIGCHLD as u64,
+            ..CloneArgs::default()
+        };
+        assert_eq!(
+            procs.clone3(frame.user_space_mut(), &mut alloc, init, &dz_args),
+            Err(Errno::ENOMEM)
+        );
+        frame
+            .user_space()
+            .copy_from_user(1, parent_tid_va, &mut p_val)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(p_val), sentinel);
+        assert_eq!(procs.live_asid_count(), 1);
+        assert_eq!(procs.task_count(), 1);
+
+        for f in drained {
+            alloc.dec_ref(f.gpa()).unwrap();
+        }
+        procs
+            .exit_group(frame.user_space_mut(), &mut alloc, init, 0)
+            .unwrap();
+        assert_eq!(alloc.free_pages(), alloc.total_pages());
+    }
+
+    #[test]
+    fn sys_wait4_preserves_zombie_on_wstatus_and_rusage_write_failures() {
+        let mut frame = MockFrame::default();
+        let (mut alloc, mut procs, init) = setup_init(&mut frame);
+        let mut sched = Scheduler::default();
+        let wstatus_va = 0x2000_0100u64;
+        let rusage_va = 0x2000_0200u64;
+        let sentinel = 0x1122_3344u32;
+        frame
+            .user_space_mut()
+            .copy_to_user(1, wstatus_va, &sentinel.to_le_bytes())
+            .unwrap();
+        frame
+            .user_space_mut()
+            .copy_to_user(1, rusage_va, &[0xAAu8; RUSAGE_SIZE])
+            .unwrap();
+
+        let child = procs
+            .fork_process(frame.user_space_mut(), &mut alloc, init)
+            .unwrap();
+        procs
+            .exit_group(frame.user_space_mut(), &mut alloc, child, 77)
+            .unwrap();
+
+        // 1. Fail wstatus copy_to_user (call 1) -> zombie stays intact, wstatus unchanged.
+        {
+            let mut spy = SpyVmSpace::new(&mut frame);
+            spy.fail_copy_to_user_on_call = Some(1);
+            assert_eq!(
+                procs.sys_wait4(
+                    &mut spy,
+                    &mut alloc,
+                    &mut sched,
+                    init,
+                    child.get() as i32,
+                    wstatus_va,
+                    0,
+                    rusage_va,
+                ),
+                Err(Errno::EFAULT)
+            );
+        }
+        assert!(procs.thread_group(child).unwrap().zombie);
+        let mut w_buf = [0u8; 4];
+        frame
+            .user_space()
+            .copy_from_user(1, wstatus_va, &mut w_buf)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(w_buf), sentinel);
+
+        // 2. Fail rusage copy_to_user (call 2, after wstatus written) -> zombie stays intact and
+        // wstatus is restored to sentinel.
+        {
+            let mut spy = SpyVmSpace::new(&mut frame);
+            spy.fail_copy_to_user_on_call = Some(2);
+            assert_eq!(
+                procs.sys_wait4(
+                    &mut spy,
+                    &mut alloc,
+                    &mut sched,
+                    init,
+                    child.get() as i32,
+                    wstatus_va,
+                    0,
+                    rusage_va,
+                ),
+                Err(Errno::EFAULT)
+            );
+        }
+        assert!(procs.thread_group(child).unwrap().zombie);
+        frame
+            .user_space()
+            .copy_from_user(1, wstatus_va, &mut w_buf)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(w_buf), sentinel);
+
+        // 3. Retry without fault injection -> reaps the exact same child cleanly!
+        let outcome = procs
+            .sys_wait4(
+                frame.user_space_mut(),
+                &mut alloc,
+                &mut sched,
+                init,
+                child.get() as i32,
+                wstatus_va,
+                0,
+                rusage_va,
+            )
+            .unwrap();
+        assert_eq!(outcome, SyscallOutcome::Return(u64::from(child.get())));
+        frame
+            .user_space()
+            .copy_from_user(1, wstatus_va, &mut w_buf)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(w_buf), w_exitcode(77) as u32);
+        let mut r_buf = [0xFFu8; RUSAGE_SIZE];
+        frame
+            .user_space()
+            .copy_from_user(1, rusage_va, &mut r_buf)
+            .unwrap();
+        assert_eq!(r_buf, [0u8; RUSAGE_SIZE]);
+        assert!(procs.thread_group(child).is_none());
+        assert_eq!(procs.wait4(init, -1, 0), Err(Errno::ECHILD));
+
         procs
             .exit_group(frame.user_space_mut(), &mut alloc, init, 0)
             .unwrap();
