@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod coordinator;
 pub mod device_ring;
+pub mod net_backend;
 pub mod object_store;
 pub mod runtime;
 
@@ -18,6 +19,15 @@ pub use device_ring::{
     need_event, ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector,
     P0FrameEventInjector, RawDesc, ValidatedDesc, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT,
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+pub use net_backend::{
+    rfc1624_update_u16, validate_and_clamp_frame, validate_and_clamp_packet, NetBackendError,
+    NetBackendStats, NetDirection, NetDropReason, RxDeliverResult, TxPollResult, ValidatedNetFrame,
+    VirtioNetBackend, VirtioNetHdr, IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP,
+    MAX_NET_FRAME_LEN, NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN,
+    TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN, TCP_OPT_NOP, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
 pub use runtime::{
