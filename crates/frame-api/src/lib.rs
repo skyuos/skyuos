@@ -1016,6 +1016,9 @@ mod tests {
         assert_eq!(bp.done, MMU_WORK_BUDGET);
         assert_eq!(bp.status_code(), Ok(HvStatus::Ok));
 
+        let mut ubuf = [0xAA; 4];
+        vm.copy_to_user(1, 0x1000, &ubuf).unwrap();
+
         assert_eq!(
             vm.protect(1, 0x1000, gpa0, ProtFlags::NONE),
             Err(FrameError::InvalidRange)
@@ -1032,10 +1035,9 @@ mod tests {
         assert_eq!(exit.exit_reason(), Ok(UserExitReason::Syscall));
         assert_eq!(regs.rax, 0);
 
-        let mut ubuf = [0u8; 4];
+        ubuf.fill(0);
         vm.copy_from_user(1, 0x1000, &mut ubuf).unwrap();
         assert_eq!(ubuf, [0xAA; 4]);
-        vm.copy_to_user(1, 0x1000, &ubuf).unwrap();
 
         let up = vm.unmap(1, 0x1000, 100 * PAGE_SIZE).unwrap();
         assert_eq!(up.done, 0);
