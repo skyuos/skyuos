@@ -115,7 +115,19 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## VG03
 
-_Pending._
+- Branch: `gemini/VG03-blk-driver`
+- Scope:
+  - `crates/virtio-guest/Cargo.toml`: Added `snapfs-core` path dependency (crate stays `#![no_std]` and `#![forbid(unsafe_code)]`; `Cargo.lock` updated accordingly).
+  - `crates/virtio-guest/src/blk.rs` (explicitly re-exported from `crates/virtio-guest/src/lib.rs`, no glob):
+    - Standard Virtio 1.2 §5.2 constants (`VIRTIO_BLK_T_IN`, `VIRTIO_BLK_T_OUT`, `VIRTIO_BLK_T_FLUSH`, `VIRTIO_BLK_S_OK`, `VIRTIO_BLK_S_IOERR`, `VIRTIO_BLK_S_UNSUPP`, `VIRTIO_BLK_F_FLUSH`, `VIRTIO_BLK_SECTOR_SIZE = 512`, `VIRTIO_BLK_SECTORS_PER_BLOCK = 8`, `VIRTIO_BLK_REQ_HDR_SIZE = 16`, `VIRTIO_BLK_STATUS_SIZE = 1`, `VIRTIO_BLK_NOTIFY_MASK = EV_VIRTIO_BLK`) and 16-byte LE `VirtioBlkReqHdr` codec.
+    - `VirtioBlkError` (`Virtio(VirtioError)` | `InvalidCapacity` | `InvalidDataRegion` | `InvalidSlotDataLen`) and `BlkTransport` trait seam (`notify(&mut self, dev_queue_mask: u32)`, `wait(&mut self)`).
+    - `VirtioBlk<D, T>` (non-`Clone`) enforcing mandatory `negotiate_blk_features` (refusing any device without `VIRTIO_F_VERSION_1 | VIRTIO_RING_F_EVENT_IDX | VIRTIO_BLK_F_FLUSH`), nonzero 4 KiB-aligned `capacity_sectors`, block-aligned `slot_data_len`, and non-overlapping DMA data region (`VIRTIO_BLK_META_AREA_SIZE = 4096` header+status area followed by up to `VIRTIO_BLK_MAX_SLOTS = 64` data slots; default `64 KiB` slot payload yields `61` concurrent slots inside `VIRTIO_BLK_DATA`).
+    - Implements `snapfs_core::BlockIo` (`num_blocks`, `read_blocks`, `write_blocks`, `flush`, `read_batch`, `write_batch`) using 3-descriptor chains `[header (R), data (R/W), status (W)]` for reads/writes and 2-descriptor chains `[header (R), status (W)]` for `FLUSH`, pipelining multi-request batches and multi-chunk transfers with one `publish_avail_and_should_notify` doorbell check per window and lost-wakeup-free waiting via `recheck_used_event_before_halt`.
+    - Pre-poisons each slot's status byte with `0xFF` before submission, validates `used.len` strictly via `map_blk_status` (requiring `1 <= used.len <= expected_writable`, and exact `expected_writable` on `VIRTIO_BLK_S_OK`), maps `IOERR` / unknown status / truncated or oversized `used.len` to `BlockIoError::IoError` and `UNSUPP` to `BlockIoError::NotSupported`, drains remaining in-flight batch requests on normal device error statuses, and never frees or reuses an in-flight slot until `pop_used` retires it.
+  - Host unit tests in `blk::tests` over `MockDmaRegion` (plus `RaceSpyDma`) covering missing `VIRTIO_BLK_F_FLUSH` / `EVENT_IDX` / `VERSION_1` refusal, capacity/slot/region validation, `VirtioBlkReqHdr` LE round-trip, `read_blocks`/`write_blocks`/`flush` durability barrier and `dyn BlockIo` object safety, batched multi-request read/write/flush with slot throttling and out-of-order completions, large multi-slot transfer doorbell coalescing and stale-`avail_event` suppression, `IOERR` (1-byte and full `used.len`), `UNSUPP`, unknown status, truncated/oversized `used.len`, skipped status write sentinel detection, batch error drain without slot leaks, hostile `used.idx` jump preserving unretired slot, zero-length/unaligned/out-of-range/overflow rejection with zero ring traffic, and `EVENT_IDX` + `recheck_used_event_before_halt` mid-barrier completion race.
+- Gotchas:
+  - Per §7.1, `VirtioBlk` does not implement sticky `VolumeFailed` state internally; `SnapFS` owns volume failure policy after a write/flush returns `BlockIoError::IoError`.
+  - If `pop_used` fails with a fatal ring protocol error (e.g., hostile `used.idx` jump), unretired slots remain marked in flight and subsequent operations refuse to reuse them until the ring/driver is re-initialized.
 
 ## VG04
 
