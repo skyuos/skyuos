@@ -115,7 +115,23 @@ _Pending._
 
 ## HV06
 
-_Pending._
+- Branch: `gemini/HV06-syscall-trampoline`
+- Scope:
+  - `crates/cvm-hv/src/syscall.rs` (exported as `pub mod syscall;` in `crates/cvm-hv/src/lib.rs`):
+    - MSR constants (`IA32_EFER_MSR = 0xC000_0080`, `IA32_STAR_MSR = 0xC000_0081`, `IA32_LSTAR_MSR = 0xC000_0082`, `IA32_FMASK_MSR = 0xC000_0084`), `EFER_SCE` (`1 << 0`), `EFER_NXE` (`1 << 11`), `RFLAGS_*` bits, `SYSCALL_FMASK` (`TF | IF | DF | AC = 0x40700`), `RFLAGS_SYSRET_FORBIDDEN_MASK` (`TF | IOPL | NT | RF | AC = 0x57100`), and `DEFAULT_IA32_STAR` (`0x0010_0008_0000_0000`).
+    - Pure helpers: `star_value(hv_code_sel, user_data_sel)` and `validate_star_for_hv04(star)` enforcing `HV04`'s exact GDT selector layout (`SYSCALL` `CS = 0x08`/`SS = 0x10`, `SYSRETQ` `SS = (0x10 + 8) | 3 = 0x1B`/`CS = (0x10 + 16) | 3 = 0x23`), `enable_efer_sce`, `apply_fmask`, `validate_lstar`, and `validate_sysret_frame(rip, rflags)` (`rip` canonical and `< USER_VA_LIMIT`, `IF = 1`, `TF = RF = NT = AC = 0`, `IOPL = 0`, returning `HvStatus::Einval` on failure).
+    - `TrampolineMeta` field offsets derived via `core::mem::offset_of!`: `META_OFF_HV_CR3` (`0`), `META_OFF_SAVED_GUEST_RSP` (`8`), `META_OFF_HV_STACK_TOP` (`16`), `META_OFF_CORE_ID` (`24`).
+    - ABI dispatch types matching `hv-abi` §3.2: `HypercallRegs` (72 B: `rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11`), `HypercallResult` (32 B: `rax, rdx, rsi, rdi`), `HypercallHandler`, `IretqFrame` (40 B), `default_syscall_handler` (`HvStatus::Enosys`), `register_hypercall_handler` / `clear_hypercall_handler`, `dispatch_hypercall_with`, `dispatch_hypercall`, and C-ABI `cvm_hv_syscall_dispatch`.
+    - Bare-metal `x86_64-unknown-none` module `arch`:
+      - No-`SWAPGS` `SYSCALL`/`SYSRETQ` trampoline (240 B, fits inside the 4 KiB `R-X` page at `ENTRY_AREA_TRAMPOLINE_VA`): saves guest `RSP` into `TrampolineMeta.saved_guest_rsp`, switches to `SYSCALL_STACK_TOP_VA`, saves guest `RAX`/`CR3`, switches `CR3` to `hv_cr3[c]`, transfers state onto `hv_stack_top`, scrubs entry-stack and metadata scratch slots immediately, invokes `cvm_hv_syscall_dispatch`, re-checks §3.3 safe-return rules (`RIP < 2^47`, `IF = 1`, `TF|IOPL|NT|RF|AC = 0`) before switching `CR3` or restoring guest `RSP`, zeroes unused caller-saved `R8`/`R9`/`R10`, preserves callee-saved registers, and executes `SYSRETQ`.
+      - `rdmsr`, `wrmsr`, `trampoline_bytes`, `install_trampoline` (copies trampoline into `trampoline_hpa` and patches indirect dispatch/bad-`SYSRETQ` pointer slots), `configure_syscall_msrs`, and `iretq_resume` (for host-quantum interrupt resumes).
+  - `crates/cvm-hv/src/gdt_idt.rs`: reuses `IA32_EFER_MSR` and `EFER_NXE` from `crate::syscall`.
+  - `crates/cvm-hv/src/lib.rs`: exports `syscall` and defines `SYSCALL_BANNER` (`"cvm-hv: syscall trampoline ok"`).
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: installs core 0's trampoline into `frames.trampoline_hpa`, configures and reads back all 4 MSRs, sanity-checks `dispatch_hypercall` (`Enosys`) and `validate_sysret_frame`, and prints `cvm-hv: syscall trampoline ok` before exiting QEMU with code `33`.
+  - Host unit tests (8 tests in `syscall::tests`): MSR constants, `STAR`/selector arithmetic against `HV04`, `SFMASK`/`EFER.SCE`, `validate_sysret_frame` boundaries, `validate_lstar`, `TrampolineMeta` offsets and sign-extended 32-bit absolute addressing, struct layouts, and hypercall dispatch plumbing / default `Enosys`.
+- Gotchas:
+  - Keep `cvm_hv_syscall_dispatch_slot` and `cvm_hv_syscall_bad_sysret_slot` inside the copied 4 KiB trampoline page so `call qword ptr [rip + ...]` stays valid regardless of the distance between `ENTRY_AREA_TRAMPOLINE_VA` (`0xFFFF_FFFF_C000_0000`) and `cvm-hv` `.text` (`0x200000`).
+  - `SYSRETQ` unconditionally forces CPL3 (`CS = 0x23`, `SS = 0x1B`), so live ring-3 `SYSCALL`/`SYSRETQ` round-trip execution waits for `HV08` (partition user-mode address spaces); `HV06`'s QEMU smoke test verifies trampoline installation, MSR programming/readback, safe-return checks, and default `Enosys` dispatch without altering `HV04`'s supervisor-only identity map.
 
 ## HV07
 
