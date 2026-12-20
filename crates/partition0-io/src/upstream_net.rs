@@ -557,8 +557,8 @@ pub enum UpstreamNetError {
         /// Effective staging region length in bytes.
         staging_len: u64,
     },
-    /// Bounce-staging interval overlaps a pending or in-flight descriptor where
-    /// at least one side is device-written (`NetRx`).
+    /// Bounce-staging interval overlaps a pending or in-flight descriptor
+    /// (`NetTx` or `NetRx`).
     BounceBufferOverlap {
         /// Kind of the existing conflicting descriptor.
         existing_kind: NetIoKind,
@@ -948,20 +948,39 @@ pub fn complete_needs_csum_in_place(
 
 /// Raises `virtio_net_hdr.hdr_len` and `virtio_net_hdr.csum_start` by
 /// [`ETH_HDR_LEN`] (`14`) using checked arithmetic and zeroes `num_buffers`.
+///
+/// Mirrors [`lower_rx_hdr_offsets`]: preserves zero `hdr_len` when GSO is not
+/// active and preserves zero `csum_start` when `VIRTIO_NET_HDR_F_NEEDS_CSUM`
+/// is clear.
 pub const fn raise_tx_hdr_offsets(hdr: VirtioNetHdr) -> Result<VirtioNetHdr, UpstreamNetError> {
     let add = ETH_HDR_LEN as u16;
-    let Some(hdr_len) = hdr.hdr_len.checked_add(add) else {
-        return Err(UpstreamNetError::HeaderOffsetOverflow {
-            field: "hdr_len",
-            value: hdr.hdr_len,
-        });
+    let needs_csum = (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
+    let is_gso = hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE;
+
+    let hdr_len = if is_gso || hdr.hdr_len != 0 {
+        let Some(val) = hdr.hdr_len.checked_add(add) else {
+            return Err(UpstreamNetError::HeaderOffsetOverflow {
+                field: "hdr_len",
+                value: hdr.hdr_len,
+            });
+        };
+        val
+    } else {
+        0
     };
-    let Some(csum_start) = hdr.csum_start.checked_add(add) else {
-        return Err(UpstreamNetError::HeaderOffsetOverflow {
-            field: "csum_start",
-            value: hdr.csum_start,
-        });
+
+    let csum_start = if needs_csum || hdr.csum_start != 0 {
+        let Some(val) = hdr.csum_start.checked_add(add) else {
+            return Err(UpstreamNetError::HeaderOffsetOverflow {
+                field: "csum_start",
+                value: hdr.csum_start,
+            });
+        };
+        val
+    } else {
+        0
     };
+
     Ok(VirtioNetHdr {
         flags: hdr.flags,
         gso_type: hdr.gso_type,
@@ -1975,8 +1994,7 @@ impl StagingInterval {
         if self.len == 0 || other.len == 0 {
             return false;
         }
-        let rx_involved = matches!(self.kind, NetIoKind::Rx) || matches!(other.kind, NetIoKind::Rx);
-        rx_involved && self.gpa < other.end() && other.gpa < self.end()
+        self.gpa < other.end() && other.gpa < self.end()
     }
 }
 
@@ -3764,5 +3782,76 @@ mod tests {
             est_sw6.total_wire_bytes,
             prep_sw6.frames.iter().map(|f| f.bytes.len()).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn tx_vs_tx_overlap_is_rejected_without_clobbering() {
+        let mut frame = test_frame();
+        let cfg = UpstreamNetConfig::new(9, 0, EXT_MSS, SRC_MAC, DST_MAC);
+        let mut drv = UpstreamNetDriver::attach(cfg).unwrap();
+
+        let l3_a = make_ipv4_tcp(1, 10, 0x10, &[], b"first-frame-data", false);
+        let l3_b = make_ipv4_tcp(2, 20, 0x10, &[], b"SECOND-CLOBBER!!", false);
+        let plain = VirtioNetHdr::default();
+
+        let summary_a = drv.submit_tx_frame(&mut frame, 0, plain, &l3_a).unwrap();
+        assert_eq!(summary_a.req_ids.len(), 1);
+        let staged_len = summary_a.bytes_total;
+        let mut before = alloc::vec![0u8; staged_len];
+        frame
+            .bounce_staging_view()
+            .read_bytes(0, &mut before)
+            .unwrap();
+
+        // Overlapping Tx descriptor at offset 16 must be rejected without writing to staging.
+        assert!(matches!(
+            drv.submit_tx_frame(&mut frame, 16, plain, &l3_b),
+            Err(UpstreamNetError::BounceBufferOverlap {
+                existing_kind: NetIoKind::Tx,
+                new_kind: NetIoKind::Tx,
+                ..
+            })
+        ));
+        let mut after = alloc::vec![0u8; staged_len];
+        frame
+            .bounce_staging_view()
+            .read_bytes(0, &mut after)
+            .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(drv.in_flight_desc_count(), 1);
+
+        // Disjoint Tx descriptor succeeds.
+        let summary_b = drv
+            .submit_tx_frame(&mut frame, staged_len, plain, &l3_b)
+            .unwrap();
+        assert_eq!(summary_b.req_ids.len(), 1);
+        assert_eq!(drv.in_flight_desc_count(), 2);
+    }
+
+    #[test]
+    fn plain_and_sw_csum_preserve_zero_unused_offsets() {
+        let l3_tcp = make_ipv4_tcp(3, 30, 0x10, &[], b"plain", false);
+        let plain_hdr = VirtioNetHdr::default();
+        let plain = prepare_tx_frames(0, EXT_MSS, DST_MAC, SRC_MAC, plain_hdr, &l3_tcp).unwrap();
+        assert_eq!(plain.path, TxPath::Plain);
+        assert_eq!(plain.frames[0].hdr.hdr_len, 0);
+        assert_eq!(plain.frames[0].hdr.csum_start, 0);
+        assert_eq!(plain.frames[0].hdr.num_buffers, 0);
+
+        let l3_udp = make_ipv4_udp(b"udp", true);
+        let udp_hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: UDP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        let sw = prepare_tx_frames(0, EXT_MSS, DST_MAC, SRC_MAC, udp_hdr, &l3_udp).unwrap();
+        assert_eq!(sw.path, TxPath::SwChecksum);
+        assert_eq!(sw.frames[0].hdr.hdr_len, 0);
+        assert_eq!(sw.frames[0].hdr.csum_start, 0);
+        assert_eq!(sw.frames[0].hdr.flags, 0);
     }
 }
