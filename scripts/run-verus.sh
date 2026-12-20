@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/verify-versions.env
+source "${SCRIPT_DIR}/verify-versions.env"
+
+VERUS_FILES=(
+    "verify/verus/smoke.rs"
+)
+
+locate_verus() {
+    if [[ -n "${VERUS_BIN:-}" ]]; then
+        if [[ -x "${VERUS_BIN}" ]]; then
+            printf '%s\n' "${VERUS_BIN}"
+            return 0
+        fi
+        echo "error: VERUS_BIN is set to '${VERUS_BIN}', which is not executable" >&2
+        exit 1
+    fi
+
+    if command -v verus >/dev/null 2>&1; then
+        command -v verus
+        return 0
+    fi
+
+    local default_bin="${VERUS_HOME:-${HOME}/.local/verus-${VERUS_VERSION}}/verus-x86-linux/verus"
+    if [[ -x "${default_bin}" ]]; then
+        printf '%s\n' "${default_bin}"
+        return 0
+    fi
+
+    echo "error: could not locate verus binary (set VERUS_BIN, add to PATH, or run scripts/install-verus.sh)" >&2
+    exit 1
+}
+
+VERUS="$(locate_verus)"
+echo "Using Verus: ${VERUS}"
+"${VERUS}" --version
+
+for file in "${VERUS_FILES[@]}"; do
+    echo "Verifying ${file}..."
+    (cd "${REPO_ROOT}" && "${VERUS}" "${file}")
+done

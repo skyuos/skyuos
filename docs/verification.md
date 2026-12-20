@@ -1,0 +1,60 @@
+# Verification Toolchain (Verus & Kani)
+
+This document describes the pinned formal verification toolchain used by CI (`.github/workflows/verify.yml`) and local development. See [docs/skyuos-design.md](skyuos-design.md) §4.3 for the full-stack verification matrix.
+
+## Pinned Versions
+
+Exact tool versions and checksums are defined in [`scripts/verify-versions.env`](../scripts/verify-versions.env):
+
+| Tool | Version | Source / Verification |
+| :--- | :--- | :--- |
+| Verus | `0.2026.12.13.c2ee748` | Release tag `release/0.2026.12.13.c2ee748`, archive `verus-0.2026.12.13.c2ee748-x86-linux.zip` (SHA-256 `89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865`) |
+| Kani | `0.68.0` | `cargo install --locked kani-verifier --version 0.68.0` + `cargo kani setup` |
+
+To upgrade either tool, update `scripts/verify-versions.env` and verify both runners pass locally and in CI.
+
+## Local Installation
+
+Both install scripts are idempotent and skip downloading/installing when the matching pinned version is already present:
+
+```bash
+./scripts/install-verus.sh
+./scripts/install-kani.sh
+```
+
+Environment variable overrides:
+
+- `VERUS_HOME`: install directory for Verus (default: `$HOME/.local/verus-${VERUS_VERSION}`). The binary is expected at `${VERUS_HOME}/verus-x86-linux/verus`.
+- `VERUS_BIN`: explicit path to a `verus` binary for `scripts/run-verus.sh` (takes precedence over `PATH` and `VERUS_HOME`).
+- `KANI_HOME`: install directory for Kani's bundle (default: `$HOME/.kani`). `install-kani.sh` checks `${KANI_HOME}/kani-${KANI_VERSION}/bin/{kani-driver,kani-compiler,cbmc}`.
+
+## Running Verification Locally
+
+```bash
+./scripts/run-verus.sh
+./scripts/run-kani.sh
+```
+
+Currently included smoke checks:
+
+- **Verus:** [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
+- **Kani:** `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
+
+## Adding New Proofs and Harnesses
+
+- **Verus:** Add the proof file path to the `VERUS_FILES` array in [`scripts/run-verus.sh`](../scripts/run-verus.sh).
+- **Kani:** Add the crate name to the `KANI_PACKAGES` array in [`scripts/run-kani.sh`](../scripts/run-kani.sh). In that crate's `Cargo.toml`, add:
+  ```toml
+  [lints.rust]
+  unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+  ```
+  and gate proof harnesses under `#[cfg(kani)]`.
+
+## CI Workflow
+
+[`.github/workflows/verify.yml`](../.github/workflows/verify.yml) runs on every `pull_request` and push to `main`:
+
+1. Checks out the repository and installs the pinned Rust toolchain from `rust-toolchain.toml`.
+2. Loads `VERUS_VERSION`, `VERUS_SHA256`, and `KANI_VERSION` from `scripts/verify-versions.env`.
+3. Restores caches for `~/.local/verus-${VERUS_VERSION}`, `~/.kani/kani-${KANI_VERSION}`, and Kani's cargo binaries (`~/.cargo/bin/cargo-kani`, `~/.cargo/bin/kani`).
+4. Runs `scripts/install-verus.sh`, `scripts/install-kani.sh`, `scripts/run-verus.sh`, and `scripts/run-kani.sh`.

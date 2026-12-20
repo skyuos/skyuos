@@ -37,7 +37,18 @@ _Pending._
 
 ## WS03
 
-_Pending._
+- Branch: `gemini/WS03-ci-verus-kani`
+- Scope: Pinned Verus (`0.2026.12.13.c2ee748`) and Kani (`0.68.0`) versions in `scripts/verify-versions.env`, installer and runner scripts (`scripts/install-verus.sh`, `scripts/install-kani.sh`, `scripts/run-verus.sh`, `scripts/run-kani.sh`), `.github/workflows/verify.yml`, `verify/verus/smoke.rs`, zero-`unsafe` Kani smoke harness in `crates/hv-abi` (`unexpected_cfgs` configured for `cfg(kani)`), and `docs/verification.md`.
+- Verification commands:
+  - `bash -n scripts/*.sh`
+  - `./scripts/install-verus.sh`
+  - `./scripts/install-kani.sh`
+  - `./scripts/run-verus.sh`
+  - `./scripts/run-kani.sh`
+- Gotchas:
+  - `hv-abi` declares `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` in `crates/hv-abi/Cargo.toml` so `clippy -D warnings` stays clean without editing root `Cargo.toml`.
+  - The Kani placeholder module sits at the bottom of `crates/hv-abi/src/lib.rs` (after `mod tests`) to avoid merge conflicts with `WS04`.
+  - `.github/workflows/verify.yml` sources `scripts/verify-versions.env` and writes unquoted values into `$GITHUB_ENV` (GitHub Actions does not strip shell quotes from `$GITHUB_ENV`).
 
 ## WS04
 
