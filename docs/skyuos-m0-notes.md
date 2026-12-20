@@ -33,7 +33,18 @@ Shared implementation notes for Milestone M0 (*Foundations*). Each task owns its
 
 ## WS02
 
-_Pending._
+- Branch: `gemini/WS02-ci-lint-test`
+- Scope:
+  - `.github/workflows/ci.yml`: triggers on `pull_request` and `push` to `main`; installs the pinned toolchain directly from `rust-toolchain.toml` (`rustup toolchain install --no-self-update`); caches Cargo state via `Swatinem/rust-cache@v2`; runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py`, and `x86_64-unknown-none` `cargo check` for the 12 `#![no_std]` crates plus `frame-mock --no-default-features`.
+  - `scripts/check-unsafe.py`: dynamically discovers all workspace members via `cargo metadata --no-deps --format-version 1`; exempts only the exact design §4.3 allowlist (`cvm-hv`, `ostd-hv`, `p0-frame`, `p0-vaes`); verifies every `lib`/`bin` target root (`target["src_path"]`) contains a leading crate inner attribute `#![forbid(unsafe_code)]` (outside comments/strings and `cfg_attr(...)`, stopping at the first non-inner-attribute token); scans all `.rs` files in each safe crate (`src/`, `tests/`, `benches/`, `examples/`, `build.rs`, skipping only the resolved Cargo `target_directory`, `.git/`, and other crate roots) with a Rust lexer handling `//`, nested `/* ... */`, strings, byte/C strings, raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`), and char/byte-char literals vs lifetimes; rejects `unsafe` keyword tokens and `allow`/`warn`/`expect(unsafe_code)` attributes (including inside `cfg_attr`). Includes `--self-test` using `tempfile.TemporaryDirectory()`.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test --workspace`
+- Gotchas:
+  - `dtolnay/rust-toolchain` ignores `rust-toolchain.toml`, so `ci.yml` invokes `rustup toolchain install --no-self-update` directly to keep `rust-toolchain.toml` as the single source of truth.
+  - `scripts/check-unsafe.py` checks `unsafe` only as a full identifier token (so `unsafe_code` and `unsafe_helper` are not false positives), requires `#![forbid(unsafe_code)]` in the leading `#![...]` attribute sequence outside `cfg_attr(...)`, and skips only the resolved Cargo `target_directory` (so modules like `src/target/mod.rs` are still scanned).
 
 ## WS03
 
