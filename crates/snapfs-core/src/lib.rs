@@ -13,6 +13,7 @@ pub mod codec;
 pub mod cow;
 pub mod dir;
 pub mod dnode;
+pub mod intent_log;
 pub mod machine;
 pub mod objset;
 pub mod send;
@@ -55,6 +56,16 @@ pub use dir::{
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
+};
+pub use intent_log::{
+    compute_record_mac, decode_record as decode_log_record,
+    decode_record_header as decode_log_record_header,
+    decode_record_prefix as decode_log_record_prefix, encode_record as encode_log_record,
+    encode_record_into as encode_log_record_into, encoded_record_len, is_zero_key,
+    record_len_blocks, AppendOutcome, AppendedRecordMeta, GroupAppendSummary, IntentLogError,
+    IntentLogWriter, LogAppendEntry, LogRecord, LogRecordHeader, LogRecordKind, DOMAIN_INTENT_LOG,
+    LOG_HEADER_MAC_PREFIX_LEN, LOG_KEY_LEN, LOG_MAC_LEN, LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC,
+    LOG_RECORD_VERSION,
 };
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
