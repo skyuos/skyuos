@@ -312,7 +312,25 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS14
 
-_Pending._
+- Branch: `gemini/FS14-fsops-api`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero new deps, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/txg.rs`: exposed minimal `pub(crate)` `Pool` helpers (`ensure_clean`, `ensure_txg_writable`, `read_dnode_unchecked`, `update_dnode`, `split_dir_read`, `split_cow_mut`, `record_cow_deltas`, `PoolTxnSnapshot`, `txn_snapshot`, `restore_txn_snapshot`) so `fs.rs` reuses `Pool`'s invariants and TXG tracking without duplicating state or widening `Pool`'s public API.
+  - `src/fs.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `MAX_PATH_LEN = 4096`, `MAX_FILE_SIZE = 64 GiB`, `DEFAULT_ROOT_MODE = 0o040_755`.
+    - Types: `CreateAttrs { mode, uid, gid, now_ns }`, `FileAttr { handle, obj_type, mode, size, uid, gid, nlink, flags, atime_ns, mtime_ns, ctime_ns, used_blocks }`, `SetAttr { mode, uid, gid, flags, atime_ns, mtime_ns, ctime_ns }`, `FsError` (`Copy`, `Display`, `core::error::Error`, `is_io_error`, clean POSIX `errno` mapping: `NotFound`/`StaleHandle` → `ENOENT`, `AlreadyExists` → `EEXIST`, `NotDirectory` → `ENOTDIR`, `IsDirectory` → `EISDIR`, `DirectoryNotEmpty` → `ENOTEMPTY`, `InvalidArgument` → `EINVAL`, `NameTooLong` → `ENAMETOOLONG`, `NoSpace` → `ENOSPC`, `VolumeFailed`/`Io` → `EIO`).
+    - Trait `FsOps` (value-passing, no `BlockIo` exposed to `linux-abi` / `LX06`):
+      - Required: `root`, `lookup_at`, `getattr`, `setattr`, `read`, `write`, `truncate`, `create`, `mkdir`, `unlink`, `rmdir`, `rename`, `readdir` (delegates to `dir::readdir`, no synthetic `.`/`..`), `fsync` (commits a TXG via `FS11` until `FS19`), `sync`.
+      - Provided path helpers: `lookup_path`, `lookup_path_at`, `stat_path`, `create_path`, `mkdir_path`, `unlink_path`, `rmdir_path`, `rename_path`. Enforces left-to-right resolution (no lexical `..` collapsing), `.`/`..` clamping at `/`, rejection of `..` escaping a non-root `base` (no on-disk parent pointers), trailing `/` meaning "must be directory", NUL rejection, and `MAX_PATH_LEN`/`MAX_DIR_NAME_LEN`.
+    - Adapter `SnapFs<D: BlockIo>`: `format`, `open`, `volume_state`, `auto_drain_deferred_frees`, `set_auto_drain_deferred_frees`, `try_lz4`, `set_try_lz4`, `pool`/`pool_mut`, `io`/`io_mut`, `into_parts`.
+    - Semantics: single-pass CoW `write` with zero-copy borrowed aligned middle 4 KiB blocks and read-modify-write partial edges (zeroing gaps past old EOF); `truncate` delegates to `cow_truncate` (partial-tail zeroing & height collapse); directory `nlink` initialized to `2` on format/`mkdir`, maintained on `mkdir`/`rmdir`/`rename`, and orphaned objects freed via `Pool::free_object`; `EEXIST` checked before `alloc_object` so duplicate creates never waste object IDs or bump `generation`.
+    - Failure & `FS12`/`FS19` notes: all mutating ops run inside `run_atomic` against a `PoolTxnSnapshot` (`objset`, `allocator`, `pending_allocated`, `pending_freed`, `metadata_dirty`). Any non-I/O error rolls back the entire operation atomically (zero partial namespace/timestamp/`nlink`/allocator leakage into a later `fsync`); any I/O error during mutating ops, `fsync`, or `sync` permanently latches `VolumeState::Failed`. `auto_drain_deferred_frees` defaults to `true` so unprotected prior-TXG `TxgCommitResult::freed` blocks are drained after durable `fsync`/`sync` commits (snapshot-protected blocks stay excluded by `FS11`). `FS12`/`FS19` should disable it when send holds are active and move `FsOps::fsync` onto the intent log.
+  - Unit tests (12 tests in `fs::tests`): `format_open_and_root_attributes`, `path_traversal_dots_slashes_and_errors`, `dir_ops_nlink_rename_cycle_and_readdir` (including cross-dir & same-dir empty-dir replacement, file replacement, cycle rejection, `nlink` accounting, `readdir` pagination), `read_write_truncate_multiblock_and_sparse_holes` (unaligned edges, sparse hole reads, `nlevels = 3` growth past block 64 & collapse to `2` / `1`, partial-tail truncate/extend zeroing, `EISDIR`, overflow), `setattr_updates_metadata_and_rejects_stale_handles`, `fsync_commits_durable_state_surviving_power_loss_and_reopen` (clean no-op, power-loss rollback of unsynced writes, 20× overwrite+fsync space reuse), `io_error_poisons_volume_permanently_and_preserves_last_commit` (write and flush faults), `fs_error_display_and_io_classification`, `dir_mutation_post_dir_fault_rolls_back_atomically` (every post-directory step of `create`, `mkdir`, `unlink`, `rmdir`, `rename`), `real_nospace_during_dir_and_file_ops_rolls_back_cleanly`, `io_error_in_run_atomic_poisons_volume_instead_of_rolling_back`, and `fsync_meta_dnode_read_io_error_poisons_volume`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS15
 
@@ -342,7 +360,23 @@ _Pending._
 
 ## FS18
 
-_Pending._
+- Branch: `gemini/FS18-intent-log-replay`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/intent_log_replay.rs` (exported from `src/lib.rs`, re-exporting `replay_intent_log`, `replay_intent_log_from_txg`, `ReplayResult`, `ReplayStopReason`):
+    - Pre-I/O validation of `ub.txg >= 1`, `replay_from_txg >= 1`, `ub.layout() == layout`, `io.num_blocks() == layout.total_blocks()`, non-zero `ub.log_key`, and `ub.log_head_block < layout.log_blocks()`.
+    - Walks from `(ub.log_replay_from, ub.log_head_block)` modulo `layout.log_blocks()` (wrapping multi-block records across `log_end()` back to `log_start()` via at most two `read_blocks` calls) and caps scan at `layout.log_blocks()` to prevent infinite loops.
+    - Distinguishes benign unwritten tail (`EndOfLog`) and full-ring exhaustion (`RingExhausted`) via `ReplayStopReason::is_clean()` from anomalies: `MacMismatch` (constant-time keyed BLAKE3-128 verification via `decode_record_prefix` checked *before* sequence/TXG/slot checks so forged or old-session records never leak), `SeqGap`, `StaleTxg` (below `replay_from_txg` or regressing below the previous replayed record's TXG), and `CorruptRecord` (non-zero garbage block, bad header, `len_blocks > remaining_blocks` or `encoded_len > ring_bytes / 2`, `StartBlockMismatch`, `NonZeroPadding`, `SeqOverflow`).
+    - Propagates `BlockIoError` immediately as `Err(IntentLogError::Io(err))` rather than masking I/O errors as `EndOfLog`.
+    - `ReplayResult` carries `records`, `watermark_seq`, `watermark_head_block`, `next_seq`, `head_block`, `replayed_blocks`, and `stop_reason`, plus `is_clean`, `is_empty`, `len`, `record_metas`, and `into_writer(layout)` (seeding an `IntentLogWriter` with uncheckpointed replayed records so slots remain protected and `key_committed = false` until checkpoint + key rotation).
+  - `src/intent_log.rs`: added `IntentLogWriter::from_replayed_records`, `is_slot_reusable`, and `check_range_reusable` (O(1) overflow-free modular interval check); wired `check_range_reusable` directly into `append_group` so slots at/above the durable watermark are never reused until `confirm_checkpoint` advances the watermark. Updated `rotate_and_commit_log_key` to check device capacity, chunk-zero the entire free ring, and flush before committing the new session key (poisoning volume on any I/O error) so stale old-session records can never cause a false `MacMismatch` after wrapping.
+  - Note for `FS19`: call `replay_intent_log` (default `replay_from_txg = 1`, handling partial checkpoints where an uncheckpointed record predates `ub.txg`) or `replay_intent_log_from_txg` when a stricter floor is known; on `IntentLogError::LogRingFull`, force a TXG commit advancing the watermark and retry.
+  - Unit tests (8 tests in `intent_log_replay::tests`): empty/single/multi-record group replay, tiny-ring wrap-around (including full-ring `RingExhausted`, partial checkpoint with `record.txg < ub.txg`, and single wrapped multi-block record), forged MAC stopping before forged & subsequent records (including wrong-key spoof), gapped sequence number, stale old-session record / stale TXG / regressing TXG / misplaced `start_block` / garbage tail / oversized `len_blocks` / zero key, slot-reuse refusal at/above durable watermark vs reuse allowed after advance (including `into_writer` recovery), I/O + precondition error propagation, and key-rotation clearing stale records for clean wrapping replay (`is_clean() == true`, `EndOfLog`).
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS19
 

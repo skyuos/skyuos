@@ -159,6 +159,9 @@ pub enum ElfError {
     PageTable(HvStatus),
     /// A [`PartitionRam`] zero-fill or copy operation exceeded the RAM bounds.
     RamWriteOutOfBounds,
+    /// Partition 0 (`partition_id == 0`) must be loaded exclusively through
+    /// `measured_p0::{stage_partition0_image, load_partition0_image}` (design §8.1).
+    Partition0RequiresMeasuredImage,
 }
 
 /// Parsed fields of a validated ELF64 header (`Elf64_Ehdr`).
@@ -821,7 +824,27 @@ fn validate_placement(
 /// Use this when `HV08`'s [`crate::address_space::PartitionAddressSpace::new_agent`]
 /// has already constructed the kernel page table using
 /// [`ValidatedElf::prot_for_kernel_page`].
+///
+/// Rejects Partition 0 (`boot_info.partition_id == 0`) with
+/// [`ElfError::Partition0RequiresMeasuredImage`]; Partition 0 must be loaded
+/// through [`crate::measured_p0::stage_partition0_image`] (design §8.1).
 pub fn stage_elf_into_ram<R: PartitionRam>(
+    elf: &ValidatedElf<'_>,
+    boot_info: &BootInfo,
+    boot_info_gpa: u64,
+    initial_rsp: u64,
+    ram: &mut R,
+) -> Result<LoadedPartition, ElfError> {
+    if boot_info.partition_id == 0 {
+        return Err(ElfError::Partition0RequiresMeasuredImage);
+    }
+    stage_elf_into_ram_inner(elf, boot_info, boot_info_gpa, initial_rsp, ram)
+}
+
+/// Crate-internal ELF staging helper invoked after `measured_p0` verifies
+/// Partition 0 launch-image provenance and digest (or by [`stage_elf_into_ram`]
+/// for agent partitions).
+pub(crate) fn stage_elf_into_ram_inner<R: PartitionRam>(
     elf: &ValidatedElf<'_>,
     boot_info: &BootInfo,
     boot_info_gpa: u64,
@@ -851,6 +874,10 @@ pub fn stage_elf_into_ram<R: PartitionRam>(
 /// and zero-fills segment contents into `ram`, writes the encoded [`BootInfo`]
 /// page, and returns a validated `CPL3` [`IretqFrame`].
 ///
+/// Rejects Partition 0 (`boot_info.partition_id == 0`) with
+/// [`ElfError::Partition0RequiresMeasuredImage`]; Partition 0 must be loaded
+/// through [`crate::measured_p0::load_partition0_image`] (design §8.1).
+///
 /// # Precondition
 ///
 /// `root_hpa` must have **no pre-existing mappings** covering any `PT_LOAD`
@@ -861,6 +888,35 @@ pub fn stage_elf_into_ram<R: PartitionRam>(
 /// rolled back via [`PageTableRoot::unmap_4k`] and `ram` is left unmodified.
 #[allow(clippy::too_many_arguments)]
 pub fn load_elf_image<M: PageTableMemory, R: PartitionRam>(
+    elf: &ValidatedElf<'_>,
+    boot_info: &BootInfo,
+    boot_info_gpa: u64,
+    initial_rsp: u64,
+    pt_mem: &mut M,
+    ram: &mut R,
+    root_hpa: u64,
+    slice_base_hpa: u64,
+) -> Result<LoadedPartition, ElfError> {
+    if boot_info.partition_id == 0 {
+        return Err(ElfError::Partition0RequiresMeasuredImage);
+    }
+    load_elf_image_inner(
+        elf,
+        boot_info,
+        boot_info_gpa,
+        initial_rsp,
+        pt_mem,
+        ram,
+        root_hpa,
+        slice_base_hpa,
+    )
+}
+
+/// Crate-internal ELF map+load helper invoked after `measured_p0` verifies
+/// Partition 0 launch-image provenance and digest (or by [`load_elf_image`]
+/// for agent partitions).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_elf_image_inner<M: PageTableMemory, R: PartitionRam>(
     elf: &ValidatedElf<'_>,
     boot_info: &BootInfo,
     boot_info_gpa: u64,

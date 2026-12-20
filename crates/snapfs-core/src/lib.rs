@@ -13,7 +13,9 @@ pub mod codec;
 pub mod cow;
 pub mod dir;
 pub mod dnode;
+pub mod fs;
 pub mod intent_log;
+pub mod intent_log_replay;
 pub mod machine;
 pub mod objset;
 pub mod release;
@@ -59,6 +61,10 @@ pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
 };
+pub use fs::{
+    CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
+    MAX_PATH_LEN,
+};
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
     decode_record_header as decode_log_record_header,
@@ -68,6 +74,9 @@ pub use intent_log::{
     IntentLogWriter, LogAppendEntry, LogRecord, LogRecordHeader, LogRecordKind, DOMAIN_INTENT_LOG,
     LOG_HEADER_MAC_PREFIX_LEN, LOG_KEY_LEN, LOG_MAC_LEN, LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC,
     LOG_RECORD_VERSION,
+};
+pub use intent_log_replay::{
+    replay_intent_log, replay_intent_log_from_txg, ReplayResult, ReplayStopReason,
 };
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,

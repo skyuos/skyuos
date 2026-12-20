@@ -12,10 +12,12 @@ pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
+pub mod measured_p0;
 pub mod mmu_batch;
 pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
+pub mod run_user;
 pub mod scheduler;
 pub mod serial;
 pub mod smp;
@@ -60,6 +62,13 @@ pub use events_timer::{
     TscScale, DEFAULT_FALLBACK_TSC_KHZ,
 };
 pub use lapic::*;
+pub use measured_p0::{
+    ct_eq_digest, load_partition0_image, load_partition_image_checked, sha256_digest,
+    stage_partition0_image, MeasuredP0Descriptor, MeasuredP0Error, MeasuredRegion, P0ImageDigest,
+    MEASURED_P0_SECTION, P0_IMAGE_DIGEST_LEN,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use measured_p0::{embedded_p0_bytes_from_linker, measured_p0_descriptor_from_linker};
 pub use mmu_batch::{
     decode_mmu_op_words, mmu_batch, mmu_batch_progress, mmu_unmap, mmu_unmap_progress, DmaOpReader,
 };
@@ -70,6 +79,11 @@ pub use mmu_map::{
     TlbInvalidator, PCID_MASK,
 };
 pub use page_table::*;
+pub use run_user::{
+    decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
+    run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, PerCoreGuardTable,
+    RunUserResumeCtx, UserExitTrap, UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
+};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use scheduler::LapicQuantumTimer;
 pub use scheduler::{
@@ -114,6 +128,10 @@ pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
 /// Serial banner printed once Application Processor 1 completes bring-up and
 /// publishes a distinct APIC ID.
 pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
+
+/// Serial banner printed once the bare-metal `HV14` `RunUserAsid` trampoline
+/// completes live CPL3 `SYSCALL` and `#PF` round-trips back to `hv_cr3[0]`.
+pub const RUN_USER_BANNER: &str = "cvm-hv: run_user_asid cpl3 ok";
 
 /// Serial banner printed once `VcpuSharedState`, paravirtual TSC clock
 /// parameters, `SetTimer`/`EV_TIMER`, and `PollOrHalt` pass boot smoke checks.

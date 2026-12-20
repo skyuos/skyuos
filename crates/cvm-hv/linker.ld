@@ -20,7 +20,14 @@ SECTIONS
 
     .rodata : ALIGN(4096)
     {
+        __measured_rodata_start = .;
+        . = ALIGN(4096);
+        __measured_p0_image_start = .;
+        KEEP(*(.rodata.p0_image))
+        . = ALIGN(4096);
+        __measured_p0_image_end = .;
         *(.rodata .rodata.*)
+        __measured_rodata_end = .;
     } :rodata
 
     .note.Xen : ALIGN(4)
@@ -30,8 +37,10 @@ SECTIONS
 
     .data : ALIGN(4096)
     {
+        __data_start = .;
         *(.data .data.*)
         *(.got .got.*)
+        __data_end = .;
     } :data
 
     .bss (NOLOAD) : ALIGN(4096)

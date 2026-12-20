@@ -829,7 +829,38 @@ pub const fn verify_entry_area_exception_idt(idt: &Idt) -> Result<(), ExceptionI
 /// returning `None` falls through to [`route_exception`].
 pub type ExceptionHook = fn(&ExceptionFrame) -> Option<ExceptionAction>;
 
+/// All 15 general-purpose registers saved on the IST/entry stack by `HV07`'s
+/// exception prologue, copied onto the private hypervisor stack strictly
+/// before calling Rust (`120` bytes, matching exact push order).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedExceptionGprs {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+}
+
+/// Optional runtime hook receiving both the copied [`ExceptionFrame`] and all
+/// 15 live interrupted GPRs ([`SavedExceptionGprs`]).
+///
+/// Returning `Some(action)` overrides the default hook/router decision;
+/// returning `None` falls through to [`resolve_exception`].
+pub type ExceptionGprsHook = fn(&ExceptionFrame, &SavedExceptionGprs) -> Option<ExceptionAction>;
+
 static EXCEPTION_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static EXCEPTION_GPRS_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Registers a runtime [`ExceptionHook`] invoked after the frame is copied onto
 /// the private stack on `hv_cr3[c]`.
@@ -840,6 +871,43 @@ pub fn register_exception_hook(hook: ExceptionHook) {
 /// Clears any registered [`ExceptionHook`], reverting to [`route_exception`].
 pub fn clear_exception_hook() {
     EXCEPTION_HOOK.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+/// Atomically installs `hook` as the [`ExceptionGprsHook`], returning the
+/// previously installed hook (if any) so callers can preserve/chain it rather
+/// than clobbering global state.
+pub fn swap_exception_gprs_hook(hook: Option<ExceptionGprsHook>) -> Option<ExceptionGprsHook> {
+    let new_ptr = match hook {
+        Some(f) => f as *const () as *mut (),
+        None => core::ptr::null_mut(),
+    };
+    let prev = EXCEPTION_GPRS_HOOK.swap(new_ptr, Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // Safety: EXCEPTION_GPRS_HOOK stores only ExceptionGprsHook fn pointers.
+        Some(unsafe { core::mem::transmute::<*mut (), ExceptionGprsHook>(prev) })
+    }
+}
+
+/// Evaluates the registered [`ExceptionGprsHook`] (if any and `gprs` is
+/// supplied), falling back to [`resolve_exception`].
+#[must_use]
+pub fn resolve_exception_with_gprs(
+    frame: &ExceptionFrame,
+    gprs: Option<&SavedExceptionGprs>,
+) -> ExceptionAction {
+    if let Some(gprs) = gprs {
+        let ptr = EXCEPTION_GPRS_HOOK.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // Safety: EXCEPTION_GPRS_HOOK stores only ExceptionGprsHook fn pointers.
+            let hook: ExceptionGprsHook = unsafe { core::mem::transmute(ptr) };
+            if let Some(action) = hook(frame, gprs) {
+                return action;
+            }
+        }
+    }
+    resolve_exception(frame)
 }
 
 /// Evaluates the registered [`ExceptionHook`] (if any), falling back to
@@ -856,6 +924,42 @@ pub fn resolve_exception(frame: &ExceptionFrame) -> ExceptionAction {
         }
     }
     route_exception(frame)
+}
+
+/// C-ABI exception dispatch bridge receiving the private-stack copy of all 15
+/// interrupted GPRs alongside the copied [`ExceptionFrame`].
+///
+/// Invokes any registered [`ExceptionGprsHook`] first, then falls through to
+/// [`resolve_exception`] (leaving existing [`ExceptionHook`] behavior intact).
+///
+/// # Safety
+///
+/// `copied_frame_ptr` must be a valid, aligned, exclusively owned pointer to an
+/// initialized [`ExceptionFrame`] on the current core's private stack. If
+/// non-null, `saved_gprs_ptr` must point to an initialized [`SavedExceptionGprs`]
+/// on that same private stack.
+pub unsafe extern "C" fn cvm_hv_exception_dispatch_with_gprs(
+    vector: u64,
+    error_code: u64,
+    copied_frame_ptr: *mut ExceptionFrame,
+    saved_cr3: u64,
+    from_user: u64,
+    saved_gprs_ptr: *const SavedExceptionGprs,
+) -> u64 {
+    debug_assert!(!copied_frame_ptr.is_null());
+    let gprs = if saved_gprs_ptr.is_null() {
+        None
+    } else {
+        Some(&*saved_gprs_ptr)
+    };
+    let frame = &mut *copied_frame_ptr;
+    debug_assert_eq!(frame.vector, vector);
+    debug_assert_eq!(frame.error_code, error_code);
+    debug_assert_eq!(frame.saved_cr3, saved_cr3);
+    debug_assert_eq!(frame.from_user, from_user);
+
+    let action = resolve_exception_with_gprs(frame, gprs);
+    dispatch_exception_action(vector, error_code, frame, saved_cr3, action)
 }
 
 /// C-ABI exception dispatch bridge invoked by the entry-area stubs **only after**
@@ -885,6 +989,17 @@ pub unsafe extern "C" fn cvm_hv_exception_dispatch(
     debug_assert_eq!(frame.from_user, from_user);
 
     let action = resolve_exception(frame);
+    dispatch_exception_action(vector, error_code, frame, saved_cr3, action)
+}
+
+fn dispatch_exception_action(
+    vector: u64,
+    error_code: u64,
+    frame: &mut ExceptionFrame,
+    saved_cr3: u64,
+    action: ExceptionAction,
+) -> u64 {
+    let _ = saved_cr3;
     match action {
         ExceptionAction::AdvanceRip { next_rip } => {
             // Never permit an ExceptionHook to resume fatal abort vectors (#DF / #MC)
@@ -983,7 +1098,7 @@ mod arch {
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     use super::{
-        cvm_hv_exception_dispatch, ExceptionIdtHandlers, CR3_ADDR_MASK, EXCEPTION_COUNT,
+        cvm_hv_exception_dispatch_with_gprs, ExceptionIdtHandlers, CR3_ADDR_MASK, EXCEPTION_COUNT,
         EXCEPTION_STUB_OFFSET, EXCEPTION_STUB_STRIDE, FRAME_OFF_RIP, HV_PRIVATE_STACK_NEST_LIMIT,
         STUB_ACTION_RESUME,
     };
@@ -1157,10 +1272,10 @@ mod arch {
 
         2:
             and r15, -16
-            sub r15, 80
+            sub r15, 208
 
-            // Critical §3.3 step 3: copy ExceptionFrame (80 B) to private stack
-            // BEFORE calling any Rust code, logging, or raising anything.
+            // Critical §3.3 step 3: copy ExceptionFrame (80 B) and all 15 saved
+            // GPRs (120 B) to the private stack BEFORE calling any Rust code.
             mov rdi, qword ptr [rsp + 128]      // vector
             mov rsi, qword ptr [rsp + 136]      // error_code
             mov qword ptr [r15 + 0],  rdi
@@ -1184,13 +1299,24 @@ mod arch {
             movzx r8d, r8b
             mov qword ptr [r15 + 72], r8        // from_user
 
+            // Copy SavedExceptionGprs (15 qwords, exact push order) from
+            // [rsp + 8 .. rsp + 128) to [r15 + 80 .. r15 + 200).
+            xor ecx, ecx
+        6:
+            mov rax, qword ptr [rsp + rcx*8 + 8]
+            mov qword ptr [r15 + rcx*8 + 80], rax
+            inc ecx
+            cmp ecx, 15
+            jne 6b
+
             // Critical §3.3 step 4: call Rust exception router on private stack.
             // System V ABI: (rdi=vector, rsi=error_code, rdx=copied_frame_ptr,
-            //                rcx=saved_cr3, r8=from_user) with DF=0.
+            //                rcx=saved_cr3, r8=from_user, r9=saved_gprs_ptr).
             mov rbx, rsp                        // callee-saved: remember IST rsp
             mov rsp, r15                        // 16-byte aligned private stack
             mov rdx, r15
             mov rcx, r12
+            lea r9, [r15 + 80]
             cld
             call qword ptr [rip + cvm_hv_exception_dispatch_slot]
 
@@ -1235,6 +1361,23 @@ mod arch {
             .quad 0
         .global cvm_hv_exception_stubs_end
         cvm_hv_exception_stubs_end:
+        .section .data.exception_pre_rust, "aw", @progbits
+        .p2align 3
+        .global cvm_hv_exception_pre_rust_fn
+        cvm_hv_exception_pre_rust_fn:
+            .quad 0
+
+        .section .text.exception_pre_rust, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_exception_dispatch_entry
+        cvm_hv_exception_dispatch_entry:
+            // Runs strictly on hv_cr3[c] before ANY Rust prologue executes.
+            mov rax, qword ptr [rip + cvm_hv_exception_pre_rust_fn]
+            test rax, rax
+            jz 1f
+            call rax
+        1:
+            jmp {dispatch_with_gprs}
         "#,
         meta_hv_cr3 = const (ENTRY_AREA_META_VA + META_OFF_HV_CR3 as u64) as i32,
         meta_hv_stack_top = const (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as i32,
@@ -1248,6 +1391,7 @@ mod arch {
         hv_stack_nest_limit = const HV_PRIVATE_STACK_NEST_LIMIT,
         frame_off_rip = const FRAME_OFF_RIP,
         stub_action_resume = const STUB_ACTION_RESUME,
+        dispatch_with_gprs = sym cvm_hv_exception_dispatch_with_gprs,
     );
 
     extern "C" {
@@ -1255,6 +1399,19 @@ mod arch {
         static cvm_hv_exception_table_end: u8;
         static cvm_hv_exception_dispatch_slot: u8;
         static cvm_hv_exception_stubs_end: u8;
+        static mut cvm_hv_exception_pre_rust_fn: u64;
+        fn cvm_hv_exception_dispatch_entry();
+    }
+
+    /// Atomically installs a pure-assembly pre-Rust hook invoked strictly
+    /// after `HV07` loads `hv_cr3[c]` and before any Rust prologue executes,
+    /// returning the previous hook address.
+    pub fn swap_exception_pre_rust_hook(hook_addr: u64) -> u64 {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        // Safety: cvm_hv_exception_pre_rust_fn is an 8-byte aligned `.data` qword.
+        let slot =
+            unsafe { AtomicU64::from_ptr(core::ptr::addr_of_mut!(cvm_hv_exception_pre_rust_fn)) };
+        slot.swap(hook_addr, Ordering::AcqRel)
     }
 
     /// Returns the raw assembled position-independent exception/IST stub bytes.
@@ -1309,14 +1466,14 @@ mod arch {
 
         let dst = (trampoline_direct_va as *mut u8).add(EXCEPTION_STUB_OFFSET);
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-        let dispatch_addr = cvm_hv_exception_dispatch as *const () as usize as u64;
+        let dispatch_addr = cvm_hv_exception_dispatch_entry as *const () as usize as u64;
         core::ptr::write_unaligned(dst.add(dispatch_off) as *mut u64, dispatch_addr);
         Ok(ExceptionIdtHandlers::for_entry_area())
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use arch::{exception_stub_bytes, install_exception_stubs};
+pub use arch::{exception_stub_bytes, install_exception_stubs, swap_exception_pre_rust_hook};
 
 #[cfg(test)]
 mod tests {
