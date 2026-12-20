@@ -14,6 +14,7 @@ pub mod cow;
 pub mod dir;
 pub mod dnode;
 pub mod fs;
+pub mod holds;
 pub mod intent_log;
 pub mod intent_log_replay;
 pub mod machine;
@@ -65,6 +66,7 @@ pub use fs::{
     CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
     MAX_PATH_LEN,
 };
+pub use holds::{HoldError, HoldReleaseSummary, SendHold, SendHoldTable, MAX_SEND_HOLDS};
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
     decode_record_header as decode_log_record_header,

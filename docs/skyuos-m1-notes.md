@@ -384,7 +384,26 @@ _Pending._
 
 ## FS20
 
-_Pending._
+- Branch: `gemini/FS20-send-holds`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero new deps, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/holds.rs` (exported and re-exported from `src/lib.rs`):
+    - `MAX_SEND_HOLDS = 2`, `HoldError` (`TooManyHolds`, `UnknownHold`, `InvalidHoldTxg`, `NonCanonicalHole`, `IdOverflow`, `DuplicateHeldBlock`, `Release(ReleaseError)` with `Display`, `core::error::Error`, `From<ReleaseError>`).
+    - `SendHold` storing `(hold_id, hold_txg, root_bp, held_blocks: Vec<(BlkPtr, Txg)>)` with original `freeing_txg` per retained block; getters `hold_id`, `hold_txg`, `root_bp`, `held_blocks`, `retained_blocks`, `is_empty`.
+    - `HoldReleaseSummary` (`hold_id`, `hold_txg`, `released_blocks`, `demoted_to_hold`, `deferred`, `drained_immediately`, `immediate_reuse`).
+    - `SendHoldTable` (`new` / `Default` starting `next_hold_id = 1` so `0` stays reserved for `SnapAck::Skipped`, keeping active holds sorted ascending by `(hold_txg, hold_id)` for oldest-to-newest `FS21` revocation and newest-first matching):
+      - `create_hold(hold_txg, root_bp)` (strictly caps at `MAX_SEND_HOLDS = 2`, rejects `hold_txg == 0`, `root_bp.birth_txg > hold_txg`, non-canonical holes, and `u64::MAX` overflow).
+      - `HoldHook::check_and_hold(bp, freeing_txg)` matching `bp.birth_txg <= hold.txg < freeing_txg` and assigning to the newest covering hold (never jumping forward into `hold.txg >= freeing_txg`; deduplicates if called directly on an already-held block).
+      - `release_hold(hold_id, curr_txg, tracker, allocator)` pre-validates all entries (including intra-hold duplicates) before removing the hold, then re-enters `ReleaseTracker::release_already_marked_with_hook` with each block's original `freeing_txg` and the released hold excluded (`SnapshotGate::none()` internally) so blocks demote only to older covering holds or drain via `DeferredFree[freeing_txg]` / `allocatable`.
+      - Inspection/accounting for `FS21` & `FS22`: `active_hold_count`, `is_empty`, `is_full`, `holds` (oldest-to-newest), `oldest_hold_id`, `get_hold`, `retained_blocks`, `hold_retained_blocks`, `is_held`, `held_in`.
+      - `drop_all()` drops all volatile holds on restart (returning dropped IDs oldest-to-newest while keeping `next_hold_id` monotonic); held blocks remain in `on_disk_free \ allocatable` on disk and recover as `allocatable` on `PoolAllocator::load_from_disk` (§6.3 step 5).
+  - `src/release.rs` (minimal helper only): added `pub(crate) ReleaseTracker::validate_already_marked` so `SendHoldTable::release_hold` pre-validates atomically without duplicating bounds/allocator checks.
+  - Unit tests (10 tests in `holds::tests`): monotonic IDs & max-2 cap & validation & `IdOverflow`, all 6 `bp.birth_txg <= hold.txg < freeing_txg` boundary cases, Draft v5 §6.2 counterexample (`H_95` -> overwrite 105 -> `H_106` -> release `H_95` skips `H_106`, both durable-immediate and deferred variants), overlapping `H_90` + `H_95` release demotion (including out-of-TXG-order insertion), §6.3 step 4 oldest-first revocation freeing 0 until newer hold revoked, Draft v4 snapshot-deletion protection + no snapshot stranding on release, full `PoolAllocator::persist` + `drop_all()` + `load_from_disk` restart recovery, atomic `release_hold` on validation errors / `DuplicateHeldBlock`, direct duplicate `check_and_hold` dedup, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS21
 
