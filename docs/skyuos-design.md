@@ -422,6 +422,8 @@ Storage is addressed in 4 KiB logical blocks (`offset_blocks: u64`):
 +--------------------+------------------------+----------------------------------------------+--------------------+
 ```
 
+In `snapfs-core::uberblock::PoolLayout`, the intent log length `log_blocks` is parameterized (default `DEFAULT_LOG_BLOCKS = 2048` blocks / 8 MiB; minimum `MIN_LOG_BLOCKS = 4` so §6.4 tiny-ring wrap fixtures can use e.g. 8 blocks) with `UBERBLOCK_RING_SLOTS = 32` and `MIN_DATA_BLOCKS = 64`: primary ring `[0, 32)`, intent log `[32, 32 + log_blocks)`, data region `[32 + log_blocks, N - 32)`, and mirror ring `[N - 32, N)`. `total_blocks` must satisfy `N >= 64 + log_blocks + 64`.
+
 ```rust
 /// Encoded size of one BlkPtr. A 4 KiB indirect block holds exactly 64 of them and no header.
 pub const BLKPTR_LEN: usize = 64;
@@ -465,6 +467,45 @@ Each pointer carries two digests:
 * **Physical digest** (`phys_blake3`) covers the exact stored bytes, including child pointers' offsets and birth TXGs. Every read verifies it, so it authenticates placement as well as content.
 * **Logical digest** (`logical_blake3`) is the BLAKE3-128 of the block's *logical projection*, with domain separation between leaf blocks and pointer-bearing blocks. For a leaf data block, the projection is its uncompressed content. A block that embeds `BlkPtr`s (an indirect block, a dnode block, or the object-set root) is projected by replacing every embedded pointer with `(level, object type, logical_blake3)`, where a hole projects to zeros, and by dropping any physical space-accounting fields and each dnode's object generation number. Offsets, birth TXGs, generations, physical lengths, compression choices, and physical digests therefore have no effect, and two trees with the same dataset content in different places have equal logical digests. All-zero leaves are always stored as holes, so sparse and explicit zeros cannot diverge.
 * **Canonical tree height.** Because the projection includes each pointer's `level`, the shape of every object's tree must be a function of its content. An object's height (`nlevels`) is always the minimum that addresses its highest non-hole block, or 1 for an empty object. When a write grows an object past its current height, the commit adds levels; when a truncation or hole punch lowers the highest non-hole block, the same commit collapses the tree to the new minimum. Sender and receiver therefore always agree on height for equal content. CoW commit computes both digests while it rewrites each parent; it never reads unchanged children to do so.
+
+**`ObjectType` tags** (stored in `BlkPtr::flags` bits 8–15 and dnode headers): `0 = None` (free/hole), `1 = MetaDnode`, `2 = FileData`, `3 = Directory`, `4 = Symlink`, `5 = AllocTree`, `6 = Deadlist`, `7 = ObjSetRoot`.
+
+**`SnapshotSlot` layout (192 bytes, little-endian).** Inactive slots (`index >= snapshot_count`) MUST be all zeros.
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `snap_id` | `u64` LE (`>= 1` when active, unique across active slots) |
+| 8 | 8 | `txg` | `u64` LE (`>= 1` when active) |
+| 16 | 2 | `name_len` | `u16` LE (`1..=40` when active) |
+| 18 | 6 | reserved | zero |
+| 24 | 40 | `name` | UTF-8 bytes; trailing bytes `name[name_len..40]` zero |
+| 64 | 64 | `root_bp` | encoded `BlkPtr` |
+| 128 | 64 | `deadlist_bp` | encoded `BlkPtr` (`hole` if empty) |
+
+**`Uberblock` layout (4,096 bytes, little-endian).** Written to slot `txg % 32` in both the primary ring (`[0, 32)`) and mirror ring (`[N - 32, N)`).
+
+| Offset | Size | Field | Encoding |
+| :--- | :--- | :--- | :--- |
+| 0 | 8 | `magic` | `*b"SKYUUB01"` |
+| 8 | 4 | `version` | `u32` LE (`1`) |
+| 12 | 4 | `reserved0` | zero |
+| 16 | 8 | `txg` | `u64` LE (`>= 1`) |
+| 24 | 8 | `timestamp_ns` | `u64` LE |
+| 32 | 8 | `total_blocks` | `u64` LE (matches volume capacity `N`) |
+| 40 | 8 | `log_start_block` | `u64` LE (must equal `32`) |
+| 48 | 8 | `log_num_blocks` | `u64` LE (`>= 4`; default `2048`) |
+| 56 | 8 | `log_replay_from` | `u64` LE (watermark $W_t$, §6.4) |
+| 64 | 8 | `log_head_block` | `u64` LE (ring-relative offset `< log_num_blocks`, §6.4) |
+| 72 | 32 | `log_key` | raw bytes (per-session 256-bit MAC key, §6.4) |
+| 104 | 64 | `root_bp` | encoded `BlkPtr` (active object-set root) |
+| 168 | 64 | `alloc_tree_bp` | encoded `BlkPtr` (`alloc_tree` root) |
+| 232 | 4 | `snapshot_count` | `u32` LE (`0..=16`) |
+| 236 | 4 | `reserved1` | zero |
+| 240 | 3072 | `snapshots` | 16 × `SnapshotSlot` (active strictly ascending by `txg`, `snap.txg <= ub.txg`, unused all zero) |
+| 3312 | 752 | reserved | zero |
+| 4064 | 32 | `checksum` | `BLAKE3-256(bytes[0..4064])` |
+
+Decoders reject bad magic, unsupported versions, checksum mismatches, nonzero reserved or padding bytes, invalid layout bounds, `log_head_block >= log_num_blocks`, invalid embedded `BlkPtr`s, unsorted or future snapshots, duplicate `snap_id`s, and nonzero unused snapshot slots. Opening a pool scans all 64 slots, skips invalid or layout-mismatched or misplaced (`slot != txg % 32`) slots, picks the strictly highest valid `txg`, and refuses to rewind below a caller-supplied `min_txg`. `write_uberblock_slot` writes both ring copies without flushing; TXG commit (`FS11`) enforces `tree blocks -> FLUSH -> uberblock -> FLUSH`.
 
 ### 6.2 Birth-TXG & Deadlist Snapshot Lifetime Model
 
@@ -591,7 +632,7 @@ sequenceDiagram
 
 The 8 MiB intent log (blocks 32..2079) is a ring of self-identifying, variable-length records. Every record starts on a 4 KiB block boundary and carries a monotonically increasing 64-bit sequence number, the TXG it belongs to, its length in blocks, and a 128-bit MAC. Records hold their data inline, including untrusted user file data. A write larger than half the ring goes through a TXG commit instead of the log.
 
-* **Replay watermark and head.** The uberblock for TXG $t$ records three log fields: `log_replay_from` $W_t$, the sequence number of the first record whose operation is *not* contained in tree $t$; `log_head_block`, the ring block where record $W_t$ starts; and `log_key`, described next. Recovery opens the newest valid uberblock, starts at `log_head_block`, and replays records with contiguous sequence numbers starting at $W_t$, following each record's length to find the next. It stops at the first record that is missing, has an unexpected sequence number, or fails its MAC. Records below $W_t$ are never replayed, so each acknowledged operation is applied exactly once.
+* **Replay watermark and head.** The uberblock for TXG $t$ records three log fields (byte offsets in §6.1): `log_replay_from` $W_t$, the sequence number of the first record whose operation is *not* contained in tree $t$; `log_head_block`, the ring-relative block offset (`< log_num_blocks`) where record $W_t$ starts; and `log_key`, described next. Recovery opens the newest valid uberblock, starts at `log_head_block`, and replays records with contiguous sequence numbers starting at $W_t$, following each record's length to find the next. It stops at the first record that is missing, has an unexpected sequence number, or fails its MAC. Records below $W_t$ are never replayed, so each acknowledged operation is applied exactly once.
 * **Keyed records.** Each record's MAC is keyed BLAKE3-128 under `log_key` over `(seq, start_block, header, payload)`. An unkeyed checksum is not enough: stale inline user data left in the ring by an earlier wrap could contain a crafted header with `seq == W_t` and a matching checksum, which recovery would replay as a forged operation. `log_key` is a fresh 256-bit secret that the guest kernel generates each time it opens the pool. Before it writes the first log record of that session, the kernel commits a TXG whose uberblock carries the new key. No syscall exposes the key, and every record written in an earlier session, including any record recovery chose not to replay, fails the new key's MAC and can never be resurrected. A per-session key suffices, and avoids the problem a per-TXG key would create: records written while TXG $t+1$ is still committing would be keyed under a value that recovery from uberblock $t$ could not know.
 * **Tail advance.** A ring slot becomes reusable only when every record in it has a sequence number below $W_d$, where $d$ is the newest *durable* uberblock. Flushing the log itself never makes slots reusable.
 * **`fsync` with a full ring.** Sometimes the records an `fsync` needs do not fit in the reusable space. The `fsync` then forces a TXG commit (tree blocks, `FLUSH`, uberblock with the new watermark, `FLUSH`), which makes the pending operations durable in the tree itself, and returns once that commit completes. If the commit fails, `fsync` returns `EIO` and acknowledges nothing (§7.1, pipeline 4). No `fsync` ever overwrites a record at or above $W_d$.

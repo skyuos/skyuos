@@ -67,7 +67,23 @@ _Pending._
 
 ## FS05
 
-_Pending._
+- Branch: `gemini/FS05-layout-uberblock`
+- Scope (`crates/snapfs-core`, `#![no_std]`, `#![forbid(unsafe_code)]`, adds `blake3 = { version = "1", default-features = false }`):
+  - `src/uberblock.rs`:
+    - `ObjectType` shared tags (`None = 0`, `MetaDnode = 1`, `FileData = 2`, `Directory = 3`, `Symlink = 4`, `AllocTree = 5`, `Deadlist = 6`, `ObjSetRoot = 7`).
+    - `PoolLayout` (`UBERBLOCK_RING_SLOTS = 32`, `DEFAULT_LOG_BLOCKS = 2048`, `MIN_LOG_BLOCKS = 4`, `MIN_DATA_BLOCKS = 64`) with configurable `log_blocks` for tiny-ring fixtures, checked construction, and region/slot helpers (`primary_ub_block`, `mirror_ub_block`, `log_start`, `log_end`, `data_start`, `data_end`, `data_blocks`, `is_data_block`).
+    - `SnapshotSlot` exact 192-byte LE codec (`snap_id`, `txg`, `name_len`, zero reserved `[18..24]`, 40-byte zero-padded UTF-8 `name`, `root_bp`, `deadlist_bp`) and `SnapshotError`.
+    - `Uberblock` exact 4096-byte LE codec (`magic = *b"SKYUUB01"`, `version = 1`, `txg >= 1`, `timestamp_ns`, `total_blocks`, `log_start_block == 32`, `log_num_blocks >= 4`, `log_replay_from`, `log_head_block < log_num_blocks`, `log_key: [u8; 32]`, `root_bp`, `alloc_tree_bp`, `snapshot_count <= 16`, 16 `SnapshotSlot`s strictly ascending by `txg` with `snap.txg <= ub.txg`, unique `snap_id`, zeroed unused slots, zeroed reserved bytes `[12..16]`, `[236..240]`, `[3312..4064]`, and trailing `BLAKE3-256` checksum at `[4064..4096]`).
+    - Ring operations over `&mut impl BlockIo`: `write_uberblock_slot` (writes slot `txg % 32` to primary and mirror rings without flushing; `FS11` owns flush ordering) and `open_newest_uberblock` (scans all 64 slots, skips corrupt/mismatched/misplaced slots, picks highest valid `txg`, and returns `RewindRejected` if `< min_txg`).
+  - `docs/skyuos-design.md` (`†`): added `PoolLayout`, `ObjectType`, `SnapshotSlot` (192 B), and `Uberblock` (4096 B) byte layouts to §6.1 and cross-referenced from §6.4.
+  - Unit tests cover layout validation/regions, 0- and multi-snapshot round-trips, bad magic/version/checksum, nonzero reserved bytes, `log_head_block >= log_num_blocks`, non-canonical `log_start_block`, unsorted snapshots, `snap.txg > ub.txg`, duplicate `snap_id`, nonzero unused slots, `SnapshotSlot` validation, ring wrap past 32 TXGs on an 8-block log, primary corruption fallback to mirror, rewind rejection, and layout mismatch handling.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS06
 

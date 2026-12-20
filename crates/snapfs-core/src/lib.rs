@@ -7,6 +7,7 @@ pub mod blkptr;
 pub mod block_io;
 pub mod machine;
 pub mod types;
+pub mod uberblock;
 
 pub use blkptr::{
     BlkPtr, BlkPtrError, Compression, BLKPTRS_PER_INDIRECT, BLKPTR_LEN, FLAG_COMPRESSION_MASK,
@@ -18,3 +19,9 @@ pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
 };
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
+pub use uberblock::{
+    open_newest_uberblock, write_uberblock_slot, ObjectType, PoolLayout, SnapshotError,
+    SnapshotSlot, Uberblock, UberblockError, DEFAULT_LOG_BLOCKS, MAX_SNAPSHOTS, MIN_DATA_BLOCKS,
+    MIN_LOG_BLOCKS, SNAPSHOT_NAME_MAX, SNAPSHOT_SLOT_LEN, UBERBLOCK_CHECKSUM_LEN,
+    UBERBLOCK_CHECKSUM_OFFSET, UBERBLOCK_MAGIC, UBERBLOCK_RING_SLOTS, UBERBLOCK_VERSION,
+};
