@@ -375,7 +375,7 @@ impl BlockCache {
     /// [`CacheError::NeedsWriteback`] without modifying the dirty block or its
     /// metadata. Otherwise behaves like [`Self::insert`] with `dirty = false`
     /// and records `Some(provenance)`.
-    pub fn insert_verified(
+    pub(crate) fn insert_verified(
         &mut self,
         key: BlockId,
         data: &[u8; BLOCK_SIZE],
