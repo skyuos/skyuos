@@ -763,7 +763,7 @@ impl ObjSet {
             dirty_slots: BTreeMap::new(),
             free_ids: BTreeSet::new(),
             free_scan_cursor: 1,
-            free_scan_done: root.meta_dnode.root_bp.is_hole(),
+            free_scan_done: root.next_object_id <= 1,
         })
     }
 
@@ -831,7 +831,7 @@ impl ObjSet {
         self.dirty_slots.clear();
         self.free_ids.clear();
         self.free_scan_cursor = 1;
-        self.free_scan_done = self.root.meta_dnode.root_bp.is_hole();
+        self.free_scan_done = self.root.next_object_id <= 1;
         self.pending_root_dir_id = self.root.root_dir_id;
         self.pending_next_object_id = self.root.next_object_id;
         self.pending_next_generation = self.root.next_generation;
@@ -1125,7 +1125,7 @@ impl ObjSet {
             }
 
             let mut block_bufs: Vec<(u64, [u8; BLOCK_SIZE])> = Vec::with_capacity(by_block.len());
-            let mut max_written_block: Option<u64> = None;
+            let mut max_non_zero_block: Option<u64> = None;
 
             for (block_idx, updates) in by_block {
                 let mut plain = [0u8; BLOCK_SIZE];
@@ -1168,14 +1168,17 @@ impl ObjSet {
                         allocated,
                     });
                 }
-                max_written_block = Some(max_written_block.map_or(block_idx, |m| m.max(block_idx)));
+                if dnodes.iter().any(|d| !d.is_free()) {
+                    max_non_zero_block =
+                        Some(max_non_zero_block.map_or(block_idx, |m| m.max(block_idx)));
+                }
                 block_bufs.push((block_idx, plain));
             }
 
             let write_refs: Vec<(u64, &[u8; BLOCK_SIZE])> =
                 block_bufs.iter().map(|(idx, buf)| (*idx, buf)).collect();
 
-            let required_size = match max_written_block {
+            let required_size = match max_non_zero_block {
                 Some(max_idx) => match max_idx
                     .checked_add(1)
                     .and_then(|n| n.checked_mul(BLOCK_SIZE as u64))
@@ -1215,8 +1218,17 @@ impl ObjSet {
             };
 
             if desired_size < next_meta_dnode.size {
+                // `cow_write_blocks` already collapses `nlevels` to canonical
+                // height regardless of `required_size`, and `desired_size`
+                // covers every remaining non-hole leaf block, so this truncate
+                // only lowers `meta_dnode.size` without allocating or freeing
+                // any ephemeral intermediate block.
                 match cow_truncate(&next_meta_dnode, desired_size, ctx) {
                     Ok(trunc_commit) => {
+                        debug_assert!(trunc_commit.allocated.is_empty());
+                        debug_assert!(trunc_commit.freed.iter().all(|fp| allocated
+                            .iter()
+                            .all(|ap| ap.offset_blocks != fp.offset_blocks)));
                         freed.extend(trunc_commit.freed);
                         allocated.extend(trunc_commit.allocated);
                         next_meta_dnode = trunc_commit.dnode;
@@ -1242,10 +1254,21 @@ impl ObjSet {
             });
         }
 
+        // When the object set is completely empty and its meta-dnode has
+        // collapsed to a sparse hole, reset `next_object_id` back to `1` so
+        // slot IDs are immediately reused without scanning. `next_generation`
+        // remains strictly monotonic so stale handles can never collide.
+        let collapsed_empty = next_meta_dnode.root_bp.is_hole() && self.pending_object_count == 0;
+        let committed_next_object_id = if collapsed_empty {
+            1
+        } else {
+            self.pending_next_object_id
+        };
+
         let new_root = ObjSetRoot {
             flags: 0,
             root_dir_id: self.pending_root_dir_id,
-            next_object_id: self.pending_next_object_id,
+            next_object_id: committed_next_object_id,
             next_generation: self.pending_next_generation,
             object_count: self.pending_object_count,
             meta_dnode: next_meta_dnode,
@@ -1338,8 +1361,12 @@ impl ObjSet {
         self.root = new_root;
         self.root_bp = new_root_bp;
         self.dirty_slots.clear();
+        if collapsed_empty {
+            self.pending_next_object_id = 1;
+            self.free_ids.clear();
+        }
         self.free_scan_cursor = 1;
-        self.free_scan_done = self.root.meta_dnode.root_bp.is_hole();
+        self.free_scan_done = self.root.next_object_id <= 1;
 
         Ok(ObjSetCommit {
             root_bp: new_root_bp,
@@ -2403,6 +2430,324 @@ mod tests {
             ),
             Err(ObjSetError::ObjectIdOverflow)
         );
+    }
+
+    #[test]
+    fn emptied_objset_reuses_slot_one_after_flush_reopen_and_at_max_object_id() {
+        let layout = make_layout(256);
+        let mut io = MemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(32).unwrap();
+        let mut alloc = BumpAlloc::new(&layout);
+        let mut os = ObjSet::empty();
+
+        // Allocate objects 1 and 2, flush, then free both and flush to empty.
+        let h1 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                1,
+                0,
+                1,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let h2 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                2,
+                0,
+                2,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let c1 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c1.root.object_count, 2);
+
+        let c_empty = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+            os.free_object(h1, &mut ctx).unwrap();
+            os.free_object(h2, &mut ctx).unwrap();
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c_empty.root.object_count, 0);
+        assert!(c_empty.root.meta_dnode.root_bp.is_hole());
+        assert_eq!(c_empty.root.next_object_id, 1);
+        assert!(c_empty.root.next_generation > h2.generation);
+
+        // Reopen, allocate, verify slot 1 is reused with a strictly newer generation.
+        let mut reopened = ObjSet::open(&c_empty.root_bp, &mut io, &mut cache, &layout).unwrap();
+        let h_new = reopened
+            .alloc_object(
+                ObjectType::Directory,
+                0o755,
+                0,
+                0,
+                3,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h_new.id, ObjectId::new(1));
+        assert!(h_new.generation > h2.generation);
+
+        // discard_dirty on an emptied root must still allow reusing slot 1.
+        reopened.discard_dirty();
+        let h_after_discard = reopened
+            .alloc_object(
+                ObjectType::FileData,
+                0o600,
+                0,
+                0,
+                4,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h_after_discard.id, ObjectId::new(1));
+        assert!(h_after_discard.generation > h2.generation);
+
+        // Open a legacy/synthetic empty root whose next_object_id == MAX_OBJECT_COUNT
+        // and meta_dnode.root_bp is a hole: free_scan_done must stay false so slot 1
+        // is recovered without hitting ObjectIdOverflow.
+        let mut max_root = ObjSetRoot::empty();
+        max_root.next_object_id = MAX_OBJECT_COUNT;
+        max_root.next_generation = 42;
+        let max_bytes = max_root.to_bytes().unwrap();
+        let max_block = alloc.alloc_block().unwrap();
+        io.write_blocks(max_block, &max_bytes).unwrap();
+        let max_bp = BlkPtr {
+            offset_blocks: max_block,
+            birth_txg: Txg::new(5),
+            phys_len_sectors: 8,
+            compression: Compression::None,
+            level: 0,
+            obj_type: ObjectType::ObjSetRoot.as_u8(),
+            phys_blake3: crate::codec::phys_blake3_128(&max_bytes),
+            logical_blake3: max_root.logical_blake3().unwrap(),
+        };
+
+        let mut os_max = ObjSet::open(&max_bp, &mut io, &mut cache, &layout).unwrap();
+        let h_recovered = os_max
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                0,
+                0,
+                5,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h_recovered.id, ObjectId::new(1));
+        assert_eq!(h_recovered.generation, 42);
+    }
+
+    #[test]
+    fn height_collapse_commit_allocated_and_freed_are_disjoint() {
+        fn assert_disjoint(commit: &ObjSetCommit) {
+            let alloc_ids: BTreeSet<BlockId> =
+                commit.allocated.iter().map(|bp| bp.offset_blocks).collect();
+            let freed_ids: BTreeSet<BlockId> =
+                commit.freed.iter().map(|bp| bp.offset_blocks).collect();
+            let overlap: Vec<BlockId> = alloc_ids.intersection(&freed_ids).copied().collect();
+            assert!(
+                overlap.is_empty(),
+                "expected allocated and freed to be disjoint, found overlap: {overlap:?}"
+            );
+        }
+
+        let layout = make_layout(512);
+        let mut io = MemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(64).unwrap();
+        let mut alloc = BumpAlloc::new(&layout);
+        let mut os = ObjSet::empty();
+
+        // Build nlevels = 2 (object 1 in block 0, object 16 in block 1).
+        let h1 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                1,
+                0,
+                1,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        os.pending_next_object_id = DNODES_PER_BLOCK as u64;
+        let h16 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                16,
+                0,
+                2,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let c1 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c1.root.meta_dnode.nlevels, 2);
+        assert_disjoint(&c1);
+
+        // Collapse 2 -> 1 while ALSO modifying block 0 in the same flush.
+        let c2 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+            let mut d1 = os
+                .get_dnode_checked(h1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            d1.uid = 99;
+            os.update_dnode(h1, d1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            os.free_object(h16, &mut ctx).unwrap();
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c2.root.meta_dnode.nlevels, 1);
+        assert_eq!(c2.root.meta_dnode.size, BLOCK_SIZE as u64);
+        assert_disjoint(&c2);
+
+        // Grow to nlevels = 3 (object 1 in block 0, object 16 in block 1, object 1024 in block 64).
+        os.free_ids.clear();
+        os.free_scan_done = true;
+        os.pending_next_object_id = DNODES_PER_BLOCK as u64;
+        let h16b = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                16,
+                0,
+                3,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h16b.id, ObjectId::new(16));
+        os.free_ids.clear();
+        os.free_scan_done = true;
+        os.pending_next_object_id = 64 * DNODES_PER_BLOCK as u64;
+        let h1024 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                1024,
+                0,
+                4,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h1024.id, ObjectId::new(1024));
+        let c3 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(3), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c3.root.meta_dnode.nlevels, 3);
+        assert_disjoint(&c3);
+
+        // Collapse 3 -> 2 while modifying block 0 in the same flush.
+        let c4 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(4), false, &mut io, &mut cache, &mut alloc);
+            let mut d1 = os
+                .get_dnode_checked(h1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            d1.uid = 100;
+            os.update_dnode(h1, d1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            os.free_object(h1024, &mut ctx).unwrap();
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c4.root.meta_dnode.nlevels, 2);
+        assert_eq!(c4.root.meta_dnode.size, 2 * BLOCK_SIZE as u64);
+        assert_disjoint(&c4);
+
+        // Grow back to 3 and collapse 3 -> 1 directly while modifying block 0.
+        os.free_ids.clear();
+        os.free_scan_done = true;
+        os.pending_next_object_id = 64 * DNODES_PER_BLOCK as u64;
+        let h1024b = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                1024,
+                0,
+                5,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h1024b.id, ObjectId::new(1024));
+        let c5 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(5), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c5.root.meta_dnode.nlevels, 3);
+        let c6 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(6), false, &mut io, &mut cache, &mut alloc);
+            let mut d1 = os
+                .get_dnode_checked(h1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            d1.uid = 101;
+            os.update_dnode(h1, d1, ctx.io, ctx.cache, ctx.layout)
+                .unwrap();
+            os.free_object(h16b, &mut ctx).unwrap();
+            os.free_object(h1024b, &mut ctx).unwrap();
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c6.root.meta_dnode.nlevels, 1);
+        assert_eq!(c6.root.meta_dnode.size, BLOCK_SIZE as u64);
+        assert_disjoint(&c6);
+
+        // Collapse 3 -> hole (all objects freed in a single flush).
+        os.free_ids.clear();
+        os.free_scan_done = true;
+        os.pending_next_object_id = 64 * DNODES_PER_BLOCK as u64;
+        let h1024c = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o644,
+                1024,
+                0,
+                6,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(h1024c.id, ObjectId::new(1024));
+        let c7 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(7), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        assert_eq!(c7.root.meta_dnode.nlevels, 3);
+        let c8 = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(8), false, &mut io, &mut cache, &mut alloc);
+            os.free_object(h1, &mut ctx).unwrap();
+            os.free_object(h1024c, &mut ctx).unwrap();
+            os.flush(&mut ctx).unwrap()
+        };
+        assert!(c8.root.meta_dnode.root_bp.is_hole());
+        assert_eq!(c8.root.meta_dnode.size, 0);
+        assert_eq!(c8.root.next_object_id, 1);
+        assert_disjoint(&c8);
     }
 
     #[test]
