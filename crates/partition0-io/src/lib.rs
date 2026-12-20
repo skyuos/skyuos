@@ -5,13 +5,24 @@
 
 extern crate alloc;
 
+pub mod blk_backend;
 pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
 pub mod identity;
+pub mod net_backend;
 pub mod object_store;
+pub mod poll_sleep;
 pub mod runtime;
 
+pub use blk_backend::{
+    BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
+    SyncRejectReason, UpstreamBlkTarget, UpstreamHandle, UpstreamLocation, UpstreamResult,
+    VirtioBlkReqHdr, VolumeError, VolumeExtent, VolumeTable, VIRTIO_BLK_BLOCK_SIZE,
+    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_HDR_LEN, VIRTIO_BLK_SECTORS_PER_BLOCK, VIRTIO_BLK_SECTOR_SIZE,
+    VIRTIO_BLK_STATUS_LEN, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 pub use console_drain::{
     ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer, CONSOLE_RING_HEAD_OFFSET,
     CONSOLE_RING_MASK, CONSOLE_RING_TAIL_OFFSET, DEFAULT_CONSOLE_DRAIN_BUDGET,
@@ -36,7 +47,21 @@ pub use identity::{
     EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
     X25519_KEY_LEN,
 };
+pub use net_backend::{
+    rfc1624_update_u16, validate_and_clamp_frame, validate_and_clamp_packet, NetBackendError,
+    NetBackendStats, NetDirection, NetDropReason, RxDeliverResult, TxPollResult, ValidatedNetFrame,
+    VirtioNetBackend, VirtioNetHdr, IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP,
+    MAX_NET_FRAME_LEN, NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN,
+    TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN, TCP_OPT_NOP, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
+};
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use poll_sleep::{
+    hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
+    FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,
+    HOT_WINDOW_NS,
+};
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
