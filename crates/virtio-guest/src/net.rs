@@ -175,6 +175,8 @@ pub enum NetError {
     },
     /// Used descriptor ID is not mapped to an in-flight token slot.
     UnknownUsedDescriptor(u16),
+    /// Token generation does not match the pool slot's current generation (stale or foreign token).
+    StaleToken(u16),
 }
 
 impl From<VirtioError> for NetError {
@@ -250,6 +252,9 @@ impl fmt::Display for NetError {
             ),
             Self::UnknownUsedDescriptor(id) => {
                 write!(f, "virtio-net used descriptor has no in-flight token: {id}")
+            }
+            Self::StaleToken(slot) => {
+                write!(f, "virtio-net token is stale or foreign for slot: {slot}")
             }
         }
     }
@@ -532,6 +537,7 @@ pub struct NetTokenPool {
     free_stack: [u16; QUEUE_SIZE],
     free_len: usize,
     states: [SlotState; QUEUE_SIZE],
+    slot_gen: [u64; QUEUE_SIZE],
     desc_to_slot: [u16; QUEUE_SIZE],
     in_flight_count: usize,
 }
@@ -567,6 +573,7 @@ impl NetTokenPool {
             free_stack,
             free_len: slot_count,
             states: [SlotState::Free; QUEUE_SIZE],
+            slot_gen: [0u64; QUEUE_SIZE],
             desc_to_slot: [SLOT_NONE; QUEUE_SIZE],
             in_flight_count: 0,
         })
@@ -579,12 +586,14 @@ impl NetTokenPool {
         Self::new(data_region, slot_count)
     }
 
-    /// Resets all slot ownership metadata to `Free`.
+    /// Resets all slot ownership metadata to `Free` and bumps per-slot generations so
+    /// any previously issued [`RxToken`] is invalidated.
     ///
     /// Callers must ensure the associated split ring has been quiesced and reset first.
     pub fn reset(&mut self) {
         for i in 0..self.slot_count {
             self.free_stack[i] = (self.slot_count - 1 - i) as u16;
+            self.slot_gen[i] = self.slot_gen[i].wrapping_add(1);
         }
         self.free_len = self.slot_count;
         self.states.fill(SlotState::Free);
@@ -696,8 +705,19 @@ impl NetTokenPool {
         }
         self.desc_to_slot[d] = SLOT_NONE;
         self.states[i] = SlotState::Allocated;
+        self.slot_gen[i] = self.slot_gen[i].wrapping_add(1);
         self.in_flight_count -= 1;
         Ok(slot)
+    }
+
+    /// Returns the current generation counter for `slot`, or `None` if out of range.
+    pub const fn slot_generation(&self, slot: u16) -> Option<u64> {
+        let i = slot as usize;
+        if i < self.slot_count {
+            Some(self.slot_gen[i])
+        } else {
+            None
+        }
     }
 
     /// Releases an [`SlotState::Allocated`] slot back to [`SlotState::Free`].
@@ -743,19 +763,68 @@ pub struct RxFillOutcome {
 }
 
 /// Completed, header-validated Rx token held out of the pool until the caller reads its
-/// payload and returns it via [`VirtioNetDevice::release_rx_token`] or
+/// payload and consumes it via [`VirtioNetDevice::release_rx_token`] or
 /// [`VirtioNetDevice::repost_rx_token`].
+///
+/// Intentionally neither `Clone` nor `Copy`, with private fields and a per-slot
+/// generation counter, so safe callers cannot duplicate, forge, or reuse a token after
+/// its slot is released or reallocated:
+///
+/// ```compile_fail
+/// use virtio_guest::{RxToken, VirtioNetDevice};
+///
+/// fn reuse_after_release(dev: &mut VirtioNetDevice, token: RxToken) {
+///     let _ = dev.release_rx_token(token);
+///     let _ = dev.release_rx_token(token);
+/// }
+/// ```
 #[must_use = "release or repost RxToken to avoid leaking the 64 KiB DMA slot"]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RxToken {
-    /// Pool slot index currently checked out in [`SlotState::Allocated`].
-    pub slot: u16,
-    /// DMA arena offset of the 64 KiB token buffer (payload starts at `+VIRTIO_NET_HDR_LEN`).
-    pub dma_offset: usize,
-    /// Validated 12-byte [`VirtioNetHdr`].
-    pub header: VirtioNetHdr,
-    /// Validated L3 payload length in bytes (`0..=NET_MAX_PAYLOAD_LEN`).
-    pub payload_len: usize,
+    slot: u16,
+    generation: u64,
+    dma_offset: usize,
+    header: VirtioNetHdr,
+    payload_len: usize,
+}
+
+impl RxToken {
+    /// Returns the pool slot index currently checked out in [`SlotState::Allocated`].
+    pub const fn slot(&self) -> u16 {
+        self.slot
+    }
+
+    /// Returns the slot generation captured when this completion was popped.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the DMA arena offset of the 64 KiB token buffer (payload starts at
+    /// `+VIRTIO_NET_HDR_LEN`).
+    pub const fn dma_offset(&self) -> usize {
+        self.dma_offset
+    }
+
+    /// Returns the validated 12-byte [`VirtioNetHdr`].
+    pub const fn header(&self) -> VirtioNetHdr {
+        self.header
+    }
+
+    /// Returns the validated L3 payload length in bytes (`0..=NET_MAX_PAYLOAD_LEN`).
+    pub const fn payload_len(&self) -> usize {
+        self.payload_len
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn clone_for_test(&self) -> Self {
+        Self {
+            slot: self.slot,
+            generation: self.generation,
+            dma_offset: self.dma_offset,
+            header: self.header,
+            payload_len: self.payload_len,
+        }
+    }
 }
 
 /// Metadata returned by [`VirtioNetDevice::poll_rx`] after copying the payload out and
@@ -999,8 +1068,17 @@ impl VirtioNetDevice {
             return Err(err);
         }
 
+        let generation = match self.rx_pool.slot_generation(slot) {
+            Some(gen) => gen,
+            None => {
+                let _ = self.rx_pool.release(slot);
+                return Err(NetError::InvalidSlotIndex(slot));
+            }
+        };
+
         Ok(Some(RxToken {
             slot,
+            generation,
             dma_offset,
             header,
             payload_len,
@@ -1015,18 +1093,7 @@ impl VirtioNetDevice {
         payload_off: usize,
         dst: &mut [u8],
     ) -> Result<(), NetError> {
-        let state = self.rx_pool.slot_state(token.slot);
-        if state != Some(SlotState::Allocated) {
-            return Err(match state {
-                Some(SlotState::InFlight) => NetError::SlotInFlight(token.slot),
-                Some(actual) => NetError::InvalidSlotState {
-                    slot: token.slot,
-                    expected: SlotState::Allocated,
-                    actual,
-                },
-                None => NetError::InvalidSlotIndex(token.slot),
-            });
-        }
+        self.verify_rx_token(token)?;
         let end = payload_off
             .checked_add(dst.len())
             .ok_or(NetError::Frame(FrameError::OutOfBounds))?;
@@ -1042,18 +1109,20 @@ impl VirtioNetDevice {
         Ok(())
     }
 
-    /// Releases a checked-out [`RxToken`] back to [`SlotState::Free`].
+    /// Consumes and releases a checked-out [`RxToken`] back to [`SlotState::Free`].
     pub fn release_rx_token(&mut self, token: RxToken) -> Result<(), NetError> {
+        self.verify_rx_token(&token)?;
         self.rx_pool.release(token.slot)
     }
 
-    /// Re-posts a checked-out [`RxToken`]'s 64 KiB buffer onto the Rx split ring and
-    /// checks `EVENT_IDX` for whether the device must be notified.
+    /// Consumes and re-posts a checked-out [`RxToken`]'s 64 KiB buffer onto the Rx split
+    /// ring and checks `EVENT_IDX` for whether the device must be notified.
     pub fn repost_rx_token<D: UntypedSliceOps>(
         &mut self,
         dma: &D,
         token: RxToken,
     ) -> Result<bool, NetError> {
+        self.verify_rx_token(&token)?;
         let _desc_id = self.post_rx_slot_no_notify(dma, token.slot)?;
         Ok(self.rx_ring.publish_avail_and_should_notify(dma)?)
     }
@@ -1071,21 +1140,45 @@ impl VirtioNetDevice {
         let Some(token) = self.poll_rx_token(dma)? else {
             return Ok(None);
         };
-        if payload_dst.len() < token.payload_len {
+        let header = token.header();
+        let payload_len = token.payload_len();
+        if payload_dst.len() < payload_len {
             let _ = self.release_rx_token(token);
             return Err(NetError::FrameTooLarge {
-                len: token.payload_len,
+                len: payload_len,
                 max: payload_dst.len(),
             });
         }
-        let read_res = self.read_rx_payload(dma, &token, 0, &mut payload_dst[..token.payload_len]);
+        let read_res = self.read_rx_payload(dma, &token, 0, &mut payload_dst[..payload_len]);
         let release_res = self.release_rx_token(token);
         read_res?;
         release_res?;
         Ok(Some(RxFrame {
-            header: token.header,
-            payload_len: token.payload_len,
+            header,
+            payload_len,
         }))
+    }
+
+    fn verify_rx_token(&self, token: &RxToken) -> Result<(), NetError> {
+        let state = self.rx_pool.slot_state(token.slot);
+        match state {
+            Some(SlotState::Allocated) => {}
+            Some(SlotState::InFlight) => return Err(NetError::SlotInFlight(token.slot)),
+            Some(actual) => {
+                return Err(NetError::InvalidSlotState {
+                    slot: token.slot,
+                    expected: SlotState::Allocated,
+                    actual,
+                });
+            }
+            None => return Err(NetError::InvalidSlotIndex(token.slot)),
+        }
+        if self.rx_pool.slot_generation(token.slot) != Some(token.generation)
+            || self.rx_pool.slot_offset(token.slot)? != token.dma_offset
+        {
+            return Err(NetError::StaleToken(token.slot));
+        }
+        Ok(())
     }
 
     /// Validates `header` + `payload` (`<= 64 KiB` total), copies them into a free Tx
@@ -1719,12 +1812,11 @@ mod tests {
         );
 
         let token = dev.poll_rx_token(&dma).unwrap().unwrap();
-        assert_eq!(token.header, hdr);
-        assert_eq!(token.payload_len, NET_MAX_PAYLOAD_LEN);
-        assert_eq!(
-            dev.rx_pool().slot_state(token.slot),
-            Some(SlotState::Allocated)
-        );
+        let slot = token.slot();
+        assert_eq!(token.header(), hdr);
+        assert_eq!(token.payload_len(), NET_MAX_PAYLOAD_LEN);
+        assert_eq!(token.generation(), 1);
+        assert_eq!(dev.rx_pool().slot_state(slot), Some(SlotState::Allocated));
         assert_eq!(dev.rx_pool().free_count(), 0);
         assert_eq!(dev.rx_pool().in_flight_count(), NET_RX_SLOTS - 1);
 
@@ -1739,12 +1831,9 @@ mod tests {
             Err(NetError::Frame(FrameError::OutOfBounds))
         );
 
-        // Re-post returns slot to InFlight and fires notify check.
+        // Re-post consumes token, returns slot to InFlight, and fires notify check.
         assert!(dev.repost_rx_token(&dma, token).is_ok());
-        assert_eq!(
-            dev.rx_pool().slot_state(token.slot),
-            Some(SlotState::InFlight)
-        );
+        assert_eq!(dev.rx_pool().slot_state(slot), Some(SlotState::InFlight));
         assert_eq!(dev.rx_pool().in_flight_count(), NET_RX_SLOTS);
         assert_eq!(
             dev.rx_ring().read_avail_idx(&dma),
@@ -2095,15 +2184,22 @@ mod tests {
         device_push_used(&dma, rx_ring.offset, 0, u32::from(d0), 12);
 
         let token = dev.poll_rx_token(&dma).unwrap().unwrap();
+        let slot = token.slot();
+        let gen1 = token.generation();
+        let stale_free = token.clone_for_test();
+        let stale_inflight = token.clone_for_test();
+        let stale_release = token.clone_for_test();
+        let stale_read = token.clone_for_test();
+        let stale_reallocated = token.clone_for_test();
         let avail_before = dev.rx_ring().avail_idx();
         let free_desc_before = dev.rx_ring().free_count();
 
-        // Release once succeeds; reposting or releasing a Free token fails cleanly without ring mutation.
+        // Release consumes token cleanly; stale copies fail against Free state without ring mutation.
         dev.release_rx_token(token).unwrap();
         assert_eq!(
-            dev.repost_rx_token(&dma, token),
+            dev.repost_rx_token(&dma, stale_free),
             Err(NetError::InvalidSlotState {
-                slot: token.slot,
+                slot,
                 expected: SlotState::Allocated,
                 actual: SlotState::Free,
             })
@@ -2111,27 +2207,58 @@ mod tests {
         assert_eq!(dev.rx_ring().avail_idx(), avail_before);
         assert_eq!(dev.rx_ring().free_count(), free_desc_before);
         assert_eq!(
-            dev.release_rx_token(token),
+            dev.release_rx_token(stale_release),
             Err(NetError::InvalidSlotState {
-                slot: token.slot,
+                slot,
                 expected: SlotState::Allocated,
                 actual: SlotState::Free,
             })
         );
 
-        // Re-fill puts the slot back InFlight; reposting/releasing a stale InFlight token fails cleanly.
+        // Re-fill puts the slot back InFlight; stale tokens fail against InFlight state.
         assert_eq!(dev.fill_rx(&dma).unwrap().posted, 1);
         let avail_after_refill = dev.rx_ring().avail_idx();
         let free_desc_after_refill = dev.rx_ring().free_count();
         assert_eq!(
-            dev.repost_rx_token(&dma, token),
-            Err(NetError::SlotInFlight(token.slot))
+            dev.repost_rx_token(&dma, stale_inflight),
+            Err(NetError::SlotInFlight(slot))
         );
         assert_eq!(dev.rx_ring().avail_idx(), avail_after_refill);
         assert_eq!(dev.rx_ring().free_count(), free_desc_after_refill);
+        let mut buf = [0u8; 4];
         assert_eq!(
-            dev.release_rx_token(token),
-            Err(NetError::SlotInFlight(token.slot))
+            dev.read_rx_payload(&dma, &stale_read, 0, &mut buf),
+            Err(NetError::SlotInFlight(slot))
+        );
+
+        // Reallocating the same slot produces a strictly newer generation and rejects the stale token.
+        let d_reused = dev.rx_ring().read_avail_ring_entry(&dma, 2).unwrap();
+        let desc_reused = dev.rx_ring().read_desc(&dma, d_reused).unwrap();
+        dma.write_bytes(desc_reused.addr as usize, &VirtioNetHdr::plain().encode())
+            .unwrap();
+        device_push_used(&dma, rx_ring.offset, 1, u32::from(d_reused), 12);
+        let token2 = dev.poll_rx_token(&dma).unwrap().unwrap();
+        assert_eq!(token2.slot(), slot);
+        assert_eq!(token2.generation(), gen1 + 1);
+        assert_eq!(
+            dev.read_rx_payload(&dma, &stale_reallocated, 0, &mut buf),
+            Err(NetError::StaleToken(slot))
+        );
+        assert_eq!(
+            dev.release_rx_token(stale_reallocated),
+            Err(NetError::StaleToken(slot))
+        );
+        // The live token still owns the slot and releases cleanly.
+        dev.release_rx_token(token2).unwrap();
+        assert_eq!(dev.rx_pool().slot_state(slot), Some(SlotState::Free));
+        assert!(!NetError::StaleToken(slot).to_string().is_empty());
+
+        // reset() bumps per-slot generations so tokens cannot match across resets.
+        let gen_before_reset = dev.rx_pool().slot_generation(slot).unwrap();
+        dev.reset(&dma).unwrap();
+        assert_eq!(
+            dev.rx_pool().slot_generation(slot),
+            Some(gen_before_reset + 1)
         );
     }
 }
