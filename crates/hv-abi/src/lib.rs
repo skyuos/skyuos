@@ -3,6 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod hypercall;
+pub use hypercall::*;
+
 #[cfg(test)]
 mod tests {
     #[test]
