@@ -11,6 +11,9 @@
 //! readable. Accordingly:
 //! - [`ProtFlags::NONE`] is rejected with [`HvStatus::Einval`] on `map_4k`, `protect_4k`,
 //!   and `map_static_2m`; callers remove mappings with `unmap_4k` or `unmap_range_bounded`.
+//!   In the guest, `linux-abi`'s `VmMapping` layer implements `mprotect(PROT_NONE)` by
+//!   issuing `MmuUnmap` while retaining the backing GPA in guest VMA metadata so a later
+//!   `mprotect(PROT_READ | ...)` remaps it.
 //! - [`ProtFlags::WRITE`] controls [`PTE_WRITABLE`].
 //! - Absence of [`ProtFlags::EXEC`] sets [`PTE_NX`].
 
@@ -260,6 +263,16 @@ pub trait PageTableMemory {
 
     /// Writes `entry` to `index` (`0..512`) inside the table at `table_hpa`.
     fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64);
+
+    /// Returns the number of present entries (`0..=512`) currently stored in `table_hpa`.
+    ///
+    /// Newly allocated zeroed frames must start with a live count of `0`. Keeping this
+    /// metadata out of architectural PTEs lets unmap reclamation run in O(1) time with
+    /// zero extra `read_entry` scans, honoring the §3.2 work bound.
+    fn live_count(&self, table_hpa: FrameId) -> u16;
+
+    /// Updates the stored count of present entries (`0..=512`) for `table_hpa`.
+    fn set_live_count(&mut self, table_hpa: FrameId, count: u16);
 }
 
 /// Per-address-space or per-partition page-table frame quota.
@@ -368,6 +381,30 @@ impl<M: PageTableMemory> PageTableMemory for QuotaTrackedMem<'_, M> {
     fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
         self.inner.write_entry(table_hpa, index, entry);
     }
+
+    fn live_count(&self, table_hpa: FrameId) -> u16 {
+        self.inner.live_count(table_hpa)
+    }
+
+    fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+        self.inner.set_live_count(table_hpa, count);
+    }
+}
+
+/// Increments a table's live-entry count on an absent-to-present transition.
+fn inc_live<M: PageTableMemory>(mem: &mut M, table_hpa: FrameId) {
+    let count = mem.live_count(table_hpa);
+    debug_assert!(usize::from(count) < ENTRIES_PER_TABLE);
+    mem.set_live_count(table_hpa, count.saturating_add(1));
+}
+
+/// Decrements a table's live-entry count on a present-to-absent transition, returning the new count.
+fn dec_live<M: PageTableMemory>(mem: &mut M, table_hpa: FrameId) -> u16 {
+    let count = mem.live_count(table_hpa);
+    debug_assert!(count > 0);
+    let next = count.saturating_sub(1);
+    mem.set_live_count(table_hpa, next);
+    next
 }
 
 /// Computes the next `span`-aligned address strictly greater than `vaddr` (saturating at `u64::MAX`).
@@ -411,6 +448,11 @@ impl PageTableRoot {
     ///
     /// Returns `Ok(true)` on install or replace to indicate the caller must invalidate the
     /// target ASID's TLB entry.
+    ///
+    /// Rejects [`ProtFlags::NONE`] with [`HvStatus::Einval`]: on x86-64 every present leaf
+    /// is hardware-readable, so `linux-abi`'s `VmMapping` layer implements
+    /// `mprotect(PROT_NONE)` via `MmuUnmap` while retaining the backing GPA in guest VMA
+    /// metadata so a later `mprotect(PROT_READ | ...)` remaps it.
     pub fn map_4k<M: PageTableMemory>(
         mem: &mut M,
         root_hpa: FrameId,
@@ -484,23 +526,32 @@ impl PageTableRoot {
             }
         };
 
-        if !alloc_pt {
+        let leaf_was_present = if alloc_pt {
+            false
+        } else {
             let existing = PageTableEntry(mem.read_entry(pt_hpa, i1));
             if existing.is_present() && !existing.is_user() {
                 return Err(HvStatus::Einval);
             }
-        }
+            existing.is_present()
+        };
 
         // Link bottom-up so no parent ever exposes a partially initialized child table.
         mem.write_entry(pt_hpa, i1, encode_user_leaf_4k(hpa, prot));
+        if !leaf_was_present {
+            inc_live(mem, pt_hpa);
+        }
         if alloc_pt {
             mem.write_entry(pd_hpa, i2, encode_intermediate(pt_hpa, true));
+            inc_live(mem, pd_hpa);
         }
         if alloc_pd {
             mem.write_entry(pdpt_hpa, i3, encode_intermediate(pd_hpa, true));
+            inc_live(mem, pdpt_hpa);
         }
         if alloc_pdpt {
             mem.write_entry(root_hpa, i4, encode_intermediate(pdpt_hpa, true));
+            inc_live(mem, root_hpa);
         }
 
         Ok(true)
@@ -513,6 +564,11 @@ impl PageTableRoot {
     /// the walk encounters an absent entry, a huge leaf, or a supervisor-only entry.
     /// Returns `Ok(true)` if the entry changed and requires TLB invalidation, or `Ok(false)`
     /// if the protection bits already matched.
+    ///
+    /// [`ProtFlags::NONE`] is rejected because every present leaf on x86-64 is
+    /// hardware-readable; `linux-abi`'s `VmMapping` layer implements `mprotect(PROT_NONE)`
+    /// by issuing `MmuUnmap` while retaining the backing GPA in guest VMA metadata so a
+    /// later `mprotect(PROT_READ | ...)` remaps it.
     pub fn protect_4k<M: PageTableMemory>(
         mem: &mut M,
         root_hpa: FrameId,
@@ -612,16 +668,17 @@ impl PageTableRoot {
 
         mem.write_entry(pt_hpa, i1, 0);
 
-        // Unlink each empty table from its parent before releasing its frame.
-        if Self::is_table_empty(mem, pt_hpa) {
+        // Unlink each empty table from its parent in O(1) before releasing its frame.
+        if dec_live(mem, pt_hpa) == 0 {
             mem.write_entry(pd_hpa, i2, 0);
             mem.free_frame(pt_hpa);
-            if Self::is_table_empty(mem, pd_hpa) {
+            if dec_live(mem, pd_hpa) == 0 {
                 mem.write_entry(pdpt_hpa, i3, 0);
                 mem.free_frame(pd_hpa);
-                if Self::is_table_empty(mem, pdpt_hpa) {
+                if dec_live(mem, pdpt_hpa) == 0 {
                     mem.write_entry(root_hpa, i4, 0);
                     mem.free_frame(pdpt_hpa);
+                    let _ = dec_live(mem, root_hpa);
                 }
             }
         }
@@ -689,7 +746,7 @@ impl PageTableRoot {
                 };
             }
             let pdpt_hpa = pml4e.addr();
-            let mut cleared_in_pdpt = false;
+            let mut pdpt_emptied = false;
             let mut mid_error = false;
 
             while vaddr < end_vaddr && spent < max_units && pml4_index(vaddr) == i4 && !mid_error {
@@ -705,7 +762,7 @@ impl PageTableRoot {
                     break;
                 }
                 let pd_hpa = pdpte.addr();
-                let mut cleared_in_pd = false;
+                let mut pd_emptied = false;
 
                 while vaddr < end_vaddr
                     && spent < max_units
@@ -725,7 +782,7 @@ impl PageTableRoot {
                         break;
                     }
                     let pt_hpa = pde.addr();
-                    let mut cleared_in_pt = false;
+                    let mut pt_emptied = false;
 
                     while vaddr < end_vaddr
                         && spent < max_units
@@ -742,28 +799,35 @@ impl PageTableRoot {
                         spent += 1;
                         if pte.is_present() {
                             mem.write_entry(pt_hpa, i1, 0);
-                            cleared_in_pt = true;
+                            if dec_live(mem, pt_hpa) == 0 {
+                                pt_emptied = true;
+                            }
                         }
                         vaddr += PAGE_SIZE;
                     }
 
-                    if cleared_in_pt && Self::is_table_empty(mem, pt_hpa) {
+                    if pt_emptied {
                         mem.write_entry(pd_hpa, i2, 0);
                         mem.free_frame(pt_hpa);
-                        cleared_in_pd = true;
+                        if dec_live(mem, pd_hpa) == 0 {
+                            pd_emptied = true;
+                        }
                     }
                 }
 
-                if cleared_in_pd && Self::is_table_empty(mem, pd_hpa) {
+                if pd_emptied {
                     mem.write_entry(pdpt_hpa, i3, 0);
                     mem.free_frame(pd_hpa);
-                    cleared_in_pdpt = true;
+                    if dec_live(mem, pdpt_hpa) == 0 {
+                        pdpt_emptied = true;
+                    }
                 }
             }
 
-            if cleared_in_pdpt && Self::is_table_empty(mem, pdpt_hpa) {
+            if pdpt_emptied {
                 mem.write_entry(root_hpa, i4, 0);
                 mem.free_frame(pdpt_hpa);
+                let _ = dec_live(mem, root_hpa);
             }
 
             if mid_error {
@@ -840,19 +904,27 @@ impl PageTableRoot {
             }
         };
 
-        if !alloc_pd {
+        let slot_was_present = if alloc_pd {
+            false
+        } else {
             let existing = PageTableEntry(mem.read_entry(pd_hpa, i2));
             if existing.is_present() && !existing.is_huge() {
                 return Err(HvStatus::Einval);
             }
-        }
+            existing.is_present()
+        };
 
         mem.write_entry(pd_hpa, i2, encode_static_leaf_2m(hpa, prot, user));
+        if !slot_was_present {
+            inc_live(mem, pd_hpa);
+        }
         if alloc_pd {
             mem.write_entry(pdpt_hpa, i3, encode_intermediate(pd_hpa, user));
+            inc_live(mem, pdpt_hpa);
         }
         if alloc_pdpt {
             mem.write_entry(root_hpa, i4, encode_intermediate(pdpt_hpa, user));
+            inc_live(mem, root_hpa);
         }
 
         Ok(())
@@ -899,10 +971,10 @@ impl PageTableRoot {
         Some((base | offset, pte.flags()))
     }
 
-    /// Returns `true` if every one of the 512 entries in `table_hpa` is zero.
+    /// Returns `true` if `table_hpa` holds zero present entries (O(1) via [`PageTableMemory::live_count`]).
     #[must_use]
     pub fn is_table_empty<M: PageTableMemory>(mem: &M, table_hpa: FrameId) -> bool {
-        (0..ENTRIES_PER_TABLE).all(|idx| mem.read_entry(table_hpa, idx) == 0)
+        mem.live_count(table_hpa) == 0
     }
 }
 
@@ -910,13 +982,17 @@ impl PageTableRoot {
 mod tests {
     extern crate std;
 
+    use core::cell::RefCell;
     use std::collections::BTreeMap;
 
     use super::*;
 
-    /// In-memory [`PageTableMemory`] enforcing frame liveness and a [`PtQuota`].
+    /// In-memory [`PageTableMemory`] enforcing frame liveness, a [`PtQuota`], per-table
+    /// live-entry metadata, and per-frame `read_entry` counters.
     struct MockPtMem {
         frames: BTreeMap<FrameId, [u64; ENTRIES_PER_TABLE]>,
+        live_counts: BTreeMap<FrameId, u16>,
+        read_counts: RefCell<BTreeMap<FrameId, usize>>,
         next_hpa: FrameId,
         alloc_count: usize,
         free_count: usize,
@@ -927,6 +1003,8 @@ mod tests {
         fn new(limit_frames: usize) -> Self {
             Self {
                 frames: BTreeMap::new(),
+                live_counts: BTreeMap::new(),
+                read_counts: RefCell::new(BTreeMap::new()),
                 next_hpa: 0x10_0000,
                 alloc_count: 0,
                 free_count: 0,
@@ -939,11 +1017,40 @@ mod tests {
             let hpa = self.next_hpa;
             self.next_hpa += PAGE_SIZE;
             assert!(self.frames.insert(hpa, [0u64; ENTRIES_PER_TABLE]).is_none());
+            assert!(self.live_counts.insert(hpa, 0).is_none());
             hpa
         }
 
         fn used_frames(&self) -> usize {
             self.quota.used_frames()
+        }
+
+        fn reset_read_counts(&self) {
+            self.read_counts.borrow_mut().clear();
+        }
+
+        fn read_count(&self, frame_hpa: FrameId) -> usize {
+            self.read_counts
+                .borrow()
+                .get(&frame_hpa)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn total_reads(&self) -> usize {
+            self.read_counts.borrow().values().sum()
+        }
+
+        /// Test-only 512-entry invariant check verifying `live_count` matches actual present PTEs.
+        fn assert_live_counts_exact(&self) {
+            for (&hpa, entries) in &self.frames {
+                let actual = entries.iter().filter(|&&e| (e & PTE_PRESENT) != 0).count() as u16;
+                let tracked = self.live_counts[&hpa];
+                assert_eq!(
+                    tracked, actual,
+                    "live_count mismatch on frame {hpa:#x}: tracked={tracked}, actual={actual}"
+                );
+            }
         }
     }
 
@@ -954,10 +1061,19 @@ mod tests {
             self.next_hpa += PAGE_SIZE;
             self.alloc_count += 1;
             assert!(self.frames.insert(hpa, [0u64; ENTRIES_PER_TABLE]).is_none());
+            assert!(self.live_counts.insert(hpa, 0).is_none());
             Ok(hpa)
         }
 
         fn free_frame(&mut self, frame_hpa: FrameId) {
+            let live = self
+                .live_counts
+                .remove(&frame_hpa)
+                .unwrap_or_else(|| panic!("double free or unknown frame {frame_hpa:#x}"));
+            assert_eq!(
+                live, 0,
+                "freed non-empty frame {frame_hpa:#x} (live={live})"
+            );
             assert!(
                 self.frames.remove(&frame_hpa).is_some(),
                 "double free or unknown frame {frame_hpa:#x}"
@@ -968,6 +1084,7 @@ mod tests {
 
         fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
             assert!(index < ENTRIES_PER_TABLE);
+            *self.read_counts.borrow_mut().entry(table_hpa).or_insert(0) += 1;
             self.frames
                 .get(&table_hpa)
                 .unwrap_or_else(|| panic!("read from unknown frame {table_hpa:#x}"))[index]
@@ -978,6 +1095,22 @@ mod tests {
             self.frames
                 .get_mut(&table_hpa)
                 .unwrap_or_else(|| panic!("write to unknown frame {table_hpa:#x}"))[index] = entry;
+        }
+
+        fn live_count(&self, table_hpa: FrameId) -> u16 {
+            *self
+                .live_counts
+                .get(&table_hpa)
+                .unwrap_or_else(|| panic!("live_count on unknown frame {table_hpa:#x}"))
+        }
+
+        fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+            assert!(usize::from(count) <= ENTRIES_PER_TABLE);
+            *self
+                .live_counts
+                .get_mut(&table_hpa)
+                .unwrap_or_else(|| panic!("set_live_count on unknown frame {table_hpa:#x}")) =
+                count;
         }
     }
 
@@ -1624,5 +1757,106 @@ mod tests {
             assert_eq!(tracked.alloc_zeroed_frame(), Err(HvStatus::Enomem));
         }
         assert_eq!(quota2.used_frames(), 0);
+    }
+
+    #[test]
+    fn unmap_reclamation_is_o1_and_replace_does_not_double_count() {
+        let mut mem = MockPtMem::new(16);
+        let root = mem.alloc_root();
+
+        assert_eq!(
+            PageTableRoot::map_4k(&mut mem, root, 0, 0x2000_0000, ProtFlags::READ),
+            Ok(true)
+        );
+        let pdpt = mem.read_entry(root, 0) & PTE_ADDR_MASK;
+        let pd = mem.read_entry(pdpt, 0) & PTE_ADDR_MASK;
+        let pt = mem.read_entry(pd, 0) & PTE_ADDR_MASK;
+        mem.assert_live_counts_exact();
+        assert_eq!(mem.live_count(root), 1);
+        assert_eq!(mem.live_count(pdpt), 1);
+        assert_eq!(mem.live_count(pd), 1);
+        assert_eq!(mem.live_count(pt), 1);
+
+        // Replacing an existing 4 KiB leaf must not double-increment live_count.
+        assert_eq!(
+            PageTableRoot::map_4k(
+                &mut mem,
+                root,
+                0,
+                0x2000_1000,
+                ProtFlags::READ.union(ProtFlags::WRITE)
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            PageTableRoot::protect_4k(&mut mem, root, 0, ProtFlags::READ),
+            Ok(true)
+        );
+        mem.assert_live_counts_exact();
+        assert_eq!(mem.live_count(pt), 1);
+
+        // Bounded unmap of 1 page with budget = 1 must read at most 1 entry per level.
+        mem.reset_read_counts();
+        let prog = PageTableRoot::unmap_range_bounded(&mut mem, root, 0, PAGE_SIZE, 1);
+        assert_eq!(
+            prog,
+            MmuProgress {
+                done: 0,
+                status: HvStatus::Ok.as_u32(),
+                resume_vaddr: PAGE_SIZE,
+            }
+        );
+        assert_eq!(mem.read_count(root), 1);
+        assert_eq!(mem.read_count(pdpt), 1);
+        assert_eq!(mem.read_count(pd), 1);
+        assert_eq!(mem.read_count(pt), 1);
+        assert_eq!(mem.total_reads(), 4);
+        assert_eq!(mem.used_frames(), 0);
+        assert_eq!(mem.alloc_count, mem.free_count);
+        assert_eq!(mem.live_count(root), 0);
+        mem.assert_live_counts_exact();
+
+        // unmap_4k also performs at most 1 read per level when reclaiming all 3 tables.
+        assert_eq!(
+            PageTableRoot::map_4k(&mut mem, root, 0, 0x2000_2000, ProtFlags::READ),
+            Ok(true)
+        );
+        let pdpt2 = mem.read_entry(root, 0) & PTE_ADDR_MASK;
+        let pd2 = mem.read_entry(pdpt2, 0) & PTE_ADDR_MASK;
+        let pt2 = mem.read_entry(pd2, 0) & PTE_ADDR_MASK;
+        mem.reset_read_counts();
+        assert_eq!(PageTableRoot::unmap_4k(&mut mem, root, 0), Ok(true));
+        assert_eq!(mem.read_count(root), 1);
+        assert_eq!(mem.read_count(pdpt2), 1);
+        assert_eq!(mem.read_count(pd2), 1);
+        assert_eq!(mem.read_count(pt2), 1);
+        assert_eq!(mem.total_reads(), 4);
+        assert_eq!(mem.used_frames(), 0);
+        mem.assert_live_counts_exact();
+
+        // Replacing an existing 2 MiB leaf must not double-increment live_count.
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                root,
+                0x20_0000,
+                0x200_0000,
+                ProtFlags::READ,
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                root,
+                0x20_0000,
+                0x400_0000,
+                ProtFlags::READ.union(ProtFlags::EXEC),
+                true
+            ),
+            Ok(())
+        );
+        mem.assert_live_counts_exact();
     }
 }
