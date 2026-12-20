@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod coordinator;
 pub mod device_ring;
 pub mod identity;
+pub mod mock_kms;
 pub mod object_store;
 pub mod runtime;
 
@@ -28,6 +29,11 @@ pub use identity::{
     VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
     EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
     X25519_KEY_LEN,
+};
+pub use mock_kms::{
+    build_pop_transcript, seal_dek_for_recipient, unwrap_dek_with_handle, CoordinatorGrantSigner,
+    IssuedNonce, KmsError, MockKms, PlacementGrant, PlaintextDek, ReleaseDeksRequest,
+    ReleasedDekEnvelope, DEK_LEN, DEK_TAG_LEN, GRANT_ID_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
 pub use runtime::{

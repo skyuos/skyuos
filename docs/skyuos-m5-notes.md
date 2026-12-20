@@ -92,7 +92,23 @@ _Pending._
 
 ## KM02
 
-_Pending._
+- Branch: `gemini/KM02-mock-kms`
+- Scope:
+  - `crates/partition0-io/src/mock_kms.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero new Cargo deps, `Send + Sync`):
+    - `MockKms` enforcing all §8.1 step 4 checks in strict order:
+      1. Evidence verification via `TestEvidenceVerifier` (signature authenticity, exact `AttestationProtocolTag::P0KmsV1` rejecting `"skyuos/p0-coord/v1"` replay, launch digest, `tcb_version >= min_tcb_version`, `POLICY[SMT] == 0`, `!debug_enabled`). `MockKms::new` rejects verifiers configured for any tag other than `P0KmsV1`.
+      2. Nonce freshness via `issue_nonce`: rejects unknown nonces, consumed (replayed) nonces, and expired nonces (`now_ns >= expires_at_ns`); matching unexpired nonces are marked consumed immediately upon passing step 2 so replays across attempts fail while bad evidence (step 1) cannot burn a valid nonce.
+      3. `REPORT_DATA` recomputation with the KMS server's separately supplied `session_tls_exporter` (never taken from `ReleaseDeksRequest`), verified in constant time against `evidence.report_data`.
+      4. Proof of possession: strict Ed25519 verification from the attested `signing_pubkey` over the canonical length-prefixed, domain-separated transcript from `build_pop_transcript` (`b"skyuos/p0-kms-pop/v1"`).
+      5. Coordinator-signed `PlacementGrant` (`CoordinatorGrantSigner` with verify-after-sign): checks Ed25519 signature before inspecting fields, validity window (`issued_at_ns <= now_ns < expires_at_ns`), constant-time match of `(target_hpke_pubkey, target_signing_pubkey)`, non-empty/duplicate-free tenant request, and authorization of every requested tenant.
+    - All requested tenant DEKs are validated present before sealing any envelope (§8.1 step 5).
+    - `seal_dek_for_recipient` and `unwrap_dek_with_handle` implement a mock DHKEM(X25519) + HKDF-SHA512 + Encrypt-then-MAC HMAC-SHA512 envelope (`ReleasedDekEnvelope { enc, tenant_id, key_id, ciphertext, tag }`) compatible with `KM01::HpkeRecipientHandle::diffie_hellman`, using a distinct mock suite ID (`b"skyuos/mock-kms-dhkem-x25519-sha512/v1"`) and returning zeroizing, `Debug`-redacted `PlaintextDek`.
+    - Stored DEK material (`StoredDek`), intermediate HMAC/HKDF buffers, and ephemeral sender secrets are zeroized on drop and redacted from `Debug`.
+  - `crates/partition0-io/src/lib.rs`: Exports `mock_kms` and re-exports its public items.
+- Design choices & gotchas:
+  - Kept `Cargo.toml` and `Cargo.lock` untouched by reusing `sha2`, `x25519-dalek`, `ed25519-dalek`, and `zeroize` from `KM01`; `KM03` owns production `aws-lc-rs` HPKE/AEAD unwrapping.
+  - Non-empty RFC 4231 HMAC-SHA512 vectors (both standard key and `> 128`-byte key) are verified in unit tests alongside happy-path round-trip and negative tests for every §8.1 step 4 check and envelope field tamper.
+  - Each DEK envelope in a multi-tenant release draws its own fresh ephemeral X25519 key pair.
 
 ## KM03
 
