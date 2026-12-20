@@ -13,7 +13,7 @@ Every other workspace crate (discovered dynamically via `cargo metadata`) must:
      library and binary target root (`target["src_path"]`).
   2. Contain no `unsafe` keyword token in any `.rs` file in the crate
      (`src/`, `tests/`, `benches/`, `examples/`, `build.rs`, etc., skipping
-     `target/` and `.git/`).
+     the workspace's resolved Cargo `target_directory` and `.git/`).
   3. Contain no `allow(unsafe_code)`, `warn(unsafe_code)`, or
      `expect(unsafe_code)` attribute (including inside `cfg_attr(...)`).
 """
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ TARGET_ROOT_KINDS: frozenset[str] = frozenset(
     {"lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro", "bin"}
 )
 FORBIDDEN_LINT_ATTRS: frozenset[str] = frozenset({"allow", "warn", "expect"})
-SKIP_DIRS: frozenset[str] = frozenset({"target", ".git"})
+SKIP_DIRS: frozenset[str] = frozenset({".git"})
 
 
 @dataclass(frozen=True)
@@ -290,48 +291,39 @@ def _contains_top_level_lint_name(tokens: Sequence[Token], start: int, end: int,
 
 
 def has_crate_forbid_unsafe_code(tokens: Sequence[Token]) -> bool:
-    """Return True if a top-level `#![forbid(...unsafe_code...)]` attribute is present."""
-    brace_depth = 0
+    """Return True if a leading crate inner attribute `#![forbid(...unsafe_code...)]` is present.
+
+    Stops at the first token that is not part of a leading `#![...]` attribute
+    (comments and optional shebangs are already stripped by `tokenize_rust`).
+    """
     i = 0
     n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok.kind == "punct":
-            if tok.value == "{":
-                brace_depth += 1
-                i += 1
-                continue
-            if tok.value == "}":
-                brace_depth = max(0, brace_depth - 1)
-                i += 1
-                continue
-            if (
-                brace_depth == 0
-                and tok.value == "#"
-                and i + 2 < n
-                and tokens[i + 1].kind == "punct"
-                and tokens[i + 1].value == "!"
-                and tokens[i + 2].kind == "punct"
-                and tokens[i + 2].value == "["
+    while (
+        i + 2 < n
+        and tokens[i].kind == "punct"
+        and tokens[i].value == "#"
+        and tokens[i + 1].kind == "punct"
+        and tokens[i + 1].value == "!"
+        and tokens[i + 2].kind == "punct"
+        and tokens[i + 2].value == "["
+    ):
+        end_bracket = _find_matching(tokens, i + 2, "[", "]")
+        if end_bracket is None:
+            return False
+        inner = tokens[i + 3 : end_bracket]
+        if (
+            len(inner) >= 3
+            and inner[0].kind == "ident"
+            and inner[0].value == "forbid"
+            and inner[1].kind == "punct"
+            and inner[1].value == "("
+        ):
+            end_paren = _find_matching(inner, 1, "(", ")")
+            if end_paren == len(inner) - 1 and _contains_top_level_lint_name(
+                inner, 2, end_paren, "unsafe_code"
             ):
-                end_bracket = _find_matching(tokens, i + 2, "[", "]")
-                if end_bracket is not None:
-                    inner = tokens[i + 3 : end_bracket]
-                    if (
-                        len(inner) >= 3
-                        and inner[0].kind == "ident"
-                        and inner[0].value == "forbid"
-                        and inner[1].kind == "punct"
-                        and inner[1].value == "("
-                    ):
-                        end_paren = _find_matching(inner, 1, "(", ")")
-                        if end_paren == len(inner) - 1 and _contains_top_level_lint_name(
-                            inner, 2, end_paren, "unsafe_code"
-                        ):
-                            return True
-                    i = end_bracket + 1
-                    continue
-        i += 1
+                return True
+        i = end_bracket + 1
     return False
 
 
@@ -403,9 +395,12 @@ def find_unsafe_tokens(tokens: Sequence[Token]) -> list[int]:
     return [tok.line for tok in tokens if tok.kind == "ident" and tok.value in ("unsafe", "r#unsafe")]
 
 
-def collect_crate_rs_files(crate_dir: Path, other_crate_dirs: set[Path]) -> list[Path]:
-    """Collect all `.rs` files in `crate_dir`, skipping `target/`, `.git/`, and other crate roots."""
+def collect_crate_rs_files(
+    crate_dir: Path, other_crate_dirs: set[Path], target_dir: Path
+) -> list[Path]:
+    """Collect all `.rs` files in `crate_dir`, skipping `target_dir`, `.git/`, and other crate roots."""
     resolved_other = {p.resolve() for p in other_crate_dirs}
+    resolved_target = target_dir.resolve()
     files: list[Path] = []
 
     def _walk(directory: Path) -> None:
@@ -413,7 +408,8 @@ def collect_crate_rs_files(crate_dir: Path, other_crate_dirs: set[Path]) -> list
             if entry.is_dir():
                 if entry.name in SKIP_DIRS:
                     continue
-                if entry.resolve() in resolved_other:
+                resolved = entry.resolve()
+                if resolved == resolved_target or resolved in resolved_other:
                     continue
                 _walk(entry)
             elif entry.is_file() and entry.suffix == ".rs":
@@ -426,9 +422,12 @@ def collect_crate_rs_files(crate_dir: Path, other_crate_dirs: set[Path]) -> list
 def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[str, int]]:
     """Run unsafe-boundary checks across all workspace members discovered by `cargo metadata`."""
     cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    cwd = None
     if manifest_path is not None:
-        cmd.extend(["--manifest-path", str(manifest_path)])
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        resolved_manifest = manifest_path.resolve()
+        cmd.extend(["--manifest-path", str(resolved_manifest)])
+        cwd = resolved_manifest.parent
+    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"`{' '.join(cmd)}` failed:\n{result.stderr.strip()}")
 
@@ -436,6 +435,7 @@ def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[
     workspace_ids = set(metadata["workspace_members"])
     packages = [pkg for pkg in metadata["packages"] if pkg["id"] in workspace_ids]
     all_crate_dirs = {Path(pkg["manifest_path"]).resolve().parent for pkg in packages}
+    target_dir = Path(metadata["target_directory"]).resolve()
 
     errors: list[str] = []
     safe_crates = 0
@@ -484,7 +484,7 @@ def check_workspace(manifest_path: Path | None = None) -> tuple[list[str], dict[
                 )
 
         # 2. Scan all `.rs` files in the crate for `unsafe` tokens and bypass attributes.
-        for rs_file in collect_crate_rs_files(crate_dir, other_dirs):
+        for rs_file in collect_crate_rs_files(crate_dir, other_dirs, target_dir):
             scanned_files += 1
             try:
                 toks = _get_tokens(rs_file)
@@ -631,7 +631,10 @@ pub fn after_lifetime<'a, 'b>(a: &'a u8, b: &'b u8) -> u8 { *a + *b }
         ("missing-forbid", "pub fn f() {}\n"),
         ("commented-forbid", "// #![forbid(unsafe_code)]\npub fn f() {}\n"),
         ("string-forbid", 'const S: &str = "#![forbid(unsafe_code)]";\n'),
+        ("stringify-forbid", "const POLICY: &str = stringify!(#![forbid(unsafe_code)]);\n"),
         ("nested-mod-forbid", "mod inner { #![forbid(unsafe_code)] }\n"),
+        ("item-before-forbid", "pub fn f() {}\n#![forbid(unsafe_code)]\n"),
+        ("outer-attr-before-forbid", "#[allow(dead_code)]\n#![forbid(unsafe_code)]\n"),
         ("cfg-attr-forbid", "#![cfg_attr(all(), forbid(unsafe_code))]\n"),
         ("outer-forbid", "#[forbid(unsafe_code)]\npub fn f() {}\n"),
     ]:
@@ -640,6 +643,55 @@ pub fn after_lifetime<'a, 'b>(a: &'a u8, b: &'b u8) -> u8 { *a + *b }
             {"safe-c": {"src/lib.rs": src}},
             "missing top-level `#![forbid(unsafe_code)]`",
         )
+
+    # 5b. Leading inner attributes before `#![forbid(unsafe_code)]` pass.
+    expect_pass(
+        "leading-inner-attrs-before-forbid",
+        {
+            "safe-leading": {
+                "src/lib.rs": (
+                    "//! crate doc\n"
+                    "#![cfg_attr(not(test), no_std)]\n"
+                    "#![no_std]\n"
+                    "#![forbid(unsafe_code)]\n"
+                )
+            }
+        },
+    )
+
+    # 5c. Non-Cargo subdirectory named `target` MUST still be scanned, while
+    #     the workspace's resolved Cargo `target_directory` MUST be ignored.
+    expect_fail(
+        "src-target-dir-scanned",
+        {
+            "safe-target-mod": {
+                "src/lib.rs": "#![forbid(unsafe_code)]\npub mod target;\n",
+                "src/target/mod.rs": "pub fn f() { unsafe {} }\n",
+            }
+        },
+        "src/target/mod.rs:1: forbidden `unsafe` token",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_file(
+            root / "Cargo.toml",
+            '[package]\nname = "root-safe"\nversion = "0.1.0"\nedition = "2021"\n',
+        )
+        _write_file(root / ".cargo" / "config.toml", '[build]\ntarget-dir = "custom-target"\n')
+        _write_file(root / "src" / "lib.rs", "#![forbid(unsafe_code)]\npub fn ok() {}\n")
+        _write_file(root / "custom-target" / "generated.rs", "pub fn g() { unsafe {} }\n")
+        saved_target_dir = os.environ.pop("CARGO_TARGET_DIR", None)
+        try:
+            errors, stats = check_workspace(root / "Cargo.toml")
+        finally:
+            if saved_target_dir is not None:
+                os.environ["CARGO_TARGET_DIR"] = saved_target_dir
+        if errors:
+            failures.append(f"[resolved-target-dir-ignored] expected pass, got errors: {errors}")
+        elif stats["scanned_files"] != 1:
+            failures.append(
+                f"[resolved-target-dir-ignored] expected 1 scanned file, got {stats['scanned_files']}"
+            )
 
     # 6. Binary target root also requires `#![forbid(unsafe_code)]`.
     expect_fail(
