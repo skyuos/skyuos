@@ -677,6 +677,52 @@ impl PartitionAddressSpace {
         &mut self.quota
     }
 
+    /// Returns this partition's static HPA slice for crate-internal checks.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) const fn hpa_range(&self) -> HpaRange {
+        self.hpa
+    }
+
+    /// Returns this partition's total guest RAM length in bytes.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) const fn ram_len(&self) -> u64 {
+        self.hpa.len
+    }
+
+    /// Validates that `gpa` is a 4 KiB-aligned page strictly inside this agent
+    /// partition's `[USER_AND_CACHE_UNTYPED]` region (`gpa + PAGE_SIZE <= hpa.len`,
+    /// disjoint from `[0, kernel_typed_len)` and `[dma_offset, dma_offset + AGENT_DMA_ARENA_SIZE)`),
+    /// and returns the corresponding host physical address `hpa.base + gpa`.
+    ///
+    /// Returns `None` for Partition 0 or any misaligned, out-of-range, or non-untyped GPA.
+    #[must_use]
+    pub(crate) const fn user_untyped_gpa_to_hpa(&self, gpa: u64) -> Option<u64> {
+        if !matches!(self.kind, PartitionKind::Agent) {
+            return None;
+        }
+        if (gpa & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let Some(page_end) = gpa.checked_add(PAGE_SIZE) else {
+            return None;
+        };
+        if page_end > self.hpa.len {
+            return None;
+        }
+        if gpa < self.kernel_typed_len {
+            return None;
+        }
+        let Some(dma_end) = self.dma_offset.checked_add(AGENT_DMA_ARENA_SIZE) else {
+            return None;
+        };
+        if gpa < dma_end && page_end > self.dma_offset {
+            return None;
+        }
+        self.hpa.base.checked_add(gpa)
+    }
+
     /// Returns Partition 0's configured `R_0` W^X protection layout, or `None` for agents.
     #[must_use]
     pub const fn p0_prot_layout(&self) -> Option<P0ProtLayout> {

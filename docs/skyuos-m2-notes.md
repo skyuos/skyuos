@@ -294,7 +294,17 @@ _Pending._
 
 ## HV12
 
-_Pending._
+- Branch: `gemini/HV12-mmu-map`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs`: Added `pub(crate)` accessors `hpa_range`, `ram_len`, and `user_untyped_gpa_to_hpa` on `PartitionAddressSpace` (confines 4 KiB-aligned `gpa` strictly inside `[USER_AND_CACHE_UNTYPED]`: `gpa + PAGE_SIZE <= hpa.len`, disjoint from `[0, kernel_typed_len)` and `[dma_offset, dma_offset + AGENT_DMA_ARENA_SIZE)`, returning `hpa.base + gpa`).
+  - `crates/cvm-hv/src/mmu_map.rs` (explicitly re-exported in `crates/cvm-hv/src/lib.rs`, no glob; `#![no_std]`, zero heap):
+    - `InvpcidKind`, 16-byte aligned `InvpcidDescriptor` (`for_page`, `for_context`, `validate`), host-testable `TlbInvalidator` trait seam, and bare-metal `#[cfg(all(target_arch = "x86_64", target_os = "none"))] HardwareInvpcid` (only `unsafe` item in the module; `unsafe fn new()` requires CPL0 + `CPUID.(07H,0):EBX[10]` + `CR4.PCIDE == 1` for nonzero PCIDs, `execute()` omits `nomem` so `invpcid` stays ordered relative to PTE stores and stack materialization).
+    - `validate_user_prot_bits`: rejects unknown bits, `ProtFlags::NONE`, and `W+X` (`WRITE | EXEC`) with `HvStatus::Einval`.
+    - `mmu_map` and `mmu_map_progress`: rejects Partition 0 (`caller_partition_id == 0` / `PartitionKind::Partition0`) with `HvStatus::Eperm`; rejects uninitialized caller, `asid == 0` (§3.2 immutable kernel ASID), `asid > MAX_USER_ASIDS`, misaligned `vaddr` or `vaddr >= USER_VA_LIMIT`, misaligned/out-of-range/non-untyped `gpa`, and invalid `prot_bits` with `HvStatus::Einval`; lazily creates the user-ASID `PML4` root (with `HV04` supervisor-only entry area linked at `PML4[511]`) and rolls it back via `destroy_user_asid` if `PageTableRoot::map_4k` fails (e.g., `HvStatus::Enomem`), ensuring zero leaked frames; enforces `U/S = 1` on the leaf and all created intermediate entries; issues **exactly one** `INVPCID` (`InvpcidKind::IndividualAddress`, `InvpcidDescriptor::for_page(asid, vaddr)`) per successful call (including remap/overwrite) and zero on error; returns `MmuProgress { done: 1, status: Ok, resume_vaddr: 0 }` on success (`done = 0` on error in `mmu_map_progress`).
+  - Host unit tests cover `InvpcidDescriptor` layout/validation, valid `R`/`RW`/`RX`/`X`/`W` maps + boundaries + `U/S = 1` on all 4 levels + untouched supervisor entry area, pre-DMA gap acceptance vs kernel/DMA rejection, all error rejections with zero `INVPCID`, quota exhaustion (`Enomem`) across `extra = 0..4` fresh-ASID rollbacks and existing-ASID partial rollback, exact-fit quota fill, remap/overwrite with single `INVPCID` and zero extra frames, multi-ASID isolation (`1` and `63`), `mmu_map_progress`, and supervisor/huge entry collision safety.
+- Gotchas:
+  - **User `W+X` policy:** `docs/skyuos-design.md` §3.2 is silent on user-ASID `W+X`, and `HV03` (`page_table.rs`) accepts it, but `HV08` (`address_space.rs` `verify_root_isolation`) already enforces W^X (`WritableExecutableLeaf`) on **all** roots including user ASIDs. `HV12` rejects `WRITE | EXEC` with `HvStatus::Einval` so `verify_partition_isolation` / `verify_all_isolation` stay green after mapping; relax both `HV08` and `HV12` together if user JIT `W+X` is ever wanted.
+  - **No binary wiring yet:** `bin/cvm-hv.rs`, `exceptions.rs`, and `context_switch.rs` were intentionally left untouched to avoid conflicts with parallel PRs `HV07`/`HV10`; `HV13`/`HV14` wire `mmu_map` into the `SYSCALL` dispatcher alongside `MmuUnmap`/`MmuBatch`/`RunUserAsid`.
 
 ## HV13
 

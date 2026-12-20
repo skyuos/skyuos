@@ -8,6 +8,7 @@ pub mod entry_area;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
+pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
 pub mod serial;
@@ -28,6 +29,12 @@ pub use elf_loader::{
     PartitionRam, ValidatedElf, MAX_LOAD_SEGMENTS,
 };
 pub use lapic::*;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use mmu_map::HardwareInvpcid;
+pub use mmu_map::{
+    mmu_map, mmu_map_progress, validate_user_prot_bits, InvpcidDescriptor, InvpcidKind,
+    TlbInvalidator, PCID_MASK,
+};
 pub use page_table::*;
 pub use smp::*;
 
