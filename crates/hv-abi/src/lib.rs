@@ -13,6 +13,9 @@ pub use hypercall::*;
 pub use shared::*;
 pub use snap_ctrl::*;
 
+pub mod p0;
+pub use p0::*;
+
 #[cfg(test)]
 mod tests {
     #[test]

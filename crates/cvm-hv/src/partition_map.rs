@@ -40,6 +40,9 @@ pub const AGENT_FIXED_KERNEL_MEM: u64 = 16 * 1024 * 1024;
 /// Fixed `[STATIC_DMA_ARENA]` length per agent partition (`16 MiB`).
 pub const AGENT_DMA_ARENA_SIZE: u64 = STATIC_DMA_ARENA_SIZE as u64;
 
+/// Exclusive architectural upper bound for x86-64 52-bit physical addresses (`2^52`).
+pub const MAX_HPA_END: u64 = 1u64 << 52;
+
 /// Total physical cores in the §7.3 reference layout.
 const REF_TOTAL_CORES: u16 = 16;
 
@@ -167,8 +170,11 @@ pub struct PartitionSlice {
     pub kernel_typed_len: u64,
     /// Pinned physical CPU core ID (single-threaded, `nosmt`).
     pub core_id: u16,
-    /// For agents: static Partition 0 worker index (`0..p0_worker_count`) serving
-    /// this agent (§7.1). For Partition 0: primary worker core ID.
+    /// Static Partition 0 worker index (`0..p0_worker_count`).
+    ///
+    /// For agents, this selects the worker serving the agent (§7.1). For
+    /// Partition 0, it identifies the primary worker and must satisfy
+    /// `p0_worker_cores[p0_worker_id] == core_id`.
     pub p0_worker_id: u16,
     /// Maximum number of 4 KiB page-table frames this partition may allocate
     /// across all ASIDs.
@@ -201,11 +207,14 @@ impl PtFramePool {
 /// Validation failure returned by [`StaticPartitionMap::validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionMapError {
-    /// `hv_reserved` is empty, overflows `u64`, or is not 2 MiB-aligned.
+    /// `hv_reserved` is empty, overflows `u64`, exceeds [`MAX_HPA_END`], or is
+    /// not 2 MiB-aligned.
     InvalidHvReserved,
-    /// `swiotlb` is empty, overflows `u64`, or is not 2 MiB-aligned.
+    /// `swiotlb` is empty, overflows `u64`, exceeds [`MAX_HPA_END`], or is not
+    /// 2 MiB-aligned.
     InvalidSwiotlb,
-    /// `pt_pool.hpa` is empty, overflows `u64`, or is not 2 MiB-aligned.
+    /// `pt_pool.hpa` is empty, overflows `u64`, exceeds [`MAX_HPA_END`], or is
+    /// not 2 MiB-aligned.
     InvalidPtPool,
     /// `total_cores` is `0` or exceeds [`MAX_CORES`].
     InvalidTotalCores,
@@ -228,7 +237,8 @@ pub enum PartitionMapError {
     InvalidAgentIdentity { slot: usize, partition_id: u16 },
     /// Partition IDs are duplicated or not strictly increasing across slots.
     InvalidPartitionOrder { slot: usize, partition_id: u16 },
-    /// A partition's `hpa` range is empty, overflows `u64`, or is not 2 MiB-aligned.
+    /// A partition's `hpa` range is empty, overflows `u64`, exceeds
+    /// [`MAX_HPA_END`], or is not 2 MiB-aligned.
     InvalidPartitionHpa { partition_id: u16 },
     /// A partition's `hpa.len` exceeds [`USER_VA_LIMIT`].
     RamExceedsUserVaLimit { partition_id: u16 },
@@ -249,8 +259,8 @@ pub enum PartitionMapError {
     InvalidCoreId { partition_id: u16, core_id: u16 },
     /// An agent is pinned to a physical core dedicated to Partition 0.
     AgentOnP0WorkerCore { partition_id: u16, core_id: u16 },
-    /// A partition's `p0_worker_id` is out of range for agents or not a
-    /// configured P0 worker core ID for Partition 0.
+    /// A partition's `p0_worker_id` is `>= p0_worker_count` (or, for Partition 0,
+    /// does not map to `core_id`).
     InvalidP0WorkerId { partition_id: u16, worker_id: u16 },
     /// A partition specifies `pt_quota_frames == 0`.
     ZeroPtQuota { partition_id: u16 },
@@ -488,9 +498,8 @@ impl StaticPartitionMap {
                             core_id: part.core_id,
                         });
                     }
-                    if part.p0_worker_id >= self.total_cores
-                        || !p0_cores.contains(&part.p0_worker_id)
-                    {
+                    let worker_idx = usize::from(part.p0_worker_id);
+                    if worker_idx >= self.p0_worker_count || p0_cores[worker_idx] != part.core_id {
                         return Err(PartitionMapError::InvalidP0WorkerId {
                             partition_id: part.partition_id,
                             worker_id: part.p0_worker_id,
@@ -655,7 +664,13 @@ impl StaticPartitionMap {
 }
 
 const fn is_valid_large_range(range: &HpaRange) -> bool {
-    !range.is_empty() && range.end().is_some() && range.is_aligned_to(LARGE_PAGE_SIZE)
+    if range.is_empty() || !range.is_aligned_to(LARGE_PAGE_SIZE) {
+        return false;
+    }
+    match range.end() {
+        Some(end) => end <= MAX_HPA_END,
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -965,9 +980,26 @@ mod tests {
             Err(PartitionMapError::InvalidPartitionHpa { partition_id: 0 })
         );
 
-        let mut m = base;
+        let mut m = base.clone();
         m.partitions[1].as_mut().unwrap().hpa =
             HpaRange::new(u64::MAX - 64 * 1024 * 1024 + 1, 64 * 1024 * 1024);
+        assert_eq!(
+            m.validate(),
+            Err(PartitionMapError::InvalidPartitionHpa { partition_id: 1 })
+        );
+
+        // Exactly at the 52-bit architectural ceiling is valid; exceeding it is rejected.
+        let mut m = base.clone();
+        m.partitions[1].as_mut().unwrap().hpa =
+            HpaRange::new(MAX_HPA_END - 64 * 1024 * 1024, 64 * 1024 * 1024);
+        assert_eq!(m.validate(), Ok(()));
+
+        let mut m = base.clone();
+        m.hv_reserved = HpaRange::new(MAX_HPA_END, LARGE_PAGE_SIZE);
+        assert_eq!(m.validate(), Err(PartitionMapError::InvalidHvReserved));
+
+        let mut m = base;
+        m.partitions[1].as_mut().unwrap().hpa = HpaRange::new(MAX_HPA_END, 64 * 1024 * 1024);
         assert_eq!(
             m.validate(),
             Err(PartitionMapError::InvalidPartitionHpa { partition_id: 1 })
@@ -1115,7 +1147,7 @@ mod tests {
             })
         );
 
-        // Partition 0 on a non-worker core or with invalid worker core id.
+        // Partition 0 on a non-worker core or with invalid worker index.
         let mut m = base.clone();
         m.partitions[0].as_mut().unwrap().core_id = 2;
         assert_eq!(
@@ -1133,6 +1165,56 @@ mod tests {
             Err(PartitionMapError::InvalidP0WorkerId {
                 partition_id: 0,
                 worker_id: 2
+            })
+        );
+    }
+
+    #[test]
+    fn non_zero_based_p0_worker_cores_use_worker_indices() {
+        let mut base = small_valid_map();
+        base.total_cores = 8;
+        base.p0_worker_cores = [4, 5, 0, 0, 0, 0, 0, 0];
+        base.p0_worker_count = 2;
+        base.partitions[0].as_mut().unwrap().core_id = 4;
+        base.partitions[0].as_mut().unwrap().p0_worker_id = 0;
+        base.partitions[1].as_mut().unwrap().core_id = 0;
+        base.partitions[1].as_mut().unwrap().p0_worker_id = 0;
+        base.partitions[2].as_mut().unwrap().core_id = 2;
+        base.partitions[2].as_mut().unwrap().p0_worker_id = 1;
+        assert_eq!(base.validate(), Ok(()));
+        assert_eq!(base.worker_core(0), Some(4));
+        assert_eq!(base.worker_core(1), Some(5));
+
+        // Passing core ID 4 instead of worker index 0 is rejected.
+        let mut m = base.clone();
+        m.partitions[0].as_mut().unwrap().p0_worker_id = 4;
+        assert_eq!(
+            m.validate(),
+            Err(PartitionMapError::InvalidP0WorkerId {
+                partition_id: 0,
+                worker_id: 4
+            })
+        );
+
+        // Passing worker index 1 when core_id maps to worker 0 (core 4) is rejected.
+        let mut m = base.clone();
+        m.partitions[0].as_mut().unwrap().p0_worker_id = 1;
+        assert_eq!(
+            m.validate(),
+            Err(PartitionMapError::InvalidP0WorkerId {
+                partition_id: 0,
+                worker_id: 1
+            })
+        );
+
+        // Agent pinned to P0's non-zero-based dedicated core 5 is rejected.
+        let mut m = base;
+        m.partitions[2].as_mut().unwrap().core_id = 5;
+        assert_eq!(
+            m.validate(),
+            Err(PartitionMapError::AgentOnP0WorkerCore {
+                partition_id: 2,
+                core_id: 5
             })
         );
     }

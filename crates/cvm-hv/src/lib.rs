@@ -2,8 +2,11 @@
 
 #![no_std]
 
+pub mod page_table;
 pub mod partition_map;
 pub mod serial;
+
+pub use page_table::*;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).
 pub const COM1_PORT: u16 = 0x3F8;
