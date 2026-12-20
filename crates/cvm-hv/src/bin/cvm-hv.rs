@@ -158,7 +158,17 @@ mod boot {
         HV_CODE64_SELECTOR, HV_DATA_SELECTOR, STACK_PAGES, TSS_OFFSET_IN_PAGE, TSS_SELECTOR,
     };
     use cvm_hv::gdt_idt;
-    use cvm_hv::page_table::{encode_intermediate, FrameId, PageTableMemory, ENTRIES_PER_TABLE};
+    use cvm_hv::lapic::{
+        ns_to_lapic_ticks, read_apic_base_msr, Lapic, TimerMode, DCR_DIV_BY_16,
+        IA32_APIC_BASE_ADDR_MASK, IA32_APIC_BASE_ENABLE, IA32_APIC_BASE_X2APIC, LAPIC_DEFAULT_BASE,
+        LAPIC_REG_DCR, LAPIC_REG_SVR, LAPIC_TIMER_VECTOR, SVR_APIC_ENABLE, SVR_SPURIOUS_VECTOR,
+    };
+    use cvm_hv::page_table::{
+        encode_intermediate, pd_index, pdpt_index, pt_index, FrameId, PageTableMemory,
+        ENTRIES_PER_TABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE, PTE_NX, PTE_PRESENT, PTE_WRITABLE,
+        PTE_WRITE_THROUGH,
+    };
+    use cvm_hv::smp::{new_per_core_array, verify_nosmt, PerCoreState, HOST_QUANTUM_NS, MAX_CORES};
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     extern "C" {
@@ -167,15 +177,20 @@ mod boot {
         static hv04_fault_stub: u8;
     }
 
-    const CORE0_PT_POOL_FRAMES: usize = 8;
+    const CORE0_PT_POOL_FRAMES: usize = 12;
 
     #[repr(C, align(4096))]
     struct AlignedPage([u64; ENTRIES_PER_TABLE]);
 
     struct StaticPageBuf<const N: usize>(UnsafeCell<[AlignedPage; N]>);
 
-    // Safety: HV04 runs single-core before SMP bring-up (HV05).
+    // Safety: HV05 BSP init runs exclusively on core 0 before APs are started.
     unsafe impl<const N: usize> Sync for StaticPageBuf<N> {}
+
+    struct StaticPerCoreBuf(UnsafeCell<[PerCoreState; MAX_CORES]>);
+
+    // Safety: Each core exclusively configures its own slot before Release/Acquire publication.
+    unsafe impl Sync for StaticPerCoreBuf {}
 
     static CORE0_HV_PML4: StaticPageBuf<1> = StaticPageBuf(UnsafeCell::new(
         [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; 1],
@@ -188,6 +203,9 @@ mod boot {
     static CORE0_ENTRY_BACKING: StaticPageBuf<ENTRY_AREA_MAPPED_PAGES> = StaticPageBuf(
         UnsafeCell::new([const { AlignedPage([0; ENTRIES_PER_TABLE]) }; ENTRY_AREA_MAPPED_PAGES]),
     );
+
+    static PER_CORE_STATES: StaticPerCoreBuf =
+        StaticPerCoreBuf(UnsafeCell::new(new_per_core_array()));
 
     struct BootPtMem {
         root_hpa: FrameId,
@@ -280,7 +298,7 @@ mod boot {
         }
     }
 
-    fn init_core0_entry_area() {
+    fn init_core0_entry_area() -> (u64, u64) {
         let hv_cr3_0 = CORE0_HV_PML4.0.get() as u64;
         let pool_base = CORE0_PT_POOL.0.get() as u64;
         let backing_base = CORE0_ENTRY_BACKING.0.get() as u64;
@@ -316,10 +334,37 @@ mod boot {
         pt_mem.write_entry(hv_cr3_0, 0, encode_intermediate(boot_pdpt_hpa, false));
         pt_mem.set_live_count(hv_cr3_0, 1);
 
+        // Map the 4 KiB xAPIC MMIO page (0xFEE0_0000) supervisor-only, RW-, NX, PCD, PWT.
+        let lapic_pd_hpa = pt_mem
+            .alloc_zeroed_frame()
+            .expect("allocate LAPIC MMIO PD frame");
+        let lapic_pt_hpa = pt_mem
+            .alloc_zeroed_frame()
+            .expect("allocate LAPIC MMIO PT frame");
+        let lapic_pte = (LAPIC_DEFAULT_BASE & PTE_ADDR_MASK)
+            | PTE_PRESENT
+            | PTE_WRITABLE
+            | PTE_NX
+            | PTE_CACHE_DISABLE
+            | PTE_WRITE_THROUGH;
+        pt_mem.write_entry(lapic_pt_hpa, pt_index(LAPIC_DEFAULT_BASE), lapic_pte);
+        pt_mem.write_entry(
+            lapic_pd_hpa,
+            pd_index(LAPIC_DEFAULT_BASE),
+            encode_intermediate(lapic_pt_hpa, false),
+        );
+        // Safety: __boot_pdpt is a 4 KiB-aligned identity-mapped .bss table exclusively owned by core 0.
+        unsafe {
+            *(boot_pdpt_hpa as *mut u64).add(pdpt_index(LAPIC_DEFAULT_BASE)) =
+                encode_intermediate(lapic_pd_hpa, false);
+        }
+
         build_entry_area_tables(&mut pt_mem, hv_cr3_0, &frames)
             .expect("build core 0 entry area tables");
         verify_entry_area_invariants(&pt_mem, hv_cr3_0)
             .expect("verify core 0 entry area invariants");
+        let entry_area_pdpt_hpa =
+            pt_mem.read_entry(hv_cr3_0, cvm_hv::entry_area::ENTRY_AREA_PML4_INDEX) & PTE_ADDR_MASK;
 
         // Populate GDT, TSS64, IDT, and TrampolineMeta in core 0's backing frames.
         let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
@@ -372,15 +417,68 @@ mod boot {
             assert_eq!(mapped_meta.core_id, 0);
             assert_eq!(mapped_meta.saved_guest_rsp, 0);
         }
+
+        (hv_cr3_0, entry_area_pdpt_hpa)
+    }
+
+    fn init_core0_smp(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
+        let threads_per_core = verify_nosmt().expect("HV05 nosmt enforcement failed");
+        assert_eq!(threads_per_core, 1);
+
+        // Safety: running at CPL0 on a CPU with a Local APIC.
+        let apic_base = unsafe { read_apic_base_msr() };
+        assert!(
+            (apic_base & IA32_APIC_BASE_ENABLE) != 0,
+            "Local APIC must be enabled in IA32_APIC_BASE"
+        );
+        assert!(
+            (apic_base & IA32_APIC_BASE_X2APIC) == 0,
+            "expected xAPIC mode during BSP boot"
+        );
+        let mmio_base = apic_base & IA32_APIC_BASE_ADDR_MASK;
+        assert_eq!(mmio_base, LAPIC_DEFAULT_BASE);
+
+        // Safety: init_core0_entry_area mapped LAPIC_DEFAULT_BASE RW-, NX, PCD, PWT, U/S=0.
+        let lapic = unsafe { Lapic::from_mmio_base(mmio_base) };
+        let bsp_apic_id = u32::from(lapic.apic_id());
+        lapic.enable_svr(SVR_SPURIOUS_VECTOR);
+        assert!((lapic.read_reg(LAPIC_REG_SVR) & SVR_APIC_ENABLE) != 0);
+
+        let initial_ticks =
+            ns_to_lapic_ticks(HOST_QUANTUM_NS, 62_500_000).expect("valid quantum tick count");
+        // Program timer masked one-shot until HV07 installs the timer IDT handler.
+        lapic
+            .configure_timer(
+                DCR_DIV_BY_16,
+                LAPIC_TIMER_VECTOR,
+                TimerMode::OneShot,
+                true,
+                initial_ticks,
+            )
+            .expect("configure LAPIC timer");
+        assert_eq!(lapic.read_reg(LAPIC_REG_DCR) & 0x0B, DCR_DIV_BY_16);
+
+        // Safety: core 0 exclusively initializes slot 0 before Release publication.
+        unsafe {
+            let core0 = &mut (*PER_CORE_STATES.0.get())[0];
+            assert_eq!(core0.core_id, 0);
+            core0.configure(bsp_apic_id, hv_cr3_0, entry_area_pdpt_hpa);
+            core0.mark_online();
+            assert!(core0.is_online());
+            assert_eq!(core0.quantum_ns, HOST_QUANTUM_NS);
+        }
     }
 
     #[no_mangle]
     extern "C" fn kmain64(_start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
-        init_core0_entry_area();
+        let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
+        init_core0_smp(hv_cr3_0, entry_area_pdpt_hpa);
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }

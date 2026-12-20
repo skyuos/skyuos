@@ -111,7 +111,27 @@ _Pending._
 
 ## HV05
 
-_Pending._
+- Branch: `gemini/HV05-smp-bringup`
+- Scope:
+  - `crates/cvm-hv/src/lapic.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - Pure `#![no_std]` zero-heap xAPIC MMIO / x2APIC MSR constants and validators: `LAPIC_DEFAULT_BASE = 0xFEE0_0000`, `IA32_APIC_BASE_*`, `IA32_X2APIC_MSR_BASE = 0x800`, register offsets (`ID`, `VERSION`, `TPR`, `EOI`, `SVR`, `ESR`, `ICR_LOW`, `ICR_HIGH`, `LVT_TIMER`, `INITIAL_COUNT`, `CURRENT_COUNT`, `DCR`), `x2apic_msr_for_offset` (rejects unaligned, out-of-range, and `ICR_HIGH`), `SVR = 0x1FF` / `encode_svr`, `TimerMode` (`OneShot`, `Periodic`) / `encode_lvt_timer` (masked/unmasked), `DCR_DIV_BY_16 = 0x3` / `is_valid_dcr`, `encode_icr_high`, `encode_x2apic_icr`, `encode_init_icr` (assert/de-assert), `startup_page_from_phys` / `encode_sipi_icr` / `encode_sipi_icr_for_addr` (rejecting `startup_page >= 256`, unaligned, and `>= 1 MiB`), and overflow-safe `u128` `ns_to_lapic_ticks` (zero-freq and `u32::MAX` overflow guards).
+    - Bare-metal `cfg(all(target_arch = "x86_64", target_os = "none"))` `Lapic` handle (`from_mmio_base`, `read_reg`, `write_reg`, `apic_id`, `enable_svr`, `configure_timer`, `timer_current_count`, `send_eoi`, `wait_icr_idle`, `write_icr`, `send_init_sipi_sipi`) and `read_apic_base_msr`.
+  - `crates/cvm-hv/src/smp.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - Pure host-testable `nosmt` CPUID enforcement (`verify_nosmt_with`, `check_intel_topology_level`, `check_amd_threads_per_core`, `SmpError`): passes on `HTT == 0`; checks Intel leaf `0x1F` (preferred) / `0xB` level-type `1` (SMT) and AMD leaf `0x8000_001E` (`EBX[15:8] + 1`); rejects SMT > 1 with `SmpError::SmtEnabled`; fails closed on malformed/ambiguous nonzero leaf data (`SmpError::AmbiguousTopology`) without panicking.
+    - `#[repr(C, align(64))]` share-nothing `PerCoreState` (64 B, zero cross-core locks): `core_id`, `apic_id`, `online: AtomicBool`, `hv_cr3`, `entry_area_pdpt_hpa`, `timer_ticks: AtomicU64`, `quantum_ns` (default `HOST_QUANTUM_NS = 2_000_000`), in `[PerCoreState; MAX_CORES]` via `new_per_core_array()`. Reuses `crate::partition_map::MAX_CORES` (`64`) verbatim alongside `REF_CORES = 16` (§7.3) to avoid shadowing `HV02`'s constant.
+    - Bounded AP startup handshake (`ap_signal_online`, `wait_core_online` with `Release`/`Acquire`), `validate_trampoline_addr` (`< 1 MiB`, 4 KiB-aligned), and bare-metal `cpuid_count`, `verify_nosmt`, and `start_ap`.
+  - `crates/cvm-hv/src/lib.rs`: Exports and re-exports `lapic` and `smp`, adds `SMP_BANNER = "cvm-hv: smp core 0 ok"`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: Expands `CORE0_PT_POOL_FRAMES` (`8 -> 12`), maps the 4 KiB xAPIC MMIO frame (`0xFEE0_0000`) supervisor-only `RW-`, `NX`, `PCD`, `PWT` (`U/S = 0`) in `hv_cr3[0]`, verifies `nosmt`, enables `SVR` (`0x1FF`), configures the LAPIC timer masked one-shot (`DCR_DIV_BY_16`), initializes and publishes `PER_CORE_STATES[0]`, prints `cvm-hv: smp core 0 ok`, and exits QEMU with code `33`. Did not modify `scripts/run-qemu-hv.sh`.
+  - Host unit tests cover Intel `0xB`/`0x1F` SMT=1 pass & SMT=2 reject, AMD `0x8000_001E` SMT=1 pass & SMT=2 reject, `HTT == 0` pass, malformed/ambiguous fail-closed cases, `PerCoreState` 64-byte alignment/size/no-false-sharing, `online` Release/Acquire handshake and timeout, LAPIC `SVR`/`LVT_TIMER`/`DCR`/INIT/SIPI/x2APIC MSR encodings and bounds, and `ns_to_lapic_ticks` math/guards.
+- Gotchas:
+  - `partition_map::MAX_CORES` from `HV02` is `64` (`REF_TOTAL_CORES = 16`), so `smp.rs` reuses `partition_map::MAX_CORES` directly rather than defining a conflicting `MAX_CORES = 16`.
+  - `0xFEE0_0000` sits outside the 1 GiB boot identity map, so `hv_cr3[0]` maps that single 4 KiB page explicitly with `PCD | PWT | NX | RW | P` (`U/S = 0`).
+  - Under QEMU 8.2.2 TCG:
+    - `-cpu max` (1 vCPU, `scripts/run-qemu-hv.sh`): `HTT == 0`, passes and exits `33` with all three banners.
+    - `-cpu max -smp 2,cores=2,threads=1`: TCG identifies as `AuthenticAMD` without `topoext` support (leaf `0x8000_001E` empty while `HTT == 1`), so `verify_nosmt` intentionally fails closed with `AmbiguousTopology` (exit `35`).
+    - `-cpu Skylake-Client -smp 2,cores=2,threads=1`: passes and exits `33` with `cvm-hv: smp core 0 ok`.
+    - `-cpu Skylake-Client -smp 2,cores=1,threads=2`: rejects with `SmtEnabled { threads_per_core: 2 }` and exits `35`.
+  - Keep `scripts/run-qemu-hv.sh` untouched (owned by `HV06` / PR #30); AP bring-up over INIT-SIPI-SIPI is host-tested via `online` handshake + bare-metal `start_ap` helper without spinning on TCG AP wakeup in CI.
 
 ## HV06
 
