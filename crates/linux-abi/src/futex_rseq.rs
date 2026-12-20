@@ -815,12 +815,7 @@ where
                 cmp_val,
                 sched,
             )?;
-            let ret = if cmd == FUTEX_CMP_REQUEUE {
-                woken + requeued
-            } else {
-                woken
-            };
-            Ok(SyscallOutcome::Return(ret as u64))
+            Ok(SyscallOutcome::Return((woken + requeued) as u64))
         }
         _ => Err(Errno::ENOSYS),
     }
@@ -989,33 +984,36 @@ where
         return false;
     };
     if (cur & FUTEX_TID_MASK) == owner_tid {
-        // Atomically mark owner death and clear waiter hint before waking one waiter.
-        let new_val = (cur & !FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        // Atomically clear the dead owner TID, preserve FUTEX_WAITERS, and mark FUTEX_OWNER_DIED.
+        let had_waiters = (cur & FUTEX_WAITERS) != 0;
+        let new_val = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
         if write_user_u32(vm, asid, futex_addr, new_val).is_err() {
             return false;
         }
         report.marked_owner_died += 1;
-        let mut woken = futexes
-            .wake(
-                FutexKey::private(asid, futex_addr),
-                1,
-                FUTEX_BITSET_MATCH_ANY,
-                sched,
-            )
-            .unwrap_or(0);
-        if woken == 0 {
-            if let Some((backing_id, offset)) = resolve_shared(asid, futex_addr) {
-                woken = futexes
-                    .wake(
-                        FutexKey::shared(backing_id, offset),
-                        1,
-                        FUTEX_BITSET_MATCH_ANY,
-                        sched,
-                    )
-                    .unwrap_or(0);
+        if had_waiters {
+            let mut woken = futexes
+                .wake(
+                    FutexKey::private(asid, futex_addr),
+                    1,
+                    FUTEX_BITSET_MATCH_ANY,
+                    sched,
+                )
+                .unwrap_or(0);
+            if woken == 0 {
+                if let Some((backing_id, offset)) = resolve_shared(asid, futex_addr) {
+                    woken = futexes
+                        .wake(
+                            FutexKey::shared(backing_id, offset),
+                            1,
+                            FUTEX_BITSET_MATCH_ANY,
+                            sched,
+                        )
+                        .unwrap_or(0);
+                }
             }
+            report.woken_waiters += woken;
         }
-        report.woken_waiters += woken;
     }
     true
 }
@@ -1023,8 +1021,8 @@ where
 /// Walks a dying task's registered robust futex list using private futex keys.
 ///
 /// Bounded by [`ROBUST_LIST_LIMIT`] (`2048`), detects cycles, never panics on corrupt user
-/// pointers, sets [`FUTEX_OWNER_DIED`], clears [`FUTEX_WAITERS`], and wakes 1 waiter per
-/// dead-owned futex.
+/// pointers, transitions held locks to `(cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED`, and wakes
+/// 1 waiter when the prior [`FUTEX_WAITERS`] bit was set.
 pub fn walk_robust_list_on_exit<V: VmSpaceOps>(
     futexes: &mut FutexTable,
     vm: &mut V,
@@ -1724,7 +1722,7 @@ mod tests {
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x20)), 0);
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 1);
 
-        // Requeue (non-cmp) wakes t3 from dst_va and returns woken = 1.
+        // Non-CMP FUTEX_REQUEUE with 0 wakes and 1 moved waiter returns woken + requeued = 1.
         assert_eq!(
             sys_futex_with_resolver(
                 &mut futexes,
@@ -1734,9 +1732,31 @@ mod tests {
                 1,
                 dst_va,
                 FUTEX_REQUEUE,
+                0,
+                1,
+                va1,
+                0,
+                resolver,
+            ),
+            Ok(SyscallOutcome::Return(1))
+        );
+        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 0);
+        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x20)), 1);
+        assert_eq!(sched.task(t3).unwrap().state, TaskState::Blocked);
+
+        // Non-CMP FUTEX_REQUEUE wakes t3 from va1 and returns woken + requeued = 1.
+        assert_eq!(
+            sys_futex_with_resolver(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t4,
+                1,
+                va1,
+                FUTEX_REQUEUE,
                 1,
                 0,
-                va1,
+                dst_va,
                 0,
                 resolver,
             ),
@@ -1905,16 +1925,54 @@ mod tests {
                 aborted: false,
             }
         );
-        // FUTEX_OWNER_DIED set and FUTEX_WAITERS cleared on t1's lock; t2's lock untouched.
+        // Dead owner TID cleared, FUTEX_WAITERS preserved, and FUTEX_OWNER_DIED set; t2's lock untouched.
         assert_eq!(
             read_user_u32(frame.user_space(), 1, lock_va),
-            Ok(t1.get() | FUTEX_OWNER_DIED)
+            Ok(FUTEX_OWNER_DIED | FUTEX_WAITERS)
         );
         assert_eq!(
             read_user_u32(frame.user_space(), 1, other_lock_va),
             Ok(t2.get())
         );
         assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
+
+        // Without FUTEX_WAITERS set, exit still sets FUTEX_OWNER_DIED (TID cleared) without waking.
+        sys_set_robust_list(&mut task1, head_va, ROBUST_LIST_HEAD_SIZE).unwrap();
+        write_user_u32(frame.user_space_mut(), 1, lock_va, t1.get()).unwrap();
+        futexes
+            .wait(
+                &mut frame,
+                &mut sched,
+                t2,
+                1,
+                lock_va,
+                FutexKey::private(1, lock_va),
+                t1.get(),
+                FUTEX_BITSET_MATCH_ANY,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        let no_waiter_bit_report =
+            walk_robust_list_on_exit(&mut futexes, frame.user_space_mut(), &mut sched, &mut task1);
+        assert_eq!(no_waiter_bit_report.marked_owner_died, 1);
+        assert_eq!(no_waiter_bit_report.woken_waiters, 0);
+        assert_eq!(
+            read_user_u32(frame.user_space(), 1, lock_va),
+            Ok(FUTEX_OWNER_DIED)
+        );
+        assert_eq!(sched.task(t2).unwrap().state, TaskState::Blocked);
+        assert_eq!(
+            futexes.wake(
+                FutexKey::private(1, lock_va),
+                1,
+                FUTEX_BITSET_MATCH_ANY,
+                &mut sched,
+            ),
+            Ok(1)
+        );
+        let _ = futexes.take_wait_result(t2);
 
         // Cycle protection: node_va points to itself -> terminates immediately with aborted=true.
         sys_set_robust_list(&mut task1, head_va, ROBUST_LIST_HEAD_SIZE).unwrap();
@@ -2165,7 +2223,7 @@ mod tests {
         assert!(!pend_report.aborted);
         assert_eq!(
             read_user_u32(frame.user_space(), 1, pend_lock_va),
-            Ok(t1.get() | FUTEX_OWNER_DIED)
+            Ok(FUTEX_OWNER_DIED)
         );
 
         // Chain longer than ROBUST_LIST_LIMIT (2048) stops cleanly with `aborted = true`.
