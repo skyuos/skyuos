@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }

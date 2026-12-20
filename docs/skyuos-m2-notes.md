@@ -52,7 +52,19 @@ _Pending._
 
 ## HV02
 
-_Pending._
+- Branch: `gemini/HV02-static-partition-map`
+- Scope:
+  - `crates/cvm-hv/Cargo.toml`: Added `hv-abi = { path = "../hv-abi" }` dependency to reuse `LARGE_PAGE_SIZE`, `PAGE_SIZE`, `STATIC_DMA_ARENA_SIZE`, and `USER_VA_LIMIT`.
+  - `crates/cvm-hv/src/partition_map.rs` (exported from `crates/cvm-hv/src/lib.rs`): Pure safe `#![no_std]` zero-heap module defining:
+    - Reference constants: `MAX_AGENTS = 64`, `MAX_P0_WORKERS = 8`, `MAX_CORES = 64`, `MAX_PARTITIONS = 65`, `AGENT_PT_QUOTA_FRAMES = 2048`, `P0_PT_QUOTA_FRAMES = 2048`, `HV_CODE_DATA_SIZE = 8 MiB`, `SWIOTLB_DEFAULT_SIZE = 64 MiB`, `P0_DEFAULT_RAM_SIZE = 512 MiB`, `AGENT_FIXED_KERNEL_MEM = 16 MiB`, `AGENT_DMA_ARENA_SIZE = STATIC_DMA_ARENA_SIZE`.
+    - `HpaRange` (`end`, `is_empty`, `is_aligned_to`, `overlaps`, `contains_range`), `PartitionKind`, `PartitionSlice`, `PtFramePool` (`total_frames`), `PartitionMapError`, and `StaticPartitionMap`.
+    - `const fn StaticPartitionMap::reference_64_agent_layout(base_hpa)`: 16 cores (0–1 dedicated P0 workers, 2–15 round-robin across 64 agents), 8 MiB `hv_reserved`, 64 MiB `L0_SWIOTLB`, 520 MiB `pt_pool` (64 × 2048 + 2048 frames), 512 MiB Partition 0, and 64 × 1006 MiB agent slices (16 MiB kernel typed + 16 MiB DMA arena + 974 MiB user/cache untyped; 65,488 MiB total, fitting within 64 GiB with 48 MiB spare).
+    - `StaticPartitionMap::validate()` enforcing 2 MiB alignment / non-empty / non-overflowing ranges, full pairwise spatial HPA disjointness across `{hv_reserved, swiotlb, pt_pool, partitions[..]}`, Partition 0 at slot 0 with zero sub-slice fields, strictly increasing agent IDs in `1..=64` with no trailing populated slots, `hpa.len <= USER_VA_LIMIT`, agent sub-slice sizing and disjointness (`dma_offset` 2 MiB-aligned, non-overlapping `[0, kernel_typed_len)`, >= 2 MiB remaining for `user_untyped`), valid/unique P0 worker cores, agents barred from P0 dedicated cores, valid `p0_worker_id` routing, nonzero quotas, and `sum(pt_quota_frames) <= pt_pool.total_frames()`.
+    - Lookup helpers: `p0_slice`, `partition`, `agent_dma_hpa`, `worker_for_agent`, `worker_core`, `gpa_to_hpa`.
+  - Unit tests cover the §7.3 layout (including `hv_abi::BootInfo` cross-validation) and every rejection rule.
+- Gotchas:
+  - Rounding `(64 GiB - 1104 MiB) / 64` down to a 2 MiB multiple gives `1006 MiB`/agent (`974 MiB` usable payload after fixed 32 MiB kernel+DMA), matching §7.3 to the exact MiB.
+  - `validate()` uses a fixed stack array (`3 + MAX_PARTITIONS = 68` entries) for pairwise overlap checks so it stays `#![no_std]` with zero heap allocation.
 
 ## HV03
 

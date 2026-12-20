@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod page_table;
+pub mod partition_map;
 pub mod serial;
 
 pub use page_table::*;
