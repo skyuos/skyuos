@@ -16,6 +16,7 @@ pub mod machine;
 pub mod objset;
 pub mod stream;
 pub mod tree;
+pub mod txg;
 pub mod types;
 pub mod uberblock;
 
@@ -63,6 +64,7 @@ pub use stream::{
     STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_MAX_NLEVELS, STREAM_VERSION,
 };
 pub use tree::{read_object_block, read_verified_block, TreeError};
+pub use txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
 pub use uberblock::{
     open_newest_uberblock, write_uberblock_slot, ObjectType, PoolLayout, SnapshotError,
