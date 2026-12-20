@@ -1,7 +1,7 @@
 //! Value-passing [`FsOps`] filesystem interface over a single mounted SnapFS
 //! dataset (`docs/skyuos-design.md` §§4, 6.1–6.3).
 //!
-//! This module wraps [`Pool`], [`dir`], [`cow`], and [`tree`] into a clean
+//! This module wraps [`Pool`], [`dir`], [`crate::cow`], and [`crate::tree`] into a clean
 //! value-passing surface consumed by `linux-abi` (`LX06`) and host tools
 //! (`FS28`). Until `FS19` moves durability onto the intent log,
 //! [`FsOps::fsync`] commits a TXG through the four-phase `FS11` commit path
@@ -1452,7 +1452,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
 
     fn fsync(&mut self, handle: ObjHandle, now_ns: u64) -> Result<TxgCommitResult, FsError> {
         self.pool.ensure_clean().map_err(FsError::from)?;
-        let _ = self.read_checked(handle)?;
+        let _ = self.read_checked_mut(handle)?;
         self.commit_now(now_ns)
     }
 
@@ -2284,5 +2284,20 @@ mod tests {
         assert!(err.is_io_error());
         assert_eq!(fs.volume_state(), VolumeState::Failed);
         assert_eq!(fs.sync(51), Err(FsError::VolumeFailed));
+    }
+
+    #[test]
+    fn fsync_meta_dnode_read_io_error_poisons_volume() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let meta_blk = fs.pool().objset().meta_dnode().root_bp.offset_blocks;
+        assert!(!meta_blk.is_hole());
+        fs.pool_mut().cache_mut().clear_unpinned();
+        fs.io_mut().fail_read_block = Some(meta_blk);
+        let err = fs.fsync(root, 60).unwrap_err();
+        assert!(err.is_io_error());
+        assert_eq!(fs.volume_state(), VolumeState::Failed);
+        fs.io_mut().clear_faults();
+        assert_eq!(fs.sync(61), Err(FsError::VolumeFailed));
     }
 }
