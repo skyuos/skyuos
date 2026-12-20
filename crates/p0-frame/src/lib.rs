@@ -655,6 +655,18 @@ mod tests {
         }
 
         #[test]
+        fn mock_staging_len_rejects_isize_max_without_panicking() {
+            assert_eq!(
+                mock::MockArenaView::with_staging_len(isize::MAX as usize).err(),
+                Some(FrameError::InvalidRange)
+            );
+            assert_eq!(
+                mock::MockArenaView::with_staging_len(0).err(),
+                Some(FrameError::InvalidRange)
+            );
+        }
+
+        #[test]
         fn mock_p0_frame_supports_sparse_partition_ids() {
             let mut frame = mock::MockP0Frame::with_partition_ids(0, &[1, 3], 4096).unwrap();
             assert_eq!(frame.agent_count(), 2);

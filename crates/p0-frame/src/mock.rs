@@ -63,8 +63,16 @@ impl MockArenaView {
     }
 
     fn with_len_unchecked_cap(len: usize) -> Result<Self, FrameError> {
-        let word_count = len.div_ceil(4);
-        let mut storage = Vec::with_capacity(word_count);
+        let word_size = core::mem::size_of::<AtomicU32>();
+        let word_count = len.div_ceil(word_size);
+        let max_words = isize::MAX as usize / word_size;
+        if word_count > max_words {
+            return Err(FrameError::InvalidRange);
+        }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(word_count)
+            .map_err(|_| FrameError::NoMemory)?;
         for _ in 0..word_count {
             storage.push(AtomicU32::new(0));
         }
