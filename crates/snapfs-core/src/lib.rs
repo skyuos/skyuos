@@ -3,10 +3,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod blkptr;
 pub mod block_io;
 pub mod machine;
 pub mod types;
 
+pub use blkptr::{
+    BlkPtr, BlkPtrError, Compression, BLKPTRS_PER_INDIRECT, BLKPTR_LEN, FLAG_COMPRESSION_MASK,
+    FLAG_LEVEL_MASK, FLAG_LEVEL_SHIFT, FLAG_OBJ_TYPE_SHIFT, FLAG_RESERVED_MASK, MAX_LEVEL,
+    MAX_PHYS_LEN_SECTORS,
+};
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
