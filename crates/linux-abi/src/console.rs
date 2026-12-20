@@ -327,18 +327,76 @@ pub fn sys_write_stdio<F: VerifiedFrame>(
     )
 }
 
+/// Maps console-ring [`FrameError`] values to syscall [`Errno`] values.
+///
+/// Corrupt ring cursors ([`FrameError::InvalidState`]) map to [`Errno::EIO`] rather than
+/// [`Errno::EAGAIN`] because retrying cannot repair an invalid header.
+fn map_ring_err(err: FrameError) -> Errno {
+    match err {
+        FrameError::InvalidState => Errno::EIO,
+        other => Errno::from(other),
+    }
+}
+
+/// Waits cooperatively until [`CONSOLE_RING`] has at least one free byte, notifying Partition 0
+/// when configured and honoring the design §4.2 event-masking invariant.
+fn wait_for_console_space<F, P>(
+    frame: &mut F,
+    writer: &ConsoleRingWriter,
+    on_preempt_point: &mut P,
+) -> Result<usize, Errno>
+where
+    F: VerifiedFrame,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+{
+    loop {
+        if let Some(mask) = writer.notify_mask() {
+            frame.dma_notify(mask);
+        }
+        frame.set_events_masked(false);
+        let events = frame.take_pending_events();
+        if let Err(err) = on_preempt_point(frame, events) {
+            frame.set_events_masked(true);
+            return Err(err);
+        }
+        // Re-check after unmasking/preemption so we never halt past an already-drained tail.
+        match writer.free_bytes(frame.dma_region()) {
+            Ok(free) if free > 0 => {
+                frame.set_events_masked(true);
+                return Ok(free);
+            }
+            Err(err) => {
+                frame.set_events_masked(true);
+                return Err(map_ring_err(err));
+            }
+            Ok(_) => {
+                frame.halt_until_event();
+                frame.set_events_masked(true);
+            }
+        }
+        match writer.free_bytes(frame.dma_region()) {
+            Ok(free) if free > 0 => return Ok(free),
+            Err(err) => return Err(map_ring_err(err)),
+            Ok(_) => {}
+        }
+    }
+}
+
 /// Handles `write(fd, buf_va, len)` for console stdout/stderr streams, copying user memory via
 /// [`copy_from_user_chunked`] (design §4.2).
 ///
 /// - Validates `fd` is an open writable [`OfdKind::Stdout`] or [`OfdKind::Stderr`] descriptor
 ///   ([`Errno::EBADF`] otherwise).
 /// - Validates `[buf_va, buf_va + len)` with [`validate_user_range`] ([`Errno::EFAULT`]).
-/// - Returns `Ok(0)` for `len == 0`.
+/// - Returns `Ok(0)` strictly for `len == 0` (even when the ring is full).
 /// - When the console ring is full (`free == 0`), returns `Err(Errno::EAGAIN)` if `O_NONBLOCK` is
-///   set on the open file description, or `Ok(0)` (non-blocking partial count) otherwise.
+///   set on the open file description; otherwise notifies Partition 0 (if configured) and
+///   cooperatively waits/yields via `on_preempt_point` + [`VerifiedFrame::halt_until_event`] until
+///   `tail` advances or `on_preempt_point` returns an error (e.g., [`Errno::EINTR`]).
+/// - Maps corrupt ring cursors ([`FrameError::InvalidState`]) to [`Errno::EIO`].
 /// - Copies at most `min(len, free)` bytes (bounded by [`CONSOLE_RING_DATA_LEN`]) into a heap
 ///   scratch buffer allocated with `try_reserve_exact`, publishes them to [`CONSOLE_RING`], and
-///   returns the number of bytes written.
+///   returns a positive byte count written.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_write_stdio_with_preempt<F, P>(
     frame: &mut F,
@@ -348,7 +406,7 @@ pub fn sys_write_stdio_with_preempt<F, P>(
     fd: i32,
     buf_va: u64,
     len: usize,
-    on_preempt_point: P,
+    mut on_preempt_point: P,
 ) -> Result<u64, Errno>
 where
     F: VerifiedFrame,
@@ -360,26 +418,43 @@ where
         return Ok(0);
     }
 
-    let free = writer.free_bytes(frame.dma_region()).map_err(Errno::from)?;
-    let to_copy = len.min(free);
-    if to_copy == 0 {
-        return if nonblock { Err(Errno::EAGAIN) } else { Ok(0) };
+    let mut free = writer
+        .free_bytes(frame.dma_region())
+        .map_err(map_ring_err)?;
+    if free == 0 {
+        if nonblock {
+            return Err(Errno::EAGAIN);
+        }
+        free = wait_for_console_space(frame, writer, &mut on_preempt_point)?;
     }
 
+    let to_copy = len.min(free);
     let mut scratch = Vec::new();
     scratch
         .try_reserve_exact(to_copy)
         .map_err(|_| Errno::ENOMEM)?;
     scratch.resize(to_copy, 0);
 
-    copy_from_user_chunked(frame, task.asid(), buf_va, &mut scratch, on_preempt_point)?;
-    let written = writer
-        .write_to_frame(frame, &scratch)
-        .map_err(Errno::from)?;
-    if written == 0 && nonblock {
-        return Err(Errno::EAGAIN);
+    copy_from_user_chunked(
+        frame,
+        task.asid(),
+        buf_va,
+        &mut scratch,
+        &mut on_preempt_point,
+    )?;
+
+    loop {
+        let written = writer
+            .write_to_frame(frame, &scratch)
+            .map_err(map_ring_err)?;
+        if written > 0 {
+            return Ok(written as u64);
+        }
+        if nonblock {
+            return Err(Errno::EAGAIN);
+        }
+        let _ = wait_for_console_space(frame, writer, &mut on_preempt_point)?;
     }
-    Ok(written as u64)
 }
 
 /// Handles `writev(fd, iov_va, iovcnt)` for console stdout/stderr streams using a no-op preemption
@@ -407,11 +482,15 @@ pub fn sys_writev_stdio<F: VerifiedFrame>(
 /// - Validates `fd` is open, writable, and stdout/stderr ([`Errno::EBADF`]).
 /// - Rejects `iovcnt < 0` or `iovcnt > UIO_MAXIOV` with [`Errno::EINVAL`].
 /// - Rejects a total `iov_len` sum exceeding `i64::MAX` with [`Errno::EINVAL`] before writing.
-/// - Skips zero-length [`IoVec`] entries.
-/// - On a partial ring fill, stops and returns the byte count written so far (or `EAGAIN` if
-///   `total_written == 0` and `O_NONBLOCK` is set).
-/// - If a user-copy or preemption error occurs after bytes have already been written, returns
-///   `Ok(total_written)` matching POSIX/Linux short-write behavior.
+/// - Skips zero-length [`IoVec`] entries, returning `Ok(0)` strictly when `iovcnt == 0` or every
+///   `iov_len` is `0`.
+/// - When the ring is full with `total_written == 0`, returns `Err(Errno::EAGAIN)` if `O_NONBLOCK`
+///   is set; otherwise notifies Partition 0 (if configured) and waits cooperatively until `tail`
+///   advances or `on_preempt_point` returns an error (e.g., [`Errno::EINTR`]).
+/// - Maps corrupt ring cursors ([`FrameError::InvalidState`]) to [`Errno::EIO`] (or returns
+///   `Ok(total_written)` if bytes were already written).
+/// - On a partial ring fill after writing `> 0` bytes, or if a user-copy or preemption error
+///   occurs after writing `> 0` bytes, stops and returns `Ok(total_written)`.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_writev_stdio_with_preempt<F, P>(
     frame: &mut F,
@@ -473,24 +552,24 @@ where
         if iov.iov_len == 0 {
             continue;
         }
-        let free = match writer.free_bytes(frame.dma_region()) {
+        let mut free = match writer.free_bytes(frame.dma_region()) {
             Ok(f) => f,
             Err(err) => {
                 return if total_written > 0 {
                     Ok(total_written)
                 } else {
-                    Err(Errno::from(err))
+                    Err(map_ring_err(err))
                 };
             }
         };
         if free == 0 {
-            return if total_written > 0 {
-                Ok(total_written)
-            } else if nonblock {
-                Err(Errno::EAGAIN)
-            } else {
-                Ok(0)
-            };
+            if total_written > 0 {
+                return Ok(total_written);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            free = wait_for_console_space(frame, writer, &mut on_preempt_point)?;
         }
 
         let iov_len = usize::try_from(iov.iov_len).unwrap_or(usize::MAX);
@@ -528,14 +607,25 @@ where
             };
         }
 
-        let written = match writer.write_to_frame(frame, &scratch[..to_copy]) {
-            Ok(n) => n,
-            Err(err) => {
-                return if total_written > 0 {
-                    Ok(total_written)
-                } else {
-                    Err(Errno::from(err))
-                };
+        let written = loop {
+            match writer.write_to_frame(frame, &scratch[..to_copy]) {
+                Ok(n) if n > 0 => break n,
+                Ok(_) => {
+                    if total_written > 0 {
+                        return Ok(total_written);
+                    }
+                    if nonblock {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let _ = wait_for_console_space(frame, writer, &mut on_preempt_point)?;
+                }
+                Err(err) => {
+                    return if total_written > 0 {
+                        Ok(total_written)
+                    } else {
+                        Err(map_ring_err(err))
+                    };
+                }
             }
         };
         total_written = total_written.saturating_add(written as u64);
@@ -545,9 +635,6 @@ where
         }
     }
 
-    if total_written == 0 && nonblock {
-        return Err(Errno::EAGAIN);
-    }
     Ok(total_written)
 }
 
@@ -906,16 +993,45 @@ mod tests {
         assert_eq!(writer.free_bytes(frame.dma_region()).unwrap(), 0);
         frame.clear_dma_notifies();
 
-        // Ring is full: blocking default returns Ok(0) without notifying.
+        // Ring is full: len == 0 still returns Ok(0) without notifying.
         assert_eq!(
-            sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, va, 5).unwrap(),
+            sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, va, 0).unwrap(),
             0
         );
         assert!(frame.recorded_dma_notifies().is_empty());
 
-        // With O_NONBLOCK enabled via fcntl, full ring returns Err(EAGAIN).
+        // Ring is full: blocking write notifies, unmasks, calls preempt callback, and propagates
+        // EINTR while restoring events_masked = true instead of returning Ok(0).
+        frame.set_events_masked(true);
+        let mut saw_unmasked = false;
+        assert_eq!(
+            sys_write_stdio_with_preempt(
+                &mut frame,
+                &task,
+                &fds,
+                &writer,
+                STDOUT_FD,
+                va,
+                5,
+                |f, _| {
+                    saw_unmasked = !f.events_masked();
+                    Err(Errno::EINTR)
+                },
+            ),
+            Err(Errno::EINTR)
+        );
+        assert!(saw_unmasked);
+        assert!(frame.events_masked());
+        assert_eq!(frame.recorded_dma_notifies(), &[TEST_NOTIFY_MASK]);
+        frame.clear_dma_notifies();
+
+        // With O_NONBLOCK enabled via fcntl, full ring returns Err(EAGAIN) and len == 0 stays Ok(0).
         fds.fcntl(STDOUT_FD, F_SETFL, u64::from(O_NONBLOCK))
             .unwrap();
+        assert_eq!(
+            sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, va, 0).unwrap(),
+            0
+        );
         assert_eq!(
             sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, va, 5),
             Err(Errno::EAGAIN)
@@ -940,7 +1056,7 @@ mod tests {
             &big[..CONSOLE_RING_DATA_LEN]
         );
 
-        // Corrupt tail causing used > CONSOLE_RING_DATA_LEN fails with InvalidState / EAGAIN.
+        // Corrupt tail causing used > CONSOLE_RING_DATA_LEN fails with InvalidState / EIO.
         frame
             .dma_region()
             .store_u32_release(CONSOLE_HEAD_OFF, (CONSOLE_RING_DATA_LEN + 1) as u32)
@@ -955,7 +1071,7 @@ mod tests {
         );
         assert_eq!(
             sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, va, 1),
-            Err(Errno::EAGAIN)
+            Err(Errno::EIO)
         );
 
         // Truncated DMA region returns OutOfBounds cleanly.
@@ -1397,5 +1513,282 @@ mod tests {
         assert_eq!(drain_ring(frame.dma_region()), b"hello init\n");
         let (_, _, valid, status) = read_header(frame.dma_region());
         assert_eq!((valid, status), (1, 1));
+    }
+
+    struct DrainingFrame {
+        inner: MockFrame,
+        drained: Vec<Vec<u8>>,
+        drain_on_halt: usize,
+        saw_unmasked_on_halt: bool,
+    }
+
+    impl DrainingFrame {
+        fn new(drain_on_halt: usize) -> Self {
+            Self {
+                inner: MockFrame::default(),
+                drained: Vec::new(),
+                drain_on_halt,
+                saw_unmasked_on_halt: false,
+            }
+        }
+    }
+
+    impl VerifiedFrame for DrainingFrame {
+        type UserSpace = <MockFrame as VerifiedFrame>::UserSpace;
+        type DmaRegion = <MockFrame as VerifiedFrame>::DmaRegion;
+
+        fn boot_info(&self) -> &hv_abi::BootInfo {
+            self.inner.boot_info()
+        }
+
+        fn user_space(&self) -> &Self::UserSpace {
+            self.inner.user_space()
+        }
+
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            self.inner.user_space_mut()
+        }
+
+        fn dma_region(&self) -> &Self::DmaRegion {
+            self.inner.dma_region()
+        }
+
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            self.inner.dma_region_mut()
+        }
+
+        fn take_pending_events(&mut self) -> EventMask {
+            self.inner.take_pending_events()
+        }
+
+        fn set_events_masked(&mut self, masked: bool) {
+            self.inner.set_events_masked(masked);
+        }
+
+        fn dma_notify(&mut self, dev_queue_mask: u32) {
+            self.inner.dma_notify(dev_queue_mask);
+        }
+
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns);
+        }
+
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+
+        fn wall_clock_ns(&self) -> u64 {
+            self.inner.wall_clock_ns()
+        }
+
+        fn halt_until_event(&mut self) {
+            self.saw_unmasked_on_halt = !self.inner.events_masked();
+            self.inner.halt_until_event();
+            if self.inner.halt_count() >= self.drain_on_halt {
+                let bytes = drain_ring(self.inner.dma_region());
+                if !bytes.is_empty() {
+                    self.drained.push(bytes);
+                }
+            }
+        }
+
+        fn ack_snapshot_commit(&mut self, ack: &hv_abi::SnapAck) -> Result<(), FrameError> {
+            self.inner.ack_snapshot_commit(ack)
+        }
+    }
+
+    #[test]
+    fn blocking_write_and_writev_wait_for_consumer_drain() {
+        let mut frame = DrainingFrame::new(2);
+        frame.set_events_masked(true);
+        let (ram_base, _) = frame.user_space().untyped_ram_range();
+        let iov_va = 0x4000_0000u64;
+        let data_va = 0x4000_1000u64;
+        map_rw(&mut frame.inner, 1, iov_va, ram_base);
+        map_rw(&mut frame.inner, 1, data_va, ram_base + PAGE_SIZE);
+        frame
+            .user_space_mut()
+            .copy_to_user(1, data_va, b"after-drain!")
+            .unwrap();
+        frame
+            .user_space_mut()
+            .copy_to_user(1, data_va + 32, b"part1-")
+            .unwrap();
+        frame
+            .user_space_mut()
+            .copy_to_user(1, data_va + 48, b"part2")
+            .unwrap();
+
+        let mut fds = FDTable::default();
+        init_stdio_fds(&mut fds).unwrap();
+        let task = test_task(1, 1);
+        let writer = ConsoleRingWriter::with_notify_mask(TEST_NOTIFY_MASK);
+
+        // Fill the ring completely.
+        let filler = vec![b'F'; CONSOLE_RING_DATA_LEN];
+        assert_eq!(
+            writer.write_to_frame(&mut frame, &filler).unwrap(),
+            CONSOLE_RING_DATA_LEN
+        );
+        frame.inner.clear_dma_notifies();
+
+        // Blocking write halts twice until DrainingFrame drains the ring, then writes all bytes.
+        let n = sys_write_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, data_va, 12).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(frame.inner.halt_count(), 2);
+        assert!(frame.saw_unmasked_on_halt);
+        assert!(frame.inner.events_masked());
+        assert_eq!(
+            frame.inner.recorded_dma_notifies(),
+            &[TEST_NOTIFY_MASK, TEST_NOTIFY_MASK, TEST_NOTIFY_MASK]
+        );
+        assert_eq!(frame.drained, vec![filler.clone()]);
+        assert_eq!(drain_ring(frame.dma_region()), b"after-drain!");
+
+        // Re-fill ring completely and test blocking writev.
+        assert_eq!(
+            writer.write_to_frame(&mut frame, &filler).unwrap(),
+            CONSOLE_RING_DATA_LEN
+        );
+        frame.inner.clear_dma_notifies();
+        frame.drained.clear();
+        frame.drain_on_halt = frame.inner.halt_count() + 1;
+
+        let iovs = [
+            IoVec {
+                iov_base: data_va + 32,
+                iov_len: 6,
+            },
+            IoVec {
+                iov_base: data_va + 48,
+                iov_len: 5,
+            },
+        ];
+        write_iovecs(&mut frame.inner, 1, iov_va, &iovs);
+
+        let nv = sys_writev_stdio(&mut frame, &task, &fds, &writer, STDERR_FD, iov_va, 2).unwrap();
+        assert_eq!(nv, 11);
+        assert!(frame.inner.events_masked());
+        assert_eq!(frame.drained, vec![filler]);
+        assert_eq!(drain_ring(frame.dma_region()), b"part1-part2");
+    }
+
+    #[test]
+    fn blocking_writev_preempt_drain_eintr_nonblock_empty_and_corrupt_eio() {
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        let (ram_base, _) = frame.user_space().untyped_ram_range();
+        let iov_va = 0x4100_0000u64;
+        let data_va = 0x4100_1000u64;
+        map_rw(&mut frame, 1, iov_va, ram_base);
+        map_rw(&mut frame, 1, data_va, ram_base + PAGE_SIZE);
+        frame
+            .user_space_mut()
+            .copy_to_user(1, data_va, b"hello")
+            .unwrap();
+        frame
+            .user_space_mut()
+            .copy_to_user(1, data_va + 16, b"world")
+            .unwrap();
+
+        let mut fds = FDTable::default();
+        init_stdio_fds(&mut fds).unwrap();
+        let task = test_task(1, 1);
+        let writer = ConsoleRingWriter::with_notify_mask(TEST_NOTIFY_MASK);
+
+        let iovs = [
+            IoVec {
+                iov_base: data_va,
+                iov_len: 5,
+            },
+            IoVec {
+                iov_base: data_va + 16,
+                iov_len: 5,
+            },
+        ];
+        write_iovecs(&mut frame, 1, iov_va, &iovs);
+
+        // Fill ring completely.
+        let filler = vec![b'Z'; CONSOLE_RING_DATA_LEN];
+        writer.write_to_frame(&mut frame, &filler).unwrap();
+        frame.clear_dma_notifies();
+
+        // All-zero iovecs still return Ok(0) even when the ring is full.
+        let zero_iovs = [IoVec {
+            iov_base: 0,
+            iov_len: 0,
+        }];
+        write_iovecs(&mut frame, 1, iov_va + 64, &zero_iovs);
+        assert_eq!(
+            sys_writev_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, iov_va + 64, 1).unwrap(),
+            0
+        );
+        assert!(frame.recorded_dma_notifies().is_empty());
+
+        // Preempt callback drains tail before halt: halt_until_event is never called.
+        let mut saw_unmasked = false;
+        let written = sys_writev_stdio_with_preempt(
+            &mut frame,
+            &task,
+            &fds,
+            &writer,
+            STDOUT_FD,
+            iov_va,
+            2,
+            |f, _| {
+                saw_unmasked = !f.events_masked();
+                let _ = drain_ring(f.dma_region());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 10);
+        assert!(saw_unmasked);
+        assert!(frame.events_masked());
+        assert_eq!(frame.halt_count(), 0);
+        assert_eq!(drain_ring(frame.dma_region()), b"helloworld");
+
+        // Re-fill ring: blocking writev interrupted by EINTR restores event mask.
+        writer.write_to_frame(&mut frame, &filler).unwrap();
+        assert_eq!(
+            sys_writev_stdio_with_preempt(
+                &mut frame,
+                &task,
+                &fds,
+                &writer,
+                STDOUT_FD,
+                iov_va,
+                2,
+                |_, _| Err(Errno::EINTR),
+            ),
+            Err(Errno::EINTR)
+        );
+        assert!(frame.events_masked());
+
+        // O_NONBLOCK writev on full ring returns EAGAIN; all-zero iov_len stays Ok(0).
+        fds.fcntl(STDOUT_FD, F_SETFL, u64::from(O_NONBLOCK))
+            .unwrap();
+        assert_eq!(
+            sys_writev_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, iov_va + 64, 1).unwrap(),
+            0
+        );
+        assert_eq!(
+            sys_writev_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, iov_va, 2),
+            Err(Errno::EAGAIN)
+        );
+
+        // Corrupt ring cursors return EIO on writev.
+        frame
+            .dma_region()
+            .store_u32_release(CONSOLE_HEAD_OFF, (CONSOLE_RING_DATA_LEN + 1) as u32)
+            .unwrap();
+        frame
+            .dma_region()
+            .store_u32_release(CONSOLE_TAIL_OFF, 0)
+            .unwrap();
+        assert_eq!(
+            sys_writev_stdio(&mut frame, &task, &fds, &writer, STDOUT_FD, iov_va, 2),
+            Err(Errno::EIO)
+        );
     }
 }
