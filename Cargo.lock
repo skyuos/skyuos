@@ -65,6 +65,9 @@ dependencies = [
 [[package]]
 name = "cvm-hv"
 version = "0.1.0"
+dependencies = [
+ "hv-abi",
+]
 
 [[package]]
 name = "find-msvc-tools"
