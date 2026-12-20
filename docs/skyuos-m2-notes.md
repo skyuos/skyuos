@@ -498,4 +498,20 @@ _Pending._
 
 ## IT01
 
-_Pending._
+- Branch: `gemini/IT01-virtio-loopback`
+- Scope:
+  - `crates/partition0-io/Cargo.toml`: Added workspace path `[dev-dependencies]` on `snapfs-core` and `virtio-guest` (no external crates; `Cargo.lock` updated with workspace-internal edges only). Reused existing `p0-frame` `mock` feature (`MockArenaView`, `Arc<Vec<AtomicU32>>`) so both guest and Partition 0 endpoints share one zero-`unsafe` 16 MiB `[STATIC_DMA_ARENA]` buffer without needing `frame-mock`.
+  - `crates/partition0-io/tests/virtio_loopback.rs` (`#![forbid(unsafe_code)]`, 7 integration tests, zero production code changes):
+    - `blk_read_write_batch_and_flush_deferred_ordering`: `VirtioBlk` <-> `BlkBackend` over non-zero `VolumeExtent::start_sector = 128` covering single R/W, multi-request scatter-gather `write_batch`/`read_batch` (>64 KiB split across slots) with out-of-order reverse completion, and `FLUSH` deferred completion ordering (`used.idx` held until `on_upstream_complete` fires).
+    - `blk_ioerr_unsupp_out_of_extent_and_boundary_checks`: async/sync `IOERR` and `UNSUPP` propagation, truncated upstream read payload -> `IOERR`, partial error drain in `read_batch`, P0-side out-of-extent rejection (zero upstream I/O), guest-side out-of-bounds/unaligned rejection (zero ring traffic), and clean slot recovery with zero leaks.
+    - `blk_loopback_wraps_past_256_requests`: 300 write/read cycles (600 requests, wrapping past the 256-slot split ring) verifying byte integrity and zero leaks.
+    - `net_tx_rx_64k_tokens_offload_checks_drops_and_token_generation`: `VirtioNetDevice` <-> `VirtioNetBackend` covering plain, TCP/UDP `NEEDS_CSUM`, 16 KiB `GSO_TCPV4`, and max-size 64 KiB (`12 + 65_524`) tokens; all four §7.1 `IO10` rejection checks plus raw-injected missing `NEEDS_CSUM`, invalid upstream RX dropped before popping a guest RX descriptor, oversized `65_525`-byte RX payload (`BufferTooSmall` -> `InvalidUsedLength`), `num_buffers = 2` guest rejection, zero slot leaks, and linear `RxToken` OOB read guard + generation advancement across repost/reuse.
+    - `net_bidirectional_tcp_mss_clamping`: bidirectional SYN (even-aligned) and SYN-ACK (odd `NOP`-aligned) clamping verified against full RFC 1071 TCP checksums, `NEEDS_CSUM` partial checksum preservation, RX `DATA_VALID`, and `mss <= ext_mss` no-op in both directions.
+    - `event_idx_wakeup_sleep_and_full_65536_wraparound`: `SplitRing` <-> `DeviceSplitRing` `EVENT_IDX` wakeup/sleep and `recheck_used_event_before_halt` across 600 round-trips plus full `65_536`-entry unchecked wrap-around saturation regression verifying both guest `publish_avail_and_should_notify` and P0 `flush_used_notifications` still force a wakeup.
+    - `cross_ring_isolation_blk_and_net_concurrent`: verifies pairwise disjointness of all 6 canonical `hv_abi` ring/data regions and runs block write + net TX (plain, `GSO_TCPV4`, SYN) + net RX (plain, max 64 KiB, SYN-ACK) concurrently in flight on the same shared arena, checking byte integrity, strict `EV_VIRTIO_BLK` / `EV_VIRTIO_NET` event isolation, and quiesced `VirtioNetDevice::reset` leaving block ring/data untouched (plus raw missing-`NEEDS_CSUM` TX rejection).
+- Findings / Gotchas:
+  - **No guest↔P0 integration bugs found**; all 11 safe crates remain `#![forbid(unsafe_code)]` with zero production changes.
+  - **`need_event` parameter order:** `virtio_guest::need_event(event_idx, new_idx, old_idx)` and `partition0_io::need_event(new_idx, old_idx, event_idx)` differ in parameter order, but both implement the identical Virtio 1.2 §2.7.10 expression and every internal call site matches its own signature.
+  - **Max RX frame length asymmetry:** `partition0-io::net_backend` permits `NET_MAX_PACKET_SIZE = 65_536` (`MAX_NET_FRAME_LEN = 65_548`), whereas `virtio-guest::net` caps L3 payloads at `NET_MAX_PAYLOAD_LEN = 65_524` (`12 + 65_524 = 65_536`). A `65_525`-byte upstream RX payload is rejected cleanly by P0 with `NetDropReason::BufferTooSmall` (`used.len = 0`), and the guest returns `NetError::InvalidUsedLength { observed: 0 }` with zero slot leak.
+  - **`num_buffers` on RX:** `partition0-io::net_backend` forwards `hdr.num_buffers` verbatim without rejecting `> 1`; `virtio-guest::net` rejects `num_buffers > 1` with `NetError::InvalidNumBuffers` and frees the slot cleanly.
+

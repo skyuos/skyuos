@@ -21,3 +21,5 @@ zeroize = { version = "1", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
 p0-frame = { path = "../p0-frame", features = ["mock"] }
+snapfs-core = { path = "../snapfs-core" }
+virtio-guest = { path = "../virtio-guest" }
