@@ -343,8 +343,9 @@ impl fmt::Display for OfdId {
 /// Default backing handle kind stored inside an [`OpenFileDesc`].
 ///
 /// [`FDTable`] is generic over `H = OfdKind`, so downstream subsystems (`LX06`, `LX07`, `LX08`,
-/// `LX13`, `LX14`, `LX15`, `LX19`) can either reference external objects via [`OfdKind::Custom`]
-/// or instantiate `FDTable<MyHandle>` directly without modifying `FDTable`.
+/// `LX13`, `LX14`, `LX15`, `LX19`) can either use typed variants ([`OfdKind::Pipe`],
+/// [`OfdKind::EventFd`]), reference external objects via [`OfdKind::Custom`], or instantiate
+/// `FDTable<MyHandle>` directly without modifying `FDTable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfdKind {
     /// Standard input stream.
@@ -353,6 +354,10 @@ pub enum OfdKind {
     Stdout,
     /// Standard error stream.
     Stderr,
+    /// Anonymous pipe object managed by [`crate::pipe::PipeTable`].
+    Pipe(ObjectId),
+    /// Linux `eventfd` counter object managed by [`crate::eventfd::EventFdTable`].
+    EventFd(ObjectId),
     /// Opaque identifier referencing a backing kernel object managed outside [`FDTable`].
     Custom(ObjectId),
 }

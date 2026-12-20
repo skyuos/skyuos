@@ -12,8 +12,8 @@ use crate::fd_table::{
 };
 use crate::scheduler::Scheduler;
 use crate::wait_queue::{
-    IoResult, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, WaitQueue, WaitQueueId,
-    WaitQueueIdAlloc, WakeSummary, WatcherId,
+    IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, WaitQueue,
+    WaitQueueId, WaitQueueIdAlloc, WaitQueueKind, WakeSummary, WatcherId,
 };
 
 /// Default pipe ring-buffer capacity matching Linux's 16-page default (`65_536` bytes).
@@ -598,7 +598,7 @@ impl PipeTable {
         Self {
             pipes: BTreeMap::new(),
             object_ids: ObjectIdAlloc::new(),
-            queue_ids: WaitQueueIdAlloc::new(),
+            queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity: DEFAULT_PIPE_CAPACITY,
         }
     }
@@ -611,13 +611,14 @@ impl PipeTable {
         Ok(Self {
             pipes: BTreeMap::new(),
             object_ids: ObjectIdAlloc::new(),
-            queue_ids: WaitQueueIdAlloc::new(),
+            queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity,
         })
     }
 
     /// Creates an empty [`PipeTable`] with explicit starting [`ObjectId`] and [`WaitQueueId`]
-    /// counters so multiple tables can share a single [`FDTable`] without ID overlap.
+    /// counters so multiple [`PipeTable`] instances can share a single [`FDTable`] or `epoll`
+    /// registry without ID overlap.
     pub const fn with_id_offsets(
         object_start: u64,
         queue_start: u64,
@@ -629,7 +630,7 @@ impl PipeTable {
         Ok(Self {
             pipes: BTreeMap::new(),
             object_ids: ObjectIdAlloc::starting_at(object_start),
-            queue_ids: WaitQueueIdAlloc::starting_at(queue_start),
+            queue_ids: WaitQueueIdAlloc::for_kind_starting_at(WaitQueueKind::Pipe, queue_start),
             default_capacity,
         })
     }
@@ -664,15 +665,18 @@ impl PipeTable {
         self.pipe2_with_capacity(fds, id, self.default_capacity, flags)
     }
 
-    /// Like [`Self::pipe2`], allocating the [`ObjectId`] from a caller-provided shared allocator.
+    /// Like [`Self::pipe2`], allocating both the [`ObjectId`] and both [`WaitQueueId`]s from a
+    /// caller-provided shared [`IpcIdAlloc`] bundle.
     pub fn pipe2_with_alloc(
         &mut self,
         fds: &mut FDTable,
-        alloc: &mut ObjectIdAlloc,
+        alloc: &mut IpcIdAlloc,
         flags: u32,
     ) -> Result<[i32; 2], Errno> {
-        let id = alloc.next_id()?;
-        self.pipe2_with_capacity(fds, id, self.default_capacity, flags)
+        let id = alloc.next_object_id()?;
+        let read_qid = alloc.next_queue_id(WaitQueueKind::Pipe)?;
+        let write_qid = alloc.next_queue_id(WaitQueueKind::Pipe)?;
+        self.pipe2_with_ids(fds, id, read_qid, write_qid, self.default_capacity, flags)
     }
 
     /// Like [`Self::pipe2`], using an explicit [`ObjectId`].
@@ -693,12 +697,24 @@ impl PipeTable {
         capacity: usize,
         flags: u32,
     ) -> Result<[i32; 2], Errno> {
+        let read_qid = self.queue_ids.next_id()?;
+        let write_qid = self.queue_ids.next_id()?;
+        self.pipe2_with_ids(fds, id, read_qid, write_qid, capacity, flags)
+    }
+
+    fn pipe2_with_ids(
+        &mut self,
+        fds: &mut FDTable,
+        id: ObjectId,
+        read_qid: WaitQueueId,
+        write_qid: WaitQueueId,
+        capacity: usize,
+        flags: u32,
+    ) -> Result<[i32; 2], Errno> {
         let parsed = validate_pipe_flags(flags)?;
         if self.pipes.contains_key(&id) {
             return Err(Errno::EEXIST);
         }
-        let read_qid = self.queue_ids.next_id()?;
-        let write_qid = self.queue_ids.next_id()?;
         let direct = parsed.contains(OpenFlags::DIRECT);
         let pipe = Pipe::with_capacity(capacity, read_qid, write_qid, direct)?;
 
@@ -708,8 +724,8 @@ impl PipeTable {
             FdFlags::EMPTY
         };
         let status = parsed.status_flags();
-        let read_ofd = OpenFileDesc::new(OfdKind::Custom(id), OpenFlags::RDONLY | status);
-        let write_ofd = OpenFileDesc::new(OfdKind::Custom(id), OpenFlags::WRONLY | status);
+        let read_ofd = OpenFileDesc::new(OfdKind::Pipe(id), OpenFlags::RDONLY | status);
+        let write_ofd = OpenFileDesc::new(OfdKind::Pipe(id), OpenFlags::WRONLY | status);
 
         let rfd = fds.alloc(read_ofd, fd_flags)?;
         let wfd = match fds.alloc(write_ofd, fd_flags) {
@@ -730,7 +746,7 @@ impl PipeTable {
     /// Intra-process `dup`/`dup2`/`dup3` share the same [`OpenFileDesc`] inside [`FDTable`] and
     /// do not need to call this method.
     pub fn retain_ofd(&mut self, ofd: &OpenFileDesc) -> Result<(), Errno> {
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::Pipe(id) = ofd.kind else {
             return Err(Errno::EINVAL);
         };
         let pipe = self.pipes.get_mut(&id).ok_or(Errno::EBADF)?;
@@ -769,7 +785,7 @@ impl PipeTable {
         scheduler: &mut Scheduler,
         hook: &mut H,
     ) -> Option<WakeSummary> {
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::Pipe(id) = ofd.kind else {
             return None;
         };
         let mut summary = WakeSummary::empty();
@@ -798,6 +814,8 @@ impl PipeTable {
 
     /// Closes `fd` in `fds` and releases the underlying pipe end only when the last descriptor
     /// sharing that open file description closes.
+    ///
+    /// Returns [`Errno::EINVAL`] without closing `fd` if it does not refer to a pipe in this table.
     pub fn close_fd(
         &mut self,
         fds: &mut FDTable,
@@ -816,6 +834,7 @@ impl PipeTable {
         scheduler: &mut Scheduler,
         hook: &mut H,
     ) -> Result<Option<WakeSummary>, Errno> {
+        let _ = self.lookup_fd(fds, fd)?;
         let Some(closed_ofd) = fds.close(fd)? else {
             return Ok(None);
         };
@@ -1037,7 +1056,7 @@ impl PipeTable {
 
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::Pipe(id) = ofd.kind else {
             return Err(Errno::EINVAL);
         };
         if !self.pipes.contains_key(&id) {

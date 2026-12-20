@@ -9,8 +9,8 @@ use crate::fd_table::{
 };
 use crate::scheduler::Scheduler;
 use crate::wait_queue::{
-    IoResult, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, WaitQueue, WaitQueueId,
-    WaitQueueIdAlloc, WakeSummary, WatcherId,
+    IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, WaitQueue,
+    WaitQueueId, WaitQueueIdAlloc, WaitQueueKind, WakeSummary, WatcherId,
 };
 
 /// `eventfd2` flag: semaphore-like read semantics (decrement by 1 instead of draining to 0).
@@ -363,17 +363,18 @@ impl EventFdTable {
         Self {
             eventfds: BTreeMap::new(),
             object_ids: ObjectIdAlloc::new(),
-            queue_ids: WaitQueueIdAlloc::new(),
+            queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::EventFd),
         }
     }
 
     /// Creates an empty [`EventFdTable`] with explicit starting [`ObjectId`] and [`WaitQueueId`]
-    /// counters so multiple tables can share a single [`FDTable`] without ID overlap.
+    /// counters so multiple [`EventFdTable`] instances can share a single [`FDTable`] or `epoll`
+    /// registry without ID overlap.
     pub const fn with_id_offsets(object_start: u64, queue_start: u64) -> Self {
         Self {
             eventfds: BTreeMap::new(),
             object_ids: ObjectIdAlloc::starting_at(object_start),
-            queue_ids: WaitQueueIdAlloc::starting_at(queue_start),
+            queue_ids: WaitQueueIdAlloc::for_kind_starting_at(WaitQueueKind::EventFd, queue_start),
         }
     }
 
@@ -406,17 +407,18 @@ impl EventFdTable {
         self.eventfd2_with_id(fds, id, initval, flags)
     }
 
-    /// Like [`Self::eventfd2`], allocating the [`ObjectId`] from a caller-provided shared
-    /// allocator.
+    /// Like [`Self::eventfd2`], allocating both the [`ObjectId`] and [`WaitQueueId`] from a
+    /// caller-provided shared [`IpcIdAlloc`] bundle.
     pub fn eventfd2_with_alloc(
         &mut self,
         fds: &mut FDTable,
-        alloc: &mut ObjectIdAlloc,
+        alloc: &mut IpcIdAlloc,
         initval: u32,
         flags: u32,
     ) -> Result<i32, Errno> {
-        let id = alloc.next_id()?;
-        self.eventfd2_with_id(fds, id, initval, flags)
+        let id = alloc.next_object_id()?;
+        let qid = alloc.next_queue_id(WaitQueueKind::EventFd)?;
+        self.eventfd2_with_ids(fds, id, qid, initval, flags)
     }
 
     /// Like [`Self::eventfd2`], using an explicit [`ObjectId`].
@@ -427,13 +429,24 @@ impl EventFdTable {
         initval: u32,
         flags: u32,
     ) -> Result<i32, Errno> {
+        let qid = self.queue_ids.next_id()?;
+        self.eventfd2_with_ids(fds, id, qid, initval, flags)
+    }
+
+    fn eventfd2_with_ids(
+        &mut self,
+        fds: &mut FDTable,
+        id: ObjectId,
+        qid: WaitQueueId,
+        initval: u32,
+        flags: u32,
+    ) -> Result<i32, Errno> {
         let parsed = validate_eventfd_flags(flags)?;
         if self.eventfds.contains_key(&id) {
             return Err(Errno::EEXIST);
         }
-        let qid = self.queue_ids.next_id()?;
         let efd = EventFd::new(initval, parsed.semaphore, qid);
-        let ofd = OpenFileDesc::new(OfdKind::Custom(id), parsed.open_flags());
+        let ofd = OpenFileDesc::new(OfdKind::EventFd(id), parsed.open_flags());
         let fd = fds.alloc(ofd, parsed.fd_flags())?;
         self.eventfds.insert(id, efd);
         Ok(fd)
@@ -442,7 +455,7 @@ impl EventFdTable {
     /// Retains the `eventfd` referenced by an [`OpenFileDesc`] duplicated across processes
     /// (e.g. during `fork`).
     pub fn retain_ofd(&mut self, ofd: &OpenFileDesc) -> Result<(), Errno> {
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::EventFd(id) = ofd.kind else {
             return Err(Errno::EINVAL);
         };
         let efd = self.eventfds.get_mut(&id).ok_or(Errno::EBADF)?;
@@ -452,7 +465,7 @@ impl EventFdTable {
     /// Releases the `eventfd` referenced by a fully-closed [`OpenFileDesc`], removing it when its
     /// reference count reaches `0`. Returns `true` if the underlying [`EventFd`] was destroyed.
     pub fn release_ofd(&mut self, ofd: &OpenFileDesc) -> bool {
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::EventFd(id) = ofd.kind else {
             return false;
         };
         let remove = match self.eventfds.get_mut(&id) {
@@ -467,7 +480,11 @@ impl EventFdTable {
 
     /// Closes `fd` in `fds` and releases the underlying `eventfd` only when the last descriptor
     /// sharing that open file description closes.
+    ///
+    /// Returns [`Errno::EINVAL`] without closing `fd` if it does not refer to an `eventfd` in this
+    /// table.
     pub fn close_fd(&mut self, fds: &mut FDTable, fd: i32) -> Result<bool, Errno> {
+        let _ = self.lookup_fd(fds, fd)?;
         let Some(closed_ofd) = fds.close(fd)? else {
             return Ok(false);
         };
@@ -648,7 +665,7 @@ impl EventFdTable {
 
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
-        let OfdKind::Custom(id) = ofd.kind else {
+        let OfdKind::EventFd(id) = ofd.kind else {
             return Err(Errno::EINVAL);
         };
         if !self.eventfds.contains_key(&id) {
@@ -858,27 +875,116 @@ mod tests {
     }
 
     #[test]
-    fn shared_object_id_alloc_isolates_pipe_and_eventfd_tables() {
-        let mut alloc = ObjectIdAlloc::new();
+    fn default_constructors_isolate_pipe_and_eventfd_and_queue_ids() {
         let mut fds = FDTable::new(8);
         let mut pipes = PipeTable::new();
         let mut efds = EventFdTable::new();
+        let mut sched = Scheduler::default();
 
-        let [rfd, wfd] = pipes
-            .pipe2_with_alloc(&mut fds, &mut alloc, O_NONBLOCK)
-            .unwrap();
-        let efd = efds
-            .eventfd2_with_alloc(&mut fds, &mut alloc, 1, EFD_NONBLOCK)
-            .unwrap();
+        // Both tables start at ObjectId(1), so typed OfdKind and WaitQueueKind must keep them distinct.
+        let [rfd, wfd] = pipes.pipe2(&mut fds, O_NONBLOCK).unwrap();
+        let efd = efds.eventfd2(&mut fds, 1, EFD_NONBLOCK).unwrap();
+
+        assert_eq!(fds.get(rfd).unwrap().kind, OfdKind::Pipe(ObjectId::new(1)));
+        assert_eq!(fds.get(wfd).unwrap().kind, OfdKind::Pipe(ObjectId::new(1)));
+        assert_eq!(
+            fds.get(efd).unwrap().kind,
+            OfdKind::EventFd(ObjectId::new(1))
+        );
+
+        let r_qid = pipes.wait_queue_for_fd(&fds, rfd).unwrap().id();
+        let w_qid = pipes.wait_queue_for_fd(&fds, wfd).unwrap().id();
+        let e_qid = efds.wait_queue_for_fd(&fds, efd).unwrap().id();
+        assert_eq!(r_qid.kind(), WaitQueueKind::Pipe);
+        assert_eq!(w_qid.kind(), WaitQueueKind::Pipe);
+        assert_eq!(e_qid.kind(), WaitQueueKind::EventFd);
+        assert_ne!(r_qid, e_qid);
+        assert_ne!(w_qid, e_qid);
+        assert_ne!(r_qid, w_qid);
 
         let mut buf = [0u8; 8];
+        let watcher = WatcherId::new(9);
+        // Cross-table operations on eventfd via PipeTable fail without mutating fds or pipe state.
         assert_eq!(pipes.read_fd(&fds, efd, &mut buf), Err(Errno::EINVAL));
+        assert_eq!(
+            pipes.write_fd(&fds, efd, &1u64.to_le_bytes()),
+            Err(crate::pipe::PipeWriteError::from_errno(Errno::EINVAL))
+        );
+        assert_eq!(pipes.readiness_for_fd(&fds, efd), Err(Errno::EINVAL));
+        assert_eq!(
+            pipes.attach_watcher(&fds, efd, watcher, PollEvents::IN),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(pipes.detach_watcher(&fds, efd, watcher), Err(Errno::EINVAL));
+        assert_eq!(pipes.retain_ofd(fds.get(efd).unwrap()), Err(Errno::EINVAL));
+        assert_eq!(pipes.release_ofd(fds.get(efd).unwrap(), &mut sched), None);
+        assert_eq!(
+            pipes.close_fd(&mut fds, efd, &mut sched),
+            Err(Errno::EINVAL)
+        );
+        assert!(fds.is_open(efd));
+
+        // Cross-table operations on pipe via EventFdTable fail without mutating fds or eventfd state.
         assert_eq!(efds.read_fd(&fds, rfd, &mut buf), Err(Errno::EINVAL));
         assert_eq!(
             efds.write_fd(&fds, wfd, &1u64.to_le_bytes()),
             Err(Errno::EINVAL)
         );
+        assert_eq!(efds.readiness_for_fd(&fds, rfd), Err(Errno::EINVAL));
+        assert_eq!(
+            efds.attach_watcher(&fds, rfd, watcher, PollEvents::IN),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(efds.detach_watcher(&fds, rfd, watcher), Err(Errno::EINVAL));
+        assert_eq!(efds.retain_ofd(fds.get(rfd).unwrap()), Err(Errno::EINVAL));
+        assert!(!efds.release_ofd(fds.get(rfd).unwrap()));
+        assert_eq!(efds.close_fd(&mut fds, rfd), Err(Errno::EINVAL));
+        assert!(fds.is_open(rfd));
+
+        // Original objects remain fully usable.
         assert_eq!(efds.read_fd(&fds, efd, &mut buf), Ok(8));
         assert_eq!(u64::from_le_bytes(buf), 1);
+        assert_eq!(pipes.write_fd(&fds, wfd, b"ok"), Ok(2));
+        assert_eq!(pipes.read_fd(&fds, rfd, &mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"ok");
+    }
+
+    #[test]
+    fn shared_ipc_id_alloc_assigns_unique_object_and_queue_ids() {
+        let mut alloc = IpcIdAlloc::new();
+        let mut fds = FDTable::new(16);
+        let mut pipes_a = PipeTable::new();
+        let mut pipes_b = PipeTable::new();
+        let mut efds = EventFdTable::new();
+
+        let [r1, w1] = pipes_a
+            .pipe2_with_alloc(&mut fds, &mut alloc, O_NONBLOCK)
+            .unwrap();
+        let [r2, w2] = pipes_b
+            .pipe2_with_alloc(&mut fds, &mut alloc, O_NONBLOCK)
+            .unwrap();
+        let e1 = efds
+            .eventfd2_with_alloc(&mut fds, &mut alloc, 7, EFD_NONBLOCK)
+            .unwrap();
+
+        let OfdKind::Pipe(p1_id) = fds.get(r1).unwrap().kind else {
+            panic!("expected Pipe");
+        };
+        let OfdKind::Pipe(p2_id) = fds.get(r2).unwrap().kind else {
+            panic!("expected Pipe");
+        };
+        let OfdKind::EventFd(e1_id) = fds.get(e1).unwrap().kind else {
+            panic!("expected EventFd");
+        };
+        assert_eq!((p1_id.get(), p2_id.get(), e1_id.get()), (1, 2, 3));
+
+        let qids = [
+            pipes_a.wait_queue_for_fd(&fds, r1).unwrap().id().get(),
+            pipes_a.wait_queue_for_fd(&fds, w1).unwrap().id().get(),
+            pipes_b.wait_queue_for_fd(&fds, r2).unwrap().id().get(),
+            pipes_b.wait_queue_for_fd(&fds, w2).unwrap().id().get(),
+            efds.wait_queue_for_fd(&fds, e1).unwrap().id().get(),
+        ];
+        assert_eq!(qids, [1, 2, 3, 4, 5]);
     }
 }

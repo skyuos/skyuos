@@ -184,26 +184,68 @@ impl BitAndAssign for PollEvents {
     }
 }
 
-/// Identifier for a shared [`WaitQueue`] attached to an I/O object (pipe, eventfd, socket, etc.).
-#[repr(transparent)]
+/// Subsystem namespace for a [`WaitQueueId`] so independent tables never collide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WaitQueueId(u64);
+pub enum WaitQueueKind {
+    /// Anonymous pipe read/write wait queue (`LX13`).
+    Pipe,
+    /// `eventfd` wait queue (`LX13`).
+    EventFd,
+    /// Socket wait queue (`LX15`).
+    Socket,
+    /// `epoll` instance wait queue (`LX14`).
+    Epoll,
+    /// Custom or externally assigned wait queue.
+    Custom,
+}
+
+impl fmt::Display for WaitQueueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pipe => f.write_str("pipe"),
+            Self::EventFd => f.write_str("eventfd"),
+            Self::Socket => f.write_str("socket"),
+            Self::Epoll => f.write_str("epoll"),
+            Self::Custom => f.write_str("custom"),
+        }
+    }
+}
+
+/// Identifier for a shared [`WaitQueue`] attached to an I/O object (pipe, eventfd, socket, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WaitQueueId {
+    kind: WaitQueueKind,
+    raw: u64,
+}
 
 impl WaitQueueId {
-    /// Wraps a raw `u64` queue identifier.
+    /// Wraps a raw `u64` queue identifier in the [`WaitQueueKind::Custom`] namespace.
     pub const fn new(raw: u64) -> Self {
-        Self(raw)
+        Self {
+            kind: WaitQueueKind::Custom,
+            raw,
+        }
     }
 
-    /// Returns the underlying `u64` identifier.
+    /// Wraps a raw `u64` queue identifier in an explicit [`WaitQueueKind`] namespace.
+    pub const fn with_kind(kind: WaitQueueKind, raw: u64) -> Self {
+        Self { kind, raw }
+    }
+
+    /// Returns the subsystem namespace of this identifier.
+    pub const fn kind(self) -> WaitQueueKind {
+        self.kind
+    }
+
+    /// Returns the underlying `u64` counter value within its namespace.
     pub const fn get(self) -> u64 {
-        self.0
+        self.raw
     }
 }
 
 impl fmt::Display for WaitQueueId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}:{}", self.kind, self.raw)
     }
 }
 
@@ -263,9 +305,10 @@ impl ObjectIdAlloc {
     }
 }
 
-/// Monotonic allocator for [`WaitQueueId`] values.
+/// Monotonic allocator for [`WaitQueueId`] values tagged with a [`WaitQueueKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitQueueIdAlloc {
+    kind: WaitQueueKind,
     next: Option<u64>,
 }
 
@@ -276,21 +319,88 @@ impl Default for WaitQueueIdAlloc {
 }
 
 impl WaitQueueIdAlloc {
-    /// Creates an allocator starting at `WaitQueueId(1)`.
+    /// Creates an allocator starting at `WaitQueueId::with_kind(WaitQueueKind::Custom, 1)`.
     pub const fn new() -> Self {
-        Self { next: Some(1) }
+        Self::for_kind(WaitQueueKind::Custom)
     }
 
-    /// Creates an allocator starting at `start`.
+    /// Creates an allocator for a specific [`WaitQueueKind`] starting at `1`.
+    pub const fn for_kind(kind: WaitQueueKind) -> Self {
+        Self {
+            kind,
+            next: Some(1),
+        }
+    }
+
+    /// Creates an allocator in the [`WaitQueueKind::Custom`] namespace starting at `start`.
     pub const fn starting_at(start: u64) -> Self {
-        Self { next: Some(start) }
+        Self::for_kind_starting_at(WaitQueueKind::Custom, start)
+    }
+
+    /// Creates an allocator for `kind` starting at `start`.
+    pub const fn for_kind_starting_at(kind: WaitQueueKind, start: u64) -> Self {
+        Self {
+            kind,
+            next: Some(start),
+        }
+    }
+
+    /// Returns the [`WaitQueueKind`] assigned to allocated IDs.
+    pub const fn kind(&self) -> WaitQueueKind {
+        self.kind
     }
 
     /// Allocates the next unique [`WaitQueueId`], returning [`Errno::ENOMEM`] on `u64` exhaustion.
     pub fn next_id(&mut self) -> Result<WaitQueueId, Errno> {
         let id = self.next.ok_or(Errno::ENOMEM)?;
         self.next = id.checked_add(1);
-        Ok(WaitQueueId::new(id))
+        Ok(WaitQueueId::with_kind(self.kind, id))
+    }
+}
+
+/// Shared allocator bundle issuing globally unique [`ObjectId`] and [`WaitQueueId`] values
+/// across multiple tables (including multiple instances of the same subsystem) sharing one
+/// `FDTable` or `epoll` registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpcIdAlloc {
+    object_ids: ObjectIdAlloc,
+    queue_next: Option<u64>,
+}
+
+impl Default for IpcIdAlloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IpcIdAlloc {
+    /// Creates a shared allocator starting both object and wait-queue counters at `1`.
+    pub const fn new() -> Self {
+        Self {
+            object_ids: ObjectIdAlloc::new(),
+            queue_next: Some(1),
+        }
+    }
+
+    /// Creates a shared allocator with explicit starting object and wait-queue counters.
+    pub const fn starting_at(object_start: u64, queue_start: u64) -> Self {
+        Self {
+            object_ids: ObjectIdAlloc::starting_at(object_start),
+            queue_next: Some(queue_start),
+        }
+    }
+
+    /// Allocates the next unique [`ObjectId`], returning [`Errno::ENOMEM`] on `u64` exhaustion.
+    pub fn next_object_id(&mut self) -> Result<ObjectId, Errno> {
+        self.object_ids.next_id()
+    }
+
+    /// Allocates the next unique [`WaitQueueId`] tagged with `kind`, returning [`Errno::ENOMEM`]
+    /// on `u64` exhaustion.
+    pub fn next_queue_id(&mut self, kind: WaitQueueKind) -> Result<WaitQueueId, Errno> {
+        let raw = self.queue_next.ok_or(Errno::ENOMEM)?;
+        self.queue_next = raw.checked_add(1);
+        Ok(WaitQueueId::with_kind(kind, raw))
     }
 }
 
@@ -735,5 +845,21 @@ mod tests {
         let mut qalloc = WaitQueueIdAlloc::starting_at(u64::MAX);
         assert_eq!(qalloc.next_id(), Ok(WaitQueueId::new(u64::MAX)));
         assert_eq!(qalloc.next_id(), Err(Errno::ENOMEM));
+
+        let mut ialloc = IpcIdAlloc::starting_at(u64::MAX, u64::MAX);
+        assert_eq!(ialloc.next_object_id(), Ok(ObjectId::new(u64::MAX)));
+        assert_eq!(ialloc.next_object_id(), Err(Errno::ENOMEM));
+        assert_eq!(
+            ialloc.next_queue_id(WaitQueueKind::Pipe),
+            Ok(WaitQueueId::with_kind(WaitQueueKind::Pipe, u64::MAX))
+        );
+        assert_eq!(
+            ialloc.next_queue_id(WaitQueueKind::EventFd),
+            Err(Errno::ENOMEM)
+        );
+        assert_ne!(
+            WaitQueueId::with_kind(WaitQueueKind::Pipe, 1),
+            WaitQueueId::with_kind(WaitQueueKind::EventFd, 1)
+        );
     }
 }

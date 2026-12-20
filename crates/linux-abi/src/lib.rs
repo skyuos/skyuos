@@ -50,10 +50,10 @@ pub use user_copy::{
 };
 pub use vm_mappings::{MmapFlags, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, USER_MMAP_MIN};
 pub use wait_queue::{
-    IoResult, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, ReadyNotification,
-    ReadyWatcher, WaitQueue, WaitQueueId, WaitQueueIdAlloc, Waiter, WakeSummary, WatcherId,
-    POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI, POLLRDBAND, POLLRDHUP, POLLRDNORM,
-    POLLWRBAND, POLLWRNORM,
+    IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook,
+    ReadyNotification, ReadyWatcher, WaitQueue, WaitQueueId, WaitQueueIdAlloc, WaitQueueKind,
+    Waiter, WakeSummary, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI,
+    POLLRDBAND, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 
 #[cfg(test)]
