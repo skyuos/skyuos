@@ -10,7 +10,19 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## CK01
 
-_Pending._
+- Branch: `gemini/CK01-manifest-types`
+- Scope (`crates/ckpt-types`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`):
+  - `Cargo.toml`: added `blake3 = { version = "1", default-features = false }` (verified zero-`std` compilation for `x86_64-unknown-none`; normal dep closure: `blake3`, `arrayvec`, `cfg-if`, `constant_time_eq`, `cpufeatures`).
+  - `src/manifest.rs`: constants (`MANIFEST_MAGIC = *b"SKYUMAN1"`, `MANIFEST_VERSION = 1`, `LINEAGE_ID_LEN = 16`, `DIGEST_128_LEN = 16`, `DIGEST_256_LEN = 32`, `MAX_OBJECT_KEY_LEN = 1024`, `MAX_PACKS = 4096`), `ManifestId` (`as_bytes`, `from_bytes`, `From<[u8; 32]>`), `ObjectRef` (`validate` rejects empty keys, keys over `MAX_OBJECT_KEY_LEN`, and NUL bytes), `CheckpointManifest` matching `docs/skyuos-design.md` §6.5, and `ManifestError` (`Display` + `core::error::Error`).
+  - Canonical deterministic little-endian codec: `encode`, strict `decode` (checks magic, version, truncation, trailing bytes, `base` tag in `{0, 1}`, UTF-8, key validity, `seq == 0` iff `base.is_none()`, `packs.len() <= MAX_PACKS`, overflow), and `manifest_id` (`BLAKE3-256` of canonical encoding).
+  - `src/lib.rs`: re-exports manifest types/constants and adds 14 unit tests covering full/incremental round-trips (empty & multi-pack), wire layout, `manifest_id` determinism and field mutation sensitivity, and every `ManifestError` case (including truncation at every byte boundary and `pack_count = u32::MAX`).
+  - `crates/snapfs-core` untouched (`FS23` wires `ckpt-types` into stream headers later).
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p ckpt-types`
+  - `CARGO_BUILD_JOBS=2 cargo check -p ckpt-types --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p ckpt-types --no-deps --locked`
 
 ## CK02
 
