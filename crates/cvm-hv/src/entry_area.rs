@@ -956,6 +956,14 @@ pub enum EntryAreaError {
         actual_writable: bool,
         actual_nx: bool,
     },
+    /// An intermediate entry (`PML4E`/`PDPTE`/`PDE`) lacks `WRITABLE` or sets `NX`,
+    /// which would override effective permissions of the mixed entry-area subtree.
+    WrongParentPermissions {
+        level: &'static str,
+        vaddr: u64,
+        actual_writable: bool,
+        actual_nx: bool,
+    },
 }
 
 /// Expected slot classification inside the single 2 MiB entry-area `PT`.
@@ -1004,7 +1012,8 @@ const fn expected_pt_slot(idx: usize) -> SlotExpectation {
 
 /// Verifies all hardware page-table invariants for [`ENTRY_AREA_VA`] in `root_hpa`:
 ///
-/// - `PML4[511]`, `PDPT[511]`, and `PD[0]` are present, non-huge, and supervisor-only (`U/S = 0`).
+/// - `PML4[511]`, `PDPT[511]`, and `PD[0]` are present, non-huge, supervisor-only
+///   (`U/S = 0`), `WRITABLE`, and `!NX` so leaf entries control effective R-X / R-- / RW-.
 /// - Trampoline (`+0x0000`) is `R-X` (`!writable && !nx`).
 /// - GDT/TSS (`+0x1000`) and IDT (`+0x2000`) are `R--` (`!writable && nx`).
 /// - `TrampolineMeta` (`+0x3000`) and all 6 stacks are `RW-` (`writable && nx`).
@@ -1019,55 +1028,13 @@ pub fn verify_entry_area_invariants<M: PageTableMemory>(
     }
 
     let pml4e = PageTableEntry(mem.read_entry(root_hpa, ENTRY_AREA_PML4_INDEX));
-    if !pml4e.is_present() {
-        return Err(EntryAreaError::MissingPml4Entry);
-    }
-    if pml4e.is_user() {
-        return Err(EntryAreaError::UnexpectedUserBit {
-            level: "PML4",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
-    if pml4e.is_huge() {
-        return Err(EntryAreaError::UnexpectedHugeBit {
-            level: "PML4",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
+    verify_parent_entry(pml4e, "PML4", EntryAreaError::MissingPml4Entry)?;
 
     let pdpte = PageTableEntry(mem.read_entry(pml4e.addr(), ENTRY_AREA_PDPT_INDEX));
-    if !pdpte.is_present() {
-        return Err(EntryAreaError::MissingPdptEntry);
-    }
-    if pdpte.is_user() {
-        return Err(EntryAreaError::UnexpectedUserBit {
-            level: "PDPT",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
-    if pdpte.is_huge() {
-        return Err(EntryAreaError::UnexpectedHugeBit {
-            level: "PDPT",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
+    verify_parent_entry(pdpte, "PDPT", EntryAreaError::MissingPdptEntry)?;
 
     let pde = PageTableEntry(mem.read_entry(pdpte.addr(), ENTRY_AREA_PD_INDEX));
-    if !pde.is_present() {
-        return Err(EntryAreaError::MissingPdEntry);
-    }
-    if pde.is_user() {
-        return Err(EntryAreaError::UnexpectedUserBit {
-            level: "PD",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
-    if pde.is_huge() {
-        return Err(EntryAreaError::UnexpectedHugeBit {
-            level: "PD",
-            vaddr: ENTRY_AREA_VA,
-        });
-    }
+    verify_parent_entry(pde, "PD", EntryAreaError::MissingPdEntry)?;
 
     let pt_hpa = pde.addr();
     for idx in 0..ENTRIES_PER_TABLE {
@@ -1112,6 +1079,39 @@ pub fn verify_entry_area_invariants<M: PageTableMemory>(
         }
     }
 
+    Ok(())
+}
+
+const fn verify_parent_entry(
+    entry: PageTableEntry,
+    level: &'static str,
+    missing_err: EntryAreaError,
+) -> Result<(), EntryAreaError> {
+    if !entry.is_present() {
+        return Err(missing_err);
+    }
+    if entry.is_user() {
+        return Err(EntryAreaError::UnexpectedUserBit {
+            level,
+            vaddr: ENTRY_AREA_VA,
+        });
+    }
+    if entry.is_huge() {
+        return Err(EntryAreaError::UnexpectedHugeBit {
+            level,
+            vaddr: ENTRY_AREA_VA,
+        });
+    }
+    let actual_writable = entry.is_writable();
+    let actual_nx = entry.is_nx();
+    if !actual_writable || actual_nx {
+        return Err(EntryAreaError::WrongParentPermissions {
+            level,
+            vaddr: ENTRY_AREA_VA,
+            actual_writable,
+            actual_nx,
+        });
+    }
     Ok(())
 }
 
@@ -1596,6 +1596,39 @@ mod tests {
             })
         );
         mem.write_entry(root, ENTRY_AREA_PML4_INDEX, orig_pml4);
+
+        // Flip PTE_NX on and PTE_WRITABLE off at every parent level (PML4E, PDPTE, PDE).
+        for (level, table_hpa, idx) in [
+            ("PML4", root, ENTRY_AREA_PML4_INDEX),
+            ("PDPT", pdpt, ENTRY_AREA_PDPT_INDEX),
+            ("PD", pd, ENTRY_AREA_PD_INDEX),
+        ] {
+            let orig = mem.read_entry(table_hpa, idx);
+
+            mem.write_entry(table_hpa, idx, orig | PTE_NX);
+            assert_eq!(
+                verify_entry_area_invariants(&mem, root),
+                Err(EntryAreaError::WrongParentPermissions {
+                    level,
+                    vaddr: ENTRY_AREA_VA,
+                    actual_writable: true,
+                    actual_nx: true,
+                })
+            );
+
+            mem.write_entry(table_hpa, idx, orig & !PTE_WRITABLE);
+            assert_eq!(
+                verify_entry_area_invariants(&mem, root),
+                Err(EntryAreaError::WrongParentPermissions {
+                    level,
+                    vaddr: ENTRY_AREA_VA,
+                    actual_writable: false,
+                    actual_nx: false,
+                })
+            );
+
+            mem.write_entry(table_hpa, idx, orig);
+        }
 
         assert_eq!(verify_entry_area_invariants(&mem, root), Ok(()));
     }

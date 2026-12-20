@@ -132,7 +132,7 @@ pub unsafe fn reload_segments(code_sel: u16, data_sel: u16) {
         "mov ss, {data:x}",
         code = in(reg) u64::from(code_sel),
         data = in(reg) data_sel,
-        tmp = lateout(reg) _,
+        tmp = out(reg) _,
         options(preserves_flags),
     );
 }
