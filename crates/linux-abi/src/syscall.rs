@@ -104,8 +104,8 @@ impl SyscallArgs {
 pub enum SyscallOutcome {
     /// Return to user mode with `RAX` set to this raw Linux return value.
     Return(u64),
-    /// Yield back to the scheduler without modifying `RAX` or forcing a terminal state.
-    Yield,
+    /// Yield back to the scheduler after writing this raw Linux return value into `RAX`.
+    Yield(u64),
     /// Terminate only the calling thread with the given exit status.
     Exit(i32),
     /// Terminate the entire thread group with the given exit status.

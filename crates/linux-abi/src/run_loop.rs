@@ -1,7 +1,7 @@
 //! Cooperative 1-vCPU user execution loop wrapping [`VerifiedFrame`].
 
 use frame_api::{EventMask, FrameError, VerifiedFrame, VmSpaceOps};
-use hv_abi::UserExitReason;
+use hv_abi::{HvStatus, UserExitReason};
 
 use crate::errno::Errno;
 use crate::syscall::{SyscallArgs, SyscallHandler, SyscallOutcome};
@@ -31,15 +31,30 @@ pub struct DefaultPageFaultHandler;
 
 impl<F: VerifiedFrame> PageFaultHandler<F> for DefaultPageFaultHandler {}
 
+/// Scheduling disposition returned by [`EventHandler::handle_events`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EventDisposition {
+    /// Continue executing the current task if it remains [`TaskState::Runnable`].
+    Continue,
+    /// Preempt the current task and return control to the scheduler.
+    Preempt,
+}
+
 /// Handler invoked when user mode is preempted by unmasked pending guest events.
 pub trait EventHandler<F: VerifiedFrame> {
     /// Processes guest events drained from `frame.take_pending_events()`.
-    fn handle_events(&mut self, frame: &mut F, task: &mut Task, events: EventMask) {
+    fn handle_events(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        events: EventMask,
+    ) -> EventDisposition {
         let _ = (frame, task, events);
+        EventDisposition::Continue
     }
 }
 
-/// Default event handler that ignores drained events.
+/// Default event handler that ignores drained events and continues execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoopEventHandler;
 
@@ -50,7 +65,7 @@ impl<F: VerifiedFrame> EventHandler<F> for NoopEventHandler {}
 pub enum StepOutcome {
     /// A syscall completed and wrote `ret` to `task.regs.rax`.
     Syscall { nr: u64, ret: u64 },
-    /// A syscall requested yielding back to the scheduler.
+    /// A syscall wrote its return value to `task.regs.rax` and yielded to the scheduler.
     Yield,
     /// A syscall requested terminating the entire thread group with the given exit status.
     ExitGroup(i32),
@@ -63,21 +78,18 @@ pub enum StepOutcome {
         errno: Errno,
     },
     /// Unmasked guest events were drained and passed to the [`EventHandler`].
-    EventsHandled(EventMask),
+    EventsHandled {
+        events: EventMask,
+        disposition: EventDisposition,
+    },
     /// An unhandled architectural exception faulted the task.
     Exception {
         vector: u32,
         fault_addr: u64,
         error_code: u64,
     },
-    /// The frame returned an unrecognized [`hv_abi::UserExitInfo::reason`]; the task is faulted.
-    UnknownExit {
-        reason: u32,
-        vector: u32,
-        fault_addr: u64,
-        error_code: u64,
-    },
-    /// The task was not runnable (or exited via `SYS_EXIT`).
+    /// The task was not runnable, exited via `SYS_EXIT`, or was faulted by `RunUserAsid` returning
+    /// `HvStatus::Einval` (e.g., invalid canonical `RIP` or `RFLAGS`).
     Stopped(TaskState),
 }
 
@@ -91,6 +103,8 @@ pub enum RunStopReason {
     ExitGroup { code: i32, steps: usize },
     /// A syscall yielded control back to the caller/scheduler.
     Yielded { steps: usize },
+    /// An event handler requested preempting the current task back to the scheduler.
+    Preempted { events: EventMask, steps: usize },
     /// The loop executed `max_steps` transitions while the task remained runnable.
     StepLimitReached { steps: usize },
 }
@@ -123,6 +137,12 @@ impl<S, P, E> KernelLoop<S, P, E> {
     ///
     /// On [`UserExitReason::Syscall`], `task.regs.rip` is left unchanged because x86-64 `SYSCALL`
     /// hardware saves the address of the next instruction into `RCX` prior to trapping.
+    ///
+    /// If `run_user` returns `Err(FrameError::Hypercall(HvStatus::Einval))` (for example, a user
+    /// register frame failing `SYSRET` validation per design §3.3), the task is marked
+    /// [`TaskState::Faulted`] and `Ok(StepOutcome::Stopped(task.state))` is returned with events
+    /// re-masked. Unrecognized [`hv_abi::UserExitInfo::reason`] values return
+    /// `Err(FrameError::InvalidState)`.
     pub fn step_once<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -143,7 +163,17 @@ impl<S, P, E> KernelLoop<S, P, E> {
         frame.set_events_masked(false);
         let exit_res = frame.user_space_mut().run_user(task.asid(), &mut task.regs);
         frame.set_events_masked(true);
-        let exit_info = exit_res?;
+        let exit_info = match exit_res {
+            Ok(info) => info,
+            Err(FrameError::Hypercall(HvStatus::Einval)) => {
+                task.state = TaskState::Faulted {
+                    fault_addr: task.regs.rip,
+                    error_code: HvStatus::Einval.as_u64(),
+                };
+                return Ok(StepOutcome::Stopped(task.state));
+            }
+            Err(err) => return Err(err),
+        };
 
         match exit_info.exit_reason() {
             Ok(UserExitReason::Syscall) => {
@@ -155,7 +185,10 @@ impl<S, P, E> KernelLoop<S, P, E> {
                         task.regs.rax = ret;
                         Ok(StepOutcome::Syscall { nr: args.nr, ret })
                     }
-                    SyscallOutcome::Yield => Ok(StepOutcome::Yield),
+                    SyscallOutcome::Yield(ret) => {
+                        task.regs.rax = ret;
+                        Ok(StepOutcome::Yield)
+                    }
                     SyscallOutcome::Exit(code) => {
                         task.state = TaskState::Exited(code);
                         Ok(StepOutcome::Stopped(task.state))
@@ -195,8 +228,11 @@ impl<S, P, E> KernelLoop<S, P, E> {
                 task.pending_events.insert(drained);
                 let events = task.pending_events;
                 task.pending_events = EventMask::EMPTY;
-                self.events.handle_events(frame, task, events);
-                Ok(StepOutcome::EventsHandled(events))
+                let disposition = self.events.handle_events(frame, task, events);
+                Ok(StepOutcome::EventsHandled {
+                    events,
+                    disposition,
+                })
             }
             Ok(UserExitReason::Exception) => {
                 task.state = TaskState::Faulted {
@@ -209,23 +245,12 @@ impl<S, P, E> KernelLoop<S, P, E> {
                     error_code: exit_info.error_code,
                 })
             }
-            Err(reason) => {
-                task.state = TaskState::Faulted {
-                    fault_addr: exit_info.fault_addr,
-                    error_code: exit_info.error_code,
-                };
-                Ok(StepOutcome::UnknownExit {
-                    reason,
-                    vector: exit_info.vector,
-                    fault_addr: exit_info.fault_addr,
-                    error_code: exit_info.error_code,
-                })
-            }
+            Err(_) => Err(FrameError::InvalidState),
         }
     }
 
-    /// Runs [`Self::step_once`] up to `max_steps` times until the task stops, yields, calls
-    /// `exit_group`, or exhausts the step budget.
+    /// Runs [`Self::step_once`] up to `max_steps` times until the task stops, yields, is preempted
+    /// by an [`EventHandler`], calls `exit_group`, or exhausts the step budget.
     pub fn run_until_stop<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -257,9 +282,13 @@ impl<S, P, E> KernelLoop<S, P, E> {
                 StepOutcome::Yield => {
                     return Ok(RunStopReason::Yielded { steps });
                 }
-                StepOutcome::PageFaultFatal { .. }
-                | StepOutcome::Exception { .. }
-                | StepOutcome::UnknownExit { .. } => {
+                StepOutcome::EventsHandled {
+                    events,
+                    disposition: EventDisposition::Preempt,
+                } => {
+                    return Ok(RunStopReason::Preempted { events, steps });
+                }
+                StepOutcome::PageFaultFatal { .. } | StepOutcome::Exception { .. } => {
                     return Ok(RunStopReason::TaskStopped {
                         state: task.state,
                         steps,
@@ -267,7 +296,10 @@ impl<S, P, E> KernelLoop<S, P, E> {
                 }
                 StepOutcome::Syscall { .. }
                 | StepOutcome::PageFaultHandled { .. }
-                | StepOutcome::EventsHandled(_) => {
+                | StepOutcome::EventsHandled {
+                    disposition: EventDisposition::Continue,
+                    ..
+                } => {
                     if !task.is_runnable() {
                         return Ok(RunStopReason::TaskStopped {
                             state: task.state,

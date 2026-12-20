@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use frame_api::VmSpaceOps;
+use frame_api::{EventMask, VerifiedFrame, VmSpaceOps};
 use hv_abi::{PAGE_SIZE, USER_VA_LIMIT};
 
 use crate::errno::Errno;
@@ -24,30 +24,48 @@ pub fn validate_user_range(user_va: u64, len: usize) -> Result<u64, Errno> {
     Ok(end)
 }
 
+/// Temporarily unmasks guest events, drains pending bits via [`VerifiedFrame::take_pending_events`],
+/// invokes `on_preempt_point`, and unconditionally re-masks guest events before returning.
+fn drain_preempt_point<F, P>(frame: &mut F, on_preempt_point: &mut P) -> Result<(), Errno>
+where
+    F: VerifiedFrame,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+{
+    frame.set_events_masked(false);
+    let events = frame.take_pending_events();
+    let res = on_preempt_point(frame, events);
+    frame.set_events_masked(true);
+    res
+}
+
 /// Copies `dst.len()` bytes from `user_va` in `asid` into `dst` in [`PREEMPT_COPY_CHUNK`] slices.
 ///
 /// Validates `user_va + dst.len() <= USER_VA_LIMIT` with checked arithmetic before issuing any
-/// copy. Invokes `on_preempt_point` between consecutive chunks (every [`PREEMPT_COPY_CHUNK`]
-/// bytes) so long syscalls can cooperatively drain pending guest events (design §4.2).
-pub fn copy_from_user_chunked<V, P>(
-    vm: &V,
+/// copy. Between consecutive chunks (every [`PREEMPT_COPY_CHUNK`] bytes), temporarily unmasks
+/// guest events, drains [`VerifiedFrame::take_pending_events`], invokes `on_preempt_point`, and
+/// unconditionally re-masks events (including on error) per design §4.2.
+pub fn copy_from_user_chunked<F, P>(
+    frame: &mut F,
     asid: u16,
     user_va: u64,
     dst: &mut [u8],
     mut on_preempt_point: P,
 ) -> Result<(), Errno>
 where
-    V: VmSpaceOps,
-    P: FnMut() -> Result<(), Errno>,
+    F: VerifiedFrame,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     validate_user_range(user_va, dst.len())?;
     let mut offset = 0usize;
     for chunk in dst.chunks_mut(PREEMPT_COPY_CHUNK) {
         if offset > 0 {
-            on_preempt_point()?;
+            drain_preempt_point(frame, &mut on_preempt_point)?;
         }
         let va = user_va.checked_add(offset as u64).ok_or(Errno::EFAULT)?;
-        vm.copy_from_user(asid, va, chunk).map_err(Errno::from)?;
+        frame
+            .user_space()
+            .copy_from_user(asid, va, chunk)
+            .map_err(Errno::from)?;
         offset += chunk.len();
     }
     Ok(())
@@ -56,27 +74,31 @@ where
 /// Copies `src.len()` bytes from `src` into `user_va` in `asid` in [`PREEMPT_COPY_CHUNK`] slices.
 ///
 /// Validates `user_va + src.len() <= USER_VA_LIMIT` with checked arithmetic before issuing any
-/// copy. Invokes `on_preempt_point` between consecutive chunks (every [`PREEMPT_COPY_CHUNK`]
-/// bytes) so long syscalls can cooperatively drain pending guest events (design §4.2).
-pub fn copy_to_user_chunked<V, P>(
-    vm: &mut V,
+/// copy. Between consecutive chunks (every [`PREEMPT_COPY_CHUNK`] bytes), temporarily unmasks
+/// guest events, drains [`VerifiedFrame::take_pending_events`], invokes `on_preempt_point`, and
+/// unconditionally re-masks events (including on error) per design §4.2.
+pub fn copy_to_user_chunked<F, P>(
+    frame: &mut F,
     asid: u16,
     user_va: u64,
     src: &[u8],
     mut on_preempt_point: P,
 ) -> Result<(), Errno>
 where
-    V: VmSpaceOps,
-    P: FnMut() -> Result<(), Errno>,
+    F: VerifiedFrame,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     validate_user_range(user_va, src.len())?;
     let mut offset = 0usize;
     for chunk in src.chunks(PREEMPT_COPY_CHUNK) {
         if offset > 0 {
-            on_preempt_point()?;
+            drain_preempt_point(frame, &mut on_preempt_point)?;
         }
         let va = user_va.checked_add(offset as u64).ok_or(Errno::EFAULT)?;
-        vm.copy_to_user(asid, va, chunk).map_err(Errno::from)?;
+        frame
+            .user_space_mut()
+            .copy_to_user(asid, va, chunk)
+            .map_err(Errno::from)?;
         offset += chunk.len();
     }
     Ok(())
