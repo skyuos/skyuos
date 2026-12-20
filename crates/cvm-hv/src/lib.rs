@@ -2,8 +2,125 @@
 
 #![no_std]
 
+pub mod serial;
+
+/// I/O port base for the primary PC serial console (COM1 / 16550 UART).
+pub const COM1_PORT: u16 = 0x3F8;
+
+/// I/O port for QEMU's `isa-debug-exit` device (`iobase=0xf4,iosize=0x04`).
+pub const DEBUG_EXIT_PORT: u16 = 0xF4;
+
+/// Guest exit status written to [`DEBUG_EXIT_PORT`] on clean completion.
+///
+/// QEMU reports `(EXIT_SUCCESS << 1) | 1 == 33`.
+pub const EXIT_SUCCESS: u32 = 0x10;
+
+/// Guest exit status written to [`DEBUG_EXIT_PORT`] on failure or panic.
+///
+/// QEMU reports `(EXIT_FAILURE << 1) | 1 == 35`.
+pub const EXIT_FAILURE: u32 = 0x11;
+
+/// Serial banner printed once 64-bit long-mode boot completes.
+pub const BOOT_BANNER: &str = "cvm-hv: PVH boot ok (64-bit long mode)";
+
+/// Computes the host process exit code returned by QEMU's `isa-debug-exit`
+/// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
+#[must_use]
+pub const fn qemu_exit_code_for_status(status: u32) -> u32 {
+    (status << 1) | 1
+}
+
+/// Writes `val` to x86 I/O port `port` (8-bit).
+///
+/// # Safety
+///
+/// Caller must ensure `port` is a valid hardware or emulated I/O port and that
+/// writing `val` preserves memory and machine safety.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) unsafe fn outb(port: u16, val: u8) {
+    core::arch::asm!(
+        "out dx, al",
+        in("dx") port,
+        in("al") val,
+        options(nomem, nostack, preserves_flags),
+    );
+}
+
+/// Reads an 8-bit value from x86 I/O port `port`.
+///
+/// # Safety
+///
+/// Caller must ensure `port` is a valid hardware or emulated I/O port whose
+/// read has no unsound side effects.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) unsafe fn inb(port: u16) -> u8 {
+    let val: u8;
+    core::arch::asm!(
+        "in al, dx",
+        out("al") val,
+        in("dx") port,
+        options(nomem, nostack, preserves_flags),
+    );
+    val
+}
+
+/// Writes `val` to x86 I/O port `port` (32-bit).
+///
+/// # Safety
+///
+/// Caller must ensure `port` is a valid 32-bit hardware or emulated I/O port
+/// and that writing `val` preserves memory and machine safety.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub(crate) unsafe fn outl(port: u16, val: u32) {
+    core::arch::asm!(
+        "out dx, eax",
+        in("dx") port,
+        in("eax") val,
+        options(nomem, nostack, preserves_flags),
+    );
+}
+
+/// Exits QEMU via `isa-debug-exit` with `status`, then halts forever if the
+/// platform does not terminate.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn exit_qemu(status: u32) -> ! {
+    // Safety: writing to QEMU's isa-debug-exit port terminates the VM cleanly
+    // when configured; on other platforms we fall through to the halt loop.
+    unsafe {
+        outl(DEBUG_EXIT_PORT, status);
+    }
+    halt_loop()
+}
+
+/// Disables interrupts and halts the CPU indefinitely.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn halt_loop() -> ! {
+    loop {
+        // Safety: halting with interrupts disabled stops execution cleanly.
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn crate_smoke() {}
+
+    #[test]
+    fn qemu_exit_codes_match_isa_debug_exit_encoding() {
+        assert_eq!(COM1_PORT, 0x3F8);
+        assert_eq!(DEBUG_EXIT_PORT, 0xF4);
+        assert_eq!(qemu_exit_code_for_status(EXIT_SUCCESS), 33);
+        assert_eq!(qemu_exit_code_for_status(EXIT_FAILURE), 35);
+        assert_eq!(qemu_exit_code_for_status(0), 1);
+    }
+
+    #[test]
+    fn boot_banner_matches_expected_string() {
+        assert_eq!(BOOT_BANNER, "cvm-hv: PVH boot ok (64-bit long mode)");
+    }
 }

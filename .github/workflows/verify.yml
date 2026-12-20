@@ -1,0 +1,57 @@
+name: verify
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Load pinned verification tool versions
+        run: |
+          set -euo pipefail
+          source scripts/verify-versions.env
+          {
+            echo "VERUS_VERSION=${VERUS_VERSION}"
+            echo "VERUS_SHA256=${VERUS_SHA256}"
+            echo "KANI_VERSION=${KANI_VERSION}"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Verus
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/verus-${{ env.VERUS_VERSION }}
+          key: ${{ runner.os }}-verus-${{ env.VERUS_VERSION }}-${{ env.VERUS_SHA256 }}
+
+      - name: Cache Kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Verus
+        run: ./scripts/install-verus.sh
+
+      - name: Install Kani
+        run: ./scripts/install-kani.sh
+
+      - name: Run Verus proofs
+        run: ./scripts/run-verus.sh
+
+      - name: Run Kani harnesses
+        run: ./scripts/run-kani.sh

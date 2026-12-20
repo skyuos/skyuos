@@ -33,11 +33,33 @@ _Pending._
 
 ## FS02
 
-_Pending._
+- Branch: `gemini/FS02-blkptr-codec`
+- Scope (`crates/snapfs-core`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero external deps):
+  - `src/blkptr.rs`: `BLKPTR_LEN = 64`, `BLKPTRS_PER_INDIRECT = BLOCK_SIZE / BLKPTR_LEN` (`64`), `MAX_PHYS_LEN_SECTORS = 8`, `MAX_LEVEL = 7`, `flags` bit-layout constants (`FLAG_COMPRESSION_MASK`, `FLAG_LEVEL_SHIFT`, `FLAG_LEVEL_MASK`, `FLAG_RESERVED_MASK`, `FLAG_OBJ_TYPE_SHIFT`).
+  - `Compression` (`None = 0`, `Lz4 = 1`) with `from_bits`/`to_bits`, rejecting `2` and `3`.
+  - `BlkPtr` with typed fields (`offset_blocks: BlockId`, `birth_txg: Txg`, `phys_len_sectors: u16`, `compression: Compression`, `level: u8`, `obj_type: u8`, `phys_blake3: [u8; 16]`, `logical_blake3: [u8; 16]`), `hole()`, `is_hole()`, `encode_flags`/`decode_flags`, byte-by-byte LE `encode`/`to_bytes`/`decode`, and `encode_into_slice`/`decode_from_slice`.
+  - `BlkPtrError` (`InvalidReservedBytes`, `InvalidCompression`, `InvalidFlags`, `InvalidLevel`, `InvalidPhysLen`, `InvalidSliceLen`) with `core::fmt::Display`.
+  - Unit tests verify the exact §6.1 byte-for-byte test vector (encode + dirty-buffer zeroing + decode), hole round-trip, nonzero reserved bytes across all offsets in `20..24` and `56..64`, undefined flag bits `5..=7`, invalid compression values `2..=3`, invalid level `> 7`, invalid `phys_len_sectors` (`> 8`, `0` on non-hole, and `1..=8` on hole), boundary values, slice helpers, and `BLKPTRS_PER_INDIRECT == 64`.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS03
 
-_Pending._
+- Branch: `gemini/FS03-sim-blockdev`
+- Scope (`crates/snapfs-sim`, `std`, `#![forbid(unsafe_code)]`, depends only on `snapfs-core`):
+  - `src/prng.rs`: deterministic `SeededRng` (`SplitMix64`) with `next_u64`, `next_bool`, bias-free rejection-sampled `gen_range_usize`, and Fisher-Yates `shuffle`.
+  - `src/blockdev.rs`: `OpKind`, `FaultTarget`, `FaultRule`, `FaultPlan` (per-kind 0-based `fail_{read,write,flush}_at`, custom `rules`, and configurable `partial_on_write_error`, defaulting to `false`), `PendingWrite`, `SubsetPolicy` (`DropAll`, `KeepAll`, `RandomSubset { seed }`), `CrashPoint`, `CrashRecorder`, and `SimBlockDev` implementing `snapfs_core::BlockIo`.
+  - `SimBlockDev` separates `durable` from volatile per-block `pending_writes`, overlays pending writes on reads, validates ranges via `validate_block_range`, keeps `durable` untouched on failed flushes (§7.1), supports `crash_power_loss`, non-destructive seeded `crash_with_subset`, `enumerate_write_boundary_images` (`KeepAll`), `enumerate_boundary_images`, and `image_at_crash_point`.
+  - `CrashRecorder` deduplicates durable images per flush/power-loss epoch so recording long sequences between flushes avoids copying the full disk on every write; toggling recording back on syncs a fresh baseline epoch.
+  - Unit tests cover read/write/flush and writeback visibility, bounds/alignment validation and `open_from_image`, `crash_power_loss`, deterministic/divergent `crash_with_subset`, crash replay at every write and flush boundary, injected read/write/flush faults, partial torn writes, and same-block reordering.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-sim`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-sim --no-deps --locked`
 
 ## FS04
 

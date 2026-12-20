@@ -339,6 +339,13 @@ impl TryFrom<u16> for BounceIoOp {
 /// `buf_gpa` addresses a buffer in Partition 0 GPA space; `cvm-hv` owns
 /// `L0_SWIOTLB` slot allocation and bounce copies so Partition 0 never maps
 /// host-mutable shared-RMP pages (design §3.3 Invariant 4).
+///
+/// **Buffer ownership & reuse:** Partition 0 must keep the buffer referenced by
+/// `buf_gpa` (`[buf_gpa, buf_gpa + len)`) allocated and stable (unmodified for
+/// `Write`/`NetTx`, unread/unreused for `Read`/`NetRx`) until the matching
+/// [`BounceIoComp`] for `req_id` is polled from `BounceIoPoll`. For `Read` and
+/// `NetRx`, received bytes are guaranteed visible in `buf_gpa` only after the
+/// completion is polled.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BounceIoDesc {
@@ -574,12 +581,12 @@ impl PartitionLoadSpec {
 /// - `RAX`: [`HvStatus`] zero-extended to `u64` (upper 32 bits are `0`).
 /// - On `HvStatus::Ok`:
 ///   - `GetAttestationReport`: `RDX` = total bytes written (`size_of::<AttestationRespHeader>() + evidence_len`).
-///   - `BounceIoSubmit`: `RDX` = count of descriptors accepted.
+///   - `BounceIoSubmit`: `RDX` = accepted prefix count `n` in `[0, count]` (`[0, n)` queued; caller retries `[n, count)`; `n = 0` if the bounce ring is full).
 ///   - `BounceIoPoll`: `RDX` = count of [`BounceIoComp`] entries written.
 ///   - `PollSnapCommitAcks`: `RDX` = count of [`SnapCommitAckNotice`] entries written.
 ///   - `PartitionControl`: for [`PartitionOp::QueryState`], `RDX` = [`PartitionState`] zero-extended to `u64`; `0` otherwise.
 ///   - `InjectAgentEvent`, `ConsoleWrite`: `RDX = 0`.
-/// - On error (`RAX != HvStatus::Ok`), `RDX = RSI = RDI = 0`.
+/// - On error (`RAX != HvStatus::Ok`), `RDX = RSI = RDI = 0` (for `BounceIoSubmit`, zero descriptors are accepted).
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P0Call {
@@ -598,6 +605,14 @@ pub enum P0Call {
     } = 0x0101,
 
     /// Submit `count` [`BounceIoDesc`] entries starting at `desc_gpa`.
+    ///
+    /// `cvm-hv` copies and validates all `count` descriptors before accepting
+    /// any: if any descriptor is invalid it returns [`HvStatus::Einval`] with
+    /// `RDX = 0`; on any error (`RAX != HvStatus::Ok`), zero descriptors are
+    /// accepted (`RDX = 0`). When all descriptors are valid, `cvm-hv` accepts
+    /// the longest prefix `[0, n)` that fits in the bounce ring and returns
+    /// [`HvStatus::Ok`] with `RDX = n` (the caller retries `[n, count)`;
+    /// `n = 0` when the ring is full).
     BounceIoSubmit { desc_gpa: u64, count: u16 } = 0x0102,
 
     /// Poll up to `cap` [`BounceIoComp`] entries into `comp_gpa`.
@@ -1354,6 +1369,19 @@ mod tests {
                 P0Call::from_raw_regs([0x0105, 1, op as u64, 0x1000, 0]),
                 Err(HvStatus::Einval)
             );
+        }
+    }
+
+    #[test]
+    fn bounce_io_submit_framing_bounds() {
+        for count in [0u16, 1, 64, u16::MAX] {
+            let call = P0Call::BounceIoSubmit {
+                desc_gpa: 0x20_0000,
+                count,
+            };
+            let regs = call.to_raw_regs();
+            assert_eq!(regs, [0x0102, 0x20_0000, u64::from(count), 0, 0]);
+            assert_eq!(P0Call::from_raw_regs(regs), Ok(call));
         }
     }
 }
