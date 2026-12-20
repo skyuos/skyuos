@@ -299,7 +299,9 @@ pub struct DeviceFlushGroup {
     in_flight_writes: BTreeSet<UpstreamReqId>,
     active: FlushEpoch,
     next: FlushEpoch,
-    next_epoch_id: u64,
+    next_epoch_id: Option<u64>,
+    epochs_exhausted: bool,
+    next_exhausted: bool,
     stats: FlushGroupStats,
 }
 
@@ -311,7 +313,9 @@ impl DeviceFlushGroup {
             in_flight_writes: BTreeSet::new(),
             active: FlushEpoch::new(1),
             next: FlushEpoch::new(2),
-            next_epoch_id: 3,
+            next_epoch_id: Some(3),
+            epochs_exhausted: false,
+            next_exhausted: false,
             stats: FlushGroupStats::default(),
         }
     }
@@ -376,6 +380,12 @@ impl DeviceFlushGroup {
         matches!(self.active.phase, FlushEpochPhase::Collecting)
     }
 
+    /// Returns `true` if the monotonic epoch ID space has been exhausted and no
+    /// new active epochs can be started.
+    pub const fn is_epoch_exhausted(&self) -> bool {
+        self.epochs_exhausted
+    }
+
     /// Returns cumulative counters for this flush group.
     pub const fn stats(&self) -> FlushGroupStats {
         self.stats
@@ -405,6 +415,8 @@ impl DeviceFlushGroup {
     ///   placed into the queued `next` epoch and snapshots all currently
     ///   in-flight writes into `next.covered_writes` so it never piggybacks on
     ///   the in-flight upstream flush.
+    /// - Returns [`FlushGroupError::EpochExhausted`] without mutating state if
+    ///   no fresh unique epoch ID remains for the target epoch.
     pub fn enqueue_flush(&mut self, waiter: FlushWaiter) -> Result<u64, FlushGroupError> {
         if waiter.agent_id == 0 {
             return Err(FlushGroupError::InvalidAgentId(waiter.agent_id));
@@ -413,9 +425,11 @@ impl DeviceFlushGroup {
             return Err(FlushGroupError::DuplicateWaiter(waiter));
         }
 
-        self.stats.enqueued_flushes = self.stats.enqueued_flushes.saturating_add(1);
-
         if self.active.is_flushing() {
+            if self.next_exhausted {
+                return Err(FlushGroupError::EpochExhausted);
+            }
+            self.stats.enqueued_flushes = self.stats.enqueued_flushes.saturating_add(1);
             self.next
                 .covered_writes
                 .extend(self.in_flight_writes.iter().copied());
@@ -424,6 +438,11 @@ impl DeviceFlushGroup {
             return Ok(self.next.epoch);
         }
 
+        if self.epochs_exhausted {
+            return Err(FlushGroupError::EpochExhausted);
+        }
+
+        self.stats.enqueued_flushes = self.stats.enqueued_flushes.saturating_add(1);
         self.active
             .covered_writes
             .extend(self.in_flight_writes.iter().copied());
@@ -572,7 +591,7 @@ impl DeviceFlushGroup {
         self.active.drain_with(self.device_id, effective, &mut out);
         self.next.drain_with(self.device_id, effective, &mut out);
         self.record_completions(effective, out.len());
-        self.advance_epoch_ids();
+        let _ = self.advance_epoch_ids();
         out
     }
 
@@ -607,7 +626,7 @@ impl DeviceFlushGroup {
                     let mut out = Vec::new();
                     self.active.drain_with(self.device_id, err, &mut out);
                     self.record_completions(err, out.len());
-                    self.advance_epoch_ids();
+                    let _ = self.advance_epoch_ids();
                     return out;
                 }
                 self.active.phase = FlushEpochPhase::Collecting;
@@ -636,9 +655,30 @@ impl DeviceFlushGroup {
         self.record_completions(result, out.len());
 
         // Promote the queued `next` epoch (if any) into `active` preserving FIFO order.
-        let fresh_epoch = self.alloc_epoch();
-        let promoted = core::mem::replace(&mut self.next, FlushEpoch::new(fresh_epoch));
-        self.active = promoted;
+        match self.alloc_epoch() {
+            Ok(fresh_epoch) => {
+                let promoted = core::mem::replace(&mut self.next, FlushEpoch::new(fresh_epoch));
+                self.active = promoted;
+                self.next_exhausted = false;
+            }
+            Err(FlushGroupError::EpochExhausted) => {
+                if self.next.waiters.is_empty() {
+                    self.active.covered_writes.clear();
+                    self.active.write_error = UpstreamResult::Ok;
+                    self.active.phase = FlushEpochPhase::Idle;
+                    self.epochs_exhausted = true;
+                    self.next_exhausted = true;
+                    return out;
+                }
+                // `self.next` already owns a unique epoch ID returned to its waiters;
+                // promote it to complete cleanly while blocking any late arrivals into
+                // a nonexistent subsequent epoch.
+                let promoted = core::mem::replace(&mut self.next, FlushEpoch::new(0));
+                self.active = promoted;
+                self.next_exhausted = true;
+            }
+            Err(_) => unreachable!("alloc_epoch only returns EpochExhausted"),
+        }
 
         if self.active.waiters.is_empty() {
             self.active.covered_writes.clear();
@@ -653,7 +693,7 @@ impl DeviceFlushGroup {
             let mut aborted = Vec::new();
             self.active.drain_with(self.device_id, err, &mut aborted);
             self.record_completions(err, aborted.len());
-            self.advance_epoch_ids();
+            let _ = self.advance_epoch_ids();
             out.extend(aborted);
         } else {
             self.active.phase = FlushEpochPhase::Collecting;
@@ -662,20 +702,33 @@ impl DeviceFlushGroup {
         out
     }
 
-    fn alloc_epoch(&mut self) -> u64 {
-        let id = self.next_epoch_id;
-        self.next_epoch_id = self.next_epoch_id.saturating_add(1);
-        id
+    fn alloc_epoch(&mut self) -> Result<u64, FlushGroupError> {
+        let id = self.next_epoch_id.ok_or(FlushGroupError::EpochExhausted)?;
+        self.next_epoch_id = id.checked_add(1);
+        Ok(id)
     }
 
-    fn advance_epoch_ids(&mut self) {
+    fn advance_epoch_ids(&mut self) -> Result<(), FlushGroupError> {
         debug_assert!(self.active.waiters.is_empty() && self.next.waiters.is_empty());
-        // Preserve `active.epoch < next.epoch < next_epoch_id` without reusing
-        // any epoch ID that may have already been returned to a caller.
-        let active_id = self.alloc_epoch();
-        let next_id = self.alloc_epoch();
+        // Allocate both strictly increasing IDs before mutating `active`/`next`
+        // so exhaustion never assigns duplicate or aliased epoch IDs.
+        let Some(active_id) = self.next_epoch_id else {
+            self.epochs_exhausted = true;
+            self.next_exhausted = true;
+            return Err(FlushGroupError::EpochExhausted);
+        };
+        let Some(next_id) = active_id.checked_add(1) else {
+            self.next_epoch_id = None;
+            self.epochs_exhausted = true;
+            self.next_exhausted = true;
+            return Err(FlushGroupError::EpochExhausted);
+        };
+        self.next_epoch_id = next_id.checked_add(1);
         self.active = FlushEpoch::new(active_id);
         self.next = FlushEpoch::new(next_id);
+        self.epochs_exhausted = false;
+        self.next_exhausted = false;
+        Ok(())
     }
 
     fn record_completions(&mut self, result: UpstreamResult, count: usize) {
@@ -1618,5 +1671,129 @@ mod tests {
             merge_upstream_result(UpstreamResult::IoError, UpstreamResult::Ok),
             UpstreamResult::IoError
         );
+    }
+
+    #[test]
+    fn epoch_exhaustion_on_reset_near_u64_max_never_aliases() {
+        let mut group = DeviceFlushGroup::new(0);
+        group.active = FlushEpoch::new(u64::MAX - 2);
+        group.next = FlushEpoch::new(u64::MAX - 1);
+        group.next_epoch_id = Some(u64::MAX);
+
+        let e = group.enqueue_flush(waiter(1, 1)).unwrap();
+        assert_eq!(e, u64::MAX - 2);
+
+        // Reset drains the live waiter and refuses to assign u64::MAX to both slots.
+        let failed = group.reset();
+        assert_eq!(
+            failed,
+            vec![FlushCompletion {
+                device_id: 0,
+                epoch: u64::MAX - 2,
+                waiter: waiter(1, 1),
+                result: UpstreamResult::IoError,
+            }]
+        );
+        assert_eq!(group.active_epoch(), u64::MAX - 2);
+        assert_eq!(group.next_epoch(), u64::MAX - 1);
+        assert!(group.active_epoch() < group.next_epoch());
+        assert!(group.is_epoch_exhausted());
+
+        let enqueued_before = group.stats().enqueued_flushes;
+        assert_eq!(
+            group.enqueue_flush(waiter(2, 2)),
+            Err(FlushGroupError::EpochExhausted)
+        );
+        assert_eq!(group.stats().enqueued_flushes, enqueued_before);
+        assert_eq!(group.total_waiter_count(), 0);
+        assert_eq!(
+            group.advance_epoch_ids(),
+            Err(FlushGroupError::EpochExhausted)
+        );
+        assert_eq!(group.active_epoch(), u64::MAX - 2);
+        assert_eq!(group.next_epoch(), u64::MAX - 1);
+    }
+
+    #[test]
+    fn epoch_exhaustion_across_promotions_through_u64_max() {
+        let mut group = DeviceFlushGroup::new(0);
+        group.active = FlushEpoch::new(u64::MAX - 2);
+        group.next = FlushEpoch::new(u64::MAX - 1);
+        group.next_epoch_id = Some(u64::MAX);
+
+        // Epoch u64::MAX - 2 enters Flushing; late waiter joins u64::MAX - 1.
+        assert_eq!(group.enqueue_flush(waiter(1, 1)).unwrap(), u64::MAX - 2);
+        group.mark_flush_issued(UpstreamReqId(10)).unwrap();
+        assert_eq!(group.enqueue_flush(waiter(2, 2)).unwrap(), u64::MAX - 1);
+
+        // Completing u64::MAX - 2 promotes u64::MAX - 1 and allocates u64::MAX for next.
+        let r1 = group.on_upstream_completion(&UpstreamBlkCompletion {
+            req_id: UpstreamReqId(10),
+            device_id: 0,
+            kind: BlkReqKind::Flush,
+            result: UpstreamResult::Ok,
+            bytes_done: 0,
+            raw_status: Some(HvStatus::Ok),
+        });
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].epoch, u64::MAX - 2);
+        assert_eq!(group.active_epoch(), u64::MAX - 1);
+        assert_eq!(group.next_epoch(), u64::MAX);
+        assert!(!group.is_epoch_exhausted());
+
+        // Epoch u64::MAX - 1 enters Flushing; late waiter joins the final valid epoch u64::MAX.
+        group.mark_flush_issued(UpstreamReqId(11)).unwrap();
+        assert_eq!(group.enqueue_flush(waiter(3, 3)).unwrap(), u64::MAX);
+
+        // Completing u64::MAX - 1 promotes u64::MAX while blocking any further late arrivals.
+        let r2 = group.on_upstream_completion(&UpstreamBlkCompletion {
+            req_id: UpstreamReqId(11),
+            device_id: 0,
+            kind: BlkReqKind::Flush,
+            result: UpstreamResult::Ok,
+            bytes_done: 0,
+            raw_status: Some(HvStatus::Ok),
+        });
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].epoch, u64::MAX - 1);
+        assert_eq!(group.active_epoch(), u64::MAX);
+        assert_eq!(group.active_phase(), FlushEpochPhase::Collecting);
+
+        // Issuing u64::MAX succeeds; a late arrival while it is Flushing gets EpochExhausted
+        // without mutating state or dropping waiter 3.
+        group.mark_flush_issued(UpstreamReqId(12)).unwrap();
+        let enqueued_before = group.stats().enqueued_flushes;
+        assert_eq!(
+            group.enqueue_flush(waiter(4, 4)),
+            Err(FlushGroupError::EpochExhausted)
+        );
+        assert_eq!(group.stats().enqueued_flushes, enqueued_before);
+        assert_eq!(group.active_waiter_count(), 1);
+        assert_eq!(group.next_waiter_count(), 0);
+
+        // Completing u64::MAX returns waiter 3 and permanently latches exhaustion.
+        let r3 = group.on_upstream_completion(&UpstreamBlkCompletion {
+            req_id: UpstreamReqId(12),
+            device_id: 0,
+            kind: BlkReqKind::Flush,
+            result: UpstreamResult::Ok,
+            bytes_done: 0,
+            raw_status: Some(HvStatus::Ok),
+        });
+        assert_eq!(
+            r3,
+            vec![FlushCompletion {
+                device_id: 0,
+                epoch: u64::MAX,
+                waiter: waiter(3, 3),
+                result: UpstreamResult::Ok,
+            }]
+        );
+        assert!(group.is_epoch_exhausted());
+        assert_eq!(
+            group.enqueue_flush(waiter(5, 5)),
+            Err(FlushGroupError::EpochExhausted)
+        );
+        assert_eq!(group.alloc_epoch(), Err(FlushGroupError::EpochExhausted));
     }
 }
