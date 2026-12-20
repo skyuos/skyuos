@@ -135,13 +135,252 @@ mod boot {
             cli
             hlt
             jmp 2b
+
+        // Temporary fault stub for HV04 before HV07 installs full IST handlers.
+        // Exits QEMU with EXIT_FAILURE (status 35) rather than hanging.
+        .global hv04_fault_stub
+        hv04_fault_stub:
+            cli
+            mov dx, 0xF4
+            mov eax, 0x11
+            out dx, eax
+        3:
+            hlt
+            jmp 3b
         "#,
     );
+
+    use core::cell::UnsafeCell;
+    use cvm_hv::entry_area::{
+        build_entry_area_tables, verify_entry_area_invariants, EntryAreaFrames, Gdt, Idt,
+        IstHandlers, TrampolineMeta, Tss64, ENTRY_AREA_GDT_VA, ENTRY_AREA_IDT_VA,
+        ENTRY_AREA_MAPPED_PAGES, ENTRY_AREA_META_VA, ENTRY_AREA_TSS_VA, GDT_OFFSET_IN_PAGE,
+        HV_CODE64_SELECTOR, HV_DATA_SELECTOR, STACK_PAGES, TSS_OFFSET_IN_PAGE, TSS_SELECTOR,
+    };
+    use cvm_hv::gdt_idt;
+    use cvm_hv::page_table::{encode_intermediate, FrameId, PageTableMemory, ENTRIES_PER_TABLE};
+    use hv_abi::{HvStatus, PAGE_SIZE};
+
+    extern "C" {
+        static __boot_pdpt: u8;
+        static __boot_stack_top: u8;
+        static hv04_fault_stub: u8;
+    }
+
+    const CORE0_PT_POOL_FRAMES: usize = 8;
+
+    #[repr(C, align(4096))]
+    struct AlignedPage([u64; ENTRIES_PER_TABLE]);
+
+    struct StaticPageBuf<const N: usize>(UnsafeCell<[AlignedPage; N]>);
+
+    // Safety: HV04 runs single-core before SMP bring-up (HV05).
+    unsafe impl<const N: usize> Sync for StaticPageBuf<N> {}
+
+    static CORE0_HV_PML4: StaticPageBuf<1> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; 1],
+    ));
+
+    static CORE0_PT_POOL: StaticPageBuf<CORE0_PT_POOL_FRAMES> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; CORE0_PT_POOL_FRAMES],
+    ));
+
+    static CORE0_ENTRY_BACKING: StaticPageBuf<ENTRY_AREA_MAPPED_PAGES> = StaticPageBuf(
+        UnsafeCell::new([const { AlignedPage([0; ENTRIES_PER_TABLE]) }; ENTRY_AREA_MAPPED_PAGES]),
+    );
+
+    struct BootPtMem {
+        root_hpa: FrameId,
+        root_live: u16,
+        pool_base: FrameId,
+        used: [bool; CORE0_PT_POOL_FRAMES],
+        live: [u16; CORE0_PT_POOL_FRAMES],
+    }
+
+    impl BootPtMem {
+        fn new(root_hpa: FrameId, pool_base: FrameId) -> Self {
+            Self {
+                root_hpa,
+                root_live: 0,
+                pool_base,
+                used: [false; CORE0_PT_POOL_FRAMES],
+                live: [0; CORE0_PT_POOL_FRAMES],
+            }
+        }
+
+        fn pool_index(&self, hpa: FrameId) -> Option<usize> {
+            let off = hpa.checked_sub(self.pool_base)?;
+            if (off & (PAGE_SIZE - 1)) != 0 {
+                return None;
+            }
+            let idx = (off / PAGE_SIZE) as usize;
+            (idx < CORE0_PT_POOL_FRAMES).then_some(idx)
+        }
+    }
+
+    impl PageTableMemory for BootPtMem {
+        fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+            let Some(idx) = self.used.iter().position(|&u| !u) else {
+                return Err(HvStatus::Enomem);
+            };
+            self.used[idx] = true;
+            self.live[idx] = 0;
+            let hpa = self.pool_base + (idx as u64) * PAGE_SIZE;
+            // Safety: identity-mapped `.bss` pool owned exclusively by core 0 during boot.
+            unsafe {
+                core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_SIZE as usize);
+            }
+            Ok(hpa)
+        }
+
+        fn free_frame(&mut self, frame_hpa: FrameId) {
+            let idx = self
+                .pool_index(frame_hpa)
+                .expect("BootPtMem::free_frame unknown HPA");
+            assert_eq!(self.live[idx], 0, "BootPtMem freed non-empty frame");
+            self.used[idx] = false;
+        }
+
+        fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
+            assert!(index < ENTRIES_PER_TABLE);
+            assert!(table_hpa == self.root_hpa || self.pool_index(table_hpa).is_some());
+            // Safety: table_hpa is an aligned identity-mapped frame in CORE0_HV_PML4/CORE0_PT_POOL.
+            unsafe { *(table_hpa as *const u64).add(index) }
+        }
+
+        fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
+            assert!(index < ENTRIES_PER_TABLE);
+            assert!(table_hpa == self.root_hpa || self.pool_index(table_hpa).is_some());
+            // Safety: table_hpa is an aligned identity-mapped frame in CORE0_HV_PML4/CORE0_PT_POOL.
+            unsafe {
+                *(table_hpa as *mut u64).add(index) = entry;
+            }
+        }
+
+        fn live_count(&self, table_hpa: FrameId) -> u16 {
+            if table_hpa == self.root_hpa {
+                self.root_live
+            } else {
+                let idx = self
+                    .pool_index(table_hpa)
+                    .expect("BootPtMem::live_count unknown HPA");
+                self.live[idx]
+            }
+        }
+
+        fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+            if table_hpa == self.root_hpa {
+                self.root_live = count;
+            } else {
+                let idx = self
+                    .pool_index(table_hpa)
+                    .expect("BootPtMem::set_live_count unknown HPA");
+                self.live[idx] = count;
+            }
+        }
+    }
+
+    fn init_core0_entry_area() {
+        let hv_cr3_0 = CORE0_HV_PML4.0.get() as u64;
+        let pool_base = CORE0_PT_POOL.0.get() as u64;
+        let backing_base = CORE0_ENTRY_BACKING.0.get() as u64;
+        let frame_at = |slot: usize| backing_base + (slot as u64) * PAGE_SIZE;
+        let stack_at = |start: usize| -> [FrameId; STACK_PAGES] {
+            [
+                frame_at(start),
+                frame_at(start + 1),
+                frame_at(start + 2),
+                frame_at(start + 3),
+            ]
+        };
+
+        let frames = EntryAreaFrames {
+            trampoline_hpa: frame_at(0),
+            gdt_tss_hpa: frame_at(1),
+            idt_hpa: frame_at(2),
+            meta_hpa: frame_at(3),
+            syscall_stack_hpas: stack_at(4),
+            ist_nmi_stack_hpas: stack_at(4 + STACK_PAGES),
+            ist_db_stack_hpas: stack_at(4 + 2 * STACK_PAGES),
+            ist_df_stack_hpas: stack_at(4 + 3 * STACK_PAGES),
+            ist_mc_stack_hpas: stack_at(4 + 4 * STACK_PAGES),
+            ist_vc_ve_stack_hpas: stack_at(4 + 5 * STACK_PAGES),
+        };
+
+        // Link boot identity-mapped 1 GiB PDPT (supervisor-only, U/S=0) into hv_cr3[0] slot 0.
+        let boot_pdpt_hpa = core::ptr::addr_of!(__boot_pdpt) as u64;
+        let hv_stack_top = core::ptr::addr_of!(__boot_stack_top) as u64;
+        let stub_va = core::ptr::addr_of!(hv04_fault_stub) as u64;
+
+        let mut pt_mem = BootPtMem::new(hv_cr3_0, pool_base);
+        pt_mem.write_entry(hv_cr3_0, 0, encode_intermediate(boot_pdpt_hpa, false));
+        pt_mem.set_live_count(hv_cr3_0, 1);
+
+        build_entry_area_tables(&mut pt_mem, hv_cr3_0, &frames)
+            .expect("build core 0 entry area tables");
+        verify_entry_area_invariants(&pt_mem, hv_cr3_0)
+            .expect("verify core 0 entry area invariants");
+
+        // Populate GDT, TSS64, IDT, and TrampolineMeta in core 0's backing frames.
+        let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
+        let tss = Tss64::for_entry_area();
+        let handlers = IstHandlers {
+            default_handler: stub_va,
+            db: stub_va,
+            nmi: stub_va,
+            df: stub_va,
+            mc: stub_va,
+            ve: stub_va,
+            vc: stub_va,
+        };
+        let idt = Idt::new_with_ist_handlers(&handlers);
+        let meta = TrampolineMeta::new(hv_cr3_0, hv_stack_top, 0);
+
+        let gdt_direct_va = frames.gdt_tss_hpa + GDT_OFFSET_IN_PAGE;
+        let tss_direct_va = frames.gdt_tss_hpa + TSS_OFFSET_IN_PAGE;
+
+        // Safety: backing frames are valid, 4 KiB-aligned, exclusively owned identity-mapped `.bss`.
+        unsafe {
+            core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
+            core::ptr::write(tss_direct_va as *mut Tss64, tss);
+            core::ptr::write(frames.idt_hpa as *mut Idt, idt);
+            core::ptr::write(frames.meta_hpa as *mut TrampolineMeta, meta);
+        }
+
+        let gdt_direct_ptr = Gdt::pointer(gdt_direct_va);
+        let gdt_entry_ptr = Gdt::pointer(ENTRY_AREA_GDT_VA);
+        let idt_entry_ptr = Idt::pointer(ENTRY_AREA_IDT_VA);
+
+        // Safety: IA32_EFER.NXE must be enabled before CR3 loads PTEs with PTE_NX set.
+        // hv_cr3_0 maps both the 1 GiB identity region and core 0's ENTRY_AREA_VA subtree.
+        unsafe {
+            gdt_idt::enable_nxe();
+            gdt_idt::write_cr3(hv_cr3_0);
+            assert_eq!(gdt_idt::read_cr3(), hv_cr3_0);
+            gdt_idt::load_core_tables(
+                &gdt_direct_ptr,
+                &gdt_entry_ptr,
+                &idt_entry_ptr,
+                HV_CODE64_SELECTOR,
+                HV_DATA_SELECTOR,
+                TSS_SELECTOR,
+            );
+            // Read back TrampolineMeta through ENTRY_AREA_META_VA to prove live translation.
+            let mapped_meta = core::ptr::read_volatile(ENTRY_AREA_META_VA as *const TrampolineMeta);
+            assert_eq!(mapped_meta.hv_cr3, hv_cr3_0);
+            assert_eq!(mapped_meta.hv_stack_top, hv_stack_top);
+            assert_eq!(mapped_meta.core_id, 0);
+            assert_eq!(mapped_meta.saved_guest_rsp, 0);
+        }
+    }
 
     #[no_mangle]
     extern "C" fn kmain64(_start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
+        init_core0_entry_area();
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }
