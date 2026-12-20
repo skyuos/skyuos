@@ -232,11 +232,11 @@ pub struct HpkeRecipientHandle {
 }
 
 impl HpkeRecipientHandle {
-    fn from_seed(seed: [u8; X25519_KEY_LEN]) -> Result<Self, IdentityError> {
-        if is_all_zero(&seed) {
+    fn from_seed(seed: &[u8; X25519_KEY_LEN]) -> Result<Self, IdentityError> {
+        if is_all_zero(seed) {
             return Err(IdentityError::DegenerateKey);
         }
-        let secret = X25519StaticSecret::from(seed);
+        let secret = X25519StaticSecret::from(*seed);
         let public = X25519PublicKey::from(&secret);
         if is_all_zero(public.as_bytes()) {
             return Err(IdentityError::DegenerateKey);
@@ -287,11 +287,11 @@ pub struct SigningKeyHandle {
 }
 
 impl SigningKeyHandle {
-    fn from_seed(seed: [u8; 32]) -> Result<Self, IdentityError> {
-        if is_all_zero(&seed) {
+    fn from_seed(seed: &[u8; 32]) -> Result<Self, IdentityError> {
+        if is_all_zero(seed) {
             return Err(IdentityError::DegenerateKey);
         }
-        let signing_key = SigningKey::from_bytes(&seed);
+        let signing_key = SigningKey::from_bytes(seed);
         let verifying_key = signing_key.verifying_key();
         if is_all_zero(verifying_key.as_bytes()) {
             return Err(IdentityError::DegenerateKey);
@@ -365,11 +365,12 @@ impl BootIdentity {
         }
 
         let mut derived = Zeroizing::new([0u8; 64]);
-        let digest = Sha512::new()
+        let mut digest = Sha512::new()
             .chain_update(BOOT_SEED_DOMAIN)
             .chain_update(master_seed.as_slice())
             .finalize();
         derived.copy_from_slice(&digest);
+        digest.zeroize();
 
         let mut hpke_seed = Zeroizing::new([0u8; X25519_KEY_LEN]);
         let mut sign_seed = Zeroizing::new([0u8; 32]);
@@ -380,8 +381,8 @@ impl BootIdentity {
             return Err(IdentityError::DegenerateKey);
         }
 
-        let hpke = HpkeRecipientHandle::from_seed(*hpke_seed)?;
-        let signing = SigningKeyHandle::from_seed(*sign_seed)?;
+        let hpke = HpkeRecipientHandle::from_seed(&hpke_seed)?;
+        let signing = SigningKeyHandle::from_seed(&sign_seed)?;
         Ok(Self { hpke, signing })
     }
 
@@ -619,12 +620,19 @@ pub struct TestEvidenceSigner {
 }
 
 impl TestEvidenceSigner {
-    /// Creates a test evidence signer from a 32-byte Ed25519 seed.
-    pub fn from_seed(seed: [u8; 32]) -> Result<Self, IdentityError> {
-        if is_all_zero(&seed) {
+    /// Creates a test evidence signer from a 32-byte Ed25519 seed, zeroizing
+    /// the local copy before returning.
+    pub fn from_seed(mut seed: [u8; 32]) -> Result<Self, IdentityError> {
+        let res = Self::from_seed_ref(&seed);
+        seed.zeroize();
+        res
+    }
+
+    fn from_seed_ref(seed: &[u8; 32]) -> Result<Self, IdentityError> {
+        if is_all_zero(seed) {
             return Err(IdentityError::DegenerateKey);
         }
-        let signing_key = SigningKey::from_bytes(&seed);
+        let signing_key = SigningKey::from_bytes(seed);
         let verifying_key = signing_key.verifying_key();
         Ok(Self {
             signing_key,
@@ -636,7 +644,7 @@ impl TestEvidenceSigner {
     pub fn generate<E: EntropySource + ?Sized>(entropy: &mut E) -> Result<Self, IdentityError> {
         let mut seed = Zeroizing::new([0u8; 32]);
         entropy.fill_bytes(&mut *seed)?;
-        Self::from_seed(*seed)
+        Self::from_seed_ref(&seed)
     }
 
     /// Returns the signer's 32-byte Ed25519 public key for [`TestEvidenceVerifier::new`].

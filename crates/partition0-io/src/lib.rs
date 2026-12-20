@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod coordinator;
+pub mod device_ring;
 pub mod identity;
 pub mod object_store;
 pub mod runtime;
@@ -13,6 +14,11 @@ pub mod runtime;
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
     LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,
+};
+pub use device_ring::{
+    need_event, ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector,
+    P0FrameEventInjector, RawDesc, ValidatedDesc, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT,
+    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
