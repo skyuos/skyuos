@@ -4,6 +4,7 @@
 
 pub mod address_space;
 pub mod context_switch;
+pub mod dma_notify;
 pub mod elf_loader;
 pub mod entry_area;
 pub mod events_timer;
@@ -33,6 +34,14 @@ pub use context_switch::{
     ContextSwitchBackends, ContextSwitchError, CoreEntryStacks, GprBackend, MsrBackend,
     PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveBackend, XsaveConfig,
     IA32_FS_BASE_MSR, IA32_GS_BASE_MSR, IA32_KERNEL_GS_BASE_MSR,
+};
+pub use dma_notify::{
+    agent_bit_for_partition, dispatch_dma_notify_call, encode_fixed_ipi_icr, handle_dma_notify,
+    handle_dma_notify_with_valid_mask, resolve_dma_notify_route, ring_index_to_mask,
+    send_fixed_ipi_with, validate_doorbell_ipi_vector, validate_queue_mask, DmaNotifyError,
+    DmaNotifyOutcome, DmaNotifyRoute, DoorbellIpiSender, DrainedDoorbells, LapicDoorbellIpiSender,
+    WorkerDoorbellSlot, WorkerDoorbellTable, DEFAULT_IPI_IDLE_SPINS, DMA_NOTIFY_VALID_QUEUE_MASK,
+    DOORBELL_IPI_VECTOR, MAX_DOORBELL_RINGS,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use elf_loader::enter_cpl3;
