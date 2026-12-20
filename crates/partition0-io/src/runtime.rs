@@ -4,7 +4,6 @@
 //! `[STATIC_DMA_ARENA]` reads: every untrusted record is copied once into a
 //! private buffer before any field is validated or decoded.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -202,28 +201,35 @@ pub fn read_snap_revoke(
     })
 }
 
-/// Copies `N` little-endian `u16` values from `arena` at `off` in a single
-/// bounded read before decoding into a private `[u16; N]`.
+/// Copies `dst.len()` little-endian `u16` values from `arena` at `off` into the
+/// caller-supplied `dst` slice using a fixed stack staging buffer (zero heap
+/// allocation), fetching each byte from `arena` exactly once.
 ///
-/// Bounds are verified against both `arena.len()` and [`STATIC_DMA_ARENA_SIZE`]
-/// before allocating the temporary staging buffer.
-pub fn read_u16_array_copy<const N: usize>(
+/// Validates bounds against both `arena.len()` and [`STATIC_DMA_ARENA_SIZE`]
+/// before reading so errors leave `dst` unchanged.
+pub fn read_u16_array_copy(
     arena: &impl UntypedSliceOps,
     off: usize,
-) -> Result<[u16; N], FrameError> {
-    let byte_len = N.checked_mul(2).ok_or(FrameError::OutOfBounds)?;
+    dst: &mut [u16],
+) -> Result<(), FrameError> {
+    const CHUNK_U16: usize = 32;
+    let byte_len = dst.len().checked_mul(2).ok_or(FrameError::OutOfBounds)?;
     let end = off.checked_add(byte_len).ok_or(FrameError::OutOfBounds)?;
     if end > arena.len() || end > STATIC_DMA_ARENA_SIZE {
         return Err(FrameError::OutOfBounds);
     }
-    let mut raw = vec![0u8; byte_len];
-    arena.read_bytes(off, &mut raw)?;
-    let mut out = [0u16; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let base = i * 2;
-        *slot = u16::from_le_bytes([raw[base], raw[base + 1]]);
+    let mut raw = [0u8; CHUNK_U16 * 2];
+    let mut cursor = off;
+    for chunk in dst.chunks_mut(CHUNK_U16) {
+        let chunk_bytes = chunk.len() * 2;
+        arena.read_bytes(cursor, &mut raw[..chunk_bytes])?;
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            let base = i * 2;
+            *slot = u16::from_le_bytes([raw[base], raw[base + 1]]);
+        }
+        cursor += chunk_bytes;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Copies `dst.len()` bytes from `arena` at `off` in a single bounded read,
@@ -436,14 +442,30 @@ mod tests {
         arena
             .write_bytes(16, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
             .unwrap();
+        let mut small = [0u16; 3];
+        read_u16_array_copy(arena, 16, &mut small).unwrap();
+        assert_eq!(small, [0x0201, 0x0403, 0x0605]);
+
+        let mut oob = [0xFFFFu16; 2];
         assert_eq!(
-            read_u16_array_copy::<3>(arena, 16),
-            Ok([0x0201, 0x0403, 0x0605])
-        );
-        assert_eq!(
-            read_u16_array_copy::<2>(arena, 1022),
+            read_u16_array_copy(arena, 1022, &mut oob),
             Err(FrameError::OutOfBounds)
         );
+        assert_eq!(oob, [0xFFFFu16; 2]);
+
+        // Exercise multi-chunk stack-staged decoding (> 32 u16 elements).
+        let mut raw_multi = [0u8; 80];
+        for i in 0..40u16 {
+            let bytes = (0x1000 + i).to_le_bytes();
+            raw_multi[usize::from(i) * 2] = bytes[0];
+            raw_multi[usize::from(i) * 2 + 1] = bytes[1];
+        }
+        arena.write_bytes(64, &raw_multi).unwrap();
+        let mut multi = [0u16; 40];
+        read_u16_array_copy(arena, 64, &mut multi).unwrap();
+        for (i, &val) in multi.iter().enumerate() {
+            assert_eq!(val, 0x1000 + i as u16);
+        }
 
         let mut dst = [0u8; 4];
         copy_bytes_bounded(arena, 17, &mut dst).unwrap();

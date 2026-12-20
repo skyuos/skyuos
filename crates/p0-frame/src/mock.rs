@@ -21,10 +21,17 @@ use crate::{
 /// Default simulated bounce I/O submission ring capacity in [`MockP0Frame`].
 pub const DEFAULT_BOUNCE_RING_CAP: usize = 64;
 
-/// Shared, safe, atomic host mock of an agent partition's `[STATIC_DMA_ARENA]`.
+/// Default base GPA for [`MockP0Frame`]'s mandatory bounce-staging region.
+pub const DEFAULT_BOUNCE_STAGING_BASE: u64 = 0x2000;
+
+/// Default byte length (256 KiB) for [`MockP0Frame`]'s mandatory bounce-staging region.
+pub const DEFAULT_BOUNCE_STAGING_LEN: u64 = 256 * 1024;
+
+/// Shared, safe, atomic host mock of an agent partition's `[STATIC_DMA_ARENA]`
+/// or Partition 0 bounce-staging region.
 ///
 /// Backed by `Arc<Vec<AtomicU32>>` so clones share the exact same underlying
-/// storage across simulated guest and Partition 0 endpoints without `unsafe`.
+/// storage across simulated endpoints without `unsafe`.
 #[derive(Clone, Debug)]
 pub struct MockArenaView {
     words: Arc<Vec<AtomicU32>>,
@@ -43,6 +50,19 @@ impl MockArenaView {
         if len > STATIC_DMA_ARENA_SIZE {
             return Err(FrameError::InvalidRange);
         }
+        Self::with_len_unchecked_cap(len)
+    }
+
+    /// Creates a zero-initialized [`MockArenaView`] for a bounce-staging region
+    /// without the [`STATIC_DMA_ARENA_SIZE`] cap.
+    pub fn with_staging_len(len: usize) -> Result<Self, FrameError> {
+        if len == 0 || len > isize::MAX as usize {
+            return Err(FrameError::InvalidRange);
+        }
+        Self::with_len_unchecked_cap(len)
+    }
+
+    fn with_len_unchecked_cap(len: usize) -> Result<Self, FrameError> {
         let word_count = len.div_ceil(4);
         let mut storage = Vec::with_capacity(word_count);
         for _ in 0..word_count {
@@ -174,6 +194,9 @@ impl UntypedSliceOps for MockArenaView {
 pub struct MockP0Frame {
     worker_id: u16,
     arenas: Vec<AgentArenaSlot<MockArenaView>>,
+    agent_ids: Vec<u16>,
+    bounce_staging: BounceStagingRange,
+    staging_view: MockArenaView,
     /// Simulated `VcpuSharedState.pending_events` (`P0_EV_*`).
     pub pending_events: u32,
     /// Simulated `VcpuSharedState.poll_active`.
@@ -186,8 +209,6 @@ pub struct MockP0Frame {
     pub monotonic_ns: u64,
     /// Recorded `(target_partition, event_mask)` injections.
     pub injected_events: Vec<(u16, u32)>,
-    /// Optional dedicated bounce-staging GPA range enforced by `submit_bounce_io`.
-    pub bounce_staging: Option<BounceStagingRange>,
     /// Maximum accepted descriptors held in `submitted_bounce_io`.
     pub bounce_ring_cap: usize,
     /// Accepted bounce I/O descriptors recorded by `submit_bounce_io`.
@@ -210,15 +231,15 @@ pub struct MockP0Frame {
 }
 
 impl MockP0Frame {
-    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count` and
-    /// full-size (16 MiB) agent arenas.
+    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count`,
+    /// full-size (16 MiB) agent arenas, and the default bounce-staging region.
     pub fn new(worker_id: u16, agent_count: u16) -> Self {
         Self::with_arena_size(worker_id, agent_count, STATIC_DMA_ARENA_SIZE)
             .expect("STATIC_DMA_ARENA_SIZE is valid")
     }
 
-    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count` and
-    /// arenas of `arena_len` bytes each.
+    /// Creates a [`MockP0Frame`] with dense agent IDs `1..=agent_count`,
+    /// arenas of `arena_len` bytes each, and the default bounce-staging region.
     pub fn with_arena_size(
         worker_id: u16,
         agent_count: u16,
@@ -229,7 +250,8 @@ impl MockP0Frame {
     }
 
     /// Creates a [`MockP0Frame`] for explicit (possibly sparse) strictly
-    /// increasing nonzero `partition_ids` with arenas of `arena_len` bytes each.
+    /// increasing nonzero `partition_ids`, arenas of `arena_len` bytes each,
+    /// and the default bounce-staging region.
     pub fn with_partition_ids(
         worker_id: u16,
         partition_ids: &[u16],
@@ -241,16 +263,23 @@ impl MockP0Frame {
         }
         validate_agent_arena_slots(&arenas)?;
         let count = arenas.len();
+        let bounce_staging =
+            BounceStagingRange::new(DEFAULT_BOUNCE_STAGING_BASE, DEFAULT_BOUNCE_STAGING_LEN)?;
+        let staging_len =
+            usize::try_from(bounce_staging.len).map_err(|_| FrameError::InvalidRange)?;
+        let staging_view = MockArenaView::with_staging_len(staging_len)?;
         Ok(Self {
             worker_id,
             arenas,
+            agent_ids: partition_ids.to_vec(),
+            bounce_staging,
+            staging_view,
             pending_events: 0,
             poll_active: false,
             armed_timer_ns: None,
             poll_or_halt_calls: 0,
             monotonic_ns: 0,
             injected_events: Vec::new(),
-            bounce_staging: None,
             bounce_ring_cap: DEFAULT_BOUNCE_RING_CAP,
             submitted_bounce_io: Vec::new(),
             bounce_completions: VecDeque::new(),
@@ -262,6 +291,22 @@ impl MockP0Frame {
             #[cfg(feature = "test-console")]
             console_writes: Vec::new(),
         })
+    }
+
+    /// Replaces the mandatory bounce-staging GPA range and reallocates its
+    /// backing [`MockArenaView`] so range and view lengths stay identical.
+    pub fn set_bounce_staging(&mut self, range: BounceStagingRange) -> Result<(), FrameError> {
+        let validated = BounceStagingRange::new(range.base, range.len)?;
+        let staging_len = usize::try_from(validated.len).map_err(|_| FrameError::InvalidRange)?;
+        let staging_view = MockArenaView::with_staging_len(staging_len)?;
+        self.bounce_staging = validated;
+        self.staging_view = staging_view;
+        Ok(())
+    }
+
+    /// Returns a cloned handle to the shared bounce-staging mock view.
+    pub fn clone_staging_view(&self) -> MockArenaView {
+        self.staging_view.clone()
     }
 
     /// Checks that `partition_id` identifies a configured agent slot and
@@ -278,6 +323,7 @@ impl MockP0Frame {
 
 impl P0Frame for MockP0Frame {
     type ArenaView = MockArenaView;
+    type StagingView = MockArenaView;
 
     fn worker_id(&self) -> u16 {
         self.worker_id
@@ -287,8 +333,20 @@ impl P0Frame for MockP0Frame {
         self.arenas.len() as u16
     }
 
+    fn agent_ids(&self) -> &[u16] {
+        &self.agent_ids
+    }
+
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
         find_agent_arena(&self.arenas, partition_id)
+    }
+
+    fn bounce_staging_range(&self) -> BounceStagingRange {
+        self.bounce_staging
+    }
+
+    fn bounce_staging_view(&self) -> &Self::StagingView {
+        &self.staging_view
     }
 
     fn take_pending_events(&mut self) -> u32 {
@@ -299,6 +357,7 @@ impl P0Frame for MockP0Frame {
 
     fn set_poll_active(&mut self, active: bool) {
         self.poll_active = active;
+        fence(Ordering::SeqCst);
     }
 
     fn inject_agent_event(
@@ -318,13 +377,9 @@ impl P0Frame for MockP0Frame {
         if u16::try_from(descs.len()).is_err() {
             return Err(FrameError::InvalidRange);
         }
-        // Validate every descriptor before accepting any (WS06 contract).
+        // Validate every descriptor against ABI rules and mandatory staging range (WS06).
         for desc in descs {
-            if let Some(staging) = self.bounce_staging {
-                staging.validate_desc(desc)?;
-            } else {
-                desc.validate().map_err(FrameError::from)?;
-            }
+            self.bounce_staging.validate_desc(desc)?;
         }
         let avail = self
             .bounce_ring_cap

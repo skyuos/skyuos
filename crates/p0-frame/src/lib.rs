@@ -17,7 +17,7 @@ pub mod bare_metal;
 #[cfg(feature = "mock")]
 pub mod mock;
 
-pub use arena::RawArenaView;
+pub use arena::{RawArenaView, RawBounceStagingView};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use bare_metal::{invoke_p0_call, p0_syscall, BareMetalP0Frame, SyscallResult};
 
@@ -218,15 +218,32 @@ pub trait P0Frame {
     /// Bounds-checked handle to an agent partition's `[STATIC_DMA_ARENA]`.
     type ArenaView: UntypedSliceOps;
 
+    /// Bounds-checked handle to Partition 0's dedicated untyped bounce-staging region.
+    type StagingView: UntypedSliceOps;
+
     /// Returns this Partition 0 worker's static worker identifier.
     fn worker_id(&self) -> u16;
 
     /// Returns the number of configured agent partitions.
     fn agent_count(&self) -> u16;
 
+    /// Returns the configured strictly increasing agent partition IDs so
+    /// callers can enumerate sparse layouts (e.g., `[1, 3]`) without assuming
+    /// `1..=agent_count()`.
+    fn agent_ids(&self) -> &[u16];
+
     /// Returns the shared DMA arena view for the configured `partition_id`, or
     /// `None` if `partition_id` is `0` or not present in the partition map.
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView>;
+
+    /// Returns the GPA `[base, base + len)` range of Partition 0's dedicated
+    /// untyped bounce-staging region backing [`Self::bounce_staging_view`].
+    fn bounce_staging_range(&self) -> BounceStagingRange;
+
+    /// Returns a safe [`UntypedSliceOps`] view over Partition 0's dedicated
+    /// untyped bounce-staging region (offset `0` corresponds to
+    /// `self.bounce_staging_range().base`).
+    fn bounce_staging_view(&self) -> &Self::StagingView;
 
     /// Atomically swaps this worker's `VcpuSharedState.pending_events` with `0`
     /// and returns the cleared `P0_EV_*` bitmask.
@@ -512,10 +529,12 @@ mod tests {
                 }
             });
 
+            const MIN_ITERS: usize = 100_000;
+            const MAX_ITERS: usize = 5_000_000;
             let mut saw_a = false;
             let mut saw_b = false;
             let mut bad = None;
-            for _ in 0..100_000 {
+            for i in 0..MAX_ITERS {
                 // SAFETY: `state` stays alive for the scope and is accessed solely via atomics.
                 let snap = unsafe { read_time_snapshot(ptr as *mut VcpuSharedState) };
                 if snap == PAIR_A {
@@ -526,12 +545,44 @@ mod tests {
                     bad = Some(snap);
                     break;
                 }
+                if i + 1 >= MIN_ITERS && saw_a && saw_b {
+                    break;
+                }
             }
             stop.store(true, Ordering::Release);
             writer.join().unwrap();
             assert_eq!(bad, None, "observed torn seqlock snapshot: {bad:?}");
-            let _ = (saw_a, saw_b);
+            assert!(
+                saw_a && saw_b,
+                "expected both pairs observed (saw_a={saw_a}, saw_b={saw_b})"
+            );
         });
+    }
+
+    #[test]
+    fn raw_bounce_staging_view_bounds_and_atomics() {
+        let mut backing = [0u32; 8];
+        let byte_len = backing.len() * 4;
+        // SAFETY: `backing` is 4-byte aligned, live, and exclusively accessed
+        // through `view` inside this test.
+        let view =
+            unsafe { RawBounceStagingView::new(backing.as_mut_ptr().cast::<u8>(), byte_len) }
+                .unwrap();
+        assert_eq!(view.len(), byte_len);
+        view.write_bytes(4, b"bounce").unwrap();
+        let mut out = [0u8; 6];
+        view.read_bytes(4, &mut out).unwrap();
+        assert_eq!(&out, b"bounce");
+        assert_eq!(
+            view.read_bytes(byte_len, &mut [0u8; 1]),
+            Err(FrameError::OutOfBounds)
+        );
+        unsafe {
+            assert_eq!(
+                RawBounceStagingView::new(backing.as_mut_ptr().cast::<u8>(), 0).err(),
+                Some(FrameError::InvalidRange)
+            );
+        }
     }
 
     #[cfg(feature = "mock")]
@@ -607,6 +658,7 @@ mod tests {
         fn mock_p0_frame_supports_sparse_partition_ids() {
             let mut frame = mock::MockP0Frame::with_partition_ids(0, &[1, 3], 4096).unwrap();
             assert_eq!(frame.agent_count(), 2);
+            assert_eq!(frame.agent_ids(), &[1, 3]);
             assert!(frame.agent_arena(0).is_none());
             assert!(frame.agent_arena(2).is_none());
 
@@ -675,10 +727,27 @@ mod tests {
             let mut frame = mock::MockP0Frame::with_arena_size(1, 2, 4096).unwrap();
             assert_eq!(frame.worker_id(), 1);
             assert_eq!(frame.agent_count(), 2);
+            assert_eq!(frame.agent_ids(), &[1, 2]);
             assert!(frame.agent_arena(0).is_none());
             assert!(frame.agent_arena(1).is_some());
             assert!(frame.agent_arena(2).is_some());
             assert!(frame.agent_arena(3).is_none());
+
+            // Default mandatory bounce staging view matches its range.
+            assert_eq!(
+                frame.bounce_staging_view().len() as u64,
+                frame.bounce_staging_range().len
+            );
+            frame
+                .bounce_staging_view()
+                .write_bytes(0, b"staged-io")
+                .unwrap();
+            let mut staged = [0u8; 9];
+            frame
+                .clone_staging_view()
+                .read_bytes(0, &mut staged)
+                .unwrap();
+            assert_eq!(&staged, b"staged-io");
 
             // Events, poll_active, timer, halt, monotonic clock.
             frame.pending_events = P0_EV_TIMER | P0_EV_AGENT_DOORBELL;
@@ -712,8 +781,11 @@ mod tests {
                 Err(FrameError::InvalidRange)
             );
 
-            // Bounce I/O validation, staging-range enforcement, and partial prefix acceptance (WS06).
-            frame.bounce_staging = Some(BounceStagingRange::new(0x2000, 0x2000).unwrap());
+            // Bounce I/O validation, mandatory staging-range enforcement, and partial prefix acceptance (WS06).
+            frame
+                .set_bounce_staging(BounceStagingRange::new(0x2000, 0x2000).unwrap())
+                .unwrap();
+            assert_eq!(frame.bounce_staging_view().len(), 0x2000);
             let mut outside_staging = valid_bounce_desc(98);
             outside_staging.buf_gpa = 0x5000;
             assert_eq!(

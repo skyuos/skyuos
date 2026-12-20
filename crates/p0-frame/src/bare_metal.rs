@@ -4,15 +4,15 @@
 
 use core::arch::asm;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
-use frame_api::FrameError;
+use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     AttestationReq, BounceIoComp, BounceIoDesc, HvCallNumber, HvStatus, P0Call, PartitionLoadSpec,
     PartitionOp, SnapCommitAckNotice, VcpuSharedState,
 };
 
-use crate::arena::RawArenaView;
+use crate::arena::{RawArenaView, RawBounceStagingView};
 use crate::{
     find_agent_arena, read_time_snapshot, validate_agent_arena_slots, AgentArenaSlot,
     BounceStagingRange, P0Frame,
@@ -105,13 +105,15 @@ fn read_rdtsc() -> u64 {
 
 /// Bare-metal [`P0Frame`] backed by `cvm-hv` `SYSCALL` transitions, this
 /// worker's [`VcpuSharedState`], mapped agent [`AgentArenaSlot`] slices, and a
-/// dedicated untyped bounce-staging GPA range.
+/// dedicated untyped bounce-staging GPA range and view.
 pub struct BareMetalP0Frame<'a> {
     worker_id: u16,
     shared_state: *mut VcpuSharedState,
     arenas: &'a [AgentArenaSlot<RawArenaView>],
+    agent_ids: &'a [u16],
     va_to_gpa_offset: u64,
     bounce_staging: BounceStagingRange,
+    staging_view: RawBounceStagingView,
 }
 
 impl<'a> BareMetalP0Frame<'a> {
@@ -119,8 +121,11 @@ impl<'a> BareMetalP0Frame<'a> {
     ///
     /// `va_to_gpa_offset` is subtracted from Partition 0 virtual addresses to
     /// obtain GPAs passed to `cvm-hv` (use `0` for identity-mapped RAM).
+    /// `agent_ids` must match `arenas[i].partition_id` in exact order so
+    /// [`P0Frame::agent_ids`] returns a zero-allocation slice.
     /// `bounce_staging` defines the sole Partition 0 GPA range permitted as
-    /// `BounceIoDesc::buf_gpa` targets in [`P0Frame::submit_bounce_io`].
+    /// `BounceIoDesc::buf_gpa` targets in [`P0Frame::submit_bounce_io`], and
+    /// `staging_view` provides safe atomic access over that same region.
     ///
     /// # Safety
     ///
@@ -128,17 +133,20 @@ impl<'a> BareMetalP0Frame<'a> {
     ///   [`VcpuSharedState`] for lifetime `'a`, with no non-atomic Rust
     ///   references aliasing it.
     /// - `arenas` must have strictly increasing nonzero partition IDs matching
-    ///   the configured `StaticPartitionMap` (validated at runtime here).
+    ///   `agent_ids` and the configured `StaticPartitionMap`.
     /// - `[bounce_staging.base, bounce_staging.base + bounce_staging.len)` must
     ///   be a dedicated, mapped, untyped Partition 0 GPA range completely
     ///   disjoint from Rust stack, heap, code, and static data (so async
-    ///   `Read`/`NetRx` bounce completions cannot violate Rust aliasing rules).
+    ///   `Read`/`NetRx` bounce completions cannot violate Rust aliasing rules),
+    ///   and must correspond to the exact memory backing `staging_view`.
     pub unsafe fn new(
         worker_id: u16,
         shared_state: *mut VcpuSharedState,
         arenas: &'a [AgentArenaSlot<RawArenaView>],
+        agent_ids: &'a [u16],
         va_to_gpa_offset: u64,
         bounce_staging: BounceStagingRange,
+        staging_view: RawBounceStagingView,
     ) -> Result<Self, FrameError> {
         if shared_state.is_null() {
             return Err(FrameError::InvalidRange);
@@ -147,20 +155,27 @@ impl<'a> BareMetalP0Frame<'a> {
             return Err(FrameError::Unaligned);
         }
         validate_agent_arena_slots(arenas)?;
+        if agent_ids.len() != arenas.len() {
+            return Err(FrameError::InvalidRange);
+        }
+        for (slot, &id) in arenas.iter().zip(agent_ids.iter()) {
+            if slot.partition_id != id {
+                return Err(FrameError::InvalidRange);
+            }
+        }
         let staging = BounceStagingRange::new(bounce_staging.base, bounce_staging.len)?;
+        if staging.len != staging_view.len() as u64 {
+            return Err(FrameError::InvalidRange);
+        }
         Ok(Self {
             worker_id,
             shared_state,
             arenas,
+            agent_ids,
             va_to_gpa_offset,
             bounce_staging: staging,
+            staging_view,
         })
-    }
-
-    /// Returns the dedicated untyped bounce-staging GPA range enforced by
-    /// [`P0Frame::submit_bounce_io`].
-    pub const fn bounce_staging(&self) -> BounceStagingRange {
-        self.bounce_staging
     }
 
     fn ptr_to_gpa<T>(&self, ptr: *const T) -> Result<u64, FrameError> {
@@ -172,6 +187,7 @@ impl<'a> BareMetalP0Frame<'a> {
 
 impl P0Frame for BareMetalP0Frame<'_> {
     type ArenaView = RawArenaView;
+    type StagingView = RawBounceStagingView;
 
     fn worker_id(&self) -> u16 {
         self.worker_id
@@ -181,8 +197,20 @@ impl P0Frame for BareMetalP0Frame<'_> {
         self.arenas.len() as u16
     }
 
+    fn agent_ids(&self) -> &[u16] {
+        self.agent_ids
+    }
+
     fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
         find_agent_arena(self.arenas, partition_id)
+    }
+
+    fn bounce_staging_range(&self) -> BounceStagingRange {
+        self.bounce_staging
+    }
+
+    fn bounce_staging_view(&self) -> &Self::StagingView {
+        &self.staging_view
     }
 
     fn take_pending_events(&mut self) -> u32 {
@@ -199,6 +227,9 @@ impl P0Frame for BareMetalP0Frame<'_> {
             let ptr = addr_of_mut!((*self.shared_state).poll_active);
             AtomicU32::from_ptr(ptr).store(u32::from(active), Ordering::Release);
         }
+        // Full fence matches design §7.1 poll-to-sleep ordering so subsequent
+        // queue re-reads cannot be hoisted ahead of clearing `poll_active`.
+        fence(Ordering::SeqCst);
     }
 
     fn inject_agent_event(
