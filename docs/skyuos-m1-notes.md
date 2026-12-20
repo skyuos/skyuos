@@ -311,7 +311,24 @@ _Pending._
 
 ## FS24
 
-_Pending._
+- Branch: `gemini/FS24-send-full`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/send.rs` (exported and re-exported from `src/lib.rs`):
+    - `StreamSink` trait (`type Error`, `on_header`, `on_record`), `EncodedStreamSink<F>` (single reusable `RECORD_LEN_WRITE`-byte buffer forwarding canonical wire bytes to `F: FnMut(&[u8]) -> Result<(), E>` without buffering the entire stream in RAM), `EncodeSinkError<E>`, `SendSummary { header, sender_txg, root_dir_id, record_count, object_count, write_count }`, and `SendError<E>` (`Display` + `core::error::Error`, `From` conversions for `BlkPtrError`, `DnodeError`, `ObjSetError`, `TreeError`, `StreamError`).
+    - `send_full(io, cache, layout, root_bp, lineage_id, sink)` starting strictly from an `ObjSetRoot` `BlkPtr`:
+      - Note on `FS23` header fields: `StreamHeader` carries `(lineage_id, target_root_phys, target_root_logical, base)` without `sender_txg`; `send_full` takes `lineage_id: [u8; 16]`, emits `base: None`, and returns `sender_txg: root_bp.birth_txg` in `SendSummary` for `CheckpointManifest::sender_txg` (§6.5).
+      - Rejects non-canonical hole `root_bp`, out-of-data-region pointers (`layout.is_data_block` checked before any cache lookup or I/O so primary/mirror uberblock rings and intent log are never read), `level != 0`, `obj_type != ObjSetRoot`, `phys_blake3` mismatches via `read_verified_block`, `ObjSetRoot::decode` checksum/layout failures, and `ObjSetRoot::logical_blake3` mismatches.
+      - Emits `StreamHeader` (`base: None`), meta-dnode `OBJECT` (`ObjectId::META_DNODE`, `replace: false`), every live user object (`FileData | Directory | Symlink`) in strictly ascending `ObjectId` order (`replace: true`), each object's non-hole `WRITE` blocks in strictly ascending `block_idx` order (skipping sparse holes), and `StreamRecord::End { record_count }`.
+      - Iterative fan-out-64 `TreeWalker` keeps per-level indirect buffers on the heap (`<= MAX_NLEVELS - 1 = 4` per active tree) and reuses a single `Box<[u8; BLOCK_SIZE]>` payload buffer via `core::mem::swap` for zero per-block heap allocations and `< 1 KiB` stack usage.
+      - Enforces `phys_blake3`, `BlkPtr` encoding/data-region/`level`/`obj_type`, `child.birth_txg <= parent.birth_txg` (including `meta_dnode.root_bp <= root_bp.birth_txg` and `user.root_bp <= meta_leaf.birth_txg`), canonical holes, non-all-hole indirects, canonical root height (`nlevels >= 2` must have a non-hole slot in `1..64`), non-zero leaves, `block_idx < ceil(dnode.size / BLOCK_SIZE)`, canonical free slot `0` in `meta_dnode` block `0`, and user object-type whitelist.
+  - Unit tests (6 tests in `send::tests`): empty objset full send (hole root and flushed on-disk root), multi-object full send (directory with verified LZ4 compression, 3-level sparse file with holes, 3-level 70-block mixed LZ4/incompressible file, symlink, empty file, and freed slot excluded) round-tripped through `EncodedStreamSink` + `decode_stream`, placement/TXG/compression/generation independence (byte-identical records + `End` + `logical_blake3`), single-bit corruption detection (`ObjSetRoot`, meta-dnode indirect, meta-dnode leaf, user indirect, user leaf, plus recomputed-`phys_blake3` checksum mismatch and `LogicalDigestMismatch`), `RingGuardIo` asserting zero reads to primary/mirror uberblock rings or intent log (both valid send and pre-I/O rejection of ring/log/OOB `root_bp`), and invalid pointer / non-canonical tree / sink error propagation / `Display` checks.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS25
 
