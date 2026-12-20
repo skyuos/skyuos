@@ -271,7 +271,24 @@ _Pending._
 
 ## FS13
 
-_Pending._
+- Branch: `gemini/FS13-directories`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `Cargo.toml`/`Cargo.lock` edits):
+  - `docs/skyuos-design.md` §6.1 (`†`): specified the canonical on-disk `Directory` object format (`SKYUDR01`), empty-directory representation (`size == 0`, `nlevels == 1`, `root_bp == BlkPtr::hole()`), 32-byte header, 24-byte + `name_len` zero-padded variable entries, strict raw-byte sorting, zero trailing block padding, and `DOMAIN_LEAF` determinism.
+  - `src/dir.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `DIR_MAGIC = *b"SKYUDR01"`, `DIR_VERSION = 1`, `DIR_HEADER_LEN = 32`, `DIR_ENTRY_HEADER_LEN = 24`, `MAX_DIR_NAME_LEN = 255`.
+    - Types: `DirEntryKind` (`FileData = 2`, `Directory = 3`, `Symlink = 4`), `DirEntry { name, handle: ObjHandle, kind }`, `ReaddirPage { entries, next_cursor }`, `DirCommit`, `UnlinkCommit`, `RenameCommit`, `DirError` (`Copy`, `Display`, `core::error::Error`), and `DirFailure { error, allocated }` (`Deref`, `Display`, `core::error::Error`).
+    - Validation & codecs: `validate_entry_name` (non-empty, `<= 255` bytes, no `'/'`, no `'\0'`, rejects `"."` and `".."`), `encode_dir_entries` (strictly ascending unique names, zero reserved bytes), and `decode_dir_entries` (rejects bad magic/version, `entry_count == 0` headers, nonzero reserved bytes, `ObjectId(0)`, `generation == 0`, invalid `entry_type`, invalid names, truncated data, trailing bytes, and unsorted/duplicate entries). `read_and_decode_dir` also enforces strictly zero tail padding in `[size % 4096 .. 4096]` and canonical empty `(size == 0, hole root_bp)`.
+    - Operations: `is_empty`, `lookup` (binary search), `create` (checks parent dir, target generation/type, duplicates), `unlink` (non-directories; rejects directories with `IsDirectory`), `rmdir` (checks `is_empty`, rejects non-empty with `DirectoryNotEmpty` and non-dirs with `NotDirectory`), `would_create_cycle` (BFS/DFS with visited set guarding corrupt cycles), `rename` (same-dir & cross-dir, POSIX replace rules, self-rename no-op, direct self-parenting + descendant cycle check, restores previous `dst` dnode on second staging failure), and `readdir` (key-based byte-slice cursor pagination).
+    - Block persistence diffs changed 4 KiB blocks and collapses tree height before rewriting when shrinking across an indirect-level boundary; all partial allocations from `cow_write_blocks`/`cow_truncate` or cross-dir rename are forwarded in `DirFailure::allocated` for `FS11`/`FS12` rollback.
+    - Caller/cross-pool notes: `dir.rs` owns directory entries only (`FS14` owns `nlink`, timestamps, and freeing orphaned objects via `ObjSet::free_object`). Because `entry.generation` resides inside the `Directory` leaf bytes hashed by `DOMAIN_LEAF` (unlike `Dnode::generation`, excluded from `DOMAIN_DNODE_BLOCK`), `send`/`recv` `WRITE` records replay it verbatim (§6.3); `FS26` should account for this when opening received objects whose pool-local `Dnode::generation` may differ.
+  - Unit tests (8 new tests in `dir::tests`): POSIX name rules, encode/decode round-trip & strict rejections, `lookup`/`create`/`unlink`/`rmdir` lifecycle (including empty collapse to hole, stale handle, target mismatch, duplicate, non-empty dir), same-dir & cross-dir `rename` (overwrite file->file, empty dir->empty dir, file<->dir mismatch, non-empty target, self-rename no-op, direct & descendant cycles, cross-dir failure forwarding both allocated blocks and preserving both dirs), multi-block (> 4 KiB, `nlevels >= 2`) growth/shrink + `readdir` pagination (including `max_entries == 0`), **order-independence verifying bit-for-bit identical 4 KiB blocks and `logical_blake3` digest** (fwd, rev, shuffled across TXGs), nonzero trailing padding rejection & I/O failure rollback forwarding, and `Display`/`Error` smoke test.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (136 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS14
 
