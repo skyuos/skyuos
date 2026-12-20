@@ -72,7 +72,24 @@ _Pending._
 
 ## IO08
 
-_Pending._
+- Branch: `gemini/IO08-vaes-dual-check`
+- Scope:
+  - `crates/p0-vaes`: `#![no_std]`, zero external dependencies, zero heap allocation, zero `Cargo.toml`/`Cargo.lock` changes.
+    - `src/aes.rs`: Self-contained pure-Rust AES-256 key expansion (forward + Equivalent Inverse Cipher matching `VAESDEC`/`VAESDECLAST`), scalar block encrypt/decrypt, IEEE P1619 GF(2^128) tweak multiplication (`0x87` reduction polynomial, matching `IO07`), constant-time block diff, and volatile zeroization (`core::ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)`).
+    - `src/vaes.rs`: Private `x86_64` `#![no_std]` `CPUID`/`XGETBV(0)` probe (`OSXSAVE`, `XCR0 & 0xE6 == 0xE6`, `CPUID.07H.0:EBX.AVX512F`, `CPUID.07H.0:ECX.VAES`, cached atomically) and `#[target_feature(enable = "avx512f,vaes")]` 8-block interleaved `VAES` encrypt-then-decrypt with in-register compare (`vpxorq` + `vptestmq` across two ZMM registers) and decrypt kernels. Gated on `all(target_arch = "x86_64", target_feature = "sse")` to avoid Rust's `#[deny(x86_softfloat_sse)]` on soft-float `x86_64-unknown-none`.
+    - `src/lib.rs`: Safe public API with no `unsafe` exposed to callers.
+  - `docs/skyuos-design.md` §4.3 (`†` amendment): Documented `p0-vaes`'s exact three-part `unsafe` surface.
+- Exported APIs (`p0_vaes`):
+  - Constants: `XTS_KEY_LEN` (64), `XTS_AES_KEY_LEN` (32), `XTS_BLOCK_LEN` (16), `XTS_SECTOR_SIZE` (512), `XTS_DATA_UNIT_SIZE` (4096), `INTERLEAVE_BLOCKS` (8), `INTERLEAVE_BYTES` (128).
+  - Feature selection: `enum Backend { Avx512Vaes, ScalarFallback }`, `fn has_avx512_vaes() -> bool`, `fn backend() -> Backend`.
+  - Results & errors: `struct DualCheckResult { pub blocks_verified: usize, pub backend: Backend }`, `enum DualCheckError { EmptyBuffer, UnalignedLength { len, alignment }, LbaOverflow, Mismatch { block_offset }, Halted }`.
+  - Engine: `struct XtsDualCheck` (`new`, `new_scalar`, `backend`, `is_halted`, `halt_and_zeroize`, `encrypt_data_unit`, `decrypt_data_unit`, `encrypt_blocks`, `decrypt_blocks`; `Drop` calls `halt_and_zeroize`; `Debug` redacts key material).
+- Pointers for `IO42`:
+  - `XtsDualCheck` holds four independently expanded round-key schedules (`enc_data_rk`, `dec_data_rk`, `enc_tweak_rk`, `ver_tweak_rk`) so a single-bit fault in either `K1`/`K2` expansion, tweak state, or ciphertext register triggers `DualCheckError::Mismatch { block_offset }`.
+  - Ciphertext is held in ZMM registers (AVX-512 path) or stack scratch buffers (scalar path) and written to the caller slice only after the entire 8-block batch passes verification; on mismatch in `encrypt_blocks`, the entire multi-block caller buffer and all four key schedules are volatile-zeroized and `halted = true` is latched permanently.
+  - For bare-metal Partition 0 targets enabling SSE/XSAVE in their target spec, `vaes` activates automatically via `target_feature = "sse"`; the default soft-float `x86_64-unknown-none` target compiles cleanly on `ScalarFallback`.
+  - Because `p0-vaes` has zero external dependencies and is strictly `#![no_std]`, Verus/model code in `IO42` can mirror the `halted` latch + zeroize-on-mismatch state transition directly against `DualCheckError::{Mismatch, Halted}`.
+  - Note: Devbox CPU lacks `avx512f`/`vaes`, so `avx512_vaes_symbol_compiles_and_matches_scalar_when_available` asserts symbol compilation/linkage and auto-skips runtime AVX-512 execution; run `cargo test -p p0-vaes` on Zen 4/5 or Emerald Rapids hardware (`IT09`) to exercise the live AVX-512F/VAES parity test.
 
 ## IO40
 
