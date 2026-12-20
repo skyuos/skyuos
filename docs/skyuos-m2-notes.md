@@ -433,7 +433,21 @@ _Pending._
 
 ## HV16
 
-_Pending._
+- Branch: `gemini/HV16-dma-notify`
+- Scope:
+  - `crates/cvm-hv/src/dma_notify.rs` (explicitly re-exported from `crates/cvm-hv/src/lib.rs`, `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]`; `Cargo.toml`, `Cargo.lock`, `events_timer.rs`, `lapic.rs`, and `smp.rs` untouched):
+    - **Constants & validation:** `MAX_DOORBELL_RINGS = 5`, `DMA_NOTIFY_VALID_QUEUE_MASK = 0x1F` (covers queue 0 `1 << 0`, `EV_VIRTIO_BLK`, `EV_VIRTIO_NET`, `EV_SNAP_DOORBELL`, and `linux-abi` console ring `1 << 4`), `DOORBELL_IPI_VECTOR = 0x41`, `DEFAULT_IPI_IDLE_SPINS = 100_000`, `ring_index_to_mask`, `validate_queue_mask`, `agent_bit_for_partition`, and `validate_doorbell_ipi_vector`.
+    - **Static routing & caller separation (§3.2, §7.1):** `resolve_dma_notify_route(map, partition_id) -> Result<DmaNotifyRoute, DmaNotifyError>` rejects Partition 0 with `Partition0NotAllowed` (`HvStatus::Eperm`), rejects unknown/out-of-range/unmapped agent IDs or invalid `target_core_id` (`>= map.total_cores`) with `HvStatus::Einval`.
+    - **Cache-line-aligned per-worker state:** `WorkerDoorbellSlot` (`#[repr(C, align(64))]`, 64 B: `pending_agents: AtomicU64`, `pending_queues: AtomicU32`, `ipi_sent_count`, `ipi_elided_count`, `drain_pending_agents`, `drain_pending_queues`, `has_agent_pending`, `reset`) and `WorkerDoorbellTable` (`[WorkerDoorbellSlot; MAX_P0_WORKERS]`, `const fn new()` for static `.bss`).
+    - **Ordered doorbell protocol (§7.1, pipeline 2):** `handle_dma_notify` / `handle_dma_notify_with_valid_mask` record `agent_bit` and `dev_queue_mask` with `Release`, call `SharedStateOps::raise_events_and_check_poll_active(P0_EV_AGENT_DOORBELL)` (`fetch_or(AcqRel)` → `fence(SeqCst)` → `poll_active.load(Acquire)`), and invoke `DoorbellIpiSender::send_doorbell_ipi(route.target_core_id)` **only** when `poll_active == 0`. `ipi_sent_count` increments only after `send_doorbell_ipi` succeeds; pending bits remain latched on IPI failure (`LapicError::IcrDeliveryTimeout` → `HvStatus::Eio`).
+    - **LAPIC fixed-IPI backend:** `encode_fixed_ipi_icr`, `send_fixed_ipi_with`, and `LapicDoorbellIpiSender<'a, A: IcrAccess + ?Sized>` (reuses `HV05`'s `PerCoreState` and `Lapic`; verifies target core is `Online`, `reported_apic_id` agrees if reported, and destination APIC ID `!= 0xFF`).
+    - **Hypercall adapter:** `dispatch_dma_notify_call(map, doorbells, worker_shared, partition_id, regs, ipi_sender) -> Option<HypercallResult>` rejects Partition 0 uniformly with `HvStatus::Eperm` before decoding argument registers, validates `HvCall::DmaNotify` framing, and returns `None` for all other call numbers.
+    - `DmaNotifyError` implements `Display`, `core::error::Error`, `From<LapicError>`, and `From<DmaNotifyError> for HvStatus`.
+  - Host unit tests (`dma_notify::tests`, 9 tests) cover sleeping-worker IPI delivery with strict ordering spy, polling-worker IPI suppression + cross-worker isolation, IPI failure telemetry/latching, deterministic poll-to-sleep interleaving (both sides of the fence), multi-threaded 5,000-iteration poll-to-sleep zero-lost-wakeup stress test, concurrent multi-agent bit sharing & atomic drain on the same worker, caller/routing/ring/mask/missing-worker rejections without mutation, `dispatch_dma_notify_call` ABI & uniform `Eperm`, and `LapicDoorbellIpiSender` ICR encoding/validation/timeout.
+- Gotchas / Handoff (`HV17`, `HV30`):
+  - Compose `dispatch_dma_notify_call` alongside `events_timer::dispatch_timer_or_halt_call` inside `HV17`'s hypercall dispatcher; pass `&[&worker0_shared, &worker1_shared]` indexed by `p0_worker_id` and a `LapicDoorbellIpiSender::new(&lapic, &per_core, DOORBELL_IPI_VECTOR)`.
+  - Wire an IDT handler for `DOORBELL_IPI_VECTOR` (`0x41`) to send EOI and wake any halted Partition 0 worker in `PollOrHalt`.
+  - Non-blocking `HV15` follow-up (tightening intermediate `is_writable()` in `events_timer::walk_user_leaf_pte`) was intentionally left out to keep `HV16` minimal.
 
 ## HV17
 
