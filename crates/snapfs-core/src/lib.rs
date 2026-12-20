@@ -15,10 +15,12 @@ pub mod dir;
 pub mod dnode;
 pub mod fs;
 pub mod fsync;
+pub mod holds;
 pub mod intent_log;
 pub mod intent_log_replay;
 pub mod machine;
 pub mod objset;
+pub mod recv;
 pub mod release;
 pub mod send;
 pub mod send_inc;
@@ -71,6 +73,7 @@ pub use fsync::{
     IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, COALESCE_MIN_EXTENT_BYTES,
     WRITE_OP_HEADER_LEN,
 };
+pub use holds::{HoldError, HoldReleaseSummary, SendHold, SendHoldTable, MAX_SEND_HOLDS};
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
     decode_record_header as decode_log_record_header,
@@ -91,6 +94,10 @@ pub use objset::{
     ObjHandle, ObjSet, ObjSetCommit, ObjSetError, ObjSetFailure, ObjSetRoot, MAX_META_DNODE_BLOCKS,
     MAX_META_DNODE_BYTES, MAX_OBJECT_COUNT, OBJSET_ROOT_CHECKSUM_LEN, OBJSET_ROOT_CHECKSUM_OFFSET,
     OBJSET_ROOT_LEN, OBJSET_ROOT_MAGIC, OBJSET_ROOT_VERSION,
+};
+pub use recv::{
+    recv_bytes, recv_bytes_with_tracker, recv_stream, recv_stream_with_tracker, RecvError,
+    RecvOptions, RecvSummary,
 };
 pub use release::{
     HoldDecision, HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate,
