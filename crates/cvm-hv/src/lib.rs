@@ -6,9 +6,11 @@ pub mod address_space;
 pub mod entry_area;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
+pub mod lapic;
 pub mod page_table;
 pub mod partition_map;
 pub mod serial;
+pub mod smp;
 pub mod syscall;
 
 pub use address_space::{
@@ -17,7 +19,9 @@ pub use address_space::{
     KernelTypedProtLayout, P0ProtLayout, PartitionAddressSpace, StaticRootExpectation,
     USER_ASID_SLOTS, USER_PML4_ENTRIES,
 };
+pub use lapic::*;
 pub use page_table::*;
+pub use smp::*;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).
 pub const COM1_PORT: u16 = 0x3F8;
@@ -45,6 +49,14 @@ pub const ENTRY_AREA_BANNER: &str = "cvm-hv: entry area core 0 ok";
 /// Serial banner printed once the `SYSCALL`/`SYSRETQ` trampoline and MSRs are
 /// installed and verified on core 0.
 pub const SYSCALL_BANNER: &str = "cvm-hv: syscall trampoline ok";
+
+/// Serial banner printed once core 0's `nosmt` check, LAPIC SVR/timer config,
+/// and `PerCoreState[0]` are initialized.
+pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
+
+/// Serial banner printed once Application Processor 1 completes bring-up and
+/// publishes a distinct APIC ID.
+pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
 
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].

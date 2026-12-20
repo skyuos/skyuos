@@ -154,7 +154,31 @@ _Pending._
 
 ## HV05
 
-_Pending._
+- Branch: `gemini/HV05-smp-bringup`
+- Scope:
+  - `crates/cvm-hv/src/lapic.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - Pure `#![no_std]` zero-heap xAPIC MMIO / x2APIC MSR constants and validators: `LAPIC_DEFAULT_BASE = 0xFEE0_0000`, `IA32_APIC_BASE_*`, `IA32_X2APIC_MSR_BASE = 0x800`, register offsets (`ID`, `VERSION`, `TPR`, `EOI`, `SVR`, `ESR`, `ICR_LOW`, `ICR_HIGH`, `LVT_TIMER`, `INITIAL_COUNT`, `CURRENT_COUNT`, `DCR`), `x2apic_msr_for_offset`, `SVR = 0x1FF` / `encode_svr`, `TimerMode` (`OneShot`, `Periodic`) / `encode_lvt_timer`, `DCR_DIV_BY_16 = 0x3` / `is_valid_dcr`, `XAPIC_BROADCAST_ID = 0xFF` rejected in `encode_icr_high` / `encode_init_icr` / `encode_sipi_icr` / `encode_sipi_icr_for_addr`, `startup_page_from_phys` (`< 1 MiB`, 4 KiB-aligned), `encode_x2apic_icr`, and overflow-safe `u128` `ns_to_lapic_ticks`.
+    - `IcrAccess` register seam + host-testable `wait_icr_idle_with` / `send_init_sipi_sipi_with` (checking ICR idle before initial INIT and propagating `LapicError::IcrDeliveryTimeout`), plus bare-metal `Lapic` MMIO handle and `read_apic_base_msr`.
+  - `crates/cvm-hv/src/smp.rs` (re-exported from `crates/cvm-hv/src/lib.rs`):
+    - SDM-compliant `nosmt` CPUID enforcement (`verify_nosmt_topology_with`, `verify_nosmt_with`, `check_intel_topology_level`, `check_amd_threads_per_core`, `NosmtTopology`): uses Intel `EAX[4:0]` SMT shift on leaf `0x1F` (preferred) / `0xB` (not diagnostic `EBX[15:0]`), requires `CPUID(0x8000_0001).ECX[22]` (`TOPOEXT`) for AMD leaf `0x8000_001E`, fails closed on `max_basic < 1` or malformed/ambiguous nonzero leaf data (`SmpError::AmbiguousTopology`), and exposes `validate_apic_id_nosmt`, `verify_distinct_core_id`, and `check_unique_core_ids`.
+    - `#[repr(C, align(64))]` share-nothing `PerCoreState` (64 B, zero cross-core locks) with atomic CAS `CoreState` (`Offline -> Starting -> Online | Failed`) in `state: AtomicU8` and `reported_apic_id: AtomicU32`, in `[PerCoreState; MAX_CORES]` (reusing `partition_map::MAX_CORES = 64` alongside `REF_CORES = 16`). Non-atomic fields are written strictly before `Offline -> Starting` CAS + `Release` fence + SIPI; thereafter both BSP and AP hold only `&PerCoreState`.
+    - Host-testable `start_ap_with` (rejecting `core_id == 0`, `0xFF` broadcast, BSP self-SIPI, APIC ID mismatch, bad trampoline addr, and non-`Offline` CAS; marking `Failed` on ICR error; returning early on `CoreFailed`) plus bare-metal `cpuid_count`, `verify_nosmt_topology`, `verify_nosmt`, and `start_ap`.
+  - `crates/cvm-hv/src/lib.rs`: Exports/re-exports `lapic` and `smp`, adds `SMP_BANNER = "cvm-hv: smp core 0 ok"` and `AP1_ONLINE_BANNER = "cvm-hv: smp ap 1 online"`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`:
+    - Real 16→32→64 real-mode AP trampoline (`ap_trampoline_start..ap_trampoline_end`) copied to physical `0x8000` (SIPI vector `0x08`) reading `ApMailbox` at `0x9000` (`hv_cr3`, `stack_top`, `entry_rip`, `core_id`), enabling `IA32_EFER.LME | IA32_EFER.NXE` before `CR0.PG`.
+    - Dedicated `CORE1_HV_PML4` (`hv_cr3[1]` with private `PDPT` copying `PDPT[0]` and `PDPT[3]` uncacheable LAPIC MMIO), `CORE1_PT_POOL`, `CORE1_ENTRY_BACKING` (`build_entry_area_tables` + `verify_entry_area_invariants`), and 64 KiB `CORE1_STACK`.
+    - `ap_entry64(core_id)`: loads core 1's GDT/TSS/IDT (`load_core_tables`), re-checks `nosmt`, enables AP 1 LAPIC SVR (`0x1FF`), verifies distinct hardware APIC ID, publishes `reported_apic_id`, and CAS-transitions `Starting -> Online` (or `Failed`).
+    - When `topo.logical_cpus >= 2`, BSP brings up AP 1, verifies `CoreState::Online` and distinct `reported_apic_id != bsp_apic_id`, prints `cvm-hv: smp ap 1 online (apic_id=1, bsp_apic_id=0)` and `cvm-hv: smp core 0 ok`, and exits `33`. When `logical_cpus == 1` (`scripts/run-qemu-hv.sh`), skips AP 1 and exits `33`.
+- Gotchas:
+  - `partition_map::MAX_CORES` from `HV02` is `64` (`REF_TOTAL_CORES = 16`), so `smp.rs` reuses `partition_map::MAX_CORES` directly.
+  - `0xFEE0_0000` sits outside the 1 GiB boot identity map, so both `hv_cr3[0]` and `hv_cr3[1]` map that 4 KiB page explicitly with `PCD | PWT | NX | RW | P` (`U/S = 0`).
+  - Under QEMU 8.2.2 TCG:
+    - `./scripts/run-qemu-hv.sh` (`-cpu max`, 1 vCPU): `HTT == 0`, exits `33` (`BOOT_BANNER`, `ENTRY_AREA_BANNER`, `SMP_BANNER`).
+    - `-cpu Skylake-Client -smp 2,cores=2,threads=1`: exits `33` with `cvm-hv: smp ap 1 online (apic_id=1, bsp_apic_id=0)` and `cvm-hv: smp core 0 ok`.
+    - `-cpu Skylake-Client -smp 2,cores=1,threads=2`: exits `35` with `HV05 nosmt enforcement failed: SmtEnabled { threads_per_core: 2 }`.
+    - `-cpu max -smp 2,cores=2,threads=1`: TCG identifies as `AuthenticAMD` without `topoext`, so `verify_nosmt_topology` fails closed with `AmbiguousTopology` (exit `35`).
+  - `spin_delay(100_000)` in `Lapic::send_init_sipi_sipi` is uncalibrated (~0.3–1.3 ms on fast x86-64 cores) and should be replaced with a calibrated timer delay (10 ms INIT-to-SIPI / 200 µs SIPI-to-SIPI per Intel SDM Vol. 3A §8.4.4.1 / §9.4.4.1) once calibrated timers are wired.
+  - Keep `scripts/run-qemu-hv.sh` untouched (owned by `HV06` / PR #30).
 
 ## HV06
 
