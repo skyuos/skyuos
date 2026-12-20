@@ -198,6 +198,10 @@ pub enum UberblockError {
     NonZeroUnusedSnapshotSlot(usize),
     /// Newest valid uberblock had a TXG strictly less than the requested `min_txg`.
     RewindRejected { found: Txg, min_txg: Txg },
+    /// Non-hole embedded `BlkPtr` pointed outside `[data_start, data_end)`.
+    BlkPtrOutOfDataRegion { block: BlockId },
+    /// Non-hole embedded `BlkPtr` had a `birth_txg` exceeding its allowed upper bound.
+    BlkPtrFutureBirthTxg { birth_txg: Txg, max_txg: Txg },
     /// Embedded `root_bp` or `alloc_tree_bp` failed [`BlkPtr`] validation.
     BlkPtr(BlkPtrError),
     /// Underlying [`BlockIo`] operation failed.
@@ -273,6 +277,17 @@ impl fmt::Display for UberblockError {
                 "uberblock rewind rejected: found txg {}, required >= {}",
                 found.get(),
                 min_txg.get()
+            ),
+            Self::BlkPtrOutOfDataRegion { block } => write!(
+                f,
+                "embedded BlkPtr offset {} is outside data region",
+                block.get()
+            ),
+            Self::BlkPtrFutureBirthTxg { birth_txg, max_txg } => write!(
+                f,
+                "embedded BlkPtr birth_txg {} exceeds bound {}",
+                birth_txg.get(),
+                max_txg.get()
             ),
             Self::BlkPtr(err) => write!(f, "invalid BlkPtr in uberblock: {err}"),
             Self::Io(err) => write!(f, "uberblock block I/O error: {err}"),
@@ -665,7 +680,7 @@ impl Uberblock {
         if self.txg.get() == 0 {
             return Err(UberblockError::InvalidTxg(self.txg));
         }
-        let _layout = self.layout()?;
+        let layout = self.layout()?;
         if self.log_head_block >= self.log_num_blocks {
             return Err(UberblockError::InvalidLogHeadBlock {
                 head: self.log_head_block,
@@ -679,6 +694,8 @@ impl Uberblock {
         self.alloc_tree_bp
             .encode(&mut bp_tmp)
             .map_err(UberblockError::BlkPtr)?;
+        validate_embedded_bp(layout, &self.root_bp, self.txg)?;
+        validate_embedded_bp(layout, &self.alloc_tree_bp, self.txg)?;
 
         let count = self.snapshot_count as usize;
         if count > MAX_SNAPSHOTS {
@@ -695,6 +712,8 @@ impl Uberblock {
                     ub_txg: self.txg,
                 });
             }
+            validate_embedded_bp(layout, &slot.root_bp, slot.txg)?;
+            validate_embedded_bp(layout, &slot.deadlist_bp, self.txg)?;
             if i > 0 {
                 let prev = self.snapshots[i - 1].txg;
                 if slot.txg <= prev {
@@ -873,6 +892,9 @@ pub fn write_uberblock_slot(
     layout: PoolLayout,
     ub: &Uberblock,
 ) -> Result<(), UberblockError> {
+    if io.num_blocks() != layout.total_blocks() {
+        return Err(UberblockError::LayoutMismatch);
+    }
     if !ub.matches_layout(layout) {
         return Err(UberblockError::LayoutMismatch);
     }
@@ -887,15 +909,20 @@ pub fn write_uberblock_slot(
 /// the valid uberblock with the strictly highest `txg`, together with the block
 /// ID where it was read.
 ///
+/// Requires `io.num_blocks() == layout.total_blocks()` before issuing any I/O.
 /// Slots with bad magic, version, checksum, reserved bytes, invalid fields,
 /// mismatched [`PoolLayout`], or wrong ring slot index (`slot != txg % 32`) are
-/// skipped. If `min_txg` is `Some(m)` and the newest valid uberblock has
-/// `txg < m`, returns [`UberblockError::RewindRejected`] without rewinding.
+/// skipped. If `min_txg` is `Some(m)` and either the newest valid uberblock has
+/// `txg < m` or no valid uberblock is found (when `m > Txg::ZERO`), returns
+/// [`UberblockError::RewindRejected`] without rewinding.
 pub fn open_newest_uberblock(
     io: &mut impl BlockIo,
     layout: PoolLayout,
     min_txg: Option<Txg>,
 ) -> Result<Option<(Uberblock, BlockId)>, UberblockError> {
+    if io.num_blocks() != layout.total_blocks() {
+        return Err(UberblockError::LayoutMismatch);
+    }
     let mut buf = [0u8; BLOCK_SIZE];
     let mut best: Option<(Uberblock, BlockId)> = None;
 
@@ -924,15 +951,39 @@ pub fn open_newest_uberblock(
         }
     }
 
-    if let (Some((found, _)), Some(required)) = (&best, min_txg) {
-        if found.txg < required {
+    if let Some(required) = min_txg {
+        let found = best.as_ref().map_or(Txg::ZERO, |(ub, _)| ub.txg);
+        if found < required {
             return Err(UberblockError::RewindRejected {
-                found: found.txg,
+                found,
                 min_txg: required,
             });
         }
     }
     Ok(best)
+}
+
+#[inline]
+fn validate_embedded_bp(
+    layout: PoolLayout,
+    bp: &BlkPtr,
+    max_txg: Txg,
+) -> Result<(), UberblockError> {
+    if bp.is_hole() {
+        return Ok(());
+    }
+    if !layout.is_data_block(bp.offset_blocks) {
+        return Err(UberblockError::BlkPtrOutOfDataRegion {
+            block: bp.offset_blocks,
+        });
+    }
+    if bp.birth_txg > max_txg {
+        return Err(UberblockError::BlkPtrFutureBirthTxg {
+            birth_txg: bp.birth_txg,
+            max_txg,
+        });
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1009,6 +1060,8 @@ mod tests {
     struct MemBlockIo {
         total_blocks: u64,
         slots: [[u8; BLOCK_SIZE]; (UBERBLOCK_RING_SLOTS * 2) as usize],
+        reads: u64,
+        writes: u64,
         flushes: u64,
     }
 
@@ -1017,6 +1070,8 @@ mod tests {
             Self {
                 total_blocks,
                 slots: [[0u8; BLOCK_SIZE]; (UBERBLOCK_RING_SLOTS * 2) as usize],
+                reads: 0,
+                writes: 0,
                 flushes: 0,
             }
         }
@@ -1047,6 +1102,7 @@ mod tests {
         }
 
         fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+            self.reads += 1;
             let count = validate_block_range(self.num_blocks(), start, buf.len())?;
             assert_eq!(count, 1);
             let idx = self.slot_index(start);
@@ -1055,6 +1111,7 @@ mod tests {
         }
 
         fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
+            self.writes += 1;
             let count = validate_block_range(self.num_blocks(), start, buf.len())?;
             assert_eq!(count, 1);
             let idx = self.slot_index(start);
@@ -1259,6 +1316,7 @@ mod tests {
         let mut dup_txg = sample_ub(layout, 25);
         let mut snap2_same_txg = snap2;
         snap2_same_txg.txg = Txg::new(10);
+        snap2_same_txg.root_bp.birth_txg = Txg::new(10);
         dup_txg.snapshots[0] = snap1;
         dup_txg.snapshots[1] = snap2_same_txg;
         dup_txg.snapshot_count = 2;
@@ -1430,5 +1488,288 @@ mod tests {
             assert_eq!(ObjectType::from_u8(idx as u8), Some(*ty));
         }
         assert_eq!(ObjectType::from_u8(8), None);
+    }
+
+    #[test]
+    fn device_capacity_mismatch_performs_no_io() {
+        let layout = sample_layout(); // total_blocks = 256
+        let ub = sample_ub(layout, 10);
+
+        for dev_blocks in [200u64, 512u64] {
+            let mut dev = MemBlockIo::new(dev_blocks);
+            assert_eq!(
+                write_uberblock_slot(&mut dev, layout, &ub),
+                Err(UberblockError::LayoutMismatch)
+            );
+            assert_eq!(
+                open_newest_uberblock(&mut dev, layout, None),
+                Err(UberblockError::LayoutMismatch)
+            );
+            assert_eq!(
+                open_newest_uberblock(&mut dev, layout, Some(Txg::new(1))),
+                Err(UberblockError::LayoutMismatch)
+            );
+            assert_eq!(
+                dev.reads, 0,
+                "expected zero reads for dev_blocks={dev_blocks}"
+            );
+            assert_eq!(
+                dev.writes, 0,
+                "expected zero writes for dev_blocks={dev_blocks}"
+            );
+            assert_eq!(dev.flushes, 0);
+        }
+    }
+
+    #[test]
+    fn rejects_embedded_blkptr_outside_data_region() {
+        let layout = sample_layout(); // data: [40, 224), mirror: [224, 256)
+        let bad_blocks = [
+            layout.log_end().get() - 1,     // last intent-log block (39)
+            layout.mirror_ub_start().get(), // first mirror block (224)
+            layout.total_blocks(),          // exclusive end (256)
+        ];
+
+        let mut base = sample_ub(layout, 50);
+        base.snapshots[0] = SnapshotSlot::new(
+            1,
+            Txg::new(20),
+            "snap-bounds",
+            sample_bp(50, 20, ObjectType::ObjSetRoot, 0x11),
+            sample_bp(51, 30, ObjectType::Deadlist, 0x22),
+        )
+        .unwrap();
+        base.snapshot_count = 1;
+        let mut valid_bytes = [0u8; BLOCK_SIZE];
+        base.encode(&mut valid_bytes).unwrap();
+        assert_eq!(Uberblock::decode(&valid_bytes), Ok(base.clone()));
+
+        let slot0_root_off = UB_SNAPSHOTS_START + SLOT_ROOT_BP_RANGE.start;
+        let slot0_dl_off = UB_SNAPSHOTS_START + SLOT_DEADLIST_BP_RANGE.start;
+        let mut out = [0xCCu8; BLOCK_SIZE];
+
+        for bad_blk in bad_blocks {
+            // root_bp
+            let mut ub = base.clone();
+            ub.root_bp.offset_blocks = BlockId::new(bad_blk);
+            assert_eq!(
+                ub.encode(&mut out),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+            let mut raw = valid_bytes;
+            raw[UB_ROOT_BP_RANGE.start..UB_ROOT_BP_RANGE.start + 8]
+                .copy_from_slice(&bad_blk.to_le_bytes());
+            recompute_checksum(&mut raw);
+            assert_eq!(
+                Uberblock::decode(&raw),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+
+            // alloc_tree_bp
+            let mut ub = base.clone();
+            ub.alloc_tree_bp.offset_blocks = BlockId::new(bad_blk);
+            assert_eq!(
+                ub.encode(&mut out),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+            let mut raw = valid_bytes;
+            raw[UB_ALLOC_TREE_BP_RANGE.start..UB_ALLOC_TREE_BP_RANGE.start + 8]
+                .copy_from_slice(&bad_blk.to_le_bytes());
+            recompute_checksum(&mut raw);
+            assert_eq!(
+                Uberblock::decode(&raw),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+
+            // snapshot root_bp
+            let mut ub = base.clone();
+            ub.snapshots[0].root_bp.offset_blocks = BlockId::new(bad_blk);
+            assert_eq!(
+                ub.encode(&mut out),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+            let mut raw = valid_bytes;
+            raw[slot0_root_off..slot0_root_off + 8].copy_from_slice(&bad_blk.to_le_bytes());
+            recompute_checksum(&mut raw);
+            assert_eq!(
+                Uberblock::decode(&raw),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+
+            // snapshot deadlist_bp
+            let mut ub = base.clone();
+            ub.snapshots[0].deadlist_bp.offset_blocks = BlockId::new(bad_blk);
+            assert_eq!(
+                ub.encode(&mut out),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+            let mut raw = valid_bytes;
+            raw[slot0_dl_off..slot0_dl_off + 8].copy_from_slice(&bad_blk.to_le_bytes());
+            recompute_checksum(&mut raw);
+            assert_eq!(
+                Uberblock::decode(&raw),
+                Err(UberblockError::BlkPtrOutOfDataRegion {
+                    block: BlockId::new(bad_blk)
+                })
+            );
+        }
+        assert_eq!(out, [0xCCu8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn rejects_embedded_blkptr_future_birth_txg() {
+        let layout = sample_layout();
+        let mut base = sample_ub(layout, 50);
+        // deadlist_bp born in TXG 45 (> snap.txg 20, <= ub.txg 50) must be accepted.
+        base.snapshots[0] = SnapshotSlot::new(
+            1,
+            Txg::new(20),
+            "snap-birth",
+            sample_bp(50, 20, ObjectType::ObjSetRoot, 0x11),
+            sample_bp(51, 45, ObjectType::Deadlist, 0x22),
+        )
+        .unwrap();
+        base.snapshot_count = 1;
+        let mut valid_bytes = [0u8; BLOCK_SIZE];
+        base.encode(&mut valid_bytes).unwrap();
+        assert_eq!(Uberblock::decode(&valid_bytes), Ok(base.clone()));
+
+        let slot0_root_birth_off = UB_SNAPSHOTS_START + SLOT_ROOT_BP_RANGE.start + 8;
+        let slot0_dl_birth_off = UB_SNAPSHOTS_START + SLOT_DEADLIST_BP_RANGE.start + 8;
+        let mut out = [0xDDu8; BLOCK_SIZE];
+
+        // root_bp.birth_txg > ub.txg
+        let mut ub = base.clone();
+        ub.root_bp.birth_txg = Txg::new(51);
+        assert_eq!(
+            ub.encode(&mut out),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+        let mut raw = valid_bytes;
+        raw[UB_ROOT_BP_RANGE.start + 8..UB_ROOT_BP_RANGE.start + 16]
+            .copy_from_slice(&51u64.to_le_bytes());
+        recompute_checksum(&mut raw);
+        assert_eq!(
+            Uberblock::decode(&raw),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+
+        // alloc_tree_bp.birth_txg > ub.txg
+        let mut ub = base.clone();
+        ub.alloc_tree_bp.birth_txg = Txg::new(51);
+        assert_eq!(
+            ub.encode(&mut out),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+        let mut raw = valid_bytes;
+        raw[UB_ALLOC_TREE_BP_RANGE.start + 8..UB_ALLOC_TREE_BP_RANGE.start + 16]
+            .copy_from_slice(&51u64.to_le_bytes());
+        recompute_checksum(&mut raw);
+        assert_eq!(
+            Uberblock::decode(&raw),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+
+        // slot.root_bp.birth_txg > slot.txg (even though <= ub.txg!)
+        let mut ub = base.clone();
+        ub.snapshots[0].root_bp.birth_txg = Txg::new(21);
+        assert_eq!(
+            ub.encode(&mut out),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(21),
+                max_txg: Txg::new(20),
+            })
+        );
+        let mut raw = valid_bytes;
+        raw[slot0_root_birth_off..slot0_root_birth_off + 8].copy_from_slice(&21u64.to_le_bytes());
+        recompute_checksum(&mut raw);
+        assert_eq!(
+            Uberblock::decode(&raw),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(21),
+                max_txg: Txg::new(20),
+            })
+        );
+
+        // slot.deadlist_bp.birth_txg > ub.txg
+        let mut ub = base.clone();
+        ub.snapshots[0].deadlist_bp.birth_txg = Txg::new(51);
+        assert_eq!(
+            ub.encode(&mut out),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+        let mut raw = valid_bytes;
+        raw[slot0_dl_birth_off..slot0_dl_birth_off + 8].copy_from_slice(&51u64.to_le_bytes());
+        recompute_checksum(&mut raw);
+        assert_eq!(
+            Uberblock::decode(&raw),
+            Err(UberblockError::BlkPtrFutureBirthTxg {
+                birth_txg: Txg::new(51),
+                max_txg: Txg::new(50),
+            })
+        );
+        assert_eq!(out, [0xDDu8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn total_ring_corruption_fails_closed_under_min_txg() {
+        let layout = sample_layout();
+        let mut dev = MemBlockIo::new(layout.total_blocks());
+
+        // All 64 slots zeroed
+        assert_eq!(open_newest_uberblock(&mut dev, layout, None), Ok(None));
+        assert_eq!(
+            open_newest_uberblock(&mut dev, layout, Some(Txg::ZERO)),
+            Ok(None)
+        );
+        assert_eq!(
+            open_newest_uberblock(&mut dev, layout, Some(Txg::new(40))),
+            Err(UberblockError::RewindRejected {
+                found: Txg::ZERO,
+                min_txg: Txg::new(40),
+            })
+        );
+
+        // All 64 slots populated with corrupted bytes
+        for slot in 0..UBERBLOCK_RING_SLOTS {
+            dev.corrupt_byte(BlockId::new(slot), 0, 0xA5);
+            dev.corrupt_byte(BlockId::new(layout.mirror_ub_start().get() + slot), 0, 0x5A);
+        }
+        assert_eq!(
+            open_newest_uberblock(&mut dev, layout, Some(Txg::new(40))),
+            Err(UberblockError::RewindRejected {
+                found: Txg::ZERO,
+                min_txg: Txg::new(40),
+            })
+        );
     }
 }

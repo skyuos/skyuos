@@ -522,7 +522,7 @@ Each pointer carries two digests:
 | 3312 | 752 | reserved | zero |
 | 4064 | 32 | `checksum` | `BLAKE3-256(bytes[0..4064])` |
 
-Decoders reject bad magic, unsupported versions, checksum mismatches, nonzero reserved or padding bytes, invalid layout bounds, `log_head_block >= log_num_blocks`, invalid embedded `BlkPtr`s, unsorted or future snapshots, duplicate `snap_id`s, and nonzero unused snapshot slots. Opening a pool scans all 64 slots, skips invalid or layout-mismatched or misplaced (`slot != txg % 32`) slots, picks the strictly highest valid `txg`, and refuses to rewind below a caller-supplied `min_txg`. `write_uberblock_slot` writes both ring copies without flushing; TXG commit (`FS11`) enforces `tree blocks -> FLUSH -> uberblock -> FLUSH`.
+Decoders reject bad magic, unsupported versions, checksum mismatches, nonzero reserved or padding bytes, invalid layout bounds, `log_head_block >= log_num_blocks`, invalid embedded `BlkPtr`s (including non-hole pointers outside `[data_start, data_end)` or with `birth_txg` exceeding `ub.txg` — or `slot.txg` for snapshot `root_bp`), unsorted or future snapshots, duplicate `snap_id`s, and nonzero unused snapshot slots. Both `write_uberblock_slot` and `open_newest_uberblock` require `io.num_blocks() == layout.total_blocks()` before any I/O. Opening a pool scans all 64 slots, skips invalid or layout-mismatched or misplaced (`slot != txg % 32`) slots, picks the strictly highest valid `txg`, and returns `RewindRejected` if that `txg` is below a caller-supplied `min_txg` (or if no valid slot exists when `min_txg > 0`). `write_uberblock_slot` writes both ring copies without flushing; TXG commit (`FS11`) enforces `tree blocks -> FLUSH -> uberblock -> FLUSH`.
 
 ### 6.2 Birth-TXG & Deadlist Snapshot Lifetime Model
 
