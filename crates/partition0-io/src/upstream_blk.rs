@@ -279,8 +279,55 @@ pub struct UpstreamBlkStats {
     pub resets: u64,
 }
 
-/// Errors returned by [`UpstreamBlkDriver`].
+/// Underlying submission error surfaced directly or inside
+/// [`UpstreamBlkError::PartialSubmit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// Underlying `P0Frame` or bounce-staging validation error.
+    Frame(FrameError),
+    /// `submit_bounce_io` reported accepting more descriptors than requested.
+    UnexpectedSubmitCount {
+        /// Count returned by `submit_bounce_io`.
+        accepted: u16,
+        /// Slice length passed to `submit_bounce_io`.
+        requested: usize,
+    },
+}
+
+impl SubmitError {
+    fn into_error(self) -> UpstreamBlkError {
+        match self {
+            Self::Frame(err) => UpstreamBlkError::Frame(err),
+            Self::UnexpectedSubmitCount {
+                accepted,
+                requested,
+            } => UpstreamBlkError::UnexpectedSubmitCount {
+                accepted,
+                requested,
+            },
+        }
+    }
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(err) => write!(f, "frame bounce I/O error: {err}"),
+            Self::UnexpectedSubmitCount {
+                accepted,
+                requested,
+            } => write!(
+                f,
+                "submit_bounce_io returned accepted={accepted} > requested={requested}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SubmitError {}
+
+/// Errors returned by [`UpstreamBlkDriver`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpstreamBlkError {
     /// Device did not offer [`VIRTIO_BLK_F_FLUSH`] and was refused.
     MissingFlushFeature {
@@ -329,12 +376,22 @@ pub enum UpstreamBlkError {
         /// Effective bounce-staging length in bytes.
         staging_len: u64,
     },
-    /// Two destination segments in a scatter-gather `Read` request overlap.
-    OverlappingReadSegments {
-        /// First overlapping segment index.
-        first: usize,
-        /// Second overlapping segment index.
-        second: usize,
+    /// Two bounce-staging intervals overlap across a request, batch, or
+    /// pending/in-flight descriptors where at least one side is device-written
+    /// (`Read`/`Read`, `Read`/`Write`, or `Write`/`Read`).
+    BounceBufferOverlap {
+        /// Kind of the existing/earlier conflicting descriptor.
+        existing_kind: BlkReqKind,
+        /// Start GPA of the existing/earlier conflicting interval.
+        existing_gpa: u64,
+        /// Length in bytes of the existing/earlier conflicting interval.
+        existing_len: u32,
+        /// Kind of the new conflicting descriptor.
+        new_kind: BlkReqKind,
+        /// Start GPA of the new conflicting interval.
+        new_gpa: u64,
+        /// Length in bytes of the new conflicting interval.
+        new_len: u32,
     },
     /// Sector range overflows `u64` or exceeds device capacity.
     OutOfRange {
@@ -360,6 +417,23 @@ pub enum UpstreamBlkError {
         accepted: u16,
         /// Slice length passed to `submit_bounce_io`.
         requested: usize,
+    },
+    /// A batch was partially accepted before `drain_pending` encountered an error.
+    ///
+    /// Every request in `admitted_req_ids` had at least one descriptor accepted
+    /// by `submit_bounce_io` and remains live in `active_reqs` (with any
+    /// remaining unsubmitted segments of those admitted requests left queued in
+    /// FIFO order). Every request from the batch with zero accepted descriptors
+    /// was rolled back and removed.
+    PartialSubmit {
+        /// Logical request IDs that were admitted and remain live.
+        admitted_req_ids: Vec<UpstreamReqId>,
+        /// Number of descriptors from the new batch accepted before the error.
+        accepted_descs: usize,
+        /// Number of unsubmitted descriptors retained for admitted requests.
+        pending_descs: usize,
+        /// Underlying error returned by `drain_pending`.
+        cause: SubmitError,
     },
     /// Monotonic request or descriptor ID space was exhausted.
     IdExhausted,
@@ -398,9 +472,17 @@ impl fmt::Display for UpstreamBlkError {
                 f,
                 "segment {index} range [{buf_offset}, +{len}) exceeds bounce staging length {staging_len}"
             ),
-            Self::OverlappingReadSegments { first, second } => {
-                write!(f, "read segments {first} and {second} overlap in bounce buffer")
-            }
+            Self::BounceBufferOverlap {
+                existing_kind,
+                existing_gpa,
+                existing_len,
+                new_kind,
+                new_gpa,
+                new_len,
+            } => write!(
+                f,
+                "bounce buffer overlap: {new_kind:?} [{new_gpa:#x}, +{new_len}) conflicts with {existing_kind:?} [{existing_gpa:#x}, +{existing_len})"
+            ),
             Self::OutOfRange {
                 start_sector,
                 sector_count,
@@ -420,12 +502,44 @@ impl fmt::Display for UpstreamBlkError {
                 f,
                 "submit_bounce_io returned accepted={accepted} > requested={requested}"
             ),
+            Self::PartialSubmit {
+                admitted_req_ids,
+                accepted_descs,
+                pending_descs,
+                cause,
+            } => write!(
+                f,
+                "partial batch submit ({} admitted reqs, {accepted_descs} accepted, {pending_descs} pending): {cause}",
+                admitted_req_ids.len()
+            ),
             Self::IdExhausted => f.write_str("upstream request or descriptor ID space exhausted"),
         }
     }
 }
 
 impl core::error::Error for UpstreamBlkError {}
+
+#[derive(Clone, Copy, Debug)]
+struct StagingInterval {
+    kind: BlkReqKind,
+    gpa: u64,
+    len: u32,
+}
+
+impl StagingInterval {
+    const fn end(self) -> u64 {
+        self.gpa + self.len as u64
+    }
+
+    const fn conflicts_with(self, other: Self) -> bool {
+        if self.len == 0 || other.len == 0 {
+            return false;
+        }
+        let is_read_involved =
+            matches!(self.kind, BlkReqKind::Read) || matches!(other.kind, BlkReqKind::Read);
+        is_read_involved && self.gpa < other.end() && other.gpa < self.end()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct PendingDesc {
@@ -438,6 +552,7 @@ struct PendingDesc {
 struct InFlightDesc {
     req_id: UpstreamReqId,
     kind: BlkReqKind,
+    buf_gpa: u64,
     expected_len: u32,
 }
 
@@ -663,8 +778,16 @@ impl UpstreamBlkDriver {
 
         // Phase 1: Validate every request and plan descriptors without mutating state.
         let mut total_descs = 0usize;
+        let mut planned_intervals = Vec::new();
+        let mut req_desc_counts = Vec::with_capacity(requests.len());
         for req in requests {
-            let count = self.validate_req(*req, staging_range, effective_staging_len)?;
+            let count = self.validate_req(
+                *req,
+                staging_range,
+                effective_staging_len,
+                &mut planned_intervals,
+            )?;
+            req_desc_counts.push(count);
             total_descs = total_descs
                 .checked_add(count)
                 .ok_or(UpstreamBlkError::QueueFull {
@@ -672,6 +795,12 @@ impl UpstreamBlkDriver {
                     available: 0,
                 })?;
         }
+
+        check_no_staging_overlaps(
+            &self.pending_descs,
+            &self.in_flight_descs,
+            &planned_intervals,
+        )?;
 
         let tracked = self.pending_descs.len() + self.in_flight_descs.len();
         let available = self.config.max_in_flight_descs.saturating_sub(tracked);
@@ -808,24 +937,54 @@ impl UpstreamBlkDriver {
         self.pending_descs.extend(staged_descs);
 
         // Phase 3: Attempt to flush queued descriptors to `submit_bounce_io`.
-        match self.drain_pending(frame) {
-            Ok(_) => Ok(req_ids),
-            Err(err) => {
-                // Roll back the new batch atomically if none of its descriptors
-                // were accepted by `submit_bounce_io`.
-                if self.pending_descs.len() >= prior_pending_len + total_descs {
-                    for _ in 0..total_descs {
-                        self.pending_descs.pop_back();
-                    }
-                    for req_id in req_ids {
-                        self.active_reqs.remove(&req_id);
-                    }
-                    self.next_req_id = saved_next_req_id;
-                    self.next_desc_seq = saved_next_desc_seq;
-                }
-                Err(err)
+        let (accepted_total, drain_err) = self.drain_pending_inner(frame);
+        let Some(cause) = drain_err else {
+            return Ok(req_ids);
+        };
+
+        let new_accepted = accepted_total.saturating_sub(prior_pending_len);
+        if new_accepted == 0 {
+            // Nothing from the new batch was accepted (even if older queued
+            // descriptors were accepted before the error): roll back the new
+            // batch completely so zero orphaned requests remain.
+            for _ in 0..total_descs {
+                self.pending_descs.pop_back();
             }
+            for req_id in req_ids {
+                self.active_reqs.remove(&req_id);
+            }
+            self.next_req_id = saved_next_req_id;
+            self.next_desc_seq = saved_next_desc_seq;
+            return Err(cause.into_error());
         }
+
+        // At least one descriptor from the new batch was accepted by `cvm-hv`.
+        // Keep every request that has >= 1 accepted descriptor (leaving any
+        // remaining unsubmitted segments of that same request queued in FIFO
+        // order), and roll back every completely unsubmitted request.
+        let mut admitted_req_ids = Vec::new();
+        let mut unadmitted_descs = 0usize;
+        let mut cursor = 0usize;
+        for (req_id, count) in req_ids.into_iter().zip(req_desc_counts) {
+            if cursor < new_accepted {
+                admitted_req_ids.push(req_id);
+            } else {
+                unadmitted_descs += count;
+                self.active_reqs.remove(&req_id);
+            }
+            cursor += count;
+        }
+        for _ in 0..unadmitted_descs {
+            self.pending_descs.pop_back();
+        }
+        let pending_descs = total_descs - new_accepted - unadmitted_descs;
+
+        Err(UpstreamBlkError::PartialSubmit {
+            admitted_req_ids,
+            accepted_descs: new_accepted,
+            pending_descs,
+            cause,
+        })
     }
 
     /// Submits as many queued descriptors as `frame.submit_bounce_io` accepts,
@@ -834,6 +993,14 @@ impl UpstreamBlkDriver {
     /// Returns the number of descriptors accepted during this call.
     pub fn drain_pending<F: P0Frame>(&mut self, frame: &mut F) -> Result<usize, UpstreamBlkError> {
         self.ensure_ready()?;
+        let (accepted, err) = self.drain_pending_inner(frame);
+        match err {
+            None => Ok(accepted),
+            Some(cause) => Err(cause.into_error()),
+        }
+    }
+
+    fn drain_pending_inner<F: P0Frame>(&mut self, frame: &mut F) -> (usize, Option<SubmitError>) {
         let mut total_accepted = 0usize;
         let mut batch = Vec::new();
 
@@ -845,9 +1012,10 @@ impl UpstreamBlkDriver {
                 batch.push(item.desc);
             }
 
-            let accepted_u16 = frame
-                .submit_bounce_io(&batch)
-                .map_err(UpstreamBlkError::Frame)?;
+            let accepted_u16 = match frame.submit_bounce_io(&batch) {
+                Ok(n) => n,
+                Err(err) => return (total_accepted, Some(SubmitError::Frame(err))),
+            };
             let accepted = usize::from(accepted_u16);
             if accepted > chunk_len {
                 let reason = DeviceFailureReason::UnexpectedSubmitCount {
@@ -855,10 +1023,13 @@ impl UpstreamBlkDriver {
                     requested: chunk_len,
                 };
                 self.state = DeviceState::Failed(reason);
-                return Err(UpstreamBlkError::UnexpectedSubmitCount {
-                    accepted: accepted_u16,
-                    requested: chunk_len,
-                });
+                return (
+                    total_accepted,
+                    Some(SubmitError::UnexpectedSubmitCount {
+                        accepted: accepted_u16,
+                        requested: chunk_len,
+                    }),
+                );
             }
 
             for _ in 0..accepted {
@@ -871,6 +1042,7 @@ impl UpstreamBlkDriver {
                     InFlightDesc {
                         req_id: entry.req_id,
                         kind: entry.kind,
+                        buf_gpa: entry.desc.buf_gpa,
                         expected_len: entry.desc.len,
                     },
                 );
@@ -896,7 +1068,7 @@ impl UpstreamBlkDriver {
             }
         }
 
-        Ok(total_accepted)
+        (total_accepted, None)
     }
 
     /// Processes a single [`BounceIoComp`] pulled from `frame.poll_bounce_io`.
@@ -1054,17 +1226,18 @@ impl UpstreamBlkDriver {
         req: UpstreamBlkReq<'_>,
         staging_range: p0_frame::BounceStagingRange,
         effective_staging_len: u64,
+        planned_intervals: &mut Vec<StagingInterval>,
     ) -> Result<usize, UpstreamBlkError> {
-        let (is_read, start_sector, segments) = match req {
+        let (kind, start_sector, segments) = match req {
             UpstreamBlkReq::Flush => return Ok(1),
             UpstreamBlkReq::Read {
                 start_sector,
                 segments,
-            } => (true, start_sector, segments),
+            } => (BlkReqKind::Read, start_sector, segments),
             UpstreamBlkReq::Write {
                 start_sector,
                 segments,
-            } => (false, start_sector, segments),
+            } => (BlkReqKind::Write, start_sector, segments),
         };
 
         if segments.is_empty() {
@@ -1120,6 +1293,11 @@ impl UpstreamBlkDriver {
                     staging_len: effective_staging_len,
                 });
             }
+            planned_intervals.push(StagingInterval {
+                kind,
+                gpa: buf_gpa,
+                len: seg.len,
+            });
             total_sectors =
                 total_sectors
                     .checked_add(seg.sectors())
@@ -1144,10 +1322,6 @@ impl UpstreamBlkDriver {
                 sector_count: total_sectors,
                 capacity_sectors: self.config.capacity_sectors,
             });
-        }
-
-        if is_read {
-            check_no_read_overlap(segments)?;
         }
 
         Ok(segments.len())
@@ -1192,24 +1366,88 @@ impl UpstreamBlkDriver {
     }
 }
 
-fn check_no_read_overlap(segments: &[SgSegment]) -> Result<(), UpstreamBlkError> {
-    if segments.len() <= 1 {
+fn check_no_staging_overlaps(
+    pending_descs: &VecDeque<PendingDesc>,
+    in_flight_descs: &BTreeMap<u64, InFlightDesc>,
+    planned: &[StagingInterval],
+) -> Result<(), UpstreamBlkError> {
+    if planned.is_empty() {
         return Ok(());
     }
-    let mut ranges: Vec<(usize, u64, u64)> = Vec::with_capacity(segments.len());
-    for (idx, seg) in segments.iter().enumerate() {
-        let start = seg.buf_offset as u64;
-        let end = start + u64::from(seg.len);
-        ranges.push((idx, start, end));
-    }
-    ranges.sort_unstable_by_key(|&(_, start, _)| start);
-    for pair in ranges.windows(2) {
-        let (first, _, first_end) = pair[0];
-        let (second, second_start, _) = pair[1];
-        if second_start < first_end {
-            return Err(UpstreamBlkError::OverlappingReadSegments { first, second });
+
+    // Check against every pending and in-flight descriptor interval.
+    for &new_iv in planned {
+        for p in pending_descs {
+            let existing = StagingInterval {
+                kind: p.kind,
+                gpa: p.desc.buf_gpa,
+                len: p.desc.len,
+            };
+            if existing.conflicts_with(new_iv) {
+                return Err(UpstreamBlkError::BounceBufferOverlap {
+                    existing_kind: existing.kind,
+                    existing_gpa: existing.gpa,
+                    existing_len: existing.len,
+                    new_kind: new_iv.kind,
+                    new_gpa: new_iv.gpa,
+                    new_len: new_iv.len,
+                });
+            }
+        }
+        for inflight in in_flight_descs.values() {
+            let existing = StagingInterval {
+                kind: inflight.kind,
+                gpa: inflight.buf_gpa,
+                len: inflight.expected_len,
+            };
+            if existing.conflicts_with(new_iv) {
+                return Err(UpstreamBlkError::BounceBufferOverlap {
+                    existing_kind: existing.kind,
+                    existing_gpa: existing.gpa,
+                    existing_len: existing.len,
+                    new_kind: new_iv.kind,
+                    new_gpa: new_iv.gpa,
+                    new_len: new_iv.len,
+                });
+            }
         }
     }
+
+    // Check intra-request and cross-request conflicts inside the new batch.
+    if planned.len() <= 1 {
+        return Ok(());
+    }
+    let mut sorted = planned.to_vec();
+    sorted.sort_unstable_by_key(|iv| iv.gpa);
+
+    let mut max_any: Option<StagingInterval> = None;
+    let mut max_read: Option<StagingInterval> = None;
+    for cur in sorted {
+        let conflict = if matches!(cur.kind, BlkReqKind::Read) {
+            max_any.filter(|prev| cur.gpa < prev.end())
+        } else {
+            max_read.filter(|prev| cur.gpa < prev.end())
+        };
+        if let Some(existing) = conflict {
+            return Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: existing.kind,
+                existing_gpa: existing.gpa,
+                existing_len: existing.len,
+                new_kind: cur.kind,
+                new_gpa: cur.gpa,
+                new_len: cur.len,
+            });
+        }
+        if max_any.is_none_or(|prev| cur.end() > prev.end()) {
+            max_any = Some(cur);
+        }
+        if matches!(cur.kind, BlkReqKind::Read)
+            && max_read.is_none_or(|prev| cur.end() > prev.end())
+        {
+            max_read = Some(cur);
+        }
+    }
+
     Ok(())
 }
 
@@ -1562,9 +1800,13 @@ mod tests {
                 0,
                 &[SgSegment::new(0, 1024), SgSegment::new(512, 512)],
             ),
-            Err(UpstreamBlkError::OverlappingReadSegments {
-                first: 0,
-                second: 1,
+            Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Read,
+                existing_gpa: DEFAULT_BOUNCE_STAGING_BASE,
+                existing_len: 1024,
+                new_kind: BlkReqKind::Read,
+                new_gpa: DEFAULT_BOUNCE_STAGING_BASE + 512,
+                new_len: 512,
             })
         );
         assert!(driver
@@ -2054,5 +2296,428 @@ mod tests {
         for (i, desc) in frame.submitted_bounce_io.iter().enumerate() {
             assert_eq!(desc.lba, i as u64);
         }
+    }
+
+    struct ScriptedSubmitFrame {
+        inner: MockP0Frame,
+        calls: usize,
+        fail_on_call: usize,
+        fail_err: FrameError,
+    }
+
+    impl ScriptedSubmitFrame {
+        fn new(inner: MockP0Frame, fail_on_call: usize, fail_err: FrameError) -> Self {
+            Self {
+                inner,
+                calls: 0,
+                fail_on_call,
+                fail_err,
+            }
+        }
+    }
+
+    impl P0Frame for ScriptedSubmitFrame {
+        type ArenaView = <MockP0Frame as P0Frame>::ArenaView;
+        type StagingView = <MockP0Frame as P0Frame>::StagingView;
+
+        fn worker_id(&self) -> u16 {
+            self.inner.worker_id()
+        }
+        fn agent_count(&self) -> u16 {
+            self.inner.agent_count()
+        }
+        fn agent_ids(&self) -> &[u16] {
+            self.inner.agent_ids()
+        }
+        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
+            self.inner.agent_arena(partition_id)
+        }
+        fn bounce_staging_range(&self) -> BounceStagingRange {
+            self.inner.bounce_staging_range()
+        }
+        fn bounce_staging_view(&self) -> &Self::StagingView {
+            self.inner.bounce_staging_view()
+        }
+        fn take_pending_events(&mut self) -> u32 {
+            self.inner.take_pending_events()
+        }
+        fn set_poll_active(&mut self, active: bool) {
+            self.inner.set_poll_active(active)
+        }
+        fn inject_agent_event(
+            &mut self,
+            target_partition: u16,
+            event_mask: u32,
+        ) -> Result<(), FrameError> {
+            self.inner.inject_agent_event(target_partition, event_mask)
+        }
+        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
+            let call_idx = self.calls;
+            self.calls += 1;
+            if call_idx == self.fail_on_call {
+                return Err(self.fail_err);
+            }
+            self.inner.submit_bounce_io(descs)
+        }
+        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+            self.inner.poll_bounce_io(out)
+        }
+        fn poll_snap_commit_acks(
+            &mut self,
+            out: &mut [hv_abi::SnapCommitAckNotice],
+        ) -> Result<u16, FrameError> {
+            self.inner.poll_snap_commit_acks(out)
+        }
+        fn request_attestation(
+            &mut self,
+            req: &hv_abi::AttestationReq,
+            resp_buf: &mut [u8],
+        ) -> Result<usize, FrameError> {
+            self.inner.request_attestation(req, resp_buf)
+        }
+        fn partition_control(
+            &mut self,
+            target_partition: u16,
+            op: hv_abi::PartitionOp,
+            arg: Option<&hv_abi::PartitionLoadSpec>,
+        ) -> Result<u64, FrameError> {
+            self.inner.partition_control(target_partition, op, arg)
+        }
+        #[cfg(feature = "test-console")]
+        fn console_write(&mut self, agent_partition: u16, bytes: &[u8]) -> Result<(), FrameError> {
+            self.inner.console_write(agent_partition, bytes)
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns)
+        }
+        fn poll_or_halt(&mut self) {
+            self.inner.poll_or_halt()
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+    }
+
+    #[test]
+    fn drain_error_after_older_pending_accepted_rolls_back_new_batch() {
+        let mut inner = make_frame();
+        inner.bounce_ring_cap = 0; // Leave 2 older descriptors queued.
+        let mut cfg = test_config(0, 64);
+        cfg.max_batch_descs = 2;
+        let mut driver = UpstreamBlkDriver::attach(cfg).unwrap();
+
+        let old_segs = [SgSegment::new(0, 512), SgSegment::new(512, 512)];
+        let old_id = driver.submit_write(&mut inner, 0, &old_segs).unwrap();
+        assert_eq!(driver.pending_submit_count(), 2);
+        assert_eq!(driver.in_flight_desc_count(), 0);
+
+        // Now accept the 2 older descriptors on call 0, then fail call 1 (new batch).
+        inner.bounce_ring_cap = 16;
+        let mut frame = ScriptedSubmitFrame::new(inner, 1, FrameError::Hypercall(HvStatus::Eio));
+
+        let new_segs = [SgSegment::new(1024, 512), SgSegment::new(1536, 512)];
+        let err = driver
+            .submit_batch(
+                &mut frame,
+                &[
+                    UpstreamBlkReq::Read {
+                        start_sector: 4,
+                        segments: &new_segs,
+                    },
+                    UpstreamBlkReq::Flush,
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UpstreamBlkError::Frame(FrameError::Hypercall(HvStatus::Eio))
+        );
+
+        // Older request is now in flight; the entire new batch was rolled back cleanly.
+        assert_eq!(driver.active_request_count(), 1);
+        assert_eq!(driver.in_flight_desc_count(), 2);
+        assert_eq!(driver.pending_submit_count(), 0);
+        assert_eq!(driver.stats().submitted_descs, 2);
+
+        // Completing the older write works and frees its ID; a new Read at [1024, +1024) succeeds.
+        for desc in &frame.inner.submitted_bounce_io {
+            frame.inner.bounce_completions.push_back(BounceIoComp {
+                req_id: desc.req_id,
+                status: HvStatus::Ok.as_u32(),
+                bytes_done: 512,
+            });
+        }
+        let polled = driver.poll_completions(&mut frame.inner, 4).unwrap();
+        assert_eq!(polled.completed.len(), 1);
+        assert_eq!(polled.completed[0].req_id, old_id);
+        assert!(driver.submit_read(&mut frame.inner, 4, &new_segs).is_ok());
+    }
+
+    #[test]
+    fn drain_error_after_partial_new_batch_reports_admitted_ids_and_drops_unsubmitted() {
+        let mut inner = make_frame();
+        inner.bounce_ring_cap = 16;
+        let mut cfg = test_config(0, 64);
+        cfg.max_batch_descs = 2;
+        let mut driver = UpstreamBlkDriver::attach(cfg).unwrap();
+
+        // Call 0 accepts chunk 0 (first 2 descriptors of reqA); call 1 fails before
+        // reqA's 3rd descriptor and reqB's descriptor.
+        let mut frame = ScriptedSubmitFrame::new(inner, 1, FrameError::Hypercall(HvStatus::Eio));
+        let req_a_segs = [
+            SgSegment::new(0, 512),
+            SgSegment::new(512, 512),
+            SgSegment::new(1024, 512),
+        ];
+        let req_b_segs = [SgSegment::new(2048, 512)];
+        let err = driver
+            .submit_batch(
+                &mut frame,
+                &[
+                    UpstreamBlkReq::Read {
+                        start_sector: 0,
+                        segments: &req_a_segs,
+                    },
+                    UpstreamBlkReq::Read {
+                        start_sector: 8,
+                        segments: &req_b_segs,
+                    },
+                ],
+            )
+            .unwrap_err();
+
+        let admitted_id = match err {
+            UpstreamBlkError::PartialSubmit {
+                admitted_req_ids,
+                accepted_descs,
+                pending_descs,
+                cause,
+            } => {
+                assert_eq!(admitted_req_ids.len(), 1);
+                assert_eq!(accepted_descs, 2);
+                assert_eq!(pending_descs, 1);
+                assert_eq!(
+                    cause,
+                    SubmitError::Frame(FrameError::Hypercall(HvStatus::Eio))
+                );
+                admitted_req_ids[0]
+            }
+            other => panic!("expected PartialSubmit, got {other:?}"),
+        };
+
+        // reqA stays live with 2 in-flight + 1 pending; reqB was rolled back completely.
+        assert_eq!(driver.active_request_count(), 1);
+        assert_eq!(driver.in_flight_desc_count(), 2);
+        assert_eq!(driver.pending_submit_count(), 1);
+
+        // reqB's staging range [2048, +512) was released and can be reused immediately;
+        // submitting on the healthy inner frame also drains reqA's queued 3rd segment.
+        assert!(driver
+            .submit_read(&mut frame.inner, 12, &req_b_segs)
+            .is_ok());
+        assert_eq!(driver.pending_submit_count(), 0);
+        assert_eq!(driver.in_flight_desc_count(), 4);
+        for desc in &frame.inner.submitted_bounce_io[..3] {
+            frame.inner.bounce_completions.push_back(BounceIoComp {
+                req_id: desc.req_id,
+                status: HvStatus::Ok.as_u32(),
+                bytes_done: 512,
+            });
+        }
+        let polled = driver.poll_completions(&mut frame.inner, 4).unwrap();
+        assert_eq!(polled.completed.len(), 1);
+        assert_eq!(polled.completed[0].req_id, admitted_id);
+        assert_eq!(polled.completed[0].bytes_done, 1536);
+    }
+
+    #[test]
+    fn cross_request_and_inflight_read_read_overlap_rejected_until_complete() {
+        let mut frame = make_frame();
+        frame.bounce_ring_cap = 1; // Exercise pending + in-flight overlap checks.
+        let mut driver = UpstreamBlkDriver::attach(test_config(0, 64)).unwrap();
+
+        // Cross-request Read/Read overlap in the same batch rejected atomically.
+        let err = driver
+            .submit_batch(
+                &mut frame,
+                &[
+                    UpstreamBlkReq::Read {
+                        start_sector: 0,
+                        segments: &[SgSegment::new(0, 1024)],
+                    },
+                    UpstreamBlkReq::Read {
+                        start_sector: 4,
+                        segments: &[SgSegment::new(512, 512)],
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Read,
+                existing_gpa: DEFAULT_BOUNCE_STAGING_BASE,
+                existing_len: 1024,
+                new_kind: BlkReqKind::Read,
+                new_gpa: DEFAULT_BOUNCE_STAGING_BASE + 512,
+                new_len: 512,
+            }
+        );
+        assert_eq!(driver.active_request_count(), 0);
+
+        // Submit read1 (in-flight) and read2 (pending, abutting at offset 1024).
+        let _r1 = driver
+            .submit_read(&mut frame, 0, &[SgSegment::new(0, 1024)])
+            .unwrap();
+        let _r2 = driver
+            .submit_read(&mut frame, 4, &[SgSegment::new(1024, 512)])
+            .unwrap();
+        assert_eq!(driver.in_flight_desc_count(), 1);
+        assert_eq!(driver.pending_submit_count(), 1);
+
+        // Overlapping in-flight read1 rejected.
+        assert!(matches!(
+            driver.submit_read(&mut frame, 8, &[SgSegment::new(512, 512)]),
+            Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Read,
+                new_kind: BlkReqKind::Read,
+                ..
+            })
+        ));
+        // Overlapping pending read2 rejected.
+        assert!(matches!(
+            driver.submit_read(&mut frame, 8, &[SgSegment::new(1024, 512)]),
+            Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Read,
+                new_kind: BlkReqKind::Read,
+                ..
+            })
+        ));
+
+        // Complete read1 -> [0, +1024) becomes reusable immediately.
+        let r1_desc = frame.submitted_bounce_io[0].req_id;
+        frame.bounce_completions.push_back(BounceIoComp {
+            req_id: r1_desc,
+            status: HvStatus::Ok.as_u32(),
+            bytes_done: 1024,
+        });
+        assert_eq!(
+            driver
+                .poll_completions(&mut frame, 4)
+                .unwrap()
+                .completed
+                .len(),
+            1
+        );
+        assert!(driver
+            .submit_read(&mut frame, 8, &[SgSegment::new(0, 1024)])
+            .is_ok());
+
+        // Reset releases all pending/in-flight reservations.
+        driver.reset();
+        assert!(driver
+            .submit_read(&mut frame, 0, &[SgSegment::new(1024, 512)])
+            .is_ok());
+    }
+
+    #[test]
+    fn cross_request_and_inflight_read_write_overlap_rejected_until_complete() {
+        let mut frame = make_frame();
+        frame.bounce_ring_cap = 8;
+        let mut driver = UpstreamBlkDriver::attach(test_config(0, 64)).unwrap();
+
+        // Same-batch Write/Read overlap rejected even with wide Write spanning Read.
+        let err = driver
+            .submit_batch(
+                &mut frame,
+                &[
+                    UpstreamBlkReq::Write {
+                        start_sector: 0,
+                        segments: &[SgSegment::new(0, 2048)],
+                    },
+                    UpstreamBlkReq::Write {
+                        start_sector: 8,
+                        segments: &[SgSegment::new(0, 512)],
+                    },
+                    UpstreamBlkReq::Read {
+                        start_sector: 12,
+                        segments: &[SgSegment::new(1024, 512)],
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Write,
+                new_kind: BlkReqKind::Read,
+                ..
+            }
+        ));
+
+        // Active Write allows another overlapping Write, but rejects overlapping Read.
+        let _w1 = driver
+            .submit_write(&mut frame, 0, &[SgSegment::new(0, 1024)])
+            .unwrap();
+        assert!(driver
+            .submit_write(&mut frame, 4, &[SgSegment::new(0, 1024)])
+            .is_ok());
+        assert!(matches!(
+            driver.submit_read(&mut frame, 8, &[SgSegment::new(512, 512)]),
+            Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Write,
+                new_kind: BlkReqKind::Read,
+                ..
+            })
+        ));
+
+        // Complete both Writes -> Read at [512, +512) now accepted.
+        for desc in &frame.submitted_bounce_io {
+            frame.bounce_completions.push_back(BounceIoComp {
+                req_id: desc.req_id,
+                status: HvStatus::Ok.as_u32(),
+                bytes_done: 1024,
+            });
+        }
+        assert_eq!(
+            driver
+                .poll_completions(&mut frame, 8)
+                .unwrap()
+                .completed
+                .len(),
+            2
+        );
+
+        let _r1 = driver
+            .submit_read(&mut frame, 8, &[SgSegment::new(512, 512)])
+            .unwrap();
+        // While Read is in flight, overlapping Write is rejected.
+        assert!(matches!(
+            driver.submit_write(&mut frame, 12, &[SgSegment::new(0, 1024)]),
+            Err(UpstreamBlkError::BounceBufferOverlap {
+                existing_kind: BlkReqKind::Read,
+                new_kind: BlkReqKind::Write,
+                ..
+            })
+        ));
+
+        // Complete Read -> Write at [0, +1024) accepted.
+        let r1_desc = frame.submitted_bounce_io[2].req_id;
+        frame.bounce_completions.push_back(BounceIoComp {
+            req_id: r1_desc,
+            status: HvStatus::Ok.as_u32(),
+            bytes_done: 512,
+        });
+        assert_eq!(
+            driver
+                .poll_completions(&mut frame, 4)
+                .unwrap()
+                .completed
+                .len(),
+            1
+        );
+        assert!(driver
+            .submit_write(&mut frame, 12, &[SgSegment::new(0, 1024)])
+            .is_ok());
     }
 }

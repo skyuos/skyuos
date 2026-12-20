@@ -62,9 +62,10 @@ pub use runtime::{
 };
 pub use upstream_blk::{
     desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,
-    UpstreamBlkCompletion, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamBlkError, UpstreamBlkReq,
-    UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS, DEFAULT_MAX_IN_FLIGHT_DESCS,
-    DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_BLK_F_CONFIG_WCE,
+    SubmitError, UpstreamBlkCompletion, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamBlkError,
+    UpstreamBlkReq, UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS,
+    DEFAULT_MAX_IN_FLIGHT_DESCS, DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES,
+    VIRTIO_BLK_F_CONFIG_WCE,
 };
 
 #[cfg(test)]
