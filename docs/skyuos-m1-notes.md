@@ -334,7 +334,25 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS15
 
-_Pending._
+- Branch: `gemini/FS15-snapshots-deadlists`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `docs/skyuos-design.md` §6.2 (`†`): specified canonical on-disk deadlist format (`SKYUDL01`, fan-out-64 CoW Merkle tree with `ObjectType::Deadlist`, `level = 0..=4`, 64-byte header, up to 63 encoded 64-byte `BlkPtr` entries per 4 KiB leaf strictly sorted ascending by `offset_blocks`, `1 <= entry.birth_txg <= S_k.txg`, `1 <= node.birth_txg <= ub.txg`, `child.birth_txg <= parent.birth_txg`, maximal left-to-right packing, `Compression::None` writes / `None | Lz4` reads, strict decoder rejections, and CoW node-block freeing rules).
+  - `src/snapshot.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `DEADLIST_LEAF_MAGIC = *b"SKYUDL01"`, `DEADLIST_LEAF_VERSION = 1`, `DEADLIST_LEAF_HEADER_LEN = 64`, `DEADLIST_ENTRY_LEN = 64`, `MAX_DEADLIST_ENTRIES_PER_LEAF = 63`, `MAX_DEADLIST_TREE_LEVEL = 4`, `MAX_DEADLIST_LEAVES`, `MAX_DEADLIST_ENTRIES`.
+    - Error & result types: `DeadlistError` (`is_io_error`, `Display`, `core::error::Error`, `From` impls), `LoadedDeadlist { entries, node_bps }`, `PersistDeadlistResult { root_bp, node_bps }`, `AppendDeadlistResult { root_bp, new_node_bps, old_node_bps, entry_count }`.
+    - Leaf & tree APIs (reusable by `FS16`): `encode_deadlist_leaf`, `decode_deadlist_leaf`, `load_deadlist`, `load_deadlist_with_nodes`, `persist_deadlist`, `append_to_deadlist` (validates full `phys_blake3`, data-region bounds, `birth_txg`, strict ordering/dedup, no duplicate/self-referential tree nodes, non-empty leaves/indirects, canonical holes; rolls back `PoolAllocator` on non-I/O error).
+    - Snapshot lookup helpers: `latest_snapshot_index`, `find_snapshot_by_id`, `find_snapshot_by_name`.
+  - `src/txg.rs`:
+    - Added `TxgError::Deadlist(DeadlistError)` (wired into `is_io_error`, `Display`, `From`).
+    - Added `Pool` APIs: `snapshots`, `latest_snapshot`, `find_snapshot`, `find_snapshot_by_id`, `snapshot_root`, `open_snapshot_objset`, `create_snapshot` (enforces committed state, `MAX_SNAPSHOTS = 16`, unique name, strictly ascending TXG, monotonic `snap_id`), `read_snapshot_deadlist`, `read_snapshot_deadlist_by_id`.
+    - Wired Overwrite Rule 1 as Phase 1b' in `Pool::commit_txg`: drops ephemeral same-TXG frees from `tx_allocated` before Phase 1b' so a reused deadlist node stays in `allocated`, consumes `deadlist_freed` (`snapshot_deadlist_candidates`), calls `append_to_deadlist` on `S_latest` before `FS26`'s `validate_prior_freed`, `alloc_tree::persist`, and Barrier #1, adds `new_node_bps` to `allocated`, frees `old_node_bps` as pool-global `on_disk_free` -> `DeferredFree[curr_txg]` (never added to any deadlist), rolls back `objset`, `allocator`, `snapshots`, and `snapshot_count` on non-I/O error (incl. `NoSpace` / corrupt deadlist / tracker rejection), and latches `VolumeState::Failed` on any I/O error.
+  - Unit tests (13 new tests in `snapshot::tests`): raw `SKYUDL01` leaf round-trip & layout, all leaf rejections (magic/version/count/reserved[16..64]/trailing/hole/zero-birth/unsorted/dup/overflow), multi-level tree (`0`, `63`, `64`, `4033` entries = levels `0..=2`) + LZ4 load, strict tree rejections (incl. empty leaf/indirect, non-canonical hole root & child, `child.birth_txg > parent.birth_txg`, duplicate node, self-referential node, cross-leaf unsorted, leaf & indirect `DigestMismatch`), canonical tree-shape rejections (`ChildAfterHole`, `UnderfilledNonFinalNode` at leaf and indirect levels, `NonMinimalTreeHeight` over-tall root), `append_to_deadlist` + `NoSpace` rollback, `Pool` snapshot table limits & read-only `open_snapshot_objset`, Overwrite Rule 1 persistence/reopen/multi-snapshot chain (`S_latest` only) & old deadlist node freeing + set-partition disjointness, corrupt deadlist rollback + read I/O poisoning, write I/O poisoning, real end-to-end `NoSpace` rollback in Phase 1b', reused ephemeral block staying in `TxgCommitResult::allocated`, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (235 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS16
 
