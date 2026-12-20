@@ -135,6 +135,8 @@ pub enum ElfError {
     BootInfoOverlapsSegment { index: usize },
     /// `[boot_info_gpa, boot_info_gpa + PAGE_SIZE)` overlaps `VcpuSharedState`.
     BootInfoOverlapsSharedState,
+    /// A `PT_LOAD` segment page range overlaps `VcpuSharedState`'s 4 KiB page range.
+    SegmentOverlapsVcpuSharedState { index: usize },
     /// A `PT_LOAD` segment page range extends beyond `boot_info.ram_len`.
     SegmentExceedsRam {
         index: usize,
@@ -145,7 +147,9 @@ pub enum ElfError {
     SegmentOutsideKernelTyped { index: usize },
     /// The supplied [`PartitionRam`] buffer is smaller than `boot_info.ram_len`.
     InvalidRamSize { expected: u64, actual: u64 },
-    /// `initial_rsp` is zero, misaligned to 16 bytes, non-canonical, or `>= USER_VA_LIMIT`.
+    /// `initial_rsp` is zero, misaligned to 16 bytes, non-canonical, `>= USER_VA_LIMIT`,
+    /// outside `(kernel_typed_base, kernel_typed_base + kernel_typed_len]`, or its
+    /// top stack page overlaps `BootInfo`, `VcpuSharedState`, or a non-writable `PT_LOAD`.
     InvalidStackPointer { rsp: u64 },
     /// `slice_base_hpa` is zero, misaligned, exceeds 52-bit physical width, or overflows.
     InvalidBaseHpa { base_hpa: u64 },
@@ -740,7 +744,16 @@ fn validate_placement(
         .ok_or(ElfError::InvalidBootInfo(
             BootInfoError::InvalidSharedStateGpa,
         ))?;
-    if ranges_overlap(boot_info_gpa, boot_info_end, state_start, state_end) {
+    let state_page_start = state_start & !(PAGE_SIZE - 1);
+    let state_page_end = align_up_page_checked(state_end).ok_or(ElfError::InvalidBootInfo(
+        BootInfoError::InvalidSharedStateGpa,
+    ))?;
+    if ranges_overlap(
+        boot_info_gpa,
+        boot_info_end,
+        state_page_start,
+        state_page_end,
+    ) {
         return Err(ElfError::BootInfoOverlapsSharedState);
     }
 
@@ -750,11 +763,52 @@ fn validate_placement(
                 index: seg.phdr_index,
             });
         }
+        if ranges_overlap(
+            state_page_start,
+            state_page_end,
+            seg.page_start,
+            seg.page_end,
+        ) {
+            return Err(ElfError::SegmentOverlapsVcpuSharedState {
+                index: seg.phdr_index,
+            });
+        }
     }
 
     let _ = build_cpl3_entry_frame(elf.entry_point(), initial_rsp)?;
-    if initial_rsp > boot_info.ram_len {
+    if initial_rsp <= kernel_base || initial_rsp > kernel_end || initial_rsp > boot_info.ram_len {
         return Err(ElfError::InvalidStackPointer { rsp: initial_rsp });
+    }
+    // Check the top stack page (first push lands below initial_rsp) does not
+    // collide with BootInfo, VcpuSharedState, or a non-writable PT_LOAD segment.
+    let top_stack_page = (initial_rsp - 1) & !(PAGE_SIZE - 1);
+    let top_stack_page_end = top_stack_page
+        .checked_add(PAGE_SIZE)
+        .ok_or(ElfError::InvalidStackPointer { rsp: initial_rsp })?;
+    if ranges_overlap(
+        top_stack_page,
+        top_stack_page_end,
+        boot_info_gpa,
+        boot_info_end,
+    ) || ranges_overlap(
+        top_stack_page,
+        top_stack_page_end,
+        state_page_start,
+        state_page_end,
+    ) {
+        return Err(ElfError::InvalidStackPointer { rsp: initial_rsp });
+    }
+    for seg in elf.segments() {
+        if !seg.prot.contains(ProtFlags::WRITE)
+            && ranges_overlap(
+                top_stack_page,
+                top_stack_page_end,
+                seg.page_start,
+                seg.page_end,
+            )
+        {
+            return Err(ElfError::InvalidStackPointer { rsp: initial_rsp });
+        }
     }
 
     Ok(encoded_boot_info)
@@ -796,6 +850,12 @@ pub fn stage_elf_into_ram<R: PartitionRam>(
 /// ([`ProtFlags::READ`], `NX`, `U/S = 1`) via [`PageTableRoot::map_4k`], copies
 /// and zero-fills segment contents into `ram`, writes the encoded [`BootInfo`]
 /// page, and returns a validated `CPL3` [`IretqFrame`].
+///
+/// # Precondition
+///
+/// `root_hpa` must have **no pre-existing mappings** covering any `PT_LOAD`
+/// segment page range or `boot_info_gpa` so that rollback via
+/// [`PageTableRoot::unmap_4k`] removes only entries installed by this call.
 ///
 /// If page-table mapping fails midway, all pages mapped by this call are
 /// rolled back via [`PageTableRoot::unmap_4k`] and `ram` is left unmodified.
@@ -1926,5 +1986,134 @@ mod tests {
             build_cpl3_entry_frame(USER_VA_LIMIT, 0x20_0000).err(),
             Some(ElfError::InvalidEntryFrame(HvStatus::Einval))
         );
+    }
+
+    #[test]
+    fn rejects_pt_load_overlapping_vcpu_shared_state() {
+        let kernel_len = 16 * 1024 * 1024;
+        let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 2 * LARGE_PAGE_SIZE;
+        let mut bi = valid_boot_info(ram_len, kernel_len);
+        // Place VcpuSharedState inside a page at 0x1000..0x2000 (sub-page offset 0x40).
+        bi.vcpu_shared_state_gpa = 0x1040;
+        let mut ram = VecRam::filled(ram_len as usize, 0);
+
+        // PF_R | PF_X segment overlapping the VcpuSharedState page.
+        let rx_elf_bytes = build_elf(
+            0x1000,
+            &[PhdrSpec {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: 0,
+                p_vaddr: 0x1000,
+                p_filesz: 4,
+                p_memsz: 4,
+                p_align: 0,
+            }],
+            b"\x90\x90\x90\xc3",
+        );
+        let rx_elf = validate_elf64(&rx_elf_bytes).expect("valid rx elf");
+        assert_eq!(
+            stage_elf_into_ram(&rx_elf, &bi, 0x2000, 0x20_0000, &mut ram).err(),
+            Some(ElfError::SegmentOverlapsVcpuSharedState { index: 0 })
+        );
+
+        // PF_R segment overlapping the VcpuSharedState page (text elsewhere).
+        let ro_elf_bytes = build_elf(
+            0x4000,
+            &[
+                PhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0,
+                    p_vaddr: 0x4000,
+                    p_filesz: 4,
+                    p_memsz: 4,
+                    p_align: 0,
+                },
+                PhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R,
+                    p_offset: 0,
+                    p_vaddr: 0x1000,
+                    p_filesz: 4,
+                    p_memsz: 4,
+                    p_align: 0,
+                },
+            ],
+            b"\x90\x90\x90\xc3",
+        );
+        let ro_elf = validate_elf64(&ro_elf_bytes).expect("valid ro elf");
+        assert_eq!(
+            stage_elf_into_ram(&ro_elf, &bi, 0x2000, 0x20_0000, &mut ram).err(),
+            Some(ElfError::SegmentOverlapsVcpuSharedState { index: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_initial_rsp_bounds_and_overlaps() {
+        let kernel_len = 16 * 1024 * 1024;
+        let ram_len = kernel_len + STATIC_DMA_ARENA_SIZE as u64 + 2 * LARGE_PAGE_SIZE;
+        let mut bi = valid_boot_info(ram_len, kernel_len);
+        // Shift kernel_typed_base up so initial_rsp < kernel_base is testable too.
+        bi.kernel_typed_base = 0x10_0000;
+        bi.kernel_typed_len = kernel_len - 0x10_0000;
+        bi.vcpu_shared_state_gpa = 0x10_1000; // page 0x10_1000..0x10_2000
+        let boot_info_gpa = 0x10_2000u64; // page 0x10_2000..0x10_3000
+        let kernel_base = bi.kernel_typed_base;
+        let kernel_end = kernel_base + bi.kernel_typed_len;
+
+        // Build a dedicated ELF whose segments sit clear of VcpuSharedState/BootInfo.
+        let clean_elf_bytes = build_elf(
+            0x10_4000,
+            &[
+                PhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0,
+                    p_vaddr: 0x10_4000,
+                    p_filesz: 4,
+                    p_memsz: 4,
+                    p_align: 0,
+                },
+                PhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R,
+                    p_offset: 0,
+                    p_vaddr: 0x10_5000,
+                    p_filesz: 4,
+                    p_memsz: 4,
+                    p_align: 0,
+                },
+            ],
+            b"\x90\x90\x90\xc3",
+        );
+        let elf = validate_elf64(&clean_elf_bytes).expect("valid clean elf");
+        let mut ram = VecRam::filled(ram_len as usize, 0);
+
+        for bad_rsp in [
+            kernel_base - 0x1000, // below kernel_base
+            kernel_base,          // == kernel_base (first push would underflow)
+            kernel_end + 0x1000,  // past kernel_end (into DMA arena)
+            0x10_2000,            // top page is 0x10_1000 (VcpuSharedState)
+            0x10_1010,            // top page is 0x10_1000 (VcpuSharedState)
+            0x10_3000,            // top page is 0x10_2000 (BootInfo)
+            0x10_2010,            // top page is 0x10_2000 (BootInfo)
+            0x10_5000,            // top page is 0x10_4000 (R-X text)
+            0x10_4010,            // top page is 0x10_4000 (R-X text)
+            0x10_6000,            // top page is 0x10_5000 (R-- rodata)
+            0x10_5010,            // top page is 0x10_5000 (R-- rodata)
+        ] {
+            assert_eq!(
+                stage_elf_into_ram(&elf, &bi, boot_info_gpa, bad_rsp, &mut ram).err(),
+                Some(ElfError::InvalidStackPointer { rsp: bad_rsp }),
+                "expected InvalidStackPointer for rsp={bad_rsp:#x}"
+            );
+        }
+
+        // Exact upper boundary (initial_rsp == kernel_end) succeeds because the
+        // first push lands at kernel_end - 8 inside [kernel_base, kernel_end).
+        let ok = stage_elf_into_ram(&elf, &bi, boot_info_gpa, kernel_end, &mut ram)
+            .expect("kernel_end rsp valid");
+        assert_eq!(ok.entry_frame.rsp, kernel_end);
     }
 }
