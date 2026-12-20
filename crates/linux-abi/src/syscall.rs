@@ -1,0 +1,152 @@
+//! Linux x86-64 syscall numbers, argument decoding, outcome types, and dispatch trait.
+
+use frame_api::VerifiedFrame;
+use hv_abi::UserRegs;
+
+use crate::errno::Errno;
+use crate::task::Task;
+
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MPROTECT: u64 = 10;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_BRK: u64 = 12;
+pub const SYS_RT_SIGACTION: u64 = 13;
+pub const SYS_RT_SIGPROCMASK: u64 = 14;
+pub const SYS_RT_SIGRETURN: u64 = 15;
+pub const SYS_PREAD64: u64 = 17;
+pub const SYS_PWRITE64: u64 = 18;
+pub const SYS_READV: u64 = 19;
+pub const SYS_WRITEV: u64 = 20;
+pub const SYS_DUP: u64 = 32;
+pub const SYS_DUP2: u64 = 33;
+pub const SYS_NANOSLEEP: u64 = 35;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_CLONE: u64 = 56;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_UNAME: u64 = 63;
+pub const SYS_FCNTL: u64 = 72;
+pub const SYS_FSYNC: u64 = 74;
+pub const SYS_FDATASYNC: u64 = 75;
+pub const SYS_GETCWD: u64 = 79;
+pub const SYS_CHDIR: u64 = 80;
+pub const SYS_RENAME: u64 = 82;
+pub const SYS_MKDIR: u64 = 83;
+pub const SYS_UNLINK: u64 = 87;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_GETTID: u64 = 186;
+pub const SYS_FUTEX: u64 = 202;
+pub const SYS_GETDENTS64: u64 = 217;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_EPOLL_WAIT: u64 = 232;
+pub const SYS_EPOLL_CTL: u64 = 233;
+pub const SYS_TGKILL: u64 = 234;
+pub const SYS_OPENAT: u64 = 257;
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_ACCEPT4: u64 = 288;
+pub const SYS_EVENTFD2: u64 = 290;
+pub const SYS_EPOLL_CREATE1: u64 = 291;
+pub const SYS_DUP3: u64 = 292;
+pub const SYS_PIPE2: u64 = 293;
+pub const SYS_PRLIMIT64: u64 = 302;
+pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_STATX: u64 = 332;
+pub const SYS_RSEQ: u64 = 334;
+pub const SYS_CLONE3: u64 = 435;
+
+/// Decoded x86-64 Linux `SYSCALL` number and 6-argument register tuple.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SyscallArgs {
+    /// Syscall number from `RAX`.
+    pub nr: u64,
+    /// Syscall arguments `[rdi, rsi, rdx, r10, r8, r9]`.
+    pub args: [u64; 6],
+}
+
+impl SyscallArgs {
+    /// Extracts a Linux x86-64 syscall invocation from `regs`.
+    ///
+    /// Uses `R10` (not `RCX`, which hardware clobbers with the return `RIP`) for argument 3.
+    pub const fn from_user_regs(regs: &UserRegs) -> Self {
+        Self {
+            nr: regs.rax,
+            args: [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+        }
+    }
+
+    /// Returns argument `index` (`0..6`), or `None` if `index >= 6`.
+    pub const fn arg(&self, index: usize) -> Option<u64> {
+        match index {
+            0..=5 => Some(self.args[index]),
+            _ => None,
+        }
+    }
+}
+
+/// Control-flow outcome returned by a [`SyscallHandler`] invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyscallOutcome {
+    /// Return to user mode with `RAX` set to this raw Linux return value.
+    Return(u64),
+    /// Yield back to the scheduler after writing this raw Linux return value into `RAX`.
+    Yield(u64),
+    /// Terminate only the calling thread with the given exit status.
+    Exit(i32),
+    /// Terminate the entire thread group with the given exit status.
+    ExitGroup(i32),
+}
+
+impl SyscallOutcome {
+    /// Converts a `Result<u64, Errno>` into [`SyscallOutcome::Return`] using [`Errno::to_linux_ret`].
+    pub const fn from_value_result(result: Result<u64, Errno>) -> Self {
+        match result {
+            Ok(val) => Self::Return(val),
+            Err(err) => Self::Return(err.to_linux_ret()),
+        }
+    }
+
+    /// Converts a `Result<SyscallOutcome, Errno>` into a [`SyscallOutcome`], encoding errors as
+    /// [`SyscallOutcome::Return`].
+    pub const fn from_result(result: Result<Self, Errno>) -> Self {
+        match result {
+            Ok(outcome) => outcome,
+            Err(err) => Self::Return(err.to_linux_ret()),
+        }
+    }
+}
+
+/// Trait implemented by syscall dispatchers invoked from [`crate::run_loop::KernelLoop`].
+pub trait SyscallHandler<F: VerifiedFrame> {
+    /// Dispatches a decoded syscall for `task`, defaulting to `Err(Errno::ENOSYS)`.
+    fn handle_syscall(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        args: &SyscallArgs,
+    ) -> Result<SyscallOutcome, Errno> {
+        let _ = (frame, task, args);
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Default syscall handler that returns [`Errno::ENOSYS`] for every syscall number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultSyscallHandler;
+
+impl<F: VerifiedFrame> SyscallHandler<F> for DefaultSyscallHandler {}

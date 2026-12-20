@@ -46,7 +46,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p ostd-hv --features test-util
 
       - name: Check unsafe boundary
         run: python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py

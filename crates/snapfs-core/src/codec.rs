@@ -286,20 +286,24 @@ pub fn encode_data_block(plain: &[u8; BLOCK_SIZE], try_lz4: bool) -> EncodedBloc
     encode_with_logical(plain, logical_blake3, try_lz4)
 }
 
-/// Validates, serializes, digests, and optionally compresses a 4 KiB indirect
-/// block holding [`BLKPTRS_PER_INDIRECT`] (64) [`BlkPtr`] entries.
+/// Validates, serializes into `plain_out`, digests, and optionally compresses a
+/// 4 KiB indirect block holding [`BLKPTRS_PER_INDIRECT`] (64) [`BlkPtr`] entries.
 ///
-/// Returns [`EncodedBlock::Hole`] if every entry is a valid sparse hole.
-pub fn encode_indirect_block(
+/// Callers that also cache the plaintext indirect block (e.g., CoW tree writes)
+/// can reuse `plain_out` instead of encoding all 64 pointers a second time.
+/// Returns [`EncodedBlock::Hole`] if every entry is a valid sparse hole (in
+/// which case `plain_out` is all zeros). On error, `plain_out` may be partially
+/// written.
+pub fn encode_indirect_block_into(
     ptrs: &[BlkPtr; BLKPTRS_PER_INDIRECT],
     try_lz4: bool,
+    plain_out: &mut [u8; BLOCK_SIZE],
 ) -> Result<EncodedBlock, BlkPtrError> {
-    let mut plain = [0u8; BLOCK_SIZE];
     let mut all_holes = true;
 
     for (i, bp) in ptrs.iter().enumerate() {
         let start = i * BLKPTR_LEN;
-        let slot: &mut [u8; BLKPTR_LEN] = (&mut plain[start..start + BLKPTR_LEN])
+        let slot: &mut [u8; BLKPTR_LEN] = (&mut plain_out[start..start + BLKPTR_LEN])
             .try_into()
             .expect("BLOCK_SIZE is an exact multiple of BLKPTR_LEN");
         bp.encode(slot)?;
@@ -313,7 +317,19 @@ pub fn encode_indirect_block(
     }
 
     let logical_blake3 = logical_blake3_ptr_entries(DOMAIN_PTR_BLOCK, ptrs);
-    Ok(encode_with_logical(&plain, logical_blake3, try_lz4))
+    Ok(encode_with_logical(plain_out, logical_blake3, try_lz4))
+}
+
+/// Validates, serializes, digests, and optionally compresses a 4 KiB indirect
+/// block holding [`BLKPTRS_PER_INDIRECT`] (64) [`BlkPtr`] entries.
+///
+/// Returns [`EncodedBlock::Hole`] if every entry is a valid sparse hole.
+pub fn encode_indirect_block(
+    ptrs: &[BlkPtr; BLKPTRS_PER_INDIRECT],
+    try_lz4: bool,
+) -> Result<EncodedBlock, BlkPtrError> {
+    let mut plain = [0u8; BLOCK_SIZE];
+    encode_indirect_block_into(ptrs, try_lz4, &mut plain)
 }
 
 /// Worst-case LZ4 output buffer size required by `lz4_flex::block::compress_into`.
