@@ -13,6 +13,7 @@ pub mod codec;
 pub mod cow;
 pub mod dir;
 pub mod dnode;
+pub mod fs;
 pub mod intent_log;
 pub mod machine;
 pub mod objset;
@@ -58,6 +59,10 @@ pub use dir::{
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
+};
+pub use fs::{
+    CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
+    MAX_PATH_LEN,
 };
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
