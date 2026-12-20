@@ -15,6 +15,7 @@ pub mod net_backend;
 pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
+pub mod volume_crypto;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -71,6 +72,12 @@ pub use poll_sleep::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use volume_crypto::{
+    derive_volume_xts_key, dual_check_enabled, FixedKeyTestProvider, VolumeCrypto,
+    VolumeCryptoError, VolumeDek, VolumeKeyTable, VolumeXtsKey, XtsAes256, XTS_AES_KEY_LEN,
+    XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN, XTS_HKDF_SALT,
+    XTS_KEY_LEN, XTS_SECTOR_SIZE,
 };
 
 #[cfg(test)]
