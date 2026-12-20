@@ -1405,6 +1405,7 @@ impl EpollTable {
         let Some(qid) = self.instances.get(&ep_id).map(|inst| inst.wait_queue.id()) else {
             return;
         };
+        self.pending_wakeups.push((ep_id, events));
         let woke = self.mark_queue_ready(qid, events);
         self.pending_wakeups.extend(woke);
     }
@@ -1575,14 +1576,15 @@ impl EpollTable {
     fn descendant_depth(&self, root_id: ObjectId) -> usize {
         let mut max_depth = 0usize;
         let mut stack = Vec::new();
-        let mut visited = BTreeSet::new();
+        let mut best_depth: BTreeMap<ObjectId, usize> = BTreeMap::new();
         stack.push((root_id, 0usize));
         while let Some((cur, depth)) = stack.pop() {
+            if best_depth.get(&cur).is_some_and(|&prev| depth <= prev) {
+                continue;
+            }
+            best_depth.insert(cur, depth);
             if depth > max_depth {
                 max_depth = depth;
-            }
-            if !visited.insert(cur) {
-                continue;
             }
             if let Some(inst) = self.instances.get(&cur) {
                 for entry in inst.interests.values() {
@@ -1598,14 +1600,15 @@ impl EpollTable {
     fn ancestor_depth(&self, node_id: ObjectId) -> usize {
         let mut max_depth = 0usize;
         let mut stack = Vec::new();
-        let mut visited = BTreeSet::new();
+        let mut best_depth: BTreeMap<ObjectId, usize> = BTreeMap::new();
         stack.push((node_id, 0usize));
         while let Some((cur, depth)) = stack.pop() {
+            if best_depth.get(&cur).is_some_and(|&prev| depth <= prev) {
+                continue;
+            }
+            best_depth.insert(cur, depth);
             if depth > max_depth {
                 max_depth = depth;
-            }
-            if !visited.insert(cur) {
-                continue;
             }
             let Some(qid) = self.instances.get(&cur).map(|inst| inst.wait_queue.id()) else {
                 continue;
@@ -2593,5 +2596,182 @@ mod tests {
             Ok(EpollWaitOutcome::Ready(0))
         );
         assert_eq!(epolls.watched_queue_count(), 0);
+    }
+
+    #[test]
+    fn epoll_ctl_add_and_mod_ready_fd_wakes_blocked_waiter() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::default();
+        let t1 = spawn_task(&mut sched, 1);
+
+        let mut fds = FDTable::new(16);
+        let mut pipes = PipeTable::new();
+        let mut epolls = EpollTable::new();
+
+        let epfd = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let [rfd, wfd] = pipes.pipe2(&mut fds, O_NONBLOCK).unwrap();
+        let mut out = [EpollEvent::default(); 2];
+
+        // Make pipe readable before registering it on epfd.
+        pipes.write_fd(&fds, wfd, b"ready").unwrap();
+
+        // Block t1 on empty epfd.
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 2, -1, None, &mut pipes),
+            Ok(EpollWaitOutcome::Blocked)
+        );
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Blocked);
+
+        // ADD of already-ready fd must queue a self-wakeup for epfd on flush_wakeups.
+        epolls
+            .epoll_ctl(
+                &fds,
+                epfd,
+                EPOLL_CTL_ADD,
+                rfd,
+                Some(EpollEvent::new(EPOLLIN | EPOLLONESHOT, 11)),
+                &mut pipes,
+            )
+            .unwrap();
+        let woke_add = epolls.flush_wakeups(&mut sched);
+        assert_eq!(woke_add.woken_tasks, 1);
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
+
+        // Drain the one-shot event (disarming rfd) and block t1 again.
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 2, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(1))
+        );
+        assert_eq!(out[0], EpollEvent::new(EPOLLIN, 11));
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 2, -1, None, &mut pipes),
+            Ok(EpollWaitOutcome::Blocked)
+        );
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Blocked);
+
+        // MOD re-arming the still-ready fd must also wake t1 via flush_wakeups.
+        epolls
+            .epoll_ctl(
+                &fds,
+                epfd,
+                EPOLL_CTL_MOD,
+                rfd,
+                Some(EpollEvent::new(EPOLLIN | EPOLLONESHOT, 22)),
+                &mut pipes,
+            )
+            .unwrap();
+        let woke_mod = epolls.flush_wakeups(&mut sched);
+        assert_eq!(woke_mod.woken_tasks, 1);
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
+    }
+
+    #[test]
+    fn epoll_diamond_dag_enforces_max_nesting_depth() {
+        let mut fds = FDTable::new(32);
+        let mut pipes = PipeTable::new();
+        let mut epolls = EpollTable::new();
+
+        // Build a diamond DAG ending at `ep_d` with both a shortcut (length 1: a -> d)
+        // and a longer path (length 3: a -> b -> c -> d).
+        let ep_a = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let ep_b = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let ep_c = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let ep_d = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let ep_e = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let ep_f = epolls.epoll_create1(&mut fds, 0).unwrap();
+
+        for (parent, child, tok) in [
+            (ep_a, ep_d, 1),
+            (ep_a, ep_b, 2),
+            (ep_b, ep_c, 3),
+            (ep_c, ep_d, 4),
+        ] {
+            epolls
+                .epoll_ctl(
+                    &fds,
+                    parent,
+                    EPOLL_CTL_ADD,
+                    child,
+                    Some(EpollEvent::new(EPOLLIN, tok)),
+                    &mut pipes,
+                )
+                .unwrap();
+        }
+        // Adding ep_d -> ep_e yields max depth 4 (a -> b -> c -> d -> e), which is allowed.
+        epolls
+            .epoll_ctl(
+                &fds,
+                ep_d,
+                EPOLL_CTL_ADD,
+                ep_e,
+                Some(EpollEvent::new(EPOLLIN, 5)),
+                &mut pipes,
+            )
+            .unwrap();
+        // Adding ep_e -> ep_f yields max depth 5 (> MAX_EPOLL_NESTING_DEPTH) and must fail.
+        assert_eq!(
+            epolls.epoll_ctl(
+                &fds,
+                ep_e,
+                EPOLL_CTL_ADD,
+                ep_f,
+                Some(EpollEvent::new(EPOLLIN, 6)),
+                &mut pipes,
+            ),
+            Err(Errno::EINVAL)
+        );
+
+        // Also verify descendant_depth finds the longest path in a diamond rooted at `child`.
+        let r0 = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let r1 = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let r2 = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let r3 = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let top = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let super_top = epolls.epoll_create1(&mut fds, 0).unwrap();
+
+        for (parent, child, tok) in [
+            (r0, r3, 1), // shortcut (depth 1)
+            (r0, r1, 2),
+            (r1, r2, 3),
+            (r2, r3, 4), // longer path (depth 3)
+        ] {
+            epolls
+                .epoll_ctl(
+                    &fds,
+                    parent,
+                    EPOLL_CTL_ADD,
+                    child,
+                    Some(EpollEvent::new(EPOLLIN, tok)),
+                    &mut pipes,
+                )
+                .unwrap();
+        }
+        // top -> r0 gives max depth 4 (allowed); super_top -> top would give depth 5 (EINVAL).
+        epolls
+            .epoll_ctl(
+                &fds,
+                top,
+                EPOLL_CTL_ADD,
+                r0,
+                Some(EpollEvent::new(EPOLLIN, 5)),
+                &mut pipes,
+            )
+            .unwrap();
+        assert_eq!(
+            epolls.epoll_ctl(
+                &fds,
+                super_top,
+                EPOLL_CTL_ADD,
+                top,
+                Some(EpollEvent::new(EPOLLIN, 6)),
+                &mut pipes,
+            ),
+            Err(Errno::EINVAL)
+        );
     }
 }
