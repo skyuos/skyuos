@@ -184,7 +184,22 @@ _Pending._
 
 ## FS10
 
-_Pending._
+- Branch: `gemini/FS10-alloc-tree`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`):
+  - `src/alloc_tree.rs` (re-exported from `src/lib.rs`):
+    - `Extent { start_block: BlockId, len_blocks: u64 }` with `new`, `checked_end`, `end_block`, `contains_block`, `validate_in_bounds`, and `AllocError` implementing `Display` + `core::error::Error`.
+    - `SKYUEX01` 4 KiB leaf codec (`ALLOC_LEAF_MAGIC`, `ALLOC_LEAF_VERSION = 1`, `ALLOC_LEAF_HEADER_LEN = 32`, `EXTENT_ENTRY_LEN = 16`, `MAX_EXTENTS_PER_LEAF = 254`, `MAX_ALLOC_TREE_LEVEL = 4`): `encode_alloc_leaf` / `decode_alloc_leaf` strictly reject bad magic, unsupported version, nonzero reserved header bytes `[16..32]`, `entry_count > 254`, zero-length or overflowing extents, unsorted/overlapping/adjacent extents (`prev_end >= next_start`), and nonzero trailing slots.
+    - Multi-block fan-out-64 tree (`ObjectType::AllocTree`, `level = 0..=4`) reusing `codec::{encode_data_block, encode_indirect_block, decode_from_io_block}` with full `phys_blake3` verification on load. Empty free list is represented by `BlkPtr::hole()`; non-full leaves (`1 <= entry_count <= 254`) are permitted in multi-leaf trees. `persist` encodes uncompressed (`Compression::None`, `phys_len_sectors = 8`) since SnapFS allocates whole 4 KiB blocks and avoids per-call LZ4 scratch allocation in `no_std`; `load_from_disk` accepts both `None` and `Lz4`.
+    - `PoolAllocator` enforcing `allocatable ⊆ on_disk_free ⊆ [data_start, data_end)`: `new_empty_pool`, `load_from_disk` (validates device capacity, canonical holes, `obj_type`, `level`, non-empty leaves, no duplicate tree-node blocks, no tree-node block marked free in the loaded extents, data-region bounds, and cross-leaf strict sorting/non-adjacency; sets `allocatable = on_disk_free`), `allocate` / `allocate_one` (deterministic lowest-LBA first-fit removing from both sets), `mark_on_disk_free` (adds to `on_disk_free` only, rejects double-free / out-of-range), `make_allocatable` (moves already-`on_disk_free` blocks into `allocatable`, rejects not-free or already-allocatable), `free_immediate` (adds to both sets atomically), and `persist` (batched O(N) lowest-LBA reservation with single-pass compaction, balanced non-full leaves across threshold cliffs such as 256 / 16,258 / 16,322 isolated extents, reused rollback snapshot via `clone_from`, full rollback on `NoSpace`/encoding/I/O error; residual shape gaps `r = 2, 66, 67` remain when deferred/held blocks prevent both coalescing and stepping across the gap; writes without flushing so `FS11` owns flush ordering and block-reservation headroom policy; guarantees none of `allocated_bps` remain free).
+  - `docs/skyuos-design.md` §6.2 only (`†`): documented `SKYUEX01` leaf format (`entry_count` `1..=254` in non-hole trees), non-full leaf rule, residual shape gaps (`r = 2, 66, 67`), load-time validation, `alloc_tree` encoding, and `FS11` flush/reservation contract (§6.1 untouched).
+  - Unit tests cover leaf round-trips (empty & full 254), all leaf header/extent/trailing rejections, two-set invariants (`mark_on_disk_free` / `make_allocatable` / `free_immediate` / split-on-allocate), multi-level persist + `load_from_disk` round-trip on 400 fragmented checkerboard extents, 255-extent boundary convergence (mixed and all-size-2), 256 isolated 1-block extents cliff convergence, `254 deferred + 3 singles`, `254 * 64 + 2 = 16,258` fan-out boundary balancing & level-2 round-trip, `16,322` isolated singles (68-block level-2 cliff), `50,000` isolated singles scaling + exact rollback check, empty free-list hole root, rollback on `NoSpace` (including unsolvable boundary) and write error, LZ4 load path, cross-leaf adjacency/corrupt/out-of-range/wrong-type/wrong-child-level/non-canonical-hole-child/all-hole-indirect/`LayoutMismatch`/too-deep/empty-leaf/self-overlap/duplicate-node rejection, and `Display` formatting.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS11
 
@@ -236,7 +251,27 @@ _Pending._
 
 ## FS23
 
-_Pending._
+- Branch: `gemini/FS23-stream-format`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero `unsafe`):
+  - `Cargo.toml`: added `ckpt-types = { path = "../ckpt-types" }` for `ManifestId`.
+  - `src/stream.rs` (exported and re-exported from `src/lib.rs`):
+    - `StreamHeader` (`STREAM_MAGIC = *b"SKYUST01"`, `STREAM_VERSION = 1`, `lineage_id`, `target_root_phys`, `target_root_logical`, `base: Option<StreamBase>` with `0u8` = full and `1u8` + 32-byte `ckpt_types::ManifestId` + 16-byte `root_logical` = incremental; `STREAM_FULL_HEADER_LEN = 61`, `STREAM_INC_HEADER_LEN = 109`).
+    - `StreamRecord` exact little-endian codec matching `FS07` `Dnode` fields verbatim (`ObjectType` from `crate::uberblock`, `STREAM_MAX_NLEVELS = crate::dnode::MAX_NLEVELS`, omitting `generation`/`used_blocks` on wire per §6.3):
+      - `1 = Object` (64 B): whitelists dataset object types (`MetaDnode | FileData | Directory | Symlink`; rejects `None`, `AllocTree`, `Deadlist`, `ObjSetRoot`), validates `1 <= nlevels <= STREAM_MAX_NLEVELS`, `replace` byte in `0..=1`.
+      - `2 = FreeObjects` (17 B): validates `count >= 1` and `first.0.checked_add(count).is_some()`.
+      - `3 = Write` (4113 B, `data: Box<[u8; BLOCK_SIZE]>`): rejects `block_idx >= max_blocks_for_nlevels(STREAM_MAX_NLEVELS)` (`16,777,216`) and all-zero payload via `crate::codec::is_all_zero_block` on both encode and decode (sparse holes must use `Free`).
+      - `4 = Free` (25 B): validates `count >= 1` and `first_block.checked_add(count).is_some()`.
+      - `5 = End` (9 B): explicit stream terminator carrying `record_count: u64`.
+    - `StreamError` (`Copy`, `Display`, `core::error::Error`) and helpers: `encode_header`/`decode_header`, `encode_record`/`decode_record`, `decode_prefix` methods on `StreamHeader` and `StreamRecord`, `encode_stream` (rejects `End` in payload slice and appends `End`), and `decode_stream` (rejects missing `End`, mismatched `End.record_count`, truncated headers/records, and trailing bytes after `End`).
+    - Documented scope boundary: stream ordering/dedup checks live in `FS24`/`FS26`, and integrity/authenticity rely on `recv`'s `logical_blake3` check + packfile AEAD sealing (§§6.3, 6.5, 7.1).
+  - Unit tests cover hard-coded hex golden vectors (full & incremental headers and all 5 record types), `Dnode` field alignment, dataset object-type whitelist & non-dataset rejections, `Write.block_idx` bounds, full/empty/incremental streams, and every rejection case (`InvalidMagic`, `UnsupportedVersion`, `InvalidBaseTag`, `InvalidRecordTag`, `InvalidBool`, `UnknownObjectType`, `InvalidObjectType`, `InvalidNlevels`, `BlockIndexOutOfRange`, `ZeroCount`, `IntegerOverflow`, `AllZeroWrite`, `MissingEndRecord`, `UnexpectedEndRecord`, `RecordCountMismatch`, `TrailingBytes`, truncation at every byte boundary, and `Display` + `core::error::Error`).
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS24
 

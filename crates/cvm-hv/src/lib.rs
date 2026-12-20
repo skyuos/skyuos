@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod address_space;
 pub mod entry_area;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
@@ -11,6 +12,12 @@ pub mod partition_map;
 pub mod serial;
 pub mod smp;
 
+pub use address_space::{
+    p0_dma_window_va, split_code_data_prot, verify_partition_isolation, verify_root_isolation,
+    verify_static_root_isolation, AddressSpaceError, AddressSpaceSet, AsidRoot, IsolationError,
+    KernelTypedProtLayout, P0ProtLayout, PartitionAddressSpace, StaticRootExpectation,
+    USER_ASID_SLOTS, USER_PML4_ENTRIES,
+};
 pub use lapic::*;
 pub use page_table::*;
 pub use smp::*;
