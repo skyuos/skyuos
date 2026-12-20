@@ -663,6 +663,24 @@ impl EventFdTable {
         Ok(queue.detach_watcher(watcher_id))
     }
 
+    /// Detaches `watcher_id` from the `eventfd` wait queue identified by `queue_id`, even if the
+    /// descriptor slot referencing that `eventfd` has already been closed or reused in `FDTable`.
+    pub fn detach_watcher_by_queue(
+        &mut self,
+        queue_id: WaitQueueId,
+        watcher_id: WatcherId,
+    ) -> bool {
+        if queue_id.kind() != WaitQueueKind::EventFd {
+            return false;
+        }
+        for efd in self.eventfds.values_mut() {
+            if efd.wait_queue().id() == queue_id {
+                return efd.wait_queue_mut().detach_watcher(watcher_id);
+            }
+        }
+        false
+    }
+
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
         let OfdKind::EventFd(id) = ofd.kind else {

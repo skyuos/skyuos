@@ -334,7 +334,25 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS15
 
-_Pending._
+- Branch: `gemini/FS15-snapshots-deadlists`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `docs/skyuos-design.md` §6.2 (`†`): specified canonical on-disk deadlist format (`SKYUDL01`, fan-out-64 CoW Merkle tree with `ObjectType::Deadlist`, `level = 0..=4`, 64-byte header, up to 63 encoded 64-byte `BlkPtr` entries per 4 KiB leaf strictly sorted ascending by `offset_blocks`, `1 <= entry.birth_txg <= S_k.txg`, `1 <= node.birth_txg <= ub.txg`, `child.birth_txg <= parent.birth_txg`, maximal left-to-right packing, `Compression::None` writes / `None | Lz4` reads, strict decoder rejections, and CoW node-block freeing rules).
+  - `src/snapshot.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `DEADLIST_LEAF_MAGIC = *b"SKYUDL01"`, `DEADLIST_LEAF_VERSION = 1`, `DEADLIST_LEAF_HEADER_LEN = 64`, `DEADLIST_ENTRY_LEN = 64`, `MAX_DEADLIST_ENTRIES_PER_LEAF = 63`, `MAX_DEADLIST_TREE_LEVEL = 4`, `MAX_DEADLIST_LEAVES`, `MAX_DEADLIST_ENTRIES`.
+    - Error & result types: `DeadlistError` (`is_io_error`, `Display`, `core::error::Error`, `From` impls), `LoadedDeadlist { entries, node_bps }`, `PersistDeadlistResult { root_bp, node_bps }`, `AppendDeadlistResult { root_bp, new_node_bps, old_node_bps, entry_count }`.
+    - Leaf & tree APIs (reusable by `FS16`): `encode_deadlist_leaf`, `decode_deadlist_leaf`, `load_deadlist`, `load_deadlist_with_nodes`, `persist_deadlist`, `append_to_deadlist` (validates full `phys_blake3`, data-region bounds, `birth_txg`, strict ordering/dedup, no duplicate/self-referential tree nodes, non-empty leaves/indirects, canonical holes; rolls back `PoolAllocator` on non-I/O error).
+    - Snapshot lookup helpers: `latest_snapshot_index`, `find_snapshot_by_id`, `find_snapshot_by_name`.
+  - `src/txg.rs`:
+    - Added `TxgError::Deadlist(DeadlistError)` (wired into `is_io_error`, `Display`, `From`).
+    - Added `Pool` APIs: `snapshots`, `latest_snapshot`, `find_snapshot`, `find_snapshot_by_id`, `snapshot_root`, `open_snapshot_objset`, `create_snapshot` (enforces committed state, `MAX_SNAPSHOTS = 16`, unique name, strictly ascending TXG, monotonic `snap_id`), `read_snapshot_deadlist`, `read_snapshot_deadlist_by_id`.
+    - Wired Overwrite Rule 1 as Phase 1b' in `Pool::commit_txg`: drops ephemeral same-TXG frees from `tx_allocated` before Phase 1b' so a reused deadlist node stays in `allocated`, consumes `deadlist_freed` (`snapshot_deadlist_candidates`), calls `append_to_deadlist` on `S_latest` before `FS26`'s `validate_prior_freed`, `alloc_tree::persist`, and Barrier #1, adds `new_node_bps` to `allocated`, frees `old_node_bps` as pool-global `on_disk_free` -> `DeferredFree[curr_txg]` (never added to any deadlist), rolls back `objset`, `allocator`, `snapshots`, and `snapshot_count` on non-I/O error (incl. `NoSpace` / corrupt deadlist / tracker rejection), and latches `VolumeState::Failed` on any I/O error.
+  - Unit tests (13 new tests in `snapshot::tests`): raw `SKYUDL01` leaf round-trip & layout, all leaf rejections (magic/version/count/reserved[16..64]/trailing/hole/zero-birth/unsorted/dup/overflow), multi-level tree (`0`, `63`, `64`, `4033` entries = levels `0..=2`) + LZ4 load, strict tree rejections (incl. empty leaf/indirect, non-canonical hole root & child, `child.birth_txg > parent.birth_txg`, duplicate node, self-referential node, cross-leaf unsorted, leaf & indirect `DigestMismatch`), canonical tree-shape rejections (`ChildAfterHole`, `UnderfilledNonFinalNode` at leaf and indirect levels, `NonMinimalTreeHeight` over-tall root), `append_to_deadlist` + `NoSpace` rollback, `Pool` snapshot table limits & read-only `open_snapshot_objset`, Overwrite Rule 1 persistence/reopen/multi-snapshot chain (`S_latest` only) & old deadlist node freeing + set-partition disjointness, corrupt deadlist rollback + read I/O poisoning, write I/O poisoning, real end-to-end `NoSpace` rollback in Phase 1b', reused ephemeral block staying in `TxgCommitResult::allocated`, and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (235 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS16
 
@@ -535,4 +553,21 @@ _Pending._
 
 ## FS40
 
-_Pending._
+- Branch: `gemini/FS40-verus-pool-model`
+- Scope: standalone Verus proof file [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (matching `HV40`'s `verify/verus/hv_disjointness.rs` layout), wired into `scripts/run-verus.sh` and `docs/verification.md`. `crates/snapfs-core` stays `#![no_std]`, `#![forbid(unsafe_code)]`, and untouched (`Cargo.toml`/`Cargo.lock` untouched). Zero `assume` / `admit`.
+- Exported specs & lemmas for `FS41`, `FS42`, and `FS43`:
+  - **Layout & finite range helpers:** `PoolLayout` (`UBERBLOCK_RING_SLOTS = 32`, `DEFAULT_LOG_BLOCKS = 2048`, `MIN_LOG_BLOCKS = 4`, `MIN_DATA_BLOCKS = 64`, `DEFAULT_DATA_START = 2080`), `block_range_set`, `lemma_layout_data_region_disjoint_from_meta`, `lemma_default_layout_bounds`, `lemma_block_range_contains_iff`, `lemma_block_range_len`, `lemma_data_region_contains_iff`, `lemma_data_region_len`.
+  - **Map-of-sets helpers (Verus `0.2026.12.13` finite `Set<T>`):** `map_set_union_on`, `map_set_union`, `map_set_union_le`, `map_set_union_gt`, `map_sets_pairwise_disjoint`, `map_set_insert`, `map_set_remove`, `map_set_drain_le`, `lemma_map_set_union_contains_iff`, `lemma_map_set_union_le_contains_iff`, `lemma_map_set_union_gt_contains_iff`.
+  - **On-disk set partition invariant (§6.2 line 622):** `OnDiskPartition` (`wf`, `deadlist_union`, `in_any_set`, `in_exactly_one_set`), `lemma_on_disk_partition_exactly_one`, `lemma_on_disk_partition_conservation`.
+  - **In-memory split & root safety:** `HoldInfo`, `PoolState` (`durable_on_disk` vs staged working partition, `free_split_wf`, `roots_safe_wf`, `wf`, `at_commit_boundary`, `has_covering_hold`, `is_covering_hold`, `snapshot_protects`), `lemma_allocatable_subset_free_alloc_tree`, `lemma_free_split_conservation`.
+  - **Transition specs & preservation lemmas:** `step_init_empty` / `lemma_init_empty_wf`, `step_alloc` / `lemma_step_alloc_preserves`, `step_same_txg_free` / `lemma_step_same_txg_free_preserves`, `step_overwrite_to_deadlist` / `lemma_step_overwrite_to_deadlist_preserves`, `step_release_to_deferred` / `lemma_step_release_to_deferred_preserves`, `step_release_to_hold` / `lemma_step_release_to_hold_preserves`, `step_release_from_hold_to_deferred` / `lemma_step_release_from_hold_to_deferred_preserves`, `step_release_from_hold_to_hold` / `lemma_step_release_from_hold_to_hold_preserves`, `step_drop_send_hold` / `lemma_step_drop_send_hold_preserves`, `step_commit_txg` / `lemma_step_commit_txg_preserves`, `step_drain_durable` / `lemma_step_drain_durable_preserves`, `step_create_snapshot` / `lemma_step_create_snapshot_preserves`, `step_create_send_hold` / `lemma_step_create_send_hold_preserves`.
+  - **Tree-to-block refinement skeleton:** `GhostBlkPtr` (`wf_hole`, `wf_non_hole`), `TreeNode`, `LogicalNode`, `tree_root_bp`, `tree_level`, `tree_logical_proj`, `has_non_hole_child`, `wf_tree`, `tree_blocks_prefix`, `tree_blocks`, `tree_block_count_prefix`, `tree_block_count`, `children_no_aliasing`, `tree_no_aliasing`, `is_digest128`, `tree_digest_wf` (constrains outputs to 16 bytes), `no_collision_for_pair` (explicit pair-specific cryptographic assumption rather than universal injectivity), `lemma_hole_tree_empty_blocks`, `lemma_non_hole_tree_contains_root`, `lemma_tree_blocks_in_data_region`, `lemma_tree_no_aliasing_block_count`, `lemma_tree_root_eq_implies_same_logical_proj`, `lemma_same_logical_proj_implies_equal_digest` (unconditional forward direction), `lemma_equal_logical_root_digest_implies_same_proj` (conditional on `no_collision_for_pair`), `lemma_leaf_logical_proj_ignores_placement`, `lemma_wf_tree_birth_txg_bounded_by_root`.
+  - **Non-vacuity witness:** `lemma_pool_state_witness_and_transitions` (pure transition sequence exercising `init -> alloc -> same_txg_free -> commit -> snapshot -> overwrite_to_deadlist -> alloc -> commit -> hold -> release_to_hold -> alloc -> commit -> release_to_deferred -> commit -> drain_durable`).
+- **Verus `0.2026.12.13` notes for `FS41`/`FS42`/`FS43`:** `Set<T>` is always finite (`Set::finite()` is deprecated); build range sets via `block_range_set` and map unions via `map_set_union_on`; `Map::new` takes a `Set<K>` domain (`m.dom().filter(...)`); guard prefix recursive functions with `n <= 0 || n > children.len()` and `Seq::new` closures with `0 <= i < children.len()`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `./scripts/run-verus.sh`
