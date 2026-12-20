@@ -22,7 +22,7 @@ use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{decode_from_io_block, CodecError};
 use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError};
-use crate::types::{BlockId, BlockIoError, BLOCK_SIZE};
+use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
 use crate::uberblock::PoolLayout;
 
 /// Errors returned by verified tree traversal and block reads.
@@ -52,6 +52,13 @@ pub enum TreeError {
         /// Actual tag recorded in `bp.obj_type`.
         found: u8,
     },
+    /// Encountered a non-hole child block pointer whose `birth_txg` exceeded its parent's.
+    ChildBirthTxgAfterParent {
+        /// Parent block pointer's `birth_txg`.
+        parent: Txg,
+        /// Child block pointer's `birth_txg`.
+        child: Txg,
+    },
     /// Non-hole block pointer addressed a block outside `[data_start, data_end)`.
     OutOfDataRegion(BlockId),
     /// Attempted to traverse a free (`ObjectType::None`) dnode.
@@ -75,6 +82,12 @@ impl fmt::Display for TreeError {
             Self::UnexpectedObjectType { expected, found } => write!(
                 f,
                 "unexpected BlkPtr obj_type: expected {expected}, found {found}"
+            ),
+            Self::ChildBirthTxgAfterParent { parent, child } => write!(
+                f,
+                "child BlkPtr birth_txg {} exceeds parent birth_txg {}",
+                child.get(),
+                parent.get()
             ),
             Self::OutOfDataRegion(block) => {
                 write!(f, "BlkPtr offset {} is outside data region", block.get())
@@ -133,7 +146,7 @@ impl From<CacheError> for TreeError {
 ///   Mismatched or missing provenance is treated as a cache miss.
 /// - On a cache miss, reads from `io` into `scratch`, verifies `phys_blake3`
 ///   and decodes via [`decode_from_io_block`], and performs a best-effort clean
-///   verified insert via [`BlockCache::insert_verified`] (`NeedsWriteback` and
+///   verified cache insert (`NeedsWriteback` and
 ///   `CacheFullAllPinned` are skipped so dirty blocks are never overwritten or
 ///   dropped).
 pub fn read_verified_block<D: BlockIo>(
@@ -237,6 +250,7 @@ pub fn read_object_block<D: BlockIo>(
             return read_verified_block(io, cache, layout, &bp, out, &mut scratch);
         }
 
+        let parent_txg = bp.birth_txg;
         read_verified_block(io, cache, layout, &bp, &mut indirect, &mut scratch)?;
         let slot_idx = ((block_idx >> (6 * (level - 1) as u32)) & 0x3F) as usize;
         let off = slot_idx * BLKPTR_LEN;
@@ -244,6 +258,12 @@ pub fn read_object_block<D: BlockIo>(
             .try_into()
             .expect("BLOCK_SIZE is an exact multiple of BLKPTR_LEN");
         bp = BlkPtr::decode(slot_bytes)?;
+        if !bp.is_hole() && bp.birth_txg > parent_txg {
+            return Err(TreeError::ChildBirthTxgAfterParent {
+                parent: parent_txg,
+                child: bp.birth_txg,
+            });
+        }
     }
 
     Err(TreeError::InvalidBlockIndex)
@@ -849,5 +869,49 @@ mod tests {
         assert_eq!(io.reads, 6);
         assert!(cache.is_dirty(bp_leaf.offset_blocks));
         assert_eq!(cache.get(bp_leaf.offset_blocks), Some(&dirty_data));
+    }
+
+    #[test]
+    fn rejects_child_birth_txg_greater_than_parent() {
+        let layout = make_layout();
+        let base = layout.data_start().get();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(8).unwrap();
+
+        let leaf = pattern_block(0x77);
+        let mut bp_leaf = store_leaf(
+            &mut io,
+            BlockId::new(base),
+            ObjectType::FileData,
+            &leaf,
+            false,
+        );
+        // Child claims birth_txg 11 while parent indirect block has birth_txg 10.
+        bp_leaf.birth_txg = Txg::new(11);
+
+        let mut l1_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_ptrs[0] = bp_leaf;
+        let bp_ind = store_indirect(
+            &mut io,
+            BlockId::new(base + 1),
+            1,
+            ObjectType::FileData,
+            &l1_ptrs,
+            false,
+        );
+        assert_eq!(bp_ind.birth_txg, Txg::new(10));
+
+        let d2 = make_dnode(ObjectType::FileData, 2, bp_ind);
+        let mut out = [0u8; BLOCK_SIZE];
+        let reads_before = io.reads;
+        assert_eq!(
+            read_object_block(&mut io, &mut cache, &layout, &d2, 0, &mut out),
+            Err(TreeError::ChildBirthTxgAfterParent {
+                parent: Txg::new(10),
+                child: Txg::new(11),
+            })
+        );
+        // Only the indirect block was read; the offending child leaf must not be read.
+        assert_eq!(io.reads, reads_before + 1);
     }
 }

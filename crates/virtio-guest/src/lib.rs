@@ -3,8 +3,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod event_idx;
 pub mod split_ring;
 
+pub use event_idx::{need_event, HaltCheck};
 pub use split_ring::{
     negotiate_blk_features, negotiate_net_features, Desc, SplitRing, UsedElem, VirtioError,
     AVAIL_FLAGS_OFFSET, AVAIL_IDX_OFFSET, AVAIL_OFFSET, AVAIL_RING_OFFSET, AVAIL_SIZE,

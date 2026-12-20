@@ -5,10 +5,15 @@
 
 extern crate alloc;
 
+pub mod coordinator;
 pub mod device_ring;
 pub mod object_store;
 pub mod runtime;
 
+pub use coordinator::{
+    Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
+    LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,
+};
 pub use device_ring::{
     need_event, ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector,
     P0FrameEventInjector, RawDesc, ValidatedDesc, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT,

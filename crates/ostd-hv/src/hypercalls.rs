@@ -118,7 +118,15 @@ fn call_status_with(
 ///
 /// Arguments are forwarded verbatim to `cvm-hv` so the hypervisor performs semantic checks
 /// (such as rejecting `asid = 0` or out-of-range GPAs).
-pub fn hv_mmu_map(
+///
+/// # Safety
+///
+/// Callers must ensure `asid` is a valid user ASID (`1..=hv_abi::MAX_USER_ASIDS`), `vaddr`
+/// is 4 KiB-aligned and below [`hv_abi::USER_VA_LIMIT`], `gpa` lies inside the partition's
+/// `[USER_AND_CACHE_UNTYPED]` segment, and installing the mapping does not violate guest
+/// memory-safety or `OstdUserSpace` invariants. Safe code must go through
+/// [`frame_api::VmSpaceOps::map_untyped`].
+pub unsafe fn hv_mmu_map(
     asid: u16,
     vaddr: u64,
     gpa: u64,
@@ -131,7 +139,8 @@ pub fn hv_mmu_map(
             gpa,
             prot,
         },
-        // SAFETY: `MmuMap` only modifies user-mode ASID tables validated by `cvm-hv`.
+        // SAFETY: Caller upholds the `hv_mmu_map` safety contract; `cvm-hv`
+        // validates and modifies only user-mode ASID tables.
         |regs| unsafe { raw_hypercall(regs) },
     )
 }
@@ -140,25 +149,44 @@ pub fn hv_mmu_map(
 ///
 /// Spends at most [`hv_abi::MMU_WORK_BUDGET`] work units per invocation; callers resume
 /// from `progress.resume_vaddr`.
-pub fn hv_mmu_unmap(asid: u16, vaddr: u64, len: u64) -> Result<MmuProgress, HvStatus> {
+///
+/// # Safety
+///
+/// Callers must ensure `asid` is a valid user ASID (`1..=hv_abi::MAX_USER_ASIDS`) and that
+/// unmapping `[vaddr, vaddr + len)` does not invalidate memory assumed live by safe guest
+/// code. Safe code must go through [`frame_api::VmSpaceOps::unmap`].
+pub unsafe fn hv_mmu_unmap(asid: u16, vaddr: u64, len: u64) -> Result<MmuProgress, HvStatus> {
     call_mmu_with(
         HvCall::MmuUnmap { asid, vaddr, len },
-        // SAFETY: `MmuUnmap` only modifies user-mode ASID tables validated by `cvm-hv`.
+        // SAFETY: Caller upholds the `hv_mmu_unmap` safety contract; `cvm-hv`
+        // validates and modifies only user-mode ASID tables.
         |regs| unsafe { raw_hypercall(regs) },
     )
 }
 
 /// Calls `HvCall::MmuBatch` (`RAX = 2`) to apply up to [`hv_abi::MMU_WORK_BUDGET`] staged
 /// [`hv_abi::MmuOp`] entries from `[STATIC_DMA_ARENA]` offset `batch_dma_off`.
-pub fn hv_mmu_batch(asid: u16, batch_dma_off: u32, count: u16) -> Result<MmuProgress, HvStatus> {
+///
+/// # Safety
+///
+/// Callers must ensure `asid` is a valid user ASID (`1..=hv_abi::MAX_USER_ASIDS`),
+/// `count <= hv_abi::MMU_WORK_BUDGET`, `batch_dma_off` points to `count` initialized,
+/// validated [`hv_abi::MmuOp`] entries inside `[STATIC_DMA_ARENA]` (`MMU_BATCH_STAGING`),
+/// and applying the batch does not violate guest memory-safety invariants. Safe code must
+/// go through [`frame_api::VmSpaceOps::map_batch`] or [`frame_api::VmSpaceOps::protect`].
+pub unsafe fn hv_mmu_batch(
+    asid: u16,
+    batch_dma_off: u32,
+    count: u16,
+) -> Result<MmuProgress, HvStatus> {
     call_mmu_with(
         HvCall::MmuBatch {
             asid,
             batch_dma_off,
             count,
         },
-        // SAFETY: `MmuBatch` copies and validates ops from `[STATIC_DMA_ARENA]` in `cvm-hv`
-        // before modifying user-mode ASID tables.
+        // SAFETY: Caller upholds the `hv_mmu_batch` safety contract; `cvm-hv` copies
+        // and validates ops from `[STATIC_DMA_ARENA]` before modifying user-mode ASID tables.
         |regs| unsafe { raw_hypercall(regs) },
     )
 }
@@ -481,7 +509,7 @@ mod tests {
     #[test]
     fn public_wrappers_delegate_to_host_stub() {
         assert_eq!(
-            hv_mmu_map(1, 0x1000, 0x0200_0000, ProtFlags::READ),
+            unsafe { hv_mmu_map(1, 0x1000, 0x0200_0000, ProtFlags::READ) },
             Ok(MmuProgress {
                 done: 0,
                 status: HvStatus::Enosys.as_u32(),
@@ -489,7 +517,7 @@ mod tests {
             })
         );
         assert_eq!(
-            hv_mmu_unmap(1, 0x1000, PAGE_SIZE),
+            unsafe { hv_mmu_unmap(1, 0x1000, PAGE_SIZE) },
             Ok(MmuProgress {
                 done: 0,
                 status: HvStatus::Enosys.as_u32(),
@@ -497,7 +525,7 @@ mod tests {
             })
         );
         assert_eq!(
-            hv_mmu_batch(1, 0, 1),
+            unsafe { hv_mmu_batch(1, 0, 1) },
             Ok(MmuProgress {
                 done: 0,
                 status: HvStatus::Enosys.as_u32(),
