@@ -16,6 +16,7 @@ pub mod pipe;
 pub mod process;
 pub mod run_loop;
 pub mod scheduler;
+pub mod signals;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
@@ -73,6 +74,22 @@ pub use scheduler::{
     clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,
     TimerPreemptHandler, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, DEFAULT_QUANTUM_NS,
     NSEC_PER_SEC,
+};
+pub use signals::{
+    default_action, deliver_pending_signal, is_rt_signal, is_uncatchable_signal, is_valid_signal,
+    kill, rt_sigaction, rt_sigprocmask, sanitize_user_rflags, should_auto_reap_child,
+    sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigreturn_or_kill, tgkill,
+    DefaultAction, PendingSignals, QueuedSignal, RtSigFrame, SigAction, SigContext, SigFlags,
+    SigInfo, SigSet, SigStack, SignalDelivery, SignalDispositions, SignalFaultReason, SignalTable,
+    SigreturnError, UContext, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED,
+    MAX_RT_SIGNALS_PER_TASK, RED_ZONE_SIZE, RT_SIGFRAME_MAGIC, RT_SIGFRAME_SIGINFO_OFFSET,
+    RT_SIGFRAME_SIZE, RT_SIGFRAME_UCONTEXT_OFFSET, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
+    SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIGABRT, SIGACTION_SIZE,
+    SIGALRM, SIGBUS, SIGCONT, SIGCONTEXT_SIZE, SIGFPE, SIGHUP, SIGILL, SIGINFO_SIZE, SIGINT, SIGIO,
+    SIGIOT, SIGPIPE, SIGPOLL, SIGPROF, SIGPWR, SIGQUIT, SIGRTMAX, SIGRTMIN, SIGSET_SIZE, SIGSTKFLT,
+    SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM,
+    SIGWINCH, SIGXCPU, SIGXFSZ, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK,
+    SI_KERNEL, SI_QUEUE, SI_TKILL, SI_USER, UCONTEXT_SIZE,
 };
 pub use syscall::*;
 pub use task::{is_valid_user_asid, Task, TaskId, TaskState};

@@ -66,7 +66,26 @@ _Pending._
 
 ## LX11
 
-_Pending._
+- Branch: `gemini/LX11-signals`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/process.rs`: Added minimal read-only `ProcessTable::thread_groups(&self)` iterator for `kill` broadcast/process-group targeting.
+  - `crates/linux-abi/src/signals.rs` (explicitly re-exported from `crates/linux-abi/src/lib.rs` without conflicting with `process`'s `MAX_SIGNAL`/`SIGCHLD`/`SIGKILL`/`SIGSEGV`/`SIGTERM` re-exports):
+    - **Signal numbers, masks, and dispositions:** Full Linux x86-64 signals `1..=64` (`SIGHUP`..=`SIGSYS`, `SIGRTMIN = 32`, `SIGRTMAX = 64`), `SIG_DFL`/`SIG_IGN`/`SIG_ERR`, `SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`, `SIGSET_SIZE = 8`, `default_action`, `SigSet` (enforcing `SIGKILL`/`SIGSTOP` unblockable via `with_blockable`/`block`/`unblock`), `SigFlags` (`SA_NOCLDSTOP`, `SA_NOCLDWAIT`, `SA_SIGINFO`, `SA_RESTORER`, `SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND`), `SigAction` (`#[repr(C)]`, 32 B, explicit LE codec), `SigInfo` (128 B x86-64 `siginfo_t` codec, `SI_USER`/`SI_KERNEL`/`SI_QUEUE`/`SI_TKILL`/`CLD_*`), `SigStack`, `SigContext` (256 B), `UContext` (304 B), and `RtSigFrame` (448 B, `RT_SIGFRAME_MAGIC`).
+    - **Pending signal queues & shared table:** `PendingSignals` (standard signal `1..=31` coalescing + real-time `32..=64` FIFO queue capped at `MAX_RT_SIGNALS_PER_TASK = 64`, returning `Errno::EAGAIN` when full), `SignalDispositions` (fixed 64-entry boxed table shared by `SighandId` / `CLONE_SIGHAND`), and `SignalTable` (per-`SighandId` dispositions, per-task `pending_by_task`, per-group `pending_by_group`, job-control `stopped_groups`, `fork_sighand`, `release_sighand`/`release_task`/`release_group`, `should_auto_reap_child`).
+    - **Syscalls:**
+      - `rt_sigaction` / `sys_rt_sigaction` (13): validates `sigsetsize == 8` and `1..=64`, rejects modifying `SIGKILL`/`SIGSTOP` with `EINVAL` (allows querying with `act_ptr == 0`), writes `oldact` before committing new action, and discards already-pending instances when switching to `SIG_IGN` / default-ignore.
+      - `rt_sigprocmask` / `sys_rt_sigprocmask` (14): validates `sigsetsize == 8` and `how` when `set_ptr != 0`, silently strips `SIGKILL`/`SIGSTOP`, writes `oldset` before committing mask.
+      - `sys_rt_sigreturn` / `sys_rt_sigreturn_or_kill` (15): validates alignment (`frame_va % 16 == 8`), canonical bounds, `RT_SIGFRAME_MAGIC`, and restored `RIP`/`RSP` before mutating task state; sanitizes `RFLAGS` (`USER_RFLAGS_MASK | 0x0202`), strips `SIGKILL`/`SIGSTOP` from restored mask, preserves `fs_base`/`gs_base`.
+      - `kill` (62): supports `pid > 0`, `pid == 0` (caller pgid), `pid == -1` (broadcast excluding `init` PID 1 and caller), `pid < -1` (explicit pgid, overflow-safe on `i32::MIN`), `sig == 0` liveness check, `ESRCH`/`EPERM` rules, and `SIGCONT`/stop queue side effects.
+      - `tgkill` (234): validates `tgid > 0`, `tid > 0`, `0 <= sig <= 64`, verifies `tid` belongs to `tgid` (`ESRCH` on mismatch), supports `sig == 0` liveness check.
+    - **Delivery helper (`deliver_pending_signal`):** Selects `SIGKILL` first, `SIGSTOP` second, then lowest unmasked standard signal, then lowest oldest-FIFO RT signal; applies default actions (`Terminate`/`TerminateCore` via `ProcessTable::terminate_by_signal`, `Stop`/`Continue` honoring `SA_NOCLDSTOP`, `Ignore`), or pushes aligned `RtSigFrame` preserving the 128 B red zone (`RSP % 16 == 8` on handler entry), requires `SA_RESTORER`, sets `RDI = sig`, `RSI = siginfo_ptr` (if `SA_SIGINFO`), `RDX = ucontext_ptr`, clears `DF`, updates mask (`sa_mask` + `sig` unless `SA_NODEFER`), resets handler if `SA_RESETHAND`, and force-kills with `SIGSEGV` (`SignalDelivery::Faulted`) on missing restorer / bad addresses / failed copy.
+- Pointers for `LX30` (LTP subset & kernel dispatch integration):
+  - Own a `SignalTable` alongside `ProcessTable` (call `fork_sighand` on `!CLONE_SIGHAND` clones, `release_task`/`release_group`/`release_sighand` on teardown/reap).
+  - Dispatch `SYS_RT_SIGACTION` (13), `SYS_RT_SIGPROCMASK` (14), `SYS_RT_SIGRETURN` (15), `SYS_KILL` (62), and `SYS_TGKILL` (234) to the corresponding helpers.
+  - **Important:** Do **not** overwrite `task.regs.rax` with a syscall return value after `sys_rt_sigreturn` returns `Ok(_)`, since `rax` holds the restored pre-signal value.
+  - Call `deliver_pending_signal` on syscall/event/preempt return before re-entering `run_user`.
+  - Pass `signals.pending_mask(tid, tgid).bits()` to `LX14`'s `epoll_pwait_with_signals` when integrating `epoll_pwait`.
+
 
 ## LX12
 
