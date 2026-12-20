@@ -2022,7 +2022,7 @@ pub fn deliver_pending_signal<F: VerifiedFrame>(
             sync_task_pending_mask(procs, signals, tid);
             return Ok(SignalDelivery::None);
         };
-        sync_task_pending_mask(procs, signals, tid);
+        sync_group_pending_masks(procs, signals, tgid);
 
         let sig = queued.sig;
         let action = signals.action(sighand, sig)?;
@@ -3487,5 +3487,127 @@ mod tests {
         )
         .unwrap();
         assert!(should_auto_reap_child(&env.signals, child_sh));
+    }
+
+    #[test]
+    fn consuming_group_signal_clears_sibling_cached_masks() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let p1 = env.add_process(1, 1, 1, root);
+
+        let mut t_args = crate::process::CloneArgs::fork();
+        t_args.flags = crate::process::CLONE_VM
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND;
+        t_args.exit_signal = 0;
+        let t1 = env
+            .procs
+            .clone3(env.frame.user_space_mut(), &mut env.alloc, p1, &t_args)
+            .unwrap();
+
+        let act = caught_action(HANDLER_VA, RESTORER_VA, SA_RESTORER, SigSet::EMPTY);
+        rt_sigaction(
+            &mut env.procs,
+            &mut env.signals,
+            p1,
+            SIGUSR1 as i32,
+            Some(act),
+            SIGSET_SIZE,
+        )
+        .unwrap();
+
+        // Queue a process-directed signal and confirm both siblings see it cached.
+        kill(
+            &mut env.procs,
+            &mut env.signals,
+            p1,
+            p1.get() as i32,
+            SIGUSR1 as i32,
+        )
+        .unwrap();
+        let usr1_bit = SigSet::from_signal(SIGUSR1).bits();
+        assert_eq!(env.procs.pending_signals(p1), Ok(usr1_bit));
+        assert_eq!(env.procs.pending_signals(t1), Ok(usr1_bit));
+
+        // Consume the group signal on sibling t1.
+        let delivered = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            t1,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            delivered,
+            SignalDelivery::HandlerInvoked { sig: SIGUSR1, .. }
+        ));
+
+        // Both siblings' cached masks must match SignalTable (zero stale phantom bits).
+        assert_eq!(env.signals.pending_mask(t1, p1), SigSet::EMPTY);
+        assert_eq!(env.signals.pending_mask(p1, p1), SigSet::EMPTY);
+        assert_eq!(
+            env.procs.pending_signals(t1),
+            Ok(env.signals.pending_mask(t1, p1).bits())
+        );
+        assert_eq!(
+            env.procs.pending_signals(p1),
+            Ok(env.signals.pending_mask(p1, p1).bits())
+        );
+
+        // Also ensure consuming a group signal does not disturb a distinct thread-directed signal on p1.
+        // Unblock SIGUSR1 on t1 (masked during the first handler invocation since SA_NODEFER is unset).
+        rt_sigprocmask(
+            &mut env.procs,
+            t1,
+            SIG_UNBLOCK,
+            Some(SigSet::from_signal(SIGUSR1)),
+            SIGSET_SIZE,
+        )
+        .unwrap();
+        tgkill(
+            &mut env.procs,
+            &mut env.signals,
+            t1,
+            p1.get() as i32,
+            p1.get() as i32,
+            SIGUSR2 as i32,
+        )
+        .unwrap();
+        kill(
+            &mut env.procs,
+            &mut env.signals,
+            p1,
+            p1.get() as i32,
+            SIGUSR1 as i32,
+        )
+        .unwrap();
+        let delivered2 = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            t1,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            delivered2,
+            SignalDelivery::HandlerInvoked { sig: SIGUSR1, .. }
+        ));
+        assert_eq!(
+            env.procs.pending_signals(t1),
+            Ok(env.signals.pending_mask(t1, p1).bits())
+        );
+        assert_eq!(
+            env.procs.pending_signals(p1),
+            Ok(env.signals.pending_mask(p1, p1).bits())
+        );
+        assert_eq!(
+            env.procs.pending_signals(p1),
+            Ok(SigSet::from_signal(SIGUSR2).bits())
+        );
     }
 }
