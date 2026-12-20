@@ -88,6 +88,17 @@ pub enum SmpError {
         /// Target Local APIC ID.
         apic_id: u32,
     },
+    /// Attempted to start a core whose `online` flag is already set.
+    CoreAlreadyOnline(u16),
+    /// Target APIC ID does not match the configured [`PerCoreState::apic_id`].
+    ApicIdMismatch {
+        /// Logical core ID.
+        core_id: u16,
+        /// Expected APIC ID stored in [`PerCoreState`].
+        expected: u32,
+        /// Destination APIC ID passed to `start_ap`.
+        actual: u32,
+    },
     /// Underlying Local APIC validation error.
     Lapic(LapicError),
 }
@@ -305,7 +316,7 @@ where
     let leaf0 = cpuid(0, 0);
     let max_basic = leaf0.eax;
     if max_basic < 1 {
-        return Ok(1);
+        return Err(SmpError::AmbiguousTopology);
     }
 
     let vendor = CpuVendor::from_cpuid0(leaf0.ebx, leaf0.ecx, leaf0.edx);
@@ -315,22 +326,18 @@ where
     }
 
     let max_ext = cpuid(0x8000_0000, 0).eax;
+    let has_topoext = if max_ext >= 0x8000_0001 {
+        (cpuid(0x8000_0001, 0).ecx & CPUID_EXT1_ECX_TOPOEXT) != 0
+    } else {
+        false
+    };
 
     if vendor == CpuVendor::Amd {
-        if max_ext >= 0x8000_001E {
-            let ext1 = if max_ext >= 0x8000_0001 {
-                cpuid(0x8000_0001, 0)
-            } else {
-                CpuidResult::default()
-            };
+        if has_topoext && max_ext >= 0x8000_001E {
             let ext1e = cpuid(0x8000_001E, 0);
-            let has_topoext = (ext1.ecx & CPUID_EXT1_ECX_TOPOEXT) != 0;
-            let nonzero_leaf = ext1e.eax != 0 || ext1e.ebx != 0 || ext1e.ecx != 0 || ext1e.edx != 0;
-            if has_topoext || nonzero_leaf {
-                return check_amd_threads_per_core(ext1e.ebx);
-            }
+            return check_amd_threads_per_core(ext1e.ebx);
         }
-        // Reject conservatively when HTT=1 on AMD without usable leaf 0x8000_001E.
+        // Reject conservatively when HTT=1 on AMD without TOPOEXT / leaf 0x8000_001E.
         return Err(SmpError::AmbiguousTopology);
     }
 
@@ -346,12 +353,10 @@ where
         }
     }
 
-    // For non-Intel vendors that expose AMD leaf 0x8000_001E, check it as well.
-    if vendor == CpuVendor::Other && max_ext >= 0x8000_001E {
+    // For non-Intel vendors that advertise TOPOEXT and expose leaf 0x8000_001E, check it as well.
+    if vendor == CpuVendor::Other && has_topoext && max_ext >= 0x8000_001E {
         let ext1e = cpuid(0x8000_001E, 0);
-        if ext1e.eax != 0 || ext1e.ebx != 0 || ext1e.ecx != 0 || ext1e.edx != 0 {
-            return check_amd_threads_per_core(ext1e.ebx);
-        }
+        return check_amd_threads_per_core(ext1e.ebx);
     }
 
     Err(SmpError::AmbiguousTopology)
@@ -388,6 +393,19 @@ pub fn start_ap(
     max_spins: u64,
 ) -> Result<(), SmpError> {
     let _ = validate_trampoline_addr(trampoline_phys_addr)?;
+    if state.is_online() {
+        return Err(SmpError::CoreAlreadyOnline(state.core_id));
+    }
+    let actual_apic_id = u32::from(dest_apic_id);
+    if state.apic_id != actual_apic_id {
+        return Err(SmpError::ApicIdMismatch {
+            core_id: state.core_id,
+            expected: state.apic_id,
+            actual: actual_apic_id,
+        });
+    }
+    // Ensure non-volatile PerCoreState::configure stores are visible before the ICR MMIO writes.
+    core::sync::atomic::fence(Ordering::Release);
     lapic.send_init_sipi_sipi(dest_apic_id, trampoline_phys_addr)?;
     wait_core_online(state, max_spins)
 }
@@ -654,6 +672,59 @@ mod tests {
             _ => CpuidResult::default(),
         });
         assert_eq!(endless, Err(SmpError::AmbiguousTopology));
+    }
+
+    #[test]
+    fn nosmt_fails_closed_when_max_basic_zero() {
+        let res = verify_nosmt_with(|leaf, _sub| match leaf {
+            0 => CpuidResult {
+                eax: 0,
+                ebx: INTEL_EBX,
+                ecx: INTEL_ECX,
+                edx: INTEL_EDX,
+            },
+            _ => CpuidResult::default(),
+        });
+        assert_eq!(res, Err(SmpError::AmbiguousTopology));
+    }
+
+    #[test]
+    fn nosmt_fails_closed_when_topoext_missing_even_with_nonzero_leaf() {
+        let vendors = [
+            (AMD_EBX, AMD_ECX, AMD_EDX),
+            (0x6972_6956, 0x616C_7472, 0x6F43_7472),
+        ];
+        for (v_ebx, v_ecx, v_edx) in vendors {
+            let res = verify_nosmt_with(|leaf, _sub| match leaf {
+                0 => CpuidResult {
+                    eax: 1,
+                    ebx: v_ebx,
+                    ecx: v_ecx,
+                    edx: v_edx,
+                },
+                1 => CpuidResult {
+                    edx: CPUID_LEAF1_EDX_HTT,
+                    ebx: 4 << 16,
+                    ..CpuidResult::default()
+                },
+                0x8000_0000 => CpuidResult {
+                    eax: 0x8000_001E,
+                    ..CpuidResult::default()
+                },
+                0x8000_0001 => CpuidResult {
+                    ecx: 0, // TOPOEXT = 0
+                    ..CpuidResult::default()
+                },
+                0x8000_001E => CpuidResult {
+                    eax: 0xDEAD_BEEF,
+                    ebx: 0, // would look like SMT=1 if trusted without TOPOEXT
+                    ecx: 0x1234_5678,
+                    edx: 0x9ABC_DEF0,
+                },
+                _ => CpuidResult::default(),
+            });
+            assert_eq!(res, Err(SmpError::AmbiguousTopology));
+        }
     }
 
     #[test]

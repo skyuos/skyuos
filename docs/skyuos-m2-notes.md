@@ -132,6 +132,7 @@ _Pending._
     - `-cpu Skylake-Client -smp 2,cores=2,threads=1`: passes and exits `33` with `cvm-hv: smp core 0 ok`.
     - `-cpu Skylake-Client -smp 2,cores=1,threads=2`: rejects with `SmtEnabled { threads_per_core: 2 }` and exits `35`.
   - Keep `scripts/run-qemu-hv.sh` untouched (owned by `HV06` / PR #30); AP bring-up over INIT-SIPI-SIPI is host-tested via `online` handshake + bare-metal `start_ap` helper without spinning on TCG AP wakeup in CI.
+  - Hardening caveats: `verify_nosmt_with` fails closed on `max_basic < 1` and requires `CPUID(0x8000_0001).ECX[22]` (`TOPOEXT`) before trusting AMD leaf `0x8000_001E`. `Lapic::send_init_sipi_sipi` propagates `IcrDeliveryTimeout` on every `wait_icr_idle` (including before initial INIT), and its `spin_delay(100_000)` is uncalibrated (~0.3–1.3 ms on fast x86-64 cores) and should be replaced with a calibrated timer delay (10 ms INIT-to-SIPI / 200 µs SIPI-to-SIPI per Intel SDM Vol. 3A §8.4.4.1 / §9.4.4.1) once live AP bring-up is wired.
 
 ## HV06
 

@@ -168,7 +168,7 @@ mod boot {
         ENTRIES_PER_TABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE, PTE_NX, PTE_PRESENT, PTE_WRITABLE,
         PTE_WRITE_THROUGH,
     };
-    use cvm_hv::smp::{new_per_core_array, verify_nosmt, PerCoreState, HOST_QUANTUM_NS, MAX_CORES};
+    use cvm_hv::smp::{verify_nosmt, PerCoreState, HOST_QUANTUM_NS, MAX_CORES};
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     extern "C" {
@@ -187,9 +187,22 @@ mod boot {
     // Safety: HV05 BSP init runs exclusively on core 0 before APs are started.
     unsafe impl<const N: usize> Sync for StaticPageBuf<N> {}
 
-    struct StaticPerCoreBuf(UnsafeCell<[PerCoreState; MAX_CORES]>);
+    struct StaticPerCoreBuf([UnsafeCell<PerCoreState>; MAX_CORES]);
 
-    // Safety: Each core exclusively configures its own slot before Release/Acquire publication.
+    impl StaticPerCoreBuf {
+        const fn new() -> Self {
+            let mut slots = [const { UnsafeCell::new(PerCoreState::new(0)) }; MAX_CORES];
+            let mut i = 0;
+            while i < MAX_CORES {
+                slots[i] = UnsafeCell::new(PerCoreState::new(i as u16));
+                i += 1;
+            }
+            Self(slots)
+        }
+    }
+
+    // Safety: Each slot is independently wrapped in UnsafeCell and exclusively
+    // configured by its owning core before Release/Acquire publication.
     unsafe impl Sync for StaticPerCoreBuf {}
 
     static CORE0_HV_PML4: StaticPageBuf<1> = StaticPageBuf(UnsafeCell::new(
@@ -204,8 +217,7 @@ mod boot {
         UnsafeCell::new([const { AlignedPage([0; ENTRIES_PER_TABLE]) }; ENTRY_AREA_MAPPED_PAGES]),
     );
 
-    static PER_CORE_STATES: StaticPerCoreBuf =
-        StaticPerCoreBuf(UnsafeCell::new(new_per_core_array()));
+    static PER_CORE_STATES: StaticPerCoreBuf = StaticPerCoreBuf::new();
 
     struct BootPtMem {
         root_hpa: FrameId,
@@ -458,9 +470,10 @@ mod boot {
             .expect("configure LAPIC timer");
         assert_eq!(lapic.read_reg(LAPIC_REG_DCR) & 0x0B, DCR_DIV_BY_16);
 
-        // Safety: core 0 exclusively initializes slot 0 before Release publication.
+        // Safety: slot 0 has its own UnsafeCell and is exclusively initialized by core 0
+        // before Release publication.
         unsafe {
-            let core0 = &mut (*PER_CORE_STATES.0.get())[0];
+            let core0 = &mut *PER_CORE_STATES.0[0].get();
             assert_eq!(core0.core_id, 0);
             core0.configure(bsp_apic_id, hv_cr3_0, entry_area_pdpt_hpa);
             core0.mark_online();

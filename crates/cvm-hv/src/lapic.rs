@@ -159,6 +159,8 @@ pub enum LapicError {
     InvalidDivideConfig(u32),
     /// xAPIC MMIO register offset is out of range, unaligned, or has no x2APIC MSR.
     InvalidRegisterOffset(u32),
+    /// Timed out waiting for the xAPIC ICR delivery-status bit to clear.
+    IcrDeliveryTimeout,
 }
 
 /// Converts a 16-byte-aligned xAPIC MMIO register offset into its x2APIC MSR
@@ -388,6 +390,11 @@ impl Lapic {
 
     /// Sends the INIT-SIPI-SIPI startup sequence to `dest_apic_id` targeting
     /// `startup_phys_addr` (validated `< 1 MiB` and 4 KiB-aligned).
+    ///
+    /// Note: uses uncalibrated `spin_delay` pauses (~0.3–1.3 ms on fast x86-64
+    /// cores). Replace with a calibrated timer delay (10 ms INIT-to-SIPI,
+    /// 200 µs SIPI-to-SIPI per Intel SDM Vol. 3A §8.4.4.1 / §9.4.4.1) once
+    /// live AP bring-up is wired.
     pub fn send_init_sipi_sipi(
         &self,
         dest_apic_id: u8,
@@ -397,19 +404,30 @@ impl Lapic {
         let (init_assert_low, init_high) = encode_init_icr(dest_apic_id, true);
         let (init_deassert_low, _) = encode_init_icr(dest_apic_id, false);
 
+        if !self.wait_icr_idle(100_000) {
+            return Err(LapicError::IcrDeliveryTimeout);
+        }
         self.write_reg(LAPIC_REG_ESR, 0);
         self.write_icr(init_assert_low, init_high);
-        let _ = self.wait_icr_idle(100_000);
+        if !self.wait_icr_idle(100_000) {
+            return Err(LapicError::IcrDeliveryTimeout);
+        }
         self.write_icr(init_deassert_low, init_high);
-        let _ = self.wait_icr_idle(100_000);
+        if !self.wait_icr_idle(100_000) {
+            return Err(LapicError::IcrDeliveryTimeout);
+        }
         spin_delay(100_000);
 
         self.write_icr(sipi_low, sipi_high);
-        let _ = self.wait_icr_idle(100_000);
+        if !self.wait_icr_idle(100_000) {
+            return Err(LapicError::IcrDeliveryTimeout);
+        }
         spin_delay(20_000);
 
         self.write_icr(sipi_low, sipi_high);
-        let _ = self.wait_icr_idle(100_000);
+        if !self.wait_icr_idle(100_000) {
+            return Err(LapicError::IcrDeliveryTimeout);
+        }
         Ok(())
     }
 }
