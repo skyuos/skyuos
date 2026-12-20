@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod address_space;
 pub mod entry_area;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
@@ -9,6 +10,7 @@ pub mod page_table;
 pub mod partition_map;
 pub mod serial;
 
+pub use address_space::*;
 pub use page_table::*;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).

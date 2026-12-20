@@ -123,7 +123,22 @@ _Pending._
 
 ## HV08
 
-_Pending._
+- Branch: `gemini/HV08-partition-address-spaces`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap; exported and re-exported from `crates/cvm-hv/src/lib.rs`):
+    - Reuses `HV02` (`StaticPartitionMap`, `PartitionSlice`, `PartitionKind`, `HpaRange`, `AGENT_DMA_ARENA_SIZE`, `MAX_PARTITIONS`), `HV03` (`PageTableMemory`, `PageTableRoot`, `PtQuota`, `QuotaTrackedMem`, PTE helpers), and `HV04` (`link_entry_area`, `verify_entry_area_invariants`, `EntryAreaError`, `ENTRY_AREA_PML4_INDEX`) directly (no redundant `FrameAllocator` trait needed since `PageTableMemory` + `QuotaTrackedMem` already provide frame allocation/reclamation and quota accounting).
+    - `PartitionAddressSpace`:
+      - `new_agent`: builds agent kernel-ASID root (`asid = 0`, `pcid = 0`) mapping `[KERNEL_TYPED_MEM]` with 4 KiB user leaves (`U/S = 1`, W^X enforced, code/data split via `prot_for_gpa` callback, `split_code_data_prot`, or `KernelTypedProtLayout` for `.text`/`.rodata`/`.data`), `[STATIC_DMA_ARENA]` and `[USER_AND_CACHE_UNTYPED]` (including any pre-DMA gap when `dma_offset > kernel_typed_len`) with 2 MiB user leaves (`U/S = 1`, `RW`, `NX`), and linking core `c`'s entry-area `PDPT` at `PML4[511]`.
+      - `new_partition0`: builds Partition 0 root (`asid = 0`, `pcid = 0`) mapping `R_0` at `0..R_0.len` and every agent `k`'s `[STATIC_DMA_ARENA]` sub-slice `D_k` at deterministic `p0_dma_window_va(R_0.len, k)` with 2 MiB user leaves (`U/S = 1`, `RW`, `NX`), zero private agent frames, and linking the worker core's entry-area `PDPT` at `PML4[511]`.
+      - `create_user_asid` / `destroy_user_asid`: manages user ASIDs `1..=MAX_USER_ASIDS` (`1..=63`) with `pcid = asid` (rejecting `0`, `> 63`, duplicates, and Partition 0), empty lower half, `PML4[511]` linked to core `c`'s entry area, and full reclamation via `PageTableRoot::unmap_range_bounded` (O(1) per-table reclamation via `live_count`, exiting early once `live_count(root) == 1`).
+      - `destroy_all` and partial-failure rollback (`reclaim_static_lower_half` + `unlink_entry_area`) reclaim all charged `PML4`/intermediate frames cleanly without freeing the shared entry-area `PDPT`.
+    - `AddressSpaceSet`: fixed-capacity (`MAX_PARTITIONS`) `const fn new()` table indexed directly by `partition_id` (supporting sparse IDs like `[1, 3]`), using `Option<NonZeroU64>` user-root slots (`504 B`/partition).
+    - `verify_partition_isolation` / `verify_root_isolation`: checks `verify_entry_area_invariants`, forbids any `PML4` entry at `>= USER_PML4_ENTRIES` outside `ENTRY_AREA_PML4_INDEX`, enforces `U/S = 1` across the lower half, rejects `hv_reserved`/`swiotlb`/`pt_pool` aliasing, confirms agent `k` leaves stay strictly inside `R_k`, and confirms Partition 0 leaves stay strictly inside `R_0 ∪ ⋃D_k` (never private agent frames).
+  - Unit tests cover 16 MiB `[KERNEL_TYPED_MEM]` (8 leaf PTs + `.text`/`.rodata`/`.data` split + 2 MiB DMA/untyped), sparse IDs `[1, 3]` with pre-DMA gap and Partition 0 mapping `R_0 + D_1 + D_3` only, isolation-violation detection (private agent frame in P0, cross-agent frame, upper-half PML4 entry), user-ASID `1..=63` lifecycle + `0`/`64`/duplicate/P0 rejection + reclamation, and quota-exhaustion rollback with zero leaked frames.
+- Gotchas:
+  - Partition 0's `D_k` windows are keyed by `partition_id` (`R_0.len + (k - 1) * AGENT_DMA_ARENA_SIZE`) rather than array slot so sparse agent IDs keep deterministic virtual addresses.
+  - Because `PageTableRoot::unmap_range_bounded` rejects 2 MiB huge leaves, `destroy_user_asid` reuses `unmap_range_bounded` for 4 KiB user ASIDs while `asid = 0` / Partition 0 rollback uses `reclaim_static_lower_half` (short-circuiting on `live_count`).
+  - Storing user roots as `[Option<NonZeroU64>; 63]` keeps `AddressSpaceSet` compact (`const fn new()` for `.bss` placement on bare metal) and rejects null (`0`) `PML4` frame addresses explicitly.
 
 ## HV09
 
