@@ -1,0 +1,149 @@
+//! Linux x86-64 `errno` definitions and conversions from frame errors.
+
+use core::fmt;
+
+use frame_api::FrameError;
+use hv_abi::HvStatus;
+
+/// Linux x86-64 error numbers returned negated in `RAX` on syscall failure.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Errno {
+    /// Operation not permitted.
+    EPERM = 1,
+    /// No such file or directory.
+    ENOENT = 2,
+    /// No such process.
+    ESRCH = 3,
+    /// Interrupted system call.
+    EINTR = 4,
+    /// Input/output error.
+    EIO = 5,
+    /// Bad file descriptor.
+    EBADF = 9,
+    /// No child processes.
+    ECHILD = 10,
+    /// Resource temporarily unavailable (`EWOULDBLOCK`).
+    EAGAIN = 11,
+    /// Cannot allocate memory.
+    ENOMEM = 12,
+    /// Permission denied.
+    EACCES = 13,
+    /// Bad address.
+    EFAULT = 14,
+    /// Device or resource busy.
+    EBUSY = 16,
+    /// File exists.
+    EEXIST = 17,
+    /// Not a directory.
+    ENOTDIR = 20,
+    /// Is a directory.
+    EISDIR = 21,
+    /// Invalid argument.
+    EINVAL = 22,
+    /// Too many open files.
+    EMFILE = 24,
+    /// No space left on device.
+    ENOSPC = 28,
+    /// Illegal seek.
+    ESPIPE = 29,
+    /// Broken pipe.
+    EPIPE = 32,
+    /// Numerical result out of range.
+    ERANGE = 34,
+    /// File name too long.
+    ENAMETOOLONG = 36,
+    /// Function not implemented.
+    ENOSYS = 38,
+    /// Directory not empty.
+    ENOTEMPTY = 39,
+    /// Value too large for defined data type.
+    EOVERFLOW = 75,
+    /// Socket operation on non-socket.
+    ENOTSOCK = 88,
+    /// Address family not supported by protocol.
+    EAFNOSUPPORT = 97,
+    /// Address already in use.
+    EADDRINUSE = 98,
+    /// Connection reset by peer.
+    ECONNRESET = 104,
+    /// Transport endpoint is already connected.
+    EISCONN = 106,
+    /// Transport endpoint is not connected.
+    ENOTCONN = 107,
+    /// Connection timed out.
+    ETIMEDOUT = 110,
+    /// Connection refused.
+    ECONNREFUSED = 111,
+    /// Operation now in progress.
+    EINPROGRESS = 115,
+}
+
+impl Errno {
+    /// Returns the positive Linux errno code as an `i32`.
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Encodes this error in the Linux x86-64 syscall return convention (`-(code as i64) as u64`).
+    pub const fn to_linux_ret(self) -> u64 {
+        -(self as i64) as u64
+    }
+}
+
+impl fmt::Display for Errno {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?} ({})", self.as_i32())
+    }
+}
+
+impl core::error::Error for Errno {}
+
+impl From<HvStatus> for Errno {
+    /// Maps a non-`Ok` [`HvStatus`] code to the matching Linux [`Errno`].
+    ///
+    /// Mapping:
+    /// - [`HvStatus::Eperm`] → [`Errno::EPERM`]
+    /// - [`HvStatus::Eio`] → [`Errno::EIO`]
+    /// - [`HvStatus::Enomem`] → [`Errno::ENOMEM`]
+    /// - [`HvStatus::Efault`] → [`Errno::EFAULT`]
+    /// - [`HvStatus::Ebusy`] → [`Errno::EBUSY`]
+    /// - [`HvStatus::Einval`] → [`Errno::EINVAL`]
+    /// - [`HvStatus::Enosys`] → [`Errno::ENOSYS`]
+    /// - [`HvStatus::Ok`] → [`Errno::EINVAL`] (unexpected when converting an error status)
+    fn from(status: HvStatus) -> Self {
+        match status {
+            HvStatus::Eperm => Self::EPERM,
+            HvStatus::Eio => Self::EIO,
+            HvStatus::Enomem => Self::ENOMEM,
+            HvStatus::Efault => Self::EFAULT,
+            HvStatus::Ebusy => Self::EBUSY,
+            HvStatus::Einval | HvStatus::Ok => Self::EINVAL,
+            HvStatus::Enosys => Self::ENOSYS,
+        }
+    }
+}
+
+impl From<FrameError> for Errno {
+    /// Maps a [`FrameError`] from the trusted frame boundary to a Linux [`Errno`].
+    ///
+    /// Mapping:
+    /// - [`FrameError::Hypercall`] → delegated to `From<HvStatus>`
+    /// - [`FrameError::OutOfBounds`] | [`FrameError::Fault`] → [`Errno::EFAULT`]
+    /// - [`FrameError::Unaligned`] | [`FrameError::InvalidAsid`] | [`FrameError::InvalidRange`]
+    ///   | [`FrameError::InvalidRecord`] → [`Errno::EINVAL`]
+    /// - [`FrameError::NoMemory`] → [`Errno::ENOMEM`]
+    /// - [`FrameError::InvalidState`] → [`Errno::EAGAIN`]
+    fn from(err: FrameError) -> Self {
+        match err {
+            FrameError::Hypercall(status) => Self::from(status),
+            FrameError::OutOfBounds | FrameError::Fault => Self::EFAULT,
+            FrameError::Unaligned
+            | FrameError::InvalidAsid
+            | FrameError::InvalidRange
+            | FrameError::InvalidRecord => Self::EINVAL,
+            FrameError::NoMemory => Self::ENOMEM,
+            FrameError::InvalidState => Self::EAGAIN,
+        }
+    }
+}
