@@ -90,13 +90,17 @@ impl FaultPlan {
     }
 }
 
-/// A single 4 KiB block write held in the volatile write cache.
+/// A single block write (full or torn prefix) held in the volatile write cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingWrite {
     /// Target logical 4 KiB block offset.
     pub block: BlockId,
-    /// Full 4 KiB block payload (`data.len() == BLOCK_SIZE`).
+    /// Payload bytes; only the leading `written_len` bytes are applied on read,
+    /// flush, or crash replay.
     pub data: Vec<u8>,
+    /// Number of bytes from the start of the block actually written
+    /// (`1..=BLOCK_SIZE`).
+    pub written_len: usize,
 }
 
 /// Policy deciding which un-flushed volatile writes survive a simulated crash.
@@ -162,6 +166,12 @@ impl CrashRecorder {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.states.is_empty()
+    }
+
+    /// Returns the number of stored durable disk-image epochs.
+    #[inline]
+    pub fn durable_epoch_count(&self) -> usize {
+        self.durable_epochs.len()
     }
 
     /// Returns metadata for crash boundary `idx`, if present.
@@ -256,7 +266,7 @@ fn apply_subset(durable: &[u8], pending: &[PendingWrite], policy: SubsetPolicy) 
         SubsetPolicy::DropAll => {}
         SubsetPolicy::KeepAll => {
             for pw in pending {
-                write_block_bytes(&mut image, pw.block, &pw.data);
+                apply_pending_write(&mut image, pw);
             }
         }
         SubsetPolicy::RandomSubset { seed } => {
@@ -265,8 +275,7 @@ fn apply_subset(durable: &[u8], pending: &[PendingWrite], policy: SubsetPolicy) 
                 let mut kept: Vec<usize> = (0..pending.len()).filter(|_| rng.next_bool()).collect();
                 rng.shuffle(&mut kept);
                 for idx in kept {
-                    let pw = &pending[idx];
-                    write_block_bytes(&mut image, pw.block, &pw.data);
+                    apply_pending_write(&mut image, &pending[idx]);
                 }
             }
         }
@@ -275,9 +284,10 @@ fn apply_subset(durable: &[u8], pending: &[PendingWrite], policy: SubsetPolicy) 
 }
 
 #[inline]
-fn write_block_bytes(image: &mut [u8], block: BlockId, data: &[u8]) {
-    let off = (block.get() as usize) * BLOCK_SIZE;
-    image[off..off + BLOCK_SIZE].copy_from_slice(data);
+fn apply_pending_write(image: &mut [u8], pw: &PendingWrite) {
+    let off = (pw.block.get() as usize) * BLOCK_SIZE;
+    let len = pw.written_len.min(pw.data.len()).min(BLOCK_SIZE);
+    image[off..off + len].copy_from_slice(&pw.data[..len]);
 }
 
 /// In-memory writeback block device with fault injection and crash replay.
@@ -485,17 +495,6 @@ impl SimBlockDev {
         self.recorder.image_at(idx, policy)
     }
 
-    fn read_visible_block(&self, block: BlockId) -> Vec<u8> {
-        let off = (block.get() as usize) * BLOCK_SIZE;
-        let mut out = self.durable[off..off + BLOCK_SIZE].to_vec();
-        for pw in &self.pending_writes {
-            if pw.block == block {
-                out.copy_from_slice(&pw.data);
-            }
-        }
-        out
-    }
-
     fn push_pending(&mut self, write: PendingWrite) {
         if self.recording {
             self.recorder.push_pending(&write);
@@ -505,19 +504,24 @@ impl SimBlockDev {
 
     fn inject_partial_write(&mut self, start: BlockId, count: usize, buf: &[u8]) {
         if count == 1 {
-            // Simulate a torn single-block write by persisting only the first sector.
-            let mut torn = self.read_visible_block(start);
-            torn[..SECTOR_SIZE].copy_from_slice(&buf[..SECTOR_SIZE]);
+            // Simulate a torn single-block write recording only the first sector.
+            // Untouched trailing bytes are NOT copied from any earlier pending write.
+            let data = buf[..SECTOR_SIZE].to_vec();
             self.push_pending(PendingWrite {
                 block: start,
-                data: torn,
+                data,
+                written_len: SECTOR_SIZE,
             });
         } else {
             let persisted = count / 2;
             for i in 0..persisted {
                 let block = BlockId::new(start.get() + i as u64);
                 let data = buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].to_vec();
-                self.push_pending(PendingWrite { block, data });
+                self.push_pending(PendingWrite {
+                    block,
+                    data,
+                    written_len: BLOCK_SIZE,
+                });
             }
         }
     }
@@ -547,7 +551,8 @@ impl BlockIo for SimBlockDev {
             if b >= start_block && b < end_block {
                 let rel = (b - start_block) as usize;
                 let dst = rel * BLOCK_SIZE;
-                buf[dst..dst + BLOCK_SIZE].copy_from_slice(&pw.data);
+                let len = pw.written_len.min(pw.data.len()).min(BLOCK_SIZE);
+                buf[dst..dst + len].copy_from_slice(&pw.data[..len]);
             }
         }
         Ok(())
@@ -575,7 +580,11 @@ impl BlockIo for SimBlockDev {
         for i in 0..count {
             let block = BlockId::new(start.get() + i as u64);
             let data = buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].to_vec();
-            self.push_pending(PendingWrite { block, data });
+            self.push_pending(PendingWrite {
+                block,
+                data,
+                written_len: BLOCK_SIZE,
+            });
         }
         if self.recording {
             self.recorder.record_point(kind);
@@ -595,11 +604,14 @@ impl BlockIo for SimBlockDev {
             return Err(err);
         }
 
+        let had_pending = !self.pending_writes.is_empty();
         for pw in self.pending_writes.drain(..) {
-            write_block_bytes(&mut self.durable, pw.block, &pw.data);
+            apply_pending_write(&mut self.durable, &pw);
         }
         if self.recording {
-            self.recorder.record_flush(&self.durable);
+            if had_pending {
+                self.recorder.record_flush(&self.durable);
+            }
             self.recorder.record_point(kind);
         }
         Ok(())
@@ -1005,5 +1017,66 @@ mod tests {
 
         dev.clear_recorder();
         assert!(dev.recorder().is_empty());
+    }
+
+    #[test]
+    fn torn_partial_write_does_not_leak_dropped_pending_tail() {
+        let mut dev = SimBlockDev::new(2).with_fault_plan(FaultPlan {
+            fail_write_at: Some(1),
+            partial_on_write_error: true,
+            ..FaultPlan::default()
+        });
+
+        let first = filled_block(0x11);
+        let second = filled_block(0x22);
+
+        // First write succeeds in volatile cache; second fails leaving a torn first sector.
+        dev.write_blocks(BlockId::new(0), &first).unwrap();
+        assert_eq!(
+            dev.write_blocks(BlockId::new(0), &second),
+            Err(BlockIoError::IoError)
+        );
+        assert_eq!(dev.pending_writes()[1].written_len, SECTOR_SIZE);
+
+        // Under seed 3 the first write is dropped and the torn second write is kept:
+        // offset 0 must be 0x22, while untouched offset 512 must remain durable 0x00.
+        let subset = dev.crash_with_subset(3);
+        assert_eq!(subset[0], 0x22);
+        assert_eq!(subset[SECTOR_SIZE - 1], 0x22);
+        assert_eq!(subset[SECTOR_SIZE], 0x00);
+        assert_eq!(subset[BLOCK_SIZE - 1], 0x00);
+
+        // When both writes survive (KeepAll), the torn prefix overlays the 0x11 tail.
+        let keep = dev.image_at_crash_point(1, SubsetPolicy::KeepAll).unwrap();
+        assert_eq!(keep[0], 0x22);
+        assert_eq!(keep[SECTOR_SIZE - 1], 0x22);
+        assert_eq!(keep[SECTOR_SIZE], 0x11);
+        assert_eq!(keep[BLOCK_SIZE - 1], 0x11);
+    }
+
+    #[test]
+    fn empty_flush_reuses_durable_epoch() {
+        let mut dev = SimBlockDev::new(2);
+        assert_eq!(dev.recorder().durable_epoch_count(), 1);
+        assert_eq!(dev.recorder().len(), 0);
+
+        // Empty flush records a crash point without duplicating the durable image.
+        dev.flush().unwrap();
+        assert_eq!(dev.recorder().len(), 1);
+        assert_eq!(dev.recorder().durable_epoch_count(), 1);
+
+        // Flush with pending work advances durable epoch count by 1.
+        dev.write_blocks(BlockId::new(0), &filled_block(0x77))
+            .unwrap();
+        dev.flush().unwrap();
+        assert_eq!(dev.recorder().len(), 3);
+        assert_eq!(dev.recorder().durable_epoch_count(), 2);
+
+        // Another empty flush still keeps durable_epoch_count at 2 while recording a point.
+        dev.flush().unwrap();
+        assert_eq!(dev.recorder().len(), 4);
+        assert_eq!(dev.recorder().durable_epoch_count(), 2);
+        let img = dev.image_at_crash_point(3, SubsetPolicy::DropAll).unwrap();
+        assert_eq!(block_slice(&img, 0), &filled_block(0x77));
     }
 }
