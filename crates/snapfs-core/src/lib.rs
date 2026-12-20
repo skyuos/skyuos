@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod alloc_tree;
 pub mod blkptr;
 pub mod block_io;
 pub mod cache;
@@ -15,6 +16,12 @@ pub mod stream;
 pub mod tree;
 pub mod types;
 pub mod uberblock;
+
+pub use alloc_tree::{
+    decode_alloc_leaf, encode_alloc_leaf, total_tree_blocks, AllocError, Extent, PoolAllocator,
+    ALLOC_LEAF_HEADER_LEN, ALLOC_LEAF_MAGIC, ALLOC_LEAF_VERSION, EXTENT_ENTRY_LEN,
+    MAX_ALLOC_TREE_LEVEL, MAX_EXTENTS_PER_LEAF,
+};
 
 pub use blkptr::{
     BlkPtr, BlkPtrError, Compression, BLKPTRS_PER_INDIRECT, BLKPTR_LEN, FLAG_COMPRESSION_MASK,
