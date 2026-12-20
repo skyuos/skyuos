@@ -66,7 +66,12 @@ const MMU_OP_SIZE: usize = size_of::<MmuOp>();
 /// Maximum number of active 4 KiB user page translations tracked inline by
 /// [`OstdUserSpace`] (`#![no_std]`, zero heap) for `copy_from_user` /
 /// `copy_to_user`.
+#[cfg(not(kani))]
 pub const USER_SHADOW_MAP_CAPACITY: usize = 256;
+/// Bounded capacity used strictly under `#[cfg(kani)]` so CBMC checks the exact
+/// same `ShadowMap` and `copy_*_user` paths without 256x loop unroll blowup.
+#[cfg(kani)]
+pub const USER_SHADOW_MAP_CAPACITY: usize = 4;
 
 const _: () = {
     assert!(size_of::<MmuOp>() == 24);
@@ -451,12 +456,22 @@ impl<'a> OstdUserSpace<'a> {
                 op.flags,
                 op.pad,
             ];
-            for (w_idx, word) in words.into_iter().enumerate() {
-                // SAFETY: `from_raw_parts` guarantees `staging_base` is 4-byte aligned
-                // and has space for `staging_cap * MMU_OP_SIZE` bytes; `idx < staging_cap`
-                // and `w_idx < 6` keep every offset aligned and strictly in bounds.
-                let ptr = unsafe { self.staging_base.add(byte_off + w_idx * 4) }.cast::<u32>();
-                unsafe { AtomicU32::from_ptr(ptr) }.store(word.to_le(), Ordering::Relaxed);
+            // SAFETY: `from_raw_parts` guarantees `staging_base` is 4-byte aligned
+            // and has space for `staging_cap * MMU_OP_SIZE` bytes; `idx < staging_cap`
+            // keeps all 6 word offsets aligned and strictly in bounds.
+            unsafe {
+                AtomicU32::from_ptr(self.staging_base.add(byte_off).cast::<u32>())
+                    .store(words[0].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 4).cast::<u32>())
+                    .store(words[1].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 8).cast::<u32>())
+                    .store(words[2].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 12).cast::<u32>())
+                    .store(words[3].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 16).cast::<u32>())
+                    .store(words[4].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 20).cast::<u32>())
+                    .store(words[5].to_le(), Ordering::Relaxed);
             }
         }
         // Ensure all staged `MmuOp` words are visible before the `MmuBatch` syscall.
@@ -503,10 +518,10 @@ impl<'a> OstdUserSpace<'a> {
             });
         }
         let count = ops.len().min(self.staging_cap);
-        let valid_prefix = ops[..count]
-            .iter()
-            .take_while(|op| self.validate_mmu_op(op))
-            .count();
+        let mut valid_prefix = 0usize;
+        while valid_prefix < count && self.validate_mmu_op(&ops[valid_prefix]) {
+            valid_prefix += 1;
+        }
 
         if valid_prefix == 0 {
             return Ok(MmuProgress {
@@ -940,6 +955,10 @@ impl VmSpaceOps for OstdUserSpace<'_> {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+#[path = "kani_harnesses.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {
