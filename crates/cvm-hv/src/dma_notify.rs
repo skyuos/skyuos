@@ -600,7 +600,7 @@ pub const fn encode_fixed_ipi_icr(
 }
 
 /// Issues a fixed-delivery point-to-point IPI over any [`IcrAccess`] handle
-/// (bare-metal [`crate::lapic::Lapic`] or a host mock register bank).
+/// (bare-metal `crate::lapic::Lapic` or a host mock register bank).
 pub fn send_fixed_ipi_with<A: IcrAccess + ?Sized>(
     access: &A,
     dest_apic_id: u8,
