@@ -544,7 +544,26 @@ _Pending._
 
 ## FS27
 
-_Pending._
+- Branch: `gemini/FS27-base-record`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/base_record.rs` (exported and re-exported from `src/lib.rs`):
+    - `LineageId` (`[u8; LINEAGE_ID_LEN]`, 16 bytes — matches `ckpt_types::LINEAGE_ID_LEN` and `partition0_io::LineageId`).
+    - `BaseRecord { manifest_id: ManifestId, base_logical_digest: [u8; DIGEST_128_LEN], local_txg: Txg, lineage_id: LineageId }` (`base_logical_digest` is 16 bytes matching `ObjSetRoot::logical_blake3`, `BlkPtr::logical_blake3`, `StreamBase::root_logical`, `StreamHeader::target_root_logical`, `RecvSummary::root_logical_blake3`, and `CheckpointManifest::root_logical_blake3`).
+    - Strict separation from `sender_txg`: `BaseRecord::from_recv` / `AgentBaseState::set_from_recv` take `&RecvSummary` (whose only TXG is `local_commit_txg`; `SendSummary::sender_txg` is never accepted or stored), and `BaseRecord::from_pin` / `AgentBaseState::set_from_pin` take an explicit pool-local `local_txg: Txg`.
+    - `AgentBaseState` (`new`, `with_lineage`, `current`, `active_lineage`, `manifest_id`, `set_from_pin`, `set_from_recv`, `clear_on_rollback`, `clear_on_branch_switch`, `check_for_incremental`, `check_recv_header`) and `BaseRecordTable` (multi-agent `BTreeMap<u64, AgentBaseState>`).
+    - `set_from_pin` rejects cross-lineage updates without `clear_on_branch_switch` (`LineageMismatch`) and local TXG regressions on the same lineage without `clear_on_rollback` (`LocalTxgRegression`). `clear_on_rollback` clears `base` while keeping `active_lineage`; `clear_on_branch_switch(new_lineage)` clears `base` (even if `new_lineage` equals the old lineage) and updates `active_lineage`.
+    - Send/recv helpers for `FS33`, `FS43`, and `CK05`:
+      - `send_incremental_with_base` validates `NoBase`, `LineageMismatch`, canonical hole, `BaseDigestMismatch`, `BaseTxgRegression`, and `TargetTxgRegression` with zero I/O before calling `send_incremental` with `record.manifest_id` and `record.local_txg`; errors expose `should_fallback_to_full()`.
+      - `recv_stream_with_base`, `recv_stream_with_base_and_tracker`, `recv_bytes_with_base`, and `recv_bytes_with_base_and_tracker` validate incremental header `lineage_id`, `manifest_id`, `root_logical`, and `pool.committed_txg() >= existing.local_txg` (`LocalTxgRegression`) against `base_state` before mutating pool state or doing I/O (at header prefix before body decode in `recv_bytes_*`), derive `RecvOptions::current_base` from `base_state.manifest_id()`, and update `base_state` from `RecvSummary::local_commit_txg` **only** after `recv` succeeds.
+      - Reminder from `FS26`: pass `Some(send_summary.root_dir_id)` as `root_dir_id` when receiving a dataset with a nonzero `root_dir_id`.
+    - Error types (`Display`, `core::error::Error`, `From`): `BaseRecordError`, `BaseSendError<E>`, `BaseRecvError` (`is_io_error()`).
+  - Unit tests (8 tests in `base_record::tests`): pin-to-incremental fast path, large `sender_txg = 500` restored at `local_commit_txg = 1` (proving `local_txg == 1`, TXG-2 local write is NOT pruned, and passing `sender_txg = 500` to `send_incremental` triggers `BirthTxgRegression`), rollback and branch-switch clearing (zero I/O fallback + cross-lineage pin rejection + same-lineage switch clear), failed/rolled-back `recv` leaving `BaseRecord` and pool untouched (incremental digest mismatch, full cross-lineage digest mismatch, and prefix manifest mismatch before body decode), sibling/cross-lineage rejection & TXG/digest/hole regression guards, end-to-end `send_incremental_with_base -> recv_*_with_base_and_tracker` from empty hole base through overwrite, `BaseRecordTable` isolation + `Display`/`Error` coverage, and stale `base_state.local_txg > pool.committed_txg()` rejecting incremental `recv_{stream,bytes}_with_base` before any pool or I/O mutation.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS28
 
