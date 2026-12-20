@@ -642,16 +642,6 @@ mod boot {
 
         let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
         let tss = Tss64::for_entry_area();
-        let handlers = IstHandlers {
-            default_handler: stub_va,
-            db: stub_va,
-            nmi: stub_va,
-            df: stub_va,
-            mc: stub_va,
-            ve: stub_va,
-            vc: stub_va,
-        };
-        let idt = Idt::new_with_ist_handlers(&handlers);
         let meta = TrampolineMeta::new(hv_cr3_1, stack_top, 1);
 
         let gdt_direct_va = frames.gdt_tss_hpa + GDT_OFFSET_IN_PAGE;
@@ -659,6 +649,13 @@ mod boot {
 
         // Safety: core 1 backing frames are owned exclusively by BSP until SIPI.
         unsafe {
+            cvm_hv::syscall::install_trampoline(frames.trampoline_hpa)
+                .expect("install core 1 syscall trampoline");
+            let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
+                .expect("install core 1 exception stubs");
+            let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
+                .expect("verify core 1 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
             core::ptr::write(tss_direct_va as *mut Tss64, tss);
             core::ptr::write(frames.idt_hpa as *mut Idt, idt);
