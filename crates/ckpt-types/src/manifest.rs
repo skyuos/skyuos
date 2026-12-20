@@ -9,7 +9,7 @@
 //! 1. `magic`: 8 bytes (`SKYUMAN1`)
 //! 2. `version`: `u32` (`1`)
 //! 3. `lineage_id`: `[u8; 16]`
-//! 4. `seq`: `u64` (`0` iff `base` is `None`; `>= 1` when `base` is `Some`)
+//! 4. `seq`: `u64` (`0` only when `base` is `None`; `>= 1` when `base` is `Some`; mid-lineage full sends may use `base = None` with `seq >= 1`)
 //! 5. `writer_epoch`: `u64`
 //! 6. `sender_txg`: `u64`
 //! 7. `root_phys_blake3`: `[u8; 16]`
@@ -315,7 +315,7 @@ pub enum ManifestError {
     InvalidUtf8,
     /// An object key was empty, exceeded [`MAX_OBJECT_KEY_LEN`], or contained a NUL byte.
     InvalidKey,
-    /// `seq` did not match `base` (`seq == 0` iff `base.is_none()`).
+    /// `seq` was `0` while `base` was `Some` (`seq == 0` is valid only when `base.is_none()`).
     InvalidSeq,
     /// `packs` count exceeded [`MAX_PACKS`].
     TooManyPacks(usize),
@@ -333,7 +333,7 @@ impl fmt::Display for ManifestError {
             Self::InvalidTag(tag) => write!(f, "invalid base option tag: {tag}"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in object key"),
             Self::InvalidKey => f.write_str("invalid object key"),
-            Self::InvalidSeq => f.write_str("manifest seq does not match base presence"),
+            Self::InvalidSeq => f.write_str("manifest seq must be nonzero when base is present"),
             Self::TooManyPacks(n) => write!(f, "too many pack entries: {n} (max {MAX_PACKS})"),
             Self::IntegerOverflow => f.write_str("integer overflow in manifest codec"),
         }
@@ -344,8 +344,8 @@ impl core::error::Error for ManifestError {}
 
 fn validate_seq(seq: u64, base: Option<ManifestId>) -> Result<(), ManifestError> {
     match (base, seq) {
-        (None, 0) | (Some(_), 1..) => Ok(()),
-        _ => Err(ManifestError::InvalidSeq),
+        (None, _) | (Some(_), 1..) => Ok(()),
+        (Some(_), 0) => Err(ManifestError::InvalidSeq),
     }
 }
 

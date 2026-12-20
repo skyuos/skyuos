@@ -379,16 +379,13 @@ mod tests {
 
     #[test]
     fn reject_seq_base_mismatch() {
-        let mut no_base_nonzero_seq = sample_full_manifest(Vec::new());
-        no_base_nonzero_seq.seq = 1;
-        assert_eq!(no_base_nonzero_seq.encode(), Err(ManifestError::InvalidSeq));
-
-        let mut bytes = sample_full_manifest(Vec::new()).encode().unwrap();
-        bytes[28..36].copy_from_slice(&1u64.to_le_bytes());
-        assert_eq!(
-            CheckpointManifest::decode(&bytes),
-            Err(ManifestError::InvalidSeq)
-        );
+        // Mid-lineage full sends may have base = None with seq >= 1.
+        for seq in [1u64, 5u64] {
+            let mut full_mid = sample_full_manifest(Vec::new());
+            full_mid.seq = seq;
+            let encoded = full_mid.encode().expect("encode mid-lineage full send");
+            assert_eq!(CheckpointManifest::decode(&encoded), Ok(full_mid));
+        }
 
         let mut with_base_zero_seq = sample_incremental_manifest(1, Vec::new());
         with_base_zero_seq.seq = 0;
