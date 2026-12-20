@@ -1421,6 +1421,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             } else {
                 self.halted = Some(err);
                 self.crypto.halt_and_zeroize();
+                let _ = self.flush_notifications(frame);
             }
             return Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
         }
@@ -1442,7 +1443,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         report.notifications_sent += self.flush_notifications(frame);
         if !self.deferred_completions.is_empty() {
             let pending = core::mem::take(&mut self.deferred_completions);
-            report.guest_completions += self.deliver_completions(frame, backends, pending)?;
+            match self.deliver_completions(frame, backends, pending) {
+                Ok(n) => report.guest_completions += n,
+                Err(err) => {
+                    let _ = self.flush_notifications(frame);
+                    return Err(err);
+                }
+            }
         }
 
         // Step 3b: Drain remaining descriptors from prior PartialSubmit batches.
@@ -1504,7 +1511,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             }
         }
         if !guest_comps.is_empty() {
-            report.guest_completions += self.deliver_completions(frame, backends, guest_comps)?;
+            match self.deliver_completions(frame, backends, guest_comps) {
+                Ok(n) => report.guest_completions += n,
+                Err(err) => {
+                    let _ = self.flush_notifications(frame);
+                    return Err(err);
+                }
+            }
         }
 
         // Step 4: Drain pending requests across every active agent ring.
@@ -1777,8 +1790,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         }
 
         if !submit_failures.is_empty() {
-            report.guest_completions +=
-                self.deliver_completions(frame, backends, submit_failures)?;
+            match self.deliver_completions(frame, backends, submit_failures) {
+                Ok(n) => report.guest_completions += n,
+                Err(err) => {
+                    let _ = self.flush_notifications(frame);
+                    return Err(err);
+                }
+            }
         }
 
         // Step 8: Flush all deferred EVENT_IDX notifications.
@@ -2090,6 +2108,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     ) -> Result<usize, HarvesterError> {
         let mut delivered = 0usize;
         let mut notifs = Vec::new();
+        let mut first_err: Option<HarvesterError> = None;
         for comp in completions {
             let Some(idx) = backends
                 .iter()
@@ -2122,15 +2141,19 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                         self.stats.guest_completions_delivered.saturating_add(1);
                 }
                 Err(error) => {
-                    self.pending_notifications.extend(notifs);
-                    return Err(HarvesterError::Backend {
-                        partition_id: comp.partition_id,
-                        error,
-                    });
+                    if first_err.is_none() {
+                        first_err = Some(HarvesterError::Backend {
+                            partition_id: comp.partition_id,
+                            error,
+                        });
+                    }
                 }
             }
         }
         self.pending_notifications.extend(notifs);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(delivered)
     }
 }
@@ -2825,6 +2848,7 @@ mod tests {
         inner: MockP0Frame,
         fail_after_submits: Option<usize>,
         submit_calls: usize,
+        fail_inject: bool,
     }
 
     impl FaultOnSecondSubmitFrame {
@@ -2833,6 +2857,7 @@ mod tests {
                 inner,
                 fail_after_submits: Some(fail_after_submits),
                 submit_calls: 0,
+                fail_inject: false,
             }
         }
     }
@@ -2870,6 +2895,9 @@ mod tests {
             target_partition: u16,
             event_mask: u32,
         ) -> Result<(), FrameError> {
+            if self.fail_inject {
+                return Err(FrameError::InvalidState);
+            }
             self.inner.inject_agent_event(target_partition, event_mask)
         }
         fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
@@ -3607,6 +3635,172 @@ mod tests {
         assert_eq!(
             harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends),
             Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted))
+        );
+    }
+
+    #[test]
+    fn halted_sweep_retries_deferred_notifications() {
+        let ext1 = VolumeExtent::new(0, 0, 16).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1)]).unwrap();
+        let base_frame = MockP0Frame::with_arena_size(0, 1, ARENA_LEN).unwrap();
+        let a1 = base_frame.clone_agent_arena(1).unwrap();
+        let mut frame = FaultOnSecondSubmitFrame::new(base_frame, 100);
+        frame.fail_after_submits = None;
+        let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+        let mut backends = vec![make_backend(1, ext1)];
+        let mut g1 = MockGuest::new();
+
+        // Set used_event = 0 so the completion demands an EVENT_IDX notification.
+        a1.store_u16_release(
+            VIRTIO_BLK_RING.offset + hv_abi::VRING_AVAIL_USED_EVENT_OFFSET,
+            0,
+        )
+        .unwrap();
+        let (hr1, _, sr1) = g1.submit_read(&a1, 0, 4096);
+
+        let crypto = VolumeCrypto::new(ToggleHaltKeyTable::new(FIXTURE_DEK));
+        let mut harvester = BlockHarvester::new(table, crypto, HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        let d = frame.inner.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame.inner, d);
+
+        // Fail event injection during the fatal crypto halt sweep.
+        frame.fail_inject = true;
+        harvester.crypto().key_table().fail_next_lookup.set(true);
+        let err = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .expect_err("crypto halt must fail sweep");
+        assert_eq!(err, HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
+        assert_eq!(
+            g1.pop_used_status(&a1, sr1),
+            Some((hr1, 1, VIRTIO_BLK_S_IOERR))
+        );
+        assert!(frame.inner.injected_events.is_empty());
+        assert_eq!(harvester.pending_notifications.len(), 1);
+        assert_eq!(harvester.in_flight_op_count(), 0);
+        assert_eq!(harvester.deferred_completion_count(), 0);
+
+        // Subsequent halted sweep must retry and deliver the deferred notification.
+        frame.fail_inject = false;
+        let err2 = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .expect_err("subsequent sweep must stay halted");
+        assert_eq!(
+            err2,
+            HarvesterError::Crypto(VolumeCryptoError::CryptoHalted)
+        );
+        assert!(harvester.pending_notifications.is_empty());
+        assert_eq!(frame.inner.injected_events, vec![(1, EV_VIRTIO_BLK)]);
+    }
+
+    #[test]
+    fn deliver_completions_isolates_backend_error_across_tenants() {
+        let ext1 = VolumeExtent::new(0, 0, 16).unwrap();
+        let ext2 = VolumeExtent::new(1, 0, 16).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap();
+        let mut frame = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut backends = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let a1 = frame.clone_agent_arena(1).unwrap();
+        let a2 = frame.clone_agent_arena(2).unwrap();
+        let mut g1 = MockGuest::new();
+        let mut g2 = MockGuest::new();
+
+        // Arm EVENT_IDX notifications for both guests.
+        a1.store_u16_release(
+            VIRTIO_BLK_RING.offset + hv_abi::VRING_AVAIL_USED_EVENT_OFFSET,
+            0,
+        )
+        .unwrap();
+        a2.store_u16_release(
+            VIRTIO_BLK_RING.offset + hv_abi::VRING_AVAIL_USED_EVENT_OFFSET,
+            0,
+        )
+        .unwrap();
+
+        let (_hw1, _sw1) = g1.submit_write(&a1, 0, &vec![0x11; 4096]);
+        let (hw2, sw2) = g2.submit_write(&a2, 0, &vec![0x22; 4096]);
+
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        let descs = core::mem::take(&mut frame.submitted_bounce_io);
+        assert_eq!(descs.len(), 2);
+        // Partition 1 completion comes BEFORE partition 2.
+        complete_ok(&mut frame, descs[0]);
+        complete_ok(&mut frame, descs[1]);
+
+        // Reset partition 1's backend so its completion returns UnknownHandle.
+        backends[0].reset();
+
+        let err = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .expect_err("partition 1 backend error must be surfaced");
+        assert!(matches!(
+            err,
+            HarvesterError::Backend {
+                partition_id: 1,
+                error: BlkBackendError::UnknownHandle(_),
+            }
+        ));
+
+        // Healthy partition 2 MUST still receive its completion and notification!
+        assert_eq!(
+            g2.pop_used_status(&a2, sw2),
+            Some((hw2, 1, VIRTIO_BLK_S_OK))
+        );
+        assert!(frame.injected_events.contains(&(2, EV_VIRTIO_BLK)));
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+
+        // Also verify isolation during halt_and_fail_all.
+        let mut frame_h = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        let mut backends_h = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let ah1 = frame_h.clone_agent_arena(1).unwrap();
+        let ah2 = frame_h.clone_agent_arena(2).unwrap();
+        let mut gh1 = MockGuest::new();
+        let mut gh2 = MockGuest::new();
+        let (_hh1, _sh1) = gh1.submit_write(&ah1, 0, &vec![0x33; 4096]);
+        let (hh2, sh2) = gh2.submit_write(&ah2, 0, &vec![0x44; 4096]);
+
+        let crypto_h = VolumeCrypto::new(ToggleHaltKeyTable::new(FIXTURE_DEK));
+        let mut harvester_h = BlockHarvester::new(
+            VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap(),
+            crypto_h,
+            HarvesterConfig::default(),
+        )
+        .unwrap();
+        harvester_h.add_device(make_driver(0, 128)).unwrap();
+        harvester_h.add_device(make_driver(1, 128)).unwrap();
+
+        harvester_h
+            .harvest_sweep(&mut ctx, &mut frame_h, &mut backends_h)
+            .unwrap();
+        // Reset partition 1 so its halt-time IOERR delivery fails with UnknownHandle.
+        backends_h[0].reset();
+        harvester_h.crypto().key_table().fail_next_lookup.set(true);
+        let (_hh3, _sh3) = gh1.submit_write(&ah1, 8, &vec![0x55; 4096]);
+        let err_h = harvester_h
+            .harvest_sweep(&mut ctx, &mut frame_h, &mut backends_h)
+            .expect_err("crypto halt must fail sweep");
+        assert_eq!(
+            err_h,
+            HarvesterError::Crypto(VolumeCryptoError::CryptoHalted)
+        );
+        assert_eq!(
+            gh2.pop_used_status(&ah2, sh2),
+            Some((hh2, 1, VIRTIO_BLK_S_IOERR))
         );
     }
 }
