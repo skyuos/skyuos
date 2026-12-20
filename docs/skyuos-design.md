@@ -210,7 +210,12 @@ Agent hypercalls enter `cvm-hv` via x86-64 `SYSCALL` (never passing arguments in
 
 Narrow arguments (`u16`/`u32`) are zero-extended; nonzero upper bits or nonzero unused argument registers are rejected with `EINVAL`. Unknown call numbers return `ENOSYS`.
 
-* **Outputs:** `RAX` always carries `HvStatus` zero-extended to `u64`. MMU calls (`MmuMap`, `MmuUnmap`, `MmuBatch`) additionally return `RDX = MmuProgress.done as u64` and `RSI = MmuProgress.resume_vaddr`. `RunUserAsid` returns `RDX = (exit_reason as u64) | ((vector as u64) << 32)`, `RSI = fault_addr`, and `RDI = error_code`, updating the guest `UserRegs` frame in place at `regs_gpa`.
+* **Outputs:** `RAX` always carries `HvStatus` zero-extended to `u64` (upper 32 bits are `0`).
+  * MMU calls (`MmuMap`, `MmuUnmap`, `MmuBatch`) return `RDX = MmuProgress.done as u64` (upper 32 bits `0`) and `RSI = MmuProgress.resume_vaddr`:
+    * `MmuMap`: `done = 1` on `HvStatus::Ok` (`0` on error), `resume_vaddr = 0`.
+    * `MmuBatch`: `done` = count of ops `[0, done)` applied before completion or stopping error, `resume_vaddr = 0`.
+    * `MmuUnmap`: `done = 0`, `resume_vaddr` = first unprocessed virtual address (`vaddr + len` when complete; `0` on pre-scan `EINVAL` when no range scanning occurred).
+  * `RunUserAsid`: `RDX`, `RSI`, and `RDI` carry `UserExitInfo` and the guest `UserRegs` frame at `regs_gpa` is updated in place **only when `RAX == HvStatus::Ok`**, with `RDX = (exit_reason as u64) | ((vector as u64) << 32)`, `RSI = fault_addr`, and `RDI = error_code`. On any error (`RAX != HvStatus::Ok`), `RDX = RSI = RDI = 0` and `UserRegs` is untouched; callers must check `RAX` before interpreting `RDX`, because `UserExitReason::Syscall == 0`.
 * **Clobbered / preserved registers:** Hardware clobbers `RCX` and `R11`. Caller-saved `RAX`, `RDI`, `RSI`, `RDX`, `R8`, `R9`, and `R10` are clobbered, and `cvm-hv` zeroes any unused caller-saved output register before returning. Callee-saved `RBX`, `RBP`, `R12..R15`, and `RSP` are preserved.
 * **`HvStatus` codes (`#[repr(u32)]`):** `Ok = 0`, `Eperm = 1`, `Eio = 5`, `Enomem = 12`, `Efault = 14`, `Ebusy = 16`, `Einval = 22`, `Enosys = 38`.
 * **`MmuOp.flags` bit layout (`u32`):** bits `0..3` hold `ProtFlags` (`READ = 1 << 0`, `WRITE = 1 << 1`, `EXEC = 1 << 2`, `NONE = 0`); bits `8..10` hold `MmuOpKind` (`Map = 1`, `Unmap = 2`, `Protect = 3`); all other bits and `MmuOp.pad` must be `0`. `vaddr` must be 4 KiB-aligned and `< USER_VA_LIMIT`; `Unmap` requires `gpa == 0` and `prot == 0`; `Map` and `Protect` require a 4 KiB-aligned `gpa`.

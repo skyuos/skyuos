@@ -82,6 +82,15 @@ impl TryFrom<u32> for HvStatus {
     }
 }
 
+impl TryFrom<u64> for HvStatus {
+    type Error = u64;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        let raw = u32::try_from(value).map_err(|_| value)?;
+        Self::try_from(raw).map_err(|_| value)
+    }
+}
+
 /// Numeric hypercall identifiers passed in `RAX`.
 ///
 /// Values `0..=7` belong to the agent partition ABI (Partitions `1..=N`).
@@ -275,15 +284,52 @@ impl MmuOp {
 }
 
 /// Progress and terminal status returned by `MmuMap`, `MmuUnmap`, and `MmuBatch`.
+///
+/// Per-call field values (design §3.2):
+/// - `MmuMap`: `done = 1` on [`HvStatus::Ok`] (`0` on error), `resume_vaddr = 0`.
+/// - `MmuBatch`: `done` = count of ops `[0, done)` applied before completion or stopping error,
+///   `resume_vaddr = 0`.
+/// - `MmuUnmap`: `done = 0`, `resume_vaddr` = first unprocessed virtual address (`vaddr + len`
+///   when complete; `0` on pre-scan `EINVAL` when no range scanning occurred).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmuProgress {
-    /// For `MmuBatch`: number of ops `[0, done)` applied.
+    /// Count of applied pages/ops for `MmuMap`/`MmuBatch`; `0` for `MmuUnmap`.
     pub done: u32,
     /// Raw [`HvStatus`] code (`Ok`, or the error that stopped the call).
     pub status: u32,
-    /// For `MmuUnmap`: first virtual address not yet processed (`== end` when complete).
+    /// First unprocessed virtual address for `MmuUnmap` (`0` for `MmuMap`/`MmuBatch` or pre-scan `EINVAL`).
     pub resume_vaddr: u64,
+}
+
+impl MmuProgress {
+    /// Validates and returns the typed [`HvStatus`].
+    pub fn status_code(&self) -> Result<HvStatus, u32> {
+        HvStatus::try_from(self.status)
+    }
+
+    /// Packs this progress record into the MMU return registers `[rax, rdx, rsi]`:
+    /// - `rax`: `status` zero-extended to `u64`
+    /// - `rdx`: `done` zero-extended to `u64`
+    /// - `rsi`: `resume_vaddr`
+    pub const fn encode_regs(&self) -> [u64; 3] {
+        [self.status as u64, self.done as u64, self.resume_vaddr]
+    }
+
+    /// Decodes MMU return registers `[rax, rdx, rsi]` into an [`MmuProgress`].
+    ///
+    /// Rejects nonzero upper 32 bits in `rax` or `rdx`, and unknown [`HvStatus`] codes in `rax`,
+    /// with [`HvStatus::Einval`].
+    pub fn decode_regs(regs: [u64; 3]) -> Result<Self, HvStatus> {
+        let [rax, rdx, rsi] = regs;
+        let status = HvStatus::try_from(rax).map_err(|_| HvStatus::Einval)?;
+        let done = narrow_u32(rdx)?;
+        Ok(Self {
+            done,
+            status: status.as_u32(),
+            resume_vaddr: rsi,
+        })
+    }
 }
 
 /// The 8 agent-facing hypercalls (design §3.2).
@@ -302,11 +348,13 @@ pub struct MmuProgress {
 /// [`HvStatus::Einval`]).
 ///
 /// Outputs:
-/// - `RAX`: [`HvStatus`] zero-extended to `u64`
-/// - MMU calls (`MmuMap`, `MmuUnmap`, `MmuBatch`): `RDX = MmuProgress.done as u64`,
-///   `RSI = MmuProgress.resume_vaddr`
-/// - `RunUserAsid`: `RDX = (exit_reason as u64) | ((vector as u64) << 32)`,
-///   `RSI = fault_addr`, `RDI = error_code` (guest [`UserRegs`] updated in place at `regs_gpa`)
+/// - `RAX`: [`HvStatus`] zero-extended to `u64` (upper 32 bits are `0`)
+/// - MMU calls (`MmuMap`, `MmuUnmap`, `MmuBatch`): `RDX = MmuProgress.done as u64` (upper 32 bits
+///   `0`), `RSI = MmuProgress.resume_vaddr`; see [`MmuProgress`] for per-call values
+/// - `RunUserAsid`: **only when `RAX == HvStatus::Ok`**, `RDX = (exit_reason as u64) | ((vector as u64) << 32)`,
+///   `RSI = fault_addr`, `RDI = error_code`, and guest [`UserRegs`] is updated in place at
+///   `regs_gpa`. On any error (`RAX != HvStatus::Ok`), `RDX = RSI = RDI = 0` and `UserRegs` is
+///   untouched; callers must check `RAX` before interpreting `RDX` since `UserExitReason::Syscall == 0`.
 ///
 /// Clobbers: `RCX`, `R11` (hardware), and caller-saved `RAX, RDI, RSI, RDX, R8, R9, R10`
 /// (unused caller-saved outputs are zeroed by `cvm-hv`). `RBX, RBP, R12..R15, RSP` are preserved.
@@ -716,9 +764,16 @@ mod tests {
             assert_eq!(status.as_u32(), raw);
             assert_eq!(status.as_u64(), u64::from(raw));
             assert_eq!(HvStatus::try_from(raw), Ok(status));
+            assert_eq!(HvStatus::try_from(u64::from(raw)), Ok(status));
+            assert_eq!(
+                HvStatus::try_from(u64::from(raw) | (1u64 << 32)),
+                Err(u64::from(raw) | (1u64 << 32))
+            );
         }
-        assert_eq!(HvStatus::try_from(2), Err(2));
-        assert_eq!(HvStatus::try_from(99), Err(99));
+        assert_eq!(HvStatus::try_from(2u32), Err(2u32));
+        assert_eq!(HvStatus::try_from(99u32), Err(99u32));
+        assert_eq!(HvStatus::try_from(2u64), Err(2u64));
+        assert_eq!(HvStatus::try_from(u64::MAX), Err(u64::MAX));
     }
 
     #[test]
@@ -988,27 +1043,150 @@ mod tests {
     }
 
     #[test]
-    fn user_exit_reason_and_info_round_trip() {
-        let reasons = [
-            (UserExitReason::Syscall, 0),
-            (UserExitReason::PageFault, 1),
-            (UserExitReason::Exception, 2),
-            (UserExitReason::PendingEvent, 3),
+    fn mmu_progress_encode_decode_regs() {
+        let cases = [
+            // MmuMap Ok
+            (
+                MmuProgress {
+                    done: 1,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0,
+                },
+                HvStatus::Ok,
+                [0, 1, 0],
+            ),
+            // MmuMap error
+            (
+                MmuProgress {
+                    done: 0,
+                    status: HvStatus::Enomem.as_u32(),
+                    resume_vaddr: 0,
+                },
+                HvStatus::Enomem,
+                [12, 0, 0],
+            ),
+            // MmuBatch partial/stopping error
+            (
+                MmuProgress {
+                    done: 17,
+                    status: HvStatus::Einval.as_u32(),
+                    resume_vaddr: 0,
+                },
+                HvStatus::Einval,
+                [22, 17, 0],
+            ),
+            // MmuUnmap partial progress
+            (
+                MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0x0044_0000,
+                },
+                HvStatus::Ok,
+                [0, 0, 0x0044_0000],
+            ),
+            // MmuUnmap complete (resume_vaddr == end)
+            (
+                MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: 0x0080_0000,
+                },
+                HvStatus::Ok,
+                [0, 0, 0x0080_0000],
+            ),
+            // MmuUnmap pre-scan EINVAL
+            (
+                MmuProgress {
+                    done: 0,
+                    status: HvStatus::Einval.as_u32(),
+                    resume_vaddr: 0,
+                },
+                HvStatus::Einval,
+                [22, 0, 0],
+            ),
         ];
-        for (reason, raw) in reasons {
-            assert_eq!(UserExitReason::try_from(raw), Ok(reason));
-            let info = UserExitInfo {
-                reason: raw,
-                vector: 14,
-                fault_addr: 0x0000_7fff_dead_beef,
-                error_code: 0x0000_0000_0000_0006,
-            };
-            assert_eq!(info.exit_reason(), Ok(reason));
-            let regs = info.encode_regs();
-            assert_eq!(regs[0], info.error_code);
-            assert_eq!(regs[1], info.fault_addr);
-            assert_eq!(regs[2], u64::from(raw) | (14u64 << 32));
-            assert_eq!(UserExitInfo::decode_regs(regs), Ok(info));
+
+        for (progress, expected_status, expected_regs) in cases {
+            assert_eq!(progress.status_code(), Ok(expected_status));
+            assert_eq!(progress.encode_regs(), expected_regs);
+            assert_eq!(MmuProgress::decode_regs(expected_regs), Ok(progress));
+        }
+
+        // Unknown status code in status_code() and decode_regs().
+        let bad_status = MmuProgress {
+            done: 0,
+            status: 99,
+            resume_vaddr: 0,
+        };
+        assert_eq!(bad_status.status_code(), Err(99));
+        assert_eq!(MmuProgress::decode_regs([99, 0, 0]), Err(HvStatus::Einval));
+
+        // Reject nonzero upper 32 bits in rax (status) or rdx (done).
+        assert_eq!(
+            MmuProgress::decode_regs([1u64 << 32, 0, 0]),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            MmuProgress::decode_regs([0, 1u64 << 32, 0]),
+            Err(HvStatus::Einval)
+        );
+    }
+
+    #[test]
+    fn user_exit_reason_and_info_round_trip() {
+        let cases = [
+            (
+                UserExitReason::Syscall,
+                UserExitInfo {
+                    reason: 0,
+                    vector: 0,
+                    fault_addr: 0,
+                    error_code: 0,
+                },
+                [0, 0, 0],
+            ),
+            (
+                UserExitReason::PageFault,
+                UserExitInfo {
+                    reason: 1,
+                    vector: 14,
+                    fault_addr: 0x0000_7fff_dead_beef,
+                    error_code: 0x0000_0000_0000_0006,
+                },
+                [
+                    0x0000_0000_0000_0006,
+                    0x0000_7fff_dead_beef,
+                    1u64 | (14u64 << 32),
+                ],
+            ),
+            (
+                UserExitReason::Exception,
+                UserExitInfo {
+                    reason: 2,
+                    vector: 6,
+                    fault_addr: 0,
+                    error_code: 0,
+                },
+                [0, 0, 2u64 | (6u64 << 32)],
+            ),
+            (
+                UserExitReason::PendingEvent,
+                UserExitInfo {
+                    reason: 3,
+                    vector: 0,
+                    fault_addr: 0,
+                    error_code: 0,
+                },
+                [0, 0, 3],
+            ),
+        ];
+
+        for (expected_reason, info, expected_regs) in cases {
+            assert_eq!(UserExitReason::try_from(info.reason), Ok(expected_reason));
+            assert_eq!(info.exit_reason(), Ok(expected_reason));
+            assert_eq!(info.encode_regs(), expected_regs);
+            assert_eq!(UserExitInfo::decode_regs(expected_regs), Ok(info));
         }
 
         assert_eq!(UserExitReason::try_from(4), Err(4));
@@ -1016,5 +1194,21 @@ mod tests {
             UserExitInfo::decode_regs([0, 0, 4 | (14u64 << 32)]),
             Err(HvStatus::Einval)
         );
+    }
+
+    #[test]
+    fn user_exit_info_codec_is_lossless_on_noncanonical_fields() {
+        let info = UserExitInfo {
+            reason: UserExitReason::Syscall as u32,
+            vector: 14,
+            fault_addr: 0x0000_7fff_dead_beef,
+            error_code: 0x0000_0000_0000_0006,
+        };
+        let regs = info.encode_regs();
+        assert_eq!(
+            regs,
+            [0x0000_0000_0000_0006, 0x0000_7fff_dead_beef, 14u64 << 32]
+        );
+        assert_eq!(UserExitInfo::decode_regs(regs), Ok(info));
     }
 }
