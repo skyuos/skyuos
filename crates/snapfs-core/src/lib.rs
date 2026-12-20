@@ -13,6 +13,7 @@ pub mod codec;
 pub mod cow;
 pub mod dnode;
 pub mod machine;
+pub mod objset;
 pub mod stream;
 pub mod tree;
 pub mod types;
@@ -48,6 +49,11 @@ pub use dnode::{
 };
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
+};
+pub use objset::{
+    ObjHandle, ObjSet, ObjSetCommit, ObjSetError, ObjSetFailure, ObjSetRoot, MAX_META_DNODE_BLOCKS,
+    MAX_META_DNODE_BYTES, MAX_OBJECT_COUNT, OBJSET_ROOT_CHECKSUM_LEN, OBJSET_ROOT_CHECKSUM_OFFSET,
+    OBJSET_ROOT_LEN, OBJSET_ROOT_MAGIC, OBJSET_ROOT_VERSION,
 };
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,

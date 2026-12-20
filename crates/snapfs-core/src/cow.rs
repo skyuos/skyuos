@@ -42,12 +42,16 @@ use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTRS_PER_INDIRECT, BLKPTR_LEN};
 use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{
-    encode_data_block, encode_indirect_block_into, is_all_zero_block, CodecError, EncodedBlock,
+    encode_data_block, encode_indirect_block_into, encode_with_logical, is_all_zero_block,
+    CodecError, EncodedBlock,
 };
-use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError, MAX_NLEVELS};
+use crate::dnode::{
+    decode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels, Dnode, DnodeError,
+    MAX_NLEVELS,
+};
 use crate::tree::{read_object_block, read_verified_block, TreeError};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
-use crate::uberblock::PoolLayout;
+use crate::uberblock::{ObjectType, PoolLayout};
 
 /// Maximum number of 4 KiB logical blocks addressable at [`MAX_NLEVELS`].
 const MAX_ADDRESSABLE_BLOCKS: u64 = 1u64 << (6 * (MAX_NLEVELS - 1) as u32);
@@ -845,7 +849,17 @@ fn cow_mutate_node<D: BlockIo, A: BlockAllocator>(
         // `writes` and `clear_range` are disjoint, and `local_clear` full-span was handled above.
         debug_assert_eq!(writes.len(), 1);
         let (_, data) = writes[0];
-        let encoded = encode_data_block(data, ctx.try_lz4);
+        let encoded = if obj_type == ObjectType::MetaDnode.as_u8() {
+            if is_all_zero_block(data) {
+                EncodedBlock::Hole
+            } else {
+                let dnodes = decode_dnode_block(data)?;
+                let logical_blake3 = logical_blake3_dnode_block(&dnodes)?;
+                encode_with_logical(data, logical_blake3, ctx.try_lz4)
+            }
+        } else {
+            encode_data_block(data, ctx.try_lz4)
+        };
         return match encoded {
             EncodedBlock::Hole => match old_bp {
                 Some(old) => {

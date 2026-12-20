@@ -200,7 +200,23 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS09
 
-_Pending._
+- Branch: `gemini/FS09-object-set-meta-dnode`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`):
+  - `src/codec.rs`: exposed existing `encode_with_logical` as `pub(crate)` so `MetaDnode` and `ObjSetRoot` blocks reuse LZ4/sector-aligned encoding with domain-separated logical digests.
+  - `src/cow.rs`: encoded `ObjectType::MetaDnode` leaf blocks with `decode_dnode_block` + `logical_blake3_dnode_block` (`DOMAIN_DNODE_BLOCK`) instead of `DOMAIN_LEAF`, keeping all-free blocks as sparse holes and excluding `generation`, `used_blocks`, and physical `BlkPtr` fields per §§6.1 and 6.3.
+  - `src/objset.rs` (exported and re-exported from `src/lib.rs`):
+    - `ObjSetRoot` exact 4 KiB little-endian codec (`OBJSET_ROOT_MAGIC = *b"SKYUOS01"`, `OBJSET_ROOT_VERSION = 1`, `flags == 0`, `root_dir_id: ObjectId`, `next_object_id >= 1`, `next_generation >= 1`, `object_count`, zeroed reserved bytes `[48..64]` and `[320..4064]`, 256-byte `meta_dnode` with `ObjectType::MetaDnode` and canonical empty height `nlevels == 1`, trailing `BLAKE3-256` checksum at `[4064..4096]`), plus `logical_blake3` under `DOMAIN_OBJSET_ROOT` excluding pool-local counters (`next_object_id`, `next_generation`, `object_count`) and `meta_dnode` physical/`generation`/`used_blocks` fields.
+    - `ObjHandle { id: ObjectId, generation: u64 }`: strictly monotonic `next_generation` counter in `ObjSetRoot` rejects stale handles across free-and-reuse cycles (within the same TXG or after reopen) while keeping canonical all-zero `Dnode::free()` on disk; rejects `generation == u64::MAX` overflow with `GenerationOverflow`.
+    - `ObjSet`: reserves `ObjectId::META_DNODE` (`0`) strictly (block `0`, slot `0` always canonical `Dnode::free()`; meta-dnode descriptor lives in `ObjSetRoot::meta_dnode`), whitelists user object types (`FileData | Directory | Symlink`), lazily scans committed meta-dnode blocks to reuse free slots across reopen cycles, extends with checked arithmetic up to `MAX_OBJECT_COUNT` (`268,435,456`), stages dirty slots in memory without mutating the committed root, collects exact freed subtree `BlkPtr`s (leaves + indirects) on `free_object` via `cow_punch_hole`, and exposes `flush` (single-pass CoW meta-dnode update, rightmost-path shrink + `cow_truncate`, and `ObjSetRoot` write without calling `BlockIo::flush`) returning `ObjSetCommit { root_bp, root, freed, allocated }` or `ObjSetFailure { error, allocated }` for rollback.
+    - `ObjSet::open` validates `BlkPtr` bounds, `level == 0`, `obj_type == ObjSetRoot`, `phys_blake3`, `ObjSetRoot::decode`, `logical_blake3`, and `meta_dnode.root_bp` data-region/`birth_txg` monotonicity (hole `root_bp` yields `ObjSet::empty()`).
+  - Unit tests (9 new tests in `objset::tests`): `ObjSetRoot` round-trip/validation/logical digest, `ObjectId(0)` reservation & type whitelist, allocate/update/free/reopen lifecycle with generation bump & stale-handle/overflow rejections, `free_object` returning exact 3-level subtree `BlkPtr`s, multi-block meta-dnode growth (`nlevels = 2`) & collapse + placement/generation-independent digest, `nlevels = 3` (`ObjectId = 1024`) growth/hole read/collapse & `ObjectIdOverflow`, `flush` failure forwarding partial `allocated` blocks & preserving committed root (plus `open` error checks), `MetaDnode` `DOMAIN_DNODE_BLOCK` invariance across child generations, and `Display` smoke test.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core` (126 passed, 0 failed)
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS10
 
