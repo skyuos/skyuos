@@ -9,6 +9,7 @@ pub mod coordinator;
 pub mod device_ring;
 pub mod identity;
 pub mod object_store;
+pub mod poll_sleep;
 pub mod runtime;
 
 pub use coordinator::{
@@ -30,6 +31,11 @@ pub use identity::{
     X25519_KEY_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use poll_sleep::{
+    hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
+    FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,
+    HOT_WINDOW_NS,
+};
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,

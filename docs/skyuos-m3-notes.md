@@ -8,7 +8,21 @@ _Pending._
 
 ## IO03
 
-_Pending._
+- Branch: `gemini/IO03-worker-poll-sleep`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero heap allocation on the hot path, `Cargo.toml` / `Cargo.lock` untouched):
+  - `crates/partition0-io/src/poll_sleep.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - `HOT_WINDOW_NS = 50_000` (50 µs adaptive hot-polling window, design §7.1), `hot_window_expired(last_work_ns, now_ns, hot_window_ns)` using saturating subtraction, `should_wake_worker(poll_active)`, and atomic `notify_worker_if_sleeping(pending_events, event_bit, poll_active)` matching `DmaNotify` (`fetch_or(Release)` -> `fence(SeqCst)` -> `load(Acquire)` -> IPI iff `poll_active == 0`).
+    - `WorkerPollState` (`Polling`, `SleepArmed`, `Sleeping`), `PollStepOutcome` (`WorkProcessed`, `HotSpin`, `EventsPending`, `SleepAborted`, `SleptAndWoke`), `PollSleepError` (`UnassignedPartition`, `MissingArena`, `Arena`), `validate_assigned_rings`, `PollSleepOps` trait, and `FramePollBackend<'a, F: P0Frame>` (resolves agent arenas per call so arena borrows never conflict with `&mut F` hypercalls).
+    - `WorkerPoller` implementing the adaptive 50 µs hot window (re-anchoring `last_work_ns = now_ns` safely on clock wrap/regression so it never panics or livelocks) and the exact design §7.1 five-step poll-to-sleep transition:
+      1. Atomically take `pending_events` once (aborting immediately with `EventsPending` if nonzero and never clearing `pending_events` after step 1).
+      2. Arm `used.avail_event = last_avail_idx` (`Release`) on every attached `DeviceSplitRing`, then clear `poll_active = false`.
+      3. Issue a full `SeqCst` store-load barrier (`MFENCE`).
+      4. Re-check `avail.idx != last_avail_idx` on every attached ring (plus optional non-destructive `wake_pending`). On any new work or arena error, immediately restore `poll_active = true`, return to `Polling`, and do not sleep.
+      5. Only when every ring remains empty, enter `Sleeping` and call `PollOrHalt`; on wakeup, restore `poll_active = true` and refresh `last_work_ns = wake_ns`.
+    - Host unit tests (11 tests) verifying the 50 µs hot-window boundary (`49_999` vs `50_000 ns`), exact 5-step ordering log, lost-wakeup race injection strictly between `ClearPollActive` and `RecheckAvail`, 3-ring re-check abort on ring 2, hot-window reset on activity, guest kick suppression vs wakeup delivery, `u16` `65535 -> 0` wraparound, non-monotonic / wrapping clock safety, step-1 `pending_events` abort & non-destructive step-4 `wake_pending`, step-2a/step-4 arena error fail-safe restoring `poll_active = true`, and `FramePollBackend` integration with `MockP0Frame` (including `UnassignedPartition` and `MissingArena`).
+- Gotchas:
+  - `pending_events` is cleared strictly in step 1 and **never** again during steps 2–5 so a doorbell arriving between step 4 and `PollOrHalt` remains pending for `CLI; test pending_events; STI; HLT`.
+  - `step_with_frame` validates `ctx.is_assigned(ring.partition_id())` on every attached ring before polling or arming, enforcing §7.1 per-worker static routing so `poll_active` elision cannot drop an IPI across cores.
 
 ## IO05
 
