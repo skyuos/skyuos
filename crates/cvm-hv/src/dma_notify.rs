@@ -336,28 +336,66 @@ pub fn resolve_dma_notify_route(
     })
 }
 
+/// Consistent snapshot drained atomically per agent from a [`WorkerDoorbellSlot`].
+///
+/// Invariants guaranteed on every return of [`WorkerDoorbellSlot::drain_pending`]:
+/// - For every `i` in `0..MAX_AGENTS`, `((agents >> i) & 1) != 0` **iff**
+///   `per_agent_queues[i] != 0`.
+/// - `queues` equals the bitwise OR of all entries in `per_agent_queues`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrainedDoorbells {
+    /// Bitmask of agents (`bit = partition_id - 1`) with nonzero queue masks in this drain.
+    pub agents: u64,
+    /// Bitwise OR of all drained per-agent `dev_queue_mask` values.
+    pub queues: u32,
+    /// Exact drained `dev_queue_mask` indexed by `partition_id - 1`.
+    pub per_agent_queues: [u32; MAX_AGENTS],
+}
+
+impl DrainedDoorbells {
+    /// Returns `true` iff no agent notifications were drained.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.agents == 0
+    }
+
+    /// Returns the drained `dev_queue_mask` for `partition_id` (`0` if absent or invalid).
+    #[must_use]
+    pub const fn queue_mask_for(&self, partition_id: u16) -> u32 {
+        if partition_id == 0 || (partition_id as usize) > MAX_AGENTS {
+            return 0;
+        }
+        self.per_agent_queues[(partition_id - 1) as usize]
+    }
+}
+
 /// Cache-line-aligned per-worker doorbell pending bitmap and IPI telemetry.
 ///
 /// Each Partition 0 worker core owns one slot in [`WorkerDoorbellTable`],
 /// preventing false sharing across dedicated worker cores (§7.1).
+///
+/// Queue masks are stored **per agent** so [`Self::drain_pending`] always
+/// returns a consistent `(agents, queues, per_agent_queues)` snapshot and a
+/// concurrent notifier can never split an agent bit from its queue mask across
+/// drain passes.
 #[repr(C, align(64))]
 pub struct WorkerDoorbellSlot {
     /// Bitmask of agents (`bit = partition_id - 1` for IDs `1..=64`) with a
-    /// pending doorbell targeting this worker.
+    /// pending doorbell targeting this worker (published after `agent_queues[i]`).
     pending_agents: AtomicU64,
-    /// Coalesced `dev_queue_mask` bits raised by agents targeting this worker.
-    pending_queues: AtomicU32,
-    _pad: u32,
     /// Count of doorbell IPIs delivered to this worker (`poll_active == 0`).
     ipi_sent_count: AtomicU64,
     /// Count of doorbell IPIs elided for this worker (`poll_active != 0`).
     ipi_elided_count: AtomicU64,
-    _reserved: [u64; 4],
+    _pad: [u64; 5],
+    /// Per-agent coalesced `dev_queue_mask` words indexed by `partition_id - 1`.
+    agent_queues: [AtomicU32; MAX_AGENTS],
 }
 
 const _: () = {
     assert!(core::mem::align_of::<WorkerDoorbellSlot>() == 64);
-    assert!(core::mem::size_of::<WorkerDoorbellSlot>() == 64);
+    assert!(core::mem::size_of::<WorkerDoorbellSlot>() == 64 + MAX_AGENTS * 4);
+    assert!(core::mem::size_of::<WorkerDoorbellSlot>().is_multiple_of(64));
 };
 
 impl Default for WorkerDoorbellSlot {
@@ -372,31 +410,54 @@ impl WorkerDoorbellSlot {
     pub const fn new() -> Self {
         Self {
             pending_agents: AtomicU64::new(0),
-            pending_queues: AtomicU32::new(0),
-            _pad: 0,
             ipi_sent_count: AtomicU64::new(0),
             ipi_elided_count: AtomicU64::new(0),
-            _reserved: [0; 4],
+            _pad: [0; 5],
+            agent_queues: [const { AtomicU32::new(0) }; MAX_AGENTS],
         }
     }
 
-    /// Atomically records `agent_bit` and `dev_queue_mask` (`Release`).
-    fn record_pending(&self, agent_bit: u64, dev_queue_mask: u32) {
-        self.pending_agents.fetch_or(agent_bit, Ordering::Release);
-        self.pending_queues
-            .fetch_or(dev_queue_mask, Ordering::Release);
+    /// Atomically records `dev_queue_mask` for `agent_idx` (`0..MAX_AGENTS`)
+    /// before publishing `pending_agents` bit `1u64 << agent_idx` (`Release`).
+    fn record_pending(&self, agent_idx: usize, dev_queue_mask: u32) {
+        self.agent_queues[agent_idx].fetch_or(dev_queue_mask, Ordering::Release);
+        self.pending_agents
+            .fetch_or(1u64 << agent_idx, Ordering::Release);
     }
 
-    /// Atomically drains and returns all pending agent bits (`AcqRel`).
+    /// Atomically drains pending per-agent doorbells as a consistent snapshot
+    /// (`AcqRel`).
+    ///
+    /// Because notifiers always OR a nonzero `dev_queue_mask` into
+    /// `agent_queues[i]` **before** setting bit `i` in `pending_agents`, and
+    /// this drain emits bit `i` in [`DrainedDoorbells::agents`] and its bits in
+    /// [`DrainedDoorbells::queues`] **iff** `agent_queues[i].swap(0)` returns a
+    /// nonzero mask, a concurrent notifier can never split an agent bit from
+    /// its queue mask across drain passes.
     #[must_use]
-    pub fn drain_pending_agents(&self) -> u64 {
-        self.pending_agents.swap(0, Ordering::AcqRel)
-    }
+    pub fn drain_pending(&self) -> DrainedDoorbells {
+        let candidates = self.pending_agents.swap(0, Ordering::AcqRel);
+        let mut agents = 0u64;
+        let mut queues = 0u32;
+        let mut per_agent_queues = [0u32; MAX_AGENTS];
 
-    /// Atomically drains and returns all pending queue mask bits (`AcqRel`).
-    #[must_use]
-    pub fn drain_pending_queues(&self) -> u32 {
-        self.pending_queues.swap(0, Ordering::AcqRel)
+        let mut bits = candidates;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mask = self.agent_queues[idx].swap(0, Ordering::AcqRel);
+            if mask != 0 {
+                agents |= 1u64 << idx;
+                queues |= mask;
+                per_agent_queues[idx] = mask;
+            }
+        }
+
+        DrainedDoorbells {
+            agents,
+            queues,
+            per_agent_queues,
+        }
     }
 
     /// Reads pending agent bits without clearing them (`Acquire`).
@@ -405,10 +466,24 @@ impl WorkerDoorbellSlot {
         self.pending_agents.load(Ordering::Acquire)
     }
 
-    /// Reads pending queue mask bits without clearing them (`Acquire`).
+    /// Reads the coalesced pending queue mask across all agents without
+    /// clearing it (`Acquire`).
     #[must_use]
     pub fn pending_queues(&self) -> u32 {
-        self.pending_queues.load(Ordering::Acquire)
+        let mut mask = 0u32;
+        for q in &self.agent_queues {
+            mask |= q.load(Ordering::Acquire);
+        }
+        mask
+    }
+
+    /// Reads the pending queue mask for `partition_id` without clearing it (`Acquire`).
+    #[must_use]
+    pub fn pending_queues_for(&self, partition_id: u16) -> u32 {
+        if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
+            return 0;
+        }
+        self.agent_queues[usize::from(partition_id - 1)].load(Ordering::Acquire)
     }
 
     /// Returns `true` iff `partition_id` has a pending doorbell bit set on this worker.
@@ -435,7 +510,9 @@ impl WorkerDoorbellSlot {
     /// Clears all pending bits and telemetry counters (for quiesced resets/tests).
     pub fn reset(&self) {
         self.pending_agents.store(0, Ordering::Release);
-        self.pending_queues.store(0, Ordering::Release);
+        for q in &self.agent_queues {
+            q.store(0, Ordering::Release);
+        }
         self.ipi_sent_count.store(0, Ordering::Relaxed);
         self.ipi_elided_count.store(0, Ordering::Relaxed);
     }
@@ -616,7 +693,7 @@ fn notify_worker_doorbell<S, I>(
     slot: &WorkerDoorbellSlot,
     worker_shared: &S,
     route: DmaNotifyRoute,
-    agent_bit: u64,
+    agent_idx: usize,
     dev_queue_mask: u32,
     ipi_sender: &mut I,
 ) -> Result<DmaNotifyOutcome, DmaNotifyError>
@@ -624,7 +701,7 @@ where
     S: SharedStateOps + ?Sized,
     I: DoorbellIpiSender + ?Sized,
 {
-    slot.record_pending(agent_bit, dev_queue_mask);
+    slot.record_pending(agent_idx, dev_queue_mask);
 
     // Ordering contract (§7.1):
     //   pending_events.fetch_or(P0_EV_AGENT_DOORBELL, AcqRel)
@@ -690,7 +767,8 @@ where
     I: DoorbellIpiSender + ?Sized,
 {
     let route = resolve_dma_notify_route(map, partition_id)?;
-    let agent_bit = agent_bit_for_partition(partition_id)?;
+    let _ = agent_bit_for_partition(partition_id)?;
+    let agent_idx = usize::from(partition_id - 1);
     validate_queue_mask(dev_queue_mask, valid_mask)?;
 
     let slot = doorbells.slot_checked(route.worker_id)?;
@@ -701,7 +779,7 @@ where
             worker_id: route.worker_id,
         })?;
 
-    notify_worker_doorbell(slot, shared, route, agent_bit, dev_queue_mask, ipi_sender)
+    notify_worker_doorbell(slot, shared, route, agent_idx, dev_queue_mask, ipi_sender)
 }
 
 /// Hypercall dispatch helper handling [`HvCallNumber::DmaNotify`] (`4`) for
@@ -1335,16 +1413,119 @@ mod tests {
         assert_eq!(slot0.ipi_elided_count(), 3);
         assert_eq!(w1.load_pending_events(Ordering::Acquire), 0);
 
-        // Drain atomically clears both bitmaps.
+        assert_eq!(slot0.pending_queues_for(1), 1u32 << 0);
+        assert_eq!(slot0.pending_queues_for(3), EV_VIRTIO_BLK);
+        assert_eq!(slot0.pending_queues_for(64), EV_SNAP_DOORBELL);
+        assert_eq!(slot0.pending_queues_for(2), 0);
+        assert_eq!(slot0.pending_queues_for(0), 0);
+        assert_eq!(slot0.pending_queues_for(65), 0);
+
+        // Single consistent drain clears both agent and per-agent queue masks together.
+        let drained = slot0.drain_pending();
+        assert!(!drained.is_empty());
+        assert_eq!(drained.agents, (1u64 << 0) | (1u64 << 2) | (1u64 << 63));
         assert_eq!(
-            slot0.drain_pending_agents(),
-            (1u64 << 0) | (1u64 << 2) | (1u64 << 63)
-        );
-        assert_eq!(
-            slot0.drain_pending_queues(),
+            drained.queues,
             (1u32 << 0) | EV_VIRTIO_BLK | EV_SNAP_DOORBELL
         );
+        assert_eq!(drained.queue_mask_for(1), 1u32 << 0);
+        assert_eq!(drained.queue_mask_for(3), EV_VIRTIO_BLK);
+        assert_eq!(drained.queue_mask_for(64), EV_SNAP_DOORBELL);
+        assert_eq!(drained.queue_mask_for(2), 0);
+        assert_eq!(drained.queue_mask_for(0), 0);
+        assert_eq!(drained.queue_mask_for(65), 0);
         assert_eq!(slot0.pending_agents(), 0);
+        assert_eq!(slot0.pending_queues(), 0);
+        assert!(slot0.drain_pending().is_empty());
+    }
+
+    #[test]
+    fn concurrent_notifier_vs_drainer_never_splits_agent_and_queue_bits() {
+        const ITERS_PER_AGENT: usize = 10_000;
+        let specs: [(u16, u32); 3] = [(1, 1u32 << 0), (3, EV_VIRTIO_BLK), (64, EV_SNAP_DOORBELL)];
+
+        let map = Arc::new(test_map());
+        let doorbells = Arc::new(WorkerDoorbellTable::new());
+        let w0 = Arc::new(AtomicVcpuSharedState::new());
+        let w1 = Arc::new(AtomicVcpuSharedState::new());
+        w0.store_poll_active(true);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut notifiers = Vec::new();
+        for (agent_id, mask) in specs {
+            let map_t = Arc::clone(&map);
+            let db_t = Arc::clone(&doorbells);
+            let w0_t = Arc::clone(&w0);
+            let w1_t = Arc::clone(&w1);
+            notifiers.push(thread::spawn(move || {
+                let mut ipi = MockIpiSender::default();
+                for _ in 0..ITERS_PER_AGENT {
+                    let out = handle_dma_notify(
+                        &map_t,
+                        &db_t,
+                        &[w0_t.as_ref(), w1_t.as_ref()],
+                        agent_id,
+                        mask,
+                        &mut ipi,
+                    )
+                    .expect("notify succeeds");
+                    assert!(!out.ipi_sent);
+                }
+            }));
+        }
+
+        let db_d = Arc::clone(&doorbells);
+        let done_d = Arc::clone(&done);
+        let drainer = thread::spawn(move || {
+            let slot0 = db_d.slot(0).expect("slot 0");
+            let mut seen_masks = [0u32; MAX_AGENTS];
+            let mut check_snapshot = |d: DrainedDoorbells| {
+                let mut recomputed_agents = 0u64;
+                let mut recomputed_queues = 0u32;
+                for (idx, &mask) in d.per_agent_queues.iter().enumerate() {
+                    let bit = 1u64 << idx;
+                    let agent_present = (d.agents & bit) != 0;
+                    assert_eq!(
+                        agent_present,
+                        mask != 0,
+                        "split notification for agent {}: agents={:#x}, mask={:#x}",
+                        idx + 1,
+                        d.agents,
+                        mask
+                    );
+                    if mask != 0 {
+                        recomputed_agents |= bit;
+                        recomputed_queues |= mask;
+                        seen_masks[idx] |= mask;
+                    }
+                }
+                assert_eq!(d.agents, recomputed_agents);
+                assert_eq!(d.queues, recomputed_queues);
+            };
+
+            while !done_d.load(Ordering::Acquire) {
+                check_snapshot(slot0.drain_pending());
+            }
+            // Final quiesced drain catches any remaining notifications.
+            check_snapshot(slot0.drain_pending());
+            seen_masks
+        });
+
+        for handle in notifiers {
+            handle.join().expect("notifier join");
+        }
+        done.store(true, Ordering::Release);
+        let seen_masks = drainer.join().expect("drainer join");
+
+        for (agent_id, expected_mask) in specs {
+            assert_eq!(
+                seen_masks[usize::from(agent_id - 1)],
+                expected_mask,
+                "agent {agent_id} observed unexpected queue bits"
+            );
+        }
+        let slot0 = doorbells.slot(0).expect("slot 0");
+        assert!(slot0.drain_pending().is_empty());
         assert_eq!(slot0.pending_queues(), 0);
     }
 

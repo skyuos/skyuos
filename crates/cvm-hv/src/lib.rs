@@ -37,7 +37,7 @@ pub use dma_notify::{
     agent_bit_for_partition, dispatch_dma_notify_call, encode_fixed_ipi_icr, handle_dma_notify,
     handle_dma_notify_with_valid_mask, resolve_dma_notify_route, ring_index_to_mask,
     send_fixed_ipi_with, validate_doorbell_ipi_vector, validate_queue_mask, DmaNotifyError,
-    DmaNotifyOutcome, DmaNotifyRoute, DoorbellIpiSender, LapicDoorbellIpiSender,
+    DmaNotifyOutcome, DmaNotifyRoute, DoorbellIpiSender, DrainedDoorbells, LapicDoorbellIpiSender,
     WorkerDoorbellSlot, WorkerDoorbellTable, DEFAULT_IPI_IDLE_SPINS, DMA_NOTIFY_VALID_QUEUE_MASK,
     DOORBELL_IPI_VECTOR, MAX_DOORBELL_RINGS,
 };
