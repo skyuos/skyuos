@@ -13,6 +13,7 @@ pub mod lapic;
 pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
+pub mod run_user;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
@@ -44,6 +45,11 @@ pub use mmu_map::{
     TlbInvalidator, PCID_MASK,
 };
 pub use page_table::*;
+pub use run_user::{
+    decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
+    run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, UserExitTrap,
+    UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
+};
 pub use smp::*;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).

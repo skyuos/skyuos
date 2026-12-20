@@ -370,7 +370,20 @@ _Pending._
 
 ## HV14
 
-_Pending._
+- Branch: `gemini/HV14-run-user-asid`
+- Scope:
+  - `crates/cvm-hv/src/run_user.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap; explicit re-exports in `crates/cvm-hv/src/lib.rs`, no glob; `bin/cvm-hv.rs`, `scheduler.rs`, `mmu_batch.rs`, `address_space.rs`, `exceptions.rs`, `context_switch.rs`, and `syscall.rs` untouched):
+    - Pure safe little-endian `UserRegs` codec (`USER_REGS_SIZE = 160`, `USER_REGS_ALIGN = 8`, `decode_user_regs_le`, `encode_user_regs_le`).
+    - `validate_regs_gpa`: rejects misaligned GPAs with `HvStatus::Einval` and null/overflowing/out-of-range GPAs outside `[0, kernel_typed_len)` with `HvStatus::Efault`.
+    - `validate_user_regs_frame`: validates copied `UserRegs` via `HV06` (`validate_iretq_return` + `validate_sysret_return`, rejecting non-canonical/`>= USER_VA_LIMIT` `RIP`, `IF = 0`, `IOPL != 0`, `NT = 1`, `TF`/`RF`/`AC`), canonical user `RSP < USER_VA_LIMIT`, and `HV10` `SegmentBases::validate_user` (`fs_base`/`gs_base` canonical `< USER_VA_LIMIT`).
+    - `has_unmasked_pending_event(pending_events, evt_masked)`: checks `evt_masked == 0 && pending_events != 0` (§3.2 / §4.2).
+    - Host-testable `UserRunBackend` trait seam and `UserExitTrap` (`Syscall`, `PageFault`, `Exception`, `PendingEvent`).
+    - `run_user_asid`: rejects Partition 0 (`Eperm`), uninitialized caller / `asid == 0` / `asid > MAX_USER_ASIDS` / uncreated user ASID (`Einval`); copies 160 B once into a private stack slot before decoding/validating (copy-then-validate, zero double-fetch); returns immediate `UserExitReason::PendingEvent` without entering user ASID or clearing `pending_events` when an unmasked event is pending; validates `XsaveArea`; scrubs entry/IST stacks via `HV10::scrub_entry_and_ist_stacks` on both entry and return; switches `CR3` from kernel `asid = 0` to `user_root` and **always** restores kernel `asid = 0`; routes `#PF` and general exceptions through `HV07` (`route_exception` / `route_exception_with_origin`, promoting user vector 14 to `UserExitReason::PageFault` and failing closed with `HvStatus::Efault` and zero write-back on `#DF`/`#MC`/`#NMI`/reserved/supervisor/`cs`-mismatch frames); preserves `RCX`/`R11`/GPRs on `Syscall`; writes back updated `UserRegs` and `user_xsave` **only** on `Ok(UserExitInfo)`.
+    - `run_user_result_to_hypercall`: packs `[error_code, fault_addr, reason | (vector << 32)]` into `[rdi, rsi, rdx]` on `Ok`, and zeroes `rdx = rsi = rdi = 0` on error.
+  - Host unit tests in `run_user::tests`: LE codec round-trip, Partition 0 / uninitialized / `asid = 0` / `> MAX_USER_ASIDS` / uncreated ASID / misaligned / null / OOB / overflow `regs_gpa` rejections, invalid `RIP`/`RSP`/`RFLAGS` (`IF=0`, `IOPL!=0`, `NT=1`, `TF|RF|AC`)/`fs_base`/`gs_base` rejections without entering user mode (even with pending event), immediate unmasked `PendingEvent` return vs masked entry, `Syscall` exit preserving GPRs/`RCX`/`R11` + `MXCSR` + stack scrubbing, `PageFault` exit capturing `CR2` & error code + hypercall register packing, `Exception` exit routing user `#GP`/`#PF` and blocking supervisor/`cs`-mismatch/`#DF`/`#MC`/`#NMI`, post-entry `PendingEvent`, copy-then-validate single-fetch isolation (`read_count == 1`) + write-back error preservation, and invalid `XsaveArea` rejection.
+- Gotchas:
+  - `validate_user_regs_frame` enforces both `validate_iretq_return()` and `validate_sysret_return()` (`TF = RF = AC = 0` per §3.3). If future debug/single-step support (`TF`/`RF`/`AC`) is wired through `RunUserAsid`, relax only the `TF`/`RF`/`AC` portion while keeping `IRETQ` entry mandatory for restoring full GPRs (`RCX`/`R11`).
+  - No bare-metal binary wiring yet; `HV17` connects `run_user_asid` to the `SYSCALL` dispatcher alongside `HV13`/`HV15`/`HV16`.
 
 ## HV15
 
