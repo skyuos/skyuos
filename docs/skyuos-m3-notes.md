@@ -75,7 +75,20 @@ _Pending._
 
 ## LX03
 
-_Pending._
+- Branch: `gemini/LX03-vm-mappings`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero panics):
+  - `crates/linux-abi/src/vm_mappings.rs`: `USER_MMAP_MIN` (`0x1_0000`), `DEFAULT_MMAP_BASE` (`0x4000_0000`), `MmapFlags` (`SHARED`, `PRIVATE`, `FIXED`, `ANONYMOUS`, `FIXED_NOREPLACE`), `VmMapping` (page-aligned non-overlapping user ranges with per-page `PageFrame` backing vectors and `ProtFlags`), and `VmMapSet` (sorted `BTreeMap<u64, VmMapping>` plus `brk_base`/`brk_cur`).
+    - `mmap(space, alloc, asid, hint, len, prot, flags)`: validates ASID, non-zero page-rounded length (checked arithmetic rejecting overflow / `>= USER_VA_LIMIT`), `MAP_PRIVATE | MAP_ANONYMOUS` flags, and `ProtFlags`; supports `MAP_FIXED`, `MAP_FIXED_NOREPLACE` (`EEXIST` on overlap), hinted placement, and unhinted upward search with wrap-around fallback. Allocates zeroed frames via `FrameAllocator::alloc_zeroed`, stages `MmuOp::map` in `<= 64`-op chunks via `VmSpaceOps::map_batch` with `MmuProgress::done` resume loops, and rolls back cleanly (`dec_ref` for new frames, in-place restore of displaced present PTEs + unmap of newly created PTEs, displaced VMA metadata preserved) returning `Errno::ENOMEM` on frame or PT quota exhaustion.
+    - `munmap(space, alloc, asid, addr, len)`: handles full removal, head/tail trim, middle split, multi-VMA spanning ranges, and unmapped holes; unmaps mapped sub-ranges via `VmSpaceOps::unmap` with `MmuProgress::resume_vaddr` resume loops and calls `FrameAllocator::dec_ref_and_scrub` on freed frames.
+    - `mprotect(space, asid, addr, len, prot)`: enforces full VMA coverage (unmapped page -> `Errno::ENOMEM` per Linux spec), splits/coalesces adjacent VMAs with matching `prot`/`flags`, stages updates through `VmSpaceOps::map_batch` (`<= 64` ops, `MmuProgress::done` resume loop) using `MmuOp::map` (`PROT_NONE -> non-NONE`), `MmuOp::unmap` (`non-NONE -> PROT_NONE`), and `MmuOp::protect` (`non-NONE -> non-NONE`), and rolls back already-applied ops on error.
+    - `brk(space, alloc, asid, new_brk)`: `brk(0)` queries current break; values `< brk_base`, `>= USER_VA_LIMIT`, or growth colliding with an existing VMA return current `brk` unchanged (Linux `brk(2)`); growth allocates zeroed pages + maps via resumable `MmuBatch` (rolling back with `Errno::ENOMEM` on OOM/quota exhaustion, leaving `brk` unchanged); shrinking unmaps and scrubs tail pages via `munmap`.
+    - Unit tests over `frame-mock` (`MockFrame`) plus a `SpyVmSpace` wrapper verify `mmap` (RW/RO/RX, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, overlap splitting, `PROT_NONE`, alignment/overflow/flag validation, hint wrap), `munmap` (full, head, tail, middle split, multi-VMA, shared refcount preservation), `mprotect` (split/coalesce, `PROT_NONE` round-trip, unmapped -> `ENOMEM`), `brk` (query, grow, shrink, collision refusal), `> 64`-page multi-batch `MmuProgress` resume (`done` and `resume_vaddr`), and `ENOMEM` quota-exhaustion rollback across `mmap`, `MAP_FIXED`, `mprotect`, and `brk`.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod vm_mappings;` and re-exports `DEFAULT_MMAP_BASE`, `MmapFlags`, `USER_MMAP_MIN`, `VmMapSet`, and `VmMapping`.
+- Gotchas:
+  - Consistent with `frame-api`'s `VmSpaceOps` contract, `PROT_NONE` VMAs retain their zeroed backing `PageFrame`s in VMA metadata while keeping PTEs unmapped (so `mprotect` can transition `PROT_NONE <-> non-NONE` without allocating frames).
+  - For `MAP_FIXED` replacement, `mmap` installs the new PTEs *before* mutating VMA metadata so that if a later page hits PT quota `Enomem`, previously mapped displaced PTEs can be restored in place with zero extra PT frame allocations and VMA metadata remains untouched.
+  - `run_map_batch_resumable` and `run_unmap_resumable` guard against non-progressing (`done == 0` or `resume_vaddr <= cur` with `HvStatus::Ok`) hypercall responses by returning `FrameError::InvalidState`.
+  - Neither `VmMapping` nor `VmMapSet` derives `Clone` because they hold owning `PageFrame` handles counted by `FrameAllocator` (covered by `compile_fail` doctests).
 
 ## LX04
 
