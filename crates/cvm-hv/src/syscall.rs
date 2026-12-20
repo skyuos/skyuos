@@ -700,6 +700,23 @@ mod arch {
             .quad 0
         .global cvm_hv_syscall_trampoline_end
         cvm_hv_syscall_trampoline_end:
+        .section .data.syscall_pre_rust, "aw", @progbits
+        .p2align 3
+        .global cvm_hv_syscall_pre_rust_fn
+        cvm_hv_syscall_pre_rust_fn:
+            .quad 0
+
+        .section .text.syscall_pre_rust, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_syscall_dispatch_entry
+        cvm_hv_syscall_dispatch_entry:
+            // Runs strictly on hv_cr3[c] before ANY Rust prologue executes.
+            mov rax, qword ptr [rip + cvm_hv_syscall_pre_rust_fn]
+            test rax, rax
+            jz 1f
+            call rax
+        1:
+            jmp {dispatch_frame}
         "#,
         meta_hv_cr3 = const (ENTRY_AREA_META_VA + META_OFF_HV_CR3 as u64) as i32,
         meta_saved_guest_rsp = const (ENTRY_AREA_META_VA + META_OFF_SAVED_GUEST_RSP as u64) as i32,
@@ -714,6 +731,7 @@ mod arch {
         rflags_if = const RFLAGS_IF,
         rflags_forbidden = const RFLAGS_SYSRET_FORBIDDEN_MASK,
         rflags_sanitize_or = const RFLAGS_SANITIZE_FORCE_MASK,
+        dispatch_frame = sym cvm_hv_syscall_dispatch_frame,
     );
 
     extern "C" {
@@ -721,6 +739,19 @@ mod arch {
         static cvm_hv_syscall_trampoline_end: u8;
         static cvm_hv_syscall_dispatch_slot: u8;
         static cvm_hv_syscall_bad_rip_slot: u8;
+        static mut cvm_hv_syscall_pre_rust_fn: u64;
+        fn cvm_hv_syscall_dispatch_entry();
+    }
+
+    /// Atomically installs a pure-assembly pre-Rust hook invoked strictly
+    /// after `HV06` loads `hv_cr3[c]` and before any Rust prologue executes,
+    /// returning the previous hook address.
+    pub fn swap_syscall_pre_rust_hook(hook_addr: u64) -> u64 {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        // Safety: cvm_hv_syscall_pre_rust_fn is an 8-byte aligned `.data` qword.
+        let slot =
+            unsafe { AtomicU64::from_ptr(core::ptr::addr_of_mut!(cvm_hv_syscall_pre_rust_fn)) };
+        slot.swap(hook_addr, Ordering::AcqRel)
     }
 
     /// Reads a 64-bit Model-Specific Register.
@@ -803,7 +834,7 @@ mod arch {
         // Fill unused bytes of the executable trampoline page with INT3 (0xCC).
         core::ptr::write_bytes(dst, 0xCC, PAGE_SIZE as usize);
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-        let dispatch_addr = cvm_hv_syscall_dispatch_frame as *const () as usize as u64;
+        let dispatch_addr = cvm_hv_syscall_dispatch_entry as *const () as usize as u64;
         let bad_addr = bad_rip_fault_entry as *const () as usize as u64;
         core::ptr::write_unaligned((dst.add(dispatch_off)) as *mut u64, dispatch_addr);
         core::ptr::write_unaligned((dst.add(bad_off)) as *mut u64, bad_addr);
@@ -877,7 +908,8 @@ mod arch {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use arch::{
-    configure_syscall_msrs, install_trampoline, iretq_resume, rdmsr, trampoline_bytes, wrmsr,
+    configure_syscall_msrs, install_trampoline, iretq_resume, rdmsr, swap_syscall_pre_rust_hook,
+    trampoline_bytes, wrmsr,
 };
 
 #[cfg(test)]

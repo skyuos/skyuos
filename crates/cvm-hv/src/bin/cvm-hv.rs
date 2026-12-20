@@ -1175,6 +1175,19 @@ mod boot {
         }
     }
 
+    fn read_mxcsr_raw() -> u32 {
+        let mut out = 0u32;
+        // Safety: CR4.OSFXSR is enabled before calling this helper.
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr [{ptr}]",
+                ptr = in(reg) &mut out,
+                options(nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
     fn test_core0_run_user_asid(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
         use cvm_hv::address_space::AsidRoot;
         use cvm_hv::context_switch::{
@@ -1196,14 +1209,20 @@ mod boot {
         const FXSAVE_OFF_MXCSR_MASK: usize = 0x1C;
         const FXSAVE_OFF_XMM0: usize = 0xA0;
         const FXSAVE_OFF_XMM1: usize = 0xB0;
+        const FXSAVE_OFF_XMM2: usize = 0xC0;
         const XSAVE_OFF_XSTATE_BV: usize = 512;
         const HV_FS_SENTINEL: u64 = 0x0000_0000_0070_1111;
         const HV_GS_SENTINEL: u64 = 0x0000_0000_0070_2222;
         const HV_XMM0_SENTINEL: [u64; 2] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        const HV_MXCSR_SENTINEL: u32 = 0x1F80;
         const USER_FS_BASE: u64 = 0x0000_0000_0080_ABCD;
         const USER_GS_BASE: u64 = 0x0000_0000_0081_EF01;
         const USER_XMM0_INIT: [u64; 2] = [0x0102_0304_0506_0708, 0x1112_1314_1516_1718];
         const USER_XMM1_DELTA: u64 = 0xA5A5_5A5A_DEAD_BEEF;
+        const USER_XMM2_SYSCALL: u64 = 0x0F1E_2D3C_4B5A_6978;
+        const USER_MXCSR_SYSCALL: u32 = 0x3FA0; // RC=round-down, PE=1
+        const USER_XMM2_PF: u64 = 0x7766_5544_3322_1100;
+        const USER_MXCSR_PF: u32 = 0x5FA1; // RC=round-up, PE=1, IE=1
 
         mask_legacy_pic();
         enable_xsave_sse_core0();
@@ -1238,10 +1257,12 @@ mod boot {
             .expect("verify user root entry area invariants");
 
         // Write tiny CPL3 test snippets into the user code page:
-        //   +0x000: mutate rbx/rbp/r12/r13/r14/r15 + eax/edi + xmm0/xmm1, then syscall
-        //   +0x100: mutate rbx/rbp/rdi/rsi/rdx/r12..r15, then load [0x500040] (#PF)
+        //   +0x000: mutate rbx/rbp/r12..r15 + eax/edi + xmm0/xmm1/xmm2 + mxcsr, then syscall
+        //   +0x100: mutate rbx/rbp/rdi/rsi/rdx/r12/r13 + xmm0/xmm1/xmm2 + mxcsr, then #PF
         let delta = USER_XMM1_DELTA.to_le_bytes();
-        let syscall_code: [u8; 66] = [
+        let x2s = USER_XMM2_SYSCALL.to_le_bytes();
+        let mxs = USER_MXCSR_SYSCALL.to_le_bytes();
+        let syscall_code: [u8; 92] = [
             0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 0x2A
             0xBF, 0x34, 0x12, 0x00, 0x00, // mov edi, 0x1234
             0xBB, 0xB1, 0xB2, 0xB3, 0xB4, // mov ebx, 0xB4B3B2B1
@@ -1254,10 +1275,17 @@ mod boot {
             delta[7], // movabs r8, USER_XMM1_DELTA
             0x66, 0x49, 0x0F, 0x6E, 0xC8, // movq xmm1, r8
             0x66, 0x0F, 0xD4, 0xC1, // paddq xmm0, xmm1
+            0x49, 0xB9, x2s[0], x2s[1], x2s[2], x2s[3], x2s[4], x2s[5], x2s[6],
+            x2s[7], // movabs r9, USER_XMM2_SYSCALL
+            0x66, 0x49, 0x0F, 0x6E, 0xD1, // movq xmm2, r9
+            0xC7, 0x04, 0x24, mxs[0], mxs[1], mxs[2], mxs[3], // mov dword [rsp], mxcsr
+            0x0F, 0xAE, 0x14, 0x24, // ldmxcsr [rsp]
             0x0F, 0x05, // syscall
-            0xCC, // pad check (offset 65 = next RIP after syscall at 63..65)
+            0xCC, // pad check
         ];
-        let pf_code: [u8; 42] = [
+        let x2p = USER_XMM2_PF.to_le_bytes();
+        let mxp = USER_MXCSR_PF.to_le_bytes();
+        let pf_code: [u8; 87] = [
             0xBB, 0x11, 0x00, 0x00, 0x00, // mov ebx, 0x11
             0xBD, 0x22, 0x00, 0x00, 0x00, // mov ebp, 0x22
             0xBF, 0x33, 0x00, 0x00, 0x00, // mov edi, 0x33
@@ -1265,6 +1293,15 @@ mod boot {
             0xBA, 0x55, 0x00, 0x00, 0x00, // mov edx, 0x55
             0x41, 0xBC, 0x66, 0x00, 0x00, 0x00, // mov r12d, 0x66
             0x41, 0xBD, 0x77, 0x00, 0x00, 0x00, // mov r13d, 0x77
+            0x49, 0xB8, delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6],
+            delta[7], // movabs r8, USER_XMM1_DELTA
+            0x66, 0x49, 0x0F, 0x6E, 0xC8, // movq xmm1, r8
+            0x66, 0x0F, 0xD4, 0xC1, // paddq xmm0, xmm1
+            0x49, 0xB9, x2p[0], x2p[1], x2p[2], x2p[3], x2p[4], x2p[5], x2p[6],
+            x2p[7], // movabs r9, USER_XMM2_PF
+            0x66, 0x49, 0x0F, 0x6E, 0xD1, // movq xmm2, r9
+            0xC7, 0x04, 0x24, mxp[0], mxp[1], mxp[2], mxp[3], // mov dword [rsp], mxcsr
+            0x0F, 0xAE, 0x14, 0x24, // ldmxcsr [rsp]
             0xB8, 0x40, 0x00, 0x50, 0x00, // mov eax, 0x0050_0040
         ];
         let pf_fault_insn: [u8; 3] = [0x48, 0x8B, 0x00]; // mov rax, [rax]
@@ -1330,8 +1367,10 @@ mod boot {
             .restore(&mut msr)
             .expect("seed HV segment bases");
         write_xmm0_raw(&HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
 
-        // 1. Live CPL3 SYSCALL round-trip with ALL callee-saved GPRs + FS/GS + XSAVE/XRSTOR.
+        // 1. Live CPL3 SYSCALL round-trip with ALL callee-saved GPRs + RIP/RFLAGS
+        //    + FS/GS + pre-Rust XSAVE64 (XMM0/XMM1/XMM2/MXCSR) capture.
         let entry_gprs =
             SavedGprs::new_user_entry(USER_CODE_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
         // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
@@ -1350,7 +1389,9 @@ mod boot {
         assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
         assert_eq!(SegmentBases::save(&msr), hv_segments);
         assert_eq!(read_xmm0_raw(), HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
 
+        let expected_next_rip = USER_CODE_VA + (syscall_code.len() - 1) as u64;
         assert_eq!(exit.reason, UserExitReason::Syscall);
         assert_eq!(exit.gprs.rax, 0x2A);
         assert_eq!(exit.gprs.rdi, 0x1234);
@@ -1360,25 +1401,43 @@ mod boot {
         assert_eq!(exit.gprs.r13, 0xE4E3_E2E1);
         assert_eq!(exit.gprs.r14, 0xF4F3_F2F1);
         assert_eq!(exit.gprs.r15, 0x4433_2211);
-        assert_eq!(
-            exit.gprs.rcx,
-            USER_CODE_VA + (syscall_code.len() - 1) as u64
-        );
+        assert_eq!(exit.gprs.rcx, expected_next_rip);
+        assert_eq!(exit.gprs.rip, expected_next_rip);
         assert_eq!(exit.gprs.r11, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        assert_eq!(exit.gprs.rflags, RFLAGS_IF | RFLAGS_ALWAYS_1);
         assert_eq!(exit.gprs.rsp, USER_STACK_RSP);
+        let user_regs = exit
+            .gprs
+            .to_user_regs(exit.segments.fs_base, exit.segments.gs_base);
+        assert_eq!(user_regs.rip, expected_next_rip);
+        assert_eq!(user_regs.rflags, RFLAGS_IF | RFLAGS_ALWAYS_1);
         assert_eq!(exit.segments.fs_base, USER_FS_BASE);
         assert_eq!(exit.segments.gs_base, USER_GS_BASE);
         let bytes = out_xsave.as_bytes();
-        let xmm0_lo = read_u64_le_at(bytes, FXSAVE_OFF_XMM0);
-        let xmm0_hi = read_u64_le_at(bytes, FXSAVE_OFF_XMM0 + 8);
-        let xmm1_lo = read_u64_le_at(bytes, FXSAVE_OFF_XMM1);
-        let xmm1_hi = read_u64_le_at(bytes, FXSAVE_OFF_XMM1 + 8);
-        assert_eq!(xmm0_lo, USER_XMM0_INIT[0].wrapping_add(USER_XMM1_DELTA));
-        assert_eq!(xmm0_hi, USER_XMM0_INIT[1]);
-        assert_eq!(xmm1_lo, USER_XMM1_DELTA);
-        assert_eq!(xmm1_hi, 0);
+        assert_eq!(
+            u32::from_le_bytes([
+                bytes[FXSAVE_OFF_MXCSR],
+                bytes[FXSAVE_OFF_MXCSR + 1],
+                bytes[FXSAVE_OFF_MXCSR + 2],
+                bytes[FXSAVE_OFF_MXCSR + 3],
+            ]),
+            USER_MXCSR_SYSCALL
+        );
+        assert_eq!(
+            read_u64_le_at(bytes, FXSAVE_OFF_XMM0),
+            USER_XMM0_INIT[0].wrapping_add(USER_XMM1_DELTA)
+        );
+        assert_eq!(
+            read_u64_le_at(bytes, FXSAVE_OFF_XMM0 + 8),
+            USER_XMM0_INIT[1]
+        );
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM1), USER_XMM1_DELTA);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM1 + 8), 0);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM2), USER_XMM2_SYSCALL);
+        assert_eq!(read_u64_le_at(bytes, FXSAVE_OFF_XMM2 + 8), 0);
 
-        // 2. Live CPL3 #PF round-trip verifying ALL live mutated GPRs + CR2 + FS/GS.
+        // 2. Live CPL3 #PF round-trip verifying ALL live mutated GPRs + CR2
+        //    + FS/GS + pre-Rust XSAVE64 (XMM0/XMM1/XMM2/MXCSR) capture.
         let pf_gprs =
             SavedGprs::new_user_entry(USER_PF_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
         // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
@@ -1397,6 +1456,7 @@ mod boot {
         assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
         assert_eq!(SegmentBases::save(&msr), hv_segments);
         assert_eq!(read_xmm0_raw(), HV_XMM0_SENTINEL);
+        assert_eq!(read_mxcsr_raw(), HV_MXCSR_SENTINEL);
 
         assert_eq!(pf_exit.reason, UserExitReason::PageFault);
         assert_eq!(pf_exit.frame.cr2, FAULT_TARGET_VA);
@@ -1411,6 +1471,28 @@ mod boot {
         assert_eq!(pf_exit.gprs.r13, 0x77);
         assert_eq!(pf_exit.segments.fs_base, USER_FS_BASE);
         assert_eq!(pf_exit.segments.gs_base, USER_GS_BASE);
+        let pf_bytes = out_xsave.as_bytes();
+        assert_eq!(
+            u32::from_le_bytes([
+                pf_bytes[FXSAVE_OFF_MXCSR],
+                pf_bytes[FXSAVE_OFF_MXCSR + 1],
+                pf_bytes[FXSAVE_OFF_MXCSR + 2],
+                pf_bytes[FXSAVE_OFF_MXCSR + 3],
+            ]),
+            USER_MXCSR_PF
+        );
+        assert_eq!(
+            read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM0),
+            USER_XMM0_INIT[0].wrapping_add(USER_XMM1_DELTA)
+        );
+        assert_eq!(
+            read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM0 + 8),
+            USER_XMM0_INIT[1]
+        );
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM1), USER_XMM1_DELTA);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM1 + 8), 0);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM2), USER_XMM2_PF);
+        assert_eq!(read_u64_le_at(pf_bytes, FXSAVE_OFF_XMM2 + 8), 0);
 
         SegmentBases::zeroed()
             .restore(&mut msr)

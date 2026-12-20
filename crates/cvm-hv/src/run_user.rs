@@ -670,15 +670,15 @@ pub mod arch {
         USER_DATA_SELECTOR,
     };
     use crate::exceptions::{
-        route_exception, swap_exception_gprs_hook, ExceptionAction, ExceptionFrame,
-        ExceptionVector, SavedExceptionGprs, CR3_ADDR_MASK,
+        route_exception, swap_exception_gprs_hook, swap_exception_pre_rust_hook, ExceptionAction,
+        ExceptionFrame, ExceptionVector, SavedExceptionGprs, CR3_ADDR_MASK,
     };
     use crate::gdt_idt::read_cr3;
     use crate::page_table::is_valid_phys_4k;
     use crate::partition_map::MAX_CORES;
     use crate::syscall::{
-        swap_syscall_frame_hook, HypercallResult, SyscallFrame, META_OFF_CORE_ID,
-        META_OFF_HV_STACK_TOP, RFLAGS_ALWAYS_1,
+        swap_syscall_frame_hook, swap_syscall_pre_rust_hook, HypercallResult, SyscallFrame,
+        META_OFF_CORE_ID, META_OFF_HV_STACK_TOP, RFLAGS_ALWAYS_1,
     };
 
     /// Compact exit metadata returned by [`execute_user_asid_via_trampoline`]
@@ -732,6 +732,104 @@ pub mod arch {
 
     static CORE_GUARDS: PerCoreGuardTable<MAX_CORES> = PerCoreGuardTable::new();
     static CORE_BUFFERS: PerCoreRunUserStorage = PerCoreRunUserStorage::new();
+
+    /// Per-core descriptor consumed by the pure-assembly pre-Rust trap hook
+    /// `cvm_hv_run_user_xsave_swap` (32 bytes, fixed stride matching `shl 5`).
+    #[repr(C, align(32))]
+    struct CoreXsaveSwap {
+        armed: u32,
+        captured: u32,
+        xcr0_lo: u32,
+        xcr0_hi: u32,
+        captured_user_ptr: u64,
+        saved_hv_ptr: u64,
+    }
+
+    const _: () = {
+        assert!(size_of::<CoreXsaveSwap>() == 32);
+    };
+
+    impl CoreXsaveSwap {
+        const fn zeroed() -> Self {
+            Self {
+                armed: 0,
+                captured: 0,
+                xcr0_lo: 0,
+                xcr0_hi: 0,
+                captured_user_ptr: 0,
+                saved_hv_ptr: 0,
+            }
+        }
+    }
+
+    struct PerCoreXsaveSwapTable([UnsafeCell<CoreXsaveSwap>; MAX_CORES]);
+    // Safety: each slot `c` is written exclusively by core `c` under
+    // `CORE_GUARDS.try_acquire(c)` before entry and read on core `c`'s trap.
+    unsafe impl Sync for PerCoreXsaveSwapTable {}
+
+    #[no_mangle]
+    static CORE_XSAVE_SWAPS: PerCoreXsaveSwapTable =
+        PerCoreXsaveSwapTable([const { UnsafeCell::new(CoreXsaveSwap::zeroed()) }; MAX_CORES]);
+
+    global_asm!(
+        r#"
+        .section .text.run_user_xsave_swap, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_run_user_xsave_swap
+        cvm_hv_run_user_xsave_swap:
+            // Pure integer asm invoked strictly on hv_cr3[c] BEFORE any Rust
+            // prologue executes. Preserves all System V arg regs, RAX, and RFLAGS.
+            pushfq
+            push rax
+            push rcx
+            push rdx
+            push rdi
+            push rsi
+            push r8
+            push r9
+            push r10
+            push r11
+
+            mov rax, qword ptr [{meta_core_id}]
+            cmp rax, {max_cores}
+            jae 1f
+            shl rax, 5
+            lea r10, [rip + CORE_XSAVE_SWAPS]
+            add r10, rax
+
+            cmp dword ptr [r10 + 0], 1
+            jne 1f
+
+            // Disarm before XSAVE64/XRSTOR64 so nested traps cannot overwrite.
+            mov dword ptr [r10 + 0], 0
+            mov eax, dword ptr [r10 + 8]
+            mov edx, dword ptr [r10 + 12]
+            mov r11, qword ptr [r10 + 16]
+            xsave64 [r11]
+            mov r11, qword ptr [r10 + 24]
+            xrstor64 [r11]
+            mov dword ptr [r10 + 4], 1
+
+        1:
+            pop r11
+            pop r10
+            pop r9
+            pop r8
+            pop rsi
+            pop rdi
+            pop rdx
+            pop rcx
+            pop rax
+            popfq
+            ret
+        "#,
+        meta_core_id = const (ENTRY_AREA_META_VA + META_OFF_CORE_ID as u64) as i32,
+        max_cores = const MAX_CORES as u64,
+    );
+
+    extern "C" {
+        fn cvm_hv_run_user_xsave_swap();
+    }
 
     /// RAII guard ensuring a core's `active` and `busy` flags are always
     /// released on every exit path.
@@ -908,6 +1006,9 @@ pub mod arch {
                     core::sync::atomic::Ordering::Release,
                 );
             }
+            let swap_addr = cvm_hv_run_user_xsave_swap as *const () as usize as u64;
+            let _ = swap_syscall_pre_rust_hook(swap_addr);
+            let _ = swap_exception_pre_rust_hook(swap_addr);
         }
     }
 
@@ -1013,6 +1114,8 @@ pub mod arch {
             gprs.r9 = frame.regs.r9;
             gprs.rcx = frame.regs.rcx;
             gprs.r11 = frame.regs.r11;
+            gprs.rip = frame.regs.rcx;
+            gprs.rflags = frame.regs.r11;
             gprs.rsp = frame.guest_rsp;
             gprs.rbx = frame.rbx;
             gprs.rbp = frame.rbp;
@@ -1167,26 +1270,46 @@ pub mod arch {
 
         write_meta_hv_stack_top(trap_stack_top);
         install_run_user_hooks();
+
+        // Arm the pure-asm pre-Rust XSAVE64/XRSTOR64 swap so user XMM/MXCSR/x87
+        // state is captured and HV state is restored strictly BEFORE any Rust
+        // prologue executes on trap return.
+        let swap_slot = &mut *CORE_XSAVE_SWAPS.0[core_id].get();
+        swap_slot.captured = 0;
+        swap_slot.xcr0_lo = safe_xsave_cfg.xcr0_mask as u32;
+        swap_slot.xcr0_hi = (safe_xsave_cfg.xcr0_mask >> 32) as u32;
+        swap_slot.captured_user_ptr = captured_user_xsave.as_mut_ptr() as u64;
+        swap_slot.saved_hv_ptr = saved_hv_xsave.as_ptr() as u64;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        swap_slot.armed = 1;
+
         CORE_GUARDS.set_active(core_id);
 
         let ctx_ptr = core::ptr::addr_of_mut!(bufs.ctx);
         let stub: RunUserStubFn = core::mem::transmute(RUN_USER_STUB_VA as usize);
         let _ = stub(ctx_ptr, target_cr3, gprs as *const SavedGprs);
 
-        // Upon return, HV06/HV07 + cvm_hv_run_user_return have restored hv_cr3[c].
+        // Upon return, HV06/HV07's pre-Rust asm has already executed:
+        //   xsave64  [captured_user_xsave]
+        //   xrstor64 [saved_hv_xsave]
+        // before ANY Rust prologue ran, and restored hv_cr3[c].
         let _ = CORE_GUARDS.take_active(core_id);
+        let was_captured = swap_slot.captured == 1;
+        swap_slot.armed = 0;
+        swap_slot.captured = 0;
         write_meta_hv_stack_top(saved_hv_stack_top);
         assert_eq!(read_cr3(), hv_cr3, "hv_cr3[c] must be active on return");
 
-        // Capture user segment bases and XSAVE state before restoring HV state.
+        // Capture user segment bases and restore caller (HV/kernel) segment bases.
         let captured_segments = SegmentBases::save(&msr);
-        let capture_xsave_res = xsave_hw.save(&safe_xsave_cfg, captured_user_xsave);
-
-        // Unconditionally restore caller (HV/kernel) state.
-        let _ = xsave_hw.restore(&safe_xsave_cfg, saved_hv_xsave);
         let _ = saved_hv_segments.restore(&mut msr);
 
-        capture_xsave_res.map_err(HvStatus::from)?;
+        if !was_captured {
+            // Defensive fallback: ensure HV XSAVE state is restored and fail closed.
+            let _ = xsave_hw.restore(&safe_xsave_cfg, saved_hv_xsave);
+            return Err(HvStatus::Efault);
+        }
+
         core::ptr::copy_nonoverlapping(
             captured_user_xsave.as_ptr(),
             out_xsave.as_mut_ptr(),
