@@ -200,7 +200,26 @@ _Pending._
 
 ## LX07
 
-_Pending._
+- Branch: `gemini/LX07-file-mmap-fault-around`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/errno.rs`: Added `Errno::ENODEV = 19` for non-regular/non-mappable file descriptors in `mmap`.
+  - `crates/linux-abi/src/vm_mappings.rs`:
+    - Added `pub file_backing: Option<FileMmapBacking>` to `VmMapping` (preserving/advancing offsets across `munmap`/`mprotect` splits, copying across `share_cow_into` for `LX09` `fork`, and requiring matching handle/flags/contiguous offset in `coalesce_touching`).
+    - Added `pub(crate)` `VmMapSet::mmap_file_reserved` (reusing unfixed placement, `MAP_FIXED` displacement + rollback, and `MAP_FIXED_NOREPLACE`) and exposed `pub(crate)` `align_up_page` / `unmap_applied_ops`.
+  - `crates/linux-abi/src/page_fault.rs`: Guarded `PageSlot::DemandZero` in `resolve_page_fault` to reject unfaulted file-backed VMAs with `Errno::EFAULT` (forcing callers through `resolve_file_page_fault`), while `PageSlot::Present { cow: true }` continues to CoW-copy safely.
+  - `crates/linux-abi/src/file_mmap.rs` (explicitly re-exported in `crates/linux-abi/src/lib.rs`):
+    - Constants: `FAULT_AROUND_PAGES (16)`, `SIGBUS (7)`, `DEFAULT_FILE_PAGE_CACHE_CAPACITY (256)`.
+    - Types: `FileMmapBacking { handle: ObjHandle, offset: u64, flags: MmapFlags }` (`checked_advance`, `is_contiguous_with`), `MmapArgs`, `FileCacheKey { handle, page_index }`, `FilePageCacheStats`, `FilePageCache` (`new`, `capacity`, `len`, `is_empty`, `stats`, `contains`, `peek`, `frame_ref_count`, `is_referenced_by_vma`, `lookup`, `evict_one_unreferenced`, `evict_unreferenced`, `evict_all`, `invalidate_file`, `invalidate_from_page`), `FileFaultOutcome` (`Anonymous`, `FileReadFaultAround`, `FileCowWrite`, `FileWriteAllocated`, `Sigbus`).
+    - Functions: `compute_fault_around_window`, `mmap_file`, `munmap_file`, `resolve_file_page_fault`.
+    - Single-source-of-truth refcount invariant: `FilePageCache` owns exactly 1 `FrameAllocator` reference per cached entry and each `VmMapping` `PageSlot::Present` owns 1 reference. Thus `ref_count == 1` means unreferenced (safe to evict & scrub), and `ref_count >= 2` guarantees `LX04` always takes `CowCopied` and never mutates a shared cache frame via `CowUpgraded`.
+    - Fault-around populates the faulting page **first** (so tight RAM never fails a faulting access on speculative neighbors), aligns up to 16 contiguous pages relative to `vma.start` clamped strictly to `[vma.start, vma.end)`, skips already-resident pages and pages beyond EOF, maps all ready pages read-only (`effective_pte_prot(vma_prot, true)`) in **one** `VmSpaceOps::map_batch` call (resuming partial `MmuProgress`), and rolls back PTEs, VMA refs, and newly cached frames on `ENOMEM`/PT-quota failure.
+    - Unit tests (9 tests over real `SnapFs<MemBlockIo>` + `MockFrame` + `SpyVmSpace`): 16-page single-`MmuBatch` fault-around + tail clamping, VMA-boundary clamping + resident skip + partial `MmuProgress` resume + cache hits, dual-mapping `MAP_PRIVATE` CoW isolation (other mapping + `FsOps::read` unchanged), write-first fault without mutating cache/file, `close(fd)` independence, EOF partial-page zero-fill + whole-page `SIGBUS`, `mmap_file` error validation (`EINVAL`/`EOVERFLOW`/`EBADF`/`EACCES`/`ENODEV`/`EEXIST`), OOM + PT quota exhaustion + tight-RAM 1-frame fallback with zero leaked refcounts, and `munmap`/`mprotect` middle splits + cache eviction to zero used pages.
+- Gotchas for `LX08` (ELF loading) and `LX18` (`init` dispatch):
+  - `LX08` can map `PT_LOAD` segments lazily with `mmap_file` (`MmapFlags::PRIVATE | MmapFlags::FIXED`, `offset = align_down(p_offset)`, `prot` from `p_flags`) and then map/zero-fill `.bss` tail pages cleanly; `close(fd)` after `mmap_file` is safe.
+  - Note: for `PF_W` segments where the final file-backed page has non-zero `p_memsz > p_filesz` (`.bss` inside the same page), either read into a private writable frame or trigger a write fault on that page before zeroing the `.bss` tail so the shared `FilePageCache` frame is never mutated.
+  - Route `SYS_MMAP` in `LX18` to `vmas.mmap_demand_zero` (for `MAP_ANONYMOUS`) or `mmap_file` (for file-backed `MAP_PRIVATE`), and route page faults through `resolve_file_page_fault` (it automatically delegates anonymous VMAs to `LX04::resolve_page_fault`).
+  - After `munmap_file` / `vmas.teardown`, clean shared frames stay in `FilePageCache` at `ref_count == 1` for cache hits until LRU eviction or explicit `cache.evict_unreferenced(space, alloc)` / `cache.invalidate_file(handle, space, alloc)` (e.g., on `unlink`/`truncate`).
+
 
 ## LX08
 
