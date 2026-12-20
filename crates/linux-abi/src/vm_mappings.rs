@@ -109,7 +109,18 @@ impl BitAndAssign for MmapFlags {
 }
 
 /// A contiguous, page-aligned user virtual memory area and its backing frames.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Deliberately does **not** implement [`Clone`] because it owns [`PageFrame`] references
+/// counted by [`FrameAllocator`]; duplicating a `VmMapping` without incrementing refcounts
+/// would allow double-freeing or scrubbing another mapping's backing page.
+///
+/// ```compile_fail
+/// use linux_abi::VmMapping;
+///
+/// fn must_not_clone<T: Clone>() {}
+/// must_not_clone::<VmMapping>();
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct VmMapping {
     /// Inclusive page-aligned start virtual address (`>= USER_MMAP_MIN`).
     pub start: u64,
@@ -165,7 +176,19 @@ impl VmMapping {
 }
 
 /// Non-overlapping set of user [`VmMapping`]s and program break (`brk`) state for one ASID.
-#[derive(Clone, Debug)]
+///
+/// Deliberately does **not** implement [`Clone`] because its VMAs hold owning [`PageFrame`]
+/// handles counted by [`FrameAllocator`]; shallow-cloning would duplicate those handles without
+/// incrementing refcounts.
+///
+/// ```compile_fail
+/// use linux_abi::VmMapSet;
+///
+/// fn clone_vmas(vmas: &VmMapSet) -> VmMapSet {
+///     vmas.clone()
+/// }
+/// ```
+#[derive(Debug)]
 pub struct VmMapSet {
     /// Sorted by `mapping.start`; entries are strictly non-overlapping and page-aligned.
     mappings: BTreeMap<u64, VmMapping>,
