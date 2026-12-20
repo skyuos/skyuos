@@ -13,6 +13,7 @@ pub mod net_backend;
 pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
+pub mod upstream_blk;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -58,6 +59,12 @@ pub use poll_sleep::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use upstream_blk::{
+    desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,
+    UpstreamBlkCompletion, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamBlkError, UpstreamBlkReq,
+    UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS, DEFAULT_MAX_IN_FLIGHT_DESCS,
+    DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_BLK_F_CONFIG_WCE,
 };
 
 #[cfg(test)]
