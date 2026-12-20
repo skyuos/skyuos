@@ -332,7 +332,8 @@ pub trait Coordinator {
     /// - `parent_lineage` exists ([`CoordinatorError::UnknownLineage`]),
     /// - `forked_manifest` is in `parent_lineage`'s pinned history
     ///   ([`CoordinatorError::ManifestNotInHistory`]), and
-    /// - if `new_lineage_id` already exists with
+    /// - if `new_lineage_id` already exists as the result of a previous `fork`
+    ///   from the same `(parent_lineage, forked_manifest)` with
     ///   `head == Some(forked_manifest)`, `writer_epoch == 1`,
     ///   `bound_key == *session.instance_key()`, and
     ///   `pinned_history == [forked_manifest]`, returns `Ok(1)` idempotently;
@@ -410,6 +411,7 @@ struct LineageState {
     bound_key: InstanceKey,
     pinned_history: Vec<ManifestId>,
     last_pin: Option<LastPinRecord>,
+    fork_origin: Option<(LineageId, ManifestId)>,
 }
 
 /// Deterministic in-memory [`Coordinator`] with key-bound sessions and one-shot fault injection.
@@ -481,6 +483,7 @@ impl MockCoordinator {
                 bound_key,
                 pinned_history,
                 last_pin: None,
+                fork_origin: None,
             },
         );
         Ok(())
@@ -619,6 +622,7 @@ impl Coordinator for MockCoordinator {
                         bound_key: *session.instance_key(),
                         pinned_history: Vec::new(),
                         last_pin: None,
+                        fork_origin: None,
                     },
                 );
                 1
@@ -672,7 +676,8 @@ impl Coordinator for MockCoordinator {
             return Err(CoordinatorError::ManifestNotInHistory);
         }
         if let Some(existing) = self.lineages.get(&new_lineage_id) {
-            if existing.head == Some(forked_manifest)
+            if existing.fork_origin == Some((parent_lineage, forked_manifest))
+                && existing.head == Some(forked_manifest)
                 && existing.writer_epoch == 1
                 && &existing.bound_key == session.instance_key()
                 && existing.pinned_history.as_slice() == [forked_manifest]
@@ -696,6 +701,7 @@ impl Coordinator for MockCoordinator {
                 bound_key: *session.instance_key(),
                 pinned_history: vec![forked_manifest],
                 last_pin: None,
+                fork_origin: Some((parent_lineage, forked_manifest)),
             },
         );
 
@@ -1490,6 +1496,31 @@ mod tests {
             )
             .expect("pin M1");
 
+        // (a) Self-fork on a 1-manifest epoch-1 parent is rejected as DuplicateLineage.
+        assert_eq!(
+            coord.fork(&parent_sess, parent, mid(0x01), parent),
+            Err(CoordinatorError::DuplicateLineage)
+        );
+
+        // (b) Forking onto an existing acquire_writer + pin_roots(m1) lineage is rejected.
+        let other_parent = lid(62);
+        assert_eq!(coord.acquire_writer(&fork_sess, other_parent, None), Ok(1));
+        let _ = coord
+            .pin_roots(
+                &fork_sess,
+                &[PinRootEntry {
+                    lineage_id: other_parent,
+                    writer_epoch: 1,
+                    expected_head: None,
+                    new_head: mid(0x01),
+                }],
+            )
+            .expect("pin M1 on other_parent");
+        assert_eq!(
+            coord.fork(&fork_sess, parent, mid(0x01), other_parent),
+            Err(CoordinatorError::DuplicateLineage)
+        );
+
         // DropNextForkReply commits child creation before returning ReplyDropped.
         coord.inject_fault(CoordinatorFault::DropNextForkReply);
         assert_eq!(
@@ -1504,6 +1535,12 @@ mod tests {
 
         // Exact retry succeeds idempotently with Ok(1).
         assert_eq!(coord.fork(&fork_sess, parent, mid(0x01), child), Ok(1));
+
+        // (c) Retrying with a different parent_lineage containing M1 is rejected.
+        assert_eq!(
+            coord.fork(&fork_sess, other_parent, mid(0x01), child),
+            Err(CoordinatorError::DuplicateLineage)
+        );
 
         // Different caller key is still rejected with DuplicateLineage.
         assert_eq!(
