@@ -342,7 +342,23 @@ _Pending._
 
 ## FS18
 
-_Pending._
+- Branch: `gemini/FS18-intent-log-replay`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/intent_log_replay.rs` (exported from `src/lib.rs`, re-exporting `replay_intent_log`, `replay_intent_log_from_txg`, `ReplayResult`, `ReplayStopReason`):
+    - Pre-I/O validation of `ub.txg >= 1`, `replay_from_txg >= 1`, `ub.layout() == layout`, `io.num_blocks() == layout.total_blocks()`, non-zero `ub.log_key`, and `ub.log_head_block < layout.log_blocks()`.
+    - Walks from `(ub.log_replay_from, ub.log_head_block)` modulo `layout.log_blocks()` (wrapping multi-block records across `log_end()` back to `log_start()` via at most two `read_blocks` calls) and caps scan at `layout.log_blocks()` to prevent infinite loops.
+    - Distinguishes benign unwritten tail (`EndOfLog`) and full-ring exhaustion (`RingExhausted`) via `ReplayStopReason::is_clean()` from anomalies: `MacMismatch` (constant-time keyed BLAKE3-128 verification via `decode_record_prefix` checked *before* sequence/TXG/slot checks so forged or old-session records never leak), `SeqGap`, `StaleTxg` (below `replay_from_txg` or regressing below the previous replayed record's TXG), and `CorruptRecord` (non-zero garbage block, bad header, `len_blocks > remaining_blocks` or `encoded_len > ring_bytes / 2`, `StartBlockMismatch`, `NonZeroPadding`, `SeqOverflow`).
+    - Propagates `BlockIoError` immediately as `Err(IntentLogError::Io(err))` rather than masking I/O errors as `EndOfLog`.
+    - `ReplayResult` carries `records`, `watermark_seq`, `watermark_head_block`, `next_seq`, `head_block`, `replayed_blocks`, and `stop_reason`, plus `is_clean`, `is_empty`, `len`, `record_metas`, and `into_writer(layout)` (seeding an `IntentLogWriter` with uncheckpointed replayed records so slots remain protected and `key_committed = false` until checkpoint + key rotation).
+  - `src/intent_log.rs`: added `IntentLogWriter::from_replayed_records`, `is_slot_reusable`, and `check_range_reusable` (O(1) overflow-free modular interval check); wired `check_range_reusable` directly into `append_group` so slots at/above the durable watermark are never reused until `confirm_checkpoint` advances the watermark.
+  - Note for `FS19`: call `replay_intent_log` (default `replay_from_txg = 1`, handling partial checkpoints where an uncheckpointed record predates `ub.txg`) or `replay_intent_log_from_txg` when a stricter floor is known; on `IntentLogError::LogRingFull`, force a TXG commit advancing the watermark and retry.
+  - Unit tests (7 tests in `intent_log_replay::tests`): empty/single/multi-record group replay, tiny-ring wrap-around (including full-ring `RingExhausted`, partial checkpoint with `record.txg < ub.txg`, and single wrapped multi-block record), forged MAC stopping before forged & subsequent records (including wrong-key spoof), gapped sequence number, stale old-session record / stale TXG / regressing TXG / misplaced `start_block` / garbage tail / oversized `len_blocks` / zero key, slot-reuse refusal at/above durable watermark vs reuse allowed after advance (including `into_writer` recovery), and I/O + precondition error propagation.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS19
 

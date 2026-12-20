@@ -826,6 +826,143 @@ impl IntentLogWriter {
         self.layout.log_blocks().saturating_sub(self.used_blocks)
     }
 
+    /// Initializes a writer positioned after replayed uncheckpointed records so
+    /// their ring slots remain protected from reuse until a TXG commit advances
+    /// the durable watermark past them.
+    ///
+    /// Starts with `key_committed = false` so callers must checkpoint the
+    /// replayed records and commit a fresh session `log_key` via
+    /// [`Self::rotate_and_commit_log_key`] before appending new records (§6.4).
+    pub fn from_replayed_records(
+        layout: PoolLayout,
+        watermark_seq: u64,
+        watermark_head_block: u64,
+        records: &[AppendedRecordMeta],
+    ) -> Result<Self, IntentLogError> {
+        let log_blocks = layout.log_blocks();
+        if watermark_head_block >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: watermark_head_block,
+                log_blocks,
+            });
+        }
+        let mut cursor_block = watermark_head_block;
+        let mut next_seq = watermark_seq;
+        let mut used_blocks = 0u64;
+        let mut in_flight = VecDeque::with_capacity(records.len());
+        for meta in records {
+            if meta.seq != next_seq {
+                return Err(IntentLogError::InvalidWatermark {
+                    seq: meta.seq,
+                    head_block: meta.start_block,
+                });
+            }
+            if meta.start_block != cursor_block {
+                return Err(IntentLogError::StartBlockMismatch {
+                    found: meta.start_block,
+                    expected: cursor_block,
+                });
+            }
+            if meta.len_blocks == 0 {
+                return Err(IntentLogError::InvalidLenBlocks {
+                    len_blocks: 0,
+                    expected: 1,
+                });
+            }
+            used_blocks = used_blocks
+                .checked_add(meta.len_blocks)
+                .filter(|&u| u <= log_blocks)
+                .ok_or(IntentLogError::LogRingFull {
+                    needed_blocks: meta.len_blocks,
+                    free_blocks: log_blocks.saturating_sub(used_blocks),
+                })?;
+            next_seq = next_seq.checked_add(1).ok_or(IntentLogError::SeqOverflow)?;
+            cursor_block = (cursor_block + meta.len_blocks) % log_blocks;
+            in_flight.push_back(*meta);
+        }
+        Ok(Self {
+            layout,
+            log_key: [0u8; LOG_KEY_LEN],
+            key_committed: false,
+            failed: false,
+            watermark_seq,
+            watermark_head_block,
+            write_head_block: cursor_block,
+            next_seq,
+            used_blocks,
+            in_flight,
+        })
+    }
+
+    /// Returns `true` if ring slot `slot` is strictly below the durable watermark
+    /// and may be safely overwritten by a future append.
+    pub fn is_slot_reusable(&self, slot: u64) -> Result<bool, IntentLogError> {
+        let log_blocks = self.layout.log_blocks();
+        if slot >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: slot,
+                log_blocks,
+            });
+        }
+        if self.used_blocks == 0 {
+            return Ok(true);
+        }
+        if self.used_blocks >= log_blocks {
+            return Ok(false);
+        }
+        let wm = self.watermark_head_block;
+        let dist = if slot >= wm {
+            slot - wm
+        } else {
+            log_blocks - (wm - slot)
+        };
+        Ok(dist >= self.used_blocks)
+    }
+
+    /// Verifies that every ring slot in `[start_block, start_block + len_blocks)`
+    /// (wrapping modulo `layout.log_blocks()`) lies strictly below the durable
+    /// watermark and may be safely reused.
+    pub fn check_range_reusable(
+        &self,
+        start_block: u64,
+        len_blocks: u64,
+    ) -> Result<(), IntentLogError> {
+        let log_blocks = self.layout.log_blocks();
+        if start_block >= log_blocks {
+            return Err(IntentLogError::InvalidLogHeadBlock {
+                head: start_block,
+                log_blocks,
+            });
+        }
+        if len_blocks == 0 {
+            return Ok(());
+        }
+        let free_blocks = self.free_blocks();
+        if len_blocks > free_blocks {
+            return Err(IntentLogError::LogRingFull {
+                needed_blocks: len_blocks,
+                free_blocks,
+            });
+        }
+        if self.used_blocks == 0 {
+            return Ok(());
+        }
+        let wm = self.watermark_head_block;
+        let start_dist = if start_block >= wm {
+            start_block - wm
+        } else {
+            log_blocks - (wm - start_block)
+        };
+        let end_dist = start_dist.checked_add(len_blocks);
+        if start_dist < self.used_blocks || end_dist.is_none_or(|e| e > log_blocks) {
+            return Err(IntentLogError::LogRingFull {
+                needed_blocks: len_blocks,
+                free_blocks,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `true` if uncheckpointed records exist at or above `watermark_seq`.
     #[inline]
     pub fn has_uncheckpointed_records(&self) -> bool {
@@ -1098,13 +1235,7 @@ impl IntentLogWriter {
             .ok_or(IntentLogError::SeqOverflow)?;
 
         // Strictly refuse overwriting any block at or past the durable watermark.
-        let free_blocks = self.free_blocks();
-        if total_blocks > free_blocks {
-            return Err(IntentLogError::LogRingFull {
-                needed_blocks: total_blocks,
-                free_blocks,
-            });
-        }
+        self.check_range_reusable(self.write_head_block, total_blocks)?;
 
         let total_bytes = usize::try_from(total_blocks)
             .ok()
