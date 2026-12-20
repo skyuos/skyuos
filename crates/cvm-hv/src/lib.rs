@@ -5,6 +5,7 @@
 pub mod address_space;
 pub mod elf_loader;
 pub mod entry_area;
+pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
