@@ -156,7 +156,21 @@ _Pending._
 
 ## LX19
 
-_Pending._
+- Branch: `gemini/LX19-console-exit-status`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/console.rs`:
+    - Reuses `hv_abi::arena` (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `ConsoleRingHeader` field offsets via `core::mem::offset_of!`) with compile-time power-of-two, alignment, and bounds assertions.
+    - `ConsoleRingWriter`: stateless SPSC producer reading `head`/`tail` via `Acquire` and publishing payload bytes (with ring-capacity and `u32::MAX` cursor wrap-around) before `Release`-storing the new `head`. Partial-writes without overwriting unread bytes when the ring is full, rejects corrupt cursors (`head.wrapping_sub(tail) > CONSOLE_RING_DATA_LEN`) with `FrameError::InvalidState`, supports an optional `notify_mask: Option<u32>` for `VerifiedFrame::dma_notify` (only when bytes are written or exit status is published), and provides once-only `publish_exit_status` / `publish_exit_status_to_frame` (`Release`-storing `exit_status` before `exit_status_valid = 1`).
+    - `init_stdio_fds(fd_table)`: pre-populates `fd 0` (`OfdKind::Stdin`, `OpenFlags::RDONLY`), `fd 1` (`OfdKind::Stdout`, `OpenFlags::WRONLY`), and `fd 2` (`OfdKind::Stderr`, `OpenFlags::WRONLY`) in an empty `FDTable` (`EINVAL` if non-empty, `EMFILE` if `max_fds < 3`).
+    - `sys_read_stdin`: returns `0` EOF on readable `OfdKind::Stdin`, `EBADF` on closed/wrong-mode/non-stdin descriptors, and `EFAULT` on invalid user ranges.
+    - `sys_write_stdio` / `sys_write_stdio_with_preempt` and `sys_writev_stdio` / `sys_writev_stdio_with_preempt` (with `IoVec`, `IOVEC_SIZE = 16`, `UIO_MAXIOV = 1024`): validate writable `OfdKind::Stdout | OfdKind::Stderr`, copy user buffers via `copy_from_user_chunked` (design §4.2 preemption) using bounded heap scratch buffers (`try_reserve_exact`), reserve `Ok(0)` strictly for `len == 0` / empty `iovec` lists, return `Err(Errno::EAGAIN)` on full ring when `O_NONBLOCK` is set, cooperatively notify/unmask/wait/retry (via `on_preempt_point` + `VerifiedFrame::halt_until_event`, propagating `EINTR` with events re-masked) on blocking fds until `tail` advances, map corrupt ring cursors (`FrameError::InvalidState`) to `Errno::EIO`, and match POSIX/Linux short-write behavior on partial fills and post-write faults.
+    - `mask_exit_status`, `sys_exit`, `sys_exit_group` (masking `status & 0xFF`, setting `task.state = TaskState::Exited(code)`, returning `SyscallOutcome::Exit(code)` / `SyscallOutcome::ExitGroup(code)`), plus `sys_exit_init` / `sys_exit_group_init` publishing `init`'s (`tgid == 1`) exit status to `ConsoleRingHeader` exactly once.
+    - Host unit tests over `frame_mock::MockFrame` covering stdio init, stdout/stderr round-trip + notify gating, capacity & `u32::MAX` wrap-around, full-ring backpressure / `O_NONBLOCK` / corrupt `tail` / truncated DMA, `dup`/`close`/stdin EOF/`EBADF`, multi-iovec `writev` with partial fill & faults, exit status masking & once-only `init` publication, and `KernelLoop` end-to-end execution.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod console;` and explicit re-exports.
+- Gotchas:
+  - `hv-abi` does not define an `EV_CONSOLE` bit (`EV_ALL_VALID` is `EV_TIMER | EV_VIRTIO_BLK | EV_VIRTIO_NET | EV_SNAP_DOORBELL`), so `ConsoleRingWriter` takes an optional `notify_mask: Option<u32>` rather than duplicating or inventing a hypercall constant.
+  - `ConsoleRingHeader` in DMA memory is the single source of truth for ring cursors and `exit_status_valid` / `exit_status` (no divergent shadow state).
+  - Scratch buffers for `write`/`writev` are heap-allocated via `try_reserve_exact` (bounded by `CONSOLE_RING_DATA_LEN = 32 KiB` and `UIO_MAXIOV * IOVEC_SIZE = 16 KiB`) rather than placed on the guest kernel stack.
 
 ## IT02
 
