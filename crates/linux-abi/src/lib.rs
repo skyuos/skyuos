@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod errno;
 pub mod frame_alloc;
 pub mod run_loop;
+pub mod scheduler;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
@@ -17,6 +18,11 @@ pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
     PageFaultHandler, RunStopReason, StepOutcome,
+};
+pub use scheduler::{
+    clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,
+    TimerPreemptHandler, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, DEFAULT_QUANTUM_NS,
+    NSEC_PER_SEC,
 };
 pub use syscall::*;
 pub use task::{is_valid_user_asid, Task, TaskId, TaskState};

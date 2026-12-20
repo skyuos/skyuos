@@ -85,7 +85,19 @@ _Pending._
 
 ## LX10
 
-_Pending._
+- Branch: `gemini/LX10-scheduler-timers`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`):
+  - `crates/linux-abi/src/scheduler.rs`:
+    - `NSEC_PER_SEC`, `CLOCK_REALTIME (0)`, `CLOCK_MONOTONIC (1)`, `CLOCK_MONOTONIC_RAW (4)`, and `DEFAULT_QUANTUM_NS (2_000_000)` (2 ms, matching design §4.2 `HOST_QUANTUM`).
+    - `TimeSpec` (`#[repr(C)]`, `tv_sec: i64`, `tv_nsec: i64`) with `ZERO`, `new`, `validate` (`tv_sec >= 0`, `0 <= tv_nsec < 1_000_000_000`, else `Errno::EINVAL`), `is_valid`, `is_zero`, `to_ns_u128` (infallible for valid `TimeSpec`), `to_ns` (`Errno::EOVERFLOW` above `u64::MAX`), `from_ns` (compile-time asserted safe against `i64::MAX`), `from_ns_u128` (`Errno::EOVERFLOW` above `i64::MAX` seconds), and little-endian byte encode/decode helpers.
+    - `clock_gettime(frame, clock_id)` using `VerifiedFrame::wall_clock_ns()` / `VerifiedFrame::monotonic_ns()` and `clock_gettime_with_offset(frame, clock_id, realtime_offset_ns)` saturating negative realtime sums to `TimeSpec::ZERO` (matching `VerifiedFrame::wall_clock_ns`) and keeping sums above `u64::MAX` exact via `i128` -> `u128`; unknown clock IDs return `Errno::EINVAL`.
+    - `Scheduler`: single-vCPU FIFO round-robin run queue (`BTreeMap<TaskId, Task>`, duplicate-free `VecDeque<TaskId>` + `BTreeSet<TaskId>`) and min-deadline sleeper index (`BTreeSet<(u64, TaskId)>` + `BTreeMap<TaskId, u64>`). Implements `new`, `quantum_ns`, `task_count`, `runnable_count`, `sleeper_count`, `earliest_sleep_deadline`, `timer_armed_ns`, `current`, `current_id`, `current_mut`, `task`, `task_mut`, `spawn` (`Errno::EEXIST` on duplicate `TaskId`), `enqueue` (idempotent, cancels sleep, `ESRCH`/`EINVAL` on missing/terminal task), `preempt_current`, `yield_current`, `block_current`, `exit_current`, `remove_task`, `wake_expired`, `pick_next` (arms `min(quantum_deadline, earliest_sleep_deadline)`), `nanosleep` (`SleepOutcome::Immediate` for zero duration or saturated `u64::MAX` clock, `SleepOutcome::Sleeping { deadline_ns }` otherwise, reprograms timer to earliest deadline), `reprogram_timer`, and `run_current`.
+    - `EV_TIMER` preemption: `Scheduler` implements `EventHandler<F>` (waking expired sleepers, reprogramming the timer, and returning `EventDisposition::Preempt` when `EventMask::TIMER` is set), and stateless `TimerPreemptHandler` supports `Scheduler::run_current` when the scheduler owns the running task.
+    - Race-free idle halt (`idle_step`, `idle_halt_until_runnable`): wakes expired sleepers first, checks `deadline > now` before arming `frame.arm_timer(deadline)` so past deadlines never sleep forever, unmasks and re-checks `frame.take_pending_events()` prior to `frame.halt_until_event()`, re-masks immediately on return, drains events, and wakes expired sleepers.
+  - `crates/linux-abi/src/lib.rs`: Exports `pub mod scheduler;` and re-exports scheduler constants, types, and clock helpers.
+- Gotchas:
+  - `VerifiedFrame` exposes `monotonic_ns()` and `wall_clock_ns()` (not `now_ns()`), and has no `disarm_timer()`; `reprogram_timer` clears `timer_armed_ns` logically when no task or sleeper remains.
+  - `wake_expired` always runs before `reprogram_timer` in `pick_next` and `Scheduler::handle_events` so remaining sleepers strictly satisfy `deadline > now_ns` and cannot spin-retrigger `EV_TIMER`.
 
 ## LX18
 
