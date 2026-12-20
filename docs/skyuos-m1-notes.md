@@ -83,7 +83,19 @@ _Pending._
 
 ## FS06
 
-_Pending._
+- Branch: `gemini/FS06-block-cache`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, zero external deps):
+  - `src/cache.rs`: fixed-capacity `BlockCache` backed by flat boxed slices (`SlotMeta`, 4 KiB block buffers, free-slot stack, and power-of-two open-addressed hash table with load factor `<= 0.5` and backward-shift deletion) allocated once at `BlockCache::new(capacity)` for zero post-init heap allocation.
+  - Public types: `CacheError` (`ZeroCapacity`, `CacheFullAllPinned`, `NotFound`, `AlreadyPinned`, `NotPinned`, `EntryPinned`, `NeedsWriteback`) with `core::fmt::Display`, `EvictedEntry { key, dirty }`, `CacheStats { hits, misses, evictions }`, and `DirtyKeys<'a>`.
+  - API: `new`, `capacity`, `len`, `is_empty`, `contains`, `get`, `get_mut_dirty`, `pin` (multiple concurrent pins with `checked_add`), `unpin`, `mark_clean`, `is_dirty`, `pin_count`, `insert` (with caller-supplied `evicted_dirty_out: Option<&mut [u8; BLOCK_SIZE]>` copied only on dirty eviction; returns `CacheError::NeedsWriteback` without mutating cache state if the selected victim is dirty and no buffer was supplied), `dirty_keys`, `invalidate`, `clear_unpinned`, `stats`, and `reset_stats`.
+  - Unit tests cover zero-capacity rejection, insert/hit/miss/update/invalidate, wrap-around hash collisions and backward-shift deletion, deterministic second-chance Clock eviction order, multi-pin protection/`CacheFullAllPinned`/`clear_unpinned`, dirty tracking, output-buffer preservation, `NeedsWriteback` atomic refusal/retry, `Display` formatting, and a 500-key churn test against a reference `BTreeMap`.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS07
 
