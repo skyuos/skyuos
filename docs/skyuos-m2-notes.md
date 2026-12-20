@@ -56,7 +56,19 @@ _Pending._
 
 ## HV03
 
-_Pending._
+- Branch: `gemini/HV03-page-table-core`
+- Scope:
+  - `crates/cvm-hv/Cargo.toml`: adds `hv-abi = { path = "../hv-abi" }`.
+  - `crates/cvm-hv/src/page_table.rs` (re-exported via `pub mod page_table; pub use page_table::*;` in `crates/cvm-hv/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`):
+    - `PageTableMemory` trait (`alloc_zeroed_frame`, `free_frame`, `read_entry`, `write_entry`) and `FrameId = u64` alias so host tests run with zero `unsafe` while bare-metal `HV04`–`HV13` plug in direct-mapped physical frames.
+    - x86-64 PTE bit constants (`PTE_PRESENT`, `PTE_WRITABLE`, `PTE_USER`, `PTE_WRITE_THROUGH`, `PTE_CACHE_DISABLE`, `PTE_ACCESSED`, `PTE_DIRTY`, `PTE_HUGE`, `PTE_GLOBAL`, `PTE_NX`, `PTE_ADDR_MASK`), VA index helpers (`pml4_index`, `pdpt_index`, `pd_index`, `pt_index`), `PageTableEntry` wrapper, and encoders (`encode_user_leaf_4k`, `encode_static_leaf_2m`, `encode_intermediate`).
+    - `PtQuota` (`used_frames`, `limit_frames`, `remaining_frames`, `charge`, saturating `credit`) and `QuotaTrackedMem` adapter wrapping any `PageTableMemory` with rollback on backend `Enomem`.
+    - `PageTableRoot` operations: `map_4k` (bottom-up commit, rollback on error/`Enomem`, rejects `HUGE` and supervisor entries), `protect_4k` (updates only `WRITABLE`/`NX`, preserves GPA and accessed/dirty bits, returns `Ok(false)` on no-op), `unmap_4k` (reclaims empty `PT`/`PD`/`PDPT` bottom-up, unlinking parent before freeing frame), `unmap_range_bounded` (capped at `MMU_WORK_BUDGET = 64`, 1 unit per absent `PML4E`/`PDPTE`/`PDE` skipped or leaf slot examined, pre-scan `Einval` returns `done = 0, resume_vaddr = 0`), `map_static_2m` (kernel & user 2 MiB leaves, rejects overwriting a non-huge `PT` pointer or descending a user mapping into a supervisor parent), `translate` (4 KiB and 2 MiB leaves), and `is_table_empty`.
+    - Protection note: `ProtFlags::NONE` is rejected with `HvStatus::Einval` on `map_4k`, `protect_4k`, and `map_static_2m` (since present x86-64 leaves are implicitly readable; remove mappings with `unmap_4k`/`unmap_range_bounded`).
+  - Host unit tests (`MockPtMem`) covering index/encoding helpers, full round-trip + reclamation, validation & huge/supervisor collisions, quota exhaustion rollback, dense 100-page bounded unmap with budget clamping, sparse multi-GiB/TiB skipping, pre-scan `Einval` edge cases, kernel/user 2 MiB static mappings, and `QuotaTrackedMem`.
+- Gotchas:
+  - `map_4k` and `map_static_2m` validate all levels and allocate needed frames before mutating any parent entry, then link bottom-up so failure never leaves dangling or partially initialized tables.
+  - `unmap_range_bounded` reclaims emptied tables on loop exit including when stopping early on mid-scan `Einval`, and uses `next_boundary(vaddr, span).min(end_vaddr)` to avoid overflow near `USER_VA_LIMIT`.
 
 ## HV04
 
