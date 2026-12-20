@@ -376,7 +376,7 @@ pub trait VerifiedFrame {
 
 #### `BootInfo` Page Layout (4,096 Bytes, `align(4096)`)
 
-Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_shift < 64`, `init_cmdline_len <= 512`, `0 < ram_len <= USER_VA_LIMIT` (page-aligned), page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` with `vcpu_shared_state_gpa + 64 <= ram_len` outside `user_untyped` and `dma_arena`.
+Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_mult != 0`, `tsc_shift < 64`, `init_cmdline_len <= 512`, `0 < ram_len <= USER_VA_LIMIT` (page-aligned), page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_base` 2 MiB-aligned, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` with `vcpu_shared_state_gpa + 64 <= ram_len` outside `user_untyped` and `dma_arena`.
 
 | Offset | Field | Type | Notes |
 | :--- | :--- | :--- | :--- |
@@ -386,7 +386,7 @@ Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic =
 | `16` | `ram_len` | `u64` | Total guest GPA RAM length (page-aligned) |
 | `24` | `kernel_typed_base` | `u64` | Base GPA of `[KERNEL_TYPED_MEM]` |
 | `32` | `kernel_typed_len` | `u64` | Length of `[KERNEL_TYPED_MEM]` |
-| `40` | `dma_arena_base` | `u64` | Base GPA of `[STATIC_DMA_ARENA]` |
+| `40` | `dma_arena_base` | `u64` | Base GPA of `[STATIC_DMA_ARENA]` (2 MiB-aligned for §7.3 leaf mapping) |
 | `48` | `dma_arena_len` | `u64` | Must equal `16 MiB` (`0x0100_0000`) |
 | `56` | `user_untyped_base` | `u64` | Base GPA of `[USER_AND_CACHE_UNTYPED]` |
 | `64` | `user_untyped_len` | `u64` | Length of `[USER_AND_CACHE_UNTYPED]` |
@@ -399,7 +399,7 @@ Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic =
 | `94` | `ext_mss` | `u16` | External TCP MSS (`1..=ext_mtu - 40`) |
 | `96` | `blk_capacity_sectors` | `u64` | `virtio-blk` capacity in 512-byte sectors |
 | `104` | `hold_reserve_blocks` | `u64` | Snapshot hold reserve cap (§6.3) |
-| `112` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier |
+| `112` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier (nonzero) |
 | `116` | `tsc_shift` | `u32` | Right-shift exponent (`< 64`) |
 | `120` | `tsc_khz` | `u64` | Nominal TSC frequency in kHz |
 | `128` | `init_cmdline_len` | `u32` | Valid bytes in `init_cmdline` (`0..=512`) |

@@ -4,7 +4,7 @@
 //! Settled in `WS05-hv-abi-shared-pages` (design §3.1, §4.2, §5).
 
 use crate::arena::STATIC_DMA_ARENA_SIZE;
-use crate::hypercall::{PAGE_SIZE, USER_VA_LIMIT};
+use crate::hypercall::{LARGE_PAGE_SIZE, PAGE_SIZE, USER_VA_LIMIT};
 
 /// Guest monotonic timer expired (`HvCall::SetTimer`).
 pub const EV_TIMER: u32 = 1 << 0;
@@ -127,19 +127,23 @@ pub enum BootInfoError {
     InvalidMtu,
     /// `ext_mss` is `0` or exceeds `ext_mtu - 40`.
     InvalidMss,
+    /// `tsc_mult` is `0`.
+    InvalidTscMult,
     /// `tsc_shift` is `>= 64`.
     InvalidTscShift,
     /// `init_cmdline_len` exceeds [`INIT_CMDLINE_MAX`], or trailing bytes are nonzero.
     InvalidCmdline,
-    /// `ram_len` is zero or not 4 KiB page-aligned.
+    /// `ram_len` is zero, not 4 KiB page-aligned, or exceeds [`USER_VA_LIMIT`].
     InvalidRamLen,
-    /// A memory segment is empty, misaligned, overflows, or extends past `ram_len`.
+    /// A memory segment is empty, misaligned (including `dma_arena_base` not 2 MiB-aligned),
+    /// overflows, or extends past `ram_len`.
     InvalidSegmentBounds,
     /// `dma_arena_len` does not equal [`STATIC_DMA_ARENA_SIZE`].
     InvalidDmaArenaSize,
     /// Two of the three static GPA segments overlap.
     OverlappingSegments,
-    /// `vcpu_shared_state_gpa` is misaligned, overflows, or overlaps `user_untyped` / `dma_arena`.
+    /// `vcpu_shared_state_gpa` is misaligned, overflows, extends past `ram_len`, or overlaps
+    /// `user_untyped` / `dma_arena`.
     InvalidSharedStateGpa,
 }
 
@@ -267,6 +271,9 @@ impl BootInfo {
         if self.ext_mss == 0 || self.ext_mss > self.ext_mtu.saturating_sub(IPV4_TCP_HEADER_LEN) {
             return Err(BootInfoError::InvalidMss);
         }
+        if self.tsc_mult == 0 {
+            return Err(BootInfoError::InvalidTscMult);
+        }
         if self.tsc_shift >= 64 {
             return Err(BootInfoError::InvalidTscShift);
         }
@@ -292,6 +299,9 @@ impl BootInfo {
         let user_end =
             validate_segment(self.user_untyped_base, self.user_untyped_len, self.ram_len)?;
 
+        if !self.dma_arena_base.is_multiple_of(LARGE_PAGE_SIZE) {
+            return Err(BootInfoError::InvalidSegmentBounds);
+        }
         if self.dma_arena_len != STATIC_DMA_ARENA_SIZE as u64 {
             return Err(BootInfoError::InvalidDmaArenaSize);
         }
@@ -587,6 +597,12 @@ mod tests {
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidMss));
 
         let mut bi = base;
+        bi.tsc_mult = 0;
+        bi.tsc_shift = 1;
+        bi.tsc_khz = 2_000_000;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidTscMult));
+
+        let mut bi = base;
         bi.tsc_shift = 64;
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidTscShift));
 
@@ -618,12 +634,19 @@ mod tests {
         bi.user_untyped_len += 4096;
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidSegmentBounds));
 
+        // 4 KiB-aligned but not 2 MiB-aligned dma_arena_base is rejected.
+        let mut bi = base;
+        bi.dma_arena_base = 16 * 1024 * 1024 + PAGE_SIZE;
+        bi.user_untyped_base = bi.dma_arena_base + bi.dma_arena_len;
+        bi.user_untyped_len = bi.ram_len - bi.user_untyped_base;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidSegmentBounds));
+
         let mut bi = base;
         bi.dma_arena_len -= 4096;
         assert_eq!(bi.validate(), Err(BootInfoError::InvalidDmaArenaSize));
 
         let mut bi = base;
-        bi.dma_arena_base = bi.kernel_typed_len - 4096;
+        bi.dma_arena_base = bi.kernel_typed_len - LARGE_PAGE_SIZE;
         assert_eq!(bi.validate(), Err(BootInfoError::OverlappingSegments));
 
         let mut bi = base;
