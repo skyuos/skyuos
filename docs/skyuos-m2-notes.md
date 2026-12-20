@@ -84,7 +84,20 @@ _Pending._
 
 ## HV04
 
-_Pending._
+- Branch: `gemini/HV04-entry-area-core-roots`
+- Scope:
+  - `crates/cvm-hv/src/entry_area.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`):
+    - Fixed `ENTRY_AREA_VA = 0xFFFF_FFFF_C000_0000` (top 2 GiB, sign-extended 32-bit absolute addressing, 2 MiB-aligned, `PML4[511]` / `PDPT[511]` / `PD[0]`), total span `0x23000` (140 KiB, fits in a single `PT` frame).
+    - Page layout: `+0x0000` trampoline (`R-X`), `+0x1000` GDT+TSS (`R--`, `NX`), `+0x2000` 256-entry IDT (`R--`, `NX`), `+0x3000` `TrampolineMeta` (`RW-`, `NX`), unmapped 4 KiB guard pages preceding every stack plus a trailing guard, and six 16 KiB `RW-`/`NX` stacks (`SYSCALL`, `IST_NMI = 1`, `IST_DB = 2`, `IST_DF = 3`, `IST_MC = 4`, `IST_VC_VE = 5`). All remaining `PT` slots (`35..512`) are unmapped.
+    - Pure safe byte-exact descriptor encoders: `Gdt` (56 B, `SYSRET` selector offsets `USER_DATA = 0x1B` at `STAR[63:48] + 8` and `USER_CODE64 = 0x23` at `STAR[63:48] + 16`, `A = 1` pre-set on code/data descriptors, 16-byte TSS descriptor at `0x28..0x38`), `Tss64` (104 B, no `#[repr(packed)]`, `rsp0` + 5 IST tops 16-byte aligned, `iomap_base = 104`), `IdtEntry` (16 B) & `Idt` (`[IdtEntry; 256]` = 4096 B, mapping `#DB -> IST_DB`, `#NMI -> IST_NMI`, `#DF -> IST_DF`, `#MC -> IST_MC`, `#VE/#VC -> IST_VC_VE`), `TrampolineMeta` (`#[repr(C, align(64))]`, 64 B), and `DescriptorTablePointer` (10 B).
+    - `EntryAreaFrames` validation (4 KiB-aligned, 52-bit-bounded, pairwise disjoint), `encode_supervisor_leaf_4k` (rejects `W+X`), `build_entry_area_pdpt` (rollback on error/`Enomem` and table-frame aliasing checks), `link_entry_area` (for `HV08` to share core `c`'s `PDPT` at `PML4[511]` across every root pinned to core `c`), `build_entry_area_tables`, and `verify_entry_area_invariants` (checks `U/S = 0`, zero `W+X`, exact `R-X`/`R--`/`RW-` permissions, and all guards/padding absent).
+  - `crates/cvm-hv/src/gdt_idt.rs` (bare-metal `x86_64-unknown-none` only): minimal `unsafe` helpers for `enable_nxe` (`IA32_EFER.NXE`), `read_cr3`/`write_cr3`, `lgdt`, `lidt`, `ltr`, `reload_segments`, and `load_core_tables`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: builds core 0's `EntryArea`, links the boot 1 GiB identity `PDPT` (`U/S = 0`) into `hv_cr3[0]`, verifies `verify_entry_area_invariants` on `hv_cr3[0]`, enables `IA32_EFER.NXE`, loads `hv_cr3[0]`, executes `load_core_tables` (switching `GDTR` and `IDTR` onto `ENTRY_AREA_VA`), reads back `TrampolineMeta` via `ENTRY_AREA_META_VA`, prints both `BOOT_BANNER` and `cvm-hv: entry area core 0 ok`, and exits QEMU with code `33`.
+  - `scripts/run-qemu-hv.sh`: verifies both `BOOT_BANNER` and `cvm-hv: entry area core 0 ok` on QEMU exit code `33`.
+- Gotchas:
+  - A full 256-entry 64-bit IDT is exactly `256 * 16 = 4096` bytes, so GDT+TSS (`+0x1000`) and IDT (`+0x2000`) occupy two separate supervisor-only `R--` pages rather than one.
+  - `IA32_EFER.NXE` (bit 11) must be enabled before loading any `CR3` containing `PTE_NX` entries to avoid `#PF(RSVD)`.
+  - `ltr` writes the TSS descriptor Busy bit (`0x9 -> 0xB`), so `load_core_tables` executes `ltr` against the writable direct-map GDT alias and then switches `GDTR` to the read-only `ENTRY_AREA_GDT_VA` mapping (with `A = 1` pre-set on code/data descriptors).
 
 ## HV05
 

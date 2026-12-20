@@ -2,6 +2,9 @@
 
 #![no_std]
 
+pub mod entry_area;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod gdt_idt;
 pub mod page_table;
 pub mod partition_map;
 pub mod serial;
@@ -26,6 +29,10 @@ pub const EXIT_FAILURE: u32 = 0x11;
 
 /// Serial banner printed once 64-bit long-mode boot completes.
 pub const BOOT_BANNER: &str = "cvm-hv: PVH boot ok (64-bit long mode)";
+
+/// Serial banner printed once core 0's entry area, `hv_cr3[0]`, and GDT/IDT/TSS
+/// are loaded and verified.
+pub const ENTRY_AREA_BANNER: &str = "cvm-hv: entry area core 0 ok";
 
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
