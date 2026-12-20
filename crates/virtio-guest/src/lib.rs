@@ -4,9 +4,18 @@
 #![forbid(unsafe_code)]
 
 pub mod event_idx;
+pub mod net;
 pub mod split_ring;
 
 pub use event_idx::{need_event, HaltCheck};
+pub use net::{
+    NetError, NetTokenPool, RxFillOutcome, RxFrame, RxToken, SlotState, TxSubmission,
+    VirtioNetDevice, VirtioNetHdr, MIN_IPV4_TCP_HDR_LEN, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS,
+    NET_TOKEN_BUF_SIZE, NET_TX_SLOTS, REQUIRED_NET_OFFLOAD_FEATURES, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_F_RSC_INFO, VIRTIO_NET_HDR_GSO_ECN,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN,
+};
 pub use split_ring::{
     negotiate_blk_features, negotiate_net_features, Desc, SplitRing, UsedElem, VirtioError,
     AVAIL_FLAGS_OFFSET, AVAIL_IDX_OFFSET, AVAIL_OFFSET, AVAIL_RING_OFFSET, AVAIL_SIZE,
