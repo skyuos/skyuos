@@ -514,21 +514,22 @@ mod tests {
 
             let mut saw_a = false;
             let mut saw_b = false;
+            let mut bad = None;
             for _ in 0..100_000 {
                 // SAFETY: `state` stays alive for the scope and is accessed solely via atomics.
                 let snap = unsafe { read_time_snapshot(ptr as *mut VcpuSharedState) };
-                assert!(
-                    snap == PAIR_A || snap == PAIR_B,
-                    "observed torn seqlock snapshot: {snap:?}"
-                );
                 if snap == PAIR_A {
                     saw_a = true;
-                } else {
+                } else if snap == PAIR_B {
                     saw_b = true;
+                } else {
+                    bad = Some(snap);
+                    break;
                 }
             }
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
             writer.join().unwrap();
+            assert_eq!(bad, None, "observed torn seqlock snapshot: {bad:?}");
             let _ = (saw_a, saw_b);
         });
     }
