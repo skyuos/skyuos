@@ -140,7 +140,30 @@ _Pending._
 
 ## HV06
 
-_Pending._
+- Branch: `gemini/HV06-syscall-trampoline`
+- Scope:
+  - `crates/cvm-hv/src/entry_area.rs`: updated `SYSRET_STAR_USER_BASE` from `0x10` to `0x13` (`0x10 | 3`) and updated its const assertions and unit test so 64-bit `SYSRETQ` loads `SS = 0x13 + 8 = 0x1B` and `CS = 0x13 + 16 = 0x23` with RPL `3` on both Intel and AMD SEV-SNP.
+  - `crates/cvm-hv/src/syscall.rs` (exported as `pub mod syscall;` in `crates/cvm-hv/src/lib.rs`):
+    - MSR constants (`IA32_EFER_MSR = 0xC000_0080`, `IA32_STAR_MSR = 0xC000_0081`, `IA32_LSTAR_MSR = 0xC000_0082`, `IA32_FMASK_MSR = 0xC000_0084`), `EFER_SCE` (`1 << 0`), `EFER_NXE` (`1 << 11`), `RFLAGS_*` bits, `SYSCALL_FMASK` (`TF | IF | DF | NT | AC = 0x0004_4700`), `RFLAGS_SYSRET_FORBIDDEN_MASK` (`TF | IOPL | NT | RF | AC = 0x0005_7100`), `RFLAGS_SANITIZE_FORCE_MASK` (`IF | ALWAYS_1 = 0x202`), and `DEFAULT_IA32_STAR` (`0x0013_0008_0000_0000`).
+    - Pure helpers: `star_value(hv_code_sel, user_data_sel)` and `validate_star_for_hv04(star)` enforcing `HV04`'s exact GDT selectors including RPL `3` in `STAR[63:48]`, `enable_efer_sce`, `apply_fmask`, `validate_lstar`, `validate_sysret_frame(rip, rflags)`, `sanitize_sysret_rflags(rflags)`, `classify_sysret_return(rip, rflags)` (`SysretFast` | `IretqSanitized` | `FaultPartition`), and `validate_iretq_frame(frame)`.
+    - `TrampolineMeta` and trampoline stack reload offsets derived via `core::mem::offset_of!` (`META_OFF_*`, `STACK_OFF_REGS_RCX`, `STACK_OFF_REGS_R11`, `STACK_OFF_GUEST_CR3`, `STACK_OFF_GUEST_RSP`) and passed as `const` operands into `global_asm!`.
+    - ABI dispatch types matching `hv-abi` §3.2: `HypercallRegs` (72 B: `rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11`), `HypercallResult` (32 B: `rax, rdx, rsi, rdi`), `HypercallHandler`, `BadRipFaultHandler`, `IretqFrame` (40 B), `default_syscall_handler` (`HvStatus::Enosys`), `default_bad_rip_fault_handler` (non-panicking), `register_hypercall_handler` / `clear_hypercall_handler`, `register_bad_rip_fault_handler` / `clear_bad_rip_fault_handler`, `handle_bad_rip_fault`, `dispatch_hypercall_with`, `dispatch_hypercall`, and C-ABI `cvm_hv_syscall_dispatch`.
+    - Bare-metal `x86_64-unknown-none` module `arch`:
+      - No-`SWAPGS` `SYSCALL`/`SYSRETQ` trampoline (fits inside the 4 KiB `R-X` page at `ENTRY_AREA_TRAMPOLINE_VA`, unused bytes padded with `0xCC` `INT3`): saves guest `RSP` into `TrampolineMeta.saved_guest_rsp`, switches to `SYSCALL_STACK_TOP_VA`, saves guest `RAX`/`CR3`, switches `CR3` to `hv_cr3[c]`, transfers state onto `hv_stack_top`, scrubs entry-stack and metadata scratch slots immediately, invokes `cvm_hv_syscall_dispatch`, and checks §3.3 safe-return rules before switching `CR3` or restoring guest `RSP`:
+        - Valid user `RIP < USER_VA_LIMIT` + valid `RFLAGS` -> fast `SYSRETQ` (zeroing `R8`/`R9`/`R10`).
+        - Valid user `RIP < USER_VA_LIMIT` + disallowed `RFLAGS` -> sanitizes `RFLAGS` (`(rflags & !0x57100) | 0x202`), stages a 5-qword `IRETQ` frame on `SYSCALL_STACK_TOP_VA` (mapped across the `CR3` switch), restores `HypercallResult` and `guest_cr3`, zeroes `R8`/`R9`/`R10`, and executes `IRETQ` without panicking `cvm-hv`.
+        - Non-canonical or `>= USER_VA_LIMIT` `RIP` -> invokes non-panicking `bad_rip_fault_entry(rip, rflags)` (calls `handle_bad_rip_fault` and halts cleanly; `HV10`/`HV11` will wire partition termination and rescheduling).
+      - `rdmsr`, `wrmsr`, `trampoline_bytes`, `install_trampoline` (pads with `0xCC`, patches indirect dispatch and bad-`RIP` slots), `configure_syscall_msrs`, and `iretq_resume` (initial-entry / non-GPR-preserving validated CPL3 primitive enforcing `CS=0x23`/`SS=0x1B`/canonical `RIP < USER_VA_LIMIT`/`IF=1`/`IOPL=0`/`NT=0` and allowing hardware-pushed `RF`/`TF`/`AC`; returns `HvStatus::Einval` instead of panicking; for full-context resume, `HV10` stages the 5-qword frame and restores GPRs + `iretq` in one asm tail).
+  - `crates/cvm-hv/src/gdt_idt.rs`: reuses `IA32_EFER_MSR` and `EFER_NXE` from `crate::syscall`.
+  - `crates/cvm-hv/src/lib.rs`: exports `syscall` and defines `SYSCALL_BANNER` (`"cvm-hv: syscall trampoline ok"`).
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: installs core 0's trampoline into `frames.trampoline_hpa`, configures and reads back all 4 MSRs, sanity-checks `dispatch_hypercall` (`Enosys`) and `validate_sysret_frame`, prints `cvm-hv: syscall trampoline ok`, and notes that `hv_stack_top = __boot_stack_top` is boot-smoke only (replaced before CPL3 entry in `HV09`).
+  - `docs/skyuos-design.md` §3.3: updated `IA32_FMASK` sentence to include `NT`.
+  - `scripts/run-qemu-hv.sh`: supports optional `--release` flag (rejecting unknown arguments), asserts `SYSCALL_BANNER` alongside `BOOT_BANNER` and `ENTRY_AREA_BANNER` on QEMU exit code `33`.
+  - Host unit tests (10 tests in `syscall::tests`): MSR constants, AMD/Intel `STAR` selector arithmetic (`0x0013_0008_0000_0000`), `SFMASK` (`TF|IF|DF|NT|AC`)/`EFER.SCE`, `validate_sysret_frame` boundaries, `classify_sysret_return` slow-path sanitization & bad-`RIP` fault classification, non-panicking `bad_rip_fault_handler` lifecycle, `validate_iretq_frame`, `validate_lstar`, `TrampolineMeta`/stack offsets & abs32 addressing, struct layouts, and hypercall dispatch plumbing / default `Enosys`.
+- Gotchas:
+  - Keep `cvm_hv_syscall_dispatch_slot` and `cvm_hv_syscall_bad_rip_slot` inside the copied 4 KiB trampoline page so `call qword ptr [rip + ...]` stays valid regardless of the distance between `ENTRY_AREA_TRAMPOLINE_VA` (`0xFFFF_FFFF_C000_0000`) and `cvm-hv` `.text` (`0x200000`).
+  - `SYSRET_STAR_USER_BASE` must carry RPL `3` (`0x13`, not `0x10`) because AMD 64-bit `SYSRET` adds `8` without OR-ing RPL `3` while QEMU TCG ORs `3` in (masking the bug in CI).
+  - Live CPL3 `SYSCALL`/`SYSRETQ` and `IRETQ` slow-path round-trip execution, dedicated per-core `hv_stack_top`, `hv`-stack register scrub, PCID no-flush, and Spectre entry mitigations wait for `HV08`/`HV09`/`HV10`.
 
 ## HV07
 

@@ -6,7 +6,25 @@ LINKER_SCRIPT="${REPO_ROOT}/crates/cvm-hv/linker.ld"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_BANNER="cvm-hv: PVH boot ok (64-bit long mode)"
 EXPECTED_ENTRY_AREA_BANNER="cvm-hv: entry area core 0 ok"
+EXPECTED_SYSCALL_BANNER="cvm-hv: syscall trampoline ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
+
+PROFILE="debug"
+CARGO_PROFILE_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release)
+      PROFILE="release"
+      CARGO_PROFILE_ARGS=(--release)
+      shift
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      echo "usage: $0 [--release]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
   export CARGO_TARGET_DIR="${PWD}/${CARGO_TARGET_DIR}"
@@ -34,12 +52,13 @@ cargo rustc \
   -p cvm-hv \
   --target x86_64-unknown-none \
   --bin cvm-hv \
+  "${CARGO_PROFILE_ARGS[@]}" \
   -- \
   -C relocation-model=static \
   -C link-arg=-T"${LINKER_SCRIPT}" \
   -C link-arg=-no-pie
 
-KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/debug/cvm-hv"
+KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/cvm-hv"
 if [[ ! -f "${KERNEL_ELF}" ]]; then
   echo "error: built kernel ELF not found at ${KERNEL_ELF}" >&2
   exit 1
@@ -145,4 +164,9 @@ if ! grep -qF "${EXPECTED_ENTRY_AREA_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04 QEMU PVH boot + entry area check passed (exit=${QEMU_EXIT})."
+if ! grep -qF "${EXPECTED_SYSCALL_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_SYSCALL_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06 QEMU PVH boot + entry area + syscall check passed (${PROFILE}, exit=${QEMU_EXIT})."

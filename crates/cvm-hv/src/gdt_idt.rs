@@ -4,12 +4,7 @@
 #![cfg(all(target_arch = "x86_64", target_os = "none"))]
 
 use crate::entry_area::DescriptorTablePointer;
-
-/// Model-Specific Register address for `IA32_EFER`.
-const IA32_EFER_MSR: u32 = 0xC000_0080;
-
-/// `IA32_EFER.NXE` (bit 11): enables bit 63 (`PTE_NX`) in x86-64 page tables.
-const EFER_NXE: u64 = 1 << 11;
+use crate::syscall::{EFER_NXE, IA32_EFER_MSR};
 
 /// Enables `IA32_EFER.NXE` so page-table entries with [`crate::PTE_NX`] are
 /// architecturally valid rather than triggering `#PF` with `RSVD = 1`.
