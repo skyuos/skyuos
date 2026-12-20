@@ -116,6 +116,26 @@ General-purpose hypervisors (KVM + QEMU/Firecracker) exceed 100,000 LoC largely 
 | **Interrupts & Timers** | Virtual Local APIC, IOAPIC, 8259 PIC, PIT/HPET, MSI-X tables, IRR/ISR priority matrices. | **\~200 LoC Shared Event Page:** One 64-byte `VcpuSharedState` struct per vCPU (`pending_events`, `evt_masked`, `poll_active`): one per agent partition, and one per Partition 0 worker core. | Guest masks events during syscalls via a 1-cycle memory write; `cvm-hv` elides the doorbell IPI to a Partition 0 worker whose `poll_active == 1` (§7.1). Masking defers guest event delivery only; the `cvm-hv` host quantum still preempts (§4.2). |
 | **Host Physical Memory & SMP** | Dynamic `memslot` interval trees, cross-core page-table locks, TLB shootdown IPI storms. | **\~350 LoC Static HPA Slices & Share-Nothing Cores:** Partition $i$ owns `[base_hpa_i, base_hpa_i + len_i)` pinned to one physical core's scheduler pool. | `GPA -> HPA` is `base_hpa_i + gpa`; zero cross-core locks or IPI shootdown proofs inside `cvm-hv`. |
 
+#### `VcpuSharedState` Layout (64 Bytes, `align(64)`)
+
+Defined in `crates/hv-abi` (`shared.rs`). Event bits in `pending_events` (`u32`): `EV_TIMER = 1 << 0`, `EV_VIRTIO_BLK = 1 << 1`, `EV_VIRTIO_NET = 1 << 2`, `EV_SNAP_DOORBELL = 1 << 3` (`EV_ALL_VALID = 0x0F`).
+
+| Offset | Field | Type | Notes |
+| :--- | :--- | :--- | :--- |
+| `0` | `pending_events` | `u32` | Atomic event bitmask (`EV_*`) |
+| `4` | `evt_masked` | `u32` | Nonzero masks guest delivery (not the host quantum) |
+| `8` | `poll_active` | `u32` | Nonzero lets `cvm-hv` elide doorbell IPIs to a Partition 0 worker |
+| `12` | `reserved0` | `u32` | Must be `0` |
+| `16` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier |
+| `20` | `tsc_shift` | `u32` | Right-shift exponent (`< 64`) |
+| `24` | `tsc_epoch_raw` | `u64` | Raw `RDTSC` at `monotonic_epoch_ns` |
+| `32` | `monotonic_epoch_ns` | `u64` | Monotonic baseline in nanoseconds |
+| `40` | `wall_offset_ns` | `i64` | Signed offset from monotonic to wall-clock ns |
+| `48` | `seq` | `u32` | Seqlock counter for time-parameter updates |
+| `52` | `reserved1` | `[u32; 3]` | Must be `0` |
+
+Monotonic time is computed with overflow-safe `u128` arithmetic: `monotonic_epoch_ns + (((tsc.saturating_sub(tsc_epoch_raw) as u128) * tsc_mult as u128) >> tsc_shift)`, returning `None` if `tsc_shift >= 64` or the result overflows `u64`.
+
 ### 3.2 The 8-Hypercall Guest-to-Hypervisor ABI (With Batching)
 
 All interactions between an agent partition's `ostd-hv` frame (`ASID 0`) and `cvm-hv` occur through eight deterministic hypercalls:
@@ -221,7 +241,24 @@ Narrow arguments (`u16`/`u32`) are zero-extended; nonzero upper bits or nonzero 
 * **`MmuOp.flags` bit layout (`u32`):** bits `0..3` hold `ProtFlags` (`READ = 1 << 0`, `WRITE = 1 << 1`, `EXEC = 1 << 2`, `NONE = 0`); bits `8..10` hold `MmuOpKind` (`Map = 1`, `Unmap = 2`, `Protect = 3`); all other bits and `MmuOp.pad` must be `0`. `vaddr` must be 4 KiB-aligned and `< USER_VA_LIMIT`; `Unmap` requires `gpa == 0` and `prot == 0`; `Map` and `Protect` require a 4 KiB-aligned `gpa`.
 * **`UserRegs` and `UserExitInfo`:** `UserRegs` (`#[repr(C)]`, 160 bytes) stores all 16 GPRs (`rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15`) followed by `rip`, `rflags`, `fs_base`, and `gs_base` (20 `u64` fields). `UserExitInfo` (`#[repr(C)]`, 24 bytes) carries `reason: u32` (`UserExitReason`: `Syscall = 0`, `PageFault = 1`, `Exception = 2`, `PendingEvent = 3`), `vector: u32`, `fault_addr: u64`, and `error_code: u64`.
 
-**Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate, small privileged interface that `cvm-hv` accepts only when the caller is Partition 0. It covers three operations: requesting attestation reports (§8.1), injecting event bits into an agent's `VcpuSharedState`, and submitting `L0_SWIOTLB` bounce I/O. No agent can reach it.
+**Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate privileged interface starting at `P0_CALL_BASE = 0x0100` (disjoint from `0..=7`) that `cvm-hv` accepts only when the caller is Partition 0. Partition 0 is additionally permitted to invoke `HvCall::SetTimer` (`5`) and `HvCall::PollOrHalt` (`6`), while agent-only calls (`0..=4`, `7`) are rejected with `EPERM` when invoked by Partition 0. Conversely, any agent call with `RAX >= P0_CALL_BASE` (`0x0100`) is rejected uniformly with `EPERM` **before** feature-gated decoding of `0x0106`, so an agent cannot probe whether `test-console` is enabled. The Partition 0 interface uses the same `SYSCALL` input register convention (`RAX = call_nr`, `RDI = arg0`, `RSI = arg1`, `RDX = arg2`, `R10 = 0`; narrow `u16`/`u32` args zero-extended, unused regs `0`, unknown call numbers `ENOSYS`).
+
+| Call (`RAX`) | `RDI` (`arg0`) | `RSI` (`arg1`) | `RDX` (`arg2`) | `RDX` output on `Ok` |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x0100` `GetAttestationReport` | `req_gpa: u64` | `resp_gpa: u64` | `resp_cap: u32` | bytes written (`header + evidence_len`) |
+| `0x0101` `InjectAgentEvent` | `target_partition: u16` | `event_mask: u32` | `0` | `0` |
+| `0x0102` `BounceIoSubmit` | `desc_gpa: u64` | `count: u16` | `0` | accepted descriptor count |
+| `0x0103` `BounceIoPoll` | `comp_gpa: u64` | `cap: u16` | `0` | completions written |
+| `0x0104` `PollSnapCommitAcks` | `out_gpa: u64` | `cap: u16` | `0` | notices written |
+| `0x0105` `PartitionControl` | `target_partition: u16` | `op: PartitionOp (u16)` | `arg_gpa: u64` | `PartitionState` for `QueryState`, else `0` |
+| `0x0106` `ConsoleWrite` (`test-console` only) | `agent_partition: u16` | `buf_gpa: u64` | `len: u32` | `0` |
+
+* **Partition 0 events:** `cvm-hv` signals Partition 0 workers through their own `VcpuSharedState.pending_events` bits: `P0_EV_TIMER = 1 << 0`, `P0_EV_AGENT_DOORBELL = 1 << 1`, `P0_EV_BOUNCE_COMP = 1 << 2`, and `P0_EV_SNAP_ACK = 1 << 3` (`P0_EV_ALL_VALID = 0x0F`).
+* **Attestation (`0x0100`):** `AttestationReq` (`#[repr(C)]`, 216 B) carries `protocol_tag` (`AttestationProtocolTag`: `P0KmsV1 = 0` → `"skyuos/p0-kms/v1"`, `P0CoordV1 = 1` → `"skyuos/p0-coord/v1"`), `hpke_pubkey_len`/`signing_pubkey_len` (`1..=65`), zero-padded 65-byte keys, a 32-byte `nonce`, and a 32-byte `tls_exporter`. `cvm-hv` writes `AttestationRespHeader` (`#[repr(C)]`, 80 B: `tee_kind` in `TeeKind { None = 0, SevSnp = 1, Tdx = 2 }`, echoed `protocol_tag`, `evidence_len`, `reserved = 0`, 64-byte `report_data`) followed by `evidence_len` bytes of platform evidence (§8.1).
+* **Bounce I/O (`0x0102`, `0x0103`):** `BounceIoDesc` (`#[repr(C)]`, 40 B) encodes `req_id: u64`, `buf_gpa: u64` (buffer in Partition 0 GPA space; `cvm-hv` owns `L0_SWIOTLB` slot allocation and bounce copies so Partition 0 never maps host-mutable shared-RMP pages), `lba: u64` (in **512-byte sectors**, matching `virtio-blk` and `BootInfo::blk_capacity_sectors`; `0` for `Flush`/`NetTx`/`NetRx`), `op: u16` (`BounceIoOp`: `Read = 1`, `Write = 2`, `Flush = 3`, `NetTx = 4`, `NetRx = 5`), `device_id: u16`, `len: u32`, `flags: u32` (`0`), and `reserved: u32` (`0`). Partition 0 must keep `[buf_gpa, buf_gpa + len)` stable until the matching `BounceIoComp` for `req_id` is polled from `BounceIoPoll`; for `Read`/`NetRx`, received bytes are guaranteed visible only after completion. For `BounceIoSubmit`, `cvm-hv` copies and validates all `count` descriptors before accepting any: if any descriptor is invalid it returns `EINVAL` with `RDX = 0`; on any error (`RAX != Ok`), zero descriptors are accepted (`RDX = 0`). If all descriptors are valid, `cvm-hv` accepts the longest prefix `[0, n)` that fits in the bounce ring and returns `Ok` with `RDX = n` (the caller retries `[n, count)`; `n = 0` when full). `BounceIoComp` (`#[repr(C)]`, 16 B) returns `req_id`, `status` (`HvStatus`), and `bytes_done`.
+* **`SnapCommitAck` delivery (`0x0104`):** When an agent calls `SnapCommitAck(ack_dma_off)`, `cvm-hv` queues a `SnapCommitAckNotice` (`#[repr(C)]`, 8 B: `partition_id: u16`, `reserved: u16`, `ack_dma_off: u32`) and sets `P0_EV_SNAP_ACK` on Partition 0, which drains queued notices with `PollSnapCommitAcks` and validates the record copied out of that agent's `[STATIC_DMA_ARENA]`.
+* **Partition lifecycle (`0x0105`):** `PartitionOp` defines `Stop = 1`, `Scrub = 2`, `LoadElf = 3`, `Start = 4`, and `QueryState = 5`. `PartitionState` reports `Empty = 0`, `Stopped = 1`, `Ready = 2`, `Running = 3`, or `Faulted = 4`. `arg_gpa` points to a 32-byte `PartitionLoadSpec` (`elf_gpa`, `elf_len`, `boot_info_gpa`, `ram_len`) for `LoadElf` and is `0` for all other operations.
+* **`test-console` gating (`0x0106`):** `ConsoleWrite` exists *only* under the default-off Cargo feature `test-console`. Without `test-console`, `0x0106` is rejected with `ENOSYS`. Confidential launch profiles must keep `test-console` disabled (§8).
 
 ### 3.3 Four Machine Invariants Targeted for Verification in `cvm-hv`
 
@@ -310,6 +347,18 @@ pub trait VerifiedFrame {
    \text{TypedMem} \cap \text{DmaArena} = \emptyset \quad \land \quad \text{UserUntyped} \cap \text{DmaArena} = \emptyset
    $$
 
+   **`[STATIC_DMA_ARENA]` Map (`16 MiB`, `crates/hv-abi::arena`).** Every top-level region is page-aligned and tiles `[0, 0x0100_0000)` without gaps or overlap:
+
+   | Offset | Length | Region | Contents |
+   | :--- | :--- | :--- | :--- |
+   | `0x0000_0000` | `0x0000_1000` (4 KiB) | `MMU_BATCH_STAGING` | Staging page for up to 64 `MmuOp` entries (`64 × 24 = 1536` B) |
+   | `0x0000_1000` | `0x0000_4000` (16 KiB) | `SNAP_CTRL_QUEUE` | `G2P` ring (`0x0000_1000`, 8 KiB): 64 B `SnapCtrlRingHeader` (`head`/`tail` wrapping `u32` slot indices) @ `+0x0000`, reserved @ `+0x0040..0x1000`, 4 KiB data @ `+0x1000..0x2000` (32 × 128 B slots for `SnapAck` / zero-padded `SnapRevoke`). `P2G` ring (`0x0000_3000`, 8 KiB): 64 B header @ `+0x0000`, reserved @ `+0x0040..0x1000`, 4 KiB data @ `+0x1000..0x2000` (128 × 32 B slots for `SnapRelease`). |
+   | `0x0000_5000` | `0x0001_0000` (64 KiB) | `CONSOLE_RING` | 64 B `ConsoleRingHeader` (`head`/`tail` wrapping `u32` byte offsets, `exit_status_valid: u32`, `exit_status: i32`, `reserved: [u32; 12]`) @ `+0x0000`, reserved @ `+0x0040..0x8000`, 32 KiB (`32,768` B, power-of-two) output ring @ `+0x8000..0x10000` |
+   | `0x0001_5000` | `0x0000_B000` (44 KiB) | `VIRTIO_QUEUE_META` | 4 KiB config page (`0x0001_5000`), `blk`/`net_rx`/`net_tx` 12 KiB 256-slot split rings (`0x0001_6000`, `0x0001_9000`, `0x0001_C000`), 4 KiB reserved (`0x0001_F000`) |
+   | `0x0002_0000` | `0x003E_0000` (3,968 KiB) | `VIRTIO_BLK_DATA` | `virtio-blk` DMA data buffers |
+   | `0x0040_0000` | `0x0060_0000` (6 MiB) | `VIRTIO_NET_RX_DATA` | 96 × 64 KiB `virtio-net` RX super-frame slots |
+   | `0x00A0_0000` | `0x0060_0000` (6 MiB) | `VIRTIO_NET_TX_DATA` | 96 × 64 KiB `virtio-net` TX super-frame slots |
+
 2. **1-vCPU Run-to-Completion Kernel Mode:**
    Agent microVMs run 1 vCPU per sandbox. `VcpuSharedState.evt_masked` stays set (`1`) throughout L2 syscall execution and clears only upon `RunUserAsid`, `PollOrHalt`, or explicit cooperative preemption points in large `copy_from_user` loops. Avoiding kernel preemption eliminates spinlocks, IRQ lock-ordering deadlocks, and RCU grace periods, allowing Verus proofs over `SnapFS`, `FDTable`, and `Epoll` to use sequential Hoare logic (`&mut State`).
 
@@ -340,6 +389,40 @@ pub trait VerifiedFrame {
 * **Point-to-Point 64 KiB Super-Frame L3 Networking:** Guest IPv4 addressing (`10.0.2.2/30`, gateway `10.0.2.1`), the interface MTU `ext_mtu` (the external path MTU, for example 1,500), and `ext_mss` (`ext_mtu` − 40) come from the boot-info page. Only TCP uses 64 KiB GSO/GRO super-frames on the ring (§7.1, pipeline 3). Operating at L3 omits ARP, Neighbor Discovery, DHCP, VLANs, multicast, raw sockets, and `iptables`/`nftables`.
 * **Single Direct Block Cache (No Swap or Double Caching):** Memory management omits swap and `kswapd`. `SnapFS` owns one fixed-size array-backed Clock block cache; `read`/`write` syscalls copy straight between user buffers and cached `SnapFS` blocks, while `MAP_PRIVATE` executable faults populate frames in batches (up to 16 read-ahead pages via `MmuBatch`).
 * **Pruned Syscall ABI (\~120–140 Syscalls):** Supports unmodified `glibc`/`musl` binaries for Python, Node.js, Go, Rust, and coreutils (`mmap`, `mprotect`, `munmap`, `brk`, `clone3`, `execve`, `wait4`, `futex`, `rseq`, `arch_prctl`, `openat`, `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `statx`, `getdents64`, `epoll_*`, `eventfd2`, `pipe2`, `socket`, `connect`, `bind`, `listen`, `accept4`, `sendto`, `recvfrom`, `clock_gettime`, `nanosleep`, `getrandom`), omitting `io_uring`, `bpf`, System V IPC, kernel modules, and nested `namespaces`/`cgroups`.
+* **Console Ring & `init` Exit Status:** Guest standard output/error write into `CONSOLE_RING` in `[STATIC_DMA_ARENA]` (§4.2). When `init` exits, the guest writes `exit_status` and sets `exit_status_valid = 1` in `ConsoleRingHeader`. Forwarding console output to the host occurs only in the plain-VM test configuration (`test-console`, `WS06`).
+
+#### `BootInfo` Page Layout (4,096 Bytes, `align(4096)`)
+
+Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_mult != 0`, `tsc_shift < 64`, `init_cmdline_len <= 512`, `0 < ram_len <= USER_VA_LIMIT` (page-aligned), page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_base` 2 MiB-aligned, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` with `vcpu_shared_state_gpa + 64 <= ram_len` outside `user_untyped` and `dma_arena`.
+
+| Offset | Field | Type | Notes |
+| :--- | :--- | :--- | :--- |
+| `0` | `magic` | `u64` | `0x534B_5955_424F_4F54` (`"SKYUBOOT"`) |
+| `8` | `version` | `u32` | `1` |
+| `12` | `partition_id` | `u32` | Static partition identifier |
+| `16` | `ram_len` | `u64` | Total guest GPA RAM length (page-aligned) |
+| `24` | `kernel_typed_base` | `u64` | Base GPA of `[KERNEL_TYPED_MEM]` |
+| `32` | `kernel_typed_len` | `u64` | Length of `[KERNEL_TYPED_MEM]` |
+| `40` | `dma_arena_base` | `u64` | Base GPA of `[STATIC_DMA_ARENA]` (2 MiB-aligned for §7.3 leaf mapping) |
+| `48` | `dma_arena_len` | `u64` | Must equal `16 MiB` (`0x0100_0000`) |
+| `56` | `user_untyped_base` | `u64` | Base GPA of `[USER_AND_CACHE_UNTYPED]` |
+| `64` | `user_untyped_len` | `u64` | Length of `[USER_AND_CACHE_UNTYPED]` |
+| `72` | `vcpu_shared_state_gpa` | `u64` | 64 B-aligned GPA of `VcpuSharedState` |
+| `80` | `ipv4_addr` | `[u8; 4]` | Guest IPv4 address (e.g., `10.0.2.2`) |
+| `84` | `ipv4_prefix_len` | `u8` | Prefix length (`0..=32`, e.g., `30`) |
+| `85` | `ipv4_pad` | `[u8; 3]` | Must be `0` |
+| `88` | `ipv4_gateway` | `[u8; 4]` | Gateway IPv4 address (e.g., `10.0.2.1`) |
+| `92` | `ext_mtu` | `u16` | External path MTU (`>= 576`) |
+| `94` | `ext_mss` | `u16` | External TCP MSS (`1..=ext_mtu - 40`) |
+| `96` | `blk_capacity_sectors` | `u64` | `virtio-blk` capacity in 512-byte sectors |
+| `104` | `hold_reserve_blocks` | `u64` | Snapshot hold reserve cap (§6.3) |
+| `112` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier (nonzero) |
+| `116` | `tsc_shift` | `u32` | Right-shift exponent (`< 64`) |
+| `120` | `tsc_khz` | `u64` | Nominal TSC frequency in kHz |
+| `128` | `init_cmdline_len` | `u32` | Valid bytes in `init_cmdline` (`0..=512`) |
+| `132` | `reserved0` | `u32` | Must be `0` |
+| `136` | `init_cmdline` | `[u8; 512]` | NUL-separated `argv` for `init` |
+| `648` | `reserved1` | `[u8; 3448]` | Must be `0` (pads page to 4,096 B) |
 
 ## 6. SnapFS: Single-Device CoW Merkle Filesystem
 
@@ -483,6 +566,16 @@ These rules matter because a height collapse removes indirect blocks that the se
 3. Each agent has at most two active holds. A checkpoint tick that arrives while two are outstanding is acknowledged as `skipped` and folded into the next tick.
 4. Blocks retained only by holds are capped at `hold_reserve_blocks`, which the boot-info page sets (default: 10% of the data region). When a write would exceed that cap, or the allocator would otherwise run out of space, the guest **revokes** holds from oldest to newest until the retained blocks fit under the cap and the allocation can proceed. Revoking only the oldest hold is not enough: blocks overwritten after a newer hold was created sit in that newer hold's set, so the oldest hold may free nothing. For each revoked hold, the guest posts `SnapRevoke { hold_id }`, notifies Partition 0, and returns the hold's blocks through the release path. Guest writes continue. Revocation is safe even if Partition 0 does not cooperate: any reused block the streamer reads fails `phys_blake3` verification, the send aborts, and nothing is pinned. The next checkpoint is sent incrementally from the agent's last *pinned* manifest, which the guest does not need to keep locally.
 5. Holds are volatile. A guest restart drops them all (their blocks are already free on disk), and Partition 0 cancels any in-flight send for that guest.
+
+**Snapshot control record wire formats (`crates/hv-abi::snap_ctrl`, little-endian).** Records travel in fixed aligned slots over `SNAP_CTRL_G2P_RING` (32 × 128 B slots; `SnapAck`, and `SnapRevoke` zero-padded to 128 B) and `SNAP_CTRL_P2G_RING` (128 × 32 B slots; `SnapRelease`) in `[STATIC_DMA_ARENA]` (§4.2). Ring `head`/`tail` cursors are wrapping `u32` slot indices (`idx & (SLOTS - 1)`), so every `SnapAck` referenced by `HvCall::SnapCommitAck { ack_dma_off }` is contiguous and 128-byte aligned. Decoders reject wrong lengths, wrong tags, unknown enum bytes, and nonzero reserved bytes.
+
+| Record (size) | Tag `[0]` | Kind `[1]` | Payload | Reserved (must be `0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `SnapAck` (`128` B) | `0x01` | `status`: `0 = Committed`, `1 = Skipped` | `[8..24]` `lineage_id: [u8; 16]`; `[24..32]` `txg: u64`; `[32..40]` `hold_id: u64`; `[40..104]` `root_blkptr: [u8; 64]` (opaque encoded `BlkPtr`) | `[2..8]`, `[104..128]` |
+| `SnapRelease` (`32` B) | `0x02` | `outcome`: `0 = Staged`, `1 = Cancelled`, `2 = Error` | `[8..16]` `hold_id: u64` | `[2..8]`, `[16..32]` |
+| `SnapRevoke` (`32` B) | `0x03` | `reason`: `0 = ReserveExceeded`, `1 = AllocatorPressure`, `2 = Restart` | `[8..16]` `hold_id: u64` | `[2..8]`, `[16..32]` |
+
+When `SnapAck.status == Skipped`, both encode and decode require `txg == 0`, `hold_id == 0`, and `root_blkptr == [0; 64]`.
 
 ```mermaid
 sequenceDiagram
@@ -692,13 +785,15 @@ Because agent sandboxes run 1-vCPU cooperative partitions without duplicated gue
 | **Untrusted Object Store Tampering or Rollback** | Corrupts stored packfiles, drops delta chunks, or replays stale snapshot manifests. | AEAD packfile tags + `SnapFS` end-to-end `BLAKE3` Merkle verification detect corrupted or forged blocks. The attested coordinator pins manifests that name every object a checkpoint needs, via epoch-fenced compare-and-set, which prevents whole-snapshot rollback and publication of incomplete checkpoints (§6.5). |
 | **Duplicate Resumed Instances** | Two correctly attested instances open the same authentic checkpoint and both try to continue its lineage. | Only the holder of the lineage's current writer epoch (`AcquireWriter`) can advance its head; the other instance is read-only or forks a new lineage (§6.5). |
 
+**Host console output (`test-console`).** Because the L0 host is untrusted, the Partition 0 `ConsoleWrite` call (`0x0106`, §3.2) exists only behind the default-off `test-console` feature for plain-VM development and CI. `test-console` **must** remain disabled in all confidential launch profiles (SEV-SNP, TDX), so agent stdout/stderr never reaches the host.
+
 ### 8.1 Binding DEK Release to the Measured Partition 0
 
 Hardware attestation identifies the outer CVM's launch image. An acceptable launch digest and SMT policy alone do not show that the peer on a KMS connection is *this boot's* Partition 0. That binding is part of this design, not something the firmware supplies; on SEV-SNP, for example, [`REPORT_DATA` is guest-supplied](https://www.amd.com/content/dam/amd/en/documents/developer/56860.pdf#page=58).
 
 1. **Measured Partition 0 image.** The Partition 0 image is part of the initial image that the hardware measures at launch, together with `cvm-hv`. `cvm-hv` loads Partition 0 only from that measured region, so the launch digest identifies both.
 2. **Who can request evidence.** Only `cvm-hv` holds the attestation channel: the SEV-SNP VM platform communication keys (VMPCKs) in the secrets page, or the TDX `TDG.MR.REPORT` call path. Neither is mapped into any partition. `cvm-hv` accepts report requests only through the Partition 0 interface (§3.2); no agent hypercall reaches this path. On TDX, the resulting TDREPORT is then converted into a signed quote by the Quoting Enclave through `GetQuote`; the host relays that request but cannot forge the quote.
-3. **Recipient binding.** At boot, Partition 0 generates an ephemeral HPKE recipient key pair and an ephemeral signing key pair, and neither private key ever leaves its memory. For each KMS session, the KMS sends a fresh nonce $N$ over server-authenticated TLS. Partition 0 asks `cvm-hv` for a report over both public keys, $N$, and the session's TLS exporter value. `cvm-hv` sets `REPORT_DATA` = SHA-512(`"skyuos/p0-kms/v1"` ‖ HPKE public key ‖ signing public key ‖ $N$ ‖ TLS exporter value). Only `cvm-hv` produces reports, and it uses this domain tag only for Partition 0 requests, so a report with this tag speaks for Partition 0. Attestation to the coordinator (§6.5) uses the distinct tag `"skyuos/p0-coord/v1"`, so evidence produced for one protocol cannot be replayed into the other.
+3. **Recipient binding.** At boot, Partition 0 generates an ephemeral HPKE recipient key pair and an ephemeral signing key pair, and neither private key ever leaves its memory. For each KMS session, the KMS sends a fresh nonce $N$ over server-authenticated TLS. Partition 0 asks `cvm-hv` for a report over both public keys, $N$, and the session's TLS exporter value. `cvm-hv` sets `REPORT_DATA` = SHA-512(`"skyuos/p0-kms/v1"` ‖ `u32_le(len(HPKE public key))` ‖ HPKE public key ‖ `u32_le(len(signing public key))` ‖ signing public key ‖ $N$ ‖ TLS exporter value). Only `cvm-hv` produces reports, and it uses this domain tag only for Partition 0 requests, so a report with this tag speaks for Partition 0. Attestation to the coordinator (§6.5) uses the distinct tag `"skyuos/p0-coord/v1"`, so evidence produced for one protocol cannot be replayed into the other.
 4. **KMS checks.** The KMS verifies the report's signature chain and minimum TCB, the allowed launch digest, `POLICY[SMT] == 0`, and that debugging is disabled. It checks that $N$ is its own unexpired, unused nonce and that `REPORT_DATA` recomputes from the presented public keys and the current session's exporter value. It verifies possession by checking a signature from the reported signing key over the session transcript. It then authorizes the tenant: the coordinator must have issued a short-lived placement grant that assigns this tenant's agents to the Partition 0 identified by these keys.
 5. **Release.** The KMS returns each DEK encrypted to the HPKE recipient key, with the tenant and key identifiers as associated data.
 

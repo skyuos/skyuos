@@ -3,8 +3,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod arena;
 pub mod hypercall;
+pub mod shared;
+pub mod snap_ctrl;
+
+pub use arena::*;
 pub use hypercall::*;
+pub use shared::*;
+pub use snap_ctrl::*;
+
+pub mod p0;
+pub use p0::*;
 
 #[cfg(test)]
 mod tests {

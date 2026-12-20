@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_smoke() {}
-}
+pub mod blockdev;
+pub mod prng;
+
+pub use blockdev::{
+    CrashPoint, CrashRecorder, FaultPlan, FaultRule, FaultTarget, OpKind, PendingWrite,
+    SimBlockDev, SubsetPolicy,
+};
+pub use prng::SeededRng;
