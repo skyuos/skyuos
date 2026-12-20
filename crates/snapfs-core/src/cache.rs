@@ -27,6 +27,8 @@ pub enum CacheError {
     NotPinned(BlockId),
     /// Attempted to invalidate a block whose pin count is nonzero.
     EntryPinned(BlockId),
+    /// Evicting the selected dirty victim requires a writeback buffer (`evicted_dirty_out`).
+    NeedsWriteback(BlockId),
 }
 
 impl fmt::Display for CacheError {
@@ -41,6 +43,12 @@ impl fmt::Display for CacheError {
             Self::NotPinned(key) => write!(f, "block {key:?} is not pinned"),
             Self::EntryPinned(key) => {
                 write!(f, "block {key:?} is pinned and cannot be invalidated")
+            }
+            Self::NeedsWriteback(key) => {
+                write!(
+                    f,
+                    "dirty block {key:?} requires writeback buffer before eviction"
+                )
             }
         }
     }
@@ -291,11 +299,13 @@ impl BlockCache {
     /// - If `key` is already cached, overwrites its data, ORs `dirty` into its existing
     ///   dirty bit, sets `ref_bit = true`, and returns `Ok(None)`.
     /// - If a free slot is available, stores the block there and returns `Ok(None)`.
-    /// - Otherwise runs the second-chance Clock sweep starting at the current hand. If
+    /// - Otherwise checks the next unpinned Clock victim starting at the current hand. If
     ///   every slot is pinned, returns [`CacheError::CacheFullAllPinned`] without altering
-    ///   cache state or `ref_bit`s. When an unpinned victim is evicted, its 4 KiB payload
-    ///   is copied into `evicted_dirty_out` only if the victim is dirty and a buffer is
-    ///   provided, and its metadata is returned as `Ok(Some(EvictedEntry { key, dirty }))`.
+    ///   cache state or `ref_bit`s. If the selected victim is dirty and `evicted_dirty_out`
+    ///   is `None`, returns [`CacheError::NeedsWriteback`] without modifying `self.hand`,
+    ///   any `ref_bit`, slot metadata, index entries, or stats. When an unpinned victim is
+    ///   evicted, its 4 KiB payload is copied into `evicted_dirty_out` only if the victim
+    ///   is dirty, and its metadata is returned as `Ok(Some(EvictedEntry { key, dirty }))`.
     pub fn insert(
         &mut self,
         key: BlockId,
@@ -328,11 +338,17 @@ impl BlockCache {
             return Err(CacheError::CacheFullAllPinned);
         }
 
-        let victim = self.select_victim();
-        let victim_key = self.meta[victim]
+        let candidate = self.peek_victim();
+        let victim_key = self.meta[candidate]
             .key
             .expect("full cache slot must have a key");
-        let victim_dirty = self.meta[victim].dirty;
+        let victim_dirty = self.meta[candidate].dirty;
+        if victim_dirty && evicted_dirty_out.is_none() {
+            return Err(CacheError::NeedsWriteback(victim_key));
+        }
+
+        let victim = self.select_victim();
+        debug_assert_eq!(victim, candidate);
         if victim_dirty {
             if let Some(out) = evicted_dirty_out {
                 out.copy_from_slice(&self.blocks[victim]);
@@ -417,6 +433,24 @@ impl BlockCache {
     #[inline]
     pub fn reset_stats(&mut self) {
         self.stats = CacheStats::default();
+    }
+
+    fn peek_victim(&self) -> usize {
+        let cap = self.capacity();
+        let mut first_unpinned = None;
+        for step in 0..cap {
+            let idx = (self.hand + step) % cap;
+            let meta = &self.meta[idx];
+            if meta.pin_count == 0 {
+                if !meta.ref_bit {
+                    return idx;
+                }
+                if first_unpinned.is_none() {
+                    first_unpinned = Some(idx);
+                }
+            }
+        }
+        first_unpinned.expect("at least one slot must be unpinned before peeking victim")
     }
 
     fn select_victim(&mut self) -> usize {
@@ -868,6 +902,51 @@ mod tests {
     }
 
     #[test]
+    fn dirty_eviction_without_buffer_returns_needs_writeback_without_mutating() {
+        let mut cache = BlockCache::new(1).unwrap();
+        let (a, b) = (BlockId::new(10), BlockId::new(20));
+
+        cache.insert(a, &pattern_block(10), false, None).unwrap();
+        let modified = pattern_block(4242);
+        cache.get_mut_dirty(a).unwrap().copy_from_slice(&modified);
+
+        // Attempting to evict dirty A without a writeback buffer fails atomically.
+        let before_stats = cache.stats();
+        let before_hand = cache.hand;
+        let before_ref = cache.meta[0].ref_bit;
+        assert_eq!(
+            cache.insert(b, &pattern_block(20), false, None),
+            Err(CacheError::NeedsWriteback(a))
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains(a));
+        assert!(!cache.contains(b));
+        assert!(cache.is_dirty(a));
+        assert_eq!(cache.stats(), before_stats);
+        assert_eq!(cache.hand, before_hand);
+        assert_eq!(cache.meta[0].ref_bit, before_ref);
+        assert_eq!(cache.get(a), Some(&modified));
+        assert_invariants(&cache);
+
+        // Retrying with a writeback buffer succeeds and preserves A's modified bytes.
+        let mut evicted_buf = [0u8; BLOCK_SIZE];
+        let ev = cache
+            .insert(b, &pattern_block(20), false, Some(&mut evicted_buf))
+            .unwrap();
+        assert_eq!(
+            ev,
+            Some(EvictedEntry {
+                key: a,
+                dirty: true
+            })
+        );
+        assert_eq!(evicted_buf, modified);
+        assert!(!cache.contains(a));
+        assert_eq!(cache.get(b), Some(&pattern_block(20)));
+        assert_invariants(&cache);
+    }
+
+    #[test]
     fn scale_churn_matches_reference_btreemap() {
         const CAP: usize = 16;
         const TOTAL_KEYS: u64 = 500;
@@ -942,6 +1021,7 @@ mod tests {
             CacheError::AlreadyPinned(k),
             CacheError::NotPinned(k),
             CacheError::EntryPinned(k),
+            CacheError::NeedsWriteback(k),
         ];
         for err in errs {
             let mut buf = [0u8; 96];
