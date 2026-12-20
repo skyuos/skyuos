@@ -316,6 +316,10 @@ where
 }
 
 /// Like [`sys_getrandom`], invoking `on_preempt_point` at [`PREEMPT_COPY_CHUNK`] boundaries.
+///
+/// If a preemption callback, entropy source, address check, or user-memory copy fails after
+/// at least one chunk has already been copied, returns `Ok(copied as u64)` so callers observe
+/// the committed prefix; errors before any bytes are copied propagate as `Err(errno)`.
 pub fn sys_getrandom_with_preempt<F, E, P>(
     frame: &mut F,
     asid: u16,
@@ -367,7 +371,11 @@ where
 
     // Scrub generated entropy from stack buffer before returning.
     chunk.fill(0);
-    result
+    match result {
+        Ok(n) => Ok(n),
+        Err(_) if copied > 0 => Ok(copied as u64),
+        Err(err) => Err(err),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2691,6 +2699,134 @@ mod tests {
             sys_getrandom(&mut frame, asid, va, 32, GRND_INSECURE, &mut rng1),
             Ok(32)
         );
+    }
+
+    #[test]
+    fn getrandom_returns_partial_count_on_late_fault_preempt_or_entropy_error() {
+        struct FailAfterCalls {
+            inner: DeterministicEntropySource,
+            ok_calls_left: usize,
+            err: Errno,
+        }
+
+        impl EntropySource for FailAfterCalls {
+            fn fill_bytes(&mut self, dst: &mut [u8], nonblock: bool) -> Result<(), Errno> {
+                if self.ok_calls_left == 0 {
+                    return Err(self.err);
+                }
+                self.ok_calls_left -= 1;
+                self.inner.fill_bytes(dst, nonblock)
+            }
+        }
+
+        // MockFrame::default() provides ample RAM for 17 pages (64 KiB + 4 KiB).
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        let (ram_base, _) = frame.user_space().untyped_ram_range();
+        let asid = 1u16;
+        let va = 0x4000_0000u64;
+
+        // 1. Copy fault on the first chunk returns Err(Errno::EFAULT).
+        let mut rng = DeterministicEntropySource::from_u64(2026);
+        assert_eq!(
+            sys_getrandom(&mut frame, asid, va, 2 * GETRANDOM_CHUNK_SIZE, 0, &mut rng),
+            Err(Errno::EFAULT)
+        );
+
+        // 2. Copy fault after the first 4 KiB chunk returns Ok(4096) with exact bytes written.
+        map_rw(&mut frame, asid, va, ram_base);
+        let mut rng = DeterministicEntropySource::from_u64(2026);
+        let mut expected_rng = DeterministicEntropySource::from_u64(2026);
+        let mut expected_first = vec![0u8; GETRANDOM_CHUNK_SIZE];
+        expected_rng.fill_bytes(&mut expected_first, false).unwrap();
+
+        assert_eq!(
+            sys_getrandom(&mut frame, asid, va, 2 * GETRANDOM_CHUNK_SIZE, 0, &mut rng),
+            Ok(GETRANDOM_CHUNK_SIZE as u64)
+        );
+        let mut actual_first = vec![0u8; GETRANDOM_CHUNK_SIZE];
+        frame
+            .user_space()
+            .copy_from_user(asid, va, &mut actual_first)
+            .unwrap();
+        assert_eq!(actual_first, expected_first);
+
+        // 3. Entropy failure on the first chunk returns Err(Errno::EAGAIN); after 1 chunk returns Ok(4096).
+        map_rw(&mut frame, asid, va + PAGE_SIZE, ram_base + PAGE_SIZE);
+        let mut fail_first = FailAfterCalls {
+            inner: DeterministicEntropySource::from_u64(55),
+            ok_calls_left: 0,
+            err: Errno::EAGAIN,
+        };
+        assert_eq!(
+            sys_getrandom(
+                &mut frame,
+                asid,
+                va,
+                2 * GETRANDOM_CHUNK_SIZE,
+                0,
+                &mut fail_first
+            ),
+            Err(Errno::EAGAIN)
+        );
+        let mut fail_second = FailAfterCalls {
+            inner: DeterministicEntropySource::from_u64(55),
+            ok_calls_left: 1,
+            err: Errno::EAGAIN,
+        };
+        assert_eq!(
+            sys_getrandom(
+                &mut frame,
+                asid,
+                va,
+                2 * GETRANDOM_CHUNK_SIZE,
+                0,
+                &mut fail_second
+            ),
+            Ok(GETRANDOM_CHUNK_SIZE as u64)
+        );
+
+        // 4. Preemption callback returning EINTR after PREEMPT_COPY_CHUNK returns Ok(65536)
+        //    and unconditionally re-masks guest events.
+        let total_pages = (PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE) / (PAGE_SIZE as usize);
+        for i in 2..total_pages {
+            map_rw(
+                &mut frame,
+                asid,
+                va + (i as u64) * PAGE_SIZE,
+                ram_base + (i as u64) * PAGE_SIZE,
+            );
+        }
+        let mut preempt_rng = DeterministicEntropySource::from_u64(7777);
+        let mut expected_64k = vec![0u8; PREEMPT_COPY_CHUNK];
+        let mut expected_64k_rng = DeterministicEntropySource::from_u64(7777);
+        expected_64k_rng
+            .fill_bytes(&mut expected_64k, false)
+            .unwrap();
+
+        let mut preempt_calls = 0usize;
+        let ret = sys_getrandom_with_preempt(
+            &mut frame,
+            asid,
+            va,
+            PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE,
+            0,
+            &mut preempt_rng,
+            |f, _events| {
+                assert!(!f.events_masked());
+                preempt_calls += 1;
+                Err(Errno::EINTR)
+            },
+        );
+        assert_eq!(ret, Ok(PREEMPT_COPY_CHUNK as u64));
+        assert_eq!(preempt_calls, 1);
+        assert!(frame.events_masked());
+        let mut actual_64k = vec![0u8; PREEMPT_COPY_CHUNK];
+        frame
+            .user_space()
+            .copy_from_user(asid, va, &mut actual_64k)
+            .unwrap();
+        assert_eq!(actual_64k, expected_64k);
     }
 
     #[test]
