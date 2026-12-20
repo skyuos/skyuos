@@ -3,3 +3,13 @@ name = "p0-frame"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+default = []
+std = []
+mock = ["std"]
+test-console = ["hv-abi/test-console"]
+
+[dependencies]
+frame-api = { path = "../frame-api" }
+hv-abi = { path = "../hv-abi" }

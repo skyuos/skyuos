@@ -226,7 +226,21 @@ _Pending._
 
 ## IO01
 
-_Pending._
+- Branch: `gemini/IO01-p0-runtime`
+- Scope:
+  - `crates/p0-frame`: `#![cfg_attr(not(feature = "std"), no_std)]` crate with features `default = []`, `std = []`, `mock = ["std"]`, and `test-console = ["hv-abi/test-console"]`.
+    - `src/lib.rs`: Defines the safe `P0Frame` trait (including `type StagingView: UntypedSliceOps`, `agent_ids`, `bounce_staging_range`, and `bounce_staging_view`), sparse `AgentArenaSlot` + shared `validate_agent_arena_slots`/`find_agent_arena_index`/`find_agent_arena` lookup (supporting non-dense strictly increasing IDs like `[1, 3]`), `BounceStagingRange`, and shared `read_time_snapshot` (uses `fence(Ordering::Acquire)` before the final `seq2` load + documents the writer ordering contract).
+    - `src/arena.rs`: `RawArenaView` (`<= STATIC_DMA_ARENA_SIZE`) and `RawBounceStagingView` (unbounded up to `isize::MAX`) sharing `RawSharedRegion`, implementing `UntypedSliceOps` with strict bounds, natural alignment checks, and `AtomicU8`/`AtomicU16`/`AtomicU32::from_ptr` accesses (avoiding UB from concurrent writes).
+    - `src/bare_metal.rs` (`#[cfg(all(target_arch = "x86_64", target_os = "none"))]`): `unsafe` `p0_syscall` / `invoke_p0_call` `SYSCALL` shim for `P0Call::to_raw_regs()` (`0x0100..=0x0106`) plus `HvCallNumber::SetTimer` (`5`) and `HvCallNumber::PollOrHalt` (`6`), and `BareMetalP0Frame` taking `&[AgentArenaSlot<RawArenaView>]`, matching `&[u16]`, a dedicated untyped `BounceStagingRange`, and its `RawBounceStagingView`. Emits `fence(Ordering::SeqCst)` in `set_poll_active` (§7.1).
+    - `src/mock.rs` (`#[cfg(feature = "mock")]`): Zero-`unsafe` `MockArenaView` (`Arc<Vec<AtomicU32>>`, cloneable for shared guest/P0 and staging tests) and `MockP0Frame` (adds `with_partition_ids`, mandatory default bounce-staging backing view + range, `set_bounce_staging`, `clone_staging_view`, `agent_ids`, and `SeqCst` fence in `set_poll_active`).
+  - `crates/partition0-io` (remains `#![no_std]`, `extern crate alloc;`, `#![forbid(unsafe_code)]`; `object_store.rs` untouched):
+    - `Cargo.toml`: Added `p0-frame`, `hv-abi`, `frame-api`, feature `test-console = ["p0-frame/test-console"]`, and `[dev-dependencies] p0-frame = { path = "../p0-frame", features = ["mock"] }`.
+    - `src/runtime.rs` (re-exported from `src/lib.rs`): `RuntimeError`, `WorkerContext` (rejects `0` and duplicate agent IDs, stores sorted IDs, tracks `poll_active`, `sweeps`, `doorbells_handled`), `CopyValidateError`, `copy_then_validate`, `read_snap_ack` (128-byte aligned inside `SNAP_CTRL_G2P_DATA`), `read_snap_revoke` (128-byte aligned inside `SNAP_CTRL_G2P_DATA`, validates zero padding past `SNAP_REVOKE_LEN`), zero-alloc stack-chunked `read_u16_array_copy(arena, off, dst)`, and `copy_bytes_bounded`.
+  - `docs/skyuos-design.md` §4.3 (`†` amendment): Clarified that `partition0-io` stays `#![forbid(unsafe_code)]` while Partition 0's `unsafe` surface is isolated in `p0-frame` and `p0-vaes`.
+- Gotchas:
+  - `p0-frame`'s `std` feature is implied by `mock`, keeping bare-metal and default `partition0-io` builds strictly `#![no_std]` with zero heap allocation.
+  - `RawArenaView` and `RawBounceStagingView` use `AtomicU8::from_ptr` instead of constructing `&[u8]`/`&mut [u8]` references over memory concurrently mutated by another core or `cvm-hv`.
+  - `read_time_snapshot` places `fence(Ordering::Acquire)` strictly before loading `seq2` (`Relaxed`) so LLVM/CPU cannot sink relaxed payload loads past `seq2`, and uses `AtomicU64::from_ptr` when 64-bit atomics are available.
 
 ## IO02
 
