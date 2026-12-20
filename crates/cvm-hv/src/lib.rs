@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod partition_map;
 pub mod serial;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).

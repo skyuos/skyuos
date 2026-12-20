@@ -9,3 +9,6 @@ name = "cvm-hv"
 path = "src/bin/cvm-hv.rs"
 test = false
 bench = false
+
+[dependencies]
+hv-abi = { path = "../hv-abi" }
