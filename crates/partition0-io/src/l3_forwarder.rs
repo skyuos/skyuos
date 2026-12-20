@@ -42,9 +42,15 @@ use crate::net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4,
 };
 use crate::upstream_net::{
-    update_ipv4_header_checksum, EthernetHdr, ETH_ADDR_LEN, ETH_HDR_LEN, IP_PROTO_UDP,
-    UDP_CSUM_OFFSET, UDP_MIN_HDR_LEN,
+    fold_ones_complement, ipv4_header_checksum, ones_complement_sum_add, tcp_checksum_ipv4,
+    udp_checksum_ipv4, update_ipv4_header_checksum, EthernetHdr, ETH_ADDR_LEN, ETH_HDR_LEN,
+    IP_PROTO_UDP, UDP_CSUM_OFFSET, UDP_MIN_HDR_LEN,
 };
+
+#[inline]
+const fn csum_matches(computed: u16, wire: u16) -> bool {
+    computed == wire || (computed == 0 && wire == 0xFFFF) || (computed == 0xFFFF && wire == 0)
+}
 
 /// Default internal IPv4 address assigned to every guest microVM (§5).
 pub const GUEST_IPV4_ADDR: [u8; 4] = [10, 0, 2, 2];
@@ -125,7 +131,7 @@ pub const DEFAULT_ARP_RETRY_INTERVAL_NS: u64 = 1_000_000_000;
 pub const DEFAULT_MAX_PENDING_ARP_FRAMES: usize = 64;
 
 /// Number of distinct [`DropReason`] variants tracked in [`ForwarderStats::drops_by_reason`].
-pub const DROP_REASON_COUNT: usize = 21;
+pub const DROP_REASON_COUNT: usize = 22;
 
 /// Cloud instance metadata service IPv4 endpoint (`169.254.169.254/32`).
 const METADATA_IPV4: [u8; 4] = [169, 254, 169, 254];
@@ -538,6 +544,8 @@ pub enum DropReason {
     /// Catch-all for reserved prefixes, default-deny, protocol/port deny, NAT full,
     /// or unmatched inbound flow.
     PolicyOrFlowRejected = 20,
+    /// IPv4 header checksum or completed L4 checksum verification failed.
+    InvalidChecksum = 21,
 }
 
 impl DropReason {
@@ -571,6 +579,7 @@ impl fmt::Display for DropReason {
             Self::MulticastBlocked => "multicast 224.0.0.0/4 blocked",
             Self::BroadcastBlocked => "broadcast 255.255.255.255 blocked",
             Self::PolicyOrFlowRejected => "dropped by default-deny, quota, NAT, or flow lookup",
+            Self::InvalidChecksum => "invalid IPv4 header or L4 checksum",
         };
         f.write_str(msg)
     }
@@ -2163,7 +2172,18 @@ fn parse_and_validate_ipv4(
         return Err(DropReason::UnsupportedProtocol);
     };
 
+    // Validate IPv4 header checksum before policy evaluation, NAT allocation, or
+    // rewriting so corrupted headers are never silently laundered into valid ones.
+    let wire_ip_csum = u16::from_be_bytes([payload[10], payload[11]]);
+    let computed_ip_csum = ipv4_header_checksum(&payload[..IPV4_MIN_HDR_LEN])
+        .map_err(|_| DropReason::MalformedHeader)?;
+    if !csum_matches(computed_ip_csum, wire_ip_csum) {
+        return Err(DropReason::InvalidChecksum);
+    }
+
     let needs_csum = (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
+    let data_valid = (hdr.flags & VIRTIO_NET_HDR_F_DATA_VALID) != 0;
+    let verify_completed_l4 = !needs_csum && !data_valid;
     let l4 = &payload[IPV4_MIN_HDR_LEN..];
 
     if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
@@ -2195,6 +2215,14 @@ fn parse_and_validate_ipv4(
             {
                 return Err(DropReason::InvalidVirtioHeader);
             }
+            if verify_completed_l4 {
+                let wire_csum = u16::from_be_bytes([l4[16], l4[17]]);
+                let computed = tcp_checksum_ipv4(&payload[..IPV4_MIN_HDR_LEN], l4)
+                    .map_err(|_| DropReason::MalformedHeader)?;
+                if !csum_matches(computed, wire_csum) {
+                    return Err(DropReason::InvalidChecksum);
+                }
+            }
             (
                 u16::from_be_bytes([l4[0], l4[1]]),
                 u16::from_be_bytes([l4[2], l4[3]]),
@@ -2217,6 +2245,17 @@ fn parse_and_validate_ipv4(
             {
                 return Err(DropReason::InvalidVirtioHeader);
             }
+            if verify_completed_l4 {
+                let wire_csum = u16::from_be_bytes([l4[6], l4[7]]);
+                // RFC 768: IPv4 UDP checksum 0x0000 means checksum absent/disabled.
+                if wire_csum != 0 {
+                    let computed = udp_checksum_ipv4(&payload[..IPV4_MIN_HDR_LEN], &l4[..udp_len])
+                        .map_err(|_| DropReason::MalformedHeader)?;
+                    if computed != wire_csum {
+                        return Err(DropReason::InvalidChecksum);
+                    }
+                }
+            }
             (
                 u16::from_be_bytes([l4[0], l4[1]]),
                 u16::from_be_bytes([l4[2], l4[3]]),
@@ -2236,6 +2275,14 @@ fn parse_and_validate_ipv4(
             };
             if l4[0] != expected_type || l4[1] != 0 {
                 return Err(DropReason::UnsupportedProtocol);
+            }
+            if verify_completed_l4 {
+                let wire_csum = u16::from_be_bytes([l4[2], l4[3]]);
+                let mut sum = ones_complement_sum_add(0, &l4[..2]);
+                sum = ones_complement_sum_add(sum, &l4[4..]);
+                if !csum_matches(fold_ones_complement(sum), wire_csum) {
+                    return Err(DropReason::InvalidChecksum);
+                }
             }
             let id = u16::from_be_bytes([l4[4], l4[5]]);
             (id, id)
@@ -3244,5 +3291,172 @@ mod tests {
                 detail: Some(RejectDetail::NoMatchingFlow),
             }
         ));
+    }
+
+    #[test]
+    fn corrupted_ipv4_and_l4_checksums_rejected_before_nat_or_rewrite() {
+        let mut fwd = make_napt_fwd();
+
+        // Outbound corrupted IPv4 header checksum drops before allocating NAT state.
+        let (hdr, mut bad_ip_csum) =
+            build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7000, 443, 64, b"hi", false);
+        bad_ip_csum[11] ^= 0x01;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), hdr, &bad_ip_csum, 10),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+        assert_eq!(fwd.nat_len(), 0);
+
+        // Outbound flipped IPv4 header bit (TTL 64 -> 63) without checksum update drops.
+        let (hdr, mut bad_ip_bit) =
+            build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7001, 443, 64, b"hi", false);
+        bad_ip_bit[8] ^= 0x01;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), hdr, &bad_ip_bit, 11),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+        assert_eq!(fwd.nat_len(), 0);
+
+        // Outbound bad TCP checksum (no NEEDS_CSUM / DATA_VALID) drops before NAT.
+        let (hdr, mut bad_tcp_csum) =
+            build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7002, 443, 64, b"hi", false);
+        bad_tcp_csum[37] ^= 0x80;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), hdr, &bad_tcp_csum, 12),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+        assert_eq!(fwd.nat_len(), 0);
+
+        // Outbound bad non-zero UDP checksum drops; 0x0000 checksum-absent is allowed (RFC 768).
+        let (uhdr, mut bad_udp_csum) =
+            build_ipv4_udp(GUEST_IPV4_ADDR, REMOTE_IP, 7003, 53, 64, b"q", false);
+        bad_udp_csum[27] ^= 0x01;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), uhdr, &bad_udp_csum, 13),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+        assert_eq!(fwd.nat_len(), 0);
+
+        let (zhdr, zpkt) = build_ipv4_udp(GUEST_IPV4_ADDR, REMOTE_IP, 7004, 53, 64, b"q", true);
+        let OutboundOutcome::Forward {
+            l3_payload: zout, ..
+        } = fwd.forward_outbound(AgentId(1), zhdr, &zpkt, 14)
+        else {
+            panic!("expected UDP 0x0000 checksum-absent outbound forward");
+        };
+        let z_ext_port = u16::from_be_bytes([zout[20], zout[21]]);
+
+        // Inbound UDP 0x0000 checksum-absent is also allowed (RFC 768).
+        let (izhdr, izpkt) = build_ipv4_udp(REMOTE_IP, EXT_IP, 53, z_ext_port, 50, b"r", true);
+        assert!(matches!(
+            fwd.forward_inbound(izhdr, &izpkt, 15),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(1),
+                ..
+            }
+        ));
+
+        // Outbound bad ICMP checksum drops before NAT.
+        let (ichdr, mut bad_icmp) = build_ipv4_icmp(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            ICMP_ECHO_REQUEST,
+            0x42,
+            1,
+            64,
+            b"p",
+        );
+        bad_icmp[23] ^= 0x01;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), ichdr, &bad_icmp, 16),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+
+        // Establish a valid TCP flow to verify inbound checksum rejection.
+        let (ok_hdr, ok_pkt) =
+            build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7005, 443, 64, b"ok", false);
+        let OutboundOutcome::Forward {
+            l3_payload: ok_out, ..
+        } = fwd.forward_outbound(AgentId(1), ok_hdr, &ok_pkt, 20)
+        else {
+            panic!("expected valid TCP outbound forward");
+        };
+        let ext_port = u16::from_be_bytes([ok_out[20], ok_out[21]]);
+
+        // Inbound flipped IPv4 header checksum drops.
+        let (ihdr, mut in_bad_ip_csum) =
+            build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, ext_port, 55, b"ok", false);
+        in_bad_ip_csum[10] ^= 0x04;
+        assert!(matches!(
+            fwd.forward_inbound(ihdr, &in_bad_ip_csum, 21),
+            InboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+
+        // Inbound flipped IPv4 header bit (TTL) drops.
+        let (ihdr, mut in_bad_ip_bit) =
+            build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, ext_port, 55, b"ok", false);
+        in_bad_ip_bit[8] ^= 0x02;
+        assert!(matches!(
+            fwd.forward_inbound(ihdr, &in_bad_ip_bit, 22),
+            InboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+
+        // Inbound bad TCP checksum drops when DATA_VALID is not set.
+        let (ihdr, mut in_bad_tcp) =
+            build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, ext_port, 55, b"ok", false);
+        in_bad_tcp[36] ^= 0x01;
+        assert!(matches!(
+            fwd.forward_inbound(ihdr, &in_bad_tcp, 23),
+            InboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+
+        // Inbound DATA_VALID trusts L4 checksum, while still enforcing IPv4 header checksum.
+        let dv_hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_DATA_VALID,
+            ..VirtioNetHdr::default()
+        };
+        assert!(matches!(
+            fwd.forward_inbound(dv_hdr, &in_bad_tcp, 24),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(1),
+                ..
+            }
+        ));
+        assert!(matches!(
+            fwd.forward_inbound(dv_hdr, &in_bad_ip_csum, 25),
+            InboundOutcome::Dropped {
+                reason: DropReason::InvalidChecksum,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            fwd.stats().drops_by_reason[DropReason::InvalidChecksum.as_index()],
+            9
+        );
     }
 }
