@@ -48,6 +48,8 @@ pub enum Errno {
     ENOSPC = 28,
     /// Illegal seek.
     ESPIPE = 29,
+    /// Read-only file system.
+    EROFS = 30,
     /// Broken pipe.
     EPIPE = 32,
     /// Numerical result out of range.

@@ -129,7 +129,21 @@ _Pending._
 
 ## LX16
 
-_Pending._
+- Branch: `gemini/LX16-misc-syscalls`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes; `snapfs-core` and `process.rs` untouched):
+  - `crates/linux-abi/src/errno.rs`: Added `Errno::EROFS` (`30`) for read-only `/proc/*` write/open rejection.
+  - `crates/linux-abi/src/syscall.rs`: Added `SYS_UMASK` (`95`), `SYS_GETRLIMIT` (`97`), `SYS_SYSINFO` (`99`), `SYS_GETUID` (`102`), `SYS_GETGID` (`104`), `SYS_GETEUID` (`107`), `SYS_GETEGID` (`108`), `SYS_GETPPID` (`110`), `SYS_GETPGRP` (`111`), `SYS_SETSID` (`112`), `SYS_GETRESUID` (`118`), `SYS_GETRESGID` (`120`), `SYS_GETPGID` (`121`), `SYS_GETSID` (`124`), `SYS_SETRLIMIT` (`160`), `SYS_GETCPU` (`309`).
+  - `crates/linux-abi/src/fd_table.rs`: Added `FDTable::open_fds()` iterator for O(`slots.len()`) `/proc/self/fd` directory listing.
+  - `crates/linux-abi/src/misc_syscalls.rs` (re-exported from `crates/linux-abi/src/lib.rs`):
+    - **`getrandom` (`318`):** `EntropySource` trait + `DeterministicEntropySource` (ChaCha20-based test/fallback provider clearly marked for production replacement via `RDRAND`/`RDSEED` or boot seed). Validates `GRND_NONBLOCK`/`GRND_RANDOM`/`GRND_INSECURE` (`EINVAL` on unknown bits or `GRND_RANDOM | GRND_INSECURE`), checks `validate_user_range` (`EFAULT`), streams in 4 KiB stack-zeroized chunks (capped at `GETRANDOM_MAX_LEN = 32 MiB`) with `sys_getrandom_with_preempt` cooperative preemption hooks.
+    - **`uname` (`63`):** `#[repr(C)] UtsName` (6 × 65 = `390` B, compile-time size asserted), `copy_uts_field` (strict NUL termination), `UtsName::skyuos_default()`, `sys_uname`.
+    - **Identity, session, `umask`, limits, `sysinfo`, `getcpu`:** `MiscProcessState` (side-table for `sessions`, `setsid` PGID overrides, `rlimits`, `uts`, `boot_id`, avoiding edits to `process.rs`), `RLimit` (16 B), `ResourceLimits` (sane defaults for `RLIMIT_NOFILE = (1024, 4096)`, `RLIMIT_STACK = (8 MiB, inf)`, `RLIMIT_CORE = (0, inf)`, etc., enforcing `rlim_cur <= rlim_max`, `EINVAL` on invalid resource ID, `EPERM` when non-privileged callers raise hard limits), `SysInfo` (112 B, compile-time size asserted), `sys_getpid`, `sys_getppid`, `sys_gettid`, `sys_getuid`, `sys_geteuid`, `sys_getgid`, `sys_getegid`, `sys_getresuid` / `_with_saved`, `sys_getresgid` / `_with_saved`, `sys_getpgrp`, `sys_getpgid`, `sys_getsid`, `sys_setsid`, `sys_umask` (delegating to `LX06` `FsContext`), `sys_prlimit64` / `sys_getrlimit` / `sys_setrlimit`, `sys_sysinfo`, `sys_getcpu` / `_with_id` (atomic restore on partial user-copy faults).
+    - **Virtual `/dev/*` and `/proc/*` (`PseudoFs`):** Exact component-boundary path resolver `resolve_pseudo_path` (`PseudoPathMatch::{NotPseudo, Node, MissingInPseudo}` so `/proc/self2` never aliases `/proc/self`, `/proc2` falls through to SnapFS, trailing slash on non-dirs returns `ENOTDIR`, malformed FD names return `ENOENT`, bounded `PSEUDO_MAX_PATH_LEN = 256` and `PSEUDO_MAX_RENDER_BYTES = 64 KiB`). Implements `/dev/{null,zero,random,urandom}` (`S_IFCHR | 0o666`, rdevs `1:3`, `1:5`, `1:8`, `1:9`), `/proc/self/{cmdline,environ,exe,maps,stat,status,fd,fd/<n>}`, `/proc/{meminfo,cpuinfo,uptime,version}`, `/proc/sys/kernel/random/boot_id`, `/proc/sys/vm/overcommit_memory`. Enforces read-only `/proc/*` (`EROFS`). Uses `OfdKind::Custom` starting at `PSEUDO_OBJECT_ID_BASE` (`0x5053_4555_0000_0000`) with refcounts (`retain_ofd`/`release_ofd`).
+- Pointers for `LX30`:
+  - Call `PseudoFs::{try_open_path, try_read_fd, try_write_fd, try_pread64_fd, try_lseek_fd, try_fstat_fd, try_statx, try_readlink, try_getdents64_fd, try_close_fd}` before delegating to `LX06` `file_syscalls` — each returns `Ok(None)` when the path/FD does not belong to `/dev` or `/proc`.
+  - Keep `MiscProcessState` per kernel instance, calling `inherit_on_fork` on `clone3`/`fork` and `remove_thread_group` on `wait4` reap. Note: if `wait4(0, ...)` / `wait4(-pgid, ...)` must observe a post-`setsid` PGID, propagate `setsid` changes into `ProcessTable`.
+  - Replace `DeterministicEntropySource` with a hardware/boot-seeded `EntropySource` in production boot paths.
+  - Because `try_open_path` / `try_getdents64_fd` take `&mut FDTable`, callers can leave `ProcSnapshot::fds = None` on those calls and only populate `fds: Some(&fds)` for read-only `try_readlink` / `readlink_pseudo_node` calls (no borrow conflict).
 
 ## LX30
 

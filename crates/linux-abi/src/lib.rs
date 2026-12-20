@@ -12,6 +12,7 @@ pub mod eventfd;
 pub mod fd_table;
 pub mod file_syscalls;
 pub mod frame_alloc;
+pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;
 pub mod process;
@@ -63,6 +64,26 @@ pub use file_syscalls::{
     S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
+pub use misc_syscalls::{
+    copy_uts_field, fstat_for_pseudo_node, makedev, readlink_pseudo_node, render_proc_maps,
+    render_proc_node, resolve_pseudo_path, statx_for_pseudo_node, sys_getcpu, sys_getcpu_with_id,
+    sys_getegid, sys_geteuid, sys_getgid, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid,
+    sys_getrandom, sys_getrandom_with_preempt, sys_getresgid, sys_getresgid_with_saved,
+    sys_getresuid, sys_getresuid_with_saved, sys_getrlimit, sys_getsid, sys_gettid, sys_getuid,
+    sys_prlimit64, sys_setrlimit, sys_setsid, sys_sysinfo, sys_umask, sys_uname,
+    validate_getrandom_flags, DeterministicEntropySource, EntropySource, MiscProcessState,
+    ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch, RLimit, ResourceLimits, SysInfo, UtsName,
+    DEFAULT_RLIMIT_MEMLOCK, DEFAULT_RLIMIT_MSGQUEUE, DEFAULT_RLIMIT_NOFILE_MAX,
+    DEFAULT_RLIMIT_NPROC, DEFAULT_RLIMIT_STACK_CUR, DEVFS_DEV_MINOR, DEV_NULL_RDEV,
+    DEV_RANDOM_RDEV, DEV_URANDOM_RDEV, DEV_ZERO_RDEV, DT_CHR, DT_CHR_TYPE, GETRANDOM_CHUNK_SIZE,
+    GETRANDOM_MAX_LEN, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, GRND_VALID_FLAGS, O_NOFOLLOW,
+    PROCFS_DEV_MINOR, PSEUDO_DEV_MAJOR, PSEUDO_MAX_COMPONENTS, PSEUDO_MAX_PATH_LEN,
+    PSEUDO_MAX_RENDER_BYTES, PSEUDO_OBJECT_ID_BASE, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU,
+    RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE,
+    RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO, RLIMIT_RTTIME, RLIMIT_SIGPENDING,
+    RLIMIT_SIZE, RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS, SYSINFO_SIZE, S_IFCHR,
+    UTSNAME_FIELD_LEN, UTSNAME_SIZE,
+};
 pub use page_fault::{
     resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,
     PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER, PF_ERR_WRITE,
