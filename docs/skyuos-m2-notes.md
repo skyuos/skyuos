@@ -23,7 +23,21 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## FR04
 
-_Pending._
+- Branch: `gemini/FR04-ostd-hv-dma-events-time`
+- Scope:
+  - `crates/ostd-hv/src/dma.rs`:
+    - `OstdDmaRegion` (non-`Copy`, non-`Clone` handle holding raw `base: *mut u8` and `len: usize`) implementing `frame_api::UntypedSliceOps` exclusively via `AtomicU8`/`AtomicU16`/`AtomicU32::from_ptr` (never creating `&[u8]` or `&mut [u8]` references to shared DMA memory). Constructors: `unsafe from_raw_parts` (validates non-null, 4-byte alignment, non-wrapping, `len <= STATIC_DMA_ARENA_SIZE` and `<= isize::MAX`), `unsafe from_gpa_split` (enforces `len == STATIC_DMA_ARENA_SIZE`), and safe scoped `with_atomic_slice` for host tests/harnesses. Multi-byte atomics use little-endian conversion (`from_le`/`to_le`) and check alignment before bounds; `fence_seq_cst` emits `Ordering::SeqCst`.
+    - `write_snap_ack<D: UntypedSliceOps + ?Sized>(dma, ack) -> Result<u32, FrameError>` using `SnapCtrlRingHeader` offsets (`G2P_HEAD_OFF`, `G2P_TAIL_OFF`) as the single source of truth: encodes/validates `SnapAck`, `Acquire`-loads `tail` then `head`, rejects full or invalid occupancy (`head.wrapping_sub(tail) >= SNAP_CTRL_G2P_SLOTS as u32`) with `FrameError::InvalidState` without mutating the ring, writes at `snap_ctrl_g2p_slot_offset(head)`, and `Release`-stores `head.wrapping_add(1)`.
+  - `crates/ostd-hv/src/events_time.rs`:
+    - `TimeSnapshot`, `VcpuStateBacking` (safe 64-byte-aligned `UnsafeCell<VcpuSharedState>` + `Sync`, mirroring the `cvm-hv` single-writer seqlock protocol in `write_time_snapshot` and `raise_events`), and `VcpuStateView` (`unsafe from_ptr`, `unsafe from_gpa_split`, atomic `take_pending_events` swapping to `0` and truncating to `EventMask::ALL_VALID`, `set_evt_masked`/`evt_masked`, `read_time_snapshot`, `monotonic_ns`/`monotonic_ns_at`, `wall_clock_ns`/`wall_clock_ns_at`).
+    - `read_time_snapshot` enforces the roach-motel rule with `fence(Ordering::Acquire)` immediately before the `Relaxed` `seq2` load, retries on odd `seq1` or `seq1 != seq2`, and uses `AtomicU64::from_ptr` on 64-bit-atomic targets with a split `AtomicU32` fallback otherwise; module docs specify the matching `cvm-hv` writer ordering contract (`odd Relaxed` -> `fence(Release)` -> payload `Relaxed` -> `even Release`).
+    - `scale_tsc_to_ns` (`u128` fixed-point saturating math, guards `shift >= 64` and `mult == 0`, handles `tsc < epoch_raw` without underflow), `apply_wall_offset` (`i128` saturating to `[0, u64::MAX]`), bare-metal `rdtsc()` (`lfence; rdtsc` without `nomem` so LLVM cannot hoist it before seqlock loads; host stub returns `0`), `monotonic_ns`, `wall_clock_ns`, `dma_notify` (`hv_dma_notify`), `arm_timer` (`hv_set_timer`), `halt_until_event` (unmasks `evt_masked` around `hv_poll_or_halt` and restores previous mask state on return, including on error), and `ack_snapshot_commit` (`write_snap_ack` followed by `hv_snap_commit_ack`, leaving `head` advanced on post-publish error).
+  - `crates/ostd-hv/src/lib.rs`: Exports `dma` and `events_time` and re-exports their primary items.
+  - Unit tests cover `OstdDmaRegion` validation/bytes/LE atomics/bounds/alignment/`fence_seq_cst`, `write_snap_ack` fill/full-rejection/impossible-occupancy/invalid-`Skipped`/wraparound across `u32::MAX`, `take_pending_events` atomic swap + truncation, `evt_masked` + `halt_until_event` transitions, multi-threaded `read_time_snapshot` tearing check across two distinct parameter pairs, `scale_tsc_to_ns` edge cases, `wall_clock_ns` saturation, and `ack_snapshot_commit` ordering/error retention.
+- Gotchas:
+  - `hypercalls.rs` names the timer wrapper `hv_set_timer` (matching `HvCall::SetTimer`), so `arm_timer` delegates to `hv_set_timer`.
+  - Keep `nomem` off the `lfence; rdtsc` inline asm so LLVM cannot reorder the timestamp read ahead of seqlock loads.
+  - `OstdDmaRegion` intentionally omits `Copy`/`Clone` so `with_atomic_slice` cannot leak a handle past its backing slice lifetime.
 
 ## FR05
 
