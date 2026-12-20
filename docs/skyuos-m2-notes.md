@@ -384,7 +384,19 @@ _Pending._
 
 ## IO04
 
-_Pending._
+- Branch: `gemini/IO04-blk-backend`
+- Scope:
+  - `docs/skyuos-design.md` §7.1 (`†` amendment): Specified static per-agent `VolumeExtent { device_id, start_sector, num_sectors }` placement (nonzero 8-sector / 4 KiB alignment, overflow-free bounds, pairwise disjointness per `device_id`, checked translation, `VIRTIO_BLK_S_IOERR` rejection, and completion strictly after upstream completion).
+  - `crates/partition0-io/src/blk_backend.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`; `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`; `Cargo.toml` / `Cargo.lock` untouched):
+    - Virtio 1.2 §5.2 constants aligned with `crates/virtio-guest/src/blk.rs`: `VIRTIO_BLK_T_{IN,OUT,FLUSH}`, `VIRTIO_BLK_S_{OK,IOERR,UNSUPP}`, `VIRTIO_BLK_F_FLUSH`, `VIRTIO_BLK_HDR_LEN = 16`, `VIRTIO_BLK_STATUS_LEN = 1`, `VIRTIO_BLK_SECTOR_SIZE = 512`, `VIRTIO_BLK_SECTORS_PER_BLOCK = 8`, `VIRTIO_BLK_BLOCK_SIZE = 4096`, plus `VirtioBlkReqHdr` LE codec.
+    - `VolumeExtent`, `UpstreamLocation`, `VolumeError`, and `VolumeTable`: validates nonzero 8-sector-aligned extents, no `u64` overflow, `partition_id != 0`, no duplicate partitions, `O(n log n)` pairwise disjointness per `device_id`, and checked `translate(guest_sector, num_sectors)`.
+    - Object-safe async `UpstreamBlkTarget` seam (`submit(&mut self, arena: &dyn UntypedSliceOps, op: BlkUpstreamOp) -> Result<UpstreamHandle, UpstreamResult>`) paired with `BlkBackend::on_upstream_complete` / `on_upstream_complete_with_data` so guest reads, writes, and flushes advance `used.idx` **strictly after** upstream completion fires.
+    - Non-`Clone` `BlkBackend` (`new`, `from_volume_table`, `reset`, `poll_one`, `poll_batch`, `on_upstream_complete`, `on_upstream_complete_with_data`, `flush_notifications`, `has_pending_avail`, `arm_avail_event`) driving `IO02::DeviceSplitRing` with copy-then-validate header decoding: 3-descriptor R/W and 2-descriptor `FLUSH` chains, strict direction flags, exact header/status lengths, 512 B offset + 4 KiB sector/length alignment, `reserved == 0` and `FLUSH` `sector == 0`, checked volume translation, `VIRTIO_BLK_S_UNSUPP` for unsupported request types (zero upstream I/O), `VIRTIO_BLK_S_IOERR` on malformed/OOB/upstream/duplicate-handle/read-len-mismatch errors without leaking in-flight slots, and `EVENT_IDX` wakeup via `DeviceSplitRing::complete_used_and_notify`.
+    - Unit tests (5 tests in `blk_backend::tests`): `VolumeTable` alignment/overflow/disjointness/translation checks, end-to-end R/W/FLUSH deferred out-of-order completion (`used.idx` held at `0` until `on_upstream_complete`), OOB/unsupported/upstream-error/submit-failure/duplicate-handle propagation, bad descriptor flags/lengths/alignment/chain-length/reserved rejection with zero slot leaks (including read-only status preserving sentinel with `used_len = 0`), and `EVENT_IDX` wakeup suppression/triggering + read length mismatch -> `IOERR`.
+- Gotchas:
+  - When a request lacks a valid writable 1-byte status descriptor, `BlkBackend` skips the status write and still completes `head` on `used.ring` with `used_len = 0` so no in-flight ring slot leaks (which `virtio-guest/src/blk.rs` `map_blk_status` rejects as `BlockIoError::IoError`).
+  - `BlkBackend` keeps `self.ring` read-only (`ring(&self) -> &DeviceSplitRing`) so external callers cannot desynchronize `in_flight_count` from `DeviceSplitRing::num_in_flight()`.
+  - `BlkBackend::on_upstream_complete_with_data` writes read payload bytes and the status byte strictly before `DeviceSplitRing::complete_used_and_notify` emits its `Release` fence and advances `used.idx`.
 
 ## IO10
 
