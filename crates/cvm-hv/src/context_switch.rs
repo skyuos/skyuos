@@ -92,6 +92,8 @@ pub const XCR0_ZMM_HI256: u64 = 1 << 6;
 pub const XCR0_HI16_ZMM: u64 = 1 << 7;
 /// Combined AVX-512 `XCR0` bits that Intel/AMD require to be enabled together.
 pub const XCR0_AVX512_MASK: u64 = XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM;
+/// Complete set of `XCR0` state components supported by the fixed 4 KiB [`XsaveArea`].
+pub const XCR0_SUPPORTED_MASK: u64 = XCR0_X87 | XCR0_SSE | XCR0_AVX | XCR0_AVX512_MASK;
 /// Reserved `XCR0` bit 63 (must never be set).
 pub const XCR0_RESERVED_BIT63: u64 = 1 << 63;
 
@@ -124,7 +126,7 @@ pub enum ContextSwitchError {
     NonUserGsBase(u64),
     /// `IA32_KERNEL_GS_BASE` lies at or above [`USER_VA_LIMIT`] (`2^47`).
     NonUserKernelGsBase(u64),
-    /// `XCR0` feature mask is invalid (missing `X87|SSE`, bit 63 set, or partial AVX-512).
+    /// `XCR0` feature mask is invalid (missing `X87|SSE`, unsupported bits, or partial AVX-512).
     InvalidXcr0Mask(u64),
     /// `MXCSR_MASK` cannot represent [`DEFAULT_MXCSR`].
     InvalidMxcsrMask(u32),
@@ -144,6 +146,8 @@ pub enum ContextSwitchError {
     InvalidMxcsr { mxcsr: u32, mxcsr_mask: u32 },
     /// Raw memory range passed to [`scrub_raw_region`] is null (with non-zero len) or wraps.
     InvalidStackRange { addr: usize, len: usize },
+    /// Initial CPL3 entry frame (`rip`, `rsp`, or `rflags`) failed safe-return validation.
+    InvalidReturnFrame(HvStatus),
 }
 
 impl fmt::Display for ContextSwitchError {
@@ -183,6 +187,9 @@ impl fmt::Display for ContextSwitchError {
             }
             Self::InvalidStackRange { addr, len } => {
                 write!(f, "invalid stack scrub range {addr:#x}..+{len:#x}")
+            }
+            Self::InvalidReturnFrame(status) => {
+                write!(f, "invalid CPL3 return frame ({status:?})")
             }
         }
     }
@@ -608,7 +615,7 @@ impl XsaveConfig {
         if (self.xcr0_mask & (XCR0_X87 | XCR0_SSE)) != (XCR0_X87 | XCR0_SSE) {
             return Err(ContextSwitchError::InvalidXcr0Mask(self.xcr0_mask));
         }
-        if (self.xcr0_mask & XCR0_RESERVED_BIT63) != 0 {
+        if (self.xcr0_mask & !XCR0_SUPPORTED_MASK) != 0 {
             return Err(ContextSwitchError::InvalidXcr0Mask(self.xcr0_mask));
         }
         let avx512_bits = self.xcr0_mask & XCR0_AVX512_MASK;
@@ -1013,10 +1020,16 @@ impl PartitionContext {
         segment_bases: SegmentBases,
         config: &XsaveConfig,
     ) -> Result<Self, ContextSwitchError> {
+        let gprs = SavedGprs::new_user_entry(rip, rsp, rflags);
+        gprs.validate_iretq_return()
+            .map_err(ContextSwitchError::InvalidReturnFrame)?;
+        if !is_canonical_user_va(rsp) {
+            return Err(ContextSwitchError::InvalidReturnFrame(HvStatus::Einval));
+        }
         segment_bases.validate_user()?;
         let xsave = XsaveArea::new_init(config)?;
         Ok(Self {
-            gprs: SavedGprs::new_user_entry(rip, rsp, rflags),
+            gprs,
             segment_bases,
             xsave,
         })
@@ -1146,7 +1159,8 @@ mod arch {
         }
     }
 
-    /// Executes `XSAVE` for component mask `mask` into the 64-byte aligned
+    /// Executes `XSAVE64` (REX.W 64-bit format, preserving full 64-bit x87
+    /// `FIP`/`FDP` pointers) for component mask `mask` into the 64-byte aligned
     /// buffer at `buf_ptr`.
     ///
     /// # Safety
@@ -1159,7 +1173,7 @@ mod arch {
         let lo = mask as u32;
         let hi = (mask >> 32) as u32;
         core::arch::asm!(
-            "xsave [{ptr}]",
+            "xsave64 [{ptr}]",
             ptr = in(reg) buf_ptr,
             in("eax") lo,
             in("edx") hi,
@@ -1167,7 +1181,8 @@ mod arch {
         );
     }
 
-    /// Executes `XSAVEOPT` for component mask `mask` into the 64-byte aligned
+    /// Executes `XSAVEOPT64` (REX.W 64-bit format, preserving full 64-bit x87
+    /// `FIP`/`FDP` pointers) for component mask `mask` into the 64-byte aligned
     /// buffer at `buf_ptr`.
     ///
     /// # Safety
@@ -1180,7 +1195,7 @@ mod arch {
         let lo = mask as u32;
         let hi = (mask >> 32) as u32;
         core::arch::asm!(
-            "xsaveopt [{ptr}]",
+            "xsaveopt64 [{ptr}]",
             ptr = in(reg) buf_ptr,
             in("eax") lo,
             in("edx") hi,
@@ -1188,7 +1203,8 @@ mod arch {
         );
     }
 
-    /// Executes `XRSTOR` for component mask `mask` from the 64-byte aligned,
+    /// Executes `XRSTOR64` (REX.W 64-bit format, restoring full 64-bit x87
+    /// `FIP`/`FDP` pointers) for component mask `mask` from the 64-byte aligned,
     /// validated buffer at `buf_ptr`.
     ///
     /// # Safety
@@ -1202,7 +1218,7 @@ mod arch {
         let lo = mask as u32;
         let hi = (mask >> 32) as u32;
         core::arch::asm!(
-            "xrstor [{ptr}]",
+            "xrstor64 [{ptr}]",
             ptr = in(reg) buf_ptr,
             in("eax") lo,
             in("edx") hi,
@@ -2066,10 +2082,109 @@ mod tests {
     }
 
     #[test]
+    fn xsave_rejects_unsupported_mpx_pkru_and_amx_xcr0_bits() {
+        let base = XCR0_X87 | XCR0_SSE | XCR0_AVX;
+        let mpx_bndregs = 1u64 << 3;
+        let mpx_bndcsr = 1u64 << 4;
+        let pkru = 1u64 << 9;
+        let amx_tilecfg = 1u64 << 17;
+        let amx_tiledata = 1u64 << 18;
+        for unsupported in [
+            mpx_bndregs,
+            mpx_bndcsr,
+            mpx_bndregs | mpx_bndcsr,
+            pkru,
+            amx_tilecfg,
+            amx_tiledata,
+            amx_tilecfg | amx_tiledata,
+        ] {
+            let mask = base | unsupported;
+            assert_eq!(
+                XsaveConfig::new(mask, XSAVE_MAX_AREA_SIZE, 0, false),
+                Err(ContextSwitchError::InvalidXcr0Mask(mask)),
+                "unsupported XCR0 mask {mask:#x} must be rejected"
+            );
+        }
+        assert_eq!(
+            XsaveConfig::new(
+                XCR0_SUPPORTED_MASK,
+                XSAVE_AVX512_SIZE,
+                DEFAULT_MXCSR_MASK,
+                false
+            )
+            .map(|c| c.xcr0_mask),
+            Ok(XCR0_SUPPORTED_MASK)
+        );
+    }
+
+    #[test]
+    fn new_user_entry_rejects_invalid_rip_rsp_and_rflags() {
+        let cfg = XsaveConfig::sse_default();
+        let bases = SegmentBases::zeroed();
+        let valid_rip = 0x0000_0000_0040_0000;
+        let valid_rsp = 0x0000_0000_0080_0000;
+        let valid_rflags = RFLAGS_IF | RFLAGS_ALWAYS_1;
+
+        assert!(PartitionContext::new_clean(&cfg).is_ok());
+        assert!(
+            PartitionContext::new_user_entry(valid_rip, valid_rsp, valid_rflags, bases, &cfg)
+                .is_ok()
+        );
+
+        for bad_rip in [
+            0x0000_8000_0000_0000,
+            0xFFFF_7FFF_FFFF_FFFF,
+            ENTRY_AREA_VA,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                PartitionContext::new_user_entry(bad_rip, valid_rsp, valid_rflags, bases, &cfg),
+                Err(ContextSwitchError::InvalidReturnFrame(HvStatus::Einval)),
+                "bad rip={bad_rip:#x}"
+            );
+        }
+
+        for bad_rsp in [
+            0x0000_8000_0000_0000,
+            0xFFFF_7FFF_FFFF_FFFF,
+            ENTRY_AREA_VA,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                PartitionContext::new_user_entry(valid_rip, bad_rsp, valid_rflags, bases, &cfg),
+                Err(ContextSwitchError::InvalidReturnFrame(HvStatus::Einval)),
+                "bad rsp={bad_rsp:#x}"
+            );
+        }
+
+        for bad_rflags in [
+            0,
+            RFLAGS_ALWAYS_1,
+            valid_rflags | RFLAGS_NT,
+            valid_rflags | (3 << 12),
+        ] {
+            assert_eq!(
+                PartitionContext::new_user_entry(valid_rip, valid_rsp, bad_rflags, bases, &cfg),
+                Err(ContextSwitchError::InvalidReturnFrame(HvStatus::Einval)),
+                "bad rflags={bad_rflags:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn context_switch_error_maps_to_einval_and_formats() {
         let err = ContextSwitchError::ReservedXsaveHeaderBytes;
         assert_eq!(HvStatus::from(err), HvStatus::Einval);
         assert!(!std::format!("{err}").is_empty());
+        assert_eq!(
+            HvStatus::from(ContextSwitchError::InvalidReturnFrame(HvStatus::Einval)),
+            HvStatus::Einval
+        );
+        assert!(!std::format!(
+            "{}",
+            ContextSwitchError::InvalidReturnFrame(HvStatus::Einval)
+        )
+        .is_empty());
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[0], OFF_SYSCALL_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[1], OFF_IST_NMI_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[2], OFF_IST_DB_STACK);
