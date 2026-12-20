@@ -8,14 +8,17 @@
 //! - Descriptor free list with in-use bitmap, private shadow `chain_next` links, and
 //!   in-flight `published` tracking so `free_chain`, `push_avail`, and `pop_used` never
 //!   trust device-mutable DMA fields.
-//! - Primitive `EVENT_IDX` accessors (`read_avail_event`, `write_used_event`,
-//!   `read_avail_idx`, `read_used_idx`) so `VG02` layers notification suppression
-//!   on top without duplicating offsets.
+//! - `EVENT_IDX` notification suppression and halt re-check protocol
+//!   (`publish_avail_and_should_notify`, `push_avail_and_should_notify`,
+//!   `arm_used_event`, `recheck_used_event_before_halt`) over `hv_abi::VRING_*`
+//!   offsets (design §7.1).
 
 use core::fmt;
 
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::ArenaRegion;
+
+use crate::event_idx::{need_event, HaltCheck};
 
 pub use hv_abi::{
     VRING_AVAIL_FLAGS_OFFSET, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_OFFSET, VRING_AVAIL_RING_OFFSET,
@@ -332,6 +335,7 @@ pub struct SplitRing {
     free_count: usize,
     num_in_flight: u16,
     avail_idx: u16,
+    last_avail_notified: u16,
     last_used_idx: u16,
 }
 
@@ -365,6 +369,7 @@ impl SplitRing {
             free_count: QUEUE_SIZE,
             num_in_flight: 0,
             avail_idx: 0,
+            last_avail_notified: 0,
             last_used_idx: 0,
         })
     }
@@ -402,8 +407,9 @@ impl SplitRing {
     }
 
     /// Resets a quiesced queue by zeroing its 12 KiB DMA metadata slot and then
-    /// rebuilding `avail_idx`, `last_used_idx`, `num_in_flight`, `in_flight`,
-    /// `published`, `chain_next`, `in_use`, and the free list to their fresh-ring state.
+    /// rebuilding `avail_idx`, `last_avail_notified`, `last_used_idx`, `num_in_flight`,
+    /// `in_flight`, `published`, `chain_next`, `in_use`, and the free list to their
+    /// fresh-ring state.
     ///
     /// Callers must ensure the device is no longer accessing this queue before calling
     /// `reset`. If zeroing fails bounds validation or returns an error, in-memory state
@@ -426,6 +432,7 @@ impl SplitRing {
         self.free_count = QUEUE_SIZE;
         self.num_in_flight = 0;
         self.avail_idx = 0;
+        self.last_avail_notified = 0;
         self.last_used_idx = 0;
         Ok(())
     }
@@ -466,6 +473,11 @@ impl SplitRing {
     /// Returns the cached guest producer index (`avail.idx`).
     pub const fn avail_idx(&self) -> u16 {
         self.avail_idx
+    }
+
+    /// Returns the `avail.idx` watermark at the last `EVENT_IDX` notify check.
+    pub const fn last_avail_notified(&self) -> u16 {
+        self.last_avail_notified
     }
 
     /// Returns the cached guest consumer index (`last_used_idx`).
@@ -604,7 +616,9 @@ impl SplitRing {
     /// and any descriptor already in flight. On DMA success, marks every descriptor in the
     /// chain `in_flight`, marks `head` `published`, updates `avail_idx`, and increments
     /// `num_in_flight`. Returns the newly published `avail.idx`.
-    /// (`VG02` layers `EVENT_IDX` notification suppression on top.)
+    /// Call [`Self::publish_avail_and_should_notify`] (or use
+    /// [`Self::push_avail_and_should_notify`]) to execute the `EVENT_IDX` fence and
+    /// `used.avail_event` check.
     pub fn push_avail<D: UntypedSliceOps>(
         &mut self,
         dma: &D,
@@ -724,6 +738,107 @@ impl SplitRing {
     ) -> Result<u16, VirtioError> {
         let slot = usize::from(idx & RING_MASK);
         Ok(dma.load_u16_acquire(self.base_offset + AVAIL_RING_OFFSET + slot * 2)?)
+    }
+
+    /// Publishes the cached `avail.idx` with `Release` ordering, issues a full `SeqCst`
+    /// store-load barrier, reads `used.avail_event`, and returns whether the guest must
+    /// notify the device (design §7.1, Virtio 1.2 §2.7.10).
+    ///
+    /// If no new entries were pushed since `last_avail_notified`, returns `Ok(false)`
+    /// without issuing any DMA operations. `last_avail_notified` is advanced only after
+    /// both the `avail.idx` store and `used.avail_event` load succeed so a transient DMA
+    /// error never drops a pending notification.
+    pub fn publish_avail_and_should_notify<D: UntypedSliceOps>(
+        &mut self,
+        dma: &D,
+    ) -> Result<bool, VirtioError> {
+        let old_idx = self.last_avail_notified;
+        let new_idx = self.avail_idx;
+        if new_idx == old_idx {
+            return Ok(false);
+        }
+        dma.store_u16_release(self.base_offset + VRING_AVAIL_IDX_OFFSET, new_idx)?;
+        self.check_avail_event_and_advance(dma, old_idx, new_idx)
+    }
+
+    /// Pushes descriptor chain head `head` via [`Self::push_avail`], then executes the
+    /// `SeqCst` store-load barrier and `used.avail_event` check without a redundant
+    /// `avail.idx` store.
+    ///
+    /// Returns `Ok(true)` if the caller should ring `HvCall::DmaNotify`, or `Ok(false)`
+    /// if the notification is suppressed by `EVENT_IDX`.
+    pub fn push_avail_and_should_notify<D: UntypedSliceOps>(
+        &mut self,
+        dma: &D,
+        head: u16,
+    ) -> Result<bool, VirtioError> {
+        let old_idx = self.last_avail_notified;
+        let new_idx = self.push_avail(dma, head)?;
+        self.check_avail_event_and_advance(dma, old_idx, new_idx)
+    }
+
+    /// Writes `avail.used_event = self.last_used_idx` with `Release` ordering to arm
+    /// completion notifications for the next entry the device publishes (design §7.1).
+    pub fn arm_used_event<D: UntypedSliceOps>(&self, dma: &D) -> Result<(), VirtioError> {
+        dma.store_u16_release(
+            self.base_offset + VRING_AVAIL_USED_EVENT_OFFSET,
+            self.last_used_idx,
+        )?;
+        Ok(())
+    }
+
+    /// Arms `avail.used_event = self.last_used_idx`, executes a full `SeqCst` store-load
+    /// barrier, and re-reads `used.idx` before calling `PollOrHalt` (design §7.1).
+    ///
+    /// Matches the agent-side mirror of Linux's `virtqueue_enable_cb_prepare` +
+    /// double-check pattern so a completion published concurrently with the halt
+    /// transition is never lost. Rejects hostile `used.idx` jumps beyond `num_in_flight`
+    /// or backwards movement with [`VirtioError::InvalidUsedIndex`].
+    pub fn recheck_used_event_before_halt<D: UntypedSliceOps>(
+        &self,
+        dma: &D,
+    ) -> Result<HaltCheck, VirtioError> {
+        self.arm_used_event(dma)?;
+        dma.fence_seq_cst();
+        let used_idx = dma.load_u16_acquire(self.base_offset + VRING_USED_IDX_OFFSET)?;
+        let pending = used_idx.wrapping_sub(self.last_used_idx);
+        if pending == 0 {
+            return Ok(HaltCheck::SafeToHalt);
+        }
+        if pending > self.num_in_flight {
+            return Err(VirtioError::InvalidUsedIndex {
+                expected_max: self.last_used_idx.wrapping_add(self.num_in_flight),
+                observed: used_idx,
+            });
+        }
+        Ok(HaltCheck::WorkPending {
+            observed_used_idx: used_idx,
+        })
+    }
+
+    fn check_avail_event_and_advance<D: UntypedSliceOps>(
+        &mut self,
+        dma: &D,
+        old_idx: u16,
+        new_idx: u16,
+    ) -> Result<bool, VirtioError> {
+        // Store-load barrier ensures the avail_event load cannot be hoisted before avail.idx.
+        dma.fence_seq_cst();
+        let avail_event = dma.load_u16_acquire(self.base_offset + VRING_USED_AVAIL_EVENT_OFFSET)?;
+        self.last_avail_notified = new_idx;
+        Ok(need_event(avail_event, new_idx, old_idx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cursors_for_test(
+        &mut self,
+        avail_idx: u16,
+        last_avail_notified: u16,
+        last_used_idx: u16,
+    ) {
+        self.avail_idx = avail_idx;
+        self.last_avail_notified = last_avail_notified;
+        self.last_used_idx = last_used_idx;
     }
 
     fn walk_private_chain(

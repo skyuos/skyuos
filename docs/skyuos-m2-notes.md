@@ -78,7 +78,21 @@ _Pending._
 
 ## VG02
 
-_Pending._
+- Branch: `gemini/VG02-event-idx`
+- Scope:
+  - `crates/virtio-guest/src/event_idx.rs` (re-exported from `crates/virtio-guest/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, no glob re-exports):
+    - `need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool`: `const fn` implementing Virtio 1.2 §2.7.7 / §2.7.10 wrapping arithmetic (`new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)`).
+    - `HaltCheck` (`SafeToHalt` | `WorkPending { observed_used_idx: u16 }`) with `should_halt()` / `is_work_pending()` helpers so callers cannot invert the halt decision polarity.
+  - `crates/virtio-guest/src/split_ring.rs`:
+    - Added `last_avail_notified: u16` cursor (initialized in `new` / `init_in_dma` / `init_from_region`, cleared in `reset` only after `zero_queue_slot` succeeds, exposed via `last_avail_notified()`).
+    - `publish_avail_and_should_notify(&mut self, dma) -> Result<bool, VirtioError>`: short-circuits with `Ok(false)` and zero DMA ops when `avail_idx == last_avail_notified`; otherwise writes `avail.idx` with `Release` (`VRING_AVAIL_IDX_OFFSET`), issues `dma.fence_seq_cst()`, reads `used.avail_event` with `Acquire` (`VRING_USED_AVAIL_EVENT_OFFSET`), advances `last_avail_notified` only after both DMA ops succeed, and returns `need_event(avail_event, new_idx, old_idx)`.
+    - `push_avail_and_should_notify(&mut self, dma, head) -> Result<bool, VirtioError>`: chains `push_avail` with the `SeqCst` barrier + `used.avail_event` check without a redundant `avail.idx` store.
+    - `arm_used_event(&self, dma) -> Result<(), VirtioError>`: writes `avail.used_event = self.last_used_idx` with `Release` (`VRING_AVAIL_USED_EVENT_OFFSET`).
+    - `recheck_used_event_before_halt(&self, dma) -> Result<HaltCheck, VirtioError>`: §7.1 agent-side mirror (`arm_used_event` → `dma.fence_seq_cst()` → `Acquire`-load `used.idx` at `VRING_USED_IDX_OFFSET`), rejecting hostile jumps beyond `num_in_flight` or backwards movement with `VirtioError::InvalidUsedIndex`.
+  - Unit tests in `event_idx::tests` using a `SpyDma` wrapper over `frame_mock::MockDmaRegion` that asserts exact DMA operation ordering and injects simulated device writes strictly inside `fence_seq_cst()`: `need_event` truth table & wrap-around, `publish_avail_and_should_notify` / `push_avail_and_should_notify` suppression & firing & barrier order, single-descriptor publish vs device sleep race across `0xFFFF -> 0x0000`, DMA error preservation of `last_avail_notified`, `recheck_used_event_before_halt` quiet ring / mid-barrier completion race / wrap-around / invalid `used.idx`, and `reset` clearing `last_avail_notified`.
+- Gotchas:
+  - Always call `publish_avail_and_should_notify` (or `push_avail_and_should_notify`) instead of calling `read_avail_event` directly after `push_avail` so the `SeqCst` store-load barrier stays strictly between writing `avail.idx` and reading `used.avail_event`.
+  - If `push_avail_and_should_notify` fails while loading `used.avail_event` after `push_avail` already committed `avail.idx`, `last_avail_notified` stays at the old watermark; retry with `publish_avail_and_should_notify` to avoid dropping a kick.
 
 ## VG03
 
