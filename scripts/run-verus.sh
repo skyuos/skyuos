@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/verify-versions.env"
 VERUS_FILES=(
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
+    "verify/verus/virtio_ring_progress.rs"
 )
 
 resolve_abs_path() {
