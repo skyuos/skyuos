@@ -23,7 +23,7 @@
 //!    it is running a user ASID (direct local-interrupt flag on the same core, or
 //!    fixed-mode IPI on [`EVENT_INJECT_IPI_VECTOR`] across cores).
 //! 4. **Default-off `test-console` (§8):** `ConsoleWrite` (`0x0106`),
-//!    [`ConsoleSink`], and [`handle_console_write`] exist **only** under
+//!    `ConsoleSink`, and `handle_console_write` exist **only** under
 //!    `#[cfg(feature = "test-console")]`. Confidential builds keep it disabled
 //!    so zero console-write code is compiled and `0x0106` returns [`HvStatus::Enosys`]
 //!    to Partition 0 (`Eperm` to agents).
@@ -730,6 +730,33 @@ impl SnapAckQueue {
         true
     }
 
+    /// Non-destructively copies up to `out.len()` queued notices in FIFO order
+    /// without advancing `tail` or decrementing `len`.
+    pub fn peek_into(&self, out: &mut [SnapCommitAckNotice]) -> usize {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        let inner = unsafe { &*self.inner.get() };
+        let count = out.len().min(inner.len);
+        let mut idx = inner.tail;
+        for slot in out.iter_mut().take(count) {
+            *slot = inner.buf[idx];
+            idx = (idx + 1) % MAX_SNAP_ACK_QUEUE;
+        }
+        count
+    }
+
+    /// Advances `tail` and decrements `len` by `count.min(len)`, returning the
+    /// number of notices actually consumed.
+    pub fn consume(&self, count: usize) -> usize {
+        let _guard = self.acquire();
+        // Safety: `lock` guarantees exclusive access to `inner`.
+        let inner = unsafe { &mut *self.inner.get() };
+        let take = count.min(inner.len);
+        inner.tail = (inner.tail + take) % MAX_SNAP_ACK_QUEUE;
+        inner.len -= take;
+        take
+    }
+
     /// Drains up to `out.len()` queued notices in FIFO order.
     pub fn pop_into(&self, out: &mut [SnapCommitAckNotice]) -> usize {
         let _guard = self.acquire();
@@ -952,7 +979,7 @@ pub fn handle_poll_snap_commit_acks<M: P0MemIo + ?Sized>(
     let mut wire = [0u8; 16 * SNAP_ACK_NOTICE_LEN];
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        let got = queue.pop_into(&mut chunk[..want]);
+        let got = queue.peek_into(&mut chunk[..want]);
         if got == 0 {
             break;
         }
@@ -962,7 +989,15 @@ pub fn handle_poll_snap_commit_acks<M: P0MemIo + ?Sized>(
                 .copy_from_slice(&encode_snap_ack_notice_le(notice));
         }
         let dst_gpa = out_gpa + (written * SNAP_ACK_NOTICE_LEN) as u64;
-        p0_mem.write_p0_bytes(dst_gpa, &wire[..got * SNAP_ACK_NOTICE_LEN])?;
+        if let Err(status) = p0_mem.write_p0_bytes(dst_gpa, &wire[..got * SNAP_ACK_NOTICE_LEN]) {
+            if written > 0 {
+                return Ok(written);
+            }
+            return Err(status.into());
+        }
+        // Advance `tail` strictly after `write_p0_bytes` succeeds so notices are never dropped.
+        let consumed = queue.consume(got);
+        debug_assert_eq!(consumed, got);
         written += got;
         remaining -= got;
         if got < want {
@@ -1356,6 +1391,66 @@ where
             )
         }
         (_, HvCall::RunUserAsid { asid, regs_gpa }) => {
+            // Pre-validate caller/ASID/regs_gpa before entering ActiveUserTracker so
+            // invalid calls always return their real error instead of PendingEvent.
+            if asid == hv_abi::KERNEL_ASID || asid > hv_abi::MAX_USER_ASIDS {
+                return run_user_result_to_hypercall(Err(HvStatus::Einval));
+            }
+            let Some(space) = ctx.space_set.get(caller_partition_id) else {
+                return run_user_result_to_hypercall(Err(HvStatus::Einval));
+            };
+            if space.kind() != PartitionKind::Agent {
+                return run_user_result_to_hypercall(Err(HvStatus::Eperm));
+            }
+            if space.user_root(asid).is_none() {
+                return run_user_result_to_hypercall(Err(HvStatus::Einval));
+            }
+            let Some(slice) = ctx
+                .map
+                .partition(caller_partition_id)
+                .filter(|p| p.kind == PartitionKind::Agent)
+            else {
+                return run_user_result_to_hypercall(Err(HvStatus::Einval));
+            };
+            if let Err(status) =
+                crate::run_user::validate_regs_gpa(regs_gpa, slice.kernel_typed_len)
+            {
+                return run_user_result_to_hypercall(Err(status));
+            }
+
+            let entered = match ctx.active_users.try_enter_user_asid(
+                caller_core_id,
+                caller_partition_id,
+                ctx.caller_shared,
+            ) {
+                Ok(entered) => entered,
+                Err(err) => return run_user_result_to_hypercall(Err(err.into())),
+            };
+            if !entered {
+                return run_user_result_to_hypercall(Ok(hv_abi::UserExitInfo {
+                    reason: hv_abi::UserExitReason::PendingEvent as u32,
+                    vector: 0,
+                    fault_addr: 0,
+                    error_code: 0,
+                }));
+            }
+
+            struct ActiveUserGuard<'a> {
+                tracker: &'a ActiveUserTracker,
+                core_id: u16,
+                partition_id: u16,
+            }
+            impl Drop for ActiveUserGuard<'_> {
+                fn drop(&mut self) {
+                    self.tracker.exit_user_asid(self.core_id, self.partition_id);
+                }
+            }
+            let _active_guard = ActiveUserGuard {
+                tracker: ctx.active_users,
+                core_id: caller_core_id,
+                partition_id: caller_partition_id,
+            };
+
             let res = run_user_asid(
                 ctx.space_set,
                 ctx.map,
@@ -1366,6 +1461,7 @@ where
                 ctx.user_xsave,
                 ctx.xsave_config,
             );
+            drop(_active_guard);
             run_user_result_to_hypercall(res)
         }
         (_, HvCall::DmaNotify { .. }) => dispatch_dma_notify_call(
@@ -2707,6 +2803,350 @@ mod tests {
             core::mem::size_of::<PollOrHaltOutcome>(),
             CoreState::Online,
             Rc::new(0u8),
+        );
+    }
+
+    struct FailingP0Mem {
+        ram: Vec<u8>,
+        fail_on_call: Option<usize>,
+        writes: usize,
+    }
+    impl FailingP0Mem {
+        fn new(size: usize, fail_on_call: Option<usize>) -> Self {
+            Self {
+                ram: vec![0u8; size],
+                fail_on_call,
+                writes: 0,
+            }
+        }
+    }
+    impl P0MemIo for FailingP0Mem {
+        fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+            let start = usize::try_from(gpa).map_err(|_| HvStatus::Efault)?;
+            let end = start.checked_add(dst.len()).ok_or(HvStatus::Efault)?;
+            let slice = self.ram.get(start..end).ok_or(HvStatus::Efault)?;
+            dst.copy_from_slice(slice);
+            Ok(())
+        }
+        fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+            let call_idx = self.writes;
+            self.writes += 1;
+            if self.fail_on_call == Some(call_idx) {
+                return Err(HvStatus::Efault);
+            }
+            let start = usize::try_from(gpa).map_err(|_| HvStatus::Efault)?;
+            let end = start.checked_add(src.len()).ok_or(HvStatus::Efault)?;
+            let slice = self.ram.get_mut(start..end).ok_or(HvStatus::Efault)?;
+            slice.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn poll_snap_commit_acks_preserves_queue_on_write_failure() {
+        let map = test_map_two_agents();
+        let queues = SnapAckQueueTable::new();
+        let q0 = queues.queue(0).unwrap();
+        let slot_off = SNAP_CTRL_G2P_DATA.offset as u32;
+
+        // 1. Failing on chunk 0 returns Efault and keeps every notice intact.
+        for i in 0..4u32 {
+            assert!(q0.push(SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: slot_off + i * SNAP_CTRL_G2P_SLOT_SIZE as u32,
+            }));
+        }
+        let mut fail_first = FailingP0Mem::new(4096, Some(0));
+        let err = handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 4, &queues, &mut fail_first)
+            .unwrap_err();
+        assert_eq!(HvStatus::from(err), HvStatus::Efault);
+        assert_eq!(q0.len(), 4);
+
+        // Retrying with working memory drains all 4 in original FIFO order.
+        let mut ok_mem = MockP0Mem::new(4096);
+        assert_eq!(
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 4, &queues, &mut ok_mem).unwrap(),
+            4
+        );
+        assert_eq!(q0.len(), 0);
+        for i in 0..4u32 {
+            let off = 0x100 + (i as usize) * SNAP_ACK_NOTICE_LEN;
+            let got = &ok_mem.ram[off..off + SNAP_ACK_NOTICE_LEN];
+            assert_eq!(
+                u32::from_le_bytes([got[4], got[5], got[6], got[7]]),
+                slot_off + i * SNAP_CTRL_G2P_SLOT_SIZE as u32
+            );
+        }
+
+        // 2. Multi-chunk write where chunk 0 (16) succeeds and chunk 1 (4) fails:
+        //    returns Ok(16) and preserves the remaining 4 notices in FIFO order.
+        for i in 0..20u32 {
+            assert!(q0.push(SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: slot_off + i * SNAP_CTRL_G2P_SLOT_SIZE as u32,
+            }));
+        }
+        let mut fail_second = FailingP0Mem::new(4096, Some(1));
+        let partial =
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 20, &queues, &mut fail_second).unwrap();
+        assert_eq!(partial, 16);
+        assert_eq!(q0.len(), 4);
+
+        let mut ok_tail = MockP0Mem::new(4096);
+        assert_eq!(
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x200, 8, &queues, &mut ok_tail).unwrap(),
+            4
+        );
+        assert!(q0.is_empty());
+        for i in 0..4u32 {
+            let off = 0x200 + (i as usize) * SNAP_ACK_NOTICE_LEN;
+            let got = &ok_tail.ram[off..off + SNAP_ACK_NOTICE_LEN];
+            assert_eq!(
+                u32::from_le_bytes([got[4], got[5], got[6], got[7]]),
+                slot_off + (16 + i) * SNAP_CTRL_G2P_SLOT_SIZE as u32
+            );
+        }
+    }
+
+    struct InjectingUserRun<'a> {
+        map: &'a StaticPartitionMap,
+        shared: &'a AtomicVcpuSharedState,
+        active_users: &'a ActiveUserTracker,
+        regs_buf: [u8; 160],
+        stacks: [[u8; 64]; 5],
+        entered: usize,
+        observed_active_pid: u16,
+        cross_core_ipis: Vec<u16>,
+    }
+
+    impl<'a> InjectingUserRun<'a> {
+        fn new(
+            map: &'a StaticPartitionMap,
+            shared: &'a AtomicVcpuSharedState,
+            active_users: &'a ActiveUserTracker,
+        ) -> Self {
+            let regs = hv_abi::UserRegs {
+                rip: 0x0040_0000,
+                rsp: 0x0040_1000,
+                rflags: crate::syscall::RFLAGS_IF | crate::syscall::RFLAGS_ALWAYS_1,
+                ..hv_abi::UserRegs::default()
+            };
+            Self {
+                map,
+                shared,
+                active_users,
+                regs_buf: crate::run_user::encode_user_regs_le(&regs),
+                stacks: [[0u8; 64]; 5],
+                entered: 0,
+                observed_active_pid: 0,
+                cross_core_ipis: Vec::new(),
+            }
+        }
+    }
+
+    impl UserRunBackend for InjectingUserRun<'_> {
+        fn read_user_regs(&self, _gpa: u64, dst: &mut [u8; 160]) -> Result<(), HvStatus> {
+            *dst = self.regs_buf;
+            Ok(())
+        }
+        fn write_user_regs(&mut self, _gpa: u64, src: &[u8; 160]) -> Result<(), HvStatus> {
+            self.regs_buf = *src;
+            Ok(())
+        }
+        fn read_event_state(&self) -> (u32, u32) {
+            (
+                self.shared.load_pending_events(Ordering::Acquire),
+                u32::from(self.shared.load_evt_masked()),
+            )
+        }
+        fn active_cr3(&self) -> u64 {
+            0x0020_0000
+        }
+        fn entry_stacks_mut(&mut self) -> crate::context_switch::CoreEntryStacks<'_> {
+            let [s0, s1, s2, s3, s4] = &mut self.stacks;
+            crate::context_switch::CoreEntryStacks {
+                entry_stack: s0,
+                ist_nmi: s1,
+                ist_db: s2,
+                ist_df: s3,
+                ist_mc: s4,
+                ist_vc_ve: None,
+            }
+        }
+        fn enter_user_asid(
+            &mut self,
+            _user_root: crate::address_space::AsidRoot,
+            gprs: &crate::context_switch::SavedGprs,
+            segments: &crate::context_switch::SegmentBases,
+            xsave: &XsaveArea,
+        ) -> UserExitTrap {
+            self.entered += 1;
+            self.observed_active_pid = self.active_users.active_partition(2);
+            let mut ipi = MockEventIpi(Vec::new());
+            let out = handle_inject_agent_event(
+                self.map,
+                0, // Partition 0 on core 0
+                0,
+                1, // Agent 1 running on core 2
+                EV_VIRTIO_NET,
+                self.shared,
+                None,
+                self.active_users,
+                &mut ipi,
+            )
+            .expect("cross-core InjectAgentEvent inside user ASID");
+            assert!(out.interrupted_user_asid);
+            assert!(out.ipi_sent);
+            self.cross_core_ipis = ipi.0;
+            UserExitTrap::PendingEvent {
+                gprs: *gprs,
+                segments: *segments,
+                xsave: *xsave,
+            }
+        }
+    }
+
+    #[test]
+    fn unified_dispatcher_brackets_run_user_asid_for_inject_preemption() {
+        let map = test_map_two_agents();
+        let mut pt_mem = DummyPtMem::new();
+        let frames = EntryAreaFrames {
+            trampoline_hpa: 0x0010_0000,
+            gdt_tss_hpa: 0x0010_1000,
+            idt_hpa: 0x0010_2000,
+            meta_hpa: 0x0010_3000,
+            syscall_stack_hpas: [0x0010_4000, 0x0010_5000, 0x0010_6000, 0x0010_7000],
+            ist_nmi_stack_hpas: [0x0010_8000, 0x0010_9000, 0x0010_A000, 0x0010_B000],
+            ist_db_stack_hpas: [0x0010_C000, 0x0010_D000, 0x0010_E000, 0x0010_F000],
+            ist_df_stack_hpas: [0x0011_0000, 0x0011_1000, 0x0011_2000, 0x0011_3000],
+            ist_mc_stack_hpas: [0x0011_4000, 0x0011_5000, 0x0011_6000, 0x0011_7000],
+            ist_vc_ve_stack_hpas: [0x0011_8000, 0x0011_9000, 0x0011_A000, 0x0011_B000],
+        };
+        let pdpt0 = build_entry_area_pdpt(&mut pt_mem, &frames).unwrap();
+        let pdpt1 = build_entry_area_pdpt(&mut pt_mem, &frames).unwrap();
+        let mut space_set = AddressSpaceSet::new();
+        space_set
+            .init_partition0(
+                &mut pt_mem,
+                &map,
+                &[pdpt0, pdpt1],
+                P0ProtLayout::data_only(),
+            )
+            .unwrap();
+        space_set
+            .init_agent(&mut pt_mem, &map, 1, pdpt0, |g| {
+                split_code_data_prot(g, PAGE_SIZE)
+            })
+            .unwrap();
+        space_set
+            .get_mut(1)
+            .unwrap()
+            .create_user_asid(&mut pt_mem, 1)
+            .unwrap();
+
+        let mut tlb = DummyTlb(Vec::new());
+        let mut dma_ops = DummyDmaOps;
+        let arena = MockArena::new();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let a1 = AtomicVcpuSharedState::new();
+        let active_users = ActiveUserTracker::new();
+        let mut user_run = InjectingUserRun::new(&map, &a1, &active_users);
+        let mut user_xsave = XsaveArea::new_clean();
+        let xsave_cfg = XsaveConfig::sse_default();
+        let mut sched = CoreScheduler::new(2);
+        sched.register(1).unwrap();
+        sched.start(1000).unwrap();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let agent_shared = [None, Some(&a1)];
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let mut p0_mem = MockP0Mem::new(4096);
+        let mut doorbell_ipi = MockDoorbellIpi(Vec::new());
+        let mut event_ipi = MockEventIpi(Vec::new());
+        let mut timer = DummyTimer;
+        let mut halt = DummyHalt;
+        let mut now_fn = || 1000u64;
+        let mut ext = NoP0Extension;
+        #[cfg(feature = "test-console")]
+        let mut console = MockConsole(Vec::new());
+
+        let mut ctx = UnifiedDispatchCtx {
+            map: &map,
+            space_set: &mut space_set,
+            pt_mem: &mut pt_mem,
+            tlb: &mut tlb,
+            dma_ops: &mut dma_ops,
+            arena_reader: &arena,
+            user_run: &mut user_run,
+            user_xsave: &mut user_xsave,
+            xsave_config: &xsave_cfg,
+            scheduler: &mut sched,
+            caller_shared: &a1,
+            worker_shared: &worker_shared,
+            agent_shared: &agent_shared,
+            doorbells: &doorbells,
+            ack_queues: &ack_queues,
+            active_users: &active_users,
+            p0_mem: &mut p0_mem,
+            doorbell_ipi: &mut doorbell_ipi,
+            event_ipi: &mut event_ipi,
+            timer_backend: &mut timer,
+            halt_cpu: &mut halt,
+            now_fn: &mut now_fn,
+            p0_ext: &mut ext,
+            #[cfg(feature = "test-console")]
+            console: &mut console,
+        };
+
+        let run_regs = HypercallRegs {
+            rax: HvCallNumber::RunUserAsid.as_u64(),
+            rdi: 1,           // asid 1
+            rsi: 0x0010_0000, // valid 8-byte aligned regs_gpa in [KERNEL_TYPED_MEM]
+            ..HypercallRegs::default()
+        };
+        let res = dispatch_unified_hypercall(1, 2, 0, &run_regs, &mut ctx);
+        assert_eq!(
+            res,
+            HypercallResult::with_outputs(
+                HvStatus::Ok,
+                u64::from(hv_abi::UserExitReason::PendingEvent as u32),
+                0,
+                0,
+            )
+        );
+        assert_eq!(ctx.user_run.entered, 1);
+        assert_eq!(ctx.user_run.observed_active_pid, 1);
+        assert_eq!(ctx.user_run.cross_core_ipis, vec![2]);
+        assert_eq!(ctx.active_users.active_partition(2), 0);
+
+        // Re-entry while unmasked EV_VIRTIO_NET is still pending returns PendingEvent
+        // immediately without invoking `enter_user_asid`.
+        let res2 = dispatch_unified_hypercall(1, 2, 0, &run_regs, &mut ctx);
+        assert_eq!(
+            res2,
+            HypercallResult::with_outputs(
+                HvStatus::Ok,
+                u64::from(hv_abi::UserExitReason::PendingEvent as u32),
+                0,
+                0,
+            )
+        );
+        assert_eq!(ctx.user_run.entered, 1);
+        assert_eq!(ctx.active_users.active_partition(2), 0);
+
+        // Invalid ASID 0 still returns Einval instead of masking behind PendingEvent.
+        let bad_asid = HypercallRegs {
+            rax: HvCallNumber::RunUserAsid.as_u64(),
+            rdi: 0,
+            rsi: 0x0010_0000,
+            ..HypercallRegs::default()
+        };
+        assert_eq!(
+            dispatch_unified_hypercall(1, 2, 0, &bad_asid, &mut ctx),
+            HypercallResult::status(HvStatus::Einval)
         );
     }
 }
