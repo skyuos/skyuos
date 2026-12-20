@@ -131,7 +131,25 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## VG04
 
-_Pending._
+- Branch: `gemini/VG04-net-driver`
+- Scope:
+  - `crates/virtio-guest/src/net.rs` (explicitly re-exported from `crates/virtio-guest/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, no `Cargo.toml`/`Cargo.lock` or `split_ring.rs`/`event_idx.rs` changes):
+    - Re-exports `negotiate_net_features`, `REQUIRED_COMMON_FEATURES`, `REQUIRED_NET_FEATURES`, `VIRTIO_F_VERSION_1`, `VIRTIO_RING_F_EVENT_IDX`, and the four offload bits pinned by design §5 (`VIRTIO_NET_F_CSUM`, `VIRTIO_NET_F_GUEST_CSUM`, `VIRTIO_NET_F_HOST_TSO4`, `VIRTIO_NET_F_GUEST_TSO4`); adds `REQUIRED_NET_OFFLOAD_FEATURES`.
+    - Virtio 1.2 §5.1.6 constants: `VIRTIO_NET_HDR_LEN = 12`, `VIRTIO_NET_HDR_F_{NEEDS_CSUM,DATA_VALID,RSC_INFO}`, `VIRTIO_NET_HDR_GSO_{NONE,TCPV4,UDP,TCPV6,UDP_L4,ECN}`, `NET_TOKEN_BUF_SIZE = 65_536`, `NET_MAX_PAYLOAD_LEN = 65_524`, `NET_RX_SLOTS = 96`, `NET_TX_SLOTS = 96`, and `MIN_IPV4_TCP_HDR_LEN = 40`.
+    - `VirtioNetHdr`: pure-safe LE `encode`/`encode_into`/`decode_array`/`decode` plus `validate_tx` and `validate_rx` enforcing pinned-profile flags (no `RSC_INFO`, no unknown bits, no `NEEDS_CSUM | DATA_VALID`, no `DATA_VALID` on Tx), `gso_type` strictly in `{NONE, TCPV4}` (rejecting `UDP`/`TCPV6`/`UDP_L4`/`ECN`), `num_buffers` (`0` on Tx, `<= 1` on Rx without `MRG_RXBUF`), `hdr_len` (`40..=payload_len` for `GSO_TCPV4`, `<= payload_len` for `GSO_NONE`), `gso_size`, and overflow-safe `csum_start`/`csum_offset` bounds.
+    - Non-`Clone` `NetTokenPool` (`SlotState::{Free, Allocated, InFlight}`, `slot_gen: [u64; 256]`, `desc_to_slot` map, `alloc`/`mark_in_flight`/`complete_desc`/`slot_generation`/`release`/`reset`) guaranteeing zero reuse of in-flight 64 KiB DMA slots until `pop_used` completes them and invalidating tokens across reallocations and `reset()`.
+    - Linear `RxToken` (neither `Clone` nor `Copy`, private fields with read-only `slot()`/`generation()`/`dma_offset()`/`header()`/`payload_len()` accessors, `compile_fail` reuse-after-release doctest); `TxSubmission` is informational metadata only.
+    - Non-`Clone` `VirtioNetDevice` (`init_default` over `VIRTIO_NET_{RX,TX}_{RING,DATA}`, generic `init` checking strict feature negotiation + pairwise non-overlap + DMA bounds, `reset` checking DMA bounds upfront):
+      - `fill_rx` pre-posts all free 64 KiB writable descriptors and checks `EVENT_IDX` once.
+      - `poll_rx_token` / `read_rx_payload` / `release_rx_token` / `repost_rx_token` and copy-out `poll_rx`: validate `used.len` (`12..=65_536`) and `VirtioNetHdr::validate_rx`, immediately freeing descriptor + slot on malformed `used.len`, bad header, or undersized caller buffer (zero leak). `verify_rx_token` checks `SlotState::Allocated`, per-slot generation, and `dma_offset` before read/release/repost; `post_rx_slot_no_notify` also verifies `SlotState::Allocated` before allocating or publishing a descriptor.
+      - `submit_tx` validates header + `<= 64 KiB` total frame length, writes header + payload into a free Tx slot, publishes a single device-readable descriptor, marks the slot `InFlight` immediately after `push_avail` commits `avail.idx`, and executes `publish_avail_and_should_notify` (with `flush_rx_notify`/`flush_tx_notify` retry helpers).
+      - `reclaim_tx_one` / `reclaim_tx` free completed Tx descriptors and release their slots.
+      - `recheck_rx_before_halt` / `recheck_tx_before_halt` delegate to `VG02`'s `recheck_used_event_before_halt` (`arm_used_event` → `SeqCst` → `Acquire` load `used.idx`).
+    - `NetError` (including `StaleToken`) implementing `From<VirtioError>`, `From<FrameError>`, `Display`, and `core::error::Error`.
+  - Unit tests in `net::tests` (8 tests + 1 `compile_fail` doctest) over `frame_mock::MockDmaRegion` and a `SpyDma` fence-injection wrapper covering feature negotiation of all four offload bits + region overlap rejection, `VirtioNetHdr` round-trip and validation rejections, 64 KiB Rx pre-post/receive/repost, malformed short/oversized `used.len` + invalid header + undersized destination zero-leak handling, 64 KiB Tx submit + `EVENT_IDX` barrier order + notification suppression + oversized rejection + in-flight slot protection + `flush_tx_notify` retry on `avail_event` load error, `recheck_rx_before_halt` mid-barrier completion race, `reset` / error formatting, and `RxToken` state/generation guards across `Free`, `InFlight`, reallocation, and `reset()`.
+- Gotchas:
+  - `Option::and_then` is not stable in `const fn` on `rustc 1.100.1`; `validate_gso_and_csum` uses nested `match` on `checked_add`.
+  - `submit_tx` transitions the slot to `InFlight` immediately after `push_avail` and before `publish_avail_and_should_notify` so an `avail_event` load error leaves ownership accurate; callers retry the notify check with `flush_tx_notify`.
 
 ## HV01
 
