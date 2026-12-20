@@ -285,7 +285,18 @@ _Pending._
 
 ## IO02
 
-_Pending._
+- Branch: `gemini/IO02-device-ring`
+- Scope:
+  - `crates/partition0-io/src/device_ring.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation on the hot path):
+    - Reuses `hv_abi::VRING_*` layout constants (`desc` `+0x0000`, `avail` `+0x1000`, `used` `+0x2000`, 12 KiB `VIRTIO_QUEUE_META_SIZE`, `VRING_QUEUE_SIZE = 256`, `VRING_RING_MASK = 0xFF`) directly so `virtio-guest` and `partition0-io` share one ABI definition.
+    - Descriptor validation & copy-then-validate: `RawDesc` (`decode`, `validate`), `ValidatedDesc` (`is_writable`, `is_readable`), `DescriptorChain` (`new`, `clear`, `head`, `len`, `is_empty`, `as_slice`, `get`, `total_bytes`), `ChainError`, and `DeviceRingError`. Every descriptor is copied once into a private stack `[u8; 16]` via `runtime::copy_then_validate` before decoding/checking flags (`VRING_DESC_F_NEXT | VRING_DESC_F_WRITE` only; `VRING_DESC_F_INDIRECT` rejected), non-zero length, checked `(addr, len)` arithmetic against `data_region`, `arena.len()`, and `STATIC_DMA_ARENA_SIZE`, bounded chain length (`<= 256`), cycle detection, and in-flight aliasing using compact 256-bit `DescBitmap`s.
+    - Non-`Clone` `DeviceSplitRing` (`new`, `from_regions`, `reset`, `pop_avail_into`, `pop_avail`, `complete_used_deferred`, `should_notify_used`, `notify_used_if_due`, `complete_used`, `complete_used_and_notify`, `complete_used_with_frame`, plus `EVENT_IDX` helpers `read_avail_idx`, `read_used_event`, `write_avail_event`, `arm_avail_event`, `has_pending_avail` for `IO03`). Rejects `partition_id == 0`, empty/unknown `event_mask` bits, unaligned/OOB ring metadata, and `data_region` empty/overflowing/OOB/overlapping the ring metadata slot. Maintains private shadow `chain_next` links and `in_flight_desc`/`in_flight_head` bitmaps so completion never re-reads guest-mutable DMA.
+    - Completion publishing & notification: `need_event(new_idx, old_idx, event_idx)` (`new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)`), `EventInjector` trait, and `P0FrameEventInjector` adapter over `P0Frame::inject_agent_event`. Writes `used.ring[slot]`, emits `fence(Ordering::Release)`, publishes wrapping `used.idx` with `Release`, emits `arena.fence_seq_cst()`, reads `avail.used_event`, and injects the event bit when due.
+    - Unit tests (7 tests in `device_ring::tests`): `hv_abi` layout & constructor rejection matrix, mock guest <-> `DeviceSplitRing` <-> `MockP0Frame` round-trip, `TearingCountingArena` single-fetch TOCTOU & `used_idx -> fence_seq_cst -> used_event` ordering check, malformed/cyclic/indirect/unknown-flag/zero-len/overflow/OOB/too-long/aliasing/truncated-arena rejection + output zeroing + no in-flight leak, invalid `avail.idx` forward jump / backwards rejection, `need_event` & ring wrap-around across `u16::MAX -> 0` (single + batched deferred completion), and post-publish `EventInjector` error retention.
+- Gotchas:
+  - On `DeviceRingError::MalformedChain`, `pop_avail_into` zeroes `out`, leaves no descriptor from the rejected chain in flight, increments `dropped_chains`, and advances `last_avail_idx` past the poisoned `avail.ring` slot so workers cannot livelock.
+  - On `complete_used*`, if reading `avail.used_event` or `EventInjector::inject_event` fails **after** `used.idx` has been published, `used_idx` remains advanced and the chain remains released because the guest may already have observed the completion.
+  - `Cargo.toml` / `Cargo.lock` were intentionally left untouched (tests use a `MockGuestRing` directly over `hv_abi::VRING_*` constants to avoid parallel `Cargo.lock` conflicts).
 
 ## IO04
 
