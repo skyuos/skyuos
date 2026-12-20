@@ -325,6 +325,14 @@ pub struct Pool {
     metadata_dirty: bool,
 }
 
+pub(crate) struct PoolTxnSnapshot {
+    objset: ObjSet,
+    allocator: PoolAllocator,
+    pending_allocated_len: usize,
+    pending_freed_len: usize,
+    metadata_dirty: bool,
+}
+
 impl fmt::Debug for Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pool")
@@ -1370,7 +1378,7 @@ impl Pool {
     }
 
     #[inline]
-    fn ensure_clean(&self) -> Result<(), TxgError> {
+    pub(crate) fn ensure_clean(&self) -> Result<(), TxgError> {
         if self.state == VolumeState::Failed {
             Err(TxgError::VolumeFailed)
         } else {
@@ -1379,12 +1387,93 @@ impl Pool {
     }
 
     #[inline]
-    fn ensure_txg_writable(&self) -> Result<(), TxgError> {
+    pub(crate) fn ensure_txg_writable(&self) -> Result<(), TxgError> {
         if self.committed_txg.get() == u64::MAX {
             Err(TxgError::TxgOverflow)
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn read_dnode_unchecked(
+        &mut self,
+        io: &mut impl BlockIo,
+        id: crate::types::ObjectId,
+    ) -> Result<Dnode, TxgError> {
+        Ok(self
+            .objset
+            .get_dnode(id, io, &mut self.cache, &self.layout)?)
+    }
+
+    pub(crate) fn update_dnode(
+        &mut self,
+        io: &mut impl BlockIo,
+        handle: ObjHandle,
+        dnode: Dnode,
+    ) -> Result<(), TxgError> {
+        self.ensure_clean()?;
+        self.ensure_txg_writable()?;
+        if let Err(obj_err) =
+            self.objset
+                .update_dnode(handle, dnode, io, &mut self.cache, &self.layout)
+        {
+            let err = TxgError::ObjSet(obj_err);
+            if err.is_io_error() {
+                self.state = VolumeState::Failed;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn split_dir_read(&mut self) -> (&ObjSet, &mut BlockCache, &PoolLayout) {
+        (&self.objset, &mut self.cache, &self.layout)
+    }
+
+    pub(crate) fn split_cow_mut<'a, D: BlockIo>(
+        &'a mut self,
+        io: &'a mut D,
+        try_lz4: bool,
+    ) -> (&'a mut ObjSet, CowCtx<'a, D, PoolAllocator>) {
+        let ctx = CowCtx::new(
+            &self.layout,
+            self.curr_txg,
+            try_lz4,
+            io,
+            &mut self.cache,
+            &mut self.allocator,
+        );
+        (&mut self.objset, ctx)
+    }
+
+    pub(crate) fn record_cow_deltas(
+        &mut self,
+        allocated: Vec<BlkPtr>,
+        freed: Vec<BlkPtr>,
+    ) -> Result<(), TxgError> {
+        self.pending_allocated.extend(allocated);
+        for bp in freed {
+            self.record_freed(bp)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn txn_snapshot(&self) -> PoolTxnSnapshot {
+        PoolTxnSnapshot {
+            objset: self.objset.clone(),
+            allocator: self.allocator.clone(),
+            pending_allocated_len: self.pending_allocated.len(),
+            pending_freed_len: self.pending_freed.len(),
+            metadata_dirty: self.metadata_dirty,
+        }
+    }
+
+    pub(crate) fn restore_txn_snapshot(&mut self, snap: PoolTxnSnapshot) {
+        self.objset = snap.objset;
+        self.allocator = snap.allocator;
+        self.pending_allocated.truncate(snap.pending_allocated_len);
+        self.pending_freed.truncate(snap.pending_freed_len);
+        self.metadata_dirty = snap.metadata_dirty;
     }
 
     fn apply_cow_commit(
