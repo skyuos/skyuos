@@ -5,14 +5,22 @@
 //! Partition 0 shares the x86-64 `SYSCALL` register calling convention defined
 //! in [`crate::hypercall`], using call numbers starting at [`P0_CALL_BASE`]
 //! (`0x0100`), which are strictly disjoint from the agent hypercall range
-//! (`0..=7`). `cvm-hv` accepts these calls only from Partition 0.
+//! (`0..=7`). `cvm-hv` enforces strict caller separation:
+//! - Partition 0 may invoke `0x0100..=0x0106` (when enabled) plus
+//!   [`crate::hypercall::HvCallNumber::SetTimer`] (`5`) and
+//!   [`crate::hypercall::HvCallNumber::PollOrHalt`] (`6`); agent-only calls
+//!   (`0..=4`, `7`) are rejected with [`HvStatus::Eperm`] when called by
+//!   Partition 0.
+//! - Any agent call with `RAX >= P0_CALL_BASE` (`0x0100`) is rejected
+//!   uniformly with [`HvStatus::Eperm`] **before** feature-gated decoding of
+//!   `0x0106`, so an agent cannot probe whether `test-console` is enabled.
 //!
 //! Call number `0x0106` (`ConsoleWrite`) is compiled in only under the
 //! default-off `test-console` Cargo feature. When `test-console` is disabled,
 //! `0x0106` is rejected with [`HvStatus::Enosys`]. Confidential launch profiles
 //! must never enable `test-console`, because the host is untrusted (§8).
 
-use crate::hypercall::{HvStatus, PAGE_SIZE};
+use crate::hypercall::{HvStatus, PAGE_SIZE, USER_VA_LIMIT};
 
 /// Base call number for the privileged Partition 0 interface.
 ///
@@ -131,7 +139,7 @@ impl TryFrom<u32> for AttestationProtocolTag {
 /// Request payload copied from `req_gpa` by `cvm-hv` for `GetAttestationReport` (216 bytes).
 ///
 /// `cvm-hv` computes:
-/// `REPORT_DATA = SHA-512(domain_tag || hpke_pubkey[..hpke_pubkey_len] || signing_pubkey[..signing_pubkey_len] || nonce || tls_exporter)`.
+/// `REPORT_DATA = SHA-512(domain_tag || u32_le(hpke_pubkey_len) || hpke_pubkey[..hpke_pubkey_len] || u32_le(signing_pubkey_len) || signing_pubkey[..signing_pubkey_len] || nonce || tls_exporter)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttestationReq {
@@ -326,24 +334,32 @@ impl TryFrom<u16> for BounceIoOp {
     }
 }
 
-/// Descriptor submitted by Partition 0 via `BounceIoSubmit` (32 bytes).
+/// Descriptor submitted by Partition 0 via `BounceIoSubmit` (40 bytes).
+///
+/// `buf_gpa` addresses a buffer in Partition 0 GPA space; `cvm-hv` owns
+/// `L0_SWIOTLB` slot allocation and bounce copies so Partition 0 never maps
+/// host-mutable shared-RMP pages (design §3.3 Invariant 4).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BounceIoDesc {
     /// Caller-assigned correlation ID echoed in [`BounceIoComp::req_id`].
     pub req_id: u64,
+    /// Buffer guest physical address in Partition 0 GPA space (`0` for `Flush`).
+    pub buf_gpa: u64,
+    /// Logical block address in **512-byte sectors** (matching `virtio-blk` and
+    /// `BootInfo::blk_capacity_sectors`) for `Read`/`Write`; must be `0` for
+    /// `Flush`/`NetTx`/`NetRx`.
+    pub lba: u64,
     /// Raw [`BounceIoOp`] opcode (`1..=5`).
     pub op: u16,
     /// Upstream device selector managed by `cvm-hv`.
     pub device_id: u16,
-    /// Reserved flags; must be `0`.
-    pub flags: u32,
-    /// Logical block address for `Read`/`Write`; must be `0` for `Flush`/`NetTx`/`NetRx`.
-    pub lba: u64,
-    /// Byte offset inside `L0_SWIOTLB` (`0` for `Flush`).
-    pub swiotlb_off: u32,
     /// Transfer length in bytes (`0` for `Flush`, nonzero otherwise).
     pub len: u32,
+    /// Reserved flags; must be `0`.
+    pub flags: u32,
+    /// Explicit alignment padding; must be `0`.
+    pub reserved: u32,
 }
 
 impl BounceIoDesc {
@@ -354,19 +370,19 @@ impl BounceIoDesc {
 
     /// Validates all ABI-level invariants of this bounce I/O descriptor.
     ///
-    /// Hypervisors still verify `device_id`, block alignment, and that
-    /// `[swiotlb_off, swiotlb_off + len)` lies within `L0_SWIOTLB`.
+    /// Hypervisors still verify `device_id`, sector alignment, and that
+    /// `[buf_gpa, buf_gpa + len)` lies within Partition 0's private RAM.
     pub fn validate(&self) -> Result<(), HvStatus> {
         let op = self.op_kind().map_err(|_| HvStatus::Einval)?;
-        if self.flags != 0 {
+        if self.flags != 0 || self.reserved != 0 {
             return Err(HvStatus::Einval);
         }
-        if self.swiotlb_off.checked_add(self.len).is_none() {
+        if self.buf_gpa.checked_add(u64::from(self.len)).is_none() {
             return Err(HvStatus::Einval);
         }
         match op {
             BounceIoOp::Flush => {
-                if self.lba != 0 || self.swiotlb_off != 0 || self.len != 0 {
+                if self.lba != 0 || self.buf_gpa != 0 || self.len != 0 {
                     return Err(HvStatus::Einval);
                 }
             }
@@ -523,10 +539,15 @@ impl PartitionLoadSpec {
         if self.elf_len == 0 || self.elf_gpa.checked_add(self.elf_len).is_none() {
             return Err(HvStatus::Einval);
         }
-        if (self.boot_info_gpa & (PAGE_SIZE - 1)) != 0 {
+        if (self.boot_info_gpa & (PAGE_SIZE - 1)) != 0
+            || self.boot_info_gpa.checked_add(PAGE_SIZE).is_none()
+        {
             return Err(HvStatus::Einval);
         }
-        if self.ram_len == 0 || (self.ram_len & (PAGE_SIZE - 1)) != 0 {
+        if self.ram_len == 0
+            || (self.ram_len & (PAGE_SIZE - 1)) != 0
+            || self.ram_len > USER_VA_LIMIT
+        {
             return Err(HvStatus::Einval);
         }
         Ok(())
@@ -697,10 +718,12 @@ impl P0Call {
     /// - Nonzero upper bits in `u16`/`u32` arguments return [`HvStatus::Einval`].
     /// - Nonzero unused argument registers return [`HvStatus::Einval`].
     /// - Invalid [`PartitionOp`] discriminants return [`HvStatus::Einval`].
+    /// - Nonzero `arg_gpa` (`RDX`) for [`PartitionOp`] variants other than
+    ///   [`PartitionOp::LoadElf`] returns [`HvStatus::Einval`].
     ///
     /// Semantic checks (caller is Partition 0, `target_partition` range, valid
-    /// agent `event_mask` bits, GPA bounds, and `arg_gpa == 0` for non-`LoadElf`
-    /// lifecycle ops) are performed by the hypervisor dispatcher.
+    /// agent `event_mask` bits, and GPA bounds) are performed by the hypervisor
+    /// dispatcher.
     pub fn from_raw_regs(regs: [u64; 5]) -> Result<Self, HvStatus> {
         let [rax, rdi, rsi, rdx, r10] = regs;
         let nr = P0CallNumber::try_from(rax).map_err(|_| HvStatus::Enosys)?;
@@ -749,6 +772,9 @@ impl P0Call {
                 let target_partition = narrow_u16(rdi)?;
                 let raw_op = narrow_u16(rsi)?;
                 let op = PartitionOp::try_from(raw_op).map_err(|_| HvStatus::Einval)?;
+                if op != PartitionOp::LoadElf {
+                    expect_zero(rdx)?;
+                }
                 expect_zero(r10)?;
                 Ok(Self::PartitionControl {
                     target_partition,
@@ -833,15 +859,16 @@ mod tests {
 
     #[test]
     fn layout_bounce_io() {
-        assert_eq!(size_of::<BounceIoDesc>(), 32);
+        assert_eq!(size_of::<BounceIoDesc>(), 40);
         assert_eq!(align_of::<BounceIoDesc>(), 8);
         assert_eq!(offset_of!(BounceIoDesc, req_id), 0);
-        assert_eq!(offset_of!(BounceIoDesc, op), 8);
-        assert_eq!(offset_of!(BounceIoDesc, device_id), 10);
-        assert_eq!(offset_of!(BounceIoDesc, flags), 12);
+        assert_eq!(offset_of!(BounceIoDesc, buf_gpa), 8);
         assert_eq!(offset_of!(BounceIoDesc, lba), 16);
-        assert_eq!(offset_of!(BounceIoDesc, swiotlb_off), 24);
+        assert_eq!(offset_of!(BounceIoDesc, op), 24);
+        assert_eq!(offset_of!(BounceIoDesc, device_id), 26);
         assert_eq!(offset_of!(BounceIoDesc, len), 28);
+        assert_eq!(offset_of!(BounceIoDesc, flags), 32);
+        assert_eq!(offset_of!(BounceIoDesc, reserved), 36);
 
         assert_eq!(size_of::<BounceIoComp>(), 16);
         assert_eq!(align_of::<BounceIoComp>(), 8);
@@ -967,12 +994,13 @@ mod tests {
 
         let read_ok = BounceIoDesc {
             req_id: 42,
+            buf_gpa: 0x10_0000,
+            lba: 128,
             op: BounceIoOp::Read.as_u16(),
             device_id: 0,
-            flags: 0,
-            lba: 128,
-            swiotlb_off: 4096,
             len: 8192,
+            flags: 0,
+            reserved: 0,
         };
         assert_eq!(read_ok.validate(), Ok(()));
 
@@ -980,33 +1008,42 @@ mod tests {
         bad_flags.flags = 1;
         assert_eq!(bad_flags.validate(), Err(HvStatus::Einval));
 
+        let mut bad_reserved = read_ok;
+        bad_reserved.reserved = 1;
+        assert_eq!(bad_reserved.validate(), Err(HvStatus::Einval));
+
         let mut bad_overflow = read_ok;
-        bad_overflow.swiotlb_off = u32::MAX - 4;
+        bad_overflow.buf_gpa = u64::MAX - 4;
         bad_overflow.len = 8;
         assert_eq!(bad_overflow.validate(), Err(HvStatus::Einval));
 
         let flush_ok = BounceIoDesc {
             req_id: 43,
+            buf_gpa: 0,
+            lba: 0,
             op: BounceIoOp::Flush.as_u16(),
             device_id: 0,
-            flags: 0,
-            lba: 0,
-            swiotlb_off: 0,
             len: 0,
+            flags: 0,
+            reserved: 0,
         };
         assert_eq!(flush_ok.validate(), Ok(()));
         let mut flush_bad = flush_ok;
         flush_bad.len = 512;
         assert_eq!(flush_bad.validate(), Err(HvStatus::Einval));
+        let mut flush_bad_buf = flush_ok;
+        flush_bad_buf.buf_gpa = 4096;
+        assert_eq!(flush_bad_buf.validate(), Err(HvStatus::Einval));
 
         let net_ok = BounceIoDesc {
             req_id: 44,
+            buf_gpa: 0x20_0000,
+            lba: 0,
             op: BounceIoOp::NetTx.as_u16(),
             device_id: 1,
-            flags: 0,
-            lba: 0,
-            swiotlb_off: 0,
             len: 1514,
+            flags: 0,
+            reserved: 0,
         };
         assert_eq!(net_ok.validate(), Ok(()));
         let mut net_bad = net_ok;
@@ -1092,6 +1129,14 @@ mod tests {
         let mut bad_ram = spec;
         bad_ram.ram_len = 4097;
         assert_eq!(bad_ram.validate(), Err(HvStatus::Einval));
+
+        let mut bad_boot_info_overflow = spec;
+        bad_boot_info_overflow.boot_info_gpa = u64::MAX - PAGE_SIZE + 1;
+        assert_eq!(bad_boot_info_overflow.validate(), Err(HvStatus::Einval));
+
+        let mut bad_ram_limit = spec;
+        bad_ram_limit.ram_len = USER_VA_LIMIT + PAGE_SIZE;
+        assert_eq!(bad_ram_limit.validate(), Err(HvStatus::Einval));
     }
 
     #[test]
@@ -1297,5 +1342,18 @@ mod tests {
             P0Call::from_raw_regs([0x0105, 1, 1, 0, 1]),
             Err(HvStatus::Einval)
         );
+
+        // Nonzero arg_gpa rejected for PartitionOp variants other than LoadElf.
+        for op in [
+            PartitionOp::Stop,
+            PartitionOp::Scrub,
+            PartitionOp::Start,
+            PartitionOp::QueryState,
+        ] {
+            assert_eq!(
+                P0Call::from_raw_regs([0x0105, 1, op as u64, 0x1000, 0]),
+                Err(HvStatus::Einval)
+            );
+        }
     }
 }
