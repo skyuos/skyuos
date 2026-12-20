@@ -638,7 +638,7 @@ impl StaticPartitionMap {
     pub fn worker_core(&self, worker_id: u16) -> Option<u16> {
         let idx = usize::from(worker_id);
         let limit = self.p0_worker_count.min(MAX_P0_WORKERS);
-        (idx < limit).then_some(self.p0_worker_cores[idx])
+        self.p0_worker_cores[..limit].get(idx).copied()
     }
 
     /// Translates a guest physical address `gpa` within partition `id` to its
@@ -758,6 +758,8 @@ mod tests {
         assert_eq!(map.worker_core(0), Some(0));
         assert_eq!(map.worker_core(1), Some(1));
         assert_eq!(map.worker_core(2), None);
+        assert_eq!(map.worker_core(MAX_P0_WORKERS as u16), None);
+        assert_eq!(map.worker_core(u16::MAX), None);
         assert_eq!(map.partition_count, 65);
 
         assert_eq!(map.hv_reserved.len, 8 * 1024 * 1024);
