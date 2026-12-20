@@ -57,7 +57,18 @@ _Pending._
 
 ## WS06
 
-_Pending._
+- Branch: `gemini/WS06-hv-abi-p0-interface`
+- Scope: Added default-off Cargo feature `test-console` in `crates/hv-abi/Cargo.toml` and implemented `crates/hv-abi/src/p0.rs` (re-exported from `src/lib.rs`) defining the privileged Partition 0 interface (`P0_CALL_BASE = 0x0100`, disjoint from agent `0..=7`): `P0CallNumber` (`0x0100..=0x0106`), `P0_EV_*` event bits (`0x0F`), `AttestationProtocolTag`, `AttestationReq` (216 B), `TeeKind`, `AttestationRespHeader` (80 B), `BounceIoOp`, `BounceIoDesc` (32 B), `BounceIoComp` (16 B), `SnapCommitAckNotice` (8 B), `PartitionOp`, `PartitionState`, `PartitionLoadSpec` (32 B), and `P0Call` register encode/decode using the `WS04` `SYSCALL` convention. Amended `docs/skyuos-design.md` §3.2 and §8 (`†`).
+- Feature gating: `ConsoleWrite` (`0x0106`) is compiled only under `--features test-console` (off by default). Without `test-console`, `P0CallNumber::try_from(0x0106)` returns `Err(0x0106)` and `P0Call::from_raw_regs` returns `Err(HvStatus::Enosys)`. Confidential launch profiles must keep `test-console` disabled because the host is untrusted.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo clippy -p hv-abi --features test-console --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p hv-abi`
+  - `CARGO_BUILD_JOBS=2 cargo test -p hv-abi --features test-console`
+  - `CARGO_BUILD_JOBS=2 cargo check -p hv-abi --target x86_64-unknown-none`
+  - `CARGO_BUILD_JOBS=2 cargo check -p hv-abi --features test-console --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p hv-abi --no-deps --locked`
 
 ## FR01
 

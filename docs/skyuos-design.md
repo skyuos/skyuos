@@ -221,7 +221,24 @@ Narrow arguments (`u16`/`u32`) are zero-extended; nonzero upper bits or nonzero 
 * **`MmuOp.flags` bit layout (`u32`):** bits `0..3` hold `ProtFlags` (`READ = 1 << 0`, `WRITE = 1 << 1`, `EXEC = 1 << 2`, `NONE = 0`); bits `8..10` hold `MmuOpKind` (`Map = 1`, `Unmap = 2`, `Protect = 3`); all other bits and `MmuOp.pad` must be `0`. `vaddr` must be 4 KiB-aligned and `< USER_VA_LIMIT`; `Unmap` requires `gpa == 0` and `prot == 0`; `Map` and `Protect` require a 4 KiB-aligned `gpa`.
 * **`UserRegs` and `UserExitInfo`:** `UserRegs` (`#[repr(C)]`, 160 bytes) stores all 16 GPRs (`rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15`) followed by `rip`, `rflags`, `fs_base`, and `gs_base` (20 `u64` fields). `UserExitInfo` (`#[repr(C)]`, 24 bytes) carries `reason: u32` (`UserExitReason`: `Syscall = 0`, `PageFault = 1`, `Exception = 2`, `PendingEvent = 3`), `vector: u32`, `fault_addr: u64`, and `error_code: u64`.
 
-**Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate, small privileged interface that `cvm-hv` accepts only when the caller is Partition 0. It covers three operations: requesting attestation reports (§8.1), injecting event bits into an agent's `VcpuSharedState`, and submitting `L0_SWIOTLB` bounce I/O. No agent can reach it.
+**Partition 0 interface.** The eight hypercalls above are the *agent* ABI. Partition 0 has a separate privileged interface starting at `P0_CALL_BASE = 0x0100` (disjoint from `0..=7`) that `cvm-hv` accepts only when the caller is Partition 0; no agent can reach it. It uses the same `SYSCALL` input register convention (`RAX = call_nr`, `RDI = arg0`, `RSI = arg1`, `RDX = arg2`, `R10 = 0`; narrow `u16`/`u32` args zero-extended, unused regs `0`, unknown call numbers `ENOSYS`).
+
+| Call (`RAX`) | `RDI` (`arg0`) | `RSI` (`arg1`) | `RDX` (`arg2`) | `RDX` output on `Ok` |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x0100` `GetAttestationReport` | `req_gpa: u64` | `resp_gpa: u64` | `resp_cap: u32` | bytes written (`header + evidence_len`) |
+| `0x0101` `InjectAgentEvent` | `target_partition: u16` | `event_mask: u32` | `0` | `0` |
+| `0x0102` `BounceIoSubmit` | `desc_gpa: u64` | `count: u16` | `0` | accepted descriptor count |
+| `0x0103` `BounceIoPoll` | `comp_gpa: u64` | `cap: u16` | `0` | completions written |
+| `0x0104` `PollSnapCommitAcks` | `out_gpa: u64` | `cap: u16` | `0` | notices written |
+| `0x0105` `PartitionControl` | `target_partition: u16` | `op: PartitionOp (u16)` | `arg_gpa: u64` | `PartitionState` for `QueryState`, else `0` |
+| `0x0106` `ConsoleWrite` (`test-console` only) | `agent_partition: u16` | `buf_gpa: u64` | `len: u32` | `0` |
+
+* **Partition 0 events:** `cvm-hv` signals Partition 0 workers through their own `VcpuSharedState.pending_events` bits: `P0_EV_TIMER = 1 << 0`, `P0_EV_AGENT_DOORBELL = 1 << 1`, `P0_EV_BOUNCE_COMP = 1 << 2`, and `P0_EV_SNAP_ACK = 1 << 3` (`P0_EV_ALL_VALID = 0x0F`).
+* **Attestation (`0x0100`):** `AttestationReq` (`#[repr(C)]`, 216 B) carries `protocol_tag` (`AttestationProtocolTag`: `P0KmsV1 = 0` → `"skyuos/p0-kms/v1"`, `P0CoordV1 = 1` → `"skyuos/p0-coord/v1"`), `hpke_pubkey_len`/`signing_pubkey_len` (`1..=65`), zero-padded 65-byte keys, a 32-byte `nonce`, and a 32-byte `tls_exporter`. `cvm-hv` writes `AttestationRespHeader` (`#[repr(C)]`, 80 B: `tee_kind` in `TeeKind { None = 0, SevSnp = 1, Tdx = 2 }`, echoed `protocol_tag`, `evidence_len`, `reserved = 0`, 64-byte `report_data`) followed by `evidence_len` bytes of platform evidence (§8.1).
+* **Bounce I/O (`0x0102`, `0x0103`):** `BounceIoDesc` (`#[repr(C)]`, 32 B) encodes `req_id`, `op` (`BounceIoOp`: `Read = 1`, `Write = 2`, `Flush = 3`, `NetTx = 4`, `NetRx = 5`), `device_id`, `flags` (`0`), `lba`, `swiotlb_off`, and `len`. `BounceIoComp` (`#[repr(C)]`, 16 B) returns `req_id`, `status` (`HvStatus`), and `bytes_done`.
+* **`SnapCommitAck` delivery (`0x0104`):** When an agent calls `SnapCommitAck(ack_dma_off)`, `cvm-hv` queues a `SnapCommitAckNotice` (`#[repr(C)]`, 8 B: `partition_id: u16`, `reserved: u16`, `ack_dma_off: u32`) and sets `P0_EV_SNAP_ACK` on Partition 0, which drains queued notices with `PollSnapCommitAcks` and validates the record copied out of that agent's `[STATIC_DMA_ARENA]`.
+* **Partition lifecycle (`0x0105`):** `PartitionOp` defines `Stop = 1`, `Scrub = 2`, `LoadElf = 3`, `Start = 4`, and `QueryState = 5`. `PartitionState` reports `Empty = 0`, `Stopped = 1`, `Ready = 2`, `Running = 3`, or `Faulted = 4`. `arg_gpa` points to a 32-byte `PartitionLoadSpec` (`elf_gpa`, `elf_len`, `boot_info_gpa`, `ram_len`) for `LoadElf` and is `0` for all other operations.
+* **`test-console` gating (`0x0106`):** `ConsoleWrite` exists *only* under the default-off Cargo feature `test-console`. Without `test-console`, `0x0106` is rejected with `ENOSYS`. Confidential launch profiles must keep `test-console` disabled (§8).
 
 ### 3.3 Four Machine Invariants Targeted for Verification in `cvm-hv`
 
@@ -691,6 +708,8 @@ Because agent sandboxes run 1-vCPU cooperative partitions without duplicated gue
 | **Cross-Thread Microarchitectural Leakage (SMT)** | Host scheduling sibling hyperthreads to induce pipeline contention or execution faults. | `cvm-hv` boot measurement enforces single-thread core startup (`nosmt`); KMS verifies `POLICY[SMT] == 0` and the `cvm-hv` + Partition 0 launch digest in hardware attestation reports, and releases tenant DEKs only to the Partition 0 recipient key bound into a fresh report (§8.1). |
 | **Untrusted Object Store Tampering or Rollback** | Corrupts stored packfiles, drops delta chunks, or replays stale snapshot manifests. | AEAD packfile tags + `SnapFS` end-to-end `BLAKE3` Merkle verification detect corrupted or forged blocks. The attested coordinator pins manifests that name every object a checkpoint needs, via epoch-fenced compare-and-set, which prevents whole-snapshot rollback and publication of incomplete checkpoints (§6.5). |
 | **Duplicate Resumed Instances** | Two correctly attested instances open the same authentic checkpoint and both try to continue its lineage. | Only the holder of the lineage's current writer epoch (`AcquireWriter`) can advance its head; the other instance is read-only or forks a new lineage (§6.5). |
+
+**Host console output (`test-console`).** Because the L0 host is untrusted, the Partition 0 `ConsoleWrite` call (`0x0106`, §3.2) exists only behind the default-off `test-console` feature for plain-VM development and CI. `test-console` **must** remain disabled in all confidential launch profiles (SEV-SNP, TDX), so agent stdout/stderr never reaches the host.
 
 ### 8.1 Binding DEK Release to the Measured Partition 0
 
