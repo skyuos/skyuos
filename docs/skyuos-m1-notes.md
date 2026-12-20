@@ -75,7 +75,26 @@ _Pending._
 
 ## FS04
 
-_Pending._
+- Branch: `gemini/FS04-digests-compression`
+- Scope (`crates/snapfs-core`, `#![no_std]`, `#![forbid(unsafe_code)]`):
+  - `Cargo.toml`: added `blake3 = { version = "1", default-features = false }` and `lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }`.
+  - `src/codec.rs` (re-exported from `src/lib.rs`):
+    - Domain separation constants: `DOMAIN_LEAF`, `DOMAIN_PTR_BLOCK`, `DOMAIN_DNODE_BLOCK`, `DOMAIN_OBJSET_ROOT`.
+    - `phys_blake3_128(stored_bytes)` (plain truncated BLAKE3-128 over exact sector-aligned stored bytes including trailing zero padding).
+    - `logical_blake3_with_domain(domain, payload)`, `logical_blake3_leaf(plain)`, and `logical_blake3_ptr_entries(domain, entries)` (projecting holes to 18 zero bytes and non-holes to `[level, obj_type, logical_blake3[0..16]]`, independent of placement/TXG/compression/physical length/physical digest).
+    - `is_all_zero_block`, `EncodedBlock` (`Hole`, `Stored { compression, phys_len_sectors, phys_bytes, phys_blake3, logical_blake3 }`, `stored_bytes()` for the hashed sector prefix, `io_block()` for the zero-padded 4 KiB `BlockIo` buffer), `CodecError`.
+    - `encode_data_block`, `encode_indirect_block`, `decode_block`, and `decode_from_io_block`: all-zero leaves and all-hole indirects encode as `EncodedBlock::Hole`; LZ4 uses a scratch buffer sized by `const lz4_flex::block::get_maximum_output_size(BLOCK_SIZE)` and is stored only when `ceil((2 + comp_len) / 512) < 8`, with a 2-byte LE `comp_len` header and zero-padded trailing bytes. `decode_block` verifies `phys_len_sectors` (`1..=8`), exact stored slice length, and `phys_blake3` **before** copying or decompressing, rejects nonzero trailing padding even with a recomputed `phys_blake3`, rejects invalid/zero `comp_len`, and enforces decoded length `== BLOCK_SIZE`. `decode_from_io_block` adapts full 4 KiB `BlockIo` buffers by checking `phys_len_sectors` (`1..=8`) and zero tail bytes past `phys_len_sectors * SECTOR_SIZE` before delegating the prefix to `decode_block`.
+  - Unit tests cover empty BLAKE3-128 prefix vector, all-zero hole encoding, LZ4 compression + round-trip, compressed `BlockIo` 4 KiB round-trip (`io_block` / `decode_from_io_block`, rejecting sub-4 KiB writes, full-block `decode_block`, and dirty 4 KiB tails), incompressible fallback, `try_lz4 = false`, bit flips at every stored offset (including trailing padding), nonzero padding with valid digest, invalid LZ4 headers, bad lengths, 4-way domain separation, placement-independent indirect logical digests, all-hole indirect encoding, invalid `BlkPtr` rejection, hole vs non-hole projection and level sensitivity, and `Display` formatting.
+- Design notes:
+  - `blake3` with `default-features = false` compiles its x86-64 Unix SIMD assembly files when checked for `x86_64-unknown-none`. Follow-up tasks that link `snapfs-core` into a bare-metal soft-float kernel or verify with Kani/Verus may consider enabling `blake3`'s `pure` feature.
+  - The pinned `lz4_flex` 0.11.7 `compress_into` allocates a zeroed boxed 4,096-entry `u16` hash table (`HashTable4KU16`, 8 KiB via `alloc`) per call even for incompressible blocks; benchmark before enabling compression by default and consider reusable per-worker compressor state if it dominates.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS05
 
