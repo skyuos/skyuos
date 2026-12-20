@@ -119,8 +119,8 @@ pub const DMAR_STRUCT_TYPE_RMRR: u16 = 1;
 /// Intel VT-d DRHD flag bit 0: `INCLUDE_PCI_ALL`.
 pub const DRHD_FLAG_INCLUDE_PCI_ALL: u8 = 1 << 0;
 
-/// Intel VT-d maximum `size` shift exponent (`4 KiB << 20 = 4 GiB`, avoids overflow).
-pub const MAX_DRHD_SIZE_SHIFT: u8 = 20;
+/// Fixed byte size of an Intel VT-d `DRHD` register aperture (`4 KiB`).
+pub const DRHD_REGISTER_SIZE: u64 = PAGE_SIZE;
 
 /// Intel VT-d Device Scope type: PCI Endpoint Device (`1`).
 pub const DMAR_SCOPE_PCI_ENDPOINT: u8 = 1;
@@ -784,11 +784,9 @@ impl DmarDeviceScope {
 pub struct DmarDrhd {
     /// `DRHD` flags (`DRHD_FLAG_INCLUDE_PCI_ALL`).
     pub flags: u8,
-    /// Register set size exponent (`size_bytes = 4096 << size`).
-    pub size: u8,
     /// PCI segment group associated with this remapping unit.
     pub segment_number: u16,
-    /// Page-aligned physical base address of the VT-d register set.
+    /// Page-aligned physical base address of the VT-d register set (`4 KiB` page).
     pub register_base_address: u64,
     scopes: [DmarDeviceScope; MAX_DMAR_DEVICE_SCOPES],
     scope_count: usize,
@@ -806,7 +804,6 @@ impl DmarDrhd {
     pub const fn empty() -> Self {
         Self {
             flags: 0,
-            size: 0,
             segment_number: 0,
             register_base_address: 0,
             scopes: [DmarDeviceScope {
@@ -829,22 +826,16 @@ impl DmarDrhd {
         (self.flags & DRHD_FLAG_INCLUDE_PCI_ALL) != 0
     }
 
-    /// Returns the VT-d register window byte size (`4096 << size`).
+    /// Returns the fixed VT-d register aperture byte size (`4096`).
     #[must_use]
-    pub const fn register_size_bytes(&self) -> Option<u64> {
-        if self.size > MAX_DRHD_SIZE_SHIFT {
-            return None;
-        }
-        Some(PAGE_SIZE_U64 << self.size)
+    pub const fn register_size_bytes(&self) -> u64 {
+        DRHD_REGISTER_SIZE
     }
 
-    /// Returns the exclusive end address of this unit's register MMIO window.
+    /// Returns the exclusive end address of this unit's fixed 4 KiB register window.
     #[must_use]
     pub const fn register_end_address(&self) -> Option<u64> {
-        match self.register_size_bytes() {
-            Some(sz) => self.register_base_address.checked_add(sz),
-            None => None,
-        }
+        self.register_base_address.checked_add(DRHD_REGISTER_SIZE)
     }
 
     /// Returns the device-scope entries associated with this `DRHD`.
@@ -1779,13 +1770,17 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarSummary, UefiAcpiError> {
                     });
                 }
                 let drhd_flags = bytes[offset + 4];
-                let size = bytes[offset + 5];
+                if bytes[offset + 5] != 0 {
+                    return Err(UefiAcpiError::InvalidEntry {
+                        table: DMAR_SIGNATURE,
+                        entry_type: struct_type,
+                    });
+                }
                 let segment_number = read_u16_le(bytes, offset + 6);
                 let register_base_address = read_u64_le(bytes, offset + 8);
 
                 let mut drhd = DmarDrhd::empty();
                 drhd.flags = drhd_flags;
-                drhd.size = size;
                 drhd.segment_number = segment_number;
                 drhd.register_base_address = register_base_address;
 
@@ -2245,11 +2240,11 @@ mod tests {
         buf[off + 23] = 0;
         off += 24;
 
-        // DRHD 1 (INCLUDE_PCI_ALL on segment 0, 16 KiB register set, 1 PCI endpoint scope).
+        // DRHD 1 (INCLUDE_PCI_ALL on segment 0, 4 KiB register set, 1 PCI endpoint scope).
         buf[off..off + 2].copy_from_slice(&DMAR_STRUCT_TYPE_DRHD.to_le_bytes());
         buf[off + 2..off + 4].copy_from_slice(&24u16.to_le_bytes());
         buf[off + 4] = DRHD_FLAG_INCLUDE_PCI_ALL;
-        buf[off + 5] = 2; // 4096 << 2 = 16 KiB
+        buf[off + 5] = 0; // Reserved, must be 0 per Intel VT-d §8.3
         buf[off + 6..off + 8].copy_from_slice(&0u16.to_le_bytes());
         buf[off + 8..off + 16].copy_from_slice(&0xFED9_4000u64.to_le_bytes());
         buf[off + 16] = DMAR_SCOPE_PCI_ENDPOINT;
@@ -2380,11 +2375,11 @@ mod tests {
         assert!(d.x2apic_opt_out());
         assert_eq!(d.drhds().len(), 2);
         assert!(!d.drhds()[0].include_pci_all());
-        assert_eq!(d.drhds()[0].register_size_bytes(), Some(4096));
+        assert_eq!(d.drhds()[0].register_size_bytes(), 4096);
         assert_eq!(d.drhds()[0].scopes()[0].scope_type, DMAR_SCOPE_IOAPIC);
         assert_eq!(d.drhds()[0].scopes()[0].enumeration_id, 8);
         assert!(d.drhds()[1].include_pci_all());
-        assert_eq!(d.drhds()[1].register_size_bytes(), Some(16_384));
+        assert_eq!(d.drhds()[1].register_size_bytes(), 4096);
         assert_eq!(d.drhds()[1].scopes()[0].path()[0].device, 0x02);
         assert_eq!(d.drhds()[1].scopes()[0].path()[0].function, 1);
         assert_eq!(d.rmrrs().len(), 1);
@@ -2748,7 +2743,7 @@ mod tests {
             })
         );
 
-        // DMAR invalid PCI device number (> 31), oversized DRHD shift, and overlapping DRHD MMIO.
+        // DMAR invalid PCI device number (> 31), nonzero reserved byte 5, and overlapping DRHD MMIO.
         let mut bad_scope = [0u8; DMAR_HEADER_LEN + 24];
         bad_scope[36] = 38;
         let o = DMAR_HEADER_LEN;
@@ -2767,32 +2762,32 @@ mod tests {
             })
         );
 
-        let mut bad_shift = [0u8; DMAR_HEADER_LEN + 16];
-        bad_shift[36] = 38;
-        bad_shift[o..o + 2].copy_from_slice(&DMAR_STRUCT_TYPE_DRHD.to_le_bytes());
-        bad_shift[o + 2..o + 4].copy_from_slice(&16u16.to_le_bytes());
-        bad_shift[o + 5] = MAX_DRHD_SIZE_SHIFT + 1;
-        bad_shift[o + 8..o + 16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
-        finalize_sdt(&mut bad_shift, DMAR_SIGNATURE, 1);
-        assert!(matches!(
-            parse_dmar(&bad_shift),
-            Err(UefiAcpiError::InvalidAddressRange {
+        let mut bad_reserved = [0u8; DMAR_HEADER_LEN + 16];
+        bad_reserved[36] = 38;
+        bad_reserved[o..o + 2].copy_from_slice(&DMAR_STRUCT_TYPE_DRHD.to_le_bytes());
+        bad_reserved[o + 2..o + 4].copy_from_slice(&16u16.to_le_bytes());
+        bad_reserved[o + 5] = 2; // reserved byte 5 must be 0 per Intel VT-d §8.3
+        bad_reserved[o + 8..o + 16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        finalize_sdt(&mut bad_reserved, DMAR_SIGNATURE, 1);
+        assert_eq!(
+            parse_dmar(&bad_reserved),
+            Err(UefiAcpiError::InvalidEntry {
                 table: DMAR_SIGNATURE,
-                ..
+                entry_type: DMAR_STRUCT_TYPE_DRHD
             })
-        ));
+        );
 
         let mut drhd_overlap = [0u8; DMAR_HEADER_LEN + 16 + 16];
         drhd_overlap[36] = 38;
         drhd_overlap[o..o + 2].copy_from_slice(&DMAR_STRUCT_TYPE_DRHD.to_le_bytes());
         drhd_overlap[o + 2..o + 4].copy_from_slice(&16u16.to_le_bytes());
-        drhd_overlap[o + 5] = 2; // 16 KiB [0xFED9_0000, 0xFED9_4000)
+        drhd_overlap[o + 5] = 0; // reserved byte 5 = 0; fixed 4 KiB [0xFED9_0000, 0xFED9_1000)
         drhd_overlap[o + 8..o + 16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
         let o2 = o + 16;
         drhd_overlap[o2..o2 + 2].copy_from_slice(&DMAR_STRUCT_TYPE_DRHD.to_le_bytes());
         drhd_overlap[o2 + 2..o2 + 4].copy_from_slice(&16u16.to_le_bytes());
-        drhd_overlap[o2 + 5] = 0; // 4 KiB inside first unit
-        drhd_overlap[o2 + 8..o2 + 16].copy_from_slice(&0xFED9_2000u64.to_le_bytes());
+        drhd_overlap[o2 + 5] = 0; // collides with first unit's 4 KiB page
+        drhd_overlap[o2 + 8..o2 + 16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
         finalize_sdt(&mut drhd_overlap, DMAR_SIGNATURE, 1);
         assert_eq!(
             parse_dmar(&drhd_overlap),
