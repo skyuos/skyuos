@@ -1141,9 +1141,13 @@ pub fn has_unmasked_pending_events<S: SharedStateOps + ?Sized>(
     shared.has_unmasked_pending(valid_event_mask_for_partition(partition_id))
 }
 
-/// Validates `mask` against `partition_id`'s valid event bits, latches it in
-/// `scheduler`, and atomically ORs it into `shared.pending_events`.
+/// Validates `mask` against `partition_id`'s valid event bits, ensures
+/// `partition_id` is registered in `scheduler`, flushes any buffered valid
+/// scheduler bits into `shared`, and atomically ORs `mask` into
+/// `shared.pending_events`.
 ///
+/// Clears published bits from `scheduler`'s slot so once the guest takes
+/// `shared.pending_events`, a later `PollOrHalt` will not reassert them.
 /// Returns the partition's updated valid pending event mask.
 pub fn inject_guest_event<S: SharedStateOps + ?Sized>(
     scheduler: &mut CoreScheduler,
@@ -1158,11 +1162,13 @@ pub fn inject_guest_event<S: SharedStateOps + ?Sized>(
     let slot = scheduler
         .slot_mut(partition_id)
         .ok_or(SchedulerError::PartitionNotFound(partition_id))?;
-    slot.pending_events |= mask;
-    if mask != 0 {
-        shared.raise_events(mask);
+    let buffered = slot.pending_events & valid;
+    let to_raise = buffered | mask;
+    if to_raise != 0 {
+        shared.raise_events(to_raise);
+        slot.pending_events &= !buffered;
     }
-    Ok((shared.load_pending_events(Ordering::Acquire) | slot.pending_events) & valid)
+    Ok(shared.load_pending_events(Ordering::Acquire) & valid)
 }
 
 /// Handles `HvCall::SetTimer { deadline_ns }` while strictly preserving `HV11`'s
@@ -1171,8 +1177,9 @@ pub fn inject_guest_event<S: SharedStateOps + ?Sized>(
 /// - `deadline_ns == 0`: cancels/disarms the guest timer (leaves `host_quantum_deadline_ns`
 ///   and `pending_events` untouched).
 /// - `0 < deadline_ns <= now_ns`: expires immediately, disarming the one-shot guest
-///   deadline and latching `EV_TIMER` in both `scheduler` and `shared` (avoiding a
-///   1 ns LAPIC timer storm and allowing an immediate `PollOrHalt` to return).
+///   deadline and publishing `EV_TIMER` into `shared` (avoiding a 1 ns LAPIC timer
+///   storm and allowing an immediate `PollOrHalt` to return; leaves `slot.pending_events`
+///   clear of `EV_TIMER` so guest consumption is permanent).
 /// - `deadline_ns > now_ns`: arms/re-arms the guest timer; if `partition_id` is
 ///   running, computes `min(capped_host_quantum, deadline_ns)` strictly `> now_ns`.
 pub fn handle_set_timer<S: SharedStateOps + ?Sized>(
@@ -1200,8 +1207,8 @@ pub fn handle_set_timer<S: SharedStateOps + ?Sized>(
             .slot_mut(partition_id)
             .ok_or(SchedulerError::PartitionNotFound(partition_id))?;
         slot.guest_timer_deadline_ns = None;
-        slot.pending_events |= EV_TIMER;
         shared.raise_events(EV_TIMER);
+        slot.pending_events &= !EV_TIMER;
 
         let effective = if scheduler.current() == Some(partition_id) {
             Some(effective_lapic_deadline_ns(now_ns, host_before, None))
@@ -1252,8 +1259,10 @@ where
 /// `EV_TIMER` into `VcpuSharedState::pending_events` **if and only if** the
 /// executing partition's own `SetTimer` deadline elapsed.
 ///
-/// Host-quantum expiry (`outcome.host_preempt == true`) never writes any guest
-/// event bit when `outcome.guest_timer_expired == false`.
+/// Clears `EV_TIMER` from the originating (`prev_partition`) scheduler slot once
+/// published into `current_shared` so the guest's atomic clear is never undone
+/// by a later `PollOrHalt`. Host-quantum expiry (`outcome.host_preempt == true`)
+/// never writes any guest event bit when `outcome.guest_timer_expired == false`.
 pub fn deliver_timer_tick_events<S: SharedStateOps + ?Sized>(
     scheduler: &mut CoreScheduler,
     current_shared: &S,
@@ -1268,6 +1277,11 @@ pub fn deliver_timer_tick_events<S: SharedStateOps + ?Sized>(
     let outcome = scheduler.on_lapic_timer_tick(now_ns, evt_masked, guest_deadline);
     if outcome.guest_timer_expired {
         current_shared.raise_events(EV_TIMER);
+        if let Some(prev_id) = outcome.prev_partition {
+            if let Some(slot) = scheduler.slot_mut(prev_id) {
+                slot.pending_events &= !EV_TIMER;
+            }
+        }
     }
     outcome
 }
@@ -1296,11 +1310,15 @@ fn check_timer_and_sync_pending<S: SharedStateOps + ?Sized>(
         }
     }
 
+    // Transfer any buffered scheduler bits into the single-source-of-truth shared
+    // page and clear only those published bits from `slot` so a later guest clear
+    // of `shared.pending_events` is never reasserted by a subsequent PollOrHalt.
     let slot_pending = slot.pending_events & valid_mask;
     if slot_pending != 0 {
         shared.raise_events(slot_pending);
+        slot.pending_events &= !slot_pending;
     }
-    let pending = (shared.load_pending_events(Ordering::Acquire) | slot_pending) & valid_mask;
+    let pending = shared.load_pending_events(Ordering::Acquire) & valid_mask;
     Ok((pending, timer_expired, evt_masked))
 }
 
@@ -2095,6 +2113,95 @@ mod tests {
         assert!(out_timer.timer_expired());
         assert_eq!(out_timer.events(), EV_TIMER);
         assert_eq!(cpu_timer.ops, vec![CpuOp::Cli, CpuOp::StiHltCli]);
+    }
+
+    #[test]
+    fn cleared_shared_events_are_never_reasserted_by_poll_or_halt() {
+        let mut sched = CoreScheduler::new(0);
+        let shared1 = AtomicVcpuSharedState::new();
+        sched.register(1).unwrap();
+        sched.register(2).unwrap();
+        let t0 = 10_000_000u64;
+        sched.start(t0).unwrap();
+
+        // 1. Immediate past SetTimer -> guest clears shared -> PollOrHalt sleeps.
+        handle_set_timer(&mut sched, 1, &shared1, t0, t0 - 1).unwrap();
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(shared1.swap_pending_events(0, Ordering::AcqRel), EV_TIMER);
+        let mut cpu = SpyCpu::new();
+        let out = poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || t0, &mut cpu).unwrap();
+        assert!(out.halted());
+        assert_eq!(out.events(), 0);
+        assert_eq!(cpu.ops, vec![CpuOp::Cli, CpuOp::StiHltCli]);
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
+
+        // 2. inject_guest_event -> guest clears shared -> PollOrHalt sleeps.
+        inject_guest_event(&mut sched, 1, &shared1, EV_VIRTIO_BLK).unwrap();
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(
+            shared1.swap_pending_events(0, Ordering::AcqRel),
+            EV_VIRTIO_BLK
+        );
+        let mut cpu = SpyCpu::new();
+        let out = poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || t0, &mut cpu).unwrap();
+        assert!(out.halted());
+        assert_eq!(out.events(), 0);
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
+
+        // 3. Direct scheduler-buffered bit -> first PollOrHalt transfers to shared & clears slot
+        //    -> guest clears shared -> second PollOrHalt sleeps without reasserting.
+        sched.slot_mut(1).unwrap().pending_events |= EV_VIRTIO_NET;
+        let mut cpu = SpyCpu::new();
+        let out = poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || t0, &mut cpu).unwrap();
+        assert!(!out.halted());
+        assert_eq!(out.events(), EV_VIRTIO_NET);
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(
+            shared1.swap_pending_events(0, Ordering::AcqRel),
+            EV_VIRTIO_NET
+        );
+        let mut cpu = SpyCpu::new();
+        let out = poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || t0, &mut cpu).unwrap();
+        assert!(out.halted());
+        assert_eq!(out.events(), 0);
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
+
+        // 4. Simultaneous guest timer expiry + host quantum preemption (1 -> 2):
+        //    EV_TIMER clears from prev_partition (1)'s slot once raised in shared1.
+        let host_dl = t0 + HOST_QUANTUM_NS;
+        handle_set_timer(&mut sched, 1, &shared1, t0, host_dl).unwrap();
+        let tick = deliver_timer_tick_events(&mut sched, &shared1, host_dl);
+        assert!(tick.host_preempt);
+        assert!(tick.guest_timer_expired);
+        assert_eq!(tick.prev_partition, Some(1));
+        assert_eq!(tick.next_partition, Some(2));
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(shared1.swap_pending_events(0, Ordering::AcqRel), EV_TIMER);
+        let mut cpu = SpyCpu::new();
+        let out =
+            poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || host_dl, &mut cpu).unwrap();
+        assert!(out.halted());
+        assert_eq!(out.events(), 0);
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
+
+        // 5. Armed guest timer expiring inside PollOrHalt -> guest clears shared -> sleeps cleanly.
+        handle_set_timer(&mut sched, 1, &shared1, host_dl, host_dl + 100_000).unwrap();
+        let mut cpu = SpyCpu::new();
+        let out =
+            poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || host_dl + 100_000, &mut cpu)
+                .unwrap();
+        assert!(!out.halted());
+        assert!(out.timer_expired());
+        assert_eq!(out.events(), EV_TIMER);
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(shared1.swap_pending_events(0, Ordering::AcqRel), EV_TIMER);
+        let mut cpu = SpyCpu::new();
+        let out =
+            poll_or_halt_with_backend(&mut sched, 1, &shared1, &mut || host_dl + 100_000, &mut cpu)
+                .unwrap();
+        assert!(out.halted());
+        assert_eq!(out.events(), 0);
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
     }
 
     #[test]
