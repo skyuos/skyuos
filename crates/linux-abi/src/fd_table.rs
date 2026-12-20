@@ -694,6 +694,33 @@ impl<H> FDTable<H> {
         closed
     }
 
+    /// Iterates over each live unique [`OpenFileDesc`] stored in this table (once per open file
+    /// description, regardless of how many `dup`'d descriptor slots reference it).
+    ///
+    /// Useful during `fork` when duplicating an [`FDTable`] across processes so external backing
+    /// tables (e.g. `PipeTable::retain_ofd`, `EventFdTable::retain_ofd`) increment their
+    /// reference counts exactly once per shared description.
+    pub fn unique_ofds(&self) -> impl Iterator<Item = &OpenFileDesc<H>> {
+        self.ofds
+            .iter()
+            .filter_map(|entry| entry.as_ref().map(|e| &e.desc))
+    }
+
+    /// Closes every open descriptor in this table (for process exit) and returns all live unique
+    /// [`OpenFileDesc`] values so callers can release external backing resources.
+    pub fn close_all(&mut self) -> Vec<OpenFileDesc<H>> {
+        self.slots.clear();
+        self.open_count = 0;
+        let mut closed = Vec::new();
+        for slot in &mut self.ofds {
+            if let Some(entry) = slot.take() {
+                closed.push(entry.desc);
+            }
+        }
+        self.free_ofds.clear();
+        closed
+    }
+
     fn fd_index(&self, fd: i32) -> Result<usize, Errno> {
         if fd < 0 {
             return Err(Errno::EBADF);

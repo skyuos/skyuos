@@ -12,6 +12,7 @@ pub mod fd_table;
 pub mod frame_alloc;
 pub mod page_fault;
 pub mod pipe;
+pub mod process;
 pub mod run_loop;
 pub mod scheduler;
 pub mod syscall;
@@ -44,6 +45,16 @@ pub use page_fault::{
 pub use pipe::{
     validate_pipe_flags, Pipe, PipeTable, PipeWriteError, DEFAULT_PIPE_CAPACITY, PIPE_BUF,
     PIPE_VALID_FLAGS,
+};
+pub use process::{
+    copy_clone_args_from_user, init_pid, w_exitcode, w_termsig, wcoredump, wexitstatus, wifexited,
+    wifsignaled, wtermsig, AddrSpaceId, AsidAllocator, CloneArgs, Credentials, ExitOutcome,
+    ExitStatus, FdTableId, NoopOfdRefHook, OfdRefHook, ProcessRecord, ProcessTable, SighandId,
+    TeardownStepOutcome, ThreadGroup, WaitResult, CLONE_ARGS_SIZE_VER0, CLONE_ARGS_SIZE_VER1,
+    CLONE_ARGS_SIZE_VER2, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS,
+    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SUPPORTED_FLAGS, CLONE_SYSVSEM,
+    CLONE_THREAD, CLONE_VM, INIT_PID_RAW, MAX_SIGNAL, RUSAGE_SIZE, SIGCHLD, SIGKILL, SIGSEGV,
+    SIGTERM, WAIT4_VALID_OPTIONS, WCONTINUED, WNOHANG, WUNTRACED,
 };
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
