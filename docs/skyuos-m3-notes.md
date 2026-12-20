@@ -42,7 +42,18 @@ _Pending._
 
 ## IO15
 
-_Pending._
+- Branch: `gemini/IO15-console-drain`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/partition0-io/src/console_drain.rs`:
+    - Reuses `hv_abi::arena` constants (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `CONSOLE_RING_HEADER_LEN`, `ConsoleRingHeader` via `offset_of!`), defining `CONSOLE_RING_HEAD_OFFSET`, `CONSOLE_RING_TAIL_OFFSET`, `CONSOLE_RING_MASK`, `DEFAULT_CONSOLE_DRAIN_BUDGET` (`4096`), and `#[cfg(feature = "test-console")] CONSOLE_DRAIN_BUF_SIZE` (`4096`).
+    - `ConsoleDrainer` (`new`, `with_budget`, `per_agent_budget`, `drain_frame_agent`, `drain_agents`, `drain_all`; plus `#[cfg(feature = "test-console")]` `ConsoleSink`, `P0FrameConsoleSink`, `drain_agent_to_sink`, `drain_agents_to_sink`, `drain_all_to_sink`; and `#[cfg(not(feature = "test-console"))]` `drain_agent`).
+    - Validates `partition_id != 0` and `arena.len() >= CONSOLE_RING.end()`. Reads `head`/`tail` with `Acquire` ordering, checks wrapping delta `head.wrapping_sub(tail)` against `CONSOLE_RING_DATA_LEN` **before** clamping to `per_agent_budget`, and resets `tail = head` (`Release`) while returning `ConsoleDrainError::CorruptCursor` on hostile deltas (`> 32 KiB`).
+    - **Security invariant (§8):** Under `#[cfg(feature = "test-console")]`, copies at most 2 wrapped chunks per iteration into the fixed internal 4 KiB buffer (zero heap allocation), forwards tagged with `partition_id` via `ConsoleSink` / `P0Frame::console_write`, and advances `tail` (`Release`) only after the sink succeeds. Under `#[cfg(not(feature = "test-console"))]`, unconditionally discards bytes and advances `tail` (`Release`) without compiling any sink trait, staging buffer, or host-forwarding path, and without reading `CONSOLE_RING_DATA` into Partition 0 memory.
+    - Multi-agent sweeps (`drain_all`, `drain_agents`) return `ConsoleDrainSummary` and isolate per-agent corrupt cursor resets/errors so one hostile agent cannot starve siblings.
+  - `crates/partition0-io/src/lib.rs`: Adds `pub mod console_drain;` and explicit re-exports (`ConsoleSink`, `P0FrameConsoleSink`, and `CONSOLE_DRAIN_BUF_SIZE` gated behind `#[cfg(feature = "test-console")]`).
+- Gotchas:
+  - `drain_frame_agent` and `drain_all` re-borrow `frame` per step (reading chunk into `self.buf`, forwarding via `&mut frame.console_write`, then storing `tail`) so `P0Frame` callers need zero heap allocation and hit no borrow conflict between `agent_ids()`/`agent_arena()` and `console_write()`.
+  - `ConsoleDrainError::Sink` is also gated behind `#[cfg(feature = "test-console")]` so non-`test-console` builds expose no host-console error path.
 
 ## LX01
 
@@ -145,7 +156,21 @@ _Pending._
 
 ## LX19
 
-_Pending._
+- Branch: `gemini/LX19-console-exit-status`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/console.rs`:
+    - Reuses `hv_abi::arena` (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `ConsoleRingHeader` field offsets via `core::mem::offset_of!`) with compile-time power-of-two, alignment, and bounds assertions.
+    - `ConsoleRingWriter`: stateless SPSC producer reading `head`/`tail` via `Acquire` and publishing payload bytes (with ring-capacity and `u32::MAX` cursor wrap-around) before `Release`-storing the new `head`. Partial-writes without overwriting unread bytes when the ring is full, rejects corrupt cursors (`head.wrapping_sub(tail) > CONSOLE_RING_DATA_LEN`) with `FrameError::InvalidState`, supports an optional `notify_mask: Option<u32>` for `VerifiedFrame::dma_notify` (only when bytes are written or exit status is published), and provides once-only `publish_exit_status` / `publish_exit_status_to_frame` (`Release`-storing `exit_status` before `exit_status_valid = 1`).
+    - `init_stdio_fds(fd_table)`: pre-populates `fd 0` (`OfdKind::Stdin`, `OpenFlags::RDONLY`), `fd 1` (`OfdKind::Stdout`, `OpenFlags::WRONLY`), and `fd 2` (`OfdKind::Stderr`, `OpenFlags::WRONLY`) in an empty `FDTable` (`EINVAL` if non-empty, `EMFILE` if `max_fds < 3`).
+    - `sys_read_stdin`: returns `0` EOF on readable `OfdKind::Stdin`, `EBADF` on closed/wrong-mode/non-stdin descriptors, and `EFAULT` on invalid user ranges.
+    - `sys_write_stdio` / `sys_write_stdio_with_preempt` and `sys_writev_stdio` / `sys_writev_stdio_with_preempt` (with `IoVec`, `IOVEC_SIZE = 16`, `UIO_MAXIOV = 1024`): validate writable `OfdKind::Stdout | OfdKind::Stderr`, copy user buffers via `copy_from_user_chunked` (design §4.2 preemption) using bounded heap scratch buffers (`try_reserve_exact`), reserve `Ok(0)` strictly for `len == 0` / empty `iovec` lists, return `Err(Errno::EAGAIN)` on full ring when `O_NONBLOCK` is set, cooperatively notify/unmask/wait/retry (via `on_preempt_point` + `VerifiedFrame::halt_until_event`, propagating `EINTR` with events re-masked) on blocking fds until `tail` advances, map corrupt ring cursors (`FrameError::InvalidState`) to `Errno::EIO`, and match POSIX/Linux short-write behavior on partial fills and post-write faults.
+    - `mask_exit_status`, `sys_exit`, `sys_exit_group` (masking `status & 0xFF`, setting `task.state = TaskState::Exited(code)`, returning `SyscallOutcome::Exit(code)` / `SyscallOutcome::ExitGroup(code)`), plus `sys_exit_init` / `sys_exit_group_init` publishing `init`'s (`tgid == 1`) exit status to `ConsoleRingHeader` exactly once.
+    - Host unit tests over `frame_mock::MockFrame` covering stdio init, stdout/stderr round-trip + notify gating, capacity & `u32::MAX` wrap-around, full-ring backpressure / `O_NONBLOCK` / corrupt `tail` / truncated DMA, `dup`/`close`/stdin EOF/`EBADF`, multi-iovec `writev` with partial fill & faults, exit status masking & once-only `init` publication, and `KernelLoop` end-to-end execution.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod console;` and explicit re-exports.
+- Gotchas:
+  - `hv-abi` does not define an `EV_CONSOLE` bit (`EV_ALL_VALID` is `EV_TIMER | EV_VIRTIO_BLK | EV_VIRTIO_NET | EV_SNAP_DOORBELL`), so `ConsoleRingWriter` takes an optional `notify_mask: Option<u32>` rather than duplicating or inventing a hypercall constant.
+  - `ConsoleRingHeader` in DMA memory is the single source of truth for ring cursors and `exit_status_valid` / `exit_status` (no divergent shadow state).
+  - Scratch buffers for `write`/`writev` are heap-allocated via `try_reserve_exact` (bounded by `CONSOLE_RING_DATA_LEN = 32 KiB` and `UIO_MAXIOV * IOVEC_SIZE = 16 KiB`) rather than placed on the guest kernel stack.
 
 ## IT02
 

@@ -55,6 +55,7 @@ use crate::cow::{
 };
 use crate::dnode::Dnode;
 use crate::objset::{ObjHandle, ObjSet, ObjSetError};
+use crate::release::{ReleaseError, ReleaseTracker};
 use crate::tree::{read_object_block as tree_read_object_block, TreeError};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
 use crate::uberblock::{
@@ -124,6 +125,8 @@ pub enum TxgError {
     Tree(TreeError),
     /// Copy-on-Write error.
     Cow(CowError),
+    /// Release path / `DeferredFree` tracker error (`FS12`).
+    Release(ReleaseError),
 }
 
 impl TxgError {
@@ -133,6 +136,7 @@ impl TxgError {
             self,
             Self::Io(_)
                 | Self::Alloc(AllocError::Io(_))
+                | Self::Release(ReleaseError::Alloc(AllocError::Io(_)))
                 | Self::ObjSet(
                     ObjSetError::Io(_)
                         | ObjSetError::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_)))
@@ -179,6 +183,7 @@ impl fmt::Display for TxgError {
             Self::Cache(err) => write!(f, "TXG block cache error: {err}"),
             Self::Tree(err) => write!(f, "TXG tree error: {err}"),
             Self::Cow(err) => write!(f, "TXG CoW error: {err}"),
+            Self::Release(err) => write!(f, "TXG release error: {err}"),
         }
     }
 }
@@ -231,6 +236,13 @@ impl From<CowError> for TxgError {
     #[inline]
     fn from(err: CowError) -> Self {
         Self::Cow(err)
+    }
+}
+
+impl From<ReleaseError> for TxgError {
+    #[inline]
+    fn from(err: ReleaseError) -> Self {
+        Self::Release(err)
     }
 }
 
@@ -863,6 +875,21 @@ impl Pool {
             self.drain_deferred_free(bp)?;
         }
         Ok(())
+    }
+
+    /// Drains all entries in `tracker` whose `freeing_txg <= self.committed_txg`
+    /// into this pool's `allocatable` set (`FS12`).
+    ///
+    /// Because `committed_txg` advances strictly after Phase 4 (barrier #2
+    /// `FLUSH`), this can never drain an uncommitted or failed TXG. Returns
+    /// [`TxgError::VolumeFailed`] without touching `tracker` when the pool is
+    /// in [`VolumeState::Failed`].
+    pub fn drain_deferred_tracker(
+        &mut self,
+        tracker: &mut ReleaseTracker,
+    ) -> Result<Vec<BlkPtr>, TxgError> {
+        self.ensure_clean()?;
+        Ok(tracker.drain_durable(self.committed_txg, &mut self.allocator)?)
     }
 
     /// Commits the current open TXG using the strict four-phase durability

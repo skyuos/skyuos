@@ -42,7 +42,9 @@ Currently included checks and proofs:
 - **Verus:**
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
-- **Kani:** `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
+- **Kani:**
+  - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
+  - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
 
 ## Adding New Proofs and Harnesses
 

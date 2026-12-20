@@ -267,7 +267,27 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS12
 
-_Pending._
+- Branch: `gemini/FS12-release-path`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero new deps, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/release.rs` (exported and re-exported from `src/lib.rs`):
+    - `ReleaseError` (`HoleBlkPtr`, `OutOfDataRegion`, `BirthAfterFreeing`, `FreeingAfterCurrent`, `DurableTxgRegression`, `DoubleRelease`, `Alloc(AllocError)`) implementing `Display`, `core::error::Error`, and `From<AllocError>`.
+    - `SnapshotGate` (`none`, `new`, `at`, `latest_snap_txg`, `protects`) keeping dataset blocks with `birth_txg <= latest_snap_txg` out of `DeferredFree` and `FreeAllocTree` for `FS15` deadlists (`SnapshotGate::none()` for pool-global `alloc_tree` blocks).
+    - `HoldDecision`, `HoldHook`, and `NoHoldHook` providing the `FS20-send-holds` extension point for `bp.birth_txg <= hold.txg < freeing_txg` interception (pre-validating allocator state before invoking the hook so errors cannot leave dangling holds, and bypassing the hook for same-TXG, snapshot-protected, and duplicate-release paths).
+    - `ReleaseOutcome` (`ImmediateReuse`, `SnapshotProtected`, `HeldForSend { hold_id }`, `Deferred { freeing_txg }`, `DrainedImmediately { freeing_txg }`).
+    - `ReleaseTracker` storing `DeferredFree[freeing_txg]` in an ordered `BTreeMap<u64, Vec<BlkPtr>>` with a `BTreeMap<BlockId, Txg>` reverse index rejecting double-releases across all buckets and tracking `durable_txg`:
+      - `release` / `release_with_hook`: validates non-hole, data-region `bp`, `bp.birth_txg <= freeing_txg <= curr_txg`, and duplicate-free state; returns `birth_txg == curr_txg` straight to `allocatable`; protects `birth_txg <= latest_snap_txg`; consults `HoldHook` (recording held blocks in `on_disk_free \ allocatable` per §6.2 `FreeAllocTree = Allocatable ⊎ DeferredFree ⊎ HeldForSend` and §6.3 step 5 so volatile holds drop cleanly on restart without leaking); immediately drains when `freeing_txg <= durable_txg`; otherwise enqueues into `DeferredFree[freeing_txg]` (`on_disk_free \ allocatable`).
+      - `release_already_marked_with_hook`: re-enters the release path for blocks already in `on_disk_free \ allocatable` (e.g., `FS20` hold release/revocation) without a `snapshot_gate` parameter (always `SnapshotGate::none()` internally, since blocks in `FreeAllocTree` are already disjoint from `Deadlist[S_k]` and must not be stranded as `SnapshotProtected`).
+      - `enqueue_commit_result(&TxgCommitResult, &PoolLayout)`: atomically pre-validates and queues `FS11`'s `TxgCommitResult::freed` into `DeferredFree[committed_txg]` without touching `PoolAllocator` or admitting `snapshot_deadlist_candidates`.
+      - `drain_durable(durable_txg, &mut PoolAllocator)`: rejects `durable_txg < self.durable_txg`, pre-validates every eligible entry (`is_on_disk_free && !is_allocatable`) before mutating `allocator` or removing buckets, drains all `txg <= durable_txg` in ascending TXG order, and advances `durable_txg`.
+  - `src/txg.rs` (minimal hook only): added `TxgError::Release(ReleaseError)` (with `is_io_error`, `Display`, `From`) and `Pool::drain_deferred_tracker(&mut self, tracker: &mut ReleaseTracker)` enforcing `ensure_clean()` and draining strictly up to `self.committed_txg` (which advances only after barrier #2 `FLUSH`).
+  - Unit tests (12 new tests in `release::tests`): exact §6.2 deferred-reuse crash sequence across TXGs 100, 101, and 102 on real `Pool` with fault injection at every commit barrier (every tree write, barrier #1 flush, primary UB write, mirror UB write, barrier #2 flush) confirming `C != B`, `VolumeFailed` refusing drain, intact reopen of `B` at TXG 100, and safe drain/reuse after durable TXG 101; standalone allocator TXG 100/101/102 test confirming `D == B` reuse in TXG 102; design-doc snapshot-100 / durable-101 / overwrite-102 variant; same-TXG immediate reuse; multi-TXG delayed drain & regression rejection; `VolumeState::Failed` drain refusal; invalid-input/double-release/atomicity checks; snapshot-protected blocks excluded from `DeferredFree`/`FreeAllocTree` (standalone + `Pool` integration); `HoldHook` upper-bound rule (`H_95` holds, `H_106` skipped) + post-durability immediate drain on hold release; volatile hold persistence in `on_disk_free` and clean drop/recovery on `load_from_disk` restart (§6.3 step 5); `release_already_marked_with_hook` draining cleanly to `DeferredFree` and `allocatable` without snapshot stranding; and `Display` + `core::error::Error`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS13
 
@@ -322,7 +342,21 @@ _Pending._
 
 ## FS17
 
-_Pending._
+- Branch: `gemini/FS17-intent-log-append`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/intent_log.rs` (exported from `src/lib.rs`, with codec re-exports aliased as `encode_log_record`, `encode_log_record_into`, `decode_log_record`, `decode_log_record_header`, `decode_log_record_prefix` to avoid colliding with `stream::{encode_record, decode_record}`):
+    - Fixed 64-byte LE record header (`LOG_RECORD_MAGIC = *b"SKYUIL01"`, `LOG_RECORD_VERSION = 1`, `kind: LogRecordKind`, `flags == 0`, `payload_len: u32`, `seq: u64`, `txg: Txg >= 1`, `start_block: u64`, `len_blocks: u32`, zeroed reserved `[44..48]`, and 16-byte keyed BLAKE3-128 MAC at `[48..64]`).
+    - Keyed BLAKE3-128 MAC (`compute_record_mac`) via `blake3::Hasher::new_keyed(&log_key)` over `DOMAIN_INTENT_LOG || header[0..48] || payload[..payload_len]` (binding `seq`, `start_block`, header, and payload per §6.4); constant-time MAC check (`ct_eq_16`); rejects all-zero `log_key` on encode/MAC/decode.
+    - Strict codec (`encoded_record_len`, `record_len_blocks`, `encode_record`, `encode_record_into`, `decode_record_header`, `decode_record_prefix`, `decode_record`) rejecting bad magic, unsupported version, unknown kind, nonzero flags/reserved, `txg == 0`, mismatched `len_blocks`, `start_block` mismatch, truncated buffers, trailing bytes, nonzero final-block padding, MAC mismatch, and zero key.
+    - `IntentLogWriter`: starts with `key_committed = false`, refuses appends with `LogKeyNotCommitted` until `rotate_and_commit_log_key` durably commits a non-zero `log_key` into the uberblock via `Pool::commit_txg` (`tree -> FLUSH -> primary/mirror UB -> FLUSH`, refusing rotation while uncheckpointed records remain and resetting `key_committed = false` before committing); requires `txg == pool.curr_txg()` before any I/O (`TxgMismatch`, binding every authenticated record to the open transaction that owns it); enforces large-write bypass (`AppendOutcome::BypassRequired` when `64 + payload_len > ring_bytes / 2`, leaving ring head/seq untouched); packs contiguous group appends with wrap-around across `log_end()` and single covering `io.flush()`; strictly refuses overwriting at/past the durable watermark (`LogRingFull`); tracks uncheckpointed records in a `VecDeque` for exact full/partial `confirm_checkpoint` reclamation; latches `VolumeState::Failed` on both `Pool` and writer on any write (initial or wrap) or flush failure.
+  - Unit tests (10 tests in `intent_log::tests`): round-trip + standalone `blake3::keyed_hash` cross-check, tamper/header/truncation/padding/zero-key rejection across every byte offset, refusing append before durable key commit + committing via uberblock + `FLUSH`, group append packing + wrap-around + `LogRingFull` refusing watermark overwrite + partial checkpoint reclaim, exact bypass boundary (`ring_bytes / 2` accepted vs `+ 1` bypassed, including mixed group), write/wrap-write/flush failure latching `VolumeState::Failed`, failed key rotation leaving key uncommitted + empty group no-op, key rotation refusing uncheckpointed records & invalidating old session records, rejecting zero/stale/future TXGs without mutating state, and `Display` + `core::error::Error` smoke test.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS18
 
