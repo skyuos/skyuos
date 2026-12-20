@@ -169,4 +169,10 @@ if ! grep -qF "${EXPECTED_SYSCALL_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04/HV06 QEMU PVH boot + entry area + syscall check passed (${PROFILE}, exit=${QEMU_EXIT})."
+EXPECTED_RUN_USER_BANNER="cvm-hv: run_user_asid cpl3 ok"
+if ! grep -qF "${EXPECTED_RUN_USER_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_RUN_USER_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06/HV14 QEMU PVH boot + entry area + syscall + run_user_asid check passed (${PROFILE}, exit=${QEMU_EXIT})."

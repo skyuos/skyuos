@@ -96,6 +96,10 @@ pub const SMP_BANNER: &str = "cvm-hv: smp core 0 ok";
 /// publishes a distinct APIC ID.
 pub const AP1_ONLINE_BANNER: &str = "cvm-hv: smp ap 1 online";
 
+/// Serial banner printed once the bare-metal `HV14` `RunUserAsid` trampoline
+/// completes live CPL3 `SYSCALL` and `#PF` round-trips back to `hv_cr3[0]`.
+pub const RUN_USER_BANNER: &str = "cvm-hv: run_user_asid cpl3 ok";
+
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
 #[must_use]

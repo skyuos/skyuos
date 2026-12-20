@@ -3,12 +3,19 @@
 //! `HV10` stack scrubbing, and copy-on-success write-back
 //! (`HV14-run-user-asid`, design §3.2 & §3.3).
 //!
-//! This module is pure, `#![no_std]`, zero-heap, and forbids `unsafe` code.
-//! Hardware transitions (`CR3` switching, `IRETQ`/`SYSRETQ` entry, `RDMSR`/`WRMSR`,
-//! `XSAVE`/`XRSTOR`, and guest-memory copying) sit behind the host-testable
-//! [`UserRunBackend`] trait seam.
-
-#![forbid(unsafe_code)]
+//! Host-testable dispatch logic is `#![no_std]`, zero-heap, and safe Rust.
+//! On bare metal (`x86_64-unknown-none`), `cvm-hv`'s `.text` and `.bss` are
+//! mapped **only** in `hv_cr3[c]`, never in a user-ASID root or guest kernel
+//! root. Therefore [`UserRunBackend::enter_user_asid`] is a **single**
+//! trampoline-backed transition living in `ENTRY_AREA_TRAMPOLINE_VA` that:
+//! 1. switches `CR3` from `hv_cr3[c]` to `user_root`,
+//! 2. restores user GPRs and enters CPL3 via `IRETQ`,
+//! 3. catches `SYSCALL` (`HV06`) or exceptions/faults (`HV07`), which
+//!    unconditionally restore `hv_cr3[c]` before entering Rust, and
+//! 4. returns to [`run_user_asid`] strictly after `hv_cr3[c]` is active again.
+//!
+//! Restoration of the partition's `kernel_root` (`asid = 0`) happens in the
+//! `SYSCALL`-return trampoline when returning to the partition kernel.
 
 use core::mem::{align_of, size_of};
 
@@ -32,9 +39,27 @@ pub const USER_REGS_SIZE: usize = size_of::<UserRegs>();
 /// Required alignment of [`hv_abi::UserRegs`] in `[KERNEL_TYPED_MEM]` (8 bytes).
 pub const USER_REGS_ALIGN: usize = align_of::<UserRegs>();
 
+/// Byte offset inside the 4 KiB `ENTRY_AREA_TRAMPOLINE_VA` page where `HV14`'s
+/// `CR3`-switching CPL3 entry trampoline is installed.
+///
+/// Sits strictly between `HV06`'s `SYSCALL` trampoline (`[0x0000..0x0500)`) and
+/// `HV07`'s exception/IST stubs (`[0x0800..0x1000)`).
+pub const RUN_USER_STUB_OFFSET: usize = 0x500;
+
+/// Maximum byte size reserved for `HV14`'s entry-area trampoline
+/// (`[0x500..0x800)`).
+pub const RUN_USER_STUB_MAX_LEN: usize = 0x300;
+
+/// Virtual address of `HV14`'s CPL3 entry trampoline inside `ENTRY_AREA_VA`.
+pub const RUN_USER_STUB_VA: u64 =
+    crate::entry_area::ENTRY_AREA_TRAMPOLINE_VA + (RUN_USER_STUB_OFFSET as u64);
+
 const _: () = {
     assert!(USER_REGS_SIZE == 160);
     assert!(USER_REGS_ALIGN == 8);
+    assert!(
+        RUN_USER_STUB_OFFSET + RUN_USER_STUB_MAX_LEN <= crate::exceptions::EXCEPTION_STUB_OFFSET
+    );
 };
 
 /// Decodes a 160-byte little-endian snapshot into [`hv_abi::UserRegs`].
@@ -173,12 +198,12 @@ pub const fn has_unmasked_pending_event(pending_events: u32, evt_masked: u32) ->
     evt_masked == 0 && pending_events != 0
 }
 
-/// Outcome returned by [`UserRunBackend::enter_user_asid`] when user execution
-/// exits back to `cvm-hv`.
+/// Outcome returned by [`UserRunBackend::enter_user_asid`] after the
+/// entry-area trampoline has restored `hv_cr3[c]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserExitTrap {
     /// User mode executed `SYSCALL`; `gprs.rcx` holds next `RIP`, `gprs.r11`
-    /// holds `RFLAGS`, and all other GPRs are preserved as saved on entry.
+    /// holds `RFLAGS`, and all other GPRs are preserved.
     Syscall {
         gprs: SavedGprs,
         segments: SegmentBases,
@@ -208,8 +233,12 @@ pub enum UserExitTrap {
     },
 }
 
-/// Host-testable execution seam for `RunUserAsid` transitions between the
-/// agent's kernel ASID (`asid = 0`) and an active user ASID (`1..=MAX_USER_ASIDS`).
+/// Host-testable execution seam for `RunUserAsid`.
+///
+/// Ordinary Rust executes exclusively on `hv_cr3[c]`, so there are no separate
+/// `switch_cr3(user_root)` / `switch_cr3(kernel_root)` methods on this trait:
+/// [`Self::enter_user_asid`] performs the `hv_cr3[c] -> user_root -> CPL3 ->
+/// trap -> hv_cr3[c]` round-trip atomically through `ENTRY_AREA_TRAMPOLINE_VA`.
 pub trait UserRunBackend {
     /// Copies exactly [`USER_REGS_SIZE`] raw bytes from validated `regs_gpa`
     /// inside the calling agent's `[KERNEL_TYPED_MEM]` into `out`.
@@ -229,24 +258,25 @@ pub trait UserRunBackend {
     /// `VcpuSharedState`.
     fn read_event_state(&self) -> (u32, u32);
 
-    /// Returns the currently loaded `CR3` value.
+    /// Returns the currently loaded `CR3` value (must be `hv_cr3[c]` before and
+    /// after [`Self::enter_user_asid`]).
     fn active_cr3(&self) -> u64;
-
-    /// Switches hardware `CR3` to `root.cr3_value()`.
-    fn switch_cr3(&mut self, root: AsidRoot);
 
     /// Returns mutable slices for the physical core's entry and IST stacks so
     /// [`scrub_entry_and_ist_stacks`] clears them on transitions.
     fn entry_stacks_mut(&mut self) -> CoreEntryStacks<'_>;
 
-    /// Loads `(gprs, segments, xsave)`, enters CPL3 on the active user `CR3`,
-    /// and returns the resulting [`UserExitTrap`].
+    /// Atomically transitions from `hv_cr3[c]` into `user_root` CPL3 via the
+    /// `ENTRY_AREA_TRAMPOLINE_VA` trampoline, handles the exit trap (`SYSCALL`,
+    /// `#PF`, exception, or pending event) through `HV06`/`HV07`, and returns
+    /// **only after `hv_cr3[c]` is active again**.
     ///
     /// [`run_user_asid`] calls this strictly after validating the privately
     /// copied [`UserRegs`], confirming no unmasked event is pending, validating
-    /// `xsave`, scrubbing entry/IST stacks, and switching `CR3` to `user_root`.
+    /// `xsave`, and scrubbing entry/IST stacks.
     fn enter_user_asid(
         &mut self,
+        user_root: AsidRoot,
         gprs: &SavedGprs,
         segments: &SegmentBases,
         xsave: &XsaveArea,
@@ -285,9 +315,12 @@ pub const fn run_user_result_to_hypercall(res: Result<UserExitInfo, HvStatus>) -
 /// 5. **Pre-entry pending event check:** if `evt_masked == 0 && pending_events != 0`,
 ///    returns `Ok(UserExitInfo { reason: PendingEvent, .. })` immediately
 ///    without entering the user ASID or clearing `pending_events`.
-/// 6. Scrubs entry/IST stacks via [`scrub_entry_and_ist_stacks`], switches `CR3`
-///    from kernel `asid = 0` to `user_root`, enters user mode, **always**
-///    restores kernel `asid = 0` and scrubs entry/IST stacks on return.
+/// 6. Scrubs entry/IST stacks via [`scrub_entry_and_ist_stacks`] before and
+///    after calling the single trampoline-backed
+///    [`UserRunBackend::enter_user_asid`] transition (which switches `CR3` to
+///    `user_root` inside `ENTRY_AREA_TRAMPOLINE_VA` and restores `hv_cr3[c]`
+///    before returning to Rust). The `SYSCALL`-return trampoline restores the
+///    partition's `kernel_root` (`asid = 0`) on final return to the guest kernel.
 /// 7. Routes `#PF` and general exceptions through `HV07` (`route_exception` /
 ///    `route_exception_with_origin`), failing closed with [`HvStatus::Efault`]
 ///    and no write-back for `#DF`, `#MC`, `#NMI`, reserved vectors, or any
@@ -323,7 +356,7 @@ pub fn run_user_asid<B: UserRunBackend>(
         return Err(HvStatus::Einval);
     }
 
-    let kernel_root = space.agent_kernel_root().ok_or(HvStatus::Einval)?;
+    let _kernel_root = space.agent_kernel_root().ok_or(HvStatus::Einval)?;
     let user_root = space.user_root(asid).ok_or(HvStatus::Einval)?;
 
     validate_regs_gpa(regs_gpa, slice.kernel_typed_len)?;
@@ -334,7 +367,7 @@ pub fn run_user_asid<B: UserRunBackend>(
     let copied_regs = decode_user_regs_le(&raw_buf);
 
     // Validate the copied snapshot strictly via HV06 + HV10 before checking
-    // events or touching CR3.
+    // events or entering user mode.
     validate_user_regs_frame(&copied_regs)?;
 
     // Pre-entry unmasked event check (§3.2 / §4.2): return immediately without
@@ -357,17 +390,17 @@ pub fn run_user_asid<B: UserRunBackend>(
     let entry_gprs = SavedGprs::from_user_regs(&copied_regs);
     let entry_segments = SegmentBases::from_user_regs(&copied_regs);
 
-    // Transition from kernel ASID (0) to user ASID (asid).
+    // Scrub entry/IST stacks on hv_cr3[c] before entering the trampoline.
     {
         let mut stacks = backend.entry_stacks_mut();
         scrub_entry_and_ist_stacks(&mut stacks);
     }
-    backend.switch_cr3(user_root);
 
-    let trap = backend.enter_user_asid(&entry_gprs, &entry_segments, user_xsave);
+    // Single atomic trampoline-backed transition:
+    // hv_cr3[c] -> user_root CPL3 -> trap (HV06/HV07) -> hv_cr3[c].
+    let trap = backend.enter_user_asid(user_root, &entry_gprs, &entry_segments, user_xsave);
 
-    // Always restore kernel ASID (0) and scrub entry/IST stacks on return.
-    backend.switch_cr3(kernel_root);
+    // Always scrub entry/IST stacks after hv_cr3[c] is active again.
     {
         let mut stacks = backend.entry_stacks_mut();
         scrub_entry_and_ist_stacks(&mut stacks);
@@ -485,6 +518,430 @@ pub fn run_user_asid<B: UserRunBackend>(
     Ok(exit_info)
 }
 
+/// Bare-metal `ENTRY_AREA_TRAMPOLINE_VA` CPL3 user-ASID entry/exit bridge.
+///
+/// Installed into `[ENTRY_AREA_TRAMPOLINE_VA + RUN_USER_STUB_OFFSET ..]` after
+/// `HV06`'s `SYSCALL` trampoline and `HV07`'s exception/IST stubs. Executes the
+/// `CR3` switch to `user_root` and `IRETQ` into CPL3 strictly from the
+/// supervisor-only `R-X` entry-area page, and relies on `HV06`/`HV07` to switch
+/// `CR3` back to `hv_cr3[c]` before invoking the capture hooks that return to
+/// the caller inside `cvm-hv`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod arch {
+    use core::arch::global_asm;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use hv_abi::{HvStatus, UserExitReason};
+
+    use super::{UserExitTrap, RUN_USER_STUB_MAX_LEN, RUN_USER_STUB_OFFSET, RUN_USER_STUB_VA};
+    use crate::address_space::AsidRoot;
+    use crate::context_switch::{
+        SavedGprs, SegmentBases, XsaveArea, GPR_OFF_R10, GPR_OFF_R11, GPR_OFF_R12, GPR_OFF_R13,
+        GPR_OFF_R14, GPR_OFF_R15, GPR_OFF_R8, GPR_OFF_R9, GPR_OFF_RAX, GPR_OFF_RBP, GPR_OFF_RBX,
+        GPR_OFF_RCX, GPR_OFF_RDI, GPR_OFF_RDX, GPR_OFF_RFLAGS, GPR_OFF_RIP, GPR_OFF_RSI,
+        GPR_OFF_RSP,
+    };
+    use crate::entry_area::{
+        ENTRY_AREA_META_VA, HV_DATA_SELECTOR, SYSCALL_STACK_TOP_VA, USER_CODE64_SELECTOR,
+        USER_DATA_SELECTOR,
+    };
+    use crate::exceptions::{
+        clear_exception_hook, register_exception_hook, route_exception, ExceptionAction,
+        ExceptionFrame, ExceptionVector, CR3_ADDR_MASK,
+    };
+    use crate::gdt_idt::read_cr3;
+    use crate::page_table::is_valid_phys_4k;
+    use crate::syscall::{
+        clear_hypercall_handler, register_hypercall_handler, HypercallRegs, HypercallResult,
+        META_OFF_HV_STACK_TOP, RFLAGS_ALWAYS_1,
+    };
+
+    const CR4_PCIDE: u64 = 1 << 17;
+    const USER_TRAP_STACK_SIZE: usize = 16 * 1024;
+
+    #[repr(C, align(16))]
+    struct TrapStack([u8; USER_TRAP_STACK_SIZE]);
+
+    struct StaticTrapStack(UnsafeCell<TrapStack>);
+
+    // Safety: used exclusively on the active core while a trampoline round-trip is in flight.
+    unsafe impl Sync for StaticTrapStack {}
+
+    static USER_TRAP_STACK: StaticTrapStack =
+        StaticTrapStack(UnsafeCell::new(TrapStack([0u8; USER_TRAP_STACK_SIZE])));
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RunUserResumeCtx {
+        saved_hv_rsp: u64,
+        saved_hv_stack_top: u64,
+        hv_cr3: u64,
+        trap_kind: u32,
+        _pad: u32,
+        entry_gprs: SavedGprs,
+        exit_gprs: SavedGprs,
+        exit_segments: SegmentBases,
+        exit_frame: ExceptionFrame,
+    }
+
+    impl RunUserResumeCtx {
+        const fn zeroed() -> Self {
+            Self {
+                saved_hv_rsp: 0,
+                saved_hv_stack_top: 0,
+                hv_cr3: 0,
+                trap_kind: 0,
+                _pad: 0,
+                entry_gprs: SavedGprs::zeroed(),
+                exit_gprs: SavedGprs::zeroed(),
+                exit_segments: SegmentBases::zeroed(),
+                exit_frame: ExceptionFrame {
+                    vector: 0,
+                    error_code: 0,
+                    rip: 0,
+                    cs: 0,
+                    rflags: 0,
+                    rsp: 0,
+                    ss: 0,
+                    cr2: 0,
+                    saved_cr3: 0,
+                    from_user: 0,
+                },
+            }
+        }
+    }
+
+    struct StaticResumeCtx(UnsafeCell<RunUserResumeCtx>);
+
+    // Safety: guarded by RUN_USER_ACTIVE; only accessed on core 0 with interrupts masked in CPL0.
+    unsafe impl Sync for StaticResumeCtx {}
+
+    static RUN_USER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static RUN_USER_CTX: StaticResumeCtx =
+        StaticResumeCtx(UnsafeCell::new(RunUserResumeCtx::zeroed()));
+
+    // Position-independent CPL3 user-ASID entry stub copied into
+    // ENTRY_AREA_TRAMPOLINE_VA + RUN_USER_STUB_OFFSET.
+    //
+    // Signature:
+    //   extern "C" fn(ctx: *mut RunUserResumeCtx, user_cr3: u64, entry_gprs: *const SavedGprs) -> u64
+    //
+    // Invariants:
+    // - Called strictly on hv_cr3[c] with a private hypervisor stack.
+    // - Saves callee-saved registers and caller RSP in ctx.saved_hv_rsp.
+    // - Stages the 5-qword CPL3 IRETQ frame + 2 scratch qwords on
+    //   SYSCALL_STACK_TOP_VA (mapped across both hv_cr3[c] and user_root).
+    // - Loads all 15 non-RSP GPRs, switches CR3 to user_cr3 strictly inside
+    //   ENTRY_AREA_TRAMPOLINE_VA, scrubs the 2 scratch qwords immediately, and
+    //   executes IRETQ into CPL3.
+    global_asm!(
+        r#"
+        .section .text.run_user_trampoline, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_run_user_stub_start
+        cvm_hv_run_user_stub_start:
+            push rbp
+            push rbx
+            push r12
+            push r13
+            push r14
+            push r15
+
+            // Record the hypervisor resume RSP (ctx is in rdi).
+            mov qword ptr [rdi + 0], rsp
+
+            // Load CPL3 data selector into DS/ES before populating user GPRs.
+            mov ax, {user_ss}
+            mov ds, ax
+            mov es, ax
+
+            // Stage IRETQ frame + [guest_r10, user_cr3] on SYSCALL_STACK_TOP_VA.
+            mov r10, {syscall_stack_top}
+            mov qword ptr [r10 - 8],  {user_ss}
+            mov rax, qword ptr [rdx + {gpr_rsp}]
+            mov qword ptr [r10 - 16], rax
+            mov rax, qword ptr [rdx + {gpr_rflags}]
+            or  rax, {rflags_always_1}
+            mov qword ptr [r10 - 24], rax
+            mov qword ptr [r10 - 32], {user_cs}
+            mov rax, qword ptr [rdx + {gpr_rip}]
+            mov qword ptr [r10 - 40], rax
+            mov rax, qword ptr [rdx + {gpr_r10}]
+            mov qword ptr [r10 - 48], rax
+            mov qword ptr [r10 - 56], rsi
+
+            // Restore the remaining 14 GPRs while hv_cr3[c] is still active.
+            mov rax, qword ptr [rdx + {gpr_rax}]
+            mov rbx, qword ptr [rdx + {gpr_rbx}]
+            mov rcx, qword ptr [rdx + {gpr_rcx}]
+            mov rsi, qword ptr [rdx + {gpr_rsi}]
+            mov rdi, qword ptr [rdx + {gpr_rdi}]
+            mov rbp, qword ptr [rdx + {gpr_rbp}]
+            mov r8,  qword ptr [rdx + {gpr_r8}]
+            mov r9,  qword ptr [rdx + {gpr_r9}]
+            mov r11, qword ptr [rdx + {gpr_r11}]
+            mov r12, qword ptr [rdx + {gpr_r12}]
+            mov r13, qword ptr [rdx + {gpr_r13}]
+            mov r14, qword ptr [rdx + {gpr_r14}]
+            mov r15, qword ptr [rdx + {gpr_r15}]
+            mov rdx, qword ptr [rdx + {gpr_rdx}]
+
+            // Switch RSP to the staged IRETQ frame, switch CR3 to user_root,
+            // restore guest R10, scrub both scratch slots, and enter CPL3.
+            lea rsp, [r10 - 40]
+            mov r10, qword ptr [rsp - 16]
+            mov cr3, r10
+            mov r10, qword ptr [rsp - 8]
+            mov qword ptr [rsp - 16], 0
+            mov qword ptr [rsp - 8],  0
+            iretq
+        .global cvm_hv_run_user_stub_end
+        cvm_hv_run_user_stub_end:
+
+        .section .text.run_user_return, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_run_user_return
+        cvm_hv_run_user_return:
+            // Invoked strictly after HV06/HV07 has restored hv_cr3[c].
+            // rdi = saved_hv_rsp from RunUserResumeCtx.
+            mov ax, {hv_ds}
+            mov ds, ax
+            mov es, ax
+            mov rsp, rdi
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop rbx
+            pop rbp
+            xor eax, eax
+            ret
+        "#,
+        syscall_stack_top = const SYSCALL_STACK_TOP_VA as i32,
+        user_ss = const USER_DATA_SELECTOR,
+        user_cs = const USER_CODE64_SELECTOR,
+        hv_ds = const HV_DATA_SELECTOR,
+        rflags_always_1 = const RFLAGS_ALWAYS_1,
+        gpr_rax = const GPR_OFF_RAX,
+        gpr_rbx = const GPR_OFF_RBX,
+        gpr_rcx = const GPR_OFF_RCX,
+        gpr_rdx = const GPR_OFF_RDX,
+        gpr_rsi = const GPR_OFF_RSI,
+        gpr_rdi = const GPR_OFF_RDI,
+        gpr_rbp = const GPR_OFF_RBP,
+        gpr_r8 = const GPR_OFF_R8,
+        gpr_r9 = const GPR_OFF_R9,
+        gpr_r10 = const GPR_OFF_R10,
+        gpr_r11 = const GPR_OFF_R11,
+        gpr_r12 = const GPR_OFF_R12,
+        gpr_r13 = const GPR_OFF_R13,
+        gpr_r14 = const GPR_OFF_R14,
+        gpr_r15 = const GPR_OFF_R15,
+        gpr_rsp = const GPR_OFF_RSP,
+        gpr_rip = const GPR_OFF_RIP,
+        gpr_rflags = const GPR_OFF_RFLAGS,
+    );
+
+    extern "C" {
+        static cvm_hv_run_user_stub_start: u8;
+        static cvm_hv_run_user_stub_end: u8;
+        fn cvm_hv_run_user_return(saved_hv_rsp: u64) -> !;
+    }
+
+    type RunUserStubFn = unsafe extern "C" fn(*mut RunUserResumeCtx, u64, *const SavedGprs) -> u64;
+
+    /// Returns the raw assembled `HV14` CPL3 entry trampoline machine code.
+    #[must_use]
+    pub fn run_user_trampoline_bytes() -> &'static [u8] {
+        let start = core::ptr::addr_of!(cvm_hv_run_user_stub_start) as usize;
+        let end = core::ptr::addr_of!(cvm_hv_run_user_stub_end) as usize;
+        let len = end.checked_sub(start).expect("run_user stub end < start");
+        // Safety: symbols bracket immutable `.text.run_user_trampoline` bytes.
+        unsafe { core::slice::from_raw_parts(start as *const u8, len) }
+    }
+
+    /// Copies the `HV14` CPL3 entry trampoline into
+    /// `trampoline_direct_va + RUN_USER_STUB_OFFSET`.
+    ///
+    /// Call strictly **after** `HV06`'s [`crate::syscall::install_trampoline`]
+    /// (which fills the page with `0xCC`) and `HV07`'s
+    /// [`crate::exceptions::install_exception_stubs`].
+    ///
+    /// # Safety
+    ///
+    /// `trampoline_direct_va` must point to the exclusively owned, writable,
+    /// 4 KiB-aligned backing frame mapped at `ENTRY_AREA_TRAMPOLINE_VA` (`R-X`).
+    pub unsafe fn install_run_user_trampoline(trampoline_direct_va: u64) -> Result<(), HvStatus> {
+        if trampoline_direct_va == 0 || !is_valid_phys_4k(trampoline_direct_va) {
+            return Err(HvStatus::Einval);
+        }
+        let code = run_user_trampoline_bytes();
+        if code.is_empty() || code.len() > RUN_USER_STUB_MAX_LEN {
+            return Err(HvStatus::Einval);
+        }
+        let dst = (trampoline_direct_va as *mut u8).add(RUN_USER_STUB_OFFSET);
+        core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn read_cr4() -> u64 {
+        let cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4
+    }
+
+    #[inline]
+    unsafe fn write_meta_hv_stack_top(top: u64) {
+        let ptr = (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as *mut u64;
+        core::ptr::write_volatile(ptr, top);
+    }
+
+    #[inline]
+    unsafe fn read_meta_hv_stack_top() -> u64 {
+        let ptr = (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as *const u64;
+        core::ptr::read_volatile(ptr)
+    }
+
+    fn run_user_syscall_hook(regs: &HypercallRegs) -> HypercallResult {
+        if !RUN_USER_ACTIVE.swap(false, Ordering::AcqRel) {
+            return HypercallResult::status(HvStatus::Enosys);
+        }
+        // Safety: RUN_USER_ACTIVE was just transitioned true -> false on the
+        // active core with hv_cr3[c] restored by HV06.
+        unsafe {
+            let ctx = &mut *RUN_USER_CTX.0.get();
+            let guest_rsp_ptr = (regs as *const HypercallRegs as *const u8)
+                .add(size_of::<HypercallRegs>() + 8) as *const u64;
+            let guest_rsp = core::ptr::read_unaligned(guest_rsp_ptr);
+            let mut gprs = ctx.entry_gprs;
+            gprs.rax = regs.rax;
+            gprs.rdi = regs.rdi;
+            gprs.rsi = regs.rsi;
+            gprs.rdx = regs.rdx;
+            gprs.r10 = regs.r10;
+            gprs.r8 = regs.r8;
+            gprs.r9 = regs.r9;
+            gprs.rcx = regs.rcx;
+            gprs.r11 = regs.r11;
+            gprs.rsp = guest_rsp;
+            ctx.trap_kind = UserExitReason::Syscall as u32;
+            ctx.exit_gprs = gprs;
+            write_meta_hv_stack_top(ctx.saved_hv_stack_top);
+            let resume_rsp = ctx.saved_hv_rsp;
+            cvm_hv_run_user_return(resume_rsp);
+        }
+    }
+
+    fn run_user_exception_hook(frame: &ExceptionFrame) -> Option<ExceptionAction> {
+        if !RUN_USER_ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        // Never intercept fatal aborts (#DF, #MC), #NMI, reserved vectors, or
+        // supervisor-origin faults; let HV07 handle them via FatalHvPanic.
+        let ExceptionAction::DeliverToPartition { vector, .. } = route_exception(frame) else {
+            return None;
+        };
+        if !RUN_USER_ACTIVE.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        // Safety: RUN_USER_ACTIVE was just transitioned true -> false on the
+        // active core with hv_cr3[c] restored by HV07.
+        unsafe {
+            let ctx = &mut *RUN_USER_CTX.0.get();
+            let mut gprs = ctx.entry_gprs;
+            gprs.rip = frame.rip;
+            gprs.rsp = frame.rsp;
+            gprs.rflags = frame.rflags;
+            ctx.trap_kind = if vector == ExceptionVector::PageFault {
+                UserExitReason::PageFault as u32
+            } else {
+                UserExitReason::Exception as u32
+            };
+            ctx.exit_gprs = gprs;
+            ctx.exit_frame = *frame;
+            write_meta_hv_stack_top(ctx.saved_hv_stack_top);
+            let resume_rsp = ctx.saved_hv_rsp;
+            cvm_hv_run_user_return(resume_rsp);
+        }
+    }
+
+    /// Executes one full bare-metal `hv_cr3[c] -> user_root CPL3 -> trap ->
+    /// hv_cr3[c]` round-trip through [`RUN_USER_STUB_VA`].
+    ///
+    /// # Safety
+    ///
+    /// - Caller must run at CPL0 on `hv_cr3[c]` with `HV04`'s GDT/IDT/TSS,
+    ///   `HV06`'s `SYSCALL` trampoline & MSRs, `HV07`'s exception stubs, and
+    ///   `HV14`'s stub installed at `RUN_USER_STUB_VA`.
+    /// - `user_root` must link core `c`'s supervisor-only `ENTRY_AREA_VA` at
+    ///   `PML4[511]` and map valid CPL3 code/stack pages for `gprs`.
+    /// - Interrupts must be masked and no concurrent caller may invoke this
+    ///   function on the same core.
+    pub unsafe fn execute_user_asid_via_trampoline(
+        user_root: AsidRoot,
+        gprs: &SavedGprs,
+        segments: &SegmentBases,
+        xsave: &XsaveArea,
+    ) -> UserExitTrap {
+        let hv_cr3 = read_cr3();
+        let target_cr3 = if (read_cr4() & CR4_PCIDE) != 0 {
+            user_root.cr3_value()
+        } else {
+            user_root.root_hpa & CR3_ADDR_MASK
+        };
+
+        let saved_hv_stack_top = read_meta_hv_stack_top();
+        let trap_stack_top =
+            ((USER_TRAP_STACK.0.get() as u64) + (USER_TRAP_STACK_SIZE as u64)) & !0xFu64;
+
+        let ctx_ptr = RUN_USER_CTX.0.get();
+        (*ctx_ptr) = RunUserResumeCtx::zeroed();
+        (*ctx_ptr).saved_hv_stack_top = saved_hv_stack_top;
+        (*ctx_ptr).hv_cr3 = hv_cr3;
+        (*ctx_ptr).entry_gprs = *gprs;
+        (*ctx_ptr).exit_segments = *segments;
+
+        write_meta_hv_stack_top(trap_stack_top);
+        register_hypercall_handler(run_user_syscall_hook);
+        register_exception_hook(run_user_exception_hook);
+        RUN_USER_ACTIVE.store(true, Ordering::Release);
+
+        let stub: RunUserStubFn = core::mem::transmute(RUN_USER_STUB_VA as usize);
+        let _ = stub(ctx_ptr, target_cr3, gprs as *const SavedGprs);
+
+        // Upon return, HV06/HV07 + cvm_hv_run_user_return have restored hv_cr3[c].
+        RUN_USER_ACTIVE.store(false, Ordering::Release);
+        clear_exception_hook();
+        clear_hypercall_handler();
+        write_meta_hv_stack_top(saved_hv_stack_top);
+        assert_eq!(read_cr3(), hv_cr3, "hv_cr3[c] must be active on return");
+
+        let ctx = *ctx_ptr;
+        match UserExitReason::try_from(ctx.trap_kind) {
+            Ok(UserExitReason::Syscall) => UserExitTrap::Syscall {
+                gprs: ctx.exit_gprs,
+                segments: ctx.exit_segments,
+                xsave: *xsave,
+            },
+            Ok(UserExitReason::PageFault) => UserExitTrap::PageFault {
+                gprs: ctx.exit_gprs,
+                segments: ctx.exit_segments,
+                xsave: *xsave,
+                cr2: ctx.exit_frame.cr2,
+                error_code: ctx.exit_frame.error_code,
+            },
+            _ => UserExitTrap::Exception {
+                gprs: ctx.exit_gprs,
+                segments: ctx.exit_segments,
+                xsave: *xsave,
+                frame: ctx.exit_frame,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -521,6 +978,7 @@ mod tests {
     const AGENT_DMA_OFFSET: u64 = AGENT_KERNEL_TYPED;
     const TEST_QUOTA: usize = 64;
     const TEST_REGS_GPA: u64 = 0x0010_0000;
+    const TEST_HV_CR3: u64 = 0x0020_0000;
     const VALID_USER_RIP: u64 = 0x0000_0000_0040_1000;
     const VALID_USER_RSP: u64 = 0x0000_0000_7FFF_F000;
     const VALID_USER_RFLAGS: u64 = RFLAGS_IF | RFLAGS_ALWAYS_1;
@@ -641,13 +1099,7 @@ mod tests {
         map
     }
 
-    fn setup_env() -> (
-        StaticPartitionMap,
-        TestPtMem,
-        AddressSpaceSet,
-        AsidRoot,
-        AsidRoot,
-    ) {
+    fn setup_env() -> (StaticPartitionMap, TestPtMem, AddressSpaceSet, AsidRoot) {
         let map = make_test_map();
         let mut mem = TestPtMem::new(map.pt_pool.hpa.base);
         let p0_pdpt = make_entry_area_pdpt(&mut mem, 0);
@@ -661,10 +1113,9 @@ mod tests {
                 split_code_data_prot(gpa, 4 * 1024 * 1024)
             })
             .expect("init agent 1");
-        let kernel_root = agent.agent_kernel_root().expect("kernel root");
         let user_root = agent.create_user_asid(&mut mem, 1).expect("create asid 1");
 
-        (map, mem, set, kernel_root, user_root)
+        (map, mem, set, user_root)
     }
 
     fn valid_user_regs() -> UserRegs {
@@ -697,8 +1148,9 @@ mod tests {
         expected_gpa: u64,
         pending_events: u32,
         evt_masked: u32,
+        hv_cr3: u64,
         active_cr3: u64,
-        cr3_log: Vec<u64>,
+        entered_user_roots: Vec<u64>,
         entered: bool,
         entered_with: Option<(SavedGprs, SegmentBases)>,
         entered_stacks_were_zero: bool,
@@ -716,14 +1168,15 @@ mod tests {
     }
 
     impl MockBackend {
-        fn new(regs: &UserRegs, kernel_cr3: u64, trap: Option<UserExitTrap>) -> Self {
+        fn new(regs: &UserRegs, trap: Option<UserExitTrap>) -> Self {
             Self {
                 guest_regs: encode_user_regs_le(regs),
                 expected_gpa: TEST_REGS_GPA,
                 pending_events: 0,
                 evt_masked: 0,
-                active_cr3: kernel_cr3,
-                cr3_log: Vec::new(),
+                hv_cr3: TEST_HV_CR3,
+                active_cr3: TEST_HV_CR3,
+                entered_user_roots: Vec::new(),
                 entered: false,
                 entered_with: None,
                 entered_stacks_were_zero: false,
@@ -794,11 +1247,6 @@ mod tests {
             self.active_cr3
         }
 
-        fn switch_cr3(&mut self, root: AsidRoot) {
-            self.active_cr3 = root.cr3_value();
-            self.cr3_log.push(self.active_cr3);
-        }
-
         fn entry_stacks_mut(&mut self) -> CoreEntryStacks<'_> {
             CoreEntryStacks {
                 entry_stack: &mut self.entry_stack,
@@ -812,11 +1260,15 @@ mod tests {
 
         fn enter_user_asid(
             &mut self,
+            user_root: AsidRoot,
             gprs: &SavedGprs,
             segments: &SegmentBases,
             _xsave: &XsaveArea,
         ) -> UserExitTrap {
+            // Ordinary Rust always enters the trampoline while hv_cr3[c] is active.
+            assert_eq!(self.active_cr3, self.hv_cr3);
             self.entered = true;
+            self.entered_user_roots.push(user_root.cr3_value());
             self.entered_with = Some((*gprs, *segments));
             self.entered_stacks_were_zero = self.all_stacks_zero();
             if let Some(mutated) = self.mutate_after_read.take() {
@@ -824,6 +1276,8 @@ mod tests {
             }
             // Simulate user/trap residue left on entry/IST stacks before exit.
             self.dirty_stacks(0xEE);
+            // Trampoline returns strictly after hv_cr3[c] is active again.
+            self.active_cr3 = self.hv_cr3;
             self.next_trap.take().expect("expected mock trap")
         }
     }
@@ -837,14 +1291,13 @@ mod tests {
 
     #[test]
     fn rejects_partition0_bad_asid_uncreated_asid_and_bad_regs_gpa() {
-        let (map, mut mem, mut set, kernel_root, _user_root) = setup_env();
+        let (map, mut mem, mut set, _user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let regs = valid_user_regs();
-        let mut backend = MockBackend::new(&regs, kernel_root.cr3_value(), None);
+        let mut backend = MockBackend::new(&regs, None);
         let orig_bytes = backend.guest_regs;
 
-        // Partition 0 rejected with Eperm.
         assert_eq!(
             run_user_asid(
                 &set,
@@ -858,7 +1311,6 @@ mod tests {
             ),
             Err(HvStatus::Eperm)
         );
-        // Uninitialized partition rejected with Einval.
         assert_eq!(
             run_user_asid(
                 &set,
@@ -872,7 +1324,6 @@ mod tests {
             ),
             Err(HvStatus::Einval)
         );
-        // Kernel ASID (0) and > MAX_USER_ASIDS rejected with Einval.
         for bad_asid in [0u16, MAX_USER_ASIDS + 1, u16::MAX] {
             assert_eq!(
                 run_user_asid(
@@ -888,7 +1339,6 @@ mod tests {
                 Err(HvStatus::Einval)
             );
         }
-        // Uncreated valid ASID rejected with Einval.
         assert_eq!(
             run_user_asid(
                 &set,
@@ -902,15 +1352,12 @@ mod tests {
             ),
             Err(HvStatus::Einval)
         );
-
-        // Misaligned regs_gpa -> Einval.
         for misaligned in [TEST_REGS_GPA + 1, TEST_REGS_GPA + 4, TEST_REGS_GPA + 7] {
             assert_eq!(
                 run_user_asid(&set, &map, &mut backend, 1, 1, misaligned, &mut xsave, &cfg),
                 Err(HvStatus::Einval)
             );
         }
-        // Null, overflowing, or OOB (past [KERNEL_TYPED_MEM]) regs_gpa -> Efault.
         for bad_gpa in [
             0u64,
             AGENT_KERNEL_TYPED - (USER_REGS_SIZE as u64) + 8,
@@ -928,15 +1375,15 @@ mod tests {
         assert!(!backend.entered);
         assert_eq!(backend.write_count, 0);
         assert_eq!(backend.guest_regs, orig_bytes);
-        assert_eq!(backend.active_cr3(), kernel_root.cr3_value());
-        assert!(backend.cr3_log.is_empty());
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
+        assert!(backend.entered_user_roots.is_empty());
 
         set.destroy_all(&mut mem);
     }
 
     #[test]
     fn rejects_invalid_user_regs_without_entering_or_modifying_buffer() {
-        let (map, mut mem, mut set, kernel_root, _user_root) = setup_env();
+        let (map, mut mem, mut set, _user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
 
@@ -962,8 +1409,7 @@ mod tests {
         for (label, mutate) in bad_cases {
             let mut regs = valid_user_regs();
             mutate(&mut regs);
-            let mut backend = MockBackend::new(&regs, kernel_root.cr3_value(), None);
-            // Even when an unmasked event is pending, invalid frames must fail with Einval.
+            let mut backend = MockBackend::new(&regs, None);
             backend.pending_events = EV_TIMER;
             let orig_bytes = backend.guest_regs;
 
@@ -981,8 +1427,8 @@ mod tests {
             assert!(!backend.entered, "must not enter user for {label}");
             assert_eq!(backend.write_count, 0, "must not write back for {label}");
             assert_eq!(backend.guest_regs, orig_bytes, "buffer touched for {label}");
-            assert_eq!(backend.active_cr3(), kernel_root.cr3_value());
-            assert!(backend.cr3_log.is_empty());
+            assert_eq!(backend.active_cr3(), TEST_HV_CR3);
+            assert!(backend.entered_user_roots.is_empty());
         }
 
         set.destroy_all(&mut mem);
@@ -990,11 +1436,11 @@ mod tests {
 
     #[test]
     fn pending_unmasked_event_returns_immediately_without_entering_user() {
-        let (map, mut mem, mut set, kernel_root, _user_root) = setup_env();
+        let (map, mut mem, mut set, _user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let regs = valid_user_regs();
-        let mut backend = MockBackend::new(&regs, kernel_root.cr3_value(), None);
+        let mut backend = MockBackend::new(&regs, None);
         backend.pending_events = EV_TIMER | EV_VIRTIO_NET;
         backend.evt_masked = 0;
 
@@ -1020,9 +1466,8 @@ mod tests {
             }
         );
         assert!(!backend.entered);
-        assert!(backend.cr3_log.is_empty());
-        assert_eq!(backend.active_cr3(), kernel_root.cr3_value());
-        // Pending bits stay set until the guest drains them.
+        assert!(backend.entered_user_roots.is_empty());
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
         assert_eq!(backend.pending_events, EV_TIMER | EV_VIRTIO_NET);
         assert_eq!(backend.write_count, 1);
         assert_eq!(decode_user_regs_le(&backend.guest_regs), regs);
@@ -1032,7 +1477,7 @@ mod tests {
 
     #[test]
     fn masked_pending_event_does_not_preempt_entry() {
-        let (map, mut mem, mut set, kernel_root, user_root) = setup_env();
+        let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let regs = valid_user_regs();
@@ -1041,7 +1486,7 @@ mod tests {
             segments: SegmentBases::from_user_regs(&regs),
             xsave,
         };
-        let mut backend = MockBackend::new(&regs, kernel_root.cr3_value(), Some(trap));
+        let mut backend = MockBackend::new(&regs, Some(trap));
         backend.pending_events = EV_TIMER;
         backend.evt_masked = 1;
 
@@ -1058,25 +1503,23 @@ mod tests {
         .expect("enters when evt_masked != 0");
         assert_eq!(info.exit_reason(), Ok(UserExitReason::Syscall));
         assert!(backend.entered);
-        assert_eq!(
-            backend.cr3_log,
-            std::vec![user_root.cr3_value(), kernel_root.cr3_value()]
-        );
+        assert_eq!(backend.entered_user_roots, std::vec![user_root.cr3_value()]);
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
 
         set.destroy_all(&mut mem);
     }
 
     #[test]
-    fn syscall_exit_preserves_gprs_rcx_r11_restores_kernel_and_scrubs_stacks() {
-        let (map, mut mem, mut set, kernel_root, user_root) = setup_env();
+    fn syscall_exit_preserves_gprs_rcx_r11_restores_hv_cr3_and_scrubs_stacks() {
+        let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
 
         let mut exit_gprs = SavedGprs::from_user_regs(&entry_regs);
-        exit_gprs.rax = 1; // SYS_write
-        exit_gprs.rcx = 0x0000_0000_0040_1002; // next RIP saved by SYSCALL
-        exit_gprs.r11 = VALID_USER_RFLAGS | 0x01; // RFLAGS saved by SYSCALL (with CF)
+        exit_gprs.rax = 1;
+        exit_gprs.rcx = 0x0000_0000_0040_1002;
+        exit_gprs.r11 = VALID_USER_RFLAGS | 0x01;
         exit_gprs.r12 = 0xDEAD_BEEF_CAFE_BABE;
         let exit_segments = SegmentBases {
             fs_base: 0x0000_0000_0090_0000,
@@ -1091,7 +1534,7 @@ mod tests {
             segments: exit_segments,
             xsave: exit_xsave,
         };
-        let mut backend = MockBackend::new(&entry_regs, kernel_root.cr3_value(), Some(trap));
+        let mut backend = MockBackend::new(&entry_regs, Some(trap));
 
         let info = run_user_asid(
             &set,
@@ -1117,11 +1560,8 @@ mod tests {
         assert!(backend.entered);
         assert!(backend.entered_stacks_were_zero);
         assert!(backend.all_stacks_zero());
-        assert_eq!(
-            backend.cr3_log,
-            std::vec![user_root.cr3_value(), kernel_root.cr3_value()]
-        );
-        assert_eq!(backend.active_cr3(), kernel_root.cr3_value());
+        assert_eq!(backend.entered_user_roots, std::vec![user_root.cr3_value()]);
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
         assert_eq!(xsave.mxcsr(), 0x1F81);
 
         let out = decode_user_regs_le(&backend.guest_regs);
@@ -1143,12 +1583,12 @@ mod tests {
 
     #[test]
     fn page_fault_exit_captures_cr2_and_error_code() {
-        let (map, mut mem, mut set, kernel_root, user_root) = setup_env();
+        let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
         let fault_va = 0x0000_0000_0060_0040;
-        let err_code = 0b111u64; // P=1, W=1, U=1
+        let err_code = 0b111u64;
 
         let trap = UserExitTrap::PageFault {
             gprs: SavedGprs::from_user_regs(&entry_regs),
@@ -1157,7 +1597,7 @@ mod tests {
             cr2: fault_va,
             error_code: err_code,
         };
-        let mut backend = MockBackend::new(&entry_regs, kernel_root.cr3_value(), Some(trap));
+        let mut backend = MockBackend::new(&entry_regs, Some(trap));
 
         let info = run_user_asid(
             &set,
@@ -1181,10 +1621,8 @@ mod tests {
             }
         );
         assert!(backend.all_stacks_zero());
-        assert_eq!(
-            backend.cr3_log,
-            std::vec![user_root.cr3_value(), kernel_root.cr3_value()]
-        );
+        assert_eq!(backend.entered_user_roots, std::vec![user_root.cr3_value()]);
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
 
         let hc = run_user_result_to_hypercall(Ok(info));
         assert_eq!(hc.rax, HvStatus::Ok.as_u64());
@@ -1197,12 +1635,11 @@ mod tests {
 
     #[test]
     fn exception_exit_routes_user_faults_and_blocks_supervisor_or_fatal_faults() {
-        let (map, mut mem, mut set, kernel_root, user_root) = setup_env();
+        let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
 
-        // User-origin #GP (vector 13) -> delivered as UserExitReason::Exception.
         let gp_frame = ExceptionFrame {
             vector: ExceptionVector::GeneralProtection as u64,
             error_code: 0x20,
@@ -1211,13 +1648,12 @@ mod tests {
             rflags: VALID_USER_RFLAGS,
             rsp: VALID_USER_RSP,
             ss: USER_DATA_SELECTOR as u64,
-            cr2: 0x1234, // ignored for non-#PF
+            cr2: 0x1234,
             saved_cr3: user_root.cr3_value(),
             from_user: 1,
         };
         let mut backend = MockBackend::new(
             &entry_regs,
-            kernel_root.cr3_value(),
             Some(UserExitTrap::Exception {
                 gprs: SavedGprs::from_user_regs(&entry_regs),
                 segments: SegmentBases::from_user_regs(&entry_regs),
@@ -1246,7 +1682,6 @@ mod tests {
             }
         );
 
-        // User-origin #PF (vector 14) via ExceptionFrame promotes to PageFault.
         let pf_frame = ExceptionFrame {
             vector: ExceptionVector::PageFault as u64,
             error_code: 0x4,
@@ -1255,7 +1690,6 @@ mod tests {
         };
         let mut backend = MockBackend::new(
             &entry_regs,
-            kernel_root.cr3_value(),
             Some(UserExitTrap::Exception {
                 gprs: SavedGprs::from_user_regs(&entry_regs),
                 segments: SegmentBases::from_user_regs(&entry_regs),
@@ -1284,9 +1718,6 @@ mod tests {
             }
         );
 
-        // Supervisor-origin #GP, #DF, #MC, #NMI, and cs/from_user mismatch must
-        // NEVER leak to the guest: fail closed with Efault, restore kernel CR3,
-        // scrub stacks, and leave caller buffer untouched.
         let forbidden_frames = [
             ExceptionFrame {
                 cs: HV_CODE64_SELECTOR as u64,
@@ -1315,7 +1746,6 @@ mod tests {
         for frame in forbidden_frames {
             let mut backend = MockBackend::new(
                 &entry_regs,
-                kernel_root.cr3_value(),
                 Some(UserExitTrap::Exception {
                     gprs: SavedGprs::from_user_regs(&entry_regs),
                     segments: SegmentBases::from_user_regs(&entry_regs),
@@ -1337,11 +1767,10 @@ mod tests {
             assert_eq!(res, Err(HvStatus::Efault));
             assert_eq!(backend.write_count, 0);
             assert_eq!(backend.guest_regs, orig_bytes);
-            assert_eq!(backend.active_cr3(), kernel_root.cr3_value());
+            assert_eq!(backend.active_cr3(), TEST_HV_CR3);
             assert!(backend.all_stacks_zero());
         }
 
-        // Error result zeroes RDX/RSI/RDI in hypercall encoding.
         let hc_err = run_user_result_to_hypercall(Err(HvStatus::Efault));
         assert_eq!(hc_err.rax, HvStatus::Efault.as_u64());
         assert_eq!(hc_err.rdx, 0);
@@ -1352,8 +1781,8 @@ mod tests {
     }
 
     #[test]
-    fn post_entry_pending_event_restores_kernel_and_preserves_state() {
-        let (map, mut mem, mut set, kernel_root, user_root) = setup_env();
+    fn post_entry_pending_event_restores_hv_cr3_and_preserves_state() {
+        let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
@@ -1362,7 +1791,6 @@ mod tests {
 
         let mut backend = MockBackend::new(
             &entry_regs,
-            kernel_root.cr3_value(),
             Some(UserExitTrap::PendingEvent {
                 gprs: saved,
                 segments: SegmentBases::from_user_regs(&entry_regs),
@@ -1382,10 +1810,8 @@ mod tests {
         .expect("preempted by PendingEvent");
 
         assert_eq!(info.exit_reason(), Ok(UserExitReason::PendingEvent));
-        assert_eq!(
-            backend.cr3_log,
-            std::vec![user_root.cr3_value(), kernel_root.cr3_value()]
-        );
+        assert_eq!(backend.entered_user_roots, std::vec![user_root.cr3_value()]);
+        assert_eq!(backend.active_cr3(), TEST_HV_CR3);
         assert!(backend.all_stacks_zero());
         assert_eq!(
             decode_user_regs_le(&backend.guest_regs).rip,
@@ -1397,7 +1823,7 @@ mod tests {
 
     #[test]
     fn copy_then_validate_uses_private_snapshot_and_leaves_buffer_untouched_on_write_error() {
-        let (map, mut mem, mut set, kernel_root, _user_root) = setup_env();
+        let (map, mut mem, mut set, _user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
@@ -1409,7 +1835,7 @@ mod tests {
             segments: SegmentBases::from_user_regs(&entry_regs),
             xsave,
         };
-        let mut backend = MockBackend::new(&entry_regs, kernel_root.cr3_value(), Some(trap));
+        let mut backend = MockBackend::new(&entry_regs, Some(trap));
         backend.mutate_after_read = Some(encode_user_regs_le(&poisoned_regs));
 
         let info = run_user_asid(
@@ -1425,16 +1851,13 @@ mod tests {
         .expect("snapshot stays isolated from post-read mutation");
         assert_eq!(info.exit_reason(), Ok(UserExitReason::Syscall));
         assert_eq!(backend.read_count.get(), 1);
-        // The backend entered CPL3 strictly with the copied validated RIP.
         assert_eq!(backend.entered_with.unwrap().0.rip, VALID_USER_RIP);
 
-        // Write-back error returns Err and leaves xsave unmodified.
         let mut dirty_xsave = XsaveArea::new_init(&cfg).unwrap();
         dirty_xsave.set_mxcsr(0x1F82);
         let mut orig_xsave = XsaveArea::new_init(&cfg).unwrap();
         let mut backend = MockBackend::new(
             &entry_regs,
-            kernel_root.cr3_value(),
             Some(UserExitTrap::Syscall {
                 gprs: SavedGprs::from_user_regs(&entry_regs),
                 segments: SegmentBases::from_user_regs(&entry_regs),
@@ -1462,12 +1885,12 @@ mod tests {
 
     #[test]
     fn invalid_xsave_area_rejected_before_entering_user_asid() {
-        let (map, mut mem, mut set, kernel_root, _user_root) = setup_env();
+        let (map, mut mem, mut set, _user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut bad_xsave = XsaveArea::new_init(&cfg).unwrap();
-        bad_xsave.set_xcomp_bv(1); // non-zero xcomp_bv rejected by HV10
+        bad_xsave.set_xcomp_bv(1);
         let regs = valid_user_regs();
-        let mut backend = MockBackend::new(&regs, kernel_root.cr3_value(), None);
+        let mut backend = MockBackend::new(&regs, None);
         let orig_bytes = backend.guest_regs;
 
         assert_eq!(
@@ -1486,7 +1909,7 @@ mod tests {
         assert!(!backend.entered);
         assert_eq!(backend.write_count, 0);
         assert_eq!(backend.guest_regs, orig_bytes);
-        assert!(backend.cr3_log.is_empty());
+        assert!(backend.entered_user_roots.is_empty());
 
         set.destroy_all(&mut mem);
     }

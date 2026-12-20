@@ -548,6 +548,8 @@ mod boot {
                 .expect("install core 0 syscall trampoline");
             let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
                 .expect("install core 0 exception stubs");
+            cvm_hv::run_user::arch::install_run_user_trampoline(frames.trampoline_hpa)
+                .expect("install core 0 run_user trampoline");
             let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 0 exception IDT");
@@ -1001,6 +1003,192 @@ mod boot {
         );
     }
 
+    const USER_SMOKE_FRAMES: usize = 6; // PML4 + PDPT + PD + PT + code + stack
+    static USER_SMOKE_PAGES: StaticPageBuf<USER_SMOKE_FRAMES> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; USER_SMOKE_FRAMES],
+    ));
+
+    struct FixedSmokePtMem {
+        base: FrameId,
+        next: usize,
+        live: [u16; USER_SMOKE_FRAMES],
+    }
+
+    impl FixedSmokePtMem {
+        fn new(base: FrameId) -> Self {
+            Self {
+                base,
+                next: 0,
+                live: [0; USER_SMOKE_FRAMES],
+            }
+        }
+
+        fn idx(&self, hpa: FrameId) -> usize {
+            ((hpa - self.base) / PAGE_SIZE) as usize
+        }
+    }
+
+    impl PageTableMemory for FixedSmokePtMem {
+        fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+            if self.next >= 4 {
+                return Err(HvStatus::Enomem);
+            }
+            let hpa = self.base + (self.next as u64) * PAGE_SIZE;
+            self.live[self.next] = 0;
+            self.next += 1;
+            // Safety: identity-mapped `.bss` buffer owned exclusively by core 0.
+            unsafe {
+                core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_SIZE as usize);
+            }
+            Ok(hpa)
+        }
+
+        fn free_frame(&mut self, _frame_hpa: FrameId) {}
+
+        fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
+            // Safety: table_hpa is an aligned frame inside USER_SMOKE_PAGES.
+            unsafe { *(table_hpa as *const u64).add(index) }
+        }
+
+        fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
+            // Safety: table_hpa is an aligned frame inside USER_SMOKE_PAGES.
+            unsafe {
+                *(table_hpa as *mut u64).add(index) = entry;
+            }
+        }
+
+        fn live_count(&self, table_hpa: FrameId) -> u16 {
+            self.live[self.idx(table_hpa)]
+        }
+
+        fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+            let idx = self.idx(table_hpa);
+            self.live[idx] = count;
+        }
+    }
+
+    fn test_core0_run_user_asid(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
+        use cvm_hv::address_space::AsidRoot;
+        use cvm_hv::context_switch::{SavedGprs, SegmentBases, XsaveArea};
+        use cvm_hv::entry_area::{link_entry_area, USER_CODE64_SELECTOR};
+        use cvm_hv::page_table::PageTableRoot;
+        use cvm_hv::run_user::{arch::execute_user_asid_via_trampoline, UserExitTrap};
+        use cvm_hv::syscall::{RFLAGS_ALWAYS_1, RFLAGS_IF};
+        use hv_abi::ProtFlags;
+
+        const USER_CODE_VA: u64 = 0x0040_0000;
+        const USER_PF_VA: u64 = 0x0040_0100;
+        const USER_STACK_VA: u64 = 0x0040_1000;
+        const USER_STACK_RSP: u64 = USER_STACK_VA + 0xF00;
+        const FAULT_TARGET_VA: u64 = 0x0050_0040;
+
+        let base = USER_SMOKE_PAGES.0.get() as u64;
+        let code_hpa = base + 4 * PAGE_SIZE;
+        let stack_hpa = base + 5 * PAGE_SIZE;
+
+        // Build a minimal user-ASID root with zero mapping of cvm-hv .text/.bss.
+        let mut pt_mem = FixedSmokePtMem::new(base);
+        let user_pml4 = pt_mem.alloc_zeroed_frame().expect("alloc user PML4");
+        link_entry_area(&mut pt_mem, user_pml4, entry_area_pdpt_hpa)
+            .expect("link entry area into user PML4");
+
+        PageTableRoot::map_4k(
+            &mut pt_mem,
+            user_pml4,
+            USER_CODE_VA,
+            code_hpa,
+            ProtFlags::READ.union(ProtFlags::EXEC),
+        )
+        .expect("map user code page");
+        PageTableRoot::map_4k(
+            &mut pt_mem,
+            user_pml4,
+            USER_STACK_VA,
+            stack_hpa,
+            ProtFlags::READ.union(ProtFlags::WRITE),
+        )
+        .expect("map user stack page");
+        verify_entry_area_invariants(&pt_mem, user_pml4)
+            .expect("verify user root entry area invariants");
+
+        // Write tiny CPL3 test snippets into the user code page:
+        //   +0x000: mov eax, 0x2A; mov edi, 0x1234; syscall
+        //   +0x100: mov eax, 0x0050_0040; mov rax, [rax]
+        let syscall_code: [u8; 12] = [
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 0x2A
+            0xBF, 0x34, 0x12, 0x00, 0x00, // mov edi, 0x1234
+            0x0F, 0x05, // syscall
+        ];
+        let pf_code: [u8; 8] = [
+            0xB8, 0x40, 0x00, 0x50, 0x00, // mov eax, 0x0050_0040
+            0x48, 0x8B, 0x00, // mov rax, [rax]
+        ];
+        // Safety: code_hpa and stack_hpa are identity-mapped `.bss` pages owned by core 0.
+        unsafe {
+            core::ptr::write_bytes(code_hpa as *mut u8, 0xCC, PAGE_SIZE as usize);
+            core::ptr::write_bytes(stack_hpa as *mut u8, 0, PAGE_SIZE as usize);
+            core::ptr::copy_nonoverlapping(
+                syscall_code.as_ptr(),
+                code_hpa as *mut u8,
+                syscall_code.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                pf_code.as_ptr(),
+                (code_hpa + 0x100) as *mut u8,
+                pf_code.len(),
+            );
+        }
+
+        let user_root = AsidRoot {
+            asid: 1,
+            pcid: 1,
+            root_hpa: user_pml4,
+        };
+        let xsave = XsaveArea::new_clean();
+        let segments = SegmentBases::zeroed();
+
+        // 1. Live CPL3 SYSCALL round-trip via ENTRY_AREA_TRAMPOLINE_VA.
+        let mut entry_gprs =
+            SavedGprs::new_user_entry(USER_CODE_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        entry_gprs.r12 = 0xCAFE_BABE_1234_5678;
+        // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
+        let trap =
+            unsafe { execute_user_asid_via_trampoline(user_root, &entry_gprs, &segments, &xsave) };
+        // Safety: reading CR3 at CPL0.
+        assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
+        match trap {
+            UserExitTrap::Syscall { gprs, .. } => {
+                assert_eq!(gprs.rax, 0x2A);
+                assert_eq!(gprs.rdi, 0x1234);
+                assert_eq!(gprs.rcx, USER_CODE_VA + syscall_code.len() as u64);
+                assert_eq!(gprs.r11, RFLAGS_IF | RFLAGS_ALWAYS_1);
+                assert_eq!(gprs.rsp, USER_STACK_RSP);
+                assert_eq!(gprs.r12, 0xCAFE_BABE_1234_5678);
+            }
+            other => panic!("HV14 QEMU SYSCALL test got unexpected trap: {other:?}"),
+        }
+
+        // 2. Live CPL3 #PF round-trip via ENTRY_AREA_TRAMPOLINE_VA + HV07 IST/exception stub.
+        let pf_gprs =
+            SavedGprs::new_user_entry(USER_PF_VA, USER_STACK_RSP, RFLAGS_IF | RFLAGS_ALWAYS_1);
+        // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
+        let pf_trap =
+            unsafe { execute_user_asid_via_trampoline(user_root, &pf_gprs, &segments, &xsave) };
+        // Safety: reading CR3 at CPL0.
+        assert_eq!(unsafe { gdt_idt::read_cr3() }, hv_cr3_0);
+        match pf_trap {
+            UserExitTrap::PageFault {
+                cr2, error_code, ..
+            } => {
+                assert_eq!(cr2, FAULT_TARGET_VA);
+                assert_eq!(error_code, 0x4); // P=0, W=0, U=1
+            }
+            other => panic!("HV14 QEMU #PF test got unexpected trap: {other:?}"),
+        }
+        // Sanity check selector constant used by HV07 route_exception.
+        assert_eq!(USER_CODE64_SELECTOR, 0x23);
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
@@ -1013,6 +1201,10 @@ mod boot {
         cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::SYSCALL_BANNER);
+        cvm_hv::serial::write_str("\n");
+
+        test_core0_run_user_asid(hv_cr3_0, entry_area_pdpt_hpa);
+        cvm_hv::serial::write_str(cvm_hv::RUN_USER_BANNER);
         cvm_hv::serial::write_str("\n");
 
         if topo.logical_cpus >= 2 {
