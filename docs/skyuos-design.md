@@ -116,6 +116,26 @@ General-purpose hypervisors (KVM + QEMU/Firecracker) exceed 100,000 LoC largely 
 | **Interrupts & Timers** | Virtual Local APIC, IOAPIC, 8259 PIC, PIT/HPET, MSI-X tables, IRR/ISR priority matrices. | **\~200 LoC Shared Event Page:** One 64-byte `VcpuSharedState` struct per vCPU (`pending_events`, `evt_masked`, `poll_active`): one per agent partition, and one per Partition 0 worker core. | Guest masks events during syscalls via a 1-cycle memory write; `cvm-hv` elides the doorbell IPI to a Partition 0 worker whose `poll_active == 1` (§7.1). Masking defers guest event delivery only; the `cvm-hv` host quantum still preempts (§4.2). |
 | **Host Physical Memory & SMP** | Dynamic `memslot` interval trees, cross-core page-table locks, TLB shootdown IPI storms. | **\~350 LoC Static HPA Slices & Share-Nothing Cores:** Partition $i$ owns `[base_hpa_i, base_hpa_i + len_i)` pinned to one physical core's scheduler pool. | `GPA -> HPA` is `base_hpa_i + gpa`; zero cross-core locks or IPI shootdown proofs inside `cvm-hv`. |
 
+#### `VcpuSharedState` Layout (64 Bytes, `align(64)`)
+
+Defined in `crates/hv-abi` (`shared.rs`). Event bits in `pending_events` (`u32`): `EV_TIMER = 1 << 0`, `EV_VIRTIO_BLK = 1 << 1`, `EV_VIRTIO_NET = 1 << 2`, `EV_SNAP_DOORBELL = 1 << 3` (`EV_ALL_VALID = 0x0F`).
+
+| Offset | Field | Type | Notes |
+| :--- | :--- | :--- | :--- |
+| `0` | `pending_events` | `u32` | Atomic event bitmask (`EV_*`) |
+| `4` | `evt_masked` | `u32` | Nonzero masks guest delivery (not the host quantum) |
+| `8` | `poll_active` | `u32` | Nonzero lets `cvm-hv` elide doorbell IPIs to a Partition 0 worker |
+| `12` | `reserved0` | `u32` | Must be `0` |
+| `16` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier |
+| `20` | `tsc_shift` | `u32` | Right-shift exponent (`< 64`) |
+| `24` | `tsc_epoch_raw` | `u64` | Raw `RDTSC` at `monotonic_epoch_ns` |
+| `32` | `monotonic_epoch_ns` | `u64` | Monotonic baseline in nanoseconds |
+| `40` | `wall_offset_ns` | `i64` | Signed offset from monotonic to wall-clock ns |
+| `48` | `seq` | `u32` | Seqlock counter for time-parameter updates |
+| `52` | `reserved1` | `[u32; 3]` | Must be `0` |
+
+Monotonic time is computed with overflow-safe `u128` arithmetic: `monotonic_epoch_ns + (((tsc.saturating_sub(tsc_epoch_raw) as u128) * tsc_mult as u128) >> tsc_shift)`, returning `None` if `tsc_shift >= 64` or the result overflows `u64`.
+
 ### 3.2 The 8-Hypercall Guest-to-Hypervisor ABI (With Batching)
 
 All interactions between an agent partition's `ostd-hv` frame (`ASID 0`) and `cvm-hv` occur through eight deterministic hypercalls:
@@ -310,6 +330,18 @@ pub trait VerifiedFrame {
    \text{TypedMem} \cap \text{DmaArena} = \emptyset \quad \land \quad \text{UserUntyped} \cap \text{DmaArena} = \emptyset
    $$
 
+   **`[STATIC_DMA_ARENA]` Map (`16 MiB`, `crates/hv-abi::arena`).** Every top-level region is page-aligned and tiles `[0, 0x0100_0000)` without gaps or overlap:
+
+   | Offset | Length | Region | Contents |
+   | :--- | :--- | :--- | :--- |
+   | `0x0000_0000` | `0x0000_1000` (4 KiB) | `MMU_BATCH_STAGING` | Staging page for up to 64 `MmuOp` entries (`64 × 24 = 1536` B) |
+   | `0x0000_1000` | `0x0000_4000` (16 KiB) | `SNAP_CTRL_QUEUE` | `G2P` ring (`0x0000_1000`, 8 KiB) + `P2G` ring (`0x0000_3000`, 8 KiB); each starts with a 64 B `SnapCtrlRingHeader` (`head: u32`, `tail: u32`, `reserved: [u32; 14]`) |
+   | `0x0000_5000` | `0x0001_0000` (64 KiB) | `CONSOLE_RING` | 64 B `ConsoleRingHeader` (`head: u32`, `tail: u32`, `exit_status_valid: u32`, `exit_status: i32`, `reserved: [u32; 12]`) + `65,472` B output ring |
+   | `0x0001_5000` | `0x0000_B000` (44 KiB) | `VIRTIO_QUEUE_META` | 4 KiB config page (`0x0001_5000`), `blk`/`net_rx`/`net_tx` 12 KiB 256-slot split rings (`0x0001_6000`, `0x0001_9000`, `0x0001_C000`), 4 KiB reserved (`0x0001_F000`) |
+   | `0x0002_0000` | `0x003E_0000` (3,968 KiB) | `VIRTIO_BLK_DATA` | `virtio-blk` DMA data buffers |
+   | `0x0040_0000` | `0x0060_0000` (6 MiB) | `VIRTIO_NET_RX_DATA` | 96 × 64 KiB `virtio-net` RX super-frame slots |
+   | `0x00A0_0000` | `0x0060_0000` (6 MiB) | `VIRTIO_NET_TX_DATA` | 96 × 64 KiB `virtio-net` TX super-frame slots |
+
 2. **1-vCPU Run-to-Completion Kernel Mode:**
    Agent microVMs run 1 vCPU per sandbox. `VcpuSharedState.evt_masked` stays set (`1`) throughout L2 syscall execution and clears only upon `RunUserAsid`, `PollOrHalt`, or explicit cooperative preemption points in large `copy_from_user` loops. Avoiding kernel preemption eliminates spinlocks, IRQ lock-ordering deadlocks, and RCU grace periods, allowing Verus proofs over `SnapFS`, `FDTable`, and `Epoll` to use sequential Hoare logic (`&mut State`).
 
@@ -340,6 +372,40 @@ pub trait VerifiedFrame {
 * **Point-to-Point 64 KiB Super-Frame L3 Networking:** Guest IPv4 addressing (`10.0.2.2/30`, gateway `10.0.2.1`), the interface MTU `ext_mtu` (the external path MTU, for example 1,500), and `ext_mss` (`ext_mtu` − 40) come from the boot-info page. Only TCP uses 64 KiB GSO/GRO super-frames on the ring (§7.1, pipeline 3). Operating at L3 omits ARP, Neighbor Discovery, DHCP, VLANs, multicast, raw sockets, and `iptables`/`nftables`.
 * **Single Direct Block Cache (No Swap or Double Caching):** Memory management omits swap and `kswapd`. `SnapFS` owns one fixed-size array-backed Clock block cache; `read`/`write` syscalls copy straight between user buffers and cached `SnapFS` blocks, while `MAP_PRIVATE` executable faults populate frames in batches (up to 16 read-ahead pages via `MmuBatch`).
 * **Pruned Syscall ABI (\~120–140 Syscalls):** Supports unmodified `glibc`/`musl` binaries for Python, Node.js, Go, Rust, and coreutils (`mmap`, `mprotect`, `munmap`, `brk`, `clone3`, `execve`, `wait4`, `futex`, `rseq`, `arch_prctl`, `openat`, `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `statx`, `getdents64`, `epoll_*`, `eventfd2`, `pipe2`, `socket`, `connect`, `bind`, `listen`, `accept4`, `sendto`, `recvfrom`, `clock_gettime`, `nanosleep`, `getrandom`), omitting `io_uring`, `bpf`, System V IPC, kernel modules, and nested `namespaces`/`cgroups`.
+* **Console Ring & `init` Exit Status:** Guest standard output/error write into `CONSOLE_RING` in `[STATIC_DMA_ARENA]` (§4.2). When `init` exits, the guest writes `exit_status` and sets `exit_status_valid = 1` in `ConsoleRingHeader`. Forwarding console output to the host occurs only in the plain-VM test configuration (`test-console`, `WS06`).
+
+#### `BootInfo` Page Layout (4,096 Bytes, `align(4096)`)
+
+Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic == 0x534B_5955_424F_4F54` (`"SKYUBOOT"`), `version == 1`, zero reserved/padding fields and trailing `init_cmdline` bytes, `ipv4_prefix_len <= 32`, `ext_mtu >= 576`, `1 <= ext_mss <= ext_mtu - 40`, `tsc_shift < 64`, `init_cmdline_len <= 512`, page-aligned non-overlapping non-empty segments within `ram_len`, `dma_arena_len == 16 MiB`, and a 64-byte-aligned `vcpu_shared_state_gpa` outside `user_untyped` and `dma_arena`.
+
+| Offset | Field | Type | Notes |
+| :--- | :--- | :--- | :--- |
+| `0` | `magic` | `u64` | `0x534B_5955_424F_4F54` (`"SKYUBOOT"`) |
+| `8` | `version` | `u32` | `1` |
+| `12` | `partition_id` | `u32` | Static partition identifier |
+| `16` | `ram_len` | `u64` | Total guest GPA RAM length (page-aligned) |
+| `24` | `kernel_typed_base` | `u64` | Base GPA of `[KERNEL_TYPED_MEM]` |
+| `32` | `kernel_typed_len` | `u64` | Length of `[KERNEL_TYPED_MEM]` |
+| `40` | `dma_arena_base` | `u64` | Base GPA of `[STATIC_DMA_ARENA]` |
+| `48` | `dma_arena_len` | `u64` | Must equal `16 MiB` (`0x0100_0000`) |
+| `56` | `user_untyped_base` | `u64` | Base GPA of `[USER_AND_CACHE_UNTYPED]` |
+| `64` | `user_untyped_len` | `u64` | Length of `[USER_AND_CACHE_UNTYPED]` |
+| `72` | `vcpu_shared_state_gpa` | `u64` | 64 B-aligned GPA of `VcpuSharedState` |
+| `80` | `ipv4_addr` | `[u8; 4]` | Guest IPv4 address (e.g., `10.0.2.2`) |
+| `84` | `ipv4_prefix_len` | `u8` | Prefix length (`0..=32`, e.g., `30`) |
+| `85` | `ipv4_pad` | `[u8; 3]` | Must be `0` |
+| `88` | `ipv4_gateway` | `[u8; 4]` | Gateway IPv4 address (e.g., `10.0.2.1`) |
+| `92` | `ext_mtu` | `u16` | External path MTU (`>= 576`) |
+| `94` | `ext_mss` | `u16` | External TCP MSS (`1..=ext_mtu - 40`) |
+| `96` | `blk_capacity_sectors` | `u64` | `virtio-blk` capacity in 512-byte sectors |
+| `104` | `hold_reserve_blocks` | `u64` | Snapshot hold reserve cap (§6.3) |
+| `112` | `tsc_mult` | `u32` | Fixed-point `RDTSC`-to-ns multiplier |
+| `116` | `tsc_shift` | `u32` | Right-shift exponent (`< 64`) |
+| `120` | `tsc_khz` | `u64` | Nominal TSC frequency in kHz |
+| `128` | `init_cmdline_len` | `u32` | Valid bytes in `init_cmdline` (`0..=512`) |
+| `132` | `reserved0` | `u32` | Must be `0` |
+| `136` | `init_cmdline` | `[u8; 512]` | NUL-separated `argv` for `init` |
+| `648` | `reserved1` | `[u8; 3448]` | Must be `0` (pads page to 4,096 B) |
 
 ## 6. SnapFS: Single-Device CoW Merkle Filesystem
 
@@ -483,6 +549,16 @@ These rules matter because a height collapse removes indirect blocks that the se
 3. Each agent has at most two active holds. A checkpoint tick that arrives while two are outstanding is acknowledged as `skipped` and folded into the next tick.
 4. Blocks retained only by holds are capped at `hold_reserve_blocks`, which the boot-info page sets (default: 10% of the data region). When a write would exceed that cap, or the allocator would otherwise run out of space, the guest **revokes** holds from oldest to newest until the retained blocks fit under the cap and the allocation can proceed. Revoking only the oldest hold is not enough: blocks overwritten after a newer hold was created sit in that newer hold's set, so the oldest hold may free nothing. For each revoked hold, the guest posts `SnapRevoke { hold_id }`, notifies Partition 0, and returns the hold's blocks through the release path. Guest writes continue. Revocation is safe even if Partition 0 does not cooperate: any reused block the streamer reads fails `phys_blake3` verification, the send aborts, and nothing is pinned. The next checkpoint is sent incrementally from the agent's last *pinned* manifest, which the guest does not need to keep locally.
 5. Holds are volatile. A guest restart drops them all (their blocks are already free on disk), and Partition 0 cancels any in-flight send for that guest.
+
+**Snapshot control record wire formats (`crates/hv-abi::snap_ctrl`, little-endian).** Records travel over `SNAP_CTRL_G2P_RING` (`SnapAck`, `SnapRevoke`) and `SNAP_CTRL_P2G_RING` (`SnapRelease`) in `[STATIC_DMA_ARENA]` (§4.2). Decoders reject wrong lengths, wrong tags, unknown enum bytes, and nonzero reserved bytes.
+
+| Record (size) | Tag `[0]` | Kind `[1]` | Payload | Reserved (must be `0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `SnapAck` (`128` B) | `0x01` | `status`: `0 = Committed`, `1 = Skipped` | `[8..24]` `lineage_id: [u8; 16]`; `[24..32]` `txg: u64`; `[32..40]` `hold_id: u64`; `[40..104]` `root_blkptr: [u8; 64]` (opaque encoded `BlkPtr`) | `[2..8]`, `[104..128]` |
+| `SnapRelease` (`32` B) | `0x02` | `outcome`: `0 = Staged`, `1 = Cancelled`, `2 = Error` | `[8..16]` `hold_id: u64` | `[2..8]`, `[16..32]` |
+| `SnapRevoke` (`32` B) | `0x03` | `reason`: `0 = ReserveExceeded`, `1 = AllocatorPressure`, `2 = Restart` | `[8..16]` `hold_id: u64` | `[2..8]`, `[16..32]` |
+
+When `SnapAck.status == Skipped`, both encode and decode require `txg == 0`, `hold_id == 0`, and `root_blkptr == [0; 64]`.
 
 ```mermaid
 sequenceDiagram

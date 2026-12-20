@@ -53,7 +53,17 @@ _Pending._
 
 ## WS05
 
-_Pending._
+- Branch: `gemini/WS05-hv-abi-shared-pages`
+- Scope: Added `crates/hv-abi/src/shared.rs`, `crates/hv-abi/src/arena.rs`, and `crates/hv-abi/src/snap_ctrl.rs` (re-exported from `src/lib.rs`). Amended `docs/skyuos-design.md` §3.1, §4.2, §5, and §6.3 (`†`; §3.2 untouched).
+  - `shared.rs`: Event bits (`EV_TIMER`, `EV_VIRTIO_BLK`, `EV_VIRTIO_NET`, `EV_SNAP_DOORBELL`, `EV_ALL_VALID = 0x0F`), `VcpuSharedState` (`#[repr(C, align(64))]`, 64 B) with overflow-safe `monotonic_ns_from_tsc` (`tsc_shift < 64`, `saturating_sub` below epoch), and `BootInfo` (`#[repr(C, align(4096))]`, 4096 B, magic `"SKYUBOOT"`, version `1`) with `validate()` and NUL-separated `init_args()` iterator.
+  - `arena.rs`: Exact non-overlapping page-aligned 16 MiB `[STATIC_DMA_ARENA]` map (`MMU_BATCH_STAGING`, `SNAP_CTRL_QUEUE` with `G2P`/`P2G` 8 KiB rings and 64 B `SnapCtrlRingHeader`, `CONSOLE_RING` with 64 B `ConsoleRingHeader` + `exit_status`, `VIRTIO_QUEUE_META` with config page + 3 × 12 KiB split rings + 4 KiB reserved, `VIRTIO_BLK_DATA`, `VIRTIO_NET_RX_DATA`, `VIRTIO_NET_TX_DATA`).
+  - `snap_ctrl.rs`: Byte-by-byte LE codecs (`#![forbid(unsafe_code)]`) for `SnapAck` (128 B, tag `0x01`, opaque 64 B `root_blkptr`, rejects payload on `Skipped` for both encode and decode), `SnapRelease` (32 B, tag `0x02`), and `SnapRevoke` (32 B, tag `0x03`). All decoders strictly reject wrong lengths/tags, unknown enum bytes, and nonzero reserved bytes.
+- Verification commands:
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p hv-abi`
+  - `CARGO_BUILD_JOBS=2 cargo check -p hv-abi --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p hv-abi --no-deps --locked`
 
 ## WS06
 
