@@ -3,21 +3,28 @@
 //! `HV10` stack scrubbing, and copy-on-success write-back
 //! (`HV14-run-user-asid`, design §3.2 & §3.3).
 //!
-//! Host-testable dispatch logic is `#![no_std]`, zero-heap, and safe Rust.
+//! Host-testable dispatch logic is `#![no_std]` and zero-heap.
 //! On bare metal (`x86_64-unknown-none`), `cvm-hv`'s `.text` and `.bss` are
 //! mapped **only** in `hv_cr3[c]`, never in a user-ASID root or guest kernel
 //! root. Therefore [`UserRunBackend::enter_user_asid`] is a **single**
 //! trampoline-backed transition living in `ENTRY_AREA_TRAMPOLINE_VA` that:
-//! 1. switches `CR3` from `hv_cr3[c]` to `user_root`,
-//! 2. restores user GPRs and enters CPL3 via `IRETQ`,
-//! 3. catches `SYSCALL` (`HV06`) or exceptions/faults (`HV07`), which
-//!    unconditionally restore `hv_cr3[c]` before entering Rust, and
-//! 4. returns to [`run_user_asid`] strictly after `hv_cr3[c]` is active again.
+//! 1. acquires the per-core busy guard (`core_id < MAX_CORES`) and saves the
+//!    caller's `FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE` and `XSAVE` state,
+//! 2. restores validated user `FS_BASE`/`GS_BASE` and `XRSTOR` state,
+//! 3. switches `CR3` from `hv_cr3[c]` to `user_root` inside
+//!    `ENTRY_AREA_TRAMPOLINE_VA`, restores user GPRs, and enters CPL3 via `IRETQ`,
+//! 4. catches `SYSCALL` (`HV06`) or exceptions/faults (`HV07`), which
+//!    unconditionally restore `hv_cr3[c]` before entering Rust and dispatch
+//!    through that core's own [`PerCoreGuardTable`] slot,
+//! 5. captures user `FS_BASE`/`GS_BASE` and `XSAVE` state, restores the caller's
+//!    `SegmentBases` and `XsaveArea`, releases the per-core busy guard, and
+//!    returns to [`run_user_asid`] strictly after `hv_cr3[c]` is active again.
 //!
 //! Restoration of the partition's `kernel_root` (`asid = 0`) happens in the
 //! `SYSCALL`-return trampoline when returning to the partition kernel.
 
 use core::mem::{align_of, size_of};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use hv_abi::{HvStatus, UserExitInfo, UserExitReason, UserRegs, KERNEL_ASID, MAX_USER_ASIDS};
 
@@ -30,7 +37,7 @@ use crate::exceptions::{
     route_exception, route_exception_with_origin, ExceptionAction, ExceptionFrame, ExceptionOrigin,
     ExceptionVector,
 };
-use crate::partition_map::{PartitionKind, StaticPartitionMap};
+use crate::partition_map::{PartitionKind, StaticPartitionMap, MAX_CORES};
 use crate::syscall::HypercallResult;
 
 /// Exact byte size of [`hv_abi::UserRegs`] (160 bytes).
@@ -61,6 +68,119 @@ const _: () = {
         RUN_USER_STUB_OFFSET + RUN_USER_STUB_MAX_LEN <= crate::exceptions::EXCEPTION_STUB_OFFSET
     );
 };
+
+/// Saved per-core trampoline resume metadata for one in-flight `RunUserAsid`
+/// transition.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunUserResumeCtx {
+    pub saved_hv_rsp: u64,
+    pub saved_hv_stack_top: u64,
+    pub hv_cr3: u64,
+    pub trap_kind: u32,
+    pub _pad: u32,
+    pub entry_gprs: SavedGprs,
+    pub exit_gprs: SavedGprs,
+    pub exit_segments: SegmentBases,
+    pub exit_frame: ExceptionFrame,
+}
+
+impl RunUserResumeCtx {
+    /// Returns a zero-initialized [`RunUserResumeCtx`].
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            saved_hv_rsp: 0,
+            saved_hv_stack_top: 0,
+            hv_cr3: 0,
+            trap_kind: 0,
+            _pad: 0,
+            entry_gprs: SavedGprs::zeroed(),
+            exit_gprs: SavedGprs::zeroed(),
+            exit_segments: SegmentBases::zeroed(),
+            exit_frame: ExceptionFrame {
+                vector: 0,
+                error_code: 0,
+                rip: 0,
+                cs: 0,
+                rflags: 0,
+                rsp: 0,
+                ss: 0,
+                cr2: 0,
+                saved_cr3: 0,
+                from_user: 0,
+            },
+        }
+    }
+}
+
+/// Host-testable per-core busy/active guard table preventing cross-core
+/// aliasing and same-core concurrent re-entry during `RunUserAsid`.
+pub struct PerCoreGuardTable<const N: usize = MAX_CORES> {
+    busy: [AtomicBool; N],
+    active: [AtomicBool; N],
+}
+
+impl<const N: usize> Default for PerCoreGuardTable<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> PerCoreGuardTable<N> {
+    /// Creates an idle table with all cores unlocked and inactive.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            busy: [const { AtomicBool::new(false) }; N],
+            active: [const { AtomicBool::new(false) }; N],
+        }
+    }
+
+    /// Acquires the exclusive busy guard for `core_id`.
+    ///
+    /// Returns [`HvStatus::Einval`] if `core_id >= N`, or [`HvStatus::Ebusy`]
+    /// if a `RunUserAsid` transition is already in flight on `core_id`.
+    pub fn try_acquire(&self, core_id: usize) -> Result<(), HvStatus> {
+        let slot = self.busy.get(core_id).ok_or(HvStatus::Einval)?;
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| HvStatus::Ebusy)
+    }
+
+    /// Marks `core_id` active for trap-hook interception.
+    pub fn set_active(&self, core_id: usize) {
+        if let Some(slot) = self.active.get(core_id) {
+            slot.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if `core_id` is currently active in user mode.
+    #[must_use]
+    pub fn is_active(&self, core_id: usize) -> bool {
+        self.active
+            .get(core_id)
+            .is_some_and(|slot| slot.load(Ordering::Acquire))
+    }
+
+    /// Atomically consumes `core_id`'s active flag (`true -> false`).
+    #[must_use]
+    pub fn take_active(&self, core_id: usize) -> bool {
+        self.active
+            .get(core_id)
+            .is_some_and(|slot| slot.swap(false, Ordering::AcqRel))
+    }
+
+    /// Clears `active` and releases `busy` for `core_id`.
+    pub fn release(&self, core_id: usize) {
+        if let Some(slot) = self.active.get(core_id) {
+            slot.store(false, Ordering::Release);
+        }
+        if let Some(slot) = self.busy.get(core_id) {
+            slot.store(false, Ordering::Release);
+        }
+    }
+}
 
 /// Decodes a 160-byte little-endian snapshot into [`hv_abi::UserRegs`].
 ///
@@ -518,44 +638,58 @@ pub fn run_user_asid<B: UserRunBackend>(
     Ok(exit_info)
 }
 
-/// Bare-metal `ENTRY_AREA_TRAMPOLINE_VA` CPL3 user-ASID entry/exit bridge.
+/// Bare-metal per-core `ENTRY_AREA_TRAMPOLINE_VA` CPL3 entry/exit bridge.
 ///
 /// Installed into `[ENTRY_AREA_TRAMPOLINE_VA + RUN_USER_STUB_OFFSET ..]` after
-/// `HV06`'s `SYSCALL` trampoline and `HV07`'s exception/IST stubs. Executes the
-/// `CR3` switch to `user_root` and `IRETQ` into CPL3 strictly from the
-/// supervisor-only `R-X` entry-area page, and relies on `HV06`/`HV07` to switch
-/// `CR3` back to `hv_cr3[c]` before invoking the capture hooks that return to
-/// the caller inside `cvm-hv`.
+/// `HV06`'s `SYSCALL` trampoline and `HV07`'s exception/IST stubs. Every core
+/// owns an independent slot in `CORE_RUN_USER_STATES[core_id]` (indexed by
+/// `TrampolineMeta::core_id` read from that core's private
+/// `ENTRY_AREA_META_VA`), preventing cross-core aliasing and rejecting same-core
+/// re-entry with [`HvStatus::Ebusy`].
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod arch {
     use core::arch::global_asm;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::mem::MaybeUninit;
 
     use hv_abi::{HvStatus, UserExitReason};
 
-    use super::{UserExitTrap, RUN_USER_STUB_MAX_LEN, RUN_USER_STUB_OFFSET, RUN_USER_STUB_VA};
+    use super::{
+        PerCoreGuardTable, RunUserResumeCtx, RUN_USER_STUB_MAX_LEN, RUN_USER_STUB_OFFSET,
+        RUN_USER_STUB_VA,
+    };
     use crate::address_space::AsidRoot;
     use crate::context_switch::{
-        SavedGprs, SegmentBases, XsaveArea, GPR_OFF_R10, GPR_OFF_R11, GPR_OFF_R12, GPR_OFF_R13,
-        GPR_OFF_R14, GPR_OFF_R15, GPR_OFF_R8, GPR_OFF_R9, GPR_OFF_RAX, GPR_OFF_RBP, GPR_OFF_RBX,
-        GPR_OFF_RCX, GPR_OFF_RDI, GPR_OFF_RDX, GPR_OFF_RFLAGS, GPR_OFF_RIP, GPR_OFF_RSI,
-        GPR_OFF_RSP,
+        HardwareMsrBackend, HardwareXsaveBackend, SavedGprs, SegmentBases, XsaveArea, XsaveBackend,
+        XsaveConfig, GPR_OFF_R10, GPR_OFF_R11, GPR_OFF_R12, GPR_OFF_R13, GPR_OFF_R14, GPR_OFF_R15,
+        GPR_OFF_R8, GPR_OFF_R9, GPR_OFF_RAX, GPR_OFF_RBP, GPR_OFF_RBX, GPR_OFF_RCX, GPR_OFF_RDI,
+        GPR_OFF_RDX, GPR_OFF_RFLAGS, GPR_OFF_RIP, GPR_OFF_RSI, GPR_OFF_RSP,
     };
     use crate::entry_area::{
         ENTRY_AREA_META_VA, HV_DATA_SELECTOR, SYSCALL_STACK_TOP_VA, USER_CODE64_SELECTOR,
         USER_DATA_SELECTOR,
     };
     use crate::exceptions::{
-        clear_exception_hook, register_exception_hook, route_exception, ExceptionAction,
-        ExceptionFrame, ExceptionVector, CR3_ADDR_MASK,
+        route_exception, swap_exception_gprs_hook, ExceptionAction, ExceptionFrame,
+        ExceptionVector, SavedExceptionGprs, CR3_ADDR_MASK,
     };
     use crate::gdt_idt::read_cr3;
     use crate::page_table::is_valid_phys_4k;
+    use crate::partition_map::MAX_CORES;
     use crate::syscall::{
-        clear_hypercall_handler, register_hypercall_handler, HypercallRegs, HypercallResult,
+        swap_syscall_frame_hook, HypercallResult, SyscallFrame, META_OFF_CORE_ID,
         META_OFF_HV_STACK_TOP, RFLAGS_ALWAYS_1,
     };
+
+    /// Compact exit metadata returned by [`execute_user_asid_via_trampoline`]
+    /// without placing a 4 KiB [`XsaveArea`] on the hypervisor stack.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CapturedUserExit {
+        pub reason: UserExitReason,
+        pub gprs: SavedGprs,
+        pub segments: SegmentBases,
+        pub frame: ExceptionFrame,
+    }
 
     const CR4_PCIDE: u64 = 1 << 17;
     const USER_TRAP_STACK_SIZE: usize = 16 * 1024;
@@ -563,78 +697,59 @@ pub mod arch {
     #[repr(C, align(16))]
     struct TrapStack([u8; USER_TRAP_STACK_SIZE]);
 
-    struct StaticTrapStack(UnsafeCell<TrapStack>);
-
-    // Safety: used exclusively on the active core while a trampoline round-trip is in flight.
-    unsafe impl Sync for StaticTrapStack {}
-
-    static USER_TRAP_STACK: StaticTrapStack =
-        StaticTrapStack(UnsafeCell::new(TrapStack([0u8; USER_TRAP_STACK_SIZE])));
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct RunUserResumeCtx {
-        saved_hv_rsp: u64,
-        saved_hv_stack_top: u64,
-        hv_cr3: u64,
-        trap_kind: u32,
-        _pad: u32,
-        entry_gprs: SavedGprs,
-        exit_gprs: SavedGprs,
-        exit_segments: SegmentBases,
-        exit_frame: ExceptionFrame,
+    #[repr(C, align(64))]
+    struct CoreRunUserBuffers {
+        ctx: RunUserResumeCtx,
+        saved_hv_xsave: MaybeUninit<XsaveArea>,
+        captured_user_xsave: MaybeUninit<XsaveArea>,
+        trap_stack: TrapStack,
     }
 
-    impl RunUserResumeCtx {
-        const fn zeroed() -> Self {
+    impl CoreRunUserBuffers {
+        const fn new() -> Self {
             Self {
-                saved_hv_rsp: 0,
-                saved_hv_stack_top: 0,
-                hv_cr3: 0,
-                trap_kind: 0,
-                _pad: 0,
-                entry_gprs: SavedGprs::zeroed(),
-                exit_gprs: SavedGprs::zeroed(),
-                exit_segments: SegmentBases::zeroed(),
-                exit_frame: ExceptionFrame {
-                    vector: 0,
-                    error_code: 0,
-                    rip: 0,
-                    cs: 0,
-                    rflags: 0,
-                    rsp: 0,
-                    ss: 0,
-                    cr2: 0,
-                    saved_cr3: 0,
-                    from_user: 0,
-                },
+                ctx: RunUserResumeCtx::zeroed(),
+                // All-zero initializer keeps CORE_BUFFERS in `.bss` (NOLOAD)
+                // rather than inflating `.data` in the ELF binary by ~1.57 MiB.
+                saved_hv_xsave: MaybeUninit::zeroed(),
+                captured_user_xsave: MaybeUninit::zeroed(),
+                trap_stack: TrapStack([0u8; USER_TRAP_STACK_SIZE]),
             }
         }
     }
 
-    struct StaticResumeCtx(UnsafeCell<RunUserResumeCtx>);
+    struct PerCoreRunUserStorage([UnsafeCell<CoreRunUserBuffers>; MAX_CORES]);
 
-    // Safety: guarded by RUN_USER_ACTIVE; only accessed on core 0 with interrupts masked in CPL0.
-    unsafe impl Sync for StaticResumeCtx {}
+    // Safety: each slot `c` is exclusively owned by physical core `c` after
+    // acquiring `CORE_GUARDS.try_acquire(c)`.
+    unsafe impl Sync for PerCoreRunUserStorage {}
 
-    static RUN_USER_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static RUN_USER_CTX: StaticResumeCtx =
-        StaticResumeCtx(UnsafeCell::new(RunUserResumeCtx::zeroed()));
+    impl PerCoreRunUserStorage {
+        const fn new() -> Self {
+            Self([const { UnsafeCell::new(CoreRunUserBuffers::new()) }; MAX_CORES])
+        }
+    }
+
+    static CORE_GUARDS: PerCoreGuardTable<MAX_CORES> = PerCoreGuardTable::new();
+    static CORE_BUFFERS: PerCoreRunUserStorage = PerCoreRunUserStorage::new();
+
+    /// RAII guard ensuring a core's `active` and `busy` flags are always
+    /// released on every exit path.
+    struct CoreBusyGuard {
+        core_id: usize,
+    }
+
+    impl Drop for CoreBusyGuard {
+        fn drop(&mut self) {
+            CORE_GUARDS.release(self.core_id);
+        }
+    }
 
     // Position-independent CPL3 user-ASID entry stub copied into
     // ENTRY_AREA_TRAMPOLINE_VA + RUN_USER_STUB_OFFSET.
     //
     // Signature:
     //   extern "C" fn(ctx: *mut RunUserResumeCtx, user_cr3: u64, entry_gprs: *const SavedGprs) -> u64
-    //
-    // Invariants:
-    // - Called strictly on hv_cr3[c] with a private hypervisor stack.
-    // - Saves callee-saved registers and caller RSP in ctx.saved_hv_rsp.
-    // - Stages the 5-qword CPL3 IRETQ frame + 2 scratch qwords on
-    //   SYSCALL_STACK_TOP_VA (mapped across both hv_cr3[c] and user_root).
-    // - Loads all 15 non-RSP GPRs, switches CR3 to user_cr3 strictly inside
-    //   ENTRY_AREA_TRAMPOLINE_VA, scrubs the 2 scratch qwords immediately, and
-    //   executes IRETQ into CPL3.
     global_asm!(
         r#"
         .section .text.run_user_trampoline, "ax", @progbits
@@ -704,7 +819,7 @@ pub mod arch {
         .global cvm_hv_run_user_return
         cvm_hv_run_user_return:
             // Invoked strictly after HV06/HV07 has restored hv_cr3[c].
-            // rdi = saved_hv_rsp from RunUserResumeCtx.
+            // rdi = saved_hv_rsp from this core's RunUserResumeCtx.
             mov ax, {hv_ds}
             mov ds, ax
             mov es, ax
@@ -761,6 +876,41 @@ pub mod arch {
         unsafe { core::slice::from_raw_parts(start as *const u8, len) }
     }
 
+    static HOOKS_INSTALLED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    static PREV_SYSCALL_FRAME_HOOK: core::sync::atomic::AtomicPtr<()> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    static PREV_EXCEPTION_GPRS_HOOK: core::sync::atomic::AtomicPtr<()> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    /// Installs the stateless per-core-dispatching `SYSCALL` and exception
+    /// capture hooks used by `RunUserAsid` (idempotent; chains to any prior
+    /// frame/GPR hooks and never touches `HypercallHandler` or `ExceptionHook`).
+    pub fn install_run_user_hooks() {
+        if HOOKS_INSTALLED
+            .compare_exchange(
+                false,
+                true,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            if let Some(prev) = swap_syscall_frame_hook(Some(run_user_syscall_hook)) {
+                PREV_SYSCALL_FRAME_HOOK.store(
+                    prev as *const () as *mut (),
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
+            if let Some(prev) = swap_exception_gprs_hook(Some(run_user_exception_hook)) {
+                PREV_EXCEPTION_GPRS_HOOK.store(
+                    prev as *const () as *mut (),
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
+        }
+    }
+
     /// Copies the `HV14` CPL3 entry trampoline into
     /// `trampoline_direct_va + RUN_USER_STUB_OFFSET`.
     ///
@@ -782,6 +932,7 @@ pub mod arch {
         }
         let dst = (trampoline_direct_va as *mut u8).add(RUN_USER_STUB_OFFSET);
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+        install_run_user_hooks();
         Ok(())
     }
 
@@ -790,6 +941,17 @@ pub mod arch {
         let cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4
+    }
+
+    #[inline]
+    unsafe fn current_core_id() -> Result<usize, HvStatus> {
+        let ptr = (ENTRY_AREA_META_VA + META_OFF_CORE_ID as u64) as *const u64;
+        let raw = core::ptr::read_volatile(ptr);
+        let id = usize::try_from(raw).map_err(|_| HvStatus::Einval)?;
+        if id >= MAX_CORES {
+            return Err(HvStatus::Einval);
+        }
+        Ok(id)
     }
 
     #[inline]
@@ -804,28 +966,60 @@ pub mod arch {
         core::ptr::read_volatile(ptr)
     }
 
-    fn run_user_syscall_hook(regs: &HypercallRegs) -> HypercallResult {
-        if !RUN_USER_ACTIVE.swap(false, Ordering::AcqRel) {
-            return HypercallResult::status(HvStatus::Enosys);
+    fn call_prev_syscall_frame_hook(frame: &SyscallFrame) -> Option<HypercallResult> {
+        let ptr = PREV_SYSCALL_FRAME_HOOK.load(core::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
         }
-        // Safety: RUN_USER_ACTIVE was just transitioned true -> false on the
-        // active core with hv_cr3[c] restored by HV06.
+        // Safety: PREV_SYSCALL_FRAME_HOOK stores only SyscallFrameHook fn pointers.
+        let prev: crate::syscall::SyscallFrameHook = unsafe { core::mem::transmute(ptr) };
+        prev(frame)
+    }
+
+    fn call_prev_exception_gprs_hook(
+        frame: &ExceptionFrame,
+        saved_gprs: &SavedExceptionGprs,
+    ) -> Option<ExceptionAction> {
+        let ptr = PREV_EXCEPTION_GPRS_HOOK.load(core::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // Safety: PREV_EXCEPTION_GPRS_HOOK stores only ExceptionGprsHook fn pointers.
+        let prev: crate::exceptions::ExceptionGprsHook = unsafe { core::mem::transmute(ptr) };
+        prev(frame, saved_gprs)
+    }
+
+    fn run_user_syscall_hook(frame: &SyscallFrame) -> Option<HypercallResult> {
+        // Safety: invoked only on hv_cr3[c] with this core's ENTRY_AREA_META_VA mapped.
+        let Ok(core_id) = (unsafe { current_core_id() }) else {
+            return call_prev_syscall_frame_hook(frame);
+        };
+        if !CORE_GUARDS.take_active(core_id) {
+            return call_prev_syscall_frame_hook(frame);
+        }
+        // Safety: `core_id` owns `CORE_BUFFERS.0[core_id]` exclusively while
+        // `CORE_GUARDS` busy flag is held; `hv_cr3[c]` was restored by HV06.
+        // All registers are read directly from the typed `&SyscallFrame` copy
+        // on `hv_stack_top` (zero out-of-bounds pointer arithmetic).
         unsafe {
-            let ctx = &mut *RUN_USER_CTX.0.get();
-            let guest_rsp_ptr = (regs as *const HypercallRegs as *const u8)
-                .add(size_of::<HypercallRegs>() + 8) as *const u64;
-            let guest_rsp = core::ptr::read_unaligned(guest_rsp_ptr);
+            let ctx = &mut (*CORE_BUFFERS.0[core_id].get()).ctx;
             let mut gprs = ctx.entry_gprs;
-            gprs.rax = regs.rax;
-            gprs.rdi = regs.rdi;
-            gprs.rsi = regs.rsi;
-            gprs.rdx = regs.rdx;
-            gprs.r10 = regs.r10;
-            gprs.r8 = regs.r8;
-            gprs.r9 = regs.r9;
-            gprs.rcx = regs.rcx;
-            gprs.r11 = regs.r11;
-            gprs.rsp = guest_rsp;
+            gprs.rax = frame.regs.rax;
+            gprs.rdi = frame.regs.rdi;
+            gprs.rsi = frame.regs.rsi;
+            gprs.rdx = frame.regs.rdx;
+            gprs.r10 = frame.regs.r10;
+            gprs.r8 = frame.regs.r8;
+            gprs.r9 = frame.regs.r9;
+            gprs.rcx = frame.regs.rcx;
+            gprs.r11 = frame.regs.r11;
+            gprs.rsp = frame.guest_rsp;
+            gprs.rbx = frame.rbx;
+            gprs.rbp = frame.rbp;
+            gprs.r12 = frame.r12;
+            gprs.r13 = frame.r13;
+            gprs.r14 = frame.r14;
+            gprs.r15 = frame.r15;
             ctx.trap_kind = UserExitReason::Syscall as u32;
             ctx.exit_gprs = gprs;
             write_meta_hv_stack_top(ctx.saved_hv_stack_top);
@@ -834,26 +1028,49 @@ pub mod arch {
         }
     }
 
-    fn run_user_exception_hook(frame: &ExceptionFrame) -> Option<ExceptionAction> {
-        if !RUN_USER_ACTIVE.load(Ordering::Acquire) {
-            return None;
+    fn run_user_exception_hook(
+        frame: &ExceptionFrame,
+        saved_gprs: &SavedExceptionGprs,
+    ) -> Option<ExceptionAction> {
+        // Safety: invoked only on hv_cr3[c] with this core's ENTRY_AREA_META_VA mapped.
+        let Ok(core_id) = (unsafe { current_core_id() }) else {
+            return call_prev_exception_gprs_hook(frame, saved_gprs);
+        };
+        if !CORE_GUARDS.is_active(core_id) {
+            return call_prev_exception_gprs_hook(frame, saved_gprs);
         }
         // Never intercept fatal aborts (#DF, #MC), #NMI, reserved vectors, or
         // supervisor-origin faults; let HV07 handle them via FatalHvPanic.
         let ExceptionAction::DeliverToPartition { vector, .. } = route_exception(frame) else {
-            return None;
+            return call_prev_exception_gprs_hook(frame, saved_gprs);
         };
-        if !RUN_USER_ACTIVE.swap(false, Ordering::AcqRel) {
-            return None;
+        if !CORE_GUARDS.take_active(core_id) {
+            return call_prev_exception_gprs_hook(frame, saved_gprs);
         }
-        // Safety: RUN_USER_ACTIVE was just transitioned true -> false on the
-        // active core with hv_cr3[c] restored by HV07.
+        // Safety: `core_id` owns `CORE_BUFFERS.0[core_id]` exclusively while
+        // `CORE_GUARDS` busy flag is held; `hv_cr3[c]` was restored by HV07.
         unsafe {
-            let ctx = &mut *RUN_USER_CTX.0.get();
-            let mut gprs = ctx.entry_gprs;
-            gprs.rip = frame.rip;
-            gprs.rsp = frame.rsp;
-            gprs.rflags = frame.rflags;
+            let ctx = &mut (*CORE_BUFFERS.0[core_id].get()).ctx;
+            let gprs = SavedGprs {
+                rax: saved_gprs.rax,
+                rbx: saved_gprs.rbx,
+                rcx: saved_gprs.rcx,
+                rdx: saved_gprs.rdx,
+                rsi: saved_gprs.rsi,
+                rdi: saved_gprs.rdi,
+                rbp: saved_gprs.rbp,
+                r8: saved_gprs.r8,
+                r9: saved_gprs.r9,
+                r10: saved_gprs.r10,
+                r11: saved_gprs.r11,
+                r12: saved_gprs.r12,
+                r13: saved_gprs.r13,
+                r14: saved_gprs.r14,
+                r15: saved_gprs.r15,
+                rsp: frame.rsp,
+                rip: frame.rip,
+                rflags: frame.rflags,
+            };
             ctx.trap_kind = if vector == ExceptionVector::PageFault {
                 UserExitReason::PageFault as u32
             } else {
@@ -867,24 +1084,70 @@ pub mod arch {
         }
     }
 
-    /// Executes one full bare-metal `hv_cr3[c] -> user_root CPL3 -> trap ->
-    /// hv_cr3[c]` round-trip through [`RUN_USER_STUB_VA`].
+    /// Executes one full per-core bare-metal `hv_cr3[c] -> user_root CPL3 ->
+    /// trap -> hv_cr3[c]` round-trip through [`RUN_USER_STUB_VA`], including
+    /// `FS_BASE`/`GS_BASE` and `XSAVE`/`XRSTOR` save/restore via `HV10`.
+    ///
+    /// Writes the captured user `XSAVE` state directly into `out_xsave` (never
+    /// returning a 4 KiB [`XsaveArea`] by value on the hypervisor stack).
+    /// Returns [`HvStatus::Ebusy`] if `RunUserAsid` is already active on this
+    /// core, or [`HvStatus::Einval`] if `core_id >= MAX_CORES`, `segments`, or
+    /// `xsave`/`xsave_config` fail validation.
     ///
     /// # Safety
     ///
     /// - Caller must run at CPL0 on `hv_cr3[c]` with `HV04`'s GDT/IDT/TSS,
     ///   `HV06`'s `SYSCALL` trampoline & MSRs, `HV07`'s exception stubs, and
-    ///   `HV14`'s stub installed at `RUN_USER_STUB_VA`.
+    ///   `HV14`'s stub + hooks installed at `RUN_USER_STUB_VA`.
+    /// - `CR4.OSXSAVE` must be enabled with `XCR0` covering `xsave_config.xcr0_mask`.
     /// - `user_root` must link core `c`'s supervisor-only `ENTRY_AREA_VA` at
     ///   `PML4[511]` and map valid CPL3 code/stack pages for `gprs`.
-    /// - Interrupts must be masked and no concurrent caller may invoke this
-    ///   function on the same core.
+    /// - Interrupts must be masked on entry.
     pub unsafe fn execute_user_asid_via_trampoline(
         user_root: AsidRoot,
         gprs: &SavedGprs,
         segments: &SegmentBases,
         xsave: &XsaveArea,
-    ) -> UserExitTrap {
+        out_xsave: &mut XsaveArea,
+        xsave_config: &XsaveConfig,
+    ) -> Result<CapturedUserExit, HvStatus> {
+        let core_id = current_core_id()?;
+        segments.validate_user().map_err(HvStatus::from)?;
+        xsave_config.validate().map_err(HvStatus::from)?;
+        xsave.validate(xsave_config).map_err(HvStatus::from)?;
+
+        CORE_GUARDS.try_acquire(core_id)?;
+        let _busy_guard = CoreBusyGuard { core_id };
+
+        // Force full XSAVE64 (never XSAVEOPT) into per-core save buffers.
+        let safe_xsave_cfg = XsaveConfig {
+            use_xsaveopt: false,
+            ..*xsave_config
+        };
+
+        let mut msr = HardwareMsrBackend::new();
+        let mut xsave_hw = HardwareXsaveBackend::new();
+        let bufs = &mut *CORE_BUFFERS.0[core_id].get();
+        let saved_hv_xsave = bufs.saved_hv_xsave.assume_init_mut();
+        let captured_user_xsave = bufs.captured_user_xsave.assume_init_mut();
+
+        // Save caller (HV/kernel) segment bases and XSAVE state before loading user state.
+        let saved_hv_segments = SegmentBases::save(&msr);
+        xsave_hw
+            .save(&safe_xsave_cfg, saved_hv_xsave)
+            .map_err(HvStatus::from)?;
+
+        // Restore validated user segment bases and extended state before CPL3 entry.
+        if let Err(err) = segments.restore_user(&mut msr) {
+            let _ = saved_hv_segments.restore(&mut msr);
+            return Err(HvStatus::from(err));
+        }
+        if let Err(err) = xsave_hw.restore(&safe_xsave_cfg, xsave) {
+            let _ = xsave_hw.restore(&safe_xsave_cfg, saved_hv_xsave);
+            let _ = saved_hv_segments.restore(&mut msr);
+            return Err(HvStatus::from(err));
+        }
+
         let hv_cr3 = read_cr3();
         let target_cr3 = if (read_cr4() & CR4_PCIDE) != 0 {
             user_root.cr3_value()
@@ -894,51 +1157,50 @@ pub mod arch {
 
         let saved_hv_stack_top = read_meta_hv_stack_top();
         let trap_stack_top =
-            ((USER_TRAP_STACK.0.get() as u64) + (USER_TRAP_STACK_SIZE as u64)) & !0xFu64;
+            ((bufs.trap_stack.0.as_ptr() as u64) + (USER_TRAP_STACK_SIZE as u64)) & !0xFu64;
 
-        let ctx_ptr = RUN_USER_CTX.0.get();
-        (*ctx_ptr) = RunUserResumeCtx::zeroed();
-        (*ctx_ptr).saved_hv_stack_top = saved_hv_stack_top;
-        (*ctx_ptr).hv_cr3 = hv_cr3;
-        (*ctx_ptr).entry_gprs = *gprs;
-        (*ctx_ptr).exit_segments = *segments;
+        bufs.ctx = RunUserResumeCtx::zeroed();
+        bufs.ctx.saved_hv_stack_top = saved_hv_stack_top;
+        bufs.ctx.hv_cr3 = hv_cr3;
+        bufs.ctx.entry_gprs = *gprs;
+        bufs.ctx.exit_segments = *segments;
 
         write_meta_hv_stack_top(trap_stack_top);
-        register_hypercall_handler(run_user_syscall_hook);
-        register_exception_hook(run_user_exception_hook);
-        RUN_USER_ACTIVE.store(true, Ordering::Release);
+        install_run_user_hooks();
+        CORE_GUARDS.set_active(core_id);
 
+        let ctx_ptr = core::ptr::addr_of_mut!(bufs.ctx);
         let stub: RunUserStubFn = core::mem::transmute(RUN_USER_STUB_VA as usize);
         let _ = stub(ctx_ptr, target_cr3, gprs as *const SavedGprs);
 
         // Upon return, HV06/HV07 + cvm_hv_run_user_return have restored hv_cr3[c].
-        RUN_USER_ACTIVE.store(false, Ordering::Release);
-        clear_exception_hook();
-        clear_hypercall_handler();
+        let _ = CORE_GUARDS.take_active(core_id);
         write_meta_hv_stack_top(saved_hv_stack_top);
         assert_eq!(read_cr3(), hv_cr3, "hv_cr3[c] must be active on return");
 
-        let ctx = *ctx_ptr;
-        match UserExitReason::try_from(ctx.trap_kind) {
-            Ok(UserExitReason::Syscall) => UserExitTrap::Syscall {
-                gprs: ctx.exit_gprs,
-                segments: ctx.exit_segments,
-                xsave: *xsave,
-            },
-            Ok(UserExitReason::PageFault) => UserExitTrap::PageFault {
-                gprs: ctx.exit_gprs,
-                segments: ctx.exit_segments,
-                xsave: *xsave,
-                cr2: ctx.exit_frame.cr2,
-                error_code: ctx.exit_frame.error_code,
-            },
-            _ => UserExitTrap::Exception {
-                gprs: ctx.exit_gprs,
-                segments: ctx.exit_segments,
-                xsave: *xsave,
-                frame: ctx.exit_frame,
-            },
-        }
+        // Capture user segment bases and XSAVE state before restoring HV state.
+        let captured_segments = SegmentBases::save(&msr);
+        let capture_xsave_res = xsave_hw.save(&safe_xsave_cfg, captured_user_xsave);
+
+        // Unconditionally restore caller (HV/kernel) state.
+        let _ = xsave_hw.restore(&safe_xsave_cfg, saved_hv_xsave);
+        let _ = saved_hv_segments.restore(&mut msr);
+
+        capture_xsave_res.map_err(HvStatus::from)?;
+        core::ptr::copy_nonoverlapping(
+            captured_user_xsave.as_ptr(),
+            out_xsave.as_mut_ptr(),
+            safe_xsave_cfg.area_size,
+        );
+
+        let ctx = bufs.ctx;
+        let reason = UserExitReason::try_from(ctx.trap_kind).unwrap_or(UserExitReason::Exception);
+        Ok(CapturedUserExit {
+            reason,
+            gprs: ctx.exit_gprs,
+            segments: captured_segments,
+            frame: ctx.exit_frame,
+        })
     }
 }
 
@@ -1265,7 +1527,6 @@ mod tests {
             segments: &SegmentBases,
             _xsave: &XsaveArea,
         ) -> UserExitTrap {
-            // Ordinary Rust always enters the trampoline while hv_cr3[c] is active.
             assert_eq!(self.active_cr3, self.hv_cr3);
             self.entered = true;
             self.entered_user_roots.push(user_root.cr3_value());
@@ -1274,12 +1535,68 @@ mod tests {
             if let Some(mutated) = self.mutate_after_read.take() {
                 self.guest_regs = mutated;
             }
-            // Simulate user/trap residue left on entry/IST stacks before exit.
             self.dirty_stacks(0xEE);
-            // Trampoline returns strictly after hv_cr3[c] is active again.
             self.active_cr3 = self.hv_cr3;
             self.next_trap.take().expect("expected mock trap")
         }
+    }
+
+    #[test]
+    fn two_cores_interleave_independently_with_busy_guard() {
+        let guards: PerCoreGuardTable<4> = PerCoreGuardTable::new();
+        let mut ctxs = [RunUserResumeCtx::zeroed(); 4];
+
+        // Out-of-range core ID rejected cleanly.
+        assert_eq!(guards.try_acquire(4), Err(HvStatus::Einval));
+        assert!(!guards.is_active(4));
+        assert!(!guards.take_active(4));
+
+        // Core 0 enters user ASID 1 on hv_cr3_0.
+        assert_eq!(guards.try_acquire(0), Ok(()));
+        assert_eq!(guards.try_acquire(0), Err(HvStatus::Ebusy));
+        ctxs[0].saved_hv_rsp = 0x1000_F000;
+        ctxs[0].hv_cr3 = 0x0020_0000;
+        ctxs[0].entry_gprs.rip = 0x0040_0000;
+        ctxs[0].exit_segments.fs_base = 0x0080_0001;
+        guards.set_active(0);
+
+        // Simultaneously, core 1 enters user ASID 2 on hv_cr3_1.
+        assert_eq!(guards.try_acquire(1), Ok(()));
+        assert_eq!(guards.try_acquire(1), Err(HvStatus::Ebusy));
+        ctxs[1].saved_hv_rsp = 0x2000_F000;
+        ctxs[1].hv_cr3 = 0x0030_0000;
+        ctxs[1].entry_gprs.rip = 0x0050_0000;
+        ctxs[1].exit_segments.fs_base = 0x0090_0002;
+        guards.set_active(1);
+
+        // Core 1 traps first; core 0 remains completely untouched and active.
+        assert!(guards.is_active(0));
+        assert!(guards.take_active(1));
+        assert!(!guards.take_active(1));
+        assert_eq!(ctxs[1].saved_hv_rsp, 0x2000_F000);
+        assert_eq!(ctxs[1].hv_cr3, 0x0030_0000);
+        assert_eq!(ctxs[1].entry_gprs.rip, 0x0050_0000);
+        assert_eq!(ctxs[1].exit_segments.fs_base, 0x0090_0002);
+        guards.release(1);
+
+        // Core 1 may re-enter immediately while core 0 is still active.
+        assert_eq!(guards.try_acquire(1), Ok(()));
+        guards.release(1);
+
+        // Core 0 traps second and returns strictly through its own context.
+        assert!(guards.take_active(0));
+        assert!(!guards.take_active(0));
+        assert_eq!(ctxs[0].saved_hv_rsp, 0x1000_F000);
+        assert_eq!(ctxs[0].hv_cr3, 0x0020_0000);
+        assert_eq!(ctxs[0].entry_gprs.rip, 0x0040_0000);
+        assert_eq!(ctxs[0].exit_segments.fs_base, 0x0080_0001);
+        guards.release(0);
+
+        // Both cores are cleanly idle again.
+        assert_eq!(guards.try_acquire(0), Ok(()));
+        assert_eq!(guards.try_acquire(1), Ok(()));
+        guards.release(0);
+        guards.release(1);
     }
 
     #[test]

@@ -103,18 +103,20 @@ pub const META_OFF_CORE_ID: usize = offset_of!(TrampolineMeta, core_id);
 /// `size_of::<HypercallResult>()` (32 B) + 8 B alignment pad = 40 B.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const RESULT_FRAME_BYTES: usize = 40;
-/// Stack offset from `rsp` (at `hv_top - 128`) to [`HypercallRegs::rcx`].
+/// Stack offset from `rsp` (at `hv_top - 176`) to [`HypercallRegs::rcx`].
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const STACK_OFF_REGS_RCX: usize = RESULT_FRAME_BYTES + offset_of!(HypercallRegs, rcx);
-/// Stack offset from `rsp` (at `hv_top - 128`) to [`HypercallRegs::r11`].
+const STACK_OFF_REGS_RCX: usize =
+    RESULT_FRAME_BYTES + offset_of!(SyscallFrame, regs) + offset_of!(HypercallRegs, rcx);
+/// Stack offset from `rsp` (at `hv_top - 176`) to [`HypercallRegs::r11`].
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const STACK_OFF_REGS_R11: usize = RESULT_FRAME_BYTES + offset_of!(HypercallRegs, r11);
-/// Stack offset from `rsp` (at `hv_top - 128`) to saved `guest_cr3`.
+const STACK_OFF_REGS_R11: usize =
+    RESULT_FRAME_BYTES + offset_of!(SyscallFrame, regs) + offset_of!(HypercallRegs, r11);
+/// Stack offset from `rsp` (at `hv_top - 176`) to saved `guest_cr3`.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const STACK_OFF_GUEST_CR3: usize = RESULT_FRAME_BYTES + core::mem::size_of::<HypercallRegs>();
-/// Stack offset from `rsp` (at `hv_top - 128`) to saved `guest_rsp`.
+const STACK_OFF_GUEST_CR3: usize = RESULT_FRAME_BYTES + offset_of!(SyscallFrame, guest_cr3);
+/// Stack offset from `rsp` (at `hv_top - 176`) to saved `guest_rsp`.
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const STACK_OFF_GUEST_RSP: usize = STACK_OFF_GUEST_CR3 + 8;
+const STACK_OFF_GUEST_RSP: usize = RESULT_FRAME_BYTES + offset_of!(SyscallFrame, guest_rsp);
 
 /// Encodes `IA32_STAR` from `hv_code_sel` and `user_data_sel`, validating exact
 /// selector arithmetic against `HV04`'s GDT layout on both AMD and Intel.
@@ -445,6 +447,47 @@ pub fn dispatch_hypercall(regs: &HypercallRegs) -> HypercallResult {
     }
 }
 
+/// Full `SYSCALL` snapshot built by the trampoline prologue on `hv_stack_top`,
+/// capturing [`HypercallRegs`], `guest_cr3`, `guest_rsp`, and all six
+/// callee-saved GPRs (`rbx`, `rbp`, `r12`..=`r15`) so `HV14`'s `RunUserAsid`
+/// hook reads them with safe typed provenance.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyscallFrame {
+    pub regs: HypercallRegs,
+    pub guest_cr3: u64,
+    pub guest_rsp: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+}
+
+/// Optional frame-level `SYSCALL` hook invoked before falling through to the
+/// registered [`HypercallHandler`]. Returning `None` preserves existing
+/// dispatcher behavior without clobbering global handlers.
+pub type SyscallFrameHook = fn(&SyscallFrame) -> Option<HypercallResult>;
+
+static SYSCALL_FRAME_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Atomically installs `hook` as the [`SyscallFrameHook`], returning the
+/// previously installed hook (if any) so callers can preserve/restore it.
+pub fn swap_syscall_frame_hook(hook: Option<SyscallFrameHook>) -> Option<SyscallFrameHook> {
+    let new_ptr = match hook {
+        Some(f) => f as *const () as *mut (),
+        None => core::ptr::null_mut(),
+    };
+    let prev = SYSCALL_FRAME_HOOK.swap(new_ptr, Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // Safety: SYSCALL_FRAME_HOOK stores only SyscallFrameHook fn pointers.
+        Some(unsafe { core::mem::transmute::<*mut (), SyscallFrameHook>(prev) })
+    }
+}
+
 /// C-ABI trampoline bridge writing the dispatched [`HypercallResult`] to `out`.
 ///
 /// Takes [`core::mem::MaybeUninit`] because the assembly trampoline reserves an
@@ -454,6 +497,25 @@ pub extern "C" fn cvm_hv_syscall_dispatch(
     regs: &HypercallRegs,
 ) {
     out.write(dispatch_hypercall(regs));
+}
+
+/// C-ABI trampoline bridge receiving the full [`SyscallFrame`] (including
+/// `guest_rsp` and callee-saved user GPRs). Invokes [`SyscallFrameHook`] first,
+/// falling straight through to [`dispatch_hypercall`] when inactive or absent.
+pub extern "C" fn cvm_hv_syscall_dispatch_frame(
+    out: &mut core::mem::MaybeUninit<HypercallResult>,
+    frame: &SyscallFrame,
+) {
+    let ptr = SYSCALL_FRAME_HOOK.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // Safety: SYSCALL_FRAME_HOOK stores only SyscallFrameHook fn pointers.
+        let hook: SyscallFrameHook = unsafe { core::mem::transmute(ptr) };
+        if let Some(res) = hook(frame) {
+            out.write(res);
+            return;
+        }
+    }
+    out.write(dispatch_hypercall(&frame.regs));
 }
 
 /// Non-panicking bare-metal trap invoked by the trampoline when a guest returns
@@ -472,7 +534,7 @@ mod arch {
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     use super::{
-        bad_rip_fault_entry, cvm_hv_syscall_dispatch, enable_efer_sce, validate_iretq_frame,
+        bad_rip_fault_entry, cvm_hv_syscall_dispatch_frame, enable_efer_sce, validate_iretq_frame,
         validate_lstar, validate_star_for_hv04, IretqFrame, DEFAULT_IA32_STAR, IA32_EFER_MSR,
         IA32_FMASK_MSR, IA32_LSTAR_MSR, IA32_STAR_MSR, META_OFF_HV_CR3, META_OFF_HV_STACK_TOP,
         META_OFF_SAVED_GUEST_RSP, RFLAGS_IF, RFLAGS_SANITIZE_FORCE_MASK,
@@ -521,29 +583,36 @@ mod arch {
             mov rax, qword ptr [{meta_hv_cr3}]
             mov cr3, rax
 
-            // Now on hv_cr3[c]. Move saved guest state onto private hv_stack_top
+            // Now on hv_cr3[c]. Move saved guest state (including all six
+            // callee-saved GPRs in SyscallFrame order) onto private hv_stack_top
             // and immediately scrub the entry-stack and metadata scratch slots.
             mov rax, rsp
             mov rsp, qword ptr [{meta_hv_stack_top}]
-            push qword ptr [{meta_saved_guest_rsp}] // [hv_top - 8]  = guest_rsp
-            push qword ptr [rax]                    // [hv_top - 16] = guest_cr3
+            push r15                                // [hv_top - 8]   = frame.r15
+            push r14                                // [hv_top - 16]  = frame.r14
+            push r13                                // [hv_top - 24]  = frame.r13
+            push r12                                // [hv_top - 32]  = frame.r12
+            push rbp                                // [hv_top - 40]  = frame.rbp
+            push rbx                                // [hv_top - 48]  = frame.rbx
+            push qword ptr [{meta_saved_guest_rsp}] // [hv_top - 56]  = frame.guest_rsp
+            push qword ptr [rax]                    // [hv_top - 64]  = frame.guest_cr3
             mov qword ptr [rax], 0                  // scrub entry_top - 16
-            push r11                                // [hv_top - 24] = regs.r11
-            push rcx                                // [hv_top - 32] = regs.rcx
-            push r9                                 // [hv_top - 40] = regs.r9
-            push r8                                 // [hv_top - 48] = regs.r8
-            push r10                                // [hv_top - 56] = regs.r10
-            push rdx                                // [hv_top - 64] = regs.rdx
-            push rsi                                // [hv_top - 72] = regs.rsi
-            push rdi                                // [hv_top - 80] = regs.rdi
-            push qword ptr [rax + 8]                // [hv_top - 88] = regs.rax
+            push r11                                // [hv_top - 72]  = regs.r11
+            push rcx                                // [hv_top - 80]  = regs.rcx
+            push r9                                 // [hv_top - 88]  = regs.r9
+            push r8                                 // [hv_top - 96]  = regs.r8
+            push r10                                // [hv_top - 104] = regs.r10
+            push rdx                                // [hv_top - 112] = regs.rdx
+            push rsi                                // [hv_top - 120] = regs.rsi
+            push rdi                                // [hv_top - 128] = regs.rdi
+            push qword ptr [rax + 8]                // [hv_top - 136] = regs.rax
             mov qword ptr [rax + 8], 0              // scrub entry_top - 8
             mov qword ptr [{meta_saved_guest_rsp}], 0
 
-            // Reserve 32 B HypercallResult + 8 B pad -> hv_top - 128 (16 B aligned).
+            // Reserve 32 B HypercallResult + 8 B pad -> hv_top - 176 (16 B aligned).
             sub rsp, 40
             mov rdi, rsp                            // arg0: &mut MaybeUninit<HypercallResult>
-            lea rsi, [rsp + 40]                     // arg1: &HypercallRegs
+            lea rsi, [rsp + 40]                     // arg1: &SyscallFrame
             call qword ptr [rip + cvm_hv_syscall_dispatch_slot]
 
             // Load return RIP (RCX) and RFLAGS (R11) using offsets derived from
@@ -734,7 +803,7 @@ mod arch {
         // Fill unused bytes of the executable trampoline page with INT3 (0xCC).
         core::ptr::write_bytes(dst, 0xCC, PAGE_SIZE as usize);
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-        let dispatch_addr = cvm_hv_syscall_dispatch as *const () as usize as u64;
+        let dispatch_addr = cvm_hv_syscall_dispatch_frame as *const () as usize as u64;
         let bad_addr = bad_rip_fault_entry as *const () as usize as u64;
         core::ptr::write_unaligned((dst.add(dispatch_off)) as *mut u64, dispatch_addr);
         core::ptr::write_unaligned((dst.add(bad_off)) as *mut u64, bad_addr);

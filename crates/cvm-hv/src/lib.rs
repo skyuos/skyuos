@@ -48,8 +48,8 @@ pub use mmu_map::{
 pub use page_table::*;
 pub use run_user::{
     decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
-    run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, UserExitTrap,
-    UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
+    run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, PerCoreGuardTable,
+    RunUserResumeCtx, UserExitTrap, UserRunBackend, USER_REGS_ALIGN, USER_REGS_SIZE,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use scheduler::LapicQuantumTimer;
