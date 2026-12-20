@@ -432,8 +432,14 @@ pub fn dispatch_hypercall(regs: &HypercallRegs) -> HypercallResult {
 }
 
 /// C-ABI trampoline bridge writing the dispatched [`HypercallResult`] to `out`.
-pub extern "C" fn cvm_hv_syscall_dispatch(out: &mut HypercallResult, regs: &HypercallRegs) {
-    *out = dispatch_hypercall(regs);
+///
+/// Takes [`core::mem::MaybeUninit`] because the assembly trampoline reserves an
+/// uninitialized 32-byte result slot on `hv_stack_top`.
+pub extern "C" fn cvm_hv_syscall_dispatch(
+    out: &mut core::mem::MaybeUninit<HypercallResult>,
+    regs: &HypercallRegs,
+) {
+    out.write(dispatch_hypercall(regs));
 }
 
 /// Non-panicking bare-metal trap invoked by the trampoline when a guest returns
@@ -522,7 +528,7 @@ mod arch {
 
             // Reserve 32 B HypercallResult + 8 B pad -> hv_top - 128 (16 B aligned).
             sub rsp, 40
-            mov rdi, rsp                            // arg0: &mut HypercallResult
+            mov rdi, rsp                            // arg0: &mut MaybeUninit<HypercallResult>
             lea rsi, [rsp + 40]                     // arg1: &HypercallRegs
             call qword ptr [rip + cvm_hv_syscall_dispatch_slot]
 
@@ -693,7 +699,7 @@ mod arch {
     /// `trampoline_direct_va` must point to an exclusively owned, writable,
     /// 4 KiB-aligned backing frame mapped as `ENTRY_AREA_TRAMPOLINE_VA` (`R-X`).
     pub unsafe fn install_trampoline(trampoline_direct_va: u64) -> Result<(), HvStatus> {
-        if !is_valid_phys_4k(trampoline_direct_va) {
+        if trampoline_direct_va == 0 || !is_valid_phys_4k(trampoline_direct_va) {
             return Err(HvStatus::Einval);
         }
         let code = trampoline_bytes();
@@ -721,8 +727,11 @@ mod arch {
         Ok(())
     }
 
-    /// Configures `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, and `IA32_FMASK`
-    /// on the current physical core for `trampoline_va`.
+    /// Configures `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`, and finally
+    /// `IA32_EFER.SCE` on the current physical core for `trampoline_va`.
+    ///
+    /// Writing `STAR`/`LSTAR`/`FMASK` before setting `EFER.SCE` ensures there
+    /// is never a window with `SYSCALL` enabled and a stale handler target.
     ///
     /// Returns [`HvStatus::Einval`] if `trampoline_va` or [`DEFAULT_IA32_STAR`]
     /// fails validation.
@@ -735,11 +744,11 @@ mod arch {
         validate_lstar(trampoline_va)?;
         validate_star_for_hv04(DEFAULT_IA32_STAR)?;
 
-        let efer = rdmsr(IA32_EFER_MSR);
-        wrmsr(IA32_EFER_MSR, enable_efer_sce(efer));
         wrmsr(IA32_STAR_MSR, DEFAULT_IA32_STAR);
         wrmsr(IA32_LSTAR_MSR, trampoline_va);
         wrmsr(IA32_FMASK_MSR, SYSCALL_FMASK);
+        let efer = rdmsr(IA32_EFER_MSR);
+        wrmsr(IA32_EFER_MSR, enable_efer_sce(efer));
         Ok(())
     }
 
@@ -1185,13 +1194,22 @@ mod tests {
 
         // Verify global register/dispatch/clear lifecycle (single test to avoid races).
         clear_hypercall_handler();
-        let mut out = HypercallResult::default();
+        let mut out = core::mem::MaybeUninit::uninit();
         cvm_hv_syscall_dispatch(&mut out, &regs);
-        assert_eq!(out, HypercallResult::status(HvStatus::Enosys));
+        // Safety: cvm_hv_syscall_dispatch unconditionally initializes `out` via `out.write(...)`.
+        assert_eq!(
+            unsafe { out.assume_init() },
+            HypercallResult::status(HvStatus::Enosys)
+        );
 
         register_hypercall_handler(echo_handler);
+        let mut out = core::mem::MaybeUninit::uninit();
         cvm_hv_syscall_dispatch(&mut out, &regs);
-        assert_eq!(out.as_raw_outputs(), [HvStatus::Ok.as_u64(), 1, 0x1000, 3]);
+        // Safety: cvm_hv_syscall_dispatch unconditionally initializes `out` via `out.write(...)`.
+        assert_eq!(
+            unsafe { out.assume_init() }.as_raw_outputs(),
+            [HvStatus::Ok.as_u64(), 1, 0x1000, 3]
+        );
         clear_hypercall_handler();
     }
 }
