@@ -81,7 +81,20 @@ _Pending._
 
 ## LX05
 
-_Pending._
+- Branch: `gemini/LX05-fd-table`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/fd_table.rs`:
+    - Linux x86-64 flag/command constants (`O_ACCMODE`, `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `FD_CLOEXEC`, `F_DUPFD`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD_CLOEXEC`, `DEFAULT_MAX_FDS`).
+    - `OpenFlags` and `FdFlags` bitmask newtypes matching the `EventMask`/`ProtFlags` convention (`from_bits`, `from_bits_truncate`, `bits`, `contains`, `union`, `intersection`, `insert`, `remove`, bitwise operators, plus `OpenFlags::access_mode`, `is_valid_access_mode`, `is_readable`, `is_writable`, `status_flags`, `for_ofd`, `with_status_flags`).
+    - `ObjectId`, `OfdId`, `OfdKind` (`Stdin`, `Stdout`, `Stderr`, `Custom(ObjectId)`), and `OpenFileDesc<H = OfdKind>` (`kind`, `flags`, `offset`). `OpenFileDesc::new` / `with_offset` strip `O_CLOEXEC` and creation flags via `OpenFlags::for_ofd()` so `F_GETFL` never leaks per-fd or creation flags.
+    - `FDTable<H = OfdKind>`: slab-backed refcounted open file descriptions (no `Rc`/`RefCell`, sequential `&self`/`&mut self` per design §4.2) with `new`, `max_fds`, `len`, `is_empty`, `is_open`, `alloc`, `get`, `get_mut`, `ofd_id`, `ofd_refcount`, `get_fd_flags`, `set_fd_flags`, `dup`, `dup2` / `dup2_replacing`, `dup3` / `dup3_replacing`, `fcntl`, `close`, and `close_on_exec`.
+    - Unit tests covering ABI constant values, flag helpers, lowest-free-fd allocation + gap reuse + `EMFILE`, `EBADF` on negative/closed/out-of-range fds, `dup` shared OFD offset/status flags with cleared `FD_CLOEXEC`, `dup2` self-dup no-op vs atomic replacement (including same-OFD target), `dup3` validation + `O_CLOEXEC`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL` preserving access mode), `close` refcount drop, `close_on_exec` selective cleanup + OFD slot reuse, and custom generic handle type `H`.
+  - `crates/linux-abi/src/lib.rs`: Added `pub mod fd_table;` and re-exports.
+- Gotchas:
+  - `FDTable::fcntl` checks `EBADF` before decoding `cmd`/`arg`; `F_DUPFD*` rejects `min_fd < 0`, `i32`-overflowing `min_fd`, and `min_fd >= max_fds` with `Errno::EINVAL` (Linux spec), reserving `Errno::EMFILE` strictly for an in-range search with no free descriptor `< max_fds`.
+  - `F_SETFL` mutates only `OpenFlags::STATUS_FLAGS` (`O_APPEND | O_NONBLOCK`), preserving access mode and non-status bits; `F_SETFD` truncates to `FD_CLOEXEC`.
+  - `dup2(oldfd, newfd)` is a strict no-op preserving `FD_CLOEXEC` when `oldfd == newfd` and open; `dup3` checks `oldfd == newfd` and unknown flags (`!O_CLOEXEC`) first with `EINVAL`.
+  - Callers needing to flush/release backing resources when `dup2`/`dup3` replaces an open `newfd` whose refcount hits `0` should use `dup2_replacing` / `dup3_replacing`.
 
 ## LX06
 
@@ -97,7 +110,19 @@ _Pending._
 
 ## LX10
 
-_Pending._
+- Branch: `gemini/LX10-scheduler-timers`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`):
+  - `crates/linux-abi/src/scheduler.rs`:
+    - `NSEC_PER_SEC`, `CLOCK_REALTIME (0)`, `CLOCK_MONOTONIC (1)`, `CLOCK_MONOTONIC_RAW (4)`, and `DEFAULT_QUANTUM_NS (2_000_000)` (2 ms, matching design §4.2 `HOST_QUANTUM`).
+    - `TimeSpec` (`#[repr(C)]`, `tv_sec: i64`, `tv_nsec: i64`) with `ZERO`, `new`, `validate` (`tv_sec >= 0`, `0 <= tv_nsec < 1_000_000_000`, else `Errno::EINVAL`), `is_valid`, `is_zero`, `to_ns_u128` (infallible for valid `TimeSpec`), `to_ns` (`Errno::EOVERFLOW` above `u64::MAX`), `from_ns` (compile-time asserted safe against `i64::MAX`), `from_ns_u128` (`Errno::EOVERFLOW` above `i64::MAX` seconds), and little-endian byte encode/decode helpers.
+    - `clock_gettime(frame, clock_id)` using `VerifiedFrame::wall_clock_ns()` / `VerifiedFrame::monotonic_ns()` and `clock_gettime_with_offset(frame, clock_id, realtime_offset_ns)` saturating negative realtime sums to `TimeSpec::ZERO` (matching `VerifiedFrame::wall_clock_ns`) and keeping sums above `u64::MAX` exact via `i128` -> `u128`; unknown clock IDs return `Errno::EINVAL`.
+    - `Scheduler`: single-vCPU FIFO round-robin run queue (`BTreeMap<TaskId, Task>`, duplicate-free `VecDeque<TaskId>` + `BTreeSet<TaskId>`) and min-deadline sleeper index (`BTreeSet<(u64, TaskId)>` + `BTreeMap<TaskId, u64>`). Implements `new`, `quantum_ns`, `task_count`, `runnable_count`, `sleeper_count`, `earliest_sleep_deadline`, `timer_armed_ns`, `current`, `current_id`, `current_mut`, `task`, `task_mut`, `spawn` (`Errno::EEXIST` on duplicate `TaskId`), `enqueue` (idempotent, cancels sleep, `ESRCH`/`EINVAL` on missing/terminal task), `preempt_current`, `yield_current`, `block_current`, `exit_current`, `remove_task`, `wake_expired`, `pick_next` (arms `min(quantum_deadline, earliest_sleep_deadline)`), `nanosleep` (`SleepOutcome::Immediate` for zero duration or saturated `u64::MAX` clock, `SleepOutcome::Sleeping { deadline_ns }` otherwise, reprograms timer to earliest deadline), `reprogram_timer`, and `run_current`.
+    - `EV_TIMER` preemption: `Scheduler` implements `EventHandler<F>` (waking expired sleepers, reprogramming the timer, and returning `EventDisposition::Preempt` when `EventMask::TIMER` is set), and stateless `TimerPreemptHandler` supports `Scheduler::run_current` when the scheduler owns the running task.
+    - Race-free idle halt (`idle_step`, `idle_halt_until_runnable`): wakes expired sleepers first, checks `deadline > now` before arming `frame.arm_timer(deadline)` so past deadlines never sleep forever, unmasks and re-checks `frame.take_pending_events()` prior to `frame.halt_until_event()`, re-masks immediately on return, drains events, and wakes expired sleepers.
+  - `crates/linux-abi/src/lib.rs`: Exports `pub mod scheduler;` and re-exports scheduler constants, types, and clock helpers.
+- Gotchas:
+  - `VerifiedFrame` exposes `monotonic_ns()` and `wall_clock_ns()` (not `now_ns()`), and has no `disarm_timer()`; `reprogram_timer` clears `timer_armed_ns` logically when no task or sleeper remains.
+  - `wake_expired` always runs before `reprogram_timer` in `pick_next` and `Scheduler::handle_events` so remaining sleepers strictly satisfy `deadline > now_ns` and cannot spin-retrigger `EV_TIMER`.
 
 ## LX18
 
