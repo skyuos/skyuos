@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod alloc_tree;
 pub mod blkptr;
 pub mod block_io;
 pub mod cache;
@@ -12,9 +13,16 @@ pub mod codec;
 pub mod cow;
 pub mod dnode;
 pub mod machine;
+pub mod stream;
 pub mod tree;
 pub mod types;
 pub mod uberblock;
+
+pub use alloc_tree::{
+    decode_alloc_leaf, encode_alloc_leaf, total_tree_blocks, AllocError, Extent, PoolAllocator,
+    ALLOC_LEAF_HEADER_LEN, ALLOC_LEAF_MAGIC, ALLOC_LEAF_VERSION, EXTENT_ENTRY_LEN,
+    MAX_ALLOC_TREE_LEVEL, MAX_EXTENTS_PER_LEAF,
+};
 
 pub use blkptr::{
     BlkPtr, BlkPtrError, Compression, BLKPTRS_PER_INDIRECT, BLKPTR_LEN, FLAG_COMPRESSION_MASK,
@@ -40,6 +48,13 @@ pub use dnode::{
 };
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
+};
+pub use stream::{
+    decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
+    StreamBase, StreamError, StreamHeader, StreamRecord, RECORD_LEN_END, RECORD_LEN_FREE,
+    RECORD_LEN_FREE_OBJECTS, RECORD_LEN_OBJECT, RECORD_LEN_WRITE, RECORD_TAG_END, RECORD_TAG_FREE,
+    RECORD_TAG_FREE_OBJECTS, RECORD_TAG_OBJECT, RECORD_TAG_WRITE, STREAM_FULL_HEADER_LEN,
+    STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_MAX_NLEVELS, STREAM_VERSION,
 };
 pub use tree::{read_object_block, read_verified_block, TreeError};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
