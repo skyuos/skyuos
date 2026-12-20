@@ -1172,6 +1172,171 @@ pub fn validate_and_clamp_ipv6_packet(
     })
 }
 
+/// Exact O(1), zero-allocation preflight estimate of the Hop 2 frames and wire
+/// bytes that [`prepare_tx_frames`] will emit for a Tx packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxPlanEstimate {
+    /// Exact number of Hop 2 `NetTx` descriptors that will be produced.
+    pub segment_count: usize,
+    /// Exact total wire bytes across all emitted Hop 2 frames (including
+    /// `virtio_net_hdr` and Ethernet headers).
+    pub total_wire_bytes: usize,
+}
+
+/// Computes the exact frame count and total wire byte size of a Hop 1 Tx packet
+/// in O(1) time with zero heap allocations, allowing callers to reject DoS or
+/// oversized software-GSO packets (e.g. near-64 KiB TCP with `gso_size = 1`)
+/// before [`prepare_tx_frames`] allocates or computes checksums.
+pub fn estimate_tx_plan(
+    negotiated_features: u64,
+    hdr: VirtioNetHdr,
+    l3_payload: &[u8],
+) -> Result<TxPlanEstimate, UpstreamNetError> {
+    if l3_payload.is_empty() {
+        return Err(UpstreamNetError::InvalidPacket(
+            NetDropReason::TruncatedHeader,
+        ));
+    }
+    if l3_payload.len() > NET_MAX_PACKET_SIZE {
+        return Err(UpstreamNetError::InvalidPacket(
+            NetDropReason::FrameTooLarge,
+        ));
+    }
+
+    // Reject u16 offset overflow up front on every Tx path.
+    let _ = raise_tx_hdr_offsets(hdr)?;
+
+    let version = l3_payload[0] >> 4;
+    let has_host_csum = (negotiated_features & VIRTIO_NET_F_CSUM) != 0;
+    let has_host_tso4 = has_host_csum && (negotiated_features & VIRTIO_NET_F_HOST_TSO4) != 0;
+    let has_host_tso6 = has_host_csum && (negotiated_features & VIRTIO_NET_F_HOST_TSO6) != 0;
+
+    match (version, hdr.gso_type) {
+        (4, VIRTIO_NET_HDR_GSO_TCPV4) if !has_host_tso4 => {
+            if l3_payload.len() < IPV4_MIN_HDR_LEN {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::TruncatedHeader,
+                ));
+            }
+            let ip_hdr_len = usize::from(l3_payload[0] & 0x0F) * 4;
+            if ip_hdr_len < IPV4_MIN_HDR_LEN {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::BadHeaderLength,
+                ));
+            }
+            if ip_hdr_len > l3_payload.len() {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::TruncatedHeader,
+                ));
+            }
+            let flags_frag = u16::from_be_bytes([l3_payload[6], l3_payload[7]]);
+            if (flags_frag & IPV4_FRAG_MASK) != 0 {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::FragmentedIpv4,
+                ));
+            }
+            if l3_payload[9] != IP_PROTO_TCP {
+                return Err(UpstreamNetError::InvalidPacket(NetDropReason::NotTcp));
+            }
+            let tcp_hdr_len = parse_tcp_hdr_len(l3_payload, ip_hdr_len)?;
+            let combined_hdr =
+                ip_hdr_len
+                    .checked_add(tcp_hdr_len)
+                    .ok_or(UpstreamNetError::InvalidPacket(
+                        NetDropReason::BadHeaderLength,
+                    ))?;
+            if combined_hdr > l3_payload.len() {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::TruncatedHeader,
+                ));
+            }
+            if usize::from(hdr.hdr_len) != combined_hdr {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::BadHeaderLength,
+                ));
+            }
+            if hdr.gso_size == 0 {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::InvalidGsoSize,
+                ));
+            }
+            let tcp_payload_len = l3_payload.len() - combined_hdr;
+            if tcp_payload_len == 0 {
+                return Err(UpstreamNetError::EmptyGsoPayload);
+            }
+            let segment_count = tcp_payload_len.div_ceil(usize::from(hdr.gso_size));
+            let per_seg_hdr_bytes = VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + combined_hdr;
+            let total_wire_bytes = segment_count
+                .checked_mul(per_seg_hdr_bytes)
+                .and_then(|n| n.checked_add(tcp_payload_len))
+                .ok_or(UpstreamNetError::SegmentLengthOverflow)?;
+            Ok(TxPlanEstimate {
+                segment_count,
+                total_wire_bytes,
+            })
+        }
+        (6, VIRTIO_NET_HDR_GSO_TCPV6) if !has_host_tso6 => {
+            if l3_payload.len() < IPV6_HDR_LEN {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::TruncatedHeader,
+                ));
+            }
+            if l3_payload[6] != IP_PROTO_TCP {
+                return Err(UpstreamNetError::InvalidPacket(NetDropReason::NotTcp));
+            }
+            let tcp_hdr_len = parse_tcp_hdr_len(l3_payload, IPV6_HDR_LEN)?;
+            let combined_hdr =
+                IPV6_HDR_LEN
+                    .checked_add(tcp_hdr_len)
+                    .ok_or(UpstreamNetError::InvalidPacket(
+                        NetDropReason::BadHeaderLength,
+                    ))?;
+            if combined_hdr > l3_payload.len() {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::TruncatedHeader,
+                ));
+            }
+            if usize::from(hdr.hdr_len) != combined_hdr {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::BadHeaderLength,
+                ));
+            }
+            if hdr.gso_size == 0 {
+                return Err(UpstreamNetError::InvalidPacket(
+                    NetDropReason::InvalidGsoSize,
+                ));
+            }
+            let tcp_payload_len = l3_payload.len() - combined_hdr;
+            if tcp_payload_len == 0 {
+                return Err(UpstreamNetError::EmptyGsoPayload);
+            }
+            let segment_count = tcp_payload_len.div_ceil(usize::from(hdr.gso_size));
+            let per_seg_hdr_bytes = VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + combined_hdr;
+            let total_wire_bytes = segment_count
+                .checked_mul(per_seg_hdr_bytes)
+                .and_then(|n| n.checked_add(tcp_payload_len))
+                .ok_or(UpstreamNetError::SegmentLengthOverflow)?;
+            Ok(TxPlanEstimate {
+                segment_count,
+                total_wire_bytes,
+            })
+        }
+        (4, _) | (6, _) => {
+            let total_wire_bytes = VIRTIO_NET_HDR_LEN
+                .checked_add(ETH_HDR_LEN)
+                .and_then(|n| n.checked_add(l3_payload.len()))
+                .ok_or(UpstreamNetError::InvalidPacket(
+                    NetDropReason::FrameTooLarge,
+                ))?;
+            Ok(TxPlanEstimate {
+                segment_count: 1,
+                total_wire_bytes,
+            })
+        }
+        (other, _) => Err(UpstreamNetError::UnsupportedIpVersion(other)),
+    }
+}
+
 /// Validates and transforms a Hop 1 L3 packet (`hdr` + `l3_payload`) into one
 /// or more Hop 2 Ethernet-framed `virtio-net` packets ready for `NetTx`.
 ///
@@ -2021,6 +2186,45 @@ impl UpstreamNetDriver {
     ) -> Result<TxSubmitSummary, UpstreamNetError> {
         self.ensure_ready()?;
 
+        // O(1) zero-allocation preflight: reject oversized/DoS software-GSO
+        // packets (e.g., near-64 KiB TCP with `gso_size = 1`) before allocating
+        // segment buffers or computing checksums.
+        let plan = match estimate_tx_plan(self.negotiated_features, hdr, l3_payload) {
+            Ok(p) => p,
+            Err(err) => {
+                self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+                return Err(err);
+            }
+        };
+
+        let tracked = self.pending_descs.len() + self.in_flight_descs.len();
+        let available = self.config.max_in_flight_descs.saturating_sub(tracked);
+        if plan.segment_count > available {
+            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            return Err(UpstreamNetError::QueueFull {
+                needed: plan.segment_count,
+                available,
+            });
+        }
+
+        if let Err(err) = self.check_id_space(plan.segment_count as u64) {
+            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            return Err(err);
+        }
+
+        let staging_range = frame.bounce_staging_range();
+        let staging_view_len = frame.bounce_staging_view().len() as u64;
+        let effective_staging_len = staging_range.len.min(staging_view_len);
+        if let Err(err) = validate_staging_slot(
+            staging_range,
+            effective_staging_len,
+            staging_offset,
+            plan.total_wire_bytes,
+        ) {
+            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            return Err(err);
+        }
+
         let prepared = match prepare_tx_frames(
             self.negotiated_features,
             self.config.ext_mss,
@@ -2037,21 +2241,7 @@ impl UpstreamNetDriver {
         };
 
         let frame_count = prepared.frames.len();
-        let tracked = self.pending_descs.len() + self.in_flight_descs.len();
-        let available = self.config.max_in_flight_descs.saturating_sub(tracked);
-        if frame_count > available {
-            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
-            return Err(UpstreamNetError::QueueFull {
-                needed: frame_count,
-                available,
-            });
-        }
-
-        self.check_id_space(frame_count as u64)?;
-
-        let staging_range = frame.bounce_staging_range();
-        let staging_view_len = frame.bounce_staging_view().len() as u64;
-        let effective_staging_len = staging_range.len.min(staging_view_len);
+        debug_assert_eq!(frame_count, plan.segment_count);
 
         // Phase 1: validate every frame's staging slot and disjointness before writing anything.
         let mut cursor = staging_offset;
@@ -3448,5 +3638,131 @@ mod tests {
             ),
             Err(UpstreamNetError::UnsupportedIpVersion(5))
         ));
+    }
+
+    #[test]
+    fn preflight_rejects_gso_size_1_dos_before_allocation() {
+        let mut frame = test_frame();
+        let cfg = UpstreamNetConfig::new(7, 0, EXT_MSS, SRC_MAC, DST_MAC);
+        let mut drv = UpstreamNetDriver::attach(cfg).unwrap();
+
+        // Near-64 KiB IPv4 TCP packet with gso_size = 1 (65,495 segments).
+        let payload_v4 = alloc::vec![0xAA; u16::MAX as usize - 40];
+        let l3_v4 = make_ipv4_tcp(1, 1, 0x18, &[], &payload_v4, true);
+        let hdr_v4 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 1,
+            csum_start: 20,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        let err_v4 = drv
+            .submit_tx_frame(&mut frame, 0, hdr_v4, &l3_v4)
+            .unwrap_err();
+        assert_eq!(
+            err_v4,
+            UpstreamNetError::QueueFull {
+                needed: payload_v4.len(),
+                available: DEFAULT_MAX_NET_IN_FLIGHT_DESCS,
+            }
+        );
+        assert_eq!(drv.in_flight_desc_count(), 0);
+        assert_eq!(drv.pending_submit_count(), 0);
+        assert!(frame.submitted_bounce_io.is_empty());
+        assert_eq!(drv.stats().tx_dropped, 1);
+
+        // Near-64 KiB IPv6 TCP packet with gso_size = 1 (65,475 segments).
+        let payload_v6 = alloc::vec![0xBB; u16::MAX as usize - 60];
+        let l3_v6 = make_ipv6_tcp(1, 0x18, &payload_v6, true);
+        let hdr_v6 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 60,
+            gso_size: 1,
+            csum_start: 40,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        let err_v6 = drv
+            .submit_tx_frame(&mut frame, 0, hdr_v6, &l3_v6)
+            .unwrap_err();
+        assert_eq!(
+            err_v6,
+            UpstreamNetError::QueueFull {
+                needed: payload_v6.len(),
+                available: DEFAULT_MAX_NET_IN_FLIGHT_DESCS,
+            }
+        );
+        assert_eq!(drv.stats().tx_dropped, 2);
+
+        // Even with max_in_flight_descs above segment count, small bounce staging
+        // rejects in O(1) before prepare_tx_frames allocates.
+        let mut big_q_cfg = cfg;
+        big_q_cfg.max_in_flight_descs = 100_000;
+        let mut big_q_drv = UpstreamNetDriver::attach(big_q_cfg).unwrap();
+        let expected_wire =
+            payload_v4.len() * (VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + 40) + payload_v4.len();
+        assert_eq!(
+            big_q_drv.submit_tx_frame(&mut frame, 0, hdr_v4, &l3_v4),
+            Err(UpstreamNetError::BounceBufferOutOfBounds {
+                buf_offset: 0,
+                len: expected_wire,
+                staging_len: 0x4_0000,
+            })
+        );
+        assert_eq!(big_q_drv.in_flight_desc_count(), 0);
+        assert!(frame.submitted_bounce_io.is_empty());
+        assert_eq!(big_q_drv.stats().tx_dropped, 1);
+    }
+
+    #[test]
+    fn estimate_tx_plan_matches_prepare_tx_frames() {
+        let payload = alloc::vec![0x42; 3001];
+        let l3_v4 = make_ipv4_tcp(7, 100, 0x18, &[], &payload, true);
+        let hdr_v4 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 1200,
+            csum_start: 20,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        let est_sw4 = estimate_tx_plan(0, hdr_v4, &l3_v4).unwrap();
+        let prep_sw4 = prepare_tx_frames(0, EXT_MSS, DST_MAC, SRC_MAC, hdr_v4, &l3_v4).unwrap();
+        assert_eq!(est_sw4.segment_count, prep_sw4.frames.len());
+        assert_eq!(
+            est_sw4.total_wire_bytes,
+            prep_sw4.frames.iter().map(|f| f.bytes.len()).sum::<usize>()
+        );
+
+        let tso4 = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4;
+        let est_pt4 = estimate_tx_plan(tso4, hdr_v4, &l3_v4).unwrap();
+        let prep_pt4 = prepare_tx_frames(tso4, EXT_MSS, DST_MAC, SRC_MAC, hdr_v4, &l3_v4).unwrap();
+        assert_eq!(est_pt4.segment_count, prep_pt4.frames.len());
+        assert_eq!(
+            est_pt4.total_wire_bytes,
+            prep_pt4.frames.iter().map(|f| f.bytes.len()).sum::<usize>()
+        );
+
+        let l3_v6 = make_ipv6_tcp(10, 0x18, &payload, true);
+        let hdr_v6 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 60,
+            gso_size: 1000,
+            csum_start: 40,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        let est_sw6 = estimate_tx_plan(0, hdr_v6, &l3_v6).unwrap();
+        let prep_sw6 = prepare_tx_frames(0, EXT_MSS, DST_MAC, SRC_MAC, hdr_v6, &l3_v6).unwrap();
+        assert_eq!(est_sw6.segment_count, prep_sw6.frames.len());
+        assert_eq!(
+            est_sw6.total_wire_bytes,
+            prep_sw6.frames.iter().map(|f| f.bytes.len()).sum::<usize>()
+        );
     }
 }
