@@ -4,6 +4,7 @@
 
 pub mod address_space;
 pub mod context_switch;
+pub mod elf_loader;
 pub mod entry_area;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
@@ -25,6 +26,13 @@ pub use context_switch::{
     ContextSwitchBackends, ContextSwitchError, CoreEntryStacks, GprBackend, MsrBackend,
     PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveBackend, XsaveConfig,
     IA32_FS_BASE_MSR, IA32_GS_BASE_MSR, IA32_KERNEL_GS_BASE_MSR,
+};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use elf_loader::enter_cpl3;
+pub use elf_loader::{
+    build_cpl3_entry_frame, decode_boot_info_page, encode_boot_info_page, load_elf_image,
+    stage_elf_into_ram, validate_elf64, Elf64Header, ElfError, LoadSegment, LoadedPartition,
+    PartitionRam, ValidatedElf, MAX_LOAD_SEGMENTS,
 };
 pub use lapic::*;
 pub use page_table::*;

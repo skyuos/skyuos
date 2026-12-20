@@ -267,7 +267,22 @@ _Pending._
 
 ## HV09
 
-_Pending._
+- Branch: `gemini/HV09-elf-loader`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs` (`HV08` carry-over):
+    - `AddressSpaceSet::verify_all_isolation` now checks `usize::from(space.partition_id()) == slot_idx` before invoking `verify_partition_isolation`.
+    - `verify_leaf_allowed` replaces `vaddr - dma_window_base` with `checked_sub`, returning `IsolationError::UnauthorizedPhysicalFrame` on underflow (e.g., if a caller passes a forged `dma_window_base > R_0.len`).
+    - Added unit tests `verify_all_isolation_rejects_slot_index_mismatch` and `verify_static_root_isolation_rejects_dma_window_base_underflow`.
+  - `crates/cvm-hv/src/elf_loader.rs` (explicitly re-exported from `crates/cvm-hv/src/lib.rs`, no glob; `#![no_std]`, zero heap):
+    - Pure safe ELF64 parser & validator (`validate_elf64` returning borrowed `ValidatedElf<'a>` with zero panics on untrusted bytes): checks magic `\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT` (both `e_ident` and `e_version`), `ET_EXEC`, `EM_X86_64`, `e_ehsize >= 64`, `e_phentsize >= 56`, `e_phnum > 0`, checked `e_phoff + e_phnum * e_phentsize <= len`, and canonical user `e_entry < USER_VA_LIMIT`.
+    - `PT_LOAD` validation (up to `MAX_LOAD_SEGMENTS = 16`, non-`PT_LOAD` skipped): rejects `W+X` (`PF_W | PF_X`), empty permission mask, `p_filesz > p_memsz`, `p_memsz == 0`, checked `p_offset + p_filesz <= len`, checked canonical `p_vaddr + p_memsz <= USER_VA_LIMIT` (and page-rounded `page_end <= USER_VA_LIMIT`), non-power-of-two `p_align`, `(p_vaddr ^ p_offset) & (p_align - 1) != 0`, 4 KiB page-range overlaps across segments, zero `PT_LOAD` segments, and `e_entry` outside an executable `PT_LOAD` segment.
+    - Host-testable `PartitionRam` trait, pure safe little-endian `encode_boot_info_page` / `decode_boot_info_page` (with compile-time `offset_of!(BootInfo, ...)` checks and `BootInfo::validate()`), `ValidatedElf::prot_for_kernel_page` for direct composition with `HV08`'s `PartitionAddressSpace::new_agent`, `stage_elf_into_ram`, and `load_elf_image` (validates `PT_LOAD` and `BootInfo` confinement inside `[KERNEL_TYPED_MEM]` with non-overlap against `VcpuSharedState` and segments, maps `PT_LOAD` pages with exact W^X `U/S = 1` flags and `BootInfo` strictly `R--`/`NX` via `HV03`'s `PageTableRoot::map_4k` with full rollback on error before mutating RAM, zero-fills each full mapped page range covering BSS and sub-page padding, copies `p_filesz`, and writes the encoded `BootInfo` page).
+    - `build_cpl3_entry_frame` constructs the initial `CPL3` `IretqFrame` (`CS = 0x23`, `SS = 0x1B`, `RFLAGS = 0x202`, 16-byte-aligned nonzero canonical `RSP < USER_VA_LIMIT`) and validates it through `HV06`'s `validate_iretq_frame`.
+    - Bare-metal `enter_cpl3(entry_frame)` delegates to `HV06`'s `iretq_resume` on the currently active `CR3` without attempting an unsafe `mov cr3; call` across unmapped `cvm-hv` `.text`.
+  - Host unit tests cover valid multi-segment ELF64 (`R-X` `.text`, `R--` `.rodata`, `RW-` `.data` + BSS spanning 2 pages with sub-page offset and `0xAA` poison verification), `PT_NOTE` skipping, exact W^X & read-only `BootInfo` PTE flags, `prot_for_kernel_page`, malformed headers, `p_filesz > p_memsz`, integer overflows in `p_offset + p_filesz` and `p_vaddr + p_memsz`, `W+X`, alignment, page overlaps, non-exec `e_entry`, `TooManySegments`, `EmptySegment`, `EmptySegmentPermissions`, kernel-range `p_vaddr`, `BootInfo` round-trip/overlaps/bounds, mapping quota rollback leaving RAM untouched, `stage_elf_into_ram`, and `build_cpl3_entry_frame`.
+- Gotchas:
+  - `cvm-hv` `.text` lives in the boot identity map (`hv_cr3[c]`), not in guest roots; therefore `enter_cpl3` delegates to `HV06`'s `iretq_resume` on the active `CR3` and does **not** switch `CR3` itself. Full `CR3` switch + `RDI = boot_info_va` + GPR scrubbing + `IRETQ` must execute from `ENTRY_AREA_TRAMPOLINE_VA` (wired with `HV10`'s context switch).
+  - `cvm-hv`'s QEMU boot smoke binary is unchanged so `scripts/run-qemu-hv.sh` continues to print `BOOT_BANNER`, `ENTRY_AREA_BANNER`, and `SYSCALL_BANNER` and exit `33`.
 
 ## HV10
 
