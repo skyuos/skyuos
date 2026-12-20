@@ -2643,6 +2643,86 @@ mod tests {
     }
 
     #[test]
+    fn reused_ephemeral_block_for_deadlist_node_stays_in_allocated() {
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0xAB; 32], 16).unwrap();
+
+        // TXG 1: write initial file block v1 and commit.
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file,
+            0,
+            &pattern_block(0x11),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let _c1 = pool.commit_txg(&mut io, 100, false, false).unwrap();
+        let v1_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: overwrite v1 twice in the same TXG.
+        // Overwrite #1 allocates lowest-LBA block `ephem_blk` and marks `v1_blk`
+        // (birth 1 <= snap 1) for Deadlist[s1].
+        // Overwrite #2 allocates a higher block and puts `ephem_blk` (birth 2 == curr_txg)
+        // in pending_freed, so Phase 1b returns `ephem_blk` via free_immediate right
+        // before Phase 1b' allocates the Deadlist[s1] leaf node at lowest LBA (`ephem_blk`).
+        pool.write_object_block(
+            &mut io,
+            file,
+            0,
+            &pattern_block(0x22),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let ephem_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.write_object_block(
+            &mut io,
+            file,
+            0,
+            &pattern_block(0x33),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let v3_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        assert_ne!(ephem_blk, v3_blk);
+
+        let c2 = pool.commit_txg(&mut io, 200, false, false).unwrap();
+        let ub2 = c2.uberblock.unwrap();
+        let dl_root = ub2.snapshots[0].deadlist_bp;
+        assert_eq!(
+            dl_root.offset_blocks, ephem_blk,
+            "expected Phase 1b' to reuse the lowest-LBA ephemeral block"
+        );
+        assert!(
+            c2.allocated.iter().any(|bp| {
+                bp.offset_blocks == ephem_blk && bp.obj_type == ObjectType::Deadlist.as_u8()
+            }),
+            "reused deadlist node block must remain in TxgCommitResult::allocated"
+        );
+        let dl = pool.read_snapshot_deadlist("s1", &mut io).unwrap();
+        assert!(dl.iter().any(|bp| bp.offset_blocks == v1_blk));
+    }
+
+    #[test]
     fn deadlist_error_display_and_error_trait() {
         let errs = [
             DeadlistError::BadMagic(*b"BADMAGIC"),
