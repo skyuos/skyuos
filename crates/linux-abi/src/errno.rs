@@ -4,6 +4,7 @@ use core::fmt;
 
 use frame_api::FrameError;
 use hv_abi::HvStatus;
+use snapfs_core::FsError;
 
 /// Linux x86-64 error numbers returned negated in `RAX` on syscall failure.
 #[repr(i32)]
@@ -144,6 +145,41 @@ impl From<FrameError> for Errno {
             | FrameError::InvalidRecord => Self::EINVAL,
             FrameError::NoMemory => Self::ENOMEM,
             FrameError::InvalidState => Self::EAGAIN,
+        }
+    }
+}
+
+impl From<FsError> for Errno {
+    /// Maps a [`FsError`] from `snapfs-core` to the matching Linux [`Errno`].
+    ///
+    /// Mapping:
+    /// - [`FsError::NotFound`] | [`FsError::StaleHandle`] → [`Errno::ENOENT`]
+    /// - [`FsError::AlreadyExists`] → [`Errno::EEXIST`]
+    /// - [`FsError::NotDirectory`] → [`Errno::ENOTDIR`]
+    /// - [`FsError::IsDirectory`] → [`Errno::EISDIR`]
+    /// - [`FsError::DirectoryNotEmpty`] → [`Errno::ENOTEMPTY`]
+    /// - [`FsError::InvalidArgument`] → [`Errno::EINVAL`]
+    /// - [`FsError::NameTooLong`] → [`Errno::ENAMETOOLONG`]
+    /// - [`FsError::NoSpace`] → [`Errno::ENOSPC`]
+    /// - [`FsError::VolumeFailed`] | [`FsError::Io`] | wrapped I/O or structural errors
+    ///   → [`Errno::EIO`]
+    fn from(err: FsError) -> Self {
+        match err {
+            FsError::NotFound | FsError::StaleHandle => Self::ENOENT,
+            FsError::AlreadyExists => Self::EEXIST,
+            FsError::NotDirectory => Self::ENOTDIR,
+            FsError::IsDirectory => Self::EISDIR,
+            FsError::DirectoryNotEmpty => Self::ENOTEMPTY,
+            FsError::InvalidArgument => Self::EINVAL,
+            FsError::NameTooLong => Self::ENAMETOOLONG,
+            FsError::NoSpace => Self::ENOSPC,
+            FsError::VolumeFailed
+            | FsError::Io(_)
+            | FsError::Txg(_)
+            | FsError::Dir(_)
+            | FsError::ObjSet(_)
+            | FsError::Tree(_)
+            | FsError::Cow(_) => Self::EIO,
         }
     }
 }

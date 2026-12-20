@@ -26,6 +26,8 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 /// Direct I/O / packet mode for pipes (`pipe2`).
 pub const O_DIRECT: u32 = 0o40000;
+/// Fail if the opened pathname is not a directory.
+pub const O_DIRECTORY: u32 = 0o200000;
 /// Set close-on-exec (`FD_CLOEXEC`) on the newly allocated descriptor slot.
 pub const O_CLOEXEC: u32 = 0o2000000;
 
@@ -77,6 +79,8 @@ impl OpenFlags {
     pub const NONBLOCK: Self = Self(O_NONBLOCK);
     /// Direct / packet mode (shared file status flag; used by `pipe2`).
     pub const DIRECT: Self = Self(O_DIRECT);
+    /// Require the opened path to be a directory (stripped on [`OpenFileDesc::new`]).
+    pub const DIRECTORY: Self = Self(O_DIRECTORY);
     /// Close-on-exec open flag (translated to [`FdFlags::CLOEXEC`] on the descriptor slot).
     pub const CLOEXEC: Self = Self(O_CLOEXEC);
 
@@ -87,8 +91,17 @@ impl OpenFlags {
     pub const OFD_FLAGS: Self = Self(O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT);
 
     /// All open flags defined in this module.
-    pub const ALL_VALID: Self =
-        Self(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_DIRECT | O_CLOEXEC);
+    pub const ALL_VALID: Self = Self(
+        O_ACCMODE
+            | O_CREAT
+            | O_EXCL
+            | O_TRUNC
+            | O_APPEND
+            | O_NONBLOCK
+            | O_DIRECT
+            | O_DIRECTORY
+            | O_CLOEXEC,
+    );
 
     /// Constructs [`OpenFlags`] if no bits outside [`Self::ALL_VALID`] are set.
     pub const fn from_bits(bits: u32) -> Option<Self> {
@@ -358,6 +371,10 @@ pub enum OfdKind {
     Pipe(ObjectId),
     /// Linux `eventfd` counter object managed by [`crate::eventfd::EventFdTable`].
     EventFd(ObjectId),
+    /// Regular file backed by a SnapFS [`snapfs_core::ObjHandle`].
+    File(snapfs_core::ObjHandle),
+    /// Directory backed by a SnapFS [`snapfs_core::ObjHandle`].
+    Dir(snapfs_core::ObjHandle),
     /// Opaque identifier referencing a backing kernel object managed outside [`FDTable`].
     Custom(ObjectId),
 }

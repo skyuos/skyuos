@@ -168,7 +168,23 @@ _Pending._
 
 ## LX06
 
-_Pending._
+- Branch: `gemini/LX06-file-syscalls`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`):
+  - `crates/linux-abi/Cargo.toml` (and `Cargo.lock`): Added workspace-internal dependency `snapfs-core = { path = "../snapfs-core" }` (zero new external crates).
+  - `crates/linux-abi/src/errno.rs`: Added `From<snapfs_core::FsError> for Errno` (`NotFound`/`StaleHandle` → `ENOENT`, `AlreadyExists` → `EEXIST`, `NotDirectory` → `ENOTDIR`, `IsDirectory` → `EISDIR`, `DirectoryNotEmpty` → `ENOTEMPTY`, `InvalidArgument` → `EINVAL`, `NameTooLong` → `ENAMETOOLONG`, `NoSpace` → `ENOSPC`, `VolumeFailed`/`Io`/wrapped errors → `EIO`).
+  - `crates/linux-abi/src/fd_table.rs`: Added `O_DIRECTORY` (`0o200000`), `OpenFlags::DIRECTORY` (included in `ALL_VALID`, stripped by `for_ofd()`), and typed `OfdKind::File(snapfs_core::ObjHandle)` / `OfdKind::Dir(snapfs_core::ObjHandle)`.
+  - `crates/linux-abi/src/syscall.rs`: Added `SYS_FSTAT (5)`, `SYS_LSEEK (8)`, `SYS_TRUNCATE (76)`, `SYS_FTRUNCATE (77)`, `SYS_RMDIR (84)`, `SYS_MKDIRAT (258)`, `SYS_UNLINKAT (263)`, `SYS_RENAMEAT (264)`, `SYS_RENAMEAT2 (316)`.
+  - `crates/linux-abi/src/file_syscalls.rs` (explicitly re-exported in `crates/linux-abi/src/lib.rs`):
+    - ABI constants: `AT_FDCWD`, `AT_SYMLINK_NOFOLLOW`, `AT_REMOVEDIR`, `AT_EMPTY_PATH`, `SEEK_SET`/`SEEK_CUR`/`SEEK_END`, `DT_UNKNOWN`/`DT_DIR`/`DT_REG`/`DT_LNK`, `RENAME_NOREPLACE`/`RENAME_EXCHANGE`/`RENAME_WHITEOUT`, `S_IFMT`/`S_IFREG`/`S_IFDIR`/`S_IFLNK`, `STATX_*` (`STATX_BASIC_STATS = 0x7ff`), `STATX_SIZE_BYTES (256)`, `STAT_SIZE_BYTES (144)`, `DIRENT64_HEADER_LEN (19)`, `MAX_IO_CHUNK (64 KiB)`.
+    - Wire structs & encoders: `StatxTimestamp`, `Statx` (`from_file_attr`, `to_le_bytes`), `LinuxStat` (`from_file_attr`, `to_le_bytes`), `dirent64_reclen`, `encode_dirent64` (19 B header + NUL-terminated name + 8 B alignment), `dir_entry_kind_to_dt`, `compose_posix_mode`.
+    - Mount/process context: `FsContext` (`new`, `from_fs`, `root`, `cwd`/`set_cwd`, `uid`/`gid`/`set_credentials`, `umask`/`set_umask`, `record_dir_parent`, `dir_parent_id`, `on_ofd_closed`, `tracked_dir_count`).
+    - Syscalls over generic `F: VerifiedFrame, S: FsOps`: `sys_openat` (handles `O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_APPEND`/`O_DIRECTORY`/`O_NONBLOCK`/`O_CLOEXEC`, umask, `EMFILE` unlink rollback), `sys_read_file` / `_with_preempt`, `sys_write_file` / `_with_preempt` (`O_APPEND` seeks to EOF and advances cursor), `sys_pread64` / `_with_preempt` & `sys_pwrite64` / `_with_preempt` (cursor untouched; POSIX offset semantics even with `O_APPEND`), `sys_readv_file` / `_with_preempt` & `sys_writev_file` / `_with_preempt` (reusing `console::IoVec`/`UIO_MAXIOV`), `sys_lseek` (`ESPIPE` on non-file/dir), `sys_fstat`, `sys_statx` (`AT_EMPTY_PATH`), `sys_getdents64` (emits synthetic `.`/`..` then sorted `FsOps::readdir` pages; `EINVAL` when buffer too small; cursor unchanged on `EFAULT`), `sys_fsync` / `sys_fdatasync`, `sys_mkdirat`, `sys_unlinkat` (`AT_REMOVEDIR`), `sys_renameat` / `sys_renameat2` (`RENAME_NOREPLACE`), `sys_ftruncate`, `sys_truncate`, `sys_close_file` (cleans up `FsContext::dir_parents` on last ref drop).
+  - Unit tests (8 tests in `file_syscalls::tests`) over real mounted `SnapFs<MemBlockIo>` + `MockFrame`: `openat` CRUD/flags/`O_CLOEXEC`/`EMFILE` rollback, `pread64`/`pwrite64`/`O_APPEND`/64 KiB chunk preemption, `readv`/`writev` partial & invalid `iovec`, `statx`/`fstat` wire layouts + `AT_EMPTY_PATH`, `getdents64` pagination/alignment/`EINVAL`/`EFAULT`/rewind/`dir_parents` cleanup, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`truncate`/`fsync` durability across reopen, `EIO` propagation + sticky volume failure, and `FsError` → `Errno` mapping.
+- Gotchas for `LX07`, `LX08`, `LX16`, `LX18`:
+  - `OfdKind::File(h)` and `OfdKind::Dir(h)` carry `snapfs_core::ObjHandle` (generation-checked); `LX07` can inspect `OfdKind::File(handle)` directly to load file pages via `FsOps::read`.
+  - `sys_pwrite64` follows POSIX (writes strictly at `offset` even if `O_APPEND` is set, never advancing `ofd.offset`).
+  - `sys_close_file` must be called on last-close of a directory OFD so `FsContext::dir_parents` does not retain stale `OfdId` entries across slab reuse; `LX16` (`chdir`/`fchdir`/`getcwd`) can reuse `FsContext::cwd`/`set_cwd` and `FsContext::dir_parent_id`.
+  - `LX18` (`init` end-to-end dispatch) should route `SYS_READ`/`SYS_WRITE`/`SYS_WRITEV`/`SYS_CLOSE` by inspecting `OfdKind` (console stdio vs pipe vs eventfd vs SnapFS `File`/`Dir`).
 
 ## LX07
 
