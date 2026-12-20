@@ -8,12 +8,16 @@ mod boot {
     use core::arch::global_asm;
     use core::panic::PanicInfo;
 
+    // Track linker.ld as a build input so edits trigger a rebuild and relink.
+    const _: &str = include_str!("../../linker.ld");
+
     // Xen PVH ELF note (`XEN_ELFNOTE_PHYS32_ENTRY = 18`) plus the 32-bit
     // protected-mode to 64-bit long-mode trampoline.
     //
     // Entry invariants per the PVH boot protocol:
     // - 32-bit flat protected mode (CR0.PE = 1, CR0.PG = 0)
     // - EBX holds the physical address of `hvm_start_info`
+    // - ESP is unspecified and must be initialized before any stack access
     // - Interrupts and direction flag are cleared (we enforce `cli; cld`)
     global_asm!(
         r#"
@@ -57,6 +61,10 @@ mod boot {
             shr ecx, 2
             xor eax, eax
             rep stosd
+
+            // PVH leaves ESP unspecified; establish the boot stack after clearing .bss
+            // and strictly before the first push below.
+            lea esp, [__boot_stack_top]
 
             // Identity-map the first 1 GiB using 512 x 2 MiB huge pages:
             //   PML4[0] -> PDPT (P | RW)

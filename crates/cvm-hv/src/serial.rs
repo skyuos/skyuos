@@ -46,8 +46,7 @@ pub struct SerialPort {
 
 impl SerialPort {
     /// Creates a handle for a 16550 UART rooted at I/O port `base`.
-    #[must_use]
-    pub const fn new(base: u16) -> Self {
+    const fn new(base: u16) -> Self {
         Self { base }
     }
 
