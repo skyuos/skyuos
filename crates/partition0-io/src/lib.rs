@@ -9,6 +9,7 @@ pub mod blk_backend;
 pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
+pub mod flush_group;
 pub mod identity;
 pub mod mock_kms;
 pub mod net_backend;
@@ -40,6 +41,10 @@ pub use device_ring::{
     need_event, ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector,
     P0FrameEventInjector, RawDesc, ValidatedDesc, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT,
     VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+pub use flush_group::{
+    merge_upstream_result, DeviceFlushGroup, FlushCompletion, FlushEpochPhase, FlushGroupError,
+    FlushGroupStats, FlushIssueOutcome, FlushWaiter,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
