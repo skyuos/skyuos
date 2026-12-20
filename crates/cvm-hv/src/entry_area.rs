@@ -610,7 +610,8 @@ impl Idt {
     }
 
     /// Populates all 256 vectors from `handlers`, assigning exact IST indices
-    /// to `#DB`, `#NMI`, `#DF`, `#MC`, `#VE`, and `#VC`.
+    /// to `#DB`, `#NMI`, `#DF`, `#MC`, `#VE`, and `#VC`. Any handler left as
+    /// `0` remains [`IdtEntry::MISSING`] rather than pointing at RIP `0x0`.
     #[must_use]
     pub const fn new_with_ist_handlers(handlers: &IstHandlers) -> Self {
         let mut entries = [IdtEntry::MISSING; IDT_ENTRIES];
@@ -622,12 +623,36 @@ impl Idt {
                 i += 1;
             }
         }
-        entries[VEC_DB] = IdtEntry::interrupt_gate(handlers.db, IST_DB);
-        entries[VEC_NMI] = IdtEntry::interrupt_gate(handlers.nmi, IST_NMI);
-        entries[VEC_DF] = IdtEntry::interrupt_gate(handlers.df, IST_DF);
-        entries[VEC_MC] = IdtEntry::interrupt_gate(handlers.mc, IST_MC);
-        entries[VEC_VE] = IdtEntry::interrupt_gate(handlers.ve, IST_VC_VE);
-        entries[VEC_VC] = IdtEntry::interrupt_gate(handlers.vc, IST_VC_VE);
+        entries[VEC_DB] = if handlers.db != 0 {
+            IdtEntry::interrupt_gate(handlers.db, IST_DB)
+        } else {
+            IdtEntry::MISSING
+        };
+        entries[VEC_NMI] = if handlers.nmi != 0 {
+            IdtEntry::interrupt_gate(handlers.nmi, IST_NMI)
+        } else {
+            IdtEntry::MISSING
+        };
+        entries[VEC_DF] = if handlers.df != 0 {
+            IdtEntry::interrupt_gate(handlers.df, IST_DF)
+        } else {
+            IdtEntry::MISSING
+        };
+        entries[VEC_MC] = if handlers.mc != 0 {
+            IdtEntry::interrupt_gate(handlers.mc, IST_MC)
+        } else {
+            IdtEntry::MISSING
+        };
+        entries[VEC_VE] = if handlers.ve != 0 {
+            IdtEntry::interrupt_gate(handlers.ve, IST_VC_VE)
+        } else {
+            IdtEntry::MISSING
+        };
+        entries[VEC_VC] = if handlers.vc != 0 {
+            IdtEntry::interrupt_gate(handlers.vc, IST_VC_VE)
+        } else {
+            IdtEntry::MISSING
+        };
         Self { entries }
     }
 
@@ -964,6 +989,8 @@ pub enum EntryAreaError {
         actual_writable: bool,
         actual_nx: bool,
     },
+    /// A sibling slot inside the entry-area `PDPT` or `PD` is unexpectedly present.
+    UnexpectedSiblingEntry { level: &'static str, index: usize },
 }
 
 /// Expected slot classification inside the single 2 MiB entry-area `PT`.
@@ -1014,6 +1041,7 @@ const fn expected_pt_slot(idx: usize) -> SlotExpectation {
 ///
 /// - `PML4[511]`, `PDPT[511]`, and `PD[0]` are present, non-huge, supervisor-only
 ///   (`U/S = 0`), `WRITABLE`, and `!NX` so leaf entries control effective R-X / R-- / RW-.
+/// - All sibling slots in the entry-area `PDPT` (`0..511`) and `PD` (`1..512`) are absent.
 /// - Trampoline (`+0x0000`) is `R-X` (`!writable && !nx`).
 /// - GDT/TSS (`+0x1000`) and IDT (`+0x2000`) are `R--` (`!writable && nx`).
 /// - `TrampolineMeta` (`+0x3000`) and all 6 stacks are `RW-` (`writable && nx`).
@@ -1030,11 +1058,31 @@ pub fn verify_entry_area_invariants<M: PageTableMemory>(
     let pml4e = PageTableEntry(mem.read_entry(root_hpa, ENTRY_AREA_PML4_INDEX));
     verify_parent_entry(pml4e, "PML4", EntryAreaError::MissingPml4Entry)?;
 
-    let pdpte = PageTableEntry(mem.read_entry(pml4e.addr(), ENTRY_AREA_PDPT_INDEX));
+    let pdpt_hpa = pml4e.addr();
+    let pdpte = PageTableEntry(mem.read_entry(pdpt_hpa, ENTRY_AREA_PDPT_INDEX));
     verify_parent_entry(pdpte, "PDPT", EntryAreaError::MissingPdptEntry)?;
+    for idx in 0..ENTRIES_PER_TABLE {
+        if idx != ENTRY_AREA_PDPT_INDEX
+            && PageTableEntry(mem.read_entry(pdpt_hpa, idx)).is_present()
+        {
+            return Err(EntryAreaError::UnexpectedSiblingEntry {
+                level: "PDPT",
+                index: idx,
+            });
+        }
+    }
 
-    let pde = PageTableEntry(mem.read_entry(pdpte.addr(), ENTRY_AREA_PD_INDEX));
+    let pd_hpa = pdpte.addr();
+    let pde = PageTableEntry(mem.read_entry(pd_hpa, ENTRY_AREA_PD_INDEX));
     verify_parent_entry(pde, "PD", EntryAreaError::MissingPdEntry)?;
+    for idx in 0..ENTRIES_PER_TABLE {
+        if idx != ENTRY_AREA_PD_INDEX && PageTableEntry(mem.read_entry(pd_hpa, idx)).is_present() {
+            return Err(EntryAreaError::UnexpectedSiblingEntry {
+                level: "PD",
+                index: idx,
+            });
+        }
+    }
 
     let pt_hpa = pde.addr();
     for idx in 0..ENTRIES_PER_TABLE {
@@ -1409,6 +1457,21 @@ mod tests {
         assert_eq!(idt.entries[14].offset(), handlers.default_handler);
         assert_eq!(idt.entries[14].ist, 0);
         assert_eq!(idt.entries[14].type_attr, 0x8E);
+
+        // Default (all-zero) handlers leave every entry MISSING rather than targeting RIP 0.
+        let empty_idt = Idt::new_with_ist_handlers(&IstHandlers::default());
+        assert_eq!(empty_idt, Idt::empty());
+        assert!(empty_idt.entries.iter().all(|&e| e == IdtEntry::MISSING));
+
+        // Zero IST handler stays MISSING even when default_handler is non-zero.
+        let partial = IstHandlers {
+            default_handler: 0xFFFF_FFFF_C000_0100,
+            mc: 0,
+            ..handlers
+        };
+        let partial_idt = Idt::new_with_ist_handlers(&partial);
+        assert_eq!(partial_idt.entries[VEC_MC], IdtEntry::MISSING);
+        assert_eq!(partial_idt.entries[VEC_DF].offset(), handlers.df);
     }
 
     #[test]
@@ -1629,6 +1692,27 @@ mod tests {
 
             mem.write_entry(table_hpa, idx, orig);
         }
+
+        // Plant present sibling entries in PDPT and PD.
+        mem.write_entry(pdpt, 0, encode_intermediate(0x0600_0000, false));
+        assert_eq!(
+            verify_entry_area_invariants(&mem, root),
+            Err(EntryAreaError::UnexpectedSiblingEntry {
+                level: "PDPT",
+                index: 0,
+            })
+        );
+        mem.write_entry(pdpt, 0, 0);
+
+        mem.write_entry(pd, 1, encode_intermediate(0x0600_0000, false));
+        assert_eq!(
+            verify_entry_area_invariants(&mem, root),
+            Err(EntryAreaError::UnexpectedSiblingEntry {
+                level: "PD",
+                index: 1,
+            })
+        );
+        mem.write_entry(pd, 1, 0);
 
         assert_eq!(verify_entry_area_invariants(&mem, root), Ok(()));
     }
