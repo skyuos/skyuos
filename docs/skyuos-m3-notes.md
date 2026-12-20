@@ -42,7 +42,18 @@ _Pending._
 
 ## IO15
 
-_Pending._
+- Branch: `gemini/IO15-console-drain`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/partition0-io/src/console_drain.rs`:
+    - Reuses `hv_abi::arena` constants (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `CONSOLE_RING_HEADER_LEN`, `ConsoleRingHeader` via `offset_of!`), defining `CONSOLE_RING_HEAD_OFFSET`, `CONSOLE_RING_TAIL_OFFSET`, `CONSOLE_RING_MASK`, `DEFAULT_CONSOLE_DRAIN_BUDGET` (`4096`), and `#[cfg(feature = "test-console")] CONSOLE_DRAIN_BUF_SIZE` (`4096`).
+    - `ConsoleDrainer` (`new`, `with_budget`, `per_agent_budget`, `drain_frame_agent`, `drain_agents`, `drain_all`; plus `#[cfg(feature = "test-console")]` `ConsoleSink`, `P0FrameConsoleSink`, `drain_agent_to_sink`, `drain_agents_to_sink`, `drain_all_to_sink`; and `#[cfg(not(feature = "test-console"))]` `drain_agent`).
+    - Validates `partition_id != 0` and `arena.len() >= CONSOLE_RING.end()`. Reads `head`/`tail` with `Acquire` ordering, checks wrapping delta `head.wrapping_sub(tail)` against `CONSOLE_RING_DATA_LEN` **before** clamping to `per_agent_budget`, and resets `tail = head` (`Release`) while returning `ConsoleDrainError::CorruptCursor` on hostile deltas (`> 32 KiB`).
+    - **Security invariant (§8):** Under `#[cfg(feature = "test-console")]`, copies at most 2 wrapped chunks per iteration into the fixed internal 4 KiB buffer (zero heap allocation), forwards tagged with `partition_id` via `ConsoleSink` / `P0Frame::console_write`, and advances `tail` (`Release`) only after the sink succeeds. Under `#[cfg(not(feature = "test-console"))]`, unconditionally discards bytes and advances `tail` (`Release`) without compiling any sink trait, staging buffer, or host-forwarding path, and without reading `CONSOLE_RING_DATA` into Partition 0 memory.
+    - Multi-agent sweeps (`drain_all`, `drain_agents`) return `ConsoleDrainSummary` and isolate per-agent corrupt cursor resets/errors so one hostile agent cannot starve siblings.
+  - `crates/partition0-io/src/lib.rs`: Adds `pub mod console_drain;` and explicit re-exports (`ConsoleSink`, `P0FrameConsoleSink`, and `CONSOLE_DRAIN_BUF_SIZE` gated behind `#[cfg(feature = "test-console")]`).
+- Gotchas:
+  - `drain_frame_agent` and `drain_all` re-borrow `frame` per step (reading chunk into `self.buf`, forwarding via `&mut frame.console_write`, then storing `tail`) so `P0Frame` callers need zero heap allocation and hit no borrow conflict between `agent_ids()`/`agent_arena()` and `console_write()`.
+  - `ConsoleDrainError::Sink` is also gated behind `#[cfg(feature = "test-console")]` so non-`test-console` builds expose no host-console error path.
 
 ## LX01
 

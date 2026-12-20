@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod blk_backend;
+pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
 pub mod identity;
@@ -23,6 +24,12 @@ pub use blk_backend::{
     VIRTIO_BLK_STATUS_LEN, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
+pub use console_drain::{
+    ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer, CONSOLE_RING_HEAD_OFFSET,
+    CONSOLE_RING_MASK, CONSOLE_RING_TAIL_OFFSET, DEFAULT_CONSOLE_DRAIN_BUDGET,
+};
+#[cfg(feature = "test-console")]
+pub use console_drain::{ConsoleSink, P0FrameConsoleSink, CONSOLE_DRAIN_BUF_SIZE};
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
     LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,
