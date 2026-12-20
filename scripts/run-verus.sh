@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/verify-versions.env"
 VERUS_FILES=(
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
+    "verify/verus/snapfs_pool_model.rs"
 )
 
 resolve_abs_path() {
