@@ -1,7 +1,11 @@
 //! Guest frame initialization and bare-metal entry glue (`ostd-hv`).
 //!
-//! Keeps `#[panic_handler]` out of this library crate so downstream tests and
-//! guest kernel binaries can link without symbol conflicts.
+//! Downstream guest kernel binaries (such as `LX18`) define their own
+//! `#[no_mangle] pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> !`
+//! and pass their Rust entry callback directly to `boot_with_entry`. Keeping
+//! both `_start` and `#[panic_handler]` out of this library crate avoids symbol
+//! conflicts across tests and guest binaries, and avoids any global mutable
+//! entry-hook state or function-pointer transmutation.
 
 use hv_abi::BootInfo;
 
@@ -38,45 +42,42 @@ pub fn init_from_boot_info(boot_info: &BootInfo) -> Result<OstdFrame, FrameBootE
     })
 }
 
-/// Function pointer type invoked by the bare-metal `_start` entry stub once
-/// [`BootInfo`] validation succeeds.
-pub type GuestEntryFn = fn(OstdFrame) -> !;
-
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-static GUEST_ENTRY: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
-/// Registers the guest kernel entry hook invoked by [`_start`] on bare metal.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub fn register_guest_entry(entry: GuestEntryFn) {
-    GUEST_ENTRY.store(entry as *mut (), core::sync::atomic::Ordering::Release);
+/// Validates `boot_info`, initializes [`OstdFrame`], and invokes `entry`.
+///
+/// If `boot_info` fails validation, returns the [`FrameBootError`] without
+/// invoking `entry`. This helper is pure safe Rust and testable on the host.
+pub fn boot_from_ref(
+    boot_info: &BootInfo,
+    entry: fn(&mut OstdFrame) -> Result<(), FrameBootError>,
+) -> Result<(), FrameBootError> {
+    let mut frame = init_from_boot_info(boot_info)?;
+    entry(&mut frame)
 }
 
-/// Bare-metal guest entry glue called with a pointer to the mapped [`BootInfo`] page.
+/// Function pointer type invoked by `boot_with_entry` once [`BootInfo`]
+/// validation succeeds on bare metal.
+pub type GuestEntryFn = fn(OstdFrame) -> !;
+
+/// Bare-metal guest boot helper invoked from a binary's own
+/// `#[no_mangle] pub extern "C" fn _start(boot_info_ptr: *const BootInfo) -> !`.
 ///
-/// Validates alignment and non-nullness, initializes [`OstdFrame`] via
-/// [`init_from_boot_info`], and transfers control to the hook registered via
-/// [`register_guest_entry`]. If `boot_info_ptr` is invalid or no hook is registered,
-/// yields indefinitely via [`crate::hypercalls::hv_poll_or_halt`].
+/// Validates alignment and non-nullness of `boot_info_ptr`, initializes
+/// [`OstdFrame`] via [`init_from_boot_info`], and transfers control directly to
+/// `entry`. If `boot_info_ptr` is null, misaligned, or fails validation, yields
+/// indefinitely via [`crate::hypercalls::hv_poll_or_halt`].
 ///
 /// # Safety
 ///
 /// If non-null and properly aligned, `boot_info_ptr` must point to a valid,
 /// initialized, readable [`BootInfo`] page for the duration of the initial read.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub unsafe extern "C" fn _start(boot_info_ptr: *const BootInfo) -> ! {
+pub unsafe fn boot_with_entry(boot_info_ptr: *const BootInfo, entry: GuestEntryFn) -> ! {
     if !boot_info_ptr.is_null() && boot_info_ptr.is_aligned() {
         // SAFETY: Caller guarantees a non-null, aligned `boot_info_ptr` references
         // a live, initialized, readable `BootInfo` page.
         let boot_info = unsafe { &*boot_info_ptr };
         if let Ok(frame) = init_from_boot_info(boot_info) {
-            let raw = GUEST_ENTRY.load(core::sync::atomic::Ordering::Acquire);
-            if !raw.is_null() {
-                // SAFETY: `raw` is only written by `register_guest_entry` from a
-                // valid `GuestEntryFn`.
-                let entry = unsafe { core::mem::transmute::<*mut (), GuestEntryFn>(raw) };
-                entry(frame);
-            }
+            entry(frame);
         }
     }
     idle_halt_loop()
@@ -92,11 +93,25 @@ fn idle_halt_loop() -> ! {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     use hv_abi::BootInfoError;
 
     use crate::layout::test_helpers::valid_boot_info;
 
     use super::*;
+
+    static ENTRY_CALLED: AtomicBool = AtomicBool::new(false);
+
+    fn record_entry(frame: &mut OstdFrame) -> Result<(), FrameBootError> {
+        ENTRY_CALLED.store(true, Ordering::SeqCst);
+        assert_eq!(frame.gpa_split().dma_arena().1, 16 * 1024 * 1024);
+        Ok(())
+    }
+
+    fn forbid_entry(_frame: &mut OstdFrame) -> Result<(), FrameBootError> {
+        panic!("entry callback must not run on invalid BootInfo");
+    }
 
     #[test]
     fn init_from_boot_info_succeeds_for_valid_page() {
@@ -128,6 +143,21 @@ mod tests {
         assert_eq!(
             init_from_boot_info(&bi),
             Err(FrameBootError::BootInfo(BootInfoError::BadVersion))
+        );
+    }
+
+    #[test]
+    fn boot_from_ref_invokes_entry_only_for_valid_boot_info() {
+        ENTRY_CALLED.store(false, Ordering::SeqCst);
+        let valid = valid_boot_info();
+        assert_eq!(boot_from_ref(&valid, record_entry), Ok(()));
+        assert!(ENTRY_CALLED.load(Ordering::SeqCst));
+
+        let mut invalid = valid_boot_info();
+        invalid.magic = 0;
+        assert_eq!(
+            boot_from_ref(&invalid, forbid_entry),
+            Err(FrameBootError::BootInfo(BootInfoError::BadMagic))
         );
     }
 }
