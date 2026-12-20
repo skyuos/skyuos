@@ -180,3 +180,8 @@ version = "0.1.0"
 [[package]]
 name = "virtio-guest"
 version = "0.1.0"
+dependencies = [
+ "frame-api",
+ "frame-mock",
+ "hv-abi",
+]
