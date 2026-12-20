@@ -3,9 +3,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod blk;
 pub mod event_idx;
 pub mod split_ring;
 
+pub use blk::{
+    map_blk_status, BlkTransport, VirtioBlk, VirtioBlkError, VirtioBlkReqHdr,
+    DEFAULT_BLK_SLOT_DATA_LEN, VIRTIO_BLK_MAX_SLOTS, VIRTIO_BLK_META_AREA_SIZE,
+    VIRTIO_BLK_META_SLOT_SIZE, VIRTIO_BLK_META_STATUS_OFFSET, VIRTIO_BLK_NOTIFY_MASK,
+    VIRTIO_BLK_REQ_HDR_SIZE, VIRTIO_BLK_SECTORS_PER_BLOCK, VIRTIO_BLK_SECTOR_SIZE,
+    VIRTIO_BLK_STATUS_SIZE, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 pub use event_idx::{need_event, HaltCheck};
 pub use split_ring::{
     negotiate_blk_features, negotiate_net_features, Desc, SplitRing, UsedElem, VirtioError,
