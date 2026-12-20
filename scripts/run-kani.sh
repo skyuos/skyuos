@@ -8,6 +8,7 @@ source "${SCRIPT_DIR}/verify-versions.env"
 
 KANI_PACKAGES=(
     "hv-abi"
+    "virtio-guest"
 )
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
