@@ -1091,7 +1091,7 @@ impl Pool {
     }
 
     #[inline]
-    fn ensure_clean(&self) -> Result<(), TxgError> {
+    pub(crate) fn ensure_clean(&self) -> Result<(), TxgError> {
         if self.state == VolumeState::Failed {
             Err(TxgError::VolumeFailed)
         } else {
@@ -1100,12 +1100,75 @@ impl Pool {
     }
 
     #[inline]
-    fn ensure_txg_writable(&self) -> Result<(), TxgError> {
+    pub(crate) fn ensure_txg_writable(&self) -> Result<(), TxgError> {
         if self.committed_txg.get() == u64::MAX {
             Err(TxgError::TxgOverflow)
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn read_dnode_unchecked(
+        &mut self,
+        io: &mut impl BlockIo,
+        id: crate::types::ObjectId,
+    ) -> Result<Dnode, TxgError> {
+        Ok(self
+            .objset
+            .get_dnode(id, io, &mut self.cache, &self.layout)?)
+    }
+
+    pub(crate) fn update_dnode(
+        &mut self,
+        io: &mut impl BlockIo,
+        handle: ObjHandle,
+        dnode: Dnode,
+    ) -> Result<(), TxgError> {
+        self.ensure_clean()?;
+        self.ensure_txg_writable()?;
+        if let Err(obj_err) =
+            self.objset
+                .update_dnode(handle, dnode, io, &mut self.cache, &self.layout)
+        {
+            let err = TxgError::ObjSet(obj_err);
+            if err.is_io_error() {
+                self.state = VolumeState::Failed;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn split_dir_read(&mut self) -> (&ObjSet, &mut BlockCache, &PoolLayout) {
+        (&self.objset, &mut self.cache, &self.layout)
+    }
+
+    pub(crate) fn split_cow_mut<'a, D: BlockIo>(
+        &'a mut self,
+        io: &'a mut D,
+        try_lz4: bool,
+    ) -> (&'a mut ObjSet, CowCtx<'a, D, PoolAllocator>) {
+        let ctx = CowCtx::new(
+            &self.layout,
+            self.curr_txg,
+            try_lz4,
+            io,
+            &mut self.cache,
+            &mut self.allocator,
+        );
+        (&mut self.objset, ctx)
+    }
+
+    pub(crate) fn record_cow_deltas(
+        &mut self,
+        allocated: Vec<BlkPtr>,
+        freed: Vec<BlkPtr>,
+    ) -> Result<(), TxgError> {
+        self.pending_allocated.extend(allocated);
+        for bp in freed {
+            self.record_freed(bp)?;
+        }
+        Ok(())
     }
 
     fn apply_cow_commit(
@@ -1133,7 +1196,7 @@ impl Pool {
         Ok(())
     }
 
-    fn rollback_same_txg_allocations(&mut self, allocated: &[BlkPtr]) {
+    pub(crate) fn rollback_same_txg_allocations(&mut self, allocated: &[BlkPtr]) {
         for bp in allocated {
             if !bp.is_hole() {
                 if let Ok(ext) = Extent::new(bp.offset_blocks, 1) {
