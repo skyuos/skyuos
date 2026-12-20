@@ -986,4 +986,74 @@ mod tests {
             Err(IntentLogError::InvalidTxg(Txg::ZERO))
         );
     }
+
+    #[test]
+    fn key_rotation_clears_stale_records_for_clean_wrapping_replay() {
+        let layout = tiny_layout(); // 8 blocks: [0..8)
+        let key_a = key(0x19);
+        let key_b = key(0x91);
+        let (mut io, mut pool, mut writer, _ub_a) = setup_pool_and_writer(layout, key_a, 1, 0);
+
+        // Pre-fill 6 blocks under key A: records 1..=6 occupy slots [0..6),
+        // leaving only slots [6, 7] empty.
+        let txg_a = pool.curr_txg();
+        let a_entries = [
+            LogAppendEntry::new(LogRecordKind::Write, b"a1"),
+            LogAppendEntry::new(LogRecordKind::Write, b"a2"),
+            LogAppendEntry::new(LogRecordKind::Write, b"a3"),
+            LogAppendEntry::new(LogRecordKind::Write, b"a4"),
+            LogAppendEntry::new(LogRecordKind::Write, b"a5"),
+            LogAppendEntry::new(LogRecordKind::Write, b"a6"),
+        ];
+        writer
+            .append_group(&mut pool, &mut io, txg_a, &a_entries)
+            .unwrap();
+        assert_eq!(writer.write_head_block(), 6);
+
+        // Checkpoint all key A records and rotate to key B (starting at slot 6).
+        writer.prepare_checkpoint(&mut pool).unwrap();
+        let ckpt = pool.commit_txg(&mut io, 2000, false, true).unwrap();
+        writer
+            .confirm_checkpoint(ckpt.uberblock.as_ref().unwrap())
+            .unwrap();
+        let ub_b = writer
+            .rotate_and_commit_log_key(&mut pool, &mut io, key_b, 3000, false)
+            .unwrap();
+        assert_eq!(ub_b.log_key, key_b);
+        assert_eq!(ub_b.log_replay_from, 7);
+        assert_eq!(ub_b.log_head_block, 6);
+
+        // Append a short wrapping prefix under key B (slots 6, 7, 0 — stopping
+        // well before old A slots 1..=5).
+        let txg_b = pool.curr_txg();
+        let b_entries = [
+            LogAppendEntry::new(LogRecordKind::Write, b"b7"),
+            LogAppendEntry::new(LogRecordKind::Write, b"b8"),
+            LogAppendEntry::new(LogRecordKind::Write, b"b9"),
+        ];
+        let AppendOutcome::Appended(gb) = writer
+            .append_group(&mut pool, &mut io, txg_b, &b_entries)
+            .unwrap()
+        else {
+            panic!("expected Appended");
+        };
+        assert!(gb.wrapped);
+        assert_eq!(writer.write_head_block(), 1);
+
+        // Replay must accept B's wrapping prefix and terminate cleanly at slot 1
+        // with EndOfLog (never hitting a stale key A record).
+        let replayed = replay_intent_log(&mut io, &layout, &ub_b).unwrap();
+        assert!(replayed.is_clean());
+        assert_eq!(replayed.stop_reason, ReplayStopReason::EndOfLog);
+        assert_eq!(
+            replayed.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![7, 8, 9]
+        );
+        assert_eq!(replayed.records[0].payload, b"b7");
+        assert_eq!(replayed.records[1].payload, b"b8");
+        assert_eq!(replayed.records[2].payload, b"b9");
+        assert_eq!(replayed.next_seq, 10);
+        assert_eq!(replayed.head_block, 1);
+        assert_eq!(replayed.replayed_blocks, 3);
+    }
 }
