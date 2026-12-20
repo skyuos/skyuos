@@ -3,6 +3,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod split_ring;
+
+pub use split_ring::*;
+
 #[cfg(test)]
 mod tests {
     #[test]
