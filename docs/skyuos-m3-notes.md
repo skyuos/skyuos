@@ -48,7 +48,16 @@ _Pending._
 
 ## LX02
 
-_Pending._
+- Branch: `gemini/LX02-frame-allocator`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero panics):
+  - `crates/linux-abi/src/frame_alloc.rs`: `PageFrame` (page-aligned `u64` GPA newtype with `new`, `gpa`, `From<PageFrame> for u64`, `Display`) and `FrameAllocator` over `[base_gpa, base_gpa + len)` (`[USER_AND_CACHE_UNTYPED]`, design §4.2).
+    - `FrameAllocator::new(base_gpa, len)` validates `PAGE_SIZE` alignment (`FrameError::Unaligned`), non-empty and non-overflowing range with page count fitting in `usize` (`FrameError::InvalidRange`), and uses `Vec::try_reserve_exact` (`FrameError::NoMemory`). `FrameAllocator::from_vm_space(space)` initializes from `VmSpaceOps::untyped_ram_range()`.
+    - `O(1)` LIFO free list (seeded in reverse so initial allocations ascend in GPA order) plus per-page `u32` reference counts with checked increment (`FrameError::InvalidState` on overflow or free page) and double-free rejection.
+    - Operations: `alloc()`, `alloc_zeroed(space)` (uses `VmSpaceOps::zero_untyped_page`; rolls frame back to free list on failure), `inc_ref(gpa) -> Result<u32, FrameError>`, `dec_ref(gpa) -> Result<bool, FrameError>`, `dec_ref_and_scrub(gpa, space)` (scrubs only on final ref drop; keeps refcount `1` if zeroing fails so unzeroed data is never reissued), `scrub_page(gpa, space)`, `ref_count(gpa)`, `is_allocated(gpa)`, `contains(gpa)`, `base_gpa()`, `end_gpa()`, `len_bytes()`, `total_pages()`, `free_pages()`, `used_pages()`.
+    - Unit tests cover alignment/range/overflow/empty init validation, `alloc` to `NoMemory` and reuse, refcount lifecycle / double-free / `inc_ref`-on-free / `u32::MAX` overflow, out-of-range and unaligned GPA checks, `alloc_zeroed` rollback and `dec_ref_and_scrub` fail-closed behavior, and `frame-mock` integration with stale-byte clearing.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod frame_alloc;` and re-exports `FrameAllocator` and `PageFrame`.
+- Gotchas:
+  - `dec_ref_and_scrub` intentionally calls `zero_untyped_page` *before* releasing the final reference; if the frame returns an error during scrubbing, the page stays allocated at refcount `1` (fail-closed) rather than re-entering the free list dirty.
 
 ## LX03
 
@@ -70,7 +79,7 @@ _Pending._
     - Unit tests covering ABI constant values, flag helpers, lowest-free-fd allocation + gap reuse + `EMFILE`, `EBADF` on negative/closed/out-of-range fds, `dup` shared OFD offset/status flags with cleared `FD_CLOEXEC`, `dup2` self-dup no-op vs atomic replacement (including same-OFD target), `dup3` validation + `O_CLOEXEC`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL` preserving access mode), `close` refcount drop, `close_on_exec` selective cleanup + OFD slot reuse, and custom generic handle type `H`.
   - `crates/linux-abi/src/lib.rs`: Added `pub mod fd_table;` and re-exports.
 - Gotchas:
-  - `FDTable::fcntl` checks `EBADF` before decoding `cmd`/`arg`; `F_DUPFD*` rejects negative or `i32`-overflowing `min_fd` with `Errno::EINVAL` and returns `Errno::EMFILE` when no free descriptor exists in `min_fd..max_fds` (including `min_fd >= max_fds`; if LTP later checks `F_DUPFD(RLIMIT_NOFILE) == EINVAL`, revisit there).
+  - `FDTable::fcntl` checks `EBADF` before decoding `cmd`/`arg`; `F_DUPFD*` rejects `min_fd < 0`, `i32`-overflowing `min_fd`, and `min_fd >= max_fds` with `Errno::EINVAL` (Linux spec), reserving `Errno::EMFILE` strictly for an in-range search with no free descriptor `< max_fds`.
   - `F_SETFL` mutates only `OpenFlags::STATUS_FLAGS` (`O_APPEND | O_NONBLOCK`), preserving access mode and non-status bits; `F_SETFD` truncates to `FD_CLOEXEC`.
   - `dup2(oldfd, newfd)` is a strict no-op preserving `FD_CLOEXEC` when `oldfd == newfd` and open; `dup3` checks `oldfd == newfd` and unknown flags (`!O_CLOEXEC`) first with `EINVAL`.
   - Callers needing to flush/release backing resources when `dup2`/`dup3` replaces an open `newfd` whose refcount hits `0` should use `dup2_replacing` / `dup3_replacing`.

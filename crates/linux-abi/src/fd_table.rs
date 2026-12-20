@@ -609,15 +609,15 @@ impl<H> FDTable<H> {
     ///   preserving access mode and other non-status bits.
     ///
     /// Returns [`Errno::EBADF`] if `fd` is invalid/closed, [`Errno::EINVAL`] for unknown commands
-    /// or negative/out-of-range `min_fd` in `F_DUPFD*`, and [`Errno::EMFILE`] if no descriptor
-    /// `>= min_fd` and `< max_fds` is available.
+    /// or `min_fd < 0` / `min_fd >= max_fds` (or `i32` overflow) in `F_DUPFD*`, and
+    /// [`Errno::EMFILE`] when an in-range `min_fd` has no free descriptor `< max_fds`.
     pub fn fcntl(&mut self, fd: i32, cmd: i32, arg: u64) -> Result<u64, Errno> {
         // Validate `fd` first, matching Linux `fdget_raw(fd)` ordering.
         let slot = self.slot(fd)?;
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 let min_fd = i32::try_from(arg as i64).map_err(|_| Errno::EINVAL)?;
-                if min_fd < 0 {
+                if min_fd < 0 || (min_fd as usize) >= self.max_fds {
                     return Err(Errno::EINVAL);
                 }
                 let fd_flags = if cmd == F_DUPFD_CLOEXEC {
@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(table.fcntl(fd5, F_GETFD, 0).unwrap(), u64::from(FD_CLOEXEC));
         assert_eq!(table.fcntl(fd4, F_GETFD, 0).unwrap(), 0);
 
-        // F_DUPFD* rejects negative and overflowing min_fd with EINVAL.
+        // F_DUPFD* rejects negative, overflowing, and >= max_fds min_fd with EINVAL.
         assert_eq!(
             table.fcntl(fd0, F_DUPFD, (-1i64) as u64),
             Err(Errno::EINVAL)
@@ -1167,13 +1167,16 @@ mod tests {
             table.fcntl(fd0, F_DUPFD, u64::from(u32::MAX)),
             Err(Errno::EINVAL)
         );
+        assert_eq!(table.fcntl(fd0, F_DUPFD, 8), Err(Errno::EINVAL));
+        assert_eq!(table.fcntl(fd0, F_DUPFD_CLOEXEC, 8), Err(Errno::EINVAL));
+        assert_eq!(table.fcntl(fd0, F_DUPFD, 99), Err(Errno::EINVAL));
 
-        // F_DUPFD* returns EMFILE when no free fd >= min_fd exists < max_fds.
+        // F_DUPFD* returns EMFILE when an in-range search finds no free fd < max_fds.
         let fd6 = table.fcntl(fd0, F_DUPFD, 6).unwrap() as i32;
         let fd7 = table.fcntl(fd0, F_DUPFD, 6).unwrap() as i32;
         assert_eq!((fd6, fd7), (6, 7));
         assert_eq!(table.fcntl(fd0, F_DUPFD, 6), Err(Errno::EMFILE));
-        assert_eq!(table.fcntl(fd0, F_DUPFD_CLOEXEC, 8), Err(Errno::EMFILE));
+        assert_eq!(table.fcntl(fd0, F_DUPFD_CLOEXEC, 7), Err(Errno::EMFILE));
 
         // F_SETFD updates only the targeted slot and truncates unknown bits.
         assert_eq!(table.fcntl(fd4, F_SETFD, 0xFF).unwrap(), 0);
@@ -1316,5 +1319,66 @@ mod tests {
             table.close(p).unwrap().unwrap().flags,
             OpenFlags::WRONLY | OpenFlags::NONBLOCK
         );
+    }
+
+    #[test]
+    fn fcntl_dupfd_min_fd_bounds_return_einval() {
+        let mut table: FDTable = FDTable::new(4);
+        let fd0 = table
+            .alloc(
+                OpenFileDesc::new(OfdKind::Stdin, OpenFlags::RDONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        assert_eq!(fd0, 0);
+
+        for cmd in [F_DUPFD, F_DUPFD_CLOEXEC] {
+            assert_eq!(table.fcntl(fd0, cmd, (-1i64) as u64), Err(Errno::EINVAL));
+            assert_eq!(
+                table.fcntl(fd0, cmd, u64::from(u32::MAX)),
+                Err(Errno::EINVAL)
+            );
+            // Exact boundary min_fd == max_fds and above must return EINVAL (Linux spec).
+            assert_eq!(table.fcntl(fd0, cmd, 4), Err(Errno::EINVAL));
+            assert_eq!(table.fcntl(fd0, cmd, 5), Err(Errno::EINVAL));
+            assert_eq!(table.fcntl(fd0, cmd, i32::MAX as u64), Err(Errno::EINVAL));
+        }
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn fcntl_dupfd_full_table_returns_emfile() {
+        let mut table: FDTable = FDTable::new(4);
+        let fd0 = table
+            .alloc(
+                OpenFileDesc::new(OfdKind::Stdin, OpenFlags::RDONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        let fd1 = table
+            .alloc(
+                OpenFileDesc::new(OfdKind::Stdout, OpenFlags::WRONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        let fd2 = table
+            .alloc(
+                OpenFileDesc::new(OfdKind::Stderr, OpenFlags::WRONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        let fd3 = table
+            .alloc(
+                OpenFileDesc::new(OfdKind::Custom(ObjectId::new(9)), OpenFlags::RDWR),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        assert_eq!((fd0, fd1, fd2, fd3), (0, 1, 2, 3));
+
+        for cmd in [F_DUPFD, F_DUPFD_CLOEXEC] {
+            assert_eq!(table.fcntl(fd0, cmd, 0), Err(Errno::EMFILE));
+            assert_eq!(table.fcntl(fd0, cmd, 3), Err(Errno::EMFILE));
+        }
+        assert_eq!(table.ofd_refcount(fd0).unwrap(), 1);
     }
 }
