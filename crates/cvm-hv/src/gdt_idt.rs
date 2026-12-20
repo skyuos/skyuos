@@ -64,6 +64,22 @@ pub unsafe fn write_cr3(cr3: u64) {
     );
 }
 
+/// Reads the current `CR2` register value (faulting linear address on `#PF`).
+///
+/// # Safety
+///
+/// Caller must run at CPL0.
+#[must_use]
+pub unsafe fn read_cr2() -> u64 {
+    let cr2: u64;
+    core::arch::asm!(
+        "mov {}, cr2",
+        out(reg) cr2,
+        options(nomem, nostack, preserves_flags),
+    );
+    cr2
+}
+
 /// Loads `GDTR` from `ptr`.
 ///
 /// # Safety

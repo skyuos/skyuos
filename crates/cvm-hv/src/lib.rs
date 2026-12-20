@@ -3,11 +3,14 @@
 #![no_std]
 
 pub mod address_space;
+pub mod context_switch;
 pub mod elf_loader;
 pub mod entry_area;
+pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
 pub mod lapic;
+pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
 pub mod serial;
@@ -20,6 +23,12 @@ pub use address_space::{
     KernelTypedProtLayout, P0ProtLayout, PartitionAddressSpace, StaticRootExpectation,
     USER_ASID_SLOTS, USER_PML4_ENTRIES,
 };
+pub use context_switch::{
+    scrub_entry_and_ist_stacks, scrub_raw_region, scrub_slice_volatile, switch_partition_context,
+    ContextSwitchBackends, ContextSwitchError, CoreEntryStacks, GprBackend, MsrBackend,
+    PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveBackend, XsaveConfig,
+    IA32_FS_BASE_MSR, IA32_GS_BASE_MSR, IA32_KERNEL_GS_BASE_MSR,
+};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use elf_loader::enter_cpl3;
 pub use elf_loader::{
@@ -28,6 +37,12 @@ pub use elf_loader::{
     PartitionRam, ValidatedElf, MAX_LOAD_SEGMENTS,
 };
 pub use lapic::*;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use mmu_map::HardwareInvpcid;
+pub use mmu_map::{
+    mmu_map, mmu_map_progress, validate_user_prot_bits, InvpcidDescriptor, InvpcidKind,
+    TlbInvalidator, PCID_MASK,
+};
 pub use page_table::*;
 pub use smp::*;
 

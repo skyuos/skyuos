@@ -131,7 +131,25 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## VG04
 
-_Pending._
+- Branch: `gemini/VG04-net-driver`
+- Scope:
+  - `crates/virtio-guest/src/net.rs` (explicitly re-exported from `crates/virtio-guest/src/lib.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, no `Cargo.toml`/`Cargo.lock` or `split_ring.rs`/`event_idx.rs` changes):
+    - Re-exports `negotiate_net_features`, `REQUIRED_COMMON_FEATURES`, `REQUIRED_NET_FEATURES`, `VIRTIO_F_VERSION_1`, `VIRTIO_RING_F_EVENT_IDX`, and the four offload bits pinned by design §5 (`VIRTIO_NET_F_CSUM`, `VIRTIO_NET_F_GUEST_CSUM`, `VIRTIO_NET_F_HOST_TSO4`, `VIRTIO_NET_F_GUEST_TSO4`); adds `REQUIRED_NET_OFFLOAD_FEATURES`.
+    - Virtio 1.2 §5.1.6 constants: `VIRTIO_NET_HDR_LEN = 12`, `VIRTIO_NET_HDR_F_{NEEDS_CSUM,DATA_VALID,RSC_INFO}`, `VIRTIO_NET_HDR_GSO_{NONE,TCPV4,UDP,TCPV6,UDP_L4,ECN}`, `NET_TOKEN_BUF_SIZE = 65_536`, `NET_MAX_PAYLOAD_LEN = 65_524`, `NET_RX_SLOTS = 96`, `NET_TX_SLOTS = 96`, and `MIN_IPV4_TCP_HDR_LEN = 40`.
+    - `VirtioNetHdr`: pure-safe LE `encode`/`encode_into`/`decode_array`/`decode` plus `validate_tx` and `validate_rx` enforcing pinned-profile flags (no `RSC_INFO`, no unknown bits, no `NEEDS_CSUM | DATA_VALID`, no `DATA_VALID` on Tx), `gso_type` strictly in `{NONE, TCPV4}` (rejecting `UDP`/`TCPV6`/`UDP_L4`/`ECN`), `num_buffers` (`0` on Tx, `<= 1` on Rx without `MRG_RXBUF`), `hdr_len` (`40..=payload_len` for `GSO_TCPV4`, `<= payload_len` for `GSO_NONE`), `gso_size`, and overflow-safe `csum_start`/`csum_offset` bounds.
+    - Non-`Clone` `NetTokenPool` (`SlotState::{Free, Allocated, InFlight}`, `slot_gen: [u64; 256]`, `desc_to_slot` map, `alloc`/`mark_in_flight`/`complete_desc`/`slot_generation`/`release`/`reset`) guaranteeing zero reuse of in-flight 64 KiB DMA slots until `pop_used` completes them and invalidating tokens across reallocations and `reset()`.
+    - Linear `RxToken` (neither `Clone` nor `Copy`, private fields with read-only `slot()`/`generation()`/`dma_offset()`/`header()`/`payload_len()` accessors, `compile_fail` reuse-after-release doctest); `TxSubmission` is informational metadata only.
+    - Non-`Clone` `VirtioNetDevice` (`init_default` over `VIRTIO_NET_{RX,TX}_{RING,DATA}`, generic `init` checking strict feature negotiation + pairwise non-overlap + DMA bounds, `reset` checking DMA bounds upfront):
+      - `fill_rx` pre-posts all free 64 KiB writable descriptors and checks `EVENT_IDX` once.
+      - `poll_rx_token` / `read_rx_payload` / `release_rx_token` / `repost_rx_token` and copy-out `poll_rx`: validate `used.len` (`12..=65_536`) and `VirtioNetHdr::validate_rx`, immediately freeing descriptor + slot on malformed `used.len`, bad header, or undersized caller buffer (zero leak). `verify_rx_token` checks `SlotState::Allocated`, per-slot generation, and `dma_offset` before read/release/repost; `post_rx_slot_no_notify` also verifies `SlotState::Allocated` before allocating or publishing a descriptor.
+      - `submit_tx` validates header + `<= 64 KiB` total frame length, writes header + payload into a free Tx slot, publishes a single device-readable descriptor, marks the slot `InFlight` immediately after `push_avail` commits `avail.idx`, and executes `publish_avail_and_should_notify` (with `flush_rx_notify`/`flush_tx_notify` retry helpers).
+      - `reclaim_tx_one` / `reclaim_tx` free completed Tx descriptors and release their slots.
+      - `recheck_rx_before_halt` / `recheck_tx_before_halt` delegate to `VG02`'s `recheck_used_event_before_halt` (`arm_used_event` → `SeqCst` → `Acquire` load `used.idx`).
+    - `NetError` (including `StaleToken`) implementing `From<VirtioError>`, `From<FrameError>`, `Display`, and `core::error::Error`.
+  - Unit tests in `net::tests` (8 tests + 1 `compile_fail` doctest) over `frame_mock::MockDmaRegion` and a `SpyDma` fence-injection wrapper covering feature negotiation of all four offload bits + region overlap rejection, `VirtioNetHdr` round-trip and validation rejections, 64 KiB Rx pre-post/receive/repost, malformed short/oversized `used.len` + invalid header + undersized destination zero-leak handling, 64 KiB Tx submit + `EVENT_IDX` barrier order + notification suppression + oversized rejection + in-flight slot protection + `flush_tx_notify` retry on `avail_event` load error, `recheck_rx_before_halt` mid-barrier completion race, `reset` / error formatting, and `RxToken` state/generation guards across `Free`, `InFlight`, reallocation, and `reset()`.
+- Gotchas:
+  - `Option::and_then` is not stable in `const fn` on `rustc 1.100.1`; `validate_gso_and_csum` uses nested `match` on `checked_add`.
+  - `submit_tx` transitions the slot to `InFlight` immediately after `push_avail` and before `publish_avail_and_should_notify` so an `avail_event` load error leaves ownership accurate; callers retry the notify check with `flush_tx_notify`.
 
 ## HV01
 
@@ -254,7 +272,21 @@ _Pending._
 
 ## HV07
 
-_Pending._
+- Branch: `gemini/HV07-exception-ist-handlers`
+- Scope:
+  - `crates/cvm-hv/src/exceptions.rs` (exported as `pub mod exceptions;` from `crates/cvm-hv/src/lib.rs`):
+    - Typed exception model covering all architectural vectors `0..=31`: `ExceptionVector` (round-trip `from_u8`, mnemonics, architectural error-code bitmap `0x6022_7D00` matching `#DF`/`#TS`/`#NP`/`#SS`/`#GP`/`#PF`/`#AC`/`#CP`/`#VC`/`#SX`, `class()`, `ist_index()`, `is_fatal_abort()`, `captures_cr2()`), `ExceptionClass` (`Fault`/`Trap`/`Abort`/`Interrupt`/`Reserved`), `ExceptionOrigin` (`User`/`Supervisor`), `HardwareExceptionFrame` (48 B), `ExceptionFrame` (80 B, 16-byte multiple), and `ExceptionAction` (`DeliverToPartition`, `AdvanceRip`, `FatalHvPanic`, `Halt`).
+    - Pure host-testable policy router (`route_exception_with_origin` / `route_exception`): routes user-mode architectural faults/traps (`#DE`, `#DB`, `#BP`, `#OF`, `#BR`, `#UD`, `#NM`, `#CSO`, `#TS`, `#NP`, `#SS`, `#GP`, `#PF` with `CR2` capture, `#MF`, `#AC`, `#XM`, `#CP`, `#SX`) to `DeliverToPartition`, fails closed on `cs` vs `from_user` mismatch, routes `#DF`/`#MC`/reserved/`#NMI`/`#VE`/`#VC`/`#HV` and all supervisor-origin unexpected faults to `FatalHvPanic` (never leaking supervisor state to a guest), and validates `AdvanceRip` targets per §3.3 safe return (`validate_advance_rip`).
+    - `ExceptionIdtHandlers` (exposed for `HV05` AP cores and `HV11`), `build_core_idt`, `verify_exception_idt`, and `verify_entry_area_exception_idt`: enforces `P=1`, `DPL=0` (so `INT n` from CPL3 triggers `#GP`), `S=0`, `Type=0xE` (64-bit interrupt gate clearing `IF`), `selector = HV_CODE64_SELECTOR`, zero reserved field, exact `HV04` IST indices (`#NMI = IST1`, `#DB = IST2`, `#DF = IST3`, `#MC = IST4`, `#VE/#VC = IST5`), and handler placement inside `[ENTRY_AREA_TRAMPOLINE_VA, ENTRY_AREA_TRAMPOLINE_VA + PAGE_SIZE)`.
+    - Optional runtime `ExceptionHook` (`register_exception_hook` / `clear_exception_hook` / `resolve_exception`) and C-ABI `cvm_hv_exception_dispatch(vector, error_code, copied_frame_ptr, saved_cr3, from_user) -> u64`. Returns `STUB_ACTION_RESUME` (`1`) only for a validated `AdvanceRip`; fatal/unhandled exceptions log diagnostics and exit/halt without restoring caller `CR3`.
+    - Bare-metal position-independent `global_asm!` stub blob (contiguous so `install_exception_stubs` copies it into `ENTRY_AREA_TRAMPOLINE_VA + 0x800` leaving `HV06`'s `SYSCALL` trampoline at `[0..0x800)` untouched, using fixed 16-byte stride for vectors `0..=31`, no edits to `entry_area.rs` or `syscall.rs`). Implements the strict §3.3 entry sequence: normalizes error codes (synthetic `0` for no-error vectors), saves all 15 GPRs, unconditionally saves caller `CR3` and loads `hv_cr3[c]` via `ENTRY_AREA_META_VA` abs32 addressing (never branching on `CS & 3` so `#NMI` / deferred `#DB` in the `SYSCALL` prologue still switches `CR3`, zero `SWAPGS`/`CPUID`/MSR/MMIO), captures `CR2` only for `#PF`, selects private stack safely (`select_private_frame_slot`: always `hv_stack_top` on guest `CR3` or `#DF`/`#MC`, nests below interrupted `RSP` within 48 KiB on live `hv_cr3`), copies the full 80-byte `ExceptionFrame` onto the private stack strictly before calling Rust, and restores caller `CR3` + updates `RIP` (for `AdvanceRip`) only on `STUB_ACTION_RESUME`.
+  - `crates/cvm-hv/src/gdt_idt.rs`: added bare-metal `unsafe fn read_cr2() -> u64`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: installs `HV07` exception stubs right after `syscall::install_trampoline`, builds core 0's IDT via `build_core_idt(&exc_handlers, stub_va)`, and verifies it with `verify_entry_area_exception_idt`.
+  - Host unit tests (10 tests in `exceptions::tests`, 61 total in `cvm-hv`): vector round-trip & classification (`0..=31`), error-code bitmap (`0x6022_7D00`), `HV04` IST slot assignments, IDT builder & `DPL=0`/type/IST/selector/entry-area validation, user fault routing + `#PF` `CR2` capture, supervisor/`#DF`/`#MC`/`#NMI`/mismatch fail-closed panic policy, exact frame layout/alignment/`#DF` error-code offsets, `CR3` save/restore & private-stack nesting contract, `AdvanceRip` validation + hook dispatch, and entry-area stub table layout.
+- Gotchas:
+  - Exception stubs are emitted as a single contiguous `global_asm!` section (mirroring `HV06`'s `syscall.rs`) rather than separate Rust `naked_asm` functions so `install_exception_stubs` can pack all 32 stubs + common handler + indirect dispatch slot into `[0x800..0x1000)` of the single 4 KiB `ENTRY_AREA_TRAMPOLINE_VA` page (`U/S = 0`, `R-X`) without modifying `entry_area.rs` or `syscall.rs`.
+  - Never branch on `CS & 3` before saving/switching `CR3` in the IST prologue; only the Rust policy router inspects `ExceptionOrigin` after `CR3` is switched to `hv_cr3[c]` and the frame is copied.
+  - Because `HV07`'s stubs run from `ENTRY_AREA_TRAMPOLINE_VA` and use `hv_cr3[c]`'s private stack, `HV05` AP cores and `HV11` can install identical IDTs by calling `install_exception_stubs` after `syscall::install_trampoline` and passing the returned `ExceptionIdtHandlers` to `build_core_idt`.
 
 ## HV08
 
@@ -298,7 +330,21 @@ _Pending._
 
 ## HV10
 
-_Pending._
+- Branch: `gemini/HV10-context-switch`
+- Scope:
+  - `crates/cvm-hv/src/context_switch.rs` (explicitly re-exported in `crates/cvm-hv/src/lib.rs`; `cvm-hv.rs`, `lapic.rs`, `smp.rs`, `address_space.rs`, and `gdt_idt.rs` untouched):
+    - `ContextSwitchError` (implementing `Display`, `core::error::Error`, `From<ContextSwitchError> for HvStatus` -> `HvStatus::Einval`).
+    - `SavedGprs` (`#[repr(C)]`, 144 B: `rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..=r15, rsp, rip, rflags`, `GPR_OFF_*` offsets via `offset_of!`), `from_user_regs`/`to_user_regs`/`From<UserRegs>` conversion against `hv_abi::UserRegs`, `validate_iretq_return`/`validate_sysret_return` delegating to `HV06`, and `GprBackend` trait seam.
+    - `SegmentBases` (`fs_base`, `gs_base`, `kernel_gs_base`) with architectural MSR constants (`IA32_FS_BASE_MSR = 0xC000_0100`, `IA32_GS_BASE_MSR = 0xC000_0101`, `IA32_KERNEL_GS_BASE_MSR = 0xC000_0102`), `validate_canonical` (rejects non-canonical hole `0x0000_8000_0000_0000..=0xFFFF_7FFF_FFFF_FFFF`), `validate_user` (additionally rejects supervisor addresses `>= USER_VA_LIMIT` since agent partitions and Partition 0 run in CPL3 below `2^47`), `MsrBackend` trait seam, and `save`/`restore`/`restore_user` (no partial MSR writes on validation failure).
+    - `XsaveConfig` + 64-byte aligned `XsaveArea` (`XSAVE_MAX_AREA_SIZE = 4096`, standard uncompacted format `xcomp_bv == 0`), validating `XCR0` (`X87|SSE` mandatory, strict subset of `XCR0_SUPPORTED_MASK` rejecting MPX/PKRU/AMX/reserved bits, all-or-none AVX-512 with AVX), 64-byte alignment, area size (`>= 576`/`832`/`2688` B, `<= 4096` B, 64-byte multiple), `MXCSR_MASK` (normalizing `0` to `0x0000_FFBF`), `xstate_bv` subset of `xcr0_mask`, `xcomp_bv == 0`, 48 zero reserved header bytes, and `MXCSR` reserved bits. `XsaveArea::new_clean`/`new_init` initialize `FCW = 0x037F`, `MXCSR = 0x1F80`, and `xstate_bv = X87 | SSE` with all extended state zeroed so fresh partitions never leak prior tenant FP/SIMD/AVX state.
+    - Mandatory §3.3 stack scrubbing: `CoreEntryStacks` (entry + `IST1..=IST4` `#NMI`/`#DB`/`#DF`/`#MC` + optional `IST5` `#VC`/`#VE`), `scrub_slice_volatile` (aligned `u64` bulk volatile writes with byte head/tail + `compiler_fence(Ordering::SeqCst)`), `unsafe scrub_raw_region`, and `scrub_entry_and_ist_stacks`. Reuses `HV04` `STACK_SIZE` and `OFF_*_STACK` offsets (`ENTRY_AREA_CORE_STACK_OFFSETS`).
+    - `PartitionContext` (`new_clean`, `new_user_entry` validating `rip`/`rflags` via `validate_iretq_return()` and `rsp` via `is_canonical_user_va`) + `ContextSwitchBackends` + `switch_partition_context`: (1) saves outgoing GPRs, segment bases, and `XSAVE`; (2) unconditionally scrubs entry and IST stacks (even on save/validation errors); (3) validates incoming `segment_bases` and `xsave` completely before touching CPU state; (4) restores incoming `XSAVE`, segment bases, and GPRs.
+    - Bare-metal `x86_64-unknown-none` `arch` module: `HardwareMsrBackend` (allowlisted to the 3 segment-base MSRs + canonical check before `wrmsr`), REX.W `xsave64`/`xsaveopt64`/`xrstor64` wrappers (preserving full 64-bit x87 `FIP`/`FDP` pointers), `HardwareXsaveBackend`, and `iretq_restore_gprs` (validates CPL3 `IretqFrame`, stages 5-qword frame, restores all 15 non-`RSP` GPRs, and executes `iretq` in one asm tail).
+  - Unit tests cover `SavedGprs` layout/`UserRegs` round-trip/validation, `SegmentBases` save/restore and non-canonical/upper-half rejection with no partial writes, `XsaveArea` 64-byte alignment/init `MXCSR = 0x1F80`/`XsaveConfig` validation (including MPX/PKRU/AMX rejection), malformed `xstate_bv`/`xcomp_bv`/reserved-header/`MXCSR` rejection, `new_user_entry` invalid `rip`/`rsp`/`rflags` rejection, `scrub_entry_and_ist_stacks` full-byte zeroing + unaligned edges + `scrub_raw_region` checks, exact `switch_partition_context` ordering, full A -> B -> A round-trip isolation (including AVX bytes), error-path scrubbing with unclobbered CPU state, and `ContextSwitchError` formatting/`HvStatus::Einval` mapping.
+- Gotchas:
+  - Never use `XSAVEOPT` on a freshly zeroed or foreign buffer: hardware may elide writing unmodified components. Only use it on a partition's own previously restored `XsaveArea`.
+  - `switch_partition_context` intentionally runs in Ring-0 Rust over backend traits; `HV11`/`HV14` perform the cross-partition `CR3` switch (no PCID no-flush) and call `iretq_restore_gprs` (or trampoline asm tail) inside `ENTRY_AREA_TRAMPOLINE_VA`, and must never scrub the stack they are currently executing on.
+  - Note: on bare metal, `iretq_restore_gprs` expects the target partition's `CR3` to be active (or execution inside `ENTRY_AREA_TRAMPOLINE_VA` after switching `CR3`).
 
 ## HV11
 
@@ -306,7 +352,17 @@ _Pending._
 
 ## HV12
 
-_Pending._
+- Branch: `gemini/HV12-mmu-map`
+- Scope:
+  - `crates/cvm-hv/src/address_space.rs`: Added `pub(crate)` accessors `hpa_range`, `ram_len`, and `user_untyped_gpa_to_hpa` on `PartitionAddressSpace` (confines 4 KiB-aligned `gpa` strictly inside `[USER_AND_CACHE_UNTYPED]`: `gpa + PAGE_SIZE <= hpa.len`, disjoint from `[0, kernel_typed_len)` and `[dma_offset, dma_offset + AGENT_DMA_ARENA_SIZE)`, returning `hpa.base + gpa`).
+  - `crates/cvm-hv/src/mmu_map.rs` (explicitly re-exported in `crates/cvm-hv/src/lib.rs`, no glob; `#![no_std]`, zero heap):
+    - `InvpcidKind`, 16-byte aligned `InvpcidDescriptor` (`for_page`, `for_context`, `validate`), host-testable `TlbInvalidator` trait seam, and bare-metal `#[cfg(all(target_arch = "x86_64", target_os = "none"))] HardwareInvpcid` (only `unsafe` item in the module; `unsafe fn new()` requires CPL0 + `CPUID.(07H,0):EBX[10]` + `CR4.PCIDE == 1` for nonzero PCIDs, `execute()` omits `nomem` so `invpcid` stays ordered relative to PTE stores and stack materialization).
+    - `validate_user_prot_bits`: rejects unknown bits, `ProtFlags::NONE`, and `W+X` (`WRITE | EXEC`) with `HvStatus::Einval`.
+    - `mmu_map` and `mmu_map_progress`: rejects Partition 0 (`caller_partition_id == 0` / `PartitionKind::Partition0`) with `HvStatus::Eperm`; rejects uninitialized caller, `asid == 0` (§3.2 immutable kernel ASID), `asid > MAX_USER_ASIDS`, misaligned `vaddr` or `vaddr >= USER_VA_LIMIT`, misaligned/out-of-range/non-untyped `gpa`, and invalid `prot_bits` with `HvStatus::Einval`; lazily creates the user-ASID `PML4` root (with `HV04` supervisor-only entry area linked at `PML4[511]`) and rolls it back via `destroy_user_asid` if `PageTableRoot::map_4k` fails (e.g., `HvStatus::Enomem`), ensuring zero leaked frames; enforces `U/S = 1` on the leaf and all created intermediate entries; issues **exactly one** `INVPCID` (`InvpcidKind::IndividualAddress`, `InvpcidDescriptor::for_page(asid, vaddr)`) per successful call (including remap/overwrite) and zero on error; returns `MmuProgress { done: 1, status: Ok, resume_vaddr: 0 }` on success (`done = 0` on error in `mmu_map_progress`).
+  - Host unit tests cover `InvpcidDescriptor` layout/validation, valid `R`/`RW`/`RX`/`X`/`W` maps + boundaries + `U/S = 1` on all 4 levels + untouched supervisor entry area, pre-DMA gap acceptance vs kernel/DMA rejection, all error rejections with zero `INVPCID`, quota exhaustion (`Enomem`) across `extra = 0..4` fresh-ASID rollbacks and existing-ASID partial rollback, exact-fit quota fill, remap/overwrite with single `INVPCID` and zero extra frames, multi-ASID isolation (`1` and `63`), `mmu_map_progress`, and supervisor/huge entry collision safety.
+- Gotchas:
+  - **User `W+X` policy:** `docs/skyuos-design.md` §3.2 is silent on user-ASID `W+X`, and `HV03` (`page_table.rs`) accepts it, but `HV08` (`address_space.rs` `verify_root_isolation`) already enforces W^X (`WritableExecutableLeaf`) on **all** roots including user ASIDs. `HV12` rejects `WRITE | EXEC` with `HvStatus::Einval` so `verify_partition_isolation` / `verify_all_isolation` stay green after mapping; relax both `HV08` and `HV12` together if user JIT `W+X` is ever wanted.
+  - **No binary wiring yet:** `bin/cvm-hv.rs`, `exceptions.rs`, and `context_switch.rs` were intentionally left untouched to avoid conflicts with parallel PRs `HV07`/`HV10`; `HV13`/`HV14` wire `mmu_map` into the `SYSCALL` dispatcher alongside `MmuUnmap`/`MmuBatch`/`RunUserAsid`.
 
 ## HV13
 

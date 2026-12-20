@@ -73,7 +73,22 @@ _Pending._
 
 ## KM01
 
-_Pending._
+- Branch: `gemini/KM01-boot-identity-report-data`
+- Scope:
+  - `crates/partition0-io/Cargo.toml`: Added pure-Rust `no_std` crypto deps (`default-features = false`): `sha2 = "0.11"`, `x25519-dalek = "3"` (`static_secrets`, `zeroize`), `ed25519-dalek = "3"` (`zeroize`), and `zeroize = "1"` (`derive`). All build cleanly for `x86_64-unknown-none` with no `getrandom` OS backend and a single shared `curve25519-dalek 5.1` / `sha2 0.11` / `zeroize 1.9` graph.
+  - `crates/partition0-io/src/identity.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`):
+    - Reuses `hv_abi::p0::{AttestationProtocolTag, AttestationReq, AttestationRespHeader, ATTESTATION_MAX_PUBKEY_LEN}` directly (`hv-abi` names the protocol tag `AttestationProtocolTag` and request `AttestationReq`, and declares `report_data: [u8; 64]`, `nonce: [u8; 32]`, and `tls_exporter: [u8; 32]` without named length constants; `REPORT_DATA_LEN`, `NONCE_LEN`, and `TLS_EXPORTER_LEN` are compile-time type-checked against those `hv-abi` fields).
+    - `EntropySource` trait for injected entropy (no OS RNG dependency).
+    - `BootIdentity`: draws a 32-byte master seed, rejects failures and all-zero seeds, derives distinct 32-byte X25519 and Ed25519 seeds via domain-separated SHA-512 (`b"skyuos/p0-boot-identity/v1"`), zeroizes intermediate seeds (`Zeroizing`), and exposes opaque `&HpkeRecipientHandle` and `&SigningKeyHandle` with redacted `Debug` output and no secret getters.
+    - `HpkeRecipientHandle`: exposes `public_key()` and `diffie_hellman()` returning zeroizing, `Debug`-redacted `SharedSecretBytes`; rejects RFC 7748 non-contributory low-order peer keys with `IdentityError::DegenerateKey`.
+    - `SigningKeyHandle`: exposes `public_key()`, `verify()`, and `sign()` performing **verify-after-sign** (§8.1 DFA mitigation) via `VerifyingKey::verify_strict` before returning any signature (`IdentityError::SigningVerificationFailed` on mismatch).
+    - `compute_report_data`, `build_attestation_req`, and `report_data_for_req`: implement exact §8.1 `SHA-512(domain_tag || u32_le(len(hpke_pk)) || hpke_pk || u32_le(len(sign_pk)) || sign_pk || nonce || tls_exporter)` with `AttestationReq::validate()` enforcement.
+    - `AttestationEvidence` (48-byte SHA-384 `LaunchDigest`, `tcb_version`, `smt_enabled`, `debug_enabled`, `report_data`, Ed25519 `signature` over fixed-size domain-separated canonical `signing_payload`), `EvidencePolicy`, `TestEvidenceSigner`, and `TestEvidenceVerifier` enforcing signature authenticity first (via `verify_strict`), then domain tag match (rejecting cross-protocol replay), exact launch digest, `tcb_version >= min_tcb_version`, `!smt_enabled` (`POLICY[SMT] == 0`), `!debug_enabled`, and constant-time `report_data` match.
+  - `crates/partition0-io/src/lib.rs`: Exports `identity` and re-exports its public items.
+- Design choices & gotchas:
+  - `TestEvidenceVerifier::verify` checks the Ed25519 signature before policy fields so tampering with any single field returns `InvalidEvidenceSignature`, while validly signed evidence minted for the other protocol tag (`P0CoordV1` vs `P0KmsV1`) returns `DomainTagMismatch`.
+  - Both `x25519_dalek::StaticSecret` and `ed25519_dalek::SigningKey` implement `Drop` + `ZeroizeOnDrop` under the `zeroize` feature, and `SharedSecretBytes` derives `Zeroize` + `ZeroizeOnDrop`.
+
 
 ## KM02
 
