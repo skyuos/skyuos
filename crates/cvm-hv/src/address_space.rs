@@ -340,6 +340,14 @@ pub enum IsolationError {
         partition_id: u16,
         worker_idx: usize,
     },
+    /// A root's `PML4[ENTRY_AREA_PML4_INDEX]` points at a valid entry-area `PDPT`
+    /// that does not match the partition/worker core's configured `PDPT`.
+    MismatchedEntryAreaPdpt {
+        partition_id: u16,
+        worker_idx: usize,
+        expected_pdpt_hpa: FrameId,
+        actual_pdpt_hpa: FrameId,
+    },
 }
 
 /// Static-root expectations enforced by [`verify_static_root_isolation`].
@@ -993,6 +1001,18 @@ pub fn verify_partition_isolation<M: PageTableMemory>(
                     partition_id: space.partition_id,
                     worker_idx: 0,
                 })?;
+            let expected_pdpt =
+                space
+                    .entry_area_pdpt_hpa(0)
+                    .ok_or(IsolationError::MismatchedEntryAreaPdpt {
+                        partition_id: space.partition_id,
+                        worker_idx: 0,
+                        expected_pdpt_hpa: 0,
+                        actual_pdpt_hpa: PageTableEntry(
+                            mem.read_entry(root.root_hpa, ENTRY_AREA_PML4_INDEX),
+                        )
+                        .addr(),
+                    })?;
             verify_static_root_isolation(
                 mem,
                 map,
@@ -1000,9 +1020,17 @@ pub fn verify_partition_isolation<M: PageTableMemory>(
                 root.root_hpa,
                 StaticRootExpectation::AgentKernel,
             )?;
+            verify_entry_area_pdpt_match(mem, space.partition_id, 0, root.root_hpa, expected_pdpt)?;
             for asid in 1..=MAX_USER_ASIDS {
                 if let Some(user_root) = space.user_root(asid) {
                     verify_root_isolation(mem, map, part, user_root.root_hpa)?;
+                    verify_entry_area_pdpt_match(
+                        mem,
+                        space.partition_id,
+                        0,
+                        user_root.root_hpa,
+                        expected_pdpt,
+                    )?;
                 }
             }
         }
@@ -1026,11 +1054,42 @@ pub fn verify_partition_isolation<M: PageTableMemory>(
                             partition_id: 0,
                             worker_idx,
                         })?;
+                let expected_pdpt = space.entry_area_pdpt_hpa(worker_idx).ok_or(
+                    IsolationError::MismatchedEntryAreaPdpt {
+                        partition_id: 0,
+                        worker_idx,
+                        expected_pdpt_hpa: 0,
+                        actual_pdpt_hpa: PageTableEntry(
+                            mem.read_entry(root.root_hpa, ENTRY_AREA_PML4_INDEX),
+                        )
+                        .addr(),
+                    },
+                )?;
                 verify_static_root_isolation(mem, map, part, root.root_hpa, expected)?;
+                verify_entry_area_pdpt_match(mem, 0, worker_idx, root.root_hpa, expected_pdpt)?;
             }
         }
     }
 
+    Ok(())
+}
+
+fn verify_entry_area_pdpt_match<M: PageTableMemory>(
+    mem: &M,
+    partition_id: u16,
+    worker_idx: usize,
+    root_hpa: FrameId,
+    expected_pdpt_hpa: FrameId,
+) -> Result<(), IsolationError> {
+    let actual_pdpt_hpa = PageTableEntry(mem.read_entry(root_hpa, ENTRY_AREA_PML4_INDEX)).addr();
+    if actual_pdpt_hpa != expected_pdpt_hpa {
+        return Err(IsolationError::MismatchedEntryAreaPdpt {
+            partition_id,
+            worker_idx,
+            expected_pdpt_hpa,
+            actual_pdpt_hpa,
+        });
+    }
     Ok(())
 }
 
@@ -2455,6 +2514,27 @@ mod tests {
 
         assert_eq!(verify_partition_isolation(&mem, &map, &p0), Ok(()));
         mem.assert_live_counts_exact();
+
+        // Negative test: swapping worker 1's PML4[511] to core 0's valid entry-area PDPT
+        // passes verify_entry_area_invariants but is caught by verify_partition_isolation.
+        let saved_r1_ea = mem.read_entry(r1, ENTRY_AREA_PML4_INDEX);
+        mem.write_entry(
+            r1,
+            ENTRY_AREA_PML4_INDEX,
+            crate::page_table::encode_intermediate(ea0, false),
+        );
+        assert_eq!(verify_entry_area_invariants(&mem, r1), Ok(()));
+        assert_eq!(
+            verify_partition_isolation(&mem, &map, &p0),
+            Err(IsolationError::MismatchedEntryAreaPdpt {
+                partition_id: 0,
+                worker_idx: 1,
+                expected_pdpt_hpa: ea1,
+                actual_pdpt_hpa: ea0,
+            })
+        );
+        mem.write_entry(r1, ENTRY_AREA_PML4_INDEX, saved_r1_ea);
+        assert_eq!(verify_partition_isolation(&mem, &map, &p0), Ok(()));
 
         // Rollback test: quota = 7 lets worker 0 succeed (4 frames) and fails worker 1 -> zero leak.
         let tight_map = two_worker_p0_map(7);
