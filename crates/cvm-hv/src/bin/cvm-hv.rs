@@ -147,10 +147,118 @@ mod boot {
         3:
             hlt
             jmp 3b
+
+        // Real-mode (16 -> 32 -> 64) AP boot trampoline copied to physical 0x8000
+        // (SIPI vector 0x08), reading its per-AP parameters from mailbox page 0x9000:
+        //   +0x00: hv_cr3 (u64, must reside below 4 GiB)
+        //   +0x08: stack_top (u64, 16-byte aligned)
+        //   +0x10: entry_rip (u64, ap_entry64)
+        //   +0x18: core_id (u64)
+        .section .rodata.ap_trampoline, "a", @progbits
+        .p2align 4
+        .global ap_trampoline_start
+        ap_trampoline_start:
+        .code16
+            cli
+            cld
+            xor ax, ax
+            mov ds, ax
+            mov es, ax
+            mov ss, ax
+
+            // data32 lgdt [0x8000 + (ap_gdt_ptr - ap_trampoline_start)]
+            .byte 0x66, 0x0F, 0x01, 0x16
+            .word 0x8000 + (ap_gdt_ptr - ap_trampoline_start)
+
+            // Enable protected mode (CR0.PE = bit 0).
+            mov eax, cr0
+            or eax, 1
+            mov cr0, eax
+
+            // Far jump to 32-bit flat code segment 0x08 via m16:32 pointer.
+            .byte 0x66, 0xFF, 0x2E
+            .word 0x8000 + (ap_pm32_ptr - ap_trampoline_start)
+
+        .p2align 2
+        ap_pm32_ptr:
+            .long 0x8000 + (ap_pm32 - ap_trampoline_start)
+            .word 0x08
+
+        ap_lm64_ptr:
+            .long 0x8000 + (ap_lm64 - ap_trampoline_start)
+            .word 0x18
+
+        .p2align 3
+        ap_gdt:
+            .quad 0x0000000000000000 // 0x00: null descriptor
+            .quad 0x00cf9a000000ffff // 0x08: 32-bit flat code (P=1, DPL=0, S=1, RX, D=1, G=1)
+            .quad 0x00cf92000000ffff // 0x10: flat data        (P=1, DPL=0, S=1, RW, D=1, G=1)
+            .quad 0x00af9a000000ffff // 0x18: 64-bit code      (P=1, DPL=0, S=1, RX, L=1, G=1)
+        ap_gdt_end:
+
+        ap_gdt_ptr:
+            .word ap_gdt_end - ap_gdt - 1
+            .long 0x8000 + (ap_gdt - ap_trampoline_start)
+            .long 0
+
+        .code32
+        ap_pm32:
+            mov ax, 0x10
+            mov ds, ax
+            mov es, ax
+            mov fs, ax
+            mov gs, ax
+            mov ss, ax
+
+            // Enable PAE (CR4.PAE = bit 5).
+            mov eax, cr4
+            or eax, (1 << 5)
+            mov cr4, eax
+
+            // Load hv_cr3[1] from mailbox 0x9000 + 0x00.
+            mov eax, dword ptr [0x9000]
+            mov cr3, eax
+
+            // Enable Long Mode and NXE before CR0.PG (hv_cr3[1] contains PTE_NX).
+            mov ecx, 0xC0000080
+            rdmsr
+            or eax, (1 << 8) | (1 << 11)
+            wrmsr
+
+            // Enable paging (CR0.PG = bit 31).
+            mov eax, cr0
+            or eax, 0x80000001
+            mov cr0, eax
+
+            // Far jump into 64-bit code segment 0x18 via m16:32 pointer (no stack needed).
+            .byte 0xFF, 0x2D
+            .long 0x8000 + (ap_lm64_ptr - ap_trampoline_start)
+
+        .code64
+        ap_lm64:
+            mov ax, 0x10
+            mov ds, ax
+            mov es, ax
+            mov fs, ax
+            mov gs, ax
+            mov ss, ax
+
+            mov rsp, qword ptr [0x9008]
+            mov rdi, qword ptr [0x9018]
+            mov rax, qword ptr [0x9010]
+            call rax
+
+        4:
+            cli
+            hlt
+            jmp 4b
+        .global ap_trampoline_end
+        ap_trampoline_end:
         "#,
     );
 
     use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
     use cvm_hv::entry_area::{
         build_entry_area_tables, verify_entry_area_invariants, EntryAreaFrames, Gdt, Idt,
         IstHandlers, TrampolineMeta, Tss64, ENTRY_AREA_GDT_VA, ENTRY_AREA_IDT_VA,
@@ -158,24 +266,81 @@ mod boot {
         HV_CODE64_SELECTOR, HV_DATA_SELECTOR, STACK_PAGES, TSS_OFFSET_IN_PAGE, TSS_SELECTOR,
     };
     use cvm_hv::gdt_idt;
-    use cvm_hv::page_table::{encode_intermediate, FrameId, PageTableMemory, ENTRIES_PER_TABLE};
+    use cvm_hv::lapic::{
+        ns_to_lapic_ticks, read_apic_base_msr, Lapic, TimerMode, DCR_DIV_BY_16,
+        IA32_APIC_BASE_ADDR_MASK, IA32_APIC_BASE_ENABLE, IA32_APIC_BASE_X2APIC, LAPIC_DEFAULT_BASE,
+        LAPIC_REG_DCR, LAPIC_REG_SVR, LAPIC_TIMER_VECTOR, SVR_APIC_ENABLE, SVR_SPURIOUS_VECTOR,
+    };
+    use cvm_hv::page_table::{
+        encode_intermediate, pd_index, pdpt_index, pt_index, FrameId, PageTableMemory,
+        ENTRIES_PER_TABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE, PTE_NX, PTE_PRESENT, PTE_WRITABLE,
+        PTE_WRITE_THROUGH,
+    };
+    use cvm_hv::smp::{
+        acpi_checksum_valid, ap_signal_online, parse_madt_local_apic_ids, select_secondary_apic_id,
+        start_ap, verify_distinct_core_id, verify_nosmt_topology, CoreState, NosmtTopology,
+        PerCoreState, HOST_QUANTUM_NS, MADT_HEADER_LEN, MADT_SIGNATURE, MAX_CORES, RSDP_SIGNATURE,
+        SDT_HEADER_LEN, XEN_HVM_START_MAGIC_VALUE,
+    };
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     extern "C" {
         static __boot_pdpt: u8;
         static __boot_stack_top: u8;
         static hv04_fault_stub: u8;
+        static ap_trampoline_start: u8;
+        static ap_trampoline_end: u8;
     }
 
-    const CORE0_PT_POOL_FRAMES: usize = 8;
+    const CORE0_PT_POOL_FRAMES: usize = 12;
+    const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
+    const AP_MAILBOX_PHYS: u64 = 0x9000;
+    const AP_WAIT_SPINS: u64 = 50_000_000;
+    const AP_STACK_SIZE: usize = 65_536;
+
+    #[repr(C, align(64))]
+    struct ApMailbox {
+        hv_cr3: u64,
+        stack_top: u64,
+        entry_rip: u64,
+        core_id: u64,
+        _reserved: [u64; 4],
+    }
 
     #[repr(C, align(4096))]
     struct AlignedPage([u64; ENTRIES_PER_TABLE]);
 
+    #[repr(C, align(16))]
+    struct AlignedStack([u8; AP_STACK_SIZE]);
+
     struct StaticPageBuf<const N: usize>(UnsafeCell<[AlignedPage; N]>);
 
-    // Safety: HV04 runs single-core before SMP bring-up (HV05).
+    // Safety: each core's page-table and entry-area buffer is initialized exclusively by BSP before SIPI.
     unsafe impl<const N: usize> Sync for StaticPageBuf<N> {}
+
+    struct StaticStackBuf(UnsafeCell<AlignedStack>);
+
+    // Safety: CORE1_STACK is used exclusively by AP 1 after SIPI.
+    unsafe impl Sync for StaticStackBuf {}
+
+    struct StaticPerCoreBuf([UnsafeCell<PerCoreState>; MAX_CORES]);
+
+    impl StaticPerCoreBuf {
+        const fn new() -> Self {
+            let mut slots = [const { UnsafeCell::new(PerCoreState::new(0)) }; MAX_CORES];
+            let mut i = 0;
+            while i < MAX_CORES {
+                slots[i] = UnsafeCell::new(PerCoreState::new(i as u16));
+                i += 1;
+            }
+            Self(slots)
+        }
+    }
+
+    // Safety: Each slot is independently wrapped in UnsafeCell; BSP writes non-atomic fields
+    // strictly before Offline -> Starting CAS + Release fence + SIPI, after which both cores
+    // hold only `&PerCoreState`.
+    unsafe impl Sync for StaticPerCoreBuf {}
 
     static CORE0_HV_PML4: StaticPageBuf<1> = StaticPageBuf(UnsafeCell::new(
         [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; 1],
@@ -188,6 +353,25 @@ mod boot {
     static CORE0_ENTRY_BACKING: StaticPageBuf<ENTRY_AREA_MAPPED_PAGES> = StaticPageBuf(
         UnsafeCell::new([const { AlignedPage([0; ENTRIES_PER_TABLE]) }; ENTRY_AREA_MAPPED_PAGES]),
     );
+
+    static CORE1_HV_PML4: StaticPageBuf<1> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; 1],
+    ));
+
+    static CORE1_PT_POOL: StaticPageBuf<CORE0_PT_POOL_FRAMES> = StaticPageBuf(UnsafeCell::new(
+        [const { AlignedPage([0; ENTRIES_PER_TABLE]) }; CORE0_PT_POOL_FRAMES],
+    ));
+
+    static CORE1_ENTRY_BACKING: StaticPageBuf<ENTRY_AREA_MAPPED_PAGES> = StaticPageBuf(
+        UnsafeCell::new([const { AlignedPage([0; ENTRIES_PER_TABLE]) }; ENTRY_AREA_MAPPED_PAGES]),
+    );
+
+    static CORE1_STACK: StaticStackBuf =
+        StaticStackBuf(UnsafeCell::new(AlignedStack([0; AP_STACK_SIZE])));
+
+    static PER_CORE_STATES: StaticPerCoreBuf = StaticPerCoreBuf::new();
+    static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
+    static BSP_SMT_SHIFT: AtomicU8 = AtomicU8::new(0);
 
     struct BootPtMem {
         root_hpa: FrameId,
@@ -280,7 +464,7 @@ mod boot {
         }
     }
 
-    fn init_core0_entry_area() {
+    fn init_core0_entry_area() -> (u64, u64) {
         let hv_cr3_0 = CORE0_HV_PML4.0.get() as u64;
         let pool_base = CORE0_PT_POOL.0.get() as u64;
         let backing_base = CORE0_ENTRY_BACKING.0.get() as u64;
@@ -318,10 +502,37 @@ mod boot {
         pt_mem.write_entry(hv_cr3_0, 0, encode_intermediate(boot_pdpt_hpa, false));
         pt_mem.set_live_count(hv_cr3_0, 1);
 
+        // Map the 4 KiB xAPIC MMIO page (0xFEE0_0000) supervisor-only, RW-, NX, PCD, PWT.
+        let lapic_pd_hpa = pt_mem
+            .alloc_zeroed_frame()
+            .expect("allocate LAPIC MMIO PD frame");
+        let lapic_pt_hpa = pt_mem
+            .alloc_zeroed_frame()
+            .expect("allocate LAPIC MMIO PT frame");
+        let lapic_pte = (LAPIC_DEFAULT_BASE & PTE_ADDR_MASK)
+            | PTE_PRESENT
+            | PTE_WRITABLE
+            | PTE_NX
+            | PTE_CACHE_DISABLE
+            | PTE_WRITE_THROUGH;
+        pt_mem.write_entry(lapic_pt_hpa, pt_index(LAPIC_DEFAULT_BASE), lapic_pte);
+        pt_mem.write_entry(
+            lapic_pd_hpa,
+            pd_index(LAPIC_DEFAULT_BASE),
+            encode_intermediate(lapic_pt_hpa, false),
+        );
+        // Safety: __boot_pdpt is a 4 KiB-aligned identity-mapped .bss table exclusively owned by core 0.
+        unsafe {
+            *(boot_pdpt_hpa as *mut u64).add(pdpt_index(LAPIC_DEFAULT_BASE)) =
+                encode_intermediate(lapic_pd_hpa, false);
+        }
+
         build_entry_area_tables(&mut pt_mem, hv_cr3_0, &frames)
             .expect("build core 0 entry area tables");
         verify_entry_area_invariants(&pt_mem, hv_cr3_0)
             .expect("verify core 0 entry area invariants");
+        let entry_area_pdpt_hpa =
+            pt_mem.read_entry(hv_cr3_0, cvm_hv::entry_area::ENTRY_AREA_PML4_INDEX) & PTE_ADDR_MASK;
 
         // Populate GDT, TSS64, IDT, TrampolineMeta, and SYSCALL trampoline in core 0's backing frames.
         let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
@@ -376,6 +587,389 @@ mod boot {
             assert_eq!(mapped_meta.core_id, 0);
             assert_eq!(mapped_meta.saved_guest_rsp, 0);
         }
+
+        (hv_cr3_0, entry_area_pdpt_hpa)
+    }
+
+    fn build_entry_area_frames(backing_base: u64) -> EntryAreaFrames {
+        let frame_at = |slot: usize| backing_base + (slot as u64) * PAGE_SIZE;
+        let stack_at = |start: usize| -> [FrameId; STACK_PAGES] {
+            [
+                frame_at(start),
+                frame_at(start + 1),
+                frame_at(start + 2),
+                frame_at(start + 3),
+            ]
+        };
+        EntryAreaFrames {
+            trampoline_hpa: frame_at(0),
+            gdt_tss_hpa: frame_at(1),
+            idt_hpa: frame_at(2),
+            meta_hpa: frame_at(3),
+            syscall_stack_hpas: stack_at(4),
+            ist_nmi_stack_hpas: stack_at(4 + STACK_PAGES),
+            ist_db_stack_hpas: stack_at(4 + 2 * STACK_PAGES),
+            ist_df_stack_hpas: stack_at(4 + 3 * STACK_PAGES),
+            ist_mc_stack_hpas: stack_at(4 + 4 * STACK_PAGES),
+            ist_vc_ve_stack_hpas: stack_at(4 + 5 * STACK_PAGES),
+        }
+    }
+
+    fn init_core1_entry_area(stack_top: u64) -> (u64, u64) {
+        let hv_cr3_1 = CORE1_HV_PML4.0.get() as u64;
+        let pool_base = CORE1_PT_POOL.0.get() as u64;
+        let backing_base = CORE1_ENTRY_BACKING.0.get() as u64;
+        let frames = build_entry_area_frames(backing_base);
+        let boot_pdpt_hpa = core::ptr::addr_of!(__boot_pdpt) as u64;
+        let stub_va = core::ptr::addr_of!(hv04_fault_stub) as u64;
+
+        let mut pt_mem = BootPtMem::new(hv_cr3_1, pool_base);
+        // Copy boot identity PDPT[0] (1 GiB RAM) and PDPT[3] (LAPIC MMIO) into a private PDPT.
+        let core1_pdpt_hpa = pt_mem
+            .alloc_zeroed_frame()
+            .expect("allocate core 1 identity PDPT");
+        // Safety: __boot_pdpt is identity-mapped and initialized by core 0 before SIPI.
+        let (pdpt0, pdpt3) = unsafe {
+            let base = boot_pdpt_hpa as *const u64;
+            (*base, *base.add(pdpt_index(LAPIC_DEFAULT_BASE)))
+        };
+        pt_mem.write_entry(core1_pdpt_hpa, 0, pdpt0);
+        pt_mem.write_entry(core1_pdpt_hpa, pdpt_index(LAPIC_DEFAULT_BASE), pdpt3);
+        pt_mem.write_entry(hv_cr3_1, 0, encode_intermediate(core1_pdpt_hpa, false));
+        pt_mem.set_live_count(hv_cr3_1, 1);
+
+        build_entry_area_tables(&mut pt_mem, hv_cr3_1, &frames)
+            .expect("build core 1 entry area tables");
+        verify_entry_area_invariants(&pt_mem, hv_cr3_1)
+            .expect("verify core 1 entry area invariants");
+        let entry_area_pdpt_hpa =
+            pt_mem.read_entry(hv_cr3_1, cvm_hv::entry_area::ENTRY_AREA_PML4_INDEX) & PTE_ADDR_MASK;
+
+        let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
+        let tss = Tss64::for_entry_area();
+        let handlers = IstHandlers {
+            default_handler: stub_va,
+            db: stub_va,
+            nmi: stub_va,
+            df: stub_va,
+            mc: stub_va,
+            ve: stub_va,
+            vc: stub_va,
+        };
+        let idt = Idt::new_with_ist_handlers(&handlers);
+        let meta = TrampolineMeta::new(hv_cr3_1, stack_top, 1);
+
+        let gdt_direct_va = frames.gdt_tss_hpa + GDT_OFFSET_IN_PAGE;
+        let tss_direct_va = frames.gdt_tss_hpa + TSS_OFFSET_IN_PAGE;
+
+        // Safety: core 1 backing frames are owned exclusively by BSP until SIPI.
+        unsafe {
+            core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
+            core::ptr::write(tss_direct_va as *mut Tss64, tss);
+            core::ptr::write(frames.idt_hpa as *mut Idt, idt);
+            core::ptr::write(frames.meta_hpa as *mut TrampolineMeta, meta);
+        }
+
+        (hv_cr3_1, entry_area_pdpt_hpa)
+    }
+
+    fn init_core0_smp(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) -> (Lapic, u32, NosmtTopology) {
+        let topo = verify_nosmt_topology().expect("HV05 nosmt enforcement failed");
+        assert_eq!(topo.threads_per_core, 1);
+        assert_eq!(topo.smt_shift, 0);
+
+        // Safety: running at CPL0 on a CPU with a Local APIC.
+        let apic_base = unsafe { read_apic_base_msr() };
+        assert!(
+            (apic_base & IA32_APIC_BASE_ENABLE) != 0,
+            "Local APIC must be enabled in IA32_APIC_BASE"
+        );
+        assert!(
+            (apic_base & IA32_APIC_BASE_X2APIC) == 0,
+            "expected xAPIC mode during BSP boot"
+        );
+        let mmio_base = apic_base & IA32_APIC_BASE_ADDR_MASK;
+        assert_eq!(mmio_base, LAPIC_DEFAULT_BASE);
+
+        // Safety: init_core0_entry_area mapped LAPIC_DEFAULT_BASE RW-, NX, PCD, PWT, U/S=0.
+        let lapic = unsafe { Lapic::from_mmio_base(mmio_base) };
+        let bsp_apic_id = u32::from(lapic.apic_id());
+        lapic.enable_svr(SVR_SPURIOUS_VECTOR);
+        assert!((lapic.read_reg(LAPIC_REG_SVR) & SVR_APIC_ENABLE) != 0);
+
+        let initial_ticks =
+            ns_to_lapic_ticks(HOST_QUANTUM_NS, 62_500_000).expect("valid quantum tick count");
+        // Program timer masked one-shot until HV07 installs the timer IDT handler.
+        lapic
+            .configure_timer(
+                DCR_DIV_BY_16,
+                LAPIC_TIMER_VECTOR,
+                TimerMode::OneShot,
+                true,
+                initial_ticks,
+            )
+            .expect("configure LAPIC timer");
+        assert_eq!(lapic.read_reg(LAPIC_REG_DCR) & 0x0B, DCR_DIV_BY_16);
+
+        BSP_APIC_ID.store(bsp_apic_id, Ordering::Release);
+        BSP_SMT_SHIFT.store(topo.smt_shift, Ordering::Release);
+
+        // Safety: slot 0 has its own UnsafeCell and is exclusively initialized by core 0
+        // before Release publication.
+        unsafe {
+            let core0 = &mut *PER_CORE_STATES.0[0].get();
+            assert_eq!(core0.core_id, 0);
+            core0.configure(bsp_apic_id, hv_cr3_0, entry_area_pdpt_hpa);
+            core0.mark_starting().expect("core 0 Offline -> Starting");
+            ap_signal_online(core0, bsp_apic_id).expect("core 0 Starting -> Online");
+            assert!(core0.is_online());
+            assert_eq!(core0.reported_apic_id(), bsp_apic_id);
+            assert_eq!(core0.quantum_ns, HOST_QUANTUM_NS);
+        }
+
+        (lapic, bsp_apic_id, topo)
+    }
+
+    const IDENTITY_MAP_LIMIT: u64 = 0x4000_0000; // 1 GiB boot identity map
+    const MAX_ACPI_TABLE_LEN: usize = 65_536;
+
+    fn read_phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
+        if addr == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len as u64)?;
+        if end > IDENTITY_MAP_LIMIT {
+            return None;
+        }
+        // Safety: boot identity-maps [0, 1 GiB); caller validates firmware table checksums/lengths.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    }
+
+    fn discover_madt_from_sdt(sdt_paddr: u64, entry_size: usize) -> Option<&'static [u8]> {
+        let hdr = read_phys_slice(sdt_paddr, SDT_HEADER_LEN)?;
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if len < SDT_HEADER_LEN || len > MAX_ACPI_TABLE_LEN {
+            return None;
+        }
+        let table = read_phys_slice(sdt_paddr, len)?;
+        if !acpi_checksum_valid(table) {
+            return None;
+        }
+        let entries = &table[SDT_HEADER_LEN..];
+        if entry_size == 0 || !entries.len().is_multiple_of(entry_size) {
+            return None;
+        }
+        let mut off = 0usize;
+        while off < entries.len() {
+            let entry_paddr = if entry_size == 8 {
+                u64::from_le_bytes([
+                    entries[off],
+                    entries[off + 1],
+                    entries[off + 2],
+                    entries[off + 3],
+                    entries[off + 4],
+                    entries[off + 5],
+                    entries[off + 6],
+                    entries[off + 7],
+                ])
+            } else {
+                u64::from(u32::from_le_bytes([
+                    entries[off],
+                    entries[off + 1],
+                    entries[off + 2],
+                    entries[off + 3],
+                ]))
+            };
+            if let Some(madt_hdr) = read_phys_slice(entry_paddr, SDT_HEADER_LEN) {
+                if madt_hdr[0..4] == MADT_SIGNATURE {
+                    let madt_len =
+                        u32::from_le_bytes([madt_hdr[4], madt_hdr[5], madt_hdr[6], madt_hdr[7]])
+                            as usize;
+                    if (MADT_HEADER_LEN..=MAX_ACPI_TABLE_LEN).contains(&madt_len) {
+                        if let Some(madt) = read_phys_slice(entry_paddr, madt_len) {
+                            if acpi_checksum_valid(madt) {
+                                return Some(madt);
+                            }
+                        }
+                    }
+                }
+            }
+            off += entry_size;
+        }
+        None
+    }
+
+    fn discover_secondary_apic_id(
+        start_info_phys: u64,
+        bsp_apic_id: u32,
+        smt_shift: u8,
+    ) -> Option<u8> {
+        let info = read_phys_slice(start_info_phys, 40)?;
+        let magic = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+        if magic != XEN_HVM_START_MAGIC_VALUE {
+            return None;
+        }
+        let rsdp_paddr = u64::from_le_bytes([
+            info[32], info[33], info[34], info[35], info[36], info[37], info[38], info[39],
+        ]);
+        let rsdp20 = read_phys_slice(rsdp_paddr, 20)?;
+        if rsdp20[0..8] != RSDP_SIGNATURE || !acpi_checksum_valid(rsdp20) {
+            return None;
+        }
+        let revision = rsdp20[15];
+        let madt = if revision >= 2 {
+            let rsdp36 = read_phys_slice(rsdp_paddr, 36)?;
+            let ext_len =
+                u32::from_le_bytes([rsdp36[20], rsdp36[21], rsdp36[22], rsdp36[23]]) as usize;
+            if !(36..=1024).contains(&ext_len) {
+                return None;
+            }
+            let full_rsdp = read_phys_slice(rsdp_paddr, ext_len)?;
+            if !acpi_checksum_valid(full_rsdp) {
+                return None;
+            }
+            let xsdt_paddr = u64::from_le_bytes([
+                rsdp36[24], rsdp36[25], rsdp36[26], rsdp36[27], rsdp36[28], rsdp36[29], rsdp36[30],
+                rsdp36[31],
+            ]);
+            if xsdt_paddr != 0 {
+                discover_madt_from_sdt(xsdt_paddr, 8)
+            } else {
+                let rsdt_paddr = u64::from(u32::from_le_bytes([
+                    rsdp20[16], rsdp20[17], rsdp20[18], rsdp20[19],
+                ]));
+                discover_madt_from_sdt(rsdt_paddr, 4)
+            }
+        } else {
+            let rsdt_paddr = u64::from(u32::from_le_bytes([
+                rsdp20[16], rsdp20[17], rsdp20[18], rsdp20[19],
+            ]));
+            discover_madt_from_sdt(rsdt_paddr, 4)
+        }?;
+
+        let mut enabled_ids = [0u32; MAX_CORES];
+        let count = parse_madt_local_apic_ids(madt, &mut enabled_ids).ok()?;
+        let capped = count.min(enabled_ids.len());
+        let selected = select_secondary_apic_id(bsp_apic_id, &enabled_ids[..capped], smt_shift)?;
+        u8::try_from(selected).ok()
+    }
+
+    fn bring_up_ap1(
+        lapic: &Lapic,
+        bsp_apic_id: u32,
+        target_apic_id: u8,
+        topo: NosmtTopology,
+    ) -> u32 {
+        let _ = verify_distinct_core_id(bsp_apic_id, u32::from(target_apic_id), topo.smt_shift)
+            .expect("distinct AP 1 core ID");
+
+        let stack_base = CORE1_STACK.0.get() as u64;
+        let stack_top = (stack_base + AP_STACK_SIZE as u64) & !0xFu64;
+        let (hv_cr3_1, entry_area_pdpt_hpa) = init_core1_entry_area(stack_top);
+        assert!(
+            hv_cr3_1 < (1u64 << 32),
+            "hv_cr3[1] must fit in 32-bit CR3 load"
+        );
+
+        // Copy real-mode AP trampoline to 0x8000 (SIPI vector 0x08).
+        let tramp_start = core::ptr::addr_of!(ap_trampoline_start);
+        let tramp_end = core::ptr::addr_of!(ap_trampoline_end);
+        let tramp_len = (tramp_end as usize) - (tramp_start as usize);
+        assert!(tramp_len > 0 && tramp_len <= PAGE_SIZE as usize);
+
+        let mailbox = ApMailbox {
+            hv_cr3: hv_cr3_1,
+            stack_top,
+            entry_rip: ap_entry64 as *const () as usize as u64,
+            core_id: 1,
+            _reserved: [0; 4],
+        };
+
+        // Safety: 0x8000 and 0x9000 are free identity-mapped low-RAM pages (kernel loads at 2 MiB).
+        unsafe {
+            core::ptr::copy_nonoverlapping(tramp_start, AP_TRAMPOLINE_PHYS as *mut u8, tramp_len);
+            core::ptr::write_volatile(AP_MAILBOX_PHYS as *mut ApMailbox, mailbox);
+        }
+
+        // Write non-atomic fields strictly before Offline -> Starting CAS + Release fence + SIPI.
+        // Safety: core 1 is offline and has not received SIPI yet.
+        unsafe {
+            let core1_mut = &mut *PER_CORE_STATES.0[1].get();
+            assert_eq!(core1_mut.core_id, 1);
+            core1_mut.configure(u32::from(target_apic_id), hv_cr3_1, entry_area_pdpt_hpa);
+        }
+
+        // After this point, both BSP and AP 1 hold only `&PerCoreState`.
+        // Safety: slot 1's UnsafeCell is now only accessed through shared `&PerCoreState`.
+        let core1_ref: &PerCoreState = unsafe { &*PER_CORE_STATES.0[1].get() };
+        start_ap(
+            lapic,
+            core1_ref,
+            bsp_apic_id as u8,
+            target_apic_id,
+            AP_TRAMPOLINE_PHYS,
+            AP_WAIT_SPINS,
+        )
+        .expect("HV05 AP 1 startup failed");
+
+        assert_eq!(core1_ref.state(), CoreState::Online);
+        let reported_apic_id = core1_ref.reported_apic_id();
+        assert_ne!(reported_apic_id, bsp_apic_id);
+        let _ = verify_distinct_core_id(bsp_apic_id, reported_apic_id, topo.smt_shift)
+            .expect("AP 1 reported distinct physical core ID");
+        reported_apic_id
+    }
+
+    #[no_mangle]
+    extern "C" fn ap_entry64(core_id: u64) -> ! {
+        assert_eq!(core_id, 1);
+        // Safety: AP 1 is exclusively executing on core 1 using core 1's initialized backing frames.
+        let core1_ref: &PerCoreState = unsafe { &*PER_CORE_STATES.0[1].get() };
+        let frames = build_entry_area_frames(CORE1_ENTRY_BACKING.0.get() as u64);
+        let gdt_direct_ptr = Gdt::pointer(frames.gdt_tss_hpa + GDT_OFFSET_IN_PAGE);
+        let gdt_entry_ptr = Gdt::pointer(ENTRY_AREA_GDT_VA);
+        let idt_entry_ptr = Idt::pointer(ENTRY_AREA_IDT_VA);
+
+        // Safety: hv_cr3[1] is active with NXE enabled and maps both identity RAM and ENTRY_AREA_VA.
+        unsafe {
+            gdt_idt::load_core_tables(
+                &gdt_direct_ptr,
+                &gdt_entry_ptr,
+                &idt_entry_ptr,
+                HV_CODE64_SELECTOR,
+                HV_DATA_SELECTOR,
+                TSS_SELECTOR,
+            );
+            let mapped_meta = core::ptr::read_volatile(ENTRY_AREA_META_VA as *const TrampolineMeta);
+            assert_eq!(mapped_meta.core_id, 1);
+        }
+
+        let Ok(topo) = verify_nosmt_topology() else {
+            core1_ref.mark_failed();
+            cvm_hv::halt_loop();
+        };
+        let bsp_apic_id = BSP_APIC_ID.load(Ordering::Acquire);
+        let smt_shift = BSP_SMT_SHIFT.load(Ordering::Acquire);
+        if topo.threads_per_core != 1 || topo.smt_shift != smt_shift {
+            core1_ref.mark_failed();
+            cvm_hv::halt_loop();
+        }
+
+        // Safety: hv_cr3[1] maps LAPIC_DEFAULT_BASE RW-, NX, PCD, PWT, U/S=0.
+        let lapic = unsafe { Lapic::from_mmio_base(LAPIC_DEFAULT_BASE) };
+        let hw_apic_id = u32::from(lapic.apic_id());
+        if verify_distinct_core_id(bsp_apic_id, hw_apic_id, smt_shift).is_err()
+            || hw_apic_id != core1_ref.apic_id
+        {
+            core1_ref.mark_failed();
+            cvm_hv::halt_loop();
+        }
+
+        lapic.enable_svr(SVR_SPURIOUS_VECTOR);
+        if ap_signal_online(core1_ref, hw_apic_id).is_err() {
+            core1_ref.mark_failed();
+        }
+        cvm_hv::halt_loop()
     }
 
     fn init_core0_syscall() {
@@ -416,15 +1010,31 @@ mod boot {
     }
 
     #[no_mangle]
-    extern "C" fn kmain64(_start_info_phys: u64) -> ! {
+    extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
-        init_core0_entry_area();
+        let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
         init_core0_syscall();
+        let (lapic, bsp_apic_id, topo) = init_core0_smp(hv_cr3_0, entry_area_pdpt_hpa);
+
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::ENTRY_AREA_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::SYSCALL_BANNER);
+        cvm_hv::serial::write_str("\n");
+
+        if topo.logical_cpus >= 2 {
+            let target_apic_id =
+                discover_secondary_apic_id(start_info_phys, bsp_apic_id, topo.smt_shift)
+                    .expect("HV05: no usable secondary APIC ID discovered in ACPI MADT");
+            let ap1_apic_id = bring_up_ap1(&lapic, bsp_apic_id, target_apic_id, topo);
+            cvm_hv::serial::write_fmt(format_args!(
+                "{} (apic_id={ap1_apic_id}, bsp_apic_id={bsp_apic_id})\n",
+                cvm_hv::AP1_ONLINE_BANNER
+            ));
+        }
+
+        cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }

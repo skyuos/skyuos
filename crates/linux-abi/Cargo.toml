@@ -3,3 +3,10 @@ name = "linux-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+hv-abi = { path = "../hv-abi" }
+frame-api = { path = "../frame-api" }
+
+[dev-dependencies]
+frame-mock = { path = "../frame-mock" }
