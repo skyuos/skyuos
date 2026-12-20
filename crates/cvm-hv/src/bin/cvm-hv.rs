@@ -153,9 +153,9 @@ mod boot {
     use core::cell::UnsafeCell;
     use cvm_hv::entry_area::{
         build_entry_area_tables, verify_entry_area_invariants, EntryAreaFrames, Gdt, Idt,
-        IstHandlers, TrampolineMeta, Tss64, ENTRY_AREA_GDT_VA, ENTRY_AREA_IDT_VA,
-        ENTRY_AREA_MAPPED_PAGES, ENTRY_AREA_META_VA, ENTRY_AREA_TSS_VA, GDT_OFFSET_IN_PAGE,
-        HV_CODE64_SELECTOR, HV_DATA_SELECTOR, STACK_PAGES, TSS_OFFSET_IN_PAGE, TSS_SELECTOR,
+        TrampolineMeta, Tss64, ENTRY_AREA_GDT_VA, ENTRY_AREA_IDT_VA, ENTRY_AREA_MAPPED_PAGES,
+        ENTRY_AREA_META_VA, ENTRY_AREA_TSS_VA, GDT_OFFSET_IN_PAGE, HV_CODE64_SELECTOR,
+        HV_DATA_SELECTOR, STACK_PAGES, TSS_OFFSET_IN_PAGE, TSS_SELECTOR,
     };
     use cvm_hv::gdt_idt;
     use cvm_hv::page_table::{encode_intermediate, FrameId, PageTableMemory, ENTRIES_PER_TABLE};
@@ -323,19 +323,9 @@ mod boot {
         verify_entry_area_invariants(&pt_mem, hv_cr3_0)
             .expect("verify core 0 entry area invariants");
 
-        // Populate GDT, TSS64, IDT, TrampolineMeta, and SYSCALL trampoline in core 0's backing frames.
+        // Populate GDT, TSS64, SYSCALL trampoline, HV07 exception/IST stubs, IDT, and TrampolineMeta.
         let gdt = Gdt::new(ENTRY_AREA_TSS_VA);
         let tss = Tss64::for_entry_area();
-        let handlers = IstHandlers {
-            default_handler: stub_va,
-            db: stub_va,
-            nmi: stub_va,
-            df: stub_va,
-            mc: stub_va,
-            ve: stub_va,
-            vc: stub_va,
-        };
-        let idt = Idt::new_with_ist_handlers(&handlers);
         let meta = TrampolineMeta::new(hv_cr3_0, hv_stack_top, 0);
 
         let gdt_direct_va = frames.gdt_tss_hpa + GDT_OFFSET_IN_PAGE;
@@ -345,6 +335,11 @@ mod boot {
         unsafe {
             cvm_hv::syscall::install_trampoline(frames.trampoline_hpa)
                 .expect("install core 0 syscall trampoline");
+            let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
+                .expect("install core 0 exception stubs");
+            let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
+                .expect("verify core 0 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
             core::ptr::write(tss_direct_va as *mut Tss64, tss);
             core::ptr::write(frames.idt_hpa as *mut Idt, idt);
