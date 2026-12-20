@@ -2057,43 +2057,525 @@ pub proof fn lemma_single_desc_poll_to_sleep_no_lost_wakeup(s: WakeupState)
 }
 
 // ---------------------------------------------------------------------------
-// Part 4: Multi-queue worker generalization (§7.1 Step 2 & Step 4)
+// Part 4: Multi-queue worker refinement (§7.1 Step 2 & Step 4)
 // ---------------------------------------------------------------------------
 
-/// Models a Partition 0 worker serving `n_queues >= 1` queues where a single
-/// descriptor is published on queue `target < n_queues` while all other queues
-/// stay idle. Step 2 arms `avail_event` on every queue; Step 4 re-reads `avail.idx`
-/// on every queue and aborts sleep if ANY queue advanced.
+/// Models a Partition 0 worker serving `num_queues >= 1` queues where a guest
+/// publishes `target_batch_len >= 1` descriptor(s) on queue
+/// `target_q < num_queues` while all other queues remain idle.
+///
+/// Explicitly models the per-queue Step 2a arming loop (`armed_q[q]`) and
+/// Step 4 re-check loop (`rechecked_q[q]`):
+/// - Step 2b (`clear poll_active`) is enabled **only** once every queue
+///   `0 <= q < num_queues` has `armed_q[q] == true`.
+/// - Step 3 (`MFENCE`) flushes `avail_event_local[q]` to `avail_event_mem[q]`
+///   for every queue along with `poll_active`.
+/// - Step 4 re-checks every queue individually, aborting to `DAwakeHandling`
+///   if `avail.idx` advanced on `target_q`.
+/// - Step 5 (`PollOrHalt`) is enabled **only** once every queue
+///   `0 <= q < num_queues` has `rechecked_q[q] == true`.
 pub struct MultiQueueWorkerState {
     pub num_queues: nat,
     pub target_q: nat,
-    pub armed_all: bool,
-    pub rechecked_all: bool,
-    /// Per-queue protocol projection for `target_q` (all other queues are idle).
-    pub target: WakeupState,
+    pub base_avail: Seq<u16>,
+    pub avail_event_local: Seq<u16>,
+    pub avail_event_mem: Seq<u16>,
+    pub armed_q: Seq<bool>,
+    pub rechecked_q: Seq<bool>,
+    // Shared worker PC & `VcpuSharedState`
+    pub d_pc: DevPc,
+    pub poll_active_local: bool,
+    pub poll_active_mem: bool,
+    pub pending_events_mem: bool,
+    pub ipi_sent: bool,
+    // Guest-side state for `target_q`
+    pub target_batch_len: nat,
+    pub target_new_avail: u16,
+    pub target_g_pc: GuestPc,
+    pub target_ring_slot_local: bool,
+    pub target_ring_slot_mem: bool,
+    pub target_avail_idx_local: u16,
+    pub target_avail_idx_mem: u16,
+    pub target_dev_saw_new_avail: bool,
+    pub target_ring_data_visible_on_obs: bool,
 }
 
-/// If the worker serves `num_queues >= 1` queues and Step 2 arms `avail_event`
-/// on ALL queues (hence on `target_q`) and Step 4 re-checks ALL queues (hence
-/// `target_q`), then the single-descriptor no-lost-wakeup theorem carries over
-/// unchanged regardless of `num_queues`.
-pub proof fn lemma_multi_queue_no_lost_wakeup(
+impl MultiQueueWorkerState {
+    /// Projects the multi-queue worker onto the single-queue `WakeupState`
+    /// refinement for `target_q`. Note that `d_pc` advances from `D1TookPending`
+    /// to `D2ArmedAvailEvent` precisely when `armed_q[target_q]` becomes `true`,
+    /// and from `D4Fenced` to `D5RecheckedEmpty` precisely when
+    /// `rechecked_q[target_q]` becomes `true`.
+    pub open spec fn project_target(self) -> WakeupState
+        recommends
+            self.target_q < self.num_queues,
+            self.base_avail.len() == self.num_queues,
+            self.avail_event_local.len() == self.num_queues,
+            self.avail_event_mem.len() == self.num_queues,
+            self.armed_q.len() == self.num_queues,
+            self.rechecked_q.len() == self.num_queues,
+    {
+        let q = self.target_q as int;
+        let proj_d_pc = match self.d_pc {
+            DevPc::D1TookPending =>
+                if self.armed_q[q] { DevPc::D2ArmedAvailEvent } else { DevPc::D1TookPending },
+            DevPc::D4Fenced =>
+                if self.rechecked_q[q] { DevPc::D5RecheckedEmpty } else { DevPc::D4Fenced },
+            other => other,
+        };
+        WakeupState {
+            base_avail: self.base_avail[q],
+            batch_len: self.target_batch_len,
+            new_avail: self.target_new_avail,
+            g_pc: self.target_g_pc,
+            d_pc: proj_d_pc,
+            ring_slot_local: self.target_ring_slot_local,
+            ring_slot_mem: self.target_ring_slot_mem,
+            avail_idx_local: self.target_avail_idx_local,
+            avail_idx_mem: self.target_avail_idx_mem,
+            avail_event_local: self.avail_event_local[q],
+            avail_event_mem: self.avail_event_mem[q],
+            poll_active_local: self.poll_active_local,
+            poll_active_mem: self.poll_active_mem,
+            pending_events_mem: self.pending_events_mem,
+            ipi_sent: self.ipi_sent,
+            dev_saw_new_avail: self.target_dev_saw_new_avail,
+            ring_data_visible_on_obs: self.target_ring_data_visible_on_obs,
+        }
+    }
+}
+
+/// Initial state for a multi-queue worker serving `num_queues >= 1` queues with
+/// arbitrary initial `base_avail` and stale `init_avail_event` sequences.
+pub open spec fn init_multi_queue_state(
+    num_queues: nat,
+    target_q: nat,
+    base_avail: Seq<u16>,
+    init_avail_event: Seq<u16>,
+    target_batch_len: nat,
+) -> MultiQueueWorkerState
+    recommends
+        num_queues >= 1,
+        target_q < num_queues,
+        base_avail.len() == num_queues,
+        init_avail_event.len() == num_queues,
+        target_batch_len >= 1,
+{
+    let q = target_q as int;
+    MultiQueueWorkerState {
+        num_queues,
+        target_q,
+        base_avail,
+        avail_event_local: init_avail_event,
+        avail_event_mem: init_avail_event,
+        armed_q: Seq::new(num_queues, |_i: int| false),
+        rechecked_q: Seq::new(num_queues, |_i: int| false),
+        d_pc: DevPc::D0Polling,
+        poll_active_local: true,
+        poll_active_mem: true,
+        pending_events_mem: false,
+        ipi_sent: false,
+        target_batch_len,
+        target_new_avail: (((base_avail[q] as nat) + target_batch_len) % 65_536) as u16,
+        target_g_pc: GuestPc::G0Idle,
+        target_ring_slot_local: false,
+        target_ring_slot_mem: false,
+        target_avail_idx_local: base_avail[q],
+        target_avail_idx_mem: base_avail[q],
+        target_dev_saw_new_avail: false,
+        target_ring_data_visible_on_obs: true,
+    }
+}
+
+/// Discrete transitions of the multi-queue worker, guest publishing on
+/// `target_q`, and x86-TSO store-buffer flushes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MultiQueueAction {
+    GWriteRing,
+    GFenceRing,
+    GWriteAvail,
+    GFenceAvail,
+    GReadAvailEvent,
+    GNotifySetPending,
+    GNotifyFenceAndReadPoll,
+    DStep1TakePending,
+    DStep2aArmQueue { q: nat },
+    DStep2bClearPollActive,
+    DStep3Fence,
+    DStep4RecheckQueue { q: nat },
+    DStep5PollOrHalt,
+    FlushTargetRing,
+    FlushTargetAvailIdx,
+    FlushAvailEvent { q: nat },
+    FlushPollActive,
+}
+
+/// Transition relation for the multi-queue worker.
+pub open spec fn multi_queue_step(
     s: MultiQueueWorkerState,
+    act: MultiQueueAction,
+    s2: MultiQueueWorkerState,
+) -> bool {
+    let tq = s.target_q as int;
+    match act {
+        MultiQueueAction::GWriteRing =>
+            s.target_g_pc == GuestPc::G0Idle
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::G1RingWritten,
+                    target_ring_slot_local: true,
+                    ..s
+                }),
+        MultiQueueAction::GFenceRing =>
+            s.target_g_pc == GuestPc::G1RingWritten
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::G2RingFenced,
+                    target_ring_slot_mem: s.target_ring_slot_local,
+                    ..s
+                }),
+        MultiQueueAction::GWriteAvail =>
+            s.target_g_pc == GuestPc::G2RingFenced
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::G3AvailWritten,
+                    target_avail_idx_local: s.target_new_avail,
+                    ..s
+                }),
+        MultiQueueAction::GFenceAvail =>
+            s.target_g_pc == GuestPc::G3AvailWritten
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::G4AvailFenced,
+                    target_avail_idx_mem: s.target_avail_idx_local,
+                    ..s
+                }),
+        MultiQueueAction::GReadAvailEvent =>
+            s.target_g_pc == GuestPc::G4AvailFenced
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: if guest_should_notify(
+                        s.avail_event_mem[tq],
+                        s.base_avail[tq],
+                        s.target_batch_len,
+                    ) {
+                        GuestPc::G5NotifySetPending
+                    } else {
+                        GuestPc::GDone { notified: false }
+                    },
+                    ..s
+                }),
+        MultiQueueAction::GNotifySetPending =>
+            s.target_g_pc == GuestPc::G5NotifySetPending
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::G6NotifyFenced,
+                    pending_events_mem: true,
+                    ..s
+                }),
+        MultiQueueAction::GNotifyFenceAndReadPoll =>
+            s.target_g_pc == GuestPc::G6NotifyFenced
+                && s2 == (MultiQueueWorkerState {
+                    target_g_pc: GuestPc::GDone { notified: true },
+                    ipi_sent: s.ipi_sent || !s.poll_active_mem,
+                    ..s
+                }),
+        MultiQueueAction::DStep1TakePending =>
+            s.d_pc == DevPc::D0Polling
+                && s2 == (MultiQueueWorkerState {
+                    d_pc: if s.pending_events_mem {
+                        DevPc::DAwakeHandling
+                    } else {
+                        DevPc::D1TookPending
+                    },
+                    pending_events_mem: false,
+                    ..s
+                }),
+        // Step 2a loop: arm `avail_event[q] = base_avail[q]` for one queue `q`.
+        // Moves to `D2ArmedAvailEvent` once all queues are armed.
+        MultiQueueAction::DStep2aArmQueue { q } =>
+            s.d_pc == DevPc::D1TookPending
+                && q < s.num_queues
+                && !s.armed_q[q as int]
+                && ({
+                    let armed2 = s.armed_q.update(q as int, true);
+                    let all_armed = forall|i: int| 0 <= i < s.num_queues as int ==> armed2[i];
+                    s2 == (MultiQueueWorkerState {
+                        avail_event_local: s.avail_event_local.update(q as int, s.base_avail[q as int]),
+                        armed_q: armed2,
+                        d_pc: if all_armed { DevPc::D2ArmedAvailEvent } else { DevPc::D1TookPending },
+                        ..s
+                    })
+                }),
+        // Step 2b: allowed ONLY after every queue has been armed.
+        MultiQueueAction::DStep2bClearPollActive =>
+            s.d_pc == DevPc::D2ArmedAvailEvent
+                && (forall|i: int| 0 <= i < s.num_queues as int ==> s.armed_q[i])
+                && s2 == (MultiQueueWorkerState {
+                    d_pc: DevPc::D3ClearedPollActive,
+                    poll_active_local: false,
+                    ..s
+                }),
+        // Step 3: `MFENCE` flushes every queue's `avail_event` and `poll_active`.
+        MultiQueueAction::DStep3Fence =>
+            s.d_pc == DevPc::D3ClearedPollActive
+                && s2 == (MultiQueueWorkerState {
+                    d_pc: DevPc::D4Fenced,
+                    avail_event_mem: s.avail_event_local,
+                    poll_active_mem: s.poll_active_local,
+                    ..s
+                }),
+        // Step 4 loop: re-read `avail.idx` for queue `q`. If `q == target_q` and
+        // `target_avail_idx_mem != base_avail[target_q]`, abort sleep immediately.
+        // Moves to `D5RecheckedEmpty` once all queues have been re-checked.
+        MultiQueueAction::DStep4RecheckQueue { q } =>
+            s.d_pc == DevPc::D4Fenced
+                && q < s.num_queues
+                && !s.rechecked_q[q as int]
+                && (if q == s.target_q && s.target_avail_idx_mem != s.base_avail[tq] {
+                    s2 == (MultiQueueWorkerState {
+                        d_pc: DevPc::DAwakeHandling,
+                        poll_active_local: true,
+                        poll_active_mem: true,
+                        target_dev_saw_new_avail: true,
+                        target_ring_data_visible_on_obs: s.target_ring_slot_mem,
+                        ..s
+                    })
+                } else {
+                    let rechecked2 = s.rechecked_q.update(q as int, true);
+                    let all_rechecked = forall|i: int| 0 <= i < s.num_queues as int ==> rechecked2[i];
+                    s2 == (MultiQueueWorkerState {
+                        rechecked_q: rechecked2,
+                        d_pc: if all_rechecked { DevPc::D5RecheckedEmpty } else { DevPc::D4Fenced },
+                        ..s
+                    })
+                }),
+        // Step 5: `PollOrHalt` allowed ONLY after every queue has been re-checked.
+        MultiQueueAction::DStep5PollOrHalt =>
+            s.d_pc == DevPc::D5RecheckedEmpty
+                && (forall|i: int| 0 <= i < s.num_queues as int ==> s.rechecked_q[i])
+                && (if s.pending_events_mem {
+                    s2 == (MultiQueueWorkerState {
+                        d_pc: DevPc::DAwakeHandling,
+                        poll_active_local: true,
+                        poll_active_mem: true,
+                        ..s
+                    })
+                } else {
+                    s2 == (MultiQueueWorkerState {
+                        d_pc: DevPc::DHalted,
+                        ..s
+                    })
+                }),
+        MultiQueueAction::FlushTargetRing =>
+            s2 == (MultiQueueWorkerState {
+                target_ring_slot_mem: s.target_ring_slot_local,
+                ..s
+            }),
+        MultiQueueAction::FlushTargetAvailIdx =>
+            s2 == (MultiQueueWorkerState {
+                target_avail_idx_mem: s.target_avail_idx_local,
+                ..s
+            }),
+        MultiQueueAction::FlushAvailEvent { q } =>
+            q < s.num_queues
+                && s2 == (MultiQueueWorkerState {
+                    avail_event_mem: s.avail_event_mem.update(q as int, s.avail_event_local[q as int]),
+                    ..s
+                }),
+        MultiQueueAction::FlushPollActive =>
+            s2 == (MultiQueueWorkerState {
+                poll_active_mem: s.poll_active_local,
+                ..s
+            }),
+    }
+}
+
+/// Global inductive invariant for the multi-queue worker, connecting the
+/// per-queue `armed_q` / `rechecked_q` loop flags directly to `avail_event`
+/// visibility and the projected single-queue invariant `wakeup_inv(project_target())`.
+pub open spec fn multi_queue_inv(s: MultiQueueWorkerState) -> bool {
+    s.num_queues >= 1
+        && s.target_q < s.num_queues
+        && s.base_avail.len() == s.num_queues
+        && s.avail_event_local.len() == s.num_queues
+        && s.avail_event_mem.len() == s.num_queues
+        && s.armed_q.len() == s.num_queues
+        && s.rechecked_q.len() == s.num_queues
+        // Every queue marked armed has `avail_event_local[q] == base_avail[q]`
+        && (forall|i: int| 0 <= i < s.num_queues as int && s.armed_q[i] ==>
+            s.avail_event_local[i] == s.base_avail[i])
+        // `D0Polling` has not yet armed or re-checked any queue
+        && (s.d_pc == DevPc::D0Polling ==>
+            forall|i: int| 0 <= i < s.num_queues as int ==> !s.armed_q[i])
+        // `D0Polling`..`D3ClearedPollActive` have not yet re-checked any queue
+        && ((s.d_pc == DevPc::D0Polling || s.d_pc == DevPc::D1TookPending
+            || s.d_pc == DevPc::D2ArmedAvailEvent || s.d_pc == DevPc::D3ClearedPollActive) ==>
+            forall|i: int| 0 <= i < s.num_queues as int ==> !s.rechecked_q[i])
+        // Once past Step 2a, EVERY queue (including `target_q`) is armed
+        && ((s.d_pc == DevPc::D2ArmedAvailEvent || s.d_pc == DevPc::D3ClearedPollActive
+            || s.d_pc == DevPc::D4Fenced || s.d_pc == DevPc::D5RecheckedEmpty
+            || s.d_pc == DevPc::DHalted)
+            ==> forall|i: int| 0 <= i < s.num_queues as int ==> s.armed_q[i])
+        // Once past Step 3 (`MFENCE`), EVERY queue's armed `avail_event` is flushed to memory
+        && ((s.d_pc == DevPc::D4Fenced || s.d_pc == DevPc::D5RecheckedEmpty
+            || s.d_pc == DevPc::DHalted)
+            ==> forall|i: int| 0 <= i < s.num_queues as int ==>
+                s.avail_event_mem[i] == s.base_avail[i])
+        // Once past Step 4, EVERY queue (including `target_q`) has been re-checked
+        && ((s.d_pc == DevPc::D5RecheckedEmpty || s.d_pc == DevPc::DHalted)
+            ==> forall|i: int| 0 <= i < s.num_queues as int ==> s.rechecked_q[i])
+        // Projected single-queue invariant for `target_q` holds inductively
+        && wakeup_inv(s.project_target())
+}
+
+/// Base case: `init_multi_queue_state` satisfies `multi_queue_inv`.
+pub proof fn lemma_multi_queue_init_inv(
+    num_queues: nat,
+    target_q: nat,
+    base_avail: Seq<u16>,
+    init_avail_event: Seq<u16>,
+    target_batch_len: nat,
 )
     requires
-        s.num_queues >= 1,
-        s.target_q < s.num_queues,
-        wakeup_inv(s.target),
-        s.target.g_pc == (GuestPc::GDone { notified: false })
-            || s.target.g_pc == (GuestPc::GDone { notified: true }),
-        s.target.d_pc == DevPc::DAwakeHandling
-            || s.target.d_pc == DevPc::DHalted,
+        num_queues >= 1,
+        target_q < num_queues,
+        base_avail.len() == num_queues,
+        init_avail_event.len() == num_queues,
+        target_batch_len >= 1,
     ensures
-        s.target.d_pc == DevPc::DHalted ==> s.target.ipi_sent,
-        s.target.dev_saw_new_avail ==> s.target.ring_data_visible_on_obs,
-        s.target.g_pc == (GuestPc::GDone { notified: false })
-            ==> s.target.d_pc == DevPc::DAwakeHandling,
+        multi_queue_inv(init_multi_queue_state(
+            num_queues,
+            target_q,
+            base_avail,
+            init_avail_event,
+            target_batch_len,
+        )),
 {
+    let s = init_multi_queue_state(
+        num_queues,
+        target_q,
+        base_avail,
+        init_avail_event,
+        target_batch_len,
+    );
+    lemma_wakeup_init_inv(base_avail[target_q as int], init_avail_event[target_q as int], target_batch_len);
+    assert(s.project_target() == init_wakeup_state(
+        base_avail[target_q as int],
+        init_avail_event[target_q as int],
+        target_batch_len,
+    ));
+}
+
+/// Inductive step: every multi-queue worker, guest, and store-buffer flush
+/// action preserves `multi_queue_inv` by simulation onto `wakeup_step`
+/// (with stuttering on non-target queue arm/recheck/flush steps).
+pub proof fn lemma_multi_queue_step_preserves_inv(
+    s: MultiQueueWorkerState,
+    act: MultiQueueAction,
+    s2: MultiQueueWorkerState,
+)
+    requires
+        multi_queue_inv(s),
+        multi_queue_step(s, act, s2),
+    ensures
+        multi_queue_inv(s2),
+{
+    let p1 = s.project_target();
+    let p2 = s2.project_target();
+    match act {
+        MultiQueueAction::GWriteRing =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GWriteRing, p2),
+        MultiQueueAction::GFenceRing =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GFenceRing, p2),
+        MultiQueueAction::GWriteAvail =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GWriteAvail, p2),
+        MultiQueueAction::GFenceAvail =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GFenceAvail, p2),
+        MultiQueueAction::GReadAvailEvent =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GReadAvailEvent, p2),
+        MultiQueueAction::GNotifySetPending =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GNotifySetPending, p2),
+        MultiQueueAction::GNotifyFenceAndReadPoll =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::GNotifyFenceAndReadPoll, p2),
+        MultiQueueAction::DStep1TakePending => {
+            assert(!s.armed_q[s.target_q as int]);
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep1TakePending, p2);
+        }
+        MultiQueueAction::DStep2aArmQueue { q } => {
+            if q == s.target_q {
+                assert(wakeup_step(p1, WakeupAction::DStep2aArmAvailEvent, p2));
+                lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep2aArmAvailEvent, p2);
+            } else {
+                // Stuttering step on `target_q` (if `all_armed` triggers `D2`, `target_q` was already armed).
+                if s2.d_pc == DevPc::D2ArmedAvailEvent {
+                    assert(s2.armed_q[s.target_q as int]);
+                    assert(s.armed_q[s.target_q as int]);
+                }
+                assert(p2 == p1);
+            }
+        }
+        MultiQueueAction::DStep2bClearPollActive => {
+            assert(s.armed_q[s.target_q as int]);
+            assert(wakeup_step(p1, WakeupAction::DStep2bClearPollActive, p2));
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep2bClearPollActive, p2);
+        }
+        MultiQueueAction::DStep3Fence => {
+            assert(!s.rechecked_q[s.target_q as int]);
+            assert(wakeup_step(p1, WakeupAction::DStep3Fence, p2));
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep3Fence, p2);
+        }
+        MultiQueueAction::DStep4RecheckQueue { q } => {
+            if q == s.target_q {
+                assert(wakeup_step(p1, WakeupAction::DStep4RecheckAvail, p2));
+                lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep4RecheckAvail, p2);
+            } else {
+                // Stuttering step on `target_q` (if `all_rechecked` triggers `D5`, `target_q` was already re-checked).
+                if s2.d_pc == DevPc::D5RecheckedEmpty {
+                    assert(s2.rechecked_q[s.target_q as int]);
+                    assert(s.rechecked_q[s.target_q as int]);
+                }
+                assert(p2 == p1);
+            }
+        }
+        MultiQueueAction::DStep5PollOrHalt => {
+            assert(s.rechecked_q[s.target_q as int]);
+            assert(wakeup_step(p1, WakeupAction::DStep5PollOrHalt, p2));
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::DStep5PollOrHalt, p2);
+        }
+        MultiQueueAction::FlushTargetRing =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::FlushRing, p2),
+        MultiQueueAction::FlushTargetAvailIdx =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::FlushAvailIdx, p2),
+        MultiQueueAction::FlushAvailEvent { q } => {
+            if q == s.target_q {
+                lemma_wakeup_step_preserves_inv(p1, WakeupAction::FlushAvailEvent, p2);
+            } else {
+                assert(p2 == p1);
+            }
+        }
+        MultiQueueAction::FlushPollActive =>
+            lemma_wakeup_step_preserves_inv(p1, WakeupAction::FlushPollActive, p2),
+    }
+}
+
+/// Terminal no-lost-wakeup theorem for a multi-queue worker (§7.1):
+/// derived directly from `multi_queue_inv(s)` (established inductively by
+/// `lemma_multi_queue_init_inv` + `lemma_multi_queue_step_preserves_inv`).
+/// Proves that halting (`DHalted`) implies EVERY queue was both armed and
+/// re-checked, AND that no descriptor published on `target_q` is ever lost.
+pub proof fn lemma_multi_queue_no_lost_wakeup(s: MultiQueueWorkerState)
+    requires
+        multi_queue_inv(s),
+        s.target_g_pc == (GuestPc::GDone { notified: false })
+            || s.target_g_pc == (GuestPc::GDone { notified: true }),
+        s.d_pc == DevPc::DAwakeHandling
+            || s.d_pc == DevPc::DHalted,
+    ensures
+        s.d_pc == DevPc::DHalted ==> (
+            (forall|i: int| 0 <= i < s.num_queues as int ==> s.armed_q[i])
+                && (forall|i: int| 0 <= i < s.num_queues as int ==> s.rechecked_q[i])
+                && s.ipi_sent
+        ),
+        s.target_dev_saw_new_avail ==> s.target_ring_data_visible_on_obs,
+        s.target_g_pc == (GuestPc::GDone { notified: false })
+            ==> s.d_pc == DevPc::DAwakeHandling,
+{
+    lemma_no_lost_wakeup_terminal(s.project_target());
 }
 
 // ---------------------------------------------------------------------------
