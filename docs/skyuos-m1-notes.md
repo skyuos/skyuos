@@ -176,7 +176,27 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS08
 
-_Pending._
+- Branch: `gemini/FS08-cow-write-canonical-height`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`):
+  - `src/cow.rs`:
+    - Decoupled `BlockAllocator` trait (`alloc_block(&mut self) -> Result<BlockId, BlockIoError>`) so `FS08` compiles and tests independently of `FS10` (`PoolAllocator` will implement it in `FS11`).
+    - `CowCtx<'a, D, A>` carrying `layout`, `curr_txg`, `try_lz4`, `io`, `cache`, and `alloc`.
+    - `CowCommit { dnode, freed, allocated }` returning the updated `Dnode`, replaced/collapsed old non-hole `BlkPtr`s for `FS12::release`, and newly allocated non-hole `BlkPtr`s for caller tracking/rollback.
+    - `CowError` (`Io`, `Codec`, `BlkPtr`, `Dnode`, `Cache`, `Tree`, `InvalidAllocation`, `FreeDnode`, `BlockIndexOutOfRange`, `SizeOutOfRange`, `BirthTxgRegression`) with `Display`, `From`, and `core::error::Error`.
+    - `canonical_nlevels(highest_non_hole_block: Option<u64>) -> u8`: `None -> 1`, else smallest `n` in `1..=MAX_NLEVELS` such that `highest < 64^(n - 1)`.
+    - Operations: `cow_write_block`, `cow_write_blocks` (single CoW pass, last-write-wins dedup for duplicate indices, out-of-span all-zero writes skipped), `cow_punch_hole`, and `cow_truncate` (single-pass partial-tail zeroing + tail-range clearing, turning an all-zero tail block into a sparse hole).
+    - Invariants: bottom-up dual `phys_blake3` + `logical_blake3` computation without reading untouched siblings; `birth_txg = curr_txg` on rewritten blocks (rejecting `curr_txg < root_bp.birth_txg`); all-zero leaves and all-hole indirect blocks collapse to `BlkPtr::hole()`; top-down `can_collapse` along `slot == 0` avoids allocating throwaway indirect blocks during multi-level collapse; best-effort verified cache updates via `BlockCache::insert_verified`; `dnode.used_blocks` updated with saturating add/sub.
+  - `src/tree.rs` (PR #26 `FS07` review cleanup): added `TreeError::ChildBirthTxgAfterParent` and enforced `child.birth_txg <= parent.birth_txg` on non-hole descent in `read_object_block`; replaced private intra-doc link to `BlockCache::insert_verified` in `read_verified_block` doc comment.
+  - `src/cache.rs` (PR #26 `FS07` review cleanup): restricted `BlockCache::insert_verified` to `pub(crate)` (keeping `BlockProvenance` public because `get_verified` is public).
+  - `src/lib.rs`: exported `cow` and re-exported `canonical_nlevels`, `cow_punch_hole`, `cow_truncate`, `cow_write_block`, `cow_write_blocks`, `BlockAllocator`, `CowCommit`, `CowCtx`, `CowError`.
+  - Unit tests cover `canonical_nlevels` boundaries, height growth `1 -> 2 -> 3 -> 4` across fan-out-64 boundaries (`0`, `63`, `64`, `4095`, `4096`), zero reads of untouched siblings on overwrite (counting `BlockIo`), the §6.3 counterexample (256 KiB object, block `0 = "a"`, block `10 = "b"`, all-zero overwrite of block `10` with unchanged `size` collapses `2 -> 1` with `allocated = []` and old indirect + block `10` in `freed`), truncate partial-tail zeroing / all-zero tail hole collapse / truncate-to-0, multi-subtree hole punch freeing every leaf & indirect block, placement- and TXG-independent `logical_blake3` with distinct `phys_blake3`, duplicate batch writes & error validation (`BlockIndexOutOfRange`, `FreeDnode`, `BirthTxgRegression`, `InvalidAllocation`), and `child.birth_txg > parent.birth_txg` rejection in `tree.rs`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS09
 
