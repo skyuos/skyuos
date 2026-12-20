@@ -49,6 +49,11 @@ pub const VRING_DESC_F_ALLOWED: u16 = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
 /// Sentinel marking the end of a private shadow descriptor chain.
 const CHAIN_END: u16 = u16::MAX;
 
+/// Full `u16` index wrap count; saturating `unchecked_used_publications` at
+/// this value prevents silently dropping a wakeup when `used.idx` wraps back
+/// to `last_used_notified`.
+const FULL_IDX_WRAP: u32 = u16::MAX as u32 + 1;
+
 const _: () = {
     assert!(VRING_QUEUE_SIZE < CHAIN_END as usize);
     assert!(VRING_QUEUE_SIZE.is_multiple_of(64));
@@ -464,6 +469,8 @@ pub struct DeviceSplitRing {
     data_region: ArenaRegion,
     last_avail_idx: u16,
     used_idx: u16,
+    last_used_notified: u16,
+    unchecked_used_publications: u32,
     num_in_flight: u16,
     chain_next: [u16; VRING_QUEUE_SIZE],
     in_flight_desc: DescBitmap,
@@ -522,6 +529,8 @@ impl DeviceSplitRing {
             data_region,
             last_avail_idx: 0,
             used_idx: 0,
+            last_used_notified: 0,
+            unchecked_used_publications: 0,
             num_in_flight: 0,
             chain_next: [CHAIN_END; VRING_QUEUE_SIZE],
             in_flight_desc: DescBitmap::new(),
@@ -553,6 +562,8 @@ impl DeviceSplitRing {
     pub fn reset(&mut self) {
         self.last_avail_idx = 0;
         self.used_idx = 0;
+        self.last_used_notified = 0;
+        self.unchecked_used_publications = 0;
         self.num_in_flight = 0;
         self.chain_next.fill(CHAIN_END);
         self.in_flight_desc.clear();
@@ -588,6 +599,17 @@ impl DeviceSplitRing {
     /// Returns the next `used.idx` cursor to be published.
     pub const fn used_idx(&self) -> u16 {
         self.used_idx
+    }
+
+    /// Returns the `used.idx` cursor as of the last successful `used_event` check.
+    pub const fn last_used_notified(&self) -> u16 {
+        self.last_used_notified
+    }
+
+    /// Returns the number of `used` publications made since the last successful
+    /// `used_event` check, saturating at `65_536` (`u16::MAX + 1`).
+    pub const fn unchecked_used_publications(&self) -> u32 {
+        self.unchecked_used_publications
     }
 
     /// Returns the number of validated descriptor chains currently in flight.
@@ -801,9 +823,11 @@ impl DeviceSplitRing {
     /// with `Release` ordering, releases the private in-flight shadow chain, and
     /// returns the new `used.idx` **without** fencing or reading `used_event`.
     ///
-    /// Use together with [`Self::notify_used_if_due`] or
-    /// [`Self::should_notify_used`] to coalesce event checks across a batch of
-    /// completions.
+    /// Increments [`Self::unchecked_used_publications`] (saturating at
+    /// `65_536`). Use together with [`Self::flush_used_notifications`],
+    /// [`Self::should_notify_pending_used`], or [`Self::notify_used_if_due`] to
+    /// coalesce event checks across a batch of completions without losing a
+    /// wakeup across a full `u16` index wrap.
     pub fn complete_used_deferred(
         &mut self,
         arena: &impl UntypedSliceOps,
@@ -834,11 +858,18 @@ impl DeviceSplitRing {
 
         self.release_in_flight_chain(head);
         self.used_idx = new_idx;
+        self.unchecked_used_publications = self
+            .unchecked_used_publications
+            .saturating_add(1)
+            .min(FULL_IDX_WRAP);
         Ok(new_idx)
     }
 
     /// Emits `arena.fence_seq_cst()`, reads `avail.used_event`, and returns
+    /// `true` if `unchecked_used_publications >= 65_536` or
     /// `need_event(new_used_idx, old_used_idx, used_event)`.
+    ///
+    /// Does not modify `last_used_notified` or `unchecked_used_publications`.
     pub fn should_notify_used(
         &self,
         arena: &impl UntypedSliceOps,
@@ -852,29 +883,100 @@ impl DeviceSplitRing {
         let used_event = self
             .read_used_event(arena)
             .map_err(DeviceRingError::Arena)?;
-        Ok(need_event(new_used_idx, old_used_idx, used_event))
+        let forced = self.unchecked_used_publications >= FULL_IDX_WRAP;
+        Ok(forced || need_event(new_used_idx, old_used_idx, used_event))
+    }
+
+    /// Checks whether a guest completion event is due for all `used`
+    /// publications accumulated since the last successful check.
+    ///
+    /// Short-circuits with `Ok(false)` (no fence or DMA read) when
+    /// `unchecked_used_publications == 0`. Otherwise emits
+    /// `arena.fence_seq_cst()`, reads `avail.used_event`, forces `Ok(true)` if
+    /// `unchecked_used_publications >= 65_536`, and updates
+    /// `last_used_notified` / clears `unchecked_used_publications` **only**
+    /// after `read_used_event` succeeds (preserving saturation for retries on
+    /// DMA error).
+    pub fn should_notify_pending_used(
+        &mut self,
+        arena: &impl UntypedSliceOps,
+    ) -> Result<bool, DeviceRingError> {
+        if self.unchecked_used_publications == 0 {
+            return Ok(false);
+        }
+        let notify = self.should_notify_used(arena, self.last_used_notified, self.used_idx)?;
+        self.last_used_notified = self.used_idx;
+        self.unchecked_used_publications = 0;
+        Ok(notify)
+    }
+
+    /// Flushes pending `used` completion notifications since the last
+    /// successful check, injecting this ring's `event_mask` via `injector` when
+    /// due.
+    ///
+    /// Short-circuits with `Ok(false)` (no fence, DMA read, or injection) when
+    /// `unchecked_used_publications == 0`. When saturated (`>= 65_536`), still
+    /// executes `arena.fence_seq_cst()` and reads `avail.used_event`, then
+    /// forces injection. Updates `last_used_notified` and clears
+    /// `unchecked_used_publications` **only** after both `read_used_event` and
+    /// any required `injector.inject_event` succeed.
+    pub fn flush_used_notifications(
+        &mut self,
+        arena: &impl UntypedSliceOps,
+        injector: &mut impl EventInjector,
+    ) -> Result<bool, DeviceRingError> {
+        if self.unchecked_used_publications == 0 {
+            return Ok(false);
+        }
+        let should = self.should_notify_used(arena, self.last_used_notified, self.used_idx)?;
+        if should {
+            injector
+                .inject_event(self.partition_id, self.event_mask)
+                .map_err(DeviceRingError::EventInject)?;
+        }
+        self.last_used_notified = self.used_idx;
+        self.unchecked_used_publications = 0;
+        Ok(should)
+    }
+
+    /// Convenience wrapper around [`Self::flush_used_notifications`] that
+    /// injects completion events through a [`P0Frame`].
+    pub fn flush_used_notifications_with_frame(
+        &mut self,
+        arena: &impl UntypedSliceOps,
+        frame: &mut impl P0Frame,
+    ) -> Result<bool, DeviceRingError> {
+        let mut injector = P0FrameEventInjector(frame);
+        self.flush_used_notifications(arena, &mut injector)
     }
 
     /// Checks whether a guest completion event is due for the published range
-    /// `[old_used_idx, new_used_idx)` and injects this ring's `event_mask` via
-    /// `injector` if so.
+    /// `[old_used_idx, new_used_idx)` (or forced by `65_536`-wrap saturation)
+    /// and injects this ring's `event_mask` via `injector` if so.
     ///
-    /// Returns `Ok(true)` if an event was injected, `Ok(false)` if suppressed.
+    /// Short-circuits with `Ok(false)` when `unchecked_used_publications == 0`
+    /// and `old_used_idx == new_used_idx`. Updates `last_used_notified` and
+    /// clears `unchecked_used_publications` **only** after both
+    /// `read_used_event` and any required `injector.inject_event` succeed.
     pub fn notify_used_if_due(
-        &self,
+        &mut self,
         arena: &impl UntypedSliceOps,
         old_used_idx: u16,
         new_used_idx: u16,
         injector: &mut impl EventInjector,
     ) -> Result<bool, DeviceRingError> {
-        if self.should_notify_used(arena, old_used_idx, new_used_idx)? {
+        if self.unchecked_used_publications == 0 && old_used_idx == new_used_idx {
+            return Ok(false);
+        }
+        let should = self.should_notify_used(arena, old_used_idx, new_used_idx)?;
+        if should {
             injector
                 .inject_event(self.partition_id, self.event_mask)
                 .map_err(DeviceRingError::EventInject)?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        self.last_used_notified = self.used_idx;
+        self.unchecked_used_publications = 0;
+        Ok(should)
     }
 
     /// Publishes one completed descriptor chain on `used.ring`, issues the
@@ -882,26 +984,27 @@ impl DeviceSplitRing {
     /// returns whether the guest requires an event injection.
     ///
     /// If reading `avail.used_event` fails after `used.idx` was published,
-    /// `used_idx` remains advanced and the chain remains released because the
-    /// guest may already have observed the completion.
+    /// `used_idx` remains advanced and the chain remains released while
+    /// `unchecked_used_publications` remains incremented so a later retry
+    /// preserves wrap-saturation safety.
     pub fn complete_used(
         &mut self,
         arena: &impl UntypedSliceOps,
         head: u16,
         written_len: u32,
     ) -> Result<bool, DeviceRingError> {
-        let old_idx = self.used_idx;
-        let new_idx = self.complete_used_deferred(arena, head, written_len)?;
-        self.should_notify_used(arena, old_idx, new_idx)
+        self.complete_used_deferred(arena, head, written_len)?;
+        self.should_notify_pending_used(arena)
     }
 
     /// Publishes one completed descriptor chain on `used.ring`, fences, checks
     /// `avail.used_event`, and injects this ring's event bit via `injector` when
-    /// due.
+    /// due (including when forced by `65_536`-wrap saturation).
     ///
     /// If `avail.used_event` reading or `injector.inject_event` fails after
     /// `used.idx` was published, `used_idx` remains advanced and the chain
-    /// remains released.
+    /// remains released while `unchecked_used_publications` remains incremented
+    /// so a later retry preserves wrap-saturation safety.
     pub fn complete_used_and_notify(
         &mut self,
         arena: &impl UntypedSliceOps,
@@ -909,14 +1012,8 @@ impl DeviceSplitRing {
         written_len: u32,
         injector: &mut impl EventInjector,
     ) -> Result<bool, DeviceRingError> {
-        if self.complete_used(arena, head, written_len)? {
-            injector
-                .inject_event(self.partition_id, self.event_mask)
-                .map_err(DeviceRingError::EventInject)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.complete_used_deferred(arena, head, written_len)?;
+        self.flush_used_notifications(arena, injector)
     }
 
     /// Convenience wrapper around [`Self::complete_used_and_notify`] that
@@ -936,6 +1033,8 @@ impl DeviceSplitRing {
     pub(crate) fn set_cursors_for_test(&mut self, last_avail_idx: u16, used_idx: u16) {
         self.last_avail_idx = last_avail_idx;
         self.used_idx = used_idx;
+        self.last_used_notified = used_idx;
+        self.unchecked_used_publications = 0;
     }
 
     fn check_arena_meta_bounds(&self, arena: &impl UntypedSliceOps) -> Result<(), DeviceRingError> {
@@ -1752,7 +1851,193 @@ mod tests {
             Err(DeviceRingError::EventInject(FrameError::InvalidState))
         );
         assert_eq!(dev.used_idx(), 1);
+        assert_eq!(dev.last_used_notified(), 0);
+        assert_eq!(dev.unchecked_used_publications(), 1);
         assert_eq!(dev.num_in_flight(), 0);
         assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+    }
+
+    /// Test wrapper that can inject a one-shot error on reading `avail.used_event`.
+    struct FailUsedEventArena<'a> {
+        inner: &'a MockArenaView,
+        fail_used_event: Cell<bool>,
+        fences: Cell<usize>,
+        used_event_reads: Cell<usize>,
+    }
+
+    impl<'a> FailUsedEventArena<'a> {
+        fn new(inner: &'a MockArenaView) -> Self {
+            Self {
+                inner,
+                fail_used_event: Cell::new(false),
+                fences: Cell::new(0),
+                used_event_reads: Cell::new(0),
+            }
+        }
+    }
+
+    impl UntypedSliceOps for FailUsedEventArena<'_> {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+            self.inner.read_bytes(off, dst)
+        }
+
+        fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
+            self.inner.write_bytes(off, src)
+        }
+
+        fn load_u16_acquire(&self, off: usize) -> Result<u16, FrameError> {
+            if off == VIRTIO_BLK_RING.offset + VRING_AVAIL_USED_EVENT_OFFSET {
+                self.used_event_reads.set(self.used_event_reads.get() + 1);
+                if self.fail_used_event.get() {
+                    return Err(FrameError::Fault);
+                }
+            }
+            self.inner.load_u16_acquire(off)
+        }
+
+        fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+            self.inner.store_u16_release(off, val)
+        }
+
+        fn load_u32_acquire(&self, off: usize) -> Result<u32, FrameError> {
+            self.inner.load_u32_acquire(off)
+        }
+
+        fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
+            self.inner.store_u32_release(off, val)
+        }
+
+        fn fence_seq_cst(&self) {
+            self.fences.set(self.fences.get() + 1);
+            self.inner.fence_seq_cst();
+        }
+    }
+
+    #[test]
+    fn full_u16_wrap_between_used_checks_forces_notification() {
+        let arena = MockArenaView::with_len(VIRTIO_BLK_DATA.offset + 0x1000).unwrap();
+        let data_region = ArenaRegion::new(VIRTIO_BLK_DATA.offset, 0x1000);
+        let mut guest = MockGuestRing::new(VIRTIO_BLK_RING);
+        let mut dev =
+            DeviceSplitRing::from_regions(1, EV_VIRTIO_BLK, VIRTIO_BLK_RING, data_region).unwrap();
+        let mut chain = DescriptorChain::new();
+        guest.write_desc(&arena, 0, encode_desc(data_region.offset as u64, 64, 0, 0));
+        // Set `used_event` so `need_event(0, 0, 65535)` would return false.
+        guest.set_used_event(&arena, u16::MAX);
+
+        // Recycle 65,535 deferred completions without checking `used_event`.
+        for _ in 0..u16::MAX {
+            guest.push_avail(&arena, 0);
+            assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+            dev.complete_used_deferred(&arena, 0, 64).unwrap();
+            assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+        }
+        assert_eq!(dev.used_idx(), u16::MAX);
+        assert_eq!(dev.last_used_notified(), 0);
+        assert_eq!(dev.unchecked_used_publications(), u16::MAX as u32);
+
+        // 65,536th completion wraps `used_idx` back to `0 == last_used_notified`.
+        guest.push_avail(&arena, 0);
+        assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+        dev.complete_used_deferred(&arena, 0, 64).unwrap();
+        assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+        assert_eq!(dev.used_idx(), 0);
+        assert_eq!(dev.last_used_notified(), 0);
+        assert_eq!(dev.unchecked_used_publications(), FULL_IDX_WRAP);
+        assert!(!need_event(
+            dev.used_idx(),
+            dev.last_used_notified(),
+            u16::MAX
+        ));
+
+        // DMA read error on `used_event` must preserve saturation.
+        let tracked = FailUsedEventArena::new(&arena);
+        tracked.fail_used_event.set(true);
+        let mut injector = RecordingInjector::new();
+        assert_eq!(
+            dev.flush_used_notifications(&tracked, &mut injector),
+            Err(DeviceRingError::Arena(FrameError::Fault))
+        );
+        assert_eq!(dev.unchecked_used_publications(), FULL_IDX_WRAP);
+        assert!(injector.events.is_empty());
+
+        // Injector error after `used_event` read must also preserve saturation.
+        tracked.fail_used_event.set(false);
+        injector.fail_with = Some(FrameError::InvalidState);
+        assert_eq!(
+            dev.flush_used_notifications(&tracked, &mut injector),
+            Err(DeviceRingError::EventInject(FrameError::InvalidState))
+        );
+        assert_eq!(dev.unchecked_used_publications(), FULL_IDX_WRAP);
+
+        // Retry succeeds: fences, reads `used_event`, forces wake, and clears saturation.
+        injector.fail_with = None;
+        let fences_before = tracked.fences.get();
+        let reads_before = tracked.used_event_reads.get();
+        assert!(dev
+            .flush_used_notifications(&tracked, &mut injector)
+            .unwrap());
+        assert_eq!(tracked.fences.get(), fences_before + 1);
+        assert_eq!(tracked.used_event_reads.get(), reads_before + 1);
+        assert_eq!(injector.events, alloc::vec![(1, EV_VIRTIO_BLK)]);
+        assert_eq!(dev.unchecked_used_publications(), 0);
+
+        // Immediate follow-up is a strict zero-op (no fence, no read, no kick).
+        let fences_after = tracked.fences.get();
+        let reads_after = tracked.used_event_reads.get();
+        assert!(!dev
+            .flush_used_notifications(&tracked, &mut injector)
+            .unwrap());
+        assert_eq!(tracked.fences.get(), fences_after);
+        assert_eq!(tracked.used_event_reads.get(), reads_after);
+        assert_eq!(injector.events.len(), 1);
+
+        // Also verify `notify_used_if_due(0, 0)` forces wake when saturated and
+        // short-circuits on the follow-up call.
+        for _ in 0..u16::MAX {
+            guest.push_avail(&arena, 0);
+            assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+            dev.complete_used_deferred(&arena, 0, 64).unwrap();
+            assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+        }
+        guest.push_avail(&arena, 0);
+        assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+        assert!(dev
+            .complete_used_and_notify(&arena, 0, 64, &mut injector)
+            .unwrap());
+        assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+        assert_eq!(injector.events.len(), 2);
+        assert_eq!(dev.unchecked_used_publications(), 0);
+
+        // Saturate once more, test `notify_used_if_due(0, 0)` and `reset()`.
+        for _ in 0..FULL_IDX_WRAP {
+            guest.push_avail(&arena, 0);
+            assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+            dev.complete_used_deferred(&arena, 0, 64).unwrap();
+            assert_eq!(guest.pop_used(&arena), Some((0, 64)));
+        }
+        assert!(dev
+            .notify_used_if_due(&tracked, 0, 0, &mut injector)
+            .unwrap());
+        assert_eq!(injector.events.len(), 3);
+        assert_eq!(dev.unchecked_used_publications(), 0);
+        let fences_noop = tracked.fences.get();
+        assert!(!dev
+            .notify_used_if_due(&tracked, 0, 0, &mut injector)
+            .unwrap());
+        assert_eq!(tracked.fences.get(), fences_noop);
+
+        // Reset clears pending unchecked publications without notifying.
+        guest.push_avail(&arena, 0);
+        assert!(dev.pop_avail_into(&arena, &mut chain).unwrap());
+        dev.complete_used_deferred(&arena, 0, 64).unwrap();
+        assert_eq!(dev.unchecked_used_publications(), 1);
+        dev.reset();
+        assert_eq!(dev.unchecked_used_publications(), 0);
+        assert_eq!(dev.last_used_notified(), 0);
     }
 }
