@@ -422,16 +422,21 @@ fn recv_stream_inner(
         }
     };
 
+    let has_tracker = tracker.is_some();
     let commit_outcome = match pool.commit_txg_checked(
         io,
         opts.timestamp_ns,
         opts.try_lz4,
         false,
         Some(header.target_root_logical),
+        tracker,
     ) {
         Ok(outcome) => outcome,
         Err(txg_err) => {
-            let err = RecvError::Txg(txg_err);
+            let err = match txg_err {
+                TxgError::Release(release_err) => RecvError::Release(release_err),
+                other => RecvError::Txg(other),
+            };
             if !err.is_io_error() {
                 pool.restore_tx(snap);
             }
@@ -447,12 +452,8 @@ fn recv_stream_inner(
         }
     };
 
-    let enqueued_frees = if let Some(tracker) = tracker {
-        if commit.wrote_uberblock {
-            tracker.enqueue_commit_result(&commit, pool.layout())?
-        } else {
-            0
-        }
+    let enqueued_frees = if has_tracker && commit.wrote_uberblock {
+        commit.freed.len()
     } else {
         0
     };
@@ -2279,5 +2280,129 @@ mod tests {
         assert_eq!(summary.root_logical_blake3, target_logical);
         assert_eq!(summary.objects_freed, created_high.len() as u64);
         assert_eq!(pool.objset().meta_dnode().nlevels, 1);
+    }
+
+    #[test]
+    fn conflicting_tracker_rejects_before_publish_with_zero_flushes() {
+        let layout = test_layout(256);
+        let mut io = MemFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x11; 32], 32).unwrap();
+
+        let h1 = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 1)
+            .unwrap();
+        let old_data = compressible_block(0x31);
+        pool.write_object_block(&mut io, h1, 0, &old_data, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        pool.commit_txg(&mut io, 10, false, false).unwrap();
+
+        let old_txg = pool.committed_txg();
+        let old_root_bp = *pool.objset().root_bp();
+        let old_logical = pool.objset().root().logical_blake3().unwrap();
+        let old_on_disk_free = pool.allocator().on_disk_free_blocks();
+        let old_allocatable = pool.allocator().allocatable_blocks();
+        let old_ub = pool.last_uberblock().cloned().unwrap();
+        let base_id = make_manifest_id(0x88);
+
+        let new_data = compressible_block(0x62);
+        let target_logical = {
+            let mut r_io = MemFaultIo::new(layout.total_blocks());
+            let mut r_pool = Pool::new_empty(layout, [0x11; 32], 32).unwrap();
+            let rh = r_pool
+                .alloc_object(&mut r_io, ObjectType::FileData, 0o100_644, 0, 0, 1)
+                .unwrap();
+            r_pool
+                .write_object_block(&mut r_io, rh, 0, &new_data, Some(BLOCK_SIZE as u64), false)
+                .unwrap();
+            r_pool.commit_txg(&mut r_io, 10, false, false).unwrap();
+            r_pool.objset().root().logical_blake3().unwrap()
+        };
+
+        // Pre-seed a conflicting/stale tracker already tracking `old_root_bp`.
+        let mut tracker = ReleaseTracker::with_durable_txg(old_txg);
+        tracker.enqueue_validated_freed(&[old_root_bp], old_txg);
+        assert_eq!(tracker.pending_count(), 1);
+
+        let header = StreamHeader {
+            lineage_id: [0xF1; 16],
+            target_root_phys: [0; 16],
+            target_root_logical: target_logical,
+            base: Some(StreamBase {
+                manifest_id: base_id,
+                root_logical: old_logical,
+            }),
+        };
+        let records = vec![
+            StreamRecord::Object {
+                id: h1.id,
+                obj_type: ObjectType::FileData,
+                replace: true,
+                nlevels: 1,
+                mode: 0o100_644,
+                size: BLOCK_SIZE as u64,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                flags: 0,
+                atime_ns: 1,
+                mtime_ns: 1,
+                ctime_ns: 1,
+            },
+            StreamRecord::Write {
+                id: h1.id,
+                block_idx: 0,
+                data: new_data,
+            },
+        ];
+
+        io.clear_ops();
+        let err = recv_stream_with_tracker(
+            &mut pool,
+            &mut io,
+            &mut tracker,
+            &header,
+            &records,
+            RecvOptions::incremental(base_id, None, false, 20),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RecvError::Release(ReleaseError::DoubleRelease {
+                block: old_root_bp.offset_blocks,
+                existing_txg: old_txg,
+            })
+        );
+
+        // Zero flushes and zero uberblock writes occurred!
+        assert_eq!(io.flush_count, 0);
+        assert!(io
+            .ops
+            .iter()
+            .all(|op| matches!(op, IoOp::Write(id) if layout.is_data_block(*id))));
+
+        // Pool state, allocator, and tracker are untouched.
+        assert_eq!(pool.state(), VolumeState::Clean);
+        assert_eq!(pool.committed_txg(), old_txg);
+        assert_eq!(pool.objset().root_bp(), &old_root_bp);
+        assert_eq!(pool.last_uberblock(), Some(&old_ub));
+        assert_eq!(pool.allocator().on_disk_free_blocks(), old_on_disk_free);
+        assert_eq!(pool.allocator().allocatable_blocks(), old_allocatable);
+        assert!(pool.pending_allocated().is_empty());
+        assert!(pool.pending_freed().is_empty());
+        assert_eq!(tracker.pending_count(), 1);
+
+        // Power-loss reopen reads back the old root and old data intact.
+        io.crash_power_loss();
+        let mut reopened = Pool::open(&mut io, layout, None, 32).unwrap().unwrap();
+        assert_eq!(reopened.committed_txg(), old_txg);
+        assert_eq!(
+            reopened.objset().root().logical_blake3().unwrap(),
+            old_logical
+        );
+        let mut got = [0u8; BLOCK_SIZE];
+        reopened
+            .read_object_block(&mut io, h1, 0, &mut got)
+            .unwrap();
+        assert_eq!(got, *old_data);
     }
 }

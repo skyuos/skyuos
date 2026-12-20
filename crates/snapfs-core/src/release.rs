@@ -452,11 +452,28 @@ impl ReleaseTracker {
             return Ok(0);
         }
         let freeing_txg = result.committed_txg;
+        self.validate_prior_freed(&result.freed, freeing_txg, layout)?;
+        Ok(self.enqueue_validated_freed(&result.freed, freeing_txg))
+    }
+
+    /// Pre-validates that every prior-TXG block in `freed` can be enqueued
+    /// into `DeferredFree[freeing_txg]` without bounds, `birth_txg`, or
+    /// `DoubleRelease` errors.
+    ///
+    /// Called before Barrier #1 / uberblock publish so a conflicting or stale
+    /// [`ReleaseTracker`] rejects cleanly without publishing an un-tracked
+    /// commit.
+    pub(crate) fn validate_prior_freed(
+        &self,
+        freed: &[BlkPtr],
+        freeing_txg: Txg,
+        layout: &PoolLayout,
+    ) -> Result<(), ReleaseError> {
         let data_start = layout.data_start();
         let data_end = layout.data_end();
 
         let mut seen = BTreeSet::new();
-        for &bp in &result.freed {
+        for &bp in freed {
             validate_blkptr_bounds(bp, data_start, data_end)?;
             if bp.birth_txg >= freeing_txg {
                 return Err(ReleaseError::BirthAfterFreeing {
@@ -478,18 +495,22 @@ impl ReleaseTracker {
                 });
             }
         }
+        Ok(())
+    }
 
-        if result.freed.is_empty() {
-            return Ok(0);
+    /// Infallibly enqueues a slice previously approved by
+    /// [`Self::validate_prior_freed`] into `DeferredFree[freeing_txg]`.
+    pub(crate) fn enqueue_validated_freed(&mut self, freed: &[BlkPtr], freeing_txg: Txg) -> usize {
+        if freed.is_empty() {
+            return 0;
         }
-
         let bucket = self.deferred.entry(freeing_txg.get()).or_default();
-        bucket.reserve(result.freed.len());
-        for &bp in &result.freed {
+        bucket.reserve(freed.len());
+        for &bp in freed {
             bucket.push(bp);
             self.tracked_blocks.insert(bp.offset_blocks, freeing_txg);
         }
-        Ok(result.freed.len())
+        freed.len()
     }
 
     /// Drains every `DeferredFree[txg]` bucket with `txg <= durable_txg` into

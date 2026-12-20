@@ -905,7 +905,7 @@ impl Pool {
         try_lz4: bool,
         force: bool,
     ) -> Result<TxgCommitResult, TxgError> {
-        match self.commit_txg_checked(io, timestamp_ns, try_lz4, force, None)? {
+        match self.commit_txg_checked(io, timestamp_ns, try_lz4, force, None, None)? {
             CommitCheckOutcome::Committed(res) => Ok(*res),
             CommitCheckOutcome::RootDigestMismatch { .. } => {
                 unreachable!("root digest check is skipped when expected_root_logical is None")
@@ -977,12 +977,13 @@ impl Pool {
 
     /// Runs the four-phase commit barrier, optionally verifying
     /// `objset_commit.root.logical_blake3()` against `expected_root_logical`
-    /// **before** persisting `alloc_tree`, issuing Barrier #1 `FLUSH`, or
-    /// writing the uberblock ring.
+    /// and pre-validating `tracker` admission **before** persisting
+    /// `alloc_tree`, issuing Barrier #1 `FLUSH`, or writing the uberblock ring.
     ///
-    /// On digest mismatch, restores `self.objset` and `self.allocator`,
-    /// invalidates newly written `ObjSet` cache entries, and returns
-    /// [`CommitCheckOutcome::RootDigestMismatch`] without touching durable state.
+    /// On digest mismatch or tracker rejection, restores `self.objset` and
+    /// `self.allocator`, invalidates newly written `ObjSet` cache entries, and
+    /// returns without touching durable state or `tracker`. When Barrier #2
+    /// succeeds, enqueues `prior_freed` into `tracker` infallibly.
     pub(crate) fn commit_txg_checked(
         &mut self,
         io: &mut impl BlockIo,
@@ -990,6 +991,7 @@ impl Pool {
         try_lz4: bool,
         force: bool,
         expected_root_logical: Option<[u8; 16]>,
+        tracker: Option<&mut ReleaseTracker>,
     ) -> Result<CommitCheckOutcome, TxgError> {
         // Phase 0: Pre-flight checks (zero I/O issued).
         self.ensure_clean()?;
@@ -1166,6 +1168,24 @@ impl Pool {
             }
         }
 
+        // Pre-durability ReleaseTracker admission check (FS26): reject a stale
+        // or conflicting tracker before persisting alloc_tree, flushing, or
+        // writing any uberblock so post-commit enqueue is infallible.
+        if let Some(tracker_ref) = tracker.as_deref() {
+            if let Err(release_err) =
+                tracker_ref.validate_prior_freed(&prior_freed, curr_txg, &self.layout)
+            {
+                for bp in &objset_commit.allocated {
+                    if !bp.is_hole() {
+                        let _ = self.cache.invalidate(bp.offset_blocks);
+                    }
+                }
+                self.objset = saved_objset;
+                self.allocator = saved_allocator;
+                return Err(TxgError::Release(release_err));
+            }
+        }
+
         // Phase 1c: Persist alloc_tree covering on_disk_free without flushing device.
         let (alloc_tree_bp, alloc_bps) = match self.allocator.persist(&self.layout, curr_txg, io) {
             Ok(res) => res,
@@ -1224,7 +1244,10 @@ impl Pool {
             return Err(TxgError::Io(io_err));
         }
 
-        // Commit succeeded: advance TXG state.
+        // Commit succeeded: advance TXG state and enqueue pre-validated frees infallibly.
+        if let Some(tracker_mut) = tracker {
+            let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+        }
         self.committed_txg = curr_txg;
         self.curr_txg = curr_txg.next().unwrap_or(curr_txg);
         self.last_uberblock = Some(ub.clone());
