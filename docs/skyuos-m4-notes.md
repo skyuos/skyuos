@@ -27,7 +27,18 @@ _Pending._
 
 ## IO13
 
-_Pending._
+- Branch: `gemini/IO13-gro-receive`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `crates/partition0-io/src/gro_receive.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - **Bounded flow table (`GroTable`, `GroConfig`, `GroError`, `GroStats`, `GroFlowKey`, `GroPacket`, `GroChecksumMode`):** Fixed `max_flows` (default `64`), `max_segments` (default `64`), `max_coalesced_bytes` (default/max `MAX_GRO_PACKET_BYTES = ARENA_NET_SLOT_SIZE - VIRTIO_NET_HDR_LEN = 65_524` so every Hop 1 frame fits within IPv4 `u16` length, `IO10`'s `NET_MAX_PACKET_SIZE`, and `VG04`'s `NET_TOKEN_BUF_SIZE`), and `idle_timeout_ns` (default `1_000_000`). Keyed by `(agent_id: u16, src_ip, dst_ip, src_port, dst_port)`.
+    - **Strict coalescing preconditions:** Only unfragmented IPv4/TCP packets without IPv4 options carrying `ACK` or `ACK|PSH`, valid `GSO_NONE` `virtio_net_hdr` (`num_buffers <= 1`, no conflicting flags), non-zero TCP payload `<= ext_mss`, zero reserved TCP bits, matching `virtio_net_hdr.flags`, IPv4 `tos` (DSCP + ECN), `ttl`, `DF`, TCP `ack`, `window`, `urg_ptr`, exact TCP options bytes (flushes when `TSval`/`TSecr` or SACK bytes change), wrap-around-safe `u32` sequence contiguity (`next_seq == seg_seq`), and uniform segment size (`gso_size`).
+    - **Ordering & flush triggers:** `PSH` (ORed into emitted tail header), `SYN`/`FIN`/`RST`/`URG`/`ECE`/`CWR` or missing `ACK` (flushes pending flow then passes through), short trailing segment (flushes uniform super-segment then emits short segment after), out-of-order/gap/duplicate seq, header/option/ECN/TTL mismatch, zero-payload/oversized packets, size/segment cap, idle timeout (`flush_expired(now_ns)` + lazy per-key check on `ingest`), deterministic oldest-first table-full eviction, and explicit `flush_flow` / `flush_agent` / `flush_all`.
+    - **Emission & pass-through:** Single-segment flows emit untouched without GSO wrapping. Coalesced super-segments (`segment_count >= 2`) update IPv4 `total_len` and header checksum, preserve `PSH`, and emit `VIRTIO_NET_HDR_GSO_TCPV4` (`hdr_len = ip + tcp`, `gso_size`, `num_buffers = 1`) in either `GroChecksumMode::NeedsCsum` (default: `NEEDS_CSUM`, `csum_start = ip_hdr_len`, `csum_offset = 16`, uncomplemented IPv4 pseudo-header sum per Virtio 1.2 §5.1.6.2) or `GroChecksumMode::ComputeFullDataValid` (full RFC 1071 TCP checksum + `DATA_VALID`, zeroed `csum_start`/`csum_offset`). Both modes pass `IO10::validate_and_clamp_frame` and `VG04::VirtioNetHdr::validate_rx`.
+    - **Hop 2 helper:** `ingest_upstream_eth_frame` reuses `IO11::decode_rx_frame` (strips 14-byte Ethernet header, calls `lower_rx_hdr_offsets`, validates and clamps MSS) before feeding into `ingest`.
+- Pointers for `IT04`:
+  - Construct via `GroTable::new(GroConfig::new(ext_mss))`.
+  - Feed decoded Hop 1 frames via `ingest` / `ingest_hop1_frame` (or raw Hop 2 Ethernet frames via `ingest_upstream_eth_frame`), and call `flush_expired(now_ns)` on worker timer ticks (and `flush_agent` on agent teardown).
+  - Emit each returned `GroPacket` into `VirtioNetBackend::deliver_rx(arena, injector, pkt.hdr, &pkt.payload)`.
 
 ## NET01
 
