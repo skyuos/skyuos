@@ -657,6 +657,17 @@ impl PoolAllocator {
         alloc_tree_bp: BlkPtr,
         io: &mut impl BlockIo,
     ) -> Result<Self, AllocError> {
+        Self::load_from_disk_with_nodes(layout, alloc_tree_bp, io).map(|(alloc, _)| alloc)
+    }
+
+    /// Like [`Self::load_from_disk`], also returning all non-hole `BlkPtr`s
+    /// comprising the loaded `alloc_tree` so TXG commit can free them cleanly
+    /// on the next overwrite without re-reading the tree.
+    pub(crate) fn load_from_disk_with_nodes(
+        layout: &PoolLayout,
+        alloc_tree_bp: BlkPtr,
+        io: &mut impl BlockIo,
+    ) -> Result<(Self, Vec<BlkPtr>), AllocError> {
         if io.num_blocks() != layout.total_blocks() {
             return Err(AllocError::LayoutMismatch);
         }
@@ -665,12 +676,15 @@ impl PoolAllocator {
             if alloc_tree_bp != BlkPtr::hole() {
                 return Err(AllocError::NonCanonicalHole);
             }
-            return Ok(Self {
-                data_start: layout.data_start(),
-                data_end: layout.data_end(),
-                on_disk_free: Vec::new(),
-                allocatable: Vec::new(),
-            });
+            return Ok((
+                Self {
+                    data_start: layout.data_start(),
+                    data_end: layout.data_end(),
+                    on_disk_free: Vec::new(),
+                    allocatable: Vec::new(),
+                },
+                Vec::new(),
+            ));
         }
 
         if alloc_tree_bp.level > MAX_ALLOC_TREE_LEVEL {
@@ -683,6 +697,7 @@ impl PoolAllocator {
         let mut extents = Vec::new();
         let mut prev_end: Option<u64> = None;
         let mut visited_nodes = BTreeSet::new();
+        let mut node_bps = Vec::new();
         load_tree_node(
             layout,
             &alloc_tree_bp,
@@ -691,6 +706,7 @@ impl PoolAllocator {
             &mut extents,
             &mut prev_end,
             &mut visited_nodes,
+            &mut node_bps,
         )?;
 
         for &node_blk in &visited_nodes {
@@ -699,12 +715,15 @@ impl PoolAllocator {
             }
         }
 
-        Ok(Self {
-            data_start: layout.data_start(),
-            data_end: layout.data_end(),
-            on_disk_free: extents.clone(),
-            allocatable: extents,
-        })
+        Ok((
+            Self {
+                data_start: layout.data_start(),
+                data_end: layout.data_end(),
+                on_disk_free: extents.clone(),
+                allocatable: extents,
+            },
+            node_bps,
+        ))
     }
 
     /// Returns the inclusive start of the pool's data region.
@@ -1080,17 +1099,9 @@ impl PoolAllocator {
                 continue;
             }
 
-            // Overshoot past `min_blocks`: compact once and delegate to the
-            // rare exact-shrink / gap-stepping loop on the real vectors.
-            let max_blocks = max_tree_blocks_for_extents(e)?;
-            if reserved.len() < max_blocks {
-                if let Some((blk, delta)) = take_next(&self.allocatable, &self.on_disk_free) {
-                    reserved.push(blk);
-                    e_delta += delta;
-                    continue;
-                }
-            }
-
+            // Overshoot past `min_blocks`: compact once and delegate immediately
+            // to the rare exact-shrink / gap-stepping loop on the real vectors
+            // so exact-shrink priority is preserved.
             compact_remove_sorted_blocks(&mut self.allocatable, &reserved);
             compact_remove_sorted_blocks(&mut self.on_disk_free, &reserved);
             return self.finish_overshoot_loop(reserved, ConvergeMode::LowestLba);
@@ -1306,6 +1317,7 @@ fn finalize_encoded_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_tree_node(
     layout: &PoolLayout,
     bp: &BlkPtr,
@@ -1314,6 +1326,7 @@ fn load_tree_node(
     out_extents: &mut Vec<Extent>,
     prev_end: &mut Option<u64>,
     visited_nodes: &mut BTreeSet<BlockId>,
+    node_bps: &mut Vec<BlkPtr>,
 ) -> Result<(), AllocError> {
     if !layout.is_data_block(bp.offset_blocks) {
         return Err(AllocError::BlockPtrOutOfDataRegion {
@@ -1334,6 +1347,7 @@ fn load_tree_node(
             block: bp.offset_blocks,
         });
     }
+    node_bps.push(*bp);
 
     let mut raw = [0u8; BLOCK_SIZE];
     io.read_blocks(bp.offset_blocks, &mut raw)?;
@@ -1381,6 +1395,7 @@ fn load_tree_node(
             out_extents,
             prev_end,
             visited_nodes,
+            node_bps,
         )?;
     }
 
@@ -2808,5 +2823,57 @@ mod tests {
         let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
         assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
         assert_eq!(loaded.allocatable_extents(), alloc.on_disk_free_extents());
+    }
+
+    #[test]
+    fn persist_overshoot_prefers_exact_shrink_over_gap_step() {
+        // Construct 255 free extents using allocatable ⊂ on_disk_free:
+        //   ext[0] = [ds, ds+2)         (ds allocatable, ds+1 deferred -> taking ds gives delta = 0, returning ds gives delta = 0)
+        //   ext[1] = [ds+3, ds+4)       (1 block, allocatable -> taking ds+3 drops E from 255 -> 254)
+        //   ext[2] = [ds+5, ds+7)       (ds+5 allocatable, ds+6 deferred -> available if gap-stepping ran first)
+        //   ext[3..255] = isolated 1-block on_disk_free (deferred, non-allocatable)
+        // Taking [ds, ds+3] overshoots into reserved=2, E=254 (gap between 1 and 3 blocks).
+        // Exact-shrink must return ds (leaving reserved=[ds+3], E=254 -> 1 single leaf block)
+        // instead of allocating ds+5 to step across the gap to a 3-block level-1 tree.
+        let data_blocks = 600u64;
+        let layout = test_layout(data_blocks);
+        let mut dev = SparseBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+
+        alloc.allocate(data_blocks).unwrap();
+        // ext[0]: ds allocatable, ds+1 deferred
+        alloc.free_immediate(Extent::new(ds, 1).unwrap()).unwrap();
+        alloc
+            .mark_on_disk_free(Extent::new(ds.checked_add(1).unwrap(), 1).unwrap())
+            .unwrap();
+        // ext[1]: ds+3 isolated allocatable
+        alloc
+            .free_immediate(Extent::new(ds.checked_add(3).unwrap(), 1).unwrap())
+            .unwrap();
+        // ext[2]: ds+5 allocatable, ds+6 deferred
+        alloc
+            .free_immediate(Extent::new(ds.checked_add(5).unwrap(), 1).unwrap())
+            .unwrap();
+        alloc
+            .mark_on_disk_free(Extent::new(ds.checked_add(6).unwrap(), 1).unwrap())
+            .unwrap();
+        // ext[3..255]: isolated deferred 1-block extents
+        for i in 3..255u64 {
+            let start = ds.checked_add(8 + (i - 3) * 2).unwrap();
+            alloc
+                .mark_on_disk_free(Extent::new(start, 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), 255);
+        assert_eq!(alloc.allocatable_blocks(), 3);
+
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(1), &mut dev).unwrap();
+        assert_eq!(bps.len(), 1, "expected exact shrink to a single leaf block");
+        assert_eq!(root_bp.level, 0);
+        assert_eq!(alloc.on_disk_free_extents().len(), 254);
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
     }
 }

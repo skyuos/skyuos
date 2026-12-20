@@ -11,11 +11,14 @@ pub mod block_io;
 pub mod cache;
 pub mod codec;
 pub mod cow;
+pub mod dir;
 pub mod dnode;
 pub mod machine;
 pub mod objset;
+pub mod send;
 pub mod stream;
 pub mod tree;
+pub mod txg;
 pub mod types;
 pub mod uberblock;
 
@@ -43,6 +46,12 @@ pub use cow::{
     canonical_nlevels, cow_punch_hole, cow_truncate, cow_write_block, cow_write_blocks,
     BlockAllocError, BlockAllocator, CowCommit, CowCtx, CowError, CowFailure,
 };
+pub use dir::{
+    create, decode_dir_entries, encode_dir_entries, is_empty, lookup, readdir, rename, rmdir,
+    unlink, validate_entry_name, would_create_cycle, DirCommit, DirEntry, DirEntryKind, DirError,
+    DirFailure, ReaddirPage, RenameCommit, UnlinkCommit, DIR_ENTRY_HEADER_LEN, DIR_HEADER_LEN,
+    DIR_MAGIC, DIR_VERSION, MAX_DIR_NAME_LEN,
+};
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
@@ -55,6 +64,7 @@ pub use objset::{
     MAX_META_DNODE_BYTES, MAX_OBJECT_COUNT, OBJSET_ROOT_CHECKSUM_LEN, OBJSET_ROOT_CHECKSUM_OFFSET,
     OBJSET_ROOT_LEN, OBJSET_ROOT_MAGIC, OBJSET_ROOT_VERSION,
 };
+pub use send::{send_full, EncodeSinkError, EncodedStreamSink, SendError, SendSummary, StreamSink};
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
     StreamBase, StreamError, StreamHeader, StreamRecord, RECORD_LEN_END, RECORD_LEN_FREE,
@@ -63,6 +73,7 @@ pub use stream::{
     STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_MAX_NLEVELS, STREAM_VERSION,
 };
 pub use tree::{read_object_block, read_verified_block, TreeError};
+pub use txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
 pub use uberblock::{
     open_newest_uberblock, write_uberblock_slot, ObjectType, PoolLayout, SnapshotError,
