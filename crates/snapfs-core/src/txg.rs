@@ -135,7 +135,7 @@ impl TxgError {
                 | Self::Alloc(AllocError::Io(_))
                 | Self::ObjSet(
                     ObjSetError::Io(_)
-                        | ObjSetError::Cow(CowError::Io(_))
+                        | ObjSetError::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_)))
                         | ObjSetError::Tree(TreeError::Io(_))
                 )
                 | Self::Uberblock(UberblockError::Io(_))
@@ -235,7 +235,7 @@ impl From<CowError> for TxgError {
 }
 
 /// Outcome of a successful [`Pool::commit_txg`] call, designed to be consumed
-/// directly by `FS12` (`release`).
+/// directly by `FS12` (`release`) and `FS15` (deadlists).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxgCommitResult {
     /// Durably committed TXG (or existing `committed_txg` on a clean no-op).
@@ -243,17 +243,29 @@ pub struct TxgCommitResult {
     /// Durable [`Uberblock`] matching `committed_txg` (`None` only on a no-op
     /// before TXG 1 has ever been committed).
     pub uberblock: Option<Uberblock>,
-    /// All non-hole [`BlkPtr`]s newly allocated during this TXG (data,
-    /// meta-dnode, `ObjSetRoot`, and `alloc_tree` blocks).
+    /// All live non-hole [`BlkPtr`]s newly allocated during this TXG (data,
+    /// meta-dnode, `ObjSetRoot`, and `alloc_tree` blocks), excluding any
+    /// same-TXG ephemeral allocations that were freed before commit (unless
+    /// subsequently reallocated into the new `alloc_tree`).
     pub allocated: Vec<BlkPtr>,
     /// All non-hole [`BlkPtr`]s from **prior** TXGs (`birth_txg < committed_txg`)
     /// freed during this TXG and recorded in `on_disk_free \ allocatable`.
     ///
-    /// Same-TXG ephemeral frees (`birth_txg == curr_txg`) are already returned
-    /// to `allocatable` during commit and are excluded from this list so `FS12`
-    /// never double-releases them.
+    /// When snapshots exist (`snapshot_count > 0`), dataset blocks with
+    /// `birth_txg <= latest_snap_txg` are excluded here and placed in
+    /// [`Self::snapshot_deadlist_candidates`] instead. Pool-global `alloc_tree`
+    /// blocks are always routed here. Same-TXG ephemeral frees
+    /// (`birth_txg == curr_txg`) are already returned to `allocatable` during
+    /// commit and excluded from both lists.
     pub freed: Vec<BlkPtr>,
-    /// Total live (non-free) 4 KiB blocks in the data region after commit.
+    /// Non-hole dataset [`BlkPtr`]s freed during this TXG with
+    /// `birth_txg <= latest_snap_txg` (§6.2 Rule 1 / Invariant 3).
+    ///
+    /// These blocks are **not** marked `on_disk_free` or `allocatable` in
+    /// `alloc_tree`; `FS15` appends them to `Deadlist[S_latest]`.
+    pub snapshot_deadlist_candidates: Vec<BlkPtr>,
+    /// Total live (non-free) 4 KiB blocks in the data region after commit
+    /// (including blocks retained in [`Self::snapshot_deadlist_candidates`]).
     pub used_blocks: u64,
     /// `true` if the four-phase commit barrier ran; `false` on a clean no-op.
     pub wrote_uberblock: bool,
@@ -891,6 +903,7 @@ impl Pool {
                 uberblock: self.last_uberblock.clone(),
                 allocated: Vec::new(),
                 freed: Vec::new(),
+                snapshot_deadlist_candidates: Vec::new(),
                 used_blocks: self.used_blocks(),
                 wrote_uberblock: false,
             });
@@ -930,18 +943,31 @@ impl Pool {
         tx_allocated.extend_from_slice(&self.pending_allocated);
         tx_allocated.extend_from_slice(&objset_commit.allocated);
 
-        // Phase 1b: Partition freed blocks into prior-TXG (on_disk_free ONLY so
-        // alloc_tree::persist cannot overwrite them) and same-TXG ephemeral
-        // frees (immediately allocatable since no durable root references them).
+        // Phase 1b: Partition freed blocks into:
+        // - same-TXG ephemeral frees (`birth_txg == curr_txg`), returned directly
+        //   to `allocatable` and filtered out of `tx_allocated`;
+        // - snapshot-protected dataset frees (`birth_txg <= latest_snap_txg`),
+        //   kept out of `FreeAllocTree` and returned as
+        //   `snapshot_deadlist_candidates` for `FS15` (§6.2 Rule 1 / Invariant 3);
+        // - prior-TXG frees (`alloc_tree_bps` always, plus dataset frees with
+        //   `birth_txg > latest_snap_txg`), marked `on_disk_free` ONLY so
+        //   `alloc_tree::persist` cannot overwrite them.
+        let active_snaps = (self.snapshot_count as usize).min(MAX_SNAPSHOTS);
+        let latest_snap_txg = self.snapshots[..active_snaps].iter().map(|s| s.txg).max();
+
         let mut prior_freed = Vec::new();
+        let mut deadlist_freed = Vec::new();
+        let mut same_txg_freed: BTreeSet<BlockId> = BTreeSet::new();
         let mut seen_freed: BTreeSet<BlockId> = BTreeSet::new();
+
         let all_freed = self
             .pending_freed
             .iter()
             .chain(objset_commit.freed.iter())
-            .chain(self.alloc_tree_bps.iter());
+            .map(|&bp| (bp, true))
+            .chain(self.alloc_tree_bps.iter().map(|&bp| (bp, false)));
 
-        for &bp in all_freed {
+        for (bp, is_dataset) in all_freed {
             if bp.is_hole() {
                 continue;
             }
@@ -972,6 +998,10 @@ impl Pool {
                     self.allocator = saved_allocator;
                     return Err(TxgError::Alloc(alloc_err));
                 }
+                same_txg_freed.insert(bp.offset_blocks);
+            } else if is_dataset && latest_snap_txg.is_some_and(|snap_txg| bp.birth_txg <= snap_txg)
+            {
+                deadlist_freed.push(bp);
             } else {
                 if let Err(alloc_err) = self.allocator.mark_on_disk_free(ext) {
                     self.objset = saved_objset;
@@ -997,6 +1027,7 @@ impl Pool {
                 return Err(err);
             }
         };
+        tx_allocated.retain(|bp| !same_txg_freed.contains(&bp.offset_blocks));
         tx_allocated.extend_from_slice(&alloc_bps);
 
         // Assemble and validate the candidate uberblock before Barrier #1.
@@ -1053,6 +1084,7 @@ impl Pool {
             uberblock: Some(ub),
             allocated: tx_allocated,
             freed: prior_freed,
+            snapshot_deadlist_candidates: deadlist_freed,
             used_blocks: self.used_blocks(),
             wrote_uberblock: true,
         })
@@ -1137,6 +1169,7 @@ mod tests {
         flush_count: usize,
         fail_write_at: Option<usize>,
         fail_flush_at: Option<usize>,
+        fail_read_block: Option<BlockId>,
     }
 
     impl RecordingFaultIo {
@@ -1149,6 +1182,7 @@ mod tests {
                 flush_count: 0,
                 fail_write_at: None,
                 fail_flush_at: None,
+                fail_read_block: None,
             }
         }
 
@@ -1158,6 +1192,7 @@ mod tests {
             self.flush_count = 0;
             self.fail_write_at = None;
             self.fail_flush_at = None;
+            self.fail_read_block = None;
         }
 
         fn simulate_power_loss(&mut self) {
@@ -1183,6 +1218,9 @@ mod tests {
             let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
             for i in 0..count {
                 let blk = BlockId::new(start.get() + i as u64);
+                if self.fail_read_block == Some(blk) {
+                    return Err(BlockIoError::IoError);
+                }
                 let data = self.read_visible(blk);
                 buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(&data);
             }
@@ -1474,9 +1512,29 @@ mod tests {
         let a_v1 = pattern_block(0x01);
         pool.write_object_block(&mut io, file_a, 0, &a_v1, Some(BLOCK_SIZE as u64), false)
             .unwrap();
+        let assert_allocated_live_and_unique = |res: &TxgCommitResult, pool: &Pool| {
+            let mut seen = BTreeSet::new();
+            for bp in &res.allocated {
+                assert!(
+                    seen.insert(bp.offset_blocks),
+                    "duplicate offset {} in allocated for txg {}",
+                    bp.offset_blocks.get(),
+                    res.committed_txg.get()
+                );
+                assert!(
+                    !pool.allocator().is_on_disk_free(bp.offset_blocks),
+                    "allocated offset {} is marked on_disk_free in txg {}",
+                    bp.offset_blocks.get(),
+                    res.committed_txg.get()
+                );
+            }
+        };
+
         let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
         assert_eq!(c1.committed_txg, Txg::new(1));
         assert!(c1.freed.is_empty());
+        assert!(c1.snapshot_deadlist_candidates.is_empty());
+        assert_allocated_live_and_unique(&c1, &pool);
         pool.drain_deferred_frees(&c1.freed).unwrap();
 
         // TXG 2: overwrite file a twice (same-TXG free is immediately reclaimed) + create file b.
@@ -1494,6 +1552,8 @@ mod tests {
             .unwrap();
         let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
         assert_eq!(c2.committed_txg, Txg::new(2));
+        assert!(c2.snapshot_deadlist_candidates.is_empty());
+        assert_allocated_live_and_unique(&c2, &pool);
         // Every freed block reported by commit_txg must be born before TXG 2
         // and sit strictly in on_disk_free \ allocatable.
         for bp in &c2.freed {
@@ -1510,6 +1570,8 @@ mod tests {
         pool.free_object(&mut io, file_b).unwrap();
         let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
         assert_eq!(c3.committed_txg, Txg::new(3));
+        assert!(c3.snapshot_deadlist_candidates.is_empty());
+        assert_allocated_live_and_unique(&c3, &pool);
         for bp in &c3.allocated {
             assert!(c3.freed.iter().all(|f| f.offset_blocks != bp.offset_blocks));
         }
@@ -1630,5 +1692,135 @@ mod tests {
             assert!(!msg.is_empty());
             let _: &dyn core::error::Error = &err;
         }
+    }
+
+    #[test]
+    fn is_io_error_detects_nested_objset_cow_tree_io_error() {
+        let nested = TxgError::ObjSet(ObjSetError::Cow(CowError::Tree(TreeError::Io(
+            BlockIoError::IoError,
+        ))));
+        assert!(nested.is_io_error());
+
+        // Exercise the real path end-to-end: force an indirect-block read I/O error
+        // inside `ObjSet::free_object` -> `cow_punch_hole` -> `TreeError::Io`
+        // and verify the pool permanently latches `VolumeState::Failed`.
+        let layout = test_layout();
+        let mut io = RecordingFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x77; 32], 16).unwrap();
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        // Write at block_idx = 64 so the file grows to nlevels = 2 (indirect root).
+        let data = pattern_block(0x5A);
+        pool.write_object_block(
+            &mut io,
+            file,
+            64,
+            &data,
+            Some(65 * BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        pool.commit_txg(&mut io, 10, false, false).unwrap();
+
+        let indirect_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        // Evict cached indirect block so `cow_punch_hole` must read it from `BlockIo`.
+        pool.cache_mut().invalidate(indirect_blk).unwrap();
+        io.fail_read_block = Some(indirect_blk);
+
+        let err = pool.free_object(&mut io, file).unwrap_err();
+        assert!(err.is_io_error(), "expected nested I/O error, got {err}");
+        assert_eq!(pool.state(), VolumeState::Failed);
+        assert_eq!(
+            pool.commit_txg(&mut io, 20, false, true),
+            Err(TxgError::VolumeFailed)
+        );
+    }
+
+    #[test]
+    fn snapshot_protects_dataset_blocks_from_alloc_tree_free() {
+        let layout = test_layout();
+        let mut io = RecordingFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x88; 32], 16).unwrap();
+
+        // TXG 1: create file and commit initial state (snap_txg = 1).
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        let v1 = pattern_block(0x11);
+        pool.write_object_block(&mut io, file, 0, &v1, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c1 = pool.commit_txg(&mut io, 100, false, false).unwrap();
+        let ub1 = c1.uberblock.unwrap();
+        let data_v1_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        let alloc_v1_blk = ub1.alloc_tree_bp.offset_blocks;
+
+        // Record snapshot S1 at TXG 1 pointing to ub1.root_bp.
+        let mut snaps = [SnapshotSlot::empty(); MAX_SNAPSHOTS];
+        snaps[0] = SnapshotSlot::new(1, Txg::new(1), "snap1", ub1.root_bp, BlkPtr::hole()).unwrap();
+        pool.set_snapshots(1, snaps).unwrap();
+
+        // TXG 2: overwrite file (freeing data_v1_blk with birth_txg == 1 <= snap1.txg).
+        let v2 = pattern_block(0x22);
+        pool.write_object_block(&mut io, file, 0, &v2, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c2 = pool.commit_txg(&mut io, 200, false, false).unwrap();
+        let data_v2_blk = pool
+            .get_dnode_checked(&mut io, file)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+
+        // Dataset blocks born <= TXG 1 must go to snapshot_deadlist_candidates
+        // and MUST NOT be marked on_disk_free or allocatable in alloc_tree.
+        assert!(c2
+            .snapshot_deadlist_candidates
+            .iter()
+            .any(|bp| bp.offset_blocks == data_v1_blk));
+        assert!(c2
+            .snapshot_deadlist_candidates
+            .iter()
+            .any(|bp| bp.offset_blocks == ub1.root_bp.offset_blocks));
+        for bp in &c2.snapshot_deadlist_candidates {
+            assert!(c2.freed.iter().all(|f| f.offset_blocks != bp.offset_blocks));
+            assert!(!pool.allocator().is_on_disk_free(bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+        }
+
+        // Pool-global alloc_tree block from TXG 1 MUST still enter on_disk_free.
+        assert!(c2.freed.iter().any(|bp| bp.offset_blocks == alloc_v1_blk));
+        assert!(pool.allocator().is_on_disk_free(alloc_v1_blk));
+        assert!(!pool.allocator().is_allocatable(alloc_v1_blk));
+
+        // Reopen from disk and confirm alloc_tree matches (protected blocks still excluded).
+        let reopened = Pool::open(&mut io, layout, Some(Txg::new(2)), 16)
+            .unwrap()
+            .unwrap();
+        for bp in &c2.snapshot_deadlist_candidates {
+            assert!(!reopened.allocator().is_on_disk_free(bp.offset_blocks));
+        }
+        assert!(reopened.allocator().is_on_disk_free(alloc_v1_blk));
+
+        // TXG 3: overwrite file again (freeing data_v2_blk with birth_txg == 2 > snap1.txg).
+        // That block IS newer than snap1 and MUST enter `freed` (`on_disk_free \ allocatable`).
+        let v3 = pattern_block(0x33);
+        pool.write_object_block(&mut io, file, 0, &v3, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c3 = pool.commit_txg(&mut io, 300, false, false).unwrap();
+        assert!(c3
+            .snapshot_deadlist_candidates
+            .iter()
+            .all(|bp| bp.offset_blocks != data_v2_blk));
+        assert!(c3.freed.iter().any(|bp| bp.offset_blocks == data_v2_blk));
+        assert!(pool.allocator().is_on_disk_free(data_v2_blk));
+        assert!(!pool.allocator().is_allocatable(data_v2_blk));
     }
 }
