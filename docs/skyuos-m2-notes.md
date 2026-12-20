@@ -144,7 +144,20 @@ _Pending._
 
 ## HV40
 
-_Pending._
+- Branch: `gemini/HV40-verus-model-disjointness`
+- Scope:
+  - `verify/verus/hv_disjointness.rs`: pure Verus ghost model + executable-mirror proofs (zero `assume` / `admit`, `65 verified, 0 errors` on Verus `0.2026.12.13.c2ee748`):
+    - `HpaRange` (`wf`, `wf_4k`, `overlaps`, `disjoint`, `contains_range`, `contains_addr`, `contains_frame`) mirroring `crates/cvm-hv/src/partition_map.rs`, with range algebra lemmas (symmetry, irreflexivity, reflexivity/transitivity of containment, monotonicity, byte/frame disjointness, and converse `lemma_no_shared_frame_implies_disjoint` for 2 MiB-aligned ranges).
+    - `PartitionKind`, `PartitionSlice` (with `kernel_typed_range`, `dma_arena_range`, complement-based `user_untyped_contains_frame`, and `gpa_to_hpa`), `PtFramePool`, `sum_quotas`, and `StaticPartitionMap` (with `MAX_HPA_END = 1 << 52`, `USER_VA_LIMIT = 1 << 47`, `ENTRY_AREA_VA_MIN = 0xFFFF_FFFF_8000_0000`, `AGENT_FIXED_KERNEL_MEM = 16 MiB`, `AGENT_DMA_ARENA_SIZE = 16 MiB`, `MAX_PARTITIONS = 65`).
+    - Core proofs: `lemma_disjoint_slices_have_disjoint_frames`, `lemma_agent_sub_slices_disjoint_and_confined`, `lemma_pt_pool_quota_bounds`, `lemma_refinement_gpa_to_hpa`, and `lemma_pt_state_confinement` (foundation for `HV41` over `PtEntry` / `PtState` tracking user vs supervisor entry-area leaves and owned intermediate table frames in `pt_pool`).
+    - Verified executable mirrors: `is_valid_large_range`, `check_disjoint_ranges`, and `check_partition_map_disjoint`.
+    - Non-vacuity witness: `lemma_two_agent_witness` constructing a valid P0 + 2-agent `StaticPartitionMap` plus `PtState` witnesses for Partition 0 (mapping agent 1's DMA frame and supervisor-only entry-area trampoline) and Agent 1.
+  - `scripts/run-verus.sh`: registered `verify/verus/hv_disjointness.rs` in `VERUS_FILES`.
+  - `docs/verification.md`: listed `verify/verus/hv_disjointness.rs` alongside `verify/verus/smoke.rs`.
+- Gotchas:
+  - Z3 hits `rlimit` on direct `nonlinear_arith` for `((qa + qb) * m) % m == 0`; using `vstd::arithmetic::div_mod::lemma_mod_multiples_basic` keeps verification fast and deterministic.
+  - Shifted `u64` constants (`1u64 << 52`, `1u64 << 47`) need a `by (bit_vector)` equality fact when instantiated inside concrete witness lemmas.
+  - `Set::finite()` is deprecated in Verus `0.2026.12.13.c2ee748` because all `Set` values are finite.
 
 ## IO01
 
