@@ -319,13 +319,13 @@ fn run_unmap_resumable<S: VmSpaceOps>(
                 let next = progress.resume_vaddr;
                 match progress.status_code() {
                     Ok(HvStatus::Ok) => {
-                        if next <= cur || next > end {
+                        if next <= cur || next > end || !next.is_multiple_of(PAGE_SIZE) {
                             return (cur, Err(FrameError::InvalidState));
                         }
                         cur = next;
                     }
                     Ok(status) => {
-                        if next >= cur && next <= end {
+                        if next >= cur && next <= end && next.is_multiple_of(PAGE_SIZE) {
                             cur = next;
                         }
                         return (cur, Err(FrameError::from(status)));
@@ -521,7 +521,13 @@ impl VmMapSet {
             // For `MAP_FIXED` + `PROT_NONE`, unmap any currently mapped displaced pages first so
             // metadata and page tables stay in lockstep on error.
             if is_fixed {
-                let saved = self.collect_mapped_pages_in_range(start, end)?;
+                let saved = match self.collect_mapped_pages_in_range(start, end) {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        release_new_pages(alloc, &new_pages);
+                        return Err(err);
+                    }
+                };
                 if !saved.is_empty() {
                     let mut unmap_ops = Vec::new();
                     if unmap_ops.try_reserve_exact(saved.len()).is_err() {
@@ -852,6 +858,9 @@ impl VmMapSet {
             if prev.end > cursor {
                 cursor = prev.end;
             }
+        }
+        if cursor >= search_end {
+            return None;
         }
 
         for (_, vma) in self.mappings.range(cursor..search_end) {
@@ -2201,6 +2210,123 @@ mod tests {
         assert_eq!(
             run_unmap_resumable(&mut stall, ASID, USER_MMAP_MIN, PAGE_SIZE),
             (USER_MMAP_MIN, Err(FrameError::InvalidState))
+        );
+
+        // Unaligned `resume_vaddr` must be rejected (Ok) or ignored (non-Ok) so cursors stay aligned.
+        struct UnalignedUnmapVm {
+            status: HvStatus,
+        }
+        impl VmSpaceOps for UnalignedUnmapVm {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                (0, 0)
+            }
+            fn map_untyped(
+                &mut self,
+                _asid: u16,
+                _vaddr: u64,
+                _gpa: u64,
+                _prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn map_batch(&mut self, _asid: u16, _ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn unmap(
+                &mut self,
+                _asid: u16,
+                vaddr: u64,
+                _len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                Ok(MmuProgress {
+                    done: 0,
+                    status: self.status.as_u32(),
+                    resume_vaddr: vaddr + 128,
+                })
+            }
+            fn protect(
+                &mut self,
+                _asid: u16,
+                _vaddr: u64,
+                _gpa: u64,
+                _prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn run_user(
+                &mut self,
+                _asid: u16,
+                _regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn copy_from_user(
+                &self,
+                _asid: u16,
+                _va: u64,
+                _dst: &mut [u8],
+            ) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn copy_to_user(
+                &mut self,
+                _asid: u16,
+                _va: u64,
+                _src: &[u8],
+            ) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn read_untyped(&self, _gpa: u64, _dst: &mut [u8]) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn write_untyped(&mut self, _gpa: u64, _src: &[u8]) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn zero_untyped_page(&mut self, _gpa: u64) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+            fn copy_untyped_page(&mut self, _src: u64, _dst: u64) -> Result<(), FrameError> {
+                Err(FrameError::InvalidState)
+            }
+        }
+        assert_eq!(
+            run_unmap_resumable(
+                &mut UnalignedUnmapVm {
+                    status: HvStatus::Ok
+                },
+                ASID,
+                USER_MMAP_MIN,
+                2 * PAGE_SIZE
+            ),
+            (USER_MMAP_MIN, Err(FrameError::InvalidState))
+        );
+        assert_eq!(
+            run_unmap_resumable(
+                &mut UnalignedUnmapVm {
+                    status: HvStatus::Enomem
+                },
+                ASID,
+                USER_MMAP_MIN,
+                2 * PAGE_SIZE
+            ),
+            (USER_MMAP_MIN, Err(FrameError::NoMemory))
+        );
+
+        // `find_free_range` must return `None` without panicking when `prev.end > search_end`.
+        let mut span_vmas = VmMapSet::new();
+        span_vmas.mappings.insert(
+            USER_MMAP_MIN,
+            VmMapping {
+                start: USER_MMAP_MIN,
+                end: DEFAULT_MMAP_BASE + 4 * PAGE_SIZE,
+                prot: ProtFlags::NONE,
+                flags: ANON_PRIV,
+                pages: Vec::new(),
+            },
+        );
+        assert_eq!(
+            span_vmas.find_free_range(USER_MMAP_MIN + PAGE_SIZE, DEFAULT_MMAP_BASE, PAGE_SIZE),
+            None
         );
     }
 }
