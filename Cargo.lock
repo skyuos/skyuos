@@ -117,6 +117,10 @@ version = "0.1.0"
 [[package]]
 name = "p0-frame"
 version = "0.1.0"
+dependencies = [
+ "frame-api",
+ "hv-abi",
+]
 
 [[package]]
 name = "p0-vaes"
@@ -128,6 +132,9 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ckpt-types",
+ "frame-api",
+ "hv-abi",
+ "p0-frame",
 ]
 
 [[package]]
