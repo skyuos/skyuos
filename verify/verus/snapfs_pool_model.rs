@@ -1880,8 +1880,14 @@ pub open spec fn tree_no_aliasing(t: TreeNode) -> bool
     }
 }
 
+/// Constrains a `Digest128` value to exactly 16 bytes (`BLAKE3-128`).
+pub open spec fn is_digest128(d: Digest128) -> bool {
+    d.len() == 16
+}
+
 /// Inductive logical-digest consistency predicate relating `bp.logical_blake3`
-/// at every non-hole node to `digest_fn` applied to its `LogicalNode`.
+/// (constrained to 16 bytes) at every non-hole node to `digest_fn` applied to
+/// its `LogicalNode`.
 pub open spec fn tree_digest_wf(
     t: TreeNode,
     digest_fn: spec_fn(LogicalNode) -> Digest128,
@@ -1891,21 +1897,31 @@ pub open spec fn tree_digest_wf(
     match t {
         TreeNode::Hole => true,
         TreeNode::Leaf { bp, .. } =>
-            bp.logical_blake3 == digest_fn(tree_logical_proj(t)),
+            is_digest128(bp.logical_blake3)
+                && bp.logical_blake3 == digest_fn(tree_logical_proj(t)),
         TreeNode::Indirect { bp, children } =>
-            bp.logical_blake3 == digest_fn(tree_logical_proj(t))
+            is_digest128(bp.logical_blake3)
+                && bp.logical_blake3 == digest_fn(tree_logical_proj(t))
                 && (forall|i: int| 0 <= i < children.len() ==>
                     tree_digest_wf(#[trigger] children[i], digest_fn))
     }
 }
 
-/// True iff `digest_fn` is collision-resistant on `LogicalNode` (modeled as
-/// injectivity for the refinement skeleton; `FS43` refines this to BLAKE3-128).
-pub open spec fn digest_collision_resistant(
+/// Explicit pair-specific cryptographic trust assumption: `digest_fn` has no
+/// 128-bit collision on the particular compared pair `(a, b)`.
+///
+/// A finite 128-bit codomain (`BLAKE3-128`) cannot be universally injective
+/// over the unbounded `LogicalNode` domain. `FS43` must carry this assumption
+/// strictly for the compared pair, or prove structural logical equality
+/// directly and apply `lemma_same_logical_proj_implies_equal_digest`.
+pub open spec fn no_collision_for_pair(
     digest_fn: spec_fn(LogicalNode) -> Digest128,
+    a: LogicalNode,
+    b: LogicalNode,
 ) -> bool {
-    forall|a: LogicalNode, b: LogicalNode|
-        #[trigger] digest_fn(a) == #[trigger] digest_fn(b) ==> a == b
+    is_digest128(digest_fn(a))
+        && is_digest128(digest_fn(b))
+        && (digest_fn(a) == digest_fn(b) ==> a == b)
 }
 
 /// Base case: a sparse hole tree occupies zero physical blocks.
@@ -2051,9 +2067,34 @@ pub proof fn lemma_tree_root_eq_implies_same_logical_proj(t1: TreeNode, t2: Tree
 {
 }
 
-/// Under a collision-resistant logical digest function, two well-digested
-/// non-hole trees with equal root `logical_blake3` have identical logical
-/// projections — regardless of physical placement, TXG, or compression.
+/// Unconditional forward direction: two well-digested non-hole trees with
+/// identical logical projections always have equal 16-byte root digests,
+/// regardless of physical placement, TXG, or compression (no cryptographic
+/// assumption required).
+pub proof fn lemma_same_logical_proj_implies_equal_digest(
+    t1: TreeNode,
+    t2: TreeNode,
+    digest_fn: spec_fn(LogicalNode) -> Digest128,
+)
+    requires
+        !(t1 is Hole),
+        !(t2 is Hole),
+        tree_digest_wf(t1, digest_fn),
+        tree_digest_wf(t2, digest_fn),
+        tree_logical_proj(t1) == tree_logical_proj(t2),
+    ensures
+        is_digest128(tree_root_bp(t1).logical_blake3),
+        tree_root_bp(t1).logical_blake3 == tree_root_bp(t2).logical_blake3,
+{
+}
+
+/// Conditional converse under an explicit **pair-specific** collision-freedom
+/// assumption (`no_collision_for_pair`): if two well-digested non-hole trees
+/// have equal 16-byte root `logical_blake3` and `digest_fn` does not collide on
+/// that particular pair, their logical projections are equal — regardless of
+/// physical placement, TXG, or compression.
+///
+/// This does **not** assume universal injectivity of `BLAKE3-128`.
 pub proof fn lemma_equal_logical_root_digest_implies_same_proj(
     t1: TreeNode,
     t2: TreeNode,
@@ -2064,9 +2105,10 @@ pub proof fn lemma_equal_logical_root_digest_implies_same_proj(
         !(t2 is Hole),
         tree_digest_wf(t1, digest_fn),
         tree_digest_wf(t2, digest_fn),
-        digest_collision_resistant(digest_fn),
+        no_collision_for_pair(digest_fn, tree_logical_proj(t1), tree_logical_proj(t2)),
         tree_root_bp(t1).logical_blake3 == tree_root_bp(t2).logical_blake3,
     ensures
+        is_digest128(tree_root_bp(t1).logical_blake3),
         tree_logical_proj(t1) == tree_logical_proj(t2),
 {
     let l1 = tree_logical_proj(t1);
