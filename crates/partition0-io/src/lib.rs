@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+pub mod blk_backend;
 pub mod coordinator;
 pub mod device_ring;
 pub mod identity;
@@ -13,6 +14,14 @@ pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
 
+pub use blk_backend::{
+    BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
+    SyncRejectReason, UpstreamBlkTarget, UpstreamHandle, UpstreamLocation, UpstreamResult,
+    VirtioBlkReqHdr, VolumeError, VolumeExtent, VolumeTable, VIRTIO_BLK_BLOCK_SIZE,
+    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_HDR_LEN, VIRTIO_BLK_SECTORS_PER_BLOCK, VIRTIO_BLK_SECTOR_SIZE,
+    VIRTIO_BLK_STATUS_LEN, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
+    VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
     LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,
