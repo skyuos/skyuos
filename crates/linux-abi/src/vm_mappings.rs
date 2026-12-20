@@ -1343,6 +1343,83 @@ impl VmMapSet {
         }
     }
 
+    /// Advances address-space teardown by at most one bounded step (`<= MMU_WORK_BUDGET` = 64
+    /// pages / work units).
+    ///
+    /// Returns `Ok(true)` once all VMAs have been removed and `brk_base`/`brk_cur` reset to `0`,
+    /// or `Ok(false)` when additional calls are needed to finish tearing down the remaining pages.
+    /// Each call issues at most one [`VmSpaceOps::unmap`] call spanning at most
+    /// [`MMU_WORK_BUDGET`] pages and scrubs at most [`MMU_WORK_BUDGET`] backing frames.
+    pub fn teardown_step<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        asid: u16,
+    ) -> Result<bool, Errno> {
+        if !is_valid_user_asid(asid) {
+            return Err(Errno::EINVAL);
+        }
+        let Some((&start, vma)) = self.mappings.first_key_value() else {
+            self.brk_base = 0;
+            self.brk_cur = 0;
+            return Ok(true);
+        };
+
+        let max_step_bytes = (MMU_WORK_BUDGET as u64) * PAGE_SIZE;
+        let step_end = start.saturating_add(max_step_bytes).min(vma.end);
+        let mapped = vma.is_mapped() && vma.has_present_in_range(start, step_end);
+
+        let mut freed_end = step_end;
+        let mut first_err: Option<Errno> = None;
+
+        if mapped {
+            match space.unmap(asid, start, step_end - start) {
+                Ok(progress) => {
+                    let next = progress.resume_vaddr;
+                    match progress.status_code() {
+                        Ok(HvStatus::Ok) => {
+                            if next <= start || next > step_end || !next.is_multiple_of(PAGE_SIZE) {
+                                return Err(Errno::EAGAIN);
+                            }
+                            freed_end = next;
+                        }
+                        Ok(status) => {
+                            freed_end = if next >= start
+                                && next <= step_end
+                                && next.is_multiple_of(PAGE_SIZE)
+                            {
+                                next
+                            } else {
+                                start
+                            };
+                            first_err = Some(Errno::from(status));
+                        }
+                        Err(_) => return Err(Errno::EAGAIN),
+                    }
+                }
+                Err(err) => return Err(Errno::from(err)),
+            }
+        }
+
+        if freed_end > start {
+            if let Err(err) = self.remove_range_metadata_and_scrub(space, alloc, start, freed_end) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if self.mappings.is_empty() {
+            self.brk_base = 0;
+            self.brk_cur = 0;
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(self.mappings.is_empty())
+    }
+
     fn has_overlap(&self, start: u64, end: u64) -> bool {
         if let Some((_, prev)) = self.mappings.range(..start).next_back() {
             if prev.overlaps(start, end) {
