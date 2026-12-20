@@ -287,7 +287,12 @@ impl Scheduler {
             .current
             .and_then(|tid| self.tasks.get(&tid))
             .is_some_and(Task::is_runnable);
-        self.run_queue.len() + usize::from(cur_runnable)
+        let queued_runnable = self
+            .run_queue
+            .iter()
+            .filter(|tid| self.tasks.get(tid).is_some_and(Task::is_runnable))
+            .count();
+        queued_runnable + usize::from(cur_runnable)
     }
 
     /// Returns the number of tasks currently sleeping with a monotonic deadline.
@@ -687,13 +692,18 @@ impl Scheduler {
         frame: &mut F,
         now_ns: u64,
     ) -> Option<u64> {
-        let sleep_dl = self.earliest_sleep_deadline();
+        let sleep_dl = self.earliest_sleep_deadline().filter(|&s| s > now_ns);
         let quantum_dl = if self.current.is_some() {
-            Some(
-                self.current_deadline_ns
-                    .unwrap_or_else(|| now_ns.saturating_add(self.quantum_ns)),
-            )
+            match self.current_deadline_ns {
+                Some(q) if q <= now_ns => {
+                    self.current_deadline_ns = None;
+                    None
+                }
+                Some(q) => Some(q),
+                None => Some(now_ns.saturating_add(self.quantum_ns)).filter(|&q| q > now_ns),
+            }
         } else {
+            self.current_deadline_ns = None;
             None
         };
         let next = match (quantum_dl, sleep_dl) {
@@ -1160,5 +1170,113 @@ mod tests {
         assert_eq!(kloop.events.runnable_count(), 1);
         assert!(kloop.events.task(sleeper).unwrap().is_runnable());
         assert!(frame.events_masked());
+    }
+
+    #[test]
+    fn handle_events_and_nanosleep_never_rearm_expired_quantum_deadline() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        assert_eq!(frame.armed_timer_ns(), Some(DEFAULT_QUANTUM_NS));
+
+        // Quantum expires: KernelLoop drains TIMER and invokes Scheduler::handle_events.
+        frame.advance_ns(DEFAULT_QUANTUM_NS);
+        let events = frame.take_pending_events();
+        assert_eq!(events, EventMask::TIMER);
+        let mut external_task = make_task(99);
+        assert_eq!(
+            sched.handle_events(&mut frame, &mut external_task, events),
+            EventDisposition::Preempt
+        );
+        assert_eq!(frame.take_pending_events(), EventMask::EMPTY);
+        assert_eq!(frame.armed_timer_ns(), None);
+        assert_eq!(sched.timer_armed_ns(), None);
+
+        // With a future sleeper and an expired quantum deadline, handle_events arms only the
+        // future sleeper deadline and leaves pending events empty.
+        let t2 = sched.spawn(make_task(2)).unwrap();
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        let quantum_dl = frame.armed_timer_ns().unwrap();
+        assert_eq!(quantum_dl, 2 * DEFAULT_QUANTUM_NS);
+        let sleep_res = sched
+            .nanosleep(&mut frame, t2, TimeSpec::new(0, 10_000_000))
+            .unwrap();
+        let SleepOutcome::Sleeping {
+            deadline_ns: sleep_dl,
+        } = sleep_res
+        else {
+            panic!("expected Sleeping");
+        };
+        frame.advance_ns(DEFAULT_QUANTUM_NS);
+        let events = frame.take_pending_events();
+        assert_eq!(events, EventMask::TIMER);
+        assert_eq!(
+            sched.handle_events(&mut frame, &mut external_task, events),
+            EventDisposition::Preempt
+        );
+        assert_eq!(frame.take_pending_events(), EventMask::EMPTY);
+        assert_eq!(frame.armed_timer_ns(), Some(sleep_dl));
+        assert_eq!(sched.timer_armed_ns(), Some(sleep_dl));
+
+        // Calling nanosleep while current_deadline_ns is already expired discards the expired
+        // quantum deadline and arms only the new future sleeper deadline.
+        let t3 = sched.spawn(make_task(3)).unwrap();
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        frame.advance_ns(DEFAULT_QUANTUM_NS + 1_000_000);
+        let _ = frame.take_pending_events();
+        let sleep_res = sched
+            .nanosleep(&mut frame, t3, TimeSpec::new(0, 2_000_000))
+            .unwrap();
+        let SleepOutcome::Sleeping { deadline_ns: t3_dl } = sleep_res else {
+            panic!("expected Sleeping");
+        };
+        assert_eq!(frame.take_pending_events(), EventMask::EMPTY);
+        assert_eq!(frame.armed_timer_ns(), Some(t3_dl));
+        assert_eq!(sched.timer_armed_ns(), Some(t3_dl));
+    }
+
+    #[test]
+    fn runnable_count_and_idle_step_ignore_stale_non_runnable_queued_tasks() {
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        let t2 = sched.spawn(make_task(2)).unwrap();
+        assert_eq!(sched.runnable_count(), 2);
+
+        // Mutate queued tasks to non-runnable states behind the run queue.
+        sched.task_mut(t1).unwrap().state = TaskState::Blocked;
+        assert_eq!(sched.runnable_count(), 1);
+        sched.task_mut(t2).unwrap().state = TaskState::Exited(0);
+        assert_eq!(sched.runnable_count(), 0);
+
+        // idle_step agrees with runnable_count and halts instead of returning TaskRunnable.
+        assert_eq!(
+            sched.idle_step(&mut frame),
+            IdleResult::Woken {
+                events: EventMask::EMPTY,
+                woken_tasks: 0,
+            }
+        );
+        assert_eq!(frame.halt_count(), 1);
+        assert!(frame.events_masked());
+
+        // Adding a sleeper wakes it via idle_step, and pick_next skips stale queued entries.
+        let t3 = sched.spawn(make_task(3)).unwrap();
+        sched
+            .nanosleep(&mut frame, t3, TimeSpec::new(0, 5_000_000))
+            .unwrap();
+        assert_eq!(sched.runnable_count(), 0);
+        assert_eq!(
+            sched.idle_step(&mut frame),
+            IdleResult::Woken {
+                events: EventMask::TIMER,
+                woken_tasks: 1,
+            }
+        );
+        assert_eq!(frame.halt_count(), 2);
+        assert_eq!(frame.monotonic_ns(), 5_000_000);
+        assert_eq!(sched.pick_next(&mut frame), Some(t3));
     }
 }
