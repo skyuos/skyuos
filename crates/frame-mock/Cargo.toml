@@ -7,3 +7,7 @@ license.workspace = true
 [features]
 default = ["std"]
 std = []
+
+[dependencies]
+frame-api = { path = "../frame-api" }
+hv-abi = { path = "../hv-abi" }
