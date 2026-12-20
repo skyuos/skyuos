@@ -951,6 +951,9 @@ pub fn check_partial_unmap<F: VerifiedFrame>(
         offset += p.done as usize;
     }
 
+    let max_step = u64::from(MMU_WORK_BUDGET) * PAGE_SIZE;
+    let mut rbuf = [0u8; 8];
+
     let first = vm
         .unmap(asid, va, total_len)
         .map_err(|err| ContractFailure::UnexpectedErr {
@@ -975,6 +978,33 @@ pub fn check_partial_unmap<F: VerifiedFrame>(
             actual: first.resume_vaddr,
         });
     }
+    if !first.resume_vaddr.is_multiple_of(PAGE_SIZE) {
+        return Err(ContractFailure::ValueMismatch {
+            check: "unmap(100 pages initial) resume_vaddr page-aligned",
+            expected: 0,
+            actual: first.resume_vaddr % PAGE_SIZE,
+        });
+    }
+    let first_delta = first.resume_vaddr - va;
+    if first_delta == 0 || first_delta > max_step {
+        return Err(ContractFailure::ProgressOutOfRange {
+            check: "unmap(100 pages initial) budget delta",
+            field: "resume_vaddr",
+            min: va + PAGE_SIZE,
+            max: (va + max_step).min(end - PAGE_SIZE),
+            actual: first.resume_vaddr,
+        });
+    }
+    expect_err_eq(
+        "copy_from_user(before initial partial unmap cursor)",
+        FrameError::Fault,
+        vm.copy_from_user(asid, first.resume_vaddr - PAGE_SIZE, &mut rbuf),
+    )?;
+    vm.copy_from_user(asid, first.resume_vaddr, &mut rbuf)
+        .map_err(|err| ContractFailure::UnexpectedErr {
+            check: "copy_from_user(at initial partial unmap cursor)",
+            err,
+        })?;
 
     let mut cur = first.resume_vaddr;
     let mut steps = 1usize;
@@ -1013,10 +1043,38 @@ pub fn check_partial_unmap<F: VerifiedFrame>(
                 actual: p.resume_vaddr,
             });
         }
+        if !p.resume_vaddr.is_multiple_of(PAGE_SIZE) {
+            return Err(ContractFailure::ValueMismatch {
+                check: "unmap(100 pages resume) resume_vaddr page-aligned",
+                expected: 0,
+                actual: p.resume_vaddr % PAGE_SIZE,
+            });
+        }
+        let delta = p.resume_vaddr - cur;
+        if delta == 0 || delta > max_step {
+            return Err(ContractFailure::ProgressOutOfRange {
+                check: "unmap(100 pages resume) budget delta",
+                field: "resume_vaddr",
+                min: cur + PAGE_SIZE,
+                max: (cur + max_step).min(end),
+                actual: p.resume_vaddr,
+            });
+        }
+        expect_err_eq(
+            "copy_from_user(before partial unmap resume cursor)",
+            FrameError::Fault,
+            vm.copy_from_user(asid, p.resume_vaddr - PAGE_SIZE, &mut rbuf),
+        )?;
+        if p.resume_vaddr < end {
+            vm.copy_from_user(asid, p.resume_vaddr, &mut rbuf)
+                .map_err(|err| ContractFailure::UnexpectedErr {
+                    check: "copy_from_user(at partial unmap resume cursor)",
+                    err,
+                })?;
+        }
         cur = p.resume_vaddr;
     }
 
-    let mut rbuf = [0u8; 8];
     expect_err_eq(
         "copy_from_user(first page after partial unmap)",
         FrameError::Fault,

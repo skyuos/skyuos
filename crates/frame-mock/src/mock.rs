@@ -135,11 +135,18 @@ impl MockDmaRegion {
 
     /// Reads and consumes one [`SnapAck`] from `SNAP_CTRL_G2P_RING`, advancing `tail` with
     /// `Release` ordering if a record was available.
+    ///
+    /// Returns [`FrameError::InvalidState`] without advancing `tail` if the observed ring
+    /// occupancy exceeds [`SNAP_CTRL_G2P_SLOTS`].
     pub fn pop_snap_ack(&self) -> Result<Option<SnapAck>, FrameError> {
         let head = self.load_u32_acquire(G2P_HEAD_OFF)?;
         let tail = self.load_u32_acquire(G2P_TAIL_OFF)?;
-        if head == tail {
+        let count = head.wrapping_sub(tail);
+        if count == 0 {
             return Ok(None);
+        }
+        if count > SNAP_CTRL_G2P_SLOTS as u32 {
+            return Err(FrameError::InvalidState);
         }
         let slot_off = snap_ctrl_g2p_slot_offset(tail);
         let mut raw = [0u8; SNAP_ACK_LEN];
@@ -149,11 +156,25 @@ impl MockDmaRegion {
         Ok(Some(ack))
     }
 
-    /// Drains all currently queued [`SnapAck`] records from `SNAP_CTRL_G2P_RING`.
+    /// Drains up to the initial validated snapshot of queued [`SnapAck`] records from
+    /// `SNAP_CTRL_G2P_RING`.
+    ///
+    /// Returns [`FrameError::InvalidState`] without advancing `tail` if the initial ring
+    /// occupancy exceeds [`SNAP_CTRL_G2P_SLOTS`]. Bounding the loop to the initial count
+    /// prevents a concurrent producer from extending the drain indefinitely.
     pub fn capture_snap_acks(&self) -> Result<Vec<SnapAck>, FrameError> {
-        let mut out = Vec::new();
-        while let Some(ack) = self.pop_snap_ack()? {
-            out.push(ack);
+        let head = self.load_u32_acquire(G2P_HEAD_OFF)?;
+        let tail = self.load_u32_acquire(G2P_TAIL_OFF)?;
+        let count = head.wrapping_sub(tail);
+        if count > SNAP_CTRL_G2P_SLOTS as u32 {
+            return Err(FrameError::InvalidState);
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            match self.pop_snap_ack()? {
+                Some(ack) => out.push(ack),
+                None => break,
+            }
         }
         Ok(out)
     }

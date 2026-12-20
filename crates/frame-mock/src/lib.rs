@@ -228,6 +228,43 @@ mod tests {
     }
 
     #[test]
+    fn ack_snapshot_commit_rejects_invalid_ring_distance() {
+        let mut frame = MockFrame::default();
+        for i in 0..SNAP_CTRL_G2P_SLOTS {
+            let ack = SnapAck::committed([i as u8; 16], i as u64 + 1, i as u64 + 10, [0x3C; 64]);
+            frame.ack_snapshot_commit(&ack).unwrap();
+        }
+        assert_eq!(
+            frame.dma_region().load_u32_acquire(G2P_HEAD_OFF),
+            Ok(SNAP_CTRL_G2P_SLOTS as u32)
+        );
+        assert_eq!(frame.dma_region().load_u32_acquire(G2P_TAIL_OFF), Ok(0));
+
+        // Corrupt head past capacity (head = 33, tail = 0 => occupancy 33 > 32).
+        frame
+            .dma_region()
+            .store_u32_release(G2P_HEAD_OFF, (SNAP_CTRL_G2P_SLOTS + 1) as u32)
+            .unwrap();
+        assert_eq!(frame.pop_snap_ack(), Err(FrameError::InvalidState));
+        assert_eq!(frame.capture_snap_acks(), Err(FrameError::InvalidState));
+        // tail must remain untouched so slot 0 (TXG 1) is never consumed or duplicated.
+        assert_eq!(frame.dma_region().load_u32_acquire(G2P_TAIL_OFF), Ok(0));
+
+        // Restoring valid occupancy (head = 32) allows draining exact TXGs 1..=32.
+        frame
+            .dma_region()
+            .store_u32_release(G2P_HEAD_OFF, SNAP_CTRL_G2P_SLOTS as u32)
+            .unwrap();
+        let drained = frame.capture_snap_acks().unwrap();
+        assert_eq!(drained.len(), SNAP_CTRL_G2P_SLOTS);
+        for (i, ack) in drained.iter().enumerate() {
+            assert_eq!(ack.txg, i as u64 + 1);
+            assert_eq!(ack.hold_id, i as u64 + 10);
+        }
+        assert_eq!(frame.pop_snap_ack(), Ok(None));
+    }
+
+    #[test]
     fn timer_clock_wall_saturation_and_dma_notify() {
         let mut frame = MockFrame::new(MockConfig {
             wall_offset_ns: -50,
