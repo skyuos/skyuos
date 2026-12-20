@@ -7,17 +7,26 @@
 //!   in [`crate::entry_area::ENTRY_AREA_VA`] (top 2 GiB), addressed with
 //!   sign-extended 32-bit absolute operands. The trampoline never executes
 //!   `SWAPGS` and never reads or writes `GSBASE`.
-//! - `IA32_FMASK` clears `TF`, `IF`, `DF`, and `AC` on `SYSCALL` entry so no
-//!   maskable interrupt or single-step can land in the prologue window.
+//! - `IA32_FMASK` clears `TF`, `IF`, `DF`, `NT`, and `AC` on `SYSCALL` entry so
+//!   no single-step, maskable interrupt, or nested-task flag can land in the
+//!   prologue window.
 //! - Before switching `CR3` back to the guest or loading the guest `RSP`, the
-//!   trampoline re-verifies [`validate_sysret_frame`] (`RIP` canonical and
-//!   strictly below `USER_VA_LIMIT`, `RFLAGS` with `IF = 1`,
-//!   `TF = RF = NT = AC = 0`, and `IOPL = 0`).
+//!   trampoline checks the return frame per §3.3 "Safe return":
+//!   - If `RIP` is canonical and strictly below `USER_VA_LIMIT` and `RFLAGS`
+//!     satisfies `IF = 1`, `TF = RF = NT = AC = 0`, and `IOPL = 0`, it takes
+//!     the fast `SYSRETQ` path.
+//!   - If `RIP` is canonical and below `USER_VA_LIMIT` but `RFLAGS` violates
+//!     those constraints (e.g. a guest set `TF`/`AC`/`NT`/`RF`/`IOPL` or cleared
+//!     `IF` via `popfq`), it sanitizes `RFLAGS` and returns via an `IRETQ` slow
+//!     path staged on the per-core entry stack — never panicking `cvm-hv`.
+//!   - If `RIP` is non-canonical or `>= USER_VA_LIMIT`, it invokes the
+//!     non-panicking partition-fault hook (`handle_bad_rip_fault`) instead of
+//!     executing `SYSRETQ` or panicking the hypervisor.
 //! - Unused caller-saved output registers (`R8`, `R9`, `R10`) are zeroed before
-//!   `SYSRETQ`, and callee-saved registers (`RBX`, `RBP`, `R12..R15`, `RSP`)
+//!   returning, and callee-saved registers (`RBX`, `RBP`, `R12..R15`, `RSP`)
 //!   are preserved.
-//! - Contexts saved by host-quantum interrupts resume via `iretq_resume` on
-//!   canonical hardware-pushed [`IretqFrame`] records.
+//! - `iretq_resume` is a low-level, frame-validated CPL3 resume primitive for
+//!   `HV10` (caller switches `CR3` and restores GPRs before calling it).
 
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -61,16 +70,22 @@ pub const RFLAGS_RF: u64 = 1 << 16;
 /// `RFLAGS.AC` (bit 18): alignment check / SMAP override flag.
 pub const RFLAGS_AC: u64 = 1 << 18;
 
-/// `IA32_FMASK` value clearing `TF | IF | DF | AC` on `SYSCALL` entry (§3.3).
-pub const SYSCALL_FMASK: u64 = RFLAGS_TF | RFLAGS_IF | RFLAGS_DF | RFLAGS_AC;
+/// `IA32_FMASK` value clearing `TF | IF | DF | NT | AC` on `SYSCALL` entry (§3.3).
+///
+/// Clearing `NT` prevents a guest from entering Ring 0 with `NT = 1`, which
+/// would raise `#GP` on any subsequent `IRETQ` (`iretq_resume` or IST return).
+pub const SYSCALL_FMASK: u64 = RFLAGS_TF | RFLAGS_IF | RFLAGS_DF | RFLAGS_NT | RFLAGS_AC;
 
 /// `RFLAGS` bits that must be `0` before executing `SYSRETQ` (§3.3 "Safe return").
 pub const RFLAGS_SYSRET_FORBIDDEN_MASK: u64 =
     RFLAGS_TF | RFLAGS_IOPL_MASK | RFLAGS_NT | RFLAGS_RF | RFLAGS_AC;
 
-/// Default `IA32_STAR` encoding matching `HV04`'s GDT layout:
+/// Bits forced to `1` when sanitizing guest `RFLAGS` on the `IRETQ` slow path.
+pub const RFLAGS_SANITIZE_FORCE_MASK: u64 = RFLAGS_IF | RFLAGS_ALWAYS_1;
+
+/// Default `IA32_STAR` encoding matching `HV04`'s GDT layout on both AMD and Intel:
 /// - `STAR[47:32] = 0x08` (`SYSCALL`: `CS = 0x08`, `SS = 0x10`)
-/// - `STAR[63:48] = 0x10` (`SYSRETQ`: `SS = 0x1B`, `CS = 0x23`)
+/// - `STAR[63:48] = 0x13` (`SYSRETQ`: `SS = 0x13 + 8 = 0x1B`, `CS = 0x13 + 16 = 0x23`)
 pub const DEFAULT_IA32_STAR: u64 =
     ((SYSRET_STAR_USER_BASE as u64) << 48) | ((SYSCALL_STAR_KERNEL_BASE as u64) << 32);
 
@@ -83,14 +98,32 @@ pub const META_OFF_HV_STACK_TOP: usize = offset_of!(TrampolineMeta, hv_stack_top
 /// Byte offset of [`TrampolineMeta::core_id`] within [`crate::entry_area::ENTRY_AREA_META_VA`].
 pub const META_OFF_CORE_ID: usize = offset_of!(TrampolineMeta, core_id);
 
+/// Reserved result buffer size below [`HypercallRegs`] on `hv_stack_top`:
+/// `size_of::<HypercallResult>()` (32 B) + 8 B alignment pad = 40 B.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const RESULT_FRAME_BYTES: usize = 40;
+/// Stack offset from `rsp` (at `hv_top - 128`) to [`HypercallRegs::rcx`].
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const STACK_OFF_REGS_RCX: usize = RESULT_FRAME_BYTES + offset_of!(HypercallRegs, rcx);
+/// Stack offset from `rsp` (at `hv_top - 128`) to [`HypercallRegs::r11`].
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const STACK_OFF_REGS_R11: usize = RESULT_FRAME_BYTES + offset_of!(HypercallRegs, r11);
+/// Stack offset from `rsp` (at `hv_top - 128`) to saved `guest_cr3`.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const STACK_OFF_GUEST_CR3: usize = RESULT_FRAME_BYTES + core::mem::size_of::<HypercallRegs>();
+/// Stack offset from `rsp` (at `hv_top - 128`) to saved `guest_rsp`.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const STACK_OFF_GUEST_RSP: usize = STACK_OFF_GUEST_CR3 + 8;
+
 /// Encodes `IA32_STAR` from `hv_code_sel` and `user_data_sel`, validating exact
-/// selector arithmetic against `HV04`'s GDT layout.
+/// selector arithmetic against `HV04`'s GDT layout on both AMD and Intel.
 ///
 /// - `SYSCALL` loads `CS = STAR[47:32]` (`HV_CODE64_SELECTOR = 0x08`) and
 ///   `SS = STAR[47:32] + 8` (`HV_DATA_SELECTOR = 0x10`).
-/// - 64-bit `SYSRETQ` loads `SS = (STAR[63:48] + 8) | 3`
-///   (`USER_DATA_SELECTOR = 0x1B`) and `CS = (STAR[63:48] + 16) | 3`
-///   (`USER_CODE64_SELECTOR = 0x23`), so `STAR[63:48] = (user_data_sel & !3) - 8 = 0x10`.
+/// - 64-bit `SYSRETQ` encodes `STAR[63:48] = user_data_sel - 8 = 0x13`
+///   (`0x10 | 3`), so both Intel (which ORs in RPL `3`) and AMD SEV-SNP (which
+///   adds `8` without OR-ing RPL) load `SS = 0x13 + 8 = 0x1B` and
+///   `CS = 0x13 + 16 = 0x23`.
 ///
 /// Returns [`HvStatus::Einval`] if either selector violates `HV04`'s GDT layout
 /// or RPL rules.
@@ -104,22 +137,21 @@ pub const fn star_value(hv_code_sel: u16, user_data_sel: u16) -> Result<u64, HvS
     if (user_data_sel & 3) != 3 || user_data_sel != USER_DATA_SELECTOR {
         return Err(HvStatus::Einval);
     }
-    let Some(sysret_base) = (user_data_sel & !3).checked_sub(8) else {
+    let Some(sysret_base) = user_data_sel.checked_sub(8) else {
         return Err(HvStatus::Einval);
     };
-    if sysret_base != SYSRET_STAR_USER_BASE {
+    if (sysret_base & 3) != 3 || sysret_base != SYSRET_STAR_USER_BASE {
         return Err(HvStatus::Einval);
     }
-    if ((sysret_base + 8) | 3) != USER_DATA_SELECTOR
-        || ((sysret_base + 16) | 3) != USER_CODE64_SELECTOR
-    {
+    if (sysret_base + 8) != USER_DATA_SELECTOR || (sysret_base + 16) != USER_CODE64_SELECTOR {
         return Err(HvStatus::Einval);
     }
     Ok(((sysret_base as u64) << 48) | ((hv_code_sel as u64) << 32))
 }
 
 /// Verifies that a raw `IA32_STAR` value matches `HV04`'s exact GDT selectors
-/// and leaves the reserved low 32 bits zero.
+/// (including RPL `3` in `STAR[63:48]` for AMD SEV-SNP compatibility) and
+/// leaves the reserved low 32 bits zero.
 pub const fn validate_star_for_hv04(star: u64) -> Result<(), HvStatus> {
     if (star & 0xFFFF_FFFF) != 0 {
         return Err(HvStatus::Einval);
@@ -129,9 +161,10 @@ pub const fn validate_star_for_hv04(star: u64) -> Result<(), HvStatus> {
     if syscall_cs != HV_CODE64_SELECTOR || syscall_cs.wrapping_add(8) != HV_DATA_SELECTOR {
         return Err(HvStatus::Einval);
     }
-    if sysret_base != SYSRET_STAR_USER_BASE
-        || ((sysret_base.wrapping_add(8)) | 3) != USER_DATA_SELECTOR
-        || ((sysret_base.wrapping_add(16)) | 3) != USER_CODE64_SELECTOR
+    if (sysret_base & 3) != 3
+        || sysret_base != SYSRET_STAR_USER_BASE
+        || sysret_base.wrapping_add(8) != USER_DATA_SELECTOR
+        || sysret_base.wrapping_add(16) != USER_CODE64_SELECTOR
     {
         return Err(HvStatus::Einval);
     }
@@ -178,6 +211,44 @@ pub const fn validate_sysret_frame(rip: u64, rflags: u64) -> Result<(), HvStatus
     Ok(())
 }
 
+/// Sanitizes guest `RFLAGS` for the `IRETQ` slow path: clears
+/// `TF | IOPL | NT | RF | AC` and forces `IF = 1` and architectural bit `1 = 1`.
+#[must_use]
+pub const fn sanitize_sysret_rflags(rflags: u64) -> u64 {
+    (rflags & !RFLAGS_SYSRET_FORBIDDEN_MASK) | RFLAGS_SANITIZE_FORCE_MASK
+}
+
+/// Action selected by [`classify_sysret_return`] for a `SYSCALL` return frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysretReturnAction {
+    /// Fast path: execute `SYSRETQ` directly with the guest's `RIP` and `RFLAGS`.
+    SysretFast,
+    /// Slow path: `RIP` is a valid user VA, but `RFLAGS` violated §3.3; return
+    /// via `IRETQ` with sanitized `RFLAGS` instead of panicking `cvm-hv`.
+    IretqSanitized { sanitized_rflags: u64 },
+    /// Fault path: `RIP` is non-canonical or `>= USER_VA_LIMIT`; do not return
+    /// to the guest and invoke the non-panicking partition-fault hook.
+    FaultPartition,
+}
+
+/// Classifies a `SYSCALL` return frame into fast `SYSRETQ`, sanitized `IRETQ`
+/// slow path, or non-panicking partition fault.
+///
+/// Mirrors the exact decision tree executed in the bare-metal trampoline.
+#[must_use]
+pub const fn classify_sysret_return(rip: u64, rflags: u64) -> SysretReturnAction {
+    if !is_canonical_va(rip) || rip >= USER_VA_LIMIT {
+        return SysretReturnAction::FaultPartition;
+    }
+    if (rflags & RFLAGS_IF) == 0 || (rflags & RFLAGS_SYSRET_FORBIDDEN_MASK) != 0 {
+        SysretReturnAction::IretqSanitized {
+            sanitized_rflags: sanitize_sysret_rflags(rflags),
+        }
+    } else {
+        SysretReturnAction::SysretFast
+    }
+}
+
 /// Input register snapshot captured by the `SYSCALL` trampoline before dispatch.
 ///
 /// Mirrors the x86-64 `SYSCALL` ABI in `hv_abi::HvCall` (design §3.2) plus the
@@ -207,7 +278,7 @@ impl HypercallRegs {
 /// Output register values returned by a hypercall handler (design §3.2).
 ///
 /// Unused caller-saved registers (`r8`, `r9`, `r10`) are always zeroed by the
-/// trampoline before `SYSRETQ`.
+/// trampoline before returning.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HypercallResult {
@@ -250,10 +321,18 @@ impl HypercallResult {
 /// Hypercall dispatch function signature plugged in by `HV12`–`HV17`.
 pub type HypercallHandler = fn(&HypercallRegs) -> HypercallResult;
 
+/// Non-panicking partition-fault hook invoked when a guest `SYSCALL` returns
+/// with a non-canonical or kernel-range `RIP` (`>= USER_VA_LIMIT`).
+///
+/// Until `HV10`/`HV11` wire partition termination and rescheduling, the
+/// bare-metal stub calls this hook and halts the core without panicking.
+pub type BadRipFaultHandler = fn(rip: u64, rflags: u64);
+
 /// Architectural x86-64 interrupt-return (`IRETQ`) frame on a 64-bit stack.
 ///
-/// Used when resuming a context saved by a host-quantum interrupt (design §3.3),
-/// where hardware-pushed frames are canonical by construction.
+/// Used as a low-level CPL3 resume primitive by `HV10` for contexts saved by a
+/// host-quantum interrupt (design §3.3), where hardware-pushed frames are
+/// canonical by construction.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IretqFrame {
@@ -264,8 +343,23 @@ pub struct IretqFrame {
     pub ss: u64,
 }
 
+/// Validates that an [`IretqFrame`] targets CPL3 user space safely:
+/// - `cs == USER_CODE64_SELECTOR` (`0x23`)
+/// - `ss == USER_DATA_SELECTOR` (`0x1B`)
+/// - `rip` canonical and strictly below [`USER_VA_LIMIT`]
+/// - `rflags` has `IF = 1`, `IOPL = 0`, and `TF = RF = NT = AC = 0`
+pub const fn validate_iretq_frame(frame: &IretqFrame) -> Result<(), HvStatus> {
+    if frame.cs != USER_CODE64_SELECTOR as u64 || frame.ss != USER_DATA_SELECTOR as u64 {
+        return Err(HvStatus::Einval);
+    }
+    validate_sysret_frame(frame.rip, frame.rflags)
+}
+
 /// Registered hypercall handler pointer (`null` means [`default_syscall_handler`]).
 static HYPERCALL_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Registered non-panicking bad-`RIP` partition-fault hook.
+static BAD_RIP_FAULT_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Default hypercall handler returning [`HvStatus::Enosys`] until `HV12`–`HV17`
 /// register concrete dispatchers.
@@ -273,6 +367,12 @@ static HYPERCALL_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 pub const fn default_syscall_handler(_regs: &HypercallRegs) -> HypercallResult {
     HypercallResult::status(HvStatus::Enosys)
 }
+
+/// Default non-panicking fault handler for invalid guest return `RIP` values.
+///
+/// Intentionally does not panic; `HV10`/`HV11` register a hook that marks the
+/// offending partition `Faulted` and reschedules.
+pub const fn default_bad_rip_fault_handler(_rip: u64, _rflags: u64) {}
 
 /// Registers the hypercall handler invoked by the `SYSCALL` trampoline.
 pub fn register_hypercall_handler(handler: HypercallHandler) {
@@ -282,6 +382,32 @@ pub fn register_hypercall_handler(handler: HypercallHandler) {
 /// Clears any registered hypercall handler, reverting to [`HvStatus::Enosys`].
 pub fn clear_hypercall_handler() {
     HYPERCALL_HANDLER.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+/// Registers the non-panicking partition-fault hook for invalid guest `RIP`
+/// values on `SYSCALL` return.
+pub fn register_bad_rip_fault_handler(handler: BadRipFaultHandler) {
+    BAD_RIP_FAULT_HANDLER.store(handler as *const () as *mut (), Ordering::Release);
+}
+
+/// Clears any registered bad-`RIP` fault hook, reverting to
+/// [`default_bad_rip_fault_handler`].
+pub fn clear_bad_rip_fault_handler() {
+    BAD_RIP_FAULT_HANDLER.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+/// Dispatches a non-canonical or kernel-range guest return `RIP` fault without
+/// panicking the hypervisor.
+pub fn handle_bad_rip_fault(rip: u64, rflags: u64) {
+    let ptr = BAD_RIP_FAULT_HANDLER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        default_bad_rip_fault_handler(rip, rflags);
+    } else {
+        // Safety: BAD_RIP_FAULT_HANDLER is only ever populated via
+        // `register_bad_rip_fault_handler`, which accepts a `BadRipFaultHandler` fn pointer.
+        let handler: BadRipFaultHandler = unsafe { core::mem::transmute(ptr) };
+        handler(rip, rflags);
+    }
 }
 
 /// Dispatches `regs` through an explicit `handler` (useful for host unit tests).
@@ -310,13 +436,15 @@ pub extern "C" fn cvm_hv_syscall_dispatch(out: &mut HypercallResult, regs: &Hype
     *out = dispatch_hypercall(regs);
 }
 
-/// Fatal trap invoked by the trampoline if a `SYSRETQ` frame fails §3.3 checks.
+/// Non-panicking bare-metal trap invoked by the trampoline when a guest returns
+/// with a non-canonical or kernel-range `RIP` (`>= USER_VA_LIMIT`).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-extern "C" fn bad_sysret_handler(rip: u64, rflags: u64) -> ! {
-    panic!("cvm-hv: invalid SYSRETQ frame rip={rip:#x} rflags={rflags:#x}")
+extern "C" fn bad_rip_fault_entry(rip: u64, rflags: u64) -> ! {
+    handle_bad_rip_fault(rip, rflags);
+    crate::halt_loop()
 }
 
-// Bare-metal MSR access, trampoline code blob, installer, and IRETQ resume.
+// Bare-metal MSR access, trampoline code blob, installer, and IRETQ primitive.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod arch {
     use core::arch::global_asm;
@@ -324,12 +452,16 @@ mod arch {
     use hv_abi::{HvStatus, PAGE_SIZE};
 
     use super::{
-        bad_sysret_handler, cvm_hv_syscall_dispatch, enable_efer_sce, validate_lstar,
-        validate_star_for_hv04, IretqFrame, DEFAULT_IA32_STAR, IA32_EFER_MSR, IA32_FMASK_MSR,
-        IA32_LSTAR_MSR, IA32_STAR_MSR, META_OFF_HV_CR3, META_OFF_HV_STACK_TOP,
-        META_OFF_SAVED_GUEST_RSP, RFLAGS_IF, RFLAGS_SYSRET_FORBIDDEN_MASK, SYSCALL_FMASK,
+        bad_rip_fault_entry, cvm_hv_syscall_dispatch, enable_efer_sce, validate_iretq_frame,
+        validate_lstar, validate_star_for_hv04, IretqFrame, DEFAULT_IA32_STAR, IA32_EFER_MSR,
+        IA32_FMASK_MSR, IA32_LSTAR_MSR, IA32_STAR_MSR, META_OFF_HV_CR3, META_OFF_HV_STACK_TOP,
+        META_OFF_SAVED_GUEST_RSP, RFLAGS_IF, RFLAGS_SANITIZE_FORCE_MASK,
+        RFLAGS_SYSRET_FORBIDDEN_MASK, STACK_OFF_GUEST_CR3, STACK_OFF_GUEST_RSP, STACK_OFF_REGS_R11,
+        STACK_OFF_REGS_RCX, SYSCALL_FMASK,
     };
-    use crate::entry_area::{ENTRY_AREA_META_VA, SYSCALL_STACK_TOP_VA};
+    use crate::entry_area::{
+        ENTRY_AREA_META_VA, SYSCALL_STACK_TOP_VA, USER_CODE64_SELECTOR, USER_DATA_SELECTOR,
+    };
     use crate::page_table::is_valid_phys_4k;
 
     // Position-independent SYSCALL/SYSRETQ trampoline copied into the R-X
@@ -341,10 +473,16 @@ mod arch {
     //   and SYSCALL_STACK_TOP_VA via sign-extended 32-bit absolute operands.
     // - Scrubs saved_guest_rsp and entry-stack scratch slots immediately after
     //   copying them onto hv_stack_top.
-    // - Checks RIP < 2^47 (canonical user), IF == 1, and TF=RF=NT=AC=IOPL==0
-    //   BEFORE switching back to guest CR3 or restoring guest RSP.
-    // - Zeroes caller-saved R8, R9, R10 before SYSRETQ; preserves RBX, RBP,
+    // - Validates RIP < 2^47 before switching CR3 or loading guest RSP:
+    //   - Invalid RIP -> non-panicking `bad_rip_fault_entry(rip, rflags)`.
+    //   - Valid RIP + valid RFLAGS -> fast `SYSRETQ`.
+    //   - Valid RIP + invalid RFLAGS -> sanitize RFLAGS and return via `IRETQ`
+    //     slow path staged on SYSCALL_STACK_TOP_VA (mapped across CR3 switch).
+    // - Zeroes caller-saved R8, R9, R10 before returning; preserves RBX, RBP,
     //   R12..R15, and guest RSP.
+    // - Deferred to HV08/HV09/HV10: live CPL3 round-trip test, dedicated
+    //   per-core hv_stack_top, hv-stack register scrub, PCID no-flush, and
+    //   Spectre mitigations on entry.
     global_asm!(
         r#"
         .section .text.trampoline, "ax", @progbits
@@ -388,16 +526,19 @@ mod arch {
             lea rsi, [rsp + 40]                     // arg1: &HypercallRegs
             call qword ptr [rip + cvm_hv_syscall_dispatch_slot]
 
-            // Load return RIP (RCX) and RFLAGS (R11) and verify §3.3 Safe Return
-            // BEFORE switching CR3 back to the guest or loading guest RSP.
-            mov rcx, qword ptr [rsp + 96]
-            mov r11, qword ptr [rsp + 104]
+            // Load return RIP (RCX) and RFLAGS (R11) using offsets derived from
+            // `offset_of!(HypercallRegs, ...)`.
+            mov rcx, qword ptr [rsp + {regs_rcx_off}]
+            mov r11, qword ptr [rsp + {regs_r11_off}]
 
+            // Reject non-canonical or kernel-range RIP (>= USER_VA_LIMIT = 1 << 47)
+            // without panicking the hypervisor. (`shr` sets ZF for shift count 47.)
             mov rax, rcx
             shr rax, 47
-            test rax, rax
-            jnz 1f
+            jnz 2f
 
+            // If RFLAGS violates §3.3 (IF == 0 or any of TF|IOPL|NT|RF|AC set),
+            // sanitize RFLAGS and return via the IRETQ slow path.
             test r11, {rflags_if}
             jz 1f
 
@@ -405,14 +546,14 @@ mod arch {
             test r11, rax
             jnz 1f
 
-            // Load HypercallResult and saved guest CR3/RSP using R8..R10 as staging
-            // so RAX/RDX/RSI/RDI/RCX/R11 are final before CR3 switches.
+            // Fast path: load HypercallResult and saved guest CR3/RSP using R8..R10
+            // as staging so RAX/RDX/RSI/RDI/RCX/R11 are final before CR3 switches.
             mov r8,  qword ptr [rsp + 0]            // staged res.rax
             mov rdx, qword ptr [rsp + 8]            // res.rdx
             mov rsi, qword ptr [rsp + 16]           // res.rsi
             mov rdi, qword ptr [rsp + 24]           // res.rdi
-            mov r9,  qword ptr [rsp + 112]          // guest_cr3
-            mov r10, qword ptr [rsp + 120]          // guest_rsp
+            mov r9,  qword ptr [rsp + {guest_cr3_off}]
+            mov r10, qword ptr [rsp + {guest_rsp_off}]
 
             // Switch back to guest CR3 while RIP is inside ENTRY_AREA_TRAMPOLINE_VA.
             mov cr3, r9
@@ -424,17 +565,49 @@ mod arch {
             sysretq
 
         1:
+            // IRETQ slow path for valid user RIP with disallowed guest RFLAGS.
+            mov eax, {rflags_forbidden}
+            not rax
+            and r11, rax
+            or  r11, {rflags_sanitize_or}
+
+            // Stage the 5-qword IRETQ frame on the per-core entry stack, which
+            // stays mapped across the CR3 switch back to the guest.
+            mov r10, {syscall_stack_top}
+            mov qword ptr [r10 - 8], {user_ss}
+            mov rax, qword ptr [rsp + {guest_rsp_off}]
+            mov qword ptr [r10 - 16], rax
+            mov qword ptr [r10 - 24], r11
+            mov qword ptr [r10 - 32], {user_cs}
+            mov qword ptr [r10 - 40], rcx
+
+            mov r8,  qword ptr [rsp + 0]            // staged res.rax
+            mov rdx, qword ptr [rsp + 8]            // res.rdx
+            mov rsi, qword ptr [rsp + 16]           // res.rsi
+            mov rdi, qword ptr [rsp + 24]           // res.rdi
+            mov r9,  qword ptr [rsp + {guest_cr3_off}]
+
+            lea rsp, [r10 - 40]
+            mov cr3, r9
+            mov rax, r8
+            xor r8d, r8d
+            xor r9d, r9d
+            xor r10d, r10d
+            iretq
+
+        2:
+            // Non-panicking partition-fault path for non-canonical / >= 2^47 RIP.
             mov rdi, rcx
             mov rsi, r11
-            call qword ptr [rip + cvm_hv_syscall_bad_sysret_slot]
+            call qword ptr [rip + cvm_hv_syscall_bad_rip_slot]
             ud2
 
             .p2align 3
         .global cvm_hv_syscall_dispatch_slot
         cvm_hv_syscall_dispatch_slot:
             .quad 0
-        .global cvm_hv_syscall_bad_sysret_slot
-        cvm_hv_syscall_bad_sysret_slot:
+        .global cvm_hv_syscall_bad_rip_slot
+        cvm_hv_syscall_bad_rip_slot:
             .quad 0
         .global cvm_hv_syscall_trampoline_end
         cvm_hv_syscall_trampoline_end:
@@ -443,15 +616,22 @@ mod arch {
         meta_saved_guest_rsp = const (ENTRY_AREA_META_VA + META_OFF_SAVED_GUEST_RSP as u64) as i32,
         meta_hv_stack_top = const (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as i32,
         syscall_stack_top = const SYSCALL_STACK_TOP_VA as i32,
+        regs_rcx_off = const STACK_OFF_REGS_RCX,
+        regs_r11_off = const STACK_OFF_REGS_R11,
+        guest_cr3_off = const STACK_OFF_GUEST_CR3,
+        guest_rsp_off = const STACK_OFF_GUEST_RSP,
+        user_ss = const USER_DATA_SELECTOR,
+        user_cs = const USER_CODE64_SELECTOR,
         rflags_if = const RFLAGS_IF,
         rflags_forbidden = const RFLAGS_SYSRET_FORBIDDEN_MASK,
+        rflags_sanitize_or = const RFLAGS_SANITIZE_FORCE_MASK,
     );
 
     extern "C" {
         static cvm_hv_syscall_trampoline_start: u8;
         static cvm_hv_syscall_trampoline_end: u8;
         static cvm_hv_syscall_dispatch_slot: u8;
-        static cvm_hv_syscall_bad_sysret_slot: u8;
+        static cvm_hv_syscall_bad_rip_slot: u8;
     }
 
     /// Reads a 64-bit Model-Specific Register.
@@ -501,8 +681,12 @@ mod arch {
     }
 
     /// Copies the `SYSCALL`/`SYSRETQ` trampoline into the writable direct-map
-    /// alias `trampoline_direct_va` backing `ENTRY_AREA_TRAMPOLINE_VA` and
-    /// patches its indirect dispatch and bad-`SYSRETQ` pointers.
+    /// alias `trampoline_direct_va` backing `ENTRY_AREA_TRAMPOLINE_VA`, pads
+    /// unused bytes with `0xCC` (`INT3`), and patches its indirect dispatch and
+    /// non-panicking bad-`RIP` fault pointers.
+    ///
+    /// Note: `is_valid_phys_4k` holds while `cvm-hv` uses the boot identity map;
+    /// callers using a higher-half direct map must pass the virtual alias VA.
     ///
     /// # Safety
     ///
@@ -519,7 +703,7 @@ mod arch {
 
         let start = core::ptr::addr_of!(cvm_hv_syscall_trampoline_start) as usize;
         let dispatch_slot = core::ptr::addr_of!(cvm_hv_syscall_dispatch_slot) as usize;
-        let bad_slot = core::ptr::addr_of!(cvm_hv_syscall_bad_sysret_slot) as usize;
+        let bad_slot = core::ptr::addr_of!(cvm_hv_syscall_bad_rip_slot) as usize;
         let dispatch_off = dispatch_slot.checked_sub(start).ok_or(HvStatus::Einval)?;
         let bad_off = bad_slot.checked_sub(start).ok_or(HvStatus::Einval)?;
         if dispatch_off + 8 > code.len() || bad_off + 8 > code.len() {
@@ -527,10 +711,11 @@ mod arch {
         }
 
         let dst = trampoline_direct_va as *mut u8;
-        core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        // Fill unused bytes of the executable trampoline page with INT3 (0xCC).
+        core::ptr::write_bytes(dst, 0xCC, PAGE_SIZE as usize);
         core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
         let dispatch_addr = cvm_hv_syscall_dispatch as *const () as usize as u64;
-        let bad_addr = bad_sysret_handler as *const () as usize as u64;
+        let bad_addr = bad_rip_fault_entry as *const () as usize as u64;
         core::ptr::write_unaligned((dst.add(dispatch_off)) as *mut u64, dispatch_addr);
         core::ptr::write_unaligned((dst.add(bad_off)) as *mut u64, bad_addr);
         Ok(())
@@ -558,15 +743,26 @@ mod arch {
         Ok(())
     }
 
-    /// Resumes execution from a canonical hardware-pushed [`IretqFrame`] via `IRETQ`.
+    /// Low-level `IRETQ` primitive for `HV10` to resume a validated CPL3 context
+    /// on the currently active `CR3` (design §3.3).
     ///
-    /// Used for contexts interrupted by a host-quantum timer tick (§3.3).
+    /// Validates `CS == USER_CODE64_SELECTOR` (`0x23`), `SS == USER_DATA_SELECTOR`
+    /// (`0x1B`), canonical `RIP < USER_VA_LIMIT`, `IF = 1`, `IOPL = 0`, and
+    /// `TF = RF = NT = AC = 0` before executing `IRETQ`. On an invalid frame,
+    /// returns [`HvStatus::Einval`] without panicking or executing `IRETQ`.
+    ///
+    /// Note: this primitive does not switch `CR3` or restore GPRs; `HV10` must
+    /// restore guest GPRs and activate the target `CR3` beforehand (or use the
+    /// trampoline's `IRETQ` slow path when returning across `CR3`).
     ///
     /// # Safety
     ///
-    /// `frame` must describe a valid, canonical architectural return state
-    /// (`rip`, `cs`, `rflags`, `rsp`, `ss`) valid under the active `CR3` and GDT.
-    pub unsafe fn iretq_resume(frame: &IretqFrame) -> ! {
+    /// `frame` must describe a valid CPL3 execution state compatible with the
+    /// active `CR3` and GDT.
+    pub unsafe fn iretq_resume(frame: &IretqFrame) -> HvStatus {
+        if let Err(err) = validate_iretq_frame(frame) {
+            return err;
+        }
         core::arch::asm!(
             "push {ss}",
             "push {rsp_val}",
@@ -592,6 +788,7 @@ pub use arch::{
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
+    use core::sync::atomic::AtomicU64;
 
     use hv_abi::{HvCall, ProtFlags, PAGE_SIZE};
 
@@ -614,17 +811,21 @@ mod tests {
     }
 
     #[test]
-    fn star_encoding_matches_hv04_gdt_selectors() {
+    fn star_encoding_matches_hv04_gdt_selectors_amd_and_intel() {
         let star = star_value(HV_CODE64_SELECTOR, USER_DATA_SELECTOR).expect("valid HV04 STAR");
         assert_eq!(star, DEFAULT_IA32_STAR);
+        assert_eq!(star, 0x0013_0008_0000_0000);
         assert_eq!(star & 0xFFFF_FFFF, 0);
 
         let syscall_cs = ((star >> 32) & 0xFFFF) as u16;
         let sysret_base = ((star >> 48) & 0xFFFF) as u16;
         assert_eq!(syscall_cs, HV_CODE64_SELECTOR);
         assert_eq!(syscall_cs + 8, HV_DATA_SELECTOR);
-        assert_eq!((sysret_base + 8) | 3, USER_DATA_SELECTOR);
-        assert_eq!((sysret_base + 16) | 3, USER_CODE64_SELECTOR);
+        // RPL 3 is encoded directly in STAR[63:48] so AMD SEV-SNP and Intel agree.
+        assert_eq!(sysret_base, 0x13);
+        assert_eq!(sysret_base & 3, 3);
+        assert_eq!(sysret_base + 8, USER_DATA_SELECTOR);
+        assert_eq!(sysret_base + 16, USER_CODE64_SELECTOR);
         assert_eq!(validate_star_for_hv04(star), Ok(()));
 
         // Reject bad selectors / RPLs / underflow.
@@ -646,8 +847,12 @@ mod tests {
         );
         assert_eq!(star_value(HV_CODE64_SELECTOR, 0x03), Err(HvStatus::Einval));
 
-        // Reject corrupted STAR values.
+        // Reject corrupted STAR values (including missing RPL 3 = 0x10).
         assert_eq!(validate_star_for_hv04(star | 1), Err(HvStatus::Einval));
+        assert_eq!(
+            validate_star_for_hv04(0x0010_0008_0000_0000),
+            Err(HvStatus::Einval)
+        );
         assert_eq!(
             validate_star_for_hv04(star ^ (0x08u64 << 32)),
             Err(HvStatus::Einval)
@@ -659,20 +864,23 @@ mod tests {
     }
 
     #[test]
-    fn fmask_clears_tf_if_df_ac_and_efer_sets_sce() {
-        assert_eq!(SYSCALL_FMASK, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 18));
-        assert_eq!(SYSCALL_FMASK, 0x0004_0700);
+    fn fmask_clears_tf_if_df_nt_ac_and_efer_sets_sce() {
+        assert_eq!(
+            SYSCALL_FMASK,
+            (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18)
+        );
+        assert_eq!(SYSCALL_FMASK, 0x0004_4700);
 
         let all_set = u64::MAX;
         let masked = apply_fmask(all_set, SYSCALL_FMASK);
         assert_eq!(masked & RFLAGS_TF, 0);
         assert_eq!(masked & RFLAGS_IF, 0);
         assert_eq!(masked & RFLAGS_DF, 0);
+        assert_eq!(masked & RFLAGS_NT, 0);
         assert_eq!(masked & RFLAGS_AC, 0);
         // Unrelated bits remain untouched.
         assert_eq!(masked & RFLAGS_ALWAYS_1, RFLAGS_ALWAYS_1);
         assert_eq!(masked & RFLAGS_RF, RFLAGS_RF);
-        assert_eq!(masked & RFLAGS_NT, RFLAGS_NT);
         assert_eq!(masked & RFLAGS_IOPL_MASK, RFLAGS_IOPL_MASK);
         assert_eq!(masked & 1, 1);
 
@@ -683,7 +891,6 @@ mod tests {
 
     #[test]
     fn validate_sysret_frame_boundaries() {
-        // Valid user RIP and RFLAGS combinations.
         assert_eq!(validate_sysret_frame(0, RFLAGS_IF), Ok(()));
         assert_eq!(
             validate_sysret_frame(0x0040_0000, RFLAGS_IF | RFLAGS_ALWAYS_1),
@@ -693,13 +900,11 @@ mod tests {
             validate_sysret_frame(USER_VA_LIMIT - 1, RFLAGS_IF | RFLAGS_ALWAYS_1 | RFLAGS_DF),
             Ok(())
         );
-        // ALU / ID flags are permitted.
         assert_eq!(
             validate_sysret_frame(0x1000, RFLAGS_IF | RFLAGS_ALWAYS_1 | 0x0020_08D5),
             Ok(())
         );
 
-        // RIP boundaries: USER_VA_LIMIT, non-canonical hole, upper-half canonical.
         for bad_rip in [
             USER_VA_LIMIT,
             USER_VA_LIMIT + 1,
@@ -716,7 +921,6 @@ mod tests {
             );
         }
 
-        // RFLAGS violations: IF=0, TF=1, RF=1, NT=1, AC=1, IOPL != 0.
         for bad_rflags in [
             RFLAGS_ALWAYS_1,
             0,
@@ -734,6 +938,141 @@ mod tests {
                 "rflags={bad_rflags:#x} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn classify_sysret_return_slow_path_and_fault_path() {
+        // Fast path for valid user RIP and clean RFLAGS.
+        assert_eq!(
+            classify_sysret_return(0x4000, RFLAGS_IF | RFLAGS_ALWAYS_1),
+            SysretReturnAction::SysretFast
+        );
+        assert_eq!(
+            classify_sysret_return(USER_VA_LIMIT - 1, RFLAGS_IF | RFLAGS_DF),
+            SysretReturnAction::SysretFast
+        );
+
+        // Slow path: valid user RIP with disallowed RFLAGS gets sanitized for IRETQ.
+        for bad_rflags in [
+            0,
+            RFLAGS_ALWAYS_1,
+            RFLAGS_IF | RFLAGS_TF,
+            RFLAGS_IF | RFLAGS_RF,
+            RFLAGS_IF | RFLAGS_NT,
+            RFLAGS_IF | RFLAGS_AC,
+            RFLAGS_IF | RFLAGS_IOPL_MASK,
+            RFLAGS_TF | RFLAGS_NT | RFLAGS_AC | RFLAGS_RF | RFLAGS_IOPL_MASK | RFLAGS_DF | 1,
+        ] {
+            let action = classify_sysret_return(0x4000, bad_rflags);
+            let SysretReturnAction::IretqSanitized { sanitized_rflags } = action else {
+                panic!("expected IretqSanitized for rflags={bad_rflags:#x}, got {action:?}");
+            };
+            assert_eq!(validate_sysret_frame(0x4000, sanitized_rflags), Ok(()));
+            assert_eq!(sanitized_rflags & RFLAGS_ALWAYS_1, RFLAGS_ALWAYS_1);
+            assert_eq!(sanitized_rflags & RFLAGS_IF, RFLAGS_IF);
+            assert_eq!(sanitized_rflags & RFLAGS_SYSRET_FORBIDDEN_MASK, 0);
+            // Preserve DF and CF.
+            assert_eq!(sanitized_rflags & RFLAGS_DF, bad_rflags & RFLAGS_DF);
+            assert_eq!(sanitized_rflags & 1, bad_rflags & 1);
+        }
+
+        // Fault path: non-canonical or >= USER_VA_LIMIT RIP must never execute SYSRETQ/IRETQ.
+        for bad_rip in [
+            USER_VA_LIMIT,
+            USER_VA_LIMIT + 1,
+            0x0000_8000_0000_0000,
+            0xFFFF_7FFF_FFFF_FFFF,
+            0xFFFF_8000_0000_0000,
+            ENTRY_AREA_VA,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                classify_sysret_return(bad_rip, RFLAGS_IF | RFLAGS_ALWAYS_1),
+                SysretReturnAction::FaultPartition
+            );
+            assert_eq!(
+                classify_sysret_return(bad_rip, RFLAGS_TF),
+                SysretReturnAction::FaultPartition
+            );
+        }
+    }
+
+    #[test]
+    fn bad_rip_fault_handler_is_non_panicking() {
+        static SEEN_RIP: AtomicU64 = AtomicU64::new(0);
+        static SEEN_RFLAGS: AtomicU64 = AtomicU64::new(0);
+
+        fn record_fault(rip: u64, rflags: u64) {
+            SEEN_RIP.store(rip, Ordering::Relaxed);
+            SEEN_RFLAGS.store(rflags, Ordering::Relaxed);
+        }
+
+        clear_bad_rip_fault_handler();
+        // Default handler must return cleanly without panicking.
+        handle_bad_rip_fault(USER_VA_LIMIT, RFLAGS_IF);
+
+        register_bad_rip_fault_handler(record_fault);
+        handle_bad_rip_fault(0xFFFF_7FFF_FFFF_FFFF, RFLAGS_IF | RFLAGS_TF);
+        assert_eq!(SEEN_RIP.load(Ordering::Relaxed), 0xFFFF_7FFF_FFFF_FFFF);
+        assert_eq!(SEEN_RFLAGS.load(Ordering::Relaxed), RFLAGS_IF | RFLAGS_TF);
+        clear_bad_rip_fault_handler();
+    }
+
+    #[test]
+    fn validate_iretq_frame_enforces_cpl3_selectors_and_safe_return() {
+        let valid = IretqFrame {
+            rip: 0x4000,
+            cs: USER_CODE64_SELECTOR as u64,
+            rflags: RFLAGS_IF | RFLAGS_ALWAYS_1,
+            rsp: 0x7FFF_0000,
+            ss: USER_DATA_SELECTOR as u64,
+        };
+        assert_eq!(validate_iretq_frame(&valid), Ok(()));
+
+        // Reject kernel CS/SS or wrong RPL.
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                cs: HV_CODE64_SELECTOR as u64,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                ss: HV_DATA_SELECTOR as u64,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                ss: (USER_DATA_SELECTOR & !3) as u64,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        // Reject bad RIP and bad RFLAGS.
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rip: USER_VA_LIMIT,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rflags: RFLAGS_IF | RFLAGS_TF,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rflags: RFLAGS_ALWAYS_1,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
     }
 
     #[test]
@@ -757,6 +1096,10 @@ mod tests {
         assert_eq!(META_OFF_SAVED_GUEST_RSP, 8);
         assert_eq!(META_OFF_HV_STACK_TOP, 16);
         assert_eq!(META_OFF_CORE_ID, 24);
+        assert_eq!(STACK_OFF_REGS_RCX, 96);
+        assert_eq!(STACK_OFF_REGS_R11, 104);
+        assert_eq!(STACK_OFF_GUEST_CR3, 112);
+        assert_eq!(STACK_OFF_GUEST_RSP, 120);
 
         for va in [
             ENTRY_AREA_TRAMPOLINE_VA,

@@ -309,6 +309,8 @@ mod boot {
 
         // Link boot identity-mapped 1 GiB PDPT (supervisor-only, U/S=0) into hv_cr3[0] slot 0.
         let boot_pdpt_hpa = core::ptr::addr_of!(__boot_pdpt) as u64;
+        // Boot-smoke only: a live CPL3 SYSCALL overwrites kmain64's stack frames here;
+        // HV09 must point hv_stack_top at a dedicated private per-core stack before entering CPL3.
         let hv_stack_top = core::ptr::addr_of!(__boot_stack_top) as u64;
         let stub_va = core::ptr::addr_of!(hv04_fault_stub) as u64;
 
