@@ -913,6 +913,94 @@ impl Pool {
         try_lz4: bool,
         force: bool,
     ) -> Result<TxgCommitResult, TxgError> {
+        match self.commit_txg_checked(io, timestamp_ns, try_lz4, force, None, None)? {
+            CommitCheckOutcome::Committed(res) => Ok(*res),
+            CommitCheckOutcome::RootDigestMismatch { .. } => {
+                unreachable!("root digest check is skipped when expected_root_logical is None")
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_uncommitted_dataset_changes(&self) -> bool {
+        self.objset.has_dirty()
+            || !self.pending_allocated.is_empty()
+            || !self.pending_freed.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn objset_mut(&mut self) -> &mut ObjSet {
+        &mut self.objset
+    }
+
+    #[inline]
+    pub(crate) fn objset_and_cache_mut(&mut self) -> (&mut ObjSet, &mut BlockCache) {
+        (&mut self.objset, &mut self.cache)
+    }
+
+    #[inline]
+    pub(crate) fn check_txg_ready(&self, io: &impl BlockIo) -> Result<(), TxgError> {
+        self.ensure_clean()?;
+        if io.num_blocks() != self.layout.total_blocks() {
+            return Err(TxgError::LayoutMismatch);
+        }
+        self.ensure_txg_writable()?;
+        if self.curr_txg <= self.committed_txg {
+            return Err(TxgError::TxgRegression {
+                committed: self.committed_txg,
+                curr_txg: self.curr_txg,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_tx(&self) -> PoolTxSnapshot {
+        PoolTxSnapshot {
+            objset: self.objset.clone(),
+            allocator: self.allocator.clone(),
+            pending_allocated: self.pending_allocated.clone(),
+            pending_freed: self.pending_freed.clone(),
+            metadata_dirty: self.metadata_dirty,
+        }
+    }
+
+    /// Restores uncommitted in-memory state after a non-I/O failure or digest
+    /// mismatch and invalidates cached entries for blocks allocated since `snap`.
+    pub(crate) fn restore_tx(&mut self, snap: PoolTxSnapshot) {
+        let base_alloc_len = snap.pending_allocated.len();
+        if self.pending_allocated.len() > base_alloc_len {
+            for bp in &self.pending_allocated[base_alloc_len..] {
+                if !bp.is_hole() {
+                    let _ = self.cache.invalidate(bp.offset_blocks);
+                }
+            }
+        }
+        self.objset = snap.objset;
+        self.allocator = snap.allocator;
+        self.pending_allocated = snap.pending_allocated;
+        self.pending_freed = snap.pending_freed;
+        self.metadata_dirty = snap.metadata_dirty;
+    }
+
+    /// Runs the four-phase commit barrier, optionally verifying
+    /// `objset_commit.root.logical_blake3()` against `expected_root_logical`
+    /// and pre-validating `tracker` admission **before** persisting
+    /// `alloc_tree`, issuing Barrier #1 `FLUSH`, or writing the uberblock ring.
+    ///
+    /// On digest mismatch or tracker rejection, restores `self.objset` and
+    /// `self.allocator`, invalidates newly written `ObjSet` cache entries, and
+    /// returns without touching durable state or `tracker`. When Barrier #2
+    /// succeeds, enqueues `prior_freed` into `tracker` infallibly.
+    pub(crate) fn commit_txg_checked(
+        &mut self,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+        expected_root_logical: Option<[u8; 16]>,
+        tracker: Option<&mut ReleaseTracker>,
+    ) -> Result<CommitCheckOutcome, TxgError> {
         // Phase 0: Pre-flight checks (zero I/O issued).
         self.ensure_clean()?;
         if io.num_blocks() != self.layout.total_blocks() {
@@ -933,15 +1021,23 @@ impl Pool {
         }
 
         if !force && !self.is_dirty() {
-            return Ok(TxgCommitResult {
-                committed_txg: self.committed_txg,
-                uberblock: self.last_uberblock.clone(),
-                allocated: Vec::new(),
-                freed: Vec::new(),
-                snapshot_deadlist_candidates: Vec::new(),
-                used_blocks: self.used_blocks(),
-                wrote_uberblock: false,
-            });
+            if let Some(expected) = expected_root_logical {
+                let actual = self.objset.root().logical_blake3()?;
+                if actual != expected {
+                    return Ok(CommitCheckOutcome::RootDigestMismatch { expected, actual });
+                }
+            }
+            return Ok(CommitCheckOutcome::Committed(alloc::boxed::Box::new(
+                TxgCommitResult {
+                    committed_txg: self.committed_txg,
+                    uberblock: self.last_uberblock.clone(),
+                    allocated: Vec::new(),
+                    freed: Vec::new(),
+                    snapshot_deadlist_candidates: Vec::new(),
+                    used_blocks: self.used_blocks(),
+                    wrote_uberblock: false,
+                },
+            )));
         }
 
         let curr_txg = self.curr_txg;
@@ -965,6 +1061,11 @@ impl Pool {
                     if err.is_io_error() {
                         self.state = VolumeState::Failed;
                     } else {
+                        for bp in &failure.allocated {
+                            if !bp.is_hole() {
+                                let _ = self.cache.invalidate(bp.offset_blocks);
+                            }
+                        }
                         self.objset = saved_objset;
                         self.allocator = saved_allocator;
                     }
@@ -972,6 +1073,34 @@ impl Pool {
                 }
             }
         };
+
+        // Pre-durability logical digest check (FS26): reject and roll back
+        // before persisting alloc_tree, flushing, or writing any uberblock.
+        if let Some(expected) = expected_root_logical {
+            let actual = match objset_commit.root.logical_blake3() {
+                Ok(digest) => digest,
+                Err(obj_err) => {
+                    for bp in &objset_commit.allocated {
+                        if !bp.is_hole() {
+                            let _ = self.cache.invalidate(bp.offset_blocks);
+                        }
+                    }
+                    self.objset = saved_objset;
+                    self.allocator = saved_allocator;
+                    return Err(TxgError::ObjSet(obj_err));
+                }
+            };
+            if actual != expected {
+                for bp in &objset_commit.allocated {
+                    if !bp.is_hole() {
+                        let _ = self.cache.invalidate(bp.offset_blocks);
+                    }
+                }
+                self.objset = saved_objset;
+                self.allocator = saved_allocator;
+                return Ok(CommitCheckOutcome::RootDigestMismatch { expected, actual });
+            }
+        }
 
         let mut tx_allocated =
             Vec::with_capacity(self.pending_allocated.len() + objset_commit.allocated.len());
@@ -1047,6 +1176,24 @@ impl Pool {
             }
         }
 
+        // Pre-durability ReleaseTracker admission check (FS26): reject a stale
+        // or conflicting tracker before persisting alloc_tree, flushing, or
+        // writing any uberblock so post-commit enqueue is infallible.
+        if let Some(tracker_ref) = tracker.as_deref() {
+            if let Err(release_err) =
+                tracker_ref.validate_prior_freed(&prior_freed, curr_txg, &self.layout)
+            {
+                for bp in &objset_commit.allocated {
+                    if !bp.is_hole() {
+                        let _ = self.cache.invalidate(bp.offset_blocks);
+                    }
+                }
+                self.objset = saved_objset;
+                self.allocator = saved_allocator;
+                return Err(TxgError::Release(release_err));
+            }
+        }
+
         // Phase 1c: Persist alloc_tree covering on_disk_free without flushing device.
         let (alloc_tree_bp, alloc_bps) = match self.allocator.persist(&self.layout, curr_txg, io) {
             Ok(res) => res,
@@ -1105,7 +1252,10 @@ impl Pool {
             return Err(TxgError::Io(io_err));
         }
 
-        // Commit succeeded: advance TXG state.
+        // Commit succeeded: advance TXG state and enqueue pre-validated frees infallibly.
+        if let Some(tracker_mut) = tracker {
+            let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+        }
         self.committed_txg = curr_txg;
         self.curr_txg = curr_txg.next().unwrap_or(curr_txg);
         self.last_uberblock = Some(ub.clone());
@@ -1114,15 +1264,37 @@ impl Pool {
         self.pending_freed.clear();
         self.metadata_dirty = false;
 
-        Ok(TxgCommitResult {
-            committed_txg: curr_txg,
-            uberblock: Some(ub),
-            allocated: tx_allocated,
-            freed: prior_freed,
-            snapshot_deadlist_candidates: deadlist_freed,
-            used_blocks: self.used_blocks(),
-            wrote_uberblock: true,
-        })
+        Ok(CommitCheckOutcome::Committed(alloc::boxed::Box::new(
+            TxgCommitResult {
+                committed_txg: curr_txg,
+                uberblock: Some(ub),
+                allocated: tx_allocated,
+                freed: prior_freed,
+                snapshot_deadlist_candidates: deadlist_freed,
+                used_blocks: self.used_blocks(),
+                wrote_uberblock: true,
+            },
+        )))
+    }
+
+    pub(crate) fn update_dnode_checked(
+        &mut self,
+        io: &mut impl BlockIo,
+        handle: ObjHandle,
+        dnode: Dnode,
+    ) -> Result<(), TxgError> {
+        self.ensure_clean()?;
+        if let Err(obj_err) =
+            self.objset
+                .update_dnode(handle, dnode, io, &mut self.cache, &self.layout)
+        {
+            let err = TxgError::ObjSet(obj_err);
+            if err.is_io_error() {
+                self.state = VolumeState::Failed;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1258,6 +1430,22 @@ impl Pool {
             }
         }
     }
+}
+
+pub(crate) enum CommitCheckOutcome {
+    Committed(alloc::boxed::Box<TxgCommitResult>),
+    RootDigestMismatch {
+        expected: [u8; 16],
+        actual: [u8; 16],
+    },
+}
+
+pub(crate) struct PoolTxSnapshot {
+    objset: ObjSet,
+    allocator: PoolAllocator,
+    pending_allocated: Vec<BlkPtr>,
+    pending_freed: Vec<BlkPtr>,
+    metadata_dirty: bool,
 }
 
 #[cfg(test)]
