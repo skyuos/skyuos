@@ -493,15 +493,25 @@ impl GroTable {
         self.stats.packets_in = self.stats.packets_in.saturating_add(1);
 
         // Validate virtio_net_hdr eligibility: only GSO_NONE with valid non-conflicting
-        // flags and gso_size == 0 may enter GRO.
+        // flags and gso_size == 0 may enter GRO. If an ineligible packet still carries
+        // a valid unfragmented IPv4/TCP 4-tuple, flush any matching buffered flow first
+        // so the older segment is never reordered behind the newer pass-through packet.
         if !hdr_eligible_for_gro(hdr) {
+            if let Some((key, _)) = parse_ipv4_tcp_key(agent_id, payload) {
+                self.flush_existing_for_passthrough(key, now_ns, out);
+            }
             self.push_passthrough(agent_id, hdr, payload, out);
             return;
         }
 
         // Parse IPv4 + TCP strictly; reject IPv4 options, fragments, non-IPv4, non-TCP,
-        // oversized packets, and malformed lengths without disturbing existing flows.
+        // oversized packets, and malformed lengths. Flush any matching buffered flow
+        // first if the packet still carries a valid unfragmented IPv4/TCP 4-tuple
+        // (e.g. IPv4 options, reserved TCP bits, or mismatched hdr_len/csum_*).
         let Some(seg) = parse_ipv4_tcp(agent_id, hdr, payload) else {
+            if let Some((key, _)) = parse_ipv4_tcp_key(agent_id, payload) {
+                self.flush_existing_for_passthrough(key, now_ns, out);
+            }
             self.push_passthrough(agent_id, hdr, payload, out);
             return;
         };
@@ -834,6 +844,25 @@ impl GroTable {
         }
     }
 
+    fn flush_existing_for_passthrough(
+        &mut self,
+        key: GroFlowKey,
+        now_ns: u64,
+        out: &mut Vec<GroPacket>,
+    ) {
+        let Some(existing) = self.flows.get(&key) else {
+            return;
+        };
+        let expired = self.is_expired(existing, now_ns);
+        self.flush_key_with(key, out, |s| {
+            if expired {
+                s.flushes_timeout = s.flushes_timeout.saturating_add(1);
+            } else {
+                s.flushes_mismatch = s.flushes_mismatch.saturating_add(1);
+            }
+        });
+    }
+
     fn push_passthrough(
         &mut self,
         agent_id: u16,
@@ -876,24 +905,18 @@ const fn hdr_eligible_for_gro(hdr: VirtioNetHdr) -> bool {
     true
 }
 
-/// Strictly parses an unfragmented IPv4/TCP packet without IPv4 options.
-///
-/// Returns `None` for non-IPv4, IPv4 options, fragments, non-TCP, truncated
-/// headers, length mismatches, or invalid `hdr_len`/`csum_*` metadata.
-fn parse_ipv4_tcp<'a>(
-    agent_id: u16,
-    hdr: VirtioNetHdr,
-    payload: &'a [u8],
-) -> Option<ParsedTcp<'a>> {
-    if payload.len() < IPV4_MIN_HDR_LEN || payload.len() > MAX_GRO_PACKET_BYTES {
+/// Extracts the [`GroFlowKey`] and IPv4 header length from a structurally valid,
+/// unfragmented IPv4/TCP packet (allowing IPv4 options and arbitrary TCP flags /
+/// `virtio_net_hdr` fields so callers can flush matching flows before pass-through).
+fn parse_ipv4_tcp_key(agent_id: u16, payload: &[u8]) -> Option<(GroFlowKey, usize)> {
+    if payload.len() < IPV4_MIN_HDR_LEN {
         return None;
     }
     if (payload[0] >> 4) != 4 {
         return None;
     }
     let ip_hdr_len = usize::from(payload[0] & 0x0F) * 4;
-    // Reject invalid IHL and pass through IPv4 options cleanly.
-    if ip_hdr_len != IPV4_MIN_HDR_LEN {
+    if ip_hdr_len < IPV4_MIN_HDR_LEN || ip_hdr_len > payload.len() {
         return None;
     }
     let total_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
@@ -907,14 +930,43 @@ fn parse_ipv4_tcp<'a>(
     if payload[9] != IP_PROTO_TCP {
         return None;
     }
-    let ip_tos = payload[1];
-    let ip_ttl = payload[8];
-    let ip_df = (flags_frag & IPV4_FLAG_DF) != 0;
-
     let tcp_min_end = ip_hdr_len.checked_add(TCP_MIN_HDR_LEN)?;
     if tcp_min_end > payload.len() {
         return None;
     }
+    let tcp_hdr = &payload[ip_hdr_len..];
+    let src_ip = [payload[12], payload[13], payload[14], payload[15]];
+    let dst_ip = [payload[16], payload[17], payload[18], payload[19]];
+    let src_port = u16::from_be_bytes([tcp_hdr[0], tcp_hdr[1]]);
+    let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
+    Some((
+        GroFlowKey::new(agent_id, src_ip, dst_ip, src_port, dst_port),
+        ip_hdr_len,
+    ))
+}
+
+/// Strictly parses an unfragmented IPv4/TCP packet without IPv4 options.
+///
+/// Returns `None` for non-IPv4, IPv4 options, fragments, non-TCP, truncated
+/// headers, length mismatches, or invalid `hdr_len`/`csum_*` metadata.
+fn parse_ipv4_tcp<'a>(
+    agent_id: u16,
+    hdr: VirtioNetHdr,
+    payload: &'a [u8],
+) -> Option<ParsedTcp<'a>> {
+    if payload.len() > MAX_GRO_PACKET_BYTES {
+        return None;
+    }
+    let (key, ip_hdr_len) = parse_ipv4_tcp_key(agent_id, payload)?;
+    // Reject IPv4 options cleanly (pass through uncoalesced).
+    if ip_hdr_len != IPV4_MIN_HDR_LEN {
+        return None;
+    }
+    let flags_frag = u16::from_be_bytes([payload[6], payload[7]]);
+    let ip_tos = payload[1];
+    let ip_ttl = payload[8];
+    let ip_df = (flags_frag & IPV4_FLAG_DF) != 0;
+
     let tcp_hdr = &payload[ip_hdr_len..];
     // Reject non-zero reserved/NS bits in byte 12 low nibble.
     if (tcp_hdr[12] & 0x0F) != 0 {
@@ -937,20 +989,16 @@ fn parse_ipv4_tcp<'a>(
         return None;
     }
 
-    let src_ip = [payload[12], payload[13], payload[14], payload[15]];
-    let dst_ip = [payload[16], payload[17], payload[18], payload[19]];
-    let src_port = u16::from_be_bytes([tcp_hdr[0], tcp_hdr[1]]);
-    let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
     let seq = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
     let ack = u32::from_be_bytes([tcp_hdr[8], tcp_hdr[9], tcp_hdr[10], tcp_hdr[11]]);
     let tcp_flags = tcp_hdr[13];
     let window = u16::from_be_bytes([tcp_hdr[14], tcp_hdr[15]]);
     let urg_ptr = u16::from_be_bytes([tcp_hdr[18], tcp_hdr[19]]);
     let tcp_options = &payload[ip_hdr_len + TCP_MIN_HDR_LEN..combined_hdr];
-    let tcp_payload = &payload[combined_hdr..total_len];
+    let tcp_payload = &payload[combined_hdr..];
 
     Some(ParsedTcp {
-        key: GroFlowKey::new(agent_id, src_ip, dst_ip, src_port, dst_port),
+        key,
         ip_tos,
         ip_ttl,
         ip_df,
@@ -1644,5 +1692,87 @@ mod tests {
         assert_eq!(out[0].hdr.csum_start, 20);
         assert_eq!(out[0].hdr.csum_offset, TCP_CSUM_OFFSET);
         validate_with_io10_and_vg04(&out[0], EXT_MSS);
+    }
+
+    #[test]
+    fn ineligible_same_flow_packet_flushes_buffered_flow_first() {
+        let p1 = vec![0xAAu8; 200];
+        let p2 = vec![0xBBu8; 200];
+        let ineligible_hdrs = [
+            VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len: 40,
+                gso_size: 100,
+                csum_start: 20,
+                csum_offset: TCP_CSUM_OFFSET,
+                num_buffers: 1,
+            },
+            VirtioNetHdr {
+                num_buffers: 2,
+                ..plain_hdr()
+            },
+            VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID,
+                ..plain_hdr()
+            },
+            VirtioNetHdr {
+                gso_size: 100,
+                ..plain_hdr()
+            },
+            // Fails parse_ipv4_tcp (mismatched hdr_len), still carries valid 4-tuple.
+            VirtioNetHdr {
+                hdr_len: 44,
+                ..plain_hdr()
+            },
+        ];
+
+        for bad_hdr in ineligible_hdrs {
+            let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).unwrap();
+            assert!(gro
+                .ingest(1, plain_hdr(), &SegSpec::new(1000, &p1).build(), 0)
+                .is_empty());
+
+            // Ineligible packet on a DIFFERENT flow must not disturb the buffered flow.
+            let mut other = SegSpec::new(1200, &p2);
+            other.src_port = SRC_PORT + 1;
+            let other_out = gro.ingest(1, bad_hdr, &other.build(), 1);
+            assert_eq!(other_out.len(), 1);
+            assert_eq!(gro.active_flows(), 1);
+
+            // Ineligible packet on the SAME flow must flush seq 1000 FIRST, then emit seq 1200.
+            let out = gro.ingest(1, bad_hdr, &SegSpec::new(1200, &p2).build(), 2);
+            assert_eq!(
+                out.len(),
+                2,
+                "bad_hdr {bad_hdr:?} must flush buffered segment first"
+            );
+            let seq0 = u32::from_be_bytes(out[0].payload[24..28].try_into().unwrap());
+            let seq1 = u32::from_be_bytes(out[1].payload[24..28].try_into().unwrap());
+            assert_eq!(seq0, 1000);
+            assert_eq!(seq1, 1200);
+            assert_eq!(verify_tcp_payload_bytes(&out[0]), p1.as_slice());
+            assert_eq!(verify_tcp_payload_bytes(&out[1]), p2.as_slice());
+            assert_eq!(gro.active_flows(), 0);
+            assert_eq!(gro.stats().flushes_mismatch, 1);
+            assert_eq!(gro.stats().passthrough_packets, 2);
+        }
+
+        // Same-flow packet carrying IPv4 options also flushes seq 1000 first.
+        let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).unwrap();
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(1000, &p1).build(), 0)
+            .is_empty());
+        let mut opts = SegSpec::new(1200, &p2);
+        opts.ip_opts = &[1, 1, 1, 0];
+        let out = gro.ingest(1, plain_hdr(), &opts.build(), 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            u32::from_be_bytes(out[0].payload[24..28].try_into().unwrap()),
+            1000
+        );
+        assert_eq!(verify_tcp_payload_bytes(&out[1]), p2.as_slice());
+        assert_eq!(gro.active_flows(), 0);
+        assert_eq!(gro.stats().flushes_mismatch, 1);
     }
 }
