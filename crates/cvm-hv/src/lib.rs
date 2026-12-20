@@ -42,8 +42,9 @@ pub use page_table::*;
 pub use scheduler::LapicQuantumTimer;
 pub use scheduler::{
     deadline_delta_to_lapic_ticks, deadline_delta_to_lapic_ticks_clamped,
-    effective_lapic_deadline_ns, evt_masked_from_shared, CoreScheduler, PartitionRunState,
-    PartitionSlot, QuantumTimerBackend, SchedulerError, TimerTickOutcome, MAX_CORE_PARTITIONS,
+    effective_lapic_deadline_ns, evt_masked_from_shared, validate_lapic_timer_vector,
+    CoreScheduler, PartitionRunState, PartitionSlot, QuantumTimerBackend, SchedulerError,
+    TimerTickOutcome, MAX_CORE_PARTITIONS,
 };
 pub use smp::*;
 

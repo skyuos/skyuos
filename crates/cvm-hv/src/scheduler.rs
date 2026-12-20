@@ -33,6 +33,7 @@ use crate::context_switch::{
     switch_partition_context, ContextSwitchBackends, ContextSwitchError, CoreEntryStacks,
     GprBackend, MsrBackend, PartitionContext, XsaveBackend, XsaveConfig,
 };
+use crate::exceptions::EXCEPTION_COUNT;
 use crate::lapic::{ns_to_lapic_ticks, LapicError};
 use crate::partition_map::MAX_PARTITIONS;
 pub use crate::smp::HOST_QUANTUM_NS;
@@ -109,6 +110,9 @@ pub enum SchedulerError {
     PartitionNotFound(u16),
     /// Caller's [`PartitionContext`] slice does not contain a slot for `partition_id`.
     ContextSlotMissing(u16),
+    /// Requested LAPIC timer interrupt vector collides with reserved x86
+    /// architectural exception vectors (`0..32`).
+    InvalidTimerVector(u8),
     /// Underlying `HV10` context-switch validation or backend failure.
     ContextSwitch(ContextSwitchError),
     /// Underlying Local APIC timer conversion or programming failure.
@@ -142,6 +146,12 @@ impl fmt::Display for SchedulerError {
             Self::ContextSlotMissing(id) => {
                 write!(f, "missing PartitionContext slot for partition {id}")
             }
+            Self::InvalidTimerVector(vec) => {
+                write!(
+                    f,
+                    "invalid LAPIC timer vector {vec} (must be >= {EXCEPTION_COUNT})"
+                )
+            }
             Self::ContextSwitch(err) => write!(f, "context switch failed: {err}"),
             Self::Lapic(err) => write!(f, "LAPIC timer error: {err:?}"),
         }
@@ -172,6 +182,7 @@ impl From<SchedulerError> for HvStatus {
             | SchedulerError::DuplicatePartition(_)
             | SchedulerError::PartitionNotFound(_)
             | SchedulerError::ContextSlotMissing(_)
+            | SchedulerError::InvalidTimerVector(_)
             | SchedulerError::Lapic(_) => Self::Einval,
         }
     }
@@ -342,6 +353,13 @@ impl ReadyQueue {
 
     const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    const fn peek_front(&self) -> Option<u16> {
+        if self.len == 0 {
+            return None;
+        }
+        Some(self.items[self.head])
     }
 
     fn push_back(&mut self, partition_id: u16) {
@@ -834,15 +852,22 @@ impl CoreScheduler {
 
     /// Full timer-tick integration with `HV10`'s [`switch_partition_context`]:
     ///
-    /// 1. Advances scheduler state via [`Self::on_lapic_timer_tick`].
-    /// 2. Sends `EOI` on `timer_backend`.
-    /// 3. If `outcome.switch_required` (i.e., host quantum rotated between two
+    /// 1. When a preemption rotation between two distinct partitions is due,
+    ///    validates `contexts` bounds **before** mutating scheduler state so
+    ///    [`SchedulerError::ContextSlotMissing`] leaves `self` untouched.
+    /// 2. Saves a compact pre-tick snapshot of the outgoing slot and queue state
+    ///    before calling [`Self::on_lapic_timer_tick`].
+    /// 3. Sends `EOI` on `timer_backend`.
+    /// 4. If `outcome.switch_required` (i.e., host quantum rotated between two
     ///    distinct partitions), calls [`switch_partition_context`] to save
     ///    outgoing GPRs/segment bases/`XSAVE`, scrub entry and IST stacks, and
-    ///    restore the incoming partition's validated context. Skips the switch
+    ///    restore the incoming partition's validated context. If the switch
+    ///    returns an error, restores the saved scheduler snapshot so
+    ///    `self.current` stays synchronized with CPU state. Skips the switch
     ///    when only one partition is runnable or on an early guest timer tick.
-    /// 4. Re-arms the physical LAPIC timer to
-    ///    [`TimerTickOutcome::next_lapic_deadline_ns`].
+    /// 5. **Always** re-arms the physical LAPIC timer (including on error
+    ///    paths) so a failed context lookup or switch can never leave the
+    ///    unmaskable 2 ms host quantum timer disarmed.
     ///
     /// `contexts` is indexed directly by `partition_id`.
     #[allow(clippy::too_many_arguments)]
@@ -863,6 +888,39 @@ impl CoreScheduler {
         M: MsrBackend + ?Sized,
         X: XsaveBackend + ?Sized,
     {
+        let fallback_deadline_ns =
+            effective_lapic_deadline_ns(now_ns, now_ns.saturating_add(HOST_QUANTUM_NS), None);
+
+        // Pre-validate `contexts` bounds before mutating any scheduler state.
+        let planned_switch = if now_ns >= self.host_quantum_deadline_ns {
+            match (self.current, self.ready.peek_front()) {
+                (Some(prev_id), Some(next_id)) if prev_id != next_id => {
+                    if usize::from(prev_id) >= contexts.len() {
+                        timer_backend.send_eoi();
+                        let _ = timer_backend.arm_deadline_ns(now_ns, fallback_deadline_ns);
+                        return Err(SchedulerError::ContextSlotMissing(prev_id));
+                    }
+                    if usize::from(next_id) >= contexts.len() {
+                        timer_backend.send_eoi();
+                        let _ = timer_backend.arm_deadline_ns(now_ns, fallback_deadline_ns);
+                        return Err(SchedulerError::ContextSlotMissing(next_id));
+                    }
+                    let prev_slot = self.slots[usize::from(prev_id)]
+                        .expect("scheduler invariant: current partition slot must exist");
+                    Some((
+                        prev_id,
+                        prev_slot,
+                        self.current,
+                        self.host_quantum_deadline_ns,
+                        self.ready,
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let outcome = self.on_lapic_timer_tick(now_ns, current_evt_masked, guest_timer_deadline_ns);
         timer_backend.send_eoi();
 
@@ -875,20 +933,36 @@ impl CoreScheduler {
                 .expect("switch_required implies next_partition is Some");
             let prev_idx = usize::from(prev_id);
             let next_idx = usize::from(next_id);
-            if prev_idx >= contexts.len() {
-                return Err(SchedulerError::ContextSlotMissing(prev_id));
-            }
-            if next_idx >= contexts.len() {
-                return Err(SchedulerError::ContextSlotMissing(next_id));
-            }
             let (outgoing, incoming) = pair_mut(contexts, prev_idx, next_idx)
-                .expect("distinct in-bounds partition context indices");
-            switch_partition_context(outgoing, incoming, xsave_config, stacks, cpu_backends)?;
+                .expect("pre-validated distinct in-bounds partition context indices");
+            if let Err(err) =
+                switch_partition_context(outgoing, incoming, xsave_config, stacks, cpu_backends)
+            {
+                if let Some((snap_prev_id, snap_slot, old_current, old_deadline, old_ready)) =
+                    planned_switch
+                {
+                    self.slots[usize::from(snap_prev_id)] = Some(snap_slot);
+                    self.current = old_current;
+                    self.host_quantum_deadline_ns = old_deadline;
+                    self.ready = old_ready;
+                }
+                let _ = timer_backend.arm_deadline_ns(now_ns, fallback_deadline_ns);
+                return Err(SchedulerError::ContextSwitch(err));
+            }
         }
 
         timer_backend.arm_deadline_ns(now_ns, outcome.next_lapic_deadline_ns)?;
         Ok(outcome)
     }
+}
+
+/// Validates that a Local APIC timer interrupt vector does not collide with
+/// reserved x86 architectural exception vectors (`0..32`).
+pub const fn validate_lapic_timer_vector(vector: u8) -> Result<(), SchedulerError> {
+    if (vector as usize) < EXCEPTION_COUNT {
+        return Err(SchedulerError::InvalidTimerVector(vector));
+    }
+    Ok(())
 }
 
 const fn validate_partition_id(partition_id: u16) -> Result<usize, SchedulerError> {
@@ -925,18 +999,20 @@ pub struct LapicQuantumTimer {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 impl LapicQuantumTimer {
-    /// Creates a [`LapicQuantumTimer`] validating `dcr` and `timer_hz > 0`.
+    /// Creates a [`LapicQuantumTimer`] validating `dcr`, non-reserved `vector`
+    /// (`>= 32`), and `timer_hz > 0`.
     pub fn new(
         lapic: crate::lapic::Lapic,
         dcr: u32,
         vector: u8,
         timer_hz: u64,
-    ) -> Result<Self, LapicError> {
+    ) -> Result<Self, SchedulerError> {
         if !crate::lapic::is_valid_dcr(dcr) {
-            return Err(LapicError::InvalidDivideConfig(dcr));
+            return Err(SchedulerError::Lapic(LapicError::InvalidDivideConfig(dcr)));
         }
+        validate_lapic_timer_vector(vector)?;
         if timer_hz == 0 {
-            return Err(LapicError::InvalidDivideConfig(0));
+            return Err(SchedulerError::Lapic(LapicError::InvalidDivideConfig(0)));
         }
         Ok(Self {
             lapic,
@@ -1734,10 +1810,193 @@ mod tests {
             HvStatus::Einval
         );
         assert_eq!(
+            HvStatus::from(SchedulerError::InvalidTimerVector(14)),
+            HvStatus::Einval
+        );
+        assert_eq!(
             HvStatus::from(SchedulerError::Lapic(LapicError::InvalidDivideConfig(4))),
             HvStatus::Einval
         );
         let msg = std::format!("{}", SchedulerError::DuplicatePartition(7));
         assert!(msg.contains("7"));
+        let vec_msg = std::format!("{}", SchedulerError::InvalidTimerVector(8));
+        assert!(vec_msg.contains("8"));
+    }
+
+    #[test]
+    fn context_slot_missing_leaves_scheduler_unmutated_and_rearms_timer() {
+        let cfg = XsaveConfig::avx_default();
+        let mut sched = CoreScheduler::new(10);
+        sched.register(1).unwrap();
+        sched.register(2).unwrap();
+        assert_eq!(sched.start(0), Some(2_000_000));
+
+        // Only slots 0..=1 exist; partition 2 (next_id) is missing.
+        let mut contexts = [
+            PartitionContext::new_clean(&cfg).unwrap(),
+            make_partition_context(1, &cfg),
+        ];
+        let mut cpu = MockCpu::from_context(&contexts[1]);
+        let mut stacks = OwnedStacks::filled(0x5A);
+        let mut timer = MockTimerBackend::new();
+
+        let err = {
+            let mut gpr = MockGpr(&mut cpu.gprs);
+            let mut msr = MockMsr {
+                fs: &mut cpu.fs_base,
+                gs: &mut cpu.gs_base,
+                kgs: &mut cpu.kernel_gs_base,
+            };
+            let mut xsave = MockXsave(&mut cpu.xsave);
+            let mut cpu_backends = ContextSwitchBackends {
+                gpr: &mut gpr,
+                msr: &mut msr,
+                xsave: &mut xsave,
+            };
+            let mut core_stacks = stacks.as_core_stacks();
+            sched.handle_timer_tick_and_switch(
+                2_000_000,
+                true,
+                Some(2_000_000),
+                &mut contexts,
+                &cfg,
+                &mut core_stacks,
+                &mut cpu_backends,
+                &mut timer,
+            )
+        };
+
+        assert_eq!(err, Err(SchedulerError::ContextSlotMissing(2)));
+        assert_eq!(sched.current(), Some(1));
+        assert_eq!(sched.host_quantum_deadline_ns(), 2_000_000);
+        assert_eq!(sched.slot(1).unwrap().run_quanta, 0);
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert!(!sched.slot(1).unwrap().guest_evt_masked);
+        assert_eq!(timer.eoi_count, 1);
+        assert_eq!(timer.armed, [(2_000_000, 4_000_000)]);
+        stacks.assert_all_nonzero();
+
+        // Empty slice hits prev_id missing before mutating state and still re-arms timer.
+        let mut empty_contexts: [PartitionContext; 0] = [];
+        let err_prev = {
+            let mut gpr = MockGpr(&mut cpu.gprs);
+            let mut msr = MockMsr {
+                fs: &mut cpu.fs_base,
+                gs: &mut cpu.gs_base,
+                kgs: &mut cpu.kernel_gs_base,
+            };
+            let mut xsave = MockXsave(&mut cpu.xsave);
+            let mut cpu_backends = ContextSwitchBackends {
+                gpr: &mut gpr,
+                msr: &mut msr,
+                xsave: &mut xsave,
+            };
+            let mut core_stacks = stacks.as_core_stacks();
+            sched.handle_timer_tick_and_switch(
+                2_000_000,
+                false,
+                None,
+                &mut empty_contexts,
+                &cfg,
+                &mut core_stacks,
+                &mut cpu_backends,
+                &mut timer,
+            )
+        };
+        assert_eq!(err_prev, Err(SchedulerError::ContextSlotMissing(1)));
+        assert_eq!(sched.current(), Some(1));
+        assert_eq!(timer.eoi_count, 2);
+        assert_eq!(
+            timer.armed,
+            [(2_000_000, 4_000_000), (2_000_000, 4_000_000)]
+        );
+    }
+
+    #[test]
+    fn context_switch_failure_restores_scheduler_snapshot_and_rearms_timer() {
+        let cfg = XsaveConfig::avx_default();
+        let mut sched = CoreScheduler::new(11);
+        sched.register(1).unwrap();
+        sched.register(2).unwrap();
+        assert_eq!(sched.start(0), Some(2_000_000));
+        assert_eq!(
+            sched.on_guest_set_timer(1, 0, 2_000_000).unwrap(),
+            Some(2_000_000)
+        );
+
+        let mut contexts = [
+            PartitionContext::new_clean(&cfg).unwrap(),
+            make_partition_context(1, &cfg),
+            make_partition_context(2, &cfg),
+        ];
+        // Corrupt incoming partition 2's XSAVE reserved header so HV10 rejects it.
+        contexts[2].xsave.header_reserved_mut()[0] = 0xFF;
+
+        let mut cpu = MockCpu::from_context(&contexts[1]);
+        let mut stacks = OwnedStacks::filled(0x7E);
+        let mut timer = MockTimerBackend::new();
+
+        let err = {
+            let mut gpr = MockGpr(&mut cpu.gprs);
+            let mut msr = MockMsr {
+                fs: &mut cpu.fs_base,
+                gs: &mut cpu.gs_base,
+                kgs: &mut cpu.kernel_gs_base,
+            };
+            let mut xsave = MockXsave(&mut cpu.xsave);
+            let mut cpu_backends = ContextSwitchBackends {
+                gpr: &mut gpr,
+                msr: &mut msr,
+                xsave: &mut xsave,
+            };
+            let mut core_stacks = stacks.as_core_stacks();
+            sched.handle_timer_tick_and_switch(
+                2_000_000,
+                true,
+                Some(2_000_000),
+                &mut contexts,
+                &cfg,
+                &mut core_stacks,
+                &mut cpu_backends,
+                &mut timer,
+            )
+        };
+
+        assert_eq!(
+            err,
+            Err(SchedulerError::ContextSwitch(
+                ContextSwitchError::ReservedXsaveHeaderBytes
+            ))
+        );
+        // Scheduler snapshot restored so `current` matches live CPU state (partition 1).
+        assert_eq!(sched.current(), Some(1));
+        assert_eq!(sched.host_quantum_deadline_ns(), 2_000_000);
+        assert_eq!(sched.slot(1).unwrap().run_quanta, 0);
+        assert_eq!(sched.pending_events(1), Some(0));
+        assert_eq!(
+            sched.slot(1).unwrap().guest_timer_deadline_ns,
+            Some(2_000_000)
+        );
+        // HV10 still scrubbed stacks even on failure.
+        stacks.assert_all_zero();
+        // EOI was sent and timer was re-armed to now + 2 ms.
+        assert_eq!(timer.eoi_count, 1);
+        assert_eq!(timer.armed, [(2_000_000, 4_000_000)]);
+    }
+
+    #[test]
+    fn lapic_timer_vector_validation_rejects_reserved_exception_vectors() {
+        for vec in 0u8..32 {
+            assert_eq!(
+                validate_lapic_timer_vector(vec),
+                Err(SchedulerError::InvalidTimerVector(vec))
+            );
+        }
+        assert_eq!(validate_lapic_timer_vector(32), Ok(()));
+        assert_eq!(
+            validate_lapic_timer_vector(crate::lapic::LAPIC_TIMER_VECTOR),
+            Ok(())
+        );
+        assert_eq!(validate_lapic_timer_vector(255), Ok(()));
     }
 }
