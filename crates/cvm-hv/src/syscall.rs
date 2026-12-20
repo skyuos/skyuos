@@ -25,8 +25,9 @@
 //! - Unused caller-saved output registers (`R8`, `R9`, `R10`) are zeroed before
 //!   returning, and callee-saved registers (`RBX`, `RBP`, `R12..R15`, `RSP`)
 //!   are preserved.
-//! - `iretq_resume` is a low-level, frame-validated CPL3 resume primitive for
-//!   `HV10` (caller switches `CR3` and restores GPRs before calling it).
+//! - `iretq_resume` is an initial-entry / non-GPR-preserving, frame-validated
+//!   CPL3 `IRETQ` primitive (for full-context resume, `HV10` stages the frame
+//!   and restores GPRs + `iretq` in a single assembly tail).
 
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -347,12 +348,25 @@ pub struct IretqFrame {
 /// - `cs == USER_CODE64_SELECTOR` (`0x23`)
 /// - `ss == USER_DATA_SELECTOR` (`0x1B`)
 /// - `rip` canonical and strictly below [`USER_VA_LIMIT`]
-/// - `rflags` has `IF = 1`, `IOPL = 0`, and `TF = RF = NT = AC = 0`
+/// - `rflags` has `IF = 1`, `IOPL = 0`, and `NT = 0`
+///
+/// Unlike [`validate_sysret_frame`], this allows hardware-pushed `RF = 1`
+/// (and `TF`/`AC`) so contexts interrupted mid-fault or while single-stepping
+/// can resume cleanly via `IRETQ`.
 pub const fn validate_iretq_frame(frame: &IretqFrame) -> Result<(), HvStatus> {
     if frame.cs != USER_CODE64_SELECTOR as u64 || frame.ss != USER_DATA_SELECTOR as u64 {
         return Err(HvStatus::Einval);
     }
-    validate_sysret_frame(frame.rip, frame.rflags)
+    if !is_canonical_va(frame.rip) || frame.rip >= USER_VA_LIMIT {
+        return Err(HvStatus::Einval);
+    }
+    if (frame.rflags & RFLAGS_IF) == 0
+        || (frame.rflags & RFLAGS_IOPL_MASK) != 0
+        || (frame.rflags & RFLAGS_NT) != 0
+    {
+        return Err(HvStatus::Einval);
+    }
+    Ok(())
 }
 
 /// Registered hypercall handler pointer (`null` means [`default_syscall_handler`]).
@@ -752,17 +766,20 @@ mod arch {
         Ok(())
     }
 
-    /// Low-level `IRETQ` primitive for `HV10` to resume a validated CPL3 context
-    /// on the currently active `CR3` (design §3.3).
+    /// Initial-entry / non-GPR-preserving `IRETQ` primitive for entering a
+    /// validated CPL3 context on the currently active `CR3` (design §3.3).
     ///
     /// Validates `CS == USER_CODE64_SELECTOR` (`0x23`), `SS == USER_DATA_SELECTOR`
     /// (`0x1B`), canonical `RIP < USER_VA_LIMIT`, `IF = 1`, `IOPL = 0`, and
-    /// `TF = RF = NT = AC = 0` before executing `IRETQ`. On an invalid frame,
-    /// returns [`HvStatus::Einval`] without panicking or executing `IRETQ`.
+    /// `NT = 0` (allowing hardware-pushed `RF`, `TF`, and `AC`) before executing
+    /// `IRETQ`. On an invalid frame, returns [`HvStatus::Einval`] without
+    /// panicking or executing `IRETQ`.
     ///
-    /// Note: this primitive does not switch `CR3` or restore GPRs; `HV10` must
-    /// restore guest GPRs and activate the target `CR3` beforehand (or use the
-    /// trampoline's `IRETQ` slow path when returning across `CR3`).
+    /// Note: this primitive overwrites caller/argument registers when pushing
+    /// the frame and does **not** switch `CR3` or preserve guest GPRs; do not
+    /// restore guest GPRs before calling it. For resuming an interrupted context
+    /// with intact GPRs, `HV10` stages the 5-qword `IRETQ` frame first and
+    /// restores guest GPRs followed by `iretq` in a single assembly tail.
     ///
     /// # Safety
     ///
@@ -1060,7 +1077,23 @@ mod tests {
             }),
             Err(HvStatus::Einval)
         );
-        // Reject bad RIP and bad RFLAGS.
+        // Hardware-pushed RF=1 (and TF/AC) are allowed for IRETQ resume.
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rflags: RFLAGS_IF | RFLAGS_ALWAYS_1 | RFLAGS_RF,
+                ..valid
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rflags: RFLAGS_IF | RFLAGS_ALWAYS_1 | RFLAGS_TF | RFLAGS_AC,
+                ..valid
+            }),
+            Ok(())
+        );
+
+        // Reject bad RIP and disallowed RFLAGS (IF=0, IOPL!=0, NT=1).
         assert_eq!(
             validate_iretq_frame(&IretqFrame {
                 rip: USER_VA_LIMIT,
@@ -1070,7 +1103,14 @@ mod tests {
         );
         assert_eq!(
             validate_iretq_frame(&IretqFrame {
-                rflags: RFLAGS_IF | RFLAGS_TF,
+                rflags: RFLAGS_IF | RFLAGS_NT,
+                ..valid
+            }),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            validate_iretq_frame(&IretqFrame {
+                rflags: RFLAGS_IF | RFLAGS_IOPL_MASK,
                 ..valid
             }),
             Err(HvStatus::Einval)
