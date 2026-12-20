@@ -14,6 +14,7 @@ pub mod cow;
 pub mod dnode;
 pub mod machine;
 pub mod objset;
+pub mod send;
 pub mod stream;
 pub mod tree;
 pub mod txg;
@@ -56,6 +57,7 @@ pub use objset::{
     MAX_META_DNODE_BYTES, MAX_OBJECT_COUNT, OBJSET_ROOT_CHECKSUM_LEN, OBJSET_ROOT_CHECKSUM_OFFSET,
     OBJSET_ROOT_LEN, OBJSET_ROOT_MAGIC, OBJSET_ROOT_VERSION,
 };
+pub use send::{send_full, EncodeSinkError, EncodedStreamSink, SendError, SendSummary, StreamSink};
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
     StreamBase, StreamError, StreamHeader, StreamRecord, RECORD_LEN_END, RECORD_LEN_FREE,
