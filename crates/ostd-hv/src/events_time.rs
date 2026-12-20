@@ -62,15 +62,26 @@ pub struct TimeSnapshot {
 /// Gated behind `#[cfg(any(test, feature = "test-util"))]` so the test-only
 /// hypervisor-side writer mirror is omitted from production bare-metal builds.
 #[cfg(any(test, feature = "test-util"))]
-#[repr(transparent)]
 pub struct VcpuStateBacking {
     inner: core::cell::UnsafeCell<VcpuSharedState>,
+    writer_lock: core::sync::atomic::AtomicBool,
 }
 
 // SAFETY: All public accessors on `VcpuStateBacking` and `VcpuStateView`
-// access `VcpuSharedState` fields exclusively through same-width atomic ops.
+// access `VcpuSharedState` fields exclusively through same-width atomic ops,
+// and `writer_lock` serializes concurrent `write_time_snapshot` callers.
 #[cfg(any(test, feature = "test-util"))]
 unsafe impl Sync for VcpuStateBacking {}
+
+#[cfg(any(test, feature = "test-util"))]
+struct WriterGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[cfg(any(test, feature = "test-util"))]
 impl Default for VcpuStateBacking {
@@ -85,6 +96,7 @@ impl VcpuStateBacking {
     pub const fn new() -> Self {
         Self {
             inner: core::cell::UnsafeCell::new(VcpuSharedState::new()),
+            writer_lock: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -92,6 +104,7 @@ impl VcpuStateBacking {
     pub const fn from_state(state: VcpuSharedState) -> Self {
         Self {
             inner: core::cell::UnsafeCell::new(state),
+            writer_lock: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -119,11 +132,22 @@ impl VcpuStateBacking {
     }
 
     /// Publishes `snap` using the `cvm-hv` seqlock writer protocol documented
-    /// at the module level (single writer per vCPU).
+    /// at the module level, serialized by an internal `AtomicBool` lock so
+    /// concurrent calls on a shared [`VcpuStateBacking`] cannot race on `seq`.
     pub fn write_time_snapshot(&self, snap: &TimeSnapshot) {
+        while self
+            .writer_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _guard = WriterGuard(&self.writer_lock);
+
         let base = self.inner.get().cast::<u8>();
         // SAFETY: `base` points to a valid, 64-byte-aligned `VcpuSharedState`;
         // all offsets come from `offset_of!` and are naturally aligned.
+        // `_guard` guarantees exclusive writer access to `seq` and payload fields.
         unsafe {
             let seq_ptr = base.add(offset_of!(VcpuSharedState, seq)).cast::<u32>();
             let seq_atomic = AtomicU32::from_ptr(seq_ptr);
@@ -443,8 +467,13 @@ pub const fn apply_wall_offset(monotonic_ns: u64, wall_offset_ns: i64) -> u64 {
     }
 }
 
-/// Reads the x86-64 time-stamp counter (`RDTSC`), serialized with a preceding
-/// `LFENCE` so prior instructions retire before sampling the counter.
+/// Reads the x86-64 time-stamp counter (`RDTSC`), bracketed by `LFENCE` on both
+/// sides (`lfence; rdtsc; lfence`).
+///
+/// The leading `LFENCE` retires prior instructions (including seqlock payload
+/// loads) before sampling `RDTSC`. The trailing `LFENCE` ensures the subsequent
+/// `seq2` load cannot execute before `RDTSC` on x86-64 TSO, since
+/// `fence(Ordering::Acquire)` emits no hardware instruction on x86-64.
 ///
 /// `nomem` is intentionally omitted so LLVM cannot hoist `RDTSC` before the
 /// preceding seqlock payload loads or sink it past the trailing `Acquire` fence
@@ -460,6 +489,7 @@ pub fn rdtsc() -> u64 {
         core::arch::asm!(
             "lfence",
             "rdtsc",
+            "lfence",
             out("eax") lo,
             out("edx") hi,
             options(nostack, preserves_flags),
