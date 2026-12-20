@@ -3,8 +3,9 @@
 //!
 //! Implements `IO08-vaes-dual-check` per `docs/skyuos-design.md` §4.3 and §7.1:
 //! - **Zero external dependencies, `#![no_std]`:** Self-contained pure-Rust
-//!   AES-256 key expansion, equivalent inverse cipher, scalar fallback, and
-//!   volatile zeroization.
+//!   AES-256 key expansion, equivalent inverse cipher, table-free constant-time
+//!   scalar fallback (algebraic `GF(2^8)` Fermat inversion S-box/inverse S-box
+//!   with zero secret-dependent indexing or branches), and volatile zeroization.
 //! - **Runtime-dispatched AVX-512F + VAES:** On `x86_64`, a `#![no_std]`
 //!   `CPUID` + `XGETBV(0)` probe confirms `OSXSAVE`, ZMM/opmask state saving
 //!   (`XCR0 & 0xE6 == 0xE6`), `AVX512F`, and `VAES` before executing the
