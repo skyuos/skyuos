@@ -33,8 +33,7 @@ pub type LineageId = [u8; LINEAGE_ID_LEN];
 
 /// Maximum byte length of an [`InstanceKey`].
 ///
-/// Matches `hv_abi::p0::ATTESTATION_MAX_PUBKEY_LEN` (referred to as
-/// `WS06::SIGNING_PUBKEY_MAX_LEN` in the task spec): sized for uncompressed
+/// Matches `hv_abi::p0::ATTESTATION_MAX_PUBKEY_LEN`: sized for uncompressed
 /// SEC1 P-256 public keys (65 bytes) and smaller formats such as Ed25519 or
 /// X25519 (32 bytes). Defined locally so `partition0-io` does not take a
 /// dependency on `hv-abi`.
@@ -223,6 +222,7 @@ pub struct PinRootEntry {
 }
 
 /// Independent outcome for a single [`PinRootEntry`] inside a `pin_roots` batch.
+#[must_use]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PinRootOutcome {
     /// The lineage head advanced to `head` under `writer_epoch`.
@@ -239,6 +239,14 @@ pub enum PinRootOutcome {
         head: ManifestId,
         /// Epoch under which the head was originally committed.
         writer_epoch: u64,
+    },
+    /// `entry.new_head` was already present in this lineage's pinned history
+    /// (or equaled `entry.expected_head`) and did not match the exact
+    /// idempotent-retry record; rejects rollbacks, delayed duplicates, and
+    /// self-pins.
+    AlreadyPinned {
+        /// Current head observed on the coordinator.
+        current_head: ManifestId,
     },
     /// The lineage's current head did not equal `entry.expected_head`.
     HeadMismatch {
@@ -280,8 +288,9 @@ pub struct LineageSnapshot {
 pub trait Coordinator {
     /// Applies a batch of independent per-agent compare-and-set pin operations.
     ///
-    /// One entry's failure ([`PinRootOutcome::HeadMismatch`],
-    /// [`PinRootOutcome::FencedEpoch`], [`PinRootOutcome::UnauthorizedKey`], or
+    /// One entry's failure ([`PinRootOutcome::AlreadyPinned`],
+    /// [`PinRootOutcome::HeadMismatch`], [`PinRootOutcome::FencedEpoch`],
+    /// [`PinRootOutcome::UnauthorizedKey`], or
     /// [`PinRootOutcome::UnknownLineage`]) never prevents other entries in the
     /// same batch from committing. The returned vector has the same length and
     /// order as `entries`.
@@ -323,7 +332,11 @@ pub trait Coordinator {
     /// - `parent_lineage` exists ([`CoordinatorError::UnknownLineage`]),
     /// - `forked_manifest` is in `parent_lineage`'s pinned history
     ///   ([`CoordinatorError::ManifestNotInHistory`]), and
-    /// - `new_lineage_id` does not already exist ([`CoordinatorError::DuplicateLineage`]).
+    /// - if `new_lineage_id` already exists with
+    ///   `head == Some(forked_manifest)`, `writer_epoch == 1`,
+    ///   `bound_key == *session.instance_key()`, and
+    ///   `pinned_history == [forked_manifest]`, returns `Ok(1)` idempotently;
+    ///   otherwise returns [`CoordinatorError::DuplicateLineage`].
     ///
     /// Initializes `new_lineage_id` with `head = Some(forked_manifest)`,
     /// `writer_epoch = 1`, `bound_key = *session.instance_key()`, and
@@ -342,6 +355,21 @@ pub trait Coordinator {
 }
 
 /// Deterministic one-shot fault injectable into [`MockCoordinator`].
+///
+/// # Fault priority
+/// For every RPC, pre-commit `FailNext*` faults have strict priority over
+/// post-commit `Drop*` faults, regardless of enqueue order:
+/// - `pin_roots`: checks the first queued [`Self::FailNextPin`] before
+///   evaluating any entry (leaving all lineages untouched and all `Drop*`
+///   faults armed). Only after the batch is evaluated does it consume the first
+///   queued [`Self::DropNextPinReply`] or matching
+///   [`Self::DropReplyAfterCommit`] and return
+///   [`CoordinatorError::ReplyDropped`].
+/// - `acquire_writer`: checks [`Self::FailNextAcquireWriter`] before mutating
+///   state, and consumes [`Self::DropNextAcquireWriterReply`] only after a
+///   valid call commits.
+/// - `fork`: checks [`Self::FailNextFork`] before mutating state, and
+///   consumes [`Self::DropNextForkReply`] only after a valid call succeeds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorFault {
     /// Commits all valid entries in a `pin_roots` batch, then returns
@@ -354,6 +382,12 @@ pub enum CoordinatorFault {
     /// Commits all valid entries in the next `pin_roots` call, then returns
     /// [`CoordinatorError::ReplyDropped`].
     DropNextPinReply,
+    /// Commits the next valid `acquire_writer` call, then returns
+    /// [`CoordinatorError::ReplyDropped`].
+    DropNextAcquireWriterReply,
+    /// Commits the next valid `fork` call, then returns
+    /// [`CoordinatorError::ReplyDropped`].
+    DropNextForkReply,
     /// Fails the next `pin_roots` call before evaluating or committing any entry.
     FailNextPin(CoordinatorError),
     /// Fails the next `acquire_writer` call before mutating state.
@@ -494,6 +528,14 @@ impl MockCoordinator {
             };
         }
 
+        if let Some(current_head) = state.head {
+            if state.pinned_history.contains(&entry.new_head)
+                || Some(entry.new_head) == entry.expected_head
+            {
+                return PinRootOutcome::AlreadyPinned { current_head };
+            }
+        }
+
         if state.head != entry.expected_head {
             return PinRootOutcome::HeadMismatch {
                 current_head: state.head,
@@ -502,9 +544,7 @@ impl MockCoordinator {
 
         state.head = Some(entry.new_head);
         state.last_pin = Some(record);
-        if !state.pinned_history.contains(&entry.new_head) {
-            state.pinned_history.push(entry.new_head);
-        }
+        state.pinned_history.push(entry.new_head);
 
         PinRootOutcome::Pinned {
             head: entry.new_head,
@@ -541,7 +581,9 @@ impl Coordinator for MockCoordinator {
             CoordinatorFault::DropReplyAfterCommit { lineage_id } => {
                 committed_lineages.contains(lineage_id)
             }
-            CoordinatorFault::FailNextPin(_)
+            CoordinatorFault::DropNextAcquireWriterReply
+            | CoordinatorFault::DropNextForkReply
+            | CoordinatorFault::FailNextPin(_)
             | CoordinatorFault::FailNextAcquireWriter(_)
             | CoordinatorFault::FailNextFork(_) => false,
         });
@@ -564,36 +606,48 @@ impl Coordinator for MockCoordinator {
             return Err(err);
         }
 
-        let Some(state) = self.lineages.get_mut(&lineage_id) else {
-            if expected_head.is_some() {
-                return Err(CoordinatorError::UnknownLineage);
+        let new_epoch = match self.lineages.get_mut(&lineage_id) {
+            None => {
+                if expected_head.is_some() {
+                    return Err(CoordinatorError::UnknownLineage);
+                }
+                self.lineages.insert(
+                    lineage_id,
+                    LineageState {
+                        head: None,
+                        writer_epoch: 1,
+                        bound_key: *session.instance_key(),
+                        pinned_history: Vec::new(),
+                        last_pin: None,
+                    },
+                );
+                1
             }
-            self.lineages.insert(
-                lineage_id,
-                LineageState {
-                    head: None,
-                    writer_epoch: 1,
-                    bound_key: *session.instance_key(),
-                    pinned_history: Vec::new(),
-                    last_pin: None,
-                },
-            );
-            return Ok(1);
+            Some(state) => {
+                if state.head != expected_head {
+                    return Err(CoordinatorError::HeadMismatch {
+                        current_head: state.head,
+                    });
+                }
+
+                let next = state
+                    .writer_epoch
+                    .checked_add(1)
+                    .ok_or(CoordinatorError::EpochOverflow)?;
+                state.writer_epoch = next;
+                state.bound_key = *session.instance_key();
+                state.last_pin = None;
+                next
+            }
         };
 
-        if state.head != expected_head {
-            return Err(CoordinatorError::HeadMismatch {
-                current_head: state.head,
-            });
+        if self
+            .take_first_fault(|f| matches!(f, CoordinatorFault::DropNextAcquireWriterReply))
+            .is_some()
+        {
+            return Err(CoordinatorError::ReplyDropped);
         }
 
-        let new_epoch = state
-            .writer_epoch
-            .checked_add(1)
-            .ok_or(CoordinatorError::EpochOverflow)?;
-        state.writer_epoch = new_epoch;
-        state.bound_key = *session.instance_key();
-        state.last_pin = None;
         Ok(new_epoch)
     }
 
@@ -617,7 +671,20 @@ impl Coordinator for MockCoordinator {
         if !parent.pinned_history.contains(&forked_manifest) {
             return Err(CoordinatorError::ManifestNotInHistory);
         }
-        if self.lineages.contains_key(&new_lineage_id) {
+        if let Some(existing) = self.lineages.get(&new_lineage_id) {
+            if existing.head == Some(forked_manifest)
+                && existing.writer_epoch == 1
+                && &existing.bound_key == session.instance_key()
+                && existing.pinned_history.as_slice() == [forked_manifest]
+            {
+                if self
+                    .take_first_fault(|f| matches!(f, CoordinatorFault::DropNextForkReply))
+                    .is_some()
+                {
+                    return Err(CoordinatorError::ReplyDropped);
+                }
+                return Ok(1);
+            }
             return Err(CoordinatorError::DuplicateLineage);
         }
 
@@ -631,6 +698,14 @@ impl Coordinator for MockCoordinator {
                 last_pin: None,
             },
         );
+
+        if self
+            .take_first_fault(|f| matches!(f, CoordinatorFault::DropNextForkReply))
+            .is_some()
+        {
+            return Err(CoordinatorError::ReplyDropped);
+        }
+
         Ok(1)
     }
 
@@ -919,8 +994,8 @@ mod tests {
         };
         assert_eq!(
             coord.pin_roots(&sess_a, &[wrong_expected]),
-            Ok(vec![PinRootOutcome::HeadMismatch {
-                current_head: Some(mid(0x01)),
+            Ok(vec![PinRootOutcome::AlreadyPinned {
+                current_head: mid(0x01),
             }])
         );
 
@@ -1051,8 +1126,8 @@ mod tests {
                     new_head: mid(0x01),
                 }]
             ),
-            Ok(vec![PinRootOutcome::HeadMismatch {
-                current_head: Some(mid(0x01)),
+            Ok(vec![PinRootOutcome::AlreadyPinned {
+                current_head: mid(0x01),
             }])
         );
 
@@ -1284,5 +1359,260 @@ mod tests {
         assert_error(CoordinatorError::DuplicateLineage);
         assert_error(CoordinatorError::ReplyDropped);
         assert_error(CoordinatorError::TransportError);
+    }
+
+    #[test]
+    fn rollback_delayed_duplicate_and_self_pin_are_rejected_as_already_pinned() {
+        let mut coord = MockCoordinator::new();
+        let sess = session(b"writer-a");
+        let l = lid(50);
+
+        assert_eq!(coord.acquire_writer(&sess, l, None), Ok(1));
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: None,
+                    new_head: mid(0x01),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::Pinned {
+                head: mid(0x01),
+                writer_epoch: 1,
+            }])
+        );
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x01)),
+                    new_head: mid(0x02),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::Pinned {
+                head: mid(0x02),
+                writer_epoch: 1,
+            }])
+        );
+
+        // Rollback M2 -> M1 rejected.
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x02)),
+                    new_head: mid(0x01),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::AlreadyPinned {
+                current_head: mid(0x02),
+            }])
+        );
+
+        // Self-pin M2 -> M2 rejected.
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x02)),
+                    new_head: mid(0x02),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::AlreadyPinned {
+                current_head: mid(0x02),
+            }])
+        );
+
+        // Advance to M3, then delayed duplicate M1 -> M2 is rejected.
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x02)),
+                    new_head: mid(0x03),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::Pinned {
+                head: mid(0x03),
+                writer_epoch: 1,
+            }])
+        );
+        assert_eq!(
+            coord.pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: l,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x01)),
+                    new_head: mid(0x02),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::AlreadyPinned {
+                current_head: mid(0x03),
+            }])
+        );
+
+        // Head and history stayed clean with no duplicates or rollbacks.
+        let snap = coord.get_lineage(l).unwrap();
+        assert_eq!(snap.head, Some(mid(0x03)));
+        assert_eq!(snap.pinned_history, vec![mid(0x01), mid(0x02), mid(0x03)]);
+    }
+
+    #[test]
+    fn fork_is_idempotent_after_drop_next_fork_reply_and_rejects_divergent_duplicates() {
+        let mut coord = MockCoordinator::new();
+        let parent_sess = session(b"parent-key");
+        let fork_sess = session(b"fork-key");
+        let other_sess = session(b"other-key");
+        let parent = lid(60);
+        let child = lid(61);
+
+        assert_eq!(coord.acquire_writer(&parent_sess, parent, None), Ok(1));
+        let _ = coord
+            .pin_roots(
+                &parent_sess,
+                &[PinRootEntry {
+                    lineage_id: parent,
+                    writer_epoch: 1,
+                    expected_head: None,
+                    new_head: mid(0x01),
+                }],
+            )
+            .expect("pin M1");
+
+        // DropNextForkReply commits child creation before returning ReplyDropped.
+        coord.inject_fault(CoordinatorFault::DropNextForkReply);
+        assert_eq!(
+            coord.fork(&fork_sess, parent, mid(0x01), child),
+            Err(CoordinatorError::ReplyDropped)
+        );
+        let snap = coord.get_lineage(child).unwrap();
+        assert_eq!(snap.head, Some(mid(0x01)));
+        assert_eq!(snap.writer_epoch, 1);
+        assert_eq!(snap.bound_key, *fork_sess.instance_key());
+        assert_eq!(snap.pinned_history, vec![mid(0x01)]);
+
+        // Exact retry succeeds idempotently with Ok(1).
+        assert_eq!(coord.fork(&fork_sess, parent, mid(0x01), child), Ok(1));
+
+        // Different caller key is still rejected with DuplicateLineage.
+        assert_eq!(
+            coord.fork(&other_sess, parent, mid(0x01), child),
+            Err(CoordinatorError::DuplicateLineage)
+        );
+
+        // Once child advances (pinned_history.len() > 1), retry is no longer idempotent.
+        assert_eq!(
+            coord.pin_roots(
+                &fork_sess,
+                &[PinRootEntry {
+                    lineage_id: child,
+                    writer_epoch: 1,
+                    expected_head: Some(mid(0x01)),
+                    new_head: mid(0xC1),
+                }]
+            ),
+            Ok(vec![PinRootOutcome::Pinned {
+                head: mid(0xC1),
+                writer_epoch: 1,
+            }])
+        );
+        assert_eq!(
+            coord.fork(&fork_sess, parent, mid(0x01), child),
+            Err(CoordinatorError::DuplicateLineage)
+        );
+    }
+
+    #[test]
+    fn drop_next_acquire_writer_reply_commits_before_error() {
+        let mut coord = MockCoordinator::new();
+        let sess_a = session(b"writer-a");
+        let sess_b = session(b"writer-b");
+        let l = lid(70);
+
+        // Invalid acquire_writer does not consume the armed drop fault.
+        coord.inject_fault(CoordinatorFault::DropNextAcquireWriterReply);
+        assert_eq!(
+            coord.acquire_writer(&sess_a, l, Some(mid(0x01))),
+            Err(CoordinatorError::UnknownLineage)
+        );
+
+        // Valid creation commits at epoch 1, then drops the reply.
+        assert_eq!(
+            coord.acquire_writer(&sess_a, l, None),
+            Err(CoordinatorError::ReplyDropped)
+        );
+        let snap = coord.get_lineage(l).unwrap();
+        assert_eq!(snap.head, None);
+        assert_eq!(snap.writer_epoch, 1);
+        assert_eq!(snap.bound_key, *sess_a.instance_key());
+
+        // Subsequent valid acquire_writer also commits before dropping reply.
+        coord.inject_fault(CoordinatorFault::DropNextAcquireWriterReply);
+        assert_eq!(
+            coord.acquire_writer(&sess_b, l, None),
+            Err(CoordinatorError::ReplyDropped)
+        );
+        let snap2 = coord.get_lineage(l).unwrap();
+        assert_eq!(snap2.writer_epoch, 2);
+        assert_eq!(snap2.bound_key, *sess_b.instance_key());
+    }
+
+    #[test]
+    fn fail_next_pin_has_priority_over_drop_next_pin_reply() {
+        let mut coord = MockCoordinator::new();
+        let sess = session(b"writer-a");
+        let l = lid(80);
+        let pin = PinRootEntry {
+            lineage_id: l,
+            writer_epoch: 1,
+            expected_head: None,
+            new_head: mid(0x01),
+        };
+
+        assert_eq!(coord.acquire_writer(&sess, l, None), Ok(1));
+
+        // Enqueue DropNextPinReply BEFORE FailNextPin to confirm priority is not FIFO.
+        coord.inject_fault(CoordinatorFault::DropNextPinReply);
+        coord.inject_fault(CoordinatorFault::FailNextPin(
+            CoordinatorError::TransportError,
+        ));
+
+        // 1st call: FailNextPin fires before evaluation; head remains None.
+        assert_eq!(
+            coord.pin_roots(&sess, &[pin]),
+            Err(CoordinatorError::TransportError)
+        );
+        assert_eq!(coord.get_lineage(l).unwrap().head, None);
+
+        // 2nd call: DropNextPinReply is still armed; commits M1, then drops reply.
+        assert_eq!(
+            coord.pin_roots(&sess, &[pin]),
+            Err(CoordinatorError::ReplyDropped)
+        );
+        assert_eq!(coord.get_lineage(l).unwrap().head, Some(mid(0x01)));
+
+        // 3rd call: both faults consumed; exact retry reports IdempotentRetry.
+        assert_eq!(
+            coord.pin_roots(&sess, &[pin]),
+            Ok(vec![PinRootOutcome::IdempotentRetry {
+                head: mid(0x01),
+                writer_epoch: 1,
+            }])
+        );
+        assert_eq!(
+            coord.get_lineage(l).unwrap().pinned_history,
+            vec![mid(0x01)]
+        );
     }
 }
