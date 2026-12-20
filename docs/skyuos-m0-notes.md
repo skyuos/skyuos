@@ -11,7 +11,7 @@ Shared implementation notes for Milestone M0 (*Foundations*). Each task owns its
 
 ## WS01
 
-- Branch: `gemini/WS01-cargo-workspace`
+- Branch: `gemini/WS01-cargo-workspace` (PR #3)
 - Scope: Root Cargo workspace (`resolver = "2"`, `[workspace.package]` version `0.1.0`, edition `2021`, license `Apache-2.0 OR MIT`), `rust-toolchain.toml`, `.gitignore` (keeping `Cargo.lock` tracked), and all 15 empty member crates under `crates/`.
 - Safe crates (`#![forbid(unsafe_code)]`, 11):
   - `#![no_std]`: `hv-abi`, `frame-api`, `ckpt-types`, `snapfs-core`, `virtio-guest`, `net-core`, `linux-abi`, `partition0-io`

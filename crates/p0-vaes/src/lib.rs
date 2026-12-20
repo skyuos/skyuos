@@ -1,4 +1,4 @@
-//! Partition 0 interleaved VAES AEAD encryption and dual-check boundary.
+//! Partition 0 interleaved VAES volume encryption and dual-check boundary.
 
 #![no_std]
 
