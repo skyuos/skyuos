@@ -851,7 +851,8 @@ impl PageTableRoot {
     /// Requires 2 MiB-aligned canonical `vaddr` (strictly below [`USER_VA_LIMIT`] when
     /// `user == true`), 2 MiB-aligned 52-bit `hpa`, and non-empty `prot`. Allocates `PDPT`
     /// and `PD` frames as needed, rolling them back on failure. Rejects overwriting an
-    /// existing non-huge `PT` pointer with [`HvStatus::Einval`].
+    /// existing non-huge `PT` pointer or any privilege-level mismatch (`PTE_USER != user`)
+    /// at the `PML4E`, `PDPTE`, or existing 2 MiB leaf with [`HvStatus::Einval`].
     pub fn map_static_2m<M: PageTableMemory>(
         mem: &mut M,
         root_hpa: FrameId,
@@ -876,7 +877,7 @@ impl PageTableRoot {
 
         let pml4e = PageTableEntry(mem.read_entry(root_hpa, i4));
         let (pdpt_hpa, alloc_pdpt) = if pml4e.is_present() {
-            if pml4e.is_huge() || (user && !pml4e.is_user()) {
+            if pml4e.is_huge() || pml4e.is_user() != user {
                 return Err(HvStatus::Einval);
             }
             (pml4e.addr(), false)
@@ -895,7 +896,7 @@ impl PageTableRoot {
         } else {
             let pdpte = PageTableEntry(mem.read_entry(pdpt_hpa, i3));
             if pdpte.is_present() {
-                if pdpte.is_huge() || (user && !pdpte.is_user()) {
+                if pdpte.is_huge() || pdpte.is_user() != user {
                     return Err(HvStatus::Einval);
                 }
                 (pdpte.addr(), false)
@@ -908,7 +909,7 @@ impl PageTableRoot {
             false
         } else {
             let existing = PageTableEntry(mem.read_entry(pd_hpa, i2));
-            if existing.is_present() && !existing.is_huge() {
+            if existing.is_present() && (!existing.is_huge() || existing.is_user() != user) {
                 return Err(HvStatus::Einval);
             }
             existing.is_present()
@@ -1857,6 +1858,110 @@ mod tests {
             ),
             Ok(())
         );
+        mem.assert_live_counts_exact();
+    }
+
+    #[test]
+    fn map_static_2m_rejects_privilege_mismatches() {
+        let mut mem = MockPtMem::new(16);
+        let root = mem.alloc_root();
+        let hpa = 0x0000_0000_0200_0000u64;
+
+        // PML4E mismatch: existing user PML4[0], attempt supervisor map at different 1 GiB slot.
+        assert_eq!(
+            PageTableRoot::map_static_2m(&mut mem, root, 0x0020_0000, hpa, ProtFlags::READ, true),
+            Ok(())
+        );
+        assert_eq!(
+            PageTableRoot::map_static_2m(&mut mem, root, 0x4000_0000, hpa, ProtFlags::READ, false),
+            Err(HvStatus::Einval)
+        );
+
+        // PDPTE mismatch: user PML4[0] + supervisor PDPT[1] planted manually -> user map rejected.
+        let pdpt = mem.read_entry(root, 0) & PTE_ADDR_MASK;
+        let sup_pd = mem.alloc_zeroed_frame().unwrap();
+        mem.write_entry(pdpt, 1, encode_intermediate(sup_pd, false));
+        inc_live(&mut mem, pdpt);
+        assert_eq!(
+            PageTableRoot::map_static_2m(&mut mem, root, 0x4000_0000, hpa, ProtFlags::READ, true),
+            Err(HvStatus::Einval)
+        );
+
+        // Also verify supervisor PML4E rejects user mapping.
+        let sup_root = mem.alloc_root();
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                sup_root,
+                0x0020_0000,
+                hpa,
+                ProtFlags::READ,
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                sup_root,
+                0x4000_0000,
+                hpa,
+                ProtFlags::READ,
+                true
+            ),
+            Err(HvStatus::Einval)
+        );
+
+        // Existing user PDPTE rejects supervisor mapping in a different 2 MiB slot.
+        let sup_pdpt = mem.read_entry(sup_root, 0) & PTE_ADDR_MASK;
+        let user_pd = mem.alloc_zeroed_frame().unwrap();
+        mem.write_entry(sup_pdpt, 1, encode_intermediate(user_pd, true));
+        inc_live(&mut mem, sup_pdpt);
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                sup_root,
+                0x4000_0000,
+                hpa,
+                ProtFlags::READ,
+                false
+            ),
+            Err(HvStatus::Einval)
+        );
+
+        // 2 MiB leaf mismatch: user parents with a supervisor 2 MiB leaf planted manually.
+        let user_pd0 = mem.read_entry(pdpt, 0) & PTE_ADDR_MASK;
+        mem.write_entry(
+            user_pd0,
+            2,
+            encode_static_leaf_2m(hpa, ProtFlags::READ, false),
+        );
+        inc_live(&mut mem, user_pd0);
+        assert_eq!(
+            PageTableRoot::map_static_2m(&mut mem, root, 0x0040_0000, hpa, ProtFlags::READ, true),
+            Err(HvStatus::Einval)
+        );
+
+        // And supervisor parents with a user 2 MiB leaf planted manually.
+        let sup_pd0 = mem.read_entry(sup_pdpt, 0) & PTE_ADDR_MASK;
+        mem.write_entry(
+            sup_pd0,
+            2,
+            encode_static_leaf_2m(hpa, ProtFlags::READ, true),
+        );
+        inc_live(&mut mem, sup_pd0);
+        assert_eq!(
+            PageTableRoot::map_static_2m(
+                &mut mem,
+                sup_root,
+                0x0040_0000,
+                hpa,
+                ProtFlags::READ,
+                false
+            ),
+            Err(HvStatus::Einval)
+        );
+
         mem.assert_live_counts_exact();
     }
 }
