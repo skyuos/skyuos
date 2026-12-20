@@ -404,13 +404,18 @@ impl ReleaseTracker {
     /// in `on_disk_free \ allocatable` (for example, when `FS20` releases or
     /// revokes a send hold and re-releases each entry with its original
     /// `freeing_txg` and the released hold excluded).
+    ///
+    /// Always passes [`SnapshotGate::none`] internally: per the §6.2
+    /// set-partition invariant, a block already in `on_disk_free \ allocatable`
+    /// (`FreeAllocTree`) has already left on-disk use and is disjoint from
+    /// `Deadlist[S_k]`, so a newer snapshot gate must never falsely return
+    /// [`ReleaseOutcome::SnapshotProtected`] and strand it.
     pub fn release_already_marked_with_hook<H: HoldHook>(
         &mut self,
         bp: BlkPtr,
         freeing_txg: Txg,
         curr_txg: Txg,
         allocator: &mut PoolAllocator,
-        snapshot_gate: SnapshotGate,
         hold_hook: &mut H,
     ) -> Result<ReleaseOutcome, ReleaseError> {
         self.release_inner(
@@ -418,7 +423,7 @@ impl ReleaseTracker {
             freeing_txg,
             curr_txg,
             allocator,
-            snapshot_gate,
+            SnapshotGate::none(),
             hold_hook,
             true,
         )
@@ -613,6 +618,11 @@ impl ReleaseTracker {
         }
 
         // Send-hold hook (FS20): `bp.birth_txg <= hold.txg < freeing_txg`.
+        // Per §6.2 (`FreeAllocTree = Allocatable ⊎ DeferredFree ⊎ HeldForSend`)
+        // and §6.3 step 5 ("Holds are volatile. A guest restart drops them all
+        // (their blocks are already free on disk)..."), held blocks MUST stay in
+        // `on_disk_free \ allocatable` so a restart drops the volatile hold
+        // cleanly without leaking the block.
         if let HoldDecision::Held { hold_id } = hold_hook.check_and_hold(bp, freeing_txg) {
             if !already_marked {
                 allocator.mark_on_disk_free(ext)?;
@@ -1601,7 +1611,6 @@ mod tests {
                 Txg::new(105),
                 Txg::new(110),
                 &mut alloc,
-                SnapshotGate::none(),
                 &mut hooks,
             )
             .unwrap();
@@ -1612,6 +1621,104 @@ mod tests {
             }
         );
         assert!(alloc.is_allocatable(bp.offset_blocks));
+    }
+
+    #[test]
+    fn volatile_hold_persists_in_on_disk_free_and_drops_on_restart() {
+        struct SingleHold {
+            hold_id: u64,
+            hold_txg: Txg,
+        }
+
+        impl HoldHook for SingleHold {
+            fn check_and_hold(&mut self, bp: BlkPtr, freeing_txg: Txg) -> HoldDecision {
+                if bp.birth_txg <= self.hold_txg && self.hold_txg < freeing_txg {
+                    HoldDecision::Held {
+                        hold_id: self.hold_id,
+                    }
+                } else {
+                    HoldDecision::NotHeld
+                }
+            }
+        }
+
+        let layout = test_layout();
+        let mut io = RecordingFaultIo::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut hold = SingleHold {
+            hold_id: 7,
+            hold_txg: Txg::new(95),
+        };
+
+        let held_bp = make_bp(alloc.allocate_one().unwrap(), 90);
+        let out = tracker
+            .release_with_hook(
+                held_bp,
+                Txg::new(101),
+                Txg::new(101),
+                &mut alloc,
+                SnapshotGate::none(),
+                &mut hold,
+            )
+            .unwrap();
+        assert_eq!(out, ReleaseOutcome::HeldForSend { hold_id: 7 });
+        assert!(alloc.is_on_disk_free(held_bp.offset_blocks));
+        assert!(!alloc.is_allocatable(held_bp.offset_blocks));
+        assert!(!tracker.is_deferred(held_bp.offset_blocks));
+
+        // Persist alloc_tree and flush (simulating durable TXG 101 while hold is active).
+        let (root_bp, _bps) = alloc.persist(&layout, Txg::new(101), &mut io).unwrap();
+        io.flush().unwrap();
+
+        // Simulate guest restart: volatile hold state is dropped, and load_from_disk
+        // recovers the held block cleanly as allocatable (no leak, §6.3 step 5).
+        let recovered = PoolAllocator::load_from_disk(&layout, root_bp, &mut io).unwrap();
+        assert!(recovered.is_on_disk_free(held_bp.offset_blocks));
+        assert!(recovered.is_allocatable(held_bp.offset_blocks));
+    }
+
+    #[test]
+    fn release_already_marked_drains_without_snapshot_stranding() {
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+
+        // Simulate a block already recorded in `on_disk_free \ allocatable`
+        // (e.g., freed while held under `FS20`).
+        let blk = alloc.allocate_one().unwrap();
+        let bp = make_bp(blk, 90);
+        alloc
+            .mark_on_disk_free(Extent::new(blk, 1).unwrap())
+            .unwrap();
+        assert!(alloc.is_on_disk_free(blk));
+        assert!(!alloc.is_allocatable(blk));
+
+        // Re-release with freeing_txg = 105 (> durable_txg = 100): must enter
+        // DeferredFree[105] and NOT be stranded as SnapshotProtected.
+        let out = tracker
+            .release_already_marked_with_hook(
+                bp,
+                Txg::new(105),
+                Txg::new(105),
+                &mut alloc,
+                &mut NoHoldHook,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            ReleaseOutcome::Deferred {
+                freeing_txg: Txg::new(105)
+            }
+        );
+        assert_eq!(tracker.deferred_txg(blk), Some(Txg::new(105)));
+        assert!(!alloc.is_allocatable(blk));
+
+        // Draining 105 moves the block cleanly into allocatable.
+        let drained = tracker.drain_durable(Txg::new(105), &mut alloc).unwrap();
+        assert_eq!(drained, vec![bp]);
+        assert!(alloc.is_allocatable(blk));
+        assert!(!tracker.is_deferred(blk));
     }
 
     #[test]
