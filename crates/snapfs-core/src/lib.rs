@@ -14,6 +14,7 @@ pub mod cow;
 pub mod dir;
 pub mod dnode;
 pub mod fs;
+pub mod fsync;
 pub mod intent_log;
 pub mod intent_log_replay;
 pub mod machine;
@@ -64,6 +65,11 @@ pub use dnode::{
 pub use fs::{
     CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
     MAX_PATH_LEN,
+};
+pub use fsync::{
+    coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
+    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, COALESCE_MIN_EXTENT_BYTES,
+    WRITE_OP_HEADER_LEN,
 };
 pub use intent_log::{
     compute_record_mac, decode_record as decode_log_record,
