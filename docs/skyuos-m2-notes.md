@@ -9,7 +9,17 @@ Shared implementation notes for Milestone M2 (*Hypervisor conformance*). Each ta
 
 ## FR03
 
-_Pending._
+- Branch: `gemini/FR03-ostd-hv-boot-hypercalls`
+- Scope:
+  - `crates/ostd-hv/Cargo.toml`: Added `hv-abi` and `frame-api` path dependencies.
+  - `crates/ostd-hv/src/layout.rs` (`#![forbid(unsafe_code)]`): `FrameBootError` (`BootInfo(BootInfoError)` | `InvalidLayout`, implementing `From<BootInfoError>`, `Display`, `core::error::Error`, `From<FrameBootError> for frame_api::FrameError`) and `GpaSplit` (parses and validates `BootInfo`, enforces non-empty/4 KiB-aligned/disjoint `kernel_typed`, `dma_arena` [16 MiB, 2 MiB-aligned], `user_untyped`, and 64-byte aligned non-overlapping `vcpu_shared_state_gpa`; provides overflow-safe `gpa_in_user_untyped`, `gpa_in_dma_arena`, `gpa_in_kernel_typed`, and `dma_off_to_gpa`).
+  - `crates/ostd-hv/src/hypercalls.rs`: Typed wrappers for all 8 agent hypercalls (`hv_mmu_map`, `hv_mmu_unmap`, `hv_mmu_batch`, `unsafe hv_run_user_asid`, `hv_dma_notify`, `hv_set_timer`, `hv_poll_or_halt`, `hv_snap_commit_ack`) delegating to testable `*_with` helpers and `raw_hypercall(regs: [u64; 5]) -> [u64; 4]`. Bare-metal `x86_64-unknown-none` `raw_hypercall` unconditionally executes `asm!("syscall", ...)` with `RAX/RDI/RSI/RDX/R10` inputs, `inlateout("r10") _`, `lateout("rcx"/"r8"/"r9"/"r11") _`, no `preserves_flags`, returning `cvm-hv`'s actual `[rax, rdx, rsi, rdi]` (so `HV30` can verify `cvm-hv` rejects unknown and Partition 0 call numbers `0x0100..=0x0106`). Host stub returns `[HvStatus::Enosys, 0, 0, 0]`. `RunUserAsid` checks `RAX == HvStatus::Ok` before decoding `UserExitInfo` from `[RDI, RSI, RDX]`.
+  - `crates/ostd-hv/src/boot.rs`: `OstdFrame` (holding `BootInfo` and `GpaSplit`), host-testable `init_from_boot_info(&BootInfo) -> Result<OstdFrame, FrameBootError>` and `boot_from_ref(&BootInfo, fn(&mut OstdFrame) -> Result<(), FrameBootError>)`, `GuestEntryFn`, and bare-metal `pub unsafe fn boot_with_entry(boot_info_ptr: *const BootInfo, entry: GuestEntryFn) -> !` (zero global mutable state, zero `transmute`; downstream binaries define `#[no_mangle] _start` and `#[panic_handler]` and pass their entry callback directly).
+  - `crates/ostd-hv/src/lib.rs`: Exports `boot`, `hypercalls`, and `layout` and re-exports their primary items.
+  - Unit tests cover `GpaSplit` validation/disjointness/bounds/overflow, `init_from_boot_info`, `boot_from_ref` callback invocation/suppression, and encoding/decoding round-trips for all 8 hypercall wrappers (including `RunUserAsid` ignoring `rdx/rsi/rdi` on error returns).
+- Gotchas:
+  - Keep `inlateout("r10") r10 => _` and omit `preserves_flags` in the `SYSCALL` inline asm because `cvm-hv` clobbers caller-saved `R10` and does not promise to preserve condition codes across the hypercall boundary.
+  - `raw_hypercall` performs no local `RAX` filtering or semantic checks (`asid == 0`, `count > 64`, out-of-range GPAs, `0x0100..=0x0106`) so `HV30` conformance tests can exercise `cvm-hv`'s actual rejection paths directly; the 8 typed wrappers emit only `HvCallNumber` (`0..=7`) via `HvCall::to_raw_regs()`.
 
 ## FR04
 
