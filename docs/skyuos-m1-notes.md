@@ -444,7 +444,31 @@ _Pending._
 
 ## FS21
 
-_Pending._
+- Branch: `gemini/FS21-hold-revocation`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/holds.rs` (re-exported from `src/lib.rs`):
+    - Reserve cap defaults & wire-compatible revocation types (mirroring `hv_abi::snap_ctrl::{SnapRevoke, SnapRevokeReason}` byte-for-byte per §6.3 because `snapfs-core` does not depend on `hv-abi`):
+      - `DEFAULT_HOLD_RESERVE_DIVISOR = 10`, `default_hold_reserve_blocks(data_blocks) -> u64` (`data_blocks / 10`, 10% rounded down).
+      - `SNAP_REVOKE_TAG = 0x03`, `SNAP_REVOKE_LEN = 32`, `SnapRevokeReason::{ReserveExceeded = 0, AllocatorPressure = 1, Restart = 2}` (`as_u8`, `from_u8`), `SnapRevoke { reason, hold_id }` (`new`, `const fn encode() -> [u8; 32]`).
+      - `AllocRequirement::{Blocks(u64), Contiguous(u64)}` (`is_satisfied(&PoolAllocator)`) and `RevokeReport { revocations, summaries, satisfied }` (`is_empty`, `revoked_count`, `released_blocks`, `demoted_to_hold`, `deferred`, `drained_immediately`, `immediate_reuse`).
+    - `SendHoldTable` additions (`new` defaults `hold_reserve_blocks` to `None`, resolved dynamically as `default_hold_reserve_blocks(data_blocks)` against `allocator`):
+      - Config: `with_hold_reserve_blocks(cap)`, `for_layout(&PoolLayout)`, `configured_hold_reserve_blocks()`, `effective_hold_reserve_blocks(&PoolAllocator)`, `set_hold_reserve_blocks(cap)`, `reset_hold_reserve_to_default()`, `would_exceed_reserve(additional_held_blocks, &PoolAllocator)`.
+      - Oldest-to-newest revocation via `release_hold` -> `ReleaseTracker::release_already_marked_with_hook` (atomic pre-validation of the needed hold prefix before mutating state so no `SnapRevoke` is lost on `HoldError`; loops past older holds releasing `0` blocks or non-durable blocks):
+        - `enforce_hold_reserve(additional_held_blocks, curr_txg, tracker, allocator)` (`ReserveExceeded`).
+        - `reclaim_for_allocation(requirement, curr_txg, tracker, allocator)` (`AllocatorPressure`, runs even when under `hold_reserve_blocks`).
+        - `prepare_write(additional_held_blocks, requirement, curr_txg, tracker, allocator)` (emits `ReserveExceeded` while over cap, then `AllocatorPressure` while allocation remains unsatisfied).
+      - `drop_all_with_revokes() -> Vec<SnapRevoke>` drops all volatile holds on restart in oldest-to-newest order with `SnapRevokeReason::Restart` (keeping `next_hold_id` monotonic and leaving existing `drop_all()` unchanged).
+  - Notes for `FS22`, `FS32`, and `FS41`:
+    - `FS22`: configure `SendHoldTable::with_hold_reserve_blocks(boot_info.hold_reserve_blocks)` (or `for_layout`), forward `report.revocations` / `drop_all_with_revokes()` directly into `SNAP_CTRL_G2P_RING` via `SnapRevoke::encode()` (zero-padded to 128 B) or `hv_abi::snap_ctrl::SnapRevoke`.
+    - `FS32`: drive two-hold and overlapping-hold revocation sequences via `enforce_hold_reserve`, `reclaim_for_allocation`, and `prepare_write`, asserting `report.revocations` order/reasons and `Allocatable`/`DeferredFree`/`HeldForSend` block conservation.
+    - `FS41`: `SendHoldTable` never drops a hold without re-entering `ReleaseTracker::release_already_marked_with_hook`, never double-revokes (removes from `self.holds` before release), and keeps non-durable freed blocks in `DeferredFree` (`on_disk_free \ allocatable`) so `AllocatorPressure` cannot induce premature reuse.
+  - Unit tests (10 new tests in `holds::tests`): default/override reserve config & `would_exceed_reserve` saturation, `SnapRevoke` 32-byte wire encoding & `from_u8`, `ReserveExceeded` oldest-first stopping when under cap + `additional_held_blocks` + deferred non-durable blocks + no double-revoke, oldest-empty hold looping to newer hold (§6.3 step 4), `AllocatorPressure` under reserve cap (single-block, contiguous extent, empty older hold, non-durable deferred returning `satisfied = false`), `prepare_write` switching `ReserveExceeded -> AllocatorPressure`, `drop_all_with_revokes` oldest-to-newest `Restart` + monotonic IDs + `load_from_disk` recovery, pre-validation atomicity (both full rollback when `H_95` is invalid and untouched `H_95` when `H_90` alone suffices), same-TXG hold demotion continuing cleanly to revoke `H_95`, and demotion-aware pre-validation atomicity across both `ReserveExceeded` and `AllocatorPressure`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS22
 

@@ -31,9 +31,195 @@ use crate::alloc_tree::PoolAllocator;
 use crate::blkptr::BlkPtr;
 use crate::release::{HoldDecision, HoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker};
 use crate::types::{BlockId, Txg};
+use crate::uberblock::PoolLayout;
 
 /// Maximum number of concurrently active send holds per guest pool (§6.3 step 3).
 pub const MAX_SEND_HOLDS: usize = 2;
+
+/// Divisor defining the default `hold_reserve_blocks` cap (10% of the data
+/// region per §6.3 step 4).
+pub const DEFAULT_HOLD_RESERVE_DIVISOR: u64 = 10;
+
+/// Wire record tag byte for [`SnapRevoke`] (mirrors `hv_abi::snap_ctrl::SNAP_REVOKE_TAG`).
+pub const SNAP_REVOKE_TAG: u8 = 0x03;
+
+/// Encoded byte length of [`SnapRevoke`] (mirrors `hv_abi::snap_ctrl::SNAP_REVOKE_LEN`).
+pub const SNAP_REVOKE_LEN: usize = 32;
+
+/// Computes the default `hold_reserve_blocks` cap (`data_blocks / 10`, i.e.,
+/// 10% of the pool data region rounded down per §6.3 step 4).
+#[inline]
+pub const fn default_hold_reserve_blocks(data_blocks: u64) -> u64 {
+    data_blocks / DEFAULT_HOLD_RESERVE_DIVISOR
+}
+
+/// Reason the guest revoked an outstanding snapshot send hold (§6.3 step 4–5).
+///
+/// Discriminants match `hv_abi::snap_ctrl::SnapRevokeReason` wire-for-wire
+/// (`snapfs-core` does not depend on `hv-abi`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SnapRevokeReason {
+    /// Blocks retained by holds would exceed `hold_reserve_blocks`.
+    ReserveExceeded = 0,
+    /// Block allocator pressure required reclaiming hold-pinned blocks.
+    AllocatorPressure = 1,
+    /// Guest restarted and dropped all volatile holds.
+    Restart = 2,
+}
+
+impl SnapRevokeReason {
+    /// Returns the wire-format discriminant byte (`0`, `1`, or `2`).
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts a wire-format discriminant byte back to [`SnapRevokeReason`].
+    #[inline]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::ReserveExceeded),
+            1 => Some(Self::AllocatorPressure),
+            2 => Some(Self::Restart),
+            _ => None,
+        }
+    }
+}
+
+/// Guest-to-Partition-0 hold revocation notice (§6.3).
+///
+/// Mirrors `hv_abi::snap_ctrl::SnapRevoke` with identical 32-byte little-endian
+/// layout:
+/// - `[0]`: tag (`0x03`)
+/// - `[1]`: [`SnapRevokeReason`]
+/// - `[2..8]`: reserved (`0`)
+/// - `[8..16]`: `hold_id` (`u64` LE)
+/// - `[16..32]`: reserved (`0`)
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SnapRevoke {
+    /// Why the hold was revoked.
+    pub reason: SnapRevokeReason,
+    /// Identifier of the revoked send hold.
+    pub hold_id: u64,
+}
+
+impl SnapRevoke {
+    /// Constructs a [`SnapRevoke`] record.
+    #[inline]
+    pub const fn new(reason: SnapRevokeReason, hold_id: u64) -> Self {
+        Self { reason, hold_id }
+    }
+
+    /// Encodes this [`SnapRevoke`] into 32 little-endian bytes matching §6.3
+    /// and `hv_abi::snap_ctrl::SnapRevoke::encode`.
+    #[inline]
+    pub const fn encode(&self) -> [u8; SNAP_REVOKE_LEN] {
+        let mut buf = [0u8; SNAP_REVOKE_LEN];
+        let id = self.hold_id.to_le_bytes();
+        buf[0] = SNAP_REVOKE_TAG;
+        buf[1] = self.reason as u8;
+        buf[8] = id[0];
+        buf[9] = id[1];
+        buf[10] = id[2];
+        buf[11] = id[3];
+        buf[12] = id[4];
+        buf[13] = id[5];
+        buf[14] = id[6];
+        buf[15] = id[7];
+        buf
+    }
+}
+
+/// Space requirement checked by [`SendHoldTable::reclaim_for_allocation`] and
+/// [`SendHoldTable::prepare_write`] when revoking holds under
+/// [`SnapRevokeReason::AllocatorPressure`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AllocRequirement {
+    /// Requires at least this many total `allocatable` blocks (non-contiguous
+    /// single-block CoW writes).
+    Blocks(u64),
+    /// Requires at least one contiguous `allocatable` extent of this length.
+    Contiguous(u64),
+}
+
+impl AllocRequirement {
+    /// Returns `true` if `allocator` can currently satisfy this requirement
+    /// without revoking any further holds.
+    pub fn is_satisfied(&self, allocator: &PoolAllocator) -> bool {
+        match *self {
+            Self::Blocks(0) | Self::Contiguous(0) => true,
+            Self::Blocks(n) => allocator.allocatable_blocks() >= n,
+            Self::Contiguous(n) => allocator
+                .allocatable_extents()
+                .iter()
+                .any(|ext| ext.len_blocks >= n),
+        }
+    }
+}
+
+/// Result of an oldest-to-newest hold revocation pass (`FS21`, §6.3 step 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevokeReport {
+    /// Emitted [`SnapRevoke`] records in exact revocation order
+    /// (oldest to newest).
+    pub revocations: Vec<SnapRevoke>,
+    /// Per-hold release accounting parallel to [`Self::revocations`].
+    pub summaries: Vec<HoldReleaseSummary>,
+    /// `true` if the requested reserve cap and/or allocation requirement holds
+    /// after revocation (may be `false` if all holds were exhausted without
+    /// freeing enough immediately allocatable blocks, or if the requested
+    /// reserve increment itself exceeds `hold_reserve_blocks`).
+    pub satisfied: bool,
+}
+
+impl RevokeReport {
+    /// Returns `true` if no holds were revoked.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.revocations.is_empty()
+    }
+
+    /// Returns the number of holds revoked in this pass.
+    #[inline]
+    pub fn revoked_count(&self) -> usize {
+        self.revocations.len()
+    }
+
+    /// Returns total blocks removed across all revoked holds.
+    pub fn released_blocks(&self) -> usize {
+        self.summaries.iter().map(|s| s.released_blocks).sum()
+    }
+
+    /// Returns total blocks demoted to an older active hold.
+    pub fn demoted_to_hold(&self) -> usize {
+        self.summaries.iter().map(|s| s.demoted_to_hold).sum()
+    }
+
+    /// Returns total blocks moved into `DeferredFree[freeing_txg]`.
+    pub fn deferred(&self) -> usize {
+        self.summaries.iter().map(|s| s.deferred).sum()
+    }
+
+    /// Returns total blocks returned directly to `allocatable` because
+    /// `freeing_txg <= durable_txg`.
+    pub fn drained_immediately(&self) -> usize {
+        self.summaries.iter().map(|s| s.drained_immediately).sum()
+    }
+
+    /// Returns total blocks returned immediately via same-TXG reuse.
+    pub fn immediate_reuse(&self) -> usize {
+        self.summaries.iter().map(|s| s.immediate_reuse).sum()
+    }
+}
+
+#[inline]
+const fn allocator_data_blocks(allocator: &PoolAllocator) -> u64 {
+    allocator
+        .data_end()
+        .get()
+        .saturating_sub(allocator.data_start().get())
+}
 
 /// Errors produced by [`SendHoldTable`] creation or release operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +372,10 @@ pub struct HoldReleaseSummary {
 pub struct SendHoldTable {
     /// Monotonic identifier assigned to the next created hold (starts at `1`).
     next_hold_id: u64,
+    /// Optional explicit `hold_reserve_blocks` override from boot-info page.
+    /// `None` resolves to `default_hold_reserve_blocks(data_blocks)` (10% of
+    /// the data region per §6.3 step 4).
+    hold_reserve_blocks: Option<u64>,
     /// Active holds kept sorted ascending by `(hold_txg, hold_id)`.
     holds: Vec<SendHold>,
 }
@@ -198,12 +388,68 @@ impl Default for SendHoldTable {
 
 impl SendHoldTable {
     /// Creates an empty send-hold table with `next_hold_id` initialized to `1`
-    /// so real hold identifiers never collide with `SnapAck::Skipped`'s `0`.
+    /// so real hold identifiers never collide with `SnapAck::Skipped`'s `0`,
+    /// and the default 10%-of-data-region `hold_reserve_blocks` policy.
     pub const fn new() -> Self {
         Self {
             next_hold_id: 1,
+            hold_reserve_blocks: None,
             holds: Vec::new(),
         }
+    }
+
+    /// Creates an empty send-hold table configured with an explicit
+    /// `hold_reserve_blocks` cap (for example, from the boot-info page).
+    pub const fn with_hold_reserve_blocks(hold_reserve_blocks: u64) -> Self {
+        Self {
+            next_hold_id: 1,
+            hold_reserve_blocks: Some(hold_reserve_blocks),
+            holds: Vec::new(),
+        }
+    }
+
+    /// Creates an empty send-hold table with `hold_reserve_blocks` initialized
+    /// to 10% of `layout.data_blocks()`.
+    pub fn for_layout(layout: &PoolLayout) -> Self {
+        Self::with_hold_reserve_blocks(default_hold_reserve_blocks(layout.data_blocks()))
+    }
+
+    /// Returns the explicit `hold_reserve_blocks` override, if configured.
+    #[inline]
+    pub const fn configured_hold_reserve_blocks(&self) -> Option<u64> {
+        self.hold_reserve_blocks
+    }
+
+    /// Returns the active `hold_reserve_blocks` cap for `allocator`, falling
+    /// back to 10% of `allocator`'s data region when unconfigured.
+    #[inline]
+    pub fn effective_hold_reserve_blocks(&self, allocator: &PoolAllocator) -> u64 {
+        self.hold_reserve_blocks
+            .unwrap_or_else(|| default_hold_reserve_blocks(allocator_data_blocks(allocator)))
+    }
+
+    /// Overrides `hold_reserve_blocks` (for example, from the boot-info page).
+    #[inline]
+    pub fn set_hold_reserve_blocks(&mut self, hold_reserve_blocks: u64) {
+        self.hold_reserve_blocks = Some(hold_reserve_blocks);
+    }
+
+    /// Clears any explicit override so the cap reverts to 10% of the data region.
+    #[inline]
+    pub fn reset_hold_reserve_to_default(&mut self) {
+        self.hold_reserve_blocks = None;
+    }
+
+    /// Returns `true` if retaining `additional_held_blocks` more blocks would
+    /// cause total retained blocks to exceed `effective_hold_reserve_blocks`.
+    #[inline]
+    pub fn would_exceed_reserve(
+        &self,
+        additional_held_blocks: u64,
+        allocator: &PoolAllocator,
+    ) -> bool {
+        (self.retained_blocks() as u64).saturating_add(additional_held_blocks)
+            > self.effective_hold_reserve_blocks(allocator)
     }
 
     /// Returns the number of currently active send holds (`0..=MAX_SEND_HOLDS`).
@@ -336,17 +582,7 @@ impl SendHoldTable {
             return Err(HoldError::UnknownHold { hold_id });
         };
 
-        // Pre-validate all entries before mutating `self`, `tracker`, or `allocator`.
-        let mut seen = BTreeSet::new();
-        for &(bp, freeing_txg) in &self.holds[pos].held_blocks {
-            if !seen.insert(bp.offset_blocks) {
-                return Err(HoldError::DuplicateHeldBlock {
-                    block: bp.offset_blocks,
-                    hold_id,
-                });
-            }
-            tracker.validate_already_marked(bp, freeing_txg, curr_txg, allocator)?;
-        }
+        self.validate_hold_release(pos, curr_txg, tracker, allocator)?;
 
         let removed = self.holds.remove(pos);
         let released_blocks = removed.held_blocks.len();
@@ -381,6 +617,74 @@ impl SendHoldTable {
         Ok(summary)
     }
 
+    /// Revokes active holds from oldest to newest with
+    /// [`SnapRevokeReason::ReserveExceeded`] until
+    /// `retained_blocks() + additional_held_blocks <= effective_hold_reserve_blocks(allocator)`
+    /// or all holds are exhausted (§6.3 step 4).
+    ///
+    /// Loops past holds that retain `0` blocks because blocks overwritten after
+    /// a newer hold was created sit in that newer hold's set. Each revoked hold
+    /// releases its blocks through [`Self::release_hold`] (and therefore
+    /// [`ReleaseTracker::release_already_marked_with_hook`]) and appends a
+    /// [`SnapRevoke`] record in exact oldest-to-newest order.
+    pub fn enforce_hold_reserve(
+        &mut self,
+        additional_held_blocks: u64,
+        curr_txg: Txg,
+        tracker: &mut ReleaseTracker,
+        allocator: &mut PoolAllocator,
+    ) -> Result<RevokeReport, HoldError> {
+        self.revoke_holds_inner(
+            Some(additional_held_blocks),
+            None,
+            curr_txg,
+            tracker,
+            allocator,
+        )
+    }
+
+    /// Revokes active holds from oldest to newest with
+    /// [`SnapRevokeReason::AllocatorPressure`] until `requirement` is satisfied
+    /// by `allocator` or all holds are exhausted (§6.3 step 4).
+    ///
+    /// Runs even when `retained_blocks() <= hold_reserve_blocks`, and keeps
+    /// looping when revoking an older hold yields `0` immediately allocatable
+    /// blocks.
+    pub fn reclaim_for_allocation(
+        &mut self,
+        requirement: AllocRequirement,
+        curr_txg: Txg,
+        tracker: &mut ReleaseTracker,
+        allocator: &mut PoolAllocator,
+    ) -> Result<RevokeReport, HoldError> {
+        self.revoke_holds_inner(None, Some(requirement), curr_txg, tracker, allocator)
+    }
+
+    /// Enforces both the `hold_reserve_blocks` cap and `requirement` in a single
+    /// oldest-to-newest revocation pass (§6.3 step 4).
+    ///
+    /// On each iteration, if `retained_blocks() + additional_held_blocks`
+    /// exceeds `effective_hold_reserve_blocks(allocator)`, the oldest hold is
+    /// revoked with [`SnapRevokeReason::ReserveExceeded`]; otherwise, if
+    /// `requirement` is still unsatisfied, the oldest hold is revoked with
+    /// [`SnapRevokeReason::AllocatorPressure`].
+    pub fn prepare_write(
+        &mut self,
+        additional_held_blocks: u64,
+        requirement: AllocRequirement,
+        curr_txg: Txg,
+        tracker: &mut ReleaseTracker,
+        allocator: &mut PoolAllocator,
+    ) -> Result<RevokeReport, HoldError> {
+        self.revoke_holds_inner(
+            Some(additional_held_blocks),
+            Some(requirement),
+            curr_txg,
+            tracker,
+            allocator,
+        )
+    }
+
     /// Drops all volatile send holds (e.g., on guest restart per §6.3 step 5),
     /// returning the dropped `hold_id`s in oldest-to-newest order.
     ///
@@ -393,6 +697,150 @@ impl SendHoldTable {
         let dropped = self.holds.iter().map(SendHold::hold_id).collect();
         self.holds.clear();
         dropped
+    }
+
+    /// Drops all volatile send holds on guest restart (§6.3 step 5) and emits a
+    /// [`SnapRevoke`] record with [`SnapRevokeReason::Restart`] for each
+    /// dropped hold in oldest-to-newest order.
+    ///
+    /// Held blocks stay in `on_disk_free \ allocatable` on disk and recover as
+    /// `allocatable` on [`PoolAllocator::load_from_disk`]. `next_hold_id`
+    /// stays monotonic so stale release messages cannot match future holds
+    /// created in the same instance.
+    pub fn drop_all_with_revokes(&mut self) -> Vec<SnapRevoke> {
+        self.drop_all()
+            .into_iter()
+            .map(|hold_id| SnapRevoke::new(SnapRevokeReason::Restart, hold_id))
+            .collect()
+    }
+
+    fn validate_hold_release(
+        &self,
+        pos: usize,
+        curr_txg: Txg,
+        tracker: &ReleaseTracker,
+        allocator: &PoolAllocator,
+    ) -> Result<(), HoldError> {
+        let hold = &self.holds[pos];
+        let mut seen = BTreeSet::new();
+        for &(bp, freeing_txg) in &hold.held_blocks {
+            if !seen.insert(bp.offset_blocks) {
+                return Err(HoldError::DuplicateHeldBlock {
+                    block: bp.offset_blocks,
+                    hold_id: hold.hold_id,
+                });
+            }
+            tracker.validate_already_marked(bp, freeing_txg, curr_txg, allocator)?;
+        }
+        Ok(())
+    }
+
+    fn count_holds_to_prevalidate(
+        &self,
+        additional_held_blocks: Option<u64>,
+        requirement: Option<AllocRequirement>,
+        curr_txg: Txg,
+        tracker: &ReleaseTracker,
+        allocator: &PoolAllocator,
+    ) -> usize {
+        let cap = self.effective_hold_reserve_blocks(allocator);
+        let mut retained = self.retained_blocks() as u64;
+        let mut avail = allocator.allocatable_blocks();
+        let durable = tracker.durable_txg();
+        let contiguous_unsatisfied = matches!(
+            requirement,
+            Some(req @ AllocRequirement::Contiguous(_)) if !req.is_satisfied(allocator)
+        );
+        let mut extra_retained = alloc::vec![0u64; self.holds.len()];
+        let mut extra_freeable = alloc::vec![0u64; self.holds.len()];
+        let mut count = 0;
+
+        for (i, hold) in self.holds.iter().enumerate() {
+            let reserve_unmet =
+                additional_held_blocks.is_some_and(|extra| retained.saturating_add(extra) > cap);
+            let alloc_unmet = match requirement {
+                None => false,
+                Some(AllocRequirement::Blocks(n)) => avail < n,
+                Some(AllocRequirement::Contiguous(_)) => contiguous_unsatisfied,
+            };
+            if !reserve_unmet && !alloc_unmet {
+                break;
+            }
+            count += 1;
+
+            // Blocks carried in from earlier revoked holds already selected `i`
+            // as their newest matching hold, so they exit when `i` is revoked.
+            retained = retained.saturating_sub(extra_retained[i]);
+            avail = avail.saturating_add(extra_freeable[i]);
+
+            for &(bp, freeing_txg) in &hold.held_blocks {
+                if bp.birth_txg == curr_txg {
+                    // `release_inner` returns same-TXG blocks before consulting HoldHook.
+                    retained = retained.saturating_sub(1);
+                    avail = avail.saturating_add(1);
+                    continue;
+                }
+                let demote_to = self.holds[i + 1..]
+                    .iter()
+                    .rposition(|h| bp.birth_txg <= h.hold_txg && h.hold_txg < freeing_txg)
+                    .map(|offset| i + 1 + offset);
+                if let Some(j) = demote_to {
+                    extra_retained[j] = extra_retained[j].saturating_add(1);
+                    if freeing_txg <= durable {
+                        extra_freeable[j] = extra_freeable[j].saturating_add(1);
+                    }
+                } else {
+                    retained = retained.saturating_sub(1);
+                    if freeing_txg <= durable {
+                        avail = avail.saturating_add(1);
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    fn revoke_holds_inner(
+        &mut self,
+        additional_held_blocks: Option<u64>,
+        requirement: Option<AllocRequirement>,
+        curr_txg: Txg,
+        tracker: &mut ReleaseTracker,
+        allocator: &mut PoolAllocator,
+    ) -> Result<RevokeReport, HoldError> {
+        let prevalidate_count = self.count_holds_to_prevalidate(
+            additional_held_blocks,
+            requirement,
+            curr_txg,
+            tracker,
+            allocator,
+        );
+        for pos in 0..prevalidate_count {
+            self.validate_hold_release(pos, curr_txg, tracker, allocator)?;
+        }
+
+        let mut report = RevokeReport::default();
+        while let Some(oldest_id) = self.oldest_hold_id() {
+            let reason = if additional_held_blocks
+                .is_some_and(|extra| self.would_exceed_reserve(extra, allocator))
+            {
+                SnapRevokeReason::ReserveExceeded
+            } else if requirement.is_some_and(|req| !req.is_satisfied(allocator)) {
+                SnapRevokeReason::AllocatorPressure
+            } else {
+                break;
+            };
+
+            let summary = self.release_hold(oldest_id, curr_txg, tracker, allocator)?;
+            report.revocations.push(SnapRevoke::new(reason, oldest_id));
+            report.summaries.push(summary);
+        }
+
+        let reserve_ok =
+            additional_held_blocks.is_none_or(|extra| !self.would_exceed_reserve(extra, allocator));
+        let alloc_ok = requirement.is_none_or(|req| req.is_satisfied(allocator));
+        report.satisfied = reserve_ok && alloc_ok;
+        Ok(report)
     }
 }
 
@@ -1205,5 +1653,705 @@ mod tests {
             assert!(!msg.is_empty());
             let _: &dyn core::error::Error = &err;
         }
+    }
+
+    #[test]
+    fn default_hold_reserve_and_override_config() {
+        let layout = test_layout(); // 128 data blocks
+        let alloc = PoolAllocator::new_empty_pool(&layout);
+
+        assert_eq!(DEFAULT_HOLD_RESERVE_DIVISOR, 10);
+        assert_eq!(default_hold_reserve_blocks(128), 12);
+        assert_eq!(default_hold_reserve_blocks(64), 6);
+        assert_eq!(default_hold_reserve_blocks(9), 0);
+        assert_eq!(default_hold_reserve_blocks(2048), 204);
+
+        let mut holds = SendHoldTable::new();
+        assert_eq!(holds.configured_hold_reserve_blocks(), None);
+        assert_eq!(holds.effective_hold_reserve_blocks(&alloc), 12);
+        assert!(!holds.would_exceed_reserve(12, &alloc));
+        assert!(holds.would_exceed_reserve(13, &alloc));
+        assert!(holds.would_exceed_reserve(u64::MAX, &alloc));
+
+        let layout_holds = SendHoldTable::for_layout(&layout);
+        assert_eq!(layout_holds.configured_hold_reserve_blocks(), Some(12));
+        assert_eq!(layout_holds.effective_hold_reserve_blocks(&alloc), 12);
+
+        let custom = SendHoldTable::with_hold_reserve_blocks(4);
+        assert_eq!(custom.configured_hold_reserve_blocks(), Some(4));
+        assert_eq!(custom.effective_hold_reserve_blocks(&alloc), 4);
+        assert!(!custom.would_exceed_reserve(4, &alloc));
+        assert!(custom.would_exceed_reserve(5, &alloc));
+
+        holds.set_hold_reserve_blocks(0);
+        assert_eq!(holds.effective_hold_reserve_blocks(&alloc), 0);
+        assert!(!holds.would_exceed_reserve(0, &alloc));
+        assert!(holds.would_exceed_reserve(1, &alloc));
+
+        holds.reset_hold_reserve_to_default();
+        assert_eq!(holds.configured_hold_reserve_blocks(), None);
+        assert_eq!(holds.effective_hold_reserve_blocks(&alloc), 12);
+    }
+
+    #[test]
+    fn snap_revoke_wire_encoding_matches_spec() {
+        for (reason, code) in [
+            (SnapRevokeReason::ReserveExceeded, 0u8),
+            (SnapRevokeReason::AllocatorPressure, 1u8),
+            (SnapRevokeReason::Restart, 2u8),
+        ] {
+            assert_eq!(reason.as_u8(), code);
+            assert_eq!(SnapRevokeReason::from_u8(code), Some(reason));
+
+            let id = 0x0123_4567_89AB_CDEFu64;
+            let rec = SnapRevoke::new(reason, id);
+            let bytes = rec.encode();
+            assert_eq!(bytes.len(), SNAP_REVOKE_LEN);
+            assert_eq!(bytes[0], SNAP_REVOKE_TAG);
+            assert_eq!(bytes[1], code);
+            assert_eq!(&bytes[2..8], &[0; 6]);
+            assert_eq!(&bytes[8..16], &id.to_le_bytes());
+            assert_eq!(&bytes[16..32], &[0; 16]);
+        }
+
+        for invalid in 3u8..=u8::MAX {
+            assert_eq!(SnapRevokeReason::from_u8(invalid), None);
+        }
+    }
+
+    #[test]
+    fn reserve_exceeded_revokes_oldest_first_and_stops_when_under_cap() {
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        // durable_txg = 100 so freeing_txg 100 drains immediately while 105 defers.
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(3);
+
+        // Insert out of TXG order to confirm revocation follows (hold_txg, hold_id).
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+
+        let b_old_durable = make_bp(alloc.allocate_one().unwrap(), 85);
+        let b_old_deferred = make_bp(alloc.allocate_one().unwrap(), 86);
+        let b_new_1 = make_bp(alloc.allocate_one().unwrap(), 92);
+        let b_new_2 = make_bp(alloc.allocate_one().unwrap(), 93);
+
+        // H_90 retains 2 blocks (freeing_txg 94 and 95, both <= durable_txg 100).
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b_old_durable,
+                    Txg::new(94),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h90 }
+        );
+        // H_90 also gets b_old_deferred via freeing_txg = 95 (H_95 has 95 < 95 false).
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b_old_deferred,
+                    Txg::new(95),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h90 }
+        );
+        // H_95 retains 2 blocks (freeing_txg 105 > durable_txg 100 -> deferred on revoke).
+        for bp in [b_new_1, b_new_2] {
+            assert_eq!(
+                tracker
+                    .release_with_hook(
+                        bp,
+                        Txg::new(105),
+                        Txg::new(105),
+                        &mut alloc,
+                        SnapshotGate::none(),
+                        &mut holds,
+                    )
+                    .unwrap(),
+                ReleaseOutcome::HeldForSend { hold_id: h95 }
+            );
+        }
+        assert_eq!(holds.retained_blocks(), 4);
+
+        let report = holds
+            .enforce_hold_reserve(0, Txg::new(105), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(report.satisfied);
+        assert_eq!(report.revoked_count(), 1);
+        assert_eq!(
+            report.revocations,
+            vec![SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h90)]
+        );
+        assert_eq!(report.released_blocks(), 2);
+        assert_eq!(report.drained_immediately(), 2);
+        assert_eq!(report.deferred(), 0);
+        assert_eq!(report.demoted_to_hold(), 0);
+        assert_eq!(holds.active_hold_count(), 1);
+        assert_eq!(holds.retained_blocks(), 2);
+        assert!(holds.get_hold(h90).is_none());
+        assert_eq!(holds.hold_retained_blocks(h95), Some(2));
+        assert!(alloc.is_allocatable(b_old_durable.offset_blocks));
+        assert!(alloc.is_allocatable(b_old_deferred.offset_blocks));
+
+        // Second check emits nothing (no double-revocation).
+        let noop = holds
+            .enforce_hold_reserve(0, Txg::new(105), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(noop.is_empty());
+        assert!(noop.satisfied);
+
+        // Upcoming write retaining 2 more blocks (2 + 2 = 4 > 3) revokes H_95 into DeferredFree[105].
+        let report2 = holds
+            .enforce_hold_reserve(2, Txg::new(105), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(report2.satisfied);
+        assert_eq!(
+            report2.revocations,
+            vec![SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h95)]
+        );
+        assert_eq!(report2.deferred(), 2);
+        assert_eq!(report2.drained_immediately(), 0);
+        assert_eq!(holds.retained_blocks(), 0);
+        assert!(holds.is_empty());
+        assert_eq!(
+            tracker.deferred_txg(b_new_1.offset_blocks),
+            Some(Txg::new(105))
+        );
+        assert_eq!(
+            tracker.deferred_txg(b_new_2.offset_blocks),
+            Some(Txg::new(105))
+        );
+        assert!(!alloc.is_allocatable(b_new_1.offset_blocks));
+        assert!(!alloc.is_allocatable(b_new_2.offset_blocks));
+
+        // Request exceeding cap itself reports satisfied = false cleanly with no holds left.
+        let impossible = holds
+            .enforce_hold_reserve(4, Txg::new(105), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(impossible.is_empty());
+        assert!(!impossible.satisfied);
+    }
+
+    #[test]
+    fn reserve_exceeded_oldest_empty_loops_to_newer_hold() {
+        // §6.3 step 4: revoking only the oldest hold frees 0 blocks when all
+        // overwritten blocks sit in the newer hold.
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(105));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(1);
+
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b1 = make_bp(alloc.allocate_one().unwrap(), 92);
+        let b2 = make_bp(alloc.allocate_one().unwrap(), 93);
+
+        for bp in [b1, b2] {
+            assert_eq!(
+                tracker
+                    .release_with_hook(
+                        bp,
+                        Txg::new(100),
+                        Txg::new(100),
+                        &mut alloc,
+                        SnapshotGate::none(),
+                        &mut holds,
+                    )
+                    .unwrap(),
+                ReleaseOutcome::HeldForSend { hold_id: h95 }
+            );
+        }
+        assert_eq!(holds.hold_retained_blocks(h90), Some(0));
+        assert_eq!(holds.hold_retained_blocks(h95), Some(2));
+        assert_eq!(holds.retained_blocks(), 2);
+
+        let report = holds
+            .enforce_hold_reserve(0, Txg::new(106), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(report.satisfied);
+        assert_eq!(report.revoked_count(), 2);
+        assert_eq!(
+            report.revocations,
+            vec![
+                SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h90),
+                SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h95),
+            ]
+        );
+        assert_eq!(report.summaries[0].released_blocks, 0);
+        assert_eq!(report.summaries[1].released_blocks, 2);
+        assert_eq!(report.released_blocks(), 2);
+        assert_eq!(report.drained_immediately(), 2);
+        assert_eq!(report.deferred(), 0);
+        assert_eq!(holds.retained_blocks(), 0);
+        assert!(holds.is_empty());
+        assert!(alloc.is_allocatable(b1.offset_blocks));
+        assert!(alloc.is_allocatable(b2.offset_blocks));
+    }
+
+    #[test]
+    fn allocator_pressure_revokes_even_under_reserve_cap() {
+        let layout = test_layout(); // 128 data blocks
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(105));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(100);
+
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+
+        // Exhaust all 128 data blocks, holding 1 in H_90 and 2 contiguous in H_95.
+        let mut all_blocks = Vec::with_capacity(128);
+        for _ in 0..128 {
+            all_blocks.push(alloc.allocate_one().unwrap());
+        }
+        assert_eq!(alloc.allocatable_blocks(), 0);
+
+        let b_old = make_bp(all_blocks[0], 85);
+        let b_new_1 = make_bp(all_blocks[10], 92);
+        let b_new_2 = make_bp(all_blocks[11], 93);
+
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b_old,
+                    Txg::new(94),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h90 }
+        );
+        for bp in [b_new_1, b_new_2] {
+            assert_eq!(
+                tracker
+                    .release_with_hook(
+                        bp,
+                        Txg::new(100),
+                        Txg::new(105),
+                        &mut alloc,
+                        SnapshotGate::none(),
+                        &mut holds,
+                    )
+                    .unwrap(),
+                ReleaseOutcome::HeldForSend { hold_id: h95 }
+            );
+        }
+
+        // Well under hold_reserve_blocks (3 << 100), yet allocatable == 0.
+        assert!(!holds.would_exceed_reserve(0, &alloc));
+
+        // Asking for 1 block revokes only H_90 with AllocatorPressure.
+        let r1 = holds
+            .reclaim_for_allocation(
+                AllocRequirement::Blocks(1),
+                Txg::new(106),
+                &mut tracker,
+                &mut alloc,
+            )
+            .unwrap();
+        assert!(r1.satisfied);
+        assert_eq!(
+            r1.revocations,
+            vec![SnapRevoke::new(SnapRevokeReason::AllocatorPressure, h90)]
+        );
+        assert_eq!(alloc.allocatable_blocks(), 1);
+        assert_eq!(holds.hold_retained_blocks(h95), Some(2));
+
+        // Asking for a contiguous extent of length 2 revokes H_95 as well.
+        let r2 = holds
+            .reclaim_for_allocation(
+                AllocRequirement::Contiguous(2),
+                Txg::new(106),
+                &mut tracker,
+                &mut alloc,
+            )
+            .unwrap();
+        assert!(r2.satisfied);
+        assert_eq!(
+            r2.revocations,
+            vec![SnapRevoke::new(SnapRevokeReason::AllocatorPressure, h95)]
+        );
+        assert_eq!(alloc.allocatable_blocks(), 3);
+        assert!(alloc.allocate(2).is_ok());
+
+        // Non-durable held blocks move to DeferredFree and do NOT falsely satisfy allocation.
+        let mut alloc2 = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker2 = ReleaseTracker::with_durable_txg(Txg::new(90));
+        let mut holds2 = SendHoldTable::with_hold_reserve_blocks(100);
+        let hd1 = holds2.create_hold(Txg::new(91), BlkPtr::hole()).unwrap();
+        let hd2 = holds2.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        for i in 0..128 {
+            let b = alloc2.allocate_one().unwrap();
+            if i == 0 {
+                tracker2
+                    .release_with_hook(
+                        make_bp(b, 92),
+                        Txg::new(100),
+                        Txg::new(100),
+                        &mut alloc2,
+                        SnapshotGate::none(),
+                        &mut holds2,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(holds2.hold_retained_blocks(hd1), Some(0));
+        assert_eq!(holds2.hold_retained_blocks(hd2), Some(1));
+
+        let r_nd = holds2
+            .reclaim_for_allocation(
+                AllocRequirement::Blocks(1),
+                Txg::new(101),
+                &mut tracker2,
+                &mut alloc2,
+            )
+            .unwrap();
+        assert!(!r_nd.satisfied);
+        assert_eq!(
+            r_nd.revocations,
+            vec![
+                SnapRevoke::new(SnapRevokeReason::AllocatorPressure, hd1),
+                SnapRevoke::new(SnapRevokeReason::AllocatorPressure, hd2),
+            ]
+        );
+        assert_eq!(r_nd.deferred(), 1);
+        assert_eq!(alloc2.allocatable_blocks(), 0);
+        assert_eq!(tracker2.pending_count(), 1);
+    }
+
+    #[test]
+    fn prepare_write_switches_reason_from_reserve_to_allocator_pressure() {
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(105));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(3);
+
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+
+        let mut all_blocks = Vec::with_capacity(128);
+        for _ in 0..128 {
+            all_blocks.push(alloc.allocate_one().unwrap());
+        }
+
+        // H_90 holds 2 blocks; H_95 holds 2 blocks (total = 4 > cap = 3, allocatable = 0).
+        for b in [all_blocks[0], all_blocks[1]] {
+            assert_eq!(
+                tracker
+                    .release_with_hook(
+                        make_bp(b, 85),
+                        Txg::new(94),
+                        Txg::new(105),
+                        &mut alloc,
+                        SnapshotGate::none(),
+                        &mut holds,
+                    )
+                    .unwrap(),
+                ReleaseOutcome::HeldForSend { hold_id: h90 }
+            );
+        }
+        for b in [all_blocks[2], all_blocks[3]] {
+            assert_eq!(
+                tracker
+                    .release_with_hook(
+                        make_bp(b, 92),
+                        Txg::new(100),
+                        Txg::new(105),
+                        &mut alloc,
+                        SnapshotGate::none(),
+                        &mut holds,
+                    )
+                    .unwrap(),
+                ReleaseOutcome::HeldForSend { hold_id: h95 }
+            );
+        }
+
+        let report = holds
+            .prepare_write(
+                0,
+                AllocRequirement::Blocks(3),
+                Txg::new(106),
+                &mut tracker,
+                &mut alloc,
+            )
+            .unwrap();
+        assert!(report.satisfied);
+        assert_eq!(
+            report.revocations,
+            vec![
+                SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h90),
+                SnapRevoke::new(SnapRevokeReason::AllocatorPressure, h95),
+            ]
+        );
+        assert_eq!(report.released_blocks(), 4);
+        assert_eq!(report.drained_immediately(), 4);
+        assert_eq!(holds.retained_blocks(), 0);
+        assert_eq!(alloc.allocatable_blocks(), 4);
+    }
+
+    #[test]
+    fn restart_drop_all_with_revokes_emits_restart_in_order() {
+        let layout = test_layout();
+        let mut io = MemIo::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut holds = SendHoldTable::new();
+
+        // Insert out of TXG order; Restart revokes must still emit oldest -> newest.
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+        let bp1 = make_bp(alloc.allocate_one().unwrap(), 85);
+        let bp2 = make_bp(alloc.allocate_one().unwrap(), 92);
+
+        tracker
+            .release_with_hook(
+                bp1,
+                Txg::new(94),
+                Txg::new(101),
+                &mut alloc,
+                SnapshotGate::none(),
+                &mut holds,
+            )
+            .unwrap();
+        tracker
+            .release_with_hook(
+                bp2,
+                Txg::new(101),
+                Txg::new(101),
+                &mut alloc,
+                SnapshotGate::none(),
+                &mut holds,
+            )
+            .unwrap();
+        assert_eq!(holds.retained_blocks(), 2);
+
+        let (root_bp, _bps) = alloc.persist(&layout, Txg::new(101), &mut io).unwrap();
+        io.flush().unwrap();
+
+        let revokes = holds.drop_all_with_revokes();
+        assert_eq!(
+            revokes,
+            vec![
+                SnapRevoke::new(SnapRevokeReason::Restart, h90),
+                SnapRevoke::new(SnapRevokeReason::Restart, h95),
+            ]
+        );
+        assert!(holds.is_empty());
+        assert_eq!(holds.retained_blocks(), 0);
+
+        // No double-revocation on repeat call.
+        assert!(holds.drop_all_with_revokes().is_empty());
+
+        // Monotonic IDs continue past dropped holds.
+        let h3 = holds.create_hold(Txg::new(102), BlkPtr::hole()).unwrap();
+        assert_eq!(h3, 3);
+
+        // Recovery via load_from_disk restores both blocks cleanly as allocatable.
+        let recovered = PoolAllocator::load_from_disk(&layout, root_bp, &mut io).unwrap();
+        assert!(recovered.is_allocatable(bp1.offset_blocks));
+        assert!(recovered.is_allocatable(bp2.offset_blocks));
+    }
+
+    #[test]
+    fn revocation_is_atomic_on_prevalidation_error() {
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(0);
+
+        let h90 = holds.create_hold(Txg::new(90), BlkPtr::hole()).unwrap();
+        let h95 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b1 = make_bp(alloc.allocate_one().unwrap(), 85);
+        let b2 = make_bp(alloc.allocate_one().unwrap(), 92);
+
+        tracker
+            .release_with_hook(
+                b1,
+                Txg::new(94),
+                Txg::new(105),
+                &mut alloc,
+                SnapshotGate::none(),
+                &mut holds,
+            )
+            .unwrap();
+        tracker
+            .release_with_hook(
+                b2,
+                Txg::new(105),
+                Txg::new(105),
+                &mut alloc,
+                SnapshotGate::none(),
+                &mut holds,
+            )
+            .unwrap();
+
+        // Passing curr_txg = 104 (< b2's freeing_txg = 105) must fail atomically
+        // without revoking H_90 first and losing its SnapRevoke record.
+        let err = holds
+            .enforce_hold_reserve(0, Txg::new(104), &mut tracker, &mut alloc)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HoldError::Release(ReleaseError::FreeingAfterCurrent { .. })
+        ));
+        assert_eq!(holds.active_hold_count(), 2);
+        assert_eq!(holds.hold_retained_blocks(h90), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h95), Some(1));
+
+        // When only H_90 is needed (cap = 1), invalid H_95 is not touched and H_90 revokes cleanly.
+        holds.set_hold_reserve_blocks(1);
+        let ok = holds
+            .enforce_hold_reserve(0, Txg::new(104), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(ok.satisfied);
+        assert_eq!(
+            ok.revocations,
+            vec![SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h90)]
+        );
+        assert_eq!(holds.hold_retained_blocks(h95), Some(1));
+    }
+
+    #[test]
+    fn same_txg_holds_demote_and_continue_revoking_without_double_revoke() {
+        let layout = test_layout();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(105));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(0);
+
+        // Two holds at the same hold_txg = 95, ordered by hold_id (h1 < h2).
+        let h1 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let bp = make_bp(alloc.allocate_one().unwrap(), 90);
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    bp,
+                    Txg::new(100),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h1 }
+        );
+        let h2 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        assert_eq!(holds.hold_retained_blocks(h1), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h2), Some(0));
+
+        // Revoking h1 demotes bp to h2; the loop continues and revokes h2, draining bp cleanly.
+        let report = holds
+            .enforce_hold_reserve(0, Txg::new(105), &mut tracker, &mut alloc)
+            .unwrap();
+        assert!(report.satisfied);
+        assert_eq!(
+            report.revocations,
+            vec![
+                SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h1),
+                SnapRevoke::new(SnapRevokeReason::ReserveExceeded, h2),
+            ]
+        );
+        assert_eq!(report.demoted_to_hold(), 1);
+        assert_eq!(report.drained_immediately(), 1);
+        assert_eq!(holds.retained_blocks(), 0);
+        assert!(holds.is_empty());
+        assert!(alloc.is_allocatable(bp.offset_blocks));
+    }
+
+    #[test]
+    fn same_txg_demotion_prevalidates_second_hold_atomically() {
+        let layout = test_layout(); // 128 data blocks
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(100));
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(0);
+
+        // Exhaust all 128 blocks so allocatable == 0 for AllocatorPressure check.
+        let mut all_blocks = Vec::with_capacity(128);
+        for _ in 0..128 {
+            all_blocks.push(alloc.allocate_one().unwrap());
+        }
+
+        let h1 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b1 = make_bp(all_blocks[0], 90);
+        // b1 sits in h1 with freeing_txg = 100 (<= durable_txg 100).
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b1,
+                    Txg::new(100),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h1 }
+        );
+
+        // Second hold shares hold_txg = 95 so revoking h1 demotes b1 into h2.
+        let h2 = holds.create_hold(Txg::new(95), BlkPtr::hole()).unwrap();
+        let b2 = make_bp(all_blocks[1], 91);
+        assert_eq!(
+            tracker
+                .release_with_hook(
+                    b2,
+                    Txg::new(105),
+                    Txg::new(105),
+                    &mut alloc,
+                    SnapshotGate::none(),
+                    &mut holds,
+                )
+                .unwrap(),
+            ReleaseOutcome::HeldForSend { hold_id: h2 }
+        );
+
+        // Subcase A: ReserveExceeded with cap = 1. Without demotion tracking,
+        // subtracting h1's 1 block from retained (2 -> 1 <= 1) would skip
+        // pre-validating h2, remove h1, demote b1 into h2, and then fail on h2.
+        holds.set_hold_reserve_blocks(1);
+        let err_res = holds
+            .enforce_hold_reserve(0, Txg::new(104), &mut tracker, &mut alloc)
+            .unwrap_err();
+        assert!(matches!(
+            err_res,
+            HoldError::Release(ReleaseError::FreeingAfterCurrent { .. })
+        ));
+        assert_eq!(holds.active_hold_count(), 2);
+        assert_eq!(holds.hold_retained_blocks(h1), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h2), Some(1));
+        assert_eq!(holds.held_in(b1.offset_blocks), Some((h1, Txg::new(100))));
+        assert_eq!(holds.held_in(b2.offset_blocks), Some((h2, Txg::new(105))));
+
+        // Subcase B: AllocatorPressure asking for 1 block (under reserve cap).
+        // Without demotion tracking, h1's durable b1 would look freeable and skip
+        // pre-validating h2, mutating h1 before failing on h2.
+        holds.set_hold_reserve_blocks(100);
+        let err_alloc = holds
+            .reclaim_for_allocation(
+                AllocRequirement::Blocks(1),
+                Txg::new(104),
+                &mut tracker,
+                &mut alloc,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_alloc,
+            HoldError::Release(ReleaseError::FreeingAfterCurrent { .. })
+        ));
+        assert_eq!(holds.active_hold_count(), 2);
+        assert_eq!(holds.hold_retained_blocks(h1), Some(1));
+        assert_eq!(holds.hold_retained_blocks(h2), Some(1));
+        assert_eq!(holds.held_in(b1.offset_blocks), Some((h1, Txg::new(100))));
+        assert_eq!(holds.held_in(b2.offset_blocks), Some((h2, Txg::new(105))));
+        assert_eq!(alloc.allocatable_blocks(), 0);
     }
 }
