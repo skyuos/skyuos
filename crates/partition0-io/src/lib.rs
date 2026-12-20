@@ -16,6 +16,7 @@ pub mod object_store;
 pub mod poll_sleep;
 pub mod runtime;
 pub mod upstream_blk;
+pub mod upstream_net;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -79,6 +80,23 @@ pub use upstream_blk::{
     UpstreamBlkReq, UpstreamBlkStats, UpstreamReqId, DEFAULT_MAX_BATCH_DESCS,
     DEFAULT_MAX_IN_FLIGHT_DESCS, DEFAULT_MAX_SG_SEGMENTS, REQUIRED_UPSTREAM_BLK_FEATURES,
     VIRTIO_BLK_F_CONFIG_WCE,
+};
+pub use upstream_net::{
+    complete_needs_csum_in_place, decode_rx_frame, decode_rx_frame_into, fold_ones_complement,
+    internet_checksum, ipv4_header_checksum, lower_rx_hdr_offsets, negotiate_upstream_net_features,
+    net_desc_id_device, ones_complement_sum_add, prepare_tx_frames, pseudo_header_sum_ipv4,
+    pseudo_header_sum_ipv6, raise_tx_hdr_offsets, segment_tcp_ipv4, segment_tcp_ipv6,
+    tcp_checksum_ipv4, tcp_checksum_ipv6, udp_checksum_ipv4, udp_checksum_ipv6,
+    update_ipv4_header_checksum, validate_and_clamp_ipv6_packet, DecodedRxPacket,
+    EncodedUpstreamFrame, EthernetHdr, NetCompletionMatch, NetIoKind, NetPollCompletions,
+    NetSubmitError, PreparedTx, TxPath, TxSubmitSummary, UpstreamNetCompletion, UpstreamNetConfig,
+    UpstreamNetDriver, UpstreamNetError, UpstreamNetReqId, UpstreamNetStats, ValidatedIpv6Frame,
+    DEFAULT_MAX_NET_BATCH_DESCS, DEFAULT_MAX_NET_IN_FLIGHT_DESCS, ETH_ADDR_LEN, ETH_HDR_LEN,
+    ETH_TYPE_IPV4, ETH_TYPE_IPV6, IPV6_HDR_LEN, IP_PROTO_UDP, MAX_UPSTREAM_NET_FRAME_LEN,
+    MIN_UPSTREAM_NET_FRAME_LEN, TCP_FLAG_CWR, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    UDP_CSUM_OFFSET, UDP_MIN_HDR_LEN, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM,
+    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_HOST_TSO4,
+    VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_HDR_GSO_TCPV6,
 };
 
 #[cfg(test)]
