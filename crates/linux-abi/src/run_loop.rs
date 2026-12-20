@@ -138,11 +138,16 @@ impl<S, P, E> KernelLoop<S, P, E> {
     /// On [`UserExitReason::Syscall`], `task.regs.rip` is left unchanged because x86-64 `SYSCALL`
     /// hardware saves the address of the next instruction into `RCX` prior to trapping.
     ///
-    /// If `run_user` returns `Err(FrameError::Hypercall(HvStatus::Einval))` (for example, a user
-    /// register frame failing `SYSRET` validation per design §3.3), the task is marked
-    /// [`TaskState::Faulted`] and `Ok(StepOutcome::Stopped(task.state))` is returned with events
-    /// re-masked. Unrecognized [`hv_abi::UserExitInfo::reason`] values return
-    /// `Err(FrameError::InvalidState)`.
+    /// If `run_user` returns `Err(FrameError::InvalidRange)` (the mapping produced by
+    /// `From<HvStatus> for FrameError` for [`HvStatus::Einval`]) or
+    /// `Err(FrameError::Hypercall(HvStatus::Einval))` (for example, a user register frame failing
+    /// `SYSRET` validation per design §3.3), the task is marked [`TaskState::Faulted`] and
+    /// `Ok(StepOutcome::Stopped(task.state))` is returned with events re-masked. Unrecognized
+    /// [`hv_abi::UserExitInfo::reason`] values return `Err(FrameError::InvalidState)`.
+    ///
+    /// Note that `VmSpaceOps::run_user` takes no memory range argument (invalid ASIDs return
+    /// [`FrameError::InvalidAsid`]), so [`FrameError::InvalidRange`] unambiguously represents a
+    /// rejected user register/entry state.
     pub fn step_once<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -165,7 +170,7 @@ impl<S, P, E> KernelLoop<S, P, E> {
         frame.set_events_masked(true);
         let exit_info = match exit_res {
             Ok(info) => info,
-            Err(FrameError::Hypercall(HvStatus::Einval)) => {
+            Err(FrameError::Hypercall(HvStatus::Einval) | FrameError::InvalidRange) => {
                 task.state = TaskState::Faulted {
                     fault_addr: task.regs.rip,
                     error_code: HvStatus::Einval.as_u64(),

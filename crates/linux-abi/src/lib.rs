@@ -704,34 +704,34 @@ mod tests {
 
     #[test]
     fn kernel_loop_handles_run_user_einval_and_other_frame_errors() {
-        let mut task = test_task(1);
-        task.regs.rip = 0xFFFF_8000_0000_0000;
-        let mut frame = ErrRunFrame::new(FrameError::Hypercall(HvStatus::Einval));
         let mut kloop = KernelLoop::new(
             DefaultSyscallHandler,
             DefaultPageFaultHandler,
             NoopEventHandler,
         );
+        let bad_rip = 0xFFFF_8000_0000_0000;
+        let expected_fault = TaskState::Faulted {
+            fault_addr: bad_rip,
+            error_code: HvStatus::Einval.as_u64(),
+        };
 
-        let outcome = kloop.step_once(&mut frame, &mut task).unwrap();
-        assert_eq!(
-            outcome,
-            StepOutcome::Stopped(TaskState::Faulted {
-                fault_addr: 0xFFFF_8000_0000_0000,
-                error_code: HvStatus::Einval.as_u64(),
-            })
-        );
-        assert_eq!(
-            task.state,
-            TaskState::Faulted {
-                fault_addr: 0xFFFF_8000_0000_0000,
-                error_code: HvStatus::Einval.as_u64(),
-            }
-        );
-        assert!(frame.masked);
+        for err in [
+            FrameError::from(HvStatus::Einval),
+            FrameError::Hypercall(HvStatus::Einval),
+        ] {
+            let mut task = test_task(1);
+            task.regs.rip = bad_rip;
+            let mut frame = ErrRunFrame::new(err);
+
+            let outcome = kloop.step_once(&mut frame, &mut task).unwrap();
+            assert_eq!(outcome, StepOutcome::Stopped(expected_fault));
+            assert_eq!(task.state, expected_fault);
+            assert!(frame.masked);
+        }
 
         // Non-Einval frame errors propagate with events re-masked.
-        task.state = TaskState::Runnable;
+        let mut task = test_task(1);
+        task.regs.rip = bad_rip;
         let mut err_frame = ErrRunFrame::new(FrameError::Hypercall(HvStatus::Eio));
         assert_eq!(
             kloop.step_once(&mut err_frame, &mut task),
