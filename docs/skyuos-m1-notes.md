@@ -39,7 +39,7 @@ _Pending._
   - `Compression` (`None = 0`, `Lz4 = 1`) with `from_bits`/`to_bits`, rejecting `2` and `3`.
   - `BlkPtr` with typed fields (`offset_blocks: BlockId`, `birth_txg: Txg`, `phys_len_sectors: u16`, `compression: Compression`, `level: u8`, `obj_type: u8`, `phys_blake3: [u8; 16]`, `logical_blake3: [u8; 16]`), `hole()`, `is_hole()`, `encode_flags`/`decode_flags`, byte-by-byte LE `encode`/`to_bytes`/`decode`, and `encode_into_slice`/`decode_from_slice`.
   - `BlkPtrError` (`InvalidReservedBytes`, `InvalidCompression`, `InvalidFlags`, `InvalidLevel`, `InvalidPhysLen`, `InvalidSliceLen`) with `core::fmt::Display`.
-  - Unit tests verify the exact §6.1 byte-for-byte test vector (encode + dirty-buffer zeroing + decode), hole round-trip, nonzero reserved bytes across all offsets in `20..24` and `56..64`, undefined flag bits `5..=7`, invalid compression values `2..=3`, invalid level `> 7`, invalid `phys_len_sectors` (`> 8` and `0` on non-hole), boundary values, slice helpers, and `BLKPTRS_PER_INDIRECT == 64`.
+  - Unit tests verify the exact §6.1 byte-for-byte test vector (encode + dirty-buffer zeroing + decode), hole round-trip, nonzero reserved bytes across all offsets in `20..24` and `56..64`, undefined flag bits `5..=7`, invalid compression values `2..=3`, invalid level `> 7`, invalid `phys_len_sectors` (`> 8`, `0` on non-hole, and `1..=8` on hole), boundary values, slice helpers, and `BLKPTRS_PER_INDIRECT == 64`.
 - Verification commands:
   - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
   - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`

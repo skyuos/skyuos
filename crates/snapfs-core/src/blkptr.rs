@@ -81,7 +81,8 @@ pub enum BlkPtrError {
     InvalidFlags(u16),
     /// Tree level exceeded [`MAX_LEVEL`] (`7`).
     InvalidLevel(u8),
-    /// `phys_len_sectors` exceeded [`MAX_PHYS_LEN_SECTORS`] (`8`) or was `0` for a non-hole.
+    /// `phys_len_sectors` exceeded [`MAX_PHYS_LEN_SECTORS`] (`8`), was `0` for a non-hole,
+    /// or was nonzero for a sparse hole.
     InvalidPhysLen(u16),
     /// Input or output slice length did not equal [`BLKPTR_LEN`] (`64`).
     InvalidSliceLen(usize),
@@ -227,7 +228,8 @@ impl BlkPtr {
     /// Decodes a `BlkPtr` from its canonical 64-byte little-endian representation.
     ///
     /// Rejects nonzero reserved bytes, undefined `flags` bits, invalid compression
-    /// values, `phys_len_sectors > 8`, and `phys_len_sectors == 0` on non-hole pointers.
+    /// values, `phys_len_sectors > 8`, `phys_len_sectors == 0` on non-hole pointers,
+    /// and nonzero `phys_len_sectors` on hole pointers.
     pub fn decode(src: &[u8; BLKPTR_LEN]) -> Result<Self, BlkPtrError> {
         if src[RESERVED_LOW_RANGE] != [0u8; 4] || src[RESERVED_HIGH_RANGE] != [0u8; 8] {
             return Err(BlkPtrError::InvalidReservedBytes);
@@ -285,6 +287,9 @@ const fn validate_phys_len(
     phys_len_sectors: u16,
 ) -> Result<(), BlkPtrError> {
     if phys_len_sectors > MAX_PHYS_LEN_SECTORS {
+        return Err(BlkPtrError::InvalidPhysLen(phys_len_sectors));
+    }
+    if offset_blocks.is_hole() && phys_len_sectors != 0 {
         return Err(BlkPtrError::InvalidPhysLen(phys_len_sectors));
     }
     if !offset_blocks.is_hole() && phys_len_sectors == 0 {
@@ -447,6 +452,25 @@ mod tests {
         let mut out = [0x55u8; BLKPTR_LEN];
         assert_eq!(bp.encode(&mut out), Err(BlkPtrError::InvalidPhysLen(0)));
         assert_eq!(out, [0x55u8; BLKPTR_LEN]);
+
+        // Nonzero phys_len_sectors (1..=8) rejected for sparse hole pointers.
+        for bad_len in 1..=MAX_PHYS_LEN_SECTORS {
+            let mut bytes = [0u8; BLKPTR_LEN];
+            bytes[16..18].copy_from_slice(&bad_len.to_le_bytes());
+            assert_eq!(
+                BlkPtr::decode(&bytes),
+                Err(BlkPtrError::InvalidPhysLen(bad_len))
+            );
+
+            let mut hole = BlkPtr::hole();
+            hole.phys_len_sectors = bad_len;
+            let mut out = [0x33u8; BLKPTR_LEN];
+            assert_eq!(
+                hole.encode(&mut out),
+                Err(BlkPtrError::InvalidPhysLen(bad_len))
+            );
+            assert_eq!(out, [0x33u8; BLKPTR_LEN]);
+        }
     }
 
     #[test]
