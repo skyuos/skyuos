@@ -472,7 +472,29 @@ _Pending._
 
 ## FS22
 
-_Pending._
+- Branch: `gemini/FS22-checkpoint-step`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, adds only workspace-local `hv-abi = { path = "../hv-abi" }` so `Cargo.lock` diff is `+1` line with zero external crates):
+  - `src/checkpoint.rs` (exported and re-exported from `src/lib.rs`):
+    - **`FS21` <-> `hv-abi` `SnapRevoke` reconciliation:** compile-time checks verifying `SNAP_REVOKE_TAG`, `SNAP_REVOKE_LEN`, `BLKPTR_LEN == SNAP_BLKPTR_LEN`, `SNAP_CTRL_G2P_SLOT_SIZE == SNAP_ACK_LEN`, and `SNAP_CTRL_P2G_SLOT_SIZE == SNAP_RELEASE_LEN`, plus bidirectional `From` conversions between `holds::{SnapRevoke, SnapRevokeReason}` and `hv_abi::snap_ctrl::{SnapRevoke, SnapRevokeReason}`.
+    - **`CheckpointStep`:** pairs `lineage_id`, `SendHoldTable` (`FS20`/`FS21`), and `ReleaseTracker` (`FS12`) with `new`, `for_pool` (10% default reserve), and `with_hold_reserve` (for `BootInfo::hold_reserve_blocks`).
+      - `on_snap_doorbell(&mut self, pool, io, timestamp_ns, force) -> Result<CheckpointAck, CheckpointError>`: rejects `VolumeState::Failed` immediately; emits `WS05`-compliant `SnapAck::skipped(lineage_id)` (`txg = 0`, `hold_id = 0`, `root_blkptr = [0; 64]`) without committing or placing a third hold when `MAX_SEND_HOLDS` (`2`) holds are active; otherwise commits via `Pool::commit_txg`, routes `commit.freed` through `ReleaseTracker::release_already_marked_with_hook` with `SendHoldTable` before placing the new hold (so blocks freed by `committed_txg` are never retained by `committed_txg`'s own hold), drains unheld frees up to `committed_txg`, anchors a new hold at `(committed_txg, ub.root_bp)`, and returns the encoded 128-byte wire `SnapAck::committed(...)` (carrying `root_bp.to_bytes()`, which embeds `logical_blake3`, plus `root_logical_blake3` and `commit: Box<TxgCommitResult>` on `CheckpointAck::Committed`). On commit I/O error, volume is latched `Failed` with no hold placed and no false `Committed` ack.
+      - `apply_snap_release` / `apply_snap_release_bytes`: validates wire `SnapRelease` via `hv_abi::snap_ctrl::SnapRelease::decode` (rejecting wrong length, bad tag, invalid outcome, or nonzero reserved bytes with `CheckpointError::Codec`), releases the matching hold through `SendHoldTable::release_hold`, and returns `SnapReleaseApplied::IgnoredUnknownHold` idempotently for valid records naming unknown, stale, duplicate, or already-revoked hold IDs.
+      - `drop_all_on_restart() -> Vec<hv_abi::snap_ctrl::SnapRevoke>`: converts `SendHoldTable::drop_all_with_revokes()` into wire `hv-abi` revocation notices ordered oldest-to-newest.
+    - **Control-ring slot helpers:** `G2pRecord::{Ack, Revoke}`, `encode_g2p_ack_slot`, `encode_g2p_revoke_slot` (zero-padding `[32..128]`), `encode_g2p_slot`, `decode_g2p_slot` (rejecting unknown tags and nonzero padding), `g2p_ring_is_full`, `p2g_ring_is_full`, `write_g2p_slot` (returning `(arena_dma_off, next_head)` for `HvCall::SnapCommitAck`), `read_g2p_slot`, `write_p2g_slot`, and `read_p2g_slot`.
+    - `CheckpointError` (`Txg`, `Hold`, `Release`, `Codec`, `BlkPtr`, `NoCommittedUberblock`, `RingFull`, `RingEmpty`, `RingBufferTooSmall`, with `is_io_error`, `Display`, `core::error::Error`, and `From` impls).
+  - `src/txg.rs` (minimal helper only): added `pub(crate) fn with_allocator_mut` enforcing `ensure_clean()` so `checkpoint.rs` routes frees and releases holds without exposing `&mut PoolAllocator` publicly.
+  - Notes for `FS34`, `CK05`, and `LX17`:
+    - `FS34`: drive full guest checkpoint cycles via `CheckpointStep::for_pool` / `on_snap_doorbell` / `apply_snap_release_bytes`, verifying `SnapAck::decode`, two-hold `Skipped`, hold-protected reads after overwrites, and `drop_all_on_restart`.
+    - `CK05`: decode `G2pRecord` from `SNAP_CTRL_G2P_DATA` via `read_g2p_slot`, pass `ack.root_blkptr` to `BlkPtr::decode` and `snapfs_core::send`, and push `SnapRelease` via `write_p2g_slot`.
+    - `LX17`: initialize `CheckpointStep::with_hold_reserve(lineage_id, boot_info.hold_reserve_blocks, &pool, try_lz4)`, write emitted `G2pRecord`s into `SNAP_CTRL_G2P_DATA` via `write_g2p_slot` (passing the returned `arena_dma_off` to `HvCall::SnapCommitAck`), and drain incoming `SnapRelease` records via `read_p2g_slot` -> `apply_snap_release`.
+  - Unit tests (7 tests in `checkpoint::tests`): `FS21` <-> `hv_abi` `SnapRevoke` wire byte-for-byte parity, normal doorbells (2 holds + 3rd `Skipped` with zero writes/flushes and intact holds), `SnapRelease` draining held blocks and unblocking doorbell #3, duplicate/unknown/malformed `SnapRelease` handling, commit I/O failure poisoning volume with no hold or false ack, `drop_all_on_restart` ordering, and `G2P`/`P2G` control-ring slot round-trip/wrap/padding/bounds checks.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `git diff origin/main -- Cargo.lock` (`+ "hv-abi",` only)
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS23
 

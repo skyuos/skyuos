@@ -1689,6 +1689,14 @@ impl Pool {
             }
         }
     }
+
+    pub(crate) fn with_allocator_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut PoolAllocator) -> R,
+    ) -> Result<R, TxgError> {
+        self.ensure_clean()?;
+        Ok(f(&mut self.allocator))
+    }
 }
 
 pub(crate) enum CommitCheckOutcome {
