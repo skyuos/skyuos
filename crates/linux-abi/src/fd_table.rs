@@ -512,6 +512,26 @@ impl<H> FDTable<H> {
         Ok(self.slot(fd)?.ofd_id)
     }
 
+    /// Returns the live [`OpenFileDesc`] referenced by `ofd_id`, or `None` if all descriptors
+    /// sharing that open file description have been closed.
+    pub fn ofd_by_id(&self, ofd_id: OfdId) -> Option<&OpenFileDesc<H>> {
+        self.ofds
+            .get(ofd_id.0)
+            .and_then(Option::as_ref)
+            .map(|entry| &entry.desc)
+    }
+
+    /// Returns a currently open descriptor number referencing `ofd_id`, if any exists.
+    pub fn find_fd_for_ofd(&self, ofd_id: OfdId) -> Option<i32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(idx, slot)| match slot {
+                Some(s) if s.ofd_id == ofd_id => i32::try_from(idx).ok(),
+                _ => None,
+            })
+    }
+
     /// Returns the number of open descriptors currently sharing `fd`'s open file description.
     pub fn ofd_refcount(&self, fd: i32) -> Result<usize, Errno> {
         let ofd_id = self.slot(fd)?.ofd_id;

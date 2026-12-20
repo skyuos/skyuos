@@ -416,6 +416,19 @@ impl EpollEntry {
     }
 }
 
+/// Composite registration key matching Linux `epoll`'s `(fd, struct file *)` identity.
+type EpollKey = (i32, OfdId);
+
+/// Returns a live descriptor referencing `ofd_id` when its backing [`OfdKind`] still matches
+/// `kind` (preventing confusion across closed and reused FD numbers or recycled OFD slots).
+fn live_fd_for_ofd(fds: &FDTable, ofd_id: OfdId, kind: OfdKind) -> Option<i32> {
+    let ofd = fds.ofd_by_id(ofd_id)?;
+    if ofd.kind != kind {
+        return None;
+    }
+    fds.find_fd_for_ofd(ofd_id)
+}
+
 /// Single `epoll` instance owning an interest map, ready list, and wait queue.
 #[derive(Clone, Debug)]
 pub struct EpollInstance {
@@ -423,9 +436,9 @@ pub struct EpollInstance {
     watcher_id: WatcherId,
     refs: usize,
     wait_queue: WaitQueue,
-    interests: BTreeMap<i32, EpollEntry>,
-    queue_to_fds: BTreeMap<WaitQueueId, Vec<i32>>,
-    ready_list: VecDeque<i32>,
+    interests: BTreeMap<EpollKey, EpollEntry>,
+    queue_to_fds: BTreeMap<WaitQueueId, Vec<EpollKey>>,
+    ready_list: VecDeque<EpollKey>,
 }
 
 impl EpollInstance {
@@ -477,8 +490,16 @@ impl EpollInstance {
     }
 
     /// Borrows a registered interest entry by watched descriptor number.
+    ///
+    /// When a closed descriptor number has been reused while an older registration's `dup`
+    /// remains live, prefer [`Self::entry_for_ofd`] to disambiguate.
     pub fn entry(&self, fd: i32) -> Option<&EpollEntry> {
-        self.interests.get(&fd)
+        self.interests.values().rfind(|entry| entry.fd == fd)
+    }
+
+    /// Borrows a registered interest entry by its exact `(fd, ofd_id)` registration key.
+    pub fn entry_for_ofd(&self, fd: i32, ofd_id: OfdId) -> Option<&EpollEntry> {
+        self.interests.get(&(fd, ofd_id))
     }
 
     /// Iterates over all registered interest entries.
@@ -511,31 +532,31 @@ impl EpollInstance {
         self.refs == 0
     }
 
-    fn enqueue_ready(&mut self, fd: i32, reported: PollEvents) {
-        if let Some(entry) = self.interests.get_mut(&fd) {
+    fn enqueue_ready(&mut self, key: EpollKey, reported: PollEvents) {
+        if let Some(entry) = self.interests.get_mut(&key) {
             entry.pending_events |= reported;
             if !entry.in_ready_list {
                 entry.in_ready_list = true;
-                self.ready_list.push_back(fd);
+                self.ready_list.push_back(key);
             }
         }
     }
 
-    fn remove_from_ready(&mut self, fd: i32) {
-        if let Some(entry) = self.interests.get_mut(&fd) {
+    fn remove_from_ready(&mut self, key: EpollKey) {
+        if let Some(entry) = self.interests.get_mut(&key) {
             entry.in_ready_list = false;
             entry.pending_events = PollEvents::EMPTY;
         }
-        self.ready_list.retain(|&queued| queued != fd);
+        self.ready_list.retain(|&queued| queued != key);
     }
 
     fn union_interest_for_queue(&self, queue_id: WaitQueueId) -> PollEvents {
-        let Some(fds) = self.queue_to_fds.get(&queue_id) else {
+        let Some(keys) = self.queue_to_fds.get(&queue_id) else {
             return PollEvents::EMPTY;
         };
         let mut union = PollEvents::EMPTY;
-        for fd in fds {
-            if let Some(entry) = self.interests.get(fd) {
+        for key in keys {
+            if let Some(entry) = self.interests.get(key) {
                 union |= entry.effective_interest();
             }
         }
@@ -728,12 +749,12 @@ impl EpollTable {
         let ep_ids: Vec<ObjectId> = self.instances.keys().copied().collect();
         let mut removed = 0usize;
         for ep_id in ep_ids {
+            let key = (fd, ofd_id);
             let matches_entry = self
                 .instances
                 .get(&ep_id)
-                .and_then(|inst| inst.interests.get(&fd))
-                .is_some_and(|entry| entry.ofd_id == ofd_id);
-            if matches_entry && self.remove_entry_from_instance(ep_id, fd, None, source) {
+                .is_some_and(|inst| inst.interests.contains_key(&key));
+            if matches_entry && self.remove_entry_from_instance(ep_id, key, None, source) {
                 removed += 1;
             }
         }
@@ -749,19 +770,19 @@ impl EpollTable {
         ofd_id: OfdId,
         source: &mut S,
     ) -> usize {
-        let targets: Vec<(ObjectId, i32)> = self
+        let targets: Vec<(ObjectId, EpollKey)> = self
             .instances
             .iter()
             .flat_map(|(&ep_id, inst)| {
                 inst.interests
-                    .values()
-                    .filter(|e| e.ofd_id == ofd_id)
-                    .map(move |e| (ep_id, e.fd))
+                    .iter()
+                    .filter(|(_, e)| e.ofd_id == ofd_id)
+                    .map(move |(&key, _)| (ep_id, key))
             })
             .collect();
         let mut removed = 0usize;
-        for (ep_id, fd) in targets {
-            if self.remove_entry_from_instance(ep_id, fd, None, source) {
+        for (ep_id, key) in targets {
+            if self.remove_entry_from_instance(ep_id, key, None, source) {
                 removed += 1;
             }
         }
@@ -798,6 +819,7 @@ impl EpollTable {
         let target_ofd = fds.get(fd)?;
         let target_ofd_id = fds.ofd_id(fd)?;
         let target_kind = target_ofd.kind;
+        let key = (fd, target_ofd_id);
 
         // Reject self-monitoring on both identical fd numbers and dup()'d aliases.
         if epfd == fd || target_kind == OfdKind::Epoll(ep_id) {
@@ -806,34 +828,44 @@ impl EpollTable {
 
         match op {
             EPOLL_CTL_DEL => {
-                let Some(existing_ofd) = self
+                let exists = self
                     .instances
                     .get(&ep_id)
-                    .and_then(|inst| inst.interests.get(&fd))
-                    .map(|e| e.ofd_id)
-                else {
-                    return Err(Errno::ENOENT);
-                };
-                if existing_ofd != target_ofd_id {
-                    self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+                    .is_some_and(|inst| inst.interests.contains_key(&key));
+                if !exists {
                     return Err(Errno::ENOENT);
                 }
-                self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+                self.remove_entry_from_instance(ep_id, key, Some(fds), source);
                 Ok(())
             }
             EPOLL_CTL_ADD => {
                 let ev = event.ok_or(Errno::EFAULT)?;
-                if let Some(existing_ofd) = self
+                if self
                     .instances
                     .get(&ep_id)
-                    .and_then(|inst| inst.interests.get(&fd))
-                    .map(|e| e.ofd_id)
+                    .is_some_and(|inst| inst.interests.contains_key(&key))
                 {
-                    if existing_ofd == target_ofd_id {
-                        return Err(Errno::EEXIST);
-                    }
-                    // Prior fd number was closed and reused; detach stale entry cleanly.
-                    self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+                    return Err(Errno::EEXIST);
+                }
+                // Prune any dead entries previously registered under the same numeric `fd` whose
+                // OFD has already closed; keep entries whose OFD stays alive via a `dup`.
+                let dead_keys: Vec<EpollKey> = self
+                    .instances
+                    .get(&ep_id)
+                    .map(|inst| {
+                        inst.interests
+                            .iter()
+                            .filter(|(&(old_fd, old_ofd), entry)| {
+                                old_fd == fd
+                                    && old_ofd != target_ofd_id
+                                    && live_fd_for_ofd(fds, old_ofd, entry.kind).is_none()
+                            })
+                            .map(|(&k, _)| k)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for dead_key in dead_keys {
+                    self.remove_entry_from_instance(ep_id, dead_key, Some(fds), source);
                 }
 
                 let watcher_id = self.instances.get(&ep_id).ok_or(Errno::EINVAL)?.watcher_id;
@@ -887,13 +919,13 @@ impl EpollTable {
                 let reported = live_ready & entry.effective_interest();
                 let mut became_ready = false;
                 if let Some(inst) = self.instances.get_mut(&ep_id) {
-                    inst.interests.insert(fd, entry);
+                    inst.interests.insert(key, entry);
                     let list = inst.queue_to_fds.entry(queue_id).or_default();
-                    if !list.contains(&fd) {
-                        list.push(fd);
+                    if !list.contains(&key) {
+                        list.push(key);
                     }
                     if !reported.is_empty() {
-                        inst.enqueue_ready(fd, reported);
+                        inst.enqueue_ready(key, reported);
                         became_ready = true;
                     }
                 }
@@ -905,17 +937,13 @@ impl EpollTable {
             }
             EPOLL_CTL_MOD => {
                 let ev = event.ok_or(Errno::EFAULT)?;
-                let (watcher_id, existing_ofd, queue_id, target_kind_saved) = {
+                let (watcher_id, queue_id, target_kind_saved) = {
                     let inst = self.instances.get(&ep_id).ok_or(Errno::EINVAL)?;
-                    let Some(entry) = inst.interests.get(&fd) else {
+                    let Some(entry) = inst.interests.get(&key) else {
                         return Err(Errno::ENOENT);
                     };
-                    (inst.watcher_id, entry.ofd_id, entry.queue_id, entry.kind)
+                    (inst.watcher_id, entry.queue_id, entry.kind)
                 };
-                if existing_ofd != target_ofd_id {
-                    self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
-                    return Err(Errno::ENOENT);
-                }
 
                 let live_ready = if let OfdKind::Epoll(child_id) = target_kind_saved {
                     self.instances
@@ -928,7 +956,7 @@ impl EpollTable {
 
                 let (reported, union) = {
                     let inst = self.instances.get_mut(&ep_id).ok_or(Errno::EINVAL)?;
-                    let entry = inst.interests.get_mut(&fd).ok_or(Errno::ENOENT)?;
+                    let entry = inst.interests.get_mut(&key).ok_or(Errno::ENOENT)?;
                     entry.update_from_event(ev);
                     let rep = live_ready & entry.effective_interest();
                     let u = inst.union_interest_for_queue(queue_id);
@@ -946,10 +974,10 @@ impl EpollTable {
                 let mut became_ready = false;
                 if let Some(inst) = self.instances.get_mut(&ep_id) {
                     if !reported.is_empty() {
-                        inst.enqueue_ready(fd, reported);
+                        inst.enqueue_ready(key, reported);
                         became_ready = true;
                     } else {
-                        inst.remove_from_ready(fd);
+                        inst.remove_from_ready(key);
                     }
                 }
                 if became_ready {
@@ -1194,7 +1222,7 @@ impl EpollTable {
 
         while emitted < max_ev && budget > 0 {
             budget -= 1;
-            let Some(fd) = self
+            let Some(key) = self
                 .instances
                 .get_mut(&ep_id)
                 .and_then(|inst| inst.ready_list.pop_front())
@@ -1206,7 +1234,7 @@ impl EpollTable {
                 let Some(inst) = self.instances.get_mut(&ep_id) else {
                     break;
                 };
-                let Some(entry) = inst.interests.get_mut(&fd) else {
+                let Some(entry) = inst.interests.get_mut(&key) else {
                     continue;
                 };
                 entry.in_ready_list = false;
@@ -1216,15 +1244,17 @@ impl EpollTable {
                 *entry
             };
 
-            // Auto-detach stale entries whose descriptor closed or was replaced with a new OFD.
-            if fds.ofd_id(fd) != Ok(snapshot.ofd_id) {
-                self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+            // Keep the interest alive while ANY descriptor still references `snapshot.ofd_id`
+            // (matching Linux `epoll`: closing the registered numeric `fd` while a `dup` remains
+            // open must continue delivering events under the original registered `data`).
+            let Some(live_fd) = live_fd_for_ofd(fds, snapshot.ofd_id, snapshot.kind) else {
+                self.remove_entry_from_instance(ep_id, key, Some(fds), source);
                 continue;
-            }
+            };
 
             let live_ready = if let OfdKind::Epoll(child_id) = snapshot.kind {
                 if !self.instances.contains_key(&child_id) {
-                    self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+                    self.remove_entry_from_instance(ep_id, key, Some(fds), source);
                     continue;
                 }
                 if self.has_live_ready_event(child_id, fds, source, MAX_EPOLL_NESTING_DEPTH) {
@@ -1233,10 +1263,10 @@ impl EpollTable {
                     PollEvents::EMPTY
                 }
             } else {
-                match source.readiness_for_fd(fds, fd) {
+                match source.readiness_for_fd(fds, live_fd) {
                     Ok(ready) => ready,
                     Err(Errno::EBADF) | Err(Errno::EINVAL) => {
-                        self.remove_entry_from_instance(ep_id, fd, Some(fds), source);
+                        self.remove_entry_from_instance(ep_id, key, Some(fds), source);
                         continue;
                     }
                     Err(err) => return Err(err),
@@ -1248,7 +1278,7 @@ impl EpollTable {
                 if let Some(entry) = self
                     .instances
                     .get_mut(&ep_id)
-                    .and_then(|inst| inst.interests.get_mut(&fd))
+                    .and_then(|inst| inst.interests.get_mut(&key))
                 {
                     entry.pending_events = PollEvents::EMPTY;
                 }
@@ -1259,7 +1289,7 @@ impl EpollTable {
             emitted += 1;
 
             if let Some(inst) = self.instances.get_mut(&ep_id) {
-                if let Some(entry) = inst.interests.get_mut(&fd) {
+                if let Some(entry) = inst.interests.get_mut(&key) {
                     if snapshot.oneshot {
                         entry.armed = false;
                         entry.pending_events = PollEvents::EMPTY;
@@ -1269,7 +1299,7 @@ impl EpollTable {
                         entry.pending_events = reported;
                         if !entry.in_ready_list {
                             entry.in_ready_list = true;
-                            inst.ready_list.push_back(fd);
+                            inst.ready_list.push_back(key);
                         }
                     }
                 }
@@ -1289,13 +1319,16 @@ impl EpollTable {
         let Some(inst) = self.instances.get(&ep_id) else {
             return false;
         };
-        for &fd in &inst.ready_list {
-            let Some(entry) = inst.interests.get(&fd) else {
+        for key in &inst.ready_list {
+            let Some(entry) = inst.interests.get(key) else {
                 continue;
             };
-            if !entry.armed || fds.ofd_id(fd) != Ok(entry.ofd_id) {
+            if !entry.armed {
                 continue;
             }
+            let Some(live_fd) = live_fd_for_ofd(fds, entry.ofd_id, entry.kind) else {
+                continue;
+            };
             let ready = if let OfdKind::Epoll(child_id) = entry.kind {
                 if remaining_depth == 0 {
                     false
@@ -1304,7 +1337,7 @@ impl EpollTable {
                 }
             } else {
                 source
-                    .readiness_for_fd(fds, fd)
+                    .readiness_for_fd(fds, live_fd)
                     .is_ok_and(|r| !(r & entry.effective_interest()).is_empty())
             };
             if ready {
@@ -1338,14 +1371,14 @@ impl EpollTable {
                 let mut parent_qid = None;
                 let mut became_ready = false;
                 if let Some(inst) = self.instances.get_mut(&ep_id) {
-                    if let Some(watched_fds) = inst.queue_to_fds.get(&qid).cloned() {
-                        for fd in watched_fds {
-                            let reported = match inst.interests.get(&fd) {
+                    if let Some(watched_keys) = inst.queue_to_fds.get(&qid).cloned() {
+                        for key in watched_keys {
+                            let reported = match inst.interests.get(&key) {
                                 Some(entry) if entry.armed => ev & entry.effective_interest(),
                                 _ => PollEvents::EMPTY,
                             };
                             if !reported.is_empty() {
-                                inst.enqueue_ready(fd, reported);
+                                inst.enqueue_ready(key, reported);
                                 became_ready = true;
                             }
                         }
@@ -1415,15 +1448,15 @@ impl EpollTable {
         // Remove this instance from any parent nested epoll instances monitoring it.
         if let Some(parent_ep_ids) = self.queue_to_epolls.remove(&own_qid) {
             for parent_id in parent_ep_ids {
-                let fds_to_remove: Vec<i32> = self
+                let keys_to_remove: Vec<EpollKey> = self
                     .instances
                     .get(&parent_id)
                     .and_then(|parent| parent.queue_to_fds.get(&own_qid).cloned())
                     .unwrap_or_default();
-                for fd in fds_to_remove {
+                for key in keys_to_remove {
                     if let Some(parent) = self.instances.get_mut(&parent_id) {
-                        parent.remove_from_ready(fd);
-                        parent.interests.remove(&fd);
+                        parent.remove_from_ready(key);
+                        parent.interests.remove(&key);
                     }
                 }
                 if let Some(parent) = self.instances.get_mut(&parent_id) {
@@ -1438,27 +1471,30 @@ impl EpollTable {
     fn remove_entry_from_instance<S: EpollSource + ?Sized>(
         &mut self,
         ep_id: ObjectId,
-        fd: i32,
+        key: EpollKey,
         fds: Option<&FDTable>,
         source: &mut S,
     ) -> bool {
-        let (watcher_id, queue_id, queue_now_empty, remaining_union, remaining_fd) = {
+        let (watcher_id, queue_id, queue_now_empty, remaining_union, remaining_entry) = {
             let Some(inst) = self.instances.get_mut(&ep_id) else {
                 return false;
             };
-            let Some(removed) = inst.interests.remove(&fd) else {
+            let Some(removed) = inst.interests.remove(&key) else {
                 return false;
             };
-            inst.ready_list.retain(|&queued| queued != fd);
+            inst.ready_list.retain(|&queued| queued != key);
             let mut empty = false;
-            let mut rem_fd = None;
+            let mut rem_entry = None;
             if let Some(list) = inst.queue_to_fds.get_mut(&removed.queue_id) {
-                list.retain(|&item| item != fd);
+                list.retain(|&item| item != key);
                 if list.is_empty() {
                     inst.queue_to_fds.remove(&removed.queue_id);
                     empty = true;
                 } else {
-                    rem_fd = list.first().copied();
+                    rem_entry = list
+                        .first()
+                        .and_then(|k| inst.interests.get(k))
+                        .map(|e| (e.ofd_id, e.kind));
                 }
             } else {
                 empty = true;
@@ -1468,7 +1504,7 @@ impl EpollTable {
             } else {
                 inst.union_interest_for_queue(removed.queue_id)
             };
-            (inst.watcher_id, removed.queue_id, empty, union, rem_fd)
+            (inst.watcher_id, removed.queue_id, empty, union, rem_entry)
         };
 
         if queue_now_empty {
@@ -1485,8 +1521,10 @@ impl EpollTable {
                     break;
                 }
             }
-        } else if let (Some(fd_table), Some(rfd)) = (fds, remaining_fd) {
-            let _ = source.attach_watcher(fd_table, rfd, watcher_id, remaining_union);
+        } else if let (Some(fd_table), Some((rem_ofd, rem_kind))) = (fds, remaining_entry) {
+            if let Some(rfd) = live_fd_for_ofd(fd_table, rem_ofd, rem_kind) {
+                let _ = source.attach_watcher(fd_table, rfd, watcher_id, remaining_union);
+            }
         }
 
         true
@@ -2360,8 +2398,19 @@ mod tests {
         pipes
             .write_fd_and_wake_with_hook(&fds, wfd, b"hi", &mut sched, &mut epolls)
             .unwrap();
-        assert!(fds.close(rfd_dup).is_ok());
+        // Closing rfd_dup while rfd still shares the OFD must keep delivering events under data=9.
+        assert!(fds.close(rfd_dup).unwrap().is_none());
         let mut out = [EpollEvent::default(); 2];
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd2, &mut out, 2, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(1))
+        );
+        assert_eq!(out[0].data, 9);
+        assert_ne!(out[0].events & EPOLLIN, 0);
+
+        // Closing the last descriptor (rfd) drops the OFD and auto-detaches on the next epoll_pwait.
+        assert!(fds.close(rfd).unwrap().is_some());
         assert_eq!(
             epolls
                 .epoll_pwait(&mut frame, &fds, &mut sched, epfd2, &mut out, 2, 0, None, &mut pipes),
@@ -2445,5 +2494,104 @@ mod tests {
             Ok(EpollWaitOutcome::Ready(1))
         );
         assert_eq!(out[0], EpollEvent::new(EPOLLIN, 1));
+    }
+
+    #[test]
+    fn epoll_dup_survives_closing_registered_fd_and_detaches_on_last_close() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::default();
+        let mut fds = FDTable::new(16);
+        let mut pipes = PipeTable::new();
+        let mut epolls = EpollTable::new();
+
+        let epfd = epolls.epoll_create1(&mut fds, 0).unwrap();
+        let OfdKind::Epoll(ep_id) = fds.get(epfd).unwrap().kind else {
+            panic!("expected epoll OFD");
+        };
+        let [rfd, wfd] = pipes.pipe2(&mut fds, O_NONBLOCK).unwrap();
+        let orig_ofd = fds.ofd_id(rfd).unwrap();
+
+        epolls
+            .epoll_ctl(
+                &fds,
+                epfd,
+                EPOLL_CTL_ADD,
+                rfd,
+                Some(EpollEvent::new(EPOLLIN, 0x1234)),
+                &mut pipes,
+            )
+            .unwrap();
+
+        // Duplicate rfd and close the originally registered numeric descriptor slot.
+        let rfd_dup = fds.dup(rfd).unwrap();
+        assert!(fds.close(rfd).unwrap().is_none());
+
+        // Readiness must still fire under the originally registered data token (0x1234).
+        pipes
+            .write_fd_and_wake_with_hook(&fds, wfd, b"alive", &mut sched, &mut epolls)
+            .unwrap();
+        let mut out = [EpollEvent::default(); 4];
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 4, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(1))
+        );
+        assert_eq!(out[0], EpollEvent::new(EPOLLIN, 0x1234));
+
+        // Reuse the exact numeric fd slot with a brand-new pipe and register it too.
+        let [r_reused, w_reused] = pipes.pipe2(&mut fds, O_NONBLOCK).unwrap();
+        assert_eq!(r_reused, rfd);
+        let reused_ofd = fds.ofd_id(r_reused).unwrap();
+        assert_ne!(reused_ofd, orig_ofd);
+
+        epolls
+            .epoll_ctl(
+                &fds,
+                epfd,
+                EPOLL_CTL_ADD,
+                r_reused,
+                Some(EpollEvent::new(EPOLLIN, 0x5678)),
+                &mut pipes,
+            )
+            .unwrap();
+        pipes
+            .write_fd_and_wake_with_hook(&fds, w_reused, b"new", &mut sched, &mut epolls)
+            .unwrap();
+
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 4, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(2))
+        );
+        let seen: Vec<u64> = out[..2].iter().map(|e| e.data).collect();
+        assert_eq!(seen, vec![0x1234, 0x5678]);
+
+        // Closing the last duplicate (rfd_dup) detaches only the original OFD interest.
+        assert!(fds.close(rfd_dup).unwrap().is_some());
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 4, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(1))
+        );
+        assert_eq!(out[0], EpollEvent::new(EPOLLIN, 0x5678));
+        assert!(epolls
+            .get(ep_id)
+            .unwrap()
+            .entry_for_ofd(rfd, orig_ofd)
+            .is_none());
+        assert!(epolls
+            .get(ep_id)
+            .unwrap()
+            .entry_for_ofd(r_reused, reused_ofd)
+            .is_some());
+
+        // Closing the reused pipe detaches its watcher as well.
+        assert!(fds.close(r_reused).unwrap().is_some());
+        assert_eq!(
+            epolls
+                .epoll_pwait(&mut frame, &fds, &mut sched, epfd, &mut out, 4, 0, None, &mut pipes),
+            Ok(EpollWaitOutcome::Ready(0))
+        );
+        assert_eq!(epolls.watched_queue_count(), 0);
     }
 }
