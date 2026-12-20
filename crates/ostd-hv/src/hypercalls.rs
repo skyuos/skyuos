@@ -10,30 +10,29 @@
 //! For [`hv_run_user_asid`], `RAX == HvStatus::Ok` **must** be verified before decoding
 //! [`UserExitInfo`] from `[RDI, RSI, RDX]`, because `UserExitReason::Syscall == 0`.
 
-use hv_abi::{HvCall, HvCallNumber, HvStatus, MmuProgress, ProtFlags, UserExitInfo};
+use hv_abi::{HvCall, HvStatus, MmuProgress, ProtFlags, UserExitInfo};
 
-/// Invokes a raw agent hypercall (`0..=7`) via x86-64 `SYSCALL`.
+/// Invokes a raw hypercall via x86-64 `SYSCALL`.
 ///
-/// Takes input registers `[rax, rdi, rsi, rdx, r10]` and returns output registers
-/// `[rax, rdx, rsi, rdi]`. Call numbers outside `0..=7` are rejected locally with
-/// `[HvStatus::Enosys, 0, 0, 0]` without issuing `SYSCALL`.
+/// Takes input registers `[rax, rdi, rsi, rdx, r10]` and returns `cvm-hv`'s actual
+/// output registers `[rax, rdx, rsi, rdi]` without locally filtering `RAX`. The
+/// 8 typed wrappers (`hv_mmu_map`..`hv_snap_commit_ack`) emit only `HvCallNumber`
+/// (`0..=7`) via [`HvCall::to_raw_regs`]; leaving `raw_hypercall` unguarded lets
+/// conformance suites such as `HV30` verify that `cvm-hv` itself rejects unknown
+/// numbers and Partition 0 calls (`0x0100..=0x0106`) from agent partitions.
 ///
 /// Callers must check `out[0]` (`RAX == HvStatus::Ok as u64`) before interpreting
 /// `out[1..=3]` as [`UserExitInfo`] on `RunUserAsid`, since `UserExitReason::Syscall == 0`.
 ///
 /// # Safety
 ///
-/// `regs` must represent a valid agent hypercall invocation whose GPA and DMA arena
-/// arguments do not violate Rust aliasing or memory safety invariants (for example,
+/// `regs` must represent a hypercall invocation whose GPA and DMA arena arguments
+/// do not violate Rust aliasing or memory safety invariants (for example,
 /// `RunUserAsid`'s `regs_gpa` must point to a valid, aligned, exclusively owned
 /// 160-byte [`hv_abi::UserRegs`] frame that `cvm-hv` may update in place).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline(never)]
 pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
-    if HvCallNumber::try_from(regs[0]).is_err() {
-        return [HvStatus::Enosys.as_u64(), 0, 0, 0];
-    }
-
     let mut rax = regs[0];
     let mut rdi = regs[1];
     let mut rsi = regs[2];
@@ -65,15 +64,14 @@ pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
 
 /// Host stub for [`raw_hypercall`].
 ///
-/// Enforces [`HvCallNumber`] (`0..=7`) and returns `[HvStatus::Enosys, 0, 0, 0]` so
-/// host builds, `clippy`, and unit tests run without executing `SYSCALL`.
+/// Returns `[HvStatus::Enosys, 0, 0, 0]` so host builds, `clippy`, and unit tests
+/// run without executing `SYSCALL`.
 ///
 /// # Safety
 ///
 /// Same contract as the bare-metal `x86_64-unknown-none` implementation.
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
-    let _ = HvCallNumber::try_from(regs[0]);
+pub unsafe fn raw_hypercall(_regs: [u64; 5]) -> [u64; 4] {
     [HvStatus::Enosys.as_u64(), 0, 0, 0]
 }
 
@@ -223,7 +221,7 @@ pub fn hv_snap_commit_ack(ack_dma_off: u32) -> Result<(), HvStatus> {
 
 #[cfg(test)]
 mod tests {
-    use hv_abi::{UserExitReason, PAGE_SIZE};
+    use hv_abi::{HvCallNumber, UserExitReason, PAGE_SIZE};
 
     use super::*;
 
@@ -236,6 +234,43 @@ mod tests {
         for bad in [8u64, 0x0100, 0x0106, u64::MAX] {
             let out = unsafe { raw_hypercall([bad, 1, 2, 3, 4]) };
             assert_eq!(out, [HvStatus::Enosys.as_u64(), 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn typed_calls_emit_only_agent_call_numbers() {
+        let all = [
+            HvCall::MmuMap {
+                asid: 1,
+                vaddr: 0x1000,
+                gpa: 0x2000,
+                prot: ProtFlags::READ,
+            },
+            HvCall::MmuUnmap {
+                asid: 1,
+                vaddr: 0x1000,
+                len: PAGE_SIZE,
+            },
+            HvCall::MmuBatch {
+                asid: 1,
+                batch_dma_off: 0,
+                count: 1,
+            },
+            HvCall::RunUserAsid {
+                asid: 1,
+                regs_gpa: 0x2000,
+            },
+            HvCall::DmaNotify { dev_queue_mask: 1 },
+            HvCall::SetTimer { deadline_ns: 42 },
+            HvCall::PollOrHalt,
+            HvCall::SnapCommitAck {
+                ack_dma_off: 0x2000,
+            },
+        ];
+        for (idx, call) in all.iter().enumerate() {
+            let raw = call.to_raw_regs();
+            assert_eq!(raw[0], idx as u64);
+            assert!(HvCallNumber::try_from(raw[0]).is_ok());
         }
     }
 
