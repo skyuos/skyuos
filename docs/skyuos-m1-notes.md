@@ -411,7 +411,28 @@ _Pending._
 
 ## FS26
 
-_Pending._
+- Branch: `gemini/FS26-recv`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched; plus `crates/snapfs-sim/tests/recv_crash.rs`):
+  - `src/recv.rs` (exported and re-exported from `src/lib.rs`):
+    - Public API for `FS27`: `recv_bytes`, `recv_bytes_with_tracker`, `recv_stream`, `recv_stream_with_tracker`, `RecvOptions` (`full`, `incremental`, `current_base`, `root_dir_id`, `try_lz4`, `timestamp_ns`), `RecvSummary` (`local_commit_txg` — always the receiver's local TXG, never `sender_txg`; `root_logical_blake3`, `root_dir_id`, counts, `commit: TxgCommitResult`, `enqueued_frees`), and `RecvError` (`is_io_error`, `Display`, `core::error::Error`, `From`).
+    - Header & base checks before mutating pool state (and before decoding the payload body in `recv_bytes`): incremental streams require both `opts.current_base == Some(base.manifest_id)` (`BaseManifestMismatch`) and `pool.objset().root().logical_blake3() == base.root_logical` (`BaseDigestMismatch`). Full streams use full-replace semantics (freeing existing user objects and clearing meta-dnode attrs inside the same atomic TXG). Rejects `DirtyPool` and `VolumeState::Failed`.
+    - Applies `OBJECT`, `FREEOBJECTS`, `WRITE`, and `FREE` records through the normal CoW write path in **one single local TXG** (batching up to 64 consecutive `WRITE`s per object via `write_object_blocks`):
+      - `OBJECT` with `replace = true` frees any existing object in that slot first, then creates the new object with a fresh monotonic generation.
+      - `OBJECT` with `replace = false` frees every block past `ceil(size / 4096)` via `truncate_object` **and** every block at or beyond `64^(nlevels - 1)` via `punch_hole` (closing the §6.3 height-collapse counterexample even when `size` is unchanged), then updates metadata attrs while preserving local generation.
+      - `OBJECT` for `ObjectId::META_DNODE` frees every object at or beyond `min(64^(nlevels - 1), ceil(size / 4096)) * DNODES_PER_BLOCK` (or all user objects when `replace = true`) and updates meta-dnode attrs.
+      - `FREEOBJECTS` skips reserved `META_DNODE` and walks only live on-disk/staged IDs in range so huge counts finish immediately; `FREE` on `META_DNODE` frees live user objects in `[first_block * 16, (first_block + count) * 16)`.
+    - Note for `FS27`: `FS23` `StreamHeader` omits `root_dir_id` while `ObjSetRoot::logical_blake3` hashes it; pass `Some(send_summary.root_dir_id)` in `RecvOptions::root_dir_id` when receiving a dataset with a nonzero `root_dir_id`.
+  - Minimal `pub(crate)` hooks:
+    - `src/objset.rs`: `DnodeAttrs`, `pending_meta_attrs` (tracked in `has_dirty`/`discard_dirty`/`flush`), `set_meta_dnode_attrs`, `set_root_dir_id_checked`, `create_object_at`, and iterative range-pruned `live_object_ids_in_range`.
+    - `src/txg.rs`: `CommitCheckOutcome`, `PoolTxSnapshot`, `has_uncommitted_dataset_changes`, `objset_mut`, `objset_and_cache_mut`, `check_txg_ready`, `snapshot_tx`/`restore_tx` (with cache invalidation of rolled-back allocations), `update_dnode_checked`, and `commit_txg_checked` verifying `objset_commit.root.logical_blake3()` against `header.target_root_logical` **before** persisting `alloc_tree`, issuing Barrier #1 `FLUSH`, or writing any uberblock.
+  - Tests: 9 unit tests in `recv::tests` (full `send_full -> recv` round-trip with local TXG != `sender_txg` + full-replace empty stream, incremental base `ManifestId` & digest mismatch rejection, §6.3 height-collapse counterexample freeing indirect + block 10 via `ReleaseTracker`, in-place `size` shrink + partial-tail zeroing, meta-dnode truncation + `FREEOBJECTS` incl. slot 0 & huge count, replace-then-digest-mismatch rollback leaving old root/allocator/tracker intact with zero flushes, crash/I/O fault at every write & flush boundary poisoning volume and recovering old root, validation errors + `Display`, and `FREE` on `META_DNODE`/hole-root + mid-stream rollback) plus `crates/snapfs-sim/tests/recv_crash.rs` (`SimBlockDev` `DropAll`/`KeepAll` boundary enumeration, flush failures before Barrier #2, and replace-then-digest-mismatch rollback).
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo test -p snapfs-sim`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS27
 

@@ -652,6 +652,62 @@ pub struct ObjSetCommit {
     pub allocated: Vec<BlkPtr>,
 }
 
+/// Attribute fields carried by [`StreamRecord::Object`](crate::StreamRecord::Object)
+/// and preserved verbatim in the dnode's logical digest projection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DnodeAttrs {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub flags: u32,
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+}
+
+impl DnodeAttrs {
+    #[inline]
+    pub const fn zero() -> Self {
+        Self {
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            nlink: 0,
+            flags: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn from_dnode(dnode: &Dnode) -> Self {
+        Self {
+            mode: dnode.mode,
+            uid: dnode.uid,
+            gid: dnode.gid,
+            nlink: dnode.nlink,
+            flags: dnode.flags,
+            atime_ns: dnode.atime_ns,
+            mtime_ns: dnode.mtime_ns,
+            ctime_ns: dnode.ctime_ns,
+        }
+    }
+
+    #[inline]
+    pub fn apply_to(&self, dnode: &mut Dnode) {
+        dnode.mode = self.mode;
+        dnode.uid = self.uid;
+        dnode.gid = self.gid;
+        dnode.nlink = self.nlink;
+        dnode.flags = self.flags;
+        dnode.atime_ns = self.atime_ns;
+        dnode.mtime_ns = self.mtime_ns;
+        dnode.ctime_ns = self.ctime_ns;
+    }
+}
+
 /// Active object set managing the [`ObjSetRoot`], meta-dnode object array,
 /// generation-checked handles, and uncommitted dirty slot staging.
 #[derive(Clone, Debug)]
@@ -666,6 +722,7 @@ pub struct ObjSet {
     pending_next_object_id: u64,
     pending_next_generation: u64,
     pending_object_count: u64,
+    pending_meta_attrs: DnodeAttrs,
 }
 
 impl Default for ObjSet {
@@ -686,6 +743,7 @@ impl ObjSet {
             pending_next_object_id: root.next_object_id,
             pending_next_generation: root.next_generation,
             pending_object_count: root.object_count,
+            pending_meta_attrs: DnodeAttrs::from_dnode(&root.meta_dnode),
             root,
             root_bp: BlkPtr::hole(),
             dirty_slots: BTreeMap::new(),
@@ -758,6 +816,7 @@ impl ObjSet {
             pending_next_object_id: root.next_object_id,
             pending_next_generation: root.next_generation,
             pending_object_count: root.object_count,
+            pending_meta_attrs: DnodeAttrs::from_dnode(&root.meta_dnode),
             root,
             root_bp: *root_bp,
             dirty_slots: BTreeMap::new(),
@@ -823,6 +882,7 @@ impl ObjSet {
             || self.pending_next_object_id != self.root.next_object_id
             || self.pending_next_generation != self.root.next_generation
             || self.pending_object_count != self.root.object_count
+            || self.pending_meta_attrs != DnodeAttrs::from_dnode(&self.root.meta_dnode)
     }
 
     /// Discards all uncommitted staged mutations and resets pending metadata
@@ -836,6 +896,7 @@ impl ObjSet {
         self.pending_next_object_id = self.root.next_object_id;
         self.pending_next_generation = self.root.next_generation;
         self.pending_object_count = self.root.object_count;
+        self.pending_meta_attrs = DnodeAttrs::from_dnode(&self.root.meta_dnode);
     }
 
     /// Reads the current (staged or on-disk) [`Dnode`] for `id`, returning
@@ -1265,6 +1326,8 @@ impl ObjSet {
             self.pending_next_object_id
         };
 
+        self.pending_meta_attrs.apply_to(&mut next_meta_dnode);
+
         let new_root = ObjSetRoot {
             flags: 0,
             root_dir_id: self.pending_root_dir_id,
@@ -1429,6 +1492,206 @@ impl ObjSet {
             self.free_scan_done = true;
         }
         Ok(())
+    }
+
+    /// Stages updated metadata attributes for the meta-dnode (`OBJECT` with
+    /// `id == ObjectId::META_DNODE`).
+    #[inline]
+    pub(crate) fn set_meta_dnode_attrs(&mut self, attrs: DnodeAttrs) {
+        self.pending_meta_attrs = attrs;
+    }
+
+    /// Sets `pending_root_dir_id` to `ObjectId::META_DNODE` (unset) or to a
+    /// verified live [`ObjectType::Directory`] object ID.
+    pub(crate) fn set_root_dir_id_checked<D: BlockIo>(
+        &mut self,
+        id: ObjectId,
+        io: &mut D,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+    ) -> Result<(), ObjSetError> {
+        if id.is_meta_dnode() {
+            self.pending_root_dir_id = ObjectId::META_DNODE;
+            return Ok(());
+        }
+        let dnode = self.get_dnode(id, io, cache, layout)?;
+        if dnode.obj_type != ObjectType::Directory {
+            return Err(ObjSetError::RootDirNotDirectory(id));
+        }
+        self.pending_root_dir_id = id;
+        Ok(())
+    }
+
+    /// Creates a new user object in the exact free slot `id` with a fresh
+    /// strictly monotonic generation number (used by `recv` for `replace: true`).
+    ///
+    /// Callers must free any previously live object in `id` before invoking
+    /// this method.
+    pub(crate) fn create_object_at(
+        &mut self,
+        id: ObjectId,
+        obj_type: ObjectType,
+        attrs: DnodeAttrs,
+        size: u64,
+    ) -> Result<ObjHandle, ObjSetError> {
+        if id.is_meta_dnode() {
+            return Err(ObjSetError::MetaDnodeReserved);
+        }
+        if id.get() >= MAX_OBJECT_COUNT {
+            return Err(ObjSetError::ObjectIdOverflow);
+        }
+        if !is_user_object_type(obj_type) {
+            return Err(ObjSetError::InvalidObjectType(obj_type));
+        }
+
+        let generation = self.pending_next_generation;
+        let next_generation = generation
+            .checked_add(1)
+            .ok_or(ObjSetError::GenerationOverflow)?;
+        let next_count = self
+            .pending_object_count
+            .checked_add(1)
+            .ok_or(ObjSetError::ObjectCountOverflow)?;
+        let next_obj_id = id
+            .get()
+            .checked_add(1)
+            .ok_or(ObjSetError::ObjectIdOverflow)?
+            .max(self.pending_next_object_id);
+
+        let mut dnode = Dnode {
+            obj_type,
+            nlevels: 1,
+            mode: 0,
+            size,
+            generation,
+            uid: 0,
+            gid: 0,
+            nlink: 0,
+            flags: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            root_bp: BlkPtr::hole(),
+            used_blocks: 0,
+        };
+        attrs.apply_to(&mut dnode);
+        dnode.validate()?;
+
+        self.dirty_slots.insert(id, dnode);
+        self.free_ids.remove(&id);
+        self.pending_next_object_id = next_obj_id;
+        self.pending_next_generation = next_generation;
+        self.pending_object_count = next_count;
+        Ok(ObjHandle::new(id, generation))
+    }
+
+    /// Returns all live user [`ObjectId`]s within `[start, end_exclusive)` in
+    /// strictly ascending order, consulting both staged `dirty_slots` and the
+    /// committed on-disk meta-dnode while pruning sparse hole and out-of-range
+    /// subtrees.
+    pub(crate) fn live_object_ids_in_range<D: BlockIo>(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        io: &mut D,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+    ) -> Result<Vec<ObjectId>, ObjSetError> {
+        let lo = start.max(1);
+        let hi = end_exclusive.min(MAX_OBJECT_COUNT);
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+
+        let mut ids = BTreeSet::new();
+        let start_block = lo / DNODES_PER_BLOCK as u64;
+        let end_block = hi.div_ceil(DNODES_PER_BLOCK as u64);
+
+        if !self.root.meta_dnode.root_bp.is_hole() {
+            let meta = &self.root.meta_dnode;
+            meta.validate()?;
+            let span = max_blocks_for_nlevels(meta.nlevels)?;
+            let clamped_end_block = end_block.min(span);
+            if start_block < clamped_end_block {
+                let mut stack: Vec<(u8, u64, BlkPtr)> = Vec::new();
+                stack.push((meta.nlevels - 1, 0, meta.root_bp));
+
+                let mut buf = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
+                let mut scratch = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
+                let expected_type = ObjectType::MetaDnode.as_u8();
+
+                while let Some((level, base_block, bp)) = stack.pop() {
+                    if bp.is_hole() {
+                        continue;
+                    }
+                    if !layout.is_data_block(bp.offset_blocks) {
+                        return Err(ObjSetError::OutOfDataRegion(bp.offset_blocks));
+                    }
+                    if bp.level != level {
+                        return Err(ObjSetError::Tree(TreeError::UnexpectedLevel {
+                            expected: level,
+                            found: bp.level,
+                        }));
+                    }
+                    if bp.obj_type != expected_type {
+                        return Err(ObjSetError::Tree(TreeError::UnexpectedObjectType {
+                            expected: expected_type,
+                            found: bp.obj_type,
+                        }));
+                    }
+
+                    let parent_txg = bp.birth_txg;
+                    read_verified_block(io, cache, layout, &bp, &mut buf, &mut scratch)?;
+
+                    if level == 0 {
+                        let dnodes = decode_dnode_block(&buf)?;
+                        let base_id = base_block
+                            .checked_mul(DNODES_PER_BLOCK as u64)
+                            .ok_or(ObjSetError::ObjectIdOverflow)?;
+                        for (slot_idx, dnode) in dnodes.iter().enumerate() {
+                            let raw_id = base_id + slot_idx as u64;
+                            if raw_id < lo || raw_id >= hi {
+                                continue;
+                            }
+                            let id = ObjectId::new(raw_id);
+                            if !self.dirty_slots.contains_key(&id) && !dnode.is_free() {
+                                ids.insert(id);
+                            }
+                        }
+                    } else {
+                        let child_span = 1u64 << (6 * (level - 1) as u32);
+                        let (slots, _) = buf.as_chunks::<BLKPTR_LEN>();
+                        // Push in reverse so pops visit blocks in ascending order.
+                        for (slot_idx, slot_bytes) in slots.iter().enumerate().rev() {
+                            let child_base = base_block + (slot_idx as u64) * child_span;
+                            let child_end = child_base.saturating_add(child_span);
+                            if child_end <= start_block || child_base >= clamped_end_block {
+                                continue;
+                            }
+                            let child = BlkPtr::decode(slot_bytes)?;
+                            if child.is_hole() {
+                                continue;
+                            }
+                            if child.birth_txg > parent_txg {
+                                return Err(ObjSetError::ChildBirthTxgAfterParent {
+                                    parent: parent_txg,
+                                    child: child.birth_txg,
+                                });
+                            }
+                            stack.push((level - 1, child_base, child));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (&id, &dnode) in self.dirty_slots.range(ObjectId::new(lo)..ObjectId::new(hi)) {
+            if !dnode.is_free() {
+                ids.insert(id);
+            }
+        }
+
+        Ok(ids.into_iter().collect())
     }
 }
 
