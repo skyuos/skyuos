@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod alloc_tree;
+pub mod base_record;
 pub mod blkptr;
 pub mod block_io;
 pub mod cache;
@@ -33,6 +34,11 @@ pub use alloc_tree::{
     decode_alloc_leaf, encode_alloc_leaf, total_tree_blocks, AllocError, Extent, PoolAllocator,
     ALLOC_LEAF_HEADER_LEN, ALLOC_LEAF_MAGIC, ALLOC_LEAF_VERSION, EXTENT_ENTRY_LEN,
     MAX_ALLOC_TREE_LEVEL, MAX_EXTENTS_PER_LEAF,
+};
+pub use base_record::{
+    recv_bytes_with_base, recv_bytes_with_base_and_tracker, recv_stream_with_base,
+    recv_stream_with_base_and_tracker, send_incremental_with_base, AgentBaseState, BaseRecord,
+    BaseRecordError, BaseRecordTable, BaseRecvError, BaseSendError, LineageId,
 };
 
 pub use blkptr::{
