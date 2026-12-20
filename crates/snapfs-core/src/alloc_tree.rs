@@ -7,17 +7,21 @@
 //! `level = 0..=4`) rooted at `Uberblock::alloc_tree_bp`. A sparse hole root
 //! ([`BlkPtr::hole`]) represents an empty free list (pool 100% allocated).
 //!
-//! Each leaf block (`level = 0`, 4,096 bytes, little-endian) stores up to
-//! [`MAX_EXTENTS_PER_LEAF`] (254) sorted, non-overlapping, non-adjacent free
-//! extents:
+//! Each leaf block (`level = 0`, 4,096 bytes, little-endian) stores `1..=254`
+//! (`entry_count` in `0..=254` at the raw codec level; non-empty in any
+//! non-hole on-disk tree) sorted, non-overlapping, non-adjacent free extents:
 //!
 //! | Offset | Size | Field | Encoding |
 //! | :--- | :--- | :--- | :--- |
 //! | `0` | `8` | `magic` | `*b"SKYUEX01"` |
 //! | `8` | `4` | `version` | `u32` LE (`1`) |
-//! | `12` | `4` | `entry_count` | `u32` LE (`0..=254`) |
+//! | `12` | `4` | `entry_count` | `u32` LE (`0..=254`; `>= 1` in non-hole trees) |
 //! | `16` | `16` | `reserved` | zero |
 //! | `32` | `4064` | `extents` | `entry_count` pairs of `(start_block: u64, len_blocks: u64)` LE; trailing slots zero |
+//!
+//! Multi-leaf trees permit non-full leaves (`1 <= entry_count <= 254`) so
+//! [`PoolAllocator::persist`] always has a fixed point across fan-out
+//! boundaries (for example, 256 isolated 1-block extents).
 //!
 //! Both leaf and indirect blocks are encoded via [`crate::codec`] and verified
 //! with full `phys_blake3` checking via [`decode_from_io_block`] on load.
@@ -38,6 +42,7 @@
 //! (e.g., `DeferredFree` or `HeldForSend` per §6.2) but must not be reused until
 //! released via [`PoolAllocator::make_allocatable`].
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -210,6 +215,18 @@ pub enum AllocError {
     },
     /// Non-hole indirect block contained only sparse hole pointers.
     EmptyIndirectBlock,
+    /// Non-hole tree referenced a leaf block with `entry_count == 0`.
+    EmptyLeafBlock,
+    /// Two tree pointer slots referenced the same physical block offset.
+    DuplicateTreeNode {
+        /// Duplicated block offset.
+        block: BlockId,
+    },
+    /// A live `alloc_tree` node block also appeared inside the loaded free extents.
+    TreeNodeMarkedFree {
+        /// Tree node block offset incorrectly listed as free.
+        block: BlockId,
+    },
     /// Sparse hole `BlkPtr` contained nonzero fields.
     NonCanonicalHole,
     /// [`PoolLayout`] did not match the allocator's bounds or `BlockIo::num_blocks()`.
@@ -299,6 +316,17 @@ impl fmt::Display for AllocError {
             Self::EmptyIndirectBlock => {
                 f.write_str("non-canonical alloc_tree indirect block contains only holes")
             }
+            Self::EmptyLeafBlock => {
+                f.write_str("non-canonical alloc_tree leaf block contains zero extents")
+            }
+            Self::DuplicateTreeNode { block } => {
+                write!(f, "duplicate alloc_tree node block {}", block.get())
+            }
+            Self::TreeNodeMarkedFree { block } => write!(
+                f,
+                "live alloc_tree node block {} overlaps free extents",
+                block.get()
+            ),
             Self::NonCanonicalHole => {
                 f.write_str("sparse hole BlkPtr in alloc_tree contains nonzero fields")
             }
@@ -481,14 +509,18 @@ pub fn decode_alloc_leaf(block: &[u8; BLOCK_SIZE]) -> Result<Vec<Extent>, AllocE
     Ok(extents)
 }
 
+/// Maximum number of leaves addressable by a level-[`MAX_ALLOC_TREE_LEVEL`]
+/// fan-out-64 `alloc_tree` (`64^4 = 16,777,216`).
+const MAX_ALLOC_TREE_LEAVES: usize = BLKPTRS_PER_INDIRECT.pow(MAX_ALLOC_TREE_LEVEL as u32);
+
 /// Computes the exact number of 4 KiB blocks (leaves + indirect nodes) required
-/// to persist `extent_count` extents in a fan-out-64 `alloc_tree`.
-pub fn total_tree_blocks(extent_count: usize) -> Result<usize, AllocError> {
-    if extent_count == 0 {
+/// for a fan-out-64 `alloc_tree` with `leaf_count` non-empty leaves.
+fn tree_blocks_for_leaves(leaf_count: usize) -> Result<usize, AllocError> {
+    if leaf_count == 0 {
         return Ok(0);
     }
-    let mut level_nodes = extent_count.div_ceil(MAX_EXTENTS_PER_LEAF);
-    let mut total = level_nodes;
+    let mut level_nodes = leaf_count;
+    let mut total = leaf_count;
     let mut level: u8 = 0;
 
     while level_nodes > 1 {
@@ -503,6 +535,79 @@ pub fn total_tree_blocks(extent_count: usize) -> Result<usize, AllocError> {
     }
 
     Ok(total)
+}
+
+/// Computes the minimum number of 4 KiB blocks (leaves + indirect nodes)
+/// required to persist `extent_count` extents in a fan-out-64 `alloc_tree`.
+pub fn total_tree_blocks(extent_count: usize) -> Result<usize, AllocError> {
+    if extent_count == 0 {
+        return Ok(0);
+    }
+    tree_blocks_for_leaves(extent_count.div_ceil(MAX_EXTENTS_PER_LEAF))
+}
+
+/// Finds the unique non-empty leaf count `L` in
+/// `[ceil(extent_count / 254), extent_count]` whose fan-out-64 tree uses
+/// exactly `reserved_blocks` blocks, or `Ok(None)` if no such `L` exists.
+fn find_leaf_count_for_blocks(
+    extent_count: usize,
+    reserved_blocks: usize,
+) -> Result<Option<usize>, AllocError> {
+    if extent_count == 0 {
+        return Ok((reserved_blocks == 0).then_some(0));
+    }
+    let min_leaves = extent_count.div_ceil(MAX_EXTENTS_PER_LEAF);
+    let min_blocks = tree_blocks_for_leaves(min_leaves)?;
+    if reserved_blocks < min_blocks {
+        return Ok(None);
+    }
+    if reserved_blocks == min_blocks {
+        return Ok(Some(min_leaves));
+    }
+
+    // `tree_blocks_for_leaves(l)` is strictly increasing in `l` and always >= `l`.
+    let mut lo = min_leaves;
+    let mut hi = extent_count.min(reserved_blocks).min(MAX_ALLOC_TREE_LEAVES);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let blocks = tree_blocks_for_leaves(mid)?;
+        match blocks.cmp(&reserved_blocks) {
+            core::cmp::Ordering::Equal => return Ok(Some(mid)),
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the maximum number of 4 KiB blocks reachable by placing 1 extent per
+/// leaf (capped at [`MAX_ALLOC_TREE_LEAVES`]).
+fn max_tree_blocks_for_extents(extent_count: usize) -> Result<usize, AllocError> {
+    tree_blocks_for_leaves(extent_count.min(MAX_ALLOC_TREE_LEAVES))
+}
+
+/// Partitions `extents` evenly across `leaf_count` non-empty slices, each of
+/// length `1..=MAX_EXTENTS_PER_LEAF`.
+fn partition_extents_across_leaves(extents: &[Extent], leaf_count: usize) -> Vec<&[Extent]> {
+    debug_assert!(leaf_count >= 1);
+    debug_assert!(leaf_count <= extents.len());
+    let base = extents.len() / leaf_count;
+    let rem = extents.len() % leaf_count;
+    let mut leaves = Vec::with_capacity(leaf_count);
+    let mut offset = 0usize;
+    for i in 0..leaf_count {
+        let len = base + usize::from(i < rem);
+        debug_assert!((1..=MAX_EXTENTS_PER_LEAF).contains(&len));
+        leaves.push(&extents[offset..offset + len]);
+        offset += len;
+    }
+    debug_assert_eq!(offset, extents.len());
+    leaves
 }
 
 /// In-memory SnapFS pool block allocator maintaining the two-set invariant
@@ -534,8 +639,9 @@ impl PoolAllocator {
 
     /// Loads the free-extent list from an on-disk `alloc_tree` rooted at
     /// `alloc_tree_bp`, verifying `phys_blake3` on every block, data-region
-    /// bounds, and strict sorted/non-overlapping/non-adjacent ordering across
-    /// all leaves.
+    /// bounds, non-empty leaves, absence of duplicate node blocks or tree nodes
+    /// overlapping the loaded free extents, and strict
+    /// sorted/non-overlapping/non-adjacent ordering across all leaves.
     ///
     /// On success, initializes `allocatable = on_disk_free`.
     pub fn load_from_disk(
@@ -568,6 +674,7 @@ impl PoolAllocator {
 
         let mut extents = Vec::new();
         let mut prev_end: Option<u64> = None;
+        let mut visited_nodes = BTreeSet::new();
         load_tree_node(
             layout,
             &alloc_tree_bp,
@@ -575,7 +682,14 @@ impl PoolAllocator {
             io,
             &mut extents,
             &mut prev_end,
+            &mut visited_nodes,
         )?;
+
+        for &node_blk in &visited_nodes {
+            if set_contains_block(&extents, node_blk) {
+                return Err(AllocError::TreeNodeMarkedFree { block: node_blk });
+            }
+        }
 
         Ok(Self {
             data_start: layout.data_start(),
@@ -752,9 +866,10 @@ impl PoolAllocator {
         txg: Txg,
         io: &mut impl BlockIo,
     ) -> Result<(BlkPtr, Vec<BlkPtr>), AllocError> {
-        let mut reserved = self.allocate_for_persist()?;
+        let (mut reserved, leaf_count) = self.allocate_for_persist()?;
         if self.on_disk_free.is_empty() {
             debug_assert!(reserved.is_empty());
+            debug_assert_eq!(leaf_count, 0);
             return Ok((BlkPtr::hole(), Vec::new()));
         }
 
@@ -763,9 +878,9 @@ impl PoolAllocator {
         let mut next_idx = 0usize;
         let mut writes: Vec<(BlockId, [u8; BLOCK_SIZE])> = Vec::with_capacity(reserved.len());
         let mut allocated_bps: Vec<BlkPtr> = Vec::with_capacity(reserved.len());
-        let mut current_level_bps: Vec<BlkPtr> = Vec::new();
+        let mut current_level_bps: Vec<BlkPtr> = Vec::with_capacity(leaf_count);
 
-        for chunk in self.on_disk_free.chunks(MAX_EXTENTS_PER_LEAF) {
+        for chunk in partition_extents_across_leaves(&self.on_disk_free, leaf_count) {
             let plain = encode_alloc_leaf(chunk)?;
             let encoded = encode_data_block(&plain, false);
             let blk = reserved[next_idx];
@@ -814,13 +929,14 @@ impl PoolAllocator {
         Ok((root_bp, allocated_bps))
     }
 
-    fn allocate_for_persist(&mut self) -> Result<Vec<BlockId>, AllocError> {
+    fn allocate_for_persist(&mut self) -> Result<(Vec<BlockId>, usize), AllocError> {
         let saved_on_disk_free = self.on_disk_free.clone();
         let saved_allocatable = self.allocatable.clone();
 
-        // Fast path: pure lowest-LBA first-fit loop.
+        // Fast path: pure lowest-LBA first-fit loop (with balanced leaf
+        // distribution across fan-out threshold cliffs).
         match self.converge_loop(ConvergeMode::LowestLba) {
-            Ok(blocks) => return Ok(blocks),
+            Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
             Err(err) => return Err(err),
         }
@@ -831,7 +947,7 @@ impl PoolAllocator {
         self.on_disk_free = saved_on_disk_free.clone();
         self.allocatable = saved_allocatable.clone();
         match self.converge_loop(ConvergeMode::PreferPreserve) {
-            Ok(blocks) => return Ok(blocks),
+            Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
             Err(err) => return Err(err),
         }
@@ -841,7 +957,7 @@ impl PoolAllocator {
         self.on_disk_free = saved_on_disk_free.clone();
         self.allocatable = saved_allocatable.clone();
         match self.converge_loop(ConvergeMode::PreferCollapse) {
-            Ok(blocks) => return Ok(blocks),
+            Ok(res) => return Ok(res),
             Err(AllocError::NoSpace { .. }) => {}
             Err(err) => return Err(err),
         }
@@ -855,40 +971,54 @@ impl PoolAllocator {
         })
     }
 
-    fn converge_loop(&mut self, mode: ConvergeMode) -> Result<Vec<BlockId>, AllocError> {
+    fn converge_loop(&mut self, mode: ConvergeMode) -> Result<(Vec<BlockId>, usize), AllocError> {
         let mut reserved: Vec<BlockId> = Vec::new();
         let max_iters = total_tree_blocks(self.on_disk_free.len())?
             .saturating_mul(2)
             .saturating_add(256);
 
         for _ in 0..max_iters {
-            let needed = total_tree_blocks(self.on_disk_free.len())?;
-            if reserved.len() == needed {
-                return Ok(reserved);
+            let e = self.on_disk_free.len();
+            if let Some(leaf_count) = find_leaf_count_for_blocks(e, reserved.len())? {
+                return Ok((reserved, leaf_count));
             }
-            if reserved.len() < needed {
-                let blk = match mode {
-                    ConvergeMode::LowestLba => self.allocate_one()?,
-                    ConvergeMode::PreferPreserve => self.allocate_preferred(true)?,
-                    ConvergeMode::PreferCollapse => self.allocate_preferred(false)?,
-                };
+
+            let min_blocks = total_tree_blocks(e)?;
+            if reserved.len() < min_blocks {
+                let blk = self.allocate_step(mode)?;
                 reserved.push(blk);
+                continue;
+            }
+
+            // Overshoot: first check if returning one coalescing block
+            // (delta_E <= 0) immediately lands on a valid tree block count.
+            if let Some(pos) = self.find_exact_shrink_reserved(&reserved)? {
+                let blk = reserved.remove(pos);
+                self.free_immediate(Extent {
+                    start_block: blk,
+                    len_blocks: 1,
+                })?;
+                continue;
+            }
+
+            // Otherwise, if `reserved.len()` fell inside a fan-out gap (e.g.,
+            // 2 between 1 and 3, or 66..=67 between 65 and 68), allocate one
+            // more block so extents can be balanced across non-empty leaves.
+            let max_blocks = max_tree_blocks_for_extents(e)?;
+            if reserved.len() < max_blocks {
+                let blk = self.allocate_step(mode)?;
+                reserved.push(blk);
+            } else if let Some(pos) = self.find_coalescing_reserved(&reserved) {
+                let blk = reserved.remove(pos);
+                self.free_immediate(Extent {
+                    start_block: blk,
+                    len_blocks: 1,
+                })?;
             } else {
-                // Overshoot: shrink only by returning blocks that merge or
-                // coalesce into on_disk_free (delta_E <= 0), which can never
-                // increase `needed` and therefore cannot oscillate.
-                if let Some(pos) = self.find_coalescing_reserved(&reserved) {
-                    let blk = reserved.remove(pos);
-                    self.free_immediate(Extent {
-                        start_block: blk,
-                        len_blocks: 1,
-                    })?;
-                } else {
-                    return Err(AllocError::NoSpace {
-                        requested: needed as u64,
-                        available: self.allocatable_blocks(),
-                    });
-                }
+                return Err(AllocError::NoSpace {
+                    requested: min_blocks as u64,
+                    available: self.allocatable_blocks(),
+                });
             }
         }
 
@@ -896,6 +1026,32 @@ impl PoolAllocator {
             requested: total_tree_blocks(self.on_disk_free.len())? as u64,
             available: self.allocatable_blocks(),
         })
+    }
+
+    fn allocate_step(&mut self, mode: ConvergeMode) -> Result<BlockId, AllocError> {
+        match mode {
+            ConvergeMode::LowestLba => self.allocate_one(),
+            ConvergeMode::PreferPreserve => self.allocate_preferred(true),
+            ConvergeMode::PreferCollapse => self.allocate_preferred(false),
+        }
+    }
+
+    fn find_exact_shrink_reserved(
+        &self,
+        reserved: &[BlockId],
+    ) -> Result<Option<usize>, AllocError> {
+        let e = self.on_disk_free.len();
+        let target_blocks = reserved.len().saturating_sub(1);
+        for (idx, &blk) in reserved.iter().enumerate() {
+            let delta = insertion_extent_delta(&self.on_disk_free, blk);
+            if delta <= 0 {
+                let e_after = (e as isize + delta as isize) as usize;
+                if find_leaf_count_for_blocks(e_after, target_blocks)?.is_some() {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn allocate_preferred(&mut self, prefer_preserve: bool) -> Result<BlockId, AllocError> {
@@ -1019,6 +1175,7 @@ fn load_tree_node(
     io: &mut impl BlockIo,
     out_extents: &mut Vec<Extent>,
     prev_end: &mut Option<u64>,
+    visited_nodes: &mut BTreeSet<BlockId>,
 ) -> Result<(), AllocError> {
     if !layout.is_data_block(bp.offset_blocks) {
         return Err(AllocError::BlockPtrOutOfDataRegion {
@@ -1034,6 +1191,11 @@ fn load_tree_node(
             actual: bp.level,
         });
     }
+    if !visited_nodes.insert(bp.offset_blocks) {
+        return Err(AllocError::DuplicateTreeNode {
+            block: bp.offset_blocks,
+        });
+    }
 
     let mut raw = [0u8; BLOCK_SIZE];
     io.read_blocks(bp.offset_blocks, &mut raw)?;
@@ -1043,6 +1205,9 @@ fn load_tree_node(
 
     if expected_level == 0 {
         let leaf_extents = decode_alloc_leaf(&plain)?;
+        if leaf_extents.is_empty() {
+            return Err(AllocError::EmptyLeafBlock);
+        }
         for ext in leaf_extents {
             let end = ext.validate_in_bounds(layout.data_start(), layout.data_end())?;
             if let Some(prev) = *prev_end {
@@ -1077,6 +1242,7 @@ fn load_tree_node(
             io,
             out_extents,
             prev_end,
+            visited_nodes,
         )?;
     }
 
@@ -1640,9 +1806,10 @@ mod tests {
         assert_eq!(alloc.on_disk_free_extents().len(), 255);
 
         let (root_bp, bps) = alloc.persist(&layout, Txg::new(1), &mut dev).unwrap();
-        assert_eq!(
-            bps.len(),
-            total_tree_blocks(alloc.on_disk_free_extents().len()).unwrap()
+        assert!(
+            find_leaf_count_for_blocks(alloc.on_disk_free_extents().len(), bps.len())
+                .unwrap()
+                .is_some()
         );
         for bp in &bps {
             assert!(!alloc.is_on_disk_free(bp.offset_blocks));
@@ -1664,9 +1831,10 @@ mod tests {
         }
         assert_eq!(alloc2.on_disk_free_extents().len(), 255);
         let (root2, bps2) = alloc2.persist(&layout2, Txg::new(2), &mut dev2).unwrap();
-        assert_eq!(
-            bps2.len(),
-            total_tree_blocks(alloc2.on_disk_free_extents().len()).unwrap()
+        assert!(
+            find_leaf_count_for_blocks(alloc2.on_disk_free_extents().len(), bps2.len())
+                .unwrap()
+                .is_some()
         );
         assert_eq!(bps2.len(), 3);
         let loaded2 = PoolAllocator::load_from_disk(&layout2, root2, &mut dev2).unwrap();
@@ -1901,6 +2069,13 @@ mod tests {
                 actual: 5,
             },
             AllocError::EmptyIndirectBlock,
+            AllocError::EmptyLeafBlock,
+            AllocError::DuplicateTreeNode {
+                block: BlockId::new(42),
+            },
+            AllocError::TreeNodeMarkedFree {
+                block: BlockId::new(43),
+            },
             AllocError::NonCanonicalHole,
             AllocError::LayoutMismatch,
             AllocError::NoSpace {
@@ -1928,5 +2103,299 @@ mod tests {
             let msg = alloc::format!("{err}");
             assert!(!msg.is_empty());
         }
+    }
+
+    struct SparseBlockDev {
+        total_blocks: u64,
+        blocks: alloc::collections::BTreeMap<u64, [u8; BLOCK_SIZE]>,
+    }
+
+    impl SparseBlockDev {
+        fn new(total_blocks: u64) -> Self {
+            Self {
+                total_blocks,
+                blocks: alloc::collections::BTreeMap::new(),
+            }
+        }
+    }
+
+    impl BlockIo for SparseBlockDev {
+        fn num_blocks(&self) -> u64 {
+            self.total_blocks
+        }
+
+        fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+            let count = crate::block_io::validate_block_range(self.num_blocks(), start, buf.len())?;
+            for i in 0..count as usize {
+                let off = i * BLOCK_SIZE;
+                let key = start.get() + i as u64;
+                match self.blocks.get(&key) {
+                    Some(blk) => buf[off..off + BLOCK_SIZE].copy_from_slice(blk),
+                    None => buf[off..off + BLOCK_SIZE].fill(0),
+                }
+            }
+            Ok(())
+        }
+
+        fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
+            let count = crate::block_io::validate_block_range(self.num_blocks(), start, buf.len())?;
+            for i in 0..count as usize {
+                let off = i * BLOCK_SIZE;
+                let mut blk = [0u8; BLOCK_SIZE];
+                blk.copy_from_slice(&buf[off..off + BLOCK_SIZE]);
+                self.blocks.insert(start.get() + i as u64, blk);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), BlockIoError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persist_converges_on_256_isolated_single_block_extents() {
+        // 256 isolated 1-block extents have NO fixed point under maximal 254-extent
+        // leaf packing: k=0,1 -> 3 blocks; k=2..=255 -> 1 block; k=256 -> 0 blocks.
+        let layout = test_layout(600);
+        let mut dev = MemBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+
+        alloc.allocate(600).unwrap();
+        for i in 0..256u64 {
+            alloc
+                .free_immediate(Extent::new(ds.checked_add(i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), 256);
+
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(9), &mut dev).unwrap();
+        assert_eq!(root_bp.level, 1);
+        assert_eq!(bps.len(), 3);
+        // k=3 blocks allocated -> 253 extents remain, balanced as 127 + 126 across 2 leaves.
+        assert_eq!(alloc.on_disk_free_extents().len(), 253);
+        assert_invariants(&alloc);
+        for bp in &bps {
+            assert!(!alloc.is_on_disk_free(bp.offset_blocks));
+            assert!(!alloc.is_allocatable(bp.offset_blocks));
+        }
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
+        assert_eq!(loaded.allocatable_extents(), alloc.on_disk_free_extents());
+    }
+
+    #[test]
+    fn balanced_leaf_partition_handles_fanout_boundary_16258() {
+        let boundary = MAX_EXTENTS_PER_LEAF * BLKPTRS_PER_INDIRECT + 2; // 16,258
+        assert_eq!(boundary, 16_258);
+
+        // Gap values between L=64 (65 blocks) and L=65 (68 blocks) return None,
+        // while 68 returns L=65 and balances 16,258 extents into non-empty leaves.
+        assert_eq!(find_leaf_count_for_blocks(254, 2).unwrap(), None);
+        assert_eq!(find_leaf_count_for_blocks(253, 3).unwrap(), Some(2));
+        assert_eq!(find_leaf_count_for_blocks(boundary - 2, 66).unwrap(), None);
+        assert_eq!(find_leaf_count_for_blocks(boundary - 2, 67).unwrap(), None);
+        assert_eq!(
+            find_leaf_count_for_blocks(boundary - 2, 68).unwrap(),
+            Some(65)
+        );
+        assert_eq!(find_leaf_count_for_blocks(boundary, 68).unwrap(), Some(65));
+
+        let synth: Vec<Extent> = (0..boundary)
+            .map(|i| Extent::new(BlockId::new(100 + (i as u64) * 2), 1).unwrap())
+            .collect();
+        let leaves = partition_extents_across_leaves(&synth, 65);
+        assert_eq!(leaves.len(), 65);
+        let mut total = 0usize;
+        for leaf in &leaves {
+            assert!((1..=MAX_EXTENTS_PER_LEAF).contains(&leaf.len()));
+            total += leaf.len();
+        }
+        assert_eq!(total, boundary);
+
+        // End-to-end level-2 persist + load_from_disk on 16,258 isolated 1-block extents.
+        let data_blocks = (boundary as u64) * 2 + 16;
+        let layout = test_layout(data_blocks);
+        let mut dev = SparseBlockDev::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let ds = layout.data_start();
+        alloc.allocate(data_blocks).unwrap();
+        for i in 0..boundary as u64 {
+            alloc
+                .free_immediate(Extent::new(ds.checked_add(i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc.on_disk_free_extents().len(), boundary);
+
+        let (root_bp, bps) = alloc.persist(&layout, Txg::new(11), &mut dev).unwrap();
+        assert_eq!(root_bp.level, 1);
+        assert_eq!(bps.len(), 65);
+        assert_eq!(alloc.on_disk_free_extents().len(), boundary - 65);
+        for bp in &bps {
+            assert!(!alloc.is_on_disk_free(bp.offset_blocks));
+            assert!(!alloc.is_allocatable(bp.offset_blocks));
+        }
+
+        let loaded = PoolAllocator::load_from_disk(&layout, root_bp, &mut dev).unwrap();
+        assert_eq!(loaded.on_disk_free_extents(), alloc.on_disk_free_extents());
+
+        // Also exercise an actual level-2 cliff where 65 leaves + 2 level-1 + 1 level-2 = 68 blocks.
+        // Give the first extent 100 blocks so allocating 68 blocks keeps E == 16,258.
+        let data_blocks_l2 = 101 + (boundary as u64 - 1) * 2 + 16;
+        let layout_l2 = test_layout(data_blocks_l2);
+        let mut dev_l2 = SparseBlockDev::new(layout_l2.total_blocks());
+        let mut alloc_l2 = PoolAllocator::new_empty_pool(&layout_l2);
+        let ds_l2 = layout_l2.data_start();
+        alloc_l2.allocate(data_blocks_l2).unwrap();
+        alloc_l2
+            .free_immediate(Extent::new(ds_l2, 100).unwrap())
+            .unwrap();
+        for i in 0..(boundary as u64 - 1) {
+            alloc_l2
+                .free_immediate(Extent::new(ds_l2.checked_add(101 + i * 2).unwrap(), 1).unwrap())
+                .unwrap();
+        }
+        assert_eq!(alloc_l2.on_disk_free_extents().len(), boundary);
+        let (root_l2, bps_l2) = alloc_l2
+            .persist(&layout_l2, Txg::new(12), &mut dev_l2)
+            .unwrap();
+        assert_eq!(root_l2.level, 2);
+        assert_eq!(bps_l2.len(), 68);
+        assert_eq!(alloc_l2.on_disk_free_extents().len(), boundary);
+        let loaded_l2 = PoolAllocator::load_from_disk(&layout_l2, root_l2, &mut dev_l2).unwrap();
+        assert_eq!(
+            loaded_l2.on_disk_free_extents(),
+            alloc_l2.on_disk_free_extents()
+        );
+    }
+
+    #[test]
+    fn load_rejects_empty_leaf_self_overlap_and_duplicate_node() {
+        let layout = test_layout(128);
+        let mut dev = MemBlockDev::new(layout.total_blocks());
+        let ds = layout.data_start();
+
+        // (a) Non-hole root pointing to an empty SKYUEX01 leaf block.
+        let empty_leaf_blk = ds.checked_add(1).unwrap();
+        let empty_leaf = encode_alloc_leaf(&[]).unwrap();
+        let (empty_bp, empty_buf) = finalize_encoded_node(
+            encode_data_block(&empty_leaf, false),
+            empty_leaf_blk,
+            Txg::new(1),
+            0,
+        )
+        .unwrap();
+        dev.write_blocks(empty_leaf_blk, &empty_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, empty_bp, &mut dev),
+            Err(AllocError::EmptyLeafBlock)
+        );
+
+        // (b) Leaf block marked free in its own extent list.
+        let self_leaf_blk = ds.checked_add(5).unwrap();
+        let self_leaf = encode_alloc_leaf(&[Extent::new(self_leaf_blk, 2).unwrap()]).unwrap();
+        let (self_leaf_bp, self_leaf_buf) = finalize_encoded_node(
+            encode_data_block(&self_leaf, false),
+            self_leaf_blk,
+            Txg::new(1),
+            0,
+        )
+        .unwrap();
+        dev.write_blocks(self_leaf_blk, &self_leaf_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, self_leaf_bp, &mut dev),
+            Err(AllocError::TreeNodeMarkedFree {
+                block: self_leaf_blk
+            })
+        );
+
+        // (c) Indirect block marked free in a child leaf's extent list.
+        let child_blk = ds.checked_add(10).unwrap();
+        let ind_blk = ds.checked_add(11).unwrap();
+        let child_leaf = encode_alloc_leaf(&[Extent::new(ind_blk, 1).unwrap()]).unwrap();
+        let (child_bp, child_buf) = finalize_encoded_node(
+            encode_data_block(&child_leaf, false),
+            child_blk,
+            Txg::new(1),
+            0,
+        )
+        .unwrap();
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[0] = child_bp;
+        let (ind_bp, ind_buf) = finalize_encoded_node(
+            encode_indirect_block(&ptrs, false).unwrap(),
+            ind_blk,
+            Txg::new(1),
+            1,
+        )
+        .unwrap();
+        dev.write_blocks(child_blk, &child_buf).unwrap();
+        dev.write_blocks(ind_blk, &ind_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, ind_bp, &mut dev),
+            Err(AllocError::TreeNodeMarkedFree { block: ind_blk })
+        );
+
+        // (d) Duplicate leaf pointer inside an indirect block.
+        let dup_leaf_blk = ds.checked_add(20).unwrap();
+        let dup_ind_blk = ds.checked_add(21).unwrap();
+        let dup_leaf =
+            encode_alloc_leaf(&[Extent::new(ds.checked_add(30).unwrap(), 1).unwrap()]).unwrap();
+        let (dup_leaf_bp, dup_leaf_buf) = finalize_encoded_node(
+            encode_data_block(&dup_leaf, false),
+            dup_leaf_blk,
+            Txg::new(1),
+            0,
+        )
+        .unwrap();
+        let mut dup_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        dup_ptrs[0] = dup_leaf_bp;
+        dup_ptrs[1] = dup_leaf_bp;
+        let (dup_ind_bp, dup_ind_buf) = finalize_encoded_node(
+            encode_indirect_block(&dup_ptrs, false).unwrap(),
+            dup_ind_blk,
+            Txg::new(1),
+            1,
+        )
+        .unwrap();
+        dev.write_blocks(dup_leaf_blk, &dup_leaf_buf).unwrap();
+        dev.write_blocks(dup_ind_blk, &dup_ind_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, dup_ind_bp, &mut dev),
+            Err(AllocError::DuplicateTreeNode {
+                block: dup_leaf_blk
+            })
+        );
+
+        // (e) Duplicate indirect pointer inside a level-2 root block.
+        let dup_l1_blk = ds.checked_add(25).unwrap();
+        let dup_l2_blk = ds.checked_add(26).unwrap();
+        let mut l1_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_ptrs[0] = dup_leaf_bp;
+        let (l1_bp, l1_buf) = finalize_encoded_node(
+            encode_indirect_block(&l1_ptrs, false).unwrap(),
+            dup_l1_blk,
+            Txg::new(1),
+            1,
+        )
+        .unwrap();
+        let mut l2_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l2_ptrs[0] = l1_bp;
+        l2_ptrs[1] = l1_bp;
+        let (l2_bp, l2_buf) = finalize_encoded_node(
+            encode_indirect_block(&l2_ptrs, false).unwrap(),
+            dup_l2_blk,
+            Txg::new(1),
+            2,
+        )
+        .unwrap();
+        dev.write_blocks(dup_l1_blk, &l1_buf).unwrap();
+        dev.write_blocks(dup_l2_blk, &l2_buf).unwrap();
+        assert_eq!(
+            PoolAllocator::load_from_disk(&layout, l2_bp, &mut dev),
+            Err(AllocError::DuplicateTreeNode { block: dup_l1_blk })
+        );
     }
 }
