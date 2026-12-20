@@ -5,10 +5,12 @@
 
 extern crate alloc;
 
+pub mod console;
 pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
 pub mod frame_alloc;
+pub mod page_fault;
 pub mod pipe;
 pub mod run_loop;
 pub mod scheduler;
@@ -18,6 +20,12 @@ pub mod user_copy;
 pub mod vm_mappings;
 pub mod wait_queue;
 
+pub use console::{
+    init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
+    sys_read_stdin, sys_write_stdio, sys_write_stdio_with_preempt, sys_writev_stdio,
+    sys_writev_stdio_with_preempt, ConsoleRingWriter, IoVec, IOVEC_SIZE, STDERR_FD, STDIN_FD,
+    STDOUT_FD, UIO_MAXIOV,
+};
 pub use errno::Errno;
 pub use eventfd::{
     validate_eventfd_flags, EventFd, EventFdFlags, EventFdTable, EFD_CLOEXEC, EFD_NONBLOCK,
@@ -29,6 +37,10 @@ pub use fd_table::{
     O_CLOEXEC, O_CREAT, O_DIRECT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
+pub use page_fault::{
+    resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,
+    PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER, PF_ERR_WRITE,
+};
 pub use pipe::{
     validate_pipe_flags, Pipe, PipeTable, PipeWriteError, DEFAULT_PIPE_CAPACITY, PIPE_BUF,
     PIPE_VALID_FLAGS,
@@ -48,7 +60,7 @@ pub use user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
     PREEMPT_COPY_CHUNK,
 };
-pub use vm_mappings::{MmapFlags, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, USER_MMAP_MIN};
+pub use vm_mappings::{MmapFlags, PageSlot, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, USER_MMAP_MIN};
 pub use wait_queue::{
     IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook,
     ReadyNotification, ReadyWatcher, WaitQueue, WaitQueueId, WaitQueueIdAlloc, WaitQueueKind,

@@ -42,7 +42,18 @@ _Pending._
 
 ## IO15
 
-_Pending._
+- Branch: `gemini/IO15-console-drain`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/partition0-io/src/console_drain.rs`:
+    - Reuses `hv_abi::arena` constants (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `CONSOLE_RING_HEADER_LEN`, `ConsoleRingHeader` via `offset_of!`), defining `CONSOLE_RING_HEAD_OFFSET`, `CONSOLE_RING_TAIL_OFFSET`, `CONSOLE_RING_MASK`, `DEFAULT_CONSOLE_DRAIN_BUDGET` (`4096`), and `#[cfg(feature = "test-console")] CONSOLE_DRAIN_BUF_SIZE` (`4096`).
+    - `ConsoleDrainer` (`new`, `with_budget`, `per_agent_budget`, `drain_frame_agent`, `drain_agents`, `drain_all`; plus `#[cfg(feature = "test-console")]` `ConsoleSink`, `P0FrameConsoleSink`, `drain_agent_to_sink`, `drain_agents_to_sink`, `drain_all_to_sink`; and `#[cfg(not(feature = "test-console"))]` `drain_agent`).
+    - Validates `partition_id != 0` and `arena.len() >= CONSOLE_RING.end()`. Reads `head`/`tail` with `Acquire` ordering, checks wrapping delta `head.wrapping_sub(tail)` against `CONSOLE_RING_DATA_LEN` **before** clamping to `per_agent_budget`, and resets `tail = head` (`Release`) while returning `ConsoleDrainError::CorruptCursor` on hostile deltas (`> 32 KiB`).
+    - **Security invariant (§8):** Under `#[cfg(feature = "test-console")]`, copies at most 2 wrapped chunks per iteration into the fixed internal 4 KiB buffer (zero heap allocation), forwards tagged with `partition_id` via `ConsoleSink` / `P0Frame::console_write`, and advances `tail` (`Release`) only after the sink succeeds. Under `#[cfg(not(feature = "test-console"))]`, unconditionally discards bytes and advances `tail` (`Release`) without compiling any sink trait, staging buffer, or host-forwarding path, and without reading `CONSOLE_RING_DATA` into Partition 0 memory.
+    - Multi-agent sweeps (`drain_all`, `drain_agents`) return `ConsoleDrainSummary` and isolate per-agent corrupt cursor resets/errors so one hostile agent cannot starve siblings.
+  - `crates/partition0-io/src/lib.rs`: Adds `pub mod console_drain;` and explicit re-exports (`ConsoleSink`, `P0FrameConsoleSink`, and `CONSOLE_DRAIN_BUF_SIZE` gated behind `#[cfg(feature = "test-console")]`).
+- Gotchas:
+  - `drain_frame_agent` and `drain_all` re-borrow `frame` per step (reading chunk into `self.buf`, forwarding via `&mut frame.console_write`, then storing `tail`) so `P0Frame` callers need zero heap allocation and hit no borrow conflict between `agent_ids()`/`agent_arena()` and `console_write()`.
+  - `ConsoleDrainError::Sink` is also gated behind `#[cfg(feature = "test-console")]` so non-`test-console` builds expose no host-console error path.
 
 ## LX01
 
@@ -92,7 +103,25 @@ _Pending._
 
 ## LX04
 
-_Pending._
+- Branch: `gemini/LX04-page-faults-cow`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.lock` untouched):
+  - `crates/linux-abi/src/vm_mappings.rs`:
+    - Added `PageSlot` (`DemandZero` | `Present { frame: PageFrame, cow: bool }` with `frame`, `is_present`, `is_demand_zero`, `is_cow`) and evolved `VmMapping::pages` from `Vec<PageFrame>` to `Vec<PageSlot>` (keeping `VmMapping::page_frame` unchanged, adding `VmMapping::page_slot`, `VmMapping::allocated_page_count`, `VmMapSet::allocated_pages`, and `VmMapSet::page_slot`). Neither `VmMapping` nor `VmMapSet` implements `Clone`.
+    - Added `effective_pte_prot(vma_prot, cow)` (`pub(crate)`) so `cow` pages stay write-protected across `mprotect` transitions (`READ <-> READ|WRITE`, `PROT_NONE -> RW`) and `PROT_WRITE`-only CoW pages stay mapped `READ` to trap writes.
+    - Added `VmMapSet::mmap_demand_zero` (reserves `DemandZero` slots with zero frame/PT allocations; handles `MAP_FIXED` displacement + rollback), `VmMapSet::handle_page_fault` (delegates to `resolve_page_fault`), `VmMapSet::mark_cow_range` (strips `WRITE` via resumable `MmuBatch` with rollback), `VmMapSet::share_cow_into` (two-batch-per-ASID CoW sharing for `LX09` `fork`: pre-checks refcount headroom including duplicate GPAs, marks all `Present` slots `cow = true` including RO/`PROT_NONE`, leaves `DemandZero` unallocated, rolls back parent `protect` and unmaps child prefix in a zero-alloc stack buffer on error), and `VmMapSet::teardown` (unmaps + scrubs all VMAs and resets `brk`).
+    - Updated `mprotect` (`SavedPageState` tracks per-page `old_eff_prot` and `new_eff_prot` for mixed CoW/non-CoW rollbacks; skips `DemandZero` slots and unchanged effective protections) and `munmap` (skips `space.unmap` on pure-`DemandZero` subranges and scrubs only `Present` frames).
+  - `crates/linux-abi/src/page_fault.rs`:
+    - Exported `#PF` error-code bits (`PF_ERR_PRESENT`, `PF_ERR_WRITE`, `PF_ERR_USER`, `PF_ERR_RESERVED`, `PF_ERR_INSTR_FETCH`), `PageFaultErrorCode`, `PageFaultOutcome` (`DemandZero`, `CowUpgraded`, `CowCopied`), `resolve_page_fault(space, alloc, vmas, asid, fault_addr, error_code)`, and `SingleSpaceFaultHandler` (`PageFaultHandler` adapter for `KernelLoop`; `LX09` calls `resolve_page_fault` directly per task ASID).
+    - Demand-zero: rejects `PF_ERR_PRESENT` desync (`EFAULT`), allocates via `FrameAllocator::alloc_zeroed`, maps with `effective_pte_prot(vma_prot, false)`, and rolls back `dec_ref` on `map_untyped` / PT quota error (`ENOMEM`).
+    - CoW: requires `PF_ERR_PRESENT` (`EFAULT` otherwise) and `PF_ERR_WRITE` (`EACCES` otherwise) with writable `vma_prot`. Sole-owner (`ref_count == 1`) upgrades in place via `VmSpaceOps::protect` without copying or allocating; multi-owner (`ref_count > 1`) allocates a frame, copies 4 KiB via `copy_untyped_page`, remaps in place via `map_untyped` (scrubbing via `dec_ref_and_scrub` on remap failure), updates slot, and decrements old refcount.
+    - Error mapping: invalid ASID -> `EINVAL`; reserved bit, `>= USER_VA_LIMIT`, unmapped, or PTE-vs-slot presence desync -> `EFAULT`; `PROT_NONE`, write to non-writable/non-CoW, exec on NX, read on non-readable, or unexpected fault on present slot -> `EACCES`; frame/PT quota exhaustion -> `ENOMEM`.
+    - Unit tests over `frame-mock` cover demand-zero read/write/exec, sole-owner CoW upgrade with empty allocator, multi-owner CoW copy preserving original bytes, CoW + `mprotect` (`RW -> READ -> RW`, `PROT_NONE -> RW`, shared RO, shared `WRITE`-only), protection violations, out-of-range/invalid ASID/desync faults, frame & PT quota exhaustion rollback, `copy_untyped_page`/`map_untyped` fault injection + scrub verification, multi-batch (> 64 pages) `share_cow_into`, `SingleSpaceFaultHandler` + `KernelLoop` integration, and zero-leak teardown checks.
+  - `crates/linux-abi/src/lib.rs`: Exports `pub mod page_fault;` and re-exports `PageSlot` and all `page_fault` public items.
+- Gotchas:
+  - `LX07` can create lazy mappings with `mmap_demand_zero` (or add file-backed variants alongside `PageSlot`) and should handle file-backed slots before delegating anonymous/CoW faults to `resolve_page_fault`.
+  - `LX09` should call `VmMapSet::share_cow_into` (one resumable batch per ASID, never cloning `VmMapSet`) and `VmMapSet::teardown` on exit; multi-owner `share_cow_into` sets `cow = true` even on currently read-only and `PROT_NONE` slots so a later `mprotect(RW)` cannot expose shared frames.
+  - `resolve_page_fault` intentionally accepts `PF_ERR_USER == 0` when `fault_addr < USER_VA_LIMIT` so checked kernel user-copy helpers can share the same path.
+  - On `CowCopied`, if `map_untyped` fails after `copy_untyped_page`, the unused frame is released via `dec_ref_and_scrub` (fail-closed) so copied private user bytes cannot leak to another process.
 
 ## LX05
 
@@ -145,7 +174,21 @@ _Pending._
 
 ## LX19
 
-_Pending._
+- Branch: `gemini/LX19-console-exit-status`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/console.rs`:
+    - Reuses `hv_abi::arena` (`CONSOLE_RING`, `CONSOLE_RING_DATA`, `CONSOLE_RING_DATA_LEN`, `ConsoleRingHeader` field offsets via `core::mem::offset_of!`) with compile-time power-of-two, alignment, and bounds assertions.
+    - `ConsoleRingWriter`: stateless SPSC producer reading `head`/`tail` via `Acquire` and publishing payload bytes (with ring-capacity and `u32::MAX` cursor wrap-around) before `Release`-storing the new `head`. Partial-writes without overwriting unread bytes when the ring is full, rejects corrupt cursors (`head.wrapping_sub(tail) > CONSOLE_RING_DATA_LEN`) with `FrameError::InvalidState`, supports an optional `notify_mask: Option<u32>` for `VerifiedFrame::dma_notify` (only when bytes are written or exit status is published), and provides once-only `publish_exit_status` / `publish_exit_status_to_frame` (`Release`-storing `exit_status` before `exit_status_valid = 1`).
+    - `init_stdio_fds(fd_table)`: pre-populates `fd 0` (`OfdKind::Stdin`, `OpenFlags::RDONLY`), `fd 1` (`OfdKind::Stdout`, `OpenFlags::WRONLY`), and `fd 2` (`OfdKind::Stderr`, `OpenFlags::WRONLY`) in an empty `FDTable` (`EINVAL` if non-empty, `EMFILE` if `max_fds < 3`).
+    - `sys_read_stdin`: returns `0` EOF on readable `OfdKind::Stdin`, `EBADF` on closed/wrong-mode/non-stdin descriptors, and `EFAULT` on invalid user ranges.
+    - `sys_write_stdio` / `sys_write_stdio_with_preempt` and `sys_writev_stdio` / `sys_writev_stdio_with_preempt` (with `IoVec`, `IOVEC_SIZE = 16`, `UIO_MAXIOV = 1024`): validate writable `OfdKind::Stdout | OfdKind::Stderr`, copy user buffers via `copy_from_user_chunked` (design §4.2 preemption) using bounded heap scratch buffers (`try_reserve_exact`), reserve `Ok(0)` strictly for `len == 0` / empty `iovec` lists, return `Err(Errno::EAGAIN)` on full ring when `O_NONBLOCK` is set, cooperatively notify/unmask/wait/retry (via `on_preempt_point` + `VerifiedFrame::halt_until_event`, propagating `EINTR` with events re-masked) on blocking fds until `tail` advances, map corrupt ring cursors (`FrameError::InvalidState`) to `Errno::EIO`, and match POSIX/Linux short-write behavior on partial fills and post-write faults.
+    - `mask_exit_status`, `sys_exit`, `sys_exit_group` (masking `status & 0xFF`, setting `task.state = TaskState::Exited(code)`, returning `SyscallOutcome::Exit(code)` / `SyscallOutcome::ExitGroup(code)`), plus `sys_exit_init` / `sys_exit_group_init` publishing `init`'s (`tgid == 1`) exit status to `ConsoleRingHeader` exactly once.
+    - Host unit tests over `frame_mock::MockFrame` covering stdio init, stdout/stderr round-trip + notify gating, capacity & `u32::MAX` wrap-around, full-ring backpressure / `O_NONBLOCK` / corrupt `tail` / truncated DMA, `dup`/`close`/stdin EOF/`EBADF`, multi-iovec `writev` with partial fill & faults, exit status masking & once-only `init` publication, and `KernelLoop` end-to-end execution.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod console;` and explicit re-exports.
+- Gotchas:
+  - `hv-abi` does not define an `EV_CONSOLE` bit (`EV_ALL_VALID` is `EV_TIMER | EV_VIRTIO_BLK | EV_VIRTIO_NET | EV_SNAP_DOORBELL`), so `ConsoleRingWriter` takes an optional `notify_mask: Option<u32>` rather than duplicating or inventing a hypercall constant.
+  - `ConsoleRingHeader` in DMA memory is the single source of truth for ring cursors and `exit_status_valid` / `exit_status` (no divergent shadow state).
+  - Scratch buffers for `write`/`writev` are heap-allocated via `try_reserve_exact` (bounded by `CONSOLE_RING_DATA_LEN = 32 KiB` and `UIO_MAXIOV * IOVEC_SIZE = 16 KiB`) rather than placed on the guest kernel stack.
 
 ## IT02
 
