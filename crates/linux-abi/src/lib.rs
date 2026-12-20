@@ -6,12 +6,14 @@
 extern crate alloc;
 
 pub mod errno;
+pub mod frame_alloc;
 pub mod run_loop;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
 
 pub use errno::Errno;
+pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
     PageFaultHandler, RunStopReason, StepOutcome,
