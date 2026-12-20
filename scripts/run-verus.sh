@@ -20,24 +20,32 @@ locate_verus() {
         exit 1
     fi
 
-    if command -v verus >/dev/null 2>&1; then
-        command -v verus
-        return 0
-    fi
-
     local default_bin="${VERUS_HOME:-${HOME}/.local/verus-${VERUS_VERSION}}/verus-x86-linux/verus"
     if [[ -x "${default_bin}" ]]; then
         printf '%s\n' "${default_bin}"
         return 0
     fi
 
-    echo "error: could not locate verus binary (set VERUS_BIN, add to PATH, or run scripts/install-verus.sh)" >&2
+    if command -v verus >/dev/null 2>&1; then
+        command -v verus
+        return 0
+    fi
+
+    echo "error: could not locate verus binary (set VERUS_BIN, set VERUS_HOME, run scripts/install-verus.sh, or add to PATH)" >&2
     exit 1
 }
 
 VERUS="$(locate_verus)"
+version_output="$("${VERUS}" --version 2>/dev/null || true)"
+actual_version="$(printf '%s\n' "${version_output}" | sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | head -n 1)"
+
+if [[ "${actual_version}" != "${VERUS_VERSION}" ]]; then
+    echo "error: Verus version mismatch at '${VERUS}': expected '${VERUS_VERSION}', got '${actual_version:-unknown}'" >&2
+    exit 1
+fi
+
 echo "Using Verus: ${VERUS}"
-"${VERUS}" --version
+printf '%s\n' "${version_output}"
 
 for file in "${VERUS_FILES[@]}"; do
     echo "Verifying ${file}..."

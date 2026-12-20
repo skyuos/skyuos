@@ -24,9 +24,9 @@ Both install scripts are idempotent and skip downloading/installing when the mat
 
 Environment variable overrides:
 
-- `VERUS_HOME`: install directory for Verus (default: `$HOME/.local/verus-${VERUS_VERSION}`). The binary is expected at `${VERUS_HOME}/verus-x86-linux/verus`.
-- `VERUS_BIN`: explicit path to a `verus` binary for `scripts/run-verus.sh` (takes precedence over `PATH` and `VERUS_HOME`).
-- `KANI_HOME`: install directory for Kani's bundle (default: `$HOME/.kani`). `install-kani.sh` checks `${KANI_HOME}/kani-${KANI_VERSION}/bin/{kani-driver,kani-compiler,cbmc}`.
+- `VERUS_HOME`: install directory for Verus (default: `$HOME/.local/verus-${VERUS_VERSION}`). The installer manages only `${VERUS_HOME}/verus-x86-linux` (staging on the same filesystem, refusing unrecognized paths, preserving unrelated files in `VERUS_HOME`, and swapping atomically with rollback).
+- `VERUS_BIN`: explicit path to a `verus` binary for `scripts/run-verus.sh` (precedence: `VERUS_BIN` → `${VERUS_HOME}/verus-x86-linux/verus` → `PATH`).
+- `KANI_HOME`: install directory for Kani's bundle (default: `$HOME/.kani`). `install-kani.sh` checks `${KANI_HOME}/kani-${KANI_VERSION}/bin/{kani-driver,kani-compiler,cbmc}` and `${KANI_HOME}/kani-${KANI_VERSION}/toolchain/bin/cargo`; on CI cache hits where the bundle exists without its rustup nightly toolchain, it reads `rust-toolchain-version` and restores that toolchain (clearing any dangling `toolchain` symlink before falling back to `cargo kani setup`).
 
 ## Running Verification Locally
 
@@ -34,6 +34,8 @@ Environment variable overrides:
 ./scripts/run-verus.sh
 ./scripts/run-kani.sh
 ```
+
+Both runners verify that the resolved tool matches the pinned version in `scripts/verify-versions.env` and exit with an explicit expected-vs-actual error on mismatch.
 
 Currently included smoke checks:
 
@@ -54,7 +56,7 @@ Currently included smoke checks:
 
 [`.github/workflows/verify.yml`](../.github/workflows/verify.yml) runs on every `pull_request` and push to `main`:
 
-1. Checks out the repository and installs the pinned Rust toolchain from `rust-toolchain.toml`.
+1. Checks out the repository and installs the pinned Rust toolchain from `rust-toolchain.toml` via `rustup toolchain install --no-self-update`.
 2. Loads `VERUS_VERSION`, `VERUS_SHA256`, and `KANI_VERSION` from `scripts/verify-versions.env`.
 3. Restores caches for `~/.local/verus-${VERUS_VERSION}`, `~/.kani/kani-${KANI_VERSION}`, and Kani's cargo binaries (`~/.cargo/bin/cargo-kani`, `~/.cargo/bin/kani`).
 4. Runs `scripts/install-verus.sh`, `scripts/install-kani.sh`, `scripts/run-verus.sh`, and `scripts/run-kani.sh`.

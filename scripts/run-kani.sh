@@ -15,8 +15,15 @@ if ! command -v cargo-kani >/dev/null 2>&1; then
     exit 1
 fi
 
+version_output="$(cargo kani --version 2>/dev/null || true)"
+actual_line="$(printf '%s\n' "${version_output}" | head -n 1)"
+if [[ "${actual_line}" != "Kani Rust Verifier ${KANI_VERSION}" && "${actual_line}" != "Kani Rust Verifier ${KANI_VERSION} "* ]]; then
+    echo "error: Kani version mismatch: expected '${KANI_VERSION}', got '${actual_line:-unknown}'" >&2
+    exit 1
+fi
+
 echo "Using Kani:"
-cargo kani --version
+printf '%s\n' "${version_output}"
 
 for pkg in "${KANI_PACKAGES[@]}"; do
     echo "Running Kani proofs for package '${pkg}'..."
