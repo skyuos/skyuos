@@ -557,11 +557,17 @@ pub const fn validate_advance_rip(origin: ExceptionOrigin, next_rip: u64) -> Res
 ///   bits via [`CR3_ADDR_MASK`]), always select `hv_stack_top`. This covers
 ///   both `CPL3` entry and entry during the `SYSCALL` prologue before `CR3`
 ///   loads `hv_cr3[c]`.
-/// - When already on `hv_cr3`, `#DF` (8) and `#MC` (18) never trust the
-///   interrupted `RSP` and always select `hv_stack_top`.
-/// - Otherwise, if `interrupted_rsp` lies within
+/// - When already on `hv_cr3`, `#DF` (8) and `#MC` (18) never trust either
+///   `current_rsp` or `interrupted_rsp` and always select `hv_stack_top`.
+/// - Otherwise, if `current_rsp` lies within
 ///   `(hv_stack_top - HV_PRIVATE_STACK_NEST_LIMIT, hv_stack_top)`, nest below
-///   `interrupted_rsp` so a live hypervisor call frame is never overwritten.
+///   `current_rsp` so a non-IST CPL0 exception never overwrites its own live
+///   saved-register / hardware frame `[current_rsp .. interrupted_rsp)`.
+/// - Otherwise, for IST vectors (`#DB`, `#NMI`, `#VE`, `#VC`) that switched
+///   onto a separate IST stack while `cvm-hv` ran on `hv_stack_top`, if
+///   `interrupted_rsp` lies within
+///   `(hv_stack_top - HV_PRIVATE_STACK_NEST_LIMIT, hv_stack_top)`, nest below
+///   `interrupted_rsp` to preserve the live hypervisor call frame.
 /// - The returned pointer is always aligned down to 16 bytes and reserves
 ///   `size_of::<ExceptionFrame>()` (`80`) bytes.
 #[must_use]
@@ -570,16 +576,26 @@ pub const fn select_private_frame_slot(
     saved_cr3: u64,
     hv_cr3: u64,
     hv_stack_top: u64,
+    current_rsp: u64,
     interrupted_rsp: u64,
 ) -> u64 {
     let mut base = hv_stack_top;
     if (saved_cr3 & CR3_ADDR_MASK) == (hv_cr3 & CR3_ADDR_MASK)
         && vector != (VEC_DF as u64)
         && vector != (VEC_MC as u64)
-        && interrupted_rsp < hv_stack_top
-        && (hv_stack_top - interrupted_rsp) <= HV_PRIVATE_STACK_NEST_LIMIT
     {
-        base = interrupted_rsp;
+        if current_rsp < hv_stack_top && (hv_stack_top - current_rsp) <= HV_PRIVATE_STACK_NEST_LIMIT
+        {
+            base = current_rsp;
+        } else if (vector == (VEC_DB as u64)
+            || vector == (VEC_NMI as u64)
+            || vector == (VEC_VE as u64)
+            || vector == (VEC_VC as u64))
+            && interrupted_rsp < hv_stack_top
+            && (hv_stack_top - interrupted_rsp) <= HV_PRIVATE_STACK_NEST_LIMIT
+        {
+            base = interrupted_rsp;
+        }
     }
     (base & !0xFu64).wrapping_sub(core::mem::size_of::<ExceptionFrame>() as u64)
 }
@@ -871,6 +887,12 @@ pub unsafe extern "C" fn cvm_hv_exception_dispatch(
     let action = resolve_exception(frame);
     match action {
         ExceptionAction::AdvanceRip { next_rip } => {
+            // Never permit an ExceptionHook to resume fatal abort vectors (#DF / #MC)
+            // or unknown out-of-range vector numbers.
+            let parsed_vec = u8::try_from(vector).ok().and_then(ExceptionVector::from_u8);
+            if parsed_vec.is_none_or(ExceptionVector::is_fatal_abort) {
+                return handle_fatal_exception(vector, error_code, frame, false);
+            }
             let origin = if ExceptionOrigin::from_cs(frame.cs).is_user() && frame.from_user == 1 {
                 ExceptionOrigin::User
             } else {
@@ -965,7 +987,7 @@ mod arch {
         EXCEPTION_STUB_OFFSET, EXCEPTION_STUB_STRIDE, FRAME_OFF_RIP, HV_PRIVATE_STACK_NEST_LIMIT,
         STUB_ACTION_RESUME,
     };
-    use crate::entry_area::{ENTRY_AREA_META_VA, VEC_DF, VEC_MC};
+    use crate::entry_area::{ENTRY_AREA_META_VA, VEC_DB, VEC_DF, VEC_MC, VEC_NMI, VEC_VC, VEC_VE};
     use crate::page_table::is_valid_phys_4k;
     use crate::syscall::{META_OFF_HV_CR3, META_OFF_HV_STACK_TOP};
 
@@ -1098,6 +1120,32 @@ mod arch {
             cmp rax, {vec_mc}
             je 2f
 
+            // 1. Check current_rsp (rsp): handles non-IST CPL0 exceptions on live
+            //    hv_stack_top without overwriting [rsp .. interrupted_rsp).
+            cmp rsp, r15
+            jae 4f
+            mov rdx, r15
+            sub rdx, rsp
+            cmp rdx, {hv_stack_nest_limit}
+            ja 4f
+            mov r15, rsp
+            jmp 2f
+
+        4:
+            // 2. For IST vectors (#DB/#NMI/#VE/#VC) that switched onto a separate
+            //    IST stack while cvm-hv ran on hv_stack_top, nest below
+            //    interrupted_rsp ([rsp + 168]) to preserve the live call frame.
+            //    Non-IST vectors missing check (1) fall back to hv_stack_top.
+            cmp rax, {vec_db}
+            je 5f
+            cmp rax, {vec_nmi}
+            je 5f
+            cmp rax, {vec_ve}
+            je 5f
+            cmp rax, {vec_vc}
+            jne 2f
+
+        5:
             mov rax, qword ptr [rsp + 168]
             cmp rax, r15
             jae 2f
@@ -1138,11 +1186,12 @@ mod arch {
 
             // Critical §3.3 step 4: call Rust exception router on private stack.
             // System V ABI: (rdi=vector, rsi=error_code, rdx=copied_frame_ptr,
-            //                rcx=saved_cr3, r8=from_user).
+            //                rcx=saved_cr3, r8=from_user) with DF=0.
             mov rbx, rsp                        // callee-saved: remember IST rsp
             mov rsp, r15                        // 16-byte aligned private stack
             mov rdx, r15
             mov rcx, r12
+            cld
             call qword ptr [rip + cvm_hv_exception_dispatch_slot]
 
             // Critical §3.3 step 5: restore caller CR3 ONLY when resuming.
@@ -1190,8 +1239,12 @@ mod arch {
         meta_hv_cr3 = const (ENTRY_AREA_META_VA + META_OFF_HV_CR3 as u64) as i32,
         meta_hv_stack_top = const (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as i32,
         cr3_addr_mask = const CR3_ADDR_MASK,
+        vec_db = const VEC_DB as u64,
+        vec_nmi = const VEC_NMI as u64,
         vec_df = const VEC_DF as u64,
         vec_mc = const VEC_MC as u64,
+        vec_ve = const VEC_VE as u64,
+        vec_vc = const VEC_VC as u64,
         hv_stack_nest_limit = const HV_PRIVATE_STACK_NEST_LIMIT,
         frame_off_rip = const FRAME_OFF_RIP,
         stub_action_resume = const STUB_ACTION_RESUME,
@@ -1612,41 +1665,103 @@ mod tests {
         let hv_cr3 = 0x0020_0000;
         let guest_cr3 = 0x0090_0000 | 0x005; // PCID 5
         let hv_stack_top = 0x0022_0000;
+        let ist_nmi_rsp = 0xFFFF_FFFF_C000_DF48;
+        let ist_db_rsp = 0xFFFF_FFFF_C001_2F48;
+        let ist_df_rsp = 0xFFFF_FFFF_C001_7F48;
+        let ist_mc_rsp = 0xFFFF_FFFF_C001_CF48;
 
         // 1. Guest CR3 -> always copy to hv_stack_top - 80 (even if CS was CPL0!).
-        let slot_guest =
-            select_private_frame_slot(VEC_NMI as u64, guest_cr3, hv_cr3, hv_stack_top, 0x7FFF_0000);
+        let slot_guest = select_private_frame_slot(
+            VEC_NMI as u64,
+            guest_cr3,
+            hv_cr3,
+            hv_stack_top,
+            ist_nmi_rsp,
+            0x7FFF_0000,
+        );
         assert_eq!(slot_guest, hv_stack_top - 80);
         assert_eq!(slot_guest % 16, 0);
 
-        // 2. Nested #NMI while already on hv_cr3 inside live hv stack -> nest below interrupted RSP.
-        let slot_nested = select_private_frame_slot(
+        // 2. Non-IST CPL0 exception on live hv_stack_top -> nest strictly below current_rsp
+        //    so [slot .. slot + 80) has zero overlap with [current_rsp .. interrupted_rsp).
+        let interrupted_rsp = 0x0021_E128;
+        let current_rsp = interrupted_rsp - 184;
+        let slot_non_ist = select_private_frame_slot(
+            u64::from(ExceptionVector::PageFault.as_u8()),
+            hv_cr3,
+            hv_cr3,
+            hv_stack_top,
+            current_rsp,
+            interrupted_rsp,
+        );
+        assert_eq!(slot_non_ist % 16, 0);
+        assert!(
+            slot_non_ist + (size_of::<ExceptionFrame>() as u64) <= current_rsp,
+            "copied ExceptionFrame must not overlap live saved-register/hw frame"
+        );
+        assert!(slot_non_ist + (size_of::<ExceptionFrame>() as u64) <= interrupted_rsp);
+
+        // 3. Nested #NMI arriving on IST_NMI while already on hv_cr3 inside live hv stack ->
+        //    nest below interrupted_rsp to preserve the live hypervisor call frame.
+        let slot_nested_ist = select_private_frame_slot(
             VEC_NMI as u64,
             hv_cr3 | 0x001,
             hv_cr3,
             hv_stack_top,
+            ist_nmi_rsp,
             0x0021_E128,
         );
-        assert_eq!(slot_nested, 0x0021_E120 - 80);
-        assert_eq!(slot_nested % 16, 0);
+        assert_eq!(slot_nested_ist, 0x0021_E120 - 80);
+        assert_eq!(slot_nested_ist % 16, 0);
 
-        // 3. #DF and #MC on hv_cr3 -> never trust interrupted RSP; always reset to hv_stack_top - 80.
+        // 4. Non-IST CPL0 exception whose 184 B push just crossed below the nest limit ->
+        //    must NOT fall back to interrupted_rsp (which would overlap [current_rsp .. interrupted_rsp)).
+        let boundary_interrupted = hv_stack_top - HV_PRIVATE_STACK_NEST_LIMIT + 16;
+        let boundary_current = boundary_interrupted - 184;
         assert_eq!(
-            select_private_frame_slot(VEC_DF as u64, hv_cr3, hv_cr3, hv_stack_top, 0x0021_E128),
+            select_private_frame_slot(
+                u64::from(ExceptionVector::GeneralProtection.as_u8()),
+                hv_cr3,
+                hv_cr3,
+                hv_stack_top,
+                boundary_current,
+                boundary_interrupted,
+            ),
+            hv_stack_top - 80
+        );
+
+        // 5. #DF and #MC on hv_cr3 -> never trust either RSP; always reset to hv_stack_top - 80.
+        assert_eq!(
+            select_private_frame_slot(
+                VEC_DF as u64,
+                hv_cr3,
+                hv_cr3,
+                hv_stack_top,
+                ist_df_rsp,
+                0x0021_E128
+            ),
             hv_stack_top - 80
         );
         assert_eq!(
-            select_private_frame_slot(VEC_MC as u64, hv_cr3, hv_cr3, hv_stack_top, 0x0021_E128),
+            select_private_frame_slot(
+                VEC_MC as u64,
+                hv_cr3,
+                hv_cr3,
+                hv_stack_top,
+                ist_mc_rsp,
+                0x0021_E128
+            ),
             hv_stack_top - 80
         );
 
-        // 4. Out-of-bounds interrupted RSP (entry stack / overflow) -> reset to hv_stack_top - 80.
+        // 6. Out-of-bounds RSPs (SYSCALL entry stack / overflow) -> reset to hv_stack_top - 80.
         assert_eq!(
             select_private_frame_slot(
                 VEC_DB as u64,
                 hv_cr3,
                 hv_cr3,
                 hv_stack_top,
+                ist_db_rsp,
                 0xFFFF_FFFF_C000_8FF0
             ),
             hv_stack_top - 80
@@ -1657,6 +1772,7 @@ mod tests {
                 hv_cr3,
                 hv_cr3,
                 hv_stack_top,
+                ist_db_rsp,
                 hv_stack_top - HV_PRIVATE_STACK_NEST_LIMIT - 0x100
             ),
             hv_stack_top - 80
@@ -1684,7 +1800,13 @@ mod tests {
         );
 
         fn mock_hook(frame: &ExceptionFrame) -> Option<ExceptionAction> {
-            if frame.vector == u64::from(ExceptionVector::Breakpoint.as_u8()) {
+            // Attempt AdvanceRip on #BP (valid) and also on #DF/#MC (must be refused!).
+            if matches!(
+                frame.vector as u8,
+                v if v == ExceptionVector::Breakpoint.as_u8()
+                    || v == ExceptionVector::DoubleFault.as_u8()
+                    || v == ExceptionVector::MachineCheck.as_u8()
+            ) {
                 Some(ExceptionAction::AdvanceRip {
                     next_rip: frame.rip + 1,
                 })
@@ -1711,12 +1833,57 @@ mod tests {
                 bp_frame.from_user,
             )
         };
-        clear_exception_hook();
-
         assert_eq!(status, STUB_ACTION_RESUME);
         assert_eq!(bp_frame.rip, 0x401001);
 
-        // Fatal #DF never returns STUB_ACTION_RESUME.
+        // Fatal #DF and #MC must NEVER resume even when an ExceptionHook returns AdvanceRip.
+        for vec in [ExceptionVector::DoubleFault, ExceptionVector::MachineCheck] {
+            let mut abort_frame = ExceptionFrame {
+                vector: u64::from(vec.as_u8()),
+                error_code: 0,
+                rip: 0x401000,
+                cs: u64::from(USER_CODE64_SELECTOR),
+                from_user: 1,
+                saved_cr3: 0x80_0000,
+                ..ExceptionFrame::default()
+            };
+            let abort_status = unsafe {
+                cvm_hv_exception_dispatch(
+                    abort_frame.vector,
+                    0,
+                    &mut abort_frame,
+                    abort_frame.saved_cr3,
+                    abort_frame.from_user,
+                )
+            };
+            assert_eq!(abort_status, STUB_ACTION_FATAL_HALT);
+            assert_eq!(abort_frame.rip, 0x401000);
+        }
+
+        // Out-of-range vector must also fail closed.
+        let mut bogus_frame = ExceptionFrame {
+            vector: 256 + u64::from(ExceptionVector::Breakpoint.as_u8()),
+            rip: 0x401000,
+            cs: u64::from(USER_CODE64_SELECTOR),
+            from_user: 1,
+            saved_cr3: 0x80_0000,
+            ..ExceptionFrame::default()
+        };
+        assert_eq!(
+            unsafe {
+                cvm_hv_exception_dispatch(
+                    bogus_frame.vector,
+                    0,
+                    &mut bogus_frame,
+                    bogus_frame.saved_cr3,
+                    bogus_frame.from_user,
+                )
+            },
+            STUB_ACTION_FATAL_HALT
+        );
+        clear_exception_hook();
+
+        // Default routing for #DF never returns STUB_ACTION_RESUME.
         let mut df_frame = ExceptionFrame {
             vector: u64::from(ExceptionVector::DoubleFault.as_u8()),
             error_code: 0,
