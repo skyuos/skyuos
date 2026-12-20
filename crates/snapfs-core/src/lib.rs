@@ -3,8 +3,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub mod blkptr;
 pub mod block_io;
+pub mod cache;
 pub mod machine;
 pub mod types;
 pub mod uberblock;
@@ -15,6 +18,7 @@ pub use blkptr::{
     MAX_PHYS_LEN_SECTORS,
 };
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
+pub use cache::{BlockCache, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
 };
