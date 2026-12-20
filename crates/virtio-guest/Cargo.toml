@@ -11,3 +11,6 @@ snapfs-core = { path = "../snapfs-core" }
 
 [dev-dependencies]
 frame-mock = { path = "../frame-mock" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

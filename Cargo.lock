@@ -242,6 +242,8 @@ dependencies = [
  "hv-abi",
  "p0-frame",
  "sha2",
+ "snapfs-core",
+ "virtio-guest",
  "x25519-dalek",
  "zeroize",
 ]

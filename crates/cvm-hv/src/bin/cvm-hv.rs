@@ -1418,12 +1418,95 @@ mod boot {
         assert_eq!(USER_CODE64_SELECTOR, 0x23);
     }
 
+    static CORE0_SHARED_STATE: cvm_hv::events_timer::AtomicVcpuSharedState =
+        cvm_hv::events_timer::AtomicVcpuSharedState::new();
+
+    fn init_core0_events_timer() {
+        use cvm_hv::events_timer::{
+            arch::{detect_tsc_khz, rdtsc, HardwareHaltCpu},
+            handle_set_timer, poll_or_halt_with_backend, PvClockParams, SharedStateOps, TscScale,
+        };
+        use cvm_hv::scheduler::CoreScheduler;
+        use hv_abi::EV_TIMER;
+
+        let tsc_khz = detect_tsc_khz();
+        let scale = TscScale::from_tsc_khz(tsc_khz).expect("valid TSC scale");
+        let t0_tsc = rdtsc();
+        let params = PvClockParams::new(scale, t0_tsc, 0, 0).expect("valid pv clock params");
+        params
+            .publish_to(&CORE0_SHARED_STATE)
+            .expect("publish pv clock params");
+
+        let read_back = CORE0_SHARED_STATE.read_time_params();
+        assert_eq!(read_back.scale.mult, scale.mult);
+        assert_eq!(read_back.scale.shift, scale.shift);
+        assert_eq!(read_back.tsc_epoch_raw, t0_tsc);
+        assert_eq!(
+            CORE0_SHARED_STATE.load_seq(Ordering::Acquire) & 1,
+            0,
+            "seqlock must be even after publish"
+        );
+
+        let t1_tsc = rdtsc();
+        let now_ns = read_back
+            .monotonic_ns_from_tsc(t1_tsc)
+            .expect("monotonic conversion");
+
+        let mut sched = CoreScheduler::new(0);
+        sched.register(1).expect("register smoke partition");
+        let base_ns = now_ns.saturating_add(1_000_000);
+        let host_dl = sched.start(base_ns).expect("start core 0 scheduler");
+        assert_eq!(host_dl, base_ns.saturating_add(HOST_QUANTUM_NS));
+
+        // Far-future SetTimer must not postpone the 2 ms host quantum.
+        let far = handle_set_timer(
+            &mut sched,
+            1,
+            &CORE0_SHARED_STATE,
+            base_ns,
+            base_ns.saturating_add(100_000_000),
+        )
+        .expect("far-future SetTimer");
+        assert_eq!(far.effective_lapic_deadline_ns, Some(host_dl));
+        assert_eq!(sched.host_quantum_deadline_ns(), host_dl);
+
+        // Past nonzero SetTimer immediately latches EV_TIMER without halting.
+        let expired = handle_set_timer(
+            &mut sched,
+            1,
+            &CORE0_SHARED_STATE,
+            base_ns,
+            base_ns.saturating_sub(1),
+        )
+        .expect("immediate SetTimer");
+        assert!(expired.expired_immediately);
+        assert_eq!(
+            CORE0_SHARED_STATE.load_pending_events(Ordering::Acquire),
+            EV_TIMER
+        );
+
+        // PollOrHalt runs CLI, sees EV_TIMER pending, and returns without STI; HLT.
+        let mut cpu = HardwareHaltCpu;
+        let poll_out = poll_or_halt_with_backend(
+            &mut sched,
+            1,
+            &CORE0_SHARED_STATE,
+            &mut || base_ns,
+            &mut cpu,
+        )
+        .expect("PollOrHalt immediate return");
+        assert!(!poll_out.halted());
+        assert_eq!(poll_out.events(), EV_TIMER);
+        CORE0_SHARED_STATE.reset_zeroed();
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
         let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
         init_core0_syscall();
         let (lapic, bsp_apic_id, topo) = init_core0_smp(hv_cr3_0, entry_area_pdpt_hpa);
+        init_core0_events_timer();
 
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
         cvm_hv::serial::write_str("\n");
@@ -1448,6 +1531,8 @@ mod boot {
         }
 
         cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::EVENTS_TIMER_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }

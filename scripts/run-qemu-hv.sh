@@ -7,6 +7,7 @@ MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_BANNER="cvm-hv: PVH boot ok (64-bit long mode)"
 EXPECTED_ENTRY_AREA_BANNER="cvm-hv: entry area core 0 ok"
 EXPECTED_SYSCALL_BANNER="cvm-hv: syscall trampoline ok"
+EXPECTED_EVENTS_TIMER_BANNER="cvm-hv: events/timer/pv-clock ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
 
 PROFILE="debug"
@@ -175,4 +176,9 @@ if ! grep -qF "${EXPECTED_RUN_USER_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04/HV06/HV14 QEMU PVH boot + entry area + syscall + run_user_asid check passed (${PROFILE}, exit=${QEMU_EXIT})."
+if ! grep -qF "${EXPECTED_EVENTS_TIMER_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_EVENTS_TIMER_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06/HV14/HV15 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock check passed (${PROFILE}, exit=${QEMU_EXIT})."
