@@ -5,6 +5,7 @@
 
 pub mod blkptr;
 pub mod block_io;
+pub mod codec;
 pub mod machine;
 pub mod types;
 
@@ -14,6 +15,12 @@ pub use blkptr::{
     MAX_PHYS_LEN_SECTORS,
 };
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
+pub use codec::{
+    decode_block, encode_data_block, encode_indirect_block, is_all_zero_block, logical_blake3_leaf,
+    logical_blake3_ptr_entries, logical_blake3_with_domain, phys_blake3_128, CodecError,
+    EncodedBlock, DOMAIN_DNODE_BLOCK, DOMAIN_LEAF, DOMAIN_OBJSET_ROOT, DOMAIN_PTR_BLOCK,
+    LOGICAL_PTR_PROJECTION_LEN, LZ4_LEN_PREFIX, MAX_LZ4_COMPRESSED_BYTES, MAX_LZ4_STORED_BYTES,
+};
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
 };
