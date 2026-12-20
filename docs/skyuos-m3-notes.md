@@ -8,7 +8,21 @@ _Pending._
 
 ## IO03
 
-_Pending._
+- Branch: `gemini/IO03-worker-poll-sleep`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero heap allocation on the hot path, `Cargo.toml` / `Cargo.lock` untouched):
+  - `crates/partition0-io/src/poll_sleep.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - `HOT_WINDOW_NS = 50_000` (50 µs adaptive hot-polling window, design §7.1), `hot_window_expired(last_work_ns, now_ns, hot_window_ns)` using saturating subtraction, `should_wake_worker(poll_active)`, and atomic `notify_worker_if_sleeping(pending_events, event_bit, poll_active)` matching `DmaNotify` (`fetch_or(Release)` -> `fence(SeqCst)` -> `load(Acquire)` -> IPI iff `poll_active == 0`).
+    - `WorkerPollState` (`Polling`, `SleepArmed`, `Sleeping`), `PollStepOutcome` (`WorkProcessed`, `HotSpin`, `EventsPending`, `SleepAborted`, `SleptAndWoke`), `PollSleepError` (`UnassignedPartition`, `MissingArena`, `Arena`), `validate_assigned_rings`, `PollSleepOps` trait, and `FramePollBackend<'a, F: P0Frame>` (resolves agent arenas per call so arena borrows never conflict with `&mut F` hypercalls).
+    - `WorkerPoller` implementing the adaptive 50 µs hot window (re-anchoring `last_work_ns = now_ns` safely on clock wrap/regression so it never panics or livelocks) and the exact design §7.1 five-step poll-to-sleep transition:
+      1. Atomically take `pending_events` once (aborting immediately with `EventsPending` if nonzero and never clearing `pending_events` after step 1).
+      2. Arm `used.avail_event = last_avail_idx` (`Release`) on every attached `DeviceSplitRing`, then clear `poll_active = false`.
+      3. Issue a full `SeqCst` store-load barrier (`MFENCE`).
+      4. Re-check `avail.idx != last_avail_idx` on every attached ring (plus optional non-destructive `wake_pending`). On any new work or arena error, immediately restore `poll_active = true`, return to `Polling`, and do not sleep.
+      5. Only when every ring remains empty, enter `Sleeping` and call `PollOrHalt`; on wakeup, restore `poll_active = true` and refresh `last_work_ns = wake_ns`.
+    - Host unit tests (11 tests) verifying the 50 µs hot-window boundary (`49_999` vs `50_000 ns`), exact 5-step ordering log, lost-wakeup race injection strictly between `ClearPollActive` and `RecheckAvail`, 3-ring re-check abort on ring 2, hot-window reset on activity, guest kick suppression vs wakeup delivery, `u16` `65535 -> 0` wraparound, non-monotonic / wrapping clock safety, step-1 `pending_events` abort & non-destructive step-4 `wake_pending`, step-2a/step-4 arena error fail-safe restoring `poll_active = true`, and `FramePollBackend` integration with `MockP0Frame` (including `UnassignedPartition` and `MissingArena`).
+- Gotchas:
+  - `pending_events` is cleared strictly in step 1 and **never** again during steps 2–5 so a doorbell arriving between step 4 and `PollOrHalt` remains pending for `CLI; test pending_events; STI; HLT`.
+  - `step_with_frame` validates `ctx.is_assigned(ring.partition_id())` on every attached ring before polling or arming, enforcing §7.1 per-worker static routing so `poll_active` elision cannot drop an IPI across cores.
 
 ## IO05
 
@@ -61,7 +75,20 @@ _Pending._
 
 ## LX03
 
-_Pending._
+- Branch: `gemini/LX03-vm-mappings`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero panics):
+  - `crates/linux-abi/src/vm_mappings.rs`: `USER_MMAP_MIN` (`0x1_0000`), `DEFAULT_MMAP_BASE` (`0x4000_0000`), `MmapFlags` (`SHARED`, `PRIVATE`, `FIXED`, `ANONYMOUS`, `FIXED_NOREPLACE`), `VmMapping` (page-aligned non-overlapping user ranges with per-page `PageFrame` backing vectors and `ProtFlags`), and `VmMapSet` (sorted `BTreeMap<u64, VmMapping>` plus `brk_base`/`brk_cur`).
+    - `mmap(space, alloc, asid, hint, len, prot, flags)`: validates ASID, non-zero page-rounded length (checked arithmetic rejecting overflow / `>= USER_VA_LIMIT`), `MAP_PRIVATE | MAP_ANONYMOUS` flags, and `ProtFlags`; supports `MAP_FIXED`, `MAP_FIXED_NOREPLACE` (`EEXIST` on overlap), hinted placement, and unhinted upward search with wrap-around fallback. Allocates zeroed frames via `FrameAllocator::alloc_zeroed`, stages `MmuOp::map` in `<= 64`-op chunks via `VmSpaceOps::map_batch` with `MmuProgress::done` resume loops, and rolls back cleanly (`dec_ref` for new frames, in-place restore of displaced present PTEs + unmap of newly created PTEs, displaced VMA metadata preserved) returning `Errno::ENOMEM` on frame or PT quota exhaustion.
+    - `munmap(space, alloc, asid, addr, len)`: handles full removal, head/tail trim, middle split, multi-VMA spanning ranges, and unmapped holes; unmaps mapped sub-ranges via `VmSpaceOps::unmap` with `MmuProgress::resume_vaddr` resume loops and calls `FrameAllocator::dec_ref_and_scrub` on freed frames.
+    - `mprotect(space, asid, addr, len, prot)`: enforces full VMA coverage (unmapped page -> `Errno::ENOMEM` per Linux spec), splits/coalesces adjacent VMAs with matching `prot`/`flags`, stages updates through `VmSpaceOps::map_batch` (`<= 64` ops, `MmuProgress::done` resume loop) using `MmuOp::map` (`PROT_NONE -> non-NONE`), `MmuOp::unmap` (`non-NONE -> PROT_NONE`), and `MmuOp::protect` (`non-NONE -> non-NONE`), and rolls back already-applied ops on error.
+    - `brk(space, alloc, asid, new_brk)`: `brk(0)` queries current break; values `< brk_base`, `>= USER_VA_LIMIT`, or growth colliding with an existing VMA return current `brk` unchanged (Linux `brk(2)`); growth allocates zeroed pages + maps via resumable `MmuBatch` (rolling back with `Errno::ENOMEM` on OOM/quota exhaustion, leaving `brk` unchanged); shrinking unmaps and scrubs tail pages via `munmap`.
+    - Unit tests over `frame-mock` (`MockFrame`) plus a `SpyVmSpace` wrapper verify `mmap` (RW/RO/RX, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, overlap splitting, `PROT_NONE`, alignment/overflow/flag validation, hint wrap), `munmap` (full, head, tail, middle split, multi-VMA, shared refcount preservation), `mprotect` (split/coalesce, `PROT_NONE` round-trip, unmapped -> `ENOMEM`), `brk` (query, grow, shrink, collision refusal), `> 64`-page multi-batch `MmuProgress` resume (`done` and `resume_vaddr`), and `ENOMEM` quota-exhaustion rollback across `mmap`, `MAP_FIXED`, `mprotect`, and `brk`.
+  - `crates/linux-abi/src/lib.rs`: Adds `pub mod vm_mappings;` and re-exports `DEFAULT_MMAP_BASE`, `MmapFlags`, `USER_MMAP_MIN`, `VmMapSet`, and `VmMapping`.
+- Gotchas:
+  - Consistent with `frame-api`'s `VmSpaceOps` contract, `PROT_NONE` VMAs retain their zeroed backing `PageFrame`s in VMA metadata while keeping PTEs unmapped (so `mprotect` can transition `PROT_NONE <-> non-NONE` without allocating frames).
+  - For `MAP_FIXED` replacement, `mmap` installs the new PTEs *before* mutating VMA metadata so that if a later page hits PT quota `Enomem`, previously mapped displaced PTEs can be restored in place with zero extra PT frame allocations and VMA metadata remains untouched.
+  - `run_map_batch_resumable` and `run_unmap_resumable` guard against non-progressing (`done == 0` or `resume_vaddr <= cur` with `HvStatus::Ok`) hypercall responses by returning `FrameError::InvalidState`.
+  - Neither `VmMapping` nor `VmMapSet` derives `Clone` because they hold owning `PageFrame` handles counted by `FrameAllocator` (covered by `compile_fail` doctests).
 
 ## LX04
 
@@ -69,7 +96,20 @@ _Pending._
 
 ## LX05
 
-_Pending._
+- Branch: `gemini/LX05-fd-table`
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, no `Cargo.toml`/`Cargo.lock` changes):
+  - `crates/linux-abi/src/fd_table.rs`:
+    - Linux x86-64 flag/command constants (`O_ACCMODE`, `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `FD_CLOEXEC`, `F_DUPFD`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, `F_DUPFD_CLOEXEC`, `DEFAULT_MAX_FDS`).
+    - `OpenFlags` and `FdFlags` bitmask newtypes matching the `EventMask`/`ProtFlags` convention (`from_bits`, `from_bits_truncate`, `bits`, `contains`, `union`, `intersection`, `insert`, `remove`, bitwise operators, plus `OpenFlags::access_mode`, `is_valid_access_mode`, `is_readable`, `is_writable`, `status_flags`, `for_ofd`, `with_status_flags`).
+    - `ObjectId`, `OfdId`, `OfdKind` (`Stdin`, `Stdout`, `Stderr`, `Custom(ObjectId)`), and `OpenFileDesc<H = OfdKind>` (`kind`, `flags`, `offset`). `OpenFileDesc::new` / `with_offset` strip `O_CLOEXEC` and creation flags via `OpenFlags::for_ofd()` so `F_GETFL` never leaks per-fd or creation flags.
+    - `FDTable<H = OfdKind>`: slab-backed refcounted open file descriptions (no `Rc`/`RefCell`, sequential `&self`/`&mut self` per design §4.2) with `new`, `max_fds`, `len`, `is_empty`, `is_open`, `alloc`, `get`, `get_mut`, `ofd_id`, `ofd_refcount`, `get_fd_flags`, `set_fd_flags`, `dup`, `dup2` / `dup2_replacing`, `dup3` / `dup3_replacing`, `fcntl`, `close`, and `close_on_exec`.
+    - Unit tests covering ABI constant values, flag helpers, lowest-free-fd allocation + gap reuse + `EMFILE`, `EBADF` on negative/closed/out-of-range fds, `dup` shared OFD offset/status flags with cleared `FD_CLOEXEC`, `dup2` self-dup no-op vs atomic replacement (including same-OFD target), `dup3` validation + `O_CLOEXEC`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL` preserving access mode), `close` refcount drop, `close_on_exec` selective cleanup + OFD slot reuse, and custom generic handle type `H`.
+  - `crates/linux-abi/src/lib.rs`: Added `pub mod fd_table;` and re-exports.
+- Gotchas:
+  - `FDTable::fcntl` checks `EBADF` before decoding `cmd`/`arg`; `F_DUPFD*` rejects `min_fd < 0`, `i32`-overflowing `min_fd`, and `min_fd >= max_fds` with `Errno::EINVAL` (Linux spec), reserving `Errno::EMFILE` strictly for an in-range search with no free descriptor `< max_fds`.
+  - `F_SETFL` mutates only `OpenFlags::STATUS_FLAGS` (`O_APPEND | O_NONBLOCK`), preserving access mode and non-status bits; `F_SETFD` truncates to `FD_CLOEXEC`.
+  - `dup2(oldfd, newfd)` is a strict no-op preserving `FD_CLOEXEC` when `oldfd == newfd` and open; `dup3` checks `oldfd == newfd` and unknown flags (`!O_CLOEXEC`) first with `EINVAL`.
+  - Callers needing to flush/release backing resources when `dup2`/`dup3` replaces an open `newfd` whose refcount hits `0` should use `dup2_replacing` / `dup3_replacing`.
 
 ## LX06
 

@@ -6,14 +6,21 @@
 extern crate alloc;
 
 pub mod errno;
+pub mod fd_table;
 pub mod frame_alloc;
 pub mod run_loop;
 pub mod scheduler;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
+pub mod vm_mappings;
 
 pub use errno::Errno;
+pub use fd_table::{
+    FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
+    FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
 pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
@@ -30,6 +37,7 @@ pub use user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
     PREEMPT_COPY_CHUNK,
 };
+pub use vm_mappings::{MmapFlags, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, USER_MMAP_MIN};
 
 #[cfg(test)]
 mod tests {
