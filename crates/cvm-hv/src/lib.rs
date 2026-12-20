@@ -13,6 +13,7 @@ pub mod lapic;
 pub mod mmu_map;
 pub mod page_table;
 pub mod partition_map;
+pub mod scheduler;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
@@ -44,6 +45,14 @@ pub use mmu_map::{
     TlbInvalidator, PCID_MASK,
 };
 pub use page_table::*;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use scheduler::LapicQuantumTimer;
+pub use scheduler::{
+    deadline_delta_to_lapic_ticks, deadline_delta_to_lapic_ticks_clamped,
+    effective_lapic_deadline_ns, evt_masked_from_shared, validate_lapic_timer_vector,
+    CoreScheduler, PartitionRunState, PartitionSlot, QuantumTimerBackend, SchedulerError,
+    TimerTickOutcome, MAX_CORE_PARTITIONS,
+};
 pub use smp::*;
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).
