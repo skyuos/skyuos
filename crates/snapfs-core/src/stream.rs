@@ -20,20 +20,32 @@
 //!
 //! Each record begins with a 1-byte tag:
 //!
-//! - `1` (`Object`, 64 bytes): `id: u64`, `obj_type: u8` (`!= None`),
+//! - `1` (`Object`, 64 bytes): `id: u64`, `obj_type: u8` (dataset whitelist:
+//!   `MetaDnode | FileData | Directory | Symlink`),
 //!   `replace: u8` (`0` or `1`), `nlevels: u8` (`1..=5`), `mode: u32`,
 //!   `size: u64`, `uid: u32`, `gid: u32`, `nlink: u32`, `flags: u32`,
 //!   `atime_ns: u64`, `mtime_ns: u64`, `ctime_ns: u64`. `generation` and
 //!   `used_blocks` are intentionally excluded from the wire format (§6.3).
 //! - `2` (`FreeObjects`, 17 bytes): `first: u64`, `count: u64` (`count >= 1`,
 //!   `first + count` must not overflow `u64`).
-//! - `3` (`Write`, 4113 bytes): `id: u64`, `block_idx: u64`, `data: [u8; 4096]`
+//! - `3` (`Write`, 4113 bytes): `id: u64`, `block_idx: u64`
+//!   (`< max_blocks_for_nlevels(STREAM_MAX_NLEVELS)`), `data: [u8; 4096]`
 //!   (all-zero payloads are rejected on both encode and decode; sparse holes
 //!   must be sent as `Free`).
 //! - `4` (`Free`, 25 bytes): `id: u64`, `first_block: u64`, `count: u64`
 //!   (`count >= 1`, `first_block + count` must not overflow `u64`).
 //! - `5` (`End`, 9 bytes): `record_count: u64` explicit stream terminator
 //!   counting the preceding payload records.
+//!
+//! # Scope & Integrity Model
+//!
+//! This module implements only the canonical binary framing and per-record
+//! validation. Stream-level ordering, duplicate or overlapping record checks,
+//! and height-collapse span enforcement live in the sender (`FS24`) and
+//! receiver (`FS26`). End-to-end integrity and authenticity rely on `recv`
+//! comparing the committed root's `logical_blake3` digest against
+//! `target_root_logical` and on packfile AEAD sealing (§§6.3, 6.5, 7.1), not on
+//! per-record wire checksums.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -42,6 +54,7 @@ use core::fmt;
 use ckpt_types::ManifestId;
 
 use crate::codec::is_all_zero_block;
+use crate::dnode::{max_blocks_for_nlevels, MAX_NLEVELS};
 use crate::types::{ObjectId, BLOCK_SIZE};
 use crate::uberblock::ObjectType;
 
@@ -53,8 +66,14 @@ pub const STREAM_VERSION: u32 = 1;
 
 /// Maximum allowed tree height (`nlevels`) in a [`StreamRecord::Object`].
 ///
-/// Matches the fan-out-64 dnode height bound (`1..=5`).
-pub const STREAM_MAX_NLEVELS: u8 = 5;
+/// Reuses [`crate::dnode::MAX_NLEVELS`] (`5`, covering `64^4 = 16,777,216` blocks).
+pub const STREAM_MAX_NLEVELS: u8 = MAX_NLEVELS;
+
+/// Exclusive upper bound on logical `block_idx` accepted in [`StreamRecord::Write`].
+const MAX_WRITE_BLOCK_COUNT: u64 = match max_blocks_for_nlevels(STREAM_MAX_NLEVELS) {
+    Ok(n) => n,
+    Err(_) => panic!("STREAM_MAX_NLEVELS must be valid"),
+};
 
 /// Byte length of a full (no-base) [`StreamHeader`] on the wire.
 pub const STREAM_FULL_HEADER_LEN: usize = 8 + 4 + 16 + 16 + 16 + 1;
@@ -284,7 +303,7 @@ impl StreamRecord {
             Self::Object {
                 obj_type, nlevels, ..
             } => {
-                if *obj_type == ObjectType::None {
+                if !is_dataset_object_type(*obj_type) {
                     return Err(StreamError::InvalidObjectType(*obj_type));
                 }
                 if *nlevels == 0 || *nlevels > STREAM_MAX_NLEVELS {
@@ -293,7 +312,15 @@ impl StreamRecord {
                 Ok(())
             }
             Self::FreeObjects { first, count } => validate_range(first.0, *count),
-            Self::Write { data, .. } => {
+            Self::Write {
+                block_idx, data, ..
+            } => {
+                if *block_idx >= MAX_WRITE_BLOCK_COUNT {
+                    return Err(StreamError::BlockIndexOutOfRange {
+                        block_idx: *block_idx,
+                        max_exclusive: MAX_WRITE_BLOCK_COUNT,
+                    });
+                }
                 if is_all_zero_block(data) {
                     return Err(StreamError::AllZeroWrite);
                 }
@@ -418,7 +445,7 @@ impl StreamRecord {
                 let raw_type = reader.read_u8()?;
                 let obj_type = ObjectType::from_u8(raw_type)
                     .ok_or(StreamError::UnknownObjectType(raw_type))?;
-                if obj_type == ObjectType::None {
+                if !is_dataset_object_type(obj_type) {
                     return Err(StreamError::InvalidObjectType(obj_type));
                 }
                 let replace = match reader.read_u8()? {
@@ -464,6 +491,12 @@ impl StreamRecord {
             RECORD_TAG_WRITE => {
                 let id = ObjectId::new(reader.read_u64_le()?);
                 let block_idx = reader.read_u64_le()?;
+                if block_idx >= MAX_WRITE_BLOCK_COUNT {
+                    return Err(StreamError::BlockIndexOutOfRange {
+                        block_idx,
+                        max_exclusive: MAX_WRITE_BLOCK_COUNT,
+                    });
+                }
                 let data_slice = reader.take(BLOCK_SIZE)?;
                 let data_arr: &[u8; BLOCK_SIZE] =
                     data_slice.try_into().map_err(|_| StreamError::Truncated)?;
@@ -517,10 +550,17 @@ pub enum StreamError {
     InvalidBool(u8),
     /// Object type byte did not match any known [`ObjectType`] tag.
     UnknownObjectType(u8),
-    /// Object record used a disallowed [`ObjectType`] (such as [`ObjectType::None`]).
+    /// Object record used a non-dataset [`ObjectType`] (`None`, `AllocTree`, `Deadlist`, or `ObjSetRoot`).
     InvalidObjectType(ObjectType),
     /// Object record `nlevels` was outside `1..=STREAM_MAX_NLEVELS` (`1..=5`).
     InvalidNlevels(u8),
+    /// `Write` record `block_idx` exceeded the maximum addressable block index.
+    BlockIndexOutOfRange {
+        /// Out-of-range logical block index from the `Write` record.
+        block_idx: u64,
+        /// Exclusive upper bound (`max_blocks_for_nlevels(STREAM_MAX_NLEVELS)`).
+        max_exclusive: u64,
+    },
     /// `FreeObjects` or `Free` record had `count == 0`.
     ZeroCount,
     /// Range arithmetic (`first + count` or buffer length) overflowed.
@@ -560,6 +600,13 @@ impl fmt::Display for StreamError {
                     "invalid object nlevels {n} (expected 1..={STREAM_MAX_NLEVELS})"
                 )
             }
+            Self::BlockIndexOutOfRange {
+                block_idx,
+                max_exclusive,
+            } => write!(
+                f,
+                "write block_idx {block_idx} out of range (expected < {max_exclusive})"
+            ),
             Self::ZeroCount => f.write_str("free record count must be at least 1"),
             Self::IntegerOverflow => f.write_str("integer overflow in stream codec"),
             Self::AllZeroWrite => f.write_str("all-zero Write payload rejected; use Free"),
@@ -672,6 +719,14 @@ pub fn decode_stream(bytes: &[u8]) -> Result<(StreamHeader, Vec<StreamRecord>), 
             record => records.push(record),
         }
     }
+}
+
+#[inline]
+const fn is_dataset_object_type(obj_type: ObjectType) -> bool {
+    matches!(
+        obj_type,
+        ObjectType::MetaDnode | ObjectType::FileData | ObjectType::Directory | ObjectType::Symlink
+    )
 }
 
 fn validate_range(first: u64, count: u64) -> Result<(), StreamError> {
@@ -1210,6 +1265,10 @@ mod tests {
             StreamError::UnknownObjectType(42),
             StreamError::InvalidObjectType(ObjectType::None),
             StreamError::InvalidNlevels(0),
+            StreamError::BlockIndexOutOfRange {
+                block_idx: MAX_WRITE_BLOCK_COUNT,
+                max_exclusive: MAX_WRITE_BLOCK_COUNT,
+            },
             StreamError::ZeroCount,
             StreamError::IntegerOverflow,
             StreamError::AllZeroWrite,
@@ -1227,6 +1286,337 @@ mod tests {
             let mut s = String::new();
             fmt::write(&mut s, format_args!("{err}")).unwrap();
             assert!(!s.is_empty());
+        }
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let mut nibbles = Vec::with_capacity(s.len());
+        for b in s.bytes() {
+            let n = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                b' ' | b'\n' | b'\r' | b'\t' | b'_' => continue,
+                _ => panic!("invalid hex byte: {b}"),
+            };
+            nibbles.push(n);
+        }
+        assert_eq!(nibbles.len() % 2, 0, "hex string must have even length");
+        nibbles
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0] << 4) | c[1])
+            .collect()
+    }
+
+    #[test]
+    fn golden_vectors_headers_and_all_records() {
+        // Full StreamHeader (61 B)
+        let full = StreamHeader {
+            lineage_id: [
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                0x0e, 0x0f,
+            ],
+            target_root_phys: [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f,
+            ],
+            target_root_logical: [
+                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
+                0x2e, 0x2f,
+            ],
+            base: None,
+        };
+        let full_hex = hex_decode(
+            "534b595553543031 \
+             01000000 \
+             000102030405060708090a0b0c0d0e0f \
+             101112131415161718191a1b1c1d1e1f \
+             202122232425262728292a2b2c2d2e2f \
+             00",
+        );
+        assert_eq!(full_hex.len(), STREAM_FULL_HEADER_LEN);
+        assert_eq!(encode_header(&full), full_hex);
+        assert_eq!(decode_header(&full_hex), Ok(full));
+
+        // Incremental StreamHeader (109 B)
+        let inc = StreamHeader {
+            lineage_id: [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+                0xae, 0xaf,
+            ],
+            target_root_phys: [
+                0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd,
+                0xbe, 0xbf,
+            ],
+            target_root_logical: [
+                0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd,
+                0xce, 0xcf,
+            ],
+            base: Some(StreamBase {
+                manifest_id: ManifestId::from_bytes([
+                    0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc,
+                    0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+                    0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+                ]),
+                root_logical: [
+                    0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc,
+                    0xfd, 0xfe, 0xff,
+                ],
+            }),
+        };
+        let inc_hex = hex_decode(
+            "534b595553543031 \
+             01000000 \
+             a0a1a2a3a4a5a6a7a8a9aaabacadaeaf \
+             b0b1b2b3b4b5b6b7b8b9babbbcbdbebf \
+             c0c1c2c3c4c5c6c7c8c9cacbcccdcecf \
+             01 \
+             d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef \
+             f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        );
+        assert_eq!(inc_hex.len(), STREAM_INC_HEADER_LEN);
+        assert_eq!(encode_header(&inc), inc_hex);
+        assert_eq!(decode_header(&inc_hex), Ok(inc));
+
+        // Object (64 B)
+        let obj = StreamRecord::Object {
+            id: ObjectId::new(0x0102_0304_0506_0708),
+            obj_type: ObjectType::Directory,
+            replace: true,
+            nlevels: 4,
+            mode: 0x1112_1314,
+            size: 0x2122_2324_2526_2728,
+            uid: 0x3132_3334,
+            gid: 0x4142_4344,
+            nlink: 0x5152_5354,
+            flags: 0x6162_6364,
+            atime_ns: 0x7172_7374_7576_7778,
+            mtime_ns: 0x8182_8384_8586_8788,
+            ctime_ns: 0x9192_9394_9596_9798,
+        };
+        let obj_hex = hex_decode(
+            "01 \
+             0807060504030201 \
+             03 01 04 \
+             14131211 \
+             2827262524232221 \
+             34333231 \
+             44434241 \
+             54535251 \
+             64636261 \
+             7877767574737271 \
+             8887868584838281 \
+             9897969594939291",
+        );
+        assert_eq!(obj_hex.len(), RECORD_LEN_OBJECT);
+        assert_eq!(encode_record(&obj).unwrap(), obj_hex);
+        assert_eq!(decode_record(&obj_hex), Ok(obj));
+
+        // FreeObjects (17 B)
+        let free_objs = StreamRecord::FreeObjects {
+            first: ObjectId::new(0x0102_0304_0506_0708),
+            count: 0x1112_1314_1516_1718,
+        };
+        let free_objs_hex = hex_decode("02 0807060504030201 1817161514131211");
+        assert_eq!(free_objs_hex.len(), RECORD_LEN_FREE_OBJECTS);
+        assert_eq!(encode_record(&free_objs).unwrap(), free_objs_hex);
+        assert_eq!(decode_record(&free_objs_hex), Ok(free_objs));
+
+        // Write (4113 B)
+        let mut payload = Vec::with_capacity(BLOCK_SIZE);
+        for i in 0..BLOCK_SIZE {
+            payload.push((i as u8).wrapping_mul(37).wrapping_add(1));
+        }
+        let data: Box<[u8; BLOCK_SIZE]> = payload.clone().into_boxed_slice().try_into().unwrap();
+        let write = StreamRecord::Write {
+            id: ObjectId::new(0x0102_0304_0506_0708),
+            block_idx: 0x0000_0000_00ab_cdef,
+            data,
+        };
+        let mut write_hex = hex_decode("03 0807060504030201 efcdab0000000000");
+        assert_eq!(
+            &payload[..16],
+            hex_decode("01264b7095badf04294e7398bde2072c").as_slice()
+        );
+        write_hex.extend_from_slice(&payload);
+        assert_eq!(write_hex.len(), RECORD_LEN_WRITE);
+        assert_eq!(encode_record(&write).unwrap(), write_hex);
+        assert_eq!(decode_record(&write_hex), Ok(write));
+
+        // Free (25 B)
+        let free = StreamRecord::Free {
+            id: ObjectId::new(0x0102_0304_0506_0708),
+            first_block: 0x1112_1314_1516_1718,
+            count: 0x2122_2324_2526_2728,
+        };
+        let free_hex = hex_decode("04 0807060504030201 1817161514131211 2827262524232221");
+        assert_eq!(free_hex.len(), RECORD_LEN_FREE);
+        assert_eq!(encode_record(&free).unwrap(), free_hex);
+        assert_eq!(decode_record(&free_hex), Ok(free));
+
+        // End (9 B)
+        let end = StreamRecord::End {
+            record_count: 0x0102_0304_0506_0708,
+        };
+        let end_hex = hex_decode("05 0807060504030201");
+        assert_eq!(end_hex.len(), RECORD_LEN_END);
+        assert_eq!(encode_record(&end).unwrap(), end_hex);
+        assert_eq!(decode_record(&end_hex), Ok(end));
+    }
+
+    #[test]
+    fn dataset_object_type_whitelist_and_non_dataset_rejection() {
+        for allowed in [
+            ObjectType::MetaDnode,
+            ObjectType::FileData,
+            ObjectType::Directory,
+            ObjectType::Symlink,
+        ] {
+            let mut rec = sample_object_record();
+            if let StreamRecord::Object { obj_type, .. } = &mut rec {
+                *obj_type = allowed;
+            }
+            let encoded = encode_record(&rec).unwrap();
+            assert_eq!(decode_record(&encoded), Ok(rec));
+        }
+
+        for rejected in [
+            ObjectType::None,
+            ObjectType::AllocTree,
+            ObjectType::Deadlist,
+            ObjectType::ObjSetRoot,
+        ] {
+            let mut rec = sample_object_record();
+            if let StreamRecord::Object { obj_type, .. } = &mut rec {
+                *obj_type = rejected;
+            }
+            assert_eq!(
+                encode_record(&rec),
+                Err(StreamError::InvalidObjectType(rejected))
+            );
+            let mut wire = encode_record(&sample_object_record()).unwrap();
+            wire[9] = rejected.as_u8();
+            assert_eq!(
+                decode_record(&wire),
+                Err(StreamError::InvalidObjectType(rejected))
+            );
+        }
+    }
+
+    #[test]
+    fn write_block_idx_bounds_match_max_nlevels() {
+        assert_eq!(STREAM_MAX_NLEVELS, MAX_NLEVELS);
+        assert_eq!(
+            MAX_WRITE_BLOCK_COUNT,
+            max_blocks_for_nlevels(STREAM_MAX_NLEVELS).unwrap()
+        );
+        assert_eq!(MAX_WRITE_BLOCK_COUNT, 16_777_216);
+
+        let mut max_valid = sample_write_record(0x42);
+        if let StreamRecord::Write { block_idx, .. } = &mut max_valid {
+            *block_idx = MAX_WRITE_BLOCK_COUNT - 1;
+        }
+        let encoded = encode_record(&max_valid).unwrap();
+        assert_eq!(decode_record(&encoded), Ok(max_valid));
+
+        for bad_idx in [MAX_WRITE_BLOCK_COUNT, MAX_WRITE_BLOCK_COUNT + 1, u64::MAX] {
+            let mut rec = sample_write_record(0x42);
+            if let StreamRecord::Write { block_idx, .. } = &mut rec {
+                *block_idx = bad_idx;
+            }
+            assert_eq!(
+                encode_record(&rec),
+                Err(StreamError::BlockIndexOutOfRange {
+                    block_idx: bad_idx,
+                    max_exclusive: MAX_WRITE_BLOCK_COUNT,
+                })
+            );
+            let mut wire = encode_record(&sample_write_record(0x42)).unwrap();
+            wire[9..17].copy_from_slice(&bad_idx.to_le_bytes());
+            assert_eq!(
+                decode_record(&wire),
+                Err(StreamError::BlockIndexOutOfRange {
+                    block_idx: bad_idx,
+                    max_exclusive: MAX_WRITE_BLOCK_COUNT,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn object_record_fields_align_with_dnode() {
+        use crate::blkptr::BlkPtr;
+        use crate::dnode::Dnode;
+
+        let dnode = Dnode {
+            obj_type: ObjectType::Symlink,
+            nlevels: STREAM_MAX_NLEVELS,
+            mode: 0o120777,
+            size: 128,
+            generation: 9999,
+            uid: 500,
+            gid: 501,
+            nlink: 1,
+            flags: 0x1234_5678,
+            atime_ns: 1_000_000_001,
+            mtime_ns: 2_000_000_002,
+            ctime_ns: 3_000_000_003,
+            root_bp: BlkPtr::hole(),
+            used_blocks: 77,
+        };
+        let mut dnode_buf = [0u8; crate::dnode::DNODE_LEN];
+        dnode.encode(&mut dnode_buf).unwrap();
+        let dnode_rt = Dnode::decode(&dnode_buf).unwrap();
+
+        let rec = StreamRecord::Object {
+            id: ObjectId::new(12),
+            obj_type: dnode_rt.obj_type,
+            replace: false,
+            nlevels: dnode_rt.nlevels,
+            mode: dnode_rt.mode,
+            size: dnode_rt.size,
+            uid: dnode_rt.uid,
+            gid: dnode_rt.gid,
+            nlink: dnode_rt.nlink,
+            flags: dnode_rt.flags,
+            atime_ns: dnode_rt.atime_ns,
+            mtime_ns: dnode_rt.mtime_ns,
+            ctime_ns: dnode_rt.ctime_ns,
+        };
+        let wire = encode_record(&rec).unwrap();
+        assert_eq!(wire.len(), RECORD_LEN_OBJECT);
+        let decoded = decode_record(&wire).unwrap();
+        assert_eq!(decoded, rec);
+        match decoded {
+            StreamRecord::Object {
+                obj_type,
+                nlevels,
+                mode,
+                size,
+                uid,
+                gid,
+                nlink,
+                flags,
+                atime_ns,
+                mtime_ns,
+                ctime_ns,
+                ..
+            } => {
+                assert_eq!(obj_type, dnode.obj_type);
+                assert_eq!(nlevels, dnode.nlevels);
+                assert_eq!(mode, dnode.mode);
+                assert_eq!(size, dnode.size);
+                assert_eq!(uid, dnode.uid);
+                assert_eq!(gid, dnode.gid);
+                assert_eq!(nlink, dnode.nlink);
+                assert_eq!(flags, dnode.flags);
+                assert_eq!(atime_ns, dnode.atime_ns);
+                assert_eq!(mtime_ns, dnode.mtime_ns);
+                assert_eq!(ctime_ns, dnode.ctime_ns);
+            }
+            _ => unreachable!(),
         }
     }
 }
