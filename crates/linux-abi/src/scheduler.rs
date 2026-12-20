@@ -1,0 +1,1164 @@
+//! Single-vCPU FIFO round-robin scheduler, POSIX clocks, `nanosleep`, `EV_TIMER` preemption,
+//! and race-free idle halt (design §4.2, §5).
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use frame_api::{EventMask, FrameError, VerifiedFrame};
+
+use crate::errno::Errno;
+use crate::run_loop::{
+    EventDisposition, EventHandler, KernelLoop, PageFaultHandler, RunStopReason,
+};
+use crate::syscall::SyscallHandler;
+use crate::task::{Task, TaskId, TaskState};
+
+/// Nanoseconds per second (`1_000_000_000`).
+pub const NSEC_PER_SEC: u64 = 1_000_000_000;
+
+/// Linux `CLOCK_REALTIME` identifier (`0`).
+pub const CLOCK_REALTIME: i32 = 0;
+
+/// Linux `CLOCK_MONOTONIC` identifier (`1`).
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+/// Linux `CLOCK_MONOTONIC_RAW` identifier (`4`).
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
+
+/// Default per-task preemption quantum in nanoseconds (2 ms, matching design §4.2 `HOST_QUANTUM`).
+pub const DEFAULT_QUANTUM_NS: u64 = 2_000_000;
+
+// Compile-time proof that `TimeSpec::from_ns(u64)` can never overflow signed `i64` seconds.
+const _: () = assert!((u64::MAX / NSEC_PER_SEC) <= i64::MAX as u64);
+
+/// Linux x86-64 `struct timespec` (`tv_sec` seconds + `tv_nsec` nanoseconds in `[0, 10^9)`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimeSpec {
+    /// Whole seconds component (must be `>= 0` for durations and timestamps).
+    pub tv_sec: i64,
+    /// Sub-second nanoseconds component (must satisfy `0 <= tv_nsec < 1_000_000_000`).
+    pub tv_nsec: i64,
+}
+
+impl TimeSpec {
+    /// Zero duration / epoch timestamp.
+    pub const ZERO: Self = Self {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    /// Creates a raw [`TimeSpec`] without validating its fields.
+    pub const fn new(tv_sec: i64, tv_nsec: i64) -> Self {
+        Self { tv_sec, tv_nsec }
+    }
+
+    /// Validates that `tv_sec >= 0` and `0 <= tv_nsec < NSEC_PER_SEC`, returning
+    /// [`Errno::EINVAL`] otherwise.
+    pub const fn validate(self) -> Result<(), Errno> {
+        if self.tv_sec < 0 || self.tv_nsec < 0 || self.tv_nsec >= NSEC_PER_SEC as i64 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `self` passes [`Self::validate`].
+    pub const fn is_valid(self) -> bool {
+        self.validate().is_ok()
+    }
+
+    /// Returns `true` if both `tv_sec` and `tv_nsec` are zero.
+    pub const fn is_zero(self) -> bool {
+        self.tv_sec == 0 && self.tv_nsec == 0
+    }
+
+    /// Validates and converts `self` to nanoseconds as a `u128`.
+    ///
+    /// Never overflows because `i64::MAX * 1_000_000_000 + 999_999_999 < u128::MAX`.
+    pub const fn to_ns_u128(self) -> Result<u128, Errno> {
+        if let Err(err) = self.validate() {
+            return Err(err);
+        }
+        let secs = self.tv_sec as u128;
+        let nsec = self.tv_nsec as u128;
+        Ok(secs * (NSEC_PER_SEC as u128) + nsec)
+    }
+
+    /// Validates and converts `self` to nanoseconds as a `u64`, returning [`Errno::EOVERFLOW`]
+    /// if the result exceeds `u64::MAX`.
+    pub const fn to_ns(self) -> Result<u64, Errno> {
+        if let Err(err) = self.validate() {
+            return Err(err);
+        }
+        let secs = self.tv_sec as u64;
+        let nsec = self.tv_nsec as u64;
+        let Some(sec_ns) = secs.checked_mul(NSEC_PER_SEC) else {
+            return Err(Errno::EOVERFLOW);
+        };
+        let Some(total) = sec_ns.checked_add(nsec) else {
+            return Err(Errno::EOVERFLOW);
+        };
+        Ok(total)
+    }
+
+    /// Converts a `u64` nanosecond count into a normalized [`TimeSpec`].
+    pub const fn from_ns(ns: u64) -> Self {
+        Self {
+            tv_sec: (ns / NSEC_PER_SEC) as i64,
+            tv_nsec: (ns % NSEC_PER_SEC) as i64,
+        }
+    }
+
+    /// Converts a `u128` nanosecond count into a normalized [`TimeSpec`], returning
+    /// [`Errno::EOVERFLOW`] if whole seconds exceed `i64::MAX`.
+    pub const fn from_ns_u128(ns: u128) -> Result<Self, Errno> {
+        let secs = ns / (NSEC_PER_SEC as u128);
+        let nsec = ns % (NSEC_PER_SEC as u128);
+        if secs > i64::MAX as u128 {
+            return Err(Errno::EOVERFLOW);
+        }
+        Ok(Self {
+            tv_sec: secs as i64,
+            tv_nsec: nsec as i64,
+        })
+    }
+
+    /// Encodes `self` into 16 little-endian bytes matching the x86-64 Linux ABI layout.
+    pub const fn to_le_bytes(self) -> [u8; 16] {
+        let s = self.tv_sec.to_le_bytes();
+        let n = self.tv_nsec.to_le_bytes();
+        [
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], n[0], n[1], n[2], n[3], n[4], n[5],
+            n[6], n[7],
+        ]
+    }
+
+    /// Decodes a [`TimeSpec`] from 16 little-endian bytes without validating its fields.
+    pub const fn from_le_bytes(bytes: [u8; 16]) -> Self {
+        let tv_sec = i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let tv_nsec = i64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        Self { tv_sec, tv_nsec }
+    }
+}
+
+/// Reads the clock identified by Linux `clockid_t` from `frame`.
+///
+/// Supports [`CLOCK_REALTIME`], [`CLOCK_MONOTONIC`], and [`CLOCK_MONOTONIC_RAW`].
+/// Any other clock identifier returns [`Errno::EINVAL`].
+pub fn clock_gettime<F: VerifiedFrame>(frame: &F, clock_id: i32) -> Result<TimeSpec, Errno> {
+    match clock_id {
+        CLOCK_REALTIME => Ok(TimeSpec::from_ns(frame.wall_clock_ns())),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => Ok(TimeSpec::from_ns(frame.monotonic_ns())),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Reads the clock identified by Linux `clockid_t` using `frame.monotonic_ns()` plus an explicit
+/// signed monotonic-to-realtime offset for [`CLOCK_REALTIME`].
+///
+/// Negative realtime results saturate to `TimeSpec::ZERO`, matching [`VerifiedFrame::wall_clock_ns`].
+/// Positive sums exceeding `u64::MAX` remain exact via `i128` -> `u128` conversion.
+pub fn clock_gettime_with_offset<F: VerifiedFrame>(
+    frame: &F,
+    clock_id: i32,
+    realtime_offset_ns: i64,
+) -> Result<TimeSpec, Errno> {
+    match clock_id {
+        CLOCK_REALTIME => {
+            let sum = i128::from(frame.monotonic_ns()) + i128::from(realtime_offset_ns);
+            if sum <= 0 {
+                Ok(TimeSpec::ZERO)
+            } else {
+                TimeSpec::from_ns_u128(sum as u128)
+            }
+        }
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => Ok(TimeSpec::from_ns(frame.monotonic_ns())),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Outcome of a [`Scheduler::nanosleep`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SleepOutcome {
+    /// Duration was zero (or deadline could not advance beyond `now`); task stays runnable.
+    Immediate,
+    /// Task transitioned to [`TaskState::Blocked`] until monotonic `deadline_ns`.
+    Sleeping { deadline_ns: u64 },
+}
+
+/// Result of a single [`Scheduler::idle_step`] or bounded [`Scheduler::idle_halt_until_runnable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IdleResult {
+    /// At least one task is runnable and ready to be picked.
+    TaskRunnable,
+    /// Woke from idle (or observed pending events before halting) with drained `events` and
+    /// `woken_tasks` sleepers transitioned back to [`TaskState::Runnable`].
+    Woken {
+        events: EventMask,
+        woken_tasks: usize,
+    },
+    /// Exhausted `max_halts` without any runnable task or non-empty event mask.
+    StillIdle,
+}
+
+/// Stateless [`EventHandler`] that preempts user mode whenever [`EventMask::TIMER`] is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimerPreemptHandler;
+
+impl<F: VerifiedFrame> EventHandler<F> for TimerPreemptHandler {
+    fn handle_events(
+        &mut self,
+        _frame: &mut F,
+        _task: &mut Task,
+        events: EventMask,
+    ) -> EventDisposition {
+        if events.contains(EventMask::TIMER) {
+            EventDisposition::Preempt
+        } else {
+            EventDisposition::Continue
+        }
+    }
+}
+
+/// Single-vCPU FIFO round-robin task scheduler with monotonic sleep timers and idle halt.
+///
+/// Tracks all registered [`Task`]s in a `BTreeMap`, keeps runnable tasks in a duplicate-free FIFO
+/// queue, and indexes sleepers by `(deadline_ns, tid)` so the earliest deadline is always at the
+/// front for timer programming and waking.
+#[derive(Clone, Debug)]
+pub struct Scheduler {
+    quantum_ns: u64,
+    tasks: BTreeMap<TaskId, Task>,
+    run_queue: VecDeque<TaskId>,
+    in_run_queue: BTreeSet<TaskId>,
+    sleep_queue: BTreeSet<(u64, TaskId)>,
+    sleep_deadlines: BTreeMap<TaskId, u64>,
+    current: Option<TaskId>,
+    current_deadline_ns: Option<u64>,
+    timer_armed_ns: Option<u64>,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new(DEFAULT_QUANTUM_NS)
+    }
+}
+
+impl Scheduler {
+    /// Creates an empty scheduler with the given per-task quantum in nanoseconds.
+    ///
+    /// A `quantum_ns` of `0` falls back to [`DEFAULT_QUANTUM_NS`] so tasks cannot trigger
+    /// zero-length preemption loops.
+    pub fn new(quantum_ns: u64) -> Self {
+        let effective = if quantum_ns == 0 {
+            DEFAULT_QUANTUM_NS
+        } else {
+            quantum_ns
+        };
+        Self {
+            quantum_ns: effective,
+            tasks: BTreeMap::new(),
+            run_queue: VecDeque::new(),
+            in_run_queue: BTreeSet::new(),
+            sleep_queue: BTreeSet::new(),
+            sleep_deadlines: BTreeMap::new(),
+            current: None,
+            current_deadline_ns: None,
+            timer_armed_ns: None,
+        }
+    }
+
+    /// Returns the effective per-task preemption quantum in nanoseconds.
+    pub const fn quantum_ns(&self) -> u64 {
+        self.quantum_ns
+    }
+
+    /// Returns the total number of registered tasks (running, runnable, blocked, or terminal).
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Returns the number of currently runnable tasks (including `current` if runnable).
+    pub fn runnable_count(&self) -> usize {
+        let cur_runnable = self
+            .current
+            .and_then(|tid| self.tasks.get(&tid))
+            .is_some_and(Task::is_runnable);
+        self.run_queue.len() + usize::from(cur_runnable)
+    }
+
+    /// Returns the number of tasks currently sleeping with a monotonic deadline.
+    pub fn sleeper_count(&self) -> usize {
+        self.sleep_deadlines.len()
+    }
+
+    /// Returns the earliest pending sleep deadline, if any task is sleeping.
+    pub fn earliest_sleep_deadline(&self) -> Option<u64> {
+        self.sleep_queue.first().map(|(deadline, _)| *deadline)
+    }
+
+    /// Returns the monotonic deadline most recently passed to [`VerifiedFrame::arm_timer`].
+    pub const fn timer_armed_ns(&self) -> Option<u64> {
+        self.timer_armed_ns
+    }
+
+    /// Returns the currently selected task ID, if any.
+    pub const fn current_id(&self) -> Option<TaskId> {
+        self.current
+    }
+
+    /// Borrows the currently selected task, if any.
+    pub fn current(&self) -> Option<&Task> {
+        self.current.and_then(|tid| self.tasks.get(&tid))
+    }
+
+    /// Mutably borrows the currently selected task, if any.
+    pub fn current_mut(&mut self) -> Option<&mut Task> {
+        self.current.and_then(|tid| self.tasks.get_mut(&tid))
+    }
+
+    /// Borrows a task by ID.
+    pub fn task(&self, tid: TaskId) -> Option<&Task> {
+        self.tasks.get(&tid)
+    }
+
+    /// Mutably borrows a task by ID.
+    pub fn task_mut(&mut self, tid: TaskId) -> Option<&mut Task> {
+        self.tasks.get_mut(&tid)
+    }
+
+    /// Registers a new task in the scheduler.
+    ///
+    /// Returns [`Errno::EEXIST`] if `task.tid` is already present. Runnable tasks are appended
+    /// to the FIFO run queue immediately.
+    pub fn spawn(&mut self, task: Task) -> Result<TaskId, Errno> {
+        let tid = task.tid;
+        if self.tasks.contains_key(&tid) {
+            return Err(Errno::EEXIST);
+        }
+        let runnable = task.is_runnable();
+        self.tasks.insert(tid, task);
+        if runnable {
+            self.push_runnable(tid);
+        }
+        Ok(tid)
+    }
+
+    /// Marks `tid` runnable, cancels any pending sleep timer for it, and appends it to the FIFO
+    /// run queue if it is not already queued or currently executing.
+    ///
+    /// Returns [`Errno::ESRCH`] if `tid` is unknown, or [`Errno::EINVAL`] if the task is already
+    /// in a terminal state ([`TaskState::Exited`] or [`TaskState::Faulted`]).
+    pub fn enqueue(&mut self, tid: TaskId) -> Result<(), Errno> {
+        let Some(task) = self.tasks.get_mut(&tid) else {
+            return Err(Errno::ESRCH);
+        };
+        if task.is_terminal() {
+            return Err(Errno::EINVAL);
+        }
+        task.state = TaskState::Runnable;
+        self.cancel_sleep(tid);
+        if self.current != Some(tid) {
+            self.push_runnable(tid);
+        }
+        Ok(())
+    }
+
+    /// Preempts the current task, rotating it to the back of the FIFO run queue if still runnable.
+    pub fn preempt_current(&mut self) -> Option<TaskId> {
+        let tid = self.current.take()?;
+        self.current_deadline_ns = None;
+        if self.tasks.get(&tid).is_some_and(Task::is_runnable) {
+            self.push_runnable(tid);
+        }
+        Some(tid)
+    }
+
+    /// Cooperatively yields the current task to the back of the FIFO run queue if still runnable.
+    pub fn yield_current(&mut self) -> Option<TaskId> {
+        self.preempt_current()
+    }
+
+    /// Removes the current task from execution and marks it [`TaskState::Blocked`] (unless terminal).
+    pub fn block_current(&mut self) -> Option<TaskId> {
+        let tid = self.current.take()?;
+        self.current_deadline_ns = None;
+        if let Some(task) = self.tasks.get_mut(&tid) {
+            if !task.is_terminal() {
+                task.state = TaskState::Blocked;
+            }
+        }
+        self.remove_from_run_queue(tid);
+        Some(tid)
+    }
+
+    /// Terminates the current task with `exit_code`, removes it from the scheduler, and returns it.
+    pub fn exit_current(&mut self, exit_code: i32) -> Option<Task> {
+        let tid = self.current.take()?;
+        self.current_deadline_ns = None;
+        self.cancel_sleep(tid);
+        self.remove_from_run_queue(tid);
+        let mut task = self.tasks.remove(&tid)?;
+        task.state = TaskState::Exited(exit_code);
+        Some(task)
+    }
+
+    /// Removes a task by ID from the scheduler (run queue, sleep queue, current slot, and table).
+    pub fn remove_task(&mut self, tid: TaskId) -> Option<Task> {
+        if self.current == Some(tid) {
+            self.current = None;
+            self.current_deadline_ns = None;
+        }
+        self.cancel_sleep(tid);
+        self.remove_from_run_queue(tid);
+        self.tasks.remove(&tid)
+    }
+
+    /// Wakes all sleeping tasks whose deadline is `<= now_ns`, transitioning them to
+    /// [`TaskState::Runnable`] and appending them to the FIFO run queue.
+    ///
+    /// Returns the number of tasks woken.
+    pub fn wake_expired(&mut self, now_ns: u64) -> usize {
+        let mut woken = 0usize;
+        while let Some(&(deadline, tid)) = self.sleep_queue.first() {
+            if deadline > now_ns {
+                break;
+            }
+            self.sleep_queue.remove(&(deadline, tid));
+            self.sleep_deadlines.remove(&tid);
+            if let Some(task) = self.tasks.get_mut(&tid) {
+                if task.state == TaskState::Blocked {
+                    task.state = TaskState::Runnable;
+                    if self.current != Some(tid) {
+                        self.push_runnable(tid);
+                    }
+                    woken += 1;
+                }
+            }
+        }
+        woken
+    }
+
+    /// Picks the next runnable task (waking expired sleepers first) and arms `frame`'s timer
+    /// to `min(quantum_deadline, earliest_sleep_deadline)`.
+    ///
+    /// If `current` is already selected and runnable, keeps it selected and refreshes its quantum
+    /// deadline. If no task is runnable, reprograms the timer to the earliest sleeper deadline
+    /// (if any) and returns `None`.
+    pub fn pick_next<F: VerifiedFrame>(&mut self, frame: &mut F) -> Option<TaskId> {
+        let now = frame.monotonic_ns();
+        self.wake_expired(now);
+
+        if let Some(tid) = self.current {
+            if !self.tasks.get(&tid).is_some_and(Task::is_runnable) {
+                self.current = None;
+                self.current_deadline_ns = None;
+            }
+        }
+
+        if self.current.is_none() {
+            while let Some(tid) = self.run_queue.pop_front() {
+                self.in_run_queue.remove(&tid);
+                if self.tasks.get(&tid).is_some_and(Task::is_runnable) {
+                    self.current = Some(tid);
+                    break;
+                }
+            }
+        }
+
+        if let Some(tid) = self.current {
+            let quantum_deadline = now.saturating_add(self.quantum_ns);
+            self.current_deadline_ns = Some(quantum_deadline);
+            let deadline = self
+                .earliest_sleep_deadline()
+                .map_or(quantum_deadline, |sleep_dl| sleep_dl.min(quantum_deadline));
+            frame.arm_timer(deadline);
+            self.timer_armed_ns = Some(deadline);
+            Some(tid)
+        } else {
+            self.current_deadline_ns = None;
+            self.reprogram_timer_with_now(frame, now);
+            None
+        }
+    }
+
+    /// Puts `tid` to sleep for duration `req`, validating `req` and reprogramming `frame`'s timer
+    /// to the earliest active deadline.
+    ///
+    /// - Negative `tv_sec`/`tv_nsec` or `tv_nsec >= 1_000_000_000` returns [`Errno::EINVAL`].
+    /// - Zero duration returns `Ok(SleepOutcome::Immediate)` without blocking.
+    /// - Overflowing `now_ns + dur_ns` saturates to `u64::MAX`; if `deadline <= now_ns` (only
+    ///   possible when `now_ns == u64::MAX`), returns `Ok(SleepOutcome::Immediate)` so the task
+    ///   never sleeps forever.
+    /// - Unknown `tid` returns [`Errno::ESRCH`]; terminal tasks return [`Errno::EINVAL`].
+    pub fn nanosleep<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        tid: TaskId,
+        req: TimeSpec,
+    ) -> Result<SleepOutcome, Errno> {
+        let dur_u128 = req.to_ns_u128()?;
+        let Some(task) = self.tasks.get(&tid) else {
+            return Err(Errno::ESRCH);
+        };
+        if task.is_terminal() {
+            return Err(Errno::EINVAL);
+        }
+        if dur_u128 == 0 {
+            return Ok(SleepOutcome::Immediate);
+        }
+
+        let now = frame.monotonic_ns();
+        let deadline = u64::try_from(dur_u128)
+            .ok()
+            .and_then(|d| now.checked_add(d))
+            .unwrap_or(u64::MAX);
+        if deadline <= now {
+            return Ok(SleepOutcome::Immediate);
+        }
+
+        if self.current == Some(tid) {
+            self.current = None;
+            self.current_deadline_ns = None;
+        }
+        self.remove_from_run_queue(tid);
+        self.cancel_sleep(tid);
+
+        if let Some(task) = self.tasks.get_mut(&tid) {
+            task.state = TaskState::Blocked;
+        }
+        self.sleep_deadlines.insert(tid, deadline);
+        self.sleep_queue.insert((deadline, tid));
+        self.reprogram_timer_with_now(frame, now);
+        Ok(SleepOutcome::Sleeping {
+            deadline_ns: deadline,
+        })
+    }
+
+    /// Reprograms `frame`'s timer to `min(current_quantum_deadline, earliest_sleep_deadline)`.
+    pub fn reprogram_timer<F: VerifiedFrame>(&mut self, frame: &mut F) -> Option<u64> {
+        let now = frame.monotonic_ns();
+        self.reprogram_timer_with_now(frame, now)
+    }
+
+    /// Runs the currently selected task inside `kloop` for at most `max_steps` transitions.
+    ///
+    /// Returns `Ok(None)` if no task is currently selected. If the task is preempted by
+    /// [`EventMask::TIMER`], wakes expired sleepers against `frame.monotonic_ns()` before
+    /// returning.
+    pub fn run_current<F, S, P, E>(
+        &mut self,
+        frame: &mut F,
+        kloop: &mut KernelLoop<S, P, E>,
+        max_steps: usize,
+    ) -> Result<Option<RunStopReason>, FrameError>
+    where
+        F: VerifiedFrame,
+        S: SyscallHandler<F>,
+        P: PageFaultHandler<F>,
+        E: EventHandler<F>,
+    {
+        let Some(tid) = self.current else {
+            return Ok(None);
+        };
+        let Some(task) = self.tasks.get_mut(&tid) else {
+            self.current = None;
+            self.current_deadline_ns = None;
+            return Ok(None);
+        };
+        let reason = kloop.run_until_stop(frame, task, max_steps)?;
+        if matches!(
+            reason,
+            RunStopReason::Preempted { events, .. } if events.contains(EventMask::TIMER)
+        ) {
+            self.wake_expired(frame.monotonic_ns());
+        }
+        Ok(Some(reason))
+    }
+
+    /// Performs one race-free idle-halt transition per design §4.2.
+    ///
+    /// 1. Wakes expired sleepers; returns [`IdleResult::TaskRunnable`] immediately if any task
+    ///    is runnable.
+    /// 2. If sleepers exist, checks `deadline > now` (so past deadlines never sleep forever) and
+    ///    arms `frame.arm_timer(deadline)`.
+    /// 3. Unmasks events and re-checks `frame.take_pending_events()` before halting so no wakeup
+    ///    is lost between the check and `halt_until_event`.
+    /// 4. Halts via `frame.halt_until_event()`, immediately re-masks events, drains pending
+    ///    events, and wakes expired sleepers.
+    pub fn idle_step<F: VerifiedFrame>(&mut self, frame: &mut F) -> IdleResult {
+        let now = frame.monotonic_ns();
+        self.wake_expired(now);
+        if self.runnable_count() > 0 {
+            return IdleResult::TaskRunnable;
+        }
+
+        if let Some(deadline) = self.earliest_sleep_deadline() {
+            if deadline <= now {
+                self.wake_expired(now);
+                return if self.runnable_count() > 0 {
+                    IdleResult::TaskRunnable
+                } else {
+                    IdleResult::StillIdle
+                };
+            }
+            frame.arm_timer(deadline);
+            self.timer_armed_ns = Some(deadline);
+        }
+
+        // Design §4.2 race-free idle halt: unmask, re-check pending events, halt, re-mask.
+        frame.set_events_masked(false);
+        let pending = frame.take_pending_events();
+        if !pending.is_empty() {
+            frame.set_events_masked(true);
+            let woken_tasks = self.wake_expired(frame.monotonic_ns());
+            return IdleResult::Woken {
+                events: pending,
+                woken_tasks,
+            };
+        }
+
+        frame.halt_until_event();
+        frame.set_events_masked(true);
+        let events = frame.take_pending_events();
+        let woken_tasks = self.wake_expired(frame.monotonic_ns());
+        IdleResult::Woken {
+            events,
+            woken_tasks,
+        }
+    }
+
+    /// Repeats [`Self::idle_step`] up to `max_halts` times until a task becomes runnable or a
+    /// non-empty event mask is observed.
+    pub fn idle_halt_until_runnable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        max_halts: usize,
+    ) -> IdleResult {
+        self.wake_expired(frame.monotonic_ns());
+        if self.runnable_count() > 0 {
+            return IdleResult::TaskRunnable;
+        }
+        for _ in 0..max_halts {
+            match self.idle_step(frame) {
+                IdleResult::TaskRunnable => return IdleResult::TaskRunnable,
+                IdleResult::Woken {
+                    events,
+                    woken_tasks,
+                } if woken_tasks > 0 || self.runnable_count() > 0 || !events.is_empty() => {
+                    return IdleResult::Woken {
+                        events,
+                        woken_tasks,
+                    };
+                }
+                IdleResult::Woken { .. } | IdleResult::StillIdle => {}
+            }
+        }
+        if self.runnable_count() > 0 {
+            IdleResult::TaskRunnable
+        } else {
+            IdleResult::StillIdle
+        }
+    }
+
+    fn push_runnable(&mut self, tid: TaskId) {
+        if self.in_run_queue.insert(tid) {
+            self.run_queue.push_back(tid);
+        }
+    }
+
+    fn remove_from_run_queue(&mut self, tid: TaskId) {
+        if self.in_run_queue.remove(&tid) {
+            self.run_queue.retain(|&queued| queued != tid);
+        }
+    }
+
+    fn cancel_sleep(&mut self, tid: TaskId) {
+        if let Some(old_deadline) = self.sleep_deadlines.remove(&tid) {
+            self.sleep_queue.remove(&(old_deadline, tid));
+        }
+    }
+
+    fn reprogram_timer_with_now<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        now_ns: u64,
+    ) -> Option<u64> {
+        let sleep_dl = self.earliest_sleep_deadline();
+        let quantum_dl = if self.current.is_some() {
+            Some(
+                self.current_deadline_ns
+                    .unwrap_or_else(|| now_ns.saturating_add(self.quantum_ns)),
+            )
+        } else {
+            None
+        };
+        let next = match (quantum_dl, sleep_dl) {
+            (Some(q), Some(s)) => Some(q.min(s)),
+            (Some(q), None) => Some(q),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next {
+            frame.arm_timer(deadline);
+        }
+        self.timer_armed_ns = next;
+        next
+    }
+}
+
+impl<F: VerifiedFrame> EventHandler<F> for Scheduler {
+    fn handle_events(
+        &mut self,
+        frame: &mut F,
+        _task: &mut Task,
+        events: EventMask,
+    ) -> EventDisposition {
+        if events.contains(EventMask::TIMER) {
+            self.wake_expired(frame.monotonic_ns());
+            self.reprogram_timer(frame);
+            EventDisposition::Preempt
+        } else {
+            EventDisposition::Continue
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::vec;
+    use std::vec::Vec;
+
+    use frame_api::{EventMask, VerifiedFrame};
+    use frame_mock::{MockConfig, MockFrame};
+    use hv_abi::{UserExitInfo, UserExitReason, UserRegs};
+
+    use super::*;
+    use crate::run_loop::{DefaultPageFaultHandler, KernelLoop};
+    use crate::syscall::DefaultSyscallHandler;
+
+    fn make_task(id: u32) -> Task {
+        let tid = TaskId::new(id).unwrap();
+        Task::new(tid, tid, 1, UserRegs::default()).unwrap()
+    }
+
+    #[test]
+    fn timespec_validation_overflow_and_round_trip() {
+        assert!(TimeSpec::ZERO.is_valid());
+        assert!(TimeSpec::ZERO.is_zero());
+        assert_eq!(TimeSpec::ZERO.to_ns(), Ok(0));
+        assert_eq!(TimeSpec::ZERO.to_ns_u128(), Ok(0));
+
+        let ts = TimeSpec::new(12, 345_678_901);
+        assert!(ts.is_valid());
+        assert!(!ts.is_zero());
+        assert_eq!(ts.to_ns(), Ok(12_345_678_901));
+        assert_eq!(TimeSpec::from_ns(12_345_678_901), ts);
+        assert_eq!(TimeSpec::from_le_bytes(ts.to_le_bytes()), ts);
+
+        // Negative seconds, negative nsec, and nsec >= 1e9 fail with EINVAL.
+        assert_eq!(TimeSpec::new(-1, 0).validate(), Err(Errno::EINVAL));
+        assert_eq!(TimeSpec::new(0, -1).validate(), Err(Errno::EINVAL));
+        assert_eq!(
+            TimeSpec::new(0, NSEC_PER_SEC as i64).validate(),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            TimeSpec::new(5, NSEC_PER_SEC as i64 + 1).to_ns(),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(TimeSpec::new(-5, 0).to_ns_u128(), Err(Errno::EINVAL));
+
+        // Upper boundary of valid tv_nsec succeeds.
+        let edge = TimeSpec::new(1, (NSEC_PER_SEC - 1) as i64);
+        assert_eq!(edge.to_ns(), Ok(1_999_999_999));
+
+        // Large valid TimeSpec overflows u64 but remains exact in u128.
+        let huge = TimeSpec::new(i64::MAX, (NSEC_PER_SEC - 1) as i64);
+        assert_eq!(huge.to_ns(), Err(Errno::EOVERFLOW));
+        assert_eq!(
+            huge.to_ns_u128(),
+            Ok(i64::MAX as u128 * NSEC_PER_SEC as u128 + (NSEC_PER_SEC - 1) as u128)
+        );
+        assert_eq!(TimeSpec::from_ns_u128(huge.to_ns_u128().unwrap()), Ok(huge));
+
+        // u128 exceeding i64::MAX seconds returns EOVERFLOW.
+        let too_huge = (i64::MAX as u128 + 1) * NSEC_PER_SEC as u128;
+        assert_eq!(TimeSpec::from_ns_u128(too_huge), Err(Errno::EOVERFLOW));
+        assert_eq!(TimeSpec::from_ns(u64::MAX).to_ns(), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn clock_gettime_supports_monotonic_realtime_offset_and_rejects_invalid() {
+        let mut frame = MockFrame::new(MockConfig {
+            wall_offset_ns: 1_700_000_000_000_000_000,
+            ..MockConfig::default()
+        });
+        frame.advance_ns(2_500_000_123);
+
+        assert_eq!(
+            clock_gettime(&frame, CLOCK_MONOTONIC),
+            Ok(TimeSpec::new(2, 500_000_123))
+        );
+        assert_eq!(
+            clock_gettime(&frame, CLOCK_MONOTONIC_RAW),
+            Ok(TimeSpec::new(2, 500_000_123))
+        );
+        assert_eq!(
+            clock_gettime(&frame, CLOCK_REALTIME),
+            Ok(TimeSpec::new(1_700_000_002, 500_000_123))
+        );
+        assert_eq!(clock_gettime(&frame, 99), Err(Errno::EINVAL));
+        assert_eq!(clock_gettime(&frame, -1), Err(Errno::EINVAL));
+
+        // Explicit offset helper: positive offset and negative offset saturating to ZERO.
+        assert_eq!(
+            clock_gettime_with_offset(&frame, CLOCK_REALTIME, 500_000_000),
+            Ok(TimeSpec::new(3, 123))
+        );
+        assert_eq!(
+            clock_gettime_with_offset(&frame, CLOCK_REALTIME, -5_000_000_000),
+            Ok(TimeSpec::ZERO)
+        );
+        assert_eq!(
+            clock_gettime_with_offset(&frame, CLOCK_MONOTONIC, 999_999),
+            Ok(TimeSpec::new(2, 500_000_123))
+        );
+        assert_eq!(clock_gettime_with_offset(&frame, 42, 0), Err(Errno::EINVAL));
+
+        // Positive sum above u64::MAX remains representable without overflow.
+        let mut max_frame = MockFrame::default();
+        max_frame.advance_ns(u64::MAX);
+        let ts = clock_gettime_with_offset(&max_frame, CLOCK_REALTIME, 1_000_000_000).unwrap();
+        assert_eq!(ts.to_ns_u128(), Ok(u64::MAX as u128 + 1_000_000_000));
+    }
+
+    #[test]
+    fn round_robin_fairness_across_three_tasks_on_timer_preemption() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        let t2 = sched.spawn(make_task(2)).unwrap();
+        let t3 = sched.spawn(make_task(3)).unwrap();
+        assert_eq!(sched.task_count(), 3);
+        assert_eq!(sched.runnable_count(), 3);
+
+        // Duplicate spawn and invalid/missing enqueue return typed errors without panicking.
+        assert_eq!(sched.spawn(make_task(1)), Err(Errno::EEXIST));
+        assert_eq!(sched.enqueue(TaskId::new(99).unwrap()), Err(Errno::ESRCH));
+        assert_eq!(sched.enqueue(t1), Ok(())); // idempotent: must not duplicate
+        assert_eq!(sched.runnable_count(), 3);
+
+        let mut kloop = KernelLoop::new(
+            DefaultSyscallHandler,
+            DefaultPageFaultHandler,
+            TimerPreemptHandler,
+        );
+
+        let mut order = Vec::new();
+        for round in 0..6u64 {
+            let tid = sched.pick_next(&mut frame).unwrap();
+            let expected_deadline = round * DEFAULT_QUANTUM_NS + DEFAULT_QUANTUM_NS;
+            assert_eq!(frame.armed_timer_ns(), Some(expected_deadline));
+            order.push(tid);
+
+            frame.advance_ns(DEFAULT_QUANTUM_NS);
+            let stop = sched
+                .run_current(&mut frame, &mut kloop, 4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stop,
+                RunStopReason::Preempted {
+                    events: EventMask::TIMER,
+                    steps: 1,
+                }
+            );
+            assert!(frame.events_masked());
+            assert_eq!(sched.preempt_current(), Some(tid));
+        }
+
+        assert_eq!(order, vec![t1, t2, t3, t1, t2, t3]);
+        assert_eq!(sched.runnable_count(), 3);
+    }
+
+    #[test]
+    fn yield_block_exit_and_empty_queue_edge_cases() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::new(0); // falls back to DEFAULT_QUANTUM_NS
+        assert_eq!(sched.quantum_ns(), DEFAULT_QUANTUM_NS);
+        assert_eq!(sched.pick_next(&mut frame), None);
+        assert_eq!(sched.preempt_current(), None);
+        assert_eq!(sched.yield_current(), None);
+        assert_eq!(sched.block_current(), None);
+        assert_eq!(sched.exit_current(0), None);
+
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        let t2 = sched.spawn(make_task(2)).unwrap();
+
+        // Yield rotates t1 behind t2.
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        assert_eq!(sched.yield_current(), Some(t1));
+        assert_eq!(sched.pick_next(&mut frame), Some(t2));
+
+        // Block t2 -> only t1 remains runnable.
+        assert_eq!(sched.block_current(), Some(t2));
+        assert_eq!(sched.task(t2).unwrap().state, TaskState::Blocked);
+        assert_eq!(sched.runnable_count(), 1);
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+
+        // Exit t1 -> removed from scheduler; only blocked t2 remains.
+        let exited = sched.exit_current(42).unwrap();
+        assert_eq!(exited.tid, t1);
+        assert_eq!(exited.state, TaskState::Exited(42));
+        assert_eq!(sched.task_count(), 1);
+        assert_eq!(sched.runnable_count(), 0);
+        assert_eq!(sched.pick_next(&mut frame), None);
+
+        // Re-enqueue blocked t2 -> becomes runnable again.
+        assert_eq!(sched.enqueue(t2), Ok(()));
+        assert_eq!(sched.runnable_count(), 1);
+        assert_eq!(sched.pick_next(&mut frame), Some(t2));
+
+        // Faulted tasks cannot be re-enqueued.
+        sched.task_mut(t2).unwrap().state = TaskState::Faulted {
+            fault_addr: 0xDEAD,
+            error_code: 4,
+        };
+        assert_eq!(sched.enqueue(t2), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn nanosleep_validation_zero_multiple_sleepers_and_earliest_deadline() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::new(10_000_000);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        let t2 = sched.spawn(make_task(2)).unwrap();
+        let t3 = sched.spawn(make_task(3)).unwrap();
+
+        // Missing task and invalid timespecs return typed errors without modifying state.
+        assert_eq!(
+            sched.nanosleep(&mut frame, TaskId::new(99).unwrap(), TimeSpec::new(1, 0)),
+            Err(Errno::ESRCH)
+        );
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(-1, 0)),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(0, -10)),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(0, NSEC_PER_SEC as i64)),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(sched.sleeper_count(), 0);
+
+        // Zero duration completes immediately without blocking.
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::ZERO),
+            Ok(SleepOutcome::Immediate)
+        );
+        assert_eq!(sched.current_id(), Some(t1));
+        assert_eq!(sched.sleeper_count(), 0);
+
+        // Multiple sleepers added out of deadline order: timer tracks earliest deadline.
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(0, 50_000_000)),
+            Ok(SleepOutcome::Sleeping {
+                deadline_ns: 50_000_000
+            })
+        );
+        assert_eq!(sched.earliest_sleep_deadline(), Some(50_000_000));
+        assert_eq!(frame.armed_timer_ns(), Some(50_000_000));
+
+        assert_eq!(
+            sched.nanosleep(&mut frame, t2, TimeSpec::new(0, 15_000_000)),
+            Ok(SleepOutcome::Sleeping {
+                deadline_ns: 15_000_000
+            })
+        );
+        assert_eq!(sched.earliest_sleep_deadline(), Some(15_000_000));
+        assert_eq!(frame.armed_timer_ns(), Some(15_000_000));
+
+        assert_eq!(
+            sched.nanosleep(&mut frame, t3, TimeSpec::new(0, 30_000_000)),
+            Ok(SleepOutcome::Sleeping {
+                deadline_ns: 30_000_000
+            })
+        );
+        assert_eq!(sched.earliest_sleep_deadline(), Some(15_000_000));
+        assert_eq!(frame.armed_timer_ns(), Some(15_000_000));
+        assert_eq!(sched.runnable_count(), 0);
+        assert_eq!(sched.sleeper_count(), 3);
+
+        // Advancing clock wakes sleepers in exact deadline order: t2 (15ms), t3 (30ms), t1 (50ms).
+        frame.advance_ns(14_999_999);
+        assert_eq!(sched.wake_expired(frame.monotonic_ns()), 0);
+
+        frame.advance_ns(1);
+        assert_eq!(sched.wake_expired(frame.monotonic_ns()), 1);
+        assert_eq!(sched.earliest_sleep_deadline(), Some(30_000_000));
+        assert_eq!(sched.pick_next(&mut frame), Some(t2));
+        // Quantum is 10ms -> 25ms < 30ms sleeper deadline.
+        assert_eq!(frame.armed_timer_ns(), Some(25_000_000));
+
+        frame.advance_ns(20_000_000); // now = 35ms
+        assert_eq!(sched.wake_expired(frame.monotonic_ns()), 1);
+        assert_eq!(sched.earliest_sleep_deadline(), Some(50_000_000));
+        assert_eq!(sched.preempt_current(), Some(t2));
+        assert_eq!(sched.pick_next(&mut frame), Some(t3));
+
+        frame.advance_ns(15_000_000); // now = 50ms
+        assert_eq!(sched.wake_expired(frame.monotonic_ns()), 1);
+        assert_eq!(sched.sleeper_count(), 0);
+        assert_eq!(sched.earliest_sleep_deadline(), None);
+        assert_eq!(sched.runnable_count(), 3);
+
+        // Huge duration saturates to u64::MAX without panicking.
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(i64::MAX, 0)),
+            Ok(SleepOutcome::Sleeping {
+                deadline_ns: u64::MAX
+            })
+        );
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Blocked);
+    }
+
+    #[test]
+    fn nanosleep_at_u64_max_returns_immediate_instead_of_sleeping_forever() {
+        let mut frame = MockFrame::default();
+        frame.advance_ns(u64::MAX);
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+
+        assert_eq!(
+            sched.nanosleep(&mut frame, t1, TimeSpec::new(1, 0)),
+            Ok(SleepOutcome::Immediate)
+        );
+        assert_eq!(sched.sleeper_count(), 0);
+        assert!(sched.task(t1).unwrap().is_runnable());
+    }
+
+    #[test]
+    fn idle_halt_arms_earliest_timer_and_wakes_immediately_on_past_or_pending_events() {
+        let mut frame = MockFrame::default();
+        frame.set_events_masked(true);
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let t1 = sched.spawn(make_task(1)).unwrap();
+        let t2 = sched.spawn(make_task(2)).unwrap();
+
+        // t1 sleeps 20ms, t2 sleeps 5ms -> idle_step arms 5ms and halts until 5ms.
+        sched
+            .nanosleep(&mut frame, t1, TimeSpec::new(0, 20_000_000))
+            .unwrap();
+        sched
+            .nanosleep(&mut frame, t2, TimeSpec::new(0, 5_000_000))
+            .unwrap();
+
+        let woke = sched.idle_step(&mut frame);
+        assert_eq!(
+            woke,
+            IdleResult::Woken {
+                events: EventMask::TIMER,
+                woken_tasks: 1,
+            }
+        );
+        assert_eq!(frame.halt_count(), 1);
+        assert_eq!(frame.monotonic_ns(), 5_000_000);
+        assert!(frame.events_masked());
+        assert_eq!(sched.runnable_count(), 1);
+        assert_eq!(sched.pick_next(&mut frame), Some(t2));
+
+        // Past deadline (clock already passed t1's 20ms deadline): wakes without halting.
+        sched.block_current();
+        frame.advance_ns(20_000_000); // now = 25ms > 20ms
+        assert_eq!(sched.idle_step(&mut frame), IdleResult::TaskRunnable);
+        assert_eq!(frame.halt_count(), 1);
+        assert!(sched.task(t1).unwrap().is_runnable());
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+
+        // Non-timer event pending before halt skips halt_until_event and returns event mask.
+        sched
+            .nanosleep(&mut frame, t1, TimeSpec::new(0, 10_000_000))
+            .unwrap();
+        let _ = frame.take_pending_events();
+        frame.inject_events(EventMask::VIRTIO_BLK);
+        let res = sched.idle_step(&mut frame);
+        assert_eq!(
+            res,
+            IdleResult::Woken {
+                events: EventMask::VIRTIO_BLK,
+                woken_tasks: 0,
+            }
+        );
+        assert_eq!(frame.halt_count(), 1);
+        assert!(frame.events_masked());
+
+        // idle_halt_until_runnable halts once and wakes t1 at 35ms.
+        let res = sched.idle_halt_until_runnable(&mut frame, 4);
+        assert_eq!(
+            res,
+            IdleResult::Woken {
+                events: EventMask::TIMER,
+                woken_tasks: 1,
+            }
+        );
+        assert_eq!(frame.halt_count(), 2);
+        assert_eq!(frame.monotonic_ns(), 35_000_000);
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+    }
+
+    #[test]
+    fn scheduler_implements_event_handler_preempting_and_waking_sleepers() {
+        let mut frame = MockFrame::default();
+        let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        let sleeper = sched.spawn(make_task(2)).unwrap();
+        sched
+            .nanosleep(&mut frame, sleeper, TimeSpec::new(0, 1_000_000))
+            .unwrap();
+        assert_eq!(sched.runnable_count(), 0);
+
+        // Non-timer event returns Continue without waking the sleeper.
+        let mut running = make_task(1);
+        frame.inject_events(EventMask::VIRTIO_NET);
+        let mut kloop = KernelLoop::new(DefaultSyscallHandler, DefaultPageFaultHandler, sched);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(std::boxed::Box::new(|_asid, regs| {
+                regs.rax = crate::syscall::SYS_GETTID;
+                UserExitInfo {
+                    reason: UserExitReason::Syscall as u32,
+                    vector: 0,
+                    fault_addr: 0,
+                    error_code: 0,
+                }
+            })));
+
+        // Step 1 handles VIRTIO_NET (Continue), step 2 runs callback (ENOSYS -> Return).
+        let stop = kloop.run_until_stop(&mut frame, &mut running, 2).unwrap();
+        assert_eq!(stop, RunStopReason::StepLimitReached { steps: 2 });
+        assert_eq!(kloop.events.sleeper_count(), 1);
+
+        // Advance past sleeper deadline -> EV_TIMER preempts and wakes sleeper.
+        frame.advance_ns(1_000_000);
+        let stop = kloop.run_until_stop(&mut frame, &mut running, 5).unwrap();
+        assert_eq!(
+            stop,
+            RunStopReason::Preempted {
+                events: EventMask::TIMER,
+                steps: 1,
+            }
+        );
+        assert_eq!(kloop.events.sleeper_count(), 0);
+        assert_eq!(kloop.events.runnable_count(), 1);
+        assert!(kloop.events.task(sleeper).unwrap().is_runnable());
+        assert!(frame.events_masked());
+    }
+}
