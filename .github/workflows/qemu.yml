@@ -1,0 +1,27 @@
+name: QEMU
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  qemu-hv-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      - name: Boot cvm-hv under QEMU (PVH / TCG)
+        run: ./scripts/run-qemu-hv.sh
