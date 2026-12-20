@@ -151,7 +151,27 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS07
 
-_Pending._
+- Branch: `gemini/FS07-object-tree-read`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`):
+  - `src/dnode.rs`:
+    - Constants: `DNODE_LEN = 256`, `DNODES_PER_BLOCK = 16`, `MAX_NLEVELS = 5` (span `64^(nlevels - 1)` blocks, up to 64 GiB), `LOGICAL_DNODE_PROJECTION_LEN = 72`.
+    - `Dnode` exact 256-byte byte-by-byte LE codec reusing `uberblock::ObjectType` (`None = 0` for free slots), `DnodeError` (`Display` + `core::error::Error`), `encode`/`decode`/`to_bytes`/`encode_into_slice`/`decode_from_slice`, `encode_dnode_block`/`decode_dnode_block` (validates all entries before mutating `out`), and `max_blocks_for_nlevels`.
+    - Validation rejects unknown `obj_type`, nonzero reserved bytes (`[2..4]`, `[136..256]`), non-canonical free dnodes (any nonzero metadata, `nlevels != 0`, or non-hole `root_bp`), non-free `nlevels` outside `1..=5`, invalid `root_bp`, and non-hole `root_bp.level != nlevels - 1` or `root_bp.obj_type != obj_type`.
+    - `logical_blake3_dnode_block` computes BLAKE3-128 under `DOMAIN_DNODE_BLOCK` over each dnode's 72-byte logical projection (72 zero bytes for free slots), omitting `generation`, `used_blocks`, and physical `BlkPtr` fields (`offset_blocks`, `birth_txg`, `phys_len_sectors`, `compression`, `phys_blake3`).
+  - `src/tree.rs`:
+    - `TreeError` (`Io`, `Codec`, `BlkPtr`, `Dnode`, `Cache`, `UnexpectedLevel`, `UnexpectedObjectType`, `OutOfDataRegion`, `FreeDnode`, `InvalidBlockIndex`) with `Display`, `From`, and `core::error::Error`.
+    - `read_verified_block`: short-circuits holes to zeros; validates `BlkPtr` and `layout.is_data_block(bp.offset_blocks)` before cache lookup or I/O; serves hits from `BlockCache` (documenting the caller invalidation invariant on free/overwrite/reuse because cache keys are `offset_blocks` only); on miss reads into `scratch`, verifies `phys_blake3` and decodes via `decode_from_io_block`, and performs best-effort clean cache insert (ignoring `NeedsWriteback` and `CacheFullAllPinned` so dirty entries are never lost).
+    - `read_object_block`: rejects free/invalid dnodes; returns zeros for hole `root_bp`, `block_idx >= max_blocks_for_nlevels(nlevels)`, or any hole pointer along the path; walks fan-out-64 tree from `nlevels - 1` down to `0` using child slot `(block_idx >> (6 * (level - 1))) & 0x3F` for indirect levels (`level >= 1`), verifying `bp.level`, `bp.obj_type`, data-region bounds, and `phys_blake3` at every level.
+  - `src/lib.rs`: exports and re-exports `dnode` and `tree`.
+  - `docs/skyuos-design.md` (`†`): added the 256-byte `Dnode` layout table and `DOMAIN_DNODE_BLOCK` exclusion note to §6.1.
+  - Unit tests cover exact 256-byte round-trips, reserved bytes, invalid `obj_type`/`nlevels`/`root_bp` mismatches, canonical free dnodes, `max_blocks_for_nlevels`, logical digest invariance/sensitivity, `nlevels = 1, 2, 3` traversal (LZ4-compressed & uncompressed leaves/indirects, leaf & indirect holes, out-of-span zeros, cache hits skipping `BlockIo`), tamper (`DigestMismatch`) on leaf and indirect blocks, wrong level/type, out-of-data-region rejection before I/O, and dirty cache preservation on read miss.
+- Verification commands:
+  - `python3 scripts/check-unsafe.py`
+  - `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`
+  - `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+  - `CARGO_BUILD_JOBS=2 cargo test -p snapfs-core`
+  - `CARGO_BUILD_JOBS=2 cargo check -p snapfs-core --target x86_64-unknown-none`
+  - `RUSTDOCFLAGS="-D warnings" CARGO_BUILD_JOBS=2 cargo doc -p snapfs-core --no-deps --locked`
 
 ## FS08
 

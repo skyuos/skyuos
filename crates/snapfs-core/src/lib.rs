@@ -9,7 +9,9 @@ pub mod blkptr;
 pub mod block_io;
 pub mod cache;
 pub mod codec;
+pub mod dnode;
 pub mod machine;
+pub mod tree;
 pub mod types;
 pub mod uberblock;
 
@@ -27,9 +29,14 @@ pub use codec::{
     DOMAIN_PTR_BLOCK, LOGICAL_PTR_PROJECTION_LEN, LZ4_LEN_PREFIX, MAX_LZ4_COMPRESSED_BYTES,
     MAX_LZ4_STORED_BYTES,
 };
+pub use dnode::{
+    decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
+    Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
+};
 pub use machine::{
     EffectBatch, Effects, FsEffect, FsEvent, MachineState, SnapFsMachine, MAX_EFFECTS,
 };
+pub use tree::{read_object_block, read_verified_block, TreeError};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
 pub use uberblock::{
     open_newest_uberblock, write_uberblock_slot, ObjectType, PoolLayout, SnapshotError,

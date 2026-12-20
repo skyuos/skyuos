@@ -1,0 +1,688 @@
+//! Verified fan-out-64 object tree traversal (`docs/skyuos-design.md` §6.1).
+//!
+//! Every non-hole indirect and leaf block read through this module validates its
+//! `BlkPtr` encoding, checks that `offset_blocks` lies inside the pool's CoW
+//! data region, enforces expected tree `level` and `obj_type`, and verifies
+//! `phys_blake3` on cache misses via [`decode_from_io_block`].
+//!
+//! ## Cache Coherency Invariant
+//!
+//! [`BlockCache`] stores decoded logical 4 KiB blocks keyed solely by
+//! `offset_blocks` (not `(offset_blocks, phys_blake3)`). Callers **must**
+//! invalidate a block's cache entry whenever that physical block is freed,
+//! overwritten, or reused (for example, on deferred-free drain or send-hold
+//! revocation) so stale cached bytes can never mask changed on-disk payloads.
+
+use core::fmt;
+
+use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTR_LEN};
+use crate::block_io::BlockIo;
+use crate::cache::{BlockCache, CacheError};
+use crate::codec::{decode_from_io_block, CodecError};
+use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError};
+use crate::types::{BlockId, BlockIoError, BLOCK_SIZE};
+use crate::uberblock::PoolLayout;
+
+/// Errors returned by verified tree traversal and block reads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TreeError {
+    /// Underlying [`BlockIo`] error.
+    Io(BlockIoError),
+    /// Block verification or decompression error.
+    Codec(CodecError),
+    /// Embedded or root [`BlkPtr`] validation/decode error.
+    BlkPtr(BlkPtrError),
+    /// [`Dnode`] validation error.
+    Dnode(DnodeError),
+    /// [`BlockCache`] error.
+    Cache(CacheError),
+    /// Encountered a non-hole block pointer with an unexpected tree level.
+    UnexpectedLevel {
+        /// Level required by the traversal depth.
+        expected: u8,
+        /// Actual level recorded in `bp.level`.
+        found: u8,
+    },
+    /// Encountered a non-hole block pointer with an unexpected object type tag.
+    UnexpectedObjectType {
+        /// Object type tag required by the owning dnode.
+        expected: u8,
+        /// Actual tag recorded in `bp.obj_type`.
+        found: u8,
+    },
+    /// Non-hole block pointer addressed a block outside `[data_start, data_end)`.
+    OutOfDataRegion(BlockId),
+    /// Attempted to traverse a free (`ObjectType::None`) dnode.
+    FreeDnode,
+    /// Internal traversal error indicating an invalid block index.
+    InvalidBlockIndex,
+}
+
+impl fmt::Display for TreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "tree block I/O error: {err}"),
+            Self::Codec(err) => write!(f, "tree block decode error: {err}"),
+            Self::BlkPtr(err) => write!(f, "tree BlkPtr error: {err}"),
+            Self::Dnode(err) => write!(f, "tree dnode error: {err}"),
+            Self::Cache(err) => write!(f, "tree block cache error: {err}"),
+            Self::UnexpectedLevel { expected, found } => write!(
+                f,
+                "unexpected BlkPtr level: expected {expected}, found {found}"
+            ),
+            Self::UnexpectedObjectType { expected, found } => write!(
+                f,
+                "unexpected BlkPtr obj_type: expected {expected}, found {found}"
+            ),
+            Self::OutOfDataRegion(block) => {
+                write!(f, "BlkPtr offset {} is outside data region", block.get())
+            }
+            Self::FreeDnode => f.write_str("cannot read from a free dnode"),
+            Self::InvalidBlockIndex => f.write_str("invalid object block index"),
+        }
+    }
+}
+
+impl core::error::Error for TreeError {}
+
+impl From<BlockIoError> for TreeError {
+    #[inline]
+    fn from(err: BlockIoError) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<CodecError> for TreeError {
+    #[inline]
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl From<BlkPtrError> for TreeError {
+    #[inline]
+    fn from(err: BlkPtrError) -> Self {
+        Self::BlkPtr(err)
+    }
+}
+
+impl From<DnodeError> for TreeError {
+    #[inline]
+    fn from(err: DnodeError) -> Self {
+        Self::Dnode(err)
+    }
+}
+
+impl From<CacheError> for TreeError {
+    #[inline]
+    fn from(err: CacheError) -> Self {
+        Self::Cache(err)
+    }
+}
+
+/// Reads and verifies the 4 KiB logical block addressed by `bp` into `out`.
+///
+/// - Sparse hole pointers (`bp.is_hole()`) zero `out` without touching `io` or
+///   `cache`.
+/// - Validates `bp` encoding constraints and checks
+///   `layout.is_data_block(bp.offset_blocks)` before any cache lookup or I/O.
+/// - On a [`BlockCache`] hit, copies the cached logical block into `out` (see
+///   the module-level cache coherency invariant).
+/// - On a cache miss, reads from `io` into `scratch`, verifies `phys_blake3`
+///   and decodes via [`decode_from_io_block`], and performs a best-effort clean
+///   cache insert (`NeedsWriteback` and `CacheFullAllPinned` are skipped so the
+///   read path never drops dirty blocks).
+pub fn read_verified_block<D: BlockIo>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    bp: &BlkPtr,
+    out: &mut [u8; BLOCK_SIZE],
+    scratch: &mut [u8; BLOCK_SIZE],
+) -> Result<(), TreeError> {
+    if bp.is_hole() {
+        out.fill(0);
+        return Ok(());
+    }
+
+    let mut bp_bytes = [0u8; BLKPTR_LEN];
+    bp.encode(&mut bp_bytes)?;
+
+    if !layout.is_data_block(bp.offset_blocks) {
+        return Err(TreeError::OutOfDataRegion(bp.offset_blocks));
+    }
+
+    if let Some(cached) = cache.get(bp.offset_blocks) {
+        out.copy_from_slice(cached);
+        return Ok(());
+    }
+
+    io.read_blocks(bp.offset_blocks, scratch)?;
+    decode_from_io_block(scratch, bp, out)?;
+
+    match cache.insert(bp.offset_blocks, out, false, None) {
+        Ok(_) | Err(CacheError::NeedsWriteback(_)) | Err(CacheError::CacheFullAllPinned) => {}
+        Err(err) => return Err(TreeError::Cache(err)),
+    }
+
+    Ok(())
+}
+
+/// Reads and verifies logical block `block_idx` from the object described by
+/// `dnode` into `out`.
+///
+/// - Rejects free (`ObjectType::None`) and invalid dnodes.
+/// - Returns all zeros if `dnode.root_bp.is_hole()`, if
+///   `block_idx >= max_blocks_for_nlevels(dnode.nlevels)?`, or if any indirect
+///   or leaf pointer along the path is a sparse hole.
+/// - Traverses the fan-out-64 tree from `level = dnode.nlevels - 1` down to
+///   `0`. For each indirect level (`level >= 1`), the child slot index is
+///   `(block_idx >> (6 * (level - 1))) & 0x3F` (so `level = 1` indexes leaf
+///   blocks `0..64` directly with shift `0`, `level = 2` shifts by `6`, etc.).
+/// - Verifies `bp.level`, `bp.obj_type`, data-region membership, and
+///   `phys_blake3` on every indirect and leaf block along the path.
+pub fn read_object_block<D: BlockIo>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    block_idx: u64,
+    out: &mut [u8; BLOCK_SIZE],
+) -> Result<(), TreeError> {
+    if dnode.is_free() {
+        return Err(TreeError::FreeDnode);
+    }
+    dnode.validate()?;
+
+    if dnode.root_bp.is_hole() {
+        out.fill(0);
+        return Ok(());
+    }
+
+    let span = max_blocks_for_nlevels(dnode.nlevels)?;
+    if block_idx >= span {
+        out.fill(0);
+        return Ok(());
+    }
+
+    let expected_type = dnode.obj_type.as_u8();
+    let mut bp = dnode.root_bp;
+    let mut scratch = [0u8; BLOCK_SIZE];
+    let mut indirect = [0u8; BLOCK_SIZE];
+
+    for level in (0..dnode.nlevels).rev() {
+        if bp.is_hole() {
+            out.fill(0);
+            return Ok(());
+        }
+        if bp.level != level {
+            return Err(TreeError::UnexpectedLevel {
+                expected: level,
+                found: bp.level,
+            });
+        }
+        if bp.obj_type != expected_type {
+            return Err(TreeError::UnexpectedObjectType {
+                expected: expected_type,
+                found: bp.obj_type,
+            });
+        }
+
+        if level == 0 {
+            return read_verified_block(io, cache, layout, &bp, out, &mut scratch);
+        }
+
+        read_verified_block(io, cache, layout, &bp, &mut indirect, &mut scratch)?;
+        let slot_idx = ((block_idx >> (6 * (level - 1) as u32)) & 0x3F) as usize;
+        let off = slot_idx * BLKPTR_LEN;
+        let slot_bytes: &[u8; BLKPTR_LEN] = indirect[off..off + BLKPTR_LEN]
+            .try_into()
+            .expect("BLOCK_SIZE is an exact multiple of BLKPTR_LEN");
+        bp = BlkPtr::decode(slot_bytes)?;
+    }
+
+    Err(TreeError::InvalidBlockIndex)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::blkptr::BLKPTRS_PER_INDIRECT;
+    use crate::block_io::validate_block_range;
+    use crate::codec::{encode_data_block, encode_indirect_block, EncodedBlock};
+    use crate::types::Txg;
+    use crate::uberblock::{ObjectType, DEFAULT_LOG_BLOCKS};
+
+    struct MemBlockIo {
+        blocks: Vec<[u8; BLOCK_SIZE]>,
+        reads: u64,
+    }
+
+    impl MemBlockIo {
+        fn new(num_blocks: u64) -> Self {
+            Self {
+                blocks: vec![[0u8; BLOCK_SIZE]; num_blocks as usize],
+                reads: 0,
+            }
+        }
+
+        fn write_stored(&mut self, block: BlockId, encoded: &EncodedBlock) {
+            let io_blk = encoded.io_block().expect("expected stored block");
+            self.blocks[block.get() as usize].copy_from_slice(io_blk);
+        }
+    }
+
+    impl BlockIo for MemBlockIo {
+        fn num_blocks(&self) -> u64 {
+            self.blocks.len() as u64
+        }
+
+        fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+            let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            self.reads += count as u64;
+            let base = start.get() as usize;
+            for i in 0..count {
+                let dst = &mut buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                dst.copy_from_slice(&self.blocks[base + i]);
+            }
+            Ok(())
+        }
+
+        fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
+            let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            let base = start.get() as usize;
+            for i in 0..count {
+                let src = &buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                self.blocks[base + i].copy_from_slice(src);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), BlockIoError> {
+            Ok(())
+        }
+    }
+
+    fn make_layout() -> PoolLayout {
+        PoolLayout::new(32 + DEFAULT_LOG_BLOCKS + 128 + 32, DEFAULT_LOG_BLOCKS).unwrap()
+    }
+
+    fn pattern_block(tag: u8) -> [u8; BLOCK_SIZE] {
+        let mut buf = [tag; BLOCK_SIZE];
+        buf[0] = tag.wrapping_add(1);
+        buf[BLOCK_SIZE - 1] = tag.wrapping_add(2);
+        buf
+    }
+
+    fn store_leaf(
+        io: &mut MemBlockIo,
+        block: BlockId,
+        obj_type: ObjectType,
+        plain: &[u8; BLOCK_SIZE],
+        try_lz4: bool,
+    ) -> BlkPtr {
+        let encoded = encode_data_block(plain, try_lz4);
+        match encoded {
+            EncodedBlock::Hole => BlkPtr::hole(),
+            EncodedBlock::Stored {
+                compression,
+                phys_len_sectors,
+                phys_blake3,
+                logical_blake3,
+                ..
+            } => {
+                io.write_stored(block, &encoded);
+                BlkPtr {
+                    offset_blocks: block,
+                    birth_txg: Txg::new(10),
+                    phys_len_sectors,
+                    compression,
+                    level: 0,
+                    obj_type: obj_type.as_u8(),
+                    phys_blake3,
+                    logical_blake3,
+                }
+            }
+        }
+    }
+
+    fn store_indirect(
+        io: &mut MemBlockIo,
+        block: BlockId,
+        level: u8,
+        obj_type: ObjectType,
+        ptrs: &[BlkPtr; BLKPTRS_PER_INDIRECT],
+        try_lz4: bool,
+    ) -> BlkPtr {
+        let encoded = encode_indirect_block(ptrs, try_lz4).unwrap();
+        match encoded {
+            EncodedBlock::Hole => BlkPtr::hole(),
+            EncodedBlock::Stored {
+                compression,
+                phys_len_sectors,
+                phys_blake3,
+                logical_blake3,
+                ..
+            } => {
+                io.write_stored(block, &encoded);
+                BlkPtr {
+                    offset_blocks: block,
+                    birth_txg: Txg::new(10),
+                    phys_len_sectors,
+                    compression,
+                    level,
+                    obj_type: obj_type.as_u8(),
+                    phys_blake3,
+                    logical_blake3,
+                }
+            }
+        }
+    }
+
+    fn make_dnode(obj_type: ObjectType, nlevels: u8, root_bp: BlkPtr) -> Dnode {
+        Dnode {
+            obj_type,
+            nlevels,
+            mode: 0o100_644,
+            size: 0,
+            generation: 1,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            flags: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            root_bp,
+            used_blocks: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_free_dnode_and_returns_zeros_for_hole_root() {
+        let layout = make_layout();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(8).unwrap();
+        let mut out = [0xAAu8; BLOCK_SIZE];
+
+        assert_eq!(
+            read_object_block(&mut io, &mut cache, &layout, &Dnode::free(), 0, &mut out),
+            Err(TreeError::FreeDnode)
+        );
+        assert_eq!(io.reads, 0);
+
+        let empty = make_dnode(ObjectType::FileData, 1, BlkPtr::hole());
+        read_object_block(&mut io, &mut cache, &layout, &empty, 0, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+        assert_eq!(io.reads, 0);
+    }
+
+    #[test]
+    fn nlevels_1_2_3_traversal_with_compression_holes_and_span_bounds() {
+        let layout = make_layout();
+        let base = layout.data_start().get();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(16).unwrap();
+
+        // Level 1 (direct leaf, LZ4-compressed).
+        let leaf0 = pattern_block(0x10);
+        let bp_leaf0 = store_leaf(
+            &mut io,
+            BlockId::new(base),
+            ObjectType::FileData,
+            &leaf0,
+            true,
+        );
+        let d1 = make_dnode(ObjectType::FileData, 1, bp_leaf0);
+
+        let mut out = [0xFFu8; BLOCK_SIZE];
+        read_object_block(&mut io, &mut cache, &layout, &d1, 0, &mut out).unwrap();
+        assert_eq!(out, leaf0);
+        assert_eq!(io.reads, 1);
+
+        // Cache hit must skip BlockIo read.
+        out = [0u8; BLOCK_SIZE];
+        read_object_block(&mut io, &mut cache, &layout, &d1, 0, &mut out).unwrap();
+        assert_eq!(out, leaf0);
+        assert_eq!(io.reads, 1);
+
+        // Out-of-span block_idx returns zeros without I/O.
+        out = [0xAAu8; BLOCK_SIZE];
+        read_object_block(&mut io, &mut cache, &layout, &d1, 1, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+        assert_eq!(io.reads, 1);
+
+        // Level 2 (1 indirect block holding 64 leaves, mostly sparse holes).
+        let leaf63 = pattern_block(0x63);
+        let bp_leaf63 = store_leaf(
+            &mut io,
+            BlockId::new(base + 1),
+            ObjectType::FileData,
+            &leaf63,
+            false,
+        );
+        let mut l1_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_ptrs[0] = bp_leaf0;
+        l1_ptrs[63] = bp_leaf63;
+        let bp_ind1 = store_indirect(
+            &mut io,
+            BlockId::new(base + 2),
+            1,
+            ObjectType::FileData,
+            &l1_ptrs,
+            true,
+        );
+        let d2 = make_dnode(ObjectType::FileData, 2, bp_ind1);
+
+        // Hit slot 0 (cached), slot 63 (disk read), slot 17 (leaf hole), slot 64 (out of span).
+        read_object_block(&mut io, &mut cache, &layout, &d2, 63, &mut out).unwrap();
+        assert_eq!(out, leaf63);
+        read_object_block(&mut io, &mut cache, &layout, &d2, 17, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+        let reads_before_oos = io.reads;
+        read_object_block(&mut io, &mut cache, &layout, &d2, 64, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+        assert_eq!(io.reads, reads_before_oos);
+
+        // Level 3 (root level=2 -> child level=1 -> leaf level=0).
+        let leaf_130 = pattern_block(0x7A); // slot 2 in l1_b (index = 2 * 64 + 2 = 130)
+        let bp_leaf_130 = store_leaf(
+            &mut io,
+            BlockId::new(base + 3),
+            ObjectType::FileData,
+            &leaf_130,
+            true,
+        );
+        let mut l1_b_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_b_ptrs[2] = bp_leaf_130;
+        let bp_ind1_b = store_indirect(
+            &mut io,
+            BlockId::new(base + 4),
+            1,
+            ObjectType::FileData,
+            &l1_b_ptrs,
+            true,
+        );
+
+        let mut l2_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l2_ptrs[0] = bp_ind1;
+        l2_ptrs[2] = bp_ind1_b;
+        // l2_ptrs[1] is a hole at the indirect level.
+        let bp_ind2 = store_indirect(
+            &mut io,
+            BlockId::new(base + 5),
+            2,
+            ObjectType::FileData,
+            &l2_ptrs,
+            true,
+        );
+        let d3 = make_dnode(ObjectType::FileData, 3, bp_ind2);
+
+        read_object_block(&mut io, &mut cache, &layout, &d3, 63, &mut out).unwrap();
+        assert_eq!(out, leaf63);
+        read_object_block(&mut io, &mut cache, &layout, &d3, 130, &mut out).unwrap();
+        assert_eq!(out, leaf_130);
+        // Indirect-level hole at slot 1 (indices 64..128) returns zeros.
+        read_object_block(&mut io, &mut cache, &layout, &d3, 100, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+        // Beyond span (4096) returns zeros.
+        read_object_block(&mut io, &mut cache, &layout, &d3, 4096, &mut out).unwrap();
+        assert_eq!(out, [0u8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn tamper_and_invalid_pointer_checks_fail_closed() {
+        let layout = make_layout();
+        let base = layout.data_start().get();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(8).unwrap();
+
+        let leaf = pattern_block(0x42);
+        let bp_leaf = store_leaf(
+            &mut io,
+            BlockId::new(base),
+            ObjectType::FileData,
+            &leaf,
+            false,
+        );
+        let mut l1_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        l1_ptrs[5] = bp_leaf;
+        let bp_ind = store_indirect(
+            &mut io,
+            BlockId::new(base + 1),
+            1,
+            ObjectType::FileData,
+            &l1_ptrs,
+            false,
+        );
+        let d2 = make_dnode(ObjectType::FileData, 2, bp_ind);
+
+        // 1. Corrupt 1 bit in the leaf block.
+        io.blocks[base as usize][100] ^= 0x01;
+        let mut out = [0u8; BLOCK_SIZE];
+        assert_eq!(
+            read_object_block(&mut io, &mut cache, &layout, &d2, 5, &mut out),
+            Err(TreeError::Codec(CodecError::DigestMismatch))
+        );
+        // Restore leaf and invalidate cached indirect block? Indirect block was cached cleanly.
+        io.blocks[base as usize][100] ^= 0x01;
+
+        // 2. Corrupt 1 bit in the indirect block with a fresh cache.
+        let mut fresh_cache = BlockCache::new(8).unwrap();
+        io.blocks[(base + 1) as usize][200] ^= 0x01;
+        assert_eq!(
+            read_object_block(&mut io, &mut fresh_cache, &layout, &d2, 5, &mut out),
+            Err(TreeError::Codec(CodecError::DigestMismatch))
+        );
+        io.blocks[(base + 1) as usize][200] ^= 0x01;
+
+        // 3. Wrong child level in indirect block.
+        let mut bad_lvl_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        let mut wrong_lvl_leaf = bp_leaf;
+        wrong_lvl_leaf.level = 1;
+        bad_lvl_ptrs[0] = wrong_lvl_leaf;
+        let bp_bad_lvl = store_indirect(
+            &mut io,
+            BlockId::new(base + 2),
+            1,
+            ObjectType::FileData,
+            &bad_lvl_ptrs,
+            false,
+        );
+        let d_bad_lvl = make_dnode(ObjectType::FileData, 2, bp_bad_lvl);
+        assert_eq!(
+            read_object_block(&mut io, &mut fresh_cache, &layout, &d_bad_lvl, 0, &mut out),
+            Err(TreeError::UnexpectedLevel {
+                expected: 0,
+                found: 1
+            })
+        );
+
+        // 4. Wrong child obj_type in indirect block.
+        let mut bad_type_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        let mut wrong_type_leaf = bp_leaf;
+        wrong_type_leaf.obj_type = ObjectType::Directory.as_u8();
+        bad_type_ptrs[0] = wrong_type_leaf;
+        let bp_bad_type = store_indirect(
+            &mut io,
+            BlockId::new(base + 3),
+            1,
+            ObjectType::FileData,
+            &bad_type_ptrs,
+            false,
+        );
+        let d_bad_type = make_dnode(ObjectType::FileData, 2, bp_bad_type);
+        assert_eq!(
+            read_object_block(&mut io, &mut fresh_cache, &layout, &d_bad_type, 0, &mut out),
+            Err(TreeError::UnexpectedObjectType {
+                expected: ObjectType::FileData.as_u8(),
+                found: ObjectType::Directory.as_u8(),
+            })
+        );
+
+        // 5. Out-of-data-region offset_blocks rejected before I/O (uberblock ring, log, mirror, OOB).
+        let bad_offsets = [
+            BlockId::new(1),
+            layout.log_start(),
+            layout.mirror_ub_start(),
+            BlockId::new(layout.total_blocks()),
+        ];
+        for bad_off in bad_offsets {
+            let mut bad_bp = bp_leaf;
+            bad_bp.offset_blocks = bad_off;
+            let reads_before = io.reads;
+            let mut scratch = [0u8; BLOCK_SIZE];
+            assert_eq!(
+                read_verified_block(
+                    &mut io,
+                    &mut fresh_cache,
+                    &layout,
+                    &bad_bp,
+                    &mut out,
+                    &mut scratch
+                ),
+                Err(TreeError::OutOfDataRegion(bad_off))
+            );
+            assert_eq!(io.reads, reads_before);
+        }
+    }
+
+    #[test]
+    fn dirty_cache_eviction_is_skipped_without_losing_dirty_block() {
+        let layout = make_layout();
+        let base = layout.data_start().get();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(1).unwrap();
+
+        let dirty_key = BlockId::new(base + 10);
+        let dirty_data = pattern_block(0xD1);
+        cache.insert(dirty_key, &dirty_data, true, None).unwrap();
+
+        let leaf = pattern_block(0x22);
+        let bp_leaf = store_leaf(
+            &mut io,
+            BlockId::new(base),
+            ObjectType::FileData,
+            &leaf,
+            false,
+        );
+        let mut out = [0u8; BLOCK_SIZE];
+        let mut scratch = [0u8; BLOCK_SIZE];
+        read_verified_block(
+            &mut io,
+            &mut cache,
+            &layout,
+            &bp_leaf,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out, leaf);
+        // Dirty block must remain intact and un-evicted.
+        assert!(cache.is_dirty(dirty_key));
+        assert_eq!(cache.get(dirty_key), Some(&dirty_data));
+    }
+}
