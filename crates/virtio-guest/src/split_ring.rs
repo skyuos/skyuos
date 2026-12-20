@@ -131,8 +131,12 @@ pub const QUEUE_META_SIZE: usize = VRING_QUEUE_META_SIZE;
 /// Sentinel marking the end of the intrusive descriptor free list or shadow chain.
 const CHAIN_END: u16 = u16::MAX;
 
+/// Number of pushes that constitutes a full `u16` index wrap-around (`65_536`).
+const FULL_IDX_WRAP: u32 = (u16::MAX as u32) + 1;
+
 const _: () = {
     assert!(QUEUE_SIZE < CHAIN_END as usize);
+    assert!(FULL_IDX_WRAP == 65_536);
 };
 
 /// Errors returned by [`SplitRing`] operations and pinned feature negotiation.
@@ -336,6 +340,7 @@ pub struct SplitRing {
     num_in_flight: u16,
     avail_idx: u16,
     last_avail_notified: u16,
+    unchecked_avail_pushes: u32,
     last_used_idx: u16,
 }
 
@@ -370,6 +375,7 @@ impl SplitRing {
             num_in_flight: 0,
             avail_idx: 0,
             last_avail_notified: 0,
+            unchecked_avail_pushes: 0,
             last_used_idx: 0,
         })
     }
@@ -407,9 +413,9 @@ impl SplitRing {
     }
 
     /// Resets a quiesced queue by zeroing its 12 KiB DMA metadata slot and then
-    /// rebuilding `avail_idx`, `last_avail_notified`, `last_used_idx`, `num_in_flight`,
-    /// `in_flight`, `published`, `chain_next`, `in_use`, and the free list to their
-    /// fresh-ring state.
+    /// rebuilding `avail_idx`, `last_avail_notified`, `unchecked_avail_pushes`,
+    /// `last_used_idx`, `num_in_flight`, `in_flight`, `published`, `chain_next`,
+    /// `in_use`, and the free list to their fresh-ring state.
     ///
     /// Callers must ensure the device is no longer accessing this queue before calling
     /// `reset`. If zeroing fails bounds validation or returns an error, in-memory state
@@ -433,6 +439,7 @@ impl SplitRing {
         self.num_in_flight = 0;
         self.avail_idx = 0;
         self.last_avail_notified = 0;
+        self.unchecked_avail_pushes = 0;
         self.last_used_idx = 0;
         Ok(())
     }
@@ -646,6 +653,10 @@ impl SplitRing {
         }
         self.published[head as usize] = true;
         self.avail_idx = new_idx;
+        self.unchecked_avail_pushes = self
+            .unchecked_avail_pushes
+            .saturating_add(1)
+            .min(FULL_IDX_WRAP);
         self.num_in_flight += 1;
         Ok(new_idx)
     }
@@ -744,19 +755,25 @@ impl SplitRing {
     /// store-load barrier, reads `used.avail_event`, and returns whether the guest must
     /// notify the device (design §7.1, Virtio 1.2 §2.7.10).
     ///
-    /// If no new entries were pushed since `last_avail_notified`, returns `Ok(false)`
-    /// without issuing any DMA operations. `last_avail_notified` is advanced only after
-    /// both the `avail.idx` store and `used.avail_event` load succeed so a transient DMA
+    /// If no new entries were pushed since the last successful notify check
+    /// (`unchecked_avail_pushes == 0`), returns `Ok(false)` without issuing any DMA
+    /// operations. If `65_536` or more pushes occurred since the last check (so
+    /// `avail.idx` may have wrapped back to `last_avail_notified`), this still
+    /// executes the `Release` store, `SeqCst` barrier, and `avail_event` load and
+    /// returns `Ok(true)` so a notification is never dropped.
+    ///
+    /// `last_avail_notified` and `unchecked_avail_pushes` are updated only after both
+    /// the `avail.idx` store and `used.avail_event` load succeed so a transient DMA
     /// error never drops a pending notification.
     pub fn publish_avail_and_should_notify<D: UntypedSliceOps>(
         &mut self,
         dma: &D,
     ) -> Result<bool, VirtioError> {
-        let old_idx = self.last_avail_notified;
-        let new_idx = self.avail_idx;
-        if new_idx == old_idx {
+        if self.unchecked_avail_pushes == 0 {
             return Ok(false);
         }
+        let old_idx = self.last_avail_notified;
+        let new_idx = self.avail_idx;
         dma.store_u16_release(self.base_offset + VRING_AVAIL_IDX_OFFSET, new_idx)?;
         self.check_avail_event_and_advance(dma, old_idx, new_idx)
     }
@@ -765,7 +782,8 @@ impl SplitRing {
     /// `SeqCst` store-load barrier and `used.avail_event` check without a redundant
     /// `avail.idx` store.
     ///
-    /// Returns `Ok(true)` if the caller should ring `HvCall::DmaNotify`, or `Ok(false)`
+    /// Returns `Ok(true)` if the caller should ring `HvCall::DmaNotify` (including when
+    /// `65_536` or more unchecked pushes have saturated the wrap counter), or `Ok(false)`
     /// if the notification is suppressed by `EVENT_IDX`.
     pub fn push_avail_and_should_notify<D: UntypedSliceOps>(
         &mut self,
@@ -822,11 +840,13 @@ impl SplitRing {
         old_idx: u16,
         new_idx: u16,
     ) -> Result<bool, VirtioError> {
+        let saturated = self.unchecked_avail_pushes >= FULL_IDX_WRAP;
         // Store-load barrier ensures the avail_event load cannot be hoisted before avail.idx.
         dma.fence_seq_cst();
         let avail_event = dma.load_u16_acquire(self.base_offset + VRING_USED_AVAIL_EVENT_OFFSET)?;
         self.last_avail_notified = new_idx;
-        Ok(need_event(avail_event, new_idx, old_idx))
+        self.unchecked_avail_pushes = 0;
+        Ok(saturated || need_event(avail_event, new_idx, old_idx))
     }
 
     #[cfg(test)]
@@ -838,6 +858,7 @@ impl SplitRing {
     ) {
         self.avail_idx = avail_idx;
         self.last_avail_notified = last_avail_notified;
+        self.unchecked_avail_pushes = 0;
         self.last_used_idx = last_used_idx;
     }
 

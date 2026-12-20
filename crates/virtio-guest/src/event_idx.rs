@@ -585,5 +585,132 @@ mod tests {
         let _fresh = push_one(&mut ring, &dma);
         assert_eq!(ring.publish_avail_and_should_notify(&dma), Ok(true));
         assert_eq!(ring.last_avail_notified(), 1);
+
+        // Reset also clears unchecked_avail_pushes so an immediate check is a no-op.
+        let _stale = push_one(&mut ring, &dma);
+        ring.reset(&dma).unwrap();
+        dma.clear_ops();
+        assert_eq!(ring.publish_avail_and_should_notify(&dma), Ok(false));
+        assert!(dma.take_ops().is_empty());
+    }
+
+    fn recycle_descriptors(ring: &mut SplitRing, dma: &MockDmaRegion, base: usize, count: usize) {
+        for i in 0..count {
+            let head = ring.alloc_desc().unwrap();
+            ring.write_desc(
+                dma,
+                head,
+                Desc {
+                    addr: 0x2_0000,
+                    len: 512,
+                    flags: 0,
+                    next: 0,
+                },
+            )
+            .unwrap();
+            let used_idx = i as u16;
+            ring.push_avail(dma, head).unwrap();
+            device_push_used(dma, base, used_idx, u32::from(head), 512);
+            assert!(ring.pop_used(dma).unwrap().is_some());
+            ring.free_desc(head).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_u16_wrap_between_notify_checks_forces_notification() {
+        let base = VIRTIO_BLK_RING.offset;
+        let dma = SpyDma::new();
+        let mut ring = SplitRing::init_from_region(VIRTIO_BLK_RING, &dma).unwrap();
+
+        // Push, complete, and reclaim 65,535 descriptors without checking notify.
+        recycle_descriptors(&mut ring, &dma.inner, base, usize::from(u16::MAX));
+        assert_eq!(ring.avail_idx(), u16::MAX);
+        assert_eq!(ring.last_avail_notified(), 0);
+
+        // Device arms avail_event = 65,535; pushing the 65,536th wraps avail.idx back to 0.
+        dma.inner
+            .store_u16_release(base + VRING_USED_AVAIL_EVENT_OFFSET, u16::MAX)
+            .unwrap();
+        let h_final = push_one(&mut ring, &dma);
+        assert_eq!(ring.avail_idx(), 0);
+        assert_eq!(ring.avail_idx(), ring.last_avail_notified());
+
+        // Even though avail.idx == last_avail_notified, publish_avail_and_should_notify
+        // must still store avail.idx, fence SeqCst, read avail_event, and return Ok(true).
+        dma.clear_ops();
+        assert_eq!(ring.publish_avail_and_should_notify(&dma), Ok(true));
+        assert_eq!(ring.last_avail_notified(), 0);
+        assert_eq!(
+            dma.take_ops(),
+            [
+                DmaOp::StoreU16Release(base + VRING_AVAIL_IDX_OFFSET, 0),
+                DmaOp::FenceSeqCst,
+                DmaOp::LoadU16Acquire(base + VRING_USED_AVAIL_EVENT_OFFSET),
+            ]
+        );
+
+        // Follow-up check with no new pushes returns Ok(false) with zero DMA traffic.
+        dma.clear_ops();
+        assert_eq!(ring.publish_avail_and_should_notify(&dma), Ok(false));
+        assert!(dma.take_ops().is_empty());
+
+        // Complete the final descriptor so the ring is empty for the push_avail_and_should_notify check.
+        device_push_used(&dma.inner, base, u16::MAX, u32::from(h_final), 512);
+        assert!(ring.pop_used(&dma.inner).unwrap().is_some());
+        ring.free_desc(h_final).unwrap();
+
+        // Repeat for push_avail_and_should_notify across another 65,535-descriptor cycle,
+        // also confirming a load error keeps the wrap counter saturated for retry.
+        recycle_descriptors(&mut ring, &dma.inner, base, usize::from(u16::MAX));
+        assert_eq!(ring.avail_idx(), u16::MAX);
+        assert_eq!(ring.last_avail_notified(), 0);
+        dma.inner
+            .store_u16_release(base + VRING_USED_AVAIL_EVENT_OFFSET, u16::MAX)
+            .unwrap();
+        let h_final2 = ring.alloc_desc().unwrap();
+        ring.write_desc(
+            &dma,
+            h_final2,
+            Desc {
+                addr: 0x2_0000,
+                len: 512,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+
+        dma.fail_load_at_off
+            .set(Some(base + VRING_USED_AVAIL_EVENT_OFFSET));
+        assert_eq!(
+            ring.push_avail_and_should_notify(&dma, h_final2),
+            Err(VirtioError::Frame(FrameError::OutOfBounds))
+        );
+        dma.fail_load_at_off.set(None);
+        assert_eq!(ring.avail_idx(), 0);
+        // Retry via publish_avail_and_should_notify must still force Ok(true).
+        assert_eq!(ring.publish_avail_and_should_notify(&dma), Ok(true));
+
+        // Clean push_avail_and_should_notify after another 65,535-descriptor cycle returns Ok(true).
+        device_push_used(&dma.inner, base, u16::MAX, u32::from(h_final2), 512);
+        assert!(ring.pop_used(&dma.inner).unwrap().is_some());
+        ring.free_desc(h_final2).unwrap();
+        recycle_descriptors(&mut ring, &dma.inner, base, usize::from(u16::MAX));
+        dma.inner
+            .store_u16_release(base + VRING_USED_AVAIL_EVENT_OFFSET, u16::MAX)
+            .unwrap();
+        let h_final3 = ring.alloc_desc().unwrap();
+        ring.write_desc(
+            &dma,
+            h_final3,
+            Desc {
+                addr: 0x2_0000,
+                len: 512,
+                flags: 0,
+                next: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(ring.push_avail_and_should_notify(&dma, h_final3), Ok(true));
     }
 }
