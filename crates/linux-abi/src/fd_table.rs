@@ -344,8 +344,8 @@ impl fmt::Display for OfdId {
 ///
 /// [`FDTable`] is generic over `H = OfdKind`, so downstream subsystems (`LX06`, `LX07`, `LX08`,
 /// `LX13`, `LX14`, `LX15`, `LX19`) can either use typed variants ([`OfdKind::Pipe`],
-/// [`OfdKind::EventFd`]), reference external objects via [`OfdKind::Custom`], or instantiate
-/// `FDTable<MyHandle>` directly without modifying `FDTable`.
+/// [`OfdKind::EventFd`], [`OfdKind::Epoll`]), reference external objects via [`OfdKind::Custom`],
+/// or instantiate `FDTable<MyHandle>` directly without modifying `FDTable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfdKind {
     /// Standard input stream.
@@ -358,6 +358,8 @@ pub enum OfdKind {
     Pipe(ObjectId),
     /// Linux `eventfd` counter object managed by [`crate::eventfd::EventFdTable`].
     EventFd(ObjectId),
+    /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
+    Epoll(ObjectId),
     /// Opaque identifier referencing a backing kernel object managed outside [`FDTable`].
     Custom(ObjectId),
 }

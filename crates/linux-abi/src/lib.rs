@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod console;
+pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
@@ -25,6 +26,14 @@ pub use console::{
     sys_read_stdin, sys_write_stdio, sys_write_stdio_with_preempt, sys_writev_stdio,
     sys_writev_stdio_with_preempt, ConsoleRingWriter, IoVec, IOVEC_SIZE, STDERR_FD, STDIN_FD,
     STDOUT_FD, UIO_MAXIOV,
+};
+pub use epoll::{
+    validate_epoll_create_flags, EpollEntry, EpollEvent, EpollInstance, EpollSource, EpollTable,
+    EpollWaitOutcome, NoopEpollSource, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT,
+    EPOLLOUT, EPOLLPRI, EPOLLRDBAND, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRBAND, EPOLLWRNORM,
+    EPOLL_ALWAYS_REPORTED, EPOLL_CLOEXEC, EPOLL_CONTROL_FLAGS, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, EPOLL_EVENT_SIZE, EPOLL_INTEREST_MASK, EPOLL_VALID_FLAGS, MAX_EPOLL_EVENTS,
+    MAX_EPOLL_NESTING_DEPTH,
 };
 pub use errno::Errno;
 pub use eventfd::{
