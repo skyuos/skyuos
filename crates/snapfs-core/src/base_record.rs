@@ -823,6 +823,25 @@ pub fn recv_bytes_with_base_and_tracker(
     )
 }
 
+fn check_recv_preflight(
+    base_state: &AgentBaseState,
+    header: &StreamHeader,
+    pool_committed_txg: Txg,
+) -> Result<(), BaseRecordError> {
+    base_state.check_recv_header(header)?;
+    if header.base.is_some() {
+        if let Some(existing) = base_state.current() {
+            if pool_committed_txg < existing.local_txg {
+                return Err(BaseRecordError::LocalTxgRegression {
+                    recorded_txg: existing.local_txg,
+                    provided_txg: pool_committed_txg,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recv_stream_with_base_inner(
     pool: &mut Pool,
@@ -836,7 +855,7 @@ fn recv_stream_with_base_inner(
     try_lz4: bool,
     timestamp_ns: u64,
 ) -> Result<RecvSummary, BaseRecvError> {
-    base_state.check_recv_header(header)?;
+    check_recv_preflight(base_state, header, pool.committed_txg())?;
     let opts = RecvOptions {
         current_base: base_state.manifest_id(),
         root_dir_id,
@@ -865,7 +884,7 @@ fn recv_bytes_with_base_inner(
 ) -> Result<RecvSummary, BaseRecvError> {
     let (header, _) = StreamHeader::decode_prefix(bytes)
         .map_err(|err| BaseRecvError::Recv(RecvError::Stream(err)))?;
-    base_state.check_recv_header(&header)?;
+    check_recv_preflight(base_state, &header, pool.committed_txg())?;
     let opts = RecvOptions {
         current_base: base_state.manifest_id(),
         root_dir_id,
@@ -899,6 +918,8 @@ mod tests {
     struct MemIo {
         blocks: Vec<[u8; BLOCK_SIZE]>,
         reads: usize,
+        writes: usize,
+        flushes: usize,
     }
 
     impl MemIo {
@@ -906,6 +927,8 @@ mod tests {
             Self {
                 blocks: vec![[0u8; BLOCK_SIZE]; num_blocks as usize],
                 reads: 0,
+                writes: 0,
+                flushes: 0,
             }
         }
     }
@@ -927,6 +950,7 @@ mod tests {
 
         fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
             let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            self.writes += count;
             for i in 0..count {
                 self.blocks[start.get() as usize + i]
                     .copy_from_slice(&buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
@@ -935,6 +959,7 @@ mod tests {
         }
 
         fn flush(&mut self) -> Result<(), BlockIoError> {
+            self.flushes += 1;
             Ok(())
         }
     }
@@ -1981,5 +2006,151 @@ mod tests {
         let recv_err2 = BaseRecvError::Recv(RecvError::DirtyPool);
         assert!(!recv_err2.is_io_error());
         assert_err(recv_err2);
+    }
+
+    #[test]
+    fn stale_base_local_txg_rejects_incremental_recv_before_mutation() {
+        let layout = test_layout(256);
+        let mut sender_io = MemIo::new(layout.total_blocks());
+        let mut sender_pool = Pool::new_empty(layout, [0x44; 32], 64).unwrap();
+        let lin = lineage(0xF1);
+        let m1 = manifest_id(0x01);
+        let m2 = manifest_id(0x02);
+
+        let f = sender_pool
+            .alloc_object(&mut sender_io, ObjectType::FileData, 0o100_644, 0, 0, 10)
+            .unwrap();
+        let v1 = pattern_block(0x51);
+        sender_pool
+            .write_object_block(&mut sender_io, f, 0, &v1, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c1 = sender_pool
+            .commit_txg(&mut sender_io, 10, false, false)
+            .unwrap();
+
+        let mut send_cache = BlockCache::new(64).unwrap();
+        let mut full_bytes = Vec::new();
+        let mut sink1 = EncodedStreamSink::new(|b: &[u8]| {
+            full_bytes.extend_from_slice(b);
+            Ok::<(), ()>(())
+        });
+        let full_sum = send_full(
+            &mut sender_io,
+            &mut send_cache,
+            &layout,
+            &c1.uberblock.as_ref().unwrap().root_bp,
+            lin,
+            &mut sink1,
+        )
+        .unwrap();
+
+        // Build a valid incremental stream m1 -> m2.
+        let v2 = pattern_block(0x62);
+        sender_pool
+            .write_object_block(&mut sender_io, f, 0, &v2, Some(BLOCK_SIZE as u64), false)
+            .unwrap();
+        let c2 = sender_pool
+            .commit_txg(&mut sender_io, 20, false, false)
+            .unwrap();
+        let mut inc_bytes = Vec::new();
+        let mut sink2 = EncodedStreamSink::new(|b: &[u8]| {
+            inc_bytes.extend_from_slice(b);
+            Ok::<(), ()>(())
+        });
+        send_incremental(
+            &mut sender_io,
+            &mut send_cache,
+            &layout,
+            &c1.uberblock.as_ref().unwrap().root_bp,
+            m1,
+            c1.committed_txg,
+            &c2.uberblock.as_ref().unwrap().root_bp,
+            lin,
+            &mut sink2,
+        )
+        .unwrap();
+        let (inc_header, inc_records) = decode_stream(&inc_bytes).unwrap();
+
+        // Receive full stream m1 onto a fresh pool (committed_txg == 1).
+        let mut recv_io = MemIo::new(layout.total_blocks());
+        let mut recv_pool = Pool::new_empty(layout, [0x55; 32], 64).unwrap();
+        let mut base_state = AgentBaseState::new();
+        let r1 = recv_bytes_with_base(
+            &mut recv_pool,
+            &mut recv_io,
+            &mut base_state,
+            m1,
+            &full_bytes,
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(r1.local_commit_txg, Txg::new(1));
+        assert_eq!(recv_pool.committed_txg(), Txg::new(1));
+
+        // Simulate a stale base_state whose local_txg (5) is ahead of the
+        // pool's committed_txg (1) — e.g. pool rolled back without clearing.
+        base_state
+            .set_from_pin(m1, full_sum.header.target_root_logical, Txg::new(5), lin)
+            .unwrap();
+        let stale_snapshot = base_state;
+        let reads_before = recv_io.reads;
+        let writes_before = recv_io.writes;
+        let flushes_before = recv_io.flushes;
+
+        // Both recv_stream_with_base and recv_bytes_with_base must reject
+        // BEFORE mutating pool or performing any I/O.
+        let err_stream = recv_stream_with_base(
+            &mut recv_pool,
+            &mut recv_io,
+            &mut base_state,
+            m2,
+            &inc_header,
+            &inc_records,
+            None,
+            false,
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_stream,
+            BaseRecvError::Base(BaseRecordError::LocalTxgRegression {
+                recorded_txg: Txg::new(5),
+                provided_txg: Txg::new(1),
+            })
+        );
+
+        let err_bytes = recv_bytes_with_base(
+            &mut recv_pool,
+            &mut recv_io,
+            &mut base_state,
+            m2,
+            &inc_bytes,
+            None,
+            false,
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_bytes,
+            BaseRecvError::Base(BaseRecordError::LocalTxgRegression {
+                recorded_txg: Txg::new(5),
+                provided_txg: Txg::new(1),
+            })
+        );
+
+        assert_eq!(recv_io.reads, reads_before);
+        assert_eq!(recv_io.writes, writes_before);
+        assert_eq!(recv_io.flushes, flushes_before);
+        assert_eq!(recv_pool.committed_txg(), Txg::new(1));
+        assert_eq!(base_state, stale_snapshot);
+
+        // Original v1 data remains completely intact on the pool.
+        let mut out = [0u8; BLOCK_SIZE];
+        recv_pool
+            .read_object_block(&mut recv_io, f, 0, &mut out)
+            .unwrap();
+        assert_eq!(out, *v1);
     }
 }
