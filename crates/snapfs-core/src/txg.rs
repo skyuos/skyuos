@@ -154,6 +154,19 @@ impl TxgError {
                 | Self::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_)))
         )
     }
+
+    /// Returns `true` if this error represents an out-of-space condition that
+    /// may succeed after revoking volatile send holds (`FS21` / §6.3 step 4).
+    pub const fn is_no_space(&self) -> bool {
+        matches!(
+            self,
+            Self::Alloc(AllocError::NoSpace { .. })
+                | Self::Release(ReleaseError::Alloc(AllocError::NoSpace { .. }))
+                | Self::Deadlist(DeadlistError::Alloc(AllocError::NoSpace { .. }))
+                | Self::ObjSet(ObjSetError::NoSpace | ObjSetError::Cow(CowError::NoSpace))
+                | Self::Cow(CowError::NoSpace)
+        )
+    }
 }
 
 impl fmt::Display for TxgError {
@@ -1124,6 +1137,36 @@ impl Pool {
         self.metadata_dirty = snap.metadata_dirty;
     }
 
+    /// Pre-validates `tracker` (and optionally `held_check`) before Barrier #1
+    /// and uberblock publish, returning `TxgCommitResult` without enqueueing
+    /// `prior_freed` directly into `DeferredFree` so `checkpoint` can route
+    /// them through `SendHoldTable` infallibly after creating the new hold.
+    pub(crate) fn commit_txg_for_checkpoint(
+        &mut self,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+        tracker: &mut ReleaseTracker,
+        held_check: Option<&crate::holds::SendHoldTable>,
+    ) -> Result<TxgCommitResult, TxgError> {
+        match self.commit_txg_checked_inner(
+            io,
+            timestamp_ns,
+            try_lz4,
+            force,
+            None,
+            Some(tracker),
+            held_check,
+            false,
+        )? {
+            CommitCheckOutcome::Committed(res) => Ok(*res),
+            CommitCheckOutcome::RootDigestMismatch { .. } => {
+                unreachable!("root digest check is skipped when expected_root_logical is None")
+            }
+        }
+    }
+
     /// Runs the four-phase commit barrier, optionally verifying
     /// `objset_commit.root.logical_blake3()` against `expected_root_logical`
     /// and pre-validating `tracker` admission **before** persisting
@@ -1141,6 +1184,30 @@ impl Pool {
         force: bool,
         expected_root_logical: Option<[u8; 16]>,
         tracker: Option<&mut ReleaseTracker>,
+    ) -> Result<CommitCheckOutcome, TxgError> {
+        self.commit_txg_checked_inner(
+            io,
+            timestamp_ns,
+            try_lz4,
+            force,
+            expected_root_logical,
+            tracker,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_txg_checked_inner(
+        &mut self,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+        expected_root_logical: Option<[u8; 16]>,
+        tracker: Option<&mut ReleaseTracker>,
+        held_check: Option<&crate::holds::SendHoldTable>,
+        enqueue_tracker: bool,
     ) -> Result<CommitCheckOutcome, TxgError> {
         // Phase 0: Pre-flight checks (zero I/O issued).
         self.ensure_clean()?;
@@ -1442,6 +1509,26 @@ impl Pool {
             }
         }
 
+        if let Some(holds_ref) = held_check {
+            for &bp in &prior_freed {
+                if let Some((_, existing_txg)) = holds_ref.held_in(bp.offset_blocks) {
+                    for abp in &objset_commit.allocated {
+                        if !abp.is_hole() {
+                            let _ = self.cache.invalidate(abp.offset_blocks);
+                        }
+                    }
+                    self.objset = saved_objset;
+                    self.allocator = saved_allocator;
+                    self.snapshots = saved_snapshots;
+                    self.snapshot_count = saved_snapshot_count;
+                    return Err(TxgError::Release(ReleaseError::DoubleRelease {
+                        block: bp.offset_blocks,
+                        existing_txg,
+                    }));
+                }
+            }
+        }
+
         // Phase 1c: Persist alloc_tree covering on_disk_free without flushing device.
         let (alloc_tree_bp, alloc_bps) = match self.allocator.persist(&self.layout, curr_txg, io) {
             Ok(res) => res,
@@ -1512,8 +1599,10 @@ impl Pool {
         }
 
         // Commit succeeded: advance TXG state and enqueue pre-validated frees infallibly.
-        if let Some(tracker_mut) = tracker {
-            let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+        if enqueue_tracker {
+            if let Some(tracker_mut) = tracker {
+                let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+            }
         }
         self.committed_txg = curr_txg;
         self.curr_txg = curr_txg.next().unwrap_or(curr_txg);

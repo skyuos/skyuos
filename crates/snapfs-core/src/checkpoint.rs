@@ -3,34 +3,45 @@
 //!
 //! ## Protocol Flow
 //!
-//! 1. **On `EV_SNAP_DOORBELL` ([`CheckpointStep::on_snap_doorbell`]):**
+//! 1. **On `EV_SNAP_DOORBELL` ([`CheckpointStep::handle_doorbell`],
+//!    [`crate::fs::SnapFs::handle_snap_doorbell`],
+//!    [`crate::fs::SnapFs::checkpoint_for_send`]):**
+//!    - Prefer the [`crate::fs::SnapFs`] entry points whenever an intent log is
+//!      live so `IntentLogWriter::prepare_checkpoint` / `confirm_checkpoint` run
+//!      around the TXG commit and clear `pending_log_ops` / `log_covers_dirty`.
 //!    - Rejects immediately if the pool is already in [`VolumeState::Failed`].
-//!    - If [`MAX_SEND_HOLDS`] (`2`) holds are already outstanding, does **not**
-//!      commit a new TXG or place a third hold; encodes and returns a wire-format
-//!      `hv_abi::snap_ctrl::SnapAck::skipped(lineage_id)` (`txg = 0`,
-//!      `hold_id = 0`, `root_blkptr = [0; 64]` per `WS05`).
-//!    - Otherwise runs [`Pool::commit_txg`] (strict four-phase durability
-//!      barrier). If commit fails (for example, an I/O error poisoning the
-//!      volume to [`VolumeState::Failed`]), returns the error without placing a
-//!      hold or emitting a `Committed` `SnapAck`.
-//!    - Routes `commit.freed` through [`ReleaseTracker::release_already_marked_with_hook`]
-//!      using [`SendHoldTable`] so blocks covered by earlier holds stay in
-//!      `HeldForSend`, then drains unprotected blocks up to `committed_txg`.
-//!    - Places a new send hold anchored at `(committed_txg, root_bp)` and
-//!      encodes the 128-byte wire [`SnapAck`] carrying `lineage_id`, `txg`,
-//!      `hold_id`, and `root_bp.to_bytes()` (which embeds `logical_blake3`).
+//!    - Drains incoming `SnapRelease` records from `SNAP_CTRL_P2G_DATA` first
+//!      when using `handle_doorbell` / `handle_snap_doorbell`, and only runs a
+//!      checkpoint commit when `checkpoint_tick` is `true` (§6.3 step 2).
+//!    - If [`MAX_SEND_HOLDS`] (`2`) holds are already outstanding (or if a
+//!      non-forced tick arrives on a clean pool whose `(committed_txg, root_bp)`
+//!      is already held), does **not** commit or create another hold; emits a
+//!      `WS05`-compliant `hv_abi::snap_ctrl::SnapAck::skipped(lineage_id)`
+//!      (`txg = 0`, `hold_id = 0`, `root_blkptr = [0; 64]`).
+//!    - Pre-validates hold capacity, `hold_id` headroom, `ReleaseTracker`
+//!      admission, and non-aliasing against active holds **before** Barrier #1.
+//!      If commit returns `NoSpace`, revokes holds oldest-to-newest with
+//!      [`SnapRevokeReason::AllocatorPressure`] and retries once (§6.3 step 4).
+//!    - After Barrier #2 succeeds, creates the new hold and encodes the 128 B
+//!      wire `SnapAck::committed(...)` **first** (infallible after
+//!      pre-validation), then routes `commit.freed` through active holds,
+//!      drains unprotected frees up to `committed_txg`, and enforces
+//!      `hold_reserve_blocks` (returning any `SnapRevoke` notices alongside the
+//!      `SnapAck`).
+//!    - If the G2P ring is full when publishing, callers should either check
+//!      [`g2p_ring_is_full`] before committing, republish the exact same
+//!      `wire` bytes on retry (without invoking the doorbell again), or back
+//!      out the hold via [`CheckpointStep::cancel_hold`].
 //! 2. **On `SnapRelease` ([`CheckpointStep::apply_snap_release`] /
 //!    [`CheckpointStep::apply_snap_release_bytes`]):**
 //!    - Decodes and strictly validates the 32-byte wire record via `hv-abi`.
-//!    - Releases the matching hold through [`SendHoldTable::release_hold`],
-//!      returning newly unheld blocks via the `FS20`/`FS12` release path.
+//!    - Releases the matching hold through [`SendHoldTable::release_hold`].
 //!    - Valid wire records naming an unknown, stale, duplicate, or
-//!      already-revoked `hold_id` are ignored idempotently without mutating
-//!      state.
+//!      already-revoked `hold_id` are ignored idempotently.
 //! 3. **Control-ring helpers:** pure slice encode/decode helpers matching
 //!    `SNAP_CTRL_G2P_RING` (32 × 128 B slots) and `SNAP_CTRL_P2G_RING`
-//!    (128 × 32 B slots) so `LX17` and `FS34` can wire directly onto
-//!    `frame_api` DMA arenas without duplicating framing logic.
+//!    (128 × 32 B slots). **Callers reading/writing untrusted shared guest DMA
+//!    memory MUST operate on a private copy of the slot/ring bytes (§3.2).**
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -47,12 +58,14 @@ use hv_abi::snap_ctrl::{
     SNAP_REVOKE_TAG as HV_SNAP_REVOKE_TAG,
 };
 
+use crate::alloc_tree::AllocError;
 use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTR_LEN};
 use crate::block_io::BlockIo;
 use crate::holds::{
-    HoldError, HoldReleaseSummary, SendHoldTable, SnapRevoke, SnapRevokeReason, MAX_SEND_HOLDS,
-    SNAP_REVOKE_LEN, SNAP_REVOKE_TAG,
+    AllocRequirement, HoldError, HoldReleaseSummary, SendHoldTable, SnapRevoke, SnapRevokeReason,
+    MAX_SEND_HOLDS, SNAP_REVOKE_LEN, SNAP_REVOKE_TAG,
 };
+use crate::intent_log::IntentLogError;
 use crate::release::{ReleaseError, ReleaseTracker};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::Txg;
@@ -64,6 +77,18 @@ const _: () = {
     assert!(SNAP_CTRL_G2P_SLOT_SIZE == SNAP_ACK_LEN);
     assert!(SNAP_CTRL_P2G_SLOT_SIZE == SNAP_RELEASE_LEN);
 };
+
+/// Computes a non-zero per-boot starting `hold_id` from `committed_txg`
+/// (`((committed_txg & 0xFFFF_FFFF) << 32) | 1`), preventing stale pre-restart
+/// `SnapRelease` messages from earlier TXGs from releasing live holds.
+///
+/// Callers with a monotonic boot epoch or CSPRNG nonce should pass it to
+/// [`CheckpointStep::with_hold_id_seed`] so even restarts without an
+/// intervening TXG commit use disjoint ID ranges.
+#[inline]
+pub const fn boot_hold_id_seed(committed_txg: Txg) -> u64 {
+    ((committed_txg.get() & 0xFFFF_FFFF) << 32) | 1
+}
 
 impl From<SnapRevokeReason> for hv_abi::snap_ctrl::SnapRevokeReason {
     #[inline]
@@ -112,6 +137,8 @@ impl From<hv_abi::snap_ctrl::SnapRevoke> for SnapRevoke {
 pub enum CheckpointError {
     /// Underlying [`Pool`] / TXG commit error (including [`TxgError::VolumeFailed`]).
     Txg(TxgError),
+    /// Intent-log checkpoint error during `SnapFs::checkpoint_for_send`.
+    IntentLog(IntentLogError),
     /// Send-hold creation or release error.
     Hold(HoldError),
     /// Release-tracker error while routing freed blocks or draining durable TXGs.
@@ -126,6 +153,8 @@ pub enum CheckpointError {
     RingFull,
     /// Snapshot control ring is empty (`head == tail`).
     RingEmpty,
+    /// Snapshot control ring occupancy exceeded capacity (`head.wrapping_sub(tail) > SLOTS`).
+    RingCorrupt,
     /// Supplied ring data slice was shorter than the required ring capacity.
     RingBufferTooSmall {
         /// Minimum required byte length.
@@ -140,7 +169,16 @@ impl CheckpointError {
     /// permanently failed volume.
     #[inline]
     pub const fn is_io_error(&self) -> bool {
-        matches!(self, Self::Txg(err) if err.is_io_error() || matches!(err, TxgError::VolumeFailed))
+        match self {
+            Self::Txg(err) => err.is_io_error() || matches!(err, TxgError::VolumeFailed),
+            Self::IntentLog(IntentLogError::Io(_) | IntentLogError::VolumeFailed) => true,
+            Self::IntentLog(IntentLogError::Txg(err)) => {
+                err.is_io_error() || matches!(err, TxgError::VolumeFailed)
+            }
+            Self::Release(ReleaseError::Alloc(AllocError::Io(_)))
+            | Self::Hold(HoldError::Release(ReleaseError::Alloc(AllocError::Io(_)))) => true,
+            _ => false,
+        }
     }
 }
 
@@ -148,6 +186,7 @@ impl fmt::Display for CheckpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Txg(err) => write!(f, "checkpoint TXG error: {err}"),
+            Self::IntentLog(err) => write!(f, "checkpoint intent-log error: {err}"),
             Self::Hold(err) => write!(f, "checkpoint hold error: {err}"),
             Self::Release(err) => write!(f, "checkpoint release error: {err}"),
             Self::Codec(err) => write!(f, "snapshot control codec error: {err:?}"),
@@ -157,6 +196,7 @@ impl fmt::Display for CheckpointError {
             }
             Self::RingFull => f.write_str("snapshot control ring is full"),
             Self::RingEmpty => f.write_str("snapshot control ring is empty"),
+            Self::RingCorrupt => f.write_str("snapshot control ring occupancy exceeds capacity"),
             Self::RingBufferTooSmall { expected, actual } => write!(
                 f,
                 "snapshot control ring buffer too small: expected at least {expected} bytes, got {actual}"
@@ -171,6 +211,13 @@ impl From<TxgError> for CheckpointError {
     #[inline]
     fn from(err: TxgError) -> Self {
         Self::Txg(err)
+    }
+}
+
+impl From<IntentLogError> for CheckpointError {
+    #[inline]
+    fn from(err: IntentLogError) -> Self {
+        Self::IntentLog(err)
     }
 }
 
@@ -202,7 +249,8 @@ impl From<BlkPtrError> for CheckpointError {
     }
 }
 
-/// Result emitted by [`CheckpointStep::on_snap_doorbell`].
+/// Result emitted by [`CheckpointStep::on_snap_doorbell`] and
+/// [`crate::fs::SnapFs::checkpoint_for_send`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointAck {
     /// Current TXG committed (or reused the last clean committed uberblock) and
@@ -222,9 +270,15 @@ pub enum CheckpointAck {
         root_logical_blake3: [u8; 16],
         /// Full commit result from [`Pool::commit_txg`].
         commit: Box<TxgCommitResult>,
+        /// Any wire-format `SnapRevoke` notices emitted during this checkpoint
+        /// (`AllocatorPressure` on `NoSpace` retry and/or `ReserveExceeded`
+        /// after routing freed blocks into older holds).
+        revocations: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     },
-    /// [`MAX_SEND_HOLDS`] holds were already active; no TXG commit or third hold
-    /// occurred, and a `WS05`-compliant `Skipped` `SnapAck` was emitted.
+    /// [`MAX_SEND_HOLDS`] holds were already active (or the pool was clean and
+    /// the current `(committed_txg, root_bp)` was already held); no TXG commit
+    /// or additional hold occurred, and a `WS05`-compliant `Skipped` `SnapAck`
+    /// was emitted.
     Skipped {
         /// Structured `hv_abi` acknowledgment record (`txg = 0`, `hold_id = 0`, `root_blkptr = [0; 64]`).
         ack: SnapAck,
@@ -255,6 +309,16 @@ impl CheckpointAck {
     pub const fn is_skipped(&self) -> bool {
         matches!(self, Self::Skipped { .. })
     }
+
+    /// Returns any [`hv_abi::snap_ctrl::SnapRevoke`] notices emitted alongside
+    /// this acknowledgment.
+    #[inline]
+    pub fn revocations(&self) -> &[hv_abi::snap_ctrl::SnapRevoke] {
+        match self {
+            Self::Committed { revocations, .. } => revocations.as_slice(),
+            Self::Skipped { .. } => &[],
+        }
+    }
 }
 
 /// Outcome of applying a validated [`SnapRelease`] record.
@@ -277,6 +341,30 @@ pub enum SnapReleaseApplied {
     },
 }
 
+/// Outcome of reading a single slot from a snapshot control ring.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RingRead<T> {
+    /// Slot decoded cleanly.
+    Record(T),
+    /// Slot bytes were malformed; the consumer cursor was still advanced past
+    /// this slot so a single corrupt entry cannot wedge the ring.
+    CorruptSlot(SnapCtrlError),
+}
+
+/// Summary returned by [`CheckpointStep::handle_doorbell`] and
+/// [`crate::fs::SnapFs::handle_snap_doorbell`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoorbellResult {
+    /// Applied (or ignored stale/duplicate) `SnapRelease` entries drained from
+    /// `SNAP_CTRL_P2G_DATA` before evaluating any checkpoint tick.
+    pub releases: Vec<SnapReleaseApplied>,
+    /// Decode errors encountered while draining malformed P2G slots (cursor
+    /// advanced past each so the ring stays live).
+    pub decode_errors: Vec<SnapCtrlError>,
+    /// Emitted `SnapAck` (present only when `checkpoint_tick == true`).
+    pub ack: Option<CheckpointAck>,
+}
+
 /// Decoded record stored in a 128-byte `SNAP_CTRL_G2P_RING` slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum G2pRecord {
@@ -288,60 +376,96 @@ pub enum G2pRecord {
 
 /// Guest-side checkpoint coordinator combining [`SendHoldTable`] (`FS20`/`FS21`)
 /// and [`ReleaseTracker`] (`FS12`) with `hv-abi` wire codecs (`WS05`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Clone` so active hold state cannot be
+/// accidentally duplicated.
+#[derive(Debug)]
 pub struct CheckpointStep {
     lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
     holds: SendHoldTable,
     tracker: ReleaseTracker,
     try_lz4: bool,
+    pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
 }
 
 impl CheckpointStep {
-    /// Creates a new [`CheckpointStep`] with explicit optional reserve cap and
-    /// initial `durable_txg`.
+    /// Creates a new [`CheckpointStep`] with explicit optional reserve cap,
+    /// initial `durable_txg`, and `hold_id` seed (`0` falls back to `1`).
     pub fn new(
         lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
         hold_reserve_blocks: Option<u64>,
         durable_txg: Txg,
         try_lz4: bool,
     ) -> Self {
-        let holds = match hold_reserve_blocks {
+        let mut holds = match hold_reserve_blocks {
             Some(cap) => SendHoldTable::with_hold_reserve_blocks(cap),
             None => SendHoldTable::new(),
         };
+        let seed = boot_hold_id_seed(durable_txg);
+        let _ = holds.seed_next_hold_id(seed);
         Self {
             lineage_id,
             holds,
             tracker: ReleaseTracker::with_durable_txg(durable_txg),
             try_lz4,
+            pending_revokes: Vec::new(),
         }
     }
 
     /// Creates a [`CheckpointStep`] initialized for `pool` using the default
-    /// 10%-of-data-region `hold_reserve_blocks` cap.
+    /// 10%-of-data-region `hold_reserve_blocks` cap and a `committed_txg`-seeded
+    /// `next_hold_id` via [`boot_hold_id_seed`].
     pub fn for_pool(lineage_id: [u8; SNAP_LINEAGE_ID_LEN], pool: &Pool, try_lz4: bool) -> Self {
+        let mut holds = SendHoldTable::for_layout(pool.layout());
+        let _ = holds.seed_next_hold_id(boot_hold_id_seed(pool.committed_txg()));
         Self {
             lineage_id,
-            holds: SendHoldTable::for_layout(pool.layout()),
+            holds,
             tracker: ReleaseTracker::with_durable_txg(pool.committed_txg()),
             try_lz4,
+            pending_revokes: Vec::new(),
         }
     }
 
     /// Creates a [`CheckpointStep`] initialized for `pool` with an explicit
-    /// `hold_reserve_blocks` cap (for example, from `BootInfo::hold_reserve_blocks`).
+    /// `hold_reserve_blocks` cap (for example, from `BootInfo::hold_reserve_blocks`)
+    /// and a `committed_txg`-seeded `next_hold_id`.
     pub fn with_hold_reserve(
         lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
         hold_reserve_blocks: u64,
         pool: &Pool,
         try_lz4: bool,
     ) -> Self {
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(hold_reserve_blocks);
+        let _ = holds.seed_next_hold_id(boot_hold_id_seed(pool.committed_txg()));
         Self {
             lineage_id,
-            holds: SendHoldTable::with_hold_reserve_blocks(hold_reserve_blocks),
+            holds,
             tracker: ReleaseTracker::with_durable_txg(pool.committed_txg()),
             try_lz4,
+            pending_revokes: Vec::new(),
         }
+    }
+
+    /// Creates a [`CheckpointStep`] initialized for `pool` with an explicit
+    /// `hold_reserve_blocks` cap and caller-supplied non-zero `hold_id_seed`
+    /// (for example, derived from a monotonic boot epoch or CSPRNG nonce).
+    pub fn with_hold_id_seed(
+        lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
+        hold_reserve_blocks: u64,
+        pool: &Pool,
+        hold_id_seed: u64,
+        try_lz4: bool,
+    ) -> Result<Self, HoldError> {
+        let mut holds = SendHoldTable::with_hold_reserve_blocks(hold_reserve_blocks);
+        holds.seed_next_hold_id(hold_id_seed)?;
+        Ok(Self {
+            lineage_id,
+            holds,
+            tracker: ReleaseTracker::with_durable_txg(pool.committed_txg()),
+            try_lz4,
+            pending_revokes: Vec::new(),
+        })
     }
 
     /// Returns the guest lineage identifier placed in emitted [`SnapAck`] records.
@@ -356,22 +480,10 @@ impl CheckpointStep {
         &self.holds
     }
 
-    /// Returns a mutable reference to the active [`SendHoldTable`].
-    #[inline]
-    pub fn holds_mut(&mut self) -> &mut SendHoldTable {
-        &mut self.holds
-    }
-
     /// Returns an immutable reference to the paired [`ReleaseTracker`].
     #[inline]
     pub const fn tracker(&self) -> &ReleaseTracker {
         &self.tracker
-    }
-
-    /// Returns a mutable reference to the paired [`ReleaseTracker`].
-    #[inline]
-    pub fn tracker_mut(&mut self) -> &mut ReleaseTracker {
-        &mut self.tracker
     }
 
     /// Returns whether LZ4 compression is attempted when committing TXGs.
@@ -386,70 +498,174 @@ impl CheckpointStep {
         self.try_lz4 = try_lz4;
     }
 
-    /// Handles an incoming `EV_SNAP_DOORBELL` checkpoint tick (§6.3 steps 1 & 3).
+    /// Drains any [`hv_abi::snap_ctrl::SnapRevoke`] notices buffered from
+    /// non-doorbell commits (such as `SnapFs::fsync`/`sync`) or a failed
+    /// `NoSpace` retry after hold revocation.
+    pub fn take_pending_revokes(&mut self) -> Vec<hv_abi::snap_ctrl::SnapRevoke> {
+        core::mem::take(&mut self.pending_revokes)
+    }
+
+    /// Routes prior-TXG freed blocks from any durable [`TxgCommitResult`]
+    /// (doorbell or non-doorbell `fsync`/`sync`) through active send holds,
+    /// drains unprotected frees up to `commit.committed_txg`, and enforces
+    /// `hold_reserve_blocks` (§6.3 step 4).
     ///
-    /// - If `pool` is [`VolumeState::Failed`], returns
-    ///   [`CheckpointError::Txg`]`(`[`TxgError::VolumeFailed`]`)` immediately.
-    /// - If [`MAX_SEND_HOLDS`] (`2`) holds are already active, emits a
-    ///   `WS05`-compliant `SnapAck::skipped(lineage_id)` without committing or
-    ///   creating a third hold.
-    /// - Otherwise commits via [`Pool::commit_txg`], routes `commit.freed`
-    ///   through the release path (retaining blocks covered by older holds and
-    ///   draining unheld blocks up to `commit.committed_txg`), places a new send
-    ///   hold on `(committed_txg, ub.root_bp)`, and returns the encoded
-    ///   `SnapAck::committed(...)`.
-    pub fn on_snap_doorbell(
+    /// Returns any wire-format `SnapRevoke` (`ReserveExceeded`) notices emitted.
+    pub fn route_commit(
+        &mut self,
+        commit: &TxgCommitResult,
+        pool: &mut Pool,
+    ) -> Result<Vec<hv_abi::snap_ctrl::SnapRevoke>, CheckpointError> {
+        let committed_txg = commit.committed_txg;
+        let curr_txg = pool.curr_txg();
+        let holds = &mut self.holds;
+        let tracker = &mut self.tracker;
+        let revokes =
+            pool.with_allocator_mut(|allocator| -> Result<Vec<_>, CheckpointError> {
+                for &bp in &commit.freed {
+                    tracker.release_already_marked_with_hook(
+                        bp,
+                        committed_txg,
+                        curr_txg,
+                        allocator,
+                        holds,
+                    )?;
+                }
+                // Drain newly durable unheld frees *before* enforcing reserve cap so
+                // any hold revoked below drains its `freeing_txg <= committed_txg`
+                // blocks immediately back into `allocatable`.
+                if committed_txg > tracker.durable_txg() {
+                    tracker.drain_durable(committed_txg, allocator)?;
+                }
+                let report = holds.enforce_hold_reserve(0, curr_txg, tracker, allocator)?;
+                Ok(report.revocations.into_iter().map(Into::into).collect())
+            })??;
+        Ok(revokes)
+    }
+
+    pub(crate) fn commit_txg_with_reclaim(
         &mut self,
         pool: &mut Pool,
         io: &mut impl BlockIo,
         timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+    ) -> Result<(TxgCommitResult, Vec<hv_abi::snap_ctrl::SnapRevoke>), CheckpointError> {
+        let first = pool.commit_txg_for_checkpoint(
+            io,
+            timestamp_ns,
+            try_lz4,
+            force,
+            &mut self.tracker,
+            Some(&self.holds),
+        );
+        match first {
+            Ok(commit) => Ok((commit, Vec::new())),
+            Err(err) if err.is_no_space() && !self.holds.is_empty() => {
+                let curr_txg = pool.curr_txg();
+                let holds = &mut self.holds;
+                let tracker = &mut self.tracker;
+                let reclaim =
+                    pool.with_allocator_mut(|allocator| -> Result<_, CheckpointError> {
+                        let need = allocator.allocatable_blocks().saturating_add(1);
+                        Ok(holds.reclaim_for_allocation(
+                            AllocRequirement::Blocks(need),
+                            curr_txg,
+                            tracker,
+                            allocator,
+                        )?)
+                    })??;
+                let revokes: Vec<hv_abi::snap_ctrl::SnapRevoke> =
+                    reclaim.revocations.into_iter().map(Into::into).collect();
+                match pool.commit_txg_for_checkpoint(
+                    io,
+                    timestamp_ns,
+                    try_lz4,
+                    force,
+                    &mut self.tracker,
+                    Some(&self.holds),
+                ) {
+                    Ok(commit) => Ok((commit, revokes)),
+                    Err(retry_err) => {
+                        self.pending_revokes.extend(revokes);
+                        Err(CheckpointError::Txg(retry_err))
+                    }
+                }
+            }
+            Err(err) => Err(CheckpointError::Txg(err)),
+        }
+    }
+
+    pub(crate) fn should_skip_before_commit(
+        &self,
+        pool: &Pool,
+        force: bool,
+    ) -> Result<bool, CheckpointError> {
+        if self.holds.active_hold_count() >= MAX_SEND_HOLDS {
+            return Ok(true);
+        }
+        if !force && !pool.is_dirty() {
+            if let Some(ub) = pool.last_uberblock() {
+                if self
+                    .holds
+                    .holds()
+                    .iter()
+                    .any(|h| h.hold_txg() == ub.txg && h.root_bp() == ub.root_bp)
+                {
+                    return Ok(true);
+                }
+            } else {
+                return Err(CheckpointError::NoCommittedUberblock);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn commit_and_hold(
+        &mut self,
+        pool: &mut Pool,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
         force: bool,
     ) -> Result<CheckpointAck, CheckpointError> {
         if pool.state() == VolumeState::Failed {
             return Err(CheckpointError::Txg(TxgError::VolumeFailed));
         }
-
-        if self.holds.active_hold_count() >= MAX_SEND_HOLDS {
+        if self.should_skip_before_commit(pool, force)? {
             let ack = SnapAck::skipped(self.lineage_id);
             let wire = ack.encode()?;
             return Ok(CheckpointAck::Skipped { ack, wire });
         }
 
-        let commit = pool.commit_txg(io, timestamp_ns, self.try_lz4, force)?;
+        // Pre-validate hold creation capacity and counter before Barrier #1.
+        let target_txg_hint = if !force && !pool.is_dirty() {
+            pool.committed_txg()
+        } else {
+            pool.curr_txg()
+        };
+        self.holds
+            .can_create_hold(target_txg_hint, BlkPtr::hole())?;
 
-        // Route prior-TXG freed blocks marked on_disk_free during commit through
-        // the active hold table before placing the new hold, so blocks freed by
-        // this TXG are never held by this TXG's own hold (`hold.txg < freeing_txg`).
-        let committed_txg = commit.committed_txg;
-        let curr_txg = pool.curr_txg();
-        let holds = &mut self.holds;
-        let tracker = &mut self.tracker;
-        pool.with_allocator_mut(|allocator| -> Result<(), CheckpointError> {
-            for &bp in &commit.freed {
-                tracker.release_already_marked_with_hook(
-                    bp,
-                    committed_txg,
-                    curr_txg,
-                    allocator,
-                    holds,
-                )?;
-            }
-            if committed_txg > tracker.durable_txg() {
-                tracker.drain_durable(committed_txg, allocator)?;
-            }
-            Ok(())
-        })??;
+        let (commit, mut revocations) =
+            self.commit_txg_with_reclaim(pool, io, timestamp_ns, try_lz4, force)?;
 
+        // Create the hold and encode `SnapAck` FIRST: guaranteed infallible after
+        // pre-validation, and `hold_txg == committed_txg` is never `< freeing_txg`.
         let ub = commit
             .uberblock
             .as_ref()
             .ok_or(CheckpointError::NoCommittedUberblock)?;
+        let committed_txg = commit.committed_txg;
         let root_bp = ub.root_bp;
         let root_bytes = root_bp.to_bytes()?;
         let root_logical_blake3 = root_bp.logical_blake3;
         let hold_id = self.holds.create_hold(committed_txg, root_bp)?;
         let ack = SnapAck::committed(self.lineage_id, committed_txg.get(), hold_id, root_bytes);
         let wire = ack.encode()?;
+
+        let reserve_revokes = self.route_commit(&commit, pool)?;
+        revocations.extend(reserve_revokes);
 
         Ok(CheckpointAck::Committed {
             ack,
@@ -459,7 +675,99 @@ impl CheckpointStep {
             root_bp,
             root_logical_blake3,
             commit: Box::new(commit),
+            revocations,
         })
+    }
+
+    /// Handles a bare-`Pool` `EV_SNAP_DOORBELL` checkpoint tick (§6.3 steps 1 & 3).
+    ///
+    /// **Note:** Callers writing through [`crate::fs::SnapFs`] with a live
+    /// intent log MUST use [`crate::fs::SnapFs::checkpoint_for_send`] (or
+    /// [`crate::fs::SnapFs::handle_snap_doorbell`]) instead so
+    /// `IntentLogWriter::prepare_checkpoint` / `confirm_checkpoint` advance the
+    /// log replay cursor atomically with the uberblock.
+    pub fn on_snap_doorbell(
+        &mut self,
+        pool: &mut Pool,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        force: bool,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        let try_lz4 = self.try_lz4;
+        self.commit_and_hold(pool, io, timestamp_ns, try_lz4, force)
+    }
+
+    /// Drains all pending `SnapRelease` entries from a **private copy** of
+    /// `SNAP_CTRL_P2G_DATA` first, then runs [`Self::on_snap_doorbell`] only
+    /// when `checkpoint_tick` is `true` (§6.3 step 2).
+    ///
+    /// Callers using [`crate::fs::SnapFs`] with a live intent log MUST use
+    /// [`crate::fs::SnapFs::handle_snap_doorbell`] instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_doorbell(
+        &mut self,
+        pool: &mut Pool,
+        io: &mut impl BlockIo,
+        p2g_data: &[u8],
+        p2g_head: u32,
+        p2g_tail: &mut u32,
+        checkpoint_tick: bool,
+        timestamp_ns: u64,
+        force: bool,
+    ) -> Result<DoorbellResult, CheckpointError> {
+        let (releases, decode_errors) =
+            self.drain_p2g_releases(pool, p2g_data, p2g_head, p2g_tail)?;
+        let ack = if checkpoint_tick {
+            Some(self.on_snap_doorbell(pool, io, timestamp_ns, force)?)
+        } else {
+            None
+        };
+        Ok(DoorbellResult {
+            releases,
+            decode_errors,
+            ack,
+        })
+    }
+
+    pub(crate) fn drain_p2g_releases(
+        &mut self,
+        pool: &mut Pool,
+        p2g_data: &[u8],
+        p2g_head: u32,
+        p2g_tail: &mut u32,
+    ) -> Result<(Vec<SnapReleaseApplied>, Vec<SnapCtrlError>), CheckpointError> {
+        let mut releases = Vec::new();
+        let mut decode_errors = Vec::new();
+        while *p2g_tail != p2g_head {
+            let (read, next_tail) = read_p2g_slot(p2g_data, p2g_head, *p2g_tail)?;
+            *p2g_tail = next_tail;
+            match read {
+                RingRead::Record(release) => {
+                    releases.push(self.apply_snap_release(release, pool)?);
+                }
+                RingRead::CorruptSlot(err) => {
+                    decode_errors.push(err);
+                }
+            }
+        }
+        Ok((releases, decode_errors))
+    }
+
+    /// Cancels an active hold in-process (for example, when a caller could not
+    /// reserve a G2P ring slot and needs to back out without synthesizing a
+    /// `SnapRelease`).
+    pub fn cancel_hold(
+        &mut self,
+        hold_id: u64,
+        pool: &mut Pool,
+    ) -> Result<SnapReleaseApplied, CheckpointError> {
+        self.apply_snap_release(
+            SnapRelease {
+                outcome: SnapReleaseOutcome::Cancelled,
+                hold_id,
+            },
+            pool,
+        )
     }
 
     /// Applies an already-decoded [`SnapRelease`] record (§6.3 step 2).
@@ -508,10 +816,41 @@ impl CheckpointStep {
         self.apply_snap_release(release, pool)
     }
 
-    /// Drops all volatile holds on guest restart (§6.3 step 5) and returns
-    /// wire-format `hv_abi::snap_ctrl::SnapRevoke` notices ordered
-    /// oldest-to-newest.
-    pub fn drop_all_on_restart(&mut self) -> Vec<hv_abi::snap_ctrl::SnapRevoke> {
+    /// Releases every active hold in-process oldest-to-newest through
+    /// [`ReleaseTracker`] and `pool`'s allocator, returning wire-format
+    /// `hv_abi::snap_ctrl::SnapRevoke` (`Restart`) notices with zero leaked
+    /// blocks.
+    pub fn drop_all_on_restart(
+        &mut self,
+        pool: &mut Pool,
+    ) -> Result<Vec<hv_abi::snap_ctrl::SnapRevoke>, CheckpointError> {
+        let hold_ids: Vec<u64> = self.holds.holds().iter().map(|h| h.hold_id()).collect();
+        let curr_txg = pool.curr_txg();
+        let holds = &mut self.holds;
+        let tracker = &mut self.tracker;
+        let revokes =
+            pool.with_allocator_mut(|allocator| -> Result<Vec<_>, CheckpointError> {
+                let mut out = Vec::with_capacity(hold_ids.len());
+                for hold_id in hold_ids {
+                    holds.release_hold(hold_id, curr_txg, tracker, allocator)?;
+                    out.push(hv_abi::snap_ctrl::SnapRevoke {
+                        reason: hv_abi::snap_ctrl::SnapRevokeReason::Restart,
+                        hold_id,
+                    });
+                }
+                Ok(out)
+            })??;
+        Ok(revokes)
+    }
+
+    /// Discards all volatile holds immediately **without** releasing their
+    /// blocks in-process.
+    ///
+    /// **Only valid immediately before dropping `Pool`** (true guest restart
+    /// per §6.3 step 5), where reopening from the on-disk `alloc_tree` recovers
+    /// held blocks cleanly as `allocatable`. For in-process teardown, use
+    /// [`Self::drop_all_on_restart`].
+    pub fn drop_all_before_pool_drop(&mut self) -> Vec<hv_abi::snap_ctrl::SnapRevoke> {
         self.holds
             .drop_all_with_revokes()
             .into_iter()
@@ -557,7 +896,10 @@ pub fn encode_g2p_slot(
 /// Decodes a 128-byte `SNAP_CTRL_G2P_RING` slot into a [`G2pRecord`].
 ///
 /// Rejects wrong slot length, unknown tags, malformed payloads, and nonzero
-/// padding bytes `[32..128]` on `SnapRevoke` slots.
+/// padding bytes `[32..128]` on `SnapRevoke` slots. (On an unknown tag,
+/// `SnapCtrlError::InvalidTag::expected` reports `SNAP_ACK_TAG` because
+/// `hv-abi`'s error type carries a single `expected: u8`; both `SNAP_ACK_TAG`
+/// and `SNAP_REVOKE_TAG` are accepted.)
 pub fn decode_g2p_slot(slot: &[u8]) -> Result<G2pRecord, SnapCtrlError> {
     if slot.len() != SNAP_CTRL_G2P_SLOT_SIZE {
         return Err(SnapCtrlError::InvalidLen {
@@ -593,96 +935,141 @@ pub const fn p2g_ring_is_full(head: u32, tail: u32) -> bool {
     head.wrapping_sub(tail) >= SNAP_CTRL_P2G_SLOTS as u32
 }
 
-/// Writes `record` into the `SNAP_CTRL_G2P_DATA` byte slice at wrapping index
-/// `head`, returning `(arena_dma_off, next_head)`.
+/// Returns the number of free slots remaining in `SNAP_CTRL_G2P_RING` (`0` when
+/// full or corrupt).
+#[inline]
+pub const fn g2p_free_slots(head: u32, tail: u32) -> usize {
+    let used = head.wrapping_sub(tail) as usize;
+    SNAP_CTRL_G2P_SLOTS.saturating_sub(used)
+}
+
+/// Writes `record` into a **private copy** of `SNAP_CTRL_G2P_DATA` at wrapping
+/// index `head`, returning `(arena_dma_off, next_head)`.
 ///
-/// `arena_dma_off` is the exact offset from the start of `[STATIC_DMA_ARENA]`
-/// (suitable for `HvCall::SnapCommitAck { ack_dma_off }`).
+/// `arena_dma_off` is the exact `u32` offset from the start of
+/// `[STATIC_DMA_ARENA]` (directly usable as `HvCall::SnapCommitAck { ack_dma_off }`).
+/// Rejects over-occupied cursors (`head.wrapping_sub(tail) > SLOTS`) with
+/// [`CheckpointError::RingCorrupt`].
 pub fn write_g2p_slot(
     g2p_data: &mut [u8],
     head: u32,
     tail: u32,
     record: &G2pRecord,
-) -> Result<(usize, u32), CheckpointError> {
+) -> Result<(u32, u32), CheckpointError> {
     if g2p_data.len() < SNAP_CTRL_G2P_DATA_LEN {
         return Err(CheckpointError::RingBufferTooSmall {
             expected: SNAP_CTRL_G2P_DATA_LEN,
             actual: g2p_data.len(),
         });
     }
-    if g2p_ring_is_full(head, tail) {
+    let used = head.wrapping_sub(tail);
+    if used > SNAP_CTRL_G2P_SLOTS as u32 {
+        return Err(CheckpointError::RingCorrupt);
+    }
+    if used == SNAP_CTRL_G2P_SLOTS as u32 {
         return Err(CheckpointError::RingFull);
     }
     let rel = ((head as usize) & (SNAP_CTRL_G2P_SLOTS - 1)) * SNAP_CTRL_G2P_SLOT_SIZE;
     let mut encoded = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
     encode_g2p_slot(record, &mut encoded)?;
     g2p_data[rel..rel + SNAP_CTRL_G2P_SLOT_SIZE].copy_from_slice(&encoded);
-    Ok((snap_ctrl_g2p_slot_offset(head), head.wrapping_add(1)))
+    Ok((snap_ctrl_g2p_slot_offset(head) as u32, head.wrapping_add(1)))
 }
 
-/// Reads a [`G2pRecord`] from `SNAP_CTRL_G2P_DATA` at wrapping index `tail`,
-/// returning `(record, next_tail)`.
+/// Reads a [`G2pRecord`] from a **private copy** of `SNAP_CTRL_G2P_DATA` at
+/// wrapping index `tail`, returning `(RingRead<G2pRecord>, next_tail)` (§3.2).
+///
+/// Rejects over-occupied cursors (`head.wrapping_sub(tail) > SLOTS`) with
+/// [`CheckpointError::RingCorrupt`]. On malformed slot bytes, returns
+/// [`RingRead::CorruptSlot`] together with the advanced `next_tail` so a single
+/// corrupt entry cannot wedge the consumer.
 pub fn read_g2p_slot(
     g2p_data: &[u8],
     head: u32,
     tail: u32,
-) -> Result<(G2pRecord, u32), CheckpointError> {
+) -> Result<(RingRead<G2pRecord>, u32), CheckpointError> {
     if g2p_data.len() < SNAP_CTRL_G2P_DATA_LEN {
         return Err(CheckpointError::RingBufferTooSmall {
             expected: SNAP_CTRL_G2P_DATA_LEN,
             actual: g2p_data.len(),
         });
     }
-    if head == tail {
+    let used = head.wrapping_sub(tail);
+    if used > SNAP_CTRL_G2P_SLOTS as u32 {
+        return Err(CheckpointError::RingCorrupt);
+    }
+    if used == 0 {
         return Err(CheckpointError::RingEmpty);
     }
     let rel = ((tail as usize) & (SNAP_CTRL_G2P_SLOTS - 1)) * SNAP_CTRL_G2P_SLOT_SIZE;
-    let record = decode_g2p_slot(&g2p_data[rel..rel + SNAP_CTRL_G2P_SLOT_SIZE])?;
-    Ok((record, tail.wrapping_add(1)))
+    let outcome = match decode_g2p_slot(&g2p_data[rel..rel + SNAP_CTRL_G2P_SLOT_SIZE]) {
+        Ok(record) => RingRead::Record(record),
+        Err(err) => RingRead::CorruptSlot(err),
+    };
+    Ok((outcome, tail.wrapping_add(1)))
 }
 
-/// Writes a [`SnapRelease`] into `SNAP_CTRL_P2G_DATA` at wrapping index `head`,
-/// returning `(arena_dma_off, next_head)`.
+/// Writes a [`SnapRelease`] into a **private copy** of `SNAP_CTRL_P2G_DATA` at
+/// wrapping index `head`, returning `(arena_dma_off, next_head)`.
+///
+/// Rejects over-occupied cursors (`head.wrapping_sub(tail) > SLOTS`) with
+/// [`CheckpointError::RingCorrupt`].
 pub fn write_p2g_slot(
     p2g_data: &mut [u8],
     head: u32,
     tail: u32,
     release: &SnapRelease,
-) -> Result<(usize, u32), CheckpointError> {
+) -> Result<(u32, u32), CheckpointError> {
     if p2g_data.len() < SNAP_CTRL_P2G_DATA_LEN {
         return Err(CheckpointError::RingBufferTooSmall {
             expected: SNAP_CTRL_P2G_DATA_LEN,
             actual: p2g_data.len(),
         });
     }
-    if p2g_ring_is_full(head, tail) {
+    let used = head.wrapping_sub(tail);
+    if used > SNAP_CTRL_P2G_SLOTS as u32 {
+        return Err(CheckpointError::RingCorrupt);
+    }
+    if used == SNAP_CTRL_P2G_SLOTS as u32 {
         return Err(CheckpointError::RingFull);
     }
     let rel = ((head as usize) & (SNAP_CTRL_P2G_SLOTS - 1)) * SNAP_CTRL_P2G_SLOT_SIZE;
     let encoded = release.encode();
     p2g_data[rel..rel + SNAP_CTRL_P2G_SLOT_SIZE].copy_from_slice(&encoded);
-    Ok((snap_ctrl_p2g_slot_offset(head), head.wrapping_add(1)))
+    Ok((snap_ctrl_p2g_slot_offset(head) as u32, head.wrapping_add(1)))
 }
 
-/// Reads a [`SnapRelease`] from `SNAP_CTRL_P2G_DATA` at wrapping index `tail`,
-/// returning `(release, next_tail)`.
+/// Reads a [`SnapRelease`] from a **private copy** of `SNAP_CTRL_P2G_DATA` at
+/// wrapping index `tail`, returning `(RingRead<SnapRelease>, next_tail)` (§3.2).
+///
+/// Rejects over-occupied cursors (`head.wrapping_sub(tail) > SLOTS`) with
+/// [`CheckpointError::RingCorrupt`]. On malformed slot bytes, returns
+/// [`RingRead::CorruptSlot`] together with the advanced `next_tail` so a single
+/// corrupt entry cannot wedge the consumer.
 pub fn read_p2g_slot(
     p2g_data: &[u8],
     head: u32,
     tail: u32,
-) -> Result<(SnapRelease, u32), CheckpointError> {
+) -> Result<(RingRead<SnapRelease>, u32), CheckpointError> {
     if p2g_data.len() < SNAP_CTRL_P2G_DATA_LEN {
         return Err(CheckpointError::RingBufferTooSmall {
             expected: SNAP_CTRL_P2G_DATA_LEN,
             actual: p2g_data.len(),
         });
     }
-    if head == tail {
+    let used = head.wrapping_sub(tail);
+    if used > SNAP_CTRL_P2G_SLOTS as u32 {
+        return Err(CheckpointError::RingCorrupt);
+    }
+    if used == 0 {
         return Err(CheckpointError::RingEmpty);
     }
     let rel = ((tail as usize) & (SNAP_CTRL_P2G_SLOTS - 1)) * SNAP_CTRL_P2G_SLOT_SIZE;
-    let release = SnapRelease::decode(&p2g_data[rel..rel + SNAP_CTRL_P2G_SLOT_SIZE])?;
-    Ok((release, tail.wrapping_add(1)))
+    let outcome = match SnapRelease::decode(&p2g_data[rel..rel + SNAP_CTRL_P2G_SLOT_SIZE]) {
+        Ok(release) => RingRead::Record(release),
+        Err(err) => RingRead::CorruptSlot(err),
+    };
+    Ok((outcome, tail.wrapping_add(1)))
 }
 
 #[cfg(test)]
@@ -695,12 +1082,15 @@ mod tests {
 
     use super::*;
     use crate::block_io::validate_block_range;
+    use crate::fs::{CreateAttrs, FsOps, SnapFs};
     use crate::types::{BlockId, BlockIoError, BLOCK_SIZE};
     use crate::uberblock::{ObjectType, PoolLayout};
 
+    #[derive(Clone)]
     struct MemBlockIo {
         blocks: Vec<[u8; BLOCK_SIZE]>,
         fail_write_at: Option<usize>,
+        fail_flush_at: Option<usize>,
         writes: usize,
         flushes: usize,
     }
@@ -710,6 +1100,7 @@ mod tests {
             Self {
                 blocks: vec![[0u8; BLOCK_SIZE]; num_blocks],
                 fail_write_at: None,
+                fail_flush_at: None,
                 writes: 0,
                 flushes: 0,
             }
@@ -745,7 +1136,11 @@ mod tests {
         }
 
         fn flush(&mut self) -> Result<(), BlockIoError> {
+            let call = self.flushes;
             self.flushes += 1;
+            if self.fail_flush_at == Some(call) {
+                return Err(BlockIoError::IoError);
+            }
             Ok(())
         }
     }
@@ -813,7 +1208,6 @@ mod tests {
     fn normal_doorbells_commit_place_two_holds_and_skip_third() {
         let (mut pool, mut io, mut step) = new_pool_and_step();
 
-        // Doorbell #1: commits TXG 1 and places hold #1.
         let file = pool
             .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 100)
             .unwrap();
@@ -833,8 +1227,10 @@ mod tests {
                 root_bp,
                 root_logical_blake3,
                 commit,
+                revocations,
             } => {
                 assert!(commit.wrote_uberblock);
+                assert!(revocations.is_empty());
                 assert_eq!(*txg, Txg::new(1));
                 assert_eq!(*hold_id, 1);
                 assert_eq!(ack.status, SnapAckStatus::Committed);
@@ -853,7 +1249,14 @@ mod tests {
         assert_eq!(txg1, pool.committed_txg());
         assert!(!root1.is_hole());
 
-        // Doorbell #2: overwrites file (old blocks must be held by h1!), commits TXG 2, places hold #2.
+        // Non-forced doorbell on the same clean root skips instead of burning hold #2.
+        let clean_ack = step
+            .on_snap_doorbell(&mut pool, &mut io, 1_500, false)
+            .unwrap();
+        assert!(clean_ack.is_skipped());
+        assert_eq!(step.holds().active_hold_count(), 1);
+
+        // Doorbell #2 after overwrite: old blocks must be held by h1.
         let data2 = [0xBBu8; BLOCK_SIZE];
         pool.write_object_block(&mut io, file, 0, &data2, None, false)
             .unwrap();
@@ -890,7 +1293,7 @@ mod tests {
         );
         assert!(pool.allocator().allocatable_blocks() <= alloc_before_2);
 
-        // Doorbell #3 while two holds are active: emits Skipped without committing or adding a hold.
+        // Doorbell #3 while two holds are active: emits Skipped with zero I/O.
         pool.write_object_block(&mut io, file, 0, &[0xCCu8; BLOCK_SIZE], None, false)
             .unwrap();
         let writes_before = io.writes;
@@ -948,7 +1351,6 @@ mod tests {
         assert!(retained_h1 > 0);
         let alloc_before = pool.allocator().allocatable_blocks();
 
-        // Release hold #1 via wire bytes.
         let rel_wire = SnapRelease {
             outcome: SnapReleaseOutcome::Staged,
             hold_id: h1,
@@ -971,7 +1373,6 @@ mod tests {
         assert_eq!(step.holds().active_hold_count(), 1);
         assert!(step.holds().get_hold(h2).is_some());
 
-        // Subsequent doorbell succeeds and places hold #3.
         pool.write_object_block(&mut io, file, 0, &[0x33u8; BLOCK_SIZE], None, false)
             .unwrap();
         let ack3 = step
@@ -988,6 +1389,71 @@ mod tests {
     }
 
     #[test]
+    fn reserve_overflow_revokes_oldest_hold_and_emits_snap_revoke() {
+        let layout = test_layout();
+        let mut io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut pool = Pool::new_empty(layout, [0x42; 32], 16).unwrap();
+        // Tight reserve cap so TXG 2's overwritten blocks force revoking hold #1.
+        let mut step = CheckpointStep::with_hold_reserve(test_lineage(), 2, &pool, false);
+
+        let file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 10)
+            .unwrap();
+        for blk in 0..4u64 {
+            pool.write_object_block(
+                &mut io,
+                file,
+                blk,
+                &[(blk + 1) as u8; BLOCK_SIZE],
+                Some((blk + 1) * BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+        }
+        let CheckpointAck::Committed { hold_id: h1, .. } = step
+            .on_snap_doorbell(&mut pool, &mut io, 100, false)
+            .unwrap()
+        else {
+            panic!("expected hold 1");
+        };
+
+        // Overwrite all 4 blocks -> exceeds reserve cap of 2 when TXG 2 commits.
+        for blk in 0..4u64 {
+            pool.write_object_block(
+                &mut io,
+                file,
+                blk,
+                &[(blk + 10) as u8; BLOCK_SIZE],
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        let ack2 = step
+            .on_snap_doorbell(&mut pool, &mut io, 200, false)
+            .unwrap();
+        match ack2 {
+            CheckpointAck::Committed {
+                hold_id: h2,
+                revocations,
+                ..
+            } => {
+                assert_eq!(
+                    revocations,
+                    vec![hv_abi::snap_ctrl::SnapRevoke {
+                        reason: hv_abi::snap_ctrl::SnapRevokeReason::ReserveExceeded,
+                        hold_id: h1,
+                    }]
+                );
+                assert!(step.holds().get_hold(h1).is_none());
+                assert!(step.holds().get_hold(h2).is_some());
+                assert_eq!(step.holds().retained_blocks(), 0);
+            }
+            CheckpointAck::Skipped { .. } => panic!("expected Committed ack"),
+        }
+    }
+
+    #[test]
     fn duplicate_unknown_and_malformed_snap_release_are_handled_safely() {
         let (mut pool, mut io, mut step) = new_pool_and_step();
         let CheckpointAck::Committed { hold_id: h1, .. } = step
@@ -997,7 +1463,6 @@ mod tests {
             panic!("expected hold 1");
         };
 
-        // Unknown hold ID -> ignored cleanly.
         let unknown_wire = SnapRelease {
             outcome: SnapReleaseOutcome::Cancelled,
             hold_id: 999,
@@ -1012,7 +1477,6 @@ mod tests {
         );
         assert_eq!(step.holds().active_hold_count(), 1);
 
-        // First release succeeds.
         let rel_wire = SnapRelease {
             outcome: SnapReleaseOutcome::Staged,
             hold_id: h1,
@@ -1023,7 +1487,6 @@ mod tests {
             Ok(SnapReleaseApplied::Released { .. })
         ));
 
-        // Duplicate release -> ignored cleanly.
         assert_eq!(
             step.apply_snap_release_bytes(&rel_wire, &mut pool),
             Ok(SnapReleaseApplied::IgnoredUnknownHold {
@@ -1032,7 +1495,6 @@ mod tests {
             })
         );
 
-        // Malformed wire records -> Codec error.
         assert!(matches!(
             step.apply_snap_release_bytes(&rel_wire[..31], &mut pool),
             Err(CheckpointError::Codec(SnapCtrlError::InvalidLen { .. }))
@@ -1058,7 +1520,62 @@ mod tests {
     }
 
     #[test]
-    fn commit_io_failure_poisons_volume_without_hold_or_false_ack() {
+    fn commit_io_and_flush_failures_poison_volume_without_hold_or_false_ack() {
+        // Write failure during commit.
+        {
+            let (mut pool, mut io, mut step) = new_pool_and_step();
+            let file = pool
+                .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 10)
+                .unwrap();
+            pool.write_object_block(
+                &mut io,
+                file,
+                0,
+                &[0x55u8; BLOCK_SIZE],
+                Some(BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+
+            io.fail_write_at = Some(io.writes);
+            let err = step
+                .on_snap_doorbell(&mut pool, &mut io, 500, false)
+                .unwrap_err();
+            assert!(err.is_io_error());
+            assert_eq!(pool.state(), VolumeState::Failed);
+            assert_eq!(pool.committed_txg(), Txg::ZERO);
+            assert_eq!(step.holds().active_hold_count(), 0);
+        }
+
+        // Flush failure at Barrier #1 and Barrier #2.
+        for barrier in [0usize, 1usize] {
+            let (mut pool, mut io, mut step) = new_pool_and_step();
+            io.fail_flush_at = Some(barrier);
+            let err = step
+                .on_snap_doorbell(&mut pool, &mut io, 500, false)
+                .unwrap_err();
+            assert!(err.is_io_error());
+            assert_eq!(pool.state(), VolumeState::Failed);
+            assert_eq!(pool.committed_txg(), Txg::ZERO);
+            assert_eq!(step.holds().active_hold_count(), 0);
+            assert_eq!(
+                step.on_snap_doorbell(&mut pool, &mut io, 600, false),
+                Err(CheckpointError::Txg(TxgError::VolumeFailed))
+            );
+            let rel_wire = SnapRelease {
+                outcome: SnapReleaseOutcome::Error,
+                hold_id: 1,
+            }
+            .encode();
+            assert_eq!(
+                step.apply_snap_release_bytes(&rel_wire, &mut pool),
+                Err(CheckpointError::Txg(TxgError::VolumeFailed))
+            );
+        }
+    }
+
+    #[test]
+    fn restart_release_drains_in_process_and_boot_seed_rejects_stale_release() {
         let (mut pool, mut io, mut step) = new_pool_and_step();
         let file = pool
             .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 10)
@@ -1067,54 +1584,32 @@ mod tests {
             &mut io,
             file,
             0,
-            &[0x55u8; BLOCK_SIZE],
+            &[0xAAu8; BLOCK_SIZE],
             Some(BLOCK_SIZE as u64),
             false,
         )
         .unwrap();
-
-        // Fail the next write performed during commit_txg.
-        io.fail_write_at = Some(io.writes);
-        let err = step
-            .on_snap_doorbell(&mut pool, &mut io, 500, false)
-            .unwrap_err();
-        assert!(err.is_io_error());
-        assert_eq!(pool.state(), VolumeState::Failed);
-        assert_eq!(pool.committed_txg(), Txg::ZERO);
-        assert_eq!(step.holds().active_hold_count(), 0);
-
-        // Subsequent doorbell and release both fail cleanly on the poisoned volume.
-        assert_eq!(
-            step.on_snap_doorbell(&mut pool, &mut io, 600, false),
-            Err(CheckpointError::Txg(TxgError::VolumeFailed))
-        );
-        let rel_wire = SnapRelease {
-            outcome: SnapReleaseOutcome::Error,
-            hold_id: 1,
-        }
-        .encode();
-        assert_eq!(
-            step.apply_snap_release_bytes(&rel_wire, &mut pool),
-            Err(CheckpointError::Txg(TxgError::VolumeFailed))
-        );
-    }
-
-    #[test]
-    fn restart_drop_returns_hv_abi_revokes_in_order() {
-        let (mut pool, mut io, mut step) = new_pool_and_step();
         let CheckpointAck::Committed { hold_id: h1, .. } = step
             .on_snap_doorbell(&mut pool, &mut io, 100, false)
             .unwrap()
         else {
             panic!("expected h1");
         };
+        pool.write_object_block(&mut io, file, 0, &[0xBBu8; BLOCK_SIZE], None, false)
+            .unwrap();
         let CheckpointAck::Committed { hold_id: h2, .. } = step
-            .on_snap_doorbell(&mut pool, &mut io, 200, true)
+            .on_snap_doorbell(&mut pool, &mut io, 200, false)
             .unwrap()
         else {
             panic!("expected h2");
         };
-        let revokes = step.drop_all_on_restart();
+
+        let retained = step.holds().retained_blocks();
+        assert!(retained > 0);
+        let alloc_before = pool.allocator().allocatable_blocks();
+
+        // In-process restart releases held blocks directly back into `allocatable`.
+        let revokes = step.drop_all_on_restart(&mut pool).unwrap();
         assert_eq!(
             revokes,
             vec![
@@ -1129,10 +1624,270 @@ mod tests {
             ]
         );
         assert!(step.holds().is_empty());
+        assert_eq!(
+            pool.allocator().allocatable_blocks(),
+            alloc_before + retained as u64
+        );
+
+        // Simulated reopen at committed_txg = 2: new step seeds hold IDs above TXG 1's IDs.
+        let mut reopened_pool = Pool::open(&mut io, test_layout(), None, 16)
+            .unwrap()
+            .unwrap();
+        let mut reopened_step = CheckpointStep::for_pool(test_lineage(), &reopened_pool, false);
+        let CheckpointAck::Committed {
+            hold_id: new_hold, ..
+        } = reopened_step
+            .on_snap_doorbell(&mut reopened_pool, &mut io, 300, true)
+            .unwrap()
+        else {
+            panic!("expected new hold after reopen");
+        };
+        assert_eq!(new_hold, boot_hold_id_seed(Txg::new(2)));
+        assert_ne!(new_hold, h1);
+
+        // Stale pre-restart `SnapRelease { hold_id: h1 }` must be ignored cleanly.
+        let stale = SnapRelease {
+            outcome: SnapReleaseOutcome::Staged,
+            hold_id: h1,
+        };
+        assert_eq!(
+            reopened_step.apply_snap_release(stale, &mut reopened_pool),
+            Ok(SnapReleaseApplied::IgnoredUnknownHold {
+                outcome: SnapReleaseOutcome::Staged,
+                hold_id: h1,
+            })
+        );
+        assert!(reopened_step.holds().get_hold(new_hold).is_some());
+
+        // `cancel_hold` cleanly releases a live hold without a synthetic P2G message.
+        assert!(matches!(
+            reopened_step.cancel_hold(new_hold, &mut reopened_pool),
+            Ok(SnapReleaseApplied::Released {
+                outcome: SnapReleaseOutcome::Cancelled,
+                ..
+            })
+        ));
+        assert!(reopened_step.holds().is_empty());
     }
 
     #[test]
-    fn control_ring_slot_helpers_round_trip_and_validate() {
+    fn snapfs_checkpoint_for_send_advances_intent_log_and_routes_non_doorbell_commits() {
+        let layout = PoolLayout::new(256, 32).unwrap();
+        let io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut fs = SnapFs::format(io, layout, [0x77; 32], 16, 100, false).unwrap();
+        let step = CheckpointStep::for_pool(test_lineage(), fs.pool(), false);
+        fs.attach_checkpoint_step(step);
+
+        // Create + write + fsync (logged in intent log, no uberblock written).
+        let root = fs.root();
+        let attrs = CreateAttrs::new(0o100_644, 0, 0, 101);
+        let file = fs.create(root, b"a", attrs).unwrap();
+        fs.write(file, 0, &[0x11u8; BLOCK_SIZE], 102).unwrap();
+        fs.fsync(file, 103).unwrap();
+
+        // Further mutation before doorbell.
+        fs.write(file, 0, &[0x22u8; BLOCK_SIZE], 104).unwrap();
+
+        let ack1 = fs.checkpoint_for_send(105, false).unwrap();
+        let h1 = match ack1 {
+            CheckpointAck::Committed { hold_id, .. } => hold_id,
+            CheckpointAck::Skipped { .. } => panic!("expected Committed ack"),
+        };
+
+        // Crash right after doorbell and reopen: must NOT fail with `AlreadyExists`
+        // and must reflect the post-doorbell contents (`0x22`).
+        let io_clone = fs.io().clone();
+        let mut reopened = SnapFs::open(io_clone, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        let reopened_file = reopened.lookup_at(reopened.root(), b"a").unwrap();
+        let mut buf = [0u8; BLOCK_SIZE];
+        let n = reopened.read(reopened_file.handle, 0, &mut buf).unwrap();
+        assert_eq!(n, BLOCK_SIZE);
+        assert_eq!(buf, [0x22u8; BLOCK_SIZE]);
+
+        // Non-doorbell `sync` while hold h1 is active must route freed blocks into h1
+        // (instead of auto-draining them while Partition 0 streams).
+        fs.write(file, 0, &[0x33u8; BLOCK_SIZE], 106).unwrap();
+        fs.sync(107).unwrap();
+        let retained = fs
+            .checkpoint_step()
+            .unwrap()
+            .holds()
+            .hold_retained_blocks(h1)
+            .unwrap();
+        assert!(
+            retained > 0,
+            "non-doorbell sync must retain overwritten blocks in active hold #1"
+        );
+    }
+
+    #[test]
+    fn nospace_during_commit_reclaims_hold_and_retries_once() {
+        // Tiny 64-data-block pool so filling allocatable blocks while hold `b1`
+        // pins prior blocks forces `NoSpace` during `commit_txg` and triggers
+        // oldest-to-newest `AllocatorPressure` reclaim + single retry.
+        let layout = PoolLayout::new(64 + 64 + 4, 4).unwrap();
+        let mut pool = Pool::new_empty(layout, [0x33; 32], 16).unwrap();
+        let mut io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut step = CheckpointStep::with_hold_reserve(test_lineage(), 64, &pool, false);
+        let f = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 10)
+            .unwrap();
+        for blk in 0..10u64 {
+            pool.write_object_block(
+                &mut io,
+                f,
+                blk,
+                &[(blk + 1) as u8; BLOCK_SIZE],
+                Some((blk + 1) * BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+        }
+        let CheckpointAck::Committed { hold_id: b1, .. } = step
+            .on_snap_doorbell(&mut pool, &mut io, 100, false)
+            .unwrap()
+        else {
+            panic!("expected b1");
+        };
+        for blk in 0..10u64 {
+            pool.write_object_block(
+                &mut io,
+                f,
+                blk,
+                &[(blk + 50) as u8; BLOCK_SIZE],
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        // Push TXG 2 via non-doorbell commit + `route_commit` so hold b1 retains 10+
+        // blocks and only 1 hold is active.
+        let c2 = pool.commit_txg(&mut io, 200, false, false).unwrap();
+        let _ = step.route_commit(&c2, &mut pool).unwrap();
+        assert_eq!(step.holds().active_hold_count(), 1);
+        assert!(step.holds().hold_retained_blocks(b1).unwrap() >= 10);
+
+        // Consume remaining allocatable blocks down to 1 so `on_snap_doorbell`
+        // hits `NoSpace` during commit (meta-dnode + ObjSetRoot + alloc_tree need > 1).
+        let mut next_blk = 10u64;
+        while pool.allocator().allocatable_blocks() > 1 {
+            if pool
+                .write_object_block(
+                    &mut io,
+                    f,
+                    next_blk,
+                    &[0x99u8; BLOCK_SIZE],
+                    Some((next_blk + 1) * BLOCK_SIZE as u64),
+                    false,
+                )
+                .is_err()
+            {
+                break;
+            }
+            next_blk += 1;
+        }
+        assert!(
+            pool.allocator().allocatable_blocks() <= 2,
+            "expected near-zero free blocks before doorbell"
+        );
+
+        // Doorbell commit hits `NoSpace`, revokes `b1` with `AllocatorPressure`,
+        // retries once, and succeeds.
+        let ack = step
+            .on_snap_doorbell(&mut pool, &mut io, 300, false)
+            .unwrap();
+        match ack {
+            CheckpointAck::Committed { revocations, .. } => {
+                assert_eq!(
+                    revocations,
+                    vec![hv_abi::snap_ctrl::SnapRevoke {
+                        reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+                        hold_id: b1,
+                    }]
+                );
+                assert!(step.holds().get_hold(b1).is_none());
+            }
+            CheckpointAck::Skipped { .. } => panic!("expected Committed after reclaim"),
+        }
+    }
+
+    #[test]
+    fn handle_doorbell_drains_p2g_releases_before_tick_and_skips_corrupt_slot() {
+        let (mut pool, mut io, mut step) = new_pool_and_step();
+        let mut p2g = vec![0u8; SNAP_CTRL_P2G_DATA_LEN];
+        let CheckpointAck::Committed { hold_id: h1, .. } = step
+            .on_snap_doorbell(&mut pool, &mut io, 100, false)
+            .unwrap()
+        else {
+            panic!("expected h1");
+        };
+        let CheckpointAck::Committed { hold_id: h2, .. } = step
+            .on_snap_doorbell(&mut pool, &mut io, 200, true)
+            .unwrap()
+        else {
+            panic!("expected h2");
+        };
+        assert!(step.holds().is_full());
+
+        // Queue a corrupt slot followed by a valid release for h1.
+        let mut p2g_head = 0u32;
+        let mut p2g_tail = 0u32;
+        p2g[0] = 0xFF; // corrupt tag in slot 0
+        p2g_head = p2g_head.wrapping_add(1);
+        let rel = SnapRelease {
+            outcome: SnapReleaseOutcome::Staged,
+            hold_id: h1,
+        };
+        let (_, next_head) = write_p2g_slot(&mut p2g, p2g_head, p2g_tail, &rel).unwrap();
+        p2g_head = next_head;
+
+        // Release-only doorbell (checkpoint_tick = false) must NOT commit or emit ack.
+        let writes_before = io.writes;
+        let res = step
+            .handle_doorbell(
+                &mut pool,
+                &mut io,
+                &p2g,
+                p2g_head,
+                &mut p2g_tail,
+                false,
+                300,
+                false,
+            )
+            .unwrap();
+        assert_eq!(res.decode_errors.len(), 1);
+        assert_eq!(res.releases.len(), 1);
+        assert!(matches!(
+            res.releases[0],
+            SnapReleaseApplied::Released { .. }
+        ));
+        assert!(res.ack.is_none());
+        assert_eq!(p2g_tail, p2g_head);
+        assert_eq!(io.writes, writes_before);
+        assert_eq!(step.holds().active_hold_count(), 1);
+        assert!(step.holds().get_hold(h2).is_some());
+
+        // Subsequent tick doorbell succeeds because h1 was already released.
+        let res2 = step
+            .handle_doorbell(
+                &mut pool,
+                &mut io,
+                &p2g,
+                p2g_head,
+                &mut p2g_tail,
+                true,
+                400,
+                true,
+            )
+            .unwrap();
+        assert!(matches!(res2.ack, Some(CheckpointAck::Committed { .. })));
+        assert_eq!(step.holds().active_hold_count(), 2);
+    }
+
+    #[test]
+    fn control_ring_slot_helpers_round_trip_bound_occupancy_and_advance_past_corrupt() {
         let mut g2p = vec![0u8; SNAP_CTRL_G2P_DATA_LEN];
         let mut p2g = vec![0u8; SNAP_CTRL_P2G_DATA_LEN];
 
@@ -1143,33 +1898,59 @@ mod tests {
         };
 
         let (off0, head) = write_g2p_slot(&mut g2p, 0, 0, &G2pRecord::Ack(ack)).unwrap();
-        assert_eq!(off0, SNAP_CTRL_G2P_DATA.offset);
+        assert_eq!(off0, SNAP_CTRL_G2P_DATA.offset as u32);
         assert_eq!(head, 1);
 
         let (off1, head) = write_g2p_slot(&mut g2p, head, 0, &G2pRecord::Revoke(revoke)).unwrap();
-        assert_eq!(off1, SNAP_CTRL_G2P_DATA.offset + SNAP_CTRL_G2P_SLOT_SIZE);
+        assert_eq!(
+            off1,
+            (SNAP_CTRL_G2P_DATA.offset + SNAP_CTRL_G2P_SLOT_SIZE) as u32
+        );
         assert_eq!(head, 2);
 
         let (rec0, tail) = read_g2p_slot(&g2p, head, 0).unwrap();
-        assert_eq!(rec0, G2pRecord::Ack(ack));
+        assert_eq!(rec0, RingRead::Record(G2pRecord::Ack(ack)));
         let (rec1, tail) = read_g2p_slot(&g2p, head, tail).unwrap();
-        assert_eq!(rec1, G2pRecord::Revoke(revoke));
+        assert_eq!(rec1, RingRead::Record(G2pRecord::Revoke(revoke)));
         assert_eq!(tail, 2);
         assert_eq!(
             read_g2p_slot(&g2p, head, tail),
             Err(CheckpointError::RingEmpty)
         );
 
-        // Nonzero padding after a SnapRevoke inside a 128 B slot must be rejected.
+        // Over-occupancy (> SLOTS) rejected on both G2P and P2G.
+        assert_eq!(
+            read_g2p_slot(&g2p, (SNAP_CTRL_G2P_SLOTS as u32) + 1, 0),
+            Err(CheckpointError::RingCorrupt)
+        );
+        assert_eq!(
+            read_p2g_slot(&p2g, (SNAP_CTRL_P2G_SLOTS as u32) + 1, 0),
+            Err(CheckpointError::RingCorrupt)
+        );
+        assert_eq!(
+            write_g2p_slot(
+                &mut g2p,
+                (SNAP_CTRL_G2P_SLOTS as u32) + 1,
+                0,
+                &G2pRecord::Ack(ack)
+            ),
+            Err(CheckpointError::RingCorrupt)
+        );
+        assert_eq!(g2p_free_slots((SNAP_CTRL_G2P_SLOTS as u32) + 1, 0), 0);
+
+        // Corrupt slot returns CorruptSlot AND still advances cursor.
         let mut dirty_slot = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
         encode_g2p_revoke_slot(&revoke, &mut dirty_slot);
         dirty_slot[127] = 1;
+        g2p[..SNAP_CTRL_G2P_SLOT_SIZE].copy_from_slice(&dirty_slot);
+        let (corrupt, next_tail) = read_g2p_slot(&g2p, 1, 0).unwrap();
         assert_eq!(
-            decode_g2p_slot(&dirty_slot),
-            Err(SnapCtrlError::NonZeroReserved)
+            corrupt,
+            RingRead::CorruptSlot(SnapCtrlError::NonZeroReserved)
         );
+        assert_eq!(next_tail, 1);
 
-        // Invalid tag rejected.
+        // Invalid tag rejected by decode_g2p_slot.
         let mut bad_tag_slot = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
         bad_tag_slot[0] = SNAP_RELEASE_TAG;
         assert_eq!(
@@ -1180,7 +1961,6 @@ mod tests {
             })
         );
 
-        // Full ring check & wrapping cursor.
         assert_eq!(
             write_g2p_slot(
                 &mut g2p,
@@ -1191,7 +1971,6 @@ mod tests {
             Err(CheckpointError::RingFull)
         );
 
-        // P2G release slot round-trip across u32::MAX wrap.
         let rel = SnapRelease {
             outcome: SnapReleaseOutcome::Staged,
             hold_id: 42,
@@ -1199,14 +1978,14 @@ mod tests {
         let (poff, phead) = write_p2g_slot(&mut p2g, u32::MAX, u32::MAX, &rel).unwrap();
         assert_eq!(
             poff,
-            SNAP_CTRL_P2G_DATA.offset + (SNAP_CTRL_P2G_SLOTS - 1) * SNAP_CTRL_P2G_SLOT_SIZE
+            (SNAP_CTRL_P2G_DATA.offset + (SNAP_CTRL_P2G_SLOTS - 1) * SNAP_CTRL_P2G_SLOT_SIZE)
+                as u32
         );
         assert_eq!(phead, 0);
         let (decoded_rel, ptail) = read_p2g_slot(&p2g, phead, u32::MAX).unwrap();
-        assert_eq!(decoded_rel, rel);
+        assert_eq!(decoded_rel, RingRead::Record(rel));
         assert_eq!(ptail, 0);
 
-        // Too-small buffers rejected without panicking.
         assert!(matches!(
             read_g2p_slot(&g2p[..16], 1, 0),
             Err(CheckpointError::RingBufferTooSmall { .. })

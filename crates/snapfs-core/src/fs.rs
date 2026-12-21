@@ -44,6 +44,7 @@ use core::fmt;
 use crate::alloc_tree::AllocError;
 use crate::blkptr::BlkPtr;
 use crate::block_io::BlockIo;
+use crate::checkpoint::{CheckpointAck, CheckpointError, CheckpointStep, DoorbellResult};
 use crate::cow::CowError;
 use crate::dir::{
     self, DirEntry, DirEntryKind, DirError, DirFailure, ReaddirPage, MAX_DIR_NAME_LEN,
@@ -398,6 +399,26 @@ impl From<IntentOpCodecError> for FsError {
     #[inline]
     fn from(err: IntentOpCodecError) -> Self {
         Self::IntentOpCodec(err)
+    }
+}
+
+fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
+    match err {
+        CheckpointError::Txg(txg) => FsError::from(txg),
+        CheckpointError::IntentLog(log) => FsError::from(log),
+        CheckpointError::Hold(crate::holds::HoldError::Release(
+            crate::release::ReleaseError::Alloc(AllocError::Io(io)),
+        ))
+        | CheckpointError::Release(crate::release::ReleaseError::Alloc(AllocError::Io(io))) => {
+            FsError::from(io)
+        }
+        CheckpointError::Hold(crate::holds::HoldError::Release(
+            crate::release::ReleaseError::Alloc(AllocError::NoSpace { .. }),
+        ))
+        | CheckpointError::Release(crate::release::ReleaseError::Alloc(AllocError::NoSpace {
+            ..
+        })) => FsError::NoSpace,
+        _ => FsError::InvalidArgument,
     }
 }
 
@@ -758,6 +779,8 @@ pub struct SnapFs<D: BlockIo> {
     log_covers_dirty: bool,
     last_fsync_summary: Option<GroupAppendSummary>,
     last_replay_stop_reason: Option<ReplayStopReason>,
+    checkpoint_step: Option<CheckpointStep>,
+    pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -817,6 +840,8 @@ impl<D: BlockIo> SnapFs<D> {
             log_covers_dirty: false,
             last_fsync_summary: None,
             last_replay_stop_reason: None,
+            checkpoint_step: None,
+            pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -877,6 +902,8 @@ impl<D: BlockIo> SnapFs<D> {
             log_covers_dirty: had_records,
             last_fsync_summary: None,
             last_replay_stop_reason: Some(stop_reason),
+            checkpoint_step: None,
+            pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
@@ -1026,6 +1053,131 @@ impl<D: BlockIo> SnapFs<D> {
     #[inline]
     pub fn into_parts(self) -> (Pool, D) {
         (self.pool, self.io)
+    }
+
+    /// Attaches a [`CheckpointStep`] so all non-doorbell commits (`fsync`,
+    /// `sync`, `rotate_log_key`) route freed blocks through active send holds
+    /// and enforce `hold_reserve_blocks` instead of auto-draining.
+    pub fn attach_checkpoint_step(&mut self, step: CheckpointStep) {
+        self.checkpoint_step = Some(step);
+    }
+
+    /// Detaches and returns the attached [`CheckpointStep`], if any.
+    pub fn detach_checkpoint_step(&mut self) -> Option<CheckpointStep> {
+        self.checkpoint_step.take()
+    }
+
+    /// Returns an immutable reference to the attached [`CheckpointStep`], if any.
+    #[inline]
+    pub const fn checkpoint_step(&self) -> Option<&CheckpointStep> {
+        self.checkpoint_step.as_ref()
+    }
+
+    /// Drains any [`hv_abi::snap_ctrl::SnapRevoke`] notices emitted by
+    /// non-doorbell commits (`fsync`, `sync`) or failed `NoSpace` retries.
+    pub fn take_pending_revokes(&mut self) -> Vec<hv_abi::snap_ctrl::SnapRevoke> {
+        let mut out = core::mem::take(&mut self.pending_revokes);
+        if let Some(step) = self.checkpoint_step.as_mut() {
+            out.extend(step.take_pending_revokes());
+        }
+        out
+    }
+
+    /// Runs the intent-log-aware checkpoint commit for Partition-0 streaming
+    /// (`FS22` / §6.3) using the attached [`CheckpointStep`].
+    ///
+    /// Executes `IntentLogWriter::prepare_checkpoint` -> pre-validated TXG
+    /// commit (with `NoSpace` reclaim + single retry) ->
+    /// `IntentLogWriter::confirm_checkpoint` -> hold placement + `SnapAck`
+    /// encoding -> free routing & `hold_reserve_blocks` enforcement, and clears
+    /// `pending_log_ops` / `log_covers_dirty`.
+    pub fn checkpoint_for_send(
+        &mut self,
+        now_ns: u64,
+        force: bool,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        let mut step = self
+            .checkpoint_step
+            .take()
+            .ok_or(CheckpointError::NoCommittedUberblock)?;
+        let res = self.checkpoint_for_send_with_step(&mut step, now_ns, force);
+        self.checkpoint_step = Some(step);
+        res
+    }
+
+    /// Runs [`Self::checkpoint_for_send`] with an externally owned
+    /// [`CheckpointStep`] (useful when callers hold the step separately).
+    pub fn checkpoint_for_send_with_step(
+        &mut self,
+        step: &mut CheckpointStep,
+        now_ns: u64,
+        force: bool,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        if self.pool.state() == VolumeState::Failed {
+            return Err(CheckpointError::Txg(TxgError::VolumeFailed));
+        }
+        if step.should_skip_before_commit(&self.pool, force)? {
+            let ack = hv_abi::snap_ctrl::SnapAck::skipped(*step.lineage_id());
+            let wire = ack.encode()?;
+            return Ok(CheckpointAck::Skipped { ack, wire });
+        }
+        if let Err(err) = self.writer.prepare_checkpoint(&mut self.pool) {
+            if matches!(err, IntentLogError::Io(_) | IntentLogError::VolumeFailed) {
+                self.pool.fail_volume();
+            }
+            return Err(CheckpointError::IntentLog(err));
+        }
+        let ack =
+            step.commit_and_hold(&mut self.pool, &mut self.io, now_ns, self.try_lz4, force)?;
+        if let CheckpointAck::Committed { ref commit, .. } = ack {
+            if commit.wrote_uberblock {
+                if let Some(ref ub) = commit.uberblock {
+                    if let Err(err) = self.writer.confirm_checkpoint(ub) {
+                        if matches!(err, IntentLogError::Io(_) | IntentLogError::VolumeFailed) {
+                            self.pool.fail_volume();
+                        }
+                        return Err(CheckpointError::IntentLog(err));
+                    }
+                }
+                self.pending_log_ops.clear();
+                self.log_covers_dirty = false;
+            }
+        }
+        Ok(ack)
+    }
+
+    /// Drains all pending `SnapRelease` entries from a **private copy** of
+    /// `SNAP_CTRL_P2G_DATA` first, then calls [`Self::checkpoint_for_send`]
+    /// only when `checkpoint_tick` is `true` (§6.3 step 2).
+    pub fn handle_snap_doorbell(
+        &mut self,
+        p2g_data: &[u8],
+        p2g_head: u32,
+        p2g_tail: &mut u32,
+        checkpoint_tick: bool,
+        now_ns: u64,
+        force: bool,
+    ) -> Result<DoorbellResult, CheckpointError> {
+        let mut step = self
+            .checkpoint_step
+            .take()
+            .ok_or(CheckpointError::NoCommittedUberblock)?;
+        let res = (|| {
+            let (releases, decode_errors) =
+                step.drain_p2g_releases(&mut self.pool, p2g_data, p2g_head, p2g_tail)?;
+            let ack = if checkpoint_tick {
+                Some(self.checkpoint_for_send_with_step(&mut step, now_ns, force)?)
+            } else {
+                None
+            };
+            Ok(DoorbellResult {
+                releases,
+                decode_errors,
+                ack,
+            })
+        })();
+        self.checkpoint_step = Some(step);
+        res
     }
 
     #[inline]
@@ -1627,20 +1779,52 @@ impl<D: BlockIo> SnapFs<D> {
         self.writer
             .prepare_checkpoint(&mut self.pool)
             .map_err(|e| self.latch_if_intent_io(e))?;
-        let res = self
-            .pool
-            .commit_txg(&mut self.io, now_ns, self.try_lz4, false)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        let (res, mut revokes) = if let Some(mut step) = self.checkpoint_step.take() {
+            let commit_res = step.commit_txg_with_reclaim(
+                &mut self.pool,
+                &mut self.io,
+                now_ns,
+                self.try_lz4,
+                false,
+            );
+            self.checkpoint_step = Some(step);
+            match commit_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let fs_err = map_checkpoint_to_fs_error(err);
+                    return Err(self.latch_if_io(fs_err));
+                }
+            }
+        } else {
+            let c = self
+                .pool
+                .commit_txg(&mut self.io, now_ns, self.try_lz4, false)
+                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+            (c, Vec::new())
+        };
         if res.wrote_uberblock {
             if let Some(ref ub) = res.uberblock {
                 self.writer
                     .confirm_checkpoint(ub)
                     .map_err(|e| self.latch_if_intent_io(e))?;
             }
-            if self.auto_drain_deferred_frees && !res.freed.is_empty() {
+            if let Some(mut step) = self.checkpoint_step.take() {
+                let route_res = step.route_commit(&res, &mut self.pool);
+                self.checkpoint_step = Some(step);
+                match route_res {
+                    Ok(r) => revokes.extend(r),
+                    Err(err) => {
+                        let fs_err = map_checkpoint_to_fs_error(err);
+                        return Err(self.latch_if_io(fs_err));
+                    }
+                }
+            } else if self.auto_drain_deferred_frees && !res.freed.is_empty() {
                 self.pool
                     .drain_deferred_frees(&res.freed)
                     .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+            }
+            if !revokes.is_empty() {
+                self.pending_revokes.extend(revokes);
             }
             if clear_ring {
                 self.writer
