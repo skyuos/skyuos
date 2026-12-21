@@ -1697,7 +1697,7 @@ pub fn rt_sigaction(
 /// User-pointer implementation of `rt_sigaction` (syscall 13).
 ///
 /// Copies `act` (when non-zero) via checked user copy and writes `oldact` (when non-zero) via
-/// [`write_user_bytes_with_cow`] (resolving demand-zero and post-`fork` CoW pages) before
+/// `write_user_bytes_with_cow` (resolving demand-zero and post-`fork` CoW pages) before
 /// committing the new disposition.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_rt_sigaction<F: VerifiedFrame>(
@@ -1778,7 +1778,7 @@ pub fn rt_sigprocmask(
 /// User-pointer implementation of `rt_sigprocmask` (syscall 14).
 ///
 /// Silently strips `SIGKILL` and `SIGSTOP` from the resulting blocked mask and writes `oldset`
-/// via [`write_user_bytes_with_cow`] before committing the updated mask so an `EFAULT` leaves the
+/// via `write_user_bytes_with_cow` before committing the updated mask so an `EFAULT` leaves the
 /// task mask unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_rt_sigprocmask<F: VerifiedFrame>(
@@ -2132,7 +2132,9 @@ pub fn tgkill_with_outcome(
     let info = SigInfo::for_tgkill(sig_u32, caller_tgid, caller_creds.uid);
     signals.enqueue_task(target_tid, sig_u32, info)?;
     sync_group_pending_masks(procs, signals, target_tgid);
-    if !target_blocked.contains(sig_u32) || is_uncatchable_signal(sig_u32) {
+    if (!target_blocked.contains(sig_u32) && (sig_u32 != SIGCONT || action.is_caught()))
+        || is_uncatchable_signal(sig_u32)
+    {
         push_unique(&mut outcome.wake_tids, target_tid);
     }
     outcome.delivered = 1;
@@ -2309,7 +2311,7 @@ fn record_unmasked_group_wakes(
 /// - `SIGKILL` and `SIGSTOP` are always delivered unmasked before all other signals.
 /// - Ignored signals (including `SIG_DFL` ignore) are discarded in-place and delivery continues.
 /// - Caught signals push an aligned [`RtSigFrame`] onto the user stack via
-///   [`write_user_bytes_with_cow`] (resolving demand-zero and post-`fork` CoW stack pages,
+///   `write_user_bytes_with_cow` (resolving demand-zero and post-`fork` CoW stack pages,
 ///   preserving the 128-byte red zone), require `SA_RESTORER`, update `sigmask` (unless
 ///   `SA_NODEFER`), reset `sa_handler` to `SIG_DFL` if `SA_RESETHAND`, and redirect
 ///   `RIP`/`RSP`/`RDI`/`RSI`/`RDX` cleanly (`RSI` always points at `siginfo`).
@@ -3812,6 +3814,18 @@ mod tests {
             .dequeue_for_task(parent, parent, SigSet::EMPTY)
             .unwrap();
         assert_eq!((q_cont.sig, q_cont.info.si_code), (SIGCHLD, CLD_CONTINUED));
+
+        // tgkill_with_outcome with uncaught SIGCONT must not wake a non-stopped Blocked sibling.
+        let tg_cont_out = tgkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            blocked_sib.get() as i32,
+            SIGCONT as i32,
+        )
+        .unwrap();
+        assert!(tg_cont_out.wake_tids.is_empty());
 
         // With SA_NOCLDSTOP, stop/continue suppress parent notification.
         let chld_act = caught_action(
