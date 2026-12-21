@@ -54,8 +54,14 @@ use crate::cow::{
     BlockAllocator, CowCtx, CowError,
 };
 use crate::dnode::Dnode;
+use crate::holds::{HoldError, HoldReleaseSummary, SendHoldTable};
 use crate::objset::{ObjHandle, ObjSet, ObjSetError};
-use crate::release::{ReleaseError, ReleaseTracker};
+use crate::release::{HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker};
+use crate::snapshot::{
+    append_to_deadlist, append_to_loaded_deadlist, find_snapshot_by_id, find_snapshot_by_name,
+    latest_snapshot_index, load_deadlist, prepare_snapshot_delete, DeadlistError,
+    DeleteSnapshotResult,
+};
 use crate::tree::{read_object_block as tree_read_object_block, TreeError};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
 use crate::uberblock::{
@@ -127,6 +133,10 @@ pub enum TxgError {
     Cow(CowError),
     /// Release path / `DeferredFree` tracker error (`FS12`).
     Release(ReleaseError),
+    /// User snapshot or on-disk deadlist error (`FS15`/`FS16`).
+    Deadlist(DeadlistError),
+    /// Send-hold management error (`FS20`).
+    Hold(HoldError),
 }
 
 impl TxgError {
@@ -137,6 +147,12 @@ impl TxgError {
             Self::Io(_)
                 | Self::Alloc(AllocError::Io(_))
                 | Self::Release(ReleaseError::Alloc(AllocError::Io(_)))
+                | Self::Deadlist(
+                    DeadlistError::Io(_)
+                        | DeadlistError::Alloc(AllocError::Io(_))
+                        | DeadlistError::Release(ReleaseError::Alloc(AllocError::Io(_)))
+                )
+                | Self::Hold(HoldError::Release(ReleaseError::Alloc(AllocError::Io(_))))
                 | Self::ObjSet(
                     ObjSetError::Io(_)
                         | ObjSetError::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_)))
@@ -184,6 +200,8 @@ impl fmt::Display for TxgError {
             Self::Tree(err) => write!(f, "TXG tree error: {err}"),
             Self::Cow(err) => write!(f, "TXG CoW error: {err}"),
             Self::Release(err) => write!(f, "TXG release error: {err}"),
+            Self::Deadlist(err) => write!(f, "TXG snapshot/deadlist error: {err}"),
+            Self::Hold(err) => write!(f, "TXG send-hold error: {err}"),
         }
     }
 }
@@ -246,6 +264,20 @@ impl From<ReleaseError> for TxgError {
     }
 }
 
+impl From<DeadlistError> for TxgError {
+    #[inline]
+    fn from(err: DeadlistError) -> Self {
+        Self::Deadlist(err)
+    }
+}
+
+impl From<HoldError> for TxgError {
+    #[inline]
+    fn from(err: HoldError) -> Self {
+        Self::Hold(err)
+    }
+}
+
 /// Outcome of a successful [`Pool::commit_txg`] call, designed to be consumed
 /// directly by `FS12` (`release`) and `FS15` (deadlists).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,7 +306,8 @@ pub struct TxgCommitResult {
     /// `birth_txg <= latest_snap_txg` (§6.2 Rule 1 / Invariant 3).
     ///
     /// These blocks are **not** marked `on_disk_free` or `allocatable` in
-    /// `alloc_tree`; `FS15` appends them to `Deadlist[S_latest]`.
+    /// `alloc_tree`; [`Pool::commit_txg`] appends them to `Deadlist[S_latest]`
+    /// during Phase 1b' (`FS15`).
     pub snapshot_deadlist_candidates: Vec<BlkPtr>,
     /// Total live (non-free) 4 KiB blocks in the data region after commit
     /// (including blocks retained in [`Self::snapshot_deadlist_candidates`]).
@@ -556,6 +589,204 @@ impl Pool {
         self.snapshots = snapshots;
         self.metadata_dirty = true;
         Ok(())
+    }
+
+    /// Returns the active snapshot slots (`&self.snapshots[..self.snapshot_count]`).
+    #[inline]
+    pub fn snapshots(&self) -> &[SnapshotSlot] {
+        let count = (self.snapshot_count as usize).min(MAX_SNAPSHOTS);
+        &self.snapshots[..count]
+    }
+
+    /// Returns the active snapshot with the highest `txg`, if any.
+    #[inline]
+    pub fn latest_snapshot(&self) -> Option<&SnapshotSlot> {
+        let snaps = self.snapshots();
+        latest_snapshot_index(snaps).map(|idx| &snaps[idx])
+    }
+
+    /// Finds an active snapshot by its exact UTF-8 name.
+    #[inline]
+    pub fn find_snapshot(&self, name: &str) -> Option<&SnapshotSlot> {
+        find_snapshot_by_name(self.snapshots(), name).map(|(_, slot)| slot)
+    }
+
+    /// Finds an active snapshot by its unique `snap_id`.
+    #[inline]
+    pub fn find_snapshot_by_id(&self, snap_id: u64) -> Option<&SnapshotSlot> {
+        find_snapshot_by_id(self.snapshots(), snap_id).map(|(_, slot)| slot)
+    }
+
+    /// Returns the read-only object-set root [`BlkPtr`] of the named snapshot.
+    #[inline]
+    pub fn snapshot_root(&self, name: &str) -> Option<BlkPtr> {
+        self.find_snapshot(name).map(|slot| slot.root_bp)
+    }
+
+    /// Opens the named snapshot's immutable [`ObjSet`] for read-only inspection.
+    pub fn open_snapshot_objset(
+        &mut self,
+        name: &str,
+        io: &mut impl BlockIo,
+    ) -> Result<ObjSet, TxgError> {
+        self.ensure_clean()?;
+        let root_bp = self
+            .snapshot_root(name)
+            .ok_or(DeadlistError::SnapshotNotFound)?;
+        Ok(ObjSet::open(&root_bp, io, &mut self.cache, &self.layout)?)
+    }
+
+    /// Creates a new user snapshot referencing the last durably committed
+    /// uberblock (`committed_txg`, `root_bp`) with an empty deadlist
+    /// (`BlkPtr::hole()`), staging it for persistence on the next
+    /// [`Self::commit_txg`].
+    pub fn create_snapshot(&mut self, name: &str) -> Result<SnapshotSlot, TxgError> {
+        self.ensure_clean()?;
+        let last_ub = self
+            .last_uberblock
+            .as_ref()
+            .ok_or(DeadlistError::NoCommittedState)?;
+        let count = self.snapshot_count as usize;
+        if count >= MAX_SNAPSHOTS {
+            return Err(TxgError::Deadlist(DeadlistError::SnapshotTableFull));
+        }
+        let active = &self.snapshots[..count];
+        if find_snapshot_by_name(active, name).is_some() {
+            return Err(TxgError::Deadlist(DeadlistError::DuplicateSnapshotName));
+        }
+        if let Some(latest_idx) = latest_snapshot_index(active) {
+            let prev = active[latest_idx].txg;
+            if last_ub.txg <= prev {
+                return Err(TxgError::Deadlist(DeadlistError::SnapshotTxgNotAscending {
+                    prev,
+                    current: last_ub.txg,
+                }));
+            }
+        }
+        let next_id = active
+            .iter()
+            .map(|s| s.snap_id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(DeadlistError::SnapIdOverflow)?;
+        let slot = SnapshotSlot::new(next_id, last_ub.txg, name, last_ub.root_bp, BlkPtr::hole())
+            .map_err(DeadlistError::Snapshot)?;
+        self.snapshots[count] = slot;
+        self.snapshot_count = (count + 1) as u32;
+        self.metadata_dirty = true;
+        Ok(slot)
+    }
+
+    /// Deletes the named user snapshot under §6.2 Rule 2 and commits the
+    /// resulting state atomically at `curr_txg` (`deleting_txg`).
+    ///
+    /// - Never waits on active send holds; every released block (entries with
+    ///   `birth_txg > S_{k-1}.txg`, all entries if `S_k` is the oldest snapshot,
+    ///   plus deleted `Deadlist[S_k]` and superseded `Deadlist[S_{k-1}]` node
+    ///   blocks) passes through `tracker` and `hold_hook` with
+    ///   `freeing_txg = deleting_txg` strictly after Barrier #2 succeeds.
+    /// - Entries with `birth_txg <= S_{k-1}.txg` merge into `Deadlist[S_{k-1}]`
+    ///   (strictly sorted, duplicate-free).
+    /// - Non-I/O errors (including `SnapshotNotFound`, corrupt deadlists,
+    ///   `NoSpace`, and `ReleaseError`) roll back pool state cleanly without
+    ///   mutating `tracker` or `hold_hook`.
+    /// - Any I/O error permanently latches [`VolumeState::Failed`].
+    pub fn delete_snapshot<H: HoldHook>(
+        &mut self,
+        name: &str,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        tracker: &mut ReleaseTracker,
+        hold_hook: &mut H,
+    ) -> Result<DeleteSnapshotResult, TxgError> {
+        self.ensure_clean()?;
+        let snap_id = self
+            .find_snapshot(name)
+            .ok_or(DeadlistError::SnapshotNotFound)?
+            .snap_id;
+        self.delete_snapshot_by_id(snap_id, io, timestamp_ns, tracker, hold_hook)
+    }
+
+    /// Deletes the user snapshot identified by `snap_id` under §6.2 Rule 2 and
+    /// commits the resulting state atomically at `curr_txg` (`deleting_txg`).
+    pub fn delete_snapshot_by_id<H: HoldHook>(
+        &mut self,
+        snap_id: u64,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        tracker: &mut ReleaseTracker,
+        hold_hook: &mut H,
+    ) -> Result<DeleteSnapshotResult, TxgError> {
+        match self.commit_txg_internal(
+            io,
+            timestamp_ns,
+            false,
+            true,
+            None,
+            Some(tracker),
+            Some(snap_id),
+            Some(hold_hook),
+        )? {
+            (CommitCheckOutcome::Committed(_), Some(delete_res)) => Ok(*delete_res),
+            (CommitCheckOutcome::Committed(_), None) => {
+                unreachable!("delete_snap_id was Some, expected DeleteSnapshotResult")
+            }
+            (CommitCheckOutcome::RootDigestMismatch { .. }, _) => {
+                unreachable!("root digest check is skipped when expected_root_logical is None")
+            }
+        }
+    }
+
+    /// Releases (or revokes) an active volatile send hold against this pool's
+    /// allocator and `tracker` (`FS20`), refusing mutation if the pool has
+    /// entered [`VolumeState::Failed`].
+    pub fn release_hold(
+        &mut self,
+        holds: &mut SendHoldTable,
+        hold_id: u64,
+        tracker: &mut ReleaseTracker,
+    ) -> Result<HoldReleaseSummary, TxgError> {
+        self.ensure_clean()?;
+        Ok(holds.release_hold(hold_id, self.curr_txg, tracker, &mut self.allocator)?)
+    }
+
+    /// Loads and strictly verifies the deadlist entries for the named snapshot.
+    pub fn read_snapshot_deadlist(
+        &self,
+        name: &str,
+        io: &mut impl BlockIo,
+    ) -> Result<Vec<BlkPtr>, TxgError> {
+        let slot = self
+            .find_snapshot(name)
+            .ok_or(DeadlistError::SnapshotNotFound)?;
+        let max_txg = self.committed_txg.max(slot.txg);
+        Ok(load_deadlist(
+            &self.layout,
+            slot.deadlist_bp,
+            slot.txg,
+            max_txg,
+            io,
+        )?)
+    }
+
+    /// Loads and strictly verifies the deadlist entries for the snapshot with `snap_id`.
+    pub fn read_snapshot_deadlist_by_id(
+        &self,
+        snap_id: u64,
+        io: &mut impl BlockIo,
+    ) -> Result<Vec<BlkPtr>, TxgError> {
+        let slot = self
+            .find_snapshot_by_id(snap_id)
+            .ok_or(DeadlistError::SnapshotNotFound)?;
+        let max_txg = self.committed_txg.max(slot.txg);
+        Ok(load_deadlist(
+            &self.layout,
+            slot.deadlist_bp,
+            slot.txg,
+            max_txg,
+            io,
+        )?)
     }
 
     /// Records a newly allocated non-hole `BlkPtr` in the current open TXG.
@@ -1001,6 +1232,37 @@ impl Pool {
         expected_root_logical: Option<[u8; 16]>,
         tracker: Option<&mut ReleaseTracker>,
     ) -> Result<CommitCheckOutcome, TxgError> {
+        self.commit_txg_internal::<NoHoldHook>(
+            io,
+            timestamp_ns,
+            try_lz4,
+            force,
+            expected_root_logical,
+            tracker,
+            None,
+            None,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_txg_internal<H: HoldHook>(
+        &mut self,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+        expected_root_logical: Option<[u8; 16]>,
+        tracker: Option<&mut ReleaseTracker>,
+        delete_snap_id: Option<u64>,
+        hold_hook: Option<&mut H>,
+    ) -> Result<
+        (
+            CommitCheckOutcome,
+            Option<alloc::boxed::Box<DeleteSnapshotResult>>,
+        ),
+        TxgError,
+    > {
         // Phase 0: Pre-flight checks (zero I/O issued).
         self.ensure_clean()?;
         if io.num_blocks() != self.layout.total_blocks() {
@@ -1020,15 +1282,18 @@ impl Pool {
             });
         }
 
-        if !force && !self.is_dirty() {
+        if delete_snap_id.is_none() && !force && !self.is_dirty() {
             if let Some(expected) = expected_root_logical {
                 let actual = self.objset.root().logical_blake3()?;
                 if actual != expected {
-                    return Ok(CommitCheckOutcome::RootDigestMismatch { expected, actual });
+                    return Ok((
+                        CommitCheckOutcome::RootDigestMismatch { expected, actual },
+                        None,
+                    ));
                 }
             }
-            return Ok(CommitCheckOutcome::Committed(alloc::boxed::Box::new(
-                TxgCommitResult {
+            return Ok((
+                CommitCheckOutcome::Committed(alloc::boxed::Box::new(TxgCommitResult {
                     committed_txg: self.committed_txg,
                     uberblock: self.last_uberblock.clone(),
                     allocated: Vec::new(),
@@ -1036,13 +1301,56 @@ impl Pool {
                     snapshot_deadlist_candidates: Vec::new(),
                     used_blocks: self.used_blocks(),
                     wrote_uberblock: false,
-                },
-            )));
+                })),
+                None,
+            ));
         }
 
         let curr_txg = self.curr_txg;
         let saved_objset = self.objset.clone();
         let saved_allocator = self.allocator.clone();
+        let saved_snapshots = self.snapshots;
+        let saved_snapshot_count = self.snapshot_count;
+
+        // Phase 0b: When deleting a snapshot (Rule 2), load and strictly verify
+        // `Deadlist[S_k]` before any mutations so missing/corrupt deadlists fail
+        // cleanly and read I/O errors poison the volume immediately.
+        let delete_prep = if let Some(snap_id) = delete_snap_id {
+            let active_count = (self.snapshot_count as usize).min(MAX_SNAPSHOTS);
+            let Some((target_idx, slot)) =
+                find_snapshot_by_id(&self.snapshots[..active_count], snap_id)
+            else {
+                return Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound));
+            };
+            let max_txg = self.committed_txg.max(slot.txg);
+            let prep = match prepare_snapshot_delete(
+                &self.layout,
+                &self.snapshots[..active_count],
+                target_idx,
+                curr_txg,
+                max_txg,
+                io,
+            ) {
+                Ok(p) => p,
+                Err(dl_err) => {
+                    let err = TxgError::Deadlist(dl_err);
+                    if err.is_io_error() {
+                        self.state = VolumeState::Failed;
+                    }
+                    return Err(err);
+                }
+            };
+            // Remove `S_k` from the working snapshot table before Phase 1b so
+            // any uncommitted dataset frees check the remaining `S_latest`.
+            for i in target_idx..(active_count - 1) {
+                self.snapshots[i] = self.snapshots[i + 1];
+            }
+            self.snapshots[active_count - 1] = SnapshotSlot::empty();
+            self.snapshot_count = (active_count - 1) as u32;
+            Some(prep)
+        } else {
+            None
+        };
 
         // Phase 1a: Flush dirty ObjSet (meta-dnode + ObjSetRoot) without flushing device.
         let objset_commit = {
@@ -1060,6 +1368,9 @@ impl Pool {
                     let err = TxgError::ObjSet(failure.error);
                     if err.is_io_error() {
                         self.state = VolumeState::Failed;
+                        self.objset = saved_objset;
+                        self.snapshots = saved_snapshots;
+                        self.snapshot_count = saved_snapshot_count;
                     } else {
                         for bp in &failure.allocated {
                             if !bp.is_hole() {
@@ -1068,10 +1379,29 @@ impl Pool {
                         }
                         self.objset = saved_objset;
                         self.allocator = saved_allocator;
+                        self.snapshots = saved_snapshots;
+                        self.snapshot_count = saved_snapshot_count;
                     }
                     return Err(err);
                 }
             }
+        };
+
+        let rollback_all = |pool: &mut Self,
+                            objset_allocs: &[BlkPtr],
+                            saved_objset: ObjSet,
+                            saved_allocator: PoolAllocator,
+                            saved_snapshots: [SnapshotSlot; MAX_SNAPSHOTS],
+                            saved_snapshot_count: u32| {
+            for bp in objset_allocs {
+                if !bp.is_hole() {
+                    let _ = pool.cache.invalidate(bp.offset_blocks);
+                }
+            }
+            pool.objset = saved_objset;
+            pool.allocator = saved_allocator;
+            pool.snapshots = saved_snapshots;
+            pool.snapshot_count = saved_snapshot_count;
         };
 
         // Pre-durability logical digest check (FS26): reject and roll back
@@ -1080,25 +1410,30 @@ impl Pool {
             let actual = match objset_commit.root.logical_blake3() {
                 Ok(digest) => digest,
                 Err(obj_err) => {
-                    for bp in &objset_commit.allocated {
-                        if !bp.is_hole() {
-                            let _ = self.cache.invalidate(bp.offset_blocks);
-                        }
-                    }
-                    self.objset = saved_objset;
-                    self.allocator = saved_allocator;
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
                     return Err(TxgError::ObjSet(obj_err));
                 }
             };
             if actual != expected {
-                for bp in &objset_commit.allocated {
-                    if !bp.is_hole() {
-                        let _ = self.cache.invalidate(bp.offset_blocks);
-                    }
-                }
-                self.objset = saved_objset;
-                self.allocator = saved_allocator;
-                return Ok(CommitCheckOutcome::RootDigestMismatch { expected, actual });
+                rollback_all(
+                    self,
+                    &objset_commit.allocated,
+                    saved_objset,
+                    saved_allocator,
+                    saved_snapshots,
+                    saved_snapshot_count,
+                );
+                return Ok((
+                    CommitCheckOutcome::RootDigestMismatch { expected, actual },
+                    None,
+                ));
             }
         }
 
@@ -1111,15 +1446,18 @@ impl Pool {
         // - same-TXG ephemeral frees (`birth_txg == curr_txg`), returned directly
         //   to `allocatable` and filtered out of `tx_allocated`;
         // - snapshot-protected dataset frees (`birth_txg <= latest_snap_txg`),
-        //   kept out of `FreeAllocTree` and returned as
-        //   `snapshot_deadlist_candidates` for `FS15` (§6.2 Rule 1 / Invariant 3);
+        //   kept out of `FreeAllocTree`, appended to `Deadlist[S_latest]` in
+        //   Phase 1b', and returned as `snapshot_deadlist_candidates`
+        //   (§6.2 Rule 1 / Invariant 3);
         // - prior-TXG frees (`alloc_tree_bps` always, plus dataset frees with
         //   `birth_txg > latest_snap_txg`), marked `on_disk_free` ONLY so
         //   `alloc_tree::persist` cannot overwrite them.
         let active_snaps = (self.snapshot_count as usize).min(MAX_SNAPSHOTS);
-        let latest_snap_txg = self.snapshots[..active_snaps].iter().map(|s| s.txg).max();
+        let latest_snap_idx = latest_snapshot_index(&self.snapshots[..active_snaps]);
+        let latest_snap_txg = latest_snap_idx.map(|idx| self.snapshots[idx].txg);
 
         let mut prior_freed = Vec::new();
+        let mut prior_dataset_freed = Vec::new();
         let mut deadlist_freed = Vec::new();
         let mut same_txg_freed: BTreeSet<BlockId> = BTreeSet::new();
         let mut seen_freed: BTreeSet<BlockId> = BTreeSet::new();
@@ -1136,8 +1474,14 @@ impl Pool {
                 continue;
             }
             if bp.birth_txg > curr_txg {
-                self.objset = saved_objset;
-                self.allocator = saved_allocator;
+                rollback_all(
+                    self,
+                    &objset_commit.allocated,
+                    saved_objset,
+                    saved_allocator,
+                    saved_snapshots,
+                    saved_snapshot_count,
+                );
                 return Err(TxgError::Cow(CowError::BirthTxgRegression {
                     existing: bp.birth_txg,
                     curr_txg,
@@ -1146,20 +1490,38 @@ impl Pool {
             let ext = match Extent::new(bp.offset_blocks, 1) {
                 Ok(e) => e,
                 Err(alloc_err) => {
-                    self.objset = saved_objset;
-                    self.allocator = saved_allocator;
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
                     return Err(TxgError::Alloc(alloc_err));
                 }
             };
             if !seen_freed.insert(bp.offset_blocks) {
-                self.objset = saved_objset;
-                self.allocator = saved_allocator;
+                rollback_all(
+                    self,
+                    &objset_commit.allocated,
+                    saved_objset,
+                    saved_allocator,
+                    saved_snapshots,
+                    saved_snapshot_count,
+                );
                 return Err(TxgError::Alloc(AllocError::DoubleFree(ext)));
             }
             if bp.birth_txg == curr_txg {
                 if let Err(alloc_err) = self.allocator.free_immediate(ext) {
-                    self.objset = saved_objset;
-                    self.allocator = saved_allocator;
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
                     return Err(TxgError::Alloc(alloc_err));
                 }
                 same_txg_freed.insert(bp.offset_blocks);
@@ -1168,29 +1530,316 @@ impl Pool {
                 deadlist_freed.push(bp);
             } else {
                 if let Err(alloc_err) = self.allocator.mark_on_disk_free(ext) {
-                    self.objset = saved_objset;
-                    self.allocator = saved_allocator;
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
                     return Err(TxgError::Alloc(alloc_err));
                 }
-                prior_freed.push(bp);
+                if is_dataset && hold_hook.is_some() {
+                    prior_dataset_freed.push(bp);
+                } else {
+                    prior_freed.push(bp);
+                }
             }
         }
 
-        // Pre-durability ReleaseTracker admission check (FS26): reject a stale
-        // or conflicting tracker before persisting alloc_tree, flushing, or
-        // writing any uberblock so post-commit enqueue is infallible.
-        if let Some(tracker_ref) = tracker.as_deref() {
-            if let Err(release_err) =
-                tracker_ref.validate_prior_freed(&prior_freed, curr_txg, &self.layout)
-            {
-                for bp in &objset_commit.allocated {
-                    if !bp.is_hole() {
-                        let _ = self.cache.invalidate(bp.offset_blocks);
+        // Drop ephemeral same-TXG allocations freed in Phase 1b *before* Phase 1b'
+        // allocates deadlist nodes, so a deadlist node reusing a just-freed block
+        // is never stripped from `TxgCommitResult::allocated`.
+        tx_allocated.retain(|bp| !same_txg_freed.contains(&bp.offset_blocks));
+
+        // Phase 1b' (Rule 1) & Phase 1b'' (Rule 2 snapshot deletion merge/release).
+        let mut rule2_freed = Vec::new();
+        let mut delete_meta = None;
+
+        if let Some(prep) = delete_prep {
+            let mut updated_pred_slot = prep.pred_slot;
+            let mut new_pred_node_bps = Vec::new();
+            let mut old_pred_node_bps = Vec::new();
+
+            // When deleting the newest snapshot (`pred_idx == latest_snap_idx`),
+            // coalesce Rule 2 predecessor merges with any uncommitted Rule 1 frees
+            // in a single `append_to_deadlist` pass so we do not allocate throwaway
+            // intermediate deadlist nodes.
+            let mut merge_entries = prep.to_merge.clone();
+            if prep.pred_idx.is_some() && prep.pred_idx == latest_snap_idx {
+                merge_entries.extend_from_slice(&deadlist_freed);
+                deadlist_freed.clear();
+            }
+
+            if !merge_entries.is_empty() {
+                let (Some(pred_idx), Some(pred)) = (prep.pred_idx, prep.pred_slot) else {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound));
+                };
+                let dl_res = match prep.pred_loaded {
+                    Some(existing) => append_to_loaded_deadlist(
+                        &self.layout,
+                        pred.deadlist_bp,
+                        existing,
+                        pred.txg,
+                        curr_txg,
+                        &merge_entries,
+                        &mut self.allocator,
+                        io,
+                    ),
+                    None => append_to_deadlist(
+                        &self.layout,
+                        pred.deadlist_bp,
+                        pred.txg,
+                        curr_txg,
+                        &merge_entries,
+                        &mut self.allocator,
+                        io,
+                    ),
+                };
+                let dl_res = match dl_res {
+                    Ok(res) => res,
+                    Err(dl_err) => {
+                        let err = TxgError::Deadlist(dl_err);
+                        if err.is_io_error() {
+                            self.state = VolumeState::Failed;
+                            self.objset = saved_objset;
+                            self.snapshots = saved_snapshots;
+                            self.snapshot_count = saved_snapshot_count;
+                        } else {
+                            rollback_all(
+                                self,
+                                &objset_commit.allocated,
+                                saved_objset,
+                                saved_allocator,
+                                saved_snapshots,
+                                saved_snapshot_count,
+                            );
+                        }
+                        return Err(err);
                     }
+                };
+                if let Some(slot_mut) = updated_pred_slot.as_mut() {
+                    slot_mut.deadlist_bp = dl_res.root_bp;
                 }
-                self.objset = saved_objset;
-                self.allocator = saved_allocator;
-                return Err(TxgError::Release(release_err));
+                self.snapshots[pred_idx].deadlist_bp = dl_res.root_bp;
+                tx_allocated.extend_from_slice(&dl_res.new_node_bps);
+                new_pred_node_bps = dl_res.new_node_bps;
+                old_pred_node_bps = dl_res.old_node_bps;
+            }
+
+            let mut freed_node_bps = Vec::with_capacity(
+                prep.deleted_node_bps
+                    .len()
+                    .saturating_add(old_pred_node_bps.len()),
+            );
+            freed_node_bps.extend_from_slice(&prep.deleted_node_bps);
+            freed_node_bps.extend_from_slice(&old_pred_node_bps);
+
+            // Mark all Rule 2 released entries and deadlist tree-node blocks as
+            // `on_disk_free` ONLY before persisting `alloc_tree`. They route
+            // through `ReleaseTracker` / `HoldHook` strictly after Barrier #2.
+            for &bp in prep.to_release.iter().chain(freed_node_bps.iter()) {
+                if bp.birth_txg >= curr_txg {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Cow(CowError::BirthTxgRegression {
+                        existing: bp.birth_txg,
+                        curr_txg,
+                    }));
+                }
+                let ext = match Extent::new(bp.offset_blocks, 1) {
+                    Ok(e) => e,
+                    Err(alloc_err) => {
+                        rollback_all(
+                            self,
+                            &objset_commit.allocated,
+                            saved_objset,
+                            saved_allocator,
+                            saved_snapshots,
+                            saved_snapshot_count,
+                        );
+                        return Err(TxgError::Alloc(alloc_err));
+                    }
+                };
+                if !seen_freed.insert(bp.offset_blocks) {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Alloc(AllocError::DoubleFree(ext)));
+                }
+                if let Err(alloc_err) = self.allocator.mark_on_disk_free(ext) {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Alloc(alloc_err));
+                }
+                rule2_freed.push(bp);
+            }
+
+            delete_meta = Some((
+                prep.deleted_slot,
+                updated_pred_slot,
+                prep.to_release,
+                prep.to_merge,
+                freed_node_bps,
+                new_pred_node_bps,
+            ));
+        }
+
+        // Phase 1b': Overwrite Rule 1 — append remaining snapshot-protected dataset
+        // frees to `Deadlist[S_latest]` via CoW (without flushing). Superseded
+        // prior-TXG deadlist tree-node blocks are pool-global metadata freed via
+        // `on_disk_free` -> `DeferredFree[curr_txg]`.
+        if !deadlist_freed.is_empty() {
+            let Some(snap_idx) = latest_snap_idx else {
+                rollback_all(
+                    self,
+                    &objset_commit.allocated,
+                    saved_objset,
+                    saved_allocator,
+                    saved_snapshots,
+                    saved_snapshot_count,
+                );
+                return Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound));
+            };
+            let snap_txg = self.snapshots[snap_idx].txg;
+            let existing_deadlist_bp = self.snapshots[snap_idx].deadlist_bp;
+            let dl_res = match append_to_deadlist(
+                &self.layout,
+                existing_deadlist_bp,
+                snap_txg,
+                curr_txg,
+                &deadlist_freed,
+                &mut self.allocator,
+                io,
+            ) {
+                Ok(res) => res,
+                Err(dl_err) => {
+                    let err = TxgError::Deadlist(dl_err);
+                    if err.is_io_error() {
+                        self.state = VolumeState::Failed;
+                        self.objset = saved_objset;
+                        self.snapshots = saved_snapshots;
+                        self.snapshot_count = saved_snapshot_count;
+                    } else {
+                        rollback_all(
+                            self,
+                            &objset_commit.allocated,
+                            saved_objset,
+                            saved_allocator,
+                            saved_snapshots,
+                            saved_snapshot_count,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+
+            for old_bp in dl_res.old_node_bps {
+                if old_bp.birth_txg >= curr_txg {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Cow(CowError::BirthTxgRegression {
+                        existing: old_bp.birth_txg,
+                        curr_txg,
+                    }));
+                }
+                let ext = match Extent::new(old_bp.offset_blocks, 1) {
+                    Ok(e) => e,
+                    Err(alloc_err) => {
+                        rollback_all(
+                            self,
+                            &objset_commit.allocated,
+                            saved_objset,
+                            saved_allocator,
+                            saved_snapshots,
+                            saved_snapshot_count,
+                        );
+                        return Err(TxgError::Alloc(alloc_err));
+                    }
+                };
+                if !seen_freed.insert(old_bp.offset_blocks) {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Alloc(AllocError::DoubleFree(ext)));
+                }
+                if let Err(alloc_err) = self.allocator.mark_on_disk_free(ext) {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Alloc(alloc_err));
+                }
+                prior_freed.push(old_bp);
+            }
+
+            tx_allocated.extend_from_slice(&dl_res.new_node_bps);
+            self.snapshots[snap_idx].deadlist_bp = dl_res.root_bp;
+        }
+
+        // Pre-durability ReleaseTracker admission check (FS26 / FS16): reject a
+        // stale or conflicting tracker before persisting alloc_tree, issuing
+        // Barrier #1, or writing any uberblock so post-commit release is infallible.
+        if let Some(tracker_ref) = tracker.as_deref() {
+            for slice in [
+                prior_freed.as_slice(),
+                prior_dataset_freed.as_slice(),
+                rule2_freed.as_slice(),
+            ] {
+                if let Err(release_err) =
+                    tracker_ref.validate_prior_freed(slice, curr_txg, &self.layout)
+                {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Release(release_err));
+                }
             }
         }
 
@@ -1202,14 +1851,21 @@ impl Pool {
                 if err.is_io_error() {
                     self.state = VolumeState::Failed;
                     self.objset = saved_objset;
+                    self.snapshots = saved_snapshots;
+                    self.snapshot_count = saved_snapshot_count;
                 } else {
-                    self.objset = saved_objset;
-                    self.allocator = saved_allocator;
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
                 }
                 return Err(err);
             }
         };
-        tx_allocated.retain(|bp| !same_txg_freed.contains(&bp.offset_blocks));
         tx_allocated.extend_from_slice(&alloc_bps);
 
         // Assemble and validate the candidate uberblock before Barrier #1.
@@ -1226,8 +1882,14 @@ impl Pool {
         ub.snapshot_count = self.snapshot_count;
         ub.snapshots = self.snapshots;
         if let Err(ub_err) = ub.validate() {
-            self.objset = saved_objset;
-            self.allocator = saved_allocator;
+            rollback_all(
+                self,
+                &objset_commit.allocated,
+                saved_objset,
+                saved_allocator,
+                saved_snapshots,
+                saved_snapshot_count,
+            );
             return Err(TxgError::Uberblock(ub_err));
         }
 
@@ -1235,6 +1897,8 @@ impl Pool {
         if let Err(io_err) = io.flush() {
             self.state = VolumeState::Failed;
             self.objset = saved_objset;
+            self.snapshots = saved_snapshots;
+            self.snapshot_count = saved_snapshot_count;
             return Err(TxgError::Io(io_err));
         }
 
@@ -1242,6 +1906,8 @@ impl Pool {
         if let Err(ub_err) = write_uberblock_slot(io, self.layout, &ub) {
             self.state = VolumeState::Failed;
             self.objset = saved_objset;
+            self.snapshots = saved_snapshots;
+            self.snapshot_count = saved_snapshot_count;
             return Err(TxgError::Uberblock(ub_err));
         }
 
@@ -1249,13 +1915,101 @@ impl Pool {
         if let Err(io_err) = io.flush() {
             self.state = VolumeState::Failed;
             self.objset = saved_objset;
+            self.snapshots = saved_snapshots;
+            self.snapshot_count = saved_snapshot_count;
             return Err(TxgError::Io(io_err));
         }
 
-        // Commit succeeded: advance TXG state and enqueue pre-validated frees infallibly.
+        // Commit succeeded: route all pre-validated frees infallibly now that
+        // Barrier #2 has completed.
+        let mut held_count = 0usize;
+        let mut deferred_count = 0usize;
+        let mut drained_immediately_count = 0usize;
+        let mut immediate_reuse_count = 0usize;
+
         if let Some(tracker_mut) = tracker {
             let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+            if let Some(hook) = hold_hook {
+                let mut route_post_commit = |bp: BlkPtr, count_rule2: bool| match tracker_mut
+                    .release_already_marked_with_hook(
+                        bp,
+                        curr_txg,
+                        curr_txg,
+                        &mut self.allocator,
+                        hook,
+                    ) {
+                    Ok(ReleaseOutcome::HeldForSend { .. }) => {
+                        if count_rule2 {
+                            held_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::Deferred { .. }) => {
+                        if count_rule2 {
+                            deferred_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::DrainedImmediately { .. }) => {
+                        if count_rule2 {
+                            drained_immediately_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::ImmediateReuse) => {
+                        if count_rule2 {
+                            immediate_reuse_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::SnapshotProtected) | Err(_) => {
+                        debug_assert!(
+                                false,
+                                "pre-validated release_already_marked_with_hook unexpectedly fell back for block {}",
+                                bp.offset_blocks.get()
+                            );
+                        if !tracker_mut.is_deferred(bp.offset_blocks) {
+                            let _ = tracker_mut.enqueue_validated_freed(&[bp], curr_txg);
+                        }
+                        if count_rule2 {
+                            deferred_count += 1;
+                        }
+                    }
+                };
+                for &bp in &prior_dataset_freed {
+                    route_post_commit(bp, false);
+                }
+                for &bp in &rule2_freed {
+                    route_post_commit(bp, true);
+                }
+            }
         }
+
+        let mut all_commit_freed = prior_freed;
+        all_commit_freed.extend_from_slice(&prior_dataset_freed);
+        all_commit_freed.extend_from_slice(&rule2_freed);
+
+        let delete_result = delete_meta.map(
+            |(
+                deleted_slot,
+                predecessor_slot,
+                released_entries,
+                merged_entries,
+                freed_node_bps,
+                new_pred_node_bps,
+            )| {
+                alloc::boxed::Box::new(DeleteSnapshotResult {
+                    deleted_slot,
+                    predecessor_slot,
+                    released_entries,
+                    merged_entries,
+                    freed_node_bps,
+                    new_pred_node_bps,
+                    deleting_txg: curr_txg,
+                    held_count,
+                    deferred_count,
+                    drained_immediately_count,
+                    immediate_reuse_count,
+                })
+            },
+        );
+
         self.committed_txg = curr_txg;
         self.curr_txg = curr_txg.next().unwrap_or(curr_txg);
         self.last_uberblock = Some(ub.clone());
@@ -1264,17 +2018,18 @@ impl Pool {
         self.pending_freed.clear();
         self.metadata_dirty = false;
 
-        Ok(CommitCheckOutcome::Committed(alloc::boxed::Box::new(
-            TxgCommitResult {
+        Ok((
+            CommitCheckOutcome::Committed(alloc::boxed::Box::new(TxgCommitResult {
                 committed_txg: curr_txg,
                 uberblock: Some(ub),
                 allocated: tx_allocated,
-                freed: prior_freed,
+                freed: all_commit_freed,
                 snapshot_deadlist_candidates: deadlist_freed,
                 used_blocks: self.used_blocks(),
                 wrote_uberblock: true,
-            },
-        )))
+            })),
+            delete_result,
+        ))
     }
 
     pub(crate) fn update_dnode_checked(

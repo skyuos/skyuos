@@ -983,6 +983,52 @@ impl IntentLogWriter {
         }
     }
 
+    /// Zeroes and flushes every block in the intent-log ring when no
+    /// uncheckpointed records remain (`!has_uncheckpointed_records()`).
+    ///
+    /// Never overwrites any slot at or above the durable watermark. On any
+    /// write or flush failure, permanently latches [`VolumeState::Failed`] on
+    /// both `pool` and `self`.
+    pub fn zero_free_ring(
+        &mut self,
+        pool: &mut Pool,
+        io: &mut impl BlockIo,
+    ) -> Result<(), IntentLogError> {
+        self.ensure_healthy(pool)?;
+        if pool.layout() != &self.layout {
+            return Err(IntentLogError::LayoutMismatch);
+        }
+        if io.num_blocks() != self.layout.total_blocks() {
+            return Err(IntentLogError::LayoutMismatch);
+        }
+        if self.has_uncheckpointed_records() {
+            return Err(IntentLogError::UncheckpointedRecords);
+        }
+
+        const ZERO_CHUNK_BLOCKS: usize = 16;
+        let log_blocks = self.layout.log_blocks();
+        let chunk_blocks = (log_blocks as usize).min(ZERO_CHUNK_BLOCKS);
+        let zero_buf = vec![0u8; chunk_blocks * BLOCK_SIZE];
+        let log_start = self.layout.log_start().get();
+        let mut offset = 0u64;
+        while offset < log_blocks {
+            let count = (log_blocks - offset).min(chunk_blocks as u64);
+            let bytes = (count as usize) * BLOCK_SIZE;
+            if let Err(io_err) =
+                io.write_blocks(BlockId::new(log_start + offset), &zero_buf[..bytes])
+            {
+                self.latch_failed(pool);
+                return Err(IntentLogError::Io(io_err));
+            }
+            offset += count;
+        }
+        if let Err(io_err) = io.flush() {
+            self.latch_failed(pool);
+            return Err(IntentLogError::Io(io_err));
+        }
+        Ok(())
+    }
+
     /// Zeroes and flushes the free intent-log ring, rotates to `new_key`, and
     /// durably commits it into the pool's uberblock
     /// (`ring zero -> FLUSH -> tree blocks -> FLUSH -> uberblock -> FLUSH`)
@@ -1022,27 +1068,7 @@ impl IntentLogWriter {
         // tail of the new session's log and cause a false `MacMismatch` during
         // clean replay (§6.4). Safe because `has_uncheckpointed_records()` is
         // guaranteed `false` above.
-        const ZERO_CHUNK_BLOCKS: usize = 16;
-        let log_blocks = self.layout.log_blocks();
-        let chunk_blocks = (log_blocks as usize).min(ZERO_CHUNK_BLOCKS);
-        let zero_buf = vec![0u8; chunk_blocks * BLOCK_SIZE];
-        let log_start = self.layout.log_start().get();
-        let mut offset = 0u64;
-        while offset < log_blocks {
-            let count = (log_blocks - offset).min(chunk_blocks as u64);
-            let bytes = (count as usize) * BLOCK_SIZE;
-            if let Err(io_err) =
-                io.write_blocks(BlockId::new(log_start + offset), &zero_buf[..bytes])
-            {
-                self.latch_failed(pool);
-                return Err(IntentLogError::Io(io_err));
-            }
-            offset += count;
-        }
-        if let Err(io_err) = io.flush() {
-            self.latch_failed(pool);
-            return Err(IntentLogError::Io(io_err));
-        }
+        self.zero_free_ring(pool, io)?;
 
         if let Err(err) = pool.set_log_key(new_key) {
             if pool.state() == VolumeState::Failed {
