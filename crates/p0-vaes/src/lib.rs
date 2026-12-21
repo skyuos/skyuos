@@ -185,6 +185,11 @@ impl XtsDualCheck {
     /// Initializes an XTS-AES-256 dual-check engine from a 64-byte `(K1 || K2)`
     /// key, selecting [`Backend::Avx512Vaes`] when verified at runtime and
     /// [`Backend::ScalarFallback`] otherwise.
+    ///
+    /// Accepts arbitrary 64-byte keys (including all-zero and `K1 == K2`) so
+    /// official IEEE P1619 test vectors match `IO07`'s `XtsAes256::new`.
+    /// Production callers should derive keys via `IO07::derive_volume_xts_key`,
+    /// which rejects all-zero DEKs and `K1 == K2`.
     #[must_use]
     pub fn new(key: &[u8; XTS_KEY_LEN]) -> Self {
         Self::build(key, backend())
@@ -204,7 +209,10 @@ impl XtsDualCheck {
         k2.copy_from_slice(&key[XTS_AES_KEY_LEN..]);
 
         // Expand forward and verification schedules independently so a fault in
-        // one key expansion cannot silently mask itself.
+        // one key expansion cannot silently mask itself. Note for IO42: both
+        // pairs derive from the same `k1`/`k2` stack copies using the same
+        // expansion routine, so a fault in the key copy itself or a systematic
+        // bug in key expansion is not caught by dual-check.
         let enc_data_rk = expand_enc_keys(&k1);
         let dec_data_rk = expand_dec_keys(&k1);
         let enc_tweak_rk = expand_enc_keys(&k2);
@@ -250,11 +258,12 @@ impl XtsDualCheck {
     /// Encrypts and dual-checks one IEEE P1619 data unit in place under
     /// little-endian 128-bit `tweak`.
     ///
-    /// `data.len()` must be nonzero and a multiple of [`XTS_BLOCK_LEN`] (16 B).
-    /// Ciphertext is written back to `data` strictly after each 8-block batch
-    /// passes decrypt-and-compare. On mismatch, `data` and all key schedules
-    /// are volatile-zeroized, `self` latches halted, and
-    /// [`DualCheckError::Mismatch`] is returned.
+    /// `data.len()` must be nonzero and a multiple of [`XTS_BLOCK_LEN`] (16 B);
+    /// no ciphertext stealing (CTS) is implemented because all SkyuOS volume
+    /// data units are multiples of 16 bytes. Ciphertext is written back to
+    /// `data` strictly after each 8-block batch passes decrypt-and-compare. On
+    /// mismatch, `data` and all key schedules are volatile-zeroized, `self`
+    /// latches halted, and [`DualCheckError::Mismatch`] is returned.
     pub fn encrypt_data_unit(
         &mut self,
         tweak: u128,
@@ -283,28 +292,24 @@ impl XtsDualCheck {
 
         let mut fwd_tweak = tweak.to_le_bytes();
         let mut ver_tweak = tweak.to_le_bytes();
-        encrypt_block_scalar(&mut fwd_tweak, &self.enc_tweak_rk);
-        encrypt_block_scalar(&mut ver_tweak, &self.ver_tweak_rk);
+        self.encrypt_tweak_pair(&mut fwd_tweak, &mut ver_tweak);
 
         let total_blocks = data.len() / XTS_BLOCK_LEN;
         let mut block_offset_idx = 0usize;
         let mut mismatch_offset: Option<usize> = None;
 
+        // Reuse stack scratch buffers across batches and volatile-wipe them once
+        // on exit (or immediately on mismatch) to avoid per-batch wipe churn.
+        let mut pt_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
+        let mut ct_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
+        let mut fwd_tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
+        let mut ver_tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
+
         while block_offset_idx < total_blocks {
             let active = (total_blocks - block_offset_idx).min(INTERLEAVE_BLOCKS);
             let byte_start = block_offset_idx * XTS_BLOCK_LEN;
-            let byte_len = active * XTS_BLOCK_LEN;
-
-            let mut pt_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
-            let mut ct_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
-            let mut fwd_tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
-            let mut ver_tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
 
             for lane in 0..INTERLEAVE_BLOCKS {
-                if lane < active {
-                    let s = byte_start + lane * XTS_BLOCK_LEN;
-                    pt_batch[lane].copy_from_slice(&data[s..s + XTS_BLOCK_LEN]);
-                }
                 fwd_tw_batch[lane] = fwd_tweak;
                 ver_tw_batch[lane] = ver_tweak;
                 #[cfg(test)]
@@ -315,6 +320,52 @@ impl XtsDualCheck {
                 }
                 gf128_mul_alpha(&mut fwd_tweak);
                 gf128_mul_alpha(&mut ver_tweak);
+            }
+
+            #[cfg(test)]
+            let has_ct_hook = faults.ct_hook.is_some();
+            #[cfg(not(test))]
+            let has_ct_hook = false;
+
+            if self.backend == Backend::Avx512Vaes && active == INTERLEAVE_BLOCKS && !has_ct_hook {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+                {
+                    let chunk: &mut [u8; INTERLEAVE_BYTES] = (&mut data
+                        [byte_start..byte_start + INTERLEAVE_BYTES])
+                        .try_into()
+                        .expect("full 8-block chunk");
+                    // SAFETY: `Backend::Avx512Vaes` is only constructed when
+                    // `has_avx512_vaes()` returned `true`. Ciphertext is written
+                    // back only after all 8 blocks pass in-register comparison.
+                    let batch_res = unsafe {
+                        vaes::encrypt_8_checked_in_place(
+                            &self.enc_data_rk,
+                            &self.dec_data_rk,
+                            chunk,
+                            &fwd_tw_batch,
+                            &ver_tw_batch,
+                        )
+                    };
+                    if let Err(bad_lane) = batch_res {
+                        mismatch_offset = Some((block_offset_idx + bad_lane) * XTS_BLOCK_LEN);
+                        break;
+                    }
+                    block_offset_idx += active;
+                    continue;
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
+                {
+                    unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
+                }
+            }
+
+            for (lane, slot) in pt_batch.iter_mut().enumerate() {
+                if lane < active {
+                    let s = byte_start + lane * XTS_BLOCK_LEN;
+                    slot.copy_from_slice(&data[s..s + XTS_BLOCK_LEN]);
+                } else {
+                    *slot = [0u8; XTS_BLOCK_LEN];
+                }
             }
 
             let batch_res = match self.backend {
@@ -331,12 +382,18 @@ impl XtsDualCheck {
                                 &fwd_tw_batch,
                                 &ver_tw_batch,
                                 &mut ct_batch,
+                                #[cfg(test)]
+                                faults.ct_hook.as_deref_mut(),
+                                #[cfg(test)]
+                                active,
+                                #[cfg(test)]
+                                block_offset_idx,
                             )
                         }
                     }
                     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
                     {
-                        unreachable!("Avx512Vaes backend is only selectable on x86_64")
+                        unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
                     }
                 }
                 Backend::ScalarFallback => {
@@ -367,30 +424,34 @@ impl XtsDualCheck {
 
             match batch_res {
                 Ok(()) => {
+                    // Note for IO42: this copy from verified `ct_batch` to `data`
+                    // happens after the batch compare succeeds and is unchecked.
                     for (lane, block) in ct_batch.iter().enumerate().take(active) {
                         let d = byte_start + lane * XTS_BLOCK_LEN;
                         data[d..d + XTS_BLOCK_LEN].copy_from_slice(block);
                     }
                 }
                 Err(bad_lane) => {
-                    let clamped_lane = bad_lane.min(active - 1);
-                    mismatch_offset = Some((block_offset_idx + clamped_lane) * XTS_BLOCK_LEN);
+                    // Padding lanes (`bad_lane >= active`) also participate in
+                    // dual-check and fail closed; report `byte_start` instead of
+                    // misattributing a padding-lane fault to the last real block.
+                    let err_block = if bad_lane < active {
+                        block_offset_idx + bad_lane
+                    } else {
+                        block_offset_idx
+                    };
+                    mismatch_offset = Some(err_block * XTS_BLOCK_LEN);
+                    break;
                 }
             }
 
-            // Volatile-zeroize per-batch plaintext, ciphertext, and tweaks.
-            volatile_zeroize_blocks(&mut pt_batch);
-            volatile_zeroize_blocks(&mut ct_batch);
-            volatile_zeroize_blocks(&mut fwd_tw_batch);
-            volatile_zeroize_blocks(&mut ver_tw_batch);
-
-            if mismatch_offset.is_some() {
-                break;
-            }
-            debug_assert_eq!(byte_len, active * XTS_BLOCK_LEN);
             block_offset_idx += active;
         }
 
+        volatile_zeroize_blocks(&mut pt_batch);
+        volatile_zeroize_blocks(&mut ct_batch);
+        volatile_zeroize_blocks(&mut fwd_tw_batch);
+        volatile_zeroize_blocks(&mut ver_tw_batch);
         volatile_zeroize_bytes(&mut fwd_tweak);
         volatile_zeroize_bytes(&mut ver_tweak);
 
@@ -406,6 +467,59 @@ impl XtsDualCheck {
         })
     }
 
+    #[inline]
+    fn encrypt_tweak_pair(
+        &self,
+        fwd_tweak: &mut [u8; XTS_BLOCK_LEN],
+        ver_tweak: &mut [u8; XTS_BLOCK_LEN],
+    ) {
+        match self.backend {
+            Backend::Avx512Vaes => {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+                {
+                    // SAFETY: `Backend::Avx512Vaes` is only constructed when
+                    // `has_avx512_vaes()` returned `true`. Both tweaks are
+                    // encrypted independently with `enc_tweak_rk` and `ver_tweak_rk`.
+                    unsafe {
+                        vaes::encrypt_block_vaes(&self.enc_tweak_rk, fwd_tweak);
+                        vaes::encrypt_block_vaes(&self.ver_tweak_rk, ver_tweak);
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
+                {
+                    unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
+                }
+            }
+            Backend::ScalarFallback => {
+                encrypt_block_scalar(fwd_tweak, &self.enc_tweak_rk);
+                encrypt_block_scalar(ver_tweak, &self.ver_tweak_rk);
+            }
+        }
+    }
+
+    #[inline]
+    fn encrypt_tweak_single(&self, tweak: &mut [u8; XTS_BLOCK_LEN]) {
+        match self.backend {
+            Backend::Avx512Vaes => {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+                {
+                    // SAFETY: `Backend::Avx512Vaes` is only constructed when
+                    // `has_avx512_vaes()` returned `true`.
+                    unsafe {
+                        vaes::encrypt_block_vaes(&self.enc_tweak_rk, tweak);
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
+                {
+                    unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
+                }
+            }
+            Backend::ScalarFallback => {
+                encrypt_block_scalar(tweak, &self.enc_tweak_rk);
+            }
+        }
+    }
+
     /// Decrypts one IEEE P1619 data unit in place under little-endian 128-bit
     /// `tweak`.
     ///
@@ -417,24 +531,50 @@ impl XtsDualCheck {
         validate_aligned_len(data.len(), XTS_BLOCK_LEN)?;
 
         let mut tw = tweak.to_le_bytes();
-        encrypt_block_scalar(&mut tw, &self.enc_tweak_rk);
+        self.encrypt_tweak_single(&mut tw);
 
         let total_blocks = data.len() / XTS_BLOCK_LEN;
         let mut block_offset_idx = 0usize;
+        let mut buf = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
+        let mut tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
 
         while block_offset_idx < total_blocks {
             let active = (total_blocks - block_offset_idx).min(INTERLEAVE_BLOCKS);
             let byte_start = block_offset_idx * XTS_BLOCK_LEN;
 
-            let mut buf = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
-            let mut tw_batch = [[0u8; XTS_BLOCK_LEN]; INTERLEAVE_BLOCKS];
-            for lane in 0..INTERLEAVE_BLOCKS {
+            for slot in &mut tw_batch {
+                *slot = tw;
+                gf128_mul_alpha(&mut tw);
+            }
+
+            if self.backend == Backend::Avx512Vaes && active == INTERLEAVE_BLOCKS {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+                {
+                    let chunk: &mut [u8; INTERLEAVE_BYTES] = (&mut data
+                        [byte_start..byte_start + INTERLEAVE_BYTES])
+                        .try_into()
+                        .expect("full 8-block chunk");
+                    // SAFETY: `Backend::Avx512Vaes` is only constructed when
+                    // `has_avx512_vaes()` returned `true`.
+                    unsafe {
+                        vaes::decrypt_8_in_place(&self.dec_data_rk, &tw_batch, chunk);
+                    }
+                    block_offset_idx += active;
+                    continue;
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
+                {
+                    unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
+                }
+            }
+
+            for (lane, slot) in buf.iter_mut().enumerate() {
                 if lane < active {
                     let s = byte_start + lane * XTS_BLOCK_LEN;
-                    buf[lane].copy_from_slice(&data[s..s + XTS_BLOCK_LEN]);
+                    slot.copy_from_slice(&data[s..s + XTS_BLOCK_LEN]);
+                } else {
+                    *slot = [0u8; XTS_BLOCK_LEN];
                 }
-                tw_batch[lane] = tw;
-                gf128_mul_alpha(&mut tw);
             }
 
             match self.backend {
@@ -449,7 +589,7 @@ impl XtsDualCheck {
                     }
                     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
                     {
-                        unreachable!("Avx512Vaes backend is only selectable on x86_64")
+                        unreachable!("Avx512Vaes backend is only selectable on SSE-enabled x86_64")
                     }
                 }
                 Backend::ScalarFallback => {
@@ -466,11 +606,11 @@ impl XtsDualCheck {
                 data[d..d + XTS_BLOCK_LEN].copy_from_slice(block);
             }
 
-            volatile_zeroize_blocks(&mut buf);
-            volatile_zeroize_blocks(&mut tw_batch);
             block_offset_idx += active;
         }
 
+        volatile_zeroize_blocks(&mut buf);
+        volatile_zeroize_blocks(&mut tw_batch);
         volatile_zeroize_bytes(&mut tw);
         Ok(())
     }
@@ -699,8 +839,10 @@ mod tests {
         );
     }
 
+    /// XTS-AES-256 analogue of IEEE P1619 Vector 1 (all-zero key/tweak/plaintext).
+    /// Matches `IO07` (`volume_crypto.rs`).
     #[test]
-    fn ieee_p1619_vector_10_all_zero() {
+    fn xts_aes_256_all_zero_vector_1_analogue() {
         let key = [0u8; XTS_KEY_LEN];
         let mut engine = XtsDualCheck::new(&key);
         let mut buf = [0u8; 32];
@@ -717,8 +859,10 @@ mod tests {
         assert_eq!(buf, [0u8; 32]);
     }
 
+    /// XTS-AES-256 analogue of IEEE P1619 Vector 2 (repeated byte key/tweak/plaintext).
+    /// Matches `IO07` (`volume_crypto.rs`).
     #[test]
-    fn ieee_p1619_vector_11() {
+    fn xts_aes_256_repeated_bytes_vector_2_analogue() {
         let mut key = [0u8; XTS_KEY_LEN];
         key[..32].fill(0x11);
         key[32..].fill(0x22);
@@ -739,6 +883,48 @@ mod tests {
             .decrypt_data_unit(0x33_3333_3333, &mut buf)
             .expect("decrypt");
         assert_eq!(buf, [0x44u8; 32]);
+    }
+
+    /// Official IEEE P1619-2007 Annex B Test Vector 10 (XTS-AES-256, 512 B,
+    /// data unit `0xff`, incrementing plaintext `0x00..=0xff` repeated twice).
+    #[test]
+    fn ieee_p1619_vector_10_real_512_bytes() {
+        let mut key = [0u8; XTS_KEY_LEN];
+        hex_decode_into(
+            "2718281828459045235360287471352662497757247093699959574966967627\
+             3141592653589793238462643383279502884197169399375105820974944592",
+            &mut key,
+        );
+        let mut expected = [0u8; 512];
+        hex_decode_into(
+            "1c3b3a102f770386e4836c99e370cf9bea00803f5e482357a4ae12d414a3e63b\
+             5d31e276f8fe4a8d66b317f9ac683f44680a86ac35adfc3345befecb4bb188fd\
+             5776926c49a3095eb108fd1098baec70aaa66999a72a82f27d848b21d4a741b0\
+             c5cd4d5fff9dac89aeba122961d03a757123e9870f8acf1000020887891429ca\
+             2a3e7a7d7df7b10355165c8b9a6d0a7de8b062c4500dc4cd120c0f7418dae3d0\
+             b5781c34803fa75421c790dfe1de1834f280d7667b327f6c8cd7557e12ac3a0f\
+             93ec05c52e0493ef31a12d3d9260f79a289d6a379bc70c50841473d1a8cc81ec\
+             583e9645e07b8d9670655ba5bbcfecc6dc3966380ad8fecb17b6ba02469a020a\
+             84e18e8f84252070c13e9f1f289be54fbc481457778f616015e1327a02b140f1\
+             505eb309326d68378f8374595c849d84f4c333ec4423885143cb47bd71c5edae\
+             9be69a2ffeceb1bec9de244fbe15992b11b77c040f12bd8f6a975a44a0f90c29\
+             a9abc3d4d893927284c58754cce294529f8614dcd2aba991925fedc4ae74ffac\
+             6e333b93eb4aff0479da9a410e4450e0dd7ae4c6e2910900575da401fc07059f\
+             645e8b7e9bfdef33943054ff84011493c27b3429eaedb4ed5376441a77ed4385\
+             1ad77f16f541dfd269d50d6a5f14fb0aab1cbb4c1550be97f7ab4066193c4caa\
+             773dad38014bd2092fa755c824bb5e54c4f36ffda9fcea70b9c6e693e148c151",
+            &mut expected,
+        );
+
+        let pt: [u8; 512] = core::array::from_fn(|i| (i & 0xff) as u8);
+        let mut buf = pt;
+        let mut engine = XtsDualCheck::new(&key);
+        let res = engine.encrypt_data_unit(0xff, &mut buf).expect("encrypt");
+        assert_eq!(res.blocks_verified, 32);
+        assert_eq!(buf, expected);
+
+        engine.decrypt_data_unit(0xff, &mut buf).expect("decrypt");
+        assert_eq!(buf, pt);
     }
 
     #[test]
@@ -979,27 +1165,137 @@ mod tests {
     }
 
     #[test]
+    fn decrypt_key_schedule_fault_is_caught_by_independent_encrypt_schedule() {
+        let key = sequential_key();
+        let mut engine = XtsDualCheck::new(&key);
+        // Flip a single bit in the independent inverse round-key schedule.
+        engine.dec_data_rk[7][3] ^= 0x04;
+        let mut buf = [0x7eu8; 8 * XTS_BLOCK_LEN];
+        let err = engine.encrypt_data_unit(123, &mut buf).unwrap_err();
+        assert_eq!(err, DualCheckError::Mismatch { block_offset: 0 });
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(engine.is_halted());
+        assert!(all_zero_rk(&engine.enc_data_rk));
+        assert!(all_zero_rk(&engine.dec_data_rk));
+        assert!(all_zero_rk(&engine.enc_tweak_rk));
+        assert!(all_zero_rk(&engine.ver_tweak_rk));
+    }
+
+    #[test]
+    fn tweak_fault_all_8_lanes_on_active_backend() {
+        let key = sequential_key();
+        // Exercise every lane 0..8 so both lower (mask0, 0..4) and upper
+        // (mask1, 4..8) ZMM halves are covered on AVX-512 hosts.
+        for bad_lane in 0..INTERLEAVE_BLOCKS {
+            let mut engine = XtsDualCheck::new(&key);
+            let mut buf: [u8; INTERLEAVE_BYTES] =
+                core::array::from_fn(|i| ((i * 7 + bad_lane) & 0xff) as u8);
+            let mut hook = |idx: usize, tw: &mut [u8; XTS_BLOCK_LEN]| {
+                if idx == bad_lane {
+                    tw[bad_lane] ^= 0x01;
+                }
+            };
+            let mut faults = TestFaults {
+                ct_hook: None,
+                tweak_hook: Some(&mut hook),
+            };
+            let err = engine
+                .encrypt_data_unit_inner(0x9999, &mut buf, &mut faults)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DualCheckError::Mismatch {
+                    block_offset: bad_lane * XTS_BLOCK_LEN
+                }
+            );
+            assert!(buf.iter().all(|&b| b == 0));
+            assert!(engine.is_halted());
+            assert!(all_zero_rk(&engine.enc_data_rk));
+            assert!(all_zero_rk(&engine.dec_data_rk));
+            assert!(all_zero_rk(&engine.enc_tweak_rk));
+            assert!(all_zero_rk(&engine.ver_tweak_rk));
+        }
+    }
+
+    #[test]
+    fn ciphertext_fault_on_active_backend_zeroizes_and_halts() {
+        let key = sequential_key();
+        for bad_lane in [2usize, 6usize] {
+            let mut engine = XtsDualCheck::new(&key);
+            let mut buf: [u8; INTERLEAVE_BYTES] =
+                core::array::from_fn(|i| ((i * 11 + 5) & 0xff) as u8);
+            let mut hook = |idx: usize, ct: &mut [u8; XTS_BLOCK_LEN]| {
+                if idx == bad_lane {
+                    ct[15] ^= 0x80;
+                }
+            };
+            let mut faults = TestFaults {
+                ct_hook: Some(&mut hook),
+                tweak_hook: None,
+            };
+            let err = engine
+                .encrypt_data_unit_inner(0x1234, &mut buf, &mut faults)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DualCheckError::Mismatch {
+                    block_offset: bad_lane * XTS_BLOCK_LEN
+                }
+            );
+            assert!(buf.iter().all(|&b| b == 0));
+            assert!(engine.is_halted());
+            assert!(all_zero_rk(&engine.enc_data_rk));
+            assert!(all_zero_rk(&engine.dec_data_rk));
+            assert!(all_zero_rk(&engine.enc_tweak_rk));
+            assert!(all_zero_rk(&engine.ver_tweak_rk));
+        }
+    }
+
+    #[test]
     fn avx512_vaes_symbol_compiles_and_matches_scalar_when_available() {
-        // Assert the x86_64 AVX-512F/VAES kernels compile and link cleanly even
+        // Assert all x86_64 AVX-512F/VAES kernels compile and link cleanly even
         // on hosts that lack those extensions.
         #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
         {
             type RoundKeys = [[u8; XTS_BLOCK_LEN]; AES256_ROUND_KEYS];
-            type Block8 = [[u8; XTS_BLOCK_LEN]; 8];
-            type Enc8Fn = unsafe fn(
+            type Block = [u8; XTS_BLOCK_LEN];
+            type Block8 = [Block; 8];
+            type EncBlockFn = unsafe fn(&RoundKeys, &mut Block);
+            type Enc8Fn = for<'a, 'b> unsafe fn(
                 &RoundKeys,
                 &RoundKeys,
                 &Block8,
                 &Block8,
                 &Block8,
                 &mut Block8,
+                Option<&'a mut (dyn FnMut(usize, &mut Block) + 'b)>,
+                usize,
+                usize,
+            ) -> Result<(), usize>;
+            type Enc8InPlaceFn = unsafe fn(
+                &RoundKeys,
+                &RoundKeys,
+                &mut [u8; 128],
+                &Block8,
+                &Block8,
             ) -> Result<(), usize>;
             type Dec8Fn = unsafe fn(&RoundKeys, &Block8, &mut Block8);
+            type Dec8InPlaceFn = unsafe fn(&RoundKeys, &Block8, &mut [u8; 128]);
+            let _enc_blk_fn: EncBlockFn = vaes::encrypt_block_vaes;
             let _enc_fn: Enc8Fn = vaes::encrypt_8_checked;
+            let _enc_ip_fn: Enc8InPlaceFn = vaes::encrypt_8_checked_in_place;
             let _dec_fn: Dec8Fn = vaes::decrypt_8;
+            let _dec_ip_fn: Dec8InPlaceFn = vaes::decrypt_8_in_place;
         }
 
         if !has_avx512_vaes() {
+            #[cfg(not(target_os = "none"))]
+            {
+                extern crate std;
+                if std::env::var("SKYUOS_REQUIRE_VAES").as_deref() == Ok("1") {
+                    panic!("SKYUOS_REQUIRE_VAES=1 set, but AVX-512F/VAES is unavailable");
+                }
+            }
             return;
         }
 
