@@ -231,7 +231,7 @@ pub enum HarvesterError {
         /// Missing upstream device identifier.
         device_id: u16,
     },
-    /// A configured [`VolumeExtent`] extends past the upstream device's capacity.
+    /// A configured [`crate::blk_backend::VolumeExtent`] extends past the upstream device's capacity.
     ExtentExceedsCapacity {
         /// Offending agent partition identifier.
         partition_id: u16,
@@ -252,7 +252,7 @@ pub enum HarvesterError {
         /// Duplicate agent partition identifier.
         partition_id: u16,
     },
-    /// Backend's [`VolumeExtent`] does not match the harvester's [`VolumeTable`].
+    /// Backend's [`crate::blk_backend::VolumeExtent`] does not match the harvester's [`VolumeTable`].
     VolumeMismatch {
         /// Agent partition ID with mismatched extent.
         partition_id: u16,
@@ -1397,6 +1397,13 @@ pub struct BlockHarvester<K: VolumeKeyTable> {
     in_flight_ops: BTreeMap<(u16, UpstreamReqId), InFlightOp>,
     carryover_ops: BTreeMap<u16, VecDeque<CarryoverOp>>,
     pending_device_ops: BTreeMap<u16, Vec<PlannedBatchItem>>,
+    /// Guest flushes deferred behind unsubmitted writes in `pending_device_ops`
+    /// or `carryover_ops` so no `FLUSH` can bypass an earlier write.
+    pending_flushes: BTreeMap<u16, VecDeque<PendingFlush>>,
+    /// FIFO submission `partition_gen` queues keyed by
+    /// `(device_id, partition_id, guest_handle.0)` so stale flush completions
+    /// cannot reuse a newer generation after `detach_partition`.
+    flush_waiter_gens: BTreeMap<(u16, u16, u64), VecDeque<u64>>,
     deferred_completions: Vec<DeferredCompletion>,
     /// Deduplicated per-partition `EVENT_IDX` notification bitmasks.
     pending_notifications: BTreeMap<u16, u32>,
@@ -1431,6 +1438,8 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             in_flight_ops: BTreeMap::new(),
             carryover_ops: BTreeMap::new(),
             pending_device_ops: BTreeMap::new(),
+            pending_flushes: BTreeMap::new(),
+            flush_waiter_gens: BTreeMap::new(),
             deferred_completions: Vec::new(),
             pending_notifications: BTreeMap::new(),
             poll_cursor: 0,
@@ -1441,7 +1450,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     }
 
     /// Registers an upstream [`UpstreamBlkDriver`] paired 1:1 with a fresh
-    /// [`DeviceFlushGroup`], validating that every configured [`VolumeExtent`]
+    /// [`DeviceFlushGroup`], validating that every configured [`crate::blk_backend::VolumeExtent`]
     /// on that device fits within `driver.capacity_sectors()`.
     pub fn add_device(&mut self, driver: UpstreamBlkDriver) -> Result<(), HarvesterError> {
         let device_id = driver.device_id();
@@ -1544,6 +1553,19 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
 
         if let Some(queue) = self.carryover_ops.remove(&partition_id) {
             dropped += queue.len();
+        }
+
+        let pf_keys: Vec<u16> = self.pending_flushes.keys().copied().collect();
+        for dev_id in pf_keys {
+            let Some(queue) = self.pending_flushes.get_mut(&dev_id) else {
+                continue;
+            };
+            let before = queue.len();
+            queue.retain(|fl| !(fl.partition_id == partition_id && fl.partition_gen <= old_gen));
+            dropped += before - queue.len();
+            if queue.is_empty() {
+                self.pending_flushes.remove(&dev_id);
+            }
         }
 
         let staging_view = frame.bounce_staging_view();
@@ -1712,6 +1734,51 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>()
+            + self
+                .pending_flushes
+                .values()
+                .map(VecDeque::len)
+                .sum::<usize>()
+    }
+
+    fn record_flush_waiter_gen(
+        &mut self,
+        device_id: u16,
+        partition_id: u16,
+        guest_handle: UpstreamHandle,
+        partition_gen: u64,
+    ) {
+        self.flush_waiter_gens
+            .entry((device_id, partition_id, guest_handle.0))
+            .or_default()
+            .push_back(partition_gen);
+    }
+
+    fn take_flush_waiter_gen(&mut self, device_id: u16, waiter: FlushWaiter) -> u64 {
+        let key = (device_id, waiter.agent_id, waiter.guest_handle.0);
+        let gen = if let Some(queue) = self.flush_waiter_gens.get_mut(&key) {
+            let popped = queue.pop_front();
+            if queue.is_empty() {
+                self.flush_waiter_gens.remove(&key);
+            }
+            popped
+        } else {
+            None
+        };
+        gen.unwrap_or_else(|| self.partition_generation(waiter.agent_id))
+    }
+
+    fn carryover_has_write_for_device(&self, device_id: u16) -> bool {
+        self.carryover_ops.values().any(|queue| {
+            queue.iter().any(|op| {
+                matches!(
+                    op,
+                    CarryoverOp::Write {
+                        device_id: op_dev, ..
+                    } if *op_dev == device_id
+                )
+            })
+        })
     }
 
     fn enqueue_notification(&mut self, partition_id: u16, event_mask: u32) {
@@ -1853,8 +1920,19 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 self.fail_planned_item(staging_view, item, UpstreamResult::IoError, completions);
             }
         }
+        if let Some(flushes) = self.pending_flushes.remove(&device_id) {
+            for fl in flushes {
+                completions.push(DeferredCompletion {
+                    partition_id: fl.partition_id,
+                    partition_gen: fl.partition_gen,
+                    guest_handle: fl.guest_handle,
+                    result: UpstreamResult::IoError,
+                    read_data: None,
+                });
+            }
+        }
         for fc in aborted_flushes {
-            let gen = self.partition_generation(fc.waiter.agent_id);
+            let gen = self.take_flush_waiter_gen(device_id, fc.waiter);
             completions.push(DeferredCompletion {
                 partition_id: fc.waiter.agent_id,
                 partition_gen: gen,
@@ -2031,6 +2109,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 || !self.deferred_completions.is_empty()
                 || !self.carryover_ops.is_empty()
                 || !self.pending_device_ops.is_empty()
+                || !self.pending_flushes.is_empty()
                 || self.devices.values().any(|slot| {
                     slot.driver.active_request_count() > 0
                         || slot.driver.pending_submit_count() > 0
@@ -2220,6 +2299,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         let mut device_flushes: BTreeMap<u16, Vec<PendingFlush>> = BTreeMap::new();
         let mut fatal_crypto_error: Option<VolumeCryptoError> = None;
         let mut deferred_notifs = Vec::new();
+        let mut carryover_failures: Vec<DeferredCompletion> = Vec::new();
         let n_backends = backends.len();
         let start_idx = if n_backends == 0 {
             0
@@ -2285,9 +2365,10 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                             len,
                         } => {
                             let volume_id = self.volume_id_for(partition_id);
-                            let enc_res: Result<(), VolumeCryptoError> = (|| {
-                                let cipher =
-                                    key_cache.get_or_derive(&mut self.crypto, volume_id)?;
+                            let enc_res: Result<(), Option<VolumeCryptoError>> = (|| {
+                                let cipher = key_cache
+                                    .get_or_derive(&mut self.crypto, volume_id)
+                                    .map_err(Some)?;
                                 if self.scratch.len() < VIRTIO_BLK_BLOCK_SIZE {
                                     self.scratch.resize_zeroed(VIRTIO_BLK_BLOCK_SIZE);
                                 }
@@ -2324,7 +2405,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                                                 [..VIRTIO_BLK_BLOCK_SIZE],
                                         )
                                     };
-                                    r?;
+                                    r.map_err(Some)?;
                                     if frame
                                         .bounce_staging_view()
                                         .write_bytes(
@@ -2333,15 +2414,9 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                                         )
                                         .is_err()
                                     {
-                                        self.scratch.zeroize_bytes();
-                                        let wipe = zeroize_staging(
-                                            frame.bounce_staging_view(),
-                                            staging_offset,
-                                            len_usize,
-                                        );
-                                        self.record_wipe(wipe);
-                                        let _ = self.staging_alloc.free(staging_offset, len_usize);
-                                        return Err(VolumeCryptoError::CryptoHalted);
+                                        // Wipe and free once in the outer error handler; do not
+                                        // treat a staging write failure as a global crypto halt.
+                                        return Err(None);
                                     }
                                     self.scratch.zeroize_bytes();
                                     off += VIRTIO_BLK_BLOCK_SIZE;
@@ -2350,7 +2425,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                             })(
                             );
 
-                            if let Err(err) = enc_res {
+                            if let Err(maybe_err) = enc_res {
                                 self.scratch.zeroize_bytes();
                                 let wipe = zeroize_staging(
                                     frame.bounce_staging_view(),
@@ -2359,15 +2434,24 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                                 );
                                 self.record_wipe(wipe);
                                 let _ = self.staging_alloc.free(staging_offset, len_usize);
-                                if matches!(
-                                    err,
-                                    VolumeCryptoError::DualCheckMismatch
-                                        | VolumeCryptoError::CryptoHalted
-                                ) {
-                                    key_cache.halt_and_zeroize();
-                                    fatal_crypto_error = Some(err);
-                                    break;
+                                if let Some(err) = maybe_err {
+                                    if matches!(
+                                        err,
+                                        VolumeCryptoError::DualCheckMismatch
+                                            | VolumeCryptoError::CryptoHalted
+                                    ) {
+                                        key_cache.halt_and_zeroize();
+                                        fatal_crypto_error = Some(err);
+                                        break;
+                                    }
                                 }
+                                carryover_failures.push(DeferredCompletion {
+                                    partition_id,
+                                    partition_gen,
+                                    guest_handle,
+                                    result: UpstreamResult::IoError,
+                                    read_data: None,
+                                });
                                 continue;
                             }
                             *agent_staging_used.entry(partition_id).or_insert(0) += len_usize;
@@ -2586,7 +2670,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             .saturating_add(report.flushes_enqueued as u64);
 
         // Step 5: Coalesce writes and submit chunks fitting upstream descriptor headroom.
-        let mut submit_failures: Vec<DeferredCompletion> = Vec::new();
+        let mut submit_failures: Vec<DeferredCompletion> = carryover_failures;
         let mut active_dev_ids: Vec<u16> = device_ops.keys().copied().collect();
         for &dev_id in self.pending_device_ops.keys() {
             if !active_dev_ids.contains(&dev_id) {
@@ -2665,9 +2749,11 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             self.submit_planned_chunk(device_id, frame, planned, &mut report, &mut submit_failures);
         }
 
-        // Step 6: Enqueue guest flushes after all sweep writes are tracked.
+        // Step 6: Append drained guest flushes to per-device pending queues, and
+        // enqueue into `flush_group` strictly after all earlier deferred writes
+        // for that device have been submitted and tracked via `track_write`.
         for (device_id, flushes) in device_flushes {
-            let Some(slot) = self.devices.get_mut(&device_id) else {
+            if !self.devices.contains_key(&device_id) {
                 for fl in flushes {
                     submit_failures.push(DeferredCompletion {
                         partition_id: fl.partition_id,
@@ -2678,10 +2764,46 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                     });
                 }
                 continue;
+            }
+            self.pending_flushes
+                .entry(device_id)
+                .or_default()
+                .extend(flushes);
+        }
+
+        let flush_dev_ids: Vec<u16> = self.pending_flushes.keys().copied().collect();
+        for device_id in flush_dev_ids {
+            let blocked_by_deferred_writes = self
+                .pending_device_ops
+                .get(&device_id)
+                .is_some_and(|v| !v.is_empty())
+                || self.carryover_has_write_for_device(device_id);
+            if blocked_by_deferred_writes {
+                report.backpressure_deferrals += 1;
+                self.stats.backpressure_deferrals =
+                    self.stats.backpressure_deferrals.saturating_add(1);
+                continue;
+            }
+            let Some(flushes) = self.pending_flushes.remove(&device_id) else {
+                continue;
             };
             for fl in flushes {
                 let waiter = FlushWaiter::new(fl.partition_id, fl.guest_handle);
-                if slot.flush_group.enqueue_flush(waiter).is_err() {
+                let enq_ok = self
+                    .devices
+                    .get_mut(&device_id)
+                    .expect("device verified present")
+                    .flush_group
+                    .enqueue_flush(waiter)
+                    .is_ok();
+                if enq_ok {
+                    self.record_flush_waiter_gen(
+                        device_id,
+                        fl.partition_id,
+                        fl.guest_handle,
+                        fl.partition_gen,
+                    );
+                } else {
                     submit_failures.push(DeferredCompletion {
                         partition_id: fl.partition_id,
                         partition_gen: fl.partition_gen,
@@ -2696,11 +2818,14 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         // Step 7: Issue at most one coalesced upstream FLUSH per ready device.
         let device_ids: Vec<u16> = self.devices.keys().copied().collect();
         for device_id in device_ids {
-            let slot = self
-                .devices
-                .get_mut(&device_id)
-                .expect("device_id from self.devices");
-            match slot.flush_group.try_issue_flush(&mut slot.driver, frame) {
+            let outcome = {
+                let slot = self
+                    .devices
+                    .get_mut(&device_id)
+                    .expect("device_id from self.devices");
+                slot.flush_group.try_issue_flush(&mut slot.driver, frame)
+            };
+            match outcome {
                 Ok(FlushIssueOutcome::NotReady) => {}
                 Ok(FlushIssueOutcome::Issued { .. }) => {
                     report.upstream_flushes_issued += 1;
@@ -2715,7 +2840,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                         .device_errors
                         .push((device_id, UpstreamBlkError::DeviceFailed(reason)));
                     for fc in completions {
-                        let gen = self.partition_generation(fc.waiter.agent_id);
+                        let gen = self.take_flush_waiter_gen(device_id, fc.waiter);
                         submit_failures.push(DeferredCompletion {
                             partition_id: fc.waiter.agent_id,
                             partition_gen: gen,
@@ -3003,17 +3128,20 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             }
         }
 
-        if let Some(slot) = self.devices.get_mut(&done.device_id) {
-            for fc in slot.flush_group.on_upstream_completion(done) {
-                let gen = self.partition_generation(fc.waiter.agent_id);
-                guest_comps.push(DeferredCompletion {
-                    partition_id: fc.waiter.agent_id,
-                    partition_gen: gen,
-                    guest_handle: fc.waiter.guest_handle,
-                    result: fc.result,
-                    read_data: None,
-                });
-            }
+        let flush_comps = self
+            .devices
+            .get_mut(&done.device_id)
+            .map(|slot| slot.flush_group.on_upstream_completion(done))
+            .unwrap_or_default();
+        for fc in flush_comps {
+            let gen = self.take_flush_waiter_gen(done.device_id, fc.waiter);
+            guest_comps.push(DeferredCompletion {
+                partition_id: fc.waiter.agent_id,
+                partition_gen: gen,
+                guest_handle: fc.waiter.guest_handle,
+                result: fc.result,
+                read_data: None,
+            });
         }
 
         if let Some(err) = fatal_crypto {
@@ -5420,6 +5548,354 @@ mod tests {
         assert!(!harvester
             .staging_alloc
             .free(harvester.staging_alloc.capacity, 4096));
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+    }
+
+    #[test]
+    fn detached_flush_completion_dropped_by_submission_gen() {
+        let ext1 = VolumeExtent::new(0, 0, 16).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1)]).unwrap();
+        let mut frame = MockP0Frame::with_arena_size(0, 1, ARENA_LEN).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+        let mut backends = vec![make_backend(1, ext1)];
+        let a1 = frame.clone_agent_arena(1).unwrap();
+        let mut g1 = MockGuest::new();
+
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+
+        // Generation 1 submits a FLUSH that is issued upstream immediately.
+        let (_hf_old, _sf_old) = g1.submit_flush(&a1);
+        let r1 = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(r1.upstream_flushes_issued, 1);
+        let d_flush_old = frame.submitted_bounce_io.pop().unwrap();
+        let old_gen = harvester.partition_generation(1);
+
+        // Detach partition 1 and recreate backend with same partition_id (handles restart at 1).
+        let _ = harvester.detach_partition(1, &frame);
+        assert_eq!(harvester.partition_generation(1), old_gen + 1);
+        backends[0].reset();
+        let mut g1_new = MockGuest::new();
+        a1.store_u16_release(VIRTIO_BLK_RING.offset + VRING_AVAIL_IDX_OFFSET, 0)
+            .unwrap();
+        a1.store_u16_release(VIRTIO_BLK_RING.offset + VRING_USED_IDX_OFFSET, 0)
+            .unwrap();
+        // Submit a new write in generation 2 using handle 1 (same handle as detached flush!).
+        let (hw_new, sw_new) = g1_new.submit_write(&a1, 0, &vec![0x42; 4096]);
+
+        // Stale upstream FLUSH completion from generation 1 arrives on the same sweep.
+        complete_ok(&mut frame, d_flush_old);
+        let r2 = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(
+            r2.guest_completions, 0,
+            "stale flush completion must NOT be delivered to recreated partition"
+        );
+        assert_eq!(harvester.deferred_completion_count(), 0);
+        assert!(harvester.stats().stale_completions >= 1);
+        assert!(g1_new.pop_used_status(&a1, sw_new).is_none());
+
+        // Generation 2's write completes cleanly with OK.
+        let d_write_new = frame.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame, d_write_new);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(
+            g1_new.pop_used_status(&a1, sw_new),
+            Some((hw_new, 1, VIRTIO_BLK_S_OK))
+        );
+    }
+
+    #[test]
+    fn flush_waits_behind_deferred_pending_writes() {
+        let ext1 = VolumeExtent::new(0, 0, 32).unwrap();
+        let ext2 = VolumeExtent::new(0, 32, 32).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut frame3 = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        frame3
+            .set_bounce_staging(BounceStagingRange::new(0x2000, 8192).unwrap())
+            .unwrap();
+        let c1 = frame3.clone_agent_arena(1).unwrap();
+        let c2 = frame3.clone_agent_arena(2).unwrap();
+        let mut backends3 = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let mut gc1 = MockGuest::new();
+        let mut gc2 = MockGuest::new();
+        let mut h3 = BlockHarvester::new(
+            VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap(),
+            make_crypto(),
+            HarvesterConfig {
+                per_agent_staging_quota: Some(8192),
+                ..HarvesterConfig::default()
+            },
+        )
+        .unwrap();
+        h3.add_device(make_driver(0, 128)).unwrap();
+
+        // Sweep 1: Agent 1 holds 4 KiB staging with a read.
+        let (hr_hold, _, sr_hold) = gc1.submit_read(&c1, 0, 4096);
+        h3.harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        let dr_hold = frame3.submitted_bounce_io.pop().unwrap();
+
+        // Sweep 2: Agent 1 submits an 8 KiB write -> enters carryover_ops (doesn't fit in 4 KiB).
+        let (hw_co, sw_co) = gc1.submit_write(&c1, 8, &vec![0xAA; 8192]);
+        h3.harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        assert_eq!(h3.carryover_op_count(), 1);
+
+        // Sweep 3: Agent 2 submits a Flush on the SAME device 0 while Agent 1's write
+        // is already in carryover_ops -> MUST defer behind Agent 1's carryover write.
+        let (hf_wait, sf_wait) = gc2.submit_flush(&c2);
+        let r2 = h3
+            .harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        assert_eq!(
+            r2.upstream_flushes_issued, 0,
+            "flush must wait behind carryover write"
+        );
+        assert!(h3.pending_flushes.contains_key(&0));
+        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+
+        // Complete hold read -> Sweep 4 promotes & submits Agent 1's 8 KiB write and enqueues Flush
+        // behind it (still 0 upstream FLUSHes issued).
+        complete_ok(&mut frame3, dr_hold);
+        let r3 = h3
+            .harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        assert_eq!(r3.writes_staged, 1);
+        assert_eq!(r3.upstream_flushes_issued, 0);
+        assert!(!h3.pending_flushes.contains_key(&0));
+        assert_eq!(h3.flush_group(0).unwrap().total_waiter_count(), 1);
+        assert_eq!(
+            gc1.pop_used_status(&c1, sr_hold),
+            Some((hr_hold, 4097, VIRTIO_BLK_S_OK))
+        );
+        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+
+        // Complete Agent 1's 8 KiB write -> Sweep 5 issues exactly 1 upstream FLUSH.
+        let dw_co = frame3.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame3, dw_co);
+        let r4 = h3
+            .harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        assert_eq!(r4.upstream_flushes_issued, 1);
+        assert_eq!(
+            gc1.pop_used_status(&c1, sw_co),
+            Some((hw_co, 1, VIRTIO_BLK_S_OK))
+        );
+        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+
+        // Complete upstream FLUSH -> Sweep 6 completes Agent 2's Flush OK.
+        let d_fl = frame3.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame3, d_fl);
+        h3.harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+            .unwrap();
+        assert_eq!(
+            gc2.pop_used_status(&c2, sf_wait),
+            Some((hf_wait, 1, VIRTIO_BLK_S_OK))
+        );
+    }
+
+    struct FailNonZeroStagingWrite {
+        inner: MockArenaView,
+        fail: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+    }
+
+    impl UntypedSliceOps for FailNonZeroStagingWrite {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+            self.inner.read_bytes(offset, dst)
+        }
+        fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), FrameError> {
+            if self.fail.load(core::sync::atomic::Ordering::Relaxed) && src.iter().any(|&b| b != 0)
+            {
+                return Err(FrameError::InvalidState);
+            }
+            self.inner.write_bytes(offset, src)
+        }
+        fn load_u16_acquire(&self, offset: usize) -> Result<u16, FrameError> {
+            self.inner.load_u16_acquire(offset)
+        }
+        fn store_u16_release(&self, offset: usize, value: u16) -> Result<(), FrameError> {
+            self.inner.store_u16_release(offset, value)
+        }
+        fn load_u32_acquire(&self, offset: usize) -> Result<u32, FrameError> {
+            self.inner.load_u32_acquire(offset)
+        }
+        fn store_u32_release(&self, offset: usize, value: u32) -> Result<(), FrameError> {
+            self.inner.store_u32_release(offset, value)
+        }
+        fn fence_seq_cst(&self) {
+            self.inner.fence_seq_cst();
+        }
+    }
+
+    struct FailStagingWriteFrame {
+        inner: MockP0Frame,
+        staging: FailNonZeroStagingWrite,
+    }
+
+    impl P0Frame for FailStagingWriteFrame {
+        type ArenaView = MockArenaView;
+        type StagingView = FailNonZeroStagingWrite;
+
+        fn worker_id(&self) -> u16 {
+            self.inner.worker_id()
+        }
+        fn agent_count(&self) -> u16 {
+            self.inner.agent_count()
+        }
+        fn agent_ids(&self) -> &[u16] {
+            self.inner.agent_ids()
+        }
+        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
+            self.inner.agent_arena(partition_id)
+        }
+        fn bounce_staging_range(&self) -> BounceStagingRange {
+            self.inner.bounce_staging_range()
+        }
+        fn bounce_staging_view(&self) -> &Self::StagingView {
+            &self.staging
+        }
+        fn take_pending_events(&mut self) -> u32 {
+            self.inner.take_pending_events()
+        }
+        fn set_poll_active(&mut self, active: bool) {
+            self.inner.set_poll_active(active);
+        }
+        fn inject_agent_event(
+            &mut self,
+            target_partition: u16,
+            event_mask: u32,
+        ) -> Result<(), FrameError> {
+            self.inner.inject_agent_event(target_partition, event_mask)
+        }
+        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
+            self.inner.submit_bounce_io(descs)
+        }
+        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+            self.inner.poll_bounce_io(out)
+        }
+        fn poll_snap_commit_acks(
+            &mut self,
+            out: &mut [SnapCommitAckNotice],
+        ) -> Result<u16, FrameError> {
+            self.inner.poll_snap_commit_acks(out)
+        }
+        fn request_attestation(
+            &mut self,
+            req: &AttestationReq,
+            resp_buf: &mut [u8],
+        ) -> Result<usize, FrameError> {
+            self.inner.request_attestation(req, resp_buf)
+        }
+        fn partition_control(
+            &mut self,
+            target_partition: u16,
+            op: PartitionOp,
+            arg: Option<&PartitionLoadSpec>,
+        ) -> Result<u64, FrameError> {
+            self.inner.partition_control(target_partition, op, arg)
+        }
+        fn poll_or_halt(&mut self) {
+            self.inner.poll_or_halt();
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns);
+        }
+        #[cfg(feature = "test-console")]
+        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<usize, FrameError> {
+            self.inner.console_write(agent_id, bytes)
+        }
+    }
+
+    #[test]
+    fn carryover_staging_write_error_does_not_halt_healthy_tenants() {
+        let ext1 = VolumeExtent::new(0, 0, 32).unwrap();
+        let ext2 = VolumeExtent::new(1, 0, 32).unwrap();
+        let table = VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap();
+        let mut base = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        base.set_bounce_staging(BounceStagingRange::new(0x2000, 12288).unwrap())
+            .unwrap();
+        let a1 = base.clone_agent_arena(1).unwrap();
+        let a2 = base.clone_agent_arena(2).unwrap();
+        let fail_flag = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let staging_view = FailNonZeroStagingWrite {
+            inner: base.bounce_staging_view().clone(),
+            fail: fail_flag.clone(),
+        };
+        let mut frame = FailStagingWriteFrame {
+            inner: base,
+            staging: staging_view,
+        };
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut backends = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let mut g1 = MockGuest::new();
+        let mut g2 = MockGuest::new();
+
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+
+        // Sweep 1: Agent 1 holds 8 KiB staging with a read (leaving only 4 KiB free).
+        let (hr1, _, sr1) = g1.submit_read(&a1, 0, 8192);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        let dr1 = frame.inner.submitted_bounce_io.pop().unwrap();
+
+        // Sweep 2: Agent 2 submits an 8 KiB write -> enters carryover_ops.
+        let (hw2, sw2) = g2.submit_write(&a2, 0, &vec![0x77; 8192]);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.carryover_op_count(), 1);
+
+        // Complete Agent 1's read, arm non-zero staging write failure, and enqueue a healthy read.
+        complete_ok(&mut frame.inner, dr1);
+        let (hr_ok, _, sr_ok) = g1.submit_read(&a1, 8, 4096);
+        fail_flag.store(true, core::sync::atomic::Ordering::Relaxed);
+
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .expect("staging write error during carryover must not halt crypto globally");
+        assert!(!harvester.is_halted());
+        assert!(!harvester.crypto().is_halted());
+        assert_eq!(harvester.carryover_op_count(), 0);
+        // Agent 2's failed carryover write completes cleanly with IOERR (no leak, no double-free).
+        assert_eq!(
+            g2.pop_used_status(&a2, sw2),
+            Some((hw2, 1, VIRTIO_BLK_S_IOERR))
+        );
+        // Healthy Agent 1 read was still submitted and completes with OK.
+        let dr_ok = frame.inner.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame.inner, dr_ok);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        // Pop the earlier hr1 completion first, then verify hr_ok completed OK.
+        assert_eq!(
+            g1.pop_used_status(&a1, sr1),
+            Some((hr1, 8193, VIRTIO_BLK_S_OK))
+        );
+        assert_eq!(
+            g1.pop_used_status(&a1, sr_ok),
+            Some((hr_ok, 4097, VIRTIO_BLK_S_OK))
+        );
         assert_eq!(
             harvester.staging_alloc.total_free_bytes(),
             harvester.staging_alloc.capacity
