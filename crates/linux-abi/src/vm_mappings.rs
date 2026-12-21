@@ -1703,9 +1703,33 @@ impl VmMapSet {
 
             if right_idx < pages.len() {
                 let right_pages = pages.split_off(right_idx);
-                let right_backing = vma
-                    .file_backing
-                    .and_then(|b| b.checked_advance(right_start - vma.start));
+                let right_backing = match vma.file_backing {
+                    Some(b) => match b.checked_advance(right_start - vma.start) {
+                        Some(adv) => Some(adv),
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(Errno::EOVERFLOW);
+                            }
+                            self.mappings.insert(
+                                vma.start,
+                                VmMapping {
+                                    start: vma.start,
+                                    end: vma.end,
+                                    prot: vma.prot,
+                                    flags: vma.flags,
+                                    file_backing: vma.file_backing,
+                                    pages: {
+                                        let mut restored = pages;
+                                        restored.extend(right_pages);
+                                        restored
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -1863,9 +1887,10 @@ impl VmMapSet {
 
             if right_idx < pages.len() {
                 let right_pages = pages.split_off(right_idx);
-                let right_backing = vma
-                    .file_backing
-                    .and_then(|b| b.checked_advance(right_start - vma.start));
+                let right_backing = vma.file_backing.map(|b| {
+                    debug_assert!(b.checked_advance(right_start - vma.start).is_some());
+                    b.checked_advance(right_start - vma.start).unwrap_or(b)
+                });
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -1881,9 +1906,10 @@ impl VmMapSet {
 
             let mid_pages = pages.split_off(left_idx);
             if !mid_pages.is_empty() {
-                let mid_backing = vma
-                    .file_backing
-                    .and_then(|b| b.checked_advance(left_end - vma.start));
+                let mid_backing = vma.file_backing.map(|b| {
+                    debug_assert!(b.checked_advance(left_end - vma.start).is_some());
+                    b.checked_advance(left_end - vma.start).unwrap_or(b)
+                });
                 self.mappings.insert(
                     left_end,
                     VmMapping {
