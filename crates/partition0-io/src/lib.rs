@@ -11,6 +11,7 @@ pub mod coordinator;
 pub mod device_ring;
 pub mod flush_group;
 pub mod gro_receive;
+pub mod harvester;
 pub mod identity;
 pub mod mock_kms;
 pub mod net_backend;
@@ -53,6 +54,10 @@ pub use gro_receive::{
     DEFAULT_GRO_MAX_AGE_NS, DEFAULT_GRO_MAX_FLOWS, DEFAULT_GRO_MAX_FLOWS_PER_AGENT,
     DEFAULT_GRO_MAX_SEGMENTS, MAX_GRO_PACKET_BYTES, MIN_GRO_PACKET_BYTES, TCP_FLAG_ACK,
     TCP_FLAG_ECE, TCP_FLAG_URG,
+};
+pub use harvester::{
+    BlkBackendPollOps, BlockHarvester, HarvesterConfig, HarvesterError, HarvesterStats,
+    SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,

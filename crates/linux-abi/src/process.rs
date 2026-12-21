@@ -847,7 +847,7 @@ pub(crate) fn write_user_bytes_with_cow<S: VmSpaceOps>(
     space.copy_to_user(asid, addr, bytes).map_err(Errno::from)
 }
 
-fn write_user_u32_with_cow<S: VmSpaceOps>(
+pub(crate) fn write_user_u32_with_cow<S: VmSpaceOps>(
     space: &mut S,
     alloc: &mut FrameAllocator,
     vmas: &mut VmMapSet,

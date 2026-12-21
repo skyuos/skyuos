@@ -335,11 +335,11 @@ fn walk_user_leaf_pte<M: PageTableMemory>(
     use crate::page_table::{pd_index, pdpt_index, pml4_index};
 
     let pml4e = PageTableEntry(mem.read_entry(root_hpa, pml4_index(vaddr)));
-    if !pml4e.is_present() || !pml4e.is_user() || pml4e.is_huge() {
+    if !pml4e.is_present() || !pml4e.is_user() || !pml4e.is_writable() || pml4e.is_huge() {
         return None;
     }
     let pdpte = PageTableEntry(mem.read_entry(pml4e.addr(), pdpt_index(vaddr)));
-    if !pdpte.is_present() || !pdpte.is_user() || pdpte.is_huge() {
+    if !pdpte.is_present() || !pdpte.is_user() || !pdpte.is_writable() || pdpte.is_huge() {
         return None;
     }
     let pde = PageTableEntry(mem.read_entry(pdpte.addr(), pd_index(vaddr)));
@@ -348,6 +348,9 @@ fn walk_user_leaf_pte<M: PageTableMemory>(
     }
     if (pde.0 & PTE_HUGE) != 0 {
         return Some(pde);
+    }
+    if !pde.is_writable() {
+        return None;
     }
     let pte = PageTableEntry(mem.read_entry(pde.addr(), pt_index(vaddr)));
     if !pte.is_present() || !pte.is_user() {
@@ -1831,6 +1834,35 @@ mod tests {
             verify_vcpu_shared_state_mapping(&mem, sup_root, &p0, 0x20_0040),
             Err(EventsError::SharedStateMappingMismatch { .. })
         ));
+
+        // Read-only intermediate entries (PML4E / PDPTE / non-huge PDE) rejected.
+        for level in 0..3 {
+            let ro_mid = mem.alloc_zeroed_frame().unwrap();
+            PageTableRoot::map_4k(&mut mem, ro_mid, 0x3000, agent.hpa.base + 0x3000, rw).unwrap();
+            let pdpt = PageTableEntry(mem.read_entry(ro_mid, 0)).addr();
+            let pd = PageTableEntry(mem.read_entry(pdpt, 0)).addr();
+            match level {
+                0 => {
+                    let e = mem.read_entry(ro_mid, 0) & !PTE_WRITABLE;
+                    mem.write_entry(ro_mid, 0, e);
+                }
+                1 => {
+                    let e = mem.read_entry(pdpt, 0) & !PTE_WRITABLE;
+                    mem.write_entry(pdpt, 0, e);
+                }
+                _ => {
+                    let e = mem.read_entry(pd, 0) & !PTE_WRITABLE;
+                    mem.write_entry(pd, 0, e);
+                }
+            }
+            assert!(
+                matches!(
+                    verify_vcpu_shared_state_mapping(&mem, ro_mid, &agent, 0x3040),
+                    Err(EventsError::SharedStateMappingMismatch { .. })
+                ),
+                "expected read-only intermediate level {level} to be rejected"
+            );
+        }
     }
 
     // -- Tests: event mask / pending / poll_active semantics --

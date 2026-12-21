@@ -523,13 +523,23 @@ impl SendHoldTable {
         None
     }
 
-    /// Creates a new volatile send hold pinning `root_bp` at `hold_txg`.
-    ///
-    /// Rejects creating a hold when [`MAX_SEND_HOLDS`] are already active
-    /// ([`HoldError::TooManyHolds`]), when `hold_txg == Txg::ZERO` or
-    /// `root_bp.birth_txg > hold_txg`, or when `root_bp` is a non-canonical
-    /// hole pointer.
-    pub fn create_hold(&mut self, hold_txg: Txg, root_bp: BlkPtr) -> Result<u64, HoldError> {
+    /// Seeds `next_hold_id` before any holds are created (for example, from a
+    /// per-boot TXG or nonce so stale pre-restart `SnapRelease` messages cannot
+    /// match live holds). Rejects `0` or non-empty tables.
+    pub fn seed_next_hold_id(&mut self, next_hold_id: u64) -> Result<(), HoldError> {
+        if !self.holds.is_empty() || next_hold_id == 0 {
+            return Err(HoldError::InvalidHoldTxg {
+                hold_txg: Txg::new(next_hold_id),
+                root_birth_txg: Txg::ZERO,
+            });
+        }
+        self.next_hold_id = next_hold_id;
+        Ok(())
+    }
+
+    /// Pre-validates that [`Self::create_hold`] will succeed for `(hold_txg, root_bp)`
+    /// without mutating the table.
+    pub fn can_create_hold(&self, hold_txg: Txg, root_bp: BlkPtr) -> Result<(), HoldError> {
         if self.holds.len() >= MAX_SEND_HOLDS {
             return Err(HoldError::TooManyHolds {
                 max: MAX_SEND_HOLDS,
@@ -544,10 +554,23 @@ impl SendHoldTable {
                 root_birth_txg: root_bp.birth_txg,
             });
         }
+        self.next_hold_id
+            .checked_add(1)
+            .ok_or(HoldError::IdOverflow)?;
+        Ok(())
+    }
+
+    /// Creates a new volatile send hold pinning `root_bp` at `hold_txg`.
+    ///
+    /// Rejects creating a hold when [`MAX_SEND_HOLDS`] are already active
+    /// ([`HoldError::TooManyHolds`]), when `hold_txg == Txg::ZERO` or
+    /// `root_bp.birth_txg > hold_txg`, or when `root_bp` is a non-canonical
+    /// hole pointer.
+    pub fn create_hold(&mut self, hold_txg: Txg, root_bp: BlkPtr) -> Result<u64, HoldError> {
+        self.can_create_hold(hold_txg, root_bp)?;
 
         let hold_id = self.next_hold_id;
-        let next_id = hold_id.checked_add(1).ok_or(HoldError::IdOverflow)?;
-        self.next_hold_id = next_id;
+        self.next_hold_id = hold_id + 1;
 
         let pos = self
             .holds
