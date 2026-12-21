@@ -60,6 +60,8 @@ pub enum Errno {
     ENOSYS = 38,
     /// Directory not empty.
     ENOTEMPTY = 39,
+    /// Too many symbolic links encountered.
+    ELOOP = 40,
     /// Value too large for defined data type.
     EOVERFLOW = 75,
     /// Socket operation on non-socket.

@@ -16,7 +16,7 @@ use hv_abi::{ProtFlags, PAGE_SIZE};
 use crate::errno::Errno;
 use crate::fd_table::{
     FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_CLOEXEC,
-    O_DIRECTORY, O_NONBLOCK, O_TRUNC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_TRUNC,
 };
 use crate::file_syscalls::{
     encode_dirent64, FsContext, LinuxStat, Statx, StatxTimestamp, AT_EMPTY_PATH, DT_DIR, DT_LNK,
@@ -141,64 +141,114 @@ pub const fn makedev(major: u32, minor: u32) -> u64 {
 // Entropy / getrandom (318)
 // ---------------------------------------------------------------------------
 
-/// Entropy provider backing `getrandom(2)`, `/dev/urandom`, and `/dev/random`.
-///
-/// Production builds **must** inject an implementation seeded from hardware entropy
-/// (`RDRAND`/`RDSEED`, hypervisor attestation/boot seed, or equivalent CSPRNG).
-pub trait EntropySource {
-    /// Fills `dst` with random bytes.
+/// Requested blocking behavior passed to [`EntropySource::fill_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EntropyMode {
+    /// Blocking request (`getrandom(0)`, `getrandom(GRND_RANDOM)`, blocking `/dev/random`).
     ///
-    /// When `nonblock` is `true` and the entropy pool is not yet seeded/ready,
-    /// returns `Err(Errno::EAGAIN)`.
-    fn fill_bytes(&mut self, dst: &mut [u8], nonblock: bool) -> Result<(), Errno>;
+    /// Returns [`EntropyError::WouldBlock`] when the pool is not yet seeded so a scheduler-backed
+    /// dispatcher can park the calling task instead of returning predictable bytes.
+    Block,
+    /// Non-blocking request (`GRND_NONBLOCK`, `O_NONBLOCK` on `/dev/random`).
+    ///
+    /// Returns [`EntropyError::WouldBlock`] (mapped to [`Errno::EAGAIN`]) when not ready.
+    NonBlock,
+    /// Best-effort non-blocking request (`GRND_INSECURE`, `/dev/urandom`).
+    ///
+    /// Must never block; returns bytes from the best available source state.
+    Insecure,
 }
 
-/// Deterministic ChaCha20-based [`EntropySource`] intended **only** for unit tests
-/// and explicit fallback bring-up environments.
+/// Error returned by [`EntropySource::fill_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EntropyError {
+    /// Entropy pool is not ready yet; callers should park (`Block`) or return `EAGAIN` (`NonBlock`).
+    WouldBlock,
+    /// Concrete kernel error mapped directly to Linux `errno`.
+    Errno(Errno),
+}
+
+impl From<EntropyError> for Errno {
+    fn from(err: EntropyError) -> Self {
+        match err {
+            EntropyError::WouldBlock => Self::EAGAIN,
+            EntropyError::Errno(errno) => errno,
+        }
+    }
+}
+
+/// Entropy provider backing `getrandom(2)`, `/dev/urandom`, `/dev/random`, and boot ID generation.
 ///
-/// **Security note:** This provider is **not** seeded with hardware entropy and MUST
-/// NOT be used in production confidential VMs. Production kernels must inject a
-/// hardware-seeded [`EntropySource`] (e.g., via `RDRAND`/`RDSEED` or boot seed).
+/// **No production entropy source ships in `linux-abi`.** Production builds (`LX18`/`LX30`)
+/// **must** inject an implementation seeded from hardware entropy (`RDSEED` with retry, `RDRAND`
+/// fallback, or attested boot seed) feeding a CSPRNG/DRNG with key erasure and calling
+/// [`EntropySource::reseed`] on snapshot/checkpoint restore.
+pub trait EntropySource {
+    /// Fills `dst` with random bytes under `mode`.
+    fn fill_bytes(&mut self, dst: &mut [u8], mode: EntropyMode) -> Result<(), EntropyError>;
+
+    /// Reseeds the generator (required on checkpoint/snapshot restore to prevent stream replay).
+    fn reseed(&mut self, _seed: [u8; 32]) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Generates an RFC 4122 version-4 UUID suitable for `/proc/sys/kernel/random/boot_id`.
+pub fn generate_boot_id<E: EntropySource>(entropy: &mut E) -> Result<[u8; 16], Errno> {
+    let mut id = [0u8; 16];
+    entropy
+        .fill_bytes(&mut id, EntropyMode::Insecure)
+        .map_err(Errno::from)?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Ok(id)
+}
+
+/// Test-only deterministic ChaCha20-based [`EntropySource`].
+///
+/// Gated behind `#[cfg(test)]` with no `Default` impl and mandatory non-zero seeding so it cannot
+/// be instantiated accidentally in production builds.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeterministicEntropySource {
+pub(crate) struct DeterministicEntropySource {
     key: [u32; 8],
     counter: u64,
     ready: bool,
 }
 
+#[cfg(test)]
 impl DeterministicEntropySource {
-    /// Creates a deterministic test/fallback generator from a 32-byte seed.
-    pub fn from_seed(seed: [u8; 32]) -> Self {
+    /// Creates a deterministic test generator from an explicit non-zero 32-byte seed.
+    pub(crate) fn from_seed(seed: [u8; 32]) -> Result<Self, Errno> {
+        if seed.iter().all(|&b| b == 0) {
+            return Err(Errno::EINVAL);
+        }
         let mut key = [0u32; 8];
         let (chunks, _) = seed.as_chunks::<4>();
         for (slot, chunk) in key.iter_mut().zip(chunks) {
             *slot = u32::from_le_bytes(*chunk);
         }
-        Self {
+        Ok(Self {
             key,
             counter: 1,
             ready: true,
-        }
+        })
     }
 
-    /// Creates a deterministic test/fallback generator from a 64-bit seed.
-    pub fn from_u64(seed: u64) -> Self {
+    /// Creates a deterministic test generator from an explicit non-zero 64-bit seed.
+    pub(crate) fn from_u64(seed: u64) -> Self {
+        assert_ne!(seed, 0, "test seed must be non-zero");
         let mut key_bytes = [0u8; 32];
         key_bytes[0..8].copy_from_slice(&seed.to_le_bytes());
         key_bytes[8..16].copy_from_slice(&seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
         key_bytes[16..24].copy_from_slice(&seed.rotate_left(17).to_le_bytes());
         key_bytes[24..32].copy_from_slice(&(!seed).to_le_bytes());
-        Self::from_seed(key_bytes)
+        Self::from_seed(key_bytes).expect("non-zero u64 seed produces non-zero key")
     }
 
-    /// Marks whether the entropy pool reports ready (controls `GRND_NONBLOCK` -> `EAGAIN`).
-    pub fn set_ready(&mut self, ready: bool) {
+    /// Marks whether the entropy pool reports ready (`Block`/`NonBlock` return `WouldBlock` when false).
+    pub(crate) fn set_ready(&mut self, ready: bool) {
         self.ready = ready;
-    }
-
-    /// Returns whether the entropy pool currently reports ready.
-    pub const fn is_ready(&self) -> bool {
-        self.ready
     }
 
     #[inline]
@@ -266,16 +316,20 @@ impl DeterministicEntropySource {
     }
 }
 
-impl Default for DeterministicEntropySource {
-    fn default() -> Self {
-        Self::from_u64(0x534B_5955_4F53_0001)
+#[cfg(test)]
+impl Drop for DeterministicEntropySource {
+    fn drop(&mut self) {
+        self.key.fill(0);
+        self.counter = 0;
+        self.ready = false;
     }
 }
 
+#[cfg(test)]
 impl EntropySource for DeterministicEntropySource {
-    fn fill_bytes(&mut self, dst: &mut [u8], nonblock: bool) -> Result<(), Errno> {
-        if !self.ready && nonblock {
-            return Err(Errno::EAGAIN);
+    fn fill_bytes(&mut self, dst: &mut [u8], mode: EntropyMode) -> Result<(), EntropyError> {
+        if !self.ready && !matches!(mode, EntropyMode::Insecure) {
+            return Err(EntropyError::WouldBlock);
         }
         let mut written = 0usize;
         while written < dst.len() {
@@ -286,9 +340,25 @@ impl EntropySource for DeterministicEntropySource {
         }
         Ok(())
     }
+
+    fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno> {
+        if seed.iter().all(|&b| b == 0) {
+            return Err(Errno::EINVAL);
+        }
+        let (chunks, _) = seed.as_chunks::<4>();
+        for (slot, chunk) in self.key.iter_mut().zip(chunks) {
+            *slot ^= u32::from_le_bytes(*chunk);
+        }
+        self.counter = self.counter.wrapping_add(1);
+        self.ready = true;
+        Ok(())
+    }
 }
 
 /// Validates `getrandom(2)` flags, rejecting unknown bits and `GRND_RANDOM | GRND_INSECURE`.
+///
+/// `GRND_RANDOM` is accepted for Linux ABI compatibility; implementations may route it to a
+/// dedicated pool or share the primary CSPRNG pool matching modern Linux `random.c`.
 pub const fn validate_getrandom_flags(flags: u32) -> Result<(), Errno> {
     if (flags & !GRND_VALID_FLAGS) != 0 {
         return Err(Errno::EINVAL);
@@ -297,6 +367,81 @@ pub const fn validate_getrandom_flags(flags: u32) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     Ok(())
+}
+
+/// Converts validated `getrandom(2)` flags to an [`EntropyMode`].
+pub const fn getrandom_entropy_mode(flags: u32) -> EntropyMode {
+    if (flags & GRND_INSECURE) != 0 {
+        EntropyMode::Insecure
+    } else if (flags & GRND_NONBLOCK) != 0 {
+        EntropyMode::NonBlock
+    } else {
+        EntropyMode::Block
+    }
+}
+
+/// Shared bounded streaming helper used by `getrandom`, `/dev/zero`, `/dev/random`, and
+/// `/dev/urandom`.
+///
+/// Streams in [`GETRANDOM_CHUNK_SIZE`] (4 KiB) chunks, runs cooperative preemption points every
+/// [`PREEMPT_COPY_CHUNK`] (64 KiB) bytes (unmasking, draining, invoking `on_preempt_point`, and
+/// unconditionally re-masking guest events), always scrubs the scratch buffer before returning,
+/// and returns `Ok(copied as u64)` if a later chunk fails after at least one chunk was committed.
+fn stream_to_user_with_preempt<F, G, P>(
+    frame: &mut F,
+    asid: u16,
+    user_buf: u64,
+    len: usize,
+    scrub_scratch: bool,
+    mut fill: G,
+    mut on_preempt_point: P,
+) -> Result<u64, Errno>
+where
+    F: VerifiedFrame,
+    G: FnMut(&mut [u8]) -> Result<(), Errno>,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+{
+    let target = len.min(GETRANDOM_MAX_LEN);
+    validate_user_range(user_buf, target)?;
+    if target == 0 {
+        return Ok(0);
+    }
+
+    let mut chunk = [0u8; GETRANDOM_CHUNK_SIZE];
+    let mut copied = 0usize;
+    let mut next_preempt = PREEMPT_COPY_CHUNK;
+
+    let result = (|| -> Result<u64, Errno> {
+        while copied < target {
+            if copied >= next_preempt {
+                frame.set_events_masked(false);
+                let events = frame.take_pending_events();
+                let res = on_preempt_point(frame, events);
+                frame.set_events_masked(true);
+                res?;
+                next_preempt = copied.saturating_add(PREEMPT_COPY_CHUNK);
+            }
+
+            let step = (target - copied).min(chunk.len());
+            fill(&mut chunk[..step])?;
+            let va = user_buf.checked_add(copied as u64).ok_or(Errno::EFAULT)?;
+            frame
+                .user_space_mut()
+                .copy_to_user(asid, va, &chunk[..step])
+                .map_err(Errno::from)?;
+            copied += step;
+        }
+        Ok(copied as u64)
+    })();
+
+    if scrub_scratch {
+        chunk.fill(0);
+    }
+    match result {
+        Ok(n) => Ok(n),
+        Err(_) if copied > 0 => Ok(copied as u64),
+        Err(err) => Err(err),
+    }
 }
 
 /// Linux `getrandom(buf, buflen, flags)` (syscall 318).
@@ -317,9 +462,10 @@ where
 
 /// Like [`sys_getrandom`], invoking `on_preempt_point` at [`PREEMPT_COPY_CHUNK`] boundaries.
 ///
-/// If a preemption callback, entropy source, address check, or user-memory copy fails after
-/// at least one chunk has already been copied, returns `Ok(copied as u64)` so callers observe
-/// the committed prefix; errors before any bytes are copied propagate as `Err(errno)`.
+/// Clamps `len` to [`GETRANDOM_MAX_LEN`] before validating `user_buf`. If a preemption callback,
+/// entropy source, address check, or user-memory copy fails after at least one chunk has already
+/// been copied, returns `Ok(copied as u64)` so callers observe the committed prefix; errors before
+/// any bytes are copied propagate as `Err(errno)`.
 pub fn sys_getrandom_with_preempt<F, E, P>(
     frame: &mut F,
     asid: u16,
@@ -327,7 +473,7 @@ pub fn sys_getrandom_with_preempt<F, E, P>(
     len: usize,
     flags: u32,
     entropy: &mut E,
-    mut on_preempt_point: P,
+    on_preempt_point: P,
 ) -> Result<u64, Errno>
 where
     F: VerifiedFrame,
@@ -335,47 +481,16 @@ where
     P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     validate_getrandom_flags(flags)?;
-    validate_user_range(user_buf, len)?;
-    if len == 0 {
-        return Ok(0);
-    }
-
-    let nonblock = (flags & GRND_NONBLOCK) != 0 && (flags & GRND_INSECURE) == 0;
-    let target = len.min(GETRANDOM_MAX_LEN);
-    let mut chunk = [0u8; GETRANDOM_CHUNK_SIZE];
-    let mut copied = 0usize;
-    let mut next_preempt = PREEMPT_COPY_CHUNK;
-
-    let result = (|| -> Result<u64, Errno> {
-        while copied < target {
-            if copied >= next_preempt {
-                frame.set_events_masked(false);
-                let events = frame.take_pending_events();
-                let res = on_preempt_point(frame, events);
-                frame.set_events_masked(true);
-                res?;
-                next_preempt = copied.saturating_add(PREEMPT_COPY_CHUNK);
-            }
-
-            let step = (target - copied).min(chunk.len());
-            entropy.fill_bytes(&mut chunk[..step], nonblock)?;
-            let va = user_buf.checked_add(copied as u64).ok_or(Errno::EFAULT)?;
-            frame
-                .user_space_mut()
-                .copy_to_user(asid, va, &chunk[..step])
-                .map_err(Errno::from)?;
-            copied += step;
-        }
-        Ok(copied as u64)
-    })();
-
-    // Scrub generated entropy from stack buffer before returning.
-    chunk.fill(0);
-    match result {
-        Ok(n) => Ok(n),
-        Err(_) if copied > 0 => Ok(copied as u64),
-        Err(err) => Err(err),
-    }
+    let mode = getrandom_entropy_mode(flags);
+    stream_to_user_with_preempt(
+        frame,
+        asid,
+        user_buf,
+        len,
+        true,
+        |buf| entropy.fill_bytes(buf, mode).map_err(Errno::from),
+        on_preempt_point,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -595,18 +710,18 @@ pub struct MiscProcessState {
 }
 
 impl MiscProcessState {
-    /// Creates a new [`MiscProcessState`] with default [`UtsName`] and a fixed boot UUID seed.
-    pub fn new() -> Self {
-        Self {
-            uts: UtsName::skyuos_default(),
-            sessions: BTreeMap::new(),
-            pgids: BTreeMap::new(),
-            rlimits: BTreeMap::new(),
-            boot_id: [
-                0x53, 0x6b, 0x79, 0x75, 0x4f, 0x53, 0x40, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x01,
-            ],
-        }
+    /// Creates a new [`MiscProcessState`] with default [`UtsName`] and an explicit 16-byte `boot_id`.
+    ///
+    /// Production boots should derive `boot_id` from a hardware-seeded [`EntropySource`] via
+    /// [`Self::from_entropy`] or [`generate_boot_id`].
+    pub fn new(boot_id: [u8; 16]) -> Self {
+        Self::with_config(UtsName::skyuos_default(), boot_id)
+    }
+
+    /// Creates a [`MiscProcessState`] with a boot UUID freshly derived from `entropy`.
+    pub fn from_entropy<E: EntropySource>(uts: UtsName, entropy: &mut E) -> Result<Self, Errno> {
+        let boot_id = generate_boot_id(entropy)?;
+        Ok(Self::with_config(uts, boot_id))
     }
 
     /// Creates a [`MiscProcessState`] with an explicit [`UtsName`] and 16-byte `boot_id`.
@@ -677,10 +792,19 @@ impl MiscProcessState {
     }
 
     /// Copies session/rlimit state from `parent_tgid` to `child_tgid` on `fork`/`clone3`.
-    pub fn inherit_on_fork(&mut self, parent_tgid: TaskId, child_tgid: TaskId) {
-        if let Some(&sid) = self.sessions.get(&parent_tgid) {
-            self.sessions.insert(child_tgid, sid);
-        }
+    ///
+    /// Always records the parent's effective session ID so a child of a process that never called
+    /// `setsid` inherits the parent's SID rather than defaulting to its own TGID.
+    pub fn inherit_on_fork(
+        &mut self,
+        procs: &ProcessTable,
+        parent_tgid: TaskId,
+        child_tgid: TaskId,
+    ) {
+        let parent_sid = self
+            .effective_sid(procs, parent_tgid)
+            .unwrap_or(parent_tgid);
+        self.sessions.insert(child_tgid, parent_sid);
         if let Some(&pgid) = self.pgids.get(&parent_tgid) {
             self.pgids.insert(child_tgid, pgid);
         }
@@ -694,12 +818,6 @@ impl MiscProcessState {
         self.sessions.remove(&tgid);
         self.pgids.remove(&tgid);
         self.rlimits.remove(&tgid);
-    }
-}
-
-impl Default for MiscProcessState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -990,7 +1108,7 @@ pub fn sys_prlimit64<F: VerifiedFrame>(
 pub fn sys_getrlimit<F: VerifiedFrame>(
     frame: &mut F,
     procs: &ProcessTable,
-    misc: &mut MiscProcessState,
+    misc: &MiscProcessState,
     caller_tid: TaskId,
     resource: u32,
     rlim_va: u64,
@@ -1001,7 +1119,15 @@ pub fn sys_getrlimit<F: VerifiedFrame>(
     if rlim_va == 0 {
         return Err(Errno::EFAULT);
     }
-    sys_prlimit64(frame, procs, misc, caller_tid, 0, resource, 0, rlim_va)
+    let caller_rec = procs.process(caller_tid).ok_or(Errno::ESRCH)?;
+    let asid = caller_rec.task.asid();
+    let limit = misc.rlimits(caller_rec.task.tgid).get(resource)?;
+    validate_user_range(rlim_va, RLIMIT_SIZE)?;
+    frame
+        .user_space_mut()
+        .copy_to_user(asid, rlim_va, &limit.to_le_bytes())
+        .map_err(Errno::from)?;
+    Ok(0)
 }
 
 /// Linux `setrlimit(resource, rlim)` (syscall 160).
@@ -1442,42 +1568,68 @@ fn parse_canonical_fd(bytes: &[u8]) -> Option<i32> {
 
 /// Normalizes an absolute path and classifies whether it falls inside `/dev` or `/proc`.
 ///
+/// Classifies on the **first normalized component** before enforcing [`PSEUDO_MAX_PATH_LEN`],
+/// [`PSEUDO_MAX_COMPONENTS`], or embedded-NUL checks, so deep/long non-pseudo SnapFS paths
+/// (e.g. `>256` bytes or `>16` components) return `Ok(PseudoPathMatch::NotPseudo)` instead of
+/// failing early with `ENAMETOOLONG`.
+///
 /// Enforces exact component boundary matching so paths like `/proc/self2`, `/proc2/meminfo`,
-/// or `/dev2/null` never alias `/proc/self`, `/proc`, or `/dev`. Returns [`Errno::ENAMETOOLONG`]
-/// when `path.len() > PSEUDO_MAX_PATH_LEN`, [`Errno::EINVAL`] if `path` contains NUL bytes, and
-/// [`Errno::ENOTDIR`] if a trailing slash targets a non-directory pseudo node.
+/// or `/dev2/null` never alias `/proc/self`, `/proc`, or `/dev`. Returns [`Errno::ENOTDIR`] if a
+/// trailing slash targets a non-directory pseudo node.
 pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     if path.is_empty() || path[0] != b'/' {
         return Ok(PseudoPathMatch::NotPseudo);
     }
-    if path.contains(&0) {
-        return Err(Errno::EINVAL);
+
+    // Fast path: if no segment equals `dev` or `proc`, the normalized path can never enter the
+    // pseudo mounts regardless of length, depth, or embedded `..` segments.
+    let mut mentions_pseudo = false;
+    for seg in path.split(|&b| b == b'/') {
+        if seg == b"dev" || seg == b"proc" {
+            mentions_pseudo = true;
+            break;
+        }
     }
-    if path.len() > PSEUDO_MAX_PATH_LEN {
-        return Err(Errno::ENAMETOOLONG);
+    if !mentions_pseudo {
+        return Ok(PseudoPathMatch::NotPseudo);
     }
 
     let trailing_slash = path.len() > 1 && path.ends_with(b"/");
     let mut parts: [&[u8]; PSEUDO_MAX_COMPONENTS] = [&[]; PSEUDO_MAX_COMPONENTS];
     let mut depth = 0usize;
+    let mut overflowed = false;
 
     for seg in path.split(|&b| b == b'/') {
         if seg.is_empty() || seg == b"." {
             continue;
         }
         if seg == b".." {
-            depth = depth.saturating_sub(1);
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    overflowed = false;
+                }
+            }
             continue;
         }
-        if depth >= PSEUDO_MAX_COMPONENTS {
-            return Err(Errno::ENAMETOOLONG);
+        if depth < PSEUDO_MAX_COMPONENTS {
+            parts[depth] = seg;
+        } else {
+            overflowed = true;
         }
-        parts[depth] = seg;
         depth += 1;
     }
 
-    if depth == 0 {
+    if depth == 0 || (parts[0] != b"dev" && parts[0] != b"proc") {
         return Ok(PseudoPathMatch::NotPseudo);
+    }
+
+    // Enforce NUL, path length, and depth limits only inside `/dev` and `/proc`.
+    if path.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    if path.len() > PSEUDO_MAX_PATH_LEN || overflowed || depth > PSEUDO_MAX_COMPONENTS {
+        return Err(Errno::ENAMETOOLONG);
     }
 
     let matched = match &parts[..depth] {
@@ -1557,7 +1709,13 @@ pub struct ProcSnapshot<'a> {
 
 impl<'a> ProcSnapshot<'a> {
     /// Builds a minimal snapshot for callers that only need basic `/proc` fields.
-    pub const fn minimal(pid: TaskId, ppid: TaskId, creds: Credentials, uts: &'a UtsName) -> Self {
+    pub const fn minimal(
+        pid: TaskId,
+        ppid: TaskId,
+        creds: Credentials,
+        uts: &'a UtsName,
+        boot_id: [u8; 16],
+    ) -> Self {
         Self {
             pid,
             ppid,
@@ -1576,10 +1734,7 @@ impl<'a> ProcSnapshot<'a> {
             free_mem_bytes: 0,
             monotonic_ns: 0,
             uts,
-            boot_id: [
-                0x53, 0x6b, 0x79, 0x75, 0x4f, 0x53, 0x40, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x01,
-            ],
+            boot_id,
         }
     }
 
@@ -1705,9 +1860,15 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
             let comm = snap.comm_str(&comm_buf);
             let (vsize, rss_pages) = snap.memory_usage();
             let threads = snap.thread_count.max(1);
+            // Exact 52-field Linux `proc_pid_stat(5)` layout:
+            //  1 pid, 2 (comm), 3 state, 4 ppid, 5 pgrp, 6 session, 7 tty_nr, 8 tpgid, 9 flags,
+            //  10..17 minflt/cminflt/majflt/cmajflt/utime/stime/cutime/cstime (8 zeros),
+            //  18 priority (20), 19 nice (0), 20 num_threads, 21 itrealvalue (0), 22 starttime (0),
+            //  23 vsize, 24 rss, 25 rsslim, 26..37 (12 zeros), 38 exit_signal (17), 39 processor (0),
+            //  40..52 (13 zeros).
             let _ = writeln!(
                 out,
-                "{} ({comm}) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0",
+                "{} ({comm}) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
                 snap.pid.get(),
                 snap.ppid.get(),
                 snap.pgid.get(),
@@ -2094,6 +2255,9 @@ impl PseudoFs {
         if !open_flags.is_valid_access_mode() {
             return Err(Errno::EINVAL);
         }
+        if (raw_flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+            return Err(Errno::EEXIST);
+        }
 
         // Verify dynamic `/proc/self/fd/<n>` targets exist in the live FD table.
         if let PseudoNode::ProcSelfFdLink(target_fd) = node {
@@ -2113,7 +2277,7 @@ impl PseudoFs {
             return Err(Errno::ENOTDIR);
         }
         if (raw_flags & O_NOFOLLOW) != 0 && node.is_symlink() {
-            return Err(Errno::EINVAL);
+            return Err(Errno::ELOOP);
         }
 
         let id = ObjectId::new(self.next_id);
@@ -2135,7 +2299,7 @@ impl PseudoFs {
         node: PseudoNode,
         offset: u64,
         dst: &mut [u8],
-        nonblock: bool,
+        mode: EntropyMode,
         snap: &ProcSnapshot<'_>,
         entropy: &mut E,
     ) -> Result<usize, Errno> {
@@ -2149,11 +2313,13 @@ impl PseudoFs {
                 Ok(dst.len())
             }
             PseudoNode::DevRandom => {
-                entropy.fill_bytes(dst, nonblock)?;
+                entropy.fill_bytes(dst, mode).map_err(Errno::from)?;
                 Ok(dst.len())
             }
             PseudoNode::DevUrandom => {
-                entropy.fill_bytes(dst, false)?;
+                entropy
+                    .fill_bytes(dst, EntropyMode::Insecure)
+                    .map_err(Errno::from)?;
                 Ok(dst.len())
             }
             _ => {
@@ -2194,6 +2360,39 @@ impl PseudoFs {
         F: VerifiedFrame,
         E: EntropySource,
     {
+        self.try_read_fd_with_preempt(
+            frame,
+            asid,
+            fds,
+            fd,
+            user_buf,
+            len,
+            snap,
+            entropy,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Like [`Self::try_read_fd`], invoking `on_preempt_point` at [`PREEMPT_COPY_CHUNK`]
+    /// boundaries and returning partial bytes copied on late fault/preempt/entropy failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_read_fd_with_preempt<F, E, P>(
+        &self,
+        frame: &mut F,
+        asid: u16,
+        fds: &mut FDTable<OfdKind>,
+        fd: i32,
+        user_buf: u64,
+        len: usize,
+        snap: &ProcSnapshot<'_>,
+        entropy: &mut E,
+        on_preempt_point: P,
+    ) -> Result<Option<u64>, Errno>
+    where
+        F: VerifiedFrame,
+        E: EntropySource,
+        P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+    {
         let (node, flags, offset) = {
             let desc = match fds.get(fd) {
                 Ok(d) => d,
@@ -2207,58 +2406,57 @@ impl PseudoFs {
         if !flags.is_readable() {
             return Err(Errno::EBADF);
         }
-        validate_user_range(user_buf, len)?;
         if node.is_dir() {
             return Err(Errno::EISDIR);
         }
 
         let nonblock = flags.contains(OpenFlags::from_bits_truncate(O_NONBLOCK));
-        let mut total = 0usize;
-        match node {
-            PseudoNode::DevNull => {}
-            PseudoNode::DevZero => {
-                let target = len.min(GETRANDOM_MAX_LEN);
-                let zeros = [0u8; GETRANDOM_CHUNK_SIZE];
-                while total < target {
-                    let step = (target - total).min(zeros.len());
-                    let va = user_buf.checked_add(total as u64).ok_or(Errno::EFAULT)?;
-                    frame
-                        .user_space_mut()
-                        .copy_to_user(asid, va, &zeros[..step])
-                        .map_err(Errno::from)?;
-                    total += step;
-                }
+        let total = match node {
+            PseudoNode::DevNull => {
+                validate_user_range(user_buf, len.min(GETRANDOM_MAX_LEN))?;
+                0
             }
-            PseudoNode::DevRandom | PseudoNode::DevUrandom => {
-                let target = len.min(GETRANDOM_MAX_LEN);
-                let block_check = matches!(node, PseudoNode::DevRandom) && nonblock;
-                let mut scratch = [0u8; GETRANDOM_CHUNK_SIZE];
-                let res = (|| -> Result<(), Errno> {
-                    while total < target {
-                        let step = (target - total).min(scratch.len());
-                        entropy.fill_bytes(&mut scratch[..step], block_check)?;
-                        let va = user_buf.checked_add(total as u64).ok_or(Errno::EFAULT)?;
-                        frame
-                            .user_space_mut()
-                            .copy_to_user(asid, va, &scratch[..step])
-                            .map_err(Errno::from)?;
-                        total += step;
-                    }
+            PseudoNode::DevZero => stream_to_user_with_preempt(
+                frame,
+                asid,
+                user_buf,
+                len,
+                false,
+                |buf| {
+                    buf.fill(0);
                     Ok(())
-                })();
-                scratch.fill(0);
-                res?;
+                },
+                on_preempt_point,
+            )?,
+            PseudoNode::DevRandom | PseudoNode::DevUrandom => {
+                let mode = match (node, nonblock) {
+                    (PseudoNode::DevUrandom, _) => EntropyMode::Insecure,
+                    (PseudoNode::DevRandom, true) => EntropyMode::NonBlock,
+                    (PseudoNode::DevRandom, false) => EntropyMode::Block,
+                    _ => unreachable!(),
+                };
+                stream_to_user_with_preempt(
+                    frame,
+                    asid,
+                    user_buf,
+                    len,
+                    true,
+                    |buf| entropy.fill_bytes(buf, mode).map_err(Errno::from),
+                    on_preempt_point,
+                )?
             }
             _ => {
+                validate_user_range(user_buf, len)?;
                 let rendered = render_proc_node(node, snap)?;
                 let slice = slice_at_offset(&rendered, offset, len);
-                copy_to_user_chunked(frame, asid, user_buf, slice, |_, _| Ok(()))?;
-                total = slice.len();
+                copy_to_user_chunked(frame, asid, user_buf, slice, on_preempt_point)?;
+                let n = slice.len() as u64;
                 let desc = fds.get_mut(fd)?;
-                desc.offset = desc.offset.saturating_add(total as u64);
+                desc.offset = desc.offset.saturating_add(n);
+                n
             }
-        }
-        Ok(Some(total as u64))
+        };
+        Ok(Some(total))
     }
 
     /// Writes to an open pseudo-file descriptor (`discard` on `/dev/*`, `EROFS` on `/proc/*`).
@@ -2279,11 +2477,11 @@ impl PseudoFs {
             };
             (node, desc.flags)
         };
-        if node.is_proc() {
-            return Err(Errno::EROFS);
-        }
         if !flags.is_writable() {
             return Err(Errno::EBADF);
+        }
+        if node.is_proc() {
+            return Err(Errno::EROFS);
         }
         validate_user_range(user_buf, len)?;
         let written = Self::write_node(node, len)?;
@@ -2291,6 +2489,8 @@ impl PseudoFs {
     }
 
     /// `pread64` for pseudo-files (does not update `ofd.offset`).
+    ///
+    /// Always scrubs generated entropy from the temporary buffer even if `copy_to_user` fails.
     #[allow(clippy::too_many_arguments)]
     pub fn try_pread64_fd<F, E>(
         &self,
@@ -2326,13 +2526,19 @@ impl PseudoFs {
         }
         validate_user_range(user_buf, len)?;
         let nonblock = flags.contains(OpenFlags::from_bits_truncate(O_NONBLOCK));
+        let mode = match (node, nonblock) {
+            (PseudoNode::DevUrandom, _) => EntropyMode::Insecure,
+            (PseudoNode::DevRandom, true) => EntropyMode::NonBlock,
+            _ => EntropyMode::Block,
+        };
         let capped = len.min(PSEUDO_MAX_RENDER_BYTES);
         let mut buf = alloc::vec![0u8; capped];
-        let n = Self::read_node(node, offset as u64, &mut buf, nonblock, snap, entropy)?;
-        copy_to_user_chunked(frame, asid, user_buf, &buf[..n], |_, _| Ok(()))?;
+        let n = Self::read_node(node, offset as u64, &mut buf, mode, snap, entropy)?;
+        let copy_res = copy_to_user_chunked(frame, asid, user_buf, &buf[..n], |_, _| Ok(()));
         if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
             buf.fill(0);
         }
+        copy_res?;
         Ok(Some(n as u64))
     }
 
@@ -2450,7 +2656,7 @@ impl PseudoFs {
         };
 
         if let PseudoNode::ProcSelfFdLink(target_fd) = node {
-            if !snap.fds.is_some_and(|t| t.is_open(target_fd)) {
+            if !snap.fds.unwrap_or(fds).is_open(target_fd) {
                 return Err(Errno::ENOENT);
             }
         }
@@ -2479,6 +2685,9 @@ impl PseudoFs {
             PseudoPathMatch::MissingInPseudo => return Err(Errno::ENOENT),
             PseudoPathMatch::Node(n) => n,
         };
+        if buf_len == 0 {
+            return Err(Errno::EINVAL);
+        }
         let target = readlink_pseudo_node(node, snap)?;
         let take = target.len().min(buf_len);
         validate_user_range(buf_va, take)?;
@@ -2616,7 +2825,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let misc = MiscProcessState::new();
+        let mut boot_rng = DeterministicEntropySource::from_u64(0xB007_1D01);
+        let boot_id = generate_boot_id(&mut boot_rng).unwrap();
+        let misc = MiscProcessState::new(boot_id);
         (frame, procs, misc, pid, asid, va)
     }
 
@@ -2689,8 +2900,38 @@ mod tests {
             .unwrap();
         assert_ne!(out1, out3);
 
-        // GRND_NONBLOCK returns EAGAIN when not ready; GRND_INSECURE succeeds anyway.
+        // Zero seed must be rejected; reseed changes output stream.
+        assert_eq!(
+            DeterministicEntropySource::from_seed([0u8; 32]),
+            Err(Errno::EINVAL)
+        );
+        let mut reseed_rng = DeterministicEntropySource::from_u64(123);
+        let mut before = [0u8; 16];
+        let mut after = [0u8; 16];
+        reseed_rng
+            .fill_bytes(&mut before, EntropyMode::Block)
+            .unwrap();
+        reseed_rng.reseed([0xA5u8; 32]).unwrap();
+        reseed_rng
+            .fill_bytes(&mut after, EntropyMode::Block)
+            .unwrap();
+        assert_ne!(before, after);
+
+        // When unready: Block and NonBlock return WouldBlock (mapped to EAGAIN), Insecure succeeds.
         rng1.set_ready(false);
+        let mut probe = [0u8; 16];
+        assert_eq!(
+            rng1.fill_bytes(&mut probe, EntropyMode::Block),
+            Err(EntropyError::WouldBlock)
+        );
+        assert_eq!(
+            rng1.fill_bytes(&mut probe, EntropyMode::NonBlock),
+            Err(EntropyError::WouldBlock)
+        );
+        assert_eq!(
+            sys_getrandom(&mut frame, asid, va, 32, 0, &mut rng1),
+            Err(Errno::EAGAIN)
+        );
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 32, GRND_NONBLOCK, &mut rng1),
             Err(Errno::EAGAIN)
@@ -2706,16 +2947,20 @@ mod tests {
         struct FailAfterCalls {
             inner: DeterministicEntropySource,
             ok_calls_left: usize,
-            err: Errno,
+            err: EntropyError,
         }
 
         impl EntropySource for FailAfterCalls {
-            fn fill_bytes(&mut self, dst: &mut [u8], nonblock: bool) -> Result<(), Errno> {
+            fn fill_bytes(
+                &mut self,
+                dst: &mut [u8],
+                mode: EntropyMode,
+            ) -> Result<(), EntropyError> {
                 if self.ok_calls_left == 0 {
                     return Err(self.err);
                 }
                 self.ok_calls_left -= 1;
-                self.inner.fill_bytes(dst, nonblock)
+                self.inner.fill_bytes(dst, mode)
             }
         }
 
@@ -2738,7 +2983,9 @@ mod tests {
         let mut rng = DeterministicEntropySource::from_u64(2026);
         let mut expected_rng = DeterministicEntropySource::from_u64(2026);
         let mut expected_first = vec![0u8; GETRANDOM_CHUNK_SIZE];
-        expected_rng.fill_bytes(&mut expected_first, false).unwrap();
+        expected_rng
+            .fill_bytes(&mut expected_first, EntropyMode::Block)
+            .unwrap();
 
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 2 * GETRANDOM_CHUNK_SIZE, 0, &mut rng),
@@ -2756,7 +3003,7 @@ mod tests {
         let mut fail_first = FailAfterCalls {
             inner: DeterministicEntropySource::from_u64(55),
             ok_calls_left: 0,
-            err: Errno::EAGAIN,
+            err: EntropyError::WouldBlock,
         };
         assert_eq!(
             sys_getrandom(
@@ -2772,7 +3019,7 @@ mod tests {
         let mut fail_second = FailAfterCalls {
             inner: DeterministicEntropySource::from_u64(55),
             ok_calls_left: 1,
-            err: Errno::EAGAIN,
+            err: EntropyError::WouldBlock,
         };
         assert_eq!(
             sys_getrandom(
@@ -2801,7 +3048,7 @@ mod tests {
         let mut expected_64k = vec![0u8; PREEMPT_COPY_CHUNK];
         let mut expected_64k_rng = DeterministicEntropySource::from_u64(7777);
         expected_64k_rng
-            .fill_bytes(&mut expected_64k, false)
+            .fill_bytes(&mut expected_64k, EntropyMode::Block)
             .unwrap();
 
         let mut preempt_calls = 0usize;
@@ -2916,12 +3163,14 @@ mod tests {
         // init is already a process group leader -> setsid returns EPERM.
         assert_eq!(sys_setsid(&procs, &mut misc, init), Err(Errno::EPERM));
 
-        // Fork a child (inherits pgid = 1 != child_tgid = 2) -> setsid succeeds once, then EPERM.
+        // Fork a child (inherits pgid = 1 != child_tgid = 2) -> inherits parent SID before setsid.
         let mut alloc = FrameAllocator::new(0x10_0000, 16 * PAGE_SIZE).unwrap();
         let child = procs
             .fork_process(frame.user_space_mut(), &mut alloc, init)
             .unwrap();
+        misc.inherit_on_fork(&procs, init, child);
         assert_eq!(sys_getpgrp(&procs, &misc, child), Ok(1));
+        assert_eq!(sys_getsid(&procs, &misc, child, 0), Ok(1));
         assert_eq!(
             sys_setsid(&procs, &mut misc, child),
             Ok(u64::from(child.get()))
@@ -2953,17 +3202,17 @@ mod tests {
 
         // Invalid resource ID -> EINVAL.
         assert_eq!(
-            sys_getrlimit(&mut frame, &procs, &mut misc, init, RLIM_NLIMITS as u32, va),
+            sys_getrlimit(&mut frame, &procs, &misc, init, RLIM_NLIMITS as u32, va),
             Err(Errno::EINVAL)
         );
         assert_eq!(
-            sys_getrlimit(&mut frame, &procs, &mut misc, init, RLIMIT_NOFILE, 0),
+            sys_getrlimit(&mut frame, &procs, &misc, init, RLIMIT_NOFILE, 0),
             Err(Errno::EFAULT)
         );
 
         // Read default RLIMIT_NOFILE.
         assert_eq!(
-            sys_getrlimit(&mut frame, &procs, &mut misc, init, RLIMIT_NOFILE, va),
+            sys_getrlimit(&mut frame, &procs, &misc, init, RLIMIT_NOFILE, va),
             Ok(0)
         );
         let mut raw = [0u8; RLIMIT_SIZE];
@@ -3052,6 +3301,39 @@ mod tests {
         assert_eq!(
             misc.rlimits(init).get(RLIMIT_NOFILE).unwrap(),
             RLimit::new(2048, 8192)
+        );
+
+        // Cross-PID prlimit64: nonexistent PID -> ESRCH; unprivileged target != self -> EPERM.
+        assert_eq!(
+            sys_prlimit64(
+                &mut frame,
+                &procs,
+                &mut misc,
+                init,
+                999,
+                RLIMIT_NOFILE,
+                0,
+                va
+            ),
+            Err(Errno::ESRCH)
+        );
+        let mut alloc = FrameAllocator::new(0x10_0000, 16 * PAGE_SIZE).unwrap();
+        let child = procs
+            .fork_process(frame.user_space_mut(), &mut alloc, init)
+            .unwrap();
+        procs.process_mut(init).unwrap().creds.euid = 1000;
+        assert_eq!(
+            sys_prlimit64(
+                &mut frame,
+                &procs,
+                &mut misc,
+                init,
+                child.get() as i32,
+                RLIMIT_NOFILE,
+                0,
+                va
+            ),
+            Err(Errno::EPERM)
         );
     }
 
@@ -3180,11 +3462,35 @@ mod tests {
             );
         }
 
-        // Overlong path and embedded NUL rejected cleanly without panicking.
-        let long_path = vec![b'a'; PSEUDO_MAX_PATH_LEN + 1];
-        let mut abs_long = vec![b'/'];
-        abs_long.extend_from_slice(&long_path);
-        assert_eq!(resolve_pseudo_path(&abs_long), Err(Errno::ENAMETOOLONG));
+        // Long/deep non-pseudo paths (e.g. node_modules, site-packages, Cargo trees) MUST pass
+        // through as NotPseudo so SnapFS handles them normally.
+        let long_non_pseudo = alloc::format!("/{}", "a".repeat(PSEUDO_MAX_PATH_LEN + 64));
+        assert_eq!(
+            resolve_pseudo_path(long_non_pseudo.as_bytes()),
+            Ok(PseudoPathMatch::NotPseudo)
+        );
+        let deep_non_pseudo = alloc::format!("/{}", ["pkg"; 20].join("/"));
+        assert_eq!(
+            resolve_pseudo_path(deep_non_pseudo.as_bytes()),
+            Ok(PseudoPathMatch::NotPseudo)
+        );
+        let deep_with_dev_subdir = alloc::format!("/var/cache/{}/dev/lib", ["pkg"; 20].join("/"));
+        assert_eq!(
+            resolve_pseudo_path(deep_with_dev_subdir.as_bytes()),
+            Ok(PseudoPathMatch::NotPseudo)
+        );
+
+        // Overlong/deep/NUL paths strictly INSIDE /dev or /proc are still rejected cleanly.
+        let long_pseudo = alloc::format!("/dev/{}", "a".repeat(PSEUDO_MAX_PATH_LEN));
+        assert_eq!(
+            resolve_pseudo_path(long_pseudo.as_bytes()),
+            Err(Errno::ENAMETOOLONG)
+        );
+        let deep_pseudo = alloc::format!("/proc/{}", ["sub"; 20].join("/"));
+        assert_eq!(
+            resolve_pseudo_path(deep_pseudo.as_bytes()),
+            Err(Errno::ENAMETOOLONG)
+        );
         assert_eq!(resolve_pseudo_path(b"/dev/null\0"), Err(Errno::EINVAL));
     }
 
@@ -3194,7 +3500,48 @@ mod tests {
         let mut fds = FDTable::default();
         let mut pseudo = PseudoFs::new();
         let mut rng = DeterministicEntropySource::from_u64(777);
-        let snap = ProcSnapshot::minimal(pid, pid, Credentials::default(), misc.uts());
+        let snap =
+            ProcSnapshot::minimal(pid, pid, Credentials::default(), misc.uts(), misc.boot_id());
+
+        // Deep/long non-pseudo paths fall through as Ok(None) across open/statx/readlink.
+        let long_snapfs_path = alloc::format!("/{}", ["node_modules"; 24].join("/"));
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                long_snapfs_path.as_bytes(),
+                crate::fd_table::O_RDONLY,
+                &snap
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            pseudo.try_statx(
+                &mut frame,
+                asid,
+                &fds,
+                0,
+                long_snapfs_path.as_bytes(),
+                0,
+                va,
+                &snap
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            pseudo.try_readlink(&mut frame, asid, long_snapfs_path.as_bytes(), va, 64, &snap),
+            Ok(None)
+        );
+
+        // O_CREAT | O_EXCL on existing pseudo node returns EEXIST.
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                b"/dev/null",
+                crate::fd_table::O_RDWR | O_CREAT | O_EXCL,
+                &snap
+            ),
+            Err(Errno::EEXIST)
+        );
 
         // /dev/null
         let null_fd = pseudo
@@ -3247,7 +3594,12 @@ mod tests {
 
         // /dev/urandom draws from EntropySource (rdev 1:9); /dev/random honors O_NONBLOCK (rdev 1:8).
         let urand_fd = pseudo
-            .try_open_path(&mut fds, b"/dev/urandom", crate::fd_table::O_RDONLY, &snap)
+            .try_open_path(
+                &mut fds,
+                b"/dev/urandom",
+                crate::fd_table::O_RDONLY | O_NONBLOCK,
+                &snap,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3273,7 +3625,12 @@ mod tests {
             makedev(1, 9)
         );
 
+        // Unready pool: /dev/urandom (Insecure) still succeeds; /dev/random returns EAGAIN.
         rng.set_ready(false);
+        assert_eq!(
+            pseudo.try_read_fd(&mut frame, asid, &mut fds, urand_fd, va, 16, &snap, &mut rng),
+            Ok(Some(16))
+        );
         let rand_fd = pseudo
             .try_open_path(
                 &mut fds,
@@ -3287,6 +3644,70 @@ mod tests {
             pseudo.try_read_fd(&mut frame, asid, &mut fds, rand_fd, va, 16, &snap, &mut rng),
             Err(Errno::EAGAIN)
         );
+        // try_pread64_fd on unmapped address returns EFAULT cleanly (scrubbing entropy buffer).
+        assert_eq!(
+            pseudo.try_pread64_fd(
+                &mut frame,
+                asid,
+                &fds,
+                urand_fd,
+                0x9000_0000,
+                64,
+                0,
+                &snap,
+                &mut rng
+            ),
+            Err(Errno::EFAULT)
+        );
+        // /dev/zero & /dev/urandom streaming >64 KiB invokes preempt point & returns partial count.
+        let mut big_frame = MockFrame::default();
+        big_frame.set_events_masked(true);
+        let (big_ram, _) = big_frame.user_space().untyped_ram_range();
+        let big_pages = (PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE) / (PAGE_SIZE as usize);
+        for i in 0..big_pages {
+            map_rw(
+                &mut big_frame,
+                asid,
+                va + (i as u64) * PAGE_SIZE,
+                big_ram + (i as u64) * PAGE_SIZE,
+            );
+        }
+        let mut calls = 0usize;
+        assert_eq!(
+            pseudo.try_read_fd_with_preempt(
+                &mut big_frame,
+                asid,
+                &mut fds,
+                zero_fd,
+                va,
+                PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE,
+                &snap,
+                &mut rng,
+                |f, _| {
+                    assert!(!f.events_masked());
+                    calls += 1;
+                    Err(Errno::EINTR)
+                }
+            ),
+            Ok(Some(PREEMPT_COPY_CHUNK as u64))
+        );
+        assert_eq!(calls, 1);
+        assert!(big_frame.events_masked());
+        assert_eq!(
+            pseudo.try_read_fd_with_preempt(
+                &mut big_frame,
+                asid,
+                &mut fds,
+                urand_fd,
+                va,
+                PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE,
+                &snap,
+                &mut rng,
+                |_, _| Err(Errno::EINTR)
+            ),
+            Ok(Some(PREEMPT_COPY_CHUNK as u64))
+        );
+
         assert_eq!(
             pseudo.try_statx(&mut frame, asid, &fds, 0, b"/dev/random", 0, va, &snap),
             Ok(Some(0))
@@ -3367,7 +3788,7 @@ mod tests {
         };
 
         let mut pseudo = PseudoFs::new();
-        let mut rng = DeterministicEntropySource::default();
+        let mut rng = DeterministicEntropySource::from_u64(999);
 
         // Read-only enforcement on /proc/* (open and write).
         assert_eq!(
@@ -3383,16 +3804,67 @@ mod tests {
             Err(Errno::EROFS)
         );
 
+        // O_NOFOLLOW on pseudo symlinks returns ELOOP.
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                b"/proc/self/exe",
+                crate::fd_table::O_RDONLY | O_NOFOLLOW,
+                &snap
+            ),
+            Err(Errno::ELOOP)
+        );
+        let fd_link_path = alloc::format!("/proc/self/fd/{rfd}");
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                fd_link_path.as_bytes(),
+                crate::fd_table::O_RDONLY | O_NOFOLLOW,
+                &snap
+            ),
+            Err(Errno::ELOOP)
+        );
+
+        // try_statx on /proc/self/fd/<n> uses `fds` parameter even when `snap.fds` is None.
+        assert_eq!(
+            pseudo.try_statx(
+                &mut frame,
+                asid,
+                &fds,
+                0,
+                fd_link_path.as_bytes(),
+                0,
+                va,
+                &snap
+            ),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            pseudo.try_statx(&mut frame, asid, &fds, 0, b"/proc/self/fd/99", 0, va, &snap),
+            Err(Errno::ENOENT)
+        );
+
         // Verify key /proc/* contents.
         let maps =
             String::from_utf8(render_proc_node(PseudoNode::ProcSelfMaps, &snap).unwrap()).unwrap();
         assert!(maps.contains("20000000-20002000 r-xp 00000000 00:00 0\n"));
         assert!(maps.contains("30000000-30001000 rw-p 00000000 00:00 0\n"));
 
+        // Verify exact 52-field Linux /proc/self/stat layout by 1-based field index.
         let stat =
             String::from_utf8(render_proc_node(PseudoNode::ProcSelfStat, &snap).unwrap()).unwrap();
-        assert!(stat.starts_with("1 (agent-rt) R 1 1 1 "));
-        assert!(stat.contains(" 20 0 3 0 0 "));
+        let fields: Vec<&str> = stat.split_whitespace().collect();
+        assert_eq!(fields.len(), 52, "stat must have exactly 52 fields: {stat}");
+        assert_eq!(fields[0], "1"); // field 1: pid
+        assert_eq!(fields[1], "(agent-rt)"); // field 2: comm
+        assert_eq!(fields[2], "R"); // field 3: state
+        assert_eq!(fields[17], "20"); // field 18: priority
+        assert_eq!(fields[18], "0"); // field 19: nice
+        assert_eq!(fields[19], "3"); // field 20: num_threads
+        assert_eq!(fields[22], "12288"); // field 23: vsize
+        assert_eq!(fields[23], "3"); // field 24: rss (pages)
+        assert_eq!(fields[37], "17"); // field 38: exit_signal
+        assert_eq!(fields[38], "0"); // field 39: processor
 
         let status =
             String::from_utf8(render_proc_node(PseudoNode::ProcSelfStatus, &snap).unwrap())
@@ -3508,7 +3980,7 @@ mod tests {
                 .unwrap();
             assert!(link.starts_with(b"pipe:["));
 
-            // Closed FD symlink returns ENOENT.
+            // Closed FD symlink returns ENOENT; zero-length buffer returns EINVAL.
             assert_eq!(
                 pseudo.try_readlink(
                     &mut frame,
@@ -3519,6 +3991,10 @@ mod tests {
                     &snap_with_fds
                 ),
                 Err(Errno::ENOENT)
+            );
+            assert_eq!(
+                pseudo.try_readlink(&mut frame, asid, b"/proc/self/exe", va, 0, &snap_with_fds),
+                Err(Errno::EINVAL)
             );
         }
 
