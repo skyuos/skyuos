@@ -17,7 +17,7 @@ use crate::frame_alloc::FrameAllocator;
 use crate::process::{write_user_bytes_with_cow, write_user_u32_with_cow, ProcessTable};
 use crate::scheduler::{Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::syscall::SyscallOutcome;
-use crate::task::{Task, TaskId};
+use crate::task::{Task, TaskId, TaskState};
 use crate::user_copy::validate_user_range;
 use crate::vm_mappings::VmMapSet;
 
@@ -421,7 +421,7 @@ pub enum FutexWaitOutcome {
 /// FIFO-ordered futex wait table (`#![no_std]`, sequential `&mut self`).
 ///
 /// Naturally bounded by the number of live tasks (each task may wait on at most one key at a
-/// time). Timed deadlines are owned exclusively by [`Scheduler::sleep_queue`]: each timed
+/// time). Timed deadlines are owned exclusively by `Scheduler::sleep_queue`: each timed
 /// waiter carries a monotonic `sleep_gen` token from [`Scheduler::sleep_timeout`], so if
 /// `Scheduler::wake_expired` / `pick_next` fires first, `task.regs.rax` is atomically set to
 /// `Errno::ETIMEDOUT` and any stale queue entry is discarded without stealing a wake or
@@ -470,20 +470,15 @@ impl FutexTable {
         })
     }
 
-    /// Removes `tid` from its wait queue in O(1) and clears any stale recorded wait result so
-    /// task exit / TID reuse can never inherit old outcomes.
-    pub fn cancel_waiter(&mut self, tid: TaskId) -> bool {
+    fn remove_waiter(&mut self, tid: TaskId) -> Option<FutexWaiter> {
         self.wait_results.remove(&tid);
-        let Some(key) = self.tid_to_key.remove(&tid) else {
-            return false;
-        };
-        let mut removed = false;
+        let key = self.tid_to_key.remove(&tid)?;
+        let mut removed = None;
         let mut empty = false;
         if let Some(queue) = self.queues.get_mut(&key) {
             if let Some(pos) = queue.iter().position(|w| w.tid == tid) {
-                queue.remove(pos);
+                removed = queue.remove(pos);
                 self.total_waiters = self.total_waiters.saturating_sub(1);
-                removed = true;
             }
             empty = queue.is_empty();
         }
@@ -493,6 +488,12 @@ impl FutexTable {
         removed
     }
 
+    /// Removes `tid` from its wait queue in O(1) and clears any stale recorded wait result so
+    /// task exit / TID reuse can never inherit old outcomes.
+    pub fn cancel_waiter(&mut self, tid: TaskId) -> bool {
+        self.remove_waiter(tid).is_some()
+    }
+
     /// Removes `tid` from its wait queue, clears stale wait results, and cancels any pending
     /// scheduler sleep timer for `tid`.
     pub fn cancel_waiter_with_sched(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
@@ -500,13 +501,25 @@ impl FutexTable {
         self.cancel_waiter(tid)
     }
 
-    /// Interrupts a parked waiter for signal delivery (`LX11`), dequeuing it, canceling any
+    /// Interrupts a live parked waiter for signal delivery (`LX11`), dequeuing it, canceling any
     /// pending sleep timer, marking it runnable, writing `Errno::EINTR` directly to
     /// `task.regs.rax`, and recording `Err(Errno::EINTR)` in `wait_results`.
+    ///
+    /// If the removed entry is already stale (its timed sleep expired in `Scheduler`) or the task
+    /// is no longer [`TaskState::Blocked`], discards the stale entry and returns `false` without
+    /// modifying `task.regs.rax` or `wait_results`.
     pub fn interrupt_waiter(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
-        if !self.cancel_waiter(tid) {
+        let Some(waiter) = self.remove_waiter(tid) else {
+            return false;
+        };
+        if Self::is_stale_waiter(&waiter, sched)
+            || !sched
+                .task(tid)
+                .is_some_and(|task| task.state == TaskState::Blocked)
+        {
             return false;
         }
+        sched.cancel_sleep(tid);
         if sched.enqueue(tid).is_ok() {
             if let Some(task) = sched.task_mut(tid) {
                 task.regs.rax = Errno::EINTR.to_linux_ret();
@@ -1685,7 +1698,6 @@ mod tests {
 
     use super::*;
     use crate::syscall::SyscallOutcome;
-    use crate::task::TaskState;
     use crate::vm_mappings::{MmapFlags, VmMapSet};
 
     const BASE_VA: u64 = 0x4000_0000;
@@ -2047,6 +2059,36 @@ mod tests {
             Errno::EINTR.to_linux_ret()
         );
         assert_eq!(futexes.take_wait_result(t1), Some(Err(Errno::EINTR)));
+
+        // `interrupt_waiter` on a stale timed-out waiter (expired by `pick_next`) discards the
+        // stale entry, returns `false`, and leaves `rax == -ETIMEDOUT` and `wait_results == None`.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            ts_va,
+            0,
+            0,
+        )
+        .unwrap();
+        frame.advance_ns(15_000_000);
+        let _ = sched.pick_next(&mut frame);
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
+        assert!(!futexes.interrupt_waiter(t1, &mut sched));
+        assert_eq!(futexes.total_waiters(), 0);
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
+        assert_eq!(futexes.take_wait_result(t1), None);
 
         // `cancel_waiter` clears `wait_results` so TID reuse never inherits a stale result.
         sys_futex(
