@@ -44,6 +44,7 @@ Currently included checks and proofs:
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
   - [`verify/verus/virtio_ring_progress.rs`](../verify/verus/virtio_ring_progress.rs) (`VG41` model-level split-ring free-list invariants, progress, `VG02` wrap saturation, and store-buffered no-lost-wakeup `EVENT_IDX` safety proofs + unfenced counterexample trace)
+  - [`verify/verus/io_dual_check_flush.rs`](../verify/verus/io_dual_check_flush.rs) (`IO42` model-level `IO08`/`IO07` dual-check zeroize-and-halt invariant with explicit shared-key/post-compare assumptions and `IO06` `DeviceFlushGroup` durability, late-flush isolation, failure fan-out, and monotonic epoch proofs + witness traces)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
   - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
