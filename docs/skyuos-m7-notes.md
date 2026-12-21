@@ -48,7 +48,22 @@ _Pending._
 
 ## HV41
 
-_Pending._
+- Branch: `gemini/HV41-proof-pte-confinement`
+- Scope (zero `Cargo.toml` / `Cargo.lock` edits; zero production code edits in `crates/cvm-hv`):
+  - `verify/verus/hv_pte_confinement.rs`: Standalone 4-level x86-64 page-table Verus proof (`170 verified, 0 errors`, zero `assume`/`admit`/`external_body`/`axiom`, zero trigger warnings, zero `#[verifier::rlimit]` overrides) mirroring `crates/cvm-hv/src/{page_table.rs,entry_area.rs,address_space.rs,mmu_map.rs,mmu_batch.rs}`:
+    - **Model-level scope note:** Because Verus runs standalone on `verify/verus/*.rs` outside the workspace `Cargo.toml`, constants and state transitions faithfully mirror `hv-abi` and `cvm-hv` rather than linking `crates/cvm-hv` directly.
+    - **4-level leaf confinement for `MmuMap` (`theorem_mmu_map_confinement`, `lemma_map_4k_on_root_preserves_wf_and_maps_leaf`, `lemma_map_4k_u2_wf`):** Any valid `MmuMap(asid, vaddr, gpa, prot)` installs exclusively a 4 KiB user leaf (`U/S = 1` on all 4 levels, `!PS`, W^X) resolving to `R_owner.base + gpa` inside `[USER_AND_CACHE_UNTYPED]`, disjoint from `hv_reserved` (including `cvm-hv` text/stacks and entry-area backing frames), `swiotlb`, `pt_pool` (including `hv_cr3[c]`, entry-area tables, and page-table frames), `[KERNEL_TYPED_MEM]`, `[STATIC_DMA_ARENA]`, and all other partitions. Level-stratified ownership (`pdpts`, `pds`, `pts`) with single-parent tree injectivity guarantees acyclicity and keeps every intermediate entry in the caller's pool slice within `pt_quota_frames`.
+    - **Inductive safety for `MmuBatch` and bounded `MmuUnmap` (`theorem_mmu_batch_inductive_confinement`, `theorem_mmu_batch_partial_resume`, `theorem_mmu_unmap_confinement`, `lemma_exec_unmap_pages_inductive`):** Induction over `0..=64` (`MMU_WORK_BUDGET`) mixed `Map`/`Unmap`/`Protect` ops (including partial `MmuProgress` resume, empty-table reclamation, and rejected ops) preserves 4-level leaf confinement, cross-partition HPA disjointness, W^X, tree injectivity, and `pt_quota_frames` bounds across all user-ASID roots.
+    - **Kernel-ASID immutability (`theorem_kernel_asid_immutable`, `kernel_and_isolation_preserved`):** `MmuMap`, `MmuUnmap`, `MmuProtect`, and `MmuBatch` strictly reject `asid == 0` with `s' == s`. Pairwise-disjoint frame ownership ensures no user-ASID operation (`1..=63`) modifies any kernel-ASID frame (Partition 0 worker roots, agent `asid = 0` roots, static 2 MiB leaves, or `[KERNEL_TYPED_MEM]` 4 KiB leaves), any other user ASID, any other partition, or any `hv_cr3[c]` frame.
+    - **Supervisor-only entry area in every root (`theorem_entry_area_supervisor_only_every_root`, `lemma_entry_area_walk_supervisor_only`, `lemma_wf_implies_all_roots_supervisor_entry_area`):** Every `hv_cr3[c]`, Partition 0 worker root, agent kernel-ASID root, and active user-ASID root links its core's `ENTRY_AREA_VA` subtree at `PML4[511]` strictly supervisor-only (`U/S = 0`, W^X, guards/padding unmapped, backing frames in `hv_reserved`), preserved across `create_user_asid`, `MmuMap`, `MmuUnmap`, `MmuProtect`, and `MmuBatch` since `vaddr < USER_VA_LIMIT ==> pml4_index(vaddr) < 256 != 511`.
+    - **Hostile / negative rejections (`theorem_hostile_rejections`):** Explicit proofs that Partition 0 callers (`Eperm`), `asid = 0` / `asid > 63`, `vaddr >= USER_VA_LIMIT` (including `ENTRY_AREA_VA`), unaligned `vaddr`/`gpa`, out-of-slice / kernel-typed / DMA-arena `gpa`, invalid `prot_bits` (`NONE`, `W+X`, unknown bits), `MmuBatch` staging violations (`count > 64`, misaligned/overflowing offset), and exhausted `pt_quota` (including rollback of lazily created user-ASID `PML4`) leave `s' == s` and `s'.wf()` intact.
+    - **Non-vacuity witness (`lemma_non_vacuity_witness`, `lemma_batch_3_step`):** Concrete P0 + 2-agent + `hv_cr3[0..2]` + entry-area witness satisfying `HvSystemState::wf()` and executing a mixed `MmuBatch([Map, Protect, Unmap])` returning `Ok { done: 3 }`.
+  - `scripts/run-verus.sh`: Added `"verify/verus/hv_pte_confinement.rs"` to `VERUS_FILES`.
+  - `docs/verification.md`: Listed `verify/verus/hv_pte_confinement.rs` under the Verus proofs summary with model-level scope note.
+- Verification (`Verus 0.2026.12.13.c2ee748`):
+  - `./scripts/run-verus.sh` (`1m38.4s` wall clock): `smoke.rs` (**1 verified, 0 errors**), `hv_disjointness.rs` (**72 verified, 0 errors**), `hv_pte_confinement.rs` (**170 verified, 0 errors**, 0 trigger warnings), `snapfs_pool_model.rs` (**68 verified, 0 errors**).
+  - `python3 scripts/check-unsafe.py`: OK (11 safe crates checked, 4 allowlisted, 85 `.rs` files scanned).
+  - `cargo fmt --all -- --check`: OK.
 
 ## HV42
 

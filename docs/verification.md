@@ -42,6 +42,7 @@ Currently included checks and proofs:
 - **Verus:**
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
+  - [`verify/verus/hv_pte_confinement.rs`](../verify/verus/hv_pte_confinement.rs) (`HV41` standalone 4-level page-table model: leaf confinement for `MmuMap`, inductive safety for `MmuBatch` / bounded `MmuUnmap`, kernel-ASID immutability, supervisor-only entry area in every root, and hostile-case rejections; model-level proof mirroring `cvm-hv`'s `page_table.rs`, `entry_area.rs`, `address_space.rs`, `mmu_map.rs`, and `mmu_batch.rs`)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
