@@ -41,9 +41,10 @@ use snapfs_core::{
     recv_bytes_with_base_and_tracker, recv_stream_with_base_and_tracker, send_full,
     send_incremental, send_incremental_with_base, write_uberblock_slot, AgentBaseState,
     BaseRecordError, BaseRecvError, BaseSendError, BlkPtr, BlockCache, BlockIo, BlockIoError,
-    Dnode, EncodedStreamSink, ObjectId, ObjectType, Pool, PoolLayout, RecvError, ReleaseTracker,
-    SendError, SendSummary, StreamError, StreamRecord, Txg, VolumeState, BLOCK_SIZE,
-    DEFAULT_LOG_BLOCKS, STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_VERSION,
+    CowError, Dnode, EncodedStreamSink, ObjectId, ObjectType, Pool, PoolLayout, RecvError,
+    ReleaseTracker, SendError, SendSummary, StreamError, StreamRecord, Txg, TxgError, VolumeState,
+    BLOCK_SIZE, DEFAULT_LOG_BLOCKS, RECORD_LEN_END, STREAM_INC_HEADER_LEN, STREAM_MAGIC,
+    STREAM_VERSION,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, SimBlockDev, SubsetPolicy};
 
@@ -183,10 +184,10 @@ struct LogicalDataset {
     objects: BTreeMap<u64, LogicalObject>,
 }
 
-/// Reads the entire committed logical dataset state (metadata + every live
-/// object's non-hole blocks) using a temporary cache so the pool's cache is
-/// unaffected. `expected_block_indices` ensures sparse high-index blocks (e.g.
-/// `nlevels = 3` at block `4096`) are read without scanning millions of holes.
+/// Reads the committed logical dataset state (metadata + every live object's
+/// non-hole blocks across indices `0..min(ceil(size / 4096), 132)` plus any
+/// caller-specified sparse high indices in `extra_block_indices`) using a
+/// temporary cache so the pool's cache is unaffected.
 fn snapshot_logical_dataset(
     pool: &mut Pool,
     dev: &mut SimBlockDev,
@@ -338,12 +339,13 @@ impl PoolSnapshot {
         }
     }
 
-    fn assert_unchanged(
+    fn assert_unchanged_inner(
         &self,
         pool: &Pool,
         dev: &SimBlockDev,
         base_state: &AgentBaseState,
         ctx: &str,
+        check_write_ops: bool,
     ) {
         assert_eq!(
             pool.committed_txg(),
@@ -381,8 +383,20 @@ impl PoolSnapshot {
             "{ctx}: allocatable_blocks mutated"
         );
         assert_eq!(*base_state, self.base_state, "{ctx}: base_state mutated");
-        assert_eq!(dev.write_ops(), self.write_ops, "{ctx}: write_ops mutated");
+        if check_write_ops {
+            assert_eq!(dev.write_ops(), self.write_ops, "{ctx}: write_ops mutated");
+        }
         assert_eq!(dev.flush_ops(), self.flush_ops, "{ctx}: flush_ops mutated");
+    }
+
+    fn assert_unchanged(
+        &self,
+        pool: &Pool,
+        dev: &SimBlockDev,
+        base_state: &AgentBaseState,
+        ctx: &str,
+    ) {
+        self.assert_unchanged_inner(pool, dev, base_state, ctx, true);
     }
 
     fn assert_unchanged_allowing_unflushed_writes(
@@ -392,43 +406,7 @@ impl PoolSnapshot {
         base_state: &AgentBaseState,
         ctx: &str,
     ) {
-        assert_eq!(
-            pool.committed_txg(),
-            self.committed_txg,
-            "{ctx}: committed_txg mutated"
-        );
-        assert_eq!(
-            *pool.objset().root_bp(),
-            self.root_bp,
-            "{ctx}: root_bp mutated"
-        );
-        assert_eq!(
-            pool.objset().root().logical_blake3().unwrap(),
-            self.logical_digest,
-            "{ctx}: logical_blake3 mutated"
-        );
-        assert_eq!(
-            pool.objset().root().root_dir_id,
-            self.root_dir_id,
-            "{ctx}: root_dir_id mutated"
-        );
-        assert_eq!(
-            pool.used_blocks(),
-            self.used_blocks,
-            "{ctx}: used_blocks mutated"
-        );
-        assert_eq!(
-            pool.allocator().on_disk_free_blocks(),
-            self.on_disk_free_blocks,
-            "{ctx}: on_disk_free_blocks mutated"
-        );
-        assert_eq!(
-            pool.allocator().allocatable_blocks(),
-            self.allocatable_blocks,
-            "{ctx}: allocatable_blocks mutated"
-        );
-        assert_eq!(*base_state, self.base_state, "{ctx}: base_state mutated");
-        assert_eq!(dev.flush_ops(), self.flush_ops, "{ctx}: flush_ops mutated");
+        self.assert_unchanged_inner(pool, dev, base_state, ctx, false);
     }
 }
 
@@ -883,8 +861,7 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
         "expected FREE {{ id: file_collapse, first_block: 0, count: 1 }} on root-pointer hole"
     );
 
-    // Step 7: Delete sub_dir and sym (emits FREEOBJECTS), then allocate enough
-    // objects to push meta_dnode from nlevels=1 -> nlevels=2 (slot >= 16).
+    // Step 7: Delete sub_dir and sym (emits FREEOBJECTS).
     s_pool.free_object(&mut s_dev, sub_dir).unwrap();
     s_pool.free_object(&mut s_dev, sym).unwrap();
     s_pool.commit_txg(&mut s_dev, 150, true, false).unwrap();
@@ -913,7 +890,7 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
         "expected FREEOBJECTS for deleted sub_dir & sym"
     );
 
-    // Step 8: Object-slot reuse with incremented generation number!
+    // Step 8: Object-slot reuse with incremented generation number (free-in-base -> live-in-target).
     let reused_handle = s_pool
         .alloc_object(&mut s_dev, ObjectType::FileData, 0o100_600, 42, 42, 160)
         .unwrap();
@@ -963,9 +940,8 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
         "reused slot must emit OBJECT with replace: true"
     );
 
-    // Step 8b: Free reused_handle and reuse the SAME slot AGAIN in the next TXG
-    // (live-in-base -> live-in-target with different generation!) to prove
-    // replace-by-generation triggers even when the slot never appears free in base/target diff.
+    // Step 8b: Live-in-base -> live-in-target reuse changing BOTH obj_type
+    // (FileData -> Symlink) and generation.
     let gen_before = reused_handle.generation;
     s_pool.free_object(&mut s_dev, reused_handle).unwrap();
     let reused_again = s_pool
@@ -1016,7 +992,7 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
     }
     assert!(
         seen_replace_after_reuse,
-        "slot reuse with incremented generation must emit OBJECT with replace: true"
+        "slot reuse with changed obj_type and generation must emit OBJECT with replace: true"
     );
     let r_gen_after = read_dnode_unchecked(&r_pool, &mut r_dev, reused_again.id)
         .unwrap()
@@ -1024,6 +1000,120 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
     assert!(
         r_gen_after > r_gen_before,
         "receiver generation must strictly advance on replace"
+    );
+
+    // Step 8c: Pure replace-by-generation (live-in-base FileData -> live-in-target
+    // FileData in the exact same slot, same obj_type, incremented generation).
+    // First populate the slot as FileData with blocks 0 and 3 (size = 4 blocks).
+    s_pool.free_object(&mut s_dev, reused_again).unwrap();
+    let same_type_old = s_pool
+        .alloc_object(&mut s_dev, ObjectType::FileData, 0o100_644, 9, 9, 166)
+        .unwrap();
+    assert_eq!(same_type_old.id, reused_again.id);
+    s_pool
+        .write_object_block(
+            &mut s_dev,
+            same_type_old,
+            0,
+            &make_block(560, false),
+            Some(4 * BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+    s_pool
+        .write_object_block(
+            &mut s_dev,
+            same_type_old,
+            3,
+            &make_block(563, false),
+            Some(4 * BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+    s_pool.commit_txg(&mut s_dev, 166, false, false).unwrap();
+    step_sync(
+        &mut s_pool,
+        &mut s_dev,
+        &mut s_base,
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_base,
+        &mut r_tracker,
+        &mut base_bp,
+        &mut base_digest,
+        &mut mid_seq,
+        &extra_blocks,
+        32,
+    );
+
+    // Now free & reuse that exact slot as FileData (same obj_type!) with only block 0
+    // and size = BLOCK_SIZE so stale block 3 must be dropped via replace-by-generation.
+    let gen_same_before = same_type_old.generation;
+    s_pool.free_object(&mut s_dev, same_type_old).unwrap();
+    let same_type_new = s_pool
+        .alloc_object(&mut s_dev, ObjectType::FileData, 0o100_644, 9, 9, 167)
+        .unwrap();
+    assert_eq!(same_type_new.id, same_type_old.id);
+    assert!(same_type_new.generation > gen_same_before);
+    s_pool
+        .write_object_block(
+            &mut s_dev,
+            same_type_new,
+            0,
+            &make_block(570, false),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+    s_pool.commit_txg(&mut s_dev, 167, false, false).unwrap();
+    let r_same_gen_before = read_dnode_unchecked(&r_pool, &mut r_dev, same_type_new.id)
+        .unwrap()
+        .generation;
+    let (_sum8c, recs8c) = step_sync(
+        &mut s_pool,
+        &mut s_dev,
+        &mut s_base,
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_base,
+        &mut r_tracker,
+        &mut base_bp,
+        &mut base_digest,
+        &mut mid_seq,
+        &extra_blocks,
+        32,
+    );
+    assert!(
+        recs8c.iter().any(|r| matches!(
+            r,
+            StreamRecord::Object {
+                id,
+                obj_type: ObjectType::FileData,
+                replace: true,
+                ..
+            } if *id == same_type_new.id
+        )),
+        "same-type FileData->FileData reuse with bumped generation must emit OBJECT with replace: true"
+    );
+    let r_same_dn = read_dnode_unchecked(&r_pool, &mut r_dev, same_type_new.id).unwrap();
+    assert!(
+        r_same_dn.generation > r_same_gen_before,
+        "receiver generation must advance on same-type replace-by-generation"
+    );
+    assert_eq!(r_same_dn.size, BLOCK_SIZE as u64);
+    let mut stale_buf = [0xAAu8; BLOCK_SIZE];
+    read_object_block(
+        &mut r_dev,
+        &mut BlockCache::new(8).unwrap(),
+        &layout,
+        &r_same_dn,
+        3,
+        &mut stale_buf,
+    )
+    .unwrap();
+    assert_eq!(
+        stale_buf, [0u8; BLOCK_SIZE],
+        "stale block 3 from replaced FileData generation must read back zero"
     );
 
     // Step 9: Grow meta_dnode to nlevels = 2 (allocate through ID >= 16).
@@ -1045,9 +1135,10 @@ fn lifecycle_incrementals_cover_all_mutations_and_collapses() {
         high_handles.push(h);
     }
     s_pool.commit_txg(&mut s_dev, 190, true, false).unwrap();
-    assert!(
-        s_pool.objset().root().meta_dnode.nlevels >= 2,
-        "meta_dnode should grow to nlevels >= 2 after commit"
+    assert_eq!(
+        s_pool.objset().root().meta_dnode.nlevels,
+        2,
+        "meta_dnode should grow to nlevels == 2 after commit"
     );
     step_sync(
         &mut s_pool,
@@ -1953,7 +2044,7 @@ fn base_mismatch_and_corruption_reject_with_zero_mutation() {
             &mut r_dev,
             &mut r_base,
             m2,
-            &valid_inc_wire[..valid_inc_wire.len() - 9],
+            &valid_inc_wire[..valid_inc_wire.len() - RECORD_LEN_END],
             None,
             false,
             122
@@ -1963,6 +2054,24 @@ fn base_mismatch_and_corruption_reject_with_zero_mutation() {
         )))
     ));
     snap.assert_unchanged(&r_pool, &r_dev, &r_base, "missing End");
+
+    // Truncation mid-record (inside the first payload record).
+    assert!(matches!(
+        recv_bytes_with_base(
+            &mut r_pool,
+            &mut r_dev,
+            &mut r_base,
+            m2,
+            &valid_inc_wire[..STREAM_INC_HEADER_LEN + 5],
+            None,
+            false,
+            122
+        ),
+        Err(BaseRecvError::Recv(RecvError::Stream(
+            StreamError::Truncated
+        )))
+    ));
+    snap.assert_unchanged(&r_pool, &r_dev, &r_base, "truncated mid-record");
 
     let mut bad_count = valid_inc_wire.clone();
     let last = bad_count.len() - 1;
@@ -2056,21 +2165,329 @@ fn base_mismatch_and_corruption_reject_with_zero_mutation() {
         "target logical_blake3 mismatch",
     );
 
-    // Power-loss reopen must still read back original S1 byte-for-byte.
-    r_dev.crash_power_loss();
-    let reopened = Pool::open(&mut r_dev, layout, None, 64).unwrap().unwrap();
+    // (i) Payload bit-flip inside Write data (header untouched) -> TargetDigestMismatch.
+    let mut flipped_recs = valid_inc_recs.clone();
+    for rec in &mut flipped_recs {
+        if let StreamRecord::Write { data, .. } = rec {
+            data[17] ^= 0x01;
+        }
+    }
+    let flipped_wire = encode_stream(&valid_inc_hdr, &flipped_recs).unwrap();
+    let err = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &flipped_wire,
+        None,
+        false,
+        127,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BaseRecvError::Recv(RecvError::TargetDigestMismatch { .. })
+    ));
+    snap.assert_unchanged_allowing_unflushed_writes(
+        &r_pool,
+        &r_dev,
+        &r_base,
+        "payload bit-flip inside Write",
+    );
+
+    // (j) Dropped Write record (re-encoded with matching End.record_count) -> TargetDigestMismatch.
+    let dropped_recs: Vec<StreamRecord> = valid_inc_recs
+        .iter()
+        .filter(|r| !matches!(r, StreamRecord::Write { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(dropped_recs.len() + 1, valid_inc_recs.len());
+    let dropped_wire = encode_stream(&valid_inc_hdr, &dropped_recs).unwrap();
+    let err = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &dropped_wire,
+        None,
+        false,
+        128,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BaseRecvError::Recv(RecvError::TargetDigestMismatch { .. })
+    ));
+    snap.assert_unchanged_allowing_unflushed_writes(
+        &r_pool,
+        &r_dev,
+        &r_base,
+        "dropped Write record",
+    );
+
+    // (k) Reordered records: Write for a new object before its Object record -> ObjectNotFound.
+    let unalloc_id = ObjectId::new(2);
+    let mut reordered_recs = valid_inc_recs.clone();
+    reordered_recs.push(StreamRecord::Write {
+        id: unalloc_id,
+        block_idx: 0,
+        data: make_block(99, false),
+    });
+    reordered_recs.push(StreamRecord::Object {
+        id: unalloc_id,
+        obj_type: ObjectType::FileData,
+        replace: true,
+        nlevels: 1,
+        mode: 0o100_644,
+        size: BLOCK_SIZE as u64,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        flags: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    });
+    let reordered_wire = encode_stream(&valid_inc_hdr, &reordered_recs).unwrap();
+    let err = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &reordered_wire,
+        None,
+        false,
+        129,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BaseRecvError::Recv(RecvError::ObjectNotFound(id)) if id == unalloc_id
+    ));
+    snap.assert_unchanged_allowing_unflushed_writes(
+        &r_pool,
+        &r_dev,
+        &r_base,
+        "reordered Write before Object",
+    );
+
+    // (l) Duplicated identical Write record (pinned current behavior on a separate
+    // pool: write_object_blocks deduplicates last-write-wins so digest matches).
+    let mut dup_dev = SimBlockDev::new(layout.total_blocks());
+    let mut dup_pool = Pool::new_empty(layout, [0x53; 32], 64).unwrap();
+    let mut dup_base = AgentBaseState::with_lineage(lineage);
+    let mut dup_tracker = ReleaseTracker::new();
+    recv_bytes_with_base_and_tracker(
+        &mut dup_pool,
+        &mut dup_dev,
+        &mut dup_tracker,
+        &mut dup_base,
+        m1,
+        &wire1,
+        Some(sum1.root_dir_id),
+        false,
+        100,
+    )
+    .unwrap();
+    let mut dup_recs = valid_inc_recs.clone();
+    let dup_write = valid_inc_recs
+        .iter()
+        .find(|r| matches!(r, StreamRecord::Write { .. }))
+        .cloned()
+        .expect("incremental stream has a Write record");
+    dup_recs.push(dup_write);
+    let dup_wire = encode_stream(&valid_inc_hdr, &dup_recs).unwrap();
+    let dup_sum = recv_bytes_with_base_and_tracker(
+        &mut dup_pool,
+        &mut dup_dev,
+        &mut dup_tracker,
+        &mut dup_base,
+        m2,
+        &dup_wire,
+        None,
+        false,
+        130,
+    )
+    .expect("duplicated identical Write currently deduplicates cleanly");
+    assert_eq!(
+        dup_sum.root_logical_blake3,
+        valid_inc_hdr.target_root_logical
+    );
+    assert_datasets_equal(
+        &mut s_pool,
+        &mut s_dev,
+        &mut dup_pool,
+        &mut dup_dev,
+        8,
+        &BTreeMap::new(),
+    );
+
+    // Power-loss reopen on r_pool must still read back original S1 byte-for-byte
+    // after all rejected attempts.
+    let mut check_dev = SimBlockDev::open_from_image(r_dev.durable_bytes().to_vec()).unwrap();
+    let reopened = Pool::open(&mut check_dev, layout, None, 64)
+        .unwrap()
+        .unwrap();
     assert_eq!(reopened.committed_txg(), Txg::new(1));
     assert_eq!(
         reopened.objset().root().logical_blake3().unwrap(),
         s1_logical
     );
-    let r_f1 = read_dnode_unchecked(&reopened, &mut r_dev, f1.id).unwrap();
+    let r_f1 = read_dnode_unchecked(&reopened, &mut check_dev, f1.id).unwrap();
+    let mut got = [0u8; BLOCK_SIZE];
+    read_object_block(
+        &mut check_dev,
+        &mut BlockCache::new(8).unwrap(),
+        &layout,
+        &r_f1,
+        0,
+        &mut got,
+    )
+    .unwrap();
+    assert_eq!(got, *make_block(1, false));
+
+    // Positive control: applying the unmodified valid_inc_wire to r_pool after
+    // all rejections succeeds cleanly and matches S2 byte-for-byte.
+    let pos_sum = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &valid_inc_wire,
+        None,
+        false,
+        131,
+    )
+    .expect("positive control valid_inc_wire must succeed after rejections");
+    assert_eq!(
+        pos_sum.root_logical_blake3,
+        valid_inc_hdr.target_root_logical
+    );
+    assert_eq!(r_base.current().unwrap().manifest_id, m2);
+    assert_eq!(r_base.current().unwrap().local_txg, Txg::new(2));
+    assert_datasets_equal(
+        &mut s_pool,
+        &mut s_dev,
+        &mut r_pool,
+        &mut r_dev,
+        8,
+        &BTreeMap::new(),
+    );
+}
+
+#[test]
+fn enospc_mid_recv_rolls_back_cleanly() {
+    let sender_layout = test_layout(256);
+    let small_layout = test_layout(64); // minimum data blocks
+    let lineage = [0xD6; 16];
+
+    let mut s_dev = SimBlockDev::new(sender_layout.total_blocks());
+    let mut s_pool = Pool::new_empty(sender_layout, [0x54; 32], 64).unwrap();
+    let f1 = s_pool
+        .alloc_object(&mut s_dev, ObjectType::FileData, 0o100_644, 0, 0, 1)
+        .unwrap();
+    s_pool
+        .write_object_block(
+            &mut s_dev,
+            f1,
+            0,
+            &make_block(1, false),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+    s_pool.commit_txg(&mut s_dev, 10, false, false).unwrap();
+    let s1_bp = *s_pool.objset().root_bp();
+    let s1_logical = s_pool.objset().root().logical_blake3().unwrap();
+    let m1 = manifest_id!(mid_from_seed(71));
+    let (sum1, wire1) = send_full_bytes(&mut s_pool, &mut s_dev, lineage);
+    let mut s_base = AgentBaseState::with_lineage(lineage);
+    s_base
+        .set_from_pin(m1, s1_logical, s_pool.committed_txg(), lineage)
+        .unwrap();
+
+    // Write 62 incompressible blocks so a 64-data-block destination runs out of space mid-recv.
+    for idx in 1..=62u64 {
+        s_pool
+            .write_object_block(
+                &mut s_dev,
+                f1,
+                idx,
+                &make_block(100 + idx, false),
+                Some((idx + 1) * BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+    }
+    s_pool.commit_txg(&mut s_dev, 20, false, false).unwrap();
+    let (_sum2, big_inc_wire) = send_inc_bytes(&mut s_pool, &mut s_dev, &s_base, &s1_bp, lineage);
+    let m2 = manifest_id!(mid_from_seed(72));
+
+    let mut r_dev = SimBlockDev::new(small_layout.total_blocks());
+    let mut r_pool = Pool::new_empty(small_layout, [0x55; 32], 64).unwrap();
+    let mut r_base = AgentBaseState::with_lineage(lineage);
+    let mut r_tracker = ReleaseTracker::new();
+    recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m1,
+        &wire1,
+        Some(sum1.root_dir_id),
+        false,
+        100,
+    )
+    .unwrap();
+    let snap = PoolSnapshot::capture(&r_pool, &r_dev, &r_base);
+
+    let err = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &big_inc_wire,
+        None,
+        false,
+        110,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BaseRecvError::Recv(RecvError::Txg(TxgError::Cow(CowError::NoSpace)))
+        ),
+        "expected ENOSPC (NoSpace), got {err:?}"
+    );
+    assert_eq!(r_pool.state(), VolumeState::Clean);
+    snap.assert_unchanged_allowing_unflushed_writes(
+        &r_pool,
+        &r_dev,
+        &r_base,
+        "ENOSPC mid-recv rollback",
+    );
+
+    r_dev.crash_power_loss();
+    let reopened = Pool::open(&mut r_dev, small_layout, None, 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.committed_txg(), Txg::new(1));
+    assert_eq!(
+        reopened.objset().root().logical_blake3().unwrap(),
+        s1_logical
+    );
+    let dn = read_dnode_unchecked(&reopened, &mut r_dev, f1.id).unwrap();
     let mut got = [0u8; BLOCK_SIZE];
     read_object_block(
         &mut r_dev,
         &mut BlockCache::new(8).unwrap(),
-        &layout,
-        &r_f1,
+        &small_layout,
+        &dn,
         0,
         &mut got,
     )
@@ -2097,6 +2514,9 @@ fn sibling_fallback_rollback_and_branch_switch() {
     let f2 = b_pool
         .alloc_object(&mut b_dev, ObjectType::FileData, 0o100_644, 0, 0, 2)
         .unwrap();
+    let f3 = b_pool
+        .alloc_object(&mut b_dev, ObjectType::FileData, 0o100_644, 0, 0, 3)
+        .unwrap();
     b_pool
         .write_object_block(
             &mut b_dev,
@@ -2117,6 +2537,16 @@ fn sibling_fallback_rollback_and_branch_switch() {
             true,
         )
         .unwrap();
+    b_pool
+        .write_object_block(
+            &mut b_dev,
+            f3,
+            0,
+            &make_block(30, false),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
     b_pool.commit_txg(&mut b_dev, 10, true, false).unwrap();
     let base_b_bp = *b_pool.objset().root_bp();
     let base_b_logical = b_pool.objset().root().logical_blake3().unwrap();
@@ -2134,7 +2564,12 @@ fn sibling_fallback_rollback_and_branch_switch() {
     s1_pool
         .write_object_block(&mut s1_dev, f1, 0, &make_block(111, false), None, false)
         .unwrap();
-    s1_pool.commit_txg(&mut s1_dev, 20, false, false).unwrap();
+    // Overwrite f3 block 0 (an object completely untouched by B -> S2) so forging
+    // the entire header in 5b2 passes base checks and must be caught by TargetDigestMismatch.
+    s1_pool
+        .write_object_block(&mut s1_dev, f3, 0, &make_block(112, false), None, false)
+        .unwrap();
+    s1_pool.commit_txg(&mut s1_dev, 20, true, false).unwrap();
     let (sum_s1, wire_s1) =
         send_inc_bytes(&mut s1_pool, &mut s1_dev, &s1_base, &base_b_bp, lineage_1);
     let m_s1 = manifest_id!(mid_from_seed(51));
@@ -2240,7 +2675,7 @@ fn sibling_fallback_rollback_and_branch_switch() {
     ));
     r_snap.assert_unchanged(&r_pool, &r_dev, &r_base, "sibling B->S2 onto S1");
 
-    // 5b: Even forging lineage_id = lineage_1 on incremental S1 -> S2 is rejected!
+    // 5b: Even forging lineage_id = lineage_1 on incremental B -> S2 is rejected!
     let (hdr_b_to_s2, recs_b_to_s2) = decode_stream(&wire_b_to_s2).unwrap();
     let mut forged_hdr = hdr_b_to_s2;
     forged_hdr.lineage_id = lineage_1;
@@ -2266,6 +2701,41 @@ fn sibling_fallback_rollback_and_branch_switch() {
         &r_dev,
         &r_base,
         "forged-lineage sibling incremental",
+    );
+
+    // 5b2: Last line of defense — forge the ENTIRE header (lineage, base manifest_id,
+    // and base root_logical) to match S1 on incremental B -> S2. Because S1 modified
+    // f3 block 0 (an object untouched by B -> S2), TargetDigestMismatch catches it and rolls back.
+    let mut full_forged_hdr = hdr_b_to_s2;
+    full_forged_hdr.lineage_id = lineage_1;
+    let forged_base = full_forged_hdr.base.as_mut().unwrap();
+    forged_base.manifest_id = m_s1;
+    forged_base.root_logical = sum_s1.header.target_root_logical;
+    let full_forged_wire = encode_stream(&full_forged_hdr, &recs_b_to_s2).unwrap();
+    let err = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m_s2,
+        &full_forged_wire,
+        None,
+        true,
+        122,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BaseRecvError::Recv(RecvError::TargetDigestMismatch { .. })
+        ),
+        "expected TargetDigestMismatch on full-header forge, got {err:?}"
+    );
+    r_snap.assert_unchanged_allowing_unflushed_writes(
+        &r_pool,
+        &r_dev,
+        &r_base,
+        "full-header-forged sibling incremental",
     );
 
     // 5c: Sender side rejects cross-lineage send_incremental_with_base with zero I/O
@@ -2539,14 +3009,95 @@ fn crash_during_incremental_recv_preserves_old_root_and_base_record() {
     let (sum2, wire2) = send_inc_bytes(&mut s_pool, &mut s_dev, &s_base, &base_bp, lineage);
     let m2 = manifest_id!(mid_from_seed(62));
 
-    // Part A: Inject faults on Barrier #1 and Barrier #2 flush and on the first
-    // write during incremental recv; verify BaseRecord stays strictly unchanged
-    // and power-loss reopen recovers intact old root (TXG 1).
-    for (target, offset) in [
-        (FaultTarget::Flush, 0usize),
-        (FaultTarget::Flush, 1usize),
-        (FaultTarget::Write, 0usize),
-    ] {
+    // Part B (run first so we measure the exact write/flush op counts for Part A):
+    // Record every write & flush boundary during a succeeding incremental recv and
+    // deep-read every DropAll, KeepAll, and fixed-seed RandomSubset image against
+    // the full old or new LogicalDataset snapshot.
+    let mut r_dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut r_pool = Pool::new_empty(layout, [0x73; 32], 64).unwrap();
+    let mut r_base = AgentBaseState::with_lineage(lineage);
+    let mut r_tracker = ReleaseTracker::new();
+    recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m1,
+        &wire1,
+        Some(sum1.root_dir_id),
+        false,
+        100,
+    )
+    .unwrap();
+    let empty_extras = BTreeMap::new();
+    let old_dataset = snapshot_logical_dataset(&mut r_pool, &mut r_dev, 8, &empty_extras);
+
+    let writes_before = r_dev.write_ops();
+    let flushes_before = r_dev.flush_ops();
+    r_dev.clear_recorder();
+    r_dev.set_recording(true);
+    let rsum = recv_bytes_with_base_and_tracker(
+        &mut r_pool,
+        &mut r_dev,
+        &mut r_tracker,
+        &mut r_base,
+        m2,
+        &wire2,
+        Some(sum2.root_dir_id),
+        true,
+        110,
+    )
+    .unwrap();
+    assert_eq!(rsum.root_logical_blake3, new_logical);
+    let inc_write_count = r_dev.write_ops() - writes_before;
+    let inc_flush_count = r_dev.flush_ops() - flushes_before;
+    assert!(inc_write_count > 0);
+    assert!(inc_flush_count >= 2);
+    let new_dataset = snapshot_logical_dataset(&mut r_pool, &mut r_dev, 8, &empty_extras);
+
+    let mut images = r_dev.enumerate_boundary_images(SubsetPolicy::DropAll);
+    images.extend(r_dev.enumerate_write_boundary_images());
+    for seed in [0x1111_2222u64, 0x3333_4444, 0x5555_6666, 0x7777_8888] {
+        images.extend(r_dev.enumerate_boundary_images(SubsetPolicy::RandomSubset { seed }));
+    }
+
+    let mut saw_old = false;
+    let mut saw_new = false;
+    for img in images {
+        let mut cdev = SimBlockDev::open_from_image(img).unwrap();
+        let mut reopened = Pool::open(&mut cdev, layout, None, 64).unwrap().unwrap();
+        let recovered = snapshot_logical_dataset(&mut reopened, &mut cdev, 8, &empty_extras);
+        if recovered.logical_digest == old_logical {
+            assert_eq!(reopened.committed_txg(), Txg::new(1));
+            assert_eq!(
+                recovered, old_dataset,
+                "recovered old image must match full old dataset"
+            );
+            saw_old = true;
+        } else {
+            assert_eq!(recovered.logical_digest, new_logical);
+            assert_eq!(reopened.committed_txg(), Txg::new(2));
+            assert_eq!(
+                recovered, new_dataset,
+                "recovered new image must match full new dataset"
+            );
+            saw_new = true;
+        }
+    }
+    assert!(saw_old && saw_new);
+
+    // Part A: Inject faults on EVERY flush (Barrier #1 & #2) and EVERY write index
+    // during incremental recv; verify BaseRecord stays strictly unchanged and
+    // power-loss reopen recovers the full intact old dataset (TXG 1).
+    let mut fault_cases = Vec::new();
+    for offset in 0..inc_flush_count {
+        fault_cases.push((FaultTarget::Flush, offset));
+    }
+    for offset in 0..inc_write_count {
+        fault_cases.push((FaultTarget::Write, offset));
+    }
+
+    for (target, offset) in fault_cases {
         let mut r_dev = SimBlockDev::new(layout.total_blocks());
         let mut r_pool = Pool::new_empty(layout, [0x72; 32], 64).unwrap();
         let mut r_base = AgentBaseState::with_lineage(lineage);
@@ -2587,84 +3138,17 @@ fn crash_during_incremental_recv_preserves_old_root_and_base_record() {
         assert_eq!(r_pool.state(), VolumeState::Failed);
         assert_eq!(
             r_base, expected_base,
-            "failed incremental recv must never mutate BaseRecord"
+            "failed incremental recv must never mutate BaseRecord ({target:?} +{offset})"
         );
 
         r_dev.crash_power_loss();
         r_dev.reset_faults();
-        let reopened = Pool::open(&mut r_dev, layout, None, 64).unwrap().unwrap();
+        let mut reopened = Pool::open(&mut r_dev, layout, None, 64).unwrap().unwrap();
         assert_eq!(reopened.committed_txg(), Txg::new(1));
+        let recovered = snapshot_logical_dataset(&mut reopened, &mut r_dev, 8, &empty_extras);
         assert_eq!(
-            reopened.objset().root().logical_blake3().unwrap(),
-            old_logical
+            recovered, old_dataset,
+            "reopen after {target:?} +{offset} fault must recover intact old dataset"
         );
-        let dn = read_dnode_unchecked(&reopened, &mut r_dev, f1.id).unwrap();
-        let mut got = [0u8; BLOCK_SIZE];
-        read_object_block(
-            &mut r_dev,
-            &mut BlockCache::new(8).unwrap(),
-            &layout,
-            &dn,
-            0,
-            &mut got,
-        )
-        .unwrap();
-        assert_eq!(got, *old_bytes);
-        assert!(read_dnode_unchecked(&reopened, &mut r_dev, f2.id).is_none());
     }
-
-    // Part B: Record every write & flush boundary during a succeeding incremental
-    // recv and verify every DropAll and KeepAll image recovers cleanly to old or new root.
-    let mut r_dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
-    let mut r_pool = Pool::new_empty(layout, [0x73; 32], 64).unwrap();
-    let mut r_base = AgentBaseState::with_lineage(lineage);
-    let mut r_tracker = ReleaseTracker::new();
-    recv_bytes_with_base_and_tracker(
-        &mut r_pool,
-        &mut r_dev,
-        &mut r_tracker,
-        &mut r_base,
-        m1,
-        &wire1,
-        Some(sum1.root_dir_id),
-        false,
-        100,
-    )
-    .unwrap();
-    r_dev.clear_recorder();
-    r_dev.set_recording(true);
-    let rsum = recv_bytes_with_base_and_tracker(
-        &mut r_pool,
-        &mut r_dev,
-        &mut r_tracker,
-        &mut r_base,
-        m2,
-        &wire2,
-        Some(sum2.root_dir_id),
-        true,
-        110,
-    )
-    .unwrap();
-    assert_eq!(rsum.root_logical_blake3, new_logical);
-
-    let mut saw_old = false;
-    let mut saw_new = false;
-    for img in r_dev
-        .enumerate_boundary_images(SubsetPolicy::DropAll)
-        .into_iter()
-        .chain(r_dev.enumerate_write_boundary_images())
-    {
-        let mut cdev = SimBlockDev::open_from_image(img).unwrap();
-        let reopened = Pool::open(&mut cdev, layout, None, 64).unwrap().unwrap();
-        let logical = reopened.objset().root().logical_blake3().unwrap();
-        if logical == old_logical {
-            assert_eq!(reopened.committed_txg(), Txg::new(1));
-            saw_old = true;
-        } else {
-            assert_eq!(logical, new_logical);
-            assert_eq!(reopened.committed_txg(), Txg::new(2));
-            saw_new = true;
-        }
-    }
-    assert!(saw_old && saw_new);
 }
