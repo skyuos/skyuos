@@ -80,6 +80,8 @@ pub use mmu_map::{
     TlbInvalidator, PCID_MASK,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use p0_gate::arch::{default_event_irq_handler, set_default_irq_lapic_base};
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use p0_gate::send_event_ipi_via_lapic;
 #[cfg(all(feature = "test-console", target_arch = "x86_64", target_os = "none"))]
 pub use p0_gate::SerialConsoleSink;
@@ -91,7 +93,7 @@ pub use p0_gate::{
     NoP0Extension, P0ExtensionHandler, P0GateError, P0MemIo, SnapAckQueue, SnapAckQueueTable,
     SnapCommitAckOutcome, UnifiedDispatchCtx, EVENT_INJECT_IPI_VECTOR, EVENT_IRQ_DOORBELL_STUB_VA,
     EVENT_IRQ_INJECT_STUB_VA, EVENT_IRQ_STUB_MAX_LEN, EVENT_IRQ_STUB_OFFSET, EVENT_IRQ_STUB_STRIDE,
-    EVENT_IRQ_TIMER_STUB_VA, MAX_SNAP_ACK_QUEUE, SNAP_ACK_NOTICE_LEN,
+    EVENT_IRQ_TIMER_STUB_VA, SNAP_ACK_NOTICE_LEN,
 };
 #[cfg(feature = "test-console")]
 pub use p0_gate::{handle_console_write, ConsoleSink, MAX_CONSOLE_WRITE_LEN};

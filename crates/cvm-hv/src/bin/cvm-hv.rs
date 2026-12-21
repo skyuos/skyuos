@@ -745,7 +745,7 @@ mod boot {
     fn discover_madt_from_sdt(sdt_paddr: u64, entry_size: usize) -> Option<&'static [u8]> {
         let hdr = read_phys_slice(sdt_paddr, SDT_HEADER_LEN)?;
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if len < SDT_HEADER_LEN || len > MAX_ACPI_TABLE_LEN {
+        if !(SDT_HEADER_LEN..=MAX_ACPI_TABLE_LEN).contains(&len) {
             return None;
         }
         let table = read_phys_slice(sdt_paddr, len)?;
@@ -1666,27 +1666,49 @@ mod boot {
         }
 
         let map = build_core0_p0_smoke_map();
+        let agent_shared = [None, Some(&CORE0_SHARED_STATE)];
+        let queues = cvm_hv::p0_gate::SnapAckQueueTable::new();
+        let mut p0_mem = SmokeP0Mem;
         let mut no_ipi = NoopEventIpi;
-        let out = cvm_hv::p0_gate::handle_inject_agent_event(
+        let mut ext = cvm_hv::p0_gate::NoP0Extension;
+        #[cfg(feature = "test-console")]
+        let mut console = cvm_hv::p0_gate::SerialConsoleSink;
+        let regs = cvm_hv::syscall::HypercallRegs {
+            rax: hv_abi::P0CallNumber::InjectAgentEvent.as_u64(),
+            rdi: 1, // target agent 1 (running user ASID on core 0)
+            rsi: u64::from(hv_abi::EV_VIRTIO_BLK),
+            ..cvm_hv::syscall::HypercallRegs::default()
+        };
+        let res = cvm_hv::p0_gate::dispatch_p0_call(
             &map,
             0, // Partition 0 caller
             0, // core 0
-            1, // target agent 1 (running user ASID on core 0)
-            hv_abi::EV_VIRTIO_BLK,
-            &CORE0_SHARED_STATE,
+            0, // worker 0
+            0x0010_0000,
+            &regs,
+            &agent_shared,
             None,
             &CORE0_ACTIVE_USERS,
+            &queues,
+            &mut p0_mem,
             &mut no_ipi,
-        )
-        .expect("HV17 live InjectAgentEvent in timer ISR");
-        assert!(out.interrupted_user_asid);
-        assert!(!out.ipi_sent);
-        assert_eq!(
-            out.pending_events & hv_abi::EV_VIRTIO_BLK,
-            hv_abi::EV_VIRTIO_BLK
+            &mut ext,
+            #[cfg(feature = "test-console")]
+            &mut console,
         );
+        assert_eq!(res, cvm_hv::syscall::HypercallResult::status(HvStatus::Ok));
+        assert!(CORE0_ACTIVE_USERS.take_local_interrupt(0));
         IRQ_INJECT_FIRED.store(true, Ordering::Release);
-        CORE0_ACTIVE_USERS.take_local_interrupt(0)
+
+        // Clear custom override so the real hardware self-IPI on vector 0x42
+        // runs through the default production `default_event_irq_handler`, which
+        // sends EOI and unwinds CPL3 `user_root` with `UserExitReason::PendingEvent`.
+        cvm_hv::p0_gate::arch::clear_event_irq_handler();
+        // Safety: slot 0 is initialized and only read via shared `&PerCoreState` after boot.
+        let core0: &PerCoreState = unsafe { &*PER_CORE_STATES.0[0].get() };
+        cvm_hv::p0_gate::send_event_ipi_via_lapic(&lapic, core::slice::from_ref(core0), 0)
+            .expect("HV17 real xAPIC self-IPI on vector 0x42");
+        false
     }
 
     fn test_core0_p0_gate_and_event_inject(
@@ -1735,6 +1757,7 @@ mod boot {
                 1, // agent caller
                 0,
                 0,
+                0x0010_0000,
                 &regs,
                 &agent_shared,
                 None,
@@ -1760,6 +1783,7 @@ mod boot {
                 0, // Partition 0 caller
                 0,
                 0,
+                0x0010_0000,
                 &regs,
                 &agent_shared,
                 None,
