@@ -236,6 +236,8 @@ pub struct Scheduler {
     in_run_queue: BTreeSet<TaskId>,
     sleep_queue: BTreeSet<(u64, TaskId)>,
     sleep_deadlines: BTreeMap<TaskId, u64>,
+    sleep_meta: BTreeMap<TaskId, (u64, Option<Errno>)>,
+    next_sleep_gen: u64,
     current: Option<TaskId>,
     current_deadline_ns: Option<u64>,
     timer_armed_ns: Option<u64>,
@@ -265,6 +267,8 @@ impl Scheduler {
             in_run_queue: BTreeSet::new(),
             sleep_queue: BTreeSet::new(),
             sleep_deadlines: BTreeMap::new(),
+            sleep_meta: BTreeMap::new(),
+            next_sleep_gen: 1,
             current: None,
             current_deadline_ns: None,
             timer_armed_ns: None,
@@ -397,7 +401,35 @@ impl Scheduler {
             }
         }
         self.remove_from_run_queue(tid);
+        self.cancel_sleep(tid);
         Some(tid)
+    }
+
+    /// Removes `tid` from execution and the run queue, cancels any pending sleep, marks it
+    /// [`TaskState::Blocked`], and returns a fresh generation token tracked by [`Self::sleep_gen`].
+    pub fn block_task(&mut self, tid: TaskId) -> Result<u64, Errno> {
+        let Some(task) = self.tasks.get_mut(&tid) else {
+            return Err(Errno::ESRCH);
+        };
+        if task.is_terminal() {
+            return Err(Errno::EINVAL);
+        }
+        task.state = TaskState::Blocked;
+        if self.current == Some(tid) {
+            self.current = None;
+            self.current_deadline_ns = None;
+        }
+        self.remove_from_run_queue(tid);
+        self.cancel_sleep(tid);
+        let gen = self.alloc_sleep_gen();
+        self.sleep_meta.insert(tid, (gen, None));
+        Ok(gen)
+    }
+
+    /// Returns the active wait/sleep generation token for `tid`, or `None` if `tid` is not
+    /// currently blocked via [`Self::block_task`] or sleeping with an armed deadline.
+    pub fn sleep_gen(&self, tid: TaskId) -> Option<u64> {
+        self.sleep_meta.get(&tid).map(|&(gen, _)| gen)
     }
 
     /// Terminates the current task with `exit_code`, removes it from the scheduler, and returns it.
@@ -425,6 +457,9 @@ impl Scheduler {
     /// Wakes all sleeping tasks whose deadline is `<= now_ns`, transitioning them to
     /// [`TaskState::Runnable`] and appending them to the FIFO run queue.
     ///
+    /// If a sleep was armed via [`Self::sleep_timeout`], writes its negated timeout errno to
+    /// `task.regs.rax` atomically before marking the task runnable.
+    ///
     /// Returns the number of tasks woken.
     pub fn wake_expired(&mut self, now_ns: u64) -> usize {
         let mut woken = 0usize;
@@ -434,8 +469,12 @@ impl Scheduler {
             }
             self.sleep_queue.remove(&(deadline, tid));
             self.sleep_deadlines.remove(&tid);
+            let timeout_errno = self.sleep_meta.remove(&tid).and_then(|(_, err)| err);
             if let Some(task) = self.tasks.get_mut(&tid) {
                 if task.state == TaskState::Blocked {
+                    if let Some(errno) = timeout_errno {
+                        task.regs.rax = errno.to_linux_ret();
+                    }
                     task.state = TaskState::Runnable;
                     if self.current != Some(tid) {
                         self.push_runnable(tid);
@@ -505,6 +544,29 @@ impl Scheduler {
         tid: TaskId,
         req: TimeSpec,
     ) -> Result<SleepOutcome, Errno> {
+        let (outcome, _) = self.sleep_with_timeout_errno(frame, tid, req, None)?;
+        Ok(outcome)
+    }
+
+    /// Like [`Self::nanosleep`], but records `timeout_errno` to be written into `task.regs.rax`
+    /// atomically when the sleep deadline expires, and returns the monotonic sleep generation token.
+    pub fn sleep_timeout<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        tid: TaskId,
+        req: TimeSpec,
+        timeout_errno: Errno,
+    ) -> Result<(SleepOutcome, Option<u64>), Errno> {
+        self.sleep_with_timeout_errno(frame, tid, req, Some(timeout_errno))
+    }
+
+    fn sleep_with_timeout_errno<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        tid: TaskId,
+        req: TimeSpec,
+        timeout_errno: Option<Errno>,
+    ) -> Result<(SleepOutcome, Option<u64>), Errno> {
         let dur_u128 = req.to_ns_u128()?;
         let Some(task) = self.tasks.get(&tid) else {
             return Err(Errno::ESRCH);
@@ -513,7 +575,7 @@ impl Scheduler {
             return Err(Errno::EINVAL);
         }
         if dur_u128 == 0 {
-            return Ok(SleepOutcome::Immediate);
+            return Ok((SleepOutcome::Immediate, None));
         }
 
         let now = frame.monotonic_ns();
@@ -522,7 +584,7 @@ impl Scheduler {
             .and_then(|d| now.checked_add(d))
             .unwrap_or(u64::MAX);
         if deadline <= now {
-            return Ok(SleepOutcome::Immediate);
+            return Ok((SleepOutcome::Immediate, None));
         }
 
         if self.current == Some(tid) {
@@ -535,12 +597,17 @@ impl Scheduler {
         if let Some(task) = self.tasks.get_mut(&tid) {
             task.state = TaskState::Blocked;
         }
+        let gen = self.alloc_sleep_gen();
         self.sleep_deadlines.insert(tid, deadline);
         self.sleep_queue.insert((deadline, tid));
+        self.sleep_meta.insert(tid, (gen, timeout_errno));
         self.reprogram_timer_with_now(frame, now);
-        Ok(SleepOutcome::Sleeping {
-            deadline_ns: deadline,
-        })
+        Ok((
+            SleepOutcome::Sleeping {
+                deadline_ns: deadline,
+            },
+            Some(gen),
+        ))
     }
 
     /// Reprograms `frame`'s timer to `min(current_quantum_deadline, earliest_sleep_deadline)`.
@@ -681,7 +748,15 @@ impl Scheduler {
         }
     }
 
-    fn cancel_sleep(&mut self, tid: TaskId) {
+    fn alloc_sleep_gen(&mut self) -> u64 {
+        let gen = self.next_sleep_gen;
+        self.next_sleep_gen = self.next_sleep_gen.wrapping_add(1);
+        gen
+    }
+
+    /// Cancels any pending sleep timer / block generation and associated timeout metadata for `tid`.
+    pub fn cancel_sleep(&mut self, tid: TaskId) {
+        self.sleep_meta.remove(&tid);
         if let Some(old_deadline) = self.sleep_deadlines.remove(&tid) {
             self.sleep_queue.remove(&(old_deadline, tid));
         }

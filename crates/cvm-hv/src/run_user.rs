@@ -822,6 +822,81 @@ pub mod arch {
             pop rax
             popfq
             ret
+
+        .p2align 4
+        .global cvm_hv_run_user_xsave_save_check
+        cvm_hv_run_user_xsave_save_check:
+            // Pure integer asm invoked strictly on hv_cr3[c] BEFORE any Rust
+            // prologue executes inside an external IRQ stub.
+            // Returns rax = 1 if an armed XSAVE swap was performed, else 0.
+            push rcx
+            push rdx
+            push r10
+            push r11
+
+            mov rax, qword ptr [{meta_core_id}]
+            cmp rax, {max_cores}
+            jae 2f
+            shl rax, 5
+            lea r10, [rip + CORE_XSAVE_SWAPS]
+            add r10, rax
+
+            cmp dword ptr [r10 + 0], 1
+            jne 2f
+
+            mov dword ptr [r10 + 0], 0
+            mov eax, dword ptr [r10 + 8]
+            mov edx, dword ptr [r10 + 12]
+            mov r11, qword ptr [r10 + 16]
+            xsave64 [r11]
+            mov r11, qword ptr [r10 + 24]
+            xrstor64 [r11]
+            mov dword ptr [r10 + 4], 1
+            mov eax, 1
+            jmp 3f
+
+        2:
+            xor eax, eax
+        3:
+            pop r11
+            pop r10
+            pop rdx
+            pop rcx
+            ret
+
+        .p2align 4
+        .global cvm_hv_run_user_xsave_restore_rearm
+        cvm_hv_run_user_xsave_restore_rearm:
+            // Pure integer asm invoked strictly on hv_cr3[c] AFTER Rust returns
+            // STUB_ACTION_RESUME from an external IRQ that interrupted a user ASID.
+            // Restores the captured user XSAVE state and re-arms CORE_XSAVE_SWAPS[c].
+            push rax
+            push rcx
+            push rdx
+            push r10
+            push r11
+
+            mov rax, qword ptr [{meta_core_id}]
+            cmp rax, {max_cores}
+            jae 4f
+            shl rax, 5
+            lea r10, [rip + CORE_XSAVE_SWAPS]
+            add r10, rax
+
+            mov eax, dword ptr [r10 + 8]
+            mov edx, dword ptr [r10 + 12]
+            mov r11, qword ptr [r10 + 16]
+            xrstor64 [r11]
+            mov dword ptr [r10 + 4], 0
+            mov dword ptr [r10 + 0], 1
+
+        4:
+            pop r11
+            pop r10
+            pop rdx
+            pop rcx
+            pop rax
+            ret
         "#,
         meta_core_id = const (ENTRY_AREA_META_VA + META_OFF_CORE_ID as u64) as i32,
         max_cores = const MAX_CORES as u64,
@@ -829,6 +904,8 @@ pub mod arch {
 
     extern "C" {
         fn cvm_hv_run_user_xsave_swap();
+        pub(crate) fn cvm_hv_run_user_xsave_save_check() -> u64;
+        pub(crate) fn cvm_hv_run_user_xsave_restore_rearm();
     }
 
     /// RAII guard ensuring a core's `active` and `busy` flags are always
@@ -1185,6 +1262,62 @@ pub mod arch {
             let resume_rsp = ctx.saved_hv_rsp;
             cvm_hv_run_user_return(resume_rsp);
         }
+    }
+
+    /// Aborts the currently running user-ASID transition on this core and
+    /// unwinds directly back to [`execute_user_asid_via_trampoline`] on
+    /// `hv_cr3[c]` with [`UserExitReason::PendingEvent`] and the interrupted
+    /// user GPRs/`RIP`/`RFLAGS`/`RSP` captured intact.
+    ///
+    /// Returns without unwinding if no user ASID is active on this core or if
+    /// the interrupted frame was not executing in `CPL3` (`from_user == 1`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called on `hv_cr3[c]` strictly after
+    /// [`cvm_hv_run_user_xsave_save_check`] has saved user `XSAVE` state and
+    /// restored hypervisor `XSAVE` state. Any LAPIC EOI must be issued before
+    /// calling this helper.
+    pub(crate) unsafe fn abort_user_asid_for_pending_event(
+        frame: &ExceptionFrame,
+        saved_gprs: &SavedExceptionGprs,
+    ) {
+        if frame.from_user != 1 {
+            return;
+        }
+        let Ok(core_id) = current_core_id() else {
+            return;
+        };
+        if !CORE_GUARDS.take_active(core_id) {
+            return;
+        }
+        let ctx = &mut (*CORE_BUFFERS.0[core_id].get()).ctx;
+        let gprs = SavedGprs {
+            rax: saved_gprs.rax,
+            rbx: saved_gprs.rbx,
+            rcx: saved_gprs.rcx,
+            rdx: saved_gprs.rdx,
+            rsi: saved_gprs.rsi,
+            rdi: saved_gprs.rdi,
+            rbp: saved_gprs.rbp,
+            r8: saved_gprs.r8,
+            r9: saved_gprs.r9,
+            r10: saved_gprs.r10,
+            r11: saved_gprs.r11,
+            r12: saved_gprs.r12,
+            r13: saved_gprs.r13,
+            r14: saved_gprs.r14,
+            r15: saved_gprs.r15,
+            rsp: frame.rsp,
+            rip: frame.rip,
+            rflags: frame.rflags,
+        };
+        ctx.trap_kind = UserExitReason::PendingEvent as u32;
+        ctx.exit_gprs = gprs;
+        ctx.exit_frame = *frame;
+        write_meta_hv_stack_top(ctx.saved_hv_stack_top);
+        let resume_rsp = ctx.saved_hv_rsp;
+        cvm_hv_run_user_return(resume_rsp);
     }
 
     /// Executes one full per-core bare-metal `hv_cr3[c] -> user_root CPL3 ->
