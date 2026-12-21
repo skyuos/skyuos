@@ -168,6 +168,17 @@ pub enum EntropyError {
     Errno(Errno),
 }
 
+/// Outcome of an entropy-reading syscall (`getrandom`, `/dev/random`, or pseudo-file read)
+/// that keeps blocking `WouldBlock` distinct from returning `EAGAIN` to userspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EntropyIoOutcome {
+    /// Completed (or partially completed after >=1 chunk) with this many bytes copied.
+    Copied(u64),
+    /// Blocking mode hit an unready entropy pool; dispatcher must park the task and retry
+    /// instead of returning `EAGAIN` to userspace.
+    WouldBlock,
+}
+
 impl From<EntropyError> for Errno {
     fn from(err: EntropyError) -> Self {
         match err {
@@ -188,16 +199,17 @@ pub trait EntropySource {
     fn fill_bytes(&mut self, dst: &mut [u8], mode: EntropyMode) -> Result<(), EntropyError>;
 
     /// Reseeds the generator (required on checkpoint/snapshot restore to prevent stream replay).
-    fn reseed(&mut self, _seed: [u8; 32]) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
-    }
+    fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno>;
 }
 
 /// Generates an RFC 4122 version-4 UUID suitable for `/proc/sys/kernel/random/boot_id`.
+///
+/// Draws with [`EntropyMode::NonBlock`] so an unseeded entropy pool fails cleanly with
+/// [`Errno::EAGAIN`] instead of producing a predictable boot identifier.
 pub fn generate_boot_id<E: EntropySource>(entropy: &mut E) -> Result<[u8; 16], Errno> {
     let mut id = [0u8; 16];
     entropy
-        .fill_bytes(&mut id, EntropyMode::Insecure)
+        .fill_bytes(&mut id, EntropyMode::NonBlock)
         .map_err(Errno::from)?;
     id[6] = (id[6] & 0x0f) | 0x40;
     id[8] = (id[8] & 0x3f) | 0x80;
@@ -387,64 +399,75 @@ pub const fn getrandom_entropy_mode(flags: u32) -> EntropyMode {
 /// [`PREEMPT_COPY_CHUNK`] (64 KiB) bytes (unmasking, draining, invoking `on_preempt_point`, and
 /// unconditionally re-masking guest events), always scrubs the scratch buffer before returning,
 /// and returns `Ok(copied as u64)` if a later chunk fails after at least one chunk was committed.
+#[allow(clippy::too_many_arguments)]
 fn stream_to_user_with_preempt<F, G, P>(
     frame: &mut F,
     asid: u16,
     user_buf: u64,
     len: usize,
+    mode: EntropyMode,
     scrub_scratch: bool,
     mut fill: G,
     mut on_preempt_point: P,
-) -> Result<u64, Errno>
+) -> Result<EntropyIoOutcome, Errno>
 where
     F: VerifiedFrame,
-    G: FnMut(&mut [u8]) -> Result<(), Errno>,
+    G: FnMut(&mut [u8]) -> Result<(), EntropyError>,
     P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     let target = len.min(GETRANDOM_MAX_LEN);
     validate_user_range(user_buf, target)?;
     if target == 0 {
-        return Ok(0);
+        return Ok(EntropyIoOutcome::Copied(0));
     }
 
     let mut chunk = [0u8; GETRANDOM_CHUNK_SIZE];
     let mut copied = 0usize;
     let mut next_preempt = PREEMPT_COPY_CHUNK;
 
-    let result = (|| -> Result<u64, Errno> {
+    let result = (|| -> Result<EntropyIoOutcome, EntropyError> {
         while copied < target {
             if copied >= next_preempt {
                 frame.set_events_masked(false);
                 let events = frame.take_pending_events();
                 let res = on_preempt_point(frame, events);
                 frame.set_events_masked(true);
-                res?;
+                res.map_err(EntropyError::Errno)?;
                 next_preempt = copied.saturating_add(PREEMPT_COPY_CHUNK);
             }
 
             let step = (target - copied).min(chunk.len());
             fill(&mut chunk[..step])?;
-            let va = user_buf.checked_add(copied as u64).ok_or(Errno::EFAULT)?;
+            let va = user_buf
+                .checked_add(copied as u64)
+                .ok_or(EntropyError::Errno(Errno::EFAULT))?;
             frame
                 .user_space_mut()
                 .copy_to_user(asid, va, &chunk[..step])
-                .map_err(Errno::from)?;
+                .map_err(|e| EntropyError::Errno(Errno::from(e)))?;
             copied += step;
         }
-        Ok(copied as u64)
+        Ok(EntropyIoOutcome::Copied(copied as u64))
     })();
 
     if scrub_scratch {
         chunk.fill(0);
     }
     match result {
-        Ok(n) => Ok(n),
-        Err(_) if copied > 0 => Ok(copied as u64),
-        Err(err) => Err(err),
+        Ok(outcome) => Ok(outcome),
+        Err(_) if copied > 0 => Ok(EntropyIoOutcome::Copied(copied as u64)),
+        Err(EntropyError::WouldBlock) if matches!(mode, EntropyMode::Block) => {
+            Ok(EntropyIoOutcome::WouldBlock)
+        }
+        Err(err) => Err(Errno::from(err)),
     }
 }
 
 /// Linux `getrandom(buf, buflen, flags)` (syscall 318).
+///
+/// In blocking mode (`GRND_NONBLOCK` and `GRND_INSECURE` both unset), an unready entropy pool
+/// returns `Ok(EntropyIoOutcome::WouldBlock)` so the dispatcher can park the task and retry
+/// instead of returning `EAGAIN` to userspace.
 pub fn sys_getrandom<F, E>(
     frame: &mut F,
     asid: u16,
@@ -452,7 +475,7 @@ pub fn sys_getrandom<F, E>(
     len: usize,
     flags: u32,
     entropy: &mut E,
-) -> Result<u64, Errno>
+) -> Result<EntropyIoOutcome, Errno>
 where
     F: VerifiedFrame,
     E: EntropySource,
@@ -464,8 +487,9 @@ where
 ///
 /// Clamps `len` to [`GETRANDOM_MAX_LEN`] before validating `user_buf`. If a preemption callback,
 /// entropy source, address check, or user-memory copy fails after at least one chunk has already
-/// been copied, returns `Ok(copied as u64)` so callers observe the committed prefix; errors before
-/// any bytes are copied propagate as `Err(errno)`.
+/// been copied, returns `Ok(EntropyIoOutcome::Copied(copied as u64))` so callers observe the
+/// committed prefix; errors before any bytes are copied propagate as `Err(errno)` (or
+/// `Ok(EntropyIoOutcome::WouldBlock)` in blocking mode).
 pub fn sys_getrandom_with_preempt<F, E, P>(
     frame: &mut F,
     asid: u16,
@@ -474,7 +498,7 @@ pub fn sys_getrandom_with_preempt<F, E, P>(
     flags: u32,
     entropy: &mut E,
     on_preempt_point: P,
-) -> Result<u64, Errno>
+) -> Result<EntropyIoOutcome, Errno>
 where
     F: VerifiedFrame,
     E: EntropySource,
@@ -487,8 +511,9 @@ where
         asid,
         user_buf,
         len,
+        mode,
         true,
-        |buf| entropy.fill_bytes(buf, mode).map_err(Errno::from),
+        |buf| entropy.fill_bytes(buf, mode),
         on_preempt_point,
     )
 }
@@ -1597,25 +1622,17 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     let trailing_slash = path.len() > 1 && path.ends_with(b"/");
     let mut parts: [&[u8]; PSEUDO_MAX_COMPONENTS] = [&[]; PSEUDO_MAX_COMPONENTS];
     let mut depth = 0usize;
-    let mut overflowed = false;
 
     for seg in path.split(|&b| b == b'/') {
         if seg.is_empty() || seg == b"." {
             continue;
         }
         if seg == b".." {
-            if depth > 0 {
-                depth -= 1;
-                if depth == 0 {
-                    overflowed = false;
-                }
-            }
+            depth = depth.saturating_sub(1);
             continue;
         }
         if depth < PSEUDO_MAX_COMPONENTS {
             parts[depth] = seg;
-        } else {
-            overflowed = true;
         }
         depth += 1;
     }
@@ -1624,11 +1641,15 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         return Ok(PseudoPathMatch::NotPseudo);
     }
 
-    // Enforce NUL, path length, and depth limits only inside `/dev` and `/proc`.
+    // Enforce NUL, depth, and normalized length limits only inside `/dev` and `/proc`.
     if path.contains(&0) {
         return Err(Errno::EINVAL);
     }
-    if path.len() > PSEUDO_MAX_PATH_LEN || overflowed || depth > PSEUDO_MAX_COMPONENTS {
+    if depth > PSEUDO_MAX_COMPONENTS {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    let normalized_len: usize = parts[..depth].iter().map(|seg| 1 + seg.len()).sum();
+    if normalized_len > PSEUDO_MAX_PATH_LEN {
         return Err(Errno::ENAMETOOLONG);
     }
 
@@ -2276,8 +2297,13 @@ impl PseudoFs {
         if (raw_flags & O_DIRECTORY) != 0 && !node.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        if (raw_flags & O_NOFOLLOW) != 0 && node.is_symlink() {
-            return Err(Errno::ELOOP);
+        if node.is_symlink() {
+            if (raw_flags & O_NOFOLLOW) != 0 {
+                return Err(Errno::ELOOP);
+            }
+            // Until LX30 follows pseudo symlinks via `readlink_pseudo_node`, reject direct opens
+            // rather than returning a descriptor to the link node that fails on `read` with EINVAL.
+            return Err(Errno::ENXIO);
         }
 
         let id = ObjectId::new(self.next_id);
@@ -2295,6 +2321,9 @@ impl PseudoFs {
     }
 
     /// Reads directly from a [`PseudoNode`] at `offset` into `dst`.
+    ///
+    /// Preserves [`EntropyError::WouldBlock`] so blocking `/dev/random` callers can park the task
+    /// rather than collapsing it to `EAGAIN`.
     pub fn read_node<E: EntropySource>(
         node: PseudoNode,
         offset: u64,
@@ -2302,9 +2331,9 @@ impl PseudoFs {
         mode: EntropyMode,
         snap: &ProcSnapshot<'_>,
         entropy: &mut E,
-    ) -> Result<usize, Errno> {
+    ) -> Result<usize, EntropyError> {
         if node.is_dir() {
-            return Err(Errno::EISDIR);
+            return Err(EntropyError::Errno(Errno::EISDIR));
         }
         match node {
             PseudoNode::DevNull => Ok(0),
@@ -2313,17 +2342,15 @@ impl PseudoFs {
                 Ok(dst.len())
             }
             PseudoNode::DevRandom => {
-                entropy.fill_bytes(dst, mode).map_err(Errno::from)?;
+                entropy.fill_bytes(dst, mode)?;
                 Ok(dst.len())
             }
             PseudoNode::DevUrandom => {
-                entropy
-                    .fill_bytes(dst, EntropyMode::Insecure)
-                    .map_err(Errno::from)?;
+                entropy.fill_bytes(dst, EntropyMode::Insecure)?;
                 Ok(dst.len())
             }
             _ => {
-                let rendered = render_proc_node(node, snap)?;
+                let rendered = render_proc_node(node, snap).map_err(EntropyError::Errno)?;
                 let slice = slice_at_offset(&rendered, offset, dst.len());
                 dst[..slice.len()].copy_from_slice(slice);
                 Ok(slice.len())
@@ -2344,6 +2371,9 @@ impl PseudoFs {
     }
 
     /// Reads from an open pseudo-file descriptor into user memory (updating `ofd.offset`).
+    ///
+    /// Returns `Ok(Some(EntropyIoOutcome::WouldBlock))` when a blocking `/dev/random` read hits an
+    /// unready entropy pool so the dispatcher can park the task instead of returning `EAGAIN`.
     #[allow(clippy::too_many_arguments)]
     pub fn try_read_fd<F, E>(
         &self,
@@ -2355,7 +2385,7 @@ impl PseudoFs {
         len: usize,
         snap: &ProcSnapshot<'_>,
         entropy: &mut E,
-    ) -> Result<Option<u64>, Errno>
+    ) -> Result<Option<EntropyIoOutcome>, Errno>
     where
         F: VerifiedFrame,
         E: EntropySource,
@@ -2387,7 +2417,7 @@ impl PseudoFs {
         snap: &ProcSnapshot<'_>,
         entropy: &mut E,
         on_preempt_point: P,
-    ) -> Result<Option<u64>, Errno>
+    ) -> Result<Option<EntropyIoOutcome>, Errno>
     where
         F: VerifiedFrame,
         E: EntropySource,
@@ -2411,16 +2441,17 @@ impl PseudoFs {
         }
 
         let nonblock = flags.contains(OpenFlags::from_bits_truncate(O_NONBLOCK));
-        let total = match node {
+        let outcome = match node {
             PseudoNode::DevNull => {
                 validate_user_range(user_buf, len.min(GETRANDOM_MAX_LEN))?;
-                0
+                EntropyIoOutcome::Copied(0)
             }
             PseudoNode::DevZero => stream_to_user_with_preempt(
                 frame,
                 asid,
                 user_buf,
                 len,
+                EntropyMode::Insecure,
                 false,
                 |buf| {
                     buf.fill(0);
@@ -2440,8 +2471,9 @@ impl PseudoFs {
                     asid,
                     user_buf,
                     len,
+                    mode,
                     true,
-                    |buf| entropy.fill_bytes(buf, mode).map_err(Errno::from),
+                    |buf| entropy.fill_bytes(buf, mode),
                     on_preempt_point,
                 )?
             }
@@ -2453,10 +2485,10 @@ impl PseudoFs {
                 let n = slice.len() as u64;
                 let desc = fds.get_mut(fd)?;
                 desc.offset = desc.offset.saturating_add(n);
-                n
+                EntropyIoOutcome::Copied(n)
             }
         };
-        Ok(Some(total))
+        Ok(Some(outcome))
     }
 
     /// Writes to an open pseudo-file descriptor (`discard` on `/dev/*`, `EROFS` on `/proc/*`).
@@ -2490,7 +2522,8 @@ impl PseudoFs {
 
     /// `pread64` for pseudo-files (does not update `ofd.offset`).
     ///
-    /// Always scrubs generated entropy from the temporary buffer even if `copy_to_user` fails.
+    /// Always scrubs generated entropy from the temporary buffer even if `copy_to_user` fails, and
+    /// preserves [`EntropyIoOutcome::WouldBlock`] for blocking `/dev/random` reads.
     #[allow(clippy::too_many_arguments)]
     pub fn try_pread64_fd<F, E>(
         &self,
@@ -2503,7 +2536,7 @@ impl PseudoFs {
         offset: i64,
         snap: &ProcSnapshot<'_>,
         entropy: &mut E,
-    ) -> Result<Option<u64>, Errno>
+    ) -> Result<Option<EntropyIoOutcome>, Errno>
     where
         F: VerifiedFrame,
         E: EntropySource,
@@ -2533,13 +2566,27 @@ impl PseudoFs {
         };
         let capped = len.min(PSEUDO_MAX_RENDER_BYTES);
         let mut buf = alloc::vec![0u8; capped];
-        let n = Self::read_node(node, offset as u64, &mut buf, mode, snap, entropy)?;
+        let n = match Self::read_node(node, offset as u64, &mut buf, mode, snap, entropy) {
+            Ok(n) => n,
+            Err(EntropyError::WouldBlock) if matches!(mode, EntropyMode::Block) => {
+                if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
+                    buf.fill(0);
+                }
+                return Ok(Some(EntropyIoOutcome::WouldBlock));
+            }
+            Err(err) => {
+                if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
+                    buf.fill(0);
+                }
+                return Err(Errno::from(err));
+            }
+        };
         let copy_res = copy_to_user_chunked(frame, asid, user_buf, &buf[..n], |_, _| Ok(()));
         if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
             buf.fill(0);
         }
         copy_res?;
-        Ok(Some(n as u64))
+        Ok(Some(EntropyIoOutcome::Copied(n as u64)))
     }
 
     /// `lseek` for pseudo-files (`/dev/*` always returns `0`, `/proc/*` seeks over offset).
@@ -2854,7 +2901,10 @@ mod tests {
         );
 
         // Zero-length succeeds without touching memory.
-        assert_eq!(sys_getrandom(&mut frame, asid, va, 0, 0, &mut rng), Ok(0));
+        assert_eq!(
+            sys_getrandom(&mut frame, asid, va, 0, 0, &mut rng),
+            Ok(EntropyIoOutcome::Copied(0))
+        );
 
         // EFAULT on unmapped buffer.
         assert_eq!(
@@ -2870,7 +2920,7 @@ mod tests {
         let n = 5000usize; // spans >1 GETRANDOM_CHUNK_SIZE chunk
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, n, 0, &mut rng1),
-            Ok(n as u64)
+            Ok(EntropyIoOutcome::Copied(n as u64))
         );
         let mut out1 = vec![0u8; n];
         frame
@@ -2880,7 +2930,7 @@ mod tests {
 
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, n, 0, &mut rng2),
-            Ok(n as u64)
+            Ok(EntropyIoOutcome::Copied(n as u64))
         );
         let mut out2 = vec![0u8; n];
         frame
@@ -2891,7 +2941,7 @@ mod tests {
 
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, n, 0, &mut rng3),
-            Ok(n as u64)
+            Ok(EntropyIoOutcome::Copied(n as u64))
         );
         let mut out3 = vec![0u8; n];
         frame
@@ -2917,7 +2967,11 @@ mod tests {
             .unwrap();
         assert_ne!(before, after);
 
-        // When unready: Block and NonBlock return WouldBlock (mapped to EAGAIN), Insecure succeeds.
+        // When unready:
+        // - Block mode returns Ok(EntropyIoOutcome::WouldBlock) (never collapses to EAGAIN)
+        // - NonBlock mode returns Err(Errno::EAGAIN)
+        // - Insecure mode succeeds
+        // - generate_boot_id / MiscProcessState::from_entropy fail with EAGAIN
         rng1.set_ready(false);
         let mut probe = [0u8; 16];
         assert_eq!(
@@ -2930,7 +2984,7 @@ mod tests {
         );
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 32, 0, &mut rng1),
-            Err(Errno::EAGAIN)
+            Ok(EntropyIoOutcome::WouldBlock)
         );
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 32, GRND_NONBLOCK, &mut rng1),
@@ -2938,8 +2992,10 @@ mod tests {
         );
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 32, GRND_INSECURE, &mut rng1),
-            Ok(32)
+            Ok(EntropyIoOutcome::Copied(32))
         );
+        assert_eq!(generate_boot_id(&mut rng1), Err(Errno::EAGAIN));
+        assert!(MiscProcessState::from_entropy(UtsName::skyuos_default(), &mut rng1).is_err());
     }
 
     #[test]
@@ -2962,6 +3018,10 @@ mod tests {
                 self.ok_calls_left -= 1;
                 self.inner.fill_bytes(dst, mode)
             }
+
+            fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno> {
+                self.inner.reseed(seed)
+            }
         }
 
         // MockFrame::default() provides ample RAM for 17 pages (64 KiB + 4 KiB).
@@ -2978,7 +3038,7 @@ mod tests {
             Err(Errno::EFAULT)
         );
 
-        // 2. Copy fault after the first 4 KiB chunk returns Ok(4096) with exact bytes written.
+        // 2. Copy fault after the first 4 KiB chunk returns Copied(4096) with exact bytes written.
         map_rw(&mut frame, asid, va, ram_base);
         let mut rng = DeterministicEntropySource::from_u64(2026);
         let mut expected_rng = DeterministicEntropySource::from_u64(2026);
@@ -2989,7 +3049,7 @@ mod tests {
 
         assert_eq!(
             sys_getrandom(&mut frame, asid, va, 2 * GETRANDOM_CHUNK_SIZE, 0, &mut rng),
-            Ok(GETRANDOM_CHUNK_SIZE as u64)
+            Ok(EntropyIoOutcome::Copied(GETRANDOM_CHUNK_SIZE as u64))
         );
         let mut actual_first = vec![0u8; GETRANDOM_CHUNK_SIZE];
         frame
@@ -2998,7 +3058,7 @@ mod tests {
             .unwrap();
         assert_eq!(actual_first, expected_first);
 
-        // 3. Entropy failure on the first chunk returns Err(Errno::EAGAIN); after 1 chunk returns Ok(4096).
+        // 3. Blocking WouldBlock on chunk 0 returns Ok(WouldBlock); after 1 chunk returns Copied(4096).
         map_rw(&mut frame, asid, va + PAGE_SIZE, ram_base + PAGE_SIZE);
         let mut fail_first = FailAfterCalls {
             inner: DeterministicEntropySource::from_u64(55),
@@ -3014,7 +3074,7 @@ mod tests {
                 0,
                 &mut fail_first
             ),
-            Err(Errno::EAGAIN)
+            Ok(EntropyIoOutcome::WouldBlock)
         );
         let mut fail_second = FailAfterCalls {
             inner: DeterministicEntropySource::from_u64(55),
@@ -3030,10 +3090,10 @@ mod tests {
                 0,
                 &mut fail_second
             ),
-            Ok(GETRANDOM_CHUNK_SIZE as u64)
+            Ok(EntropyIoOutcome::Copied(GETRANDOM_CHUNK_SIZE as u64))
         );
 
-        // 4. Preemption callback returning EINTR after PREEMPT_COPY_CHUNK returns Ok(65536)
+        // 4. Preemption callback returning EINTR after PREEMPT_COPY_CHUNK returns Copied(65536)
         //    and unconditionally re-masks guest events.
         let total_pages = (PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE) / (PAGE_SIZE as usize);
         for i in 2..total_pages {
@@ -3065,7 +3125,7 @@ mod tests {
                 Err(Errno::EINTR)
             },
         );
-        assert_eq!(ret, Ok(PREEMPT_COPY_CHUNK as u64));
+        assert_eq!(ret, Ok(EntropyIoOutcome::Copied(PREEMPT_COPY_CHUNK as u64)));
         assert_eq!(preempt_calls, 1);
         assert!(frame.events_masked());
         let mut actual_64k = vec![0u8; PREEMPT_COPY_CHUNK];
@@ -3491,6 +3551,18 @@ mod tests {
             resolve_pseudo_path(deep_pseudo.as_bytes()),
             Err(Errno::ENAMETOOLONG)
         );
+        // Deep/slash-padded paths that normalize back inside limits must succeed.
+        let deep_cancelled =
+            alloc::format!("/dev/{}/{}/null", ["a"; 17].join("/"), [".."; 17].join("/"));
+        assert_eq!(
+            resolve_pseudo_path(deep_cancelled.as_bytes()),
+            Ok(PseudoPathMatch::Node(PseudoNode::DevNull))
+        );
+        let slash_padded = alloc::format!("/dev{}null", "/".repeat(300));
+        assert_eq!(
+            resolve_pseudo_path(slash_padded.as_bytes()),
+            Ok(PseudoPathMatch::Node(PseudoNode::DevNull))
+        );
         assert_eq!(resolve_pseudo_path(b"/dev/null\0"), Err(Errno::EINVAL));
     }
 
@@ -3550,7 +3622,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, null_fd, va, 64, &snap, &mut rng),
-            Ok(Some(0))
+            Ok(Some(EntropyIoOutcome::Copied(0)))
         );
         assert_eq!(pseudo.try_write_fd(&fds, null_fd, va, 1234), Ok(Some(1234)));
 
@@ -3582,7 +3654,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, zero_fd, va, 32, &snap, &mut rng),
-            Ok(Some(32))
+            Ok(Some(EntropyIoOutcome::Copied(32)))
         );
         let mut out = [0xFFu8; 32];
         frame
@@ -3604,7 +3676,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, urand_fd, va, 32, &snap, &mut rng),
-            Ok(Some(32))
+            Ok(Some(EntropyIoOutcome::Copied(32)))
         );
         frame
             .user_space()
@@ -3625,11 +3697,12 @@ mod tests {
             makedev(1, 9)
         );
 
-        // Unready pool: /dev/urandom (Insecure) still succeeds; /dev/random returns EAGAIN.
+        // Unready pool: /dev/urandom (Insecure) succeeds; non-blocking /dev/random -> EAGAIN;
+        // blocking /dev/random -> Ok(Some(EntropyIoOutcome::WouldBlock)) (never EAGAIN).
         rng.set_ready(false);
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, urand_fd, va, 16, &snap, &mut rng),
-            Ok(Some(16))
+            Ok(Some(EntropyIoOutcome::Copied(16)))
         );
         let rand_fd = pseudo
             .try_open_path(
@@ -3643,6 +3716,37 @@ mod tests {
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, rand_fd, va, 16, &snap, &mut rng),
             Err(Errno::EAGAIN)
+        );
+        let rand_blk_fd = pseudo
+            .try_open_path(&mut fds, b"/dev/random", crate::fd_table::O_RDONLY, &snap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pseudo.try_read_fd(
+                &mut frame,
+                asid,
+                &mut fds,
+                rand_blk_fd,
+                va,
+                16,
+                &snap,
+                &mut rng
+            ),
+            Ok(Some(EntropyIoOutcome::WouldBlock))
+        );
+        assert_eq!(
+            pseudo.try_pread64_fd(
+                &mut frame,
+                asid,
+                &fds,
+                rand_blk_fd,
+                va,
+                16,
+                0,
+                &snap,
+                &mut rng
+            ),
+            Ok(Some(EntropyIoOutcome::WouldBlock))
         );
         // try_pread64_fd on unmapped address returns EFAULT cleanly (scrubbing entropy buffer).
         assert_eq!(
@@ -3689,7 +3793,7 @@ mod tests {
                     Err(Errno::EINTR)
                 }
             ),
-            Ok(Some(PREEMPT_COPY_CHUNK as u64))
+            Ok(Some(EntropyIoOutcome::Copied(PREEMPT_COPY_CHUNK as u64)))
         );
         assert_eq!(calls, 1);
         assert!(big_frame.events_masked());
@@ -3705,7 +3809,7 @@ mod tests {
                 &mut rng,
                 |_, _| Err(Errno::EINTR)
             ),
-            Ok(Some(PREEMPT_COPY_CHUNK as u64))
+            Ok(Some(EntropyIoOutcome::Copied(PREEMPT_COPY_CHUNK as u64)))
         );
 
         assert_eq!(
@@ -3804,7 +3908,8 @@ mod tests {
             Err(Errno::EROFS)
         );
 
-        // O_NOFOLLOW on pseudo symlinks returns ELOOP.
+        // O_NOFOLLOW on pseudo symlinks returns ELOOP; without O_NOFOLLOW returns ENXIO until
+        // LX30 follows pseudo symlinks via `readlink_pseudo_node`.
         assert_eq!(
             pseudo.try_open_path(
                 &mut fds,
@@ -3813,6 +3918,15 @@ mod tests {
                 &snap
             ),
             Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                b"/proc/self/exe",
+                crate::fd_table::O_RDONLY,
+                &snap
+            ),
+            Err(Errno::ENXIO)
         );
         let fd_link_path = alloc::format!("/proc/self/fd/{rfd}");
         assert_eq!(
@@ -3823,6 +3937,15 @@ mod tests {
                 &snap
             ),
             Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            pseudo.try_open_path(
+                &mut fds,
+                fd_link_path.as_bytes(),
+                crate::fd_table::O_RDONLY,
+                &snap
+            ),
+            Err(Errno::ENXIO)
         );
 
         // try_statx on /proc/self/fd/<n> uses `fds` parameter even when `snap.fds` is None.
@@ -3918,7 +4041,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 5, &snap, &mut rng),
-            Ok(Some(5))
+            Ok(Some(EntropyIoOutcome::Copied(5)))
         );
         let mut part = [0u8; 5];
         frame
@@ -3929,7 +4052,9 @@ mod tests {
 
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 64, &snap, &mut rng),
-            Ok(Some((snap.cmdline.len() - 5) as u64))
+            Ok(Some(EntropyIoOutcome::Copied(
+                (snap.cmdline.len() - 5) as u64
+            )))
         );
         let mut rest = vec![0u8; snap.cmdline.len() - 5];
         frame
@@ -3941,7 +4066,7 @@ mod tests {
         // EOF after full read.
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 16, &snap, &mut rng),
-            Ok(Some(0))
+            Ok(Some(EntropyIoOutcome::Copied(0)))
         );
 
         // readlink on /proc/self/exe and /proc/self/fd/<pipe_rfd>
@@ -4043,6 +4168,26 @@ mod tests {
         // Cleanup closes pseudo FDs cleanly.
         assert_eq!(pseudo.try_close_fd(&mut fds, cmd_fd), Ok(Some(0)));
         assert_eq!(pseudo.try_close_fd(&mut fds, fd_dir), Ok(Some(0)));
+        assert_eq!(pseudo.open_count(), 0);
+
+        // Verify caller-driven release_ofd on dup2_replacing eviction and FDTable::close_all.
+        let p1 = pseudo
+            .try_open_path(&mut fds, b"/dev/null", crate::fd_table::O_RDWR, &snap)
+            .unwrap()
+            .unwrap();
+        let p2 = pseudo
+            .try_open_path(&mut fds, b"/dev/zero", crate::fd_table::O_RDWR, &snap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pseudo.open_count(), 2);
+        let (_, evicted) = fds.dup2_replacing(p1, p2).unwrap();
+        if let Some(ofd) = evicted {
+            pseudo.release_ofd(&ofd);
+        }
+        assert_eq!(pseudo.open_count(), 1);
+        for ofd in fds.close_all() {
+            pseudo.release_ofd(&ofd);
+        }
         assert_eq!(pseudo.open_count(), 0);
     }
 }
