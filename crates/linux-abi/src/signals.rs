@@ -508,6 +508,8 @@ pub struct SigInfo {
     pub si_uid: u32,
     /// Optional RT signal payload (`_sifields._rt._sigval`).
     pub si_value: u64,
+    /// Child exit code or signal (`_sifields._sigchld._status`).
+    pub si_status: i32,
     /// Faulting linear address for synchronous fault signals (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`).
     pub si_addr: u64,
 }
@@ -522,6 +524,7 @@ impl SigInfo {
             si_pid: sender_pid.get() as i32,
             si_uid: sender_uid,
             si_value: 0,
+            si_status: 0,
             si_addr: 0,
         }
     }
@@ -535,6 +538,7 @@ impl SigInfo {
             si_pid: sender_pid.get() as i32,
             si_uid: sender_uid,
             si_value: 0,
+            si_status: 0,
             si_addr: 0,
         }
     }
@@ -548,12 +552,18 @@ impl SigInfo {
             si_pid: sender_pid.get() as i32,
             si_uid: sender_uid,
             si_value,
+            si_status: 0,
             si_addr: 0,
         }
     }
 
     /// Builds a `SigInfo` for a kernel-originated `SIGCHLD` notification.
-    pub const fn for_child(child_pid: TaskId, child_uid: u32, si_code: i32) -> Self {
+    pub const fn for_child(
+        child_pid: TaskId,
+        child_uid: u32,
+        si_code: i32,
+        si_status: i32,
+    ) -> Self {
         Self {
             si_signo: SIGCHLD as i32,
             si_errno: 0,
@@ -561,6 +571,7 @@ impl SigInfo {
             si_pid: child_pid.get() as i32,
             si_uid: child_uid,
             si_value: 0,
+            si_status,
             si_addr: 0,
         }
     }
@@ -574,6 +585,7 @@ impl SigInfo {
             si_pid: 0,
             si_uid: 0,
             si_value: 0,
+            si_status: 0,
             si_addr: fault_addr,
         }
     }
@@ -591,6 +603,10 @@ impl SigInfo {
             )
         {
             buf[16..24].copy_from_slice(&self.si_addr.to_le_bytes());
+        } else if self.si_signo as u32 == SIGCHLD {
+            buf[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
+            buf[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
+            buf[24..28].copy_from_slice(&self.si_status.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
             buf[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
@@ -616,7 +632,19 @@ impl SigInfo {
                 si_pid: 0,
                 si_uid: 0,
                 si_value: 0,
+                si_status: 0,
                 si_addr: u64::from_le_bytes(read_u64_array(buf, 16)),
+            }
+        } else if si_signo as u32 == SIGCHLD {
+            Self {
+                si_signo,
+                si_errno,
+                si_code,
+                si_pid: i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+                si_uid: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+                si_value: 0,
+                si_status: i32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+                si_addr: 0,
             }
         } else {
             Self {
@@ -626,6 +654,7 @@ impl SigInfo {
                 si_pid: i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
                 si_uid: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
                 si_value: u64::from_le_bytes(read_u64_array(buf, 24)),
+                si_status: 0,
                 si_addr: 0,
             }
         }
@@ -1417,6 +1446,16 @@ impl SignalTable {
             self.pending_by_group.get_mut(&tgid)?.take_signal(sig)
         }
     }
+
+    /// Dequeues only a pending `SIGKILL` for `(tid, tgid)`, leaving all ordinary signals queued.
+    pub fn dequeue_kill_for_task(&mut self, tid: TaskId, tgid: TaskId) -> Option<QueuedSignal> {
+        if let Some(q) = self.pending_by_task.get_mut(&tid) {
+            if let Some(sig) = q.take_signal(SIGKILL) {
+                return Some(sig);
+            }
+        }
+        self.pending_by_group.get_mut(&tgid)?.take_signal(SIGKILL)
+    }
 }
 
 /// Lower numeric rank means higher delivery priority (`SIGKILL` = 0, `SIGSTOP` = 1, others = `sig + 1`).
@@ -1523,9 +1562,15 @@ fn apply_job_control_side_effects(
                 }
             }
             if let Some((ppid, uid)) = group_parent_and_uid(procs, tgid) {
-                if let Some(notify) =
-                    notify_parent_sigchld(procs, signals, tgid, ppid, uid, CLD_CONTINUED)
-                {
+                if let Some(notify) = notify_parent_sigchld(
+                    procs,
+                    signals,
+                    tgid,
+                    ppid,
+                    uid,
+                    CLD_CONTINUED,
+                    SIGCONT as i32,
+                ) {
                     outcome.parent_notifications.push(notify);
                 }
             }
@@ -1953,7 +1998,7 @@ pub fn kill_with_outcome(
     let caller_creds = caller.creds;
     let init = init_pid();
 
-    let candidates: Vec<(TaskId, Credentials, SighandId, bool)> = if pid > 0 {
+    let candidates: Vec<(TaskId, Credentials, SighandId)> = if pid > 0 {
         let target_tgid = TaskId::new(pid as u32).ok_or(Errno::ESRCH)?;
         let Some(tg) = procs.thread_group(target_tgid) else {
             return Err(Errno::ESRCH);
@@ -1967,7 +2012,7 @@ pub fn kill_with_outcome(
         }
         let leader = *tg.threads.iter().next().ok_or(Errno::ESRCH)?;
         let rec = procs.process(leader).ok_or(Errno::ESRCH)?;
-        alloc::vec![(target_tgid, rec.creds, rec.sighand, false)]
+        alloc::vec![(target_tgid, rec.creds, rec.sighand)]
     } else {
         let target_pgid = if pid == 0 {
             Some(caller_pgid)
@@ -1993,7 +2038,7 @@ pub fn kill_with_outcome(
             }
             if let Some(&leader) = tg.threads.iter().next() {
                 if let Some(rec) = procs.process(leader) {
-                    list.push((tgid, rec.creds, rec.sighand, false));
+                    list.push((tgid, rec.creds, rec.sighand));
                 }
             }
         }
@@ -2009,7 +2054,7 @@ pub fn kill_with_outcome(
     let mut last_err = None;
     let sig_u32 = sig as u32;
 
-    for (tgid, target_creds, sighand, _is_zombie) in candidates {
+    for (tgid, target_creds, sighand) in candidates {
         if !can_signal(caller_creds, target_creds) {
             continue;
         }
@@ -2039,7 +2084,7 @@ pub fn kill_with_outcome(
             Ok(_) => {
                 sync_group_pending_masks(procs, signals, tgid);
                 if sig_u32 != SIGCONT || action.is_caught() {
-                    record_unmasked_group_wakes(procs, tgid, sig_u32, &mut outcome);
+                    record_unmasked_group_wakes(procs, signals, tgid, sig_u32, &mut outcome);
                 }
                 outcome.delivered += 1;
             }
@@ -2132,9 +2177,8 @@ pub fn tgkill_with_outcome(
     let info = SigInfo::for_tgkill(sig_u32, caller_tgid, caller_creds.uid);
     signals.enqueue_task(target_tid, sig_u32, info)?;
     sync_group_pending_masks(procs, signals, target_tgid);
-    if (!target_blocked.contains(sig_u32) && (sig_u32 != SIGCONT || action.is_caught()))
-        || is_uncatchable_signal(sig_u32)
-    {
+    let stopped = signals.is_group_stopped(target_tgid);
+    if should_wake_for_signal(sig_u32, target_blocked, action, stopped) {
         push_unique(&mut outcome.wake_tids, target_tid);
     }
     outcome.delivered = 1;
@@ -2143,8 +2187,9 @@ pub fn tgkill_with_outcome(
 
 /// Kernel-originated thread-group signal sender (for `LX30`: `SIGCHLD`, `SIGALRM`, etc.).
 ///
-/// Bypasses user-mode UID permission checks while preserving ignore rules, job-control side
-/// effects (`CLD_CONTINUED` / stop-queue clearing), and cached-mask synchronization.
+/// Bypasses user-mode UID permission checks while preserving PID 1 protection (for uncaught
+/// non-uncatchable signals), ignore rules, job-control side effects (`CLD_CONTINUED` /
+/// stop-queue clearing), and cached-mask synchronization.
 pub fn send_signal_group(
     procs: &mut ProcessTable,
     signals: &mut SignalTable,
@@ -2166,6 +2211,10 @@ pub fn send_signal_group(
 
     let mut outcome = SignalSendOutcome::default();
     let action = signals.action(sighand, sig)?;
+    if tgid == init_pid() && !action.is_caught() && !is_uncatchable_signal(sig) {
+        outcome.delivered = 1;
+        return Ok(outcome);
+    }
     apply_job_control_side_effects(procs, signals, tgid, sig, &mut outcome);
     let group_blocked = is_signal_blocked_by_all_threads(procs, tgid, sig);
     if is_signal_effectively_ignored(sig, action) && !group_blocked {
@@ -2176,13 +2225,15 @@ pub fn send_signal_group(
     signals.enqueue_group(tgid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
     if sig != SIGCONT || action.is_caught() {
-        record_unmasked_group_wakes(procs, tgid, sig, &mut outcome);
+        record_unmasked_group_wakes(procs, signals, tgid, sig, &mut outcome);
     }
     outcome.delivered = 1;
     Ok(outcome)
 }
 
 /// Kernel-originated thread-directed signal sender (for `LX30`: `SIGPIPE`, timers, etc.).
+///
+/// Drops uncaught non-uncatchable signals directed at `init` (PID 1).
 pub fn send_signal_task(
     procs: &mut ProcessTable,
     signals: &mut SignalTable,
@@ -2203,6 +2254,10 @@ pub fn send_signal_task(
 
     let mut outcome = SignalSendOutcome::default();
     let action = signals.action(sighand, sig)?;
+    if tgid == init_pid() && !action.is_caught() && !is_uncatchable_signal(sig) {
+        outcome.delivered = 1;
+        return Ok(outcome);
+    }
     apply_job_control_side_effects(procs, signals, tgid, sig, &mut outcome);
     if is_signal_effectively_ignored(sig, action) && !blocked.contains(sig) {
         sync_group_pending_masks(procs, signals, tgid);
@@ -2211,9 +2266,8 @@ pub fn send_signal_task(
     }
     signals.enqueue_task(tid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
-    if (!blocked.contains(sig) && (sig != SIGCONT || action.is_caught()))
-        || is_uncatchable_signal(sig)
-    {
+    let stopped = signals.is_group_stopped(tgid);
+    if should_wake_for_signal(sig, blocked, action, stopped) {
         push_unique(&mut outcome.wake_tids, tid);
     }
     outcome.delivered = 1;
@@ -2268,6 +2322,24 @@ pub fn force_signal<F: VerifiedFrame>(
     )
 }
 
+fn should_wake_for_signal(
+    sig: u32,
+    blocked: SigSet,
+    action: SigAction,
+    group_stopped: bool,
+) -> bool {
+    if sig == SIGKILL {
+        return true;
+    }
+    if group_stopped {
+        return false;
+    }
+    if sig == SIGSTOP {
+        return true;
+    }
+    !blocked.contains(sig) && (sig != SIGCONT || action.is_caught())
+}
+
 fn is_signal_blocked_by_all_threads(procs: &ProcessTable, tgid: TaskId, sig: u32) -> bool {
     let Some(tg) = procs.thread_group(tgid) else {
         return false;
@@ -2284,10 +2356,16 @@ fn is_signal_blocked_by_all_threads(procs: &ProcessTable, tgid: TaskId, sig: u32
 
 fn record_unmasked_group_wakes(
     procs: &ProcessTable,
+    signals: &SignalTable,
     tgid: TaskId,
     sig: u32,
     outcome: &mut SignalSendOutcome,
 ) {
+    // Ordinary signals must not wake threads in a job-control-stopped group; only SIGKILL
+    // (or SIGCONT via `apply_job_control_side_effects`) acts on a stopped process.
+    if signals.is_group_stopped(tgid) && sig != SIGKILL {
+        return;
+    }
     let Some(tg) = procs.thread_group(tgid) else {
         return;
     };
@@ -2350,10 +2428,37 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         )
     };
 
+    let is_forced = forced.is_some();
     loop {
         let old_mask = SigSet::from_raw(procs.sigmask(tid)?);
         let queued = if let Some(sig) = forced.take() {
             sig
+        } else if signals.is_group_stopped(tgid) {
+            // While a thread group is job-control-stopped, only SIGKILL may be delivered.
+            if let Some(kill_sig) = signals.dequeue_kill_for_task(tid, tgid) {
+                sync_group_pending_masks(procs, signals, tgid);
+                kill_sig
+            } else {
+                // Re-stop a sibling that woke from an unrelated wait while the group is stopped.
+                let mut restopped = false;
+                if let Some(task) = procs.task_mut(tid) {
+                    if task.state == TaskState::Runnable {
+                        task.state = TaskState::Blocked;
+                        if let Some(set) = signals.stopped_groups.get_mut(&tgid) {
+                            set.insert(tid);
+                        }
+                        restopped = true;
+                    }
+                }
+                if restopped {
+                    return Ok(SignalDelivery::Stopped {
+                        sig: SIGSTOP,
+                        parent_notify: None,
+                        stopped_tids: alloc::vec![tid],
+                    });
+                }
+                return Ok(SignalDelivery::None);
+            }
         } else {
             let Some(q) = signals.dequeue_for_task(tid, tgid, old_mask) else {
                 sync_task_pending_mask(procs, signals, tid);
@@ -2377,7 +2482,15 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 ofd_hook,
             )?;
             if let Some((notify_ppid, SIGCHLD)) = exit_outcome.parent_notify_signal {
-                let _ = notify_parent_sigchld(procs, signals, tgid, notify_ppid, uid, CLD_KILLED);
+                let _ = notify_parent_sigchld(
+                    procs,
+                    signals,
+                    tgid,
+                    notify_ppid,
+                    uid,
+                    CLD_KILLED,
+                    SIGKILL as i32,
+                );
             }
             return Ok(SignalDelivery::Terminated {
                 sig,
@@ -2386,7 +2499,8 @@ fn deliver_signal_inner<F: VerifiedFrame>(
             });
         }
         if sig == SIGSTOP {
-            let (parent_notify, stopped_tids) = stop_thread_group(procs, signals, tgid, ppid, uid);
+            let (parent_notify, stopped_tids) =
+                stop_thread_group(procs, signals, tgid, ppid, uid, SIGSTOP);
             return Ok(SignalDelivery::Stopped {
                 sig,
                 parent_notify,
@@ -2399,11 +2513,15 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         }
 
         if action.is_default() {
+            // Protect PID 1 (init) from non-forced default-action signals (except SIGKILL/SIGSTOP).
+            if !is_forced && tgid == init_pid() {
+                continue;
+            }
             match default_action(sig).unwrap_or(DefaultAction::Terminate) {
                 DefaultAction::Ignore => continue,
                 DefaultAction::Stop => {
                     let (parent_notify, stopped_tids) =
-                        stop_thread_group(procs, signals, tgid, ppid, uid);
+                        stop_thread_group(procs, signals, tgid, ppid, uid, sig);
                     return Ok(SignalDelivery::Stopped {
                         sig,
                         parent_notify,
@@ -2413,6 +2531,9 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 DefaultAction::Continue => {
                     let (parent_notify, woken_tids) =
                         continue_thread_group(procs, signals, tgid, ppid, uid);
+                    if woken_tids.is_empty() && parent_notify.is_none() {
+                        continue;
+                    }
                     return Ok(SignalDelivery::Continued {
                         sig,
                         parent_notify,
@@ -2436,6 +2557,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                             notify_ppid,
                             uid,
                             CLD_KILLED,
+                            sig as i32,
                         );
                     }
                     return Ok(SignalDelivery::Terminated {
@@ -2461,6 +2583,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                             notify_ppid,
                             uid,
                             CLD_DUMPED,
+                            sig as i32,
                         );
                     }
                     return Ok(SignalDelivery::Terminated {
@@ -2595,7 +2718,15 @@ fn terminate_delivery_fault<F: VerifiedFrame>(
     let exit_outcome =
         procs.terminate_by_signal(frame.user_space_mut(), alloc, tgid, SIGSEGV, true, ofd_hook)?;
     if let Some((notify_ppid, SIGCHLD)) = exit_outcome.parent_notify_signal {
-        let _ = notify_parent_sigchld(procs, signals, tgid, notify_ppid, uid, CLD_DUMPED);
+        let _ = notify_parent_sigchld(
+            procs,
+            signals,
+            tgid,
+            notify_ppid,
+            uid,
+            CLD_DUMPED,
+            SIGSEGV as i32,
+        );
     }
     Ok(SignalDelivery::Faulted {
         sig,
@@ -2623,6 +2754,7 @@ fn notify_parent_sigchld(
     ppid: TaskId,
     child_uid: u32,
     si_code: i32,
+    si_status: i32,
 ) -> Option<(TaskId, u32)> {
     if ppid == child_tgid {
         return None;
@@ -2642,7 +2774,7 @@ fn notify_parent_sigchld(
     if is_signal_effectively_ignored(SIGCHLD, chld_action) {
         return None;
     }
-    let info = SigInfo::for_child(child_tgid, child_uid, si_code);
+    let info = SigInfo::for_child(child_tgid, child_uid, si_code, si_status);
     let _ = signals.enqueue_group(ppid, SIGCHLD, info);
     sync_group_pending_masks(procs, signals, ppid);
     Some((ppid, SIGCHLD))
@@ -2654,13 +2786,18 @@ fn stop_thread_group(
     tgid: TaskId,
     ppid: TaskId,
     uid: u32,
+    stop_sig: u32,
 ) -> (Option<(TaskId, u32)>, Vec<TaskId>) {
     let mut stopped_tids = Vec::new();
-    let entry = signals.stopped_groups.entry(tgid).or_default();
-    if let Some(tids) = procs
+    let tids: Vec<TaskId> = procs
         .thread_group(tgid)
-        .map(|tg| tg.threads.iter().copied().collect::<Vec<_>>())
-    {
+        .map(|tg| tg.threads.iter().copied().collect())
+        .unwrap_or_default();
+    let has_live_thread = tids
+        .iter()
+        .any(|&tid| procs.task(tid).is_some_and(|t| !t.is_terminal()));
+    if has_live_thread {
+        let entry = signals.stopped_groups.entry(tgid).or_default();
         for tid in tids {
             if let Some(task) = procs.task_mut(tid) {
                 if task.state == TaskState::Runnable {
@@ -2671,7 +2808,15 @@ fn stop_thread_group(
             }
         }
     }
-    let parent_notify = notify_parent_sigchld(procs, signals, tgid, ppid, uid, CLD_STOPPED);
+    let parent_notify = notify_parent_sigchld(
+        procs,
+        signals,
+        tgid,
+        ppid,
+        uid,
+        CLD_STOPPED,
+        stop_sig as i32,
+    );
     (parent_notify, stopped_tids)
 }
 
@@ -2694,7 +2839,15 @@ fn continue_thread_group(
             }
         }
     }
-    let parent_notify = notify_parent_sigchld(procs, signals, tgid, ppid, uid, CLD_CONTINUED);
+    let parent_notify = notify_parent_sigchld(
+        procs,
+        signals,
+        tgid,
+        ppid,
+        uid,
+        CLD_CONTINUED,
+        SIGCONT as i32,
+    );
     (parent_notify, woken_tids)
 }
 
@@ -4528,5 +4681,301 @@ mod tests {
             ),
             Err(Errno::EPERM)
         );
+    }
+
+    #[test]
+    fn stopped_group_blocks_ordinary_signals_until_sigcont() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let parent = env.add_process(1, 1, 1, root);
+        let child = env.add_process(2, 1, 2, root);
+
+        // Spawn a sibling initially Blocked (e.g., in wait4/epoll).
+        let mut t_args = crate::process::CloneArgs::fork();
+        t_args.flags = crate::process::CLONE_VM
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND;
+        t_args.exit_signal = 0;
+        let sib = env
+            .procs
+            .clone3(env.frame.user_space_mut(), &mut env.alloc, child, &t_args)
+            .unwrap();
+        env.procs.task_mut(sib).unwrap().state = TaskState::Blocked;
+
+        // Install caught SIGCHLD on parent so we can inspect si_status on stop/continue.
+        let chld_act = caught_action(HANDLER_VA, RESTORER_VA, SA_RESTORER, SigSet::EMPTY);
+        rt_sigaction(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            SIGCHLD as i32,
+            Some(chld_act),
+            SIGSET_SIZE,
+        )
+        .unwrap();
+
+        // Stop child group.
+        kill(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGSTOP as i32,
+        )
+        .unwrap();
+        let stopped = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            child,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            stopped,
+            SignalDelivery::Stopped { sig: SIGSTOP, .. }
+        ));
+        let q_stop = env
+            .signals
+            .dequeue_for_task(parent, parent, SigSet::EMPTY)
+            .unwrap();
+        assert_eq!(
+            (q_stop.sig, q_stop.info.si_code, q_stop.info.si_status),
+            (SIGCHLD, CLD_STOPPED, SIGSTOP as i32)
+        );
+        // Verify si_status survives LE round-trip.
+        assert_eq!(
+            SigInfo::from_le_bytes(&q_stop.info.to_le_bytes()).si_status,
+            SIGSTOP as i32
+        );
+
+        // Ordinary signals (SIGTERM via kill, SIGUSR1 via tgkill) return empty wake_tids.
+        let term_out = kill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGTERM as i32,
+        )
+        .unwrap();
+        assert!(term_out.wake_tids.is_empty());
+        let usr1_out = tgkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            child.get() as i32,
+            SIGUSR1 as i32,
+        )
+        .unwrap();
+        assert!(usr1_out.wake_tids.is_empty());
+
+        // Delivery while stopped must NOT deliver SIGUSR1 or SIGTERM.
+        assert_eq!(
+            deliver_pending_signal(
+                &mut env.frame,
+                &mut env.procs,
+                &mut env.signals,
+                child,
+                &mut env.alloc,
+                &mut NoopOfdRefHook,
+            )
+            .unwrap(),
+            SignalDelivery::None
+        );
+        assert!(env.signals.pending_mask(child, child).contains(SIGTERM));
+        assert!(env.signals.pending_mask(child, child).contains(SIGUSR1));
+
+        // A sibling waking from an unrelated wait while the group is stopped gets re-stopped.
+        env.procs.task_mut(sib).unwrap().state = TaskState::Runnable;
+        let restop = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            sib,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert_eq!(
+            restop,
+            SignalDelivery::Stopped {
+                sig: SIGSTOP,
+                parent_notify: None,
+                stopped_tids: alloc::vec![sib],
+            }
+        );
+        assert_eq!(env.procs.task(sib).unwrap().state, TaskState::Blocked);
+
+        // SIGCONT resumes both child and re-stopped sib, emitting CLD_CONTINUED with SIGCONT status.
+        let cont_out = kill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGCONT as i32,
+        )
+        .unwrap();
+        assert!(cont_out.wake_tids.contains(&child));
+        assert!(cont_out.wake_tids.contains(&sib));
+        let q_cont = env
+            .signals
+            .dequeue_for_task(parent, parent, SigSet::EMPTY)
+            .unwrap();
+        assert_eq!(
+            (q_cont.sig, q_cont.info.si_code, q_cont.info.si_status),
+            (SIGCHLD, CLD_CONTINUED, SIGCONT as i32)
+        );
+
+        // Now queued SIGUSR1 (10 < SIGTERM 15) is delivered cleanly.
+        let delivered = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            child,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            delivered,
+            SignalDelivery::Terminated { sig: SIGUSR1, .. }
+        ));
+    }
+
+    #[test]
+    fn pid1_protected_from_kernel_senders_and_default_delivery() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let init = env.add_process(1, 1, 1, root);
+        let p2 = env.add_process(2, 1, 2, root);
+
+        // Kernel senders drop uncaught non-uncatchable signals targeting PID 1.
+        assert_eq!(
+            send_signal_task(
+                &mut env.procs,
+                &mut env.signals,
+                init,
+                SIGPIPE,
+                SigInfo::for_fault(SIGPIPE, SI_KERNEL, 0),
+            )
+            .unwrap()
+            .delivered,
+            1
+        );
+        assert_eq!(
+            send_signal_group(
+                &mut env.procs,
+                &mut env.signals,
+                init,
+                SIGTERM,
+                SigInfo::for_kill(SIGTERM, p2, 0),
+            )
+            .unwrap()
+            .delivered,
+            1
+        );
+        assert_eq!(env.signals.pending_mask(init, init), SigSet::EMPTY);
+        assert_eq!(
+            deliver_pending_signal(
+                &mut env.frame,
+                &mut env.procs,
+                &mut env.signals,
+                init,
+                &mut env.alloc,
+                &mut NoopOfdRefHook,
+            )
+            .unwrap(),
+            SignalDelivery::None
+        );
+
+        // Caught signal queued for init, then disposition reset to SIG_DFL before delivery:
+        // delivery must skip the default action and keep init alive.
+        let caught = caught_action(HANDLER_VA, RESTORER_VA, SA_RESTORER, SigSet::EMPTY);
+        rt_sigaction(
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGUSR1 as i32,
+            Some(caught),
+            SIGSET_SIZE,
+        )
+        .unwrap();
+        send_signal_task(
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGUSR1,
+            SigInfo::for_kill(SIGUSR1, p2, 0),
+        )
+        .unwrap();
+        assert!(env.signals.pending_mask(init, init).contains(SIGUSR1));
+        rt_sigaction(
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGUSR1 as i32,
+            Some(SigAction::DEFAULT),
+            SIGSET_SIZE,
+        )
+        .unwrap();
+        assert_eq!(
+            deliver_pending_signal(
+                &mut env.frame,
+                &mut env.procs,
+                &mut env.signals,
+                init,
+                &mut env.alloc,
+                &mut NoopOfdRefHook,
+            )
+            .unwrap(),
+            SignalDelivery::None
+        );
+        assert_eq!(env.procs.task(init).unwrap().state, TaskState::Runnable);
+
+        // Default-disposition SIGCONT on a non-stopped group continues loop and returns None.
+        send_signal_group(
+            &mut env.procs,
+            &mut env.signals,
+            p2,
+            SIGCONT,
+            SigInfo::for_kill(SIGCONT, init, 0),
+        )
+        .unwrap();
+        assert_eq!(
+            deliver_pending_signal(
+                &mut env.frame,
+                &mut env.procs,
+                &mut env.signals,
+                p2,
+                &mut env.alloc,
+                &mut NoopOfdRefHook,
+            )
+            .unwrap(),
+            SignalDelivery::None
+        );
+
+        // force_signal remains lethal on PID 1.
+        let forced = force_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGSEGV,
+            SigInfo::for_fault(SIGSEGV, 1, 0x1234),
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            forced,
+            SignalDelivery::Terminated {
+                sig: SIGSEGV,
+                core_dump: true,
+                ..
+            }
+        ));
     }
 }
