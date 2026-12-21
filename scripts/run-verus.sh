@@ -10,6 +10,7 @@ VERUS_FILES=(
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
     "verify/verus/snapfs_pool_model.rs"
+    "verify/verus/virtio_ring_progress.rs"
     "verify/verus/ostd_hv_frame.rs"
 )
 

@@ -43,6 +43,7 @@ Currently included checks and proofs:
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
+  - [`verify/verus/virtio_ring_progress.rs`](../verify/verus/virtio_ring_progress.rs) (`VG41` model-level split-ring free-list invariants, progress, `VG02` wrap saturation, and store-buffered no-lost-wakeup `EVENT_IDX` safety proofs + unfenced counterexample trace)
   - [`verify/verus/ostd_hv_frame.rs`](../verify/verus/ostd_hv_frame.rs) (`FR40` model-level `ostd-hv` three-way GPA/VA disjointness, `MmuBatch` staging bounds/progress monotonicity, bounds-checked `copy_user` chunking, and conditional `ShadowMapModel` confinement with `real_shadow ⊆ model`; constants pinned by `const` asserts in `crates/ostd-hv/src/userspace.rs`)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
