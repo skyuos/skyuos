@@ -401,12 +401,13 @@ impl Scheduler {
             }
         }
         self.remove_from_run_queue(tid);
+        self.cancel_sleep(tid);
         Some(tid)
     }
 
-    /// Removes `tid` from execution and the run queue, cancels any pending sleep, and marks it
-    /// [`TaskState::Blocked`].
-    pub fn block_task(&mut self, tid: TaskId) -> Result<(), Errno> {
+    /// Removes `tid` from execution and the run queue, cancels any pending sleep, marks it
+    /// [`TaskState::Blocked`], and returns a fresh generation token tracked by [`Self::sleep_gen`].
+    pub fn block_task(&mut self, tid: TaskId) -> Result<u64, Errno> {
         let Some(task) = self.tasks.get_mut(&tid) else {
             return Err(Errno::ESRCH);
         };
@@ -420,11 +421,13 @@ impl Scheduler {
         }
         self.remove_from_run_queue(tid);
         self.cancel_sleep(tid);
-        Ok(())
+        let gen = self.alloc_sleep_gen();
+        self.sleep_meta.insert(tid, (gen, None));
+        Ok(gen)
     }
 
-    /// Returns the active sleep generation token for `tid`, or `None` if `tid` is not currently
-    /// sleeping with an armed deadline.
+    /// Returns the active wait/sleep generation token for `tid`, or `None` if `tid` is not
+    /// currently blocked via [`Self::block_task`] or sleeping with an armed deadline.
     pub fn sleep_gen(&self, tid: TaskId) -> Option<u64> {
         self.sleep_meta.get(&tid).map(|&(gen, _)| gen)
     }
@@ -594,8 +597,7 @@ impl Scheduler {
         if let Some(task) = self.tasks.get_mut(&tid) {
             task.state = TaskState::Blocked;
         }
-        let gen = self.next_sleep_gen;
-        self.next_sleep_gen = self.next_sleep_gen.wrapping_add(1).max(1);
+        let gen = self.alloc_sleep_gen();
         self.sleep_deadlines.insert(tid, deadline);
         self.sleep_queue.insert((deadline, tid));
         self.sleep_meta.insert(tid, (gen, timeout_errno));
@@ -746,7 +748,13 @@ impl Scheduler {
         }
     }
 
-    /// Cancels any pending sleep timer and associated timeout metadata for `tid`.
+    fn alloc_sleep_gen(&mut self) -> u64 {
+        let gen = self.next_sleep_gen;
+        self.next_sleep_gen = self.next_sleep_gen.wrapping_add(1);
+        gen
+    }
+
+    /// Cancels any pending sleep timer / block generation and associated timeout metadata for `tid`.
     pub fn cancel_sleep(&mut self, tid: TaskId) {
         self.sleep_meta.remove(&tid);
         if let Some(old_deadline) = self.sleep_deadlines.remove(&tid) {

@@ -421,17 +421,18 @@ pub enum FutexWaitOutcome {
 /// FIFO-ordered futex wait table (`#![no_std]`, sequential `&mut self`).
 ///
 /// Naturally bounded by the number of live tasks (each task may wait on at most one key at a
-/// time). Timed deadlines are owned exclusively by `Scheduler::sleep_queue`: each timed
-/// waiter carries a monotonic `sleep_gen` token from [`Scheduler::sleep_timeout`], so if
-/// `Scheduler::wake_expired` / `pick_next` fires first, `task.regs.rax` is atomically set to
-/// `Errno::ETIMEDOUT` and any stale queue entry is discarded without stealing a wake or
-/// enqueuing an unrelated task.
+/// time; note that [`Self::total_waiters`] and [`Self::waiter_count`] include unreaped stale
+/// entries until swept by `wake`, `requeue`, `interrupt_waiter`, or `expire_timeouts`). Both
+/// timed and untimed waits carry a monotonic generation token from [`Scheduler::sleep_timeout`]
+/// or [`Scheduler::block_task`], so any external wake or timeout expiry causes the stale entry
+/// to be discarded without overwriting `task.regs.rax` or stealing a wake slot. `task.regs.rax`
+/// is the single authoritative result channel (`0` on wake, `-ETIMEDOUT` on timeout, `-EINTR` on
+/// interrupt).
 #[derive(Clone, Debug, Default)]
 pub struct FutexTable {
     total_waiters: usize,
     queues: BTreeMap<FutexKey, VecDeque<FutexWaiter>>,
     tid_to_key: BTreeMap<TaskId, FutexKey>,
-    wait_results: BTreeMap<TaskId, Result<u64, Errno>>,
 }
 
 impl FutexTable {
@@ -441,12 +442,12 @@ impl FutexTable {
     }
 
     /// Returns the total number of waiters parked across all keys (including any not-yet-reaped
-    /// expired timed waiters).
+    /// stale entries).
     pub const fn total_waiters(&self) -> usize {
         self.total_waiters
     }
 
-    /// Returns the number of waiters parked on `key`.
+    /// Returns the number of waiters parked on `key` (including any not-yet-reaped stale entries).
     pub fn waiter_count(&self, key: FutexKey) -> usize {
         self.queues.get(&key).map_or(0, VecDeque::len)
     }
@@ -456,22 +457,7 @@ impl FutexTable {
         self.queues.len()
     }
 
-    /// Takes the completion result (`Ok(0)` on wake, `Err(ETIMEDOUT)` on timeout, `Err(EINTR)` on
-    /// signal interrupt) for `tid`.
-    pub fn take_wait_result(&mut self, tid: TaskId) -> Option<Result<u64, Errno>> {
-        self.wait_results.remove(&tid)
-    }
-
-    /// Pops and encodes the resume `RAX` value for `tid`, if a wait completion was recorded.
-    pub fn resume_wait_rax(&mut self, tid: TaskId) -> Option<u64> {
-        self.wait_results.remove(&tid).map(|res| match res {
-            Ok(val) => val,
-            Err(err) => err.to_linux_ret(),
-        })
-    }
-
     fn remove_waiter(&mut self, tid: TaskId) -> Option<FutexWaiter> {
-        self.wait_results.remove(&tid);
         let key = self.tid_to_key.remove(&tid)?;
         let mut removed = None;
         let mut empty = false;
@@ -488,35 +474,29 @@ impl FutexTable {
         removed
     }
 
-    /// Removes `tid` from its wait queue in O(1) and clears any stale recorded wait result so
-    /// task exit / TID reuse can never inherit old outcomes.
+    /// Removes `tid` from its wait queue in O(1).
     pub fn cancel_waiter(&mut self, tid: TaskId) -> bool {
         self.remove_waiter(tid).is_some()
     }
 
-    /// Removes `tid` from its wait queue, clears stale wait results, and cancels any pending
-    /// scheduler sleep timer for `tid`.
+    /// Removes `tid` from its wait queue and cancels any pending scheduler sleep/block token.
     pub fn cancel_waiter_with_sched(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
         sched.cancel_sleep(tid);
         self.cancel_waiter(tid)
     }
 
     /// Interrupts a live parked waiter for signal delivery (`LX11`), dequeuing it, canceling any
-    /// pending sleep timer, marking it runnable, writing `Errno::EINTR` directly to
-    /// `task.regs.rax`, and recording `Err(Errno::EINTR)` in `wait_results`.
+    /// pending sleep timer, marking it runnable, and writing `Errno::EINTR` directly to
+    /// `task.regs.rax`.
     ///
-    /// If the removed entry is already stale (its timed sleep expired in `Scheduler`) or the task
-    /// is no longer [`TaskState::Blocked`], discards the stale entry and returns `false` without
-    /// modifying `task.regs.rax` or `wait_results`.
+    /// If the removed entry is already stale (its generation token changed or expired in
+    /// `Scheduler`) or the task is no longer [`TaskState::Blocked`], discards the stale entry and
+    /// returns `false` without modifying `task.regs.rax`.
     pub fn interrupt_waiter(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
         let Some(waiter) = self.remove_waiter(tid) else {
             return false;
         };
-        if Self::is_stale_waiter(&waiter, sched)
-            || !sched
-                .task(tid)
-                .is_some_and(|task| task.state == TaskState::Blocked)
-        {
+        if Self::is_stale_waiter(&waiter, sched) {
             return false;
         }
         sched.cancel_sleep(tid);
@@ -524,7 +504,6 @@ impl FutexTable {
             if let Some(task) = sched.task_mut(tid) {
                 task.regs.rax = Errno::EINTR.to_linux_ret();
             }
-            self.wait_results.insert(tid, Err(Errno::EINTR));
             true
         } else {
             false
@@ -532,10 +511,12 @@ impl FutexTable {
     }
 
     fn is_stale_waiter(waiter: &FutexWaiter, sched: &Scheduler) -> bool {
-        match waiter.sleep_gen {
-            Some(gen) => sched.sleep_gen(waiter.tid) != Some(gen),
-            None => false,
-        }
+        waiter
+            .sleep_gen
+            .is_none_or(|gen| sched.sleep_gen(waiter.tid) != Some(gen))
+            || !sched
+                .task(waiter.tid)
+                .is_some_and(|task| task.state == TaskState::Blocked)
     }
 
     fn unlink_tid_for_key(&mut self, tid: TaskId, key: FutexKey) {
@@ -633,8 +614,7 @@ impl FutexTable {
                 SleepOutcome::Sleeping { .. } => gen,
             }
         } else {
-            sched.block_task(tid)?;
-            None
+            Some(sched.block_task(tid)?)
         };
 
         self.tid_to_key.insert(tid, key);
@@ -654,9 +634,9 @@ impl FutexTable {
     /// Wakes up to `max_wake` live waiters on `key` in FIFO order whose bitset intersects
     /// `bitset`.
     ///
-    /// Stale/terminal waiters and timed waiters whose [`Scheduler`] deadline already fired are
-    /// discarded without consuming a wake slot or enqueuing unrelated tasks. Writes `0` directly
-    /// to each woken task's `regs.rax` and records `Ok(0)` in `wait_results`.
+    /// Stale/terminal waiters and waiters whose [`Scheduler`] generation token changed or expired
+    /// are discarded without consuming a wake slot, overwriting `rax`, or enqueuing unrelated
+    /// tasks. Writes `0` directly to each woken task's `regs.rax`.
     pub fn wake(
         &mut self,
         key: FutexKey,
@@ -673,8 +653,7 @@ impl FutexTable {
 
         let mut woken = 0usize;
         let mut idx = 0usize;
-        let mut stale_tids = Vec::new();
-        let mut empty = false;
+        let mut unlinks = Vec::new();
 
         let Some(queue) = self.queues.get_mut(&key) else {
             return Ok(0);
@@ -683,33 +662,28 @@ impl FutexTable {
             if Self::is_stale_waiter(&queue[idx], sched) {
                 let waiter = queue.remove(idx).expect("checked index");
                 self.total_waiters = self.total_waiters.saturating_sub(1);
-                stale_tids.push(waiter.tid);
+                unlinks.push(waiter.tid);
                 continue;
             }
             if (queue[idx].bitset & bitset) != 0 {
                 let waiter = queue.remove(idx).expect("checked index");
                 self.total_waiters = self.total_waiters.saturating_sub(1);
-                if self.tid_to_key.get(&waiter.tid) == Some(&key) {
-                    self.tid_to_key.remove(&waiter.tid);
-                }
+                unlinks.push(waiter.tid);
                 if sched.enqueue(waiter.tid).is_ok() {
                     if let Some(task) = sched.task_mut(waiter.tid) {
                         task.regs.rax = 0;
                     }
-                    self.wait_results.insert(waiter.tid, Ok(0));
                     woken += 1;
                 }
             } else {
                 idx += 1;
             }
         }
-        if queue.is_empty() {
-            empty = true;
-        }
-        if empty {
+        let queue_empty = queue.is_empty();
+        if queue_empty {
             self.queues.remove(&key);
         }
-        for tid in stale_tids {
+        for tid in unlinks {
             self.unlink_tid_for_key(tid, key);
         }
         Ok(woken)
@@ -780,11 +754,12 @@ impl FutexTable {
         Ok((woken, requeued))
     }
 
-    /// Drives [`Scheduler::wake_expired`] and reaps every timed waiter whose sleep generation is
-    /// no longer active in `sched`, recording `Err(Errno::ETIMEDOUT)` in `wait_results`.
+    /// Drives [`Scheduler::wake_expired`] (which atomically transitions expired sleepers to
+    /// `Runnable` and writes `Errno::ETIMEDOUT` to `task.regs.rax`) and reaps every stale waiter
+    /// whose generation token is no longer active in `sched` without modifying `task.regs.rax`.
     pub fn expire_timeouts(&mut self, now_ns: u64, sched: &mut Scheduler) -> Vec<TaskId> {
         let _ = sched.wake_expired(now_ns);
-        let mut timed_out = Vec::new();
+        let mut reaped = Vec::new();
         let mut empty_keys = Vec::new();
         let mut unlinks = Vec::new();
 
@@ -795,8 +770,7 @@ impl FutexTable {
                     let waiter = queue.remove(idx).expect("checked index");
                     self.total_waiters = self.total_waiters.saturating_sub(1);
                     unlinks.push((waiter.tid, *key));
-                    self.wait_results.insert(waiter.tid, Err(Errno::ETIMEDOUT));
-                    timed_out.push(waiter.tid);
+                    reaped.push(waiter.tid);
                 } else {
                     idx += 1;
                 }
@@ -811,7 +785,7 @@ impl FutexTable {
         for (tid, key) in unlinks {
             self.unlink_tid_for_key(tid, key);
         }
-        timed_out
+        reaped
     }
 }
 
@@ -1852,7 +1826,6 @@ mod tests {
             Ok(SyscallOutcome::Return(1))
         );
         assert_eq!(sched.task(t1).unwrap().regs.rax, 0);
-        assert_eq!(futexes.resume_wait_rax(t1), Some(0));
         assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
         assert_eq!(sched.task(t2).unwrap().state, TaskState::Blocked);
 
@@ -1886,7 +1859,6 @@ mod tests {
             sched.task(t3).unwrap().regs.rax,
             Errno::ETIMEDOUT.to_linux_ret()
         );
-        assert_eq!(futexes.take_wait_result(t3), Some(Err(Errno::ETIMEDOUT)));
         assert_eq!(sched.task(t3).unwrap().state, TaskState::Runnable);
 
         // Absolute CLOCK_REALTIME timeout already in the past -> immediate ETIMEDOUT.
@@ -2058,10 +2030,10 @@ mod tests {
             sched.task(t1).unwrap().regs.rax,
             Errno::EINTR.to_linux_ret()
         );
-        assert_eq!(futexes.take_wait_result(t1), Some(Err(Errno::EINTR)));
 
-        // `interrupt_waiter` on a stale timed-out waiter (expired by `pick_next`) discards the
-        // stale entry, returns `false`, and leaves `rax == -ETIMEDOUT` and `wait_results == None`.
+        // N1: `interrupt_waiter` on a stale timed-out waiter (expired by `pick_next` and already
+        // resumed with sentinel `rax = 0xdead_beef`) discards the stale entry, returns `false`,
+        // and leaves `rax` untouched.
         sys_futex(
             &mut futexes,
             &mut frame,
@@ -2082,15 +2054,13 @@ mod tests {
             sched.task(t1).unwrap().regs.rax,
             Errno::ETIMEDOUT.to_linux_ret()
         );
+        sched.task_mut(t1).unwrap().regs.rax = 0xdead_beef;
         assert!(!futexes.interrupt_waiter(t1, &mut sched));
         assert_eq!(futexes.total_waiters(), 0);
-        assert_eq!(
-            sched.task(t1).unwrap().regs.rax,
-            Errno::ETIMEDOUT.to_linux_ret()
-        );
-        assert_eq!(futexes.take_wait_result(t1), None);
+        assert_eq!(sched.task(t1).unwrap().regs.rax, 0xdead_beef);
 
-        // `cancel_waiter` clears `wait_results` so TID reuse never inherits a stale result.
+        // N2: Untimed waiter made runnable externally (`sched.enqueue(t1)`) is stale and must be
+        // skipped by `FUTEX_WAKE(1)` without overwriting `t1.regs.rax` or stealing `t2`'s wake.
         sys_futex(
             &mut futexes,
             &mut frame,
@@ -2105,17 +2075,77 @@ mod tests {
             0,
         )
         .unwrap();
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t2,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        sched.enqueue(t1).unwrap();
+        sched.task_mut(t1).unwrap().regs.rax = 0xcafe_babe;
         assert_eq!(
-            futexes.wake(
-                FutexKey::private(1, word_va),
-                1,
-                FUTEX_BITSET_MATCH_ANY,
+            sys_futex(
+                &mut futexes,
+                &mut frame,
                 &mut sched,
+                t3,
+                1,
+                word_va,
+                FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+                1,
+                0,
+                0,
+                0,
             ),
-            Ok(1)
+            Ok(SyscallOutcome::Return(1))
         );
-        let _ = futexes.cancel_waiter(t1);
-        assert_eq!(futexes.take_wait_result(t1), None);
+        assert_eq!(sched.task(t1).unwrap().regs.rax, 0xcafe_babe);
+        assert_eq!(sched.task(t2).unwrap().state, TaskState::Runnable);
+        assert_eq!(sched.task(t2).unwrap().regs.rax, 0);
+        assert_eq!(futexes.total_waiters(), 0);
+
+        // N3: After `pick_next` times out `t1` and `t1` resumes with `rax = 0xdead_beef`, a later
+        // `expire_timeouts` reaps the stale queue entry without touching `t1.regs.rax`, and a
+        // subsequent `expire_timeouts` returns empty.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            ts_va,
+            0,
+            0,
+        )
+        .unwrap();
+        frame.advance_ns(15_000_000);
+        let _ = sched.pick_next(&mut frame);
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
+        sched.task_mut(t1).unwrap().regs.rax = 0xdead_beef;
+        assert_eq!(
+            futexes.expire_timeouts(frame.monotonic_ns(), &mut sched),
+            vec![t1]
+        );
+        assert_eq!(sched.task(t1).unwrap().regs.rax, 0xdead_beef);
+        assert_eq!(futexes.total_waiters(), 0);
+        assert_eq!(
+            futexes.expire_timeouts(frame.monotonic_ns(), &mut sched),
+            vec![]
+        );
     }
 
     #[test]
@@ -2178,7 +2208,6 @@ mod tests {
             1
         );
         assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
-        let _ = futexes.take_wait_result(t1);
 
         // Non-private WAIT + PRIVATE WAKE on same `(asid, uaddr)` also rendezvous cleanly.
         sys_futex(
@@ -2211,7 +2240,6 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(1))
         );
-        let _ = futexes.take_wait_result(t1);
 
         // Zero bitset rejected.
         assert_eq!(
@@ -2338,7 +2366,7 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(1))
         );
-        assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
+        assert_eq!(sched.task(t2).unwrap().regs.rax, 0);
         assert_eq!(futexes.total_waiters(), 3);
 
         // Negative nr_requeue returns EINVAL.
@@ -2397,7 +2425,7 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(3))
         );
-        assert_eq!(futexes.take_wait_result(t1), Some(Ok(0)));
+        assert_eq!(sched.task(t1).unwrap().regs.rax, 0);
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x20)), 0);
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 2);
 
@@ -2458,8 +2486,8 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(1))
         );
-        assert_eq!(futexes.take_wait_result(t3), Some(Ok(0)));
-        assert_eq!(futexes.take_wait_result(t4), Some(Ok(0)));
+        assert_eq!(sched.task(t3).unwrap().regs.rax, 0);
+        assert_eq!(sched.task(t4).unwrap().regs.rax, 0);
         assert_eq!(futexes.total_waiters(), 0);
         assert_eq!(futexes.bucket_count(), 0);
     }
@@ -2501,7 +2529,7 @@ mod tests {
         assert_eq!(woken, 1);
         assert_eq!(dying.clear_child_tid, 0);
         assert_eq!(read_user_u32(frame.user_space(), 1, tid_va), Ok(0));
-        assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
+        assert_eq!(sched.task(t2).unwrap().regs.rax, 0);
         assert_eq!(sched.task(t2).unwrap().state, TaskState::Runnable);
     }
 
@@ -2649,7 +2677,7 @@ mod tests {
             read_user_u32(frame.user_space(), 1, other_lock_va),
             Ok(t2.get())
         );
-        assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
+        assert_eq!(sched.task(t2).unwrap().regs.rax, 0);
 
         // Without FUTEX_WAITERS set, exit still sets FUTEX_OWNER_DIED (TID cleared) without waking.
         sys_set_robust_list(&mut task1, head_va, ROBUST_LIST_HEAD_SIZE).unwrap();
@@ -2687,7 +2715,6 @@ mod tests {
             ),
             Ok(1)
         );
-        let _ = futexes.take_wait_result(t2);
 
         // Cycle protection: node_va points to itself -> terminates immediately with aborted=true.
         sys_set_robust_list(&mut task1, head_va, ROBUST_LIST_HEAD_SIZE).unwrap();
@@ -3030,7 +3057,6 @@ mod tests {
         assert_eq!(race_report.woken_waiters, 1);
         assert!(!race_report.aborted);
         assert_eq!(sched.task(t2).unwrap().state, TaskState::Runnable);
-        let _ = futexes.take_wait_result(t2);
 
         // Chain longer than ROBUST_LIST_LIMIT (2048) stops cleanly with `aborted = true`.
         let list_base = BASE_VA + PAGE_SIZE;
@@ -3080,7 +3106,7 @@ mod tests {
             wake_cleared_child_tids(&mut futexes, &[(1, ctid_va)], &mut sched),
             1
         );
-        assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
+        assert_eq!(sched.task(t2).unwrap().regs.rax, 0);
 
         // Unregistered rseq task is a clean Ok(false) no-op.
         let rseqs = RseqTable::new();
