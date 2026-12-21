@@ -1,8 +1,9 @@
 //! Synchronization and thread-runtime ABI primitives: `futex`, `set_tid_address`,
 //! robust futex lists, `rseq`, and `arch_prctl` (design §4.2, §5).
 //!
-//! Strictly `#![no_std]` (with `alloc`) and `#![forbid(unsafe_code)]`, using bounded wait queues
-//! and sequential `&self`/`&mut self` ownership over [`VerifiedFrame`] and [`Scheduler`].
+//! Strictly `#![no_std]` (with `alloc`) and `#![forbid(unsafe_code)]`, using sequential
+//! `&self`/`&mut self` ownership over [`VerifiedFrame`], [`Scheduler`], and optional CoW-safe
+//! page resolution via [`FrameAllocator`] / [`VmMapSet`].
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -12,11 +13,13 @@ use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
 
 use crate::errno::Errno;
-use crate::process::ProcessTable;
-use crate::scheduler::{Scheduler, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
+use crate::frame_alloc::FrameAllocator;
+use crate::process::{write_user_bytes_with_cow, write_user_u32_with_cow, ProcessTable};
+use crate::scheduler::{Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::syscall::SyscallOutcome;
-use crate::task::{Task, TaskId, TaskState};
+use crate::task::{Task, TaskId};
 use crate::user_copy::validate_user_range;
+use crate::vm_mappings::VmMapSet;
 
 /// Linux x86-64 `set_robust_list` syscall number (`273`).
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
@@ -53,9 +56,6 @@ pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 /// Mask extracting the owning thread's TID from a robust futex word.
 pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
-/// Default hard cap on total concurrent waiters held by [`FutexTable`].
-pub const DEFAULT_MAX_FUTEX_WAITERS: usize = 1024;
-
 /// Maximum number of entries traversed by [`walk_robust_list_on_exit`].
 pub const ROBUST_LIST_LIMIT: usize = 2048;
 
@@ -69,11 +69,11 @@ pub const RSEQ_ABI_ALIGN: u64 = 32;
 /// `rseq` flag unregistering the current task's restartable sequence area.
 pub const RSEQ_FLAG_UNREGISTER: u32 = 1;
 
-/// `rseq_cs` flag disabling restart on preemption (defined for ABI completeness).
+/// `rseq_cs` flag disabling restart on preemption (rejected when nonzero per Linux ABI).
 pub const RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT: u32 = 1 << 0;
-/// `rseq_cs` flag disabling restart on signal delivery (defined for ABI completeness).
+/// `rseq_cs` flag disabling restart on signal delivery (rejected when nonzero per Linux ABI).
 pub const RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL: u32 = 1 << 1;
-/// `rseq_cs` flag disabling restart on CPU migration (defined for ABI completeness).
+/// `rseq_cs` flag disabling restart on CPU migration (rejected when nonzero per Linux ABI).
 pub const RSEQ_CS_FLAG_NO_RESTART_ON_MIGRATE: u32 = 1 << 2;
 
 /// `arch_prctl` subfunction: set `GS` segment base.
@@ -84,6 +84,60 @@ pub const ARCH_SET_FS: u32 = 0x1002;
 pub const ARCH_GET_FS: u32 = 0x1003;
 /// `arch_prctl` subfunction: write `GS` segment base to user pointer.
 pub const ARCH_GET_GS: u32 = 0x1004;
+
+/// Internal abstraction allowing raw `copy_to_user` callers and CoW-aware callers (which pass
+/// `&mut FrameAllocator` + `&mut VmMapSet`) to share a single implementation.
+enum UserWriter<'a, S: VmSpaceOps> {
+    Raw(&'a mut S),
+    Cow {
+        space: &'a mut S,
+        alloc: &'a mut FrameAllocator,
+        vmas: &'a mut VmMapSet,
+    },
+}
+
+impl<S: VmSpaceOps> UserWriter<'_, S> {
+    fn read_u32(&self, asid: u16, uaddr: u64) -> Result<u32, Errno> {
+        match self {
+            Self::Raw(vm) => read_user_u32(*vm, asid, uaddr),
+            Self::Cow { space, .. } => read_user_u32(*space, asid, uaddr),
+        }
+    }
+
+    fn read_u64(&self, asid: u16, uaddr: u64) -> Result<u64, Errno> {
+        match self {
+            Self::Raw(vm) => read_user_u64(*vm, asid, uaddr),
+            Self::Cow { space, .. } => read_user_u64(*space, asid, uaddr),
+        }
+    }
+
+    fn read_bytes(&self, asid: u16, uaddr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        validate_user_range(uaddr, dst.len())?;
+        let vm: &S = match self {
+            Self::Raw(vm) => vm,
+            Self::Cow { space, .. } => space,
+        };
+        vm.copy_from_user(asid, uaddr, dst).map_err(Errno::from)
+    }
+
+    fn write_u32(&mut self, asid: u16, uaddr: u64, val: u32) -> Result<(), Errno> {
+        match self {
+            Self::Raw(vm) => write_user_u32(*vm, asid, uaddr, val),
+            Self::Cow { space, alloc, vmas } => {
+                write_user_u32_with_cow(*space, alloc, vmas, asid, uaddr, val)
+            }
+        }
+    }
+
+    fn write_u64(&mut self, asid: u16, uaddr: u64, val: u64) -> Result<(), Errno> {
+        match self {
+            Self::Raw(vm) => write_user_u64(*vm, asid, uaddr, val),
+            Self::Cow { space, alloc, vmas } => {
+                write_user_bytes_with_cow(*space, alloc, vmas, asid, uaddr, &val.to_le_bytes())
+            }
+        }
+    }
+}
 
 /// Linux x86-64 `struct robust_list` (`8` bytes).
 #[repr(C)]
@@ -163,7 +217,7 @@ pub struct RseqAbi {
 pub struct RseqCs {
     /// Descriptor ABI version (must be `0`).
     pub version: u32,
-    /// Critical section flags.
+    /// Critical section flags (must be `0`).
     pub flags: u32,
     /// Inclusive instruction pointer starting the critical section.
     pub start_ip: u64,
@@ -253,22 +307,24 @@ impl FutexKey {
     }
 
     /// Resolves a futex key from `(asid, uaddr, private)` using an optional shared backing lookup.
+    ///
+    /// Anonymous/private mappings have no shared backing object and therefore ALWAYS key as
+    /// [`FutexKey::Private`] `(asid, uaddr)` regardless of `FUTEX_PRIVATE_FLAG` — matching Linux
+    /// so mixed private/non-private calls (e.g., glibc `pthread_join`, musl `__thread_list_lock`)
+    /// rendezvous cleanly and distinct ASIDs never collide. [`FutexKey::Shared`] is used only when
+    /// `shared_backing` explicitly returns `Some((backing_id, offset))`.
     pub fn from_user(
         asid: u16,
         uaddr: u64,
         private: bool,
         shared_backing: Option<(u64, u64)>,
     ) -> Self {
-        if private {
-            Self::Private { asid, uaddr }
-        } else if let Some((backing_id, offset)) = shared_backing {
-            Self::Shared { backing_id, offset }
-        } else {
-            Self::Shared {
-                backing_id: 0,
-                offset: uaddr,
+        if !private {
+            if let Some((backing_id, offset)) = shared_backing {
+                return Self::Shared { backing_id, offset };
             }
         }
+        Self::Private { asid, uaddr }
     }
 }
 
@@ -344,10 +400,12 @@ pub struct FutexWaiter {
     pub bitset: u32,
     /// Clock domain requested by the waiter ([`CLOCK_MONOTONIC`] or [`CLOCK_REALTIME`]).
     pub clock_id: i32,
-    /// Monotonic deadline used to arm/expire against [`Scheduler`], if timed.
+    /// Monotonic deadline armed in [`Scheduler`], if timed.
     pub deadline_ns: Option<u64>,
     /// Original deadline in `clock_id` domain, if timed.
     pub abs_deadline_ns: Option<u64>,
+    /// Generation token matching [`Scheduler::sleep_gen`] while this timed wait is still live.
+    pub sleep_gen: Option<u64>,
 }
 
 /// Outcome of a `futex_wait` / `futex_wait_bitset` call.
@@ -360,43 +418,30 @@ pub enum FutexWaitOutcome {
     },
 }
 
-/// Bounded, FIFO-ordered futex wait table (`#![no_std]`, sequential `&mut self`).
-#[derive(Clone, Debug)]
+/// FIFO-ordered futex wait table (`#![no_std]`, sequential `&mut self`).
+///
+/// Naturally bounded by the number of live tasks (each task may wait on at most one key at a
+/// time). Timed deadlines are owned exclusively by [`Scheduler::sleep_queue`]: each timed
+/// waiter carries a monotonic `sleep_gen` token from [`Scheduler::sleep_timeout`], so if
+/// `Scheduler::wake_expired` / `pick_next` fires first, `task.regs.rax` is atomically set to
+/// `Errno::ETIMEDOUT` and any stale queue entry is discarded without stealing a wake or
+/// enqueuing an unrelated task.
+#[derive(Clone, Debug, Default)]
 pub struct FutexTable {
-    max_waiters: usize,
     total_waiters: usize,
     queues: BTreeMap<FutexKey, VecDeque<FutexWaiter>>,
+    tid_to_key: BTreeMap<TaskId, FutexKey>,
     wait_results: BTreeMap<TaskId, Result<u64, Errno>>,
 }
 
-impl Default for FutexTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FutexTable {
-    /// Creates a [`FutexTable`] bounded by [`DEFAULT_MAX_FUTEX_WAITERS`].
+    /// Creates an empty [`FutexTable`].
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_MAX_FUTEX_WAITERS)
+        Self::default()
     }
 
-    /// Creates a [`FutexTable`] enforcing a hard cap of `max_waiters` concurrent waiters.
-    pub fn with_capacity(max_waiters: usize) -> Self {
-        Self {
-            max_waiters,
-            total_waiters: 0,
-            queues: BTreeMap::new(),
-            wait_results: BTreeMap::new(),
-        }
-    }
-
-    /// Returns the configured maximum number of concurrent waiters.
-    pub const fn max_waiters(&self) -> usize {
-        self.max_waiters
-    }
-
-    /// Returns the total number of waiters parked across all keys.
+    /// Returns the total number of waiters parked across all keys (including any not-yet-reaped
+    /// expired timed waiters).
     pub const fn total_waiters(&self) -> usize {
         self.total_waiters
     }
@@ -411,30 +456,79 @@ impl FutexTable {
         self.queues.len()
     }
 
-    /// Takes the completion result (`Ok(0)` on wake, `Err(ETIMEDOUT)` on timeout) for `tid`.
+    /// Takes the completion result (`Ok(0)` on wake, `Err(ETIMEDOUT)` on timeout, `Err(EINTR)` on
+    /// signal interrupt) for `tid`.
     pub fn take_wait_result(&mut self, tid: TaskId) -> Option<Result<u64, Errno>> {
         self.wait_results.remove(&tid)
     }
 
-    /// Removes `tid` from whichever futex bucket it currently occupies.
+    /// Pops and encodes the resume `RAX` value for `tid`, if a wait completion was recorded.
+    pub fn resume_wait_rax(&mut self, tid: TaskId) -> Option<u64> {
+        self.wait_results.remove(&tid).map(|res| match res {
+            Ok(val) => val,
+            Err(err) => err.to_linux_ret(),
+        })
+    }
+
+    /// Removes `tid` from its wait queue in O(1) and clears any stale recorded wait result so
+    /// task exit / TID reuse can never inherit old outcomes.
     pub fn cancel_waiter(&mut self, tid: TaskId) -> bool {
+        self.wait_results.remove(&tid);
+        let Some(key) = self.tid_to_key.remove(&tid) else {
+            return false;
+        };
         let mut removed = false;
-        let mut empty_key = None;
-        for (key, queue) in &mut self.queues {
+        let mut empty = false;
+        if let Some(queue) = self.queues.get_mut(&key) {
             if let Some(pos) = queue.iter().position(|w| w.tid == tid) {
                 queue.remove(pos);
                 self.total_waiters = self.total_waiters.saturating_sub(1);
                 removed = true;
-                if queue.is_empty() {
-                    empty_key = Some(*key);
-                }
-                break;
             }
+            empty = queue.is_empty();
         }
-        if let Some(key) = empty_key {
+        if empty {
             self.queues.remove(&key);
         }
         removed
+    }
+
+    /// Removes `tid` from its wait queue, clears stale wait results, and cancels any pending
+    /// scheduler sleep timer for `tid`.
+    pub fn cancel_waiter_with_sched(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
+        sched.cancel_sleep(tid);
+        self.cancel_waiter(tid)
+    }
+
+    /// Interrupts a parked waiter for signal delivery (`LX11`), dequeuing it, canceling any
+    /// pending sleep timer, marking it runnable, writing `Errno::EINTR` directly to
+    /// `task.regs.rax`, and recording `Err(Errno::EINTR)` in `wait_results`.
+    pub fn interrupt_waiter(&mut self, tid: TaskId, sched: &mut Scheduler) -> bool {
+        if !self.cancel_waiter(tid) {
+            return false;
+        }
+        if sched.enqueue(tid).is_ok() {
+            if let Some(task) = sched.task_mut(tid) {
+                task.regs.rax = Errno::EINTR.to_linux_ret();
+            }
+            self.wait_results.insert(tid, Err(Errno::EINTR));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_stale_waiter(waiter: &FutexWaiter, sched: &Scheduler) -> bool {
+        match waiter.sleep_gen {
+            Some(gen) => sched.sleep_gen(waiter.tid) != Some(gen),
+            None => false,
+        }
+    }
+
+    fn unlink_tid_for_key(&mut self, tid: TaskId, key: FutexKey) {
+        if self.tid_to_key.get(&tid) == Some(&key) {
+            self.tid_to_key.remove(&tid);
+        }
     }
 
     /// Performs the compare-and-park half of `FUTEX_WAIT` / `FUTEX_WAIT_BITSET`.
@@ -513,45 +607,43 @@ impl FutexTable {
             }
         };
 
-        // Ensure a re-waiting task never occupies two slots or double-counts capacity.
+        // Ensure a re-waiting task never occupies two slots or retains stale wait results.
         let _ = self.cancel_waiter(tid);
-        if self.total_waiters >= self.max_waiters {
-            return Err(Errno::ENOMEM);
-        }
 
         // Transition task state in the scheduler before publishing in the wait queue so errors
         // never leave a dangling waiter.
-        if let Some(dur) = sleep_dur_ns {
-            sched.nanosleep(frame, tid, TimeSpec::from_ns(dur))?;
-        } else if sched.current_id() == Some(tid) {
-            sched.block_current();
-        } else {
-            let Some(task) = sched.task_mut(tid) else {
-                return Err(Errno::ESRCH);
-            };
-            if task.is_terminal() {
-                return Err(Errno::EINVAL);
+        let sleep_gen = if let Some(dur) = sleep_dur_ns {
+            let (outcome, gen) =
+                sched.sleep_timeout(frame, tid, TimeSpec::from_ns(dur), Errno::ETIMEDOUT)?;
+            match outcome {
+                SleepOutcome::Immediate => return Err(Errno::ETIMEDOUT),
+                SleepOutcome::Sleeping { .. } => gen,
             }
-            task.state = TaskState::Blocked;
-        }
+        } else {
+            sched.block_task(tid)?;
+            None
+        };
 
-        self.wait_results.remove(&tid);
+        self.tid_to_key.insert(tid, key);
         self.queues.entry(key).or_default().push_back(FutexWaiter {
             tid,
             bitset,
             clock_id,
             deadline_ns,
             abs_deadline_ns,
+            sleep_gen,
         });
         self.total_waiters += 1;
 
         Ok(FutexWaitOutcome::Blocked { deadline_ns })
     }
 
-    /// Wakes up to `max_wake` waiters on `key` in FIFO order whose bitset intersects `bitset`.
+    /// Wakes up to `max_wake` live waiters on `key` in FIFO order whose bitset intersects
+    /// `bitset`.
     ///
-    /// Stale/terminal waiters encountered during waking are discarded without counting toward
-    /// `max_wake`.
+    /// Stale/terminal waiters and timed waiters whose [`Scheduler`] deadline already fired are
+    /// discarded without consuming a wake slot or enqueuing unrelated tasks. Writes `0` directly
+    /// to each woken task's `regs.rax` and records `Ok(0)` in `wait_results`.
     pub fn wake(
         &mut self,
         key: FutexKey,
@@ -565,17 +657,32 @@ impl FutexTable {
         if max_wake == 0 {
             return Ok(0);
         }
-        let Some(queue) = self.queues.get_mut(&key) else {
-            return Ok(0);
-        };
 
         let mut woken = 0usize;
         let mut idx = 0usize;
+        let mut stale_tids = Vec::new();
+        let mut empty = false;
+
+        let Some(queue) = self.queues.get_mut(&key) else {
+            return Ok(0);
+        };
         while idx < queue.len() && woken < max_wake {
+            if Self::is_stale_waiter(&queue[idx], sched) {
+                let waiter = queue.remove(idx).expect("checked index");
+                self.total_waiters = self.total_waiters.saturating_sub(1);
+                stale_tids.push(waiter.tid);
+                continue;
+            }
             if (queue[idx].bitset & bitset) != 0 {
                 let waiter = queue.remove(idx).expect("checked index");
                 self.total_waiters = self.total_waiters.saturating_sub(1);
+                if self.tid_to_key.get(&waiter.tid) == Some(&key) {
+                    self.tid_to_key.remove(&waiter.tid);
+                }
                 if sched.enqueue(waiter.tid).is_ok() {
+                    if let Some(task) = sched.task_mut(waiter.tid) {
+                        task.regs.rax = 0;
+                    }
                     self.wait_results.insert(waiter.tid, Ok(0));
                     woken += 1;
                 }
@@ -584,15 +691,22 @@ impl FutexTable {
             }
         }
         if queue.is_empty() {
+            empty = true;
+        }
+        if empty {
             self.queues.remove(&key);
+        }
+        for tid in stale_tids {
+            self.unlink_tid_for_key(tid, key);
         }
         Ok(woken)
     }
 
     /// Implements `FUTEX_REQUEUE` (`cmp_val = None`) and `FUTEX_CMP_REQUEUE` (`cmp_val = Some(v)`).
     ///
-    /// Wakes up to `max_wake` waiters from `src_key` in FIFO order and moves up to `max_requeue`
-    /// remaining waiters to the back of `dst_key` (preserving FIFO order). Returns `(woken, requeued)`.
+    /// Wakes up to `max_wake` live waiters from `src_key` in FIFO order and moves up to
+    /// `max_requeue` remaining live waiters to the back of `dst_key` (preserving FIFO order and
+    /// `sleep_gen` for timed waiters). Returns `(woken, requeued)`.
     #[allow(clippy::too_many_arguments)]
     pub fn requeue<V: VmSpaceOps>(
         &mut self,
@@ -620,43 +734,56 @@ impl FutexTable {
         }
 
         let mut moved = Vec::new();
+        let mut stale_tids = Vec::new();
+        let mut src_empty = false;
         if let Some(src_queue) = self.queues.get_mut(&src_key) {
-            let count = max_requeue.min(src_queue.len());
-            moved.reserve(count);
-            for _ in 0..count {
-                if let Some(waiter) = src_queue.pop_front() {
-                    moved.push(waiter);
+            while moved.len() < max_requeue {
+                let Some(waiter) = src_queue.pop_front() else {
+                    break;
+                };
+                if Self::is_stale_waiter(&waiter, sched) {
+                    self.total_waiters = self.total_waiters.saturating_sub(1);
+                    stale_tids.push(waiter.tid);
+                    continue;
                 }
+                moved.push(waiter);
             }
-            if src_queue.is_empty() {
-                self.queues.remove(&src_key);
-            }
+            src_empty = src_queue.is_empty();
+        }
+        if src_empty {
+            self.queues.remove(&src_key);
+        }
+        for tid in stale_tids {
+            self.unlink_tid_for_key(tid, src_key);
         }
 
         let requeued = moved.len();
         if requeued > 0 {
+            for waiter in &moved {
+                self.tid_to_key.insert(waiter.tid, dst_key);
+            }
             self.queues.entry(dst_key).or_default().extend(moved);
         }
         Ok((woken, requeued))
     }
 
-    /// Expires all parked waiters whose monotonic `deadline_ns <= now_ns`, re-enqueueing them in
-    /// `sched` and recording `Err(Errno::ETIMEDOUT)` in `wait_results`.
+    /// Drives [`Scheduler::wake_expired`] and reaps every timed waiter whose sleep generation is
+    /// no longer active in `sched`, recording `Err(Errno::ETIMEDOUT)` in `wait_results`.
     pub fn expire_timeouts(&mut self, now_ns: u64, sched: &mut Scheduler) -> Vec<TaskId> {
+        let _ = sched.wake_expired(now_ns);
         let mut timed_out = Vec::new();
         let mut empty_keys = Vec::new();
+        let mut unlinks = Vec::new();
 
         for (key, queue) in &mut self.queues {
             let mut idx = 0usize;
             while idx < queue.len() {
-                let expired = queue[idx].deadline_ns.is_some_and(|dl| dl <= now_ns);
-                if expired {
+                if Self::is_stale_waiter(&queue[idx], sched) {
                     let waiter = queue.remove(idx).expect("checked index");
                     self.total_waiters = self.total_waiters.saturating_sub(1);
-                    if sched.enqueue(waiter.tid).is_ok() {
-                        self.wait_results.insert(waiter.tid, Err(Errno::ETIMEDOUT));
-                        timed_out.push(waiter.tid);
-                    }
+                    unlinks.push((waiter.tid, *key));
+                    self.wait_results.insert(waiter.tid, Err(Errno::ETIMEDOUT));
+                    timed_out.push(waiter.tid);
                 } else {
                     idx += 1;
                 }
@@ -668,12 +795,15 @@ impl FutexTable {
         for key in empty_keys {
             self.queues.remove(&key);
         }
+        for (tid, key) in unlinks {
+            self.unlink_tid_for_key(tid, key);
+        }
         timed_out
     }
 }
 
-/// Dispatches Linux `SYS_FUTEX` (202) using process-private keys for `FUTEX_PRIVATE_FLAG` and
-/// fallback address-keyed shared keys for non-private futexes.
+/// Dispatches Linux `SYS_FUTEX` (202), keying anonymous/private mappings by `(asid, uaddr)`
+/// regardless of `FUTEX_PRIVATE_FLAG`.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_futex<F: VerifiedFrame>(
     futexes: &mut FutexTable,
@@ -704,8 +834,17 @@ pub fn sys_futex<F: VerifiedFrame>(
     )
 }
 
+/// Decodes Linux `nr_wake`: negative values wake `1` (matching `kernel/futex/waitwake.c`).
+const fn decode_nr_wake(val: u32) -> usize {
+    if (val as i32) < 0 {
+        1
+    } else {
+        val as usize
+    }
+}
+
 /// Dispatches Linux `SYS_FUTEX` (202) with a caller-supplied shared backing key resolver
-/// returning `Some((backing_id, offset))` for non-private futexes.
+/// returning `Some((backing_id, offset))` for genuinely shared mappings.
 #[allow(clippy::too_many_arguments)]
 pub fn sys_futex_with_resolver<F, R>(
     futexes: &mut FutexTable,
@@ -772,7 +911,8 @@ where
                 absolute,
                 use_realtime,
             )?;
-            // Caller resumes with `futexes.take_wait_result(tid)` once woken or timed out.
+            // `FutexTable::wake`, `Scheduler::wake_expired`, and `FutexTable::interrupt_waiter`
+            // all write the final resume value directly into `task.regs.rax`.
             Ok(SyscallOutcome::Yield(0))
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
@@ -788,7 +928,7 @@ where
                 }
                 val3
             };
-            let max_wake = (val as i32).max(0) as usize;
+            let max_wake = decode_nr_wake(val);
             let key = key_for(uaddr);
             let woken = futexes.wake(key, max_wake, bitset, sched)?;
             Ok(SyscallOutcome::Return(woken as u64))
@@ -799,8 +939,12 @@ where
             }
             validate_futex_addr(uaddr)?;
             validate_futex_addr(uaddr2)?;
-            let max_wake = (val as i32).max(0) as usize;
-            let max_requeue = ((timeout_or_val2 as u32) as i32).max(0) as usize;
+            let nr_requeue_i32 = (timeout_or_val2 as u32) as i32;
+            if nr_requeue_i32 < 0 {
+                return Err(Errno::EINVAL);
+            }
+            let max_wake = decode_nr_wake(val);
+            let max_requeue = nr_requeue_i32 as usize;
             let cmp_val = (cmd == FUTEX_CMP_REQUEUE).then_some(val3);
             let src_key = key_for(uaddr);
             let dst_key = key_for(uaddr2);
@@ -822,9 +966,35 @@ where
 }
 
 /// Implements Linux `SYS_SET_TID_ADDRESS` (218): saves `clear_child_tid` and returns caller TID.
+///
+/// Note: when using [`ProcessTable`] for task lifecycle, [`ProcessTable::set_tid_address`] is the
+/// single authoritative owner; do not mirror `clear_child_tid` on a separate `Task` copy.
 pub fn sys_set_tid_address(task: &mut Task, tidptr: u64) -> u64 {
     task.clear_child_tid = tidptr;
     u64::from(task.tid.get())
+}
+
+fn release_clear_child_tid_inner<S, R>(
+    futexes: &mut FutexTable,
+    writer: &mut UserWriter<'_, S>,
+    sched: &mut Scheduler,
+    task: &mut Task,
+    resolve_shared: R,
+) -> Result<usize, Errno>
+where
+    S: VmSpaceOps,
+    R: Fn(u16, u64) -> Option<(u64, u64)>,
+{
+    let addr = task.clear_child_tid;
+    if addr == 0 {
+        return Ok(0);
+    }
+    task.clear_child_tid = 0;
+    validate_futex_addr(addr)?;
+    let asid = task.asid();
+    writer.write_u32(asid, addr, 0)?;
+    let key = FutexKey::from_user(asid, addr, false, resolve_shared(asid, addr));
+    futexes.wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched)
 }
 
 /// Exit helper: zeros `*task.clear_child_tid` (if non-zero) and performs `FUTEX_WAKE(1)`.
@@ -834,20 +1004,27 @@ pub fn release_clear_child_tid<F: VerifiedFrame>(
     sched: &mut Scheduler,
     task: &mut Task,
 ) -> Result<usize, Errno> {
-    let addr = task.clear_child_tid;
-    if addr == 0 {
-        return Ok(0);
-    }
-    task.clear_child_tid = 0;
-    validate_futex_addr(addr)?;
-    let asid = task.asid();
-    write_user_u32(frame.user_space_mut(), asid, addr, 0)?;
-    futexes.wake(
-        FutexKey::private(asid, addr),
-        1,
-        FUTEX_BITSET_MATCH_ANY,
-        sched,
-    )
+    let mut writer = UserWriter::Raw(frame.user_space_mut());
+    release_clear_child_tid_inner(futexes, &mut writer, sched, task, |_, _| None)
+}
+
+/// CoW-safe variant of [`release_clear_child_tid`] that resolves demand-zero / CoW pages before
+/// clearing `*task.clear_child_tid`.
+pub fn release_clear_child_tid_with_cow<S, R>(
+    futexes: &mut FutexTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    sched: &mut Scheduler,
+    task: &mut Task,
+    resolve_shared: R,
+) -> Result<usize, Errno>
+where
+    S: VmSpaceOps,
+    R: Fn(u16, u64) -> Option<(u64, u64)>,
+{
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    release_clear_child_tid_inner(futexes, &mut writer, sched, task, resolve_shared)
 }
 
 /// Wakes one waiter for each `(asid, uaddr)` returned in `LX09`'s
@@ -857,14 +1034,24 @@ pub fn wake_cleared_child_tids(
     cleared_child_tids: &[(u16, u64)],
     sched: &mut Scheduler,
 ) -> usize {
+    wake_cleared_child_tids_with_resolver(futexes, cleared_child_tids, sched, |_, _| None)
+}
+
+/// Resolver-aware variant of [`wake_cleared_child_tids`] routing every wake through the same
+/// [`FutexKey::from_user`] derivation as [`sys_futex_with_resolver`].
+pub fn wake_cleared_child_tids_with_resolver<R>(
+    futexes: &mut FutexTable,
+    cleared_child_tids: &[(u16, u64)],
+    sched: &mut Scheduler,
+    resolve_shared: R,
+) -> usize
+where
+    R: Fn(u16, u64) -> Option<(u64, u64)>,
+{
     let mut total = 0usize;
     for &(asid, uaddr) in cleared_child_tids {
-        if let Ok(n) = futexes.wake(
-            FutexKey::private(asid, uaddr),
-            1,
-            FUTEX_BITSET_MATCH_ANY,
-            sched,
-        ) {
+        let key = FutexKey::from_user(asid, uaddr, false, resolve_shared(asid, uaddr));
+        if let Ok(n) = futexes.wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched) {
             total += n;
         }
     }
@@ -882,10 +1069,8 @@ pub fn sys_set_robust_list(task: &mut Task, head: u64, len: usize) -> Result<u64
     Ok(0)
 }
 
-/// Implements Linux `SYS_GET_ROBUST_LIST` (274) for self (`pid == 0` or `pid == caller.tid`) or
-/// an explicitly resolved `target_task`.
-pub fn sys_get_robust_list<V: VmSpaceOps>(
-    vm: &mut V,
+fn sys_get_robust_list_inner<S: VmSpaceOps>(
+    writer: &mut UserWriter<'_, S>,
     caller: &Task,
     target_task: Option<&Task>,
     pid: i32,
@@ -898,13 +1083,51 @@ pub fn sys_get_robust_list<V: VmSpaceOps>(
     let target = if pid == 0 || pid == caller.tid.get() as i32 {
         caller
     } else {
-        target_task.ok_or(Errno::ESRCH)?
+        let peer = target_task.ok_or(Errno::ESRCH)?;
+        // Restrict cross-task queries to the same thread group until full ptrace checks exist.
+        if peer.tgid != caller.tgid {
+            return Err(Errno::EPERM);
+        }
+        peer
     };
+    validate_user_range(len_ptr, size_of::<u64>())?;
+    validate_user_range(head_ptr, size_of::<u64>())?;
     let head = target.robust_list_head;
     let len = ROBUST_LIST_HEAD_SIZE as u64;
-    write_user_u64(vm, caller.asid(), head_ptr, head)?;
-    write_user_u64(vm, caller.asid(), len_ptr, len)?;
+    // Write `len` before `head` so a fault on `len_ptr` leaves zero partial output.
+    writer.write_u64(caller.asid(), len_ptr, len)?;
+    writer.write_u64(caller.asid(), head_ptr, head)?;
     Ok(0)
+}
+
+/// Implements Linux `SYS_GET_ROBUST_LIST` (274) for self (`pid == 0` or `pid == caller.tid`) or
+/// a same-thread-group `target_task` (returning [`Errno::EPERM`] across thread groups).
+pub fn sys_get_robust_list<V: VmSpaceOps>(
+    vm: &mut V,
+    caller: &Task,
+    target_task: Option<&Task>,
+    pid: i32,
+    head_ptr: u64,
+    len_ptr: u64,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Raw(vm);
+    sys_get_robust_list_inner(&mut writer, caller, target_task, pid, head_ptr, len_ptr)
+}
+
+/// CoW-safe variant of [`sys_get_robust_list`].
+#[allow(clippy::too_many_arguments)]
+pub fn sys_get_robust_list_with_cow<S: VmSpaceOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    caller: &Task,
+    target_task: Option<&Task>,
+    pid: i32,
+    head_ptr: u64,
+    len_ptr: u64,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    sys_get_robust_list_inner(&mut writer, caller, target_task, pid, head_ptr, len_ptr)
 }
 
 /// Convenience wrapper for [`sys_get_robust_list`] backed by [`ProcessTable`].
@@ -933,41 +1156,40 @@ pub struct RobustWalkReport {
     pub entries_visited: usize,
     /// Number of owned futex words updated with [`FUTEX_OWNER_DIED`].
     pub marked_owner_died: usize,
-    /// Number of waiting threads woken across dead-owned futexes.
+    /// Number of waiting threads woken across dead-owned futexes (and pending unlock races).
     pub woken_waiters: usize,
     /// `true` if traversal stopped early due to a cycle, limit exhaustion, or bad user pointer.
     pub aborted: bool,
 }
 
-fn read_robust_list_head<V: VmSpaceOps>(
-    vm: &V,
+fn read_robust_list_head<S: VmSpaceOps>(
+    writer: &UserWriter<'_, S>,
     asid: u16,
     head_addr: u64,
 ) -> Result<RobustListHead, Errno> {
     if (head_addr & 7) != 0 {
         return Err(Errno::EINVAL);
     }
-    validate_user_range(head_addr, ROBUST_LIST_HEAD_SIZE)?;
     let mut buf = [0u8; ROBUST_LIST_HEAD_SIZE];
-    vm.copy_from_user(asid, head_addr, &mut buf)
-        .map_err(Errno::from)?;
+    writer.read_bytes(asid, head_addr, &mut buf)?;
     Ok(RobustListHead::from_le_bytes(buf))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_robust_futex_death<V, R>(
+fn handle_robust_futex_death<S, R>(
     futexes: &mut FutexTable,
-    vm: &mut V,
+    writer: &mut UserWriter<'_, S>,
     sched: &mut Scheduler,
     asid: u16,
     owner_tid: u32,
     entry_addr: u64,
     futex_offset: i64,
+    pending: bool,
     resolve_shared: &R,
     report: &mut RobustWalkReport,
 ) -> bool
 where
-    V: VmSpaceOps,
+    S: VmSpaceOps,
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
     let Some(futex_i128) = (entry_addr as i128).checked_add(i128::from(futex_offset)) else {
@@ -980,68 +1202,44 @@ where
     if validate_futex_addr(futex_addr).is_err() {
         return false;
     }
-    let Ok(cur) = read_user_u32(vm, asid, futex_addr) else {
+    let Ok(cur) = writer.read_u32(asid, futex_addr) else {
         return false;
     };
+    let key = FutexKey::from_user(asid, futex_addr, false, resolve_shared(asid, futex_addr));
     if (cur & FUTEX_TID_MASK) == owner_tid {
         // Atomically clear the dead owner TID, preserve FUTEX_WAITERS, and mark FUTEX_OWNER_DIED.
         let had_waiters = (cur & FUTEX_WAITERS) != 0;
         let new_val = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        if write_user_u32(vm, asid, futex_addr, new_val).is_err() {
+        if writer.write_u32(asid, futex_addr, new_val).is_err() {
             return false;
         }
         report.marked_owner_died += 1;
         if had_waiters {
-            let mut woken = futexes
-                .wake(
-                    FutexKey::private(asid, futex_addr),
-                    1,
-                    FUTEX_BITSET_MATCH_ANY,
-                    sched,
-                )
+            let woken = futexes
+                .wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched)
                 .unwrap_or(0);
-            if woken == 0 {
-                if let Some((backing_id, offset)) = resolve_shared(asid, futex_addr) {
-                    woken = futexes
-                        .wake(
-                            FutexKey::shared(backing_id, offset),
-                            1,
-                            FUTEX_BITSET_MATCH_ANY,
-                            sched,
-                        )
-                        .unwrap_or(0);
-                }
-            }
             report.woken_waiters += woken;
         }
+    } else if pending && cur == 0 {
+        // Pending-unlock race: the dying task cleared the futex word before exiting without
+        // completing its wake call.
+        let woken = futexes
+            .wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched)
+            .unwrap_or(0);
+        report.woken_waiters += woken;
     }
     true
 }
 
-/// Walks a dying task's registered robust futex list using private futex keys.
-///
-/// Bounded by [`ROBUST_LIST_LIMIT`] (`2048`), detects cycles, never panics on corrupt user
-/// pointers, transitions held locks to `(cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED`, and wakes
-/// 1 waiter when the prior [`FUTEX_WAITERS`] bit was set.
-pub fn walk_robust_list_on_exit<V: VmSpaceOps>(
+fn walk_robust_list_on_exit_inner<S, R>(
     futexes: &mut FutexTable,
-    vm: &mut V,
-    sched: &mut Scheduler,
-    task: &mut Task,
-) -> RobustWalkReport {
-    walk_robust_list_on_exit_with_resolver(futexes, vm, sched, task, |_, _| None)
-}
-
-/// Walks a dying task's registered robust futex list with an optional shared backing key resolver.
-pub fn walk_robust_list_on_exit_with_resolver<V, R>(
-    futexes: &mut FutexTable,
-    vm: &mut V,
+    writer: &mut UserWriter<'_, S>,
     sched: &mut Scheduler,
     task: &mut Task,
     resolve_shared: R,
 ) -> RobustWalkReport
 where
-    V: VmSpaceOps,
+    S: VmSpaceOps,
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
     let mut report = RobustWalkReport::default();
@@ -1054,7 +1252,7 @@ where
     let asid = task.asid();
     let owner_tid = task.tid.get() & FUTEX_TID_MASK;
 
-    let Ok(head) = read_robust_list_head(vm, asid, head_addr) else {
+    let Ok(head) = read_robust_list_head(writer, asid, head_addr) else {
         report.aborted = true;
         return report;
     };
@@ -1080,7 +1278,7 @@ where
             report.aborted = true;
             break;
         }
-        let Ok(next) = read_user_u64(vm, asid, clean_entry) else {
+        let Ok(next) = writer.read_u64(asid, clean_entry) else {
             report.aborted = true;
             break;
         };
@@ -1089,12 +1287,13 @@ where
         if clean_entry != pending_clean
             && !handle_robust_futex_death(
                 futexes,
-                vm,
+                writer,
                 sched,
                 asid,
                 owner_tid,
                 clean_entry,
                 head.futex_offset,
+                false,
                 &resolve_shared,
                 &mut report,
             )
@@ -1110,12 +1309,13 @@ where
             || validate_user_range(pending_clean, size_of::<u64>()).is_err()
             || !handle_robust_futex_death(
                 futexes,
-                vm,
+                writer,
                 sched,
                 asid,
                 owner_tid,
                 pending_clean,
                 head.futex_offset,
+                true,
                 &resolve_shared,
                 &mut report,
             ))
@@ -1124,6 +1324,58 @@ where
     }
 
     report
+}
+
+/// Walks a dying task's registered robust futex list using unified [`FutexKey::from_user`] keys.
+///
+/// Bounded by [`ROBUST_LIST_LIMIT`] (`2048`), detects cycles, never panics on corrupt user
+/// pointers, transitions held locks to `(cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED`, wakes 1 waiter
+/// when the prior [`FUTEX_WAITERS`] bit was set, and wakes 1 waiter for a `list_op_pending` entry
+/// whose word is `0`.
+pub fn walk_robust_list_on_exit<V: VmSpaceOps>(
+    futexes: &mut FutexTable,
+    vm: &mut V,
+    sched: &mut Scheduler,
+    task: &mut Task,
+) -> RobustWalkReport {
+    let mut writer = UserWriter::Raw(vm);
+    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, |_, _| None)
+}
+
+/// Walks a dying task's registered robust futex list with an optional shared backing key resolver.
+pub fn walk_robust_list_on_exit_with_resolver<V, R>(
+    futexes: &mut FutexTable,
+    vm: &mut V,
+    sched: &mut Scheduler,
+    task: &mut Task,
+    resolve_shared: R,
+) -> RobustWalkReport
+where
+    V: VmSpaceOps,
+    R: Fn(u16, u64) -> Option<(u64, u64)>,
+{
+    let mut writer = UserWriter::Raw(vm);
+    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, resolve_shared)
+}
+
+/// CoW-safe variant of [`walk_robust_list_on_exit_with_resolver`] resolving demand-zero and CoW
+/// pages before writing `FUTEX_OWNER_DIED`.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_robust_list_on_exit_with_cow<S, R>(
+    futexes: &mut FutexTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    sched: &mut Scheduler,
+    task: &mut Task,
+    resolve_shared: R,
+) -> RobustWalkReport
+where
+    S: VmSpaceOps,
+    R: Fn(u16, u64) -> Option<(u64, u64)>,
+{
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, resolve_shared)
 }
 
 /// Active `rseq` registration metadata for a task.
@@ -1166,21 +1418,25 @@ impl RseqTable {
         self.entries.is_empty()
     }
 
-    /// Removes any registration belonging to `tid` (e.g., on task exit).
+    /// Inherits `parent`'s `rseq` registration onto `child` (for `fork` without `CLONE_VM`).
+    ///
+    /// On `CLONE_VM` thread creation or `execve`, callers must clear the target task's entry via
+    /// [`Self::remove_task`].
+    pub fn inherit(&mut self, parent: TaskId, child: TaskId) -> Option<RseqRegistration> {
+        let reg = self.entries.get(&parent).copied()?;
+        self.entries.insert(child, reg);
+        Some(reg)
+    }
+
+    /// Removes any registration belonging to `tid` (e.g., on task exit, `execve`, or `CLONE_VM`).
     pub fn remove_task(&mut self, tid: TaskId) -> Option<RseqRegistration> {
         self.entries.remove(&tid)
     }
 }
 
-/// Implements Linux `SYS_RSEQ` (334): register or unregister (`RSEQ_FLAG_UNREGISTER`) a task's
-/// `struct rseq` area.
-///
-/// Validates `rseq_len == 32`, 32-byte alignment (`EINVAL`), user bounds (`EFAULT`), rejects
-/// double-registration (`EBUSY`), and writes `cpu_id_start = 0` / `cpu_id = 0` for the
-/// single-vCPU agent.
-pub fn sys_rseq<V: VmSpaceOps>(
+fn sys_rseq_inner<S: VmSpaceOps>(
     rseqs: &mut RseqTable,
-    vm: &mut V,
+    writer: &mut UserWriter<'_, S>,
     task: &Task,
     rseq_addr: u64,
     rseq_len: u32,
@@ -1191,8 +1447,11 @@ pub fn sys_rseq<V: VmSpaceOps>(
         let Some(existing) = rseqs.entries.get(&task.tid).copied() else {
             return Err(Errno::EINVAL);
         };
-        if existing.rseq_addr != rseq_addr || existing.rseq_len != rseq_len || existing.sig != sig {
+        if existing.rseq_addr != rseq_addr || existing.rseq_len != rseq_len {
             return Err(Errno::EINVAL);
+        }
+        if existing.sig != sig {
+            return Err(Errno::EPERM);
         }
         rseqs.entries.remove(&task.tid);
         return Ok(0);
@@ -1200,8 +1459,16 @@ pub fn sys_rseq<V: VmSpaceOps>(
     if flags != 0 {
         return Err(Errno::EINVAL);
     }
-    if rseqs.entries.contains_key(&task.tid) {
-        return Err(Errno::EBUSY);
+    if let Some(existing) = rseqs.entries.get(&task.tid).copied() {
+        return if existing.rseq_addr == rseq_addr && existing.rseq_len == rseq_len {
+            if existing.sig != sig {
+                Err(Errno::EPERM)
+            } else {
+                Err(Errno::EBUSY)
+            }
+        } else {
+            Err(Errno::EINVAL)
+        };
     }
     if rseq_len != RSEQ_ABI_SIZE {
         return Err(Errno::EINVAL);
@@ -1212,8 +1479,8 @@ pub fn sys_rseq<V: VmSpaceOps>(
     validate_user_range(rseq_addr, RSEQ_ABI_SIZE as usize)?;
 
     // Single-vCPU agent always reports CPU 0 in both `cpu_id_start` and `cpu_id`.
-    write_user_u32(vm, task.asid(), rseq_addr, 0)?;
-    write_user_u32(vm, task.asid(), rseq_addr + 4, 0)?;
+    writer.write_u32(task.asid(), rseq_addr, 0)?;
+    writer.write_u32(task.asid(), rseq_addr + 4, 0)?;
 
     rseqs.entries.insert(
         task.tid,
@@ -1226,14 +1493,45 @@ pub fn sys_rseq<V: VmSpaceOps>(
     Ok(0)
 }
 
-/// Checks `task`'s active `rseq_cs` on preemption and aborts `RIP` to `abort_ip` iff
-/// `start_ip <= rip < start_ip + post_commit_offset` and the signature at `abort_ip - 4` matches.
+/// Implements Linux `SYS_RSEQ` (334): register or unregister (`RSEQ_FLAG_UNREGISTER`) a task's
+/// `struct rseq` area.
 ///
-/// Clears `struct rseq.rseq_cs` to `0` on abort. Returns `Ok(true)` if aborted, `Ok(false)` if not
-/// registered, `rseq_cs == 0`, or `rip` is outside the critical section.
-pub fn rseq_preempt_abort_if_in_cs<V: VmSpaceOps>(
-    rseqs: &RseqTable,
+/// Validates `rseq_len == 32`, 32-byte alignment (`EINVAL`), user bounds (`EFAULT`), matches Linux
+/// re-register/unregister error codes (`EBUSY` / `EPERM` / `EINVAL`), and writes
+/// `cpu_id_start = 0` / `cpu_id = 0` for the single-vCPU agent.
+pub fn sys_rseq<V: VmSpaceOps>(
+    rseqs: &mut RseqTable,
     vm: &mut V,
+    task: &Task,
+    rseq_addr: u64,
+    rseq_len: u32,
+    flags: u32,
+    sig: u32,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Raw(vm);
+    sys_rseq_inner(rseqs, &mut writer, task, rseq_addr, rseq_len, flags, sig)
+}
+
+/// CoW-safe variant of [`sys_rseq`] resolving demand-zero and CoW pages before writing CPU IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn sys_rseq_with_cow<S: VmSpaceOps>(
+    rseqs: &mut RseqTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    task: &Task,
+    rseq_addr: u64,
+    rseq_len: u32,
+    flags: u32,
+    sig: u32,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    sys_rseq_inner(rseqs, &mut writer, task, rseq_addr, rseq_len, flags, sig)
+}
+
+fn rseq_preempt_abort_if_in_cs_inner<S: VmSpaceOps>(
+    rseqs: &RseqTable,
+    writer: &mut UserWriter<'_, S>,
     task: &mut Task,
 ) -> Result<bool, Errno> {
     let Some(reg) = rseqs.get(task.tid) else {
@@ -1241,19 +1539,17 @@ pub fn rseq_preempt_abort_if_in_cs<V: VmSpaceOps>(
     };
     let asid = task.asid();
     let cs_field_addr = reg.rseq_addr + offset_of!(RseqAbi, rseq_cs) as u64;
-    let rseq_cs_ptr = read_user_u64(vm, asid, cs_field_addr)?;
+    let rseq_cs_ptr = writer.read_u64(asid, cs_field_addr)?;
     if rseq_cs_ptr == 0 {
         return Ok(false);
     }
     if (rseq_cs_ptr & (RSEQ_ABI_ALIGN - 1)) != 0 {
         return Err(Errno::EFAULT);
     }
-    validate_user_range(rseq_cs_ptr, size_of::<RseqCs>())?;
     let mut cs_buf = [0u8; size_of::<RseqCs>()];
-    vm.copy_from_user(asid, rseq_cs_ptr, &mut cs_buf)
-        .map_err(Errno::from)?;
+    writer.read_bytes(asid, rseq_cs_ptr, &mut cs_buf)?;
     let cs = RseqCs::from_le_bytes(cs_buf);
-    if cs.version != 0 {
+    if cs.version != 0 || cs.flags != 0 {
         return Err(Errno::EINVAL);
     }
 
@@ -1261,31 +1557,65 @@ pub fn rseq_preempt_abort_if_in_cs<V: VmSpaceOps>(
         .start_ip
         .checked_add(cs.post_commit_offset)
         .ok_or(Errno::EFAULT)?;
+    if cs.start_ip >= USER_VA_LIMIT || end_ip > USER_VA_LIMIT || cs.abort_ip >= USER_VA_LIMIT {
+        return Err(Errno::EFAULT);
+    }
+    // Reject self-looping abort handlers targeting inside the critical section.
+    if cs.abort_ip >= cs.start_ip && cs.abort_ip < end_ip {
+        return Err(Errno::EINVAL);
+    }
+
     let rip = task.regs.rip;
     if rip < cs.start_ip || rip >= end_ip {
+        // Lazily clear stale `rseq_cs` on preemption/signal even outside the critical section,
+        // matching Linux `kernel/rseq.c: clear_rseq_cs`.
+        writer.write_u64(asid, cs_field_addr, 0)?;
         return Ok(false);
     }
 
     let sig_addr = cs.abort_ip.checked_sub(4).ok_or(Errno::EFAULT)?;
-    if cs.abort_ip >= USER_VA_LIMIT {
-        return Err(Errno::EFAULT);
-    }
-    let found_sig = read_user_u32(vm, asid, sig_addr)?;
+    let found_sig = writer.read_u32(asid, sig_addr)?;
     if found_sig != reg.sig {
         return Err(Errno::EINVAL);
     }
 
-    write_user_u64(vm, asid, cs_field_addr, 0)?;
+    writer.write_u64(asid, cs_field_addr, 0)?;
     task.regs.rip = cs.abort_ip;
     Ok(true)
 }
 
-/// Implements Linux `SYS_ARCH_PRCTL` (158): `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`,
-/// and `ARCH_GET_GS`.
-///
-/// Rejects non-canonical or kernel-range TLS bases (`>= USER_VA_LIMIT`) with [`Errno::EPERM`].
-pub fn sys_arch_prctl<V: VmSpaceOps>(
+/// Checks `task`'s active `rseq_cs` on **both preemption and signal delivery**:
+/// - Aborts `RIP` to `abort_ip` and clears `rseq_cs = 0` iff `start_ip <= rip < start_ip +
+///   post_commit_offset` and `*(abort_ip - 4) == sig` (returning `Ok(true)`).
+/// - Lazily clears `rseq_cs = 0` when `rip` is outside `[start_ip, end_ip)` (returning
+///   `Ok(false)`), matching Linux `kernel/rseq.c: clear_rseq_cs`.
+/// - Returns `Err(_)` on corrupt/unaligned descriptors, nonzero `version`/`flags`, out-of-range
+///   IPs, `abort_ip` inside `[start_ip, end_ip)`, or signature mismatch; callers (`LX31`) must
+///   deliver `SIGSEGV` on error.
+pub fn rseq_preempt_abort_if_in_cs<V: VmSpaceOps>(
+    rseqs: &RseqTable,
     vm: &mut V,
+    task: &mut Task,
+) -> Result<bool, Errno> {
+    let mut writer = UserWriter::Raw(vm);
+    rseq_preempt_abort_if_in_cs_inner(rseqs, &mut writer, task)
+}
+
+/// CoW-safe variant of [`rseq_preempt_abort_if_in_cs`] resolving demand-zero and CoW pages before
+/// clearing `rseq_cs`.
+pub fn rseq_preempt_abort_if_in_cs_with_cow<S: VmSpaceOps>(
+    rseqs: &RseqTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    task: &mut Task,
+) -> Result<bool, Errno> {
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    rseq_preempt_abort_if_in_cs_inner(rseqs, &mut writer, task)
+}
+
+fn sys_arch_prctl_inner<S: VmSpaceOps>(
+    writer: &mut UserWriter<'_, S>,
     task: &mut Task,
     code: u32,
     addr: u64,
@@ -1306,15 +1636,42 @@ pub fn sys_arch_prctl<V: VmSpaceOps>(
             Ok(0)
         }
         ARCH_GET_FS => {
-            write_user_u64(vm, task.asid(), addr, task.regs.fs_base)?;
+            writer.write_u64(task.asid(), addr, task.regs.fs_base)?;
             Ok(0)
         }
         ARCH_GET_GS => {
-            write_user_u64(vm, task.asid(), addr, task.regs.gs_base)?;
+            writer.write_u64(task.asid(), addr, task.regs.gs_base)?;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
     }
+}
+
+/// Implements Linux `SYS_ARCH_PRCTL` (158): `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`,
+/// and `ARCH_GET_GS`.
+///
+/// Rejects non-canonical or kernel-range TLS bases (`>= USER_VA_LIMIT`) with [`Errno::EPERM`].
+pub fn sys_arch_prctl<V: VmSpaceOps>(
+    vm: &mut V,
+    task: &mut Task,
+    code: u32,
+    addr: u64,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Raw(vm);
+    sys_arch_prctl_inner(&mut writer, task, code, addr)
+}
+
+/// CoW-safe variant of [`sys_arch_prctl`] resolving demand-zero and CoW pages for `ARCH_GET_*`.
+pub fn sys_arch_prctl_with_cow<S: VmSpaceOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    task: &mut Task,
+    code: u32,
+    addr: u64,
+) -> Result<u64, Errno> {
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    sys_arch_prctl_inner(&mut writer, task, code, addr)
 }
 
 #[cfg(test)]
@@ -1328,6 +1685,8 @@ mod tests {
 
     use super::*;
     use crate::syscall::SyscallOutcome;
+    use crate::task::TaskState;
+    use crate::vm_mappings::{MmapFlags, VmMapSet};
 
     const BASE_VA: u64 = 0x4000_0000;
 
@@ -1344,6 +1703,13 @@ mod tests {
     fn spawn_task(sched: &mut Scheduler, id: u32, asid: u16) -> TaskId {
         let tid = TaskId::new(id).unwrap();
         let task = Task::new(tid, tid, asid, UserRegs::default()).unwrap();
+        sched.spawn(task).unwrap()
+    }
+
+    fn spawn_thread(sched: &mut Scheduler, id: u32, tgid: u32, asid: u16) -> TaskId {
+        let tid = TaskId::new(id).unwrap();
+        let tg = TaskId::new(tgid).unwrap();
+        let task = Task::new(tid, tg, asid, UserRegs::default()).unwrap();
         sched.spawn(task).unwrap()
     }
 
@@ -1456,7 +1822,7 @@ mod tests {
         );
         assert_eq!(futexes.total_waiters(), 2);
 
-        // Wake 1 -> wakes t1 first (FIFO), leaving t2 blocked.
+        // Wake 1 -> wakes t1 first (FIFO), writes rax=0 directly, leaving t2 blocked.
         assert_eq!(
             sys_futex(
                 &mut futexes,
@@ -1473,11 +1839,12 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(1))
         );
-        assert_eq!(futexes.take_wait_result(t1), Some(Ok(0)));
+        assert_eq!(sched.task(t1).unwrap().regs.rax, 0);
+        assert_eq!(futexes.resume_wait_rax(t1), Some(0));
         assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
         assert_eq!(sched.task(t2).unwrap().state, TaskState::Blocked);
 
-        // Relative timeout on t3 via FUTEX_WAIT -> expires with ETIMEDOUT.
+        // Relative timeout on t3 via FUTEX_WAIT -> expires with ETIMEDOUT and writes rax.
         let rel = TimeSpec::new(0, 5_000_000);
         frame
             .user_space_mut()
@@ -1503,6 +1870,10 @@ mod tests {
         );
         assert_eq!(futexes.expire_timeouts(5_999_999, &mut sched), vec![]);
         assert_eq!(futexes.expire_timeouts(6_000_000, &mut sched), vec![t3]);
+        assert_eq!(
+            sched.task(t3).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
         assert_eq!(futexes.take_wait_result(t3), Some(Err(Errno::ETIMEDOUT)));
         assert_eq!(sched.task(t3).unwrap().state, TaskState::Runnable);
 
@@ -1532,12 +1903,187 @@ mod tests {
     }
 
     #[test]
-    fn futex_bitset_shared_key_bounded_cap_and_requeue() {
+    fn futex_pick_next_expiry_requeue_expiry_interrupt_and_tid_reuse() {
         let mut frame = MockFrame::default();
         map_rw(&mut frame, 1, BASE_VA, 0);
-        map_rw(&mut frame, 2, BASE_VA + 0x1000, 0); // same backing GPA page!
         let mut sched = Scheduler::default();
-        let mut futexes = FutexTable::with_capacity(3);
+        let mut futexes = FutexTable::new();
+
+        let t1 = spawn_task(&mut sched, 1, 1);
+        let t2 = spawn_task(&mut sched, 2, 1);
+        let t3 = spawn_task(&mut sched, 3, 1);
+
+        let word_va = BASE_VA + 0x10;
+        let dst_va = BASE_VA + 0x20;
+        let ts_va = BASE_VA + 0x40;
+        write_user_u32(frame.user_space_mut(), 1, word_va, 5).unwrap();
+        let rel = TimeSpec::new(0, 10_000_000);
+        frame
+            .user_space_mut()
+            .copy_to_user(1, ts_va, &rel.to_le_bytes())
+            .unwrap();
+
+        // t1 waits with a 10 ms deadline, then t2 waits infinitely behind it.
+        assert_eq!(sched.pick_next(&mut frame), Some(t1));
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            ts_va,
+            0,
+            0,
+        )
+        .unwrap();
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t2,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Advance clock past t1's deadline and drive `Scheduler::pick_next` directly (without
+        // calling `expire_timeouts`). `t1` must wake with `rax = -ETIMEDOUT`, and the next
+        // `FUTEX_WAKE(1)` must skip stale `t1` and wake `t2`!
+        frame.advance_ns(15_000_000);
+        assert_eq!(sched.pick_next(&mut frame), Some(t3));
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
+        assert_eq!(
+            sys_futex(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t3,
+                1,
+                word_va,
+                FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+                1,
+                0,
+                0,
+                0,
+            ),
+            Ok(SyscallOutcome::Return(1))
+        );
+        assert_eq!(sched.task(t2).unwrap().state, TaskState::Runnable);
+        assert_eq!(futexes.total_waiters(), 0);
+
+        // Timed waiter requeued onto `dst_va` still expires cleanly through `pick_next` + reap.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            ts_va,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            sys_futex(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t3,
+                1,
+                word_va,
+                FUTEX_REQUEUE | FUTEX_PRIVATE_FLAG,
+                0,
+                1,
+                dst_va,
+                0,
+            ),
+            Ok(SyscallOutcome::Return(1))
+        );
+        frame.advance_ns(15_000_000);
+        assert_eq!(
+            futexes.expire_timeouts(frame.monotonic_ns(), &mut sched),
+            vec![t1]
+        );
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::ETIMEDOUT.to_linux_ret()
+        );
+        assert_eq!(futexes.total_waiters(), 0);
+
+        // `interrupt_waiter` wakes with EINTR and clears pending sleep timer.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            ts_va,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(futexes.interrupt_waiter(t1, &mut sched));
+        assert_eq!(sched.sleep_gen(t1), None);
+        assert_eq!(
+            sched.task(t1).unwrap().regs.rax,
+            Errno::EINTR.to_linux_ret()
+        );
+        assert_eq!(futexes.take_wait_result(t1), Some(Err(Errno::EINTR)));
+
+        // `cancel_waiter` clears `wait_results` so TID reuse never inherits a stale result.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            word_va,
+            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+            5,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            futexes.wake(
+                FutexKey::private(1, word_va),
+                1,
+                FUTEX_BITSET_MATCH_ANY,
+                &mut sched,
+            ),
+            Ok(1)
+        );
+        let _ = futexes.cancel_waiter(t1);
+        assert_eq!(futexes.take_wait_result(t1), None);
+    }
+
+    #[test]
+    fn futex_mixed_private_nonprivate_keys_cross_asid_isolation_and_requeue() {
+        let mut frame = MockFrame::default();
+        map_rw(&mut frame, 1, BASE_VA, 0);
+        map_rw(&mut frame, 2, BASE_VA, PAGE_SIZE);
+        map_rw(&mut frame, 2, BASE_VA + PAGE_SIZE, 0); // shared backing GPA 0 with ASID 1 BASE_VA
+        let mut sched = Scheduler::default();
+        let mut futexes = FutexTable::new();
 
         let t1 = spawn_task(&mut sched, 1, 1);
         let t2 = spawn_task(&mut sched, 2, 2);
@@ -1545,10 +2091,85 @@ mod tests {
         let t4 = spawn_task(&mut sched, 4, 1);
 
         let va1 = BASE_VA + 0x20;
-        let va2 = BASE_VA + 0x1020;
+        let va2 = BASE_VA + PAGE_SIZE + 0x20;
         let dst_va = BASE_VA + 0x80;
         write_user_u32(frame.user_space_mut(), 1, va1, 1).unwrap();
+        write_user_u32(frame.user_space_mut(), 2, va1, 1).unwrap();
         write_user_u32(frame.user_space_mut(), 1, dst_va, 0).unwrap();
+
+        // Non-private WAIT with no shared backing keys by `(asid, uaddr)` so:
+        // (a) another ASID calling non-private WAKE on the same VA MUST NOT wake t1, and
+        // (b) `wake_cleared_child_tids` and `FUTEX_WAKE | PRIVATE` in ASID 1 DO wake t1.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            va1,
+            FUTEX_WAIT,
+            1,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            sys_futex(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t2,
+                2,
+                va1,
+                FUTEX_WAKE,
+                1,
+                0,
+                0,
+                0,
+            ),
+            Ok(SyscallOutcome::Return(0))
+        );
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Blocked);
+        assert_eq!(
+            wake_cleared_child_tids(&mut futexes, &[(1, va1)], &mut sched),
+            1
+        );
+        assert_eq!(sched.task(t1).unwrap().state, TaskState::Runnable);
+        let _ = futexes.take_wait_result(t1);
+
+        // Non-private WAIT + PRIVATE WAKE on same `(asid, uaddr)` also rendezvous cleanly.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t1,
+            1,
+            va1,
+            FUTEX_WAIT,
+            1,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            sys_futex(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t3,
+                1,
+                va1,
+                FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+                1,
+                0,
+                0,
+                0,
+            ),
+            Ok(SyscallOutcome::Return(1))
+        );
+        let _ = futexes.take_wait_result(t1);
 
         // Zero bitset rejected.
         assert_eq!(
@@ -1588,7 +2209,7 @@ mod tests {
         let resolver = |asid: u16, addr: u64| {
             let page_off = addr & (PAGE_SIZE - 1);
             if (asid == 1 && (addr & !(PAGE_SIZE - 1)) == BASE_VA)
-                || (asid == 2 && (addr & !(PAGE_SIZE - 1)) == BASE_VA + 0x1000)
+                || (asid == 2 && (addr & !(PAGE_SIZE - 1)) == BASE_VA + PAGE_SIZE)
             {
                 Some((0x1000, page_off))
             } else {
@@ -1640,25 +2261,22 @@ mod tests {
             resolver,
         )
         .unwrap();
-
-        // Bounded waiter cap rejects the 4th concurrent waiter.
-        assert_eq!(
-            sys_futex_with_resolver(
-                &mut futexes,
-                &mut frame,
-                &mut sched,
-                t4,
-                1,
-                va1,
-                FUTEX_WAIT_BITSET,
-                1,
-                0,
-                0,
-                0b1111,
-                resolver,
-            ),
-            Err(Errno::ENOMEM)
-        );
+        sys_futex_with_resolver(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t4,
+            1,
+            va1,
+            FUTEX_WAIT_BITSET,
+            1,
+            0,
+            0,
+            0b1111,
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(futexes.total_waiters(), 4);
 
         // Wake mask 0b0100 skips t1 (0b0010) and wakes t2 (0b0100) via shared key.
         assert_eq!(
@@ -1679,7 +2297,26 @@ mod tests {
             Ok(SyscallOutcome::Return(1))
         );
         assert_eq!(futexes.take_wait_result(t2), Some(Ok(0)));
-        assert_eq!(futexes.total_waiters(), 2);
+        assert_eq!(futexes.total_waiters(), 3);
+
+        // Negative nr_requeue returns EINVAL.
+        assert_eq!(
+            sys_futex_with_resolver(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t2,
+                1,
+                va1,
+                FUTEX_REQUEUE,
+                0,
+                u64::from((-1i32) as u32),
+                dst_va,
+                0,
+                resolver,
+            ),
+            Err(Errno::EINVAL)
+        );
 
         // FUTEX_CMP_REQUEUE with wrong cmp value returns EAGAIN.
         assert_eq!(
@@ -1687,7 +2324,7 @@ mod tests {
                 &mut futexes,
                 &mut frame,
                 &mut sched,
-                t4,
+                t2,
                 1,
                 va1,
                 FUTEX_CMP_REQUEUE,
@@ -1700,13 +2337,13 @@ mod tests {
             Err(Errno::EAGAIN)
         );
 
-        // FUTEX_CMP_REQUEUE wakes t1 and requeues t3 onto dst_va; returns woken + requeued = 2.
+        // FUTEX_CMP_REQUEUE wakes t1 and requeues t3 + t4 onto dst_va; returns 3.
         assert_eq!(
             sys_futex_with_resolver(
                 &mut futexes,
                 &mut frame,
                 &mut sched,
-                t4,
+                t2,
                 1,
                 va1,
                 FUTEX_CMP_REQUEUE,
@@ -1716,11 +2353,11 @@ mod tests {
                 1,
                 resolver,
             ),
-            Ok(SyscallOutcome::Return(2))
+            Ok(SyscallOutcome::Return(3))
         );
         assert_eq!(futexes.take_wait_result(t1), Some(Ok(0)));
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x20)), 0);
-        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 1);
+        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 2);
 
         // Non-CMP FUTEX_REQUEUE with 0 wakes and 1 moved waiter returns woken + requeued = 1.
         assert_eq!(
@@ -1728,7 +2365,7 @@ mod tests {
                 &mut futexes,
                 &mut frame,
                 &mut sched,
-                t4,
+                t2,
                 1,
                 dst_va,
                 FUTEX_REQUEUE,
@@ -1740,29 +2377,47 @@ mod tests {
             ),
             Ok(SyscallOutcome::Return(1))
         );
-        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 0);
+        assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x80)), 1);
         assert_eq!(futexes.waiter_count(FutexKey::shared(0x1000, 0x20)), 1);
         assert_eq!(sched.task(t3).unwrap().state, TaskState::Blocked);
 
-        // Non-CMP FUTEX_REQUEUE wakes t3 from va1 and returns woken + requeued = 1.
+        // Non-CMP FUTEX_REQUEUE wakes t3 from va1 and t4 from dst_va.
         assert_eq!(
             sys_futex_with_resolver(
                 &mut futexes,
                 &mut frame,
                 &mut sched,
-                t4,
+                t2,
                 1,
                 va1,
                 FUTEX_REQUEUE,
-                1,
+                (-1i32) as u32, // negative nr_wake wakes 1
                 0,
                 dst_va,
+                0,
+                resolver,
+            ),
+            Ok(SyscallOutcome::Return(1))
+        );
+        assert_eq!(
+            sys_futex_with_resolver(
+                &mut futexes,
+                &mut frame,
+                &mut sched,
+                t2,
+                1,
+                dst_va,
+                FUTEX_REQUEUE,
+                1,
+                0,
+                va1,
                 0,
                 resolver,
             ),
             Ok(SyscallOutcome::Return(1))
         );
         assert_eq!(futexes.take_wait_result(t3), Some(Ok(0)));
+        assert_eq!(futexes.take_wait_result(t4), Some(Ok(0)));
         assert_eq!(futexes.total_waiters(), 0);
         assert_eq!(futexes.bucket_count(), 0);
     }
@@ -1783,22 +2438,21 @@ mod tests {
         assert_eq!(sys_set_tid_address(&mut dying, tid_va), u64::from(t1.get()));
         assert_eq!(dying.clear_child_tid, tid_va);
 
-        // t2 waits on tid_va for t1 to exit.
-        futexes
-            .wait(
-                &mut frame,
-                &mut sched,
-                t2,
-                1,
-                tid_va,
-                FutexKey::private(1, tid_va),
-                t1.get(),
-                FUTEX_BITSET_MATCH_ANY,
-                None,
-                false,
-                false,
-            )
-            .unwrap();
+        // t2 waits with non-private FUTEX_WAIT on tid_va for t1 to exit.
+        sys_futex(
+            &mut futexes,
+            &mut frame,
+            &mut sched,
+            t2,
+            1,
+            tid_va,
+            FUTEX_WAIT,
+            t1.get(),
+            0,
+            0,
+            0,
+        )
+        .unwrap();
 
         let woken =
             release_clear_child_tid(&mut futexes, &mut frame, &mut sched, &mut dying).unwrap();
@@ -1816,8 +2470,9 @@ mod tests {
         let mut sched = Scheduler::default();
         let mut futexes = FutexTable::new();
 
-        let t1 = spawn_task(&mut sched, 1, 1);
-        let t2 = spawn_task(&mut sched, 2, 1);
+        let t1 = spawn_thread(&mut sched, 1, 1, 1);
+        let t2 = spawn_thread(&mut sched, 2, 1, 1); // same thread group
+        let t3 = spawn_task(&mut sched, 3, 1); // different thread group
 
         let head_va = BASE_VA + 0x200;
         let node_va = BASE_VA + 0x240;
@@ -1838,8 +2493,9 @@ mod tests {
             Ok(0)
         );
 
-        // get_robust_list round-trip for self and peer; ESRCH for missing pid.
+        // get_robust_list round-trip for same-TG peer; EPERM across TG; ESRCH for missing pid.
         let task2 = sched.task(t2).unwrap().clone();
+        let task3 = sched.task(t3).unwrap().clone();
         assert_eq!(
             sys_get_robust_list(
                 frame.user_space_mut(),
@@ -1862,6 +2518,17 @@ mod tests {
         assert_eq!(
             sys_get_robust_list(
                 frame.user_space_mut(),
+                &task3,
+                Some(&task1),
+                t1.get() as i32,
+                out_head_va,
+                out_len_va,
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            sys_get_robust_list(
+                frame.user_space_mut(),
                 &task2,
                 None,
                 999,
@@ -1870,16 +2537,22 @@ mod tests {
             ),
             Err(Errno::ESRCH)
         );
+        write_user_u64(frame.user_space_mut(), 1, out_head_va, 0xAAAA).unwrap();
         assert_eq!(
             sys_get_robust_list(
                 frame.user_space_mut(),
                 &task2,
                 Some(&task1),
                 t1.get() as i32,
+                out_head_va,
                 0x5000_0000,
-                out_len_va,
             ),
             Err(Errno::EFAULT)
+        );
+        // Faulting `len_ptr` leaves `out_head_va` unmodified.
+        assert_eq!(
+            read_user_u64(frame.user_space(), 1, out_head_va),
+            Ok(0xAAAA)
         );
 
         // Build list: head -> node (held by t1 with FUTEX_WAITERS) -> other_node (held by t2) -> head.
@@ -1991,11 +2664,12 @@ mod tests {
     }
 
     #[test]
-    fn rseq_register_unregister_double_and_cs_abort() {
+    fn rseq_register_unregister_double_inherit_and_cs_abort() {
         let mut frame = MockFrame::default();
         map_rw(&mut frame, 1, BASE_VA, 0);
         let mut rseqs = RseqTable::new();
         let tid = TaskId::new(1).unwrap();
+        let child_tid = TaskId::new(2).unwrap();
         let mut task = Task::new(tid, tid, 1, UserRegs::default()).unwrap();
 
         let rseq_va = BASE_VA + 0x400; // 32-byte aligned
@@ -2049,7 +2723,7 @@ mod tests {
         assert_eq!(read_user_u32(frame.user_space(), 1, rseq_va), Ok(0));
         assert_eq!(read_user_u32(frame.user_space(), 1, rseq_va + 4), Ok(0));
 
-        // Double-registration returns EBUSY.
+        // Double-registration returns EBUSY (same addr/len/sig), EPERM (diff sig), EINVAL (diff addr).
         assert_eq!(
             sys_rseq(
                 &mut rseqs,
@@ -2062,8 +2736,70 @@ mod tests {
             ),
             Err(Errno::EBUSY)
         );
+        assert_eq!(
+            sys_rseq(
+                &mut rseqs,
+                frame.user_space_mut(),
+                &task,
+                rseq_va,
+                RSEQ_ABI_SIZE,
+                0,
+                sig + 1,
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            sys_rseq(
+                &mut rseqs,
+                frame.user_space_mut(),
+                &task,
+                rseq_va + 32,
+                RSEQ_ABI_SIZE,
+                0,
+                sig,
+            ),
+            Err(Errno::EINVAL)
+        );
 
-        // Install rseq_cs descriptor and signature at abort_ip - 4.
+        // `inherit` clones registration for forked child without CLONE_VM.
+        assert_eq!(rseqs.inherit(tid, child_tid), rseqs.get(tid));
+        assert_eq!(rseqs.remove_task(child_tid), rseqs.get(tid));
+
+        // Reject nonzero `rseq_cs.flags` and `abort_ip` inside `[start_ip, end_ip)`.
+        let bad_flags_cs = RseqCs {
+            version: 0,
+            flags: RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT,
+            start_ip,
+            post_commit_offset,
+            abort_ip,
+        };
+        frame
+            .user_space_mut()
+            .copy_to_user(1, cs_va, &bad_flags_cs.to_le_bytes())
+            .unwrap();
+        write_user_u64(frame.user_space_mut(), 1, rseq_va + 8, cs_va).unwrap();
+        assert_eq!(
+            rseq_preempt_abort_if_in_cs(&rseqs, frame.user_space_mut(), &mut task),
+            Err(Errno::EINVAL)
+        );
+
+        let self_loop_cs = RseqCs {
+            version: 0,
+            flags: 0,
+            start_ip,
+            post_commit_offset,
+            abort_ip: start_ip + 8,
+        };
+        frame
+            .user_space_mut()
+            .copy_to_user(1, cs_va, &self_loop_cs.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            rseq_preempt_abort_if_in_cs(&rseqs, frame.user_space_mut(), &mut task),
+            Err(Errno::EINVAL)
+        );
+
+        // Install valid rseq_cs descriptor and signature at abort_ip - 4.
         let cs = RseqCs {
             version: 0,
             flags: 0,
@@ -2078,15 +2814,17 @@ mod tests {
         write_user_u64(frame.user_space_mut(), 1, rseq_va + 8, cs_va).unwrap();
         write_user_u32(frame.user_space_mut(), 1, abort_ip - 4, sig ^ 0xFFFF).unwrap();
 
-        // Outside CS -> Ok(false), RIP unchanged.
+        // Outside CS -> Ok(false), RIP unchanged, and `rseq_cs` lazily cleared to 0!
         task.regs.rip = start_ip + post_commit_offset;
         assert_eq!(
             rseq_preempt_abort_if_in_cs(&rseqs, frame.user_space_mut(), &mut task),
             Ok(false)
         );
         assert_eq!(task.regs.rip, start_ip + post_commit_offset);
+        assert_eq!(read_user_u64(frame.user_space(), 1, rseq_va + 8), Ok(0));
 
-        // Inside CS with wrong signature -> Err(EINVAL), RIP unchanged, rseq_cs preserved.
+        // Re-arm descriptor; inside CS with wrong signature -> Err(EINVAL), RIP unchanged.
+        write_user_u64(frame.user_space_mut(), 1, rseq_va + 8, cs_va).unwrap();
         task.regs.rip = start_ip + 0x10;
         assert_eq!(
             rseq_preempt_abort_if_in_cs(&rseqs, frame.user_space_mut(), &mut task),
@@ -2104,7 +2842,7 @@ mod tests {
         assert_eq!(task.regs.rip, abort_ip);
         assert_eq!(read_user_u64(frame.user_space(), 1, rseq_va + 8), Ok(0));
 
-        // Unregister rejects mismatched signature, then succeeds on exact match.
+        // Unregister rejects mismatched signature with EPERM, then succeeds on exact match.
         assert_eq!(
             sys_rseq(
                 &mut rseqs,
@@ -2115,7 +2853,7 @@ mod tests {
                 RSEQ_FLAG_UNREGISTER,
                 sig + 1,
             ),
-            Err(Errno::EINVAL)
+            Err(Errno::EPERM)
         );
         assert_eq!(
             sys_rseq(
@@ -2191,7 +2929,7 @@ mod tests {
     }
 
     #[test]
-    fn robust_list_limit_pending_negative_offset_and_cleared_tids() {
+    fn robust_list_limit_pending_zero_word_negative_offset_and_cleared_tids() {
         let mut frame = MockFrame::default();
         for p in 0..6u64 {
             map_rw(&mut frame, 1, BASE_VA + p * PAGE_SIZE, p * PAGE_SIZE);
@@ -2201,7 +2939,7 @@ mod tests {
         let t1 = spawn_task(&mut sched, 1, 1);
         let t2 = spawn_task(&mut sched, 2, 1);
 
-        // `list_op_pending` with negative `futex_offset` (-8).
+        // `list_op_pending` with negative `futex_offset` (-8) held by t1.
         let head_va = BASE_VA + 0x100;
         let pend_node_va = BASE_VA + 0x140;
         let pend_lock_va = pend_node_va - 8;
@@ -2225,6 +2963,32 @@ mod tests {
             read_user_u32(frame.user_space(), 1, pend_lock_va),
             Ok(FUTEX_OWNER_DIED)
         );
+
+        // `list_op_pending` race where dying task already stored 0 before exiting wakes 1 waiter.
+        write_user_u32(frame.user_space_mut(), 1, pend_lock_va, 0).unwrap();
+        futexes
+            .wait(
+                &mut frame,
+                &mut sched,
+                t2,
+                1,
+                pend_lock_va,
+                FutexKey::private(1, pend_lock_va),
+                0,
+                FUTEX_BITSET_MATCH_ANY,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        sys_set_robust_list(&mut task1, head_va, ROBUST_LIST_HEAD_SIZE).unwrap();
+        let race_report =
+            walk_robust_list_on_exit(&mut futexes, frame.user_space_mut(), &mut sched, &mut task1);
+        assert_eq!(race_report.marked_owner_died, 0);
+        assert_eq!(race_report.woken_waiters, 1);
+        assert!(!race_report.aborted);
+        assert_eq!(sched.task(t2).unwrap().state, TaskState::Runnable);
+        let _ = futexes.take_wait_result(t2);
 
         // Chain longer than ROBUST_LIST_LIMIT (2048) stops cleanly with `aborted = true`.
         let list_base = BASE_VA + PAGE_SIZE;
@@ -2282,5 +3046,106 @@ mod tests {
             rseq_preempt_abort_if_in_cs(&rseqs, frame.user_space_mut(), &mut task1),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn cow_safe_kernel_writes_break_cow_and_demand_zero_pages() {
+        let mut frame = MockFrame::default();
+        let (ram_base, ram_len) = frame.user_space().untyped_ram_range();
+        let mut alloc = FrameAllocator::new(ram_base, ram_len).unwrap();
+        let mut parent_vmas = VmMapSet::new();
+        let mut child_vmas = VmMapSet::new();
+        let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+        let flags = MmapFlags::PRIVATE.union(MmapFlags::ANONYMOUS);
+
+        // Allocate a demand-zero page and fault it into ASID 1, then CoW-share into ASID 2.
+        parent_vmas
+            .mmap_demand_zero(
+                frame.user_space_mut(),
+                &mut alloc,
+                1,
+                BASE_VA,
+                PAGE_SIZE,
+                rw,
+                flags,
+            )
+            .unwrap();
+        let mut p_task = Task::new(
+            TaskId::new(1).unwrap(),
+            TaskId::new(1).unwrap(),
+            1,
+            UserRegs::default(),
+        )
+        .unwrap();
+        // ARCH_GET_FS resolves the untouched demand-zero page cleanly.
+        p_task.regs.fs_base = 0x7fff_1234_5678;
+        let out_va = BASE_VA + 0x10;
+        assert_eq!(
+            sys_arch_prctl_with_cow(
+                frame.user_space_mut(),
+                &mut alloc,
+                &mut parent_vmas,
+                &mut p_task,
+                ARCH_GET_FS,
+                out_va,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            read_user_u64(frame.user_space(), 1, out_va),
+            Ok(0x7fff_1234_5678)
+        );
+
+        // Now CoW-share ASID 1 -> ASID 2 and write rseq + robust list + clear_child_tid on CoW page.
+        parent_vmas
+            .share_cow_into(frame.user_space_mut(), &mut alloc, 1, 2, &mut child_vmas)
+            .unwrap();
+        let mut rseqs = RseqTable::new();
+        let rseq_va = BASE_VA + 0x40;
+        assert_eq!(
+            sys_rseq_with_cow(
+                &mut rseqs,
+                frame.user_space_mut(),
+                &mut alloc,
+                &mut child_vmas,
+                &Task::new(
+                    TaskId::new(2).unwrap(),
+                    TaskId::new(2).unwrap(),
+                    2,
+                    UserRegs::default(),
+                )
+                .unwrap(),
+                rseq_va,
+                RSEQ_ABI_SIZE,
+                0,
+                0xABCD,
+            ),
+            Ok(0)
+        );
+        assert_eq!(read_user_u32(frame.user_space(), 2, rseq_va), Ok(0));
+
+        let mut sched = Scheduler::default();
+        let mut futexes = FutexTable::new();
+        let mut c_task = Task::new(
+            TaskId::new(2).unwrap(),
+            TaskId::new(2).unwrap(),
+            2,
+            UserRegs::default(),
+        )
+        .unwrap();
+        sys_set_tid_address(&mut c_task, BASE_VA + 0x100);
+        assert_eq!(
+            release_clear_child_tid_with_cow(
+                &mut futexes,
+                frame.user_space_mut(),
+                &mut alloc,
+                &mut child_vmas,
+                &mut sched,
+                &mut c_task,
+                |_, _| None,
+            ),
+            Ok(0)
+        );
+        assert_eq!(read_user_u32(frame.user_space(), 2, BASE_VA + 0x100), Ok(0));
     }
 }
