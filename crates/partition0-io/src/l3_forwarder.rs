@@ -109,8 +109,17 @@ pub const DEFAULT_MAX_NAT_ENTRIES: usize = 1024;
 /// Default maximum live NAPT entries allowed per agent (prevents starvation).
 pub const DEFAULT_MAX_NAT_ENTRIES_PER_AGENT: usize = 256;
 
-/// Default NAPT idle timeout in nanoseconds (120 seconds).
+/// Default NAPT idle timeout for established TCP flows in nanoseconds (120 seconds).
 pub const DEFAULT_NAT_IDLE_TIMEOUT_NS: u64 = 120_000_000_000;
+
+/// Default NAPT idle timeout for UDP flows in nanoseconds (60 seconds).
+pub const DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// Default NAPT idle timeout for ICMP Echo flows in nanoseconds (30 seconds).
+pub const DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS: u64 = 30_000_000_000;
+
+/// Default fast-teardown timeout after observing TCP `FIN` or `RST` (4 seconds).
+pub const DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS: u64 = 4_000_000_000;
 
 /// Default start of the ephemeral NAPT source port pool.
 pub const DEFAULT_PORT_RANGE_START: u16 = 40_000;
@@ -127,14 +136,30 @@ pub const DEFAULT_ARP_TTL_NS: u64 = 60_000_000_000;
 /// Default minimum interval between consecutive ARP requests in nanoseconds (1 second).
 pub const DEFAULT_ARP_RETRY_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// Default maximum packets queued awaiting upstream ARP resolution.
+/// Default maximum packets queued globally awaiting upstream ARP resolution.
 pub const DEFAULT_MAX_PENDING_ARP_FRAMES: usize = 64;
+
+/// Default maximum packets queued per agent awaiting upstream ARP resolution.
+pub const DEFAULT_MAX_PENDING_PER_AGENT: usize = 8;
+
+/// Default maximum age of a pending ARP frame in nanoseconds (5 seconds).
+pub const DEFAULT_PENDING_ARP_TTL_NS: u64 = 5_000_000_000;
+
+/// IPv4 flags/fragment-offset mask rejecting reserved bit (`0x8000`), `MF`
+/// (`0x2000`), and any nonzero fragment offset (`0x1FFF`), while allowing `DF` (`0x4000`).
+pub const IPV4_RF_AND_FRAG_MASK: u16 = 0x8000 | IPV4_FRAG_MASK;
+
+/// TCP `FIN` control bit (`0x01`) | `RST` control bit (`0x04`).
+const TCP_CLOSING_FLAGS: u8 = 0x01 | 0x04;
 
 /// Number of distinct [`DropReason`] variants tracked in [`ForwarderStats::drops_by_reason`].
 pub const DROP_REASON_COUNT: usize = 22;
 
 /// Cloud instance metadata service IPv4 endpoint (`169.254.169.254/32`).
 const METADATA_IPV4: [u8; 4] = [169, 254, 169, 254];
+
+/// Azure WireServer / host fabric endpoint (`168.63.129.16/32`).
+const AZURE_WIRESERVER_IPV4: [u8; 4] = [168, 63, 129, 16];
 
 /// Opaque identifier of a tenant agent microVM partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -242,6 +267,10 @@ const CIDR_MULTICAST: Ipv4Cidr = cidr_const([224, 0, 0, 0], 4);
 const CIDR_RESERVED_240: Ipv4Cidr = cidr_const([240, 0, 0, 0], 4);
 const CIDR_IETF_PROTOCOL: Ipv4Cidr = cidr_const([192, 0, 0, 0], 24);
 const CIDR_BENCHMARK: Ipv4Cidr = cidr_const([198, 18, 0, 0], 15);
+const CIDR_TEST_NET_1: Ipv4Cidr = cidr_const([192, 0, 2, 0], 24);
+const CIDR_TEST_NET_2: Ipv4Cidr = cidr_const([198, 51, 100, 0], 24);
+const CIDR_TEST_NET_3: Ipv4Cidr = cidr_const([203, 0, 113, 0], 24);
+const CIDR_RELAY_6TO4: Ipv4Cidr = cidr_const([192, 88, 99, 0], 24);
 const CIDR_BROADCAST: Ipv4Cidr = cidr_const([255, 255, 255, 255], 32);
 
 /// Inclusive destination L4 port range for egress rules.
@@ -400,7 +429,7 @@ impl EgressPolicy {
         }
     }
 
-    /// Evaluates policy against a parsed outbound packet header.
+    /// Evaluates outbound policy against a parsed packet header.
     ///
     /// Cross-agent/hairpin address checks are performed by [`L3Forwarder`]
     /// right after the source-IP check so this method stays self-contained for
@@ -412,21 +441,32 @@ impl EgressPolicy {
         proto: L4Proto,
         dst_port: Option<u16>,
     ) -> Result<(), DropReason> {
+        self.evaluate_detailed(src_ip, dst_ip, proto, dst_port)
+            .map_err(|(reason, _)| reason)
+    }
+
+    fn evaluate_detailed(
+        &self,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        proto: L4Proto,
+        dst_port: Option<u16>,
+    ) -> Result<(), (DropReason, Option<RejectDetail>)> {
         if src_ip != self.expected_guest_ip {
-            return Err(DropReason::SpoofedSourceIp);
+            return Err((DropReason::SpoofedSourceIp, None));
         }
         if CIDR_GUEST_SUBNET.contains(dst_ip) {
-            return Err(DropReason::CrossAgentDestination);
+            return Err((DropReason::CrossAgentDestination, None));
         }
-        if dst_ip == METADATA_IPV4 {
-            return Err(DropReason::MetadataBlocked);
+        if let Some(err) = is_unconditionally_blocked_ip(dst_ip) {
+            return Err(err);
         }
         if self
             .deny_rules
             .iter()
             .any(|rule| rule.matches(dst_ip, proto, dst_port))
         {
-            return Err(DropReason::ExplicitDeny);
+            return Err((DropReason::ExplicitDeny, None));
         }
         if self
             .allow_rules
@@ -435,22 +475,106 @@ impl EgressPolicy {
         {
             return Ok(());
         }
-        if let Some(reason) = classify_reserved_destination(dst_ip) {
-            return Err(reason);
+        if let Some(err) = classify_reserved_destination(dst_ip) {
+            return Err(err);
         }
         if !self.default_allow_public {
-            return Err(DropReason::PolicyOrFlowRejected);
+            return Err((
+                DropReason::PolicyOrFlowRejected,
+                Some(RejectDetail::DefaultDeny),
+            ));
         }
         if let Some(ref protos) = self.allowed_protocols {
             if !protos.contains(&proto) {
-                return Err(DropReason::PolicyOrFlowRejected);
+                return Err((
+                    DropReason::PolicyOrFlowRejected,
+                    Some(RejectDetail::ProtocolDenied),
+                ));
             }
         }
         if let Some(port_range) = self.allowed_dst_ports {
-            if matches!(proto, L4Proto::Tcp | L4Proto::Udp) {
-                match dst_port {
+            match proto {
+                L4Proto::Tcp | L4Proto::Udp => match dst_port {
                     Some(port) if port_range.contains(port) => {}
-                    _ => return Err(DropReason::PolicyOrFlowRejected),
+                    _ => {
+                        return Err((
+                            DropReason::PolicyOrFlowRejected,
+                            Some(RejectDetail::PortDenied),
+                        ));
+                    }
+                },
+                // Deny ICMP when a port allow-list is configured unless an
+                // explicit `allow_rules` entry matched above (prevents ICMP
+                // echo tunneling around port restrictions).
+                L4Proto::Icmp => {
+                    return Err((
+                        DropReason::PolicyOrFlowRejected,
+                        Some(RejectDetail::ProtocolDenied),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates inbound policy for stateless `StaticIp` mode against the
+    /// remote peer `(src_ip, proto, src_port)`.
+    fn evaluate_inbound_detailed(
+        &self,
+        src_ip: [u8; 4],
+        proto: L4Proto,
+        remote_port: Option<u16>,
+    ) -> Result<(), (DropReason, Option<RejectDetail>)> {
+        if let Some(err) = is_unconditionally_blocked_ip(src_ip) {
+            return Err(err);
+        }
+        if self
+            .deny_rules
+            .iter()
+            .any(|rule| rule.matches(src_ip, proto, remote_port))
+        {
+            return Err((DropReason::ExplicitDeny, None));
+        }
+        if self
+            .allow_rules
+            .iter()
+            .any(|rule| rule.matches(src_ip, proto, remote_port))
+        {
+            return Ok(());
+        }
+        if let Some(err) = classify_reserved_destination(src_ip) {
+            return Err(err);
+        }
+        if !self.default_allow_public {
+            return Err((
+                DropReason::PolicyOrFlowRejected,
+                Some(RejectDetail::DefaultDeny),
+            ));
+        }
+        if let Some(ref protos) = self.allowed_protocols {
+            if !protos.contains(&proto) {
+                return Err((
+                    DropReason::PolicyOrFlowRejected,
+                    Some(RejectDetail::ProtocolDenied),
+                ));
+            }
+        }
+        if let Some(port_range) = self.allowed_dst_ports {
+            match proto {
+                L4Proto::Tcp | L4Proto::Udp => match remote_port {
+                    Some(port) if port_range.contains(port) => {}
+                    _ => {
+                        return Err((
+                            DropReason::PolicyOrFlowRejected,
+                            Some(RejectDetail::PortDenied),
+                        ));
+                    }
+                },
+                L4Proto::Icmp => {
+                    return Err((
+                        DropReason::PolicyOrFlowRejected,
+                        Some(RejectDetail::ProtocolDenied),
+                    ));
                 }
             }
         }
@@ -458,43 +582,64 @@ impl EgressPolicy {
     }
 }
 
-const fn classify_reserved_destination(ip: [u8; 4]) -> Option<DropReason> {
-    if CIDR_BROADCAST.contains(ip) {
-        Some(DropReason::BroadcastBlocked)
+/// Non-overridable reserved/metadata/link-local addresses blocked BEFORE
+/// `allow_rules` so even `allow 0.0.0.0/0` can never reach them.
+const fn is_unconditionally_blocked_ip(ip: [u8; 4]) -> Option<(DropReason, Option<RejectDetail>)> {
+    let is_imds = ip[0] == METADATA_IPV4[0]
+        && ip[1] == METADATA_IPV4[1]
+        && ip[2] == METADATA_IPV4[2]
+        && ip[3] == METADATA_IPV4[3];
+    let is_azure = ip[0] == AZURE_WIRESERVER_IPV4[0]
+        && ip[1] == AZURE_WIRESERVER_IPV4[1]
+        && ip[2] == AZURE_WIRESERVER_IPV4[2]
+        && ip[3] == AZURE_WIRESERVER_IPV4[3];
+    if is_imds || is_azure {
+        Some((DropReason::MetadataBlocked, None))
+    } else if CIDR_BROADCAST.contains(ip) {
+        Some((DropReason::BroadcastBlocked, None))
     } else if CIDR_MULTICAST.contains(ip) {
-        Some(DropReason::MulticastBlocked)
+        Some((DropReason::MulticastBlocked, None))
     } else if CIDR_LINK_LOCAL.contains(ip) {
-        Some(DropReason::LinkLocalBlocked)
+        Some((DropReason::LinkLocalBlocked, None))
     } else if CIDR_LOOPBACK.contains(ip) {
-        Some(DropReason::LoopbackBlocked)
-    } else if CIDR_RFC1918_10.contains(ip)
+        Some((DropReason::LoopbackBlocked, None))
+    } else if CIDR_UNSPECIFIED.contains(ip) || CIDR_RESERVED_240.contains(ip) {
+        Some((
+            DropReason::PolicyOrFlowRejected,
+            Some(RejectDetail::ReservedDestination),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Default-denied private and special-purpose ranges that explicit scoped
+/// `allow_rules` may override (e.g., an internal VPC KMS or DNS proxy).
+const fn classify_reserved_destination(ip: [u8; 4]) -> Option<(DropReason, Option<RejectDetail>)> {
+    if CIDR_RFC1918_10.contains(ip)
         || CIDR_RFC1918_172.contains(ip)
         || CIDR_RFC1918_192.contains(ip)
         || CIDR_CGNAT.contains(ip)
     {
-        Some(DropReason::PrivateRfc1918Blocked)
-    } else if CIDR_UNSPECIFIED.contains(ip)
-        || CIDR_RESERVED_240.contains(ip)
-        || CIDR_IETF_PROTOCOL.contains(ip)
+        Some((DropReason::PrivateRfc1918Blocked, None))
+    } else if CIDR_IETF_PROTOCOL.contains(ip)
         || CIDR_BENCHMARK.contains(ip)
+        || CIDR_TEST_NET_1.contains(ip)
+        || CIDR_TEST_NET_2.contains(ip)
+        || CIDR_TEST_NET_3.contains(ip)
+        || CIDR_RELAY_6TO4.contains(ip)
     {
-        Some(DropReason::PolicyOrFlowRejected)
+        Some((
+            DropReason::PolicyOrFlowRejected,
+            Some(RejectDetail::ReservedDestination),
+        ))
     } else {
         None
     }
 }
 
 const fn is_invalid_external_ip(ip: [u8; 4]) -> bool {
-    CIDR_GUEST_SUBNET.contains(ip)
-        || CIDR_UNSPECIFIED.contains(ip)
-        || CIDR_LOOPBACK.contains(ip)
-        || CIDR_MULTICAST.contains(ip)
-        || CIDR_BROADCAST.contains(ip)
-        || CIDR_RESERVED_240.contains(ip)
-        || (ip[0] == METADATA_IPV4[0]
-            && ip[1] == METADATA_IPV4[1]
-            && ip[2] == METADATA_IPV4[2]
-            && ip[3] == METADATA_IPV4[3])
+    CIDR_GUEST_SUBNET.contains(ip) || is_unconditionally_blocked_ip(ip).is_some()
 }
 
 /// Deterministic drop reason recorded by [`L3Forwarder`].
@@ -612,6 +757,8 @@ pub enum RejectDetail {
 pub enum ForwarderError {
     /// Invalid forwarder or ARP configuration parameter.
     InvalidConfig(&'static str),
+    /// Cache capacity exhausted (e.g., ARP cache full of static entries).
+    CacheFull(&'static str),
     /// Attempted to register a static external IP already bound to another agent.
     DuplicateExternalIp {
         /// Conflicting external IPv4 address.
@@ -631,6 +778,7 @@ impl fmt::Display for ForwarderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid forwarder config: {msg}"),
+            Self::CacheFull(msg) => write!(f, "forwarder cache full: {msg}"),
             Self::DuplicateExternalIp {
                 ip,
                 existing,
@@ -673,8 +821,14 @@ pub struct ForwarderConfig {
     pub max_nat_entries: usize,
     /// Per-agent maximum number of live NAPT flow entries.
     pub max_nat_entries_per_agent: usize,
-    /// Idle timeout for NAPT entries in nanoseconds.
+    /// Idle timeout for established TCP NAPT entries (and upper cap) in nanoseconds.
     pub nat_idle_timeout_ns: u64,
+    /// Idle timeout for UDP NAPT entries in nanoseconds (capped by `nat_idle_timeout_ns`).
+    pub nat_udp_idle_timeout_ns: u64,
+    /// Idle timeout for ICMP Echo NAPT entries in nanoseconds (capped by `nat_idle_timeout_ns`).
+    pub nat_icmp_idle_timeout_ns: u64,
+    /// Fast-teardown timeout after observing TCP `FIN`/`RST` in nanoseconds.
+    pub nat_tcp_closed_timeout_ns: u64,
 }
 
 impl ForwarderConfig {
@@ -689,6 +843,9 @@ impl ForwarderConfig {
             max_nat_entries: DEFAULT_MAX_NAT_ENTRIES,
             max_nat_entries_per_agent: DEFAULT_MAX_NAT_ENTRIES_PER_AGENT,
             nat_idle_timeout_ns: DEFAULT_NAT_IDLE_TIMEOUT_NS,
+            nat_udp_idle_timeout_ns: DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS,
+            nat_icmp_idle_timeout_ns: DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS,
+            nat_tcp_closed_timeout_ns: DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS,
         }
     }
 
@@ -699,6 +856,9 @@ impl ForwarderConfig {
             max_nat_entries: 0,
             max_nat_entries_per_agent: 0,
             nat_idle_timeout_ns: 0,
+            nat_udp_idle_timeout_ns: 0,
+            nat_icmp_idle_timeout_ns: 0,
+            nat_tcp_closed_timeout_ns: 0,
         }
     }
 
@@ -752,9 +912,12 @@ pub struct ForwarderStats {
     pub nat_created: u64,
     /// Expired NAPT flow entries evicted.
     pub nat_evicted_idle: u64,
+    /// NAPT flow entries evicted from the heaviest agent to preserve fairness.
+    pub nat_evicted_fairness: u64,
     /// Outbound packets rejected due to NAT table or per-agent quota saturation.
     pub nat_table_full: u64,
-    /// Packets dropped specifically because of `169.254.169.254`.
+    /// Packets dropped specifically because of cloud metadata (`169.254.169.254`
+    /// or Azure WireServer `168.63.129.16`).
     pub metadata_blocked: u64,
     /// Packets dropped specifically because of cross-agent/guest-subnet targeting.
     pub cross_agent_blocked: u64,
@@ -764,6 +927,8 @@ pub struct ForwarderStats {
     pub proto_port_denied: u64,
     /// Packets dropped specifically because no inbound flow/binding matched.
     pub no_matching_flow: u64,
+    /// Inbound packets dropped because their source IP was spoofed or non-routable.
+    pub spoofed_inbound_blocked: u64,
     /// Drop counters indexed by [`DropReason::as_index`].
     pub drops_by_reason: [u64; DROP_REASON_COUNT],
 }
@@ -777,12 +942,14 @@ impl Default for ForwarderStats {
             rx_dropped: 0,
             nat_created: 0,
             nat_evicted_idle: 0,
+            nat_evicted_fairness: 0,
             nat_table_full: 0,
             metadata_blocked: 0,
             cross_agent_blocked: 0,
             default_denied: 0,
             proto_port_denied: 0,
             no_matching_flow: 0,
+            spoofed_inbound_blocked: 0,
             drops_by_reason: [0; DROP_REASON_COUNT],
         }
     }
@@ -825,8 +992,11 @@ pub struct NatEntry {
     pub remote_ip: [u8; 4],
     /// Pinned remote L4 port (`0` for ICMP Echo).
     pub remote_port: u16,
-    /// Monotonic timestamp (ns) of the last packet matched by this flow.
+    /// Monotonic timestamp (ns) of the last outbound packet matched by this flow.
     pub last_seen_ns: u64,
+    /// Set once a TCP `FIN` or `RST` has been observed on this flow so it uses
+    /// `nat_tcp_closed_timeout_ns` for fast teardown.
+    pub tcp_closing: bool,
 }
 
 /// Outcome of processing an outbound guest L3 packet.
@@ -1064,8 +1234,15 @@ pub struct ArpConfig {
     pub entry_ttl_ns: u64,
     /// Minimum spacing between ARP request retransmissions in nanoseconds.
     pub retry_interval_ns: u64,
-    /// Maximum number of frames buffered while awaiting ARP resolution.
+    /// Maximum number of frames buffered globally while awaiting ARP resolution.
     pub max_pending_frames: usize,
+    /// Maximum number of frames buffered per agent while awaiting ARP resolution.
+    pub max_pending_per_agent: usize,
+    /// Maximum age of a queued pending ARP frame in nanoseconds.
+    pub pending_ttl_ns: u64,
+    /// Age threshold (ns) at which a cached dynamic gateway entry triggers a
+    /// proactive non-blocking ARP refresh (defaults to 75% of `entry_ttl_ns`).
+    pub refresh_after_ns: u64,
 }
 
 impl ArpConfig {
@@ -1083,6 +1260,9 @@ impl ArpConfig {
             entry_ttl_ns: DEFAULT_ARP_TTL_NS,
             retry_interval_ns: DEFAULT_ARP_RETRY_INTERVAL_NS,
             max_pending_frames: DEFAULT_MAX_PENDING_ARP_FRAMES,
+            max_pending_per_agent: DEFAULT_MAX_PENDING_PER_AGENT,
+            pending_ttl_ns: DEFAULT_PENDING_ARP_TTL_NS,
+            refresh_after_ns: (DEFAULT_ARP_TTL_NS / 4) * 3,
         }
     }
 
@@ -1121,6 +1301,10 @@ pub struct ArpCacheEntry {
 /// Queued outbound L3 packet awaiting upstream gateway ARP resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingArpFrame {
+    /// Owning agent partition (used for per-agent quota and unregister purge).
+    pub agent_id: AgentId,
+    /// Monotonic enqueue timestamp in nanoseconds (used for pending TTL expiry).
+    pub enqueued_ns: u64,
     /// Next-hop IPv4 address being resolved.
     pub next_hop_ip: [u8; 4],
     /// Translated Hop 1 `virtio_net_hdr`.
@@ -1155,14 +1339,20 @@ pub struct ArpStats {
     pub hits: u64,
     /// Cache lookups that missed or found an expired entry.
     pub misses: u64,
-    /// ARP request frames generated.
+    /// ARP request frames generated (including proactive refreshes).
     pub requests_sent: u64,
+    /// Proactive gateway ARP refresh requests generated before TTL expiry.
+    pub refresh_requests_sent: u64,
     /// Validated ARP replies installed.
     pub replies_accepted: u64,
     /// Pending frames drained after a reply resolved their next hop.
     pub pending_drained: u64,
-    /// Pending frames dropped because the pending queue was full.
+    /// Pending frames dropped because the global or per-agent pending queue was full.
     pub pending_dropped: u64,
+    /// Pending frames discarded after exceeding `pending_ttl_ns`.
+    pub pending_expired: u64,
+    /// Pending frames purged when their owning agent was unregistered.
+    pub pending_purged: u64,
     /// Malformed or spoofed ARP frames rejected.
     pub dropped: u64,
     /// Expired dynamic entries evicted.
@@ -1201,7 +1391,8 @@ pub enum ArpProcessOutcome {
     Dropped(ArpDropReason),
 }
 
-/// Bounded RFC 826 ARP neighbor cache with strict anti-spoofing validation.
+/// Bounded RFC 826 ARP neighbor cache with strict anti-spoofing validation,
+/// per-agent pending queue quotas, TTL expiry, and proactive refresh.
 #[derive(Debug)]
 pub struct ArpCache {
     config: ArpConfig,
@@ -1272,7 +1463,7 @@ impl ArpCache {
             self.evict_oldest_dynamic();
         }
         if !self.entries.contains_key(&ip) && self.entries.len() >= self.config.max_entries {
-            return Err(ForwarderError::InvalidConfig("ARP cache full"));
+            return Err(ForwarderError::CacheFull("ARP cache full"));
         }
         self.entries.insert(
             ip,
@@ -1289,7 +1480,7 @@ impl ArpCache {
         Ok(())
     }
 
-    /// Removes all expired dynamic entries relative to `now_ns`.
+    /// Removes all expired dynamic cache entries relative to `now_ns`.
     pub fn expire(&mut self, now_ns: u64) -> usize {
         let ttl = self.config.entry_ttl_ns;
         let before = self.entries.len();
@@ -1300,23 +1491,137 @@ impl ArpCache {
         removed
     }
 
+    /// Removes all queued pending ARP frames older than `pending_ttl_ns`.
+    pub fn expire_pending(&mut self, now_ns: u64) -> usize {
+        let ttl = self.config.pending_ttl_ns;
+        let before = self.pending.len();
+        self.pending
+            .retain(|item| now_ns.saturating_sub(item.enqueued_ns) < ttl);
+        let removed = before - self.pending.len();
+        self.stats.pending_expired = self.stats.pending_expired.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Drops all queued pending ARP frames owned by `agent_id`.
+    pub fn purge_agent(&mut self, agent_id: AgentId) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|item| item.agent_id != agent_id);
+        let removed = before - self.pending.len();
+        self.stats.pending_purged = self.stats.pending_purged.saturating_add(removed as u64);
+        removed
+    }
+
     /// Looks up an unexpired MAC address for `ip`.
     pub fn lookup(&mut self, ip: [u8; 4], now_ns: u64) -> Option<[u8; ETH_ADDR_LEN]> {
         self.expire(now_ns);
         self.entries.get(&ip).map(|e| e.mac)
     }
 
+    /// Checks whether a cached dynamic gateway entry is approaching expiry
+    /// (`age >= refresh_after_ns`) and emits a rate-limited ARP refresh request
+    /// before the entry ages out and causes packet stalls.
+    pub fn poll_refresh_request(&mut self, now_ns: u64) -> Option<[u8; ARP_FRAME_LEN]> {
+        self.expire(now_ns);
+        let entry = self.entries.get(&self.config.gateway_ip)?;
+        if entry.is_static {
+            return None;
+        }
+        let refresh_after = self.config.refresh_after_ns.min(self.config.entry_ttl_ns);
+        if now_ns.saturating_sub(entry.installed_ns) < refresh_after {
+            return None;
+        }
+        let req = self.maybe_emit_request(now_ns)?;
+        self.stats.refresh_requests_sent = self.stats.refresh_requests_sent.saturating_add(1);
+        Some(req)
+    }
+
     fn lookup_gateway_hit(&mut self, now_ns: u64) -> Option<[u8; ETH_ADDR_LEN]> {
         self.expire(now_ns);
+        self.expire_pending(now_ns);
         let mac = self.entries.get(&self.config.gateway_ip).map(|e| e.mac)?;
         self.stats.hits = self.stats.hits.saturating_add(1);
         Some(mac)
     }
 
+    fn can_queue_for_agent(&mut self, agent_id: AgentId, now_ns: u64) -> bool {
+        self.expire_pending(now_ns);
+        if self.pending.len() >= self.config.max_pending_frames {
+            return false;
+        }
+        let agent_queued = self
+            .pending
+            .iter()
+            .filter(|item| item.agent_id == agent_id)
+            .count();
+        agent_queued < self.config.max_pending_per_agent
+    }
+
+    fn maybe_emit_request(&mut self, now_ns: u64) -> Option<[u8; ARP_FRAME_LEN]> {
+        let should_send = match self.last_request_ns {
+            None => true,
+            Some(prev) => now_ns.saturating_sub(prev) >= self.config.retry_interval_ns,
+        };
+        if should_send {
+            self.awaiting_gateway_reply = true;
+            self.last_request_ns = Some(now_ns);
+            self.stats.requests_sent = self.stats.requests_sent.saturating_add(1);
+            Some(build_arp_request_frame(
+                self.config.local_mac,
+                self.config.local_ip,
+                self.config.gateway_ip,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn drop_pending_and_maybe_request(&mut self, now_ns: u64) -> Option<[u8; ARP_FRAME_LEN]> {
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        self.stats.pending_dropped = self.stats.pending_dropped.saturating_add(1);
+        self.maybe_emit_request(now_ns)
+    }
+
+    fn enqueue_and_maybe_request(
+        &mut self,
+        agent_id: AgentId,
+        now_ns: u64,
+        hdr: VirtioNetHdr,
+        l3_payload: Vec<u8>,
+    ) -> (Option<[u8; ARP_FRAME_LEN]>, bool) {
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        let queued = if self.can_queue_for_agent(agent_id, now_ns) {
+            self.pending.push_back(PendingArpFrame {
+                agent_id,
+                enqueued_ns: now_ns,
+                next_hop_ip: self.config.gateway_ip,
+                hdr,
+                l3_payload,
+            });
+            true
+        } else {
+            self.stats.pending_dropped = self.stats.pending_dropped.saturating_add(1);
+            false
+        };
+        (self.maybe_emit_request(now_ns), queued)
+    }
+
     /// Resolves the configured upstream gateway MAC address. On miss, emits a
-    /// rate-limited ARP request frame and optionally queues `pending_frame`.
+    /// rate-limited ARP request frame and optionally queues `pending_frame`
+    /// under `AgentId(0)`. Prefer [`Self::resolve_gateway_for_agent`] in
+    /// multi-tenant paths.
     pub fn resolve_gateway(
         &mut self,
+        now_ns: u64,
+        pending_frame: Option<(VirtioNetHdr, Vec<u8>)>,
+    ) -> ArpResolveOutcome {
+        self.resolve_gateway_for_agent(AgentId(0), now_ns, pending_frame)
+    }
+
+    /// Multi-tenant gateway resolution enforcing per-agent pending queue
+    /// sub-quotas and pending frame TTL expiry.
+    pub fn resolve_gateway_for_agent(
+        &mut self,
+        agent_id: AgentId,
         now_ns: u64,
         pending_frame: Option<(VirtioNetHdr, Vec<u8>)>,
     ) -> ArpResolveOutcome {
@@ -1324,39 +1629,14 @@ impl ArpCache {
             return ArpResolveOutcome::Hit(mac);
         }
 
-        let gw = self.config.gateway_ip;
-        self.stats.misses = self.stats.misses.saturating_add(1);
-        let queued = if let Some((hdr, l3_payload)) = pending_frame {
-            if self.pending.len() < self.config.max_pending_frames {
-                self.pending.push_back(PendingArpFrame {
-                    next_hop_ip: gw,
-                    hdr,
-                    l3_payload,
-                });
-                true
-            } else {
-                self.stats.pending_dropped = self.stats.pending_dropped.saturating_add(1);
-                false
+        let (request_frame, queued) = match pending_frame {
+            Some((hdr, l3_payload)) => {
+                self.enqueue_and_maybe_request(agent_id, now_ns, hdr, l3_payload)
             }
-        } else {
-            false
-        };
-
-        let should_send = match self.last_request_ns {
-            None => true,
-            Some(prev) => now_ns.saturating_sub(prev) >= self.config.retry_interval_ns,
-        };
-        let request_frame = if should_send {
-            self.awaiting_gateway_reply = true;
-            self.last_request_ns = Some(now_ns);
-            self.stats.requests_sent = self.stats.requests_sent.saturating_add(1);
-            Some(build_arp_request_frame(
-                self.config.local_mac,
-                self.config.local_ip,
-                gw,
-            ))
-        } else {
-            None
+            None => {
+                self.stats.misses = self.stats.misses.saturating_add(1);
+                (self.maybe_emit_request(now_ns), false)
+            }
         };
 
         ArpResolveOutcome::Miss {
@@ -1405,6 +1685,7 @@ impl ArpCache {
                 }
 
                 self.expire(now_ns);
+                self.expire_pending(now_ns);
                 if !self.entries.contains_key(&arp.spa)
                     && self.entries.len() >= self.config.max_entries
                 {
@@ -1536,6 +1817,7 @@ struct ParsedIpv4 {
     src_port: u16,
     dst_port: u16,
     needs_csum: bool,
+    tcp_flags: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -1555,6 +1837,7 @@ pub struct L3Forwarder {
     nat_forward: BTreeMap<NatKey, NatEntry>,
     nat_reverse: BTreeMap<ReverseNatKey, NatKey>,
     next_port_offset: u16,
+    next_nat_expiry_ns: u64,
     stats: ForwarderStats,
 }
 
@@ -1569,6 +1852,7 @@ impl L3Forwarder {
             nat_forward: BTreeMap::new(),
             nat_reverse: BTreeMap::new(),
             next_port_offset: 0,
+            next_nat_expiry_ns: u64::MAX,
             stats: ForwarderStats::default(),
         })
     }
@@ -1589,6 +1873,10 @@ impl L3Forwarder {
     }
 
     /// Registers an agent in NAPT mode with its per-agent [`EgressPolicy`].
+    ///
+    /// If the agent is already registered and its policy changed, all active
+    /// NAT entries for that agent are flushed immediately so revoked flows
+    /// cannot continue receiving inbound traffic.
     pub fn register_agent(
         &mut self,
         agent_id: AgentId,
@@ -1598,6 +1886,13 @@ impl L3Forwarder {
             return Err(ForwarderError::ModeMismatch(
                 "register_agent requires NAPT mode; use register_agent_static",
             ));
+        }
+        let policy_changed = self
+            .agents
+            .get(&agent_id)
+            .is_some_and(|existing| existing.policy != policy);
+        if policy_changed {
+            self.purge_agent_flows(agent_id);
         }
         let nat_count = self.agents.get(&agent_id).map_or(0, |a| a.nat_count);
         self.agents.insert(
@@ -1660,53 +1955,129 @@ impl L3Forwarder {
 
     /// Unregisters an agent and purges all of its active NAT entries and static bindings.
     pub fn unregister_agent(&mut self, agent_id: AgentId) {
+        self.purge_agent_flows(agent_id);
         if let Some(state) = self.agents.remove(&agent_id) {
             if let Some(ip) = state.static_external_ip {
                 self.static_ip_to_agent.remove(&ip);
             }
         }
-        let keys_to_remove: Vec<NatKey> = self
-            .nat_forward
-            .iter()
-            .filter(|(k, _)| k.agent_id == agent_id)
-            .map(|(k, _)| *k)
-            .collect();
-        for key in keys_to_remove {
-            if let Some(entry) = self.nat_forward.remove(&key) {
-                self.nat_reverse.remove(&ReverseNatKey {
+    }
+
+    /// Unregisters an agent, purging its NAT entries, static bindings, and any
+    /// queued frames inside `arp`.
+    pub fn unregister_agent_with_arp(&mut self, agent_id: AgentId, arp: &mut ArpCache) {
+        self.unregister_agent(agent_id);
+        let _ = arp.purge_agent(agent_id);
+    }
+
+    fn purge_agent_flows(&mut self, agent_id: AgentId) {
+        let nat_forward = &mut self.nat_forward;
+        let nat_reverse = &mut self.nat_reverse;
+        nat_forward.retain(|_, entry| {
+            if entry.agent_id == agent_id {
+                nat_reverse.remove(&ReverseNatKey {
                     proto: entry.proto,
                     external_port: entry.external_port,
                 });
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(agent) = self.agents.get_mut(&agent_id) {
+            agent.nat_count = 0;
+        }
+        if self.nat_forward.is_empty() {
+            self.next_nat_expiry_ns = u64::MAX;
+        }
+    }
+
+    fn effective_idle_timeout(&self, entry: &NatEntry) -> u64 {
+        let base = self.config.nat_idle_timeout_ns;
+        if entry.tcp_closing && entry.proto == L4Proto::Tcp {
+            self.config.nat_tcp_closed_timeout_ns.min(base)
+        } else {
+            match entry.proto {
+                L4Proto::Tcp => base,
+                L4Proto::Udp => self.config.nat_udp_idle_timeout_ns.min(base),
+                L4Proto::Icmp => self.config.nat_icmp_idle_timeout_ns.min(base),
             }
         }
     }
 
-    /// Evicts all NAPT entries idle for at least `nat_idle_timeout_ns`.
+    /// Evicts all expired NAPT entries in place (O(1) fast path with zero heap
+    /// allocation when nothing is due for expiry).
     pub fn expire_idle(&mut self, now_ns: u64) -> usize {
         if !matches!(self.config.mode, ForwardingMode::Napt { .. }) {
             return 0;
         }
-        let timeout = self.config.nat_idle_timeout_ns;
-        let expired_keys: Vec<NatKey> = self
-            .nat_forward
-            .iter()
-            .filter(|(_, e)| now_ns.saturating_sub(e.last_seen_ns) >= timeout)
-            .map(|(k, _)| *k)
-            .collect();
-        let count = expired_keys.len();
-        for key in expired_keys {
-            if let Some(entry) = self.nat_forward.remove(&key) {
-                self.nat_reverse.remove(&ReverseNatKey {
+        if self.nat_forward.is_empty() || now_ns < self.next_nat_expiry_ns {
+            return 0;
+        }
+        let cfg = self.config;
+        let nat_forward = &mut self.nat_forward;
+        let nat_reverse = &mut self.nat_reverse;
+        let agents = &mut self.agents;
+        let mut count = 0usize;
+        let mut next_deadline = u64::MAX;
+        nat_forward.retain(|_, entry| {
+            let timeout = if entry.tcp_closing && entry.proto == L4Proto::Tcp {
+                cfg.nat_tcp_closed_timeout_ns.min(cfg.nat_idle_timeout_ns)
+            } else {
+                match entry.proto {
+                    L4Proto::Tcp => cfg.nat_idle_timeout_ns,
+                    L4Proto::Udp => cfg.nat_udp_idle_timeout_ns.min(cfg.nat_idle_timeout_ns),
+                    L4Proto::Icmp => cfg.nat_icmp_idle_timeout_ns.min(cfg.nat_idle_timeout_ns),
+                }
+            };
+            let deadline = entry.last_seen_ns.saturating_add(timeout);
+            if now_ns >= deadline {
+                nat_reverse.remove(&ReverseNatKey {
                     proto: entry.proto,
                     external_port: entry.external_port,
                 });
-                if let Some(agent) = self.agents.get_mut(&entry.agent_id) {
+                if let Some(agent) = agents.get_mut(&entry.agent_id) {
                     agent.nat_count = agent.nat_count.saturating_sub(1);
                 }
+                count = count.saturating_add(1);
+                false
+            } else {
+                if deadline < next_deadline {
+                    next_deadline = deadline;
+                }
+                true
             }
-        }
+        });
+        self.next_nat_expiry_ns = next_deadline;
         self.stats.nat_evicted_idle = self.stats.nat_evicted_idle.saturating_add(count as u64);
         count
+    }
+
+    fn prepare_outbound_decision(
+        &self,
+        agent_id: AgentId,
+        hdr: VirtioNetHdr,
+        raw_l3_payload: &[u8],
+    ) -> Result<ParsedIpv4, (DropReason, Option<RejectDetail>)> {
+        let Some(agent) = self.agents.get(&agent_id) else {
+            return Err((DropReason::UnknownAgent, None));
+        };
+        let parsed = parse_and_validate_ipv4(hdr, raw_l3_payload, true).map_err(|r| (r, None))?;
+        if parsed.src_ip != agent.policy.expected_guest_ip {
+            return Err((DropReason::SpoofedSourceIp, None));
+        }
+        if self.is_cross_agent_or_self_ip(parsed.dst_ip) {
+            return Err((DropReason::CrossAgentDestination, None));
+        }
+        let dst_port_opt = if matches!(parsed.proto, L4Proto::Tcp | L4Proto::Udp) {
+            Some(parsed.dst_port)
+        } else {
+            None
+        };
+        agent
+            .policy
+            .evaluate_detailed(parsed.src_ip, parsed.dst_ip, parsed.proto, dst_port_opt)?;
+        Ok(parsed)
     }
 
     /// Validates, egress-filters, translates, and TTL-decrements an outbound packet
@@ -1718,50 +2089,112 @@ impl L3Forwarder {
         raw_l3_payload: &[u8],
         now_ns: u64,
     ) -> OutboundOutcome {
-        let Some(agent_policy) = self.agents.get(&agent_id).map(|a| a.policy.clone()) else {
-            let (reason, detail) = self.record_tx_drop(DropReason::UnknownAgent, None);
-            return OutboundOutcome::Dropped { reason, detail };
-        };
-
-        let parsed = match parse_and_validate_ipv4(hdr, raw_l3_payload, true) {
+        let parsed = match self.prepare_outbound_decision(agent_id, hdr, raw_l3_payload) {
             Ok(p) => p,
-            Err(reason) => {
-                let (reason, detail) = self.record_tx_drop(reason, None);
+            Err((reason, detail)) => {
+                let (reason, detail) = self.record_tx_drop(reason, detail);
                 return OutboundOutcome::Dropped { reason, detail };
             }
         };
 
-        // Check source spoofing first.
-        if parsed.src_ip != agent_policy.expected_guest_ip {
-            let (reason, detail) = self.record_tx_drop(DropReason::SpoofedSourceIp, None);
-            return OutboundOutcome::Dropped { reason, detail };
-        }
-
-        // Cross-agent / hairpin check before policy allow-rules (never overridable).
-        if self.is_cross_agent_or_self_ip(parsed.dst_ip) {
-            let (reason, detail) = self.record_tx_drop(DropReason::CrossAgentDestination, None);
-            return OutboundOutcome::Dropped { reason, detail };
-        }
-
-        let dst_port_opt = if matches!(parsed.proto, L4Proto::Tcp | L4Proto::Udp) {
-            Some(parsed.dst_port)
-        } else {
-            None
+        let (ext_ip, ext_port) = match self.translate_outbound(agent_id, &parsed, now_ns) {
+            Ok(pair) => pair,
+            Err((reason, detail)) => {
+                let (reason, detail) = self.record_tx_drop(reason, detail);
+                return OutboundOutcome::Dropped { reason, detail };
+            }
         };
-        if let Err(reason) =
-            agent_policy.evaluate(parsed.src_ip, parsed.dst_ip, parsed.proto, dst_port_opt)
-        {
-            let detail = match reason {
-                DropReason::PolicyOrFlowRejected => {
-                    classify_policy_detail(&agent_policy, parsed.dst_ip, parsed.proto, dst_port_opt)
+
+        let mut buf = raw_l3_payload.to_vec();
+        rewrite_ipv4_and_l4(&mut buf, &parsed, true, ext_ip, ext_port);
+
+        self.stats.tx_forwarded = self.stats.tx_forwarded.saturating_add(1);
+        OutboundOutcome::Forward {
+            hdr,
+            l3_payload: buf,
+            src_ip: ext_ip,
+            dst_ip: parsed.dst_ip,
+        }
+    }
+
+    /// Validates, egress-filters, resolves the upstream gateway MAC via `arp`,
+    /// and translates an outbound packet without allocating NAT entries or
+    /// bumping `tx_forwarded` if the ARP pending queue drops the frame.
+    pub fn forward_outbound_with_arp(
+        &mut self,
+        agent_id: AgentId,
+        hdr: VirtioNetHdr,
+        raw_l3_payload: &[u8],
+        now_ns: u64,
+        arp: &mut ArpCache,
+    ) -> OutboundArpOutcome {
+        let parsed = match self.prepare_outbound_decision(agent_id, hdr, raw_l3_payload) {
+            Ok(p) => p,
+            Err((reason, detail)) => {
+                let (reason, detail) = self.record_tx_drop(reason, detail);
+                return OutboundArpOutcome::Dropped { reason, detail };
+            }
+        };
+
+        let eth_src = arp.config().local_mac;
+        if let Some(eth_dst) = arp.lookup_gateway_hit(now_ns) {
+            let (ext_ip, ext_port) = match self.translate_outbound(agent_id, &parsed, now_ns) {
+                Ok(pair) => pair,
+                Err((reason, detail)) => {
+                    let (reason, detail) = self.record_tx_drop(reason, detail);
+                    return OutboundArpOutcome::Dropped { reason, detail };
                 }
-                _ => None,
             };
-            let (reason, detail) = self.record_tx_drop(reason, detail);
-            return OutboundOutcome::Dropped { reason, detail };
+            let mut buf = raw_l3_payload.to_vec();
+            rewrite_ipv4_and_l4(&mut buf, &parsed, true, ext_ip, ext_port);
+            self.stats.tx_forwarded = self.stats.tx_forwarded.saturating_add(1);
+            return OutboundArpOutcome::Send {
+                eth_src,
+                eth_dst,
+                hdr,
+                l3_payload: buf,
+            };
         }
 
-        let (ext_ip, ext_port) = match self.config.mode {
+        // Cache miss: verify the pending queue can accept this agent's frame
+        // before allocating NAT state or incrementing `tx_forwarded`.
+        if !arp.can_queue_for_agent(agent_id, now_ns) {
+            let request_frame = arp.drop_pending_and_maybe_request(now_ns);
+            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            return OutboundArpOutcome::AwaitingArp {
+                request_frame,
+                queued: false,
+            };
+        }
+
+        let (ext_ip, ext_port) = match self.translate_outbound(agent_id, &parsed, now_ns) {
+            Ok(pair) => pair,
+            Err((reason, detail)) => {
+                let (reason, detail) = self.record_tx_drop(reason, detail);
+                return OutboundArpOutcome::Dropped { reason, detail };
+            }
+        };
+        let mut buf = raw_l3_payload.to_vec();
+        rewrite_ipv4_and_l4(&mut buf, &parsed, true, ext_ip, ext_port);
+        let (request_frame, queued) = arp.enqueue_and_maybe_request(agent_id, now_ns, hdr, buf);
+        if queued {
+            self.stats.tx_forwarded = self.stats.tx_forwarded.saturating_add(1);
+        } else {
+            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+        }
+        OutboundArpOutcome::AwaitingArp {
+            request_frame,
+            queued,
+        }
+    }
+
+    fn translate_outbound(
+        &mut self,
+        agent_id: AgentId,
+        parsed: &ParsedIpv4,
+        now_ns: u64,
+    ) -> Result<([u8; 4], u16), (DropReason, Option<RejectDetail>)> {
+        match self.config.mode {
             ForwardingMode::Napt { external_ip, .. } => {
                 let nat_key = NatKey {
                     agent_id,
@@ -1774,13 +2207,11 @@ impl L3Forwarder {
                         parsed.dst_port
                     },
                 };
-                match self.lookup_or_allocate_nat(nat_key, now_ns) {
-                    Ok(port) => (external_ip, port),
-                    Err(detail) => {
-                        let (reason, detail) =
-                            self.record_tx_drop(DropReason::PolicyOrFlowRejected, Some(detail));
-                        return OutboundOutcome::Dropped { reason, detail };
-                    }
+                let closing =
+                    parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_CLOSING_FLAGS) != 0;
+                match self.lookup_or_allocate_nat(nat_key, now_ns, closing) {
+                    Ok(port) => Ok((external_ip, port)),
+                    Err(detail) => Err((DropReason::PolicyOrFlowRejected, Some(detail))),
                 }
             }
             ForwardingMode::StaticIp => {
@@ -1789,66 +2220,9 @@ impl L3Forwarder {
                     .get(&agent_id)
                     .and_then(|a| a.static_external_ip)
                 else {
-                    let (reason, detail) = self.record_tx_drop(DropReason::UnknownAgent, None);
-                    return OutboundOutcome::Dropped { reason, detail };
+                    return Err((DropReason::UnknownAgent, None));
                 };
-                (ip, parsed.src_port)
-            }
-        };
-
-        let mut buf = raw_l3_payload.to_vec();
-        rewrite_ipv4_and_l4(&mut buf, &parsed, hdr, true, ext_ip, ext_port);
-
-        self.stats.tx_forwarded = self.stats.tx_forwarded.saturating_add(1);
-        OutboundOutcome::Forward {
-            hdr,
-            l3_payload: buf,
-            src_ip: ext_ip,
-            dst_ip: parsed.dst_ip,
-        }
-    }
-
-    /// Runs [`Self::forward_outbound`] and resolves the upstream gateway MAC via `arp`.
-    pub fn forward_outbound_with_arp(
-        &mut self,
-        agent_id: AgentId,
-        hdr: VirtioNetHdr,
-        raw_l3_payload: &[u8],
-        now_ns: u64,
-        arp: &mut ArpCache,
-    ) -> OutboundArpOutcome {
-        match self.forward_outbound(agent_id, hdr, raw_l3_payload, now_ns) {
-            OutboundOutcome::Dropped { reason, detail } => {
-                OutboundArpOutcome::Dropped { reason, detail }
-            }
-            OutboundOutcome::Forward {
-                hdr, l3_payload, ..
-            } => {
-                let eth_src = arp.config().local_mac;
-                if let Some(eth_dst) = arp.lookup_gateway_hit(now_ns) {
-                    OutboundArpOutcome::Send {
-                        eth_src,
-                        eth_dst,
-                        hdr,
-                        l3_payload,
-                    }
-                } else {
-                    match arp.resolve_gateway(now_ns, Some((hdr, l3_payload))) {
-                        ArpResolveOutcome::Hit(eth_dst) => OutboundArpOutcome::Send {
-                            eth_src,
-                            eth_dst,
-                            hdr: VirtioNetHdr::default(),
-                            l3_payload: Vec::new(),
-                        },
-                        ArpResolveOutcome::Miss {
-                            request_frame,
-                            queued,
-                        } => OutboundArpOutcome::AwaitingArp {
-                            request_frame,
-                            queued,
-                        },
-                    }
-                }
+                Ok((ip, parsed.src_port))
             }
         }
     }
@@ -1869,14 +2243,11 @@ impl L3Forwarder {
             }
         };
 
-        // Reject obviously spoofed inbound source addresses (guest subnet, metadata,
-        // unspecified, loopback, multicast, broadcast, or another agent's bound IP).
+        // Reject spoofed/non-routable inbound source addresses (guest subnet,
+        // link-local/metadata, Azure WireServer, unspecified, loopback,
+        // multicast, broadcast, reserved 240/4, or another agent's bound IP).
         if CIDR_GUEST_SUBNET.contains(parsed.src_ip)
-            || parsed.src_ip == METADATA_IPV4
-            || CIDR_UNSPECIFIED.contains(parsed.src_ip)
-            || CIDR_LOOPBACK.contains(parsed.src_ip)
-            || CIDR_MULTICAST.contains(parsed.src_ip)
-            || CIDR_BROADCAST.contains(parsed.src_ip)
+            || is_unconditionally_blocked_ip(parsed.src_ip).is_some()
             || self.is_cross_agent_or_self_ip(parsed.src_ip)
         {
             let (reason, detail) = self.record_rx_drop(
@@ -1928,12 +2299,28 @@ impl L3Forwarder {
                     );
                     return InboundOutcome::Dropped { reason, detail };
                 }
-                entry.last_seen_ns = now_ns;
+                // Intentionally do NOT refresh `last_seen_ns` on inbound traffic
+                // so a remote host alone cannot pin an agent's NAT quota slot.
+                // However, transition TCP flows to fast teardown on FIN/RST.
+                let mut new_closing_deadline = None;
+                if parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_CLOSING_FLAGS) != 0 {
+                    entry.tcp_closing = true;
+                    let timeout = self
+                        .config
+                        .nat_tcp_closed_timeout_ns
+                        .min(self.config.nat_idle_timeout_ns);
+                    new_closing_deadline = Some(entry.last_seen_ns.saturating_add(timeout));
+                }
+                let entry_agent = entry.agent_id;
+                let entry_guest_port = entry.guest_port;
+                if let Some(deadline) = new_closing_deadline {
+                    self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(deadline);
+                }
                 let guest_ip = self
                     .agents
-                    .get(&entry.agent_id)
+                    .get(&entry_agent)
                     .map_or(GUEST_IPV4_ADDR, |a| a.policy.expected_guest_ip);
-                (entry.agent_id, guest_ip, entry.guest_port)
+                (entry_agent, guest_ip, entry_guest_port)
             }
             ForwardingMode::StaticIp => {
                 let Some(&agent_id) = self.static_ip_to_agent.get(&parsed.dst_ip) else {
@@ -1943,16 +2330,29 @@ impl L3Forwarder {
                     );
                     return InboundOutcome::Dropped { reason, detail };
                 };
-                let guest_ip = self
-                    .agents
-                    .get(&agent_id)
-                    .map_or(GUEST_IPV4_ADDR, |a| a.policy.expected_guest_ip);
-                (agent_id, guest_ip, parsed.dst_port)
+                let Some(agent) = self.agents.get(&agent_id) else {
+                    let (reason, detail) = self.record_rx_drop(DropReason::UnknownAgent, None);
+                    return InboundOutcome::Dropped { reason, detail };
+                };
+                let remote_port = if matches!(parsed.proto, L4Proto::Tcp | L4Proto::Udp) {
+                    Some(parsed.src_port)
+                } else {
+                    None
+                };
+                if let Err((reason, detail)) =
+                    agent
+                        .policy
+                        .evaluate_inbound_detailed(parsed.src_ip, parsed.proto, remote_port)
+                {
+                    let (reason, detail) = self.record_rx_drop(reason, detail);
+                    return InboundOutcome::Dropped { reason, detail };
+                }
+                (agent_id, agent.policy.expected_guest_ip, parsed.dst_port)
             }
         };
 
         let mut buf = raw_l3_payload.to_vec();
-        rewrite_ipv4_and_l4(&mut buf, &parsed, hdr, false, guest_dst_ip, guest_dst_port);
+        rewrite_ipv4_and_l4(&mut buf, &parsed, false, guest_dst_ip, guest_dst_port);
 
         self.stats.rx_delivered = self.stats.rx_delivered.saturating_add(1);
         InboundOutcome::Deliver {
@@ -1972,17 +2372,50 @@ impl L3Forwarder {
         }
     }
 
-    fn lookup_or_allocate_nat(&mut self, key: NatKey, now_ns: u64) -> Result<u16, RejectDetail> {
+    fn lookup_or_allocate_nat(
+        &mut self,
+        key: NatKey,
+        now_ns: u64,
+        tcp_closing: bool,
+    ) -> Result<u16, RejectDetail> {
         if let Some(existing) = self.nat_forward.get_mut(&key) {
             existing.last_seen_ns = now_ns;
-            return Ok(existing.external_port);
+            if tcp_closing {
+                existing.tcp_closing = true;
+            }
+            let ext_port = existing.external_port;
+            let is_closing = existing.tcp_closing;
+            let proto = existing.proto;
+            let timeout = if is_closing && proto == L4Proto::Tcp {
+                self.config
+                    .nat_tcp_closed_timeout_ns
+                    .min(self.config.nat_idle_timeout_ns)
+            } else {
+                match proto {
+                    L4Proto::Tcp => self.config.nat_idle_timeout_ns,
+                    L4Proto::Udp => self
+                        .config
+                        .nat_udp_idle_timeout_ns
+                        .min(self.config.nat_idle_timeout_ns),
+                    L4Proto::Icmp => self
+                        .config
+                        .nat_icmp_idle_timeout_ns
+                        .min(self.config.nat_idle_timeout_ns),
+                }
+            };
+            self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(now_ns.saturating_add(timeout));
+            return Ok(ext_port);
         }
 
         self.expire_idle(now_ns);
 
         let agent_count = self.agents.get(&key.agent_id).map_or(0, |a| a.nat_count);
+        if agent_count >= self.config.max_nat_entries_per_agent {
+            self.stats.nat_table_full = self.stats.nat_table_full.saturating_add(1);
+            return Err(RejectDetail::NatTableFull);
+        }
         if self.nat_forward.len() >= self.config.max_nat_entries
-            || agent_count >= self.config.max_nat_entries_per_agent
+            && !self.evict_oldest_from_heaviest_agent(agent_count)
         {
             self.stats.nat_table_full = self.stats.nat_table_full.saturating_add(1);
             return Err(RejectDetail::NatTableFull);
@@ -2025,7 +2458,10 @@ impl L3Forwarder {
             remote_ip: key.remote_ip,
             remote_port: key.remote_port,
             last_seen_ns: now_ns,
+            tcp_closing,
         };
+        let deadline = now_ns.saturating_add(self.effective_idle_timeout(&entry));
+        self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(deadline);
         self.nat_forward.insert(key, entry);
         self.nat_reverse.insert(
             ReverseNatKey {
@@ -2039,6 +2475,42 @@ impl L3Forwarder {
         }
         self.stats.nat_created = self.stats.nat_created.saturating_add(1);
         Ok(external_port)
+    }
+
+    /// Evicts the oldest flow belonging to the agent with the largest `nat_count`
+    /// strictly exceeding `requester_count`, preventing heavy tenants from
+    /// starving smaller/newer tenants on the shared global NAT table.
+    fn evict_oldest_from_heaviest_agent(&mut self, requester_count: usize) -> bool {
+        let heaviest = self
+            .agents
+            .iter()
+            .filter(|(_, state)| state.nat_count > requester_count)
+            .max_by_key(|(_, state)| state.nat_count)
+            .map(|(id, _)| *id);
+        let Some(victim_agent) = heaviest else {
+            return false;
+        };
+        let victim_key = self
+            .nat_forward
+            .iter()
+            .filter(|(_, entry)| entry.agent_id == victim_agent)
+            .min_by_key(|(_, entry)| (entry.last_seen_ns, !entry.tcp_closing))
+            .map(|(key, _)| *key);
+        let Some(key) = victim_key else {
+            return false;
+        };
+        if let Some(entry) = self.nat_forward.remove(&key) {
+            self.nat_reverse.remove(&ReverseNatKey {
+                proto: entry.proto,
+                external_port: entry.external_port,
+            });
+            if let Some(agent) = self.agents.get_mut(&entry.agent_id) {
+                agent.nat_count = agent.nat_count.saturating_sub(1);
+            }
+            self.stats.nat_evicted_fairness = self.stats.nat_evicted_fairness.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     fn record_tx_drop(
@@ -2078,46 +2550,18 @@ impl L3Forwarder {
                 Some(RejectDetail::ProtocolDenied | RejectDetail::PortDenied) => {
                     self.stats.proto_port_denied = self.stats.proto_port_denied.saturating_add(1);
                 }
-                Some(RejectDetail::NoMatchingFlow | RejectDetail::SpoofedInboundSource) => {
+                Some(RejectDetail::NoMatchingFlow) => {
                     self.stats.no_matching_flow = self.stats.no_matching_flow.saturating_add(1);
+                }
+                Some(RejectDetail::SpoofedInboundSource) => {
+                    self.stats.spoofed_inbound_blocked =
+                        self.stats.spoofed_inbound_blocked.saturating_add(1);
                 }
                 _ => {}
             },
             _ => {}
         }
     }
-}
-
-fn classify_policy_detail(
-    policy: &EgressPolicy,
-    dst_ip: [u8; 4],
-    proto: L4Proto,
-    dst_port: Option<u16>,
-) -> Option<RejectDetail> {
-    if CIDR_UNSPECIFIED.contains(dst_ip)
-        || CIDR_RESERVED_240.contains(dst_ip)
-        || CIDR_IETF_PROTOCOL.contains(dst_ip)
-        || CIDR_BENCHMARK.contains(dst_ip)
-    {
-        return Some(RejectDetail::ReservedDestination);
-    }
-    if !policy.default_allow_public {
-        return Some(RejectDetail::DefaultDeny);
-    }
-    if let Some(ref protos) = policy.allowed_protocols {
-        if !protos.contains(&proto) {
-            return Some(RejectDetail::ProtocolDenied);
-        }
-    }
-    if let Some(port_range) = policy.allowed_dst_ports {
-        if matches!(proto, L4Proto::Tcp | L4Proto::Udp) {
-            match dst_port {
-                Some(port) if port_range.contains(port) => {}
-                _ => return Some(RejectDetail::PortDenied),
-            }
-        }
-    }
-    Some(RejectDetail::DefaultDeny)
 }
 
 fn parse_and_validate_ipv4(
@@ -2161,7 +2605,7 @@ fn parse_and_validate_ipv4(
         return Err(DropReason::LengthMismatch);
     }
     let flags_frag = u16::from_be_bytes([payload[6], payload[7]]);
-    if (flags_frag & IPV4_FRAG_MASK) != 0 {
+    if (flags_frag & IPV4_RF_AND_FRAG_MASK) != 0 {
         return Err(DropReason::FragmentedPacket);
     }
     let ttl = payload[8];
@@ -2195,6 +2639,7 @@ fn parse_and_validate_ipv4(
         }
     }
 
+    let mut tcp_flags = 0u8;
     let (src_port, dst_port) = match proto {
         L4Proto::Tcp => {
             if l4.len() < TCP_MIN_HDR_LEN {
@@ -2204,9 +2649,11 @@ fn parse_and_validate_ipv4(
             if tcp_hdr_len < TCP_MIN_HDR_LEN || tcp_hdr_len > l4.len() {
                 return Err(DropReason::MalformedHeader);
             }
-            if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4
-                && (usize::from(hdr.hdr_len) != IPV4_MIN_HDR_LEN + tcp_hdr_len || hdr.gso_size == 0)
-            {
+            if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
+                if usize::from(hdr.hdr_len) != IPV4_MIN_HDR_LEN + tcp_hdr_len || hdr.gso_size == 0 {
+                    return Err(DropReason::InvalidVirtioHeader);
+                }
+            } else if hdr.gso_size != 0 || hdr.hdr_len != 0 {
                 return Err(DropReason::InvalidVirtioHeader);
             }
             if needs_csum
@@ -2223,20 +2670,21 @@ fn parse_and_validate_ipv4(
                     return Err(DropReason::InvalidChecksum);
                 }
             }
+            tcp_flags = l4[13];
             (
                 u16::from_be_bytes([l4[0], l4[1]]),
                 u16::from_be_bytes([l4[2], l4[3]]),
             )
         }
         L4Proto::Udp => {
-            if hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE || hdr.gso_size != 0 {
+            if hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE || hdr.gso_size != 0 || hdr.hdr_len != 0 {
                 return Err(DropReason::InvalidVirtioHeader);
             }
             if l4.len() < UDP_MIN_HDR_LEN {
                 return Err(DropReason::TruncatedPacket);
             }
             let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
-            if udp_len < UDP_MIN_HDR_LEN || udp_len > l4.len() {
+            if udp_len < UDP_MIN_HDR_LEN || udp_len != l4.len() {
                 return Err(DropReason::MalformedHeader);
             }
             if needs_csum
@@ -2262,7 +2710,11 @@ fn parse_and_validate_ipv4(
             )
         }
         L4Proto::Icmp => {
-            if hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE || hdr.gso_size != 0 || needs_csum {
+            if hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE
+                || hdr.gso_size != 0
+                || hdr.hdr_len != 0
+                || needs_csum
+            {
                 return Err(DropReason::InvalidVirtioHeader);
             }
             if l4.len() < ICMP_MIN_HDR_LEN {
@@ -2297,13 +2749,13 @@ fn parse_and_validate_ipv4(
         src_port,
         dst_port,
         needs_csum,
+        tcp_flags,
     })
 }
 
 fn rewrite_ipv4_and_l4(
     buf: &mut [u8],
     parsed: &ParsedIpv4,
-    hdr: VirtioNetHdr,
     outbound: bool,
     new_ip: [u8; 4],
     new_port: u16,
@@ -2323,7 +2775,9 @@ fn rewrite_ipv4_and_l4(
     buf[8] = parsed.ttl - 1;
     let ip_off = if outbound { 12 } else { 16 };
     buf[ip_off..ip_off + 4].copy_from_slice(&new_ip);
-    let _ = update_ipv4_header_checksum(&mut buf[..IPV4_MIN_HDR_LEN]);
+    if update_ipv4_header_checksum(&mut buf[..IPV4_MIN_HDR_LEN]).is_err() {
+        debug_assert!(false, "buf length >= IPV4_MIN_HDR_LEN already validated");
+    }
 
     let l4 = &mut buf[IPV4_MIN_HDR_LEN..];
     match parsed.proto {
@@ -2334,7 +2788,6 @@ fn rewrite_ipv4_and_l4(
             let old_csum = u16::from_be_bytes([l4[csum_off], l4[csum_off + 1]]);
             let new_csum = if parsed.needs_csum {
                 // Adjust only the uninverted pseudo-header sum for the IP change.
-                let _ = hdr;
                 update_partial_csum_ipv4_addr(old_csum, old_ip, new_ip)
             } else {
                 let c1 = rfc1624_update_ipv4_addr(old_csum, old_ip, new_ip);
@@ -2379,11 +2832,11 @@ mod tests {
         pseudo_header_sum_ipv4, tcp_checksum_ipv4, udp_checksum_ipv4,
     };
 
-    const EXT_IP: [u8; 4] = [203, 0, 113, 10];
-    const EXT_IP_2: [u8; 4] = [203, 0, 113, 11];
-    const REMOTE_IP: [u8; 4] = [198, 51, 100, 7];
-    const REMOTE_IP_2: [u8; 4] = [198, 51, 100, 8];
-    const GW_IP: [u8; 4] = [203, 0, 113, 1];
+    const EXT_IP: [u8; 4] = [93, 184, 216, 10];
+    const EXT_IP_2: [u8; 4] = [93, 184, 216, 11];
+    const REMOTE_IP: [u8; 4] = [1, 1, 1, 1];
+    const REMOTE_IP_2: [u8; 4] = [8, 8, 8, 8];
+    const GW_IP: [u8; 4] = [93, 184, 216, 1];
     const LOCAL_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const GW_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0xFE];
     const SPOOF_MAC: [u8; 6] = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01];
@@ -2394,6 +2847,22 @@ mod tests {
         src_port: u16,
         dst_port: u16,
         ttl: u8,
+        payload: &[u8],
+        needs_csum: bool,
+    ) -> (VirtioNetHdr, Vec<u8>) {
+        build_ipv4_tcp_flags(
+            src_ip, dst_ip, src_port, dst_port, ttl, 0x18, payload, needs_csum,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_ipv4_tcp_flags(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        ttl: u8,
+        tcp_flags: u8,
         payload: &[u8],
         needs_csum: bool,
     ) -> (VirtioNetHdr, Vec<u8>) {
@@ -2412,7 +2881,7 @@ mod tests {
         pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
         pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
         pkt[32] = 0x50; // data offset = 5 (20 bytes)
-        pkt[33] = 0x18; // PSH | ACK
+        pkt[33] = tcp_flags;
         pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
         pkt[40..].copy_from_slice(payload);
 
@@ -2426,7 +2895,7 @@ mod tests {
             VirtioNetHdr {
                 flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
                 gso_type: VIRTIO_NET_HDR_GSO_NONE,
-                hdr_len: total_len.min(40) as u16,
+                hdr_len: 0,
                 gso_size: 0,
                 csum_start: 20,
                 csum_offset: TCP_CSUM_OFFSET,
@@ -3458,5 +3927,522 @@ mod tests {
             fwd.stats().drops_by_reason[DropReason::InvalidChecksum.as_index()],
             9
         );
+    }
+
+    #[test]
+    fn multi_agent_nat_fairness_prevents_starvation_and_port_wraparound() {
+        let mut cfg = ForwarderConfig::napt(EXT_IP);
+        cfg.max_nat_entries = 8;
+        cfg.max_nat_entries_per_agent = 4;
+        cfg.mode = ForwardingMode::Napt {
+            external_ip: EXT_IP,
+            port_range_start: 40_000,
+            port_range_end: 40_009,
+        };
+        let mut fwd = L3Forwarder::new(cfg).unwrap();
+        for id in 1..=5 {
+            fwd.register_agent(AgentId(id), EgressPolicy::public_internet_only())
+                .unwrap();
+        }
+
+        // Agents 1 and 2 saturate the global table with 4 flows each (8 total).
+        for port in 0..4u16 {
+            let (h, p) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                1000 + port,
+                443,
+                64,
+                b"1",
+                false,
+            );
+            assert!(matches!(
+                fwd.forward_outbound(AgentId(1), h, &p, 100 + u64::from(port)),
+                OutboundOutcome::Forward { .. }
+            ));
+            let (h2, p2) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                2000 + port,
+                443,
+                64,
+                b"2",
+                false,
+            );
+            assert!(matches!(
+                fwd.forward_outbound(AgentId(2), h2, &p2, 200 + u64::from(port)),
+                OutboundOutcome::Forward { .. }
+            ));
+        }
+        assert_eq!(fwd.nat_len(), 8);
+
+        // Agent 1 cannot exceed its own per-agent quota.
+        let (hx, px) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 1999, 443, 64, b"x", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), hx, &px, 250),
+            OutboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::NatTableFull),
+            }
+        ));
+
+        // Agents 3, 4, and 5 all succeed by evicting the oldest flows from the heaviest agents.
+        for id in 3..=5u16 {
+            let (h, p) =
+                build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 3000 + id, 443, 64, b"n", false);
+            assert!(matches!(
+                fwd.forward_outbound(AgentId(id), h, &p, 300 + u64::from(id)),
+                OutboundOutcome::Forward { .. }
+            ));
+        }
+        assert_eq!(fwd.nat_len(), 8);
+        assert_eq!(fwd.stats().nat_evicted_fairness, 3);
+
+        // Port pool wraparound: verify exhaustion when port span < max_nat_entries.
+        let mut pcfg = ForwarderConfig::napt(EXT_IP);
+        pcfg.max_nat_entries = 4;
+        pcfg.max_nat_entries_per_agent = 4;
+        pcfg.mode = ForwardingMode::Napt {
+            external_ip: EXT_IP,
+            port_range_start: 50_000,
+            port_range_end: 50_001,
+        };
+        let mut pfwd = L3Forwarder::new(pcfg).unwrap();
+        pfwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
+            .unwrap();
+        let (ha, pa) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 4001, 443, 64, b"a", false);
+        let (hb, pb) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 4002, 443, 64, b"b", false);
+        let (hc, pc) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 4003, 443, 64, b"c", false);
+        assert!(matches!(
+            pfwd.forward_outbound(AgentId(1), ha, &pa, 10),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert!(matches!(
+            pfwd.forward_outbound(AgentId(1), hb, &pb, 20),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert!(matches!(
+            pfwd.forward_outbound(AgentId(1), hc, &pc, 30),
+            OutboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::NatTableFull),
+            }
+        ));
+    }
+
+    #[test]
+    fn allow_all_never_overrides_reserved_and_public_blocks_testnets() {
+        let mut fwd = L3Forwarder::new(ForwarderConfig::napt(EXT_IP)).unwrap();
+        let mut allow_all = EgressPolicy::deny_all();
+        allow_all.allow_rules.push(EgressRule::cidr_only(
+            Ipv4Cidr::new([0, 0, 0, 0], 0).unwrap(),
+        ));
+        fwd.register_agent(AgentId(1), allow_all).unwrap();
+        fwd.register_agent(AgentId(2), EgressPolicy::public_internet_only())
+            .unwrap();
+
+        let hard_blocked: &[([u8; 4], DropReason)] = &[
+            ([255, 255, 255, 255], DropReason::BroadcastBlocked),
+            ([224, 0, 0, 1], DropReason::MulticastBlocked),
+            ([127, 0, 0, 1], DropReason::LoopbackBlocked),
+            ([0, 0, 0, 1], DropReason::PolicyOrFlowRejected),
+            ([240, 0, 0, 1], DropReason::PolicyOrFlowRejected),
+            ([169, 254, 169, 253], DropReason::LinkLocalBlocked),
+            ([169, 254, 169, 254], DropReason::MetadataBlocked),
+            ([169, 254, 170, 2], DropReason::LinkLocalBlocked),
+            ([168, 63, 129, 16], DropReason::MetadataBlocked),
+        ];
+        for (idx, &(dst, expected)) in hard_blocked.iter().enumerate() {
+            let (h, p) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                dst,
+                4100 + idx as u16,
+                443,
+                64,
+                b"x",
+                false,
+            );
+            assert!(
+                matches!(
+                    fwd.forward_outbound(AgentId(1), h, &p, 100),
+                    OutboundOutcome::Dropped { reason, .. } if reason == expected
+                ),
+                "allow 0/0 leaked {dst:?}: expected {expected:?}"
+            );
+        }
+
+        // public_internet_only blocks RFC 5737 TEST-NETs and 6to4 relay anycast.
+        for (idx, &dst) in [
+            [192, 0, 2, 1],
+            [198, 51, 100, 1],
+            [203, 0, 113, 1],
+            [192, 88, 99, 1],
+            [168, 63, 129, 16],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (h, p) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                dst,
+                4200 + idx as u16,
+                443,
+                64,
+                b"x",
+                false,
+            );
+            assert!(
+                matches!(
+                    fwd.forward_outbound(AgentId(2), h, &p, 100),
+                    OutboundOutcome::Dropped { .. }
+                ),
+                "public_internet_only leaked reserved {dst:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nat_outbound_only_refresh_policy_change_flush_fin_rst_and_per_proto_timeouts() {
+        let mut cfg = ForwarderConfig::napt(EXT_IP);
+        cfg.nat_idle_timeout_ns = 10_000;
+        cfg.nat_udp_idle_timeout_ns = 5_000;
+        cfg.nat_icmp_idle_timeout_ns = 2_000;
+        cfg.nat_tcp_closed_timeout_ns = 500;
+        let mut fwd = L3Forwarder::new(cfg).unwrap();
+        fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
+            .unwrap();
+
+        // Inbound packets must NOT refresh last_seen_ns (remote cannot pin a slot).
+        let (th, tp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5100, 443, 64, b"a", false);
+        let OutboundOutcome::Forward {
+            l3_payload: tout, ..
+        } = fwd.forward_outbound(AgentId(1), th, &tp, 1_000)
+        else {
+            panic!("expected tcp forward");
+        };
+        let t_ext = u16::from_be_bytes([tout[20], tout[21]]);
+        let (irh, irp) = build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, t_ext, 50, b"keep", false);
+        assert!(matches!(
+            fwd.forward_inbound(irh, &irp, 9_000),
+            InboundOutcome::Deliver { .. }
+        ));
+        assert_eq!(fwd.expire_idle(11_000), 1);
+
+        // Policy change flushes active flows immediately.
+        let (th2, tp2) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5101, 443, 64, b"b", false);
+        let OutboundOutcome::Forward {
+            l3_payload: tout2, ..
+        } = fwd.forward_outbound(AgentId(1), th2, &tp2, 12_000)
+        else {
+            panic!("expected tcp forward");
+        };
+        let t_ext2 = u16::from_be_bytes([tout2[20], tout2[21]]);
+        fwd.register_agent(AgentId(1), EgressPolicy::deny_all())
+            .unwrap();
+        assert_eq!(fwd.nat_len(), 0);
+        let (irh2, irp2) = build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, t_ext2, 50, b"late", false);
+        assert!(matches!(
+            fwd.forward_inbound(irh2, &irp2, 12_100),
+            InboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::NoMatchingFlow),
+            }
+        ));
+
+        // FIN triggers fast teardown (500 ns), UDP expires at 5_000 ns, ICMP at 2_000 ns.
+        fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
+            .unwrap();
+        let (fh, fp) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 5102, 443, 64, 0x11, b"", false);
+        let (uh, up) = build_ipv4_udp(GUEST_IPV4_ADDR, REMOTE_IP, 5103, 53, 64, b"u", false);
+        let (ih, ip) = build_ipv4_icmp(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            ICMP_ECHO_REQUEST,
+            7,
+            1,
+            64,
+            b"i",
+        );
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), fh, &fp, 20_000),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), uh, &up, 20_000),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), ih, &ip, 20_000),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert_eq!(fwd.expire_idle(20_500), 1); // TCP FIN
+        assert_eq!(fwd.expire_idle(22_000), 1); // ICMP
+        assert_eq!(fwd.expire_idle(25_000), 1); // UDP
+        assert_eq!(fwd.nat_len(), 0);
+    }
+
+    #[test]
+    fn static_ip_enforces_inbound_policy() {
+        let mut fwd = L3Forwarder::new(ForwarderConfig::static_ip()).unwrap();
+        fwd.register_agent_static(AgentId(1), EXT_IP, EgressPolicy::deny_all())
+            .unwrap();
+        let mut pub_443 = EgressPolicy::public_internet_only();
+        pub_443.allowed_dst_ports = Some(PortRange::exact(443));
+        fwd.register_agent_static(AgentId(2), EXT_IP_2, pub_443)
+            .unwrap();
+
+        // deny_all rejects unsolicited public and RFC 1918 inbound traffic.
+        let (h1, p1) = build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, 8080, 50, b"no", false);
+        assert!(matches!(
+            fwd.forward_inbound(h1, &p1, 10),
+            InboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::DefaultDeny),
+            }
+        ));
+        let (h2, p2) = build_ipv4_tcp([10, 0, 5, 1], EXT_IP, 443, 8080, 50, b"no", false);
+        assert!(matches!(
+            fwd.forward_inbound(h2, &p2, 10),
+            InboundOutcome::Dropped {
+                reason: DropReason::PrivateRfc1918Blocked,
+                ..
+            }
+        ));
+
+        // Agent 2 permits remote src_port 443 but rejects 80.
+        let (h3, p3) = build_ipv4_tcp(REMOTE_IP, EXT_IP_2, 443, 5000, 50, b"ok", false);
+        assert!(matches!(
+            fwd.forward_inbound(h3, &p3, 10),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(2),
+                ..
+            }
+        ));
+        let (h4, p4) = build_ipv4_tcp(REMOTE_IP, EXT_IP_2, 80, 5000, 50, b"no", false);
+        assert!(matches!(
+            fwd.forward_inbound(h4, &p4, 10),
+            InboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::PortDenied),
+            }
+        ));
+    }
+
+    #[test]
+    fn arp_pending_fairness_expiry_purge_refresh_and_no_orphan_nat() {
+        let mut fwd = make_napt_fwd();
+        let mut acfg = ArpConfig::new(EXT_IP, LOCAL_MAC, GW_IP);
+        acfg.entry_ttl_ns = 1_000;
+        acfg.refresh_after_ns = 700;
+        acfg.retry_interval_ns = 100;
+        acfg.pending_ttl_ns = 300;
+        acfg.max_pending_frames = 4;
+        acfg.max_pending_per_agent = 1;
+        let mut arp = ArpCache::new(acfg).unwrap();
+
+        let (h1, p1) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 6100, 443, 64, b"1", false);
+        let (h2, p2) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 6101, 443, 64, b"2", false);
+        let (h3, p3) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 6102, 443, 64, b"3", false);
+
+        // Agent 1 queues 1 frame; second frame hits per-agent quota WITHOUT
+        // allocating a NAT entry or incrementing tx_forwarded!
+        assert!(matches!(
+            fwd.forward_outbound_with_arp(AgentId(1), h1, &p1, 100, &mut arp),
+            OutboundArpOutcome::AwaitingArp { queued: true, .. }
+        ));
+        assert_eq!(fwd.nat_len(), 1);
+        assert_eq!(fwd.stats().tx_forwarded, 1);
+
+        assert!(matches!(
+            fwd.forward_outbound_with_arp(AgentId(1), h2, &p2, 110, &mut arp),
+            OutboundArpOutcome::AwaitingArp { queued: false, .. }
+        ));
+        assert_eq!(fwd.nat_len(), 1);
+        assert_eq!(fwd.stats().tx_forwarded, 1);
+        assert_eq!(fwd.stats().tx_dropped, 1);
+
+        // Agent 2 still gets its own pending slot.
+        assert!(matches!(
+            fwd.forward_outbound_with_arp(AgentId(2), h3, &p3, 120, &mut arp),
+            OutboundArpOutcome::AwaitingArp { queued: true, .. }
+        ));
+        assert_eq!(arp.pending_len(), 2);
+
+        // Unregistering Agent 1 purges its pending frame and NAT entry.
+        fwd.unregister_agent_with_arp(AgentId(1), &mut arp);
+        assert_eq!(arp.pending_len(), 1);
+        assert_eq!(arp.stats().pending_purged, 1);
+
+        // Advancing past pending_ttl_ns expires Agent 2's stale pending frame.
+        assert_eq!(arp.expire_pending(500), 1);
+        assert_eq!(arp.pending_len(), 0);
+        assert_eq!(arp.stats().pending_expired, 1);
+
+        // Resolve gateway and verify proactive refresh fires at refresh_after_ns (700 ns).
+        let reply = build_arp_reply_frame(GW_MAC, GW_IP, LOCAL_MAC, EXT_IP);
+        assert!(matches!(
+            arp.handle_frame(&reply, 600),
+            ArpProcessOutcome::Resolved { .. }
+        ));
+        assert!(arp.poll_refresh_request(1_200).is_none());
+        assert!(arp.poll_refresh_request(1_350).is_some());
+        assert_eq!(arp.stats().refresh_requests_sent, 1);
+    }
+
+    #[test]
+    fn icmp_port_policy_header_strictness_and_inbound_gso_data_valid() {
+        let mut fwd = L3Forwarder::new(ForwarderConfig::napt(EXT_IP)).unwrap();
+        let mut port_443 = EgressPolicy::public_internet_only();
+        port_443.allowed_dst_ports = Some(PortRange::exact(443));
+        fwd.register_agent(AgentId(1), port_443).unwrap();
+
+        // ICMP echo cannot bypass allowed_dst_ports.
+        let (ih, ip) = build_ipv4_icmp(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            ICMP_ECHO_REQUEST,
+            1,
+            1,
+            64,
+            b"t",
+        );
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), ih, &ip, 10),
+            OutboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::ProtocolDenied),
+            }
+        ));
+
+        // UDP trailing unchecksummed bytes rejected.
+        let (uh, mut up) = build_ipv4_udp(GUEST_IPV4_ADDR, REMOTE_IP, 5500, 443, 64, b"ok", false);
+        up.extend_from_slice(&[0xDE, 0xAD]);
+        let new_len = up.len() as u16;
+        up[2..4].copy_from_slice(&new_len.to_be_bytes());
+        let ip_csum = ipv4_header_checksum(&up[..20]).unwrap();
+        up[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), uh, &up, 11),
+            OutboundOutcome::Dropped {
+                reason: DropReason::MalformedHeader,
+                ..
+            }
+        ));
+
+        // IPv4 reserved flag bit (0x8000) rejected, while DF (0x4000) is accepted.
+        let (rh, mut rp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5501, 443, 64, b"x", false);
+        rp[6] = 0x80;
+        let ip_csum = ipv4_header_checksum(&rp[..20]).unwrap();
+        rp[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), rh, &rp, 12),
+            OutboundOutcome::Dropped {
+                reason: DropReason::FragmentedPacket,
+                ..
+            }
+        ));
+
+        let (dh, mut dp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5502, 443, 64, b"x", false);
+        dp[6] = 0x40; // DF
+        let ip_csum = ipv4_header_checksum(&dp[..20]).unwrap();
+        dp[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        let OutboundOutcome::Forward {
+            l3_payload: d_out, ..
+        } = fwd.forward_outbound(AgentId(1), dh, &dp, 13)
+        else {
+            panic!("expected DF packet to forward");
+        };
+        let d_ext_port = u16::from_be_bytes([d_out[20], d_out[21]]);
+
+        // TCP with GSO_NONE requires gso_size == 0 and hdr_len == 0.
+        let (mut gh, gp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5503, 443, 64, b"x", false);
+        gh.hdr_len = 40;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), gh, &gp, 14),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidVirtioHeader,
+                ..
+            }
+        ));
+        gh.hdr_len = 0;
+        gh.gso_size = 1460;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), gh, &gp, 15),
+            OutboundOutcome::Dropped {
+                reason: DropReason::InvalidVirtioHeader,
+                ..
+            }
+        ));
+
+        // Inbound GSO_TCPV4 with DATA_VALID delivers cleanly.
+        let gso_payload = vec![0x55u8; 2000];
+        let (mut g_in_hdr, g_in_pkt) =
+            build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, d_ext_port, 50, &gso_payload, false);
+        g_in_hdr.flags = VIRTIO_NET_HDR_F_DATA_VALID;
+        g_in_hdr.gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
+        g_in_hdr.hdr_len = 40;
+        g_in_hdr.gso_size = 1460;
+        assert!(matches!(
+            fwd.forward_inbound(g_in_hdr, &g_in_pkt, 20),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn incremental_checksum_matches_full_recompute_across_lengths_and_edges() {
+        let mut fwd = make_napt_fwd();
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..32u16 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (state as usize % 37) + (i as usize % 2); // mix odd & even lengths
+            let payload = vec![(state >> 8) as u8; len];
+            let src_port = 10_000 + i;
+            let dst_port = if i % 3 == 0 { 80 } else { 443 };
+            let (th, tp) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                src_port,
+                dst_port,
+                64,
+                &payload,
+                false,
+            );
+            let OutboundOutcome::Forward {
+                l3_payload: tout, ..
+            } = fwd.forward_outbound(AgentId(1), th, &tp, 100 + u64::from(i))
+            else {
+                panic!("expected tcp forward");
+            };
+            assert_eq!(
+                tcp_checksum_ipv4(&tout[..20], &tout[20..]).unwrap(),
+                u16::from_be_bytes([tout[36], tout[37]]),
+                "TCP csum mismatch at iter {i} len {len}"
+            );
+
+            let (uh, up) = build_ipv4_udp(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                src_port,
+                dst_port,
+                64,
+                &payload,
+                false,
+            );
+            let OutboundOutcome::Forward {
+                l3_payload: uout, ..
+            } = fwd.forward_outbound(AgentId(1), uh, &up, 200 + u64::from(i))
+            else {
+                panic!("expected udp forward");
+            };
+            assert_eq!(
+                udp_checksum_ipv4(&uout[..20], &uout[20..]).unwrap(),
+                u16::from_be_bytes([uout[26], uout[27]]),
+                "UDP csum mismatch at iter {i} len {len}"
+            );
+        }
     }
 }
