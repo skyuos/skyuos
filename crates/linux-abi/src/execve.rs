@@ -30,13 +30,14 @@ use snapfs_core::{FsOps, ObjHandle, ObjectType};
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, OpenFileDesc};
 use crate::file_mmap::{
-    alloc_page_scratch, read_file_page_zero_filled, FileCacheKey, FileMmapBacking, FilePageCache,
-    FileStamp,
+    alloc_page_scratch, read_file_page_zero_filled, resolve_file_page_fault, FileCacheKey,
+    FileFaultOutcome, FileMmapBacking, FilePageCache, FileStamp,
 };
 use crate::frame_alloc::{FrameAllocator, PageFrame};
+use crate::page_fault::PF_ERR_USER;
 use crate::process::Credentials;
 use crate::task::{is_valid_user_asid, Task, TaskState};
-use crate::user_copy::{copy_cstr_from_user, validate_user_range};
+use crate::user_copy::validate_user_range;
 use crate::vm_mappings::{
     align_down_page, align_up_page, run_map_batch_resumable, MmapFlags, PageSlot, VmMapSet,
     VmMapping, USER_MMAP_MIN,
@@ -136,9 +137,10 @@ pub const DEFAULT_PIE_LOAD_BIAS: u64 = 0x0000_5555_5555_4000;
 pub const DEFAULT_INTERP_LOAD_BIAS: u64 = 0x0000_7F00_0000_0000;
 /// Exclusive top of the initial user stack (one unmapped page below [`USER_VA_LIMIT`]).
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-/// Default virtual reservation size for the initial user stack (2 MiB, demand-zero below initial
-/// pre-populated pages, with one unmapped guard page immediately underneath).
-pub const DEFAULT_STACK_SIZE: u64 = 2 * 1024 * 1024;
+/// Default virtual reservation size for the initial user stack (8 MiB, matching Linux default
+/// `RLIMIT_STACK`; demand-zero below initial pre-populated pages, with a `PROT_NONE` guard VMA
+/// immediately underneath).
+pub const DEFAULT_STACK_SIZE: u64 = 8 * 1024 * 1024;
 /// Initial x86-64 `RFLAGS`: reserved bit 1 (`0x2`) + `IF` (`0x200`), with `AC` (`0x40000`) = `0`.
 pub const DEFAULT_RFLAGS: u64 = 0x202;
 /// Default clock tick frequency exposed via `AT_CLKTCK`.
@@ -148,14 +150,27 @@ pub const DEFAULT_CLKTCK: u64 = 100;
 pub const MAX_PHNUM: u16 = 128;
 /// Maximum accepted `PT_INTERP` pathname length (excluding the trailing NUL byte).
 pub const MAX_INTERP_LEN: usize = 256;
-/// Maximum number of `argv` entries copied onto the initial stack.
-pub const MAX_ARGS: usize = 512;
-/// Maximum number of `envp` entries copied onto the initial stack.
-pub const MAX_ENVS: usize = 512;
-/// Maximum length of a single `argv`, `envp`, or `execfn` string (excluding trailing NUL).
-pub const MAX_ARG_STR_LEN: usize = 4096;
-/// Maximum total bytes consumed by the initial stack argument/environment/auxv block.
-pub const MAX_STACK_BYTES: usize = 128 * 1024;
+/// Maximum length of a single `argv`, `envp`, or `execfn` string (128 KiB, matching Linux
+/// `MAX_ARG_STRLEN`, excluding trailing NUL).
+pub const MAX_ARG_STR_LEN: usize = 128 * 1024;
+/// Maximum total bytes consumed by the initial stack argument/environment/auxv block (2 MiB,
+/// matching Linux default `ARG_MAX` budget).
+pub const MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
+/// Mathematical upper bound on `argv` entries under [`MAX_STACK_BYTES`] (each entry takes at least
+/// 1 NUL byte + 8 pointer bytes = 9 bytes). Total byte size governs instead of an artificial count
+/// ceiling.
+pub const MAX_ARGS: usize = MAX_STACK_BYTES / 9;
+/// Mathematical upper bound on `envp` entries under [`MAX_STACK_BYTES`] (each entry takes at least
+/// 1 NUL byte + 8 pointer bytes = 9 bytes). Total byte size governs instead of an artificial count
+/// ceiling.
+pub const MAX_ENVS: usize = MAX_STACK_BYTES / 9;
+/// Default maximum number of 4 KiB segment pages eagerly pre-populated during `execve` (1 batch of
+/// [`MMU_WORK_BUDGET`]); remaining full file pages and pure BSS pages stay lazy (`DemandZero`).
+pub const DEFAULT_MAX_PREPOP_PAGES: usize = 64;
+/// Sanity cap on total `p_memsz` summed across all `PT_LOAD` segments in a single ELF image
+/// (512 MiB; comfortably accommodates large runtimes like `node`/`python3`/`rustc` while rejecting
+/// multi-GiB/TiB BSS bombs immediately with [`Errno::ENOMEM`]).
+pub const MAX_ELF_TOTAL_MEMSZ: u64 = 512 * 1024 * 1024;
 
 const RANDOM_BYTES_LEN: usize = 16;
 /// Number of `(key, value)` pairs written to `auxv` including the terminating `AT_NULL`.
@@ -429,11 +444,14 @@ pub struct ExecveParams<'a> {
     pub stack_top: u64,
     /// Total virtual size of the initial user stack VMA (page-aligned, `>= PAGE_SIZE`).
     pub stack_size: u64,
+    /// Maximum number of full file-backed or pure-BSS segment pages eagerly pre-populated during
+    /// loading; remaining pages stay lazy (`DemandZero`). Defaults to [`DEFAULT_MAX_PREPOP_PAGES`].
+    pub max_prepop_pages: usize,
 }
 
 impl<'a> ExecveParams<'a> {
     /// Builds default parameters using standard x86-64 biases, [`USER_STACK_TOP`],
-    /// [`DEFAULT_STACK_SIZE`], and caller-supplied `random16`.
+    /// [`DEFAULT_STACK_SIZE`], [`DEFAULT_MAX_PREPOP_PAGES`], and caller-supplied `random16`.
     pub const fn new(
         execfn: &'a [u8],
         argv: &'a [&'a [u8]],
@@ -451,6 +469,7 @@ impl<'a> ExecveParams<'a> {
             interp_load_bias: DEFAULT_INTERP_LOAD_BIAS,
             stack_top: USER_STACK_TOP,
             stack_size: DEFAULT_STACK_SIZE,
+            max_prepop_pages: DEFAULT_MAX_PREPOP_PAGES,
         }
     }
 }
@@ -482,6 +501,53 @@ pub struct LoadedImageInfo {
     pub batch_calls: usize,
 }
 
+/// Error returned by [`execve_elf`], distinguishing recoverable failures from unrecoverable
+/// same-ASID rollback failures where the caller must terminate the task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecveError {
+    /// The previous address space, file descriptors, and task state remain intact (for same-ASID
+    /// execve, any unmapped previous PTEs were successfully restored).
+    Recoverable(Errno),
+    /// Restoring previous PTEs failed during same-ASID commit rollback (or `task.set_asid` failed
+    /// post-commit), so `VmMapSet` metadata and hardware PTEs may diverge. The caller **must**
+    /// terminate the task rather than resume execution.
+    FatalRollback(Errno),
+}
+
+impl ExecveError {
+    /// Returns the underlying Linux [`Errno`].
+    pub const fn errno(self) -> Errno {
+        match self {
+            Self::Recoverable(e) | Self::FatalRollback(e) => e,
+        }
+    }
+
+    /// Returns `true` if the task's previous address space could not be safely restored and the
+    /// caller must kill the task.
+    pub const fn is_fatal(self) -> bool {
+        matches!(self, Self::FatalRollback(_))
+    }
+}
+
+impl From<Errno> for ExecveError {
+    fn from(err: Errno) -> Self {
+        Self::Recoverable(err)
+    }
+}
+
+impl core::fmt::Display for ExecveError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Recoverable(err) => write!(f, "execve failed: {err}"),
+            Self::FatalRollback(err) => {
+                write!(f, "execve failed with fatal rollback error: {err}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ExecveError {}
+
 /// Outcome returned by [`execve_elf`] upon atomic commit of the new program image.
 #[derive(Debug)]
 pub struct ExecveResult {
@@ -491,6 +557,13 @@ pub struct ExecveResult {
     /// (in ascending descriptor order), so callers can notify `FsContext::on_ofd_closed` / IPC
     /// tables.
     pub cloexec_closed: Vec<OpenFileDesc<OfdKind>>,
+    /// When `new_asid != old_asid` and immediate `old_vmas.teardown` returns an error, carries
+    /// `(old_asid, remaining_old_vmas)` so callers can queue it on deferred teardown without
+    /// leaking frames or recycling `old_asid` prematurely. `None` when teardown succeeded cleanly.
+    pub pending_teardown: Option<(u16, VmMapSet)>,
+    /// First error encountered while tearing down/scrubbing the replaced address space after
+    /// commit (`None` on a completely clean commit).
+    pub teardown_error: Option<Errno>,
 }
 
 // -----------------------------------------------------------------------------
@@ -600,6 +673,7 @@ where
     };
 
     let mut load_segments: Vec<LoadSegment> = Vec::new();
+    let mut total_memsz: u64 = 0;
     let mut interp: Option<Vec<u8>> = None;
     let mut explicit_phdr: Option<u64> = None;
     let mut tls: Option<TlsSegment> = None;
@@ -611,8 +685,16 @@ where
 
         match phdr.p_type {
             PT_LOAD => {
-                if phdr.p_memsz == 0 || phdr.p_filesz > phdr.p_memsz {
+                if phdr.p_filesz > phdr.p_memsz {
                     return Err(Errno::ENOEXEC);
+                }
+                if phdr.p_memsz == 0 {
+                    // Match Linux binfmt_elf: skip zero-sized PT_LOAD entries (filesz is 0).
+                    continue;
+                }
+                total_memsz = total_memsz.checked_add(phdr.p_memsz).ok_or(Errno::ENOMEM)?;
+                if total_memsz > MAX_ELF_TOTAL_MEMSZ {
+                    return Err(Errno::ENOMEM);
                 }
                 let file_end = phdr
                     .p_offset
@@ -891,14 +973,121 @@ pub(crate) fn parse_elf64_from_fs_with_stamp<F: FsOps>(
 // Bounded user-space argv / envp copy helper
 // -----------------------------------------------------------------------------
 
+/// Reads `dst.len()` bytes starting at `user_va`, lazily faulting in any non-present `DemandZero`
+/// or `LX07` file-backed pages via [`resolve_file_page_fault`].
+#[allow(clippy::too_many_arguments)]
+fn copy_from_user_faulting<S: VmSpaceOps, F: FsOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    cache: &mut FilePageCache,
+    fs: &mut F,
+    asid: u16,
+    user_va: u64,
+    dst: &mut [u8],
+) -> Result<(), Errno> {
+    validate_user_range(user_va, dst.len())?;
+    let mut done = 0usize;
+    while done < dst.len() {
+        let cur_va = user_va.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+        let page_off = usize::try_from(cur_va & (PAGE_SIZE - 1)).map_err(|_| Errno::EFAULT)?;
+        let chunk_len = (dst.len() - done).min((PAGE_SIZE as usize) - page_off);
+        let chunk = &mut dst[done..done + chunk_len];
+        if space.copy_from_user(asid, cur_va, chunk).is_err() {
+            match resolve_file_page_fault(
+                space,
+                alloc,
+                vmas,
+                cache,
+                fs,
+                asid,
+                align_down_page(cur_va),
+                PF_ERR_USER,
+            )? {
+                FileFaultOutcome::Sigbus { .. } => return Err(Errno::EFAULT),
+                _ => space
+                    .copy_from_user(asid, cur_va, chunk)
+                    .map_err(Errno::from)?,
+            }
+        }
+        done += chunk_len;
+    }
+    Ok(())
+}
+
+/// Copies a NUL-terminated C string from `user_va`, faulting in lazy `DemandZero` / `LX07`
+/// file-backed pages on demand.
+#[allow(clippy::too_many_arguments)]
+fn copy_cstr_from_user_faulting<S: VmSpaceOps, F: FsOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    cache: &mut FilePageCache,
+    fs: &mut F,
+    asid: u16,
+    user_va: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, Errno> {
+    if user_va >= USER_VA_LIMIT {
+        return Err(Errno::EFAULT);
+    }
+    let mut out = Vec::new();
+    let mut cur_va = user_va;
+    let mut page_buf = [0u8; 256];
+    let limit = max_len.checked_add(1).ok_or(Errno::E2BIG)?;
+    let mut scanned = 0usize;
+
+    while scanned < limit {
+        if cur_va >= USER_VA_LIMIT {
+            return Err(Errno::EFAULT);
+        }
+        let page_rem =
+            usize::try_from(PAGE_SIZE - (cur_va & (PAGE_SIZE - 1))).map_err(|_| Errno::EFAULT)?;
+        let va_rem = usize::try_from((USER_VA_LIMIT - cur_va).min(u64::from(u32::MAX)))
+            .map_err(|_| Errno::EFAULT)?;
+        let to_read = page_rem
+            .min(va_rem)
+            .min(page_buf.len())
+            .min(limit - scanned);
+        copy_from_user_faulting(
+            space,
+            alloc,
+            vmas,
+            cache,
+            fs,
+            asid,
+            cur_va,
+            &mut page_buf[..to_read],
+        )?;
+        if let Some(pos) = page_buf[..to_read].iter().position(|&b| b == 0) {
+            out.try_reserve(pos).map_err(|_| Errno::ENOMEM)?;
+            out.extend_from_slice(&page_buf[..pos]);
+            return Ok(out);
+        }
+        out.try_reserve(to_read).map_err(|_| Errno::ENOMEM)?;
+        out.extend_from_slice(&page_buf[..to_read]);
+        scanned += to_read;
+        cur_va = cur_va.checked_add(to_read as u64).ok_or(Errno::EFAULT)?;
+    }
+
+    Err(Errno::E2BIG)
+}
+
 /// Copies a NULL-terminated array of NUL-terminated C strings from user memory (e.g., `argv` or
-/// `envp` in `SYS_EXECVE`).
+/// `envp` in `SYS_EXECVE`), lazily faulting in non-present `DemandZero` and `LX07` file-backed
+/// pages via [`resolve_file_page_fault`] before reading.
 ///
 /// A `0` (`NULL`) array pointer yields an empty `Vec`. Enforces `max_entries`, `max_str_len`, and
-/// the global [`MAX_STACK_BYTES`] budget, returning [`Errno::E2BIG`] on limit overflow and
-/// [`Errno::EFAULT`] on invalid or unmapped user addresses.
-pub fn copy_exec_string_array<S: VmSpaceOps>(
-    space: &S,
+/// the global [`MAX_STACK_BYTES`] budget (counting both string bytes + NULs and 8-byte pointers),
+/// returning [`Errno::E2BIG`] on limit overflow and [`Errno::EFAULT`] on invalid or unmapped user
+/// addresses.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_exec_string_array<S: VmSpaceOps, F: FsOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    cache: &mut FilePageCache,
+    fs: &mut F,
     asid: u16,
     array_va: u64,
     max_entries: usize,
@@ -919,10 +1108,7 @@ pub fn copy_exec_string_array<S: VmSpaceOps>(
     loop {
         let off = (idx as u64).checked_mul(8).ok_or(Errno::EFAULT)?;
         let slot_va = array_va.checked_add(off).ok_or(Errno::EFAULT)?;
-        validate_user_range(slot_va, 8)?;
-        space
-            .copy_from_user(asid, slot_va, &mut ptr_buf)
-            .map_err(Errno::from)?;
+        copy_from_user_faulting(space, alloc, vmas, cache, fs, asid, slot_va, &mut ptr_buf)?;
         let str_va = u64::from_le_bytes(ptr_buf);
         if str_va == 0 {
             return Ok(out);
@@ -930,14 +1116,12 @@ pub fn copy_exec_string_array<S: VmSpaceOps>(
         if idx >= max_entries {
             return Err(Errno::E2BIG);
         }
-        let s = match copy_cstr_from_user(space, asid, str_va, max_str_len) {
-            Ok(bytes) => bytes,
-            Err(Errno::ENAMETOOLONG) => return Err(Errno::E2BIG),
-            Err(err) => return Err(err),
-        };
+        let s =
+            copy_cstr_from_user_faulting(space, alloc, vmas, cache, fs, asid, str_va, max_str_len)?;
+        // Account for string + NUL + pointer slot on the target stack.
         total_bytes = total_bytes
             .checked_add(s.len())
-            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(9))
             .ok_or(Errno::E2BIG)?;
         if total_bytes > MAX_STACK_BYTES {
             return Err(Errno::E2BIG);
@@ -1099,6 +1283,7 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
     stamp: FileStamp,
     elf: &ParsedElf,
     scratch: &mut [u8],
+    prepop_remaining: &mut usize,
 ) -> Result<(), Errno> {
     for seg in &elf.load_segments {
         let file_data_end_va = seg.vaddr.checked_add(seg.filesz).ok_or(Errno::ENOEXEC)?;
@@ -1122,54 +1307,60 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                     .map_err(|_| Errno::ENOEXEC)?;
 
                 if lead == 0 && file_end_in_page == PAGE_SIZE as usize {
-                    // Clean full file page: reuse FilePageCache and map read-only / CoW so clean
-                    // executable & data pages remain shareable across processes without mutating
-                    // the cache.
-                    let key = FileCacheKey {
-                        handle,
-                        page_index: file_page_off / PAGE_SIZE,
-                    };
-                    let loaded = cache
-                        .load_or_get_page(space, alloc, fs, key, stamp, scratch)?
-                        .ok_or(Errno::ENOEXEC)?;
-
-                    if !loaded.bypass_cache {
-                        if let Err(err) = alloc.inc_ref(loaded.frame.gpa()) {
-                            if loaded.newly_cached {
-                                cache.discard_new_if_unreferenced(key, space, alloc);
-                            }
-                            return Err(Errno::from(err));
-                        }
-                        if let Err(err) =
-                            staged.track_cached(loaded.frame, key, loaded.newly_cached)
-                        {
-                            let _ = alloc.dec_ref(loaded.frame.gpa());
-                            if loaded.newly_cached {
-                                cache.discard_new_if_unreferenced(key, space, alloc);
-                            }
-                            return Err(err);
-                        }
-                    } else if let Err(err) = staged.track_private(loaded.frame) {
-                        let _ = alloc.dec_ref_and_scrub(loaded.frame.gpa(), space);
-                        return Err(err);
-                    }
-
                     let backing = FileMmapBacking {
                         handle,
                         offset: file_page_off,
                         flags: MmapFlags::PRIVATE,
                     };
-                    (
-                        PageSlot::Present {
-                            frame: loaded.frame,
-                            cow: !loaded.bypass_cache,
-                        },
-                        Some(backing),
-                    )
+                    if *prepop_remaining > 0 {
+                        // Clean full file page within pre-population budget: reuse FilePageCache
+                        // and map read-only / CoW so clean executable & data pages remain shareable
+                        // across processes without mutating the cache.
+                        let key = FileCacheKey {
+                            handle,
+                            page_index: file_page_off / PAGE_SIZE,
+                        };
+                        let loaded = cache
+                            .load_or_get_page(space, alloc, fs, key, stamp, scratch)?
+                            .ok_or(Errno::ENOEXEC)?;
+
+                        if !loaded.bypass_cache {
+                            if let Err(err) = alloc.inc_ref(loaded.frame.gpa()) {
+                                if loaded.newly_cached {
+                                    cache.discard_new_if_unreferenced(key, space, alloc);
+                                }
+                                return Err(Errno::from(err));
+                            }
+                            if let Err(err) =
+                                staged.track_cached(loaded.frame, key, loaded.newly_cached)
+                            {
+                                let _ = alloc.dec_ref(loaded.frame.gpa());
+                                if loaded.newly_cached {
+                                    cache.discard_new_if_unreferenced(key, space, alloc);
+                                }
+                                return Err(err);
+                            }
+                        } else if let Err(err) = staged.track_private(loaded.frame) {
+                            let _ = alloc.dec_ref_and_scrub(loaded.frame.gpa(), space);
+                            return Err(err);
+                        }
+                        *prepop_remaining -= 1;
+                        (
+                            PageSlot::Present {
+                                frame: loaded.frame,
+                                cow: !loaded.bypass_cache,
+                            },
+                            Some(backing),
+                        )
+                    } else {
+                        // Beyond pre-population window: keep lazy for LX07 fault-around on access.
+                        (PageSlot::DemandZero, Some(backing))
+                    }
                 } else {
-                    // Partial leading or trailing (BSS tail) file page: read into a private frame
-                    // and explicitly zero bytes outside [lead..file_end_in_page] so stale file
-                    // data past p_filesz never leaks into BSS and the shared cache is never mutated.
+                    // Partial leading or trailing (BSS tail) file page: always materialize into a
+                    // private frame and explicitly zero bytes outside [lead..file_end_in_page] so
+                    // stale file data past p_filesz never leaks into BSS and the shared cache is
+                    // never mutated (LX07 cannot zero sub-page p_filesz tails lazily).
                     let _ = read_file_page_zero_filled(fs, handle, file_page_off, scratch)?;
                     if lead > 0 {
                         scratch[..lead].fill(0);
@@ -1194,13 +1385,14 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                         None,
                     )
                 }
-            } else {
-                // Pure anonymous BSS page.
+            } else if *prepop_remaining > 0 {
+                // Pure anonymous BSS page within pre-population budget.
                 let zero_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
                 if let Err(err) = staged.track_private(zero_frame) {
                     let _ = alloc.dec_ref_and_scrub(zero_frame.gpa(), space);
                     return Err(err);
                 }
+                *prepop_remaining -= 1;
                 (
                     PageSlot::Present {
                         frame: zero_frame,
@@ -1208,6 +1400,9 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                     },
                     None,
                 )
+            } else {
+                // Pure anonymous BSS page beyond pre-population budget: allocate lazily on fault.
+                (PageSlot::DemandZero, None)
             };
 
             let same_run = match (cur_backing, page_backing) {
@@ -1253,12 +1448,21 @@ fn validate_exec_strings(params: &ExecveParams<'_>) -> Result<(), Errno> {
     if params.execfn.contains(&0) {
         return Err(Errno::EINVAL);
     }
+    let mut total_bytes = params.execfn.len().checked_add(1).ok_or(Errno::E2BIG)?;
     for s in params.argv.iter().chain(params.envp.iter()) {
         if s.len() > MAX_ARG_STR_LEN {
             return Err(Errno::E2BIG);
         }
         if s.contains(&0) {
             return Err(Errno::EINVAL);
+        }
+        // Account for string bytes + trailing NUL + 8-byte pointer slot.
+        total_bytes = total_bytes
+            .checked_add(s.len())
+            .and_then(|n| n.checked_add(9))
+            .ok_or(Errno::E2BIG)?;
+        if total_bytes > MAX_STACK_BYTES {
+            return Err(Errno::E2BIG);
         }
     }
     Ok(())
@@ -1475,6 +1679,17 @@ fn build_initial_stack<S: VmSpaceOps>(
         stack_prot = stack_prot.union(ProtFlags::EXEC);
     }
 
+    // Reserve an explicit PROT_NONE guard page immediately below the stack VMA so future `mmap`
+    // calls cannot land directly underneath the stack (zero frames or PTEs allocated).
+    staged.vmas.insert_prepared_vma(VmMapping {
+        start: stack_bottom - PAGE_SIZE,
+        end: stack_bottom,
+        prot: ProtFlags::NONE,
+        flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
+        file_backing: None,
+        pages: alloc::vec![PageSlot::DemandZero],
+    })?;
+
     staged.vmas.insert_prepared_vma(VmMapping {
         start: stack_bottom,
         end: stack_top,
@@ -1597,6 +1812,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
 
     let mut scratch = alloc_page_scratch()?;
     let mut staged = StagedImage::new();
+    let mut prepop_remaining = params.max_prepop_pages;
 
     if let Err(err) = stage_elf_segments(
         &mut staged,
@@ -1608,6 +1824,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
         main_stamp,
         &main_elf,
         &mut scratch,
+        &mut prepop_remaining,
     ) {
         staged.rollback(space, alloc, cache);
         return Err(err);
@@ -1624,6 +1841,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
             istamp,
             ielf,
             &mut scratch,
+            &mut prepop_remaining,
         ) {
             staged.rollback(space, alloc, cache);
             return Err(err);
@@ -1718,16 +1936,29 @@ pub fn load_elf_image<S: VmSpaceOps, F: FsOps>(
 /// Replaces `task`'s address space with a new static, static-PIE, or dynamic ELF64 executable
 /// loaded from `main_path` in SnapFS.
 ///
+/// # Caller preconditions (`ProcessTable` / `CLONE_VM`)
+/// - Callers managing multi-threaded processes via [`crate::process::ProcessTable`] **must**
+///   ensure the calling thread group is single-threaded (all sibling threads de-threaded/exited)
+///   and the task's `AddrSpaceId` has `CLONE_VM` refcount `== 1` before calling `execve_elf`.
+///   Calling `execve_elf` on a shared address space would pull mappings out from sibling threads
+///   and desynchronize `AddrSpaceEntry.asid` from `task.asid()`.
+/// - Callers should also check [`ExecveResult::pending_teardown`] and queue any returned
+///   `(old_asid, remaining_old_vmas)` on deferred teardown (e.g., `ProcessTable::pending_teardowns`)
+///   so neither frames nor ASIDs leak if immediate teardown encounters an error.
+///
+/// # Commit & rollback semantics
 /// - When `new_asid != task.asid()`, the new image is fully staged and mapped into `new_asid`
 ///   *before* `old_vmas`, `task.asid()`, `fds`, or `task.regs` are modified (zero disruption on
 ///   any error, including PT quota exhaustion).
 /// - When `new_asid == task.asid()`, all validation, file reads, frame allocations, and stack
 ///   construction complete before old PTEs are swapped; on a `map_batch` error, old PTEs are
-///   restored and staged frames are rolled back.
-/// - Upon commit: closes `FD_CLOEXEC` descriptors via [`FDTable::close_on_exec`], evicts
-///   unreferenced [`FilePageCache`] entries, resets `task.regs` via [`reset_regs_for_exec`]
-///   (`AC = 0`, GPRs cleared), clears `clear_child_tid` / `robust_list_head`, and marks `task`
-///   [`TaskState::Runnable`].
+///   restored and staged frames are rolled back. If restoring the previous PTEs itself fails,
+///   returns [`ExecveError::FatalRollback`] so the caller kills the task instead of resuming with
+///   diverged `VmMapSet`/PTE state.
+/// - Upon commit: closes `FD_CLOEXEC` descriptors via [`FDTable::close_on_exec`], resets
+///   `task.regs` via [`reset_regs_for_exec`] (`AC = 0`, GPRs cleared), clears `clear_child_tid` /
+///   `robust_list_head`, and marks `task` [`TaskState::Runnable`]. Clean file pages remain in
+///   [`FilePageCache`] for reuse by subsequent `execve`s until evicted on `munmap` or pressure.
 #[allow(clippy::too_many_arguments)]
 pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
     space: &mut S,
@@ -1740,9 +1971,9 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
     new_asid: u16,
     main_path: &[u8],
     params: &ExecveParams<'_>,
-) -> Result<ExecveResult, Errno> {
+) -> Result<ExecveResult, ExecveError> {
     if !is_valid_user_asid(new_asid) {
-        return Err(Errno::EINVAL);
+        return Err(ExecveError::Recoverable(Errno::EINVAL));
     }
     let old_asid = task.asid();
     let dir_entry = fs.lookup_path(main_path).map_err(Errno::from)?;
@@ -1751,24 +1982,31 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
         Ok(o) => o,
         Err(err) => {
             staged.rollback(space, alloc, cache);
-            return Err(err);
+            return Err(ExecveError::Recoverable(err));
         }
     };
+
+    let mut pending_teardown: Option<(u16, VmMapSet)> = None;
+    let mut teardown_error: Option<Errno> = None;
 
     if new_asid != old_asid {
         let (applied, calls, res) = run_map_batch_counted(space, new_asid, &new_ops);
         if let Err(err) = res {
             unmap_prefix(space, new_asid, &new_ops[..applied]);
             staged.rollback(space, alloc, cache);
-            return Err(Errno::from(err));
+            return Err(ExecveError::Recoverable(Errno::from(err)));
         }
         info.prepopulated_pages = new_ops.len();
         info.batch_calls = calls;
 
-        let _ = old_vmas.teardown(space, alloc, old_asid);
-        let _ = cache.evict_unreferenced(space, alloc);
-        *old_vmas = staged.vmas;
-        let _ = task.set_asid(new_asid);
+        let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
+        if let Err(err) = retired_vmas.teardown(space, alloc, old_asid) {
+            teardown_error = Some(err);
+            pending_teardown = Some((old_asid, retired_vmas));
+        }
+        if let Err(err) = task.set_asid(new_asid) {
+            return Err(ExecveError::FatalRollback(err));
+        }
     } else {
         // Same-ASID commit: snapshot existing mapped PTEs for rollback, unmap old PTEs so stale
         // pages never linger and PT frames can be reclaimed, then map the new image in batches.
@@ -1776,42 +2014,57 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
             Ok(o) => o,
             Err(err) => {
                 staged.rollback(space, alloc, cache);
-                return Err(err);
+                return Err(ExecveError::Recoverable(err));
             }
         };
         if !old_saved.is_empty() {
             let mut unmap_ops = Vec::new();
             if unmap_ops.try_reserve_exact(old_saved.len()).is_err() {
                 staged.rollback(space, alloc, cache);
-                return Err(Errno::ENOMEM);
+                return Err(ExecveError::Recoverable(Errno::ENOMEM));
             }
             for op in &old_saved {
                 unmap_ops.push(MmuOp::unmap(op.vaddr));
             }
             let (unmapped, unmap_res) = run_map_batch_resumable(space, old_asid, &unmap_ops);
             if let Err(err) = unmap_res {
-                let _ = run_map_batch_resumable(space, old_asid, &old_saved[..unmapped]);
+                let (_, restore_res) =
+                    run_map_batch_resumable(space, old_asid, &old_saved[..unmapped]);
                 staged.rollback(space, alloc, cache);
-                return Err(Errno::from(err));
+                let errno = Errno::from(err);
+                return match restore_res {
+                    Ok(()) => Err(ExecveError::Recoverable(errno)),
+                    Err(_) => Err(ExecveError::FatalRollback(errno)),
+                };
             }
         }
 
         let (applied, calls, map_res) = run_map_batch_counted(space, old_asid, &new_ops);
         if let Err(err) = map_res {
             unmap_prefix(space, old_asid, &new_ops[..applied]);
-            if !old_saved.is_empty() {
-                let _ = run_map_batch_resumable(space, old_asid, &old_saved);
-            }
+            let restore_res = if !old_saved.is_empty() {
+                run_map_batch_resumable(space, old_asid, &old_saved).1
+            } else {
+                Ok(())
+            };
             staged.rollback(space, alloc, cache);
-            return Err(Errno::from(err));
+            let errno = Errno::from(err);
+            return match restore_res {
+                Ok(()) => Err(ExecveError::Recoverable(errno)),
+                Err(_) => Err(ExecveError::FatalRollback(errno)),
+            };
         }
 
         info.prepopulated_pages = new_ops.len();
         info.batch_calls = calls;
 
-        let _ = old_vmas.release_all_frames_and_scrub(space, alloc);
-        let _ = cache.evict_unreferenced(space, alloc);
-        *old_vmas = staged.vmas;
+        let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
+        if let Err(err) = retired_vmas.release_all_frames_and_scrub(space, alloc) {
+            teardown_error = Some(err);
+            if !retired_vmas.is_empty() {
+                pending_teardown = Some((old_asid, retired_vmas));
+            }
+        }
     }
 
     // Commit point reached: close O_CLOEXEC descriptors and sanitize task state/registers.
@@ -1824,6 +2077,8 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
     Ok(ExecveResult {
         image: info,
         cloexec_closed,
+        pending_teardown,
+        teardown_error,
     })
 }
 
@@ -1850,6 +2105,7 @@ mod tests {
     use crate::fd_table::{FdFlags, OpenFlags};
     use crate::page_fault::{PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE};
     use crate::task::TaskId;
+    use crate::user_copy::copy_cstr_from_user;
 
     const TEST_TOTAL_BLOCKS: u64 = 1024;
     const TEST_LOG_BLOCKS: u64 = 32;
@@ -2105,7 +2361,7 @@ mod tests {
     }
 
     fn read_cstr_user(space: &SpyVmSpace, asid: u16, va: u64) -> Vec<u8> {
-        copy_cstr_from_user(space, asid, va, 512).unwrap()
+        copy_cstr_from_user(space, asid, va, MAX_ARG_STR_LEN).unwrap()
     }
 
     type DecodedStack = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(u64, u64)>);
@@ -2256,10 +2512,15 @@ mod tests {
         assert!(got_data[..0x200].iter().all(|&b| b == 0x42));
         assert!(got_data[0x200..].iter().all(|&b| b == 0));
 
-        // Verify stack VMA is NX and guard page underneath is unmapped.
+        // Verify 8 MiB NX stack VMA and explicit PROT_NONE guard VMA immediately underneath.
         let stack_vma = vmas.find(info.rsp).unwrap();
+        assert_eq!(stack_vma.end - stack_vma.start, DEFAULT_STACK_SIZE);
         assert!(!stack_vma.prot.contains(ProtFlags::EXEC));
-        assert!(vmas.find(stack_vma.start - PAGE_SIZE).is_none());
+        let guard_vma = vmas.find(stack_vma.start - PAGE_SIZE).unwrap();
+        assert_eq!(guard_vma.end, stack_vma.start);
+        assert_eq!(guard_vma.end - guard_vma.start, PAGE_SIZE);
+        assert_eq!(guard_vma.prot, ProtFlags::NONE);
+        assert_eq!(guard_vma.allocated_page_count(), 0);
 
         // Decode argv, envp, and auxv directly from mapped user stack.
         let (got_argv, got_envp, auxv) = decode_stack(&space, 1, info.rsp);
@@ -2531,7 +2792,8 @@ mod tests {
 
         // Force first batch to report partial completion (17 ops).
         space.partial_once.set(Some(17));
-        let params = ExecveParams::new(b"/big", &[b"/big"], &[], TEST_CREDS, TEST_RANDOM);
+        let mut params = ExecveParams::new(b"/big", &[b"/big"], &[], TEST_CREDS, TEST_RANDOM);
+        params.max_prepop_pages = 256;
         let (mut vmas, info) = load_elf_image(
             &mut space, &mut alloc, &mut cache, &mut fs, 1, handle, &params,
         )
@@ -2657,7 +2919,7 @@ mod tests {
                 b"/prog_b", &params_b,
             )
             .unwrap_err(),
-            Errno::ENOMEM
+            ExecveError::Recoverable(Errno::ENOMEM)
         );
         space.fail_batch_at.set(None);
         assert_eq!(task.asid(), 1);
@@ -2819,39 +3081,81 @@ mod tests {
     }
 
     #[test]
-    fn copy_exec_string_array_handles_null_bounds_and_e2big() {
+    fn copy_exec_string_array_handles_null_bounds_e2big_and_lazy_file_fault() {
+        let mut fs = mount_test_fs();
         let mut space = SpyVmSpace::new(256 * 1024, 64);
-        let (ram_base, _) = space.untyped_ram_range();
-        let va = 0x2000_0000u64;
-        space
-            .map_untyped(1, va, ram_base, ProtFlags::READ.union(ProtFlags::WRITE))
-            .unwrap();
+        let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
+        let mut cache = FilePageCache::new(16);
+        let mut vmas = VmMapSet::new();
 
-        // NULL pointer returns empty vec.
+        // NULL pointer returns empty vec without faulting.
         assert_eq!(
-            copy_exec_string_array(&space, 1, 0, 8, 64).unwrap(),
+            copy_exec_string_array(
+                &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, 0, 8, 64
+            )
+            .unwrap(),
             Vec::<Vec<u8>>::new()
         );
 
-        // Write two strings + pointer array [s0, s1, NULL].
-        let s0_va = va + 0x100;
-        let s1_va = va + 0x120;
-        space.copy_to_user(1, s0_va, b"alpha\0").unwrap();
-        space.copy_to_user(1, s1_va, b"beta\0").unwrap();
-        space.copy_to_user(1, va, &s0_va.to_le_bytes()).unwrap();
-        space.copy_to_user(1, va + 8, &s1_va.to_le_bytes()).unwrap();
-        space.copy_to_user(1, va + 16, &0u64.to_le_bytes()).unwrap();
+        // Place string table and C strings inside a lazy LX07 file-backed VMA (zero pre-mapped PTEs).
+        let mut file_buf = vec![0u8; PAGE_SIZE as usize];
+        let base_va = 0x2000_0000u64;
+        let s0_va = base_va + 0x100;
+        let s1_va = base_va + 0x120;
+        file_buf[0x100..0x106].copy_from_slice(b"alpha\0");
+        file_buf[0x120..0x125].copy_from_slice(b"beta\0");
+        file_buf[0..8].copy_from_slice(&s0_va.to_le_bytes());
+        file_buf[8..16].copy_from_slice(&s1_va.to_le_bytes());
+        file_buf[16..24].copy_from_slice(&0u64.to_le_bytes());
+        let h = write_file(&mut fs, b"rodata_args", &file_buf);
 
-        let got = copy_exec_string_array(&space, 1, va, 8, 64).unwrap();
+        let mut fds = FDTable::<OfdKind>::new(8);
+        let fd = fds
+            .alloc(
+                OpenFileDesc::new(OfdKind::File(h), OpenFlags::RDONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        let mapped_va = crate::file_mmap::mmap_file(
+            &mut space,
+            &mut alloc,
+            &mut vmas,
+            &fds,
+            1,
+            &crate::file_mmap::MmapArgs {
+                addr: base_va,
+                len: PAGE_SIZE,
+                prot: ProtFlags::READ,
+                flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+                fd,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(mapped_va, base_va);
+        assert_eq!(vmas.allocated_pages(), 0); // Strictly unfaulted!
+
+        let got = copy_exec_string_array(
+            &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, base_va, 8, 64,
+        )
+        .unwrap();
         assert_eq!(got, vec![b"alpha".to_vec(), b"beta".to_vec()]);
         assert_eq!(
-            copy_exec_string_array(&space, 1, va, 1, 64),
+            copy_exec_string_array(
+                &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, base_va, 1, 64,
+            ),
             Err(Errno::E2BIG)
         );
         assert_eq!(
-            copy_exec_string_array(&space, 1, va, 8, 3),
+            copy_exec_string_array(
+                &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, base_va, 8, 3,
+            ),
             Err(Errno::E2BIG)
         );
+
+        vmas.teardown(&mut space, &mut alloc, 1).unwrap();
+        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
+        assert_eq!(alloc.used_pages(), 0);
     }
 
     #[test]
@@ -2985,7 +3289,7 @@ mod tests {
                 &params_b,
             )
             .unwrap_err(),
-            Errno::ENOMEM
+            ExecveError::Recoverable(Errno::ENOMEM)
         );
         space.fail_batch_at.set(None);
         assert!(fds.is_open(fd));
@@ -2999,5 +3303,317 @@ mod tests {
         vmas2.teardown(&mut space, &mut alloc, 2).unwrap();
         cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
         assert_eq!(alloc.used_pages(), 0);
+    }
+
+    #[test]
+    fn linux_scale_args_large_memsz_cap_lazy_remainder_and_empty_pt_load() {
+        let mut fs = mount_test_fs();
+        let mut space = SpyVmSpace::new(4 * 1024 * 1024, 512);
+        let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
+        let mut cache = FilePageCache::new(64);
+
+        // 1. Large argv: >4 KiB string and >512 entries succeed cleanly.
+        let big_str = vec![b's'; 8192];
+        let mut many_args: Vec<&[u8]> = vec![b"arg"; 600];
+        many_args.push(&big_str);
+        let params_big = ExecveParams::new(b"/prog", &many_args, &[], TEST_CREDS, TEST_RANDOM);
+        assert!(validate_exec_strings(&params_big).is_ok());
+
+        let phdrs = [
+            Elf64Phdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R,
+                p_offset: 0,
+                p_vaddr: 0x0040_0000,
+                p_paddr: 0,
+                p_filesz: 0,
+                p_memsz: 0, // Must be skipped like Linux!
+                p_align: PAGE_SIZE,
+            },
+            Elf64Phdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: 0,
+                p_vaddr: 0x0040_0000,
+                p_paddr: 0,
+                p_filesz: PAGE_SIZE,
+                p_memsz: PAGE_SIZE,
+                p_align: PAGE_SIZE,
+            },
+        ];
+        let small_elf = build_elf(ET_EXEC, 0x0040_0200, &phdrs, &[], PAGE_SIZE as usize);
+        let h_small = write_file(&mut fs, b"bigargs", &small_elf);
+        let (mut vmas, info) = load_elf_image(
+            &mut space,
+            &mut alloc,
+            &mut cache,
+            &mut fs,
+            1,
+            h_small,
+            &params_big,
+        )
+        .unwrap();
+        let (decoded_argv, _, _) = decode_stack(&space, 1, info.rsp);
+        assert_eq!(decoded_argv.len(), 601);
+        assert_eq!(decoded_argv[600].len(), 8192);
+        vmas.teardown(&mut space, &mut alloc, 1).unwrap();
+        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
+        assert_eq!(alloc.used_pages(), 0);
+
+        // 2. Huge 1 TiB p_memsz rejected immediately with ENOMEM and zero frame drain.
+        let huge_phdr = [Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x0040_0000,
+            p_paddr: 0,
+            p_filesz: PAGE_SIZE,
+            p_memsz: 1024 * 1024 * 1024 * 1024, // 1 TiB
+            p_align: PAGE_SIZE,
+        }];
+        let huge_elf = build_elf(ET_EXEC, 0x0040_0200, &huge_phdr, &[], PAGE_SIZE as usize);
+        let h_huge = write_file(&mut fs, b"hugebss", &huge_elf);
+        let params_one =
+            ExecveParams::new(b"/hugebss", &[b"/hugebss"], &[], TEST_CREDS, TEST_RANDOM);
+        assert_eq!(
+            load_elf_image(
+                &mut space,
+                &mut alloc,
+                &mut cache,
+                &mut fs,
+                1,
+                h_huge,
+                &params_one
+            )
+            .unwrap_err(),
+            Errno::ENOMEM
+        );
+        assert_eq!(alloc.used_pages(), 0);
+
+        // 3. Default bounded pre-population leaves remaining file & BSS pages lazy (DemandZero).
+        let file_pages = 80u64;
+        let bss_pages = 40u64;
+        let lazy_phdrs = [Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x0040_0000,
+            p_paddr: 0,
+            p_filesz: file_pages * PAGE_SIZE,
+            p_memsz: (file_pages + bss_pages) * PAGE_SIZE,
+            p_align: PAGE_SIZE,
+        }];
+        let mut lazy_data = vec![0x33u8; (file_pages * PAGE_SIZE) as usize];
+        lazy_data[(70 * PAGE_SIZE) as usize] = 0x7A; // Un-prepopulated file page #70
+        let lazy_elf = build_elf(
+            ET_EXEC,
+            0x0040_0200,
+            &lazy_phdrs,
+            &[(PAGE_SIZE as usize, &lazy_data[PAGE_SIZE as usize..])],
+            (file_pages * PAGE_SIZE) as usize,
+        );
+        let h_lazy = write_file(&mut fs, b"lazyprog", &lazy_elf);
+        let (mut vmas_lazy, info_lazy) = load_elf_image(
+            &mut space,
+            &mut alloc,
+            &mut cache,
+            &mut fs,
+            1,
+            h_lazy,
+            &params_one,
+        )
+        .unwrap();
+        assert_eq!(info_lazy.prepopulated_pages, DEFAULT_MAX_PREPOP_PAGES + 1); // 64 seg + 1 stack
+        assert_eq!(info_lazy.batch_calls, 2); // 64 + 1
+
+        // Page #70 (file-backed) and page #90 (BSS) are lazy DemandZero until faulted!
+        let va_file70 = 0x0040_0000 + 70 * PAGE_SIZE;
+        let va_bss90 = 0x0040_0000 + 90 * PAGE_SIZE;
+        assert!(vmas_lazy.page_slot(va_file70).unwrap().2.is_demand_zero());
+        assert!(vmas_lazy.page_slot(va_bss90).unwrap().2.is_demand_zero());
+
+        crate::file_mmap::resolve_file_page_fault(
+            &mut space,
+            &mut alloc,
+            &mut vmas_lazy,
+            &mut cache,
+            &mut fs,
+            1,
+            va_file70,
+            PF_ERR_USER,
+        )
+        .unwrap();
+        let mut b = [0u8; 1];
+        space.copy_from_user(1, va_file70, &mut b).unwrap();
+        assert_eq!(b, [0x7A]);
+
+        crate::file_mmap::resolve_file_page_fault(
+            &mut space,
+            &mut alloc,
+            &mut vmas_lazy,
+            &mut cache,
+            &mut fs,
+            1,
+            va_bss90,
+            PF_ERR_USER,
+        )
+        .unwrap();
+        space.copy_from_user(1, va_bss90, &mut b).unwrap();
+        assert_eq!(b, [0]);
+
+        vmas_lazy.teardown(&mut space, &mut alloc, 1).unwrap();
+        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
+        assert_eq!(alloc.used_pages(), 0);
+    }
+
+    #[test]
+    fn same_asid_failed_restore_returns_fatal_rollback() {
+        struct FailAfterNMapBatch {
+            inner: MockUserSpace,
+            calls: Cell<usize>,
+            fail_from: usize,
+        }
+
+        impl VmSpaceOps for FailAfterNMapBatch {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                self.inner.untyped_ram_range()
+            }
+            fn map_untyped(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                gpa: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.map_untyped(asid, vaddr, gpa, prot)
+            }
+            fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                let n = self.calls.get();
+                self.calls.set(n + 1);
+                if n >= self.fail_from {
+                    return Err(FrameError::Hypercall(HvStatus::Enomem));
+                }
+                self.inner.map_batch(asid, ops)
+            }
+            fn unmap(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.unmap(asid, vaddr, len)
+            }
+            fn protect(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                gpa: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.protect(asid, vaddr, gpa, prot)
+            }
+            fn run_user(
+                &mut self,
+                asid: u16,
+                regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                self.inner.run_user(asid, regs)
+            }
+            fn copy_from_user(
+                &self,
+                asid: u16,
+                user_vaddr: u64,
+                dst: &mut [u8],
+            ) -> Result<(), FrameError> {
+                self.inner.copy_from_user(asid, user_vaddr, dst)
+            }
+            fn copy_to_user(
+                &mut self,
+                asid: u16,
+                user_vaddr: u64,
+                src: &[u8],
+            ) -> Result<(), FrameError> {
+                self.inner.copy_to_user(asid, user_vaddr, src)
+            }
+            fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.read_untyped(gpa, dst)
+            }
+            fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.write_untyped(gpa, src)
+            }
+            fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+                self.inner.zero_untyped_page(gpa)
+            }
+            fn copy_untyped_page(&mut self, src_gpa: u64, dst_gpa: u64) -> Result<(), FrameError> {
+                self.inner.copy_untyped_page(src_gpa, dst_gpa)
+            }
+        }
+
+        let mut fs = mount_test_fs();
+        let frame = MockFrame::new(MockConfig {
+            user_untyped_len: 1024 * 1024,
+            pt_quota_frames: 256,
+            ..MockConfig::default()
+        });
+        let (base, len) = frame.user_space().untyped_ram_range();
+        let mut space = FailAfterNMapBatch {
+            inner: MockUserSpace::new(base, len as usize, 256),
+            calls: Cell::new(0),
+            fail_from: usize::MAX,
+        };
+        let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
+        let mut cache = FilePageCache::new(16);
+        let phdrs = [Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x0040_0000,
+            p_paddr: 0,
+            p_filesz: PAGE_SIZE,
+            p_memsz: PAGE_SIZE,
+            p_align: PAGE_SIZE,
+        }];
+        let elf = build_elf(ET_EXEC, 0x0040_0200, &phdrs, &[], PAGE_SIZE as usize);
+        let _ = write_file(&mut fs, b"fatal_a", &elf);
+        let _ = write_file(&mut fs, b"fatal_b", &elf);
+
+        let tid = TaskId::new(1).unwrap();
+        let mut task = Task::new(tid, tid, 1, UserRegs::default()).unwrap();
+        let mut vmas = VmMapSet::new();
+        let mut fds = FDTable::<OfdKind>::new(8);
+        let pa = ExecveParams::new(b"/fatal_a", &[b"/fatal_a"], &[], TEST_CREDS, TEST_RANDOM);
+        execve_elf(
+            &mut space,
+            &mut alloc,
+            &mut cache,
+            &mut fs,
+            &mut task,
+            &mut vmas,
+            &mut fds,
+            1,
+            b"/fatal_a",
+            &pa,
+        )
+        .unwrap();
+
+        // Allow unmap (call 0), fail new_ops (call 1) AND restore (call 2).
+        space.calls.set(0);
+        space.fail_from = 1;
+        let pb = ExecveParams::new(b"/fatal_b", &[b"/fatal_b"], &[], TEST_CREDS, TEST_RANDOM);
+        let err = execve_elf(
+            &mut space,
+            &mut alloc,
+            &mut cache,
+            &mut fs,
+            &mut task,
+            &mut vmas,
+            &mut fds,
+            1,
+            b"/fatal_b",
+            &pb,
+        )
+        .unwrap_err();
+        assert_eq!(err, ExecveError::FatalRollback(Errno::ENOMEM));
+        assert!(err.is_fatal());
     }
 }

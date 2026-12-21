@@ -565,7 +565,6 @@ impl FilePageCache {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoadedPage {
     pub(crate) frame: PageFrame,
-    #[allow(dead_code)]
     pub(crate) from_cache: bool,
     pub(crate) newly_cached: bool,
     pub(crate) bypass_cache: bool,
