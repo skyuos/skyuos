@@ -551,48 +551,57 @@ impl CheckpointStep {
         try_lz4: bool,
         force: bool,
     ) -> Result<(TxgCommitResult, Vec<hv_abi::snap_ctrl::SnapRevoke>), CheckpointError> {
-        let first = pool.commit_txg_for_checkpoint(
-            io,
-            timestamp_ns,
-            try_lz4,
-            force,
-            &mut self.tracker,
-            Some(&self.holds),
-        );
-        match first {
-            Ok(commit) => Ok((commit, Vec::new())),
-            Err(err) if err.is_no_space() && !self.holds.is_empty() => {
-                let curr_txg = pool.curr_txg();
-                let holds = &mut self.holds;
-                let tracker = &mut self.tracker;
-                let reclaim =
-                    pool.with_allocator_mut(|allocator| -> Result<_, CheckpointError> {
-                        let need = allocator.allocatable_blocks().saturating_add(1);
-                        Ok(holds.reclaim_for_allocation(
-                            AllocRequirement::Blocks(need),
-                            curr_txg,
-                            tracker,
-                            allocator,
-                        )?)
-                    })??;
-                let revokes: Vec<hv_abi::snap_ctrl::SnapRevoke> =
-                    reclaim.revocations.into_iter().map(Into::into).collect();
-                match pool.commit_txg_for_checkpoint(
-                    io,
-                    timestamp_ns,
-                    try_lz4,
-                    force,
-                    &mut self.tracker,
-                    Some(&self.holds),
-                ) {
-                    Ok(commit) => Ok((commit, revokes)),
-                    Err(retry_err) => {
+        let mut revokes = Vec::new();
+        loop {
+            match pool.commit_txg_for_checkpoint(
+                io,
+                timestamp_ns,
+                try_lz4,
+                force,
+                &mut self.tracker,
+                Some(&self.holds),
+            ) {
+                Ok(commit) => return Ok((commit, revokes)),
+                Err(err) if err.is_no_space() && !self.holds.is_empty() => {
+                    let curr_txg = pool.curr_txg();
+                    let holds = &mut self.holds;
+                    let tracker = &mut self.tracker;
+                    let reclaim =
+                        match pool.with_allocator_mut(|allocator| -> Result<_, CheckpointError> {
+                            let need = allocator.allocatable_blocks().saturating_add(1);
+                            Ok(holds.reclaim_for_allocation(
+                                AllocRequirement::Blocks(need),
+                                curr_txg,
+                                tracker,
+                                allocator,
+                            )?)
+                        }) {
+                            Ok(Ok(report)) => report,
+                            Ok(Err(reclaim_err)) => {
+                                self.pending_revokes.extend(revokes);
+                                return Err(reclaim_err);
+                            }
+                            Err(txg_err) => {
+                                self.pending_revokes.extend(revokes);
+                                return Err(CheckpointError::Txg(txg_err));
+                            }
+                        };
+                    if reclaim.revocations.is_empty() {
                         self.pending_revokes.extend(revokes);
-                        Err(CheckpointError::Txg(retry_err))
+                        return Err(CheckpointError::Txg(err));
                     }
+                    revokes.extend(
+                        reclaim
+                            .revocations
+                            .into_iter()
+                            .map(hv_abi::snap_ctrl::SnapRevoke::from),
+                    );
+                }
+                Err(err) => {
+                    self.pending_revokes.extend(revokes);
+                    return Err(CheckpointError::Txg(err));
                 }
             }
-            Err(err) => Err(CheckpointError::Txg(err)),
         }
     }
 
@@ -1811,6 +1820,112 @@ mod tests {
             }
             CheckpointAck::Skipped { .. } => panic!("expected Committed after reclaim"),
         }
+    }
+
+    #[test]
+    fn nospace_reclaim_loops_across_two_holds_on_non_doorbell_sync() {
+        // Reproduces the exact 2-hold case: H1 holds only TXG 1's small 1-level
+        // metadata (<= 3 blocks), while H2 holds >= 10 overwritten data blocks.
+        // Dirtying 3 `meta_dnode` leaves makes `sync` require 6 blocks at commit
+        // time, so revoking H1 alone still hits `NoSpace`; the loop must revoke
+        // H2 and commit cleanly returning both `AllocatorPressure` notices.
+        let layout = PoolLayout::new(64 + 128 + 32, 32).unwrap();
+        let io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut fs = SnapFs::format(io, layout, [0x55; 32], 16, 100, false).unwrap();
+        let step = CheckpointStep::with_hold_reserve(test_lineage(), 128, fs.pool(), false);
+        fs.attach_checkpoint_step(step);
+
+        // Hold H1 on the freshly formatted 1-level pool (TXG 1).
+        let CheckpointAck::Committed { hold_id: h1, .. } =
+            fs.checkpoint_for_send(101, false).unwrap()
+        else {
+            panic!("expected h1");
+        };
+
+        let root = fs.root();
+        let attrs = CreateAttrs::new(0o100_644, 0, 0, 102);
+        let f = fs.create(root, b"f", attrs).unwrap();
+        let big = [0x22u8; 10 * BLOCK_SIZE];
+        fs.write(f, 0, &big, 103).unwrap();
+        // Hold H2 on TXG 2 (also captures TXG 1's <= 3 metadata blocks into H1).
+        let CheckpointAck::Committed { hold_id: h2, .. } =
+            fs.checkpoint_for_send(104, false).unwrap()
+        else {
+            panic!("expected h2");
+        };
+
+        // Overwrite those 10 blocks so H2 retains >= 10 blocks, and create enough
+        // empty files to grow `meta_dnode` to 3 leaves (`ObjectId` 3..=36).
+        let big2 = [0x33u8; 10 * BLOCK_SIZE];
+        fs.write(f, 0, &big2, 105).unwrap();
+        for i in 0..34u8 {
+            let name = [b'e', b'0' + (i / 10), b'0' + (i % 10)];
+            fs.create(root, &name, attrs).unwrap();
+        }
+        fs.sync(106).unwrap();
+
+        let h1_ret = fs
+            .checkpoint_step()
+            .unwrap()
+            .holds()
+            .hold_retained_blocks(h1)
+            .unwrap();
+        let h2_ret = fs
+            .checkpoint_step()
+            .unwrap()
+            .holds()
+            .hold_retained_blocks(h2)
+            .unwrap();
+        assert!(h1_ret <= 3, "expected tiny H1, got {h1_ret}");
+        assert!(h2_ret >= 10, "expected large H2, got {h2_ret}");
+
+        // Fill remaining allocatable blocks down to <= 1, then dirty all 3
+        // `meta_dnode` leaves (`f` in leaf 0, `e15` in leaf 1, `e33` in leaf 2)
+        // so commit needs 3 leaves + 1 indirect + 1 ObjSetRoot + 1 alloc_tree = 6
+        // blocks (> `allocatable + h1_ret` <= 4).
+        let e15 = fs.lookup_at(root, b"e15").unwrap().handle;
+        let e33 = fs.lookup_at(root, b"e33").unwrap().handle;
+        let mut off = 10 * BLOCK_SIZE as u64;
+        while fs.pool().allocator().allocatable_blocks() > 0 {
+            if fs.write(f, off, &[0x99u8; BLOCK_SIZE], 200).is_err() {
+                break;
+            }
+            off += BLOCK_SIZE as u64;
+        }
+        assert!(
+            fs.pool().allocator().allocatable_blocks() <= 1,
+            "expected <= 1 allocatable block before sync, got {}",
+            fs.pool().allocator().allocatable_blocks()
+        );
+        for (h, ts) in [(e15, 201), (e33, 202)] {
+            fs.setattr(
+                h,
+                crate::fs::SetAttr {
+                    mtime_ns: Some(ts),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // Non-doorbell `sync` hits NoSpace, revokes H1 (still NoSpace because
+        // commit needs >= 4 blocks > `h1_ret`), loops to revoke H2, and commits.
+        fs.sync(300).unwrap();
+        let revokes = fs.take_pending_revokes();
+        assert_eq!(
+            revokes,
+            vec![
+                hv_abi::snap_ctrl::SnapRevoke {
+                    reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+                    hold_id: h1,
+                },
+                hv_abi::snap_ctrl::SnapRevoke {
+                    reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+                    hold_id: h2,
+                },
+            ]
+        );
+        assert!(fs.checkpoint_step().unwrap().holds().is_empty());
     }
 
     #[test]
