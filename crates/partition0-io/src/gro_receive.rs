@@ -9,21 +9,30 @@
 //! # Safety & Bounds
 //! - `#![no_std]` (`extern crate alloc`), `#![forbid(unsafe_code)]`, panic-free
 //!   checked arithmetic and slice indexing throughout.
-//! - Fixed flow-table capacity (`max_flows`), per-flow segment cap
-//!   (`max_segments`), and byte cap (`max_coalesced_bytes <= 65_524`).
+//! - Fixed global flow-table capacity (`max_flows`), per-agent flow sub-quota
+//!   (`max_flows_per_agent`, evicting the offending or heaviest agent first),
+//!   per-flow segment cap (`max_segments`), byte cap (`max_coalesced_bytes <=
+//!   65_524`), idle timeout (`idle_timeout_ns`), and max-age cap (`max_age_ns`).
 //!   `65_524 = ARENA_NET_SLOT_SIZE (65_536) - VIRTIO_NET_HDR_LEN (12)` fits
 //!   inside IPv4 `total_len: u16`, `IO10`'s `NET_MAX_PACKET_SIZE`, and `VG04`'s
 //!   `NET_TOKEN_BUF_SIZE`.
+//! - Always verifies the incoming IPv4 header checksum, and when
+//!   `virtio_net_hdr.flags == 0` verifies the incoming TCP checksum in software
+//!   (accepting RFC 1071 `0x0000`/`0xFFFF` equivalence) before buffering or
+//!   coalescing. Failed segments flush any matching buffered flow and pass
+//!   through untouched.
 //! - Coalescing requires exact match of `(agent_id, src_ip, dst_ip, src_port,
 //!   dst_port)`, `virtio_net_hdr.flags`, IPv4 `tos` (DSCP + ECN), `ttl`, `DF`,
 //!   TCP `ack`, `window`, `urg_ptr`, exact TCP options bytes (so changing
 //!   `TSval`/`TSecr` or SACK blocks flushes), exact wrap-around-safe sequence
 //!   contiguity (`next_seq == seg_seq`), and uniform segment size (`gso_size`).
+//! - Emits coalesced `GSO_TCPV4` super-segments with `VIRTIO_NET_HDR_F_NEEDS_CSUM`
+//!   and an uncomplemented IPv4 pseudo-header sum per Virtio 1.2 §5.1.6.2 / §5.1.6.4.1.
 //! - IPv4 options, fragmented packets, non-TCP, non-IPv4, already-GSO frames,
 //!   zero-payload packets, segments with `payload > ext_mss`, malformed packets,
 //!   and TCP packets carrying `SYN`, `FIN`, `RST`, `URG`, `ECE`, or `CWR` are
-//!   never coalesced (eligible matching flows are flushed first to preserve
-//!   FIFO/sequence order).
+//!   never coalesced (structurally valid matching flows are flushed first to
+//!   preserve FIFO/sequence order).
 //! - Single-segment flows are emitted untouched without GSO wrapping.
 
 use alloc::collections::BTreeMap;
@@ -34,12 +43,12 @@ use hv_abi::ARENA_NET_SLOT_SIZE;
 
 use crate::net_backend::{
     VirtioNetHdr, IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP, TCP_CSUM_OFFSET, TCP_MIN_HDR_LEN,
-    VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
+    VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 use crate::upstream_net::{
-    decode_rx_frame, pseudo_header_sum_ipv4, tcp_checksum_ipv4, update_ipv4_header_checksum,
-    UpstreamNetError, TCP_FLAG_PSH,
+    decode_rx_frame, ipv4_header_checksum, pseudo_header_sum_ipv4, tcp_checksum_ipv4,
+    update_ipv4_header_checksum, UpstreamNetError, TCP_FLAG_PSH,
 };
 
 /// TCP header `ACK` control bit (`0x10`).
@@ -68,8 +77,11 @@ pub const MAX_GRO_PACKET_BYTES: usize = ARENA_NET_SLOT_SIZE - VIRTIO_NET_HDR_LEN
 /// Minimum valid `max_coalesced_bytes` (minimum IPv4 + TCP header + 1 data byte).
 pub const MIN_GRO_PACKET_BYTES: usize = IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN + 1;
 
-/// Default maximum number of concurrently tracked GRO flows.
+/// Default maximum number of concurrently tracked GRO flows across all agents.
 pub const DEFAULT_GRO_MAX_FLOWS: usize = 64;
+
+/// Default per-agent flow quota preventing one agent from evicting others.
+pub const DEFAULT_GRO_MAX_FLOWS_PER_AGENT: usize = 16;
 
 /// Default maximum number of segments merged into a single super-segment.
 pub const DEFAULT_GRO_MAX_SEGMENTS: usize = 64;
@@ -77,27 +89,18 @@ pub const DEFAULT_GRO_MAX_SEGMENTS: usize = 64;
 /// Default idle timeout before flushing a buffered GRO flow (1 ms).
 pub const DEFAULT_GRO_IDLE_TIMEOUT_NS: u64 = 1_000_000;
 
-/// Checksum metadata strategy applied to emitted coalesced `GSO_TCPV4` super-segments.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GroChecksumMode {
-    /// Set `VIRTIO_NET_HDR_F_NEEDS_CSUM` with `csum_start = ip_hdr_len`,
-    /// `csum_offset = 16`, and write the uncomplemented IPv4 pseudo-header
-    /// one's-complement sum into the TCP checksum field (Virtio 1.2 §5.1.6.2).
-    /// Compatible with `IO10`, `IO11`, and `VG04` without asserting `DATA_VALID`
-    /// over unverified incoming checksums.
-    #[default]
-    NeedsCsum,
-    /// Compute the full RFC 1071 TCP pseudo-header checksum over the coalesced
-    /// segment and set `VIRTIO_NET_HDR_F_DATA_VALID` with `csum_start = 0` and
-    /// `csum_offset = 0`. Compatible with `IO10` and `VG04`.
-    ComputeFullDataValid,
-}
+/// Default maximum age from the first buffered segment before flushing (5 ms),
+/// preventing trickled traffic from holding buffered data indefinitely.
+pub const DEFAULT_GRO_MAX_AGE_NS: u64 = 5_000_000;
 
 /// Configuration for [`GroTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroConfig {
-    /// Maximum number of concurrent flows held in the table (`>= 1`).
+    /// Maximum number of concurrent flows held in the table across all agents (`>= 1`).
     pub max_flows: usize,
+    /// Maximum concurrent flows held for a single `agent_id` (`>= 1`; capped at
+    /// `max_flows`). When exceeded, only that agent's oldest flow is evicted.
+    pub max_flows_per_agent: usize,
     /// Maximum IPv4 packet byte length for a coalesced super-segment
     /// (`MIN_GRO_PACKET_BYTES..=MAX_GRO_PACKET_BYTES`).
     pub max_coalesced_bytes: usize,
@@ -106,12 +109,14 @@ pub struct GroConfig {
     /// Idle timeout in nanoseconds before [`GroTable::flush_expired`] (or a
     /// subsequent arrival on the same flow) flushes a buffered flow (`>= 1`).
     pub idle_timeout_ns: u64,
+    /// Maximum flow age in nanoseconds measured from the first buffered segment
+    /// (`>= 1`), ensuring trickled traffic is bounded even if inter-packet gaps
+    /// stay below `idle_timeout_ns`.
+    pub max_age_ns: u64,
     /// External path TCP MSS cap; segments with payload exceeding `ext_mss`
     /// bypass coalescing so emitted `gso_size` always satisfies `IO10`
     /// (`0 < gso_size <= ext_mss`).
     pub ext_mss: u16,
-    /// Checksum flag/field mode used when emitting coalesced super-segments.
-    pub checksum_mode: GroChecksumMode,
 }
 
 impl GroConfig {
@@ -119,11 +124,12 @@ impl GroConfig {
     pub const fn new(ext_mss: u16) -> Self {
         Self {
             max_flows: DEFAULT_GRO_MAX_FLOWS,
+            max_flows_per_agent: DEFAULT_GRO_MAX_FLOWS_PER_AGENT,
             max_coalesced_bytes: MAX_GRO_PACKET_BYTES,
             max_segments: DEFAULT_GRO_MAX_SEGMENTS,
             idle_timeout_ns: DEFAULT_GRO_IDLE_TIMEOUT_NS,
+            max_age_ns: DEFAULT_GRO_MAX_AGE_NS,
             ext_mss,
-            checksum_mode: GroChecksumMode::NeedsCsum,
         }
     }
 
@@ -131,6 +137,9 @@ impl GroConfig {
     pub const fn validate(&self) -> Result<(), GroError> {
         if self.max_flows == 0 {
             return Err(GroError::InvalidMaxFlows);
+        }
+        if self.max_flows_per_agent == 0 {
+            return Err(GroError::InvalidMaxFlowsPerAgent);
         }
         if self.max_coalesced_bytes < MIN_GRO_PACKET_BYTES
             || self.max_coalesced_bytes > MAX_GRO_PACKET_BYTES
@@ -142,6 +151,9 @@ impl GroConfig {
         }
         if self.idle_timeout_ns == 0 {
             return Err(GroError::InvalidIdleTimeout);
+        }
+        if self.max_age_ns == 0 {
+            return Err(GroError::InvalidMaxAge);
         }
         if self.ext_mss == 0 {
             return Err(GroError::InvalidExtMss);
@@ -155,12 +167,16 @@ impl GroConfig {
 pub enum GroError {
     /// `max_flows` was `0`.
     InvalidMaxFlows,
+    /// `max_flows_per_agent` was `0`.
+    InvalidMaxFlowsPerAgent,
     /// `max_coalesced_bytes` was outside `MIN_GRO_PACKET_BYTES..=MAX_GRO_PACKET_BYTES`.
     InvalidMaxCoalescedBytes,
     /// `max_segments` was less than `2`.
     InvalidMaxSegments,
     /// `idle_timeout_ns` was `0`.
     InvalidIdleTimeout,
+    /// `max_age_ns` was `0`.
+    InvalidMaxAge,
     /// `ext_mss` was `0`.
     InvalidExtMss,
 }
@@ -169,11 +185,13 @@ impl fmt::Display for GroError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
             Self::InvalidMaxFlows => "GRO max_flows must be at least 1",
+            Self::InvalidMaxFlowsPerAgent => "GRO max_flows_per_agent must be at least 1",
             Self::InvalidMaxCoalescedBytes => {
                 "GRO max_coalesced_bytes must be within MIN_GRO_PACKET_BYTES..=MAX_GRO_PACKET_BYTES"
             }
             Self::InvalidMaxSegments => "GRO max_segments must be at least 2",
             Self::InvalidIdleTimeout => "GRO idle_timeout_ns must be at least 1",
+            Self::InvalidMaxAge => "GRO max_age_ns must be at least 1",
             Self::InvalidExtMss => "GRO ext_mss must be at least 1",
         };
         f.write_str(msg)
@@ -322,6 +340,7 @@ struct FlowEntry {
     gso_size: u16,
     accumulated_psh: bool,
     segment_count: usize,
+    first_ts_ns: u64,
     last_ts_ns: u64,
     insert_seq: u64,
     buf: Vec<u8>,
@@ -345,12 +364,7 @@ impl FlowEntry {
             && self.urg_ptr == seg.urg_ptr
     }
 
-    fn into_packet(
-        mut self,
-        agent_id: u16,
-        checksum_mode: GroChecksumMode,
-        stats: &mut GroStats,
-    ) -> GroPacket {
+    fn into_packet(mut self, agent_id: u16, stats: &mut GroStats) -> GroPacket {
         if self.segment_count <= 1 {
             stats.single_packets_out = stats.single_packets_out.saturating_add(1);
             return GroPacket {
@@ -377,48 +391,26 @@ impl FlowEntry {
             self.buf[ip_len + 13] |= TCP_FLAG_PSH;
         }
 
-        let hdr = match checksum_mode {
-            GroChecksumMode::NeedsCsum => {
-                let src = [self.buf[12], self.buf[13], self.buf[14], self.buf[15]];
-                let dst = [self.buf[16], self.buf[17], self.buf[18], self.buf[19]];
-                let l4_len = (total_len - ip_len) as u16;
-                let mut sum = pseudo_header_sum_ipv4(src, dst, IP_PROTO_TCP, l4_len);
-                while (sum >> 16) != 0 {
-                    sum = (sum & 0xFFFF) + (sum >> 16);
-                }
-                let pseudo_bytes = (sum as u16).to_be_bytes();
-                self.buf[ip_len + 16] = pseudo_bytes[0];
-                self.buf[ip_len + 17] = pseudo_bytes[1];
+        // Virtio 1.2 §5.1.6.2 / §5.1.6.4.1 require NEEDS_CSUM whenever gso_type != NONE.
+        let src = [self.buf[12], self.buf[13], self.buf[14], self.buf[15]];
+        let dst = [self.buf[16], self.buf[17], self.buf[18], self.buf[19]];
+        let l4_len = (total_len - ip_len) as u16;
+        let mut sum = pseudo_header_sum_ipv4(src, dst, IP_PROTO_TCP, l4_len);
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        let pseudo_bytes = (sum as u16).to_be_bytes();
+        self.buf[ip_len + 16] = pseudo_bytes[0];
+        self.buf[ip_len + 17] = pseudo_bytes[1];
 
-                VirtioNetHdr {
-                    flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
-                    gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
-                    hdr_len: combined_hdr as u16,
-                    gso_size: self.gso_size,
-                    csum_start: ip_len as u16,
-                    csum_offset: TCP_CSUM_OFFSET,
-                    num_buffers: 1,
-                }
-            }
-            GroChecksumMode::ComputeFullDataValid => {
-                self.buf[ip_len + 16] = 0;
-                self.buf[ip_len + 17] = 0;
-                if let Ok(csum) = tcp_checksum_ipv4(&self.buf[..ip_len], &self.buf[ip_len..]) {
-                    let bytes = csum.to_be_bytes();
-                    self.buf[ip_len + 16] = bytes[0];
-                    self.buf[ip_len + 17] = bytes[1];
-                }
-
-                VirtioNetHdr {
-                    flags: VIRTIO_NET_HDR_F_DATA_VALID,
-                    gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
-                    hdr_len: combined_hdr as u16,
-                    gso_size: self.gso_size,
-                    csum_start: 0,
-                    csum_offset: 0,
-                    num_buffers: 1,
-                }
-            }
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: combined_hdr as u16,
+            gso_size: self.gso_size,
+            csum_start: ip_len as u16,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 1,
         };
 
         stats.super_segments_out = stats.super_segments_out.saturating_add(1);
@@ -552,7 +544,7 @@ impl GroTable {
         }
 
         // If an active flow exists for this key, verify all coalescing preconditions.
-        if self.flows.contains_key(&seg.key) {
+        if let Some(entry) = self.flows.get(&seg.key) {
             enum Action {
                 Coalesce,
                 FlushMismatch,
@@ -561,38 +553,32 @@ impl GroTable {
                 FlushSizeCap,
             }
 
-            let action = match self.flows.get(&seg.key) {
-                Some(entry) => {
-                    if !entry.matches_headers(hdr, &seg) {
-                        Action::FlushMismatch
-                    } else if seg.seq != entry.next_seq {
-                        Action::FlushOooOrDup
-                    } else {
-                        let gso_size = usize::from(entry.gso_size);
-                        if seg_payload_len < gso_size {
-                            // Short trailing segment: flush uniform super-segment and emit tail after.
-                            Action::FlushShortSegment {
-                                emit_immediately: true,
-                            }
-                        } else if seg_payload_len > gso_size {
-                            // First segment was shorter than this one: flush it, buffer new segment.
-                            Action::FlushShortSegment {
-                                emit_immediately: false,
-                            }
-                        } else if entry.segment_count >= self.config.max_segments
-                            || entry
-                                .buf
-                                .len()
-                                .checked_add(seg_payload_len)
-                                .is_none_or(|n| n > self.config.max_coalesced_bytes)
-                        {
-                            Action::FlushSizeCap
-                        } else {
-                            Action::Coalesce
-                        }
+            let action = if !entry.matches_headers(hdr, &seg) {
+                Action::FlushMismatch
+            } else if seg.seq != entry.next_seq {
+                Action::FlushOooOrDup
+            } else {
+                let gso_size = usize::from(entry.gso_size);
+                if seg_payload_len < gso_size {
+                    // Short trailing segment: flush uniform super-segment and emit tail after.
+                    Action::FlushShortSegment {
+                        emit_immediately: true,
                     }
+                } else if seg_payload_len > gso_size {
+                    // First segment was shorter than this one: flush it, buffer new segment.
+                    Action::FlushShortSegment {
+                        emit_immediately: false,
+                    }
+                } else if entry
+                    .buf
+                    .len()
+                    .checked_add(seg_payload_len)
+                    .is_none_or(|n| n > self.config.max_coalesced_bytes)
+                {
+                    Action::FlushSizeCap
+                } else {
+                    Action::Coalesce
                 }
-                None => unreachable!(),
             };
 
             match action {
@@ -674,10 +660,9 @@ impl GroTable {
             return;
         }
 
-        // Evict the oldest flow deterministically if the table is full.
-        if self.flows.len() >= self.config.max_flows {
-            self.evict_oldest(out);
-        }
+        // Enforce per-agent flow quota first, then global capacity by evicting the
+        // heaviest agent's oldest flow deterministically.
+        self.evict_if_needed(agent_id, out);
 
         let mut tcp_options = [0u8; TCP_MAX_OPTS_LEN];
         let opt_len = seg.tcp_options.len();
@@ -702,6 +687,7 @@ impl GroTable {
             gso_size: seg_payload_len as u16,
             accumulated_psh: false,
             segment_count: 1,
+            first_ts_ns: now_ns,
             last_ts_ns: now_ns,
             insert_seq,
             buf: payload.to_vec(),
@@ -747,7 +733,8 @@ impl GroTable {
     }
 
     /// Flushes all flows whose idle duration (`now_ns - last_ts_ns`) is at least
-    /// `config.idle_timeout_ns`, emitted in deterministic oldest-first order.
+    /// `config.idle_timeout_ns` or whose total age (`now_ns - first_ts_ns`) is at
+    /// least `config.max_age_ns`, emitted in deterministic oldest-first order.
     pub fn flush_expired(&mut self, now_ns: u64) -> Vec<GroPacket> {
         let mut expired: Vec<(u64, u64, GroFlowKey)> = self
             .flows
@@ -770,7 +757,7 @@ impl GroTable {
     pub fn flush_flow(&mut self, key: GroFlowKey) -> Option<GroPacket> {
         let entry = self.flows.remove(&key)?;
         self.stats.flushes_explicit = self.stats.flushes_explicit.saturating_add(1);
-        Some(entry.into_packet(key.agent_id, self.config.checksum_mode, &mut self.stats))
+        Some(entry.into_packet(key.agent_id, &mut self.stats))
     }
 
     /// Flushes all buffered flows belonging to `agent_id` in deterministic oldest-first order.
@@ -812,19 +799,54 @@ impl GroTable {
 
     fn is_expired(&self, entry: &FlowEntry, now_ns: u64) -> bool {
         now_ns.saturating_sub(entry.last_ts_ns) >= self.config.idle_timeout_ns
+            || now_ns.saturating_sub(entry.first_ts_ns) >= self.config.max_age_ns
     }
 
-    fn evict_oldest(&mut self, out: &mut Vec<GroPacket>) {
-        let oldest = self
+    fn effective_max_flows_per_agent(&self) -> usize {
+        self.config.max_flows_per_agent.min(self.config.max_flows)
+    }
+
+    fn evict_if_needed(&mut self, agent_id: u16, out: &mut Vec<GroPacket>) {
+        let per_agent_cap = self.effective_max_flows_per_agent();
+        let agent_flow_count = self
             .flows
-            .iter()
-            .min_by_key(|(_, entry)| (entry.last_ts_ns, entry.insert_seq))
-            .map(|(key, _)| *key);
-        if let Some(key) = oldest {
+            .keys()
+            .filter(|key| key.agent_id == agent_id)
+            .count();
+
+        let victim = if agent_flow_count >= per_agent_cap {
+            // Evict the offending agent's own oldest flow so it cannot evict others.
+            self.oldest_flow_for_agent(agent_id)
+        } else if self.flows.len() >= self.config.max_flows {
+            // Global table is full: evict the oldest flow belonging to the heaviest
+            // agent (breaking ties by oldest `(last_ts_ns, insert_seq)`).
+            let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+            for key in self.flows.keys() {
+                *counts.entry(key.agent_id).or_insert(0) += 1;
+            }
+            let max_count = counts.values().copied().max().unwrap_or(0);
+            self.flows
+                .iter()
+                .filter(|(key, _)| counts.get(&key.agent_id).copied().unwrap_or(0) == max_count)
+                .min_by_key(|(_, entry)| (entry.last_ts_ns, entry.insert_seq))
+                .map(|(key, _)| *key)
+        } else {
+            None
+        };
+
+        if let Some(key) = victim {
             self.flush_key_with(key, out, |s| {
                 s.flushes_eviction = s.flushes_eviction.saturating_add(1);
             });
         }
+    }
+
+    fn oldest_flow_for_agent(&self, agent_id: u16) -> Option<GroFlowKey> {
+        self.flows
+            .iter()
+            .filter(|(key, _)| key.agent_id == agent_id)
+            .min_by_key(|(_, entry)| (entry.last_ts_ns, entry.insert_seq))
+            .map(|(key, _)| *key)
     }
 
     fn flush_key_reason(&mut self, key: GroFlowKey, reason: FlushReason, out: &mut Vec<GroPacket>) {
@@ -840,7 +862,7 @@ impl GroTable {
     {
         if let Some(entry) = self.flows.remove(&key) {
             bump(&mut self.stats);
-            out.push(entry.into_packet(key.agent_id, self.config.checksum_mode, &mut self.stats));
+            out.push(entry.into_packet(key.agent_id, &mut self.stats));
         }
     }
 
@@ -945,10 +967,20 @@ fn parse_ipv4_tcp_key(agent_id: u16, payload: &[u8]) -> Option<(GroFlowKey, usiz
     ))
 }
 
+/// Compares two RFC 1071 one's-complement checksums, treating `0x0000` and
+/// `0xFFFF` as equivalent (`+0` / `-0`).
+#[inline]
+const fn csums_match_rfc1071(stored: u16, computed: u16) -> bool {
+    stored == computed || (stored == 0 && computed == 0xFFFF) || (stored == 0xFFFF && computed == 0)
+}
+
 /// Strictly parses an unfragmented IPv4/TCP packet without IPv4 options.
 ///
+/// Always verifies the IPv4 header checksum, and verifies the TCP checksum
+/// in software whenever `hdr.flags == 0` (neither `DATA_VALID` nor `NEEDS_CSUM`).
 /// Returns `None` for non-IPv4, IPv4 options, fragments, non-TCP, truncated
-/// headers, length mismatches, or invalid `hdr_len`/`csum_*` metadata.
+/// headers, length mismatches, checksum failures, or invalid `hdr_len`/`csum_*`
+/// metadata.
 fn parse_ipv4_tcp<'a>(
     agent_id: u16,
     hdr: VirtioNetHdr,
@@ -960,6 +992,11 @@ fn parse_ipv4_tcp<'a>(
     let (key, ip_hdr_len) = parse_ipv4_tcp_key(agent_id, payload)?;
     // Reject IPv4 options cleanly (pass through uncoalesced).
     if ip_hdr_len != IPV4_MIN_HDR_LEN {
+        return None;
+    }
+    let stored_ip_csum = u16::from_be_bytes([payload[10], payload[11]]);
+    let expected_ip_csum = ipv4_header_checksum(&payload[..ip_hdr_len]).ok()?;
+    if !csums_match_rfc1071(stored_ip_csum, expected_ip_csum) {
         return None;
     }
     let flags_frag = u16::from_be_bytes([payload[6], payload[7]]);
@@ -987,6 +1024,17 @@ fn parse_ipv4_tcp<'a>(
         && (usize::from(hdr.csum_start) != ip_hdr_len || hdr.csum_offset != TCP_CSUM_OFFSET)
     {
         return None;
+    }
+    // When upstream neither verified (DATA_VALID) nor deferred (NEEDS_CSUM)
+    // the L4 checksum, verify TCP checksum in software so corrupt bytes are
+    // never laundered into a coalesced GSO_TCPV4 super-segment.
+    if hdr.flags == 0 {
+        let stored_tcp_csum = u16::from_be_bytes([tcp_hdr[16], tcp_hdr[17]]);
+        let expected_tcp_csum =
+            tcp_checksum_ipv4(&payload[..ip_hdr_len], &payload[ip_hdr_len..]).ok()?;
+        if !csums_match_rfc1071(stored_tcp_csum, expected_tcp_csum) {
+            return None;
+        }
     }
 
     let seq = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
@@ -1019,7 +1067,9 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::net_backend::{validate_and_clamp_frame, NetDirection, TCP_FLAG_SYN};
+    use crate::net_backend::{
+        validate_and_clamp_frame, NetDirection, TCP_FLAG_SYN, VIRTIO_NET_HDR_F_DATA_VALID,
+    };
     use crate::upstream_net::{
         fold_ones_complement, ones_complement_sum_add, segment_tcp_ipv4, EthernetHdr,
         ETH_TYPE_IPV4, IP_PROTO_UDP, TCP_FLAG_CWR, TCP_FLAG_FIN, TCP_FLAG_RST,
@@ -1151,6 +1201,14 @@ mod tests {
         );
         assert_eq!(
             GroTable::new(GroConfig {
+                max_flows_per_agent: 0,
+                ..GroConfig::new(EXT_MSS)
+            })
+            .err(),
+            Some(GroError::InvalidMaxFlowsPerAgent)
+        );
+        assert_eq!(
+            GroTable::new(GroConfig {
                 max_coalesced_bytes: MIN_GRO_PACKET_BYTES - 1,
                 ..GroConfig::new(EXT_MSS)
             })
@@ -1180,6 +1238,14 @@ mod tests {
             })
             .err(),
             Some(GroError::InvalidIdleTimeout)
+        );
+        assert_eq!(
+            GroTable::new(GroConfig {
+                max_age_ns: 0,
+                ..GroConfig::new(EXT_MSS)
+            })
+            .err(),
+            Some(GroError::InvalidMaxAge)
         );
         assert_eq!(
             GroTable::new(GroConfig {
@@ -1268,32 +1334,120 @@ mod tests {
     }
 
     #[test]
-    fn compute_full_data_valid_mode_sets_valid_checksum_and_passes_validators() {
-        let cfg = GroConfig {
-            checksum_mode: GroChecksumMode::ComputeFullDataValid,
-            ..GroConfig::new(EXT_MSS)
-        };
-        let mut gro = GroTable::new(cfg).unwrap();
-        let a = vec![0xAAu8; 512];
-        let b = vec![0xBBu8; 512];
+    fn bad_ipv4_checksum_flushes_and_passes_through_untouched() {
+        let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).unwrap();
+        let p1 = vec![0x11u8; 200];
+        let p2 = vec![0x22u8; 200];
 
         assert!(gro
-            .ingest(1, plain_hdr(), &SegSpec::new(10, &a).build(), 0)
+            .ingest(1, plain_hdr(), &SegSpec::new(100, &p1).build(), 0)
             .is_empty());
-        let mut s2 = SegSpec::new(10 + 512, &b);
-        s2.flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
-        let out = gro.ingest(1, plain_hdr(), &s2.build(), 1);
-        assert_eq!(out.len(), 1);
-        let pkt = &out[0];
-        assert_eq!(pkt.hdr.flags, VIRTIO_NET_HDR_F_DATA_VALID);
-        assert_eq!(pkt.hdr.csum_start, 0);
-        assert_eq!(pkt.hdr.csum_offset, 0);
-        assert_eq!(pkt.hdr.num_buffers, 1);
 
-        let computed = tcp_checksum_ipv4(&pkt.payload[..20], &pkt.payload[20..]).unwrap();
-        let stored = u16::from_be_bytes([pkt.payload[36], pkt.payload[37]]);
-        assert_eq!(stored, computed);
-        validate_with_io10_and_vg04(pkt, EXT_MSS);
+        let mut corrupt = SegSpec::new(300, &p2).build();
+        corrupt[8] = corrupt[8].wrapping_sub(1); // mutate TTL without updating IPv4 checksum
+        let orig_corrupt = corrupt.clone();
+
+        let out = gro.ingest(1, plain_hdr(), &corrupt, 1);
+        assert_eq!(out.len(), 2);
+        assert!(!out[0].is_coalesced());
+        assert_eq!(verify_tcp_payload_bytes(&out[0]), p1.as_slice());
+        assert!(!out[1].is_coalesced());
+        assert_eq!(out[1].payload, orig_corrupt);
+        assert_eq!(gro.active_flows(), 0);
+        assert_eq!(gro.stats().flushes_mismatch, 1);
+        assert_eq!(gro.stats().passthrough_packets, 1);
+
+        // Also test flags == 0: corrupt IPv4 header must never be buffered or merged.
+        let zero_hdr = VirtioNetHdr::default();
+        let out = gro.ingest(1, zero_hdr, &corrupt, 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload, orig_corrupt);
+        assert_eq!(gro.active_flows(), 0);
+    }
+
+    #[test]
+    fn bad_tcp_checksum_with_flags_zero_flushes_and_passes_through_untouched() {
+        let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).unwrap();
+        let zero_hdr = VirtioNetHdr::default();
+        let p1 = vec![0xAAu8; 256];
+        let p2 = vec![0xBBu8; 256];
+
+        // Valid flags == 0 segment buffers cleanly.
+        assert!(gro
+            .ingest(1, zero_hdr, &SegSpec::new(1000, &p1).build(), 0)
+            .is_empty());
+        assert_eq!(gro.active_flows(), 1);
+
+        // Flip a payload byte without updating the TCP checksum: must flush seg 1
+        // and pass the corrupt segment through untouched (never laundered into GSO).
+        let mut corrupt = SegSpec::new(1256, &p2).build();
+        corrupt[40] ^= 0xFF;
+        let orig_corrupt = corrupt.clone();
+
+        let out = gro.ingest(1, zero_hdr, &corrupt, 1);
+        assert_eq!(out.len(), 2);
+        assert!(!out[0].is_coalesced());
+        assert_eq!(verify_tcp_payload_bytes(&out[0]), p1.as_slice());
+        assert!(!out[1].is_coalesced());
+        assert_eq!(out[1].hdr, zero_hdr);
+        assert_eq!(out[1].payload, orig_corrupt);
+        assert_eq!(gro.active_flows(), 0);
+        assert_eq!(gro.stats().flushes_mismatch, 1);
+        assert_eq!(gro.stats().passthrough_packets, 1);
+
+        // Verify RFC 1071 0x0000 / 0xFFFF equivalence helper.
+        assert!(csums_match_rfc1071(0x0000, 0xFFFF));
+        assert!(csums_match_rfc1071(0xFFFF, 0x0000));
+        assert!(csums_match_rfc1071(0x1234, 0x1234));
+        assert!(!csums_match_rfc1071(0x1234, 0x1235));
+    }
+
+    #[test]
+    fn valid_flags_zero_and_needs_csum_coalesce_and_mixed_flags_flush() {
+        let a = vec![0x31u8; 300];
+        let b = vec![0x32u8; 300];
+        let ts: [u8; 12] = [1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 3];
+
+        // Two valid flags == 0 segments with TCP options coalesce into NEEDS_CSUM GSO_TCPV4.
+        let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).unwrap();
+        let zero_hdr = VirtioNetHdr::default();
+        let mut s1 = SegSpec::new(10, &a);
+        s1.tcp_opts = &ts;
+        let mut s2 = SegSpec::new(310, &b);
+        s2.tcp_opts = &ts;
+        s2.flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
+        assert!(gro.ingest(1, zero_hdr, &s1.build(), 0).is_empty());
+        let out = gro.ingest(1, zero_hdr, &s2.build(), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(out[0].hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(out[0].hdr.hdr_len, 52);
+        assert_eq!(out[0].hdr.csum_start, 20);
+        assert_eq!(out[0].hdr.csum_offset, TCP_CSUM_OFFSET);
+        assert_eq!(out[0].hdr.num_buffers, 1);
+        validate_with_io10_and_vg04(&out[0], EXT_MSS);
+
+        // Two NEEDS_CSUM segments coalesce; switching to flags == 0 flushes cleanly.
+        let needs_hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 40,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 1,
+        };
+        assert!(gro
+            .ingest(1, needs_hdr, &SegSpec::new(1000, &a).build(), 2)
+            .is_empty());
+        assert!(gro
+            .ingest(1, needs_hdr, &SegSpec::new(1300, &b).build(), 3)
+            .is_empty());
+        let mixed = gro.ingest(1, zero_hdr, &SegSpec::new(1600, &a).build(), 4);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].segment_count, 2);
+        assert_eq!(mixed[0].hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        validate_with_io10_and_vg04(&mixed[0], EXT_MSS);
     }
 
     #[test]
@@ -1774,5 +1928,276 @@ mod tests {
         assert_eq!(verify_tcp_payload_bytes(&out[1]), p2.as_slice());
         assert_eq!(gro.active_flows(), 0);
         assert_eq!(gro.stats().flushes_mismatch, 1);
+    }
+
+    #[test]
+    fn per_agent_flow_quota_prevents_cross_agent_eviction() {
+        let cfg = GroConfig {
+            max_flows: 4,
+            max_flows_per_agent: 2,
+            ..GroConfig::new(EXT_MSS)
+        };
+        let mut gro = GroTable::new(cfg).unwrap();
+        let p = vec![0x44u8; 64];
+
+        // Agent 2 holds one quiet flow.
+        let mut a2 = SegSpec::new(0, &p);
+        a2.src_port = 9000;
+        assert!(gro.ingest(2, plain_hdr(), &a2.build(), 10).is_empty());
+
+        // Agent 1 sprays 4 flows: after hitting its quota of 2, only Agent 1's own
+        // oldest flows are evicted; Agent 2's flow survives completely untouched.
+        for port in 1000u16..1004 {
+            let mut s = SegSpec::new(0, &p);
+            s.src_port = port;
+            let out = gro.ingest(1, plain_hdr(), &s.build(), 20 + u64::from(port));
+            if port >= 1002 {
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].agent_id, 1);
+                let evicted_port = u16::from_be_bytes([out[0].payload[20], out[0].payload[21]]);
+                assert_eq!(evicted_port, port - 2);
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+        assert_eq!(gro.active_flows(), 3);
+        assert_eq!(gro.stats().flushes_eviction, 2);
+
+        // Agent 3 fills the 4th global slot without evicting anyone.
+        let mut a3 = SegSpec::new(0, &p);
+        a3.src_port = 3000;
+        assert!(gro.ingest(3, plain_hdr(), &a3.build(), 2000).is_empty());
+        assert_eq!(gro.active_flows(), 4);
+
+        // Agent 4 arrives with global table full: heaviest agent (Agent 1, 2 flows)
+        // loses its oldest flow (port 1002), while Agents 2, 3, and 4 keep theirs.
+        let mut a4 = SegSpec::new(0, &p);
+        a4.src_port = 4000;
+        let out = gro.ingest(4, plain_hdr(), &a4.build(), 2001);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent_id, 1);
+        assert_eq!(
+            u16::from_be_bytes([out[0].payload[20], out[0].payload[21]]),
+            1002
+        );
+        assert_eq!(gro.flush_agent(2).len(), 1);
+        assert_eq!(gro.flush_agent(3).len(), 1);
+        assert_eq!(gro.flush_agent(4).len(), 1);
+        assert_eq!(gro.active_flows(), 1);
+    }
+
+    #[test]
+    fn max_age_timeout_flushes_trickled_flow() {
+        let cfg = GroConfig {
+            idle_timeout_ns: 1_000,
+            max_age_ns: 2_500,
+            ..GroConfig::new(EXT_MSS)
+        };
+        let mut gro = GroTable::new(cfg).unwrap();
+        let p = vec![0x55u8; 100];
+
+        // Arrive every 800 ns (< idle_timeout_ns = 1_000), refreshing last_ts_ns.
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(0, &p).build(), 0)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(100, &p).build(), 800)
+            .is_empty());
+        assert!(gro.flush_expired(1_500).is_empty()); // idle 700 < 1_000, age 1_500 < 2_500
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(200, &p).build(), 1_600)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(300, &p).build(), 2_400)
+            .is_empty());
+
+        // At t = 2_500: idle is only 100 ns, but age == max_age_ns == 2_500 -> flushes!
+        let exp = gro.flush_expired(2_500);
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0].segment_count, 4);
+        assert_eq!(gro.stats().flushes_timeout, 1);
+        validate_with_io10_and_vg04(&exp[0], EXT_MSS);
+
+        // Also test lazy max-age flush inside ingest() during continuous trickling.
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(400, &p).build(), 3_000)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(500, &p).build(), 3_800)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(600, &p).build(), 4_600)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(700, &p).build(), 5_400)
+            .is_empty());
+        let lazy = gro.ingest(1, plain_hdr(), &SegSpec::new(800, &p).build(), 5_500);
+        assert_eq!(lazy.len(), 1);
+        assert_eq!(lazy[0].segment_count, 4);
+        assert_eq!(gro.active_flows(), 1);
+        assert_eq!(gro.stats().flushes_timeout, 2);
+
+        // flush_expired emits in deterministic oldest-first order.
+        let mut f_late = SegSpec::new(0, &p);
+        f_late.src_port = 5002;
+        assert!(gro
+            .ingest(1, plain_hdr(), &f_late.build(), 5_600)
+            .is_empty());
+        let ordered = gro.flush_expired(10_000);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            u16::from_be_bytes([ordered[0].payload[20], ordered[0].payload[21]]),
+            SRC_PORT
+        );
+        assert_eq!(
+            u16::from_be_bytes([ordered[1].payload[20], ordered[1].payload[21]]),
+            5002
+        );
+    }
+
+    #[test]
+    fn max_segments_cap_flushes_cleanly() {
+        let cfg = GroConfig {
+            max_segments: 3,
+            ..GroConfig::new(EXT_MSS)
+        };
+        let mut gro = GroTable::new(cfg).unwrap();
+        let p = vec![0x66u8; 200];
+
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(0, &p).build(), 0)
+            .is_empty());
+        assert!(gro
+            .ingest(1, plain_hdr(), &SegSpec::new(200, &p).build(), 1)
+            .is_empty());
+        let out = gro.ingest(1, plain_hdr(), &SegSpec::new(400, &p).build(), 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].segment_count, 3);
+        assert_eq!(gro.active_flows(), 0);
+        assert_eq!(gro.stats().flushes_size_cap, 1);
+        validate_with_io10_and_vg04(&out[0], EXT_MSS);
+    }
+
+    #[test]
+    fn prng_roundtrip_gro_io10_vg04_io11() {
+        struct Xorshift64(u64);
+        impl Xorshift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+
+        let mut rng = Xorshift64(0x5EED_1013_CAFE_BABE);
+        let mut gro = GroTable::new(GroConfig {
+            max_flows: 8,
+            max_flows_per_agent: 4,
+            max_segments: 6,
+            idle_timeout_ns: 500,
+            max_age_ns: 1_500,
+            ..GroConfig::new(EXT_MSS)
+        })
+        .unwrap();
+
+        let eth = EthernetHdr::new([2; 6], [1; 6], ETH_TYPE_IPV4);
+        let ts_a: [u8; 12] = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+        let ts_b: [u8; 12] = [1, 1, 8, 10, 0, 0, 0, 3, 0, 0, 0, 2];
+        let mut next_seq = u32::MAX - 500; // exercise u32 wrap-around
+        let mut input_bytes: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+        let mut output_bytes: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+
+        let mut record_outputs = |pkts: Vec<GroPacket>| {
+            for pkt in pkts {
+                validate_with_io10_and_vg04(&pkt, EXT_MSS);
+                if pkt.is_coalesced() {
+                    let segs = segment_tcp_ipv4(eth, pkt.hdr, &pkt.payload).unwrap();
+                    assert_eq!(segs.len(), pkt.segment_count);
+                    for seg in segs {
+                        let tcp_off = VIRTIO_NET_HDR_LEN + 14 + 20;
+                        let opt_len = (usize::from(seg.bytes[tcp_off + 12] >> 4) * 4) - 20;
+                        let seq = u32::from_be_bytes(
+                            seg.bytes[tcp_off + 4..tcp_off + 8].try_into().unwrap(),
+                        );
+                        let flags = seg.bytes[tcp_off + 13];
+                        let data = seg.bytes[tcp_off + 20 + opt_len..].to_vec();
+                        output_bytes.push((seq, flags, data));
+                    }
+                } else {
+                    let tcp_off = 20;
+                    let tcp_len = usize::from(pkt.payload[tcp_off + 12] >> 4) * 4;
+                    let seq = u32::from_be_bytes(
+                        pkt.payload[tcp_off + 4..tcp_off + 8].try_into().unwrap(),
+                    );
+                    let flags = pkt.payload[tcp_off + 13];
+                    let data = pkt.payload[tcp_off + tcp_len..].to_vec();
+                    output_bytes.push((seq, flags, data));
+                }
+            }
+        };
+
+        let mut now_ns = 0u64;
+        for step in 0..120u64 {
+            now_ns += rng.next_u64() % 400;
+            let r = rng.next_u64();
+            let seg_len = match r % 5 {
+                0 => 128,
+                1..=3 => 512,
+                _ => 250,
+            };
+            let seq = match (r >> 8) % 10 {
+                0 => next_seq.wrapping_sub(seg_len as u32), // dup/retransmit
+                1 => next_seq.wrapping_add(64),             // gap
+                _ => next_seq,
+            };
+            let flags = match (r >> 16) % 12 {
+                0 => TCP_FLAG_ACK | TCP_FLAG_PSH,
+                1 => TCP_FLAG_FIN | TCP_FLAG_ACK,
+                _ => TCP_FLAG_ACK,
+            };
+            let opts: &[u8] = match (r >> 24) % 4 {
+                0 => &ts_a,
+                1 => &ts_b,
+                _ => &[],
+            };
+            let hdr = match (r >> 32) % 3 {
+                0 => VirtioNetHdr::default(),
+                _ => plain_hdr(),
+            };
+            let payload: Vec<u8> = (0..seg_len)
+                .map(|i| ((step as usize + i) & 0xFF) as u8)
+                .collect();
+            let mut spec = SegSpec::new(seq, &payload);
+            spec.flags = flags;
+            spec.tcp_opts = opts;
+            let raw = spec.build();
+
+            input_bytes.push((seq, flags, payload));
+            let emitted = gro.ingest(1, hdr, &raw, now_ns);
+            assert!(emitted.len() <= 2, "ingest must emit at most 2 packets");
+            record_outputs(emitted);
+            if seq == next_seq {
+                next_seq = next_seq.wrapping_add(seg_len as u32);
+            }
+            if step % 17 == 0 {
+                record_outputs(gro.flush_expired(now_ns));
+            }
+        }
+        record_outputs(gro.flush_all());
+
+        // Exact byte stream & sequence preservation across the entire randomized run.
+        assert_eq!(gro.active_flows(), 0);
+        let in_stream: Vec<u8> = input_bytes
+            .iter()
+            .flat_map(|(_, _, d)| d.iter().copied())
+            .collect();
+        let out_stream: Vec<u8> = output_bytes
+            .iter()
+            .flat_map(|(_, _, d)| d.iter().copied())
+            .collect();
+        assert_eq!(out_stream, in_stream);
     }
 }
