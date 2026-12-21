@@ -236,6 +236,7 @@ dependencies = [
  "frame-api",
  "frame-mock",
  "hv-abi",
+ "snapfs-core",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
+pub mod file_mmap;
+pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod page_fault;
 pub mod pipe;
@@ -45,7 +47,27 @@ pub use eventfd::{
 pub use fd_table::{
     FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
     FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_DIRECT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY,
+};
+pub use file_mmap::{
+    compute_fault_around_window, mmap_file, munmap_file, resolve_file_page_fault, FileCacheKey,
+    FileFaultOutcome, FileMmapBacking, FilePageCache, FilePageCacheStats, MmapArgs,
+    DEFAULT_FILE_PAGE_CACHE_CAPACITY, FAULT_AROUND_PAGES, SIGBUS,
+};
+pub use file_syscalls::{
+    compose_posix_mode, dir_entry_kind_to_dt, dirent64_reclen, encode_dirent64, sys_close_file,
+    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek, sys_mkdirat,
+    sys_openat, sys_pread64, sys_pread64_with_preempt, sys_pwrite64, sys_pwrite64_with_preempt,
+    sys_read_file, sys_read_file_with_preempt, sys_readv_file, sys_readv_file_with_preempt,
+    sys_renameat, sys_renameat2, sys_statx, sys_truncate, sys_unlinkat, sys_write_file,
+    sys_write_file_with_preempt, sys_writev_file, sys_writev_file_with_preempt, FsContext,
+    LinuxStat, Statx, StatxTimestamp, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
+    DIRENT64_HEADER_LEN, DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN, MAX_APPEND_STAGE_BYTES, MAX_IO_CHUNK,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, SEEK_CUR, SEEK_END, SEEK_SET, STATX_ATIME,
+    STATX_BASIC_STATS, STATX_BLOCKS, STATX_BTIME, STATX_CTIME, STATX_GID, STATX_INO, STATX_MODE,
+    STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_SIZE_BYTES, STATX_TYPE, STATX_UID, STAT_SIZE_BYTES,
+    S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use page_fault::{
