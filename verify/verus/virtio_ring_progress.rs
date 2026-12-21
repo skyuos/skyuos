@@ -1,61 +1,103 @@
 //! Verus ghost model, split-ring free-list progress, and no-lost-wakeup proofs
 //! (`VG41-verus-ring-progress`).
 //!
-//! Mirrors the pure Rust data structures, wrapping `u16` arithmetic, and
-//! `EVENT_IDX` memory-ordering protocol of:
+//! Model-level specification (correspondence to Rust source is by inspection,
+//! matching the `HV40`/`FS40` convention) of:
 //! - `crates/virtio-guest/src/split_ring.rs` (`VG01`, `VG02`)
 //! - `crates/virtio-guest/src/event_idx.rs` (`VG02`)
 //! - `crates/partition0-io/src/poll_sleep.rs` (`IO03`)
 //! - `docs/skyuos-design.md` §4.3 & §7.1 (five-step poll-to-sleep transition,
 //!   `DmaNotify`, `PollOrHalt`, and symmetric guest `used_event` halt re-check)
 //!
-//! What is proved (zero `assume` / `admit`):
-//! 1. **Split-ring free-list invariants & progress (`RingState`)**:
-//!    - Modular slot indexing `(idx & RING_MASK) == (idx % 256) < 256`.
-//!    - Conservation (`free_count + in_use_count == 256`, and
-//!      `free_count + in_flight_desc_count == 256` when all allocated descriptors
-//!      are in flight; `num_in_flight <= in_flight_desc_count <= in_use_count <= 256`).
-//!    - No duplicate descriptor indices anywhere on the intrusive free list or
-//!      across distinct active in-flight chains; every free descriptor is `< 256`
-//!      and not `in_use`; every non-`in_use` descriptor is in the free list.
-//!    - Exact preservation under `spec_new`, `spec_alloc_desc`, `spec_free_desc`,
-//!      `spec_push_avail` (arbitrary acyclic chain length `1..=256`), `spec_pop_used`
-//!      (rejecting hostile forward/backward `used.idx`, `id >= 256`, and unpublished
-//!      `id`), and `spec_reset`.
-//!    - Progress lemmas: non-empty free list always allows `alloc_desc`; a full
-//!      `alloc -> push_avail -> pop_used -> free` cycle restores all 256 free
-//!      descriptors; when `free_count == 0`, progress is always possible via
-//!      either `free_desc` or `pop_used`.
-//! 2. **Wrapping `u16` `EVENT_IDX` arithmetic & `VG02` saturation fix**:
+//! What is proved (zero `assume` / `admit` / `external_body` / `axiom`):
+//! 1. **Wrapping `u16` `EVENT_IDX` arithmetic & `VG02` saturation fix**:
+//!    - Modular slot masking `(idx & RING_MASK) == (idx % 256) < 256`.
 //!    - Exact characterization of `need_event(event_idx, new_idx, old_idx)` over
 //!      wrapping `u16` arithmetic, including `0xFFFF -> 0x0000` wrap-around.
 //!    - Soundness of `unchecked_avail_pushes` saturation at `FULL_IDX_WRAP = 65_536`:
 //!      for any `total_pushes > last_checked_pushes`, `saturated || need_event(...)`
-//!      is `true` whenever any pushed index modulo `65_536` matched `avail_event`
+//!      is `true` iff some pushed index modulo `65_536` matched `avail_event`
 //!      (and unconditionally `true` once `>= 65_536` pushes occurred).
-//! 3. **No-lost-wakeup protocol (x86-TSO store-buffered interleavings, §7.1)**:
+//!    - Batched-prefix corollary (`lemma_batched_prefix_still_notifies`): if a
+//!      device consumes a prefix and arms `avail_event = S` with `L <= S < new`,
+//!      `saturated || need_event(S, new, L)` still evaluates to `true`.
+//! 2. **Split-ring free-list invariants, chain ownership, and progress (`RingState`)**:
+//!    - Conservation (`free_count + count_true(in_use) == 256`, and
+//!      `num_in_flight <= count_true(in_flight) <= count_true(in_use) <= 256`).
+//!    - No duplicate descriptor indices anywhere on the intrusive LIFO free list or
+//!      across distinct active in-flight chains; every free descriptor is `< 256`
+//!      and not `in_use`; every non-`in_use` descriptor is in the free list.
+//!    - Preservation under `spec_new`, `spec_reset`, `spec_alloc_desc`,
+//!      `spec_free_desc`, `spec_write_desc`, `spec_push_avail` (arbitrary acyclic
+//!      chain length `1..=256`; chain errors collapsed to `DescriptorCycle`),
+//!      `spec_pop_used` (rejecting hostile forward/backward `used.idx`, `id >= 256`,
+//!      and unpublished `id`), and `spec_free_chain` (reverse LIFO freeing).
+//!    - Uniqueness of `valid_private_chain` for a given `head`
+//!      (`lemma_valid_private_chain_unique`).
+//!    - Progress lemmas: non-empty free list always allows `alloc_desc`; full
+//!      single-descriptor (`lemma_full_single_desc_cycle_progress`) and
+//!      two-descriptor chain (`lemma_full_two_desc_chain_cycle_progress`)
+//!      `alloc -> write_desc -> push_avail -> pop_used -> free_chain` cycles
+//!      restore `free_count` and `num_in_flight`; when `free_count == 0`, progress
+//!      is always possible via either `free_desc` or `pop_used`.
+//!    - Bridge lemma (`lemma_publish_bridges_to_guest_should_notify`) connecting
+//!      Part 2's `spec_publish_avail_and_should_notify` directly to Part 3's
+//!      `guest_should_notify`.
+//! 3. **No-lost-wakeup safety protocol (per-variable store-buffered model, §7.1)**:
 //!    - Models ALL interleavings of guest publish (`avail.ring` -> `MFENCE` ->
 //!      `avail.idx` -> `MFENCE` -> `avail_event` -> `DmaNotify`: atomic `fetch_or`
 //!      `pending_events`, `MFENCE`, read `poll_active`, send IPI if `0`),
 //!      nondeterministic store-buffer flushes, and the device's 5-step
 //!      poll-to-sleep transition (Step 1 atomic swap `pending_events`, Step 2
-//!      arm `avail_event` on every queue & clear `poll_active`, Step 3 `MFENCE`,
-//!      Step 4 re-check every queue's `avail.idx`, Step 5 `PollOrHalt` `CLI`
-//!      check / `STI; HLT`).
-//!    - Proves for **any** starting `u16` index (including wrap-around), **any**
-//!      stale `avail_event`, and **any** batch size `batch_len >= 1` (including
-//!      the single-descriptor case `batch_len == 1` and saturated `batch_len >= 65_536`)
-//!      that the worker **never** halts without an IPI wakeup, and that whenever
-//!      the device observes `avail.idx != last_seen` the `avail.ring` slot write
-//!      is already visible in coherent memory.
-//!    - Extends the no-lost-wakeup theorem to a multi-queue worker (`num_queues >= 1`)
-//!      where a single descriptor is published on any one queue while all others
-//!      stay idle.
-//!    - Proves the symmetric completion / `used_event` path (`recheck_used_event_before_halt`
-//!      vs. device `used.idx` publish + `MFENCE` + `used_event` check + `EV_VIRTIO_*`
-//!      injection) under store buffering.
-//!    - Includes an explicit unfenced counterexample showing a lost wakeup IS
-//!      reachable if the `MFENCE` store-load barriers are omitted.
+//!      arm `avail_event` & clear `poll_active`, Step 3 `MFENCE`, Step 4 re-check
+//!      `avail.idx`, Step 5 `PollOrHalt` `CLI` check / `STI; HLT`).
+//!    - Includes inductive reachability closure (`reachable_wakeup`,
+//!      `lemma_reachable_wakeup_inv`) and a positive witness trace reaching
+//!      `DHalted` with `ipi_sent == true` (`lemma_valid_halt_with_ipi_witness`).
+//!    - Proves safety: if the worker halts (`DHalted`), an IPI was sent
+//!      (`ipi_sent == true`), and if the device observes `avail.idx != base_avail`,
+//!      the `avail.ring` write is already visible in coherent memory.
+//! 4. **Multi-queue worker refinement (§7.1 Steps 2 & 4)**:
+//!    - Models a worker serving `num_queues >= 1` queues with explicit per-queue
+//!      Step 2a arming (`armed_q`) and Step 4 re-check (`rechecked_q`) loops,
+//!      proving `wakeup_inv(s.project_target())` inductively by simulation
+//!      (stuttering on non-target queues).
+//! 5. **Symmetric completion / `used_event` mirror (§7.1)**:
+//!    - Store-buffered `CompletionWakeupState` proving `lemma_completion_init_inv`,
+//!      `lemma_completion_step_preserves_inv`, and `lemma_completion_no_lost_wakeup`.
+//! 6. **Real unfenced counterexample trace**:
+//!    - Defines `unfenced_wakeup_step` (allowing `GReadAvailEvent` before
+//!      flushing `avail.idx` and `DStep4RecheckAvail` before flushing
+//!      `avail_event`/`poll_active`) and constructs a concrete multi-step trace
+//!      from `init_wakeup_state(0xFFFF, 0x0004, 1)` reaching
+//!      `GDone { notified: false }` AND `DHalted` with `!ipi_sent`.
+//!
+//! Explicit scope limits:
+//! - **One-shot transitions:** Parts 3–5 model a single guest publish and a
+//!   single poll-to-sleep attempt (no loop back from `DAwakeHandling`).
+//! - **Batch alignment:** `WakeupState.base_avail` assumes `dev_seen == last_avail_notified`
+//!   and models the batch as one `avail.idx` store, so the model matches the
+//!   real driver path strictly for `batch_len == 1` (the §4.3 plan requirement).
+//!   `batch_len >= 65_536` models `VG02`'s saturation counter across recycled
+//!   descriptors, not 65,536 simultaneously in-flight slots on a 256-slot ring.
+//!   The same alignment assumption applies to Part 5's `base_used` vs. batched
+//!   `unchecked_used_publications` in `device_ring.rs`.
+//! - **Single active notifier in Part 4:** One guest actively notifies on
+//!   `target_q`; all other queues remain idle (concurrent guests sharing
+//!   `pending_events`/`poll_active` are outside this one-shot invariant).
+//! - **Safety only:** Proves no halt without wake (`DHalted ==> ipi_sent` /
+//!   `agent_event_injected`), not liveness ("consumed with no further traffic").
+//! - **Part 5 assumptions:** Treats event injection as an unconditional wake of
+//!   a halted agent and omits `used.ring` payload visibility (since
+//!   `device_ring.rs` uses `fence(Release)` before `used.idx`).
+//! - **PSO-like store buffers:** Per-variable `_local`/`_mem` buffers are a
+//!   sound over-approximation of x86-TSO; consequently the `avail.ring`-to-`avail.idx`
+//!   `MFENCE` is required inside the model even though x86-TSO preserves store-store
+//!   order in hardware.
+//! - **Abstracted chain walks:** `spec_push_avail` validates `valid_private_chain`
+//!   as a ghost argument (collapsing chain errors to `DescriptorCycle`) and
+//!   `spec_pop_used` uses `active_chains[id]` rather than modeling the iterative
+//!   loop bodies of `walk_private_chain` / `pop_used`.
 
 use vstd::prelude::*;
 
@@ -291,6 +333,31 @@ pub proof fn lemma_wraparound_examples()
 {
 }
 
+/// Batched-prefix corollary (addressing `N x push_avail` followed by one
+/// `publish_avail_and_should_notify` with `last_avail_notified = L`): if the
+/// device consumes a prefix and arms `avail_event = (dev_seen % 65_536) as u16`
+/// for any `last_checked <= dev_seen < total_pushes`, the notification check
+/// still returns `true`.
+pub proof fn lemma_batched_prefix_still_notifies(
+    last_checked: nat,
+    dev_seen: nat,
+    total_pushes: nat,
+)
+    requires
+        last_checked <= dev_seen < total_pushes,
+    ensures
+        (total_pushes - last_checked >= FULL_IDX_WRAP as nat)
+            || need_event(
+                (dev_seen % 65_536) as u16,
+                (total_pushes % 65_536) as u16,
+                (last_checked % 65_536) as u16,
+            ),
+{
+    let ev: u16 = (dev_seen % 65_536) as u16;
+    assert(idx_mod_u16(dev_seen) == ev as nat);
+    lemma_saturated_check_never_drops_event(ev, last_checked, total_pushes);
+}
+
 // ---------------------------------------------------------------------------
 // Part 2: Split-ring free-list invariants, chain ownership, and progress
 // ---------------------------------------------------------------------------
@@ -497,7 +564,7 @@ proof fn lemma_set_chain_flags_spec(flags: Seq<bool>, chain: Seq<u16>, val: bool
     ensures
         set_chain_flags(flags, chain, val).len() == flags.len(),
         forall|i: int| 0 <= i < flags.len() ==>
-            set_chain_flags(flags, chain, val)[i]
+            (#[trigger] set_chain_flags(flags, chain, val)[i])
                 == (if chain.contains(i as u16) { val } else { flags[i] }),
     decreases chain.len(),
 {
@@ -514,7 +581,7 @@ proof fn lemma_set_chain_flags_spec(flags: Seq<bool>, chain: Seq<u16>, val: bool
         };
         lemma_set_chain_flags_spec(next_flags, tail, val);
         assert forall|i: int| 0 <= i < flags.len() implies
-            set_chain_flags(next_flags, tail, val)[i]
+            (#[trigger] set_chain_flags(next_flags, tail, val)[i])
                 == (if chain.contains(i as u16) { val } else { flags[i] })
         by {
             if i == head {
@@ -1205,7 +1272,9 @@ impl RingState {
                 assert(s2.active_chains.contains_key(head) && s2.active_chains[head].contains(i as u16));
             } else {
                 assert(self.in_flight[i]);
-                let h = choose|h: u16| self.active_chains.contains_key(h) && self.active_chains[h].contains(i as u16);
+                let h = choose|h: u16|
+                    #![trigger self.active_chains[h]]
+                    self.active_chains.contains_key(h) && self.active_chains[h].contains(i as u16);
                 assert(h != head);
                 assert(s2.active_chains.contains_key(h) && s2.active_chains[h].contains(i as u16));
             }
@@ -1416,6 +1485,7 @@ impl RingState {
                 assert(!self.in_flight[i]) by {
                     if self.in_flight[i] {
                         let h = choose|h: u16|
+                            #![trigger self.active_chains[h]]
                             self.active_chains.contains_key(h)
                                 && self.active_chains[h].contains(i as u16);
                         assert(self.published[h as int]);
@@ -1534,6 +1604,363 @@ impl RingState {
             );
             assert(s2.wf());
         }
+    }
+
+    /// Quiesced ring reset matching `SplitRing::reset`.
+    pub open spec fn spec_reset() -> RingState {
+        Self::spec_new()
+    }
+
+    /// Resetting any ring restores the full fresh-ring invariant.
+    pub proof fn lemma_reset_wf(_old: RingState)
+        ensures
+            Self::spec_reset().wf(),
+            Self::spec_reset().free_count == QUEUE_SIZE as nat,
+            count_true(Self::spec_reset().in_use) == 0,
+            Self::spec_reset().num_in_flight == 0,
+            Self::spec_reset().avail_idx == 0,
+            Self::spec_reset().last_avail_notified == 0,
+            Self::spec_reset().unchecked_avail_pushes == 0,
+            Self::spec_reset().last_used_idx == 0,
+    {
+        Self::lemma_new_wf();
+    }
+
+    /// Specification of `SplitRing::write_desc`'s shadow `chain_next` update.
+    pub open spec fn spec_write_desc(
+        self,
+        idx: u16,
+        has_next: bool,
+        next_idx: u16,
+    ) -> Result<RingState, RingError> {
+        let i = idx as int;
+        if i >= QUEUE_SIZE {
+            Err(RingError::InvalidDescriptorIndex)
+        } else if !self.in_use[i] {
+            Err(RingError::DescriptorNotInUse)
+        } else if self.in_flight[i] {
+            Err(RingError::DescriptorInFlight)
+        } else if has_next && (next_idx as int) >= QUEUE_SIZE {
+            Err(RingError::InvalidDescriptorIndex)
+        } else {
+            let link = if has_next { next_idx } else { CHAIN_END };
+            Ok(RingState {
+                chain_next: self.chain_next.update(i, link),
+                ..self
+            })
+        }
+    }
+
+    /// `write_desc` preserves `wf` because it rejects out-of-range, unallocated,
+    /// and in-flight descriptors, keeping every active chain's links unchanged.
+    pub proof fn lemma_write_desc_preserves_wf(
+        self,
+        idx: u16,
+        has_next: bool,
+        next_idx: u16,
+    )
+        requires
+            self.wf(),
+        ensures
+            match self.spec_write_desc(idx, has_next, next_idx) {
+                Err(RingError::InvalidDescriptorIndex) =>
+                    (idx as int) >= QUEUE_SIZE || (has_next && (next_idx as int) >= QUEUE_SIZE),
+                Err(RingError::DescriptorNotInUse) =>
+                    (idx as int) < QUEUE_SIZE && !self.in_use[idx as int],
+                Err(RingError::DescriptorInFlight) =>
+                    (idx as int) < QUEUE_SIZE && self.in_use[idx as int] && self.in_flight[idx as int],
+                Ok(s2) =>
+                    (idx as int) < QUEUE_SIZE
+                        && self.in_use[idx as int]
+                        && !self.in_flight[idx as int]
+                        && (!has_next || (next_idx as int) < QUEUE_SIZE)
+                        && s2.wf()
+                        && s2.chain_next[idx as int] == (if has_next { next_idx } else { CHAIN_END }),
+                _ => false,
+            },
+    {
+        let i = idx as int;
+        if i >= QUEUE_SIZE || !self.in_use[i] || self.in_flight[i]
+            || (has_next && (next_idx as int) >= QUEUE_SIZE)
+        {
+        } else {
+            let s2 = match self.spec_write_desc(idx, has_next, next_idx) {
+                Ok(x) => x,
+                Err(_) => self,
+            };
+            assert(s2.wf_chains()) by {
+                assert forall|h: u16| #![trigger s2.active_chains[h]]
+                    s2.active_chains.contains_key(h) implies ({
+                        let c = s2.active_chains[h];
+                        c.len() >= 1
+                            && c.len() <= QUEUE_SIZE
+                            && c[0] == h
+                            && c.no_duplicates()
+                            && (forall|p: int| 0 <= p < c.len() ==>
+                                (#[trigger] c[p] as int) < QUEUE_SIZE
+                                    && s2.in_flight[c[p] as int])
+                            && (forall|p: int| 0 <= p < (c.len() as int) - 1 ==>
+                                s2.chain_next[#[trigger] c[p] as int] == c[p + 1])
+                            && s2.chain_next[c[c.len() - 1] as int] == CHAIN_END
+                    })
+                by {
+                    assert(self.active_chains.contains_key(h));
+                    let c = self.active_chains[h];
+                    assert forall|p: int| 0 <= p < c.len() implies (#[trigger] c[p] as int) != i by {
+                        assert(self.in_flight[c[p] as int]);
+                    };
+                };
+            };
+            assert(s2.wf());
+        }
+    }
+
+    /// Determinism / uniqueness of `valid_private_chain`: two valid chains with
+    /// the same `head` follow the exact same `chain_next` pointers and terminate
+    /// at `CHAIN_END`, so they must be identical sequences.
+    pub proof fn lemma_valid_private_chain_unique(
+        self,
+        head: u16,
+        c1: Seq<u16>,
+        c2: Seq<u16>,
+    )
+        requires
+            self.valid_private_chain(head, c1),
+            self.valid_private_chain(head, c2),
+        ensures
+            c1 == c2,
+    {
+        let min_len = if c1.len() <= c2.len() { c1.len() } else { c2.len() };
+        lemma_chain_prefix_eq(self.chain_next, c1, c2, min_len as int);
+        if c1.len() != c2.len() {
+            let last = (min_len - 1) as int;
+            assert(c1[last] == c2[last]);
+            if c1.len() < c2.len() {
+                assert(self.chain_next[c1[last] as int] == CHAIN_END);
+                assert(self.chain_next[c2[last] as int] == c2[last + 1]);
+                assert((c2[last + 1] as int) < QUEUE_SIZE);
+                assert(false);
+            } else {
+                assert(self.chain_next[c2[last] as int] == CHAIN_END);
+                assert(self.chain_next[c1[last] as int] == c1[last + 1]);
+                assert((c1[last + 1] as int) < QUEUE_SIZE);
+                assert(false);
+            }
+        }
+        assert(c1 =~= c2);
+    }
+
+    /// Frees every descriptor in `chain` in reverse order (LIFO), matching
+    /// `SplitRing::free_chain`'s reverse loop so `chain[0]` ends up at `free_head`.
+    pub open spec fn spec_free_chain_rev(self, chain: Seq<u16>) -> Result<RingState, RingError>
+        decreases chain.len(),
+    {
+        if chain.len() == 0 {
+            Ok(self)
+        } else {
+            let last = chain[chain.len() - 1];
+            match self.spec_free_desc(last) {
+                Ok(s1) => s1.spec_free_chain_rev(chain.subrange(0, (chain.len() - 1) as int)),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// Specification of `SplitRing::free_chain` given a validated private chain.
+    pub open spec fn spec_free_chain(
+        self,
+        head: u16,
+        chain: Seq<u16>,
+    ) -> Result<(RingState, nat), RingError> {
+        if (head as int) >= QUEUE_SIZE {
+            Err(RingError::InvalidDescriptorIndex)
+        } else if !self.valid_private_chain(head, chain) {
+            Err(RingError::DoubleFree)
+        } else {
+            match self.spec_free_chain_rev(chain) {
+                Ok(s2) => Ok((s2, chain.len())),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// `spec_free_chain_rev` on any duplicate-free sequence of allocated,
+    /// non-in-flight descriptors preserves `wf`, frees all entries, increases
+    /// `free_count` by `chain.len()`, and leaves `chain[0]` at `free_head`.
+    proof fn lemma_free_chain_rev_preserves_wf(self, chain: Seq<u16>)
+        requires
+            self.wf(),
+            chain.no_duplicates(),
+            forall|p: int| 0 <= p < chain.len() ==>
+                (#[trigger] chain[p] as int) < QUEUE_SIZE
+                    && self.in_use[chain[p] as int]
+                    && !self.in_flight[chain[p] as int],
+        ensures
+            match self.spec_free_chain_rev(chain) {
+                Ok(s2) =>
+                    s2.wf()
+                        && s2.free_count == self.free_count + chain.len()
+                        && s2.num_in_flight == self.num_in_flight
+                        && s2.avail_idx == self.avail_idx
+                        && s2.last_used_idx == self.last_used_idx
+                        && (chain.len() > 0 ==> s2.free_head == chain[0]),
+                Err(_) => false,
+            },
+        decreases chain.len(),
+    {
+        if chain.len() == 0 {
+        } else {
+            let last_idx = (chain.len() - 1) as int;
+            let last = chain[last_idx];
+            let prefix = chain.subrange(0, last_idx);
+            self.lemma_free_desc_preserves_wf(last);
+            let s1 = match self.spec_free_desc(last) {
+                Ok(x) => x,
+                Err(_) => self,
+            };
+            assert(prefix.no_duplicates()) by {
+                assert forall|p: int, q: int| 0 <= p < q < prefix.len() implies prefix[p] != prefix[q] by {
+                    assert(prefix[p] == chain[p]);
+                    assert(prefix[q] == chain[q]);
+                };
+            };
+            assert forall|p: int| 0 <= p < prefix.len() implies
+                (#[trigger] prefix[p] as int) < QUEUE_SIZE
+                    && s1.in_use[prefix[p] as int]
+                    && !s1.in_flight[prefix[p] as int]
+            by {
+                assert(prefix[p] == chain[p]);
+                assert(chain[p] != last);
+            };
+            s1.lemma_free_chain_rev_preserves_wf(prefix);
+        }
+    }
+
+    /// `free_chain` preserves `wf`, restores `chain.len()` free descriptors,
+    /// and places `head` at the top of the LIFO free list.
+    pub proof fn lemma_free_chain_preserves_wf(self, head: u16, chain: Seq<u16>)
+        requires
+            self.wf(),
+            (head as int) < QUEUE_SIZE,
+            self.valid_private_chain(head, chain),
+        ensures
+            match self.spec_free_chain(head, chain) {
+                Ok((s2, freed)) =>
+                    freed == chain.len()
+                        && s2.wf()
+                        && s2.free_count == self.free_count + chain.len()
+                        && s2.free_head == head
+                        && s2.num_in_flight == self.num_in_flight
+                        && s2.avail_idx == self.avail_idx
+                        && s2.last_used_idx == self.last_used_idx,
+                Err(_) => false,
+            },
+    {
+        self.lemma_free_chain_rev_preserves_wf(chain);
+    }
+
+    /// Full two-descriptor chain lifecycle progress:
+    /// `alloc_desc -> alloc_desc -> write_desc(d0, true, d1) -> write_desc(d1, false, 0)`
+    /// `-> push_avail(d0, [d0, d1]) -> pop_used -> free_chain(d0, [d0, d1])`
+    /// succeeds, preserves `wf`, wraps `avail_idx` and `last_used_idx` by 1,
+    /// leaves `d0` at `free_head`, and restores `free_count` and `num_in_flight`.
+    #[verifier::spinoff_prover]
+    pub proof fn lemma_full_two_desc_chain_cycle_progress(self) -> (res: (RingState, u16, u16))
+        requires
+            self.wf(),
+            self.free_count >= 2,
+            self.num_in_flight < QUEUE_SIZE as nat,
+        ensures
+            res.0.wf(),
+            (res.1 as int) < QUEUE_SIZE,
+            (res.2 as int) < QUEUE_SIZE,
+            res.1 != res.2,
+            res.0.free_head == res.1,
+            res.0.free_count == self.free_count,
+            res.0.num_in_flight == self.num_in_flight,
+            res.0.avail_idx == wrapping_add_u16(self.avail_idx, 1),
+            res.0.last_used_idx == wrapping_add_u16(self.last_used_idx, 1),
+    {
+        self.lemma_alloc_desc_preserves_wf();
+        let (s1, d0) = match self.spec_alloc_desc() { Ok(p) => p, Err(_) => (self, 0u16) };
+        s1.lemma_alloc_desc_preserves_wf();
+        let (s2, d1) = match s1.spec_alloc_desc() { Ok(p) => p, Err(_) => (s1, 0u16) };
+        assert(d0 != d1) by {
+            assert(s1.in_use[d0 as int]);
+            assert(!s1.in_use[d1 as int]);
+        };
+        s2.lemma_write_desc_preserves_wf(d0, true, d1);
+        let s3 = match s2.spec_write_desc(d0, true, d1) { Ok(x) => x, Err(_) => s2 };
+        s3.lemma_write_desc_preserves_wf(d1, false, 0);
+        let s4 = match s3.spec_write_desc(d1, false, 0) { Ok(x) => x, Err(_) => s3 };
+        let chain = seq![d0, d1];
+        assert(s4.valid_private_chain(d0, chain)) by {
+            assert(chain[0] == d0);
+            assert(chain[1] == d1);
+            assert(s4.chain_next[d0 as int] == d1);
+            assert(s4.chain_next[d1 as int] == CHAIN_END);
+        };
+        s4.lemma_push_avail_preserves_wf(d0, chain);
+        let (s5, _new_avail) = match s4.spec_push_avail(d0, chain) {
+            Ok(p) => p,
+            Err(_) => (s4, 0u16),
+        };
+        let dev_used_idx = wrapping_add_u16(s5.last_used_idx, 1);
+        assert(wrapping_sub_u16(dev_used_idx, s5.last_used_idx) == 1) by (nonlinear_arith)
+            requires
+                dev_used_idx as nat == ((s5.last_used_idx as nat) + 1) % 65_536,
+                s5.last_used_idx < 65_536;
+        s5.lemma_pop_used_preserves_wf(dev_used_idx, d0 as u32);
+        let s6 = match s5.spec_pop_used(dev_used_idx, d0 as u32) {
+            Ok((x, _)) => x,
+            Err(_) => s5,
+        };
+        assert(s6.valid_private_chain(d0, chain)) by {
+            assert(chain[0] == d0);
+            assert(chain[1] == d1);
+            assert(s6.chain_next[d0 as int] == d1);
+            assert(s6.chain_next[d1 as int] == CHAIN_END);
+            assert(!s6.in_flight[d0 as int]);
+            assert(!s6.in_flight[d1 as int]) by {
+                assert(s5.active_chains[d0] == chain);
+                assert(chain.contains(d1));
+            };
+        };
+        s6.lemma_free_chain_preserves_wf(d0, chain);
+        let (s7, _freed) = match s6.spec_free_chain(d0, chain) {
+            Ok(p) => p,
+            Err(_) => (s6, 0nat),
+        };
+        (s7, d0, d1)
+    }
+}
+
+/// Helper: two chains sharing `head` and following `chain_next` agree on
+/// every index up to `n`.
+proof fn lemma_chain_prefix_eq(
+    chain_next: Seq<u16>,
+    c1: Seq<u16>,
+    c2: Seq<u16>,
+    n: int,
+)
+    requires
+        1 <= n,
+        n <= c1.len(),
+        n <= c2.len(),
+        c1[0] == c2[0],
+        forall|p: int| 0 <= p < (c1.len() as int) - 1 ==>
+            chain_next[#[trigger] c1[p] as int] == c1[p + 1],
+        forall|p: int| 0 <= p < (c2.len() as int) - 1 ==>
+            chain_next[#[trigger] c2[p] as int] == c2[p + 1],
+    ensures
+        forall|p: int| 0 <= p < n ==> c1[p] == c2[p],
+    decreases n,
+{
+    if n > 1 {
+        lemma_chain_prefix_eq(chain_next, c1, c2, n - 1);
+        assert(c1[n - 2] == c2[n - 2]);
+        assert(chain_next[c1[n - 2] as int] == c1[n - 1]);
+        assert(chain_next[c2[n - 2] as int] == c2[n - 1]);
     }
 }
 
@@ -1656,6 +2083,34 @@ pub proof fn lemma_armed_event_forces_notify(base_avail: u16, batch_len: nat)
     assert(old_g <= (base_avail as nat) < new_g);
     assert((old_g % 65_536) == (base_avail as nat));
     lemma_saturated_check_never_drops_event(base_avail, old_g, new_g);
+}
+
+/// Bridges Part 2 (`RingState::spec_publish_avail_and_should_notify`) directly
+/// to Part 3 (`guest_should_notify`): for any well-formed ring with at least
+/// one unchecked push, both notification predicates return the exact same boolean.
+pub proof fn lemma_publish_bridges_to_guest_should_notify(
+    ring: RingState,
+    avail_event: u16,
+)
+    requires
+        ring.wf(),
+        ring.unchecked_avail_pushes > 0,
+    ensures
+        ring.spec_publish_avail_and_should_notify(avail_event).1
+            == guest_should_notify(
+                avail_event,
+                ring.last_avail_notified,
+                (ring.total_pushes - ring.last_checked_pushes) as nat,
+            ),
+{
+    let span: nat = (ring.total_pushes - ring.last_checked_pushes) as nat;
+    assert((ring.unchecked_avail_pushes >= FULL_IDX_WRAP) == (span >= FULL_IDX_WRAP as nat));
+    assert(ring.avail_idx == (((ring.last_avail_notified as nat) + span) % 65_536) as u16)
+        by (nonlinear_arith)
+        requires
+            ring.avail_idx == (ring.total_pushes % 65_536) as u16,
+            ring.last_avail_notified == (ring.last_checked_pushes % 65_536) as u16,
+            ring.total_pushes == ring.last_checked_pushes + span;
 }
 
 /// Initial state for any wrapping `base_avail: u16`, any (arbitrarily stale)
@@ -2833,27 +3288,232 @@ pub proof fn lemma_completion_no_lost_wakeup(s: CompletionWakeupState)
 }
 
 // ---------------------------------------------------------------------------
-// Part 6: Negative sanity check — omitting `MFENCE` allows a lost wakeup
+// Part 6: Reachability closure, positive witness, and real unfenced trace
 // ---------------------------------------------------------------------------
 
-/// Demonstrates that without the `MFENCE` store-load barriers, an x86-TSO
-/// execution can leave a single published descriptor with BOTH the guest
-/// suppressing the doorbell (`avail_event` read stale) AND the device halting
-/// (`avail.idx` read stale).
-pub proof fn lemma_unfenced_counterexample_loses_wakeup()
-    ensures
-        ({
-            let base: u16 = 0xFFFF;
-            let stale_event: u16 = 0x0004;
-            let new_avail: u16 = wrapping_add_u16(base, 1);
-            // Guest buffers `avail.idx = 0`, reads stale `avail_event = 4` (no notify).
-            let guest_notifies = guest_should_notify(stale_event, base, 1);
-            // Device buffers `avail_event = 0xFFFF`, reads stale `avail.idx = 0xFFFF` (halts).
-            let dev_sees_work = base != base;
-            new_avail == 0x0000 && !guest_notifies && !dev_sees_work
-        }),
+/// `n`-step reachability under the fenced `wakeup_step` relation.
+pub open spec fn reachable_wakeup_in(
+    s0: WakeupState,
+    s: WakeupState,
+    steps: nat,
+) -> bool
+    decreases steps,
 {
+    if steps == 0 {
+        s == s0
+    } else {
+        exists|mid: WakeupState, act: WakeupAction|
+            reachable_wakeup_in(s0, mid, (steps - 1) as nat)
+                && #[trigger] wakeup_step(mid, act, s)
+    }
+}
+
+/// Inductive closure: every state reachable in any finite number of fenced
+/// `wakeup_step` transitions from `init_wakeup_state` satisfies `wakeup_inv`.
+pub proof fn lemma_reachable_wakeup_inv(
+    base_avail: u16,
+    init_avail_event: u16,
+    batch_len: nat,
+    s: WakeupState,
+    steps: nat,
+)
+    requires
+        batch_len >= 1,
+        reachable_wakeup_in(
+            init_wakeup_state(base_avail, init_avail_event, batch_len),
+            s,
+            steps,
+        ),
+    ensures
+        wakeup_inv(s),
+    decreases steps,
+{
+    let s0 = init_wakeup_state(base_avail, init_avail_event, batch_len);
+    if steps == 0 {
+        lemma_wakeup_init_inv(base_avail, init_avail_event, batch_len);
+    } else {
+        let (mid, act): (WakeupState, WakeupAction) = choose|mid: WakeupState, act: WakeupAction|
+            reachable_wakeup_in(s0, mid, (steps - 1) as nat)
+                && #[trigger] wakeup_step(mid, act, s);
+        lemma_reachable_wakeup_inv(base_avail, init_avail_event, batch_len, mid, (steps - 1) as nat);
+        lemma_wakeup_step_preserves_inv(mid, act, s);
+    }
+}
+
+/// Positive reachability witness: exhibits a valid fenced execution from
+/// `init_wakeup_state(0xFFFF, 0x0004, 1)` reaching `DHalted` with `ipi_sent == true`
+/// (and `GDone { notified: true }`), proving `DHalted` is genuinely reachable.
+pub proof fn lemma_valid_halt_with_ipi_witness() -> (s_end: WakeupState)
+    ensures
+        reachable_wakeup_in(init_wakeup_state(0xFFFF, 0x0004, 1), s_end, 13),
+        s_end.d_pc == DevPc::DHalted,
+        s_end.g_pc == (GuestPc::GDone { notified: true }),
+        s_end.ipi_sent,
+        wakeup_inv(s_end),
+{
+    let s0 = init_wakeup_state(0xFFFF, 0x0004, 1);
+    let s1 = WakeupState { d_pc: DevPc::D1TookPending, pending_events_mem: false, ..s0 };
+    let s2 = WakeupState { d_pc: DevPc::D2ArmedAvailEvent, avail_event_local: 0xFFFF, ..s1 };
+    let s3 = WakeupState { d_pc: DevPc::D3ClearedPollActive, poll_active_local: false, ..s2 };
+    let s4 = WakeupState {
+        d_pc: DevPc::D4Fenced,
+        avail_event_mem: 0xFFFF,
+        poll_active_mem: false,
+        ..s3
+    };
+    let s5 = WakeupState { d_pc: DevPc::D5RecheckedEmpty, ..s4 };
+    let s6 = WakeupState { d_pc: DevPc::DHalted, ..s5 };
+    let s7 = WakeupState { g_pc: GuestPc::G1RingWritten, ring_slot_local: true, ..s6 };
+    let s8 = WakeupState { g_pc: GuestPc::G2RingFenced, ring_slot_mem: true, ..s7 };
+    let s9 = WakeupState { g_pc: GuestPc::G3AvailWritten, avail_idx_local: 0x0000, ..s8 };
+    let s10 = WakeupState { g_pc: GuestPc::G4AvailFenced, avail_idx_mem: 0x0000, ..s9 };
+    let s11 = WakeupState { g_pc: GuestPc::G5NotifySetPending, ..s10 };
+    let s12 = WakeupState { g_pc: GuestPc::G6NotifyFenced, pending_events_mem: true, ..s11 };
+    let s13 = WakeupState { g_pc: GuestPc::GDone { notified: true }, ipi_sent: true, ..s12 };
+
+    assert(s0.new_avail == 0x0000);
+    assert(reachable_wakeup_in(s0, s0, 0));
+    assert(wakeup_step(s0, WakeupAction::DStep1TakePending, s1));
+    assert(reachable_wakeup_in(s0, s1, 1));
+    assert(wakeup_step(s1, WakeupAction::DStep2aArmAvailEvent, s2));
+    assert(reachable_wakeup_in(s0, s2, 2));
+    assert(wakeup_step(s2, WakeupAction::DStep2bClearPollActive, s3));
+    assert(reachable_wakeup_in(s0, s3, 3));
+    assert(wakeup_step(s3, WakeupAction::DStep3Fence, s4));
+    assert(reachable_wakeup_in(s0, s4, 4));
+    assert(wakeup_step(s4, WakeupAction::DStep4RecheckAvail, s5));
+    assert(reachable_wakeup_in(s0, s5, 5));
+    assert(wakeup_step(s5, WakeupAction::DStep5PollOrHalt, s6));
+    assert(reachable_wakeup_in(s0, s6, 6));
+    assert(wakeup_step(s6, WakeupAction::GWriteRing, s7));
+    assert(reachable_wakeup_in(s0, s7, 7));
+    assert(wakeup_step(s7, WakeupAction::GFenceRing, s8));
+    assert(reachable_wakeup_in(s0, s8, 8));
+    assert(wakeup_step(s8, WakeupAction::GWriteAvail, s9));
+    assert(reachable_wakeup_in(s0, s9, 9));
+    assert(wakeup_step(s9, WakeupAction::GFenceAvail, s10));
+    assert(reachable_wakeup_in(s0, s10, 10));
+    lemma_need_event_single_step(0xFFFF, 0xFFFF);
+    assert(wakeup_step(s10, WakeupAction::GReadAvailEvent, s11));
+    assert(reachable_wakeup_in(s0, s11, 11));
+    assert(wakeup_step(s11, WakeupAction::GNotifySetPending, s12));
+    assert(reachable_wakeup_in(s0, s12, 12));
+    assert(wakeup_step(s12, WakeupAction::GNotifyFenceAndReadPoll, s13));
+    assert(reachable_wakeup_in(s0, s13, 13));
+    lemma_reachable_wakeup_inv(0xFFFF, 0x0004, 1, s13, 13);
+    s13
+}
+
+/// Unfenced transition relation obtained by omitting the two store-load
+/// `MFENCE` steps:
+/// - Guest may execute `GReadAvailEvent` directly from `G3AvailWritten` (without
+///   flushing `avail_idx_local` to `avail_idx_mem`).
+/// - Device may execute `DStep4RecheckAvail` directly from `D3ClearedPollActive`
+///   (without flushing `avail_event_local`/`poll_active_local` to memory).
+pub open spec fn unfenced_wakeup_step(
+    s: WakeupState,
+    act: WakeupAction,
+    s2: WakeupState,
+) -> bool {
+    match act {
+        WakeupAction::GReadAvailEvent =>
+            (s.g_pc == GuestPc::G3AvailWritten || s.g_pc == GuestPc::G4AvailFenced)
+                && s2 == (WakeupState {
+                    g_pc: if guest_should_notify(s.avail_event_mem, s.base_avail, s.batch_len) {
+                        GuestPc::G5NotifySetPending
+                    } else {
+                        GuestPc::GDone { notified: false }
+                    },
+                    ..s
+                }),
+        WakeupAction::DStep4RecheckAvail =>
+            (s.d_pc == DevPc::D3ClearedPollActive || s.d_pc == DevPc::D4Fenced)
+                && (if s.avail_idx_mem != s.base_avail {
+                    s2 == (WakeupState {
+                        d_pc: DevPc::DAwakeHandling,
+                        poll_active_local: true,
+                        poll_active_mem: true,
+                        dev_saw_new_avail: true,
+                        ring_data_visible_on_obs: s.ring_slot_mem,
+                        ..s
+                    })
+                } else {
+                    s2 == (WakeupState {
+                        d_pc: DevPc::D5RecheckedEmpty,
+                        ..s
+                    })
+                }),
+        other => wakeup_step(s, other, s2),
+    }
+}
+
+/// `n`-step reachability under the unfenced transition relation.
+pub open spec fn reachable_unfenced_in(
+    s0: WakeupState,
+    s: WakeupState,
+    steps: nat,
+) -> bool
+    decreases steps,
+{
+    if steps == 0 {
+        s == s0
+    } else {
+        exists|mid: WakeupState, act: WakeupAction|
+            reachable_unfenced_in(s0, mid, (steps - 1) as nat)
+                && #[trigger] unfenced_wakeup_step(mid, act, s)
+    }
+}
+
+/// Concrete counterexample trace proving the `MFENCE` store-load barriers are
+/// essential: under `unfenced_wakeup_step`, starting from
+/// `init_wakeup_state(0xFFFF, 0x0004, 1)` reaches a terminal lost-wakeup state
+/// where the guest suppressed the doorbell (`GDone { notified: false }`,
+/// `!ipi_sent`) AND the device halted (`DHalted`), with the new descriptor
+/// sitting in the guest's store buffer (`avail_idx_local == 0x0000`).
+pub proof fn lemma_unfenced_counterexample_loses_wakeup() -> (s_lost: WakeupState)
+    ensures
+        reachable_unfenced_in(init_wakeup_state(0xFFFF, 0x0004, 1), s_lost, 9),
+        s_lost.g_pc == (GuestPc::GDone { notified: false }),
+        s_lost.d_pc == DevPc::DHalted,
+        !s_lost.ipi_sent,
+        s_lost.avail_idx_local == 0x0000,
+        !wakeup_inv(s_lost),
+{
+    let s0 = init_wakeup_state(0xFFFF, 0x0004, 1);
+    let s1 = WakeupState { g_pc: GuestPc::G1RingWritten, ring_slot_local: true, ..s0 };
+    let s2 = WakeupState { g_pc: GuestPc::G2RingFenced, ring_slot_mem: true, ..s1 };
+    let s3 = WakeupState { g_pc: GuestPc::G3AvailWritten, avail_idx_local: 0x0000, ..s2 };
+    let s4 = WakeupState { d_pc: DevPc::D1TookPending, pending_events_mem: false, ..s3 };
+    let s5 = WakeupState { d_pc: DevPc::D2ArmedAvailEvent, avail_event_local: 0xFFFF, ..s4 };
+    let s6 = WakeupState { d_pc: DevPc::D3ClearedPollActive, poll_active_local: false, ..s5 };
+    // Unfenced guest reads stale `avail_event_mem == 0x0004` and suppresses doorbell!
+    let s7 = WakeupState { g_pc: GuestPc::GDone { notified: false }, ..s6 };
+    // Unfenced device reads stale `avail_idx_mem == 0xFFFF` and proceeds to halt!
+    let s8 = WakeupState { d_pc: DevPc::D5RecheckedEmpty, ..s7 };
+    let s9 = WakeupState { d_pc: DevPc::DHalted, ..s8 };
+
+    assert(s0.new_avail == 0x0000);
+    assert(reachable_unfenced_in(s0, s0, 0));
+    assert(unfenced_wakeup_step(s0, WakeupAction::GWriteRing, s1));
+    assert(reachable_unfenced_in(s0, s1, 1));
+    assert(unfenced_wakeup_step(s1, WakeupAction::GFenceRing, s2));
+    assert(reachable_unfenced_in(s0, s2, 2));
+    assert(unfenced_wakeup_step(s2, WakeupAction::GWriteAvail, s3));
+    assert(reachable_unfenced_in(s0, s3, 3));
+    assert(unfenced_wakeup_step(s3, WakeupAction::DStep1TakePending, s4));
+    assert(reachable_unfenced_in(s0, s4, 4));
+    assert(unfenced_wakeup_step(s4, WakeupAction::DStep2aArmAvailEvent, s5));
+    assert(reachable_unfenced_in(s0, s5, 5));
+    assert(unfenced_wakeup_step(s5, WakeupAction::DStep2bClearPollActive, s6));
+    assert(reachable_unfenced_in(s0, s6, 6));
     lemma_need_event_single_step(0x0004, 0xFFFF);
+    assert(unfenced_wakeup_step(s6, WakeupAction::GReadAvailEvent, s7));
+    assert(reachable_unfenced_in(s0, s7, 7));
+    assert(unfenced_wakeup_step(s7, WakeupAction::DStep4RecheckAvail, s8));
+    assert(reachable_unfenced_in(s0, s8, 8));
+    assert(unfenced_wakeup_step(s8, WakeupAction::DStep5PollOrHalt, s9));
+    assert(reachable_unfenced_in(s0, s9, 9));
+    s9
 }
 
 } // verus!
