@@ -553,10 +553,17 @@ impl<A: IcrAccess + ?Sized> EventIpiSender for LapicEventIpiSender<'_, A> {
 /// - Publishes `event_mask` into `target_shared` (delegating to `HV15`'s
 ///   [`inject_guest_event`] when `target_scheduler` is supplied), executes a
 ///   `SeqCst` fence, and checks `!evt_masked` and `active_users`.
-/// - If `event_mask != 0`, target events are unmasked, and `target_partition` is
-///   actively executing a user ASID on `target_core_id`:
+/// - If `event_mask != 0` and either (`!evt_masked` and `target_partition` is
+///   actively executing a user ASID on `target_core_id`) or `target_partition`
+///   is halted in `PollOrHalt`:
 ///   - sets the same-core local-interrupt flag when `target_core_id == caller_core_id`, or
 ///   - invokes `ipi_sender.send_event_ipi(target_core_id)` across cores.
+///
+/// Once `event_mask` is published into `target_shared.pending_events`, an IPI
+/// delivery error returns `Ok` with `ipi_sent = false` so callers inspecting
+/// [`InjectEventOutcome::ipi_sent`] know whether delivery succeeded without
+/// mistaking the error for an unpublished event (compare `handle_snap_commit_ack`,
+/// which rolls back its slot bit and returns `Err`).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_inject_agent_event<S, I>(
     map: &StaticPartitionMap,
@@ -736,6 +743,35 @@ impl SnapAckQueue {
         Ok((prev_slots & slot_bit) == 0)
     }
 
+    /// Atomically rolls back `ack_dma_off`'s slot bit after a failed doorbell IPI.
+    ///
+    /// Returns `true` iff the slot bit was still set when rolled back (meaning
+    /// Partition 0 has not consumed it yet and the caller should return `Err` so
+    /// the agent retries), or `false` if Partition 0 already raced and consumed it.
+    pub fn rollback_slot(&self, partition_id: u16, ack_dma_off: u32) -> bool {
+        if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
+            return false;
+        }
+        let Ok(off) = validate_snap_ack_dma_off(ack_dma_off) else {
+            return false;
+        };
+        let slot_idx = (off - SNAP_CTRL_G2P_DATA.offset) / SNAP_CTRL_G2P_SLOT_SIZE;
+        let slot_bit = 1u32 << slot_idx;
+        let agent_idx = usize::from(partition_id - 1);
+
+        let prev = self.agent_slots[agent_idx].fetch_and(!slot_bit, Ordering::AcqRel);
+        if (prev & !slot_bit) == 0 {
+            self.pending_agents
+                .fetch_and(!(1u64 << agent_idx), Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            if self.agent_slots[agent_idx].load(Ordering::Acquire) != 0 {
+                self.pending_agents
+                    .fetch_or(1u64 << agent_idx, Ordering::Release);
+            }
+        }
+        (prev & slot_bit) != 0
+    }
+
     /// Compatibility helper recording a [`SnapCommitAckNotice`] into the
     /// per-agent bitmap; returns `false` only for invalid agent/offset inputs.
     #[must_use]
@@ -831,7 +867,7 @@ impl SnapAckQueue {
     /// Returns `true` when no `(agent, slot)` bits are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending_agents.load(Ordering::Acquire) == 0 && self.len() == 0
+        self.len() == 0
     }
 
     /// Clears all pending agent/slot bits (for quiesced resets/tests).
@@ -895,8 +931,12 @@ pub struct SnapCommitAckOutcome {
 /// 5. **Only on a `0 -> 1` transition of that specific slot bit**, raises
 ///    [`P0_EV_SNAP_ACK`] on the serving worker's `VcpuSharedState` using
 ///    `raise_events_and_check_poll_active` and sends a doorbell IPI iff `poll_active == 0`.
-///    Once published in the bitmap, returns `Ok` even if sending the IPI fails
-///    (`ipi_sent = false`) so callers never duplicate retries.
+///    If `send_doorbell_ipi` fails, atomically rolls back the slot bit:
+///    - if the bit was still set (Partition 0 had not consumed it yet), returns
+///      `Err(ipi_err)` so the agent's `renotify_snapshot_commit` can retry cleanly
+///      (`0 -> 1` + fresh IPI);
+///    - if Partition 0 already raced and consumed the bit, returns `Ok` with
+///      `ipi_sent = false` (zero lost ack, zero duplicate).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_snap_commit_ack<S, R, I>(
     map: &StaticPartitionMap,
@@ -936,8 +976,17 @@ where
     let ipi_sent = if slot_became_pending {
         let worker_polling = shared.raise_events_and_check_poll_active(P0_EV_SNAP_ACK);
         if !worker_polling {
-            // Slot bit and P0_EV_SNAP_ACK are already published; never return Err after side effect.
-            ipi_sender.send_doorbell_ipi(route.target_core_id).is_ok()
+            if let Err(ipi_err) = ipi_sender.send_doorbell_ipi(route.target_core_id) {
+                // Roll back so the caller sees the error and `renotify_snapshot_commit`
+                // can retry a fresh `0 -> 1` transition; if P0 already consumed the bit,
+                // return `Ok` (zero lost ack, zero duplicate).
+                if queue.rollback_slot(caller_partition_id, ack_dma_off) {
+                    return Err(ipi_err.into());
+                }
+                false
+            } else {
+                true
+            }
         } else {
             false
         }
@@ -992,6 +1041,12 @@ pub const fn encode_snap_ack_notice_le(notice: SnapCommitAckNotice) -> [u8; SNAP
 }
 
 /// Handles `P0Call::PollSnapCommitAcks { out_gpa, cap }` for Partition 0.
+///
+/// **Drain contract:** `P0_EV_SNAP_ACK` is edge-triggered per slot bit, and
+/// notices are synthesized from per-agent bitmaps in deterministic
+/// `(partition_id, slot_idx)` order (not FIFO). Partition 0 must loop
+/// `PollSnapCommitAcks` until `count < cap` before sleeping so every pending
+/// slot is drained.
 ///
 /// Enforces `out_gpa >= p0_rodata_end` (matching `P0ProtLayout::rodata_end`) so
 /// hypervisor writes can never target measured Partition 0 `.text` or `.rodata`.
@@ -1284,6 +1339,11 @@ impl<H: HaltCpuBackend + ?Sized, S: SharedStateOps + ?Sized> HaltCpuBackend
     }
 
     fn sti_hlt_cli(&mut self) {
+        // Partition 0 workers share slot 0 and halted[0] is never read by InjectAgentEvent.
+        if self.partition_id == 0 {
+            self.inner.sti_hlt_cli();
+            return;
+        }
         struct ClearHaltedGuard<'g> {
             tracker: &'g ActiveUserTracker,
             partition_id: u16,
@@ -2834,7 +2894,8 @@ mod tests {
         assert!(!out_err.ipi_sent);
         assert_eq!(a1.load_pending_events(Ordering::Acquire), EV_VIRTIO_NET);
 
-        // 5. Same for handle_snap_commit_ack: returns Ok with ipi_sent = false and keeps slot bit.
+        // 5. handle_snap_commit_ack rolls back the slot bit and returns Err on IPI
+        //    failure so `renotify_snapshot_commit` can retry cleanly.
         let w0 = AtomicVcpuSharedState::new();
         let w1 = AtomicVcpuSharedState::new();
         let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
@@ -2843,7 +2904,7 @@ mod tests {
         let slot0 = SNAP_CTRL_G2P_DATA.offset;
         arena.write_at(slot0, &SnapAck::skipped([0; 16]).encode().unwrap());
         let mut failing_db_ipi = FailingDoorbellIpi;
-        let ack_out = handle_snap_commit_ack(
+        let err = handle_snap_commit_ack(
             &map,
             1,
             slot0 as u32,
@@ -2852,10 +2913,109 @@ mod tests {
             &worker_shared,
             &mut failing_db_ipi,
         )
+        .unwrap_err();
+        assert_eq!(HvStatus::from(err), HvStatus::Eio);
+        assert!(queues.queue(0).unwrap().is_empty());
+
+        // 6. Partition 0 HaltedTrackingCpu skips halted[0] tracking completely.
+        let mut p0_halt_called = false;
+        let mut inner = FlagHalt(&mut p0_halt_called);
+        let mut tracked_p0 = HaltedTrackingCpu {
+            inner: &mut inner,
+            tracker: &active,
+            shared: &w0,
+            partition_id: 0,
+        };
+        tracked_p0.sti_hlt_cli();
+        assert!(p0_halt_called);
+        assert!(!active.is_halted(0));
+    }
+
+    #[test]
+    fn snap_commit_ack_ipi_failure_rolls_back_for_renotify_and_handles_consumed_race() {
+        let map = test_map_two_agents();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let queues = SnapAckQueueTable::new();
+        let q0 = queues.queue(0).unwrap();
+        let mut arena = MockArena::new();
+        let slot0 = SNAP_CTRL_G2P_DATA.offset;
+        arena.write_at(slot0, &SnapAck::skipped([0x44; 16]).encode().unwrap());
+
+        // 1. Failing doorbell IPI rolls back slot bit and returns Err(Eio).
+        let mut failing_ipi = FailingDoorbellIpi;
+        let err = handle_snap_commit_ack(
+            &map,
+            1,
+            slot0 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut failing_ipi,
+        )
+        .unwrap_err();
+        assert_eq!(HvStatus::from(err), HvStatus::Eio);
+        assert_eq!(q0.len(), 0);
+        assert!(q0.is_empty());
+
+        // 2. Subsequent re-notify with a healthy sender triggers 0 -> 1, sends 1 IPI,
+        //    and P0 polls the slot cleanly.
+        let mut healthy_ipi = MockDoorbellIpi(Vec::new());
+        let retry_out = handle_snap_commit_ack(
+            &map,
+            1,
+            slot0 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut healthy_ipi,
+        )
         .unwrap();
-        assert!(!ack_out.ipi_sent);
-        assert_eq!(queues.queue(0).unwrap().len(), 1);
-        assert_eq!(w0.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+        assert!(retry_out.ipi_sent);
+        assert_eq!(healthy_ipi.0, vec![0]);
+        assert_eq!(q0.len(), 1);
+        let mut p0_mem = MockP0Mem::new(4096);
+        assert_eq!(
+            handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 0x100, 4, &queues, &mut p0_mem)
+                .unwrap(),
+            1
+        );
+        assert!(q0.is_empty());
+
+        // 3. Race: P0 consumes the slot bit while send_doorbell_ipi is failing.
+        //    rollback_slot observes bit already cleared and handle_snap_commit_ack returns Ok(false).
+        struct ConsumeAndFailIpi<'a> {
+            queue: &'a SnapAckQueue,
+            slot_off: u32,
+        }
+        impl DoorbellIpiSender for ConsumeAndFailIpi<'_> {
+            fn send_doorbell_ipi(&mut self, _target_core_id: u16) -> Result<(), DmaNotifyError> {
+                let notice = SnapCommitAckNotice {
+                    partition_id: 1,
+                    reserved: 0,
+                    ack_dma_off: self.slot_off,
+                };
+                assert_eq!(self.queue.consume_notices(&[notice]), 1);
+                Err(DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout))
+            }
+        }
+        let mut racing_ipi = ConsumeAndFailIpi {
+            queue: q0,
+            slot_off: slot0 as u32,
+        };
+        let raced = handle_snap_commit_ack(
+            &map,
+            1,
+            slot0 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut racing_ipi,
+        )
+        .unwrap();
+        assert!(!raced.ipi_sent);
+        assert!(q0.is_empty());
     }
 
     #[cfg(feature = "test-console")]
