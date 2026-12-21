@@ -21,12 +21,15 @@
 //!   limiting, expiry, and strict anti-spoofing (unicast destination, L2/ARP
 //!   sender MAC equality, non-multicast/non-zero sender MAC, exact gateway IP
 //!   match, and reply-only-when-awaiting-request policy).
-//! - **Fail-closed egress filter (§8):** Rejects spoofed source IP
-//!   (`!= 10.0.2.2`), cross-agent/guest-subnet/hairpin destinations, cloud
-//!   metadata (`169.254.169.254/32`), explicit deny rules, and—unless matched
-//!   by an explicit allow rule—default-denies link-local (`169.254.0.0/16`),
-//!   loopback (`127.0.0.0/8`), RFC 1918 / CGNAT private ranges, multicast,
-//!   broadcast, and reserved prefixes. Defaults to strict allow-list-only mode
+//! - **Fail-closed egress filter (§8):** Unconditionally blocks (even under
+//!   `allow 0.0.0.0/0`) spoofed source IP (`!= 10.0.2.2`), cross-agent /
+//!   guest-subnet / hairpin destinations, cloud metadata (`169.254.169.254/32`),
+//!   Azure WireServer (`168.63.129.16/32`), all link-local (`169.254.0.0/16`),
+//!   loopback (`127.0.0.0/8`), multicast (`224.0.0.0/4`), limited broadcast
+//!   (`255.255.255.255/32`), unspecified (`0.0.0.0/8`), reserved `240.0.0.0/4`,
+//!   and explicit deny rules; default-denies (overridable via scoped
+//!   `allow_rules`) RFC 1918 / CGNAT / IETF / benchmark / TEST-NET / 6to4 relay
+//!   ranges. Defaults to strict allow-list-only mode
 //!   (`default_allow_public = false`); [`EgressPolicy::public_internet_only`]
 //!   enables public internet egress while retaining all reserved/metadata/
 //!   cross-agent blocks.
@@ -118,8 +121,11 @@ pub const DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
 /// Default NAPT idle timeout for ICMP Echo flows in nanoseconds (30 seconds).
 pub const DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS: u64 = 30_000_000_000;
 
-/// Default fast-teardown timeout after observing TCP `FIN` or `RST` (4 seconds).
+/// Default fast-teardown timeout after observing TCP `FIN` in both directions (4 seconds).
 pub const DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS: u64 = 4_000_000_000;
+
+/// Default moderate teardown timeout after observing TCP `RST` (10 seconds).
+pub const DEFAULT_NAT_TCP_RST_TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// Default start of the ephemeral NAPT source port pool.
 pub const DEFAULT_PORT_RANGE_START: u16 = 40_000;
@@ -149,8 +155,11 @@ pub const DEFAULT_PENDING_ARP_TTL_NS: u64 = 5_000_000_000;
 /// (`0x2000`), and any nonzero fragment offset (`0x1FFF`), while allowing `DF` (`0x4000`).
 pub const IPV4_RF_AND_FRAG_MASK: u16 = 0x8000 | IPV4_FRAG_MASK;
 
-/// TCP `FIN` control bit (`0x01`) | `RST` control bit (`0x04`).
-const TCP_CLOSING_FLAGS: u8 = 0x01 | 0x04;
+/// TCP `FIN` control bit (`0x01`).
+const TCP_FLAG_FIN: u8 = 0x01;
+
+/// TCP `RST` control bit (`0x04`).
+const TCP_FLAG_RST: u8 = 0x04;
 
 /// Number of distinct [`DropReason`] variants tracked in [`ForwarderStats::drops_by_reason`].
 pub const DROP_REASON_COUNT: usize = 22;
@@ -364,17 +373,23 @@ impl EgressRule {
 /// 2. Cross-agent isolation: guest subnet `10.0.2.0/30`, the forwarder's own
 ///    NAPT external IP, or any other agent's static external IP
 ///    (`CrossAgentDestination`).
-/// 3. Cloud instance metadata endpoint `169.254.169.254/32` (`MetadataBlocked`).
+/// 3. Unconditionally blocked metadata and special-purpose ranges (never
+///    overridable, even by `allow 0.0.0.0/0`): cloud metadata
+///    (`169.254.169.254/32`) and Azure WireServer (`168.63.129.16/32`)
+///    (`MetadataBlocked`), all link-local (`169.254.0.0/16`, `LinkLocalBlocked`),
+///    loopback (`127.0.0.0/8`, `LoopbackBlocked`), multicast (`224.0.0.0/4`,
+///    `MulticastBlocked`), broadcast (`255.255.255.255/32`, `BroadcastBlocked`),
+///    unspecified (`0.0.0.0/8`), and reserved `240.0.0.0/4`.
 /// 4. Explicit `deny_rules` (`ExplicitDeny`).
 /// 5. Explicit `allow_rules` (allows matching flows, enabling scoped overrides
-///    of default-denied RFC 1918/private VPC endpoints such as a KMS/DNS proxy
-///    without weakening steps 1–4).
-/// 6. Default-denied reserved/private ranges (`LinkLocalBlocked`,
-///    `LoopbackBlocked`, `PrivateRfc1918Blocked`, `MulticastBlocked`,
-///    `BroadcastBlocked`, `ReservedDestination`).
+///    of default-denied RFC 1918 / CGNAT / TEST-NET / private VPC endpoints
+///    such as a KMS/DNS proxy without weakening steps 1–4).
+/// 6. Default-denied private/documentation ranges (`PrivateRfc1918Blocked`,
+///    `RejectDetail::ReservedDestination`).
 /// 7. If `default_allow_public` is `false` (the [`Default`]), drop with
-///    `DefaultDeny`. Otherwise enforce optional `allowed_protocols` and
-///    `allowed_dst_ports` constraints.
+///    `RejectDetail::DefaultDeny`. Otherwise enforce optional `allowed_protocols`
+///    and `allowed_dst_ports` constraints (ICMP echo is denied when
+///    `allowed_dst_ports` is set unless matched by `allow_rules`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressPolicy {
     /// Expected internal guest source IPv4 address (normally [`GUEST_IPV4_ADDR`]).
@@ -383,9 +398,10 @@ pub struct EgressPolicy {
     pub default_allow_public: bool,
     /// Optional explicit deny rules (always override `allow_rules`).
     pub deny_rules: Vec<EgressRule>,
-    /// Optional explicit allow rules (override default-deny and private-range
-    /// defaults, but never spoofed source IP, cross-agent isolation, metadata,
-    /// or `deny_rules`).
+    /// Optional explicit allow rules (override default-deny and RFC 1918 /
+    /// CGNAT / TEST-NET defaults, but never spoofed source IP, cross-agent
+    /// isolation, the unconditional metadata/link-local/loopback/multicast/
+    /// broadcast/0-8/240-4 tier, or `deny_rules`).
     pub allow_rules: Vec<EgressRule>,
     /// Optional protocol allow-list checked in `default_allow_public` mode.
     pub allowed_protocols: Option<Vec<L4Proto>>,
@@ -827,8 +843,10 @@ pub struct ForwarderConfig {
     pub nat_udp_idle_timeout_ns: u64,
     /// Idle timeout for ICMP Echo NAPT entries in nanoseconds (capped by `nat_idle_timeout_ns`).
     pub nat_icmp_idle_timeout_ns: u64,
-    /// Fast-teardown timeout after observing TCP `FIN`/`RST` in nanoseconds.
+    /// Fast-teardown timeout after observing TCP `FIN` in both directions (ns).
     pub nat_tcp_closed_timeout_ns: u64,
+    /// Moderate teardown timeout after observing TCP `RST` (ns).
+    pub nat_tcp_rst_timeout_ns: u64,
 }
 
 impl ForwarderConfig {
@@ -846,6 +864,7 @@ impl ForwarderConfig {
             nat_udp_idle_timeout_ns: DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS,
             nat_icmp_idle_timeout_ns: DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS,
             nat_tcp_closed_timeout_ns: DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS,
+            nat_tcp_rst_timeout_ns: DEFAULT_NAT_TCP_RST_TIMEOUT_NS,
         }
     }
 
@@ -859,6 +878,7 @@ impl ForwarderConfig {
             nat_udp_idle_timeout_ns: 0,
             nat_icmp_idle_timeout_ns: 0,
             nat_tcp_closed_timeout_ns: 0,
+            nat_tcp_rst_timeout_ns: 0,
         }
     }
 
@@ -888,6 +908,16 @@ impl ForwarderConfig {
                 if self.max_nat_entries_per_agent > self.max_nat_entries {
                     return Err(ForwarderError::InvalidConfig(
                         "max_nat_entries_per_agent cannot exceed max_nat_entries",
+                    ));
+                }
+                if self.nat_idle_timeout_ns == 0
+                    || self.nat_udp_idle_timeout_ns == 0
+                    || self.nat_icmp_idle_timeout_ns == 0
+                    || self.nat_tcp_closed_timeout_ns == 0
+                    || self.nat_tcp_rst_timeout_ns == 0
+                {
+                    return Err(ForwarderError::InvalidConfig(
+                        "NAPT idle and teardown timeouts must be nonzero",
                     ));
                 }
             }
@@ -994,9 +1024,15 @@ pub struct NatEntry {
     pub remote_port: u16,
     /// Monotonic timestamp (ns) of the last outbound packet matched by this flow.
     pub last_seen_ns: u64,
-    /// Set once a TCP `FIN` or `RST` has been observed on this flow so it uses
-    /// `nat_tcp_closed_timeout_ns` for fast teardown.
-    pub tcp_closing: bool,
+    /// Explicit monotonic expiration deadline (ns) computed from the active
+    /// protocol/TCP-teardown state.
+    pub expiry_ns: u64,
+    /// Whether an outbound TCP `FIN` has been observed on this flow.
+    pub fin_out: bool,
+    /// Whether an inbound TCP `FIN` has been observed on this flow.
+    pub fin_in: bool,
+    /// Whether a TCP `RST` has been observed on this flow.
+    pub tcp_rst: bool,
 }
 
 /// Outcome of processing an outbound guest L3 packet.
@@ -1992,16 +2028,21 @@ impl L3Forwarder {
         }
     }
 
-    fn effective_idle_timeout(&self, entry: &NatEntry) -> u64 {
+    fn flow_timeout_ns(&self, proto: L4Proto, fin_out: bool, fin_in: bool, tcp_rst: bool) -> u64 {
         let base = self.config.nat_idle_timeout_ns;
-        if entry.tcp_closing && entry.proto == L4Proto::Tcp {
-            self.config.nat_tcp_closed_timeout_ns.min(base)
-        } else {
-            match entry.proto {
-                L4Proto::Tcp => base,
-                L4Proto::Udp => self.config.nat_udp_idle_timeout_ns.min(base),
-                L4Proto::Icmp => self.config.nat_icmp_idle_timeout_ns.min(base),
+        match proto {
+            L4Proto::Tcp => {
+                if fin_out && fin_in {
+                    self.config.nat_tcp_closed_timeout_ns.min(base)
+                } else if tcp_rst {
+                    self.config.nat_tcp_rst_timeout_ns.min(base)
+                } else {
+                    // Established or half-closed (single FIN): keep full idle timeout.
+                    base
+                }
             }
+            L4Proto::Udp => self.config.nat_udp_idle_timeout_ns.min(base),
+            L4Proto::Icmp => self.config.nat_icmp_idle_timeout_ns.min(base),
         }
     }
 
@@ -2014,24 +2055,13 @@ impl L3Forwarder {
         if self.nat_forward.is_empty() || now_ns < self.next_nat_expiry_ns {
             return 0;
         }
-        let cfg = self.config;
         let nat_forward = &mut self.nat_forward;
         let nat_reverse = &mut self.nat_reverse;
         let agents = &mut self.agents;
         let mut count = 0usize;
         let mut next_deadline = u64::MAX;
         nat_forward.retain(|_, entry| {
-            let timeout = if entry.tcp_closing && entry.proto == L4Proto::Tcp {
-                cfg.nat_tcp_closed_timeout_ns.min(cfg.nat_idle_timeout_ns)
-            } else {
-                match entry.proto {
-                    L4Proto::Tcp => cfg.nat_idle_timeout_ns,
-                    L4Proto::Udp => cfg.nat_udp_idle_timeout_ns.min(cfg.nat_idle_timeout_ns),
-                    L4Proto::Icmp => cfg.nat_icmp_idle_timeout_ns.min(cfg.nat_idle_timeout_ns),
-                }
-            };
-            let deadline = entry.last_seen_ns.saturating_add(timeout);
-            if now_ns >= deadline {
+            if now_ns >= entry.expiry_ns {
                 nat_reverse.remove(&ReverseNatKey {
                     proto: entry.proto,
                     external_port: entry.external_port,
@@ -2042,8 +2072,8 @@ impl L3Forwarder {
                 count = count.saturating_add(1);
                 false
             } else {
-                if deadline < next_deadline {
-                    next_deadline = deadline;
+                if entry.expiry_ns < next_deadline {
+                    next_deadline = entry.expiry_ns;
                 }
                 true
             }
@@ -2160,7 +2190,7 @@ impl L3Forwarder {
         // before allocating NAT state or incrementing `tx_forwarded`.
         if !arp.can_queue_for_agent(agent_id, now_ns) {
             let request_frame = arp.drop_pending_and_maybe_request(now_ns);
-            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            let _ = self.record_tx_drop(DropReason::PolicyOrFlowRejected, None);
             return OutboundArpOutcome::AwaitingArp {
                 request_frame,
                 queued: false,
@@ -2180,7 +2210,7 @@ impl L3Forwarder {
         if queued {
             self.stats.tx_forwarded = self.stats.tx_forwarded.saturating_add(1);
         } else {
-            self.stats.tx_dropped = self.stats.tx_dropped.saturating_add(1);
+            let _ = self.record_tx_drop(DropReason::PolicyOrFlowRejected, None);
         }
         OutboundArpOutcome::AwaitingArp {
             request_frame,
@@ -2207,12 +2237,13 @@ impl L3Forwarder {
                         parsed.dst_port
                     },
                 };
-                let closing =
-                    parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_CLOSING_FLAGS) != 0;
+                let fin = parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_FLAG_FIN) != 0;
+                let rst = parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_FLAG_RST) != 0;
                 let syn_reopen = parsed.proto == L4Proto::Tcp
-                    && !closing
+                    && !fin
+                    && !rst
                     && (parsed.tcp_flags & TCP_FLAG_SYN) != 0;
-                match self.lookup_or_allocate_nat(nat_key, now_ns, closing, syn_reopen) {
+                match self.lookup_or_allocate_nat(nat_key, now_ns, fin, rst, syn_reopen) {
                     Ok(port) => Ok((external_ip, port)),
                     Err(detail) => Err((DropReason::PolicyOrFlowRejected, Some(detail))),
                 }
@@ -2234,7 +2265,7 @@ impl L3Forwarder {
     /// upstream IPv4 packet back to its owning agent's `10.0.2.2` address.
     pub fn forward_inbound(
         &mut self,
-        hdr: VirtioNetHdr,
+        mut hdr: VirtioNetHdr,
         raw_l3_payload: &[u8],
         now_ns: u64,
     ) -> InboundOutcome {
@@ -2245,6 +2276,10 @@ impl L3Forwarder {
                 return InboundOutcome::Dropped { reason, detail };
             }
         };
+        // Zero untrusted inbound hdr_len hints on non-GSO frames.
+        if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+            hdr.hdr_len = 0;
+        }
 
         // Reject spoofed/non-routable inbound source addresses (guest subnet,
         // link-local/metadata, Azure WireServer, unspecified, loopback,
@@ -2304,19 +2339,39 @@ impl L3Forwarder {
                 }
                 // Intentionally do NOT refresh `last_seen_ns` on inbound traffic
                 // so a remote host alone cannot pin an agent's NAT quota slot.
-                // However, transition TCP flows to fast teardown on FIN/RST.
-                let mut new_closing_deadline = None;
-                if parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_CLOSING_FLAGS) != 0 {
-                    entry.tcp_closing = true;
-                    let timeout = self
-                        .config
-                        .nat_tcp_closed_timeout_ns
-                        .min(self.config.nat_idle_timeout_ns);
-                    new_closing_deadline = Some(entry.last_seen_ns.saturating_add(timeout));
+                // Transition TCP teardown timers strictly from `now_ns`:
+                // - Half-closed (single FIN) keeps the full idle timeout.
+                // - Both FINs start `nat_tcp_closed_timeout_ns` (4 s) from `now_ns`.
+                // - RST starts `nat_tcp_rst_timeout_ns` (10 s) from `now_ns`
+                //   (never extending an existing earlier deadline).
+                let mut updated_deadline = None;
+                if parsed.proto == L4Proto::Tcp {
+                    let base = self.config.nat_idle_timeout_ns;
+                    let was_both_fins = entry.fin_out && entry.fin_in;
+                    let was_rst = entry.tcp_rst;
+                    if (parsed.tcp_flags & TCP_FLAG_FIN) != 0 {
+                        entry.fin_in = true;
+                    }
+                    if (parsed.tcp_flags & TCP_FLAG_RST) != 0 {
+                        entry.tcp_rst = true;
+                    }
+                    let now_both_fins = entry.fin_out && entry.fin_in;
+                    if now_both_fins && !was_both_fins {
+                        let closed_dl =
+                            now_ns.saturating_add(self.config.nat_tcp_closed_timeout_ns.min(base));
+                        entry.expiry_ns = closed_dl;
+                        updated_deadline = Some(closed_dl);
+                    } else if entry.tcp_rst && !was_rst && !now_both_fins {
+                        let rst_dl =
+                            now_ns.saturating_add(self.config.nat_tcp_rst_timeout_ns.min(base));
+                        let capped = rst_dl.min(entry.expiry_ns);
+                        entry.expiry_ns = capped;
+                        updated_deadline = Some(capped);
+                    }
                 }
                 let entry_agent = entry.agent_id;
                 let entry_guest_port = entry.guest_port;
-                if let Some(deadline) = new_closing_deadline {
+                if let Some(deadline) = updated_deadline {
                     self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(deadline);
                 }
                 let guest_ip = self
@@ -2379,39 +2434,37 @@ impl L3Forwarder {
         &mut self,
         key: NatKey,
         now_ns: u64,
-        tcp_closing: bool,
+        tcp_fin: bool,
+        tcp_rst: bool,
         tcp_syn_reopen: bool,
     ) -> Result<u16, RejectDetail> {
         self.expire_idle(now_ns);
 
-        if let Some(existing) = self.nat_forward.get_mut(&key) {
-            existing.last_seen_ns = now_ns;
-            if tcp_closing {
-                existing.tcp_closing = true;
-            } else if tcp_syn_reopen {
-                existing.tcp_closing = false;
-            }
-            let ext_port = existing.external_port;
-            let is_closing = existing.tcp_closing;
+        if let Some(existing) = self.nat_forward.get(&key) {
+            let (mut fin_out, mut fin_in, mut rst) =
+                (existing.fin_out, existing.fin_in, existing.tcp_rst);
             let proto = existing.proto;
-            let timeout = if is_closing && proto == L4Proto::Tcp {
-                self.config
-                    .nat_tcp_closed_timeout_ns
-                    .min(self.config.nat_idle_timeout_ns)
-            } else {
-                match proto {
-                    L4Proto::Tcp => self.config.nat_idle_timeout_ns,
-                    L4Proto::Udp => self
-                        .config
-                        .nat_udp_idle_timeout_ns
-                        .min(self.config.nat_idle_timeout_ns),
-                    L4Proto::Icmp => self
-                        .config
-                        .nat_icmp_idle_timeout_ns
-                        .min(self.config.nat_idle_timeout_ns),
-                }
-            };
-            self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(now_ns.saturating_add(timeout));
+            if tcp_syn_reopen {
+                fin_out = false;
+                fin_in = false;
+                rst = false;
+            }
+            if tcp_fin {
+                fin_out = true;
+            }
+            if tcp_rst {
+                rst = true;
+            }
+            let timeout = self.flow_timeout_ns(proto, fin_out, fin_in, rst);
+            let new_expiry = now_ns.saturating_add(timeout);
+            let existing_mut = self.nat_forward.get_mut(&key).expect("entry just checked");
+            existing_mut.last_seen_ns = now_ns;
+            existing_mut.fin_out = fin_out;
+            existing_mut.fin_in = fin_in;
+            existing_mut.tcp_rst = rst;
+            existing_mut.expiry_ns = new_expiry;
+            let ext_port = existing_mut.external_port;
+            self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(new_expiry);
             return Ok(ext_port);
         }
 
@@ -2456,6 +2509,8 @@ impl L3Forwarder {
             return Err(RejectDetail::NatTableFull);
         };
 
+        let timeout = self.flow_timeout_ns(key.proto, tcp_fin, false, tcp_rst);
+        let expiry_ns = now_ns.saturating_add(timeout);
         let entry = NatEntry {
             agent_id: key.agent_id,
             proto: key.proto,
@@ -2464,10 +2519,12 @@ impl L3Forwarder {
             remote_ip: key.remote_ip,
             remote_port: key.remote_port,
             last_seen_ns: now_ns,
-            tcp_closing,
+            expiry_ns,
+            fin_out: tcp_fin,
+            fin_in: false,
+            tcp_rst,
         };
-        let deadline = now_ns.saturating_add(self.effective_idle_timeout(&entry));
-        self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(deadline);
+        self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(expiry_ns);
         self.nat_forward.insert(key, entry);
         self.nat_reverse.insert(
             ReverseNatKey {
@@ -2483,14 +2540,16 @@ impl L3Forwarder {
         Ok(external_port)
     }
 
-    /// Evicts the oldest flow belonging to the agent with the largest `nat_count`
-    /// strictly exceeding `requester_count`, preventing heavy tenants from
-    /// starving smaller/newer tenants on the shared global NAT table.
+    /// Evicts a flow belonging to the agent with the largest `nat_count` strictly
+    /// exceeding `requester_count + 1` (preventing `c` vs `c+1` ping-pong evictions).
+    /// Prefers closing flows (both FINs or RST) -> ICMP/UDP -> established/half-closed
+    /// TCP, oldest-first within each tier.
     fn evict_oldest_from_heaviest_agent(&mut self, requester_count: usize) -> bool {
+        let threshold = requester_count.saturating_add(1);
         let heaviest = self
             .agents
             .iter()
-            .filter(|(_, state)| state.nat_count > requester_count)
+            .filter(|(_, state)| state.nat_count > threshold)
             .max_by_key(|(_, state)| state.nat_count)
             .map(|(id, _)| *id);
         let Some(victim_agent) = heaviest else {
@@ -2500,7 +2559,17 @@ impl L3Forwarder {
             .nat_forward
             .iter()
             .filter(|(_, entry)| entry.agent_id == victim_agent)
-            .min_by_key(|(_, entry)| (entry.last_seen_ns, !entry.tcp_closing))
+            .min_by_key(|(_, entry)| {
+                let is_closing = (entry.fin_out && entry.fin_in) || entry.tcp_rst;
+                let tier = if is_closing {
+                    0u8
+                } else if matches!(entry.proto, L4Proto::Icmp | L4Proto::Udp) {
+                    1u8
+                } else {
+                    2u8
+                };
+                (tier, entry.last_seen_ns)
+            })
             .map(|(key, _)| *key);
         let Some(key) = victim_key else {
             return false;
@@ -2611,7 +2680,10 @@ fn parse_and_validate_ipv4(
         return Err(DropReason::LengthMismatch);
     }
     let flags_frag = u16::from_be_bytes([payload[6], payload[7]]);
-    if (flags_frag & IPV4_RF_AND_FRAG_MASK) != 0 {
+    if (flags_frag & 0x8000) != 0 {
+        return Err(DropReason::MalformedHeader);
+    }
+    if (flags_frag & IPV4_FRAG_MASK) != 0 {
         return Err(DropReason::FragmentedPacket);
     }
     let ttl = payload[8];
@@ -2655,11 +2727,14 @@ fn parse_and_validate_ipv4(
             if tcp_hdr_len < TCP_MIN_HDR_LEN || tcp_hdr_len > l4.len() {
                 return Err(DropReason::MalformedHeader);
             }
+            let expected_hdr_len = IPV4_MIN_HDR_LEN + tcp_hdr_len;
             if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
-                if usize::from(hdr.hdr_len) != IPV4_MIN_HDR_LEN + tcp_hdr_len || hdr.gso_size == 0 {
+                if usize::from(hdr.hdr_len) != expected_hdr_len || hdr.gso_size == 0 {
                     return Err(DropReason::InvalidVirtioHeader);
                 }
-            } else if hdr.gso_size != 0 || hdr.hdr_len != 0 {
+            } else if hdr.gso_size != 0
+                || (outbound && hdr.hdr_len != 0 && usize::from(hdr.hdr_len) != expected_hdr_len)
+            {
                 return Err(DropReason::InvalidVirtioHeader);
             }
             if needs_csum
@@ -4155,7 +4230,7 @@ mod tests {
             }
         ));
 
-        // FIN triggers fast teardown (500 ns), UDP expires at 5_000 ns, ICMP at 2_000 ns.
+        // Both FINs trigger fast teardown (500 ns), UDP expires at 5_000 ns, ICMP at 2_000 ns.
         fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
             .unwrap();
         let (fh, fp) =
@@ -4170,10 +4245,13 @@ mod tests {
             64,
             b"i",
         );
-        assert!(matches!(
-            fwd.forward_outbound(AgentId(1), fh, &fp, 20_000),
-            OutboundOutcome::Forward { .. }
-        ));
+        let OutboundOutcome::Forward {
+            l3_payload: fout, ..
+        } = fwd.forward_outbound(AgentId(1), fh, &fp, 20_000)
+        else {
+            panic!("expected outbound FIN forward");
+        };
+        let fin_ext = u16::from_be_bytes([fout[20], fout[21]]);
         assert!(matches!(
             fwd.forward_outbound(AgentId(1), uh, &up, 20_000),
             OutboundOutcome::Forward { .. }
@@ -4182,7 +4260,16 @@ mod tests {
             fwd.forward_outbound(AgentId(1), ih, &ip, 20_000),
             OutboundOutcome::Forward { .. }
         ));
-        assert_eq!(fwd.expire_idle(20_500), 1); // TCP FIN
+        // Single outbound FIN is half-closed (not expired at +500 ns).
+        assert_eq!(fwd.expire_idle(20_500), 0);
+        // Once server replies with FIN, the 500 ns closing timer starts from now_ns.
+        let (sfh, sfp) =
+            build_ipv4_tcp_flags(REMOTE_IP, EXT_IP, 443, fin_ext, 50, 0x11, b"", false);
+        assert!(matches!(
+            fwd.forward_inbound(sfh, &sfp, 20_500),
+            InboundOutcome::Deliver { .. }
+        ));
+        assert_eq!(fwd.expire_idle(21_000), 1); // TCP both FINs
         assert_eq!(fwd.expire_idle(22_000), 1); // ICMP
         assert_eq!(fwd.expire_idle(25_000), 1); // UDP
         assert_eq!(fwd.nat_len(), 0);
@@ -4336,7 +4423,7 @@ mod tests {
             }
         ));
 
-        // IPv4 reserved flag bit (0x8000) rejected, while DF (0x4000) is accepted.
+        // IPv4 reserved flag bit (0x8000) rejected as MalformedHeader, while DF (0x4000) is accepted.
         let (rh, mut rp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5501, 443, 64, b"x", false);
         rp[6] = 0x80;
         let ip_csum = ipv4_header_checksum(&rp[..20]).unwrap();
@@ -4344,7 +4431,7 @@ mod tests {
         assert!(matches!(
             fwd.forward_outbound(AgentId(1), rh, &rp, 12),
             OutboundOutcome::Dropped {
-                reason: DropReason::FragmentedPacket,
+                reason: DropReason::MalformedHeader,
                 ..
             }
         ));
@@ -4361,11 +4448,17 @@ mod tests {
         };
         let d_ext_port = u16::from_be_bytes([d_out[20], d_out[21]]);
 
-        // TCP with GSO_NONE requires gso_size == 0 and hdr_len == 0.
+        // TCP with GSO_NONE accepts hdr_len == ip+tcp (matching IO10/IO11), rejects
+        // mismatched hdr_len and any nonzero gso_size.
         let (mut gh, gp) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 5503, 443, 64, b"x", false);
         gh.hdr_len = 40;
         assert!(matches!(
             fwd.forward_outbound(AgentId(1), gh, &gp, 14),
+            OutboundOutcome::Forward { .. }
+        ));
+        gh.hdr_len = 39;
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), gh, &gp, 15),
             OutboundOutcome::Dropped {
                 reason: DropReason::InvalidVirtioHeader,
                 ..
@@ -4374,7 +4467,7 @@ mod tests {
         gh.hdr_len = 0;
         gh.gso_size = 1460;
         assert!(matches!(
-            fwd.forward_outbound(AgentId(1), gh, &gp, 15),
+            fwd.forward_outbound(AgentId(1), gh, &gp, 16),
             OutboundOutcome::Dropped {
                 reason: DropReason::InvalidVirtioHeader,
                 ..
@@ -4453,55 +4546,210 @@ mod tests {
     }
 
     #[test]
-    fn expired_tcp_closing_entry_is_not_revived_and_syn_clears_closing() {
+    fn tcp_half_close_late_server_fin_rst_and_syn_reopen() {
         let mut cfg = ForwarderConfig::napt(EXT_IP);
         cfg.nat_idle_timeout_ns = 10_000;
         cfg.nat_tcp_closed_timeout_ns = 500;
+        cfg.nat_tcp_rst_timeout_ns = 1_500;
         let mut fwd = L3Forwarder::new(cfg).unwrap();
         fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
             .unwrap();
 
-        // Case 1: FIN flow expires past 500 ns without any intervening expire_idle call.
-        // Reusing the same 5-tuple must evict the expired entry and create a fresh one
-        // that uses the full 10_000 ns established timeout (not stuck at 500 ns).
-        let (fh, fp) =
-            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6200, 443, 64, 0x11, b"", false);
+        // 1. Half-close: guest sends FIN, server replies 5 s (scaled: 2_000 ns > 500 ns)
+        // later -> MUST still be delivered cleanly (not NoMatchingFlow).
+        let (fh, fp) = build_ipv4_tcp_flags(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            6200,
+            443,
+            64,
+            0x11,
+            b"req",
+            false,
+        );
+        let OutboundOutcome::Forward {
+            l3_payload: fout, ..
+        } = fwd.forward_outbound(AgentId(1), fh, &fp, 1_000)
+        else {
+            panic!("expected outbound FIN forward");
+        };
+        let f_ext = u16::from_be_bytes([fout[20], fout[21]]);
+        assert_eq!(fwd.expire_idle(2_500), 0); // half-closed stays alive
+        let (srh, srp) =
+            build_ipv4_tcp_flags(REMOTE_IP, EXT_IP, 443, f_ext, 50, 0x18, b"resp", false);
         assert!(matches!(
-            fwd.forward_outbound(AgentId(1), fh, &fp, 1_000),
-            OutboundOutcome::Forward { .. }
+            fwd.forward_inbound(srh, &srp, 3_000),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(1),
+                ..
+            }
         ));
-        assert_eq!(fwd.stats().nat_created, 1);
-
+        // Server now sends FIN at t=3_500 -> both FINs seen -> 500 ns timer starts at now_ns (4_000).
+        let (sfh, sfp) = build_ipv4_tcp_flags(REMOTE_IP, EXT_IP, 443, f_ext, 50, 0x11, b"", false);
+        assert!(matches!(
+            fwd.forward_inbound(sfh, &sfp, 3_500),
+            InboundOutcome::Deliver {
+                agent_id: AgentId(1),
+                ..
+            }
+        ));
+        assert_eq!(fwd.expire_idle(3_900), 0);
+        // Reusing the 5-tuple after expiry (t=4_100) evicts the expired entry and gets a fresh one.
         let (ah, ap) =
             build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6200, 443, 64, 0x10, b"", false);
         assert!(matches!(
-            fwd.forward_outbound(AgentId(1), ah, &ap, 1_600),
+            fwd.forward_outbound(AgentId(1), ah, &ap, 4_100),
             OutboundOutcome::Forward { .. }
         ));
         assert_eq!(fwd.stats().nat_evicted_idle, 1);
         assert_eq!(fwd.stats().nat_created, 2);
-        // Must NOT be prematurely evicted at 1_600 + 500 = 2_100 ns.
-        assert_eq!(fwd.expire_idle(2_200), 0);
-        assert_eq!(fwd.nat_len(), 1);
-        // Expires after the full 10_000 ns established timeout.
-        assert_eq!(fwd.expire_idle(11_600), 1);
+        // Fresh entry uses full 10_000 ns established timeout (not stuck closing).
+        assert_eq!(fwd.expire_idle(4_800), 0);
+        assert_eq!(fwd.expire_idle(14_100), 1);
 
-        // Case 2: Rapid 5-tuple reuse with a non-closing outbound SYN within 500 ns
-        // clears tcp_closing so the new flow survives past nat_tcp_closed_timeout_ns.
-        let (fh2, fp2) =
-            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6201, 443, 64, 0x04, b"", false);
+        // 2. Late server FIN on an idle established flow (> closing timeout since last outbound):
+        // inbound data+FIN must NOT expire the flow immediately, and guest ACK/FIN 1 us later
+        // must keep the exact same external port.
+        let (oh2, op2) = build_ipv4_tcp_flags(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            6201,
+            443,
+            64,
+            0x18,
+            b"get",
+            false,
+        );
+        let OutboundOutcome::Forward {
+            l3_payload: out2, ..
+        } = fwd.forward_outbound(AgentId(1), oh2, &op2, 20_000)
+        else {
+            panic!("expected outbound forward");
+        };
+        let ext2 = u16::from_be_bytes([out2[20], out2[21]]);
+        // Server sends data+FIN at t=25_000 (5_000 ns after last outbound, >> 500 ns closing timeout).
+        let (lsfh, lsfp) =
+            build_ipv4_tcp_flags(REMOTE_IP, EXT_IP, 443, ext2, 50, 0x19, b"bye", false);
         assert!(matches!(
-            fwd.forward_outbound(AgentId(1), fh2, &fp2, 20_000),
+            fwd.forward_inbound(lsfh, &lsfp, 25_000),
+            InboundOutcome::Deliver { .. }
+        ));
+        // Guest ACK+FIN 1 us later (25_001) keeps the exact same external port (no re-mapping!).
+        let (gfh, gfp) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6201, 443, 64, 0x11, b"", false);
+        let OutboundOutcome::Forward {
+            l3_payload: gfout, ..
+        } = fwd.forward_outbound(AgentId(1), gfh, &gfp, 25_001)
+        else {
+            panic!("expected guest ACK+FIN forward");
+        };
+        assert_eq!(u16::from_be_bytes([gfout[20], gfout[21]]), ext2);
+        // Both FINs now seen: expires 500 ns from 25_001 (at 25_501), not before.
+        assert_eq!(fwd.expire_idle(25_500), 0);
+        assert_eq!(fwd.expire_idle(25_501), 1);
+
+        // 3. RST uses moderate timeout (1_500 ns) from now_ns, and non-closing SYN clears closing flags.
+        let (rh, rp) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6202, 443, 64, 0x04, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), rh, &rp, 30_000),
             OutboundOutcome::Forward { .. }
         ));
+        assert_eq!(fwd.expire_idle(31_499), 0);
         let (sh, sp) =
-            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6201, 443, 64, 0x02, b"", false);
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6202, 443, 64, 0x02, b"", false);
         assert!(matches!(
-            fwd.forward_outbound(AgentId(1), sh, &sp, 20_100),
+            fwd.forward_outbound(AgentId(1), sh, &sp, 31_499),
             OutboundOutcome::Forward { .. }
         ));
-        assert_eq!(fwd.expire_idle(20_700), 0);
-        assert_eq!(fwd.nat_len(), 1);
-        assert_eq!(fwd.expire_idle(30_100), 1);
+        // Cleared RST state -> survives past 31_500 and expires at 31_499 + 10_000.
+        assert_eq!(fwd.expire_idle(33_500), 0);
+        assert_eq!(fwd.expire_idle(41_499), 1);
+    }
+
+    #[test]
+    fn fairness_eviction_avoids_ping_pong_and_prefers_closing_then_udp_icmp() {
+        let mut cfg = ForwarderConfig::napt(EXT_IP);
+        cfg.max_nat_entries = 5;
+        cfg.max_nat_entries_per_agent = 5;
+        let mut fwd = L3Forwarder::new(cfg).unwrap();
+        fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
+            .unwrap();
+        fwd.register_agent(AgentId(2), EgressPolicy::public_internet_only())
+            .unwrap();
+
+        // Agent 1 holds 3 flows (1 oldest TCP, 1 UDP, 1 newer both-FINs closing TCP).
+        let (t1h, t1p) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7100, 443, 64, b"t", false);
+        let (u1h, u1p) = build_ipv4_udp(GUEST_IPV4_ADDR, REMOTE_IP, 7101, 53, 64, b"u", false);
+        let (c1h, c1p) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 7102, 443, 64, 0x11, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), t1h, &t1p, 100),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), u1h, &u1p, 200),
+            OutboundOutcome::Forward { .. }
+        ));
+        let OutboundOutcome::Forward {
+            l3_payload: c1out, ..
+        } = fwd.forward_outbound(AgentId(1), c1h, &c1p, 300)
+        else {
+            panic!("expected closing tcp forward");
+        };
+        let c1_ext = u16::from_be_bytes([c1out[20], c1out[21]]);
+        let (c1rh, c1rp) =
+            build_ipv4_tcp_flags(REMOTE_IP, EXT_IP, 443, c1_ext, 50, 0x11, b"", false);
+        assert!(matches!(
+            fwd.forward_inbound(c1rh, &c1rp, 310),
+            InboundOutcome::Deliver { .. }
+        ));
+
+        // Agent 2 holds 2 flows (table full: 3 vs 2). Because 3 is NOT > 2 + 1,
+        // Agent 2 must NOT ping-pong evict Agent 1.
+        for port in 0..2u16 {
+            let (h, p) = build_ipv4_tcp(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                7200 + port,
+                443,
+                64,
+                b"2",
+                false,
+            );
+            assert!(matches!(
+                fwd.forward_outbound(AgentId(2), h, &p, 400 + u64::from(port)),
+                OutboundOutcome::Forward { .. }
+            ));
+        }
+        let (h2x, p2x) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7299, 443, 64, b"x", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(2), h2x, &p2x, 410),
+            OutboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::NatTableFull),
+            }
+        ));
+        assert_eq!(fwd.stats().nat_evicted_fairness, 0);
+
+        // Agent 3 (0 flows) evicts from Agent 1 (3 > 0 + 1) and picks the newer closing TCP
+        // flow (tier 0) ahead of UDP (tier 1) and older established TCP (tier 2)!
+        fwd.register_agent(AgentId(3), EgressPolicy::public_internet_only())
+            .unwrap();
+        let (h3, p3) = build_ipv4_tcp(GUEST_IPV4_ADDR, REMOTE_IP, 7300, 443, 64, b"3", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(3), h3, &p3, 420),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert_eq!(fwd.stats().nat_evicted_fairness, 1);
+        // Closing flow c1_ext must be gone; established TCP t1 and UDP u1 remain.
+        let (late_h, late_p) = build_ipv4_tcp(REMOTE_IP, EXT_IP, 443, c1_ext, 50, b"gone", false);
+        assert!(matches!(
+            fwd.forward_inbound(late_h, &late_p, 430),
+            InboundOutcome::Dropped {
+                reason: DropReason::PolicyOrFlowRejected,
+                detail: Some(RejectDetail::NoMatchingFlow),
+            }
+        ));
     }
 }
