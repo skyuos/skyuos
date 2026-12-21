@@ -3,29 +3,36 @@
 //! Covers:
 //! 1. An exact in-memory POSIX reference oracle (`PosixOracle`) tracking live state,
 //!    durable state, frozen immutable snapshots, and error parity.
-//! 2. Multi-seed differential fuzzing (16+ seeds) across file, directory, intent-log
+//! 2. Multi-seed differential fuzzing (16 seeds by default; overridable via
+//!    `SNAPFS_FUZZ_SEEDS` / `SNAPFS_FUZZ_OPS`) across file, directory, intent-log
 //!    `fsync`, TXG `sync`, and snapshot create/delete mutations (oldest, middle, newest),
-//!    including deep byte-for-byte / metadata / `logical_blake3` checks and end-to-end
-//!    block conservation.
-//! 3. Tiny-pool `NoSpace` rollback fuzzing (8 seeds) verifying atomic rollback and
+//!    including invalid names, `NameTooLong`, stale handles, `MAX_FILE_SIZE` bounds,
+//!    deep verification after every barrier, reopened `logical_blake3` parity, and
+//!    exact block conservation (explicitly checking the `FS19` `rotate_and_commit_log_key`
+//!    in-memory delta before reopen).
+//! 3. Differential crash fuzzing (`BarrierSpan` + `verify_crash_spans`) running randomized
+//!    multi-op mixes with crash replay at **every single write and flush boundary**
+//!    (`DropAll`, `KeepAll`, and seeded `RandomSubset`), allocator conservation checks,
+//!    and post-recovery mutate-and-reopen probes.
+//! 4. Tiny-pool `NoSpace` rollback fuzzing (8 seeds) verifying atomic rollback and
 //!    `VolumeState::Clean` preservation.
-//! 4. Crash replay at **every single write and flush boundary** (`DropAll`, `KeepAll`,
-//!    and seeded `RandomSubset` volatile-cache reorderings) across multi-op `SnapFs`
-//!    streams, tiny intent-log ring wraps, and snapshot create/overwrite/delete sequences,
-//!    verifying clean mount, monotonic durability of acknowledged `fsync`/`sync` ops,
-//!    valid atomic prefix/post-op state, and deep readback of every surviving snapshot.
-//! 5. Fixed §9 regression sequences for deferred reuse, intent-log wrap, and flush
-//!    ordering under injected write/flush faults.
+//! 5. Crash replay at **every single write and flush boundary** across snapshot create,
+//!    intervening overwrites/truncates, and delete (oldest, middle, newest), plus a
+//!    tiny-ring `fsync` group-commit wrap sequence.
+//! 6. Directed regression test for rename-cycle error precedence (`InvalidArgument`
+//!    over replace-type checks), invalid names, `MAX_FILE_SIZE` bounds, and stale handles.
+//! 7. Fixed §9 regression sequences for deferred reuse and `SnapFs::fsync` flush ordering
+//!    under injected write/flush faults.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use snapfs_core::{
-    dir::{self, DirEntryKind},
+    dir::{self, DirEntryKind, MAX_DIR_NAME_LEN},
     read_object_block, BlockCache, BlockIo, BlockIoError, CreateAttrs, Dnode, FileAttr, FsError,
     FsOps, NoHoldHook, ObjHandle, ObjSet, ObjectType, Pool, PoolLayout, ReleaseTracker, SetAttr,
-    SnapFs, VolumeState, BLOCK_SIZE,
+    SnapFs, VolumeState, BLOCK_SIZE, MAX_FILE_SIZE,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetPolicy};
 
@@ -69,6 +76,8 @@ enum ExpectedErr {
     IsDirectory,
     DirectoryNotEmpty,
     InvalidArgument,
+    NameTooLong,
+    StaleOrNotFound,
 }
 
 impl ExpectedErr {
@@ -81,6 +90,11 @@ impl ExpectedErr {
                 | (Self::IsDirectory, FsError::IsDirectory)
                 | (Self::DirectoryNotEmpty, FsError::DirectoryNotEmpty)
                 | (Self::InvalidArgument, FsError::InvalidArgument)
+                | (Self::NameTooLong, FsError::NameTooLong)
+                | (
+                    Self::StaleOrNotFound,
+                    FsError::StaleHandle | FsError::NotFound
+                )
         )
     }
 }
@@ -387,6 +401,11 @@ impl OracleState {
             return Ok(());
         }
         let src_type = self.inodes.get(&src_handle).unwrap().obj_type;
+        // Linux and `snapfs-core::dir::rename` check ancestor->descendant cycles
+        // (`EINVAL`) before target-entry type/emptiness checks (`ENOTDIR`/`EISDIR`/`ENOTEMPTY`).
+        if src_type == ObjectType::Directory && self.is_descendant(src_handle, dst_dir) {
+            return Err(ExpectedErr::InvalidArgument);
+        }
         let replaced = self
             .inodes
             .get(&dst_dir)
@@ -407,9 +426,6 @@ impl OracleState {
                 _ => {}
             }
         }
-        if src_type == ObjectType::Directory && self.is_descendant(src_handle, dst_dir) {
-            return Err(ExpectedErr::InvalidArgument);
-        }
 
         let moved_dir = src_type == ObjectType::Directory;
         let replaced_dir = replaced
@@ -426,6 +442,9 @@ impl OracleState {
             .entries
             .insert(dst_name.to_vec(), src_handle);
 
+        // Known deviation tracked for `LX30`: Linux bumps the moved inode's `ctime`
+        // on `rename`, whereas `snapfs-core::fs::SnapFs::rename_inner` currently leaves
+        // the moved inode's `ctime_ns` unchanged and updates only `src_dir`/`dst_dir`.
         if src_dir == dst_dir {
             let d = self.inodes.get_mut(&src_dir).unwrap();
             if replaced_dir {
@@ -1047,6 +1066,7 @@ fn run_differential_fuzz_seed(
     log_blocks: u64,
     try_lz4: bool,
     ops: usize,
+    record_crashes: bool,
 ) {
     let layout = make_layout(data_blocks, log_blocks);
     let cache_cap = 32;
@@ -1062,11 +1082,21 @@ fn run_differential_fuzz_seed(
         try_lz4,
     )
     .expect("format");
+    if record_crashes {
+        fs.io_mut().clear_recorder();
+        fs.io_mut().set_recording(true);
+    }
     let root = fs.root();
     let mut oracle = PosixOracle::new(root, clock);
     let mut rng = SeededRng::new(seed);
     let mut snap_seq = 0u64;
     let mut last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
+    let mut freed_handles: Vec<ObjHandle> = Vec::new();
+    let mut spans: Vec<BarrierSpan> = Vec::new();
+    let mut mid_trees: Vec<CanonicalTree> = Vec::new();
+    let mut barrier_start_idx: usize = fs.io().recorder().len();
+    let mut barrier_pre_tree: CanonicalTree = oracle.durable.canonical_view();
+    let too_long_name = vec![b'x'; MAX_DIR_NAME_LEN + 1];
 
     for step in 0..ops {
         clock += 10;
@@ -1074,6 +1104,8 @@ fn run_differential_fuzz_seed(
         let choice = rng.gen_range_usize(100);
         let dirs = oracle.live.live_dirs();
         let files = oracle.live.live_files();
+        let mut mutated = false;
+        let mut hit_barrier = false;
 
         match choice {
             // create file (or intentional EEXIST / ENOTDIR)
@@ -1099,6 +1131,7 @@ fn run_differential_fuzz_seed(
                             .live
                             .create_entry(parent, name, ObjectType::FileData, meta, handle)
                             .unwrap();
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs.create(parent, name, meta).unwrap_err();
@@ -1132,6 +1165,7 @@ fn run_differential_fuzz_seed(
                             .live
                             .create_entry(parent, name, ObjectType::Directory, meta, handle)
                             .unwrap();
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs.mkdir(parent, name, meta).unwrap_err();
@@ -1161,7 +1195,9 @@ fn run_differential_fuzz_seed(
                             )
                         });
                         assert_eq!(n, exp_n, "{ctx}: write len mismatch");
-                        if n > 0 {}
+                        if n > 0 {
+                            mutated = true;
+                        }
                     }
                     Err(exp) => {
                         let err = fs.write(target, offset, &data, clock).unwrap_err();
@@ -1192,6 +1228,7 @@ fn run_differential_fuzz_seed(
                         fs.truncate(target, new_size, clock).unwrap_or_else(|e| {
                             panic!("{ctx}: truncate({new_size}) failed: {e:?}")
                         });
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs.truncate(target, new_size, clock).unwrap_err();
@@ -1226,6 +1263,7 @@ fn run_differential_fuzz_seed(
                 let exp = oracle.live.setattr(target, attr).unwrap();
                 let got = fs.setattr(target, attr).expect("setattr");
                 assert_file_attr_eq(&got, &exp, &ctx);
+                mutated = true;
             }
             // unlink (existing, missing, or dir -> EISDIR)
             54..=60 => {
@@ -1246,10 +1284,15 @@ fn run_differential_fuzz_seed(
                         pick_name(&mut rng).to_vec()
                     }
                 };
+                let removed_handle = oracle.live.lookup(parent, &name).ok();
                 match oracle.live.unlink(parent, &name, clock) {
                     Ok(()) => {
                         fs.unlink(parent, &name, clock)
                             .unwrap_or_else(|e| panic!("{ctx}: unlink failed unexpectedly: {e:?}"));
+                        if let Some(h) = removed_handle {
+                            freed_handles.push(h);
+                        }
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs.unlink(parent, &name, clock).unwrap_err();
@@ -1279,10 +1322,15 @@ fn run_differential_fuzz_seed(
                         pick_name(&mut rng).to_vec()
                     }
                 };
+                let removed_handle = oracle.live.lookup(parent, &name).ok();
                 match oracle.live.rmdir(parent, &name, clock) {
                     Ok(()) => {
                         fs.rmdir(parent, &name, clock)
                             .unwrap_or_else(|e| panic!("{ctx}: rmdir failed unexpectedly: {e:?}"));
+                        if let Some(h) = removed_handle {
+                            freed_handles.push(h);
+                        }
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs.rmdir(parent, &name, clock).unwrap_err();
@@ -1335,6 +1383,11 @@ fn run_differential_fuzz_seed(
                         pick_name(&mut rng).to_vec()
                     }
                 };
+                let replaced_handle = if src_dir != dst_dir || src_name != dst_name {
+                    oracle.live.lookup(dst_dir, &dst_name).ok()
+                } else {
+                    None
+                };
                 match oracle
                     .live
                     .rename(src_dir, &src_name, dst_dir, &dst_name, clock)
@@ -1342,6 +1395,10 @@ fn run_differential_fuzz_seed(
                     Ok(()) => {
                         fs.rename(src_dir, &src_name, dst_dir, &dst_name, clock)
                             .unwrap_or_else(|e| panic!("{ctx}: rename failed unexpectedly: {e:?}"));
+                        if let Some(h) = replaced_handle {
+                            freed_handles.push(h);
+                        }
+                        mutated = true;
                     }
                     Err(exp) => {
                         let err = fs
@@ -1355,7 +1412,7 @@ fn run_differential_fuzz_seed(
                 }
             }
             // read + getattr + readdir verification
-            77..=83 => {
+            77..=81 => {
                 if !files.is_empty() && rng.next_bool() {
                     let h = files[rng.gen_range_usize(files.len())];
                     let inode = oracle.live.inodes.get(&h).unwrap();
@@ -1384,6 +1441,61 @@ fn run_differential_fuzz_seed(
                     assert_eq!(got_names, exp_names, "{ctx}: readdir mismatch");
                 }
             }
+            // Edge-case error parity: stale handles, invalid names, NameTooLong, MAX_FILE_SIZE bounds.
+            82..=83 => match rng.gen_range_usize(4) {
+                0 if !freed_handles.is_empty() => {
+                    let stale = freed_handles[rng.gen_range_usize(freed_handles.len())];
+                    let err = match rng.gen_range_usize(3) {
+                        0 => fs.getattr(stale).unwrap_err(),
+                        1 => fs.write(stale, 0, b"nope", clock).unwrap_err(),
+                        _ => fs.truncate(stale, 0, clock).unwrap_err(),
+                    };
+                    assert!(
+                        ExpectedErr::StaleOrNotFound.matches(&err),
+                        "{ctx}: stale handle err {err:?}"
+                    );
+                }
+                1 => {
+                    let bad_names: [&[u8]; 4] = [b"", b".", b"..", b"a/b"];
+                    let bad = bad_names[rng.gen_range_usize(bad_names.len())];
+                    let err = fs
+                        .create(
+                            root,
+                            bad,
+                            CreateAttrs {
+                                mode: 0o100_644,
+                                uid: 0,
+                                gid: 0,
+                                now_ns: clock,
+                            },
+                        )
+                        .unwrap_err();
+                    assert!(
+                        ExpectedErr::InvalidArgument.matches(&err),
+                        "{ctx}: invalid name err {err:?}"
+                    );
+                }
+                2 => {
+                    let err = fs.lookup_at(root, &too_long_name).unwrap_err();
+                    assert!(
+                        ExpectedErr::NameTooLong.matches(&err),
+                        "{ctx}: too-long name err {err:?}"
+                    );
+                }
+                _ if !files.is_empty() => {
+                    let h = files[rng.gen_range_usize(files.len())];
+                    let err = if rng.next_bool() {
+                        fs.write(h, MAX_FILE_SIZE, b"x", clock).unwrap_err()
+                    } else {
+                        fs.truncate(h, MAX_FILE_SIZE + 1, clock).unwrap_err()
+                    };
+                    assert!(
+                        ExpectedErr::InvalidArgument.matches(&err),
+                        "{ctx}: MAX_FILE_SIZE err {err:?}"
+                    );
+                }
+                _ => {}
+            },
             // fsync (intent-log group commit, ring wrap, or bypass)
             84..=89 => {
                 let target = if !files.is_empty() && rng.next_bool() {
@@ -1398,6 +1510,25 @@ fn run_differential_fuzz_seed(
                 if res.wrote_uberblock {
                     last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 }
+                if record_crashes {
+                    let end_idx = fs.io().recorder().len();
+                    if end_idx > barrier_start_idx {
+                        spans.push(BarrierSpan {
+                            label: "fuzz_fsync",
+                            is_txg_commit: res.wrote_uberblock,
+                            start_idx: barrier_start_idx,
+                            end_idx,
+                            pre_tree: barrier_pre_tree.clone(),
+                            post_tree: oracle.durable.canonical_view(),
+                            allowed_mid_trees: std::mem::take(&mut mid_trees),
+                        });
+                        barrier_start_idx = end_idx;
+                        barrier_pre_tree = oracle.durable.canonical_view();
+                    } else {
+                        mid_trees.clear();
+                    }
+                }
+                hit_barrier = true;
             }
             // sync (TXG commit + checkpoint)
             90..=93 => {
@@ -1414,6 +1545,25 @@ fn run_differential_fuzz_seed(
                         "{ctx}: logical drift on noop sync"
                     );
                 }
+                if record_crashes {
+                    let end_idx = fs.io().recorder().len();
+                    if end_idx > barrier_start_idx {
+                        spans.push(BarrierSpan {
+                            label: "fuzz_sync",
+                            is_txg_commit: res.wrote_uberblock,
+                            start_idx: barrier_start_idx,
+                            end_idx,
+                            pre_tree: barrier_pre_tree.clone(),
+                            post_tree: oracle.durable.canonical_view(),
+                            allowed_mid_trees: std::mem::take(&mut mid_trees),
+                        });
+                        barrier_start_idx = end_idx;
+                        barrier_pre_tree = oracle.durable.canonical_view();
+                    } else {
+                        mid_trees.clear();
+                    }
+                }
+                hit_barrier = true;
             }
             // create_snapshot (at committed state)
             94..=96 => {
@@ -1426,6 +1576,24 @@ fn run_differential_fuzz_seed(
                 let committed = fs.pool().committed_txg();
                 if res.wrote_uberblock {
                     last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
+                }
+                if record_crashes {
+                    let end_idx = fs.io().recorder().len();
+                    if end_idx > barrier_start_idx {
+                        spans.push(BarrierSpan {
+                            label: "fuzz_sync_pre_snap",
+                            is_txg_commit: res.wrote_uberblock,
+                            start_idx: barrier_start_idx,
+                            end_idx,
+                            pre_tree: barrier_pre_tree.clone(),
+                            post_tree: oracle.durable.canonical_view(),
+                            allowed_mid_trees: std::mem::take(&mut mid_trees),
+                        });
+                        barrier_start_idx = end_idx;
+                        barrier_pre_tree = oracle.durable.canonical_view();
+                    } else {
+                        mid_trees.clear();
+                    }
                 }
                 let latest_snap_txg = oracle.snapshots.values().map(|s| s.txg).max().unwrap_or(0);
                 if committed.get() <= latest_snap_txg {
@@ -1443,7 +1611,7 @@ fn run_differential_fuzz_seed(
                 let tree = oracle.durable.canonical_view();
                 let logical = fs.pool().objset().root().logical_blake3().unwrap();
                 // Commit snapshot slot into the uberblock.
-                let _ = fs.sync(clock).expect("sync snapshot slot");
+                let snap_commit = fs.sync(clock).expect("sync snapshot slot");
                 last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 assert_eq!(last_synced_logical, logical);
                 oracle.snapshots.insert(
@@ -1455,10 +1623,28 @@ fn run_differential_fuzz_seed(
                         tree,
                     },
                 );
+                if record_crashes {
+                    let end_idx = fs.io().recorder().len();
+                    if end_idx > barrier_start_idx {
+                        spans.push(BarrierSpan {
+                            label: "fuzz_create_snapshot",
+                            is_txg_commit: snap_commit.wrote_uberblock,
+                            start_idx: barrier_start_idx,
+                            end_idx,
+                            pre_tree: barrier_pre_tree.clone(),
+                            post_tree: oracle.durable.canonical_view(),
+                            allowed_mid_trees: Vec::new(),
+                        });
+                        barrier_start_idx = end_idx;
+                        barrier_pre_tree = oracle.durable.canonical_view();
+                    }
+                }
+                hit_barrier = true;
             }
-            // delete_snapshot (oldest, middle, or newest)
+            // delete_snapshot (oldest, middle, or newest; skipped during recorded stream
+            // so the full `SimBlockDev` recorder stays contiguous, then recorded post-stream).
             _ => {
-                if oracle.snapshots.is_empty() {
+                if record_crashes || oracle.snapshots.is_empty() {
                     continue;
                 }
                 let mut ordered: Vec<(u64, String)> = oracle
@@ -1486,11 +1672,15 @@ fn run_differential_fuzz_seed(
                     Some(&oracle.snapshots),
                 );
                 last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
+                hit_barrier = true;
             }
         }
 
-        // Periodic deep oracle verification + snapshot deep readback.
-        if (step + 1) % 30 == 0 || step + 1 == ops {
+        if record_crashes && mutated {
+            mid_trees.push(oracle.live.canonical_view());
+        }
+        // Deep oracle verification after every barrier (plus periodic steps and end of stream).
+        if hit_barrier || (step + 1) % 30 == 0 || step + 1 == ops {
             let actual_live = read_snapfs_tree(&mut fs);
             assert_eq!(
                 actual_live,
@@ -1503,11 +1693,50 @@ fn run_differential_fuzz_seed(
 
     // Final sync, reopen, and logical digest + deep tree + snapshot check.
     clock += 10;
-    fs.sync(clock).expect("final sync");
+    let final_sync_res = fs.sync(clock).expect("final sync");
     oracle.commit_durable();
+    let final_end_idx = fs.io().recorder().len();
+    if record_crashes && final_end_idx > barrier_start_idx {
+        spans.push(BarrierSpan {
+            label: "fuzz_final_sync",
+            is_txg_commit: final_sync_res.wrote_uberblock,
+            start_idx: barrier_start_idx,
+            end_idx: final_end_idx,
+            pre_tree: barrier_pre_tree,
+            post_tree: oracle.durable.canonical_view(),
+            allowed_mid_trees: std::mem::take(&mut mid_trees),
+        });
+    }
     let expected_logical = fs.pool().objset().root().logical_blake3().unwrap();
     let (pool, mut io) = fs.into_parts();
     drop(pool);
+
+    // If this run recorded crashes, replay EVERY write and flush boundary across
+    // the full randomized op stream (including randomized `create_snapshot`!).
+    if record_crashes {
+        let mut recorded_spans = spans;
+        // Trim any trailing un-barriered ops if they didn't emit recorder points.
+        let total = io.recorder().len();
+        if let Some(last) = recorded_spans.last_mut() {
+            if last.end_idx < total {
+                // Verify tail writes only happen if pool mutated without a final sync
+                // (unreachable here because final sync always ran above).
+                panic!(
+                    "seed={seed}: un-barriered recorder tail ({} < {total})",
+                    last.end_idx
+                );
+            }
+        }
+        verify_crash_spans(
+            &io,
+            layout,
+            &recorded_spans,
+            &oracle.snapshots,
+            try_lz4,
+            seed ^ 0xDEAD_BEEF,
+        );
+    }
+
     io.crash_power_loss();
     let mut reopened = SnapFs::open(io, layout, None, cache_cap, try_lz4)
         .expect("reopen after final sync")
@@ -1524,28 +1753,93 @@ fn run_differential_fuzz_seed(
     );
     assert_all_surviving_snapshots_match(&mut reopened, &oracle.snapshots, "final reopen");
 
-    // Block conservation: delete every snapshot, unlink/rmdir everything, sync, and compare
-    // exact free/allocatable block counts against a freshly formatted empty pool.
-    session_idx = session_idx.wrapping_add(1).max(1);
-    reopened
-        .rotate_log_key(make_key(session_idx, seed), clock + 1)
-        .expect("rotate key for cleanup");
-    let snap_names: Vec<String> = oracle.snapshots.keys().cloned().collect();
-    for name in snap_names {
-        clock += 10;
-        reopened
-            .sync(clock)
-            .expect("sync before cleanup delete_snapshot");
-        oracle.snapshots.remove(&name);
+    // If recording crashes, also record and crash-verify deleting every surviving snapshot!
+    if record_crashes && !oracle.snapshots.is_empty() {
+        let base_tree = oracle.durable.canonical_view();
+        let snap_names_rev: Vec<String> = {
+            let mut v: Vec<(u64, String)> = oracle
+                .snapshots
+                .iter()
+                .map(|(n, s)| (s.txg, n.clone()))
+                .collect();
+            v.sort_by_key(|(t, _)| *t);
+            v.into_iter().map(|(_, n)| n).collect()
+        };
+        let (mut pool, mut del_io) = reopened.into_parts();
+        let mut remaining_snaps = oracle.snapshots.clone();
+        for name in snap_names_rev {
+            clock += 10;
+            del_io.clear_recorder();
+            del_io.set_recording(true);
+            let mut tracker = ReleaseTracker::new();
+            let mut no_hold = NoHoldHook;
+            pool.delete_snapshot(&name, &mut del_io, clock, &mut tracker, &mut no_hold)
+                .expect("crash-fuzz delete_snapshot");
+            pool.drain_deferred_tracker(&mut tracker)
+                .expect("crash-fuzz drain_deferred_tracker");
+            let span = BarrierSpan {
+                label: "fuzz_delete_snapshot",
+                is_txg_commit: true,
+                start_idx: 0,
+                end_idx: del_io.recorder().len(),
+                pre_tree: base_tree.clone(),
+                post_tree: base_tree.clone(),
+                allowed_mid_trees: Vec::new(),
+            };
+            verify_crash_spans(
+                &del_io,
+                layout,
+                &[span],
+                &remaining_snaps,
+                try_lz4,
+                seed ^ 0xBEEF_CAFE,
+            );
+            remaining_snaps.remove(&name);
+            verify_all_snapshots_via_pool(
+                &mut pool,
+                &mut del_io,
+                &remaining_snaps,
+                "fuzz post del",
+            );
+        }
+        del_io.set_recording(false);
+        oracle.snapshots.clear();
         session_idx = session_idx.wrapping_add(1).max(1);
-        reopened = delete_snapshot_and_reopen(
-            reopened,
-            &name,
+        reopened = SnapFs::open_with_session_key(
+            del_io,
+            layout,
+            None,
             make_key(session_idx, seed),
             cache_cap,
-            clock,
-            Some(&oracle.snapshots),
-        );
+            try_lz4,
+            clock + 1,
+        )
+        .unwrap()
+        .unwrap();
+    } else {
+        // Block conservation: delete every snapshot, unlink/rmdir everything, sync, and compare
+        // exact free/allocatable block counts against a freshly formatted empty pool.
+        session_idx = session_idx.wrapping_add(1).max(1);
+        reopened
+            .rotate_log_key(make_key(session_idx, seed), clock + 1)
+            .expect("rotate key for cleanup");
+        let snap_names: Vec<String> = oracle.snapshots.keys().cloned().collect();
+        for name in snap_names {
+            clock += 10;
+            reopened
+                .sync(clock)
+                .expect("sync before cleanup delete_snapshot");
+            oracle.snapshots.remove(&name);
+            session_idx = session_idx.wrapping_add(1).max(1);
+            reopened = delete_snapshot_and_reopen(
+                reopened,
+                &name,
+                make_key(session_idx, seed),
+                cache_cap,
+                clock,
+                Some(&oracle.snapshots),
+            );
+        }
     }
     delete_all_in_dir(&mut reopened, &mut oracle, root, &mut clock);
     clock += 10;
@@ -1567,6 +1861,22 @@ fn run_differential_fuzz_seed(
     let base_free = empty_fs.pool().allocator().on_disk_free_blocks();
     let base_used = empty_fs.pool().used_blocks();
 
+    // Known `FS19` follow-up: `IntentLogWriter::rotate_and_commit_log_key` commits a forced
+    // TXG without draining the caller's old `alloc_tree` block (`res.freed`, 1 block), so
+    // in-memory `allocatable_blocks == on_disk_free_blocks - 1` immediately before reopen
+    // whenever `rotate_log_key` ran in this session (asserted explicitly rather than masked).
+    let pre_reopen_alloc = reopened.pool().allocator().allocatable_blocks();
+    let pre_reopen_free = reopened.pool().allocator().on_disk_free_blocks();
+    assert_eq!(
+        pre_reopen_alloc + 1,
+        pre_reopen_free,
+        "seed={seed}: expected exact FS19 rotate_and_commit_log_key 1-block delta before reopen"
+    );
+    assert_eq!(
+        pre_reopen_free, base_free,
+        "seed={seed}: pre-reopen on-disk free blocks mismatch"
+    );
+
     let (p_chk, mut io_chk) = reopened.into_parts();
     drop(p_chk);
     io_chk.crash_power_loss();
@@ -1576,7 +1886,7 @@ fn run_differential_fuzz_seed(
     assert_eq!(
         reopened.pool().allocator().allocatable_blocks(),
         reopened.pool().allocator().on_disk_free_blocks(),
-        "seed={seed}: deferred/held blocks leaked after full cleanup"
+        "seed={seed}: deferred/held blocks leaked after full cleanup reopen"
     );
     assert_eq!(
         reopened.pool().allocator().on_disk_free_blocks(),
@@ -1597,27 +1907,58 @@ fn run_differential_fuzz_seed(
 
 #[test]
 fn differential_fuzz_multi_seed_soak_16_seeds() {
-    // (seed, data_blocks, log_blocks, try_lz4, ops)
+    // (seed, data_blocks, log_blocks, try_lz4, default_ops)
     let configs: [(u64, u64, u64, bool, usize); 16] = [
-        (0x0001, 256, 64, false, 140),
-        (0x0002, 256, 64, true, 140),
-        (0x0003, 192, 8, false, 140), // tiny intent-log ring (forced wraps + checkpoints)
-        (0x0004, 192, 8, true, 140),  // tiny ring + LZ4
-        (0x0005, 192, 16, false, 120), // small ring
-        (0x0006, 320, 12, true, 140), // larger pool + small ring + LZ4
-        (0x0007, 256, 32, false, 120),
-        (0x0008, 256, 32, true, 120),
-        (0x0009, 384, 64, false, 120),
-        (0x000A, 384, 64, true, 120),
-        (0x000B, 160, 8, false, 120), // tight pool + tiny ring
-        (0x000C, 160, 12, true, 120),
-        (0x000D, 512, 16, false, 100), // multi-block headroom + tiny ring
-        (0x000E, 512, 64, true, 100),
-        (0x000F, 224, 6, false, 120), // near-MIN_LOG_BLOCKS ring
-        (0x0010, 224, 6, true, 120),
+        (0x0001, 512, 64, false, 600),
+        (0x0002, 512, 64, true, 600),
+        (0x0003, 384, 8, false, 600), // tiny intent-log ring (forced wraps + checkpoints)
+        (0x0004, 384, 8, true, 600),  // tiny ring + LZ4
+        (0x0005, 384, 16, false, 500), // small ring
+        (0x0006, 512, 12, true, 600), // larger pool + small ring + LZ4
+        (0x0007, 512, 32, false, 500),
+        (0x0008, 512, 32, true, 500),
+        (0x0009, 512, 64, false, 500),
+        (0x000A, 512, 64, true, 500),
+        (0x000B, 384, 8, false, 500), // tight ring + sustained snapshot churn
+        (0x000C, 384, 12, true, 500),
+        (0x000D, 640, 16, false, 450), // multi-block headroom + tiny ring
+        (0x000E, 640, 64, true, 450),
+        (0x000F, 448, 6, false, 500), // near-MIN_LOG_BLOCKS ring
+        (0x0010, 448, 6, true, 500),
+    ];
+    let ops_override: Option<usize> = std::env::var("SNAPFS_FUZZ_OPS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let seed_limit: Option<usize> = std::env::var("SNAPFS_FUZZ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+
+    let run_count = seed_limit.unwrap_or(configs.len()).max(1);
+    for idx in 0..run_count {
+        let (base_seed, data_blocks, log_blocks, try_lz4, default_ops) =
+            configs[idx % configs.len()];
+        let seed = if idx < configs.len() {
+            base_seed
+        } else {
+            base_seed.wrapping_add((idx as u64) * 0x100)
+        };
+        let ops = ops_override.unwrap_or(default_ops);
+        run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, false);
+    }
+}
+
+#[test]
+fn differential_fuzz_crash_at_every_boundary() {
+    // Runs randomized multi-op differential fuzzing (including mkdir/rmdir/setattr/
+    // rename-replace/dir-rename/sparse+zero writes/fsync/sync/create_snapshot/delete_snapshot)
+    // with `SimBlockDev` recording enabled and crashes at EVERY write and flush boundary.
+    let configs: [(u64, u64, u64, bool, usize); 3] = [
+        (0x4001, 192, 8, false, 45),  // tiny intent-log ring, uncompressed
+        (0x4002, 192, 8, true, 45),   // tiny intent-log ring, LZ4
+        (0x4003, 256, 32, false, 45), // multi-op groups across normal ring
     ];
     for (seed, data_blocks, log_blocks, try_lz4, ops) in configs {
-        run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops);
+        run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, true);
     }
 }
 
@@ -1786,13 +2127,12 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
             oracle.live.canonical_view(),
             "seed={seed}: live mismatch"
         );
-        // Cleanly free all files so the pool definitely has headroom to confirm recovery.
+        // Power-loss reopen must recover the exact last acknowledged durable state.
         let mut dev_clone = fs.io().clone();
         dev_clone.crash_power_loss();
-        let reopened = SnapFs::open(dev_clone, layout, None, cache_cap, false)
+        let mut reopened = SnapFs::open(dev_clone, layout, None, cache_cap, false)
             .expect("reopen tiny pool")
             .expect("valid uberblock");
-        let mut reopened = reopened;
         assert_eq!(
             read_snapfs_tree(&mut reopened),
             oracle.durable.canonical_view(),
@@ -1822,6 +2162,86 @@ struct BarrierSpan {
     allowed_mid_trees: Vec<CanonicalTree>,
 }
 
+fn assert_allocator_consistent(fs: &SnapFs<SimBlockDev>, layout: PoolLayout, ctx: &str) {
+    let alloc = fs.pool().allocator();
+    assert_eq!(
+        alloc.allocatable_blocks(),
+        alloc.on_disk_free_blocks(),
+        "{ctx}: freshly opened pool must have allocatable == on_disk_free"
+    );
+    assert_eq!(
+        fs.pool().used_blocks() + alloc.on_disk_free_blocks(),
+        layout.data_blocks(),
+        "{ctx}: used + on_disk_free must equal data_blocks"
+    );
+}
+
+fn run_post_recovery_mutate_probe(
+    base_img: Vec<u8>,
+    layout: PoolLayout,
+    try_lz4: bool,
+    expected_base: &CanonicalTree,
+    idx: usize,
+    ctx: &str,
+) {
+    let mut fs = SnapFs::open(
+        SimBlockDev::open_from_image(base_img).unwrap(),
+        layout,
+        None,
+        32,
+        try_lz4,
+    )
+    .expect("probe open")
+    .expect("probe uberblock");
+    assert_allocator_consistent(&fs, layout, ctx);
+    if fs.pool().allocator().allocatable_blocks() < 16 {
+        return;
+    }
+    let root = fs.root();
+    let probe_name = b"__crash_probe__";
+    let meta = CreateAttrs {
+        mode: 0o100_644,
+        uid: 0,
+        gid: 0,
+        now_ns: 999_000 + idx as u64,
+    };
+    let h = fs.create(root, probe_name, meta).expect("probe create");
+    let pattern = vec![((idx & 0xFF) as u8).max(1); 1024];
+    fs.write(h, 0, &pattern, meta.now_ns + 1)
+        .expect("probe write");
+    fs.fsync(h, meta.now_ns + 2).expect("probe fsync");
+    let (_pool, mut dev) = fs.into_parts();
+    dev.crash_power_loss();
+
+    let mut reopened = SnapFs::open(dev, layout, None, 32, try_lz4)
+        .expect("probe reopen")
+        .expect("probe valid uberblock");
+    assert_allocator_consistent(&reopened, layout, ctx);
+    let mut got = vec![0u8; pattern.len()];
+    let n = reopened.read(h, 0, &mut got).expect("probe read");
+    assert_eq!(n, pattern.len(), "{ctx}: probe short read");
+    assert_eq!(got, pattern, "{ctx}: probe bytes mismatch");
+    // Every pre-probe entry in the recovered tree must remain intact.
+    for (path, exp_node) in expected_base {
+        if path == b"/" {
+            continue;
+        }
+        let entry = reopened.lookup_path(path).expect("pre-probe entry present");
+        let attr = reopened.getattr(entry.handle).expect("pre-probe getattr");
+        assert_eq!(attr.obj_type, exp_node.obj_type, "{ctx}: pre-probe type");
+        if exp_node.obj_type == ObjectType::FileData {
+            assert_eq!(attr.size, exp_node.size, "{ctx}: pre-probe size");
+            let mut file_buf = vec![0u8; exp_node.size as usize];
+            if !file_buf.is_empty() {
+                reopened
+                    .read(entry.handle, 0, &mut file_buf)
+                    .expect("pre-probe read");
+            }
+            assert_eq!(file_buf, exp_node.data, "{ctx}: pre-probe file data");
+        }
+    }
+}
+
 fn verify_crash_spans(
     dev: &SimBlockDev,
     layout: PoolLayout,
@@ -1832,10 +2252,26 @@ fn verify_crash_spans(
 ) {
     let total_points = dev.recorder().len();
     assert!(total_points > 0, "expected recorded write/flush boundaries");
+    assert_eq!(
+        spans.first().unwrap().start_idx,
+        0,
+        "first span must start at 0"
+    );
+    for pair in spans.windows(2) {
+        assert_eq!(
+            pair[0].end_idx, pair[1].start_idx,
+            "gap between spans {} and {}",
+            pair[0].label, pair[1].label
+        );
+    }
     assert_eq!(spans.last().unwrap().end_idx, total_points);
 
-    let mut verified_count = 0usize;
+    let mut drop_count = 0usize;
+    let mut keep_count = 0usize;
+    let mut subset_count = 0usize;
+    let mut mutate_probe_count = 0usize;
     for span in spans {
+        let span_len = span.end_idx - span.start_idx;
         // Track whether the barrier's final flush has completed in this span.
         let last_flush_in_span = (span.start_idx..span.end_idx)
             .rev()
@@ -1849,15 +2285,21 @@ fn verify_crash_spans(
             let drop_img = dev
                 .image_at_crash_point(idx, SubsetPolicy::DropAll)
                 .unwrap();
-            let mut drop_dev = SimBlockDev::open_from_image(drop_img).unwrap();
-            let mut drop_fs = SnapFs::open(drop_dev.clone(), layout, None, 32, try_lz4)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "DropAll open failed at idx={idx} ({:?}, span={}): {e:?}",
-                        point.kind, span.label
-                    )
-                })
-                .expect("valid uberblock on DropAll");
+            let mut drop_fs = SnapFs::open(
+                SimBlockDev::open_from_image(drop_img.clone()).unwrap(),
+                layout,
+                None,
+                32,
+                try_lz4,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "DropAll open failed at idx={idx} ({:?}, span={}): {e:?}",
+                    point.kind, span.label
+                )
+            })
+            .expect("valid uberblock on DropAll");
+            assert_allocator_consistent(&drop_fs, layout, &format!("DropAll idx={idx}"));
             let drop_tree = read_snapfs_tree(&mut drop_fs);
             if after_final_flush {
                 assert_eq!(
@@ -1878,15 +2320,14 @@ fn verify_crash_spans(
                 known_snapshots,
                 &format!("DropAll idx={idx} {}", span.label),
             );
-            drop_dev.crash_power_loss();
-            verified_count += 1;
+            drop_count += 1;
 
             // (b) All volatile writes landed (KeepAll).
             let keep_img = dev
                 .image_at_crash_point(idx, SubsetPolicy::KeepAll)
                 .unwrap();
             let mut keep_fs = SnapFs::open(
-                SimBlockDev::open_from_image(keep_img).unwrap(),
+                SimBlockDev::open_from_image(keep_img.clone()).unwrap(),
                 layout,
                 None,
                 32,
@@ -1899,6 +2340,7 @@ fn verify_crash_spans(
                 )
             })
             .expect("valid uberblock on KeepAll");
+            assert_allocator_consistent(&keep_fs, layout, &format!("KeepAll idx={idx}"));
             let keep_tree = read_snapfs_tree(&mut keep_fs);
             if after_final_flush {
                 assert_eq!(
@@ -1928,11 +2370,14 @@ fn verify_crash_spans(
                 known_snapshots,
                 &format!("KeepAll idx={idx} {}", span.label),
             );
-            verified_count += 1;
+            keep_count += 1;
 
             // (c) Seeded volatile-cache subset & reordering (RandomSubset).
-            // Probe at every flush and every 2nd write (plus every write in TXG commits <= 64 ops).
-            let probe_subset = matches!(point.kind, OpKind::Flush) || (idx % 2 == 0);
+            // Probe at every flush, every write in TXG commits with <= 64 ops,
+            // and every 2nd write otherwise.
+            let probe_subset = matches!(point.kind, OpKind::Flush)
+                || (span.is_txg_commit && span_len <= 64)
+                || (idx % 2 == 0);
             if probe_subset {
                 let sub_seed = rng_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let sub_img = dev
@@ -1952,6 +2397,7 @@ fn verify_crash_spans(
                     )
                 })
                 .expect("valid uberblock on RandomSubset");
+                assert_allocator_consistent(&sub_fs, layout, &format!("RandomSubset idx={idx}"));
                 let sub_tree = read_snapfs_tree(&mut sub_fs);
                 if after_final_flush {
                     assert_eq!(
@@ -1980,11 +2426,43 @@ fn verify_crash_spans(
                     known_snapshots,
                     &format!("RandomSubset idx={idx} {}", span.label),
                 );
-                verified_count += 1;
+                subset_count += 1;
+            }
+
+            // (d) Post-recovery mutate-and-reopen probe on every flush, first/last
+            // boundary of each span, and every 8th boundary overall.
+            let run_probe = matches!(point.kind, OpKind::Flush)
+                || idx == span.start_idx
+                || idx + 1 == span.end_idx
+                || (idx % 8 == 0);
+            if run_probe {
+                run_post_recovery_mutate_probe(
+                    drop_img,
+                    layout,
+                    try_lz4,
+                    &drop_tree,
+                    idx,
+                    &format!("DropAll probe idx={idx} {}", span.label),
+                );
+                run_post_recovery_mutate_probe(
+                    keep_img,
+                    layout,
+                    try_lz4,
+                    &keep_tree,
+                    idx,
+                    &format!("KeepAll probe idx={idx} {}", span.label),
+                );
+                mutate_probe_count += 2;
             }
         }
     }
-    assert!(verified_count >= total_points * 2);
+    assert_eq!(drop_count, total_points);
+    assert_eq!(keep_count, total_points);
+    assert!(subset_count > 0, "expected at least one RandomSubset probe");
+    assert!(
+        mutate_probe_count > 0,
+        "expected at least one post-recovery mutate/reopen probe"
+    );
 }
 
 #[test]
@@ -2110,16 +2588,16 @@ fn crash_at_every_write_and_flush_boundary_intent_log_wrap_and_ops() {
 
             clock += 10;
             let is_sync = iter == 5;
-            if is_sync {
-                fs.sync(clock).unwrap();
+            let res = if is_sync {
+                fs.sync(clock).unwrap()
             } else {
-                fs.fsync(f0, clock).unwrap();
-            }
+                fs.fsync(f0, clock).unwrap()
+            };
             oracle.commit_durable();
             let end_idx = fs.io().recorder().len();
             spans.push(BarrierSpan {
                 label: if is_sync { "final_sync" } else { "wrap_fsync" },
-                is_txg_commit: is_sync || end_idx - start_idx > 4,
+                is_txg_commit: res.wrote_uberblock,
                 start_idx,
                 end_idx,
                 pre_tree,
@@ -2176,51 +2654,105 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
     fs.sync(clock + 3).unwrap();
     oracle.commit_durable();
 
-    // Helper closure to create & record a snapshot.
+    // Start recording BEFORE `s1`/`s2`/`s3` creation and intervening mutations so
+    // snapshot creation itself is crash-tested at every single write and flush boundary.
+    fs.io_mut().clear_recorder();
+    fs.io_mut().set_recording(true);
+    let mut create_spans: Vec<BarrierSpan> = Vec::new();
     let mut snap_seq = 0u64;
-    let mut record_snap =
-        |fs: &mut SnapFs<SimBlockDev>, oracle: &mut PosixOracle, clock: &mut u64| {
-            *clock += 10;
-            snap_seq += 1;
-            let name = format!("s{snap_seq}");
-            let slot = fs.pool_mut().create_snapshot(&name).unwrap();
-            let logical = fs.pool().objset().root().logical_blake3().unwrap();
-            let tree = oracle.durable.canonical_view();
-            fs.sync(*clock).unwrap();
-            oracle.snapshots.insert(
-                name.clone(),
-                FrozenSnapshot {
-                    snap_id: slot.snap_id,
-                    txg: slot.txg.get(),
-                    logical_blake3: logical,
-                    tree,
-                },
-            );
-            name
-        };
+    let mut record_snap = |fs: &mut SnapFs<SimBlockDev>,
+                           oracle: &mut PosixOracle,
+                           clock: &mut u64,
+                           spans: &mut Vec<BarrierSpan>| {
+        *clock += 10;
+        snap_seq += 1;
+        let name = format!("s{snap_seq}");
+        let start_idx = fs.io().recorder().len();
+        let pre_tree = oracle.durable.canonical_view();
+        let slot = fs.pool_mut().create_snapshot(&name).unwrap();
+        let logical = fs.pool().objset().root().logical_blake3().unwrap();
+        let tree = oracle.durable.canonical_view();
+        let res = fs.sync(*clock).unwrap();
+        let end_idx = fs.io().recorder().len();
+        oracle.snapshots.insert(
+            name.clone(),
+            FrozenSnapshot {
+                snap_id: slot.snap_id,
+                txg: slot.txg.get(),
+                logical_blake3: logical,
+                tree,
+            },
+        );
+        spans.push(BarrierSpan {
+            label: "create_snapshot",
+            is_txg_commit: res.wrote_uberblock,
+            start_idx,
+            end_idx,
+            pre_tree,
+            post_tree: oracle.durable.canonical_view(),
+            allowed_mid_trees: Vec::new(),
+        });
+        name
+    };
 
     // s1: initial files.
-    let _s1 = record_snap(&mut fs, &mut oracle, &mut clock);
+    let _s1 = record_snap(&mut fs, &mut oracle, &mut clock, &mut create_spans);
 
     // Overwrite alpha (adds to deadlist of s1), create s2.
-    clock += 10;
-    let d1_v2 = make_payload(&mut rng, BLOCK_SIZE * 2, false);
-    fs.write(f1, 0, &d1_v2, clock).unwrap();
-    oracle.live.write(f1, 0, &d1_v2, clock).unwrap();
-    fs.sync(clock + 1).unwrap();
-    oracle.commit_durable();
-    let _s2 = record_snap(&mut fs, &mut oracle, &mut clock);
+    {
+        clock += 10;
+        let start_idx = fs.io().recorder().len();
+        let pre_tree = oracle.durable.canonical_view();
+        let d1_v2 = make_payload(&mut rng, BLOCK_SIZE * 2, false);
+        fs.write(f1, 0, &d1_v2, clock).unwrap();
+        oracle.live.write(f1, 0, &d1_v2, clock).unwrap();
+        let res = fs.sync(clock + 1).unwrap();
+        oracle.commit_durable();
+        create_spans.push(BarrierSpan {
+            label: "overwrite_alpha_sync",
+            is_txg_commit: res.wrote_uberblock,
+            start_idx,
+            end_idx: fs.io().recorder().len(),
+            pre_tree,
+            post_tree: oracle.durable.canonical_view(),
+            allowed_mid_trees: Vec::new(),
+        });
+    }
+    let _s2 = record_snap(&mut fs, &mut oracle, &mut clock, &mut create_spans);
 
     // Overwrite beta & truncate alpha (adds to deadlist of s2), create s3.
-    clock += 10;
-    let d2_v2 = make_payload(&mut rng, BLOCK_SIZE, false);
-    fs.write(f2, 0, &d2_v2, clock).unwrap();
-    oracle.live.write(f2, 0, &d2_v2, clock).unwrap();
-    fs.truncate(f1, 900, clock + 1).unwrap();
-    oracle.live.truncate(f1, 900, clock + 1).unwrap();
-    fs.sync(clock + 2).unwrap();
-    oracle.commit_durable();
-    let _s3 = record_snap(&mut fs, &mut oracle, &mut clock);
+    {
+        clock += 10;
+        let start_idx = fs.io().recorder().len();
+        let pre_tree = oracle.durable.canonical_view();
+        let d2_v2 = make_payload(&mut rng, BLOCK_SIZE, false);
+        fs.write(f2, 0, &d2_v2, clock).unwrap();
+        oracle.live.write(f2, 0, &d2_v2, clock).unwrap();
+        fs.truncate(f1, 900, clock + 1).unwrap();
+        oracle.live.truncate(f1, 900, clock + 1).unwrap();
+        let res = fs.sync(clock + 2).unwrap();
+        oracle.commit_durable();
+        create_spans.push(BarrierSpan {
+            label: "overwrite_beta_truncate_alpha_sync",
+            is_txg_commit: res.wrote_uberblock,
+            start_idx,
+            end_idx: fs.io().recorder().len(),
+            pre_tree,
+            post_tree: oracle.durable.canonical_view(),
+            allowed_mid_trees: Vec::new(),
+        });
+    }
+    let _s3 = record_snap(&mut fs, &mut oracle, &mut clock, &mut create_spans);
+
+    // Verify EVERY write and flush boundary during snapshot creation and intervening mutations!
+    verify_crash_spans(
+        fs.io(),
+        layout,
+        &create_spans,
+        &oracle.snapshots,
+        false,
+        0xCAFE_1234,
+    );
 
     // Record every single write and flush during deletion of oldest, middle, and newest snapshots.
     let pre_tree = oracle.durable.canonical_view();
@@ -2273,7 +2805,127 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fixed §9 regression sequences (deferred reuse + flush ordering faults)
+// 5. Directed regression: rename cycle precedence, invalid names, bounds, stale handles
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_cycle_precedence_and_error_bounds() {
+    let layout = make_layout(160, 16);
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, make_key(0x61, 0x6001), 32, 100, false).unwrap();
+    let root = fs.root();
+    let mut oracle = PosixOracle::new(root, 100);
+    let d_meta = CreateAttrs {
+        mode: 0o040_755,
+        uid: 0,
+        gid: 0,
+        now_ns: 101,
+    };
+    let f_meta = CreateAttrs {
+        mode: 0o100_644,
+        uid: 0,
+        gid: 0,
+        now_ns: 102,
+    };
+
+    // Build /a/b/{file_c, nonempty_c/inner, empty_c}
+    let a = fs.mkdir(root, b"a", d_meta).unwrap();
+    oracle
+        .live
+        .create_entry(root, b"a", ObjectType::Directory, d_meta, a)
+        .unwrap();
+    let b = fs.mkdir(a, b"b", d_meta).unwrap();
+    oracle
+        .live
+        .create_entry(a, b"b", ObjectType::Directory, d_meta, b)
+        .unwrap();
+    let file_c = fs.create(b, b"file_c", f_meta).unwrap();
+    oracle
+        .live
+        .create_entry(b, b"file_c", ObjectType::FileData, f_meta, file_c)
+        .unwrap();
+    let nonempty_c = fs.mkdir(b, b"nonempty_c", d_meta).unwrap();
+    oracle
+        .live
+        .create_entry(b, b"nonempty_c", ObjectType::Directory, d_meta, nonempty_c)
+        .unwrap();
+    let inner = fs.create(nonempty_c, b"inner", f_meta).unwrap();
+    oracle
+        .live
+        .create_entry(nonempty_c, b"inner", ObjectType::FileData, f_meta, inner)
+        .unwrap();
+    let empty_c = fs.mkdir(b, b"empty_c", d_meta).unwrap();
+    oracle
+        .live
+        .create_entry(b, b"empty_c", ObjectType::Directory, d_meta, empty_c)
+        .unwrap();
+
+    // Linux + snapfs-core must report InvalidArgument (cycle) BEFORE ENOTDIR / ENOTEMPTY.
+    for target in [b"file_c".as_slice(), b"nonempty_c", b"empty_c"] {
+        let exp = oracle.live.rename(root, b"a", b, target, 200).unwrap_err();
+        assert_eq!(exp, ExpectedErr::InvalidArgument);
+        let got = fs.rename(root, b"a", b, target, 200).unwrap_err();
+        assert!(
+            exp.matches(&got),
+            "rename(/a -> /a/b/{}): expected {exp:?}, got {got:?}",
+            String::from_utf8_lossy(target)
+        );
+    }
+
+    // Invalid names & NameTooLong.
+    for bad in [b"".as_slice(), b".", b"..", b"a/b"] {
+        assert_eq!(
+            fs.create(root, bad, f_meta).unwrap_err(),
+            FsError::InvalidArgument
+        );
+        assert_eq!(
+            fs.lookup_at(root, bad).unwrap_err(),
+            FsError::InvalidArgument
+        );
+    }
+    let too_long = vec![b'z'; MAX_DIR_NAME_LEN + 1];
+    assert_eq!(
+        fs.create(root, &too_long, f_meta).unwrap_err(),
+        FsError::NameTooLong
+    );
+    assert_eq!(
+        fs.lookup_at(root, &too_long).unwrap_err(),
+        FsError::NameTooLong
+    );
+
+    // MAX_FILE_SIZE bounds.
+    assert_eq!(
+        fs.write(file_c, MAX_FILE_SIZE, b"x", 205).unwrap_err(),
+        FsError::InvalidArgument
+    );
+    assert_eq!(
+        fs.truncate(file_c, MAX_FILE_SIZE + 1, 206).unwrap_err(),
+        FsError::InvalidArgument
+    );
+
+    // Stale handle after unlink and after slot reuse.
+    fs.unlink(b, b"file_c", 210).unwrap();
+    oracle.live.unlink(b, b"file_c", 210).unwrap();
+    assert!(ExpectedErr::StaleOrNotFound.matches(&fs.getattr(file_c).unwrap_err()));
+    let reused = fs.create(b, b"reused", f_meta).unwrap();
+    assert_eq!(reused.id, file_c.id);
+    assert_ne!(reused.generation, file_c.generation);
+    assert_eq!(fs.getattr(file_c).unwrap_err(), FsError::StaleHandle);
+    assert_eq!(
+        fs.write(file_c, 0, b"nope", 220).unwrap_err(),
+        FsError::StaleHandle
+    );
+    oracle
+        .live
+        .create_entry(b, b"reused", ObjectType::FileData, f_meta, reused)
+        .unwrap();
+
+    // Final tree parity check.
+    assert_eq!(read_snapfs_tree(&mut fs), oracle.live.canonical_view());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fixed §9 regression sequences (deferred reuse + flush ordering faults)
 // ---------------------------------------------------------------------------
 
 #[test]
