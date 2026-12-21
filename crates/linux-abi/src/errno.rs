@@ -20,6 +20,10 @@ pub enum Errno {
     EINTR = 4,
     /// Input/output error.
     EIO = 5,
+    /// Argument list too long.
+    E2BIG = 7,
+    /// Exec format error.
+    ENOEXEC = 8,
     /// Bad file descriptor.
     EBADF = 9,
     /// No child processes.

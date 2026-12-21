@@ -152,14 +152,14 @@ pub struct FilePageCacheStats {
 
 /// Metadata snapshot used to detect file writes or truncations affecting cached pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     size: u64,
     mtime_ns: u64,
     ctime_ns: u64,
 }
 
 impl FileStamp {
-    const fn from_attr(attr: &FileAttr) -> Self {
+    pub(crate) const fn from_attr(attr: &FileAttr) -> Self {
         Self {
             size: attr.size,
             mtime_ns: attr.mtime_ns,
@@ -473,7 +473,7 @@ impl FilePageCache {
     /// Loads `key` from the cache (when `stamp` matches) or from `fs.read` into a frame.
     ///
     /// Returns `Ok(None)` if reading at `key.page_index * PAGE_SIZE` yielded 0 bytes (at/past EOF).
-    fn load_or_get_page<S: VmSpaceOps, F: FsOps>(
+    pub(crate) fn load_or_get_page<S: VmSpaceOps, F: FsOps>(
         &mut self,
         space: &mut S,
         alloc: &mut FrameAllocator,
@@ -545,7 +545,7 @@ impl FilePageCache {
         }))
     }
 
-    fn discard_new_if_unreferenced<S: VmSpaceOps>(
+    pub(crate) fn discard_new_if_unreferenced<S: VmSpaceOps>(
         &mut self,
         key: FileCacheKey,
         space: &mut S,
@@ -563,11 +563,12 @@ impl FilePageCache {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct LoadedPage {
-    frame: PageFrame,
-    from_cache: bool,
-    newly_cached: bool,
-    bypass_cache: bool,
+pub(crate) struct LoadedPage {
+    pub(crate) frame: PageFrame,
+    #[allow(dead_code)]
+    pub(crate) from_cache: bool,
+    pub(crate) newly_cached: bool,
+    pub(crate) bypass_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -625,7 +626,7 @@ pub enum FileFaultOutcome {
     },
 }
 
-fn alloc_page_scratch() -> Result<Vec<u8>, Errno> {
+pub(crate) fn alloc_page_scratch() -> Result<Vec<u8>, Errno> {
     let page_len = PAGE_SIZE as usize;
     let mut buf = Vec::new();
     buf.try_reserve_exact(page_len).map_err(|_| Errno::ENOMEM)?;
@@ -636,7 +637,7 @@ fn alloc_page_scratch() -> Result<Vec<u8>, Errno> {
 /// Reads up to `PAGE_SIZE` bytes starting at `offset` into `dst`, zero-filling the tail.
 ///
 /// Returns the number of bytes actually read from `fs` (`0` at/past EOF).
-fn read_file_page_zero_filled<F: FsOps>(
+pub(crate) fn read_file_page_zero_filled<F: FsOps>(
     fs: &mut F,
     handle: ObjHandle,
     offset: u64,
