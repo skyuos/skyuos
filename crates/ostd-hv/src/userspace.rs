@@ -651,6 +651,8 @@ impl<'a> OstdUserSpace<'a> {
         {
             return Err(FrameError::InvalidState);
         }
+        // Non-Ok progress still removes `[vaddr, min(resume_vaddr, end))` conservatively
+        // so any prefix unmapped before the error cannot remain usable by `copy_*_user`.
         if progress.resume_vaddr > vaddr {
             let committed_end = progress.resume_vaddr.min(end);
             self.shadow.remove_range(asid, vaddr, committed_end);
@@ -2172,6 +2174,18 @@ mod tests {
             assert_eq!(
                 us.map_batch_with(asid, &[MmuOp::unmap(va)], |_, _, _| Err(HvStatus::Eio)),
                 Err(FrameError::Hypercall(HvStatus::Eio))
+            );
+            us.copy_from_user(asid, va, &mut buf).unwrap();
+            assert_eq!(buf, [1, 2, 3, 4]);
+
+            // `Ok` with non-advancing `resume_vaddr == vaddr` fails without removing shadow.
+            assert_eq!(
+                us.unmap_with(asid, va, 5 * PAGE_SIZE, |_, cur, _| Ok(MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: cur,
+                })),
+                Err(FrameError::InvalidState)
             );
             us.copy_from_user(asid, va, &mut buf).unwrap();
             assert_eq!(buf, [1, 2, 3, 4]);
