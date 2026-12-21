@@ -95,7 +95,24 @@ _Pending._
 
 ## IO08
 
-_Pending._
+- Branch: `gemini/IO08-vaes-dual-check`
+- Scope:
+  - `crates/p0-vaes`: `#![no_std]`, zero external dependencies, zero heap allocation, zero `Cargo.toml`/`Cargo.lock` changes.
+    - `src/aes.rs`: Self-contained pure-Rust AES-256 key expansion (forward + Equivalent Inverse Cipher matching `VAESDEC`/`VAESDECLAST`) with constant-time table-free algebraic `GF(2^8)` Fermat-inversion S-box/inverse S-box (`x^254`), running `xtime` round constant, branchless `xtime`/`gmul` (zero secret-dependent array indexing or branches), IEEE P1619 GF(2^128) tweak multiplication (`0x87` reduction polynomial, matching `IO07`), constant-time block diff, and volatile zeroization (`core::ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)`). Exhaustive 256-entry FIPS-197 S-box/InvS-box reference tables live strictly under `#[cfg(test)]`.
+    - `src/vaes.rs`: Private `x86_64` `#![no_std]` `CPUID`/`XGETBV(0)` probe (`OSXSAVE`, `XCR0 & 0xE6 == 0xE6`, `CPUID.07H.0:EBX.AVX512F`, `CPUID.07H.0:ECX.VAES`, cached atomically) and `#[target_feature(enable = "avx512f,vaes")]` single-block tweak encryption (`encrypt_block_vaes`), zero-copy in-place 8-block interleaved `VAES` encrypt-then-decrypt (`encrypt_8_checked_in_place`) and tail/test-hook (`encrypt_8_checked`) kernels with in-register compare (`vpxorq` + `vptestmq` across two ZMM registers), plus `decrypt_8` / `decrypt_8_in_place`. All 64-byte `__m512i` pointers derive from full 128-byte arrays/slices (`.as_flattened()` / `.as_mut_ptr()` + `.add(1)`) for Stacked Borrows provenance soundness. Gated on `all(target_arch = "x86_64", target_feature = "sse")` to avoid Rust's `#[deny(x86_softfloat_sse)]` on soft-float `x86_64-unknown-none`.
+    - `src/lib.rs`: Safe public API with no `unsafe` exposed to callers. Reuses stack scratch buffers across batches (single volatile wipe on exit/mismatch) and takes the zero-copy in-place VAES path for full 128-byte chunks.
+  - `docs/skyuos-design.md` §4.3 (`†` amendment) & §7.1: Documented `p0-vaes`'s exact three-part private `unsafe` surface, soft-float `IT09` build requirement, no-CTS multiples-of-16 contract, and corrected `vpcmpeqq` → `vpxorq`/`vptestmq` in §7.1.
+- Exported APIs (`p0_vaes`):
+  - Constants: `XTS_KEY_LEN` (64), `XTS_AES_KEY_LEN` (32), `XTS_BLOCK_LEN` (16), `XTS_SECTOR_SIZE` (512), `XTS_DATA_UNIT_SIZE` (4096), `INTERLEAVE_BLOCKS` (8), `INTERLEAVE_BYTES` (128).
+  - Feature selection: `enum Backend { Avx512Vaes, ScalarFallback }`, `fn has_avx512_vaes() -> bool`, `fn backend() -> Backend`.
+  - Results & errors: `struct DualCheckResult { pub blocks_verified: usize, pub backend: Backend }`, `enum DualCheckError { EmptyBuffer, UnalignedLength { len, alignment }, LbaOverflow, Mismatch { block_offset }, Halted }`.
+  - Engine: `struct XtsDualCheck` (`new`, `new_scalar`, `backend`, `is_halted`, `halt_and_zeroize`, `encrypt_data_unit`, `decrypt_data_unit`, `encrypt_blocks`, `decrypt_blocks`; `Drop` calls `halt_and_zeroize`; `Debug` redacts key material). Accepts arbitrary 64-byte raw keys (matching `IO07::XtsAes256::new` for test vectors); production callers should derive keys via `IO07::derive_volume_xts_key` (rejects all-zero DEKs and `K1 == K2`). Lengths must be nonzero multiples of 16 bytes (no ciphertext stealing).
+- Pointers for `IO42` and `IT09`:
+  - **`IT09` blocker/note:** The stock `x86_64-unknown-none` target is soft-float (`sse` disabled), so `vaes.rs` is compiled out on default `cargo check --target x86_64-unknown-none` and `backend()` returns `ScalarFallback`. Bare-metal Partition 0 builds and `IT09` benchmarks **must** use an SSE-enabled P0 target spec or `-C target-feature=+sse` (with `XCR0 & 0xE6 == 0xE6` enabled by `cvm-hv`/boot).
+  - **Shared-input / verification assumptions for `IO42`:** `XtsDualCheck::build` expands four independent round-key schedules (`enc_data_rk`, `dec_data_rk`, `enc_tweak_rk`, `ver_tweak_rk`), but both pairs derive from the same `k1`/`k2` stack copies via the same expansion routine (so a key-copy fault or systematic bug in key expansion is duplicated, not detected); `expand_*_keys`/`build` return schedules by value (possible transient stack copies); ZMM register scrubbing via zero-assign + `black_box` is best-effort (not an ISA-level scrub); and on the tail/hook path, copying verified `ct_batch` into `data` happens after the batch compare and is unchecked.
+  - Faults in padding lanes (`bad_lane >= active`) still fail closed and report `byte_start` instead of misattributing to the last real block.
+  - `SKYUOS_REQUIRE_VAES=1 cargo test -p p0-vaes` fails loudly if run on a host without AVX-512F + VAES (use on Zen 4/5 or Emerald Rapids CI/review runners to guarantee live VAES execution of parity, 8-lane tweak-fault, ciphertext-fault, and IEEE P1619 Vector 10 tests).
+  - Because `p0-vaes` has zero external dependencies and is strictly `#![no_std]`, Verus/model code in `IO42` can mirror the `halted` latch + zeroize-on-mismatch state transition directly against `DualCheckError::{Mismatch, Halted}`.
 
 ## IO40
 
