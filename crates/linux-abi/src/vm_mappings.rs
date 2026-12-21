@@ -17,6 +17,7 @@ use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
 
 use crate::errno::Errno;
+use crate::file_mmap::FileMmapBacking;
 use crate::frame_alloc::{FrameAllocator, PageFrame};
 use crate::task::is_valid_user_asid;
 
@@ -196,6 +197,9 @@ pub struct VmMapping {
     pub prot: ProtFlags,
     /// Normalized mapping flags stored on the VMA (e.g., `MAP_PRIVATE | MAP_ANONYMOUS`).
     pub flags: MmapFlags,
+    /// Optional SnapFS file-backing snapshot for `MAP_PRIVATE` file mappings (`None` for
+    /// anonymous mappings). Offset always corresponds to `self.start`.
+    pub file_backing: Option<FileMmapBacking>,
     /// Per-page backing slots indexed by `(va - start) / PAGE_SIZE`.
     pub pages: Vec<PageSlot>,
 }
@@ -306,7 +310,7 @@ struct SavedPageState {
     new_eff_prot: ProtFlags,
 }
 
-const fn align_up_page(val: u64) -> Option<u64> {
+pub(crate) const fn align_up_page(val: u64) -> Option<u64> {
     let rem = val & (PAGE_SIZE - 1);
     if rem == 0 {
         Some(val)
@@ -357,7 +361,7 @@ fn frames_to_slots(frames: &[PageFrame], cow: bool) -> Result<Vec<PageSlot>, Err
     Ok(slots)
 }
 
-fn unmap_applied_ops<S: VmSpaceOps>(space: &mut S, asid: u16, ops: &[MmuOp]) {
+pub(crate) fn unmap_applied_ops<S: VmSpaceOps>(space: &mut S, asid: u16, ops: &[MmuOp]) {
     let mut buf = [MmuOp::unmap(0); MMU_WORK_BUDGET as usize];
     let mut idx = 0usize;
     while idx < ops.len() {
@@ -747,6 +751,7 @@ impl VmMapSet {
                 end,
                 prot,
                 flags: stored_flags,
+                file_backing: None,
                 pages: new_slots,
             },
         );
@@ -844,6 +849,82 @@ impl VmMapSet {
                 end,
                 prot,
                 flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
+                file_backing: None,
+                pages: slots,
+            },
+        );
+        self.coalesce_touching(start, end);
+        Ok(start)
+    }
+
+    /// Reserves a lazy `MAP_PRIVATE` file-backed VMA without allocating physical or PT frames.
+    ///
+    /// Called by [`crate::file_mmap::mmap_file`] after validating `fd`, `offset`, and `flags`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmap_file_reserved<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        asid: u16,
+        hint: u64,
+        aligned_len: u64,
+        prot: ProtFlags,
+        flags: MmapFlags,
+        backing: FileMmapBacking,
+    ) -> Result<u64, Errno> {
+        let page_count = usize::try_from(aligned_len / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
+        let is_fixed_noreplace = flags.contains(MmapFlags::FIXED_NOREPLACE);
+        let is_fixed = flags.contains(MmapFlags::FIXED) && !is_fixed_noreplace;
+
+        let (start, end) = if is_fixed || is_fixed_noreplace {
+            if !hint.is_multiple_of(PAGE_SIZE) || hint < USER_MMAP_MIN {
+                return Err(Errno::EINVAL);
+            }
+            let end = hint.checked_add(aligned_len).ok_or(Errno::ENOMEM)?;
+            if end > USER_VA_LIMIT {
+                return Err(Errno::ENOMEM);
+            }
+            if is_fixed_noreplace && self.has_overlap(hint, end) {
+                return Err(Errno::EEXIST);
+            }
+            (hint, end)
+        } else {
+            self.choose_unfixed_range(hint, aligned_len)?
+        };
+
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(page_count)
+            .map_err(|_| Errno::ENOMEM)?;
+        slots.resize(page_count, PageSlot::DemandZero);
+
+        if is_fixed {
+            let saved = self.collect_mapped_pages_in_range(start, end)?;
+            if !saved.is_empty() {
+                let mut unmap_ops = Vec::new();
+                unmap_ops
+                    .try_reserve_exact(saved.len())
+                    .map_err(|_| Errno::ENOMEM)?;
+                for entry in &saved {
+                    unmap_ops.push(MmuOp::unmap(entry.va));
+                }
+                let (applied, res) = run_map_batch_resumable(space, asid, &unmap_ops);
+                if let Err(err) = res {
+                    let _ = self.restore_saved_pages(space, asid, &saved[..applied]);
+                    return Err(Errno::from(err));
+                }
+            }
+            let _ = self.remove_range_metadata_and_scrub(space, alloc, start, end);
+        }
+
+        self.mappings.insert(
+            start,
+            VmMapping {
+                start,
+                end,
+                prot,
+                flags: backing.flags,
+                file_backing: Some(backing),
                 pages: slots,
             },
         );
@@ -1056,6 +1137,7 @@ impl VmMapSet {
                     end: new_page_end,
                     prot,
                     flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
+                    file_backing: None,
                     pages: new_slots,
                 },
             );
@@ -1258,6 +1340,7 @@ impl VmMapSet {
                     end: vma.end,
                     prot: vma.prot,
                     flags: vma.flags,
+                    file_backing: vma.file_backing,
                     pages: child_pages,
                 },
             );
@@ -1620,6 +1703,33 @@ impl VmMapSet {
 
             if right_idx < pages.len() {
                 let right_pages = pages.split_off(right_idx);
+                let right_backing = match vma.file_backing {
+                    Some(b) => match b.checked_advance(right_start - vma.start) {
+                        Some(adv) => Some(adv),
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(Errno::EOVERFLOW);
+                            }
+                            self.mappings.insert(
+                                vma.start,
+                                VmMapping {
+                                    start: vma.start,
+                                    end: vma.end,
+                                    prot: vma.prot,
+                                    flags: vma.flags,
+                                    file_backing: vma.file_backing,
+                                    pages: {
+                                        let mut restored = pages;
+                                        restored.extend(right_pages);
+                                        restored
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -1627,6 +1737,7 @@ impl VmMapSet {
                         end: vma.end,
                         prot: vma.prot,
                         flags: vma.flags,
+                        file_backing: right_backing,
                         pages: right_pages,
                     },
                 );
@@ -1647,6 +1758,7 @@ impl VmMapSet {
                         end: left_end,
                         prot: vma.prot,
                         flags: vma.flags,
+                        file_backing: vma.file_backing,
                         pages,
                     },
                 );
@@ -1775,6 +1887,10 @@ impl VmMapSet {
 
             if right_idx < pages.len() {
                 let right_pages = pages.split_off(right_idx);
+                let right_backing = vma.file_backing.map(|b| {
+                    debug_assert!(b.checked_advance(right_start - vma.start).is_some());
+                    b.checked_advance(right_start - vma.start).unwrap_or(b)
+                });
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -1782,6 +1898,7 @@ impl VmMapSet {
                         end: vma.end,
                         prot: vma.prot,
                         flags: vma.flags,
+                        file_backing: right_backing,
                         pages: right_pages,
                     },
                 );
@@ -1789,6 +1906,10 @@ impl VmMapSet {
 
             let mid_pages = pages.split_off(left_idx);
             if !mid_pages.is_empty() {
+                let mid_backing = vma.file_backing.map(|b| {
+                    debug_assert!(b.checked_advance(left_end - vma.start).is_some());
+                    b.checked_advance(left_end - vma.start).unwrap_or(b)
+                });
                 self.mappings.insert(
                     left_end,
                     VmMapping {
@@ -1796,6 +1917,7 @@ impl VmMapSet {
                         end: right_start,
                         prot: new_prot,
                         flags: vma.flags,
+                        file_backing: mid_backing,
                         pages: mid_pages,
                     },
                 );
@@ -1809,6 +1931,7 @@ impl VmMapSet {
                         end: left_end,
                         prot: vma.prot,
                         flags: vma.flags,
+                        file_backing: vma.file_backing,
                         pages,
                     },
                 );
@@ -1833,9 +1956,19 @@ impl VmMapSet {
             let cur_end = cur.end;
             let cur_prot = cur.prot;
             let cur_flags = cur.flags;
+            let cur_len = cur.len();
+            let cur_backing = cur.file_backing;
 
             let can_merge = self.mappings.get(&cur_end).is_some_and(|next| {
-                next.start == cur_end && next.prot == cur_prot && next.flags == cur_flags
+                let backing_ok = match (cur_backing, next.file_backing) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => left.is_contiguous_with(cur_len, right),
+                    _ => false,
+                };
+                next.start == cur_end
+                    && next.prot == cur_prot
+                    && next.flags == cur_flags
+                    && backing_ok
             });
 
             if can_merge {
@@ -2744,6 +2877,7 @@ mod tests {
                 end: USER_VA_LIMIT,
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
+                file_backing: None,
                 pages: Vec::new(),
             },
         );
@@ -2951,6 +3085,7 @@ mod tests {
                 end: DEFAULT_MMAP_BASE + 4 * PAGE_SIZE,
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
+                file_backing: None,
                 pages: Vec::new(),
             },
         );
