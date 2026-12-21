@@ -679,8 +679,10 @@ pub trait P0MemIo {
 /// (`partition_id - 1`) records every pending slot idempotently with zero
 /// cross-tenant starvation, zero `Ebusy`, and zero spinlocks.
 ///
-/// Doorbell IPIs are raised only on an agent's `0 -> nonzero` bitmap transition
-/// so repeated `SnapCommitAck` calls on already-pending slots coalesce cleanly.
+/// Doorbell IPIs are raised only on a `0 -> 1` transition of a specific slot bit
+/// so repeated `SnapCommitAck` calls on already-pending slots coalesce cleanly,
+/// while a newly submitted distinct slot between `peek_into` and `consume_notices`
+/// always raises `P0_EV_SNAP_ACK` and wakes a sleeping worker.
 #[repr(C, align(64))]
 pub struct SnapAckQueue {
     /// Bitmask of agents (`bit = partition_id - 1`) with at least one pending slot.
@@ -715,8 +717,10 @@ impl SnapAckQueue {
     /// Idempotently marks the `SNAP_CTRL_G2P_DATA` slot corresponding to
     /// `ack_dma_off` pending for agent `partition_id`.
     ///
-    /// Returns `Ok(true)` **iff** this agent's bitmap transitioned from `0` to
-    /// nonzero (the sole transition that raises `P0_EV_SNAP_ACK` / sends an IPI).
+    /// Returns `Ok(true)` **iff** that specific slot bit transitioned from `0`
+    /// to `1` (suppressing duplicate same-slot spam while guaranteeing a newly
+    /// submitted slot between `peek_into` and `consume_notices` still raises
+    /// `P0_EV_SNAP_ACK` and wakes a sleeping worker).
     pub fn record_slot(&self, partition_id: u16, ack_dma_off: u32) -> Result<bool, P0GateError> {
         if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
             return Err(P0GateError::InvalidAgentPartition { partition_id });
@@ -729,7 +733,7 @@ impl SnapAckQueue {
         let prev_slots = self.agent_slots[agent_idx].fetch_or(slot_bit, Ordering::AcqRel);
         self.pending_agents
             .fetch_or(1u64 << agent_idx, Ordering::Release);
-        Ok(prev_slots == 0)
+        Ok((prev_slots & slot_bit) == 0)
     }
 
     /// Compatibility helper recording a [`SnapCommitAckNotice`] into the
@@ -888,7 +892,7 @@ pub struct SnapCommitAckOutcome {
 ///    [`SnapAck::decode`].
 /// 4. Idempotently sets the agent's `SNAP_CTRL_G2P_DATA` slot bit in the serving
 ///    worker's lock-free [`SnapAckQueue`].
-/// 5. **Only on a `0 -> nonzero` transition** of that agent's bitmap, raises
+/// 5. **Only on a `0 -> 1` transition of that specific slot bit**, raises
 ///    [`P0_EV_SNAP_ACK`] on the serving worker's `VcpuSharedState` using
 ///    `raise_events_and_check_poll_active` and sends a doorbell IPI iff `poll_active == 0`.
 ///    Once published in the bitmap, returns `Ok` even if sending the IPI fails
@@ -928,8 +932,8 @@ where
                 worker_id: route.worker_id,
             })?;
 
-    let became_nonzero = queue.record_slot(caller_partition_id, ack_dma_off)?;
-    let ipi_sent = if became_nonzero {
+    let slot_became_pending = queue.record_slot(caller_partition_id, ack_dma_off)?;
+    let ipi_sent = if slot_became_pending {
         let worker_polling = shared.raise_events_and_check_poll_active(P0_EV_SNAP_ACK);
         if !worker_polling {
             // Slot bit and P0_EV_SNAP_ACK are already published; never return Err after side effect.
@@ -2591,7 +2595,9 @@ mod tests {
             .unwrap();
             assert_eq!(out.ipi_sent, i == 0);
         }
-        // Agent 1 adds a second distinct slot while slot 0 is still un-drained: still 1 IPI!
+        // Agent 1 adds a second distinct slot while slot 0 is still un-drained:
+        // triggers a 0 -> 1 transition for slot 1 (preventing lost wakeup between
+        // peek_into and consume_notices), while repeating slot 1 is suppressed.
         let out_s1 = handle_snap_commit_ack(
             &map,
             1,
@@ -2602,10 +2608,21 @@ mod tests {
             &mut ipi,
         )
         .unwrap();
-        assert!(!out_s1.ipi_sent);
-        assert_eq!(ipi.0, vec![0]);
+        assert!(out_s1.ipi_sent);
+        let out_s1_dup = handle_snap_commit_ack(
+            &map,
+            1,
+            slot1 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(!out_s1_dup.ipi_sent);
+        assert_eq!(ipi.0, vec![0, 0]);
 
-        // Agent 2 is NEVER starved and gets its own 0 -> nonzero IPI.
+        // Agent 2 is NEVER starved and gets its own 0 -> 1 slot IPI.
         let out_a2 = handle_snap_commit_ack(
             &map,
             2,
@@ -2617,7 +2634,7 @@ mod tests {
         )
         .unwrap();
         assert!(out_a2.ipi_sent);
-        assert_eq!(ipi.0, vec![0, 0]);
+        assert_eq!(ipi.0, vec![0, 0, 0]);
 
         // Drain synthesizes exactly 3 distinct (agent, slot) notices in order.
         let mut p0_mem = MockP0Mem::new(4096);
@@ -2638,7 +2655,7 @@ mod tests {
         );
         assert!(queues.queue(0).unwrap().is_empty());
 
-        // After draining to 0, a new SnapCommitAck triggers a fresh 0 -> nonzero IPI.
+        // After draining to 0, a new SnapCommitAck triggers a fresh 0 -> 1 IPI.
         ipi.0.clear();
         let out_again = handle_snap_commit_ack(
             &map,
@@ -2652,6 +2669,78 @@ mod tests {
         .unwrap();
         assert!(out_again.ipi_sent);
         assert_eq!(ipi.0, vec![0]);
+    }
+
+    #[test]
+    fn snap_ack_interleaved_slot_between_peek_and_consume_never_loses_wakeup() {
+        let map = test_map_two_agents();
+        let w0 = AtomicVcpuSharedState::new();
+        let w1 = AtomicVcpuSharedState::new();
+        let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
+        let queues = SnapAckQueueTable::new();
+        let q0 = queues.queue(0).unwrap();
+        let mut ipi = MockDoorbellIpi(Vec::new());
+        let mut arena = MockArena::new();
+        let slot0 = SNAP_CTRL_G2P_DATA.offset;
+        let slot1 = slot0 + SNAP_CTRL_G2P_SLOT_SIZE;
+        let encoded = SnapAck::skipped([0x33; 16]).encode().unwrap();
+        arena.write_at(slot0, &encoded);
+        arena.write_at(slot1, &encoded);
+
+        // 1. Agent 1 submits slot 0 -> raises P0_EV_SNAP_ACK and sends IPI.
+        let out0 = handle_snap_commit_ack(
+            &map,
+            1,
+            slot0 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(out0.ipi_sent);
+        assert_eq!(w0.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+
+        // 2. P0 wakes and clears P0_EV_SNAP_ACK, then peeks [slot 0].
+        assert_eq!(w0.swap_pending_events(0, Ordering::AcqRel), P0_EV_SNAP_ACK);
+        let mut peeked = [SnapCommitAckNotice::default(); 4];
+        let n = q0.peek_into(&mut peeked);
+        assert_eq!(n, 1);
+        assert_eq!(peeked[0].ack_dma_off, slot0 as u32);
+
+        // 3. Before P0 consumes [slot 0], Agent 1 submits slot 1!
+        ipi.0.clear();
+        let out1 = handle_snap_commit_ack(
+            &map,
+            1,
+            slot1 as u32,
+            &arena,
+            &queues,
+            &worker_shared,
+            &mut ipi,
+        )
+        .unwrap();
+        assert!(
+            out1.ipi_sent,
+            "new slot 1 must raise doorbell IPI even while slot 0 is un-consumed"
+        );
+        assert_eq!(ipi.0, vec![0]);
+        assert_eq!(w0.load_pending_events(Ordering::Acquire), P0_EV_SNAP_ACK);
+
+        // 4. P0 consumes only [slot 0]: slot 1 remains intact and pending_agents stays set.
+        assert_eq!(q0.consume_notices(&peeked[..n]), 1);
+        assert_eq!(q0.len(), 1);
+        assert!(!q0.is_empty());
+
+        // 5. Next PollSnapCommitAcks drains slot 1 cleanly; queue is now empty.
+        let mut p0_mem = MockP0Mem::new(4096);
+        let got = handle_poll_snap_commit_acks(&map, 0, 0, 0x100, 0x100, 4, &queues, &mut p0_mem)
+            .unwrap();
+        assert_eq!(got, 1);
+        let b = &p0_mem.ram[0x100..0x108];
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 1);
+        assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), slot1 as u32);
+        assert!(q0.is_empty());
     }
 
     struct FailingEventIpi;
