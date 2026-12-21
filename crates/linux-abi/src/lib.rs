@@ -10,8 +10,11 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
+pub mod file_mmap;
+pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod futex_rseq;
+pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;
 pub mod process;
@@ -45,7 +48,27 @@ pub use eventfd::{
 pub use fd_table::{
     FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
     FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_DIRECT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY,
+};
+pub use file_mmap::{
+    compute_fault_around_window, mmap_file, munmap_file, resolve_file_page_fault, FileCacheKey,
+    FileFaultOutcome, FileMmapBacking, FilePageCache, FilePageCacheStats, MmapArgs,
+    DEFAULT_FILE_PAGE_CACHE_CAPACITY, FAULT_AROUND_PAGES, SIGBUS,
+};
+pub use file_syscalls::{
+    compose_posix_mode, dir_entry_kind_to_dt, dirent64_reclen, encode_dirent64, sys_close_file,
+    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek, sys_mkdirat,
+    sys_openat, sys_pread64, sys_pread64_with_preempt, sys_pwrite64, sys_pwrite64_with_preempt,
+    sys_read_file, sys_read_file_with_preempt, sys_readv_file, sys_readv_file_with_preempt,
+    sys_renameat, sys_renameat2, sys_statx, sys_truncate, sys_unlinkat, sys_write_file,
+    sys_write_file_with_preempt, sys_writev_file, sys_writev_file_with_preempt, FsContext,
+    LinuxStat, Statx, StatxTimestamp, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
+    DIRENT64_HEADER_LEN, DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN, MAX_APPEND_STAGE_BYTES, MAX_IO_CHUNK,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, SEEK_CUR, SEEK_END, SEEK_SET, STATX_ATIME,
+    STATX_BASIC_STATS, STATX_BLOCKS, STATX_BTIME, STATX_CTIME, STATX_GID, STATX_INO, STATX_MODE,
+    STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_SIZE_BYTES, STATX_TYPE, STATX_UID, STAT_SIZE_BYTES,
+    S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use futex_rseq::{
@@ -66,6 +89,26 @@ pub use futex_rseq::{
     RSEQ_CS_FLAG_NO_RESTART_ON_MIGRATE, RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT,
     RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL, RSEQ_FLAG_UNREGISTER, SYS_GET_ROBUST_LIST,
     SYS_SET_ROBUST_LIST,
+};
+pub use misc_syscalls::{
+    copy_uts_field, fstat_for_pseudo_node, generate_boot_id, getrandom_entropy_mode, makedev,
+    readlink_pseudo_node, render_proc_maps, render_proc_node, resolve_pseudo_path,
+    statx_for_pseudo_node, sys_getcpu, sys_getcpu_with_id, sys_getegid, sys_geteuid, sys_getgid,
+    sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getrandom_with_preempt,
+    sys_getresgid, sys_getresgid_with_saved, sys_getresuid, sys_getresuid_with_saved,
+    sys_getrlimit, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setrlimit, sys_setsid,
+    sys_sysinfo, sys_umask, sys_uname, validate_getrandom_flags, EntropyError, EntropyIoOutcome,
+    EntropyMode, EntropySource, MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode,
+    PseudoPathMatch, RLimit, ResourceLimits, SysInfo, UtsName, DEFAULT_RLIMIT_MEMLOCK,
+    DEFAULT_RLIMIT_MSGQUEUE, DEFAULT_RLIMIT_NOFILE_MAX, DEFAULT_RLIMIT_NPROC,
+    DEFAULT_RLIMIT_STACK_CUR, DEVFS_DEV_MINOR, DEV_NULL_RDEV, DEV_RANDOM_RDEV, DEV_URANDOM_RDEV,
+    DEV_ZERO_RDEV, DT_CHR, DT_CHR_TYPE, GETRANDOM_CHUNK_SIZE, GETRANDOM_MAX_LEN, GRND_INSECURE,
+    GRND_NONBLOCK, GRND_RANDOM, GRND_VALID_FLAGS, O_NOFOLLOW, PROCFS_DEV_MINOR, PSEUDO_DEV_MAJOR,
+    PSEUDO_MAX_COMPONENTS, PSEUDO_MAX_PATH_LEN, PSEUDO_MAX_RENDER_BYTES, PSEUDO_OBJECT_ID_BASE,
+    RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_SIZE, RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS,
+    SYSINFO_SIZE, S_IFCHR, UTSNAME_FIELD_LEN, UTSNAME_SIZE,
 };
 pub use page_fault::{
     resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,

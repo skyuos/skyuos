@@ -614,6 +614,44 @@ impl ReleaseTracker {
         Ok(())
     }
 
+    /// Validates all preconditions for [`Self::release_with_hook`] (with
+    /// `SnapshotGate::none()`) without mutating `self` or `allocator`, enabling
+    /// atomic multi-block release in test-only `crate::snapshot::delete_snapshot`.
+    #[cfg(test)]
+    pub(crate) fn validate_unmarked(
+        &self,
+        bp: BlkPtr,
+        freeing_txg: Txg,
+        curr_txg: Txg,
+        allocator: &PoolAllocator,
+    ) -> Result<(), ReleaseError> {
+        let ext = validate_blkptr_bounds(bp, allocator.data_start(), allocator.data_end())?;
+        if bp.birth_txg > freeing_txg {
+            return Err(ReleaseError::BirthAfterFreeing {
+                block: bp.offset_blocks,
+                birth_txg: bp.birth_txg,
+                freeing_txg,
+            });
+        }
+        if freeing_txg > curr_txg {
+            return Err(ReleaseError::FreeingAfterCurrent {
+                block: bp.offset_blocks,
+                freeing_txg,
+                curr_txg,
+            });
+        }
+        if let Some(&existing_txg) = self.tracked_blocks.get(&bp.offset_blocks) {
+            return Err(ReleaseError::DoubleRelease {
+                block: bp.offset_blocks,
+                existing_txg,
+            });
+        }
+        if allocator.is_on_disk_free(bp.offset_blocks) {
+            return Err(ReleaseError::Alloc(AllocError::DoubleFree(ext)));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn release_inner<H: HoldHook>(
         &mut self,

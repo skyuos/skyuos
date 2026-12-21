@@ -356,7 +356,42 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS16
 
-_Pending._
+- Branch: `gemini/FS16-snapshot-delete`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/release.rs`: added `pub(crate) ReleaseTracker::validate_unmarked` so test-only `snapshot::delete_snapshot` pre-validates all Rule 2 released blocks atomically before invoking `HoldHook` or mutating state.
+  - `src/snapshot.rs` (`DeleteSnapshotResult` re-exported from `src/lib.rs`; standalone `delete_snapshot` is `#[cfg(test)] pub(crate)`):
+    - Added `DeadlistError::SnapshotsNotStrictlySorted` and `DeadlistError::Release(ReleaseError)` (wired into `is_io_error`, `Display`, and `From<ReleaseError>`).
+    - Added `DeleteSnapshotResult` (`deleted_slot`, `predecessor_slot`, `released_entries`, `merged_entries`, `freed_node_bps`, `new_pred_node_bps`, `deleting_txg`, `held_count`, `deferred_count`, `drained_immediately_count`, `immediate_reuse_count`).
+    - Factored `pub(crate) append_to_loaded_deadlist` out of `append_to_deadlist` so Rule 2 merges reuse the already-loaded predecessor deadlist without a second read.
+    - Added `pub(crate) PreparedSnapshotDelete` / `prepare_snapshot_delete`: enforces `deleted_slot.txg < deleting_txg` and `max_txg < deleting_txg` (never allowing `ImmediateReuse` on live blocks), strictly verifies ascending snapshot table, `Deadlist[S_k]`, and every surviving snapshot's deadlist canonical shape + `phys_blake3` via `load_deadlist_with_nodes`, enforces cross-snapshot physical node/entry disjointness even when `merge_entries` is empty, saves `pred_loaded`, and partitions entries by `bp.birth_txg <= S_{k-1}.txg` without mutating state.
+    - Standalone `#[cfg(test)] pub(crate) delete_snapshot(...)`: mirrors `Pool::commit_txg_internal` by rejecting `bp.birth_txg >= deleting_txg` for every entry and node block, reuses `pred_loaded` via `append_to_loaded_deadlist`, rolls back `allocator` cleanly on any error (including mid-loop release error), and leaves production callers strictly on `Pool::delete_snapshot*`.
+  - `src/txg.rs`:
+    - Added `TxgError::Hold(HoldError)` (with `is_io_error`, `Display`, `From<HoldError>`) and extended `TxgError::is_io_error` for `DeadlistError::Release`.
+    - Added `Pool::delete_snapshot(name, io, timestamp_ns, tracker, hold_hook)`, `Pool::delete_snapshot_by_id(snap_id, io, timestamp_ns, tracker, hold_hook)`, and `Pool::release_hold(holds, hold_id, tracker)` (reusable by `FS30`, `FS32`, and `FS41`).
+    - Refactored `Pool::commit_txg_checked` over `commit_txg_internal` so `CommitCheckOutcome` and `recv.rs` stay untouched while `delete_snapshot*` executes atomically across Phases 0b–4: removes `S_k` before Phase 1b (coalescing Rule 2 merges with any uncommitted Rule 1 frees when deleting `S_latest`), reuses `prep.pred_loaded` via `append_to_loaded_deadlist`, marks all Rule 2 released entries and deadlist node blocks `on_disk_free` only before `alloc_tree::persist`, pre-validates `tracker` before Barrier #1, routes every released block (and any uncommitted prior-TXG dataset free when `hold_hook` is present) uniformly through `ReleaseTracker::release_already_marked_with_hook` strictly after Barrier #2 (with `debug_assert!` + counted fallback to `DeferredFree`, zero post-commit panics) so `tracker` and `hold_hook` stay untouched on any error, rolls back on non-I/O errors, and latches `VolumeState::Failed` on any I/O error.
+  - Unit tests (10 new tests in `snapshot::tests` + extended `deadlist_error_display_and_error_trait`):
+    - `delete_oldest_snapshot_releases_all_entries_and_nodes_after_durability`
+    - `delete_middle_snapshot_partitions_by_predecessor_txg_and_reopens` (verifying `a1 <= s1.txg` merge, `b1 > s1.txg` release, untouched `s3`, set-partition disjointness, and reopen)
+    - `delete_newest_snapshot_merges_into_predecessor_and_redirects_overwrites` (subsequent `<= s1.txg` overwrites target `s1`, `> s1.txg` go to `DeferredFree`)
+    - `draft_v4_counterexample_hold_protects_deleted_snapshot_deadlist_block` (exact §6.2 line 621 TXG `90 -> 95 -> 100 -> 105 -> 106` sequence confirming `bp_90` enters `HeldForSend[H_95]`, stays readable from `R_95`, survives `drain_deferred_tracker`, and drains cleanly after `pool.release_hold`)
+    - `delete_snapshot_missing_corrupt_nospace_rollback_and_io_poisoning` (missing name/ID, corrupt deadlist rollback, real `NoSpace` rollback, read/write/flush I/O poisoning + power-loss reopen)
+    - `standalone_delete_snapshot_api_and_unsorted_rejection`
+    - `delete_newest_snapshot_coalesces_uncommitted_rule1_frees_and_holds`
+    - `delete_snapshot_rejects_cross_snapshot_deadlist_aliases` (forged checksum-valid uberblock aliasing predecessor/newer deadlist root and standalone shared entry block)
+    - `prepare_and_standalone_delete_reject_non_past_txgs` (`deleted_slot.txg == deleting_txg`, `max_txg == deleting_txg`, and `node.birth_txg == deleting_txg`)
+    - `delete_multileaf_deadlist_and_middle_snapshot_under_hold_and_reopen` (level-1 indirect deadlist >63 entries, middle snapshot deleted under an active send hold, crash/reopen recovering held blocks cleanly with zero leaks)
+- **Complexity bounds, `FS21` reconciliation, and notes for `FS30`, `FS32`, and `FS41`:**
+  - **Actual complexity bound:** cross-snapshot alias verification in `prepare_snapshot_delete` scans every active snapshot's deadlist (`O(sum |Deadlist|)` in I/O and heap across up to `MAX_SNAPSHOTS = 16`, up to 32-slot uberblock ring) so a checksum-valid uberblock cannot leave a surviving deadlist aliasing freed target blocks. Merging into `Deadlist[S_{k-1}]` rewrites the predecessor deadlist (`O(|Deadlist[S_k]| + |Deadlist[S_{k-1}]|)` writes) via `append_to_loaded_deadlist`, reusing the already-loaded predecessor copy without double-loading.
+  - **`FS21` hold-reserve APIs on `main`:** `SendHoldTable` now provides `enforce_hold_reserve`, `reclaim_for_allocation`, `prepare_write`, `drop_all_with_revokes`, `default_hold_reserve_blocks`, and `RevokeReport` (complementing `Pool::release_hold` for single-hold release). Because `Pool::delete_snapshot` is generic over `H: HoldHook`, post-delete `enforce_hold_reserve` enforcement is **deferred to `FS32` / caller policy**.
+  - **`hold_hook` asymmetry (`FS20`/`FS21`):** `Pool::delete_snapshot` routes uncommitted prior-TXG dataset frees through `hold_hook` alongside Rule 2 frees, whereas ordinary `Pool::commit_txg` returns uncommitted prior-TXG dataset frees in `TxgCommitResult::freed` for the caller to route through `ReleaseTracker` / `SendHoldTable`.
+  - `Pool::delete_snapshot` commits immediately at `deleting_txg = pool.curr_txg()`; callers drain `DeferredFree[deleting_txg]` afterward via `Pool::drain_deferred_tracker`.
+  - `FS41` can mirror `prepare_snapshot_delete` / `Pool::delete_snapshot`: Rule 2 moves `to_merge` from `Deadlist[S_k]` into `Deadlist[S_{k-1}]`, moves `to_release` and deleted/superseded deadlist nodes into `FreeAllocTree \ Allocatable` (`HeldForSend` or `DeferredFree[deleting_txg]`), and preserves the exact §6.2 set-partition invariant.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --locked -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS17
 
@@ -444,11 +479,62 @@ _Pending._
 
 ## FS21
 
-_Pending._
+- Branch: `gemini/FS21-hold-revocation`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/holds.rs` (re-exported from `src/lib.rs`):
+    - Reserve cap defaults & wire-compatible revocation types (mirroring `hv_abi::snap_ctrl::{SnapRevoke, SnapRevokeReason}` byte-for-byte per §6.3 because `snapfs-core` does not depend on `hv-abi`):
+      - `DEFAULT_HOLD_RESERVE_DIVISOR = 10`, `default_hold_reserve_blocks(data_blocks) -> u64` (`data_blocks / 10`, 10% rounded down).
+      - `SNAP_REVOKE_TAG = 0x03`, `SNAP_REVOKE_LEN = 32`, `SnapRevokeReason::{ReserveExceeded = 0, AllocatorPressure = 1, Restart = 2}` (`as_u8`, `from_u8`), `SnapRevoke { reason, hold_id }` (`new`, `const fn encode() -> [u8; 32]`).
+      - `AllocRequirement::{Blocks(u64), Contiguous(u64)}` (`is_satisfied(&PoolAllocator)`) and `RevokeReport { revocations, summaries, satisfied }` (`is_empty`, `revoked_count`, `released_blocks`, `demoted_to_hold`, `deferred`, `drained_immediately`, `immediate_reuse`).
+    - `SendHoldTable` additions (`new` defaults `hold_reserve_blocks` to `None`, resolved dynamically as `default_hold_reserve_blocks(data_blocks)` against `allocator`):
+      - Config: `with_hold_reserve_blocks(cap)`, `for_layout(&PoolLayout)`, `configured_hold_reserve_blocks()`, `effective_hold_reserve_blocks(&PoolAllocator)`, `set_hold_reserve_blocks(cap)`, `reset_hold_reserve_to_default()`, `would_exceed_reserve(additional_held_blocks, &PoolAllocator)`.
+      - Oldest-to-newest revocation via `release_hold` -> `ReleaseTracker::release_already_marked_with_hook` (atomic pre-validation of the needed hold prefix before mutating state so no `SnapRevoke` is lost on `HoldError`; loops past older holds releasing `0` blocks or non-durable blocks):
+        - `enforce_hold_reserve(additional_held_blocks, curr_txg, tracker, allocator)` (`ReserveExceeded`).
+        - `reclaim_for_allocation(requirement, curr_txg, tracker, allocator)` (`AllocatorPressure`, runs even when under `hold_reserve_blocks`).
+        - `prepare_write(additional_held_blocks, requirement, curr_txg, tracker, allocator)` (emits `ReserveExceeded` while over cap, then `AllocatorPressure` while allocation remains unsatisfied).
+      - `drop_all_with_revokes() -> Vec<SnapRevoke>` drops all volatile holds on restart in oldest-to-newest order with `SnapRevokeReason::Restart` (keeping `next_hold_id` monotonic and leaving existing `drop_all()` unchanged).
+  - Notes for `FS22`, `FS32`, and `FS41`:
+    - `FS22`: configure `SendHoldTable::with_hold_reserve_blocks(boot_info.hold_reserve_blocks)` (or `for_layout`), forward `report.revocations` / `drop_all_with_revokes()` directly into `SNAP_CTRL_G2P_RING` via `SnapRevoke::encode()` (zero-padded to 128 B) or `hv_abi::snap_ctrl::SnapRevoke`.
+    - `FS32`: drive two-hold and overlapping-hold revocation sequences via `enforce_hold_reserve`, `reclaim_for_allocation`, and `prepare_write`, asserting `report.revocations` order/reasons and `Allocatable`/`DeferredFree`/`HeldForSend` block conservation.
+    - `FS41`: `SendHoldTable` never drops a hold without re-entering `ReleaseTracker::release_already_marked_with_hook`, never double-revokes (removes from `self.holds` before release), and keeps non-durable freed blocks in `DeferredFree` (`on_disk_free \ allocatable`) so `AllocatorPressure` cannot induce premature reuse.
+  - Unit tests (10 new tests in `holds::tests`): default/override reserve config & `would_exceed_reserve` saturation, `SnapRevoke` 32-byte wire encoding & `from_u8`, `ReserveExceeded` oldest-first stopping when under cap + `additional_held_blocks` + deferred non-durable blocks + no double-revoke, oldest-empty hold looping to newer hold (§6.3 step 4), `AllocatorPressure` under reserve cap (single-block, contiguous extent, empty older hold, non-durable deferred returning `satisfied = false`), `prepare_write` switching `ReserveExceeded -> AllocatorPressure`, `drop_all_with_revokes` oldest-to-newest `Restart` + monotonic IDs + `load_from_disk` recovery, pre-validation atomicity (both full rollback when `H_95` is invalid and untouched `H_95` when `H_90` alone suffices), same-TXG hold demotion continuing cleanly to revoke `H_95`, and demotion-aware pre-validation atomicity across both `ReserveExceeded` and `AllocatorPressure`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS22
 
-_Pending._
+- Branch: `gemini/FS22-checkpoint-step`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, adds only workspace-local `hv-abi = { path = "../hv-abi" }` so `Cargo.lock` diff is `+1` line with zero external crates):
+  - `src/checkpoint.rs` (exported and re-exported from `src/lib.rs`):
+    - **`FS21` <-> `hv-abi` `SnapRevoke` reconciliation:** compile-time checks verifying `SNAP_REVOKE_TAG`, `SNAP_REVOKE_LEN`, `BLKPTR_LEN == SNAP_BLKPTR_LEN`, `SNAP_CTRL_G2P_SLOT_SIZE == SNAP_ACK_LEN`, and `SNAP_CTRL_P2G_SLOT_SIZE == SNAP_RELEASE_LEN`, plus bidirectional `From` conversions between `holds::{SnapRevoke, SnapRevokeReason}` and `hv_abi::snap_ctrl::{SnapRevoke, SnapRevokeReason}`.
+    - **`CheckpointStep` (intentionally non-`Clone`, immutable `holds()`/`tracker()` accessors only):**
+      - Constructors: `new`, `for_pool` (10% default reserve + `boot_hold_id_seed(pool.committed_txg())`), `for_pool_with_nonce` (10% default reserve + `boot_hold_id_seed_with_nonce(boot_nonce)`), `with_hold_reserve`, and `with_hold_id_seed` (for explicit non-zero boot epoch / CSPRNG nonce). `boot_hold_id_seed(txg) = ((txg & 0xFFFF_FFFF) << 32) | 1` prevents stale pre-restart `SnapRelease` messages across TXGs; for same-TXG restarts after a clean-pool hold, callers MUST pass a boot nonce (`for_pool_with_nonce` / `with_hold_id_seed`), construct the step only after `rotate_log_key` commits a new TXG, or drain stale P2G entries before the first hold.
+      - Pre-validated commit + hold ordering: checks `MAX_SEND_HOLDS`, clean-pool already-held double-doorbell skip, `can_create_hold`, and `Pool::commit_txg_for_checkpoint` (`validate_prior_freed` + `held_check` before Barrier #1). On `NoSpace`, loops revoking holds oldest-to-newest (`AllocatorPressure`, bounded by `MAX_SEND_HOLDS`), retrying until commit succeeds or all holds are exhausted, and returns accumulated `SnapRevoke` notices on `CheckpointAck::Committed` (or buffers them in `take_pending_revokes()` if commit still fails). After Barrier #2, creates the hold and encodes `SnapAck` first, then calls `route_commit` (routing `commit.freed` through `HoldHook`, draining durable unheld frees up to `committed_txg`, and calling `holds.enforce_hold_reserve(0, ...)` returning `ReserveExceeded` `SnapRevoke` notices).
+      - `handle_doorbell`: drains `SNAP_CTRL_P2G_DATA` releases first (advancing past malformed slots), then checkpoints only when `checkpoint_tick == true`.
+      - `apply_snap_release` / `apply_snap_release_bytes` / `cancel_hold`: validates wire `SnapRelease` via `hv-abi`; ignores valid unknown/stale/duplicate/revoked hold IDs idempotently (`SnapReleaseApplied::IgnoredUnknownHold`).
+      - `drop_all_on_restart(&mut self, pool)` releases held blocks in-process with zero leak; `drop_all_before_pool_drop(&mut self)` is documented strictly for immediate `Pool` drop on true guest restart.
+    - **Control-ring slot helpers (require a private copy of shared DMA bytes per §3.2):** `G2pRecord::{Ack, Revoke}`, `RingRead::{Record, CorruptSlot}`, `encode_g2p_{ack,revoke,}_slot`, `decode_g2p_slot`, `g2p_ring_is_full`, `p2g_ring_is_full`, `g2p_free_slots`, `write_g2p_slot`/`write_p2g_slot` (returning `(arena_dma_off: u32, next_head: u32)`, rejecting `used > SLOTS` with `RingCorrupt`), and `read_g2p_slot`/`read_p2g_slot` (rejecting `used > SLOTS` with `RingCorrupt` and advancing cursor on `RingRead::CorruptSlot`).
+    - `CheckpointError` (`Txg`, `IntentLog`, `Hold`, `Release`, `Codec`, `BlkPtr`, `NoCommittedUberblock`, `StepNotAttached`, `RingFull`, `RingEmpty`, `RingCorrupt`, `RingBufferTooSmall`; `is_io_error` covers `Txg`, `IntentLog`, `Release`, and `Hold` I/O errors).
+  - `src/holds.rs`: added `SendHoldTable::seed_next_hold_id` and `can_create_hold`.
+  - `src/txg.rs`: added `TxgError::is_no_space`, `pub(crate) fn commit_txg_for_checkpoint` (with `held_check` + `validate_prior_freed` before Barrier #1, skipping direct `DeferredFree` enqueue), and `pub(crate) fn with_allocator_mut` enforcing `ensure_clean()`.
+  - `src/fs.rs`: added `attach_checkpoint_step`, `detach_checkpoint_step` (documented caution against stranding held blocks), `checkpoint_step`, `take_pending_revokes`, `checkpoint_for_send`, `checkpoint_for_send_with_step` (documented auto-drain caveat when unattached), and `handle_snap_doorbell` (returning `StepNotAttached` when unattached) wrapping `IntentLogWriter::prepare_checkpoint` / `confirm_checkpoint` and clearing `pending_log_ops`/`log_covers_dirty`. Non-doorbell `SnapFs` commits (`fsync`, `sync`, and the `checkpoint_and_sync` preceding `rotate_log_key`; note `IntentLogWriter::rotate_and_commit_log_key` commits directly via `pool.commit_txg`) automatically route freed blocks through the attached `CheckpointStep` and buffer `SnapRevoke` notices. Mutating `FsOps` calls (`run_atomic`) reclaim holds oldest-to-newest on `NoSpace` via shared `CheckpointStep::reclaim_for_no_space`, buffering `AllocatorPressure` notices in `pending_revokes`, and retry in a bounded loop.
+  - Notes for `FS34`, `CK05`, and `LX17`:
+    - `FS34`: attach `CheckpointStep` on `SnapFs` and drive `checkpoint_for_send` / `handle_snap_doorbell` / `fsync` / `sync`, verifying `SnapAck::decode`, two-hold `Skipped`, reserve & `NoSpace` revocation (write and commit paths), crash-after-doorbell reopen, and stale-release rejection.
+    - `CK05`: decode `G2pRecord` from a private copy of `SNAP_CTRL_G2P_DATA` via `read_g2p_slot` (handling `RingRead::CorruptSlot` and `RingCorrupt`), pass `ack.root_blkptr` to `BlkPtr::decode` and `snapfs_core::send`, and push `SnapRelease` via `write_p2g_slot`.
+    - `LX17`: attach `CheckpointStep::with_hold_reserve` / `with_hold_id_seed` / `for_pool_with_nonce` on `SnapFs`, call `handle_snap_doorbell` on `EV_SNAP_DOORBELL` (passing a private copy of `SNAP_CTRL_P2G_DATA` and the real tick flag), publish emitted `SnapAck`/`SnapRevoke` (plus `take_pending_revokes()`) via `write_g2p_slot`, and pass the returned `u32` `arena_dma_off` to `HvCall::SnapCommitAck`.
+  - Unit tests (14 tests in `checkpoint::tests`): `FS21` <-> `hv_abi` `SnapRevoke` wire parity, normal doorbells (2 holds + clean-pool double-doorbell skip + 3rd `Skipped` zero-I/O), `SnapRelease` drain + unblock, reserve overflow revoking oldest hold with `SnapRevoke(ReserveExceeded)`, duplicate/unknown/malformed `SnapRelease`, commit write + Barrier #1/#2 flush failures poisoning volume, in-process restart release + boot-seed stale-release rejection + `cancel_hold`, `SnapFs::checkpoint_for_send` crash-after-doorbell reopen with live intent log + non-doorbell `sync` routing, `NoSpace` commit reclaim emitting `SnapRevoke(AllocatorPressure)`, multi-hold `NoSpace` reclaim loop on non-doorbell `SnapFs::sync` (H1 insufficient, revokes H2 and commits), write-path `NoSpace` reclaim via `SnapFs::run_atomic` + `StepNotAttached`, same-TXG reboot with boot nonce rejecting stale clean-hold release, `handle_doorbell` draining P2G before tick + skipping corrupt slot, and `G2P`/`P2G` ring round-trip/over-occupancy/corrupt-slot cursor advance/bounds checks.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `git diff origin/main -- Cargo.lock` (`+ "hv-abi",` only)
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  - `cargo test --locked -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS23
 
@@ -544,7 +630,26 @@ _Pending._
 
 ## FS27
 
-_Pending._
+- Branch: `gemini/FS27-base-record`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/base_record.rs` (exported and re-exported from `src/lib.rs`):
+    - `LineageId` (`[u8; LINEAGE_ID_LEN]`, 16 bytes — matches `ckpt_types::LINEAGE_ID_LEN` and `partition0_io::LineageId`).
+    - `BaseRecord { manifest_id: ManifestId, base_logical_digest: [u8; DIGEST_128_LEN], local_txg: Txg, lineage_id: LineageId }` (`base_logical_digest` is 16 bytes matching `ObjSetRoot::logical_blake3`, `BlkPtr::logical_blake3`, `StreamBase::root_logical`, `StreamHeader::target_root_logical`, `RecvSummary::root_logical_blake3`, and `CheckpointManifest::root_logical_blake3`).
+    - Strict separation from `sender_txg`: `BaseRecord::from_recv` / `AgentBaseState::set_from_recv` take `&RecvSummary` (whose only TXG is `local_commit_txg`; `SendSummary::sender_txg` is never accepted or stored), and `BaseRecord::from_pin` / `AgentBaseState::set_from_pin` take an explicit pool-local `local_txg: Txg`.
+    - `AgentBaseState` (`new`, `with_lineage`, `current`, `active_lineage`, `manifest_id`, `set_from_pin`, `set_from_recv`, `clear_on_rollback`, `clear_on_branch_switch`, `check_for_incremental`, `check_recv_header`) and `BaseRecordTable` (multi-agent `BTreeMap<u64, AgentBaseState>`).
+    - `set_from_pin` rejects cross-lineage updates without `clear_on_branch_switch` (`LineageMismatch`) and local TXG regressions on the same lineage without `clear_on_rollback` (`LocalTxgRegression`). `clear_on_rollback` clears `base` while keeping `active_lineage`; `clear_on_branch_switch(new_lineage)` clears `base` (even if `new_lineage` equals the old lineage) and updates `active_lineage`.
+    - Send/recv helpers for `FS33`, `FS43`, and `CK05`:
+      - `send_incremental_with_base` validates `NoBase`, `LineageMismatch`, canonical hole, `BaseDigestMismatch`, `BaseTxgRegression`, and `TargetTxgRegression` with zero I/O before calling `send_incremental` with `record.manifest_id` and `record.local_txg`; errors expose `should_fallback_to_full()`.
+      - `recv_stream_with_base`, `recv_stream_with_base_and_tracker`, `recv_bytes_with_base`, and `recv_bytes_with_base_and_tracker` validate incremental header `lineage_id`, `manifest_id`, `root_logical`, and `pool.committed_txg() >= existing.local_txg` (`LocalTxgRegression`) against `base_state` before mutating pool state or doing I/O (at header prefix before body decode in `recv_bytes_*`), derive `RecvOptions::current_base` from `base_state.manifest_id()`, and update `base_state` from `RecvSummary::local_commit_txg` **only** after `recv` succeeds.
+      - Reminder from `FS26`: pass `Some(send_summary.root_dir_id)` as `root_dir_id` when receiving a dataset with a nonzero `root_dir_id`.
+    - Error types (`Display`, `core::error::Error`, `From`): `BaseRecordError`, `BaseSendError<E>`, `BaseRecvError` (`is_io_error()`).
+  - Unit tests (8 tests in `base_record::tests`): pin-to-incremental fast path, large `sender_txg = 500` restored at `local_commit_txg = 1` (proving `local_txg == 1`, TXG-2 local write is NOT pruned, and passing `sender_txg = 500` to `send_incremental` triggers `BirthTxgRegression`), rollback and branch-switch clearing (zero I/O fallback + cross-lineage pin rejection + same-lineage switch clear), failed/rolled-back `recv` leaving `BaseRecord` and pool untouched (incremental digest mismatch, full cross-lineage digest mismatch, and prefix manifest mismatch before body decode), sibling/cross-lineage rejection & TXG/digest/hole regression guards, end-to-end `send_incremental_with_base -> recv_*_with_base_and_tracker` from empty hole base through overwrite, `BaseRecordTable` isolation + `Display`/`Error` coverage, and stale `base_state.local_txg > pool.committed_txg()` rejecting incremental `recv_{stream,bytes}_with_base` before any pool or I/O mutation.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS28
 
@@ -564,7 +669,25 @@ _Pending._
 
 ## FS33
 
-_Pending._
+- Branch: `gemini/FS33-send-recv-tests`
+- Scope: integration test suite only ([`crates/snapfs-sim/tests/send_recv_suite.rs`](../crates/snapfs-sim/tests/send_recv_suite.rs), `#![forbid(unsafe_code)]`). **Zero production code changes**, **zero `Cargo.toml`/`Cargo.lock` changes** (constructs opaque `ckpt_types::ManifestId` values via synthetic `decode_header` without adding a direct dependency on `ckpt-types`).
+- Tests (7 integration tests covering all Milestone M1 gate scenarios, `ENOSPC` rollback, and incremental `recv` crash recovery):
+  1. `lifecycle_incrementals_cover_all_mutations_and_collapses`: multi-TXG full -> incremental chain covering nonzero `root_dir_id` preservation (`RecvOptions::root_dir_id = Some(send_summary.root_dir_id)`), empty incremental (`write_count == 0`, only `META_DNODE`), directory/symlink/file creation, append, overwrite, truncate-up (sparse hole), truncate-down (partial-tail zeroing), hole punch, canonical height growth & collapse (`1 -> 3 -> 4 -> 3 -> 1`), §6.3 height-collapse counterexample (`nlevels = 2 -> 1` with unchanged `size = 64 * 4096`), dnode root-pointer hole (`FREE { id, first_block: 0, count: 1 }`), rewritten pointer-block `FREE`, delete file/dir (`FREEOBJECTS`), object-slot reuse (Step 8 free->reuse, Step 8b live->live changing both `obj_type` `FileData -> Symlink` and generation, and Step 8c pure same-type `FileData -> FileData` live->live replace-by-generation asserting `OBJECT { replace: true }`, receiver generation bump, and stale block `3` reading back zero), meta-dnode growth (`1 -> 2`), collapse (`2 -> 1`), and full collapse to empty hole, `ReleaseTracker` drain conservation, and full byte-for-byte + metadata + `logical_blake3` equality at every step.
+  2. `large_sender_txg_never_adopted_by_receiver`: tests both `sender_txg = 1_000_000_000` and `u64::MAX - 16` (promoted via `write_uberblock_slot` + `Pool::open`), full + chained incrementals into a fresh destination pool committing at local TXGs `1..=4`, verifying `BaseRecord::local_txg` never adopts `sender_txg`, verifying destination's own local TXG-5 write is NOT pruned on incremental send, and verifying mistakenly passing `sender_txg` returns `SendError::BirthTxgRegression`.
+  3. `placement_independence_incremental_across_distinct_layouts`: builds identical logical trees on distinct pool layouts (`256` data blocks / LZ4 off vs `512` data blocks / LZ4 on / interleaved scratch alloc-free-drain fragmentation / reverse write order / different generations), asserts identical `logical_blake3` with distinct `phys_blake3`, `offset_blocks`, and `generation`, and applies two chained incrementals built against Pool A onto Pool B with full byte-for-byte + `logical_blake3` equality and clean `ReleaseTracker` draining.
+  4. `base_mismatch_and_corruption_reject_with_zero_mutation`: rejects wrong `lineage_id`, wrong `manifest_id`, wrong header `base_logical_digest`, forged `base_state` vs live pool root (`RecvError::BaseDigestMismatch`), missing base (`NoBase`), stale `base_state.local_txg > pool.committed_txg()` (`LocalTxgRegression` on both stream and bytes paths), corrupted `StreamHeader` (bad magic, bad version, bad base tag, truncated), corrupted record payloads (bad tag, missing `End` using `RECORD_LEN_END`, truncated mid-record, `record_count` mismatch, trailing bytes, all-zero `Write`), final `target_root_logical` mismatch, payload bit-flip inside `Write`, dropped `Write`, reordered `Write`-before-`Object` (`ObjectNotFound`), and pins duplicated identical `Write` idempotent deduplication; verifies zero destination mutation (allowing unflushed writes on pre-durability rollbacks), intact power-loss reopen, and a positive control applying unmodified `valid_inc_wire` with `assert_datasets_equal`.
+  5. `enospc_mid_recv_rolls_back_cleanly`: streams a 62-incompressible-block incremental onto a 64-data-block destination pool, asserting `Recv(Txg(Cow(NoSpace)))`, `VolumeState::Clean`, unchanged state/counters/`BaseRecord` (allowing unflushed writes), and intact power-loss reopen at TXG 1.
+  6. `sibling_fallback_rollback_and_branch_switch`: forks diverged siblings `S1` (lineage `L1`, writing `f3` block `0`) and `S2` (lineage `L2`, leaving `f3` untouched) from common base `B`, proves `B -> S2` onto `S1` (and forged-lineage `B -> S2`) are rejected with zero mutation, proves full-header-forged `B -> S2` (lineage, `manifest_id`, and `root_logical` all matching `S1`) is caught by `TargetDigestMismatch` (last line of defense), sender cross-lineage `send_incremental_with_base` rejects with zero I/O and `should_fallback_to_full() == true`, exercises `clear_on_rollback` (keeps lineage, permits earlier local TXG pin), `clear_on_branch_switch` (both cross-lineage and same-lineage), full-send fallback `S2 -> S3`, and common-ancestor fallback `B -> S2 -> S3`.
+  7. `crash_during_incremental_recv_preserves_old_root_and_base_record`: Part B records a succeeding incremental recv and deep-reads every `DropAll`, `KeepAll`, and fixed-seed `RandomSubset` boundary image against full `LogicalDataset` snapshots; Part A injects `SimBlockDev` faults on **every** flush (Barrier #1/#2) and **every** write index during `recv_bytes_with_base_and_tracker` verifying `VolumeState::Failed`, strictly unchanged `BaseRecord`, and full intact TXG-1 dataset recovery.
+- Notes for `FS34`:
+  - All seven tests pass against `snapfs-core` without production changes (`RecvError::DirtyPool` remains covered by `snapfs-core` unit tests rather than `send_recv_suite.rs`).
+  - Reuse `manifest_id!` / `snapshot_logical_dataset` / `PoolSnapshot` patterns when building `FS34` checkpoint acceptance tests (`send` pause + 32-slot uberblock ring wrap + mock object store restore).
+  - Remember `FS26` note: always pass `Some(send_summary.root_dir_id)` in `RecvOptions::root_dir_id` when receiving datasets with nonzero `root_dir_id`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --locked -p snapfs-sim`
 
 ## FS34
 
