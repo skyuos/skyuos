@@ -163,6 +163,19 @@ impl TxgError {
                 | Self::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_)))
         )
     }
+
+    /// Returns `true` if this error represents an out-of-space condition that
+    /// may succeed after revoking volatile send holds (`FS21` / §6.3 step 4).
+    pub const fn is_no_space(&self) -> bool {
+        matches!(
+            self,
+            Self::Alloc(AllocError::NoSpace { .. })
+                | Self::Release(ReleaseError::Alloc(AllocError::NoSpace { .. }))
+                | Self::Deadlist(DeadlistError::Alloc(AllocError::NoSpace { .. }))
+                | Self::ObjSet(ObjSetError::NoSpace | ObjSetError::Cow(CowError::NoSpace))
+                | Self::Cow(CowError::NoSpace)
+        )
+    }
 }
 
 impl fmt::Display for TxgError {
@@ -727,6 +740,8 @@ impl Pool {
             Some(tracker),
             Some(snap_id),
             Some(hold_hook),
+            None,
+            true,
         )? {
             (CommitCheckOutcome::Committed(_), Some(delete_res)) => Ok(*delete_res),
             (CommitCheckOutcome::Committed(_), None) => {
@@ -1214,6 +1229,41 @@ impl Pool {
         self.metadata_dirty = snap.metadata_dirty;
     }
 
+    /// Pre-validates `tracker` (and optionally `held_check`) before Barrier #1
+    /// and uberblock publish, returning `TxgCommitResult` without enqueueing
+    /// `prior_freed` directly into `DeferredFree` so `checkpoint` can route
+    /// them through `SendHoldTable` infallibly after creating the new hold.
+    pub(crate) fn commit_txg_for_checkpoint(
+        &mut self,
+        io: &mut impl BlockIo,
+        timestamp_ns: u64,
+        try_lz4: bool,
+        force: bool,
+        tracker: &mut ReleaseTracker,
+        held_check: Option<&crate::holds::SendHoldTable>,
+    ) -> Result<TxgCommitResult, TxgError> {
+        match self
+            .commit_txg_internal::<NoHoldHook>(
+                io,
+                timestamp_ns,
+                try_lz4,
+                force,
+                None,
+                Some(tracker),
+                None,
+                None,
+                held_check,
+                false,
+            )?
+            .0
+        {
+            CommitCheckOutcome::Committed(res) => Ok(*res),
+            CommitCheckOutcome::RootDigestMismatch { .. } => {
+                unreachable!("root digest check is skipped when expected_root_logical is None")
+            }
+        }
+    }
+
     /// Runs the four-phase commit barrier, optionally verifying
     /// `objset_commit.root.logical_blake3()` against `expected_root_logical`
     /// and pre-validating `tracker` admission **before** persisting
@@ -1241,6 +1291,8 @@ impl Pool {
             tracker,
             None,
             None,
+            None,
+            true,
         )
         .map(|(outcome, _)| outcome)
     }
@@ -1256,6 +1308,8 @@ impl Pool {
         tracker: Option<&mut ReleaseTracker>,
         delete_snap_id: Option<u64>,
         hold_hook: Option<&mut H>,
+        held_check: Option<&crate::holds::SendHoldTable>,
+        enqueue_tracker: bool,
     ) -> Result<
         (
             CommitCheckOutcome,
@@ -1843,6 +1897,29 @@ impl Pool {
             }
         }
 
+        if let Some(holds_ref) = held_check {
+            for &bp in prior_freed
+                .iter()
+                .chain(prior_dataset_freed.iter())
+                .chain(rule2_freed.iter())
+            {
+                if let Some((_, existing_txg)) = holds_ref.held_in(bp.offset_blocks) {
+                    rollback_all(
+                        self,
+                        &objset_commit.allocated,
+                        saved_objset,
+                        saved_allocator,
+                        saved_snapshots,
+                        saved_snapshot_count,
+                    );
+                    return Err(TxgError::Release(ReleaseError::DoubleRelease {
+                        block: bp.offset_blocks,
+                        existing_txg,
+                    }));
+                }
+            }
+        }
+
         // Phase 1c: Persist alloc_tree covering on_disk_free without flushing device.
         let (alloc_tree_bp, alloc_bps) = match self.allocator.persist(&self.layout, curr_txg, io) {
             Ok(res) => res,
@@ -1921,62 +1998,64 @@ impl Pool {
         }
 
         // Commit succeeded: route all pre-validated frees infallibly now that
-        // Barrier #2 has completed.
+        // Barrier #2 has completed (skipped when `checkpoint` owns routing).
         let mut held_count = 0usize;
         let mut deferred_count = 0usize;
         let mut drained_immediately_count = 0usize;
         let mut immediate_reuse_count = 0usize;
 
-        if let Some(tracker_mut) = tracker {
-            let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
-            if let Some(hook) = hold_hook {
-                let mut route_post_commit = |bp: BlkPtr, count_rule2: bool| match tracker_mut
-                    .release_already_marked_with_hook(
-                        bp,
-                        curr_txg,
-                        curr_txg,
-                        &mut self.allocator,
-                        hook,
-                    ) {
-                    Ok(ReleaseOutcome::HeldForSend { .. }) => {
-                        if count_rule2 {
-                            held_count += 1;
+        if enqueue_tracker {
+            if let Some(tracker_mut) = tracker {
+                let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
+                if let Some(hook) = hold_hook {
+                    let mut route_post_commit = |bp: BlkPtr, count_rule2: bool| match tracker_mut
+                        .release_already_marked_with_hook(
+                            bp,
+                            curr_txg,
+                            curr_txg,
+                            &mut self.allocator,
+                            hook,
+                        ) {
+                        Ok(ReleaseOutcome::HeldForSend { .. }) => {
+                            if count_rule2 {
+                                held_count += 1;
+                            }
                         }
-                    }
-                    Ok(ReleaseOutcome::Deferred { .. }) => {
-                        if count_rule2 {
-                            deferred_count += 1;
+                        Ok(ReleaseOutcome::Deferred { .. }) => {
+                            if count_rule2 {
+                                deferred_count += 1;
+                            }
                         }
-                    }
-                    Ok(ReleaseOutcome::DrainedImmediately { .. }) => {
-                        if count_rule2 {
-                            drained_immediately_count += 1;
+                        Ok(ReleaseOutcome::DrainedImmediately { .. }) => {
+                            if count_rule2 {
+                                drained_immediately_count += 1;
+                            }
                         }
-                    }
-                    Ok(ReleaseOutcome::ImmediateReuse) => {
-                        if count_rule2 {
-                            immediate_reuse_count += 1;
+                        Ok(ReleaseOutcome::ImmediateReuse) => {
+                            if count_rule2 {
+                                immediate_reuse_count += 1;
+                            }
                         }
-                    }
-                    Ok(ReleaseOutcome::SnapshotProtected) | Err(_) => {
-                        debug_assert!(
+                        Ok(ReleaseOutcome::SnapshotProtected) | Err(_) => {
+                            debug_assert!(
                                 false,
                                 "pre-validated release_already_marked_with_hook unexpectedly fell back for block {}",
                                 bp.offset_blocks.get()
                             );
-                        if !tracker_mut.is_deferred(bp.offset_blocks) {
-                            let _ = tracker_mut.enqueue_validated_freed(&[bp], curr_txg);
+                            if !tracker_mut.is_deferred(bp.offset_blocks) {
+                                let _ = tracker_mut.enqueue_validated_freed(&[bp], curr_txg);
+                            }
+                            if count_rule2 {
+                                deferred_count += 1;
+                            }
                         }
-                        if count_rule2 {
-                            deferred_count += 1;
-                        }
+                    };
+                    for &bp in &prior_dataset_freed {
+                        route_post_commit(bp, false);
                     }
-                };
-                for &bp in &prior_dataset_freed {
-                    route_post_commit(bp, false);
-                }
-                for &bp in &rule2_freed {
-                    route_post_commit(bp, true);
+                    for &bp in &rule2_freed {
+                        route_post_commit(bp, true);
+                    }
                 }
             }
         }
@@ -2184,6 +2263,14 @@ impl Pool {
                 }
             }
         }
+    }
+
+    pub(crate) fn with_allocator_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut PoolAllocator) -> R,
+    ) -> Result<R, TxgError> {
+        self.ensure_clean()?;
+        Ok(f(&mut self.allocator))
     }
 }
 

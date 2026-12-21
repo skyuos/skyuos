@@ -745,6 +745,19 @@ impl<H> FDTable<H> {
             .filter_map(|entry| entry.as_ref().map(|e| &e.desc))
     }
 
+    /// Iterates over all currently open `(fd, &OpenFileDesc)` pairs in ascending descriptor order.
+    ///
+    /// Used by `/proc/self/fd` directory listing and `readlink` without scanning unused slots up
+    /// to `max_fds`.
+    pub fn open_fds(&self) -> impl Iterator<Item = (i32, &OpenFileDesc<H>)> {
+        self.slots.iter().enumerate().filter_map(|(idx, slot)| {
+            let slot = (*slot)?;
+            let fd = i32::try_from(idx).ok()?;
+            let entry = self.ofds.get(slot.ofd_id.0)?.as_ref()?;
+            Some((fd, &entry.desc))
+        })
+    }
+
     /// Closes every open descriptor in this table (for process exit) and returns all live unique
     /// [`OpenFileDesc`] values so callers can release external backing resources.
     pub fn close_all(&mut self) -> Vec<OpenFileDesc<H>> {
