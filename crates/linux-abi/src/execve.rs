@@ -442,10 +442,15 @@ pub struct ExecveParams<'a> {
     pub interp_load_bias: u64,
     /// Exclusive top of the initial user stack (page-aligned, `< USER_VA_LIMIT`).
     pub stack_top: u64,
-    /// Total virtual size of the initial user stack VMA (page-aligned, `>= PAGE_SIZE`).
+    /// Total virtual size of the initial user stack VMA (page-aligned, `>= PAGE_SIZE`; fixed-size
+    /// reservation with a non-mergeable `PROT_NONE` guard VMA immediately underneath).
     pub stack_size: u64,
     /// Maximum number of full file-backed or pure-BSS segment pages eagerly pre-populated during
     /// loading; remaining pages stay lazy (`DemandZero`). Defaults to [`DEFAULT_MAX_PREPOP_PAGES`].
+    ///
+    /// Note that [`LoadedImageInfo::prepopulated_pages`] also includes the initial stack pages
+    /// holding `argv`/`envp`/`auxv` (and any partial leading/trailing BSS-tail pages), which are
+    /// always populated outside this budget.
     pub max_prepop_pages: usize,
 }
 
@@ -559,7 +564,8 @@ pub struct ExecveResult {
     pub cloexec_closed: Vec<OpenFileDesc<OfdKind>>,
     /// When `new_asid != old_asid` and immediate `old_vmas.teardown` returns an error, carries
     /// `(old_asid, remaining_old_vmas)` so callers can queue it on deferred teardown without
-    /// leaking frames or recycling `old_asid` prematurely. `None` when teardown succeeded cleanly.
+    /// leaking frames or recycling `old_asid` prematurely. Always `None` on a clean commit and in
+    /// the same-ASID path (`release_all_frames_and_scrub` drains all VMA metadata unconditionally).
     pub pending_teardown: Option<(u16, VmMapSet)>,
     /// First error encountered while tearing down/scrubbing the replaced address space after
     /// commit (`None` on a completely clean commit).
@@ -1003,11 +1009,13 @@ fn copy_from_user_faulting<S: VmSpaceOps, F: FsOps>(
                 asid,
                 align_down_page(cur_va),
                 PF_ERR_USER,
-            )? {
-                FileFaultOutcome::Sigbus { .. } => return Err(Errno::EFAULT),
-                _ => space
+            ) {
+                Ok(FileFaultOutcome::Sigbus { .. }) => return Err(Errno::EFAULT),
+                Ok(_) => space
                     .copy_from_user(asid, cur_va, chunk)
                     .map_err(Errno::from)?,
+                Err(Errno::ENOMEM) => return Err(Errno::ENOMEM),
+                Err(_) => return Err(Errno::EFAULT),
             }
         }
         done += chunk_len;
@@ -1448,7 +1456,15 @@ fn validate_exec_strings(params: &ExecveParams<'_>) -> Result<(), Errno> {
     if params.execfn.contains(&0) {
         return Err(Errno::EINVAL);
     }
-    let mut total_bytes = params.execfn.len().checked_add(1).ok_or(Errno::E2BIG)?;
+    // Worst-case fixed stack bytes: random16 + align (31) + argc/argv-NULL/envp-NULL/auxv (280) + table align (8) = 319.
+    const FIXED_STACK_OVERHEAD: usize =
+        (RANDOM_BYTES_LEN + 15) + (1 + 1 + 1 + AUXV_ENTRY_COUNT * 2) * 8 + 8;
+    let mut total_bytes = params
+        .execfn
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(FIXED_STACK_OVERHEAD))
+        .ok_or(Errno::E2BIG)?;
     for s in params.argv.iter().chain(params.envp.iter()) {
         if s.len() > MAX_ARG_STR_LEN {
             return Err(Errno::E2BIG);
@@ -1999,13 +2015,15 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
         info.prepopulated_pages = new_ops.len();
         info.batch_calls = calls;
 
+        if let Err(err) = task.set_asid(new_asid) {
+            unmap_prefix(space, new_asid, &new_ops[..applied]);
+            staged.rollback(space, alloc, cache);
+            return Err(ExecveError::Recoverable(err));
+        }
         let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
         if let Err(err) = retired_vmas.teardown(space, alloc, old_asid) {
             teardown_error = Some(err);
             pending_teardown = Some((old_asid, retired_vmas));
-        }
-        if let Err(err) = task.set_asid(new_asid) {
-            return Err(ExecveError::FatalRollback(err));
         }
     } else {
         // Same-ASID commit: snapshot existing mapped PTEs for rollback, unmap old PTEs so stale
@@ -2061,9 +2079,6 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
         let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
         if let Err(err) = retired_vmas.release_all_frames_and_scrub(space, alloc) {
             teardown_error = Some(err);
-            if !retired_vmas.is_empty() {
-                pending_teardown = Some((old_asid, retired_vmas));
-            }
         }
     }
 
@@ -3615,5 +3630,95 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ExecveError::FatalRollback(Errno::ENOMEM));
         assert!(err.is_fatal());
+    }
+
+    #[test]
+    fn lazy_unlink_fail_closed_prot_none_efault_and_stack_overhead() {
+        let mut fs = mount_test_fs();
+        let mut space = SpyVmSpace::new(4 * 1024 * 1024, 512);
+        let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
+        let mut cache = FilePageCache::new(64);
+
+        // 1. Unlinking a lazy execve image keeps pre-populated page 0 readable and fails closed
+        //    with ENOENT on unfaulted lazy page #70 (until LX18/LX30 adds exec-image pinning +
+        //    ETXTBSY).
+        let file_pages = 72u64;
+        let phdrs = [Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x0040_0000,
+            p_paddr: 0,
+            p_filesz: file_pages * PAGE_SIZE,
+            p_memsz: file_pages * PAGE_SIZE,
+            p_align: PAGE_SIZE,
+        }];
+        let mut data = vec![0x22u8; (file_pages * PAGE_SIZE) as usize];
+        data[0x200] = 0xCC;
+        let elf = build_elf(
+            ET_EXEC,
+            0x0040_0200,
+            &phdrs,
+            &[(0x200, &[0xCC])],
+            (file_pages * PAGE_SIZE) as usize,
+        );
+        let h = write_file(&mut fs, b"unlinked_bin", &elf);
+        let params = ExecveParams::new(
+            b"/unlinked_bin",
+            &[b"/unlinked_bin"],
+            &[],
+            TEST_CREDS,
+            TEST_RANDOM,
+        );
+        let (mut vmas, _) =
+            load_elf_image(&mut space, &mut alloc, &mut cache, &mut fs, 1, h, &params).unwrap();
+        let root = fs.root();
+        fs.unlink(root, b"unlinked_bin", 2000).unwrap();
+
+        let mut b = [0u8; 1];
+        space.copy_from_user(1, 0x0040_0200, &mut b).unwrap();
+        assert_eq!(b, [0xCC]);
+        let va_lazy = 0x0040_0000 + 70 * PAGE_SIZE;
+        assert!(vmas.page_slot(va_lazy).unwrap().2.is_demand_zero());
+        assert_eq!(
+            crate::file_mmap::resolve_file_page_fault(
+                &mut space,
+                &mut alloc,
+                &mut vmas,
+                &mut cache,
+                &mut fs,
+                1,
+                va_lazy,
+                PF_ERR_USER,
+            ),
+            Err(Errno::ENOENT)
+        );
+
+        // 2. copy_exec_string_array maps PROT_NONE fault errors to EFAULT (not EACCES).
+        let guard_va = vmas
+            .find(USER_STACK_TOP - DEFAULT_STACK_SIZE - PAGE_SIZE)
+            .unwrap()
+            .start;
+        assert_eq!(
+            copy_exec_string_array(
+                &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, guard_va, 8, 64,
+            ),
+            Err(Errno::EFAULT)
+        );
+
+        vmas.teardown(&mut space, &mut alloc, 1).unwrap();
+        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
+        assert_eq!(alloc.used_pages(), 0);
+
+        // 3. validate_exec_strings accounts for fixed auxv/random/align overhead (319 bytes).
+        let chunk = vec![b'a'; MAX_ARG_STR_LEN];
+        let full_chunks = (MAX_STACK_BYTES - 100) / (MAX_ARG_STR_LEN + 9);
+        let mut args: Vec<&[u8]> = vec![&chunk; full_chunks];
+        let used = 2 + 319 + full_chunks * (MAX_ARG_STR_LEN + 9);
+        let rem = MAX_STACK_BYTES - used;
+        let tail = vec![b'b'; rem.saturating_sub(9) + 1];
+        args.push(&tail);
+        let params_over = ExecveParams::new(b"x", &args, &[], TEST_CREDS, TEST_RANDOM);
+        assert_eq!(validate_exec_strings(&params_over), Err(Errno::E2BIG));
     }
 }
