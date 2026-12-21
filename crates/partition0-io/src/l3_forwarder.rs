@@ -37,9 +37,9 @@ use core::fmt;
 
 use crate::net_backend::{
     rfc1624_update_u16, VirtioNetHdr, IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP,
-    NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_MIN_HDR_LEN, VIRTIO_NET_HDR_F_DATA_VALID,
-    VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
-    VIRTIO_NET_HDR_GSO_TCPV4,
+    NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN,
+    VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
 };
 use crate::upstream_net::{
     fold_ones_complement, ipv4_header_checksum, ones_complement_sum_add, tcp_checksum_ipv4,
@@ -2209,7 +2209,10 @@ impl L3Forwarder {
                 };
                 let closing =
                     parsed.proto == L4Proto::Tcp && (parsed.tcp_flags & TCP_CLOSING_FLAGS) != 0;
-                match self.lookup_or_allocate_nat(nat_key, now_ns, closing) {
+                let syn_reopen = parsed.proto == L4Proto::Tcp
+                    && !closing
+                    && (parsed.tcp_flags & TCP_FLAG_SYN) != 0;
+                match self.lookup_or_allocate_nat(nat_key, now_ns, closing, syn_reopen) {
                     Ok(port) => Ok((external_ip, port)),
                     Err(detail) => Err((DropReason::PolicyOrFlowRejected, Some(detail))),
                 }
@@ -2377,11 +2380,16 @@ impl L3Forwarder {
         key: NatKey,
         now_ns: u64,
         tcp_closing: bool,
+        tcp_syn_reopen: bool,
     ) -> Result<u16, RejectDetail> {
+        self.expire_idle(now_ns);
+
         if let Some(existing) = self.nat_forward.get_mut(&key) {
             existing.last_seen_ns = now_ns;
             if tcp_closing {
                 existing.tcp_closing = true;
+            } else if tcp_syn_reopen {
+                existing.tcp_closing = false;
             }
             let ext_port = existing.external_port;
             let is_closing = existing.tcp_closing;
@@ -2406,8 +2414,6 @@ impl L3Forwarder {
             self.next_nat_expiry_ns = self.next_nat_expiry_ns.min(now_ns.saturating_add(timeout));
             return Ok(ext_port);
         }
-
-        self.expire_idle(now_ns);
 
         let agent_count = self.agents.get(&key.agent_id).map_or(0, |a| a.nat_count);
         if agent_count >= self.config.max_nat_entries_per_agent {
@@ -4444,5 +4450,58 @@ mod tests {
                 "UDP csum mismatch at iter {i} len {len}"
             );
         }
+    }
+
+    #[test]
+    fn expired_tcp_closing_entry_is_not_revived_and_syn_clears_closing() {
+        let mut cfg = ForwarderConfig::napt(EXT_IP);
+        cfg.nat_idle_timeout_ns = 10_000;
+        cfg.nat_tcp_closed_timeout_ns = 500;
+        let mut fwd = L3Forwarder::new(cfg).unwrap();
+        fwd.register_agent(AgentId(1), EgressPolicy::public_internet_only())
+            .unwrap();
+
+        // Case 1: FIN flow expires past 500 ns without any intervening expire_idle call.
+        // Reusing the same 5-tuple must evict the expired entry and create a fresh one
+        // that uses the full 10_000 ns established timeout (not stuck at 500 ns).
+        let (fh, fp) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6200, 443, 64, 0x11, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), fh, &fp, 1_000),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert_eq!(fwd.stats().nat_created, 1);
+
+        let (ah, ap) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6200, 443, 64, 0x10, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), ah, &ap, 1_600),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert_eq!(fwd.stats().nat_evicted_idle, 1);
+        assert_eq!(fwd.stats().nat_created, 2);
+        // Must NOT be prematurely evicted at 1_600 + 500 = 2_100 ns.
+        assert_eq!(fwd.expire_idle(2_200), 0);
+        assert_eq!(fwd.nat_len(), 1);
+        // Expires after the full 10_000 ns established timeout.
+        assert_eq!(fwd.expire_idle(11_600), 1);
+
+        // Case 2: Rapid 5-tuple reuse with a non-closing outbound SYN within 500 ns
+        // clears tcp_closing so the new flow survives past nat_tcp_closed_timeout_ns.
+        let (fh2, fp2) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6201, 443, 64, 0x04, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), fh2, &fp2, 20_000),
+            OutboundOutcome::Forward { .. }
+        ));
+        let (sh, sp) =
+            build_ipv4_tcp_flags(GUEST_IPV4_ADDR, REMOTE_IP, 6201, 443, 64, 0x02, b"", false);
+        assert!(matches!(
+            fwd.forward_outbound(AgentId(1), sh, &sp, 20_100),
+            OutboundOutcome::Forward { .. }
+        ));
+        assert_eq!(fwd.expire_idle(20_700), 0);
+        assert_eq!(fwd.nat_len(), 1);
+        assert_eq!(fwd.expire_idle(30_100), 1);
     }
 }
