@@ -43,11 +43,11 @@ Currently included checks and proofs:
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
-  - [`verify/verus/ostd_hv_frame.rs`](../verify/verus/ostd_hv_frame.rs) (`FR40` `ostd-hv` three-way GPA/VA disjointness, `ShadowMap` confinement, `MmuBatch` staging bounds/progress monotonicity, and bounds-checked `copy_user` proofs)
+  - [`verify/verus/ostd_hv_frame.rs`](../verify/verus/ostd_hv_frame.rs) (`FR40` model-level `ostd-hv` three-way GPA/VA disjointness, `MmuBatch` staging bounds/progress monotonicity, bounds-checked `copy_user` chunking, and conditional `ShadowMapModel` confinement with `real_shadow ⊆ model`; constants pinned by `const` asserts in `crates/ostd-hv/src/userspace.rs`)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
   - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
-  - `ostd-hv` (`FR40` GPA/VA split disjointness, `MmuBatch` staging bounds/progress, `copy_user` bounds/permissions/isolation, and `OstdDmaRegion` harnesses in [`crates/ostd-hv/src/kani_harnesses.rs`](../crates/ostd-hv/src/kani_harnesses.rs))
+  - `ostd-hv` (`FR40` GPA split disjointness, `from_raw_parts` bounds, validator/batch/map/protect/unmap confinement & committed-prefix shadow checks, real cap-64 `MmuBatch`, progress monotonicity/alignment, `copy_user` bounds/permissions/round-trip, and `OstdDmaRegion` harnesses in [`crates/ostd-hv/src/kani_harnesses.rs`](../crates/ostd-hv/src/kani_harnesses.rs))
 
 ## Adding New Proofs and Harnesses
 

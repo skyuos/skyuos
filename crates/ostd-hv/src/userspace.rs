@@ -66,12 +66,16 @@ const MMU_OP_SIZE: usize = size_of::<MmuOp>();
 /// Maximum number of active 4 KiB user page translations tracked inline by
 /// [`OstdUserSpace`] (`#![no_std]`, zero heap) for `copy_from_user` /
 /// `copy_to_user`.
-#[cfg(not(kani))]
 pub const USER_SHADOW_MAP_CAPACITY: usize = 256;
-/// Bounded capacity used strictly under `#[cfg(kani)]` so CBMC checks the exact
-/// same `ShadowMap` and `copy_*_user` paths without 256x loop unroll blowup.
+
+/// Crate-private backing array capacity for [`ShadowMap`]. Shrunk strictly
+/// under `#[cfg(kani)]` so CBMC checks the real `ShadowMap` / `copy_*_user`
+/// paths without 256x unroll blowup; the re-exported public constant
+/// [`USER_SHADOW_MAP_CAPACITY`] always remains `256`.
+#[cfg(not(kani))]
+const SHADOW_MAP_STORAGE_CAP: usize = USER_SHADOW_MAP_CAPACITY;
 #[cfg(kani)]
-pub const USER_SHADOW_MAP_CAPACITY: usize = 4;
+const SHADOW_MAP_STORAGE_CAP: usize = 4;
 
 const _: () = {
     assert!(size_of::<MmuOp>() == 24);
@@ -83,6 +87,23 @@ const _: () = {
     assert!(MMU_BATCH_STAGING_CAPACITY == MMU_WORK_BUDGET as usize);
     assert!(MMU_BATCH_STAGING_CAPACITY * MMU_OP_SIZE <= MMU_BATCH_STAGING.len);
     assert!(size_of::<ShadowEntry>() == 24);
+    // Drift guards pinning constants mirrored in `verify/verus/ostd_hv_frame.rs`.
+    assert!(PAGE_SIZE == 4096);
+    assert!(hv_abi::LARGE_PAGE_SIZE == 2 * 1024 * 1024);
+    assert!(STATIC_DMA_ARENA_SIZE == 16 * 1024 * 1024);
+    assert!(USER_VA_LIMIT == (1u64 << 47));
+    assert!(MAX_USER_ASIDS == 63);
+    assert!(MMU_WORK_BUDGET == 64);
+    assert!(MMU_BATCH_STAGING.offset == 0);
+    assert!(MMU_BATCH_STAGING.len == 0x1000);
+    assert!(MMU_BATCH_STAGING_CAPACITY == 64);
+    assert!(size_of::<hv_abi::VcpuSharedState>() == 64);
+    assert!(align_of::<hv_abi::VcpuSharedState>() == 64);
+    assert!(USER_SHADOW_MAP_CAPACITY == 256);
+    assert!(ProtFlags::NONE.bits() == 0);
+    assert!(ProtFlags::READ.bits() == 1);
+    assert!(ProtFlags::WRITE.bits() == 2);
+    assert!(ProtFlags::EXEC.bits() == 4);
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -107,14 +128,14 @@ impl ShadowEntry {
 /// translation cache updated strictly from committed `MmuProgress` prefixes.
 #[derive(Debug)]
 struct ShadowMap {
-    entries: [ShadowEntry; USER_SHADOW_MAP_CAPACITY],
+    entries: [ShadowEntry; SHADOW_MAP_STORAGE_CAP],
     len: usize,
 }
 
 impl ShadowMap {
     const fn new() -> Self {
         Self {
-            entries: [ShadowEntry::EMPTY; USER_SHADOW_MAP_CAPACITY],
+            entries: [ShadowEntry::EMPTY; SHADOW_MAP_STORAGE_CAP],
             len: 0,
         }
     }
@@ -623,6 +644,13 @@ impl<'a> OstdUserSpace<'a> {
             });
         }
         let progress = call(asid, vaddr, len).map_err(FrameError::from)?;
+        if progress.status == HvStatus::Ok.as_u32()
+            && (progress.resume_vaddr <= vaddr
+                || progress.resume_vaddr > end
+                || !progress.resume_vaddr.is_multiple_of(PAGE_SIZE))
+        {
+            return Err(FrameError::InvalidState);
+        }
         if progress.resume_vaddr > vaddr {
             let committed_end = progress.resume_vaddr.min(end);
             self.shadow.remove_range(asid, vaddr, committed_end);
@@ -659,7 +687,10 @@ impl<'a> OstdUserSpace<'a> {
             if p.status != HvStatus::Ok.as_u32() {
                 return Ok(p);
             }
-            if p.resume_vaddr <= cur || p.resume_vaddr > end {
+            if p.resume_vaddr <= cur
+                || p.resume_vaddr > end
+                || !p.resume_vaddr.is_multiple_of(PAGE_SIZE)
+            {
                 return Err(FrameError::InvalidState);
             }
             cur = p.resume_vaddr;

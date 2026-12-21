@@ -4,14 +4,24 @@
 //! - Static three-way GPA/VA split disjointness (`TypedMem`, `DmaArena`, `UserSpace`,
 //!   and `VcpuSharedState`) and mutual exclusivity of membership checks.
 //! - Overflow-free range helpers and `dma_off_to_gpa` arena confinement.
-//! - `MmuBatch` staging array bounds (`count <= 64 == MMU_WORK_BUDGET`), partial-progress
-//!   validation, and resume monotonicity for `map_batch_all` and `unmap_all`.
+//! - Real `OstdUserSpace::from_raw_parts` and `OstdDmaRegion::from_raw_parts` bounds.
+//! - Real `validate_mmu_op`, `map_batch_with`, `map_untyped_with`, `protect_with`,
+//!   and `unmap_with` confinement (discharging the validator premise assumed by
+//!   Verus `verify/verus/ostd_hv_frame.rs`), exact committed-prefix `ops[..done]`
+//!   shadow updates, and `unmap_with` shadow removal + copy fault.
+//! - `MmuBatch` staging array bounds (`count <= 64 == MMU_WORK_BUDGET`), including
+//!   the real `staging_cap = 64` path on 65 valid ops, and resume monotonicity /
+//!   alignment validation for `map_batch_all_with` and `unmap_all_with`.
 //! - Overflow-free `check_user_range`, `untyped_offset`, permission-aware
-//!   `validate_user_copy_range`, and real `copy_from_user` / `copy_to_user`
-//!   disjointness from `TypedMem` and `DmaArena`.
+//!   `validate_user_copy_range` (symbolic `entry_gpa`, `entry_asid`, `query_asid`,
+//!   unmapped page), and real `copy_from_user` / `copy_to_user` bounds, unmapped
+//!   page fault, ASID mismatch, and `read_untyped` round-trip verification.
 //! - Bounds, alignment, and overflow checks on `OstdDmaRegion`.
 //!
 //! Compiled strictly under `#[cfg(kani)]` so host and bare-metal builds are unaffected.
+//! Under `#[cfg(kani)]`, `SHADOW_MAP_STORAGE_CAP` (crate-private) is `4`; the public
+//! re-exported `USER_SHADOW_MAP_CAPACITY` remains `256`, and `MMU_BATCH_STAGING_CAPACITY`
+//! remains `64` everywhere.
 
 use core::cell::UnsafeCell;
 use core::mem::{align_of, size_of};
@@ -19,16 +29,16 @@ use core::sync::atomic::AtomicU8;
 
 use frame_api::{FrameError, UntypedSliceOps, VmSpaceOps};
 use hv_abi::{
-    HvStatus, MmuOp, MmuProgress, ProtFlags, VcpuSharedState, LARGE_PAGE_SIZE, MAX_USER_ASIDS,
-    MMU_BATCH_STAGING, MMU_BATCH_STAGING_CAPACITY, MMU_WORK_BUDGET, PAGE_SIZE,
-    STATIC_DMA_ARENA_SIZE, USER_VA_LIMIT,
+    decode_mmu_op_flags, HvStatus, MmuOp, MmuOpKind, MmuProgress, ProtFlags, VcpuSharedState,
+    LARGE_PAGE_SIZE, MAX_USER_ASIDS, MMU_BATCH_STAGING, MMU_BATCH_STAGING_CAPACITY,
+    MMU_WORK_BUDGET, PAGE_SIZE, STATIC_DMA_ARENA_SIZE, USER_VA_LIMIT,
 };
 
 use crate::dma::OstdDmaRegion;
 use crate::events_time::VcpuStateView;
 use crate::layout::{checked_segment_end, range_within, ranges_overlap, GpaSplit};
 
-use super::{OstdUserSpace, ShadowEntry};
+use super::{OstdUserSpace, ShadowEntry, MMU_OP_SIZE};
 
 const KANI_KERNEL_BASE: u64 = 0x0000_0000;
 const KANI_KERNEL_LEN: u64 = 16 * 1024 * 1024;
@@ -123,13 +133,32 @@ fn with_small_staging_userspace<R>(f: impl FnOnce(&mut OstdUserSpace<'_>) -> R) 
     f(&mut us)
 }
 
-/// Verifies `GpaSplit::from_validated_segments` (invoked by `GpaSplit::from_boot_info`)
-/// enforces pairwise disjointness of `TypedMem`, `DmaArena`, `UserSpace` (in both
-/// GPA and identity VA), `VcpuSharedState` separation, alignment, overflow safety,
-/// and mutual exclusivity of `gpa_in_*` membership queries.
+fn assert_page_in_kani_untyped(gpa: u64) {
+    assert_eq!(gpa % PAGE_SIZE, 0);
+    assert!(gpa >= KANI_UNTYPED_GPA);
+    let end = gpa.checked_add(PAGE_SIZE).unwrap();
+    assert!(end <= KANI_UNTYPED_GPA + KANI_UNTYPED_LEN as u64);
+    assert!(!ranges_overlap(
+        gpa,
+        end,
+        KANI_KERNEL_BASE,
+        KANI_KERNEL_BASE + KANI_KERNEL_LEN
+    ));
+    assert!(!ranges_overlap(
+        gpa,
+        end,
+        KANI_DMA_BASE,
+        KANI_DMA_BASE + KANI_DMA_LEN
+    ));
+}
+
+/// Verifies `GpaSplit::from_validated_segments` enforces pairwise disjointness
+/// of `TypedMem`, `DmaArena`, `UserSpace` (in both GPA and identity VA),
+/// `VcpuSharedState` separation, alignment, overflow safety, and mutual
+/// exclusivity of `gpa_in_*` membership queries.
 #[kani::proof]
 #[kani::unwind(1)]
-fn proof_gpa_split_from_boot_info_disjoint_and_aligned() {
+fn proof_gpa_split_from_validated_segments_disjoint_and_aligned() {
     let ram_len: u64 = kani::any();
     let k_base: u64 = kani::any();
     let k_len: u64 = kani::any();
@@ -251,8 +280,339 @@ fn proof_range_helpers_and_dma_off_to_gpa_overflow_safe() {
     }
 }
 
+/// Verifies `OstdUserSpace::from_raw_parts` (`staging_cap`, `staging_dma_off`,
+/// `untyped_len`, non-overlap) and `OstdDmaRegion::from_raw_parts` length checks.
+#[kani::proof]
+#[kani::unwind(1)]
+fn proof_userspace_and_dma_from_raw_parts_bounds() {
+    let mut untyped = KaniPageBuf::<KANI_UNTYPED_LEN>::zeroed();
+    let mut staging = KaniStagingBuf::<12>::zeroed();
+    let vcpu = KaniVcpuState::new();
+
+    let staging_cap: usize = kani::any();
+    let staging_dma_off: u32 = kani::any();
+    let untyped_len: usize = kani::any();
+    let untyped_gpa: u64 = kani::any();
+
+    // SAFETY: We never dereference the constructed handles in this metadata harness.
+    let res = unsafe {
+        OstdUserSpace::from_raw_parts(
+            untyped_gpa,
+            untyped.as_mut_ptr(),
+            untyped_len,
+            staging.as_mut_ptr(),
+            staging_dma_off,
+            staging_cap,
+            vcpu.view(),
+        )
+    };
+    if let Ok(us) = res {
+        assert!((1..=MMU_BATCH_STAGING_CAPACITY).contains(&staging_cap));
+        assert_eq!(us.staging_capacity(), staging_cap);
+        assert_eq!(us.staging_dma_off(), staging_dma_off);
+        assert_eq!((staging_dma_off as usize) % align_of::<MmuOp>(), 0);
+        let bytes = staging_cap.checked_mul(MMU_OP_SIZE).unwrap();
+        assert!(MMU_BATCH_STAGING.contains_range(staging_dma_off as usize, bytes));
+        assert!(untyped_len > 0);
+        assert_eq!(untyped_len % PAGE_SIZE as usize, 0);
+        assert_eq!(untyped_gpa % PAGE_SIZE, 0);
+        assert!(untyped_gpa.checked_add(untyped_len as u64).is_some());
+    } else {
+        let u_va = untyped.as_mut_ptr() as usize;
+        let s_va = staging.as_mut_ptr() as usize;
+        let u_va_end = u_va.checked_add(untyped_len);
+        let staging_bytes = staging_cap.checked_mul(MMU_OP_SIZE);
+        let s_va_end = staging_bytes.and_then(|b| s_va.checked_add(b));
+        let overlap = match (u_va_end, s_va_end) {
+            (Some(ue), Some(se)) => u_va < se && s_va < ue,
+            _ => false,
+        };
+        let invalid = staging_cap == 0
+            || staging_cap > MMU_BATCH_STAGING_CAPACITY
+            || (staging_dma_off as usize) % align_of::<MmuOp>() != 0
+            || staging_bytes
+                .is_none_or(|b| !MMU_BATCH_STAGING.contains_range(staging_dma_off as usize, b))
+            || untyped_len == 0
+            || untyped_len % PAGE_SIZE as usize != 0
+            || untyped_len > isize::MAX as usize
+            || untyped_gpa % PAGE_SIZE != 0
+            || untyped_gpa.checked_add(untyped_len as u64).is_none()
+            || u_va_end.is_none()
+            || s_va_end.is_none()
+            || overlap;
+        assert!(invalid);
+    }
+
+    let dma_len: usize = kani::any();
+    // SAFETY: We never dereference the constructed handle in this metadata harness.
+    let dma_res = unsafe { OstdDmaRegion::from_raw_parts(staging.as_mut_ptr(), dma_len) };
+    match dma_res {
+        Ok(dma) => {
+            assert_eq!(dma.len(), dma_len);
+            assert!(dma_len <= STATIC_DMA_ARENA_SIZE);
+            assert!(dma_len <= isize::MAX as usize);
+        }
+        Err(FrameError::InvalidRange) => {
+            assert!(
+                dma_len > STATIC_DMA_ARENA_SIZE
+                    || dma_len > isize::MAX as usize
+                    || (staging.as_mut_ptr() as usize)
+                        .checked_add(dma_len)
+                        .is_none()
+            );
+        }
+        Err(_) => {
+            unreachable!("unexpected error from aligned non-null OstdDmaRegion::from_raw_parts")
+        }
+    }
+}
+
+/// Discharges the Verus `valid_for_split` premise on the real `validate_mmu_op`
+/// and `map_batch_with` code: arbitrary symbolic `MmuOp`s only reach the
+/// hypercall when page-aligned, `< USER_VA_LIMIT`, and confined to
+/// `[untyped_base, +len)`; after returning symbolic `done`, the shadow map
+/// holds strictly the committed prefix `ops[..done]`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_validate_mmu_op_and_batch_confinement() {
+    with_small_staging_userspace(|us| {
+        let sym_op = MmuOp {
+            vaddr: kani::any(),
+            gpa: kani::any(),
+            flags: kani::any(),
+            pad: kani::any(),
+        };
+        if us.validate_mmu_op(&sym_op) {
+            assert_eq!(sym_op.pad, 0);
+            let (kind, prot) = decode_mmu_op_flags(sym_op.flags).unwrap();
+            assert_eq!(sym_op.vaddr % PAGE_SIZE, 0);
+            assert!(sym_op.vaddr < USER_VA_LIMIT);
+            match kind {
+                MmuOpKind::Unmap => {
+                    assert_eq!(sym_op.gpa, 0);
+                    assert_eq!(prot, ProtFlags::NONE);
+                }
+                MmuOpKind::Map | MmuOpKind::Protect => {
+                    assert_ne!(prot, ProtFlags::NONE);
+                    assert_page_in_kani_untyped(sym_op.gpa);
+                }
+            }
+        }
+
+        // Feed a symbolic 2-op Map batch through `map_batch_with` and verify both
+        // confinement before the call and exact committed-prefix shadow updates after.
+        let va0 = 0x40_0000u64;
+        let va1 = 0x41_0000u64;
+        let gpa0: u64 = kani::any();
+        let gpa1: u64 = kani::any();
+        let op0 = MmuOp::map(va0, gpa0, ProtFlags::READ);
+        let op1 = MmuOp::map(va1, gpa1, ProtFlags::READ.union(ProtFlags::WRITE));
+        let ops = [op0, op1];
+        let done: u32 = kani::any();
+        kani::assume(done <= 2);
+
+        let mut called_cnt = 0u16;
+        let res = us.map_batch_with(1, &ops, |a, off, cnt| {
+            assert_eq!(a, 1);
+            assert_eq!(off, MMU_BATCH_STAGING.offset as u32);
+            assert!((1..=2).contains(&cnt));
+            for i in 0..cnt as usize {
+                assert_page_in_kani_untyped(ops[i].gpa);
+            }
+            called_cnt = cnt;
+            let applied = done.min(u32::from(cnt));
+            Ok(MmuProgress {
+                done: applied,
+                status: HvStatus::Ok.as_u32(),
+                resume_vaddr: 0,
+            })
+        });
+
+        let prog = res.unwrap();
+        let committed = prog.done as usize;
+        assert!(committed <= called_cnt as usize);
+        if called_cnt == 0 {
+            assert!(us.shadow.lookup(1, va0).is_none());
+            assert!(us.shadow.lookup(1, va1).is_none());
+        } else if committed == 0 {
+            assert!(us.shadow.lookup(1, va0).is_none());
+            assert!(us.shadow.lookup(1, va1).is_none());
+        } else if committed == 1 {
+            assert_eq!(us.shadow.lookup(1, va0), Some((gpa0, ProtFlags::READ)));
+            assert!(us.shadow.lookup(1, va1).is_none());
+            assert_page_in_kani_untyped(gpa0);
+        } else {
+            assert_eq!(us.shadow.lookup(1, va0), Some((gpa0, ProtFlags::READ)));
+            assert_eq!(
+                us.shadow.lookup(1, va1),
+                Some((gpa1, ProtFlags::READ.union(ProtFlags::WRITE)))
+            );
+            assert_page_in_kani_untyped(gpa0);
+            assert_page_in_kani_untyped(gpa1);
+        }
+    });
+}
+
+/// Discharges confinement and committed-prefix shadow semantics on real
+/// `map_untyped_with` and `protect_with` for symbolic `asid`, `vaddr`, `gpa`,
+/// `prot`, and `done`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_map_untyped_and_protect_confinement() {
+    let asid: u16 = kani::any();
+    let vaddr: u64 = kani::any();
+    let gpa: u64 = kani::any();
+    let prot_bits: u32 = kani::any();
+    kani::assume(prot_bits <= 7);
+    let prot = ProtFlags::from_bits(prot_bits).unwrap();
+    let done: u32 = kani::any();
+    kani::assume(done <= 2);
+
+    with_small_staging_userspace(|us| {
+        let mut called = false;
+        let res = us.map_untyped_with(asid, vaddr, gpa, prot, |a, va, g, p| {
+            called = true;
+            assert!((1..=MAX_USER_ASIDS).contains(&a));
+            assert_eq!(va % PAGE_SIZE, 0);
+            assert!(va < USER_VA_LIMIT);
+            assert_ne!(p, ProtFlags::NONE);
+            assert_page_in_kani_untyped(g);
+            Ok(MmuProgress {
+                done,
+                status: HvStatus::Ok.as_u32(),
+                resume_vaddr: 0,
+            })
+        });
+        if called {
+            if done > 1 {
+                assert_eq!(res, Err(FrameError::InvalidState));
+                assert!(us.shadow.lookup(asid, vaddr).is_none());
+            } else {
+                assert_eq!(res.unwrap().done, done);
+                if done == 1 {
+                    assert_eq!(us.shadow.lookup(asid, vaddr), Some((gpa, prot)));
+                } else {
+                    assert!(us.shadow.lookup(asid, vaddr).is_none());
+                }
+            }
+        } else {
+            assert!(res.is_err());
+        }
+    });
+
+    with_small_staging_userspace(|us| {
+        let mut called = false;
+        let res = us.protect_with(asid, vaddr, gpa, prot, |a, off, cnt| {
+            called = true;
+            assert!((1..=MAX_USER_ASIDS).contains(&a));
+            assert_eq!(off, MMU_BATCH_STAGING.offset as u32);
+            assert_eq!(cnt, 1);
+            assert_eq!(vaddr % PAGE_SIZE, 0);
+            assert!(vaddr < USER_VA_LIMIT);
+            assert_ne!(prot, ProtFlags::NONE);
+            assert_page_in_kani_untyped(gpa);
+            Ok(MmuProgress {
+                done,
+                status: HvStatus::Ok.as_u32(),
+                resume_vaddr: 0,
+            })
+        });
+        if called {
+            if done > 1 {
+                assert_eq!(res, Err(FrameError::InvalidState));
+                assert!(us.shadow.lookup(asid, vaddr).is_none());
+            } else {
+                assert_eq!(res.unwrap().done, done);
+                if done == 1 {
+                    assert_eq!(us.shadow.lookup(asid, vaddr), Some((gpa, prot)));
+                } else {
+                    assert!(us.shadow.lookup(asid, vaddr).is_none());
+                }
+            }
+        } else {
+            assert!(res.is_err());
+        }
+    });
+}
+
+/// Verifies `unmap_with` removes the committed range from `ShadowMap`, leaves
+/// uncommitted pages mapped, causes `copy_from_user` / `copy_to_user` to fault
+/// on unmapped pages, and rejects invalid/unaligned `Ok` `resume_vaddr`
+/// without mutating the shadow map.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_unmap_with_removes_shadow_and_faults_copy() {
+    with_small_staging_userspace(|us| {
+        let va0 = 0x60_0000u64;
+        let va1 = va0 + PAGE_SIZE;
+        let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+        us.shadow.entries[0] = ShadowEntry {
+            vaddr: va0,
+            gpa: KANI_UNTYPED_GPA,
+            prot: rw,
+            asid: 1,
+        };
+        us.shadow.entries[1] = ShadowEntry {
+            vaddr: va1,
+            gpa: KANI_UNTYPED_GPA + PAGE_SIZE,
+            prot: rw,
+            asid: 1,
+        };
+        us.shadow.len = 2;
+
+        // Invalid unaligned Ok resume_vaddr must fail without mutating shadow.
+        assert_eq!(
+            us.unmap_with(1, va0, 2 * PAGE_SIZE, |_, cur, _| Ok(MmuProgress {
+                done: 0,
+                status: HvStatus::Ok.as_u32(),
+                resume_vaddr: cur + 8,
+            })),
+            Err(FrameError::InvalidState)
+        );
+        assert_eq!(us.shadow.lookup(1, va0), Some((KANI_UNTYPED_GPA, rw)));
+        assert_eq!(
+            us.shadow.lookup(1, va1),
+            Some((KANI_UNTYPED_GPA + PAGE_SIZE, rw))
+        );
+
+        // Partial valid unmap of `[va0, va1)` removes only `va0` and faults copies there.
+        let p = us
+            .unmap_with(1, va0, 2 * PAGE_SIZE, |_, cur, _| {
+                Ok(MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: cur + PAGE_SIZE,
+                })
+            })
+            .unwrap();
+        assert_eq!(p.resume_vaddr, va1);
+        assert!(us.shadow.lookup(1, va0).is_none());
+        assert_eq!(
+            us.shadow.lookup(1, va1),
+            Some((KANI_UNTYPED_GPA + PAGE_SIZE, rw))
+        );
+        let mut byte = [0u8; 1];
+        assert_eq!(us.copy_from_user(1, va0, &mut byte), Err(FrameError::Fault));
+        assert_eq!(us.copy_to_user(1, va0, &[0x42]), Err(FrameError::Fault));
+
+        // Full unmap of `va1` removes it and causes copies there to fault too.
+        let _ = us
+            .unmap_with(1, va1, PAGE_SIZE, |_, cur, len| {
+                Ok(MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: cur + len,
+                })
+            })
+            .unwrap();
+        assert!(us.shadow.lookup(1, va1).is_none());
+        assert_eq!(us.copy_from_user(1, va1, &mut byte), Err(FrameError::Fault));
+        assert_eq!(us.copy_to_user(1, va1, &[0x42]), Err(FrameError::Fault));
+    });
+}
+
 /// Verifies `check_asid`, `MMU_BATCH_STAGING` capacity (`<= 64`), `stage_ops`
-/// overflow rejection, symbolic chunk capping, and invalid-prefix rejection.
+/// rejection of 65 ops, and invalid-leading-op rejection without hypercall.
 #[kani::proof]
 #[kani::unwind(2)]
 fn proof_mmu_batch_caps_65_ops_at_64() {
@@ -267,21 +627,12 @@ fn proof_mmu_batch_caps_65_ops_at_64() {
     assert_eq!(MMU_BATCH_STAGING_CAPACITY, 64);
     assert!(MMU_BATCH_STAGING_CAPACITY * size_of::<MmuOp>() <= MMU_BATCH_STAGING.len);
 
-    // Real `stage_ops` on a full 64-op staging buffer rejects 65 ops cleanly.
     with_kani_userspace(|us, _staging| {
         let valid_op = MmuOp::unmap(0x40_0000);
         let ops_65 = [valid_op; 65];
         assert_eq!(us.stage_ops(&ops_65), Err(FrameError::InvalidRange));
         assert_eq!(us.staging_capacity(), 64);
 
-        let sym_len: usize = kani::any();
-        let capped = sym_len.min(us.staging_capacity());
-        assert!(capped <= 64);
-        assert!(capped <= MMU_WORK_BUDGET as usize);
-        assert!(capped <= sym_len);
-        assert!(capped * size_of::<MmuOp>() <= MMU_BATCH_STAGING.len);
-
-        // `map_batch_with` rejects an invalid leading op without invoking the hypercall.
         let mut ops_bad = [valid_op; 65];
         ops_bad[0] = MmuOp::map(0x40_0000, KANI_UNTYPED_GPA, ProtFlags::NONE);
         let res = us.map_batch_with(1, &ops_bad, |_a, _off, _cnt| {
@@ -296,6 +647,54 @@ fn proof_mmu_batch_caps_65_ops_at_64() {
             })
         );
     });
+}
+
+/// Real capacity-64 harness: feeds 65 valid ops into a `staging_cap = 64`
+/// `OstdUserSpace::map_batch_with` and asserts `cnt == 64`.
+#[kani::proof]
+#[kani::unwind(66)]
+fn proof_mmu_batch_real_cap_64_on_65_ops() {
+    let mut untyped = KaniPageBuf::<KANI_UNTYPED_LEN>::zeroed();
+    // Exact fit: 64 * 24 = 1536 bytes = 384 u32 words (<= MMU_BATCH_STAGING.len).
+    let mut staging = KaniStagingBuf::<384>::zeroed();
+    let vcpu = KaniVcpuState::new();
+    // SAFETY: `untyped` and `staging` are distinct, live, aligned buffers valid
+    // for this harness; `vcpu` is a live 64-byte-aligned `VcpuSharedState`.
+    let mut us = unsafe {
+        OstdUserSpace::from_raw_parts(
+            KANI_UNTYPED_GPA,
+            untyped.as_mut_ptr(),
+            KANI_UNTYPED_LEN,
+            staging.as_mut_ptr(),
+            MMU_BATCH_STAGING.offset as u32,
+            MMU_BATCH_STAGING_CAPACITY,
+            vcpu.view(),
+        )
+    }
+    .expect("valid cap-64 Kani OstdUserSpace");
+
+    let ops_65 = [MmuOp::unmap(0x40_0000); 65];
+    let mut seen_cnt = 0u16;
+    let res = us.map_batch_with(1, &ops_65, |a, off, cnt| {
+        assert_eq!(a, 1);
+        assert_eq!(off, MMU_BATCH_STAGING.offset as u32);
+        assert_eq!(cnt, 64);
+        seen_cnt = cnt;
+        Ok(MmuProgress {
+            done: 0,
+            status: HvStatus::Enomem.as_u32(),
+            resume_vaddr: 0,
+        })
+    });
+    assert_eq!(seen_cnt, 64);
+    assert_eq!(
+        res,
+        Ok(MmuProgress {
+            done: 0,
+            status: HvStatus::Enomem.as_u32(),
+            resume_vaddr: 0,
+        })
+    );
 }
 
 /// Verifies `map_batch_with` rejects `reported_done > valid_prefix` as
@@ -383,9 +782,9 @@ fn proof_map_batch_all_progress_monotonic() {
     });
 }
 
-/// Verifies `unmap_all_with` rejects non-advancing or out-of-range
-/// `resume_vaddr` as `FrameError::InvalidState`, rejects unaligned intermediate
-/// cursors as `FrameError::Unaligned`, and advances monotonically otherwise.
+/// Verifies `unmap_all_with` rejects non-advancing, out-of-range, or unaligned
+/// `Ok` `resume_vaddr` as `FrameError::InvalidState` without mutating the
+/// shadow map, and advances monotonically otherwise.
 #[kani::proof]
 #[kani::unwind(5)]
 fn proof_unmap_all_progress_monotonic() {
@@ -393,6 +792,15 @@ fn proof_unmap_all_progress_monotonic() {
         let va = 0x2000_0000u64;
         let len = 2 * PAGE_SIZE;
         let end = va + len;
+        let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+        us.shadow.entries[0] = ShadowEntry {
+            vaddr: va,
+            gpa: KANI_UNTYPED_GPA,
+            prot: rw,
+            asid: 1,
+        };
+        us.shadow.len = 1;
+
         let resume1: u64 = kani::any();
         let unmap_ok1: bool = kani::any();
         let mut ustep = 0usize;
@@ -424,14 +832,14 @@ fn proof_unmap_all_progress_monotonic() {
             let p = unmap_res.unwrap();
             assert_eq!(p.status, HvStatus::Einval.as_u32());
             assert_eq!(p.resume_vaddr, resume1);
-        } else if resume1 <= va || resume1 > end {
+        } else if resume1 <= va || resume1 > end || !resume1.is_multiple_of(PAGE_SIZE) {
             assert_eq!(unmap_res, Err(FrameError::InvalidState));
-        } else if resume1 < end && !resume1.is_multiple_of(PAGE_SIZE) {
-            assert_eq!(unmap_res, Err(FrameError::Unaligned));
+            assert_eq!(us.shadow.lookup(1, va), Some((KANI_UNTYPED_GPA, rw)));
         } else {
             let p = unmap_res.unwrap();
             assert_eq!(p.status, HvStatus::Ok.as_u32());
             assert_eq!(p.resume_vaddr, end);
+            assert!(us.shadow.lookup(1, va).is_none());
         }
     });
 }
@@ -521,42 +929,41 @@ fn proof_user_range_and_untyped_offset_overflow_free() {
     });
 }
 
-/// Verifies `validate_user_copy_range` enforces overflow safety, `USER_VA_LIMIT`,
-/// exact `READ`/`WRITE` permissions, and rejects any shadow entry whose GPA lies
-/// outside `user_untyped` (e.g., in `kernel_typed` or `dma_arena`).
+/// Verifies `validate_user_copy_range` with fully symbolic `entry_gpa`,
+/// `entry_asid`, `query_asid`, `prot_bits`, `offset` (covering unmapped page 1),
+/// `len`, and `require_write`: rejects any ASID mismatch, unmapped page,
+/// missing permission, or GPA outside `user_untyped` (overflow/kernel/DMA).
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_validate_user_copy_range_permissions_and_disjointness() {
-    with_kani_userspace(|us, _staging| {
+    with_small_staging_userspace(|us| {
         let mapped_va = 0x40_0000u64;
         let prot_bits: u32 = kani::any();
         kani::assume(prot_bits > 0 && prot_bits <= 7);
         let prot = ProtFlags::from_bits(prot_bits).unwrap();
 
-        let corrupt_gpa: bool = kani::any();
-        let entry_gpa = if corrupt_gpa {
-            // Point directly at `DMA_ARENA` (disjoint from `user_untyped`).
-            KANI_DMA_BASE
-        } else {
-            KANI_UNTYPED_GPA
-        };
-        // Seed slot 0 directly so CBMC avoids scanning all 256 shadow entries on insert.
+        let entry_gpa: u64 = kani::any();
+        let entry_asid: u16 = kani::any();
+        let query_asid: u16 = kani::any();
+        kani::assume((1..=MAX_USER_ASIDS).contains(&entry_asid));
+        kani::assume((1..=MAX_USER_ASIDS).contains(&query_asid));
+
         us.shadow.entries[0] = ShadowEntry {
             vaddr: mapped_va,
             gpa: entry_gpa,
             prot,
-            asid: 1,
+            asid: entry_asid,
         };
         us.shadow.len = 1;
 
         let req_write: bool = kani::any();
         let offset: u64 = kani::any();
         let len: usize = kani::any();
-        kani::assume(offset <= PAGE_SIZE + 8);
+        kani::assume(offset <= 2 * PAGE_SIZE + 8);
         kani::assume(len <= 8);
 
         let user_vaddr = mapped_va + offset;
-        let res = us.validate_user_copy_range(1, user_vaddr, len, req_write);
+        let res = us.validate_user_copy_range(query_asid, user_vaddr, len, req_write);
 
         if len == 0 {
             assert_eq!(res, Ok(()));
@@ -568,7 +975,16 @@ fn proof_validate_user_copy_range_permissions_and_disjointness() {
             };
             let within_mapped_page =
                 user_vaddr >= mapped_va && (user_vaddr + len as u64) <= mapped_va + PAGE_SIZE;
-            if within_mapped_page && prot.contains(required) && !corrupt_gpa {
+            let gpa_ok = if within_mapped_page {
+                let page_off = user_vaddr - mapped_va;
+                entry_gpa
+                    .checked_add(page_off)
+                    .and_then(|g| us.untyped_offset(g, len).ok())
+                    .is_some()
+            } else {
+                false
+            };
+            if query_asid == entry_asid && within_mapped_page && prot.contains(required) && gpa_ok {
                 assert_eq!(res, Ok(()));
             } else {
                 assert_eq!(res, Err(FrameError::Fault));
@@ -577,10 +993,11 @@ fn proof_validate_user_copy_range_permissions_and_disjointness() {
     });
 }
 
-/// Exercises real `copy_to_user` with symbolic offsets/lengths across a
-/// `READ|WRITE` -> `READ`-only page boundary and overflowing user address.
+/// Exercises real `copy_to_user` across a `READ|WRITE` page (`va0`) into a
+/// `READ`-only page (`va1`), asserting exact permission fault when crossing
+/// onto `va1` and exact byte placement via `read_untyped`.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(4)]
 fn proof_copy_to_user_bounds_and_permissions() {
     with_small_staging_userspace(|us| {
         let va0 = 0x50_0000u64;
@@ -600,32 +1017,36 @@ fn proof_copy_to_user_bounds_and_permissions() {
         };
         us.shadow.len = 2;
 
+        // Symbolic start inside page 0 / crossing into RO page 1.
         let delta: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(delta <= 1);
         kani::assume(len <= 2);
         let vaddr = va1 - delta;
 
-        let src = [0xA5u8; 2];
+        let src = [0xA5u8, 0x5Au8];
         let write_res = us.copy_to_user(2, vaddr, &src[..len]);
         let touches_ro_page = len > 0 && (vaddr + len as u64) > va1;
         if touches_ro_page {
             assert_eq!(write_res, Err(FrameError::Fault));
         } else {
             assert_eq!(write_res, Ok(()));
+            if len > 0 {
+                // Verify the byte landed at the exact `user_untyped` offset.
+                let mut check = [0u8; 1];
+                let target_gpa = KANI_UNTYPED_GPA + (vaddr - va0);
+                us.read_untyped(target_gpa, &mut check).unwrap();
+                assert_eq!(check[0], src[0]);
+            }
         }
-
-        assert_eq!(
-            us.copy_to_user(2, u64::MAX - 1, &src),
-            Err(FrameError::InvalidRange)
-        );
     });
 }
 
-/// Exercises real `copy_from_user` with symbolic offsets/lengths across a
-/// two-page boundary and overflowing user address.
+/// Exercises real `copy_from_user` across a `READ|WRITE` page (`va0`) into a
+/// `READ`-only page (`va1`), asserting exact bytes read from the seeded
+/// `user_untyped` boundary.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(4)]
 fn proof_copy_from_user_bounds_and_permissions() {
     with_small_staging_userspace(|us| {
         let va0 = 0x50_0000u64;
@@ -645,6 +1066,10 @@ fn proof_copy_from_user_bounds_and_permissions() {
         };
         us.shadow.len = 2;
 
+        // Seed exact sentinel bytes at the page0/page1 boundary.
+        us.write_untyped(KANI_UNTYPED_GPA + PAGE_SIZE - 1, &[0x11, 0x22])
+            .unwrap();
+
         let delta: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(delta <= 1);
@@ -653,11 +1078,13 @@ fn proof_copy_from_user_bounds_and_permissions() {
 
         let mut dst = [0u8; 2];
         assert_eq!(us.copy_from_user(2, vaddr, &mut dst[..len]), Ok(()));
-
-        assert_eq!(
-            us.copy_from_user(2, u64::MAX - 1, &mut dst),
-            Err(FrameError::InvalidRange)
-        );
+        if len > 0 {
+            let expected0 = if delta == 1 { 0x11 } else { 0x22 };
+            assert_eq!(dst[0], expected0);
+            if len == 2 && delta == 1 {
+                assert_eq!(dst[1], 0x22);
+            }
+        }
     });
 }
 

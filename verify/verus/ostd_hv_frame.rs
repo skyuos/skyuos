@@ -1,19 +1,39 @@
-//! Verus ghost model and safety proofs for `ostd-hv` (`FR40-ostd-hv-proofs`).
+//! Model-level Verus ghost specification and safety proofs for `ostd-hv`
+//! (`FR40-ostd-hv-proofs`).
 //!
-//! Mirrors the pure Rust data structures, bounds checks, and invariants of:
+//! Companion model to:
 //! - `crates/ostd-hv/src/layout.rs` (`GpaSplit`, `checked_segment_end`,
 //!   `ranges_overlap`, `range_within`, `dma_off_to_gpa`)
 //! - `crates/ostd-hv/src/userspace.rs` (`OstdUserSpace`, `ShadowMap`,
 //!   `stage_ops`, `map_batch_with`, `map_batch_all_with`, `unmap_with`,
-//!   `unmap_all_with`, `check_user_range`, `validate_user_copy_range`,
-//!   `copy_from_user`, `copy_to_user`)
+//!   `unmap_all_with`, `check_user_range`, `validate_user_copy_range`)
 //! - `docs/skyuos-design.md` §4.2 & §4.3
 //!
-//! Proves:
+//! # Scope and Abstraction Relation
+//!
+//! - These are **model-level** proofs; the mirrored constants below are pinned
+//!   against `hv-abi` by compile-time `const` assertions in
+//!   `crates/ostd-hv/src/userspace.rs`.
+//! - `ShadowMapModel` is an unbounded logical map related to the bounded
+//!   256-slot runtime `ShadowMap` by subset refinement: `real_shadow ⊆ model`
+//!   (when full, the runtime map drops inserts conservatively so `copy_*_user`
+//!   returns `Fault` rather than forging a translation).
+//! - Mapping confinement in Verus (`lemma_user_mapping_confined_to_untyped` and
+//!   `ShadowMapModel::wf` preservation) is **conditional on `valid_for_split`**:
+//!   enforcement on the real Rust code is discharged separately by the Kani
+//!   harnesses over `validate_mmu_op`, `map_untyped_with`, `map_batch_with`,
+//!   `protect_with`, and `unmap_with` in `crates/ostd-hv/src/kani_harnesses.rs`.
+//! - `validate_copy_user_walk` models single-page chunking and cursor bounds
+//!   only (multi-page shadow lookup and permission checking are checked by
+//!   `lemma_user_copy_chunk_confined_and_disjoint` and Kani).
+//! - `lemma_full_budget_batch_rounds` assumes the hypervisor completes a full
+//!   `min(remaining, 64)` chunk per round.
+//!
+//! Proves (zero `assume` / `admit` / `external_body`):
 //! 1. Pairwise spatial disjointness of `TypedMem`, `DmaArena`, and `UserSpace`
-//!    GPA and identity-mapped VA regions under `ostd-hv`'s static three-way
-//!    GPA split (plus `vcpu_shared_state` separation and `ShadowMap`
-//!    confinement to `UserSpace`).
+//!    GPA and identity-mapped VA regions under `GpaSplitModel::from_segments`
+//!    (plus `vcpu_shared_state` separation and conditional `ShadowMapModel`
+//!    confinement).
 //! 2. `MmuBatch` staging array bounds (`count <= 64 == MMU_WORK_BUDGET`),
 //!    disjoint 24-byte slot indexing and 4-byte `AtomicU32` word alignment
 //!    inside `MMU_BATCH_STAGING` (`1536 <= 4096`), and strict monotonicity /
@@ -22,15 +42,13 @@
 //!    within `USER_VA_LIMIT`, page-by-page chunk bounds and termination,
 //!    permission soundness, and physical disjointness from `TypedMem`,
 //!    `DmaArena`, and `vcpu_shared_state`.
-//!
-//! All proofs are discharged by Verus with zero `assume` / `admit`.
 
 use vstd::prelude::*;
 
 verus! {
 
 // ---------------------------------------------------------------------------
-// Architectural and ABI constants (matching `hv-abi` and `ostd-hv`)
+// Architectural and ABI constants (pinned by const asserts in `ostd-hv::userspace`)
 // ---------------------------------------------------------------------------
 
 /// 4 KiB base page size (`hv_abi::PAGE_SIZE`).
@@ -65,9 +83,6 @@ pub const MMU_BATCH_STAGING_CAPACITY: usize = 64;
 
 /// Number of 32-bit words in one `MmuOp` (`24 / 4`).
 pub const MMU_OP_WORDS: usize = 6;
-
-/// Maximum entries tracked in `ostd_hv::userspace::ShadowMap`.
-pub const USER_SHADOW_MAP_CAPACITY: usize = 256;
 
 /// Size and alignment of `hv_abi::VcpuSharedState`.
 pub const VCPU_STATE_SIZE: u64 = 64;
@@ -1214,9 +1229,10 @@ pub fn validate_copy_user_walk(
     Some(pos)
 }
 
-/// Top-level smoke theorem tying together all three `FR40` properties for a
-/// concrete validated partition split.
-pub proof fn theorem_fr40_end_to_end_example()
+/// Satisfiability witness showing `GpaSplitModel::wf` is inhabited and
+/// composing pairwise disjointness, staging confinement, and conditional
+/// `ShadowMapModel` preservation on a concrete partition split.
+pub proof fn lemma_gpa_split_wf_satisfiable()
     ensures
         MMU_BATCH_STAGING_CAPACITY == 64,
         MMU_BATCH_STAGING_CAPACITY * MMU_OP_SIZE <= MMU_BATCH_STAGING_LEN,

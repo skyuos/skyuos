@@ -6,39 +6,47 @@ Shared implementation notes for Milestone M7 (*Verified and measured*). Each tas
 
 - Branch: `gemini/FR40-ostd-hv-proofs`
 - Scope:
-  - `verify/verus/ostd_hv_frame.rs`: Standalone Verus model (**89 verified, 0 errors**, zero `assume`/`admit`, zero trigger warnings), wired into `scripts/run-verus.sh` alongside `smoke.rs`, `hv_disjointness.rs`, and `snapfs_pool_model.rs`:
-    1. Pairwise disjointness of `TypedMem`, `DmaArena`, and `UserSpace` GPA and identity-mapped VA (`VA == GPA <= USER_VA_LIMIT`) regions under `GpaSplitModel::from_segments`, `vcpu_shared_state` separation, mutual exclusivity of `gpa_in_*` membership checks, `dma_off_to_gpa` overflow/disjointness, `MMU_BATCH_STAGING` confinement (`1536 <= 4096`), and `ShadowMapModel` confinement invariant preserved across `apply_op`, `apply_prefix`, and `remove_range`.
+  - `verify/verus/ostd_hv_frame.rs`: Model-level Verus ghost specification (**88 verified, 0 errors**, zero `assume`/`admit`/`external_body`, zero trigger warnings), wired into `scripts/run-verus.sh` alongside `smoke.rs`, `hv_disjointness.rs`, and `snapfs_pool_model.rs`:
+    - Abstraction relation: `ShadowMapModel` is an unbounded logical map related to the bounded 256-slot runtime `ShadowMap` by subset refinement (`real_shadow ⊆ model`; when full, the runtime map drops inserts conservatively so `copy_*_user` faults). Mirrored constants are pinned against `hv-abi` by compile-time `const` assertions in `crates/ostd-hv/src/userspace.rs` (unused `USER_SHADOW_MAP_CAPACITY` removed from the Verus file).
+    - Mapping confinement in Verus (`lemma_user_mapping_confined_to_untyped`, `ShadowMapModel::wf` preservation) is **model-level and conditional on `valid_for_split`**; enforcement on the real Rust code is discharged by the Kani harnesses over `validate_mmu_op`, `map_batch_with`, `map_untyped_with`, `protect_with`, and `unmap_with`.
+    - `validate_copy_user_walk` models single-page chunking and cursor bounds only; `lemma_full_budget_batch_rounds` assumes full `min(remaining, 64)` chunks; `lemma_gpa_split_wf_satisfiable` (renamed from `theorem_fr40_end_to_end_example`) witnesses `GpaSplitModel::wf` satisfiability.
+    1. Pairwise disjointness of `TypedMem`, `DmaArena`, and `UserSpace` GPA and identity-mapped VA (`VA == GPA <= USER_VA_LIMIT`) regions under `GpaSplitModel::from_segments`, `vcpu_shared_state` separation, mutual exclusivity of `gpa_in_*`, `dma_off_to_gpa` overflow/disjointness, and `MMU_BATCH_STAGING` confinement (`1536 <= 4096`).
     2. `MmuBatch` staging bounds (`batch_chunk_count <= 64 == MMU_WORK_BUDGET`), `staged_slot_byte_range` and `lemma_staged_word_bounds_and_alignment` (4-byte `AtomicU32` alignment, `<= 1536 <= 4096`, pairwise disjoint 24-byte slots), `mmu_batch_step` / `mmu_unmap_step` monotonicity and termination measure, and `lemma_full_budget_batch_rounds` (`ceil(n / 64)`).
-    3. Bounds-checked `copy_user`: overflow-free `check_user_range_exec` (`<= USER_VA_LIMIT`), `lemma_page_floor_props`, `user_copy_chunk_exec` page-bounded chunks, `lemma_user_copy_chunk_confined_and_disjoint` (strictly inside `user_untyped`, disjoint from `kernel_typed`/`dma_arena`/`vcpu_shared_state`, permission-sound), `untyped_offset_exec` equivalence, and `validate_copy_user_walk` loop termination.
+    3. Bounds-checked `copy_user`: overflow-free `check_user_range_exec` (`<= USER_VA_LIMIT`), `lemma_page_floor_props`, `user_copy_chunk_exec` page-bounded chunks, `lemma_user_copy_chunk_confined_and_disjoint`, `untyped_offset_exec` equivalence, and `validate_copy_user_walk` loop termination.
   - `crates/ostd-hv/Cargo.toml`: Added `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` (no `Cargo.lock` change).
   - `crates/ostd-hv/src/layout.rs`: Extracted `pub(crate) fn from_validated_segments` (with defense-in-depth `ram_len` check) and exposed `checked_segment_end`, `ranges_overlap`, and `range_within` as `pub(crate)` so Kani verifies the real layout validation logic without unwinding `BootInfo`'s 3,448-byte `reserved1` scan.
   - `crates/ostd-hv/src/userspace.rs`:
     - Wired `#[cfg(kani)] #[path = "kani_harnesses.rs"] mod kani_proofs;`.
-    - Bounded `USER_SHADOW_MAP_CAPACITY` to `4` strictly under `#[cfg(kani)]` (remains `256` on all host/bare-metal builds; `MMU_BATCH_STAGING_CAPACITY` remains `64` everywhere) so CBMC verifies the real `ShadowMap` and `copy_*_user` paths without 256× unroll blowup.
-    - Unrolled the fixed 6-word store loop in `stage_ops` and replaced `iter().take_while().count()` with an equivalent `while valid_prefix < count` loop in `map_batch_with` (zero behavior change; eliminates CBMC `TakeWhile::try_fold` adapter overhead).
-  - `crates/ostd-hv/src/kani_harnesses.rs`: 11 bounded Kani proof harnesses (wired into `scripts/run-kani.sh`):
-    - `proof_gpa_split_from_boot_info_disjoint_and_aligned`: 0 / 99 failed, **2.44s**
-    - `proof_range_helpers_and_dma_off_to_gpa_overflow_safe`: 0 / 168 failed, **2.26s**
-    - `proof_mmu_batch_caps_65_ops_at_64`: 0 / 961 failed (21 unreachable), **7.02s**
-    - `proof_mmu_batch_validates_reported_done`: 0 / 839 failed (2 unreachable), **35.57s**
-    - `proof_map_batch_all_progress_monotonic`: 0 / 936 failed (6 unreachable), **50.86s**
-    - `proof_unmap_all_progress_monotonic`: 0 / 545 failed (2 unreachable), **10.08s**
-    - `proof_user_range_and_untyped_offset_overflow_free`: 0 / 279 failed (1 unreachable), **4.74s**
-    - `proof_validate_user_copy_range_permissions_and_disjointness`: 0 / 353 failed (1 unreachable), **13.28s**
-    - `proof_copy_to_user_bounds_and_permissions`: 0 / 502 failed (1 unreachable), **64.42s**
-    - `proof_copy_from_user_bounds_and_permissions`: 0 / 497 failed (1 unreachable), **70.75s**
-    - `proof_ostd_dma_region_bounds_and_alignment`: 0 / 376 failed (1 unreachable), **2.31s**
-  - `scripts/run-verus.sh`, `scripts/run-kani.sh`, `docs/verification.md`: Registered `ostd_hv_frame.rs` and `ostd-hv` (preserving `FS40`'s `snapfs_pool_model.rs` after merging `origin/main`).
-- Finding noted (no behavioral change in `FR40`):
-  - `proof_unmap_all_progress_monotonic` surfaced that if the hypervisor returns an unaligned intermediate `resume_vaddr` inside `(cur, end)` with `HvStatus::Ok`, `unmap_all_with` accepts step 1 and fails step 2 with `Err(FrameError::Unaligned)` rather than `Err(FrameError::InvalidState)`. Harness asserts `Err(FrameError::Unaligned)` for that exact case; left production `unmap_all_with` error mapping unchanged.
+    - Kept public re-exported `USER_SHADOW_MAP_CAPACITY` unconditionally `256`; introduced crate-private `SHADOW_MAP_STORAGE_CAP` (`256` on host/bare-metal, `4` strictly under `#[cfg(kani)]`; `MMU_BATCH_STAGING_CAPACITY` remains `64` everywhere).
+    - Added compile-time `const` drift guards pinning all mirrored `hv-abi` / `ostd-hv` constants referenced by `verify/verus/ostd_hv_frame.rs`.
+    - Unrolled the fixed 6-word store loop in `stage_ops` and replaced `iter().take_while().count()` with an equivalent `while valid_prefix < count` loop in `map_batch_with` (zero behavior change).
+    - Validated `Ok` `resume_vaddr` bounds and `PAGE_SIZE` alignment in `unmap_with` **before** `shadow.remove_range` (and mirrored the alignment check in `unmap_all_with`), returning `Err(FrameError::InvalidState)` without mutating the shadow map on unaligned/out-of-range hypervisor responses.
+  - `crates/ostd-hv/src/kani_harnesses.rs`: 16 bounded Kani proof harnesses (wired into `scripts/run-kani.sh`):
+    - `proof_gpa_split_from_validated_segments_disjoint_and_aligned`: **2.55s** (renamed from `from_boot_info`)
+    - `proof_range_helpers_and_dma_off_to_gpa_overflow_safe`: **2.26s**
+    - `proof_userspace_and_dma_from_raw_parts_bounds`: **2.42s** (symbolic `staging_cap`/`staging_dma_off`/`untyped_len`/`untyped_gpa` + `OstdDmaRegion::from_raw_parts` `dma_len`)
+    - `proof_validate_mmu_op_and_batch_confinement`: **40.91s** (symbolic `MmuOp` through `validate_mmu_op` + `map_batch_with`, committed-prefix `ops[..done]` shadow equality)
+    - `proof_map_untyped_and_protect_confinement`: **17.34s** (symbolic `asid`/`vaddr`/`gpa`/`prot`/`done` through `map_untyped_with` and `protect_with`)
+    - `proof_unmap_with_removes_shadow_and_faults_copy`: **17.48s** (invalid unaligned `Ok` leaves shadow intact; partial/full `unmap_with` removes committed range and faults `copy_*_user`)
+    - `proof_mmu_batch_caps_65_ops_at_64`: **7.02s**
+    - `proof_mmu_batch_real_cap_64_on_65_ops`: **227.88s** (real `staging_cap = 64` + 65 valid ops asserting `cnt == 64`; exact 384-word staging buffer)
+    - `proof_mmu_batch_validates_reported_done`: **35.57s**
+    - `proof_map_batch_all_progress_monotonic`: **50.86s**
+    - `proof_unmap_all_progress_monotonic`: **11.67s** (asserts `Err(FrameError::InvalidState)` and unchanged shadow on unaligned/out-of-range `Ok` `resume_vaddr`)
+    - `proof_user_range_and_untyped_offset_overflow_free`: **4.74s**
+    - `proof_validate_user_copy_range_permissions_and_disjointness`: **14.74s** (symbolic `entry_gpa`, `entry_asid`, `query_asid`, unmapped page 1)
+    - `proof_copy_to_user_bounds_and_permissions`: **173.80s** (exact byte placement via `read_untyped`)
+    - `proof_copy_from_user_bounds_and_permissions`: **119.97s** (exact seeded boundary round-trip)
+    - `proof_ostd_dma_region_bounds_and_alignment`: **2.31s**
+  - `scripts/run-verus.sh`, `scripts/run-kani.sh`, `docs/verification.md`: Registered `ostd_hv_frame.rs` and `ostd-hv` (preserving `FS40`'s `snapfs_pool_model.rs`).
 - Verification (`CARGO_BUILD_JOBS=2`):
   - `python3 scripts/check-unsafe.py`: OK (11 safe crates checked, 4 allowlisted, 83 `.rs` files scanned)
   - `cargo fmt --all -- --check`: OK
   - `cargo clippy --workspace --all-targets -- -D warnings`: OK
-  - `cargo test -p ostd-hv`: **39 unit + 1 doc-test passed, 0 failed**
+  - `cargo test --locked -p ostd-hv`: **39 unit + 1 doc-test passed, 0 failed**
   - `cargo check -p ostd-hv --target x86_64-unknown-none`: OK
-  - `./scripts/run-verus.sh`: `smoke.rs` OK, `hv_disjointness.rs` (**72 verified, 0 errors**), `snapfs_pool_model.rs` (**68 verified, 0 errors**), `ostd_hv_frame.rs` (**89 verified, 0 errors**)
-  - `cargo kani -p ostd-hv --output-format terse` (`Kani 0.68.0`, `CBMC 6.11.0`): **11 / 11 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures** (~263.7s sum of CBMC times)
+  - `./scripts/run-verus.sh`: `smoke.rs` OK, `hv_disjointness.rs` (**72 verified, 0 errors**), `snapfs_pool_model.rs` (**68 verified, 0 errors**), `ostd_hv_frame.rs` (**88 verified, 0 errors**)
+  - `cargo kani -p ostd-hv` (`Kani 0.68.0`, `CBMC 6.11.0`): **16 / 16 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures** (timings above measured individually under `load average ~2.1`; CI `verify` job runs the full `scripts/run-kani.sh` on dedicated runners)
 
 ## FS41
 
