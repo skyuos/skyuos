@@ -118,10 +118,10 @@ pub use send_inc::send_incremental;
 pub use snapshot::{
     append_to_deadlist, decode_deadlist_leaf, encode_deadlist_leaf, find_snapshot_by_id,
     find_snapshot_by_name, latest_snapshot_index, load_deadlist, load_deadlist_with_nodes,
-    persist_deadlist, AppendDeadlistResult, DeadlistError, LoadedDeadlist, PersistDeadlistResult,
-    DEADLIST_ENTRY_LEN, DEADLIST_LEAF_HEADER_LEN, DEADLIST_LEAF_MAGIC, DEADLIST_LEAF_VERSION,
-    MAX_DEADLIST_ENTRIES, MAX_DEADLIST_ENTRIES_PER_LEAF, MAX_DEADLIST_LEAVES,
-    MAX_DEADLIST_TREE_LEVEL,
+    persist_deadlist, AppendDeadlistResult, DeadlistError, DeleteSnapshotResult, LoadedDeadlist,
+    PersistDeadlistResult, DEADLIST_ENTRY_LEN, DEADLIST_LEAF_HEADER_LEN, DEADLIST_LEAF_MAGIC,
+    DEADLIST_LEAF_VERSION, MAX_DEADLIST_ENTRIES, MAX_DEADLIST_ENTRIES_PER_LEAF,
+    MAX_DEADLIST_LEAVES, MAX_DEADLIST_TREE_LEVEL,
 };
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,
