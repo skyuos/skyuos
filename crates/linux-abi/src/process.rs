@@ -780,7 +780,7 @@ fn validate_user_writable(vmas: &VmMapSet, addr: u64, len: usize) -> Result<(), 
 
 /// Validates `[addr, addr + len)` is writable and resolves any covered [`PageSlot::DemandZero`]
 /// or CoW pages so subsequent [`VmSpaceOps::copy_to_user`] stores will not trap on page faults.
-fn ensure_user_writable_with_cow<S: VmSpaceOps>(
+pub(crate) fn ensure_user_writable_with_cow<S: VmSpaceOps>(
     space: &mut S,
     alloc: &mut FrameAllocator,
     vmas: &mut VmMapSet,
@@ -832,7 +832,7 @@ fn ensure_user_writable_with_cow<S: VmSpaceOps>(
 
 /// Writes `bytes` to user memory in `asid`, triggering demand-zero or CoW fault resolution on any
 /// covered page before calling [`VmSpaceOps::copy_to_user`].
-fn write_user_bytes_with_cow<S: VmSpaceOps>(
+pub(crate) fn write_user_bytes_with_cow<S: VmSpaceOps>(
     space: &mut S,
     alloc: &mut FrameAllocator,
     vmas: &mut VmMapSet,
