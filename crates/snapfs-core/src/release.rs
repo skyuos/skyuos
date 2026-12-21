@@ -616,7 +616,8 @@ impl ReleaseTracker {
 
     /// Validates all preconditions for [`Self::release_with_hook`] (with
     /// `SnapshotGate::none()`) without mutating `self` or `allocator`, enabling
-    /// atomic multi-block release in `crate::snapshot::delete_snapshot`.
+    /// atomic multi-block release in test-only `crate::snapshot::delete_snapshot`.
+    #[cfg(test)]
     pub(crate) fn validate_unmarked(
         &self,
         bp: BlkPtr,

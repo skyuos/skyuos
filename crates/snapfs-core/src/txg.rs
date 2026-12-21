@@ -58,8 +58,9 @@ use crate::holds::{HoldError, HoldReleaseSummary, SendHoldTable};
 use crate::objset::{ObjHandle, ObjSet, ObjSetError};
 use crate::release::{HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker};
 use crate::snapshot::{
-    append_to_deadlist, find_snapshot_by_id, find_snapshot_by_name, latest_snapshot_index,
-    load_deadlist, prepare_snapshot_delete, DeadlistError, DeleteSnapshotResult,
+    append_to_deadlist, append_to_loaded_deadlist, find_snapshot_by_id, find_snapshot_by_name,
+    latest_snapshot_index, load_deadlist, prepare_snapshot_delete, DeadlistError,
+    DeleteSnapshotResult,
 };
 use crate::tree::{read_object_block as tree_read_object_block, TreeError};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
@@ -1583,15 +1584,28 @@ impl Pool {
                     );
                     return Err(TxgError::Deadlist(DeadlistError::SnapshotNotFound));
                 };
-                let dl_res = match append_to_deadlist(
-                    &self.layout,
-                    pred.deadlist_bp,
-                    pred.txg,
-                    curr_txg,
-                    &merge_entries,
-                    &mut self.allocator,
-                    io,
-                ) {
+                let dl_res = match prep.pred_loaded {
+                    Some(existing) => append_to_loaded_deadlist(
+                        &self.layout,
+                        pred.deadlist_bp,
+                        existing,
+                        pred.txg,
+                        curr_txg,
+                        &merge_entries,
+                        &mut self.allocator,
+                        io,
+                    ),
+                    None => append_to_deadlist(
+                        &self.layout,
+                        pred.deadlist_bp,
+                        pred.txg,
+                        curr_txg,
+                        &merge_entries,
+                        &mut self.allocator,
+                        io,
+                    ),
+                };
+                let dl_res = match dl_res {
                     Ok(res) => res,
                     Err(dl_err) => {
                         let err = TxgError::Deadlist(dl_err);
@@ -1916,33 +1930,53 @@ impl Pool {
         if let Some(tracker_mut) = tracker {
             let _ = tracker_mut.enqueue_validated_freed(&prior_freed, curr_txg);
             if let Some(hook) = hold_hook {
-                for &bp in &prior_dataset_freed {
-                    let _ = tracker_mut.release_already_marked_with_hook(
-                        bp,
-                        curr_txg,
-                        curr_txg,
-                        &mut self.allocator,
-                        hook,
-                    );
-                }
-                for &bp in &rule2_freed {
-                    match tracker_mut.release_already_marked_with_hook(
+                let mut route_post_commit = |bp: BlkPtr, count_rule2: bool| match tracker_mut
+                    .release_already_marked_with_hook(
                         bp,
                         curr_txg,
                         curr_txg,
                         &mut self.allocator,
                         hook,
                     ) {
-                        Ok(ReleaseOutcome::HeldForSend { .. }) => held_count += 1,
-                        Ok(ReleaseOutcome::Deferred { .. }) => deferred_count += 1,
-                        Ok(ReleaseOutcome::DrainedImmediately { .. }) => {
-                            drained_immediately_count += 1;
-                        }
-                        Ok(ReleaseOutcome::ImmediateReuse) => immediate_reuse_count += 1,
-                        Ok(ReleaseOutcome::SnapshotProtected) | Err(_) => {
-                            unreachable!("pre-validated release_already_marked_with_hook failed")
+                    Ok(ReleaseOutcome::HeldForSend { .. }) => {
+                        if count_rule2 {
+                            held_count += 1;
                         }
                     }
+                    Ok(ReleaseOutcome::Deferred { .. }) => {
+                        if count_rule2 {
+                            deferred_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::DrainedImmediately { .. }) => {
+                        if count_rule2 {
+                            drained_immediately_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::ImmediateReuse) => {
+                        if count_rule2 {
+                            immediate_reuse_count += 1;
+                        }
+                    }
+                    Ok(ReleaseOutcome::SnapshotProtected) | Err(_) => {
+                        debug_assert!(
+                                false,
+                                "pre-validated release_already_marked_with_hook unexpectedly fell back for block {}",
+                                bp.offset_blocks.get()
+                            );
+                        if !tracker_mut.is_deferred(bp.offset_blocks) {
+                            let _ = tracker_mut.enqueue_validated_freed(&[bp], curr_txg);
+                        }
+                        if count_rule2 {
+                            deferred_count += 1;
+                        }
+                    }
+                };
+                for &bp in &prior_dataset_freed {
+                    route_post_commit(bp, false);
+                }
+                for &bp in &rule2_freed {
+                    route_post_commit(bp, true);
                 }
             }
         }

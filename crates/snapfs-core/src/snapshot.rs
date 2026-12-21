@@ -45,9 +45,13 @@ use crate::block_io::BlockIo;
 use crate::codec::{
     decode_from_io_block, encode_data_block, encode_indirect_block, CodecError, EncodedBlock,
 };
-use crate::release::{HoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate};
+use crate::release::ReleaseError;
+#[cfg(test)]
+use crate::release::{HoldHook, ReleaseOutcome, ReleaseTracker, SnapshotGate};
 use crate::types::{BlockId, BlockIoError, Txg, BLOCK_SIZE};
-use crate::uberblock::{ObjectType, PoolLayout, SnapshotError, SnapshotSlot, MAX_SNAPSHOTS};
+#[cfg(test)]
+use crate::uberblock::MAX_SNAPSHOTS;
+use crate::uberblock::{ObjectType, PoolLayout, SnapshotError, SnapshotSlot};
 
 /// Magic header bytes identifying a SnapFS deadlist leaf block.
 pub const DEADLIST_LEAF_MAGIC: [u8; 8] = *b"SKYUDL01";
@@ -531,6 +535,9 @@ pub(crate) struct PreparedSnapshotDelete {
     /// Index of `S_{k-1}` after `S_k` is removed (always `target_idx - 1`).
     pub(crate) pred_idx: Option<usize>,
     pub(crate) pred_slot: Option<SnapshotSlot>,
+    /// Already-loaded predecessor deadlist (`S_{k-1}`), reused during merge so
+    /// it is never loaded twice.
+    pub(crate) pred_loaded: Option<LoadedDeadlist>,
     pub(crate) to_release: Vec<BlkPtr>,
     pub(crate) to_merge: Vec<BlkPtr>,
     pub(crate) deleted_node_bps: Vec<BlkPtr>,
@@ -818,6 +825,49 @@ pub fn append_to_deadlist(
     }
 
     let existing = load_deadlist_with_nodes(layout, existing_root, snap_txg, curr_txg, io)?;
+    append_to_loaded_deadlist(
+        layout,
+        existing_root,
+        existing,
+        snap_txg,
+        curr_txg,
+        new_entries,
+        allocator,
+        io,
+    )
+}
+
+/// Appends `new_entries` to an already-loaded and strictly verified deadlist,
+/// avoiding a redundant tree read when [`prepare_snapshot_delete`] has already
+/// loaded `Deadlist[S_{k-1}]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_to_loaded_deadlist(
+    layout: &PoolLayout,
+    existing_root: BlkPtr,
+    existing: LoadedDeadlist,
+    snap_txg: Txg,
+    curr_txg: Txg,
+    new_entries: &[BlkPtr],
+    allocator: &mut PoolAllocator,
+    io: &mut impl BlockIo,
+) -> Result<AppendDeadlistResult, DeadlistError> {
+    if io.num_blocks() != layout.total_blocks() {
+        return Err(DeadlistError::LayoutMismatch);
+    }
+    if new_entries.is_empty() {
+        return Ok(AppendDeadlistResult {
+            root_bp: existing_root,
+            new_node_bps: Vec::new(),
+            old_node_bps: Vec::new(),
+            entry_count: existing.entries.len(),
+        });
+    }
+    if snap_txg > curr_txg {
+        return Err(DeadlistError::SnapshotAfterCurrentTxg { snap_txg, curr_txg });
+    }
+    for &bp in new_entries {
+        validate_deadlist_entry(layout, bp, snap_txg)?;
+    }
 
     let existing_node_ids: BTreeSet<BlockId> = existing
         .node_bps
@@ -858,6 +908,10 @@ pub fn append_to_deadlist(
 /// strictly verifies `Deadlist[S_k]` and every surviving snapshot's deadlist,
 /// enforces cross-snapshot physical node/entry disjointness, and partitions
 /// `Deadlist[S_k]` entries according to §6.2 Rule 2 without mutating state.
+///
+/// Enforces `deleted_slot.txg < deleting_txg` and `max_txg < deleting_txg` so
+/// no deadlist entry or tree node from `deleting_txg` can enter the release
+/// path and hit `ImmediateReuse`.
 pub(crate) fn prepare_snapshot_delete(
     layout: &PoolLayout,
     snapshots: &[SnapshotSlot],
@@ -879,9 +933,15 @@ pub(crate) fn prepare_snapshot_delete(
             birth_txg: deleting_txg,
         });
     }
-    if deleted_slot.txg > deleting_txg {
+    if deleted_slot.txg >= deleting_txg {
         return Err(DeadlistError::SnapshotAfterCurrentTxg {
             snap_txg: deleted_slot.txg,
+            curr_txg: deleting_txg,
+        });
+    }
+    if max_txg >= deleting_txg {
+        return Err(DeadlistError::SnapshotAfterCurrentTxg {
+            snap_txg: max_txg,
             curr_txg: deleting_txg,
         });
     }
@@ -894,9 +954,18 @@ pub(crate) fn prepare_snapshot_delete(
         io,
     )?;
 
+    let (pred_idx, pred_slot) = if target_idx > 0 {
+        (Some(target_idx - 1), Some(snapshots[target_idx - 1]))
+    } else {
+        (None, None)
+    };
+    let mut pred_loaded = None;
+
     // Verify physical node/entry disjointness against every surviving snapshot
     // (even when `merge_entries` is empty) so a checksum-valid uberblock cannot
     // alias a surviving deadlist to blocks about to enter `on_disk_free`.
+    // Cost is `O(sum |Deadlist|)` across active snapshots; the predecessor's
+    // loaded copy is reused during merge to avoid a double read.
     let mut seen_blocks: BTreeSet<BlockId> = loaded
         .node_bps
         .iter()
@@ -922,13 +991,10 @@ pub(crate) fn prepare_snapshot_delete(
                 });
             }
         }
+        if pred_idx == Some(idx) {
+            pred_loaded = Some(surviving);
+        }
     }
-
-    let (pred_idx, pred_slot) = if target_idx > 0 {
-        (Some(target_idx - 1), Some(snapshots[target_idx - 1]))
-    } else {
-        (None, None)
-    };
 
     let mut to_release = Vec::new();
     let mut to_merge = Vec::new();
@@ -944,29 +1010,20 @@ pub(crate) fn prepare_snapshot_delete(
         deleted_slot,
         pred_idx,
         pred_slot,
+        pred_loaded,
         to_release,
         to_merge,
         deleted_node_bps: loaded.node_bps,
     })
 }
 
-/// Deletes the snapshot identified by `snap_id` from `(snapshots, snapshot_count)`
-/// under §6.2 Rule 2:
-///
-/// - Loads and strictly verifies `Deadlist[S_k]` (canonical shape + `phys_blake3`).
-/// - Entries with `birth_txg <= S_{k-1}.txg` merge into `Deadlist[S_{k-1}]`
-///   (strictly sorted, duplicate-free, CoW without flushing).
-/// - Entries with `birth_txg > S_{k-1}.txg` (or all entries if `S_k` is the
-///   oldest snapshot) plus deleted `Deadlist[S_k]` node blocks and superseded
-///   `Deadlist[S_{k-1}]` node blocks pass through `tracker` and `hold_hook`
-///   with `freeing_txg = deleting_txg` and `SnapshotGate::none()`.
-/// - Never waits on send holds; active holds of any age still protect their
-///   blocks because the release path checks every hold matching
-///   `bp.birth_txg <= hold.txg < deleting_txg`.
-/// - Non-I/O errors roll back `allocator` cleanly without mutating `snapshots`,
-///   `tracker`, or `hold_hook`.
+/// Test-only standalone Rule 2 helper. Production callers MUST use
+/// [`crate::txg::Pool::delete_snapshot`] (or [`crate::txg::Pool::delete_snapshot_by_id`])
+/// so metadata updates, `alloc_tree` persistence, Barrier #1/#2 durability, and
+/// post-commit `ReleaseTracker`/`HoldHook` routing execute atomically.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn delete_snapshot<H: HoldHook>(
+pub(crate) fn delete_snapshot<H: HoldHook>(
     layout: &PoolLayout,
     snapshots: &mut [SnapshotSlot; MAX_SNAPSHOTS],
     snapshot_count: &mut u32,
@@ -1004,15 +1061,28 @@ pub fn delete_snapshot<H: HoldHook>(
         let Some(pred) = prep.pred_slot else {
             return Err(DeadlistError::SnapshotNotFound);
         };
-        let append_res = match append_to_deadlist(
-            layout,
-            pred.deadlist_bp,
-            pred.txg,
-            deleting_txg,
-            &prep.to_merge,
-            allocator,
-            io,
-        ) {
+        let append_res = match prep.pred_loaded {
+            Some(existing) => append_to_loaded_deadlist(
+                layout,
+                pred.deadlist_bp,
+                existing,
+                pred.txg,
+                deleting_txg,
+                &prep.to_merge,
+                allocator,
+                io,
+            ),
+            None => append_to_deadlist(
+                layout,
+                pred.deadlist_bp,
+                pred.txg,
+                deleting_txg,
+                &prep.to_merge,
+                allocator,
+                io,
+            ),
+        };
+        let append_res = match append_res {
             Ok(res) => res,
             Err(err) => {
                 if !err.is_io_error() {
@@ -1037,9 +1107,19 @@ pub fn delete_snapshot<H: HoldHook>(
     freed_node_bps.extend_from_slice(&old_pred_node_bps);
 
     // Pre-validate every block leaving on-disk use BEFORE invoking `hold_hook`
-    // or mutating `tracker`, `allocator`, or `snapshots`.
+    // or mutating `tracker`, `allocator`, or `snapshots`. Mirror
+    // `Pool::commit_txg_internal` by requiring `bp.birth_txg < deleting_txg` so
+    // no entry or node can ever trigger `ImmediateReuse`.
     let mut seen_blocks = BTreeSet::new();
     for &bp in prep.to_release.iter().chain(freed_node_bps.iter()) {
+        if bp.birth_txg >= deleting_txg {
+            *allocator = saved_allocator;
+            return Err(DeadlistError::Release(ReleaseError::BirthAfterFreeing {
+                block: bp.offset_blocks,
+                birth_txg: bp.birth_txg,
+                freeing_txg: deleting_txg,
+            }));
+        }
         if !seen_blocks.insert(bp.offset_blocks) {
             *allocator = saved_allocator;
             return Err(DeadlistError::Release(ReleaseError::DoubleRelease {
@@ -1066,13 +1146,17 @@ pub fn delete_snapshot<H: HoldHook>(
             allocator,
             SnapshotGate::none(),
             hold_hook,
-        )? {
-            ReleaseOutcome::HeldForSend { .. } => held_count += 1,
-            ReleaseOutcome::Deferred { .. } => deferred_count += 1,
-            ReleaseOutcome::DrainedImmediately { .. } => drained_immediately_count += 1,
-            ReleaseOutcome::ImmediateReuse => immediate_reuse_count += 1,
-            ReleaseOutcome::SnapshotProtected => {
+        ) {
+            Ok(ReleaseOutcome::HeldForSend { .. }) => held_count += 1,
+            Ok(ReleaseOutcome::Deferred { .. }) => deferred_count += 1,
+            Ok(ReleaseOutcome::DrainedImmediately { .. }) => drained_immediately_count += 1,
+            Ok(ReleaseOutcome::ImmediateReuse) => immediate_reuse_count += 1,
+            Ok(ReleaseOutcome::SnapshotProtected) => {
                 unreachable!("delete_snapshot passes SnapshotGate::none()")
+            }
+            Err(err) => {
+                *allocator = saved_allocator;
+                return Err(DeadlistError::Release(err));
             }
         }
     }
@@ -4088,7 +4172,7 @@ mod tests {
                 &mut count,
                 2,
                 Txg::new(25),
-                Txg::new(25),
+                Txg::new(24),
                 &mut alloc,
                 &mut tracker,
                 &mut NoHoldHook,
@@ -4108,7 +4192,7 @@ mod tests {
             &mut count,
             2,
             Txg::new(25),
-            Txg::new(25),
+            Txg::new(24),
             &mut alloc,
             &mut tracker,
             &mut NoHoldHook,
@@ -4239,9 +4323,9 @@ mod tests {
         use crate::holds::SendHoldTable;
         use crate::uberblock::write_uberblock_slot;
 
-        // Case 1 (exact Astra scenario): checksum-valid uberblock copies S_2's
-        // deadlist root into predecessor S_1 while every entry in Deadlist[S_2]
-        // has birth_txg > S_1.txg (so `merge_entries` is empty).
+        // Case 1: checksum-valid uberblock copies S_2's deadlist root into
+        // predecessor S_1 while every entry in Deadlist[S_2] has
+        // birth_txg > S_1.txg (so `merge_entries` is empty).
         let layout = small_layout();
         let mut io = TestIo::new(layout.total_blocks());
         let mut pool = Pool::new_empty(layout, [0x71; 32], 32).unwrap();
@@ -4406,7 +4490,7 @@ mod tests {
             &mut count,
             2,
             Txg::new(25),
-            Txg::new(25),
+            Txg::new(24),
             &mut alloc,
             &mut sa_tracker,
             &mut holds,
@@ -4423,5 +4507,256 @@ mod tests {
         assert_eq!(alloc.on_disk_free_extents(), pre_free.as_slice());
         assert!(sa_tracker.is_empty());
         assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn prepare_and_standalone_delete_reject_non_past_txgs() {
+        use crate::release::NoHoldHook;
+
+        let layout = small_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut tracker = ReleaseTracker::with_durable_txg(Txg::new(10));
+
+        // Deadlist[s1] has a tree node written at TXG 25 (same as deleting_txg = 25).
+        let e1 = sample_entry(alloc.allocate_one().unwrap().get(), 15, 0x77);
+        let dl_same_txg = persist_deadlist(
+            &layout,
+            &[e1],
+            Txg::new(20),
+            Txg::new(25),
+            &mut alloc,
+            &mut io,
+        )
+        .unwrap();
+
+        let mut snaps = [SnapshotSlot::empty(); MAX_SNAPSHOTS];
+        snaps[0] =
+            SnapshotSlot::new(1, Txg::new(20), "s1", BlkPtr::hole(), dl_same_txg.root_bp).unwrap();
+        let mut count = 1u32;
+        let pre_free = alloc.on_disk_free_extents().to_vec();
+
+        // 1. deleted_slot.txg == deleting_txg (20 == 20) must be rejected.
+        assert_eq!(
+            delete_snapshot(
+                &layout,
+                &mut snaps,
+                &mut count,
+                1,
+                Txg::new(20),
+                Txg::new(19),
+                &mut alloc,
+                &mut tracker,
+                &mut NoHoldHook,
+                &mut io,
+            ),
+            Err(DeadlistError::SnapshotAfterCurrentTxg {
+                snap_txg: Txg::new(20),
+                curr_txg: Txg::new(20),
+            })
+        );
+
+        // 2. max_txg == deleting_txg (25 == 25) must be rejected.
+        assert_eq!(
+            delete_snapshot(
+                &layout,
+                &mut snaps,
+                &mut count,
+                1,
+                Txg::new(25),
+                Txg::new(25),
+                &mut alloc,
+                &mut tracker,
+                &mut NoHoldHook,
+                &mut io,
+            ),
+            Err(DeadlistError::SnapshotAfterCurrentTxg {
+                snap_txg: Txg::new(25),
+                curr_txg: Txg::new(25),
+            })
+        );
+
+        // 3. Even with valid deleted_slot.txg < deleting_txg (20 < 25) and
+        //    max_txg < deleting_txg (24 < 25), a node born at 25 is rejected.
+        assert_eq!(
+            delete_snapshot(
+                &layout,
+                &mut snaps,
+                &mut count,
+                1,
+                Txg::new(25),
+                Txg::new(24),
+                &mut alloc,
+                &mut tracker,
+                &mut NoHoldHook,
+                &mut io,
+            ),
+            Err(DeadlistError::NodeBirthAfterMaxTxg {
+                block: dl_same_txg.root_bp.offset_blocks,
+                birth_txg: Txg::new(25),
+                max_txg: Txg::new(24),
+            })
+        );
+
+        // State, allocator, tracker all untouched (no ImmediateReuse occurred).
+        assert_eq!(count, 1);
+        assert_eq!(alloc.on_disk_free_extents(), pre_free.as_slice());
+        assert!(!alloc.is_on_disk_free(e1.offset_blocks));
+        assert!(!alloc.is_on_disk_free(dl_same_txg.root_bp.offset_blocks));
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn delete_multileaf_deadlist_and_middle_snapshot_under_hold_and_reopen() {
+        use crate::holds::SendHoldTable;
+
+        // Large enough for >63 deadlist entries (level-1 indirect deadlist tree).
+        let layout = large_layout();
+        let mut io = TestIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x99; 32], 64).unwrap();
+        let mut tracker = ReleaseTracker::new();
+        let mut holds = SendHoldTable::new();
+
+        // TXG 1: write 2 files (one stays born at 1, one overwritten later) + snapshot s1 @ TXG 1.
+        let file_old = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 1)
+            .unwrap();
+        pool.write_object_block(
+            &mut io,
+            file_old,
+            0,
+            &pattern_block(0x11),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        let c1 = pool.commit_txg(&mut io, 10, false, false).unwrap();
+        tracker.enqueue_commit_result(&c1, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let old_v1_blk = pool
+            .get_dnode_checked(&mut io, file_old)
+            .unwrap()
+            .root_bp
+            .offset_blocks;
+        pool.create_snapshot("s1").unwrap();
+
+        // TXG 2: write a 70-block file (born at 2 > s1.txg=1), create hold H_2 and s2 @ TXG 2.
+        let big_file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o644, 0, 0, 2)
+            .unwrap();
+        for blk_idx in 0..70u64 {
+            pool.write_object_block(
+                &mut io,
+                big_file,
+                blk_idx,
+                &pattern_block((blk_idx as u8).wrapping_add(1)),
+                Some((blk_idx + 1) * BLOCK_SIZE as u64),
+                false,
+            )
+            .unwrap();
+        }
+        let c2 = pool.commit_txg(&mut io, 20, false, false).unwrap();
+        tracker.enqueue_commit_result(&c2, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        let ub2 = pool.last_uberblock().unwrap().clone();
+        let h2 = holds.create_hold(ub2.txg, ub2.root_bp).unwrap();
+        pool.create_snapshot("s2").unwrap();
+
+        // TXG 3: overwrite all 70 blocks of big_file (birth 2 > s1.txg=1) AND
+        // file_old (birth 1 <= s1.txg=1) -> Deadlist[s2] is multi-leaf (level >= 1).
+        pool.write_object_block(
+            &mut io,
+            file_old,
+            0,
+            &pattern_block(0xA3),
+            Some(BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+        for blk_idx in 0..70u64 {
+            pool.write_object_block(
+                &mut io,
+                big_file,
+                blk_idx,
+                &pattern_block((blk_idx as u8).wrapping_add(0x80)),
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        let c3 = pool.commit_txg(&mut io, 30, false, false).unwrap();
+        tracker.enqueue_commit_result(&c3, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        let s2_dl_bp = pool.find_snapshot("s2").unwrap().deadlist_bp;
+        assert!(
+            s2_dl_bp.level >= 1,
+            "expected multi-leaf deadlist tree (level >= 1), got level {}",
+            s2_dl_bp.level
+        );
+        let s2_dl_before = load_deadlist_with_nodes(
+            &layout,
+            s2_dl_bp,
+            Txg::new(2),
+            pool.committed_txg(),
+            &mut io,
+        )
+        .unwrap();
+        assert!(s2_dl_before.entries.len() > MAX_DEADLIST_ENTRIES_PER_LEAF);
+        assert!(s2_dl_before.node_bps.len() >= 3);
+
+        // TXG 4: create s3 @ TXG 4 so s2 is a middle snapshot.
+        let c4 = pool.commit_txg(&mut io, 40, false, true).unwrap();
+        tracker.enqueue_commit_result(&c4, &layout).unwrap();
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        pool.create_snapshot("s3").unwrap();
+
+        // TXG 5: delete middle snapshot s2 while H_2 (txg=2) is active.
+        let del = pool
+            .delete_snapshot("s2", &mut io, 50, &mut tracker, &mut holds)
+            .unwrap();
+        assert_eq!(del.deleting_txg, Txg::new(5));
+        assert!(del
+            .merged_entries
+            .iter()
+            .any(|bp| bp.offset_blocks == old_v1_blk));
+        assert!(del.released_entries.len() >= 70);
+        // Every released block with birth_txg == 2 satisfies 2 <= H_2(2) < 5 -> HELD!
+        assert!(del.held_count >= 70);
+        for bp in &del.released_entries {
+            assert_eq!(bp.birth_txg, Txg::new(2));
+            assert_eq!(holds.held_in(bp.offset_blocks), Some((h2, Txg::new(5))));
+            assert!(pool.allocator().is_on_disk_free(bp.offset_blocks));
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+        }
+
+        // Draining TXG 5 does NOT free any block held by H_2.
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+        for bp in &del.released_entries {
+            assert!(!pool.allocator().is_allocatable(bp.offset_blocks));
+        }
+
+        // Simulate crash/restart: drop volatile holds and reopen from disk.
+        // All previously held blocks are already recorded in on_disk_free, so
+        // reopening recovers them cleanly as allocatable with zero leaks.
+        let expected_free_extents = pool.allocator().on_disk_free_extents().to_vec();
+        let dropped = holds.drop_all();
+        assert_eq!(dropped, vec![h2]);
+        let reopened = Pool::open(&mut io, layout, Some(Txg::new(5)), 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.allocator().on_disk_free_extents(),
+            expected_free_extents.as_slice()
+        );
+        for bp in &del.released_entries {
+            assert!(reopened.allocator().is_allocatable(bp.offset_blocks));
+        }
+        assert!(reopened
+            .read_snapshot_deadlist("s1", &mut io)
+            .unwrap()
+            .iter()
+            .any(|bp| bp.offset_blocks == old_v1_blk));
+        assert_eq!(reopened.snapshots().len(), 2);
     }
 }
