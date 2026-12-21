@@ -1,78 +1,119 @@
 //! Verus state-machine proofs for Partition 0 dual-check zeroize-and-halt
-//! and flush group-commit durability (`IO42-verus-dfa-flush`).
+//! (`IO08` `p0-vaes`) and flush group-commit durability (`IO06`
+//! `DeviceFlushGroup`) (`IO42-verus-dfa-flush`).
 //!
 //! Model-level specification (correspondence to Rust source is by inspection,
 //! matching the `HV40`/`FS40`/`VG41` convention) of:
-//! - `crates/p0-vaes/src/{lib.rs,vaes.rs,aes.rs}` (`IO08-vaes-dual-check`)
-//! - `crates/partition0-io/src/volume_crypto.rs` (`IO07-xts-volume-crypto`)
-//! - `crates/partition0-io/src/flush_group.rs` (`IO06-flush-group-commit`)
-//! - `docs/skyuos-design.md` §4.3 & §7.1 (pipeline 4)
+//! - `crates/p0-vaes/src/{lib.rs,vaes.rs,aes.rs}` (`IO08-vaes-dual-check`,
+//!   mirrored at commit `2ee2ce7`; base branch `e6121f3`)
+//! - `crates/partition0-io/src/flush_group.rs` (`IO06-flush-group-commit`,
+//!   mirrored at commit `b0ef45d`; base branch `e6121f3`)
+//! - `docs/skyuos-design.md` §4.3 & §7.1 (pipeline 4 flush ordering: wait for
+//!   covered writes, issue one upstream `FLUSH`, complete guests only after it
+//!   succeeds, isolate late flushes into the next epoch)
 //!
-//! What is proved (zero `assume` / `admit` / `external_body` / `axiom`):
-//! 1. **Dual-check zeroize-and-halt state machine (`IO08` + `IO07`)**:
-//!    - Models `XtsDualCheck`'s `Ready` vs `Halted` lifecycle, all four
-//!      expanded round-key schedules (`enc_data_rk`, `dec_data_rk`,
-//!      `enc_tweak_rk`, `ver_tweak_rk`), stack scratch buffers, caller output
-//!      buffer, and `released` bit.
-//!    - Explicitly records `IO08` assumptions in [`Io08Assumptions`] (shared
-//!      `k1`/`k2` stack copies, identical key-expansion routine, unchecked
-//!      post-compare copy on the tail/hook path, and best-effort ZMM scrub).
-//!    - Any ciphertext mismatch (`!ct_eq[i]`) OR tweak mismatch (`!tweak_eq[i]`)
-//!      on any lane `0..8` (including padding lanes `>= active`) transitions
-//!      strictly to `Halted`, zeroizes all keys, schedules, scratch, and caller
-//!      output, and never releases unverified ciphertext (`!released`).
-//!    - `Halted` is absorbing/irreversible across every subsequent transition
-//!      (single-step and inductive multi-step closure).
-//!    - `encrypt_8_checked` emits ciphertext **iff** the engine is `Ready` AND
-//!      all 8 lanes match both ciphertext compare and tweak compare.
-//!    - Multi-unit `encrypt_blocks` mismatch on a later unit wipes the entire
-//!      caller buffer and latches `Halted`.
-//!    - Non-vacuous witness traces for valid 8-lane encrypt, ciphertext
-//!      mismatch + post-halt rejection, tweak mismatch, and padding-lane fault.
+//! Mirrored constants & tables (drift check note: kept standalone outside
+//! production crates to avoid touching `Cargo.toml`/`Cargo.lock` or conflicting
+//! with concurrent PRs; a `#[cfg(test)]` differential harness in
+//! `flush_group.rs` is a recommended follow-up):
+//! - `INTERLEAVE_BLOCKS = 8`, `XTS_BLOCK_LEN = 16`, `XTS_DATA_UNIT_SIZE = 4096`
+//! - `merge_upstream_result`: `IoError > Unsupported > Ok`
+//! - `DeviceFlushGroup::new` initial epochs: `active = 1`, `next = 2`,
+//!   `next_epoch_id = Some(3)`
+//!
+//! What is proved (zero `assume` / `admit` / `external_body` / `axiom`, zero
+//! trigger warnings):
+//! 1. **Multi-phase dual-check zeroize-and-halt model (`IO08` `p0-vaes::XtsDualCheck`)**:
+//!    - Models `XtsDualCheck`'s `Ready` vs `Halted` lifecycle across an explicit
+//!      multi-batch per-unit pipeline:
+//!      `Idle` -> `ForwardDone` -> (`ComparePassed` -> `WriteBackBatch`)* ->
+//!      `ReturnUnitOk`, or `ForwardDone` -> `WipeAndHalt` on any mismatch.
+//!    - Explicitly separates `pending_ct` (in registers/scratch) from
+//!      `caller_buf: Seq<Option<nat>>` (one abstract slot per 8-block batch).
+//!      `ForwardBatch` never writes `caller_buf`; `WriteBackBatch` requires
+//!      `ComparePassed`; a mismatch on *any* batch (even after earlier batches
+//!      passed and wrote to `caller_buf`) wipes **every** slot of `caller_buf`
+//!      to `None`, wipes scratch, volatile-zeroes all four round-key schedules,
+//!      latches `Halted`, and sets `released == false`.
+//!    - Proves across all reachable states (`reachable_dual_check_in`):
+//!      - `caller_buf[k] is Some ==> batch_verified[k]` (even mid-unit!).
+//!      - On `ReturnUnitOk`, every batch `0..total_batches` has
+//!        `caller_buf[k] is Some && batch_verified[k]`.
+//!      - Any lane mismatch (`!ct_eq[lane] || !tweak_eq[lane]`, including
+//!        padding lanes `>= active`, which safely report `block_offset_idx * 16`)
+//!        transitions strictly to `Halted`, wipes `caller_buf`, scratch, and
+//!        all four round-key schedules, and never releases ciphertext.
+//!      - `Halted` is absorbing/irreversible across every subsequent transition
+//!        (single-step and inductive multi-step closure).
+//!    - Includes non-vacuous witness traces: valid 2-batch unit encrypt, 2-batch
+//!      later-batch ciphertext mismatch (verifying batch 0's already-written
+//!      ciphertext is wiped back to `None` + post-halt encrypt/decrypt rejected),
+//!      tweak mismatch, and padding-lane fault.
 //! 2. **Flush group-commit state machine (`IO06` `DeviceFlushGroup`)**:
 //!    - Algebraic laws for `merge_upstream_result` (`IoError > Unsupported > Ok`).
-//!    - Models `active` and `next` epochs, `in_flight_writes`, `covered_writes`,
-//!      guest waiters, late-arriving flushes, upstream `FLUSH` issue/completion,
-//!      write/flush failure fan-out, `fail_all`/`reset`, and `EpochExhausted`
-//!      monotonic non-wrapping `u64` epoch guards (including the sentinel
+//!    - Models `active` and `next` epochs (matching `flush_group.rs`, where
+//!      `self.next.phase` stays `Idle` until promoted to `active`), `in_flight_tok`
+//!      with monotonic ghost write tokens (`next_write_tok`, immune to ABA /
+//!      `UpstreamReqId` reuse), ghost `cleared_toks` (making `fail_all`/`reset`
+//!      forgetting explicit in the state), ghost ordering step counter
+//!      (`step_seq`, proving `waiter_arrival_step[w] < flush_issue_step[epoch]`),
+//!      duplicate-free FIFO waiters, late-arriving flushes, upstream `FLUSH`
+//!      issue/completion, write/flush failure fan-out, `fail_all`/`reset`, and
+//!      monotonic non-wrapping `u64` epoch guards (including sentinel
 //!      `next.epoch == 0` under `next_exhausted == true` at `flush_group.rs:676`).
-//!    - Uses a ghost monotonic write token (`next_write_tok`) per admitted write
-//!      so proofs remain immune to ABA / `UpstreamReqId` reuse after completion.
-//!    - No guest flush completes `Ok` until **every** write that arrived before
-//!      it (and every write covered by its epoch) completed upstream `Ok`, AND
-//!      an upstream `FLUSH` issued *after* all covered writes completed has
-//!      itself completed `Ok`.
-//!    - A late flush arriving while `active` is `Flushing` enters `next`
-//!      strictly (`next.epoch > active.epoch`), never piggybacks on the
-//!      in-flight `FLUSH`, and does not complete when `active`'s `FLUSH` ends.
-//!    - Any upstream write error or `FLUSH` error affecting an epoch fans out
-//!      to **every** waiter in that epoch (zero false `Ok` completions, zero
-//!      leaked/stranded waiters); `fail_all`/`reset` fail every waiter across
-//!      both epochs with non-`Ok` status.
-//!    - Conservation of tracked writes and queued/completed flush waiters,
-//!      disjointness of covered writes, and duplicate-free FIFO waiters.
-//!    - Non-vacuous witness traces: multi-write + late-flush trace, write-error
-//!      fan-out trace, flush-error fan-out trace, and `u64::MAX` exhaustion trace.
+//!    - Composed trace-level safety theorem (`lemma_flush_group_trace_safety`):
+//!      for every reachable state (`reachable_flush_in`) and every action, the
+//!      invariant holds and every emitted completion is **either**
+//!      `ok_completion_justified` (all arrival-time writes completed `Ok`, an
+//!      upstream `FLUSH` was issued strictly after all covered writes completed
+//!      **and** strictly after the waiter arrived, that `FLUSH` completed `Ok`,
+//!      and the epoch is not in `failed_epochs`) **or** non-`Ok` with its epoch
+//!      in `failed_epochs`.
+//!    - Plus standalone theorems for late-flush isolation, write-error fan-out
+//!      without issuing a spurious upstream `FLUSH`, `fail_all`/`reset` draining
+//!      both epochs as non-`Ok`, and `EpochExhausted` non-wrapping.
+//!    - Includes non-vacuous witnesses: multi-write + late-flush trace,
+//!      write-failure fan-out trace (`1 -> (3, 4)`), flush-failure fan-out
+//!      trace, and an **inv-satisfying** `u64::MAX` exhaustion scenario (starts
+//!      from a hand-constructed `s_max` satisfying `flush_group_inv`).
 //!
-//! Explicit scope limits:
+//! Explicit scope limits & unmodelled assumptions:
+//! - **Does NOT cover `IO07` (`crates/partition0-io/src/volume_crypto.rs`).**
+//!   `IO07`'s `XtsAes256::encrypt_data_unit_inner` writes ciphertext block by
+//!   block in place *before* comparing, accumulates a per-unit `diff`, wipes only
+//!   at the end of the unit, sits behind off-by-default
+//!   `#[cfg(feature = "dual-check-crypto")]` (no compare, halt, or wipe when
+//!   disabled), has no 8-lane batch / `first_bad_lane` / `block_offset`, and
+//!   propagates halts through `VolumeKeyTable::halt_and_zeroize` and
+//!   `schedule == None -> CryptoHalted`. `partition0-io` does not depend on
+//!   `p0-vaes`. Part 1 models **only** `IO08` (`p0-vaes::XtsDualCheck`).
+//! - **Unmodelled `IO08` cryptographic & hardware boundaries (prose only):**
+//!   - `XtsDualCheck::build` derives both forward and verification round-key
+//!     schedules from the same `k1`/`k2` stack copies via the same
+//!     `expand_*_keys` routine, so a key-copy fault or systematic bug in key
+//!     expansion is duplicated rather than detected.
+//!   - `expand_*_keys` and `build` return schedules by value (possible
+//!     transient stack copies).
+//!   - ZMM register zero-assignment + `core::hint::black_box` is best-effort,
+//!     not an ISA-level scrub.
+//!   - On the tail/hook path (`encrypt_8_checked`), copying verified `ct_batch`
+//!     into caller `data` occurs after the batch compare and is unchecked.
+//!   - `ct_eq` and `tweak_eq` are abstract oracle inputs; algebraic correctness
+//!     of AES-256 and `GF(2^128)` arithmetic is tested differentially against
+//!     IEEE P1619 vectors in `p0-vaes` rather than proved in Verus.
+//!   - Input length validation (`EmptyBuffer`, `UnalignedLength`, `LbaOverflow`)
+//!     is assumed checked before entering the per-batch loop.
+//! - **Unmodelled `IO06` environment assumptions:**
+//!   - Durability is relative to the tracker, assuming: (a) every upstream
+//!     write is registered via `track_write` before submission, and (b) after
+//!     `fail_all`/`reset` (which moves `in_flight_tok` into ghost
+//!     `cleared_toks`; in production only called on `DeviceState::Failed`), no
+//!     un-revoked upstream write completes later on a live device.
+//!   - Models one backing device's pure state transitions; omits
+//!     `UpstreamBlkDriver`/`P0Frame` ring mechanics. Safety only, not liveness
+//!     of underlying L0 storage hardware.
 //! - **Model-level correspondence:** Correspondence to Rust source files is by
 //!   inspection, not mechanized extraction/refinement against compiled MIR/ASM.
-//! - **Cryptographic & hardware assumptions (`IO08`):** `XtsDualCheck::build`
-//!   derives both forward and verification schedules from the same `k1`/`k2`
-//!   stack copies via the same `expand_*_keys` function, so a key-copy fault or
-//!   systematic key-expansion bug is duplicated rather than detected. Expanded
-//!   schedules are returned by value (possible transient stack copies); ZMM
-//!   register zero-assignment + `black_box` is best-effort, not an ISA-level
-//!   scrub; and on the tail/hook path (`encrypt_8_checked`), copying verified
-//!   `ct_batch` into caller `data` happens after the batch compare and is
-//!   unchecked. Algebraic correctness of AES-256 and `GF(2^128)` arithmetic is
-//!   out of scope (tested differentially against IEEE P1619 vectors in `IO07`/`IO08`).
-//! - **Flush group scope (`IO06`):** Models one backing device's pure state
-//!   transitions; omits `UpstreamBlkDriver`/`P0Frame` ring mechanics (maps
-//!   `DeviceState::Failed` to `fail_all(IoError)`). Assumes finite sets of
-//!   in-flight writes and waiters (bounded by ring depth and memory in practice).
-//!   Proves safety (ordering, isolation, failure fan-out, conservation, no
-//!   wrap), not liveness of the underlying L0 storage hardware.
 
 #[allow(unused_imports)]
 use vstd::prelude::*;
@@ -80,86 +121,15 @@ use vstd::prelude::*;
 verus! {
 
 // ============================================================================
-// Part 1: Dual-Check Zeroize-and-Halt State Machine (`IO08` + `IO07`)
+// Part 1: Dual-Check Zeroize-and-Halt Model (`IO08` `p0-vaes::XtsDualCheck`)
 // ============================================================================
 
 pub spec const INTERLEAVE_BLOCKS: nat = 8;
 pub spec const XTS_BLOCK_LEN: nat = 16;
 pub spec const XTS_DATA_UNIT_SIZE: nat = 4096;
 
-/// Explicit model of the `IO08` implementation assumptions documented in
-/// `crates/p0-vaes/src/lib.rs` and `docs/skyuos-m7-notes.md` (`## IO08`).
-///
-/// The dual-check invariant proves detection of single-pass encryption,
-/// decryption, and tweak-register faults relative to these boundaries.
-pub ghost struct Io08Assumptions {
-    /// Both `enc_data_rk`/`dec_data_rk` derive from the same `k1` stack copy,
-    /// and both `enc_tweak_rk`/`ver_tweak_rk` derive from the same `k2` stack
-    /// copy. A fault in the key copy itself is duplicated and undetected.
-    pub shared_k1_k2_input: bool,
-    /// Forward and verification schedules call the same `expand_*_keys` code.
-    /// A systematic bug in key expansion is duplicated and undetected.
-    pub same_expansion_routine: bool,
-    /// On the tail/hook path (`encrypt_8_checked`), copying verified `ct_batch`
-    /// back into caller `data` happens after the batch compare and is unchecked.
-    pub post_compare_copy_unchecked: bool,
-    /// ZMM register zero-assignment + `core::hint::black_box` is best-effort
-    /// (compiler register allocation may retain transient copies).
-    pub best_effort_zmm_scrub: bool,
-}
-
-pub open spec fn default_io08_assumptions() -> Io08Assumptions {
-    Io08Assumptions {
-        shared_k1_k2_input: true,
-        same_expansion_routine: true,
-        post_compare_copy_unchecked: true,
-        best_effort_zmm_scrub: true,
-    }
-}
-
-/// Lifecycle phase of `XtsDualCheck` (`IO08`) / `XtsAes256` (`IO07`).
-#[derive(PartialEq, Eq)]
-pub enum DualCheckMode {
-    Ready {
-        key_loaded: bool,
-        schedules_loaded: bool,
-        enc_tweak_ok: bool,
-        dec_tweak_ok: bool,
-    },
-    Halted {
-        keys_zeroed: bool,
-        schedules_zeroed: bool,
-        output_released: bool,
-    },
-}
-
-/// Mirrors `p0_vaes::DualCheckError` (mapped directly to `IO07`'s
-/// `VolumeCryptoError::{DualCheckMismatch, CryptoHalted, ...}`).
-#[derive(PartialEq, Eq)]
-pub enum DualCheckError {
-    EmptyBuffer,
-    UnalignedLength,
-    LbaOverflow,
-    Mismatch { block_offset: nat },
-    Halted,
-}
-
-/// Observable outcome of one operation on `DualCheckState`.
-pub enum DualCheckOutcome {
-    None,
-    Emitted {
-        blocks_verified: nat,
-        ciphertext: Seq<nat>,
-    },
-    Decrypted,
-    Rejected {
-        error: DualCheckError,
-    },
-    Zeroized,
-}
-
 /// One 8-lane interleaved batch checked by `encrypt_8_checked` /
-/// `encrypt_8_checked_in_place`.
+/// `encrypt_8_checked_in_place` in `crates/p0-vaes`.
 pub ghost struct BatchCheckInput {
     /// Per-lane result of `ct_diff_block(pt[lane], rec[lane]) == 0`
     /// (or `vpxorq` + `vptestmq` over `diff0`/`diff1`).
@@ -172,14 +142,13 @@ pub ghost struct BatchCheckInput {
     pub active: nat,
     /// Block index of lane 0 relative to the start of the data unit.
     pub block_offset_idx: nat,
-    /// Abstract ciphertext blocks produced by the forward pass (length 8).
-    pub ct_blocks: Seq<nat>,
+    /// Abstract ciphertext digest representing the forward-pass 8-block batch.
+    pub ct_digest: nat,
 }
 
 pub open spec fn valid_batch(b: BatchCheckInput) -> bool {
     &&& b.ct_eq.len() == INTERLEAVE_BLOCKS
     &&& b.tweak_eq.len() == INTERLEAVE_BLOCKS
-    &&& b.ct_blocks.len() == INTERLEAVE_BLOCKS
     &&& 1 <= b.active <= INTERLEAVE_BLOCKS
 }
 
@@ -226,9 +195,74 @@ pub open spec fn err_block_offset(b: BatchCheckInput) -> nat {
     err_block * XTS_BLOCK_LEN
 }
 
-/// Full abstract state of `XtsDualCheck` (`IO08`).
+/// Multi-phase progress of an in-flight `encrypt_data_unit` call inside `Ready`.
+///
+/// Crucially separates register/scratch forward encryption (`ForwardDone`),
+/// dual-check compare (`ComparePassed`), and write-back to `caller_buf`
+/// (`WriteBackBatch`) so that releasing ciphertext before compare is impossible
+/// to express without violating `dual_check_inv`.
+pub enum UnitPhase {
+    Idle,
+    BetweenBatches {
+        total_batches: nat,
+        next_batch: nat,
+    },
+    ForwardDone {
+        total_batches: nat,
+        batch_idx: nat,
+        pending: BatchCheckInput,
+    },
+    ComparePassed {
+        total_batches: nat,
+        batch_idx: nat,
+        pending: BatchCheckInput,
+    },
+}
+
+/// Lifecycle phase of `p0_vaes::XtsDualCheck` (`IO08`).
+#[derive(PartialEq, Eq)]
+pub enum DualCheckMode {
+    Ready {
+        key_loaded: bool,
+        schedules_loaded: bool,
+        enc_tweak_ok: bool,
+        dec_tweak_ok: bool,
+    },
+    Halted {
+        keys_zeroed: bool,
+        schedules_zeroed: bool,
+        output_released: bool,
+    },
+}
+
+/// Mirrors the batch/halt variants of `p0_vaes::DualCheckError`.
+/// (`EmptyBuffer`, `UnalignedLength`, and `LbaOverflow` are pre-loop input
+/// checks outside this batch model.)
+#[derive(PartialEq, Eq)]
+pub enum DualCheckError {
+    Mismatch { block_offset: nat },
+    Halted,
+}
+
+/// Observable outcome of the most recent API/step transition on `DualCheckState`.
+pub enum DualCheckOutcome {
+    None,
+    InProgress,
+    Emitted {
+        batches_verified: nat,
+    },
+    Decrypted,
+    Rejected {
+        error: DualCheckError,
+    },
+    Zeroized,
+}
+
+/// Full abstract state of `p0_vaes::XtsDualCheck` (`IO08`) with explicit
+/// per-batch caller buffer tracking.
 pub ghost struct DualCheckState {
     pub mode: DualCheckMode,
+    pub unit_phase: UnitPhase,
     /// Individual round-key schedule liveness bits (`true` = live, `false` = volatile-zeroed).
     pub enc_data_rk_live: bool,
     pub dec_data_rk_live: bool,
@@ -237,18 +271,55 @@ pub ghost struct DualCheckState {
     /// `true` iff `pt_batch`, `ct_batch`, `fwd_tw_batch`, `ver_tw_batch`,
     /// `fwd_tweak`, and `ver_tweak` are all volatile-zeroized.
     pub scratch_zeroed: bool,
-    /// `true` iff the caller buffer from the last operation has been
-    /// volatile-zeroized (always `true` after any `Mismatch`).
-    pub output_buf_zeroed: bool,
-    /// `true` iff the last operation released ciphertext to the caller.
+    /// Abstract caller buffer contents, one slot per 8-block batch (`None` = wiped/unwritten).
+    pub caller_buf: Seq<Option<nat>>,
+    /// Ghost record of which batches passed both ciphertext and tweak compare.
+    pub batch_verified: Seq<bool>,
+    /// `true` iff the completed unit was released to the caller.
     pub released: bool,
     pub last_outcome: DualCheckOutcome,
-    pub assumptions: Io08Assumptions,
 }
 
-/// Core state invariant for `XtsDualCheck`.
+pub open spec fn buf_all_none(buf: Seq<Option<nat>>) -> bool {
+    forall|k: int| 0 <= k < buf.len() ==> (#[trigger] buf[k]) is None
+}
+
+pub open spec fn buf_only_verified(buf: Seq<Option<nat>>, verified: Seq<bool>) -> bool {
+    &&& buf.len() == verified.len()
+    &&& (forall|k: int| 0 <= k < buf.len() && (#[trigger] buf[k]) is Some ==> verified[k])
+}
+
+pub open spec fn all_batches_written_and_verified(
+    buf: Seq<Option<nat>>,
+    verified: Seq<bool>,
+) -> bool {
+    &&& buf.len() == verified.len()
+    &&& (forall|k: int| 0 <= k < buf.len() ==> (#[trigger] buf[k]) is Some && verified[k])
+}
+
+pub open spec fn unit_prefix_written_and_verified(
+    buf: Seq<Option<nat>>,
+    verified: Seq<bool>,
+    written_count: nat,
+) -> bool {
+    &&& buf.len() == verified.len()
+    &&& written_count <= buf.len()
+    &&& (forall|k: int| 0 <= k < written_count as int ==> (#[trigger] buf[k]) is Some && verified[k])
+    &&& (forall|k: int| written_count as int <= k < buf.len() ==> (#[trigger] buf[k]) is None && !verified[k])
+}
+
+pub open spec fn is_halted(s: DualCheckState) -> bool {
+    s.mode is Halted
+}
+
+pub open spec fn is_ready(s: DualCheckState) -> bool {
+    s.mode is Ready
+}
+
+/// Core state invariant for `p0_vaes::XtsDualCheck`.
 pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
-    match s.mode {
+    &&& buf_only_verified(s.caller_buf, s.batch_verified)
+    &&& match s.mode {
         DualCheckMode::Ready {
             key_loaded,
             schedules_loaded,
@@ -261,18 +332,51 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
             &&& s.dec_data_rk_live
             &&& s.enc_tweak_rk_live
             &&& s.ver_tweak_rk_live
-            &&& s.scratch_zeroed
             &&& enc_tweak_ok == s.enc_tweak_rk_live
             &&& dec_tweak_ok == s.ver_tweak_rk_live
-            &&& match s.last_outcome {
-                DualCheckOutcome::Emitted { blocks_verified, ciphertext } => {
-                    s.released && blocks_verified == ciphertext.len()
+            &&& match s.unit_phase {
+                UnitPhase::Idle => {
+                    &&& s.scratch_zeroed
+                    &&& match s.last_outcome {
+                        DualCheckOutcome::Emitted { batches_verified } => {
+                            &&& s.released
+                            &&& batches_verified == s.caller_buf.len()
+                            &&& batches_verified > 0
+                            &&& all_batches_written_and_verified(s.caller_buf, s.batch_verified)
+                        }
+                        DualCheckOutcome::Rejected { error } => {
+                            !s.released && error != DualCheckError::Halted
+                                && !(error is Mismatch)
+                        }
+                        _ => !s.released,
+                    }
                 }
-                DualCheckOutcome::Rejected { error } => {
-                    !s.released && error != DualCheckError::Halted
-                        && !(error is Mismatch)
+                UnitPhase::BetweenBatches { total_batches, next_batch } => {
+                    &&& !s.released
+                    &&& total_batches > 0
+                    &&& next_batch <= total_batches
+                    &&& s.caller_buf.len() == total_batches
+                    &&& unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, next_batch)
                 }
-                _ => !s.released,
+                UnitPhase::ForwardDone { total_batches, batch_idx, pending } => {
+                    &&& !s.released
+                    &&& !s.scratch_zeroed
+                    &&& total_batches > 0
+                    &&& batch_idx < total_batches
+                    &&& valid_batch(pending)
+                    &&& s.caller_buf.len() == total_batches
+                    &&& unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, batch_idx)
+                }
+                UnitPhase::ComparePassed { total_batches, batch_idx, pending } => {
+                    &&& !s.released
+                    &&& !s.scratch_zeroed
+                    &&& total_batches > 0
+                    &&& batch_idx < total_batches
+                    &&& valid_batch(pending)
+                    &&& all_lanes_ok(pending)
+                    &&& s.caller_buf.len() == total_batches
+                    &&& unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, batch_idx)
+                }
             }
         }
         DualCheckMode::Halted {
@@ -284,6 +388,7 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
             &&& schedules_zeroed
             &&& !output_released
             &&& !s.released
+            &&& s.unit_phase == UnitPhase::Idle
             &&& !s.enc_data_rk_live
             &&& !s.dec_data_rk_live
             &&& !s.enc_tweak_rk_live
@@ -292,11 +397,11 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
             &&& match s.last_outcome {
                 DualCheckOutcome::Emitted { .. } => false,
                 DualCheckOutcome::Decrypted => false,
+                DualCheckOutcome::InProgress => false,
                 DualCheckOutcome::Rejected { error } => {
                     match error {
-                        DualCheckError::Mismatch { .. } => s.output_buf_zeroed,
+                        DualCheckError::Mismatch { .. } => buf_all_none(s.caller_buf),
                         DualCheckError::Halted => true,
-                        _ => false,
                     }
                 }
                 DualCheckOutcome::Zeroized => true,
@@ -306,18 +411,8 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
     }
 }
 
-pub open spec fn is_halted(s: DualCheckState) -> bool {
-    s.mode is Halted
-}
-
-pub open spec fn is_ready(s: DualCheckState) -> bool {
-    s.mode is Ready
-}
-
-/// Models `XtsDualCheck::new` / `XtsDualCheck::new_scalar` (`build`).
-/// Note: `k1`/`k2` stack copies are volatile-zeroed before returning; all four
-/// round-key schedules are live.
-pub open spec fn spec_new(assumptions: Io08Assumptions) -> DualCheckState {
+/// Models `XtsDualCheck::new` / `XtsDualCheck::new_scalar`.
+pub open spec fn spec_new() -> DualCheckState {
     DualCheckState {
         mode: DualCheckMode::Ready {
             key_loaded: true,
@@ -325,19 +420,21 @@ pub open spec fn spec_new(assumptions: Io08Assumptions) -> DualCheckState {
             enc_tweak_ok: true,
             dec_tweak_ok: true,
         },
+        unit_phase: UnitPhase::Idle,
         enc_data_rk_live: true,
         dec_data_rk_live: true,
         enc_tweak_rk_live: true,
         ver_tweak_rk_live: true,
         scratch_zeroed: true,
-        output_buf_zeroed: true,
+        caller_buf: Seq::empty(),
+        batch_verified: Seq::empty(),
         released: false,
         last_outcome: DualCheckOutcome::None,
-        assumptions,
     }
 }
 
-/// Helper transitioning any state to zeroized `Halted` with a mismatch error.
+/// Volatile-wipes `caller_buf`, scratch, and all four round-key schedules and
+/// latches `Halted` with `Mismatch { block_offset }`.
 pub open spec fn halt_on_mismatch(s: DualCheckState, block_offset: nat) -> DualCheckState {
     DualCheckState {
         mode: DualCheckMode::Halted {
@@ -345,21 +442,22 @@ pub open spec fn halt_on_mismatch(s: DualCheckState, block_offset: nat) -> DualC
             schedules_zeroed: true,
             output_released: false,
         },
+        unit_phase: UnitPhase::Idle,
         enc_data_rk_live: false,
         dec_data_rk_live: false,
         enc_tweak_rk_live: false,
         ver_tweak_rk_live: false,
         scratch_zeroed: true,
-        output_buf_zeroed: true,
+        caller_buf: Seq::new(s.caller_buf.len(), |_k: int| None),
+        batch_verified: Seq::new(s.batch_verified.len(), |_k: int| false),
         released: false,
         last_outcome: DualCheckOutcome::Rejected {
             error: DualCheckError::Mismatch { block_offset },
         },
-        assumptions: s.assumptions,
     }
 }
 
-/// Helper for `XtsDualCheck::halt_and_zeroize` and `Drop`.
+/// Models `XtsDualCheck::halt_and_zeroize` and `Drop`.
 pub open spec fn spec_halt_and_zeroize(s: DualCheckState) -> DualCheckState {
     DualCheckState {
         mode: DualCheckMode::Halted {
@@ -367,138 +465,192 @@ pub open spec fn spec_halt_and_zeroize(s: DualCheckState) -> DualCheckState {
             schedules_zeroed: true,
             output_released: false,
         },
+        unit_phase: UnitPhase::Idle,
         enc_data_rk_live: false,
         dec_data_rk_live: false,
         enc_tweak_rk_live: false,
         ver_tweak_rk_live: false,
         scratch_zeroed: true,
-        output_buf_zeroed: s.output_buf_zeroed,
+        caller_buf: s.caller_buf,
+        batch_verified: s.batch_verified,
         released: false,
         last_outcome: DualCheckOutcome::Zeroized,
-        assumptions: s.assumptions,
     }
 }
 
 /// Models rejection of any crypto call when already `Halted`.
 pub open spec fn reject_halted(s: DualCheckState) -> DualCheckState {
     DualCheckState {
-        mode: s.mode,
-        enc_data_rk_live: s.enc_data_rk_live,
-        dec_data_rk_live: s.dec_data_rk_live,
-        enc_tweak_rk_live: s.enc_tweak_rk_live,
-        ver_tweak_rk_live: s.ver_tweak_rk_live,
+        unit_phase: UnitPhase::Idle,
         scratch_zeroed: true,
-        output_buf_zeroed: s.output_buf_zeroed,
         released: false,
         last_outcome: DualCheckOutcome::Rejected { error: DualCheckError::Halted },
-        assumptions: s.assumptions,
+        ..s
     }
 }
 
-/// Models one 8-lane interleaved `encrypt_8_checked` /
-/// `encrypt_8_checked_in_place` call (with full scratch wipe on exit).
-pub open spec fn spec_encrypt_8_checked(s: DualCheckState, batch: BatchCheckInput) -> DualCheckState {
+/// Begins a new `encrypt_data_unit` call over `total_batches > 0` 8-block batches.
+pub open spec fn spec_start_unit(s: DualCheckState, total_batches: nat) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
-    } else if !valid_batch(batch) {
+    } else if s.unit_phase != UnitPhase::Idle || total_batches == 0 {
+        s
+    } else {
         DualCheckState {
+            unit_phase: UnitPhase::BetweenBatches { total_batches, next_batch: 0 },
+            caller_buf: Seq::new(total_batches, |_k: int| None),
+            batch_verified: Seq::new(total_batches, |_k: int| false),
             released: false,
-            scratch_zeroed: true,
-            last_outcome: DualCheckOutcome::Rejected { error: DualCheckError::UnalignedLength },
+            last_outcome: DualCheckOutcome::InProgress,
             ..s
         }
-    } else if all_lanes_ok(batch) {
-        // Note (`IO08` assumption): on the tail/hook path, copying verified
-        // `ct_batch` into caller `data` happens after the batch compare and
-        // is unchecked (`s.assumptions.post_compare_copy_unchecked`).
-        DualCheckState {
-            mode: s.mode,
-            enc_data_rk_live: s.enc_data_rk_live,
-            dec_data_rk_live: s.dec_data_rk_live,
-            enc_tweak_rk_live: s.enc_tweak_rk_live,
-            ver_tweak_rk_live: s.ver_tweak_rk_live,
-            scratch_zeroed: true,
-            output_buf_zeroed: false,
-            released: true,
-            last_outcome: DualCheckOutcome::Emitted {
-                blocks_verified: batch.active,
-                ciphertext: batch.ct_blocks.subrange(0, batch.active as int),
-            },
-            assumptions: s.assumptions,
-        }
-    } else {
-        halt_on_mismatch(s, err_block_offset(batch))
     }
 }
 
-/// Models `encrypt_blocks` encountering a mismatch on unit `unit_idx` after
-/// `0..unit_idx` succeeded: the entire multi-block caller buffer is
-/// volatile-zeroized (`lib.rs:657-664`, `volume_crypto.rs:768-773`).
-pub open spec fn spec_encrypt_blocks_later_unit_mismatch(
-    s: DualCheckState,
-    unit_idx: nat,
-    batch: BatchCheckInput,
-) -> DualCheckState {
+/// Forward 8-block XTS-AES-256 pass into registers/scratch (`caller_buf` untouched).
+pub open spec fn spec_forward_batch(s: DualCheckState, batch: BatchCheckInput) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
-    } else if !valid_batch(batch) || all_lanes_ok(batch) {
-        spec_encrypt_8_checked(s, batch)
     } else {
-        let block_offset = unit_idx * XTS_DATA_UNIT_SIZE + err_block_offset(batch);
-        halt_on_mismatch(s, block_offset)
+        match s.unit_phase {
+            UnitPhase::BetweenBatches { total_batches, next_batch } => {
+                if next_batch < total_batches && valid_batch(batch) {
+                    DualCheckState {
+                        unit_phase: UnitPhase::ForwardDone {
+                            total_batches,
+                            batch_idx: next_batch,
+                            pending: batch,
+                        },
+                        scratch_zeroed: false,
+                        released: false,
+                        last_outcome: DualCheckOutcome::InProgress,
+                        ..s
+                    }
+                } else {
+                    s
+                }
+            }
+            _ => s,
+        }
     }
 }
 
-/// Models `decrypt_data_unit` / `decrypt_blocks`.
-pub open spec fn spec_decrypt_data_unit(
-    s: DualCheckState,
-    valid_len: bool,
-    empty: bool,
-) -> DualCheckState {
+/// Inverse-decrypt + independent tweak comparison across all 8 lanes.
+/// On any mismatch, immediately wipes the ENTIRE `caller_buf` (including
+/// earlier batches already written), scratch, and all four round-key schedules.
+pub open spec fn spec_compare_batch(s: DualCheckState) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
-    } else if empty {
-        DualCheckState {
-            released: false,
-            scratch_zeroed: true,
-            last_outcome: DualCheckOutcome::Rejected { error: DualCheckError::EmptyBuffer },
-            ..s
+    } else {
+        match s.unit_phase {
+            UnitPhase::ForwardDone { total_batches, batch_idx, pending } => {
+                if all_lanes_ok(pending) {
+                    DualCheckState {
+                        unit_phase: UnitPhase::ComparePassed {
+                            total_batches,
+                            batch_idx,
+                            pending,
+                        },
+                        released: false,
+                        last_outcome: DualCheckOutcome::InProgress,
+                        ..s
+                    }
+                } else {
+                    halt_on_mismatch(s, err_block_offset(pending))
+                }
+            }
+            _ => s,
         }
-    } else if !valid_len {
-        DualCheckState {
-            released: false,
-            scratch_zeroed: true,
-            last_outcome: DualCheckOutcome::Rejected { error: DualCheckError::UnalignedLength },
-            ..s
+    }
+}
+
+/// Writes the verified batch ciphertext into `caller_buf[batch_idx]`.
+/// Only enabled in `ComparePassed` (after `all_lanes_ok(pending)` succeeded).
+pub open spec fn spec_write_back_batch(s: DualCheckState) -> DualCheckState {
+    if is_halted(s) {
+        reject_halted(s)
+    } else {
+        match s.unit_phase {
+            UnitPhase::ComparePassed { total_batches, batch_idx, pending } => {
+                DualCheckState {
+                    unit_phase: UnitPhase::BetweenBatches {
+                        total_batches,
+                        next_batch: batch_idx + 1,
+                    },
+                    caller_buf: s.caller_buf.update(batch_idx as int, Some(pending.ct_digest)),
+                    batch_verified: s.batch_verified.update(batch_idx as int, true),
+                    released: false,
+                    last_outcome: DualCheckOutcome::InProgress,
+                    ..s
+                }
+            }
+            _ => s,
         }
+    }
+}
+
+/// Scrubs scratch and returns `Ok` with `released == true` once all batches
+/// in the data unit have been compared equal and written back.
+pub open spec fn spec_return_unit_ok(s: DualCheckState) -> DualCheckState {
+    if is_halted(s) {
+        reject_halted(s)
+    } else {
+        match s.unit_phase {
+            UnitPhase::BetweenBatches { total_batches, next_batch } => {
+                if next_batch == total_batches {
+                    DualCheckState {
+                        unit_phase: UnitPhase::Idle,
+                        scratch_zeroed: true,
+                        released: true,
+                        last_outcome: DualCheckOutcome::Emitted {
+                            batches_verified: total_batches,
+                        },
+                        ..s
+                    }
+                } else {
+                    s
+                }
+            }
+            _ => s,
+        }
+    }
+}
+
+/// Models `XtsDualCheck::decrypt_data_unit` / `decrypt_blocks` (valid aligned input).
+pub open spec fn spec_decrypt_data_unit(s: DualCheckState) -> DualCheckState {
+    if is_halted(s) {
+        reject_halted(s)
+    } else if s.unit_phase != UnitPhase::Idle {
+        s
     } else {
         DualCheckState {
-            released: false,
             scratch_zeroed: true,
+            released: false,
             last_outcome: DualCheckOutcome::Decrypted,
             ..s
         }
     }
 }
 
-/// All transitions exposed by `XtsDualCheck`.
 pub enum DualCheckAction {
-    Encrypt8Checked { batch: BatchCheckInput },
-    EncryptBlocksLaterMismatch { unit_idx: nat, batch: BatchCheckInput },
-    DecryptDataUnit { valid_len: bool, empty: bool },
+    StartUnit { total_batches: nat },
+    ForwardBatch { batch: BatchCheckInput },
+    CompareBatch,
+    WriteBackBatch,
+    ReturnUnitOk,
+    DecryptDataUnit,
     HaltAndZeroize,
     DropEngine,
 }
 
 pub open spec fn dual_check_step(s: DualCheckState, act: DualCheckAction) -> DualCheckState {
     match act {
-        DualCheckAction::Encrypt8Checked { batch } => spec_encrypt_8_checked(s, batch),
-        DualCheckAction::EncryptBlocksLaterMismatch { unit_idx, batch } => {
-            spec_encrypt_blocks_later_unit_mismatch(s, unit_idx, batch)
-        }
-        DualCheckAction::DecryptDataUnit { valid_len, empty } => {
-            spec_decrypt_data_unit(s, valid_len, empty)
-        }
+        DualCheckAction::StartUnit { total_batches } => spec_start_unit(s, total_batches),
+        DualCheckAction::ForwardBatch { batch } => spec_forward_batch(s, batch),
+        DualCheckAction::CompareBatch => spec_compare_batch(s),
+        DualCheckAction::WriteBackBatch => spec_write_back_batch(s),
+        DualCheckAction::ReturnUnitOk => spec_return_unit_ok(s),
+        DualCheckAction::DecryptDataUnit => spec_decrypt_data_unit(s),
         DualCheckAction::HaltAndZeroize => spec_halt_and_zeroize(s),
         DualCheckAction::DropEngine => spec_halt_and_zeroize(s),
     }
@@ -508,9 +660,9 @@ pub open spec fn reachable_dual_check_in(s: DualCheckState, steps: nat) -> bool
     decreases steps,
 {
     if steps == 0 {
-        exists|a: Io08Assumptions| s == spec_new(a)
+        s == spec_new()
     } else {
-        exists|prev: DualCheckState, act: DualCheckAction|
+        exists|prev: DualCheckState, act: DualCheckAction| #![auto]
             reachable_dual_check_in(prev, (steps - 1) as nat)
                 && s == dual_check_step(prev, act)
     }
@@ -535,20 +687,20 @@ proof fn lemma_first_bad_lane_from_spec(b: BatchCheckInput, start: nat)
     requires
         valid_batch(b),
         start <= INTERLEAVE_BLOCKS,
-        exists|i: int| start as int <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i),
+        exists|i: int| #![auto] start as int <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i),
     ensures
         start <= first_bad_lane_from(b, start) < INTERLEAVE_BLOCKS,
         lane_failed(b, first_bad_lane_from(b, start) as int),
-        forall|j: int| start as int <= j < first_bad_lane_from(b, start) as int
+        forall|j: int| #![auto] start as int <= j < first_bad_lane_from(b, start) as int
             ==> !lane_failed(b, j),
     decreases INTERLEAVE_BLOCKS - start,
 {
     if start < INTERLEAVE_BLOCKS {
         if lane_failed(b, start as int) {
         } else {
-            assert(exists|i: int|
+            assert(exists|i: int| #![auto]
                 (start + 1) as int <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i)) by {
-                let i = choose|i: int|
+                let i = choose|i: int| #![auto]
                     start as int <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i);
                 assert(i != start as int);
             }
@@ -564,15 +716,16 @@ pub proof fn lemma_first_bad_lane_in_range(b: BatchCheckInput)
     ensures
         first_bad_lane(b) < INTERLEAVE_BLOCKS,
         lane_failed(b, first_bad_lane(b) as int),
-        forall|j: int| 0 <= j < first_bad_lane(b) as int ==> b.ct_eq[j] && b.tweak_eq[j],
+        forall|j: int| #![auto] 0 <= j < first_bad_lane(b) as int
+            ==> b.ct_eq[j] && b.tweak_eq[j],
 {
-    assert(exists|i: int| 0 <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i)) by {
-        let i = choose|i: int|
+    assert(exists|i: int| #![auto] 0 <= i < INTERLEAVE_BLOCKS as int && lane_failed(b, i)) by {
+        let i = choose|i: int| #![auto]
             0 <= i < INTERLEAVE_BLOCKS as int && !(b.ct_eq[i] && b.tweak_eq[i]);
         assert(lane_failed(b, i));
     }
     lemma_first_bad_lane_from_spec(b, 0);
-    assert forall|j: int| 0 <= j < first_bad_lane(b) as int
+    assert forall|j: int| #![auto] 0 <= j < first_bad_lane(b) as int
         implies b.ct_eq[j] && b.tweak_eq[j] by {
         assert(!lane_failed(b, j));
     }
@@ -590,146 +743,51 @@ pub proof fn lemma_err_block_offset_safe_padding(b: BatchCheckInput)
 {
 }
 
-pub proof fn lemma_new_satisfies_inv(a: Io08Assumptions)
+pub proof fn lemma_new_satisfies_inv()
     ensures
-        dual_check_inv(spec_new(a)),
-        is_ready(spec_new(a)),
-        !spec_new(a).released,
+        dual_check_inv(spec_new()),
+        is_ready(spec_new()),
+        !spec_new().released,
 {
 }
 
-/// Core `IO08` invariant: ANY ciphertext mismatch OR tweak mismatch on any
-/// lane transitions strictly to `Halted`, zeroizes all keys/round-key
-/// schedules/scratch/caller buffer, and never releases unverified ciphertext.
-pub proof fn lemma_mismatch_zeroizes_halts_no_release(s: DualCheckState, b: BatchCheckInput)
-    requires
-        dual_check_inv(s),
-        is_ready(s),
-        valid_batch(b),
-        !all_lanes_ok(b),
-    ensures
-        ({
-            let s2 = spec_encrypt_8_checked(s, b);
-            &&& dual_check_inv(s2)
-            &&& s2.mode == (DualCheckMode::Halted {
-                keys_zeroed: true,
-                schedules_zeroed: true,
-                output_released: false,
-            })
-            &&& !s2.enc_data_rk_live
-            &&& !s2.dec_data_rk_live
-            &&& !s2.enc_tweak_rk_live
-            &&& !s2.ver_tweak_rk_live
-            &&& s2.scratch_zeroed
-            &&& s2.output_buf_zeroed
-            &&& !s2.released
-            &&& s2.last_outcome == (DualCheckOutcome::Rejected {
-                error: DualCheckError::Mismatch { block_offset: err_block_offset(b) },
-            })
-        }),
-{
-}
-
-pub proof fn lemma_ct_mismatch_halts_and_zeroizes(s: DualCheckState, b: BatchCheckInput, lane: int)
-    requires
-        dual_check_inv(s),
-        is_ready(s),
-        valid_batch(b),
-        0 <= lane < INTERLEAVE_BLOCKS as int,
-        !b.ct_eq[lane],
-    ensures
-        ({
-            let s2 = spec_encrypt_8_checked(s, b);
-            &&& is_halted(s2)
-            &&& !s2.enc_data_rk_live
-            &&& !s2.dec_data_rk_live
-            &&& !s2.enc_tweak_rk_live
-            &&& !s2.ver_tweak_rk_live
-            &&& s2.scratch_zeroed
-            &&& s2.output_buf_zeroed
-            &&& !s2.released
-        }),
-{
-    assert(!all_lanes_ok(b)) by {
-        assert(!(b.ct_eq[lane] && b.tweak_eq[lane]));
-    }
-    lemma_mismatch_zeroizes_halts_no_release(s, b);
-}
-
-pub proof fn lemma_tweak_mismatch_halts_and_zeroizes(
+/// Any single-lane ciphertext OR tweak mismatch in `ForwardDone` transitions
+/// strictly to `Halted`, wipes EVERY slot of `caller_buf` (including earlier
+/// verified batches), wipes scratch and all four round-key schedules, and never
+/// releases ciphertext.
+pub proof fn lemma_lane_mismatch_halts_wipes_caller_buf(
     s: DualCheckState,
+    total_batches: nat,
+    batch_idx: nat,
     b: BatchCheckInput,
     lane: int,
 )
     requires
         dual_check_inv(s),
         is_ready(s),
-        valid_batch(b),
+        s.unit_phase == (UnitPhase::ForwardDone { total_batches, batch_idx, pending: b }),
         0 <= lane < INTERLEAVE_BLOCKS as int,
-        !b.tweak_eq[lane],
+        lane_failed(b, lane),
     ensures
         ({
-            let s2 = spec_encrypt_8_checked(s, b);
+            let s2 = spec_compare_batch(s);
+            &&& dual_check_inv(s2)
             &&& is_halted(s2)
             &&& !s2.enc_data_rk_live
             &&& !s2.dec_data_rk_live
             &&& !s2.enc_tweak_rk_live
             &&& !s2.ver_tweak_rk_live
             &&& s2.scratch_zeroed
-            &&& s2.output_buf_zeroed
+            &&& buf_all_none(s2.caller_buf)
             &&& !s2.released
+            &&& s2.last_outcome == (DualCheckOutcome::Rejected {
+                error: DualCheckError::Mismatch { block_offset: err_block_offset(b) },
+            })
         }),
 {
     assert(!all_lanes_ok(b)) by {
         assert(!(b.ct_eq[lane] && b.tweak_eq[lane]));
     }
-    lemma_mismatch_zeroizes_halts_no_release(s, b);
-}
-
-/// Exact biconditional: `encrypt_8_checked` emits ciphertext **iff** the
-/// engine is `Ready` AND all 8 lanes match both ciphertext and tweak checks.
-pub proof fn lemma_encrypt_8_checked_iff_all_lanes_match(s: DualCheckState, b: BatchCheckInput)
-    requires
-        dual_check_inv(s),
-        valid_batch(b),
-    ensures
-        spec_encrypt_8_checked(s, b).released <==> (is_ready(s) && all_lanes_ok(b)),
-        (spec_encrypt_8_checked(s, b).last_outcome is Emitted)
-            <==> (is_ready(s) && all_lanes_ok(b)),
-{
-}
-
-/// A mismatch in a later 4 KiB unit wipes the entire caller buffer so no
-/// earlier unit's ciphertext escapes (`lib.rs:657-664`, `volume_crypto.rs:768-773`).
-pub proof fn lemma_later_unit_mismatch_wipes_entire_buffer(
-    s: DualCheckState,
-    unit_idx: nat,
-    b: BatchCheckInput,
-)
-    requires
-        dual_check_inv(s),
-        is_ready(s),
-        valid_batch(b),
-        !all_lanes_ok(b),
-    ensures
-        ({
-            let s2 = spec_encrypt_blocks_later_unit_mismatch(s, unit_idx, b);
-            &&& dual_check_inv(s2)
-            &&& is_halted(s2)
-            &&& s2.output_buf_zeroed
-            &&& s2.scratch_zeroed
-            &&& !s2.released
-            &&& !s2.enc_data_rk_live
-            &&& !s2.dec_data_rk_live
-            &&& !s2.enc_tweak_rk_live
-            &&& !s2.ver_tweak_rk_live
-            &&& s2.last_outcome == (DualCheckOutcome::Rejected {
-                error: DualCheckError::Mismatch {
-                    block_offset: unit_idx * XTS_DATA_UNIT_SIZE + err_block_offset(b),
-                },
-            })
-        }),
-{
 }
 
 /// `Halted` is absorbing and irreversible across every transition.
@@ -785,192 +843,265 @@ pub proof fn lemma_dual_check_step_preserves_inv(s: DualCheckState, act: DualChe
     ensures
         dual_check_inv(dual_check_step(s, act)),
 {
+    match act {
+        DualCheckAction::StartUnit { total_batches } => {
+            if is_ready(s) && s.unit_phase == UnitPhase::Idle && total_batches > 0 {
+                let s2 = spec_start_unit(s, total_batches);
+                assert(buf_only_verified(s2.caller_buf, s2.batch_verified));
+                assert(unit_prefix_written_and_verified(s2.caller_buf, s2.batch_verified, 0));
+            }
+        }
+        DualCheckAction::CompareBatch => {
+            if is_ready(s) {
+                let s2 = spec_compare_batch(s);
+                assert(buf_only_verified(s2.caller_buf, s2.batch_verified));
+                if is_halted(s2) {
+                    assert(buf_all_none(s2.caller_buf));
+                }
+            }
+        }
+        DualCheckAction::WriteBackBatch => {
+            if is_ready(s) {
+                match s.unit_phase {
+                    UnitPhase::ComparePassed { total_batches, batch_idx, pending } => {
+                        let s2 = spec_write_back_batch(s);
+                        assert forall|k: int| #![auto] 0 <= k < (batch_idx + 1) as int
+                            implies s2.caller_buf[k] is Some && s2.batch_verified[k] by {
+                            if k < batch_idx as int {
+                                assert(s2.caller_buf[k] == s.caller_buf[k]);
+                                assert(s2.batch_verified[k] == s.batch_verified[k]);
+                            }
+                        }
+                        assert forall|k: int| #![auto] (batch_idx + 1) as int <= k < total_batches as int
+                            implies s2.caller_buf[k] is None && !s2.batch_verified[k] by {
+                            assert(s2.caller_buf[k] == s.caller_buf[k]);
+                            assert(s2.batch_verified[k] == s.batch_verified[k]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        DualCheckAction::ReturnUnitOk => {
+            if is_ready(s) {
+                match s.unit_phase {
+                    UnitPhase::BetweenBatches { total_batches, next_batch } => {
+                        if next_batch == total_batches {
+                            assert(unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, next_batch));
+                            assert forall|k: int| #![auto] 0 <= k < s.caller_buf.len()
+                                implies s.caller_buf[k] is Some && s.batch_verified[k] by {
+                                assert(0 <= k < next_batch as int);
+                                let _ = s.caller_buf[k];
+                                let _ = s.batch_verified[k];
+                            }
+                            assert(all_batches_written_and_verified(s.caller_buf, s.batch_verified));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
-pub proof fn lemma_reachable_dual_check_inv(s: DualCheckState, steps: nat)
+/// Composed trace-level safety theorem for `p0_vaes::XtsDualCheck`:
+/// across every reachable state (including mid-unit between batches), no slot
+/// of `caller_buf` contains ciphertext unless its batch passed dual-check, and
+/// `released == true` implies every batch in the unit is written and verified.
+pub proof fn lemma_reachable_dual_check_safety(s: DualCheckState, steps: nat)
     requires
         reachable_dual_check_in(s, steps),
     ensures
         dual_check_inv(s),
+        buf_only_verified(s.caller_buf, s.batch_verified),
+        s.released ==> is_ready(s) && s.unit_phase == UnitPhase::Idle
+            && all_batches_written_and_verified(s.caller_buf, s.batch_verified),
     decreases steps,
 {
     if steps == 0 {
-        let a = choose|a: Io08Assumptions| s == spec_new(a);
-        lemma_new_satisfies_inv(a);
+        lemma_new_satisfies_inv();
     } else {
-        let (prev, act) = choose|prev: DualCheckState, act: DualCheckAction|
+        let (prev, act) = choose|prev: DualCheckState, act: DualCheckAction| #![auto]
             reachable_dual_check_in(prev, (steps - 1) as nat)
                 && s == dual_check_step(prev, act);
-        lemma_reachable_dual_check_inv(prev, (steps - 1) as nat);
+        lemma_reachable_dual_check_safety(prev, (steps - 1) as nat);
         lemma_dual_check_step_preserves_inv(prev, act);
     }
 }
 
 // --- Non-vacuous Dual-Check Witness Traces ---
 
-pub proof fn lemma_witness_valid_encrypt_8_checked()
+/// Valid 2-batch unit trace: Start -> Forward(0) -> Compare(0) -> WriteBack(0)
+/// -> Forward(1) -> Compare(1) -> WriteBack(1) -> ReturnUnitOk.
+pub proof fn lemma_witness_valid_two_batch_unit_trace()
     ensures
-        exists|s0: DualCheckState, b: BatchCheckInput, s1: DualCheckState| #![auto] {
-            &&& dual_check_inv(s0)
-            &&& is_ready(s0)
-            &&& valid_batch(b)
-            &&& all_lanes_ok(b)
-            &&& s1 == spec_encrypt_8_checked(s0, b)
-            &&& dual_check_inv(s1)
-            &&& is_ready(s1)
-            &&& s1.released
-            &&& s1.scratch_zeroed
-            &&& s1.last_outcome == (DualCheckOutcome::Emitted {
-                blocks_verified: 8,
-                ciphertext: seq![100nat, 101, 102, 103, 104, 105, 106, 107],
-            })
+        exists|sf: DualCheckState| #![auto] {
+            &&& dual_check_inv(sf)
+            &&& is_ready(sf)
+            &&& sf.unit_phase == UnitPhase::Idle
+            &&& sf.released
+            &&& sf.scratch_zeroed
+            &&& sf.caller_buf.len() == 2
+            &&& sf.caller_buf[0] == Some(100nat)
+            &&& sf.caller_buf[1] == Some(200nat)
+            &&& all_batches_written_and_verified(sf.caller_buf, sf.batch_verified)
+            &&& sf.last_outcome == (DualCheckOutcome::Emitted { batches_verified: 2 })
         },
 {
-    let s0 = spec_new(default_io08_assumptions());
-    let b = BatchCheckInput {
+    let b0 = BatchCheckInput {
         ct_eq: seq![true, true, true, true, true, true, true, true],
         tweak_eq: seq![true, true, true, true, true, true, true, true],
         active: 8,
         block_offset_idx: 0,
-        ct_blocks: seq![100nat, 101, 102, 103, 104, 105, 106, 107],
+        ct_digest: 100,
     };
-    let s1 = spec_encrypt_8_checked(s0, b);
-    assert(s1.last_outcome == (DualCheckOutcome::Emitted {
-        blocks_verified: 8,
-        ciphertext: seq![100nat, 101, 102, 103, 104, 105, 106, 107],
-    })) by {
-        assert(b.ct_blocks.subrange(0, 8) =~= seq![100nat, 101, 102, 103, 104, 105, 106, 107]);
-    }
-    assert(dual_check_inv(s0) && is_ready(s0) && valid_batch(b) && all_lanes_ok(b));
-    assert(dual_check_inv(s1) && is_ready(s1) && s1.released && s1.scratch_zeroed);
+    let b1 = BatchCheckInput {
+        ct_eq: seq![true, true, true, true, true, true, true, true],
+        tweak_eq: seq![true, true, true, true, true, true, true, true],
+        active: 4,
+        block_offset_idx: 8,
+        ct_digest: 200,
+    };
+    let s0 = spec_new();
+    let s1 = spec_start_unit(s0, 2);
+    let s2 = spec_forward_batch(s1, b0);
+    let s3 = spec_compare_batch(s2);
+    let s4 = spec_write_back_batch(s3);
+    let s5 = spec_forward_batch(s4, b1);
+    let s6 = spec_compare_batch(s5);
+    let s7 = spec_write_back_batch(s6);
+    let sf = spec_return_unit_ok(s7);
+
+    lemma_new_satisfies_inv();
+    lemma_dual_check_step_preserves_inv(s0, DualCheckAction::StartUnit { total_batches: 2 });
+    lemma_dual_check_step_preserves_inv(s1, DualCheckAction::ForwardBatch { batch: b0 });
+    lemma_dual_check_step_preserves_inv(s2, DualCheckAction::CompareBatch);
+    lemma_dual_check_step_preserves_inv(s3, DualCheckAction::WriteBackBatch);
+    lemma_dual_check_step_preserves_inv(s4, DualCheckAction::ForwardBatch { batch: b1 });
+    lemma_dual_check_step_preserves_inv(s5, DualCheckAction::CompareBatch);
+    lemma_dual_check_step_preserves_inv(s6, DualCheckAction::WriteBackBatch);
+    lemma_dual_check_step_preserves_inv(s7, DualCheckAction::ReturnUnitOk);
+
+    assert(sf.released && sf.scratch_zeroed);
+    assert(sf.caller_buf[0] == Some(100nat) && sf.caller_buf[1] == Some(200nat));
 }
 
-pub proof fn lemma_witness_ct_mismatch_trace()
+/// 2-batch later-mismatch trace: batch 0 passes and writes `caller_buf[0] = Some(100)`,
+/// then batch 1 fails ciphertext compare on lane 5 -> wipes batch 0 back to `None`,
+/// zeroizes all 4 schedules and scratch, latches `Halted`, and rejects subsequent
+/// encrypt/decrypt calls.
+pub proof fn lemma_witness_later_batch_ct_mismatch_wipes_trace()
     ensures
-        exists|s0: DualCheckState, b_bad: BatchCheckInput, b_good: BatchCheckInput,
-               s1: DualCheckState, s2: DualCheckState, s3: DualCheckState| #![auto] {
-            &&& dual_check_inv(s0)
-            &&& valid_batch(b_bad)
-            &&& !all_lanes_ok(b_bad)
-            &&& s1 == spec_encrypt_8_checked(s0, b_bad)
-            &&& is_halted(s1)
-            &&& !s1.released
-            &&& s1.output_buf_zeroed
-            &&& s1.scratch_zeroed
-            &&& s1.last_outcome == (DualCheckOutcome::Rejected {
-                error: DualCheckError::Mismatch { block_offset: 80 },
+        exists|s_mid: DualCheckState, s_fail: DualCheckState, s_reenc: DualCheckState, s_dec: DualCheckState| #![auto] {
+            &&& dual_check_inv(s_mid)
+            &&& s_mid.caller_buf[0] == Some(100nat)
+            &&& is_halted(s_fail)
+            &&& !s_fail.released
+            &&& s_fail.scratch_zeroed
+            &&& buf_all_none(s_fail.caller_buf)
+            &&& s_fail.caller_buf.len() == 2
+            &&& s_fail.last_outcome == (DualCheckOutcome::Rejected {
+                error: DualCheckError::Mismatch { block_offset: 208 },
             })
-            &&& valid_batch(b_good)
-            &&& all_lanes_ok(b_good)
-            &&& s2 == spec_encrypt_8_checked(s1, b_good)
-            &&& is_halted(s2)
-            &&& !s2.released
-            &&& s2.last_outcome == (DualCheckOutcome::Rejected {
-                error: DualCheckError::Halted,
-            })
-            &&& s3 == spec_decrypt_data_unit(s2, true, false)
-            &&& is_halted(s3)
-            &&& s3.last_outcome == (DualCheckOutcome::Rejected {
-                error: DualCheckError::Halted,
-            })
+            &&& is_halted(s_reenc)
+            &&& s_reenc.last_outcome == (DualCheckOutcome::Rejected { error: DualCheckError::Halted })
+            &&& is_halted(s_dec)
+            &&& s_dec.last_outcome == (DualCheckOutcome::Rejected { error: DualCheckError::Halted })
         },
 {
-    let s0 = spec_new(default_io08_assumptions());
-    let b_bad = BatchCheckInput {
+    let b0 = BatchCheckInput {
+        ct_eq: seq![true, true, true, true, true, true, true, true],
+        tweak_eq: seq![true, true, true, true, true, true, true, true],
+        active: 8,
+        block_offset_idx: 0,
+        ct_digest: 100,
+    };
+    let b1_bad = BatchCheckInput {
         ct_eq: seq![true, true, true, true, true, false, true, true],
         tweak_eq: seq![true, true, true, true, true, true, true, true],
         active: 8,
-        block_offset_idx: 0,
-        ct_blocks: seq![1nat, 2, 3, 4, 5, 6, 7, 8],
+        block_offset_idx: 8,
+        ct_digest: 200,
     };
-    let b_good = BatchCheckInput {
-        ct_eq: seq![true, true, true, true, true, true, true, true],
-        tweak_eq: seq![true, true, true, true, true, true, true, true],
-        active: 8,
-        block_offset_idx: 0,
-        ct_blocks: seq![1nat, 2, 3, 4, 5, 6, 7, 8],
-    };
-    let s1 = spec_encrypt_8_checked(s0, b_bad);
-    let s2 = spec_encrypt_8_checked(s1, b_good);
-    let s3 = spec_decrypt_data_unit(s2, true, false);
-    assert(first_bad_lane(b_bad) == 5) by {
+    let s0 = spec_new();
+    let s1 = spec_start_unit(s0, 2);
+    let s2 = spec_forward_batch(s1, b0);
+    let s3 = spec_compare_batch(s2);
+    let s_mid = spec_write_back_batch(s3);
+    let s5 = spec_forward_batch(s_mid, b1_bad);
+    let s_fail = spec_compare_batch(s5);
+    let s_reenc = spec_start_unit(s_fail, 1);
+    let s_dec = spec_decrypt_data_unit(s_reenc);
+
+    assert(first_bad_lane(b1_bad) == 5) by {
         reveal_with_fuel(first_bad_lane_from, 9);
     }
-    assert(!all_lanes_ok(b_bad)) by {
-        assert(!b_bad.ct_eq[5]);
+    assert(!all_lanes_ok(b1_bad)) by {
+        assert(!b1_bad.ct_eq[5]);
     }
-    assert(err_block_offset(b_bad) == 80);
-    assert(is_halted(s1) && !s1.released && s1.output_buf_zeroed && s1.scratch_zeroed);
-    assert(is_halted(s2) && !s2.released);
-    assert(is_halted(s3));
+    assert(err_block_offset(b1_bad) == 208);
+
+    lemma_new_satisfies_inv();
+    lemma_dual_check_step_preserves_inv(s0, DualCheckAction::StartUnit { total_batches: 2 });
+    lemma_dual_check_step_preserves_inv(s1, DualCheckAction::ForwardBatch { batch: b0 });
+    lemma_dual_check_step_preserves_inv(s2, DualCheckAction::CompareBatch);
+    lemma_dual_check_step_preserves_inv(s3, DualCheckAction::WriteBackBatch);
+    lemma_dual_check_step_preserves_inv(s_mid, DualCheckAction::ForwardBatch { batch: b1_bad });
+    lemma_dual_check_step_preserves_inv(s5, DualCheckAction::CompareBatch);
+    assert(s_mid.caller_buf[0] == Some(100nat));
+    assert(is_halted(s_fail) && !s_fail.released && buf_all_none(s_fail.caller_buf));
+    assert(is_halted(s_reenc) && is_halted(s_dec));
 }
 
-pub proof fn lemma_witness_tweak_mismatch_trace()
+pub proof fn lemma_witness_tweak_and_padding_fault_traces()
     ensures
-        exists|s0: DualCheckState, b: BatchCheckInput, s1: DualCheckState| #![auto] {
-            &&& dual_check_inv(s0)
-            &&& valid_batch(b)
-            &&& !all_lanes_ok(b)
-            &&& s1 == spec_encrypt_8_checked(s0, b)
-            &&& is_halted(s1)
-            &&& !s1.released
-            &&& s1.output_buf_zeroed
-            &&& s1.last_outcome == (DualCheckOutcome::Rejected {
+        exists|s_tw: DualCheckState, s_pad: DualCheckState| #![auto] {
+            &&& is_halted(s_tw)
+            &&& buf_all_none(s_tw.caller_buf)
+            &&& s_tw.last_outcome == (DualCheckOutcome::Rejected {
                 error: DualCheckError::Mismatch { block_offset: 32 },
             })
-        },
-{
-    let s0 = spec_new(default_io08_assumptions());
-    let b = BatchCheckInput {
-        ct_eq: seq![true, true, true, true, true, true, true, true],
-        tweak_eq: seq![true, true, false, true, true, true, true, true],
-        active: 8,
-        block_offset_idx: 0,
-        ct_blocks: seq![10nat, 11, 12, 13, 14, 15, 16, 17],
-    };
-    let s1 = spec_encrypt_8_checked(s0, b);
-    assert(first_bad_lane(b) == 2) by {
-        reveal_with_fuel(first_bad_lane_from, 9);
-    }
-    assert(!all_lanes_ok(b)) by {
-        assert(!b.tweak_eq[2]);
-    }
-    assert(err_block_offset(b) == 32);
-    assert(is_halted(s1) && !s1.released && s1.output_buf_zeroed);
-}
-
-pub proof fn lemma_witness_padding_lane_fault_trace()
-    ensures
-        exists|s0: DualCheckState, b: BatchCheckInput, s1: DualCheckState| #![auto] {
-            &&& dual_check_inv(s0)
-            &&& valid_batch(b)
-            &&& b.active == 3
-            &&& !all_lanes_ok(b)
-            &&& s1 == spec_encrypt_8_checked(s0, b)
-            &&& is_halted(s1)
-            &&& !s1.released
-            &&& s1.last_outcome == (DualCheckOutcome::Rejected {
+            &&& is_halted(s_pad)
+            &&& buf_all_none(s_pad.caller_buf)
+            &&& s_pad.last_outcome == (DualCheckOutcome::Rejected {
                 error: DualCheckError::Mismatch { block_offset: 128 },
             })
         },
 {
-    let s0 = spec_new(default_io08_assumptions());
-    let b = BatchCheckInput {
+    let b_tw = BatchCheckInput {
+        ct_eq: seq![true, true, true, true, true, true, true, true],
+        tweak_eq: seq![true, true, false, true, true, true, true, true],
+        active: 8,
+        block_offset_idx: 0,
+        ct_digest: 10,
+    };
+    let b_pad = BatchCheckInput {
         ct_eq: seq![true, true, true, true, true, true, false, true],
         tweak_eq: seq![true, true, true, true, true, true, true, true],
         active: 3,
         block_offset_idx: 8,
-        ct_blocks: seq![1nat, 2, 3, 0, 0, 0, 0, 0],
+        ct_digest: 20,
     };
-    let s1 = spec_encrypt_8_checked(s0, b);
-    assert(first_bad_lane(b) == 6) by {
+    let s0 = spec_start_unit(spec_new(), 1);
+    let s_tw = spec_compare_batch(spec_forward_batch(s0, b_tw));
+    let s_pad = spec_compare_batch(spec_forward_batch(s0, b_pad));
+    assert(first_bad_lane(b_tw) == 2) by {
         reveal_with_fuel(first_bad_lane_from, 9);
     }
-    assert(!all_lanes_ok(b)) by {
-        assert(!b.ct_eq[6]);
+    assert(!all_lanes_ok(b_tw)) by {
+        assert(!b_tw.tweak_eq[2]);
     }
-    assert(err_block_offset(b) == 128);
-    assert(is_halted(s1) && !s1.released);
+    assert(err_block_offset(b_tw) == 32);
+    assert(first_bad_lane(b_pad) == 6) by {
+        reveal_with_fuel(first_bad_lane_from, 9);
+    }
+    assert(!all_lanes_ok(b_pad)) by {
+        assert(!b_pad.ct_eq[6]);
+    }
+    assert(err_block_offset(b_pad) == 128);
+    assert(is_halted(s_tw) && buf_all_none(s_tw.caller_buf));
+    assert(is_halted(s_pad) && buf_all_none(s_pad.caller_buf));
 }
 
 // ============================================================================
@@ -1049,9 +1180,7 @@ pub ghost struct FlushEpoch {
     pub covered_writes: Set<nat>,
     pub waiters: Seq<FlushWaiter>,
     pub write_error: UpstreamResult,
-    /// Ghost: unique write tokens corresponding to `covered_writes`.
     pub covered_toks: Set<nat>,
-    /// Ghost: union of all write tokens ever covered by this epoch.
     pub ever_toks: Set<nat>,
 }
 
@@ -1131,10 +1260,17 @@ pub ghost struct FlushGroupState {
     pub next_epoch_id: Option<u64>,
     pub epochs_exhausted: bool,
     pub next_exhausted: bool,
+    // --- Ghost ordering clock ---
+    pub step_seq: nat,
+    pub waiter_arrival_step: Map<FlushWaiter, nat>,
+    pub flush_issue_step: Map<nat, nat>,
     // --- Ghost conservation counters ---
     pub tracked_writes_total: nat,
     pub completed_writes_total: nat,
-    pub cleared_writes_total: nat,
+    /// Write tokens dropped from `in_flight_tok` by `fail_all`/`reset`.
+    /// Soundness of forgetting these relies on the environment assumption that
+    /// no un-revoked upstream write completes after `fail_all`/`reset`.
+    pub cleared_toks: Set<nat>,
     pub enqueued_flushes_total: nat,
     pub late_queued_flushes_total: nat,
     pub issued_flushes_total: nat,
@@ -1142,22 +1278,19 @@ pub ghost struct FlushGroupState {
     // --- Ghost durability & audit history ---
     pub completed_ok_toks: Set<nat>,
     pub completed_err_toks: Map<nat, UpstreamResult>,
-    /// Tokens that were in flight when waiter `w` arrived via `enqueue_flush`.
     pub waiter_arrival_toks: Map<FlushWaiter, Set<nat>>,
-    /// Epoch number assigned to waiter `w` when it arrived.
     pub waiter_epoch: Map<FlushWaiter, nat>,
-    /// Epochs that have already been retired (completed or aborted/reset).
     pub retired_epochs: Set<nat>,
-    /// Epochs for which an upstream `FLUSH` was issued strictly after all
-    /// covered writes completed `Ok`.
     pub flush_issued_after_writes: Set<nat>,
-    /// Epochs whose upstream `FLUSH` completed `Ok`.
     pub flush_completed_ok_epochs: Set<nat>,
-    /// Epochs that suffered a covered-write error or upstream `FLUSH` error.
     pub failed_epochs: Map<nat, UpstreamResult>,
 }
 
-/// Durability predicate justifying a guest `FlushCompletion` with `Ok`.
+/// §7.1 pipeline-4 durability predicate justifying a guest `FlushCompletion` with `Ok`:
+/// 1. Every write token in flight when the waiter arrived completed upstream `Ok`.
+/// 2. The upstream `FLUSH` for the waiter's epoch was issued strictly *after*
+///    all covered writes completed AND strictly *after* the waiter arrived.
+/// 3. That upstream `FLUSH` completed `Ok` and the epoch is not in `failed_epochs`.
 pub open spec fn ok_completion_justified(
     s: FlushGroupState,
     c: FlushCompletion,
@@ -1166,6 +1299,9 @@ pub open spec fn ok_completion_justified(
     &&& s.waiter_arrival_toks.contains_key(c.waiter)
     &&& s.waiter_epoch.contains_key(c.waiter)
     &&& s.waiter_epoch[c.waiter] == c.epoch
+    &&& s.waiter_arrival_step.contains_key(c.waiter)
+    &&& s.flush_issue_step.contains_key(c.epoch)
+    &&& s.waiter_arrival_step[c.waiter] < s.flush_issue_step[c.epoch]
     &&& (forall|tok: nat| #![auto]
         s.waiter_arrival_toks[c.waiter].contains(tok) ==> s.completed_ok_toks.contains(tok))
     &&& s.flush_issued_after_writes.contains(c.epoch)
@@ -1182,13 +1318,13 @@ pub open spec fn epoch_toks_match(
 ) -> bool {
     &&& ep.covered_writes.subset_of(in_flight_tok.dom())
     &&& (forall|r: nat| #![auto] ep.covered_writes.contains(r) ==> ep.covered_toks.contains(in_flight_tok[r]))
-    &&& (forall|tok: nat| ep.covered_toks.contains(tok)
+    &&& (forall|tok: nat| #![auto] ep.covered_toks.contains(tok)
         ==> exists|r: nat| #![auto] ep.covered_writes.contains(r) && in_flight_tok[r] == tok)
     &&& ep.covered_toks.subset_of(ep.ever_toks)
     &&& (forall|tok: nat| ep.ever_toks.contains(tok) ==> tok < next_write_tok)
 }
 
-/// Structural invariant of a single `FlushEpoch` matching `flush_group.rs:34-38`.
+/// Structural invariant of the `active` epoch matching `flush_group.rs:34-38`.
 pub open spec fn epoch_phase_inv(ep: FlushEpoch) -> bool {
     &&& waiters_no_dups(ep.waiters)
     &&& (forall|i: int| #![auto] 0 <= i < ep.waiters.len() ==> ep.waiters[i].agent_id > 0)
@@ -1236,7 +1372,7 @@ pub open spec fn next_epoch_inv(ep: FlushEpoch) -> bool {
     })
 }
 
-/// Full invariant for `DeviceFlushGroup` (`IO06`).
+/// Full inductive invariant for `DeviceFlushGroup` (`IO06`).
 pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
     let max_u64 = u64::MAX as nat;
     // Distinct live write tokens strictly below `next_write_tok`.
@@ -1244,27 +1380,29 @@ pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
     &&& (forall|r1: nat, r2: nat| #![auto]
         s.in_flight_tok.contains_key(r1) && s.in_flight_tok.contains_key(r2) && r1 != r2
             ==> s.in_flight_tok[r1] != s.in_flight_tok[r2])
-    // Completed OK and ERR token sets are disjoint from each other and from in-flight.
+    // Completed OK, ERR, and cleared token sets are pairwise disjoint and disjoint from in-flight.
     &&& s.completed_ok_toks.disjoint(s.completed_err_toks.dom())
+    &&& s.cleared_toks.disjoint(s.completed_ok_toks)
+    &&& s.cleared_toks.disjoint(s.completed_err_toks.dom())
     &&& (forall|r: nat| #![auto] s.in_flight_tok.contains_key(r)
         ==> !s.completed_ok_toks.contains(s.in_flight_tok[r])
-            && !s.completed_err_toks.contains_key(s.in_flight_tok[r]))
+            && !s.completed_err_toks.contains_key(s.in_flight_tok[r])
+            && !s.cleared_toks.contains(s.in_flight_tok[r]))
     &&& (forall|tok: nat| s.completed_ok_toks.contains(tok) ==> tok < s.next_write_tok)
     &&& (forall|tok: nat| s.completed_err_toks.contains_key(tok) ==> tok < s.next_write_tok)
+    &&& (forall|tok: nat| s.cleared_toks.contains(tok) ==> tok < s.next_write_tok)
     // Epoch structural invariants.
     &&& epoch_phase_inv(s.active)
     &&& next_epoch_inv(s.next)
     &&& epoch_toks_match(s.active, s.in_flight_tok, s.next_write_tok)
     &&& epoch_toks_match(s.next, s.in_flight_tok, s.next_write_tok)
     &&& waiters_disjoint(s.active.waiters, s.next.waiters)
-    // Whenever `active` is not `Flushing`, `next` is strictly empty.
     &&& (!epoch_is_flushing(s.active) ==> epoch_is_empty(s.next))
-    // `active.covered_writes` and `next.covered_writes` are always disjoint.
     &&& s.active.covered_writes.disjoint(s.next.covered_writes)
     &&& s.active.covered_toks.disjoint(s.next.covered_toks)
     // Conservation laws (no lost writes, no leaked/stranded waiters).
     &&& s.tracked_writes_total
-        == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_writes_total
+        == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_toks.len()
     &&& s.enqueued_flushes_total
         == s.active.waiters.len() + s.next.waiters.len() + s.completed_flushes_total
     // Monotonic non-wrapping epoch invariants (matching `flush_group.rs:658-732`).
@@ -1298,6 +1436,12 @@ pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
         &&& s.waiter_arrival_toks[w].subset_of(s.active.ever_toks)
         &&& s.waiter_epoch.contains_key(w)
         &&& s.waiter_epoch[w] == s.active.epoch
+        &&& s.waiter_arrival_step.contains_key(w)
+        &&& s.waiter_arrival_step[w] < s.step_seq
+        &&& (epoch_is_flushing(s.active) ==> {
+            &&& s.flush_issue_step.contains_key(s.active.epoch)
+            &&& s.waiter_arrival_step[w] < s.flush_issue_step[s.active.epoch]
+        })
     })
     &&& (forall|i: int| 0 <= i < s.next.waiters.len() ==> {
         let w = #[trigger] s.next.waiters[i];
@@ -1305,9 +1449,13 @@ pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
         &&& s.waiter_arrival_toks[w].subset_of(s.next.ever_toks)
         &&& s.waiter_epoch.contains_key(w)
         &&& s.waiter_epoch[w] == s.next.epoch
+        &&& s.waiter_arrival_step.contains_key(w)
+        &&& s.waiter_arrival_step[w] < s.step_seq
     })
     &&& (epoch_is_flushing(s.active) ==> {
         &&& s.flush_issued_after_writes.contains(s.active.epoch)
+        &&& s.flush_issue_step.contains_key(s.active.epoch)
+        &&& s.flush_issue_step[s.active.epoch] < s.step_seq
         &&& !s.flush_completed_ok_epochs.contains(s.active.epoch)
         &&& !s.failed_epochs.contains_key(s.active.epoch)
     })
@@ -1317,11 +1465,11 @@ pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
         || epoch_is_flushing(s.active))
     &&& (!s.epochs_exhausted ==> forall|e: nat| s.flush_issued_after_writes.contains(e)
         ==> e < s.active.epoch || (e == s.active.epoch && epoch_is_flushing(s.active)))
-    &&& (forall|e: nat| s.retired_epochs.contains(e) ==> match s.next_epoch_id {
+    &&& (forall|e: nat| #![auto] s.retired_epochs.contains(e) ==> match s.next_epoch_id {
         Some(id) => e < id as nat,
         None => e <= max_u64,
     })
-    &&& (forall|e: nat| s.flush_issued_after_writes.contains(e) ==> match s.next_epoch_id {
+    &&& (forall|e: nat| #![auto] s.flush_issued_after_writes.contains(e) ==> match s.next_epoch_id {
         Some(id) => e < id as nat,
         None => e <= max_u64,
     })
@@ -1339,9 +1487,12 @@ pub open spec fn spec_flush_new(device_id: nat) -> FlushGroupState {
         next_epoch_id: Some(3u64),
         epochs_exhausted: false,
         next_exhausted: false,
+        step_seq: 0,
+        waiter_arrival_step: Map::empty(),
+        flush_issue_step: Map::empty(),
         tracked_writes_total: 0,
         completed_writes_total: 0,
-        cleared_writes_total: 0,
+        cleared_toks: Set::empty(),
         enqueued_flushes_total: 0,
         late_queued_flushes_total: 0,
         issued_flushes_total: 0,
@@ -1357,7 +1508,6 @@ pub open spec fn spec_flush_new(device_id: nat) -> FlushGroupState {
     }
 }
 
-/// Set of ghost tokens currently in flight.
 pub open spec fn in_flight_tok_set(in_flight_tok: Map<nat, nat>) -> Set<nat> {
     in_flight_tok.values()
 }
@@ -1410,6 +1560,8 @@ pub open spec fn spec_enqueue_flush(
             (
                 FlushGroupState {
                     next: new_next,
+                    step_seq: s.step_seq + 1,
+                    waiter_arrival_step: s.waiter_arrival_step.insert(w, s.step_seq),
                     enqueued_flushes_total: s.enqueued_flushes_total + 1,
                     late_queued_flushes_total: s.late_queued_flushes_total + 1,
                     waiter_arrival_toks: s.waiter_arrival_toks.insert(w, snap_toks),
@@ -1442,6 +1594,8 @@ pub open spec fn spec_enqueue_flush(
         (
             FlushGroupState {
                 active: new_active,
+                step_seq: s.step_seq + 1,
+                waiter_arrival_step: s.waiter_arrival_step.insert(w, s.step_seq),
                 enqueued_flushes_total: s.enqueued_flushes_total + 1,
                 waiter_arrival_toks: s.waiter_arrival_toks.insert(w, snap_toks),
                 waiter_epoch: s.waiter_epoch.insert(w, s.active.epoch),
@@ -1467,6 +1621,8 @@ pub open spec fn spec_mark_flush_issued(
         (
             FlushGroupState {
                 active: new_active,
+                step_seq: s.step_seq + 1,
+                flush_issue_step: s.flush_issue_step.insert(s.active.epoch, s.step_seq),
                 issued_flushes_total: s.issued_flushes_total + 1,
                 flush_issued_after_writes: s.flush_issued_after_writes.insert(s.active.epoch),
                 ..s
@@ -1619,9 +1775,8 @@ pub open spec fn spec_on_flush_completion(
                 } else {
                     Some((fresh_epoch + 1) as u64)
                 };
-                let promoted = s.next;
                 let s1 = FlushGroupState {
-                    active: promoted,
+                    active: s.next,
                     next: empty_epoch(fresh_epoch as nat),
                     next_epoch_id: new_next_epoch_id,
                     next_exhausted: false,
@@ -1649,9 +1804,8 @@ pub open spec fn spec_on_flush_completion(
                 } else {
                     // Matches `flush_group.rs:676-678`: sentinel `next.epoch == 0`
                     // with `next_exhausted == true` blocks any late arrivals.
-                    let promoted = s.next;
                     let s1 = FlushGroupState {
-                        active: promoted,
+                        active: s.next,
                         next: empty_epoch(0),
                         next_exhausted: true,
                         completed_flushes_total: completed1,
@@ -1704,6 +1858,8 @@ pub open spec fn finalize_promoted_active(
 }
 
 /// Mirrors `DeviceFlushGroup::fail_all` (`flush_group.rs:583-596`).
+/// Environment assumption: in production only invoked on `DeviceState::Failed`,
+/// so tokens moved into ghost `cleared_toks` do not subsequently complete upstream.
 pub open spec fn spec_fail_all(
     s: FlushGroupState,
     error: UpstreamResult,
@@ -1736,7 +1892,7 @@ pub open spec fn spec_fail_all(
     };
     let cleared = FlushGroupState {
         in_flight_tok: Map::empty(),
-        cleared_writes_total: s.cleared_writes_total + s.in_flight_tok.dom().len(),
+        cleared_toks: s.cleared_toks.union(in_flight_tok_set(s.in_flight_tok)),
         active: empty_epoch(s.active.epoch),
         next: empty_epoch(s.next.epoch),
         completed_flushes_total: s.completed_flushes_total + s.active.waiters.len() + s.next.waiters.len(),
@@ -1753,6 +1909,47 @@ pub open spec fn spec_reset(s: FlushGroupState) -> (FlushGroupState, Seq<FlushCo
 }
 
 // --- Flush group-commit proofs ---
+
+proof fn lemma_in_flight_tok_set_len(m: Map<nat, nat>)
+    requires
+        forall|r1: nat, r2: nat| #![auto]
+            m.contains_key(r1) && m.contains_key(r2) && r1 != r2 ==> m[r1] != m[r2],
+    ensures
+        in_flight_tok_set(m).len() == m.dom().len(),
+    decreases m.dom().len(),
+{
+    if m.dom().len() == 0 {
+        assert(in_flight_tok_set(m) =~= Set::<nat>::empty());
+    } else {
+        let r = m.dom().choose();
+        let m2 = m.remove(r);
+        assert(m2.dom() =~= m.dom().remove(r));
+        assert(in_flight_tok_set(m) =~= in_flight_tok_set(m2).insert(m[r])) by {
+            assert forall|tok: nat| #![auto]
+                in_flight_tok_set(m).contains(tok)
+                    == in_flight_tok_set(m2).insert(m[r]).contains(tok) by {
+                if in_flight_tok_set(m).contains(tok) {
+                    let k = choose|k: nat| #![auto] m.contains_key(k) && m[k] == tok;
+                    if k != r {
+                        assert(m2.contains_key(k) && m2[k] == tok);
+                    }
+                } else if in_flight_tok_set(m2).contains(tok) {
+                    let k = choose|k: nat| #![auto] m2.contains_key(k) && m2[k] == tok;
+                    assert(m.contains_key(k) && m[k] == tok);
+                } else if tok == m[r] {
+                    assert(m.contains_key(r) && m[r] == tok);
+                }
+            }
+        }
+        assert(!in_flight_tok_set(m2).contains(m[r])) by {
+            if in_flight_tok_set(m2).contains(m[r]) {
+                let k = choose|k: nat| #![auto] m2.contains_key(k) && m2[k] == m[r];
+                assert(k != r && m[k] == m[r]);
+            }
+        }
+        lemma_in_flight_tok_set_len(m2);
+    }
+}
 
 proof fn lemma_waiters_no_dups_push(ws: Seq<FlushWaiter>, w: FlushWaiter)
     requires
@@ -1800,7 +1997,7 @@ pub proof fn lemma_track_write_preserves_inv(s: FlushGroupState, req_id: nat)
             assert(r != req_id);
             assert(s2.in_flight_tok[r] == s.in_flight_tok[r]);
         }
-        assert forall|tok: nat| s2.active.covered_toks.contains(tok)
+        assert forall|tok: nat| #![auto] s2.active.covered_toks.contains(tok)
             implies exists|r: nat| #![auto] s2.active.covered_writes.contains(r) && s2.in_flight_tok[r] == tok by {
             let r = choose|r: nat| #![auto] s.active.covered_writes.contains(r) && s.in_flight_tok[r] == tok;
             assert(r != req_id);
@@ -1811,7 +2008,7 @@ pub proof fn lemma_track_write_preserves_inv(s: FlushGroupState, req_id: nat)
             assert(r != req_id);
             assert(s2.in_flight_tok[r] == s.in_flight_tok[r]);
         }
-        assert forall|tok: nat| s2.next.covered_toks.contains(tok)
+        assert forall|tok: nat| #![auto] s2.next.covered_toks.contains(tok)
             implies exists|r: nat| #![auto] s2.next.covered_writes.contains(r) && s2.in_flight_tok[r] == tok by {
             let r = choose|r: nat| #![auto] s.next.covered_writes.contains(r) && s.in_flight_tok[r] == tok;
             assert(r != req_id);
@@ -1829,7 +2026,7 @@ pub proof fn lemma_enqueue_flush_preserves_inv(s: FlushGroupState, w: FlushWaite
     let (s2, res) = spec_enqueue_flush(s, w);
     if res is Ok {
         let snap_toks = in_flight_tok_set(s.in_flight_tok);
-        assert forall|tok: nat| snap_toks.contains(tok)
+        assert forall|tok: nat| #![auto] snap_toks.contains(tok)
             implies exists|r: nat| #![auto] s.in_flight_tok.dom().contains(r) && s.in_flight_tok[r] == tok by {
             let r = choose|r: nat| #![auto] s.in_flight_tok.contains_key(r) && s.in_flight_tok[r] == tok;
             assert(s.in_flight_tok.dom().contains(r) && s.in_flight_tok[r] == tok);
@@ -1844,7 +2041,7 @@ pub proof fn lemma_enqueue_flush_preserves_inv(s: FlushGroupState, w: FlushWaite
                     assert(snap_toks.contains(s.in_flight_tok[r]));
                 }
             }
-            assert forall|tok: nat| s2.next.covered_toks.contains(tok)
+            assert forall|tok: nat| #![auto] s2.next.covered_toks.contains(tok)
                 implies exists|r: nat| #![auto] s2.next.covered_writes.contains(r) && s2.in_flight_tok[r] == tok by {
                 if snap_toks.contains(tok) {
                     let r = choose|r: nat| #![auto] s.in_flight_tok.contains_key(r) && s.in_flight_tok[r] == tok;
@@ -1863,7 +2060,7 @@ pub proof fn lemma_enqueue_flush_preserves_inv(s: FlushGroupState, w: FlushWaite
                     assert(snap_toks.contains(s.in_flight_tok[r]));
                 }
             }
-            assert forall|tok: nat| s2.active.covered_toks.contains(tok)
+            assert forall|tok: nat| #![auto] s2.active.covered_toks.contains(tok)
                 implies exists|r: nat| #![auto] s2.active.covered_writes.contains(r) && s2.in_flight_tok[r] == tok by {
                 if snap_toks.contains(tok) {
                     let r = choose|r: nat| #![auto] s.in_flight_tok.contains_key(r) && s.in_flight_tok[r] == tok;
@@ -1899,8 +2096,9 @@ pub proof fn lemma_enqueue_flush_preserves_inv(s: FlushGroupState, w: FlushWaite
 }
 
 /// Late-flush isolation theorem: a guest flush arriving while `active` is
-/// `Flushing(req_id)` is placed strictly in `next` (with `next.epoch > active.epoch`),
-/// never added to `active.waiters`, and never piggybacks on `active`'s flush.
+/// `Flushing(req_id)` enters `next` strictly (`next.epoch > active.epoch`),
+/// never completes `Ok` on the active flush, and does not complete at all
+/// when `next.write_error == Ok`.
 pub proof fn lemma_late_flush_isolated_in_next(
     s: FlushGroupState,
     w: FlushWaiter,
@@ -1922,9 +2120,6 @@ pub proof fn lemma_late_flush_isolated_in_next(
             &&& !waiter_in_seq(s2.active.waiters, w)
             &&& waiter_in_seq(s2.next.waiters, w)
             &&& s2.late_queued_flushes_total == s.late_queued_flushes_total + 1
-            // When the in-flight flush completes immediately afterward, `w`
-            // NEVER completes `Ok` (and does not complete at all unless `s.next`
-            // already accumulated a settled write error).
             &&& ({
                 let (s3, comps) = spec_on_flush_completion(s2, in_flight_flush_req, UpstreamResult::Ok);
                 &&& (forall|i: int| #![auto] 0 <= i < comps.len() && comps[i].waiter == w
@@ -1936,10 +2131,6 @@ pub proof fn lemma_late_flush_isolated_in_next(
         }),
 {
     let (s2, res) = spec_enqueue_flush(s, w);
-    assert(res == Ok(s.next.epoch));
-    assert(s.next.epoch > s.active.epoch);
-    assert(s2.active == s.active);
-    assert(!waiter_in_seq(s2.active.waiters, w));
     assert(s2.next.waiters[s.next.waiters.len() as int] == w);
     assert(waiter_in_seq(s2.next.waiters, w));
     let (s3, comps) = spec_on_flush_completion(s2, in_flight_flush_req, UpstreamResult::Ok);
@@ -1967,9 +2158,6 @@ pub proof fn lemma_late_flush_isolated_in_next(
     }
 }
 
-/// Exhaustion guard theorem: when `epochs_exhausted` (or `next_exhausted` while
-/// flushing), `enqueue_flush` returns `Err(EpochExhausted)` without mutating
-/// state or wrapping/aliasing epoch IDs.
 pub proof fn lemma_epoch_exhausted_no_wrap(s: FlushGroupState, w: FlushWaiter)
     requires
         flush_group_inv(s),
@@ -1991,9 +2179,6 @@ pub proof fn lemma_mark_flush_issued_preserves_inv(s: FlushGroupState, req_id: n
 {
 }
 
-/// Proves that `mark_flush_issued` can only fire once EVERY covered write of
-/// `active` (and every write in flight when any waiter arrived) has completed
-/// upstream with `Ok`.
 pub proof fn lemma_mark_flush_issued_requires_all_writes_ok(s: FlushGroupState, req_id: nat)
     requires
         flush_group_inv(s),
@@ -2025,15 +2210,19 @@ proof fn lemma_advance_epoch_ids_preserves_inv(s: FlushGroupState)
             s.in_flight_tok.contains_key(r1) && s.in_flight_tok.contains_key(r2) && r1 != r2
                 ==> s.in_flight_tok[r1] != s.in_flight_tok[r2]),
         s.completed_ok_toks.disjoint(s.completed_err_toks.dom()),
+        s.cleared_toks.disjoint(s.completed_ok_toks),
+        s.cleared_toks.disjoint(s.completed_err_toks.dom()),
         (forall|r: nat| #![auto] s.in_flight_tok.contains_key(r)
             ==> !s.completed_ok_toks.contains(s.in_flight_tok[r])
-                && !s.completed_err_toks.contains_key(s.in_flight_tok[r])),
+                && !s.completed_err_toks.contains_key(s.in_flight_tok[r])
+                && !s.cleared_toks.contains(s.in_flight_tok[r])),
         (forall|tok: nat| s.completed_ok_toks.contains(tok) ==> tok < s.next_write_tok),
         (forall|tok: nat| s.completed_err_toks.contains_key(tok) ==> tok < s.next_write_tok),
+        (forall|tok: nat| s.cleared_toks.contains(tok) ==> tok < s.next_write_tok),
         epoch_is_empty(s.active),
         epoch_is_empty(s.next),
         s.tracked_writes_total
-            == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_writes_total,
+            == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_toks.len(),
         s.enqueued_flushes_total == s.completed_flushes_total,
         s.active.epoch <= u64::MAX as nat,
         s.next.epoch <= u64::MAX as nat,
@@ -2042,11 +2231,11 @@ proof fn lemma_advance_epoch_ids_preserves_inv(s: FlushGroupState)
             Some(id) => !s.next_exhausted && s.next.epoch < id as nat && id as nat <= u64::MAX as nat,
             None => s.next_exhausted || s.next.epoch == u64::MAX as nat,
         },
-        (forall|e: nat| s.retired_epochs.contains(e) ==> match s.next_epoch_id {
+        (forall|e: nat| #![auto] s.retired_epochs.contains(e) ==> match s.next_epoch_id {
             Some(id) => e < id as nat,
             None => e <= u64::MAX as nat,
         }),
-        (forall|e: nat| s.flush_issued_after_writes.contains(e) ==> match s.next_epoch_id {
+        (forall|e: nat| #![auto] s.flush_issued_after_writes.contains(e) ==> match s.next_epoch_id {
             Some(id) => e < id as nat,
             None => e <= u64::MAX as nat,
         }),
@@ -2065,11 +2254,15 @@ proof fn lemma_finalize_promoted_preserves_inv(s: FlushGroupState, out: Seq<Flus
             s.in_flight_tok.contains_key(r1) && s.in_flight_tok.contains_key(r2) && r1 != r2
                 ==> s.in_flight_tok[r1] != s.in_flight_tok[r2]),
         s.completed_ok_toks.disjoint(s.completed_err_toks.dom()),
+        s.cleared_toks.disjoint(s.completed_ok_toks),
+        s.cleared_toks.disjoint(s.completed_err_toks.dom()),
         (forall|r: nat| #![auto] s.in_flight_tok.contains_key(r)
             ==> !s.completed_ok_toks.contains(s.in_flight_tok[r])
-                && !s.completed_err_toks.contains_key(s.in_flight_tok[r])),
+                && !s.completed_err_toks.contains_key(s.in_flight_tok[r])
+                && !s.cleared_toks.contains(s.in_flight_tok[r])),
         (forall|tok: nat| s.completed_ok_toks.contains(tok) ==> tok < s.next_write_tok),
         (forall|tok: nat| s.completed_err_toks.contains_key(tok) ==> tok < s.next_write_tok),
+        (forall|tok: nat| s.cleared_toks.contains(tok) ==> tok < s.next_write_tok),
         waiters_no_dups(s.active.waiters),
         (forall|i: int| #![auto] 0 <= i < s.active.waiters.len() ==> s.active.waiters[i].agent_id > 0),
         epoch_toks_match(s.active, s.in_flight_tok, s.next_write_tok),
@@ -2077,7 +2270,7 @@ proof fn lemma_finalize_promoted_preserves_inv(s: FlushGroupState, out: Seq<Flus
         !epoch_is_flushing(s.active),
         (s.active.waiters.len() == 0 ==> s.active.covered_writes == Set::<nat>::empty()),
         s.tracked_writes_total
-            == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_writes_total,
+            == s.in_flight_tok.dom().len() + s.completed_writes_total + s.cleared_toks.len(),
         s.enqueued_flushes_total == s.active.waiters.len() + s.completed_flushes_total,
         s.active.epoch <= u64::MAX as nat,
         s.next.epoch <= u64::MAX as nat,
@@ -2100,6 +2293,8 @@ proof fn lemma_finalize_promoted_preserves_inv(s: FlushGroupState, out: Seq<Flus
             &&& s.waiter_arrival_toks[w].subset_of(s.active.ever_toks)
             &&& s.waiter_epoch.contains_key(w)
             &&& s.waiter_epoch[w] == s.active.epoch
+            &&& s.waiter_arrival_step.contains_key(w)
+            &&& s.waiter_arrival_step[w] < s.step_seq
         }),
         !s.retired_epochs.contains(s.active.epoch),
         !s.flush_issued_after_writes.contains(s.active.epoch),
@@ -2161,8 +2356,8 @@ pub proof fn lemma_on_write_completion_preserves_inv(
             let new_cov_toks = s.active.covered_toks.remove(tok);
             let new_werr = merge_upstream_result(s.active.write_error, result);
             assert(s.active.covered_toks.contains(tok));
-            assert(forall|r: nat| new_cov.contains(r) ==> s.in_flight_tok[r] != tok);
-            assert forall|t: nat| new_cov_toks.contains(t)
+            assert(forall|r: nat| #![auto] new_cov.contains(r) ==> s.in_flight_tok[r] != tok);
+            assert forall|t: nat| #![auto] new_cov_toks.contains(t)
                 implies exists|r: nat| #![auto] new_cov.contains(r) && new_in_flight[r] == t by {
                 assert(s.active.covered_toks.contains(t) && t != tok);
                 let r = choose|r: nat| #![auto] s.active.covered_writes.contains(r) && s.in_flight_tok[r] == t;
@@ -2209,8 +2404,8 @@ pub proof fn lemma_on_write_completion_preserves_inv(
             let new_cov = s.next.covered_writes.remove(req_id);
             let new_cov_toks = s.next.covered_toks.remove(tok);
             assert(s.next.covered_toks.contains(tok));
-            assert(forall|r: nat| new_cov.contains(r) ==> s.in_flight_tok[r] != tok);
-            assert forall|t: nat| new_cov_toks.contains(t)
+            assert(forall|r: nat| #![auto] new_cov.contains(r) ==> s.in_flight_tok[r] != tok);
+            assert forall|t: nat| #![auto] new_cov_toks.contains(t)
                 implies exists|r: nat| #![auto] new_cov.contains(r) && new_in_flight[r] == t by {
                 assert(s.next.covered_toks.contains(t) && t != tok);
                 let r = choose|r: nat| #![auto] s.next.covered_writes.contains(r) && s.in_flight_tok[r] == t;
@@ -2225,13 +2420,13 @@ pub proof fn lemma_on_write_completion_preserves_inv(
                 }
             }
         } else {
-            assert forall|t: nat| s.active.covered_toks.contains(t)
+            assert forall|t: nat| #![auto] s.active.covered_toks.contains(t)
                 implies exists|r: nat| #![auto] s.active.covered_writes.contains(r) && new_in_flight[r] == t by {
                 let r = choose|r: nat| #![auto] s.active.covered_writes.contains(r) && s.in_flight_tok[r] == t;
                 assert(r != req_id);
                 assert(s.active.covered_writes.contains(r) && new_in_flight[r] == t);
             }
-            assert forall|t: nat| s.next.covered_toks.contains(t)
+            assert forall|t: nat| #![auto] s.next.covered_toks.contains(t)
                 implies exists|r: nat| #![auto] s.next.covered_writes.contains(r) && new_in_flight[r] == t by {
                 let r = choose|r: nat| #![auto] s.next.covered_writes.contains(r) && s.in_flight_tok[r] == t;
                 assert(r != req_id);
@@ -2284,7 +2479,10 @@ pub proof fn lemma_on_flush_completion_preserves_inv(
                     ..s
                 };
                 reveal(waiters_no_dups);
-                lemma_finalize_promoted_preserves_inv(s1, make_completions(s.device_id, s.active.epoch, s.active.waiters, result));
+                lemma_finalize_promoted_preserves_inv(
+                    s1,
+                    make_completions(s.device_id, s.active.epoch, s.active.waiters, result),
+                );
             }
             None => {
                 if s.next.waiters.len() == 0 {
@@ -2301,7 +2499,10 @@ pub proof fn lemma_on_flush_completion_preserves_inv(
                         ..s
                     };
                     reveal(waiters_no_dups);
-                    lemma_finalize_promoted_preserves_inv(s1, make_completions(s.device_id, s.active.epoch, s.active.waiters, result));
+                    lemma_finalize_promoted_preserves_inv(
+                        s1,
+                        make_completions(s.device_id, s.active.epoch, s.active.waiters, result),
+                    );
                 }
             }
         }
@@ -2317,12 +2518,26 @@ pub proof fn lemma_fail_all_preserves_inv(s: FlushGroupState, err: UpstreamResul
         spec_fail_all(s, err).0.next.waiters.len() == 0,
         spec_fail_all(s, err).1.len() == s.active.waiters.len() + s.next.waiters.len(),
         forall|i: int| #![auto] 0 <= i < spec_fail_all(s, err).1.len()
-            ==> spec_fail_all(s, err).1[i].result != UpstreamResult::Ok,
+            ==> spec_fail_all(s, err).1[i].result != UpstreamResult::Ok
+                && spec_fail_all(s, err).0.failed_epochs.contains_key(spec_fail_all(s, err).1[i].epoch),
 {
     let effective = match err {
         UpstreamResult::Ok => UpstreamResult::IoError,
         other => other,
     };
+    let dropped = in_flight_tok_set(s.in_flight_tok);
+    assert(dropped.disjoint(s.cleared_toks)) by {
+        assert forall|tok: nat| #![auto] !(dropped.contains(tok) && s.cleared_toks.contains(tok)) by {
+            if dropped.contains(tok) {
+                let r = choose|r: nat| #![auto] s.in_flight_tok.contains_key(r) && s.in_flight_tok[r] == tok;
+                assert(!s.cleared_toks.contains(s.in_flight_tok[r]));
+            }
+        }
+    }
+    lemma_in_flight_tok_set_len(s.in_flight_tok);
+    assert(s.cleared_toks.union(dropped).len() == s.cleared_toks.len() + dropped.len()) by {
+        vstd::set_lib::lemma_set_disjoint_lens(s.cleared_toks, dropped);
+    }
     let r1 = if s.active.waiters.len() > 0 {
         s.retired_epochs.insert(s.active.epoch)
     } else {
@@ -2345,7 +2560,7 @@ pub proof fn lemma_fail_all_preserves_inv(s: FlushGroupState, err: UpstreamResul
     };
     let cleared = FlushGroupState {
         in_flight_tok: Map::empty(),
-        cleared_writes_total: s.cleared_writes_total + s.in_flight_tok.dom().len(),
+        cleared_toks: s.cleared_toks.union(dropped),
         active: empty_epoch(s.active.epoch),
         next: empty_epoch(s.next.epoch),
         completed_flushes_total: s.completed_flushes_total + s.active.waiters.len() + s.next.waiters.len(),
@@ -2355,9 +2570,18 @@ pub proof fn lemma_fail_all_preserves_inv(s: FlushGroupState, err: UpstreamResul
     };
     reveal(waiters_no_dups);
     lemma_advance_epoch_ids_preserves_inv(cleared);
-    assert forall|i: int| #![auto] 0 <= i < spec_fail_all(s, err).1.len()
-        implies spec_fail_all(s, err).1[i].result != UpstreamResult::Ok by {
+    let (s2, comps) = spec_fail_all(s, err);
+    assert forall|i: int| #![auto] 0 <= i < comps.len()
+        implies comps[i].result != UpstreamResult::Ok
+            && s2.failed_epochs.contains_key(comps[i].epoch) by {
         assert(effective != UpstreamResult::Ok);
+        if i < s.active.waiters.len() {
+            assert(comps[i].epoch == s.active.epoch);
+            assert(s2.failed_epochs.contains_key(s.active.epoch));
+        } else {
+            assert(comps[i].epoch == s.next.epoch);
+            assert(s2.failed_epochs.contains_key(s.next.epoch));
+        }
     }
 }
 
@@ -2369,17 +2593,13 @@ pub proof fn lemma_reset_preserves_inv(s: FlushGroupState)
         spec_reset(s).0.active.waiters.len() == 0,
         spec_reset(s).0.next.waiters.len() == 0,
         forall|i: int| #![auto] 0 <= i < spec_reset(s).1.len()
-            ==> spec_reset(s).1[i].result == UpstreamResult::IoError,
+            ==> spec_reset(s).1[i].result == UpstreamResult::IoError
+                && spec_reset(s).0.failed_epochs.contains_key(spec_reset(s).1[i].epoch),
 {
     lemma_fail_all_preserves_inv(s, UpstreamResult::IoError);
 }
 
-/// Central durability theorem for `on_flush_completion`:
-/// Every `FlushCompletion` emitted with `Ok` satisfies `ok_completion_justified`
-/// (every write in flight when the waiter arrived completed upstream `Ok`, and
-/// an upstream `FLUSH` issued strictly *after* all covered writes completed
-/// itself completed `Ok`).
-pub proof fn lemma_flush_completion_ok_only_when_durable(
+pub proof fn lemma_flush_completion_soundness(
     s: FlushGroupState,
     req_id: nat,
     result: UpstreamResult,
@@ -2389,19 +2609,25 @@ pub proof fn lemma_flush_completion_ok_only_when_durable(
     ensures
         ({
             let (s2, comps) = spec_on_flush_completion(s, req_id, result);
-            &&& (forall|i: int| #![auto] 0 <= i < comps.len() && comps[i].result == UpstreamResult::Ok
-                ==> ok_completion_justified(s2, comps[i]))
+            &&& (forall|i: int| #![auto] 0 <= i < comps.len()
+                ==> ok_completion_justified(s2, comps[i])
+                    || (comps[i].result != UpstreamResult::Ok
+                        && s2.failed_epochs.contains_key(comps[i].epoch)))
             &&& (result != UpstreamResult::Ok
                 && s.active.phase == (FlushEpochPhase::Flushing { req_id })
                 ==> comps.len() >= s.active.waiters.len()
-                    && (forall|i: int| #![auto] 0 <= i < comps.len() ==> comps[i].result != UpstreamResult::Ok))
+                    && (forall|i: int| #![auto] 0 <= i < comps.len()
+                        ==> comps[i].result != UpstreamResult::Ok
+                            && s2.failed_epochs.contains_key(comps[i].epoch)))
         }),
 {
     let (s2, comps) = spec_on_flush_completion(s, req_id, result);
     if s.active.phase == (FlushEpochPhase::Flushing { req_id }) {
         if result == UpstreamResult::Ok {
-            assert forall|i: int| #![auto] 0 <= i < comps.len() && comps[i].result == UpstreamResult::Ok
-                implies ok_completion_justified(s2, comps[i]) by {
+            assert forall|i: int| #![auto] 0 <= i < comps.len()
+                implies ok_completion_justified(s2, comps[i])
+                    || (comps[i].result != UpstreamResult::Ok
+                        && s2.failed_epochs.contains_key(comps[i].epoch)) by {
                 if i < s.active.waiters.len() {
                     let w = s.active.waiters[i];
                     assert(comps[i].waiter == w && comps[i].epoch == s.active.epoch);
@@ -2410,33 +2636,36 @@ pub proof fn lemma_flush_completion_ok_only_when_durable(
                         assert(s.active.ever_toks.contains(tok));
                         assert(!s.active.covered_toks.contains(tok));
                     }
+                    assert(s2.waiter_arrival_step[w] < s2.flush_issue_step[s.active.epoch]);
                     assert(s2.flush_issued_after_writes.contains(s.active.epoch));
                     assert(s2.flush_completed_ok_epochs.contains(s.active.epoch));
                     assert(!s2.failed_epochs.contains_key(s.active.epoch));
                 } else {
-                    // Aborted promoted epoch never produces `Ok`.
                     assert(s.next.write_error != UpstreamResult::Ok);
-                    assert(false);
+                    assert(comps[i].epoch == s.next.epoch);
+                    assert(comps[i].result == s.next.write_error);
+                    assert(s2.failed_epochs.contains_key(s.next.epoch));
                 }
             }
         } else {
             assert forall|i: int| #![auto] 0 <= i < comps.len()
-                implies comps[i].result != UpstreamResult::Ok by {
+                implies comps[i].result != UpstreamResult::Ok
+                    && s2.failed_epochs.contains_key(comps[i].epoch) by {
                 if i < s.active.waiters.len() {
                     assert(comps[i].result == result);
+                    assert(comps[i].epoch == s.active.epoch);
+                    assert(s2.failed_epochs.contains_key(s.active.epoch));
                 } else {
                     assert(s.next.write_error != UpstreamResult::Ok);
                     assert(comps[i].result == s.next.write_error);
+                    assert(comps[i].epoch == s.next.epoch);
+                    assert(s2.failed_epochs.contains_key(s.next.epoch));
                 }
             }
         }
     }
 }
 
-/// Failure fan-out theorem for covered write errors:
-/// When the last covered write of `active` completes and `active.write_error`
-/// is non-`Ok` (e.g. `IoError`), EVERY waiter in `active` receives that error
-/// immediately, zero get `Ok`, and NO upstream `FLUSH` is issued.
 pub proof fn lemma_write_error_fans_out_to_all_waiters(
     s: FlushGroupState,
     req_id: nat,
@@ -2459,12 +2688,11 @@ pub proof fn lemma_write_error_fans_out_to_all_waiters(
                 ==> comps[i].waiter == s.active.waiters[i]
                     && comps[i].epoch == s.active.epoch
                     && comps[i].result == err
-                    && comps[i].result != UpstreamResult::Ok)
+                    && comps[i].result != UpstreamResult::Ok
+                    && s2.failed_epochs.contains_key(comps[i].epoch))
             &&& s2.issued_flushes_total == s.issued_flushes_total
             &&& s2.active.waiters.len() == 0
             &&& s2.next.waiters.len() == 0
-            &&& s2.failed_epochs.contains_key(s.active.epoch)
-            &&& s2.failed_epochs[s.active.epoch] == err
         }),
 {
 }
@@ -2480,7 +2708,10 @@ pub enum FlushGroupAction {
     Reset,
 }
 
-pub open spec fn flush_group_step(s: FlushGroupState, act: FlushGroupAction) -> (FlushGroupState, Seq<FlushCompletion>) {
+pub open spec fn flush_group_step(
+    s: FlushGroupState,
+    act: FlushGroupAction,
+) -> (FlushGroupState, Seq<FlushCompletion>) {
     match act {
         FlushGroupAction::TrackWrite { req_id } => (spec_track_write(s, req_id).0, Seq::empty()),
         FlushGroupAction::EnqueueFlush { waiter } => (spec_enqueue_flush(s, waiter).0, Seq::empty()),
@@ -2492,6 +2723,11 @@ pub open spec fn flush_group_step(s: FlushGroupState, act: FlushGroupAction) -> 
     }
 }
 
+pub open spec fn completion_safe(s: FlushGroupState, c: FlushCompletion) -> bool {
+    ok_completion_justified(s, c)
+        || (c.result != UpstreamResult::Ok && s.failed_epochs.contains_key(c.epoch))
+}
+
 pub proof fn lemma_flush_group_step_preserves_inv(s: FlushGroupState, act: FlushGroupAction)
     requires
         flush_group_inv(s),
@@ -2499,8 +2735,7 @@ pub proof fn lemma_flush_group_step_preserves_inv(s: FlushGroupState, act: Flush
         ({
             let (s2, comps) = flush_group_step(s, act);
             &&& flush_group_inv(s2)
-            &&& (forall|i: int| #![auto] 0 <= i < comps.len() && comps[i].result == UpstreamResult::Ok
-                ==> ok_completion_justified(s2, comps[i]))
+            &&& (forall|i: int| #![auto] 0 <= i < comps.len() ==> completion_safe(s2, comps[i]))
         }),
 {
     match act {
@@ -2512,20 +2747,69 @@ pub proof fn lemma_flush_group_step_preserves_inv(s: FlushGroupState, act: Flush
         }
         FlushGroupAction::OnFlushCompletion { req_id, result } => {
             lemma_on_flush_completion_preserves_inv(s, req_id, result);
-            lemma_flush_completion_ok_only_when_durable(s, req_id, result);
+            lemma_flush_completion_soundness(s, req_id, result);
         }
         FlushGroupAction::FailAll { error } => lemma_fail_all_preserves_inv(s, error),
         FlushGroupAction::Reset => lemma_reset_preserves_inv(s),
     }
 }
 
+pub open spec fn reachable_flush_in(s: FlushGroupState, steps: nat) -> bool
+    decreases steps,
+{
+    if steps == 0 {
+        exists|dev: nat| #![auto] s == spec_flush_new(dev)
+    } else {
+        exists|prev: FlushGroupState, act: FlushGroupAction| #![auto]
+            reachable_flush_in(prev, (steps - 1) as nat)
+                && s == flush_group_step(prev, act).0
+    }
+}
+
+pub proof fn lemma_reachable_flush_inv(s: FlushGroupState, steps: nat)
+    requires
+        reachable_flush_in(s, steps),
+    ensures
+        flush_group_inv(s),
+    decreases steps,
+{
+    if steps == 0 {
+        let dev = choose|dev: nat| #![auto] s == spec_flush_new(dev);
+        lemma_flush_new_inv(dev);
+    } else {
+        let (prev, act) = choose|prev: FlushGroupState, act: FlushGroupAction| #![auto]
+            reachable_flush_in(prev, (steps - 1) as nat)
+                && s == flush_group_step(prev, act).0;
+        lemma_reachable_flush_inv(prev, (steps - 1) as nat);
+        lemma_flush_group_step_preserves_inv(prev, act);
+    }
+}
+
+/// Composed trace-level safety theorem for `DeviceFlushGroup` (`IO06`):
+/// for every state `s` reachable from `spec_flush_new` in any number of steps
+/// and every action `act`, `flush_group_inv` is preserved and every emitted
+/// completion is either `ok_completion_justified` or non-`Ok` with its epoch
+/// recorded in `failed_epochs`.
+pub proof fn lemma_flush_group_trace_safety(
+    s: FlushGroupState,
+    steps: nat,
+    act: FlushGroupAction,
+)
+    requires
+        reachable_flush_in(s, steps),
+    ensures
+        ({
+            let (s2, comps) = flush_group_step(s, act);
+            &&& flush_group_inv(s2)
+            &&& (forall|i: int| #![auto] 0 <= i < comps.len() ==> completion_safe(s2, comps[i]))
+        }),
+{
+    lemma_reachable_flush_inv(s, steps);
+    lemma_flush_group_step_preserves_inv(s, act);
+}
+
 // --- Non-vacuous Flush Group-Commit Witness Traces ---
 
-/// Concrete multi-write + late-flush trace:
-/// writes 10, 11 -> flush f1 (epoch 1) -> write 10 Ok -> write 12 arrives ->
-/// write 11 Ok -> issue FLUSH 100 -> late flush f2 (epoch 2, covers {12}) ->
-/// FLUSH 100 Ok (f1 completes Ok, f2 stays pending in active epoch 2!) ->
-/// write 12 Ok -> issue FLUSH 101 -> FLUSH 101 Ok (f2 completes Ok).
 #[verifier::spinoff_prover]
 pub proof fn lemma_witness_multi_write_late_flush_trace()
     ensures
@@ -2602,14 +2886,13 @@ pub proof fn lemma_witness_multi_write_late_flush_trace()
     assert(s7.active.phase == (FlushEpochPhase::Flushing { req_id: 100 }));
     assert(s7.in_flight_tok.dom() =~= set![12nat]);
 
-    // Late flush f2 arrives strictly after upstream FLUSH 100 was issued.
     let (s8, ef2) = spec_enqueue_flush(s7, f2);
     assert(ef2 == Ok(2nat));
     assert(s8.active.waiters =~= seq![f1]);
     assert(s8.next.waiters =~= seq![f2]);
     assert(s8.next.covered_writes =~= set![12nat]);
     assert(in_flight_tok_set(s7.in_flight_tok) =~= set![2nat]) by {
-        assert forall|t: nat| in_flight_tok_set(s7.in_flight_tok).contains(t)
+        assert forall|t: nat| #![auto] in_flight_tok_set(s7.in_flight_tok).contains(t)
             == (set![2nat]).contains(t) by {
             if t == 2 {
                 assert(s7.in_flight_tok.contains_key(12) && s7.in_flight_tok[12] == 2);
@@ -2619,7 +2902,6 @@ pub proof fn lemma_witness_multi_write_late_flush_trace()
     assert(s8.next.covered_toks =~= set![2nat]);
     assert(s8.waiter_arrival_toks[f2] =~= set![2nat]);
 
-    // FLUSH 100 completes Ok -> f1 completes Ok, f2 promoted to active (epoch 2).
     let (s9, c1) = spec_on_flush_completion(s8, 100, UpstreamResult::Ok);
     assert(c1.len() == 1);
     assert(c1[0].epoch == 1 && c1[0].waiter == f1 && c1[0].result == UpstreamResult::Ok);
@@ -2628,7 +2910,6 @@ pub proof fn lemma_witness_multi_write_late_flush_trace()
     assert(s9.active.covered_writes.len() == 1);
     assert(s9.active.phase == FlushEpochPhase::WaitingForWrites);
 
-    // Write 12 completes Ok -> epoch 2 moves to Collecting.
     let (s10, cw3) = spec_on_write_completion(s9, 12, UpstreamResult::Ok);
     assert(cw3.len() == 0);
     assert(s10.active.covered_writes =~= Set::<nat>::empty());
@@ -2646,7 +2927,6 @@ pub proof fn lemma_witness_multi_write_late_flush_trace()
     assert(sf.in_flight_tok.dom() =~= Set::<nat>::empty());
     assert(sf.in_flight_tok.dom().len() == 0);
 
-    // Verify full invariant & justification through every step.
     lemma_flush_new_inv(7);
     lemma_track_write_preserves_inv(s0, 10);
     lemma_track_write_preserves_inv(s1, 11);
@@ -2665,10 +2945,6 @@ pub proof fn lemma_witness_multi_write_late_flush_trace()
     assert(ok_completion_justified(sf, c2[0]));
 }
 
-/// Concrete write-failure fan-out witness trace:
-/// writes 20, 21 -> coalesced flushes f1, f2 (epoch 1) -> write 20 IoError ->
-/// write 21 Ok -> epoch 1 aborts immediately with NO upstream flush issued,
-/// delivering IoError to BOTH f1 and f2.
 pub proof fn lemma_witness_write_failure_fan_out_trace()
     ensures
         exists|sf: FlushGroupState, comps: Seq<FlushCompletion>| #![auto] {
@@ -2730,8 +3006,6 @@ pub proof fn lemma_witness_write_failure_fan_out_trace()
     lemma_on_write_completion_preserves_inv(s5, 21, UpstreamResult::Ok);
 }
 
-/// Concrete upstream `FLUSH` failure fan-out witness trace across two waiters
-/// plus a clean promoted late waiter.
 pub proof fn lemma_witness_flush_failure_fan_out_trace()
     ensures
         exists|sf: FlushGroupState, comps: Seq<FlushCompletion>| #![auto] {
@@ -2785,8 +3059,9 @@ pub proof fn lemma_witness_flush_failure_fan_out_trace()
     lemma_on_flush_completion_preserves_inv(s4, 50, UpstreamResult::IoError);
 }
 
-/// Concrete `u64::MAX` epoch exhaustion trace matching `flush_group.rs:664-679`.
-pub proof fn lemma_witness_epoch_exhaustion_trace()
+/// Inv-satisfying `u64::MAX` epoch exhaustion scenario (starts from a
+/// hand-built `s_max` satisfying `flush_group_inv`, matching `flush_group.rs:664-679`).
+pub proof fn lemma_witness_epoch_exhaustion_from_inv_state()
     ensures
         exists|s_max: FlushGroupState, s_issued: FlushGroupState, s_exhausted: FlushGroupState,
                w_late: FlushWaiter, w_new: FlushWaiter| #![auto] {
@@ -2836,9 +3111,12 @@ pub proof fn lemma_witness_epoch_exhaustion_trace()
         next_epoch_id: None,
         epochs_exhausted: false,
         next_exhausted: false,
+        step_seq: 3,
+        waiter_arrival_step: Map::empty().insert(w1, 0).insert(w2, 2),
+        flush_issue_step: Map::empty().insert((u64::MAX - 1) as nat, 1),
         tracked_writes_total: 0,
         completed_writes_total: 0,
-        cleared_writes_total: 0,
+        cleared_toks: Set::empty(),
         enqueued_flushes_total: 2,
         late_queued_flushes_total: 1,
         issued_flushes_total: 1,
@@ -2863,7 +3141,6 @@ pub proof fn lemma_witness_epoch_exhaustion_trace()
     assert(waiters_disjoint(s_max.active.waiters, s_max.next.waiters));
     assert(flush_group_inv(s_max));
 
-    // Active (u64::MAX - 1) completes -> u64::MAX promoted, next sentinel 0 is blocked.
     let (s_after_late, _) = spec_on_flush_completion(s_max, 900, UpstreamResult::Ok);
     lemma_on_flush_completion_preserves_inv(s_max, 900, UpstreamResult::Ok);
     assert(s_after_late.active.epoch == u64::MAX as nat);
@@ -2881,7 +3158,6 @@ pub proof fn lemma_witness_epoch_exhaustion_trace()
     assert(spec_enqueue_flush(s_issued, w_late)
         == (s_issued, Err(FlushGroupError::EpochExhausted)));
 
-    // Final epoch (u64::MAX) completes -> fully exhausted, no wrap to 0.
     let (s_exhausted, _) = spec_on_flush_completion(s_issued, 901, UpstreamResult::Ok);
     lemma_on_flush_completion_preserves_inv(s_issued, 901, UpstreamResult::Ok);
     assert(s_exhausted.epochs_exhausted);
