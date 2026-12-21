@@ -20,6 +20,8 @@ pub enum Errno {
     EINTR = 4,
     /// Input/output error.
     EIO = 5,
+    /// No such device or address.
+    ENXIO = 6,
     /// Bad file descriptor.
     EBADF = 9,
     /// No child processes.
@@ -50,6 +52,8 @@ pub enum Errno {
     ENOSPC = 28,
     /// Illegal seek.
     ESPIPE = 29,
+    /// Read-only file system.
+    EROFS = 30,
     /// Broken pipe.
     EPIPE = 32,
     /// Numerical result out of range.
@@ -60,6 +64,8 @@ pub enum Errno {
     ENOSYS = 38,
     /// Directory not empty.
     ENOTEMPTY = 39,
+    /// Too many symbolic links encountered.
+    ELOOP = 40,
     /// Value too large for defined data type.
     EOVERFLOW = 75,
     /// Socket operation on non-socket.
