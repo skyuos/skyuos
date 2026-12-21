@@ -638,7 +638,23 @@ _Pending._
 
 ## FS32
 
-_Pending._
+- Branch: `gemini/FS32-hold-sequences`
+- Scope: integration test suite only ([`crates/snapfs-sim/tests/hold_sequences.rs`](../crates/snapfs-sim/tests/hold_sequences.rs), `#![forbid(unsafe_code)]`). **Zero production code edits in `crates/snapfs-core`**, **zero `Cargo.toml`/`Cargo.lock` changes**.
+- Tests (6 end-to-end deterministic integration tests against real `snapfs-core` + `SimBlockDev`, asserting exact block conservation `used + on_disk_free == data_blocks` and `allocatable <= on_disk_free`, `RingGuardIo` preventing reads outside `[data_start, data_end)` during `send_full`, fresh empty `BlockCache` verification on every `send_full`, and exact 32-byte §6.3 `SnapRevoke` wire encoding):
+  1. `older_hold_against_snapshot_deletion_and_full_send_verifies`: exact §6.2/§9 TXG `90 -> 95 -> 100 -> 105 -> 106` sequence with a 4-block file (indirect + 4 leaves) and a 1-block file; verifies Rule 2 keeps all TXG-90 blocks in `HeldForSend[H_95]` (`on_disk_free \ allocatable`), survives a full 32-slot uberblock ring wrap (`TXG 107..=142`) with overwrites and drains without ever reusing a held block, runs `send_full` from `H_95`'s held `root_bp` verifying every `phys_blake3` and exact pre-overwrite bytes, round-trips through `recv_bytes` into a fresh destination pool, releases `H_95` draining all blocks to `allocatable` with zero leaks, and confirms exact conservation on reopen.
+  2. `older_hold_against_middle_snapshot_deletion_merges_and_sends`: multi-snapshot predecessor merge (`s85`, `H_95`, `s100`, `s110`, overwrite `A` born `80` and `B` born `90` at `105`, delete middle `s100` at `111`); verifies `A` merges into `Deadlist[s85]`, `B` enters `HeldForSend[H_95]`, `s110` is untouched, `send_full` from `H_95` verifies both `A` and `B`, and releasing `H_95` drains `B` cleanly while `A` stays pinned in `Deadlist[s85]`.
+  3. `two_hold_revocation_reserve_and_allocator_pressure`: covers (a) `ReserveExceeded` oldest-to-newest revoking `H1` while leaving `H2` pinned and readable via `send_full` (plus no double-revoke), (b) empty older hold loop (`§6.3 step 4`) under `AllocatorPressure` with non-durable `DeferredFree[7]` keeping `satisfied = false` without premature reuse, and (c) `prepare_write` switching reason from `ReserveExceeded` (`H5`) to `AllocatorPressure` (`H6`).
+  4. `overlapping_hold_release_both_orders_and_full_send`: runs both release orders (`H1` first with the §6.2 Draft v5 `H3` at `TXG 6 >= freeing_txg 5` skip-forward check, and `H2` first verifying shared block demotion into `H1` retaining `freeing_txg = 5` while `H2`-only block drains immediately), verifies `send_full` on whichever hold remains, and drains cleanly with zero leaked blocks.
+  5. `drain_under_chain_of_overlapping_holds_and_crash_restart`: runs a 10-generation chain of overlapping holds verifying immediate drain of each prior generation (`max_retained_after_release == 0`, no starvation / permanent pinning) and `send_full` verification on each surviving hold; then simulates `SimBlockDev::crash_power_loss()` across two active holds retaining Rule 2 freed blocks, verifying `drop_all_with_revokes()` emits `SnapRevokeReason::Restart` oldest-to-newest with monotonic `hold_id`s and `Pool::open` recovers 100% of `on_disk_free` blocks into `allocatable` with intact live data.
+  6. `post_delete_hold_reserve_check_catches_rule2_overflow`: reconciles the `FS16` handoff note — verifies `Pool::delete_snapshot` itself does not revoke holds, and calling `SendHoldTable::enforce_hold_reserve` immediately after Rule 2 deletion catches overflow caused by newly held Rule 2 blocks (both single-hold revocation and two-hold oldest-first revocation keeping `H_b` intact and `send_full`-verified).
+- **No bugs found in `snapfs-core`.** Notes for `FS34` and `FS41`:
+  - `Pool` does not expose `&mut PoolAllocator` or `commit_txg_with_holds` / `enforce_hold_reserve` wrappers directly; `hold_sequences.rs` bridges `Pool::commit_txg` and `SendHoldTable::{enforce_hold_reserve, reclaim_for_allocation, prepare_write}` by routing against a cloned shadow `PoolAllocator`, replaying newly-allocatable blocks via `Pool::drain_deferred_frees`, and asserting `pool.allocator() == &shadow` after every call. `FS34` can reuse `RingGuardIo` / `verify_send_full_matches` / `route_commit_freed_through_holds` patterns for its checkpoint acceptance tests.
+  - `FS41` can mirror these exact sequences (Draft v4 `90 -> 95 -> 100 -> 105 -> 106`, Draft v5 `H3.txg >= freeing_txg` skip-forward, overlapping release demotion, and oldest-to-newest revocation under non-durable `DeferredFree`) in `verify/verus/snapfs_block_conservation.rs`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --locked -p snapfs-sim`
 
 ## FS33
 
