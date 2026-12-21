@@ -16,6 +16,7 @@ pub mod identity;
 pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
+pub mod packfile;
 pub mod poll_sleep;
 pub mod runtime;
 pub mod upstream_blk;
@@ -83,6 +84,17 @@ pub use net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use packfile::{
+    chunk_nonce, derive_pack_key, encode_chunk_aad, hkdf_expand, hkdf_extract, Aes256Gcm,
+    CompressionKind, ExtentKey, PackId, PackIdRegistry, PackIndex, PackIndexEntry, PackIndexPack,
+    PackKey, PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId,
+    WrittenExtent, AES256_KEY_LEN, EXTENT_HEADER_LEN, GCM_BLOCK_LEN, GCM_NONCE_LEN, GCM_TAG_LEN,
+    MAX_EXTENT_KEY_LEN, MAX_INDEX_ENTRIES, MAX_TENANT_ID_LEN, PACKFILE_CHUNK_OVERHEAD,
+    PACKFILE_CHUNK_SIZE, PACKFILE_DEK_LEN, PACKFILE_FOOTER_LEN, PACKFILE_FOOTER_MAGIC,
+    PACKFILE_MAGIC, PACKFILE_MAX_BYTES, PACKFILE_MAX_EXTENT_BYTES, PACKFILE_VERSION,
+    PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN, PACK_INDEX_FOOTER_MAGIC,
+    PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
+};
 pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
     FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,

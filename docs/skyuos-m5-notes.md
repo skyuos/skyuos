@@ -29,7 +29,30 @@ _Pending._
 
 ## CK04
 
-_Pending._
+- Branch: `gemini/CK04-packfile-format`
+- Scope:
+  - `crates/partition0-io/Cargo.toml`: Added only `lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }` (already in `Cargo.lock` via `snapfs-core`; `Cargo.lock` gains strictly 1 dependency edge under `partition0-io`). Reused existing `aes 0.9`, `sha2 0.11`, `blake3 1`, `zeroize 1`, and `ckpt-types` — zero duplicate crypto crates.
+  - `crates/partition0-io/src/packfile.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`, zero `unsafe`):
+    - **HKDF-SHA256 (RFC 5869):** `hkdf_extract`, `hkdf_expand`, and `derive_pack_key(tenant_dek, tenant_id, pack_id)` returning zeroizing, `Debug`-redacted `PackKey`. Intermediate PRK/OKM/HMAC buffers are zeroized; rejects all-zero DEKs and zero `PackId`s. Verified against RFC 5869 Test Cases 1, 2, and 3.
+    - **AES-256-GCM (NIST SP 800-38D / RFC 5116):** `Aes256Gcm` over `aes::Aes256Enc` (`aes 0.9`) with branchless bitwise `GF(2^128)` `GHASH` (`R = 0xe100...0000`, zero secret-dependent tables/branches), 96-bit nonces (`chunk_nonce(chunk_index)` = `[0u8; 8] || chunk_index_le`), constant-time 128-bit tag verification (XOR-OR accumulate) performed before decryption, and buffer zeroization on tag failure (`PackfileError::AuthFailed`). Verified against NIST SP 800-38D Cases 13–16 plus AAD-only vector.
+    - **Packfile wire format (`PackfileWriter` / `PackfileReader`):**
+      - Capped at `PACKFILE_MAX_BYTES = 16 * 1024 * 1024` (16 MiB wire size).
+      - Plaintext chunk size `PACKFILE_CHUNK_SIZE = 65_536` (64 KiB); streaming writer stages at most 1 chunk of plaintext in memory before encrypting.
+      - Header: `SKYUPK01` (8 B) | `version: u32` (1) | `tenant_id_len: u32` | `tenant_id` (1..=255 UTF-8, no NUL) | `pack_id: [u8; 16]` (nonzero) | `chunk_size: u32` (65_536) | `chunk_count: u32` | `stream_len: u64`.
+      - Chunk frame `i`: `chunk_index: u32` (`== i`) | `plain_len: u32` | `ciphertext` | `tag: [u8; 16]`.
+      - Footer (40 B): `SKYUPKE1` (8 B) | `blake3_256: [u8; 32]` over all preceding bytes.
+      - Extent record inside decrypted stream: `compression: u8` (`0` raw / `1` LZ4) | `raw_len: u32` | `stored_len: u32` | `payload`. LZ4 is used only when it strictly shrinks; decompression pre-allocates exactly `raw_len` (capped at `PACKFILE_MAX_EXTENT_BYTES`) to block LZ4 bombs.
+    - **Canonical chunk AAD (`encode_chunk_aad`):** `b"skyuos/pack-chunk-aad/v1" || u32_le(tenant_id.len()) || tenant_id || pack_id || u32_le(chunk_index)`.
+    - **Index object (`PackIndex`):** Single-tenant deterministic LE wire format (`SKYUIX01` / `SKYUIXE1` + `BLAKE3-256` footer) mapping sorted `ExtentKey`s to `(pack_id, offset, compressed_len, raw_len, compression, chunk_start, chunk_count, blake3_256)` alongside sorted unique `PackIndexPack` records (`pack_id`, `ckpt_types::ObjectRef`, `stream_len`, `chunk_count`). Enforces tenant match, `MAX_PACKS`, `MAX_INDEX_ENTRIES`, unique pack IDs/object keys/extent keys, exact chunk ranges, bounds, canonical sort order, and non-overlapping spans per pack.
+    - **`PackIdRegistry`:** Helper tracking claimed nonzero 128-bit `PackId`s to prevent reuse across writers.
+  - `crates/partition0-io/src/lib.rs`: Exports `packfile` and re-exports its public API.
+- `CK05` / `CK06` handoff notes:
+  - Generate each nonzero 128-bit `PackId` from a CSPRNG / `EntropySource` (never derived from plaintext) and register it in `PackIdRegistry`.
+  - When `PackfileWriter::append_extent` returns `Err(PackfileError::PackfileFull)`, writer state is untouched: call `finish()` to seal the packfile (`PackfileSealResult`), register `sealed.index_pack(key)?` in `PackIndex`, and open a new writer with a fresh `PackId`.
+  - Upload packfiles first, then `index.encode_with_ref(idx_key)?`, then the `CheckpointManifest` referencing the same `ObjectRef`s (`CK06`).
+  - On restore (`CK09`), open via `PackIndex::decode(bytes, &tenant_id)` and `PackfileReader::open_verified(pack_bytes, &tenant_id, &dek, &pack.object_ref)` so whole-object digests are checked before parsing; `read_extent` decrypts only the chunk(s) in `entry.chunk_range()` and verifies the embedded extent header and uncompressed `BLAKE3-256`.
+  - `PackfileWriter::finish(self)` consumes the writer to prevent accidental reuse of a `(pack_key, nonce)` pair.
+  - Note: `derive_pack_key` derives `HKDF-SHA256(salt = "skyuos/pack/v1", ikm = tenant_dek, info = "skyuos/pack/v1" || pack_id || u32_le(tenant_id.len()) || tenant_id)` so even accidental DEK or pack ID collisions across tenants produce distinct keys.
 
 ## CK05
 
