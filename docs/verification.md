@@ -47,6 +47,7 @@ Currently included checks and proofs:
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
   - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
+  - `partition0-io` (`IO40` device-side split-ring, `need_event`, `VirtioBlkReqHdr`/`VolumeExtent`, `VirtioNetHdr`, GSO/IPv4/TCP/MSS clamping, and RFC 1624 harnesses in [`crates/partition0-io/src/device_ring_kani.rs`](../crates/partition0-io/src/device_ring_kani.rs) and [`crates/partition0-io/src/net_backend_kani.rs`](../crates/partition0-io/src/net_backend_kani.rs))
 
 ## Adding New Proofs and Harnesses
 

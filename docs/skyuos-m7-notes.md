@@ -116,7 +116,33 @@ _Pending._
 
 ## IO40
 
-_Pending._
+- Branch: `gemini/IO40-kani-fuzz-parsers`
+- Scope:
+  - `crates/partition0-io/Cargo.toml`: Added `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` matching `hv-abi`, `virtio-guest` (`VG40`), and `docs/verification.md` (zero dependency or `Cargo.lock` changes; crate stays `#![no_std]` and `#![forbid(unsafe_code)]`).
+  - `crates/partition0-io/src/device_ring.rs` & `crates/partition0-io/src/net_backend.rs`: Wired `#[cfg(kani)] #[path = "..."] mod kani_proofs;` (3 lines each; production code untouched — no bugs found in `partition0-io`).
+  - `crates/partition0-io/src/device_ring_kani.rs` (9 bounded Kani harnesses with zero-`unsafe` `#![no_std]` `KaniArena` asserting strict metadata bounds and alignment on every DMA access):
+    - `proof_need_event_wrapping_arithmetic`: 0 / 47 failed — `need_event` panic-free wrapping arithmetic equals modular half-open interval `event_idx - old_idx < new_idx - old_idx`; slot masking matches `% 256`.
+    - `proof_ranges_overlap_symmetry_and_exactness`: 0 / 19 failed — `ranges_overlap` symmetry and point-containment exactness.
+    - `proof_raw_desc_decode_and_validate_safety`: 0 / 386 failed — 16-byte LE round-trip and strict rejection of indirect/unknown flags, zero length, address overflow, OOB spans, and out-of-range `next`.
+    - `proof_device_split_ring_new_layout_validation`: 0 / 171 failed — `DeviceSplitRing::{new, from_regions}` reject `partition_id == 0`, bad event masks, unaligned/overflowing ring slots, and empty/overlapping/OOB data regions.
+    - `proof_desc_bitmap_operations`: 0 / 46 failed — safe out-of-range `contains` and isolated `insert`/`remove`.
+    - `proof_pop_avail_hostile_indices_and_single_desc`: 0 / 1124 failed (7 unreachable) — arbitrary wrapping `avail.idx`/`last_avail_idx`/`head`/descriptor bytes, no panics/OOB/invalid acceptance, exact `InvalidAvailIndex` and `MalformedChain` drop semantics.
+    - `proof_pop_avail_chain_cycle_and_alias_rejection`: 0 / 1149 failed (4 unreachable) — symbolic 3-descriptor arena rejecting self/multi-node cycles and in-flight descriptor aliasing with zero partial mutation, plus clean full-chain release on `complete_used_deferred`.
+    - `proof_complete_used_wrap_and_saturation`: 0 / 857 failed (3 unreachable) — rejects non-in-flight heads, wraps `used.idx`, saturates `unchecked_used_publications` at `65_536`, and forces `should_notify_used == true` once saturated.
+    - `proof_virtio_blk_hdr_and_volume_extent`: 0 / 306 failed — `VirtioBlkReqHdr` 16-byte round-trip and `VolumeExtent::{new, translate}` alignment/overflow/bounds safety.
+  - `crates/partition0-io/src/net_backend_kani.rs` (6 bounded Kani harnesses):
+    - `proof_virtio_net_hdr_encode_decode_roundtrip`: 0 / 220 failed — 12-byte LE encode/decode bijection.
+    - `proof_rfc1624_update_u16_soundness`: 0 / 15 failed — panic-free, satisfies `~HC' + m ≡ ~HC + m' (mod 0xFFFF)`, round-trips and identity modulo `{0x0000, 0xFFFF}`.
+    - `proof_validate_and_clamp_gso_tcpv4_invariants`: 0 / 675 failed — symbolic `VirtioNetHdr`, IPv4/TCP headers, and options; every accepted `GSO_TCPV4` satisfies all 4 design §7.1 checks (`hdr_len == IHL*4 + data_offset*4`, `0 < gso_size <= ext_mss`, unfragmented IPv4 TCP matching `payload.len()`, `csum_start == IHL*4 && csum_offset == 16` + `NEEDS_CSUM` on TX).
+    - `proof_validate_and_clamp_frame_short_and_arbitrary`: 0 / 654 failed (35 unreachable) — rejects `< 12` bytes with `FrameTooShort`, panic-free on arbitrary short frames.
+    - `proof_tcp_mss_option_clamping_safety`: 0 / 294 failed — up to 12 bytes of symbolic TCP options (`EOL`, `NOP`, `opt_len == 0/1`, truncated/malformed/multiple MSS, odd/even alignment); panic-free/bounded loop, rejects malformed options on SYN/SYN-ACK, leaves checksum untouched when `NEEDS_CSUM` is set, and leaves every valid MSS `<= ext_mss`.
+    - `proof_parse_tcp_hdr_len_and_validate_csum_field`: 0 / 78 failed — overflow-free across extreme `usize`/`u16` inputs.
+  - `crates/partition0-io/tests/parser_fuzz.rs`: Zero-dependency seeded PRNG fuzz/property suite (**6 tests, `< 1s` debug runtime**) covering `VirtioNetHdr` round-trips (5,000 iters), `rfc1624_update_u16` vs full checksum (10,000 iters), arbitrary and mutated `validate_and_clamp_frame`/`packet` (20,000 iters incl. `hdr_len`, `gso_size`, checksum offsets, fragmented IPv4, TCP `data_offset`/SYN/MSS options incl. `opt_len == 0`, odd/even alignments, multiple MSS options, full TCP/IPv4 checksum verification), targeted boundary sweeps, malformed `DeviceSplitRing` chains + `need_event` wrap checks (5,000 iters), and `VirtioNetBackend` TX/RX zero-descriptor-leak fuzzing (1,000 iters).
+  - `scripts/run-kani.sh` & `docs/verification.md`: Added `"partition0-io"` to `KANI_PACKAGES` and documented `IO40` harnesses.
+- Verification (`Kani Rust Verifier 0.68.0`, `CBMC 6.11.0`, `CARGO_BUILD_JOBS=2`):
+  - `cargo kani -p partition0-io --output-format terse`: **15 / 15 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures** (~7 min total CBMC time; heaviest harnesses are `proof_tcp_mss_option_clamping_safety`, `proof_pop_avail_chain_cycle_and_alias_rejection`, and `proof_validate_and_clamp_gso_tcpv4_invariants`).
+  - `git diff origin/main -- Cargo.lock`: empty.
+  - **Note for CI/reviewers:** `device_ring_kani.rs` verifies `pop_avail_into` up to 3-descriptor chains (covering self/2-/3-cycles and aliasing) and `net_backend_kani.rs` verifies symbolic packets up to 48 bytes (and `clamp_tcp_mss_in_place` up to 32 bytes / 12 option bytes) to keep CBMC runtime bounded; larger lengths/chains are exercised by `parser_fuzz.rs`.
 
 ## IO41
 

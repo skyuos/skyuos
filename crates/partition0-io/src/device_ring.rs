@@ -2041,3 +2041,7 @@ mod tests {
         assert_eq!(dev.last_used_notified(), 0);
     }
 }
+
+#[cfg(kani)]
+#[path = "device_ring_kani.rs"]
+mod kani_proofs;
