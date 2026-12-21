@@ -120,7 +120,35 @@ _Pending._
 
 ## IO41
 
-_Pending._
+- Branch: `gemini/IO41-model-check-sleep`
+- Scope:
+  - `crates/partition0-io/tests/sleep_model_check.rs`: Standalone `#![forbid(unsafe_code)]`, zero-external-dependency deterministic explicit-state BFS model checker (**2.58s** debug wall clock; zero `Cargo.toml` / `Cargo.lock` / production-code edits) complementing `VG41`'s one-shot Verus proof with multi-worker, multi-agent, repeated-cycle, bidirectional, and live production-type checks (design §7.1, §9):
+    - **Cross-crate `need_event` equivalence:** Confirms `partition0_io::need_event(new, old, ev)` and `virtio_guest::need_event(ev, new, old)` agree identically with the model across `{0, 1, 2, 255, 256, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF}` (noting reversed argument order).
+    - **2W × 4A sleep protocol (`W0`: `A0, A1`; `W1`: `A2, A3`, SC, wrap `0xFFFF -> 0x0000` with stale `avail_event = 0x0004`, re-looping across sleep/wake):** **48,816 states**, **157,086 transitions**, 2 terminal states, max BFS queue 1,936 (**1.07s**) — 0 lost doorbells, 0 deadlocks.
+    - **1W × 2A store-buffered sleep protocol (PSO-sound over-approximation of x86-TSO with nondeterministic flushes for `avail.idx`, `used.avail_event`, `poll_active`, and `pending_events`):**
+      - Both co-tenant agents active across wrap: **9,492 states**, **32,674 transitions**, 1 terminal state, max queue 612 (**136ms**) — 0 lost doorbells, 0 deadlocks.
+      - Two sequential publishes per cycle on `A0` (`0xFFFF -> 0x0000 -> 0x0001`) with `A1` attached: **1,771 states**, **4,827 transitions**, 1 terminal state, max queue 88 (**19.1ms**) — 0 lost doorbells, 0 deadlocks.
+    - **Symmetric 2-queue `used_event` mirror (`IO02` + `VG02`, store-buffered, wrap `0xFFFF -> 0x0000` with stale `used_event = 0x0004`, `EV_VIRTIO_BLK` + `EV_VIRTIO_NET`):** **1,796 states**, **5,159 transitions**, 1 terminal state, max queue 162 (**20.8ms**) — 0 lost completions, 0 deadlocks.
+    - **Pure `DmaNotify` ↔ `PollOrHalt` store-buffered model (`HV16` + `IO03`, no accompanying ring `avail.idx` recheck):** **31 states**, **55 transitions**, 2 terminal states (**0.10ms**) — 0 lost doorbells.
+    - **Coupled bidirectional end-to-end handshake (request + completion + sleep + halt):**
+      - 1W store-buffered: **1,230 states**, **2,771 transitions**, 4 terminal states, max queue 77 (**8.3ms**) — 0 lost doorbells, 0 lost completions, 0 deadlocks.
+      - 2W SC (with exact worker-permutation symmetry reduction, folding Ring-0 `DmaNotify`): **135,981 states**, **466,146 transitions**, 10 terminal states, max queue 7,276 (**2.57s**) — 0 lost doorbells, 0 lost completions, 0 deadlocks.
+    - **Negative mutants (all caught with concrete counterexample traces):**
+      - Doorbell / routing (`sleep_model`): `SharedPollActive` (23,271 states — the exact §7.1 bug), `MisroutedDoorbell` (937), `MissingWorkerFence` (430), `MissingGuestPublishFence` (301), `SkipArmAvailEvent` (72), `SkipRecheckRing1` (94).
+      - Pure `DmaNotify` ↔ `PollOrHalt`: `MissingDmaNotifyFence` (45 states), `MissingWorkerFence` (44), `LatePendingClear` (33).
+      - Completion / `used_event` mirror: `MissingAgentUsedFence` (235), `MissingWorkerUsedFence` (155), `SkipArmUsedEvent` (75), `SkipRecheckSecondQueue` (111), `LateAgentPendingClear` (127).
+      - **Honest masking finding:** On the `avail.idx`-protected ring path, a *single* `MissingDmaNotifyFence` (615 states) or `LatePendingEventsClear` (441 states) mutant is masked by Step 4's `avail.idx` recheck because `avail.idx` is already fenced and visible before `DmaNotify` begins; both bugs immediately lose non-ring doorbells (e.g. `EV_SNAP_DOORBELL` / `wake_pending()`), proven by the standalone pure `DmaNotify` ↔ `PollOrHalt` model.
+    - **Production-type stress & saturation checks (`WorkerContext`, `WorkerPoller`, `DeviceSplitRing`, `SplitRing`, `MockP0Frame`, `P0FrameEventInjector`, `notify_worker_if_sleeping`):**
+      - 4,000-step deterministic (`XorShift64`) multi-worker / 4-agent stress with cross-worker `UnassignedPartition` rejection, coalesced batches, spurious wakeups, hot-window boundary steps, and mid-fence request/completion injections: **1,199 requests** (`302` / `297` / `314` / `286`), **88** doorbells sent / **916** suppressed, **192** completions notified / **1,003** suppressed, **0 lost doorbells**, **0 lost completions**, **0 leaked descriptors** (`free_count == 256`, `num_in_flight == 0`).
+      - Full `65,536`-wrap saturation boundary test confirms both `VG02` (`unchecked_avail_pushes`) and `IO02` (`unchecked_used_publications`) force a wakeup check across wrap-to-`0` and suppress on follow-up idle checks.
+  - `docs/verification.md`: Added a 1-item model-checking entry under included checks.
+- Explicit scope limits:
+  - Abstract explicit-state models correspond to `IO03`/`IO02`/`VG02` by inspection (not refined directly from Rust AST).
+  - `2W × 4A` sleep and `2W` bidir run under SC; store-buffered (PSO-like) interleavings are exhaustively checked on `1W × 2A` sleep, `2Q` `used_event`, pure `DmaNotify` ↔ `PollOrHalt`, and `1W` bidirectional models.
+  - In `2W × 4A`, `A1`/`A3` stay attached to the arm/recheck loops while `A0`/`A2` publish across wrap (all-four active publishing with store buffers is covered by `1W × 2A` `[1, 1]` and the 4,000-step live harness).
+  - Models safety and deadlock freedom at bounded request budgets (1–2 publishes per agent per run), not unbounded starvation freedom under adversarial traffic.
+- Verification (`CARGO_BUILD_JOBS=2`):
+  - `cargo test --locked -p partition0-io --test sleep_model_check`: **10 passed, 0 failed** in **2.58s**.
 
 ## IO42
 
