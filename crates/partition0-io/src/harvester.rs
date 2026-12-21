@@ -1060,6 +1060,11 @@ impl<K: VolumeKeyTable, S: UntypedSliceOps> UpstreamBlkTarget for SweepCollector
                 {
                     return Err(UpstreamResult::IoError);
                 }
+                // Requests larger than total staging capacity can never fit;
+                // reject synchronously without heap-allocating plaintext carryover.
+                if len_usize > self.staging_alloc.capacity {
+                    return Err(UpstreamResult::IoError);
+                }
 
                 // Backpressure: if a multi-block write doesn't fit right now, copy-once
                 // into private carryover rather than returning a spurious guest IOERR.
@@ -1172,6 +1177,9 @@ impl<K: VolumeKeyTable, S: UntypedSliceOps> UpstreamBlkTarget for SweepCollector
                 if !guest_sector.is_multiple_of(VIRTIO_BLK_SECTORS_PER_BLOCK)
                     || extent.translate(guest_sector, sector_count) != Ok(location)
                 {
+                    return Err(UpstreamResult::IoError);
+                }
+                if len_usize > self.staging_alloc.capacity {
                     return Err(UpstreamResult::IoError);
                 }
 
@@ -1655,6 +1663,10 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     /// Releases bounce-staging ranges quarantined for `device_id` back to the
     /// free list after the caller/hypervisor confirms the upstream device is
     /// quiesced (no DMA in flight).
+    ///
+    /// Note: if quarantined staging for any device is never quiesced, a later
+    /// change to the bounce-staging range will permanently fail with
+    /// [`HarvesterError::StagingMismatch`].
     pub fn mark_device_quiesced(
         &mut self,
         device_id: u16,
@@ -1768,8 +1780,8 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         gen.unwrap_or_else(|| self.partition_generation(waiter.agent_id))
     }
 
-    fn carryover_has_write_for_device(&self, device_id: u16) -> bool {
-        self.carryover_ops.values().any(|queue| {
+    fn carryover_has_write_for_partition(&self, partition_id: u16, device_id: u16) -> bool {
+        self.carryover_ops.get(&partition_id).is_some_and(|queue| {
             queue.iter().any(|op| {
                 matches!(
                     op,
@@ -1779,6 +1791,22 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 )
             })
         })
+    }
+
+    fn record_quarantined_backend(
+        &mut self,
+        partition_id: u16,
+        error: BlkBackendError,
+        report: &mut SweepReport,
+    ) {
+        if self
+            .quarantined_partitions
+            .insert(partition_id, error)
+            .is_none()
+        {
+            self.stats.quarantined_backends = self.stats.quarantined_backends.saturating_add(1);
+        }
+        report.backend_errors.push((partition_id, error));
     }
 
     fn enqueue_notification(&mut self, partition_id: u16, event_mask: u32) {
@@ -2153,6 +2181,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             let pending = core::mem::take(&mut self.deferred_completions);
             match self.deliver_completions(frame, backends, pending) {
                 Ok(n) => report.guest_completions += n,
+                Err(HarvesterError::Backend {
+                    partition_id,
+                    error,
+                }) => {
+                    self.record_quarantined_backend(partition_id, error, &mut report);
+                    let _ = self.flush_notifications(frame);
+                }
                 Err(err) => {
                     let _ = self.flush_notifications(frame);
                     return Err(err);
@@ -2222,6 +2257,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         if !guest_comps.is_empty() {
             match self.deliver_completions(frame, backends, guest_comps) {
                 Ok(n) => report.guest_completions += n,
+                Err(HarvesterError::Backend {
+                    partition_id,
+                    error,
+                }) => {
+                    self.record_quarantined_backend(partition_id, error, &mut report);
+                    let _ = self.flush_notifications(frame);
+                }
                 Err(err) => {
                     let _ = self.flush_notifications(frame);
                     return Err(err);
@@ -2230,34 +2272,6 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         }
 
         // Compute current per-device descriptor headroom and per-agent usage.
-        let active_agents = backends.len().max(1);
-        let staging_quota = self
-            .config
-            .per_agent_staging_quota
-            .unwrap_or_else(|| {
-                ((self.staging_alloc.capacity / active_agents) / VIRTIO_BLK_BLOCK_SIZE)
-                    * VIRTIO_BLK_BLOCK_SIZE
-            })
-            .max(VIRTIO_BLK_BLOCK_SIZE);
-        let mut device_free_descs: BTreeMap<u16, usize> = BTreeMap::new();
-        let mut max_device_descs = 1usize;
-        for (&dev_id, slot) in &self.devices {
-            let max_d = slot.driver.config().max_in_flight_descs;
-            max_device_descs = max_device_descs.max(max_d);
-            let tracked = slot.driver.pending_submit_count() + slot.driver.in_flight_desc_count();
-            let pending_here: usize = self
-                .pending_device_ops
-                .get(&dev_id)
-                .map(|items| items.iter().map(PlannedBatchItem::desc_count).sum())
-                .unwrap_or(0);
-            device_free_descs.insert(dev_id, max_d.saturating_sub(tracked + pending_here));
-        }
-        let desc_quota = self
-            .config
-            .per_agent_desc_quota
-            .unwrap_or(max_device_descs / active_agents)
-            .max(1);
-
         let mut agent_staging_used: BTreeMap<u16, usize> = BTreeMap::new();
         let mut agent_descs_used: BTreeMap<u16, usize> = BTreeMap::new();
         for op in self.in_flight_ops.values() {
@@ -2292,6 +2306,50 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 }
             }
         }
+
+        // Work-conserving fair share: divide only among non-quarantined agents
+        // with pending, carryover, or in-flight work so a lone busy agent uses 100%.
+        let active_agents = backends
+            .iter()
+            .filter(|b| {
+                let pid = b.partition_id();
+                if self.quarantined_partitions.contains_key(&pid) {
+                    return false;
+                }
+                agent_descs_used.contains_key(&pid)
+                    || self.carryover_ops.get(&pid).is_some_and(|q| !q.is_empty())
+                    || frame
+                        .agent_arena(pid)
+                        .is_some_and(|arena| b.has_pending_avail(arena).unwrap_or(false))
+            })
+            .count()
+            .max(1);
+        let staging_quota = self
+            .config
+            .per_agent_staging_quota
+            .unwrap_or_else(|| {
+                ((self.staging_alloc.capacity / active_agents) / VIRTIO_BLK_BLOCK_SIZE)
+                    * VIRTIO_BLK_BLOCK_SIZE
+            })
+            .max(VIRTIO_BLK_BLOCK_SIZE);
+        let mut device_free_descs: BTreeMap<u16, usize> = BTreeMap::new();
+        let mut max_device_descs = 1usize;
+        for (&dev_id, slot) in &self.devices {
+            let max_d = slot.driver.config().max_in_flight_descs;
+            max_device_descs = max_device_descs.max(max_d);
+            let tracked = slot.driver.pending_submit_count() + slot.driver.in_flight_desc_count();
+            let pending_here: usize = self
+                .pending_device_ops
+                .get(&dev_id)
+                .map(|items| items.iter().map(PlannedBatchItem::desc_count).sum())
+                .unwrap_or(0);
+            device_free_descs.insert(dev_id, max_d.saturating_sub(tracked + pending_here));
+        }
+        let desc_quota = self
+            .config
+            .per_agent_desc_quota
+            .unwrap_or(max_device_descs / active_agents)
+            .max(1);
 
         // Step 4: Drain carryover ops and pending requests across healthy agents
         // in rotated round-robin order.
@@ -2328,6 +2386,16 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                             *len as usize
                         }
                     };
+                    if len_usize > self.staging_alloc.capacity {
+                        carryover_failures.push(DeferredCompletion {
+                            partition_id: op.partition_id(),
+                            partition_gen: op.partition_gen(),
+                            guest_handle: op.guest_handle(),
+                            result: UpstreamResult::IoError,
+                            read_data: None,
+                        });
+                        continue;
+                    }
                     if dev_free == 0 || self.staging_alloc.largest_free_block() < len_usize {
                         queue.push_front(op);
                         agent_has_carryover = true;
@@ -2434,6 +2502,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                                 );
                                 self.record_wipe(wipe);
                                 let _ = self.staging_alloc.free(staging_offset, len_usize);
+                                carryover_failures.push(DeferredCompletion {
+                                    partition_id,
+                                    partition_gen,
+                                    guest_handle,
+                                    result: UpstreamResult::IoError,
+                                    read_data: None,
+                                });
                                 if let Some(err) = maybe_err {
                                     if matches!(
                                         err,
@@ -2445,13 +2520,6 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                                         break;
                                     }
                                 }
-                                carryover_failures.push(DeferredCompletion {
-                                    partition_id,
-                                    partition_gen,
-                                    guest_handle,
-                                    result: UpstreamResult::IoError,
-                                    read_data: None,
-                                });
                                 continue;
                             }
                             *agent_staging_used.entry(partition_id).or_insert(0) += len_usize;
@@ -2644,7 +2712,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 frame,
                 backends,
                 crypto_err,
-                Vec::new(),
+                carryover_failures,
                 core::iter::empty(),
                 device_ops,
                 device_flushes,
@@ -2682,6 +2750,9 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         for device_id in active_dev_ids {
             let max_sg = {
                 let Some(slot) = self.devices.get(&device_id) else {
+                    if !submit_failures.is_empty() {
+                        let _ = self.deliver_completions(frame, backends, submit_failures);
+                    }
                     self.abort_unsubmitted_sweep_ops(frame, backends, device_ops, device_flushes);
                     let _ = self.flush_notifications(frame);
                     return Err(HarvesterError::UnknownDevice { device_id });
@@ -2773,21 +2844,24 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
 
         let flush_dev_ids: Vec<u16> = self.pending_flushes.keys().copied().collect();
         for device_id in flush_dev_ids {
-            let blocked_by_deferred_writes = self
+            let device_has_pending_writes = self
                 .pending_device_ops
                 .get(&device_id)
-                .is_some_and(|v| !v.is_empty())
-                || self.carryover_has_write_for_device(device_id);
-            if blocked_by_deferred_writes {
-                report.backpressure_deferrals += 1;
-                self.stats.backpressure_deferrals =
-                    self.stats.backpressure_deferrals.saturating_add(1);
-                continue;
-            }
+                .is_some_and(|v| !v.is_empty());
             let Some(flushes) = self.pending_flushes.remove(&device_id) else {
                 continue;
             };
+            let mut deferred = VecDeque::new();
             for fl in flushes {
+                let blocked_by_own_carryover =
+                    self.carryover_has_write_for_partition(fl.partition_id, device_id);
+                if device_has_pending_writes || blocked_by_own_carryover {
+                    deferred.push_back(fl);
+                    report.backpressure_deferrals += 1;
+                    self.stats.backpressure_deferrals =
+                        self.stats.backpressure_deferrals.saturating_add(1);
+                    continue;
+                }
                 let waiter = FlushWaiter::new(fl.partition_id, fl.guest_handle);
                 let enq_ok = self
                     .devices
@@ -2812,6 +2886,9 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                         read_data: None,
                     });
                 }
+            }
+            if !deferred.is_empty() {
+                self.pending_flushes.insert(device_id, deferred);
             }
         }
 
@@ -2866,6 +2943,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         if !submit_failures.is_empty() {
             match self.deliver_completions(frame, backends, submit_failures) {
                 Ok(n) => report.guest_completions += n,
+                Err(HarvesterError::Backend {
+                    partition_id,
+                    error,
+                }) => {
+                    self.record_quarantined_backend(partition_id, error, &mut report);
+                    let _ = self.flush_notifications(frame);
+                }
                 Err(err) => {
                     let _ = self.flush_notifications(frame);
                     return Err(err);
@@ -3009,7 +3093,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         for (&req_id, item) in req_ids.iter().zip(items) {
             match item {
                 PlannedBatchItem::CoalescedWrite { members, .. } => {
-                    let _ = slot.flush_group.track_write(req_id);
+                    // `UpstreamBlkDriver` issues strictly monotonic `req_id`s, so
+                    // `track_write` only errors if the device's flush group is
+                    // already failed (in which case upstream completion fails it).
+                    debug_assert!(
+                        slot.flush_group.track_write(req_id).is_ok()
+                            || matches!(slot.driver.state(), DeviceState::Failed(_))
+                    );
                     self.in_flight_ops
                         .insert((device_id, req_id), InFlightOp::Write { members });
                 }
@@ -4999,16 +5089,15 @@ mod tests {
         // Reset partition 1's backend so its completion returns UnknownHandle.
         backends[0].reset();
 
-        let err = harvester
+        let report = harvester
             .harvest_sweep(&mut ctx, &mut frame, &mut backends)
-            .expect_err("partition 1 backend error must be surfaced");
-        assert!(matches!(
-            err,
-            HarvesterError::Backend {
-                partition_id: 1,
-                error: BlkBackendError::UnknownHandle(_),
-            }
-        ));
+            .expect("completion error on partition 1 must quarantine it and continue sweep");
+        assert!(harvester.is_partition_quarantined(1));
+        assert!(!harvester.is_partition_quarantined(2));
+        assert!(report
+            .backend_errors
+            .iter()
+            .any(|(pid, err)| { *pid == 1 && matches!(err, BlkBackendError::UnknownHandle(_)) }));
 
         // Healthy partition 2 MUST still receive its completion and notification!
         assert_eq!(
@@ -5651,21 +5740,37 @@ mod tests {
             .unwrap();
         assert_eq!(h3.carryover_op_count(), 1);
 
-        // Sweep 3: Agent 2 submits a Flush on the SAME device 0 while Agent 1's write
-        // is already in carryover_ops -> MUST defer behind Agent 1's carryover write.
-        let (hf_wait, sf_wait) = gc2.submit_flush(&c2);
+        // Sweep 3: Seed Agent 1's own Flush into pending_flushes while Agent 1's
+        // 8 KiB write is in carryover_ops; Agent 2 submits a Flush on the SAME device.
+        // Agent 1's Flush MUST defer behind its own carryover write, while Agent 2's
+        // Flush proceeds immediately without being blocked by Agent 1.
+        let gen1 = h3.partition_generation(1);
+        h3.pending_flushes
+            .entry(0)
+            .or_default()
+            .push_back(PendingFlush {
+                partition_id: 1,
+                partition_gen: gen1,
+                guest_handle: UpstreamHandle(999),
+            });
+        let (hf_other, sf_other) = gc2.submit_flush(&c2);
         let r2 = h3
             .harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
             .unwrap();
         assert_eq!(
-            r2.upstream_flushes_issued, 0,
-            "flush must wait behind carryover write"
+            r2.upstream_flushes_issued, 1,
+            "agent 2 flush must NOT be blocked by agent 1 carryover write"
         );
-        assert!(h3.pending_flushes.contains_key(&0));
-        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+        assert!(
+            h3.pending_flushes
+                .get(&0)
+                .is_some_and(|q| q.len() == 1 && q[0].partition_id == 1),
+            "agent 1 flush must remain deferred behind agent 1 carryover write"
+        );
+        let d_fl_other = frame3.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame3, d_fl_other);
 
-        // Complete hold read -> Sweep 4 promotes & submits Agent 1's 8 KiB write and enqueues Flush
-        // behind it (still 0 upstream FLUSHes issued).
+        // Complete hold read + Agent 2 flush -> Sweep 4 promotes & submits Agent 1's 8 KiB write.
         complete_ok(&mut frame3, dr_hold);
         let r3 = h3
             .harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
@@ -5678,9 +5783,12 @@ mod tests {
             gc1.pop_used_status(&c1, sr_hold),
             Some((hr_hold, 4097, VIRTIO_BLK_S_OK))
         );
-        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+        assert_eq!(
+            gc2.pop_used_status(&c2, sf_other),
+            Some((hf_other, 1, VIRTIO_BLK_S_OK))
+        );
 
-        // Complete Agent 1's 8 KiB write -> Sweep 5 issues exactly 1 upstream FLUSH.
+        // Complete Agent 1's 8 KiB write -> Sweep 5 issues upstream FLUSH for Agent 1.
         let dw_co = frame3.submitted_bounce_io.pop().unwrap();
         complete_ok(&mut frame3, dw_co);
         let r4 = h3
@@ -5691,16 +5799,71 @@ mod tests {
             gc1.pop_used_status(&c1, sw_co),
             Some((hw_co, 1, VIRTIO_BLK_S_OK))
         );
-        assert!(gc2.pop_used_status(&c2, sf_wait).is_none());
+    }
 
-        // Complete upstream FLUSH -> Sweep 6 completes Agent 2's Flush OK.
-        let d_fl = frame3.submitted_bounce_io.pop().unwrap();
-        complete_ok(&mut frame3, d_fl);
-        h3.harvest_sweep(&mut ctx, &mut frame3, &mut backends3)
+    #[test]
+    fn oversized_write_fails_immediately_without_blocking_other_tenants() {
+        let ext1 = VolumeExtent::new(0, 0, 32).unwrap();
+        let ext2 = VolumeExtent::new(0, 32, 32).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut frame = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        // Total bounce staging is 8 KiB.
+        frame
+            .set_bounce_staging(BounceStagingRange::new(0x2000, 8192).unwrap())
+            .unwrap();
+        let a1 = frame.clone_agent_arena(1).unwrap();
+        let a2 = frame.clone_agent_arena(2).unwrap();
+        let mut backends = vec![make_backend(1, ext1), make_backend(2, ext2)];
+        let mut g1 = MockGuest::new();
+        let mut g2 = MockGuest::new();
+
+        let mut harvester = BlockHarvester::new(
+            VolumeTable::new(vec![(1, ext1), (2, ext2)]).unwrap(),
+            make_crypto(),
+            HarvesterConfig::default(),
+        )
+        .unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+
+        // Agent 1 submits an oversized 12 KiB write (> 8 KiB staging capacity).
+        // Agent 2 submits a normal 4 KiB write followed by a Flush.
+        let (hw1, sw1) = g1.submit_write(&a1, 0, &vec![0x11; 12 * 1024]);
+        let (hw2, sw2) = g2.submit_write(&a2, 0, &vec![0x22; 4096]);
+        let (hf2, sf2) = g2.submit_flush(&a2);
+
+        let r1 = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        // Agent 1 MUST fail synchronously with IOERR and NEVER enter carryover_ops.
+        assert_eq!(harvester.carryover_op_count(), 0);
+        assert_eq!(r1.sync_rejections, 1);
+        assert_eq!(
+            g1.pop_used_status(&a1, sw1),
+            Some((hw1, 1, VIRTIO_BLK_S_IOERR))
+        );
+        // Agent 2's 4 KiB write is submitted normally.
+        assert_eq!(r1.writes_staged, 1);
+        assert_eq!(r1.upstream_flushes_issued, 0);
+        let dw2 = frame.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame, dw2);
+
+        // Complete Agent 2's write -> issues upstream FLUSH -> completes both OK.
+        let r2 = harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(r2.upstream_flushes_issued, 1);
+        assert_eq!(
+            g2.pop_used_status(&a2, sw2),
+            Some((hw2, 1, VIRTIO_BLK_S_OK))
+        );
+        let d_fl = frame.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame, d_fl);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
             .unwrap();
         assert_eq!(
-            gc2.pop_used_status(&c2, sf_wait),
-            Some((hf_wait, 1, VIRTIO_BLK_S_OK))
+            g2.pop_used_status(&a2, sf2),
+            Some((hf2, 1, VIRTIO_BLK_S_OK))
         );
     }
 
