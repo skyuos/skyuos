@@ -10,6 +10,7 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod fd_table;
+pub mod file_mmap;
 pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod page_fault;
@@ -47,6 +48,11 @@ pub use fd_table::{
     FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
     O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC,
     O_WRONLY,
+};
+pub use file_mmap::{
+    compute_fault_around_window, mmap_file, munmap_file, resolve_file_page_fault, FileCacheKey,
+    FileFaultOutcome, FileMmapBacking, FilePageCache, FilePageCacheStats, MmapArgs,
+    DEFAULT_FILE_PAGE_CACHE_CAPACITY, FAULT_AROUND_PAGES, SIGBUS,
 };
 pub use file_syscalls::{
     compose_posix_mode, dir_entry_kind_to_dt, dirent64_reclen, encode_dirent64, sys_close_file,
