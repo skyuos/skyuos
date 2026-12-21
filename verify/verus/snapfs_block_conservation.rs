@@ -4,34 +4,66 @@
 //!
 //! ## Scope & Correspondence
 //!
-//! Extends the `FS40` model-level pool state (`verify/verus/snapfs_pool_model.rs`)
-//! and mirrors the pure Rust logic of:
+//! Duplicates and specializes the `FS40` model-level pool state
+//! (`verify/verus/snapfs_pool_model.rs`) rather than importing it directly
+//! (standalone single-file Verus target in `scripts/run-verus.sh`).
+//!
+//! Mirrored `snapfs-core` commit: `e6121f33f082b338f420cd4bf2fe8f90378232d6`.
+//! Mirrored constants verified by inspection against `snapfs-core`:
+//! - `UBERBLOCK_RING_SLOTS = 32` (`uberblock.rs:11`)
+//! - `DEFAULT_LOG_BLOCKS = 2048` (`uberblock.rs:14`)
+//! - `MIN_LOG_BLOCKS = 4` (`uberblock.rs:17`)
+//! - `MIN_DATA_BLOCKS = 64` (`uberblock.rs:20`)
+//! - `MAX_SNAPSHOTS = 16` (`uberblock.rs:29`)
+//! - `MAX_SEND_HOLDS = 2` (`holds.rs:37`)
+//!
+//! Partially mirrors the pure Rust logic of:
 //! - `crates/snapfs-core/src/release.rs` (`ReleaseTracker`, `SnapshotGate`,
 //!   `HoldHook`, `drain_durable`, `release_already_marked_with_hook`)
 //! - `crates/snapfs-core/src/holds.rs` (`SendHoldTable`, `MAX_SEND_HOLDS = 2`,
-//!   `release_hold`, `enforce_hold_reserve`, `reclaim_for_allocation`,
-//!   `prepare_write`, `drop_all` / `drop_all_with_revokes`)
+//!   `release_hold`, `oldest_hold_id`, `drop_all` / `drop_all_with_revokes`)
 //! - `crates/snapfs-core/src/snapshot.rs` (`prepare_snapshot_delete`,
-//!   `append_to_deadlist`, Rule 1 & Rule 2 deadlist partitioning and merge)
-//! - `crates/snapfs-core/src/txg.rs` (`Pool::commit_txg`,
-//!   `Pool::delete_snapshot*`, `Pool::release_hold`,
-//!   `Pool::drain_deferred_tracker`)
+//!   `append_to_deadlist`, Rule 1 & Rule 2 deadlist entry partitioning and merge)
+//! - `crates/snapfs-core/src/txg.rs` (`Pool::delete_snapshot*`,
+//!   `Pool::release_hold`, `Pool::drain_deferred_tracker`, and the hold-aware
+//!   release/commit boundary)
 //! - `crates/snapfs-core/src/alloc_tree.rs` (`PoolAllocator` two-set invariant)
 //! - `docs/skyuos-design.md` §6.2 (Set-Partition Invariant & Draft v4/v5
 //!   counterexamples), §6.3 (volatile send holds & revocation), and §9.
 //!
-//! Correspondence to the Rust implementation is **model-level** (by
-//! inspection, matching `HV40`, `FS40`, and `VG41`). In particular:
-//! - Cross-snapshot physical deadlist disjointness (distinct `Deadlist[S_k]`
-//!   entry sets and tree-node sets do not alias) is maintained as an explicit
-//!   inductive invariant in `PoolState::wf`, matching the runtime check in
-//!   `FS16`'s `prepare_snapshot_delete` (`O(sum |Deadlist|)`).
-//! - This file proves block-level set conservation, pairwise disjointness,
-//!   non-reuse of recovery-root / snapshot / send-hold blocks, oldest-to-newest
-//!   hold revocation safety, and zero-leak reclamation on hold release/restart.
-//!   Byte-level codec verification (`SKYUEX01`/`SKYUDL01`), four-phase commit
-//!   crash atomicity (`FS42`), and logical-digest send/recv equivalence (`FS43`)
-//!   are proved separately.
+//! ## Explicit Scope Limits
+//!
+//! - Model-level correspondence is by inspection (matching `HV40`, `FS40`, and
+//!   `VG41`). No automated refinement link binds the ghost model to Rust MIR.
+//! - Cross-snapshot physical deadlist disjointness in `PoolState::wf` covers
+//!   deadlist **entry sets only** (`map_sets_pairwise_disjoint(deadlists)`),
+//!   matching the entry-level check in `FS16`'s `prepare_snapshot_delete`.
+//!   Deadlist tree-node blocks freed by Rule 2 are not modeled separately.
+//! - `step_create_snapshot` updates `durable_on_disk.deadlists` and
+//!   `durable_on_disk.snapshots` directly and requires `at_commit_boundary()`,
+//!   whereas `Pool::create_snapshot` (`txg.rs:643`) only stages the slot until
+//!   the next commit and permits a dirty open TXG.
+//! - The real `Pool` batches frees in `pending_freed` and routes them after
+//!   barrier #2 (`txg.rs:1931-1980`), whereas this model routes each free
+//!   eagerly at the step boundary.
+//! - Old `alloc_tree` blocks go straight to `DeferredFree` with no hold hook
+//!   (`txg.rs:1931`), whereas `Step::ReleaseLiveBlock { snap_gated: false }`
+//!   consults the hold hook.
+//! - The public `Pool::commit_txg` path (`txg.rs:1140`) does not consult holds;
+//!   this model models the hold-aware release/commit path.
+//! - Hold release uses the pool's `durable_txg` to classify already-durable
+//!   blocks; `ReleaseTracker` uses its own possibly stale `durable_txg`
+//!   (`release.rs:729`), which is strictly more conservative.
+//! - Reserve/pressure stop conditions (`enforce_hold_reserve`,
+//!   `reclaim_for_allocation`, `prepare_write`) are not modeled — only
+//!   oldest-to-newest revocation order and full draining are modeled.
+//! - Not modeled: `PoolAllocator::persist` `NoSpace` and the `FS10`/`FS11`
+//!   headroom contract, `VolumeState::Failed`, deadlist tree-node blocks freed
+//!   by Rule 2, `FS05` rewind guard, byte-level codec verification
+//!   (`SKYUEX01`/`SKYUDL01`), four-phase commit crash atomicity (`FS42`), and
+//!   logical-digest `send`/`recv` equivalence (`FS43`).
+//! - `Step::RollbackAll` models failed commit/delete rollback as an identity
+//!   stutter on the abstract state (`txg.rs:1390`).
 //! - Zero `assume`, `admit`, `external_body`, or custom `axiom` items.
 
 use vstd::prelude::*;
@@ -309,6 +341,16 @@ proof fn lemma_key_image_contains_iff(blocks: Set<BlockId>, ft: Map<BlockId, Txg
     }
 }
 
+pub open spec fn insert_by_key_bucket(
+    m: Map<u64, Set<BlockId>>,
+    blocks: Set<BlockId>,
+    ft: Map<BlockId, Txg>,
+    k: u64,
+) -> Set<BlockId> {
+    let cur = if m.contains_key(k) { m[k] } else { Set::empty() };
+    cur.union(blocks.filter(|b: BlockId| ft.contains_key(b) && ft[b] == k))
+}
+
 /// Inserts each block `b ∈ blocks` into bucket `ft[b]` of `m`.
 pub open spec fn map_set_insert_by_key(
     m: Map<u64, Set<BlockId>>,
@@ -317,10 +359,7 @@ pub open spec fn map_set_insert_by_key(
 ) -> Map<u64, Set<BlockId>> {
     Map::new(
         m.dom().union(key_image(blocks, ft)),
-        |k: u64| {
-            let cur = if m.contains_key(k) { m[k] } else { Set::empty() };
-            cur.union(blocks.filter(|b: BlockId| ft.contains_key(b) && ft[b] == k))
-        },
+        |k: u64| insert_by_key_bucket(m, blocks, ft, k),
     )
 }
 
@@ -710,9 +749,11 @@ proof fn lemma_map_set_drain_le_partition(m: Map<u64, Set<BlockId>>, limit: Txg)
 // On-disk partition, snapshots, and send holds (extended from `FS40`)
 // ---------------------------------------------------------------------------
 
-/// On-disk partition of `[data_start, data_end)` into `{LiveCurrent, Deadlists, OnDiskFree}`.
+/// On-disk partition of `[data_start, data_end)` into `{LiveCurrent, Deadlists, OnDiskFree}`,
+/// together with its durable snapshot table (`S_k`).
 pub struct OnDiskPartition {
     pub tx_id: Txg,
+    pub snapshots: Seq<SnapshotInfo>,
     pub live_reachable: Set<BlockId>,
     pub deadlists: Map<u64, Set<BlockId>>,
     pub free_alloc_tree: Set<BlockId>,
@@ -748,6 +789,46 @@ impl OnDiskPartition {
             && map_sets_pairwise_disjoint(self.deadlists)
             && self.live_reachable.union(dead).union(self.free_alloc_tree) =~= data
     }
+}
+
+/// Shared well-formedness predicate for a snapshot table and its deadlists
+/// (used for both `durable_on_disk` and the working staged state).
+pub open spec fn snapshots_wf_for(
+    snapshots: Seq<SnapshotInfo>,
+    deadlists: Map<u64, Set<BlockId>>,
+    live_reachable: Set<BlockId>,
+    free_alloc_tree: Set<BlockId>,
+    birth_txg: Map<BlockId, Txg>,
+    max_txg: Txg,
+) -> bool {
+    snapshots.len() <= MAX_SNAPSHOTS
+        && (forall|j: int| 0 <= j < snapshots.len() ==>
+            1 <= (#[trigger] snapshots[j]).snap_txg
+                && snapshots[j].snap_txg <= max_txg)
+        && (forall|i: int, j: int|
+            0 <= i && i < j && j < snapshots.len() ==>
+                (#[trigger] snapshots[i]).snap_txg
+                    < (#[trigger] snapshots[j]).snap_txg)
+        && (forall|j: int| 0 <= j < snapshots.len() ==>
+            deadlists.contains_key((#[trigger] snapshots[j]).snap_txg))
+        && (forall|k: u64| #[trigger] deadlists.contains_key(k) ==>
+            exists|j: int| 0 <= j < snapshots.len()
+                && (#[trigger] snapshots[j]).snap_txg == k)
+        && (forall|k: u64, b: BlockId|
+            deadlists.contains_key(k) && #[trigger] deadlists[k].contains(b) ==>
+                birth_txg.contains_key(b)
+                    && 1 <= birth_txg[b]
+                    && birth_txg[b] <= k)
+        && (forall|j: int| 0 <= j < snapshots.len() ==>
+            (#[trigger] snapshots[j]).root_blocks.disjoint(free_alloc_tree)
+                && snapshots[j].root_blocks.subset_of(
+                    live_reachable.union(deadlist_union_from(deadlists, snapshots, j))
+                ))
+        && (forall|j: int, b: BlockId|
+            0 <= j && j < snapshots.len()
+                && #[trigger] snapshots[j].root_blocks.contains(b)
+            ==> birth_txg.contains_key(b)
+                    && birth_txg[b] <= snapshots[j].snap_txg)
 }
 
 /// Ghost descriptor for a durable user snapshot `S_k` (`FS15` / `FS16`).
@@ -1124,6 +1205,7 @@ impl PoolState {
     pub open spec fn staged_partition(self) -> OnDiskPartition {
         OnDiskPartition {
             tx_id: self.curr_txg,
+            snapshots: self.snapshots,
             live_reachable: self.live_reachable,
             deadlists: self.deadlists,
             free_alloc_tree: self.free_alloc_tree,
@@ -1239,27 +1321,35 @@ impl PoolState {
                         && self.birth_txg[b] <= self.snapshots[j].snap_txg)
     }
 
-    /// Safety invariant for recovery root `R_d` and all active send-hold roots (`FS20` / `FS21`).
+    /// Safety invariant for recovery root `R_d`, durable snapshots/deadlists,
+    /// and all active send-hold roots (`FS20` / `FS21`).
     pub open spec fn roots_safe_wf(self) -> bool {
         self.send_holds.dom().len() <= MAX_SEND_HOLDS
             // Every held bucket belongs to an active send hold
             && (forall|hid: u64| #[trigger] self.held_for_send.contains_key(hid) ==>
                 self.send_holds.contains_key(hid))
-            // Recovery root safety
+            // Recovery root is bound strictly to the durable uberblock's live root
+            && self.recovery_root_blocks =~= self.durable_on_disk.live_reachable
             && self.recovery_root_blocks.disjoint(self.allocatable)
+            && self.durable_on_disk.live_reachable.disjoint(self.allocatable)
+            && self.durable_on_disk.deadlist_union().disjoint(self.allocatable)
             && (forall|b: BlockId|
-                #[trigger] self.recovery_root_blocks.contains(b) ==>
-                    self.birth_txg.contains_key(b) && self.birth_txg[b] <= self.durable_txg)
+                #[trigger] self.durable_on_disk.live_reachable.contains(b) ==>
+                    self.birth_txg.contains_key(b)
+                        && 1 <= self.birth_txg[b]
+                        && self.birth_txg[b] <= self.durable_txg)
             && (forall|k: u64, b: BlockId|
                 self.deferred_free.contains_key(k)
                     && k <= self.durable_txg
                     && #[trigger] self.deferred_free[k].contains(b)
-                ==> !self.recovery_root_blocks.contains(b))
+                ==> !self.durable_on_disk.live_reachable.contains(b)
+                        && !self.durable_on_disk.deadlist_union().contains(b))
             && (forall|hid: u64, b: BlockId|
                 self.held_for_send.contains_key(hid)
                     && #[trigger] self.held_for_send[hid].contains(b)
                     && self.held_freeing_txg[b] <= self.durable_txg
-                ==> !self.recovery_root_blocks.contains(b))
+                ==> !self.durable_on_disk.live_reachable.contains(b)
+                        && !self.durable_on_disk.deadlist_union().contains(b))
             // Send-hold root safety
             && (forall|hid: u64| #[trigger] self.send_holds.contains_key(hid) ==>
                 self.send_holds[hid].root_blocks.disjoint(self.allocatable)
@@ -1285,12 +1375,25 @@ impl PoolState {
                             ==> !self.send_holds[h2].root_blocks.contains(b)))
     }
 
+    /// Durable snapshot table and deadlist invariants on `durable_on_disk`.
+    pub open spec fn durable_snapshots_wf(self) -> bool {
+        snapshots_wf_for(
+            self.durable_on_disk.snapshots,
+            self.durable_on_disk.deadlists,
+            self.durable_on_disk.live_reachable,
+            self.durable_on_disk.free_alloc_tree,
+            self.birth_txg,
+            self.durable_txg,
+        )
+    }
+
     /// Full pool-state invariant maintained across every transition.
     pub open spec fn wf(self) -> bool {
         self.layout.wf()
             && self.durable_txg < self.curr_txg
             && self.durable_on_disk.tx_id == self.durable_txg
             && self.durable_on_disk.wf(self.layout)
+            && self.durable_snapshots_wf()
             && self.staged_partition().wf(self.layout)
             && self.free_split_wf()
             && self.snapshots_wf()
@@ -1309,6 +1412,7 @@ impl PoolState {
 
     pub open spec fn at_commit_boundary(self) -> bool {
         self.wf()
+            && self.durable_on_disk.snapshots == self.snapshots
             && self.durable_on_disk.live_reachable =~= self.live_reachable
             && self.durable_on_disk.deadlists =~= self.deadlists
             && self.durable_on_disk.free_alloc_tree =~= self.free_alloc_tree
@@ -1407,6 +1511,12 @@ pub proof fn theorem_no_premature_reuse(s: PoolState, b: BlockId)
         s.wf(),
     ensures
         s.recovery_root_blocks.contains(b) ==> !s.allocatable.contains(b),
+        s.durable_on_disk.live_reachable.contains(b) ==> !s.allocatable.contains(b),
+        s.durable_on_disk.deadlist_union().contains(b) ==> !s.allocatable.contains(b),
+        forall|j: int|
+            0 <= j && j < s.durable_on_disk.snapshots.len()
+                && (#[trigger] s.durable_on_disk.snapshots[j]).root_blocks.contains(b)
+            ==> !s.allocatable.contains(b),
         forall|j: int|
             0 <= j && j < s.snapshots.len()
                 && (#[trigger] s.snapshots[j]).root_blocks.contains(b)
@@ -1423,6 +1533,26 @@ pub proof fn theorem_no_premature_reuse(s: PoolState, b: BlockId)
                 && s.send_holds[hid].hold_txg < s.held_freeing_txg[b]
             ==> !s.allocatable.contains(b),
 {
+    assert forall|j: int|
+        0 <= j && j < s.durable_on_disk.snapshots.len()
+            && (#[trigger] s.durable_on_disk.snapshots[j]).root_blocks.contains(b)
+        implies !s.allocatable.contains(b)
+    by {
+        let sn = s.durable_on_disk.snapshots;
+        let dl = s.durable_on_disk.deadlists;
+        assert(sn[j].root_blocks.subset_of(
+            s.durable_on_disk.live_reachable.union(deadlist_union_from(dl, sn, j))
+        ));
+        if !s.durable_on_disk.live_reachable.contains(b) {
+            lemma_deadlist_union_from_contains_iff(dl, sn, j, b);
+            let m = choose|m: int|
+                j <= m && m < sn.len()
+                    && dl.contains_key(#[trigger] sn[m].snap_txg)
+                    && dl[sn[m].snap_txg].contains(b);
+            lemma_map_set_union_contains_iff(dl, b);
+            assert(s.durable_on_disk.deadlist_union().contains(b));
+        }
+    };
     assert forall|j: int|
         0 <= j && j < s.snapshots.len()
             && (#[trigger] s.snapshots[j]).root_blocks.contains(b)
@@ -1453,6 +1583,7 @@ pub open spec fn step_init_empty(layout: PoolLayout) -> PoolState {
     let data = layout.data_region();
     let disk = OnDiskPartition {
         tx_id: 0,
+        snapshots: Seq::empty(),
         live_reachable: Set::empty(),
         deadlists: Map::empty(),
         free_alloc_tree: data,
@@ -1554,7 +1685,30 @@ pub proof fn lemma_step_alloc_preserves(s: PoolState, b: BlockId)
             assert(x != b);
         };
     };
+    assert(s2.durable_snapshots_wf()) by {
+        assert forall|k: u64, x: BlockId|
+            s2.durable_on_disk.deadlists.contains_key(k)
+                && #[trigger] s2.durable_on_disk.deadlists[k].contains(x)
+            implies x != b && s2.birth_txg[x] == s.birth_txg[x]
+        by {
+            lemma_map_set_union_contains_iff(s.durable_on_disk.deadlists, x);
+            assert(s.durable_on_disk.deadlist_union().contains(x));
+        };
+        assert forall|j: int, x: BlockId|
+            0 <= j && j < s2.durable_on_disk.snapshots.len()
+                && #[trigger] s2.durable_on_disk.snapshots[j].root_blocks.contains(x)
+            implies x != b && s2.birth_txg[x] == s.birth_txg[x]
+        by {
+            theorem_no_premature_reuse(s, x);
+        };
+    };
     assert(s2.roots_safe_wf()) by {
+        assert forall|x: BlockId|
+            #[trigger] s2.durable_on_disk.live_reachable.contains(x)
+            implies x != b && s2.birth_txg[x] == s.birth_txg[x]
+        by {
+            assert(s.durable_on_disk.live_reachable.disjoint(s.allocatable));
+        };
         assert forall|hid: u64, x: BlockId|
             s2.send_holds.contains_key(hid)
                 && #[trigger] s2.send_holds[hid].root_blocks.contains(x)
@@ -1600,6 +1754,19 @@ pub proof fn lemma_step_same_txg_free_preserves(s: PoolState, b: BlockId)
     assert(!s.recovery_root_blocks.contains(b)) by {
         if s.recovery_root_blocks.contains(b) {
             assert(s.birth_txg[b] <= s.durable_txg);
+            assert(false);
+        }
+    };
+    assert(!s.durable_on_disk.deadlist_union().contains(b)) by {
+        if s.durable_on_disk.deadlist_union().contains(b) {
+            lemma_map_set_union_contains_iff(s.durable_on_disk.deadlists, b);
+            let k = choose|k: u64|
+                #[trigger] s.durable_on_disk.deadlists.contains_key(k)
+                    && s.durable_on_disk.deadlists[k].contains(b);
+            let j = choose|j: int|
+                0 <= j < s.durable_on_disk.snapshots.len()
+                    && (#[trigger] s.durable_on_disk.snapshots[j]).snap_txg == k;
+            assert(s.birth_txg[b] <= k && k <= s.durable_txg);
             assert(false);
         }
     };
@@ -1785,7 +1952,8 @@ pub proof fn lemma_step_release_live_block_preserves(
         !snap_gated ==> forall|j: int|
             0 <= j < s.snapshots.len() ==> !(#[trigger] s.snapshots[j]).root_blocks.contains(b),
         // Real `Pool` calls always pass `freeing_txg == curr_txg > durable_txg`.
-        freeing_txg <= s.durable_txg ==> !s.recovery_root_blocks.contains(b),
+        freeing_txg <= s.durable_txg ==> !s.recovery_root_blocks.contains(b)
+            && !s.durable_on_disk.deadlist_union().contains(b),
         // Upper-bound soundness for active holds with `hold_txg >= freeing_txg`.
         forall|h2: u64|
             #[trigger] s.send_holds.contains_key(h2) && s.send_holds[h2].hold_txg >= freeing_txg ==>
@@ -1958,6 +2126,22 @@ pub proof fn lemma_step_release_live_block_preserves(
 ///     → `HeldForSend[newest covering hold]` with `held_freeing_txg[b] = curr_txg`
 ///     (even if `H.hold_txg < S_k.snap_txg` — the exact §6.2 Draft v4 fix!).
 ///   - Otherwise → `DeferredFree[curr_txg]` (since `curr_txg > durable_txg`).
+pub open spec fn held_ft_value(
+    old_ft: Map<BlockId, Txg>,
+    to_hold: Set<BlockId>,
+    new_ft: Txg,
+    b: BlockId,
+) -> Txg {
+    if to_hold.contains(b) { new_ft } else { old_ft[b] }
+}
+
+pub open spec fn map_bucket_or_empty(
+    m: Map<u64, Set<BlockId>>,
+    hid: u64,
+) -> Set<BlockId> {
+    if m.contains_key(hid) { m[hid] } else { Set::empty() }
+}
+
 pub open spec fn step_delete_snapshot(s: PoolState, target_idx: int) -> PoolState
     recommends
         0 <= target_idx < s.snapshots.len(),
@@ -1985,7 +2169,7 @@ pub open spec fn step_delete_snapshot(s: PoolState, target_idx: int) -> PoolStat
     let to_hold = to_release.difference(to_defer);
     let new_held_ft = Map::new(
         s.held_freeing_txg.dom().union(to_hold),
-        |b: BlockId| if to_hold.contains(b) { s.curr_txg } else { s.held_freeing_txg[b] },
+        |b: BlockId| held_ft_value(s.held_freeing_txg, to_hold, s.curr_txg, b),
     );
     let new_held_for_send = held_insert_by_newest(
         s.held_for_send, s.send_holds, s.birth_txg, to_hold, new_held_ft,
@@ -2009,12 +2193,7 @@ pub open spec fn held_bucket_with_extra(
     ft_map: Map<BlockId, Txg>,
     hid: u64,
 ) -> Set<BlockId> {
-    let cur = if old_held.contains_key(hid) {
-        old_held[hid]
-    } else {
-        Set::empty()
-    };
-    cur.union(to_hold.filter(|b: BlockId|
+    map_bucket_or_empty(old_held, hid).union(to_hold.filter(|b: BlockId|
         newest_covering_hold_in(holds, birth_txg[b], ft_map[b]) == Some(hid)))
 }
 
@@ -2107,6 +2286,7 @@ proof fn lemma_held_insert_by_newest_props(
 }
 
 #[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
 proof fn lemma_delete_snapshot_one_surviving(
     s: PoolState,
     target_idx: int,
@@ -2365,7 +2545,7 @@ pub proof fn lemma_step_delete_snapshot_preserves(s: PoolState, target_idx: int)
     assert(s.held_union().disjoint(to_hold));
     let new_held_ft = Map::new(
         s.held_freeing_txg.dom().union(to_hold),
-        |b: BlockId| if to_hold.contains(b) { s.curr_txg } else { s.held_freeing_txg[b] },
+        |b: BlockId| held_ft_value(s.held_freeing_txg, to_hold, s.curr_txg, b),
     );
     assert forall|b: BlockId| #[trigger] to_hold.contains(b) implies
         s.birth_txg.contains_key(b)
@@ -2602,15 +2782,34 @@ pub proof fn lemma_step_release_hold_complete_preserves(s: PoolState, hold_id: u
         vstd::set_lib::lemma_len_subset(s2.send_holds.dom(), s.send_holds.dom());
     };
     assert(s2.roots_safe_wf()) by {
-        // Recovery root disjoint from to_alloc
+        // Recovery root and durable deadlists disjoint from to_alloc.
+        // Note: the real `ReleaseTracker` compares `freeing_txg` against its own
+        // possibly stale `durable_txg` (`release.rs:729`), which is strictly more
+        // conservative than using the pool's `durable_txg` here.
         assert forall|b: BlockId|
-            !(s2.recovery_root_blocks.contains(b) && #[trigger] to_alloc.contains(b))
+            !((s2.durable_on_disk.live_reachable.contains(b)
+                || s2.durable_on_disk.deadlist_union().contains(b))
+                && #[trigger] to_alloc.contains(b))
         by {
-            if s2.recovery_root_blocks.contains(b) && to_alloc.contains(b) {
+            if (s2.durable_on_disk.live_reachable.contains(b)
+                || s2.durable_on_disk.deadlist_union().contains(b))
+                && to_alloc.contains(b)
+            {
                 assert(old_bucket.contains(b));
                 assert(s.held_for_send.contains_key(hold_id) && s.held_for_send[hold_id].contains(b));
                 if s.birth_txg[b] == s.curr_txg {
-                    assert(s.birth_txg[b] <= s.durable_txg);
+                    if s.durable_on_disk.live_reachable.contains(b) {
+                        assert(s.birth_txg[b] <= s.durable_txg);
+                    } else {
+                        lemma_map_set_union_contains_iff(s.durable_on_disk.deadlists, b);
+                        let k = choose|k: u64|
+                            #[trigger] s.durable_on_disk.deadlists.contains_key(k)
+                                && s.durable_on_disk.deadlists[k].contains(b);
+                        let j = choose|j: int|
+                            0 <= j < s.durable_on_disk.snapshots.len()
+                                && (#[trigger] s.durable_on_disk.snapshots[j]).snap_txg == k;
+                        assert(s.birth_txg[b] <= k && k <= s.durable_txg);
+                    }
                 } else {
                     assert(s.held_freeing_txg[b] <= s.durable_txg);
                 }
@@ -2735,6 +2934,7 @@ pub proof fn theorem_revoke_all_oldest_first_empties_holds(s: PoolState)
 pub open spec fn step_commit_txg(s: PoolState) -> PoolState {
     let committed = OnDiskPartition {
         tx_id: s.curr_txg,
+        snapshots: s.snapshots,
         live_reachable: s.live_reachable,
         deadlists: s.deadlists,
         free_alloc_tree: s.free_alloc_tree,
@@ -2762,12 +2962,14 @@ pub proof fn lemma_step_commit_txg_preserves(s: PoolState)
     assert(s2.deadlist_union() =~= s.deadlist_union());
     assert(s2.staged_partition().wf(s2.layout));
     assert(s2.durable_on_disk.wf(s2.layout));
+    assert(s2.durable_snapshots_wf());
     assert(s2.roots_safe_wf()) by {
         assert(s2.allocatable.subset_of(s2.free_alloc_tree));
         assert forall|k: u64, b: BlockId|
             s2.deferred_free.contains_key(k) && k <= s2.durable_txg
                 && #[trigger] s2.deferred_free[k].contains(b)
-            implies !s2.recovery_root_blocks.contains(b)
+            implies !s2.durable_on_disk.live_reachable.contains(b)
+                && !s2.durable_on_disk.deadlist_union().contains(b)
         by {
             lemma_map_set_union_contains_iff(s2.deferred_free, b);
             assert(s2.deferred_union().contains(b));
@@ -2775,7 +2977,8 @@ pub proof fn lemma_step_commit_txg_preserves(s: PoolState)
         };
         assert forall|hid: u64, b: BlockId|
             s2.held_for_send.contains_key(hid) && #[trigger] s2.held_for_send[hid].contains(b)
-            implies !s2.recovery_root_blocks.contains(b)
+            implies !s2.durable_on_disk.live_reachable.contains(b)
+                && !s2.durable_on_disk.deadlist_union().contains(b)
         by {
             lemma_map_set_union_contains_iff(s2.held_for_send, b);
             assert(s2.held_union().contains(b));
@@ -2805,8 +3008,9 @@ pub proof fn lemma_step_drain_durable_preserves(s: PoolState, durable_limit: Txg
                     map_set_union_le(s.deferred_free, durable_limit))
                 && (forall|k: u64|
                     #[trigger] s2.deferred_free.contains_key(k) ==> k > durable_limit)
-                // Recovery root blocks remain unallocatable even after draining!
+                // Durable live root and deadlists remain unallocatable even after draining!
                 && s2.recovery_root_blocks.disjoint(s2.allocatable)
+                && s2.durable_on_disk.deadlist_union().disjoint(s2.allocatable)
         }),
 {
     let s2 = step_drain_durable(s, durable_limit);
@@ -2820,12 +3024,18 @@ pub proof fn lemma_step_drain_durable_preserves(s: PoolState, durable_limit: Txg
             =~= s.allocatable.union(drained_blocks.union(kept_blocks)).union(s.held_union()));
     };
     assert(s2.roots_safe_wf()) by {
-        assert(s.recovery_root_blocks.disjoint(drained_blocks)) by {
+        assert(s.durable_on_disk.live_reachable.disjoint(drained_blocks)
+            && s.durable_on_disk.deadlist_union().disjoint(drained_blocks)) by {
             assert forall|b: BlockId|
-                !(s.recovery_root_blocks.contains(b) && #[trigger] drained_blocks.contains(b))
+                !((s.durable_on_disk.live_reachable.contains(b)
+                    || s.durable_on_disk.deadlist_union().contains(b))
+                    && #[trigger] drained_blocks.contains(b))
             by {
                 lemma_map_set_union_le_contains_iff(s.deferred_free, durable_limit, b);
-                if s.recovery_root_blocks.contains(b) && drained_blocks.contains(b) {
+                if (s.durable_on_disk.live_reachable.contains(b)
+                    || s.durable_on_disk.deadlist_union().contains(b))
+                    && drained_blocks.contains(b)
+                {
                     let k = choose|k: u64|
                         #[trigger] s.deferred_free.contains_key(k)
                             && k <= durable_limit
@@ -2847,15 +3057,21 @@ pub proof fn lemma_step_drain_durable_preserves(s: PoolState, durable_limit: Txg
 }
 
 /// Creates a new user snapshot at `durable_txg` pinning `recovery_root_blocks`.
+///
+/// Scope note: unlike `Pool::create_snapshot` (`txg.rs:643`), which stages the
+/// slot until the next commit and permits a dirty open TXG, this abstract step
+/// commits the snapshot metadata directly from `at_commit_boundary()`.
 pub open spec fn step_create_snapshot(s: PoolState) -> PoolState {
     let snap_txg = s.durable_txg;
     let new_deadlists = s.deadlists.insert(snap_txg, Set::empty());
+    let new_snaps = s.snapshots.push(SnapshotInfo {
+        snap_txg,
+        root_blocks: s.recovery_root_blocks,
+    });
     PoolState {
-        snapshots: s.snapshots.push(SnapshotInfo {
-            snap_txg,
-            root_blocks: s.recovery_root_blocks,
-        }),
+        snapshots: new_snaps,
         durable_on_disk: OnDiskPartition {
+            snapshots: new_snaps,
             deadlists: new_deadlists,
             ..s.durable_on_disk
         },
@@ -2864,6 +3080,8 @@ pub open spec fn step_create_snapshot(s: PoolState) -> PoolState {
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
 pub proof fn lemma_step_create_snapshot_preserves(s: PoolState)
     requires
         s.at_commit_boundary(),
@@ -2970,6 +3188,12 @@ pub proof fn lemma_step_create_snapshot_preserves(s: PoolState)
             }
         };
     };
+    assert(s2.durable_snapshots_wf()) by {
+        assert(s2.durable_on_disk.snapshots == s2.snapshots);
+        assert(s2.durable_on_disk.deadlists == s2.deadlists);
+        assert(s2.durable_on_disk.live_reachable =~= s2.live_reachable);
+        assert(s2.durable_on_disk.free_alloc_tree =~= s2.free_alloc_tree);
+    };
 }
 
 /// Registers an active volatile send hold `hold_id` pinning `recovery_root_blocks` at `durable_txg`.
@@ -3009,18 +3233,24 @@ pub proof fn lemma_step_create_send_hold_preserves(s: PoolState, hold_id: u64)
     };
 }
 
+/// Stutter / rollback identity step modeling failed commit or snapshot deletion
+/// rollback on the abstract state (`txg.rs:1390`).
+pub open spec fn step_rollback_all(s: PoolState) -> PoolState {
+    s
+}
+
 /// Guest restart / reopen (`SendHoldTable::drop_all` + `PoolAllocator::load_from_disk`, §6.3 step 5).
 ///
-/// Reverts any staged uncommitted open-TXG changes to `durable_on_disk`, drops
-/// all volatile `send_holds`, `held_for_send`, and `deferred_free`, and returns
-/// **100%** of `HeldForSend ∪ DeferredFree` blocks into `Allocatable` with zero
-/// permanent leaks.
+/// Reverts any staged uncommitted open-TXG changes (including uncommitted
+/// snapshot deletions!) to `durable_on_disk`, drops all volatile `send_holds`,
+/// `held_for_send`, and `deferred_free`, and returns **100%** of durable
+/// `free_alloc_tree` blocks into `Allocatable` with zero permanent leaks.
 pub open spec fn step_restart(s: PoolState) -> PoolState {
     PoolState {
         layout: s.layout,
         durable_txg: s.durable_txg,
         curr_txg: (s.durable_txg + 1) as u64,
-        snapshots: s.snapshots,
+        snapshots: s.durable_on_disk.snapshots,
         durable_on_disk: s.durable_on_disk,
         live_reachable: s.durable_on_disk.live_reachable,
         deadlists: s.durable_on_disk.deadlists,
@@ -3035,16 +3265,20 @@ pub open spec fn step_restart(s: PoolState) -> PoolState {
     }
 }
 
-/// Theorem 3: Restart from ANY committed boundary (`at_commit_boundary`) drops
-/// all volatile holds & deferred queues and returns 100% of `on_disk_free`
-/// blocks into `Allocatable` (zero permanent leaks, full conservation preserved).
+/// Theorem 3: Restart from **ANY** `wf()` state (including mid-TXG with dirty
+/// writes, uncommitted snapshot deletions, live holds, and deferred queues)
+/// recovers `durable_on_disk` (including its durable snapshot table and
+/// deadlists), drops all volatile holds & deferred queues, and returns 100% of
+/// durable `on_disk_free` blocks into `Allocatable` (zero permanent leaks).
 pub proof fn theorem_restart_reclaims_all_free_zero_leaks(s: PoolState)
     requires
-        s.at_commit_boundary(),
+        s.wf(),
     ensures
         ({
             let s2 = step_restart(s);
             s2.at_commit_boundary()
+                && s2.snapshots == s.durable_on_disk.snapshots
+                && s2.deadlists == s.durable_on_disk.deadlists
                 && s2.send_holds.dom().len() == 0
                 && s2.held_union() =~= Set::empty()
                 && s2.deferred_union() =~= Set::empty()
@@ -3056,60 +3290,354 @@ pub proof fn theorem_restart_reclaims_all_free_zero_leaks(s: PoolState)
     let s2 = step_restart(s);
     assert(s2.deferred_union() =~= Set::empty());
     assert(s2.held_union() =~= Set::empty());
+    assert(s2.snapshots_wf()) by {
+        assert(s.durable_snapshots_wf());
+    };
+    assert(s2.durable_snapshots_wf());
+    assert(s2.roots_safe_wf());
     assert(s2.at_commit_boundary());
     theorem_exact_block_conservation(s2);
 }
 
 // ---------------------------------------------------------------------------
-// Fast-forward commit helper for readable concrete TXG witnesses
+// Order-sensitive hold demotion theorem (P2-5)
 // ---------------------------------------------------------------------------
 
-pub open spec fn step_set_txg(s: PoolState, new_durable: Txg) -> PoolState {
-    let committed = OnDiskPartition {
-        tx_id: new_durable,
-        live_reachable: s.live_reachable,
-        deadlists: s.deadlists,
-        free_alloc_tree: s.free_alloc_tree,
-    };
-    PoolState {
-        durable_txg: new_durable,
-        curr_txg: (new_durable + 1) as u64,
-        durable_on_disk: committed,
-        recovery_root_blocks: s.live_reachable,
-        ..s
+/// Theorem 4 (order-sensitive demotion): when `old_hold` is released, any block
+/// `b ∈ held_for_send[old_hold]` that demotes to a remaining active hold `h2`
+/// satisfies the cover window `birth_txg[b] <= h2.hold_txg < held_freeing_txg[b]`.
+/// Moreover, whenever `old_hold` was the newest covering hold for `b` (as
+/// maintained by `step_release_live_block` and `step_delete_snapshot`), `h2` is
+/// **strictly older** than `old_hold` — blocks can never jump forward!
+pub proof fn theorem_demotion_strictly_older_hold(
+    s: PoolState,
+    old_hold: u64,
+    h2: u64,
+    b: BlockId,
+)
+    requires
+        s.wf(),
+        s.send_holds.contains_key(old_hold),
+        s.held_for_send.contains_key(old_hold),
+        s.held_for_send[old_hold].contains(b),
+        s.newest_covering_hold(s.birth_txg[b], s.held_freeing_txg[b]) == Some(old_hold),
+        step_release_hold_complete(s, old_hold).held_for_send.contains_key(h2),
+        step_release_hold_complete(s, old_hold).held_for_send[h2].contains(b),
+    ensures
+        s.send_holds.contains_key(h2),
+        h2 != old_hold,
+        s.birth_txg[b] <= s.send_holds[h2].hold_txg,
+        s.send_holds[h2].hold_txg < s.held_freeing_txg[b],
+        hold_is_newer(s.send_holds, old_hold, h2),
+{
+    lemma_step_release_hold_complete_preserves(s, old_hold);
+    let s2 = step_release_hold_complete(s, old_hold);
+    let rem_holds = s.send_holds.remove(old_hold);
+    let h_removed = s.held_for_send.remove(old_hold);
+    let to_demote = s.held_for_send[old_hold].filter(|x: BlockId|
+        s.birth_txg[x] != s.curr_txg
+            && has_covering_hold_in(rem_holds, s.birth_txg[x], s.held_freeing_txg[x]));
+    assert(s.send_holds.contains_key(h2) && h2 != old_hold);
+    assert(s2.held_for_send == held_insert_by_newest(
+        h_removed, rem_holds, s.birth_txg, to_demote, s.held_freeing_txg,
+    ));
+    // Because `s.held_for_send` is pairwise disjoint and `old_hold` holds `b`,
+    // `h_removed` cannot already contain `b`.
+    assert(!h_removed.contains_key(h2) || !h_removed[h2].contains(b));
+    assert(to_demote.contains(b));
+    assert(newest_covering_hold_in(rem_holds, s.birth_txg[b], s.held_freeing_txg[b]) == Some(h2));
+    lemma_newest_covering_hold_iff(rem_holds, s.birth_txg[b], s.held_freeing_txg[b]);
+    assert(s.birth_txg[b] <= s.send_holds[h2].hold_txg);
+    assert(s.send_holds[h2].hold_txg < s.held_freeing_txg[b]);
+    lemma_newest_covering_hold_iff(s.send_holds, s.birth_txg[b], s.held_freeing_txg[b]);
+    assert(hold_is_newer(s.send_holds, old_hold, h2));
+}
+
+// ---------------------------------------------------------------------------
+// Unified state machine (`Step`, `next`, `reachable`) & inductive closure
+// ---------------------------------------------------------------------------
+
+pub enum Step {
+    Alloc(BlockId),
+    SameTxgFree(BlockId),
+    OverwriteToDeadlist { b: BlockId, snap_txg: Txg },
+    ReleaseLiveBlock { b: BlockId, freeing_txg: Txg, snap_gated: bool },
+    DeleteSnapshot(int),
+    ReleaseHold(u64),
+    RevokeOldest,
+    CommitTxg,
+    DrainDurable(Txg),
+    CreateSnapshot,
+    CreateSendHold(u64),
+    Restart,
+    RollbackAll,
+}
+
+pub open spec fn step_enabled(s: PoolState, step: Step) -> bool {
+    match step {
+        Step::Alloc(b) => s.allocatable.contains(b),
+        Step::SameTxgFree(b) => s.live_reachable.contains(b) && s.birth_txg[b] == s.curr_txg,
+        Step::OverwriteToDeadlist { b, snap_txg } =>
+            s.live_reachable.contains(b)
+                && s.latest_snap_txg() == Some(snap_txg)
+                && s.birth_txg[b] <= snap_txg,
+        Step::ReleaseLiveBlock { b, freeing_txg, snap_gated } =>
+            s.live_reachable.contains(b)
+                && s.birth_txg[b] <= freeing_txg
+                && freeing_txg <= s.curr_txg
+                && (!snap_gated ==> forall|j: int|
+                    0 <= j < s.snapshots.len()
+                        ==> !(#[trigger] s.snapshots[j]).root_blocks.contains(b))
+                && (freeing_txg <= s.durable_txg ==> !s.recovery_root_blocks.contains(b)
+                    && !s.durable_on_disk.deadlist_union().contains(b))
+                && (forall|h2: u64|
+                    #[trigger] s.send_holds.contains_key(h2)
+                        && s.send_holds[h2].hold_txg >= freeing_txg
+                    ==> !s.send_holds[h2].root_blocks.contains(b)),
+        Step::DeleteSnapshot(idx) => 0 <= idx < s.snapshots.len(),
+        Step::ReleaseHold(hid) => s.send_holds.contains_key(hid),
+        Step::RevokeOldest => true,
+        Step::CommitTxg => s.curr_txg < u64::MAX,
+        Step::DrainDurable(limit) => limit <= s.durable_txg,
+        Step::CreateSnapshot =>
+            s.at_commit_boundary()
+                && s.durable_txg >= 1
+                && s.snapshots.len() < MAX_SNAPSHOTS
+                && (s.snapshots.len() == 0
+                    || s.snapshots[s.snapshots.len() - 1].snap_txg < s.durable_txg),
+        Step::CreateSendHold(hid) =>
+            s.at_commit_boundary()
+                && s.durable_txg >= 1
+                && !s.send_holds.contains_key(hid)
+                && s.send_holds.dom().len() < MAX_SEND_HOLDS,
+        Step::Restart => true,
+        Step::RollbackAll => true,
     }
 }
 
-pub proof fn lemma_step_set_txg_preserves(s: PoolState, new_durable: Txg)
+pub open spec fn step_apply(s: PoolState, step: Step) -> PoolState {
+    match step {
+        Step::Alloc(b) => step_alloc(s, b),
+        Step::SameTxgFree(b) => step_same_txg_free(s, b),
+        Step::OverwriteToDeadlist { b, snap_txg } => step_overwrite_to_deadlist(s, b, snap_txg),
+        Step::ReleaseLiveBlock { b, freeing_txg, snap_gated } =>
+            step_release_live_block(s, b, freeing_txg, snap_gated),
+        Step::DeleteSnapshot(idx) => step_delete_snapshot(s, idx),
+        Step::ReleaseHold(hid) => step_release_hold_complete(s, hid),
+        Step::RevokeOldest => step_revoke_oldest(s),
+        Step::CommitTxg => step_commit_txg(s),
+        Step::DrainDurable(limit) => step_drain_durable(s, limit),
+        Step::CreateSnapshot => step_create_snapshot(s),
+        Step::CreateSendHold(hid) => step_create_send_hold(s, hid),
+        Step::Restart => step_restart(s),
+        Step::RollbackAll => step_rollback_all(s),
+    }
+}
+
+pub open spec fn next(s: PoolState, s2: PoolState) -> bool {
+    exists|step: Step| #[trigger] step_enabled(s, step) && s2 == step_apply(s, step)
+}
+
+pub open spec fn reachable_in(layout: PoolLayout, s: PoolState, n: nat) -> bool
+    decreases n,
+{
+    if n == 0 {
+        s == step_init_empty(layout)
+    } else {
+        exists|prev: PoolState|
+            reachable_in(layout, prev, (n - 1) as nat) && #[trigger] next(prev, s)
+    }
+}
+
+pub open spec fn reachable(layout: PoolLayout, s: PoolState) -> bool {
+    exists|n: nat| #[trigger] reachable_in(layout, s, n)
+}
+
+pub proof fn lemma_step_preserves_wf(s: PoolState, step: Step)
     requires
         s.wf(),
-        s.curr_txg <= new_durable,
-        new_durable < u64::MAX,
+        step_enabled(s, step),
     ensures
-        step_set_txg(s, new_durable).at_commit_boundary(),
+        step_apply(s, step).wf(),
+        step_apply(s, step).layout == s.layout,
 {
-    let s2 = step_set_txg(s, new_durable);
-    assert(s2.deadlist_union() =~= s.deadlist_union());
-    assert(s2.roots_safe_wf()) by {
-        assert(s2.allocatable.subset_of(s2.free_alloc_tree));
-        assert forall|k: u64, b: BlockId|
-            s2.deferred_free.contains_key(k) && k <= s2.durable_txg
-                && #[trigger] s2.deferred_free[k].contains(b)
-            implies !s2.recovery_root_blocks.contains(b)
-        by {
-            lemma_map_set_union_contains_iff(s2.deferred_free, b);
-            assert(s2.deferred_union().contains(b));
-            assert(s2.free_alloc_tree.contains(b));
-        };
-        assert forall|hid: u64, b: BlockId|
-            s2.held_for_send.contains_key(hid) && #[trigger] s2.held_for_send[hid].contains(b)
-            implies !s2.recovery_root_blocks.contains(b)
-        by {
-            lemma_map_set_union_contains_iff(s2.held_for_send, b);
-            assert(s2.held_union().contains(b));
-            assert(s2.free_alloc_tree.contains(b));
-        };
-    };
+    match step {
+        Step::Alloc(b) => lemma_step_alloc_preserves(s, b),
+        Step::SameTxgFree(b) => lemma_step_same_txg_free_preserves(s, b),
+        Step::OverwriteToDeadlist { b, snap_txg } =>
+            lemma_step_overwrite_to_deadlist_preserves(s, b, snap_txg),
+        Step::ReleaseLiveBlock { b, freeing_txg, snap_gated } =>
+            lemma_step_release_live_block_preserves(s, b, freeing_txg, snap_gated),
+        Step::DeleteSnapshot(idx) => lemma_step_delete_snapshot_preserves(s, idx),
+        Step::ReleaseHold(hid) => lemma_step_release_hold_complete_preserves(s, hid),
+        Step::RevokeOldest => lemma_step_revoke_oldest_preserves(s),
+        Step::CommitTxg => lemma_step_commit_txg_preserves(s),
+        Step::DrainDurable(limit) => lemma_step_drain_durable_preserves(s, limit),
+        Step::CreateSnapshot => lemma_step_create_snapshot_preserves(s),
+        Step::CreateSendHold(hid) => lemma_step_create_send_hold_preserves(s, hid),
+        Step::Restart => theorem_restart_reclaims_all_free_zero_leaks(s),
+        Step::RollbackAll => {},
+    }
+}
+
+pub proof fn lemma_next_preserves_wf(s: PoolState, s2: PoolState)
+    requires
+        s.wf(),
+        next(s, s2),
+    ensures
+        s2.wf(),
+        s2.layout == s.layout,
+{
+    let step = choose|step: Step| #[trigger] step_enabled(s, step) && s2 == step_apply(s, step);
+    lemma_step_preserves_wf(s, step);
+}
+
+pub proof fn lemma_reachable_in_step(layout: PoolLayout, s: PoolState, n: nat, step: Step)
+    requires
+        reachable_in(layout, s, n),
+        step_enabled(s, step),
+    ensures
+        reachable_in(layout, step_apply(s, step), n + 1),
+{
+    let s2 = step_apply(s, step);
+    assert(next(s, s2));
+    assert(reachable_in(layout, s, ((n + 1) - 1) as nat));
+    assert(reachable_in(layout, s2, n + 1));
+}
+
+pub proof fn lemma_reachable_step(layout: PoolLayout, s: PoolState, step: Step)
+    requires
+        reachable(layout, s),
+        step_enabled(s, step),
+    ensures
+        reachable(layout, step_apply(s, step)),
+{
+    let n = choose|n: nat| #[trigger] reachable_in(layout, s, n);
+    lemma_reachable_in_step(layout, s, n, step);
+    assert(reachable_in(layout, step_apply(s, step), n + 1));
+}
+
+pub proof fn lemma_reachable_in_wf(layout: PoolLayout, s: PoolState, n: nat)
+    requires
+        layout.wf(),
+        reachable_in(layout, s, n),
+    ensures
+        s.wf(),
+        s.layout == layout,
+    decreases n,
+{
+    if n == 0 {
+        lemma_init_empty_wf(layout);
+    } else {
+        let prev = choose|prev: PoolState|
+            reachable_in(layout, prev, (n - 1) as nat) && #[trigger] next(prev, s);
+        lemma_reachable_in_wf(layout, prev, (n - 1) as nat);
+        lemma_next_preserves_wf(prev, s);
+    }
+}
+
+pub proof fn lemma_reachable_wf(layout: PoolLayout, s: PoolState)
+    requires
+        layout.wf(),
+        reachable(layout, s),
+    ensures
+        s.wf(),
+        s.layout == layout,
+{
+    let n = choose|n: nat| #[trigger] reachable_in(layout, s, n);
+    lemma_reachable_in_wf(layout, s, n);
+}
+
+/// Reachable-state conservation corollary.
+pub proof fn theorem_reachable_exact_conservation(layout: PoolLayout, s: PoolState)
+    requires
+        layout.wf(),
+        reachable(layout, s),
+    ensures
+        s.live_reachable.len() + s.deadlist_union().len()
+            + s.allocatable.len() + s.deferred_union().len() + s.held_union().len()
+            == layout.data_blocks_count(),
+{
+    lemma_reachable_wf(layout, s);
+    theorem_exact_block_conservation(s);
+}
+
+/// Reachable-state non-reuse corollary (durable live, durable deadlists,
+/// durable snapshots, working snapshots, and active send holds).
+pub proof fn theorem_reachable_no_premature_reuse(layout: PoolLayout, s: PoolState, b: BlockId)
+    requires
+        layout.wf(),
+        reachable(layout, s),
+    ensures
+        s.recovery_root_blocks.contains(b) ==> !s.allocatable.contains(b),
+        s.durable_on_disk.deadlist_union().contains(b) ==> !s.allocatable.contains(b),
+        forall|j: int|
+            0 <= j && j < s.durable_on_disk.snapshots.len()
+                && (#[trigger] s.durable_on_disk.snapshots[j]).root_blocks.contains(b)
+            ==> !s.allocatable.contains(b),
+        forall|j: int|
+            0 <= j && j < s.snapshots.len()
+                && (#[trigger] s.snapshots[j]).root_blocks.contains(b)
+            ==> !s.allocatable.contains(b),
+        forall|hid: u64|
+            #[trigger] s.send_holds.contains_key(hid)
+                && s.send_holds[hid].root_blocks.contains(b)
+            ==> !s.allocatable.contains(b),
+{
+    lemma_reachable_wf(layout, s);
+    theorem_no_premature_reuse(s, b);
+}
+
+// ---------------------------------------------------------------------------
+// Iterated `Step::CommitTxg` helper (keeps witnesses purely inside `Step`)
+// ---------------------------------------------------------------------------
+
+pub open spec fn iterate_commit(s: PoolState, n: nat) -> PoolState
+    decreases n,
+{
+    if n == 0 {
+        s
+    } else {
+        step_commit_txg(iterate_commit(s, (n - 1) as nat))
+    }
+}
+
+pub proof fn lemma_iterate_commit_reachable(layout: PoolLayout, s: PoolState, n: nat)
+    requires
+        layout.wf(),
+        reachable(layout, s),
+        s.curr_txg as nat + n <= u64::MAX as nat,
+    ensures
+        ({
+            let s2 = iterate_commit(s, n);
+            reachable(layout, s2)
+                && s2.wf()
+                && (n > 0 ==> s2.at_commit_boundary())
+                && s2.durable_txg == (if n == 0 { s.durable_txg } else { (s.curr_txg as nat + n - 1) as u64 })
+                && s2.curr_txg == (s.curr_txg as nat + n) as u64
+                && s2.layout == s.layout
+                && s2.snapshots == s.snapshots
+                && s2.live_reachable == s.live_reachable
+                && s2.deadlists == s.deadlists
+                && s2.free_alloc_tree == s.free_alloc_tree
+                && s2.allocatable == s.allocatable
+                && s2.deferred_free == s.deferred_free
+                && s2.held_for_send == s.held_for_send
+                && s2.held_freeing_txg == s.held_freeing_txg
+                && s2.birth_txg == s.birth_txg
+                && s2.send_holds == s.send_holds
+        }),
+    decreases n,
+{
+    if n == 0 {
+        lemma_reachable_wf(layout, s);
+    } else {
+        lemma_iterate_commit_reachable(layout, s, (n - 1) as nat);
+        let prev = iterate_commit(s, (n - 1) as nat);
+        assert(step_enabled(prev, Step::CommitTxg));
+        lemma_reachable_step(layout, prev, Step::CommitTxg);
+        lemma_step_commit_txg_preserves(prev);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3117,63 +3645,72 @@ pub proof fn lemma_step_set_txg_preserves(s: PoolState, new_durable: Txg)
 // ---------------------------------------------------------------------------
 
 /// Witness (a): Exact §6.2 Draft v4 counterexample TXG `90 -> 95 -> 100 -> 105 -> 106`.
-///
-/// - TXG 90: allocate & commit `bp_90` (`birth_txg = 90`).
-/// - TXG 95: create send hold `H_95` pinning `R_95` (contains `bp_90`).
-/// - TXG 100: create user snapshot `S_100` (contains `bp_90`).
-/// - TXG 105: overwrite `bp_90` → Rule 1 places `bp_90` in `Deadlist[S_100]`; commit 105.
-/// - TXG 106: delete `S_100` → Rule 2 routes `bp_90` through the unified release path;
-///   because `90 <= 95 < 106`, `bp_90` enters `HeldForSend[H_95]` (NOT `Allocatable`,
-///   NOT `DeferredFree[106]`)! Commit 106 & `drain_durable(106)`: `bp_90` stays
-///   protected and unallocatable!
-/// - Release `H_95`: since `freeing_txg = 106 <= durable_txg = 106`, `bp_90` drains
-///   immediately into `Allocatable` with exact block conservation and zero leaks.
+#[verifier::spinoff_prover]
 pub proof fn witness_draft_v4_counterexample_90_95_100_105_106()
     ensures
-        exists|s_del: PoolState, s_rel: PoolState|
-            #[trigger] s_del.at_commit_boundary()
-                && s_del.held_for_send[1u64].contains(2080u64)
-                && s_del.send_holds[1u64].root_blocks.contains(2080u64)
-                && !s_del.allocatable.contains(2080u64)
-                && !s_del.deferred_union().contains(2080u64)
-                && #[trigger] s_rel.wf()
-                && s_rel.allocatable.contains(2080u64)
-                && s_rel.held_union() =~= Set::empty()
-                && s_rel.allocatable =~= s_rel.layout.data_region(),
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_del: PoolState, s_rel: PoolState|
+                #[trigger] reachable(layout, s_del)
+                    && s_del.at_commit_boundary()
+                    && s_del.held_for_send[1u64].contains(2080u64)
+                    && s_del.send_holds[1u64].root_blocks.contains(2080u64)
+                    && !s_del.allocatable.contains(2080u64)
+                    && !s_del.deferred_union().contains(2080u64)
+                    && #[trigger] reachable(layout, s_rel)
+                    && s_rel.wf()
+                    && s_rel.allocatable.contains(2080u64)
+                    && s_rel.held_union() =~= Set::empty()
+                    && s_rel.allocatable =~= s_rel.layout.data_region()
+        }),
 {
     let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
     let bp_90: BlockId = 2080;
     lemma_data_region_contains_iff(layout, bp_90);
 
     let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
     lemma_init_empty_wf(layout);
 
-    // Advance to durable 89 / curr 90, allocate bp_90, commit TXG 90.
-    let s1 = step_set_txg(s0, 89);
-    lemma_step_set_txg_preserves(s0, 89);
+    // Advance via iterated Step::CommitTxg to durable 89 / curr 90, allocate bp_90, commit TXG 90.
+    let s1 = iterate_commit(s0, 89);
+    lemma_iterate_commit_reachable(layout, s0, 89);
     let s2 = step_alloc(s1, bp_90);
+    assert(step_enabled(s1, Step::Alloc(bp_90)));
+    lemma_reachable_step(layout, s1, Step::Alloc(bp_90));
     lemma_step_alloc_preserves(s1, bp_90);
     let s3 = step_commit_txg(s2);
+    assert(step_enabled(s2, Step::CommitTxg));
+    lemma_reachable_step(layout, s2, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s2);
 
     // TXG 95: create send hold H_95 (hold_id = 1).
-    let s4 = step_set_txg(s3, 95);
-    lemma_step_set_txg_preserves(s3, 95);
+    let s4 = iterate_commit(s3, 5);
+    lemma_iterate_commit_reachable(layout, s3, 5);
     let s5 = step_create_send_hold(s4, 1);
+    assert(step_enabled(s4, Step::CreateSendHold(1)));
+    lemma_reachable_step(layout, s4, Step::CreateSendHold(1));
     lemma_step_create_send_hold_preserves(s4, 1);
 
     // TXG 100: create snapshot S_100.
-    let s6 = step_set_txg(s5, 100);
-    lemma_step_set_txg_preserves(s5, 100);
+    let s6 = iterate_commit(s5, 5);
+    lemma_iterate_commit_reachable(layout, s5, 5);
     let s7 = step_create_snapshot(s6);
+    assert(step_enabled(s6, Step::CreateSnapshot));
+    lemma_reachable_step(layout, s6, Step::CreateSnapshot);
     lemma_step_create_snapshot_preserves(s6);
 
     // TXG 105: overwrite bp_90 (Rule 1 -> Deadlist[S_100]), commit TXG 105.
-    let s8 = step_set_txg(s7, 104);
-    lemma_step_set_txg_preserves(s7, 104);
+    let s8 = iterate_commit(s7, 4);
+    lemma_iterate_commit_reachable(layout, s7, 4);
     let s9 = step_release_live_block(s8, bp_90, 105, true);
+    assert(step_enabled(s8, Step::ReleaseLiveBlock { b: bp_90, freeing_txg: 105, snap_gated: true }));
+    lemma_reachable_step(layout, s8, Step::ReleaseLiveBlock { b: bp_90, freeing_txg: 105, snap_gated: true });
     lemma_step_release_live_block_preserves(s8, bp_90, 105, true);
     let s10 = step_commit_txg(s9);
+    assert(step_enabled(s9, Step::CommitTxg));
+    lemma_reachable_step(layout, s9, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s9);
     assert(s10.deadlists[100u64].contains(bp_90));
     assert(s10.durable_txg == 105 && s10.curr_txg == 106);
@@ -3184,10 +3721,16 @@ pub proof fn witness_draft_v4_counterexample_90_95_100_105_106()
         assert(s10.send_holds[1u64].hold_txg == 95);
     };
     let s11 = step_delete_snapshot(s10, 0);
+    assert(step_enabled(s10, Step::DeleteSnapshot(0)));
+    lemma_reachable_step(layout, s10, Step::DeleteSnapshot(0));
     lemma_step_delete_snapshot_preserves(s10, 0);
     let s12 = step_commit_txg(s11);
+    assert(step_enabled(s11, Step::CommitTxg));
+    lemma_reachable_step(layout, s11, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s11);
     let s_del = step_drain_durable(s12, 106);
+    assert(step_enabled(s12, Step::DrainDurable(106)));
+    lemma_reachable_step(layout, s12, Step::DrainDurable(106));
     lemma_step_drain_durable_preserves(s12, 106);
 
     theorem_exact_block_conservation(s_del);
@@ -3208,6 +3751,8 @@ pub proof fn witness_draft_v4_counterexample_90_95_100_105_106()
 
     // Release H_95: since freeing_txg == 106 <= durable_txg == 106, bp_90 drains immediately!
     let s_rel = step_release_hold_complete(s_del, 1);
+    assert(step_enabled(s_del, Step::ReleaseHold(1)));
+    lemma_reachable_step(layout, s_del, Step::ReleaseHold(1));
     lemma_step_release_hold_complete_preserves(s_del, 1);
     assert(s_rel.allocatable.contains(bp_90));
     assert(s_rel.held_union() =~= Set::empty());
@@ -3218,51 +3763,66 @@ pub proof fn witness_draft_v4_counterexample_90_95_100_105_106()
 }
 
 /// Witness (b1): Draft v5 §6.2 line 616 overlapping hold skip-forward check.
-///
-/// `bp_90` born at 90 under `H_95`, overwritten at 105 (into `HeldForSend[H_95]`
-/// with `freeing_txg = 105`), `H_106` created at 106. When `H_95` releases,
-/// `bp_90` MUST skip `H_106` (`106 >= 105`) and return directly to `Allocatable`.
+#[verifier::spinoff_prover]
 pub proof fn witness_overlapping_hold_skips_newer_hold()
     ensures
-        exists|s_rel: PoolState|
-            #[trigger] s_rel.wf()
-                && s_rel.send_holds.contains_key(2u64)
-                && s_rel.allocatable.contains(2080u64)
-                && !s_rel.held_union().contains(2080u64),
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_rel: PoolState|
+                #[trigger] reachable(layout, s_rel)
+                    && s_rel.wf()
+                    && s_rel.send_holds.contains_key(2u64)
+                    && s_rel.allocatable.contains(2080u64)
+                    && !s_rel.held_union().contains(2080u64)
+        }),
 {
     let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
     let bp_90: BlockId = 2080;
     lemma_data_region_contains_iff(layout, bp_90);
 
     let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
     lemma_init_empty_wf(layout);
-    let s1 = step_set_txg(s0, 89);
-    lemma_step_set_txg_preserves(s0, 89);
+    let s1 = iterate_commit(s0, 89);
+    lemma_iterate_commit_reachable(layout, s0, 89);
     let s2 = step_alloc(s1, bp_90);
+    assert(step_enabled(s1, Step::Alloc(bp_90)));
+    lemma_reachable_step(layout, s1, Step::Alloc(bp_90));
     lemma_step_alloc_preserves(s1, bp_90);
     let s3 = step_commit_txg(s2);
+    assert(step_enabled(s2, Step::CommitTxg));
+    lemma_reachable_step(layout, s2, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s2);
 
     // H_95 (hold_id = 1)
-    let s4 = step_set_txg(s3, 95);
-    lemma_step_set_txg_preserves(s3, 95);
+    let s4 = iterate_commit(s3, 5);
+    lemma_iterate_commit_reachable(layout, s3, 5);
     let s5 = step_create_send_hold(s4, 1);
+    assert(step_enabled(s4, Step::CreateSendHold(1)));
+    lemma_reachable_step(layout, s4, Step::CreateSendHold(1));
     lemma_step_create_send_hold_preserves(s4, 1);
 
     // Overwrite bp_90 at TXG 105 -> HeldForSend[H_95] with freeing_txg = 105
-    let s6 = step_set_txg(s5, 104);
-    lemma_step_set_txg_preserves(s5, 104);
+    let s6 = iterate_commit(s5, 9);
+    lemma_iterate_commit_reachable(layout, s5, 9);
     let s7 = step_release_live_block(s6, bp_90, 105, true);
+    assert(step_enabled(s6, Step::ReleaseLiveBlock { b: bp_90, freeing_txg: 105, snap_gated: true }));
+    lemma_reachable_step(layout, s6, Step::ReleaseLiveBlock { b: bp_90, freeing_txg: 105, snap_gated: true });
     lemma_step_release_live_block_preserves(s6, bp_90, 105, true);
     let s8 = step_commit_txg(s7);
+    assert(step_enabled(s7, Step::CommitTxg));
+    lemma_reachable_step(layout, s7, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s7);
-    assert(s8.held_for_send[1u64].contains(bp_90));
+    assert(s8.held_for_send.contains_key(1u64) && s8.held_for_send[1u64].contains(bp_90));
     assert(s8.held_freeing_txg[bp_90] == 105);
 
     // H_106 (hold_id = 2) created at TXG 106
-    let s9 = step_set_txg(s8, 106);
-    lemma_step_set_txg_preserves(s8, 106);
+    let s9 = iterate_commit(s8, 1);
+    lemma_iterate_commit_reachable(layout, s8, 1);
     let s10 = step_create_send_hold(s9, 2);
+    assert(step_enabled(s9, Step::CreateSendHold(2)));
+    lemma_reachable_step(layout, s9, Step::CreateSendHold(2));
     lemma_step_create_send_hold_preserves(s9, 2);
 
     // Release H_95: H_106 does NOT cover (90, 105) because 106 >= 105!
@@ -3276,54 +3836,66 @@ pub proof fn witness_overlapping_hold_skips_newer_hold()
         };
     };
     let s_rel = step_release_hold_complete(s10, 1);
+    assert(step_enabled(s10, Step::ReleaseHold(1)));
+    lemma_reachable_step(layout, s10, Step::ReleaseHold(1));
     lemma_step_release_hold_complete_preserves(s10, 1);
     assert(s_rel.allocatable.contains(bp_90));
     assert(!s_rel.held_union().contains(bp_90));
 }
 
 /// Witness (b2): Overlapping hold release + demotion (two active holds `H_90` + `H_95`).
-///
-/// `bp_80` born at 80, `H_90` (id 1) and `H_95` (id 2) both cover `(80, 100)`.
-/// Overwrite at 100 assigns `bp_80` to newest covering hold `H_95`.
-/// Releasing `H_95` **demotes** `bp_80` into `H_90` (preserving `freeing_txg = 100`,
-/// staying out of `Allocatable`). Revoking `H_90` after TXG 100 is durable drains
-/// `bp_80` to `Allocatable` with zero leaks.
+#[verifier::spinoff_prover]
 pub proof fn witness_overlapping_hold_demotion_and_revoke()
     ensures
-        exists|s_mid: PoolState, s_end: PoolState|
-            #[trigger] s_mid.wf()
-                && s_mid.held_for_send[1u64].contains(2080u64)
-                && !s_mid.allocatable.contains(2080u64)
-                && #[trigger] s_end.wf()
-                && s_end.allocatable.contains(2080u64)
-                && s_end.held_union() =~= Set::empty(),
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_mid: PoolState, s_end: PoolState|
+                #[trigger] reachable(layout, s_mid)
+                    && s_mid.wf()
+                    && s_mid.held_for_send[1u64].contains(2080u64)
+                    && !s_mid.allocatable.contains(2080u64)
+                    && #[trigger] reachable(layout, s_end)
+                    && s_end.wf()
+                    && s_end.allocatable.contains(2080u64)
+                    && s_end.held_union() =~= Set::empty()
+        }),
 {
     let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
     let bp_80: BlockId = 2080;
     lemma_data_region_contains_iff(layout, bp_80);
 
     let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
     lemma_init_empty_wf(layout);
-    let s1 = step_set_txg(s0, 79);
-    lemma_step_set_txg_preserves(s0, 79);
+    let s1 = iterate_commit(s0, 79);
+    lemma_iterate_commit_reachable(layout, s0, 79);
     let s2 = step_alloc(s1, bp_80);
+    assert(step_enabled(s1, Step::Alloc(bp_80)));
+    lemma_reachable_step(layout, s1, Step::Alloc(bp_80));
     lemma_step_alloc_preserves(s1, bp_80);
     let s3 = step_commit_txg(s2);
+    assert(step_enabled(s2, Step::CommitTxg));
+    lemma_reachable_step(layout, s2, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s2);
 
     // H_90 (id 1) and H_95 (id 2)
-    let s4 = step_set_txg(s3, 90);
-    lemma_step_set_txg_preserves(s3, 90);
+    let s4 = iterate_commit(s3, 10);
+    lemma_iterate_commit_reachable(layout, s3, 10);
     let s5 = step_create_send_hold(s4, 1);
+    assert(step_enabled(s4, Step::CreateSendHold(1)));
+    lemma_reachable_step(layout, s4, Step::CreateSendHold(1));
     lemma_step_create_send_hold_preserves(s4, 1);
-    let s6 = step_set_txg(s5, 95);
-    lemma_step_set_txg_preserves(s5, 95);
+    let s6 = iterate_commit(s5, 5);
+    lemma_iterate_commit_reachable(layout, s5, 5);
     let s7 = step_create_send_hold(s6, 2);
+    assert(step_enabled(s6, Step::CreateSendHold(2)));
+    lemma_reachable_step(layout, s6, Step::CreateSendHold(2));
     lemma_step_create_send_hold_preserves(s6, 2);
 
     // Overwrite at TXG 100 -> goes to newest covering hold H_95 (id 2)
-    let s8 = step_set_txg(s7, 99);
-    lemma_step_set_txg_preserves(s7, 99);
+    let s8 = iterate_commit(s7, 4);
+    lemma_iterate_commit_reachable(layout, s7, 4);
     assert(s8.send_holds.contains_key(1u64) && s8.send_holds[1u64].hold_txg == 90);
     assert(s8.send_holds.contains_key(2u64) && s8.send_holds[2u64].hold_txg == 95);
     assert(has_covering_hold_in(s8.send_holds, s8.birth_txg[bp_80], 100));
@@ -3338,16 +3910,22 @@ pub proof fn witness_overlapping_hold_demotion_and_revoke()
         }
     };
     let s9 = step_release_live_block(s8, bp_80, 100, true);
+    assert(step_enabled(s8, Step::ReleaseLiveBlock { b: bp_80, freeing_txg: 100, snap_gated: true }));
+    lemma_reachable_step(layout, s8, Step::ReleaseLiveBlock { b: bp_80, freeing_txg: 100, snap_gated: true });
     lemma_step_release_live_block_preserves(s8, bp_80, 100, true);
     let s10 = step_commit_txg(s9);
+    assert(step_enabled(s9, Step::CommitTxg));
+    lemma_reachable_step(layout, s9, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s9);
     assert(s10.held_for_send.contains_key(2u64) && s10.held_for_send[2u64].contains(bp_80));
 
-    // Release H_95 (id 2): demotes bp_80 to H_90 (id 1)!
+    // Release H_95 (id 2): strictly demotes bp_80 to older hold H_90 (id 1)!
     assert(has_covering_hold_in(s10.send_holds.remove(2), s10.birth_txg[bp_80], 100)) by {
         assert(s10.send_holds.remove(2).contains_key(1u64));
     };
     let s_mid = step_release_hold_complete(s10, 2);
+    assert(step_enabled(s10, Step::ReleaseHold(2)));
+    lemma_reachable_step(layout, s10, Step::ReleaseHold(2));
     lemma_step_release_hold_complete_preserves(s10, 2);
     assert(s_mid.held_union().contains(bp_80));
     lemma_map_set_union_contains_iff(s_mid.held_for_send, bp_80);
@@ -3360,7 +3938,12 @@ pub proof fn witness_overlapping_hold_demotion_and_revoke()
     assert(!s_mid.allocatable.contains(bp_80));
 
     // Revoke remaining hold H_90 oldest-to-newest -> drains straight to Allocatable!
-    let s_end = step_revoke_all_oldest_first(s_mid);
+    let s_rev1 = step_revoke_oldest(s_mid);
+    assert(step_enabled(s_mid, Step::RevokeOldest));
+    lemma_reachable_step(layout, s_mid, Step::RevokeOldest);
+    let s_end = step_revoke_oldest(s_rev1);
+    assert(step_enabled(s_rev1, Step::RevokeOldest));
+    lemma_reachable_step(layout, s_rev1, Step::RevokeOldest);
     theorem_revoke_all_oldest_first_empties_holds(s_mid);
     assert(s_end.allocatable.contains(bp_80));
     assert(s_end.held_union() =~= Set::empty());
@@ -3387,14 +3970,17 @@ pub open spec fn cleanup_stage1_state() -> PoolState {
 }
 
 #[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
 proof fn lemma_cleanup_stage1_wf()
     ensures
         ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
             let s12 = cleanup_stage1_state();
             let b1: BlockId = 2080;
             let b2: BlockId = 2081;
             let b3: BlockId = 2082;
-            s12.at_commit_boundary()
+            reachable(layout, s12)
+                && s12.at_commit_boundary()
                 && s12.durable_txg == 3
                 && s12.curr_txg == 4
                 && s12.snapshots.len() == 2
@@ -3426,32 +4012,58 @@ proof fn lemma_cleanup_stage1_wf()
     lemma_data_region_contains_iff(layout, b3);
 
     let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
     lemma_init_empty_wf(layout);
     let s1 = step_alloc(s0, b1);
+    assert(step_enabled(s0, Step::Alloc(b1)));
+    lemma_reachable_step(layout, s0, Step::Alloc(b1));
     lemma_step_alloc_preserves(s0, b1);
     let s2 = step_commit_txg(s1);
+    assert(step_enabled(s1, Step::CommitTxg));
+    lemma_reachable_step(layout, s1, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s1);
     let s3 = step_create_snapshot(s2);
+    assert(step_enabled(s2, Step::CreateSnapshot));
+    lemma_reachable_step(layout, s2, Step::CreateSnapshot);
     lemma_step_create_snapshot_preserves(s2);
     let s4 = step_create_send_hold(s3, 1);
+    assert(step_enabled(s3, Step::CreateSendHold(1)));
+    lemma_reachable_step(layout, s3, Step::CreateSendHold(1));
     lemma_step_create_send_hold_preserves(s3, 1);
 
     let s5 = step_alloc(s4, b2);
+    assert(step_enabled(s4, Step::Alloc(b2)));
+    lemma_reachable_step(layout, s4, Step::Alloc(b2));
     lemma_step_alloc_preserves(s4, b2);
     let s6 = step_release_live_block(s5, b1, 2, true);
+    assert(step_enabled(s5, Step::ReleaseLiveBlock { b: b1, freeing_txg: 2, snap_gated: true }));
+    lemma_reachable_step(layout, s5, Step::ReleaseLiveBlock { b: b1, freeing_txg: 2, snap_gated: true });
     lemma_step_release_live_block_preserves(s5, b1, 2, true);
     let s7 = step_commit_txg(s6);
+    assert(step_enabled(s6, Step::CommitTxg));
+    lemma_reachable_step(layout, s6, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s6);
     let s8 = step_create_snapshot(s7);
+    assert(step_enabled(s7, Step::CreateSnapshot));
+    lemma_reachable_step(layout, s7, Step::CreateSnapshot);
     lemma_step_create_snapshot_preserves(s7);
     let s9 = step_create_send_hold(s8, 2);
+    assert(step_enabled(s8, Step::CreateSendHold(2)));
+    lemma_reachable_step(layout, s8, Step::CreateSendHold(2));
     lemma_step_create_send_hold_preserves(s8, 2);
 
     let s10 = step_alloc(s9, b3);
+    assert(step_enabled(s9, Step::Alloc(b3)));
+    lemma_reachable_step(layout, s9, Step::Alloc(b3));
     lemma_step_alloc_preserves(s9, b3);
     let s11 = step_release_live_block(s10, b2, 3, true);
+    assert(step_enabled(s10, Step::ReleaseLiveBlock { b: b2, freeing_txg: 3, snap_gated: true }));
+    lemma_reachable_step(layout, s10, Step::ReleaseLiveBlock { b: b2, freeing_txg: 3, snap_gated: true });
     lemma_step_release_live_block_preserves(s10, b2, 3, true);
     let s12 = step_commit_txg(s11);
+    assert(step_enabled(s11, Step::CommitTxg));
+    lemma_reachable_step(layout, s11, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s11);
     assert(s12.deadlists[1u64] =~= Set::empty().insert(b1));
     assert(s12.deadlists[2u64] =~= Set::empty().insert(b2));
@@ -3466,45 +4078,63 @@ proof fn lemma_cleanup_stage1_wf()
 #[verifier::spinoff_prover]
 pub proof fn witness_full_cleanup_zero_leaks_and_restart()
     ensures
-        exists|s_clean: PoolState, s_restarted: PoolState|
-            #[trigger] s_clean.at_commit_boundary()
-                && s_clean.allocatable =~= s_clean.layout.data_region()
-                && s_clean.allocatable.len() == s_clean.layout.data_blocks_count()
-                && s_clean.live_reachable =~= Set::empty()
-                && s_clean.deadlist_union() =~= Set::empty()
-                && s_clean.deferred_union() =~= Set::empty()
-                && s_clean.held_union() =~= Set::empty()
-                && #[trigger] s_restarted.at_commit_boundary()
-                && s_restarted.allocatable =~= s_restarted.free_alloc_tree
-                && s_restarted.send_holds.dom().len() == 0,
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_clean: PoolState, s_restarted: PoolState|
+                #[trigger] reachable(layout, s_clean)
+                    && s_clean.at_commit_boundary()
+                    && s_clean.allocatable =~= s_clean.layout.data_region()
+                    && s_clean.allocatable.len() == s_clean.layout.data_blocks_count()
+                    && s_clean.live_reachable =~= Set::empty()
+                    && s_clean.deadlist_union() =~= Set::empty()
+                    && s_clean.deferred_union() =~= Set::empty()
+                    && s_clean.held_union() =~= Set::empty()
+                    && #[trigger] reachable(layout, s_restarted)
+                    && s_restarted.at_commit_boundary()
+                    && s_restarted.allocatable =~= s_restarted.free_alloc_tree
+                    && s_restarted.send_holds.dom().len() == 0
+        }),
 {
-    let b1: BlockId = 2080;
-    let b2: BlockId = 2081;
+    let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
     let b3: BlockId = 2082;
 
     let s12 = cleanup_stage1_state();
     lemma_cleanup_stage1_wf();
 
-    // Delete S_2 (index 1): b2 (birth 2 > S_1.txg = 1) enters HeldForSend[H_2] (since 2 <= 2 < 4)
     let s13 = step_delete_snapshot(s12, 1);
+    assert(step_enabled(s12, Step::DeleteSnapshot(1)));
+    lemma_reachable_step(layout, s12, Step::DeleteSnapshot(1));
     lemma_step_delete_snapshot_preserves(s12, 1);
-    // Delete S_1 (index 0): b1 (birth 1 <= 1 < 4) enters HeldForSend[H_2]
     let s14 = step_delete_snapshot(s13, 0);
+    assert(step_enabled(s13, Step::DeleteSnapshot(0)));
+    lemma_reachable_step(layout, s13, Step::DeleteSnapshot(0));
     lemma_step_delete_snapshot_preserves(s13, 0);
-    // Overwrite b3 (birth 3) -> DeferredFree[4] (no hold covers 3..4)
     let s15 = step_release_live_block(s14, b3, 4, true);
+    assert(step_enabled(s14, Step::ReleaseLiveBlock { b: b3, freeing_txg: 4, snap_gated: true }));
+    lemma_reachable_step(layout, s14, Step::ReleaseLiveBlock { b: b3, freeing_txg: 4, snap_gated: true });
     lemma_step_release_live_block_preserves(s14, b3, 4, true);
     let s16 = step_commit_txg(s15);
+    assert(step_enabled(s15, Step::CommitTxg));
+    lemma_reachable_step(layout, s15, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s15);
 
-    // Test restart path directly from s16 (with live volatile holds + deferred queue!)
+    // Test restart path directly from s16
     let s_restarted = step_restart(s16);
+    assert(step_enabled(s16, Step::Restart));
+    lemma_reachable_step(layout, s16, Step::Restart);
     theorem_restart_reclaims_all_free_zero_leaks(s16);
 
-    // Test clean revoke + drain path: revoke all holds oldest-to-newest, drain durable(4)
-    let s17 = step_revoke_all_oldest_first(s16);
+    // Clean revoke + drain path: revoke all holds oldest-to-newest, drain durable(4)
+    let s_r1 = step_revoke_oldest(s16);
+    assert(step_enabled(s16, Step::RevokeOldest));
+    lemma_reachable_step(layout, s16, Step::RevokeOldest);
+    let s17 = step_revoke_oldest(s_r1);
+    assert(step_enabled(s_r1, Step::RevokeOldest));
+    lemma_reachable_step(layout, s_r1, Step::RevokeOldest);
     theorem_revoke_all_oldest_first_empties_holds(s16);
     let s_clean = step_drain_durable(s17, 4);
+    assert(step_enabled(s17, Step::DrainDurable(4)));
+    lemma_reachable_step(layout, s17, Step::DrainDurable(4));
     lemma_step_drain_durable_preserves(s17, 4);
 
     theorem_exact_block_conservation(s_clean);
@@ -3517,49 +4147,61 @@ pub proof fn witness_full_cleanup_zero_leaks_and_restart()
 }
 
 /// Witness (d): §6.2 line 618 deferred-reuse crash safety (`100 -> 101 -> 102`).
-///
-/// Snapshot `S_100`, durable recovery root `R_101` containing `b_101` (born 101).
-/// In open TXG 102, `b_101` is overwritten → enters `DeferredFree[102]` (NOT
-/// `Allocatable`). Even after `drain_durable(101)` runs, `b_101` stays out of
-/// `Allocatable`. Restarting before uberblock 102 is durable recovers `R_101`
-/// intact with `allocatable == free_alloc_tree` (zero leaks).
+#[verifier::spinoff_prover]
 pub proof fn witness_deferred_reuse_recovery_root_100_101_102()
     ensures
-        exists|s_open: PoolState, s_rec: PoolState|
-            #[trigger] s_open.wf()
-                && s_open.recovery_root_blocks.contains(2080u64)
-                && s_open.deferred_free[102u64].contains(2080u64)
-                && !s_open.allocatable.contains(2080u64)
-                && #[trigger] s_rec.at_commit_boundary()
-                && s_rec.recovery_root_blocks.contains(2080u64)
-                && !s_rec.allocatable.contains(2080u64)
-                && s_rec.allocatable =~= s_rec.free_alloc_tree,
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_open: PoolState, s_rec: PoolState|
+                #[trigger] reachable(layout, s_open)
+                    && s_open.wf()
+                    && s_open.recovery_root_blocks.contains(2080u64)
+                    && s_open.deferred_free[102u64].contains(2080u64)
+                    && !s_open.allocatable.contains(2080u64)
+                    && #[trigger] reachable(layout, s_rec)
+                    && s_rec.at_commit_boundary()
+                    && s_rec.recovery_root_blocks.contains(2080u64)
+                    && !s_rec.allocatable.contains(2080u64)
+                    && s_rec.allocatable =~= s_rec.free_alloc_tree
+        }),
 {
     let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
     let b_101: BlockId = 2080;
     lemma_data_region_contains_iff(layout, b_101);
 
     let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
     lemma_init_empty_wf(layout);
 
     // TXG 100: create empty snapshot S_100.
-    let s1 = step_set_txg(s0, 100);
-    lemma_step_set_txg_preserves(s0, 100);
+    let s1 = iterate_commit(s0, 100);
+    lemma_iterate_commit_reachable(layout, s0, 100);
     let s2 = step_create_snapshot(s1);
+    assert(step_enabled(s1, Step::CreateSnapshot));
+    lemma_reachable_step(layout, s1, Step::CreateSnapshot);
     lemma_step_create_snapshot_preserves(s1);
 
     // TXG 101: allocate b_101 (birth_txg = 101) and commit R_101.
     let s3 = step_alloc(s2, b_101);
+    assert(step_enabled(s2, Step::Alloc(b_101)));
+    lemma_reachable_step(layout, s2, Step::Alloc(b_101));
     lemma_step_alloc_preserves(s2, b_101);
     let s4 = step_commit_txg(s3);
+    assert(step_enabled(s3, Step::CommitTxg));
+    lemma_reachable_step(layout, s3, Step::CommitTxg);
     lemma_step_commit_txg_preserves(s3);
     assert(s4.durable_txg == 101 && s4.curr_txg == 102);
     assert(s4.recovery_root_blocks.contains(b_101));
 
     // TXG 102 (uncommitted): overwrite b_101 -> DeferredFree[102]; drain_durable(101).
     let s5 = step_release_live_block(s4, b_101, 102, true);
+    assert(step_enabled(s4, Step::ReleaseLiveBlock { b: b_101, freeing_txg: 102, snap_gated: true }));
+    lemma_reachable_step(layout, s4, Step::ReleaseLiveBlock { b: b_101, freeing_txg: 102, snap_gated: true });
     lemma_step_release_live_block_preserves(s4, b_101, 102, true);
     let s_open = step_drain_durable(s5, 101);
+    assert(step_enabled(s5, Step::DrainDurable(101)));
+    lemma_reachable_step(layout, s5, Step::DrainDurable(101));
     lemma_step_drain_durable_preserves(s5, 101);
     theorem_no_premature_reuse(s_open, b_101);
     assert(s_open.deferred_free.contains_key(102u64) && s_open.deferred_free[102u64].contains(b_101));
@@ -3567,12 +4209,211 @@ pub proof fn witness_deferred_reuse_recovery_root_100_101_102()
 
     // Crash before uberblock 102 is durable: restart recovers R_101 intact!
     let s_rec = step_restart(s_open);
-    assert(s_rec.deferred_union() =~= Set::empty());
-    assert(s_rec.held_union() =~= Set::empty());
-    assert(s_rec.at_commit_boundary());
+    assert(step_enabled(s_open, Step::Restart));
+    lemma_reachable_step(layout, s_open, Step::Restart);
+    theorem_restart_reclaims_all_free_zero_leaks(s_open);
     assert(s_rec.recovery_root_blocks.contains(b_101));
     assert(!s_rec.allocatable.contains(b_101));
     assert(s_rec.allocatable =~= s_rec.free_alloc_tree);
+}
+
+/// Witness (e) (P1): Delete a snapshot mid-TXG, crash BEFORE commit —
+/// the durable snapshot, its deadlist entry, and its root block all survive
+/// intact and disjoint from `allocatable`, with zero leaks.
+#[verifier::spinoff_prover]
+pub proof fn witness_delete_snapshot_crash_before_commit_recovers_snapshot()
+    ensures
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s_mid: PoolState, s_rec: PoolState|
+                #[trigger] reachable(layout, s_mid)
+                    && s_mid.wf()
+                    && s_mid.snapshots.len() == 0
+                    && s_mid.durable_on_disk.snapshots.len() == 1
+                    && s_mid.durable_on_disk.deadlists[100u64].contains(2080u64)
+                    && s_mid.deferred_free[106u64].contains(2080u64)
+                    && !s_mid.allocatable.contains(2080u64)
+                    && #[trigger] reachable(layout, s_rec)
+                    && s_rec.at_commit_boundary()
+                    && s_rec.snapshots.len() == 1
+                    && s_rec.snapshots[0].snap_txg == 100
+                    && s_rec.snapshots[0].root_blocks.contains(2080u64)
+                    && s_rec.deadlists[100u64].contains(2080u64)
+                    && !s_rec.allocatable.contains(2080u64)
+                    && s_rec.allocatable =~= s_rec.free_alloc_tree
+        }),
+{
+    let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+    let b1: BlockId = 2080;
+    lemma_data_region_contains_iff(layout, b1);
+
+    let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
+    lemma_init_empty_wf(layout);
+
+    // TXG 90: allocate b1 and commit; TXG 100: snapshot S_100 (contains b1).
+    let s1 = iterate_commit(s0, 89);
+    lemma_iterate_commit_reachable(layout, s0, 89);
+    let s2 = step_alloc(s1, b1);
+    assert(step_enabled(s1, Step::Alloc(b1)));
+    lemma_reachable_step(layout, s1, Step::Alloc(b1));
+    lemma_step_alloc_preserves(s1, b1);
+    let s3 = iterate_commit(s2, 11);
+    lemma_iterate_commit_reachable(layout, s2, 11);
+    let s4 = step_create_snapshot(s3);
+    assert(step_enabled(s3, Step::CreateSnapshot));
+    lemma_reachable_step(layout, s3, Step::CreateSnapshot);
+    lemma_step_create_snapshot_preserves(s3);
+
+    // TXG 105: overwrite b1 -> Deadlist[S_100], commit TXG 105.
+    let s5 = iterate_commit(s4, 4);
+    lemma_iterate_commit_reachable(layout, s4, 4);
+    let s6 = step_release_live_block(s5, b1, 105, true);
+    assert(step_enabled(s5, Step::ReleaseLiveBlock { b: b1, freeing_txg: 105, snap_gated: true }));
+    lemma_reachable_step(layout, s5, Step::ReleaseLiveBlock { b: b1, freeing_txg: 105, snap_gated: true });
+    lemma_step_release_live_block_preserves(s5, b1, 105, true);
+    let s7 = step_commit_txg(s6);
+    assert(step_enabled(s6, Step::CommitTxg));
+    lemma_reachable_step(layout, s6, Step::CommitTxg);
+    lemma_step_commit_txg_preserves(s6);
+
+    // TXG 106 (uncommitted): delete S_100 -> b1 enters DeferredFree[106], stays
+    // in durable_on_disk.deadlists[100], and stays disjoint from allocatable!
+    let s_mid = step_delete_snapshot(s7, 0);
+    assert(step_enabled(s7, Step::DeleteSnapshot(0)));
+    lemma_reachable_step(layout, s7, Step::DeleteSnapshot(0));
+    lemma_step_delete_snapshot_preserves(s7, 0);
+    theorem_no_premature_reuse(s_mid, b1);
+    assert(s_mid.snapshots.len() == 0);
+    assert(s_mid.durable_on_disk.snapshots.len() == 1);
+    assert(s_mid.durable_on_disk.deadlists[100u64].contains(b1));
+    assert(s_mid.deferred_free[106u64].contains(b1));
+    assert(!s_mid.allocatable.contains(b1));
+
+    // Crash BEFORE TXG 106 commits: restart restores S_100 and its deadlist intact!
+    let s_rec = step_restart(s_mid);
+    assert(step_enabled(s_mid, Step::Restart));
+    lemma_reachable_step(layout, s_mid, Step::Restart);
+    theorem_restart_reclaims_all_free_zero_leaks(s_mid);
+    assert(s_rec.snapshots.len() == 1);
+    assert(s_rec.snapshots[0].snap_txg == 100);
+    assert(s_rec.snapshots[0].root_blocks.contains(b1));
+    assert(s_rec.deadlists[100u64].contains(b1));
+    assert(!s_rec.allocatable.contains(b1));
+    assert(s_rec.allocatable =~= s_rec.free_alloc_tree);
+}
+
+/// Witness (f) (P2-5, order-sensitive): revoking the oldest hold alone (`H_90`)
+/// frees **zero** blocks when `bp_80` sits in the newer hold `H_95`; revoking
+/// the next hold (`H_95`) then drains `bp_80` to `allocatable`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
+pub proof fn witness_revoke_oldest_alone_frees_zero()
+    ensures
+        ({
+            let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+            exists|s0_h: PoolState, s1_h: PoolState, s2_h: PoolState|
+                #[trigger] reachable(layout, s0_h)
+                    && s0_h.send_holds.dom().len() == 2
+                    && oldest_hold_id(s0_h.send_holds) == Some(1u64)
+                    && s0_h.held_for_send[2u64].contains(2080u64)
+                    && !s0_h.allocatable.contains(2080u64)
+                    && #[trigger] reachable(layout, s1_h)
+                    && s1_h == step_revoke_oldest(s0_h)
+                    && s1_h.allocatable == s0_h.allocatable
+                    && s1_h.held_union() =~= s0_h.held_union()
+                    && !s1_h.allocatable.contains(2080u64)
+                    && #[trigger] reachable(layout, s2_h)
+                    && s2_h == step_revoke_oldest(s1_h)
+                    && s2_h.allocatable.contains(2080u64)
+                    && s2_h.held_union() =~= Set::empty()
+        }),
+{
+    let layout = PoolLayout { total_blocks: 2176, log_blocks: DEFAULT_LOG_BLOCKS };
+    let bp_80: BlockId = 2080;
+    lemma_data_region_contains_iff(layout, bp_80);
+
+    let s0 = step_init_empty(layout);
+    assert(reachable_in(layout, s0, 0));
+    assert(reachable(layout, s0));
+    lemma_init_empty_wf(layout);
+    let s1 = iterate_commit(s0, 79);
+    lemma_iterate_commit_reachable(layout, s0, 79);
+    let s2 = step_alloc(s1, bp_80);
+    assert(step_enabled(s1, Step::Alloc(bp_80)));
+    lemma_reachable_step(layout, s1, Step::Alloc(bp_80));
+    lemma_step_alloc_preserves(s1, bp_80);
+    let s3 = iterate_commit(s2, 11);
+    lemma_iterate_commit_reachable(layout, s2, 11);
+    let s4 = step_create_send_hold(s3, 1);
+    assert(step_enabled(s3, Step::CreateSendHold(1)));
+    lemma_reachable_step(layout, s3, Step::CreateSendHold(1));
+    lemma_step_create_send_hold_preserves(s3, 1);
+    let s5 = iterate_commit(s4, 5);
+    lemma_iterate_commit_reachable(layout, s4, 5);
+    let s6 = step_create_send_hold(s5, 2);
+    assert(step_enabled(s5, Step::CreateSendHold(2)));
+    lemma_reachable_step(layout, s5, Step::CreateSendHold(2));
+    lemma_step_create_send_hold_preserves(s5, 2);
+    let s7 = iterate_commit(s6, 4);
+    lemma_iterate_commit_reachable(layout, s6, 4);
+    assert(s7.send_holds.contains_key(1u64) && s7.send_holds[1u64].hold_txg == 90);
+    assert(s7.send_holds.contains_key(2u64) && s7.send_holds[2u64].hold_txg == 95);
+    assert(has_covering_hold_in(s7.send_holds, s7.birth_txg[bp_80], 100));
+    lemma_newest_covering_hold_iff(s7.send_holds, s7.birth_txg[bp_80], 100);
+    let best = newest_covering_hold_in(s7.send_holds, s7.birth_txg[bp_80], 100).unwrap();
+    assert(best == 2u64) by {
+        assert(s7.send_holds.contains_key(best));
+        assert(best == 1u64 || best == 2u64);
+        if best == 1u64 {
+            assert(hold_is_newer(s7.send_holds, 1u64, 2u64));
+            assert(false);
+        }
+    };
+    let s8 = step_release_live_block(s7, bp_80, 100, true);
+    assert(step_enabled(s7, Step::ReleaseLiveBlock { b: bp_80, freeing_txg: 100, snap_gated: true }));
+    lemma_reachable_step(layout, s7, Step::ReleaseLiveBlock { b: bp_80, freeing_txg: 100, snap_gated: true });
+    lemma_step_release_live_block_preserves(s7, bp_80, 100, true);
+    let s0_h = step_commit_txg(s8);
+    assert(step_enabled(s8, Step::CommitTxg));
+    lemma_reachable_step(layout, s8, Step::CommitTxg);
+    lemma_step_commit_txg_preserves(s8);
+
+    // Confirm oldest_hold_id == Some(1u64) (H_90), while bp_80 sits in H_95 (id 2).
+    assert(s0_h.send_holds.contains_key(1u64) && s0_h.send_holds[1u64].hold_txg == 90);
+    assert(s0_h.send_holds.contains_key(2u64) && s0_h.send_holds[2u64].hold_txg == 95);
+    assert(s0_h.send_holds.dom() =~= Set::empty().insert(1u64).insert(2u64));
+    assert(s0_h.send_holds.dom().len() == 2);
+    lemma_oldest_hold_id_spec(s0_h.send_holds);
+    let oldest = oldest_hold_id(s0_h.send_holds).unwrap();
+    assert(oldest == 1u64) by {
+        assert(s0_h.send_holds.contains_key(oldest));
+        assert(oldest == 1u64 || oldest == 2u64);
+        if oldest == 2u64 {
+            assert(hold_is_newer(s0_h.send_holds, 1u64, 2u64));
+            assert(false);
+        }
+    };
+    assert(s0_h.held_for_send.contains_key(2u64) && s0_h.held_for_send[2u64].contains(bp_80));
+    assert(!s0_h.held_for_send.contains_key(1u64) || s0_h.held_for_send[1u64] =~= Set::empty());
+
+    // Revoking oldest (H_90) frees ZERO blocks!
+    let s1_h = step_revoke_oldest(s0_h);
+    assert(step_enabled(s0_h, Step::RevokeOldest));
+    lemma_reachable_step(layout, s0_h, Step::RevokeOldest);
+    lemma_step_revoke_oldest_preserves(s0_h);
+    assert(s1_h.allocatable == s0_h.allocatable);
+    assert(s1_h.held_union() =~= s0_h.held_union());
+    assert(!s1_h.allocatable.contains(bp_80));
+
+    // Revoking next (H_95) drains bp_80 cleanly to allocatable!
+    let s2_h = step_revoke_oldest(s1_h);
+    assert(step_enabled(s1_h, Step::RevokeOldest));
+    lemma_reachable_step(layout, s1_h, Step::RevokeOldest);
+    theorem_revoke_all_oldest_first_empties_holds(s0_h);
+    assert(s2_h.allocatable.contains(bp_80));
+    assert(s2_h.held_union() =~= Set::empty());
 }
 
 } // verus!

@@ -43,7 +43,7 @@ Currently included checks and proofs:
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
-  - [`verify/verus/snapfs_block_conservation.rs`](../verify/verus/snapfs_block_conservation.rs) (`FS41` model-level block conservation, snapshot/deadlist/send-hold non-reuse, oldest-to-newest hold revocation, leak-free drain/restart, and Draft v4/v5 witnesses; cross-snapshot deadlist disjointness maintained inductively)
+  - [`verify/verus/snapfs_block_conservation.rs`](../verify/verus/snapfs_block_conservation.rs) (`FS41` standalone model-level pool duplicating/specializing `FS40` at commit `e6121f33f082b338f420cd4bf2fe8f90378232d6`: `Step`/`next`/`reachable` closure, 5-way block conservation, durable live/snapshot/deadlist + send-hold non-reuse, general mid-TXG `step_restart`, strictly-older hold demotion, oldest-to-newest hold revocation, and 7 reachable witnesses; explicit scope limits documented in file header and `docs/skyuos-m7-notes.md`)
   - [`verify/verus/virtio_ring_progress.rs`](../verify/verus/virtio_ring_progress.rs) (`VG41` model-level split-ring free-list invariants, progress, `VG02` wrap saturation, and store-buffered no-lost-wakeup `EVENT_IDX` safety proofs + unfenced counterexample trace)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
