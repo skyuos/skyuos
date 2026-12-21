@@ -1,10 +1,15 @@
 //! Fixed hold, snapshot-deletion, revocation, and overlapping-drain test suite (`FS32`).
 //!
-//! Milestone M1 gate covering `docs/skyuos-design.md` §§6.2, 6.3, and 9 end-to-end
-//! against real `snapfs-core` + `SimBlockDev`:
+//! Milestone M1 gate covering `docs/skyuos-design.md` §§6.2, 6.3, and 9 against
+//! `snapfs-core` + `SimBlockDev` (Rule 2 `Pool::delete_snapshot`,
+//! `Pool::release_hold`, `send_full`, `recv_bytes`, `drain_deferred_tracker`,
+//! and `Pool::open` run directly at the `Pool` level; ordinary `commit_txg`
+//! under active holds and `enforce_hold_reserve`/`reclaim_for_allocation`/
+//! `prepare_write` route through a shadow `PoolAllocator` pending `FS22` #104):
 //!
 //! 1. Older send hold against Rule 2 snapshot deletion (`90 -> 95 -> 100 -> 105 -> 106`),
-//!    including a 32-slot uberblock ring wrap with subsequent overwrites/drains,
+//!    including a lower-bound witness born at TXG 97 (must not enter `H_95`),
+//!    a 32-slot uberblock ring wrap with subsequent overwrites/drains,
 //!    fresh-cache `send_full` verification (plus `recv_bytes` round-trip) from the
 //!    held root `BlkPtr`, and clean drain on hold release.
 //! 2. Older send hold against middle snapshot deletion (`s85`, `H_95`, `s100`, `s110`),
@@ -17,11 +22,14 @@
 //! 4. Overlapping hold release (both orders: `H1` first with the §6.2 Draft v5
 //!    `H3` skip-forward check, and `H2` first verifying demotion into `H1`),
 //!    `send_full` verification on whichever hold remains, and zero-leak drain.
-//! 5. Continuous 10-generation chain of overlapping holds verifying bounded
-//!    `retained_blocks` and prompt drain (no starvation/permanent pinning), plus
-//!    `SimBlockDev::crash_power_loss()` restart dropping volatile holds with
+//! 5. Continuous 10-generation chain of overlapping holds verifying prompt drain
+//!    (no starvation/permanent pinning), plus `SimBlockDev::crash_power_loss()`
+//!    with an uncommitted pending write dropping volatile holds with
 //!    `SnapRevokeReason::Restart` and recovering 100% of `on_disk_free` blocks.
-//! 6. Post-delete `SendHoldTable::enforce_hold_reserve` catching reserve overflow
+//! 6. Lag-one steady-state chain keeping two holds (`H_k` and `H_{k+1}`)
+//!    simultaneously active at every overwrite, asserting constant-bounded
+//!    `retained_blocks()` and draining to `0` at the end.
+//! 7. Post-delete `SendHoldTable::enforce_hold_reserve` catching reserve overflow
 //!    caused by newly held Rule 2 blocks (single-hold and two-hold cases,
 //!    reconciling the `FS16` handoff note).
 
@@ -208,6 +216,20 @@ fn commit_with_holds(
     let res = pool.commit_txg(dev, ts, false, force).unwrap();
     route_commit_freed_through_holds(pool, tracker, holds, &res);
     res
+}
+
+/// Counts exact dataset blocks in `res.freed` whose `birth_txg <= hold_txg < res.committed_txg`.
+fn expected_held_in_commit(res: &TxgCommitResult, hold_txg: Txg) -> usize {
+    res.freed
+        .iter()
+        .filter(|bp| {
+            !bp.is_hole()
+                && bp.obj_type != ObjectType::AllocTree.as_u8()
+                && bp.obj_type != ObjectType::Deadlist.as_u8()
+                && bp.birth_txg <= hold_txg
+                && hold_txg < res.committed_txg
+        })
+        .count()
 }
 
 /// Advances `pool` with forced no-op commits until `committed_txg == target_txg`,
@@ -490,6 +512,30 @@ fn older_hold_against_snapshot_deletion_and_full_send_verifies() {
     let h95 = holds.create_hold(ub95.txg, ub95.root_bp).unwrap();
     assert_eq!(ub95.txg, Txg::new(95));
 
+    // TXG 97: lower-bound witness born AFTER H_95 (must NOT enter H_95 on delete).
+    advance_to_txg(&mut pool, &mut dev, &mut tracker, &mut holds, 96, &mut ts);
+    let f_after_hold = pool
+        .alloc_object(&mut dev, ObjectType::FileData, 0o100_644, 0, 0, 97)
+        .unwrap();
+    pool.write_object_block(
+        &mut dev,
+        f_after_hold,
+        0,
+        &pattern_block(0x97, 9),
+        Some(BLOCK_SIZE as u64),
+        false,
+    )
+    .unwrap();
+    ts += 10;
+    let c97 = commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
+    assert_eq!(c97.committed_txg, Txg::new(97));
+    pool.drain_deferred_tracker(&mut tracker).unwrap();
+    let after_hold_bp97 = pool
+        .get_dnode_checked(&mut dev, f_after_hold)
+        .unwrap()
+        .root_bp;
+    assert_eq!(after_hold_bp97.birth_txg, Txg::new(97));
+
     // TXG 100: create user snapshot S_100.
     advance_to_txg(&mut pool, &mut dev, &mut tracker, &mut holds, 100, &mut ts);
     pool.create_snapshot("s100").unwrap();
@@ -498,7 +544,7 @@ fn older_hold_against_snapshot_deletion_and_full_send_verifies() {
     assert_eq!(c101.committed_txg, Txg::new(101));
     pool.drain_deferred_tracker(&mut tracker).unwrap();
 
-    // TXG 105: overwrite all blocks of f1 and f2 -> original TXG-90 blocks enter Deadlist[s100].
+    // TXG 105: overwrite all blocks of f1, f2, and f_after_hold -> all enter Deadlist[s100].
     advance_to_txg(&mut pool, &mut dev, &mut tracker, &mut holds, 104, &mut ts);
     for blk_idx in 0u64..4 {
         let new_data = pattern_block(0xA5, blk_idx as u8);
@@ -510,6 +556,15 @@ fn older_hold_against_snapshot_deletion_and_full_send_verifies() {
         f2,
         0,
         &pattern_block(0xA6, 7),
+        Some(BLOCK_SIZE as u64),
+        false,
+    )
+    .unwrap();
+    pool.write_object_block(
+        &mut dev,
+        f_after_hold,
+        0,
+        &pattern_block(0xA7, 9),
         Some(BLOCK_SIZE as u64),
         false,
     )
@@ -527,15 +582,28 @@ fn older_hold_against_snapshot_deletion_and_full_send_verifies() {
             blk.get()
         );
     }
+    assert!(dl100
+        .iter()
+        .any(|bp| bp.offset_blocks == after_hold_bp97.offset_blocks));
 
     // TXG 106: delete S_100 while H_95 is active (Rule 2).
+    let pre_del_h95 = holds.hold_retained_blocks(h95).unwrap();
     ts += 10;
     let del = pool
         .delete_snapshot("s100", &mut dev, ts, &mut tracker, &mut holds)
         .unwrap();
     assert_eq!(del.deleting_txg, Txg::new(106));
     assert!(pool.find_snapshot("s100").is_none());
-    assert!(del.held_count >= pinned_blocks.len());
+    let expected_rule2_held = dl100
+        .iter()
+        .chain(del.freed_node_bps.iter())
+        .filter(|bp| bp.birth_txg <= Txg::new(95))
+        .count();
+    assert_eq!(del.held_count, expected_rule2_held);
+    assert_eq!(
+        holds.hold_retained_blocks(h95).unwrap(),
+        pre_del_h95 + expected_rule2_held
+    );
 
     // Every TXG-90 block covered by `90 <= 95 < 106` MUST be in HeldForSend[H_95]
     // (on_disk_free \ allocatable), never in DeferredFree or allocatable.
@@ -545,9 +613,22 @@ fn older_hold_against_snapshot_deletion_and_full_send_verifies() {
         assert!(!pool.allocator().is_allocatable(*blk));
         assert!(!tracker.is_deferred(*blk));
     }
+    // Lower-bound witness: TXG-97 block (`97 > 95`) MUST NOT enter H_95; it goes
+    // straight to DeferredFree[106] and drains cleanly on drain_deferred_tracker.
+    assert!(!holds.is_held(after_hold_bp97.offset_blocks));
+    assert_eq!(
+        tracker.deferred_txg(after_hold_bp97.offset_blocks),
+        Some(Txg::new(106))
+    );
+    assert!(!pool
+        .allocator()
+        .is_allocatable(after_hold_bp97.offset_blocks));
 
-    // Drain DeferredFree[106]: must NOT drain any held TXG-90 block.
+    // Drain DeferredFree[106]: drains TXG-97 block, must NOT drain any held TXG-90 block.
     pool.drain_deferred_tracker(&mut tracker).unwrap();
+    assert!(pool
+        .allocator()
+        .is_allocatable(after_hold_bp97.offset_blocks));
     for blk in &pinned_blocks {
         assert!(!pool.allocator().is_allocatable(*blk));
         assert_eq!(holds.held_in(*blk), Some((h95, Txg::new(106))));
@@ -872,6 +953,7 @@ fn two_hold_revocation_reserve_and_allocator_pressure() {
     assert_eq!(c3.committed_txg, Txg::new(3));
     pool.drain_deferred_tracker(&mut tracker).unwrap();
     let h1_retained_before = holds.hold_retained_blocks(h1).unwrap();
+    assert_eq!(h1_retained_before, expected_held_in_commit(&c3, ub2.txg));
     assert!(h1_retained_before >= 3);
 
     // TXG 4: create newer hold H2 pinning R_4.
@@ -920,6 +1002,7 @@ fn two_hold_revocation_reserve_and_allocator_pressure() {
     pool.drain_deferred_tracker(&mut tracker).unwrap();
 
     let h2_retained_before = holds.hold_retained_blocks(h2).unwrap();
+    assert_eq!(h2_retained_before, expected_held_in_commit(&c5, ub4.txg));
     assert!(h2_retained_before >= 6);
     assert_eq!(
         holds.retained_blocks(),
@@ -1020,6 +1103,7 @@ fn two_hold_revocation_reserve_and_allocator_pressure() {
     assert_eq!(c7.committed_txg, Txg::new(7));
     assert_eq!(holds.hold_retained_blocks(h3), Some(0));
     let h4_count = holds.hold_retained_blocks(h4).unwrap();
+    assert_eq!(h4_count, expected_held_in_commit(&c7, ub6.txg));
     assert!(h4_count >= 6);
 
     // Before draining TXG 7 (durable_txg == 6 < 7): AllocatorPressure revokes
@@ -1310,9 +1394,23 @@ fn overlapping_hold_release_both_orders_and_full_send() {
         } else {
             // Release H2 first: `blk_shared` demotes into H1 (retaining freeing_txg = 5);
             // `blk_h2_only` drains immediately; `blk_h1_only` stays pinned in H1.
+            let (expected_demoted, expected_drained) =
+                holds.get_hold(h2).unwrap().held_blocks().iter().fold(
+                    (0usize, 0usize),
+                    |(dem, drn), (bp, freeing_txg)| {
+                        if bp.birth_txg <= ub2.txg && ub2.txg < *freeing_txg {
+                            (dem + 1, drn)
+                        } else {
+                            (dem, drn + 1)
+                        }
+                    },
+                );
             let sum_h2 = pool.release_hold(&mut holds, h2, &mut tracker).unwrap();
-            assert!(sum_h2.demoted_to_hold >= 1);
-            assert!(sum_h2.drained_immediately >= 1);
+            assert_eq!(sum_h2.demoted_to_hold, expected_demoted);
+            assert_eq!(sum_h2.drained_immediately, expected_drained);
+            assert_eq!(expected_demoted + expected_drained, sum_h2.released_blocks);
+            assert!(expected_demoted >= 1);
+            assert!(expected_drained >= 1);
             assert_eq!(holds.held_in(blk_shared), Some((h1, Txg::new(5))));
             assert_eq!(holds.held_in(blk_h1_only), Some((h1, Txg::new(3))));
             assert!(!pool.allocator().is_allocatable(blk_shared));
@@ -1378,7 +1476,6 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
             .insert(i, pattern_block(0x01, i as u8));
     }
     let mut cur_hold = holds.create_hold(cur_ub.txg, cur_ub.root_bp).unwrap();
-    let mut max_retained_after_release = 0usize;
 
     for gen in 1u8..=10 {
         let mut next_expected: BTreeMap<ObjectId, BTreeMap<u64, Box<[u8; BLOCK_SIZE]>>> =
@@ -1392,6 +1489,10 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
         ts += 10;
         let c = commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
         pool.drain_deferred_tracker(&mut tracker).unwrap();
+        assert_eq!(
+            holds.retained_blocks(),
+            expected_held_in_commit(&c, cur_ub.txg)
+        );
         assert!(holds.retained_blocks() >= 2);
 
         // Create overlapping next hold H_{gen} before releasing H_{gen-1}.
@@ -1412,7 +1513,6 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
             pool.allocator().allocatable_blocks(),
             pool.allocator().on_disk_free_blocks()
         );
-        max_retained_after_release = max_retained_after_release.max(holds.retained_blocks());
 
         // Verify the surviving hold still streams intact.
         verify_send_full_matches(
@@ -1429,7 +1529,6 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
         cur_expected = next_expected;
         assert_block_conservation(&pool, &layout);
     }
-    assert_eq!(max_retained_after_release, 0);
     // Final hold verification & release drains everything.
     verify_send_full_matches(
         &mut dev,
@@ -1448,14 +1547,30 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
     );
     assert_block_conservation(&pool, &layout);
 
-    // Part B: Crash / restart drops volatile holds and recovers 100% of
-    // `on_disk_free` blocks into `allocatable` (exact conservation).
+    // Part B: Power-loss crash with an uncommitted/unflushed TXG pending drops
+    // volatile holds and unflushed writes, recovering 100% of `on_disk_free`
+    // blocks into `allocatable` (exact conservation).
     let ub_a = pool.last_uberblock().unwrap().clone();
     let ha = holds.create_hold(ub_a.txg, ub_a.root_bp).unwrap();
     pool.create_snapshot("snap_restart").unwrap();
     ts += 10;
     commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
     pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+    // Record the exact pre-overwrite physical offsets of `file` (indirect + leaves).
+    let snap_root_bp = pool.get_dnode_checked(&mut dev, file).unwrap().root_bp;
+    let mut pre_snap_blocks = vec![snap_root_bp.offset_blocks];
+    {
+        let mut ind_raw = [0u8; BLOCK_SIZE];
+        dev.read_blocks(snap_root_bp.offset_blocks, &mut ind_raw)
+            .unwrap();
+        for slot in 0..2 {
+            let start = slot * 64;
+            let bp = BlkPtr::decode(&ind_raw[start..start + 64].try_into().unwrap()).unwrap();
+            assert!(!bp.is_hole());
+            pre_snap_blocks.push(bp.offset_blocks);
+        }
+    }
 
     // Overwrite file -> old blocks enter Deadlist[snap_restart].
     let mut final_blocks = Vec::new();
@@ -1468,16 +1583,32 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
     ts += 10;
     commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
     pool.drain_deferred_tracker(&mut tracker).unwrap();
+    let dl_restart = pool
+        .read_snapshot_deadlist("snap_restart", &mut dev)
+        .unwrap();
 
     // Create second overlapping hold hb, then delete snap_restart (Rule 2 pushes
     // freed blocks into HeldForSend[hb] -> persisted in on_disk_free \ allocatable).
     let ub_b = pool.last_uberblock().unwrap().clone();
     let hb = holds.create_hold(ub_b.txg, ub_b.root_bp).unwrap();
+    let pre_del_hb = holds.hold_retained_blocks(hb).unwrap();
     ts += 10;
     let del = pool
         .delete_snapshot("snap_restart", &mut dev, ts, &mut tracker, &mut holds)
         .unwrap();
-    assert!(del.held_count >= 2);
+    let expected_rule2_hb = dl_restart
+        .iter()
+        .chain(del.freed_node_bps.iter())
+        .filter(|bp| bp.birth_txg <= ub_b.txg && ub_b.txg < del.deleting_txg)
+        .count();
+    assert_eq!(del.held_count, expected_rule2_hb);
+    assert_eq!(
+        holds.hold_retained_blocks(hb).unwrap(),
+        pre_del_hb + expected_rule2_hb
+    );
+    for blk in &pre_snap_blocks {
+        assert_eq!(holds.held_in(*blk), Some((hb, del.deleting_txg)));
+    }
     pool.drain_deferred_tracker(&mut tracker).unwrap();
 
     let on_disk_free_before = pool.allocator().on_disk_free_blocks();
@@ -1485,7 +1616,10 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
     assert!(holds.retained_blocks() > 0);
     assert!(allocatable_before < on_disk_free_before);
 
-    // Simulate power-loss restart: volatile holds drop with Restart notices.
+    // Stage an uncommitted/unflushed TXG write so crash_power_loss() discards
+    // real pending device writes alongside dropping volatile holds.
+    pool.write_object_block(&mut dev, file, 0, &pattern_block(0xFF, 0xFF), None, false)
+        .unwrap();
     dev.crash_power_loss();
     let restart_revokes = holds.drop_all_with_revokes();
     assert_eq!(restart_revokes.len(), 2);
@@ -1493,14 +1627,16 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
     assert_snap_revoke_wire(restart_revokes[1], SnapRevokeReason::Restart, hb);
     assert!(holds.is_empty());
 
-    // Monotonic hold IDs never reset after drop_all_with_revokes.
+    // Monotonic hold IDs in this table never reset after drop_all_with_revokes.
     let post_id = holds.create_hold(ub_b.txg, ub_b.root_bp).unwrap();
     assert!(post_id > hb);
 
-    // Reopen recovers 100% of on_disk_free into allocatable with intact data.
+    // Reopen discards the uncommitted write, drops volatile holds, and recovers
+    // 100% of on_disk_free into allocatable with `final_blocks` intact.
     let mut reopened = Pool::open(&mut dev, layout, None, 32)
         .unwrap()
         .expect("reopen after crash");
+    assert_eq!(reopened.committed_txg(), del.deleting_txg);
     assert_eq!(
         reopened.allocator().on_disk_free_blocks(),
         on_disk_free_before
@@ -1517,6 +1653,164 @@ fn drain_under_chain_of_overlapping_holds_and_crash_restart() {
             .unwrap();
         assert_eq!(&got, exp.as_slice());
     }
+}
+
+#[test]
+fn drain_under_lag_one_overlapping_two_hold_chain() {
+    // Realistic lagging-streamer steady state (P2-2):
+    //   Both H_k and H_{k+1} remain simultaneously active at EVERY overwrite!
+    //   Loop invariant at iteration start:
+    //     - Active holds: [H_k, H_{k+1}] (count == MAX_SEND_HOLDS == 2)
+    //     - Overwrite file to G_{k+2} (lands in newest covering hold H_{k+1})
+    //     - Verify both H_k (G_k) and H_{k+1} (G_{k+1}) still send_full intact
+    //     - Release H_k (drains G_k's blocks immediately, leaves H_{k+1} intact)
+    //     - Create H_{k+2} (restores two active holds [H_{k+1}, H_{k+2}])
+    //   Asserts retained_blocks() stays strictly bounded by a constant across
+    //   all generations and reaches 0 once the final two holds release.
+    let layout = test_layout(192);
+    let mut dev = SimBlockDev::new(layout.total_blocks());
+    let mut pool = Pool::new_empty(layout, [0xD2; 32], 32).unwrap();
+    let mut tracker = ReleaseTracker::new();
+    let mut holds = SendHoldTable::new();
+    let mut ts = 0u64;
+
+    let file = pool
+        .alloc_object(&mut dev, ObjectType::FileData, 0o100_644, 0, 0, 1)
+        .unwrap();
+    let gen_expected = |g: u8| -> BTreeMap<ObjectId, BTreeMap<u64, Box<[u8; BLOCK_SIZE]>>> {
+        let mut map: BTreeMap<ObjectId, BTreeMap<u64, Box<[u8; BLOCK_SIZE]>>> = BTreeMap::new();
+        for i in 0u64..2 {
+            map.entry(file.id)
+                .or_default()
+                .insert(i, pattern_block(g.wrapping_add(0x40), i as u8));
+        }
+        map
+    };
+
+    // Generation 0: write G_0, commit, create H_0.
+    let mut prev_exp = gen_expected(0);
+    for (i, data) in &prev_exp[&file.id] {
+        pool.write_object_block(
+            &mut dev,
+            file,
+            *i,
+            data,
+            Some((*i + 1) * BLOCK_SIZE as u64),
+            false,
+        )
+        .unwrap();
+    }
+    ts += 10;
+    let c0 = commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
+    pool.drain_deferred_tracker(&mut tracker).unwrap();
+    let mut prev_ub = c0.uberblock.unwrap();
+    let mut prev_logical = pool.objset().root().logical_blake3().unwrap();
+    let mut prev_hold = holds.create_hold(prev_ub.txg, prev_ub.root_bp).unwrap();
+
+    // Generation 1: overwrite to G_1 (under H_0), commit, create H_1.
+    let mut curr_exp = gen_expected(1);
+    for (i, data) in &curr_exp[&file.id] {
+        pool.write_object_block(&mut dev, file, *i, data, None, false)
+            .unwrap();
+    }
+    ts += 10;
+    let c1 = commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
+    pool.drain_deferred_tracker(&mut tracker).unwrap();
+    let c1_expected_held = expected_held_in_commit(&c1, prev_ub.txg);
+    let mut curr_ub = c1.uberblock.unwrap();
+    let mut curr_logical = pool.objset().root().logical_blake3().unwrap();
+    let mut curr_hold = holds.create_hold(curr_ub.txg, curr_ub.root_bp).unwrap();
+    assert_eq!(holds.active_hold_count(), MAX_SEND_HOLDS);
+
+    // Steady-state bound: at most 2 generations' worth of dataset blocks
+    // (2 data + 1 indirect + meta-dnode + ObjSetRoot = 5 per gen -> 10 total).
+    let steady_state_bound = 10usize;
+    let mut observed_prev_held = holds.hold_retained_blocks(prev_hold).unwrap();
+    assert_eq!(observed_prev_held, c1_expected_held);
+
+    for g in 2u8..=9 {
+        assert_eq!(holds.active_hold_count(), MAX_SEND_HOLDS);
+
+        // Overwrite with BOTH `prev_hold` (H_k) and `curr_hold` (H_{k+1}) active.
+        let next_exp = gen_expected(g);
+        for (i, data) in &next_exp[&file.id] {
+            pool.write_object_block(&mut dev, file, *i, data, None, false)
+                .unwrap();
+        }
+        ts += 10;
+        let cg = commit_with_holds(&mut pool, &mut dev, &mut tracker, &mut holds, ts, false);
+        pool.drain_deferred_tracker(&mut tracker).unwrap();
+
+        let expected_curr_added = expected_held_in_commit(&cg, curr_ub.txg);
+        assert_eq!(
+            holds.hold_retained_blocks(prev_hold),
+            Some(observed_prev_held)
+        );
+        assert_eq!(
+            holds.hold_retained_blocks(curr_hold),
+            Some(expected_curr_added)
+        );
+        assert!(
+            holds.retained_blocks() <= steady_state_bound,
+            "gen {g}: retained_blocks {} exceeded steady-state bound {steady_state_bound}",
+            holds.retained_blocks()
+        );
+
+        // Both active holds must still stream and verify cleanly.
+        verify_send_full_matches(&mut dev, &layout, &prev_ub.root_bp, prev_logical, &prev_exp);
+        verify_send_full_matches(&mut dev, &layout, &curr_ub.root_bp, curr_logical, &curr_exp);
+
+        // Release oldest H_k: drains H_k's blocks immediately, leaves H_{k+1} pinned.
+        let rel = pool
+            .release_hold(&mut holds, prev_hold, &mut tracker)
+            .unwrap();
+        assert_eq!(rel.demoted_to_hold, 0);
+        assert_eq!(rel.released_blocks, observed_prev_held);
+        assert_eq!(rel.drained_immediately, observed_prev_held);
+        assert_eq!(holds.retained_blocks(), expected_curr_added);
+        assert_eq!(
+            holds.hold_retained_blocks(curr_hold),
+            Some(expected_curr_added)
+        );
+
+        // Create H_{k+2} so two holds remain active entering the next iteration.
+        let next_ub = cg.uberblock.unwrap();
+        let next_logical = pool.objset().root().logical_blake3().unwrap();
+        let next_hold = holds.create_hold(next_ub.txg, next_ub.root_bp).unwrap();
+        assert_eq!(holds.active_hold_count(), MAX_SEND_HOLDS);
+
+        prev_hold = curr_hold;
+        prev_ub = curr_ub;
+        prev_logical = curr_logical;
+        prev_exp = curr_exp;
+        observed_prev_held = expected_curr_added;
+
+        curr_hold = next_hold;
+        curr_ub = next_ub;
+        curr_logical = next_logical;
+        curr_exp = next_exp;
+
+        assert_block_conservation(&pool, &layout);
+    }
+
+    // Drain final two active holds (oldest then newest) and verify zero leaks.
+    let rel_prev = pool
+        .release_hold(&mut holds, prev_hold, &mut tracker)
+        .unwrap();
+    assert_eq!(rel_prev.drained_immediately, observed_prev_held);
+    assert_eq!(holds.retained_blocks(), 0);
+    verify_send_full_matches(&mut dev, &layout, &curr_ub.root_bp, curr_logical, &curr_exp);
+    let rel_curr = pool
+        .release_hold(&mut holds, curr_hold, &mut tracker)
+        .unwrap();
+    assert_eq!(rel_curr.released_blocks, 0);
+    assert!(holds.is_empty());
+    assert!(tracker.is_empty());
+    assert_eq!(
+        pool.allocator().allocatable_blocks(),
+        pool.allocator().on_disk_free_blocks()
+    );
+    assert_block_conservation(&pool, &layout);
 }
 
 #[test]
