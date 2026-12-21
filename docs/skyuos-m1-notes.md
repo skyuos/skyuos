@@ -427,7 +427,26 @@ Shared implementation notes for Milestone M1 (*SnapFS on host*). Each task owns 
 
 ## FS19
 
-_Pending._
+- Branch: `gemini/FS19-fsync-group-commit`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/fsync.rs` (exported and re-exported from `src/lib.rs`):
+    - Constants: `COALESCE_MIN_EXTENT_BYTES = 64 KiB`, `COALESCE_MAX_EXTENT_BYTES = 256 KiB`, `WRITE_OP_HEADER_LEN = 37`.
+    - `IntentOp` (`Write`, `Truncate`, `Create` with `expected_handle`, `Unlink` with `is_rmdir`, `Rename`, `SetAttr`) and strict LE codecs `encode_intent_op` / `decode_intent_op` (`IntentOpCodecError`, `Display` + `core::error::Error`) rejecting tag/kind mismatches, nonzero reserved bytes, invalid bools, invalid names, invalid `SetAttr` masks, nonzero unset fields, truncation, and trailing bytes.
+    - `effective_coalesce_max_bytes` (clamps coalescing cap to `ring_bytes / 2 - 101` on tiny rings while preserving the 256 KiB default on the 8 MiB ring) and `coalesce_intent_ops` (merges adjacent/overlapping same-handle writes up to `max_extent_bytes` in exact chronological overwrite order without reordering across handles/metadata barriers or splitting single oversized writes so `FS17` bypass still triggers).
+  - `src/intent_log.rs`: extracted `IntentLogWriter::zero_free_ring(&mut self, pool, io)` (strictly requires `!has_uncheckpointed_records()`, zeroes/flushes ring chunks, latches `VolumeState::Failed` on any I/O error) reused by both `rotate_and_commit_log_key` and forced full-ring checkpoints.
+  - `src/fs.rs`:
+    - Added `FsError::IntentLog(IntentLogError)` and `FsError::IntentOpCodec(IntentOpCodecError)` (updating `is_io_error`, `Display`, `From`), and mapped `TxgError::Uberblock(UberblockError::Io(io))` directly to `FsError::Io(io)` (`EIO`).
+    - `SnapFs::format` commits TXG 1 via `IntentLogWriter::rotate_and_commit_log_key` (zeroed ring + committed non-zero `log_key`).
+    - `SnapFs::open` replays the valid contiguous intent-log prefix via `FS18::replay_intent_log`, applies every replayed `IntentOp` through shared `*_inner` helpers (verifying `Create::expected_handle`), seeds `IntentLogWriter` with `replay.into_writer(layout)` (`key_committed = false`), and records `last_replay_stop_reason()`.
+    - Added `SnapFs::open_with_session_key` and `SnapFs::rotate_log_key` (checkpointing any pending/uncheckpointed records before zeroing the ring and committing the new session key per §6.4), plus accessors `log_writer()`, `coalesce_max_bytes()`, `set_coalesce_max_bytes()`, `pending_log_ops_len()`, and `last_fsync_summary()`.
+    - `run_atomic` snapshots/restores `pending_log_ops` and `log_covers_dirty` on non-I/O rollback.
+    - `FsOps::fsync` coalesces pending dirty ops and appends one contiguous sequence-numbered `IntentLogWriter::append_group` with one covering `FLUSH` (`wrote_uberblock == false`); clean repeated `fsync` is a zero-I/O no-op; `BypassRequired` (> half ring) and uncommitted session keys force a four-phase TXG commit (`checkpoint_and_sync(now_ns, false)`); `LogRingFull` forces a TXG commit advancing the watermark and zeroes/flushes the now-free ring (`checkpoint_and_sync(now_ns, true)`) with zero sequence gaps; any log/ring-zero/key-rotation/flush failure returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed`.
+    - `FsOps::sync` performs an explicit full TXG commit advancing the intent-log watermark.
+  - Notes for `FS30`/`FS31`/`FS42`/`IT05`:
+    - `FS30`/`FS31`: use `SnapFs::format` / `SnapFs::open_with_session_key` for multi-session crash fuzzing with intent-log `fsync`, and `SnapFs::open` to verify exact recovery of acknowledged prefixes (`last_replay_stop_reason()`, `log_writer().next_seq()`) without advancing the uberblock on read-only inspection.
+    - `FS42`: `zero_free_ring` enforces `!has_uncheckpointed_records()`, and `LogRingFull` checkpoints `tree -> FLUSH -> UB(new watermark) -> FLUSH` strictly before zeroing ring blocks.
+    - `IT05`: `fsync` returns `FsError::Io` (`EIO`) and permanently latches `VolumeState::Failed` on any intent-log write, ring-zero, key-rotation, or flush fault.
+  - Unit tests: 2 new tests in `fsync::tests` (all-variant round-trip & malformed payload rejections, 64–256 KiB coalescing/overlaps/barriers/tiny-ring cap) + updated `fsync_commits_durable_state_surviving_power_loss_and_reopen` + 5 new integration tests in `fs::tests` (64–256 KiB group commit with single flush & zero seq gaps, tiny-ring forced TXG commit + ring clear + clean `EndOfLog`, large-write bypass commit, crash/reopen replay of all 6 metadata & data ops + key rotation, and injectable write/flush/key-rotation/ring-zero faults returning `EIO` & latching `VolumeState::Failed`).
 
 ## FS20
 
@@ -454,7 +473,31 @@ _Pending._
 
 ## FS21
 
-_Pending._
+- Branch: `gemini/FS21-hold-revocation`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc;`, `#![forbid(unsafe_code)]`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/holds.rs` (re-exported from `src/lib.rs`):
+    - Reserve cap defaults & wire-compatible revocation types (mirroring `hv_abi::snap_ctrl::{SnapRevoke, SnapRevokeReason}` byte-for-byte per §6.3 because `snapfs-core` does not depend on `hv-abi`):
+      - `DEFAULT_HOLD_RESERVE_DIVISOR = 10`, `default_hold_reserve_blocks(data_blocks) -> u64` (`data_blocks / 10`, 10% rounded down).
+      - `SNAP_REVOKE_TAG = 0x03`, `SNAP_REVOKE_LEN = 32`, `SnapRevokeReason::{ReserveExceeded = 0, AllocatorPressure = 1, Restart = 2}` (`as_u8`, `from_u8`), `SnapRevoke { reason, hold_id }` (`new`, `const fn encode() -> [u8; 32]`).
+      - `AllocRequirement::{Blocks(u64), Contiguous(u64)}` (`is_satisfied(&PoolAllocator)`) and `RevokeReport { revocations, summaries, satisfied }` (`is_empty`, `revoked_count`, `released_blocks`, `demoted_to_hold`, `deferred`, `drained_immediately`, `immediate_reuse`).
+    - `SendHoldTable` additions (`new` defaults `hold_reserve_blocks` to `None`, resolved dynamically as `default_hold_reserve_blocks(data_blocks)` against `allocator`):
+      - Config: `with_hold_reserve_blocks(cap)`, `for_layout(&PoolLayout)`, `configured_hold_reserve_blocks()`, `effective_hold_reserve_blocks(&PoolAllocator)`, `set_hold_reserve_blocks(cap)`, `reset_hold_reserve_to_default()`, `would_exceed_reserve(additional_held_blocks, &PoolAllocator)`.
+      - Oldest-to-newest revocation via `release_hold` -> `ReleaseTracker::release_already_marked_with_hook` (atomic pre-validation of the needed hold prefix before mutating state so no `SnapRevoke` is lost on `HoldError`; loops past older holds releasing `0` blocks or non-durable blocks):
+        - `enforce_hold_reserve(additional_held_blocks, curr_txg, tracker, allocator)` (`ReserveExceeded`).
+        - `reclaim_for_allocation(requirement, curr_txg, tracker, allocator)` (`AllocatorPressure`, runs even when under `hold_reserve_blocks`).
+        - `prepare_write(additional_held_blocks, requirement, curr_txg, tracker, allocator)` (emits `ReserveExceeded` while over cap, then `AllocatorPressure` while allocation remains unsatisfied).
+      - `drop_all_with_revokes() -> Vec<SnapRevoke>` drops all volatile holds on restart in oldest-to-newest order with `SnapRevokeReason::Restart` (keeping `next_hold_id` monotonic and leaving existing `drop_all()` unchanged).
+  - Notes for `FS22`, `FS32`, and `FS41`:
+    - `FS22`: configure `SendHoldTable::with_hold_reserve_blocks(boot_info.hold_reserve_blocks)` (or `for_layout`), forward `report.revocations` / `drop_all_with_revokes()` directly into `SNAP_CTRL_G2P_RING` via `SnapRevoke::encode()` (zero-padded to 128 B) or `hv_abi::snap_ctrl::SnapRevoke`.
+    - `FS32`: drive two-hold and overlapping-hold revocation sequences via `enforce_hold_reserve`, `reclaim_for_allocation`, and `prepare_write`, asserting `report.revocations` order/reasons and `Allocatable`/`DeferredFree`/`HeldForSend` block conservation.
+    - `FS41`: `SendHoldTable` never drops a hold without re-entering `ReleaseTracker::release_already_marked_with_hook`, never double-revokes (removes from `self.holds` before release), and keeps non-durable freed blocks in `DeferredFree` (`on_disk_free \ allocatable`) so `AllocatorPressure` cannot induce premature reuse.
+  - Unit tests (10 new tests in `holds::tests`): default/override reserve config & `would_exceed_reserve` saturation, `SnapRevoke` 32-byte wire encoding & `from_u8`, `ReserveExceeded` oldest-first stopping when under cap + `additional_held_blocks` + deferred non-durable blocks + no double-revoke, oldest-empty hold looping to newer hold (§6.3 step 4), `AllocatorPressure` under reserve cap (single-block, contiguous extent, empty older hold, non-durable deferred returning `satisfied = false`), `prepare_write` switching `ReserveExceeded -> AllocatorPressure`, `drop_all_with_revokes` oldest-to-newest `Restart` + monotonic IDs + `load_from_disk` recovery, pre-validation atomicity (both full rollback when `H_95` is invalid and untouched `H_95` when `H_90` alone suffices), same-TXG hold demotion continuing cleanly to revoke `H_95`, and demotion-aware pre-validation atomicity across both `ReserveExceeded` and `AllocatorPressure`.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS22
 
@@ -554,7 +597,26 @@ _Pending._
 
 ## FS27
 
-_Pending._
+- Branch: `gemini/FS27-base-record`
+- Scope (`crates/snapfs-core`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `src/base_record.rs` (exported and re-exported from `src/lib.rs`):
+    - `LineageId` (`[u8; LINEAGE_ID_LEN]`, 16 bytes — matches `ckpt_types::LINEAGE_ID_LEN` and `partition0_io::LineageId`).
+    - `BaseRecord { manifest_id: ManifestId, base_logical_digest: [u8; DIGEST_128_LEN], local_txg: Txg, lineage_id: LineageId }` (`base_logical_digest` is 16 bytes matching `ObjSetRoot::logical_blake3`, `BlkPtr::logical_blake3`, `StreamBase::root_logical`, `StreamHeader::target_root_logical`, `RecvSummary::root_logical_blake3`, and `CheckpointManifest::root_logical_blake3`).
+    - Strict separation from `sender_txg`: `BaseRecord::from_recv` / `AgentBaseState::set_from_recv` take `&RecvSummary` (whose only TXG is `local_commit_txg`; `SendSummary::sender_txg` is never accepted or stored), and `BaseRecord::from_pin` / `AgentBaseState::set_from_pin` take an explicit pool-local `local_txg: Txg`.
+    - `AgentBaseState` (`new`, `with_lineage`, `current`, `active_lineage`, `manifest_id`, `set_from_pin`, `set_from_recv`, `clear_on_rollback`, `clear_on_branch_switch`, `check_for_incremental`, `check_recv_header`) and `BaseRecordTable` (multi-agent `BTreeMap<u64, AgentBaseState>`).
+    - `set_from_pin` rejects cross-lineage updates without `clear_on_branch_switch` (`LineageMismatch`) and local TXG regressions on the same lineage without `clear_on_rollback` (`LocalTxgRegression`). `clear_on_rollback` clears `base` while keeping `active_lineage`; `clear_on_branch_switch(new_lineage)` clears `base` (even if `new_lineage` equals the old lineage) and updates `active_lineage`.
+    - Send/recv helpers for `FS33`, `FS43`, and `CK05`:
+      - `send_incremental_with_base` validates `NoBase`, `LineageMismatch`, canonical hole, `BaseDigestMismatch`, `BaseTxgRegression`, and `TargetTxgRegression` with zero I/O before calling `send_incremental` with `record.manifest_id` and `record.local_txg`; errors expose `should_fallback_to_full()`.
+      - `recv_stream_with_base`, `recv_stream_with_base_and_tracker`, `recv_bytes_with_base`, and `recv_bytes_with_base_and_tracker` validate incremental header `lineage_id`, `manifest_id`, `root_logical`, and `pool.committed_txg() >= existing.local_txg` (`LocalTxgRegression`) against `base_state` before mutating pool state or doing I/O (at header prefix before body decode in `recv_bytes_*`), derive `RecvOptions::current_base` from `base_state.manifest_id()`, and update `base_state` from `RecvSummary::local_commit_txg` **only** after `recv` succeeds.
+      - Reminder from `FS26`: pass `Some(send_summary.root_dir_id)` as `root_dir_id` when receiving a dataset with a nonzero `root_dir_id`.
+    - Error types (`Display`, `core::error::Error`, `From`): `BaseRecordError`, `BaseSendError<E>`, `BaseRecvError` (`is_io_error()`).
+  - Unit tests (8 tests in `base_record::tests`): pin-to-incremental fast path, large `sender_txg = 500` restored at `local_commit_txg = 1` (proving `local_txg == 1`, TXG-2 local write is NOT pruned, and passing `sender_txg = 500` to `send_incremental` triggers `BirthTxgRegression`), rollback and branch-switch clearing (zero I/O fallback + cross-lineage pin rejection + same-lineage switch clear), failed/rolled-back `recv` leaving `BaseRecord` and pool untouched (incremental digest mismatch, full cross-lineage digest mismatch, and prefix manifest mismatch before body decode), sibling/cross-lineage rejection & TXG/digest/hole regression guards, end-to-end `send_incremental_with_base -> recv_*_with_base_and_tracker` from empty hole base through overwrite, `BaseRecordTable` isolation + `Display`/`Error` coverage, and stale `base_state.local_txg > pool.committed_txg()` rejecting incremental `recv_{stream,bytes}_with_base` before any pool or I/O mutation.
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p snapfs-core`
+  - `cargo check -p snapfs-core --target x86_64-unknown-none`
 
 ## FS28
 

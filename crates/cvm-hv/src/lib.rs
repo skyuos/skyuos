@@ -4,6 +4,7 @@
 
 pub mod address_space;
 pub mod context_switch;
+pub mod dma_notify;
 pub mod elf_loader;
 pub mod entry_area;
 pub mod events_timer;
@@ -21,6 +22,7 @@ pub mod scheduler;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
+pub mod uefi_acpi;
 
 pub use address_space::{
     p0_dma_window_va, split_code_data_prot, verify_partition_isolation, verify_root_isolation,
@@ -33,6 +35,14 @@ pub use context_switch::{
     ContextSwitchBackends, ContextSwitchError, CoreEntryStacks, GprBackend, MsrBackend,
     PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveBackend, XsaveConfig,
     IA32_FS_BASE_MSR, IA32_GS_BASE_MSR, IA32_KERNEL_GS_BASE_MSR,
+};
+pub use dma_notify::{
+    agent_bit_for_partition, dispatch_dma_notify_call, encode_fixed_ipi_icr, handle_dma_notify,
+    handle_dma_notify_with_valid_mask, resolve_dma_notify_route, ring_index_to_mask,
+    send_fixed_ipi_with, validate_doorbell_ipi_vector, validate_queue_mask, DmaNotifyError,
+    DmaNotifyOutcome, DmaNotifyRoute, DoorbellIpiSender, DrainedDoorbells, LapicDoorbellIpiSender,
+    WorkerDoorbellSlot, WorkerDoorbellTable, DEFAULT_IPI_IDLE_SPINS, DMA_NOTIFY_VALID_QUEUE_MASK,
+    DOORBELL_IPI_VECTOR, MAX_DOORBELL_RINGS,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use elf_loader::enter_cpl3;
@@ -84,6 +94,26 @@ pub use scheduler::{
     TimerTickOutcome, MAX_CORE_PARTITIONS,
 };
 pub use smp::*;
+pub use uefi_acpi::{
+    discover_acpi_tables, parse_dmar, parse_madt, parse_mcfg, parse_rsdp_with,
+    parse_uefi_memory_map, uefi_mem_type, AcpiTableReader, AcpiTablesSummary,
+    BareMetalPlatformInfo, BootPlatformSession, DiscardedBootPlatform, DmarDeviceScope, DmarDrhd,
+    DmarPciPathHop, DmarRmrr, DmarSummary, MadtInterruptOverride, MadtIoApic, MadtLocalApic,
+    MadtLocalX2Apic, MadtSummary, McfgEntry, McfgSummary, RootSdtKind, RsdpInfo, UefiAcpiError,
+    UefiMemoryDescriptor, UefiMemoryMapSummary, ACPI_MADT_FLAG_PCAT_COMPAT,
+    ACPI_MADT_TYPE_INT_SRC_OVERRIDE, ACPI_MADT_TYPE_IO_APIC, ACPI_MADT_TYPE_LAPIC_ADDR_OVERRIDE,
+    ACPI_MADT_TYPE_LOCAL_X2APIC, DMAR_FLAG_DMA_CTRL_PLATFORM_OPT_IN, DMAR_FLAG_INTR_REMAP,
+    DMAR_FLAG_X2APIC_OPT_OUT, DMAR_HEADER_LEN, DMAR_SCOPE_ACPI_NAMESPACE, DMAR_SCOPE_IOAPIC,
+    DMAR_SCOPE_MSI_CAPABLE_HPET, DMAR_SCOPE_PCI_ENDPOINT, DMAR_SCOPE_PCI_SUB_HIERARCHY,
+    DMAR_SIGNATURE, DMAR_STRUCT_TYPE_DRHD, DMAR_STRUCT_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL,
+    DRHD_REGISTER_SIZE, ECAM_BYTES_PER_BUS, IVRS_SIGNATURE, MAX_ACPI_TABLE_LEN,
+    MAX_DMAR_DEVICE_SCOPES, MAX_DMAR_DRHDS, MAX_DMAR_RMRRS, MAX_DMAR_SCOPE_PATH,
+    MAX_INTERRUPT_OVERRIDES, MAX_IO_APICS, MAX_MADT_APICS, MAX_MCFG_ENTRIES, MAX_SDT_ENTRIES,
+    MAX_UEFI_DESCRIPTOR_SIZE, MAX_UEFI_MMAP_ENTRIES, MCFG_ALLOC_ENTRY_LEN, MCFG_HEADER_LEN,
+    MCFG_SIGNATURE, MIN_UEFI_DESCRIPTOR_SIZE, RSDP_ERROR_TAG, RSDP_V1_LEN, RSDP_V2_MAX_LEN,
+    RSDP_V2_MIN_LEN, RSDT_SIGNATURE, UEFI_MEMORY_DESCRIPTOR_VERSION, UEFI_MMAP_ERROR_TAG,
+    XSDT_SIGNATURE,
+};
 
 /// I/O port base for the primary PC serial console (COM1 / 16550 UART).
 pub const COM1_PORT: u16 = 0x3F8;
