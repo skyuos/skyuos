@@ -27,7 +27,25 @@ _Pending._
 
 ## IO13
 
-_Pending._
+- Branch: `gemini/IO13-gro-receive`
+- Status: Standalone module; datapath wiring into the Partition 0 Rx worker is deferred to `IT04`.
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Cargo.toml`/`Cargo.lock` untouched):
+  - `crates/partition0-io/src/gro_receive.rs` (explicitly re-exported from `crates/partition0-io/src/lib.rs`):
+    - **Bounded flow table (`GroTable`, `GroConfig`, `GroError`, `GroStats`, `GroFlowKey`, `GroPacket`):** Fixed global `max_flows` (default `64`), per-agent quota `max_flows_per_agent` (default `16`, effective `min(max_flows_per_agent, max_flows)` so one agent cannot starve others via cross-agent LRU eviction), `max_segments` (default `64`), `max_coalesced_bytes` (default/max `MAX_GRO_PACKET_BYTES = ARENA_NET_SLOT_SIZE - VIRTIO_NET_HDR_LEN = 65_524` so every Hop 1 frame fits IPv4 `u16` length, `IO10`, and `VG04`'s `NET_TOKEN_BUF_SIZE`), `idle_timeout_ns` (default `1_000_000`), and `max_age_ns` (default `5_000_000`, tracked from `first_ts_ns` so trickled traffic cannot hold buffered data past max age). Keyed by `(agent_id: u16, src_ip, dst_ip, src_port, dst_port)`.
+    - **Checksum verification:** Always verifies the incoming IPv4 header checksum (`ipv4_header_checksum`) before accepting a segment into a flow, and verifies the incoming TCP checksum (`tcp_checksum_ipv4`) whenever `virtio_net_hdr.flags == 0` (neither `DATA_VALID` nor `NEEDS_CSUM`), accepting RFC 1071 `0x0000`/`0xFFFF` equivalence. Failing segments flush any matching buffered flow first and pass through completely untouched (never laundered into `GSO_TCPV4`).
+    - **Strict coalescing preconditions:** Only unfragmented IPv4/TCP packets without IPv4 options carrying `ACK` or `ACK|PSH`, valid `GSO_NONE` `virtio_net_hdr` (`num_buffers <= 1`, no conflicting flags), non-zero TCP payload `<= ext_mss`, zero reserved TCP bits, matching `virtio_net_hdr.flags`, IPv4 `tos` (DSCP + ECN), `ttl`, `DF`, TCP `ack`, `window`, `urg_ptr`, exact TCP options bytes (flushes when `TSval`/`TSecr` or SACK bytes change), wrap-around-safe `u32` sequence contiguity (`next_seq == seg_seq`), and uniform segment size (`gso_size`).
+    - **Ordering & flush triggers:** `PSH` (ORed into emitted tail header), `SYN`/`FIN`/`RST`/`URG`/`ECE`/`CWR` or missing `ACK` (flushes pending flow then passes through), short trailing segment (flushes uniform super-segment then emits short segment after), out-of-order/gap/duplicate seq, header/option/ECN/TTL mismatch, zero-payload/oversized packets, ineligible `virtio_net_hdr` / IPv4-option / bad-checksum same-flow packets, size/segment cap, idle timeout and max-age timeout (`flush_expired(now_ns)` + lazy per-key check on `ingest`), deterministic per-agent / heaviest-agent oldest-first eviction, and explicit `flush_flow` / `flush_agent` / `flush_all`.
+    - **Emission & pass-through:** Single-segment flows emit untouched without GSO wrapping. Coalesced super-segments (`segment_count >= 2`) update IPv4 `total_len` and header checksum, preserve `PSH`, and always emit `VIRTIO_NET_HDR_GSO_TCPV4` with `VIRTIO_NET_HDR_F_NEEDS_CSUM`, `hdr_len = ip + tcp`, `gso_size`, `csum_start = ip_hdr_len`, `csum_offset = 16`, `num_buffers = 1`, and the uncomplemented IPv4 pseudo-header sum in the TCP checksum field (Virtio 1.2 §5.1.6.2 / §5.1.6.4.1). Passes `IO10::validate_and_clamp_frame`, `VG04::VirtioNetHdr::validate_rx`, and `IO11::segment_tcp_ipv4` round-trip.
+    - **Hop 2 helper:** `ingest_upstream_eth_frame` reuses `IO11::decode_rx_frame` (strips 14-byte Ethernet header, calls `lower_rx_hdr_offsets`, validates and clamps MSS) before feeding into `ingest`.
+- Documented limitations & `IT04` notes:
+  - **Lenient key / Ethernet padding / fragments:** `parse_ipv4_tcp_key` requires `total_len == payload.len()` and unfragmented IPv4, so Ethernet-padded frames (`total_len != payload.len()`) or fragmented IPv4 packets passed directly to `ingest`/`ingest_hop1_frame` pass through without flushing a buffered same-4-tuple flow (`IO10` drops length-mismatched frames downstream).
+  - **IPv4 ID:** IPv4 identification is not compared on coalesce; if `DF = 0` flows require Linux-style `ID + 1` continuity, callers should require `DF = 1` or extend matching.
+  - **Short `PSH` tail:** A short trailing segment with `PSH` flushes the preceding uniform super-segment and emits the short tail as its own single packet (prioritizing uniform `gso_size` over merging the final sub-MSS segment).
+  - **Buffer pooling:** Each buffered flow currently copies via `payload.to_vec()` and grows by doubling; `IT04` should consider pre-sized or pooled 64 KiB buffers when wiring GRO into the Partition 0 Rx path.
+- Pointers for `IT04`:
+  - Construct via `GroTable::new(GroConfig::new(ext_mss))`.
+  - Feed decoded Hop 1 frames via `ingest` / `ingest_hop1_frame` (or raw Hop 2 Ethernet frames via `ingest_upstream_eth_frame`), and call `flush_expired(now_ns)` on worker timer ticks (and `flush_agent` on agent teardown).
+  - Emit each returned `GroPacket` into `VirtioNetBackend::deliver_rx(arena, injector, pkt.hdr, &pkt.payload)`.
 
 ## NET01
 
