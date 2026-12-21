@@ -52,10 +52,10 @@ pub use blkptr::{
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
 pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use checkpoint::{
-    boot_hold_id_seed, decode_g2p_slot, encode_g2p_ack_slot, encode_g2p_revoke_slot,
-    encode_g2p_slot, g2p_free_slots, g2p_ring_is_full, p2g_ring_is_full, read_g2p_slot,
-    read_p2g_slot, write_g2p_slot, write_p2g_slot, CheckpointAck, CheckpointError, CheckpointStep,
-    DoorbellResult, G2pRecord, RingRead, SnapReleaseApplied,
+    boot_hold_id_seed, boot_hold_id_seed_with_nonce, decode_g2p_slot, encode_g2p_ack_slot,
+    encode_g2p_revoke_slot, encode_g2p_slot, g2p_free_slots, g2p_ring_is_full, p2g_ring_is_full,
+    read_g2p_slot, read_p2g_slot, write_g2p_slot, write_p2g_slot, CheckpointAck, CheckpointError,
+    CheckpointStep, DoorbellResult, G2pRecord, RingRead, SnapReleaseApplied,
 };
 pub use codec::{
     decode_block, decode_from_io_block, encode_data_block, encode_indirect_block,

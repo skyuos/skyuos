@@ -20,8 +20,9 @@
 //!      (`txg = 0`, `hold_id = 0`, `root_blkptr = [0; 64]`).
 //!    - Pre-validates hold capacity, `hold_id` headroom, `ReleaseTracker`
 //!      admission, and non-aliasing against active holds **before** Barrier #1.
-//!      If commit returns `NoSpace`, revokes holds oldest-to-newest with
-//!      [`SnapRevokeReason::AllocatorPressure`] and retries once (§6.3 step 4).
+//!      If commit returns `NoSpace`, loops revoking holds oldest-to-newest with
+//!      [`SnapRevokeReason::AllocatorPressure`] (bounded by `MAX_SEND_HOLDS`)
+//!      until commit succeeds or all holds are exhausted (§6.3 step 4).
 //!    - After Barrier #2 succeeds, creates the new hold and encodes the 128 B
 //!      wire `SnapAck::committed(...)` **first** (infallible after
 //!      pre-validation), then routes `commit.freed` through active holds,
@@ -82,12 +83,23 @@ const _: () = {
 /// (`((committed_txg & 0xFFFF_FFFF) << 32) | 1`), preventing stale pre-restart
 /// `SnapRelease` messages from earlier TXGs from releasing live holds.
 ///
-/// Callers with a monotonic boot epoch or CSPRNG nonce should pass it to
-/// [`CheckpointStep::with_hold_id_seed`] so even restarts without an
-/// intervening TXG commit use disjoint ID ranges.
+/// **Same-TXG caveat:** If a guest places a hold on a clean pool without
+/// committing a new TXG and restarts at the same `committed_txg`, this value
+/// repeats. In that case callers MUST either pass a per-boot nonce/epoch to
+/// [`CheckpointStep::for_pool_with_nonce`] / [`CheckpointStep::with_hold_id_seed`],
+/// construct the step only after `SnapFs::rotate_log_key` commits a new TXG, or
+/// drain stale `SNAP_CTRL_P2G_DATA` entries before placing the first hold.
 #[inline]
 pub const fn boot_hold_id_seed(committed_txg: Txg) -> u64 {
     ((committed_txg.get() & 0xFFFF_FFFF) << 32) | 1
+}
+
+/// Computes a non-zero per-boot starting `hold_id` from a caller-supplied boot
+/// epoch or CSPRNG nonce (`((boot_nonce as u64) << 32) | 1`), ensuring disjoint
+/// hold ID ranges even across restarts at the exact same `committed_txg`.
+#[inline]
+pub const fn boot_hold_id_seed_with_nonce(boot_nonce: u32) -> u64 {
+    ((boot_nonce as u64) << 32) | 1
 }
 
 impl From<SnapRevokeReason> for hv_abi::snap_ctrl::SnapRevokeReason {
@@ -149,6 +161,8 @@ pub enum CheckpointError {
     BlkPtr(BlkPtrError),
     /// Commit returned no durable [`crate::uberblock::Uberblock`] to anchor a hold.
     NoCommittedUberblock,
+    /// `SnapFs` checkpoint entrypoint was called without an attached [`CheckpointStep`].
+    StepNotAttached,
     /// Snapshot control ring is full (`head.wrapping_sub(tail) >= SLOTS`).
     RingFull,
     /// Snapshot control ring is empty (`head == tail`).
@@ -193,6 +207,9 @@ impl fmt::Display for CheckpointError {
             Self::BlkPtr(err) => write!(f, "checkpoint root BlkPtr encode error: {err}"),
             Self::NoCommittedUberblock => {
                 f.write_str("checkpoint commit produced no durable uberblock")
+            }
+            Self::StepNotAttached => {
+                f.write_str("no CheckpointStep is attached to this SnapFs instance")
             }
             Self::RingFull => f.write_str("snapshot control ring is full"),
             Self::RingEmpty => f.write_str("snapshot control ring is empty"),
@@ -389,8 +406,8 @@ pub struct CheckpointStep {
 }
 
 impl CheckpointStep {
-    /// Creates a new [`CheckpointStep`] with explicit optional reserve cap,
-    /// initial `durable_txg`, and `hold_id` seed (`0` falls back to `1`).
+    /// Creates a new [`CheckpointStep`] with explicit optional reserve cap and
+    /// initial `durable_txg` (seeding `next_hold_id` via [`boot_hold_id_seed`]).
     pub fn new(
         lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
         hold_reserve_blocks: Option<u64>,
@@ -415,9 +432,31 @@ impl CheckpointStep {
     /// Creates a [`CheckpointStep`] initialized for `pool` using the default
     /// 10%-of-data-region `hold_reserve_blocks` cap and a `committed_txg`-seeded
     /// `next_hold_id` via [`boot_hold_id_seed`].
+    ///
+    /// See [`boot_hold_id_seed`] for the same-TXG clean-hold caveat.
     pub fn for_pool(lineage_id: [u8; SNAP_LINEAGE_ID_LEN], pool: &Pool, try_lz4: bool) -> Self {
         let mut holds = SendHoldTable::for_layout(pool.layout());
         let _ = holds.seed_next_hold_id(boot_hold_id_seed(pool.committed_txg()));
+        Self {
+            lineage_id,
+            holds,
+            tracker: ReleaseTracker::with_durable_txg(pool.committed_txg()),
+            try_lz4,
+            pending_revokes: Vec::new(),
+        }
+    }
+
+    /// Creates a [`CheckpointStep`] initialized for `pool` using the default
+    /// 10%-of-data-region reserve cap and a caller-supplied per-boot `u32`
+    /// epoch/nonce via [`boot_hold_id_seed_with_nonce`].
+    pub fn for_pool_with_nonce(
+        lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
+        pool: &Pool,
+        boot_nonce: u32,
+        try_lz4: bool,
+    ) -> Self {
+        let mut holds = SendHoldTable::for_layout(pool.layout());
+        let _ = holds.seed_next_hold_id(boot_hold_id_seed_with_nonce(boot_nonce));
         Self {
             lineage_id,
             holds,
@@ -543,6 +582,33 @@ impl CheckpointStep {
         Ok(revokes)
     }
 
+    /// Reclaims holds oldest-to-newest with [`SnapRevokeReason::AllocatorPressure`]
+    /// until at least one additional block is immediately allocatable or all
+    /// holds are exhausted (§6.3 step 4). Used by both commit-path and
+    /// `SnapFs` write-path `NoSpace` retry loops.
+    pub(crate) fn reclaim_for_no_space(
+        &mut self,
+        pool: &mut Pool,
+    ) -> Result<Vec<hv_abi::snap_ctrl::SnapRevoke>, CheckpointError> {
+        let curr_txg = pool.curr_txg();
+        let holds = &mut self.holds;
+        let tracker = &mut self.tracker;
+        let reclaim = pool.with_allocator_mut(|allocator| -> Result<_, CheckpointError> {
+            let need = allocator.allocatable_blocks().saturating_add(1);
+            Ok(holds.reclaim_for_allocation(
+                AllocRequirement::Blocks(need),
+                curr_txg,
+                tracker,
+                allocator,
+            )?)
+        })??;
+        Ok(reclaim
+            .revocations
+            .into_iter()
+            .map(hv_abi::snap_ctrl::SnapRevoke::from)
+            .collect())
+    }
+
     pub(crate) fn commit_txg_with_reclaim(
         &mut self,
         pool: &mut Pool,
@@ -563,39 +629,18 @@ impl CheckpointStep {
             ) {
                 Ok(commit) => return Ok((commit, revokes)),
                 Err(err) if err.is_no_space() && !self.holds.is_empty() => {
-                    let curr_txg = pool.curr_txg();
-                    let holds = &mut self.holds;
-                    let tracker = &mut self.tracker;
-                    let reclaim =
-                        match pool.with_allocator_mut(|allocator| -> Result<_, CheckpointError> {
-                            let need = allocator.allocatable_blocks().saturating_add(1);
-                            Ok(holds.reclaim_for_allocation(
-                                AllocRequirement::Blocks(need),
-                                curr_txg,
-                                tracker,
-                                allocator,
-                            )?)
-                        }) {
-                            Ok(Ok(report)) => report,
-                            Ok(Err(reclaim_err)) => {
-                                self.pending_revokes.extend(revokes);
-                                return Err(reclaim_err);
-                            }
-                            Err(txg_err) => {
-                                self.pending_revokes.extend(revokes);
-                                return Err(CheckpointError::Txg(txg_err));
-                            }
-                        };
-                    if reclaim.revocations.is_empty() {
+                    let newly_revoked = match self.reclaim_for_no_space(pool) {
+                        Ok(r) => r,
+                        Err(reclaim_err) => {
+                            self.pending_revokes.extend(revokes);
+                            return Err(reclaim_err);
+                        }
+                    };
+                    if newly_revoked.is_empty() {
                         self.pending_revokes.extend(revokes);
                         return Err(CheckpointError::Txg(err));
                     }
-                    revokes.extend(
-                        reclaim
-                            .revocations
-                            .into_iter()
-                            .map(hv_abi::snap_ctrl::SnapRevoke::from),
-                    );
+                    revokes.extend(newly_revoked);
                 }
                 Err(err) => {
                     self.pending_revokes.extend(revokes);
@@ -1732,10 +1777,10 @@ mod tests {
     }
 
     #[test]
-    fn nospace_during_commit_reclaims_hold_and_retries_once() {
+    fn nospace_during_commit_reclaims_hold_and_retries() {
         // Tiny 64-data-block pool so filling allocatable blocks while hold `b1`
         // pins prior blocks forces `NoSpace` during `commit_txg` and triggers
-        // oldest-to-newest `AllocatorPressure` reclaim + single retry.
+        // oldest-to-newest `AllocatorPressure` reclaim + retry.
         let layout = PoolLayout::new(64 + 64 + 4, 4).unwrap();
         let mut pool = Pool::new_empty(layout, [0x33; 32], 16).unwrap();
         let mut io = MemBlockIo::new(layout.total_blocks() as usize);
@@ -1803,7 +1848,7 @@ mod tests {
         );
 
         // Doorbell commit hits `NoSpace`, revokes `b1` with `AllocatorPressure`,
-        // retries once, and succeeds.
+        // retries, and succeeds.
         let ack = step
             .on_snap_doorbell(&mut pool, &mut io, 300, false)
             .unwrap();
@@ -1926,6 +1971,149 @@ mod tests {
             ]
         );
         assert!(fs.checkpoint_step().unwrap().holds().is_empty());
+    }
+
+    #[test]
+    fn write_path_nospace_reclaims_hold_and_succeeds() {
+        // Reproduces Fable P2-1: `fs.write` hits `NoSpace` while a hold pins
+        // reclaimable blocks; `SnapFs::run_atomic` revokes the hold with
+        // `AllocatorPressure`, buffers the `SnapRevoke`, and retries the write.
+        let layout = PoolLayout::new(64 + 64 + 32, 32).unwrap();
+        let io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut fs = SnapFs::format(io, layout, [0x66; 32], 16, 100, false).unwrap();
+        // Verify unattached calls report `StepNotAttached` (not `NoCommittedUberblock`).
+        assert_eq!(
+            fs.checkpoint_for_send(100, false),
+            Err(CheckpointError::StepNotAttached)
+        );
+        let p2g_empty = vec![0u8; SNAP_CTRL_P2G_DATA_LEN];
+        let mut tail_zero = 0u32;
+        assert_eq!(
+            fs.handle_snap_doorbell(&p2g_empty, 0, &mut tail_zero, false, 100, false),
+            Err(CheckpointError::StepNotAttached)
+        );
+
+        let step = CheckpointStep::with_hold_reserve(test_lineage(), 64, fs.pool(), false);
+        fs.attach_checkpoint_step(step);
+
+        let root = fs.root();
+        let attrs = CreateAttrs::new(0o100_644, 0, 0, 101);
+        let f = fs.create(root, b"f", attrs).unwrap();
+        fs.write(f, 0, &[0x11u8; 10 * BLOCK_SIZE], 102).unwrap();
+        let CheckpointAck::Committed { hold_id: h1, .. } =
+            fs.checkpoint_for_send(103, false).unwrap()
+        else {
+            panic!("expected h1");
+        };
+
+        // Overwrite those 10 blocks and sync so h1 retains >= 10 durable blocks.
+        fs.write(f, 0, &[0x22u8; 10 * BLOCK_SIZE], 104).unwrap();
+        fs.sync(105).unwrap();
+        assert!(
+            fs.checkpoint_step()
+                .unwrap()
+                .holds()
+                .hold_retained_blocks(h1)
+                .unwrap()
+                >= 10
+        );
+
+        // Drain remaining allocatable blocks down to 1 (or 0) so the next write
+        // cannot allocate without revoking h1.
+        let mut off = 10 * BLOCK_SIZE as u64;
+        while fs.pool().allocator().allocatable_blocks() > 1 {
+            if fs.write(f, off, &[0xAAu8; BLOCK_SIZE], 106).is_err() {
+                break;
+            }
+            off += BLOCK_SIZE as u64;
+        }
+        assert!(fs.pool().allocator().allocatable_blocks() <= 1);
+
+        // Writing 2 fresh blocks must revoke h1 with `AllocatorPressure` and succeed.
+        let payload = [0xBBu8; 2 * BLOCK_SIZE];
+        let wrote = fs.write(f, off, &payload, 107).unwrap();
+        assert_eq!(wrote, payload.len());
+        assert!(fs.checkpoint_step().unwrap().holds().get_hold(h1).is_none());
+        assert_eq!(
+            fs.take_pending_revokes(),
+            vec![hv_abi::snap_ctrl::SnapRevoke {
+                reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+                hold_id: h1,
+            }]
+        );
+        let mut readback = [0u8; 2 * BLOCK_SIZE];
+        assert_eq!(fs.read(f, off, &mut readback).unwrap(), payload.len());
+        assert_eq!(readback, payload);
+    }
+
+    #[test]
+    fn same_txg_reboot_with_boot_nonce_rejects_stale_clean_hold_release() {
+        // Reproduces Fable P2-2: boot 1 places a clean-pool hold without
+        // committing a new TXG; reopening at the same `committed_txg` with a
+        // new boot nonce produces a disjoint hold ID so a stale P2G release
+        // cannot drop boot 2's live hold.
+        let layout = PoolLayout::new(64 + 64 + 32, 32).unwrap();
+        let io = MemBlockIo::new(layout.total_blocks() as usize);
+        let mut fs1 = SnapFs::format(io, layout, [0x77; 32], 16, 100, false).unwrap();
+        let step1 = CheckpointStep::for_pool_with_nonce(test_lineage(), fs1.pool(), 1, false);
+        fs1.attach_checkpoint_step(step1);
+
+        let CheckpointAck::Committed {
+            hold_id: h1,
+            commit: c1,
+            txg: txg1,
+            ..
+        } = fs1.checkpoint_for_send(101, false).unwrap()
+        else {
+            panic!("expected clean-pool hold h1");
+        };
+        assert!(!c1.wrote_uberblock);
+
+        // Reopen at the exact same `committed_txg` with boot nonce 2.
+        let io_reopen = fs1.io().clone();
+        let mut fs2 = SnapFs::open(io_reopen, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs2.pool().committed_txg(), txg1);
+        let step2 = CheckpointStep::for_pool_with_nonce(test_lineage(), fs2.pool(), 2, false);
+        fs2.attach_checkpoint_step(step2);
+
+        let CheckpointAck::Committed { hold_id: h2, .. } =
+            fs2.checkpoint_for_send(200, false).unwrap()
+        else {
+            panic!("expected hold h2");
+        };
+        assert_ne!(h1, h2);
+
+        // Queue stale `SnapRelease { hold_id: h1 }` and drain via `handle_snap_doorbell`.
+        let mut p2g = vec![0u8; SNAP_CTRL_P2G_DATA_LEN];
+        let mut tail = 0u32;
+        let (_, head) = write_p2g_slot(
+            &mut p2g,
+            0,
+            0,
+            &SnapRelease {
+                outcome: SnapReleaseOutcome::Staged,
+                hold_id: h1,
+            },
+        )
+        .unwrap();
+        let res = fs2
+            .handle_snap_doorbell(&p2g, head, &mut tail, false, 201, false)
+            .unwrap();
+        assert_eq!(
+            res.releases,
+            vec![SnapReleaseApplied::IgnoredUnknownHold {
+                outcome: SnapReleaseOutcome::Staged,
+                hold_id: h1,
+            }]
+        );
+        assert!(fs2
+            .checkpoint_step()
+            .unwrap()
+            .holds()
+            .get_hold(h2)
+            .is_some());
     }
 
     #[test]

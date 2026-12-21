@@ -418,7 +418,16 @@ fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
         | CheckpointError::Release(crate::release::ReleaseError::Alloc(AllocError::NoSpace {
             ..
         })) => FsError::NoSpace,
-        _ => FsError::InvalidArgument,
+        CheckpointError::Codec(_)
+        | CheckpointError::BlkPtr(_)
+        | CheckpointError::NoCommittedUberblock
+        | CheckpointError::StepNotAttached
+        | CheckpointError::RingFull
+        | CheckpointError::RingEmpty
+        | CheckpointError::RingCorrupt
+        | CheckpointError::RingBufferTooSmall { .. }
+        | CheckpointError::Hold(_)
+        | CheckpointError::Release(_) => FsError::InvalidArgument,
     }
 }
 
@@ -1055,14 +1064,25 @@ impl<D: BlockIo> SnapFs<D> {
         (self.pool, self.io)
     }
 
-    /// Attaches a [`CheckpointStep`] so all non-doorbell commits (`fsync`,
-    /// `sync`, `rotate_log_key`) route freed blocks through active send holds
-    /// and enforce `hold_reserve_blocks` instead of auto-draining.
+    /// Attaches a [`CheckpointStep`] so non-doorbell commits (`fsync`, `sync`,
+    /// and the checkpoint commit preceding `rotate_log_key`) route freed blocks
+    /// through active send holds and enforce `hold_reserve_blocks` instead of
+    /// auto-draining, and mutating `FsOps` calls reclaim holds on `NoSpace`
+    /// (§6.3 step 4).
+    ///
+    /// Note: `IntentLogWriter::rotate_and_commit_log_key` commits its new
+    /// session key directly through `pool.commit_txg` (it does not route freed
+    /// metadata blocks through the attached step).
     pub fn attach_checkpoint_step(&mut self, step: CheckpointStep) {
         self.checkpoint_step = Some(step);
     }
 
     /// Detaches and returns the attached [`CheckpointStep`], if any.
+    ///
+    /// **Caution:** Detaching while active holds or deferred frees remain
+    /// leaves those blocks in `on_disk_free \ allocatable` until remount unless
+    /// released first via [`CheckpointStep::drop_all_on_restart`] (or until the
+    /// returned step is re-attached / drained).
     pub fn detach_checkpoint_step(&mut self) -> Option<CheckpointStep> {
         self.checkpoint_step.take()
     }
@@ -1074,7 +1094,8 @@ impl<D: BlockIo> SnapFs<D> {
     }
 
     /// Drains any [`hv_abi::snap_ctrl::SnapRevoke`] notices emitted by
-    /// non-doorbell commits (`fsync`, `sync`) or failed `NoSpace` retries.
+    /// non-doorbell commits (`fsync`, `sync`), write-path `NoSpace` reclaim, or
+    /// failed commit retries after hold revocation.
     pub fn take_pending_revokes(&mut self) -> Vec<hv_abi::snap_ctrl::SnapRevoke> {
         let mut out = core::mem::take(&mut self.pending_revokes);
         if let Some(step) = self.checkpoint_step.as_mut() {
@@ -1087,10 +1108,11 @@ impl<D: BlockIo> SnapFs<D> {
     /// (`FS22` / §6.3) using the attached [`CheckpointStep`].
     ///
     /// Executes `IntentLogWriter::prepare_checkpoint` -> pre-validated TXG
-    /// commit (with `NoSpace` reclaim + single retry) ->
-    /// `IntentLogWriter::confirm_checkpoint` -> hold placement + `SnapAck`
-    /// encoding -> free routing & `hold_reserve_blocks` enforcement, and clears
-    /// `pending_log_ops` / `log_covers_dirty`.
+    /// commit (looping `NoSpace` reclaim across active holds until commit
+    /// succeeds or holds are exhausted) -> `IntentLogWriter::confirm_checkpoint`
+    /// -> hold placement + `SnapAck` encoding -> free routing &
+    /// `hold_reserve_blocks` enforcement, and clears `pending_log_ops` /
+    /// `log_covers_dirty`.
     pub fn checkpoint_for_send(
         &mut self,
         now_ns: u64,
@@ -1099,14 +1121,18 @@ impl<D: BlockIo> SnapFs<D> {
         let mut step = self
             .checkpoint_step
             .take()
-            .ok_or(CheckpointError::NoCommittedUberblock)?;
+            .ok_or(CheckpointError::StepNotAttached)?;
         let res = self.checkpoint_for_send_with_step(&mut step, now_ns, force);
         self.checkpoint_step = Some(step);
         res
     }
 
     /// Runs [`Self::checkpoint_for_send`] with an externally owned
-    /// [`CheckpointStep`] (useful when callers hold the step separately).
+    /// [`CheckpointStep`].
+    ///
+    /// **Caveat:** If no step is attached via [`Self::attach_checkpoint_step`],
+    /// subsequent non-doorbell commits (`fsync`, `sync`) still obey
+    /// `auto_drain_deferred_frees` and will not route frees into `step`.
     pub fn checkpoint_for_send_with_step(
         &mut self,
         step: &mut CheckpointStep,
@@ -1161,7 +1187,7 @@ impl<D: BlockIo> SnapFs<D> {
         let mut step = self
             .checkpoint_step
             .take()
-            .ok_or(CheckpointError::NoCommittedUberblock)?;
+            .ok_or(CheckpointError::StepNotAttached)?;
         let res = (|| {
             let (releases, decode_errors) =
                 step.drain_p2g_releases(&mut self.pool, p2g_data, p2g_head, p2g_tail)?;
@@ -1203,6 +1229,11 @@ impl<D: BlockIo> SnapFs<D> {
     /// Executes a mutating filesystem operation transactionally against a
     /// pre-operation [`Pool`] and pending-log snapshot.
     ///
+    /// On [`FsError::NoSpace`] while a [`CheckpointStep`] with active holds is
+    /// attached, rolls back the failed attempt, reclaims holds oldest-to-newest
+    /// with `SnapRevokeReason::AllocatorPressure` (buffering notices in
+    /// `pending_revokes`), and retries in a bounded loop (§6.3 step 4).
+    ///
     /// Any non-I/O error restores `objset`, `allocator`, `pending_allocated`,
     /// `pending_freed`, `metadata_dirty`, `pending_log_ops`, and
     /// `log_covers_dirty` atomically so no partial namespace or allocation
@@ -1210,23 +1241,46 @@ impl<D: BlockIo> SnapFs<D> {
     /// latches [`VolumeState::Failed`].
     fn run_atomic<T>(
         &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, FsError>,
+        mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
-        let snap = self.pool.txn_snapshot();
         let pending_len = self.pending_log_ops.len();
         let saved_log_covers = self.log_covers_dirty;
-        match f(self) {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                if err.is_io_error() {
-                    self.pool.fail_volume();
-                } else {
+        loop {
+            let snap = self.pool.txn_snapshot();
+            match f(self) {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if err.is_io_error() {
+                        self.pool.fail_volume();
+                        return Err(err);
+                    }
                     self.pool.restore_txn_snapshot(snap);
                     self.pending_log_ops.truncate(pending_len);
                     self.log_covers_dirty = saved_log_covers;
+                    if err == FsError::NoSpace
+                        && self
+                            .checkpoint_step
+                            .as_ref()
+                            .is_some_and(|s| !s.holds().is_empty())
+                    {
+                        let mut step = self.checkpoint_step.take().expect("checked Some");
+                        let reclaim_res = step.reclaim_for_no_space(&mut self.pool);
+                        self.checkpoint_step = Some(step);
+                        match reclaim_res {
+                            Ok(newly_revoked) if !newly_revoked.is_empty() => {
+                                self.pending_revokes.extend(newly_revoked);
+                                continue;
+                            }
+                            Ok(_) => return Err(err),
+                            Err(reclaim_err) => {
+                                let fs_err = map_checkpoint_to_fs_error(reclaim_err);
+                                return Err(self.latch_if_io(fs_err));
+                            }
+                        }
+                    }
+                    return Err(err);
                 }
-                Err(err)
             }
         }
     }
