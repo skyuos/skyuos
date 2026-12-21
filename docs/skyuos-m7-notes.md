@@ -8,7 +8,32 @@ _Pending._
 
 ## FS41
 
-_Pending._
+- Branch: `gemini/FS41-proof-block-conservation`
+- Scope: standalone Verus proof [`verify/verus/snapfs_block_conservation.rs`](../verify/verus/snapfs_block_conservation.rs) extending the `FS40` model-level pool state (`verify/verus/snapfs_pool_model.rs`), wired into `scripts/run-verus.sh` and `docs/verification.md`. Zero `Cargo.toml` / `Cargo.lock` changes; zero production edits in `crates/snapfs-core`. Zero `assume`, `admit`, `external_body`, or `axiom` items.
+- What is proved (model-level, `Verus 0.2026.12.13.c2ee748`):
+  1. **Exact block conservation & zero double-free (`theorem_exact_five_way_partition`, `theorem_exact_block_conservation`):** Every physical block in `[data_start, data_end)` belongs to **exactly one** of `{LiveCurrent, DeadlistUnion, Allocatable, DeferredFree, HeldForSend}` (and blocks outside belong to none). Proves `|Allocatable| + |DeferredFree| + |HeldForSend| == |OnDiskFree|`, `|LiveCurrent| + |DeadlistUnion| + |OnDiskFree| == data_blocks_count()`, and bucket-sum equality (`map_set_sum_len == union.len()`) across `deadlists`, `deferred_free`, and `held_for_send` (no aliasing, no double-release, no leaks).
+  2. **No premature reuse of protected blocks (`theorem_no_premature_reuse` + transition preservation):**
+     - **Recovery root:** No block reachable from `recovery_root_blocks` (including blocks with `birth_txg <= durable_txg < curr_txg`) is ever in `allocatable`, including across `step_drain_durable(s, durable_limit)` for any `durable_limit <= durable_txg` and `step_release_live_block`.
+     - **Snapshots & deadlists:** Maintains an explicit ascending snapshot table (`MAX_SNAPSHOTS = 16`) with exact 1-to-1 `deadlists` correspondence and the inductive invariant `S_j.root_blocks ⊆ LiveCurrent ∪ ⋃_{m >= j} Deadlist[S_m]`. Preserved across Rule 1 overwrite (`step_overwrite_to_deadlist` / `step_release_live_block`) and Rule 2 snapshot deletion (`step_delete_snapshot`, oldest / middle / newest via `lemma_delete_snapshot_one_surviving` + `lemma_delete_snapshot_snapshots_wf` + `lemma_step_delete_snapshot_preserves`).
+     - **Send holds:** Models `MAX_SEND_HOLDS = 2`, `(hold_txg, hold_id)` ordering (`newest_covering_hold_in`, `oldest_hold_id`), and `held_freeing_txg[b]`. No block satisfying `birth_txg <= hold.txg < freeing_txg` for any active hold enters `allocatable` across Rule 1, Rule 2 (the §6.2 Draft v4 counterexample), `step_drain_durable`, or partial hold release/demotion (`step_release_hold_complete` / `held_insert_by_newest`).
+  3. **Zero-leak reclamation on hold release, oldest-to-newest revocation, and restart:**
+     - `step_release_hold_complete` / `lemma_step_release_hold_complete_preserves`: removes a hold and atomically re-enters every held block with its **original** `freeing_txg` — demoting still-covered blocks to the newest remaining covering hold (never jumping forward into holds with `hold_txg >= freeing_txg`), draining `birth_txg == curr_txg` or `freeing_txg <= durable_txg` to `allocatable`, and deferring `freeing_txg > durable_txg` to `deferred_free[freeing_txg]` while leaving the on-disk partition untouched.
+     - `step_revoke_oldest` / `step_revoke_all_oldest_first` / `theorem_revoke_all_oldest_first_empties_holds`: models `FS21` oldest-to-newest revocation (`ReserveExceeded` / `AllocatorPressure`), proving conservation, zero premature reuse of non-durable deferred blocks, and complete emptying of `send_holds` and `held_for_send`.
+     - `step_restart` / `theorem_restart_reclaims_all_free_zero_leaks`: models `FS20`/`FS21` `drop_all` + `PoolAllocator::load_from_disk` (§6.3 step 5), proving 100% of `HeldForSend ∪ DeferredFree` returns to `allocatable` (`allocatable == free_alloc_tree`, zero permanent leaks) while preserving recovery-root and snapshot protection.
+  4. **Non-vacuity witnesses:**
+     - `witness_draft_v4_counterexample_90_95_100_105_106`: exact §6.2 Draft v4 TXG `90 -> 95 -> 100 -> 105 -> 106` trace (`bp_90` stays in `HeldForSend[H_95]` after Rule 2 deletion of `S_100` and `drain_durable(106)`, then drains immediately on `H_95` release).
+     - `witness_overlapping_hold_skips_newer_hold`: exact §6.2 Draft v5 TXG `90 -> 95 -> 105 -> 106` trace (`H_106` skipped on `H_95` release because `106 >= 105`).
+     - `witness_overlapping_hold_demotion_and_revoke`: two covering holds `H_90` + `H_95` (`bp_80` demotes from `H_95` into `H_90` on release, then drains cleanly on oldest-to-newest revoke).
+     - `witness_full_cleanup_zero_leaks_and_restart`: 3-block / 2-snapshot / 2-hold lifecycle draining all blocks back to `data_region()` with zero leaks, plus direct `step_restart` recovery check.
+     - `witness_deferred_reuse_recovery_root_100_101_102`: exact §6.2 line 618 deferred-reuse crash safety (`S_100 -> R_101 -> overwrite 102 -> drain_durable(101) -> restart`).
+- **Explicit scope limits:**
+  - Model-level correspondence (by inspection against `crates/snapfs-core/src/{release,holds,snapshot,txg,alloc_tree}.rs`, matching `HV40`/`FS40`/`VG41`).
+  - Cross-snapshot physical deadlist disjointness is maintained as an explicit inductive invariant in `PoolState::wf`, matching `FS16`'s runtime check in `prepare_snapshot_delete`.
+  - Byte-level codec verification (`SKYUEX01`/`SKYUDL01`), four-phase commit crash atomicity (`FS42`), and logical-digest `send`/`recv` equivalence (`FS43`) are outside this file.
+- Verification (`Verus 0.2026.12.13.c2ee748`):
+  - `python3 scripts/check-unsafe.py` -> OK (11 safe crates checked, 4 allowlisted, 87 `.rs` files scanned)
+  - `cargo fmt --all -- --check` -> OK
+  - `./scripts/run-verus.sh` -> all 5 files passed: `smoke.rs` (`1 verified, 0 errors`), `hv_disjointness.rs` (`72 verified, 0 errors`), `snapfs_pool_model.rs` (`68 verified, 0 errors`), `snapfs_block_conservation.rs` (`66 verified, 0 errors`, zero trigger notes, zero `assume`/`admit`/`external_body`/`axiom`), `virtio_ring_progress.rs` (`100 verified, 0 errors`).
 
 ## FS42
 
