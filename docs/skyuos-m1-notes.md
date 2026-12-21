@@ -630,7 +630,23 @@ _Pending._
 
 ## FS30
 
-_Pending._
+- Branch: `gemini/FS30-posix-oracle-fuzz`
+- Scope: integration test suite only ([`crates/snapfs-sim/tests/posix_oracle_fuzz.rs`](../crates/snapfs-sim/tests/posix_oracle_fuzz.rs), `#![forbid(unsafe_code)]`, using existing `snapfs_sim::SeededRng`). **Zero production code changes**, **zero `Cargo.toml`/`Cargo.lock` changes**.
+- Tests (5 integration tests covering 24+ deterministic seeds, ~1.5s debug runtime):
+  1. `differential_fuzz_multi_seed_soak_16_seeds`: 16 deterministic seeds spanning normal pools (`256–512` data blocks), tight pools (`160–224` data blocks), small/tiny intent-log rings (`6–16` blocks forcing wrap-around & `LogRingFull`/`BypassRequired` checkpoints), and `try_lz4 = true/false`. Models live vs durable state plus frozen immutable snapshots (`PosixOracle` / `CanonicalTree`), fuzzes `create`, `mkdir`, `write` (aligned, unaligned partial-page, multi-block, sparse append, all-zero hole-collapse overwrite, zero-length no-op), `truncate` (up/down/zero), `setattr`, `unlink`, `rmdir`, `rename` (same-dir, cross-dir, self no-op, overwrite file/empty dir, descendant cycle), `read`, `getattr`, paginated `readdir`, `fsync`, `sync`, `create_snapshot`, and `delete_snapshot` (oldest, middle, newest), asserts exact error parity (`NotFound`, `AlreadyExists`, `NotDirectory`, `IsDirectory`, `DirectoryNotEmpty`, `InvalidArgument`), periodic full deep tree + surviving snapshot verification, final reopen `logical_blake3` equality, and post-cleanup **block conservation** (deleting all snapshots & entries, reopening, and asserting exact match to an empty formatted pool's `allocatable_blocks == on_disk_free_blocks` and `used_blocks == 3`).
+  2. `differential_fuzz_tiny_pool_nospace_rollback_8_seeds`: 8 seeds on tiny `64/72/80`-data-block pools (`log_blocks = 8`, `try_lz4 = false`) triggering real `FsError::NoSpace` during file/dir/write/truncate/unlink/fsync/sync operations, verifying `VolumeState::Clean`, exact atomic rollback against the oracle, and durable recovery on power-loss reopen.
+  3. `crash_at_every_write_and_flush_boundary_intent_log_wrap_and_ops`: 2 seeds on a tiny 8-block intent-log ring recording every single write and flush across multi-op `fsync` groups, overwrites, truncate, cross-dir rename, unlink, ring-wrap checkpoints, and final `sync`. Replays and reopens at **every write index and every flush index** under `DropAll`, `KeepAll`, and seeded `RandomSubset` policies, verifying clean mount, monotonic durability after each final flush, valid pre-/prefix-/post-op atomic states, and deep snapshot readback.
+  4. `crash_at_every_write_and_flush_boundary_snapshot_create_and_delete`: builds a 3-snapshot chain (`s1`, `s2`, `s3`) with intervening overwrites/truncates, then records and crashes at **every single write and flush boundary** (`DropAll`, `KeepAll`, `RandomSubset`) during deletion of **oldest**, **middle**, and **newest** snapshots, verifying clean mount, intact live tree, and verbatim deep readback of every surviving snapshot.
+  5. `fixed_seq_deferred_reuse_and_flush_ordering_faults`: fixed §9 regressions verifying deferred reuse (injecting faults at every single write and flush of the overwrite TXG following a durable post-snapshot root) and `SnapFs::fsync` flush ordering (injecting a flush fault after intent-log write, confirming `EIO` + `VolumeState::Failed`, and recovering prior acknowledged `fsync` state on reopen).
+- Notes for `FS31` & `FS34`:
+  - `IntentLogWriter::rotate_and_commit_log_key` commits a forced TXG without draining the caller's old `alloc_tree` block (`res.freed`, 1 block), so in-memory `allocatable_blocks == on_disk_free_blocks - 1` immediately after `SnapFs::rotate_log_key` until the next `SnapFs::open` / `PoolAllocator::load_from_disk` reclaims it (`on_disk_free_blocks` is exact with zero leaks across all 16 seeds).
+  - `SnapFs::fsync` can trigger an internal TXG commit (`wrote_uberblock == true`) on `BypassRequired` or `LogRingFull`; callers tracking `last_synced_logical` or snapshot TXGs should inspect `res.wrote_uberblock`.
+  - Reuse `PosixOracle` / `CanonicalTree` / `verify_crash_spans` / `delete_snapshot_and_reopen` patterns when building `FS31` (forged/gapped log replay crash suite) and `FS34` (checkpoint pause + 32-slot ring wrap acceptance tests).
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --locked -p snapfs-sim`
 
 ## FS31
 
