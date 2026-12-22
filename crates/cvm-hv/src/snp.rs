@@ -1207,10 +1207,18 @@ pub const fn encode_ghcb_msr_cpuid_req(leaf: u32, reg_idx: u8) -> u64 {
     GHCB_MSR_CPUID_REQ | (((reg_idx & 0x3) as u64) << 30) | ((leaf as u64) << 32)
 }
 
-/// Decodes a GHCB MSR protocol `CPUID_RESP` (`0x005`), returning the 32-bit
-/// register value from bits `63:32` and rejecting nonzero reserved bits `31:12`.
-pub const fn decode_ghcb_msr_cpuid_resp(resp: u64) -> Result<u32, SnpError> {
-    if (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_CPUID_RESP || ((resp >> 12) & 0xF_FFFF) != 0 {
+/// Decodes a GHCB MSR protocol `CPUID_RESP` (`0x005`) per AMD GHCB Spec v2.04
+/// §2.3.1:
+/// - `GHCBData[63:32]`: returned 32-bit register value
+/// - `GHCBData[31:30]`: returned register selector (`0 = EAX`, `1 = EBX`, `2 = ECX`, `3 = EDX`)
+/// - `GHCBData[29:12]`: reserved (must be zero)
+/// - `GHCBData[11:0]`: `0x005`
+pub const fn decode_ghcb_msr_cpuid_resp(resp: u64, expected_reg_idx: u8) -> Result<u32, SnpError> {
+    if (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_CPUID_RESP
+        || ((resp >> 12) & 0x3_FFFF) != 0
+        || expected_reg_idx > 3
+        || ((resp >> 30) & 0x3) != (expected_reg_idx as u64)
+    {
         return Err(SnpError::GhcbCpuidInvalidResponse { raw: resp });
     }
     Ok((resp >> 32) as u32)
@@ -1222,10 +1230,10 @@ pub const fn decode_ghcb_msr_cpuid_resp(resp: u64) -> Result<u32, SnpError> {
 /// Production SNP boot (`IT07`) must cross-check or serve `CPUID` from the
 /// PSP-validated SNP CPUID page rather than trusting unvalidated host values.
 pub fn ghcb_msr_cpuid<O: SnpHardwareOps>(ops: &mut O, leaf: u32) -> Result<CpuidResult, SnpError> {
-    let eax = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 0))?)?;
-    let ebx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 1))?)?;
-    let ecx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 2))?)?;
-    let edx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 3))?)?;
+    let eax = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 0))?, 0)?;
+    let ebx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 1))?, 1)?;
+    let ecx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 2))?, 2)?;
+    let edx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 3))?, 3)?;
     Ok(CpuidResult { eax, ebx, ecx, edx })
 }
 
@@ -4168,18 +4176,90 @@ mod tests {
 
     #[test]
     fn ghcb_msr_cpuid_works() {
-        let mut ops = MockSnpOps::active_snp();
-        ops.msr_resp = GHCB_MSR_CPUID_RESP | (0xCAFE_BABEu64 << 32);
-        let res = ghcb_msr_cpuid(&mut ops, 0x8000_001F).expect("ghcb msr cpuid ok");
-        assert_eq!(res.eax, 0xCAFE_BABE);
-        assert_eq!(ops.msr_reqs[0], encode_ghcb_msr_cpuid_req(0x8000_001F, 0));
-        assert_eq!(ops.msr_reqs[3], encode_ghcb_msr_cpuid_req(0x8000_001F, 3));
+        struct EchoCpuidOps {
+            inner: MockSnpOps,
+            values: [u32; 4],
+            override_reg: Option<u8>,
+        }
+        impl SnpHardwareOps for EchoCpuidOps {
+            fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidResult {
+                self.inner.cpuid(leaf, subleaf)
+            }
+            fn rdmsr(&mut self, msr: u32) -> Result<u64, SnpError> {
+                self.inner.rdmsr(msr)
+            }
+            fn wrmsr(&mut self, msr: u32, val: u64) -> Result<(), SnpError> {
+                self.inner.wrmsr(msr, val)
+            }
+            fn pvalidate(
+                &mut self,
+                gpa: u64,
+                size: PvalidatePageSize,
+                validate: bool,
+            ) -> PvalidateHwResult {
+                self.inner.pvalidate(gpa, size, validate)
+            }
+            fn vmgexit_msr(&mut self, req: u64) -> Result<u64, SnpError> {
+                let _ = self.inner.vmgexit_msr(req)?;
+                let reg_idx = ((req >> 30) & 0x3) as u8;
+                let resp_reg = self.override_reg.unwrap_or(reg_idx);
+                Ok(GHCB_MSR_CPUID_RESP
+                    | (u64::from(resp_reg & 0x3) << 30)
+                    | (u64::from(self.values[usize::from(reg_idx)]) << 32))
+            }
+            fn ghcb_write_request(&mut self, req: &GhcbRequest) -> Result<(), SnpError> {
+                self.inner.ghcb_write_request(req)
+            }
+            fn vmgexit_ghcb(&mut self) -> Result<(), SnpError> {
+                self.inner.vmgexit_ghcb()
+            }
+            fn ghcb_read_snapshot(&self) -> GhcbResponseSnapshot {
+                self.inner.ghcb_read_snapshot()
+            }
+            fn ghcb_zeroize(&mut self) -> Result<(), SnpError> {
+                self.inner.ghcb_zeroize()
+            }
+            fn zeroize_range(&mut self, range: HpaRange) -> Result<(), SnpError> {
+                self.inner.zeroize_range(range)
+            }
+        }
 
-        // Bad response code or reserved bits rejected.
-        let bad = GHCB_MSR_CPUID_RESP | (1u64 << 12);
+        let mut ops = EchoCpuidOps {
+            inner: MockSnpOps::active_snp(),
+            values: [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444],
+            override_reg: None,
+        };
+        let res = ghcb_msr_cpuid(&mut ops, 0x8000_001F).expect("ghcb msr cpuid ok");
+        assert_eq!(res.eax, 0x1111_1111);
+        assert_eq!(res.ebx, 0x2222_2222);
+        assert_eq!(res.ecx, 0x3333_3333);
+        assert_eq!(res.edx, 0x4444_4444);
         assert_eq!(
-            decode_ghcb_msr_cpuid_resp(bad),
-            Err(SnpError::GhcbCpuidInvalidResponse { raw: bad })
+            ops.inner.msr_reqs[0],
+            encode_ghcb_msr_cpuid_req(0x8000_001F, 0)
         );
+        assert_eq!(
+            ops.inner.msr_reqs[3],
+            encode_ghcb_msr_cpuid_req(0x8000_001F, 3)
+        );
+
+        // Reserved bit in [29:12] rejected.
+        let bad_res = GHCB_MSR_CPUID_RESP | (1u64 << 29) | (1u64 << 30);
+        assert_eq!(
+            decode_ghcb_msr_cpuid_resp(bad_res, 1),
+            Err(SnpError::GhcbCpuidInvalidResponse { raw: bad_res })
+        );
+
+        // Mismatched register selector in [31:30] rejected.
+        let bad_sel = GHCB_MSR_CPUID_RESP | (2u64 << 30) | (0xCAFE_BABEu64 << 32);
+        assert_eq!(
+            decode_ghcb_msr_cpuid_resp(bad_sel, 1),
+            Err(SnpError::GhcbCpuidInvalidResponse { raw: bad_sel })
+        );
+        ops.override_reg = Some(3);
+        assert!(matches!(
+            ghcb_msr_cpuid(&mut ops, 0x8000_001F),
+            Err(SnpError::GhcbCpuidInvalidResponse { .. })
+        ));
     }
 }
