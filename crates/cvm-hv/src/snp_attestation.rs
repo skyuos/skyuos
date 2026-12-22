@@ -142,6 +142,11 @@ pub const SNP_VMPL0: u32 = 0;
 /// Default initial `MSG_SEQNO` for a fresh VMPCK channel (`1`).
 pub const DEFAULT_INITIAL_MSG_SEQNO: u64 = 1;
 
+/// Maximum bounded in-place retries when L0 returns `SNP_GUEST_VMM_ERR_BUSY`
+/// (`2`), re-sending the identical already-sealed request frame without calling
+/// `VmpckAead::seal` again.
+pub const MAX_SNP_GUEST_BUSY_RETRIES: usize = 16;
+
 /// Serialized byte length of [`AttestationReq`] (`216` bytes).
 pub const ATTESTATION_REQ_WIRE_LEN: usize = size_of::<AttestationReq>();
 
@@ -1012,20 +1017,25 @@ impl SnpAttestationService {
     /// fail-closed `VMPCK0` poisoning, and volatile scrubbing on both success
     /// and error.
     ///
-    /// **Sequence-number & poison policy:**
+    /// **Sequence-number & poison policy (strict AES-256-GCM IV uniqueness):**
     /// - Pre-seal failures (`NotPartition0`, `ChannelPoisoned`, invalid map or
     ///   `L0_SWIOTLB`, invalid `AttestationReq`, `SeqnoExhausted`, `encode_le`,
-    ///   and `aead.seal` error) leave `next_seqno` unchanged and do not poison.
-    /// - Transient VMM rejections before PSP processing (`HypervisorBusy`,
-    ///   `HypervisorInvalidLen`) leave `next_seqno` unchanged and do not poison;
-    ///   note that production `IT07` must retry `BUSY` using the identical
-    ///   cached sealed frame to avoid reusing an AES-GCM IV on new plaintext.
-    /// - `FirmwareAeadOverflow` (`0x1D`) and all ambiguous post-`VMGEXIT` errors
-    ///   (`vmgexit_ghcb` error, `GhcbResponseMissingBits`, `HypervisorError`,
-    ///   `FirmwareInvalidParam`, `FirmwareError`, `read_shared_page` error,
+    ///   and `aead.seal` returning `Err`) leave `next_seqno` unchanged and do
+    ///   not poison (no IV/ciphertext was emitted).
+    /// - Once `aead.seal` succeeds, the exact sealed request frame stays in
+    ///   `self.page_buf`. Transient `HypervisorBusy` (`VMM_ERR_BUSY`) responses
+    ///   are retried in place up to [`MAX_SNP_GUEST_BUSY_RETRIES`] times by
+    ///   re-staging and re-sending those **identical** sealed bytes without
+    ///   calling `aead.seal` again.
+    /// - Exhausting `HypervisorBusy` retries, `HypervisorInvalidLen`, and
+    ///   **every** post-seal failure (`write_shared_page`, pre-call
+    ///   `scrub_shared_page`, `ghcb_write_request`, `vmgexit_ghcb`,
+    ///   `GhcbResponseMissingBits`, `HypervisorError`, `FirmwareInvalidParam`,
+    ///   `FirmwareAeadOverflow`, `FirmwareError`, `read_shared_page`,
     ///   `MalformedGuestMsgHeader`, `InvalidResponseSeqno`, `AeadAuthFailed`,
     ///   `MalformedReportResponse`, `ReportDataMismatch`) permanently poison
-    ///   this service and invoke [`VmpckAead::disable`].
+    ///   this service and invoke [`VmpckAead::disable`] so `(VMPCK0, req_seqno)`
+    ///   can never be reused on a different plaintext.
     #[allow(clippy::too_many_arguments)]
     pub fn request_report<O, A, S>(
         &mut self,
@@ -1097,44 +1107,64 @@ impl SnpAttestationService {
             let ct_slice = &mut self.page_buf
                 [SNP_GUEST_MSG_HDR_LEN..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN];
             tag = aead.seal(SNP_VMPCK0_INDEX, &iv, &aad, &req_plain, ct_slice)?;
+            // From this point on, IV `req_seqno` has been used under `VMPCK0`.
+            // Any non-retriable failure (or exhausted `BUSY` retries) MUST poison
+            // `VMPCK0` so `(VMPCK0, req_seqno)` is never reused on new plaintext.
             hdr.authtag[..SNP_GCM_TAG_LEN].copy_from_slice(&tag);
             hdr.encode_le(&mut hdr_bytes);
             self.page_buf[..SNP_GUEST_MSG_HDR_LEN].copy_from_slice(&hdr_bytes);
             scrub_slice_volatile(&mut hdr_bytes);
 
-            shared_mem.write_shared_page(req_shared_gpa, &self.page_buf)?;
-            // Scrub request ciphertext immediately before reusing `self.page_buf` for response.
-            scrub_slice_volatile(&mut self.page_buf);
-            shared_mem.scrub_shared_page(rsp_shared_gpa)?;
-
-            let mut ghcb_req = GhcbRequest::new(SVM_VMGEXIT_GUEST_REQUEST);
-            ghcb_req.sw_exit_info_1 = req_shared_gpa;
-            ghcb_req.sw_exit_info_2 = rsp_shared_gpa;
-            ghcb_req.ghcb_protocol_version = GHCB_PROTOCOL_VERSION_MAX;
-            ops.ghcb_write_request(&ghcb_req)?;
-
-            // From `vmgexit_ghcb()` onward, failures are ambiguous unless L0 explicitly
-            // reports pre-PSP `HypervisorBusy` or `HypervisorInvalidLen`.
-            if let Err(err) = ops.vmgexit_ghcb() {
-                should_poison = true;
-                return Err(err.into());
-            }
-
-            let snap = ops.ghcb_read_snapshot();
-            if let Err(err) = snap.require_valid(SVM_VMGEXIT_GUEST_REQUEST, GHCB_OFF_SW_EXIT_INFO_2)
-            {
-                should_poison = true;
-                return Err(err.into());
-            }
-            if let Err(err) = check_guest_request_exit_info2(snap.sw_exit_info_2) {
-                if !matches!(
-                    err,
-                    SnpAttestationError::HypervisorBusy | SnpAttestationError::HypervisorInvalidLen
-                ) {
+            let mut busy_attempts = 0usize;
+            loop {
+                if let Err(err) = shared_mem.write_shared_page(req_shared_gpa, &self.page_buf) {
                     should_poison = true;
+                    return Err(err);
                 }
-                return Err(err);
+                if let Err(err) = shared_mem.scrub_shared_page(rsp_shared_gpa) {
+                    should_poison = true;
+                    return Err(err);
+                }
+
+                let mut ghcb_req = GhcbRequest::new(SVM_VMGEXIT_GUEST_REQUEST);
+                ghcb_req.sw_exit_info_1 = req_shared_gpa;
+                ghcb_req.sw_exit_info_2 = rsp_shared_gpa;
+                ghcb_req.ghcb_protocol_version = GHCB_PROTOCOL_VERSION_MAX;
+                if let Err(err) = ops.ghcb_write_request(&ghcb_req) {
+                    should_poison = true;
+                    return Err(err.into());
+                }
+
+                if let Err(err) = ops.vmgexit_ghcb() {
+                    should_poison = true;
+                    return Err(err.into());
+                }
+
+                let snap = ops.ghcb_read_snapshot();
+                if let Err(err) =
+                    snap.require_valid(SVM_VMGEXIT_GUEST_REQUEST, GHCB_OFF_SW_EXIT_INFO_2)
+                {
+                    should_poison = true;
+                    return Err(err.into());
+                }
+                match check_guest_request_exit_info2(snap.sw_exit_info_2) {
+                    Ok(()) => break,
+                    Err(SnpAttestationError::HypervisorBusy) => {
+                        if busy_attempts >= MAX_SNP_GUEST_BUSY_RETRIES {
+                            should_poison = true;
+                            return Err(SnpAttestationError::HypervisorBusy);
+                        }
+                        busy_attempts += 1;
+                    }
+                    Err(err) => {
+                        should_poison = true;
+                        return Err(err);
+                    }
+                }
             }
+
+            // Done retrying: scrub request ciphertext before reusing `self.page_buf`.
+            scrub_slice_volatile(&mut self.page_buf);
 
             // Single-read copy of the full 4 KiB response page before any inspection.
             if let Err(err) = shared_mem.read_shared_page(rsp_shared_gpa, &mut self.page_buf) {
@@ -1769,11 +1799,16 @@ mod tests {
         vmgexit_calls: usize,
         ghcb_zeroizes: usize,
         exit_info2: u64,
+        active_exit_info2: u64,
+        busy_remaining: usize,
         omit_info2_valid: bool,
         fail_vmgexit: bool,
+        fail_ghcb_write: bool,
         /// Optional hook transforming the decrypted request into a response page.
         response_mode: ResponseMode,
         last_req_page: [u8; SNP_GUEST_MSG_PAGE_SIZE],
+        seen_req_frames: [[u8; SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN]; 2],
+        seen_req_count: usize,
         pending_rsp_page: [u8; SNP_GUEST_MSG_PAGE_SIZE],
     }
 
@@ -1802,16 +1837,36 @@ mod tests {
                 vmgexit_calls: 0,
                 ghcb_zeroizes: 0,
                 exit_info2: 0,
+                active_exit_info2: 0,
+                busy_remaining: 0,
                 omit_info2_valid: false,
                 fail_vmgexit: false,
+                fail_ghcb_write: false,
                 response_mode: ResponseMode::Valid,
                 last_req_page: [0u8; SNP_GUEST_MSG_PAGE_SIZE],
+                seen_req_frames: [[0u8; SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN]; 2],
+                seen_req_count: 0,
                 pending_rsp_page: [0u8; SNP_GUEST_MSG_PAGE_SIZE],
             }
         }
 
         fn process_guest_request(&mut self, shared: &mut MockSharedMem) {
             self.last_req_page.copy_from_slice(&shared.req_page);
+            if self.seen_req_count < self.seen_req_frames.len() {
+                self.seen_req_frames[self.seen_req_count].copy_from_slice(
+                    &shared.req_page[..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN],
+                );
+                self.seen_req_count += 1;
+            }
+            if self.busy_remaining > 0 {
+                self.busy_remaining -= 1;
+                self.active_exit_info2 = u64::from(SNP_GUEST_VMM_ERR_BUSY) << 32;
+                // Simulate hostile L0 corrupting the shared request page on BUSY
+                // to verify the guest re-stages the identical sealed bytes.
+                shared.req_page[SNP_GUEST_MSG_HDR_LEN] ^= 0xFF;
+                return;
+            }
+            self.active_exit_info2 = self.exit_info2;
             if self.exit_info2 != 0 || self.fail_vmgexit {
                 return;
             }
@@ -2061,7 +2116,11 @@ mod tests {
             Err(SnpError::GhcbNotInitialized)
         }
         fn ghcb_write_request(&mut self, req: &GhcbRequest) -> Result<(), SnpError> {
-            self.h.psp.borrow_mut().last_req = Some(*req);
+            let mut psp = self.h.psp.borrow_mut();
+            if psp.fail_ghcb_write {
+                return Err(SnpError::GhcbNotInitialized);
+            }
+            psp.last_req = Some(*req);
             Ok(())
         }
         fn vmgexit_ghcb(&mut self) -> Result<(), SnpError> {
@@ -2077,7 +2136,7 @@ mod tests {
         fn ghcb_read_snapshot(&self) -> GhcbResponseSnapshot {
             let psp = self.h.psp.borrow();
             let mut snap = GhcbResponseSnapshot {
-                sw_exit_info_2: psp.exit_info2,
+                sw_exit_info_2: psp.active_exit_info2,
                 ..GhcbResponseSnapshot::default()
             };
             if !psp.omit_info2_valid {
@@ -2583,34 +2642,29 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err, expected_err);
-            let is_pre_psp_vmm_retry = matches!(
-                err,
-                SnpAttestationError::HypervisorBusy | SnpAttestationError::HypervisorInvalidLen
-            );
-            if is_pre_psp_vmm_retry {
-                assert!(!svc.is_poisoned());
-                assert_eq!(svc.next_seqno(), Some(1));
-                assert_eq!(aead.disable_calls, 0);
-            } else {
-                assert!(svc.is_poisoned());
-                assert_eq!(svc.next_seqno(), None);
-                assert_eq!(aead.disable_calls, 1);
-                assert!(aead.key.iter().all(|&b| b == 0));
-                let calls_before = aead.seal_calls;
-                let retry_err = svc
-                    .request_report(
-                        &map,
-                        PARTITION0_ID,
-                        &req,
-                        &mut ops,
-                        &mut aead,
-                        &mut shared_mem,
-                        &mut report,
-                    )
-                    .unwrap_err();
-                assert_eq!(retry_err, SnpAttestationError::ChannelPoisoned);
-                assert_eq!(aead.seal_calls, calls_before);
+            assert!(svc.is_poisoned());
+            assert_eq!(svc.next_seqno(), None);
+            assert_eq!(aead.disable_calls, 1);
+            assert!(aead.key.iter().all(|&b| b == 0));
+            if err == SnpAttestationError::HypervisorBusy {
+                assert_eq!(h.psp.borrow().vmgexit_calls, MAX_SNP_GUEST_BUSY_RETRIES + 1);
+                assert_eq!(aead.seal_calls, 1);
             }
+            let calls_before = aead.seal_calls;
+            let other_req = sample_req(AttestationProtocolTag::P0CoordV1);
+            let retry_err = svc
+                .request_report(
+                    &map,
+                    PARTITION0_ID,
+                    &other_req,
+                    &mut ops,
+                    &mut aead,
+                    &mut shared_mem,
+                    &mut report,
+                )
+                .unwrap_err();
+            assert_eq!(retry_err, SnpAttestationError::ChannelPoisoned);
+            assert_eq!(aead.seal_calls, calls_before);
             assert!(report.iter().all(|&b| b == 0));
             let s = shared.borrow();
             assert!(s.req_page.iter().all(|&b| b == 0));
@@ -2994,7 +3048,7 @@ mod tests {
             assert_eq!(h.psp.borrow().ghcb_zeroizes, 1);
         }
 
-        // Pre-VMGEXIT write shared page failure: next_seqno preserved, channel NOT poisoned.
+        // Post-seal write shared page failure: VMPCK0 poisoned (IV already used).
         {
             let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
             let h = HostHarness {
@@ -3025,12 +3079,79 @@ mod tests {
                     gpa: REQ_SHARED_GPA
                 }
             );
-            assert_eq!(svc.next_seqno(), Some(1));
-            assert!(!svc.is_poisoned());
-            assert_eq!(aead.disable_calls, 0);
+            assert!(svc.is_poisoned());
+            assert_eq!(svc.next_seqno(), None);
+            assert_eq!(aead.disable_calls, 1);
+            assert!(aead.key.iter().all(|&b| b == 0));
             assert!(report.iter().all(|&b| b == 0));
             assert_eq!(shared.borrow().req_scrubs, 1);
             assert_eq!(shared.borrow().rsp_scrubs, 1);
+            // Second call with different report_data MUST be rejected without sealing.
+            let other_req = sample_req(AttestationProtocolTag::P0CoordV1);
+            assert_eq!(
+                svc.request_report(
+                    &map,
+                    PARTITION0_ID,
+                    &other_req,
+                    &mut ops,
+                    &mut aead,
+                    &mut shared_mem,
+                    &mut report
+                )
+                .unwrap_err(),
+                SnpAttestationError::ChannelPoisoned
+            );
+            assert_eq!(aead.seal_calls, 1);
+        }
+
+        // Post-seal ghcb_write_request failure: VMPCK0 poisoned (IV already used).
+        {
+            let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
+            let mut psp = MockPspOps::new(key);
+            psp.fail_ghcb_write = true;
+            let h = HostHarness {
+                psp: core::cell::RefCell::new(psp),
+            };
+            let shared = core::cell::RefCell::new(MockSharedMem::new());
+            let mut ops = HarnessOps {
+                h: &h,
+                shared: &shared,
+            };
+            let mut shared_mem = HarnessShared { shared: &shared };
+            let mut aead = MockVmpckAead::new(key);
+            let mut report = [0xEE; SNP_ATTESTATION_REPORT_LEN];
+            assert!(matches!(
+                svc.request_report(
+                    &map,
+                    PARTITION0_ID,
+                    &req,
+                    &mut ops,
+                    &mut aead,
+                    &mut shared_mem,
+                    &mut report
+                ),
+                Err(SnpAttestationError::Snp(_))
+            ));
+            assert!(svc.is_poisoned());
+            assert_eq!(svc.next_seqno(), None);
+            assert_eq!(aead.disable_calls, 1);
+            assert!(aead.key.iter().all(|&b| b == 0));
+            assert!(report.iter().all(|&b| b == 0));
+            let other_req = sample_req(AttestationProtocolTag::P0CoordV1);
+            assert_eq!(
+                svc.request_report(
+                    &map,
+                    PARTITION0_ID,
+                    &other_req,
+                    &mut ops,
+                    &mut aead,
+                    &mut shared_mem,
+                    &mut report
+                )
+                .unwrap_err(),
+                SnpAttestationError::ChannelPoisoned
+            );
+            assert_eq!(aead.seal_calls, 1);
         }
 
         // Post-VMGEXIT read shared page failure: channel poisoned & VMPCK0 disabled.
@@ -3528,5 +3649,52 @@ mod tests {
         let text = core::str::from_utf8(&out.0[..out.1]).unwrap();
         assert!(text.contains("REDACTED"));
         assert!(text.contains("poisoned: false"));
+    }
+
+    #[test]
+    fn busy_retry_resends_identical_sealed_bytes_and_seals_once() {
+        let map = test_map();
+        let key = [0xD4; SNP_VMPCK_KEY_LEN];
+        let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
+        let mut psp = MockPspOps::new(key);
+        psp.busy_remaining = 1; // Return BUSY once (mutating shared req_page), then succeed.
+        let h = HostHarness {
+            psp: core::cell::RefCell::new(psp),
+        };
+        let shared = core::cell::RefCell::new(MockSharedMem::new());
+        let mut ops = HarnessOps {
+            h: &h,
+            shared: &shared,
+        };
+        let mut shared_mem = HarnessShared { shared: &shared };
+        let mut aead = MockVmpckAead::new(key);
+        let mut report = [0u8; SNP_ATTESTATION_REPORT_LEN];
+        let req = sample_req(AttestationProtocolTag::P0KmsV1);
+        let expected_rd = report_data_for_req(&req).unwrap();
+
+        let got_rd = svc
+            .request_report(
+                &map,
+                PARTITION0_ID,
+                &req,
+                &mut ops,
+                &mut aead,
+                &mut shared_mem,
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(got_rd, expected_rd);
+        assert_eq!(
+            &report[SNP_REPORT_DATA_OFFSET_IN_REPORT..SNP_REPORT_DATA_OFFSET_IN_REPORT + 64],
+            &expected_rd
+        );
+        assert!(!svc.is_poisoned());
+        assert_eq!(svc.next_seqno(), Some(3));
+        assert_eq!(aead.seal_calls, 1);
+        assert_eq!(aead.disable_calls, 0);
+        let p = h.psp.borrow();
+        assert_eq!(p.vmgexit_calls, 2);
+        assert_eq!(p.seen_req_count, 2);
+        assert_eq!(p.seen_req_frames[0], p.seen_req_frames[1]);
     }
 }
