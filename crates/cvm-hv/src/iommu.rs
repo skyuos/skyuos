@@ -1,12 +1,13 @@
 //! Static boot-time Intel VT-d and AMD-Vi IOMMU confinement (`HV26-static-iommu`,
 //! design §2.2 & §3.3).
 //!
-//! This module is `#![no_std]` and zero-heap. All host-testable logic uses pure
-//! safe Rust over the [`IommuTableMemory`] and [`IommuMmioBus`] traits; the
-//! minimal bare-metal volatile MMIO implementation lives strictly under
-//! `#[cfg(all(target_arch = "x86_64", target_os = "none"))] pub mod arch`.
+//! This module is `#![no_std]` and zero-heap. All host-testable logic is safe
+//! Rust over the [`IommuTableMemory`] and [`IommuMmioBus`] traits; the minimal
+//! bare-metal volatile MMIO implementation (`arch::BareMetalIommuMmioBus`,
+//! constructed via `unsafe fn new(base, len)` with per-access bounds checks)
+//! lives strictly under `#[cfg(all(target_arch = "x86_64", target_os = "none"))]`.
 //!
-//! # Security Invariants
+//! # Security Invariants & Residual Risks
 //!
 //! 1. **DMA confined exclusively to `L0_SWIOTLB` (§3.3):** Every present leaf
 //!    in Intel VT-d Second-Level (4-level / 5-level) tables and AMD-Vi v1 4-level
@@ -21,11 +22,24 @@
 //!    overlapping `hv_reserved`, `pt_pool`, or any partition slice is rejected,
 //!    as is any `DRHD`/`IVHD` MMIO register window overlapping private memory or
 //!    `L0_SWIOTLB`.
-//! 4. **Immutable post-boot lock:** [`program_and_lock_vtd`] and
-//!    [`program_and_lock_amdvi`] verify constructed tables before programming
-//!    hardware, perform bounded polls on status/invalidation registers, enable
-//!    translation, and return a [`LockedIommu`] that rejects all subsequent
-//!    mutation attempts with [`IommuError::IommuLocked`].
+//! 4. **Multi-unit programming & read-only attestation:** Use
+//!    [`program_and_lock_all_vtd`] / [`program_and_lock_all_amdvi`] to ensure
+//!    every discovered `DRHD`/`IVHD` unit is programmed and verified; both
+//!    re-verify static tables *after* enabling translation to close post-verify
+//!    TOCTOU tampering, and return a read-only [`LockedIommuSet`] attestation
+//!    handle that exposes no mutation API.
+//! 5. **Residual risks (not yet covered by this module):**
+//!    - **Pre-enable DMA window:** Before translation is enabled (or briefly if
+//!      firmware-enabled `TE`/`IommuEn` must be disabled to reprogram root/device
+//!      table registers), devices with PCI Bus Master Enable set can DMA freely.
+//!      Bare-metal boot integration (`bin/cvm-hv.rs`, follow-up) must keep BME
+//!      disabled until all units lock.
+//!    - **Interrupt / MSI injection:** DMA remapping restricts memory writes to
+//!      `L0_SWIOTLB`, but interrupt remapping tables are not yet programmed
+//!      (AMD-Vi sets `IV=0`; VT-d preserves/does not install an IR table), so
+//!      blocking hostile device MSIs requires a follow-up IR implementation.
+//!    - **Bare-metal boot wiring:** Concrete bare-metal `IommuTableMemory` and
+//!      `bin/cvm-hv.rs` invocation are deferred to the bare-metal boot follow-up.
 
 use core::fmt;
 
@@ -102,13 +116,16 @@ pub const IVMD_ENTRY_LEN: usize = 32;
 pub const IVHD_REGISTER_SIZE: u64 = 16 * 1024;
 
 /// Fixed capacity for `IVHD` units in [`IvrsSummary`].
-pub const MAX_IVRS_IVHDS: usize = 8;
+pub const MAX_IVRS_IVHDS: usize = 16;
 
 /// Fixed capacity for `IVMD` blocks in [`IvrsSummary`].
 pub const MAX_IVRS_IVMDS: usize = 16;
 
 /// Fixed capacity for non-padding device entries captured per [`IvrsIvhd`].
-pub const MAX_IVRS_DEVICE_ENTRIES: usize = 16;
+pub const MAX_IVRS_DEVICE_ENTRIES: usize = 64;
+
+/// Maximum number of locked IOMMU units held inside [`LockedIommuSet`].
+pub const MAX_LOCKED_IOMMU_UNITS: usize = 16;
 
 /// AMD-Vi `IVMD` flag bit 0: `Unity`.
 pub const IVMD_FLAG_UNITY: u8 = 1 << 0;
@@ -159,6 +176,14 @@ pub const VTD_CAP_SAGAW_4LEVEL: u64 = 1 << 2;
 pub const VTD_CAP_SAGAW_5LEVEL: u64 = 1 << 3;
 /// `CAP.SLLPS` bit 0 (bit 34): 2 MiB Second-Level superpages supported.
 pub const VTD_CAP_SLLPS_2M: u64 = 1 << 34;
+/// `CAP.SLLPS` bit 1 (bit 35): 1 GiB Second-Level superpages supported.
+pub const VTD_CAP_SLLPS_1G: u64 = 1 << 35;
+/// `CAP.DWD` (bit 54): Drain Writes supported on IOTLB invalidations.
+pub const VTD_CAP_DWD: u64 = 1 << 54;
+/// `CAP.DRD` (bit 55): Drain Reads supported on IOTLB invalidations.
+pub const VTD_CAP_DRD: u64 = 1 << 55;
+/// `FSTS` fatal/logged error bits (`PFO | PPF | AFO | APF | IQE | ICE | ITE`).
+pub const VTD_FSTS_ERROR_MASK: u32 = 0x7F;
 
 /// `GCMD` / `GSTS` mask of persistent enable bits preserved across `GCMD` writes
 /// (VT-d §11.4.4: bits `31`, `28`, `26`, `25`, `23` — excludes one-shot bits and
@@ -188,11 +213,15 @@ pub const VTD_RTADDR_TTM_MASK: u64 = 0b11 << 10;
 pub const VTD_CCMD_ICC: u64 = 1 << 63;
 /// `CCMD.CIRG` = `01` (bits `62:61`): Global context-cache invalidation.
 pub const VTD_CCMD_CIRG_GLOBAL: u64 = 0b01 << 61;
+/// `CCMD.CAIG` (bits `60:59`): Actual invalidation granularity reported by hardware.
+pub const VTD_CCMD_CAIG_MASK: u64 = 0b11 << 59;
 
 /// `IOTLB_REG.IVT` (bit 63): Invalidate IOTLB.
 pub const VTD_IOTLB_IVT: u64 = 1 << 63;
 /// `IOTLB_REG.IIRG` = `01` (bits `61:60`): Global IOTLB invalidation.
 pub const VTD_IOTLB_IIRG_GLOBAL: u64 = 0b01 << 60;
+/// `IOTLB_REG.IAIG` (bits `58:57`): Actual invalidation granularity reported by hardware.
+pub const VTD_IOTLB_IAIG_MASK: u64 = 0b11 << 57;
 /// `IOTLB_REG.DR` (bit 49): Drain Reads.
 pub const VTD_IOTLB_DR: u64 = 1 << 49;
 /// `IOTLB_REG.DW` (bit 48): Drain Writes.
@@ -266,8 +295,9 @@ pub const AMDVI_STATUS_COM_WAIT_INT: u64 = 1 << 2;
 /// `Status.CmdBufRun` (bit 4, read-only): Command Buffer running.
 pub const AMDVI_STATUS_CMD_BUF_RUN: u64 = 1 << 4;
 
-/// `Extended Feature Register` bit 5: `IASup` (`INVALIDATE_IOMMU_ALL` supported).
-pub const AMDVI_EXT_FEAT_IA_SUP: u64 = 1 << 5;
+/// `Extended Feature Register` bit 6: `IASup` (`INVALIDATE_IOMMU_ALL` supported;
+/// bit 5 is reserved — QEMU 8.2.2 `amd-iommu` reports `0x29d3`).
+pub const AMDVI_EXT_FEAT_IA_SUP: u64 = 1 << 6;
 
 /// `ComLen` / `EventLen` encoding for 256 16-byte entries (`4 KiB`, `2^8 = 256`).
 pub const AMDVI_RING_LEN_256: u64 = 8;
@@ -587,7 +617,44 @@ pub enum IommuError {
         /// Observed `EXT_FEATURES` register value.
         ext_features: u64,
     },
-    /// Post-boot mutation attempted on a [`LockedIommu`].
+    /// Required VT-d Second-Level superpage size (`CAP.SLLPS`) is not advertised.
+    UnsupportedSuperpage {
+        /// Superpage order in bits (`21` for 2 MiB, `30` for 1 GiB).
+        page_size_bits: u8,
+        /// Observed `CAP` register value.
+        cap: u64,
+    },
+    /// VT-d `CCMD.CAIG` or `IOTLB_REG.IAIG` reported zero/invalid granularity,
+    /// or `RTADDR_REG` readback did not match the programmed pointer.
+    InvalidVtdInvalidation {
+        /// Register offset (`VTD_REG_CCMD`, `VTD_REG_RTADDR`, or `iotlb_reg_offset`).
+        reg_offset: u64,
+        /// Observed register value.
+        value: u64,
+    },
+    /// VT-d `FSTS` reported a fatal/logged fault bit after enabling translation.
+    VtdFaultStatus {
+        /// Observed `FSTS` register value.
+        fsts: u32,
+    },
+    /// `tables.swiotlb` did not match `map.swiotlb`.
+    SwiotlbMismatch {
+        /// Range recorded in static tables.
+        tables: HpaRange,
+        /// Range in `StaticPartitionMap`.
+        expected: HpaRange,
+    },
+    /// Number of MMIO bus handles did not match discovered ACPI IOMMU units
+    /// (or exceeded [`MAX_LOCKED_IOMMU_UNITS`]).
+    UnitCountMismatch {
+        /// Discovered ACPI unit count.
+        expected: usize,
+        /// Provided MMIO bus count.
+        actual: usize,
+    },
+    /// Verification encountered more distinct table frames than the fixed dedup cache.
+    RootCacheOverflow,
+    /// Operation attempted on a read-only attestation handle.
     IommuLocked,
     /// Static confinement verifier rejected constructed tables.
     Confinement(ConfinementViolation),
@@ -639,6 +706,8 @@ pub struct ConfinementReport {
     pub verified_leaves: usize,
     /// Total bytes covered inside `map.swiotlb` (equals `map.swiotlb.len`).
     pub mapped_bytes: u64,
+    /// Whether any 1 GiB superpage leaf was encountered during verification.
+    pub uses_1g_leaf: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -701,46 +770,83 @@ pub mod arch {
 
     use super::{IommuMmioBus, MAX_HPA_END};
 
-    /// Direct physical volatile MMIO bus for bare-metal VT-d / AMD-Vi programming.
-    pub struct BareMetalIommuMmioBus;
+    /// Direct physical volatile MMIO bus bound to one validated IOMMU register window.
+    pub struct BareMetalIommuMmioBus {
+        base: u64,
+        end: u64,
+    }
 
     impl BareMetalIommuMmioBus {
-        const fn valid_addr(addr: u64, align: u64) -> bool {
-            addr != 0 && (addr & (align - 1)) == 0 && addr < MAX_HPA_END
+        /// Constructs a bounded volatile MMIO handle over `[base, base + len)`.
+        ///
+        /// Returns `None` if `base == 0`, `len == 0`, `base + len` overflows, or
+        /// the window exceeds `MAX_HPA_END`.
+        ///
+        /// # Safety
+        ///
+        /// Caller must ensure `[base, base + len)` is a mapped, UC-typed IOMMU
+        /// MMIO register window valid for the entire lifetime of this handle,
+        /// with no aliasing mutable accesses.
+        #[must_use]
+        pub const unsafe fn new(base: u64, len: u64) -> Option<Self> {
+            if base == 0 || len == 0 {
+                return None;
+            }
+            let Some(end) = base.checked_add(len) else {
+                return None;
+            };
+            if end > MAX_HPA_END {
+                return None;
+            }
+            Some(Self { base, end })
+        }
+
+        const fn in_window(&self, addr: u64, width: u64) -> bool {
+            if (addr & (width - 1)) != 0 || addr < self.base {
+                return false;
+            }
+            match addr.checked_add(width) {
+                Some(access_end) => access_end <= self.end,
+                None => false,
+            }
         }
     }
 
     impl IommuMmioBus for BareMetalIommuMmioBus {
         fn read_u32(&self, addr: u64) -> Option<u32> {
-            if !Self::valid_addr(addr, 4) {
+            if !self.in_window(addr, 4) {
                 return None;
             }
-            // Safety: caller must supply a mapped, UC-typed, 4-byte-aligned IOMMU MMIO register.
+            // Safety: `BareMetalIommuMmioBus::new` guarantees `[base, end)` is mapped
+            // UC-typed IOMMU MMIO and `in_window` guarantees 4-byte alignment & bounds.
             Some(unsafe { read_volatile(addr as *const u32) })
         }
 
         fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), HvStatus> {
-            if !Self::valid_addr(addr, 4) {
+            if !self.in_window(addr, 4) {
                 return Err(HvStatus::Einval);
             }
-            // Safety: caller must supply a mapped, UC-typed, 4-byte-aligned IOMMU MMIO register.
+            // Safety: `BareMetalIommuMmioBus::new` guarantees `[base, end)` is mapped
+            // UC-typed IOMMU MMIO and `in_window` guarantees 4-byte alignment & bounds.
             unsafe { write_volatile(addr as *mut u32, val) };
             Ok(())
         }
 
         fn read_u64(&self, addr: u64) -> Option<u64> {
-            if !Self::valid_addr(addr, 8) {
+            if !self.in_window(addr, 8) {
                 return None;
             }
-            // Safety: caller must supply a mapped, UC-typed, 8-byte-aligned IOMMU MMIO register.
+            // Safety: `BareMetalIommuMmioBus::new` guarantees `[base, end)` is mapped
+            // UC-typed IOMMU MMIO and `in_window` guarantees 8-byte alignment & bounds.
             Some(unsafe { read_volatile(addr as *const u64) })
         }
 
         fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), HvStatus> {
-            if !Self::valid_addr(addr, 8) {
+            if !self.in_window(addr, 8) {
                 return Err(HvStatus::Einval);
             }
-            // Safety: caller must supply a mapped, UC-typed, 8-byte-aligned IOMMU MMIO register.
+            // Safety: `BareMetalIommuMmioBus::new` guarantees `[base, end)` is mapped
+            // UC-typed IOMMU MMIO and `in_window` guarantees 8-byte alignment & bounds.
             unsafe { write_volatile(addr as *mut u64, val) };
             Ok(())
         }
@@ -892,16 +998,18 @@ impl<const N: usize> SeenRoots<N> {
         self.addrs[..self.len].contains(&addr)
     }
 
-    /// Inserts `addr` if space remains. Returns `true` if `addr` was newly recorded.
-    fn insert(&mut self, addr: u64) -> bool {
+    /// Inserts `addr`. Returns `Ok(true)` if newly recorded, `Ok(false)` if
+    /// already present, or `Err(IommuError::RootCacheOverflow)` if capacity `N` is exhausted.
+    fn insert(&mut self, addr: u64) -> Result<bool, IommuError> {
         if self.contains(addr) {
-            return false;
+            return Ok(false);
         }
-        if self.len < N {
-            self.addrs[self.len] = addr;
-            self.len += 1;
+        if self.len >= N {
+            return Err(IommuError::RootCacheOverflow);
         }
-        true
+        self.addrs[self.len] = addr;
+        self.len += 1;
+        Ok(true)
     }
 }
 
@@ -1073,16 +1181,17 @@ impl IvrsSummary {
         }
     }
 
-    /// Decoded physical address size (`PASize`, bits `14:8` + 1).
+    /// Decoded physical address size (`PASize`, bits `14:8`, encoded directly in bits).
     #[must_use]
     pub const fn pa_size_bits(&self) -> u8 {
-        (((self.iv_info >> 8) & 0x7F) as u8).saturating_add(1)
+        ((self.iv_info >> 8) & 0x7F) as u8
     }
 
-    /// Decoded virtual address size (`VASize`, bits `21:15` + 1).
+    /// Decoded virtual address size (`VASize`, bits `21:15`, encoded directly in bits;
+    /// `0` means unspecified/legacy).
     #[must_use]
     pub const fn va_size_bits(&self) -> u8 {
-        (((self.iv_info >> 15) & 0x7F) as u8).saturating_add(1)
+        ((self.iv_info >> 15) & 0x7F) as u8
     }
 
     /// Returns parsed `IVHD` units.
@@ -1203,11 +1312,6 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<IvrsSummary, IommuError> {
                 if entry_len < hdr_len {
                     return Err(IommuError::InvalidIvrsEntry { entry_type });
                 }
-                if summary.ivhd_count >= MAX_IVRS_IVHDS {
-                    return Err(IommuError::IvrsCapacityExceeded {
-                        limit: MAX_IVRS_IVHDS,
-                    });
-                }
                 let mmio_base = read_u64_le(bytes, offset + 8);
                 if mmio_base == 0 || (mmio_base & PAGE_MASK_U64) != 0 {
                     return Err(IommuError::InvalidIvrsAddressRange {
@@ -1227,12 +1331,23 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<IvrsSummary, IommuError> {
                         end: mmio_end,
                     });
                 }
-                for existing in summary.ivhds() {
+                let pci_segment = read_u16_le(bytes, offset + 16);
+                let mut duplicate_idx: Option<usize> = None;
+                for (i, existing) in summary.ivhds().iter().enumerate() {
+                    if existing.pci_segment == pci_segment && existing.mmio_base == mmio_base {
+                        duplicate_idx = Some(i);
+                        break;
+                    }
                     if let Some(ex_end) = existing.mmio_end() {
                         if ranges_overlap(mmio_base, mmio_end, existing.mmio_base, ex_end) {
                             return Err(IommuError::OverlappingIvrsRange);
                         }
                     }
+                }
+                if duplicate_idx.is_none() && summary.ivhd_count >= MAX_IVRS_IVHDS {
+                    return Err(IommuError::IvrsCapacityExceeded {
+                        limit: MAX_IVRS_IVHDS,
+                    });
                 }
                 let mut ivhd = IvrsIvhd::empty();
                 ivhd.ivhd_type = entry_type;
@@ -1240,7 +1355,7 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<IvrsSummary, IommuError> {
                 ivhd.device_id = read_u16_le(bytes, offset + 4);
                 ivhd.capability_offset = read_u16_le(bytes, offset + 6);
                 ivhd.mmio_base = mmio_base;
-                ivhd.pci_segment = read_u16_le(bytes, offset + 16);
+                ivhd.pci_segment = pci_segment;
                 ivhd.iommu_info = read_u16_le(bytes, offset + 18);
                 if entry_type != IVRS_TYPE_IVHD_10 {
                     ivhd.efr_image = read_u64_le(bytes, offset + 24);
@@ -1250,8 +1365,14 @@ pub fn parse_ivrs(bytes: &[u8]) -> Result<IvrsSummary, IommuError> {
                     entry_type,
                     &mut ivhd.device_entries,
                 )?;
-                summary.ivhds[summary.ivhd_count] = ivhd;
-                summary.ivhd_count += 1;
+                if let Some(idx) = duplicate_idx {
+                    if entry_type > summary.ivhds[idx].ivhd_type {
+                        summary.ivhds[idx] = ivhd;
+                    }
+                } else {
+                    summary.ivhds[summary.ivhd_count] = ivhd;
+                    summary.ivhd_count += 1;
+                }
             }
             IVRS_TYPE_IVMD_ALL
             | IVRS_TYPE_IVMD_SPECIFIED
@@ -1442,13 +1563,15 @@ pub fn validate_ivrs_against_map(
     }
     let swiotlb_end = swiotlb.end().ok_or(IommuError::SwiotlbInvalid)?;
     let pa_bits = ivrs.pa_size_bits();
-    if !(36..=57).contains(&pa_bits) || swiotlb_end > (1u64 << pa_bits) {
+    if !(36..=64).contains(&pa_bits) || (pa_bits < 64 && swiotlb_end > (1u64 << pa_bits)) {
         return Err(IommuError::UnsupportedAddressWidth {
             width_bits: pa_bits,
         });
     }
     let va_bits = ivrs.va_size_bits();
-    if !(36..=57).contains(&va_bits) || swiotlb_end > (1u64 << va_bits) {
+    if va_bits != 0
+        && (!(36..=64).contains(&va_bits) || (va_bits < 64 && swiotlb_end > (1u64 << va_bits)))
+    {
         return Err(IommuError::UnsupportedAddressWidth {
             width_bits: va_bits,
         });
@@ -1726,13 +1849,14 @@ fn verify_vtd_sl_tree(
     levels: VtdPageTableLevels,
     map: &StaticPartitionMap,
     seen_frames: &mut SeenRoots<256>,
-) -> Result<(usize, usize, u64), IommuError> {
+) -> Result<(usize, usize, u64, bool), IommuError> {
     validate_table_frame_for_verify(sl_root_hpa, map, "vtd_sl_root")?;
     let mut table_frames = 0usize;
     let mut leaves = 0usize;
     let mut mapped_bytes = 0u64;
+    let mut uses_1g_leaf = false;
 
-    if seen_frames.insert(sl_root_hpa) {
+    if seen_frames.insert(sl_root_hpa)? {
         table_frames += 1;
     }
 
@@ -1781,6 +1905,9 @@ fn verify_vtd_sl_tree(
                     ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into(),
                 );
             }
+            if level == 3 {
+                uses_1g_leaf = true;
+            }
             let hpa = entry & PHYS_ADDR_MASK_52;
             check_leaf_confinement(map, iova, hpa, span)?;
             leaves += 1;
@@ -1801,7 +1928,7 @@ fn verify_vtd_sl_tree(
             }
             let next_hpa = entry & PHYS_ADDR_MASK_52;
             validate_table_frame_for_verify(next_hpa, map, "vtd_sl_table")?;
-            if seen_frames.insert(next_hpa) {
+            if seen_frames.insert(next_hpa)? {
                 table_frames += 1;
             }
             stack[sp] = (next_hpa, level - 1, iova, 0usize);
@@ -1809,11 +1936,12 @@ fn verify_vtd_sl_tree(
         }
     }
 
-    Ok((table_frames, leaves, mapped_bytes))
+    Ok((table_frames, leaves, mapped_bytes, uses_1g_leaf))
 }
 
 /// Independently walks the entire VT-d Root -> Context -> Second-Level structure
 /// and verifies:
+/// - `tables.swiotlb == map.swiotlb`.
 /// - Every table frame lies inside private HV/PT memory (never `map.swiotlb`).
 /// - All 256 buses x 256 devfns use multi-level SL translation (`T = 00`, `FPD = 0`).
 /// - Every present leaf maps strictly within `map.swiotlb`, disjoint from private
@@ -1824,15 +1952,22 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
     map: &StaticPartitionMap,
 ) -> Result<ConfinementReport, IommuError> {
     verify_swiotlb_disjoint(map)?;
+    if tables.swiotlb != map.swiotlb {
+        return Err(IommuError::SwiotlbMismatch {
+            tables: tables.swiotlb,
+            expected: map.swiotlb,
+        });
+    }
     validate_table_frame_for_verify(tables.root_table_hpa, map, "vtd_root_table")?;
 
     let mut seen_frames = SeenRoots::<256>::new();
     let mut seen_ctx = SeenRoots::<256>::new();
     let mut seen_sl = SeenRoots::<64>::new();
     let mut verified_table_frames = 1usize; // root table
-    let _ = seen_frames.insert(tables.root_table_hpa);
+    let _ = seen_frames.insert(tables.root_table_hpa)?;
     let mut verified_devices = 0usize;
     let mut total_leaves = 0usize;
+    let mut uses_1g_leaf = false;
     let expected_aw = tables.levels.context_aw() as u8;
     let mut first_sl_mapped = None;
 
@@ -1849,8 +1984,8 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
         }
         let ctx_hpa = lo & PHYS_ADDR_MASK_52;
         validate_table_frame_for_verify(ctx_hpa, map, "vtd_context_table")?;
-        if seen_ctx.insert(ctx_hpa) {
-            if seen_frames.insert(ctx_hpa) {
+        if seen_ctx.insert(ctx_hpa)? {
+            if seen_frames.insert(ctx_hpa)? {
                 verified_table_frames += 1;
             }
             for devfn in 0..VTD_CONTEXT_ENTRIES {
@@ -1898,8 +2033,8 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
                     .into());
                 }
                 let sl_root = clo & PHYS_ADDR_MASK_52;
-                if seen_sl.insert(sl_root) {
-                    let (frames, leaves, mapped) =
+                if seen_sl.insert(sl_root)? {
+                    let (frames, leaves, mapped, sl_1g) =
                         verify_vtd_sl_tree(mem, sl_root, tables.levels, map, &mut seen_frames)?;
                     if mapped != map.swiotlb.len {
                         return Err(ConfinementViolation::SwiotlbCoverageMismatch {
@@ -1910,6 +2045,7 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
                     }
                     verified_table_frames += frames;
                     total_leaves += leaves;
+                    uses_1g_leaf |= sl_1g;
                     first_sl_mapped = Some(mapped);
                 }
                 verified_devices += 1;
@@ -1933,6 +2069,7 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
         verified_table_frames,
         verified_leaves: total_leaves,
         mapped_bytes,
+        uses_1g_leaf,
     })
 }
 
@@ -2023,7 +2160,27 @@ pub fn program_and_lock_vtd(
         return Err(IommuError::InvalidVtdCapabilities { cap, ecap });
     }
     if (cap & VTD_CAP_SLLPS_2M) == 0 {
-        return Err(IommuError::InvalidVtdCapabilities { cap, ecap });
+        return Err(IommuError::UnsupportedSuperpage {
+            page_size_bits: 21,
+            cap,
+        });
+    }
+    if report.uses_1g_leaf && (cap & VTD_CAP_SLLPS_1G) == 0 {
+        return Err(IommuError::UnsupportedSuperpage {
+            page_size_bits: 30,
+            cap,
+        });
+    }
+    // Check CAP.MGAW (bits 21:16 + 1) covers map.swiotlb when advertised non-zero.
+    let mgaw_raw = ((cap >> 16) & 0x3F) as u8;
+    if mgaw_raw != 0 {
+        let mgaw_bits = mgaw_raw.saturating_add(1);
+        let swiotlb_end = map.swiotlb.end().ok_or(IommuError::SwiotlbInvalid)?;
+        if mgaw_bits < 64 && swiotlb_end > (1u64 << mgaw_bits) {
+            return Err(IommuError::UnsupportedAddressWidth {
+                width_bits: mgaw_bits,
+            });
+        }
     }
     let sagaw = ((cap >> 8) & 0x1F) as u8;
     if (u64::from(sagaw) & tables.levels.sagaw_bit()) == 0 {
@@ -2048,6 +2205,8 @@ pub fn program_and_lock_vtd(
 
     // Read GSTS and ensure TE and QIE are disabled before updating RTADDR_REG.TTM
     // or issuing register-based CCMD/IOTLB invalidations (VT-d §11.4.4/§11.4.6/§11.4.8).
+    // Note: disabling firmware-enabled TE briefly drops pre-boot protection unless
+    // PCI Bus Master Enable is kept cleared until all units lock (boot follow-up).
     let mut gsts = bus
         .read_u32(base + VTD_REG_GSTS)
         .ok_or(IommuError::MmioReadFailed {
@@ -2072,13 +2231,24 @@ pub fn program_and_lock_vtd(
         gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_QIES, false, max_polls)?;
     }
 
-    // Program Root Table Pointer (TTM = 0b00 legacy Root/Context mode).
+    // Program Root Table Pointer (TTM = 0b00 legacy Root/Context mode) and verify readback.
     let rtaddr = tables.root_table_hpa & !VTD_RTADDR_TTM_MASK;
     bus.write_u64(base + VTD_REG_RTADDR, rtaddr)
         .map_err(|status| IommuError::MmioWriteFailed {
             addr: base + VTD_REG_RTADDR,
             status,
         })?;
+    let rtaddr_rb = bus
+        .read_u64(base + VTD_REG_RTADDR)
+        .ok_or(IommuError::MmioReadFailed {
+            addr: base + VTD_REG_RTADDR,
+        })?;
+    if rtaddr_rb != rtaddr {
+        return Err(IommuError::InvalidVtdInvalidation {
+            reg_offset: VTD_REG_RTADDR,
+            value: rtaddr_rb,
+        });
+    }
 
     // Latch Root Table Pointer with SRTP and wait for RTPS.
     let srtp_cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) | VTD_GCMD_SRTP;
@@ -2100,22 +2270,40 @@ pub fn program_and_lock_vtd(
         gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_WBFS, false, max_polls)?;
     }
 
-    // Global context-cache invalidation.
+    // Global context-cache invalidation + verify non-zero CAIG.
     bus.write_u64(base + VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL)
         .map_err(|status| IommuError::MmioWriteFailed {
             addr: base + VTD_REG_CCMD,
             status,
         })?;
-    let _ = poll_u64_mask(bus, base, VTD_REG_CCMD, VTD_CCMD_ICC, false, max_polls)?;
+    let ccmd_done = poll_u64_mask(bus, base, VTD_REG_CCMD, VTD_CCMD_ICC, false, max_polls)?;
+    if (ccmd_done & VTD_CCMD_CAIG_MASK) == 0 {
+        return Err(IommuError::InvalidVtdInvalidation {
+            reg_offset: VTD_REG_CCMD,
+            value: ccmd_done,
+        });
+    }
 
-    // Global IOTLB invalidation with read/write drain.
-    let iotlb_cmd = VTD_IOTLB_IVT | VTD_IOTLB_IIRG_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW;
+    // Global IOTLB invalidation (DR/DW gated on CAP.DRD/DWD) + verify non-zero IAIG.
+    let mut iotlb_cmd = VTD_IOTLB_IVT | VTD_IOTLB_IIRG_GLOBAL;
+    if (cap & VTD_CAP_DRD) != 0 {
+        iotlb_cmd |= VTD_IOTLB_DR;
+    }
+    if (cap & VTD_CAP_DWD) != 0 {
+        iotlb_cmd |= VTD_IOTLB_DW;
+    }
     bus.write_u64(base + iotlb_reg_offset, iotlb_cmd)
         .map_err(|status| IommuError::MmioWriteFailed {
             addr: base + iotlb_reg_offset,
             status,
         })?;
-    let _ = poll_u64_mask(bus, base, iotlb_reg_offset, VTD_IOTLB_IVT, false, max_polls)?;
+    let iotlb_done = poll_u64_mask(bus, base, iotlb_reg_offset, VTD_IOTLB_IVT, false, max_polls)?;
+    if (iotlb_done & VTD_IOTLB_IAIG_MASK) == 0 {
+        return Err(IommuError::InvalidVtdInvalidation {
+            reg_offset: iotlb_reg_offset,
+            value: iotlb_done,
+        });
+    }
 
     // Enable DMA translation and confirm GSTS.TES.
     let te_cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) | VTD_GCMD_TE;
@@ -2126,16 +2314,54 @@ pub fn program_and_lock_vtd(
         })?;
     let _ = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_TES, true, max_polls)?;
 
+    // Check FSTS for logged faults after enabling translation (unit stays enabled on error).
+    if let Some(fsts) = bus.read_u32(base + VTD_REG_FSTS) {
+        if (fsts & VTD_FSTS_ERROR_MASK) != 0 {
+            return Err(IommuError::VtdFaultStatus { fsts });
+        }
+    }
+
+    // Re-verify static tables AFTER translation is enabled to detect pre-enable TOCTOU tampering.
+    let post_report = verify_vtd_confines_dma_to_swiotlb(mem, tables, map)?;
+
     Ok(LockedIommu {
         backend: IommuBackend::IntelVtd,
         mmio_base: base,
         root_table_hpa: tables.root_table_hpa,
         io_pt_root_hpa: tables.sl_root_hpa,
-        swiotlb: tables.swiotlb,
+        swiotlb: map.swiotlb,
         domain_id: tables.domain_id,
-        report,
+        report: post_report,
         locked: true,
     })
+}
+
+/// Programs, verifies, and locks **every** `DRHD` unit in `dmar`, failing closed
+/// unless `buses.len() == dmar.drhds().len()` and every unit succeeds.
+pub fn program_and_lock_all_vtd<B: IommuMmioBus>(
+    mem: &impl IommuTableMemory,
+    buses: &mut [B],
+    dmar: &DmarSummary,
+    tables: &VtdStaticTables,
+    map: &StaticPartitionMap,
+    max_polls: u32,
+) -> Result<LockedIommuSet, IommuError> {
+    let drhds = dmar.drhds();
+    if drhds.is_empty() {
+        return Err(IommuError::MissingIommuUnits);
+    }
+    if buses.len() != drhds.len() || drhds.len() > MAX_LOCKED_IOMMU_UNITS {
+        return Err(IommuError::UnitCountMismatch {
+            expected: drhds.len(),
+            actual: buses.len(),
+        });
+    }
+    let mut set = LockedIommuSet::empty();
+    for (drhd, bus) in drhds.iter().zip(buses.iter_mut()) {
+        let locked = program_and_lock_vtd(mem, bus, drhd, tables, map, max_polls)?;
+        set.push(locked)?;
+    }
+    Ok(set)
 }
 
 // ---------------------------------------------------------------------------
@@ -2333,12 +2559,13 @@ fn verify_amdvi_v1_pt(
     root_hpa: u64,
     map: &StaticPartitionMap,
     seen_frames: &mut SeenRoots<256>,
-) -> Result<(usize, usize, u64), IommuError> {
+) -> Result<(usize, usize, u64, bool), IommuError> {
     validate_table_frame_for_verify(root_hpa, map, "amdvi_pt_root")?;
     let mut table_frames = 0usize;
     let mut leaves = 0usize;
     let mut mapped_bytes = 0u64;
-    if seen_frames.insert(root_hpa) {
+    let mut uses_1g_leaf = false;
+    if seen_frames.insert(root_hpa)? {
         table_frames += 1;
     }
 
@@ -2378,26 +2605,42 @@ fn verify_amdvi_v1_pt(
         }
         let next_level = (entry & AMDVI_PTE_NEXT_LEVEL_MASK) >> AMDVI_PTE_NEXT_LEVEL_SHIFT;
 
-        if level == 1 {
-            if next_level != 0 {
+        if next_level == 0 && (1..=3).contains(&level) {
+            // AMD-Vi Rev 3.09 §2.2.3.1: NextLevel = 0 encodes a leaf at this level
+            // (4 KiB at L1, 2 MiB at L2, 1 GiB at L3).
+            let (span, mask) = match level {
+                1 => (PAGE_SIZE_U64, PAGE_MASK_U64),
+                2 => (LARGE_PAGE_SIZE_U64, LARGE_PAGE_MASK_U64),
+                _ => {
+                    uses_1g_leaf = true;
+                    (GIGA_PAGE_SIZE_U64, GIGA_PAGE_MASK_U64)
+                }
+            };
+            let hpa = entry & PHYS_ADDR_MASK_52;
+            if (hpa & mask) != 0 {
                 return Err(
                     ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into(),
                 );
             }
-            let hpa = entry & PHYS_ADDR_MASK_52;
-            check_leaf_confinement(map, iova, hpa, PAGE_SIZE_U64)?;
+            check_leaf_confinement(map, iova, hpa, span)?;
             leaves += 1;
-            mapped_bytes = mapped_bytes.checked_add(PAGE_SIZE_U64).ok_or(
-                ConfinementViolation::InvalidLeafTarget {
-                    iova,
-                    hpa,
-                    len: PAGE_SIZE_U64,
-                },
-            )?;
+            mapped_bytes =
+                mapped_bytes
+                    .checked_add(span)
+                    .ok_or(ConfinementViolation::InvalidLeafTarget {
+                        iova,
+                        hpa,
+                        len: span,
+                    })?;
         } else if next_level == AMDVI_PTE_NEXT_LEVEL_HUGE {
+            // AMD-Vi Rev 3.09 §2.2.3.1 Table 14/15: NextLevel = 7 encodes variable
+            // power-of-two pages via trailing 1-bits below bit (order - 1).
             let (span, expected_ones, zero_bit) = match level {
                 2 => (LARGE_PAGE_SIZE_U64, 0x000F_F000u64, 1u64 << 20),
-                3 => (GIGA_PAGE_SIZE_U64, 0x1FFF_F000u64, 1u64 << 29),
+                3 => {
+                    uses_1g_leaf = true;
+                    (GIGA_PAGE_SIZE_U64, 0x1FFF_F000u64, 1u64 << 29)
+                }
                 _ => {
                     return Err(
                         ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into(),
@@ -2425,10 +2668,10 @@ fn verify_amdvi_v1_pt(
                         hpa,
                         len: span,
                     })?;
-        } else if next_level == u64::from(level - 1) {
+        } else if level > 1 && next_level == u64::from(level - 1) {
             let next_hpa = entry & PHYS_ADDR_MASK_52;
             validate_table_frame_for_verify(next_hpa, map, "amdvi_pt_table")?;
-            if seen_frames.insert(next_hpa) {
+            if seen_frames.insert(next_hpa)? {
                 table_frames += 1;
             }
             stack[sp] = (next_hpa, level - 1, iova, 0usize);
@@ -2438,21 +2681,28 @@ fn verify_amdvi_v1_pt(
         }
     }
 
-    Ok((table_frames, leaves, mapped_bytes))
+    Ok((table_frames, leaves, mapped_bytes, uses_1g_leaf))
 }
 
 /// Independently walks the AMD-Vi Device Table and v1 I/O Page Table(s),
-/// verifying all table/ring frames lie inside private HV/PT memory (never
-/// `map.swiotlb`), every DTE matches exact clean translation words (`V=1, TV=1,
-/// Mode=4, IR=1, IW=1, DomainID`, `w2=0`, `w3=0` — rejecting ATS/`I`, `EX`,
-/// `IoCtl`, `GV`/`PPR`/`HAD`, `SysMgt`, `IntCtl`, `IV`, and pass-through bits),
-/// and every present leaf maps strictly within `map.swiotlb`.
+/// verifying `tables.swiotlb == map.swiotlb`, all table/ring frames lie inside
+/// private HV/PT memory (never `map.swiotlb`), every DTE matches exact clean
+/// translation words (`V=1, TV=1, Mode=4, IR=1, IW=1, DomainID`, `w2=0`, `w3=0`
+/// — rejecting ATS/`I`, `EX`, `IoCtl`, `GV`/`PPR`/`HAD`, `SysMgt`, `IntCtl`,
+/// `IV`, and pass-through bits), and every present leaf maps strictly within
+/// `map.swiotlb`.
 pub fn verify_amdvi_confines_dma_to_swiotlb(
     mem: &impl IommuTableMemory,
     tables: &AmdViStaticTables,
     map: &StaticPartitionMap,
 ) -> Result<ConfinementReport, IommuError> {
     verify_swiotlb_disjoint(map)?;
+    if tables.swiotlb != map.swiotlb {
+        return Err(IommuError::SwiotlbMismatch {
+            tables: tables.swiotlb,
+            expected: map.swiotlb,
+        });
+    }
     if tables.devtab_pages == 0 || tables.devtab_pages > AMDVI_FULL_DEVTAB_PAGES {
         return Err(IommuError::InvalidDeviceTableConfig {
             pages: tables.devtab_pages,
@@ -2470,6 +2720,7 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
     let mut verified_table_frames = tables.devtab_pages + 2; // devtab + cmdbuf + evtlog
     let mut verified_devices = 0usize;
     let mut total_leaves = 0usize;
+    let mut uses_1g_leaf = false;
     let mut first_mapped = None;
     let expected_w1 = u64::from(tables.domain_id);
 
@@ -2483,35 +2734,6 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
             let w2 = mem.read_u64(frame, off + 16)?;
             let w3 = mem.read_u64(frame, off + 24)?;
 
-            if (w0 & AMDVI_DTE_V) == 0 {
-                return Err(ConfinementViolation::InvalidDte {
-                    device_id,
-                    reason: "V=0",
-                }
-                .into());
-            }
-            if (w0 & AMDVI_DTE_TV) == 0 {
-                return Err(ConfinementViolation::InvalidDte {
-                    device_id,
-                    reason: "TV=0",
-                }
-                .into());
-            }
-            let mode = (w0 & AMDVI_DTE_MODE_MASK) >> AMDVI_DTE_MODE_SHIFT;
-            if mode != AMDVI_DTE_MODE_4LEVEL {
-                return Err(ConfinementViolation::InvalidDte {
-                    device_id,
-                    reason: "Mode!=4",
-                }
-                .into());
-            }
-            if (w0 & (AMDVI_DTE_IR | AMDVI_DTE_IW)) != (AMDVI_DTE_IR | AMDVI_DTE_IW) {
-                return Err(ConfinementViolation::InvalidDte {
-                    device_id,
-                    reason: "missing IR/IW",
-                }
-                .into());
-            }
             let pt_root = w0 & PHYS_ADDR_MASK_52;
             let expected_w0 = pt_root
                 | AMDVI_DTE_V
@@ -2520,11 +2742,20 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
                 | AMDVI_DTE_IR
                 | AMDVI_DTE_IW;
             if w0 != expected_w0 {
-                return Err(ConfinementViolation::InvalidDte {
-                    device_id,
-                    reason: "unexpected w0 control/reserved bits",
-                }
-                .into());
+                let reason = if (w0 & AMDVI_DTE_V) == 0 {
+                    "V=0"
+                } else if (w0 & AMDVI_DTE_TV) == 0 {
+                    "TV=0"
+                } else if ((w0 & AMDVI_DTE_MODE_MASK) >> AMDVI_DTE_MODE_SHIFT)
+                    != AMDVI_DTE_MODE_4LEVEL
+                {
+                    "Mode!=4"
+                } else if (w0 & (AMDVI_DTE_IR | AMDVI_DTE_IW)) != (AMDVI_DTE_IR | AMDVI_DTE_IW) {
+                    "missing IR/IW"
+                } else {
+                    "unexpected w0 control/reserved bits"
+                };
+                return Err(ConfinementViolation::InvalidDte { device_id, reason }.into());
             }
             let sys_mgt = ((w1 & AMDVI_DTE_W1_SYSMGT_MASK) >> 40) as u8;
             let int_ctl = ((w2 & AMDVI_DTE_W2_INTCTL_MASK) >> 60) as u8;
@@ -2557,8 +2788,8 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
                 }
                 .into());
             }
-            if seen_pts.insert(pt_root) {
-                let (frames, leaves, mapped) =
+            if seen_pts.insert(pt_root)? {
+                let (frames, leaves, mapped, pt_1g) =
                     verify_amdvi_v1_pt(mem, pt_root, map, &mut seen_frames)?;
                 if mapped != map.swiotlb.len {
                     return Err(ConfinementViolation::SwiotlbCoverageMismatch {
@@ -2569,6 +2800,7 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
                 }
                 verified_table_frames += frames;
                 total_leaves += leaves;
+                uses_1g_leaf |= pt_1g;
                 first_mapped = Some(mapped);
             }
             verified_devices += 1;
@@ -2589,6 +2821,7 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
         verified_table_frames,
         verified_leaves: total_leaves,
         mapped_bytes,
+        uses_1g_leaf,
     })
 }
 
@@ -2657,10 +2890,17 @@ fn amdvi_invalidate_all_and_wait(
     Ok(())
 }
 
-/// Verifies `tables`, checks `EXT_FEATURES.IASup`, programs AMD-Vi Device Table
-/// Base, Command Buffer, and Event Log, issues `INVALIDATE_IOMMU_ALL` +
-/// `COMPLETION_WAIT` before and after enabling `Control.IommuEn = 1`, verifies
-/// event-log/command-buffer health, and returns an immutable [`LockedIommu`].
+/// Verifies `tables`, checks `EXT_FEATURES.IASup` (bit 6; fails closed if absent),
+/// programs AMD-Vi Device Table Base, Command Buffer, and Event Log, enables
+/// `Control = IommuEn | EventLogEn | CmdBufEn` (`0x1005`, required by QEMU 8.2.2
+/// before commands execute), waits for `Status.CmdBufRun`, issues
+/// `INVALIDATE_IOMMU_ALL` + `COMPLETION_WAIT`, verifies event-log/command-buffer
+/// health, re-verifies tables post-enable, and returns a read-only [`LockedIommu`]
+/// attestation handle.
+///
+/// **Abort behavior:** If a post-enable health check or table re-verification fails,
+/// `Control.IommuEn` is intentionally left set (fail-closed) rather than dropping
+/// DMA confinement.
 pub fn program_and_lock_amdvi(
     mem: &mut impl IommuTableMemory,
     bus: &mut impl IommuMmioBus,
@@ -2669,11 +2909,11 @@ pub fn program_and_lock_amdvi(
     map: &StaticPartitionMap,
     max_polls: u32,
 ) -> Result<LockedIommu, IommuError> {
-    let report = verify_amdvi_confines_dma_to_swiotlb(mem, tables, map)?;
+    let _pre_report = verify_amdvi_confines_dma_to_swiotlb(mem, tables, map)?;
     let base = ivhd.mmio_base;
     check_mmio_window_disjoint(map, base, IVHD_REGISTER_SIZE)?;
 
-    // INVALIDATE_IOMMU_ALL (0x08) is optional and requires EXT_FEATURES.IASup (bit 5).
+    // INVALIDATE_IOMMU_ALL (0x08) is optional and requires EXT_FEATURES.IASup (bit 6).
     let ext_features =
         bus.read_u64(base + AMDVI_REG_EXT_FEATURES)
             .ok_or(IommuError::MmioReadFailed {
@@ -2686,7 +2926,9 @@ pub fn program_and_lock_amdvi(
         });
     }
 
-    // Ensure IOMMU is quiescent before rewriting base registers.
+    // Quiesce IOMMU before rewriting base registers.
+    // Note: if firmware enabled IommuEn, disabling it briefly opens a pre-enable
+    // DMA window unless PCI Bus Master Enable is kept cleared until all units lock.
     bus.write_u64(base + AMDVI_REG_CONTROL, 0)
         .map_err(|status| IommuError::MmioWriteFailed {
             addr: base + AMDVI_REG_CONTROL,
@@ -2750,7 +2992,7 @@ pub fn program_and_lock_amdvi(
             status,
         })?;
 
-    // Clear stale W1C status bits and enable command buffer + event log before flushing caches.
+    // Clear stale W1C status bits before enabling.
     bus.write_u64(
         base + AMDVI_REG_STATUS,
         AMDVI_STATUS_EVENT_OVERFLOW | AMDVI_STATUS_EVENT_LOG_INT | AMDVI_STATUS_COM_WAIT_INT,
@@ -2759,20 +3001,10 @@ pub fn program_and_lock_amdvi(
         addr: base + AMDVI_REG_STATUS,
         status,
     })?;
-    bus.write_u64(
-        base + AMDVI_REG_CONTROL,
-        AMDVI_CTRL_EVENT_LOG_EN | AMDVI_CTRL_CMD_BUF_EN,
-    )
-    .map_err(|status| IommuError::MmioWriteFailed {
-        addr: base + AMDVI_REG_CONTROL,
-        status,
-    })?;
 
-    // Pre-enable global invalidation + health check.
-    amdvi_invalidate_all_and_wait(mem, bus, base, tables.cmdbuf_hpa, 0, max_polls)?;
-    amdvi_check_health(bus, base)?;
-
-    // Enable IOMMU translation and verify control readback.
+    // Enable IOMMU + event log + command buffer together (0x1005). Measured on
+    // QEMU 8.2.2 `amd-iommu`, `0x1004` (without IommuEn) leaves the command buffer
+    // stalled at head=0; DTEs are already populated and deny everything outside swiotlb.
     let enable_val = AMDVI_CTRL_IOMMU_EN | AMDVI_CTRL_EVENT_LOG_EN | AMDVI_CTRL_CMD_BUF_EN;
     bus.write_u64(base + AMDVI_REG_CONTROL, enable_val)
         .map_err(|status| IommuError::MmioWriteFailed {
@@ -2790,24 +3022,64 @@ pub fn program_and_lock_amdvi(
         });
     }
 
-    // Post-enable invalidation flushes any stale entries cached across the enable edge.
-    amdvi_invalidate_all_and_wait(mem, bus, base, tables.cmdbuf_hpa, 32, max_polls)?;
+    // Wait for CmdBufRun before submitting INVALIDATE_IOMMU_ALL + COMPLETION_WAIT.
+    let _ = poll_u64_mask(
+        bus,
+        base,
+        AMDVI_REG_STATUS,
+        AMDVI_STATUS_CMD_BUF_RUN,
+        true,
+        max_polls,
+    )?;
+
+    amdvi_invalidate_all_and_wait(mem, bus, base, tables.cmdbuf_hpa, 0, max_polls)?;
     amdvi_check_health(bus, base)?;
+
+    // Re-verify static tables AFTER translation is enabled to detect pre-enable TOCTOU tampering.
+    let post_report = verify_amdvi_confines_dma_to_swiotlb(mem, tables, map)?;
 
     Ok(LockedIommu {
         backend: IommuBackend::AmdVi,
         mmio_base: base,
         root_table_hpa: tables.devtab_base_hpa,
         io_pt_root_hpa: tables.io_pt_root_hpa,
-        swiotlb: tables.swiotlb,
+        swiotlb: map.swiotlb,
         domain_id: tables.domain_id,
-        report,
+        report: post_report,
         locked: true,
     })
 }
 
+/// Programs, verifies, and locks **every** `IVHD` unit in `ivrs`, failing closed
+/// unless `buses.len() == ivrs.ivhds().len()` and every unit succeeds.
+pub fn program_and_lock_all_amdvi<B: IommuMmioBus>(
+    mem: &mut impl IommuTableMemory,
+    buses: &mut [B],
+    ivrs: &IvrsSummary,
+    tables: &AmdViStaticTables,
+    map: &StaticPartitionMap,
+    max_polls: u32,
+) -> Result<LockedIommuSet, IommuError> {
+    let ivhds = ivrs.ivhds();
+    if ivhds.is_empty() {
+        return Err(IommuError::MissingIommuUnits);
+    }
+    if buses.len() != ivhds.len() || ivhds.len() > MAX_LOCKED_IOMMU_UNITS {
+        return Err(IommuError::UnitCountMismatch {
+            expected: ivhds.len(),
+            actual: buses.len(),
+        });
+    }
+    let mut set = LockedIommuSet::empty();
+    for (ivhd, bus) in ivhds.iter().zip(buses.iter_mut()) {
+        let locked = program_and_lock_amdvi(mem, bus, ivhd, tables, map, max_polls)?;
+        set.push(locked)?;
+    }
+    Ok(set)
+}
+
 // ---------------------------------------------------------------------------
-// Immutable locked IOMMU handle
+// Read-only attestation handles
 // ---------------------------------------------------------------------------
 
 /// Hardware IOMMU backend backing a [`LockedIommu`].
@@ -2819,8 +3091,11 @@ pub enum IommuBackend {
     AmdVi,
 }
 
-/// Immutable post-boot handle proving IOMMU translation is enabled, confined
-/// exclusively to `L0_SWIOTLB`, and permanently locked against mutation.
+/// Read-only post-boot attestation handle for one programmed IOMMU unit.
+///
+/// This handle exposes no mutation API (and holds no `&mut` access to MMIO or
+/// table frames); hardware-level locking relies on the caller withholding
+/// post-boot write access to the IOMMU MMIO aperture and private table frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockedIommu {
     backend: IommuBackend,
@@ -2876,25 +3151,74 @@ impl LockedIommu {
         self.domain_id
     }
 
-    /// Returns the confinement verification metrics captured prior to locking.
+    /// Returns the post-enable confinement verification metrics.
     #[must_use]
     pub const fn confinement_report(&self) -> ConfinementReport {
         self.report
     }
 
-    /// Always rejects post-boot I/O page-table remapping.
+    /// Always returns `Err(IommuError::IommuLocked)` (no mutation API exposed).
     pub fn try_remap_page(&mut self, _iova: u64, _hpa: u64) -> Result<(), IommuError> {
         Err(IommuError::IommuLocked)
     }
 
-    /// Always rejects post-boot root/device table replacement.
+    /// Always returns `Err(IommuError::IommuLocked)` (no mutation API exposed).
     pub fn try_update_root_pointer(&mut self, _new_root_hpa: u64) -> Result<(), IommuError> {
         Err(IommuError::IommuLocked)
     }
 
-    /// Always rejects disabling hardware DMA translation after boot lock.
+    /// Always returns `Err(IommuError::IommuLocked)` (no mutation API exposed).
     pub fn try_disable_translation(&mut self) -> Result<(), IommuError> {
         Err(IommuError::IommuLocked)
+    }
+}
+
+/// Fixed-capacity collection of read-only [`LockedIommu`] attestations produced
+/// by [`program_and_lock_all_vtd`] or [`program_and_lock_all_amdvi`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockedIommuSet {
+    units: [Option<LockedIommu>; MAX_LOCKED_IOMMU_UNITS],
+    count: usize,
+}
+
+impl LockedIommuSet {
+    /// Constructs an empty [`LockedIommuSet`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            units: [None; MAX_LOCKED_IOMMU_UNITS],
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, unit: LockedIommu) -> Result<(), IommuError> {
+        if self.count >= MAX_LOCKED_IOMMU_UNITS {
+            return Err(IommuError::UnitCountMismatch {
+                expected: MAX_LOCKED_IOMMU_UNITS,
+                actual: self.count + 1,
+            });
+        }
+        self.units[self.count] = Some(unit);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Returns the number of locked IOMMU units attested in this set.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if no units are stored.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the attested unit at `index`, if present.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&LockedIommu> {
+        self.units.get(index)?.as_ref()
     }
 }
 
@@ -3021,8 +3345,14 @@ mod tests {
         cap: u64,
         ecap: u64,
         gsts: u32,
+        fsts: u32,
         rtaddr: u64,
+        rtaddr_readback_override: Option<u64>,
         last_gcmd: u32,
+        last_ccmd: u64,
+        last_iotlb: u64,
+        ccmd_caig: u64,
+        iotlb_iaig: u64,
         wbf_writes: u32,
         ccmd_writes: u32,
         iotlb_writes: u32,
@@ -3037,14 +3367,25 @@ mod tests {
 
     impl MockVtdBus {
         fn new(base: u64, sagaw: u64) -> Self {
-            // IRO = 0x10 -> 0x100, IOTLB_REG at 0x108; advertise 2 MiB SL superpages (SLLPS[0]).
+            // IRO = 0x10 -> 0x100, IOTLB_REG at 0x108; advertise SLLPS[0], DRD, DWD, MGAW=48 (47<<16).
             Self {
                 base,
-                cap: VTD_CAP_SLLPS_2M | (sagaw << 8) | 0b010, // up to 256 domains
+                cap: VTD_CAP_SLLPS_2M
+                    | VTD_CAP_DRD
+                    | VTD_CAP_DWD
+                    | (47u64 << 16)
+                    | (sagaw << 8)
+                    | 0b010, // up to 256 domains
                 ecap: 0x10 << 8,
                 gsts: 0,
+                fsts: 0,
                 rtaddr: 0,
+                rtaddr_readback_override: None,
                 last_gcmd: 0,
+                last_ccmd: 0,
+                last_iotlb: 0,
+                ccmd_caig: 0b01 << 59,
+                iotlb_iaig: 0b01 << 57,
                 wbf_writes: 0,
                 ccmd_writes: 0,
                 iotlb_writes: 0,
@@ -3064,6 +3405,7 @@ mod tests {
             let off = addr.checked_sub(self.base)?;
             match off {
                 VTD_REG_GSTS => Some(self.gsts),
+                VTD_REG_FSTS => Some(self.fsts),
                 _ => None,
             }
         }
@@ -3109,11 +3451,17 @@ mod tests {
             match off {
                 VTD_REG_CAP => Some(self.cap),
                 VTD_REG_ECAP => Some(self.ecap),
-                VTD_REG_RTADDR => Some(self.rtaddr),
-                VTD_REG_CCMD => Some(if self.stuck_ccmd { VTD_CCMD_ICC } else { 0 }),
-                o if o == self.iotlb_offset => {
-                    Some(if self.stuck_iotlb { VTD_IOTLB_IVT } else { 0 })
-                }
+                VTD_REG_RTADDR => Some(self.rtaddr_readback_override.unwrap_or(self.rtaddr)),
+                VTD_REG_CCMD => Some(if self.stuck_ccmd {
+                    VTD_CCMD_ICC
+                } else {
+                    self.ccmd_caig
+                }),
+                o if o == self.iotlb_offset => Some(if self.stuck_iotlb {
+                    VTD_IOTLB_IVT
+                } else {
+                    self.iotlb_iaig
+                }),
                 _ => None,
             }
         }
@@ -3127,11 +3475,13 @@ mod tests {
                     Ok(())
                 }
                 VTD_REG_CCMD => {
+                    self.last_ccmd = val;
                     self.ccmd_writes += 1;
                     self.events.push("ccmd");
                     Ok(())
                 }
                 o if o == self.iotlb_offset => {
+                    self.last_iotlb = val;
                     self.iotlb_writes += 1;
                     self.events.push("iotlb");
                     Ok(())
@@ -3158,16 +3508,19 @@ mod tests {
         event_log_int: bool,
         halt_cmdbuf: bool,
         inject_event_tail: u64,
+        cleared_status_mask: u64,
+        events: Vec<&'static str>,
     }
 
     impl MockAmdViBus {
         fn new(base: u64) -> Self {
+            // Exact EFR reported by QEMU 8.2.2 `amd-iommu` (bit 5 clear, bit 6 IASup set).
             Self {
                 base,
                 devtab: 0,
                 cmdbuf: 0,
                 evtlog: 0,
-                ext_features: AMDVI_EXT_FEAT_IA_SUP,
+                ext_features: 0x29D3,
                 control: 0,
                 status: 0,
                 cmd_tail: 0,
@@ -3179,6 +3532,8 @@ mod tests {
                 event_log_int: false,
                 halt_cmdbuf: false,
                 inject_event_tail: 0,
+                cleared_status_mask: 0,
+                events: Vec::new(),
             }
         }
     }
@@ -3219,8 +3574,11 @@ mod tests {
                     } else {
                         val
                     };
-                    if (val & AMDVI_CTRL_CMD_BUF_EN) != 0 && !self.halt_cmdbuf {
+                    // Match QEMU 8.2.2: commands execute only when BOTH IommuEn and CmdBufEn are set.
+                    let run_bits = AMDVI_CTRL_IOMMU_EN | AMDVI_CTRL_CMD_BUF_EN;
+                    if (self.control & run_bits) == run_bits && !self.halt_cmdbuf {
                         self.status |= AMDVI_STATUS_CMD_BUF_RUN;
+                        self.events.push("enable_0x1005");
                     } else {
                         self.status &= !AMDVI_STATUS_CMD_BUF_RUN;
                     }
@@ -3235,12 +3593,16 @@ mod tests {
                     }
                 }
                 AMDVI_REG_STATUS => {
+                    self.cleared_status_mask |= val;
                     self.status &= !val; // W1C
                 }
                 AMDVI_REG_CMDBUF_TAIL => {
                     self.cmd_tail = val;
-                    if !self.stuck_wait && val >= 32 {
-                        self.status |= AMDVI_STATUS_COM_WAIT_INT;
+                    if val >= 32 {
+                        self.events.push("cmd_tail");
+                        if !self.stuck_wait && (self.status & AMDVI_STATUS_CMD_BUF_RUN) != 0 {
+                            self.status |= AMDVI_STATUS_COM_WAIT_INT;
+                        }
                     }
                 }
                 _ => {}
@@ -3288,8 +3650,8 @@ mod tests {
         let ivhd_len = ivhd_hdr + dev_bytes;
         let ivmd_len = if ivmd.is_some() { IVMD_ENTRY_LEN } else { 0 };
         let mut buf = vec![0u8; IVRS_HEADER_LEN + ivhd_len + ivmd_len];
-        // IVinfo: PASize=48 (47<<8), VASize=48 (47<<15).
-        let iv_info = (47u32 << 8) | (47u32 << 15);
+        // IVinfo: PASize=48 (48<<8), VASize=48 (48<<15) — encoded directly in bits.
+        let iv_info = (48u32 << 8) | (48u32 << 15);
         buf[36..40].copy_from_slice(&iv_info.to_le_bytes());
 
         let off = IVRS_HEADER_LEN;
@@ -3578,7 +3940,25 @@ mod tests {
         assert_eq!(locked.backend(), IommuBackend::AmdVi);
         assert_eq!(bus.devtab, tables.devtab_base_hpa | 3);
         assert_ne!(bus.control & AMDVI_CTRL_IOMMU_EN, 0);
-        assert_eq!(bus.cmd_tail, 64);
+        assert_eq!(bus.cmd_tail, 32);
+        assert_eq!(
+            mem.read_u64(tables.cmdbuf_hpa, 0).unwrap(),
+            encode_amdvi_cmd_invalidate_iommu_all().0
+        );
+        assert_eq!(
+            mem.read_u64(tables.cmdbuf_hpa, 16).unwrap(),
+            encode_amdvi_cmd_completion_wait(true).0
+        );
+        let en_pos = bus
+            .events
+            .iter()
+            .position(|&e| e == "enable_0x1005")
+            .unwrap();
+        let tail_pos = bus.events.iter().position(|&e| e == "cmd_tail").unwrap();
+        assert!(en_pos < tail_pos);
+        assert_ne!(bus.cleared_status_mask & AMDVI_STATUS_EVENT_OVERFLOW, 0);
+        assert_ne!(bus.cleared_status_mask & AMDVI_STATUS_EVENT_LOG_INT, 0);
+        assert_ne!(bus.cleared_status_mask & AMDVI_STATUS_COM_WAIT_INT, 0);
         assert_eq!(locked.try_remap_page(0, 0), Err(IommuError::IommuLocked));
         assert_eq!(
             locked.try_disable_translation(),
@@ -3879,12 +4259,15 @@ mod tests {
         let tables =
             build_vtd_static_tables(&mut mem, &map, &dmar, VtdBuildConfig::default()).unwrap();
 
-        // Missing CAP.SLLPS[0] (2 MiB superpages) fails closed.
+        // Missing CAP.SLLPS[0] (2 MiB superpages) fails closed with UnsupportedSuperpage.
         let mut no_sllps = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
         no_sllps.cap &= !VTD_CAP_SLLPS_2M;
         assert!(matches!(
             program_and_lock_vtd(&mem, &mut no_sllps, &dmar.drhds()[0], &tables, &map, 16),
-            Err(IommuError::InvalidVtdCapabilities { .. })
+            Err(IommuError::UnsupportedSuperpage {
+                page_size_bits: 21,
+                ..
+            })
         ));
 
         // Active TE and QIE are disabled before RTADDR/SRTP/CCMD/IOTLB; RWBF triggers WBF.
@@ -3896,6 +4279,11 @@ mod tests {
         assert!(locked.is_locked());
         assert_eq!(bus.wbf_writes, 1);
         assert_eq!(bus.last_gcmd & 0x007F_FFFF, 0);
+        assert_eq!(bus.last_ccmd, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL);
+        assert_eq!(
+            bus.last_iotlb,
+            VTD_IOTLB_IVT | VTD_IOTLB_IIRG_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW
+        );
         let idx_dis_te = bus.events.iter().position(|&e| e == "disable_te").unwrap();
         let idx_dis_qie = bus.events.iter().position(|&e| e == "disable_qie").unwrap();
         let idx_rtaddr = bus.events.iter().position(|&e| e == "rtaddr").unwrap();
@@ -3937,9 +4325,9 @@ mod tests {
         )
         .unwrap();
 
-        // IASup == 0 fails closed before issuing INVALIDATE_IOMMU_ALL.
+        // Reserved bit 5 set with IASup (bit 6) clear MUST fail closed!
         let mut no_iasup = MockAmdViBus::new(0xFEB0_0000);
-        no_iasup.ext_features = 0;
+        no_iasup.ext_features = 1u64 << 5;
         assert!(matches!(
             program_and_lock_amdvi(&mut mem, &mut no_iasup, &ivrs.ivhds()[0], &tables, &map, 16),
             Err(IommuError::UnsupportedAmdViFeature {
@@ -3969,21 +4357,32 @@ mod tests {
         halted.halt_cmdbuf = true;
         assert!(matches!(
             program_and_lock_amdvi(&mut mem, &mut halted, &ivrs.ivhds()[0], &tables, &map, 16),
-            Err(IommuError::AmdViStatusError { .. })
+            Err(IommuError::MmioTimeout {
+                reg_offset: AMDVI_REG_STATUS,
+                expected_mask: AMDVI_STATUS_CMD_BUF_RUN,
+                ..
+            })
         ));
 
-        // IVRS PASize/VASize narrower than swiotlb.end() -> rejected.
+        // QEMU 8.2.2 IVinfo = 0x2800 (PASize=40, VASize=0 unspecified) is accepted.
+        let mut qemu_ivrs = ivrs;
+        qemu_ivrs.iv_info = 0x2800;
+        assert_eq!(qemu_ivrs.pa_size_bits(), 40);
+        assert_eq!(qemu_ivrs.va_size_bits(), 0);
+        assert_eq!(validate_ivrs_against_map(&qemu_ivrs, &map), Ok(()));
+
+        // IVRS PASize/VASize narrower than swiotlb.end() -> rejected with direct bit width.
         let mut narrow_pa = ivrs;
-        narrow_pa.iv_info = (20u32 << 8) | (47u32 << 15);
+        narrow_pa.iv_info = (20u32 << 8) | (48u32 << 15);
         assert!(matches!(
             validate_ivrs_against_map(&narrow_pa, &map),
-            Err(IommuError::UnsupportedAddressWidth { width_bits: 21 })
+            Err(IommuError::UnsupportedAddressWidth { width_bits: 20 })
         ));
         let mut narrow_va = ivrs;
-        narrow_va.iv_info = (47u32 << 8) | (20u32 << 15);
+        narrow_va.iv_info = (48u32 << 8) | (20u32 << 15);
         assert!(matches!(
             validate_ivrs_against_map(&narrow_va, &map),
-            Err(IommuError::UnsupportedAddressWidth { width_bits: 21 })
+            Err(IommuError::UnsupportedAddressWidth { width_bits: 20 })
         ));
     }
 
@@ -4080,5 +4479,423 @@ mod tests {
             ));
         }
         amd_mem.write_u64(amd.io_pt_root_hpa, 0, orig_l4).unwrap();
+    }
+
+    // Independent test-only hardware table walkers (never share logic with production verifiers).
+    fn oracle_vtd_translate(
+        mem: &MockIommuMem,
+        root_hpa: u64,
+        levels: VtdPageTableLevels,
+        bus: u8,
+        devfn: u8,
+        iova: u64,
+        write: bool,
+    ) -> Option<u64> {
+        let r_lo = mem.read_u64(root_hpa, usize::from(bus) * 16).ok()?;
+        if (r_lo & 1) == 0 {
+            return None;
+        }
+        let ctx = r_lo & 0x000F_FFFF_FFFF_F000;
+        let c_lo = mem.read_u64(ctx, usize::from(devfn) * 16).ok()?;
+        if (c_lo & 1) == 0 || ((c_lo >> 2) & 0b11) != 0 {
+            return None;
+        }
+        let mut table = c_lo & 0x000F_FFFF_FFFF_F000;
+        let mut lvl = levels.count();
+        loop {
+            let shift = 12 + (u32::from(lvl) - 1) * 9;
+            let idx = ((iova >> shift) & 0x1FF) as usize;
+            let pte = mem.read_u64(table, idx * 8).ok()?;
+            let perm_ok = if write {
+                (pte & 0b10) != 0
+            } else {
+                (pte & 0b01) != 0
+            };
+            if !perm_ok {
+                return None;
+            }
+            if lvl == 1 || ((lvl == 2 || lvl == 3) && (pte & (1 << 7)) != 0) {
+                let mask = (1u64 << shift) - 1;
+                return Some((pte & 0x000F_FFFF_FFFF_F000 & !mask) | (iova & mask));
+            }
+            table = pte & 0x000F_FFFF_FFFF_F000;
+            lvl -= 1;
+        }
+    }
+
+    fn oracle_amdvi_translate(
+        mem: &MockIommuMem,
+        devtab_hpa: u64,
+        devtab_pages: usize,
+        device_id: u16,
+        iova: u64,
+        write: bool,
+    ) -> Option<u64> {
+        let page = usize::from(device_id) / 128;
+        if page >= devtab_pages {
+            return None;
+        }
+        let slot = usize::from(device_id) % 128;
+        let w0 = mem
+            .read_u64(devtab_hpa + (page as u64) * 4096, slot * 32)
+            .ok()?;
+        if (w0 & 0b11) != 0b11 || ((w0 >> 9) & 0b111) != 4 {
+            return None;
+        }
+        let mut table = w0 & 0x000F_FFFF_FFFF_F000;
+        let mut lvl = 4u8;
+        loop {
+            let shift = 12 + (u32::from(lvl) - 1) * 9;
+            let idx = ((iova >> shift) & 0x1FF) as usize;
+            let pte = mem.read_u64(table, idx * 8).ok()?;
+            if (pte & 1) == 0 {
+                return None;
+            }
+            let perm_ok = if write {
+                (pte & (1 << 62)) != 0
+            } else {
+                (pte & (1 << 61)) != 0
+            };
+            if !perm_ok {
+                return None;
+            }
+            let nl = (pte >> 9) & 0b111;
+            if nl == 0 {
+                let mask = (1u64 << shift) - 1;
+                return Some((pte & 0x000F_FFFF_FFFF_F000 & !mask) | (iova & mask));
+            }
+            if nl == 7 && lvl == 2 && (pte & 0x000F_F000) == 0x000F_F000 && (pte & (1 << 20)) == 0 {
+                let mask = (1u64 << 21) - 1;
+                return Some((pte & 0x000F_FFFF_FFFF_F000 & !mask) | (iova & mask));
+            }
+            table = pte & 0x000F_FFFF_FFFF_F000;
+            lvl -= 1;
+        }
+    }
+
+    #[test]
+    fn independent_translate_oracle_probe_matrix_vtd_and_amdvi() {
+        let map = test_partition_map();
+        let sw_start = map.swiotlb.base;
+        let sw_last = map.swiotlb.end().unwrap() - 1;
+        let allow_probes = [sw_start, sw_start + 4096, sw_last];
+        let deny_probes = [
+            sw_start - 4096,
+            sw_last + 1,
+            map.hv_reserved.base,
+            map.pt_pool.hpa.base,
+            map.p0_slice().unwrap().hpa.base,
+            map.partition(1).unwrap().hpa.base,
+        ];
+        let bdfs: [u16; 4] = [0x0000, 0x0010, 0x0100, 0xFFFF];
+
+        // VT-d probe matrix.
+        let dmar = parse_dmar(&build_dmar(None, 0xFED9_0000)).unwrap();
+        let mut vtd_mem = MockIommuMem::new(map.pt_pool.hpa);
+        let vtd =
+            build_vtd_static_tables(&mut vtd_mem, &map, &dmar, VtdBuildConfig::default()).unwrap();
+        for bdf in bdfs {
+            let bus = (bdf >> 8) as u8;
+            let devfn = bdf as u8;
+            for write in [false, true] {
+                for addr in allow_probes {
+                    assert_eq!(
+                        oracle_vtd_translate(
+                            &vtd_mem,
+                            vtd.root_table_hpa,
+                            vtd.levels,
+                            bus,
+                            devfn,
+                            addr,
+                            write
+                        ),
+                        Some(addr)
+                    );
+                }
+                for addr in deny_probes {
+                    assert_eq!(
+                        oracle_vtd_translate(
+                            &vtd_mem,
+                            vtd.root_table_hpa,
+                            vtd.levels,
+                            bus,
+                            devfn,
+                            addr,
+                            write
+                        ),
+                        None
+                    );
+                }
+            }
+        }
+
+        // Full AMD-Vi probe matrix (including BDF 0xFFFF).
+        let ivrs = parse_ivrs(&build_ivrs(IVRS_TYPE_IVHD_11, 0xFEB0_0000, None)).unwrap();
+        let mut amd_mem = MockIommuMem::new(map.pt_pool.hpa);
+        let amd = build_amdvi_static_tables(&mut amd_mem, &map, &ivrs, AmdViBuildConfig::default())
+            .unwrap();
+        for bdf in bdfs {
+            for write in [false, true] {
+                for addr in allow_probes {
+                    assert_eq!(
+                        oracle_amdvi_translate(
+                            &amd_mem,
+                            amd.devtab_base_hpa,
+                            amd.devtab_pages,
+                            bdf,
+                            addr,
+                            write
+                        ),
+                        Some(addr)
+                    );
+                }
+                for addr in deny_probes {
+                    assert_eq!(
+                        oracle_amdvi_translate(
+                            &amd_mem,
+                            amd.devtab_base_hpa,
+                            amd.devtab_pages,
+                            bdf,
+                            addr,
+                            write
+                        ),
+                        None
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ivrs_deduplicates_same_segment_and_base_preferring_highest_type() {
+        let len_10 = 24usize;
+        let len_11 = 40usize;
+        let mut buf = vec![0u8; IVRS_HEADER_LEN + len_10 + len_11];
+        buf[36..40].copy_from_slice(&((48u32 << 8) | (48u32 << 15)).to_le_bytes());
+
+        let o10 = IVRS_HEADER_LEN;
+        buf[o10] = IVRS_TYPE_IVHD_10;
+        buf[o10 + 2..o10 + 4].copy_from_slice(&(len_10 as u16).to_le_bytes());
+        buf[o10 + 8..o10 + 16].copy_from_slice(&0xFEB0_0000u64.to_le_bytes());
+
+        let o11 = o10 + len_10;
+        buf[o11] = IVRS_TYPE_IVHD_11;
+        buf[o11 + 2..o11 + 4].copy_from_slice(&(len_11 as u16).to_le_bytes());
+        buf[o11 + 8..o11 + 16].copy_from_slice(&0xFEB0_0000u64.to_le_bytes());
+        buf[o11 + 24..o11 + 32].copy_from_slice(&0x29D3u64.to_le_bytes());
+
+        finalize_sdt(&mut buf, IVRS_SIGNATURE, 2);
+        let ivrs = parse_ivrs(&buf).unwrap();
+        assert_eq!(ivrs.ivhds().len(), 1);
+        assert_eq!(ivrs.ivhds()[0].ivhd_type, IVRS_TYPE_IVHD_11);
+        assert_eq!(ivrs.ivhds()[0].efr_image, 0x29D3);
+    }
+
+    #[test]
+    fn program_and_lock_all_vtd_and_amdvi_multi_unit_and_mutant_killers() {
+        let map = test_partition_map();
+        let dmar = parse_dmar(&build_dmar(None, 0xFED9_0000)).unwrap();
+        let mut mem = MockIommuMem::new(map.pt_pool.hpa);
+        let tables =
+            build_vtd_static_tables(&mut mem, &map, &dmar, VtdBuildConfig::default()).unwrap();
+
+        // Tampered table rejected by program_and_lock_vtd (kills skip-verify mutant).
+        let orig_root = mem.read_u64(tables.root_table_hpa, 0).unwrap();
+        mem.write_u64(tables.root_table_hpa, 0, 0).unwrap();
+        let mut bus = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        assert!(program_and_lock_vtd(&mem, &mut bus, &dmar.drhds()[0], &tables, &map, 16).is_err());
+        mem.write_u64(tables.root_table_hpa, 0, orig_root).unwrap();
+
+        // Swiotlb mismatch rejected.
+        let mut bad_sw = tables;
+        bad_sw.swiotlb = HpaRange::new(0x00A0_0000, 32 * 1024 * 1024);
+        assert!(matches!(
+            verify_vtd_confines_dma_to_swiotlb(&mem, &bad_sw, &map),
+            Err(IommuError::SwiotlbMismatch { .. })
+        ));
+
+        // RTADDR readback mismatch, zero CAIG/IAIG, FSTS error, domain_id >= ND, narrow MGAW, stuck CCMD/TES.
+        let mut rb_bad = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        rb_bad.rtaddr_readback_override = Some(0x1234_0000);
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut rb_bad, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::InvalidVtdInvalidation {
+                reg_offset: VTD_REG_RTADDR,
+                ..
+            })
+        ));
+        let mut caig_zero = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        caig_zero.ccmd_caig = 0;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut caig_zero, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::InvalidVtdInvalidation {
+                reg_offset: VTD_REG_CCMD,
+                ..
+            })
+        ));
+        let mut iaig_zero = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        iaig_zero.iotlb_iaig = 0;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut iaig_zero, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::InvalidVtdInvalidation { .. })
+        ));
+        let mut fsts_bad = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        fsts_bad.fsts = 1 << 1;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut fsts_bad, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::VtdFaultStatus { fsts: 2 })
+        ));
+        let mut no_drd_dwd = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        no_drd_dwd.cap &= !(VTD_CAP_DRD | VTD_CAP_DWD);
+        assert!(
+            program_and_lock_vtd(&mem, &mut no_drd_dwd, &dmar.drhds()[0], &tables, &map, 16)
+                .is_ok()
+        );
+        assert_eq!(no_drd_dwd.last_iotlb & (VTD_IOTLB_DR | VTD_IOTLB_DW), 0);
+
+        let mut narrow_mgaw = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        narrow_mgaw.cap = (narrow_mgaw.cap & !(0x3F << 16)) | (19u64 << 16); // MGAW=20
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut narrow_mgaw, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::UnsupportedAddressWidth { width_bits: 20 })
+        ));
+        let mut stuck_ccmd = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        stuck_ccmd.stuck_ccmd = true;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut stuck_ccmd, &dmar.drhds()[0], &tables, &map, 4),
+            Err(IommuError::MmioTimeout {
+                reg_offset: VTD_REG_CCMD,
+                ..
+            })
+        ));
+        let mut stuck_tes = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        stuck_tes.stuck_tes = true;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut stuck_tes, &dmar.drhds()[0], &tables, &map, 4),
+            Err(IommuError::MmioTimeout {
+                reg_offset: VTD_REG_GSTS,
+                ..
+            })
+        ));
+        let mut high_did = tables;
+        high_did.domain_id = 300;
+        let orig_chi = mem.read_u64(tables.context_table_hpa, 8).unwrap();
+        let new_chi = (orig_chi & !0xFFFF00) | (300u64 << 8);
+        for devfn in 0..VTD_CONTEXT_ENTRIES {
+            mem.write_u64(tables.context_table_hpa, devfn * 16 + 8, new_chi)
+                .unwrap();
+        }
+        let mut bus_nd = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL); // ND=256
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut bus_nd, &dmar.drhds()[0], &high_did, &map, 16),
+            Err(IommuError::InvalidDomainId { domain_id: 300 })
+        ));
+        for devfn in 0..VTD_CONTEXT_ENTRIES {
+            mem.write_u64(tables.context_table_hpa, devfn * 16 + 8, orig_chi)
+                .unwrap();
+        }
+
+        // program_and_lock_all_vtd unit-count mismatch + success.
+        let mut empty_buses: [MockVtdBus; 0] = [];
+        assert!(matches!(
+            program_and_lock_all_vtd(&mem, &mut empty_buses, &dmar, &tables, &map, 16),
+            Err(IommuError::UnitCountMismatch {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        let mut one_bus = [MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL)];
+        let set = program_and_lock_all_vtd(&mem, &mut one_bus, &dmar, &tables, &map, 16).unwrap();
+        assert_eq!(set.len(), 1);
+        assert!(set.get(0).unwrap().is_locked());
+
+        // AMD-Vi: canonical NextLevel=0 L2 leaf accepted by verifier & oracle; DTE V=0/TV=0/Mode!=4 rejected.
+        let ivrs = parse_ivrs(&build_ivrs(IVRS_TYPE_IVHD_11, 0xFEB0_0000, None)).unwrap();
+        let mut amem = MockIommuMem::new(map.pt_pool.hpa);
+        let atables = build_amdvi_static_tables(
+            &mut amem,
+            &map,
+            &ivrs,
+            AmdViBuildConfig {
+                devtab_pages: 1,
+                domain_id: 1,
+            },
+        )
+        .unwrap();
+        let l3 = amem.read_u64(atables.io_pt_root_hpa, 0).unwrap() & PHYS_ADDR_MASK_52;
+        let l2 = amem.read_u64(l3, 0).unwrap() & PHYS_ADDR_MASK_52;
+        let pd_idx = ((map.swiotlb.base >> 21) & INDEX_MASK) as usize;
+        let canonical_2m =
+            (map.swiotlb.base & PHYS_ADDR_MASK_52) | AMDVI_PTE_PR | AMDVI_PTE_IR | AMDVI_PTE_IW;
+        let saved_leaf = amem.read_u64(l2, pd_idx * 8).unwrap();
+        amem.write_u64(l2, pd_idx * 8, canonical_2m).unwrap();
+        assert!(verify_amdvi_confines_dma_to_swiotlb(&amem, &atables, &map).is_ok());
+        assert_eq!(
+            oracle_amdvi_translate(
+                &amem,
+                atables.devtab_base_hpa,
+                1,
+                0,
+                map.swiotlb.base + 123,
+                true
+            ),
+            Some(map.swiotlb.base + 123)
+        );
+        // Non-identity leaf rejected.
+        let non_id = ((map.swiotlb.base + LARGE_PAGE_SIZE_U64) & PHYS_ADDR_MASK_52)
+            | AMDVI_PTE_PR
+            | AMDVI_PTE_IR
+            | AMDVI_PTE_IW;
+        amem.write_u64(l2, pd_idx * 8, non_id).unwrap();
+        assert!(matches!(
+            verify_amdvi_confines_dma_to_swiotlb(&amem, &atables, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidLeafTarget { .. }
+            ))
+        ));
+        amem.write_u64(l2, pd_idx * 8, saved_leaf).unwrap();
+
+        // DTE V=0, TV=0, Mode!=4.
+        let orig_dte0 = amem.read_u64(atables.devtab_base_hpa, 0).unwrap();
+        for (bad, reason) in [
+            (orig_dte0 & !AMDVI_DTE_V, "V=0"),
+            (orig_dte0 & !AMDVI_DTE_TV, "TV=0"),
+            (orig_dte0 & !AMDVI_DTE_MODE_MASK, "Mode!=4"),
+        ] {
+            amem.write_u64(atables.devtab_base_hpa, 0, bad).unwrap();
+            assert!(matches!(
+                verify_amdvi_confines_dma_to_swiotlb(&amem, &atables, &map),
+                Err(IommuError::Confinement(ConfinementViolation::InvalidDte {
+                    reason: r,
+                    ..
+                })) if r == reason
+            ));
+        }
+        amem.write_u64(atables.devtab_base_hpa, 0, orig_dte0)
+            .unwrap();
+
+        // program_and_lock_all_amdvi.
+        let mut amd_buses = [MockAmdViBus::new(0xFEB0_0000)];
+        let aset = program_and_lock_all_amdvi(&mut amem, &mut amd_buses, &ivrs, &atables, &map, 16)
+            .unwrap();
+        assert_eq!(aset.len(), 1);
+        assert!(aset.get(0).unwrap().is_locked());
+
+        // Table frame in partition RAM rejected by allocator/verifier.
+        let mut bad_tbl = atables;
+        bad_tbl.evtlog_hpa = map.partition(1).unwrap().hpa.base;
+        assert!(matches!(
+            verify_amdvi_confines_dma_to_swiotlb(&amem, &bad_tbl, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidTableFrameAddr { .. }
+            ))
+        ));
+
+        // SeenRoots overflow returns Err instead of double-counting.
+        let mut seen = SeenRoots::<2>::new();
+        assert_eq!(seen.insert(0x1000), Ok(true));
+        assert_eq!(seen.insert(0x1000), Ok(false));
+        assert_eq!(seen.insert(0x2000), Ok(true));
+        assert_eq!(seen.insert(0x3000), Err(IommuError::RootCacheOverflow));
     }
 }
