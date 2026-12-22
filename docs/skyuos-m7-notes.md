@@ -79,7 +79,27 @@ Shared implementation notes for Milestone M7 (*Verified and measured*). Each tas
 
 ## FS42
 
-_Pending._
+- Branch: `gemini/FS42-proof-crash-atomicity`
+- Scope:
+  - `verify/verus/snapfs_crash_atomicity.rs`: Standalone model-level Verus proof (**105 verified, 0 errors**, zero warnings, zero trigger notes, zero `assume` / `admit` / `external_body` / `axiom`; mirrors `55c38901c39153cb8c0556f6cd7b7a546a39dda5`, duplicates `PoolLayout` helpers rather than extending `snapfs_pool_model.rs`).
+    - **Section 1 (Constants, `PoolLayout`, modular ring arithmetic):** 32-slot uberblock ring layout, `ring_add`, `lemma_next_txg_slot_ne`, `lemma_ring_add_eval`, `lemma_ring_add_assoc` (via `vstd::arithmetic::div_mod`), `lemma_ring_add_inj`. Dead `PoolLayout` helpers removed (`is_data_block` kept and enforced in `BeginTxgWriteData`).
+    - **Section 2 (Uberblock rings & rewind guard):** Opaque `spec_scan_one_ring`, `spec_open_newest_uberblock`, `spec_open_newest_uberblock_min_txg`, `lemma_scan_one_ring_sound`, `lemma_open_newest_uberblock_sound`, O(1) `lemma_open_newest_uberblock_eq`, and `lemma_open_newest_uberblock_rejects_rewind` (wired into `Step::StartRecovery { min_txg }`).
+    - **Section 3 (Intent-log replay spec, `append_group`, locality):** Odd-`log_blocks` half-ring parity (`2 * len_blocks <= log_blocks + 1`), `spec_tail_blocked_at` (key/header/tail predicate independent of `used_blocks` and `min_txg`), `spec_decode_one_record` (incl. `expected_seq < u64::MAX`), `spec_replay_from`, `lemma_replay_from_sound`, `lemma_replay_from_blocks_eq_sum`, `lemma_replay_ignores_after_first_invalid` (invoked in witness (d)), opaque `sum_len_blocks` + `ops_txg_mono`/`ops_txg_mono_range`, `group_wf`, `lemma_group_slot_unique`, `lemma_group_slots_disjoint_from_active`, and `lemma_replay_exact_prefix`.
+    - **Section 4 (Unified state machine):** Single `enum Step` with `!s.failed` guarding all mutating steps: four-phase TXG commit (`BeginTxgWriteData` with `is_data_block` & `dur_data_blocks` disjointness and **no** `!key_committed` deadlock guard; `FlushBarrier1`, `WriteUbPrimary`, `WriteUbMirror`, `FlushBarrier2`), coalesced `BeginLogAppendGroup` / `FlushLogAppend`, `BeginZeroFreeRing` / `FlushZeroFreeRing`, unrestricted `HostileFreeSlotWrite` (no `key_committed` guard), `IoFailLatch`, `PowerLossCrash` (per-block `Set<nat>` persisted/torn masks for log groups and ring zeroing, `Set<BlockId>` partial subset for data blocks, independent keep/drop/tear per uberblock slot), and stepwise recovery (`StartRecovery { min_txg }` / `ReplayStep` / `ReplayFinish` / `FinishRecoveryRemount`).
+    - **Section 5 (Inductive invariant):** `state_wf` + `replay_phase_wf`, `lemma_ring_zeroed_implies_empty`, `lemma_tail_blocked_after_non_forging_write`, `lemma_init_wf`, `lemma_crashed_replay_matches_target`, modular per-step helpers (`lemma_step_flush_barrier2_wf`, `lemma_step_flush_log_append_wf`, `lemma_step_power_loss_crash_wf`, `lemma_step_finish_remount_wf`), composed `lemma_next_step_preserves_wf`, and `lemma_next_preserves_wf`.
+    - **Section 6 (Four theorems & witnesses `(a)`–`(i)`):** `theorem_trace_safety`, `theorem_atomic_uberblock_recovery`, `theorem_exactly_once_replay` (accurate prefix semantics for coalesced `append_group`), `theorem_monotone_commit`, `theorem_failed_latch_freezes_state`, plus `lemma_odd_log_blocks_half_ring_parity` and witnesses covering mid-TXG rollback (a), pre- and post-Barrier-2 UB-flushed recovery (b)/(c), hostile wrong-key tail + `lemma_replay_ignores_after_first_invalid` + mid-replay recrash (d), out-of-order wrapped `append_group` + partial-group prefix (e), full post-recovery checkpoint under `!key_committed` -> zero ring -> key rotation `new_key: Some` -> append (f), full-ring checkpoint + wrap `3 -> 0` (g), `IoFailLatch` freeze (h), and standalone `StaleTxg` defense-in-depth witness (i).
+  - `scripts/run-verus.sh`: Added `"verify/verus/snapfs_crash_atomicity.rs"` to `VERUS_FILES`.
+  - `docs/verification.md`: Listed `verify/verus/snapfs_crash_atomicity.rs` under Verus proofs.
+- **Explicit scope limits:**
+  - Abstracted cryptography (`checksum_valid` booleans and unforgeable `key: u64` tags) and opaque `Set<BlockId>` / `LogicalOp` footprints (`Create` handle replay in `objset.rs` outside scope).
+  - CoW non-reuse composition depends on `FS41` (`snapfs_block_conservation.rs`).
+  - Mirror-redundancy scope limit: single-ring media loss after commit is not modeled (`state_wf` requires `primary || mirror` after a partial-ring crash remount).
+  - Data-block tearing: `PowerLossCrash` models per-block `Set<BlockId>` subsets, not byte-level partial writes within a 4 KiB data block.
+  - `StaleTxg` is defense-in-depth at the replay-scanner layer (demonstrated standalone by witness (i)).
+  - Model-level correspondence by inspection; no automated refinement or drift guard to `crates/snapfs-core`.
+  - Non-overflowing counters (`committed_txg < u64::MAX - 1`, group seq bounds); safety only (no liveness).
+  - 11 explicit `#[verifier::rlimit(...)]` attributes (`20`–`50`, max `50`); zero CLI flags required.
+- Crate invariants: zero `Cargo.toml` / `Cargo.lock` or `crates/snapfs-core` changes.
 
 ## FS43
 
