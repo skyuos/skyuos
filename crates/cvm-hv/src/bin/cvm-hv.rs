@@ -1917,6 +1917,217 @@ mod boot {
             .expect("restore zero HV segment bases");
     }
 
+    #[repr(C, align(4096))]
+    struct StaticBounceBuf(UnsafeCell<[u8; 32 * 1024]>);
+    // Safety: accessed exclusively by core 0 during boot smoke test.
+    unsafe impl Sync for StaticBounceBuf {}
+
+    static CORE0_BOUNCE_BYTES: StaticBounceBuf = StaticBounceBuf(UnsafeCell::new([0u8; 32 * 1024]));
+
+    struct StaticBounceSvcSlot(UnsafeCell<cvm_hv::bounce_io::BounceIoService>);
+    // Safety: accessed exclusively by core 0 during boot smoke test.
+    unsafe impl Sync for StaticBounceSvcSlot {}
+
+    static CORE0_BOUNCE_SVC: StaticBounceSvcSlot =
+        StaticBounceSvcSlot(UnsafeCell::new(cvm_hv::bounce_io::BounceIoService::empty()));
+
+    struct SmokeBounceP0Mem {
+        buf: [u8; 1024],
+        base_gpa: u64,
+    }
+
+    impl cvm_hv::p0_gate::P0MemIo for SmokeBounceP0Mem {
+        fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+            let off = gpa.checked_sub(self.base_gpa).ok_or(HvStatus::Efault)? as usize;
+            let end = off.checked_add(dst.len()).ok_or(HvStatus::Efault)?;
+            if end > self.buf.len() {
+                return Err(HvStatus::Efault);
+            }
+            dst.copy_from_slice(&self.buf[off..end]);
+            Ok(())
+        }
+        fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+            let off = gpa.checked_sub(self.base_gpa).ok_or(HvStatus::Efault)? as usize;
+            let end = off.checked_add(src.len()).ok_or(HvStatus::Efault)?;
+            if end > self.buf.len() {
+                return Err(HvStatus::Efault);
+            }
+            self.buf[off..end].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    fn test_core0_bounce_io() {
+        use cvm_hv::bounce_io::{
+            arch::VolatileBounceMem, encode_bounce_desc_le, BounceIoError, SplitVirtqueue,
+            UpstreamDeviceEntry, UpstreamDeviceKind, VirtqSegment, BOUNCE_DESC_WIRE_LEN,
+            VIRTIO_BLK_F_FLUSH, VIRTIO_F_VERSION_1, VIRTQ_USED_ELEM_LEN,
+        };
+        use hv_abi::{BounceIoDesc, BounceIoOp};
+
+        const P0_RODATA_END: u64 = 0x0010_0000;
+        let mut map = build_core0_p0_smoke_map();
+        map.total_cores = 2;
+        if let Some(agent) = map.partitions[1].as_mut() {
+            agent.core_id = 1;
+        }
+
+        // Safety: core 0 owns CORE0_BOUNCE_SVC exclusively during boot smoke check.
+        let svc = unsafe { &mut *CORE0_BOUNCE_SVC.0.get() };
+        svc.init_from_partition_map(&map, P0_RODATA_END)
+            .expect("HV18 BounceIoService");
+
+        // Verify confinement predicates distinguish L0_SWIOTLB from private RAM.
+        assert!(svc.arena().is_swiotlb_range(map.swiotlb.base, PAGE_SIZE));
+        assert!(!svc
+            .arena()
+            .is_swiotlb_range(map.hv_reserved.base, PAGE_SIZE));
+        assert!(!svc
+            .arena()
+            .is_swiotlb_range(map.pt_pool.hpa.base, PAGE_SIZE));
+        assert!(!svc
+            .arena()
+            .is_swiotlb_range(map.p0_slice().unwrap().hpa.base, PAGE_SIZE));
+        assert!(svc.arena().contains_frame(map.swiotlb.base / PAGE_SIZE));
+        assert!(!svc.arena().contains_frame(map.pt_pool.hpa.base / PAGE_SIZE));
+
+        svc.register_device(UpstreamDeviceEntry {
+            device_id: 0,
+            kind: UpstreamDeviceKind::Blk,
+            capacity_sectors: 256,
+            negotiated_features: VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH,
+            online: true,
+        })
+        .expect("register smoke blk device");
+
+        // Safety: CORE0_BOUNCE_BYTES is a static 32 KiB page-aligned `.bss` buffer owned by core 0.
+        let mut bounce_mem =
+            unsafe { VolatileBounceMem::new(CORE0_BOUNCE_BYTES.0.get() as *mut u8, 32 * 1024) };
+        let mut p0_mem = SmokeBounceP0Mem {
+            buf: [0; 1024],
+            base_gpa: P0_RODATA_END,
+        };
+
+        // Non-P0 caller must be rejected with Eperm.
+        assert_eq!(
+            svc.handle_bounce_io_submit(&map, 1, P0_RODATA_END, 1, &p0_mem, &mut bounce_mem),
+            Err(BounceIoError::NotPartition0 {
+                caller_partition_id: 1
+            })
+        );
+
+        // Exercise Write loopback + copy-in isolation + zeroize-on-free.
+        p0_mem.buf[0x100..0x300].fill(0x5A);
+        let write_desc = BounceIoDesc {
+            req_id: 1,
+            buf_gpa: P0_RODATA_END + 0x100,
+            lba: 0,
+            op: BounceIoOp::Write.as_u16(),
+            device_id: 0,
+            len: 512,
+            flags: 0,
+            reserved: 0,
+        };
+        p0_mem.buf[0..BOUNCE_DESC_WIRE_LEN].copy_from_slice(&encode_bounce_desc_le(write_desc));
+        assert_eq!(
+            svc.handle_bounce_io_submit(&map, 0, P0_RODATA_END, 1, &p0_mem, &mut bounce_mem),
+            Ok(1)
+        );
+        p0_mem.buf[0x100..0x300].fill(0xEE);
+        let mut check = [0u8; 4];
+        <VolatileBounceMem as cvm_hv::bounce_io::BounceMem>::read_swiotlb(
+            &bounce_mem,
+            0,
+            &mut check,
+        )
+        .expect("read bounce slot");
+        assert_eq!(check, [0x5A; 4]);
+
+        let comp = svc
+            .complete_in_flight(1, HvStatus::Ok, 512, &mut p0_mem, &mut bounce_mem)
+            .expect("complete write");
+        assert_eq!(comp.status, HvStatus::Ok as u32);
+        <VolatileBounceMem as cvm_hv::bounce_io::BounceMem>::read_swiotlb(
+            &bounce_mem,
+            0,
+            &mut check,
+        )
+        .expect("read zeroized slot");
+        assert_eq!(check, [0u8; 4]);
+        assert_eq!(
+            svc.handle_bounce_io_poll(&map, 0, P0_RODATA_END + 0x380, 2, &mut p0_mem),
+            Ok(1)
+        );
+
+        // Exercise L0_SWIOTLB-confined split virtqueue + private-RAM segment rejection.
+        // Keep vq_arena in static storage to avoid placing it on the boot stack.
+        struct StaticArenaSlot(UnsafeCell<cvm_hv::bounce_io::BounceArena>);
+        // Safety: accessed exclusively by core 0 during boot smoke test.
+        unsafe impl Sync for StaticArenaSlot {}
+        static CORE0_VQ_ARENA: StaticArenaSlot =
+            StaticArenaSlot(UnsafeCell::new(cvm_hv::bounce_io::BounceArena::empty()));
+        // Safety: core 0 owns CORE0_VQ_ARENA exclusively.
+        let vq_arena = unsafe { &mut *CORE0_VQ_ARENA.0.get() };
+        vq_arena
+            .init_from_partition_map(&map)
+            .expect("init vq arena");
+        let mut vq = SplitVirtqueue::init_in_swiotlb(vq_arena, 4, &mut bounce_mem)
+            .expect("init split virtqueue");
+        assert!(matches!(
+            vq.push_chain(
+                vq_arena,
+                &[VirtqSegment {
+                    hpa: map.p0_slice().unwrap().hpa.base,
+                    len: 512,
+                    device_writable: false,
+                }],
+                &mut bounce_mem,
+            ),
+            Err(BounceIoError::AddressOutsideSwiotlb { .. })
+        ));
+        let data = vq_arena
+            .alloc_extent(512, &mut bounce_mem)
+            .expect("alloc vq data extent");
+        let head = vq
+            .push_chain(
+                vq_arena,
+                &[VirtqSegment {
+                    hpa: data.hpa,
+                    len: 512,
+                    device_writable: true,
+                }],
+                &mut bounce_mem,
+            )
+            .expect("push confined chain");
+        let used_base = vq.ring_extent().swiotlb_offset() + vq.layout().used_offset;
+        let mut elem = [0u8; VIRTQ_USED_ELEM_LEN];
+        elem[0..4].copy_from_slice(&u32::from(head).to_le_bytes());
+        elem[4..8].copy_from_slice(&512u32.to_le_bytes());
+        <VolatileBounceMem as cvm_hv::bounce_io::BounceMem>::write_swiotlb(
+            &mut bounce_mem,
+            used_base + 4,
+            &elem,
+        )
+        .expect("write mock used elem");
+        <VolatileBounceMem as cvm_hv::bounce_io::BounceMem>::write_swiotlb(
+            &mut bounce_mem,
+            used_base + 2,
+            &1u16.to_le_bytes(),
+        )
+        .expect("write mock used idx");
+        let popped = vq.pop_used(&bounce_mem).expect("pop used").expect("some");
+        assert_eq!(popped.head_desc, head);
+        assert_eq!(popped.bytes_written, 512);
+        vq_arena
+            .free_extent(data, &mut bounce_mem)
+            .expect("free data extent");
+        vq.quarantine_ring(vq_arena, 0).expect("quarantine ring");
+        vq.release_ring(vq_arena, &mut bounce_mem)
+            .expect("release ring");
+        assert_eq!(vq_arena.used_frames(), 0);
+        assert_eq!(svc.arena().used_frames(), 0);
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
@@ -1937,6 +2148,7 @@ mod boot {
         cvm_hv::serial::write_str("\n");
 
         test_core0_p0_gate_and_event_inject(hv_cr3_0, user_root, &lapic);
+        test_core0_bounce_io();
 
         if topo.logical_cpus >= 2 {
             let target_apic_id =
@@ -1954,6 +2166,8 @@ mod boot {
         cvm_hv::serial::write_str(cvm_hv::EVENTS_TIMER_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::P0_GATE_BANNER);
+        cvm_hv::serial::write_str("\n");
+        cvm_hv::serial::write_str(cvm_hv::BOUNCE_IO_BANNER);
         cvm_hv::serial::write_str("\n");
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }

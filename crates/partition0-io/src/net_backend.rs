@@ -2073,3 +2073,7 @@ mod tests {
         assert_eq!(rfc1624_update_u16(0xFFFF, 0x1234, 0x1235), 0xFFFE);
     }
 }
+
+#[cfg(kani)]
+#[path = "net_backend_kani.rs"]
+mod kani_proofs;

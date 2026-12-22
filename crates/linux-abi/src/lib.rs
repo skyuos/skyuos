@@ -9,6 +9,7 @@ pub mod console;
 pub mod epoll;
 pub mod errno;
 pub mod eventfd;
+pub mod execve;
 pub mod fd_table;
 pub mod file_mmap;
 pub mod file_syscalls;
@@ -45,6 +46,18 @@ pub use errno::Errno;
 pub use eventfd::{
     validate_eventfd_flags, EventFd, EventFdFlags, EventFdTable, EFD_CLOEXEC, EFD_NONBLOCK,
     EFD_SEMAPHORE, EVENTFD_MAX_VALUE, EVENTFD_VALID_FLAGS, EVENTFD_VALUE_SIZE,
+};
+pub use execve::{
+    copy_exec_string_array, execve_elf, load_elf_image, parse_elf64, parse_elf64_from_fs,
+    reset_regs_for_exec, Elf64Header, Elf64Phdr, ExecveError, ExecveParams, ExecveResult,
+    LoadSegment, LoadedImageInfo, ParsedElf, TlsSegment, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY,
+    AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
+    AT_RANDOM, AT_SECURE, AT_UID, DEFAULT_CLKTCK, DEFAULT_INTERP_LOAD_BIAS,
+    DEFAULT_MAX_PREPOP_PAGES, DEFAULT_PIE_LOAD_BIAS, DEFAULT_RFLAGS, DEFAULT_STACK_SIZE,
+    ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN,
+    ET_EXEC, EV_CURRENT, MAX_ARGS, MAX_ARG_STR_LEN, MAX_ELF_TOTAL_MEMSZ, MAX_ENVS, MAX_INTERP_LEN,
+    MAX_PHNUM, MAX_STACK_BYTES, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_STACK,
+    PT_INTERP, PT_LOAD, PT_NULL, PT_PHDR, PT_TLS, USER_STACK_TOP,
 };
 pub use fd_table::{
     FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
