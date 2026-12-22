@@ -510,18 +510,25 @@ fn revoke_and_restart_leave_no_partial_state_and_allow_clean_recovery() {
     let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
     let arena = frame.agent_arena(1).unwrap().clone();
 
-    let CheckpointAck::Committed {
-        ack,
-        hold_id,
-        txg,
-        root_bp,
-        ..
-    } = fs
+    let CheckpointAck::Committed { ack, hold_id, .. } = fs
         .checkpoint_for_send_with_step(&mut step, 50, true)
         .unwrap()
     else {
         panic!("expected committed ack");
     };
+
+    let ack_off = write_g2p_ack(&arena, 0, &ack);
+    let validated_ack = streamer
+        .consume_snap_ack_notice(
+            agent,
+            &SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: ack_off,
+            },
+            &arena,
+        )
+        .unwrap();
 
     // Abort mid-stream via live SnapRevoke slot in G2P ring.
     let mut slot = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
@@ -542,10 +549,7 @@ fn revoke_and_restart_leave_no_partial_state_and_allow_clean_recovery() {
     let mut inj = P0FrameEventInjector(&mut frame);
     let res = streamer.stream_committed_ack(
         agent,
-        lineage,
-        txg,
-        hold_id,
-        root_bp,
+        &validated_ack,
         &arena,
         BlockIoReader(fs.io_mut()),
         &dek,
@@ -570,12 +574,27 @@ fn revoke_and_restart_leave_no_partial_state_and_allow_clean_recovery() {
     );
 
     // Mid-stream restart drops ephemeral state and advances epoch.
+    let ack2 = SnapAck::committed(
+        lineage,
+        validated_ack.txg().unwrap().get(),
+        hold_id + 1,
+        validated_ack.root_bp().unwrap().to_bytes().unwrap(),
+    );
+    let ack2_off = write_g2p_ack(&arena, 1, &ack2);
+    let validated_ack2 = streamer
+        .consume_snap_ack_notice(
+            agent,
+            &SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: ack2_off,
+            },
+            &arena,
+        )
+        .unwrap();
     let res2 = streamer.stream_committed_ack(
         agent,
-        lineage,
-        txg,
-        hold_id + 1,
-        root_bp,
+        &validated_ack2,
         &arena,
         BlockIoReader(fs.io_mut()),
         &dek,

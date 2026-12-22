@@ -26,9 +26,19 @@
 //! - **No partial publication on revoke/restart/error:** Aborting a send drops
 //!   open writers and returns no [`StagedCheckpoint`]. Only a verified,
 //!   complete stream produces a [`StagedCheckpoint`] for `CK06-publisher`.
-//! - **Local TXG discipline (§6.3):** Fast-path [`BaseRecord`] state is updated
-//!   only after a remote pin (`confirm_pin` / `confirm_staged_pin`) or a
-//!   committed `recv` (`set_base_from_recv`), always using the pool-local TXG.
+//! - **Local TXG discipline (§6.3):** Fast-path [`BaseRecord`] state is kept in
+//!   memory (callers persist/rebuild it from the coordinator across Partition 0
+//!   restarts) and updated only after a remote pin (`confirm_pin` /
+//!   `confirm_staged_pin`) or a committed `recv` (`set_base_from_recv`), always
+//!   using the pool-local TXG.
+//! - **Staging & revocation bounds:** `extent_buf` holds at most
+//!   `PACKFILE_MAX_EXTENT_BYTES` (flushed before encoding when the next record
+//!   would exceed it) and total staged ciphertext per checkpoint is capped at
+//!   [`AgentStreamConfig::max_staged_bytes`]. Live `SnapRevoke` peeking scans
+//!   up to `32` `SNAP_CTRL_G2P_RING` slots per emitted stream record and reads
+//!   guest-writable `tail` (a dishonest guest can hide a revoke only until a
+//!   reused block fails `phys_blake3` verification per §6.3 step 4). Revoked
+//!   `hold_id` tracking is bounded to the most recent `64` IDs per epoch.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
@@ -71,6 +81,9 @@ pub const DEFAULT_STREAM_CACHE_BLOCKS: usize = 64;
 /// compression ratio while keeping peak staging memory strictly bounded.
 pub const DEFAULT_STREAM_EXTENT_TARGET_BYTES: usize = 64 * 1024;
 
+/// Default maximum total staged ciphertext bytes (packs + sealed index) per checkpoint (32 MiB).
+pub const DEFAULT_MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum queued [`SnapRelease`] records retained per agent while `P2G` is full.
 pub const MAX_PENDING_RELEASES_PER_AGENT: usize = SNAP_CTRL_P2G_SLOTS;
 
@@ -78,7 +91,7 @@ pub const MAX_PENDING_RELEASES_PER_AGENT: usize = SNAP_CTRL_P2G_SLOTS;
 const MAX_TRACKED_REVOKED_HOLDS: usize = 64;
 
 /// Reserve headroom (in bytes) required inside [`MAX_OBJECT_KEY_LEN`] for
-/// generated packfile and index key suffixes (e.g., `/ext-00000000`).
+/// generated packfile and index key suffixes (e.g., `/index-<32 hex chars>`).
 const KEY_SUFFIX_RESERVE_LEN: usize = 48;
 
 /// Byte offset of `head` (`u32`) inside a `SnapCtrlRingHeader`.
@@ -175,12 +188,14 @@ pub struct AgentStreamConfig {
     pub cache_blocks: usize,
     /// Target uncompressed byte size per packfile extent batch.
     pub extent_target_bytes: usize,
+    /// Maximum total staged ciphertext bytes (packs + sealed index) buffered per checkpoint.
+    pub max_staged_bytes: usize,
     /// Whether packfile extents attempt LZ4 compression.
     pub try_lz4: bool,
 }
 
 impl AgentStreamConfig {
-    /// Constructs a validated configuration with default cache and extent sizing.
+    /// Constructs a validated configuration with default cache, extent, and staging bounds.
     pub fn new(
         agent_id: AgentId,
         tenant_id: TenantId,
@@ -196,6 +211,7 @@ impl AgentStreamConfig {
             volume_prefix: volume_prefix.into(),
             cache_blocks: DEFAULT_STREAM_CACHE_BLOCKS,
             extent_target_bytes: DEFAULT_STREAM_EXTENT_TARGET_BYTES,
+            max_staged_bytes: DEFAULT_MAX_STAGED_BYTES,
             try_lz4: true,
         };
         cfg.validate()?;
@@ -219,6 +235,9 @@ impl AgentStreamConfig {
         }
         if self.extent_target_bytes == 0 || self.extent_target_bytes > PACKFILE_MAX_EXTENT_BYTES {
             return Err(StreamerError::InvalidExtentTargetBytes);
+        }
+        if self.max_staged_bytes == 0 {
+            return Err(StreamerError::InvalidMaxStagedBytes);
         }
         Ok(())
     }
@@ -262,30 +281,116 @@ pub enum FallbackReason {
     ObjSetError,
 }
 
-/// Validated `SnapAck` produced by copy-then-validate ingestion.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ValidatedSnapAck {
-    /// Committed checkpoint root ready to stream.
+enum ValidatedSnapAckKind {
     Committed {
-        /// Originating agent partition ID.
         agent_id: AgentId,
-        /// Single-writer lineage ID carried by the ack.
         lineage_id: LineageId,
-        /// Durably committed pool-local TXG.
         txg: Txg,
-        /// Nonzero send hold ID pinning `root_bp` in the guest.
         hold_id: u64,
-        /// Decoded and layout-validated `ObjSetRoot` block pointer.
         root_bp: BlkPtr,
     },
-    /// Checkpoint tick was skipped because two holds were already active (or
-    /// the pool was clean and already held).
     Skipped {
-        /// Originating agent partition ID.
         agent_id: AgentId,
-        /// Single-writer lineage ID carried by the ack.
         lineage_id: LineageId,
     },
+}
+
+/// Opaque validated `SnapAck` produced strictly by copy-then-validate ingestion.
+///
+/// Inner fields are private so external callers cannot forge committed `txg`,
+/// `hold_id`, `lineage_id`, or `root_bp` values passed into
+/// [`CheckpointStreamer::stream_committed_ack`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedSnapAck(ValidatedSnapAckKind);
+
+impl ValidatedSnapAck {
+    pub(crate) const fn committed(
+        agent_id: AgentId,
+        lineage_id: LineageId,
+        txg: Txg,
+        hold_id: u64,
+        root_bp: BlkPtr,
+    ) -> Self {
+        Self(ValidatedSnapAckKind::Committed {
+            agent_id,
+            lineage_id,
+            txg,
+            hold_id,
+            root_bp,
+        })
+    }
+
+    pub(crate) const fn skipped(agent_id: AgentId, lineage_id: LineageId) -> Self {
+        Self(ValidatedSnapAckKind::Skipped {
+            agent_id,
+            lineage_id,
+        })
+    }
+
+    /// Returns the originating agent partition ID.
+    #[inline]
+    #[must_use]
+    pub const fn agent_id(&self) -> AgentId {
+        match self.0 {
+            ValidatedSnapAckKind::Committed { agent_id, .. }
+            | ValidatedSnapAckKind::Skipped { agent_id, .. } => agent_id,
+        }
+    }
+
+    /// Returns the lineage identifier carried by the acknowledged record.
+    #[inline]
+    #[must_use]
+    pub const fn lineage_id(&self) -> LineageId {
+        match self.0 {
+            ValidatedSnapAckKind::Committed { lineage_id, .. }
+            | ValidatedSnapAckKind::Skipped { lineage_id, .. } => lineage_id,
+        }
+    }
+
+    /// Returns `true` if the guest acknowledged the tick as `Skipped`.
+    #[inline]
+    #[must_use]
+    pub const fn is_skipped(&self) -> bool {
+        matches!(self.0, ValidatedSnapAckKind::Skipped { .. })
+    }
+
+    /// Returns `true` if the guest acknowledged a committed TXG with a send hold.
+    #[inline]
+    #[must_use]
+    pub const fn is_committed(&self) -> bool {
+        matches!(self.0, ValidatedSnapAckKind::Committed { .. })
+    }
+
+    /// Returns the committed pool-local TXG, or `None` for `Skipped`.
+    #[inline]
+    #[must_use]
+    pub const fn txg(&self) -> Option<Txg> {
+        match self.0 {
+            ValidatedSnapAckKind::Committed { txg, .. } => Some(txg),
+            ValidatedSnapAckKind::Skipped { .. } => None,
+        }
+    }
+
+    /// Returns the nonzero send hold ID, or `None` for `Skipped`.
+    #[inline]
+    #[must_use]
+    pub const fn hold_id(&self) -> Option<u64> {
+        match self.0 {
+            ValidatedSnapAckKind::Committed { hold_id, .. } => Some(hold_id),
+            ValidatedSnapAckKind::Skipped { .. } => None,
+        }
+    }
+
+    /// Returns the validated `ObjSetRoot` block pointer, or `None` for `Skipped`.
+    #[inline]
+    #[must_use]
+    pub const fn root_bp(&self) -> Option<&BlkPtr> {
+        match &self.0 {
+            ValidatedSnapAckKind::Committed { root_bp, .. } => Some(root_bp),
+            ValidatedSnapAckKind::Skipped { .. } => None,
+        }
+    }
 }
 
 /// A single decoded record drained from an agent's `SNAP_CTRL_G2P_RING`.
@@ -364,6 +469,9 @@ pub struct StagedCheckpoint {
     pub stream_byte_len: u64,
     /// Agent restart epoch in which this checkpoint was staged.
     pub epoch: u64,
+    /// Base-record generation in which this checkpoint was staged (bumped on
+    /// rollback, branch switch, or base-invalidating restart).
+    pub base_gen: u64,
     /// `true` if the `SnapRelease(Staged)` record has already been published to
     /// `SNAP_CTRL_P2G_RING`; `false` if it remains queued for retry (e.g., ring full).
     pub release_posted: bool,
@@ -453,16 +561,35 @@ pub enum StreamerError {
     UnknownAgent(AgentId),
     /// `volume_prefix` was empty, contained NUL bytes, or left insufficient key headroom.
     InvalidVolumePrefix,
+    /// Another registered agent already uses the same `volume_prefix`.
+    DuplicateVolumePrefix,
     /// `extent_target_bytes` was zero or exceeded [`PACKFILE_MAX_EXTENT_BYTES`].
     InvalidExtentTargetBytes,
     /// `cache_blocks` was zero.
     InvalidCacheBlocks,
+    /// `max_staged_bytes` was zero.
+    InvalidMaxStagedBytes,
+    /// Total staged ciphertext (packfiles + sealed index) exceeded `max_staged_bytes`.
+    StagingLimitExceeded {
+        /// Configured ceiling in bytes.
+        limit: usize,
+        /// Required bytes when the ceiling was exceeded.
+        required: usize,
+    },
     /// Attempted to confirm a pin for a [`StagedCheckpoint`] from a stale restart epoch.
     StaleEpoch {
         /// Epoch recorded when the checkpoint was staged.
         staged_epoch: u64,
         /// Agent's current restart epoch.
         current_epoch: u64,
+    },
+    /// Attempted to confirm a pin for a [`StagedCheckpoint`] from a stale base generation
+    /// (e.g., after rollback, branch switch, or base-invalidating restart).
+    StaleBaseGeneration {
+        /// Base generation recorded when the checkpoint was staged.
+        staged_base_gen: u64,
+        /// Agent's current base generation.
+        current_base_gen: u64,
     },
     /// `SnapCommitAckNotice::validate` rejected the notice (partition 0 or nonzero reserved).
     InvalidNotice,
@@ -543,16 +670,33 @@ impl fmt::Display for StreamerError {
             Self::DuplicateAgent(id) => write!(f, "agent already registered: {}", id.0),
             Self::UnknownAgent(id) => write!(f, "unknown agent: {}", id.0),
             Self::InvalidVolumePrefix => f.write_str("invalid volume object-key prefix"),
+            Self::DuplicateVolumePrefix => {
+                f.write_str("volume object-key prefix already registered to another agent")
+            }
             Self::InvalidExtentTargetBytes => {
                 f.write_str("extent_target_bytes must be in 1..=PACKFILE_MAX_EXTENT_BYTES")
             }
             Self::InvalidCacheBlocks => f.write_str("cache_blocks must be greater than zero"),
+            Self::InvalidMaxStagedBytes => {
+                f.write_str("max_staged_bytes must be greater than zero")
+            }
+            Self::StagingLimitExceeded { limit, required } => write!(
+                f,
+                "staged checkpoint ciphertext exceeded limit: required={required}, limit={limit}"
+            ),
             Self::StaleEpoch {
                 staged_epoch,
                 current_epoch,
             } => write!(
                 f,
                 "stale checkpoint epoch: staged={staged_epoch}, current={current_epoch}"
+            ),
+            Self::StaleBaseGeneration {
+                staged_base_gen,
+                current_base_gen,
+            } => write!(
+                f,
+                "stale base generation: staged={staged_base_gen}, current={current_base_gen}"
             ),
             Self::InvalidNotice => f.write_str("invalid SnapCommitAckNotice"),
             Self::NoticeAgentMismatch { expected, actual } => write!(
@@ -635,13 +779,13 @@ struct InFlightSend {
     root_bp: BlkPtr,
     mode: SendMode,
     epoch: u64,
-    revoked: Option<SnapRevokeReason>,
 }
 
 #[derive(Clone, Debug)]
 struct AgentStreamState {
     config: AgentStreamConfig,
-    /// Durable fast-path base record (preserved across same-lineage restarts).
+    /// In-memory fast-path base record (preserved across same-lineage guest
+    /// restarts; callers persist/rebuild across Partition 0 restarts).
     base_state: AgentBaseState,
     /// Sender-local root `BlkPtr` corresponding to `base_state.current()`.
     base_root_bp: Option<BlkPtr>,
@@ -649,6 +793,9 @@ struct AgentStreamState {
     base_invalidated_by_restart: bool,
     /// Ephemeral restart epoch incremented on every guest restart.
     epoch: u64,
+    /// Base-record generation incremented on rollback, branch switch, or
+    /// base-invalidating restart to reject late stale `confirm_staged_pin` calls.
+    base_gen: u64,
     /// Ephemeral consumer cursor for `SNAP_CTRL_G2P_RING`.
     g2p_tail: u32,
     /// Ephemeral producer cursor shadow for `SNAP_CTRL_P2G_RING`.
@@ -657,7 +804,8 @@ struct AgentStreamState {
     last_ack_txg: Option<Txg>,
     /// Highest committed `hold_id` accepted in the current epoch.
     last_acked_hold_id: Option<u64>,
-    /// Bounded FIFO + set of hold IDs revoked in the current epoch.
+    /// Bounded FIFO + set of the most recent `MAX_TRACKED_REVOKED_HOLDS` hold
+    /// IDs revoked in the current epoch.
     revoked_holds_order: VecDeque<u64>,
     revoked_holds_set: BTreeSet<u64>,
     /// Currently executing send for this agent, if any.
@@ -666,9 +814,6 @@ struct AgentStreamState {
     pending_releases: VecDeque<SnapRelease>,
     /// Set if a `P2G` head update succeeded but `EV_SNAP_DOORBELL` injection failed.
     doorbell_pending: bool,
-    /// Monotonic checkpoint sequence used strictly to give each staged
-    /// checkpoint disjoint object-store keys.
-    next_ckpt_seq: u64,
 }
 
 impl AgentStreamState {
@@ -680,6 +825,7 @@ impl AgentStreamState {
             base_root_bp: None,
             base_invalidated_by_restart: false,
             epoch: 0,
+            base_gen: 0,
             g2p_tail: 0,
             p2g_head: 0,
             last_ack_txg: None,
@@ -689,7 +835,6 @@ impl AgentStreamState {
             in_flight: None,
             pending_releases: VecDeque::new(),
             doorbell_pending: false,
-            next_ckpt_seq: 0,
         }
     }
 
@@ -779,6 +924,13 @@ impl CheckpointStreamer {
         if self.agents.contains_key(&agent_id) {
             return Err(StreamerError::DuplicateAgent(agent_id));
         }
+        if self
+            .agents
+            .values()
+            .any(|existing| existing.config.volume_prefix == config.volume_prefix)
+        {
+            return Err(StreamerError::DuplicateVolumePrefix);
+        }
         self.agents.insert(agent_id, AgentStreamState::new(config));
         Ok(())
     }
@@ -842,19 +994,27 @@ impl CheckpointStreamer {
 
     /// Convenience helper confirming a pin directly from a [`StagedCheckpoint`].
     ///
-    /// Rejects stale checkpoints staged in an earlier guest-restart epoch with
-    /// [`StreamerError::StaleEpoch`] without clearing `base_invalidated_by_restart`
-    /// or mutating the active [`BaseRecord`].
+    /// Rejects stale checkpoints staged in an earlier guest-restart epoch
+    /// ([`StreamerError::StaleEpoch`]) or earlier base generation after a
+    /// rollback, branch switch, or base-invalidating restart
+    /// ([`StreamerError::StaleBaseGeneration`]), without clearing
+    /// `base_invalidated_by_restart` or mutating the active [`BaseRecord`].
     pub fn confirm_staged_pin(
         &mut self,
         staged: &StagedCheckpoint,
         manifest_id: ManifestId,
     ) -> Result<(), StreamerError> {
-        let current_epoch = self.agent(staged.agent_id)?.epoch;
-        if staged.epoch != current_epoch {
+        let state = self.agent(staged.agent_id)?;
+        if staged.epoch != state.epoch {
             return Err(StreamerError::StaleEpoch {
                 staged_epoch: staged.epoch,
-                current_epoch,
+                current_epoch: state.epoch,
+            });
+        }
+        if staged.base_gen != state.base_gen {
+            return Err(StreamerError::StaleBaseGeneration {
+                staged_base_gen: staged.base_gen,
+                current_base_gen: state.base_gen,
             });
         }
         self.confirm_pin(
@@ -893,6 +1053,7 @@ impl CheckpointStreamer {
         state.base_state.clear_on_rollback();
         state.base_root_bp = None;
         state.base_invalidated_by_restart = false;
+        state.base_gen = state.base_gen.wrapping_add(1);
         Ok(())
     }
 
@@ -907,6 +1068,7 @@ impl CheckpointStreamer {
         state.config.lineage_id = new_lineage;
         state.base_root_bp = None;
         state.base_invalidated_by_restart = false;
+        state.base_gen = state.base_gen.wrapping_add(1);
         Ok(())
     }
 
@@ -1111,49 +1273,37 @@ impl CheckpointStreamer {
         I: EventInjector,
     {
         let ack = self.consume_snap_ack_notice(agent_id, notice, arena)?;
-        match ack {
-            ValidatedSnapAck::Skipped { .. } => Ok(None),
-            ValidatedSnapAck::Committed {
-                lineage_id,
-                txg,
-                hold_id,
-                root_bp,
-                ..
-            } => {
-                let staged = self.stream_committed_ack(
-                    agent_id,
-                    lineage_id,
-                    txg,
-                    hold_id,
-                    root_bp,
-                    arena,
-                    volume,
-                    tenant_dek,
-                    rng,
-                    injector,
-                    || None,
-                )?;
-                Ok(Some(staged))
-            }
+        if ack.is_skipped() {
+            return Ok(None);
         }
+        let staged = self.stream_committed_ack(
+            agent_id,
+            &ack,
+            arena,
+            volume,
+            tenant_dek,
+            rng,
+            injector,
+            || None,
+        )?;
+        Ok(Some(staged))
     }
 
-    /// Streams an already-validated committed `SnapAck` into `CK04` packfiles
-    /// and a sealed [`PackIndex`], guaranteeing `SnapRelease` enqueue/posting on
-    /// completion, revocation, or error.
+    /// Streams an already-validated committed [`ValidatedSnapAck`] into `CK04`
+    /// packfiles and a sealed [`PackIndex`], guaranteeing `SnapRelease`
+    /// enqueue/posting on completion, revocation, or error.
     ///
-    /// `cancel_poll` is invoked between emitted stream records and can return
+    /// Takes `&ValidatedSnapAck` (whose fields are private) so callers cannot
+    /// forge `txg`, `hold_id`, `lineage_id`, or `root_bp`. `cancel_poll` is
+    /// invoked between emitted stream records and can return
     /// [`CancelSignal::Revoke`] or [`CancelSignal::Restart`] to abort mid-stream
-    /// (in addition to polling `SNAP_CTRL_G2P_RING` for live `SnapRevoke`
+    /// (in addition to peeking `SNAP_CTRL_G2P_RING` for live `SnapRevoke`
     /// records via `arena`).
     #[allow(clippy::too_many_arguments)]
     pub fn stream_committed_ack<R, E, I, C>(
         &mut self,
         agent_id: AgentId,
-        lineage_id: LineageId,
-        txg: Txg,
-        hold_id: u64,
-        root_bp: BlkPtr,
+        ack: &ValidatedSnapAck,
         arena: &impl UntypedSliceOps,
         volume: R,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
@@ -1167,9 +1317,34 @@ impl CheckpointStreamer {
         I: EventInjector,
         C: FnMut() -> Option<CancelSignal>,
     {
+        if ack.agent_id() != agent_id {
+            return Err(StreamerError::NoticeAgentMismatch {
+                expected: agent_id,
+                actual: ack.agent_id(),
+            });
+        }
+        let (lineage_id, txg, hold_id, root_bp) = match ack.0 {
+            ValidatedSnapAckKind::Committed {
+                lineage_id,
+                txg,
+                hold_id,
+                root_bp,
+                ..
+            } => (lineage_id, txg, hold_id, root_bp),
+            ValidatedSnapAckKind::Skipped { .. } => {
+                return Err(StreamerError::InvalidCommittedAck);
+            }
+        };
+
         let (mode, fallback_reason) = self.choose_send_mode(agent_id, lineage_id, &root_bp)?;
-        let (config, base_state, base_root_bp, epoch) = {
+        let (config, base_state, base_root_bp, epoch, base_gen) = {
             let state = self.agent(agent_id)?;
+            if lineage_id != state.config.lineage_id {
+                return Err(StreamerError::LineageMismatch {
+                    expected: state.config.lineage_id,
+                    actual: lineage_id,
+                });
+            }
             if state.in_flight.is_some() {
                 return Err(StreamerError::SendAlreadyInFlight(agent_id));
             }
@@ -1185,6 +1360,7 @@ impl CheckpointStreamer {
                 state.base_state,
                 state.base_root_bp,
                 state.epoch,
+                state.base_gen,
             )
         };
 
@@ -1193,33 +1369,29 @@ impl CheckpointStreamer {
         let mut cache =
             BlockCache::new(config.cache_blocks).map_err(|_| StreamerError::InvalidCacheBlocks)?;
 
-        let ckpt_seq = {
+        {
             let state = self.agent_mut(agent_id)?;
             if state.in_flight.is_some() {
                 return Err(StreamerError::SendAlreadyInFlight(agent_id));
             }
-            let seq = state.next_ckpt_seq;
-            state.next_ckpt_seq = seq.wrapping_add(1);
             state.in_flight = Some(InFlightSend {
                 hold_id,
                 txg,
                 root_bp,
                 mode,
                 epoch,
-                revoked: None,
             });
-            seq
-        };
+        }
 
         // Run the streaming send against a strictly read-only BlockIo adapter.
         let mut ro_io = ReadOnlyBlockIo(volume);
-        let ckpt_prefix = format!("{}/ckpt-{:08}", config.volume_prefix, ckpt_seq);
         let mut sink = PackfileStreamSink::new(
             config.tenant_id.clone(),
             tenant_dek,
             rng,
-            &ckpt_prefix,
+            &config.volume_prefix,
             config.extent_target_bytes,
+            config.max_staged_bytes,
             config.try_lz4,
             || {
                 if let Some(sig) = cancel_poll() {
@@ -1260,14 +1432,20 @@ impl CheckpointStreamer {
 
         // Finalize packfiles + sealed index only if the send completed cleanly.
         let outcome = match send_res {
-            Ok(summary) => sink.finalize(summary).map_err(StreamerError::Packfile),
+            Ok(summary) => sink.finalize(summary),
             Err(err) => Err(err),
         };
 
-        // Always drop `sink` before returning on error so partial packfile
-        // writers and keys are zeroized and never published.
-        let (result, release_outcome_opt) = match outcome {
+        // Clear `in_flight` on non-restart exits and drop `sink` before
+        // returning on error so partial packfile writers and keys are zeroized
+        // and never published. On `Restarted`, `handle_guest_restart` takes
+        // `in_flight` itself so `sends_aborted_restart` and `cancelled_hold_id`
+        // are recorded accurately.
+        let (final_result, final_release) = match outcome {
             Ok(bundle) => {
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.in_flight = None;
+                }
                 match mode {
                     SendMode::Full => {
                         self.metrics.full_sends = self.metrics.full_sends.saturating_add(1);
@@ -1288,6 +1466,7 @@ impl CheckpointStreamer {
                     self.metrics.sends_aborted_revoke.saturating_add(1);
                 self.metrics.revokes_accepted = self.metrics.revokes_accepted.saturating_add(1);
                 if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.in_flight = None;
                     let _ = state.record_revoked_hold(hold_id);
                 }
                 (
@@ -1297,34 +1476,18 @@ impl CheckpointStreamer {
             }
             Err(StreamerError::Restarted { .. }) => {
                 // Guest restarted mid-stream: abort cleanly, reset ephemeral
-                // state (preserving durable pinned BaseRecord), and do NOT post
+                // state (preserving in-memory pinned BaseRecord), and do NOT post
                 // a stale pre-restart SnapRelease into the new guest's ring.
                 let _ = self.handle_guest_restart(agent_id, false);
                 return Err(StreamerError::Restarted { agent_id, hold_id });
             }
             Err(err) => {
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.in_flight = None;
+                }
                 self.metrics.sends_failed_error = self.metrics.sends_failed_error.saturating_add(1);
                 (Err(err), Some(SnapReleaseOutcome::Error))
             }
-        };
-
-        // Check whether an external SnapRevoke arrived while we were finalizing.
-        let external_revoke = self
-            .agents
-            .get_mut(&agent_id)
-            .and_then(|s| s.in_flight.take())
-            .and_then(|f| f.revoked);
-
-        let (final_result, final_release) = match external_revoke {
-            Some(reason) if !matches!(result, Err(StreamerError::Revoked { .. })) => {
-                self.metrics.sends_aborted_revoke =
-                    self.metrics.sends_aborted_revoke.saturating_add(1);
-                (
-                    Err(StreamerError::Revoked { hold_id, reason }),
-                    Some(SnapReleaseOutcome::Cancelled),
-                )
-            }
-            _ => (result, release_outcome_opt),
         };
 
         let mut release_posted = false;
@@ -1366,6 +1529,7 @@ impl CheckpointStreamer {
             index_bytes: bundle.index_bytes,
             stream_byte_len: bundle.stream_byte_len,
             epoch,
+            base_gen,
             release_posted,
         })
     }
@@ -1499,6 +1663,7 @@ impl CheckpointStreamer {
             state.base_state.clear_on_rollback();
             state.base_root_bp = None;
             state.base_invalidated_by_restart = true;
+            state.base_gen = state.base_gen.wrapping_add(1);
         }
 
         let base_preserved = !invalidate_base && state.base_state.current().is_some();
@@ -1536,10 +1701,7 @@ impl CheckpointStreamer {
         match ack.status {
             SnapAckStatus::Skipped => {
                 self.metrics.acks_skipped = self.metrics.acks_skipped.saturating_add(1);
-                Ok(ValidatedSnapAck::Skipped {
-                    agent_id,
-                    lineage_id: ack.lineage_id,
-                })
+                Ok(ValidatedSnapAck::skipped(agent_id, ack.lineage_id))
             }
             SnapAckStatus::Committed => {
                 if ack.txg == 0 || ack.hold_id == 0 {
@@ -1580,13 +1742,13 @@ impl CheckpointStreamer {
                 state.last_ack_txg = Some(txg);
                 state.last_acked_hold_id = Some(ack.hold_id);
                 self.metrics.acks_accepted = self.metrics.acks_accepted.saturating_add(1);
-                Ok(ValidatedSnapAck::Committed {
+                Ok(ValidatedSnapAck::committed(
                     agent_id,
-                    lineage_id: ack.lineage_id,
+                    ack.lineage_id,
                     txg,
-                    hold_id: ack.hold_id,
+                    ack.hold_id,
                     root_bp,
-                })
+                ))
             }
         }
     }
@@ -1619,11 +1781,6 @@ impl CheckpointStreamer {
         }
 
         let newly_recorded = state.record_revoked_hold(revoke.hold_id);
-        if let Some(in_flight) = state.in_flight.as_mut() {
-            if in_flight.hold_id == revoke.hold_id {
-                in_flight.revoked = Some(revoke.reason);
-            }
-        }
 
         // Reconcile release state idempotently for revocations not attached to
         // an actively executing send (which posts Cancelled upon unwinding).
@@ -1700,6 +1857,16 @@ struct FinalizedStreamBundle {
     stream_byte_len: u64,
 }
 
+fn format_hex16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
 /// Streaming [`StreamSink`] that batches canonical `snapfs-core` records into
 /// `CK04` encrypted packfiles and builds a sealed [`PackIndex`].
 struct PackfileStreamSink<'a, E: EntropySource + ?Sized, F> {
@@ -1708,10 +1875,11 @@ struct PackfileStreamSink<'a, E: EntropySource + ?Sized, F> {
     rng: &'a mut E,
     volume_prefix: &'a str,
     extent_target_bytes: usize,
+    max_staged_bytes: usize,
+    staged_ciphertext_bytes: usize,
     try_lz4: bool,
     extent_buf: Vec<u8>,
     extent_seq: u32,
-    pack_seq: u32,
     writer: Option<PackfileWriter>,
     current_pack_extents: Vec<(ExtentKey, WrittenExtent)>,
     index: PackIndex,
@@ -1723,12 +1891,14 @@ struct PackfileStreamSink<'a, E: EntropySource + ?Sized, F> {
 impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
     PackfileStreamSink<'a, E, F>
 {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tenant_id: TenantId,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
         rng: &'a mut E,
         volume_prefix: &'a str,
         extent_target_bytes: usize,
+        max_staged_bytes: usize,
         try_lz4: bool,
         cancel_check: F,
     ) -> Self {
@@ -1739,10 +1909,11 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
             rng,
             volume_prefix,
             extent_target_bytes,
+            max_staged_bytes,
+            staged_ciphertext_bytes: 0,
             try_lz4,
             extent_buf: Vec::with_capacity(extent_target_bytes.min(128 * 1024)),
             extent_seq: 0,
-            pack_seq: 0,
             writer: None,
             current_pack_extents: Vec::new(),
             index,
@@ -1750,6 +1921,22 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
             stream_byte_len: 0,
             cancel_check,
         }
+    }
+
+    fn check_staged_limit(&self, additional: usize) -> Result<usize, StreamerError> {
+        let required = self.staged_ciphertext_bytes.checked_add(additional).ok_or(
+            StreamerError::StagingLimitExceeded {
+                limit: self.max_staged_bytes,
+                required: usize::MAX,
+            },
+        )?;
+        if required > self.max_staged_bytes {
+            return Err(StreamerError::StagingLimitExceeded {
+                limit: self.max_staged_bytes,
+                required,
+            });
+        }
+        Ok(required)
     }
 
     fn check_cancelled(&mut self) -> Result<(), StreamerError> {
@@ -1773,16 +1960,17 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
         Ok(self.writer.as_mut().expect("writer just initialized"))
     }
 
-    fn seal_current_pack(&mut self) -> Result<(), PackfileError> {
+    fn seal_current_pack(&mut self) -> Result<(), StreamerError> {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
         let sealed = writer.finish()?;
-        let pack_key = format!("{}/pack-{:08}", self.volume_prefix, self.pack_seq);
-        self.pack_seq = self
-            .pack_seq
-            .checked_add(1)
-            .ok_or(PackfileError::IntegerOverflow)?;
+        let new_total = self.check_staged_limit(sealed.bytes.len())?;
+        let pack_key = format!(
+            "{}/pack-{}",
+            self.volume_prefix,
+            format_hex16(sealed.pack_id.as_bytes())
+        );
         let index_pack = sealed.index_pack(pack_key)?;
         let object_ref = index_pack.object_ref.clone();
         self.index.add_pack(index_pack)?;
@@ -1791,6 +1979,7 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
             self.index.add_written_extent(ext_key, &written)?;
         }
 
+        self.staged_ciphertext_bytes = new_total;
         self.packs.push(StagedPack {
             pack_id: sealed.pack_id,
             object_ref,
@@ -1802,7 +1991,7 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
         Ok(())
     }
 
-    fn flush_extent(&mut self) -> Result<(), PackfileError> {
+    fn flush_extent(&mut self) -> Result<(), StreamerError> {
         if self.extent_buf.is_empty() {
             return Ok(());
         }
@@ -1829,8 +2018,15 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
                     .expect("writer initialized")
                     .append_extent_with_compression(self.extent_buf.as_slice(), try_lz4)?
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(StreamerError::Packfile(err)),
         };
+
+        let open_wire_len = self
+            .writer
+            .as_ref()
+            .expect("writer initialized")
+            .current_wire_len();
+        self.check_staged_limit(open_wire_len)?;
 
         self.current_pack_extents.push((ext_key, written));
         self.stream_byte_len = self
@@ -1842,14 +2038,26 @@ impl<'a, E: EntropySource + ?Sized, F: FnMut() -> Option<CancelSignal>>
         Ok(())
     }
 
-    fn finalize(mut self, summary: SendSummary) -> Result<FinalizedStreamBundle, PackfileError> {
+    fn finalize(mut self, summary: SendSummary) -> Result<FinalizedStreamBundle, StreamerError> {
         self.flush_extent()?;
         self.seal_current_pack()?;
 
-        let index_key = format!("{}/index", self.volume_prefix);
-        let (index_bytes, index_id, index_ref) =
-            self.index
-                .encode_sealed_with_ref(&self.tenant_dek, self.rng, index_key)?;
+        let (index_bytes, index_id) = self.index.encode_sealed(&self.tenant_dek, self.rng)?;
+        let _new_total = self.check_staged_limit(index_bytes.len())?;
+        let index_key = format!(
+            "{}/index-{}",
+            self.volume_prefix,
+            format_hex16(index_id.as_bytes())
+        );
+        let len = u64::try_from(index_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+        let index_ref = ObjectRef {
+            key: index_key,
+            len,
+            blake3_256: *blake3::hash(&index_bytes).as_bytes(),
+        };
+        index_ref
+            .validate()
+            .map_err(|_| PackfileError::InvalidObjectRef)?;
 
         Ok(FinalizedStreamBundle {
             summary,
@@ -1917,12 +2125,6 @@ pub fn is_g2p_ring_full(arena: &impl UntypedSliceOps) -> Result<bool, StreamerEr
         .load_u32_acquire(SNAP_CTRL_G2P_RING.offset + RING_HEADER_TAIL_OFFSET)
         .map_err(StreamerError::Arena)?;
     Ok(g2p_ring_is_full(head, tail))
-}
-
-/// Convenience helper returning the `volume_prefix` string for an agent/checkpoint slot.
-#[inline]
-pub fn default_volume_prefix(tenant_id: &TenantId, agent_id: AgentId, seq: u64) -> String {
-    format!("{}/agent-{}/ckpt-{}", tenant_id.as_str(), agent_id.0, seq)
 }
 
 #[cfg(test)]
@@ -2240,14 +2442,9 @@ mod tests {
             .consume_snap_ack_notice(agent, &notice, &flip)
             .unwrap();
         assert_eq!(flip.reads.get(), 1);
-        assert!(matches!(
-            parsed,
-            ValidatedSnapAck::Committed {
-                txg,
-                hold_id: 10,
-                ..
-            } if txg == Txg::new(5)
-        ));
+        assert!(parsed.is_committed());
+        assert_eq!(parsed.txg(), Some(Txg::new(5)));
+        assert_eq!(parsed.hold_id(), Some(10));
 
         // Re-write valid ack so we can test validation rejections cleanly.
         write_g2p_ack(arena, 0, &ack);
@@ -2381,10 +2578,25 @@ mod tests {
                 },
                 arena
             ),
-            Ok(ValidatedSnapAck::Skipped {
-                agent_id: agent,
-                lineage_id: lineage
-            })
+            Ok(ValidatedSnapAck::skipped(agent, lineage))
+        );
+
+        // M9: root_bp.birth_txg > ack.txg must be rejected.
+        let mut future_bp = valid_bp;
+        future_bp.birth_txg = Txg::new(9);
+        let future_ack = SnapAck::committed(lineage, 6, 14, future_bp.to_bytes().unwrap());
+        let off_future = write_g2p_ack(arena, 9, &future_ack);
+        assert_eq!(
+            streamer.consume_snap_ack_notice(
+                agent,
+                &SnapCommitAckNotice {
+                    partition_id: 1,
+                    reserved: 0,
+                    ack_dma_off: off_future
+                },
+                arena
+            ),
+            Err(StreamerError::RootBlkPtrOutOfBounds)
         );
 
         // Single-fetch SnapRevoke check + nonzero trailing pad rejection.
@@ -2758,24 +2970,13 @@ mod tests {
                 &arena,
             )
             .unwrap();
-        let ValidatedSnapAck::Committed {
-            txg,
-            hold_id: hid,
-            root_bp,
-            ..
-        } = parsed
-        else {
-            panic!("expected committed ack");
-        };
+        assert!(parsed.is_committed());
 
         let record_calls = RefCell::new(0usize);
         let mut injector = P0FrameEventInjector(&mut frame);
         let res = streamer.stream_committed_ack(
             agent,
-            lineage,
-            txg,
-            hid,
-            root_bp,
+            &parsed,
             &arena,
             BlockIoReader(fs.io_mut()),
             &dek,
@@ -2873,14 +3074,32 @@ mod tests {
         )
         .unwrap();
 
+        // Pre-queue a stale release before mid-stream restart and verify it is NOT written to P2G.
+        let stale_rel = SnapRelease {
+            outcome: SnapReleaseOutcome::Cancelled,
+            hold_id: 999,
+        };
+        streamer
+            .agent_mut(agent)
+            .unwrap()
+            .enqueue_release(stale_rel)
+            .unwrap();
+        let p2g_head_before = arena
+            .load_u32_acquire(SNAP_CTRL_P2G_RING.offset + RING_HEADER_HEAD_OFFSET)
+            .unwrap();
+
         // Simulate a mid-stream restart signal during send.
-        let mut injector = P0FrameEventInjector(&mut frame);
-        let res = streamer.stream_committed_ack(
+        let restart_ack = ValidatedSnapAck::committed(
             agent,
             lineage,
             staged1.local_txg,
             hold1 + 10,
             staged1.root_bp,
+        );
+        let mut injector = P0FrameEventInjector(&mut frame);
+        let res = streamer.stream_committed_ack(
+            agent,
+            &restart_ack,
             &arena,
             BlockIoReader(fs.io_mut()),
             &dek,
@@ -2896,6 +3115,14 @@ mod tests {
             })
         );
         assert_eq!(streamer.agent_epoch(agent).unwrap(), 1);
+        assert_eq!(streamer.pending_release_count(agent).unwrap(), 0);
+        // M3/M25: P2G ring head and contents stay untouched by stale pre-restart releases.
+        assert_eq!(
+            arena
+                .load_u32_acquire(SNAP_CTRL_P2G_RING.offset + RING_HEADER_HEAD_OFFSET)
+                .unwrap(),
+            p2g_head_before
+        );
         assert_eq!(streamer.metrics().sends_aborted_restart, 1);
         assert_eq!(streamer.metrics().guest_restarts, 1);
         // Durable pinned BaseRecord preserved across same-lineage restart.
@@ -3074,10 +3301,7 @@ mod tests {
         let events = streamer.poll_g2p_ring(agent, arena).unwrap();
         assert_eq!(events.len(), 3);
         assert!(matches!(events[0], G2pEvent::RejectedSlot(_)));
-        assert!(matches!(
-            events[1],
-            G2pEvent::Ack(ValidatedSnapAck::Skipped { .. })
-        ));
+        assert!(matches!(events[1], G2pEvent::Ack(ack) if ack.is_skipped()));
         assert!(matches!(
             events[2],
             G2pEvent::Revoke {
@@ -3295,16 +3519,15 @@ mod tests {
         let arena = frame.agent_arena(1).unwrap().clone();
         let mut inj = P0FrameEventInjector(&mut frame);
 
+        let parsed_ack = ValidatedSnapAck::committed(agent, lineage, txg, hold_id, root_bp);
+
         // Mutating cache_blocks = 0 post-registration fails cleanly without setting in_flight.
         let mut streamer = make_streamer(agent, "tenant-c0", lineage, layout);
         streamer.agent_mut(agent).unwrap().config.cache_blocks = 0;
         assert_eq!(
             streamer.stream_committed_ack(
                 agent,
-                lineage,
-                txg,
-                hold_id,
-                root_bp,
+                &parsed_ack,
                 &arena,
                 BlockIoReader(fs.io_mut()),
                 &dek,
@@ -3331,10 +3554,7 @@ mod tests {
         assert_eq!(
             streamer.stream_committed_ack(
                 agent,
-                lineage,
-                txg,
-                hold_id,
-                root_bp,
+                &parsed_ack,
                 &arena,
                 BlockIoReader(fs.io_mut()),
                 &dek,
@@ -3374,7 +3594,6 @@ mod tests {
             root_bp,
             mode: SendMode::Full,
             epoch: 0,
-            revoked: None,
         });
         assert_eq!(
             streamer.apply_snap_revoke(
@@ -3399,6 +3618,7 @@ mod tests {
             &mut rng,
             "tenant-z/ckpt-0",
             PACKFILE_MAX_EXTENT_BYTES,
+            DEFAULT_MAX_STAGED_BYTES,
             true,
             || None,
         );
@@ -3499,6 +3719,364 @@ mod tests {
                 SendMode::Full,
                 Some(FallbackReason::BaseInvalidatedByRestart)
             )
+        );
+    }
+
+    #[test]
+    fn duplicate_volume_prefix_rejected_and_two_fresh_streamers_produce_distinct_keys() {
+        let layout = test_layout(128);
+        let lineage = [0x44; 16];
+        let agent1 = AgentId(1);
+        let agent2 = AgentId(2);
+        let dek = [0x52u8; PACKFILE_DEK_LEN];
+
+        let mut s1 = CheckpointStreamer::new();
+        let cfg1 = AgentStreamConfig::new(
+            agent1,
+            TenantId::new("tenant-k").unwrap(),
+            lineage,
+            layout,
+            "tenant-k/shared",
+        )
+        .unwrap();
+        s1.register_agent(cfg1.clone()).unwrap();
+
+        let cfg_dup = AgentStreamConfig::new(
+            agent2,
+            TenantId::new("tenant-k").unwrap(),
+            lineage,
+            layout,
+            "tenant-k/shared",
+        )
+        .unwrap();
+        assert_eq!(
+            s1.register_agent(cfg_dup),
+            Err(StreamerError::DuplicateVolumePrefix)
+        );
+
+        // Two fresh streamers (simulating a Partition 0 restart) with identical
+        // config must emit distinct pack and index object keys.
+        let mut s2 = CheckpointStreamer::new();
+        s2.register_agent(cfg1).unwrap();
+
+        let (mut fs, mut step, _file) = setup_fs_with_file(layout, lineage, b"restart key test");
+        let CheckpointAck::Committed { ack, .. } = fs
+            .checkpoint_for_send_with_step(&mut step, 100, true)
+            .unwrap()
+        else {
+            panic!("expected committed ack");
+        };
+
+        let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
+        let arena = frame.agent_arena(1).unwrap().clone();
+        let off = write_g2p_ack(&arena, 0, &ack);
+        let mut inj = P0FrameEventInjector(&mut frame);
+
+        let mut rng1 = SeqRng::new(101);
+        let staged1 = s1
+            .stream_checkpoint_from_notice(
+                agent1,
+                &SnapCommitAckNotice {
+                    partition_id: 1,
+                    reserved: 0,
+                    ack_dma_off: off,
+                },
+                &arena,
+                BlockIoReader(fs.io_mut()),
+                &dek,
+                &mut rng1,
+                &mut inj,
+            )
+            .unwrap()
+            .unwrap();
+
+        let mut rng2 = SeqRng::new(202);
+        let staged2 = s2
+            .stream_checkpoint_from_notice(
+                agent1,
+                &SnapCommitAckNotice {
+                    partition_id: 1,
+                    reserved: 0,
+                    ack_dma_off: off,
+                },
+                &arena,
+                BlockIoReader(fs.io_mut()),
+                &dek,
+                &mut rng2,
+                &mut inj,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(staged1.packs[0].pack_id, staged2.packs[0].pack_id);
+        assert_ne!(
+            staged1.packs[0].object_ref.key,
+            staged2.packs[0].object_ref.key
+        );
+        assert_ne!(staged1.index_id, staged2.index_id);
+        assert_ne!(staged1.index_ref.key, staged2.index_ref.key);
+    }
+
+    #[test]
+    fn confirm_staged_pin_rejects_stale_base_gen_after_rollback_and_branch_switch() {
+        let layout = test_layout(128);
+        let lin_a = [0x61; 16];
+        let lin_b = [0x62; 16];
+        let agent = AgentId(1);
+        let dek = [0x63u8; PACKFILE_DEK_LEN];
+        let mut rng = SeqRng::new(66);
+
+        let (mut fs, mut step, _file) = setup_fs_with_file(layout, lin_a, b"rollback pin test");
+        let CheckpointAck::Committed { ack, .. } = fs
+            .checkpoint_for_send_with_step(&mut step, 100, true)
+            .unwrap()
+        else {
+            panic!("expected committed ack");
+        };
+
+        let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
+        let arena = frame.agent_arena(1).unwrap().clone();
+        let off = write_g2p_ack(&arena, 0, &ack);
+        let mut streamer = make_streamer(agent, "tenant-bg", lin_a, layout);
+        let mut inj = P0FrameEventInjector(&mut frame);
+
+        let staged = streamer
+            .stream_checkpoint_from_notice(
+                agent,
+                &SnapCommitAckNotice {
+                    partition_id: 1,
+                    reserved: 0,
+                    ack_dma_off: off,
+                },
+                &arena,
+                BlockIoReader(fs.io_mut()),
+                &dek,
+                &mut rng,
+                &mut inj,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.base_gen, 0);
+
+        // Rollback bumps base_gen -> late confirm_staged_pin must fail.
+        streamer.clear_base_on_rollback(agent).unwrap();
+        let m1 = ManifestId::from_bytes([0xC1; 32]);
+        assert_eq!(
+            streamer.confirm_staged_pin(&staged, m1),
+            Err(StreamerError::StaleBaseGeneration {
+                staged_base_gen: 0,
+                current_base_gen: 1
+            })
+        );
+        assert!(streamer.base_record(agent).unwrap().is_none());
+
+        // Branch switch also bumps base_gen.
+        streamer.clear_base_on_branch_switch(agent, lin_b).unwrap();
+        assert_eq!(
+            streamer.confirm_staged_pin(&staged, m1),
+            Err(StreamerError::StaleBaseGeneration {
+                staged_base_gen: 0,
+                current_base_gen: 2
+            })
+        );
+        assert!(streamer.base_record(agent).unwrap().is_none());
+    }
+
+    #[test]
+    fn max_staged_bytes_exceeded_fails_closed_with_error_snap_release() {
+        let layout = test_layout(128);
+        let lineage = [0x71; 16];
+        let agent = AgentId(1);
+        let dek = [0x72u8; PACKFILE_DEK_LEN];
+        let mut rng = SeqRng::new(71);
+
+        let (mut fs, mut step, _file) = setup_fs_with_file(layout, lineage, b"size cap payload");
+        let CheckpointAck::Committed { ack, hold_id, .. } = fs
+            .checkpoint_for_send_with_step(&mut step, 100, true)
+            .unwrap()
+        else {
+            panic!("expected committed ack");
+        };
+
+        let mut cfg = AgentStreamConfig::new(
+            agent,
+            TenantId::new("tenant-cap").unwrap(),
+            lineage,
+            layout,
+            "tenant-cap/a1",
+        )
+        .unwrap();
+        cfg.max_staged_bytes = 0;
+        assert_eq!(cfg.validate(), Err(StreamerError::InvalidMaxStagedBytes));
+
+        cfg.max_staged_bytes = 64;
+        let mut streamer = CheckpointStreamer::new();
+        streamer.register_agent(cfg).unwrap();
+
+        let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
+        let arena = frame.agent_arena(1).unwrap().clone();
+        let off = write_g2p_ack(&arena, 0, &ack);
+        let mut inj = P0FrameEventInjector(&mut frame);
+
+        let res = streamer.stream_checkpoint_from_notice(
+            agent,
+            &SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: off,
+            },
+            &arena,
+            BlockIoReader(fs.io_mut()),
+            &dek,
+            &mut rng,
+            &mut inj,
+        );
+        assert!(matches!(
+            res,
+            Err(StreamerError::StagingLimitExceeded { limit: 64, .. })
+        ));
+        assert!(!streamer.has_in_flight(agent).unwrap());
+        assert_eq!(streamer.metrics().sends_failed_error, 1);
+        assert_eq!(
+            read_p2g_release(&arena, 0),
+            SnapRelease {
+                outcome: SnapReleaseOutcome::Error,
+                hold_id
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_snap_revoke_does_not_reenqueue_cancelled_release() {
+        let layout = test_layout(128);
+        let lineage = [0x81; 16];
+        let agent = AgentId(1);
+        let mut streamer = make_streamer(agent, "tenant-dup", lineage, layout);
+        let frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
+        let arena = frame.agent_arena(1).unwrap();
+
+        let rev = SnapRevoke {
+            reason: SnapRevokeReason::ReserveExceeded,
+            hold_id: 55,
+        };
+        let off0 = write_g2p_revoke(arena, 0, &rev) as usize;
+        let off1 = write_g2p_revoke(arena, 1, &rev) as usize;
+
+        streamer.consume_snap_revoke(agent, off0, arena).unwrap();
+        assert_eq!(streamer.pending_release_count(agent).unwrap(), 1);
+        let enq_after_first = streamer.metrics().releases_enqueued;
+
+        streamer.consume_snap_revoke(agent, off1, arena).unwrap();
+        assert_eq!(streamer.pending_release_count(agent).unwrap(), 1);
+        assert_eq!(streamer.metrics().releases_enqueued, enq_after_first);
+    }
+
+    #[test]
+    fn multi_pack_rollover_produces_distinct_pack_ids_and_keys() {
+        let tenant = TenantId::new("tenant-mp").unwrap();
+        let dek = [0x91u8; PACKFILE_DEK_LEN];
+        let mut rng = SeqRng::new(91);
+        let mut fill_rng = SeqRng::new(191);
+        let mut ext = vec![0u8; 9 * 1024 * 1024];
+        fill_rng.fill_bytes(&mut ext).unwrap();
+        let mut ext2 = vec![0u8; 9 * 1024 * 1024];
+        fill_rng.fill_bytes(&mut ext2).unwrap();
+
+        let mut sink = PackfileStreamSink::new(
+            tenant,
+            &dek,
+            &mut rng,
+            "tenant-mp/a1",
+            9 * 1024 * 1024,
+            DEFAULT_MAX_STAGED_BYTES,
+            false,
+            || None,
+        );
+
+        sink.extent_buf = ext;
+        sink.flush_extent().unwrap();
+
+        sink.extent_buf = ext2;
+        sink.flush_extent().unwrap();
+
+        let summary = SendSummary {
+            header: StreamHeader {
+                lineage_id: [0x92; 16],
+                target_root_phys: [0x11; 16],
+                target_root_logical: [0x22; 16],
+                base: None,
+            },
+            sender_txg: Txg::new(1),
+            root_dir_id: snapfs_core::ObjectId::new(1),
+            record_count: 0,
+            object_count: 0,
+            write_count: 0,
+        };
+        let bundle = sink.finalize(summary).unwrap();
+        assert_eq!(bundle.packs.len(), 2);
+        assert_ne!(bundle.packs[0].pack_id, bundle.packs[1].pack_id);
+        assert_ne!(
+            bundle.packs[0].object_ref.key,
+            bundle.packs[1].object_ref.key
+        );
+    }
+
+    struct FailRng;
+
+    impl EntropySource for FailRng {
+        fn fill_bytes(&mut self, _out: &mut [u8]) -> Result<(), IdentityError> {
+            Err(IdentityError::EntropyFailed)
+        }
+    }
+
+    #[test]
+    fn entropy_failure_fails_closed_with_error_snap_release() {
+        let layout = test_layout(128);
+        let lineage = [0xA1; 16];
+        let agent = AgentId(1);
+        let dek = [0xA2u8; PACKFILE_DEK_LEN];
+        let mut fail_rng = FailRng;
+
+        let (mut fs, mut step, _file) = setup_fs_with_file(layout, lineage, b"entropy failure");
+        let CheckpointAck::Committed { ack, hold_id, .. } = fs
+            .checkpoint_for_send_with_step(&mut step, 100, true)
+            .unwrap()
+        else {
+            panic!("expected committed ack");
+        };
+
+        let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
+        let arena = frame.agent_arena(1).unwrap().clone();
+        let off = write_g2p_ack(&arena, 0, &ack);
+        let mut streamer = make_streamer(agent, "tenant-ent", lineage, layout);
+        let mut inj = P0FrameEventInjector(&mut frame);
+
+        let res = streamer.stream_checkpoint_from_notice(
+            agent,
+            &SnapCommitAckNotice {
+                partition_id: 1,
+                reserved: 0,
+                ack_dma_off: off,
+            },
+            &arena,
+            BlockIoReader(fs.io_mut()),
+            &dek,
+            &mut fail_rng,
+            &mut inj,
+        );
+        assert!(matches!(
+            res,
+            Err(StreamerError::Packfile(PackfileError::EntropyFailed(
+                IdentityError::EntropyFailed
+            )))
+        ));
+        assert!(!streamer.has_in_flight(agent).unwrap());
+        assert_eq!(
+            read_p2g_release(&arena, 0),
+            SnapRelease {
+                outcome: SnapReleaseOutcome::Error,
+                hold_id
+            }
         );
     }
 }

@@ -125,10 +125,10 @@ pub use runtime::{
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
 };
 pub use streamer::{
-    default_volume_prefix, is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal,
-    CheckpointStreamer, FallbackReason, FlushReleasesReport, G2pEvent, ReadOnlyBlockIo,
-    RestartReport, SendMode, StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics,
-    ValidatedSnapAck, VolumeBlockReader, DEFAULT_STREAM_CACHE_BLOCKS,
+    is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
+    FallbackReason, FlushReleasesReport, G2pEvent, ReadOnlyBlockIo, RestartReport, SendMode,
+    StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics, ValidatedSnapAck,
+    VolumeBlockReader, DEFAULT_MAX_STAGED_BYTES, DEFAULT_STREAM_CACHE_BLOCKS,
     DEFAULT_STREAM_EXTENT_TARGET_BYTES, MAX_PENDING_RELEASES_PER_AGENT,
 };
 pub use upstream_blk::{
