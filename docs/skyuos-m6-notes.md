@@ -12,7 +12,23 @@ _Pending._
 
 ## HV22
 
-_Pending._
+- Branch: `gemini/HV22-tdx-boot-ve`
+- Scope (`#![no_std]`, zero heap allocation, `Cargo.toml` / `Cargo.lock` / `exceptions.rs` untouched):
+  - `crates/cvm-hv/src/tdx.rs` (exported via `pub mod tdx;` and re-exports in `crates/cvm-hv/src/lib.rs`):
+    - **Detection & `TDCALL` ABI (Intel TDX Module v1.5 / GHCI v1.5):**
+      - `is_tdx_guest_with` checks `CPUID(0, 0).eax >= 0x21` before reading `CPUID(0x21, 0)` signature `"IntelTDX    "` (safe no-op returning `false` on plain QEMU TCG).
+      - Host-testable `TdcallBackend` trait + `TdcallArgs` register bag over `TDG.VP.INFO` (`td_vp_info`, validating `gpaw` = `48` or `52` with reserved upper `RCX` bits zero -> exact `shared_gpa_bit = 1 << (gpaw - 1)`), `TDG.VP.VEINFO.GET` (`td_ve_info_get`, read once into private stack state), `TDG.MEM.PAGE.ACCEPT` (`accept_private_range`, preferring 2 MiB with automatic `TDX_PAGE_SIZE_MISMATCH` fallback to `512 × 4 KiB`, treating `TDX_PAGE_ALREADY_ACCEPTED` as safe no-op, bounded `TDX_OPERAND_BUSY` retries, rejecting shared GPAs), and `TDG.VP.VMCALL` (`td_vmcall`, `tdvmcall_get_info`, `MapGPA`, `CPUID`, allowlisted `MSR`, validated `MMIO`, `test-console`-gated `IO`).
+      - Strict register sanitization (`sanitize_vmcall_args`) restricting `RCX` to `TDVMCALL_ALLOWED_EXPOSE_MASK` (excludes `RAX`, `RCX`, `RSP`, `RBP`, and all `XMM0..15` bits) and explicitly zeroing every non-exposed GPR before `TDCALL`.
+    - **Strict `L0_SWIOTLB` shared-GPA bit confinement (§3.3 Invariant 4 / `HV45`):**
+      - `validate_map_gpa_request`, `map_gpa_range`, `map_swiotlb_to_shared`, and `reclaim_swiotlb_to_private` require `StaticPartitionMap` validity + SWIOTLB disjointness from `hv_reserved`, `pt_pool`, and all partition slices `R_0..=R_N`; reject non-SWIOTLB, partial-overlap, unaligned, empty, overflowing, and wrong-polarity GPAs; bound `TDVMCALL_STATUS_RETRY` by `MAX_MAP_GPA_RETRIES = 64` while rejecting polarity flips, misalignment, regression, or out-of-range retry offsets.
+      - Page-table confinement validators `validate_private_pte`, `validate_pte_shared_bit_policy` (4 KiB and 2 MiB `PTE_HUGE` leaves only; never intermediate entries), and bounded recursive `validate_private_page_table_tree`.
+    - **Non-nested `#VE` (vector `20`) handler on `IST_VC_VE` (`IST5`) with zero `GSBASE` reliance:**
+      - `VeNestingTracker` / `VeNestingGuard` (`[AtomicBool; MAX_CORES]`) fails closed on nested `#VE` without calling `TDG.VP.VEINFO.GET`.
+      - `handle_ve_with_backend` validates vector `20`, reads `TDG.VP.VEINFO.GET` once, checks `FAILED_VMENTRY == 0`, enforces `instr_len` in `1..=15` and canonical `next_rip` (`validate_advance_rip`), allowlists `CPUID` leaves, `RDMSR`/`WRMSR` (LAPIC/x2APIC/`TSC_DEADLINE`, `Supervisor` origin only), bounded shared-GPA upstream `MMIO` (via `MmioAccessDecoder`, default `DenyAllMmioDecoder`, disjoint from all private regions and `L0_SWIOTLB`), and `IO` (COM1 1-byte / debug-exit 4-byte OUT strictly under `#[cfg(feature = "test-console")]`, inverting VMX IO qual dir bit `0=OUT/1=IN` to GHCI `R13` `0=READ/1=WRITE`). All disallowed/hostile exits fail closed without advancing `RIP`.
+      - Bare-metal `arch::cvm_hv_tdcall_raw` (`#[cfg(all(target_arch = "x86_64", target_os = "none"))]`) executes `tdcall` (`0x66 0x0F 0x01 0xCC`), zeroes `RBP`, saves/restores all callee-saved GPRs, and reads core ID directly from `ENTRY_AREA_META_VA`. Zero `unsafe` in unit tests.
+- Follow-ups (`HV43` / `IT08`):
+  - `HV07`'s `exceptions::ExceptionGprsHook` currently takes `&SavedExceptionGprs` (immutable) and its assembly tail writes back only `frame.rip` on `STUB_ACTION_RESUME`. `ve_outcome_to_exception_action` and `ve_exception_gprs_hook` therefore resume only exits needing no GPR writeback (`WRMSR`, `OUT`, `MMIO` write) and fail closed (`FatalHvPanic`) on exits requiring GPR writeback (`CPUID`, `RDMSR`, `IN`, `MMIO` read). Live TDX bring-up (`IT08` / `HV43`) should add mutable GPR writeback to `HV07`'s `exceptions.rs` stub tail and register a verified `VePolicy` pointing at the boot `StaticPartitionMap` + validated upstream MMIO BAR windows.
+  - Because `Cargo.toml` is kept untouched to avoid conflicts with `HV20`, `tdx` compiles unconditionally (runtime-gated by `CPUID(0x21)` signature `"IntelTDX    "`). Once `HV20` lands `default = ["tee"]`, `HV23`/`IT08` may gate `tdx` behind `#[cfg(feature = "tee")]` if desired.
 
 ## HV23
 

@@ -1,0 +1,2793 @@
+//! Intel TDX guest runtime support: detection, `TDCALL` ABI, `L0_SWIOTLB`
+//! shared-GPA bit confinement, and `#VE` (vector `20`) handling on `IST5`
+//! (`HV22-tdx-boot-ve`, design §2.2 & §3.3).
+//!
+//! # Security Invariants
+//!
+//! 1. **Safe no-op outside TDX:** [`is_tdx_guest_with`] checks `CPUID(0, 0).eax >= 0x21`
+//!    and compares `CPUID(0x21, 0)` against the 12-byte signature `"IntelTDX    "`.
+//!    On plain QEMU TCG or non-TDX hosts it returns `false` without executing `TDCALL`.
+//! 2. **Exact GPAW-derived shared-GPA bit:** [`td_vp_info`] validates that
+//!    `TDG.VP.INFO` reports `gpaw` equal to `48` (`shared_bit = 1 << 47`) or `52`
+//!    (`shared_bit = 1 << 51`) with all reserved upper bits in `RCX` zero.
+//!    Any other value fails closed with [`TdxError::UnsupportedGpaw`].
+//! 3. **Sole shared-GPA region (`L0_SWIOTLB`, §3.3 Invariant 4):**
+//!    [`validate_map_gpa_request`] and [`map_gpa_range`] permit setting the TDX
+//!    shared-GPA bit **only** for aligned, non-overflowing ranges strictly inside
+//!    `StaticPartitionMap::swiotlb` and disjoint from `hv_reserved`, `pt_pool`,
+//!    and all partition slices `R_0..=R_N`. [`validate_private_page_table_tree`]
+//!    and [`validate_pte_shared_bit_policy`] enforce that private mappings never
+//!    set `shared_gpa_bit`.
+//! 4. **Bounded `MapGPA` retries:** `TDVMCALL_STATUS_RETRY` validates polarity,
+//!    alignment, non-regression, and range bounds, and stops after
+//!    [`MAX_MAP_GPA_RETRIES`] iterations so a hostile L0 cannot livelock `cvm-hv`.
+//! 5. **Strict register sanitization on `TDG.VP.VMCALL`:**
+//!    [`sanitize_vmcall_args`] restricts `RCX` to [`TDVMCALL_ALLOWED_EXPOSE_MASK`]
+//!    (never exposing `RAX`, `RCX`, `RSP`, `RBP`, or `XMM0..15`) and explicitly
+//!    zeroes every non-ABI GPR before invoking `TDCALL`. On bare metal,
+//!    `cvm_hv_tdcall_raw` also zeroes `RBP` and restores all callee-saved GPRs.
+//! 6. **Non-nested `#VE` on `IST_VC_VE` (IST slot 5) with zero `GSBASE` reliance:**
+//!    [`VeNestingGuard`] rejects any nested `#VE` on the same core fail-closed.
+//!    `TDG.VP.VEINFO.GET` is called exactly once per `#VE` into private stack
+//!    state. Only allowlisted `CPUID`, `RDMSR`/`WRMSR`, validated upstream `MMIO`
+//!    (with `shared_gpa_bit` set), and `test-console`-gated `IO` exits are
+//!    handled; `RIP` advances strictly by validated `instr_len` (`1..=15`) only
+//!    after the operation succeeds. All other exits fail closed.
+//!
+//! # Bare-Metal `HV07` Hook Note
+//!
+//! `HV07`'s `exceptions::ExceptionGprsHook` currently receives
+//! `&SavedExceptionGprs` (immutable) and its assembly tail only writes back
+//! `frame.rip` on `STUB_ACTION_RESUME`. Therefore:
+//! - [`handle_ve_with_backend`] performs full mutable GPR writeback on
+//!   `&mut SavedExceptionGprs` for `CPUID`, `RDMSR`, `IN`, and `MMIO` reads.
+//! - [`ve_exception_gprs_hook`] (installed via [`install_ve_exception_hook`]
+//!   using `exceptions::swap_exception_gprs_hook`, preserving any prior hook)
+//!   resumes exits that require **no** GPR writeback (`WRMSR`, `OUT`,
+//!   `MMIO` write) via `ExceptionAction::AdvanceRip`, and **fails closed**
+//!   (`FatalHvPanic`) on exits that require GPR writeback until `HV43`/`IT08`
+//!   adds mutable GPR writeback to `HV07`'s `exceptions.rs` stub tail.
+
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use hv_abi::{HvStatus, LARGE_PAGE_SIZE, PAGE_SIZE};
+
+use crate::bounce_io::{
+    is_hpa_range_in_swiotlb, is_range_disjoint_from_private_regions, verify_swiotlb_disjoint,
+};
+use crate::exceptions::{
+    validate_advance_rip, ExceptionAction, ExceptionFrame, ExceptionGprsHook, ExceptionOrigin,
+    ExceptionVector, SavedExceptionGprs,
+};
+use crate::page_table::{
+    is_valid_phys_4k, PageTableEntry, PageTableMemory, ENTRIES_PER_TABLE, PTE_ADDR_MASK, PTE_HUGE,
+    PTE_PRESENT,
+};
+use crate::partition_map::{HpaRange, PartitionMapError, StaticPartitionMap, MAX_CORES};
+use crate::smp::CpuidResult;
+
+/// CPUID leaf returning the `"IntelTDX    "` identification signature.
+pub const TDX_CPUID_LEAF: u32 = 0x21;
+
+/// Expected `EBX` from `CPUID(0x21, 0)` (`"Inte"` in little-endian).
+pub const TDX_CPUID_EBX: u32 = 0x6574_6E49;
+/// Expected `EDX` from `CPUID(0x21, 0)` (`"lTDX"` in little-endian).
+pub const TDX_CPUID_EDX: u32 = 0x5844_546C;
+/// Expected `ECX` from `CPUID(0x21, 0)` (`"    "` in little-endian).
+pub const TDX_CPUID_ECX: u32 = 0x2020_2020;
+
+/// Intel TDX Module v1.5 `TDCALL` leaf IDs (passed in `RAX`).
+pub const TDG_VP_VMCALL: u64 = 0;
+/// `TDG.VP.INFO` leaf ID: queries TD GPAW, attributes, and vCPU topology.
+pub const TDG_VP_INFO: u64 = 1;
+/// `TDG.VP.VEINFO.GET` leaf ID: atomically reads and clears `#VE` info.
+pub const TDG_VP_VEINFO_GET: u64 = 3;
+/// `TDG.MEM.PAGE.ACCEPT` leaf ID: accepts a pending private GPA page.
+pub const TDG_MEM_PAGE_ACCEPT: u64 = 6;
+
+/// Mask extracting the TDX Module status class/code (upper 32 bits of `RAX`).
+pub const TDX_STATUS_CODE_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+/// `TDCALL` completion status: success.
+pub const TDX_SUCCESS: u64 = 0x0000_0000_0000_0000;
+/// `TDCALL` completion status: invalid operand.
+pub const TDX_OPERAND_INVALID: u64 = 0xC000_0100_0000_0000;
+/// `TDCALL` completion status: operand busy (retryable).
+pub const TDX_OPERAND_BUSY: u64 = 0x8000_0200_0000_0000;
+/// `TDCALL` completion status: page is already accepted (safe no-op).
+pub const TDX_PAGE_ALREADY_ACCEPTED: u64 = 0x0000_0B0A_0000_0000;
+/// `TDCALL` completion status: page-size mismatch (split 2 MiB -> 512 × 4 KiB).
+pub const TDX_PAGE_SIZE_MISMATCH: u64 = 0xC000_0B0B_0000_0000;
+
+/// Standard `TDG.VP.VMCALL` control value passed in `R10` (GHCI v1.5 §2.4).
+pub const TDX_HYPERCALL_STANDARD: u64 = 0;
+
+/// `TDG.VP.VMCALL` sub-function: `GetTdVmCallInfo` (`0x10000`).
+pub const TDVMCALL_GET_TD_VM_CALL_INFO: u64 = 0x10000;
+/// `TDG.VP.VMCALL` sub-function: `MapGPA` (`0x10001`).
+pub const TDVMCALL_MAP_GPA: u64 = 0x10001;
+
+/// `TDG.VP.VMCALL` status (returned in `R10`): success.
+pub const TDVMCALL_STATUS_SUCCESS: u64 = 0x0000_0000_0000_0000;
+/// `TDG.VP.VMCALL` status (returned in `R10`): partial progress / retry from `R11`.
+pub const TDVMCALL_STATUS_RETRY: u64 = 0x0000_0000_0000_0001;
+/// `TDG.VP.VMCALL` status (returned in `R10`): invalid operand.
+pub const TDVMCALL_STATUS_INVALID_OPERAND: u64 = 0x8000_0000_0000_0000;
+/// `TDG.VP.VMCALL` status (returned in `R10`): alignment error.
+pub const TDVMCALL_STATUS_ALIGN_ERROR: u64 = 0x8000_0000_0000_0002;
+/// `TDG.VP.VMCALL` status (returned in `R10`): sub-function unsupported.
+pub const TDVMCALL_STATUS_SUBFUNC_UNSUPPORTED: u64 = 0x8000_0000_0000_0003;
+
+/// `TDG.VP.VMCALL` register exposure bitmap bits (`RCX`, GHCI v1.5 Table 2-3).
+pub const TDVMCALL_REG_RDX: u64 = 1 << 2;
+pub const TDVMCALL_REG_RBX: u64 = 1 << 3;
+pub const TDVMCALL_REG_RSI: u64 = 1 << 6;
+pub const TDVMCALL_REG_RDI: u64 = 1 << 7;
+pub const TDVMCALL_REG_R8: u64 = 1 << 8;
+pub const TDVMCALL_REG_R9: u64 = 1 << 9;
+pub const TDVMCALL_REG_R10: u64 = 1 << 10;
+pub const TDVMCALL_REG_R11: u64 = 1 << 11;
+pub const TDVMCALL_REG_R12: u64 = 1 << 12;
+pub const TDVMCALL_REG_R13: u64 = 1 << 13;
+pub const TDVMCALL_REG_R14: u64 = 1 << 14;
+pub const TDVMCALL_REG_R15: u64 = 1 << 15;
+
+/// Strict upper bound on `TDG.VP.VMCALL` exposed registers (`RCX`).
+/// Excludes `RAX`, `RCX`, `RSP`, `RBP`, and all `XMM0..XMM15` bits.
+pub const TDVMCALL_ALLOWED_EXPOSE_MASK: u64 = TDVMCALL_REG_RDX
+    | TDVMCALL_REG_RBX
+    | TDVMCALL_REG_RSI
+    | TDVMCALL_REG_RDI
+    | TDVMCALL_REG_R8
+    | TDVMCALL_REG_R9
+    | TDVMCALL_REG_R10
+    | TDVMCALL_REG_R11
+    | TDVMCALL_REG_R12
+    | TDVMCALL_REG_R13
+    | TDVMCALL_REG_R14
+    | TDVMCALL_REG_R15;
+
+/// TD attribute bit 0: debuggable TD (`ATTRIBUTES.DEBUG`).
+pub const TDX_ATTR_DEBUG: u64 = 1 << 0;
+/// TD attribute bit 28: suppress `#VE` on pending private EPT violations.
+pub const TDX_ATTR_SEPT_VE_DISABLE: u64 = 1 << 28;
+
+/// TDX page-size level encoding for 4 KiB pages (`TDG.MEM.PAGE.ACCEPT`).
+pub const TDX_PAGE_LEVEL_4K: u64 = 0;
+/// TDX page-size level encoding for 2 MiB pages (`TDG.MEM.PAGE.ACCEPT`).
+pub const TDX_PAGE_LEVEL_2M: u64 = 1;
+/// Number of 4 KiB pages covered by a single 2 MiB page.
+pub const PAGES_PER_2M: usize = (LARGE_PAGE_SIZE / PAGE_SIZE) as usize;
+
+/// Supported TDX Guest Physical Address Width values.
+pub const TDX_GPAW_48: u8 = 48;
+/// Supported TDX 5-level Guest Physical Address Width value.
+pub const TDX_GPAW_52: u8 = 52;
+
+/// Intel VMX basic exit reasons shared by `#VE` and `TDG.VP.VMCALL`.
+pub const VMX_EXIT_CPUID: u32 = 10;
+pub const VMX_EXIT_HLT: u32 = 12;
+pub const VMX_EXIT_VMCALL: u32 = 18;
+pub const VMX_EXIT_CR_ACCESS: u32 = 28;
+pub const VMX_EXIT_DR_ACCESS: u32 = 29;
+pub const VMX_EXIT_IO_INSTRUCTION: u32 = 30;
+pub const VMX_EXIT_MSR_READ: u32 = 31;
+pub const VMX_EXIT_MSR_WRITE: u32 = 32;
+pub const VMX_EXIT_MWAIT: u32 = 36;
+pub const VMX_EXIT_MONITOR: u32 = 39;
+pub const VMX_EXIT_EPT_VIOLATION: u32 = 48;
+pub const VMX_EXIT_WBINVD: u32 = 54;
+
+/// VMX exit-reason bit indicating a failed VM-entry (always rejected).
+pub const VMX_EXIT_FAILED_VMENTRY_BIT: u32 = 1 << 31;
+/// Mask extracting the 16-bit basic VMX exit reason.
+pub const VMX_EXIT_BASIC_REASON_MASK: u32 = 0xFFFF;
+
+/// Maximum architectural x86-64 instruction length in bytes (`1..=15`).
+pub const MAX_X86_INSTR_LEN: u32 = 15;
+
+/// Upper bound on `TDVMCALL_MAP_GPA` retries to prevent hostile-L0 livelocks.
+pub const MAX_MAP_GPA_RETRIES: usize = 64;
+
+/// Upper bound on `TDX_OPERAND_BUSY` retries per `TDG.MEM.PAGE.ACCEPT` call.
+pub const MAX_ACCEPT_BUSY_RETRIES: usize = 16;
+
+/// Default node budget for [`validate_private_page_table_tree`].
+pub const DEFAULT_MAX_PT_SCAN_ENTRIES: usize = 131_072;
+
+/// Architectural MSR indices allowlisted for `#VE` pass-through.
+pub const MSR_IA32_APIC_BASE: u32 = 0x0000_001B;
+pub const MSR_IA32_TSC_DEADLINE: u32 = 0x0000_06E0;
+pub const MSR_IA32_X2APIC_ID: u32 = 0x0000_0802;
+pub const MSR_IA32_X2APIC_VERSION: u32 = 0x0000_0803;
+pub const MSR_IA32_X2APIC_TPR: u32 = 0x0000_0808;
+pub const MSR_IA32_X2APIC_EOI: u32 = 0x0000_080B;
+pub const MSR_IA32_X2APIC_SIVR: u32 = 0x0000_080F;
+pub const MSR_IA32_X2APIC_ESR: u32 = 0x0000_0828;
+pub const MSR_IA32_X2APIC_ICR: u32 = 0x0000_0830;
+pub const MSR_IA32_X2APIC_LVT_TIMER: u32 = 0x0000_0832;
+pub const MSR_IA32_X2APIC_INIT_COUNT: u32 = 0x0000_0838;
+pub const MSR_IA32_X2APIC_CUR_COUNT: u32 = 0x0000_0839;
+pub const MSR_IA32_X2APIC_DIV_CONF: u32 = 0x0000_083E;
+
+/// `TDG.VP.VMCALL<Instruction.IO>` direction values (GHCI v1.5 §3.4).
+pub const TDVMCALL_IO_READ: u64 = 0;
+pub const TDVMCALL_IO_WRITE: u64 = 1;
+
+/// `TDG.VP.VMCALL<Instruction.MMIO>` direction values (GHCI v1.5 §3.9).
+pub const TDVMCALL_MMIO_READ: u64 = 0;
+pub const TDVMCALL_MMIO_WRITE: u64 = 1;
+
+/// Register bag exchanged with the TDX Module via `TDCALL` (`13 * 8 = 104` bytes).
+///
+/// Matches the exact field order used by `cvm_hv_tdcall_raw`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TdcallArgs {
+    pub rcx: u64,
+    pub rdx: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rbx: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+}
+
+impl TdcallArgs {
+    /// Returns a zeroed [`TdcallArgs`].
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rbx: 0,
+            rdi: 0,
+            rsi: 0,
+        }
+    }
+}
+
+/// Host-testable seam over the bare-metal `TDCALL` instruction.
+pub trait TdcallBackend {
+    /// Executes `TDCALL` with `RAX = leaf` and registers in `args`, returning
+    /// the completion status from `RAX` and updating `args` with outputs.
+    fn tdcall(&mut self, leaf: u64, args: &mut TdcallArgs) -> u64;
+}
+
+/// Validated metadata returned by `TDG.VP.INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TdVpInfo {
+    /// Validated GPA width (`48` or `52`).
+    pub gpaw: u8,
+    /// Exact shared-GPA selector bit (`1u64 << (gpaw - 1)`).
+    pub shared_gpa_bit: u64,
+    /// Mask selecting all private GPA bits below `shared_gpa_bit`.
+    pub private_gpa_mask: u64,
+    /// TD `ATTRIBUTES` bitfield.
+    pub attributes: u64,
+    /// Configured vCPU count.
+    pub num_vcpus: u32,
+    /// Maximum vCPU count.
+    pub max_vcpus: u32,
+    /// Current vCPU index.
+    pub vcpu_index: u32,
+}
+
+impl TdVpInfo {
+    /// Returns `true` if `ATTRIBUTES.DEBUG` is set.
+    #[must_use]
+    pub const fn is_debug_td(&self) -> bool {
+        (self.attributes & TDX_ATTR_DEBUG) != 0
+    }
+
+    /// Returns `true` if `ATTRIBUTES.SEPT_VE_DISABLE` is set.
+    #[must_use]
+    pub const fn has_sept_ve_disable(&self) -> bool {
+        (self.attributes & TDX_ATTR_SEPT_VE_DISABLE) != 0
+    }
+}
+
+/// Private-stack snapshot returned once by `TDG.VP.VEINFO.GET`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TdVeInfo {
+    /// Full `exit_reason` value (`RCX[31:0]`).
+    pub exit_reason_raw: u32,
+    /// VMX exit qualification (`RDX`).
+    pub exit_qualification: u64,
+    /// Guest linear address (`R8`).
+    pub guest_linear_address: u64,
+    /// Guest physical address (`R9`, may include `shared_gpa_bit`).
+    pub guest_physical_address: u64,
+    /// Instruction length in bytes (`R10[31:0]`).
+    pub instr_len: u32,
+    /// VMX exit instruction information (`R10[63:32]`).
+    pub instr_info: u32,
+}
+
+impl TdVeInfo {
+    /// Returns the 16-bit basic VMX exit reason.
+    #[must_use]
+    pub const fn basic_exit_reason(&self) -> u32 {
+        self.exit_reason_raw & VMX_EXIT_BASIC_REASON_MASK
+    }
+
+    /// Returns `true` if the `FAILED_VMENTRY` bit is set.
+    #[must_use]
+    pub const fn failed_vmentry(&self) -> bool {
+        (self.exit_reason_raw & VMX_EXIT_FAILED_VMENTRY_BIT) != 0
+    }
+}
+
+/// Information returned by `TDG.VP.VMCALL<GetTdVmCallInfo>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TdVmCallInfo {
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+}
+
+/// Summary counters returned by [`accept_private_range`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcceptStats {
+    /// Number of 2 MiB pages freshly accepted.
+    pub accepted_2m: u64,
+    /// Number of 4 KiB pages freshly accepted.
+    pub accepted_4k: u64,
+    /// Number of pages that returned `TDX_PAGE_ALREADY_ACCEPTED`.
+    pub already_accepted: u64,
+    /// Number of 2 MiB attempts split into `512 × 4 KiB` on `TDX_PAGE_SIZE_MISMATCH`.
+    pub splits_2m_to_4k: u64,
+    /// Number of `TDX_OPERAND_BUSY` retries performed.
+    pub busy_retries: u64,
+}
+
+/// Summary counters returned by [`map_gpa_range`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapGpaStats {
+    /// Number of `TDG.VP.VMCALL<MapGPA>` calls issued.
+    pub calls: usize,
+    /// Number of `TDVMCALL_STATUS_RETRY` responses handled.
+    pub retries: usize,
+}
+
+/// Decoded destination/value for a validated MMIO `#VE` exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmioAccess {
+    /// Access width in bytes (`1`, `2`, `4`, or `8`).
+    pub size: u8,
+    /// `true` for MMIO write, `false` for MMIO read.
+    pub is_write: bool,
+    /// Data written for `is_write == true` (ignored for reads).
+    pub write_data: u64,
+    /// Destination GPR slot updated for `is_write == false`.
+    pub dst_reg: MmioDstReg,
+}
+
+/// Architectural GPR target for an emulated MMIO read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmioDstReg {
+    Rax,
+    Rbx,
+    Rcx,
+    Rdx,
+    Rsi,
+    Rdi,
+    Rbp,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+}
+
+impl MmioDstReg {
+    /// Writes `value` (masked to `size` bytes; 32-bit zero-extends to 64 bits)
+    /// into the selected register inside `gprs`.
+    pub fn store_into(self, gprs: &mut SavedExceptionGprs, size: u8, value: u64) {
+        let masked = match size {
+            1 => value & 0xFF,
+            2 => value & 0xFFFF,
+            4 => value & 0xFFFF_FFFF,
+            _ => value,
+        };
+        let slot = match self {
+            Self::Rax => &mut gprs.rax,
+            Self::Rbx => &mut gprs.rbx,
+            Self::Rcx => &mut gprs.rcx,
+            Self::Rdx => &mut gprs.rdx,
+            Self::Rsi => &mut gprs.rsi,
+            Self::Rdi => &mut gprs.rdi,
+            Self::Rbp => &mut gprs.rbp,
+            Self::R8 => &mut gprs.r8,
+            Self::R9 => &mut gprs.r9,
+            Self::R10 => &mut gprs.r10,
+            Self::R11 => &mut gprs.r11,
+            Self::R12 => &mut gprs.r12,
+            Self::R13 => &mut gprs.r13,
+            Self::R14 => &mut gprs.r14,
+            Self::R15 => &mut gprs.r15,
+        };
+        match size {
+            1 => *slot = (*slot & !0xFF) | masked,
+            2 => *slot = (*slot & !0xFFFF) | masked,
+            4 | 8 => *slot = masked,
+            _ => {}
+        }
+    }
+}
+
+/// Optional decoder seam providing validated [`MmioAccess`] metadata for an
+/// `EPT_VIOLATION` `#VE` exit (keeps `cvm-hv` free of an untrusted instruction decoder).
+pub trait MmioAccessDecoder {
+    /// Resolves the MMIO access operands for `(frame, gprs, ve_info)`, or returns
+    /// `None` to reject the `#VE` fail-closed.
+    fn decode_mmio(
+        &self,
+        frame: &ExceptionFrame,
+        gprs: &SavedExceptionGprs,
+        ve_info: &TdVeInfo,
+    ) -> Option<MmioAccess>;
+}
+
+/// Fail-closed default decoder rejecting all MMIO `#VE` exits without an explicit decoder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyAllMmioDecoder;
+
+impl MmioAccessDecoder for DenyAllMmioDecoder {
+    fn decode_mmio(
+        &self,
+        _frame: &ExceptionFrame,
+        _gprs: &SavedExceptionGprs,
+        _ve_info: &TdVeInfo,
+    ) -> Option<MmioAccess> {
+        None
+    }
+}
+
+/// Security policy governing `#VE` exits on a TDX guest core.
+pub struct VePolicy<'a> {
+    /// Validated `StaticPartitionMap` proving private/SWIOTLB disjointness.
+    pub map: &'a StaticPartitionMap,
+    /// GPAW-derived shared-GPA bit (`1 << 47` or `1 << 51`).
+    pub shared_gpa_bit: u64,
+    /// Allowlisted upstream device MMIO windows (each must be disjoint from
+    /// `hv_reserved`, `swiotlb`, `pt_pool`, and all partition slices).
+    pub allowed_mmio: &'a [HpaRange],
+}
+
+/// Result of processing a single `#VE` (vector `20`) exception.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VeOutcome {
+    /// Exit was validated, serviced, and `next_rip` is safe to resume via `IRETQ`.
+    Handled {
+        /// Validated next instruction pointer (`frame.rip + ve_info.instr_len`).
+        next_rip: u64,
+        /// `true` if `gprs` was modified (`CPUID`, `RDMSR`, `IN`, `MMIO` read).
+        gprs_modified: bool,
+    },
+    /// Nested `#VE` detected on the same physical core (must halt/panic immediately).
+    FatalNestedVe,
+    /// `#VE` failed validation or was disallowed (must halt/panic immediately).
+    FatalRejected(TdxError),
+}
+
+/// Typed errors returned by `HV22` TDX primitives and guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TdxError {
+    /// Underlying [`StaticPartitionMap`] validation failed.
+    InvalidPartitionMap(PartitionMapError),
+    /// `L0_SWIOTLB` overlaps a private region.
+    SwiotlbOverlap,
+    /// `TDG.VP.INFO` returned an unsupported or malformed `gpaw` (`!= 48 && != 52`).
+    UnsupportedGpaw(u64),
+    /// `TDCALL` module call failed with raw status in `RAX`.
+    TdcallFailed { leaf: u64, status: u64 },
+    /// `TDG.VP.VMCALL` sub-function failed with raw status in `R10`.
+    VmcallFailed { subfunc: u64, status: u64 },
+    /// `TDG.VP.VMCALL` requested disallowed register-exposure bits in `RCX`.
+    InvalidExposeMask(u64),
+    /// Range is empty, unaligned, overflows `u64`, or exceeds `shared_gpa_bit`.
+    InvalidGpaRange { gpa: u64, len: u64 },
+    /// Attempted to set or clear `shared_gpa_bit` on non-`L0_SWIOTLB` memory.
+    SharedRangeOutsideSwiotlb { gpa: u64, len: u64 },
+    /// Caller supplied a GPA with the wrong `shared_gpa_bit` polarity.
+    UnexpectedSharedBitPolarity { gpa: u64, expected_shared: bool },
+    /// `TDVMCALL_MAP_GPA` retry response returned an invalid or regressed GPA.
+    InvalidMapGpaRetry { next_gpa: u64 },
+    /// `TDVMCALL_MAP_GPA` exceeded [`MAX_MAP_GPA_RETRIES`].
+    MapGpaRetryLimitExceeded { retries: usize },
+    /// `TDG.MEM.PAGE.ACCEPT` exceeded [`MAX_ACCEPT_BUSY_RETRIES`].
+    AcceptBusyLimitExceeded { gpa: u64 },
+    /// `TDG.MEM.PAGE.ACCEPT` received an invalid level or misaligned GPA.
+    InvalidAcceptArgs { gpa: u64, level: u64 },
+    /// Private page-table entry unexpectedly set `shared_gpa_bit`.
+    SharedBitInPrivatePte { pte: u64, shared_bit: u64 },
+    /// Shared-bit leaf PTE pointed outside `L0_SWIOTLB`.
+    SharedPteOutsideSwiotlb { phys: u64, size: u64 },
+    /// Page-table scan exceeded its explicit node budget.
+    PtScanBudgetExceeded,
+    /// Invalid or non-canonical root HPA passed to page-table validator.
+    InvalidPageTableRoot(u64),
+    /// Core index out of bounds (`>= MAX_CORES`).
+    InvalidCoreId(usize),
+    /// Nested `#VE` occurred while a `#VE` handler was already active.
+    NestedVe,
+    /// Disallowed, malformed, or hostile `#VE` exit reason.
+    DisallowedVeExit { exit_reason: u32 },
+    /// `#VE` `instr_len` is `0` or exceeds `15`.
+    InvalidVeInstrLen(u32),
+    /// `#VE` attempted to advance `RIP` to an invalid or non-canonical target.
+    InvalidNextRip(u64),
+    /// Disallowed `CPUID` leaf requested via `#VE`.
+    DisallowedCpuidLeaf(u32),
+    /// Disallowed `RDMSR` or `WRMSR` requested via `#VE`.
+    DisallowedMsr { msr: u32, is_write: bool },
+    /// Disallowed `IO` port access (or `test-console` disabled).
+    DisallowedIoPort { port: u16, size: u8, is_in: bool },
+    /// Disallowed, private, unaligned, or oversized `MMIO` access.
+    DisallowedMmio { gpa: u64, size: u8, is_write: bool },
+    /// Privileged `#VE` operation (`MSR`/`IO`/`MMIO`) originated from `CPL3`.
+    UserOriginDenied { exit_reason: u32 },
+    /// `ExceptionFrame` passed to `#VE` handler was not vector `20`.
+    WrongVector(u64),
+}
+
+impl fmt::Display for TdxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl core::error::Error for TdxError {}
+
+impl From<PartitionMapError> for TdxError {
+    fn from(err: PartitionMapError) -> Self {
+        Self::InvalidPartitionMap(err)
+    }
+}
+
+impl From<TdxError> for HvStatus {
+    fn from(err: TdxError) -> Self {
+        match err {
+            TdxError::SharedRangeOutsideSwiotlb { .. }
+            | TdxError::SharedBitInPrivatePte { .. }
+            | TdxError::SharedPteOutsideSwiotlb { .. }
+            | TdxError::UserOriginDenied { .. }
+            | TdxError::DisallowedVeExit { .. }
+            | TdxError::DisallowedCpuidLeaf(_)
+            | TdxError::DisallowedMsr { .. }
+            | TdxError::DisallowedIoPort { .. }
+            | TdxError::DisallowedMmio { .. } => Self::Eperm,
+            TdxError::MapGpaRetryLimitExceeded { .. }
+            | TdxError::AcceptBusyLimitExceeded { .. }
+            | TdxError::PtScanBudgetExceeded => Self::Ebusy,
+            TdxError::TdcallFailed { .. }
+            | TdxError::VmcallFailed { .. }
+            | TdxError::InvalidMapGpaRetry { .. }
+            | TdxError::NestedVe => Self::Eio,
+            _ => Self::Einval,
+        }
+    }
+}
+
+/// Computes the exact TDX shared-GPA bit for `gpaw` (`48` or `52`), rejecting
+/// all other values.
+pub const fn tdx_shared_gpa_bit(gpaw: u8) -> Result<u64, TdxError> {
+    match gpaw {
+        TDX_GPAW_48 => Ok(1u64 << (TDX_GPAW_48 - 1)),
+        TDX_GPAW_52 => Ok(1u64 << (TDX_GPAW_52 - 1)),
+        _ => Err(TdxError::UnsupportedGpaw(gpaw as u64)),
+    }
+}
+
+/// Returns `true` iff `shared_bit` equals a valid TDX shared-GPA bit (`1 << 47` or `1 << 51`).
+#[must_use]
+pub const fn is_valid_shared_gpa_bit(shared_bit: u64) -> bool {
+    shared_bit == (1u64 << 47) || shared_bit == (1u64 << 51)
+}
+
+/// Returns `true` iff `gpa` has `shared_bit` set.
+#[must_use]
+pub const fn has_shared_gpa_bit(gpa: u64, shared_bit: u64) -> bool {
+    (gpa & shared_bit) != 0
+}
+
+/// Clears `shared_bit` from `gpa`.
+#[must_use]
+pub const fn strip_shared_gpa_bit(gpa: u64, shared_bit: u64) -> u64 {
+    gpa & !shared_bit
+}
+
+/// Pure, host-testable TDX guest detection using `CPUID` leaf `0x21`.
+///
+/// Checks `CPUID(0, 0).eax >= 0x21` before querying leaf `0x21` so older CPUs
+/// and plain QEMU TCG never read a stale repeated leaf.
+#[must_use]
+pub fn is_tdx_guest_with<F: Fn(u32, u32) -> CpuidResult>(cpuid: F) -> bool {
+    let max_leaf = cpuid(0, 0).eax;
+    if max_leaf < TDX_CPUID_LEAF {
+        return false;
+    }
+    let sig = cpuid(TDX_CPUID_LEAF, 0);
+    sig.ebx == TDX_CPUID_EBX && sig.edx == TDX_CPUID_EDX && sig.ecx == TDX_CPUID_ECX
+}
+
+/// Extracts the status class/code in `RAX[63:32]`.
+#[must_use]
+pub const fn tdx_status_code(raw_status: u64) -> u64 {
+    raw_status & TDX_STATUS_CODE_MASK
+}
+
+/// Executes `TDG.VP.INFO` and validates `gpaw` (`48` or `52`), deriving the
+/// exact `shared_gpa_bit`.
+pub fn td_vp_info(backend: &mut impl TdcallBackend) -> Result<TdVpInfo, TdxError> {
+    let mut args = TdcallArgs::zeroed();
+    let status = backend.tdcall(TDG_VP_INFO, &mut args);
+    if status != TDX_SUCCESS {
+        return Err(TdxError::TdcallFailed {
+            leaf: TDG_VP_INFO,
+            status,
+        });
+    }
+    let raw_gpaw = args.rcx;
+    if raw_gpaw != u64::from(TDX_GPAW_48) && raw_gpaw != u64::from(TDX_GPAW_52) {
+        return Err(TdxError::UnsupportedGpaw(raw_gpaw));
+    }
+    let gpaw = raw_gpaw as u8;
+    let shared_gpa_bit = tdx_shared_gpa_bit(gpaw)?;
+    let num_vcpus = args.r8 as u32;
+    let max_vcpus = (args.r8 >> 32) as u32;
+    let vcpu_index = args.r9 as u32;
+    Ok(TdVpInfo {
+        gpaw,
+        shared_gpa_bit,
+        private_gpa_mask: shared_gpa_bit - 1,
+        attributes: args.rdx,
+        num_vcpus,
+        max_vcpus,
+        vcpu_index,
+    })
+}
+
+/// Executes `TDG.VP.VEINFO.GET` once, returning the cleared `#VE` info into
+/// private state.
+pub fn td_ve_info_get(backend: &mut impl TdcallBackend) -> Result<TdVeInfo, TdxError> {
+    let mut args = TdcallArgs::zeroed();
+    let status = backend.tdcall(TDG_VP_VEINFO_GET, &mut args);
+    if status != TDX_SUCCESS {
+        return Err(TdxError::TdcallFailed {
+            leaf: TDG_VP_VEINFO_GET,
+            status,
+        });
+    }
+    Ok(TdVeInfo {
+        exit_reason_raw: args.rcx as u32,
+        exit_qualification: args.rdx,
+        guest_linear_address: args.r8,
+        guest_physical_address: args.r9,
+        instr_len: args.r10 as u32,
+        instr_info: (args.r10 >> 32) as u32,
+    })
+}
+
+/// Validates and sanitizes a `TDG.VP.VMCALL` argument bag, explicitly zeroing
+/// every register not included in `expose_mask` so no hypervisor register
+/// secrets can leak to L0.
+pub fn sanitize_vmcall_args(
+    expose_mask: u64,
+    mut args: TdcallArgs,
+) -> Result<TdcallArgs, TdxError> {
+    if (expose_mask & !TDVMCALL_ALLOWED_EXPOSE_MASK) != 0 {
+        return Err(TdxError::InvalidExposeMask(expose_mask));
+    }
+    args.rcx = expose_mask;
+    if (expose_mask & TDVMCALL_REG_RDX) == 0 {
+        args.rdx = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_RBX) == 0 {
+        args.rbx = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_RSI) == 0 {
+        args.rsi = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_RDI) == 0 {
+        args.rdi = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R8) == 0 {
+        args.r8 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R9) == 0 {
+        args.r9 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R10) == 0 {
+        args.r10 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R11) == 0 {
+        args.r11 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R12) == 0 {
+        args.r12 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R13) == 0 {
+        args.r13 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R14) == 0 {
+        args.r14 = 0;
+    }
+    if (expose_mask & TDVMCALL_REG_R15) == 0 {
+        args.r15 = 0;
+    }
+    Ok(args)
+}
+
+/// Executes a standard `TDG.VP.VMCALL` after sanitizing all non-exposed GPRs.
+pub fn td_vmcall(
+    backend: &mut impl TdcallBackend,
+    expose_mask: u64,
+    args: &mut TdcallArgs,
+) -> Result<(), TdxError> {
+    let required = TDVMCALL_REG_R10 | TDVMCALL_REG_R11;
+    let mask = expose_mask | required;
+    let mut sanitized = sanitize_vmcall_args(mask, *args)?;
+    sanitized.r10 = TDX_HYPERCALL_STANDARD;
+    let status = backend.tdcall(TDG_VP_VMCALL, &mut sanitized);
+    *args = sanitized;
+    if status != TDX_SUCCESS {
+        return Err(TdxError::TdcallFailed {
+            leaf: TDG_VP_VMCALL,
+            status,
+        });
+    }
+    Ok(())
+}
+
+/// Calls `TDG.VP.VMCALL<GetTdVmCallInfo>` (`0x10000`).
+pub fn tdvmcall_get_info(backend: &mut impl TdcallBackend) -> Result<TdVmCallInfo, TdxError> {
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = TDVMCALL_GET_TD_VM_CALL_INFO;
+    let mask = TDVMCALL_REG_R10
+        | TDVMCALL_REG_R11
+        | TDVMCALL_REG_R12
+        | TDVMCALL_REG_R13
+        | TDVMCALL_REG_R14;
+    td_vmcall(backend, mask, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: TDVMCALL_GET_TD_VM_CALL_INFO,
+            status: args.r10,
+        });
+    }
+    Ok(TdVmCallInfo {
+        r11: args.r11,
+        r12: args.r12,
+        r13: args.r13,
+        r14: args.r14,
+    })
+}
+
+/// Validates a private GPA range `[gpa, gpa + len)` for `TDG.MEM.PAGE.ACCEPT`.
+fn validate_private_page_range(shared_bit: u64, gpa: u64, len: u64) -> Result<u64, TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    if len == 0 || (gpa & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
+        return Err(TdxError::InvalidGpaRange { gpa, len });
+    }
+    if has_shared_gpa_bit(gpa, shared_bit) {
+        return Err(TdxError::UnexpectedSharedBitPolarity {
+            gpa,
+            expected_shared: false,
+        });
+    }
+    let end = gpa
+        .checked_add(len)
+        .ok_or(TdxError::InvalidGpaRange { gpa, len })?;
+    if end > shared_bit {
+        return Err(TdxError::InvalidGpaRange { gpa, len });
+    }
+    Ok(end)
+}
+
+/// Executes a single `TDG.MEM.PAGE.ACCEPT` call with bounded retry on
+/// `TDX_OPERAND_BUSY`.
+fn accept_single_page(
+    backend: &mut impl TdcallBackend,
+    shared_bit: u64,
+    gpa: u64,
+    level: u64,
+    stats: &mut AcceptStats,
+) -> Result<u64, TdxError> {
+    let align = match level {
+        TDX_PAGE_LEVEL_4K => PAGE_SIZE,
+        TDX_PAGE_LEVEL_2M => LARGE_PAGE_SIZE,
+        _ => return Err(TdxError::InvalidAcceptArgs { gpa, level }),
+    };
+    if (gpa & (align - 1)) != 0 || has_shared_gpa_bit(gpa, shared_bit) || gpa >= shared_bit {
+        return Err(TdxError::InvalidAcceptArgs { gpa, level });
+    }
+
+    for attempt in 0..=MAX_ACCEPT_BUSY_RETRIES {
+        let mut args = TdcallArgs::zeroed();
+        args.rcx = gpa | level;
+        let status = backend.tdcall(TDG_MEM_PAGE_ACCEPT, &mut args);
+        let code = tdx_status_code(status);
+        if status == TDX_SUCCESS
+            || code == TDX_PAGE_ALREADY_ACCEPTED
+            || code == TDX_PAGE_SIZE_MISMATCH
+        {
+            return Ok(status);
+        }
+        if code == TDX_OPERAND_BUSY {
+            if attempt == MAX_ACCEPT_BUSY_RETRIES {
+                return Err(TdxError::AcceptBusyLimitExceeded { gpa });
+            }
+            stats.busy_retries += 1;
+            continue;
+        }
+        return Err(TdxError::TdcallFailed {
+            leaf: TDG_MEM_PAGE_ACCEPT,
+            status,
+        });
+    }
+    Err(TdxError::AcceptBusyLimitExceeded { gpa })
+}
+
+/// Accepts private guest memory `[start_gpa, start_gpa + len)` via
+/// `TDG.MEM.PAGE.ACCEPT`.
+///
+/// Prefers 2 MiB accepts when aligned and automatically falls back to
+/// `512 × 4 KiB` accepts on `TDX_PAGE_SIZE_MISMATCH`. Both `TDX_SUCCESS` and
+/// `TDX_PAGE_ALREADY_ACCEPTED` are treated as success.
+pub fn accept_private_range(
+    backend: &mut impl TdcallBackend,
+    shared_bit: u64,
+    start_gpa: u64,
+    len: u64,
+) -> Result<AcceptStats, TdxError> {
+    let end = validate_private_page_range(shared_bit, start_gpa, len)?;
+    let mut stats = AcceptStats::default();
+    let mut cur = start_gpa;
+
+    while cur < end {
+        let remaining = end - cur;
+        if (cur & (LARGE_PAGE_SIZE - 1)) == 0 && remaining >= LARGE_PAGE_SIZE {
+            let status =
+                accept_single_page(backend, shared_bit, cur, TDX_PAGE_LEVEL_2M, &mut stats)?;
+            let code = tdx_status_code(status);
+            if status == TDX_SUCCESS {
+                stats.accepted_2m += 1;
+                cur += LARGE_PAGE_SIZE;
+                continue;
+            }
+            if code == TDX_PAGE_ALREADY_ACCEPTED {
+                stats.already_accepted += 1;
+                cur += LARGE_PAGE_SIZE;
+                continue;
+            }
+            if code == TDX_PAGE_SIZE_MISMATCH {
+                stats.splits_2m_to_4k += 1;
+                for i in 0..PAGES_PER_2M {
+                    let sub_gpa = cur + (i as u64) * PAGE_SIZE;
+                    let sub_status = accept_single_page(
+                        backend,
+                        shared_bit,
+                        sub_gpa,
+                        TDX_PAGE_LEVEL_4K,
+                        &mut stats,
+                    )?;
+                    let sub_code = tdx_status_code(sub_status);
+                    if sub_status == TDX_SUCCESS {
+                        stats.accepted_4k += 1;
+                    } else if sub_code == TDX_PAGE_ALREADY_ACCEPTED {
+                        stats.already_accepted += 1;
+                    } else {
+                        return Err(TdxError::TdcallFailed {
+                            leaf: TDG_MEM_PAGE_ACCEPT,
+                            status: sub_status,
+                        });
+                    }
+                }
+                cur += LARGE_PAGE_SIZE;
+                continue;
+            }
+            return Err(TdxError::TdcallFailed {
+                leaf: TDG_MEM_PAGE_ACCEPT,
+                status,
+            });
+        }
+
+        let status = accept_single_page(backend, shared_bit, cur, TDX_PAGE_LEVEL_4K, &mut stats)?;
+        let code = tdx_status_code(status);
+        if status == TDX_SUCCESS {
+            stats.accepted_4k += 1;
+        } else if code == TDX_PAGE_ALREADY_ACCEPTED {
+            stats.already_accepted += 1;
+        } else {
+            return Err(TdxError::TdcallFailed {
+                leaf: TDG_MEM_PAGE_ACCEPT,
+                status,
+            });
+        }
+        cur += PAGE_SIZE;
+    }
+
+    Ok(stats)
+}
+
+/// Strict `L0_SWIOTLB` confinement guard for `TDG.VP.VMCALL<MapGPA>` (`HV45`).
+///
+/// Validates:
+/// - `map` passes full validation and `map.swiotlb` is disjoint from `hv_reserved`,
+///   `pt_pool`, and all partition slices `R_0..=R_N`.
+/// - `shared_bit` is exact (`1 << 47` or `1 << 51`).
+/// - `len > 0`, 4 KiB-aligned `gpa` and `len`, no overflow, and base end `<= shared_bit`.
+/// - Input `gpa` matches `to_shared` polarity (`shared_bit` set iff transitioning
+///   an already-shared range, or callers pass raw canonical GPA to
+///   [`map_swiotlb_to_shared`]).
+/// - The entire unmasked range lies strictly inside `map.swiotlb` AND is disjoint
+///   from all private regions.
+///
+/// Returns the unmasked base GPA on success.
+pub fn validate_map_gpa_request(
+    map: &StaticPartitionMap,
+    shared_bit: u64,
+    raw_gpa: u64,
+    len: u64,
+    to_shared: bool,
+) -> Result<u64, TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    let swiotlb = verify_swiotlb_disjoint(map).map_err(|_| TdxError::SwiotlbOverlap)?;
+    let has_shared = has_shared_gpa_bit(raw_gpa, shared_bit);
+    if has_shared != to_shared {
+        return Err(TdxError::UnexpectedSharedBitPolarity {
+            gpa: raw_gpa,
+            expected_shared: to_shared,
+        });
+    }
+    let base = strip_shared_gpa_bit(raw_gpa, shared_bit);
+    if len == 0 || (base & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
+        return Err(TdxError::InvalidGpaRange { gpa: base, len });
+    }
+    let end = base
+        .checked_add(len)
+        .ok_or(TdxError::InvalidGpaRange { gpa: base, len })?;
+    if end > shared_bit {
+        return Err(TdxError::InvalidGpaRange { gpa: base, len });
+    }
+    if !is_hpa_range_in_swiotlb(swiotlb, base, len) {
+        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
+    }
+    if !is_range_disjoint_from_private_regions(map, HpaRange::new(base, len)) {
+        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
+    }
+    Ok(base)
+}
+
+/// Converts a range strictly inside `L0_SWIOTLB` to shared (`to_shared = true`)
+/// or back to private (`to_shared = false`) via `TDG.VP.VMCALL<MapGPA>`, with
+/// bounded retry handling on `TDVMCALL_STATUS_RETRY`.
+///
+/// The caller supplies `base_gpa` **without** `shared_gpa_bit`; this function
+/// validates strict `L0_SWIOTLB` confinement before applying `shared_gpa_bit`
+/// (when `to_shared == true`).
+pub fn map_gpa_range(
+    backend: &mut impl TdcallBackend,
+    map: &StaticPartitionMap,
+    shared_bit: u64,
+    base_gpa: u64,
+    len: u64,
+    to_shared: bool,
+) -> Result<MapGpaStats, TdxError> {
+    if has_shared_gpa_bit(base_gpa, shared_bit) {
+        return Err(TdxError::UnexpectedSharedBitPolarity {
+            gpa: base_gpa,
+            expected_shared: false,
+        });
+    }
+    let tagged_start = if to_shared {
+        base_gpa | shared_bit
+    } else {
+        base_gpa
+    };
+    let start = validate_map_gpa_request(map, shared_bit, tagged_start, len, to_shared)?;
+    let end = start + len;
+
+    let mut cur = start;
+    let mut stats = MapGpaStats::default();
+    let expose = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12 | TDVMCALL_REG_R13;
+
+    loop {
+        let remaining = end - cur;
+        let tagged_cur = if to_shared { cur | shared_bit } else { cur };
+        let mut args = TdcallArgs::zeroed();
+        args.r11 = TDVMCALL_MAP_GPA;
+        args.r12 = tagged_cur;
+        args.r13 = remaining;
+
+        stats.calls += 1;
+        td_vmcall(backend, expose, &mut args)?;
+
+        match args.r10 {
+            TDVMCALL_STATUS_SUCCESS => return Ok(stats),
+            TDVMCALL_STATUS_RETRY => {
+                if stats.retries >= MAX_MAP_GPA_RETRIES {
+                    return Err(TdxError::MapGpaRetryLimitExceeded {
+                        retries: stats.retries,
+                    });
+                }
+                let next_tagged = args.r11;
+                if has_shared_gpa_bit(next_tagged, shared_bit) != to_shared {
+                    return Err(TdxError::InvalidMapGpaRetry {
+                        next_gpa: next_tagged,
+                    });
+                }
+                let next_base = strip_shared_gpa_bit(next_tagged, shared_bit);
+                if (next_base & (PAGE_SIZE - 1)) != 0 || next_base < cur || next_base >= end {
+                    return Err(TdxError::InvalidMapGpaRetry {
+                        next_gpa: next_tagged,
+                    });
+                }
+                stats.retries += 1;
+                cur = next_base;
+            }
+            status => {
+                return Err(TdxError::VmcallFailed {
+                    subfunc: TDVMCALL_MAP_GPA,
+                    status,
+                });
+            }
+        }
+    }
+}
+
+/// Converts a validated `L0_SWIOTLB` sub-range from private to shared via
+/// `TDG.VP.VMCALL<MapGPA>`.
+pub fn map_swiotlb_to_shared(
+    backend: &mut impl TdcallBackend,
+    map: &StaticPartitionMap,
+    shared_bit: u64,
+    base_gpa: u64,
+    len: u64,
+) -> Result<MapGpaStats, TdxError> {
+    map_gpa_range(backend, map, shared_bit, base_gpa, len, true)
+}
+
+/// Converts a validated `L0_SWIOTLB` sub-range back from shared to private and
+/// accepts the private pages via `TDG.MEM.PAGE.ACCEPT`.
+pub fn reclaim_swiotlb_to_private(
+    backend: &mut impl TdcallBackend,
+    map: &StaticPartitionMap,
+    shared_bit: u64,
+    base_gpa: u64,
+    len: u64,
+) -> Result<(MapGpaStats, AcceptStats), TdxError> {
+    let map_stats = map_gpa_range(backend, map, shared_bit, base_gpa, len, false)?;
+    let accept_stats = accept_private_range(backend, shared_bit, base_gpa, len)?;
+    Ok((map_stats, accept_stats))
+}
+
+/// Verifies that a single page-table entry does **not** set `shared_bit`.
+pub const fn validate_private_pte(pte: u64, shared_bit: u64) -> Result<(), TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    if (pte & PTE_PRESENT) != 0 && (pte & shared_bit) != 0 {
+        return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
+    }
+    Ok(())
+}
+
+/// Enforces the `L0_SWIOTLB` shared-GPA invariant on a single page-table entry.
+///
+/// - Absent entries pass.
+/// - Intermediate (non-leaf) entries must **never** set `shared_bit`.
+/// - Present leaf entries with `shared_bit` set must cover a region strictly
+///   inside `swiotlb` (both 4 KiB and 2 MiB `PTE_HUGE` leaves).
+pub const fn validate_pte_shared_bit_policy(
+    pte: u64,
+    shared_bit: u64,
+    swiotlb: HpaRange,
+    is_leaf: bool,
+) -> Result<(), TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    if (pte & PTE_PRESENT) == 0 || (pte & shared_bit) == 0 {
+        return Ok(());
+    }
+    if !is_leaf {
+        return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
+    }
+    let phys = (pte & PTE_ADDR_MASK) & !shared_bit;
+    let size = if (pte & PTE_HUGE) != 0 {
+        LARGE_PAGE_SIZE
+    } else {
+        PAGE_SIZE
+    };
+    if !is_hpa_range_in_swiotlb(swiotlb, phys, size) {
+        return Err(TdxError::SharedPteOutsideSwiotlb { phys, size });
+    }
+    Ok(())
+}
+
+/// Recursively walks a 4-level x86-64 page-table tree rooted at `root_hpa` and
+/// proves that **no** present entry (intermediate or leaf) sets `shared_bit`.
+///
+/// Bounded by `max_entries_scanned` to guarantee termination. Returns the
+/// number of present entries inspected.
+pub fn validate_private_page_table_tree<M: PageTableMemory>(
+    mem: &M,
+    root_hpa: u64,
+    shared_bit: u64,
+    max_entries_scanned: usize,
+) -> Result<usize, TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    if has_shared_gpa_bit(root_hpa, shared_bit) || !is_valid_phys_4k(root_hpa) {
+        return Err(TdxError::InvalidPageTableRoot(root_hpa));
+    }
+    let mut scanned = 0usize;
+    scan_pt_level(
+        mem,
+        root_hpa,
+        4,
+        shared_bit,
+        max_entries_scanned,
+        &mut scanned,
+    )?;
+    Ok(scanned)
+}
+
+fn scan_pt_level<M: PageTableMemory>(
+    mem: &M,
+    table_hpa: u64,
+    level: u8,
+    shared_bit: u64,
+    max_entries: usize,
+    scanned: &mut usize,
+) -> Result<(), TdxError> {
+    for idx in 0..ENTRIES_PER_TABLE {
+        let raw = mem.read_entry(table_hpa, idx);
+        let entry = PageTableEntry(raw);
+        if !entry.is_present() {
+            continue;
+        }
+        *scanned = scanned
+            .checked_add(1)
+            .ok_or(TdxError::PtScanBudgetExceeded)?;
+        if *scanned > max_entries {
+            return Err(TdxError::PtScanBudgetExceeded);
+        }
+        validate_private_pte(raw, shared_bit)?;
+        if level > 1 && !(level < 4 && entry.is_huge()) {
+            let child = entry.addr();
+            scan_pt_level(mem, child, level - 1, shared_bit, max_entries, scanned)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `leaf` is allowlisted for `#VE` `CPUID` pass-through.
+#[must_use]
+pub const fn is_allowed_tdx_cpuid(leaf: u32) -> bool {
+    matches!(
+        leaf,
+        0x00 | 0x01
+            | 0x0B
+            | 0x0D
+            | 0x15
+            | 0x16
+            | 0x1F
+            | TDX_CPUID_LEAF
+            | 0x8000_0000
+            | 0x8000_0001
+            | 0x8000_0008
+    )
+}
+
+/// Returns `true` if `(msr, is_write)` is allowlisted for `#VE` MSR access.
+#[must_use]
+pub const fn is_allowed_tdx_msr(msr: u32, is_write: bool) -> bool {
+    match msr {
+        MSR_IA32_APIC_BASE
+        | MSR_IA32_X2APIC_ID
+        | MSR_IA32_X2APIC_VERSION
+        | MSR_IA32_X2APIC_CUR_COUNT => !is_write,
+        MSR_IA32_X2APIC_EOI => is_write,
+        MSR_IA32_TSC_DEADLINE
+        | MSR_IA32_X2APIC_TPR
+        | MSR_IA32_X2APIC_SIVR
+        | MSR_IA32_X2APIC_ESR
+        | MSR_IA32_X2APIC_ICR
+        | MSR_IA32_X2APIC_LVT_TIMER
+        | MSR_IA32_X2APIC_INIT_COUNT
+        | MSR_IA32_X2APIC_DIV_CONF => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `(port, size, is_in)` is allowed under `test-console`.
+///
+/// Without the `test-console` feature, **all** `#VE` I/O port exits are denied.
+#[must_use]
+pub const fn is_allowed_tdx_io_port(port: u16, size: u8, is_in: bool) -> bool {
+    #[cfg(feature = "test-console")]
+    {
+        if port >= crate::COM1_PORT && port < crate::COM1_PORT + 8 {
+            return size == 1;
+        }
+        if !is_in && port >= crate::DEBUG_EXIT_PORT && port < crate::DEBUG_EXIT_PORT + 4 {
+            return size == 4;
+        }
+        false
+    }
+    #[cfg(not(feature = "test-console"))]
+    {
+        let _ = (port, size, is_in);
+        false
+    }
+}
+
+/// Per-core non-nested `#VE` guard array (zero `GSBASE` reliance).
+pub struct VeNestingTracker {
+    active: [AtomicBool; MAX_CORES],
+}
+
+impl Default for VeNestingTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VeNestingTracker {
+    /// Creates an idle [`VeNestingTracker`] with all cores outside `#VE`.
+    #[must_use]
+    pub const fn new() -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const FALSE: AtomicBool = AtomicBool::new(false);
+        Self {
+            active: [FALSE; MAX_CORES],
+        }
+    }
+
+    /// Acquires the non-nested `#VE` guard for `core_id`, returning
+    /// [`TdxError::NestedVe`] if a `#VE` is already active on that core.
+    pub fn enter(&self, core_id: usize) -> Result<VeNestingGuard<'_>, TdxError> {
+        let slot = self
+            .active
+            .get(core_id)
+            .ok_or(TdxError::InvalidCoreId(core_id))?;
+        if slot
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(TdxError::NestedVe);
+        }
+        Ok(VeNestingGuard { slot })
+    }
+
+    /// Returns `true` if `core_id` is currently inside a `#VE` handler.
+    #[must_use]
+    pub fn is_active(&self, core_id: usize) -> bool {
+        self.active
+            .get(core_id)
+            .is_some_and(|s| s.load(Ordering::Acquire))
+    }
+}
+
+/// RAII guard clearing the per-core `#VE` nesting flag on exit.
+pub struct VeNestingGuard<'a> {
+    slot: &'a AtomicBool,
+}
+
+impl Drop for VeNestingGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.store(false, Ordering::Release);
+    }
+}
+
+/// Validates and handles a single `#VE` (vector `20`) exception using
+/// `backend`, `tracker`, `policy`, and `mmio_decoder`.
+///
+/// Enforces:
+/// 1. `frame.vector == 20` (`ExceptionVector::VirtualizationException`).
+/// 2. Non-nested `#VE` guard per `core_id`.
+/// 3. Single `TDG.VP.VEINFO.GET` read into private state.
+/// 4. Valid `instr_len` (`1..=15`) and canonical `next_rip`.
+/// 5. Strict allowlisting for `CPUID`, `RDMSR`/`WRMSR`, validated shared-GPA
+///    upstream `MMIO`, and `test-console`-gated `IO`.
+/// 6. All disallowed/hostile exits fail closed without advancing `RIP` or
+///    mutating `gprs`.
+pub fn handle_ve_with_backend(
+    core_id: usize,
+    tracker: &VeNestingTracker,
+    backend: &mut impl TdcallBackend,
+    policy: &VePolicy<'_>,
+    mmio_decoder: &impl MmioAccessDecoder,
+    frame: &ExceptionFrame,
+    gprs: &mut SavedExceptionGprs,
+) -> VeOutcome {
+    if frame.vector != u64::from(ExceptionVector::VirtualizationException.as_u8()) {
+        return VeOutcome::FatalRejected(TdxError::WrongVector(frame.vector));
+    }
+
+    let _guard = match tracker.enter(core_id) {
+        Ok(guard) => guard,
+        Err(TdxError::NestedVe) => return VeOutcome::FatalNestedVe,
+        Err(err) => return VeOutcome::FatalRejected(err),
+    };
+
+    if !is_valid_shared_gpa_bit(policy.shared_gpa_bit) {
+        return VeOutcome::FatalRejected(TdxError::UnsupportedGpaw(policy.shared_gpa_bit));
+    }
+
+    let ve_info = match td_ve_info_get(backend) {
+        Ok(info) => info,
+        Err(err) => return VeOutcome::FatalRejected(err),
+    };
+
+    if ve_info.failed_vmentry() {
+        return VeOutcome::FatalRejected(TdxError::DisallowedVeExit {
+            exit_reason: ve_info.exit_reason_raw,
+        });
+    }
+
+    if ve_info.instr_len == 0 || ve_info.instr_len > MAX_X86_INSTR_LEN {
+        return VeOutcome::FatalRejected(TdxError::InvalidVeInstrLen(ve_info.instr_len));
+    }
+
+    let origin = if ExceptionOrigin::from_cs(frame.cs).is_user() && frame.from_user == 1 {
+        ExceptionOrigin::User
+    } else {
+        ExceptionOrigin::Supervisor
+    };
+
+    let Some(next_rip) = frame.rip.checked_add(u64::from(ve_info.instr_len)) else {
+        return VeOutcome::FatalRejected(TdxError::InvalidNextRip(u64::MAX));
+    };
+    if validate_advance_rip(origin, next_rip).is_err() {
+        return VeOutcome::FatalRejected(TdxError::InvalidNextRip(next_rip));
+    }
+
+    let reason = ve_info.basic_exit_reason();
+    let res = match reason {
+        VMX_EXIT_CPUID => handle_ve_cpuid(backend, gprs),
+        VMX_EXIT_MSR_READ => {
+            if origin.is_user() {
+                Err(TdxError::UserOriginDenied {
+                    exit_reason: reason,
+                })
+            } else {
+                handle_ve_msr_read(backend, gprs)
+            }
+        }
+        VMX_EXIT_MSR_WRITE => {
+            if origin.is_user() {
+                Err(TdxError::UserOriginDenied {
+                    exit_reason: reason,
+                })
+            } else {
+                handle_ve_msr_write(backend, gprs)
+            }
+        }
+        VMX_EXIT_IO_INSTRUCTION => {
+            if origin.is_user() {
+                Err(TdxError::UserOriginDenied {
+                    exit_reason: reason,
+                })
+            } else {
+                handle_ve_io(backend, &ve_info, gprs)
+            }
+        }
+        VMX_EXIT_EPT_VIOLATION => {
+            if origin.is_user() {
+                Err(TdxError::UserOriginDenied {
+                    exit_reason: reason,
+                })
+            } else {
+                handle_ve_mmio(backend, policy, mmio_decoder, frame, &ve_info, gprs)
+            }
+        }
+        _ => Err(TdxError::DisallowedVeExit {
+            exit_reason: ve_info.exit_reason_raw,
+        }),
+    };
+
+    match res {
+        Ok(gprs_modified) => VeOutcome::Handled {
+            next_rip,
+            gprs_modified,
+        },
+        Err(err) => VeOutcome::FatalRejected(err),
+    }
+}
+
+fn handle_ve_cpuid(
+    backend: &mut impl TdcallBackend,
+    gprs: &mut SavedExceptionGprs,
+) -> Result<bool, TdxError> {
+    let leaf = gprs.rax as u32;
+    let subleaf = gprs.rcx as u32;
+    if !is_allowed_tdx_cpuid(leaf) {
+        return Err(TdxError::DisallowedCpuidLeaf(leaf));
+    }
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = u64::from(VMX_EXIT_CPUID);
+    args.r12 = u64::from(leaf);
+    args.r13 = u64::from(subleaf);
+    let expose = TDVMCALL_REG_R10
+        | TDVMCALL_REG_R11
+        | TDVMCALL_REG_R12
+        | TDVMCALL_REG_R13
+        | TDVMCALL_REG_R14
+        | TDVMCALL_REG_R15;
+    td_vmcall(backend, expose, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: u64::from(VMX_EXIT_CPUID),
+            status: args.r10,
+        });
+    }
+    gprs.rax = args.r12 & 0xFFFF_FFFF;
+    gprs.rbx = args.r13 & 0xFFFF_FFFF;
+    gprs.rcx = args.r14 & 0xFFFF_FFFF;
+    gprs.rdx = args.r15 & 0xFFFF_FFFF;
+    Ok(true)
+}
+
+fn handle_ve_msr_read(
+    backend: &mut impl TdcallBackend,
+    gprs: &mut SavedExceptionGprs,
+) -> Result<bool, TdxError> {
+    let msr = gprs.rcx as u32;
+    if !is_allowed_tdx_msr(msr, false) {
+        return Err(TdxError::DisallowedMsr {
+            msr,
+            is_write: false,
+        });
+    }
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = u64::from(VMX_EXIT_MSR_READ);
+    args.r12 = u64::from(msr);
+    let expose = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12;
+    td_vmcall(backend, expose, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: u64::from(VMX_EXIT_MSR_READ),
+            status: args.r10,
+        });
+    }
+    let val = args.r11;
+    gprs.rax = val & 0xFFFF_FFFF;
+    gprs.rdx = val >> 32;
+    Ok(true)
+}
+
+fn handle_ve_msr_write(
+    backend: &mut impl TdcallBackend,
+    gprs: &SavedExceptionGprs,
+) -> Result<bool, TdxError> {
+    let msr = gprs.rcx as u32;
+    if !is_allowed_tdx_msr(msr, true) {
+        return Err(TdxError::DisallowedMsr {
+            msr,
+            is_write: true,
+        });
+    }
+    let val = ((gprs.rdx & 0xFFFF_FFFF) << 32) | (gprs.rax & 0xFFFF_FFFF);
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = u64::from(VMX_EXIT_MSR_WRITE);
+    args.r12 = u64::from(msr);
+    args.r13 = val;
+    let expose = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12 | TDVMCALL_REG_R13;
+    td_vmcall(backend, expose, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: u64::from(VMX_EXIT_MSR_WRITE),
+            status: args.r10,
+        });
+    }
+    Ok(false)
+}
+
+fn handle_ve_io(
+    backend: &mut impl TdcallBackend,
+    ve_info: &TdVeInfo,
+    gprs: &mut SavedExceptionGprs,
+) -> Result<bool, TdxError> {
+    let qual = ve_info.exit_qualification;
+    let size_code = (qual & 0x7) as u8;
+    let size = match size_code {
+        0 => 1u8,
+        1 => 2u8,
+        3 => 4u8,
+        _ => {
+            return Err(TdxError::DisallowedIoPort {
+                port: 0,
+                size: 0,
+                is_in: false,
+            });
+        }
+    };
+    let is_in = ((qual >> 3) & 1) != 0;
+    let is_string = ((qual >> 4) & 1) != 0;
+    let is_rep = ((qual >> 5) & 1) != 0;
+    let is_imm = ((qual >> 6) & 1) != 0;
+    let port = if is_imm {
+        ((qual >> 16) & 0xFFFF) as u16
+    } else {
+        (gprs.rdx & 0xFFFF) as u16
+    };
+    if is_string || is_rep || !is_allowed_tdx_io_port(port, size, is_in) {
+        return Err(TdxError::DisallowedIoPort { port, size, is_in });
+    }
+
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = u64::from(VMX_EXIT_IO_INSTRUCTION);
+    args.r12 = u64::from(size);
+    // Note: VMX IO qual bit 3 is 0=OUT/1=IN, whereas GHCI v1.5 R13 is 0=READ/1=WRITE.
+    args.r13 = if is_in {
+        TDVMCALL_IO_READ
+    } else {
+        TDVMCALL_IO_WRITE
+    };
+    args.r14 = u64::from(port);
+    if !is_in {
+        args.r15 = match size {
+            1 => gprs.rax & 0xFF,
+            2 => gprs.rax & 0xFFFF,
+            4 => gprs.rax & 0xFFFF_FFFF,
+            _ => unreachable!(),
+        };
+    }
+    let expose = TDVMCALL_REG_R10
+        | TDVMCALL_REG_R11
+        | TDVMCALL_REG_R12
+        | TDVMCALL_REG_R13
+        | TDVMCALL_REG_R14
+        | TDVMCALL_REG_R15;
+    td_vmcall(backend, expose, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: u64::from(VMX_EXIT_IO_INSTRUCTION),
+            status: args.r10,
+        });
+    }
+    if is_in {
+        match size {
+            1 => gprs.rax = (gprs.rax & !0xFF) | (args.r11 & 0xFF),
+            2 => gprs.rax = (gprs.rax & !0xFFFF) | (args.r11 & 0xFFFF),
+            4 => gprs.rax = args.r11 & 0xFFFF_FFFF,
+            _ => unreachable!(),
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn handle_ve_mmio(
+    backend: &mut impl TdcallBackend,
+    policy: &VePolicy<'_>,
+    mmio_decoder: &impl MmioAccessDecoder,
+    frame: &ExceptionFrame,
+    ve_info: &TdVeInfo,
+    gprs: &mut SavedExceptionGprs,
+) -> Result<bool, TdxError> {
+    let qual = ve_info.exit_qualification;
+    let is_read = (qual & 1) != 0;
+    let is_write = (qual & 2) != 0;
+    let is_fetch = (qual & 4) != 0;
+    if is_fetch || is_read == is_write {
+        return Err(TdxError::DisallowedMmio {
+            gpa: ve_info.guest_physical_address,
+            size: 0,
+            is_write,
+        });
+    }
+
+    // Must access a shared GPA (never a faulting private RAM page).
+    if !has_shared_gpa_bit(ve_info.guest_physical_address, policy.shared_gpa_bit) {
+        return Err(TdxError::DisallowedMmio {
+            gpa: ve_info.guest_physical_address,
+            size: 0,
+            is_write,
+        });
+    }
+    let mmio_gpa = strip_shared_gpa_bit(ve_info.guest_physical_address, policy.shared_gpa_bit);
+
+    let Some(access) = mmio_decoder.decode_mmio(frame, gprs, ve_info) else {
+        return Err(TdxError::DisallowedMmio {
+            gpa: mmio_gpa,
+            size: 0,
+            is_write,
+        });
+    };
+    if access.is_write != is_write || !matches!(access.size, 1 | 2 | 4 | 8) {
+        return Err(TdxError::DisallowedMmio {
+            gpa: mmio_gpa,
+            size: access.size,
+            is_write,
+        });
+    }
+    let size_u64 = u64::from(access.size);
+    if (mmio_gpa & (size_u64 - 1)) != 0 {
+        return Err(TdxError::DisallowedMmio {
+            gpa: mmio_gpa,
+            size: access.size,
+            is_write,
+        });
+    }
+    let mmio_range = HpaRange::new(mmio_gpa, size_u64);
+    if mmio_range.end().is_none()
+        || !policy
+            .allowed_mmio
+            .iter()
+            .any(|win| win.contains_range(&mmio_range))
+        || !is_range_disjoint_from_private_regions(policy.map, mmio_range)
+        || mmio_range.overlaps(&policy.map.swiotlb)
+    {
+        return Err(TdxError::DisallowedMmio {
+            gpa: mmio_gpa,
+            size: access.size,
+            is_write,
+        });
+    }
+
+    let mut args = TdcallArgs::zeroed();
+    args.r11 = u64::from(VMX_EXIT_EPT_VIOLATION);
+    args.r12 = size_u64;
+    args.r13 = if is_write {
+        TDVMCALL_MMIO_WRITE
+    } else {
+        TDVMCALL_MMIO_READ
+    };
+    args.r14 = mmio_gpa | policy.shared_gpa_bit;
+    if is_write {
+        args.r15 = match access.size {
+            1 => access.write_data & 0xFF,
+            2 => access.write_data & 0xFFFF,
+            4 => access.write_data & 0xFFFF_FFFF,
+            8 => access.write_data,
+            _ => unreachable!(),
+        };
+    }
+    let expose = TDVMCALL_REG_R10
+        | TDVMCALL_REG_R11
+        | TDVMCALL_REG_R12
+        | TDVMCALL_REG_R13
+        | TDVMCALL_REG_R14
+        | TDVMCALL_REG_R15;
+    td_vmcall(backend, expose, &mut args)?;
+    if args.r10 != TDVMCALL_STATUS_SUCCESS {
+        return Err(TdxError::VmcallFailed {
+            subfunc: u64::from(VMX_EXIT_EPT_VIOLATION),
+            status: args.r10,
+        });
+    }
+    if !is_write {
+        access.dst_reg.store_into(gprs, access.size, args.r11);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Converts a [`VeOutcome`] into `HV07`'s [`ExceptionAction`], failing closed
+/// whenever a handled exit required GPR writeback that cannot flow through
+/// `HV07`'s immutable `&SavedExceptionGprs` hook.
+#[must_use]
+pub const fn ve_outcome_to_exception_action(outcome: VeOutcome) -> ExceptionAction {
+    match outcome {
+        VeOutcome::Handled {
+            next_rip,
+            gprs_modified: false,
+        } => ExceptionAction::AdvanceRip { next_rip },
+        VeOutcome::Handled {
+            gprs_modified: true,
+            next_rip: _,
+        }
+        | VeOutcome::FatalNestedVe
+        | VeOutcome::FatalRejected(_) => ExceptionAction::FatalHvPanic {
+            vector: ExceptionVector::VirtualizationException,
+            error_code: 0,
+        },
+    }
+}
+
+static PREV_EXCEPTION_GPRS_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs the `#VE` (vector `20`) exception hook via `HV07`'s
+/// `swap_exception_gprs_hook`, preserving any previously installed hook (such
+/// as `HV14`'s `run_user_exception_hook`).
+pub fn install_ve_exception_hook() {
+    if let Some(prev) = crate::exceptions::swap_exception_gprs_hook(Some(ve_exception_gprs_hook)) {
+        if prev as *const () != ve_exception_gprs_hook as *const () {
+            PREV_EXCEPTION_GPRS_HOOK.store(prev as *const () as *mut (), Ordering::Release);
+        }
+    }
+}
+
+/// Default `HV07` `ExceptionGprsHook` intercepting vector `20` (`#VE`).
+///
+/// On non-TDX targets or outside bare-metal TDX initialization, vector `20`
+/// fails closed (`FatalHvPanic`) rather than silently resuming with stale GPRs.
+pub fn ve_exception_gprs_hook(
+    frame: &ExceptionFrame,
+    gprs: &SavedExceptionGprs,
+) -> Option<ExceptionAction> {
+    if frame.vector != u64::from(ExceptionVector::VirtualizationException.as_u8()) {
+        let ptr = PREV_EXCEPTION_GPRS_HOOK.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // Safety: PREV_EXCEPTION_GPRS_HOOK only stores ExceptionGprsHook fn pointers.
+            let prev: ExceptionGprsHook = unsafe { core::mem::transmute(ptr) };
+            return prev(frame, gprs);
+        }
+        return None;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if !arch::is_tdx_guest() {
+            return Some(ExceptionAction::FatalHvPanic {
+                vector: ExceptionVector::VirtualizationException,
+                error_code: 0,
+            });
+        }
+        let mut backend = arch::HardwareTdcallBackend;
+        let core_id = arch::current_core_id_from_entry_area();
+        // Fail closed on any `#VE` until `HV43`/`IT08` registers a verified
+        // `StaticPartitionMap` + `VePolicy` and enables mutable GPR writeback
+        // in `HV07`'s assembly tail.
+        let _ = (&mut backend, core_id, gprs);
+        Some(ExceptionAction::FatalHvPanic {
+            vector: ExceptionVector::VirtualizationException,
+            error_code: 0,
+        })
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = gprs;
+        Some(ExceptionAction::FatalHvPanic {
+            vector: ExceptionVector::VirtualizationException,
+            error_code: 0,
+        })
+    }
+}
+
+/// Bare-metal Intel TDX `TDCALL` backend and runtime probe.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod arch {
+    use core::arch::global_asm;
+    use core::mem::offset_of;
+
+    use super::{is_tdx_guest_with, TdcallArgs, TdcallBackend};
+    use crate::entry_area::{TrampolineMeta, ENTRY_AREA_META_VA};
+    use crate::smp::cpuid_count;
+
+    global_asm!(
+        r#"
+        .section .text.tdcall, "ax", @progbits
+        .p2align 4
+        .global cvm_hv_tdcall_raw
+        // System V ABI: rdi = leaf (u64), rsi = args_ptr (*mut TdcallArgs) -> rax = status
+        cvm_hv_tdcall_raw:
+            push rbx
+            push rbp
+            push r12
+            push r13
+            push r14
+            push r15
+            push rsi
+
+            mov rax, rdi
+            mov rcx, qword ptr [rsi + {off_rcx}]
+            mov rdx, qword ptr [rsi + {off_rdx}]
+            mov r8,  qword ptr [rsi + {off_r8}]
+            mov r9,  qword ptr [rsi + {off_r9}]
+            mov r10, qword ptr [rsi + {off_r10}]
+            mov r11, qword ptr [rsi + {off_r11}]
+            mov r12, qword ptr [rsi + {off_r12}]
+            mov r13, qword ptr [rsi + {off_r13}]
+            mov r14, qword ptr [rsi + {off_r14}]
+            mov r15, qword ptr [rsi + {off_r15}]
+            mov rbx, qword ptr [rsi + {off_rbx}]
+            mov rdi, qword ptr [rsi + {off_rdi}]
+            mov rsi, qword ptr [rsi + {off_rsi}]
+            xor ebp, ebp
+
+            // Architectural `tdcall` opcode (0x66 0x0F 0x01 0xCC).
+            .byte 0x66, 0x0f, 0x01, 0xcc
+
+            // Preserve return status in rax while retrieving args_ptr from stack.
+            push rax
+            mov rax, qword ptr [rsp + 8]
+            mov qword ptr [rax + {off_rcx}], rcx
+            mov qword ptr [rax + {off_rdx}], rdx
+            mov qword ptr [rax + {off_r8}],  r8
+            mov qword ptr [rax + {off_r9}],  r9
+            mov qword ptr [rax + {off_r10}], r10
+            mov qword ptr [rax + {off_r11}], r11
+            mov qword ptr [rax + {off_r12}], r12
+            mov qword ptr [rax + {off_r13}], r13
+            mov qword ptr [rax + {off_r14}], r14
+            mov qword ptr [rax + {off_r15}], r15
+            mov qword ptr [rax + {off_rbx}], rbx
+            mov qword ptr [rax + {off_rdi}], rdi
+            mov qword ptr [rax + {off_rsi}], rsi
+            pop rax
+
+            pop rsi
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop rbp
+            pop rbx
+            ret
+        "#,
+        off_rcx = const offset_of!(TdcallArgs, rcx),
+        off_rdx = const offset_of!(TdcallArgs, rdx),
+        off_r8 = const offset_of!(TdcallArgs, r8),
+        off_r9 = const offset_of!(TdcallArgs, r9),
+        off_r10 = const offset_of!(TdcallArgs, r10),
+        off_r11 = const offset_of!(TdcallArgs, r11),
+        off_r12 = const offset_of!(TdcallArgs, r12),
+        off_r13 = const offset_of!(TdcallArgs, r13),
+        off_r14 = const offset_of!(TdcallArgs, r14),
+        off_r15 = const offset_of!(TdcallArgs, r15),
+        off_rbx = const offset_of!(TdcallArgs, rbx),
+        off_rdi = const offset_of!(TdcallArgs, rdi),
+        off_rsi = const offset_of!(TdcallArgs, rsi),
+    );
+
+    extern "C" {
+        fn cvm_hv_tdcall_raw(leaf: u64, args: *mut TdcallArgs) -> u64;
+    }
+
+    /// Bare-metal [`TdcallBackend`] executing the architectural `tdcall` instruction.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct HardwareTdcallBackend;
+
+    impl TdcallBackend for HardwareTdcallBackend {
+        fn tdcall(&mut self, leaf: u64, args: &mut TdcallArgs) -> u64 {
+            // Safety: caller invokes only validated TDX leaves via this module's
+            // typed wrappers; `args` is a valid exclusively owned `TdcallArgs`.
+            unsafe { cvm_hv_tdcall_raw(leaf, args as *mut TdcallArgs) }
+        }
+    }
+
+    /// Runtime probe returning `true` only when executing inside an Intel TDX guest.
+    #[must_use]
+    pub fn is_tdx_guest() -> bool {
+        is_tdx_guest_with(cpuid_count)
+    }
+
+    /// Reads the current physical core ID from `ENTRY_AREA_META_VA` with zero
+    /// `GSBASE` reliance.
+    #[must_use]
+    pub fn current_core_id_from_entry_area() -> usize {
+        let ptr = (ENTRY_AREA_META_VA + offset_of!(TrampolineMeta, core_id) as u64) as *const u64;
+        // Safety: ENTRY_AREA_META_VA maps this core's read/write TrampolineMeta page
+        // in both `hv_cr3[c]` and every guest CR3.
+        unsafe { core::ptr::read_volatile(ptr) as usize }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::collections::BTreeMap;
+    use std::vec;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::entry_area::{HV_CODE64_SELECTOR, USER_CODE64_SELECTOR};
+    use crate::partition_map::{
+        PartitionKind, PartitionSlice, PtFramePool, StaticPartitionMap, AGENT_FIXED_KERNEL_MEM,
+        MAX_P0_WORKERS, MAX_PARTITIONS,
+    };
+
+    const HV_BASE: u64 = 0x0020_0000;
+    const HV_LEN: u64 = 8 * 1024 * 1024;
+    const SWIOTLB_BASE: u64 = 0x00A0_0000;
+    const SWIOTLB_LEN: u64 = 64 * 1024 * 1024;
+    const PT_POOL_BASE: u64 = 0x04A0_0000;
+    const PT_POOL_LEN: u64 = 6 * 1024 * 1024;
+    const P0_BASE: u64 = 0x0500_0000;
+    const P0_LEN: u64 = 16 * 1024 * 1024;
+    const AGENT1_BASE: u64 = 0x0600_0000;
+    const AGENT1_LEN: u64 = 64 * 1024 * 1024;
+    const MMIO_WIN_BASE: u64 = 0x0000_0000_FE00_0000;
+    const MMIO_WIN_LEN: u64 = 0x0000_0000_0010_0000;
+
+    fn test_map() -> StaticPartitionMap {
+        let mut p0_worker_cores = [0u16; MAX_P0_WORKERS];
+        p0_worker_cores[0] = 0;
+        let mut partitions = [None; MAX_PARTITIONS];
+        partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(P0_BASE, P0_LEN),
+            dma_offset: 0,
+            kernel_typed_len: 0,
+            core_id: 0,
+            p0_worker_id: 0,
+            pt_quota_frames: 512,
+        });
+        partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(AGENT1_BASE, AGENT1_LEN),
+            dma_offset: AGENT_FIXED_KERNEL_MEM,
+            kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
+            core_id: 1,
+            p0_worker_id: 0,
+            pt_quota_frames: 512,
+        });
+        StaticPartitionMap {
+            hv_reserved: HpaRange::new(HV_BASE, HV_LEN),
+            swiotlb: HpaRange::new(SWIOTLB_BASE, SWIOTLB_LEN),
+            pt_pool: PtFramePool::new(HpaRange::new(PT_POOL_BASE, PT_POOL_LEN)),
+            p0_worker_cores,
+            p0_worker_count: 1,
+            total_cores: 2,
+            partitions,
+            partition_count: 2,
+        }
+    }
+
+    struct MockTdcallBackend {
+        calls: Vec<(u64, TdcallArgs)>,
+        responses: Vec<(u64, TdcallArgs)>,
+    }
+
+    impl MockTdcallBackend {
+        fn with_responses(responses: Vec<(u64, TdcallArgs)>) -> Self {
+            Self {
+                calls: Vec::new(),
+                responses,
+            }
+        }
+    }
+
+    impl TdcallBackend for MockTdcallBackend {
+        fn tdcall(&mut self, leaf: u64, args: &mut TdcallArgs) -> u64 {
+            self.calls.push((leaf, *args));
+            let (status, out) = self
+                .responses
+                .drain(0..1)
+                .next()
+                .expect("unexpected extra tdcall");
+            *args = out;
+            status
+        }
+    }
+
+    struct MockPtMem {
+        frames: BTreeMap<u64, [u64; ENTRIES_PER_TABLE]>,
+        live: BTreeMap<u64, u16>,
+    }
+
+    impl MockPtMem {
+        fn new() -> Self {
+            Self {
+                frames: BTreeMap::new(),
+                live: BTreeMap::new(),
+            }
+        }
+
+        fn insert_zeroed(&mut self, hpa: u64) {
+            self.frames.insert(hpa, [0u64; ENTRIES_PER_TABLE]);
+            self.live.insert(hpa, 0);
+        }
+    }
+
+    impl PageTableMemory for MockPtMem {
+        fn alloc_zeroed_frame(&mut self) -> Result<u64, HvStatus> {
+            Err(HvStatus::Enomem)
+        }
+
+        fn free_frame(&mut self, _frame_hpa: u64) {}
+
+        fn read_entry(&self, table_hpa: u64, index: usize) -> u64 {
+            self.frames[&table_hpa][index]
+        }
+
+        fn write_entry(&mut self, table_hpa: u64, index: usize, entry: u64) {
+            self.frames.get_mut(&table_hpa).unwrap()[index] = entry;
+        }
+
+        fn live_count(&self, table_hpa: u64) -> u16 {
+            self.live[&table_hpa]
+        }
+
+        fn set_live_count(&mut self, table_hpa: u64, count: u16) {
+            *self.live.get_mut(&table_hpa).unwrap() = count;
+        }
+    }
+
+    fn supervisor_frame(rip: u64) -> ExceptionFrame {
+        ExceptionFrame {
+            vector: u64::from(ExceptionVector::VirtualizationException.as_u8()),
+            error_code: 0,
+            rip,
+            cs: u64::from(HV_CODE64_SELECTOR),
+            rflags: 0x202,
+            rsp: 0xFFFF_FFFF_C002_1FF0,
+            ss: 0x10,
+            cr2: 0,
+            saved_cr3: 0x1000,
+            from_user: 0,
+        }
+    }
+
+    #[test]
+    fn tdx_cpuid_detection_checks_max_leaf_and_signature() {
+        let non_tdx = |leaf: u32, _sub: u32| match leaf {
+            0 => CpuidResult {
+                eax: 0x20,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+            _ => CpuidResult {
+                eax: 0,
+                ebx: TDX_CPUID_EBX,
+                ecx: TDX_CPUID_ECX,
+                edx: TDX_CPUID_EDX,
+            },
+        };
+        assert!(!is_tdx_guest_with(non_tdx));
+
+        let wrong_sig = |leaf: u32, _sub: u32| match leaf {
+            0 => CpuidResult {
+                eax: 0x21,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+            _ => CpuidResult {
+                eax: 0,
+                ebx: TDX_CPUID_EBX,
+                ecx: 0,
+                edx: TDX_CPUID_EDX,
+            },
+        };
+        assert!(!is_tdx_guest_with(wrong_sig));
+
+        let tdx = |leaf: u32, _sub: u32| match leaf {
+            0 => CpuidResult {
+                eax: 0x21,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+            TDX_CPUID_LEAF => CpuidResult {
+                eax: 0,
+                ebx: TDX_CPUID_EBX,
+                ecx: TDX_CPUID_ECX,
+                edx: TDX_CPUID_EDX,
+            },
+            _ => CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        assert!(is_tdx_guest_with(tdx));
+    }
+
+    #[test]
+    fn td_vp_info_derives_shared_bit_for_48_and_52_and_rejects_invalid_gpaw() {
+        assert_eq!(tdx_shared_gpa_bit(48), Ok(1u64 << 47));
+        assert_eq!(tdx_shared_gpa_bit(52), Ok(1u64 << 51));
+        for bad in [0u8, 36, 47, 49, 51, 53, 64] {
+            assert_eq!(
+                tdx_shared_gpa_bit(bad),
+                Err(TdxError::UnsupportedGpaw(bad as u64))
+            );
+        }
+
+        let mut backend48 = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: 48,
+                rdx: TDX_ATTR_SEPT_VE_DISABLE,
+                r8: (4u64 << 32) | 2,
+                r9: 1,
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        let info48 = td_vp_info(&mut backend48).expect("gpaw 48 valid");
+        assert_eq!(info48.gpaw, 48);
+        assert_eq!(info48.shared_gpa_bit, 1u64 << 47);
+        assert_eq!(info48.private_gpa_mask, (1u64 << 47) - 1);
+        assert!(!info48.is_debug_td());
+        assert!(info48.has_sept_ve_disable());
+        assert_eq!(info48.num_vcpus, 2);
+        assert_eq!(info48.max_vcpus, 4);
+        assert_eq!(info48.vcpu_index, 1);
+
+        let mut backend52 = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: 52,
+                rdx: TDX_ATTR_DEBUG,
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        let info52 = td_vp_info(&mut backend52).expect("gpaw 52 valid");
+        assert_eq!(info52.gpaw, 52);
+        assert_eq!(info52.shared_gpa_bit, 1u64 << 51);
+        assert!(info52.is_debug_td());
+
+        for bad_rcx in [0u64, 47, 49, 50, 53, (1u64 << 8) | 48] {
+            let mut bad_backend = MockTdcallBackend::with_responses(vec![(
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: bad_rcx,
+                    ..TdcallArgs::zeroed()
+                },
+            )]);
+            assert_eq!(
+                td_vp_info(&mut bad_backend),
+                Err(TdxError::UnsupportedGpaw(bad_rcx))
+            );
+        }
+    }
+
+    #[test]
+    fn accept_private_range_splits_2m_and_handles_already_accepted_and_busy() {
+        let shared = 1u64 << 47;
+        let start = 0x0040_0000; // 2 MiB-aligned
+        let mut responses = Vec::new();
+        // First call: 2 MiB attempt -> BUSY, then retry -> SIZE_MISMATCH
+        responses.push((TDX_OPERAND_BUSY | 1, TdcallArgs::zeroed()));
+        responses.push((TDX_PAGE_SIZE_MISMATCH | 1, TdcallArgs::zeroed()));
+        // 512 x 4 KiB fallback: even pages succeed, odd pages already accepted.
+        for i in 0..PAGES_PER_2M {
+            let st = if i % 2 == 0 {
+                TDX_SUCCESS
+            } else {
+                TDX_PAGE_ALREADY_ACCEPTED | 0x2
+            };
+            responses.push((st, TdcallArgs::zeroed()));
+        }
+
+        let mut backend = MockTdcallBackend::with_responses(responses);
+        let stats = accept_private_range(&mut backend, shared, start, LARGE_PAGE_SIZE)
+            .expect("split accept succeeds");
+        assert_eq!(stats.accepted_2m, 0);
+        assert_eq!(stats.splits_2m_to_4k, 1);
+        assert_eq!(stats.busy_retries, 1);
+        assert_eq!(stats.accepted_4k, 256);
+        assert_eq!(stats.already_accepted, 256);
+        assert_eq!(backend.calls.len(), 2 + PAGES_PER_2M);
+        assert_eq!(backend.calls[0].1.rcx, start | TDX_PAGE_LEVEL_2M);
+        assert_eq!(backend.calls[2].1.rcx, start | TDX_PAGE_LEVEL_4K);
+        assert_eq!(
+            backend.calls[2 + PAGES_PER_2M - 1].1.rcx,
+            (start + (PAGES_PER_2M as u64 - 1) * PAGE_SIZE) | TDX_PAGE_LEVEL_4K
+        );
+
+        // Reject shared-GPA bit on accept.
+        let mut noop = MockTdcallBackend::with_responses(vec![]);
+        assert!(matches!(
+            accept_private_range(&mut noop, shared, start | shared, PAGE_SIZE),
+            Err(TdxError::UnexpectedSharedBitPolarity {
+                expected_shared: false,
+                ..
+            })
+        ));
+        assert!(noop.calls.is_empty());
+
+        // Reject persistent busy beyond retry cap.
+        let busy_resps =
+            vec![(TDX_OPERAND_BUSY, TdcallArgs::zeroed()); MAX_ACCEPT_BUSY_RETRIES + 1];
+        let mut busy_backend = MockTdcallBackend::with_responses(busy_resps);
+        assert_eq!(
+            accept_private_range(&mut busy_backend, shared, start, PAGE_SIZE),
+            Err(TdxError::AcceptBusyLimitExceeded { gpa: start })
+        );
+    }
+
+    #[test]
+    fn map_gpa_confined_strictly_to_swiotlb_with_bounded_retries() {
+        let map = test_map();
+        let shared = 1u64 << 47;
+
+        // Valid SWIOTLB conversion succeeds with partial retry offset.
+        let mut backend = MockTdcallBackend::with_responses(vec![
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_RETRY,
+                    r11: (SWIOTLB_BASE + PAGE_SIZE) | shared,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_SUCCESS,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+        ]);
+        let stats = map_swiotlb_to_shared(&mut backend, &map, shared, SWIOTLB_BASE, 4 * PAGE_SIZE)
+            .expect("swiotlb map succeeds");
+        assert_eq!(stats.calls, 2);
+        assert_eq!(stats.retries, 1);
+        assert_eq!(backend.calls[0].1.r12, SWIOTLB_BASE | shared);
+        assert_eq!(backend.calls[0].1.r13, 4 * PAGE_SIZE);
+        assert_eq!(backend.calls[1].1.r12, (SWIOTLB_BASE + PAGE_SIZE) | shared);
+        assert_eq!(backend.calls[1].1.r13, 3 * PAGE_SIZE);
+
+        // Reject HV, PT-pool, P0, Agent, partial overlap, unaligned, overflow.
+        let forbidden = [
+            (HV_BASE, PAGE_SIZE),
+            (PT_POOL_BASE, PAGE_SIZE),
+            (P0_BASE, PAGE_SIZE),
+            (AGENT1_BASE, PAGE_SIZE),
+            (SWIOTLB_BASE - PAGE_SIZE, 2 * PAGE_SIZE),
+            (SWIOTLB_BASE + SWIOTLB_LEN - PAGE_SIZE, 2 * PAGE_SIZE),
+            (SWIOTLB_BASE + 16, PAGE_SIZE),
+            (SWIOTLB_BASE, 0),
+            (u64::MAX - PAGE_SIZE + 1, 2 * PAGE_SIZE),
+        ];
+        for (gpa, len) in forbidden {
+            let mut noop = MockTdcallBackend::with_responses(vec![]);
+            assert!(
+                map_swiotlb_to_shared(&mut noop, &map, shared, gpa, len).is_err(),
+                "expected rejection for gpa={gpa:#x} len={len:#x}"
+            );
+            assert!(noop.calls.is_empty());
+        }
+
+        // Livelock retry cap rejects infinite retries from hostile L0.
+        let retry_resps = vec![
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_RETRY,
+                    r11: SWIOTLB_BASE | shared,
+                    ..TdcallArgs::zeroed()
+                },
+            );
+            MAX_MAP_GPA_RETRIES + 1
+        ];
+        let mut livelock = MockTdcallBackend::with_responses(retry_resps);
+        assert_eq!(
+            map_swiotlb_to_shared(&mut livelock, &map, shared, SWIOTLB_BASE, 2 * PAGE_SIZE),
+            Err(TdxError::MapGpaRetryLimitExceeded {
+                retries: MAX_MAP_GPA_RETRIES
+            })
+        );
+
+        // Hostile L0 flipping shared-bit polarity on retry is rejected.
+        let mut flip = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                r10: TDVMCALL_STATUS_RETRY,
+                r11: SWIOTLB_BASE + PAGE_SIZE, // missing shared bit!
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        assert!(matches!(
+            map_swiotlb_to_shared(&mut flip, &map, shared, SWIOTLB_BASE, 2 * PAGE_SIZE),
+            Err(TdxError::InvalidMapGpaRetry { .. })
+        ));
+
+        // Reclaim back to private executes MapGPA(private) then TDG.MEM.PAGE.ACCEPT.
+        let mut reclaim_backend = MockTdcallBackend::with_responses(vec![
+            (TDX_SUCCESS, TdcallArgs::zeroed()),
+            (TDX_SUCCESS, TdcallArgs::zeroed()),
+        ]);
+        let (mstats, astats) =
+            reclaim_swiotlb_to_private(&mut reclaim_backend, &map, shared, SWIOTLB_BASE, PAGE_SIZE)
+                .expect("reclaim succeeds");
+        assert_eq!(mstats.calls, 1);
+        assert_eq!(astats.accepted_4k, 1);
+        assert_eq!(reclaim_backend.calls[0].1.r12, SWIOTLB_BASE);
+    }
+
+    #[test]
+    fn private_pte_and_page_table_tree_reject_shared_bit() {
+        let map = test_map();
+        let shared48 = 1u64 << 47;
+        let shared52 = 1u64 << 51;
+
+        assert_eq!(
+            validate_private_pte(P0_BASE | PTE_PRESENT, shared48),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_private_pte(P0_BASE | shared48 | PTE_PRESENT, shared48),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+        assert!(matches!(
+            validate_private_pte(P0_BASE | shared52 | PTE_PRESENT, shared52),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+
+        // Shared leaf policy allows ONLY L0_SWIOTLB leaf frames (never intermediate).
+        assert_eq!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                true
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                false
+            ),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                P0_BASE | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                true
+            ),
+            Err(TdxError::SharedPteOutsideSwiotlb { .. })
+        ));
+
+        // Full 4-level tree walk catches a poisoned leaf.
+        let mut pt = MockPtMem::new();
+        pt.insert_zeroed(0x10_0000);
+        pt.insert_zeroed(0x10_1000);
+        pt.insert_zeroed(0x10_2000);
+        pt.insert_zeroed(0x10_3000);
+        pt.write_entry(0x10_0000, 0, 0x10_1000 | PTE_PRESENT);
+        pt.write_entry(0x10_1000, 0, 0x10_2000 | PTE_PRESENT);
+        pt.write_entry(0x10_2000, 0, 0x10_3000 | PTE_PRESENT);
+        pt.write_entry(0x10_3000, 5, P0_BASE | PTE_PRESENT);
+        assert_eq!(
+            validate_private_page_table_tree(&pt, 0x10_0000, shared48, 64),
+            Ok(4)
+        );
+        pt.write_entry(0x10_3000, 5, P0_BASE | shared48 | PTE_PRESENT);
+        assert!(matches!(
+            validate_private_page_table_tree(&pt, 0x10_0000, shared48, 64),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+    }
+
+    #[test]
+    fn vmcall_sanitizes_all_non_exposed_gprs_and_rejects_bad_mask() {
+        let secret = 0xDEAD_BEEF_CAFE_BABEu64;
+        let dirty = TdcallArgs {
+            rcx: 0,
+            rdx: secret,
+            r8: secret,
+            r9: secret,
+            r10: secret,
+            r11: TDVMCALL_GET_TD_VM_CALL_INFO,
+            r12: secret,
+            r13: secret,
+            r14: secret,
+            r15: secret,
+            rbx: secret,
+            rdi: secret,
+            rsi: secret,
+        };
+        let clean = sanitize_vmcall_args(TDVMCALL_REG_R10 | TDVMCALL_REG_R11, dirty)
+            .expect("sanitize succeeds");
+        assert_eq!(clean.rcx, TDVMCALL_REG_R10 | TDVMCALL_REG_R11);
+        assert_eq!(clean.r11, TDVMCALL_GET_TD_VM_CALL_INFO);
+        assert_eq!(clean.rdx, 0);
+        assert_eq!(clean.rbx, 0);
+        assert_eq!(clean.rsi, 0);
+        assert_eq!(clean.rdi, 0);
+        assert_eq!(clean.r8, 0);
+        assert_eq!(clean.r9, 0);
+        assert_eq!(clean.r12, 0);
+        assert_eq!(clean.r13, 0);
+        assert_eq!(clean.r14, 0);
+        assert_eq!(clean.r15, 0);
+
+        // Reject exposing RBP, RSP, RAX, RCX, or XMM bits.
+        for bad in [1u64 << 0, 1u64 << 1, 1u64 << 4, 1u64 << 5, 1u64 << 16] {
+            assert_eq!(
+                sanitize_vmcall_args(bad, dirty),
+                Err(TdxError::InvalidExposeMask(bad))
+            );
+        }
+    }
+
+    #[test]
+    fn ve_handles_cpuid_msr_mmio_and_fails_closed_on_nested_and_disallowed() {
+        let map = test_map();
+        let shared = 1u64 << 47;
+        let allowed_mmio = [HpaRange::new(MMIO_WIN_BASE, MMIO_WIN_LEN)];
+        let policy = VePolicy {
+            map: &map,
+            shared_gpa_bit: shared,
+            allowed_mmio: &allowed_mmio,
+        };
+        let tracker = VeNestingTracker::new();
+        let frame = supervisor_frame(0xFFFF_FFFF_8010_0000);
+
+        // 1. CPUID #VE: advances RIP by instr_len=2 and updates EAX/EBX/ECX/EDX.
+        let mut backend = MockTdcallBackend::with_responses(vec![
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(VMX_EXIT_CPUID),
+                    r10: 2,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_SUCCESS,
+                    r12: 0x1111_2222,
+                    r13: 0x3333_4444,
+                    r14: 0x5555_6666,
+                    r15: 0x7777_8888,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+        ]);
+        let mut gprs = SavedExceptionGprs {
+            rax: 0x01,
+            rcx: 0x00,
+            ..SavedExceptionGprs::default()
+        };
+        let outcome = handle_ve_with_backend(
+            0,
+            &tracker,
+            &mut backend,
+            &policy,
+            &DenyAllMmioDecoder,
+            &frame,
+            &mut gprs,
+        );
+        assert_eq!(
+            outcome,
+            VeOutcome::Handled {
+                next_rip: frame.rip + 2,
+                gprs_modified: true
+            }
+        );
+        assert_eq!(gprs.rax, 0x1111_2222);
+        assert_eq!(gprs.rbx, 0x3333_4444);
+        assert_eq!(gprs.rcx, 0x5555_6666);
+        assert_eq!(gprs.rdx, 0x7777_8888);
+        assert_eq!(
+            ve_outcome_to_exception_action(outcome),
+            ExceptionAction::FatalHvPanic {
+                vector: ExceptionVector::VirtualizationException,
+                error_code: 0
+            }
+        );
+
+        // 2. Allowlisted WRMSR (EOI) returns gprs_modified=false -> AdvanceRip.
+        let mut wrmsr_backend = MockTdcallBackend::with_responses(vec![
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(VMX_EXIT_MSR_WRITE),
+                    r10: 2,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_SUCCESS,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+        ]);
+        let mut wrmsr_gprs = SavedExceptionGprs {
+            rcx: u64::from(MSR_IA32_X2APIC_EOI),
+            rax: 0,
+            rdx: 0,
+            ..SavedExceptionGprs::default()
+        };
+        let wrmsr_out = handle_ve_with_backend(
+            0,
+            &tracker,
+            &mut wrmsr_backend,
+            &policy,
+            &DenyAllMmioDecoder,
+            &frame,
+            &mut wrmsr_gprs,
+        );
+        assert_eq!(
+            wrmsr_out,
+            VeOutcome::Handled {
+                next_rip: frame.rip + 2,
+                gprs_modified: false
+            }
+        );
+        assert_eq!(
+            ve_outcome_to_exception_action(wrmsr_out),
+            ExceptionAction::AdvanceRip {
+                next_rip: frame.rip + 2
+            }
+        );
+
+        // 3. Disallowed MSR (IA32_LSTAR) fails closed.
+        let mut bad_msr_backend = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: u64::from(VMX_EXIT_MSR_WRITE),
+                r10: 2,
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        let mut bad_msr_gprs = SavedExceptionGprs {
+            rcx: 0xC000_0082,
+            ..SavedExceptionGprs::default()
+        };
+        assert_eq!(
+            handle_ve_with_backend(
+                0,
+                &tracker,
+                &mut bad_msr_backend,
+                &policy,
+                &DenyAllMmioDecoder,
+                &frame,
+                &mut bad_msr_gprs,
+            ),
+            VeOutcome::FatalRejected(TdxError::DisallowedMsr {
+                msr: 0xC000_0082,
+                is_write: true
+            })
+        );
+
+        // 4. Validated MMIO read inside allowed_mmio succeeds; private GPA fails.
+        struct FixedMmioRead;
+        impl MmioAccessDecoder for FixedMmioRead {
+            fn decode_mmio(
+                &self,
+                _frame: &ExceptionFrame,
+                _gprs: &SavedExceptionGprs,
+                _ve_info: &TdVeInfo,
+            ) -> Option<MmioAccess> {
+                Some(MmioAccess {
+                    size: 4,
+                    is_write: false,
+                    write_data: 0,
+                    dst_reg: MmioDstReg::Rax,
+                })
+            }
+        }
+        let mut mmio_backend = MockTdcallBackend::with_responses(vec![
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(VMX_EXIT_EPT_VIOLATION),
+                    rdx: 1, // read
+                    r9: (MMIO_WIN_BASE + 0x10) | shared,
+                    r10: 3,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+            (
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_SUCCESS,
+                    r11: 0x7472_6976,
+                    ..TdcallArgs::zeroed()
+                },
+            ),
+        ]);
+        let mut mmio_gprs = SavedExceptionGprs::default();
+        assert_eq!(
+            handle_ve_with_backend(
+                0,
+                &tracker,
+                &mut mmio_backend,
+                &policy,
+                &FixedMmioRead,
+                &frame,
+                &mut mmio_gprs,
+            ),
+            VeOutcome::Handled {
+                next_rip: frame.rip + 3,
+                gprs_modified: true
+            }
+        );
+        assert_eq!(mmio_gprs.rax, 0x7472_6976);
+
+        // Private GPA EPT violation rejected.
+        let mut priv_ept = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: u64::from(VMX_EXIT_EPT_VIOLATION),
+                rdx: 1,
+                r9: P0_BASE, // missing shared bit
+                r10: 3,
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        assert!(matches!(
+            handle_ve_with_backend(
+                0,
+                &tracker,
+                &mut priv_ept,
+                &policy,
+                &FixedMmioRead,
+                &frame,
+                &mut mmio_gprs,
+            ),
+            VeOutcome::FatalRejected(TdxError::DisallowedMmio { .. })
+        ));
+
+        // 5. Nested #VE halts fail-closed without issuing TDG.VP.VEINFO.GET.
+        let _active = tracker.enter(0).expect("first #VE enters");
+        let mut nested_backend = MockTdcallBackend::with_responses(vec![]);
+        assert_eq!(
+            handle_ve_with_backend(
+                0,
+                &tracker,
+                &mut nested_backend,
+                &policy,
+                &DenyAllMmioDecoder,
+                &frame,
+                &mut mmio_gprs,
+            ),
+            VeOutcome::FatalNestedVe
+        );
+        assert!(nested_backend.calls.is_empty());
+        drop(_active);
+
+        // 6. Disallowed exit reasons (HLT, WBINVD, unknown) and invalid instr_len fail closed.
+        for bad_reason in [VMX_EXIT_HLT, VMX_EXIT_WBINVD, 0x9999] {
+            let mut bad_exit = MockTdcallBackend::with_responses(vec![(
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(bad_reason),
+                    r10: 1,
+                    ..TdcallArgs::zeroed()
+                },
+            )]);
+            assert!(matches!(
+                handle_ve_with_backend(
+                    0,
+                    &tracker,
+                    &mut bad_exit,
+                    &policy,
+                    &DenyAllMmioDecoder,
+                    &frame,
+                    &mut mmio_gprs,
+                ),
+                VeOutcome::FatalRejected(TdxError::DisallowedVeExit { .. })
+            ));
+        }
+
+        // User-origin MSR denied.
+        let user_frame = ExceptionFrame {
+            cs: u64::from(USER_CODE64_SELECTOR),
+            from_user: 1,
+            rip: 0x40_0000,
+            ..frame
+        };
+        let mut user_msr = MockTdcallBackend::with_responses(vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: u64::from(VMX_EXIT_MSR_READ),
+                r10: 2,
+                ..TdcallArgs::zeroed()
+            },
+        )]);
+        assert_eq!(
+            handle_ve_with_backend(
+                0,
+                &tracker,
+                &mut user_msr,
+                &policy,
+                &DenyAllMmioDecoder,
+                &user_frame,
+                &mut mmio_gprs,
+            ),
+            VeOutcome::FatalRejected(TdxError::UserOriginDenied {
+                exit_reason: VMX_EXIT_MSR_READ
+            })
+        );
+    }
+
+    #[test]
+    fn ve_io_port_gated_by_test_console_feature() {
+        let map = test_map();
+        let shared = 1u64 << 47;
+        let policy = VePolicy {
+            map: &map,
+            shared_gpa_bit: shared,
+            allowed_mmio: &[],
+        };
+        let tracker = VeNestingTracker::new();
+        let frame = supervisor_frame(0xFFFF_FFFF_8010_0000);
+        // Immediate 1-byte OUT to COM1 (0x3F8): size=0, dir=0(OUT), imm=1, port=0x3F8.
+        let qual = (1u64 << 6) | (u64::from(crate::COM1_PORT) << 16);
+        let mut responses = vec![(
+            TDX_SUCCESS,
+            TdcallArgs {
+                rcx: u64::from(VMX_EXIT_IO_INSTRUCTION),
+                rdx: qual,
+                r10: 2,
+                ..TdcallArgs::zeroed()
+            },
+        )];
+        if cfg!(feature = "test-console") {
+            responses.push((
+                TDX_SUCCESS,
+                TdcallArgs {
+                    r10: TDVMCALL_STATUS_SUCCESS,
+                    ..TdcallArgs::zeroed()
+                },
+            ));
+        }
+        let mut backend = MockTdcallBackend::with_responses(responses);
+        let mut gprs = SavedExceptionGprs {
+            rax: u64::from(b'A'),
+            ..SavedExceptionGprs::default()
+        };
+        let outcome = handle_ve_with_backend(
+            0,
+            &tracker,
+            &mut backend,
+            &policy,
+            &DenyAllMmioDecoder,
+            &frame,
+            &mut gprs,
+        );
+        if cfg!(feature = "test-console") {
+            assert_eq!(
+                outcome,
+                VeOutcome::Handled {
+                    next_rip: frame.rip + 2,
+                    gprs_modified: false
+                }
+            );
+            assert_eq!(backend.calls[1].1.r13, TDVMCALL_IO_WRITE);
+            assert_eq!(backend.calls[1].1.r14, u64::from(crate::COM1_PORT));
+            assert_eq!(backend.calls[1].1.r15, u64::from(b'A'));
+        } else {
+            assert_eq!(
+                outcome,
+                VeOutcome::FatalRejected(TdxError::DisallowedIoPort {
+                    port: crate::COM1_PORT,
+                    size: 1,
+                    is_in: false
+                })
+            );
+        }
+    }
+}
