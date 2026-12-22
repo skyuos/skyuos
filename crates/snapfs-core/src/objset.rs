@@ -1045,6 +1045,93 @@ impl ObjSet {
         Ok(ObjHandle::new(id, generation))
     }
 
+    /// Allocates a new user object at the exact `expected` [`ObjHandle`] during
+    /// intent-log `Create` replay so live free-list reuse order never diverges
+    /// from post-crash replay (`FS30`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_object_at<D: BlockIo>(
+        &mut self,
+        expected: ObjHandle,
+        obj_type: ObjectType,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        now_ns: u64,
+        io: &mut D,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+    ) -> Result<ObjHandle, ObjSetError> {
+        if expected.id.is_meta_dnode() {
+            return Err(ObjSetError::MetaDnodeReserved);
+        }
+        if expected.id.get() >= MAX_OBJECT_COUNT {
+            return Err(ObjSetError::ObjectIdOverflow);
+        }
+        if !is_user_object_type(obj_type) {
+            return Err(ObjSetError::InvalidObjectType(obj_type));
+        }
+        if expected.generation != self.pending_next_generation {
+            return Err(ObjSetError::StaleGeneration {
+                id: expected.id,
+                expected: expected.generation,
+                found: self.pending_next_generation,
+            });
+        }
+        if expected.id.get() > self.pending_next_object_id {
+            return Err(ObjSetError::ObjectIdOverflow);
+        }
+
+        let next_generation = expected
+            .generation
+            .checked_add(1)
+            .ok_or(ObjSetError::GenerationOverflow)?;
+        let next_count = self
+            .pending_object_count
+            .checked_add(1)
+            .ok_or(ObjSetError::ObjectCountOverflow)?;
+
+        let new_next_id = if expected.id.get() < self.pending_next_object_id {
+            if let Some(existing) = self.read_dnode(expected.id, io, cache, layout)? {
+                return Err(ObjSetError::StaleGeneration {
+                    id: expected.id,
+                    expected: expected.generation,
+                    found: existing.generation,
+                });
+            }
+            self.pending_next_object_id
+        } else {
+            self.pending_next_object_id
+                .checked_add(1)
+                .ok_or(ObjSetError::ObjectIdOverflow)?
+        };
+
+        let dnode = Dnode {
+            obj_type,
+            nlevels: 1,
+            mode,
+            size: 0,
+            generation: expected.generation,
+            uid,
+            gid,
+            nlink: 1,
+            flags: 0,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            root_bp: BlkPtr::hole(),
+            used_blocks: 0,
+        };
+        dnode.validate()?;
+
+        self.dirty_slots.insert(expected.id, dnode);
+        self.free_ids.remove(&expected.id);
+        self.pending_next_object_id = new_next_id;
+        self.pending_next_generation = next_generation;
+        self.pending_object_count = next_count;
+
+        Ok(expected)
+    }
+
     /// Stages an updated [`Dnode`] for the live object identified by `handle`.
     ///
     /// Rejects [`ObjectId::META_DNODE`], free replacements (use
@@ -3073,5 +3160,175 @@ mod tests {
             allocated: vec![BlkPtr::hole()],
         };
         assert!(alloc::format!("{f}").contains("1 block(s)"));
+    }
+
+    #[test]
+    fn alloc_object_at_validates_and_reuses_exact_slot() {
+        let layout = make_layout(128);
+        let mut io = MemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(16).unwrap();
+        let mut alloc = BumpAlloc::new(&layout);
+        let mut os = ObjSet::empty();
+
+        // Allocate h1, h2, h3 -> free h1 so slot 1 is a hole below next_object_id.
+        let h1 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                1,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let h2 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                2,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let h3 = os
+            .alloc_object(
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                3,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!((h1.id.get(), h2.id.get(), h3.id.get()), (1, 2, 3));
+        {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            os.free_object(h1, &mut ctx).unwrap();
+        }
+        // Flush and reopen so free_ids starts empty and free_scan_done is false.
+        let commit = {
+            let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+            os.flush(&mut ctx).unwrap()
+        };
+        let mut reopened = ObjSet::open(&commit.root_bp, &mut io, &mut cache, &layout).unwrap();
+        let expected_gen = reopened.root().next_generation;
+
+        // Reserved meta-dnode slot rejected.
+        assert_eq!(
+            reopened.alloc_object_at(
+                ObjHandle::new(ObjectId::META_DNODE, expected_gen),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                10,
+                &mut io,
+                &mut cache,
+                &layout,
+            ),
+            Err(ObjSetError::MetaDnodeReserved)
+        );
+        // Occupied slot rejected.
+        assert!(matches!(
+            reopened.alloc_object_at(
+                ObjHandle::new(h2.id, expected_gen),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                10,
+                &mut io,
+                &mut cache,
+                &layout,
+            ),
+            Err(ObjSetError::StaleGeneration { id, .. }) if id == h2.id
+        ));
+        // Wrong generation rejected.
+        assert!(matches!(
+            reopened.alloc_object_at(
+                ObjHandle::new(h1.id, expected_gen + 1),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                10,
+                &mut io,
+                &mut cache,
+                &layout,
+            ),
+            Err(ObjSetError::StaleGeneration { id, .. }) if id == h1.id
+        ));
+        // Out-of-range ID (> next_object_id) rejected.
+        assert_eq!(
+            reopened.alloc_object_at(
+                ObjHandle::new(ObjectId::new(99), expected_gen),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                10,
+                &mut io,
+                &mut cache,
+                &layout,
+            ),
+            Err(ObjSetError::ObjectIdOverflow)
+        );
+
+        // Exact reuse of freed low slot succeeds and removes it from free_ids so
+        // a subsequent alloc_object cannot hand out the same slot.
+        let reused = reopened
+            .alloc_object_at(
+                ObjHandle::new(h1.id, expected_gen),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                11,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(reused, ObjHandle::new(h1.id, expected_gen));
+
+        // Tail extension at pending_next_object_id also succeeds.
+        let tail_id = ObjectId::new(reopened.root().next_object_id);
+        let tail = reopened
+            .alloc_object_at(
+                ObjHandle::new(tail_id, expected_gen + 1),
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                12,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_eq!(tail.id, tail_id);
+
+        // Subsequent normal alloc_object must NOT return h1.id or tail_id.
+        let next = reopened
+            .alloc_object(
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                13,
+                &mut io,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        assert_ne!(next.id, h1.id);
+        assert_ne!(next.id, tail_id);
     }
 }
