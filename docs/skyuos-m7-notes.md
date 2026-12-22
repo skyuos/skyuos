@@ -12,7 +12,25 @@ _Pending._
 
 ## FS42
 
-_Pending._
+- Branch: `gemini/FS42-proof-crash-atomicity`
+- Scope:
+  - `verify/verus/snapfs_crash_atomicity.rs`: Standalone model-level Verus proof (**90 verified, 0 errors**, zero trigger warnings, zero Z3 warnings, zero `assume` / `admit` / `external_body` / `axiom`; duplicates `PoolLayout` helpers rather than extending `snapfs_pool_model.rs`).
+    - **Section 1 (Constants, `PoolLayout`, modular ring arithmetic):** 32-slot uberblock ring layout, `ring_add`/`ring_dist`, `lemma_next_txg_slot_ne` (`txg % 32 != (txg + 1) % 32`), `lemma_ring_add_eval`, `lemma_ring_add_assoc` (via `vstd::arithmetic::div_mod`), `lemma_ring_add_inj`.
+    - **Section 2 (Uberblock rings & recovery scanner):** Opaque `spec_scan_one_ring`, `spec_open_newest_uberblock`, `spec_open_newest_uberblock_min_txg`, `lemma_scan_one_ring_sound`, `lemma_open_newest_uberblock_sound`, O(1) `lemma_open_newest_uberblock_eq`, and `lemma_open_newest_uberblock_rejects_rewind`.
+    - **Section 3 (Intent-log replay spec & locality):** Single-step `spec_decode_one_record` (half-ring bound, unforgeable keyed MAC check, `start_block`, `seq`, monotonic `txg`, full multi-block tail match), `spec_replay_from` / `spec_replay_intent_log`, `lemma_replay_from_sound`, `lemma_replay_from_blocks_eq_sum`, stopping-point locality `lemma_replay_ignores_after_first_invalid`, opaque `sum_len_blocks` + `ops_txg_mono` / `ops_txg_mono_range` helpers (preventing Z3 matching loops), `lemma_append_slots_disjoint_from_active`, and `lemma_replay_exact_prefix`.
+    - **Section 4 (Unified crash-atomicity state machine):** Single `enum Step` covering four-phase TXG commit (`BeginTxgWriteData` / `FlushBarrier1` / `WriteUbPrimary` / `WriteUbMirror` / `FlushBarrier2`), intent-log append (`BeginLogAppend` / `FlushLogAppend`), ring zeroing (`BeginZeroFreeRing` / `FlushZeroFreeRing`), `HostileFreeSlotWrite`, `IoFailLatch`, `PowerLossCrash` (arbitrary subset/torn UB slots, partial/torn log prefix, flush-zero), and stepwise recovery (`StartRecovery` / `ReplayStep` / `ReplayFinish` / `FinishRecoveryRemount`).
+    - **Section 5 (Inductive invariant):** `state_wf` + `replay_phase_wf`, `lemma_init_wf`, composed `lemma_next_step_preserves_wf` (delegating crash/recovery arms to `lemma_step_crash_and_recovery_wf`), `lemma_next_preserves_wf`, and `lemma_crashed_replay_matches_target`.
+    - **Section 6 (Trace-level safety theorems & 4 `reachable(s)` witnesses):** `theorem_trace_safety`, `theorem_atomic_uberblock_recovery`, `theorem_exactly_once_replay`, plus `lemma_witness_mid_txg_crash_rollback`, `lemma_witness_post_barrier2_crash_commits`, `lemma_witness_fsync_replay_and_idempotent_recrash` (with hostile wrong-key record `0x99` + mid-replay crash), and `lemma_witness_log_ring_wrap_checkpoint_crash` (full ring -> checkpoint -> multi-block wrap `3 -> 0` -> exact `[op0, op1, op2]` recovery).
+  - `scripts/run-verus.sh`: Added `"verify/verus/snapfs_crash_atomicity.rs"` to `VERUS_FILES`.
+  - `docs/verification.md`: Listed `verify/verus/snapfs_crash_atomicity.rs` under Verus proofs.
+- **Explicit scope limits:**
+  - Abstracted cryptography (`checksum_valid` booleans and unforgeable `key: u64` tags; no collision/PRF model) and opaque `Set<BlockId>` / `LogicalOp` footprints (no Merkle byte/payload codecs).
+  - Model-level correspondence by inspection; no automated refinement to compiled `snapfs-core` Rust functions.
+  - Single-device layout; `committed_txg < u64::MAX - 1` and `next_seq < u64::MAX - 1` overflow guards.
+  - Post-recovery `!key_committed` guards disallow partial watermark advances and off-head hostile writes prior to key rotation (`zero_free_ring` + `rotate_and_commit_log_key`); `HostileFreeSlotWrite` records hostile key tags in `used_keys`; committed UB intactness requires at least one surviving ring (`primary || mirror`) after a partial-ring crash remount.
+  - Safety only (atomicity, durability, exactly-once replay, idempotence), not liveness.
+  - Three explicit `#[verifier::rlimit(...)]` attributes (`lemma_next_step_preserves_wf`: `40`, `lemma_step_crash_and_recovery_wf`: `80`, `lemma_witness_log_ring_wrap_checkpoint_crash`: `20`); zero CLI flags required.
+- Crate invariants: zero `Cargo.toml` / `Cargo.lock` or `crates/snapfs-core` changes.
 
 ## FS43
 
