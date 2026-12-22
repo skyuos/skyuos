@@ -518,10 +518,16 @@ pub enum TdxError {
     AcceptBusyLimitExceeded { gpa: u64 },
     /// `TDG.MEM.PAGE.ACCEPT` received an invalid level or misaligned GPA.
     InvalidAcceptArgs { gpa: u64, level: u64 },
-    /// Private page-table entry unexpectedly set `shared_gpa_bit`.
+    /// Private page-table entry unexpectedly set `shared_gpa_bit` or bits above `gpaw`.
     SharedBitInPrivatePte { pte: u64, shared_bit: u64 },
     /// Shared-bit leaf PTE pointed outside `L0_SWIOTLB`.
     SharedPteOutsideSwiotlb { phys: u64, size: u64 },
+    /// Page-table level passed to validator is outside `1..=4`.
+    InvalidPageTableLevel(u8),
+    /// Huge leaf PTE has non-zero architectural reserved address bits.
+    InvalidHugePteReservedBits { pte: u64, level: u8 },
+    /// Unsupported `PTE_HUGE` entry encountered at `level` (only 2 MiB at level 2 is allowed for shared leaves).
+    UnsupportedHugePageLevel { pte: u64, level: u8 },
     /// Page-table scan exceeded its explicit node budget.
     PtScanBudgetExceeded,
     /// Invalid or non-canonical root HPA passed to page-table validator.
@@ -546,6 +552,8 @@ pub enum TdxError {
     DisallowedMmio { gpa: u64, size: u8, is_write: bool },
     /// Privileged `#VE` operation (`MSR`/`IO`/`MMIO`) originated from `CPL3`.
     UserOriginDenied { exit_reason: u32 },
+    /// `frame.cs` privilege level disagrees with `frame.from_user` (or `from_user > 1`).
+    OriginMismatch { cs: u64, from_user: u64 },
     /// `ExceptionFrame` passed to `#VE` handler was not vector `20`.
     WrongVector(u64),
 }
@@ -571,6 +579,7 @@ impl From<TdxError> for HvStatus {
             | TdxError::SharedBitInPrivatePte { .. }
             | TdxError::SharedPteOutsideSwiotlb { .. }
             | TdxError::UserOriginDenied { .. }
+            | TdxError::OriginMismatch { .. }
             | TdxError::DisallowedVeExit { .. }
             | TdxError::DisallowedCpuidLeaf(_)
             | TdxError::DisallowedMsr { .. }
@@ -1086,44 +1095,95 @@ pub fn reclaim_swiotlb_to_private(
     Ok((map_stats, accept_stats))
 }
 
-/// Verifies that a single page-table entry does **not** set `shared_bit`.
+/// Reserved address-bit mask for a 2 MiB huge PDE (bits `20:13`; bit `12` is `PAT`).
+const HUGE_2M_RESERVED_MASK: u64 = 0x0000_0000_001F_E000;
+/// Reserved address-bit mask for a 1 GiB huge PDPTE (bits `29:13`; bit `12` is `PAT`).
+const HUGE_1G_RESERVED_MASK: u64 = 0x0000_0000_3FFF_E000;
+/// 1 GiB page span for architectural validation of PDPT huge leaves.
+const HUGE_1G_SIZE: u64 = 1u64 << 30;
+
+/// Verifies that a single page-table entry does **not** set `shared_bit` or
+/// any physical address bit above `gpaw` (e.g., bits `51:48` when `gpaw = 48`).
 pub const fn validate_private_pte(pte: u64, shared_bit: u64) -> Result<(), TdxError> {
     if !is_valid_shared_gpa_bit(shared_bit) {
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
-    if (pte & PTE_PRESENT) != 0 && (pte & shared_bit) != 0 {
+    if (pte & PTE_PRESENT) != 0 && (pte & PTE_ADDR_MASK) >= shared_bit {
         return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
     }
     Ok(())
 }
 
-/// Enforces the `L0_SWIOTLB` shared-GPA invariant on a single page-table entry.
+/// Enforces the `L0_SWIOTLB` shared-GPA invariant on a single page-table entry
+/// at page-table `level` (`4` = PML4, `3` = PDPT, `2` = PD, `1` = PT).
 ///
 /// - Absent entries pass.
-/// - Intermediate (non-leaf) entries must **never** set `shared_bit`.
-/// - Present leaf entries with `shared_bit` set must cover a region strictly
-///   inside `swiotlb` (both 4 KiB and 2 MiB `PTE_HUGE` leaves).
+/// - `PTE_HUGE` is rejected at `level == 4` and `level == 3` (only 4 KiB and
+///   2 MiB leaves are supported).
+/// - Intermediate entries (non-leaf) must never set `shared_bit` or any address
+///   bit `>= shared_bit`.
+/// - On 2 MiB `PTE_HUGE` leaves (`level == 2`), reserved bits `20:13` must be
+///   zero and architectural `PAT` (bit `12`) is masked out before checking
+///   `L0_SWIOTLB` containment.
+/// - Both private and shared entries reject physical address bits above `gpaw`
+///   (`phys >= shared_bit`, e.g., bits `51:48` under `GPAW = 48`).
 pub const fn validate_pte_shared_bit_policy(
     pte: u64,
     shared_bit: u64,
     swiotlb: HpaRange,
-    is_leaf: bool,
+    level: u8,
 ) -> Result<(), TdxError> {
     if !is_valid_shared_gpa_bit(shared_bit) {
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
-    if (pte & PTE_PRESENT) == 0 || (pte & shared_bit) == 0 {
+    if level == 0 || level > 4 {
+        return Err(TdxError::InvalidPageTableLevel(level));
+    }
+    if (pte & PTE_PRESENT) == 0 {
         return Ok(());
     }
+
+    let is_huge = (pte & PTE_HUGE) != 0;
+    let is_leaf = match level {
+        1 => true,
+        2 => is_huge,
+        3 | 4 => {
+            if is_huge {
+                return Err(TdxError::UnsupportedHugePageLevel { pte, level });
+            }
+            false
+        }
+        _ => return Err(TdxError::InvalidPageTableLevel(level)),
+    };
+
     if !is_leaf {
+        if (pte & PTE_ADDR_MASK) >= shared_bit {
+            return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
+        }
+        return Ok(());
+    }
+
+    let (phys_masked, size) = if level == 2 {
+        if (pte & HUGE_2M_RESERVED_MASK) != 0 {
+            return Err(TdxError::InvalidHugePteReservedBits { pte, level });
+        }
+        let base_with_shared = (pte & PTE_ADDR_MASK) & !(LARGE_PAGE_SIZE - 1);
+        (base_with_shared, LARGE_PAGE_SIZE)
+    } else {
+        (pte & PTE_ADDR_MASK, PAGE_SIZE)
+    };
+
+    if (pte & shared_bit) == 0 {
+        if phys_masked >= shared_bit {
+            return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
+        }
+        return Ok(());
+    }
+
+    let phys = phys_masked & !shared_bit;
+    if phys >= shared_bit {
         return Err(TdxError::SharedBitInPrivatePte { pte, shared_bit });
     }
-    let phys = (pte & PTE_ADDR_MASK) & !shared_bit;
-    let size = if (pte & PTE_HUGE) != 0 {
-        LARGE_PAGE_SIZE
-    } else {
-        PAGE_SIZE
-    };
     if !is_hpa_range_in_swiotlb(swiotlb, phys, size) {
         return Err(TdxError::SharedPteOutsideSwiotlb { phys, size });
     }
@@ -1131,7 +1191,8 @@ pub const fn validate_pte_shared_bit_policy(
 }
 
 /// Recursively walks a 4-level x86-64 page-table tree rooted at `root_hpa` and
-/// proves that **no** present entry (intermediate or leaf) sets `shared_bit`.
+/// proves that **no** present entry (intermediate or leaf) sets `shared_bit` or
+/// any physical address bit above `gpaw`.
 ///
 /// Bounded by `max_entries_scanned` to guarantee termination. Returns the
 /// number of present entries inspected.
@@ -1144,7 +1205,7 @@ pub fn validate_private_page_table_tree<M: PageTableMemory>(
     if !is_valid_shared_gpa_bit(shared_bit) {
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
-    if has_shared_gpa_bit(root_hpa, shared_bit) || !is_valid_phys_4k(root_hpa) {
+    if root_hpa >= shared_bit || !is_valid_phys_4k(root_hpa) {
         return Err(TdxError::InvalidPageTableRoot(root_hpa));
     }
     let mut scanned = 0usize;
@@ -1180,7 +1241,36 @@ fn scan_pt_level<M: PageTableMemory>(
             return Err(TdxError::PtScanBudgetExceeded);
         }
         validate_private_pte(raw, shared_bit)?;
-        if level > 1 && !(level < 4 && entry.is_huge()) {
+        if level == 4 && entry.is_huge() {
+            return Err(TdxError::UnsupportedHugePageLevel { pte: raw, level });
+        }
+        if level == 3 && entry.is_huge() {
+            if (raw & HUGE_1G_RESERVED_MASK) != 0 {
+                return Err(TdxError::InvalidHugePteReservedBits { pte: raw, level });
+            }
+            let base = (raw & PTE_ADDR_MASK) & !(HUGE_1G_SIZE - 1);
+            if base >= shared_bit {
+                return Err(TdxError::SharedBitInPrivatePte {
+                    pte: raw,
+                    shared_bit,
+                });
+            }
+            continue;
+        }
+        if level == 2 && entry.is_huge() {
+            if (raw & HUGE_2M_RESERVED_MASK) != 0 {
+                return Err(TdxError::InvalidHugePteReservedBits { pte: raw, level });
+            }
+            let base = (raw & PTE_ADDR_MASK) & !(LARGE_PAGE_SIZE - 1);
+            if base >= shared_bit {
+                return Err(TdxError::SharedBitInPrivatePte {
+                    pte: raw,
+                    shared_bit,
+                });
+            }
+            continue;
+        }
+        if level > 1 {
             let child = entry.addr();
             scan_pt_level(mem, child, level - 1, shared_bit, max_entries, scanned)?;
         }
@@ -1237,8 +1327,8 @@ pub const fn is_allowed_tdx_io_port(port: u16, size: u8, is_in: bool) -> bool {
         if port >= crate::COM1_PORT && port < crate::COM1_PORT + 8 {
             return size == 1;
         }
-        if !is_in && port >= crate::DEBUG_EXIT_PORT && port < crate::DEBUG_EXIT_PORT + 4 {
-            return size == 4;
+        if !is_in && port == crate::DEBUG_EXIT_PORT && size == 4 {
+            return true;
         }
         false
     }
@@ -1357,11 +1447,15 @@ pub fn handle_ve_with_backend(
         return VeOutcome::FatalRejected(TdxError::InvalidVeInstrLen(ve_info.instr_len));
     }
 
-    let origin = if ExceptionOrigin::from_cs(frame.cs).is_user() && frame.from_user == 1 {
-        ExceptionOrigin::User
-    } else {
-        ExceptionOrigin::Supervisor
-    };
+    if (frame.from_user != 0 && frame.from_user != 1)
+        || ExceptionOrigin::from_cs(frame.cs).is_user() != (frame.from_user == 1)
+    {
+        return VeOutcome::FatalRejected(TdxError::OriginMismatch {
+            cs: frame.cs,
+            from_user: frame.from_user,
+        });
+    }
+    let origin = ExceptionOrigin::from_cs(frame.cs);
 
     let Some(next_rip) = frame.rip.checked_add(u64::from(ve_info.instr_len)) else {
         return VeOutcome::FatalRejected(TdxError::InvalidNextRip(u64::MAX));
@@ -1640,7 +1734,7 @@ fn handle_ve_mmio(
         });
     }
     let mmio_range = HpaRange::new(mmio_gpa, size_u64);
-    if mmio_range.end().is_none()
+    if mmio_range.end().is_none_or(|e| e > policy.shared_gpa_bit)
         || !policy
             .allowed_mmio
             .iter()
@@ -1723,9 +1817,13 @@ static PREV_EXCEPTION_GPRS_HOOK: core::sync::atomic::AtomicPtr<()> =
 /// `swap_exception_gprs_hook`, preserving any previously installed hook (such
 /// as `HV14`'s `run_user_exception_hook`).
 pub fn install_ve_exception_hook() {
-    if let Some(prev) = crate::exceptions::swap_exception_gprs_hook(Some(ve_exception_gprs_hook)) {
-        if prev as *const () != ve_exception_gprs_hook as *const () {
+    match crate::exceptions::swap_exception_gprs_hook(Some(ve_exception_gprs_hook)) {
+        Some(prev) if prev as *const () == ve_exception_gprs_hook as *const () => {}
+        Some(prev) => {
             PREV_EXCEPTION_GPRS_HOOK.store(prev as *const () as *mut (), Ordering::Release);
+        }
+        None => {
+            PREV_EXCEPTION_GPRS_HOOK.store(core::ptr::null_mut(), Ordering::Release);
         }
     }
 }
@@ -2334,6 +2432,14 @@ mod tests {
             validate_private_pte(P0_BASE | shared52 | PTE_PRESENT, shared52),
             Err(TdxError::SharedBitInPrivatePte { .. })
         ));
+        // Bits 51:48 above shared_bit under GPAW=48 must be rejected on private PTEs.
+        for bit in 48..=51 {
+            let high_bit = 1u64 << bit;
+            assert!(matches!(
+                validate_private_pte(P0_BASE | high_bit | PTE_PRESENT, shared48),
+                Err(TdxError::SharedBitInPrivatePte { .. })
+            ));
+        }
 
         // Shared leaf policy allows ONLY L0_SWIOTLB leaf frames (never intermediate).
         assert_eq!(
@@ -2341,16 +2447,84 @@ mod tests {
                 SWIOTLB_BASE | shared48 | PTE_PRESENT,
                 shared48,
                 map.swiotlb,
-                true
+                1
             ),
             Ok(())
         );
+        // 2 MiB shared leaf inside SWIOTLB succeeds, including when PAT (bit 12) is set.
+        const PTE_HUGE_PAT: u64 = 1 << 12;
+        assert_eq!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | PTE_HUGE | PTE_HUGE_PAT | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                2
+            ),
+            Ok(())
+        );
+        // 2 MiB shared leaf with reserved address bits (20:13) rejected.
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | PTE_HUGE | (1 << 13) | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                2
+            ),
+            Err(TdxError::InvalidHugePteReservedBits { level: 2, .. })
+        ));
+        // 1 GiB PDPT huge leaf (level 3) and PML4 huge entry (level 4) rejected.
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | PTE_HUGE | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                3
+            ),
+            Err(TdxError::UnsupportedHugePageLevel { level: 3, .. })
+        ));
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | PTE_HUGE | shared48 | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                4
+            ),
+            Err(TdxError::UnsupportedHugePageLevel { level: 4, .. })
+        ));
+        // Invalid levels rejected.
+        assert_eq!(
+            validate_pte_shared_bit_policy(P0_BASE | PTE_PRESENT, shared48, map.swiotlb, 0),
+            Err(TdxError::InvalidPageTableLevel(0))
+        );
+        assert_eq!(
+            validate_pte_shared_bit_policy(P0_BASE | PTE_PRESENT, shared48, map.swiotlb, 5),
+            Err(TdxError::InvalidPageTableLevel(5))
+        );
+        // Intermediate entry with shared_bit or bits 51:48 rejected.
         assert!(matches!(
             validate_pte_shared_bit_policy(
                 SWIOTLB_BASE | shared48 | PTE_PRESENT,
                 shared48,
                 map.swiotlb,
-                false
+                2
+            ),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                P0_BASE | (1u64 << 49) | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                1
+            ),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+        assert!(matches!(
+            validate_pte_shared_bit_policy(
+                SWIOTLB_BASE | shared48 | (1u64 << 50) | PTE_PRESENT,
+                shared48,
+                map.swiotlb,
+                1
             ),
             Err(TdxError::SharedBitInPrivatePte { .. })
         ));
@@ -2359,12 +2533,12 @@ mod tests {
                 P0_BASE | shared48 | PTE_PRESENT,
                 shared48,
                 map.swiotlb,
-                true
+                1
             ),
             Err(TdxError::SharedPteOutsideSwiotlb { .. })
         ));
 
-        // Full 4-level tree walk catches a poisoned leaf.
+        // Full 4-level tree walk catches poisoned leaf, high bits on root_hpa, and bits 51:48.
         let mut pt = MockPtMem::new();
         pt.insert_zeroed(0x10_0000);
         pt.insert_zeroed(0x10_1000);
@@ -2378,7 +2552,16 @@ mod tests {
             validate_private_page_table_tree(&pt, 0x10_0000, shared48, 64),
             Ok(4)
         );
+        assert!(matches!(
+            validate_private_page_table_tree(&pt, 0x10_0000 | (1u64 << 48), shared48, 64),
+            Err(TdxError::InvalidPageTableRoot(_))
+        ));
         pt.write_entry(0x10_3000, 5, P0_BASE | shared48 | PTE_PRESENT);
+        assert!(matches!(
+            validate_private_page_table_tree(&pt, 0x10_0000, shared48, 64),
+            Err(TdxError::SharedBitInPrivatePte { .. })
+        ));
+        pt.write_entry(0x10_3000, 5, P0_BASE | (1u64 << 50) | PTE_PRESENT);
         assert!(matches!(
             validate_private_page_table_tree(&pt, 0x10_0000, shared48, 64),
             Err(TdxError::SharedBitInPrivatePte { .. })
@@ -2788,6 +2971,150 @@ mod tests {
                     is_in: false
                 })
             );
+        }
+    }
+
+    #[test]
+    fn ve_origin_mismatch_fails_closed() {
+        let map = test_map();
+        let shared = 1u64 << 47;
+        let policy = VePolicy {
+            map: &map,
+            shared_gpa_bit: shared,
+            allowed_mmio: &[],
+        };
+        let tracker = VeNestingTracker::new();
+        let base_frame = supervisor_frame(0xFFFF_FFFF_8010_0000);
+        let mismatched = [
+            // CS says CPL3, from_user says 0
+            ExceptionFrame {
+                cs: u64::from(USER_CODE64_SELECTOR),
+                from_user: 0,
+                rip: 0x40_0000,
+                ..base_frame
+            },
+            // CS says CPL0, from_user says 1
+            ExceptionFrame {
+                cs: u64::from(HV_CODE64_SELECTOR),
+                from_user: 1,
+                ..base_frame
+            },
+            // Invalid from_user value (> 1)
+            ExceptionFrame {
+                cs: u64::from(HV_CODE64_SELECTOR),
+                from_user: 2,
+                ..base_frame
+            },
+        ];
+
+        for frame in mismatched {
+            let mut backend = MockTdcallBackend::with_responses(vec![(
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(VMX_EXIT_MSR_WRITE),
+                    r10: 2,
+                    ..TdcallArgs::zeroed()
+                },
+            )]);
+            let mut gprs = SavedExceptionGprs {
+                rcx: u64::from(MSR_IA32_X2APIC_EOI),
+                ..SavedExceptionGprs::default()
+            };
+            assert_eq!(
+                handle_ve_with_backend(
+                    0,
+                    &tracker,
+                    &mut backend,
+                    &policy,
+                    &DenyAllMmioDecoder,
+                    &frame,
+                    &mut gprs,
+                ),
+                VeOutcome::FatalRejected(TdxError::OriginMismatch {
+                    cs: frame.cs,
+                    from_user: frame.from_user,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn debug_exit_port_rejects_partial_spill_past_window() {
+        if cfg!(feature = "test-console") {
+            assert!(is_allowed_tdx_io_port(crate::DEBUG_EXIT_PORT, 4, false));
+            assert!(!is_allowed_tdx_io_port(crate::DEBUG_EXIT_PORT, 4, true));
+            for spilled in [0xF5u16, 0xF6, 0xF7] {
+                assert!(!is_allowed_tdx_io_port(spilled, 4, false));
+            }
+            assert!(!is_allowed_tdx_io_port(crate::DEBUG_EXIT_PORT, 1, false));
+            assert!(!is_allowed_tdx_io_port(crate::DEBUG_EXIT_PORT, 2, false));
+        } else {
+            assert!(!is_allowed_tdx_io_port(crate::DEBUG_EXIT_PORT, 4, false));
+        }
+    }
+
+    #[test]
+    fn ve_mmio_rejects_range_extending_past_shared_gpa_bit() {
+        struct FixedMmioRead8;
+        impl MmioAccessDecoder for FixedMmioRead8 {
+            fn decode_mmio(
+                &self,
+                _frame: &ExceptionFrame,
+                _gprs: &SavedExceptionGprs,
+                _ve_info: &TdVeInfo,
+            ) -> Option<MmioAccess> {
+                Some(MmioAccess {
+                    size: 8,
+                    is_write: false,
+                    write_data: 0,
+                    dst_reg: MmioDstReg::Rax,
+                })
+            }
+        }
+        let map = test_map();
+        let shared = 1u64 << 47;
+        // Window intentionally placed at/past shared_gpa_bit to test the guard directly.
+        let bad_win = [HpaRange::new(shared, 16), HpaRange::new(1u64 << 48, 16)];
+        let policy = VePolicy {
+            map: &map,
+            shared_gpa_bit: shared,
+            allowed_mmio: &bad_win,
+        };
+        let tracker = VeNestingTracker::new();
+        let frame = supervisor_frame(0xFFFF_FFFF_8010_0000);
+
+        for bad_gpa in [shared, 1u64 << 48] {
+            let mut backend = MockTdcallBackend::with_responses(vec![(
+                TDX_SUCCESS,
+                TdcallArgs {
+                    rcx: u64::from(VMX_EXIT_EPT_VIOLATION),
+                    rdx: 1,
+                    r9: shared | bad_gpa,
+                    r10: 3,
+                    ..TdcallArgs::zeroed()
+                },
+            )]);
+            let mut gprs = SavedExceptionGprs::default();
+            // Stripping bit 47 from `shared | bad_gpa` produces `0` for `bad_gpa == shared`
+            // (outside `bad_win`) and `1 << 48` for `bad_gpa == 1 << 48` (inside `bad_win`
+            // but `end > shared_gpa_bit`). Both MUST fail closed with DisallowedMmio.
+            assert!(matches!(
+                handle_ve_with_backend(
+                    0,
+                    &tracker,
+                    &mut backend,
+                    &policy,
+                    &FixedMmioRead8,
+                    &frame,
+                    &mut gprs,
+                ),
+                VeOutcome::FatalRejected(TdxError::DisallowedMmio {
+                    size: 8,
+                    is_write: false,
+                    ..
+                })
+            ));
+            assert_eq!(backend.calls.len(), 1);
         }
     }
 }
