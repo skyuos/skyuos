@@ -25,6 +25,8 @@ pub mod serial;
 pub mod smp;
 #[cfg(feature = "tee")]
 pub mod snp;
+#[cfg(feature = "tee")]
+pub mod snp_attestation;
 pub mod syscall;
 pub mod tdx;
 pub mod uefi_acpi;

@@ -24,7 +24,19 @@ Shared implementation notes for Milestone M6 (*Confidential VMs*). Each task own
 
 ## HV21
 
-_Pending._
+- Branch: `gemini/HV21-snp-attestation`
+- Scope (`#![no_std]`, zero heap allocation, zero `unsafe`, zero `Cargo.toml` / `Cargo.lock` changes):
+  - `crates/cvm-hv/src/snp_attestation.rs` (`#[cfg(feature = "tee")]`, exported via `pub mod snp_attestation;` in `crates/cvm-hv/src/lib.rs`):
+    - **Partition 0 only (§3.2, §8.1):** `SnpAttestationService::request_report` and `handle_get_snp_attestation_report` reject any caller with `caller_partition_id != PARTITION0_ID` (`0`) with `SnpAttestationError::NotPartition0` (`HvStatus::Eperm`) before validating keys, advancing `msg_seqno`, invoking `VmpckAead`, touching GHCB, or writing `L0_SWIOTLB`.
+    - **Domain-tagged `REPORT_DATA` (§8.1):** Pure-safe FIPS 180-4 SHA-512 implementation matching `crates/partition0-io/src/identity.rs::compute_report_data` (`SHA-512(domain_tag || u32_le(len(hpke_pk)) || hpke_pk || u32_le(len(sign_pk)) || sign_pk || nonce || tls_exporter)`) for both `AttestationProtocolTag::P0KmsV1` (`"skyuos/p0-kms/v1"`) and `AttestationProtocolTag::P0CoordV1` (`"skyuos/p0-coord/v1"`). Verifies in constant time (`ct_eq_bytes`) that `ATTESTATION_REPORT[0x50..0x90]` echoes the computed `REPORT_DATA`.
+    - **SNP Guest Request / VMPCK protocol (`SVM_VMGEXIT_GUEST_REQUEST` = `0x8000_0011`):**
+      - `SnpGuestMsgHeader` (`96`-byte `snp_guest_msg_hdr`), `SnpReportReq` (`96`-byte `MSG_REPORT_REQ`, `VMPL0` only), and `decode_report_response` (`32`-byte header + `1184`-byte `ATTESTATION_REPORT`) with strict checks on `algo`, `hdr_version`, `hdr_sz`, `msg_type`, `msg_version`, `msg_sz`, `msg_vmpck == 0`, `authtag[16..32] == 0`, `msg_seqno[8..16] == 0`, all reserved bytes, `status`, `report_size == 1184`, and `REPORT_DATA` echo.
+      - Strictly monotonic `msg_seqno` tracking (`+2` per request: request uses `s`, response must echo `s + 1`, next request uses `s + 2`), advanced **before** sealing or `VMGEXIT` so failures never reuse a GCM IV; overflow/exhaustion fails closed with `SeqnoExhausted` (`HvStatus::Ebusy`).
+      - Classifies GHCB `sw_exit_info_2` VMM errors (`INVALID_LEN`, `BUSY` / rate-limit, unknown) and PSP firmware errors (`0x16` `INVALID_PARAMETERS`, `0x1D` `AEAD_OFLOW`, unknown), requiring `GHCB_OFF_SW_EXIT_INFO_2` in the single-read `GhcbResponseSnapshot`.
+      - Enforces distinct, 4 KiB-aligned `L0_SWIOTLB` request and response pages via `crate::snp::verify_shared_range_in_swiotlb` (§3.3 Invariant 4), single-read copy of the full 4 KiB response page before parsing, and unconditional volatile scrubbing (`scrub_slice_volatile`, `SnpGuestPageMem::scrub_shared_page`, `SnpHardwareOps::ghcb_zeroize`) on both success and error.
+      - Wires `P0Call::GetAttestationReport` (`0x0100`) through `SnpAttestationExtHandler` implementing `p0_gate::P0ExtensionHandler`, enforcing `AttestationReq` alignment/bounds and `resp_gpa >= p0_rodata_end` / `resp_cap >= 1264`.
+- Honest hardware scope / deferred to `IT07`:
+  - `VmpckAead` and `SnpGuestPageMem` are pluggable traits tested on host with deterministic mock backends (zero external crates). Real AES-256-GCM bound to hardware `VMPCK0` from the SEV-SNP secrets page, live `PSC` sharing of the bounce pages, `msg_seqno` recovery policy for pre-PSP transport errors, PSP-signed report certificate chain verification, and live `bin/cvm-hv.rs` wiring wait on `IT07`.
 
 ## HV22
 
