@@ -376,6 +376,9 @@ dependencies = [
 [[package]]
 name = "snapfs-tools"
 version = "0.1.0"
+dependencies = [
+ "snapfs-core",
+]
 
 [[package]]
 name = "subtle"

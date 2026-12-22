@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod address_space;
+pub mod bounce_io;
 pub mod context_switch;
 pub mod dma_notify;
 pub mod elf_loader;
@@ -17,12 +18,16 @@ pub mod mmu_batch;
 pub mod mmu_map;
 pub mod p0_gate;
 pub mod page_table;
+pub mod partition_lifecycle;
 pub mod partition_map;
 pub mod run_user;
 pub mod scheduler;
 pub mod serial;
 pub mod smp;
+#[cfg(feature = "tee")]
+pub mod snp;
 pub mod syscall;
+pub mod tdx;
 pub mod uefi_acpi;
 
 pub use address_space::{
@@ -30,6 +35,49 @@ pub use address_space::{
     verify_static_root_isolation, AddressSpaceError, AddressSpaceSet, AsidRoot, IsolationError,
     KernelTypedProtLayout, P0ProtLayout, PartitionAddressSpace, StaticRootExpectation,
     USER_ASID_SLOTS, USER_PML4_ENTRIES,
+};
+pub use bounce_io::{
+    collect_forbidden_mmio_ranges, decode_bounce_desc_le, discover_virtio_pci_device,
+    discover_virtio_pci_device_for_map, encode_blk_req_header_le, encode_bounce_comp_le,
+    encode_bounce_desc_le, init_virtio_mmio_device, init_virtio_pci_device,
+    is_hpa_range_in_swiotlb, is_range_disjoint_from_private_regions,
+    negotiate_upstream_blk_features, negotiate_upstream_net_features, probe_virtio_mmio_device,
+    swiotlb_contains_pfn, validate_p0_bounce_buffer, verify_swiotlb_disjoint, BounceArena,
+    BounceDirection, BounceExtent, BounceIoBusExtHandler, BounceIoError, BounceIoExtHandler,
+    BounceIoService, BounceMem, BounceSlotState, BounceSubmission, DiscoveredVirtioDevice,
+    DiscoveredVirtioTransport, InFlightBounceEntry, InitializedVirtioDevice, MmioBus, PciBarWindow,
+    PciBdf, PciConfigSpace, SplitVirtqueue, SplitVirtqueueLayout, UpstreamDeviceEntry,
+    UpstreamDeviceKind, UsedCompletion, VirtioDeviceTransport, VirtioNotifyWidth,
+    VirtioPciCapRegion, VirtqSegment, BOUNCE_COMP_WIRE_LEN, BOUNCE_DESC_WIRE_LEN,
+    MAX_BOUNCE_COMPLETIONS, MAX_BOUNCE_DEVICES, MAX_BOUNCE_EXTENTS, MAX_BOUNCE_SUBMIT_BATCH,
+    MAX_BOUNCE_TRANSFER_LEN, MAX_IN_FLIGHT_BOUNCE, MAX_IN_FLIGHT_PER_DEVICE, MAX_PCI_CAPS_WALKED,
+    MAX_VIRTQ_SIZE, PCI_CAP_ID_VENDOR_SPECIFIC, PCI_CAP_MIN_OFFSET, PCI_STATUS_CAP_LIST,
+    SWIOTLB_BITMAP_WORDS, SWIOTLB_FRAME_SIZE, SWIOTLB_MAX_FRAMES, VIRTIO_BLK_F_CONFIG_WCE,
+    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_REQ_HDR_LEN, VIRTIO_BLK_SECTOR_SIZE, VIRTIO_BLK_S_IOERR,
+    VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNINIT, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT, VIRTIO_DEVICE_ID_BLK, VIRTIO_DEVICE_ID_NET, VIRTIO_F_ACCESS_PLATFORM,
+    VIRTIO_F_VERSION_1, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_MIN_WINDOW, VIRTIO_MMIO_REG_DEVICE_ID,
+    VIRTIO_MMIO_REG_DEV_FEATURES, VIRTIO_MMIO_REG_DEV_FEATURES_SEL, VIRTIO_MMIO_REG_DRV_FEATURES,
+    VIRTIO_MMIO_REG_DRV_FEATURES_SEL, VIRTIO_MMIO_REG_INTERRUPT_ACK,
+    VIRTIO_MMIO_REG_INTERRUPT_STATUS, VIRTIO_MMIO_REG_MAGIC, VIRTIO_MMIO_REG_QUEUE_AVAIL_HIGH,
+    VIRTIO_MMIO_REG_QUEUE_AVAIL_LOW, VIRTIO_MMIO_REG_QUEUE_DESC_HIGH,
+    VIRTIO_MMIO_REG_QUEUE_DESC_LOW, VIRTIO_MMIO_REG_QUEUE_NOTIFY, VIRTIO_MMIO_REG_QUEUE_NUM,
+    VIRTIO_MMIO_REG_QUEUE_NUM_MAX, VIRTIO_MMIO_REG_QUEUE_READY, VIRTIO_MMIO_REG_QUEUE_SEL,
+    VIRTIO_MMIO_REG_QUEUE_USED_HIGH, VIRTIO_MMIO_REG_QUEUE_USED_LOW, VIRTIO_MMIO_REG_STATUS,
+    VIRTIO_MMIO_REG_VENDOR_ID, VIRTIO_MMIO_REG_VERSION, VIRTIO_MMIO_VERSION_MODERN,
+    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_RX_QUEUE, VIRTIO_NET_TX_QUEUE,
+    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
+    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_COMMON_CFG_MIN_LEN, VIRTIO_PCI_COMMON_DF,
+    VIRTIO_PCI_COMMON_DFSELECT, VIRTIO_PCI_COMMON_GF, VIRTIO_PCI_COMMON_GFSELECT,
+    VIRTIO_PCI_COMMON_Q_AVAILHI, VIRTIO_PCI_COMMON_Q_AVAILLO, VIRTIO_PCI_COMMON_Q_DESCHI,
+    VIRTIO_PCI_COMMON_Q_DESCLO, VIRTIO_PCI_COMMON_Q_ENABLE, VIRTIO_PCI_COMMON_Q_NOFF,
+    VIRTIO_PCI_COMMON_Q_SELECT, VIRTIO_PCI_COMMON_Q_SIZE, VIRTIO_PCI_COMMON_Q_USEDHI,
+    VIRTIO_PCI_COMMON_Q_USEDLO, VIRTIO_PCI_COMMON_STATUS, VIRTIO_PCI_DEV_BLK_MODERN,
+    VIRTIO_PCI_DEV_MODERN_BASE, VIRTIO_PCI_DEV_NET_MODERN, VIRTIO_PCI_ISR_CFG_MIN_LEN,
+    VIRTIO_PCI_NOTIFY_CFG_MIN_LEN, VIRTIO_PCI_VENDOR_ID, VIRTIO_STATUS_ACKNOWLEDGE,
+    VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK, VIRTIO_STATUS_RESET, VIRTQ_DESC_LEN,
+    VIRTQ_USED_ELEM_LEN, VRING_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 pub use context_switch::{
     scrub_entry_and_ist_stacks, scrub_raw_region, scrub_slice_volatile, switch_partition_context,
@@ -99,6 +147,14 @@ pub use p0_gate::{
 #[cfg(feature = "test-console")]
 pub use p0_gate::{handle_console_write, ConsoleSink, MAX_CONSOLE_WRITE_LEN};
 pub use page_table::*;
+pub use partition_lifecycle::{
+    check_p0_caller, decode_load_spec_le, encode_load_spec_le, validate_p0_read_buffer,
+    validate_target_agent, BounceIoQuiesceAdapter, BounceQuiesceTracker, CoreTlbInvalidator,
+    LifecycleError, LifecycleSlotState, LocalCoreTlbInvalidator, NoBounceActivity,
+    PartitionBounceQuiesce, PartitionLifecycleExtHandler, PartitionLifecycleTable,
+    PartitionSlotEntry, PartitionSlotMemory, ScrubOutcome, ScrubPhase, SlotLoadLayout,
+    PARTITION_LOAD_SPEC_LEN, PARTITION_ZERO_ID,
+};
 pub use run_user::{
     decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,
     run_user_result_to_hypercall, validate_regs_gpa, validate_user_regs_frame, PerCoreGuardTable,
@@ -113,6 +169,39 @@ pub use scheduler::{
     TimerTickOutcome, MAX_CORE_PARTITIONS,
 };
 pub use smp::*;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use tdx::arch::{current_core_id_from_entry_area, is_tdx_guest, HardwareTdcallBackend};
+pub use tdx::{
+    accept_private_range, accept_private_range_strict, accept_private_range_with_policy,
+    handle_ve_with_backend, has_shared_gpa_bit, install_ve_exception_hook, is_allowed_tdx_cpuid,
+    is_allowed_tdx_io_port, is_allowed_tdx_msr, is_tdx_guest_with, is_valid_shared_gpa_bit,
+    map_gpa_range, map_swiotlb_to_shared, reclaim_swiotlb_to_private, sanitize_vmcall_args,
+    strip_shared_gpa_bit, td_ve_info_get, td_vmcall, td_vp_info, tdvmcall_get_info, tdx_boot_init,
+    tdx_shared_gpa_bit, tdx_status_code, validate_map_gpa_request,
+    validate_private_page_table_tree, validate_private_pte, validate_pte_shared_bit_policy,
+    ve_exception_gprs_hook, ve_outcome_to_exception_action, AcceptStats, DenyAllMmioDecoder,
+    MapGpaStats, MmioAccess, MmioAccessDecoder, MmioDstReg, TdVeInfo, TdVmCallInfo, TdVpInfo,
+    TdcallArgs, TdcallBackend, TdxError, VeNestingGuard, VeNestingTracker, VeOutcome, VePolicy,
+    DEFAULT_MAX_PT_SCAN_ENTRIES, MAX_ACCEPT_BUSY_RETRIES, MAX_MAP_GPA_RETRIES, MAX_X86_INSTR_LEN,
+    MSR_IA32_APIC_BASE, MSR_IA32_TSC_DEADLINE, MSR_IA32_X2APIC_CUR_COUNT, MSR_IA32_X2APIC_DIV_CONF,
+    MSR_IA32_X2APIC_EOI, MSR_IA32_X2APIC_ESR, MSR_IA32_X2APIC_ICR, MSR_IA32_X2APIC_ID,
+    MSR_IA32_X2APIC_INIT_COUNT, MSR_IA32_X2APIC_LVT_TIMER, MSR_IA32_X2APIC_SIVR,
+    MSR_IA32_X2APIC_TPR, MSR_IA32_X2APIC_VERSION, PAGES_PER_2M, TDG_MEM_PAGE_ACCEPT, TDG_VP_INFO,
+    TDG_VP_VEINFO_GET, TDG_VP_VMCALL, TDVMCALL_ALLOWED_EXPOSE_MASK, TDVMCALL_GET_TD_VM_CALL_INFO,
+    TDVMCALL_IO_READ, TDVMCALL_IO_WRITE, TDVMCALL_MAP_GPA, TDVMCALL_MMIO_READ, TDVMCALL_MMIO_WRITE,
+    TDVMCALL_REG_R10, TDVMCALL_REG_R11, TDVMCALL_REG_R12, TDVMCALL_REG_R13, TDVMCALL_REG_R14,
+    TDVMCALL_REG_R15, TDVMCALL_REG_R8, TDVMCALL_REG_R9, TDVMCALL_REG_RBX, TDVMCALL_REG_RDI,
+    TDVMCALL_REG_RDX, TDVMCALL_REG_RSI, TDVMCALL_STATUS_ALIGN_ERROR,
+    TDVMCALL_STATUS_INVALID_OPERAND, TDVMCALL_STATUS_RETRY, TDVMCALL_STATUS_SUBFUNC_UNSUPPORTED,
+    TDVMCALL_STATUS_SUCCESS, TDX_ATTR_DEBUG, TDX_ATTR_SEPT_VE_DISABLE, TDX_CPUID_EBX,
+    TDX_CPUID_ECX, TDX_CPUID_EDX, TDX_CPUID_LEAF, TDX_GPAW_48, TDX_GPAW_52, TDX_HYPERCALL_STANDARD,
+    TDX_OPERAND_BUSY, TDX_OPERAND_INVALID, TDX_PAGE_ALREADY_ACCEPTED, TDX_PAGE_LEVEL_2M,
+    TDX_PAGE_LEVEL_4K, TDX_PAGE_SIZE_MISMATCH, TDX_STATUS_CODE_MASK, TDX_SUCCESS,
+    VMX_EXIT_BASIC_REASON_MASK, VMX_EXIT_CPUID, VMX_EXIT_CR_ACCESS, VMX_EXIT_DR_ACCESS,
+    VMX_EXIT_EPT_VIOLATION, VMX_EXIT_FAILED_VMENTRY_BIT, VMX_EXIT_HLT, VMX_EXIT_IO_INSTRUCTION,
+    VMX_EXIT_MONITOR, VMX_EXIT_MSR_READ, VMX_EXIT_MSR_WRITE, VMX_EXIT_MWAIT, VMX_EXIT_VMCALL,
+    VMX_EXIT_WBINVD,
+};
 pub use uefi_acpi::{
     discover_acpi_tables, parse_dmar, parse_madt, parse_mcfg, parse_rsdp_with,
     parse_uefi_memory_map, uefi_mem_type, AcpiTableReader, AcpiTablesSummary,
@@ -180,6 +269,11 @@ pub const EVENTS_TIMER_BANNER: &str = "cvm-hv: events/timer/pv-clock ok";
 /// Serial banner printed once the Partition 0 call gate (`Eperm` check) and
 /// live user-ASID unmasked event injection check pass on core 0.
 pub const P0_GATE_BANNER: &str = "cvm-hv: p0 gate/event inject ok";
+
+/// Serial banner printed once `L0_SWIOTLB` disjointness, bounce I/O submission
+/// and copy isolation, non-P0 rejection, and confined split-virtqueue checks
+/// pass on core 0.
+pub const BOUNCE_IO_BANNER: &str = "cvm-hv: L0_SWIOTLB bounce io ok";
 
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
