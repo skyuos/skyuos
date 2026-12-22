@@ -5,23 +5,27 @@
 //! `Cargo.toml` / `Cargo.lock` / production-code edits). Combines **three**
 //! complementary layers:
 //!
-//! 1. **Direct production-code schedule enumeration** (driving real
+//! 1. **Direct production-code bounded injection-point enumeration** (driving real
 //!    `WorkerPoller::transition_to_sleep_with_ops`, `SplitRing::push_avail_and_should_notify`,
-//!    `SplitRing::recheck_used_event_before_halt`, `DeviceSplitRing::complete_used_and_notify`,
-//!    `DeviceSplitRing::arm_avail_event`, and `notify_worker_if_sleeping` under
-//!    store-buffered `UntypedSliceOps` / `PollSleepOps` wrappers with adversary
-//!    interleaving at every callback/fence boundary, plus exact op-order conformance
-//!    checks against the model).
-//!    - *Honest limit:* `notify_worker_if_sleeping`'s internal `SeqCst` fence
-//!      cannot be intercepted/mutated from outside `partition0-io` (though on x86
-//!      `fetch_or` is a `LOCK`'d RMW, already a full barrier).
+//!    `SplitRing::recheck_used_event_before_halt`, `DeviceSplitRing::complete_used_and_notify`
+//!    (over the raw backing arena), `DeviceSplitRing::arm_avail_event` /
+//!    `write_avail_event` (wrapped by `EnumWorkerOps::arm_avail_event`), and
+//!    `notify_worker_if_sleeping` under store-buffered `UntypedSliceOps` /
+//!    `PollSleepOps` wrappers with adversary injection at each callback/DMA
+//!    boundary, plus exact op-order conformance checks against the model).
+//!    - *Honest limits (tracked follow-up):* `notify_worker_if_sleeping`'s
+//!      internal `SeqCst` fence and `poll_active`-before-`fetch_or` ordering
+//!      cannot be intercepted/mutated from outside `partition0-io` (though on
+//!      x86 `fetch_or` is a `LOCK`'d RMW, already a full barrier). The fence in
+//!      `DeviceSplitRing::should_notify_used` is covered by `partition0-io` lib
+//!      unit tests rather than the raw-backing injection test here.
 //! 2. **Exhaustive explicit-state BFS models** (canonical deduplication + cycle
 //!    handling + negative mutants asserting exact violation kinds):
 //!    - Two-worker × four-agent sleep protocol (`W0`: `A0, A1`; `W1`: `A2, A3`)
-//!      with explicit static routing table and cross-worker `pending_events` word.
-//!      Run under SC in default CI (`[1, 0, 1, 0]`, ~49k states); store-buffered
-//!      (`PSO`-sound over-approximation of x86-TSO) runs on `1W × 2A` (`[1, 1]` and
-//!      `[2, 0]`).
+//!      with per-worker `pending_events` and an explicit shared static routing
+//!      table lookup (`routing_table: [u8; 4]`). Run under SC in default CI
+//!      (`[1, 0, 1, 0]`, 48,816 states); store-buffered (`PSO`-sound
+//!      over-approximation of x86-TSO) runs on `1W × 2A` (`[1, 1]` and `[2, 0]`).
 //!    - Two-queue agent-side `used_event` mirror matching production
 //!      `SplitRing::recheck_used_event_before_halt` (per-queue `arm_used_event` ->
 //!      `fence_seq_cst` -> `load used.idx`, no `take_pending` inside the helper).
@@ -33,8 +37,11 @@
 //!    - Workers and agents step **strictly when `!halted`** (waking only via IPI
 //!      or injected event), default `wake_pending() == false` (matching
 //!      `FramePollBackend`), per-step halted invariants, protocol-driven drain
-//!      (no masking unconditional drain), and deterministic mid-fence injection
-//!      counters asserted `> 0`.
+//!      (no masking unconditional drain; halted workers with already-popped
+//!      `in_flight_heads` wake as on an upstream completion IRQ), and
+//!      deterministic injection counters (requests injected inside
+//!      `set_poll_active(false)` before the fence, completions injected inside
+//!      `fence_seq_cst`) asserted `> 0`.
 //!    - Full `65,536`-wrap saturation boundary test on both `VG02` and `IO02`.
 
 #![forbid(unsafe_code)]
@@ -386,7 +393,8 @@ impl PollSleepOps for EnumWorkerOps<'_> {
         self.maybe_inject();
         self.log.borrow_mut().push(WorkerLogOp::Sleep);
         self.sleep_called.set(true);
-        // Exact `cvm-hv` `PollOrHalt` semantics: CLI; check pending_events || ipi; STI; HLT.
+        // Host model of `cvm-hv` `PollOrHalt` (`CLI; check pending_events; STI; HLT`):
+        // halts only if no event bit is pending and no IPI has already arrived.
         let pending = self.pending_events.load(Ordering::Acquire);
         if pending == 0 && !self.ipi_pending.get() {
             self.halted.set(true);
@@ -733,6 +741,19 @@ fn production_guest_publish_schedule_enumeration_and_op_conformance() {
             }
         }
 
+        // No-lost-doorbell invariant checked first so a missing fence reports
+        // `LOST DOORBELL` directly before the op-order conformance check.
+        if worker_halted.get() {
+            assert!(
+                should_notify,
+                "LOST DOORBELL in production push_avail_and_should_notify at inject_at={inject_at}: \
+                 worker halted while guest suppressed notify"
+            );
+            notified_count += 1;
+        } else {
+            aborted_by_recheck += 1;
+        }
+
         // Confirm `avail_idx_off` store, `FenceSeqCst`, and `avail_event_off` load order.
         let ops = buf_arena.take_ops();
         let store_pos = ops
@@ -750,18 +771,6 @@ fn production_guest_publish_schedule_enumeration_and_op_conformance() {
             .map(|p| fence_pos + 1 + p)
             .expect("avail_event load after fence");
         assert!(store_pos < fence_pos && fence_pos < load_pos);
-
-        // No-lost-doorbell invariant: worker cannot halt without guest returning notify=true!
-        if worker_halted.get() {
-            assert!(
-                should_notify,
-                "LOST DOORBELL in production push_avail_and_should_notify at inject_at={inject_at}: \
-                 worker halted while guest suppressed notify"
-            );
-            notified_count += 1;
-        } else {
-            aborted_by_recheck += 1;
-        }
         assert_eq!(buf_arena.read_backing_u16(avail_idx_off), 1);
     }
 
@@ -897,14 +906,14 @@ impl AgentState {
     }
 }
 
-/// Shared cross-worker `cvm-hv` routing table + bit-partitioned pending word
-/// exercised by every `DmaNotify` and `take_pending_events` in the 2W model.
+/// Two-worker system state with per-worker `VcpuSharedState.pending_events` and
+/// a shared static `cvm-hv` agent-to-worker routing table looked up by every
+/// `DmaNotify`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TwoWorkerState<const W: usize, const A: usize> {
     workers: [WorkerState; W],
     agents: [AgentState; A],
-    /// Shared word storing bit `w` for worker `w`'s doorbell (models a shared
-    /// atomic word partitioned per worker alongside per-worker `poll_active`).
+    /// Static routing table mapping each agent index to its serving worker ID.
     routing_table: [u8; A],
     shared_poll_active_mem: bool,
     shared_poll_active_buf: Option<bool>,
@@ -2924,6 +2933,7 @@ fn exhaustive_two_worker_four_agent_sleep_protocol_is_lossless() {
     );
     assert!(report.violation.is_none(), "{:?}", report.violation);
     assert_eq!(report.deadlocks_found, 0);
+    assert_eq!(report.states_explored, 48_816);
 }
 
 #[test]
@@ -2943,6 +2953,7 @@ fn exhaustive_single_worker_two_agent_store_buffered_repeated_cycles() {
         both_active.violation
     );
     assert_eq!(both_active.deadlocks_found, 0);
+    assert_eq!(both_active.states_explored, 9_492);
 
     // Budgets `[2, 0]`: A0 publishes two sequential requests across wrap
     // (0xFFFF -> 0x0000 -> 0x0001) while A1 stays attached to arm/recheck.
@@ -2960,6 +2971,7 @@ fn exhaustive_single_worker_two_agent_store_buffered_repeated_cycles() {
         repeat_wrap.violation
     );
     assert_eq!(repeat_wrap.deadlocks_found, 0);
+    assert_eq!(repeat_wrap.states_explored, 1_771);
 }
 
 #[test]
@@ -2974,6 +2986,7 @@ fn exhaustive_agent_used_event_mirror_two_queues_store_buffered() {
     );
     assert!(report.violation.is_none(), "{:?}", report.violation);
     assert_eq!(report.deadlocks_found, 0);
+    assert_eq!(report.states_explored, 1_386);
 }
 
 #[test]
@@ -3438,6 +3451,8 @@ fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
                 }
 
                 workers[w_idx].now_ns += if work == 0 { HOT_WINDOW_NS } else { 5_000 };
+                // Inject a guest request strictly inside `set_poll_active(false)`,
+                // before the Step 3 `SeqCst` fence.
                 let inject = if work == 0 && (step % 5 == 0 || mid_fence_req_injections < 8) {
                     let slot = rng.next_usize(2);
                     let a_idx = pair[slot];
