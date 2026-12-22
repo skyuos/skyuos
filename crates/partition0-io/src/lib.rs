@@ -10,7 +10,10 @@ pub mod console_drain;
 pub mod coordinator;
 pub mod device_ring;
 pub mod flush_group;
+pub mod gro_receive;
+pub mod harvester;
 pub mod identity;
+pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
@@ -47,6 +50,16 @@ pub use flush_group::{
     merge_upstream_result, DeviceFlushGroup, FlushCompletion, FlushEpochPhase, FlushGroupError,
     FlushGroupStats, FlushIssueOutcome, FlushWaiter,
 };
+pub use gro_receive::{
+    GroConfig, GroError, GroFlowKey, GroPacket, GroStats, GroTable, DEFAULT_GRO_IDLE_TIMEOUT_NS,
+    DEFAULT_GRO_MAX_AGE_NS, DEFAULT_GRO_MAX_FLOWS, DEFAULT_GRO_MAX_FLOWS_PER_AGENT,
+    DEFAULT_GRO_MAX_SEGMENTS, MAX_GRO_PACKET_BYTES, MIN_GRO_PACKET_BYTES, TCP_FLAG_ACK,
+    TCP_FLAG_ECE, TCP_FLAG_URG,
+};
+pub use harvester::{
+    BlkBackendPollOps, BlockHarvester, HarvesterConfig, HarvesterError, HarvesterStats,
+    SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
+};
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
     AttestationEvidence, AttestationProtocolTag, AttestationReq, AttestationRespHeader,
@@ -55,6 +68,23 @@ pub use identity::{
     VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
     EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
     X25519_KEY_LEN,
+};
+pub use l3_forwarder::{
+    build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
+    update_partial_csum_ipv4_addr, AgentId, ArpCache, ArpCacheEntry, ArpConfig, ArpDropReason,
+    ArpPacket, ArpProcessOutcome, ArpResolveOutcome, ArpStats, DropReason, EgressPolicy,
+    EgressRule, ForwarderConfig, ForwarderError, ForwarderStats, ForwardingMode, InboundOutcome,
+    Ipv4Cidr, L3Forwarder, L4Proto, NatEntry, NatKey, OutboundArpOutcome, OutboundOutcome,
+    PendingArpFrame, PortRange, RejectDetail, ARP_FRAME_LEN, ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET,
+    ARP_OP_REPLY, ARP_OP_REQUEST, ARP_PKT_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4, BROADCAST_MAC,
+    DEFAULT_ARP_RETRY_INTERVAL_NS, DEFAULT_ARP_TTL_NS, DEFAULT_MAX_ARP_ENTRIES,
+    DEFAULT_MAX_NAT_ENTRIES, DEFAULT_MAX_NAT_ENTRIES_PER_AGENT, DEFAULT_MAX_PENDING_ARP_FRAMES,
+    DEFAULT_MAX_PENDING_PER_AGENT, DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS, DEFAULT_NAT_IDLE_TIMEOUT_NS,
+    DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS, DEFAULT_NAT_TCP_RST_TIMEOUT_NS,
+    DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS, DEFAULT_PENDING_ARP_TTL_NS, DEFAULT_PORT_RANGE_END,
+    DEFAULT_PORT_RANGE_START, DROP_REASON_COUNT, ETH_TYPE_ARP, GUEST_GATEWAY_IPV4, GUEST_IPV4_ADDR,
+    GUEST_IPV4_PREFIX_LEN, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_MIN_HDR_LEN,
+    IPV4_RF_AND_FRAG_MASK, IP_PROTO_ICMP,
 };
 pub use mock_kms::{
     build_pop_transcript, seal_dek_for_recipient, unwrap_dek_with_handle, CoordinatorGrantSigner,

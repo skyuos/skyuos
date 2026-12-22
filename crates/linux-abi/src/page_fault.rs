@@ -135,7 +135,10 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
     }
 
     let page_va = align_down_page(fault_addr);
-    let (vma_prot, _vma_flags, slot) = vmas.page_slot(page_va).ok_or(Errno::EFAULT)?;
+    let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
+    let vma_prot = vma.prot;
+    let is_file_backed = vma.file_backing.is_some();
+    let slot = vma.page_slot(page_va).ok_or(Errno::EFAULT)?;
 
     // Validate logical VMA permissions before touching frames or PTEs.
     if vma_prot == ProtFlags::NONE {
@@ -153,6 +156,10 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
 
     match slot {
         PageSlot::DemandZero => {
+            if is_file_backed {
+                // File-backed demand faults must go through `file_mmap::resolve_file_page_fault`.
+                return Err(Errno::EFAULT);
+            }
             // A hardware-present fault on a DemandZero slot indicates desynchronized PTE state.
             if ec.is_present() {
                 return Err(Errno::EFAULT);

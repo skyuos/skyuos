@@ -3,14 +3,40 @@
 //! (`HV41-proof-pte-confinement`, design §3.2 & §3.3).
 //!
 //! Standalone Verus model building on the `HV40` foundation (`hv_disjointness.rs`)
-//! and faithfully mirroring the pure-Rust 4-level x86-64 page-table implementation in:
+//! and mirroring the pure-Rust 4-level x86-64 page-table implementation at commit
+//! `d696299` (unchanged in the mirrored files since `12b157f`):
+//! - `crates/hv-abi/src/hypercall.rs` (`MMU_OP_KIND_MASK = 0x3 << 8`, `MMU_WORK_BUDGET = 64`)
 //! - `crates/cvm-hv/src/page_table.rs` (`HV03-page-table-core`)
 //! - `crates/cvm-hv/src/entry_area.rs` (`HV04-entry-area-core-roots`)
 //! - `crates/cvm-hv/src/address_space.rs` (`HV08-partition-address-spaces`)
 //! - `crates/cvm-hv/src/mmu_map.rs` (`HV12-mmu-map`)
 //! - `crates/cvm-hv/src/mmu_batch.rs` (`HV13-mmu-unmap-batch`)
 //!
-//! What is proved (zero `assume`, zero `admit`, zero trigger warnings):
+//! Scope & modeling notes:
+//! - **Standalone model (`cvm-hv` only):** Verus runs outside the workspace `Cargo.toml`,
+//!   so constants and transitions mirror `hv-abi`/`cvm-hv` directly (compile-time drift
+//!   guards in `crates/cvm-hv` are deferred to a follow-up PR because `HV41` makes zero
+//!   edits to `crates/cvm-hv`). Does not cover `ostd-hv`, `virtio-guest`, or `snapfs-core`.
+//! - **`caller_idx` vs `partition_id`:** `partitions[0]` is Partition 0 and
+//!   `partitions[1..partitions.len()]` are configured agents (sparse IDs in `cvm-hv`
+//!   map to indices via slot lookup).
+//! - **`AllocSupply`:** Models a fixed sequence of fresh unallocated `pt_pool` frames at
+//!   call/batch start; frames freed by `Unmap`/`destroy_user_asid` are removed from
+//!   `PtMem` and are not recycled back into `AllocSupply` within the same modeled batch.
+//! - **`MmuUnmap` algorithm abstraction:** `exec_unmap_pages` abstracts
+//!   `page_table.rs:702 unmap_range_bounded` by charging 1 unit per 4 KiB page and
+//!   reclaiming empty tables per page; faithful upper-level-entry skip accounting is
+//!   deferred to `HV42`.
+//! - **`live_count` assumption:** Reclaiming empty tables on `PtFrame::is_empty()` assumes
+//!   `cvm-hv`'s out-of-band `inc_live`/`dec_live` counters match actual present PTE counts.
+//! - **`HvCoreRootState`:** Tracks `hv_cr3[c]` ownership, supervisor-only `PML4[511]`
+//!   entry-area link, and frame immutability under guest MMU calls (not the internal
+//!   layout of `cvm-hv`'s private mappings).
+//! - **Proof hygiene:** Zero `assume`, `admit`, `external_body`, or `axiom`; zero trigger
+//!   warnings. One proof (`lemma_non_vacuity_witness`) uses `#[verifier::rlimit(40)]`;
+//!   all other lemmas and theorems verify at Verus's default rlimit.
+//!
+//! What is proved:
 //! 1. **4-level leaf confinement for `MmuMap`:** Any valid `MmuMap(asid, vaddr, gpa, prot)`
 //!    maps exclusively a 4 KiB user leaf (`U/S = 1` on all 4 levels, `!PS`, W^X) resolving
 //!    to `R_owner.base + gpa` inside the caller's `[USER_AND_CACHE_UNTYPED]` slice, never
@@ -151,8 +177,8 @@ pub struct MmuProgress {
 
 pub open spec fn decode_mmu_op_flags(flags: u32) -> Option<(MmuOpKind, u32)> {
     let prot_bits = flags & PROT_ALL_BITS;
-    let kind_bits = (flags >> 8u32) & 0x07u32;
-    let reserved_mask = !(PROT_ALL_BITS | (0x07u32 << 8u32));
+    let kind_bits = (flags >> 8u32) & 0x03u32;
+    let reserved_mask = !(PROT_ALL_BITS | (0x03u32 << 8u32));
     if (flags & reserved_mask) != 0 {
         None
     } else if kind_bits == MMU_OP_MAP {
@@ -1128,7 +1154,7 @@ impl AllocSupply {
             && (forall|i: int| self.cursor as int <= i < self.frames.len() ==> (
                 map.pt_pool.hpa.contains_frame(#[trigger] self.frames[i])
                     && is_valid_phys_4k(self.frames[i])
-                    && !mem.has_frame(self.frames[i])
+                    && !mem.frames.contains_key(self.frames[i])
             ))
             && (forall|i: int, j: int|
                 self.cursor as int <= i < j < self.frames.len() ==>
@@ -2725,6 +2751,171 @@ pub proof fn lemma_create_user_asid_preserves_wf(
     );
 }
 
+/// Removes every frame in `drop_set` from `mem` (modeling reclamation of a user ASID's
+/// `PT`/`PD`/`PDPT` subtree and `PML4` root frame back to `pt_pool`).
+pub open spec fn remove_frames(mem: PtMem, drop_set: Set<u64>) -> PtMem {
+    PtMem { frames: mem.frames.remove_keys(drop_set) }
+}
+
+/// Tears down an active user-ASID root (`1..=MAX_USER_ASIDS`), reclaiming all frames
+/// in `u.owned_frames()` (`pdpts`, `pds`, `pts`, and `root_hpa`), unlinking `PML4[511]`
+/// without touching the shared core `EntryAreaSubtree`, and returning the partition quota.
+/// Mirrors `PartitionAddressSpace::destroy_user_asid` in `address_space.rs`.
+pub open spec fn step_destroy_user_asid(
+    s: HvSystemState,
+    caller_idx: int,
+    asid: u16,
+) -> (HvSystemState, HvStatus) {
+    if caller_idx <= 0 || caller_idx >= s.partitions.len() {
+        (s, HvStatus::Eperm)
+    } else if asid == KERNEL_ASID || asid > MAX_USER_ASIDS {
+        (s, HvStatus::Einval)
+    } else {
+        let p = s.partitions[caller_idx];
+        if p.kind != PartitionKind::Agent {
+            (s, HvStatus::Eperm)
+        } else if !p.user_roots.contains_key(asid) {
+            (s, HvStatus::Einval)
+        } else {
+            let u = p.user_roots[asid];
+            let drop_set = u.owned_frames();
+            let mem2 = remove_frames(s.mem, drop_set);
+            let new_p = PartitionState {
+                kind: p.kind,
+                core_id: p.core_id,
+                kernel_roots: p.kernel_roots,
+                worker_core_ids: p.worker_core_ids,
+                user_roots: p.user_roots.remove(asid),
+                charged_frames: p.charged_frames.difference(drop_set),
+                quota_limit: p.quota_limit,
+            };
+            (s.update_mem_and_partition(mem2, caller_idx, new_p), HvStatus::Ok)
+        }
+    }
+}
+
+pub proof fn lemma_destroy_user_asid_preserves_wf(
+    s: HvSystemState,
+    caller_idx: int,
+    asid: u16,
+)
+    requires
+        s.wf(),
+    ensures
+        ({
+            let (s2, status) = step_destroy_user_asid(s, caller_idx, asid);
+            s2.wf()
+                && kernel_and_isolation_preserved(s, s2, caller_idx, asid)
+                && all_roots_have_supervisor_entry_area(s2)
+                && (forall|f: u64| #[trigger] s2.mem.has_frame(f) ==> s.mem.has_frame(f))
+                && (status != HvStatus::Ok ==> s2 == s)
+                && (status == HvStatus::Ok ==> ({
+                    let p1 = s.partitions[caller_idx];
+                    let p2 = s2.partitions[caller_idx];
+                    let u = p1.user_roots[asid];
+                    !p2.user_roots.contains_key(asid)
+                        && p2.charged_frames.len() + u.owned_frames().len()
+                            == p1.charged_frames.len()
+                }))
+        }),
+{
+    let (s2, status) = step_destroy_user_asid(s, caller_idx, asid);
+    if status != HvStatus::Ok {
+        assert(s2 == s);
+        lemma_kernel_and_isolation_refl(s, caller_idx, asid);
+        lemma_wf_implies_all_roots_supervisor_entry_area(s);
+        return;
+    }
+
+    let p1 = s.partitions[caller_idx];
+    let u = p1.user_roots[asid];
+    let drop_set = u.owned_frames();
+    let new_charged = p1.charged_frames.difference(drop_set);
+
+    assert(p1.wf(s.mem, s.map, caller_idx, s.entry_areas));
+    assert(drop_set.subset_of(p1.charged_frames));
+    assert(new_charged.subset_of(p1.charged_frames));
+    vstd::set_lib::lemma_len_subset(new_charged, p1.charged_frames);
+    assert(new_charged.disjoint(drop_set));
+    assert(new_charged.union(drop_set) =~= p1.charged_frames);
+    assert(new_charged.union(drop_set) == p1.charged_frames);
+    vstd::set_lib::lemma_set_disjoint_lens(new_charged, drop_set);
+    assert(new_charged.len() + drop_set.len() == p1.charged_frames.len());
+    assert(s2.partitions[caller_idx].charged_frames == new_charged);
+
+    assert forall|f: u64| #[trigger] s2.mem.has_frame(f) implies s.mem.has_frame(f) by {};
+    assert(frames_unchanged_except(s.mem, s2.mem, drop_set));
+
+    // Disjointness ensures kernel frames and other user-ASID frames stay in `new_charged`.
+    assert forall|f: u64| #[trigger] p1.kernel_owned_frames().contains(f) implies new_charged.contains(f) by {
+        assert(p1.charged_frames.contains(f));
+        let w = choose|w: int| 0 <= w < p1.kernel_roots.len()
+            && (#[trigger] p1.kernel_roots[w]).owned_frames().contains(f);
+        assert(u.owned_frames().disjoint(p1.kernel_roots[w].owned_frames()));
+    };
+    assert forall|a: u16| a != asid && p1.user_roots.contains_key(a) implies
+        (#[trigger] p1.user_roots[a]).owned_frames().subset_of(new_charged)
+    by {
+        assert(u.owned_frames().disjoint(p1.user_roots[a].owned_frames()));
+    };
+    assert forall|f: u64| #[trigger] new_charged.contains(f) implies (
+        p1.kernel_owned_frames().contains(f)
+            || (exists|a: u16| a != asid
+                && p1.user_roots.contains_key(a)
+                && #[trigger] p1.user_roots[a].owned_frames().contains(f))
+    ) by {
+        assert(p1.charged_frames.contains(f) && !drop_set.contains(f));
+    };
+
+    lemma_frame_update_preserves_system_wf_and_isolation(
+        s, s2, caller_idx, asid, None, new_charged, drop_set,
+    );
+}
+
+/// Exact rollback proof for `destroy_user_asid(create_user_asid(s)) == s` (frame memory,
+/// active user ASIDs, entry areas, `hv_cr3[c]`, and quota all restored identically).
+pub proof fn lemma_destroy_after_create_empty_roundtrip(
+    s: HvSystemState,
+    caller_idx: int,
+    asid: u16,
+    alloc: AllocSupply,
+)
+    requires
+        s.wf(),
+        alloc.valid_for(s.mem, s.map),
+    ensures
+        ({
+            let (s1, _, st1) = step_create_user_asid(s, caller_idx, asid, alloc);
+            let (s2, st2) = step_destroy_user_asid(s1, caller_idx, asid);
+            st1 == HvStatus::Ok ==> (st2 == HvStatus::Ok && s2 == s)
+        }),
+{
+    let (s1, _, st1) = step_create_user_asid(s, caller_idx, asid, alloc);
+    if st1 != HvStatus::Ok {
+        return;
+    }
+    lemma_create_user_asid_preserves_wf(s, caller_idx, asid, alloc);
+    let (s2, st2) = step_destroy_user_asid(s1, caller_idx, asid);
+    assert(st2 == HvStatus::Ok);
+
+    let p = s.partitions[caller_idx];
+    let root_hpa = alloc.frames[alloc.cursor as int];
+    let u = s1.partitions[caller_idx].user_roots[asid];
+    assert(!s.mem.has_frame(root_hpa));
+    assert(!p.user_roots.contains_key(asid));
+    lemma_charged_frames_all_live(p, s.mem, s.map, caller_idx, s.entry_areas);
+    assert(!p.charged_frames.contains(root_hpa));
+    assert(u.owned_frames() =~= Set::empty().insert(root_hpa));
+
+    assert(s2.mem.frames =~= s.mem.frames);
+    assert(s2.mem == s.mem);
+    assert(s2.partitions[caller_idx].user_roots =~= p.user_roots);
+    assert(s2.partitions[caller_idx].charged_frames =~= p.charged_frames);
+    assert(s2.partitions[caller_idx] == p);
+    assert(s2.partitions =~= s.partitions);
+    assert(s2 == s);
+}
+
 // ---------------------------------------------------------------------------
 // 10. Core 4-level operations: `map_4k`, `protect_4k`, `unmap_4k`
 // ---------------------------------------------------------------------------
@@ -3471,7 +3662,7 @@ proof fn lemma_unmap_4k_on_root_preserves_wf(
                     s2.partitions[caller_idx].user_roots[asid].root_hpa,
                     vaddr,
                 ).is_none()
-                && (forall|f: u64| #[trigger] s2.mem.has_frame(f) ==> s.mem.has_frame(f))
+                && (forall|f: u64| #[trigger] s2.mem.frames.contains_key(f) ==> s.mem.frames.contains_key(f))
                 && s2.partitions[caller_idx].charged_frames.len()
                     <= s.partitions[caller_idx].charged_frames.len()
         }),
@@ -4186,9 +4377,9 @@ pub proof fn lemma_mmu_batch_op_preserves_wf(
                     assert forall|i: int| alloc.cursor as int <= i < alloc.frames.len() implies (
                         s2.map.pt_pool.hpa.contains_frame(#[trigger] alloc.frames[i])
                             && is_valid_phys_4k(alloc.frames[i])
-                            && !s2.mem.has_frame(alloc.frames[i])
+                            && !s2.mem.frames.contains_key(alloc.frames[i])
                     ) by {
-                        assert(!s.mem.has_frame(alloc.frames[i]));
+                        assert(!s.mem.frames.contains_key(alloc.frames[i]));
                     };
                 }
             }
@@ -4732,6 +4923,29 @@ pub proof fn theorem_hostile_rejections(
                 let (s2, alloc2, p) = step_mmu_map(s, caller_idx, asid, vaddr, gpa, prot_bits, alloc);
                 s2 == s && alloc2 == alloc && p.status == HvStatus::Enomem && p.done == 0
             })),
+        // 10. MmuProtect targeting a leaf mapped to a different GPA than `op.gpa` is rejected.
+        ((1 <= caller_idx < s.partitions.len()
+            && s.map.partitions[caller_idx].kind == PartitionKind::Agent
+            && 1 <= asid <= MAX_USER_ASIDS
+            && s.partitions[caller_idx].user_roots.contains_key(asid)
+            && is_valid_user_va_4k(vaddr)
+            && is_valid_user_prot(prot_bits)
+            && s.map.partitions[caller_idx].user_untyped_gpa_to_hpa(gpa).is_some()
+            && hw_walk_4level(
+                s.mem,
+                s.partitions[caller_idx].user_roots[asid].root_hpa,
+                vaddr,
+            ).is_some()
+            && hw_walk_4level(
+                s.mem,
+                s.partitions[caller_idx].user_roots[asid].root_hpa,
+                vaddr,
+            ).unwrap().phys_frame
+                != s.map.partitions[caller_idx].user_untyped_gpa_to_hpa(gpa).unwrap())
+            ==> ({
+                let (sp, pp) = step_mmu_protect(s, caller_idx, asid, vaddr, gpa, prot_bits);
+                sp == s && pp.status == HvStatus::Einval && pp.done == 0
+            })),
 {
     assert((1u64 << 47u64) == 0x0000_8000_0000_0000u64) by (bit_vector);
     assert(ENTRY_AREA_VA >= USER_VA_LIMIT);
@@ -4901,13 +5115,17 @@ proof fn lemma_batch_3_step(
 #[verifier::rlimit(40)]
 pub proof fn lemma_non_vacuity_witness()
     ensures
-        exists|s: HvSystemState, s2: HvSystemState, prog: MmuProgress|
+        exists|s: HvSystemState, ops: Seq<MmuOp>, alloc: AllocSupply| ({
+            let (s2, _alloc2, prog) = #[trigger] step_mmu_batch(s, 1, 1, 0, 3, ops, alloc);
             s.wf()
+                && alloc.valid_for(s.mem, s.map)
+                && ops.len() == 3
                 && s2.wf()
                 && prog.status == HvStatus::Ok
                 && prog.done == 3
                 && kernel_and_isolation_preserved(s, s2, 1, 1)
-                && all_roots_have_supervisor_entry_area(s2),
+                && all_roots_have_supervisor_entry_area(s2)
+        }),
 {
     let map = witness_map();
     assert((1u64 << 52u64) == 0x0010_0000_0000_0000u64) by (bit_vector);
@@ -5061,7 +5279,7 @@ pub proof fn lemma_non_vacuity_witness()
         assert forall|i: int| 0 <= i < 4 implies (
             map.pt_pool.hpa.contains_frame(#[trigger] alloc.frames[i])
                 && is_valid_phys_4k(alloc.frames[i])
-                && !s.mem.has_frame(alloc.frames[i])
+                && !s.mem.frames.contains_key(alloc.frames[i])
         ) by {
             lemma_addr_in_52bit_is_valid_phys_4k(alloc.frames[i]);
         };

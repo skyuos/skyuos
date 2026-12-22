@@ -10,6 +10,7 @@ pub mod base_record;
 pub mod blkptr;
 pub mod block_io;
 pub mod cache;
+pub mod checkpoint;
 pub mod codec;
 pub mod cow;
 pub mod dir;
@@ -50,6 +51,12 @@ pub use blkptr::{
 };
 pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
 pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
+pub use checkpoint::{
+    boot_hold_id_seed, boot_hold_id_seed_with_nonce, decode_g2p_slot, encode_g2p_ack_slot,
+    encode_g2p_revoke_slot, encode_g2p_slot, g2p_free_slots, g2p_ring_is_full, p2g_ring_is_full,
+    read_g2p_slot, read_p2g_slot, write_g2p_slot, write_p2g_slot, CheckpointAck, CheckpointError,
+    CheckpointStep, DoorbellResult, G2pRecord, RingRead, SnapReleaseApplied,
+};
 pub use codec::{
     decode_block, decode_from_io_block, encode_data_block, encode_indirect_block,
     encode_indirect_block_into, is_all_zero_block, logical_blake3_leaf, logical_blake3_ptr_entries,
@@ -118,10 +125,10 @@ pub use send_inc::send_incremental;
 pub use snapshot::{
     append_to_deadlist, decode_deadlist_leaf, encode_deadlist_leaf, find_snapshot_by_id,
     find_snapshot_by_name, latest_snapshot_index, load_deadlist, load_deadlist_with_nodes,
-    persist_deadlist, AppendDeadlistResult, DeadlistError, LoadedDeadlist, PersistDeadlistResult,
-    DEADLIST_ENTRY_LEN, DEADLIST_LEAF_HEADER_LEN, DEADLIST_LEAF_MAGIC, DEADLIST_LEAF_VERSION,
-    MAX_DEADLIST_ENTRIES, MAX_DEADLIST_ENTRIES_PER_LEAF, MAX_DEADLIST_LEAVES,
-    MAX_DEADLIST_TREE_LEVEL,
+    persist_deadlist, AppendDeadlistResult, DeadlistError, DeleteSnapshotResult, LoadedDeadlist,
+    PersistDeadlistResult, DEADLIST_ENTRY_LEN, DEADLIST_LEAF_HEADER_LEN, DEADLIST_LEAF_MAGIC,
+    DEADLIST_LEAF_VERSION, MAX_DEADLIST_ENTRIES, MAX_DEADLIST_ENTRIES_PER_LEAF,
+    MAX_DEADLIST_LEAVES, MAX_DEADLIST_TREE_LEVEL,
 };
 pub use stream::{
     decode_header, decode_record, decode_stream, encode_header, encode_record, encode_stream,

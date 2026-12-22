@@ -42,11 +42,14 @@ Currently included checks and proofs:
 - **Verus:**
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
-  - [`verify/verus/hv_pte_confinement.rs`](../verify/verus/hv_pte_confinement.rs) (`HV41` standalone 4-level page-table model: leaf confinement for `MmuMap`, inductive safety for `MmuBatch` / bounded `MmuUnmap`, kernel-ASID immutability, supervisor-only entry area in every root, and hostile-case rejections; model-level proof mirroring `cvm-hv`'s `page_table.rs`, `entry_area.rs`, `address_space.rs`, `mmu_map.rs`, and `mmu_batch.rs`)
+  - [`verify/verus/hv_pte_confinement.rs`](../verify/verus/hv_pte_confinement.rs) (`HV41` standalone `cvm-hv` 4-level page-table model mirroring commit `d696299`: leaf confinement for `MmuMap`, inductive safety for `MmuBatch` / bounded `MmuUnmap`, `create_user_asid` / `destroy_user_asid` + roundtrip rollback, kernel-ASID immutability, supervisor-only entry area in every root, and hostile-case rejections incl. mismatched `MmuProtect`. Note: `exec_unmap_pages` abstracts `page_table.rs:702 unmap_range_bounded` at 1 unit / 4 KiB page with faithful upper-level-entry skip accounting deferred to `HV42`; empty-table reclamation assumes exact `inc_live`/`dec_live` counters; `AllocSupply` is fixed at batch start; compile-time drift guards in `crates/cvm-hv` are deferred to a follow-up PR; `lemma_non_vacuity_witness` uses `#[verifier::rlimit(40)]`)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
+  - [`verify/verus/virtio_ring_progress.rs`](../verify/verus/virtio_ring_progress.rs) (`VG41` model-level split-ring free-list invariants, progress, `VG02` wrap saturation, and store-buffered no-lost-wakeup `EVENT_IDX` safety proofs + unfenced counterexample trace)
+  - [`verify/verus/ostd_hv_frame.rs`](../verify/verus/ostd_hv_frame.rs) (`FR40` model-level `ostd-hv` three-way GPA/VA disjointness, `MmuBatch` staging bounds/progress monotonicity, bounds-checked `copy_user` chunking, and conditional `ShadowMapModel` confinement with `real_shadow ⊆ model`; constants pinned by `const` asserts in `crates/ostd-hv/src/userspace.rs`)
 - **Kani:**
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
   - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
+  - `ostd-hv` (`FR40` GPA split disjointness, `from_raw_parts` bounds, validator/batch/map/protect/unmap confinement & committed-prefix shadow checks, real cap-64 `MmuBatch`, progress monotonicity/alignment, `copy_user` bounds/permissions/round-trip, and `OstdDmaRegion` harnesses in [`crates/ostd-hv/src/kani_harnesses.rs`](../crates/ostd-hv/src/kani_harnesses.rs))
 
 ## Adding New Proofs and Harnesses
 
