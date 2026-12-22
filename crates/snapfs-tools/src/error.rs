@@ -65,6 +65,20 @@ pub enum ToolsError {
         /// Observed byte length.
         size: u64,
     },
+    /// Output image path lies inside the source directory being imaged.
+    SelfIngestion {
+        /// Canonical source directory path.
+        src_dir: PathBuf,
+        /// Resolved output image path.
+        image: PathBuf,
+    },
+    /// File I/O error with associated host path context.
+    IoWithPath {
+        /// Host path involved in the failing operation.
+        path: PathBuf,
+        /// Underlying I/O error.
+        error: std::io::Error,
+    },
     /// Invalid `--size` argument specification.
     InvalidSizeSpec(String),
     /// Invalid CLI flag or positional arguments.
@@ -251,6 +265,15 @@ impl fmt::Display for ToolsError {
                     path.display()
                 )
             }
+            Self::SelfIngestion { src_dir, image } => write!(
+                f,
+                "output image {} cannot be inside source directory {}",
+                image.display(),
+                src_dir.display()
+            ),
+            Self::IoWithPath { path, error } => {
+                write!(f, "I/O error at {}: {error}", path.display())
+            }
             Self::InvalidSizeSpec(s) => write!(f, "invalid size specification: {s}"),
             Self::Cli(msg) => f.write_str(msg),
             Self::NoValidUberblock => {
@@ -353,6 +376,7 @@ impl std::error::Error for ToolsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::IoWithPath { error, .. } => Some(error),
             Self::Fs(err) => Some(err),
             Self::Txg(err) => Some(err),
             Self::ObjSet(err) => Some(err),

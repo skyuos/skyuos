@@ -219,185 +219,373 @@ impl BuilderState {
 
     fn populate_dir(
         &mut self,
-        host_dir: &Path,
-        rel_path: &[u8],
-        dir_meta: &Metadata,
+        root_dir: &Path,
+        root_meta: &Metadata,
     ) -> Result<ObjHandle, ToolsError> {
-        let (uid, gid) = owner_ids(dir_meta, self.preserve_owner);
-        let dir_mode = canonical_mode(dir_meta, ObjectType::Directory);
-        let dir_handle = self.objset.alloc_object(
-            ObjectType::Directory,
-            dir_mode,
-            uid,
-            gid,
-            self.timestamp_ns,
-            &mut self.dev,
-            &mut self.cache,
-            &self.layout,
-        )?;
-        self.dirs += 1;
-        self.tree_digest
-            .push_node(rel_path, ObjectType::Directory, dir_mode, 0, [0u8; 16]);
-
-        // Read and sort all direct children by raw POSIX byte order.
-        let mut children: Vec<(Vec<u8>, PathBuf, Metadata)> = Vec::new();
-        for res in fs::read_dir(host_dir)? {
-            let entry = res?;
-            let child_path = entry.path();
-            let name_bytes = os_str_bytes(entry.file_name().as_os_str());
-            dir::validate_entry_name(&name_bytes).map_err(|reason| {
-                ToolsError::InvalidEntryName {
-                    path: child_path.clone(),
-                    reason,
-                }
-            })?;
-            // Strictly use symlink_metadata so we never follow symlinks outside src_dir.
-            let meta = fs::symlink_metadata(&child_path)?;
-            children.push((name_bytes, child_path, meta));
+        enum Frame {
+            Enter {
+                host_dir: PathBuf,
+                rel_path: Vec<u8>,
+                dir_meta: Metadata,
+                parent_idx: Option<usize>,
+                entry_name: Option<Vec<u8>>,
+            },
+            File {
+                child_path: PathBuf,
+                child_rel: Vec<u8>,
+                meta: Metadata,
+                parent_idx: usize,
+                name_bytes: Vec<u8>,
+            },
+            Symlink {
+                child_path: PathBuf,
+                child_rel: Vec<u8>,
+                meta: Metadata,
+                parent_idx: usize,
+                name_bytes: Vec<u8>,
+            },
+            Finalize {
+                frame_idx: usize,
+            },
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut entries: Vec<DirEntry> = Vec::with_capacity(children.len());
-        let mut child_dir_count: u32 = 0;
+        struct ActiveDir {
+            host_dir: PathBuf,
+            handle: ObjHandle,
+            parent_idx: Option<usize>,
+            entry_name: Option<Vec<u8>>,
+            entries: Vec<DirEntry>,
+            child_dir_count: u32,
+        }
 
-        for (name_bytes, child_path, meta) in children {
-            let mut child_rel = Vec::with_capacity(rel_path.len() + 1 + name_bytes.len());
-            child_rel.extend_from_slice(rel_path);
-            if rel_path != b"/" {
-                child_rel.push(b'/');
-            }
-            child_rel.extend_from_slice(&name_bytes);
+        let mut active: Vec<Option<ActiveDir>> = Vec::new();
+        let mut stack = vec![Frame::Enter {
+            host_dir: root_dir.to_path_buf(),
+            rel_path: b"/".to_vec(),
+            dir_meta: root_meta.clone(),
+            parent_idx: None,
+            entry_name: None,
+        }];
+        let mut root_handle: Option<ObjHandle> = None;
 
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                let sub_handle = self.populate_dir(&child_path, &child_rel, &meta)?;
-                child_dir_count =
-                    child_dir_count
-                        .checked_add(1)
-                        .ok_or_else(|| ToolsError::InvalidObject {
-                            id: dir_handle.id,
-                            reason: "subdirectory count overflows u32".to_string(),
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter {
+                    host_dir,
+                    rel_path,
+                    dir_meta,
+                    parent_idx,
+                    entry_name,
+                } => {
+                    let (uid, gid) = owner_ids(&dir_meta, self.preserve_owner);
+                    let dir_mode = canonical_mode(&dir_meta, ObjectType::Directory);
+                    let dir_handle = self.objset.alloc_object(
+                        ObjectType::Directory,
+                        dir_mode,
+                        uid,
+                        gid,
+                        self.timestamp_ns,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    self.dirs += 1;
+                    self.tree_digest.push_node(
+                        &rel_path,
+                        ObjectType::Directory,
+                        dir_mode,
+                        0,
+                        [0u8; 16],
+                    );
+
+                    // Read and sort all direct children by raw POSIX byte order.
+                    let mut children: Vec<(Vec<u8>, PathBuf, Metadata)> = Vec::new();
+                    for res in fs::read_dir(&host_dir)? {
+                        let entry = res?;
+                        let child_path = entry.path();
+                        let name_bytes = os_str_bytes(entry.file_name().as_os_str());
+                        dir::validate_entry_name(&name_bytes).map_err(|reason| {
+                            ToolsError::InvalidEntryName {
+                                path: child_path.clone(),
+                                reason,
+                            }
                         })?;
-                entries.push(DirEntry::new(
+                        // Strictly use symlink_metadata so we never follow symlinks outside src_dir.
+                        let meta = fs::symlink_metadata(&child_path)?;
+                        children.push((name_bytes, child_path, meta));
+                    }
+                    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+                    let my_idx = active.len();
+                    active.push(Some(ActiveDir {
+                        host_dir: host_dir.clone(),
+                        handle: dir_handle,
+                        parent_idx,
+                        entry_name,
+                        entries: Vec::with_capacity(children.len()),
+                        child_dir_count: 0,
+                    }));
+
+                    // Push Finalize first so it runs after all child subtrees finish.
+                    stack.push(Frame::Finalize { frame_idx: my_idx });
+
+                    // Push all children (dirs, files, symlinks) onto the LIFO stack in reverse
+                    // raw-byte lexicographical order so popping visits every node in exact
+                    // DFS pre-order matching `verify.rs`.
+                    for (name_bytes, child_path, meta) in children.into_iter().rev() {
+                        let mut child_rel =
+                            Vec::with_capacity(rel_path.len() + 1 + name_bytes.len());
+                        child_rel.extend_from_slice(&rel_path);
+                        if rel_path != b"/" {
+                            child_rel.push(b'/');
+                        }
+                        child_rel.extend_from_slice(&name_bytes);
+
+                        let ft = meta.file_type();
+                        if ft.is_dir() {
+                            stack.push(Frame::Enter {
+                                host_dir: child_path,
+                                rel_path: child_rel,
+                                dir_meta: meta,
+                                parent_idx: Some(my_idx),
+                                entry_name: Some(name_bytes),
+                            });
+                        } else if ft.is_file() {
+                            stack.push(Frame::File {
+                                child_path,
+                                child_rel,
+                                meta,
+                                parent_idx: my_idx,
+                                name_bytes,
+                            });
+                        } else if ft.is_symlink() {
+                            stack.push(Frame::Symlink {
+                                child_path,
+                                child_rel,
+                                meta,
+                                parent_idx: my_idx,
+                                name_bytes,
+                            });
+                        } else {
+                            return Err(ToolsError::SpecialFile {
+                                path: child_path,
+                                kind: special_file_kind(&meta),
+                            });
+                        }
+                    }
+                }
+                Frame::File {
+                    child_path,
+                    child_rel,
+                    meta,
+                    parent_idx,
                     name_bytes,
-                    sub_handle,
-                    DirEntryKind::Directory,
-                )?);
-            } else if ft.is_file() {
-                let (c_uid, c_gid) = owner_ids(&meta, self.preserve_owner);
-                let c_mode = canonical_mode(&meta, ObjectType::FileData);
-                let file_handle = self.objset.alloc_object(
-                    ObjectType::FileData,
-                    c_mode,
-                    c_uid,
-                    c_gid,
-                    self.timestamp_ns,
-                    &mut self.dev,
-                    &mut self.cache,
-                    &self.layout,
-                )?;
-                let mut host_file = File::open(&child_path)?;
-                let file_len = meta.len();
-                let dnode = self.objset.get_dnode_checked(
-                    file_handle,
-                    &mut self.dev,
-                    &mut self.cache,
-                    &self.layout,
-                )?;
-                let (mut updated, content_digest) =
-                    self.write_stream_from_reader(dnode, &child_path, file_len, &mut host_file)?;
-                updated.nlink = 1;
-                self.objset.update_dnode(
-                    file_handle,
-                    updated,
-                    &mut self.dev,
-                    &mut self.cache,
-                    &self.layout,
-                )?;
-                self.files += 1;
-                self.total_bytes = self.total_bytes.saturating_add(file_len);
-                self.tree_digest.push_node(
-                    &child_rel,
-                    ObjectType::FileData,
-                    c_mode,
-                    file_len,
-                    content_digest,
-                );
-                entries.push(DirEntry::new(
+                } => {
+                    let (c_uid, c_gid) = owner_ids(&meta, self.preserve_owner);
+                    let c_mode = canonical_mode(&meta, ObjectType::FileData);
+                    let file_handle = self.objset.alloc_object(
+                        ObjectType::FileData,
+                        c_mode,
+                        c_uid,
+                        c_gid,
+                        self.timestamp_ns,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    let mut host_file =
+                        File::open(&child_path).map_err(|error| ToolsError::IoWithPath {
+                            path: child_path.clone(),
+                            error,
+                        })?;
+                    let file_len = meta.len();
+                    let dnode = self.objset.get_dnode_checked(
+                        file_handle,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    let (mut updated, content_digest) = self.write_stream_from_reader(
+                        dnode,
+                        &child_path,
+                        file_len,
+                        &mut host_file,
+                    )?;
+                    updated.nlink = 1;
+                    self.objset.update_dnode(
+                        file_handle,
+                        updated,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    self.files += 1;
+                    self.total_bytes = self.total_bytes.saturating_add(file_len);
+                    self.tree_digest.push_node(
+                        &child_rel,
+                        ObjectType::FileData,
+                        c_mode,
+                        file_len,
+                        content_digest,
+                    );
+                    active[parent_idx]
+                        .as_mut()
+                        .expect("parent dir active")
+                        .entries
+                        .push(DirEntry::new(
+                            name_bytes,
+                            file_handle,
+                            DirEntryKind::FileData,
+                        )?);
+                }
+                Frame::Symlink {
+                    child_path,
+                    child_rel,
+                    meta,
+                    parent_idx,
                     name_bytes,
-                    file_handle,
-                    DirEntryKind::FileData,
-                )?);
-            } else if ft.is_symlink() {
-                let target_os = fs::read_link(&child_path)?;
-                let target_bytes = os_str_bytes(target_os.as_os_str());
-                let (c_uid, c_gid) = owner_ids(&meta, self.preserve_owner);
-                let c_mode = canonical_mode(&meta, ObjectType::Symlink);
-                let sym_handle = self.objset.alloc_object(
-                    ObjectType::Symlink,
-                    c_mode,
-                    c_uid,
-                    c_gid,
-                    self.timestamp_ns,
-                    &mut self.dev,
-                    &mut self.cache,
-                    &self.layout,
-                )?;
-                let (mut updated, _stream_digest) =
-                    self.write_bytes_object(sym_handle, &target_bytes, &child_path)?;
-                updated.nlink = 1;
-                self.objset.update_dnode(
-                    sym_handle,
-                    updated,
-                    &mut self.dev,
-                    &mut self.cache,
-                    &self.layout,
-                )?;
-                let content_digest = digest_bytes(&target_bytes, BLOCK_SIZE);
-                self.symlinks += 1;
-                self.tree_digest.push_node(
-                    &child_rel,
-                    ObjectType::Symlink,
-                    c_mode,
-                    target_bytes.len() as u64,
-                    content_digest,
-                );
-                entries.push(DirEntry::new(
-                    name_bytes,
-                    sym_handle,
-                    DirEntryKind::Symlink,
-                )?);
-            } else {
-                return Err(ToolsError::SpecialFile {
-                    path: child_path,
-                    kind: special_file_kind(&meta),
-                });
+                } => {
+                    let target_os =
+                        fs::read_link(&child_path).map_err(|error| ToolsError::IoWithPath {
+                            path: child_path.clone(),
+                            error,
+                        })?;
+                    let target_bytes = os_str_bytes(target_os.as_os_str());
+                    if target_bytes.is_empty() {
+                        return Err(ToolsError::InvalidEntryName {
+                            path: child_path,
+                            reason: dir::DirError::InvalidName,
+                        });
+                    }
+                    let (c_uid, c_gid) = owner_ids(&meta, self.preserve_owner);
+                    let c_mode = canonical_mode(&meta, ObjectType::Symlink);
+                    let sym_handle = self.objset.alloc_object(
+                        ObjectType::Symlink,
+                        c_mode,
+                        c_uid,
+                        c_gid,
+                        self.timestamp_ns,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    let (mut updated, _stream_digest) =
+                        self.write_bytes_object(sym_handle, &target_bytes, &child_path)?;
+                    updated.nlink = 1;
+                    self.objset.update_dnode(
+                        sym_handle,
+                        updated,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    let content_digest = digest_bytes(&target_bytes, BLOCK_SIZE);
+                    self.symlinks += 1;
+                    self.tree_digest.push_node(
+                        &child_rel,
+                        ObjectType::Symlink,
+                        c_mode,
+                        target_bytes.len() as u64,
+                        content_digest,
+                    );
+                    active[parent_idx]
+                        .as_mut()
+                        .expect("parent dir active")
+                        .entries
+                        .push(DirEntry::new(
+                            name_bytes,
+                            sym_handle,
+                            DirEntryKind::Symlink,
+                        )?);
+                }
+                Frame::Finalize { frame_idx } => {
+                    let mut dir_state = active[frame_idx].take().expect("finalizing active dir");
+                    // Subdirectories are appended after inline files/symlinks, so re-sort
+                    // strictly by raw name bytes before canonical SKYUDR01 encoding.
+                    dir_state.entries.sort_by(|a, b| a.name.cmp(&b.name));
+                    let encoded = dir::encode_dir_entries(&dir_state.entries)?;
+                    let (mut dir_dnode, _) =
+                        self.write_bytes_object(dir_state.handle, &encoded, &dir_state.host_dir)?;
+                    dir_dnode.nlink =
+                        2u32.checked_add(dir_state.child_dir_count).ok_or_else(|| {
+                            ToolsError::InvalidObject {
+                                id: dir_state.handle.id,
+                                reason: "directory nlink overflows u32".to_string(),
+                            }
+                        })?;
+                    self.objset.update_dnode(
+                        dir_state.handle,
+                        dir_dnode,
+                        &mut self.dev,
+                        &mut self.cache,
+                        &self.layout,
+                    )?;
+                    if let (Some(p_idx), Some(name)) = (dir_state.parent_idx, dir_state.entry_name)
+                    {
+                        let parent = active[p_idx].as_mut().expect("parent dir active");
+                        parent.child_dir_count =
+                            parent.child_dir_count.checked_add(1).ok_or_else(|| {
+                                ToolsError::InvalidObject {
+                                    id: parent.handle.id,
+                                    reason: "subdirectory count overflows u32".to_string(),
+                                }
+                            })?;
+                        parent.entries.push(DirEntry::new(
+                            name,
+                            dir_state.handle,
+                            DirEntryKind::Directory,
+                        )?);
+                    } else {
+                        root_handle = Some(dir_state.handle);
+                    }
+                }
             }
         }
 
-        let encoded = dir::encode_dir_entries(&entries)?;
-        let (mut dir_dnode, _) = self.write_bytes_object(dir_handle, &encoded, host_dir)?;
-        dir_dnode.nlink =
-            2u32.checked_add(child_dir_count)
-                .ok_or_else(|| ToolsError::InvalidObject {
-                    id: dir_handle.id,
-                    reason: "directory nlink overflows u32".to_string(),
-                })?;
-        self.objset.update_dnode(
-            dir_handle,
-            dir_dnode,
-            &mut self.dev,
-            &mut self.cache,
-            &self.layout,
-        )?;
-        Ok(dir_handle)
+        Ok(root_handle.expect("root directory always populated"))
     }
+}
+
+fn ensure_output_outside_src_dir(src_dir: &Path, image_path: &Path) -> Result<(), ToolsError> {
+    let src_canon = fs::canonicalize(src_dir).map_err(|error| ToolsError::IoWithPath {
+        path: src_dir.to_path_buf(),
+        error,
+    })?;
+    let parent = match image_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_canon = fs::canonicalize(parent).map_err(|error| ToolsError::IoWithPath {
+        path: parent.to_path_buf(),
+        error,
+    })?;
+    let candidate = if image_path.symlink_metadata().is_ok() {
+        fs::canonicalize(image_path).unwrap_or_else(|_| match image_path.file_name() {
+            Some(name) => parent_canon.join(name),
+            None => parent_canon.clone(),
+        })
+    } else {
+        match image_path.file_name() {
+            Some(name) => parent_canon.join(name),
+            None => parent_canon.clone(),
+        }
+    };
+    if candidate.starts_with(&src_canon) {
+        return Err(ToolsError::SelfIngestion {
+            src_dir: src_canon,
+            image: candidate,
+        });
+    }
+    Ok(())
 }
 
 /// Formats a fresh SnapFS image and populates it deterministically from `src_dir`.
 ///
 /// Walks `src_dir` in strict raw-byte lexicographical order using
 /// `std::fs::symlink_metadata` (never following symlinks into host paths).
+/// Note that host-side `symlink_metadata` followed by `open` is subject to
+/// standard POSIX TOCTOU races if an untrusted process mutates `src_dir`
+/// concurrently (zero external crates / no `libc::O_NOFOLLOW` dependency).
 /// Regular files are streamed in bounded chunks with mode bits preserved;
 /// subdirectories and symbolic links (with raw target bytes verbatim) are
 /// preserved; special files (FIFOs, sockets, devices) and invalid entry names
@@ -414,7 +602,10 @@ pub fn build_image_from_dir(
         if err.kind() == std::io::ErrorKind::NotFound {
             ToolsError::NotADirectory(src_dir.to_path_buf())
         } else {
-            ToolsError::Io(err)
+            ToolsError::IoWithPath {
+                path: src_dir.to_path_buf(),
+                error: err,
+            }
         }
     })?;
     if !root_meta.is_dir() {
@@ -423,6 +614,7 @@ pub fn build_image_from_dir(
     if opts.log_key.iter().all(|&b| b == 0) {
         return Err(ToolsError::Cli("log_key must not be all zeros".to_string()));
     }
+    ensure_output_outside_src_dir(src_dir, image_path)?;
 
     let layout = layout_from_size(opts.size_bytes, opts.log_blocks)?;
     let (dev, guard) = OutputImageGuard::prepare(image_path, layout.total_blocks(), opts.force)?;
@@ -446,7 +638,7 @@ pub fn build_image_from_dir(
         tree_digest: TreeDigest::new(),
     };
 
-    let root_handle = state.populate_dir(src_dir, b"/", &root_meta)?;
+    let root_handle = state.populate_dir(src_dir, &root_meta)?;
     state
         .objset
         .set_root_dir(root_handle, &mut state.dev, &mut state.cache, &state.layout)?;

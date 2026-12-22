@@ -11,7 +11,10 @@ use crate::file_dev::OutputImageGuard;
 ///
 /// Using a fixed non-zero key makes `mkfs` and `build-image` reproducible while
 /// satisfying `IntentLogWriter`'s requirement that committed `log_key` bytes
-/// are not all zero. Live guests rotate to a fresh CSPRNG session key on mount.
+/// are not all zero. **Security note:** This key is public and deterministic;
+/// guests MUST rotate to a fresh CSPRNG session key (`SnapFs::open_with_session_key`
+/// or `SnapFs::rotate_log_key`) before appending any intent-log records on a
+/// writable mount, and must never write live logs under `DEFAULT_LOG_KEY`.
 pub const DEFAULT_LOG_KEY: [u8; 32] = [
     0x53, 0x4b, 0x59, 0x55, 0x46, 0x53, 0x30, 0x31, 0x9e, 0x37, 0x79, 0xb9, 0x7f, 0x4a, 0x7c, 0x15,
     0x24, 0x3f, 0x6a, 0x88, 0x85, 0xa3, 0x08, 0xd3, 0x13, 0x19, 0x8a, 0x2e, 0x03, 0x70, 0x73, 0x44,

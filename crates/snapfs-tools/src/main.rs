@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,9 +22,11 @@ Usage:
 
 Options:
   --size <spec>      Image size (e.g. 16MiB, 512KiB, 1048576; must be a multiple of 4096)
-  --log-blocks <N>   Intent-log ring size in 4 KiB blocks (default: 2048)
+  --log-blocks <N>   Intent-log ring size in 4 KiB blocks (default: 2048); on verify,
+                     asserts the uberblock's log_num_blocks equals <N>
   --force            Overwrite an existing image file
   --compare <dir>    Verify exact equivalence against a host directory tree
+  --                 Treat all remaining arguments as positional paths
   -h, --help         Show this help text and exit
 ";
 
@@ -56,6 +59,14 @@ fn require_value(args: &[OsString], idx: &mut usize, flag: &str) -> Result<OsStr
         .ok_or_else(|| ToolsError::Cli(format!("missing value for {flag}")))
 }
 
+fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), ToolsError> {
+    if slot.is_some() {
+        return Err(ToolsError::Cli(format!("duplicate option: {flag}")));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
 fn parse_u64_flag(val: &OsString, flag: &str) -> Result<u64, ToolsError> {
     let s = val
         .to_str()
@@ -83,20 +94,31 @@ fn parse_args(args: &[OsString]) -> Result<Command, ToolsError> {
         "mkfs" => {
             let mut positionals: Vec<OsString> = Vec::new();
             let mut size_bytes: Option<u64> = None;
-            let mut log_blocks: u64 = DEFAULT_LOG_BLOCKS;
+            let mut log_blocks: Option<u64> = None;
             let mut force = false;
+            let mut end_of_flags = false;
             let mut i = 1;
             while i < args.len() {
                 let arg = &args[i];
+                if end_of_flags {
+                    positionals.push(arg.clone());
+                    i += 1;
+                    continue;
+                }
                 match arg.to_str() {
+                    Some("--") => end_of_flags = true,
                     Some("-h") | Some("--help") => return Ok(Command::Help),
                     Some("--size") => {
                         let v = require_value(args, &mut i, "--size")?;
-                        size_bytes = Some(parse_size_flag(&v)?);
+                        set_once(&mut size_bytes, parse_size_flag(&v)?, "--size")?;
                     }
                     Some("--log-blocks") => {
                         let v = require_value(args, &mut i, "--log-blocks")?;
-                        log_blocks = parse_u64_flag(&v, "--log-blocks")?;
+                        set_once(
+                            &mut log_blocks,
+                            parse_u64_flag(&v, "--log-blocks")?,
+                            "--log-blocks",
+                        )?;
                     }
                     Some("--force") => force = true,
                     Some(flag) if flag.starts_with('-') => {
@@ -117,27 +139,38 @@ fn parse_args(args: &[OsString]) -> Result<Command, ToolsError> {
             Ok(Command::Mkfs {
                 image: PathBuf::from(&positionals[0]),
                 size_bytes,
-                log_blocks,
+                log_blocks: log_blocks.unwrap_or(DEFAULT_LOG_BLOCKS),
                 force,
             })
         }
         "build-image" => {
             let mut positionals: Vec<OsString> = Vec::new();
             let mut size_bytes: Option<u64> = None;
-            let mut log_blocks: u64 = DEFAULT_LOG_BLOCKS;
+            let mut log_blocks: Option<u64> = None;
             let mut force = false;
+            let mut end_of_flags = false;
             let mut i = 1;
             while i < args.len() {
                 let arg = &args[i];
+                if end_of_flags {
+                    positionals.push(arg.clone());
+                    i += 1;
+                    continue;
+                }
                 match arg.to_str() {
+                    Some("--") => end_of_flags = true,
                     Some("-h") | Some("--help") => return Ok(Command::Help),
                     Some("--size") => {
                         let v = require_value(args, &mut i, "--size")?;
-                        size_bytes = Some(parse_size_flag(&v)?);
+                        set_once(&mut size_bytes, parse_size_flag(&v)?, "--size")?;
                     }
                     Some("--log-blocks") => {
                         let v = require_value(args, &mut i, "--log-blocks")?;
-                        log_blocks = parse_u64_flag(&v, "--log-blocks")?;
+                        set_once(
+                            &mut log_blocks,
+                            parse_u64_flag(&v, "--log-blocks")?,
+                            "--log-blocks",
+                        )?;
                     }
                     Some("--force") => force = true,
                     Some(flag) if flag.starts_with('-') => {
@@ -161,7 +194,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, ToolsError> {
                 src_dir: PathBuf::from(&positionals[0]),
                 image: PathBuf::from(&positionals[1]),
                 size_bytes,
-                log_blocks,
+                log_blocks: log_blocks.unwrap_or(DEFAULT_LOG_BLOCKS),
                 force,
             })
         }
@@ -169,18 +202,29 @@ fn parse_args(args: &[OsString]) -> Result<Command, ToolsError> {
             let mut positionals: Vec<OsString> = Vec::new();
             let mut compare_dir: Option<PathBuf> = None;
             let mut expected_log_blocks: Option<u64> = None;
+            let mut end_of_flags = false;
             let mut i = 1;
             while i < args.len() {
                 let arg = &args[i];
+                if end_of_flags {
+                    positionals.push(arg.clone());
+                    i += 1;
+                    continue;
+                }
                 match arg.to_str() {
+                    Some("--") => end_of_flags = true,
                     Some("-h") | Some("--help") => return Ok(Command::Help),
                     Some("--compare") => {
                         let v = require_value(args, &mut i, "--compare")?;
-                        compare_dir = Some(PathBuf::from(v));
+                        set_once(&mut compare_dir, PathBuf::from(v), "--compare")?;
                     }
                     Some("--log-blocks") => {
                         let v = require_value(args, &mut i, "--log-blocks")?;
-                        expected_log_blocks = Some(parse_u64_flag(&v, "--log-blocks")?);
+                        set_once(
+                            &mut expected_log_blocks,
+                            parse_u64_flag(&v, "--log-blocks")?,
+                            "--log-blocks",
+                        )?;
                     }
                     Some(flag) if flag.starts_with('-') => {
                         return Err(ToolsError::Cli(format!(
@@ -210,9 +254,10 @@ fn parse_args(args: &[OsString]) -> Result<Command, ToolsError> {
 }
 
 fn run(cmd: Command) -> Result<(), ToolsError> {
+    let mut stdout = io::stdout();
     match cmd {
         Command::Help => {
-            print!("{USAGE}");
+            stdout.write_all(USAGE.as_bytes())?;
             Ok(())
         }
         Command::Mkfs {
@@ -225,7 +270,8 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
             opts.log_blocks = log_blocks;
             opts.force = force;
             let summary = mkfs_image(&image, &opts)?;
-            println!(
+            writeln!(
+                stdout,
                 "mkfs ok image={} total_blocks={} log_blocks={} data_blocks={} txg={} used_blocks={} free_blocks={}",
                 summary.image_path.display(),
                 summary.total_blocks,
@@ -234,7 +280,7 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
                 summary.committed_txg.get(),
                 summary.used_blocks,
                 summary.free_blocks,
-            );
+            )?;
             Ok(())
         }
         Command::BuildImage {
@@ -248,7 +294,8 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
             opts.log_blocks = log_blocks;
             opts.force = force;
             let summary = build_image_from_dir(&src_dir, &image, &opts)?;
-            println!(
+            writeln!(
+                stdout,
                 "build-image ok image={} files={} dirs={} symlinks={} total_bytes={} txg={} used_blocks={} free_blocks={} logical_digest={} objset_digest={}",
                 summary.image_path.display(),
                 summary.files,
@@ -260,7 +307,7 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
                 summary.free_blocks,
                 format_digest_hex(&summary.logical_digest),
                 format_digest_hex(&summary.objset_logical_digest),
-            );
+            )?;
             Ok(())
         }
         Command::Verify {
@@ -276,8 +323,9 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
                 Some(dir) => compare_image_to_dir(&image, &dir, &opts)?,
                 None => verify_image(&image, &opts)?,
             };
-            println!(
-                "verify ok image={} files={} dirs={} symlinks={} total_bytes={} txg={} used_blocks={} free_blocks={} alloc_tree_blocks={} snapshots={} logical_digest={} objset_digest={} primary_ub={} mirror_ub={}",
+            writeln!(
+                stdout,
+                "verify ok image={} files={} dirs={} symlinks={} total_bytes={} txg={} used_blocks={} free_blocks={} alloc_tree_blocks={} snapshots={} pending_log_records={} intent_log_clean={} logical_digest={} objset_digest={} primary_ub={} mirror_ub={}",
                 report.image_path.display(),
                 report.files,
                 report.dirs,
@@ -288,11 +336,13 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
                 report.free_blocks,
                 report.alloc_tree_blocks,
                 report.snapshot_count,
+                report.pending_log_records,
+                report.intent_log_clean,
                 report.logical_digest_hex(),
                 report.objset_logical_digest_hex(),
                 report.primary_ub_valid,
                 report.mirror_ub_valid,
-            );
+            )?;
             Ok(())
         }
     }
@@ -303,14 +353,14 @@ fn main() -> ExitCode {
     let cmd = match parse_args(&args) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}\n\n{USAGE}");
+            let _ = writeln!(io::stderr(), "error: {err}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match run(cmd) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr(), "error: {err}");
             ExitCode::FAILURE
         }
     }

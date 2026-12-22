@@ -109,9 +109,19 @@ impl FileBlockDev {
         } else {
             opts.create_new(true);
         }
-        let file = opts.open(&path)?;
-        file.set_len(total_bytes)?;
-        file.sync_all()?;
+        let file = opts.open(&path).map_err(|error| ToolsError::IoWithPath {
+            path: path.clone(),
+            error,
+        })?;
+        file.set_len(total_bytes)
+            .map_err(|error| ToolsError::IoWithPath {
+                path: path.clone(),
+                error,
+            })?;
+        file.sync_all().map_err(|error| ToolsError::IoWithPath {
+            path: path.clone(),
+            error,
+        })?;
 
         Ok(Self {
             file,
@@ -127,7 +137,14 @@ impl FileBlockDev {
     /// [`BLOCK_SIZE`].
     pub fn open_read_write(path: impl AsRef<Path>) -> Result<Self, ToolsError> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| ToolsError::IoWithPath {
+                path: path.clone(),
+                error,
+            })?;
         let total_blocks = validate_image_file(&file, &path)?;
         Ok(Self {
             file,
@@ -143,7 +160,14 @@ impl FileBlockDev {
     /// [`BLOCK_SIZE`].
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, ToolsError> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new().read(true).open(&path)?;
+        let file =
+            OpenOptions::new()
+                .read(true)
+                .open(&path)
+                .map_err(|error| ToolsError::IoWithPath {
+                    path: path.clone(),
+                    error,
+                })?;
         let total_blocks = validate_image_file(&file, &path)?;
         Ok(Self {
             file,
@@ -174,7 +198,12 @@ impl FileBlockDev {
     /// Flushes data and metadata to disk (if writable) and closes the file.
     pub fn sync_and_close(self) -> Result<(), ToolsError> {
         if !self.read_only {
-            self.file.sync_all()?;
+            self.file
+                .sync_all()
+                .map_err(|error| ToolsError::IoWithPath {
+                    path: self.path,
+                    error,
+                })?;
         }
         Ok(())
     }
