@@ -4,19 +4,19 @@
 
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
-    ArenaRegion, EV_VIRTIO_NET, VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA,
-    VIRTIO_NET_TX_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET,
-    VRING_DESC_SIZE, VRING_QUEUE_SIZE, VRING_RING_MASK, VRING_USED_ELEM_SIZE,
-    VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
+    EV_VIRTIO_NET, VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
+    VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET, VRING_DESC_SIZE,
+    VRING_QUEUE_SIZE, VRING_RING_MASK, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET,
+    VRING_USED_RING_OFFSET,
 };
 use p0_frame::mock::{MockArenaView, MockP0Frame};
 use partition0_io::{
     need_event, rfc1624_update_u16, validate_and_clamp_frame, validate_and_clamp_packet,
-    DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector, NetDirection, NetDropReason,
-    RawDesc, RxDeliverResult, TxPollResult, ValidatedNetFrame, VirtioNetBackend, VirtioNetHdr,
-    IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP, MAX_NET_FRAME_LEN, NET_MAX_PACKET_SIZE,
-    TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN,
-    TCP_OPT_NOP, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK,
+    ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector, NetDirection,
+    NetDropReason, RawDesc, RxDeliverResult, TxPollResult, ValidatedNetFrame, VirtioNetBackend,
+    VirtioNetHdr, IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP, MAX_NET_FRAME_LEN,
+    NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS,
+    TCP_OPT_MSS_LEN, TCP_OPT_NOP, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK,
     VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_LEN, VRING_DESC_F_ALLOWED, VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT,
     VRING_DESC_F_WRITE,
@@ -398,8 +398,8 @@ fn fuzz_validate_and_clamp_frame_and_packet() {
         let ip_hdr_len = 20 + rng.next_range(4) * 4;
         let syn = (rng.next_u8() & 1) == 0;
         let opt_variant = rng.next_range(7);
-        let mss_hi = ((ext_mss.saturating_add(1 + rng.next_u16() % 1000)) >> 8) as u8;
-        let mss_lo = ext_mss.saturating_add(1 + rng.next_u16() % 1000) as u8;
+        let oversz_mss = ext_mss.saturating_add(1 + rng.next_u16() % 1000);
+        let [mss_hi, mss_lo] = oversz_mss.to_be_bytes();
         let opts: Vec<u8> = match opt_variant {
             0 => vec![],
             1 => vec![TCP_OPT_MSS, TCP_OPT_MSS_LEN, mss_hi, mss_lo], // even aligned
@@ -665,6 +665,44 @@ fn fuzz_fragmented_ipv4_and_targeted_edge_cases() {
         );
     }
 
+    // TX GSO_TCPV4 with flags = 0 must be rejected with MissingNeedsCsum.
+    {
+        let mut pkt = build_valid_tcp_packet(&mut rng, 20, &[], 32, false);
+        let hdr = VirtioNetHdr {
+            flags: 0,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 512,
+            csum_start: 20,
+            csum_offset: TCP_CSUM_OFFSET,
+            num_buffers: 0,
+        };
+        assert_eq!(
+            validate_and_clamp_packet(NetDirection::Tx, ext_mss, hdr, &mut pkt),
+            Err(NetDropReason::MissingNeedsCsum)
+        );
+    }
+
+    // Exact off-by-1 checksum field end: csum_start + csum_offset + 2 == len + 1.
+    {
+        let mut pkt = build_valid_tcp_packet(&mut rng, 20, &[], 0, false);
+        pkt[9] = 253; // experimental proto to hit generic bounds check
+        let len = pkt.len();
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: (len - 20 - 1) as u16,
+            num_buffers: 0,
+        };
+        assert_eq!(
+            validate_and_clamp_packet(NetDirection::Tx, ext_mss, hdr, &mut pkt),
+            Err(NetDropReason::InvalidChecksumOffset)
+        );
+    }
+
     // Oversized frame > MAX_NET_FRAME_LEN rejected cleanly.
     let mut huge = vec![0u8; MAX_NET_FRAME_LEN + 1];
     assert_eq!(
@@ -677,15 +715,46 @@ fn fuzz_fragmented_ipv4_and_targeted_edge_cases() {
 fn fuzz_device_split_ring_malformed_chains_and_no_leaks() {
     let mut rng = Rng::new(0x1040_0005_5151_A0A0);
     let arena = MockArenaView::new();
-    let tx_ring_region = VIRTIO_NET_TX_RING;
-    let tx_data_region = VIRTIO_NET_TX_DATA;
+    // Use RX_RING/RX_DATA because RX_DATA does not end at STATIC_DMA_ARENA_SIZE,
+    // ensuring "past data region end" is strictly distinguished from arena end.
+    let ring_region = VIRTIO_NET_RX_RING;
+    let data_region = VIRTIO_NET_RX_DATA;
     let mut ring =
-        DeviceSplitRing::from_regions(1, EV_VIRTIO_NET, tx_ring_region, tx_data_region).unwrap();
+        DeviceSplitRing::from_regions(1, EV_VIRTIO_NET, ring_region, data_region).unwrap();
     let mut avail_idx = 0u16;
     let mut last_used = 0u16;
     let mut chain = DescriptorChain::new();
     let mut expected_drops = 0u64;
     let mut completed_valid = 0usize;
+    let mut alias_rejections = 0usize;
+
+    // Explicit boundary need_event triples (including wraparound).
+    for (n, o, e, exp) in [
+        (0u16, 0u16, 0u16, false),
+        (5, 5, 5, false),
+        (6, 5, 5, true),
+        (6, 5, 6, false),
+        (10, 5, 9, true),
+        (10, 5, 10, false),
+        (1, 0xFFFF, 0xFFFF, true),
+        (1, 0xFFFF, 0x0000, true),
+        (1, 0xFFFF, 0x0001, false),
+        (0x0000, 0xFFFF, 0xFFFF, true),
+        (0x0000, 0xFFFF, 0x0000, false),
+    ] {
+        assert_eq!(
+            need_event(n, o, e),
+            exp,
+            "need_event({n}, {o}, {e}) expected {exp}"
+        );
+    }
+
+    // Track up to 4 simultaneously in-flight chains so we exercise aliasing
+    // against real live descriptors instead of always testing an empty ring.
+    // Partition descriptor table into 4 disjoint 4-slot buckets (0..16) for
+    // live chains, and use indices 16..256 for malformed/random chains.
+    let mut live_heads: Vec<(u16, Vec<u16>)> = Vec::new();
+    let mut next_bucket = 0usize;
 
     for i in 0..5_000 {
         // Test need_event wrap-around property continuously.
@@ -697,163 +766,294 @@ fn fuzz_device_split_ring_malformed_chains_and_no_leaks() {
         let kind = i % 10;
         let head: u16 = match kind {
             0 => (VRING_QUEUE_SIZE as u16).wrapping_add(rng.next_u16() % 100), // OOB head
-            _ => rng.next_u16() % (VRING_QUEUE_SIZE as u16),
+            7..=9 => {
+                // Keep at most 4 live chains simultaneously; complete oldest first
+                // so the chosen bucket is guaranteed free.
+                let bucket = next_bucket % 4;
+                next_bucket += 1;
+                if let Some(pos) = live_heads
+                    .iter()
+                    .position(|(h, _)| usize::from(*h) / 4 == bucket)
+                {
+                    let (old_head, old_idxs) = live_heads.remove(pos);
+                    let mut inj = NoopInjector;
+                    ring.complete_used_and_notify(&arena, old_head, 64, &mut inj)
+                        .unwrap();
+                    assert!(!ring.is_head_in_flight(old_head));
+                    for d_idx in old_idxs {
+                        assert!(!ring.is_desc_in_flight(d_idx));
+                    }
+                    assert_eq!(
+                        pop_used(&arena, ring_region.offset, &mut last_used),
+                        Some((u32::from(old_head), 64))
+                    );
+                }
+                (bucket * 4) as u16
+            }
+            _ => 16 + (rng.next_u16() % ((VRING_QUEUE_SIZE - 16) as u16)),
         };
         let valid_addr =
-            (tx_data_region.offset + (usize::from(head) * 64) % (tx_data_region.len - 256)) as u64;
+            (data_region.offset + (usize::from(head) * 64) % (data_region.len - 256)) as u64;
+        let before_in_flight = ring.num_in_flight();
+
+        // Expected error discriminator for deterministic malformed kinds.
+        let mut expect_alias = false;
+        let mut expect_indirect = false;
+        let mut expect_zero_len = false;
 
         match kind {
             0 => {
                 // Out-of-range head index.
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             1 => {
                 // Self-cycle.
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     head,
                     encode_desc(valid_addr, 64, VRING_DESC_F_NEXT, head),
                 );
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             2 => {
-                // 2-node cycle.
-                let next = (head + 1) % (VRING_QUEUE_SIZE as u16);
+                // 2-node cycle (within 16..256 so it never hits live buckets).
+                let next = 16 + ((head - 16 + 1) % ((VRING_QUEUE_SIZE - 16) as u16));
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     head,
                     encode_desc(valid_addr, 64, VRING_DESC_F_NEXT, next),
                 );
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     next,
                     encode_desc(valid_addr, 64, VRING_DESC_F_NEXT, head),
                 );
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             3 => {
                 // Indirect or invalid flags.
                 let bad_flags = if (rng.next_u8() & 1) == 0 {
+                    expect_indirect = true;
                     VRING_DESC_F_INDIRECT
                 } else {
                     rng.next_u16() | (1u16 << (3 + rng.next_range(13)))
                 };
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     head,
                     encode_desc(valid_addr, 64, bad_flags, 0),
                 );
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             4 => {
                 // Zero-length or u64 address overflow.
                 let (addr, len) = if (rng.next_u8() & 1) == 0 {
+                    expect_zero_len = true;
                     (valid_addr, 0)
                 } else {
                     (u64::MAX - 8, 64)
                 };
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     head,
                     encode_desc(addr, len, 0, 0),
                 );
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             5 => {
-                // Out-of-bounds DMA span (inside ring metadata or past data region end).
+                // Out-of-bounds DMA span (inside ring metadata or past RX_DATA end
+                // while still inside STATIC_DMA_ARENA_SIZE).
                 let bad_addr = if (rng.next_u8() & 1) == 0 {
-                    tx_ring_region.offset as u64
+                    ring_region.offset as u64
                 } else {
-                    (tx_data_region.offset + tx_data_region.len - 8) as u64
+                    (data_region.offset + data_region.len - 8) as u64
                 };
                 write_desc(
                     &arena,
-                    tx_ring_region.offset,
+                    ring_region.offset,
                     head,
                     encode_desc(bad_addr, 64, 0, 0),
                 );
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             6 => {
-                // Completely random raw descriptor bytes.
-                let mut raw = [0u8; VRING_DESC_SIZE];
-                rng.fill_bytes(&mut raw);
-                let decoded = RawDesc::decode(&raw);
-                assert_eq!(
-                    encode_desc(decoded.addr, decoded.len, decoded.flags, decoded.next),
-                    raw
+                if let Some((_, live_idxs)) = live_heads.first() {
+                    if (i / 10) % 2 == 0 {
+                        // Link from a fresh descriptor into a currently in-flight descriptor.
+                        let busy = live_idxs[rng.next_range(live_idxs.len())];
+                        expect_alias = true;
+                        write_desc(
+                            &arena,
+                            ring_region.offset,
+                            head,
+                            encode_desc(valid_addr, 64, VRING_DESC_F_NEXT, busy),
+                        );
+                        push_avail(&arena, ring_region.offset, &mut avail_idx, head);
+                    } else {
+                        // Completely random raw descriptor bytes.
+                        let mut raw = [0u8; VRING_DESC_SIZE];
+                        rng.fill_bytes(&mut raw);
+                        let decoded = RawDesc::decode(&raw);
+                        assert_eq!(
+                            encode_desc(decoded.addr, decoded.len, decoded.flags, decoded.next),
+                            raw
+                        );
+                        write_desc(&arena, ring_region.offset, head, raw);
+                        push_avail(&arena, ring_region.offset, &mut avail_idx, head);
+                    }
+                } else {
+                    let mut raw = [0u8; VRING_DESC_SIZE];
+                    rng.fill_bytes(&mut raw);
+                    write_desc(&arena, ring_region.offset, head, raw);
+                    push_avail(&arena, ring_region.offset, &mut avail_idx, head);
+                }
+            }
+            7 => {
+                // Valid 3-descriptor chain in its disjoint 4-slot bucket.
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head,
+                    encode_desc(valid_addr, 16, VRING_DESC_F_NEXT, head + 1),
                 );
-                write_desc(&arena, tx_ring_region.offset, head, raw);
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head + 1,
+                    encode_desc(valid_addr + 16, 24, VRING_DESC_F_NEXT, head + 2),
+                );
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head + 2,
+                    encode_desc(valid_addr + 40, 24, 0, 0),
+                );
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
+            }
+            8 => {
+                // Valid 2-descriptor chain in its disjoint 4-slot bucket.
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head,
+                    encode_desc(valid_addr, 32, VRING_DESC_F_NEXT, head + 1),
+                );
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head + 1,
+                    encode_desc(valid_addr + 32, 32, 0, 0),
+                );
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
             _ => {
-                // Valid 1- or 2-descriptor chain.
-                if kind == 7 {
-                    let next = (head + 1) % (VRING_QUEUE_SIZE as u16);
-                    write_desc(
-                        &arena,
-                        tx_ring_region.offset,
-                        head,
-                        encode_desc(valid_addr, 32, VRING_DESC_F_NEXT, next),
-                    );
-                    write_desc(
-                        &arena,
-                        tx_ring_region.offset,
-                        next,
-                        encode_desc(valid_addr + 32, 32, 0, 0),
-                    );
-                } else {
-                    write_desc(
-                        &arena,
-                        tx_ring_region.offset,
-                        head,
-                        encode_desc(valid_addr, 64, rng.next_u16() & VRING_DESC_F_WRITE, 0),
-                    );
-                }
-                push_avail(&arena, tx_ring_region.offset, &mut avail_idx, head);
+                // Valid 1-descriptor chain.
+                write_desc(
+                    &arena,
+                    ring_region.offset,
+                    head,
+                    encode_desc(valid_addr, 64, rng.next_u16() & VRING_DESC_F_WRITE, 0),
+                );
+                push_avail(&arena, ring_region.offset, &mut avail_idx, head);
             }
         }
 
         match ring.pop_avail_into(&arena, &mut chain) {
             Ok(true) => {
-                assert_eq!(ring.num_in_flight(), 1);
+                assert!(matches!(kind, 6..=9));
+                assert!(!expect_alias);
+                assert_eq!(ring.num_in_flight(), before_in_flight + 1);
                 assert_eq!(chain.head(), head);
+                assert!(ring.is_head_in_flight(head));
+                let mut idxs = Vec::with_capacity(chain.len());
                 for d in chain.as_slice() {
                     assert_eq!(d.flags & !VRING_DESC_F_ALLOWED, 0);
                     assert!(d.len > 0);
-                    assert!(d.offset >= tx_data_region.offset);
-                    assert!(
-                        d.offset + d.len as usize <= tx_data_region.offset + tx_data_region.len
-                    );
+                    assert!(d.offset >= data_region.offset);
+                    assert!(d.offset + d.len as usize <= data_region.offset + data_region.len);
+                    assert!(ring.is_desc_in_flight(d.idx));
+                    idxs.push(d.idx);
                 }
-                let mut inj = NoopInjector;
-                ring.complete_used_and_notify(&arena, head, 64, &mut inj)
-                    .unwrap();
-                assert_eq!(ring.num_in_flight(), 0);
-                assert_eq!(
-                    pop_used(&arena, tx_ring_region.offset, &mut last_used),
-                    Some((u32::from(head), 64))
-                );
+                if kind >= 7 {
+                    live_heads.push((head, idxs));
+                } else {
+                    // Random kind-6 descriptor unexpectedly passed; complete immediately
+                    // so it does not leak across iterations.
+                    let mut inj = NoopInjector;
+                    ring.complete_used_and_notify(&arena, head, 0, &mut inj)
+                        .unwrap();
+                    let _ = pop_used(&arena, ring_region.offset, &mut last_used);
+                    for d_idx in idxs {
+                        assert!(!ring.is_desc_in_flight(d_idx));
+                    }
+                }
                 completed_valid += 1;
             }
-            Err(DeviceRingError::MalformedChain { head: err_head, .. }) => {
+            Err(DeviceRingError::MalformedChain {
+                head: err_head,
+                error,
+            }) => {
                 assert_eq!(err_head, head);
                 assert!(chain.is_empty());
-                assert_eq!(ring.num_in_flight(), 0);
+                assert_eq!(ring.num_in_flight(), before_in_flight);
                 expected_drops += 1;
                 assert_eq!(ring.dropped_chains(), expected_drops);
+                match kind {
+                    0 => assert_eq!(error, ChainError::InvalidDescriptorIndex(head)),
+                    1 | 2 => assert_eq!(error, ChainError::Cycle(head)),
+                    3 => {
+                        if expect_indirect {
+                            assert_eq!(error, ChainError::IndirectUnsupported);
+                        } else {
+                            assert!(matches!(
+                                error,
+                                ChainError::IndirectUnsupported | ChainError::InvalidFlags(_)
+                            ));
+                        }
+                    }
+                    4 => {
+                        if expect_zero_len {
+                            assert_eq!(error, ChainError::ZeroLength);
+                        } else {
+                            assert_eq!(error, ChainError::AddressOverflow);
+                        }
+                    }
+                    5 => assert_eq!(error, ChainError::OutOfBounds),
+                    6 if expect_alias => {
+                        assert!(matches!(error, ChainError::DescriptorAlreadyInFlight(_)));
+                        alias_rejections += 1;
+                    }
+                    7..=9 => panic!("valid chain kind {kind} unexpectedly rejected: {error:?}"),
+                    _ => {}
+                }
             }
             other => panic!("unexpected pop_avail_into result: {other:?}"),
         }
     }
 
+    // Drain remaining live chains and assert zero leaks.
+    let mut inj = NoopInjector;
+    for (old_head, old_idxs) in live_heads {
+        ring.complete_used_and_notify(&arena, old_head, 64, &mut inj)
+            .unwrap();
+        assert!(!ring.is_head_in_flight(old_head));
+        for d_idx in old_idxs {
+            assert!(!ring.is_desc_in_flight(d_idx));
+        }
+        assert_eq!(
+            pop_used(&arena, ring_region.offset, &mut last_used),
+            Some((u32::from(old_head), 64))
+        );
+    }
+
     assert!(completed_valid > 1_000);
     assert!(expected_drops > 2_000);
+    assert!(alias_rejections > 100);
     assert_eq!(ring.num_in_flight(), 0);
 }
 
@@ -878,6 +1078,7 @@ fn fuzz_net_backend_zero_descriptor_leaks() {
 
     let mut tx_forwarded = 0u64;
     let mut tx_dropped = 0u64;
+    let mut rx_delivered = 0u64;
 
     for i in 0..1_000 {
         let head = (i % VRING_QUEUE_SIZE) as u16;
@@ -957,7 +1158,7 @@ fn fuzz_net_backend_zero_descriptor_leaks() {
         assert_eq!(backend.stats().tx_forwarded, tx_forwarded);
         assert_eq!(backend.stats().tx_dropped, tx_dropped);
 
-        // Also fuzz RX delivery with random headers & payloads.
+        // Fuzz RX delivery with both planted valid frames and random frames.
         let rx_off =
             VIRTIO_NET_RX_DATA.offset + (usize::from(head) * 128) % (VIRTIO_NET_RX_DATA.len - 256);
         write_desc(
@@ -967,12 +1168,32 @@ fn fuzz_net_backend_zero_descriptor_leaks() {
             encode_desc(rx_off as u64, 128, VRING_DESC_F_WRITE, 0),
         );
         push_avail(&arena, VIRTIO_NET_RX_RING.offset, &mut rx_avail, head);
-        let mut raw_rx = vec![0u8; rng.next_range(96)];
-        rng.fill_bytes(&mut raw_rx);
+        let raw_rx = if i % 4 == 1 {
+            let body_len = rng.next_range(32);
+            let pkt = build_valid_tcp_packet(&mut rng, 20, &[], body_len, i % 8 == 1);
+            let hdr = VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_DATA_VALID,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 40,
+                gso_size: 0,
+                csum_start: 0,
+                csum_offset: 0,
+                num_buffers: 1,
+            };
+            let mut v = Vec::with_capacity(VIRTIO_NET_HDR_LEN + pkt.len());
+            v.extend_from_slice(&hdr.encode());
+            v.extend_from_slice(&pkt);
+            v
+        } else {
+            let mut v = vec![0u8; rng.next_range(96)];
+            rng.fill_bytes(&mut v);
+            v
+        };
         let mut inj = NoopInjector;
         let rx_res = backend.deliver_rx_frame(&arena, &mut inj, &raw_rx).unwrap();
         if let RxDeliverResult::Delivered(_) = rx_res {
             assert!(pop_used(&arena, VIRTIO_NET_RX_RING.offset, &mut rx_used).is_some());
+            rx_delivered += 1;
         } else {
             // Reclaim unused RX descriptor when RX frame dropped before popping.
             if let Ok(Some(ch)) = backend.rx_ring_mut().pop_avail(&arena) {
@@ -987,9 +1208,10 @@ fn fuzz_net_backend_zero_descriptor_leaks() {
             }
         }
         assert_eq!(backend.rx_ring().num_in_flight(), 0);
+        assert_eq!(backend.stats().rx_delivered, rx_delivered);
     }
 
     assert!(tx_forwarded > 50);
     assert!(tx_dropped > 200);
-    let _ = ArenaRegion { offset: 0, len: 0 };
+    assert!(rx_delivered >= 200);
 }

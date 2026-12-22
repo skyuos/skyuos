@@ -419,18 +419,22 @@ fn proof_desc_bitmap_operations() {
 }
 
 /// Proves `pop_avail_into` handles completely arbitrary wrapping `avail.idx`,
-/// `last_avail_idx`, `head`, and single-descriptor bytes without panics,
-/// overflow, OOB DMA accesses, or invalid acceptance.
+/// `last_avail_idx`, `head`, `num_in_flight`, and single-descriptor bytes
+/// without panics, overflow, OOB DMA accesses, or invalid acceptance.
 #[kani::proof]
 #[kani::unwind(3)]
 fn proof_pop_avail_hostile_indices_and_single_desc() {
     let last_avail: u16 = kani::any();
     let avail_idx: u16 = kani::any();
     let head: u16 = kani::any();
+    let init_in_flight: u16 = kani::any();
     let raw_desc: [u8; VRING_DESC_SIZE] = kani::any();
+    kani::assume(usize::from(init_in_flight) <= VRING_QUEUE_SIZE);
 
     let mut ring = fresh_ring();
     ring.last_avail_idx = last_avail;
+    ring.num_in_flight = init_in_flight;
+    let max_pending = VRING_QUEUE_SIZE - usize::from(init_in_flight);
     let arena = KaniArena::new_single(avail_idx, head, raw_desc);
     let mut chain = DescriptorChain::new();
 
@@ -442,15 +446,15 @@ fn proof_pop_avail_hostile_indices_and_single_desc() {
         Ok(false) => {
             assert_eq!(pending, 0);
             assert!(chain.is_empty());
-            assert_eq!(ring.num_in_flight(), 0);
+            assert_eq!(ring.num_in_flight(), init_in_flight);
             assert_eq!(ring.last_avail_idx(), last_avail);
         }
         Ok(true) => {
-            assert!(pending > 0 && usize::from(pending) <= VRING_QUEUE_SIZE);
+            assert!(pending > 0 && usize::from(pending) <= max_pending);
             assert!(usize::from(head) < VRING_QUEUE_SIZE);
             assert_eq!(chain.head(), head);
             assert_eq!(chain.len(), 1);
-            assert_eq!(ring.num_in_flight(), 1);
+            assert_eq!(ring.num_in_flight(), init_in_flight + 1);
             assert!(ring.is_head_in_flight(head));
             assert!(ring.is_desc_in_flight(head));
             assert_eq!(ring.last_avail_idx(), last_avail.wrapping_add(1));
@@ -468,13 +472,10 @@ fn proof_pop_avail_hostile_indices_and_single_desc() {
             observed,
         }) => {
             assert_eq!(observed, avail_idx);
-            assert_eq!(
-                expected_max,
-                last_avail.wrapping_add(VRING_QUEUE_SIZE as u16)
-            );
-            assert!(usize::from(pending) > VRING_QUEUE_SIZE);
+            assert_eq!(expected_max, last_avail.wrapping_add(max_pending as u16));
+            assert!(usize::from(pending) > max_pending);
             assert!(chain.is_empty());
-            assert_eq!(ring.num_in_flight(), 0);
+            assert_eq!(ring.num_in_flight(), init_in_flight);
             assert_eq!(ring.last_avail_idx(), last_avail);
         }
         Err(DeviceRingError::MalformedChain {
@@ -482,8 +483,9 @@ fn proof_pop_avail_hostile_indices_and_single_desc() {
             error,
         }) => {
             assert_eq!(err_head, head);
+            assert!(pending > 0 && usize::from(pending) <= max_pending);
             assert!(chain.is_empty());
-            assert_eq!(ring.num_in_flight(), 0);
+            assert_eq!(ring.num_in_flight(), init_in_flight);
             assert_eq!(ring.dropped_chains(), 1);
             assert_eq!(ring.last_avail_idx(), last_avail.wrapping_add(1));
             if usize::from(head) >= VRING_QUEUE_SIZE {
@@ -547,27 +549,29 @@ fn proof_pop_avail_chain_cycle_and_alias_rejection() {
             assert_eq!(chain.head(), idx0);
             assert_eq!(ring.num_in_flight(), before_in_flight + 1);
             assert!(ring.is_head_in_flight(idx0));
-            assert!(
-                !busy_idx1 || !ring.is_desc_in_flight(idx1) || {
-                    // If idx1 was already busy, none of the newly accepted descriptors may be idx1.
-                    let mut ok = true;
-                    let s = chain.as_slice();
-                    let mut i = 0;
-                    while i < s.len() {
-                        if s[i].idx == idx1 {
-                            ok = false;
-                        }
-                        i += 1;
-                    }
-                    ok
+            let s = chain.as_slice();
+            let accepted_len = s.len();
+            let mut accepted_idxs = [0u16; 3];
+            let mut i = 0;
+            while i < accepted_len {
+                let d_idx = s[i].idx;
+                accepted_idxs[i] = d_idx;
+                assert!(ring.is_desc_in_flight(d_idx));
+                if busy_idx1 {
+                    assert_ne!(d_idx, idx1);
                 }
-            );
+                i += 1;
+            }
             // Completing the chain must release every newly committed descriptor.
             let new_idx = ring.complete_used_deferred(&arena, idx0, 12).unwrap();
             assert_eq!(new_idx, 1);
             assert_eq!(ring.num_in_flight(), before_in_flight);
             assert!(!ring.is_head_in_flight(idx0));
-            assert!(!ring.is_desc_in_flight(idx0));
+            let mut j = 0;
+            while j < accepted_len {
+                assert!(!ring.is_desc_in_flight(accepted_idxs[j]));
+                j += 1;
+            }
             if busy_idx1 {
                 assert!(ring.is_head_in_flight(idx1));
                 assert!(ring.is_desc_in_flight(idx1));

@@ -8,11 +8,10 @@
 use super::{
     clamp_tcp_mss_in_place, parse_tcp_hdr_len, rfc1624_update_u16, validate_and_clamp_frame,
     validate_and_clamp_packet, validate_csum_field, NetDirection, NetDropReason, VirtioNetHdr,
-    IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP, IP_PROTO_UDP, NET_MAX_PACKET_SIZE,
-    TCP_CSUM_OFFSET, TCP_FLAG_SYN, TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN,
-    TCP_OPT_NOP, UDP_MIN_HDR_LEN, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK,
-    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
-    VIRTIO_NET_HDR_LEN,
+    IPV4_MIN_HDR_LEN, NET_MAX_PACKET_SIZE, TCP_FLAG_SYN, TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS,
+    TCP_OPT_MSS_LEN, TCP_OPT_NOP, UDP_MIN_HDR_LEN, VIRTIO_NET_HDR_F_DATA_VALID,
+    VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 
 /// Folds a 32-bit one's-complement sum into a 16-bit value (helper for verifying
@@ -74,6 +73,14 @@ fn proof_rfc1624_update_u16_soundness() {
 #[kani::proof]
 #[kani::unwind(10)]
 fn proof_validate_and_clamp_gso_tcpv4_invariants() {
+    // Independent spec literals (RFC 791 / RFC 793 / RFC 768) so a wrong
+    // production constant cannot mask itself in the post-call assertions.
+    const SPEC_IPV4_FRAG_MASK: u16 = 0x3FFF;
+    const SPEC_IP_PROTO_TCP: u8 = 6;
+    const SPEC_IP_PROTO_UDP: u8 = 17;
+    const SPEC_TCP_CSUM_OFFSET: u16 = 16;
+    const SPEC_UDP_CSUM_OFFSET: u16 = 6;
+
     let is_tx: bool = kani::any();
     let dir = if is_tx {
         NetDirection::Tx
@@ -95,16 +102,16 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
 
-    // Fully symbolic IPv4 header + TCP header prefix + option bytes.
+    // Symbolic IPv4 fields inspected by the validator.
     buf[0] = kani::any(); // version + IHL
     buf[2] = kani::any(); // total_len hi
     buf[3] = kani::any(); // total_len lo
     buf[6] = kani::any(); // flags + frag off hi
     buf[7] = kani::any(); // frag off lo
     buf[9] = kani::any(); // proto
-                          // Make TCP data_offset, flags, checksum, and up to 8 option bytes symbolic.
-                          // Standard IHL=5 places TCP at offset 20; keep all bytes 20..48 symbolic so
-                          // non-5 IHLs also get arbitrary TCP fields.
+                          // Standard IHL=5 places TCP at offset 20; make TCP data_offset, flags,
+                          // checksum, and the 8 option bytes at 40..48 symbolic (non-5 IHLs also
+                          // see arbitrary bytes in 40..48; unused TCP/IP bytes remain 0 for tractability).
     buf[20 + 12] = kani::any(); // data_offset (for IHL=5)
     buf[20 + 13] = kani::any(); // TCP flags
     buf[20 + 16] = kani::any(); // TCP csum hi
@@ -154,12 +161,12 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
         assert_eq!(orig_total_len, len);
 
         let needs_csum = (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
-        let is_frag = (orig_flags_frag & IPV4_FRAG_MASK) != 0;
+        let is_frag = (orig_flags_frag & SPEC_IPV4_FRAG_MASK) != 0;
 
         if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
             // Check 3 (§7.1): unfragmented IPv4 TCP matching buffer length.
             assert!(!is_frag);
-            assert_eq!(orig_proto, IP_PROTO_TCP);
+            assert_eq!(orig_proto, SPEC_IP_PROTO_TCP);
 
             // Check 1 (§7.1): hdr_len == IHL*4 + data_offset*4.
             let tcp_len = info.tcp_hdr_len.unwrap();
@@ -178,7 +185,7 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
             }
             if dir == NetDirection::Tx || needs_csum {
                 assert_eq!(usize::from(hdr.csum_start), info.ip_hdr_len);
-                assert_eq!(hdr.csum_offset, TCP_CSUM_OFFSET);
+                assert_eq!(hdr.csum_offset, SPEC_TCP_CSUM_OFFSET);
                 assert!(usize::from(hdr.csum_start) + usize::from(hdr.csum_offset) + 2 <= len);
             }
         } else {
@@ -188,13 +195,13 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
                 assert!(!is_frag);
                 let end = usize::from(hdr.csum_start) + usize::from(hdr.csum_offset) + 2;
                 assert!(end <= len);
-                if orig_proto == IP_PROTO_TCP {
+                if orig_proto == SPEC_IP_PROTO_TCP {
                     assert_eq!(usize::from(hdr.csum_start), info.ip_hdr_len);
-                    assert_eq!(hdr.csum_offset, TCP_CSUM_OFFSET);
-                } else if orig_proto == IP_PROTO_UDP {
+                    assert_eq!(hdr.csum_offset, SPEC_TCP_CSUM_OFFSET);
+                } else if orig_proto == SPEC_IP_PROTO_UDP {
                     assert!(info.ip_hdr_len + UDP_MIN_HDR_LEN <= len);
                     assert_eq!(usize::from(hdr.csum_start), info.ip_hdr_len);
-                    assert_eq!(hdr.csum_offset, 6);
+                    assert_eq!(hdr.csum_offset, SPEC_UDP_CSUM_OFFSET);
                 } else {
                     assert!(usize::from(hdr.csum_start) >= info.ip_hdr_len);
                 }
