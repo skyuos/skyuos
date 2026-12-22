@@ -24,6 +24,7 @@ pub mod scheduler;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
+pub mod tdx;
 pub mod uefi_acpi;
 
 pub use address_space::{
@@ -157,6 +158,39 @@ pub use scheduler::{
     TimerTickOutcome, MAX_CORE_PARTITIONS,
 };
 pub use smp::*;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use tdx::arch::{current_core_id_from_entry_area, is_tdx_guest, HardwareTdcallBackend};
+pub use tdx::{
+    accept_private_range, accept_private_range_strict, accept_private_range_with_policy,
+    handle_ve_with_backend, has_shared_gpa_bit, install_ve_exception_hook, is_allowed_tdx_cpuid,
+    is_allowed_tdx_io_port, is_allowed_tdx_msr, is_tdx_guest_with, is_valid_shared_gpa_bit,
+    map_gpa_range, map_swiotlb_to_shared, reclaim_swiotlb_to_private, sanitize_vmcall_args,
+    strip_shared_gpa_bit, td_ve_info_get, td_vmcall, td_vp_info, tdvmcall_get_info, tdx_boot_init,
+    tdx_shared_gpa_bit, tdx_status_code, validate_map_gpa_request,
+    validate_private_page_table_tree, validate_private_pte, validate_pte_shared_bit_policy,
+    ve_exception_gprs_hook, ve_outcome_to_exception_action, AcceptStats, DenyAllMmioDecoder,
+    MapGpaStats, MmioAccess, MmioAccessDecoder, MmioDstReg, TdVeInfo, TdVmCallInfo, TdVpInfo,
+    TdcallArgs, TdcallBackend, TdxError, VeNestingGuard, VeNestingTracker, VeOutcome, VePolicy,
+    DEFAULT_MAX_PT_SCAN_ENTRIES, MAX_ACCEPT_BUSY_RETRIES, MAX_MAP_GPA_RETRIES, MAX_X86_INSTR_LEN,
+    MSR_IA32_APIC_BASE, MSR_IA32_TSC_DEADLINE, MSR_IA32_X2APIC_CUR_COUNT, MSR_IA32_X2APIC_DIV_CONF,
+    MSR_IA32_X2APIC_EOI, MSR_IA32_X2APIC_ESR, MSR_IA32_X2APIC_ICR, MSR_IA32_X2APIC_ID,
+    MSR_IA32_X2APIC_INIT_COUNT, MSR_IA32_X2APIC_LVT_TIMER, MSR_IA32_X2APIC_SIVR,
+    MSR_IA32_X2APIC_TPR, MSR_IA32_X2APIC_VERSION, PAGES_PER_2M, TDG_MEM_PAGE_ACCEPT, TDG_VP_INFO,
+    TDG_VP_VEINFO_GET, TDG_VP_VMCALL, TDVMCALL_ALLOWED_EXPOSE_MASK, TDVMCALL_GET_TD_VM_CALL_INFO,
+    TDVMCALL_IO_READ, TDVMCALL_IO_WRITE, TDVMCALL_MAP_GPA, TDVMCALL_MMIO_READ, TDVMCALL_MMIO_WRITE,
+    TDVMCALL_REG_R10, TDVMCALL_REG_R11, TDVMCALL_REG_R12, TDVMCALL_REG_R13, TDVMCALL_REG_R14,
+    TDVMCALL_REG_R15, TDVMCALL_REG_R8, TDVMCALL_REG_R9, TDVMCALL_REG_RBX, TDVMCALL_REG_RDI,
+    TDVMCALL_REG_RDX, TDVMCALL_REG_RSI, TDVMCALL_STATUS_ALIGN_ERROR,
+    TDVMCALL_STATUS_INVALID_OPERAND, TDVMCALL_STATUS_RETRY, TDVMCALL_STATUS_SUBFUNC_UNSUPPORTED,
+    TDVMCALL_STATUS_SUCCESS, TDX_ATTR_DEBUG, TDX_ATTR_SEPT_VE_DISABLE, TDX_CPUID_EBX,
+    TDX_CPUID_ECX, TDX_CPUID_EDX, TDX_CPUID_LEAF, TDX_GPAW_48, TDX_GPAW_52, TDX_HYPERCALL_STANDARD,
+    TDX_OPERAND_BUSY, TDX_OPERAND_INVALID, TDX_PAGE_ALREADY_ACCEPTED, TDX_PAGE_LEVEL_2M,
+    TDX_PAGE_LEVEL_4K, TDX_PAGE_SIZE_MISMATCH, TDX_STATUS_CODE_MASK, TDX_SUCCESS,
+    VMX_EXIT_BASIC_REASON_MASK, VMX_EXIT_CPUID, VMX_EXIT_CR_ACCESS, VMX_EXIT_DR_ACCESS,
+    VMX_EXIT_EPT_VIOLATION, VMX_EXIT_FAILED_VMENTRY_BIT, VMX_EXIT_HLT, VMX_EXIT_IO_INSTRUCTION,
+    VMX_EXIT_MONITOR, VMX_EXIT_MSR_READ, VMX_EXIT_MSR_WRITE, VMX_EXIT_MWAIT, VMX_EXIT_VMCALL,
+    VMX_EXIT_WBINVD,
+};
 pub use uefi_acpi::{
     discover_acpi_tables, parse_dmar, parse_madt, parse_mcfg, parse_rsdp_with,
     parse_uefi_memory_map, uefi_mem_type, AcpiTableReader, AcpiTablesSummary,

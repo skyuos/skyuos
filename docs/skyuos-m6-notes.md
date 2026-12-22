@@ -12,7 +12,26 @@ _Pending._
 
 ## HV22
 
-_Pending._
+- Branch: `gemini/HV22-tdx-boot-ve`
+- Scope (`#![no_std]`, zero heap allocation, `Cargo.toml` / `Cargo.lock` / `exceptions.rs` untouched for clean parallel merge with `#122`):
+  - `crates/cvm-hv/src/tdx.rs` (exported via `pub mod tdx;` and re-exports in `crates/cvm-hv/src/lib.rs`) + safe no-op `is_tdx_guest()` probe in `crates/cvm-hv/src/bin/cvm-hv.rs`:
+    - **Detection, Boot Policy & `TDCALL` ABI (Intel TDX Module v1.5 / GHCI v1.5):**
+      - `is_tdx_guest_with` checks `CPUID(0, 0).eax >= 0x21` before reading `CPUID(0x21, 0)` signature `"IntelTDX    "` (safe no-op returning `false` on plain QEMU TCG).
+      - `tdx_boot_init` enforces `ATTRIBUTES.SEPT_VE_DISABLE == 1` (`MissingSeptVeDisable`) and `ATTRIBUTES.DEBUG == 0` (`DebugTdRejected`), validates `gpaw` in `{48, 52}` and `StaticPartitionMap` SWIOTLB disjointness, and accepts `hv_reserved`, `pt_pool`, and all active partition slices via `accept_private_range_strict` (failing closed on `TDX_PAGE_ALREADY_ACCEPTED`).
+      - Host-testable `TdcallBackend` trait + `TdcallArgs` over `TDG.VP.INFO`, `TDG.VP.VEINFO.GET` (read once into private stack state), `TDG.MEM.PAGE.ACCEPT` (2 MiB -> `512 × 4 KiB` fallback on `TDX_PAGE_SIZE_MISMATCH`, bounded `TDX_OPERAND_BUSY` retries, `accept_private_range_strict` for boot/reclaim), and `TDG.VP.VMCALL` (`GetTdVmCallInfo`, `MapGPA`, `CPUID`, allowlisted `MSR`, validated `MMIO`, `test-console`-gated `IO`).
+      - `HardwareTdcallBackend` is opaque (`pub(crate) const fn new()`) and enforces a strict leaf allowlist + `sanitize_vmcall_args` before invoking `cvm_hv_tdcall_raw` (zeroes `RBP`, saves/restores all callee-saved GPRs).
+      - `sanitize_vmcall_args` restricts `RCX` to `TDVMCALL_ALLOWED_EXPOSE_MASK` (excludes `RAX`, `RCX`, `RSP`, `RBP`, and all `XMM0..15` bits) and explicitly zeroes every non-exposed GPR before `TDCALL`.
+    - **Strict `L0_SWIOTLB` shared-GPA bit confinement (§3.3 Invariant 4 / `HV45`):**
+      - `validate_map_gpa_request`, `map_gpa_range`, `map_swiotlb_to_shared`, and `reclaim_swiotlb_to_private` (strict re-accept) require `StaticPartitionMap` validity + SWIOTLB disjointness from `hv_reserved`, `pt_pool`, and all partition slices `R_0..=R_N`; reject non-SWIOTLB, partial-overlap, unaligned, empty, overflowing, and wrong-polarity GPAs; track consecutive **no-progress** `TDVMCALL_STATUS_RETRY` responses against `MAX_MAP_GPA_RETRIES = 64` while allowing legitimate chunked forward progress.
+      - Level-aware page-table confinement validators `validate_private_pte`, `validate_pte_shared_bit_policy(pte, shared_bit, swiotlb, level)` (4 KiB and 2 MiB leaves only, rejecting `PTE_HUGE` at levels `3`/`4`, checking reserved bits `20:13`, masking `PAT` bit `12`, rejecting bits `>= shared_bit`), and bounded recursive `validate_private_page_table_tree` (validating `root_hpa` and non-zero/in-range intermediate child addresses).
+    - **Non-nested `#VE` handler logic (vector `20`, `IST_VC_VE` / `IST5`, zero `GSBASE` reliance — not yet installed on live mutable hook):**
+      - `VeNestingTracker` / `VeNestingGuard` (`[AtomicBool; MAX_CORES]`) fails closed on nested `#VE` without calling `TDG.VP.VEINFO.GET`.
+      - `handle_ve_with_backend` validates vector `20`, `FAILED_VMENTRY == 0`, strict `from_user`/`CS` origin agreement (`OriginMismatch`), and per-exit `instr_len` (`1..=15`) + canonical `next_rip` strictly before `TDG.VP.VMCALL`. `MMIO` takes `access.instr_len` from `MmioAccessDecoder` (because TDX leaves `VEINFO` instruction length undefined on EPT-violation `#VE`).
+      - `CPUID` pass-through is restricted to hypervisor leaves `0x4000_0000..=0x4FFF_FFFF`. `RDMSR`/`WRMSR` values returned from L0 are explicitly documented as **untrusted/unvalidated**. `IO` is denied without `test-console`; under `test-console`, `DEBUG_EXIT_PORT` requires exact `port == 0xF4 && size == 4`.
+- Follow-ups (after `#122` merges):
+  - Reuse `#122`'s mutable `VcExceptionHook` mechanism for vector `20` (`#VE`) so `handle_ve_with_backend` can write back emulated GPRs (`CPUID`, `RDMSR`, `IN`, `MMIO` read) on live hardware with a registered `VePolicy`. Currently `ve_exception_gprs_hook` fails closed (`FatalHvPanic`) on vector `20`.
+  - Gate `tdx` behind `#122`'s `default = ["tee"]` feature flag if desired (kept un-gated here so `Cargo.toml` stays untouched).
+  - Add unit test coverage / check for zeroizing reclaimed `L0_SWIOTLB` pages through private mapping after strict re-accept during live bounce-I/O integration (`IT08`).
 
 ## HV23
 

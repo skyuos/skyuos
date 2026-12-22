@@ -2134,6 +2134,10 @@ mod boot {
         let (hv_cr3_0, entry_area_pdpt_hpa) = init_core0_entry_area();
         init_core0_syscall();
         let (lapic, bsp_apic_id, topo) = init_core0_smp(hv_cr3_0, entry_area_pdpt_hpa);
+        // HV22: runtime TDX probe via CPUID(0x21) (safe no-op on plain QEMU TCG).
+        if cvm_hv::is_tdx_guest() {
+            cvm_hv::serial::write_str("cvm-hv: TDX guest detected\n");
+        }
         init_core0_events_timer();
 
         cvm_hv::serial::write_str(cvm_hv::BOOT_BANNER);
