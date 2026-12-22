@@ -608,7 +608,12 @@ pub open spec fn validate_advance_rip_spec(origin: ExceptionOrigin, next_rip: u6
         }
 }
 
-/// Mirrors `exceptions::select_private_frame_slot` (without `wrapping_sub` ambiguity).
+/// Mirrors the stack-selection logic of `exceptions::select_private_frame_slot`
+/// (without `wrapping_sub` ambiguity), subtracting `EXCEPTION_PRIVATE_SAVE_BYTES`
+/// (`208`: `ExceptionFrame` 80 B + `SavedExceptionGprs` 120 B + 8 B pad) to match
+/// the bare-metal assembly stub at `exceptions.rs:1325` (`sub r15, 208`), rather
+/// than the Rust helper at `exceptions.rs:600` which subtracts only
+/// `size_of::<ExceptionFrame>()` (`80`).
 pub open spec fn select_private_frame_slot_spec(
     vector: nat,
     saved_cr3: u64,
@@ -2563,6 +2568,69 @@ pub proof fn witness_negative_rejections() {
     assert(derive_exception_origin(HV_CODE64_SELECTOR as u64, 1) == ExceptionOrigin::Supervisor);
     assert(derive_exception_origin(USER_CODE64_SELECTOR as u64, 0) == ExceptionOrigin::Supervisor);
     assert(derive_exception_origin(USER_CODE64_SELECTOR as u64, 1) == ExceptionOrigin::User);
+}
+
+/// Standalone witness exercising the `same_cr3` (`cr3_base(saved_cr3) == cr3_base(hv_cr3)`)
+/// nesting branches of `select_private_frame_slot_spec` (unreachable from `GuestRunning`
+/// / `SyscallPrologue` under `core_config_wf`, but matching bare-metal `exceptions.rs:1325`):
+/// - `#DF` (8) and `#MC` (18) ALWAYS reset to `hv_stack_top`, even inside the nest window.
+/// - `nest_current`: non-abort vectors nest below 16-byte-aligned `current_rsp`.
+/// - `nest_interrupted`: IST vectors `#DB` (1), `#NMI` (2), `#VE` (20), `#VC` (29) nest
+///   below 16-byte-aligned `interrupted_rsp` when `current_rsp` is outside `hv_stack_top`
+///   (e.g., on an IST stack).
+/// - Non-IST vectors (`#GP`, 13) with `current_rsp` outside `hv_stack_top` ignore
+///   `interrupted_rsp` and reset to `hv_stack_top`.
+pub proof fn witness_select_private_frame_slot_same_cr3_branches() {
+    let hv_cr3: u64 = 0x00F0_0000;
+    let saved_cr3_same_base_pcid: u64 = 0x00F0_0005; // differs only in PCID bits [11:0]
+    let hv_top: u64 = 0xFFFF_8000_0010_0000;
+    let cur_rsp: u64 = 0xFFFF_8000_000F_E128; // inside nest window, unaligned
+    let int_rsp: u64 = 0xFFFF_8000_000F_D018; // inside nest window, unaligned
+    let ist_rsp: u64 = (IST_NMI_STACK_TOP_VA - 0x100u64) as u64; // outside hv_stack_top nest window
+
+    assert(cr3_base(0x00F0_0005u64) == cr3_base(0x00F0_0000u64)) by (bit_vector);
+    assert((0xFFFF_8000_0010_0000u64 & !0xFu64) == 0xFFFF_8000_0010_0000u64) by (bit_vector);
+    assert((0xFFFF_8000_000F_E128u64 & !0xFu64) == 0xFFFF_8000_000F_E120u64) by (bit_vector);
+    assert((0xFFFF_8000_000F_D018u64 & !0xFu64) == 0xFFFF_8000_000F_D010u64) by (bit_vector);
+
+    let expect_top: u64 = (0xFFFF_8000_0010_0000u64 - 208u64) as u64;
+    let expect_cur: u64 = (0xFFFF_8000_000F_E120u64 - 208u64) as u64;
+    let expect_int: u64 = (0xFFFF_8000_000F_D010u64 - 208u64) as u64;
+
+    // 1. Fatal aborts (#DF=8, #MC=18) never trust current_rsp or interrupted_rsp.
+    assert(select_private_frame_slot_spec(
+        VEC_DF as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, cur_rsp, int_rsp,
+    ) == expect_top);
+    assert(select_private_frame_slot_spec(
+        VEC_MC as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, cur_rsp, int_rsp,
+    ) == expect_top);
+
+    // 2. nest_current: non-abort vector (#GP=13, #DB=1) nests below aligned current_rsp.
+    assert(select_private_frame_slot_spec(
+        13, saved_cr3_same_base_pcid, hv_cr3, hv_top, cur_rsp, int_rsp,
+    ) == expect_cur);
+    assert(select_private_frame_slot_spec(
+        VEC_DB as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, cur_rsp, int_rsp,
+    ) == expect_cur);
+
+    // 3. nest_interrupted: #DB/#NMI/#VE/#VC with current_rsp on IST stack nest below interrupted_rsp.
+    assert(select_private_frame_slot_spec(
+        VEC_DB as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, ist_rsp, int_rsp,
+    ) == expect_int);
+    assert(select_private_frame_slot_spec(
+        VEC_NMI as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, ist_rsp, int_rsp,
+    ) == expect_int);
+    assert(select_private_frame_slot_spec(
+        VEC_VE as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, ist_rsp, int_rsp,
+    ) == expect_int);
+    assert(select_private_frame_slot_spec(
+        VEC_VC as nat, saved_cr3_same_base_pcid, hv_cr3, hv_top, ist_rsp, int_rsp,
+    ) == expect_int);
+
+    // 4. Non-IST vector (#GP=13) with current_rsp outside hv_stack_top resets to hv_stack_top.
+    assert(select_private_frame_slot_spec(
+        13, saved_cr3_same_base_pcid, hv_cr3, hv_top, ist_rsp, int_rsp,
+    ) == expect_top);
 }
 
 } // verus!

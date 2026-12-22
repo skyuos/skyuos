@@ -246,7 +246,14 @@ for p in sources:
     for k, v in parse_consts(p).items():
         src_raw.setdefault(k, v)
 src_vals = resolve_all(src_raw)
-verus_vals = resolve_all(parse_consts(verus_file))
+verus_raw = parse_consts(verus_file)
+verus_vals = resolve_all(verus_raw)
+
+unresolved = sorted(set(verus_raw.keys()) - set(verus_vals.keys()))
+if unresolved:
+    for name in unresolved:
+        print(f"error: unresolved HV43 Verus constant initializer: {name} = {verus_raw[name]!r}", file=sys.stderr)
+    sys.exit(1)
 
 checked = sorted(verus_vals.keys())
 if not checked:
