@@ -869,6 +869,35 @@ impl Pool {
         Ok(handle)
     }
 
+    /// Allocates a new user object at the exact `expected` [`ObjHandle`] for
+    /// deterministic intent-log `Create` replay (`FS30`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_object_at(
+        &mut self,
+        io: &mut impl BlockIo,
+        expected: ObjHandle,
+        obj_type: ObjectType,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        now_ns: u64,
+    ) -> Result<ObjHandle, TxgError> {
+        self.ensure_clean()?;
+        self.ensure_txg_writable()?;
+        let handle = self.objset.alloc_object_at(
+            expected,
+            obj_type,
+            mode,
+            uid,
+            gid,
+            now_ns,
+            io,
+            &mut self.cache,
+            &self.layout,
+        )?;
+        Ok(handle)
+    }
+
     /// Sets the dataset root directory ID to a live directory handle.
     pub fn set_root_dir(
         &mut self,

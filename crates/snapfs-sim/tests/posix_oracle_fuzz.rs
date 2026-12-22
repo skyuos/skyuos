@@ -1067,7 +1067,7 @@ fn run_differential_fuzz_seed(
     try_lz4: bool,
     ops: usize,
     record_crashes: bool,
-) {
+) -> OpCoverage {
     let layout = make_layout(data_blocks, log_blocks);
     let cache_cap = 32;
     let mut clock = 1_000u64;
@@ -1096,6 +1096,9 @@ fn run_differential_fuzz_seed(
     let mut mid_trees: Vec<CanonicalTree> = Vec::new();
     let mut barrier_start_idx: usize = fs.io().recorder().len();
     let mut barrier_pre_tree: CanonicalTree = oracle.durable.canonical_view();
+    let mut barrier_pre_snaps: BTreeSet<String> = snap_names(&oracle.snapshots);
+    let mut all_seen_snapshots: BTreeMap<String, FrozenSnapshot> = BTreeMap::new();
+    let mut cov = OpCoverage::default();
     let too_long_name = vec![b'x'; MAX_DIR_NAME_LEN + 1];
 
     for step in 0..ops {
@@ -1132,6 +1135,7 @@ fn run_differential_fuzz_seed(
                             .create_entry(parent, name, ObjectType::FileData, meta, handle)
                             .unwrap();
                         mutated = true;
+                        cov.creates += 1;
                     }
                     Err(exp) => {
                         let err = fs.create(parent, name, meta).unwrap_err();
@@ -1166,6 +1170,7 @@ fn run_differential_fuzz_seed(
                             .create_entry(parent, name, ObjectType::Directory, meta, handle)
                             .unwrap();
                         mutated = true;
+                        cov.mkdirs += 1;
                     }
                     Err(exp) => {
                         let err = fs.mkdir(parent, name, meta).unwrap_err();
@@ -1197,6 +1202,7 @@ fn run_differential_fuzz_seed(
                         assert_eq!(n, exp_n, "{ctx}: write len mismatch");
                         if n > 0 {
                             mutated = true;
+                            cov.writes += 1;
                         }
                     }
                     Err(exp) => {
@@ -1229,6 +1235,7 @@ fn run_differential_fuzz_seed(
                             panic!("{ctx}: truncate({new_size}) failed: {e:?}")
                         });
                         mutated = true;
+                        cov.truncates += 1;
                     }
                     Err(exp) => {
                         let err = fs.truncate(target, new_size, clock).unwrap_err();
@@ -1264,6 +1271,7 @@ fn run_differential_fuzz_seed(
                 let got = fs.setattr(target, attr).expect("setattr");
                 assert_file_attr_eq(&got, &exp, &ctx);
                 mutated = true;
+                cov.setattrs += 1;
             }
             // unlink (existing, missing, or dir -> EISDIR)
             54..=60 => {
@@ -1293,6 +1301,7 @@ fn run_differential_fuzz_seed(
                             freed_handles.push(h);
                         }
                         mutated = true;
+                        cov.unlinks += 1;
                     }
                     Err(exp) => {
                         let err = fs.unlink(parent, &name, clock).unwrap_err();
@@ -1331,6 +1340,7 @@ fn run_differential_fuzz_seed(
                             freed_handles.push(h);
                         }
                         mutated = true;
+                        cov.rmdirs += 1;
                     }
                     Err(exp) => {
                         let err = fs.rmdir(parent, &name, clock).unwrap_err();
@@ -1399,6 +1409,7 @@ fn run_differential_fuzz_seed(
                             freed_handles.push(h);
                         }
                         mutated = true;
+                        cov.renames += 1;
                     }
                     Err(exp) => {
                         let err = fs
@@ -1507,12 +1518,14 @@ fn run_differential_fuzz_seed(
                     .fsync(target, clock)
                     .unwrap_or_else(|e| panic!("{ctx}: fsync failed unexpectedly: {e:?}"));
                 oracle.commit_durable();
+                cov.fsyncs += 1;
                 if res.wrote_uberblock {
                     last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 }
                 if record_crashes {
                     let end_idx = fs.io().recorder().len();
                     if end_idx > barrier_start_idx {
+                        let cur_snaps = snap_names(&oracle.snapshots);
                         spans.push(BarrierSpan {
                             label: "fuzz_fsync",
                             is_txg_commit: res.wrote_uberblock,
@@ -1520,10 +1533,13 @@ fn run_differential_fuzz_seed(
                             end_idx,
                             pre_tree: barrier_pre_tree.clone(),
                             post_tree: oracle.durable.canonical_view(),
+                            pre_snapshots: barrier_pre_snaps.clone(),
+                            post_snapshots: cur_snaps.clone(),
                             allowed_mid_trees: std::mem::take(&mut mid_trees),
                         });
                         barrier_start_idx = end_idx;
                         barrier_pre_tree = oracle.durable.canonical_view();
+                        barrier_pre_snaps = cur_snaps;
                     } else {
                         mid_trees.clear();
                     }
@@ -1536,6 +1552,7 @@ fn run_differential_fuzz_seed(
                     .sync(clock)
                     .unwrap_or_else(|e| panic!("{ctx}: sync failed unexpectedly: {e:?}"));
                 oracle.commit_durable();
+                cov.syncs += 1;
                 let new_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 if res.wrote_uberblock {
                     last_synced_logical = new_logical;
@@ -1548,6 +1565,7 @@ fn run_differential_fuzz_seed(
                 if record_crashes {
                     let end_idx = fs.io().recorder().len();
                     if end_idx > barrier_start_idx {
+                        let cur_snaps = snap_names(&oracle.snapshots);
                         spans.push(BarrierSpan {
                             label: "fuzz_sync",
                             is_txg_commit: res.wrote_uberblock,
@@ -1555,10 +1573,13 @@ fn run_differential_fuzz_seed(
                             end_idx,
                             pre_tree: barrier_pre_tree.clone(),
                             post_tree: oracle.durable.canonical_view(),
+                            pre_snapshots: barrier_pre_snaps.clone(),
+                            post_snapshots: cur_snaps.clone(),
                             allowed_mid_trees: std::mem::take(&mut mid_trees),
                         });
                         barrier_start_idx = end_idx;
                         barrier_pre_tree = oracle.durable.canonical_view();
+                        barrier_pre_snaps = cur_snaps;
                     } else {
                         mid_trees.clear();
                     }
@@ -1580,6 +1601,7 @@ fn run_differential_fuzz_seed(
                 if record_crashes {
                     let end_idx = fs.io().recorder().len();
                     if end_idx > barrier_start_idx {
+                        let cur_snaps = snap_names(&oracle.snapshots);
                         spans.push(BarrierSpan {
                             label: "fuzz_sync_pre_snap",
                             is_txg_commit: res.wrote_uberblock,
@@ -1587,10 +1609,13 @@ fn run_differential_fuzz_seed(
                             end_idx,
                             pre_tree: barrier_pre_tree.clone(),
                             post_tree: oracle.durable.canonical_view(),
+                            pre_snapshots: barrier_pre_snaps.clone(),
+                            post_snapshots: cur_snaps.clone(),
                             allowed_mid_trees: std::mem::take(&mut mid_trees),
                         });
                         barrier_start_idx = end_idx;
                         barrier_pre_tree = oracle.durable.canonical_view();
+                        barrier_pre_snaps = cur_snaps;
                     } else {
                         mid_trees.clear();
                     }
@@ -1614,18 +1639,19 @@ fn run_differential_fuzz_seed(
                 let snap_commit = fs.sync(clock).expect("sync snapshot slot");
                 last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 assert_eq!(last_synced_logical, logical);
-                oracle.snapshots.insert(
-                    name,
-                    FrozenSnapshot {
-                        snap_id: slot.snap_id,
-                        txg: slot.txg.get(),
-                        logical_blake3: logical,
-                        tree,
-                    },
-                );
+                let frozen = FrozenSnapshot {
+                    snap_id: slot.snap_id,
+                    txg: slot.txg.get(),
+                    logical_blake3: logical,
+                    tree,
+                };
+                oracle.snapshots.insert(name.clone(), frozen.clone());
+                all_seen_snapshots.insert(name, frozen);
+                cov.create_snaps += 1;
                 if record_crashes {
                     let end_idx = fs.io().recorder().len();
                     if end_idx > barrier_start_idx {
+                        let cur_snaps = snap_names(&oracle.snapshots);
                         spans.push(BarrierSpan {
                             label: "fuzz_create_snapshot",
                             is_txg_commit: snap_commit.wrote_uberblock,
@@ -1633,18 +1659,20 @@ fn run_differential_fuzz_seed(
                             end_idx,
                             pre_tree: barrier_pre_tree.clone(),
                             post_tree: oracle.durable.canonical_view(),
+                            pre_snapshots: barrier_pre_snaps.clone(),
+                            post_snapshots: cur_snaps.clone(),
                             allowed_mid_trees: Vec::new(),
                         });
                         barrier_start_idx = end_idx;
                         barrier_pre_tree = oracle.durable.canonical_view();
+                        barrier_pre_snaps = cur_snaps;
                     }
                 }
                 hit_barrier = true;
             }
-            // delete_snapshot (oldest, middle, or newest; skipped during recorded stream
-            // so the full `SimBlockDev` recorder stays contiguous, then recorded post-stream).
+            // delete_snapshot (oldest, middle, or newest; also recorded & crash-verified in-stream!).
             _ => {
-                if record_crashes || oracle.snapshots.is_empty() {
+                if oracle.snapshots.is_empty() {
                     continue;
                 }
                 let mut ordered: Vec<(u64, String)> = oracle
@@ -1659,18 +1687,104 @@ fn run_differential_fuzz_seed(
                     _ => ordered.len() - 1, // newest
                 };
                 let del_name = ordered[pick].1.clone();
-                fs.sync(clock).expect("sync before delete_snapshot");
+                let pre_del_res = fs.sync(clock).expect("sync before delete_snapshot");
                 oracle.commit_durable();
-                oracle.snapshots.remove(&del_name);
-                session_idx = session_idx.wrapping_add(1).max(1);
-                fs = delete_snapshot_and_reopen(
-                    fs,
-                    &del_name,
-                    make_key(session_idx, seed),
-                    cache_cap,
-                    clock,
-                    Some(&oracle.snapshots),
-                );
+                let pre_snaps = snap_names(&oracle.snapshots);
+                if record_crashes {
+                    let end_idx = fs.io().recorder().len();
+                    if end_idx > barrier_start_idx {
+                        spans.push(BarrierSpan {
+                            label: "fuzz_sync_pre_del_snap",
+                            is_txg_commit: pre_del_res.wrote_uberblock,
+                            start_idx: barrier_start_idx,
+                            end_idx,
+                            pre_tree: barrier_pre_tree.clone(),
+                            post_tree: oracle.durable.canonical_view(),
+                            pre_snapshots: barrier_pre_snaps.clone(),
+                            post_snapshots: pre_snaps.clone(),
+                            allowed_mid_trees: std::mem::take(&mut mid_trees),
+                        });
+                    } else {
+                        mid_trees.clear();
+                    }
+                    if !spans.is_empty() {
+                        verify_crash_spans(
+                            fs.io(),
+                            layout,
+                            &spans,
+                            &all_seen_snapshots,
+                            try_lz4,
+                            seed ^ 0xA1B2_C3D4,
+                        );
+                        spans.clear();
+                    }
+                    let (mut pool, mut del_io) = fs.into_parts();
+                    del_io.clear_recorder();
+                    del_io.set_recording(true);
+                    let mut tracker = ReleaseTracker::new();
+                    let mut no_hold = NoHoldHook;
+                    pool.delete_snapshot(&del_name, &mut del_io, clock, &mut tracker, &mut no_hold)
+                        .expect("in-stream crash-fuzz delete_snapshot");
+                    pool.drain_deferred_tracker(&mut tracker)
+                        .expect("in-stream crash-fuzz drain_deferred_tracker");
+                    oracle.snapshots.remove(&del_name);
+                    let post_snaps = snap_names(&oracle.snapshots);
+                    let del_span = BarrierSpan {
+                        label: "fuzz_delete_snapshot_instream",
+                        is_txg_commit: true,
+                        start_idx: 0,
+                        end_idx: del_io.recorder().len(),
+                        pre_tree: oracle.durable.canonical_view(),
+                        post_tree: oracle.durable.canonical_view(),
+                        pre_snapshots: pre_snaps,
+                        post_snapshots: post_snaps.clone(),
+                        allowed_mid_trees: Vec::new(),
+                    };
+                    verify_crash_spans(
+                        &del_io,
+                        layout,
+                        &[del_span],
+                        &all_seen_snapshots,
+                        try_lz4,
+                        seed ^ 0xBEEF_CAFE,
+                    );
+                    verify_all_snapshots_via_pool(
+                        &mut pool,
+                        &mut del_io,
+                        &oracle.snapshots,
+                        "in-stream post delete_snapshot",
+                    );
+                    del_io.set_recording(false);
+                    session_idx = session_idx.wrapping_add(1).max(1);
+                    fs = SnapFs::open_with_session_key(
+                        del_io,
+                        layout,
+                        None,
+                        make_key(session_idx, seed),
+                        cache_cap,
+                        try_lz4,
+                        clock + 1,
+                    )
+                    .expect("reopen after in-stream delete_snapshot")
+                    .expect("valid uberblock after in-stream delete_snapshot");
+                    fs.io_mut().clear_recorder();
+                    fs.io_mut().set_recording(true);
+                    barrier_start_idx = 0;
+                    barrier_pre_tree = oracle.durable.canonical_view();
+                    barrier_pre_snaps = post_snaps;
+                } else {
+                    oracle.snapshots.remove(&del_name);
+                    session_idx = session_idx.wrapping_add(1).max(1);
+                    fs = delete_snapshot_and_reopen(
+                        fs,
+                        &del_name,
+                        make_key(session_idx, seed),
+                        cache_cap,
+                        clock,
+                        Some(&oracle.snapshots),
+                    );
+                }
+                cov.delete_snaps += 1;
                 last_synced_logical = fs.pool().objset().root().logical_blake3().unwrap();
                 hit_barrier = true;
             }
@@ -1697,6 +1811,7 @@ fn run_differential_fuzz_seed(
     oracle.commit_durable();
     let final_end_idx = fs.io().recorder().len();
     if record_crashes && final_end_idx > barrier_start_idx {
+        let cur_snaps = snap_names(&oracle.snapshots);
         spans.push(BarrierSpan {
             label: "fuzz_final_sync",
             is_txg_commit: final_sync_res.wrote_uberblock,
@@ -1704,6 +1819,8 @@ fn run_differential_fuzz_seed(
             end_idx: final_end_idx,
             pre_tree: barrier_pre_tree,
             post_tree: oracle.durable.canonical_view(),
+            pre_snapshots: barrier_pre_snaps,
+            post_snapshots: cur_snaps,
             allowed_mid_trees: std::mem::take(&mut mid_trees),
         });
     }
@@ -1712,26 +1829,21 @@ fn run_differential_fuzz_seed(
     drop(pool);
 
     // If this run recorded crashes, replay EVERY write and flush boundary across
-    // the full randomized op stream (including randomized `create_snapshot`!).
-    if record_crashes {
-        let mut recorded_spans = spans;
-        // Trim any trailing un-barriered ops if they didn't emit recorder points.
+    // the remaining recorded op stream.
+    if record_crashes && !spans.is_empty() {
         let total = io.recorder().len();
-        if let Some(last) = recorded_spans.last_mut() {
-            if last.end_idx < total {
-                // Verify tail writes only happen if pool mutated without a final sync
-                // (unreachable here because final sync always ran above).
-                panic!(
-                    "seed={seed}: un-barriered recorder tail ({} < {total})",
-                    last.end_idx
-                );
-            }
+        if let Some(last) = spans.last() {
+            assert_eq!(
+                last.end_idx, total,
+                "seed={seed}: un-barriered recorder tail ({} != {total})",
+                last.end_idx
+            );
         }
         verify_crash_spans(
             &io,
             layout,
-            &recorded_spans,
-            &oracle.snapshots,
+            &spans,
+            &all_seen_snapshots,
             try_lz4,
             seed ^ 0xDEAD_BEEF,
         );
@@ -1777,6 +1889,9 @@ fn run_differential_fuzz_seed(
                 .expect("crash-fuzz delete_snapshot");
             pool.drain_deferred_tracker(&mut tracker)
                 .expect("crash-fuzz drain_deferred_tracker");
+            let pre_snaps = snap_names(&remaining_snaps);
+            let mut post_snaps = pre_snaps.clone();
+            post_snaps.remove(&name);
             let span = BarrierSpan {
                 label: "fuzz_delete_snapshot",
                 is_txg_commit: true,
@@ -1784,17 +1899,20 @@ fn run_differential_fuzz_seed(
                 end_idx: del_io.recorder().len(),
                 pre_tree: base_tree.clone(),
                 post_tree: base_tree.clone(),
+                pre_snapshots: pre_snaps,
+                post_snapshots: post_snaps,
                 allowed_mid_trees: Vec::new(),
             };
             verify_crash_spans(
                 &del_io,
                 layout,
                 &[span],
-                &remaining_snaps,
+                &all_seen_snapshots,
                 try_lz4,
                 seed ^ 0xBEEF_CAFE,
             );
             remaining_snaps.remove(&name);
+            cov.delete_snaps += 1;
             verify_all_snapshots_via_pool(
                 &mut pool,
                 &mut del_io,
@@ -1864,7 +1982,8 @@ fn run_differential_fuzz_seed(
     // Known `FS19` follow-up: `IntentLogWriter::rotate_and_commit_log_key` commits a forced
     // TXG without draining the caller's old `alloc_tree` block (`res.freed`, 1 block), so
     // in-memory `allocatable_blocks == on_disk_free_blocks - 1` immediately before reopen
-    // whenever `rotate_log_key` ran in this session (asserted explicitly rather than masked).
+    // whenever `rotate_log_key` or `open_with_session_key` ran in this session
+    // (asserted explicitly rather than masked).
     let pre_reopen_alloc = reopened.pool().allocator().allocatable_blocks();
     let pre_reopen_free = reopened.pool().allocator().on_disk_free_blocks();
     assert_eq!(
@@ -1903,6 +2022,7 @@ fn run_differential_fuzz_seed(
         base_used,
         "seed={seed}: used_blocks mismatch after full cleanup"
     );
+    cov
 }
 
 #[test]
@@ -1926,14 +2046,22 @@ fn differential_fuzz_multi_seed_soak_16_seeds() {
         (0x000F, 448, 6, false, 500), // near-MIN_LOG_BLOCKS ring
         (0x0010, 448, 6, true, 500),
     ];
-    let ops_override: Option<usize> = std::env::var("SNAPFS_FUZZ_OPS")
-        .ok()
-        .and_then(|v| v.parse().ok());
-    let seed_limit: Option<usize> = std::env::var("SNAPFS_FUZZ_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok());
+    let ops_override: Option<usize> = std::env::var("SNAPFS_FUZZ_OPS").ok().map(|v| {
+        let parsed: usize = v
+            .parse()
+            .expect("SNAPFS_FUZZ_OPS must be a positive integer");
+        assert!(parsed > 0, "SNAPFS_FUZZ_OPS must be > 0");
+        parsed
+    });
+    let seed_limit: Option<usize> = std::env::var("SNAPFS_FUZZ_SEEDS").ok().map(|v| {
+        let parsed: usize = v
+            .parse()
+            .expect("SNAPFS_FUZZ_SEEDS must be a positive integer");
+        assert!(parsed > 0, "SNAPFS_FUZZ_SEEDS must be > 0");
+        parsed
+    });
 
-    let run_count = seed_limit.unwrap_or(configs.len()).max(1);
+    let run_count = seed_limit.unwrap_or(configs.len());
     for idx in 0..run_count {
         let (base_seed, data_blocks, log_blocks, try_lz4, default_ops) =
             configs[idx % configs.len()];
@@ -1943,23 +2071,62 @@ fn differential_fuzz_multi_seed_soak_16_seeds() {
             base_seed.wrapping_add((idx as u64) * 0x100)
         };
         let ops = ops_override.unwrap_or(default_ops);
-        run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, false);
+        let _ = run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, false);
     }
 }
 
 #[test]
 fn differential_fuzz_crash_at_every_boundary() {
     // Runs randomized multi-op differential fuzzing (including mkdir/rmdir/setattr/
-    // rename-replace/dir-rename/sparse+zero writes/fsync/sync/create_snapshot/delete_snapshot)
-    // with `SimBlockDev` recording enabled and crashes at EVERY write and flush boundary.
-    let configs: [(u64, u64, u64, bool, usize); 3] = [
-        (0x4001, 192, 8, false, 45),  // tiny intent-log ring, uncompressed
-        (0x4002, 192, 8, true, 45),   // tiny intent-log ring, LZ4
-        (0x4003, 256, 32, false, 45), // multi-op groups across normal ring
+    // rename-replace/dir-rename/sparse+zero writes/fsync/sync/create_snapshot/
+    // in-stream delete_snapshot) with `SimBlockDev` recording enabled and crashes
+    // at EVERY write and flush boundary across 10 seeds x 150 ops (including Fable's
+    // `0x9003` 6-block-log LZ4 seed).
+    let configs: [(u64, u64, u64, bool, usize); 10] = [
+        (0x9003, 384, 6, true, 150), // Fable 7930852809 repro seed (6-block log, LZ4)
+        (0x4001, 384, 8, false, 150), // tiny intent-log ring, uncompressed
+        (0x4002, 384, 8, true, 150), // tiny intent-log ring, LZ4
+        (0x4003, 384, 32, false, 150), // multi-op groups across normal ring
+        (0x4004, 384, 32, true, 150), // multi-op groups, LZ4
+        (0x4005, 384, 6, false, 150), // near-MIN_LOG_BLOCKS ring, uncompressed
+        (0x4006, 384, 12, true, 150), // small ring, LZ4
+        (0x4007, 384, 16, false, 150), // medium ring
+        (0x4008, 448, 8, true, 150), // larger pool + tiny ring + LZ4
+        (0x4009, 448, 64, false, 150), // larger pool + wide ring
     ];
+    let mut total_cov = OpCoverage::default();
     for (seed, data_blocks, log_blocks, try_lz4, ops) in configs {
-        run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, true);
+        let cov = run_differential_fuzz_seed(seed, data_blocks, log_blocks, try_lz4, ops, true);
+        total_cov.add_assign(cov);
     }
+    assert!(total_cov.creates >= 50, "too few creates: {:?}", total_cov);
+    assert!(total_cov.mkdirs >= 20, "too few mkdirs: {:?}", total_cov);
+    assert!(total_cov.writes >= 100, "too few writes: {:?}", total_cov);
+    assert!(
+        total_cov.truncates >= 20,
+        "too few truncates: {:?}",
+        total_cov
+    );
+    assert!(
+        total_cov.setattrs >= 20,
+        "too few setattrs: {:?}",
+        total_cov
+    );
+    assert!(total_cov.unlinks >= 20, "too few unlinks: {:?}", total_cov);
+    assert!(total_cov.rmdirs >= 5, "too few rmdirs: {:?}", total_cov);
+    assert!(total_cov.renames >= 20, "too few renames: {:?}", total_cov);
+    assert!(total_cov.fsyncs >= 40, "too few fsyncs: {:?}", total_cov);
+    assert!(total_cov.syncs >= 20, "too few syncs: {:?}", total_cov);
+    assert!(
+        total_cov.create_snaps >= 10,
+        "too few create_snapshots: {:?}",
+        total_cov
+    );
+    assert!(
+        total_cov.delete_snaps >= 5,
+        "too few delete_snapshots: {:?}",
+        total_cov
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,6 +2316,73 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
 // 3. Crash at EVERY write and flush boundary (multi-op + wrap + snapshots)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Default)]
+struct OpCoverage {
+    creates: usize,
+    mkdirs: usize,
+    writes: usize,
+    truncates: usize,
+    setattrs: usize,
+    unlinks: usize,
+    rmdirs: usize,
+    renames: usize,
+    fsyncs: usize,
+    syncs: usize,
+    create_snaps: usize,
+    delete_snaps: usize,
+}
+
+impl OpCoverage {
+    fn add_assign(&mut self, other: Self) {
+        self.creates += other.creates;
+        self.mkdirs += other.mkdirs;
+        self.writes += other.writes;
+        self.truncates += other.truncates;
+        self.setattrs += other.setattrs;
+        self.unlinks += other.unlinks;
+        self.rmdirs += other.rmdirs;
+        self.renames += other.renames;
+        self.fsyncs += other.fsyncs;
+        self.syncs += other.syncs;
+        self.create_snaps += other.create_snaps;
+        self.delete_snaps += other.delete_snaps;
+    }
+}
+
+fn snap_names(map: &BTreeMap<String, FrozenSnapshot>) -> BTreeSet<String> {
+    map.keys().cloned().collect()
+}
+
+fn active_snap_names(fs: &SnapFs<SimBlockDev>) -> BTreeSet<String> {
+    fs.pool()
+        .snapshots()
+        .iter()
+        .map(|s| s.name_str().unwrap().to_owned())
+        .collect()
+}
+
+fn assert_snapshot_set_matches(
+    fs: &SnapFs<SimBlockDev>,
+    span: &BarrierSpan,
+    after_final_flush: bool,
+    ctx: &str,
+) {
+    let actual = active_snap_names(fs);
+    if after_final_flush {
+        assert_eq!(
+            actual, span.post_snapshots,
+            "{ctx}: snapshot set lost acknowledged change after final flush"
+        );
+    } else {
+        assert!(
+            actual == span.pre_snapshots || actual == span.post_snapshots,
+            "{ctx}: recovered unexpected snapshot set {actual:?} (pre={:?}, post={:?})",
+            span.pre_snapshots,
+            span.post_snapshots
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BarrierSpan {
     label: &'static str,
@@ -2157,6 +2391,8 @@ struct BarrierSpan {
     end_idx: usize,
     pre_tree: CanonicalTree,
     post_tree: CanonicalTree,
+    pre_snapshots: BTreeSet<String>,
+    post_snapshots: BTreeSet<String>,
     /// Valid intermediate states for multi-record intent-log `fsync` groups
     /// (pre-flush only; `DropAll` never exposes these).
     allowed_mid_trees: Vec<CanonicalTree>,
@@ -2315,6 +2551,12 @@ fn verify_crash_spans(
                     span.label
                 );
             }
+            assert_snapshot_set_matches(
+                &drop_fs,
+                span,
+                after_final_flush,
+                &format!("DropAll idx={idx} {}", span.label),
+            );
             assert_all_surviving_snapshots_match(
                 &mut drop_fs,
                 known_snapshots,
@@ -2365,6 +2607,12 @@ fn verify_crash_spans(
                     point.kind, span.label
                 );
             }
+            assert_snapshot_set_matches(
+                &keep_fs,
+                span,
+                after_final_flush,
+                &format!("KeepAll idx={idx} {}", span.label),
+            );
             assert_all_surviving_snapshots_match(
                 &mut keep_fs,
                 known_snapshots,
@@ -2373,11 +2621,10 @@ fn verify_crash_spans(
             keep_count += 1;
 
             // (c) Seeded volatile-cache subset & reordering (RandomSubset).
-            // Probe at every flush, every write in TXG commits with <= 64 ops,
-            // and every 2nd write otherwise.
-            let probe_subset = matches!(point.kind, OpKind::Flush)
-                || (span.is_txg_commit && span_len <= 64)
-                || (idx % 2 == 0);
+            // Probe every flush, every write in spans with <= 64 ops (covering
+            // both TXG commits and fsync spans), and every 2nd write otherwise.
+            let probe_subset =
+                matches!(point.kind, OpKind::Flush) || span_len <= 64 || (idx % 2 == 0);
             if probe_subset {
                 let sub_seed = rng_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let sub_img = dev
@@ -2421,6 +2668,12 @@ fn verify_crash_spans(
                         span.label
                     );
                 }
+                assert_snapshot_set_matches(
+                    &sub_fs,
+                    span,
+                    after_final_flush,
+                    &format!("RandomSubset idx={idx} {}", span.label),
+                );
                 assert_all_surviving_snapshots_match(
                     &mut sub_fs,
                     known_snapshots,
@@ -2543,6 +2796,8 @@ fn crash_at_every_write_and_flush_boundary_intent_log_wrap_and_ops() {
                 end_idx,
                 pre_tree,
                 post_tree: oracle.durable.canonical_view(),
+                pre_snapshots: BTreeSet::new(),
+                post_snapshots: BTreeSet::new(),
                 allowed_mid_trees: mid_trees,
             });
         }
@@ -2602,6 +2857,8 @@ fn crash_at_every_write_and_flush_boundary_intent_log_wrap_and_ops() {
                 end_idx,
                 pre_tree,
                 post_tree: oracle.durable.canonical_view(),
+                pre_snapshots: BTreeSet::new(),
+                post_snapshots: BTreeSet::new(),
                 allowed_mid_trees: mid_trees,
             });
         }
@@ -2669,6 +2926,7 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
         let name = format!("s{snap_seq}");
         let start_idx = fs.io().recorder().len();
         let pre_tree = oracle.durable.canonical_view();
+        let pre_snapshots = snap_names(&oracle.snapshots);
         let slot = fs.pool_mut().create_snapshot(&name).unwrap();
         let logical = fs.pool().objset().root().logical_blake3().unwrap();
         let tree = oracle.durable.canonical_view();
@@ -2683,6 +2941,7 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
                 tree,
             },
         );
+        let post_snapshots = snap_names(&oracle.snapshots);
         spans.push(BarrierSpan {
             label: "create_snapshot",
             is_txg_commit: res.wrote_uberblock,
@@ -2690,6 +2949,8 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
             end_idx,
             pre_tree,
             post_tree: oracle.durable.canonical_view(),
+            pre_snapshots,
+            post_snapshots,
             allowed_mid_trees: Vec::new(),
         });
         name
@@ -2703,6 +2964,7 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
         clock += 10;
         let start_idx = fs.io().recorder().len();
         let pre_tree = oracle.durable.canonical_view();
+        let snaps = snap_names(&oracle.snapshots);
         let d1_v2 = make_payload(&mut rng, BLOCK_SIZE * 2, false);
         fs.write(f1, 0, &d1_v2, clock).unwrap();
         oracle.live.write(f1, 0, &d1_v2, clock).unwrap();
@@ -2715,6 +2977,8 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
             end_idx: fs.io().recorder().len(),
             pre_tree,
             post_tree: oracle.durable.canonical_view(),
+            pre_snapshots: snaps.clone(),
+            post_snapshots: snaps,
             allowed_mid_trees: Vec::new(),
         });
     }
@@ -2725,6 +2989,7 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
         clock += 10;
         let start_idx = fs.io().recorder().len();
         let pre_tree = oracle.durable.canonical_view();
+        let snaps = snap_names(&oracle.snapshots);
         let d2_v2 = make_payload(&mut rng, BLOCK_SIZE, false);
         fs.write(f2, 0, &d2_v2, clock).unwrap();
         oracle.live.write(f2, 0, &d2_v2, clock).unwrap();
@@ -2739,6 +3004,8 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
             end_idx: fs.io().recorder().len(),
             pre_tree,
             post_tree: oracle.durable.canonical_view(),
+            pre_snapshots: snaps.clone(),
+            post_snapshots: snaps,
             allowed_mid_trees: Vec::new(),
         });
     }
@@ -2775,6 +3042,9 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
 
     for (del_name, label) in snap_order {
         let mut all_known = oracle.snapshots.clone();
+        let pre_snapshots = snap_names(&all_known);
+        let mut post_snapshots = pre_snapshots.clone();
+        post_snapshots.remove(&del_name);
         let mut io = SimBlockDev::open_from_image(base_img.clone()).unwrap();
         let mut pool = Pool::open(&mut io, layout, None, cache_cap)
             .unwrap()
@@ -2794,6 +3064,8 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
             end_idx: io.recorder().len(),
             pre_tree: pre_tree.clone(),
             post_tree: pre_tree.clone(),
+            pre_snapshots,
+            post_snapshots,
             allowed_mid_trees: Vec::new(),
         };
         verify_crash_spans(&io, layout, &[span], &all_known, false, 0xCAFE_BABE);
@@ -2802,6 +3074,66 @@ fn crash_at_every_write_and_flush_boundary_snapshot_create_and_delete() {
         all_known.remove(&del_name);
         verify_all_snapshots_via_pool(&mut pool, &mut io, &all_known, label);
     }
+}
+
+#[test]
+fn fixed_seq_7op_intent_log_create_replay() {
+    // Directed 7-op regression from Fable review 7930852809:
+    // create a, b, c -> unlink a -> sync -> unlink c -> create d -> fsync(d) -> crash -> open.
+    let layout = make_layout(160, 16);
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, make_key(0x63, 0x9003), 32, 100, true).unwrap();
+    let root = fs.root();
+    let meta = CreateAttrs {
+        mode: 0o100_644,
+        uid: 0,
+        gid: 0,
+        now_ns: 101,
+    };
+
+    let a = fs.create(root, b"a", meta).unwrap();
+    let b = fs.create(root, b"b", meta).unwrap();
+    let c = fs.create(root, b"c", meta).unwrap();
+    assert_eq!((a.id.get(), b.id.get(), c.id.get()), (2, 3, 4));
+    fs.write(b, 0, b"payload-b", 102).unwrap();
+
+    fs.unlink(root, b"a", 103).unwrap();
+    fs.sync(104).unwrap();
+
+    fs.unlink(root, b"c", 105).unwrap();
+    let d = fs.create(root, b"d", meta).unwrap();
+    assert_eq!(d.id, a.id);
+    fs.write(d, 0, b"payload-d", 106).unwrap();
+    let fsync_res = fs.fsync(d, 107).unwrap();
+    assert!(!fsync_res.wrote_uberblock);
+
+    let (_pool, mut io) = fs.into_parts();
+    io.crash_power_loss();
+    let mut reopened = SnapFs::open(io, layout, None, 32, true)
+        .expect("reopen after 7-op intent-log Create replay must succeed")
+        .expect("valid uberblock");
+    assert_allocator_consistent(&reopened, layout, "7op reopen");
+
+    let mut buf = [0u8; 32];
+    let nb = reopened.read(b, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..nb], b"payload-b");
+    let nd = reopened.read(d, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..nd], b"payload-d");
+
+    // Post-recovery write, sync, and reopen must remain intact.
+    let e = reopened.create(root, b"e", meta).unwrap();
+    assert_ne!(e.id, b.id);
+    assert_ne!(e.id, d.id);
+    reopened.write(e, 0, b"post-recovery-e", 200).unwrap();
+    reopened.sync(201).unwrap();
+    let (_pool2, mut io2) = reopened.into_parts();
+    io2.crash_power_loss();
+    let mut reopened2 = SnapFs::open(io2, layout, None, 32, true).unwrap().unwrap();
+    assert_allocator_consistent(&reopened2, layout, "7op post-recovery reopen");
+    let ne = reopened2.read(e, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..ne], b"post-recovery-e");
+    let nd2 = reopened2.read(d, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..nd2], b"payload-d");
 }
 
 // ---------------------------------------------------------------------------
