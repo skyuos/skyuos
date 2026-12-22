@@ -12,6 +12,7 @@ pub mod events_timer;
 pub mod exceptions;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod gdt_idt;
+pub mod iommu;
 pub mod lapic;
 pub mod measured_p0;
 pub mod mmu_batch;
@@ -111,6 +112,7 @@ pub use events_timer::{
     PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome, SharedStateOps,
     TscScale, DEFAULT_FALLBACK_TSC_KHZ,
 };
+pub use iommu::*;
 pub use lapic::*;
 pub use measured_p0::{
     ct_eq_digest, load_partition0_image, load_partition_image_checked, sha256_digest,
