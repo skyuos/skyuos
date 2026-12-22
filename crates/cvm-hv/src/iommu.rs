@@ -149,24 +149,37 @@ pub const VTD_REG_CCMD: u64 = 0x28;
 /// VT-d Fault Status Register offset (`32-bit`).
 pub const VTD_REG_FSTS: u64 = 0x34;
 
+/// `CAP.RWBF` (bit 4): Required Write-Buffer Flushing.
+pub const VTD_CAP_RWBF: u64 = 1 << 4;
 /// `CAP.SAGAW` bit for 3-level (39-bit AGAW) second-level paging.
 pub const VTD_CAP_SAGAW_3LEVEL: u64 = 1 << 1;
 /// `CAP.SAGAW` bit for 4-level (48-bit AGAW) second-level paging.
 pub const VTD_CAP_SAGAW_4LEVEL: u64 = 1 << 2;
 /// `CAP.SAGAW` bit for 5-level (57-bit AGAW) second-level paging.
 pub const VTD_CAP_SAGAW_5LEVEL: u64 = 1 << 3;
+/// `CAP.SLLPS` bit 0 (bit 34): 2 MiB Second-Level superpages supported.
+pub const VTD_CAP_SLLPS_2M: u64 = 1 << 34;
 
 /// `GCMD` / `GSTS` mask of persistent enable bits preserved across `GCMD` writes
-/// (VT-d §11.4.4: excludes one-shot bits `SRTP`, `SFL`, `WBF`, `SIRTP`).
-pub const VTD_GSTS_PERSISTENT_MASK: u32 = 0x96FF_FFFF;
+/// (VT-d §11.4.4: bits `31`, `28`, `26`, `25`, `23` — excludes one-shot bits and
+/// `RsvdZ` bits `22:0`).
+pub const VTD_GSTS_PERSISTENT_MASK: u32 = 0x9680_0000;
 /// `GCMD.TE` (bit 31): Translation Enable.
 pub const VTD_GCMD_TE: u32 = 1 << 31;
 /// `GCMD.SRTP` (bit 30): Set Root Table Pointer.
 pub const VTD_GCMD_SRTP: u32 = 1 << 30;
+/// `GCMD.WBF` (bit 27): Write Buffer Flush.
+pub const VTD_GCMD_WBF: u32 = 1 << 27;
+/// `GCMD.QIE` (bit 26): Queued Invalidation Enable.
+pub const VTD_GCMD_QIE: u32 = 1 << 26;
 /// `GSTS.TES` (bit 31): Translation Enable Status.
 pub const VTD_GSTS_TES: u32 = 1 << 31;
 /// `GSTS.RTPS` (bit 30): Root Table Pointer Status.
 pub const VTD_GSTS_RTPS: u32 = 1 << 30;
+/// `GSTS.WBFS` (bit 27): Write Buffer Flush Status.
+pub const VTD_GSTS_WBFS: u32 = 1 << 27;
+/// `GSTS.QIES` (bit 26): Queued Invalidation Enable Status.
+pub const VTD_GSTS_QIES: u32 = 1 << 26;
 
 /// `RTADDR_REG.TTM` bits (`11:10`) selecting legacy Root/Context mode (`0b00`).
 pub const VTD_RTADDR_TTM_MASK: u64 = 0b11 << 10;
@@ -250,6 +263,11 @@ pub const AMDVI_STATUS_EVENT_OVERFLOW: u64 = 1 << 0;
 pub const AMDVI_STATUS_EVENT_LOG_INT: u64 = 1 << 1;
 /// `Status.ComWaitInt` (bit 2, W1C).
 pub const AMDVI_STATUS_COM_WAIT_INT: u64 = 1 << 2;
+/// `Status.CmdBufRun` (bit 4, read-only): Command Buffer running.
+pub const AMDVI_STATUS_CMD_BUF_RUN: u64 = 1 << 4;
+
+/// `Extended Feature Register` bit 5: `IASup` (`INVALIDATE_IOMMU_ALL` supported).
+pub const AMDVI_EXT_FEAT_IA_SUP: u64 = 1 << 5;
 
 /// `ComLen` / `EventLen` encoding for 256 16-byte entries (`4 KiB`, `2^8 = 256`).
 pub const AMDVI_RING_LEN_256: u64 = 8;
@@ -557,10 +575,17 @@ pub enum IommuError {
         /// Requested page count.
         pages: usize,
     },
-    /// AMD-Vi reported `EventOverflow` or failed to latch `Control.IommuEn`.
+    /// AMD-Vi reported an event/command error or failed to latch `Control.IommuEn`.
     AmdViStatusError {
-        /// Observed status or control register value.
+        /// Observed status, control, or event-log register value.
         value: u64,
+    },
+    /// Required AMD-Vi extended feature bit (e.g., `EXT_FEATURES.IASup`) is unsupported.
+    UnsupportedAmdViFeature {
+        /// Missing feature name.
+        feature: &'static str,
+        /// Observed `EXT_FEATURES` register value.
+        ext_features: u64,
     },
     /// Post-boot mutation attempted on a [`LockedIommu`].
     IommuLocked,
@@ -1411,9 +1436,22 @@ pub fn validate_ivrs_against_map(
     ivrs: &IvrsSummary,
     map: &StaticPartitionMap,
 ) -> Result<(), IommuError> {
-    verify_swiotlb_disjoint(map)?;
+    let swiotlb = verify_swiotlb_disjoint(map)?;
     if ivrs.ivhds().is_empty() {
         return Err(IommuError::MissingIommuUnits);
+    }
+    let swiotlb_end = swiotlb.end().ok_or(IommuError::SwiotlbInvalid)?;
+    let pa_bits = ivrs.pa_size_bits();
+    if !(36..=57).contains(&pa_bits) || swiotlb_end > (1u64 << pa_bits) {
+        return Err(IommuError::UnsupportedAddressWidth {
+            width_bits: pa_bits,
+        });
+    }
+    let va_bits = ivrs.va_size_bits();
+    if !(36..=57).contains(&va_bits) || swiotlb_end > (1u64 << va_bits) {
+        return Err(IommuError::UnsupportedAddressWidth {
+            width_bits: va_bits,
+        });
     }
     for ivhd in ivrs.ivhds() {
         check_mmio_window_disjoint(map, ivhd.mmio_base, IVHD_REGISTER_SIZE)?;
@@ -1730,6 +1768,19 @@ fn verify_vtd_sl_tree(
 
         let is_leaf = level == 1 || ((level == 2 || level == 3) && (entry & VTD_SL_SUPERPAGE) != 0);
         if is_leaf {
+            let allowed = PHYS_ADDR_MASK_52
+                | VTD_SL_READ
+                | VTD_SL_WRITE
+                | if level == 2 || level == 3 {
+                    VTD_SL_SUPERPAGE
+                } else {
+                    0
+                };
+            if (entry & !allowed) != 0 {
+                return Err(
+                    ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into(),
+                );
+            }
             let hpa = entry & PHYS_ADDR_MASK_52;
             check_leaf_confinement(map, iova, hpa, span)?;
             leaves += 1;
@@ -1742,7 +1793,8 @@ fn verify_vtd_sl_tree(
                         len: span,
                     })?;
         } else {
-            if (entry & VTD_SL_SUPERPAGE) != 0 {
+            let allowed = PHYS_ADDR_MASK_52 | VTD_SL_READ | VTD_SL_WRITE;
+            if (entry & !allowed) != 0 {
                 return Err(
                     ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into(),
                 );
@@ -1787,7 +1839,7 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
     for bus in 0..VTD_ROOT_ENTRIES {
         let lo = mem.read_u64(tables.root_table_hpa, bus * 16)?;
         let hi = mem.read_u64(tables.root_table_hpa, bus * 16 + 8)?;
-        if (lo & VTD_ENTRY_PRESENT) == 0 || (lo & 0xFFE) != 0 || hi != 0 {
+        if (lo & VTD_ENTRY_PRESENT) == 0 || (lo & 0xFFE) != 0 || (lo >> 52) != 0 || hi != 0 {
             return Err(ConfinementViolation::InvalidRootEntry {
                 bus: bus as u8,
                 entry_lo: lo,
@@ -1804,7 +1856,10 @@ pub fn verify_vtd_confines_dma_to_swiotlb(
             for devfn in 0..VTD_CONTEXT_ENTRIES {
                 let clo = mem.read_u64(ctx_hpa, devfn * 16)?;
                 let chi = mem.read_u64(ctx_hpa, devfn * 16 + 8)?;
-                if (clo & VTD_ENTRY_PRESENT) == 0 || (clo & VTD_CTX_FPD) != 0 || (clo & 0xFF0) != 0
+                if (clo & VTD_ENTRY_PRESENT) == 0
+                    || (clo & VTD_CTX_FPD) != 0
+                    || (clo & 0xFF0) != 0
+                    || (clo >> 52) != 0
                 {
                     return Err(ConfinementViolation::InvalidContextEntry {
                         bus: bus as u8,
@@ -1967,6 +2022,9 @@ pub fn program_and_lock_vtd(
     if cap == 0 || cap == u64::MAX || ecap == u64::MAX {
         return Err(IommuError::InvalidVtdCapabilities { cap, ecap });
     }
+    if (cap & VTD_CAP_SLLPS_2M) == 0 {
+        return Err(IommuError::InvalidVtdCapabilities { cap, ecap });
+    }
     let sagaw = ((cap >> 8) & 0x1F) as u8;
     if (u64::from(sagaw) & tables.levels.sagaw_bit()) == 0 {
         return Err(IommuError::UnsupportedSagaw {
@@ -1988,6 +2046,32 @@ pub fn program_and_lock_vtd(
         return Err(IommuError::InvalidVtdCapabilities { cap, ecap });
     }
 
+    // Read GSTS and ensure TE and QIE are disabled before updating RTADDR_REG.TTM
+    // or issuing register-based CCMD/IOTLB invalidations (VT-d §11.4.4/§11.4.6/§11.4.8).
+    let mut gsts = bus
+        .read_u32(base + VTD_REG_GSTS)
+        .ok_or(IommuError::MmioReadFailed {
+            addr: base + VTD_REG_GSTS,
+        })?;
+    if (gsts & VTD_GSTS_TES) != 0 {
+        let cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) & !VTD_GCMD_TE;
+        bus.write_u32(base + VTD_REG_GCMD, cmd)
+            .map_err(|status| IommuError::MmioWriteFailed {
+                addr: base + VTD_REG_GCMD,
+                status,
+            })?;
+        gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_TES, false, max_polls)?;
+    }
+    if (gsts & VTD_GSTS_QIES) != 0 {
+        let cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) & !VTD_GCMD_QIE;
+        bus.write_u32(base + VTD_REG_GCMD, cmd)
+            .map_err(|status| IommuError::MmioWriteFailed {
+                addr: base + VTD_REG_GCMD,
+                status,
+            })?;
+        gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_QIES, false, max_polls)?;
+    }
+
     // Program Root Table Pointer (TTM = 0b00 legacy Root/Context mode).
     let rtaddr = tables.root_table_hpa & !VTD_RTADDR_TTM_MASK;
     bus.write_u64(base + VTD_REG_RTADDR, rtaddr)
@@ -1997,18 +2081,24 @@ pub fn program_and_lock_vtd(
         })?;
 
     // Latch Root Table Pointer with SRTP and wait for RTPS.
-    let gsts = bus
-        .read_u32(base + VTD_REG_GSTS)
-        .ok_or(IommuError::MmioReadFailed {
-            addr: base + VTD_REG_GSTS,
-        })?;
     let srtp_cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) | VTD_GCMD_SRTP;
     bus.write_u32(base + VTD_REG_GCMD, srtp_cmd)
         .map_err(|status| IommuError::MmioWriteFailed {
             addr: base + VTD_REG_GCMD,
             status,
         })?;
-    let gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_RTPS, true, max_polls)?;
+    let mut gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_RTPS, true, max_polls)?;
+
+    // Flush internal write buffers when CAP.RWBF == 1 (VT-d §11.4.4).
+    if (cap & VTD_CAP_RWBF) != 0 {
+        let wbf_cmd = (gsts & VTD_GSTS_PERSISTENT_MASK) | VTD_GCMD_WBF;
+        bus.write_u32(base + VTD_REG_GCMD, wbf_cmd)
+            .map_err(|status| IommuError::MmioWriteFailed {
+                addr: base + VTD_REG_GCMD,
+                status,
+            })?;
+        gsts = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_WBFS, false, max_polls)?;
+    }
 
     // Global context-cache invalidation.
     bus.write_u64(base + VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL)
@@ -2275,7 +2365,15 @@ fn verify_amdvi_v1_pt(
         }
         let shift = 12u32 + (u32::from(level) - 1) * 9;
         let iova = base_iova | ((idx as u64) << shift);
-        if (entry & AMDVI_PTE_PR) == 0 || (entry & (AMDVI_PTE_IR | AMDVI_PTE_IW)) == 0 {
+        let allowed = PHYS_ADDR_MASK_52
+            | AMDVI_PTE_PR
+            | AMDVI_PTE_NEXT_LEVEL_MASK
+            | AMDVI_PTE_IR
+            | AMDVI_PTE_IW;
+        if (entry & !allowed) != 0
+            || (entry & AMDVI_PTE_PR) == 0
+            || (entry & (AMDVI_PTE_IR | AMDVI_PTE_IW)) == 0
+        {
             return Err(ConfinementViolation::InvalidPageTableEntry { level, iova, entry }.into());
         }
         let next_level = (entry & AMDVI_PTE_NEXT_LEVEL_MASK) >> AMDVI_PTE_NEXT_LEVEL_SHIFT;
@@ -2345,8 +2443,10 @@ fn verify_amdvi_v1_pt(
 
 /// Independently walks the AMD-Vi Device Table and v1 I/O Page Table(s),
 /// verifying all table/ring frames lie inside private HV/PT memory (never
-/// `map.swiotlb`), every DTE enforces 4-level translation with `SysMgt=0` /
-/// `IntCtl=0`, and every present leaf maps strictly within `map.swiotlb`.
+/// `map.swiotlb`), every DTE matches exact clean translation words (`V=1, TV=1,
+/// Mode=4, IR=1, IW=1, DomainID`, `w2=0`, `w3=0` — rejecting ATS/`I`, `EX`,
+/// `IoCtl`, `GV`/`PPR`/`HAD`, `SysMgt`, `IntCtl`, `IV`, and pass-through bits),
+/// and every present leaf maps strictly within `map.swiotlb`.
 pub fn verify_amdvi_confines_dma_to_swiotlb(
     mem: &impl IommuTableMemory,
     tables: &AmdViStaticTables,
@@ -2371,6 +2471,7 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
     let mut verified_devices = 0usize;
     let mut total_leaves = 0usize;
     let mut first_mapped = None;
+    let expected_w1 = u64::from(tables.domain_id);
 
     for page in 0..tables.devtab_pages {
         let frame = tables.devtab_base_hpa + (page as u64) * PAGE_SIZE_U64;
@@ -2380,6 +2481,7 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
             let w0 = mem.read_u64(frame, off)?;
             let w1 = mem.read_u64(frame, off + 8)?;
             let w2 = mem.read_u64(frame, off + 16)?;
+            let w3 = mem.read_u64(frame, off + 24)?;
 
             if (w0 & AMDVI_DTE_V) == 0 {
                 return Err(ConfinementViolation::InvalidDte {
@@ -2410,6 +2512,20 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
                 }
                 .into());
             }
+            let pt_root = w0 & PHYS_ADDR_MASK_52;
+            let expected_w0 = pt_root
+                | AMDVI_DTE_V
+                | AMDVI_DTE_TV
+                | (AMDVI_DTE_MODE_4LEVEL << AMDVI_DTE_MODE_SHIFT)
+                | AMDVI_DTE_IR
+                | AMDVI_DTE_IW;
+            if w0 != expected_w0 {
+                return Err(ConfinementViolation::InvalidDte {
+                    device_id,
+                    reason: "unexpected w0 control/reserved bits",
+                }
+                .into());
+            }
             let sys_mgt = ((w1 & AMDVI_DTE_W1_SYSMGT_MASK) >> 40) as u8;
             let int_ctl = ((w2 & AMDVI_DTE_W2_INTCTL_MASK) >> 60) as u8;
             if sys_mgt != 0 || int_ctl != 0 || (w2 & AMDVI_DTE_W2_IV) != 0 {
@@ -2420,7 +2536,27 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
                 }
                 .into());
             }
-            let pt_root = w0 & PHYS_ADDR_MASK_52;
+            if w1 != expected_w1 {
+                return Err(ConfinementViolation::InvalidDte {
+                    device_id,
+                    reason: "unexpected w1 DomainID/bypass/reserved bits",
+                }
+                .into());
+            }
+            if w2 != 0 {
+                return Err(ConfinementViolation::InvalidDte {
+                    device_id,
+                    reason: "unexpected w2 interrupt/passthrough bits",
+                }
+                .into());
+            }
+            if w3 != 0 {
+                return Err(ConfinementViolation::InvalidDte {
+                    device_id,
+                    reason: "nonzero w3",
+                }
+                .into());
+            }
             if seen_pts.insert(pt_root) {
                 let (frames, leaves, mapped) =
                     verify_amdvi_v1_pt(mem, pt_root, map, &mut seen_frames)?;
@@ -2456,9 +2592,75 @@ pub fn verify_amdvi_confines_dma_to_swiotlb(
     })
 }
 
-/// Verifies `tables`, programs AMD-Vi Device Table Base, Command Buffer, and
-/// Event Log, issues `INVALIDATE_IOMMU_ALL` + `COMPLETION_WAIT`, enables
-/// `Control.IommuEn = 1`, checks status, and returns an immutable [`LockedIommu`].
+fn amdvi_check_health(bus: &impl IommuMmioBus, base: u64) -> Result<(), IommuError> {
+    let status = bus
+        .read_u64(base + AMDVI_REG_STATUS)
+        .ok_or(IommuError::MmioReadFailed {
+            addr: base + AMDVI_REG_STATUS,
+        })?;
+    if (status & (AMDVI_STATUS_EVENT_OVERFLOW | AMDVI_STATUS_EVENT_LOG_INT)) != 0
+        || (status & AMDVI_STATUS_CMD_BUF_RUN) == 0
+    {
+        return Err(IommuError::AmdViStatusError { value: status });
+    }
+    let evt_head =
+        bus.read_u64(base + AMDVI_REG_EVTLOG_HEAD)
+            .ok_or(IommuError::MmioReadFailed {
+                addr: base + AMDVI_REG_EVTLOG_HEAD,
+            })?;
+    let evt_tail =
+        bus.read_u64(base + AMDVI_REG_EVTLOG_TAIL)
+            .ok_or(IommuError::MmioReadFailed {
+                addr: base + AMDVI_REG_EVTLOG_TAIL,
+            })?;
+    if evt_head != evt_tail {
+        return Err(IommuError::AmdViStatusError { value: evt_tail });
+    }
+    Ok(())
+}
+
+fn amdvi_invalidate_all_and_wait(
+    mem: &mut impl IommuTableMemory,
+    bus: &mut impl IommuMmioBus,
+    base: u64,
+    cmdbuf_hpa: u64,
+    slot_offset: usize,
+    max_polls: u32,
+) -> Result<(), IommuError> {
+    let (inv_w0, inv_w1) = encode_amdvi_cmd_invalidate_iommu_all();
+    mem.write_u64(cmdbuf_hpa, slot_offset, inv_w0)?;
+    mem.write_u64(cmdbuf_hpa, slot_offset + 8, inv_w1)?;
+    let (cw_w0, cw_w1) = encode_amdvi_cmd_completion_wait(true);
+    mem.write_u64(cmdbuf_hpa, slot_offset + 16, cw_w0)?;
+    mem.write_u64(cmdbuf_hpa, slot_offset + 24, cw_w1)?;
+    let new_tail = (slot_offset + 32) as u64;
+    bus.write_u64(base + AMDVI_REG_CMDBUF_TAIL, new_tail)
+        .map_err(|status| IommuError::MmioWriteFailed {
+            addr: base + AMDVI_REG_CMDBUF_TAIL,
+            status,
+        })?;
+
+    let _ = poll_u64_mask(
+        bus,
+        base,
+        AMDVI_REG_STATUS,
+        AMDVI_STATUS_COM_WAIT_INT,
+        true,
+        max_polls,
+    )?;
+    // Acknowledge ComWaitInt (W1C).
+    bus.write_u64(base + AMDVI_REG_STATUS, AMDVI_STATUS_COM_WAIT_INT)
+        .map_err(|status| IommuError::MmioWriteFailed {
+            addr: base + AMDVI_REG_STATUS,
+            status,
+        })?;
+    Ok(())
+}
+
+/// Verifies `tables`, checks `EXT_FEATURES.IASup`, programs AMD-Vi Device Table
+/// Base, Command Buffer, and Event Log, issues `INVALIDATE_IOMMU_ALL` +
+/// `COMPLETION_WAIT` before and after enabling `Control.IommuEn = 1`, verifies
+/// event-log/command-buffer health, and returns an immutable [`LockedIommu`].
 pub fn program_and_lock_amdvi(
     mem: &mut impl IommuTableMemory,
     bus: &mut impl IommuMmioBus,
@@ -2470,6 +2672,19 @@ pub fn program_and_lock_amdvi(
     let report = verify_amdvi_confines_dma_to_swiotlb(mem, tables, map)?;
     let base = ivhd.mmio_base;
     check_mmio_window_disjoint(map, base, IVHD_REGISTER_SIZE)?;
+
+    // INVALIDATE_IOMMU_ALL (0x08) is optional and requires EXT_FEATURES.IASup (bit 5).
+    let ext_features =
+        bus.read_u64(base + AMDVI_REG_EXT_FEATURES)
+            .ok_or(IommuError::MmioReadFailed {
+                addr: base + AMDVI_REG_EXT_FEATURES,
+            })?;
+    if ext_features == u64::MAX || (ext_features & AMDVI_EXT_FEAT_IA_SUP) == 0 {
+        return Err(IommuError::UnsupportedAmdViFeature {
+            feature: "IASup",
+            ext_features,
+        });
+    }
 
     // Ensure IOMMU is quiescent before rewriting base registers.
     bus.write_u64(base + AMDVI_REG_CONTROL, 0)
@@ -2535,12 +2750,15 @@ pub fn program_and_lock_amdvi(
             status,
         })?;
 
-    // Clear stale ComWaitInt (W1C) and enable command buffer + event log before flushing caches.
-    bus.write_u64(base + AMDVI_REG_STATUS, AMDVI_STATUS_COM_WAIT_INT)
-        .map_err(|status| IommuError::MmioWriteFailed {
-            addr: base + AMDVI_REG_STATUS,
-            status,
-        })?;
+    // Clear stale W1C status bits and enable command buffer + event log before flushing caches.
+    bus.write_u64(
+        base + AMDVI_REG_STATUS,
+        AMDVI_STATUS_EVENT_OVERFLOW | AMDVI_STATUS_EVENT_LOG_INT | AMDVI_STATUS_COM_WAIT_INT,
+    )
+    .map_err(|status| IommuError::MmioWriteFailed {
+        addr: base + AMDVI_REG_STATUS,
+        status,
+    })?;
     bus.write_u64(
         base + AMDVI_REG_CONTROL,
         AMDVI_CTRL_EVENT_LOG_EN | AMDVI_CTRL_CMD_BUF_EN,
@@ -2550,35 +2768,11 @@ pub fn program_and_lock_amdvi(
         status,
     })?;
 
-    // Queue INVALIDATE_IOMMU_ALL (covers device table + page tables + IOTLB) + COMPLETION_WAIT.
-    let (inv_w0, inv_w1) = encode_amdvi_cmd_invalidate_iommu_all();
-    mem.write_u64(tables.cmdbuf_hpa, 0, inv_w0)?;
-    mem.write_u64(tables.cmdbuf_hpa, 8, inv_w1)?;
-    let (cw_w0, cw_w1) = encode_amdvi_cmd_completion_wait(true);
-    mem.write_u64(tables.cmdbuf_hpa, 16, cw_w0)?;
-    mem.write_u64(tables.cmdbuf_hpa, 24, cw_w1)?;
-    bus.write_u64(base + AMDVI_REG_CMDBUF_TAIL, 32)
-        .map_err(|status| IommuError::MmioWriteFailed {
-            addr: base + AMDVI_REG_CMDBUF_TAIL,
-            status,
-        })?;
+    // Pre-enable global invalidation + health check.
+    amdvi_invalidate_all_and_wait(mem, bus, base, tables.cmdbuf_hpa, 0, max_polls)?;
+    amdvi_check_health(bus, base)?;
 
-    let _ = poll_u64_mask(
-        bus,
-        base,
-        AMDVI_REG_STATUS,
-        AMDVI_STATUS_COM_WAIT_INT,
-        true,
-        max_polls,
-    )?;
-    // Acknowledge ComWaitInt (W1C).
-    bus.write_u64(base + AMDVI_REG_STATUS, AMDVI_STATUS_COM_WAIT_INT)
-        .map_err(|status| IommuError::MmioWriteFailed {
-            addr: base + AMDVI_REG_STATUS,
-            status,
-        })?;
-
-    // Enable IOMMU translation and verify control/status registers.
+    // Enable IOMMU translation and verify control readback.
     let enable_val = AMDVI_CTRL_IOMMU_EN | AMDVI_CTRL_EVENT_LOG_EN | AMDVI_CTRL_CMD_BUF_EN;
     bus.write_u64(base + AMDVI_REG_CONTROL, enable_val)
         .map_err(|status| IommuError::MmioWriteFailed {
@@ -2595,14 +2789,10 @@ pub fn program_and_lock_amdvi(
             value: ctrl_readback,
         });
     }
-    let status = bus
-        .read_u64(base + AMDVI_REG_STATUS)
-        .ok_or(IommuError::MmioReadFailed {
-            addr: base + AMDVI_REG_STATUS,
-        })?;
-    if (status & AMDVI_STATUS_EVENT_OVERFLOW) != 0 {
-        return Err(IommuError::AmdViStatusError { value: status });
-    }
+
+    // Post-enable invalidation flushes any stale entries cached across the enable edge.
+    amdvi_invalidate_all_and_wait(mem, bus, base, tables.cmdbuf_hpa, 32, max_polls)?;
+    amdvi_check_health(bus, base)?;
 
     Ok(LockedIommu {
         backend: IommuBackend::AmdVi,
@@ -2832,31 +3022,39 @@ mod tests {
         ecap: u64,
         gsts: u32,
         rtaddr: u64,
+        last_gcmd: u32,
+        wbf_writes: u32,
         ccmd_writes: u32,
         iotlb_writes: u32,
         stuck_rtps: bool,
+        stuck_wbfs: bool,
         stuck_ccmd: bool,
         stuck_iotlb: bool,
         stuck_tes: bool,
         iotlb_offset: u64,
+        events: Vec<&'static str>,
     }
 
     impl MockVtdBus {
         fn new(base: u64, sagaw: u64) -> Self {
-            // IRO = 0x10 -> 0x100, IOTLB_REG at 0x108.
+            // IRO = 0x10 -> 0x100, IOTLB_REG at 0x108; advertise 2 MiB SL superpages (SLLPS[0]).
             Self {
                 base,
-                cap: (sagaw << 8) | 0b010, // up to 256 domains
+                cap: VTD_CAP_SLLPS_2M | (sagaw << 8) | 0b010, // up to 256 domains
                 ecap: 0x10 << 8,
                 gsts: 0,
                 rtaddr: 0,
+                last_gcmd: 0,
+                wbf_writes: 0,
                 ccmd_writes: 0,
                 iotlb_writes: 0,
                 stuck_rtps: false,
+                stuck_wbfs: false,
                 stuck_ccmd: false,
                 stuck_iotlb: false,
                 stuck_tes: false,
                 iotlb_offset: 0x108,
+                events: Vec::new(),
             }
         }
     }
@@ -2874,11 +3072,31 @@ mod tests {
             let off = addr.checked_sub(self.base).ok_or(HvStatus::Einval)?;
             match off {
                 VTD_REG_GCMD => {
+                    self.last_gcmd = val;
+                    if (val & VTD_GCMD_TE) == 0 && (self.gsts & VTD_GSTS_TES) != 0 {
+                        self.gsts &= !VTD_GSTS_TES;
+                        self.events.push("disable_te");
+                    }
+                    if (val & VTD_GCMD_QIE) == 0 && (self.gsts & VTD_GSTS_QIES) != 0 {
+                        self.gsts &= !VTD_GSTS_QIES;
+                        self.events.push("disable_qie");
+                    }
                     if (val & VTD_GCMD_SRTP) != 0 && !self.stuck_rtps {
                         self.gsts |= VTD_GSTS_RTPS;
+                        self.events.push("srtp");
+                    }
+                    if (val & VTD_GCMD_WBF) != 0 {
+                        self.wbf_writes += 1;
+                        if self.stuck_wbfs {
+                            self.gsts |= VTD_GSTS_WBFS;
+                        } else {
+                            self.gsts &= !VTD_GSTS_WBFS;
+                        }
+                        self.events.push("wbf");
                     }
                     if (val & VTD_GCMD_TE) != 0 && !self.stuck_tes {
                         self.gsts |= VTD_GSTS_TES;
+                        self.events.push("enable_te");
                     }
                     Ok(())
                 }
@@ -2905,14 +3123,17 @@ mod tests {
             match off {
                 VTD_REG_RTADDR => {
                     self.rtaddr = val;
+                    self.events.push("rtaddr");
                     Ok(())
                 }
                 VTD_REG_CCMD => {
                     self.ccmd_writes += 1;
+                    self.events.push("ccmd");
                     Ok(())
                 }
                 o if o == self.iotlb_offset => {
                     self.iotlb_writes += 1;
+                    self.events.push("iotlb");
                     Ok(())
                 }
                 _ => Err(HvStatus::Einval),
@@ -2925,12 +3146,18 @@ mod tests {
         devtab: u64,
         cmdbuf: u64,
         evtlog: u64,
+        ext_features: u64,
         control: u64,
         status: u64,
         cmd_tail: u64,
+        evt_head: u64,
+        evt_tail: u64,
         stuck_wait: bool,
         drop_enable: bool,
         event_overflow: bool,
+        event_log_int: bool,
+        halt_cmdbuf: bool,
+        inject_event_tail: u64,
     }
 
     impl MockAmdViBus {
@@ -2940,12 +3167,18 @@ mod tests {
                 devtab: 0,
                 cmdbuf: 0,
                 evtlog: 0,
+                ext_features: AMDVI_EXT_FEAT_IA_SUP,
                 control: 0,
                 status: 0,
                 cmd_tail: 0,
+                evt_head: 0,
+                evt_tail: 0,
                 stuck_wait: false,
                 drop_enable: false,
                 event_overflow: false,
+                event_log_int: false,
+                halt_cmdbuf: false,
+                inject_event_tail: 0,
             }
         }
     }
@@ -2963,9 +3196,12 @@ mod tests {
                 AMDVI_REG_DEVTAB_BASE => Some(self.devtab),
                 AMDVI_REG_CMDBUF_BASE => Some(self.cmdbuf),
                 AMDVI_REG_EVTLOG_BASE => Some(self.evtlog),
+                AMDVI_REG_EXT_FEATURES => Some(self.ext_features),
                 AMDVI_REG_CONTROL => Some(self.control),
                 AMDVI_REG_STATUS => Some(self.status),
                 AMDVI_REG_CMDBUF_TAIL => Some(self.cmd_tail),
+                AMDVI_REG_EVTLOG_HEAD => Some(self.evt_head),
+                AMDVI_REG_EVTLOG_TAIL => Some(self.evt_tail),
                 _ => Some(0),
             }
         }
@@ -2975,14 +3211,27 @@ mod tests {
                 AMDVI_REG_DEVTAB_BASE => self.devtab = val,
                 AMDVI_REG_CMDBUF_BASE => self.cmdbuf = val,
                 AMDVI_REG_EVTLOG_BASE => self.evtlog = val,
+                AMDVI_REG_EVTLOG_HEAD => self.evt_head = val,
+                AMDVI_REG_EVTLOG_TAIL => self.evt_tail = val,
                 AMDVI_REG_CONTROL => {
                     self.control = if self.drop_enable {
                         val & !AMDVI_CTRL_IOMMU_EN
                     } else {
                         val
                     };
+                    if (val & AMDVI_CTRL_CMD_BUF_EN) != 0 && !self.halt_cmdbuf {
+                        self.status |= AMDVI_STATUS_CMD_BUF_RUN;
+                    } else {
+                        self.status &= !AMDVI_STATUS_CMD_BUF_RUN;
+                    }
                     if self.event_overflow && (val & AMDVI_CTRL_IOMMU_EN) != 0 {
                         self.status |= AMDVI_STATUS_EVENT_OVERFLOW;
+                    }
+                    if self.event_log_int && (val & AMDVI_CTRL_IOMMU_EN) != 0 {
+                        self.status |= AMDVI_STATUS_EVENT_LOG_INT;
+                    }
+                    if self.inject_event_tail != 0 && (val & AMDVI_CTRL_IOMMU_EN) != 0 {
+                        self.evt_tail = self.inject_event_tail;
                     }
                 }
                 AMDVI_REG_STATUS => {
@@ -3329,7 +3578,7 @@ mod tests {
         assert_eq!(locked.backend(), IommuBackend::AmdVi);
         assert_eq!(bus.devtab, tables.devtab_base_hpa | 3);
         assert_ne!(bus.control & AMDVI_CTRL_IOMMU_EN, 0);
-        assert_eq!(bus.cmd_tail, 32);
+        assert_eq!(bus.cmd_tail, 64);
         assert_eq!(locked.try_remap_page(0, 0), Err(IommuError::IommuLocked));
         assert_eq!(
             locked.try_disable_translation(),
@@ -3549,5 +3798,287 @@ mod tests {
             discover_ivrs(&reader_dup, 0x0800),
             Err(IommuError::DuplicateIvrsTable)
         );
+    }
+
+    #[test]
+    fn amdvi_verifier_rejects_dte_ats_ex_ioctl_nmipass_wrong_did_gv_and_nonzero_w3() {
+        let map = test_partition_map();
+        let ivrs = parse_ivrs(&build_ivrs(IVRS_TYPE_IVHD_11, 0xFEB0_0000, None)).unwrap();
+        let mut mem = MockIommuMem::new(map.pt_pool.hpa);
+        let tables = build_amdvi_static_tables(
+            &mut mem,
+            &map,
+            &ivrs,
+            AmdViBuildConfig {
+                devtab_pages: 1,
+                domain_id: 3,
+            },
+        )
+        .unwrap();
+        let base = tables.devtab_base_hpa;
+        let orig_w0 = mem.read_u64(base, 0).unwrap();
+        let orig_w1 = mem.read_u64(base, 8).unwrap();
+
+        // w0: GV=1 (nested guest translation, bit 55).
+        mem.write_u64(base, 0, orig_w0 | (1u64 << 55)).unwrap();
+        assert!(matches!(
+            verify_amdvi_confines_dma_to_swiotlb(&mem, &tables, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidDte { .. }
+            ))
+        ));
+        mem.write_u64(base, 0, orig_w0).unwrap();
+
+        // w1: I/ATS (bit 32), IoCtl (bits 36:35), EX (bit 39), wrong DomainID.
+        for bad_w1 in [
+            orig_w1 | (1u64 << 32),
+            orig_w1 | (1u64 << 35),
+            orig_w1 | (1u64 << 39),
+            9u64,
+        ] {
+            mem.write_u64(base, 8, bad_w1).unwrap();
+            assert!(matches!(
+                verify_amdvi_confines_dma_to_swiotlb(&mem, &tables, &map),
+                Err(IommuError::Confinement(
+                    ConfinementViolation::InvalidDte { .. }
+                ))
+            ));
+        }
+        mem.write_u64(base, 8, orig_w1).unwrap();
+
+        // w2: InitPass (bit 56), NMIPass (bit 58), Lint0Pass (bit 62).
+        for bad_w2 in [1u64 << 56, 1u64 << 58, 1u64 << 62] {
+            mem.write_u64(base, 16, bad_w2).unwrap();
+            assert!(matches!(
+                verify_amdvi_confines_dma_to_swiotlb(&mem, &tables, &map),
+                Err(IommuError::Confinement(
+                    ConfinementViolation::InvalidDte { .. }
+                ))
+            ));
+        }
+        mem.write_u64(base, 16, 0).unwrap();
+
+        // w3: nonzero.
+        mem.write_u64(base, 24, 1).unwrap();
+        assert!(matches!(
+            verify_amdvi_confines_dma_to_swiotlb(&mem, &tables, &map),
+            Err(IommuError::Confinement(ConfinementViolation::InvalidDte {
+                reason: "nonzero w3",
+                ..
+            }))
+        ));
+        mem.write_u64(base, 24, 0).unwrap();
+    }
+
+    #[test]
+    fn vtd_preconditions_sllps_qies_tes_rwbf_and_persistent_mask() {
+        assert_eq!(VTD_GSTS_PERSISTENT_MASK, 0x9680_0000);
+        let map = test_partition_map();
+        let dmar = parse_dmar(&build_dmar(None, 0xFED9_0000)).unwrap();
+        let mut mem = MockIommuMem::new(map.pt_pool.hpa);
+        let tables =
+            build_vtd_static_tables(&mut mem, &map, &dmar, VtdBuildConfig::default()).unwrap();
+
+        // Missing CAP.SLLPS[0] (2 MiB superpages) fails closed.
+        let mut no_sllps = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        no_sllps.cap &= !VTD_CAP_SLLPS_2M;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut no_sllps, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::InvalidVtdCapabilities { .. })
+        ));
+
+        // Active TE and QIE are disabled before RTADDR/SRTP/CCMD/IOTLB; RWBF triggers WBF.
+        let mut bus = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        bus.cap |= VTD_CAP_RWBF;
+        bus.gsts = VTD_GSTS_TES | VTD_GSTS_QIES | 0x007F_FFFF; // include RsvdZ bits 22:0
+        let locked =
+            program_and_lock_vtd(&mem, &mut bus, &dmar.drhds()[0], &tables, &map, 16).unwrap();
+        assert!(locked.is_locked());
+        assert_eq!(bus.wbf_writes, 1);
+        assert_eq!(bus.last_gcmd & 0x007F_FFFF, 0);
+        let idx_dis_te = bus.events.iter().position(|&e| e == "disable_te").unwrap();
+        let idx_dis_qie = bus.events.iter().position(|&e| e == "disable_qie").unwrap();
+        let idx_rtaddr = bus.events.iter().position(|&e| e == "rtaddr").unwrap();
+        let idx_wbf = bus.events.iter().position(|&e| e == "wbf").unwrap();
+        let idx_ccmd = bus.events.iter().position(|&e| e == "ccmd").unwrap();
+        let idx_en_te = bus.events.iter().position(|&e| e == "enable_te").unwrap();
+        assert!(idx_dis_te < idx_rtaddr);
+        assert!(idx_dis_qie < idx_ccmd);
+        assert!(idx_wbf < idx_ccmd);
+        assert!(idx_ccmd < idx_en_te);
+
+        // Stuck WBFS times out cleanly.
+        let mut stuck_wbf = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        stuck_wbf.cap |= VTD_CAP_RWBF;
+        stuck_wbf.stuck_wbfs = true;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut stuck_wbf, &dmar.drhds()[0], &tables, &map, 8),
+            Err(IommuError::MmioTimeout {
+                reg_offset: VTD_REG_GSTS,
+                expected_mask: 0x0800_0000,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn amdvi_iasup_event_log_cmdbuf_run_and_ivrs_width_checks() {
+        let map = test_partition_map();
+        let ivrs = parse_ivrs(&build_ivrs(IVRS_TYPE_IVHD_11, 0xFEB0_0000, None)).unwrap();
+        let mut mem = MockIommuMem::new(map.pt_pool.hpa);
+        let tables = build_amdvi_static_tables(
+            &mut mem,
+            &map,
+            &ivrs,
+            AmdViBuildConfig {
+                devtab_pages: 1,
+                domain_id: 1,
+            },
+        )
+        .unwrap();
+
+        // IASup == 0 fails closed before issuing INVALIDATE_IOMMU_ALL.
+        let mut no_iasup = MockAmdViBus::new(0xFEB0_0000);
+        no_iasup.ext_features = 0;
+        assert!(matches!(
+            program_and_lock_amdvi(&mut mem, &mut no_iasup, &ivrs.ivhds()[0], &tables, &map, 16),
+            Err(IommuError::UnsupportedAmdViFeature {
+                feature: "IASup",
+                ..
+            })
+        ));
+
+        // EventLogInt set -> rejected.
+        let mut evt_int = MockAmdViBus::new(0xFEB0_0000);
+        evt_int.event_log_int = true;
+        assert!(matches!(
+            program_and_lock_amdvi(&mut mem, &mut evt_int, &ivrs.ivhds()[0], &tables, &map, 16),
+            Err(IommuError::AmdViStatusError { .. })
+        ));
+
+        // EVTLOG_HEAD != EVTLOG_TAIL -> rejected.
+        let mut evt_tail = MockAmdViBus::new(0xFEB0_0000);
+        evt_tail.inject_event_tail = 16;
+        assert!(matches!(
+            program_and_lock_amdvi(&mut mem, &mut evt_tail, &ivrs.ivhds()[0], &tables, &map, 16),
+            Err(IommuError::AmdViStatusError { value: 16 })
+        ));
+
+        // CmdBufRun == 0 (halted command buffer) -> rejected.
+        let mut halted = MockAmdViBus::new(0xFEB0_0000);
+        halted.halt_cmdbuf = true;
+        assert!(matches!(
+            program_and_lock_amdvi(&mut mem, &mut halted, &ivrs.ivhds()[0], &tables, &map, 16),
+            Err(IommuError::AmdViStatusError { .. })
+        ));
+
+        // IVRS PASize/VASize narrower than swiotlb.end() -> rejected.
+        let mut narrow_pa = ivrs;
+        narrow_pa.iv_info = (20u32 << 8) | (47u32 << 15);
+        assert!(matches!(
+            validate_ivrs_against_map(&narrow_pa, &map),
+            Err(IommuError::UnsupportedAddressWidth { width_bits: 21 })
+        ));
+        let mut narrow_va = ivrs;
+        narrow_va.iv_info = (47u32 << 8) | (20u32 << 15);
+        assert!(matches!(
+            validate_ivrs_against_map(&narrow_va, &map),
+            Err(IommuError::UnsupportedAddressWidth { width_bits: 21 })
+        ));
+    }
+
+    #[test]
+    fn verifiers_reject_reserved_and_upper_bits_on_vtd_and_amdvi_entries() {
+        let map = test_partition_map();
+        let dmar = parse_dmar(&build_dmar(None, 0xFED9_0000)).unwrap();
+        let mut vtd_mem = MockIommuMem::new(map.pt_pool.hpa);
+        let vtd =
+            build_vtd_static_tables(&mut vtd_mem, &map, &dmar, VtdBuildConfig::default()).unwrap();
+
+        // VT-d Root Entry bit 52.
+        let orig_root = vtd_mem.read_u64(vtd.root_table_hpa, 0).unwrap();
+        vtd_mem
+            .write_u64(vtd.root_table_hpa, 0, orig_root | (1u64 << 52))
+            .unwrap();
+        assert!(matches!(
+            verify_vtd_confines_dma_to_swiotlb(&vtd_mem, &vtd, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidRootEntry { .. }
+            ))
+        ));
+        vtd_mem.write_u64(vtd.root_table_hpa, 0, orig_root).unwrap();
+
+        // VT-d Context Entry bit 52.
+        let orig_ctx = vtd_mem.read_u64(vtd.context_table_hpa, 0).unwrap();
+        vtd_mem
+            .write_u64(vtd.context_table_hpa, 0, orig_ctx | (1u64 << 52))
+            .unwrap();
+        assert!(matches!(
+            verify_vtd_confines_dma_to_swiotlb(&vtd_mem, &vtd, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidContextEntry { .. }
+            ))
+        ));
+        vtd_mem
+            .write_u64(vtd.context_table_hpa, 0, orig_ctx)
+            .unwrap();
+
+        // VT-d SL intermediate bit 52.
+        let orig_pml4 = vtd_mem.read_u64(vtd.sl_root_hpa, 0).unwrap();
+        vtd_mem
+            .write_u64(vtd.sl_root_hpa, 0, orig_pml4 | (1u64 << 52))
+            .unwrap();
+        assert!(matches!(
+            verify_vtd_confines_dma_to_swiotlb(&vtd_mem, &vtd, &map),
+            Err(IommuError::Confinement(
+                ConfinementViolation::InvalidPageTableEntry { .. }
+            ))
+        ));
+        vtd_mem.write_u64(vtd.sl_root_hpa, 0, orig_pml4).unwrap();
+
+        // VT-d SL leaf SNP (bit 11), TM (bit 62), reserved (bit 63).
+        let pdpt = orig_pml4 & PHYS_ADDR_MASK_52;
+        let pd = vtd_mem.read_u64(pdpt, 0).unwrap() & PHYS_ADDR_MASK_52;
+        let pd_idx = ((map.swiotlb.base >> 21) & INDEX_MASK) as usize;
+        let orig_leaf = vtd_mem.read_u64(pd, pd_idx * 8).unwrap();
+        for bad_bit in [1u64 << 11, 1u64 << 62, 1u64 << 63] {
+            vtd_mem
+                .write_u64(pd, pd_idx * 8, orig_leaf | bad_bit)
+                .unwrap();
+            assert!(matches!(
+                verify_vtd_confines_dma_to_swiotlb(&vtd_mem, &vtd, &map),
+                Err(IommuError::Confinement(
+                    ConfinementViolation::InvalidPageTableEntry { .. }
+                ))
+            ));
+        }
+        vtd_mem.write_u64(pd, pd_idx * 8, orig_leaf).unwrap();
+
+        // AMD-Vi v1 PT entry FC/U (bit 52), reserved (bit 63), bit 2.
+        let ivrs = parse_ivrs(&build_ivrs(IVRS_TYPE_IVHD_11, 0xFEB0_0000, None)).unwrap();
+        let mut amd_mem = MockIommuMem::new(map.pt_pool.hpa);
+        let amd = build_amdvi_static_tables(
+            &mut amd_mem,
+            &map,
+            &ivrs,
+            AmdViBuildConfig {
+                devtab_pages: 1,
+                domain_id: 1,
+            },
+        )
+        .unwrap();
+        let orig_l4 = amd_mem.read_u64(amd.io_pt_root_hpa, 0).unwrap();
+        for bad_bit in [1u64 << 2, 1u64 << 52, 1u64 << 63] {
+            amd_mem
+                .write_u64(amd.io_pt_root_hpa, 0, orig_l4 | bad_bit)
+                .unwrap();
+            assert!(matches!(
+                verify_amdvi_confines_dma_to_swiotlb(&amd_mem, &amd, &map),
+                Err(IommuError::Confinement(
+                    ConfinementViolation::InvalidPageTableEntry { .. }
+                ))
+            ));
+        }
+        amd_mem.write_u64(amd.io_pt_root_hpa, 0, orig_l4).unwrap();
     }
 }
