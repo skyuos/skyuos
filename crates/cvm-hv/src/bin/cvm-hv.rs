@@ -2060,11 +2060,22 @@ mod boot {
         );
 
         // Exercise L0_SWIOTLB-confined split virtqueue + private-RAM segment rejection.
-        let mut vq = SplitVirtqueue::init_in_swiotlb(svc.arena_mut(), 4, &mut bounce_mem)
+        // Keep vq_arena in static storage to avoid placing it on the boot stack.
+        struct StaticArenaSlot(UnsafeCell<cvm_hv::bounce_io::BounceArena>);
+        // Safety: accessed exclusively by core 0 during boot smoke test.
+        unsafe impl Sync for StaticArenaSlot {}
+        static CORE0_VQ_ARENA: StaticArenaSlot =
+            StaticArenaSlot(UnsafeCell::new(cvm_hv::bounce_io::BounceArena::empty()));
+        // Safety: core 0 owns CORE0_VQ_ARENA exclusively.
+        let vq_arena = unsafe { &mut *CORE0_VQ_ARENA.0.get() };
+        vq_arena
+            .init_from_partition_map(&map)
+            .expect("init vq arena");
+        let mut vq = SplitVirtqueue::init_in_swiotlb(vq_arena, 4, &mut bounce_mem)
             .expect("init split virtqueue");
         assert!(matches!(
             vq.push_chain(
-                svc.arena(),
+                vq_arena,
                 &[VirtqSegment {
                     hpa: map.p0_slice().unwrap().hpa.base,
                     len: 512,
@@ -2074,13 +2085,12 @@ mod boot {
             ),
             Err(BounceIoError::AddressOutsideSwiotlb { .. })
         ));
-        let data = svc
-            .arena_mut()
+        let data = vq_arena
             .alloc_extent(512, &mut bounce_mem)
             .expect("alloc vq data extent");
         let head = vq
             .push_chain(
-                svc.arena(),
+                vq_arena,
                 &[VirtqSegment {
                     hpa: data.hpa,
                     len: 512,
@@ -2089,7 +2099,7 @@ mod boot {
                 &mut bounce_mem,
             )
             .expect("push confined chain");
-        let used_base = vq.ring_extent().swiotlb_offset() + PAGE_SIZE as usize;
+        let used_base = vq.ring_extent().swiotlb_offset() + vq.layout().used_offset;
         let mut elem = [0u8; VIRTQ_USED_ELEM_LEN];
         elem[0..4].copy_from_slice(&u32::from(head).to_le_bytes());
         elem[4..8].copy_from_slice(&512u32.to_le_bytes());
@@ -2108,11 +2118,13 @@ mod boot {
         let popped = vq.pop_used(&bounce_mem).expect("pop used").expect("some");
         assert_eq!(popped.head_desc, head);
         assert_eq!(popped.bytes_written, 512);
-        svc.arena_mut()
+        vq_arena
             .free_extent(data, &mut bounce_mem)
             .expect("free data extent");
-        vq.release_ring(svc.arena_mut(), &mut bounce_mem)
+        vq.quarantine_ring(vq_arena, 0).expect("quarantine ring");
+        vq.release_ring(vq_arena, &mut bounce_mem)
             .expect("release ring");
+        assert_eq!(vq_arena.used_frames(), 0);
         assert_eq!(svc.arena().used_frames(), 0);
     }
 
