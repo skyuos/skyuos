@@ -10,3 +10,6 @@ test-util = []
 [dependencies]
 hv-abi = { path = "../hv-abi" }
 frame-api = { path = "../frame-api" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
