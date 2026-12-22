@@ -486,6 +486,11 @@ pub enum SnpError {
     InvalidAdvanceRip { next_rip: u64 },
     /// Hardware MSR access failed (e.g., `#GP` in mock/unsupported environment).
     MsrFault { msr: u32 },
+    /// `#VC` frame `CS` privilege level disagreed with `from_user` flag (or
+    /// `from_user` was not `0` or `1`).
+    OriginMismatch { cs: u64, from_user: u64 },
+    /// `SnpPageStateEntry` carried nonzero `cur_page` or reserved bits `63:57`.
+    InvalidPscEntry { entry: u64 },
 }
 
 impl From<PartitionMapError> for SnpError {
@@ -501,7 +506,8 @@ impl From<SnpError> for HvStatus {
             | SnpError::DisallowedMsr { is_user: true, .. }
             | SnpError::SharedRangeOutsideSwiotlb { .. }
             | SnpError::GhcbGpaOutsideSwiotlb { .. }
-            | SnpError::MmioAddressOutOfAllowlist { .. } => Self::Eperm,
+            | SnpError::MmioAddressOutOfAllowlist { .. }
+            | SnpError::OriginMismatch { .. } => Self::Eperm,
             SnpError::PvalidateInvalidInput { .. }
             | SnpError::PvalidateUnaligned { .. }
             | SnpError::GhcbGpaNotAligned { .. }
@@ -510,6 +516,7 @@ impl From<SnpError> for HvStatus {
             | SnpError::InvalidMmioWidth { .. }
             | SnpError::UnalignedMmioAddress { .. }
             | SnpError::PscTooManyEntries { .. }
+            | SnpError::InvalidPscEntry { .. }
             | SnpError::InvalidCoreId { .. }
             | SnpError::InvalidVcVector { .. }
             | SnpError::InvalidAdvanceRip { .. }
@@ -1518,8 +1525,12 @@ pub fn submit_psc_batch<O: SnpHardwareOps>(
     }
     verify_shared_range_in_swiotlb(HpaRange::new(ghcb_gpa, PAGE_SIZE), map)?;
 
-    // Validate every entry targets L0_SWIOTLB before sending anything to L0.
+    // Validate every entry targets L0_SWIOTLB with valid encoding and alignment
+    // before sending anything to L0.
     for entry in entries {
+        if entry.cur_page() != 0 || (entry.0 >> 57) != 0 {
+            return Err(SnpError::InvalidPscEntry { entry: entry.0 });
+        }
         let Some(op) = entry.op() else {
             return Err(SnpError::SharedRangeEmptyOrOverflow {
                 base: entry.gfn() << 12,
@@ -1529,6 +1540,12 @@ pub fn submit_psc_batch<O: SnpHardwareOps>(
         let _ = op;
         let entry_gpa = entry.gfn() << 12;
         let entry_len = entry.page_size().byte_len();
+        if (entry_gpa & (entry_len - 1)) != 0 {
+            return Err(SnpError::SharedRangeNotPageAligned {
+                base: entry_gpa,
+                len: entry_len,
+            });
+        }
         verify_shared_range_in_swiotlb(HpaRange::new(entry_gpa, entry_len), map)?;
     }
 
@@ -1646,10 +1663,11 @@ pub fn transition_range_to_shared<O: SnpHardwareOps>(
 
 /// Revokes a shared `L0_SWIOTLB` range back to `Private`:
 /// 1. Enforces [`verify_shared_range_in_swiotlb`].
-/// 2. Zeroizes the range **before** revoking sharing (prevents adopting stale
-///    hypervisor-controlled bytes as private memory).
-/// 3. Submits batched `SVM_VMGEXIT_PSC(Private)` entries.
-/// 4. Re-validates the range private via `PVALIDATE(validate = true)`.
+/// 2. Submits batched `SVM_VMGEXIT_PSC(Private)` entries (removes L0 access).
+/// 3. Re-validates the range private via `PVALIDATE(validate = true)`.
+/// 4. Zeroizes the range **after** `PVALIDATE(true)` so ciphertext garbage from
+///    the shared-to-private transition is cleared without exposing concurrent
+///    L0 writes.
 pub fn transition_range_to_private<O: SnpHardwareOps>(
     range: HpaRange,
     ghcb_gpa: u64,
@@ -1660,14 +1678,15 @@ pub fn transition_range_to_private<O: SnpHardwareOps>(
     verify_shared_range_in_swiotlb(range, map)?;
     verify_shared_range_in_swiotlb(HpaRange::new(ghcb_gpa, PAGE_SIZE), map)?;
 
+    send_psc_range(range, PscOp::Private, ghcb_gpa, map, ops)?;
+    let summary = pvalidate_range_inner(range, true, max_ops, ops)?;
     if ops.zeroize_range(range).is_err() {
         return Err(SnpError::ZeroizeFailed {
             base: range.base,
             len: range.len,
         });
     }
-    send_psc_range(range, PscOp::Private, ghcb_gpa, map, ops)?;
-    pvalidate_range_inner(range, true, max_ops, ops)
+    Ok(summary)
 }
 
 /// Strict `CPUID` leaf allowlist permitted to exit to L0 via `#VC`.
@@ -2146,29 +2165,53 @@ pub fn handle_vc_exception<O: SnpHardwareOps>(
     }
     verify_shared_range_in_swiotlb(HpaRange::new(core_state.ghcb_gpa, PAGE_SIZE), ctx.map)?;
 
-    let origin = if ExceptionOrigin::from_cs(frame.cs).is_user() && frame.from_user == 1 {
-        ExceptionOrigin::User
-    } else {
-        ExceptionOrigin::Supervisor
-    };
+    if frame.from_user != 0 && frame.from_user != 1 {
+        return Err(SnpError::OriginMismatch {
+            cs: frame.cs,
+            from_user: frame.from_user,
+        });
+    }
+    let origin = ExceptionOrigin::from_cs(frame.cs);
+    if origin.is_user() != (frame.from_user == 1) {
+        return Err(SnpError::OriginMismatch {
+            cs: frame.cs,
+            from_user: frame.from_user,
+        });
+    }
     let is_user = origin.is_user();
+
+    // Validate exit code, instruction encoding, and return RIP strictly before
+    // issuing any VMGEXIT or mutating saved GPRs.
+    let pre_insn_len = match frame.error_code {
+        SVM_EXIT_CPUID => {
+            if insn_bytes.len() < 2 || insn_bytes[0] != 0x0F || insn_bytes[1] != 0xA2 {
+                return Err(SnpError::UnsupportedInstructionEncoding {
+                    exit_code: SVM_EXIT_CPUID,
+                });
+            }
+            2usize
+        }
+        SVM_EXIT_IOIO => decode_ioio_insn(insn_bytes)?.3,
+        SVM_EXIT_MSR => decode_msr_insn(insn_bytes)?.1,
+        other => {
+            return Err(SnpError::DisallowedExitCode { exit_code: other });
+        }
+    };
+    let next_rip = frame
+        .rip
+        .checked_add(pre_insn_len as u64)
+        .ok_or(SnpError::InvalidAdvanceRip { next_rip: u64::MAX })?;
+    if validate_advance_rip(origin, next_rip).is_err() {
+        return Err(SnpError::InvalidAdvanceRip { next_rip });
+    }
 
     let insn_len = match frame.error_code {
         SVM_EXIT_CPUID => handle_vc_cpuid(insn_bytes, gprs, core_state, ops)?,
         SVM_EXIT_IOIO => handle_vc_ioio(insn_bytes, is_user, gprs, ops)?,
         SVM_EXIT_MSR => handle_vc_msr(insn_bytes, is_user, gprs, ops)?,
-        other => {
-            return Err(SnpError::DisallowedExitCode { exit_code: other });
-        }
+        _ => unreachable!(),
     };
-
-    let next_rip = frame
-        .rip
-        .checked_add(insn_len as u64)
-        .ok_or(SnpError::InvalidAdvanceRip { next_rip: u64::MAX })?;
-    if validate_advance_rip(origin, next_rip).is_err() {
-        return Err(SnpError::InvalidAdvanceRip { next_rip });
-    }
+    debug_assert_eq!(insn_len, pre_insn_len);
     Ok(next_rip)
 }
 
@@ -2282,12 +2325,17 @@ impl SnpHardwareOps for BareMetalSnpOps {
     }
 
     fn vmgexit_msr(&mut self, req: u64) -> Result<u64, SnpError> {
-        // Safety: executes GHCB MSR protocol VMGEXIT (F3 0F 01 D9) and reads
-        // back the hypervisor response from MSR_AMD64_SEV_ES_GHCB.
+        // Safety: saves the registered GHCB GPA, executes the GHCB MSR
+        // protocol VMGEXIT (F3 0F 01 D9), reads the response, and restores the
+        // previous MSR_AMD64_SEV_ES_GHCB value so subsequent GHCB-page exits
+        // continue using the registered page.
         unsafe {
+            let saved_ghcb = crate::syscall::rdmsr(MSR_AMD64_SEV_ES_GHCB);
             crate::syscall::wrmsr(MSR_AMD64_SEV_ES_GHCB, req);
             core::arch::asm!(".byte 0xf3, 0x0f, 0x01, 0xd9", options(nostack));
-            Ok(crate::syscall::rdmsr(MSR_AMD64_SEV_ES_GHCB))
+            let resp = crate::syscall::rdmsr(MSR_AMD64_SEV_ES_GHCB);
+            crate::syscall::wrmsr(MSR_AMD64_SEV_ES_GHCB, saved_ghcb);
+            Ok(resp)
         }
     }
 
@@ -2477,6 +2525,13 @@ mod tests {
         map
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockOp {
+        Pvalidate(bool),
+        Psc(u64),
+        Zeroize,
+    }
+
     struct MockSnpOps {
         amd_vendor: bool,
         max_ext: u32,
@@ -2500,6 +2555,8 @@ mod tests {
         zeroize_count: usize,
         fail_zeroize: bool,
         vmgexit_count: usize,
+        op_log: [Option<MockOp>; 16],
+        op_log_len: usize,
     }
 
     impl MockSnpOps {
@@ -2527,7 +2584,21 @@ mod tests {
                 zeroize_count: 0,
                 fail_zeroize: false,
                 vmgexit_count: 0,
+                op_log: [None; 16],
+                op_log_len: 0,
             }
+        }
+
+        fn push_op(&mut self, op: MockOp) {
+            if self.op_log_len < self.op_log.len() {
+                self.op_log[self.op_log_len] = Some(op);
+                self.op_log_len += 1;
+            }
+        }
+
+        fn clear_op_log(&mut self) {
+            self.op_log = [None; 16];
+            self.op_log_len = 0;
         }
 
         fn set_snap_valid(snap: &mut GhcbResponseSnapshot, offset: usize) {
@@ -2596,9 +2667,10 @@ mod tests {
             &mut self,
             gpa: u64,
             size: PvalidatePageSize,
-            _validate: bool,
+            validate: bool,
         ) -> PvalidateHwResult {
             self.pvalidate_calls += 1;
+            self.push_op(MockOp::Pvalidate(validate));
             if self.fail_input_at_gpa == Some(gpa) {
                 return PvalidateHwResult {
                     error_code: PVALIDATE_FAIL_INPUT,
@@ -2642,6 +2714,11 @@ mod tests {
 
         fn vmgexit_ghcb(&mut self) -> Result<(), SnpError> {
             self.vmgexit_count += 1;
+            if let Some(req) = self.ghcb_req {
+                if req.sw_exit_code == SVM_VMGEXIT_PSC {
+                    self.push_op(MockOp::Psc(req.sw_exit_code));
+                }
+            }
             Ok(())
         }
 
@@ -2655,6 +2732,7 @@ mod tests {
         }
 
         fn zeroize_range(&mut self, range: HpaRange) -> Result<(), SnpError> {
+            self.push_op(MockOp::Zeroize);
             if self.fail_zeroize {
                 return Err(SnpError::ZeroizeFailed {
                     base: range.base,
@@ -2868,7 +2946,7 @@ mod tests {
         ops.msr_resp = GHCB_GPA | GHCB_MSR_SNP_GPA_REGISTER_RESP;
         assert_eq!(register_ghcb_gpa(&mut ops, GHCB_GPA, &map), Ok(()));
 
-        // Private -> Shared and Shared -> Private inside L0_SWIOTLB succeed and zeroize first.
+        // Private -> Shared inside L0_SWIOTLB: zeroize -> PVALIDATE(false) -> PSC(Shared).
         let target = HpaRange::new(SWIOTLB_BASE + 0x2000, 2 * PAGE_SIZE);
         let hdr = SnpPageStateHeader {
             cur_entry: 2,
@@ -2876,16 +2954,27 @@ mod tests {
             reserved: 0,
         };
         ops.ghcb_snap.shared_head = hdr.to_le_bytes();
+        ops.clear_op_log();
         let count = transition_range_to_shared(target, GHCB_GPA, &map, &mut ops)
             .expect("share inside swiotlb succeeds");
         assert_eq!(count, 2);
         assert_eq!(ops.zeroize_count, 1);
         assert_eq!(ops.zeroized_ranges[0], Some(target));
         assert_eq!(ops.ghcb_zeroized, 1);
+        assert_eq!(
+            &ops.op_log[..ops.op_log_len],
+            &[
+                Some(MockOp::Zeroize),
+                Some(MockOp::Pvalidate(false)),
+                Some(MockOp::Pvalidate(false)),
+                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
+            ]
+        );
 
-        // Revocation fails closed if zeroize fails (never re-validates stale bytes).
+        // Revocation runs PSC(Private) -> PVALIDATE(true) -> zeroize, and fails
+        // closed if the final zeroize fails after L0 loses access.
         ops.fail_zeroize = true;
-        let prev_vmgexits = ops.vmgexit_count;
+        ops.clear_op_log();
         assert_eq!(
             transition_range_to_private(target, GHCB_GPA, &map, MAX_PVALIDATE_OPS, &mut ops),
             Err(SnpError::ZeroizeFailed {
@@ -2893,14 +2982,146 @@ mod tests {
                 len: target.len,
             })
         );
-        assert_eq!(ops.vmgexit_count, prev_vmgexits);
+        assert_eq!(
+            &ops.op_log[..ops.op_log_len],
+            &[
+                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
+                Some(MockOp::Pvalidate(true)),
+                Some(MockOp::Pvalidate(true)),
+                Some(MockOp::Zeroize),
+            ]
+        );
 
         ops.fail_zeroize = false;
+        ops.clear_op_log();
         let rev_sum =
             transition_range_to_private(target, GHCB_GPA, &map, MAX_PVALIDATE_OPS, &mut ops)
                 .expect("revoke inside swiotlb succeeds");
         assert_eq!(rev_sum.pages_4k, 2);
         assert_eq!(rev_sum.validated_bytes, 2 * PAGE_SIZE);
+        assert_eq!(
+            &ops.op_log[..ops.op_log_len],
+            &[
+                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
+                Some(MockOp::Pvalidate(true)),
+                Some(MockOp::Pvalidate(true)),
+                Some(MockOp::Zeroize),
+            ]
+        );
+    }
+
+    #[test]
+    fn psc_entry_validation_and_vc_origin_and_pre_rip_checks() {
+        let map = test_map();
+        let mut ops = MockSnpOps::active_snp();
+
+        // Unaligned 2 MiB PSC entry inside L0_SWIOTLB must fail with zero VMGEXITs.
+        let unaligned_2m_gpa = SWIOTLB_BASE + PAGE_SIZE;
+        let unaligned_2m = SnpPageStateEntry(
+            ((unaligned_2m_gpa >> 12) << 12)
+                | ((PscOp::Shared as u64) << 52)
+                | ((PvalidatePageSize::Size2M as u64) << 56),
+        );
+        assert_eq!(
+            submit_psc_batch(&[unaligned_2m], GHCB_GPA, &map, &mut ops),
+            Err(SnpError::SharedRangeNotPageAligned {
+                base: unaligned_2m_gpa,
+                len: LARGE_PAGE_SIZE,
+            })
+        );
+        assert_eq!(ops.vmgexit_count, 0);
+
+        // Nonzero cur_page must be rejected.
+        let valid_4k = SnpPageStateEntry::new(
+            SWIOTLB_BASE + 0x2000,
+            PscOp::Shared,
+            PvalidatePageSize::Size4K,
+        )
+        .unwrap();
+        let bad_cur_page = SnpPageStateEntry(valid_4k.0 | 1);
+        assert_eq!(
+            submit_psc_batch(&[bad_cur_page], GHCB_GPA, &map, &mut ops),
+            Err(SnpError::InvalidPscEntry {
+                entry: bad_cur_page.0,
+            })
+        );
+        assert_eq!(ops.vmgexit_count, 0);
+
+        // Nonzero reserved bits [63:57] must be rejected.
+        let bad_reserved = SnpPageStateEntry(valid_4k.0 | (1u64 << 57));
+        assert_eq!(
+            submit_psc_batch(&[bad_reserved], GHCB_GPA, &map, &mut ops),
+            Err(SnpError::InvalidPscEntry {
+                entry: bad_reserved.0,
+            })
+        );
+        assert_eq!(ops.vmgexit_count, 0);
+
+        // #VC origin mismatch checks (CS vs from_user) and non-binary from_user.
+        let allowlist = MmioAllowlist::empty();
+        let ctx = VcContext {
+            map: &map,
+            mmio_allowlist: &allowlist,
+        };
+        let mut core_state = VcCoreState::new(0);
+        core_state.configure(GHCB_GPA, TEST_CBIT);
+        let mut gprs = SavedExceptionGprs {
+            rax: 0x1234,
+            ..SavedExceptionGprs::default()
+        };
+
+        for (cs, from_user) in [
+            (u64::from(USER_CODE64_SELECTOR), 0),
+            (u64::from(HV_CODE64_SELECTOR), 1),
+            (u64::from(HV_CODE64_SELECTOR), 2),
+        ] {
+            let mut frame = ExceptionFrame {
+                vector: VEC_VC as u64,
+                error_code: SVM_EXIT_CPUID,
+                rip: 0x40_1000,
+                cs,
+                from_user,
+                ..ExceptionFrame::default()
+            };
+            assert_eq!(
+                handle_vc_exception(
+                    &mut frame,
+                    &mut gprs,
+                    &[0x0F, 0xA2],
+                    &core_state,
+                    &ctx,
+                    &mut ops
+                ),
+                Err(SnpError::OriginMismatch { cs, from_user })
+            );
+            assert_eq!(ops.vmgexit_count, 0);
+        }
+
+        // Invalid next_rip must fail BEFORE executing VMGEXIT or mutating GPRs.
+        let mut bad_rip_frame = ExceptionFrame {
+            vector: VEC_VC as u64,
+            error_code: SVM_EXIT_CPUID,
+            rip: hv_abi::USER_VA_LIMIT - 1,
+            cs: u64::from(USER_CODE64_SELECTOR),
+            from_user: 1,
+            ..ExceptionFrame::default()
+        };
+        let orig_rax = gprs.rax;
+        assert_eq!(
+            handle_vc_exception(
+                &mut bad_rip_frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut ops
+            ),
+            Err(SnpError::InvalidAdvanceRip {
+                next_rip: hv_abi::USER_VA_LIMIT + 1,
+            })
+        );
+        assert_eq!(ops.vmgexit_count, 0);
+        assert_eq!(gprs.rax, orig_rax);
     }
 
     #[test]
