@@ -1372,6 +1372,7 @@ impl<D: BlockIo> SnapFs<D> {
         name: &[u8],
         kind: DirEntryKind,
         meta: CreateAttrs,
+        expected_handle: Option<ObjHandle>,
     ) -> Result<ObjHandle, FsError> {
         validate_component(name)?;
 
@@ -1391,17 +1392,38 @@ impl<D: BlockIo> SnapFs<D> {
             return Err(FsError::AlreadyExists);
         }
 
-        let target = self
-            .pool
-            .alloc_object(
-                &mut self.io,
-                kind.to_object_type(),
-                meta.mode,
-                meta.uid,
-                meta.gid,
-                meta.now_ns,
-            )
-            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        let target = match expected_handle {
+            None => self
+                .pool
+                .alloc_object(
+                    &mut self.io,
+                    kind.to_object_type(),
+                    meta.mode,
+                    meta.uid,
+                    meta.gid,
+                    meta.now_ns,
+                )
+                .map_err(|e| self.latch_if_io(FsError::from(e)))?,
+            Some(expected) => self
+                .pool
+                .alloc_object_at(
+                    &mut self.io,
+                    expected,
+                    kind.to_object_type(),
+                    meta.mode,
+                    meta.uid,
+                    meta.gid,
+                    meta.now_ns,
+                )
+                .map_err(|e| {
+                    let fs_err = FsError::from(e);
+                    if fs_err.is_io_error() {
+                        self.latch_if_io(fs_err)
+                    } else {
+                        FsError::InvalidArgument
+                    }
+                })?,
+        };
 
         if kind == DirEntryKind::Directory {
             let mut dir_dnode = self.read_checked_mut(target)?;
@@ -1440,7 +1462,7 @@ impl<D: BlockIo> SnapFs<D> {
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
         self.run_atomic(|this| {
-            let target = this.create_entry_inner(parent, name, kind, meta)?;
+            let target = this.create_entry_inner(parent, name, kind, meta, None)?;
             this.record_intent_op(IntentOp::Create {
                 parent,
                 name: name.to_vec(),
@@ -1761,7 +1783,8 @@ impl<D: BlockIo> SnapFs<D> {
                 } else {
                     DirEntryKind::FileData
                 };
-                let created = self.create_entry_inner(parent, &name, kind, meta)?;
+                let created =
+                    self.create_entry_inner(parent, &name, kind, meta, Some(expected_handle))?;
                 if created != expected_handle {
                     return Err(FsError::InvalidArgument);
                 }
@@ -3376,5 +3399,48 @@ mod tests {
         let rr4 = rec4.lookup_path(b"/r4").unwrap().handle;
         let n4 = rec4.read(rr4, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n4], b"after-full");
+    }
+
+    #[test]
+    fn fs30_intent_log_create_replay_honors_expected_handle() {
+        // Exact 7-op repro from Fable review 7930852809:
+        // create a, b, c -> unlink a -> sync -> unlink c -> create d -> fsync(d) -> crash -> open.
+        let layout = test_layout();
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let a = fs.create(root, b"a", file_meta(10)).unwrap();
+        let b = fs.create(root, b"b", file_meta(11)).unwrap();
+        let c = fs.create(root, b"c", file_meta(12)).unwrap();
+        assert_eq!((a.id.get(), b.id.get(), c.id.get()), (2, 3, 4));
+        fs.write(b, 0, b"keep-b", 13).unwrap();
+
+        fs.unlink(root, b"a", 14).unwrap();
+        fs.sync(15).unwrap();
+
+        fs.unlink(root, b"c", 16).unwrap();
+        let d = fs.create(root, b"d", file_meta(17)).unwrap();
+        assert_eq!(d.id, a.id, "live allocator reuses lowest freed slot (id 2)");
+        fs.write(d, 0, b"hello-d", 18).unwrap();
+        let res = fs.fsync(d, 19).unwrap();
+        assert!(
+            !res.wrote_uberblock,
+            "repro relies on intent-log append without checkpoint"
+        );
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 32, false)
+            .expect("volume must mount cleanly after replaying Create with expected_handle")
+            .expect("valid uberblock");
+
+        let rb = reopened.lookup_at(root, b"b").unwrap().handle;
+        let rd = reopened.lookup_at(root, b"d").unwrap().handle;
+        assert_eq!(rb, b);
+        assert_eq!(rd, d);
+        let mut buf = [0u8; 32];
+        let nb = reopened.read(rb, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..nb], b"keep-b");
+        let nd = reopened.read(rd, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..nd], b"hello-d");
     }
 }
