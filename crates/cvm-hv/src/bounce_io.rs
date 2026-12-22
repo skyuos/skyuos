@@ -916,17 +916,33 @@ impl BounceArena {
 
     /// Zeroizes and releases a `Quarantined` extent **after** upstream DMA
     /// quiesce has been confirmed.
+    ///
+    /// If `mem.zero_swiotlb` fails, the extent stays strictly `Quarantined`
+    /// (with `owner_device` intact) so `has_quarantined_for_device` and
+    /// `BounceIoService::reonline_device` continue blocking reuse.
     pub fn release_quarantined<B: BounceMem + ?Sized>(
         &mut self,
         extent: BounceExtent,
         mem: &mut B,
     ) -> Result<(), BounceIoError> {
-        self.transition(
-            extent,
-            BounceSlotState::Quarantined,
-            BounceSlotState::Allocated,
-        )?;
-        self.free_extent(extent, mem)
+        let entry = self.entry_checked(extent)?;
+        if entry.state != BounceSlotState::Quarantined {
+            return Err(BounceIoError::InvalidExtentState { state: entry.state });
+        }
+        let offset = (entry.start_frame as usize) * (SWIOTLB_FRAME_SIZE as usize);
+        let reserved_bytes = (entry.frame_count as usize) * (SWIOTLB_FRAME_SIZE as usize);
+
+        // Mandatory wipe BEFORE clearing bitmap or leaving Quarantined state.
+        mem.zero_swiotlb(offset, reserved_bytes)?;
+
+        self.set_bitmap_range(
+            entry.start_frame as usize,
+            entry.frame_count as usize,
+            false,
+        );
+        self.used_frames -= entry.frame_count as usize;
+        self.extents[usize::from(extent.index)] = ExtentEntry::EMPTY;
+        Ok(())
     }
 
     /// Mandatory zeroize-on-free: wipes every byte of an `Allocated` extent
@@ -1209,7 +1225,20 @@ pub struct InFlightBounceEntry {
     pub vq_head: Option<u16>,
 }
 
+/// Register write width for an upstream Virtio doorbell notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtioNotifyWidth {
+    /// 16-bit little-endian doorbell write (Virtio-PCI modern §4.1.4.4).
+    U16,
+    /// 32-bit little-endian doorbell write (Virtio-MMIO v2 §4.2.2 `QueueNotify`).
+    U32,
+}
+
 /// Attached upstream virtio queue + doorbell coordinates for a registered device.
+///
+/// **Single-queue note:** This transport currently initializes and attaches
+/// queue `0` only. Multi-queue `virtio-net` (`rxq = 0`, `txq = 1` per Virtio 1.2
+/// §5.1.2) is left for follow-up work.
 pub struct VirtioDeviceTransport {
     /// Device kind (`Blk` or `Net`).
     pub kind: UpstreamDeviceKind,
@@ -1217,6 +1246,8 @@ pub struct VirtioDeviceTransport {
     pub queue: SplitVirtqueue,
     /// Validated physical doorbell register address (`QUEUE_NOTIFY` or `notify_cfg`).
     pub notify_addr: u64,
+    /// Register access width for `notify_addr`.
+    pub notify_width: VirtioNotifyWidth,
     /// Validated physical device status register address.
     pub status_addr: u64,
 }
@@ -1384,6 +1415,88 @@ impl BounceIoService {
         Ok(())
     }
 
+    fn precheck_device_slot(&self, device_id: u16) -> Result<(), BounceIoError> {
+        if self
+            .devices
+            .iter()
+            .flatten()
+            .any(|d| d.device_id == device_id)
+        {
+            return Err(BounceIoError::InvalidDevice { device_id });
+        }
+        if !self.devices.iter().any(|s| s.is_none()) {
+            return Err(BounceIoError::InvalidDevice { device_id });
+        }
+        Ok(())
+    }
+
+    fn finish_attach<M, B>(
+        &mut self,
+        device_id: u16,
+        capacity_sectors: u64,
+        dev: InitializedVirtioDevice,
+        bus: &mut M,
+        bounce_mem: &mut B,
+    ) -> Result<(), BounceIoError>
+    where
+        M: MmioBus + ?Sized,
+        B: BounceMem + ?Sized,
+    {
+        let entry = UpstreamDeviceEntry {
+            device_id,
+            kind: dev.kind,
+            capacity_sectors: if dev.kind == UpstreamDeviceKind::Blk {
+                capacity_sectors
+            } else {
+                0
+            },
+            negotiated_features: dev.negotiated_features,
+            online: true,
+        };
+        if let Err(err) = self.register_device(entry) {
+            cleanup_failed_virtio_transport(
+                &mut self.arena,
+                bounce_mem,
+                bus,
+                dev.transport.status_addr,
+                dev.transport.notify_width,
+                dev.transport.queue,
+                Some(device_id),
+            );
+            return Err(err);
+        }
+        let Some(slot_idx) = self.device_slot(device_id) else {
+            cleanup_failed_virtio_transport(
+                &mut self.arena,
+                bounce_mem,
+                bus,
+                dev.transport.status_addr,
+                dev.transport.notify_width,
+                dev.transport.queue,
+                Some(device_id),
+            );
+            return Err(BounceIoError::InvalidDevice { device_id });
+        };
+        if let Err(err) = self
+            .arena
+            .set_owner_device(dev.transport.queue.ring_extent(), device_id)
+        {
+            self.devices[slot_idx] = None;
+            cleanup_failed_virtio_transport(
+                &mut self.arena,
+                bounce_mem,
+                bus,
+                dev.transport.status_addr,
+                dev.transport.notify_width,
+                dev.transport.queue,
+                Some(device_id),
+            );
+            return Err(err);
+        }
+        self.transports[slot_idx] = Some(dev.transport);
+        Ok(())
+    }
+
     /// Initializes and attaches a `virtio-mmio` v2 device (reset -> features ->
     /// `FEATURES_OK` -> `L0_SWIOTLB` split virtqueue -> `DRIVER_OK`).
     #[allow(clippy::too_many_arguments)]
@@ -1402,6 +1515,7 @@ impl BounceIoService {
         M: MmioBus + ?Sized,
         B: BounceMem + ?Sized,
     {
+        self.precheck_device_slot(device_id)?;
         let mut forbidden = [HpaRange::new(0, 0); 3 + MAX_PARTITIONS];
         let n = collect_forbidden_mmio_ranges(map, &mut forbidden);
         let dev = init_virtio_mmio_device(
@@ -1413,24 +1527,7 @@ impl BounceIoService {
             queue_size,
             &forbidden[..n],
         )?;
-        self.register_device(UpstreamDeviceEntry {
-            device_id,
-            kind: dev.kind,
-            capacity_sectors: if dev.kind == UpstreamDeviceKind::Blk {
-                capacity_sectors
-            } else {
-                0
-            },
-            negotiated_features: dev.negotiated_features,
-            online: true,
-        })?;
-        let slot_idx = self
-            .device_slot(device_id)
-            .ok_or(BounceIoError::InvalidDevice { device_id })?;
-        self.arena
-            .set_owner_device(dev.transport.queue.ring_extent(), device_id)?;
-        self.transports[slot_idx] = Some(dev.transport);
-        Ok(())
+        self.finish_attach(device_id, capacity_sectors, dev, bus, bounce_mem)
     }
 
     /// Initializes and attaches a modern `virtio-pci` device.
@@ -1452,6 +1549,7 @@ impl BounceIoService {
         M: MmioBus + ?Sized,
         B: BounceMem + ?Sized,
     {
+        self.precheck_device_slot(device_id)?;
         let mut forbidden = [HpaRange::new(0, 0); 3 + MAX_PARTITIONS];
         let n = collect_forbidden_mmio_ranges(map, &mut forbidden);
         let dev = init_virtio_pci_device(
@@ -1464,24 +1562,7 @@ impl BounceIoService {
             queue_size,
             &forbidden[..n],
         )?;
-        self.register_device(UpstreamDeviceEntry {
-            device_id,
-            kind: dev.kind,
-            capacity_sectors: if dev.kind == UpstreamDeviceKind::Blk {
-                capacity_sectors
-            } else {
-                0
-            },
-            negotiated_features: dev.negotiated_features,
-            online: true,
-        })?;
-        let slot_idx = self
-            .device_slot(device_id)
-            .ok_or(BounceIoError::InvalidDevice { device_id })?;
-        self.arena
-            .set_owner_device(dev.transport.queue.ring_extent(), device_id)?;
-        self.transports[slot_idx] = Some(dev.transport);
-        Ok(())
+        self.finish_attach(device_id, capacity_sectors, dev, bus, bounce_mem)
     }
 
     /// Brings a previously aborted device back online strictly **after** all of
@@ -1682,7 +1763,14 @@ impl BounceIoService {
 
     /// Handles `P0Call::BounceIoSubmit { desc_gpa, count }` end-to-end: frames
     /// `virtio-blk` / `virtio-net` descriptor chains in `L0_SWIOTLB`, pushes
-    /// them to the device's [`SplitVirtqueue`], and rings the MMIO doorbell.
+    /// them to the device's [`SplitVirtqueue`], and rings the MMIO doorbell
+    /// (`write_u16` for Virtio-PCI, `write_u32` for Virtio-MMIO).
+    ///
+    /// **Doorbell-failure semantics:** If the doorbell write returns an error,
+    /// the descriptor chain has already been published to `avail.ring` and
+    /// remains tracked in `in_flight` (with its bounce extents kept `InFlight`
+    /// so no DMA UAF or leak can occur). Callers should poll or call
+    /// [`Self::abort_device`] before reusing `req_id` or the buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_bounce_io_submit_with_bus<P, B, M>(
         &mut self,
@@ -2041,13 +2129,49 @@ impl BounceIoService {
                         }
                     };
                     vq_head = Some(head);
-                    if let Some(b) = bus.as_deref_mut() {
-                        let notify_addr = self.transports[dev_slot].as_ref().unwrap().notify_addr;
-                        let _ = b.write_u32(notify_addr, 0);
+                    let notify_res = if let Some(b) = bus.as_deref_mut() {
+                        let tr = self.transports[dev_slot].as_ref().unwrap();
+                        match tr.notify_width {
+                            VirtioNotifyWidth::U16 => b.write_u16(tr.notify_addr, 0),
+                            VirtioNotifyWidth::U32 => b.write_u32(tr.notify_addr, 0),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    // Transition all owned extents to InFlight and record the entry
+                    // BEFORE propagating any doorbell error: `avail.idx` is already
+                    // published, so a polling device may execute this chain even if
+                    // the notify write failed. Keeping it tracked prevents UAF/leaks.
+                    if let Some(hdr) = hdr_extent {
+                        let _ = self.arena.mark_in_flight(hdr);
                     }
+                    if let Some(st) = status_extent {
+                        let _ = self.arena.mark_in_flight(st);
+                    }
+                    if let Some(ext) = extent {
+                        let _ = self.arena.mark_in_flight(ext);
+                    }
+                    self.in_flight[slot_idx] = Some(InFlightBounceEntry {
+                        req_id: desc.req_id,
+                        device_id: desc.device_id,
+                        op,
+                        direction,
+                        p0_buf_gpa: desc.buf_gpa,
+                        len,
+                        lba: desc.lba,
+                        extent,
+                        hdr_extent,
+                        status_extent,
+                        vq_head,
+                    });
+                    if let Err(err) = notify_res {
+                        return Err(BounceIoError::MemIo(err));
+                    }
+                    accepted += 1;
+                    continue;
                 }
 
-                // Transition all owned extents to InFlight (unreachable to fail since we hold them Allocated).
+                // Transport-less path: transition owned extents to InFlight and record.
                 if let Some(hdr) = hdr_extent {
                     let _ = self.arena.mark_in_flight(hdr);
                 }
@@ -2596,13 +2720,21 @@ pub const fn negotiate_upstream_blk_features(offered: u64) -> Result<u64, Bounce
     Ok(VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH)
 }
 
-/// Negotiates upstream `virtio-net` features (requiring `VIRTIO_F_VERSION_1`
-/// and optionally retaining `VIRTIO_NET_F_CSUM` and `VIRTIO_NET_F_HOST_TSO4`).
+/// Negotiates upstream `virtio-net` features (requiring `VIRTIO_F_VERSION_1`,
+/// retaining `VIRTIO_NET_F_CSUM` when offered, and gating
+/// `VIRTIO_NET_F_HOST_TSO4` on `VIRTIO_NET_F_CSUM` per Virtio 1.2 §5.1.3.1).
 pub const fn negotiate_upstream_net_features(offered: u64) -> Result<u64, BounceIoError> {
     if (offered & VIRTIO_F_VERSION_1) == 0 {
         return Err(BounceIoError::MissingVersion1Feature);
     }
-    Ok((offered & (VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4)) | VIRTIO_F_VERSION_1)
+    let mut features = VIRTIO_F_VERSION_1;
+    if (offered & VIRTIO_NET_F_CSUM) != 0 {
+        features |= VIRTIO_NET_F_CSUM;
+        if (offered & VIRTIO_NET_F_HOST_TSO4) != 0 {
+            features |= VIRTIO_NET_F_HOST_TSO4;
+        }
+    }
+    Ok(features)
 }
 
 /// Encodes a 16-byte little-endian `virtio_blk_req` header.
@@ -2819,7 +2951,8 @@ pub fn discover_virtio_pci_device<C: PciConfigSpace + ?Sized>(
         if cap_ptr < PCI_CAP_MIN_OFFSET || !cap_ptr.is_multiple_of(4) {
             return Err(BounceIoError::MalformedPciCapability);
         }
-        if (cap_ptr as usize) + 16 > 256 {
+        // Standard PCI capability header is 2 bytes (cap_id, next_ptr).
+        if (cap_ptr as usize) + 2 > 256 {
             return Err(BounceIoError::MalformedPciCapability);
         }
         let word = (cap_ptr as usize) / 64;
@@ -2838,6 +2971,9 @@ pub fn discover_virtio_pci_device<C: PciConfigSpace + ?Sized>(
             .ok_or(BounceIoError::MalformedPciCapability)?;
 
         if cap_id == PCI_CAP_ID_VENDOR_SPECIFIC {
+            if (off as usize) + 5 > 256 {
+                return Err(BounceIoError::MalformedPciCapability);
+            }
             let cap_len = cfg
                 .read_u8(bdf, off + 2)
                 .ok_or(BounceIoError::MalformedPciCapability)?;
@@ -3012,6 +3148,42 @@ pub fn probe_virtio_mmio_device<B: MmioBus + ?Sized>(
     })
 }
 
+fn cleanup_failed_virtio_transport<M, B>(
+    arena: &mut BounceArena,
+    bounce_mem: &mut B,
+    bus: &mut M,
+    status_addr: u64,
+    notify_width: VirtioNotifyWidth,
+    mut queue: SplitVirtqueue,
+    owner_device: Option<u16>,
+) where
+    M: MmioBus + ?Sized,
+    B: BounceMem + ?Sized,
+{
+    let reset_confirmed = match notify_width {
+        VirtioNotifyWidth::U16 => {
+            bus.write_u8(status_addr, VIRTIO_STATUS_RESET).is_ok()
+                && bus.read_u8(status_addr) == Some(0)
+        }
+        VirtioNotifyWidth::U32 => {
+            bus.write_u32(status_addr, u32::from(VIRTIO_STATUS_RESET))
+                .is_ok()
+                && bus.read_u32(status_addr) == Some(0)
+        }
+    };
+    let ring = queue.ring_extent();
+    let quarantined = if let Some(dev_id) = owner_device {
+        queue.quarantine_ring(arena, dev_id).is_ok()
+    } else {
+        arena.quarantine(ring).is_ok()
+    };
+    // Only release & zeroize if hardware confirmed reset (DMA quiesced).
+    // Otherwise leave the ring strictly Quarantined so it cannot be reused.
+    if reset_confirmed && quarantined {
+        let _ = queue.release_ring(arena, bounce_mem);
+    }
+}
+
 /// Performs the full Virtio 1.2 §3.1.1 initialization sequence for a
 /// `virtio-mmio` v2 device and binds queue `0` strictly inside `L0_SWIOTLB`.
 pub fn init_virtio_mmio_device<M, B>(
@@ -3091,27 +3263,41 @@ where
     let desc = queue.desc_hpa();
     let avail = queue.avail_hpa();
     let used = queue.used_hpa();
-    bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_NUM, u32::from(queue_size))?;
-    bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_DESC_LOW, desc as u32)?;
-    bus.write_u32(
-        base_addr + VIRTIO_MMIO_REG_QUEUE_DESC_HIGH,
-        (desc >> 32) as u32,
-    )?;
-    bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_AVAIL_LOW, avail as u32)?;
-    bus.write_u32(
-        base_addr + VIRTIO_MMIO_REG_QUEUE_AVAIL_HIGH,
-        (avail >> 32) as u32,
-    )?;
-    bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_USED_LOW, used as u32)?;
-    bus.write_u32(
-        base_addr + VIRTIO_MMIO_REG_QUEUE_USED_HIGH,
-        (used >> 32) as u32,
-    )?;
-    bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_READY, 1)?;
-
-    // 6. DRIVER_OK.
-    status |= u32::from(VIRTIO_STATUS_DRIVER_OK);
-    bus.write_u32(status_addr, status)?;
+    let prog_res = (|| -> Result<(), BounceIoError> {
+        bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_NUM, u32::from(queue_size))?;
+        bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_DESC_LOW, desc as u32)?;
+        bus.write_u32(
+            base_addr + VIRTIO_MMIO_REG_QUEUE_DESC_HIGH,
+            (desc >> 32) as u32,
+        )?;
+        bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_AVAIL_LOW, avail as u32)?;
+        bus.write_u32(
+            base_addr + VIRTIO_MMIO_REG_QUEUE_AVAIL_HIGH,
+            (avail >> 32) as u32,
+        )?;
+        bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_USED_LOW, used as u32)?;
+        bus.write_u32(
+            base_addr + VIRTIO_MMIO_REG_QUEUE_USED_HIGH,
+            (used >> 32) as u32,
+        )?;
+        bus.write_u32(base_addr + VIRTIO_MMIO_REG_QUEUE_READY, 1)?;
+        // 6. DRIVER_OK.
+        status |= u32::from(VIRTIO_STATUS_DRIVER_OK);
+        bus.write_u32(status_addr, status)?;
+        Ok(())
+    })();
+    if let Err(err) = prog_res {
+        cleanup_failed_virtio_transport(
+            arena,
+            bounce_mem,
+            bus,
+            status_addr,
+            VirtioNotifyWidth::U32,
+            queue,
+            None,
+        );
+        return Err(err);
+    }
 
     Ok(InitializedVirtioDevice {
         kind: discovered.kind,
@@ -3120,6 +3306,7 @@ where
             kind: discovered.kind,
             queue,
             notify_addr: base_addr + VIRTIO_MMIO_REG_QUEUE_NOTIFY,
+            notify_width: VirtioNotifyWidth::U32,
             status_addr,
         },
     })
@@ -3202,7 +3389,7 @@ where
         return Err(BounceIoError::DeviceInitFailed);
     }
 
-    // 5. Select queue 0, validate size & notify offset bounds, program HPAs.
+    // 5. Select queue 0, validate size & notify offset bounds/alignment, program HPAs.
     bus.write_u16(cc + VIRTIO_PCI_COMMON_Q_SELECT, 0)?;
     let q_max = bus
         .read_u16(cc + VIRTIO_PCI_COMMON_Q_SIZE)
@@ -3234,23 +3421,42 @@ where
             .ok_or(BounceIoError::InvalidPciBar {
                 bar: notify_cfg.bar,
             })?;
+    if !notify_addr.is_multiple_of(2) {
+        return Err(BounceIoError::InvalidPciBar {
+            bar: notify_cfg.bar,
+        });
+    }
 
     let queue = SplitVirtqueue::init_in_swiotlb(arena, queue_size, bounce_mem)?;
     let desc = queue.desc_hpa();
     let avail = queue.avail_hpa();
     let used = queue.used_hpa();
-    bus.write_u16(cc + VIRTIO_PCI_COMMON_Q_SIZE, queue_size)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_DESCLO, desc as u32)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_DESCHI, (desc >> 32) as u32)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_AVAILLO, avail as u32)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_AVAILHI, (avail >> 32) as u32)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_USEDLO, used as u32)?;
-    bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_USEDHI, (used >> 32) as u32)?;
-    bus.write_u16(cc + VIRTIO_PCI_COMMON_Q_ENABLE, 1)?;
-
-    // 6. DRIVER_OK.
-    status |= VIRTIO_STATUS_DRIVER_OK;
-    bus.write_u8(status_addr, status)?;
+    let prog_res = (|| -> Result<(), BounceIoError> {
+        bus.write_u16(cc + VIRTIO_PCI_COMMON_Q_SIZE, queue_size)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_DESCLO, desc as u32)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_DESCHI, (desc >> 32) as u32)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_AVAILLO, avail as u32)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_AVAILHI, (avail >> 32) as u32)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_USEDLO, used as u32)?;
+        bus.write_u32(cc + VIRTIO_PCI_COMMON_Q_USEDHI, (used >> 32) as u32)?;
+        bus.write_u16(cc + VIRTIO_PCI_COMMON_Q_ENABLE, 1)?;
+        // 6. DRIVER_OK.
+        status |= VIRTIO_STATUS_DRIVER_OK;
+        bus.write_u8(status_addr, status)?;
+        Ok(())
+    })();
+    if let Err(err) = prog_res {
+        cleanup_failed_virtio_transport(
+            arena,
+            bounce_mem,
+            bus,
+            status_addr,
+            VirtioNotifyWidth::U16,
+            queue,
+            None,
+        );
+        return Err(err);
+    }
 
     Ok(InitializedVirtioDevice {
         kind: discovered.kind,
@@ -3259,6 +3465,7 @@ where
             kind: discovered.kind,
             queue,
             notify_addr,
+            notify_width: VirtioNotifyWidth::U16,
             status_addr,
         },
     })
@@ -4109,6 +4316,7 @@ mod tests {
     struct MockVirtioPciBus {
         common_base: u64,
         notify_base: u64,
+        notify_len: u64,
         offered: u64,
         dfsel: u32,
         gfsel: u32,
@@ -4117,6 +4325,7 @@ mod tests {
         q_enable: u16,
         q_noff: u16,
         last_notify_addr: Option<u64>,
+        fail_notify: bool,
     }
 
     impl MmioBus for MockVirtioPciBus {
@@ -4139,6 +4348,13 @@ mod tests {
             }
         }
         fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), HvStatus> {
+            if addr >= self.notify_base && addr + 2 <= self.notify_base + self.notify_len {
+                if self.fail_notify {
+                    return Err(HvStatus::Eio);
+                }
+                self.last_notify_addr = Some(addr);
+                return Ok(());
+            }
             match addr.checked_sub(self.common_base).ok_or(HvStatus::Einval)? {
                 VIRTIO_PCI_COMMON_Q_SELECT => Ok(()),
                 VIRTIO_PCI_COMMON_Q_SIZE => {
@@ -4163,10 +4379,6 @@ mod tests {
             }
         }
         fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), HvStatus> {
-            if addr >= self.notify_base && addr < self.notify_base + 0x100 {
-                self.last_notify_addr = Some(addr);
-                return Ok(());
-            }
             match addr.checked_sub(self.common_base).ok_or(HvStatus::Einval)? {
                 VIRTIO_PCI_COMMON_DFSELECT => self.dfsel = val,
                 VIRTIO_PCI_COMMON_GFSELECT => self.gfsel = val,
@@ -4403,6 +4615,7 @@ mod tests {
         let mut bus = MockVirtioPciBus {
             common_base: 0xFE00_0000,
             notify_base: 0xFE00_1000,
+            notify_len: 0x100,
             offered: VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4,
             dfsel: 0,
             gfsel: 0,
@@ -4411,6 +4624,7 @@ mod tests {
             q_enable: 0,
             q_noff: 3,
             last_notify_addr: None,
+            fail_notify: false,
         };
         svc.attach_virtio_pci_device(2, 0, 8, &pci, bdf, &bars, &map, &mut bus, &mut bounce_mem)
             .unwrap();
@@ -4489,17 +4703,21 @@ mod tests {
                 state: BounceSlotState::InFlight
             })
         ));
-        arena.quarantine(ext).unwrap();
+        arena.quarantine_for_device(ext, 7).unwrap();
         assert_eq!(arena.quarantined_extent_count(), 1);
         mem.fail_zero = true;
         assert_eq!(
             arena.release_quarantined(ext, &mut mem),
             Err(BounceIoError::MemIo(HvStatus::Eio))
         );
-        assert_eq!(arena.extent_state(ext), Some(BounceSlotState::Allocated));
+        // Failed wipe MUST keep extent Quarantined (with owner_device intact).
+        assert_eq!(arena.extent_state(ext), Some(BounceSlotState::Quarantined));
+        assert!(arena.has_quarantined_for_device(7));
+        assert_eq!(arena.used_frames(), 2);
 
         mem.fail_zero = false;
-        arena.free_extent(ext, &mut mem).unwrap();
+        arena.release_quarantined(ext, &mut mem).unwrap();
+        assert!(!arena.has_quarantined_for_device(7));
         assert!(mem.data[..8192].iter().all(|&b| b == 0));
 
         // Stale-handle generation check: reallocating same slot rejects old handle.
@@ -4916,5 +5134,243 @@ mod tests {
             )
             .expect("handled");
         assert_eq!(res, HypercallResult::with_outputs(HvStatus::Ok, 1, 0, 0));
+    }
+
+    #[test]
+    fn init_and_attach_error_cleanup_releases_or_quarantines_ring() {
+        let map = test_map();
+        let mut svc = BounceIoService::new(&map, P0_RODATA_END).unwrap();
+        let mut bounce_mem = MemBuf::new(0);
+
+        struct FailingMmio {
+            inner: MockVirtioMmio,
+            fail_ready: bool,
+            fail_reset_after_ready: bool,
+            saw_ready_fail: bool,
+        }
+        impl MmioBus for FailingMmio {
+            fn read_u32(&self, addr: u64) -> Option<u32> {
+                if self.fail_reset_after_ready
+                    && self.saw_ready_fail
+                    && addr == self.inner.base + VIRTIO_MMIO_REG_STATUS
+                {
+                    return Some(1); // refuse to confirm reset
+                }
+                self.inner.read_u32(addr)
+            }
+            fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), HvStatus> {
+                if self.fail_ready && addr == self.inner.base + VIRTIO_MMIO_REG_QUEUE_READY {
+                    self.saw_ready_fail = true;
+                    return Err(HvStatus::Eio);
+                }
+                self.inner.write_u32(addr, val)
+            }
+        }
+
+        // Case 1: QUEUE_READY fails, reset confirmed -> ring zeroized & freed.
+        let mut mmio_ok_reset = FailingMmio {
+            inner: MockVirtioMmio::new(
+                0xFE10_0000,
+                u32::from(VIRTIO_DEVICE_ID_BLK),
+                VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH,
+            ),
+            fail_ready: true,
+            fail_reset_after_ready: false,
+            saw_ready_fail: false,
+        };
+        let mut forbidden = [HpaRange::new(0, 0); 3 + MAX_PARTITIONS];
+        let n = collect_forbidden_mmio_ranges(&map, &mut forbidden);
+        assert_eq!(
+            init_virtio_mmio_device(
+                &mut mmio_ok_reset,
+                svc.arena_mut(),
+                &mut bounce_mem,
+                0xFE10_0000,
+                0x1000,
+                8,
+                &forbidden[..n],
+            )
+            .err(),
+            Some(BounceIoError::MemIo(HvStatus::Eio))
+        );
+        assert_eq!(mmio_ok_reset.inner.status, 0);
+        assert_eq!(svc.arena().used_frames(), 0);
+
+        // Case 2: QUEUE_READY fails, reset NOT confirmed -> ring stays Quarantined.
+        let mut mmio_bad_reset = FailingMmio {
+            inner: MockVirtioMmio::new(
+                0xFE10_0000,
+                u32::from(VIRTIO_DEVICE_ID_BLK),
+                VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH,
+            ),
+            fail_ready: true,
+            fail_reset_after_ready: true,
+            saw_ready_fail: false,
+        };
+        assert_eq!(
+            init_virtio_mmio_device(
+                &mut mmio_bad_reset,
+                svc.arena_mut(),
+                &mut bounce_mem,
+                0xFE10_0000,
+                0x1000,
+                8,
+                &forbidden[..n],
+            )
+            .err(),
+            Some(BounceIoError::MemIo(HvStatus::Eio))
+        );
+        assert_eq!(svc.arena().quarantined_extent_count(), 1);
+        assert_eq!(svc.arena().used_frames(), 2);
+
+        // Case 3: attach_virtio_mmio_device with capacity_sectors == 0 fails register_device
+        //         and resets + releases ring cleanly.
+        let mut mmio_clean = MockVirtioMmio::new(
+            0xFE10_0000,
+            u32::from(VIRTIO_DEVICE_ID_BLK),
+            VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH,
+        );
+        assert_eq!(
+            svc.attach_virtio_mmio_device(
+                5,
+                0, // invalid capacity for Blk
+                8,
+                0xFE10_0000,
+                0x1000,
+                &map,
+                &mut mmio_clean,
+                &mut bounce_mem,
+            ),
+            Err(BounceIoError::InvalidDevice { device_id: 5 })
+        );
+        assert_eq!(mmio_clean.status, 0);
+        assert_eq!(svc.arena().used_frames(), 2); // only case 2's quarantined ring remains
+    }
+
+    #[test]
+    fn virtio_pci_two_byte_notify_and_error_keeps_in_flight() {
+        let map = test_map();
+        let mut svc = BounceIoService::new(&map, P0_RODATA_END).unwrap();
+        let mut p0_mem = MockP0Mem::new(P0_RODATA_END);
+        let mut bounce_mem = MemBuf::new(0);
+        let mut pci = MockPci::new_modern(VIRTIO_PCI_DEV_NET_MODERN);
+        // Shrink NOTIFY_CFG to exact 2-byte window at offset 0x1000 with multiplier 2.
+        pci.regs[0x50 + 12..0x50 + 16].copy_from_slice(&2u32.to_le_bytes());
+        pci.regs[0x50 + 16..0x50 + 20].copy_from_slice(&2u32.to_le_bytes());
+        let mut bars = [None; 6];
+        bars[0] = Some(PciBarWindow {
+            base: 0xFE00_0000,
+            len: 0x4000,
+            is_io: false,
+        });
+        let bdf = PciBdf {
+            bus: 0,
+            dev: 5,
+            func: 0,
+        };
+        let mut bus = MockVirtioPciBus {
+            common_base: 0xFE00_0000,
+            notify_base: 0xFE00_1000,
+            notify_len: 2,
+            offered: VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM,
+            dfsel: 0,
+            gfsel: 0,
+            status: 0,
+            q_size: 8,
+            q_enable: 0,
+            q_noff: 0,
+            last_notify_addr: None,
+            fail_notify: false,
+        };
+        svc.attach_virtio_pci_device(3, 0, 8, &pci, bdf, &bars, &map, &mut bus, &mut bounce_mem)
+            .unwrap();
+
+        let d1 = BounceIoDesc {
+            req_id: 301,
+            buf_gpa: P0_RODATA_END + 0x200,
+            lba: 0,
+            op: BounceIoOp::NetRx.as_u16(),
+            device_id: 3,
+            len: 64,
+            flags: 0,
+            reserved: 0,
+        };
+        p0_mem.data[0..BOUNCE_DESC_WIRE_LEN].copy_from_slice(&encode_bounce_desc_le(d1));
+        assert_eq!(
+            svc.handle_bounce_io_submit_with_bus(
+                &map,
+                0,
+                P0_RODATA_END,
+                1,
+                &p0_mem,
+                &mut bounce_mem,
+                &mut bus
+            ),
+            Ok(1)
+        );
+        assert_eq!(bus.last_notify_addr, Some(0xFE00_1000));
+
+        // Notify error returns Err(MemIo(Eio)) AND keeps chain tracked InFlight.
+        bus.fail_notify = true;
+        let d2 = BounceIoDesc { req_id: 302, ..d1 };
+        p0_mem.data[0..BOUNCE_DESC_WIRE_LEN].copy_from_slice(&encode_bounce_desc_le(d2));
+        assert_eq!(
+            svc.handle_bounce_io_submit_with_bus(
+                &map,
+                0,
+                P0_RODATA_END,
+                1,
+                &p0_mem,
+                &mut bounce_mem,
+                &mut bus
+            ),
+            Err(BounceIoError::MemIo(HvStatus::Eio))
+        );
+        assert!(svc.in_flight_entry(302).is_some());
+        assert_eq!(svc.in_flight_count(), 2);
+    }
+
+    #[test]
+    fn negotiate_net_features_gates_tso4_on_csum_and_pci_accepts_short_trailing_cap() {
+        assert_eq!(
+            negotiate_upstream_net_features(VIRTIO_F_VERSION_1 | VIRTIO_NET_F_HOST_TSO4),
+            Ok(VIRTIO_F_VERSION_1)
+        );
+        assert_eq!(
+            negotiate_upstream_net_features(
+                VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4
+            ),
+            Ok(VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4)
+        );
+
+        // Trailing non-Virtio PCI capability (e.g., PM/MSI-X) at offset 0xF8 (8 bytes) must pass.
+        let map = test_map();
+        let mut pci = MockPci::new_modern(VIRTIO_PCI_DEV_BLK_MODERN);
+        pci.regs[0x74 + 1] = 0xF8;
+        pci.regs[0xF8] = 0x01; // PM cap ID (non-vendor-specific)
+        pci.regs[0xF9] = 0x00;
+        let mut bars = [None; 6];
+        bars[0] = Some(PciBarWindow {
+            base: 0xFE00_0000,
+            len: 0x4000,
+            is_io: false,
+        });
+        let bdf = PciBdf {
+            bus: 0,
+            dev: 6,
+            func: 0,
+        };
+        assert!(discover_virtio_pci_device_for_map(&pci, bdf, &bars, &map)
+            .unwrap()
+            .is_some());
+
+        // Vendor-specific cap at 0xFC (truncated < 5 bytes) is still rejected.
+        pci.regs[0x74 + 1] = 0xFC;
+        pci.regs[0xFC] = PCI_CAP_ID_VENDOR_SPECIFIC;
+        pci.regs[0xFD] = 0x00;
+        assert_eq!(
+            discover_virtio_pci_device_for_map(&pci, bdf, &bars, &map),
+            Err(BounceIoError::MalformedPciCapability)
+        );
     }
 }
