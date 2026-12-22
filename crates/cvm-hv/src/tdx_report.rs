@@ -49,7 +49,7 @@ use hv_abi::{
 
 use crate::bounce_io::{is_hpa_range_in_swiotlb, verify_swiotlb_disjoint, BounceMem};
 use crate::context_switch::scrub_slice_volatile;
-use crate::p0_gate::{P0ExtensionHandler, P0MemIo};
+use crate::p0_gate::{NoP0Extension, P0ExtensionHandler, P0MemIo};
 use crate::partition_map::{HpaRange, PartitionKind, PartitionMapError, StaticPartitionMap};
 use crate::syscall::HypercallResult;
 use crate::tdx::{
@@ -462,6 +462,8 @@ pub enum TdxReportError {
     GetQuoteRetryLimitExceeded,
     /// Host/QE kept `GetQuote` in `GET_QUOTE_IN_FLIGHT` beyond [`MAX_GET_QUOTE_IN_FLIGHT_POLLS`].
     GetQuoteTimeout,
+    /// A previous `GetQuote` request still owns the quarantined `L0_SWIOTLB` bounce buffer (`HvStatus::Ebusy`).
+    QuoteSlotInFlight,
     /// Host/QE returned a documented `GET_QUOTE_*` error status in the shared header.
     GetQuoteHostError { status: u64 },
     /// L0 wrote an unexpected/tampered `version` field in the `GetQuote` header.
@@ -510,7 +512,8 @@ impl From<TdxReportError> for HvStatus {
             TdxReportError::NotPartition0 { .. } => Self::Eperm,
             TdxReportError::MrReportBusyLimitExceeded
             | TdxReportError::GetQuoteRetryLimitExceeded
-            | TdxReportError::GetQuoteTimeout => Self::Ebusy,
+            | TdxReportError::GetQuoteTimeout
+            | TdxReportError::QuoteSlotInFlight => Self::Ebusy,
             TdxReportError::ReportDataMismatch
             | TdxReportError::GetQuoteVmcallFailed { .. }
             | TdxReportError::GetQuoteHostError { .. }
@@ -984,6 +987,71 @@ where
 // GetQuote relay (TDG.VP.VMCALL 0x10002)
 // ---------------------------------------------------------------------------
 
+/// Tracks ownership of the `L0_SWIOTLB` `GetQuote` bounce buffer across calls.
+///
+/// Mirrors `HV18`'s `BounceArena` quarantine discipline: when a `GetQuote` poll
+/// times out (or encounters a corrupted header or read failure) while the host
+/// VMM/QE may still own the shared GPA buffer, the slot stays
+/// [`QuoteBounceState::InFlight`] **without** calling `zero_swiotlb`, blocking
+/// reuse with [`TdxReportError::QuoteSlotInFlight`] (`HvStatus::Ebusy`) until a
+/// later probe observes `hdr.status != GET_QUOTE_IN_FLIGHT` and scrubs cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuoteBounceState {
+    /// Buffer is scrubbed and available for a new `GetQuote` request.
+    #[default]
+    Idle,
+    /// Host VMM/QE still owns `[swiotlb_offset, swiotlb_offset + swiotlb_buf_len)`.
+    InFlight {
+        swiotlb_offset: usize,
+        swiotlb_buf_len: usize,
+    },
+}
+
+impl QuoteBounceState {
+    /// Returns `true` iff the `L0_SWIOTLB` bounce buffer is currently quarantined.
+    #[must_use]
+    pub const fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+
+    /// Attempts to reclaim a quarantined `L0_SWIOTLB` bounce buffer.
+    ///
+    /// - If [`Self::Idle`], returns `Ok(())`.
+    /// - If [`Self::InFlight`], reads the 24-byte header once into stack memory:
+    ///   - If `hdr.status == GET_QUOTE_IN_FLIGHT`, leaves the slot quarantined
+    ///     without calling `zero_swiotlb` and returns
+    ///     [`TdxReportError::QuoteSlotInFlight`] (`HvStatus::Ebusy`).
+    ///   - If `hdr.status != GET_QUOTE_IN_FLIGHT`, scrubs the entire buffer via
+    ///     `zero_swiotlb` and transitions back to [`Self::Idle`] only if
+    ///     scrubbing succeeds (otherwise remains quarantined with
+    ///     [`TdxReportError::BounceScrubFailed`]).
+    pub fn try_reclaim_in_flight<M: BounceMem + ?Sized>(
+        &mut self,
+        bounce_mem: &mut M,
+    ) -> Result<(), TdxReportError> {
+        let (swiotlb_offset, swiotlb_buf_len) = match *self {
+            Self::Idle => return Ok(()),
+            Self::InFlight {
+                swiotlb_offset,
+                swiotlb_buf_len,
+            } => (swiotlb_offset, swiotlb_buf_len),
+        };
+        let mut hdr_bytes = [0u8; GET_QUOTE_HEADER_LEN];
+        bounce_mem
+            .read_swiotlb(swiotlb_offset, &mut hdr_bytes)
+            .map_err(TdxReportError::Io)?;
+        let hdr = GetQuoteHeader::decode_le(&hdr_bytes);
+        if hdr.status == GET_QUOTE_IN_FLIGHT {
+            return Err(TdxReportError::QuoteSlotInFlight);
+        }
+        bounce_mem
+            .zero_swiotlb(swiotlb_offset, swiotlb_buf_len)
+            .map_err(TdxReportError::BounceScrubFailed)?;
+        *self = Self::Idle;
+        Ok(())
+    }
+}
+
 /// Validates a decoded [`GetQuoteHeader`] returned from untrusted `L0_SWIOTLB`.
 fn validate_quote_header_common(hdr: &GetQuoteHeader) -> Result<(), TdxReportError> {
     if hdr.version != GET_QUOTE_HEADER_VERSION {
@@ -994,34 +1062,42 @@ fn validate_quote_header_common(hdr: &GetQuoteHeader) -> Result<(), TdxReportErr
     Ok(())
 }
 
-/// Relays a 1024-byte `TDREPORT_STRUCT` to the host Quoting Enclave via
-/// `TDG.VP.VMCALL<GetQuote>` (`0x10002`) strictly for Partition 0.
+/// Streams a `GetQuote` response from a validated `L0_SWIOTLB` bounce buffer
+/// through `sink`, strictly for Partition 0.
 ///
-/// Copies only `tdreport` into a validated 4 KiB-aligned bounce buffer strictly
-/// confined inside `StaticPartitionMap::swiotlb`, validates the returned header
-/// in a single-pass stack copy against tampering/spoofing/overflow, handles
-/// bounded `TDVMCALL_STATUS_RETRY` and `GET_QUOTE_IN_FLIGHT` loops (invoking
-/// `wait_poll` between in-flight polls), and unconditionally scrubs the
-/// `L0_SWIOTLB` bounce buffer on every exit path.
-///
-/// Returns the exact number of validated quote bytes copied into `out_quote`.
+/// Guarantees:
+/// - Rejects non-Partition-0 callers before touching `bounce_state`, `L0_SWIOTLB`, or `TDCALL`.
+/// - Reclaims any prior [`QuoteBounceState::InFlight`] quarantine first, returning
+///   [`TdxReportError::QuoteSlotInFlight`] (`Ebusy`) without calling `zero_swiotlb`
+///   if the host still holds the buffer.
+/// - Re-zeros and re-stages canonical `req_hdr` and `tdreport` on **every**
+///   `TDVMCALL_STATUS_RETRY` iteration so a hostile L0 cannot tamper inputs across retries.
+/// - On `GET_QUOTE_IN_FLIGHT` timeout (or header-read I/O error or corrupted header
+///   still carrying `GET_QUOTE_IN_FLIGHT`), keeps the slot quarantined in
+///   [`QuoteBounceState::InFlight`] **without** calling `zero_swiotlb`.
+/// - On completion (`Ok`), runs `bounce_mem.zero_swiotlb` **before** returning
+///   `Ok(quote_len)`, keeping the slot quarantined if scrubbing fails so callers
+///   never commit an `AttestationRespHeader` on scrub failure.
 #[allow(clippy::too_many_arguments)]
-pub fn tdx_get_quote<B, M, W>(
+pub fn tdx_get_quote_with_sink<B, M, W, S>(
     map: &StaticPartitionMap,
     caller_partition_id: u16,
     shared_bit: u64,
     swiotlb_offset: usize,
     swiotlb_buf_len: usize,
+    max_out_quote_len: usize,
     tdreport: &[u8; TDREPORT_SIZE],
+    bounce_state: &mut QuoteBounceState,
     backend: &mut B,
     bounce_mem: &mut M,
     mut wait_poll: W,
-    out_quote: &mut [u8],
+    mut sink: S,
 ) -> Result<usize, TdxReportError>
 where
     B: TdcallBackend,
     M: BounceMem + ?Sized,
     W: FnMut(usize),
+    S: FnMut(usize, &[u8]) -> Result<(), TdxReportError>,
 {
     // 1. Strict Partition 0 authorization before touching L0_SWIOTLB or issuing TDCALL.
     check_partition0_only(map, caller_partition_id)?;
@@ -1035,33 +1111,39 @@ where
         validate_swiotlb_quote_buffer(map, shared_bit, swiotlb_offset, swiotlb_buf_len)?;
     let max_payload = swiotlb_buf_len - GET_QUOTE_HEADER_LEN;
 
-    // 3. Zeroize bounce buffer before staging anything visible to L0.
-    bounce_mem
-        .zero_swiotlb(swiotlb_offset, swiotlb_buf_len)
-        .map_err(TdxReportError::BounceScrubFailed)?;
+    // 3. Reclaim any prior quarantined in-flight slot before touching the buffer.
+    bounce_state.try_reclaim_in_flight(bounce_mem)?;
+
+    // 4. Invoke TDG.VP.VMCALL<GetQuote>, re-zeroing and re-staging canonical inputs
+    //    on every TDVMCALL_STATUS_RETRY attempt.
+    let expose_mask = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12 | TDVMCALL_REG_R13;
+    let req_hdr = GetQuoteHeader {
+        version: GET_QUOTE_HEADER_VERSION,
+        status: GET_QUOTE_IN_FLIGHT,
+        in_len: TDREPORT_SIZE as u32,
+        out_len: 0,
+    };
+    let mut still_in_flight = false;
+    let mut vmcall_issued = false;
 
     let result = (|| -> Result<usize, TdxReportError> {
-        let req_hdr = GetQuoteHeader {
-            version: GET_QUOTE_HEADER_VERSION,
-            status: GET_QUOTE_IN_FLIGHT,
-            in_len: TDREPORT_SIZE as u32,
-            out_len: 0,
-        };
-        bounce_mem
-            .write_swiotlb(swiotlb_offset, &req_hdr.encode_le())
-            .map_err(TdxReportError::Io)?;
-        bounce_mem
-            .write_swiotlb(swiotlb_offset + GET_QUOTE_HEADER_LEN, tdreport)
-            .map_err(TdxReportError::Io)?;
-
-        // 4. Invoke TDG.VP.VMCALL<GetQuote> with bounded retry.
-        let expose_mask = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12 | TDVMCALL_REG_R13;
         let mut vmcall_ok = false;
         for attempt in 0..=MAX_GET_QUOTE_RETRIES {
+            bounce_mem
+                .zero_swiotlb(swiotlb_offset, swiotlb_buf_len)
+                .map_err(TdxReportError::BounceScrubFailed)?;
+            bounce_mem
+                .write_swiotlb(swiotlb_offset, &req_hdr.encode_le())
+                .map_err(TdxReportError::Io)?;
+            bounce_mem
+                .write_swiotlb(swiotlb_offset + GET_QUOTE_HEADER_LEN, tdreport)
+                .map_err(TdxReportError::Io)?;
+
             let mut args = TdcallArgs::zeroed();
             args.r11 = TDVMCALL_GET_QUOTE;
             args.r12 = shared_gpa;
             args.r13 = swiotlb_buf_len as u64;
+            vmcall_issued = true;
             td_vmcall(backend, expose_mask, &mut args)?;
             match args.r10 {
                 TDVMCALL_STATUS_SUCCESS => {
@@ -1087,11 +1169,18 @@ where
         let mut hdr_bytes = [0u8; GET_QUOTE_HEADER_LEN];
         let mut ready_hdr: Option<GetQuoteHeader> = None;
         for poll_idx in 0..=MAX_GET_QUOTE_IN_FLIGHT_POLLS {
-            bounce_mem
-                .read_swiotlb(swiotlb_offset, &mut hdr_bytes)
-                .map_err(TdxReportError::Io)?;
+            if let Err(err) = bounce_mem.read_swiotlb(swiotlb_offset, &mut hdr_bytes) {
+                // Unknown host ownership state after TDVMCALL_STATUS_SUCCESS: quarantine.
+                still_in_flight = true;
+                return Err(TdxReportError::Io(err));
+            }
             let hdr = GetQuoteHeader::decode_le(&hdr_bytes);
-            validate_quote_header_common(&hdr)?;
+            if let Err(err) = validate_quote_header_common(&hdr) {
+                if hdr.status == GET_QUOTE_IN_FLIGHT {
+                    still_in_flight = true;
+                }
+                return Err(err);
+            }
             match hdr.status {
                 GET_QUOTE_SUCCESS => {
                     ready_hdr = Some(hdr);
@@ -1099,6 +1188,7 @@ where
                 }
                 GET_QUOTE_IN_FLIGHT => {
                     if poll_idx == MAX_GET_QUOTE_IN_FLIGHT_POLLS {
+                        still_in_flight = true;
                         return Err(TdxReportError::GetQuoteTimeout);
                     }
                     wait_poll(poll_idx);
@@ -1111,7 +1201,13 @@ where
                 }
             }
         }
-        let hdr = ready_hdr.ok_or(TdxReportError::GetQuoteTimeout)?;
+        let hdr = match ready_hdr {
+            Some(h) => h,
+            None => {
+                still_in_flight = true;
+                return Err(TdxReportError::GetQuoteTimeout);
+            }
+        };
 
         // 6. Validate returned quote length against bounce buffer and caller output capacity.
         if hdr.out_len == 0 {
@@ -1124,36 +1220,109 @@ where
                 max_len: max_payload,
             });
         }
-        if quote_len > out_quote.len() {
+        if quote_len > max_out_quote_len {
             return Err(TdxReportError::QuoteBufferTooSmall {
                 required: quote_len,
-                available: out_quote.len(),
+                available: max_out_quote_len,
             });
         }
 
-        // 7. Copy quote payload into caller buffer.
-        bounce_mem
-            .read_swiotlb(
-                swiotlb_offset + GET_QUOTE_HEADER_LEN,
-                &mut out_quote[..quote_len],
-            )
-            .map_err(TdxReportError::Io)?;
+        // 7. Stream quote payload into sink via a zeroizing scratch buffer.
+        let mut chunk = ZeroizingBuf::<QUOTE_COPY_CHUNK_LEN>::zeroed();
+        let mut copied = 0usize;
+        while copied < quote_len {
+            let take = (quote_len - copied).min(QUOTE_COPY_CHUNK_LEN);
+            bounce_mem
+                .read_swiotlb(
+                    swiotlb_offset + GET_QUOTE_HEADER_LEN + copied,
+                    &mut chunk.as_mut_slice()[..take],
+                )
+                .map_err(TdxReportError::Io)?;
+            sink(copied, &chunk.as_slice()[..take])?;
+            copied += take;
+        }
         Ok(quote_len)
     })();
 
-    // 8. Unconditionally scrub L0_SWIOTLB bounce buffer on both Ok and Err.
+    // 8. Quarantine on unresolved IN_FLIGHT ownership; otherwise scrub L0_SWIOTLB
+    //    **before** returning Ok so callers never commit a header on scrub failure.
+    if still_in_flight {
+        *bounce_state = QuoteBounceState::InFlight {
+            swiotlb_offset,
+            swiotlb_buf_len,
+        };
+        return result;
+    }
+
     let scrub_res = bounce_mem
         .zero_swiotlb(swiotlb_offset, swiotlb_buf_len)
         .map_err(TdxReportError::BounceScrubFailed);
-
-    match (result, scrub_res) {
-        (Ok(len), Ok(())) => Ok(len),
-        (Ok(_), Err(scrub_err)) => {
-            scrub_zeroize(out_quote);
-            Err(scrub_err)
+    match scrub_res {
+        Ok(()) => {
+            *bounce_state = QuoteBounceState::Idle;
+            result
         }
-        (Err(err), _) => Err(err),
+        Err(scrub_err) => {
+            if vmcall_issued {
+                *bounce_state = QuoteBounceState::InFlight {
+                    swiotlb_offset,
+                    swiotlb_buf_len,
+                };
+            }
+            match result {
+                Ok(_) => Err(scrub_err),
+                Err(err) => Err(err),
+            }
+        }
     }
+}
+
+/// Relays a 1024-byte `TDREPORT_STRUCT` to the host Quoting Enclave via
+/// `TDG.VP.VMCALL<GetQuote>` (`0x10002`) strictly for Partition 0.
+///
+/// Thin wrapper around [`tdx_get_quote_with_sink`] copying the validated quote
+/// into `out_quote` and scrubbing `out_quote` if `L0_SWIOTLB` scrubbing fails.
+#[allow(clippy::too_many_arguments)]
+pub fn tdx_get_quote<B, M, W>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    shared_bit: u64,
+    swiotlb_offset: usize,
+    swiotlb_buf_len: usize,
+    tdreport: &[u8; TDREPORT_SIZE],
+    bounce_state: &mut QuoteBounceState,
+    backend: &mut B,
+    bounce_mem: &mut M,
+    wait_poll: W,
+    out_quote: &mut [u8],
+) -> Result<usize, TdxReportError>
+where
+    B: TdcallBackend,
+    M: BounceMem + ?Sized,
+    W: FnMut(usize),
+{
+    let max_out = out_quote.len();
+    let res = tdx_get_quote_with_sink(
+        map,
+        caller_partition_id,
+        shared_bit,
+        swiotlb_offset,
+        swiotlb_buf_len,
+        max_out,
+        tdreport,
+        bounce_state,
+        backend,
+        bounce_mem,
+        wait_poll,
+        |offset, bytes| {
+            out_quote[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        },
+    );
+    if matches!(res, Err(TdxReportError::BounceScrubFailed(_))) {
+        scrub_zeroize(out_quote);
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,6 +1349,11 @@ pub struct TdxReportConfig {
 /// Handles `P0Call::GetAttestationReport` (`0x0100`) end-to-end using
 /// `TDG.MR.REPORT` + `GetQuote` strictly for Partition 0.
 ///
+/// Validates `L0_SWIOTLB` confinement and reclaims any prior quarantined
+/// [`QuoteBounceState::InFlight`] slot **before** invoking `TDG.MR.REPORT`, and
+/// commits the 80-byte [`AttestationRespHeader`] to `p0_mem` only **after**
+/// [`tdx_get_quote_with_sink`] succeeds and finishes scrubbing `L0_SWIOTLB`.
+///
 /// Returns total bytes written into `resp_gpa`:
 /// `ATTESTATION_RESP_HEADER_LEN + quote_len`.
 #[allow(clippy::too_many_arguments)]
@@ -1190,11 +1364,12 @@ pub fn handle_tdx_get_attestation_report<P, T, M, B, W>(
     req_gpa: u64,
     resp_gpa: u64,
     resp_cap: u32,
+    bounce_state: &mut QuoteBounceState,
     p0_mem: &mut P,
     backend: &mut T,
     priv_mem: &mut M,
     bounce_mem: &mut B,
-    mut wait_poll: W,
+    wait_poll: W,
 ) -> Result<usize, TdxReportError>
 where
     P: P0MemIo + ?Sized,
@@ -1236,7 +1411,17 @@ where
         return Err(TdxReportError::OverlappingP0Buffers);
     }
 
-    // 3. Single-pass copy of AttestationReq into a zeroizing stack buffer.
+    // 3. Validate L0_SWIOTLB confinement and reclaim/check quarantine *before*
+    //    spending a TDG.MR.REPORT call.
+    let _shared_gpa = validate_swiotlb_quote_buffer(
+        map,
+        cfg.shared_gpa_bit,
+        cfg.swiotlb_offset,
+        cfg.swiotlb_buf_len,
+    )?;
+    bounce_state.try_reclaim_in_flight(bounce_mem)?;
+
+    // 4. Single-pass copy of AttestationReq into a zeroizing stack buffer.
     let mut raw_req = ZeroizingBuf::<ATTESTATION_REQ_LEN>::zeroed();
     p0_mem
         .read_p0_bytes(req_gpa, raw_req.as_mut_slice())
@@ -1247,14 +1432,13 @@ where
     scrub_zeroize(&mut raw_arr);
     let req = req_res?;
 
-    // 4. Compute domain-tagged REPORT_DATA (§8.1) in a zeroizing buffer.
+    // 5. Compute domain-tagged REPORT_DATA (§8.1) in a zeroizing buffer.
     let mut report_data = ZeroizingBuf::<REPORT_DATA_SIZE>::zeroed();
     let computed = report_data_for_req(&req)?;
     report_data.as_mut_slice().copy_from_slice(&computed);
     let mut report_data_arr = computed;
 
-    // 5. Generate local TDREPORT via TDG.MR.REPORT.
-    let mut tdreport = ZeroizingBuf::<TDREPORT_SIZE>::zeroed();
+    // 6. Generate local TDREPORT via TDG.MR.REPORT.
     let mut tdreport_arr = [0u8; TDREPORT_SIZE];
     let mr_res = tdg_mr_report(
         map,
@@ -1272,215 +1456,125 @@ where
         scrub_zeroize(&mut tdreport_arr);
         return Err(err);
     }
-    tdreport.as_mut_slice().copy_from_slice(&tdreport_arr);
-    scrub_zeroize(&mut tdreport_arr);
 
-    // 6. Validate GetQuote bounce buffer, invoke relay, and stream quote into resp_gpa.
-    let shared_gpa = validate_swiotlb_quote_buffer(
+    // 7. Stream quote payload into resp_gpa + header_len and scrub L0_SWIOTLB
+    //    before committing the response header.
+    let max_resp_quote = resp_cap_usize - ATTESTATION_RESP_HEADER_LEN;
+    let quote_res = tdx_get_quote_with_sink(
         map,
+        caller_partition_id,
         cfg.shared_gpa_bit,
         cfg.swiotlb_offset,
         cfg.swiotlb_buf_len,
-    )?;
-    let max_resp_quote = resp_cap_usize - ATTESTATION_RESP_HEADER_LEN;
-    let max_bounce_payload = cfg.swiotlb_buf_len - GET_QUOTE_HEADER_LEN;
-    let mut report_data_copy = [0u8; REPORT_DATA_SIZE];
-    report_data_copy.copy_from_slice(report_data.as_slice());
-
-    bounce_mem
-        .zero_swiotlb(cfg.swiotlb_offset, cfg.swiotlb_buf_len)
-        .map_err(TdxReportError::BounceScrubFailed)?;
-
-    let relay_res = (|| -> Result<usize, TdxReportError> {
-        let req_hdr = GetQuoteHeader {
-            version: GET_QUOTE_HEADER_VERSION,
-            status: GET_QUOTE_IN_FLIGHT,
-            in_len: TDREPORT_SIZE as u32,
-            out_len: 0,
-        };
-        bounce_mem
-            .write_swiotlb(cfg.swiotlb_offset, &req_hdr.encode_le())
-            .map_err(TdxReportError::Io)?;
-        bounce_mem
-            .write_swiotlb(
-                cfg.swiotlb_offset + GET_QUOTE_HEADER_LEN,
-                tdreport.as_slice(),
-            )
-            .map_err(TdxReportError::Io)?;
-
-        let expose_mask = TDVMCALL_REG_R10 | TDVMCALL_REG_R11 | TDVMCALL_REG_R12 | TDVMCALL_REG_R13;
-        let mut vmcall_ok = false;
-        for attempt in 0..=MAX_GET_QUOTE_RETRIES {
-            let mut args = TdcallArgs::zeroed();
-            args.r11 = TDVMCALL_GET_QUOTE;
-            args.r12 = shared_gpa;
-            args.r13 = cfg.swiotlb_buf_len as u64;
-            td_vmcall(backend, expose_mask, &mut args)?;
-            match args.r10 {
-                TDVMCALL_STATUS_SUCCESS => {
-                    vmcall_ok = true;
-                    break;
-                }
-                TDVMCALL_STATUS_RETRY if attempt < MAX_GET_QUOTE_RETRIES => continue,
-                TDVMCALL_STATUS_RETRY => return Err(TdxReportError::GetQuoteRetryLimitExceeded),
-                status => return Err(TdxReportError::GetQuoteVmcallFailed { status }),
-            }
-        }
-        if !vmcall_ok {
-            return Err(TdxReportError::GetQuoteRetryLimitExceeded);
-        }
-
-        let mut hdr_bytes = [0u8; GET_QUOTE_HEADER_LEN];
-        let mut ready_hdr: Option<GetQuoteHeader> = None;
-        for poll_idx in 0..=MAX_GET_QUOTE_IN_FLIGHT_POLLS {
-            bounce_mem
-                .read_swiotlb(cfg.swiotlb_offset, &mut hdr_bytes)
-                .map_err(TdxReportError::Io)?;
-            let hdr = GetQuoteHeader::decode_le(&hdr_bytes);
-            validate_quote_header_common(&hdr)?;
-            match hdr.status {
-                GET_QUOTE_SUCCESS => {
-                    ready_hdr = Some(hdr);
-                    break;
-                }
-                GET_QUOTE_IN_FLIGHT => {
-                    if poll_idx == MAX_GET_QUOTE_IN_FLIGHT_POLLS {
-                        return Err(TdxReportError::GetQuoteTimeout);
-                    }
-                    wait_poll(poll_idx);
-                }
-                GET_QUOTE_ERROR | GET_QUOTE_SERVICE_UNAVAILABLE | GET_QUOTE_INVALID_PARAM => {
-                    return Err(TdxReportError::GetQuoteHostError { status: hdr.status });
-                }
-                status => return Err(TdxReportError::InvalidQuoteStatus { status }),
-            }
-        }
-        let hdr = ready_hdr.ok_or(TdxReportError::GetQuoteTimeout)?;
-        if hdr.out_len == 0 {
-            return Err(TdxReportError::EmptyQuote);
-        }
-        let quote_len = hdr.out_len as usize;
-        if quote_len > max_bounce_payload {
-            return Err(TdxReportError::InvalidQuoteLength {
-                out_len: hdr.out_len,
-                max_len: max_bounce_payload,
-            });
-        }
-        if quote_len > max_resp_quote {
-            return Err(TdxReportError::QuoteBufferTooSmall {
-                required: ATTESTATION_RESP_HEADER_LEN + quote_len,
-                available: resp_cap_usize,
-            });
-        }
-
-        // Write quote payload first, then header last so readers see a complete record.
-        let mut chunk = ZeroizingBuf::<QUOTE_COPY_CHUNK_LEN>::zeroed();
-        let mut copied = 0usize;
-        while copied < quote_len {
-            let take = (quote_len - copied).min(QUOTE_COPY_CHUNK_LEN);
-            bounce_mem
-                .read_swiotlb(
-                    cfg.swiotlb_offset + GET_QUOTE_HEADER_LEN + copied,
-                    &mut chunk.as_mut_slice()[..take],
-                )
-                .map_err(TdxReportError::Io)?;
+        max_resp_quote,
+        &tdreport_arr,
+        bounce_state,
+        backend,
+        bounce_mem,
+        wait_poll,
+        |offset, bytes| {
             let dst_gpa = resp_gpa
-                .checked_add((ATTESTATION_RESP_HEADER_LEN + copied) as u64)
+                .checked_add((ATTESTATION_RESP_HEADER_LEN + offset) as u64)
                 .ok_or(TdxReportError::InvalidP0Buffer {
                     gpa: resp_gpa,
                     len: resp_cap_usize,
                 })?;
             p0_mem
-                .write_p0_bytes(dst_gpa, &chunk.as_slice()[..take])
-                .map_err(TdxReportError::Io)?;
-            copied += take;
-        }
+                .write_p0_bytes(dst_gpa, bytes)
+                .map_err(TdxReportError::Io)
+        },
+    );
+    scrub_zeroize(&mut tdreport_arr);
+    let quote_len = quote_res?;
 
-        let resp_hdr = AttestationRespHeader {
-            tee_kind: TeeKind::Tdx.as_u32(),
-            protocol_tag: req.protocol_tag,
-            evidence_len: hdr.out_len,
-            reserved: 0,
-            report_data: report_data_copy,
-        };
-        let wire_hdr = encode_attestation_resp_header_le(&resp_hdr);
-        p0_mem
-            .write_p0_bytes(resp_gpa, &wire_hdr)
-            .map_err(TdxReportError::Io)?;
-
-        Ok(ATTESTATION_RESP_HEADER_LEN + quote_len)
-    })();
-
+    // 8. Commit AttestationRespHeader only after L0_SWIOTLB scrubbing succeeded.
+    let mut report_data_copy = [0u8; REPORT_DATA_SIZE];
+    report_data_copy.copy_from_slice(report_data.as_slice());
+    let resp_hdr = AttestationRespHeader {
+        tee_kind: TeeKind::Tdx.as_u32(),
+        protocol_tag: req.protocol_tag,
+        evidence_len: quote_len as u32,
+        reserved: 0,
+        report_data: report_data_copy,
+    };
     scrub_zeroize(&mut report_data_copy);
-    let scrub_res = bounce_mem
-        .zero_swiotlb(cfg.swiotlb_offset, cfg.swiotlb_buf_len)
-        .map_err(TdxReportError::BounceScrubFailed);
+    let wire_hdr = encode_attestation_resp_header_le(&resp_hdr);
+    p0_mem
+        .write_p0_bytes(resp_gpa, &wire_hdr)
+        .map_err(TdxReportError::Io)?;
 
-    match (relay_res, scrub_res) {
-        (Ok(total), Ok(())) => Ok(total),
-        (Ok(_), Err(scrub_err)) => Err(scrub_err),
-        (Err(err), _) => Err(err),
-    }
+    Ok(ATTESTATION_RESP_HEADER_LEN + quote_len)
 }
 
 /// [`P0ExtensionHandler`] adapter wiring `P0Call::GetAttestationReport` (`0x0100`)
-/// into `p0_gate::dispatch_p0_call`.
-pub struct TdxReportExtHandler<'a, P, T, M, B, W>
+/// into `p0_gate::dispatch_p0_call` while delegating all other calls to `inner`.
+pub struct TdxReportExtHandler<'a, P, T, M, B, W, E = NoP0Extension>
 where
     P: P0MemIo + ?Sized,
     T: TdcallBackend,
     M: PrivateTdcallMem + ?Sized,
     B: BounceMem + ?Sized,
     W: FnMut(usize),
+    E: P0ExtensionHandler + ?Sized,
 {
     map: &'a StaticPartitionMap,
     cfg: TdxReportConfig,
+    bounce_state: &'a mut QuoteBounceState,
     p0_mem: &'a mut P,
     backend: &'a mut T,
     priv_mem: &'a mut M,
     bounce_mem: &'a mut B,
     wait_poll: W,
+    inner: &'a mut E,
 }
 
-impl<'a, P, T, M, B, W> TdxReportExtHandler<'a, P, T, M, B, W>
+impl<'a, P, T, M, B, W, E> TdxReportExtHandler<'a, P, T, M, B, W, E>
 where
     P: P0MemIo + ?Sized,
     T: TdcallBackend,
     M: PrivateTdcallMem + ?Sized,
     B: BounceMem + ?Sized,
     W: FnMut(usize),
+    E: P0ExtensionHandler + ?Sized,
 {
-    /// Constructs an extension handler serving `P0Call::GetAttestationReport` for Partition 0.
+    /// Constructs an extension handler serving `P0Call::GetAttestationReport`
+    /// for Partition 0 and delegating all other calls to `inner`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         map: &'a StaticPartitionMap,
         cfg: TdxReportConfig,
+        bounce_state: &'a mut QuoteBounceState,
         p0_mem: &'a mut P,
         backend: &'a mut T,
         priv_mem: &'a mut M,
         bounce_mem: &'a mut B,
         wait_poll: W,
+        inner: &'a mut E,
     ) -> Self {
         Self {
             map,
             cfg,
+            bounce_state,
             p0_mem,
             backend,
             priv_mem,
             bounce_mem,
             wait_poll,
+            inner,
         }
     }
 }
 
-impl<P, T, M, B, W> P0ExtensionHandler for TdxReportExtHandler<'_, P, T, M, B, W>
+impl<P, T, M, B, W, E> P0ExtensionHandler for TdxReportExtHandler<'_, P, T, M, B, W, E>
 where
     P: P0MemIo + ?Sized,
     T: TdcallBackend,
     M: PrivateTdcallMem + ?Sized,
     B: BounceMem + ?Sized,
     W: FnMut(usize),
+    E: P0ExtensionHandler + ?Sized,
 {
-    fn handle_extension(&mut self, _worker_id: u16, call: P0Call) -> Option<HypercallResult> {
+    fn handle_extension(&mut self, worker_id: u16, call: P0Call) -> Option<HypercallResult> {
         match call {
             P0Call::GetAttestationReport {
                 req_gpa,
@@ -1493,6 +1587,7 @@ where
                 req_gpa,
                 resp_gpa,
                 resp_cap,
+                self.bounce_state,
                 self.p0_mem,
                 self.backend,
                 self.priv_mem,
@@ -1507,7 +1602,7 @@ where
                 )),
                 Err(err) => Some(HypercallResult::status(err.into())),
             },
-            _ => None,
+            other => self.inner.handle_extension(worker_id, other),
         }
     }
 }
@@ -1909,6 +2004,7 @@ mod tests {
             assert_eq!(HvStatus::from(err), HvStatus::Eperm);
 
             let mut quote_out = [0u8; 256];
+            let mut bounce_state = QuoteBounceState::Idle;
             let err = tdx_get_quote(
                 &map,
                 agent_id,
@@ -1916,6 +2012,7 @@ mod tests {
                 QUOTE_SWIOTLB_OFF,
                 QUOTE_SWIOTLB_LEN,
                 &tdreport,
+                &mut bounce_state,
                 &mut tdcall,
                 &mut bounce,
                 |_| {},
@@ -1936,6 +2033,7 @@ mod tests {
                 0,
                 0x2000,
                 4096,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2256,6 +2354,7 @@ mod tests {
             args.r10 = TDVMCALL_STATUS_SUCCESS;
             TDX_SUCCESS
         });
+        let mut bounce_state = QuoteBounceState::Idle;
         let qlen = tdx_get_quote(
             &map,
             0,
@@ -2263,6 +2362,7 @@ mod tests {
             QUOTE_SWIOTLB_OFF,
             QUOTE_SWIOTLB_LEN,
             &tdreport,
+            &mut bounce_state,
             &mut tdcall,
             &mut cell_bounce,
             |_| {
@@ -2276,6 +2376,7 @@ mod tests {
         assert_eq!(&out_quote[..qlen], fake_quote.as_slice());
         assert_eq!(polls, 2);
         assert!(bounce_cell.borrow().saw_nonzero_before_vmcall);
+        assert_eq!(bounce_state, QuoteBounceState::Idle);
         // Bounce buffer scrubbed both before and after.
         assert!(bounce_cell.borrow().zero_calls.len() >= 2);
         assert!(bounce_cell.borrow().data
@@ -2283,8 +2384,8 @@ mod tests {
             .iter()
             .all(|&b| b == 0));
 
-        // 2. Hostile L0 oversized out_len -> rejected & scrubbed.
-        type QuoteCase = (GetQuoteHeader, fn(&TdxReportError) -> bool);
+        // 2. Hostile L0 oversized out_len / tampered header / error / timeout.
+        type QuoteCase = (GetQuoteHeader, bool, fn(&TdxReportError) -> bool);
         let cases: Vec<QuoteCase> = vec![
             (
                 GetQuoteHeader {
@@ -2293,6 +2394,17 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 16,
                 },
+                false,
+                |e| matches!(e, TdxReportError::InvalidQuoteHeaderVersion { version: 99 }),
+            ),
+            (
+                GetQuoteHeader {
+                    version: 99,
+                    status: GET_QUOTE_IN_FLIGHT,
+                    in_len: TDREPORT_SIZE as u32,
+                    out_len: 0,
+                },
+                true,
                 |e| matches!(e, TdxReportError::InvalidQuoteHeaderVersion { version: 99 }),
             ),
             (
@@ -2302,6 +2414,7 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 16,
                 },
+                false,
                 |e| {
                     matches!(
                         e,
@@ -2318,6 +2431,7 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 0,
                 },
+                false,
                 |e| {
                     matches!(
                         e,
@@ -2334,6 +2448,7 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 0,
                 },
+                false,
                 |e| matches!(e, TdxReportError::EmptyQuote),
             ),
             (
@@ -2343,6 +2458,7 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: u32::MAX,
                 },
+                false,
                 |e| {
                     matches!(
                         e,
@@ -2360,6 +2476,7 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 2048,
                 },
+                false,
                 |e| {
                     matches!(
                         e,
@@ -2377,14 +2494,16 @@ mod tests {
                     in_len: TDREPORT_SIZE as u32,
                     out_len: 0,
                 },
+                true,
                 |e| matches!(e, TdxReportError::GetQuoteTimeout),
             ),
         ];
 
-        for (hdr, check) in cases {
+        for (hdr, expect_quarantine, check) in cases {
             let cell = core::cell::RefCell::new(MockBounceMem::new(0x10_000));
             cell.borrow_mut().host_hdr_override = Some(hdr);
             let mut cb = CellBounce(&cell);
+            let mut state = QuoteBounceState::Idle;
             let mut td = MockTdcall::new(|_, args| {
                 cell.borrow_mut()
                     .apply_host_quote_response(QUOTE_SWIOTLB_OFF);
@@ -2398,6 +2517,7 @@ mod tests {
                 QUOTE_SWIOTLB_OFF,
                 QUOTE_SWIOTLB_LEN,
                 &tdreport,
+                &mut state,
                 &mut td,
                 &mut cb,
                 |_| {},
@@ -2405,17 +2525,33 @@ mod tests {
             )
             .unwrap_err();
             assert!(check(&err), "unexpected error {err:?} for header {hdr:?}");
-            // Verify L0_SWIOTLB bounce buffer was scrubbed even on error.
-            assert!(
-                cell.borrow().data[QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN]
+            if expect_quarantine {
+                assert_eq!(
+                    state,
+                    QuoteBounceState::InFlight {
+                        swiotlb_offset: QUOTE_SWIOTLB_OFF,
+                        swiotlb_buf_len: QUOTE_SWIOTLB_LEN,
+                    }
+                );
+                // Must NOT have overwritten GET_QUOTE_IN_FLIGHT status to zero.
+                assert_eq!(cell.borrow().zero_calls.len(), 1);
+                let raw_hdr = &cell.borrow().data
+                    [QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN];
+                let observed = GetQuoteHeader::decode_le(raw_hdr.try_into().unwrap());
+                assert_eq!(observed.status, GET_QUOTE_IN_FLIGHT);
+            } else {
+                assert_eq!(state, QuoteBounceState::Idle);
+                assert!(cell.borrow().data
+                    [QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN]
                     .iter()
-                    .all(|&b| b == 0)
-            );
+                    .all(|&b| b == 0));
+            }
         }
 
         // 3. Scrub failure fails closed.
         let mut fail_scrub = MockBounceMem::new(0x10_000);
         fail_scrub.fail_zero = true;
+        let mut fail_state = QuoteBounceState::Idle;
         let mut td_never =
             MockTdcall::new(|_, _| panic!("must not call tdcall if pre-scrub fails"));
         let err = tdx_get_quote(
@@ -2425,6 +2561,7 @@ mod tests {
             QUOTE_SWIOTLB_OFF,
             QUOTE_SWIOTLB_LEN,
             &tdreport,
+            &mut fail_state,
             &mut td_never,
             &mut fail_scrub,
             |_| {},
@@ -2502,14 +2639,18 @@ mod tests {
             args.r10 = TDVMCALL_STATUS_SUCCESS;
             TDX_SUCCESS
         });
+        let mut bounce_state = QuoteBounceState::Idle;
+        let mut inner = NoP0Extension;
         let mut ext = TdxReportExtHandler::new(
             &map,
             cfg,
+            &mut bounce_state,
             &mut p0_mem,
             &mut tdcall,
             &mut priv_mem,
             &mut cb,
             |_| {},
+            &mut inner,
         );
 
         let active_users = ActiveUserTracker::new();
@@ -2664,6 +2805,7 @@ mod tests {
             args.r10 = TDVMCALL_STATUS_SUCCESS;
             TDX_SUCCESS
         });
+        let mut state1 = QuoteBounceState::Idle;
         let n = tdx_get_quote(
             &map,
             0,
@@ -2671,6 +2813,7 @@ mod tests {
             QUOTE_SWIOTLB_OFF,
             QUOTE_SWIOTLB_LEN,
             &tdreport,
+            &mut state1,
             &mut td,
             &mut cb,
             |_| {},
@@ -2679,10 +2822,12 @@ mod tests {
         .unwrap();
         assert_eq!(n, 64);
         assert_eq!(tries, 3);
+        assert_eq!(state1, QuoteBounceState::Idle);
 
         // 2. GetQuote TDVMCALL_STATUS_RETRY exhausted -> GetQuoteRetryLimitExceeded + scrub.
         let cell2 = core::cell::RefCell::new(MockBounceMem::new(0x10_000));
         let mut cb2 = CellBounce(&cell2);
+        let mut state2 = QuoteBounceState::Idle;
         let mut td_retry_forever = MockTdcall::new(|_, args| {
             args.r10 = TDVMCALL_STATUS_RETRY;
             TDX_SUCCESS
@@ -2694,6 +2839,7 @@ mod tests {
             QUOTE_SWIOTLB_OFF,
             QUOTE_SWIOTLB_LEN,
             &tdreport,
+            &mut state2,
             &mut td_retry_forever,
             &mut cb2,
             |_| {},
@@ -2703,6 +2849,7 @@ mod tests {
         assert_eq!(err, TdxReportError::GetQuoteRetryLimitExceeded);
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
         assert_eq!(td_retry_forever.calls.len(), MAX_GET_QUOTE_RETRIES + 1);
+        assert_eq!(state2, QuoteBounceState::Idle);
         assert!(
             cell2.borrow().data[QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN]
                 .iter()
@@ -2738,6 +2885,7 @@ mod tests {
     fn handle_attestation_rejects_bad_p0_buffers_and_invalid_req() {
         let map = test_map();
         let cfg = test_cfg();
+        let mut bounce_state = QuoteBounceState::Idle;
         let mut p0_mem = MockP0Mem::new(0x10_000);
         let mut priv_mem = MockPrivateMem::new();
         let mut bounce = MockBounceMem::new(0x10_000);
@@ -2753,6 +2901,7 @@ mod tests {
                 0,
                 0x2000,
                 79,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2770,6 +2919,7 @@ mod tests {
                 0,
                 0x0800,
                 4096,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2787,6 +2937,7 @@ mod tests {
                 0x2000,
                 0x2040,
                 4096,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2804,6 +2955,7 @@ mod tests {
                 2,
                 0x2000,
                 4096,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2826,6 +2978,7 @@ mod tests {
                 0,
                 0x2000,
                 4096,
+                &mut bounce_state,
                 &mut p0_mem,
                 &mut tdcall,
                 &mut priv_mem,
@@ -2836,5 +2989,502 @@ mod tests {
         ));
         assert!(tdcall.calls.is_empty());
         assert!(bounce.zero_calls.is_empty());
+    }
+
+    #[test]
+    fn timeout_quarantine_blocks_reuse_until_late_completion_scrubs_and_reclaims() {
+        let map = test_map();
+        let cfg = test_cfg();
+        let req = sample_req(AttestationProtocolTag::P0KmsV1);
+        let expected_rd = report_data_for_req(&req).unwrap();
+        let late_quote = vec![0xA5u8; 96];
+
+        let mut p0_mem = MockP0Mem::new(0x10_000);
+        p0_mem
+            .write_p0_bytes(0, &encode_attestation_req_le(&req))
+            .unwrap();
+
+        let bounce_cell = core::cell::RefCell::new(MockBounceMem::new(0x10_000));
+        bounce_cell.borrow_mut().host_hdr_override = Some(GetQuoteHeader {
+            version: GET_QUOTE_HEADER_VERSION,
+            status: GET_QUOTE_IN_FLIGHT,
+            in_len: TDREPORT_SIZE as u32,
+            out_len: 0,
+        });
+
+        struct CellBounce<'a>(&'a core::cell::RefCell<MockBounceMem>);
+        impl BounceMem for CellBounce<'_> {
+            fn read_swiotlb(&self, off: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+                self.0.borrow().read_swiotlb(off, dst)
+            }
+            fn write_swiotlb(&mut self, off: usize, src: &[u8]) -> Result<(), HvStatus> {
+                self.0.borrow_mut().write_swiotlb(off, src)
+            }
+            fn zero_swiotlb(&mut self, off: usize, len: usize) -> Result<(), HvStatus> {
+                self.0.borrow_mut().zero_swiotlb(off, len)
+            }
+        }
+
+        let mut report_bytes = [0x12u8; TDREPORT_SIZE];
+        report_bytes[TDREPORT_REPORT_DATA_OFFSET..TDREPORT_REPORT_DATA_OFFSET + REPORT_DATA_SIZE]
+            .copy_from_slice(&expected_rd);
+        struct FixedPrivMem {
+            inner: MockPrivateMem,
+            report: [u8; TDREPORT_SIZE],
+        }
+        impl PrivateTdcallMem for FixedPrivMem {
+            fn write_private_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+                self.inner.write_private_bytes(gpa, src)
+            }
+            fn read_private_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+                if gpa == TDREPORT_GPA && dst.len() == TDREPORT_SIZE {
+                    dst.copy_from_slice(&self.report);
+                    return Ok(());
+                }
+                self.inner.read_private_bytes(gpa, dst)
+            }
+            fn zero_private_bytes(&mut self, gpa: u64, len: usize) -> Result<(), HvStatus> {
+                self.inner.zero_private_bytes(gpa, len)
+            }
+        }
+
+        let mut priv_mem = FixedPrivMem {
+            inner: MockPrivateMem::new(),
+            report: report_bytes,
+        };
+        let mut cb = CellBounce(&bounce_cell);
+        let mut bounce_state = QuoteBounceState::Idle;
+
+        // 1. First request times out with GET_QUOTE_IN_FLIGHT -> quarantined, NO post-timeout scrub.
+        let mut td1 = MockTdcall::new(|leaf, args| {
+            if leaf == TDG_MR_REPORT {
+                return TDX_SUCCESS;
+            }
+            bounce_cell
+                .borrow_mut()
+                .apply_host_quote_response(QUOTE_SWIOTLB_OFF);
+            args.r10 = TDVMCALL_STATUS_SUCCESS;
+            TDX_SUCCESS
+        });
+        let err = handle_tdx_get_attestation_report(
+            &map,
+            &cfg,
+            0,
+            0,
+            0x2000,
+            4096,
+            &mut bounce_state,
+            &mut p0_mem,
+            &mut td1,
+            &mut priv_mem,
+            &mut cb,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, TdxReportError::GetQuoteTimeout);
+        assert!(bounce_state.is_in_flight());
+        assert_eq!(bounce_cell.borrow().zero_calls.len(), 1);
+        {
+            let b = bounce_cell.borrow();
+            let raw_hdr = &b.data[QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN];
+            assert_eq!(
+                GetQuoteHeader::decode_le(raw_hdr.try_into().unwrap()).status,
+                GET_QUOTE_IN_FLIGHT
+            );
+        }
+
+        // 2. While still IN_FLIGHT, second request returns Ebusy (QuoteSlotInFlight)
+        //    without issuing TDG.MR.REPORT or calling zero_swiotlb.
+        let mut td_never =
+            MockTdcall::new(|_, _| panic!("must not issue tdcall while slot is quarantined"));
+        let err2 = handle_tdx_get_attestation_report(
+            &map,
+            &cfg,
+            0,
+            0,
+            0x2000,
+            4096,
+            &mut bounce_state,
+            &mut p0_mem,
+            &mut td_never,
+            &mut priv_mem,
+            &mut cb,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err2, TdxReportError::QuoteSlotInFlight);
+        assert_eq!(HvStatus::from(err2), HvStatus::Ebusy);
+        assert!(bounce_state.is_in_flight());
+        assert_eq!(bounce_cell.borrow().zero_calls.len(), 1);
+
+        // 3. Host finally completes late quote (status != GET_QUOTE_IN_FLIGHT).
+        //    Next request scrubs & reclaims the old slot, then succeeds cleanly.
+        {
+            let mut b = bounce_cell.borrow_mut();
+            b.host_hdr_override = None;
+            b.host_quote_payload = late_quote.clone();
+            b.apply_host_quote_response(QUOTE_SWIOTLB_OFF);
+        }
+        let mut td3 = MockTdcall::new(|leaf, args| {
+            if leaf == TDG_MR_REPORT {
+                return TDX_SUCCESS;
+            }
+            bounce_cell
+                .borrow_mut()
+                .apply_host_quote_response(QUOTE_SWIOTLB_OFF);
+            args.r10 = TDVMCALL_STATUS_SUCCESS;
+            TDX_SUCCESS
+        });
+        let total = handle_tdx_get_attestation_report(
+            &map,
+            &cfg,
+            0,
+            0,
+            0x2000,
+            4096,
+            &mut bounce_state,
+            &mut p0_mem,
+            &mut td3,
+            &mut priv_mem,
+            &mut cb,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(total, ATTESTATION_RESP_HEADER_LEN + late_quote.len());
+        assert_eq!(bounce_state, QuoteBounceState::Idle);
+        // Reclaim scrub + pre-vmcall scrub + post-success scrub >= 3 calls.
+        assert!(bounce_cell.borrow().zero_calls.len() >= 4);
+        assert!(bounce_cell.borrow().data
+            [QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn vmcall_retry_restages_canonical_inputs_after_host_tampering() {
+        let map = test_map();
+        let tdreport = [0x42u8; TDREPORT_SIZE];
+        let expected_req_hdr = GetQuoteHeader {
+            version: GET_QUOTE_HEADER_VERSION,
+            status: GET_QUOTE_IN_FLIGHT,
+            in_len: TDREPORT_SIZE as u32,
+            out_len: 0,
+        }
+        .encode_le();
+        let fake_quote = vec![0x9Du8; 48];
+        let cell = core::cell::RefCell::new(MockBounceMem::new(0x10_000));
+        cell.borrow_mut().host_quote_payload = fake_quote.clone();
+
+        struct CellBounce<'a>(&'a core::cell::RefCell<MockBounceMem>);
+        impl BounceMem for CellBounce<'_> {
+            fn read_swiotlb(&self, off: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+                self.0.borrow().read_swiotlb(off, dst)
+            }
+            fn write_swiotlb(&mut self, off: usize, src: &[u8]) -> Result<(), HvStatus> {
+                self.0.borrow_mut().write_swiotlb(off, src)
+            }
+            fn zero_swiotlb(&mut self, off: usize, len: usize) -> Result<(), HvStatus> {
+                self.0.borrow_mut().zero_swiotlb(off, len)
+            }
+        }
+
+        let mut cb = CellBounce(&cell);
+        let mut state = QuoteBounceState::Idle;
+        let mut attempt = 0usize;
+        let mut td = MockTdcall::new(|_, args| {
+            attempt += 1;
+            {
+                let mut b = cell.borrow_mut();
+                // Every invocation must see canonical untampered req_hdr and tdreport.
+                assert_eq!(
+                    &b.data[QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN],
+                    &expected_req_hdr
+                );
+                assert_eq!(
+                    &b.data[QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN
+                        ..QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN + TDREPORT_SIZE],
+                    &tdreport
+                );
+                // Trailing bytes after TDREPORT must be clean zeroes.
+                assert!(
+                    b.data[QUOTE_SWIOTLB_OFF + GET_QUOTE_HEADER_LEN + TDREPORT_SIZE
+                        ..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN]
+                        .iter()
+                        .all(|&x| x == 0)
+                );
+
+                if attempt == 1 {
+                    // Hostile L0 corrupts entire bounce buffer before returning RETRY.
+                    b.data[QUOTE_SWIOTLB_OFF..QUOTE_SWIOTLB_OFF + QUOTE_SWIOTLB_LEN].fill(0xEE);
+                    args.r10 = TDVMCALL_STATUS_RETRY;
+                    return TDX_SUCCESS;
+                }
+                b.apply_host_quote_response(QUOTE_SWIOTLB_OFF);
+            }
+            args.r10 = TDVMCALL_STATUS_SUCCESS;
+            TDX_SUCCESS
+        });
+
+        let mut out_quote = [0u8; 256];
+        let qlen = tdx_get_quote(
+            &map,
+            0,
+            SHARED_BIT_48,
+            QUOTE_SWIOTLB_OFF,
+            QUOTE_SWIOTLB_LEN,
+            &tdreport,
+            &mut state,
+            &mut td,
+            &mut cb,
+            |_| {},
+            &mut out_quote,
+        )
+        .unwrap();
+        assert_eq!(attempt, 2);
+        assert_eq!(qlen, fake_quote.len());
+        assert_eq!(&out_quote[..qlen], fake_quote.as_slice());
+        assert_eq!(state, QuoteBounceState::Idle);
+    }
+
+    #[test]
+    fn invalid_swiotlb_short_circuits_before_mr_report_and_scrub_fail_hides_header() {
+        let map = test_map();
+        let req = sample_req(AttestationProtocolTag::P0KmsV1);
+        let expected_rd = report_data_for_req(&req).unwrap();
+        let mut p0_mem = MockP0Mem::new(0x10_000);
+        p0_mem
+            .write_p0_bytes(0, &encode_attestation_req_le(&req))
+            .unwrap();
+        let mut priv_mem = MockPrivateMem::new();
+        let mut bounce = MockBounceMem::new(0x10_000);
+        let mut state = QuoteBounceState::Idle;
+
+        // 1. Invalid SWIOTLB config short-circuits before TDG.MR.REPORT.
+        let mut bad_cfg = test_cfg();
+        bad_cfg.swiotlb_offset = 0x100; // misaligned
+        let mut td_never =
+            MockTdcall::new(|_, _| panic!("must not issue TDG.MR.REPORT for invalid SWIOTLB"));
+        let err = handle_tdx_get_attestation_report(
+            &map,
+            &bad_cfg,
+            0,
+            0,
+            0x2000,
+            4096,
+            &mut state,
+            &mut p0_mem,
+            &mut td_never,
+            &mut priv_mem,
+            &mut bounce,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, TdxReportError::InvalidSwiotlbBuffer { .. }));
+        assert!(td_never.calls.is_empty());
+
+        // 2. Post-quote BounceScrubFailed leaves NO valid AttestationRespHeader in p0_mem
+        //    and quarantines the bounce slot.
+        let cfg = test_cfg();
+        let mut report_bytes = [0x12u8; TDREPORT_SIZE];
+        report_bytes[TDREPORT_REPORT_DATA_OFFSET..TDREPORT_REPORT_DATA_OFFSET + REPORT_DATA_SIZE]
+            .copy_from_slice(&expected_rd);
+        struct FixedPrivMem {
+            inner: MockPrivateMem,
+            report: [u8; TDREPORT_SIZE],
+        }
+        impl PrivateTdcallMem for FixedPrivMem {
+            fn write_private_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+                self.inner.write_private_bytes(gpa, src)
+            }
+            fn read_private_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+                if gpa == TDREPORT_GPA && dst.len() == TDREPORT_SIZE {
+                    dst.copy_from_slice(&self.report);
+                    return Ok(());
+                }
+                self.inner.read_private_bytes(gpa, dst)
+            }
+            fn zero_private_bytes(&mut self, gpa: u64, len: usize) -> Result<(), HvStatus> {
+                self.inner.zero_private_bytes(gpa, len)
+            }
+        }
+        struct FailSecondZeroBounce {
+            inner: MockBounceMem,
+            zero_attempts: usize,
+        }
+        impl BounceMem for FailSecondZeroBounce {
+            fn read_swiotlb(&self, off: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+                self.inner.read_swiotlb(off, dst)
+            }
+            fn write_swiotlb(&mut self, off: usize, src: &[u8]) -> Result<(), HvStatus> {
+                self.inner.write_swiotlb(off, src)
+            }
+            fn zero_swiotlb(&mut self, off: usize, len: usize) -> Result<(), HvStatus> {
+                self.zero_attempts += 1;
+                if self.zero_attempts >= 2 {
+                    return Err(HvStatus::Eio);
+                }
+                self.inner.zero_swiotlb(off, len)
+            }
+        }
+
+        let inner_b = {
+            let mut b = MockBounceMem::new(0x10_000);
+            b.host_quote_payload = vec![0x7Au8; 64];
+            b
+        };
+        let bounce_cell = core::cell::RefCell::new(FailSecondZeroBounce {
+            inner: inner_b,
+            zero_attempts: 0,
+        });
+        struct CellFailBounce<'a>(&'a core::cell::RefCell<FailSecondZeroBounce>);
+        impl BounceMem for CellFailBounce<'_> {
+            fn read_swiotlb(&self, off: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+                self.0.borrow().read_swiotlb(off, dst)
+            }
+            fn write_swiotlb(&mut self, off: usize, src: &[u8]) -> Result<(), HvStatus> {
+                self.0.borrow_mut().write_swiotlb(off, src)
+            }
+            fn zero_swiotlb(&mut self, off: usize, len: usize) -> Result<(), HvStatus> {
+                self.0.borrow_mut().zero_swiotlb(off, len)
+            }
+        }
+        let mut cfb = CellFailBounce(&bounce_cell);
+        let mut fpriv = FixedPrivMem {
+            inner: MockPrivateMem::new(),
+            report: report_bytes,
+        };
+        let mut td_ok = MockTdcall::new(|leaf, args| {
+            if leaf == TDG_MR_REPORT {
+                return TDX_SUCCESS;
+            }
+            bounce_cell
+                .borrow_mut()
+                .inner
+                .apply_host_quote_response(QUOTE_SWIOTLB_OFF);
+            args.r10 = TDVMCALL_STATUS_SUCCESS;
+            TDX_SUCCESS
+        });
+
+        // Pre-fill response header area with zeroes to verify no header is committed on scrub failure.
+        p0_mem
+            .write_p0_bytes(0x2000, &[0u8; ATTESTATION_RESP_HEADER_LEN])
+            .unwrap();
+        let err = handle_tdx_get_attestation_report(
+            &map,
+            &cfg,
+            0,
+            0,
+            0x2000,
+            4096,
+            &mut state,
+            &mut p0_mem,
+            &mut td_ok,
+            &mut fpriv,
+            &mut cfb,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, TdxReportError::BounceScrubFailed(HvStatus::Eio));
+        assert!(state.is_in_flight());
+        let mut hdr_check = [0u8; ATTESTATION_RESP_HEADER_LEN];
+        p0_mem.read_p0_bytes(0x2000, &mut hdr_check).unwrap();
+        assert!(hdr_check.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ext_handler_delegates_unhandled_p0_calls_to_inner() {
+        let map = test_map();
+        let cfg = test_cfg();
+        let mut bounce_state = QuoteBounceState::Idle;
+        let mut p0_mem = MockP0Mem::new(0x10_000);
+        let mut priv_mem = MockPrivateMem::new();
+        let mut bounce = MockBounceMem::new(0x10_000);
+        let mut tdcall = MockTdcall::new(|_, _| panic!("must not issue tdcall on delegated call"));
+
+        struct RecordingExt {
+            seen: Vec<(u16, P0Call)>,
+        }
+        impl P0ExtensionHandler for RecordingExt {
+            fn handle_extension(
+                &mut self,
+                worker_id: u16,
+                call: P0Call,
+            ) -> Option<HypercallResult> {
+                self.seen.push((worker_id, call));
+                Some(HypercallResult::with_outputs(HvStatus::Ok, 0xCAFE, 0, 0))
+            }
+        }
+        let mut inner = RecordingExt { seen: Vec::new() };
+        let mut ext = TdxReportExtHandler::new(
+            &map,
+            cfg,
+            &mut bounce_state,
+            &mut p0_mem,
+            &mut tdcall,
+            &mut priv_mem,
+            &mut bounce,
+            |_| {},
+            &mut inner,
+        );
+
+        let poll_call = P0Call::BounceIoPoll {
+            comp_gpa: 0x2000,
+            cap: 4,
+        };
+        let active_users = ActiveUserTracker::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let mut dummy_p0 = MockP0Mem::new(0x1000);
+        let mut ipi = NoopIpi;
+        let raw = poll_call.to_raw_regs();
+        let regs = HypercallRegs {
+            rax: raw[0],
+            rdi: raw[1],
+            rsi: raw[2],
+            rdx: raw[3],
+            r10: raw[4],
+            r8: 0,
+            r9: 0,
+            rcx: 0,
+            r11: 0,
+        };
+        let agent_shared: [Option<&crate::events_timer::AtomicVcpuSharedState>; 2] = [None, None];
+        #[cfg(feature = "test-console")]
+        struct DropConsole;
+        #[cfg(feature = "test-console")]
+        impl crate::p0_gate::ConsoleSink for DropConsole {
+            fn write_console(
+                &mut self,
+                _agent_partition: u16,
+                _bytes: &[u8],
+            ) -> Result<(), HvStatus> {
+                Ok(())
+            }
+        }
+        #[cfg(feature = "test-console")]
+        let mut drop_console = DropConsole;
+
+        let res = dispatch_p0_call(
+            &map,
+            0,
+            0,
+            3,
+            0x1000,
+            &regs,
+            &agent_shared,
+            None,
+            &active_users,
+            &ack_queues,
+            &mut dummy_p0,
+            &mut ipi,
+            &mut ext,
+            #[cfg(feature = "test-console")]
+            &mut drop_console,
+        );
+        assert_eq!(
+            res,
+            HypercallResult::with_outputs(HvStatus::Ok, 0xCAFE, 0, 0)
+        );
+        assert_eq!(inner.seen, vec![(3, poll_call)]);
+        assert!(tdcall.calls.is_empty());
     }
 }
