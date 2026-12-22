@@ -77,7 +77,20 @@ _Pending._
 
 ## CK06
 
-_Pending._
+- Branch: `gemini/CK06-publisher`
+- Scope:
+  - `crates/partition0-io/src/publisher.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes):
+    - **Strict 3-phase publication ordering (§6.5):** `CheckpointPublisher::publish_staged` and `flush_tenant_tick` upload and confirm **all packfiles** first (`PublishPhase::Packfile`), then the sealed `PackIndex` (`PublishPhase::Index`), and only then the canonical `CheckpointManifest` (`PublishPhase::Manifest`). Any `ObjectStoreError`, partial upload, local digest/length mismatch, or confirmation mismatch aborts promotion strictly before uploading any downstream object.
+    - **Read-after-write checksum confirmation:** Every upload verifies the `ObjectRef` returned by `put_object` (key, byte length, and constant-time `BLAKE3-256` over uploaded ciphertext). With `PublisherConfig::verify_read_after_write` enabled (default `true`), a subsequent `head_object` check confirms read-after-write visibility and digest agreement. Local staging bytes are verified against `ObjectRef` before any `put_object` call so tampered buffers never hit the store.
+    - **Per-tenant 16 MiB / end-of-tick packfile closure & batching (§7.1):** `register_tenant`, `append_tenant_extent`, `queue_agent_checkpoint`, `close_open_packfiles`, `flush_tenant_tick`, and `flush_tick` accumulate extents across multiple agents sharing one `TenantId` (never mixing tenants in a packfile; DEKs wrapped in `Zeroizing` and redacted from `Debug`). Packfiles close immediately on reaching `max_packfile_bytes` (default `PACKFILE_MAX_BYTES` = 16 MiB) or at end-of-tick (`flush_tenant_tick` / `flush_tick`), whichever comes first. `flush_tick` isolates per-tenant failures so one tenant's store error does not block another tenant.
+    - **Single-use key & safe retry discipline:** `seen_objects` records `(key -> (len, blake3_256))` before calling `put_object`. Retries after partial upload or transient `IoError` re-upload the **exact identical ciphertext bytes** under the same key (prepared indices/manifests stay buffered until all 3 phases confirm — never re-encrypted under a reused `PackId`/`IndexId`). Any attempt to submit different ciphertext under an already-seen key fails closed with `PublisherError::DuplicateKeyMismatch`.
+    - **`CK07` / `CK09` integration helpers:** Canonical key helpers `pack_object_key`, `index_object_key`, and `manifest_object_key` (`{prefix}/manifest-{hex32(manifest_id)}`). `PublishedCheckpoint` preserves `epoch`, `base_gen`, `hold_id`, `release_posted`, `local_txg`, `root_bp`, `root_phys_blake3`, `root_logical_blake3`, `base`, `manifest_id`, `manifest_ref`, `manifest`, `index_ref`, and `pack_refs`, and exposes `PublishedCheckpoint::pin_root_entry()`.
+  - `crates/partition0-io/src/lib.rs`: Exports `publisher` and re-exports its public types, config, metrics, error types, and key helpers.
+- `CK07` / `CK09` handoff notes:
+  - Pass `published.pin_root_entry()` straight into `Coordinator::pin_roots`.
+  - `PublishedCheckpoint` carries `epoch`, `base_gen`, `local_txg`, `root_bp`, `root_logical_blake3`, and `lineage_id` so `CK07` can confirm pins without retaining 16–32 MiB of staged ciphertext bytes in memory.
+  - On restore (`CK09`), fetch `manifest_ref`, decode `CheckpointManifest`, verify `index` via `PackIndex::decode_verified`, and open each pack via `PackfileReader::open_verified`.
+
 
 ## CK07
 
