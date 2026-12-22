@@ -2149,6 +2149,13 @@ mod boot {
 
         test_core0_p0_gate_and_event_inject(hv_cr3_0, user_root, &lapic);
         test_core0_bounce_io();
+        #[cfg(feature = "tee")]
+        {
+            let mut snp_ops = cvm_hv::snp::BareMetalSnpOps::uninitialized();
+            let det = cvm_hv::snp::detect_sev_snp(&mut snp_ops)
+                .expect("HV20: SEV-SNP detection must not fail on non-SNP QEMU TCG");
+            assert_eq!(det, cvm_hv::snp::SnpDetection::Inactive);
+        }
 
         if topo.logical_cpus >= 2 {
             let target_apic_id =

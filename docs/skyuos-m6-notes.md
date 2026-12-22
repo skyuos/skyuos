@@ -4,7 +4,23 @@ Shared implementation notes for Milestone M6 (*Confidential VMs*). Each task own
 
 ## HV20
 
-_Pending._
+- Branch: `gemini/HV20-snp-boot-vc`
+- Scope (`#![no_std]`, zero heap allocation, zero new dependencies, empty `Cargo.lock` diff):
+  - `crates/cvm-hv/Cargo.toml`:
+    - Added `default = ["tee"]` and `tee = []` (no new dependencies).
+  - `crates/cvm-hv/src/exceptions.rs`:
+    - Added `VcExceptionHook`, `VC_EXCEPTION_HOOK`, and `swap_vc_exception_hook` scoped exclusively to `#VC` (vector `29`) with mutable access to private-stack `ExceptionFrame` and `SavedExceptionGprs`.
+    - Updated `cvm_hv_exception_dispatch_with_gprs` to take `saved_gprs_ptr: *mut SavedExceptionGprs` and dispatch `VC_EXCEPTION_HOOK` before `resolve_exception_with_gprs`.
+    - Updated the bare-metal `global_asm!` resume tail to copy all 15 `SavedExceptionGprs` back to the IST stack on `STUB_ACTION_RESUME` so `#VC` exits (`CPUID`, `IOIO IN`, `RDMSR`) can return updated registers without letting hooks alter `CS`/`RFLAGS`/`RSP`/`SS`.
+  - `crates/cvm-hv/src/snp.rs` (`#[cfg(feature = "tee")]`, exported in `crates/cvm-hv/src/lib.rs`):
+    - Safe `SnpHardwareOps` trait seam with bare-metal `BareMetalSnpOps` (`pvalidate`, `vmgexit`, `rdmsr`/`wrmsr`, volatile GHCB accesses) strictly under `#[cfg(all(target_arch = "x86_64", target_os = "none"))]`. Zero `unsafe` in host builds and unit tests.
+    - Runtime SEV-SNP detection (`detect_sev_snp`): checks `AuthenticAMD` and `CPUID 0x8000_001F` before reading `MSR_AMD64_SEV` (`0xC001_0131`), cleanly returning `SnpDetection::Inactive` on plain QEMU TCG / Intel hosts and rejecting inconsistent status or invalid C-bit positions (`!(32..52)`).
+    - Bounded 4 KiB / 2 MiB `PVALIDATE` walker (`pvalidate_private_range`, `validate_boot_private_ram`, `validate_boot_private_ram_if_snp`): validates `hv_reserved`, `pt_pool`, and all static partition slices while strictly skipping `L0_SWIOTLB`, splits `2 MiB -> 512 × 4 KiB` on `PVALIDATE_FAIL_SIZEMISMATCH` (`6`), and fails closed on `PVALIDATE_FAIL_INPUT` (`1`), `CF = 1` (double-validate), or budget exhaustion.
+    - GHCB v2 MSR protocol (`SEV_INFO_REQ`/`RESP` version 2 negotiation + C-bit agreement, `SNP_GPA_REGISTER_REQ`/`RESP`, single-page `PAGE_STATE_CHANGE_REQ`/`RESP`, `TERMINATE_REQ`) and 4 KiB-aligned `GhcbPage` layout with compile-time `offset_of!`/`size_of!`/`align_of!` checks and `PSC` batch table (`MAX_PSC_ENTRIES = 253`).
+    - Strict `L0_SWIOTLB` confinement (§3.3 Invariant 4): `verify_shared_range_in_swiotlb`, `register_ghcb_gpa`, `msr_page_state_change`, `submit_psc_batch`, `transition_range_to_shared`, and `transition_range_to_private` reject any range outside `map.swiotlb` or overlapping `hv_reserved`, `pt_pool`, or partition slices. Share transitions zeroize -> `PVALIDATE(false)` -> `PSC(Shared)`; revocations zeroize -> `PSC(Private)` -> `PVALIDATE(true)`, failing closed if zeroization fails.
+    - `#VC` (vector `29`) handler on `IST_VC_VE` (`5`) with `VcCoreState` atomic non-nested guard (never using `GSBASE`; terminates via `GHCB_MSR_TERMINATE_REQ` on nested `#VC`), strict exit-code allowlist (`CPUID`, `IOIO` limited to supervisor `DEBUG_EXIT_PORT` and `test-console`-gated COM1, `MSR` limited to supervisor `IA32_APIC_BASE` read and x2APIC `0x800..=0x83F`), validated `handle_mmio_vmgexit` against disjoint `MmioAllowlist`, single-read `GhcbResponseSnapshot` validation, `CPUID 0x8000_001F` anti-tamper checks, `validate_advance_rip`, and GHCB zeroization after every `VMGEXIT`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: runs non-invasive `detect_sev_snp` smoke check under `#[cfg(feature = "tee")]` in `kmain64`, asserting `SnpDetection::Inactive` on plain QEMU TCG.
+- Follow-ups: `HV21` (SNP attestation reports via VMPCK over `SVM_VMGEXIT_GUEST_REQUEST`), `HV43`/`HV45` (Verus proofs & Kani harnesses over `snp.rs`).
 
 ## HV21
 

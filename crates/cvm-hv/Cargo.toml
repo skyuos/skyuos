@@ -11,7 +11,8 @@ test = false
 bench = false
 
 [features]
-default = []
+default = ["tee"]
+tee = []
 test-console = ["hv-abi/test-console"]
 
 [dependencies]

@@ -23,6 +23,8 @@ pub mod run_user;
 pub mod scheduler;
 pub mod serial;
 pub mod smp;
+#[cfg(feature = "tee")]
+pub mod snp;
 pub mod syscall;
 pub mod uefi_acpi;
 

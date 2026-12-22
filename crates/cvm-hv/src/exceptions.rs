@@ -859,8 +859,19 @@ pub struct SavedExceptionGprs {
 /// returning `None` falls through to [`resolve_exception`].
 pub type ExceptionGprsHook = fn(&ExceptionFrame, &SavedExceptionGprs) -> Option<ExceptionAction>;
 
+/// Optional runtime hook installed by `HV20` specifically for `#VC` (vector 29),
+/// receiving mutable access to both the copied [`ExceptionFrame`] and all 15
+/// saved GPRs so register-returning exits (`CPUID`, `IOIO IN`, `RDMSR`) can
+/// update the private-stack copy before `IRETQ`.
+///
+/// Returning `Some(action)` overrides default routing; returning `None` falls
+/// through to [`resolve_exception_with_gprs`].
+pub type VcExceptionHook =
+    fn(&mut ExceptionFrame, &mut SavedExceptionGprs) -> Option<ExceptionAction>;
+
 static EXCEPTION_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static EXCEPTION_GPRS_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static VC_EXCEPTION_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Registers a runtime [`ExceptionHook`] invoked after the frame is copied onto
 /// the private stack on `hv_cr3[c]`.
@@ -887,6 +898,22 @@ pub fn swap_exception_gprs_hook(hook: Option<ExceptionGprsHook>) -> Option<Excep
     } else {
         // Safety: EXCEPTION_GPRS_HOOK stores only ExceptionGprsHook fn pointers.
         Some(unsafe { core::mem::transmute::<*mut (), ExceptionGprsHook>(prev) })
+    }
+}
+
+/// Atomically installs `hook` as the [`VcExceptionHook`] invoked exclusively
+/// for `#VC` (vector `29`), returning the previously installed hook (if any).
+pub fn swap_vc_exception_hook(hook: Option<VcExceptionHook>) -> Option<VcExceptionHook> {
+    let new_ptr = match hook {
+        Some(f) => f as *const () as *mut (),
+        None => core::ptr::null_mut(),
+    };
+    let prev = VC_EXCEPTION_HOOK.swap(new_ptr, Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // Safety: VC_EXCEPTION_HOOK stores only VcExceptionHook fn pointers.
+        Some(unsafe { core::mem::transmute::<*mut (), VcExceptionHook>(prev) })
     }
 }
 
@@ -929,36 +956,59 @@ pub fn resolve_exception(frame: &ExceptionFrame) -> ExceptionAction {
 /// C-ABI exception dispatch bridge receiving the private-stack copy of all 15
 /// interrupted GPRs alongside the copied [`ExceptionFrame`].
 ///
-/// Invokes any registered [`ExceptionGprsHook`] first, then falls through to
+/// For `#VC` (vector `29`), invokes any registered [`VcExceptionHook`] first
+/// with mutable access to the private-stack frame and GPR copies. Otherwise
+/// invokes any registered [`ExceptionGprsHook`], then falls through to
 /// [`resolve_exception`] (leaving existing [`ExceptionHook`] behavior intact).
 ///
 /// # Safety
 ///
 /// `copied_frame_ptr` must be a valid, aligned, exclusively owned pointer to an
 /// initialized [`ExceptionFrame`] on the current core's private stack. If
-/// non-null, `saved_gprs_ptr` must point to an initialized [`SavedExceptionGprs`]
-/// on that same private stack.
+/// non-null, `saved_gprs_ptr` must be an aligned, exclusively owned pointer to
+/// an initialized [`SavedExceptionGprs`] on that same private stack.
 pub unsafe extern "C" fn cvm_hv_exception_dispatch_with_gprs(
     vector: u64,
     error_code: u64,
     copied_frame_ptr: *mut ExceptionFrame,
     saved_cr3: u64,
     from_user: u64,
-    saved_gprs_ptr: *const SavedExceptionGprs,
+    saved_gprs_ptr: *mut SavedExceptionGprs,
 ) -> u64 {
     debug_assert!(!copied_frame_ptr.is_null());
-    let gprs = if saved_gprs_ptr.is_null() {
-        None
-    } else {
-        Some(&*saved_gprs_ptr)
-    };
     let frame = &mut *copied_frame_ptr;
     debug_assert_eq!(frame.vector, vector);
     debug_assert_eq!(frame.error_code, error_code);
     debug_assert_eq!(frame.saved_cr3, saved_cr3);
     debug_assert_eq!(frame.from_user, from_user);
 
-    let action = resolve_exception_with_gprs(frame, gprs);
+    let mut gprs_mut = if saved_gprs_ptr.is_null() {
+        None
+    } else {
+        Some(&mut *saved_gprs_ptr)
+    };
+
+    let vc_action = if vector == (VEC_VC as u64) {
+        if let Some(gprs) = gprs_mut.as_deref_mut() {
+            let ptr = VC_EXCEPTION_HOOK.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // Safety: VC_EXCEPTION_HOOK stores only VcExceptionHook fn pointers.
+                let hook: VcExceptionHook = core::mem::transmute(ptr);
+                hook(frame, gprs)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let action = match vc_action {
+        Some(action) => action,
+        None => resolve_exception_with_gprs(frame, gprs_mut.as_deref()),
+    };
     dispatch_exception_action(vector, error_code, frame, saved_cr3, action)
 }
 
@@ -1325,6 +1375,16 @@ mod arch {
             jne 3f
 
             mov r14, qword ptr [rsp + {frame_off_rip}]
+            // Copy back private-stack SavedExceptionGprs (15 qwords) so #VC
+            // exits (CPUID, IOIO IN, RDMSR) return updated registers without
+            // allowing hooks to alter CS/RFLAGS/RSP/SS.
+            xor ecx, ecx
+        7:
+            mov rax, qword ptr [rsp + rcx*8 + 80]
+            mov qword ptr [rbx + rcx*8 + 8], rax
+            inc ecx
+            cmp ecx, 15
+            jne 7b
             mov rsp, rbx
             mov qword ptr [rsp + 144], r14
 
