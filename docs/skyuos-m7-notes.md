@@ -51,7 +51,31 @@ Shared implementation notes for Milestone M7 (*Verified and measured*). Each tas
 
 ## FS41
 
-_Pending._
+- Branch: `gemini/FS41-proof-block-conservation`
+- Scope: standalone Verus proof [`verify/verus/snapfs_block_conservation.rs`](../verify/verus/snapfs_block_conservation.rs) (**duplicates and specializes** `FS40`'s `verify/verus/snapfs_pool_model.rs` rather than importing it directly), wired into `scripts/run-verus.sh` and `docs/verification.md`. Zero `Cargo.toml` / `Cargo.lock` changes; zero production edits in `crates/snapfs-core`. Zero `assume`, `admit`, `external_body`, or `axiom` items.
+- Mirrored `snapfs-core` commit: `e6121f33f082b338f420cd4bf2fe8f90378232d6`.
+  - Mirrored constants: `UBERBLOCK_RING_SLOTS = 32` (`uberblock.rs:11`), `DEFAULT_LOG_BLOCKS = 2048` (`uberblock.rs:14`), `MIN_LOG_BLOCKS = 4` (`uberblock.rs:17`), `MIN_DATA_BLOCKS = 64` (`uberblock.rs:20`), `MAX_SNAPSHOTS = 16` (`uberblock.rs:29`), `MAX_SEND_HOLDS = 2` (`holds.rs:37`).
+- Addressed Fable review `7930626994`:
+  1. **P1 (durable snapshot/deadlist protection & general restart):** Added `snapshots: Seq<SnapshotInfo>` to `OnDiskPartition` and shared `snapshots_wf_for` / `durable_snapshots_wf()`. Strengthened `PoolState::wf()` (`roots_safe_wf()`) with `recovery_root_blocks =~= durable_on_disk.live_reachable`, `(durable_on_disk.live_reachable ∪ durable_on_disk.deadlist_union()).disjoint(allocatable)`, and durable-TXG exclusion from `deferred_free[k]` (`k <= durable_txg`) and `held_for_send` (`held_freeing_txg[b] <= durable_txg`). Updated `step_restart` to restore `s.durable_on_disk.snapshots` (not working `s.snapshots`) and proved `theorem_restart_reclaims_all_free_zero_leaks` for **any** `s.wf()` state (dropping `at_commit_boundary`). Extended `theorem_no_premature_reuse` to cover `durable_on_disk.live_reachable`, `durable_on_disk.deadlist_union()`, and `durable_on_disk.snapshots[j].root_blocks`. Added `witness_delete_snapshot_crash_before_commit_recovers_snapshot`.
+  2. **P2-1 (`Step`/`next`/`reachable`):** Added `enum Step` (13 variants including `Step::RollbackAll`), `step_enabled`, `step_apply`, `next`, `reachable_in`, `reachable`, `lemma_step_preserves_wf`, `lemma_next_preserves_wf`, `lemma_reachable_wf`, `theorem_reachable_exact_conservation`, `theorem_reachable_no_premature_reuse`, and `iterate_commit` / `lemma_iterate_commit_reachable` (removing `step_set_txg`). Restated all 7 witnesses over `reachable(layout, s)`.
+  3. **P2-2/P2-3/P2-4 (honest correspondence, drift guard, scope limits):** Updated file header to say "duplicates and specializes", recorded exact commit SHA and constants, added `Step::RollbackAll` identity stutter, dropped the false "tree-node sets" claim (model checks deadlist entry sets only), and documented all divergences/omissions below.
+  4. **P2-5 (order-sensitive hold properties):** Added `theorem_demotion_strictly_older_hold` (when releasing the newest covering hold, any demoted block moves strictly to an older covering hold within `[birth_txg, held_freeing_txg)`) and `witness_revoke_oldest_alone_frees_zero` (revoking empty oldest `H_90` alone frees 0 blocks; revoking `H_95` next drains `bp_80`).
+  5. **Nits:** Hoisted `if`-bodied `Map::new` closures into `insert_by_key_bucket`, `held_ft_value`, and `map_bucket_or_empty`, and documented `release.rs:729`'s conservative tracker `durable_txg`. Note: Z3 still prints 18 `WARNING: 'if' cannot be used in patterns.` lines from Verus-generated SMT2 (0 Verus trigger notes).
+- **Explicit scope limits:**
+  - Model-level correspondence is by inspection (matching `HV40`/`FS40`/`VG41`); no automated refinement binds ghost specs to Rust MIR.
+  - Cross-snapshot deadlist disjointness covers **entry sets only** (`map_sets_pairwise_disjoint(deadlists)`). Deadlist tree-node blocks freed by Rule 2 are not modeled separately.
+  - `step_create_snapshot` updates `durable_on_disk.deadlists` and `durable_on_disk.snapshots` directly from `at_commit_boundary()`, whereas `Pool::create_snapshot` (`txg.rs:643`) only stages the slot until the next commit and permits a dirty open TXG.
+  - Real `Pool` batches frees in `pending_freed` and routes them after barrier #2 (`txg.rs:1931-1980`); this model routes each free eagerly.
+  - Old `alloc_tree` blocks go straight to `DeferredFree` with no hold hook (`txg.rs:1931`); `Step::ReleaseLiveBlock { snap_gated: false }` consults the hold hook.
+  - The public `Pool::commit_txg` path (`txg.rs:1140`) does not consult holds; this model models the hold-aware release/commit path.
+  - Hold release uses the pool's `durable_txg`; `ReleaseTracker` uses its own possibly stale `durable_txg` (`release.rs:729`), which is strictly more conservative.
+  - Reserve/pressure stop conditions (`enforce_hold_reserve`, `reclaim_for_allocation`, `prepare_write`) are not modeled — only oldest-to-newest revocation order and full draining are modeled.
+  - Not modeled: `PoolAllocator::persist` `NoSpace` and `FS10`/`FS11` headroom contract, `VolumeState::Failed`, deadlist tree-node blocks freed by Rule 2, `FS05` rewind guard, byte-level codecs (`SKYUEX01`/`SKYUDL01`), four-phase commit crash atomicity (`FS42`), and logical-digest `send`/`recv` equivalence (`FS43`).
+  - `theorem_exact_five_way_partition`, `theorem_exact_block_conservation`, and `theorem_no_premature_reuse` unpack `PoolState::wf()`; their safety weight comes from `lemma_reachable_wf` inductive preservation across all `Step` transitions.
+- Verification (`Verus 0.2026.12.13.c2ee748`):
+  - `python3 scripts/check-unsafe.py` -> OK (11 safe crates checked, 4 allowlisted, 87 `.rs` files scanned)
+  - `cargo fmt --all -- --check` -> OK
+  - `./scripts/run-verus.sh` -> all 5 files passed: `smoke.rs` (`1 verified, 0 errors`), `hv_disjointness.rs` (`72 verified, 0 errors`), `snapfs_pool_model.rs` (`68 verified, 0 errors`), `snapfs_block_conservation.rs` (`79 verified, 0 errors`, 0 Verus trigger notes, 18 Z3 `'if' cannot be used in patterns.` warnings from Verus-generated SMT2, 0 `assume`/`admit`/`external_body`/`axiom`), `virtio_ring_progress.rs` (`100 verified, 0 errors`).
 
 ## FS42
 
