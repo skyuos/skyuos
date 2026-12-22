@@ -46,7 +46,8 @@ use crate::l3_forwarder::AgentId;
 use crate::object_store::{ObjectStore, ObjectStoreError};
 use crate::packfile::{
     ExtentKey, IndexId, PackId, PackIndex, PackIndexPack, PackfileError, PackfileWriter, TenantId,
-    WrittenExtent, PACKFILE_DEK_LEN, PACKFILE_MAX_BYTES,
+    WrittenExtent, EXTENT_HEADER_LEN, PACKFILE_CHUNK_OVERHEAD, PACKFILE_CHUNK_SIZE,
+    PACKFILE_DEK_LEN, PACKFILE_MAX_BYTES,
 };
 use crate::streamer::StagedCheckpoint;
 
@@ -151,6 +152,8 @@ pub enum PublisherError {
     InvalidMaxPackfileBytes,
     /// Attempted to register a [`TenantId`] that is already registered.
     DuplicateTenant,
+    /// Attempted to register a `tenant_prefix` already owned by another tenant.
+    DuplicateTenantPrefix,
     /// Referenced [`TenantId`] is not registered with this publisher.
     UnknownTenant,
     /// Agent partition ID `0` is reserved for Partition 0 itself.
@@ -202,6 +205,9 @@ impl fmt::Display for PublisherError {
                 write!(f, "max_packfile_bytes must be in 1..={PACKFILE_MAX_BYTES}")
             }
             Self::DuplicateTenant => f.write_str("tenant already registered with publisher"),
+            Self::DuplicateTenantPrefix => {
+                f.write_str("tenant prefix already registered to another tenant")
+            }
             Self::UnknownTenant => f.write_str("unknown tenant"),
             Self::InvalidAgentId(id) => write!(f, "invalid agent partition id: {id}"),
             Self::DuplicateAgentCheckpoint(id) => {
@@ -600,11 +606,12 @@ impl TenantPackState {
         &mut self,
         closed_full: bool,
     ) -> Result<Option<ClosedPack>, PublisherError> {
-        let Some(writer) = self.open_writer.take() else {
+        let Some(pack_id) = self.open_writer.as_ref().map(PackfileWriter::pack_id) else {
             return Ok(None);
         };
+        let pack_key = pack_object_key(&self.tenant_prefix, &pack_id)?;
+        let writer = self.open_writer.take().expect("open_writer checked above");
         let sealed = writer.finish()?;
-        let pack_key = pack_object_key(&self.tenant_prefix, &sealed.pack_id)?;
         let index_pack = sealed.index_pack(pack_key)?;
         let summary = ClosedPack {
             tenant_id: self.tenant_id.clone(),
@@ -845,6 +852,9 @@ impl CheckpointPublisher {
         }
         let prefix = tenant_prefix.into();
         validate_prefix(&prefix, PACK_KEY_SUFFIX_LEN)?;
+        if self.tenants.values().any(|t| t.tenant_prefix == prefix) {
+            return Err(PublisherError::DuplicateTenantPrefix);
+        }
         if tenant_dek.iter().all(|&b| b == 0) {
             return Err(PublisherError::Packfile(PackfileError::DegenerateKey));
         }
@@ -921,6 +931,21 @@ impl CheckpointPublisher {
         }
 
         let mut closed = Vec::new();
+        if max_pack_bytes < PACKFILE_MAX_BYTES {
+            let exceeds_cap = state.open_writer.as_ref().is_some_and(|w| {
+                w.extent_count() > 0
+                    && projected_wire_len_after(w, data.len())
+                        .is_none_or(|projected| projected > max_pack_bytes)
+            });
+            if exceeds_cap {
+                if let Some(summary) = state.seal_open_writer(true)? {
+                    self.metrics.packfiles_closed_full =
+                        self.metrics.packfiles_closed_full.saturating_add(1);
+                    closed.push(summary);
+                }
+            }
+        }
+
         if state.open_writer.is_none() {
             let writer = PackfileWriter::new(state.tenant_id.clone(), &state.dek, rng)?;
             state.open_writer = Some(writer);
@@ -950,8 +975,6 @@ impl CheckpointPublisher {
             Err(err) => return Err(PublisherError::Packfile(err)),
         };
 
-        state.record_extent(agent_id, extent_key, written);
-
         let should_close = state.open_writer.as_ref().is_some_and(|w| {
             w.current_wire_len() >= max_pack_bytes || w.remaining_wire_bytes() == 0
         });
@@ -962,6 +985,10 @@ impl CheckpointPublisher {
                 closed.push(summary);
             }
         }
+
+        // Record the extent only after any immediate packfile close succeeds so
+        // a failed seal can never strand an unindexed PackId in agent_extents.
+        state.record_extent(agent_id, extent_key, written);
 
         Ok(closed)
     }
@@ -1034,15 +1061,22 @@ impl CheckpointPublisher {
             state.prepare_queued(rng)?;
         }
 
-        self.metrics.ticks_flushed = self.metrics.ticks_flushed.saturating_add(1);
-
-        // Pre-flight duplicate-key conflict check across all phases before any upload.
+        // Pre-flight duplicate-key conflict and cross-agent uniqueness check
+        // across all phases before any upload begins.
         {
             let state = self
                 .tenants
                 .get(tenant_id)
                 .expect("tenant existence checked");
+            let mut tick_pack_ids = BTreeSet::new();
+            let mut tick_keys = BTreeSet::new();
             for pack in &state.closed_packs {
+                if !tick_pack_ids.insert(pack.index_pack.pack_id) {
+                    return Err(PublisherError::DuplicateArtifactKey);
+                }
+                if !tick_keys.insert(pack.index_pack.object_ref.key.as_str()) {
+                    return Err(PublisherError::DuplicateArtifactKey);
+                }
                 check_seen_conflict(
                     &mut self.metrics,
                     &self.seen_objects,
@@ -1052,6 +1086,11 @@ impl CheckpointPublisher {
                 )?;
             }
             for prep in state.prepared.values() {
+                if !tick_keys.insert(prep.index_ref.key.as_str())
+                    || !tick_keys.insert(prep.manifest_ref.key.as_str())
+                {
+                    return Err(PublisherError::DuplicateArtifactKey);
+                }
                 check_seen_conflict(
                     &mut self.metrics,
                     &self.seen_objects,
@@ -1153,16 +1192,30 @@ impl CheckpointPublisher {
             }
         }
 
-        // Clear only after every phase succeeded and passed confirmation.
+        // Clear only uploaded packs and published agents; retain extents and
+        // pack summaries for any agent that has not queued its checkpoint yet.
         let state = self
             .tenants
             .get_mut(tenant_id)
             .expect("tenant existence checked");
+        let published_agents: Vec<AgentId> = state.prepared.keys().copied().collect();
+        for agent_id in published_agents {
+            state.agent_extents.remove(&agent_id);
+            state.agent_extent_keys.remove(&agent_id);
+        }
         state.closed_packs.clear();
-        state.pack_summaries.clear();
-        state.agent_extents.clear();
-        state.agent_extent_keys.clear();
         state.prepared.clear();
+
+        let referenced_packs: BTreeSet<PackId> = state
+            .agent_extents
+            .values()
+            .flat_map(|extents| extents.iter().map(|(_, written)| written.pack_id))
+            .collect();
+        state
+            .pack_summaries
+            .retain(|pack_id, _| referenced_packs.contains(pack_id));
+
+        self.metrics.ticks_flushed = self.metrics.ticks_flushed.saturating_add(1);
 
         Ok(TenantTickReport {
             tenant_id: tenant_id.clone(),
@@ -1207,6 +1260,9 @@ impl CheckpointPublisher {
         staged: &StagedCheckpoint,
         meta: &PublishMetadata,
     ) -> Result<PublishedCheckpoint, PublisherError> {
+        if staged.agent_id.0 == 0 {
+            return Err(PublisherError::InvalidAgentId(0));
+        }
         if staged.packs.len() > MAX_PACKS {
             return Err(PublisherError::TooManyPacks(staged.packs.len()));
         }
@@ -1400,6 +1456,29 @@ fn upload_and_confirm(
         seen_objects.insert(expected_ref.key.clone(), (actual_len, local_digest));
     }
 
+    if confirmed_objects.contains(&expected_ref.key) {
+        match store.head_object(&expected_ref.key) {
+            Ok(head_ref) => {
+                verify_confirmed_ref(
+                    metrics,
+                    phase,
+                    &expected_ref.key,
+                    actual_len,
+                    &local_digest,
+                    &head_ref,
+                )?;
+                return Ok(expected_ref.clone());
+            }
+            Err(ObjectStoreError::NotFound) => {
+                confirmed_objects.remove(&expected_ref.key);
+            }
+            Err(err) => {
+                metrics.upload_failures = metrics.upload_failures.saturating_add(1);
+                return Err(PublisherError::ObjectStore { phase, err });
+            }
+        }
+    }
+
     let put_ref = store.put_object(&expected_ref.key, bytes).map_err(|err| {
         metrics.upload_failures = metrics.upload_failures.saturating_add(1);
         PublisherError::ObjectStore { phase, err }
@@ -1495,6 +1574,21 @@ fn ensure_distinct_artifact_keys(
         return Err(PublisherError::DuplicateArtifactKey);
     }
     Ok(())
+}
+
+/// Computes a conservative upper bound (assuming no compression) on the
+/// packfile wire length after appending an extent of `raw_data_len` bytes.
+fn projected_wire_len_after(writer: &PackfileWriter, raw_data_len: usize) -> Option<usize> {
+    let cur_wire = writer.current_wire_len();
+    let cur_stream = writer.stream_len();
+    let cur_chunks = u64::from(writer.chunk_count());
+    let encoded_len = EXTENT_HEADER_LEN.checked_add(raw_data_len)?;
+    let new_stream = cur_stream.checked_add(encoded_len as u64)?;
+    let new_chunks = new_stream.div_ceil(PACKFILE_CHUNK_SIZE as u64);
+    let delta_chunks = new_chunks.checked_sub(cur_chunks)?;
+    let delta_overhead = delta_chunks.checked_mul(PACKFILE_CHUNK_OVERHEAD as u64)?;
+    let delta_wire = usize::try_from((encoded_len as u64).checked_add(delta_overhead)?).ok()?;
+    cur_wire.checked_add(delta_wire)
 }
 
 fn validate_prefix(prefix: &str, suffix_reserve: usize) -> Result<(), PublisherError> {
@@ -2499,6 +2593,483 @@ mod tests {
         assert_eq!(report.failures()[0].0, &t1);
         assert_eq!(publisher.tenant_closed_pack_count(&t1).expect("t1"), 1);
         assert_eq!(publisher.tenant_closed_pack_count(&t2).expect("t2"), 0);
+    }
+
+    #[test]
+    fn unqueued_agent_extents_survive_sibling_flush_and_publish_later() {
+        let mut rng = TestRng(707);
+        let tenant = TenantId::new("shared-tenant").expect("tenant");
+        let dek = test_dek(61);
+        let mut publisher = CheckpointPublisher::new();
+        publisher
+            .register_tenant(tenant.clone(), "tenants/shared", dek)
+            .expect("register");
+
+        // Both A1 and A2 append into the same open packfile P1.
+        publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(1),
+                ExtentKey::new("shared/a1/ext-0").expect("k"),
+                b"a1-data-in-p1",
+                true,
+                &mut rng,
+            )
+            .expect("a1 ext");
+        publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(2),
+                ExtentKey::new("shared/a2/ext-0").expect("k"),
+                b"a2-data-in-p1",
+                true,
+                &mut rng,
+            )
+            .expect("a2 ext");
+
+        // Only A1 queues & flushes now; A2 has not queued yet.
+        publisher
+            .queue_agent_checkpoint(
+                &tenant,
+                PendingAgentCheckpoint {
+                    agent_id: AgentId(1),
+                    lineage_id: [0x11; 16],
+                    seq: 0,
+                    writer_epoch: 1,
+                    local_txg: Txg::new(1),
+                    root_bp: BlkPtr::hole(),
+                    root_phys_blake3: [1; DIGEST_128_LEN],
+                    root_logical_blake3: [2; DIGEST_128_LEN],
+                    base: None,
+                    index_prefix: String::from("tenants/shared/a1"),
+                    manifest_prefix: String::from("tenants/shared/a1"),
+                    epoch: 1,
+                    base_gen: 0,
+                    hold_id: 1,
+                    release_posted: true,
+                },
+            )
+            .expect("queue a1");
+
+        let mut store = RecordingObjectStore::new();
+        let r1 = publisher
+            .flush_tenant_tick(&tenant, &mut store, &mut rng)
+            .expect("flush a1");
+        assert_eq!(r1.uploaded_packs.len(), 1);
+        assert_eq!(r1.published.len(), 1);
+        let p1_ref = r1.uploaded_packs[0].clone();
+
+        // A2's extent and P1's pack summary must survive A1's flush.
+        {
+            let state = publisher.tenants.get(&tenant).expect("state");
+            assert!(!state.agent_extents.contains_key(&AgentId(1)));
+            assert_eq!(state.agent_extents.get(&AgentId(2)).expect("a2").len(), 1);
+            assert_eq!(state.pack_summaries.len(), 1);
+        }
+
+        // A2 appends a second extent (into fresh P2), queues, and flushes.
+        publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(2),
+                ExtentKey::new("shared/a2/ext-1").expect("k"),
+                b"a2-data-in-p2",
+                true,
+                &mut rng,
+            )
+            .expect("a2 ext 2");
+        publisher
+            .queue_agent_checkpoint(
+                &tenant,
+                PendingAgentCheckpoint {
+                    agent_id: AgentId(2),
+                    lineage_id: [0x22; 16],
+                    seq: 0,
+                    writer_epoch: 1,
+                    local_txg: Txg::new(2),
+                    root_bp: BlkPtr::hole(),
+                    root_phys_blake3: [3; DIGEST_128_LEN],
+                    root_logical_blake3: [4; DIGEST_128_LEN],
+                    base: None,
+                    index_prefix: String::from("tenants/shared/a2"),
+                    manifest_prefix: String::from("tenants/shared/a2"),
+                    epoch: 1,
+                    base_gen: 0,
+                    hold_id: 2,
+                    release_posted: true,
+                },
+            )
+            .expect("queue a2");
+
+        let r2 = publisher
+            .flush_tenant_tick(&tenant, &mut store, &mut rng)
+            .expect("flush a2");
+        assert_eq!(r2.uploaded_packs.len(), 1);
+        let p2_ref = r2.uploaded_packs[0].clone();
+        assert_ne!(p1_ref.key, p2_ref.key);
+
+        // Verify A2's sealed PackIndex contains BOTH extents across P1 and P2.
+        let idx_bytes = store
+            .get_object(&r2.published[0].index_ref.key)
+            .expect("idx");
+        let idx = PackIndex::decode_verified(&idx_bytes, &dek, &tenant, &r2.published[0].index_ref)
+            .expect("decode idx");
+        assert_eq!(idx.packs().len(), 2);
+        assert_eq!(idx.entries().len(), 2);
+        let e0 = idx
+            .get_entry(&ExtentKey::new("shared/a2/ext-0").expect("k"))
+            .expect("ext-0");
+        let e1 = idx
+            .get_entry(&ExtentKey::new("shared/a2/ext-1").expect("k"))
+            .expect("ext-1");
+        let p1_bytes = store.get_object(&p1_ref.key).expect("p1");
+        let p2_bytes = store.get_object(&p2_ref.key).expect("p2");
+        let p1_reader =
+            PackfileReader::open_verified(&p1_bytes, &tenant, &dek, &p1_ref).expect("r1");
+        let p2_reader =
+            PackfileReader::open_verified(&p2_bytes, &tenant, &dek, &p2_ref).expect("r2");
+        assert_eq!(
+            p1_reader.read_extent(e0).expect("read e0"),
+            b"a2-data-in-p1"
+        );
+        assert_eq!(
+            p2_reader.read_extent(e1).expect("read e1"),
+            b"a2-data-in-p2"
+        );
+
+        // All tenant state is cleanly drained once every agent is published.
+        let state = publisher.tenants.get(&tenant).expect("state");
+        assert!(state.agent_extents.is_empty());
+        assert!(state.agent_extent_keys.is_empty());
+        assert!(state.pack_summaries.is_empty());
+        assert!(state.closed_packs.is_empty());
+    }
+
+    #[test]
+    fn custom_max_packfile_bytes_seals_before_overshoot_and_failed_seal_leaves_no_stranded_extent()
+    {
+        let mut rng = TestRng(909);
+        let tenant = TenantId::new("capped-tenant").expect("tenant");
+        let dek = test_dek(71);
+        let cap = 128 * 1024;
+        let mut publisher = CheckpointPublisher::with_config(PublisherConfig {
+            verify_read_after_write: true,
+            max_packfile_bytes: cap,
+        })
+        .expect("config");
+        publisher
+            .register_tenant(tenant.clone(), "tenants/cap", dek)
+            .expect("register");
+
+        let chunk = pseudo_random_bytes(0xCAFE_BABE, 70 * 1024);
+        let c1 = publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(1),
+                ExtentKey::new("cap/ext-0").expect("k"),
+                &chunk,
+                false,
+                &mut rng,
+            )
+            .expect("append 1");
+        assert!(c1.is_empty());
+        assert!(publisher.tenant_open_pack_bytes(&tenant).expect("open") <= cap);
+
+        // Second 70 KiB chunk would exceed 128 KiB -> must seal the FIRST packfile BEFORE appending.
+        let c2 = publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(1),
+                ExtentKey::new("cap/ext-1").expect("k"),
+                &chunk,
+                false,
+                &mut rng,
+            )
+            .expect("append 2");
+        assert_eq!(c2.len(), 1);
+        assert!(c2[0].closed_full);
+        assert!(c2[0].object_ref.len as usize <= cap);
+        assert_eq!(c2[0].extent_count, 1);
+        assert!(publisher.tenant_open_pack_bytes(&tenant).expect("open") <= cap);
+
+        // Simulate a seal_open_writer failure on an append that crosses the cap:
+        // record_extent must NOT run, leaving no unindexed PackId in agent_extents.
+        publisher
+            .tenants
+            .get_mut(&tenant)
+            .expect("state")
+            .tenant_prefix = String::new();
+        let err = publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(1),
+                ExtentKey::new("cap/ext-2").expect("k"),
+                &chunk,
+                false,
+                &mut rng,
+            )
+            .expect_err("invalid prefix fails seal");
+        assert_eq!(err, PublisherError::InvalidKeyPrefix);
+        let state = publisher.tenants.get(&tenant).expect("state");
+        assert_eq!(state.agent_extents.get(&AgentId(1)).expect("a1").len(), 2);
+        assert!(!state
+            .agent_extent_keys
+            .get(&AgentId(1))
+            .expect("keys")
+            .contains(&ExtentKey::new("cap/ext-2").expect("k")));
+        assert!(state.open_writer.is_some());
+    }
+
+    #[test]
+    fn retry_against_write_once_store_skips_reput_and_avoids_double_counting() {
+        struct WriteOnceStore {
+            inner: RecordingObjectStore,
+            fail_put_index_once: bool,
+            fail_head_key_not_found_once: Option<String>,
+        }
+        impl ObjectStore for WriteOnceStore {
+            fn put_object(
+                &mut self,
+                key: &str,
+                data: &[u8],
+            ) -> Result<ObjectRef, ObjectStoreError> {
+                if self.fail_put_index_once && key.contains("/index-") {
+                    self.fail_put_index_once = false;
+                    self.inner.put_order.push(String::from(key));
+                    return Err(ObjectStoreError::IoError);
+                }
+                if self.inner.inner.contains_key(key) {
+                    return Err(ObjectStoreError::IoError);
+                }
+                self.inner.put_object(key, data)
+            }
+            fn get_object(&mut self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
+                self.inner.get_object(key)
+            }
+            fn head_object(&mut self, key: &str) -> Result<ObjectRef, ObjectStoreError> {
+                if self.fail_head_key_not_found_once.as_deref() == Some(key) {
+                    self.fail_head_key_not_found_once = None;
+                    self.inner.inner.delete_object(key)?;
+                    return Err(ObjectStoreError::NotFound);
+                }
+                self.inner.head_object(key)
+            }
+            fn delete_object(&mut self, key: &str) -> Result<(), ObjectStoreError> {
+                self.inner.delete_object(key)
+            }
+        }
+
+        let mut rng = TestRng(1111);
+        let tenant = TenantId::new("wo-tenant").expect("tenant");
+        let dek = test_dek(33);
+        let mut publisher = CheckpointPublisher::new();
+        publisher
+            .register_tenant(tenant.clone(), "tenants/wo", dek)
+            .expect("register");
+        publisher
+            .append_tenant_extent(
+                &tenant,
+                AgentId(1),
+                ExtentKey::new("wo/ext-0").expect("k"),
+                b"write-once-data",
+                true,
+                &mut rng,
+            )
+            .expect("append");
+        publisher
+            .queue_agent_checkpoint(
+                &tenant,
+                PendingAgentCheckpoint {
+                    agent_id: AgentId(1),
+                    lineage_id: [0x5A; 16],
+                    seq: 0,
+                    writer_epoch: 1,
+                    local_txg: Txg::new(4),
+                    root_bp: BlkPtr::hole(),
+                    root_phys_blake3: [5; DIGEST_128_LEN],
+                    root_logical_blake3: [6; DIGEST_128_LEN],
+                    base: None,
+                    index_prefix: String::from("tenants/wo/a1"),
+                    manifest_prefix: String::from("tenants/wo/a1"),
+                    epoch: 1,
+                    base_gen: 0,
+                    hold_id: 9,
+                    release_posted: true,
+                },
+            )
+            .expect("queue");
+
+        let mut store = WriteOnceStore {
+            inner: RecordingObjectStore::new(),
+            fail_put_index_once: true,
+            fail_head_key_not_found_once: None,
+        };
+
+        assert_eq!(
+            publisher.flush_tenant_tick(&tenant, &mut store, &mut rng),
+            Err(PublisherError::ObjectStore {
+                phase: PublishPhase::Index,
+                err: ObjectStoreError::IoError,
+            })
+        );
+        let after_fail = *publisher.metrics();
+        assert_eq!(after_fail.ticks_flushed, 0);
+        assert_eq!(after_fail.packs_uploaded, 1);
+        assert_eq!(after_fail.head_confirmations, 1);
+
+        // Retry succeeds against write-once store without re-PUTting the packfile
+        // or double-counting packs_uploaded / pack_bytes_uploaded / head_confirmations.
+        let report = publisher
+            .flush_tenant_tick(&tenant, &mut store, &mut rng)
+            .expect("retry succeeds");
+        let after_ok = *publisher.metrics();
+        assert_eq!(after_ok.ticks_flushed, 1);
+        assert_eq!(after_ok.packs_uploaded, 1);
+        assert_eq!(after_ok.pack_bytes_uploaded, after_fail.pack_bytes_uploaded);
+        assert_eq!(after_ok.indices_uploaded, 1);
+        assert_eq!(after_ok.manifests_uploaded, 1);
+        assert_eq!(after_ok.head_confirmations, 3);
+        let pack_puts = store
+            .inner
+            .put_order
+            .iter()
+            .filter(|k| k.as_str() == report.uploaded_packs[0].key)
+            .count();
+        assert_eq!(pack_puts, 1);
+
+        // Repeat publish_staged against write-once store skips all PUTs and keeps metrics steady.
+        let staged = build_staged_checkpoint(
+            "wo2",
+            &dek,
+            AgentId(2),
+            [0x6B; 16],
+            &[b"staged-wo"],
+            None,
+            1,
+            0,
+            &mut rng,
+        );
+        let meta = PublishMetadata::new(0, 1, "tenants/wo2/a2").expect("meta");
+        publisher
+            .publish_staged(&mut store, &staged, &meta)
+            .expect("first staged publish");
+        let staged_metrics = *publisher.metrics();
+        let puts_before = store.inner.put_order.len();
+        publisher
+            .publish_staged(&mut store, &staged, &meta)
+            .expect("second staged publish skips re-put");
+        assert_eq!(store.inner.put_order.len(), puts_before);
+        assert_eq!(*publisher.metrics(), staged_metrics);
+
+        // If head_object returns NotFound for a previously confirmed key, publisher re-PUTs it.
+        store.fail_head_key_not_found_once = Some(staged.packs[0].object_ref.key.clone());
+        publisher
+            .publish_staged(&mut store, &staged, &meta)
+            .expect("fallback re-put succeeds on NotFound");
+        assert_eq!(store.inner.put_order.len(), puts_before + 1);
+        assert_eq!(
+            publisher.metrics().packs_uploaded,
+            staged_metrics.packs_uploaded + 1
+        );
+    }
+
+    #[test]
+    fn cross_agent_key_collision_duplicate_tenant_prefix_and_agent_zero_rejected() {
+        let mut rng = TestRng(1212);
+        let t1 = TenantId::new("dup-t1").expect("t1");
+        let t2 = TenantId::new("dup-t2").expect("t2");
+        let dek1 = test_dek(15);
+        let dek2 = test_dek(16);
+
+        let mut publisher = CheckpointPublisher::new();
+        publisher
+            .register_tenant(t1.clone(), "tenants/shared-prefix", dek1)
+            .expect("reg t1");
+        assert_eq!(
+            publisher.register_tenant(t2, "tenants/shared-prefix", dek2),
+            Err(PublisherError::DuplicateTenantPrefix)
+        );
+
+        // publish_staged rejects AgentId(0) before touching the store.
+        let mut staged_zero = build_staged_checkpoint(
+            "dup-t1",
+            &dek1,
+            AgentId(1),
+            [0x77; 16],
+            &[b"zero-agent"],
+            None,
+            1,
+            0,
+            &mut rng,
+        );
+        staged_zero.agent_id = AgentId(0);
+        let meta = PublishMetadata::new(0, 1, "tenants/shared-prefix/a0").expect("meta");
+        let mut store = RecordingObjectStore::new();
+        assert_eq!(
+            publisher.publish_staged(&mut store, &staged_zero, &meta),
+            Err(PublisherError::InvalidAgentId(0))
+        );
+        assert!(store.put_order.is_empty());
+
+        // Cross-agent key collision within a single tenant tick fails before Phase 1 uploads.
+        publisher
+            .append_tenant_extent(
+                &t1,
+                AgentId(1),
+                ExtentKey::new("dup/a1/e0").expect("k"),
+                b"p1",
+                true,
+                &mut rng,
+            )
+            .expect("append");
+        for agent in [AgentId(1), AgentId(2)] {
+            publisher
+                .queue_agent_checkpoint(
+                    &t1,
+                    PendingAgentCheckpoint {
+                        agent_id: agent,
+                        lineage_id: [0x88; 16],
+                        seq: 0,
+                        writer_epoch: 1,
+                        local_txg: Txg::new(1),
+                        root_bp: BlkPtr::hole(),
+                        root_phys_blake3: [7; DIGEST_128_LEN],
+                        root_logical_blake3: [8; DIGEST_128_LEN],
+                        base: None,
+                        index_prefix: String::from("tenants/shared-prefix/idx"),
+                        manifest_prefix: String::from("tenants/shared-prefix/man"),
+                        epoch: 1,
+                        base_gen: 0,
+                        hold_id: u64::from(agent.0),
+                        release_posted: true,
+                    },
+                )
+                .expect("queue");
+        }
+        // Prepare both agents, then force Agent 2 to collide on Agent 1's index key.
+        {
+            let state = publisher.tenants.get_mut(&t1).expect("state");
+            state.seal_open_writer(false).expect("seal");
+            state.prepare_queued(&mut rng).expect("prep");
+            let a1_idx_key = state
+                .prepared
+                .get(&AgentId(1))
+                .expect("a1")
+                .index_ref
+                .key
+                .clone();
+            state
+                .prepared
+                .get_mut(&AgentId(2))
+                .expect("a2")
+                .index_ref
+                .key = a1_idx_key;
+        }
+        assert_eq!(
+            publisher.flush_tenant_tick(&t1, &mut store, &mut rng),
+            Err(PublisherError::DuplicateArtifactKey)
+        );
+        assert!(store.put_order.is_empty());
     }
 
     #[test]
