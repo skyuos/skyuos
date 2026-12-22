@@ -292,7 +292,39 @@ Shared implementation notes for Milestone M3 (*First user process*). Each task o
 
 ## LX18
 
-_Pending._
+- Branch: `gemini/LX18-agent-kernel`
+- Scope (zero external crates added to `Cargo.lock`; only workspace-local edges; `scripts/check-unsafe.py` 4-crate allowlist untouched; `linux-abi` remains `#![forbid(unsafe_code)]`):
+  - **Safe OS kernel logic (`crates/linux-abi`, `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`):**
+    - `crates/linux-abi/Cargo.toml`: Added workspace-local `virtio-guest = { path = "../virtio-guest" }`.
+    - `crates/linux-abi/src/agent_kernel.rs` (exported and re-exported in `crates/linux-abi/src/lib.rs`):
+      - `parse_init_cmdline(boot_info: &BootInfo)` strictly parses `init_cmdline[..init_cmdline_len]` into absolute executable path + `argv`, rejecting empty/oversized/trailing-nonzero/empty-arg/non-UTF-8/relative/`..`/trailing-slash inputs with `CmdlineError` (no silent hardcoded fallback).
+      - `VirtioBlkBlockIo<D: UntypedSliceOps, T: BlkTransport>` wraps `virtio_guest::VirtioBlk<D, T>` directly and implements `snapfs_core::BlockIo`, with optional `read_only` write rejection (`BlockIoError::NotSupported`).
+      - `AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource>` owns disjoint `frame: F` (user address space + console/control DMA) and `fs: SnapFs<B>` (`virtio-blk` DMA + doorbell transport) — zero `Rc`/`RefCell`, zero aliasing, zero `unsafe`: validates `BootInfo`, parses `init_cmdline`, mounts the root `SnapFs` volume (supporting read-write, `open_with_session_key`, and `read_only`), initializes stdio FDs (`0`/`1`/`2`) via `console::init_stdio_fds`, draws `AT_RANDOM` and `boot_id` from `entropy` (fail-closed `UnseededEntropy` — no hardcoded seed), loads `init` from SnapFS via `execve::load_elf_image`, and drives `KernelLoop::step_once` + `Scheduler` across the full implemented `linux-abi` syscall table:
+        - exit (`exit`, `exit_group`, publishing `init`'s exit status once to `CONSOLE_RING` via `sys_exit_init` / `sys_exit_group_init` and on fatal signal/fault), preserving `TaskState::Blocked` across `StepOutcome::Yield` and waking parents blocked in `wait4` on child zombie exit,
+        - stdio/file/pseudo-fs/IPC routed by `OfdKind` (`read`, `write`, `readv`, `writev`, `pread64`, `pwrite64`, `openat`, `close`, `lseek`, `fstat`, `statx`, `getdents64`, `fsync`, `fdatasync`, `truncate`, `ftruncate`, `mkdir`, `mkdirat`, `unlink`, `rmdir`, `unlinkat`, `rename`, `renameat`, `renameat2`, `dup`, `dup2`, `dup3`, `fcntl`), with `EROFS` enforcement on `read_only` mounts and `FilePageCache::invalidate_file` on mutations,
+        - IPC (`pipe2`, `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`),
+        - memory (`mmap` anonymous + file-backed, `mprotect`, `munmap` via `munmap_file`, `brk`),
+        - process (`fork`, `clone`, `clone3`, `execve`, `wait4`),
+        - futex/TLS/rseq (`set_tid_address`, `futex`, `arch_prctl`, `rseq`, `set_robust_list`, `get_robust_list`),
+        - signals (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tgkill`, plus `deliver_pending_signal`),
+        - timers/clocks (`clock_gettime`, `gettimeofday`, `nanosleep`),
+        - identity/misc (`getpid`, `gettid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getpgrp`, `getpgid`, `getsid`, `setsid`, `umask`, `uname`, `sysinfo`, `getrlimit`, `setrlimit`, `prlimit64`, `getcpu`, `getrandom`).
+      - Routes page faults on file-backed VMAs through `file_mmap::resolve_file_page_fault` (delivering `SIGBUS` on `FileFaultOutcome::Sigbus`, `ENOENT`, or `EIO`, and `SIGSEGV` otherwise) and anonymous faults through `page_fault::resolve_page_fault`.
+      - Convenience entry points: `run_agent_kernel_with` and `run_agent_kernel` (fail-closed `UnseededEntropy`).
+  - **Byte-disjoint DMA split & thin bare-metal ELF64 entry binary (`crates/ostd-hv`, allowlisted in `scripts/check-unsafe.py`):**
+    - Default library TCB untouched (zero new default deps). Added optional workspace-local deps `linux-abi`, `virtio-guest`, `snapfs-core` gated behind feature `agent-kernel = ["dep:linux-abi", "dep:virtio-guest", "dep:snapfs-core"]`.
+    - `crates/ostd-hv/src/dma.rs`, `events_time.rs`, `boot.rs`: Added `OstdDmaRegion::into_blk_split` / `OstdFrame::into_blk_split(self) -> (OstdUserFrame, OstdBlkDmaRegion, OstdBlkTransport)` consuming `self` so the original handle cannot be reused. Both DMA halves are non-`Copy`, non-`Clone`, use arena-absolute offsets, and are strictly byte-disjoint (`OstdBlkDmaRegion` permits only `VIRTIO_BLK_RING` or `VIRTIO_BLK_DATA`; `OstdUserDmaRegion` rejects any overlap with either, including zero-length probes strictly inside them). `OstdBlkTransport` holds a `VcpuStateView::duplicate()` and implements `notify` via `hv_dma_notify` and `wait` via `crate::events_time::halt_until_event` (preserving `evt_masked`). `impl virtio_guest::BlkTransport for OstdBlkTransport` is gated behind `#[cfg(feature = "agent-kernel")]`.
+    - `crates/ostd-hv/src/allocator.rs`: Minimal `#![no_std]` `BumpFreeListAllocator<N>` (`GlobalAlloc`, `DEFAULT_AGENT_HEAP_SIZE = 4 MiB`, page-aligned static `.bss` heap, address-ordered coalescing free list, `AtomicBool` re-entrancy guard failing closed on contention) with 4 host unit tests.
+    - `crates/ostd-hv/agent-kernel.ld`: Static `ET_EXEC` ELF64 linker script matching `cvm-hv`'s `HV09` (`elf_loader.rs`) validation rules (`ENTRY(_start)`, `. = 0x200000`, separate 4 KiB-aligned non-overlapping W^X `PT_LOAD` segments: `text` `R-X`, `rodata` `R--`, `data`+`bss` `RW-`, `(p_vaddr ^ p_offset) & 0xFFF == 0`, canonical VAs `< USER_VA_LIMIT`).
+    - `crates/ostd-hv/src/bin/agent-kernel.rs`: `[[bin]] name = "agent-kernel"` (`required-features = ["agent-kernel"]`) with `_start(boot_info_ptr: *const BootInfo) -> !` calling `ostd_hv::boot_with_entry` -> `frame.into_blk_split()` -> `VirtioBlkBlockIo::new` -> `linux_abi::agent_kernel::run_agent_kernel(user_frame, blk)`, `#[global_allocator]`, `#[panic_handler]`, and a host `fn main() {}` stub matching `cvm-hv.rs`.
+- **HV09 ELF64 verification (debug build on `x86_64-unknown-none`):**
+  - `ET_EXEC`, `EM_X86_64`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `e_entry = 0x200000` (inside `R-X` `text`).
+  - `PT_LOAD[0] R-X 0x200000..0x58fe6f`, `PT_LOAD[1] R-- 0x590000..0x5a7f03`, `PT_LOAD[2] RW- 0x5a8000..0x9c3000` (`max_page_end = 9.76 MiB <= 16 MiB [KERNEL_TYPED_MEM]`).
+- **Gotchas / Follow-ups for `LX30` / `IT02`:**
+  - `run_agent_kernel` defaults to fail-closed `UnseededEntropy` (returns `EntropyError::WouldBlock` instead of hardcoding a seed); production bare-metal boot must wire a hardware entropy source (`RDSEED`/`RDRAND` or attested boot seed) into `run_agent_kernel_with`.
+  - `Cargo.lock` contains only workspace-local edges (`virtio-guest`, `linux-abi`, `snapfs-core`).
+  - Symlinks, `#!` shebangs, POSIX `+x` exec checks, and exec-image pinning/`ETXTBSY` remain tracked for `LX30` (inherited from `LX08`).
+
 
 ## LX19
 
