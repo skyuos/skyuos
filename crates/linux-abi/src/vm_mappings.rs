@@ -380,7 +380,7 @@ pub(crate) fn unmap_applied_ops<S: VmSpaceOps>(space: &mut S, asid: u16, ops: &[
 ///
 /// Returns `(applied_count, result)` where ops `[0, applied_count)` have been applied and
 /// TLB-invalidated.
-fn run_map_batch_resumable<S: VmSpaceOps>(
+pub(crate) fn run_map_batch_resumable<S: VmSpaceOps>(
     space: &mut S,
     asid: u16,
     ops: &[MmuOp],
@@ -601,6 +601,73 @@ impl VmMapSet {
         let target = vma.pages.get_mut(idx).ok_or(Errno::EFAULT)?;
         *target = slot;
         Ok(())
+    }
+
+    /// Inserts a validated, non-overlapping [`VmMapping`] directly into this set without touching
+    /// hardware PTEs (used by `crate::execve` to stage a new address space before atomic commit).
+    pub(crate) fn insert_prepared_vma(&mut self, vma: VmMapping) -> Result<(), Errno> {
+        if !vma.start.is_multiple_of(PAGE_SIZE)
+            || !vma.end.is_multiple_of(PAGE_SIZE)
+            || vma.start < USER_MMAP_MIN
+            || vma.end > USER_VA_LIMIT
+            || vma.start >= vma.end
+        {
+            return Err(Errno::EINVAL);
+        }
+        let expected_pages =
+            usize::try_from((vma.end - vma.start) / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
+        if vma.pages.len() != expected_pages {
+            return Err(Errno::EINVAL);
+        }
+        if self.has_overlap(vma.start, vma.end) {
+            return Err(Errno::EEXIST);
+        }
+        self.mappings.insert(vma.start, vma);
+        Ok(())
+    }
+
+    /// Collects `MmuOp::map` entries for every present page in every mapped VMA (used by
+    /// `crate::execve` for bounded `MmuBatch` pre-population and same-ASID rollback).
+    pub(crate) fn collect_all_mapped_ops(&self) -> Result<Vec<MmuOp>, Errno> {
+        let mut ops = Vec::new();
+        for vma in self.mappings.values() {
+            if !vma.is_mapped() {
+                continue;
+            }
+            for (idx, slot) in vma.pages.iter().enumerate() {
+                if let PageSlot::Present { frame, cow } = *slot {
+                    let va = vma.start + (idx as u64) * PAGE_SIZE;
+                    let eff = effective_pte_prot(vma.prot, cow);
+                    ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                    ops.push(MmuOp::map(va, frame.gpa(), eff));
+                }
+            }
+        }
+        Ok(ops)
+    }
+
+    /// Releases and scrubs every [`PageSlot::Present`] frame owned by this set without issuing
+    /// `unmap` hypercalls (used after a staged set is discarded or its PTEs were already replaced).
+    pub(crate) fn release_all_frames_and_scrub<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+    ) -> Result<(), Errno> {
+        let mut first_err: Option<Errno> = None;
+        let mappings = core::mem::take(&mut self.mappings);
+        for vma in mappings.into_values() {
+            if let Err(err) = release_and_scrub_slots(space, alloc, &vma.pages) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        self.brk_base = 0;
+        self.brk_cur = 0;
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Iterates over all VMAs in ascending virtual address order.

@@ -25,3 +25,6 @@ zeroize = { version = "1", default-features = false, features = ["derive"] }
 p0-frame = { path = "../p0-frame", features = ["mock"] }
 snapfs-core = { path = "../snapfs-core" }
 virtio-guest = { path = "../virtio-guest" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
