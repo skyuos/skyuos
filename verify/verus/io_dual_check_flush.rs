@@ -127,6 +127,13 @@ verus! {
 pub spec const INTERLEAVE_BLOCKS: nat = 8;
 pub spec const XTS_BLOCK_LEN: nat = 16;
 pub spec const XTS_DATA_UNIT_SIZE: nat = 4096;
+pub spec const MAX_UNIT_BATCHES: nat = 32;
+
+pub proof fn lemma_max_unit_batches_matches_data_unit()
+    ensures
+        MAX_UNIT_BATCHES * INTERLEAVE_BLOCKS * XTS_BLOCK_LEN == XTS_DATA_UNIT_SIZE,
+{
+}
 
 /// One 8-lane interleaved batch checked by `encrypt_8_checked` /
 /// `encrypt_8_checked_in_place` in `crates/p0-vaes`.
@@ -308,6 +315,22 @@ pub open spec fn unit_prefix_written_and_verified(
     &&& (forall|k: int| written_count as int <= k < buf.len() ==> (#[trigger] buf[k]) is None && !verified[k])
 }
 
+/// Phase predicate for `UnitPhase::ComparePassed`: batch `batch_idx` has already
+/// been marked verified by `spec_compare_batch`, while `caller_buf[batch_idx]`
+/// remains `None` until `spec_write_back_batch` commits it.
+pub open spec fn unit_prefix_compare_passed(
+    buf: Seq<Option<nat>>,
+    verified: Seq<bool>,
+    batch_idx: nat,
+) -> bool {
+    &&& buf.len() == verified.len()
+    &&& batch_idx < buf.len()
+    &&& (forall|k: int| 0 <= k < batch_idx as int ==> (#[trigger] buf[k]) is Some && verified[k])
+    &&& buf[batch_idx as int] is None
+    &&& verified[batch_idx as int]
+    &&& (forall|k: int| (batch_idx + 1) as int <= k < buf.len() ==> (#[trigger] buf[k]) is None && !verified[k])
+}
+
 pub open spec fn is_halted(s: DualCheckState) -> bool {
     s.mode is Halted
 }
@@ -341,7 +364,7 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
                         DualCheckOutcome::Emitted { batches_verified } => {
                             &&& s.released
                             &&& batches_verified == s.caller_buf.len()
-                            &&& batches_verified > 0
+                            &&& 0 < batches_verified <= MAX_UNIT_BATCHES
                             &&& all_batches_written_and_verified(s.caller_buf, s.batch_verified)
                         }
                         DualCheckOutcome::Rejected { error } => {
@@ -353,7 +376,7 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
                 }
                 UnitPhase::BetweenBatches { total_batches, next_batch } => {
                     &&& !s.released
-                    &&& total_batches > 0
+                    &&& 0 < total_batches <= MAX_UNIT_BATCHES
                     &&& next_batch <= total_batches
                     &&& s.caller_buf.len() == total_batches
                     &&& unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, next_batch)
@@ -361,7 +384,7 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
                 UnitPhase::ForwardDone { total_batches, batch_idx, pending } => {
                     &&& !s.released
                     &&& !s.scratch_zeroed
-                    &&& total_batches > 0
+                    &&& 0 < total_batches <= MAX_UNIT_BATCHES
                     &&& batch_idx < total_batches
                     &&& valid_batch(pending)
                     &&& s.caller_buf.len() == total_batches
@@ -370,12 +393,12 @@ pub open spec fn dual_check_inv(s: DualCheckState) -> bool {
                 UnitPhase::ComparePassed { total_batches, batch_idx, pending } => {
                     &&& !s.released
                     &&& !s.scratch_zeroed
-                    &&& total_batches > 0
+                    &&& 0 < total_batches <= MAX_UNIT_BATCHES
                     &&& batch_idx < total_batches
                     &&& valid_batch(pending)
                     &&& all_lanes_ok(pending)
                     &&& s.caller_buf.len() == total_batches
-                    &&& unit_prefix_written_and_verified(s.caller_buf, s.batch_verified, batch_idx)
+                    &&& unit_prefix_compare_passed(s.caller_buf, s.batch_verified, batch_idx)
                 }
             }
         }
@@ -458,23 +481,29 @@ pub open spec fn halt_on_mismatch(s: DualCheckState, block_offset: nat) -> DualC
 }
 
 /// Models `XtsDualCheck::halt_and_zeroize` and `Drop`.
+/// Restricted to `UnitPhase::Idle`, matching Rust's `&mut self` exclusivity
+/// (cannot interleave mid-unit between `ForwardBatch` and `WriteBackBatch`).
 pub open spec fn spec_halt_and_zeroize(s: DualCheckState) -> DualCheckState {
-    DualCheckState {
-        mode: DualCheckMode::Halted {
-            keys_zeroed: true,
-            schedules_zeroed: true,
-            output_released: false,
-        },
-        unit_phase: UnitPhase::Idle,
-        enc_data_rk_live: false,
-        dec_data_rk_live: false,
-        enc_tweak_rk_live: false,
-        ver_tweak_rk_live: false,
-        scratch_zeroed: true,
-        caller_buf: s.caller_buf,
-        batch_verified: s.batch_verified,
-        released: false,
-        last_outcome: DualCheckOutcome::Zeroized,
+    if s.unit_phase != UnitPhase::Idle {
+        s
+    } else {
+        DualCheckState {
+            mode: DualCheckMode::Halted {
+                keys_zeroed: true,
+                schedules_zeroed: true,
+                output_released: false,
+            },
+            unit_phase: UnitPhase::Idle,
+            enc_data_rk_live: false,
+            dec_data_rk_live: false,
+            enc_tweak_rk_live: false,
+            ver_tweak_rk_live: false,
+            scratch_zeroed: true,
+            caller_buf: s.caller_buf,
+            batch_verified: s.batch_verified,
+            released: false,
+            last_outcome: DualCheckOutcome::Zeroized,
+        }
     }
 }
 
@@ -489,11 +518,11 @@ pub open spec fn reject_halted(s: DualCheckState) -> DualCheckState {
     }
 }
 
-/// Begins a new `encrypt_data_unit` call over `total_batches > 0` 8-block batches.
+/// Begins a new `encrypt_data_unit` call over `1..=MAX_UNIT_BATCHES` 8-block batches.
 pub open spec fn spec_start_unit(s: DualCheckState, total_batches: nat) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
-    } else if s.unit_phase != UnitPhase::Idle || total_batches == 0 {
+    } else if s.unit_phase != UnitPhase::Idle || total_batches == 0 || total_batches > MAX_UNIT_BATCHES {
         s
     } else {
         DualCheckState {
@@ -536,8 +565,9 @@ pub open spec fn spec_forward_batch(s: DualCheckState, batch: BatchCheckInput) -
 }
 
 /// Inverse-decrypt + independent tweak comparison across all 8 lanes.
-/// On any mismatch, immediately wipes the ENTIRE `caller_buf` (including
-/// earlier batches already written), scratch, and all four round-key schedules.
+/// Records `batch_verified[batch_idx] = true` strictly when `all_lanes_ok(pending)`
+/// holds (never in `spec_write_back_batch`). On any mismatch, immediately wipes
+/// the ENTIRE `caller_buf`, scratch, and all four round-key schedules.
 pub open spec fn spec_compare_batch(s: DualCheckState) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
@@ -551,6 +581,7 @@ pub open spec fn spec_compare_batch(s: DualCheckState) -> DualCheckState {
                             batch_idx,
                             pending,
                         },
+                        batch_verified: s.batch_verified.update(batch_idx as int, true),
                         released: false,
                         last_outcome: DualCheckOutcome::InProgress,
                         ..s
@@ -565,7 +596,8 @@ pub open spec fn spec_compare_batch(s: DualCheckState) -> DualCheckState {
 }
 
 /// Writes the verified batch ciphertext into `caller_buf[batch_idx]`.
-/// Only enabled in `ComparePassed` (after `all_lanes_ok(pending)` succeeded).
+/// Only enabled in `ComparePassed`; does NOT touch `batch_verified` (already
+/// set by `spec_compare_batch`).
 pub open spec fn spec_write_back_batch(s: DualCheckState) -> DualCheckState {
     if is_halted(s) {
         reject_halted(s)
@@ -578,7 +610,6 @@ pub open spec fn spec_write_back_batch(s: DualCheckState) -> DualCheckState {
                         next_batch: batch_idx + 1,
                     },
                     caller_buf: s.caller_buf.update(batch_idx as int, Some(pending.ct_digest)),
-                    batch_verified: s.batch_verified.update(batch_idx as int, true),
                     released: false,
                     last_outcome: DualCheckOutcome::InProgress,
                     ..s
@@ -845,7 +876,9 @@ pub proof fn lemma_dual_check_step_preserves_inv(s: DualCheckState, act: DualChe
 {
     match act {
         DualCheckAction::StartUnit { total_batches } => {
-            if is_ready(s) && s.unit_phase == UnitPhase::Idle && total_batches > 0 {
+            if is_ready(s) && s.unit_phase == UnitPhase::Idle
+                && 0 < total_batches && total_batches <= MAX_UNIT_BATCHES
+            {
                 let s2 = spec_start_unit(s, total_batches);
                 assert(buf_only_verified(s2.caller_buf, s2.batch_verified));
                 assert(unit_prefix_written_and_verified(s2.caller_buf, s2.batch_verified, 0));
@@ -853,10 +886,36 @@ pub proof fn lemma_dual_check_step_preserves_inv(s: DualCheckState, act: DualChe
         }
         DualCheckAction::CompareBatch => {
             if is_ready(s) {
-                let s2 = spec_compare_batch(s);
-                assert(buf_only_verified(s2.caller_buf, s2.batch_verified));
-                if is_halted(s2) {
-                    assert(buf_all_none(s2.caller_buf));
+                match s.unit_phase {
+                    UnitPhase::ForwardDone { total_batches, batch_idx, pending } => {
+                        let s2 = spec_compare_batch(s);
+                        if all_lanes_ok(pending) {
+                            assert(unit_prefix_compare_passed(s2.caller_buf, s2.batch_verified, batch_idx)) by {
+                                assert forall|k: int| 0 <= k < batch_idx as int
+                                    implies (#[trigger] s2.caller_buf[k]) is Some && s2.batch_verified[k] by {
+                                    assert(s2.caller_buf[k] == s.caller_buf[k]);
+                                    assert(s2.batch_verified[k] == s.batch_verified[k]);
+                                }
+                                assert forall|k: int| (batch_idx + 1) as int <= k < total_batches as int
+                                    implies (#[trigger] s2.caller_buf[k]) is None && !s2.batch_verified[k] by {
+                                    assert(s2.caller_buf[k] == s.caller_buf[k]);
+                                    assert(s2.batch_verified[k] == s.batch_verified[k]);
+                                }
+                            }
+                            assert(buf_only_verified(s2.caller_buf, s2.batch_verified)) by {
+                                assert forall|k: int| 0 <= k < s2.caller_buf.len()
+                                    && (#[trigger] s2.caller_buf[k]) is Some
+                                    implies s2.batch_verified[k] by {
+                                    assert(s2.caller_buf[k] == s.caller_buf[k]);
+                                    assert(k != batch_idx as int);
+                                }
+                            }
+                        } else {
+                            assert(buf_only_verified(s2.caller_buf, s2.batch_verified));
+                            assert(buf_all_none(s2.caller_buf));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -865,11 +924,14 @@ pub proof fn lemma_dual_check_step_preserves_inv(s: DualCheckState, act: DualChe
                 match s.unit_phase {
                     UnitPhase::ComparePassed { total_batches, batch_idx, pending } => {
                         let s2 = spec_write_back_batch(s);
+                        assert(unit_prefix_compare_passed(s.caller_buf, s.batch_verified, batch_idx));
                         assert forall|k: int| #![auto] 0 <= k < (batch_idx + 1) as int
                             implies s2.caller_buf[k] is Some && s2.batch_verified[k] by {
                             if k < batch_idx as int {
                                 assert(s2.caller_buf[k] == s.caller_buf[k]);
                                 assert(s2.batch_verified[k] == s.batch_verified[k]);
+                            } else {
+                                assert(s2.batch_verified[k] == s.batch_verified[batch_idx as int]);
                             }
                         }
                         assert forall|k: int| #![auto] (batch_idx + 1) as int <= k < total_batches as int
@@ -895,6 +957,74 @@ pub proof fn lemma_dual_check_step_preserves_inv(s: DualCheckState, act: DualChe
                                 let _ = s.batch_verified[k];
                             }
                             assert(all_batches_written_and_verified(s.caller_buf, s.batch_verified));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fix B: Explicit step-level binding between `caller_buf` writes and
+/// `ComparePassed`. Whenever `caller_buf[k]` transitions from `None` to `Some`
+/// across any `dual_check_step(s, act)` with length unchanged, the pre-state
+/// MUST be `Ready` in `UnitPhase::ComparePassed` at `batch_idx == k` with
+/// `all_lanes_ok(pending)` (and `act` must be `WriteBackBatch`).
+pub proof fn lemma_caller_buf_write_requires_compare_passed(
+    s: DualCheckState,
+    act: DualCheckAction,
+    k: int,
+)
+    requires
+        dual_check_inv(s),
+        ({
+            let s2 = dual_check_step(s, act);
+            &&& s2.caller_buf.len() == s.caller_buf.len()
+            &&& 0 <= k < s.caller_buf.len()
+            &&& s.caller_buf[k] is None
+            &&& s2.caller_buf[k] is Some
+        }),
+    ensures
+        is_ready(s),
+        act is WriteBackBatch,
+        match s.unit_phase {
+            UnitPhase::ComparePassed { batch_idx, pending, .. } => {
+                batch_idx as int == k && all_lanes_ok(pending)
+            }
+            _ => false,
+        },
+{
+    match act {
+        DualCheckAction::WriteBackBatch => {
+            if is_ready(s) {
+                match s.unit_phase {
+                    UnitPhase::ComparePassed { batch_idx, pending, .. } => {
+                        let s2 = spec_write_back_batch(s);
+                        if k != batch_idx as int {
+                            assert(s2.caller_buf[k] == s.caller_buf[k]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        DualCheckAction::StartUnit { total_batches } => {
+            let s2 = spec_start_unit(s, total_batches);
+            if is_ready(s) && s.unit_phase == UnitPhase::Idle
+                && 0 < total_batches && total_batches <= MAX_UNIT_BATCHES
+            {
+                assert(s2.caller_buf[k] is None);
+            }
+        }
+        DualCheckAction::CompareBatch => {
+            let s2 = spec_compare_batch(s);
+            if is_ready(s) {
+                match s.unit_phase {
+                    UnitPhase::ForwardDone { pending, .. } => {
+                        if !all_lanes_ok(pending) {
+                            assert(s2.caller_buf[k] is None);
                         }
                     }
                     _ => {}
@@ -963,6 +1093,7 @@ pub proof fn lemma_witness_valid_two_batch_unit_trace()
         block_offset_idx: 8,
         ct_digest: 200,
     };
+    assert(MAX_UNIT_BATCHES == 32);
     let s0 = spec_new();
     let s1 = spec_start_unit(s0, 2);
     let s2 = spec_forward_batch(s1, b0);
@@ -995,6 +1126,7 @@ pub proof fn lemma_witness_later_batch_ct_mismatch_wipes_trace()
     ensures
         exists|s_mid: DualCheckState, s_fail: DualCheckState, s_reenc: DualCheckState, s_dec: DualCheckState| #![auto] {
             &&& dual_check_inv(s_mid)
+            &&& s_mid.caller_buf.len() == 2
             &&& s_mid.caller_buf[0] == Some(100nat)
             &&& is_halted(s_fail)
             &&& !s_fail.released
@@ -1024,6 +1156,7 @@ pub proof fn lemma_witness_later_batch_ct_mismatch_wipes_trace()
         block_offset_idx: 8,
         ct_digest: 200,
     };
+    assert(MAX_UNIT_BATCHES == 32);
     let s0 = spec_new();
     let s1 = spec_start_unit(s0, 2);
     let s2 = spec_forward_batch(s1, b0);
@@ -1083,6 +1216,7 @@ pub proof fn lemma_witness_tweak_and_padding_fault_traces()
         block_offset_idx: 8,
         ct_digest: 20,
     };
+    assert(MAX_UNIT_BATCHES == 32);
     let s0 = spec_start_unit(spec_new(), 1);
     let s_tw = spec_compare_batch(spec_forward_batch(s0, b_tw));
     let s_pad = spec_compare_batch(spec_forward_batch(s0, b_pad));
@@ -1475,6 +1609,7 @@ pub open spec fn flush_group_inv(s: FlushGroupState) -> bool {
     })
     &&& (forall|e: nat| s.flush_completed_ok_epochs.contains(e) ==> s.retired_epochs.contains(e))
     &&& (forall|e: nat| #![auto] s.failed_epochs.contains_key(e) ==> s.retired_epochs.contains(e))
+    &&& s.flush_completed_ok_epochs.disjoint(s.failed_epochs.dom())
 }
 
 pub open spec fn spec_flush_new(device_id: nat) -> FlushGroupState {
@@ -2241,6 +2376,7 @@ proof fn lemma_advance_epoch_ids_preserves_inv(s: FlushGroupState)
         }),
         (forall|e: nat| s.flush_completed_ok_epochs.contains(e) ==> s.retired_epochs.contains(e)),
         (forall|e: nat| #![auto] s.failed_epochs.contains_key(e) ==> s.retired_epochs.contains(e)),
+        s.flush_completed_ok_epochs.disjoint(s.failed_epochs.dom()),
     ensures
         flush_group_inv(advance_epoch_ids(s)),
 {
@@ -2301,6 +2437,7 @@ proof fn lemma_finalize_promoted_preserves_inv(s: FlushGroupState, out: Seq<Flus
         (forall|e: nat| s.flush_issued_after_writes.contains(e) ==> e < s.active.epoch),
         (forall|e: nat| s.flush_completed_ok_epochs.contains(e) ==> s.retired_epochs.contains(e)),
         (forall|e: nat| #![auto] s.failed_epochs.contains_key(e) ==> s.retired_epochs.contains(e)),
+        s.flush_completed_ok_epochs.disjoint(s.failed_epochs.dom()),
     ensures
         flush_group_inv(finalize_promoted_active(s, out).0),
 {
