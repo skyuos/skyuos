@@ -748,7 +748,9 @@ impl SnapAckQueue {
     /// Returns `true` iff the slot bit was still set when rolled back (meaning
     /// Partition 0 has not consumed it yet and the caller should return `Err` so
     /// the agent retries), or `false` if Partition 0 already raced and consumed it.
-    pub fn rollback_slot(&self, partition_id: u16, ack_dma_off: u32) -> bool {
+    /// Note that a failed doorbell IPI may still have been delivered (at-least-once
+    /// semantics); Partition 0 must handle `SnapCommitAckNotice` idempotently.
+    pub(crate) fn rollback_slot(&self, partition_id: u16, ack_dma_off: u32) -> bool {
         if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
             return false;
         }
@@ -933,10 +935,11 @@ pub struct SnapCommitAckOutcome {
 ///    `raise_events_and_check_poll_active` and sends a doorbell IPI iff `poll_active == 0`.
 ///    If `send_doorbell_ipi` fails, atomically rolls back the slot bit:
 ///    - if the bit was still set (Partition 0 had not consumed it yet), returns
-///      `Err(ipi_err)` so the agent's `renotify_snapshot_commit` can retry cleanly
-///      (`0 -> 1` + fresh IPI);
+///      `Err(ipi_err)` (at-least-once; `Err` means possibly delivered, so
+///      Partition 0 must treat notices idempotently) so the agent's
+///      `renotify_snapshot_commit` can retry cleanly (`0 -> 1` + fresh IPI);
 ///    - if Partition 0 already raced and consumed the bit, returns `Ok` with
-///      `ipi_sent = false` (zero lost ack, zero duplicate).
+///      `ipi_sent = false` (no lost ack).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_snap_commit_ack<S, R, I>(
     map: &StaticPartitionMap,
@@ -977,9 +980,10 @@ where
         let worker_polling = shared.raise_events_and_check_poll_active(P0_EV_SNAP_ACK);
         if !worker_polling {
             if let Err(ipi_err) = ipi_sender.send_doorbell_ipi(route.target_core_id) {
-                // Roll back so the caller sees the error and `renotify_snapshot_commit`
-                // can retry a fresh `0 -> 1` transition; if P0 already consumed the bit,
-                // return `Ok` (zero lost ack, zero duplicate).
+                // Roll back so the caller sees the error (at-least-once; Err means
+                // possibly delivered, so P0 must treat notices idempotently) and
+                // `renotify_snapshot_commit` can retry a fresh `0 -> 1` transition;
+                // if P0 already consumed the bit, return `Ok` (no lost ack).
                 if queue.rollback_slot(caller_partition_id, ack_dma_off) {
                     return Err(ipi_err.into());
                 }
@@ -1046,7 +1050,8 @@ pub const fn encode_snap_ack_notice_le(notice: SnapCommitAckNotice) -> [u8; SNAP
 /// notices are synthesized from per-agent bitmaps in deterministic
 /// `(partition_id, slot_idx)` order (not FIFO). Partition 0 must loop
 /// `PollSnapCommitAcks` until `count < cap` before sleeping so every pending
-/// slot is drained.
+/// slot is drained. A poll returning `0` after `P0_EV_SNAP_ACK` is expected
+/// following a rollback.
 ///
 /// Enforces `out_gpa >= p0_rodata_end` (matching `P0ProtLayout::rodata_end`) so
 /// hypervisor writes can never target measured Partition 0 `.text` or `.rodata`.
