@@ -18,11 +18,15 @@
 //!   chunk_count, stream_len, tag_chain_digest)` (protecting empty packs and
 //!   blocking truncate-and-refooter or whole-chunk swap attacks) followed by a
 //!   `BLAKE3-256` footer matching `ckpt-types` integrity conventions.
-//! - **Single-use IDs:** [`PackId`] and [`IndexId`] hide their inner `[u8; 16]`
-//!   and require [`PackIdRegistry`] / [`IndexIdRegistry`] when creating writers
-//!   or sealing indices so IDs cannot be reused within a registry by construction.
-//!   Persistent cross-reboot uniqueness is enforced by `CK05`/`CK06` using a
-//!   CSPRNG `EntropySource` and coordinator/manifest history.
+//! - **Single-use CSPRNG IDs:** [`PackId`] and [`IndexId`] hide their inner
+//!   `[u8; 16]` and are drawn internally inside [`PackfileWriter::new`] and
+//!   [`PackIndex::encode_sealed`] / [`PackIndex::encode_sealed_with_ref`] from a
+//!   caller-supplied [`EntropySource`]. Callers can never pass a copied or
+//!   previously seen ID back into encryption. `EntropySource` is a trust boundary
+//!   and **must** be a CSPRNG in production (`CK05` wires the real CSPRNG; all
+//!   current implementations are test doubles). On crash/retry, never re-encrypt
+//!   under a retried or journaled ID — either re-upload identical ciphertext or
+//!   call `new` / `encode_sealed*` to draw a fresh 128-bit ID.
 //! - **Sealed index object:** [`PackIndex`] encrypts and authenticates its entire
 //!   canonical payload under a dedicated HKDF key (`skyuos/index/v1` + fresh
 //!   random [`IndexId`]) with AAD binding `(tenant_id, index_id, ct_len)`.
@@ -89,7 +93,7 @@ use ckpt_types::{ObjectRef, DIGEST_256_LEN, MAX_OBJECT_KEY_LEN, MAX_PACKS};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::identity::EntropySource;
+use crate::identity::{EntropySource, IdentityError};
 use crate::mock_kms::DEK_LEN;
 
 /// Magic bytes identifying a SkyuOS packfile header (version 1).
@@ -251,7 +255,7 @@ pub enum PackfileError {
     /// Index identifier was all zeros.
     InvalidIndexId,
     /// CSPRNG [`EntropySource`] failed while generating a fresh ID.
-    EntropyFailed,
+    EntropyFailed(IdentityError),
     /// Tenant DEK was all zeros.
     DegenerateKey,
     /// Requested HKDF-Expand output length exceeded `255 * 32` bytes.
@@ -321,10 +325,8 @@ pub enum PackfileError {
     },
     /// Embedded extent header disagreed with the index entry or stream bounds.
     InvalidExtentHeader,
-    /// Duplicate or reused pack ID encountered in a [`PackIndex`] or [`PackIdRegistry`].
+    /// Duplicate pack ID encountered in a [`PackIndex`].
     DuplicatePackId,
-    /// Duplicate or reused index ID encountered in an [`IndexIdRegistry`].
-    DuplicateIndexId,
     /// Duplicate object store key encountered in a [`PackIndex`].
     DuplicateObjectKey,
     /// Duplicate extent key encountered in a [`PackIndex`].
@@ -358,7 +360,9 @@ impl fmt::Display for PackfileError {
             ),
             Self::InvalidPackId => f.write_str("pack ID must be nonzero"),
             Self::InvalidIndexId => f.write_str("index ID must be nonzero"),
-            Self::EntropyFailed => f.write_str("entropy source failed while generating ID"),
+            Self::EntropyFailed(err) => {
+                write!(f, "entropy source failed while generating ID: {err}")
+            }
             Self::DegenerateKey => f.write_str("tenant DEK must not be all zeros"),
             Self::HkdfLengthTooLarge => f.write_str("HKDF-Expand output exceeds 255 * 32 bytes"),
             Self::MessageTooLarge => f.write_str("message exceeds AES-256-GCM length limit"),
@@ -410,8 +414,7 @@ impl fmt::Display for PackfileError {
                 )
             }
             Self::InvalidExtentHeader => f.write_str("invalid or mismatched extent header"),
-            Self::DuplicatePackId => f.write_str("duplicate or reused pack ID"),
-            Self::DuplicateIndexId => f.write_str("duplicate or reused index ID"),
+            Self::DuplicatePackId => f.write_str("duplicate pack ID in pack index"),
             Self::DuplicateObjectKey => f.write_str("duplicate object key in pack index"),
             Self::DuplicateExtentKey => f.write_str("duplicate extent key in pack index"),
             Self::UnknownPackId => f.write_str("extent references unknown pack ID"),
@@ -552,6 +555,10 @@ impl TryFrom<String> for ExtentKey {
 }
 
 /// Single-use random 128-bit packfile identifier (guaranteed nonzero; inner bytes private).
+///
+/// Generated exclusively inside [`PackfileWriter::new`] from a CSPRNG
+/// [`EntropySource`] so callers can never pass a copied or reused ID back into
+/// encryption.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackId([u8; PACK_ID_LEN]);
 
@@ -560,11 +567,12 @@ impl PackId {
     ///
     /// Retries once if the entropy source produces all zeros (probability `2^-128`);
     /// returns [`PackfileError::InvalidPackId`] if a second draw is also zero.
-    pub fn generate(rng: &mut impl EntropySource) -> Result<Self, PackfileError> {
+    /// `rng` is a trust boundary and **must** be a CSPRNG in production.
+    pub(crate) fn generate<E: EntropySource + ?Sized>(rng: &mut E) -> Result<Self, PackfileError> {
         let mut bytes = [0u8; PACK_ID_LEN];
         for _ in 0..2 {
             rng.fill_bytes(&mut bytes)
-                .map_err(|_| PackfileError::EntropyFailed)?;
+                .map_err(PackfileError::EntropyFailed)?;
             if !is_all_zero(&bytes) {
                 return Ok(Self(bytes));
             }
@@ -586,63 +594,12 @@ impl PackId {
     pub const fn as_bytes(&self) -> &[u8; PACK_ID_LEN] {
         &self.0
     }
-
-    /// Returns `true` if all 16 bytes are zero.
-    #[inline]
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        is_all_zero(&self.0)
-    }
-}
-
-/// Tracks issued [`PackId`] values so a caller never reuses a pack ID across encryptions.
-///
-/// Intentionally non-`Clone` to prevent accidental registry duplication. Required by
-/// [`PackfileWriter::new`]. Persistent uniqueness across reboots is enforced by
-/// `CK05`/`CK06` using CSPRNG entropy (never re-encrypting a retried/journaled ID).
-#[derive(Debug, Default)]
-pub struct PackIdRegistry {
-    used: BTreeSet<PackId>,
-}
-
-impl PackIdRegistry {
-    /// Creates an empty registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Records `pack_id` as used, rejecting zero or previously registered IDs.
-    pub fn claim(&mut self, pack_id: PackId) -> Result<(), PackfileError> {
-        if pack_id.is_zero() {
-            return Err(PackfileError::InvalidPackId);
-        }
-        if !self.used.insert(pack_id) {
-            return Err(PackfileError::DuplicatePackId);
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if `pack_id` has already been claimed.
-    #[must_use]
-    pub fn contains(&self, pack_id: &PackId) -> bool {
-        self.used.contains(pack_id)
-    }
-
-    /// Returns the number of claimed pack IDs.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.used.len()
-    }
-
-    /// Returns `true` if no pack IDs have been claimed.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.used.is_empty()
-    }
 }
 
 /// Single-use random 128-bit index identifier (guaranteed nonzero; inner bytes private).
+///
+/// Generated exclusively inside [`PackIndex::encode_sealed`] /
+/// [`PackIndex::encode_sealed_with_ref`] from a CSPRNG [`EntropySource`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IndexId([u8; INDEX_ID_LEN]);
 
@@ -651,11 +608,12 @@ impl IndexId {
     ///
     /// Retries once if the entropy source produces all zeros (probability `2^-128`);
     /// returns [`PackfileError::InvalidIndexId`] if a second draw is also zero.
-    pub fn generate(rng: &mut impl EntropySource) -> Result<Self, PackfileError> {
+    /// `rng` is a trust boundary and **must** be a CSPRNG in production.
+    pub(crate) fn generate<E: EntropySource + ?Sized>(rng: &mut E) -> Result<Self, PackfileError> {
         let mut bytes = [0u8; INDEX_ID_LEN];
         for _ in 0..2 {
             rng.fill_bytes(&mut bytes)
-                .map_err(|_| PackfileError::EntropyFailed)?;
+                .map_err(PackfileError::EntropyFailed)?;
             if !is_all_zero(&bytes) {
                 return Ok(Self(bytes));
             }
@@ -676,58 +634,6 @@ impl IndexId {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; INDEX_ID_LEN] {
         &self.0
-    }
-
-    /// Returns `true` if all 16 bytes are zero.
-    #[inline]
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        is_all_zero(&self.0)
-    }
-}
-
-/// Tracks issued [`IndexId`] values so a caller never reuses an index encryption key/nonce pair.
-///
-/// Intentionally non-`Clone` to prevent accidental registry duplication.
-#[derive(Debug, Default)]
-pub struct IndexIdRegistry {
-    used: BTreeSet<IndexId>,
-}
-
-impl IndexIdRegistry {
-    /// Creates an empty registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Records `index_id` as used, rejecting zero or previously registered IDs.
-    pub fn claim(&mut self, index_id: IndexId) -> Result<(), PackfileError> {
-        if index_id.is_zero() {
-            return Err(PackfileError::InvalidIndexId);
-        }
-        if !self.used.insert(index_id) {
-            return Err(PackfileError::DuplicateIndexId);
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if `index_id` has already been claimed.
-    #[must_use]
-    pub fn contains(&self, index_id: &IndexId) -> bool {
-        self.used.contains(index_id)
-    }
-
-    /// Returns the number of claimed index IDs.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.used.len()
-    }
-
-    /// Returns `true` if no index IDs have been claimed.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.used.is_empty()
     }
 }
 
@@ -865,9 +771,6 @@ pub(crate) fn derive_pack_key(
     if is_all_zero(tenant_dek) {
         return Err(PackfileError::DegenerateKey);
     }
-    if pack_id.is_zero() {
-        return Err(PackfileError::InvalidPackId);
-    }
     derive_domain_key(PACK_HKDF_DOMAIN, tenant_dek, tenant_id, pack_id.as_bytes())
 }
 
@@ -880,9 +783,6 @@ pub(crate) fn derive_extent_mac_key(
 ) -> Result<PackKey, PackfileError> {
     if is_all_zero(tenant_dek) {
         return Err(PackfileError::DegenerateKey);
-    }
-    if pack_id.is_zero() {
-        return Err(PackfileError::InvalidPackId);
     }
     derive_domain_key(
         EXTENT_MAC_HKDF_DOMAIN,
@@ -901,9 +801,6 @@ pub(crate) fn derive_index_key(
 ) -> Result<PackKey, PackfileError> {
     if is_all_zero(tenant_dek) {
         return Err(PackfileError::DegenerateKey);
-    }
-    if index_id.is_zero() {
-        return Err(PackfileError::InvalidIndexId);
     }
     derive_domain_key(
         INDEX_HKDF_DOMAIN,
@@ -1490,8 +1387,9 @@ impl PackfileSealResult {
 ///
 /// Reserves header space directly at the front of its single wire buffer so
 /// [`Self::finish`] patches the header in place without allocating a second 16 MiB
-/// copy. Consumes `self` in [`Self::finish`] and requires `&mut PackIdRegistry`
-/// in [`Self::new`] so pack IDs cannot be reused within a registry by construction.
+/// copy. Consumes `self` in [`Self::finish`] and draws a fresh random [`PackId`]
+/// internally from `rng: &mut E` (`E: EntropySource + ?Sized`) so callers can
+/// never pass a copied or reused ID back into encryption.
 pub struct PackfileWriter {
     tenant_id: TenantId,
     pack_id: PackId,
@@ -1511,25 +1409,28 @@ pub struct PackfileWriter {
 }
 
 impl PackfileWriter {
-    /// Creates a new packfile writer for `tenant_id` using a single-use `pack_id`
-    /// claimed from `registry`.
+    /// Creates a new packfile writer for `tenant_id`, drawing a fresh nonzero
+    /// random [`PackId`] internally from `rng`.
     ///
-    /// Derives unique per-packfile AES-256-GCM and keyed-BLAKE3 extent MAC keys.
-    /// Rejects zero `pack_id`, reused `pack_id`, and all-zero `tenant_dek`
-    /// (without consuming `pack_id` if key validation fails).
-    pub fn new(
+    /// `rng` is a trust boundary and **must** be a CSPRNG in production (`CK05`
+    /// wires the real CSPRNG; current test impls are doubles). Rejects all-zero
+    /// `tenant_dek` before drawing from `rng`. On crash/retry, never re-encrypt
+    /// under a previously issued `PackId`.
+    pub fn new<E: EntropySource + ?Sized>(
         tenant_id: TenantId,
-        pack_id: PackId,
-        registry: &mut PackIdRegistry,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
+        rng: &mut E,
     ) -> Result<Self, PackfileError> {
         let header_len = packfile_header_len(tenant_id.as_bytes().len());
         if header_len + PACKFILE_META_FRAME_LEN + PACKFILE_FOOTER_LEN > PACKFILE_MAX_BYTES {
             return Err(PackfileError::InvalidTenantId);
         }
+        if is_all_zero(tenant_dek) {
+            return Err(PackfileError::DegenerateKey);
+        }
+        let pack_id = PackId::generate(rng)?;
         let pack_key = derive_pack_key(tenant_dek, &tenant_id, &pack_id)?;
         let extent_mac_key = derive_extent_mac_key(tenant_dek, &tenant_id, &pack_id)?;
-        registry.claim(pack_id)?;
         let cipher = Aes256Gcm::from_pack_key(&pack_key);
 
         Ok(Self {
@@ -2319,9 +2220,6 @@ pub struct PackIndexPack {
 
 impl PackIndexPack {
     fn validate(&self) -> Result<(), PackfileError> {
-        if self.pack_id.is_zero() {
-            return Err(PackfileError::InvalidPackId);
-        }
         self.object_ref
             .validate()
             .map_err(|_| PackfileError::InvalidObjectRef)?;
@@ -2576,17 +2474,22 @@ impl PackIndex {
     }
 
     /// Encrypts and seals this index with AES-256-GCM under a dedicated HKDF key
-    /// derived from `(tenant_dek, tenant_id, index_id)`.
+    /// derived from `(tenant_dek, tenant_id, index_id)`, drawing a fresh nonzero
+    /// random [`IndexId`] internally from `rng`.
     ///
-    /// Claims `index_id` from `registry` only after validation and key derivation succeed.
-    pub fn encode_sealed(
+    /// `rng` is a trust boundary and **must** be a CSPRNG in production (`CK05`
+    /// wires the real CSPRNG; current test impls are doubles). Rejects invalid
+    /// indices and all-zero `tenant_dek` before drawing from `rng`. On
+    /// crash/retry, never re-encrypt under a previously issued `IndexId`.
+    pub fn encode_sealed<E: EntropySource + ?Sized>(
         &self,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
-        index_id: IndexId,
-        registry: &mut IndexIdRegistry,
-    ) -> Result<Vec<u8>, PackfileError> {
+        rng: &mut E,
+    ) -> Result<(Vec<u8>, IndexId), PackfileError> {
         self.validate()?;
-        let index_key = derive_index_key(tenant_dek, &self.tenant_id, &index_id)?;
+        if is_all_zero(tenant_dek) {
+            return Err(PackfileError::DegenerateKey);
+        }
         let mut body = ZeroizingBuf::new(self.encode_canonical_body()?);
         let ct_len = u32::try_from(body.len()).map_err(|_| PackfileError::IndexTooLarge)?;
         let header_len = pack_index_header_len(self.tenant_id.as_bytes().len());
@@ -2599,7 +2502,8 @@ impl PackIndex {
             return Err(PackfileError::IndexTooLarge);
         }
 
-        registry.claim(index_id)?;
+        let index_id = IndexId::generate(rng)?;
+        let index_key = derive_index_key(tenant_dek, &self.tenant_id, &index_id)?;
 
         let cipher = Aes256Gcm::from_pack_key(&index_key);
         let aad = encode_index_aad(&self.tenant_id, &index_id, ct_len)?;
@@ -2622,19 +2526,18 @@ impl PackIndex {
         let digest = *blake3::hash(&out).as_bytes();
         out.extend_from_slice(&PACK_INDEX_FOOTER_MAGIC);
         out.extend_from_slice(&digest);
-        Ok(out)
+        Ok((out, index_id))
     }
 
-    /// Seals this index and computes its `ckpt_types::ObjectRef` strictly over the
-    /// stored ciphertext bytes.
-    pub fn encode_sealed_with_ref(
+    /// Seals this index with a freshly drawn [`IndexId`] and computes its
+    /// `ckpt_types::ObjectRef` strictly over the stored ciphertext bytes.
+    pub fn encode_sealed_with_ref<E: EntropySource + ?Sized>(
         &self,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
-        index_id: IndexId,
-        registry: &mut IndexIdRegistry,
+        rng: &mut E,
         key: impl Into<String>,
-    ) -> Result<(Vec<u8>, ObjectRef), PackfileError> {
-        let encoded = self.encode_sealed(tenant_dek, index_id, registry)?;
+    ) -> Result<(Vec<u8>, IndexId, ObjectRef), PackfileError> {
+        let (encoded, index_id) = self.encode_sealed(tenant_dek, rng)?;
         let len = u64::try_from(encoded.len()).map_err(|_| PackfileError::IntegerOverflow)?;
         let obj = ObjectRef {
             key: key.into(),
@@ -2643,7 +2546,7 @@ impl PackIndex {
         };
         obj.validate()
             .map_err(|_| PackfileError::InvalidObjectRef)?;
-        Ok((encoded, obj))
+        Ok((encoded, index_id, obj))
     }
 
     /// Verifies `expected_ref` over the stored ciphertext before decrypting and
@@ -3055,12 +2958,29 @@ mod tests {
         PackId::new(id).expect("nonzero pack id")
     }
 
-    fn sample_index_id(seed: u8) -> IndexId {
-        let mut id = [0u8; INDEX_ID_LEN];
-        for (i, b) in id.iter_mut().enumerate() {
-            *b = seed.wrapping_add((i as u8).wrapping_mul(3)).wrapping_add(5);
+    struct CounterEntropy {
+        next: u64,
+    }
+
+    impl CounterEntropy {
+        fn new(seed: u64) -> Self {
+            Self { next: seed | 1 }
         }
-        IndexId::new(id).expect("nonzero index id")
+    }
+
+    impl EntropySource for CounterEntropy {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), IdentityError> {
+            let mut state = self.next;
+            self.next = self.next.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            for chunk in dest.chunks_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let bytes = state.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
     }
 
     fn incompressible_data(len: usize, seed: u64) -> Vec<u8> {
@@ -3356,17 +3276,17 @@ mod tests {
     #[test]
     fn packfile_round_trip_compressible_incompressible_empty_and_multichunk() {
         let tenant = TenantId::new("tenant-alpha").unwrap();
-        let pack_id = sample_pack_id(0x10);
         let dek = sample_dek(0x22);
-        let mut reg = PackIdRegistry::new();
+        let mut rng = CounterEntropy::new(0x10);
+        let dyn_rng: &mut dyn EntropySource = &mut rng;
 
         let compressible = vec![b'A'; 100_000];
         let incompressible = incompressible_data(80_000, 0xdead_beef_cafe_babe);
         let empty: Vec<u8> = Vec::new();
         let tail = b"final small extent".to_vec();
 
-        let mut writer = PackfileWriter::new(tenant.clone(), pack_id, &mut reg, &dek).unwrap();
-        assert!(reg.contains(&pack_id));
+        let mut writer = PackfileWriter::new(tenant.clone(), &dek, dyn_rng).unwrap();
+        let pack_id = writer.pack_id();
 
         let e0 = writer.append_extent(&compressible).unwrap();
         assert_eq!(e0.compression, CompressionKind::Lz4);
@@ -3387,11 +3307,22 @@ mod tests {
         assert!(sealed.bytes.len() <= PACKFILE_MAX_BYTES);
         assert!(sealed.chunk_count >= 2);
         assert_eq!(sealed.extent_count, 4);
+        assert_eq!(sealed.pack_id, pack_id);
 
-        // Reusing pack_id inside the same registry is rejected by construction.
+        // Consecutive writers over identical plaintext produce distinct IDs and ciphertexts.
+        let mut w_dup = PackfileWriter::new(tenant.clone(), &dek, dyn_rng).unwrap();
+        assert_ne!(w_dup.pack_id(), pack_id);
+        w_dup.append_extent(&compressible).unwrap();
+        w_dup.append_extent(&incompressible).unwrap();
+        w_dup.append_extent(&empty).unwrap();
+        w_dup.append_extent(&tail).unwrap();
+        let s_dup = w_dup.finish().unwrap();
+        assert_ne!(s_dup.bytes, sealed.bytes);
+
+        // All-zero DEK rejected before drawing from rng.
         assert_eq!(
-            PackfileWriter::new(tenant.clone(), pack_id, &mut reg, &dek).unwrap_err(),
-            PackfileError::DuplicatePackId
+            PackfileWriter::new(tenant.clone(), &[0u8; PACKFILE_DEK_LEN], dyn_rng).unwrap_err(),
+            PackfileError::DegenerateKey
         );
 
         let obj_ref = sealed.object_ref("tenant-alpha/pack/0001").unwrap();
@@ -3421,10 +3352,9 @@ mod tests {
     fn packfile_empty_round_trip_and_empty_substitution_rejected() {
         let tenant = TenantId::new("tenant-empty").unwrap();
         let dek = sample_dek(0x55);
-        let mut reg = PackIdRegistry::new();
+        let mut rng = CounterEntropy::new(0x40);
 
-        let p_empty = sample_pack_id(0x40);
-        let w_empty = PackfileWriter::new(tenant.clone(), p_empty, &mut reg, &dek).unwrap();
+        let w_empty = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
         let s_empty = w_empty.finish().unwrap();
         assert_eq!(s_empty.chunk_count, 0);
         assert_eq!(s_empty.stream_len, 0);
@@ -3443,9 +3373,7 @@ mod tests {
         );
 
         // Substituting an empty packfile for a non-empty packfile fails both open_verified and verify_against_index_pack.
-        let p_nonempty = sample_pack_id(0x41);
-        let mut w_nonempty =
-            PackfileWriter::new(tenant.clone(), p_nonempty, &mut reg, &dek).unwrap();
+        let mut w_nonempty = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
         w_nonempty.append_extent(b"important state").unwrap();
         let s_nonempty = w_nonempty.finish().unwrap();
         let nonempty_pack = s_nonempty.index_pack("tenant-empty/pack/1").unwrap();
@@ -3468,20 +3396,18 @@ mod tests {
     fn packfile_enforces_16mib_bound_and_distinguishes_oversized_extent() {
         let tenant = TenantId::new("tenant-big").unwrap();
         let dek = sample_dek(0x88);
-        let mut reg = PackIdRegistry::new();
+        let mut rng = CounterEntropy::new(0x70);
 
         // An incompressible extent of 16 MiB can never fit even an empty packfile (header/chunk/meta/footer overhead).
         let huge = incompressible_data(PACKFILE_MAX_BYTES, 0xaaaa_bbbb_cccc_dddd);
-        let mut w_huge =
-            PackfileWriter::new(tenant.clone(), sample_pack_id(0x6f), &mut reg, &dek).unwrap();
+        let mut w_huge = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
         assert_eq!(
             w_huge.append_extent_with_compression(&huge, false),
             Err(PackfileError::ExtentTooLarge)
         );
         assert_eq!(w_huge.extent_count(), 0);
 
-        let mut writer =
-            PackfileWriter::new(tenant.clone(), sample_pack_id(0x70), &mut reg, &dek).unwrap();
+        let mut writer = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
         let one_mib = incompressible_data(1024 * 1024, 0x1234_5678_9abc_def0);
         let mut count = 0usize;
         loop {
@@ -3510,12 +3436,11 @@ mod tests {
     fn packfile_rejects_truncate_refooter_whole_chunk_swap_cross_tenant_and_tamper() {
         let tenant_a = TenantId::new("tenant-a").unwrap();
         let tenant_b = TenantId::new("tenant-b").unwrap();
-        let pack_id = sample_pack_id(0x30);
         let dek_a = sample_dek(0x31);
         let dek_b = sample_dek(0x32);
-        let mut reg = PackIdRegistry::new();
+        let mut rng = CounterEntropy::new(0x30);
 
-        let mut writer = PackfileWriter::new(tenant_a.clone(), pack_id, &mut reg, &dek_a).unwrap();
+        let mut writer = PackfileWriter::new(tenant_a.clone(), &dek_a, &mut rng).unwrap();
         // Two full 64 KiB+ chunks (total 3 chunks) so chunks 0 and 1 have identical size for whole-chunk swap.
         let e0 = writer
             .append_extent_with_compression(
@@ -3678,16 +3603,13 @@ mod tests {
     // ------------------------------------------------------------------------
 
     #[test]
-    fn id_registries_reject_zero_and_duplicates() {
+    fn id_generation_retries_on_zero_and_preserves_entropy_error() {
         struct SeqEntropy {
-            outputs: Vec<Result<[u8; 16], crate::identity::IdentityError>>,
+            outputs: Vec<Result<[u8; 16], IdentityError>>,
             pos: usize,
         }
         impl EntropySource for SeqEntropy {
-            fn fill_bytes(
-                &mut self,
-                dest: &mut [u8],
-            ) -> Result<(), crate::identity::IdentityError> {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), IdentityError> {
                 let item = self.outputs[self.pos];
                 self.pos += 1;
                 let bytes = item?;
@@ -3720,40 +3642,29 @@ mod tests {
             Err(PackfileError::InvalidIndexId)
         );
 
-        // Propagates EntropySource errors.
+        // Preserves underlying IdentityError on EntropySource failure.
         let mut rng_fail = SeqEntropy {
             outputs: vec![
-                Err(crate::identity::IdentityError::EntropyFailed),
-                Err(crate::identity::IdentityError::EntropyFailed),
+                Err(IdentityError::EntropyFailed),
+                Err(IdentityError::EntropyFailed),
+                Err(IdentityError::EntropyFailed),
             ],
             pos: 0,
         };
         assert_eq!(
             PackId::generate(&mut rng_fail),
-            Err(PackfileError::EntropyFailed)
+            Err(PackfileError::EntropyFailed(IdentityError::EntropyFailed))
         );
         assert_eq!(
             IndexId::generate(&mut rng_fail),
-            Err(PackfileError::EntropyFailed)
+            Err(PackfileError::EntropyFailed(IdentityError::EntropyFailed))
         );
-
-        let mut pack_reg = PackIdRegistry::new();
-        let p1 = sample_pack_id(1);
+        let tenant = TenantId::new("t").unwrap();
+        let dyn_fail: &mut dyn EntropySource = &mut rng_fail;
         assert_eq!(
-            pack_reg.claim(PackId([0u8; PACK_ID_LEN])),
-            Err(PackfileError::InvalidPackId)
+            PackfileWriter::new(tenant, &sample_dek(1), dyn_fail).unwrap_err(),
+            PackfileError::EntropyFailed(IdentityError::EntropyFailed)
         );
-        pack_reg.claim(p1).unwrap();
-        assert_eq!(pack_reg.claim(p1), Err(PackfileError::DuplicatePackId));
-
-        let mut idx_reg = IndexIdRegistry::new();
-        let i1 = sample_index_id(1);
-        assert_eq!(
-            idx_reg.claim(IndexId([0u8; INDEX_ID_LEN])),
-            Err(PackfileError::InvalidIndexId)
-        );
-        idx_reg.claim(i1).unwrap();
-        assert_eq!(idx_reg.claim(i1), Err(PackfileError::DuplicateIndexId));
     }
 
     #[test]
@@ -3762,15 +3673,14 @@ mod tests {
         let other_tenant = TenantId::new("tenant-other").unwrap();
         let dek = sample_dek(0x44);
         let wrong_dek = sample_dek(0x45);
-        let mut pack_reg = PackIdRegistry::new();
-        let mut idx_reg = IndexIdRegistry::new();
+        let mut rng = CounterEntropy::new(0x99);
+        let dyn_rng: &mut dyn EntropySource = &mut rng;
 
-        let p1_id = sample_pack_id(1);
-        let p2_id = sample_pack_id(2);
         let zero_block = vec![0u8; 4096];
         let raw_zero_blake3 = *blake3::hash(&zero_block).as_bytes();
 
-        let mut w1 = PackfileWriter::new(tenant.clone(), p1_id, &mut pack_reg, &dek).unwrap();
+        let mut w1 = PackfileWriter::new(tenant.clone(), &dek, dyn_rng).unwrap();
+        let p1_id = w1.pack_id();
         let e1 = w1.append_extent(&zero_block).unwrap();
         let e2 = w1.append_extent(&incompressible_data(1024, 7)).unwrap();
         let s1 = w1.finish().unwrap();
@@ -3778,7 +3688,9 @@ mod tests {
         // Keyed extent MAC must differ from unkeyed BLAKE3(4096 zeros)!
         assert_ne!(e1.mac_blake3_256, raw_zero_blake3);
 
-        let mut w2 = PackfileWriter::new(tenant.clone(), p2_id, &mut pack_reg, &dek).unwrap();
+        let mut w2 = PackfileWriter::new(tenant.clone(), &dek, dyn_rng).unwrap();
+        let p2_id = w2.pack_id();
+        assert_ne!(p1_id, p2_id);
         let e3 = w2.append_extent(b"second pack extent").unwrap();
         let s2 = w2.finish().unwrap();
 
@@ -3830,9 +3742,8 @@ mod tests {
             Err(PackfileError::UnknownPackId)
         );
 
-        let idx_id = sample_index_id(1);
-        let (encoded, idx_ref) = idx
-            .encode_sealed_with_ref(&dek, idx_id, &mut idx_reg, "tenant-idx/idx/0001")
+        let (encoded, idx_id, idx_ref) = idx
+            .encode_sealed_with_ref(&dek, dyn_rng, "tenant-idx/idx/0001")
             .unwrap();
         assert_eq!(idx_ref.len, encoded.len() as u64);
         assert_eq!(idx_ref.blake3_256, *blake3::hash(&encoded).as_bytes());
@@ -3843,10 +3754,16 @@ mod tests {
         assert!(!find_subslice(&encoded, b"secret/lineage/1/obj/42/blk/0"));
         assert!(!find_subslice(&encoded, b"secret/tenant-idx/pack/1"));
 
-        // Reusing index_id is rejected by construction.
+        // Consecutive seal calls over identical index produce distinct IndexIds and ciphertexts.
+        let (encoded_2, idx_id_2) = idx.encode_sealed(&dek, dyn_rng).unwrap();
+        assert_ne!(idx_id_2, idx_id);
+        assert_ne!(encoded_2, encoded);
+
+        // All-zero DEK rejected before drawing from rng.
         assert_eq!(
-            idx.encode_sealed(&dek, idx_id, &mut idx_reg).unwrap_err(),
-            PackfileError::DuplicateIndexId
+            idx.encode_sealed(&[0u8; PACKFILE_DEK_LEN], dyn_rng)
+                .unwrap_err(),
+            PackfileError::DegenerateKey
         );
 
         let decoded = PackIndex::decode_verified(&encoded, &dek, &tenant, &idx_ref).unwrap();
@@ -3923,8 +3840,6 @@ mod tests {
         assert_send_sync::<PackIndex>();
         assert_send_sync::<Aes256Gcm>();
         assert_send_sync::<PackKey>();
-        assert_send_sync::<PackIdRegistry>();
-        assert_send_sync::<IndexIdRegistry>();
 
         assert_eq!(TenantId::new(""), Err(PackfileError::InvalidTenantId));
         assert_eq!(TenantId::new("a\0b"), Err(PackfileError::InvalidTenantId));
@@ -3971,5 +3886,8 @@ mod tests {
         assert!(!PackfileError::AuthFailed.to_string().is_empty());
         assert!(!PackfileError::WriterPoisoned.to_string().is_empty());
         assert!(!PackfileError::IndexTooLarge.to_string().is_empty());
+        assert!(!PackfileError::EntropyFailed(IdentityError::EntropyFailed)
+            .to_string()
+            .is_empty());
     }
 }
