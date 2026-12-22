@@ -2315,10 +2315,13 @@ pub fn program_and_lock_vtd(
     let _ = poll_u32_mask(bus, base, VTD_REG_GSTS, VTD_GSTS_TES, true, max_polls)?;
 
     // Check FSTS for logged faults after enabling translation (unit stays enabled on error).
-    if let Some(fsts) = bus.read_u32(base + VTD_REG_FSTS) {
-        if (fsts & VTD_FSTS_ERROR_MASK) != 0 {
-            return Err(IommuError::VtdFaultStatus { fsts });
-        }
+    let fsts = bus
+        .read_u32(base + VTD_REG_FSTS)
+        .ok_or(IommuError::MmioReadFailed {
+            addr: base + VTD_REG_FSTS,
+        })?;
+    if (fsts & VTD_FSTS_ERROR_MASK) != 0 {
+        return Err(IommuError::VtdFaultStatus { fsts });
     }
 
     // Re-verify static tables AFTER translation is enabled to detect pre-enable TOCTOU tampering.
@@ -3345,7 +3348,7 @@ mod tests {
         cap: u64,
         ecap: u64,
         gsts: u32,
-        fsts: u32,
+        fsts: Option<u32>,
         rtaddr: u64,
         rtaddr_readback_override: Option<u64>,
         last_gcmd: u32,
@@ -3378,7 +3381,7 @@ mod tests {
                     | 0b010, // up to 256 domains
                 ecap: 0x10 << 8,
                 gsts: 0,
-                fsts: 0,
+                fsts: Some(0),
                 rtaddr: 0,
                 rtaddr_readback_override: None,
                 last_gcmd: 0,
@@ -3405,7 +3408,7 @@ mod tests {
             let off = addr.checked_sub(self.base)?;
             match off {
                 VTD_REG_GSTS => Some(self.gsts),
-                VTD_REG_FSTS => Some(self.fsts),
+                VTD_REG_FSTS => self.fsts,
                 _ => None,
             }
         }
@@ -4740,10 +4743,16 @@ mod tests {
             Err(IommuError::InvalidVtdInvalidation { .. })
         ));
         let mut fsts_bad = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
-        fsts_bad.fsts = 1 << 1;
+        fsts_bad.fsts = Some(1 << 1);
         assert!(matches!(
             program_and_lock_vtd(&mem, &mut fsts_bad, &dmar.drhds()[0], &tables, &map, 16),
             Err(IommuError::VtdFaultStatus { fsts: 2 })
+        ));
+        let mut fsts_none = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
+        fsts_none.fsts = None;
+        assert!(matches!(
+            program_and_lock_vtd(&mem, &mut fsts_none, &dmar.drhds()[0], &tables, &map, 16),
+            Err(IommuError::MmioReadFailed { addr }) if addr == 0xFED9_0000 + VTD_REG_FSTS
         ));
         let mut no_drd_dwd = MockVtdBus::new(0xFED9_0000, VTD_CAP_SAGAW_4LEVEL);
         no_drd_dwd.cap &= !(VTD_CAP_DRD | VTD_CAP_DWD);
