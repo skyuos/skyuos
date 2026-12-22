@@ -42,6 +42,7 @@ Currently included checks and proofs:
 - **Verus:**
   - [`verify/verus/smoke.rs`](../verify/verus/smoke.rs) (`smoke_page_align`)
   - [`verify/verus/hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) (`HV40` partition/page-table ghost model and spatial HPA disjointness proofs)
+  - [`verify/verus/hv_context_quantum.rs`](../verify/verus/hv_context_quantum.rs) (`HV44` model-level GPR/segment-base/`XSAVE` non-interference, stack scrubbing, `CR3` isolation, and unmaskable host-quantum preemption/round-robin liveness proofs; mirrors commit `abfe33b` by inspection with single-core, abstract `XSAVE`/stack, and L0-timer-liveness scope limits)
   - [`verify/verus/snapfs_pool_model.rs`](../verify/verus/snapfs_pool_model.rs) (`FS40` SnapFS pool state, on-disk set partition, in-memory `FreeAllocTree` split, transition preservation, and tree-to-block refinement skeleton)
   - [`verify/verus/virtio_ring_progress.rs`](../verify/verus/virtio_ring_progress.rs) (`VG41` model-level split-ring free-list invariants, progress, `VG02` wrap saturation, and store-buffered no-lost-wakeup `EVENT_IDX` safety proofs + unfenced counterexample trace)
 - **Kani:**

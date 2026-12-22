@@ -83,7 +83,32 @@ _Pending._
 
 ## HV44
 
-_Pending._
+- Branch: `gemini/HV44-proof-context-quantum`
+- Mirrored source commit SHA: `abfe33b` (`main`)
+- Scope:
+  - `verify/verus/hv_context_quantum.rs`: Standalone model-level Verus proof (**184 verified, 0 errors**, 0 Z3 warnings, 0 `assume`/`admit`/`external_body`/`axiom`), mirroring `crates/cvm-hv/src/{context_switch.rs,scheduler.rs,exceptions.rs,run_user.rs,partition_map.rs,smp.rs,syscall.rs}`, `crates/hv-abi/src/shared.rs`, and `docs/skyuos-design.md` §3.3 & §4.2 (correspondence by inspection; architectural constants duplicated standalone matching `hv_disjointness.rs`).
+    - **Unified state machine:** Single `enum Step` (12 variants: `RegisterPartition`, `MarkRunnable`, `MarkHalted`, `GuestCompute`, `GuestSetEvtMasked`, `GuestSetTimer`, `EnterHv`, `ExitHvToCurrent`, `RunUserAsid`, `Yield`, `TimerTick`, `SwitchFailed`), `step_rel(s, s2, step)`, `next(s, s2)`, `reachable_in(s, n)`, `reachable(s)`.
+    - **Structured architectural context:** All 18 `SavedGprs` fields (`rax..=r15`, `rsp`, `rip`, `rflags`), `SegmentBases` (`fs_base`, `gs_base`, `kernel_gs_base`) with canonical user-half validation (`< USER_VA_LIMIT = 2^47`), structured `XsaveArea` (`fcw`, `x87_data`, `mxcsr`, `mxcsr_mask`, `xstate_bv`, `xcomp_bv`, `header_reserved_zero`, `aligned_64`, `xmm`, `ymm_hi`, `opmask`, `zmm_hi256`, `hi16_zmm`) with `XRSTOR64` init-state semantics (`xrstor_apply` + idempotence proof), all 6 `CoreEntryStacks` (`entry`, `IST1..=IST5`), and `hv_cr3` vs per-partition `(kernel_cr3, user_cr3)` distinctness under `CR3_ADDR_MASK`.
+    - **Composed inductive invariant:** `wf(s) = wf_cr3_distinctness(s) && wf_scheduler(s) && wf_cpu(s)` (using opaque `seq_no_dups_u16` for linear SMT instantiation), proved via `lemma_init_wf`, `lemma_step_preserves_wf`, `lemma_next_preserves_wf`, and `lemma_reachable_wf`.
+    - **Non-interference & isolation theorems:** `lemma_active_cr3_disjoint_from_other_partitions`, `lemma_cross_partition_switch_non_interference` (full save of outgoing GPR/segment-base/`XSAVE`, exact load + `xrstor_apply` of incoming state with zero leakage, all 6 stacks scrubbed, `CR3` switched away from `prev` and `hv_cr3`, bystander slots untouched), `lemma_running_partition_cannot_corrupt_others`, `lemma_round_trip_exact_restore`, and `lemma_failed_switch_scrubs_and_preserves_state`.
+    - **§4.2 host quantum preemption & liveness bounds:** Verbatim `effective_lapic_deadline_ns` mirror (`lemma_effective_deadline_bounded_by_host_quantum`, `lemma_effective_deadline_strictly_gt_now`, `lemma_guest_timer_cannot_postpone_or_disarm_quantum`, `lemma_earlier_guest_timer_honored_without_moving_quantum`), `lemma_timer_tick_preempt_ignores_mask_and_guest_timer` (no spurious `EV_TIMER`), trace-level `lemma_current_partition_preempted_within_quantum` (`<= quantum_ticks`), potential-function `lemma_step_ticks_until_scheduled_monotone` (every `TimerTick` decrements `ticks_until_scheduled` by 1; non-halting steps never increase it), `lemma_waiting_partition_scheduled_within_bound`, and `lemma_starvation_free_round_robin` (`< N * quantum_ticks`).
+    - **Concrete `reachable(s)` non-vacuity witnesses:** `lemma_witness_two_partition_switch_and_restore` (2-partition `A -> B -> A` secret GPR/`fs_base`/`gs_base`/AVX-512 `XSAVE` non-interference and exact restore) and `lemma_witness_full_quantum_preemption_spinning_masked` (spinning user-ASID partition `A` with `evt_masked = true` and `SetTimer(u64::MAX)` preempted to `B` at exact `2 ms = 4 * 500_000 ns` with `pending_events == 0`, `run_quanta == 1`, scrubbed stacks, and `CR3 = B_KCR3`).
+  - `scripts/run-verus.sh`: Added `"verify/verus/hv_context_quantum.rs"` to `VERUS_FILES`.
+  - `docs/verification.md`: Listed `verify/verus/hv_context_quantum.rs` with explicit scope limits.
+- **Explicit scope limits:**
+  - Model-level correspondence by inspection against commit `abfe33b` (no automated proof-to-Rust or `global_asm!` refinement link).
+  - Single-core share-nothing model; cross-core isolation and spatial HPA disjointness are assumed from `HV40` (`verify/verus/hv_disjointness.rs`).
+  - `XsaveArea` abstracts the 4 KiB FXSAVE/XSAVE byte layout into structured component banks; `xrstor_apply` models `XRSTOR64` init-state reset semantics directly. Hardware `#GP` faults on malformed buffers, `XSAVEOPT` elision assumptions, and microarchitectural side channels (MDS/TAA/Spectre, timing) are out of scope.
+  - Entry/IST stack scrubbing is modeled as per-stack cleanliness booleans rather than byte-level volatile writes / `compiler_fence(SeqCst)`.
+  - `CR3` confinement tracks PML4 physical base non-aliasing (`cr3 & CR3_ADDR_MASK`); 4-level page-table `U/S = 1` confinement and entry-area mappings live in `HV41`/`HV43`.
+  - `RFLAGS` checks mirror `validate_iretq_frame`/`validate_sysret_frame`; full `SYSCALL`/`SYSRETQ`/IST assembly prologue safety (CVE-2018-8897, `SWAPGS`-free `#VC`/`#VE`) lives in `HV43`.
+  - Preemption and starvation-free round-robin bounds assume unmasked one-shot LAPIC timer ticks continue to arrive (L0 hypervisor DoS is out of scope per §9).
+  - `Step::RunUserAsid` abstracts arena `regs_gpa` byte decoding into validated register/segment/`XSAVE` transitions.
+- Crate invariants: Zero `Cargo.toml`/`Cargo.lock` changes; zero edits in `crates/cvm-hv`.
+- Verification (`Verus 0.2026.12.13.c2ee748`):
+  - `hv_context_quantum.rs`: **184 verified, 0 errors**, 0 Z3 warnings, 0 `assume`/`admit`/`external_body`/`axiom` (minor Verus auto-trigger notes only, no errors/warnings).
+  - `./scripts/run-verus.sh`: `smoke.rs` (1 verified, 0 errors), `hv_disjointness.rs` (72 verified, 0 errors), **`hv_context_quantum.rs` (184 verified, 0 errors)**, `snapfs_pool_model.rs` (68 verified, 0 errors), `virtio_ring_progress.rs` (100 verified, 0 errors); zero Z3 warnings.
+  - `python3 scripts/check-unsafe.py`: OK (11 safe crates checked, 4 allowlisted, 92 `.rs` files scanned); `cargo fmt --all -- --check`: OK.
 
 ## HV45
 
