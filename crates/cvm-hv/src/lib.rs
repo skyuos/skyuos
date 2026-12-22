@@ -146,10 +146,11 @@ pub use p0_gate::{handle_console_write, ConsoleSink, MAX_CONSOLE_WRITE_LEN};
 pub use page_table::*;
 pub use partition_lifecycle::{
     check_p0_caller, decode_load_spec_le, encode_load_spec_le, validate_p0_read_buffer,
-    validate_target_agent, BounceIoQuiesceAdapter, BounceQuiesceTracker, LifecycleError,
-    LifecycleSlotState, NoBounceActivity, PartitionBounceQuiesce, PartitionLifecycleExtHandler,
-    PartitionLifecycleTable, PartitionSlotEntry, PartitionSlotMemory, ScrubOutcome, ScrubPhase,
-    SlotLoadLayout, PARTITION_LOAD_SPEC_LEN, PARTITION_ZERO_ID,
+    validate_target_agent, BounceIoQuiesceAdapter, BounceQuiesceTracker, CoreTlbInvalidator,
+    LifecycleError, LifecycleSlotState, LocalCoreTlbInvalidator, NoBounceActivity,
+    PartitionBounceQuiesce, PartitionLifecycleExtHandler, PartitionLifecycleTable,
+    PartitionSlotEntry, PartitionSlotMemory, ScrubOutcome, ScrubPhase, SlotLoadLayout,
+    PARTITION_LOAD_SPEC_LEN, PARTITION_ZERO_ID,
 };
 pub use run_user::{
     decode_user_regs_le, encode_user_regs_le, has_unmasked_pending_event, run_user_asid,

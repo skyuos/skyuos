@@ -175,6 +175,14 @@ pub enum LifecycleError {
         partition_id: u16,
         phase: ScrubPhase,
     },
+    /// Synchronous TLB shootdown on target agent's pinned core failed;
+    /// page-table frames were NOT freed and slot remains unscrubbed.
+    TlbShootdownFailed {
+        partition_id: u16,
+        core_id: u16,
+        pcid: u16,
+        status: HvStatus,
+    },
     /// Underlying `elf_loader` error.
     Elf(ElfError),
     /// Underlying `address_space` error.
@@ -285,6 +293,15 @@ impl fmt::Display for LifecycleError {
                 partition_id,
                 phase,
             } => write!(f, "scrub failed for agent {partition_id} during {phase:?}"),
+            Self::TlbShootdownFailed {
+                partition_id,
+                core_id,
+                pcid,
+                status,
+            } => write!(
+                f,
+                "TLB shootdown failed for agent {partition_id} pcid {pcid} on core {core_id}: {status:?}"
+            ),
             Self::Elf(err) => write!(f, "ELF loader error: {err:?}"),
             Self::AddressSpace(err) => write!(f, "address space error: {err:?}"),
             Self::Events(err) => write!(f, "events error: {err}"),
@@ -351,6 +368,7 @@ impl From<LifecycleError> for HvStatus {
                 _ => Self::Einval,
             },
             LifecycleError::ScrubFailed { .. } => Self::Eio,
+            LifecycleError::TlbShootdownFailed { status, .. } => status,
             LifecycleError::Elf(inner) => match inner {
                 ElfError::PageTable(s) => s,
                 _ => Self::Einval,
@@ -375,6 +393,55 @@ impl From<LifecycleError> for HvStatus {
             | LifecycleError::ElfTooLarge { .. }
             | LifecycleError::BootInfoMismatch { .. } => Self::Einval,
         }
+    }
+}
+
+/// Target-core-aware synchronous TLB shootdown seam for partition scrub and
+/// failed-load rollback.
+///
+/// Implementations targeting a remote physical core (`target_core_id !=
+/// local_core_id`) must complete a synchronous shootdown IPI on
+/// `target_core_id` before returning `Ok(())` so stale TLB entries cannot
+/// survive on freed/reused page-table frames.
+pub trait CoreTlbInvalidator {
+    /// Synchronously executes `INVPCID(SingleContext, pcid)` on
+    /// `target_core_id` (`0` = kernel ASID, `1..=63` = user ASID).
+    fn invpcid_single_context_on_core(
+        &mut self,
+        target_core_id: u16,
+        pcid: u16,
+    ) -> Result<(), HvStatus>;
+}
+
+/// [`CoreTlbInvalidator`] adapter wrapping a core-local [`TlbInvalidator`]
+/// that fails closed with [`HvStatus::Einval`] when asked to invalidate a
+/// different physical core (where synchronous remote shootdown is unavailable).
+pub struct LocalCoreTlbInvalidator<'a, T: TlbInvalidator + ?Sized> {
+    local_core_id: u16,
+    tlb: &'a mut T,
+}
+
+impl<'a, T: TlbInvalidator + ?Sized> LocalCoreTlbInvalidator<'a, T> {
+    /// Wraps a local [`TlbInvalidator`] bound strictly to `local_core_id`.
+    pub fn new(local_core_id: u16, tlb: &'a mut T) -> Self {
+        Self { local_core_id, tlb }
+    }
+}
+
+impl<T: TlbInvalidator + ?Sized> CoreTlbInvalidator for LocalCoreTlbInvalidator<'_, T> {
+    fn invpcid_single_context_on_core(
+        &mut self,
+        target_core_id: u16,
+        pcid: u16,
+    ) -> Result<(), HvStatus> {
+        if target_core_id != self.local_core_id {
+            return Err(HvStatus::Einval);
+        }
+        self.tlb.invpcid(
+            InvpcidKind::SingleContext,
+            InvpcidDescriptor::for_context(pcid),
+        );
+        Ok(())
     }
 }
 
@@ -830,7 +897,7 @@ impl PartitionLifecycleTable {
     where
         S: SharedStateOps + ?Sized,
         M: PageTableMemory,
-        T: TlbInvalidator,
+        T: CoreTlbInvalidator,
         R: PartitionSlotMemory + ?Sized,
         B: BounceQuiesceTracker + ?Sized,
     {
@@ -880,8 +947,13 @@ impl PartitionLifecycleTable {
         let cleared_doorbells = doorbells.clear_agent_all(target_partition);
         let cleared_snap_acks = ack_queues.clear_agent_all(target_partition);
 
-        let (destroyed_user_asids, destroyed_kernel_asid) =
-            destroy_partition_address_spaces(address_spaces, target_partition, pt_mem, tlb);
+        let (destroyed_user_asids, destroyed_kernel_asid) = destroy_partition_address_spaces(
+            address_spaces,
+            target_partition,
+            slice.core_id,
+            pt_mem,
+            tlb,
+        )?;
 
         ctx.scrub();
 
@@ -933,7 +1005,7 @@ impl PartitionLifecycleTable {
     ) -> Result<LoadedPartition, LifecycleError>
     where
         M: PageTableMemory,
-        T: TlbInvalidator,
+        T: CoreTlbInvalidator,
         R: PartitionSlotMemory + ?Sized,
         P: P0MemIo + ?Sized,
         B: BounceQuiesceTracker + ?Sized,
@@ -1264,12 +1336,13 @@ impl PartitionLifecycleTable {
     where
         S: SharedStateOps + ?Sized,
         M: PageTableMemory,
-        T: TlbInvalidator,
+        T: CoreTlbInvalidator,
         R: PartitionSlotMemory + ?Sized,
         P: P0MemIo + ?Sized,
         B: BounceQuiesceTracker + ?Sized,
         I: EventIpiSender + ?Sized,
     {
+        check_p0_caller(caller_partition_id)?;
         if op != PartitionOp::LoadElf && arg_gpa != 0 {
             return Err(LifecycleError::InvalidLoadSpec);
         }
@@ -1366,13 +1439,21 @@ impl PartitionLifecycleTable {
         ctx: &mut PartitionContext,
     ) where
         M: PageTableMemory,
-        T: TlbInvalidator,
+        T: CoreTlbInvalidator,
         R: PartitionSlotMemory + ?Sized,
     {
-        let _ = destroy_partition_address_spaces(address_spaces, target_partition, pt_mem, tlb);
         ctx.scrub();
         self.slots[idx].loaded = None;
-        if scrub_target_backing_memory(slot_mem, slice).is_ok() {
+        let tlb_ok = destroy_partition_address_spaces(
+            address_spaces,
+            target_partition,
+            slice.core_id,
+            pt_mem,
+            tlb,
+        )
+        .is_ok();
+        let scrub_ok = scrub_target_backing_memory(slot_mem, slice).is_ok();
+        if tlb_ok && scrub_ok {
             self.slots[idx].state = LifecycleSlotState::ReadyToLoad;
             self.slots[idx].scrub_required = false;
         } else {
@@ -1389,7 +1470,7 @@ pub struct PartitionLifecycleExtHandler<'a, S, M, T, R, P, B, I, E>
 where
     S: SharedStateOps + ?Sized,
     M: PageTableMemory,
-    T: TlbInvalidator,
+    T: CoreTlbInvalidator,
     R: PartitionSlotMemory + ?Sized,
     P: P0MemIo + ?Sized,
     B: BounceQuiesceTracker + ?Sized,
@@ -1423,7 +1504,7 @@ impl<S, M, T, R, P, B, I, E> P0ExtensionHandler
 where
     S: SharedStateOps + ?Sized,
     M: PageTableMemory,
-    T: TlbInvalidator,
+    T: CoreTlbInvalidator,
     R: PartitionSlotMemory + ?Sized,
     P: P0MemIo + ?Sized,
     B: BounceQuiesceTracker + ?Sized,
@@ -1514,6 +1595,8 @@ pub fn validate_p0_read_buffer(
     byte_len: usize,
     align: usize,
 ) -> Result<HpaRange, LifecycleError> {
+    map.validate()
+        .map_err(|_| LifecycleError::InvalidP0Buffer { gpa, len: byte_len })?;
     let p0 = map
         .p0_slice()
         .ok_or(LifecycleError::InvalidP0Buffer { gpa, len: byte_len })?;
@@ -1540,6 +1623,9 @@ pub fn validate_p0_read_buffer(
         .checked_add(gpa)
         .ok_or(LifecycleError::InvalidP0Buffer { gpa, len: byte_len })?;
     let range = HpaRange::new(hpa_base, len_u64);
+    if range.end().is_none() || !p0.hpa.contains_range(&range) {
+        return Err(LifecycleError::InvalidP0Buffer { gpa, len: byte_len });
+    }
     if range.overlaps(&map.hv_reserved)
         || range.overlaps(&map.swiotlb)
         || range.overlaps(&map.pt_pool.hpa)
@@ -1649,46 +1735,53 @@ fn validate_boot_info_for_slot(
     Ok(())
 }
 
-fn destroy_partition_address_spaces<M: PageTableMemory, T: TlbInvalidator>(
+fn destroy_partition_address_spaces<M: PageTableMemory, T: CoreTlbInvalidator>(
     address_spaces: &mut AddressSpaceSet,
     target_partition: u16,
+    target_core_id: u16,
     pt_mem: &mut M,
     tlb: &mut T,
-) -> (usize, bool) {
+) -> Result<(usize, bool), LifecycleError> {
     let mut active_asids = [false; USER_ASID_SLOTS];
-    let mut has_kernel = false;
-    if let Some(space) = address_spaces.get(target_partition) {
-        has_kernel = space.agent_kernel_root().is_some();
-        for asid in 1..=MAX_USER_ASIDS {
-            if space.user_root(asid).is_some() {
-                active_asids[usize::from(asid - 1)] = true;
-            }
+    let Some(space) = address_spaces.get(target_partition) else {
+        return Ok((0, false));
+    };
+    let has_kernel = space.agent_kernel_root().is_some();
+    for asid in 1..=MAX_USER_ASIDS {
+        if space.user_root(asid).is_some() {
+            active_asids[usize::from(asid - 1)] = true;
         }
     }
 
-    let destroyed = address_spaces.destroy_partition(target_partition, pt_mem);
-    if !destroyed {
-        return (0, false);
-    }
-
+    // Flush ALL active PCIDs on target_core_id strictly BEFORE freeing any
+    // page-table frames back to `pt_mem`. If any shootdown fails, leave
+    // `address_spaces` intact so no freed frame can ever have a stale TLB entry.
     let mut destroyed_user_asids = 0usize;
     for (slot_idx, was_active) in active_asids.iter().enumerate() {
         if *was_active {
             let asid = (slot_idx as u16) + 1;
-            tlb.invpcid(
-                InvpcidKind::SingleContext,
-                InvpcidDescriptor::for_context(asid),
-            );
+            tlb.invpcid_single_context_on_core(target_core_id, asid)
+                .map_err(|status| LifecycleError::TlbShootdownFailed {
+                    partition_id: target_partition,
+                    core_id: target_core_id,
+                    pcid: asid,
+                    status,
+                })?;
             destroyed_user_asids += 1;
         }
     }
     if has_kernel {
-        tlb.invpcid(
-            InvpcidKind::SingleContext,
-            InvpcidDescriptor::for_context(0),
-        );
+        tlb.invpcid_single_context_on_core(target_core_id, 0)
+            .map_err(|status| LifecycleError::TlbShootdownFailed {
+                partition_id: target_partition,
+                core_id: target_core_id,
+                pcid: 0,
+                status,
+            })?;
     }
-    (destroyed_user_asids, has_kernel)
+
+    let _destroyed = address_spaces.destroy_partition(target_partition, pt_mem);
+    Ok((destroyed_user_asids, has_kernel))
 }
 
 fn scrub_target_backing_memory<R: PartitionSlotMemory + ?Sized>(
@@ -1884,6 +1977,8 @@ mod tests {
         live_counts: BTreeMap<FrameId, u16>,
         freed_frames: usize,
         allocated_frames: usize,
+        seq: Option<std::sync::Arc<core::sync::atomic::AtomicU64>>,
+        first_free_seq: Option<u64>,
     }
 
     impl MockPtMem {
@@ -1894,6 +1989,8 @@ mod tests {
                 live_counts: BTreeMap::new(),
                 freed_frames: 0,
                 allocated_frames: 0,
+                seq: None,
+                first_free_seq: None,
             }
         }
 
@@ -1914,6 +2011,12 @@ mod tests {
 
         fn free_frame(&mut self, frame: FrameId) {
             if self.frames.remove(&frame).is_some() {
+                if let Some(seq) = &self.seq {
+                    let s = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.first_free_seq.is_none() {
+                        self.first_free_seq = Some(s);
+                    }
+                }
                 self.live_counts.remove(&frame);
                 self.freed_frames += 1;
             }
@@ -1940,12 +2043,26 @@ mod tests {
 
     #[derive(Default)]
     struct MockTlb {
-        calls: Vec<(InvpcidKind, InvpcidDescriptor)>,
+        calls: Vec<(u16, u16)>,
+        fail_on_pcid: Option<u16>,
+        seq: Option<std::sync::Arc<core::sync::atomic::AtomicU64>>,
+        last_flush_seq: u64,
     }
 
-    impl TlbInvalidator for MockTlb {
-        fn invpcid(&mut self, kind: InvpcidKind, desc: InvpcidDescriptor) {
-            self.calls.push((kind, desc));
+    impl CoreTlbInvalidator for MockTlb {
+        fn invpcid_single_context_on_core(
+            &mut self,
+            target_core_id: u16,
+            pcid: u16,
+        ) -> Result<(), HvStatus> {
+            self.calls.push((target_core_id, pcid));
+            if self.fail_on_pcid == Some(pcid) {
+                return Err(HvStatus::Eio);
+            }
+            if let Some(seq) = &self.seq {
+                self.last_flush_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            }
+            Ok(())
         }
     }
 
@@ -2787,6 +2904,11 @@ mod tests {
 
         // Scrub agent 1 -> verifies every byte zeroed, ASIDs destroyed + TLB invalidated,
         // context scrubbed, and sibling untouched.
+        let seq = std::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+        tlb.seq = Some(seq.clone());
+        pt_mem.seq = Some(seq);
+        pt_mem.first_free_seq = None;
+        tlb.last_flush_seq = 0;
         tlb.calls.clear();
         let outcome = table
             .handle_scrub(
@@ -2813,23 +2935,9 @@ mod tests {
         assert_eq!(contexts[1].gprs, SavedGprs::zeroed());
         assert_eq!(contexts[1].segment_bases, SegmentBases::zeroed());
         assert!(contexts[1].xsave.as_bytes().iter().all(|&b| b == 0));
-        assert_eq!(
-            tlb.calls,
-            vec![
-                (
-                    InvpcidKind::SingleContext,
-                    InvpcidDescriptor::for_context(1)
-                ),
-                (
-                    InvpcidKind::SingleContext,
-                    InvpcidDescriptor::for_context(7)
-                ),
-                (
-                    InvpcidKind::SingleContext,
-                    InvpcidDescriptor::for_context(0)
-                ),
-            ]
-        );
+        assert_eq!(tlb.calls, vec![(1, 1), (1, 7), (1, 0)]);
+        assert!(tlb.last_flush_seq > 0);
+        assert!(tlb.last_flush_seq < pt_mem.first_free_seq.unwrap());
 
         // Sibling agent 2 is completely untouched.
         assert!(slot_mem.is_all_byte(2, 0x3C));
@@ -3802,6 +3910,241 @@ mod tests {
         {
             let adapter = BounceIoQuiesceAdapter::new(&svc, |pid| (pid == 1).then_some(7));
             assert!(adapter.check_partition_quiesced(1).is_ok());
+        }
+    }
+
+    #[test]
+    fn tlb_shootdown_targets_agent_core_before_free_and_fails_closed() {
+        // 1. LocalCoreTlbInvalidator refuses remote core invalidation.
+        struct RecordingLocalTlb {
+            count: usize,
+        }
+        impl TlbInvalidator for RecordingLocalTlb {
+            fn invpcid(&mut self, _kind: InvpcidKind, _desc: InvpcidDescriptor) {
+                self.count += 1;
+            }
+        }
+        let mut raw_local = RecordingLocalTlb { count: 0 };
+        {
+            let mut local = LocalCoreTlbInvalidator::new(0, &mut raw_local);
+            assert_eq!(
+                local.invpcid_single_context_on_core(1, 0),
+                Err(HvStatus::Einval)
+            );
+            assert_eq!(local.invpcid_single_context_on_core(0, 3), Ok(()));
+        }
+        assert_eq!(raw_local.count, 1);
+
+        // 2. Failed shootdown during Scrub does NOT free PT frames and leaves slot Scrubbing.
+        let map = test_map();
+        let xsave_cfg = XsaveConfig::new(0x3, 576, 0xFFFF, false).unwrap();
+        let mut address_spaces = AddressSpaceSet::new();
+        let mut pt_mem = MockPtMem::new();
+        let ea1 = setup_entry_area(&mut pt_mem, 0x0050_0000);
+        let mut table = PartitionLifecycleTable::new();
+        table
+            .configure_slot(
+                &map,
+                1,
+                SlotLoadLayout {
+                    guest_boot_info_gpa: GUEST_BOOT_INFO_GPA,
+                    initial_rsp: INITIAL_RSP,
+                    entry_area_pdpt_hpa: ea1,
+                },
+                LifecycleSlotState::ReadyToLoad,
+            )
+            .unwrap();
+        let mut tlb = MockTlb::default();
+        let mut slot_mem = MockSlotMem::new(&map);
+        let mut p0_mem = MockP0Mem::new(P0_RAM_LEN as usize);
+        let shared1 = AtomicVcpuSharedState::new();
+        let agent_shared: [Option<&AtomicVcpuSharedState>; 3] = [None, Some(&shared1), None];
+        let mut contexts = make_contexts(&xsave_cfg);
+        let mut sched = CoreScheduler::new(1);
+        let active = ActiveUserTracker::new();
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let bounce = NoBounceActivity;
+        let mut scratch = vec![0u8; 0x8000];
+
+        let elf = make_elf(PF_R | PF_X, 0x90);
+        let bi = make_boot_info(1);
+        stage_load_in_p0(&mut p0_mem, &elf, &bi, 0x10_0000, 0x11_0000, 0x12_0000);
+        table
+            .handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            )
+            .unwrap();
+        let _ = address_spaces
+            .get_mut(1)
+            .unwrap()
+            .create_user_asid(&mut pt_mem, 4)
+            .unwrap();
+
+        let frames_before_scrub = pt_mem.live_frames();
+        tlb.fail_on_pcid = Some(4);
+        let err = table
+            .handle_scrub(
+                &map,
+                0,
+                1,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::TlbShootdownFailed {
+                partition_id: 1,
+                core_id: 1,
+                pcid: 4,
+                status: HvStatus::Eio,
+            }
+        );
+        // Zero PT frames freed and address space remains intact.
+        assert_eq!(pt_mem.live_frames(), frames_before_scrub);
+        assert!(address_spaces.get(1).is_some());
+        assert_eq!(table.state(1), Some(LifecycleSlotState::Scrubbing));
+        assert!(table.slot(1).unwrap().scrub_required);
+
+        // Retry with working shootdown frees all frames strictly after flushing core 1.
+        let seq = std::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+        tlb.fail_on_pcid = None;
+        tlb.seq = Some(seq.clone());
+        tlb.calls.clear();
+        pt_mem.seq = Some(seq);
+        pt_mem.first_free_seq = None;
+        table
+            .handle_scrub(
+                &map,
+                0,
+                1,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+            )
+            .unwrap();
+        assert_eq!(tlb.calls, vec![(1, 4), (1, 0)]);
+        assert!(tlb.last_flush_seq < pt_mem.first_free_seq.unwrap());
+        assert!(address_spaces.get(1).is_none());
+        assert_eq!(table.state(1), Some(LifecycleSlotState::ReadyToLoad));
+    }
+
+    #[test]
+    fn validate_p0_read_buffer_rejects_unvalidated_and_overflowing_map() {
+        let mut bad_map = test_map();
+        // Overflowing hv_reserved would silently return false from overlaps() without map.validate().
+        bad_map.hv_reserved = HpaRange::new(u64::MAX - 0x1000, LARGE_PAGE_SIZE);
+        let err = validate_p0_read_buffer(&bad_map, test_p0_prot(), 0x10_0000, 32, 8).unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::InvalidP0Buffer {
+                gpa: 0x10_0000,
+                len: 32,
+            }
+        );
+
+        let mut overlap_map = test_map();
+        // Force P0 slice to overlap agent 1 slice.
+        overlap_map.partitions[0].as_mut().unwrap().hpa =
+            overlap_map.partitions[1].as_ref().unwrap().hpa;
+        let err =
+            validate_p0_read_buffer(&overlap_map, test_p0_prot(), 0x10_0000, 32, 8).unwrap_err();
+        assert!(matches!(err, LifecycleError::InvalidP0Buffer { .. }));
+    }
+
+    #[test]
+    fn non_p0_caller_with_nonzero_arg_gpa_gets_eperm() {
+        let map = test_map();
+        let xsave_cfg = XsaveConfig::new(0x3, 576, 0xFFFF, false).unwrap();
+        let mut table = PartitionLifecycleTable::new();
+        let mut address_spaces = AddressSpaceSet::new();
+        let mut pt_mem = MockPtMem::new();
+        let mut tlb = MockTlb::default();
+        let mut slot_mem = MockSlotMem::new(&map);
+        let mut p0_mem = MockP0Mem::new(P0_RAM_LEN as usize);
+        let shared1 = AtomicVcpuSharedState::new();
+        let agent_shared: [Option<&AtomicVcpuSharedState>; 3] = [None, Some(&shared1), None];
+        let mut contexts = make_contexts(&xsave_cfg);
+        let mut sched = CoreScheduler::new(1);
+        let active = ActiveUserTracker::new();
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let bounce = NoBounceActivity;
+        let mut ipi = MockIpi::default();
+        let mut scratch = vec![0u8; 0x8000];
+
+        for op in [
+            PartitionOp::Stop,
+            PartitionOp::Scrub,
+            PartitionOp::Start,
+            PartitionOp::QueryState,
+        ] {
+            let err = table
+                .handle_partition_control(
+                    &map,
+                    test_p0_prot(),
+                    1, // unauthorized agent caller
+                    1,
+                    2,
+                    op,
+                    0x2000, // nonzero arg_gpa
+                    &mut address_spaces,
+                    &mut pt_mem,
+                    &mut tlb,
+                    &mut slot_mem,
+                    &mut p0_mem,
+                    &agent_shared,
+                    &mut contexts,
+                    &mut sched,
+                    &active,
+                    &doorbells,
+                    &ack_queues,
+                    &bounce,
+                    &mut ipi,
+                    &xsave_cfg,
+                    &mut scratch,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                LifecycleError::NotPartition0 {
+                    caller_partition_id: 1
+                }
+            );
+            assert_eq!(HvStatus::from(err), HvStatus::Eperm);
         }
     }
 }
