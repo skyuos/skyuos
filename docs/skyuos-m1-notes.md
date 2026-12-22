@@ -687,7 +687,26 @@ _Pending._
 
 ## FS31
 
-_Pending._
+- Branch: `gemini/FS31-crash-sequences`
+- Scope: integration test suite only ([`crates/snapfs-sim/tests/crash_sequences.rs`](../crates/snapfs-sim/tests/crash_sequences.rs), `#![forbid(unsafe_code)]`). **Zero production code edits in `crates/snapfs-core`**, **zero `Cargo.toml`/`Cargo.lock` changes**.
+- **Tests (9 deterministic integration tests covering `docs/skyuos-design.md` §§6.4 & 9 fixed crash sequences using `snapfs-sim`'s `SimBlockDev`, `FaultPlan`, `FaultTarget`, `OpKind`, `SubsetPolicy`, and `SeededRng`):**
+  1. `seq1_tiny_ring_min_size_multi_wrap_and_epoch_boundaries`: formats `SnapFs` with the smallest valid ring (`MIN_LOG_BLOCKS = 4`, verifying `MIN_LOG_BLOCKS - 1` is rejected), drives oracle-tracked `mkdir`/`create`/`write`/`truncate`/`setattr`/`rename`/`unlink` across pre-wrap, exact wrap slot (`head == 0`), `LogRingFull` forced TXG commit, post-wrap `fsync`s, and session `log_key` epoch rollover; crashes and reopens at every write and flush boundary under `DropAll`, `KeepAll`, and seeded `RandomSubset`, verifying exact oracle tree equality, strict block conservation (`used + on_disk_free == data_blocks`, `allocatable == on_disk_free` on reopen), and post-recovery write+`fsync`+`sync` health (explicitly asserting the known `FS19` `rotate_and_commit_log_key` 1-block pre-reopen delta).
+  2. `seq1_partial_checkpoint_wrap_without_zeroing_and_uberblock_ring_wrap`: exercises ring-slot wrap across `slot 3 -> 0` on `MIN_LOG_BLOCKS = 4` without `zero_free_ring` (leaving stale pre-wrap `seq=1` in slot `1`), crashing at tail write, head write, and covering flush and confirming replay recovers only `[2, 3, 4]` and halts before stale `seq=1` with `SeqGap`; also wraps the 32-slot uberblock ring (`> 32` TXGs) across an epoch rotation, fills all 4 slots to verify `RingExhausted`, and checks exact block conservation on reopen.
+  3. `seq1_crash_after_ring_full_ub_commit_before_zero_free_ring`: crashes at every boundary across a `LogRingFull` forced checkpoint + `zero_free_ring` sequence, including immediately after the new uberblock's barrier #2 flush before `zero_free_ring` zeroes old records; asserts zero stale pre-wrap replay (`SeqGap` at slot `0` with `0` stale records applied), exact tree equality, and post-recovery write+`fsync`+`sync` health.
+  4. `seq2_flush_ordering_monotonic_durability_and_barrier_order`: drives `fsync`, oversized large-write bypass (> half ring), and explicit `sync` across `SimBlockDev` barrier spans under `DropAll`, `KeepAll`, and `RandomSubset`, asserting exact 4-phase barrier order (`data writes -> FLUSH -> primary UB -> mirror UB -> FLUSH`) and strict monotonic durability (no crash regresses past a prior acknowledged barrier).
+  5. `seq2_pre_barrier_faults_and_torn_uberblock_fallback`: injects `BlockIoError::IoError` at every write and flush index of a TXG commit verifying sticky `VolumeState::Failed`, refusal of subsequent mutations, and intact prior-TXG recovery; tests torn primary + bad mirror fallback to prior TXG, torn primary + intact mirror recovery of newest TXG, dual-ring corruption (checksum, magic, nonzero reserved, `root_bp`), wrong-slot uberblock rejection, `min_txg` `RewindRejected`, and simulated uberblock-without-children rejection on open.
+  6. `seq3_forged_payload_header_and_user_data_spoof_rejected`: plants a crafted valid-format record header signed with an attacker key in user file data, and injects payload bit-flips, MAC bit-flips, attacker-key forged records in the ring, and corrupted magic; verifies replay halts strictly before the bad record (`MacMismatch` / `CorruptRecord(BadMagic)`), never applies forged or subsequent records, preserves block conservation, and supports healthy writable remount (`rotate_log_key` + write + `fsync` + `sync`).
+  7. `seq3_stale_epoch_stale_txg_and_relocated_record_rejected`: injects old-session `log_key` records (`MacMismatch`), stale `txg < replay_from_txg` (`StaleTxg`), regressing `txg` mid-sequence (`StaleTxg`), relocated `start_block != cursor_block` (`CorruptRecord(StartBlockMismatch)`), and replayed valid-MAC old-seq records across wrap (`SeqGap`), verifying exact post-recovery state and writable remount health.
+  8. `seq3_gapped_seq_and_zeroed_torn_mid_sequence_records`: injects gapped `seq` (`k` then `k+2`, both contiguous and wrapping `slot 3 -> 0`, verifying `SeqGap` halts strictly before `k+2`), zeroed mid-sequence block (`EndOfLog`), torn 2-block mid-sequence record (`MacMismatch`), nonzero trailing block padding (`CorruptRecord(NonZeroPadding)`), and zeroed `log_head_block` (§9 crash before rewrite), with exact POSIX overwrite state verification and post-recovery health checks.
+  9. `seq3_injected_log_write_and_flush_failures_prevent_seq_gaps`: injects `BlockIoError::IoError` on the tail write, wrapped head write, and covering flush of a wrapping `IntentLogWriter::append_group`, asserting `VolumeState::Failed`, refusal of subsequent appends, and intact contiguous recovery of the prior acknowledged prefix.
+- **No bugs found in `snapfs-core`.**
+- Verification commands (`CARGO_BUILD_JOBS=2`):
+  - `python3 scripts/check-unsafe.py`
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`
+  - `cargo test --locked -p snapfs-sim --test crash_sequences`
+  - `cargo test --locked -p snapfs-sim`
 
 ## FS32
 
