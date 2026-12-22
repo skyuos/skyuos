@@ -791,6 +791,17 @@ impl BounceArena {
             .any(|e| e.state == BounceSlotState::Quarantined && e.owner_device == Some(device_id))
     }
 
+    /// Returns `true` if any `InFlight` or `Quarantined` extent is owned by `device_id`.
+    #[must_use]
+    pub fn has_in_flight_or_quarantined_for_device(&self, device_id: u16) -> bool {
+        self.extents.iter().any(|e| {
+            matches!(
+                e.state,
+                BounceSlotState::InFlight | BounceSlotState::Quarantined
+            ) && e.owner_device == Some(device_id)
+        })
+    }
+
     /// Returns the current lifecycle state of `extent` if its handle is valid.
     #[must_use]
     pub fn extent_state(&self, extent: BounceExtent) -> Option<BounceSlotState> {
@@ -1681,6 +1692,28 @@ impl BounceIoService {
             .flatten()
             .filter(|e| e.device_id == device_id)
             .count()
+    }
+
+    /// Returns `true` if any quarantined `L0_SWIOTLB` extent is owned by `device_id`.
+    #[must_use]
+    pub fn has_quarantined_for_device(&self, device_id: u16) -> bool {
+        self.arena.has_quarantined_for_device(device_id)
+    }
+
+    /// Returns `true` if any `L0_SWIOTLB` extent across all devices is quarantined.
+    #[must_use]
+    pub fn has_any_quarantined(&self) -> bool {
+        self.arena.quarantined_extent_count() > 0
+    }
+
+    /// Returns `true` iff `device_id` has no in-flight bounce requests and no
+    /// `InFlight` or `Quarantined` `L0_SWIOTLB` extents.
+    #[must_use]
+    pub fn is_device_quiesced(&self, device_id: u16) -> bool {
+        self.device_in_flight_count(device_id) == 0
+            && !self
+                .arena
+                .has_in_flight_or_quarantined_for_device(device_id)
     }
 
     /// Returns the number of completed entries awaiting `BounceIoPoll`.
