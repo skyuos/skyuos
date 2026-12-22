@@ -30,5 +30,9 @@ printf '%s\n' "${version_output}"
 
 for pkg in "${KANI_PACKAGES[@]}"; do
     echo "Running Kani proofs for package '${pkg}'..."
-    (cd "${REPO_ROOT}" && cargo kani -p "${pkg}")
+    if [[ "${pkg}" == "ostd-hv" ]]; then
+        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}" --lib)
+    else
+        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}")
+    fi
 done
