@@ -1,41 +1,69 @@
 //! Static partition slot scrub, reload, and restart lifecycle (`HV19-partition-lifecycle`,
 //! design §2.1, §3.2, §3.3, §5).
 //!
+//! # Scope
+//!
+//! This module implements the library state machine, validation logic, and
+//! [`P0ExtensionHandler`] adapter for `P0Call::PartitionControl` (`0x0105`).
+//! Production bare-metal wiring into `crates/cvm-hv/src/bin/cvm-hv.rs`, a real
+//! volatile-zeroing [`PartitionSlotMemory`] backing over static HPA slices, a
+//! synchronous remote-core [`CoreTlbInvalidator`] shootdown IPI implementation,
+//! and a QEMU self-test banner are deferred to `IT03`. Currently
+//! [`PartitionSlotMemory`] is exercised via `MockSlotMem` in unit tests.
+//!
 //! Enforces strict Partition 0 authority over `P0Call::PartitionControl` (`0x0105`):
 //! - Only Partition 0 (`caller_partition_id == 0`) may invoke any lifecycle op;
-//!   agent callers are rejected with [`HvStatus::Eperm`].
+//!   agent callers are rejected with [`HvStatus::Eperm`] before `arg_gpa` checks.
 //! - Only valid static **agent** slots (`1..=MAX_AGENTS`, present in
 //!   [`StaticPartitionMap`] with `PartitionKind::Agent`) may be targeted;
 //!   Partition 0 (`0`), out-of-range IDs, and sparse gaps are rejected.
-//! - An explicit per-slot state machine ([`LifecycleSlotState`]) prevents
-//!   double-start, reload-while-running, scrub-while-running, and
-//!   restart-with-unscrubbed-memory.
-//! - `Stop` requires the target to be off-core (`ActiveUserTracker`) and
-//!   bounce-I/O quiesced ([`BounceQuiesceTracker`]), drains target-only pending
-//!   events, doorbells, and `SnapCommitAck` queue bits, and unregisters the
-//!   target from [`CoreScheduler`] without disturbing sibling partitions.
-//! - `Scrub` destroys every active user ASID (`1..=MAX_USER_ASIDS`) and the
-//!   kernel ASID (`0`), issues single-context `INVPCID` invalidations for every
-//!   destroyed ASID, volatile-zeroes `PartitionContext` (GPRs, segment bases,
-//!   and full 4 KiB `XSAVE` area), `vcpu_state`, `[STATIC_DMA_ARENA]`, and the
-//!   target's entire static RAM slice. Any scrub failure leaves the slot in
-//!   [`LifecycleSlotState::Scrubbing`] with `scrub_required = true` so reload
-//!   and start remain refused until a subsequent scrub completes cleanly.
+//! - An explicit per-slot state machine ([`LifecycleSlotState`]) with private
+//!   fields and a boot-only `configure_slot` prevents double-start,
+//!   reload-while-running, scrub-while-running, and restart-with-unscrubbed-memory.
+//! - `Stop` rejects any target that is still on-core — either in a user ASID
+//!   (`ActiveUserTracker::active_partition`) **or** running its kernel ASID as
+//!   `scheduler.current()` — or owns in-flight/quarantined bounce I/O
+//!   ([`BounceQuiesceTracker`]). While on-core, `Stop` transitions to `Quiescing`,
+//!   marks halted on `ActiveUserTracker`, signals the target core, and returns
+//!   [`LifecycleError::PartitionActiveOnCore`] (`EBUSY`) without moving
+//!   `scheduler.current()`. Once off-core and bounce-quiesced, `Stop` marks
+//!   halted in [`CoreScheduler`] (preserving pending events, doorbells,
+//!   `SnapCommitAck` queue bits, guest timer deadline, and `evt_masked` so a
+//!   subsequent `Start` resume loses zero wakeups) and enters `Stopped`.
+//! - `Scrub` requires off-core (neither user-ASID nor `scheduler.current()`)
+//!   and bounce-I/O quiescence, drains target-only pending events, doorbells,
+//!   and `SnapCommitAck` queue bits, unregisters from [`CoreScheduler`],
+//!   synchronously invalidates every active user ASID (`1..=MAX_USER_ASIDS`) and
+//!   the kernel ASID (`0`) on `slice.core_id` strictly **before** freeing any
+//!   page-table frames, and volatile-zeroes `PartitionContext` (GPRs, segment
+//!   bases, and full 4 KiB `XSAVE` area), `vcpu_state`, `[STATIC_DMA_ARENA]`,
+//!   and the target's entire static RAM slice. Any shootdown or zeroize failure
+//!   leaves the slot in [`LifecycleSlotState::Scrubbing`] with
+//!   `scrub_required = true` (and frames unfreed on shootdown failure) so
+//!   reload and start remain refused until a subsequent scrub completes cleanly.
 //! - `LoadElf` performs a strictly bounded, single-pass copy-then-validate of
 //!   `PartitionLoadSpec`, ELF64 image, and `BootInfo` page from Partition 0
 //!   memory into hypervisor-private buffers (always volatile-scrubbed on exit),
-//!   validates canonical `BootInfo` identity/layout via `decode_boot_info_page`
-//!   and `encode_boot_info_page`, validates W^X ELF64 invariants via
-//!   `validate_elf64`, constructs a verified kernel root via
+//!   validates byte-exact canonical `BootInfo` encoding via
+//!   `decode_boot_info_page` + `encode_boot_info_page`, validates W^X ELF64
+//!   invariants via `validate_elf64`, constructs a verified kernel root via
 //!   `AddressSpaceSet::init_agent` (matching `elf_loader`'s
 //!   `stage_elf_into_ram` workflow so the entire kernel-typed region, DMA
 //!   arena, user-untyped region, and `PML4[511]` entry area are mapped and
 //!   isolation-checked), and rolls back completely on any post-mutation error.
-//! - `Start` installs a sanitized CPL3 `PartitionContext`, clears halted flags
-//!   and pending events, and re-registers the slot into [`CoreScheduler`]
-//!   without resetting sibling partitions or the core's host quantum deadline.
+//! - `Start` from `Loaded` installs a sanitized CPL3 `PartitionContext`, clears
+//!   halted flags and stale pending events/doorbells/`SnapCommitAck` bits, and
+//!   registers a fresh slot into [`CoreScheduler`] without resetting sibling
+//!   partitions or the core's host quantum deadline. `Start` from clean
+//!   `Stopped` (`!scrub_required`) resumes without clearing any pending state.
+//! - Note for `HV46`: [`PartitionSlotEntry::reload_count`] tracks per-slot
+//!   incarnation generations locally but is not yet exposed on the wire ABI;
+//!   stale `InjectAgentEvent` / `SnapCommitAck` correlation relies on `Scrub`
+//!   and fresh `Start` clearing pending target state.
 //!
-//! This module is `#![no_std]`, allocation-free, and contains zero `unsafe`.
+//! This module is `#![no_std]`, allocation-free, and contains zero `unsafe`
+//! (the two volatile field-scrub helpers in `context_switch.rs` use allowlisted
+//! `write_volatile` `unsafe` blocks).
 
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -149,6 +177,8 @@ pub enum LifecycleError {
         in_flight: usize,
         quarantined: usize,
     },
+    /// Slot was already configured via `configure_slot` (boot-only).
+    SlotAlreadyConfigured { partition_id: u16 },
     /// Missing [`SlotLoadLayout`] configuration for target slot.
     MissingSlotLayout { partition_id: u16 },
     /// Invalid [`SlotLoadLayout`] configuration for target slice.
@@ -258,6 +288,9 @@ impl fmt::Display for LifecycleError {
                 f,
                 "agent {partition_id} bounce I/O not quiesced (in_flight={in_flight}, quarantined={quarantined})"
             ),
+            Self::SlotAlreadyConfigured { partition_id } => {
+                write!(f, "agent {partition_id} slot is already configured")
+            }
             Self::MissingSlotLayout { partition_id } => {
                 write!(f, "missing load layout for agent {partition_id}")
             }
@@ -357,6 +390,7 @@ impl From<LifecycleError> for HvStatus {
             LifecycleError::SlotUnscrubbed { .. }
             | LifecycleError::PartitionActiveOnCore { .. }
             | LifecycleError::BounceIoNotQuiesced { .. }
+            | LifecycleError::SlotAlreadyConfigured { .. }
             | LifecycleError::AddressSpaceAlreadyPresent { .. } => Self::Ebusy,
             LifecycleError::InvalidState { state, op, .. } => match (state, op) {
                 (
@@ -556,13 +590,11 @@ where
         let Some(device_id) = (self.device_for_partition)(partition_id) else {
             return Ok(());
         };
-        let in_flight = self.service.device_in_flight_count(device_id);
-        let quarantined = usize::from(self.service.has_quarantined_for_device(device_id));
-        if in_flight != 0 || quarantined != 0 || !self.service.is_device_quiesced(device_id) {
+        if !self.service.is_device_quiesced(device_id) {
             return Err(LifecycleError::BounceIoNotQuiesced {
                 partition_id,
-                in_flight,
-                quarantined,
+                in_flight: self.service.device_in_flight_count(device_id),
+                quarantined: usize::from(self.service.has_quarantined_for_device(device_id)),
             });
         }
         Ok(())
@@ -657,19 +689,17 @@ pub struct ScrubOutcome {
 }
 
 /// Per-agent lifecycle tracking entry.
+///
+/// Fields are private so callers cannot bypass the [`PartitionLifecycleTable`]
+/// state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartitionSlotEntry {
-    /// Current internal lifecycle state.
-    pub state: LifecycleSlotState,
-    /// `true` whenever memory/context may contain unscrubbed residue (blocks
-    /// `LoadElf` and `Start` until a full `Scrub` succeeds).
-    pub scrub_required: bool,
-    /// Static load geometry for `LoadElf`.
-    pub layout: Option<SlotLoadLayout>,
-    /// Loaded ELF/BootInfo metadata while in `Loaded`, `Running`, `Quiescing`, or `Stopped`.
-    pub loaded: Option<LoadedPartition>,
-    /// Count of successful `LoadElf` completions on this slot.
-    pub reload_count: u64,
+    state: LifecycleSlotState,
+    scrub_required: bool,
+    configured: bool,
+    layout: Option<SlotLoadLayout>,
+    loaded: Option<LoadedPartition>,
+    reload_count: u64,
 }
 
 impl PartitionSlotEntry {
@@ -677,10 +707,50 @@ impl PartitionSlotEntry {
         Self {
             state: LifecycleSlotState::ReadyToLoad,
             scrub_required: false,
+            configured: false,
             layout: None,
             loaded: None,
             reload_count: 0,
         }
+    }
+
+    /// Returns the current internal lifecycle state.
+    #[must_use]
+    pub const fn state(&self) -> LifecycleSlotState {
+        self.state
+    }
+
+    /// Returns `true` whenever memory/context may contain unscrubbed residue
+    /// (blocks `LoadElf` and `Start` until a full `Scrub` succeeds).
+    #[must_use]
+    pub const fn scrub_required(&self) -> bool {
+        self.scrub_required
+    }
+
+    /// Returns `true` once boot-time [`PartitionLifecycleTable::configure_slot`]
+    /// has run for this slot.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Returns the static load geometry configured for `LoadElf`, if any.
+    #[must_use]
+    pub const fn layout(&self) -> Option<SlotLoadLayout> {
+        self.layout
+    }
+
+    /// Returns loaded ELF/`BootInfo` metadata while in `Loaded`, `Running`,
+    /// `Quiescing`, or `Stopped`.
+    #[must_use]
+    pub const fn loaded(&self) -> Option<LoadedPartition> {
+        self.loaded
+    }
+
+    /// Returns the count of successful `LoadElf` completions on this slot.
+    #[must_use]
+    pub const fn reload_count(&self) -> u64 {
+        self.reload_count
     }
 }
 
@@ -728,14 +798,12 @@ impl PartitionLifecycleTable {
         Some(&self.slots[idx])
     }
 
-    /// Returns a mutable reference to the tracking entry for agent `partition_id`.
-    #[must_use]
-    pub fn slot_mut(&mut self, partition_id: u16) -> Option<&mut PartitionSlotEntry> {
-        let idx = agent_slot_index(partition_id).ok()?;
-        Some(&mut self.slots[idx])
-    }
-
-    /// Configures `layout` and `initial_state` for a valid static agent slot.
+    /// Boot-only configuration of `layout` and `initial_state` for an
+    /// unconfigured static agent slot.
+    ///
+    /// Rejects already-configured slots with
+    /// [`LifecycleError::SlotAlreadyConfigured`] so callers cannot reset a
+    /// dirty or running slot back to `ReadyToLoad`.
     pub fn configure_slot(
         &mut self,
         map: &StaticPartitionMap,
@@ -746,12 +814,16 @@ impl PartitionLifecycleTable {
         let slice = validate_target_agent(map, partition_id)?;
         layout.validate_for_slice(&slice)?;
         let idx = agent_slot_index(partition_id)?;
+        if self.slots[idx].configured {
+            return Err(LifecycleError::SlotAlreadyConfigured { partition_id });
+        }
         self.slots[idx] = PartitionSlotEntry {
             state: initial_state,
             scrub_required: matches!(
                 initial_state,
                 LifecycleSlotState::Scrubbing | LifecycleSlotState::Faulted
             ),
+            configured: true,
             layout: Some(layout),
             loaded: None,
             reload_count: 0,
@@ -759,8 +831,9 @@ impl PartitionLifecycleTable {
         Ok(())
     }
 
-    /// Records a fatal guest fault on agent `partition_id`, forcing `Stop` ->
-    /// `Scrub` before any reload or restart can occur.
+    /// Records a fatal guest fault on an active/stopped agent slot
+    /// (`Running`, `Quiescing`, or `Stopped`), forcing `Stop` -> `Scrub` before
+    /// any reload or restart can occur.
     pub fn mark_faulted(
         &mut self,
         map: &StaticPartitionMap,
@@ -768,6 +841,19 @@ impl PartitionLifecycleTable {
     ) -> Result<(), LifecycleError> {
         let _ = validate_target_agent(map, partition_id)?;
         let idx = agent_slot_index(partition_id)?;
+        let state = self.slots[idx].state;
+        if !matches!(
+            state,
+            LifecycleSlotState::Running
+                | LifecycleSlotState::Quiescing
+                | LifecycleSlotState::Stopped
+        ) {
+            return Err(LifecycleError::InvalidState {
+                partition_id,
+                state,
+                op: PartitionOp::Stop,
+            });
+        }
         self.slots[idx].state = LifecycleSlotState::Faulted;
         self.slots[idx].scrub_required = true;
         self.slots[idx].loaded = None;
@@ -787,9 +873,11 @@ impl PartitionLifecycleTable {
         Ok(self.slots[idx].state.abi_state())
     }
 
-    /// Handles `PartitionOp::Stop`: halts the target, verifies off-core and
-    /// bounce-I/O quiescence, drains target-only events/doorbells/`SnapAck` bits,
-    /// and unregisters the target from `scheduler` without disturbing siblings.
+    /// Handles `PartitionOp::Stop`: halts the target, verifies off-core
+    /// (neither user ASID nor `scheduler.current()`) and bounce-I/O quiescence,
+    /// and transitions to `Stopped` without draining pending events, doorbells,
+    /// `SnapCommitAck` queue bits, or dropping its scheduler slot so a
+    /// subsequent `Start` resume preserves all wakeups and timer state.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_stop<S, B, I>(
         &mut self,
@@ -800,8 +888,8 @@ impl PartitionLifecycleTable {
         agent_shared: &[Option<&S>],
         scheduler: &mut CoreScheduler,
         active_users: &ActiveUserTracker,
-        doorbells: &WorkerDoorbellTable,
-        ack_queues: &SnapAckQueueTable,
+        _doorbells: &WorkerDoorbellTable,
+        _ack_queues: &SnapAckQueueTable,
         bounce_quiesce: &B,
         event_ipi: &mut I,
     ) -> Result<(), LifecycleError>
@@ -830,17 +918,17 @@ impl PartitionLifecycleTable {
             });
         }
 
-        let shared = lookup_shared(agent_shared, target_partition)?;
+        let _shared = lookup_shared(agent_shared, target_partition)?;
 
         // Transition to Quiescing immediately so concurrent/retried Scrub, LoadElf,
         // or Start cannot proceed until off-core and bounce quiescence succeed.
         self.slots[idx].state = LifecycleSlotState::Quiescing;
         active_users.mark_halted(target_partition);
-        if scheduler.slot(target_partition).is_some() {
-            let _ = scheduler.mark_halted(target_partition);
-        }
 
-        if active_users.active_partition(slice.core_id) == target_partition {
+        // Reject while target is executing on its core in EITHER a user ASID
+        // (`active_users`) OR its kernel ASID (`scheduler.current()`). Never
+        // mutate `scheduler.current()` out from under a live executing agent!
+        if is_partition_on_core(active_users, scheduler, slice.core_id, target_partition) {
             if slice.core_id == caller_core_id {
                 active_users.request_local_interrupt(caller_core_id);
             } else {
@@ -854,14 +942,10 @@ impl PartitionLifecycleTable {
 
         bounce_quiesce.check_partition_quiesced(target_partition)?;
 
-        // Drain target-only pending events, doorbells, and SnapAck queue bits.
-        shared.swap_pending_events(0, Ordering::AcqRel);
-        shared.store_poll_active(false);
-        let _ = doorbells.clear_agent_all(target_partition);
-        let _ = ack_queues.clear_agent_all(target_partition);
-
+        // Mark halted in the scheduler without unregistering or draining events,
+        // doorbells, SnapCommitAck bits, guest_timer_deadline_ns, or evt_masked.
         if scheduler.slot(target_partition).is_some() {
-            let _ = scheduler.unregister(target_partition);
+            let _ = scheduler.mark_halted(target_partition);
         }
 
         self.slots[idx].state = LifecycleSlotState::Stopped;
@@ -869,11 +953,13 @@ impl PartitionLifecycleTable {
     }
 
     /// Handles `PartitionOp::Scrub`: destroys all user ASIDs and the kernel ASID,
-    /// issues single-context `INVPCID` invalidations for every destroyed ASID,
-    /// volatile-zeroes `PartitionContext`, `vcpu_state`, entire static RAM slice,
-    /// and `[STATIC_DMA_ARENA]`.
+    /// synchronously invalidating every destroyed ASID on `slice.core_id`
+    /// strictly before freeing page-table frames, drains target-only events,
+    /// doorbells, and `SnapCommitAck` queue bits, unregisters from `scheduler`,
+    /// and volatile-zeroes `PartitionContext`, `vcpu_state`, entire static RAM
+    /// slice, and `[STATIC_DMA_ARENA]`.
     ///
-    /// If any zeroization step fails, the slot remains in
+    /// If any shootdown or zeroization step fails, the slot remains in
     /// [`LifecycleSlotState::Scrubbing`] with `scrub_required = true`, refusing
     /// `LoadElf` and `Start` until a subsequent scrub succeeds completely.
     #[allow(clippy::too_many_arguments)]
@@ -921,7 +1007,7 @@ impl PartitionLifecycleTable {
             });
         }
 
-        if active_users.active_partition(slice.core_id) == target_partition {
+        if is_partition_on_core(active_users, scheduler, slice.core_id, target_partition) {
             return Err(LifecycleError::PartitionActiveOnCore {
                 partition_id: target_partition,
                 core_id: slice.core_id,
@@ -957,10 +1043,10 @@ impl PartitionLifecycleTable {
 
         ctx.scrub();
 
-        if let Err(_status) = scrub_target_backing_memory(slot_mem, &slice) {
+        if let Err(phase) = scrub_target_backing_memory(slot_mem, &slice) {
             return Err(LifecycleError::ScrubFailed {
                 partition_id: target_partition,
-                phase: _status,
+                phase,
             });
         }
 
@@ -1029,7 +1115,7 @@ impl PartitionLifecycleTable {
                 op: PartitionOp::LoadElf,
             });
         }
-        if active_users.active_partition(slice.core_id) == target_partition {
+        if is_partition_on_core(active_users, scheduler, slice.core_id, target_partition) {
             return Err(LifecycleError::PartitionActiveOnCore {
                 partition_id: target_partition,
                 core_id: slice.core_id,
@@ -1098,7 +1184,12 @@ impl PartitionLifecycleTable {
             .try_into()
             .map_err(|_| LifecycleError::InvalidLoadSpec)?;
         let boot_info = decode_boot_info_page(boot_info_arr)?;
-        let _canonical_boot_info = encode_boot_info_page(&boot_info)?;
+        let canonical_boot_info = encode_boot_info_page(&boot_info)?;
+        if boot_info_arr != &canonical_boot_info {
+            return Err(LifecycleError::BootInfoMismatch {
+                partition_id: target_partition,
+            });
+        }
         validate_boot_info_for_slot(&boot_info, &slice)?;
         let _ = validate_vcpu_shared_state_gpa(&slice, boot_info.vcpu_shared_state_gpa)?;
 
@@ -1107,20 +1198,30 @@ impl PartitionLifecycleTable {
 
         // Build fresh verified kernel-ASID root matching exact W^X segment permissions,
         // read-only BootInfo page, 2 MiB DMA/untyped leaves, and PML4[511] entry area.
-        let root_hpa = {
-            let space = address_spaces.init_agent(
+        let root_hpa_opt = address_spaces
+            .init_agent(
                 pt_mem,
                 map,
                 target_partition,
                 layout.entry_area_pdpt_hpa,
                 |gpa| elf.prot_for_kernel_page(gpa, layout.guest_boot_info_gpa),
-            )?;
-            space
-                .agent_kernel_root()
-                .ok_or(LifecycleError::MissingAddressSpace {
-                    partition_id: target_partition,
-                })?
-                .root_hpa
+            )?
+            .agent_kernel_root()
+            .map(|r| r.root_hpa);
+        let Some(root_hpa) = root_hpa_opt else {
+            self.rollback_failed_load(
+                idx,
+                target_partition,
+                &slice,
+                address_spaces,
+                pt_mem,
+                tlb,
+                slot_mem,
+                ctx,
+            );
+            return Err(LifecycleError::MissingAddressSpace {
+                partition_id: target_partition,
+            });
         };
 
         // Stage ELF segments and BootInfo page into target RAM; roll back fully on error.
@@ -1247,7 +1348,7 @@ impl PartitionLifecycleTable {
                 op: PartitionOp::Start,
             });
         }
-        if active_users.active_partition(slice.core_id) == target_partition {
+        if is_partition_on_core(active_users, scheduler, slice.core_id, target_partition) {
             return Err(LifecycleError::PartitionActiveOnCore {
                 partition_id: target_partition,
                 core_id: slice.core_id,
@@ -1296,7 +1397,13 @@ impl PartitionLifecycleTable {
                     scheduler.register(target_partition)?;
                 }
             }
-            _ => unreachable!(),
+            other => {
+                return Err(LifecycleError::InvalidState {
+                    partition_id: target_partition,
+                    state: other,
+                    op: PartitionOp::Start,
+                });
+            }
         }
 
         active_users.clear_halted(target_partition);
@@ -1668,11 +1775,24 @@ pub fn validate_target_agent(
     if slice.core_id >= map.total_cores || usize::from(slice.core_id) >= MAX_CORES {
         return Err(LifecycleError::InvalidTargetCore {
             partition_id: target_partition,
-            expected_core_id: slice.core_id,
+            expected_core_id: map.total_cores.min(MAX_CORES as u16),
             actual_core_id: slice.core_id,
         });
     }
     Ok(slice)
+}
+
+/// Returns `true` iff `partition_id` is currently on `core_id` in either a user
+/// ASID (`active_users`) or its kernel ASID (`scheduler.current()`).
+#[inline]
+fn is_partition_on_core(
+    active_users: &ActiveUserTracker,
+    scheduler: &CoreScheduler,
+    core_id: u16,
+    partition_id: u16,
+) -> bool {
+    active_users.active_partition(core_id) == partition_id
+        || scheduler.current() == Some(partition_id)
 }
 
 const fn agent_slot_index(partition_id: u16) -> Result<usize, LifecycleError> {
@@ -2545,8 +2665,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(HvStatus::from(scrub_err), HvStatus::Ebusy);
 
-        // Once off-core, in-flight bounce I/O still blocks Stop.
+        // Even after leaving user ASID, agent 1 is still scheduler.current() in kernel ASID:
+        // Stop MUST still refuse with PartitionActiveOnCore (P1-1)!
         active.exit_user_asid(1, 1);
+        let err = table
+            .handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::PartitionActiveOnCore {
+                partition_id: 1,
+                core_id: 1,
+            }
+        );
+        assert_eq!(sched.current(), Some(1));
+
+        // Simulate target core exiting/descheduling agent 1; now in-flight bounce I/O blocks Stop.
+        let _ = sched.mark_halted(1);
         bounce.set_in_flight(1, 1).unwrap();
         let err = table
             .handle_stop(
@@ -2563,14 +2710,14 @@ mod tests {
                 &mut ipi,
             )
             .unwrap_err();
-        assert!(matches!(
+        assert_eq!(
             err,
             LifecycleError::BounceIoNotQuiesced {
                 partition_id: 1,
                 in_flight: 1,
                 quarantined: 0,
             }
-        ));
+        );
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
 
         // Quarantined extent also blocks Stop and Scrub.
@@ -2869,7 +3016,37 @@ mod tests {
             Ok(true)
         );
 
-        // Stop agent 1 -> sibling agent 2 becomes current and keeps all state intact.
+        // Stop agent 1 while it is still scheduler.current() in kernel ASID -> refused (EBUSY).
+        let err = table
+            .handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::PartitionActiveOnCore {
+                partition_id: 1,
+                core_id: 1,
+            }
+        );
+        assert_eq!(table.state(1), Some(LifecycleSlotState::Quiescing));
+        assert_eq!(sched.current(), Some(1));
+
+        // Simulate target core 1 halting/switching away to sibling agent 2.
+        let _ = sched.mark_halted(1);
+        assert_eq!(sched.current(), Some(2));
+
+        // Retry Stop -> succeeds and preserves pending state (P2-4: no wakeup loss on resume!).
         table
             .handle_stop(
                 &map,
@@ -2888,22 +3065,18 @@ mod tests {
         assert_eq!(table.abi_state(1), Some(PartitionState::Stopped));
         assert_eq!(sched.current(), Some(2));
         assert_eq!(sched.host_quantum_deadline_ns(), saved_quantum_deadline);
-        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
-        assert!(!shared1.load_poll_active());
         assert_eq!(
-            shared2.load_pending_events(Ordering::Acquire),
-            EV_SNAP_DOORBELL
+            shared1.load_pending_events(Ordering::Acquire),
+            EV_TIMER | EV_VIRTIO_BLK
         );
-        assert!(!doorbells.slot(0).unwrap().has_agent_pending(1));
-        assert!(doorbells.slot(0).unwrap().has_agent_pending(2));
-        assert_eq!(doorbells.slot(0).unwrap().pending_queues_for(2), 0xA);
-        let mut notices = [hv_abi::SnapCommitAckNotice::default(); 4];
-        let n = ack_queues.queue(0).unwrap().peek_into(&mut notices);
-        assert_eq!(n, 1);
-        assert_eq!(notices[0].partition_id, 2);
+        assert!(shared1.load_poll_active());
+        assert!(doorbells.slot(0).unwrap().has_agent_pending(1));
+        assert_eq!(ack_queues.queue(0).unwrap().pending_agents() & 0b11, 0b11);
+        assert!(sched.slot(1).is_some());
 
-        // Scrub agent 1 -> verifies every byte zeroed, ASIDs destroyed + TLB invalidated,
-        // context scrubbed, and sibling untouched.
+        // Scrub agent 1 -> drains target-only events/doorbells/SnapAck, unregisters scheduler slot,
+        // clears loaded(), flushes core 1 PCIDs strictly BEFORE freeing frames, zeroes all bytes,
+        // and leaves sibling agent 2 completely untouched.
         let seq = std::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
         tlb.seq = Some(seq.clone());
         pt_mem.seq = Some(seq);
@@ -2931,6 +3104,23 @@ mod tests {
         assert_eq!(outcome.destroyed_user_asids, 2);
         assert!(outcome.destroyed_kernel_asid);
         assert!(address_spaces.get(1).is_none());
+        assert!(table.slot(1).unwrap().loaded().is_none());
+        assert!(sched.slot(1).is_none());
+        assert_eq!(shared1.load_pending_events(Ordering::Acquire), 0);
+        assert!(!shared1.load_poll_active());
+        assert_eq!(
+            shared2.load_pending_events(Ordering::Acquire),
+            EV_SNAP_DOORBELL
+        );
+        assert!(!doorbells.slot(0).unwrap().has_agent_pending(1));
+        assert!(doorbells.slot(0).unwrap().has_agent_pending(2));
+        assert_eq!(doorbells.slot(0).unwrap().pending_queues_for(2), 0xA);
+        // M71: SnapAckQueue::clear_agent cleared bit 0 (agent 1) while preserving bit 1 (agent 2).
+        assert_eq!(ack_queues.queue(0).unwrap().pending_agents() & 0b11, 0b10);
+        let mut notices = [hv_abi::SnapCommitAckNotice::default(); 4];
+        let n = ack_queues.queue(0).unwrap().peek_into(&mut notices);
+        assert_eq!(n, 1);
+        assert_eq!(notices[0].partition_id, 2);
         assert!(slot_mem.is_all_zero(1));
         assert_eq!(contexts[1].gprs, SavedGprs::zeroed());
         assert_eq!(contexts[1].segment_bases, SegmentBases::zeroed());
@@ -3329,6 +3519,8 @@ mod tests {
                 .create_user_asid(&mut pt_mem, 5)
                 .unwrap();
             slot_mem.fill_dirty(1, 0x80 + cycle);
+            // Simulate target core 1 descheduling agent 1 before P0 completes Stop.
+            let _ = sched.mark_halted(1);
             table
                 .handle_stop(
                     &map,
@@ -3367,7 +3559,7 @@ mod tests {
             assert_eq!(sched.registered_count(), 0);
             assert!(slot_mem.is_all_zero(1));
         }
-        assert_eq!(table.slot(1).unwrap().reload_count, 3);
+        assert_eq!(table.slot(1).unwrap().reload_count(), 3);
     }
 
     #[test]
@@ -3432,9 +3624,13 @@ mod tests {
         );
         assert_eq!(HvStatus::from(err), HvStatus::Eio);
         assert_eq!(table.state(1), Some(LifecycleSlotState::Scrubbing));
-        assert!(table.slot(1).unwrap().scrub_required);
+        assert_eq!(
+            table.handle_query_state(&map, 0, 1).unwrap(),
+            PartitionState::Empty
+        );
+        assert!(table.slot(1).unwrap().scrub_required());
 
-        // Reload and Start are both refused with Ebusy until Scrub succeeds.
+        // Reload and Start are both refused with SlotUnscrubbed (Ebusy) until Scrub succeeds.
         let good_elf = make_elf(PF_R | PF_X, 0x90);
         let bi1 = make_boot_info(1);
         stage_load_in_p0(
@@ -3465,6 +3661,13 @@ mod tests {
                 &mut scratch,
             )
             .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::SlotUnscrubbed {
+                partition_id: 1,
+                state: LifecycleSlotState::Scrubbing,
+            }
+        );
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
 
         let err = table
@@ -3482,6 +3685,13 @@ mod tests {
                 &xsave_cfg,
             )
             .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::SlotUnscrubbed {
+                partition_id: 1,
+                state: LifecycleSlotState::Scrubbing,
+            }
+        );
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
 
         // Once zeroize succeeds on retry, slot transitions cleanly to ReadyToLoad.
@@ -3505,7 +3715,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table.state(1), Some(LifecycleSlotState::ReadyToLoad));
-        assert!(!table.slot(1).unwrap().scrub_required);
+        assert!(!table.slot(1).unwrap().scrub_required());
         assert!(slot_mem.is_all_zero(1));
     }
 
@@ -3636,7 +3846,7 @@ mod tests {
 
         table.mark_faulted(&map, 1).unwrap();
         assert_eq!(table.abi_state(1), Some(PartitionState::Faulted));
-        assert!(table.slot(1).unwrap().scrub_required);
+        assert!(table.slot(1).unwrap().scrub_required());
 
         // Cannot Scrub or Start directly from Faulted.
         let err = table
@@ -3675,7 +3885,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
 
-        // Stop succeeds, but scrub_required stays true so Start and LoadElf remain blocked.
+        // Simulate target core descheduling agent 1; Stop succeeds, scrub_required stays true.
+        let _ = sched.mark_halted(1);
         table
             .handle_stop(
                 &map,
@@ -3692,7 +3903,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table.state(1), Some(LifecycleSlotState::Stopped));
-        assert!(table.slot(1).unwrap().scrub_required);
+        assert!(table.slot(1).unwrap().scrub_required());
 
         let err = table
             .handle_start(
@@ -3804,6 +4015,39 @@ mod tests {
         let elf = make_elf(PF_R | PF_X, 0x55);
         let bi = make_boot_info(1);
         stage_load_in_p0(&mut p0_mem, &elf, &bi, 0x10_0000, 0x11_0000, 0x12_0000);
+        // Dirty contexts[1] with all-ones GPRs (incl. r15) so rollback ctx.scrub() is tested (M33, M65).
+        contexts[1] = PartitionContext {
+            gprs: SavedGprs {
+                rax: u64::MAX,
+                rbx: u64::MAX,
+                rcx: u64::MAX,
+                rdx: u64::MAX,
+                rsi: u64::MAX,
+                rdi: u64::MAX,
+                rbp: u64::MAX,
+                r8: u64::MAX,
+                r9: u64::MAX,
+                r10: u64::MAX,
+                r11: u64::MAX,
+                r12: u64::MAX,
+                r13: u64::MAX,
+                r14: u64::MAX,
+                r15: u64::MAX,
+                rsp: u64::MAX,
+                rip: u64::MAX,
+                rflags: u64::MAX,
+            },
+            segment_bases: SegmentBases {
+                fs_base: 0xDEAD,
+                gs_base: 0xBEEF,
+                kernel_gs_base: 0xCAFE,
+            },
+            xsave: {
+                let mut x = crate::context_switch::XsaveArea::new_init(&xsave_cfg).unwrap();
+                x.as_bytes_mut().fill(0xFF);
+                x
+            },
+        };
         // Fail mid-stage write AND fail rollback RAM zeroization.
         slot_mem.fail_write_after = Some(1);
         slot_mem.fail_ram_zero = Some(1);
@@ -3830,8 +4074,11 @@ mod tests {
         assert!(matches!(err, LifecycleError::Elf(_)));
         assert!(address_spaces.get(1).is_none());
         assert_eq!(pt_mem.live_frames(), base_frames);
+        assert_eq!(contexts[1].gprs, SavedGprs::zeroed());
+        assert_eq!(contexts[1].segment_bases, SegmentBases::zeroed());
+        assert!(contexts[1].xsave.as_bytes().iter().all(|&b| b == 0));
         assert_eq!(table.state(1), Some(LifecycleSlotState::Scrubbing));
-        assert!(table.slot(1).unwrap().scrub_required);
+        assert!(table.slot(1).unwrap().scrub_required());
     }
 
     #[test]
@@ -4029,7 +4276,7 @@ mod tests {
         assert_eq!(pt_mem.live_frames(), frames_before_scrub);
         assert!(address_spaces.get(1).is_some());
         assert_eq!(table.state(1), Some(LifecycleSlotState::Scrubbing));
-        assert!(table.slot(1).unwrap().scrub_required);
+        assert!(table.slot(1).unwrap().scrub_required());
 
         // Retry with working shootdown frees all frames strictly after flushing core 1.
         let seq = std::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
@@ -4146,5 +4393,622 @@ mod tests {
             );
             assert_eq!(HvStatus::from(err), HvStatus::Eperm);
         }
+    }
+
+    #[test]
+    fn fable_review_mutant_killing_guards() {
+        let map = test_map();
+        let xsave_cfg = XsaveConfig::new(0x3, 576, 0xFFFF, false).unwrap();
+        let mut address_spaces = AddressSpaceSet::new();
+        let mut pt_mem = MockPtMem::new();
+        let ea1 = setup_entry_area(&mut pt_mem, 0x0050_0000);
+        let mut table = PartitionLifecycleTable::new();
+        let layout = SlotLoadLayout {
+            guest_boot_info_gpa: GUEST_BOOT_INFO_GPA,
+            initial_rsp: INITIAL_RSP,
+            entry_area_pdpt_hpa: ea1,
+        };
+        table
+            .configure_slot(&map, 1, layout, LifecycleSlotState::ReadyToLoad)
+            .unwrap();
+
+        // P2-5: boot-only configure_slot refuses reconfiguring an already-configured slot.
+        assert_eq!(
+            table.configure_slot(&map, 1, layout, LifecycleSlotState::ReadyToLoad),
+            Err(LifecycleError::SlotAlreadyConfigured { partition_id: 1 })
+        );
+        // P2-5: mark_faulted refuses ReadyToLoad.
+        assert_eq!(
+            table.mark_faulted(&map, 1),
+            Err(LifecycleError::InvalidState {
+                partition_id: 1,
+                state: LifecycleSlotState::ReadyToLoad,
+                op: PartitionOp::Stop,
+            })
+        );
+
+        let mut tlb = MockTlb::default();
+        let mut slot_mem = MockSlotMem::new(&map);
+        let mut p0_mem = MockP0Mem::new(P0_RAM_LEN as usize);
+        let shared1 = AtomicVcpuSharedState::new();
+        let agent_shared: [Option<&AtomicVcpuSharedState>; 3] = [None, Some(&shared1), None];
+        let mut contexts = make_contexts(&xsave_cfg);
+        let mut sched = CoreScheduler::new(1);
+        let mut wrong_sched = CoreScheduler::new(0);
+        let active = ActiveUserTracker::new();
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let mut bounce = PartitionBounceQuiesce::new();
+        let mut ipi = MockIpi::default();
+        let mut scratch = vec![0u8; 0x8000];
+        let good_elf = make_elf(PF_R | PF_X, 0x90);
+        let bi = make_boot_info(1);
+
+        // M45: Stop rejects ReadyToLoad.
+        assert_eq!(
+            table.handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            ),
+            Err(LifecycleError::InvalidState {
+                partition_id: 1,
+                state: LifecycleSlotState::ReadyToLoad,
+                op: PartitionOp::Stop,
+            })
+        );
+        // M53: Stop rejects mismatched scheduler core.
+        assert_eq!(
+            table.handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut wrong_sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            ),
+            Err(LifecycleError::InvalidTargetCore {
+                partition_id: 1,
+                expected_core_id: 1,
+                actual_core_id: 0,
+            })
+        );
+
+        // M58: validate_p0_read_buffer rejects range extending past R_0.len.
+        assert_eq!(
+            validate_p0_read_buffer(&map, test_p0_prot(), P0_RAM_LEN - 16, 32, 8),
+            Err(LifecycleError::InvalidP0Buffer {
+                gpa: P0_RAM_LEN - 16,
+                len: 32,
+            })
+        );
+        // M59: validate_p0_read_buffer rejects misaligned GPA.
+        assert_eq!(
+            validate_p0_read_buffer(&map, test_p0_prot(), 0x10_0004, 32, 8),
+            Err(LifecycleError::InvalidP0Buffer {
+                gpa: 0x10_0004,
+                len: 32,
+            })
+        );
+
+        // M08: Scrub rejects target while it is scheduler.current() in kernel ASID.
+        sched.register(1).unwrap();
+        assert_eq!(
+            table.handle_scrub(
+                &map,
+                0,
+                1,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+            ),
+            Err(LifecycleError::PartitionActiveOnCore {
+                partition_id: 1,
+                core_id: 1,
+            })
+        );
+        // M22: LoadElf rejects target while it is on-core.
+        stage_load_in_p0(&mut p0_mem, &good_elf, &bi, 0x10_0000, 0x11_0000, 0x12_0000);
+        assert_eq!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::PartitionActiveOnCore {
+                partition_id: 1,
+                core_id: 1,
+            })
+        );
+        let _ = sched.unregister(1);
+
+        // M23: LoadElf rejects while bounce I/O is unquiesced.
+        bounce.set_in_flight(1, 1).unwrap();
+        assert_eq!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::BounceIoNotQuiesced {
+                partition_id: 1,
+                in_flight: 1,
+                quarantined: 0,
+            })
+        );
+        bounce.set_in_flight(1, 0).unwrap();
+
+        // M25: LoadElf rejects spec.ram_len != slice.hpa.len.
+        let mut bad_ram_spec = PartitionLoadSpec {
+            elf_gpa: 0x11_0000,
+            elf_len: good_elf.len() as u64,
+            boot_info_gpa: 0x12_0000,
+            ram_len: AGENT_RAM_LEN - PAGE_SIZE,
+        };
+        p0_mem.write_at(0x10_0000, &encode_load_spec_le(&bad_ram_spec));
+        assert_eq!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::InvalidLoadSpec)
+        );
+
+        // M26: LoadElf rejects spec.elf_len > slice.kernel_typed_len even if scratch is larger.
+        let mut big_scratch = vec![0u8; (AGENT_FIXED_KERNEL_MEM as usize) + 0x1000];
+        bad_ram_spec.ram_len = AGENT_RAM_LEN;
+        bad_ram_spec.elf_len = AGENT_FIXED_KERNEL_MEM + PAGE_SIZE;
+        p0_mem.write_at(0x10_0000, &encode_load_spec_le(&bad_ram_spec));
+        assert_eq!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut big_scratch,
+            ),
+            Err(LifecycleError::ElfTooLarge {
+                elf_len: AGENT_FIXED_KERNEL_MEM + PAGE_SIZE,
+                limit: AGENT_FIXED_KERNEL_MEM,
+            })
+        );
+
+        // M29: LoadElf rejects elf_gpa inside P0 .text.
+        bad_ram_spec.elf_len = good_elf.len() as u64;
+        bad_ram_spec.elf_gpa = 0;
+        p0_mem.write_at(0x10_0000, &encode_load_spec_le(&bad_ram_spec));
+        assert_eq!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::InvalidP0Buffer {
+                gpa: 0,
+                len: good_elf.len(),
+            })
+        );
+
+        // Canonical BootInfo check: non-zero byte in tail padding fails closed.
+        let mut non_canon_bi = encode_boot_info_page(&bi).unwrap();
+        non_canon_bi[BOOT_INFO_PAGE_LEN - 1] = 0x42;
+        p0_mem.write_at(0x12_0000, &non_canon_bi);
+        bad_ram_spec.elf_gpa = 0x11_0000;
+        p0_mem.write_at(0x10_0000, &encode_load_spec_le(&bad_ram_spec));
+        assert!(matches!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::BootInfoMismatch { partition_id: 1 } | LifecycleError::Elf(_))
+        ));
+
+        // M28: LoadElf rejects invalid vcpu_shared_state_gpa inside [STATIC_DMA_ARENA].
+        let mut bad_vcpu_raw = encode_boot_info_page(&bi).unwrap();
+        let vcpu_off = core::mem::offset_of!(BootInfo, vcpu_shared_state_gpa);
+        bad_vcpu_raw[vcpu_off..vcpu_off + 8].copy_from_slice(&AGENT_FIXED_KERNEL_MEM.to_le_bytes());
+        p0_mem.write_at(0x11_0000, &good_elf);
+        p0_mem.write_at(0x12_0000, &bad_vcpu_raw);
+        bad_ram_spec.elf_gpa = 0x11_0000;
+        bad_ram_spec.elf_len = good_elf.len() as u64;
+        bad_ram_spec.boot_info_gpa = 0x12_0000;
+        bad_ram_spec.ram_len = AGENT_RAM_LEN;
+        p0_mem.write_at(0x10_0000, &encode_load_spec_le(&bad_ram_spec));
+        assert!(matches!(
+            table.handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            ),
+            Err(LifecycleError::Elf(_) | LifecycleError::Events(_))
+        ));
+
+        // Valid load -> Loaded; M45: Stop rejects Loaded; P2-5: mark_faulted rejects Loaded.
+        stage_load_in_p0(&mut p0_mem, &good_elf, &bi, 0x10_0000, 0x11_0000, 0x12_0000);
+        table
+            .handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(
+            table.handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            ),
+            Err(LifecycleError::InvalidState {
+                partition_id: 1,
+                state: LifecycleSlotState::Loaded,
+                op: PartitionOp::Stop,
+            })
+        );
+        assert_eq!(
+            table.mark_faulted(&map, 1),
+            Err(LifecycleError::InvalidState {
+                partition_id: 1,
+                state: LifecycleSlotState::Loaded,
+                op: PartitionOp::Stop,
+            })
+        );
+
+        // M39: Start rejects while on-core.
+        sched.register(1).unwrap();
+        assert_eq!(
+            table.handle_start(
+                &map,
+                0,
+                1,
+                &address_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            ),
+            Err(LifecycleError::PartitionActiveOnCore {
+                partition_id: 1,
+                core_id: 1,
+            })
+        );
+        let _ = sched.unregister(1);
+
+        // M40: Start rejects missing address space.
+        let mut empty_spaces = AddressSpaceSet::new();
+        assert_eq!(
+            table.handle_start(
+                &map,
+                0,
+                1,
+                &empty_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            ),
+            Err(LifecycleError::MissingAddressSpace { partition_id: 1 })
+        );
+        empty_spaces.destroy_all(&mut pt_mem);
+
+        // M44: Start resume from Stopped validates PartitionContext.
+        table
+            .handle_start(
+                &map,
+                0,
+                1,
+                &address_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            )
+            .unwrap();
+        let _ = sched.mark_halted(1);
+        table
+            .handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            )
+            .unwrap();
+        contexts[1].segment_bases.fs_base = hv_abi::USER_VA_LIMIT; // invalid upper-half base
+        assert!(matches!(
+            table.handle_start(
+                &map,
+                0,
+                1,
+                &address_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            ),
+            Err(LifecycleError::ContextSwitch(_))
+        ));
+    }
+
+    #[test]
+    fn stop_then_start_resume_preserves_events_doorbells_acks_and_timer() {
+        let map = test_map();
+        let xsave_cfg = XsaveConfig::new(0x3, 576, 0xFFFF, false).unwrap();
+        let mut address_spaces = AddressSpaceSet::new();
+        let mut pt_mem = MockPtMem::new();
+        let ea1 = setup_entry_area(&mut pt_mem, 0x0050_0000);
+        let mut table = PartitionLifecycleTable::new();
+        table
+            .configure_slot(
+                &map,
+                1,
+                SlotLoadLayout {
+                    guest_boot_info_gpa: GUEST_BOOT_INFO_GPA,
+                    initial_rsp: INITIAL_RSP,
+                    entry_area_pdpt_hpa: ea1,
+                },
+                LifecycleSlotState::ReadyToLoad,
+            )
+            .unwrap();
+        let mut tlb = MockTlb::default();
+        let mut slot_mem = MockSlotMem::new(&map);
+        let mut p0_mem = MockP0Mem::new(P0_RAM_LEN as usize);
+        let shared1 = AtomicVcpuSharedState::new();
+        let agent_shared: [Option<&AtomicVcpuSharedState>; 3] = [None, Some(&shared1), None];
+        let mut contexts = make_contexts(&xsave_cfg);
+        let mut sched = CoreScheduler::new(1);
+        let active = ActiveUserTracker::new();
+        let doorbells = WorkerDoorbellTable::new();
+        let ack_queues = SnapAckQueueTable::new();
+        let bounce = NoBounceActivity;
+        let mut ipi = MockIpi::default();
+        let mut scratch = vec![0u8; 0x8000];
+
+        let elf = make_elf(PF_R | PF_X, 0x90);
+        let bi = make_boot_info(1);
+        stage_load_in_p0(&mut p0_mem, &elf, &bi, 0x10_0000, 0x11_0000, 0x12_0000);
+        table
+            .handle_load_elf(
+                &map,
+                test_p0_prot(),
+                0,
+                1,
+                0x10_0000,
+                &mut address_spaces,
+                &mut pt_mem,
+                &mut tlb,
+                &mut slot_mem,
+                &mut p0_mem,
+                &mut contexts,
+                &sched,
+                &active,
+                &bounce,
+                &xsave_cfg,
+                &mut scratch,
+            )
+            .unwrap();
+        table
+            .handle_start(
+                &map,
+                0,
+                1,
+                &address_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            )
+            .unwrap();
+
+        // Populate wakeups and scheduler timer/mask state before Stop.
+        shared1.raise_events(EV_TIMER | EV_VIRTIO_BLK);
+        shared1.store_poll_active(true);
+        let p0_shared = AtomicVcpuSharedState::new();
+        let worker_shared = [&p0_shared];
+        let _ = handle_dma_notify(&map, &doorbells, &worker_shared, 1, 0x3, &mut ipi).unwrap();
+        assert_eq!(
+            ack_queues.queue(0).unwrap().record_slot(1, 0x2000),
+            Ok(true)
+        );
+        let _ = sched.on_guest_set_timer(1, 1000, 50_000).unwrap();
+        sched.set_guest_evt_masked(1, true).unwrap();
+
+        // Simulate target core descheduling agent 1, then Stop -> Start resume.
+        let _ = sched.mark_halted(1);
+        table
+            .handle_stop(
+                &map,
+                0,
+                0,
+                1,
+                &agent_shared,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &bounce,
+                &mut ipi,
+            )
+            .unwrap();
+        table
+            .handle_start(
+                &map,
+                0,
+                1,
+                &address_spaces,
+                &agent_shared,
+                &mut contexts,
+                &mut sched,
+                &active,
+                &doorbells,
+                &ack_queues,
+                &xsave_cfg,
+            )
+            .unwrap();
+
+        assert_eq!(table.state(1), Some(LifecycleSlotState::Running));
+        assert_eq!(
+            shared1.load_pending_events(Ordering::Acquire),
+            EV_TIMER | EV_VIRTIO_BLK
+        );
+        assert!(shared1.load_poll_active());
+        assert_eq!(doorbells.slot(0).unwrap().pending_queues_for(1), 0x3);
+        assert_eq!(ack_queues.queue(0).unwrap().pending_agents() & 1, 1);
+        let slot = sched.slot(1).unwrap();
+        assert_eq!(slot.guest_timer_deadline_ns, Some(50_000));
+        assert!(slot.guest_evt_masked);
     }
 }

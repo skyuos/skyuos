@@ -388,7 +388,7 @@ impl SavedGprs {
     /// Volatile-zeroes all saved general-purpose registers, `RSP`, `RIP`, and
     /// `RFLAGS` followed by a `SeqCst` compiler fence.
     pub fn scrub(&mut self) {
-        // Safety: every field is uniquely borrowed through `&mut self`.
+        // SAFETY: every field is uniquely borrowed through `&mut self`.
         unsafe {
             core::ptr::write_volatile(&mut self.rax, 0);
             core::ptr::write_volatile(&mut self.rbx, 0);
@@ -547,7 +547,7 @@ impl SegmentBases {
     /// Volatile-zeroes `FSBASE`, `GSBASE`, and `KERNEL_GS_BASE` followed by a
     /// `SeqCst` compiler fence.
     pub fn scrub(&mut self) {
-        // Safety: every field is uniquely borrowed through `&mut self`.
+        // SAFETY: every field is uniquely borrowed through `&mut self`.
         unsafe {
             core::ptr::write_volatile(&mut self.fs_base, 0);
             core::ptr::write_volatile(&mut self.gs_base, 0);

@@ -872,6 +872,13 @@ impl SnapAckQueue {
         self.len() == 0
     }
 
+    /// Returns the bitmask of agents (`bit = partition_id - 1`) with pending
+    /// `SnapCommitAck` slots (`Acquire`).
+    #[must_use]
+    pub fn pending_agents(&self) -> u64 {
+        self.pending_agents.load(Ordering::Acquire)
+    }
+
     /// Clears all pending `SnapCommitAck` slot bits exclusively for agent
     /// `partition_id`, returning the count of cleared slot bits (`0` if none
     /// were pending or ID is invalid).
