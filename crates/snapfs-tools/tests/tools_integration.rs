@@ -814,3 +814,368 @@ fn cli_help_mkfs_build_verify_and_exit_codes() {
         .unwrap();
     assert_eq!(corrupt_fail.status.code(), Some(1));
 }
+
+#[test]
+fn verify_ignores_misplaced_uberblock_and_rejects_split_brain() {
+    let tmp = TempDir::new("ub_slot");
+    let img = tmp.path().join("base.img");
+    let size_bytes = small_pool_bytes(8, 128);
+    let total_blocks = size_bytes / BLOCK_SIZE as u64;
+    let mut opts = MkfsOptions::new(size_bytes);
+    opts.log_blocks = 8;
+    mkfs_image(&img, &opts).unwrap();
+
+    // Decode valid TXG-1 uberblock from slot 1.
+    let mut dev = FileBlockDev::open_read_only(&img).unwrap();
+    let mut raw = [0u8; BLOCK_SIZE];
+    dev.read_blocks(BlockId::new(1), &mut raw).unwrap();
+    let base_ub = Uberblock::decode(&raw).unwrap();
+    drop(dev);
+
+    // 1. Place a higher-TXG valid-checksum uberblock into the wrong slot (txg=99 % 32 == 3 != 5).
+    let misplaced_path = tmp.path().join("misplaced.img");
+    fs::copy(&img, &misplaced_path).unwrap();
+    let mut forged = base_ub.clone();
+    forged.txg = Txg::new(99);
+    let mut forged_bytes = [0u8; BLOCK_SIZE];
+    forged.encode(&mut forged_bytes).unwrap();
+    let mut dev = FileBlockDev::open_read_write(&misplaced_path).unwrap();
+    dev.write_blocks(BlockId::new(5), &forged_bytes).unwrap();
+    dev.write_blocks(
+        BlockId::new(total_blocks - UBERBLOCK_RING_SLOTS + 5),
+        &forged_bytes,
+    )
+    .unwrap();
+    dev.sync_and_close().unwrap();
+
+    let rep = verify_image(&misplaced_path, &VerifyOptions::default()).unwrap();
+    assert_eq!(rep.committed_txg, Txg::new(1));
+    assert!(rep.primary_ub_valid);
+    assert!(rep.mirror_ub_valid);
+
+    // 2. Write two differing valid-checksum uberblocks with the same TXG (1) into primary vs mirror slot 1.
+    let split_path = tmp.path().join("split.img");
+    fs::copy(&img, &split_path).unwrap();
+    let mut mirror_diff = base_ub;
+    mirror_diff.timestamp_ns = 123_456;
+    let mut mirror_bytes = [0u8; BLOCK_SIZE];
+    mirror_diff.encode(&mut mirror_bytes).unwrap();
+    let mut dev = FileBlockDev::open_read_write(&split_path).unwrap();
+    dev.write_blocks(
+        BlockId::new(total_blocks - UBERBLOCK_RING_SLOTS + 1),
+        &mirror_bytes,
+    )
+    .unwrap();
+    dev.sync_and_close().unwrap();
+
+    assert!(matches!(
+        verify_image(&split_path, &VerifyOptions::default()),
+        Err(ToolsError::UberblockLayoutMismatch { .. })
+    ));
+}
+
+#[test]
+fn verify_rejects_leaf_past_eof_and_sparse_64gib_dir_or_symlink() {
+    use snapfs_core::{
+        cow_write_block, dir, write_uberblock_slot, BlockCache, CowCtx, Extent, ObjSet,
+        PoolAllocator,
+    };
+    let tmp = TempDir::new("crafted_dnode");
+    let total_blocks = UBERBLOCK_RING_SLOTS * 2 + 8 + 128;
+    let layout = PoolLayout::new(total_blocks, 8).unwrap();
+    let txg = Txg::new(1);
+
+    // 1. Non-hole leaf block past EOF (`size == 0` with non-hole `root_bp`).
+    let eof_img = tmp.path().join("past_eof.img");
+    {
+        let mut dev = FileBlockDev::create(&eof_img, total_blocks, true).unwrap();
+        let mut objset = ObjSet::empty();
+        let mut allocator = PoolAllocator::new_empty_pool(&layout);
+        let mut cache = BlockCache::new(32).unwrap();
+        let root = objset
+            .alloc_object(
+                ObjectType::Directory,
+                0o040_755,
+                0,
+                0,
+                0,
+                &mut dev,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let file = objset
+            .alloc_object(
+                ObjectType::FileData,
+                0o100_644,
+                0,
+                0,
+                0,
+                &mut dev,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let fd = objset
+            .get_dnode_checked(file, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let data = [0xABu8; BLOCK_SIZE];
+        let fc = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            cow_write_block(&fd, 0, &data, Some(BLOCK_SIZE as u64), &mut ctx).unwrap()
+        };
+        let mut fd = fc.dnode;
+        fd.nlink = 1;
+        fd.size = 0; // non-hole leaf block 0 is now past EOF
+        objset
+            .update_dnode(file, fd, &mut dev, &mut cache, &layout)
+            .unwrap();
+
+        let entry = dir::DirEntry::new(b"f".to_vec(), file, dir::DirEntryKind::FileData).unwrap();
+        let dir_bytes = dir::encode_dir_entries(&[entry]).unwrap();
+        let mut dir_blk = [0u8; BLOCK_SIZE];
+        dir_blk[..dir_bytes.len()].copy_from_slice(&dir_bytes);
+        let rd = objset
+            .get_dnode_checked(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let rc = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            cow_write_block(&rd, 0, &dir_blk, Some(dir_bytes.len() as u64), &mut ctx).unwrap()
+        };
+        let mut rd = rc.dnode;
+        rd.nlink = 2;
+        objset
+            .update_dnode(root, rd, &mut dev, &mut cache, &layout)
+            .unwrap();
+        objset
+            .set_root_dir(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let os_commit = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            objset.flush(&mut ctx).unwrap()
+        };
+        for bp in &os_commit.freed {
+            if !bp.is_hole() {
+                allocator
+                    .free_immediate(Extent::new(bp.offset_blocks, 1).unwrap())
+                    .unwrap();
+            }
+        }
+        let (alloc_bp, _) = allocator.persist(&layout, txg, &mut dev).unwrap();
+        dev.flush().unwrap();
+        let ub = Uberblock::new(
+            txg,
+            0,
+            layout,
+            snapfs_tools::DEFAULT_LOG_KEY,
+            os_commit.root_bp,
+            alloc_bp,
+        );
+        write_uberblock_slot(&mut dev, layout, &ub).unwrap();
+        dev.flush().unwrap();
+        dev.sync_and_close().unwrap();
+    }
+    assert!(matches!(
+        verify_image(&eof_img, &VerifyOptions::default()),
+        Err(ToolsError::InvalidObject { .. })
+    ));
+
+    // 2. Crafted sparse 64 GiB directory dnode must fail cleanly without OOM.
+    let sparse_dir_img = tmp.path().join("sparse_dir.img");
+    {
+        let mut dev = FileBlockDev::create(&sparse_dir_img, total_blocks, true).unwrap();
+        let mut objset = ObjSet::empty();
+        let mut allocator = PoolAllocator::new_empty_pool(&layout);
+        let mut cache = BlockCache::new(32).unwrap();
+        let root = objset
+            .alloc_object(
+                ObjectType::Directory,
+                0o040_755,
+                0,
+                0,
+                0,
+                &mut dev,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let mut d = objset
+            .get_dnode_checked(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        d.nlink = 2;
+        d.size = 64 * 1024 * 1024 * 1024;
+        objset
+            .update_dnode(root, d, &mut dev, &mut cache, &layout)
+            .unwrap();
+        objset
+            .set_root_dir(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let os_commit = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            objset.flush(&mut ctx).unwrap()
+        };
+        let (alloc_bp, _) = allocator.persist(&layout, txg, &mut dev).unwrap();
+        dev.flush().unwrap();
+        let ub = Uberblock::new(
+            txg,
+            0,
+            layout,
+            snapfs_tools::DEFAULT_LOG_KEY,
+            os_commit.root_bp,
+            alloc_bp,
+        );
+        write_uberblock_slot(&mut dev, layout, &ub).unwrap();
+        dev.flush().unwrap();
+        dev.sync_and_close().unwrap();
+    }
+    assert!(matches!(
+        verify_image(&sparse_dir_img, &VerifyOptions::default()),
+        Err(ToolsError::InvalidObject { .. })
+    ));
+
+    // 3. Crafted sparse 64 GiB symlink dnode must fail cleanly without OOM.
+    let sparse_sym_img = tmp.path().join("sparse_sym.img");
+    {
+        let mut dev = FileBlockDev::create(&sparse_sym_img, total_blocks, true).unwrap();
+        let mut objset = ObjSet::empty();
+        let mut allocator = PoolAllocator::new_empty_pool(&layout);
+        let mut cache = BlockCache::new(32).unwrap();
+        let root = objset
+            .alloc_object(
+                ObjectType::Directory,
+                0o040_755,
+                0,
+                0,
+                0,
+                &mut dev,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let sym = objset
+            .alloc_object(
+                ObjectType::Symlink,
+                0o120_777,
+                0,
+                0,
+                0,
+                &mut dev,
+                &mut cache,
+                &layout,
+            )
+            .unwrap();
+        let mut sd = objset
+            .get_dnode_checked(sym, &mut dev, &mut cache, &layout)
+            .unwrap();
+        sd.nlink = 1;
+        sd.size = 64 * 1024 * 1024 * 1024;
+        objset
+            .update_dnode(sym, sd, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let entry = dir::DirEntry::new(b"s".to_vec(), sym, dir::DirEntryKind::Symlink).unwrap();
+        let dir_bytes = dir::encode_dir_entries(&[entry]).unwrap();
+        let mut dir_blk = [0u8; BLOCK_SIZE];
+        dir_blk[..dir_bytes.len()].copy_from_slice(&dir_bytes);
+        let rd = objset
+            .get_dnode_checked(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let rc = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            cow_write_block(&rd, 0, &dir_blk, Some(dir_bytes.len() as u64), &mut ctx).unwrap()
+        };
+        let mut rd = rc.dnode;
+        rd.nlink = 2;
+        objset
+            .update_dnode(root, rd, &mut dev, &mut cache, &layout)
+            .unwrap();
+        objset
+            .set_root_dir(root, &mut dev, &mut cache, &layout)
+            .unwrap();
+        let os_commit = {
+            let mut ctx = CowCtx::new(&layout, txg, false, &mut dev, &mut cache, &mut allocator);
+            objset.flush(&mut ctx).unwrap()
+        };
+        let (alloc_bp, _) = allocator.persist(&layout, txg, &mut dev).unwrap();
+        dev.flush().unwrap();
+        let ub = Uberblock::new(
+            txg,
+            0,
+            layout,
+            snapfs_tools::DEFAULT_LOG_KEY,
+            os_commit.root_bp,
+            alloc_bp,
+        );
+        write_uberblock_slot(&mut dev, layout, &ub).unwrap();
+        dev.flush().unwrap();
+        dev.sync_and_close().unwrap();
+    }
+    assert!(matches!(
+        verify_image(&sparse_sym_img, &VerifyOptions::default()),
+        Err(ToolsError::InvalidObject { .. })
+    ));
+}
+
+#[test]
+fn verify_rejects_duplicate_snapshot_deadlist_block() {
+    use snapfs_core::{write_uberblock_slot, SnapshotSlot};
+    let tmp = TempDir::new("dup_deadlist");
+    let img = tmp.path().join("dup_dl.img");
+    let size_bytes = small_pool_bytes(8, 256);
+    let total_blocks = size_bytes / BLOCK_SIZE as u64;
+    let layout = PoolLayout::new(total_blocks, 8).unwrap();
+    let mut opts = MkfsOptions::new(size_bytes);
+    opts.log_blocks = 8;
+    mkfs_image(&img, &opts).unwrap();
+
+    // Create two snapshots where the second snapshot has a real deadlist block.
+    let dev = FileBlockDev::open_read_write(&img).unwrap();
+    let mut fs = SnapFs::open(dev, layout, None, 32, false)
+        .unwrap()
+        .expect("open SnapFs");
+    let fh = fs
+        .create(
+            fs.root(),
+            b"data.bin",
+            CreateAttrs::new(0o100_644, 0, 0, 10),
+        )
+        .unwrap();
+    fs.write(fh, 0, &deterministic_noise(BLOCK_SIZE, 1), 11)
+        .unwrap();
+    fs.sync(12).unwrap();
+    fs.pool_mut().create_snapshot("s1").unwrap();
+    fs.write(fh, 0, &deterministic_noise(BLOCK_SIZE, 2), 13)
+        .unwrap();
+    fs.sync(14).unwrap();
+    fs.pool_mut().create_snapshot("s2").unwrap();
+    fs.write(fh, 0, &deterministic_noise(BLOCK_SIZE, 3), 15)
+        .unwrap();
+    fs.sync(16).unwrap();
+    let (_, dev) = fs.into_parts();
+    dev.sync_and_close().unwrap();
+
+    // Read newest uberblock and copy s2's non-hole deadlist_bp into s1.
+    let rep = verify_image(&img, &VerifyOptions::default()).unwrap();
+    assert_eq!(rep.snapshot_count, 2);
+    let mut dev = FileBlockDev::open_read_write(&img).unwrap();
+    let slot = rep.committed_txg.get() % UBERBLOCK_RING_SLOTS;
+    let mut raw = [0u8; BLOCK_SIZE];
+    dev.read_blocks(BlockId::new(slot), &mut raw).unwrap();
+    let mut ub = Uberblock::decode(&raw).unwrap();
+    assert!(!ub.snapshots[1].deadlist_bp.is_hole());
+    let shared_dl = ub.snapshots[1].deadlist_bp;
+    ub.snapshots[0] = SnapshotSlot::new(
+        ub.snapshots[0].snap_id,
+        ub.snapshots[0].txg,
+        ub.snapshots[0].name_str().unwrap(),
+        ub.snapshots[0].root_bp,
+        shared_dl,
+    )
+    .unwrap();
+    write_uberblock_slot(&mut dev, layout, &ub).unwrap();
+    dev.sync_and_close().unwrap();
+
+    assert!(matches!(
+        verify_image(&img, &VerifyOptions::default()),
+        Err(ToolsError::DoubleAllocatedBlock { .. })
+    ));
+}

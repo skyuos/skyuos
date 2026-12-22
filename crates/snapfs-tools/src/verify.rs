@@ -79,6 +79,12 @@ pub struct VerifyReport {
     pub mirror_ub_valid: bool,
 }
 
+/// Maximum logical byte size buffered in memory when decoding a directory object.
+const MAX_VERIFY_DIR_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum logical byte size buffered in memory when reading a symlink target.
+const MAX_VERIFY_SYMLINK_BYTES: u64 = 1024 * 1024;
+
 /// Discovers and validates the newest uberblock across both primary and mirror
 /// rings without modifying the device.
 fn scan_uberblock_rings(
@@ -97,23 +103,22 @@ fn scan_uberblock_rings(
 
     let mut raw = [0u8; BLOCK_SIZE];
     let mut best: Option<(Uberblock, PoolLayout)> = None;
-    let mut primary_valid_by_slot = [false; UBERBLOCK_RING_SLOTS as usize];
-    let mut mirror_valid_by_slot = [false; UBERBLOCK_RING_SLOTS as usize];
-    let mut primary_txg_by_slot = [Txg::ZERO; UBERBLOCK_RING_SLOTS as usize];
-    let mut mirror_txg_by_slot = [Txg::ZERO; UBERBLOCK_RING_SLOTS as usize];
+    let mut primary_by_slot: [Option<Uberblock>; UBERBLOCK_RING_SLOTS as usize] =
+        std::array::from_fn(|_| None);
+    let mut mirror_by_slot: [Option<Uberblock>; UBERBLOCK_RING_SLOTS as usize] =
+        std::array::from_fn(|_| None);
 
     for slot in 0..UBERBLOCK_RING_SLOTS {
         // Primary ring: block `slot`.
         dev.read_blocks(BlockId::new(slot), &mut raw)?;
         if let Ok(ub) = Uberblock::decode(&raw) {
-            if ub.total_blocks == total_blocks {
+            if ub.txg.get() % UBERBLOCK_RING_SLOTS == slot && ub.total_blocks == total_blocks {
                 if let Ok(layout) = ub.layout() {
                     if expected_log_blocks.is_none_or(|exp| layout.log_blocks() == exp) {
-                        primary_valid_by_slot[slot as usize] = true;
-                        primary_txg_by_slot[slot as usize] = ub.txg;
                         if best.as_ref().is_none_or(|(cur, _)| ub.txg > cur.txg) {
-                            best = Some((ub, layout));
+                            best = Some((ub.clone(), layout));
                         }
+                        primary_by_slot[slot as usize] = Some(ub);
                     }
                 }
             }
@@ -123,14 +128,13 @@ fn scan_uberblock_rings(
         let mirror_blk = total_blocks - UBERBLOCK_RING_SLOTS + slot;
         dev.read_blocks(BlockId::new(mirror_blk), &mut raw)?;
         if let Ok(ub) = Uberblock::decode(&raw) {
-            if ub.total_blocks == total_blocks {
+            if ub.txg.get() % UBERBLOCK_RING_SLOTS == slot && ub.total_blocks == total_blocks {
                 if let Ok(layout) = ub.layout() {
                     if expected_log_blocks.is_none_or(|exp| layout.log_blocks() == exp) {
-                        mirror_valid_by_slot[slot as usize] = true;
-                        mirror_txg_by_slot[slot as usize] = ub.txg;
                         if best.as_ref().is_none_or(|(cur, _)| ub.txg > cur.txg) {
-                            best = Some((ub, layout));
+                            best = Some((ub.clone(), layout));
                         }
+                        mirror_by_slot[slot as usize] = Some(ub);
                     }
                 }
             }
@@ -139,13 +143,28 @@ fn scan_uberblock_rings(
 
     let (ub, layout) = best.ok_or(ToolsError::NoValidUberblock)?;
     let slot_idx = (ub.txg.get() % UBERBLOCK_RING_SLOTS) as usize;
-    let primary_ok = primary_valid_by_slot[slot_idx] && primary_txg_by_slot[slot_idx] == ub.txg;
-    let mirror_ok = mirror_valid_by_slot[slot_idx] && mirror_txg_by_slot[slot_idx] == ub.txg;
+    let primary_ub = primary_by_slot[slot_idx]
+        .as_ref()
+        .filter(|p| p.txg == ub.txg);
+    let mirror_ub = mirror_by_slot[slot_idx]
+        .as_ref()
+        .filter(|m| m.txg == ub.txg);
+
+    if let (Some(p), Some(m)) = (primary_ub, mirror_ub) {
+        if p != m {
+            return Err(ToolsError::UberblockLayoutMismatch {
+                reason: format!(
+                    "primary and mirror uberblocks disagree for txg {}",
+                    ub.txg.get()
+                ),
+            });
+        }
+    }
 
     // Cross-check with `snapfs-core`'s canonical uberblock scanner.
     let (core_ub, _slot_blk) =
         open_newest_uberblock(dev, layout, None)?.ok_or(ToolsError::NoValidUberblock)?;
-    if core_ub.txg != ub.txg {
+    if core_ub.txg != ub.txg || core_ub != ub {
         return Err(ToolsError::UberblockLayoutMismatch {
             reason: format!(
                 "uberblock scan mismatch: expected txg {}, core returned {}",
@@ -155,12 +174,16 @@ fn scan_uberblock_rings(
         });
     }
 
+    let primary_ok = primary_ub == Some(&core_ub);
+    let mirror_ok = mirror_ub == Some(&core_ub);
+
     Ok((core_ub, layout, primary_ok, mirror_ok))
 }
 
 struct BlockAccountant {
     dataset_blocks: BTreeMap<BlockId, String>,
     snapshot_blocks: BTreeSet<BlockId>,
+    deadlist_blocks: BTreeSet<BlockId>,
     alloc_tree_blocks: BTreeSet<BlockId>,
 }
 
@@ -169,6 +192,7 @@ impl BlockAccountant {
         Self {
             dataset_blocks: BTreeMap::new(),
             snapshot_blocks: BTreeSet::new(),
+            deadlist_blocks: BTreeSet::new(),
             alloc_tree_blocks: BTreeSet::new(),
         }
     }
@@ -185,8 +209,55 @@ impl BlockAccountant {
         Ok(())
     }
 
-    fn record_snapshot_block(&mut self, block: BlockId) {
+    fn record_snapshot_block(&mut self, block: BlockId) -> Result<(), ToolsError> {
+        if self.deadlist_blocks.contains(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "deadlist".to_string(),
+                found: "snapshot".to_string(),
+            });
+        }
+        if self.alloc_tree_blocks.contains(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "alloc_tree".to_string(),
+                found: "snapshot".to_string(),
+            });
+        }
         self.snapshot_blocks.insert(block);
+        Ok(())
+    }
+
+    fn record_deadlist(&mut self, block: BlockId) -> Result<(), ToolsError> {
+        if let Some(existing) = self.dataset_blocks.get(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: existing.clone(),
+                found: "deadlist".to_string(),
+            });
+        }
+        if self.snapshot_blocks.contains(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "snapshot".to_string(),
+                found: "deadlist".to_string(),
+            });
+        }
+        if self.alloc_tree_blocks.contains(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "alloc_tree".to_string(),
+                found: "deadlist".to_string(),
+            });
+        }
+        if !self.deadlist_blocks.insert(block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "deadlist".to_string(),
+                found: "deadlist".to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn record_alloc_tree(&mut self, block: BlockId) -> Result<(), ToolsError> {
@@ -200,7 +271,14 @@ impl BlockAccountant {
         if self.snapshot_blocks.contains(&block) {
             return Err(ToolsError::DoubleAllocatedBlock {
                 block,
-                existing: "snapshot/deadlist".to_string(),
+                existing: "snapshot".to_string(),
+                found: "alloc_tree".to_string(),
+            });
+        }
+        if self.deadlist_blocks.contains(&block) {
+            return Err(ToolsError::DoubleAllocatedBlock {
+                block,
+                existing: "deadlist".to_string(),
                 found: "alloc_tree".to_string(),
             });
         }
@@ -233,7 +311,16 @@ impl BlockAccountant {
             if allocator.is_on_disk_free(blk) {
                 return Err(ToolsError::BlockOverlapWithFree {
                     block: blk,
-                    owner: "snapshot/deadlist".to_string(),
+                    owner: "snapshot".to_string(),
+                });
+            }
+            all_live.insert(blk);
+        }
+        for &blk in &self.deadlist_blocks {
+            if allocator.is_on_disk_free(blk) {
+                return Err(ToolsError::BlockOverlapWithFree {
+                    block: blk,
+                    owner: "deadlist".to_string(),
                 });
             }
             all_live.insert(blk);
@@ -300,6 +387,13 @@ fn verify_object_tree(
             });
         }
         return Ok(0);
+    }
+
+    if dnode.size == 0 {
+        return Err(ToolsError::InvalidObject {
+            id,
+            reason: "non-hole root_bp on zero-size object".to_string(),
+        });
     }
 
     if dnode.root_bp.birth_txg > max_birth_txg {
@@ -439,6 +533,19 @@ fn verify_object_tree(
         &mut actual_blocks,
         &mut highest_leaf,
     )?;
+
+    let max_logical_blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
+    if let Some(last_blk) = highest_leaf {
+        if last_blk >= max_logical_blocks {
+            return Err(ToolsError::InvalidObject {
+                id,
+                reason: format!(
+                    "non-hole leaf block {last_blk} exceeds object size {} ({max_logical_blocks} blocks)",
+                    dnode.size
+                ),
+            });
+        }
+    }
 
     let expected_nlevels = canonical_nlevels(highest_leaf);
     if dnode.nlevels != expected_nlevels {
@@ -654,19 +761,48 @@ fn read_and_digest_object(
     Ok(hasher.finalize())
 }
 
-/// Reads the full logical byte stream of an object (used for directories and symlinks).
+/// Reads the full logical byte stream of a bounded metadata/link object
+/// (used for directories and symlinks).
 fn read_object_all_bytes(
     dev: &mut FileBlockDev,
     cache: &mut BlockCache,
     layout: &PoolLayout,
     id: ObjectId,
     dnode: &Dnode,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, ToolsError> {
+    if dnode.size > max_bytes {
+        return Err(ToolsError::InvalidObject {
+            id,
+            reason: format!(
+                "{:?} size {} exceeds maximum allowed {max_bytes} bytes",
+                dnode.obj_type, dnode.size
+            ),
+        });
+    }
+    let required_blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
+    if required_blocks > dnode.used_blocks {
+        return Err(ToolsError::InvalidObject {
+            id,
+            reason: format!(
+                "sparse {:?} object: size {} requires {required_blocks} blocks but used_blocks is {}",
+                dnode.obj_type, dnode.size, dnode.used_blocks
+            ),
+        });
+    }
     let len = usize::try_from(dnode.size).map_err(|_| ToolsError::InvalidObject {
         id,
         reason: format!("object size {} exceeds host usize", dnode.size),
     })?;
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|err| ToolsError::InvalidObject {
+            id,
+            reason: format!(
+                "failed to allocate {len} bytes for {:?}: {err}",
+                dnode.obj_type
+            ),
+        })?;
     let mut blk = [0u8; BLOCK_SIZE];
     let mut remaining = dnode.size;
     let mut block_idx: u64 = 0;
@@ -732,8 +868,14 @@ impl WalkCtx<'_> {
             &mut |blk, owner| self.accountant.record_dataset(blk, owner),
         )?;
 
-        let dir_bytes =
-            read_object_all_bytes(self.dev, self.cache, &self.layout, handle.id, &dnode)?;
+        let dir_bytes = read_object_all_bytes(
+            self.dev,
+            self.cache,
+            &self.layout,
+            handle.id,
+            &dnode,
+            MAX_VERIFY_DIR_BYTES,
+        )?;
         let entries = dir::decode_dir_entries(&dir_bytes)?;
 
         let child_dir_count = entries
@@ -859,6 +1001,7 @@ impl WalkCtx<'_> {
                         &self.layout,
                         entry.handle.id,
                         &child_dnode,
+                        MAX_VERIFY_SYMLINK_BYTES,
                     )?;
                     let content_digest = digest_bytes(&target, BLOCK_SIZE);
                     self.symlinks += 1;
@@ -884,26 +1027,12 @@ fn verify_snapshot_blocks(
     cache: &mut BlockCache,
     layout: &PoolLayout,
     snap: &snapfs_core::SnapshotSlot,
-    ub_txg: Txg,
     accountant: &mut BlockAccountant,
 ) -> Result<(), ToolsError> {
-    walk_aux_tree(
-        dev,
-        cache,
-        layout,
-        &snap.deadlist_bp,
-        ObjectType::Deadlist,
-        ub_txg,
-        &mut |blk| {
-            accountant.record_snapshot_block(blk);
-            Ok(())
-        },
-    )?;
-
     if snap.root_bp.is_hole() {
         return Ok(());
     }
-    accountant.record_snapshot_block(snap.root_bp.offset_blocks);
+    accountant.record_snapshot_block(snap.root_bp.offset_blocks)?;
     let snap_objset = ObjSet::open(&snap.root_bp, dev, cache, layout)?;
     verify_object_tree(
         dev,
@@ -913,10 +1042,7 @@ fn verify_snapshot_blocks(
         snap_objset.meta_dnode(),
         snap.txg,
         "snap:meta_dnode",
-        &mut |blk, _owner| {
-            accountant.record_snapshot_block(blk);
-            Ok(())
-        },
+        &mut |blk, _owner| accountant.record_snapshot_block(blk),
     )?;
     let live_ids = collect_live_object_ids(dev, cache, layout, snap_objset.meta_dnode())?;
     for id in live_ids {
@@ -929,13 +1055,30 @@ fn verify_snapshot_blocks(
             &dnode,
             snap.txg,
             "snap:obj",
-            &mut |blk, _owner| {
-                accountant.record_snapshot_block(blk);
-                Ok(())
-            },
+            &mut |blk, _owner| accountant.record_snapshot_block(blk),
         )?;
     }
     Ok(())
+}
+
+/// Validates a snapshot deadlist tree and records its blocks exclusively.
+fn verify_snapshot_deadlist(
+    dev: &mut FileBlockDev,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    snap: &snapfs_core::SnapshotSlot,
+    ub_txg: Txg,
+    accountant: &mut BlockAccountant,
+) -> Result<(), ToolsError> {
+    walk_aux_tree(
+        dev,
+        cache,
+        layout,
+        &snap.deadlist_bp,
+        ObjectType::Deadlist,
+        ub_txg,
+        &mut |blk| accountant.record_deadlist(blk),
+    )
 }
 
 /// Opens `image_path` strictly read-only and performs full structural,
@@ -1029,9 +1172,13 @@ pub fn verify_image(
     let total_bytes = walk.total_bytes;
     let logical_digest = walk.tree_digest.finalize();
 
-    // Verify all active snapshots and their deadlists (if present).
+    // Verify all active snapshot trees first (allowing CoW sharing with the active
+    // dataset and across snapshots), then verify all deadlists exclusively.
     for snap in ub.active_snapshots() {
-        verify_snapshot_blocks(&mut dev, &mut cache, &layout, snap, ub.txg, &mut accountant)?;
+        verify_snapshot_blocks(&mut dev, &mut cache, &layout, snap, &mut accountant)?;
+    }
+    for snap in ub.active_snapshots() {
+        verify_snapshot_deadlist(&mut dev, &mut cache, &layout, snap, ub.txg, &mut accountant)?;
     }
 
     // Verify alloc_tree blocks and load free extents.
@@ -1139,7 +1286,14 @@ fn compare_dir_recursive(
         )));
     }
 
-    let img_bytes = read_object_all_bytes(dev, cache, layout, img_dir.id, &img_dnode)?;
+    let img_bytes = read_object_all_bytes(
+        dev,
+        cache,
+        layout,
+        img_dir.id,
+        &img_dnode,
+        MAX_VERIFY_DIR_BYTES,
+    )?;
     let img_entries = dir::decode_dir_entries(&img_bytes)?;
 
     let mut host_entries: Vec<(Vec<u8>, PathBuf, fs::Metadata)> = Vec::new();
@@ -1238,8 +1392,14 @@ fn compare_dir_recursive(
                     child_dnode.mode, expected_mode
                 )));
             }
-            let img_target =
-                read_object_all_bytes(dev, cache, layout, img_ent.handle.id, &child_dnode)?;
+            let img_target = read_object_all_bytes(
+                dev,
+                cache,
+                layout,
+                img_ent.handle.id,
+                &child_dnode,
+                MAX_VERIFY_SYMLINK_BYTES,
+            )?;
             let host_target = os_str_bytes(fs::read_link(host_path)?.as_os_str());
             if img_target != host_target {
                 return Err(ToolsError::CompareMismatch(format!(
@@ -1317,5 +1477,53 @@ impl VerifyReport {
     /// Returns the lowercase hex representation of [`Self::objset_logical_digest`].
     pub fn objset_logical_digest_hex(&self) -> String {
         format_digest_hex(&self.objset_logical_digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_accountant_rejects_deadlist_duplicates_and_aliasing() {
+        let mut acc = BlockAccountant::new();
+        let b_ds = BlockId::new(100);
+        let b_snap = BlockId::new(101);
+        let b_dl = BlockId::new(102);
+        let b_alloc = BlockId::new(103);
+
+        acc.record_dataset(b_ds, "file:/a".to_string()).unwrap();
+        acc.record_snapshot_block(b_snap).unwrap();
+        acc.record_deadlist(b_dl).unwrap();
+        acc.record_alloc_tree(b_alloc).unwrap();
+
+        // CoW sharing between dataset and snapshots is allowed.
+        acc.record_snapshot_block(b_ds).unwrap();
+
+        // Deadlist blocks must be unique and disjoint from all other classes.
+        assert!(matches!(
+            acc.record_deadlist(b_dl),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
+        assert!(matches!(
+            acc.record_deadlist(b_ds),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
+        assert!(matches!(
+            acc.record_deadlist(b_snap),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
+        assert!(matches!(
+            acc.record_deadlist(b_alloc),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
+        assert!(matches!(
+            acc.record_snapshot_block(b_dl),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
+        assert!(matches!(
+            acc.record_alloc_tree(b_dl),
+            Err(ToolsError::DoubleAllocatedBlock { .. })
+        ));
     }
 }
