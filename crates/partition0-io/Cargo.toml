@@ -16,14 +16,15 @@ ckpt-types = { path = "../ckpt-types" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 frame-api = { path = "../frame-api" }
 hv-abi = { path = "../hv-abi" }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 p0-frame = { path = "../p0-frame" }
 sha2 = { version = "0.11", default-features = false }
+snapfs-core = { path = "../snapfs-core" }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
 p0-frame = { path = "../p0-frame", features = ["mock"] }
-snapfs-core = { path = "../snapfs-core" }
 virtio-guest = { path = "../virtio-guest" }
 
 [lints.rust]

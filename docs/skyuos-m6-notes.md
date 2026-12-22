@@ -4,7 +4,23 @@ Shared implementation notes for Milestone M6 (*Confidential VMs*). Each task own
 
 ## HV20
 
-_Pending._
+- Branch: `gemini/HV20-snp-boot-vc`
+- Scope (`#![no_std]`, zero heap allocation, zero new dependencies, empty `Cargo.lock` diff):
+  - `crates/cvm-hv/Cargo.toml`:
+    - Added `default = ["tee"]` and `tee = []` (no new dependencies).
+  - `crates/cvm-hv/src/exceptions.rs`:
+    - Added `VcExceptionHook`, `VC_EXCEPTION_HOOK`, and `swap_vc_exception_hook` scoped exclusively to `#VC` (vector `29`) with mutable access to private-stack `ExceptionFrame` and `SavedExceptionGprs`.
+    - Updated `cvm_hv_exception_dispatch_with_gprs` to take `saved_gprs_ptr: *mut SavedExceptionGprs` and dispatch `VC_EXCEPTION_HOOK` before `resolve_exception_with_gprs`.
+    - Updated the bare-metal `global_asm!` resume tail to copy all 15 `SavedExceptionGprs` back to the IST stack strictly on `#VC` (vector `29`) and `STUB_ACTION_RESUME`, so `#VC` exits (`CPUID`, `IOIO IN`, `RDMSR`) return updated registers without altering `CS`/`RFLAGS`/`RSP`/`SS` or touching non-`#VC` resume paths.
+  - `crates/cvm-hv/src/snp.rs` (`#[cfg(feature = "tee")]`, exported in `crates/cvm-hv/src/lib.rs`):
+    - Safe `SnpHardwareOps` trait seam with bare-metal `BareMetalSnpOps` (`pvalidate`, `vmgexit`, `rdmsr`/`wrmsr`, volatile GHCB accesses) strictly under `#[cfg(all(target_arch = "x86_64", target_os = "none"))]`. `BareMetalSnpOps::uninitialized()` refuses `pvalidate`/`zeroize_range`/GHCB-page ops until initialized via `new(...)`. Zero `unsafe` in host builds and unit tests.
+    - Runtime SEV-SNP detection (`detect_sev_snp`): checks `AuthenticAMD` and `CPUID 0x8000_001F` before reading `MSR_AMD64_SEV` (`0xC001_0131`), cleanly returning `SnpDetection::Inactive` on plain QEMU TCG / Intel hosts and rejecting inconsistent status or invalid C-bit positions (`!(32..52)`). Note: plain QEMU TCG verifies only the `Inactive` path and does **not** execute SNP hardware instructions (`PVALIDATE`/`VMGEXIT`/`#VC`).
+    - Bounded 4 KiB / 2 MiB `PVALIDATE` walker (`pvalidate_private_range`, `validate_boot_private_ram`, `validate_boot_private_ram_if_snp`): shares a single global `max_ops` budget across `hv_reserved`, `pt_pool`, and all static partition slices while strictly skipping `L0_SWIOTLB` and any optional `pre_validated_launch_range` (avoiding `CF = 1` on firmware-measured launch pages), splits `2 MiB -> 512 × 4 KiB` on `PVALIDATE_FAIL_SIZEMISMATCH` (`6`), and fails closed on `PVALIDATE_FAIL_INPUT` (`1`), `CF = 1` (double-validate), unknown codes, or budget exhaustion.
+    - GHCB v2 MSR protocol (`SEV_INFO_REQ`/`RESP` v2 negotiation + C-bit agreement, `CPUID_REQ`/`RESP` `0x004`/`0x005`, `SNP_GPA_REGISTER_REQ`/`RESP`, single-page `PAGE_STATE_CHANGE_REQ`/`RESP`, `TERMINATE_REQ`, saving/restoring `MSR_AMD64_SEV_ES_GHCB` around `vmgexit_msr`) and 4 KiB-aligned `GhcbPage` layout with compile-time `offset_of!`/`size_of!`/`align_of!` checks and `PSC` batch table (`MAX_PSC_ENTRIES = 253`, failing closed on partial progress).
+    - Strict `L0_SWIOTLB` confinement (§3.3 Invariant 4): `verify_shared_range_in_swiotlb`, `register_ghcb_gpa`, `msr_page_state_change`, `submit_psc_batch` (also enforcing 2 MiB alignment, `cur_page == 0`, and zero reserved bits `63:57`), `transition_range_to_shared` (takes explicit `max_ops`), and `transition_range_to_private` reject any range outside `map.swiotlb` or overlapping `hv_reserved`, `pt_pool`, or partition slices. Share transitions zeroize -> `PVALIDATE(false)` -> `PSC(Shared)`; revocations run `PSC(Private)` -> `PVALIDATE(true)` -> zeroize (only after L0 loses access and memory is validated private, failing closed if zeroization fails).
+    - `#VC` (vector `29`) handler on `IST_VC_VE` (`5`) with `install_vc_exception_hook`, `VcCoreState` atomic non-nested guard (never using `GSBASE`; terminates via `GHCB_MSR_TERMINATE_REQ` / diverging `BareMetalSnpOps::terminate_halt` on nested or uninitialized `#VC`), strict `frame.cs`/`frame.from_user` origin parity check (`OriginMismatch`), pre-`VMGEXIT` `validate_advance_rip`, strict exit-code allowlist (`CPUID` excluding leaf `0xD` which requires valid `XCR0`, `IOIO` limited to supervisor `DEBUG_EXIT_PORT` and `test-console`-gated COM1, `MSR` limited to supervisor `IA32_APIC_BASE` read and x2APIC `0x800..=0x83F`), validated `handle_mmio_vmgexit` against disjoint `MmioAllowlist` (`MmioAllowlistFull`/`InvalidMmioWindow`), single-read `GhcbResponseSnapshot` validation, `CPUID 0x8000_001F` anti-tamper checks (production `IT07` must serve `CPUID` and derive `c_bit_pos` from the PSP-validated SNP CPUID page), and GHCB zeroization after every `VMGEXIT`.
+  - `crates/cvm-hv/src/bin/cvm-hv.rs`: runs non-invasive `detect_sev_snp` check under `#[cfg(feature = "tee")]` in `kmain64`, handling both `Inactive` (QEMU TCG) and `Active` (logs notice; full SNP bring-up completes in `IT07`).
+- Follow-ups: `HV21` (SNP attestation reports via VMPCK over `SVM_VMGEXIT_GUEST_REQUEST`), `IT07` (PSP-validated SNP CPUID page + full launch-mode boot wiring), `HV43`/`HV45` (Verus proofs & Kani harnesses over `snp.rs`).
 
 ## HV21
 
@@ -12,7 +28,26 @@ _Pending._
 
 ## HV22
 
-_Pending._
+- Branch: `gemini/HV22-tdx-boot-ve`
+- Scope (`#![no_std]`, zero heap allocation, `Cargo.toml` / `Cargo.lock` / `exceptions.rs` untouched for clean parallel merge with `#122`):
+  - `crates/cvm-hv/src/tdx.rs` (exported via `pub mod tdx;` and re-exports in `crates/cvm-hv/src/lib.rs`) + safe no-op `is_tdx_guest()` probe in `crates/cvm-hv/src/bin/cvm-hv.rs`:
+    - **Detection, Boot Policy & `TDCALL` ABI (Intel TDX Module v1.5 / GHCI v1.5):**
+      - `is_tdx_guest_with` checks `CPUID(0, 0).eax >= 0x21` before reading `CPUID(0x21, 0)` signature `"IntelTDX    "` (safe no-op returning `false` on plain QEMU TCG).
+      - `tdx_boot_init` enforces `ATTRIBUTES.SEPT_VE_DISABLE == 1` (`MissingSeptVeDisable`) and `ATTRIBUTES.DEBUG == 0` (`DebugTdRejected`), validates `gpaw` in `{48, 52}` and `StaticPartitionMap` SWIOTLB disjointness, and accepts `hv_reserved`, `pt_pool`, and all active partition slices via `accept_private_range_strict` (failing closed on `TDX_PAGE_ALREADY_ACCEPTED`).
+      - Host-testable `TdcallBackend` trait + `TdcallArgs` over `TDG.VP.INFO`, `TDG.VP.VEINFO.GET` (read once into private stack state), `TDG.MEM.PAGE.ACCEPT` (2 MiB -> `512 × 4 KiB` fallback on `TDX_PAGE_SIZE_MISMATCH`, bounded `TDX_OPERAND_BUSY` retries, `accept_private_range_strict` for boot/reclaim), and `TDG.VP.VMCALL` (`GetTdVmCallInfo`, `MapGPA`, `CPUID`, allowlisted `MSR`, validated `MMIO`, `test-console`-gated `IO`).
+      - `HardwareTdcallBackend` is opaque (`pub(crate) const fn new()`) and enforces a strict leaf allowlist + `sanitize_vmcall_args` before invoking `cvm_hv_tdcall_raw` (zeroes `RBP`, saves/restores all callee-saved GPRs).
+      - `sanitize_vmcall_args` restricts `RCX` to `TDVMCALL_ALLOWED_EXPOSE_MASK` (excludes `RAX`, `RCX`, `RSP`, `RBP`, and all `XMM0..15` bits) and explicitly zeroes every non-exposed GPR before `TDCALL`.
+    - **Strict `L0_SWIOTLB` shared-GPA bit confinement (§3.3 Invariant 4 / `HV45`):**
+      - `validate_map_gpa_request`, `map_gpa_range`, `map_swiotlb_to_shared`, and `reclaim_swiotlb_to_private` (strict re-accept) require `StaticPartitionMap` validity + SWIOTLB disjointness from `hv_reserved`, `pt_pool`, and all partition slices `R_0..=R_N`; reject non-SWIOTLB, partial-overlap, unaligned, empty, overflowing, and wrong-polarity GPAs; track consecutive **no-progress** `TDVMCALL_STATUS_RETRY` responses against `MAX_MAP_GPA_RETRIES = 64` while allowing legitimate chunked forward progress.
+      - Level-aware page-table confinement validators `validate_private_pte`, `validate_pte_shared_bit_policy(pte, shared_bit, swiotlb, level)` (4 KiB and 2 MiB leaves only, rejecting `PTE_HUGE` at levels `3`/`4`, checking reserved bits `20:13`, masking `PAT` bit `12`, rejecting bits `>= shared_bit`), and bounded recursive `validate_private_page_table_tree` (validating `root_hpa` and non-zero/in-range intermediate child addresses).
+    - **Non-nested `#VE` handler logic (vector `20`, `IST_VC_VE` / `IST5`, zero `GSBASE` reliance — not yet installed on live mutable hook):**
+      - `VeNestingTracker` / `VeNestingGuard` (`[AtomicBool; MAX_CORES]`) fails closed on nested `#VE` without calling `TDG.VP.VEINFO.GET`.
+      - `handle_ve_with_backend` validates vector `20`, `FAILED_VMENTRY == 0`, strict `from_user`/`CS` origin agreement (`OriginMismatch`), and per-exit `instr_len` (`1..=15`) + canonical `next_rip` strictly before `TDG.VP.VMCALL`. `MMIO` takes `access.instr_len` from `MmioAccessDecoder` (because TDX leaves `VEINFO` instruction length undefined on EPT-violation `#VE`).
+      - `CPUID` pass-through is restricted to hypervisor leaves `0x4000_0000..=0x4FFF_FFFF`. `RDMSR`/`WRMSR` values returned from L0 are explicitly documented as **untrusted/unvalidated**. `IO` is denied without `test-console`; under `test-console`, `DEBUG_EXIT_PORT` requires exact `port == 0xF4 && size == 4`.
+- Follow-ups (after `#122` merges):
+  - Reuse `#122`'s mutable `VcExceptionHook` mechanism for vector `20` (`#VE`) so `handle_ve_with_backend` can write back emulated GPRs (`CPUID`, `RDMSR`, `IN`, `MMIO` read) on live hardware with a registered `VePolicy`. Currently `ve_exception_gprs_hook` fails closed (`FatalHvPanic`) on vector `20`.
+  - Gate `tdx` behind `#122`'s `default = ["tee"]` feature flag if desired (kept un-gated here so `Cargo.toml` stays untouched).
+  - Add unit test coverage / check for zeroizing reclaimed `L0_SWIOTLB` pages through private mapping after strict re-accept during live bounce-I/O integration (`IT08`).
 
 ## HV23
 

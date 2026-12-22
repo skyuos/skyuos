@@ -279,6 +279,7 @@ dependencies = [
  "ed25519-dalek",
  "frame-api",
  "hv-abi",
+ "lz4_flex",
  "p0-frame",
  "sha2",
  "snapfs-core",
@@ -375,6 +376,9 @@ dependencies = [
 [[package]]
 name = "snapfs-tools"
 version = "0.1.0"
+dependencies = [
+ "snapfs-core",
+]
 
 [[package]]
 name = "subtle"

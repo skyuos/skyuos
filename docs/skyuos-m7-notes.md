@@ -79,7 +79,27 @@ Shared implementation notes for Milestone M7 (*Verified and measured*). Each tas
 
 ## FS42
 
-_Pending._
+- Branch: `gemini/FS42-proof-crash-atomicity`
+- Scope:
+  - `verify/verus/snapfs_crash_atomicity.rs`: Standalone model-level Verus proof (**105 verified, 0 errors**, zero warnings, zero trigger notes, zero `assume` / `admit` / `external_body` / `axiom`; mirrors `55c38901c39153cb8c0556f6cd7b7a546a39dda5`, duplicates `PoolLayout` helpers rather than extending `snapfs_pool_model.rs`).
+    - **Section 1 (Constants, `PoolLayout`, modular ring arithmetic):** 32-slot uberblock ring layout, `ring_add`, `lemma_next_txg_slot_ne`, `lemma_ring_add_eval`, `lemma_ring_add_assoc` (via `vstd::arithmetic::div_mod`), `lemma_ring_add_inj`. Dead `PoolLayout` helpers removed (`is_data_block` kept and enforced in `BeginTxgWriteData`).
+    - **Section 2 (Uberblock rings & rewind guard):** Opaque `spec_scan_one_ring`, `spec_open_newest_uberblock`, `spec_open_newest_uberblock_min_txg`, `lemma_scan_one_ring_sound`, `lemma_open_newest_uberblock_sound`, O(1) `lemma_open_newest_uberblock_eq`, and `lemma_open_newest_uberblock_rejects_rewind` (wired into `Step::StartRecovery { min_txg }`).
+    - **Section 3 (Intent-log replay spec, `append_group`, locality):** Odd-`log_blocks` half-ring parity (`2 * len_blocks <= log_blocks + 1`), `spec_tail_blocked_at` (key/header/tail predicate independent of `used_blocks` and `min_txg`), `spec_decode_one_record` (incl. `expected_seq < u64::MAX`), `spec_replay_from`, `lemma_replay_from_sound`, `lemma_replay_from_blocks_eq_sum`, `lemma_replay_ignores_after_first_invalid` (invoked in witness (d)), opaque `sum_len_blocks` + `ops_txg_mono`/`ops_txg_mono_range`, `group_wf`, `lemma_group_slot_unique`, `lemma_group_slots_disjoint_from_active`, and `lemma_replay_exact_prefix`.
+    - **Section 4 (Unified state machine):** Single `enum Step` with `!s.failed` guarding all mutating steps: four-phase TXG commit (`BeginTxgWriteData` with `is_data_block` & `dur_data_blocks` disjointness and **no** `!key_committed` deadlock guard; `FlushBarrier1`, `WriteUbPrimary`, `WriteUbMirror`, `FlushBarrier2`), coalesced `BeginLogAppendGroup` / `FlushLogAppend`, `BeginZeroFreeRing` / `FlushZeroFreeRing`, unrestricted `HostileFreeSlotWrite` (no `key_committed` guard), `IoFailLatch`, `PowerLossCrash` (per-block `Set<nat>` persisted/torn masks for log groups and ring zeroing, `Set<BlockId>` partial subset for data blocks, independent keep/drop/tear per uberblock slot), and stepwise recovery (`StartRecovery { min_txg }` / `ReplayStep` / `ReplayFinish` / `FinishRecoveryRemount`).
+    - **Section 5 (Inductive invariant):** `state_wf` + `replay_phase_wf`, `lemma_ring_zeroed_implies_empty`, `lemma_tail_blocked_after_non_forging_write`, `lemma_init_wf`, `lemma_crashed_replay_matches_target`, modular per-step helpers (`lemma_step_flush_barrier2_wf`, `lemma_step_flush_log_append_wf`, `lemma_step_power_loss_crash_wf`, `lemma_step_finish_remount_wf`), composed `lemma_next_step_preserves_wf`, and `lemma_next_preserves_wf`.
+    - **Section 6 (Four theorems & witnesses `(a)`–`(i)`):** `theorem_trace_safety`, `theorem_atomic_uberblock_recovery`, `theorem_exactly_once_replay` (accurate prefix semantics for coalesced `append_group`), `theorem_monotone_commit`, `theorem_failed_latch_freezes_state`, plus `lemma_odd_log_blocks_half_ring_parity` and witnesses covering mid-TXG rollback (a), pre- and post-Barrier-2 UB-flushed recovery (b)/(c), hostile wrong-key tail + `lemma_replay_ignores_after_first_invalid` + mid-replay recrash (d), out-of-order wrapped `append_group` + partial-group prefix (e), full post-recovery checkpoint under `!key_committed` -> zero ring -> key rotation `new_key: Some` -> append (f), full-ring checkpoint + wrap `3 -> 0` (g), `IoFailLatch` freeze (h), and standalone `StaleTxg` defense-in-depth witness (i).
+  - `scripts/run-verus.sh`: Added `"verify/verus/snapfs_crash_atomicity.rs"` to `VERUS_FILES`.
+  - `docs/verification.md`: Listed `verify/verus/snapfs_crash_atomicity.rs` under Verus proofs.
+- **Explicit scope limits:**
+  - Abstracted cryptography (`checksum_valid` booleans and unforgeable `key: u64` tags) and opaque `Set<BlockId>` / `LogicalOp` footprints (`Create` handle replay in `objset.rs` outside scope).
+  - CoW non-reuse composition depends on `FS41` (`snapfs_block_conservation.rs`).
+  - Mirror-redundancy scope limit: single-ring media loss after commit is not modeled (`state_wf` requires `primary || mirror` after a partial-ring crash remount).
+  - Data-block tearing: `PowerLossCrash` models per-block `Set<BlockId>` subsets, not byte-level partial writes within a 4 KiB data block.
+  - `StaleTxg` is defense-in-depth at the replay-scanner layer (demonstrated standalone by witness (i)).
+  - Model-level correspondence by inspection; no automated refinement or drift guard to `crates/snapfs-core`.
+  - Non-overflowing counters (`committed_txg < u64::MAX - 1`, group seq bounds); safety only (no liveness).
+  - 11 explicit `#[verifier::rlimit(...)]` attributes (`20`–`50`, max `50`); zero CLI flags required.
+- Crate invariants: zero `Cargo.toml` / `Cargo.lock` or `crates/snapfs-core` changes.
 
 ## FS43
 
@@ -187,7 +207,34 @@ _Pending._
 
 ## HV44
 
-_Pending._
+- Branch: `gemini/HV44-proof-context-quantum`
+- Mirrored source commit SHA: `68c9f8d` (`main`, unchanged from `abfe33b` in `crates/cvm-hv` and `crates/hv-abi`)
+- Scope:
+  - `verify/verus/hv_context_quantum.rs`: Standalone model-level Verus proof (**180 verified, 0 errors**, 0 Z3 warnings, 0 trigger notes, 0 `rlimit` overrides, 0 `assume`/`admit`/`external_body`/`axiom`), mirroring `crates/cvm-hv/src/{context_switch.rs,scheduler.rs,exceptions.rs,run_user.rs,partition_map.rs,smp.rs,syscall.rs}`, `crates/hv-abi/src/shared.rs`, and `docs/skyuos-design.md` §3.3 & §4.2.
+    - **True nanosecond scheduler (addressing Fable `7932985828` P1):** Replaced the earlier tick-counter model with `host_preempt = now_ns >= s.host_quantum_deadline_ns` and `armed_lapic_deadline_ns` set via `effective_lapic_deadline_ns` on init, register/wake/halt promotion, `GuestSetTimer`, and `TimerTick` (`TimerTick` enabled only when `now_ns >= s.now_ns && now_ns >= s.armed_lapic_deadline_ns`). Idle `TimerTick` resets `host_quantum_deadline_ns` only when `now_ns >= s.host_quantum_deadline_ns`.
+    - **Unified state machine:** Single `enum Step` (11 variants: `RegisterPartition`, `MarkRunnable`, `MarkHalted`, `GuestCompute`, `GuestSetEvtMasked`, `GuestSetTimer`, `EnterHv`, `EnterIst`, `ExitHvToCurrent`, `RunUserAsid`, `TimerTick`), `step_rel`, `next`, `reachable_in`, `reachable`. Hypothetical `Step::Yield` and unused `trace_never_yields` removed.
+    - **Composed inductive invariant:** `wf(s) = wf_base(s) && all_contexts_valid(s)` where `wf_base(s) = wf_cr3_distinctness(s) && wf_time(s) && wf_scheduler_base(s) && wf_cpu(s)` (opaque `seq_no_dups_u16`, `is_xrstor_normalized` in `wf_cpu` and `GuestCompute`), proved via `lemma_init_wf`, `lemma_step_preserves_wf`, `lemma_next_preserves_wf`, and `lemma_reachable_wf`.
+    - **Non-interference, `XRSTOR` init-reset, mode, & failure-path theorems:** `lemma_xrstor_resets_unmarked_components` (clear `xstate_bv & xcr0_mask` bits reset to init/zero), `lemma_active_cr3_disjoint_from_other_partitions`, `lemma_hv_mode_preserves_regs_unless_switch_or_run_user`, `lemma_cross_partition_switch_non_interference`, `lemma_running_partition_cannot_corrupt_others`, `lemma_round_trip_exact_restore` (unconditional exact `gprs`, `segment_bases`, `xsave`, `mode`, and `cr3_base` restore), and `lemma_timer_tick_switch_failed_saves_scrubs_and_rearms` (faithful `context_switch.rs:1082-1091` + `scheduler.rs:938-951` failure path on invalid `contexts[next]`).
+    - **§4.2 nanosecond preemption & liveness theorems:** `lemma_effective_deadline_properties`, `lemma_guest_timer_cannot_postpone_or_disarm_quantum`, `lemma_earlier_guest_timer_honored_without_moving_quantum`, `lemma_step_monotonic_time`, `lemma_timer_tick_preempts_at_host_deadline` (independent of `guest_evt_masked`/`SetTimer`/mode, no spurious `EV_TIMER`), `lemma_early_guest_timer_tick_does_not_preempt`, `lemma_step_ns_bound_decreases_by_elapsed`, `lemma_waiting_partition_scheduled_within_ns`, and `lemma_starvation_free_round_robin_ns` (`< N * HOST_QUANTUM_NS` under timely LAPIC tick delivery and non-saturated `sf.now_ns < u64::MAX`).
+    - **Concrete `reachable(s)` witnesses:** `lemma_witness_two_partition_switch_and_restore` (`EnterIst(Nmi)` dirties IST stack, `A -> B` at `HOST_QUANTUM_NS` resets stale upper banks of B's partial `xstate_bv = X87 | SSE` and scrubs all 6 stacks, `B -> A` at `2 * HOST_QUANTUM_NS` restores A's exact GPRs/segments/AVX-512 `XSAVE`/mode/`CR3`) and `lemma_witness_nanosecond_quantum_preemption_with_early_timer` (early 500 µs guest timer latches `EV_TIMER` without preempting or moving `host_quantum_deadline_ns`, then `evt_masked = true` + `SetTimer(u64::MAX)` + user-ASID spin preempts `A -> B` at exact `HOST_QUANTUM_NS = 2_000_000` ns).
+  - `scripts/run-verus.sh`: Added `verify/verus/hv_context_quantum.rs` to `VERUS_FILES` and an inline Python AST constant drift checker verifying all 31 mirrored constants against `crates/cvm-hv` and `crates/hv-abi`.
+  - `docs/verification.md`: Listed `verify/verus/hv_context_quantum.rs` with drift-check, design-obligation, and scope-limit notes.
+- **Design obligations (not yet mirrored in production Rust):**
+  - `PartitionContext::saved_in_user`, `cpu_context_snapshot`'s mode capture, and `load_partition_cpu`'s `CR3`/mode selection are design obligations for `HV11`/`HV14` (`context_switch.rs::PartitionContext` does not yet carry `saved_in_user` or switch `CR3`, and `scheduler.rs::handle_timer_tick_and_switch` has no bare-metal caller yet).
+- **Explicit scope limits:**
+  - Model-level correspondence (only the 31 mirrored constants are automatically drift-checked by `scripts/run-verus.sh`; no proof-to-Rust or `global_asm!` refinement link).
+  - Single-core share-nothing model; cross-core isolation and spatial HPA disjointness belong to `HV40` (`verify/verus/hv_disjointness.rs`).
+  - `XsaveArea` abstracts the 4 KiB FXSAVE/XSAVE byte layout into structured component banks; `xrstor_apply` models `XRSTOR64` init-state reset directly. Hardware `#GP` faults, `XSAVEOPT` elision assumptions, the `XSAVE` save-failure path, and microarchitectural side channels are out of scope.
+  - Entry/IST stack scrubbing is modeled as per-stack cleanliness booleans rather than byte-level volatile writes / `compiler_fence(SeqCst)`.
+  - `CR3` confinement tracks PML4 physical base non-aliasing (`cr3 & CR3_ADDR_MASK`); 4-level page-table `U/S = 1` confinement and entry-area mappings live in `HV41`/`HV43`.
+  - `SavedGprs::valid_user_return` mirrors the stricter `SYSRETQ` mask (`validate_sysret_frame`); `validate_iretq_frame` permits `TF`, `RF`, and `AC`. Full `SYSCALL`/`SYSRETQ`/IST assembly prologue safety lives in `HV43`.
+  - Nanosecond starvation-free round-robin bound (`< N * HOST_QUANTUM_NS`) assumes timely LAPIC ticks (`now_ns == armed_lapic_deadline_ns`, non-saturated `sf.now_ns < u64::MAX`); L0 hypervisor DoS is out of scope per §9.
+  - Failed incoming-context switch liveness caveat: a persistently invalid `contexts[next]` causes `TimerTick` to roll back and prevents preemption of `current`.
+  - Omitted `scheduler.rs` / `run_user.rs` details: `unregister`, `take_pending_events`, `PollOrHalt`, scheduler `capacity`, `run_quanta` `u64` saturation (`nat`), `on_lapic_timer_tick` argument-overwrite of `guest_evt_masked`/`guest_timer_deadline_ns`, and `RunUserAsid` arena `regs_gpa` byte decoding.
+- Crate invariants: Zero `Cargo.toml`/`Cargo.lock` changes; zero edits in `crates/cvm-hv`.
+- Verification (`Verus 0.2026.12.13.c2ee748`):
+  - `./scripts/run-verus.sh`: `smoke.rs` (1/0), `hv_disjointness.rs` (72/0), `hv_pte_confinement.rs` (172/0), **`hv_context_quantum.rs` (180 verified, 0 errors, 0 Z3 warnings, 0 trigger notes, 0 `rlimit` overrides, 0 `assume`/`admit`/`external_body`/`axiom`)**, `snapfs_pool_model.rs` (68/0), `snapfs_block_conservation.rs` (79/0; 18 pre-existing Verus-generated SMT2 `if` warnings from `main`), `virtio_ring_progress.rs` (100/0), `ostd_hv_frame.rs` (88/0), `io_dual_check_flush.rs` (60/0); `HV44 constants drift check OK (31 constants matched)`.
+  - `python3 scripts/check-unsafe.py`: OK (11 safe crates checked, 4 allowlisted, 96 `.rs` files scanned); `cargo fmt --all -- --check`: OK.
 
 ## HV45
 
@@ -250,7 +297,34 @@ _Pending._
 
 ## IO41
 
-_Pending._
+- Branch: `gemini/IO41-model-check-sleep`
+- Scope:
+  - `crates/partition0-io/tests/sleep_model_check.rs`: Standalone `#![forbid(unsafe_code)]`, zero-external-dependency verification suite (zero `Cargo.toml` / `Cargo.lock` / production-code edits) organized in three layers (design §7.1, §9):
+    1. **Direct production-code bounded injection-point enumeration** (store-buffered `UntypedSliceOps` / `PollSleepOps` wrappers with adversary injection at each callback/DMA boundary + exact op-order conformance checks):
+       - `WorkerPoller::transition_to_sleep_with_ops` (`default wake_pending() == false` matching `FramePollBackend`, buffering `avail_event` and `poll_active` until `fence_seq_cst()`, with `EnumWorkerOps::arm_avail_event` wrapping `DeviceSplitRing::write_avail_event`) across all 100 `(inj_a0, inj_a1)` callback schedules over two real `DeviceSplitRing`s + real `SplitRing::push_avail_and_should_notify` + `notify_worker_if_sleeping`, plus direct Step 1 `EventsPending` check: 0 lost doorbells, `take_pending_events` called strictly once, exact 9-op clean-sleep log conformance.
+       - `SplitRing::recheck_used_event_before_halt` (buffering `avail.used_event` until `fence_seq_cst()`) against real `DeviceSplitRing::complete_used_and_notify` (running over the raw backing arena; `should_notify_used`'s fence is covered by `partition0-io` lib unit tests) at every DMA op boundary: 0 lost completions, exact 3-op conformance (`StoreU16Release` -> `FenceSeqCst` -> `LoadU16Acquire`).
+       - `SplitRing::push_avail_and_should_notify` (buffering `avail.idx` until `fence_seq_cst()`) against worker `arm_avail_event` + fence + `has_pending_avail` at every DMA op boundary: 0 lost doorbells (asserted before op-order check), confirmed `avail.idx` store -> `FenceSeqCst` -> `avail_event` load order.
+       - **Full `u16` `need_event` equivalence:** sweeps all `65,536` `event_idx` values across 9 representative `(old, new)` pairs (including wrap `0xFFFF -> 0x0000`) confirming `partition0_io::need_event` and `virtio_guest::need_event` match identically (with reversed argument order).
+    2. **Exhaustive explicit-state BFS models** (canonical deduplication + cycle handling + negative mutants asserting exact expected violation prefixes `LOST DOORBELL:` / `LOST COMPLETION:` / `LOST PURE DOORBELL:` / `BIDIR LOST DOORBELL` / `BIDIR LOST COMPLETION`; exact state counts pinned by assertions):
+       - `2W × 4A` sleep protocol (`W0`: `A0, A1`; `W1`: `A2, A3`, per-worker `pending_events`, explicit shared `routing_table: [u8; 4]`, SC, wrap `0xFFFF -> 0x0000`, stale `avail_event = 0x0004`, re-looping): **48,816 states**, **157,086 transitions**, 2 terminals — 0 lost doorbells, 0 deadlocks.
+       - `1W × 2A` store-buffered sleep (`PSO`-sound over-approximation of x86-TSO; worker `Fence` flushes only worker buffers, never the notifier's `pending_events_buf`): `[1, 1]` both active **9,492 states / 32,674 transitions**; `[2, 0]` two-cycle wrap **1,771 / 4,827** — 0 lost doorbells, 0 deadlocks.
+       - Per-queue `2Q` `used_event` mirror matching production `SplitRing::recheck_used_event_before_halt` (`arm_used_event(q)` -> `fence_seq_cst` -> `load used.idx(q)` per queue, no `take_pending` inside the helper; caller checks `pending_events` atomically in `PollOrHalt`): **1,386 states / 3,679 transitions** — 0 lost completions, 0 deadlocks.
+       - Pure `DmaNotify` ↔ `PollOrHalt` store-buffered model (non-ring events such as `EV_SNAP_DOORBELL` / `wake_pending()`): **0 lost doorbells**; catches `MissingDmaNotifyFence`, `MissingWorkerFence`, and `LatePendingClear`.
+       - Coupled bidirectional handshake: `1W` store-buffered **1,076 states / 2,441 transitions**; `2W` SC (worker-permutation symmetry reduced) **93,096 states / 319,248 transitions**; vacuity mutants catch `SkipArmAvailEvent` (`BIDIR LOST DOORBELL`) and `SkipArmUsedEvent` (`BIDIR LOST COMPLETION`).
+       - Sleep/completion mutants caught with exact prefixes: `SharedPollActive`, `MisroutedDoorbell`, `MissingWorkerFence`, `MissingGuestPublishFence`, `SkipArmAvailEvent`, `SkipRecheckRing1`, `SkipEntireStep4Recheck`, `FenceBeforeClearPollActive`, `DropIpi`, `MissingAgentUsedFence`, `MissingWorkerUsedFence`, `SkipArmUsedEvent`, `SkipRecheckSecondQueue`, `LateAgentPendingClear`. (`ClearPollActiveBeforeArming` is verified conservatively safe; single-fault `MissingDmaNotifyFence` and `LatePendingEventsClear` are masked by Step 4's `avail.idx` recheck on the ring path and caught on the pure `pending_events` path.)
+    3. **Non-vacuous live production-type stress & `65,536`-wrap saturation:**
+       - 4,000-step deterministic stress across 2 `WorkerContext`/`WorkerPoller` workers and 4 `SplitRing`/`DeviceSplitRing` rings: workers and agents step **strictly when `!halted`** (default `wake_pending() == false`, `poll_active` kept `0` while halted), per-step wrapping halted invariants asserted before every step, protocol-driven drain (no unconditional drain masking lost doorbells/completions; halted workers with already-popped `in_flight_heads` wake during drain as on an upstream completion IRQ), cross-worker `UnassignedPartition` rejection, and deterministic injection counters (requests injected inside `set_poll_active(false)` before the fence, completions injected inside `fence_seq_cst`) asserted `> 0`: **820 requests**, `mid_req_inj=14`, `mid_cmp_inj=16`, `drain_iters=1`.
+       - Full `65,536`-wrap saturation confirms both `VG02` and `IO02` force a wakeup check across wrap-to-`0` and suppress on follow-up idle checks.
+  - `docs/verification.md`: Added a 1-item model-checking entry under included checks.
+- **Explicit scope limits (tracked follow-up):**
+  - `notify_worker_if_sleeping`'s internal `SeqCst` fence and `poll_active`-before-`fetch_or` ordering cannot be intercepted/mutated from outside `partition0-io` (though on x86 `fetch_or` is a `LOCK`'d RMW, already a full barrier).
+  - `DeviceSplitRing::complete_used_and_notify` runs over the raw backing arena in Layer 1; `should_notify_used`'s fence is covered by `partition0-io` lib unit tests.
+  - The abstract BFS models correspond to `IO03`/`IO02`/`VG02` by inspection; `2W × 4A` sleep (`[1,0,1,0]`) and `2W` bidir run under SC (store-buffered `2W × 4A` `[1,1,1,1]` is out of scope for default debug CI).
+  - `ipi_pending` latches across cycles in the abstract model until `PollOrHalt` consumes it (real x86 consumes an IPI immediately when `IF=1`).
+  - `MissingDmaNotifyFence` models a plain-store notifier; production uses `AtomicU32::fetch_or`.
+  - Bounded request budgets (1–2 publishes per agent) verify safety and deadlock freedom, not unbounded starvation freedom.
+- Verification (`CARGO_BUILD_JOBS=2`):
+  - `cargo test --locked -p partition0-io --test sleep_model_check`: **13 passed, 0 failed**.
 
 ## IO42
 

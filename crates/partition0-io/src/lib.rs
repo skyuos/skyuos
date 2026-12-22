@@ -17,8 +17,10 @@ pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
+pub mod packfile;
 pub mod poll_sleep;
 pub mod runtime;
+pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
@@ -101,6 +103,18 @@ pub use net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use packfile::{
+    CompressionKind, ExtentKey, IndexId, PackId, PackIndex, PackIndexEntry, PackIndexPack, PackKey,
+    PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId, WrittenExtent,
+    AES256_KEY_LEN, EXTENT_HEADER_LEN, EXTENT_MAC_HKDF_DOMAIN, GCM_BLOCK_LEN, GCM_NONCE_LEN,
+    GCM_TAG_LEN, INDEX_AAD_DOMAIN, INDEX_HKDF_DOMAIN, INDEX_ID_LEN, MAX_EXTENT_KEY_LEN,
+    MAX_INDEX_ENTRIES, MAX_PACK_INDEX_BYTES, MAX_TENANT_ID_LEN, PACKFILE_CHUNK_OVERHEAD,
+    PACKFILE_CHUNK_SIZE, PACKFILE_DEK_LEN, PACKFILE_FOOTER_LEN, PACKFILE_FOOTER_MAGIC,
+    PACKFILE_MAGIC, PACKFILE_MAX_BYTES, PACKFILE_MAX_EXTENT_BYTES, PACKFILE_META_FRAME_LEN,
+    PACKFILE_VERSION, PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN,
+    PACK_INDEX_FOOTER_MAGIC, PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
+    PACK_META_AAD_DOMAIN,
+};
 pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
     FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,
@@ -109,6 +123,13 @@ pub use poll_sleep::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use streamer::{
+    is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
+    FallbackReason, FlushReleasesReport, G2pEvent, ReadOnlyBlockIo, RestartReport, SendMode,
+    StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics, ValidatedSnapAck,
+    VolumeBlockReader, DEFAULT_MAX_STAGED_BYTES, DEFAULT_STREAM_CACHE_BLOCKS,
+    DEFAULT_STREAM_EXTENT_TARGET_BYTES, MAX_PENDING_RELEASES_PER_AGENT,
 };
 pub use upstream_blk::{
     desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,

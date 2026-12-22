@@ -9,6 +9,7 @@ EXPECTED_ENTRY_AREA_BANNER="cvm-hv: entry area core 0 ok"
 EXPECTED_SYSCALL_BANNER="cvm-hv: syscall trampoline ok"
 EXPECTED_EVENTS_TIMER_BANNER="cvm-hv: events/timer/pv-clock ok"
 EXPECTED_P0_GATE_BANNER="cvm-hv: p0 gate/event inject ok"
+EXPECTED_BOUNCE_IO_BANNER="cvm-hv: L0_SWIOTLB bounce io ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
 
 PROFILE="debug"
@@ -187,4 +188,9 @@ if ! grep -qF "${EXPECTED_P0_GATE_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04/HV06/HV14/HV15/HV17 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject check passed (${PROFILE}, exit=${QEMU_EXIT})."
+if ! grep -qF "${EXPECTED_BOUNCE_IO_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_BOUNCE_IO_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06/HV14/HV15/HV17/HV18 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject + L0_SWIOTLB bounce io check passed (${PROFILE}, exit=${QEMU_EXIT})."
