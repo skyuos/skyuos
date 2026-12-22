@@ -43,8 +43,9 @@
 //! [`P0ExtensionHandler`] adapter against pluggable [`VmpckAead`] and
 //! [`SnpGuestPageMem`] traits (tested on host with deterministic mock
 //! backends). Production hardware AES-256-GCM bound to real `VMPCK0` from the
-//! SNP secrets page, live shared-page `PSC` setup, PSP-signed report chain
-//! verification, and live `bin/cvm-hv.rs` wiring wait on `IT07`.
+//! SNP secrets page, live shared-page `PSC` setup, cached-ciphertext retry for
+//! transient `SNP_GUEST_VMM_ERR_BUSY`, PSP-signed report chain verification,
+//! and live `bin/cvm-hv.rs` wiring wait on `IT07`.
 
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
@@ -55,7 +56,7 @@ use hv_abi::p0::{
 use hv_abi::{HvStatus, P0Call, TeeKind, PAGE_SIZE};
 
 use crate::context_switch::scrub_slice_volatile;
-use crate::p0_gate::{P0ExtensionHandler, P0MemIo};
+use crate::p0_gate::{NoP0Extension, P0ExtensionHandler, P0MemIo};
 use crate::partition_map::{HpaRange, StaticPartitionMap};
 use crate::snp::{
     verify_shared_range_in_swiotlb, GhcbRequest, SnpError, SnpHardwareOps, GHCB_OFF_SW_EXIT_INFO_2,
@@ -474,11 +475,16 @@ pub enum SnpAttestationError {
     InvalidAttestationRequest,
     /// `MSG_SEQNO` is zero, exhausted, or would overflow `u64`.
     SeqnoExhausted,
+    /// `VMPCK0` channel was permanently poisoned/disabled after
+    /// `FirmwareAeadOverflow` (`0x1D`) or an ambiguous post-`VMGEXIT` error.
+    ChannelPoisoned,
     /// Shared request/response GPA lies outside `L0_SWIOTLB`, is unaligned,
     /// zero, overflows, or overlaps private memory (§3.3 Invariant 4).
     SharedBufferOutsideSwiotlb { gpa: u64 },
     /// Shared request and response GPAs refer to the same 4 KiB page.
     OverlappingSharedBuffers { req_gpa: u64, rsp_gpa: u64 },
+    /// Partition 0 request and response GPA ranges overlap.
+    OverlappingP0Buffers { req_gpa: u64, resp_gpa: u64 },
     /// Partition 0 input/output buffer GPA is invalid, misaligned, read-only,
     /// or smaller than required.
     InvalidP0Buffer { gpa: u64, len: usize },
@@ -533,13 +539,15 @@ impl From<SnpAttestationError> for HvStatus {
             }
             SnpAttestationError::InvalidAttestationRequest
             | SnpAttestationError::OverlappingSharedBuffers { .. }
+            | SnpAttestationError::OverlappingP0Buffers { .. }
             | SnpAttestationError::InvalidP0Buffer { .. }
             | SnpAttestationError::InvalidReportRequest
             | SnpAttestationError::HypervisorInvalidLen
             | SnpAttestationError::FirmwareInvalidParam => Self::Einval,
             SnpAttestationError::P0Mem(status) => status,
             SnpAttestationError::Snp(inner) => inner.into(),
-            SnpAttestationError::MalformedGuestMsgHeader
+            SnpAttestationError::ChannelPoisoned
+            | SnpAttestationError::MalformedGuestMsgHeader
             | SnpAttestationError::InvalidResponseSeqno { .. }
             | SnpAttestationError::AeadAuthFailed
             | SnpAttestationError::HypervisorError { .. }
@@ -833,6 +841,11 @@ pub trait VmpckAead {
         ciphertext: &[u8],
         plaintext_out: &mut [u8],
     ) -> Result<(), SnpAttestationError>;
+
+    /// Permanently disables and volatile-zeroizes `VMPCK0` (matching Linux
+    /// `snp_disable_vmpck`), invoked fail-closed on `FirmwareAeadOverflow`
+    /// (`0x1D`) or ambiguous post-`VMGEXIT` protocol failures.
+    fn disable(&mut self);
 }
 
 /// Shared 4 KiB `L0_SWIOTLB` page I/O backend for `SNP_GUEST_REQUEST`.
@@ -873,13 +886,36 @@ pub fn validate_guest_request_shared_pages(
 }
 
 /// Stateful Partition 0 SEV-SNP attestation service owning the strictly
-/// monotonic `VMPCK0` message sequence number and `L0_SWIOTLB` bounce GPAs.
-#[derive(Debug)]
+/// monotonic `VMPCK0` message sequence number, fail-closed `poisoned` latch,
+/// `L0_SWIOTLB` bounce GPAs, and reusable off-stack staging buffers.
+///
+/// Storing `page_buf` (`4096` B) and `rsp_plain_buf` (`1216` B) directly inside
+/// this service (placed in static/per-VM storage on bare metal) keeps `9.3 KiB`
+/// off `cvm-hv`'s guard-flanked `16 KiB` `SYSCALL` entry stack
+/// (`entry_area::STACK_SIZE`). Both buffers are volatile-scrubbed on both
+/// success and error, and redacted from [`fmt::Debug`].
 pub struct SnpAttestationService {
     next_seqno: u64,
     exhausted: bool,
+    poisoned: bool,
     req_shared_gpa: u64,
     rsp_shared_gpa: u64,
+    page_buf: [u8; SNP_GUEST_MSG_PAGE_SIZE],
+    rsp_plain_buf: [u8; SNP_REPORT_RSP_LEN],
+}
+
+impl fmt::Debug for SnpAttestationService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnpAttestationService")
+            .field("next_seqno", &self.next_seqno)
+            .field("exhausted", &self.exhausted)
+            .field("poisoned", &self.poisoned)
+            .field("req_shared_gpa", &self.req_shared_gpa)
+            .field("rsp_shared_gpa", &self.rsp_shared_gpa)
+            .field("page_buf", &"[REDACTED]")
+            .field("rsp_plain_buf", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl SnpAttestationService {
@@ -912,24 +948,43 @@ impl SnpAttestationService {
         Ok(Self {
             next_seqno: initial_seqno,
             exhausted: false,
+            poisoned: false,
             req_shared_gpa,
             rsp_shared_gpa,
+            page_buf: [0u8; SNP_GUEST_MSG_PAGE_SIZE],
+            rsp_plain_buf: [0u8; SNP_REPORT_RSP_LEN],
         })
     }
 
-    /// Returns the next `MSG_SEQNO` that will be assigned, or `None` if exhausted.
+    /// Returns the next `MSG_SEQNO` that will be assigned, or `None` if
+    /// exhausted or permanently poisoned.
     #[must_use]
     pub const fn next_seqno(&self) -> Option<u64> {
-        if self.exhausted {
+        if self.exhausted || self.poisoned {
             None
         } else {
             Some(self.next_seqno)
         }
     }
 
-    /// Reserves `(req_seqno, expected_rsp_seqno)` and advances the counter by `2`
-    /// permanently so a sequence number / GCM IV is never reused on failure.
-    fn reserve_seqno_pair(&mut self) -> Result<(u64, u64), SnpAttestationError> {
+    /// Returns `true` if `VMPCK0` has been permanently poisoned/disabled.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Fails closed by permanently disabling `VMPCK0` and rejecting future calls.
+    fn poison<A: VmpckAead + ?Sized>(&mut self, aead: &mut A) {
+        self.poisoned = true;
+        self.exhausted = true;
+        aead.disable();
+    }
+
+    /// Returns `(req_seqno, expected_rsp_seqno)` without advancing `next_seqno`.
+    fn peek_seqno_pair(&mut self) -> Result<(u64, u64), SnpAttestationError> {
+        if self.poisoned {
+            return Err(SnpAttestationError::ChannelPoisoned);
+        }
         if self.exhausted {
             return Err(SnpAttestationError::SeqnoExhausted);
         }
@@ -938,18 +993,39 @@ impl SnpAttestationService {
             self.exhausted = true;
             return Err(SnpAttestationError::SeqnoExhausted);
         };
+        Ok((req_seqno, rsp_seqno))
+    }
+
+    /// Advances `next_seqno` by `2` after the PSP processed `req_seqno`
+    /// (marking exhausted on `u64` overflow without wrapping).
+    fn commit_seqno_pair(&mut self, req_seqno: u64) {
         match req_seqno.checked_add(2) {
             Some(next) => self.next_seqno = next,
             None => self.exhausted = true,
         }
-        Ok((req_seqno, rsp_seqno))
     }
 
     /// Requests a raw `1184`-byte SEV-SNP `ATTESTATION_REPORT` over `VMPCK0`
     /// for a validated [`AttestationReq`], enforcing Partition 0 caller-only,
-    /// §8.1 domain-tagged `REPORT_DATA`, `L0_SWIOTLB` confinement, monotonic
-    /// `msg_seqno`, strict header/AEAD validation, and volatile scrubbing on
-    /// both success and error.
+    /// `StaticPartitionMap` + `p0_slice()` validity, §8.1 domain-tagged
+    /// `REPORT_DATA`, `L0_SWIOTLB` confinement, exact `msg_seqno` sync with
+    /// fail-closed `VMPCK0` poisoning, and volatile scrubbing on both success
+    /// and error.
+    ///
+    /// **Sequence-number & poison policy:**
+    /// - Pre-seal failures (`NotPartition0`, `ChannelPoisoned`, invalid map or
+    ///   `L0_SWIOTLB`, invalid `AttestationReq`, `SeqnoExhausted`, `encode_le`,
+    ///   and `aead.seal` error) leave `next_seqno` unchanged and do not poison.
+    /// - Transient VMM rejections before PSP processing (`HypervisorBusy`,
+    ///   `HypervisorInvalidLen`) leave `next_seqno` unchanged and do not poison;
+    ///   note that production `IT07` must retry `BUSY` using the identical
+    ///   cached sealed frame to avoid reusing an AES-GCM IV on new plaintext.
+    /// - `FirmwareAeadOverflow` (`0x1D`) and all ambiguous post-`VMGEXIT` errors
+    ///   (`vmgexit_ghcb` error, `GhcbResponseMissingBits`, `HypervisorError`,
+    ///   `FirmwareInvalidParam`, `FirmwareError`, `read_shared_page` error,
+    ///   `MalformedGuestMsgHeader`, `InvalidResponseSeqno`, `AeadAuthFailed`,
+    ///   `MalformedReportResponse`, `ReportDataMismatch`) permanently poison
+    ///   this service and invoke [`VmpckAead::disable`].
     #[allow(clippy::too_many_arguments)]
     pub fn request_report<O, A, S>(
         &mut self,
@@ -973,24 +1049,37 @@ impl SnpAttestationService {
             });
         }
 
-        // 2. Re-verify shared-page confinement before consuming any sequence number.
+        // 2. Fail closed if VMPCK0 was already poisoned/disabled.
+        if self.poisoned {
+            return Err(SnpAttestationError::ChannelPoisoned);
+        }
+
+        // 3. Enforce map integrity, Partition 0 slice presence, and SWIOTLB confinement.
+        map.validate().map_err(SnpError::from)?;
+        if map.p0_slice().is_none() {
+            return Err(SnpAttestationError::InvalidP0Buffer { gpa: 0, len: 0 });
+        }
         validate_guest_request_shared_pages(map, self.req_shared_gpa, self.rsp_shared_gpa)?;
 
-        // 3. Validate request and derive §8.1 domain-tagged REPORT_DATA.
+        // 4. Validate request and derive §8.1 domain-tagged REPORT_DATA.
         let mut report_data = report_data_for_req(req)?;
 
-        // 4. Permanently reserve `(req_seqno, rsp_seqno)` before sealing/VMGEXIT.
-        let (req_seqno, expected_rsp_seqno) = self.reserve_seqno_pair()?;
+        // 5. Inspect `(req_seqno, expected_rsp_seqno)` without advancing yet.
+        let (req_seqno, expected_rsp_seqno) = self.peek_seqno_pair()?;
 
-        // 5. Execute protocol in an inner closure so all stack/shared/GHCB state
-        //    is unconditionally scrubbed on both success and every error return.
+        // 6. Execute protocol using off-stack `self.page_buf` (reused for request
+        //    then response) and `self.rsp_plain_buf` so the 16 KiB SYSCALL stack
+        //    holds only small headers/IV/AAD/tag locals.
         let mut req_plain = [0u8; SNP_REPORT_REQ_LEN];
-        let mut req_page = [0u8; SNP_GUEST_MSG_PAGE_SIZE];
-        let mut rsp_page = [0u8; SNP_GUEST_MSG_PAGE_SIZE];
-        let mut rsp_plain = [0u8; SNP_REPORT_RSP_LEN];
+        let mut hdr_bytes = [0u8; SNP_GUEST_MSG_HDR_LEN];
         let mut iv = [0u8; SNP_GCM_IV_LEN];
         let mut aad = [0u8; SNP_GUEST_MSG_AAD_LEN];
         let mut tag = [0u8; SNP_GCM_TAG_LEN];
+        let mut should_poison = false;
+        let mut vmgexit_succeeded = false;
+
+        let req_shared_gpa = self.req_shared_gpa;
+        let rsp_shared_gpa = self.rsp_shared_gpa;
 
         let outcome = (|| -> Result<(), SnpAttestationError> {
             let report_req = SnpReportReq::new_vmpl0(report_data);
@@ -1001,45 +1090,72 @@ impl SnpAttestationService {
                 SNP_MSG_REPORT_REQ,
                 SNP_REPORT_REQ_LEN as u16,
             );
-            let mut hdr_bytes = [0u8; SNP_GUEST_MSG_HDR_LEN];
             hdr.encode_le(&mut hdr_bytes);
             iv = hdr.gcm_iv();
             aad.copy_from_slice(&hdr_bytes[SNP_GUEST_MSG_AAD_OFFSET..SNP_GUEST_MSG_HDR_LEN]);
 
-            let ct_slice =
-                &mut req_page[SNP_GUEST_MSG_HDR_LEN..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN];
+            let ct_slice = &mut self.page_buf
+                [SNP_GUEST_MSG_HDR_LEN..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_REQ_LEN];
             tag = aead.seal(SNP_VMPCK0_INDEX, &iv, &aad, &req_plain, ct_slice)?;
             hdr.authtag[..SNP_GCM_TAG_LEN].copy_from_slice(&tag);
             hdr.encode_le(&mut hdr_bytes);
-            req_page[..SNP_GUEST_MSG_HDR_LEN].copy_from_slice(&hdr_bytes);
+            self.page_buf[..SNP_GUEST_MSG_HDR_LEN].copy_from_slice(&hdr_bytes);
             scrub_slice_volatile(&mut hdr_bytes);
 
-            shared_mem.write_shared_page(self.req_shared_gpa, &req_page)?;
-            shared_mem.scrub_shared_page(self.rsp_shared_gpa)?;
+            shared_mem.write_shared_page(req_shared_gpa, &self.page_buf)?;
+            // Scrub request ciphertext immediately before reusing `self.page_buf` for response.
+            scrub_slice_volatile(&mut self.page_buf);
+            shared_mem.scrub_shared_page(rsp_shared_gpa)?;
 
             let mut ghcb_req = GhcbRequest::new(SVM_VMGEXIT_GUEST_REQUEST);
-            ghcb_req.sw_exit_info_1 = self.req_shared_gpa;
-            ghcb_req.sw_exit_info_2 = self.rsp_shared_gpa;
+            ghcb_req.sw_exit_info_1 = req_shared_gpa;
+            ghcb_req.sw_exit_info_2 = rsp_shared_gpa;
             ghcb_req.ghcb_protocol_version = GHCB_PROTOCOL_VERSION_MAX;
             ops.ghcb_write_request(&ghcb_req)?;
-            ops.vmgexit_ghcb()?;
+
+            // From `vmgexit_ghcb()` onward, failures are ambiguous unless L0 explicitly
+            // reports pre-PSP `HypervisorBusy` or `HypervisorInvalidLen`.
+            if let Err(err) = ops.vmgexit_ghcb() {
+                should_poison = true;
+                return Err(err.into());
+            }
 
             let snap = ops.ghcb_read_snapshot();
-            snap.require_valid(SVM_VMGEXIT_GUEST_REQUEST, GHCB_OFF_SW_EXIT_INFO_2)?;
-            check_guest_request_exit_info2(snap.sw_exit_info_2)?;
+            if let Err(err) = snap.require_valid(SVM_VMGEXIT_GUEST_REQUEST, GHCB_OFF_SW_EXIT_INFO_2)
+            {
+                should_poison = true;
+                return Err(err.into());
+            }
+            if let Err(err) = check_guest_request_exit_info2(snap.sw_exit_info_2) {
+                if !matches!(
+                    err,
+                    SnpAttestationError::HypervisorBusy | SnpAttestationError::HypervisorInvalidLen
+                ) {
+                    should_poison = true;
+                }
+                return Err(err);
+            }
 
             // Single-read copy of the full 4 KiB response page before any inspection.
-            shared_mem.read_shared_page(self.rsp_shared_gpa, &mut rsp_page)?;
+            if let Err(err) = shared_mem.read_shared_page(rsp_shared_gpa, &mut self.page_buf) {
+                should_poison = true;
+                return Err(err);
+            }
 
-            let mut rsp_hdr_bytes = [0u8; SNP_GUEST_MSG_HDR_LEN];
-            rsp_hdr_bytes.copy_from_slice(&rsp_page[..SNP_GUEST_MSG_HDR_LEN]);
-            let rsp_hdr = SnpGuestMsgHeader::decode_and_validate_le(
-                &rsp_hdr_bytes,
+            hdr_bytes.copy_from_slice(&self.page_buf[..SNP_GUEST_MSG_HDR_LEN]);
+            let rsp_hdr = match SnpGuestMsgHeader::decode_and_validate_le(
+                &hdr_bytes,
                 SNP_MSG_REPORT_RSP,
                 expected_rsp_seqno,
-            )?;
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    should_poison = true;
+                    return Err(err);
+                }
+            };
             if usize::from(rsp_hdr.msg_sz) != SNP_REPORT_RSP_LEN {
-                scrub_slice_volatile(&mut rsp_hdr_bytes);
+                should_poison = true;
                 return Err(SnpAttestationError::MalformedReportResponse {
                     report_size: 0,
                     msg_sz: rsp_hdr.msg_sz,
@@ -1047,39 +1163,60 @@ impl SnpAttestationService {
             }
 
             iv = rsp_hdr.gcm_iv();
-            aad.copy_from_slice(&rsp_hdr_bytes[SNP_GUEST_MSG_AAD_OFFSET..SNP_GUEST_MSG_HDR_LEN]);
+            aad.copy_from_slice(&hdr_bytes[SNP_GUEST_MSG_AAD_OFFSET..SNP_GUEST_MSG_HDR_LEN]);
             tag = rsp_hdr.gcm_tag();
-            scrub_slice_volatile(&mut rsp_hdr_bytes);
+            scrub_slice_volatile(&mut hdr_bytes);
 
             let rsp_ct =
-                &rsp_page[SNP_GUEST_MSG_HDR_LEN..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_RSP_LEN];
-            aead.open(SNP_VMPCK0_INDEX, &iv, &aad, &tag, rsp_ct, &mut rsp_plain)?;
+                &self.page_buf[SNP_GUEST_MSG_HDR_LEN..SNP_GUEST_MSG_HDR_LEN + SNP_REPORT_RSP_LEN];
+            if let Err(err) = aead.open(
+                SNP_VMPCK0_INDEX,
+                &iv,
+                &aad,
+                &tag,
+                rsp_ct,
+                &mut self.rsp_plain_buf,
+            ) {
+                should_poison = true;
+                return Err(err);
+            }
 
-            decode_report_response(&rsp_plain, rsp_hdr.msg_sz, &report_data, report_out)?;
+            if let Err(err) = decode_report_response(
+                &self.rsp_plain_buf,
+                rsp_hdr.msg_sz,
+                &report_data,
+                report_out,
+            ) {
+                should_poison = true;
+                return Err(err);
+            }
+            vmgexit_succeeded = true;
             Ok(())
         })();
 
         // Unconditional volatile scrubbing on BOTH success and error paths.
-        let scrub_req_res = shared_mem.scrub_shared_page(self.req_shared_gpa);
-        let scrub_rsp_res = shared_mem.scrub_shared_page(self.rsp_shared_gpa);
+        let scrub_req_res = shared_mem.scrub_shared_page(req_shared_gpa);
+        let scrub_rsp_res = shared_mem.scrub_shared_page(rsp_shared_gpa);
         let scrub_ghcb_res = ops.ghcb_zeroize();
 
         scrub_slice_volatile(&mut req_plain);
-        scrub_slice_volatile(&mut req_page);
-        scrub_slice_volatile(&mut rsp_page);
-        scrub_slice_volatile(&mut rsp_plain);
+        scrub_slice_volatile(&mut hdr_bytes);
+        scrub_slice_volatile(&mut self.page_buf);
+        scrub_slice_volatile(&mut self.rsp_plain_buf);
         scrub_slice_volatile(&mut iv);
         scrub_slice_volatile(&mut aad);
         scrub_slice_volatile(&mut tag);
 
-        if outcome.is_err() {
+        if should_poison {
+            self.poison(aead);
+        } else if vmgexit_succeeded {
+            self.commit_seqno_pair(req_seqno);
+        }
+
+        if let Err(err) = outcome {
             scrub_slice_volatile(report_out);
             scrub_slice_volatile(&mut report_data);
-            return Err(outcome
-                .err()
-                .unwrap_or(SnpAttestationError::SharedPageIoFailed {
-                    gpa: self.rsp_shared_gpa,
-                }));
+            return Err(err);
         }
         scrub_req_res?;
         scrub_rsp_res?;
@@ -1229,6 +1366,23 @@ where
         p0_rodata_end,
     )?;
 
+    // Reject overlapping request and response buffers in Partition 0 RAM.
+    let req_end = req_gpa.checked_add(ATTESTATION_REQ_WIRE_LEN as u64).ok_or(
+        SnpAttestationError::InvalidP0Buffer {
+            gpa: req_gpa,
+            len: ATTESTATION_REQ_WIRE_LEN,
+        },
+    )?;
+    let resp_end = resp_gpa.checked_add(resp_cap_usize as u64).ok_or(
+        SnpAttestationError::InvalidP0Buffer {
+            gpa: resp_gpa,
+            len: resp_cap_usize,
+        },
+    )?;
+    if req_gpa < resp_end && resp_gpa < req_end {
+        return Err(SnpAttestationError::OverlappingP0Buffers { req_gpa, resp_gpa });
+    }
+
     // Single-pass copy of AttestationReq from Partition 0 memory.
     let mut req_bytes = [0u8; ATTESTATION_REQ_WIRE_LEN];
     p0_mem
@@ -1258,37 +1412,41 @@ where
     let mut hdr_bytes = [0u8; ATTESTATION_RESP_HDR_WIRE_LEN];
     encode_attestation_resp_hdr_le(&resp_hdr, &mut hdr_bytes);
 
-    let write_hdr_res = p0_mem.write_p0_bytes(resp_gpa, &hdr_bytes);
-    let write_rep_res = match write_hdr_res {
-        Ok(()) => resp_gpa
-            .checked_add(ATTESTATION_RESP_HDR_WIRE_LEN as u64)
-            .ok_or(SnpAttestationError::InvalidP0Buffer {
-                gpa: resp_gpa,
-                len: SNP_ATTESTATION_RESP_TOTAL_LEN,
-            })
-            .and_then(|off| {
-                p0_mem
-                    .write_p0_bytes(off, &report)
-                    .map_err(SnpAttestationError::P0Mem)
-            }),
-        Err(status) => Err(SnpAttestationError::P0Mem(status)),
-    };
+    // Commit report payload FIRST and AttestationRespHeader LAST so a partial
+    // write fault never leaves a valid header over stale/unwritten bytes.
+    let write_res = resp_gpa
+        .checked_add(ATTESTATION_RESP_HDR_WIRE_LEN as u64)
+        .ok_or(SnpAttestationError::InvalidP0Buffer {
+            gpa: resp_gpa,
+            len: SNP_ATTESTATION_RESP_TOTAL_LEN,
+        })
+        .and_then(|off| {
+            p0_mem
+                .write_p0_bytes(off, &report)
+                .map_err(SnpAttestationError::P0Mem)
+        })
+        .and_then(|()| {
+            p0_mem
+                .write_p0_bytes(resp_gpa, &hdr_bytes)
+                .map_err(SnpAttestationError::P0Mem)
+        });
 
     scrub_slice_volatile(&mut hdr_bytes);
     scrub_slice_volatile(&mut report);
-    write_rep_res?;
+    write_res?;
 
     Ok(SNP_ATTESTATION_RESP_TOTAL_LEN)
 }
 
 /// [`P0ExtensionHandler`] adapter wiring `P0Call::GetAttestationReport` (`0x0100`)
-/// into `p0_gate::dispatch_p0_call`.
+/// into `p0_gate::dispatch_p0_call`, delegating all other calls to `inner`.
 pub struct SnpAttestationExtHandler<
     'a,
     O: SnpHardwareOps + ?Sized,
     A: VmpckAead + ?Sized,
     S: SnpGuestPageMem + ?Sized,
     P: P0MemIo + ?Sized,
+    E: P0ExtensionHandler + ?Sized = NoP0Extension,
 > {
     service: &'a mut SnpAttestationService,
     map: &'a StaticPartitionMap,
@@ -1297,6 +1455,7 @@ pub struct SnpAttestationExtHandler<
     aead: &'a mut A,
     shared_mem: &'a mut S,
     p0_mem: &'a mut P,
+    inner: &'a mut E,
 }
 
 impl<
@@ -1305,9 +1464,11 @@ impl<
         A: VmpckAead + ?Sized,
         S: SnpGuestPageMem + ?Sized,
         P: P0MemIo + ?Sized,
-    > SnpAttestationExtHandler<'a, O, A, S, P>
+        E: P0ExtensionHandler + ?Sized,
+    > SnpAttestationExtHandler<'a, O, A, S, P, E>
 {
-    /// Constructs a new [`SnpAttestationExtHandler`] for Partition 0.
+    /// Constructs a new [`SnpAttestationExtHandler`] wrapping `inner`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         service: &'a mut SnpAttestationService,
         map: &'a StaticPartitionMap,
@@ -1316,6 +1477,7 @@ impl<
         aead: &'a mut A,
         shared_mem: &'a mut S,
         p0_mem: &'a mut P,
+        inner: &'a mut E,
     ) -> Self {
         Self {
             service,
@@ -1325,6 +1487,7 @@ impl<
             aead,
             shared_mem,
             p0_mem,
+            inner,
         }
     }
 }
@@ -1334,9 +1497,10 @@ impl<
         A: VmpckAead + ?Sized,
         S: SnpGuestPageMem + ?Sized,
         P: P0MemIo + ?Sized,
-    > P0ExtensionHandler for SnpAttestationExtHandler<'_, O, A, S, P>
+        E: P0ExtensionHandler + ?Sized,
+    > P0ExtensionHandler for SnpAttestationExtHandler<'_, O, A, S, P, E>
 {
-    fn handle_extension(&mut self, _worker_id: u16, call: P0Call) -> Option<HypercallResult> {
+    fn handle_extension(&mut self, worker_id: u16, call: P0Call) -> Option<HypercallResult> {
         match call {
             P0Call::GetAttestationReport {
                 req_gpa,
@@ -1365,7 +1529,7 @@ impl<
                     Err(err) => Some(HypercallResult::status(err.into())),
                 }
             }
-            _ => None,
+            other => self.inner.handle_extension(worker_id, other),
         }
     }
 }
@@ -1417,6 +1581,7 @@ mod tests {
         key: [u8; SNP_VMPCK_KEY_LEN],
         seal_calls: usize,
         open_calls: usize,
+        disable_calls: usize,
         fail_seal: bool,
         fail_open: bool,
     }
@@ -1427,6 +1592,7 @@ mod tests {
                 key,
                 seal_calls: 0,
                 open_calls: 0,
+                disable_calls: 0,
                 fail_seal: false,
                 fail_open: false,
             }
@@ -1501,6 +1667,11 @@ mod tests {
                 *p = c ^ self.keystream_byte(vmpck_idx, iv, i);
             }
             Ok(())
+        }
+
+        fn disable(&mut self) {
+            self.disable_calls += 1;
+            scrub_slice_volatile(&mut self.key);
         }
     }
 
@@ -1928,6 +2099,9 @@ mod tests {
         ram: [u8; P0_RAM_LEN as usize],
         fail_read: bool,
         fail_write: bool,
+        fail_write_at: Option<u64>,
+        write_order: [u64; 8],
+        write_count: usize,
     }
 
     impl MockP0Mem {
@@ -1936,6 +2110,9 @@ mod tests {
                 ram: [0u8; P0_RAM_LEN as usize],
                 fail_read: false,
                 fail_write: false,
+                fail_write_at: None,
+                write_order: [0; 8],
+                write_count: 0,
             }
         }
     }
@@ -1952,13 +2129,17 @@ mod tests {
             Ok(())
         }
         fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
-            if self.fail_write {
+            if self.fail_write || self.fail_write_at == Some(gpa) {
                 return Err(HvStatus::Efault);
             }
             let start = gpa as usize;
             let end = start.checked_add(src.len()).ok_or(HvStatus::Efault)?;
             let dst = self.ram.get_mut(start..end).ok_or(HvStatus::Efault)?;
             dst.copy_from_slice(src);
+            if self.write_count < self.write_order.len() {
+                self.write_order[self.write_count] = gpa;
+                self.write_count += 1;
+            }
             Ok(())
         }
     }
@@ -2402,8 +2583,34 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(err, expected_err);
-            // Failed requests MUST still advance seqno (never reuse IV) and scrub buffers.
-            assert_eq!(svc.next_seqno(), Some(3));
+            let is_pre_psp_vmm_retry = matches!(
+                err,
+                SnpAttestationError::HypervisorBusy | SnpAttestationError::HypervisorInvalidLen
+            );
+            if is_pre_psp_vmm_retry {
+                assert!(!svc.is_poisoned());
+                assert_eq!(svc.next_seqno(), Some(1));
+                assert_eq!(aead.disable_calls, 0);
+            } else {
+                assert!(svc.is_poisoned());
+                assert_eq!(svc.next_seqno(), None);
+                assert_eq!(aead.disable_calls, 1);
+                assert!(aead.key.iter().all(|&b| b == 0));
+                let calls_before = aead.seal_calls;
+                let retry_err = svc
+                    .request_report(
+                        &map,
+                        PARTITION0_ID,
+                        &req,
+                        &mut ops,
+                        &mut aead,
+                        &mut shared_mem,
+                        &mut report,
+                    )
+                    .unwrap_err();
+                assert_eq!(retry_err, SnpAttestationError::ChannelPoisoned);
+                assert_eq!(aead.seal_calls, calls_before);
+            }
             assert!(report.iter().all(|&b| b == 0));
             let s = shared.borrow();
             assert!(s.req_page.iter().all(|&b| b == 0));
@@ -2444,6 +2651,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, SnpAttestationError::Snp(_)));
+        assert!(svc.is_poisoned());
+        assert_eq!(svc.next_seqno(), None);
+        assert_eq!(aead.disable_calls, 1);
+        assert!(aead.key.iter().all(|&b| b == 0));
         assert!(report.iter().all(|&b| b == 0));
         assert!(shared.borrow().req_page.iter().all(|&b| b == 0));
         assert!(shared.borrow().rsp_page.iter().all(|&b| b == 0));
@@ -2506,6 +2717,7 @@ mod tests {
             r11: 0,
         };
 
+        let mut inner_ext = NoP0Extension;
         let mut ext = SnpAttestationExtHandler::new(
             &mut svc,
             &map,
@@ -2514,6 +2726,7 @@ mod tests {
             &mut aead,
             &mut shared_mem,
             &mut ext_p0_mem,
+            &mut inner_ext,
         );
 
         // Agent partition 1 is rejected with Eperm by dispatch_p0_call BEFORE reaching handler.
@@ -2740,12 +2953,12 @@ mod tests {
     }
 
     #[test]
-    fn seal_io_and_vmgexit_failures_burn_seqno_and_scrub() {
+    fn seal_io_and_vmgexit_failure_seqno_and_poison_semantics() {
         let map = test_map();
         let key = [0x61; SNP_VMPCK_KEY_LEN];
         let req = sample_req(AttestationProtocolTag::P0KmsV1);
 
-        // Seal failure.
+        // Pre-PSP seal failure: next_seqno preserved, channel NOT poisoned.
         {
             let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
             let h = HostHarness {
@@ -2773,13 +2986,15 @@ mod tests {
                 .unwrap_err(),
                 SnpAttestationError::AeadAuthFailed
             );
-            assert_eq!(svc.next_seqno(), Some(3));
+            assert_eq!(svc.next_seqno(), Some(1));
+            assert!(!svc.is_poisoned());
+            assert_eq!(aead.disable_calls, 0);
             assert!(report.iter().all(|&b| b == 0));
             assert_eq!(h.psp.borrow().vmgexit_calls, 0);
             assert_eq!(h.psp.borrow().ghcb_zeroizes, 1);
         }
 
-        // Write shared page failure.
+        // Pre-VMGEXIT write shared page failure: next_seqno preserved, channel NOT poisoned.
         {
             let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
             let h = HostHarness {
@@ -2810,13 +3025,15 @@ mod tests {
                     gpa: REQ_SHARED_GPA
                 }
             );
-            assert_eq!(svc.next_seqno(), Some(3));
+            assert_eq!(svc.next_seqno(), Some(1));
+            assert!(!svc.is_poisoned());
+            assert_eq!(aead.disable_calls, 0);
             assert!(report.iter().all(|&b| b == 0));
             assert_eq!(shared.borrow().req_scrubs, 1);
             assert_eq!(shared.borrow().rsp_scrubs, 1);
         }
 
-        // Read shared page failure.
+        // Post-VMGEXIT read shared page failure: channel poisoned & VMPCK0 disabled.
         {
             let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
             let h = HostHarness {
@@ -2847,11 +3064,27 @@ mod tests {
                     gpa: RSP_SHARED_GPA
                 }
             );
-            assert_eq!(svc.next_seqno(), Some(3));
+            assert!(svc.is_poisoned());
+            assert_eq!(svc.next_seqno(), None);
+            assert_eq!(aead.disable_calls, 1);
+            assert!(aead.key.iter().all(|&b| b == 0));
             assert!(report.iter().all(|&b| b == 0));
+            assert_eq!(
+                svc.request_report(
+                    &map,
+                    PARTITION0_ID,
+                    &req,
+                    &mut ops,
+                    &mut aead,
+                    &mut shared_mem,
+                    &mut report
+                )
+                .unwrap_err(),
+                SnpAttestationError::ChannelPoisoned
+            );
         }
 
-        // vmgexit_ghcb failure.
+        // vmgexit_ghcb failure (ambiguous): channel poisoned & VMPCK0 disabled.
         {
             let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
             let mut psp = MockPspOps::new(key);
@@ -2879,7 +3112,10 @@ mod tests {
                 ),
                 Err(SnpAttestationError::Snp(_))
             ));
-            assert_eq!(svc.next_seqno(), Some(3));
+            assert!(svc.is_poisoned());
+            assert_eq!(svc.next_seqno(), None);
+            assert_eq!(aead.disable_calls, 1);
+            assert!(aead.key.iter().all(|&b| b == 0));
             assert!(report.iter().all(|&b| b == 0));
             assert!(shared.borrow().req_page.iter().all(|&b| b == 0));
             assert_eq!(h.psp.borrow().ghcb_zeroizes, 1);
@@ -3082,5 +3318,215 @@ mod tests {
         // Verify plaintext REPORT_DATA was encrypted before leaving private memory.
         let wire = h.psp.borrow().last_req_page;
         assert!(!wire.windows(SNP_REPORT_DATA_LEN).any(|w| w == rd));
+    }
+
+    #[test]
+    fn overlapping_p0_buffers_payload_write_order_and_invalid_map_rejected() {
+        let map = test_map();
+        let key = [0x91; SNP_VMPCK_KEY_LEN];
+        let req_gpa = P0_RODATA_END + 0x100;
+        let resp_gpa = P0_RODATA_END + 0x1000;
+        let req = sample_req(AttestationProtocolTag::P0KmsV1);
+
+        let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
+        let h = HostHarness {
+            psp: core::cell::RefCell::new(MockPspOps::new(key)),
+        };
+        let shared = core::cell::RefCell::new(MockSharedMem::new());
+        let mut ops = HarnessOps {
+            h: &h,
+            shared: &shared,
+        };
+        let mut shared_mem = HarnessShared { shared: &shared };
+        let mut aead = MockVmpckAead::new(key);
+        let mut p0_mem = MockP0Mem::new();
+        let mut req_wire = [0u8; ATTESTATION_REQ_WIRE_LEN];
+        encode_attestation_req_le(&req, &mut req_wire);
+        p0_mem.write_p0_bytes(req_gpa, &req_wire).unwrap();
+        p0_mem.write_count = 0;
+
+        // Overlapping req and resp buffers rejected before touching VMPCK/seqno.
+        assert_eq!(
+            handle_get_snp_attestation_report(
+                &mut svc,
+                &map,
+                PARTITION0_ID,
+                P0_RODATA_END,
+                req_gpa,
+                req_gpa + 0x40,
+                SNP_ATTESTATION_RESP_TOTAL_LEN as u32,
+                &mut ops,
+                &mut aead,
+                &mut shared_mem,
+                &mut p0_mem,
+            )
+            .unwrap_err(),
+            SnpAttestationError::OverlappingP0Buffers {
+                req_gpa,
+                resp_gpa: req_gpa + 0x40,
+            }
+        );
+        assert_eq!(svc.next_seqno(), Some(1));
+        assert_eq!(aead.seal_calls, 0);
+
+        // Partial write fault on report payload leaves header unwritten (zeroed).
+        let report_gpa = resp_gpa + ATTESTATION_RESP_HDR_WIRE_LEN as u64;
+        p0_mem.fail_write_at = Some(report_gpa);
+        assert_eq!(
+            handle_get_snp_attestation_report(
+                &mut svc,
+                &map,
+                PARTITION0_ID,
+                P0_RODATA_END,
+                req_gpa,
+                resp_gpa,
+                SNP_ATTESTATION_RESP_TOTAL_LEN as u32,
+                &mut ops,
+                &mut aead,
+                &mut shared_mem,
+                &mut p0_mem,
+            )
+            .unwrap_err(),
+            SnpAttestationError::P0Mem(HvStatus::Efault)
+        );
+        assert_eq!(p0_mem.write_count, 0);
+        let mut hdr_check = [0u8; ATTESTATION_RESP_HDR_WIRE_LEN];
+        p0_mem.read_p0_bytes(resp_gpa, &mut hdr_check).unwrap();
+        assert!(hdr_check.iter().all(|&b| b == 0));
+        p0_mem.fail_write_at = None;
+
+        // Successful write commits report payload FIRST, AttestationRespHeader LAST.
+        assert_eq!(
+            handle_get_snp_attestation_report(
+                &mut svc,
+                &map,
+                PARTITION0_ID,
+                P0_RODATA_END,
+                req_gpa,
+                resp_gpa,
+                SNP_ATTESTATION_RESP_TOTAL_LEN as u32,
+                &mut ops,
+                &mut aead,
+                &mut shared_mem,
+                &mut p0_mem,
+            )
+            .unwrap(),
+            SNP_ATTESTATION_RESP_TOTAL_LEN
+        );
+        assert_eq!(p0_mem.write_count, 2);
+        assert_eq!(p0_mem.write_order[0], report_gpa);
+        assert_eq!(p0_mem.write_order[1], resp_gpa);
+
+        // Direct request_report rejects invalid StaticPartitionMap / missing p0_slice.
+        let mut bad_map = test_map();
+        bad_map.partitions[0] = None;
+        let mut report = [0u8; SNP_ATTESTATION_REPORT_LEN];
+        assert!(matches!(
+            svc.request_report(
+                &bad_map,
+                PARTITION0_ID,
+                &req,
+                &mut ops,
+                &mut aead,
+                &mut shared_mem,
+                &mut report,
+            ),
+            Err(SnpAttestationError::Snp(_)) | Err(SnpAttestationError::InvalidP0Buffer { .. })
+        ));
+    }
+
+    #[test]
+    fn ext_handler_delegates_unhandled_p0_calls_to_inner() {
+        struct RecordingInner {
+            calls: usize,
+        }
+        impl P0ExtensionHandler for RecordingInner {
+            fn handle_extension(
+                &mut self,
+                _worker_id: u16,
+                call: P0Call,
+            ) -> Option<HypercallResult> {
+                if matches!(call, P0Call::BounceIoPoll { .. }) {
+                    self.calls += 1;
+                    Some(HypercallResult::with_outputs(HvStatus::Ok, 7, 0, 0))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let map = test_map();
+        let key = [0x12; SNP_VMPCK_KEY_LEN];
+        let mut svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
+        let h = HostHarness {
+            psp: core::cell::RefCell::new(MockPspOps::new(key)),
+        };
+        let shared = core::cell::RefCell::new(MockSharedMem::new());
+        let mut ops = HarnessOps {
+            h: &h,
+            shared: &shared,
+        };
+        let mut shared_mem = HarnessShared { shared: &shared };
+        let mut aead = MockVmpckAead::new(key);
+        let mut p0_mem = MockP0Mem::new();
+        let mut inner = RecordingInner { calls: 0 };
+
+        let mut ext = SnpAttestationExtHandler::new(
+            &mut svc,
+            &map,
+            P0_RODATA_END,
+            &mut ops,
+            &mut aead,
+            &mut shared_mem,
+            &mut p0_mem,
+            &mut inner,
+        );
+
+        let res = ext
+            .handle_extension(
+                0,
+                P0Call::BounceIoPoll {
+                    comp_gpa: P0_RODATA_END,
+                    cap: 4,
+                },
+            )
+            .expect("delegated to inner");
+        assert_eq!(res.rax, HvStatus::Ok as u64);
+        assert_eq!(res.rdx, 7);
+
+        // Unhandled by inner as well returns None.
+        assert!(ext
+            .handle_extension(
+                0,
+                P0Call::BounceIoSubmit {
+                    desc_gpa: P0_RODATA_END,
+                    count: 1,
+                },
+            )
+            .is_none());
+        assert_eq!(inner.calls, 1);
+    }
+
+    #[test]
+    fn off_stack_staging_buffers_and_redacted_debug() {
+        let map = test_map();
+        let svc = SnpAttestationService::new(&map, REQ_SHARED_GPA, RSP_SHARED_GPA).unwrap();
+        assert!(size_of::<SnpAttestationService>() >= SNP_GUEST_MSG_PAGE_SIZE + SNP_REPORT_RSP_LEN);
+        struct Buf([u8; 256], usize);
+        impl fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let b = s.as_bytes();
+                let take = b.len().min(self.0.len() - self.1);
+                self.0[self.1..self.1 + take].copy_from_slice(&b[..take]);
+                self.1 += take;
+                Ok(())
+            }
+        }
+        let mut out = Buf([0; 256], 0);
+        use core::fmt::Write;
+        write!(&mut out, "{svc:?}").unwrap();
+        let text = core::str::from_utf8(&out.0[..out.1]).unwrap();
+        assert!(text.contains("REDACTED"));
+        assert!(text.contains("poisoned: false"));
     }
 }
