@@ -11,6 +11,7 @@ VERUS_FILES=(
     "verify/verus/hv_disjointness.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/virtio_ring_progress.rs"
+    "verify/verus/ostd_hv_frame.rs"
     "verify/verus/io_dual_check_flush.rs"
 )
 
