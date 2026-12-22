@@ -20,6 +20,7 @@ pub mod object_store;
 pub mod packfile;
 pub mod poll_sleep;
 pub mod runtime;
+pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
@@ -122,6 +123,13 @@ pub use poll_sleep::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use streamer::{
+    default_volume_prefix, is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal,
+    CheckpointStreamer, FallbackReason, FlushReleasesReport, G2pEvent, ReadOnlyBlockIo,
+    RestartReport, SendMode, StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics,
+    ValidatedSnapAck, VolumeBlockReader, DEFAULT_STREAM_CACHE_BLOCKS,
+    DEFAULT_STREAM_EXTENT_TARGET_BYTES, MAX_PENDING_RELEASES_PER_AGENT,
 };
 pub use upstream_blk::{
     desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,
