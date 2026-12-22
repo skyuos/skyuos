@@ -161,11 +161,12 @@ pub use smp::*;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use tdx::arch::{current_core_id_from_entry_area, is_tdx_guest, HardwareTdcallBackend};
 pub use tdx::{
-    accept_private_range, handle_ve_with_backend, has_shared_gpa_bit, install_ve_exception_hook,
-    is_allowed_tdx_cpuid, is_allowed_tdx_io_port, is_allowed_tdx_msr, is_tdx_guest_with,
-    is_valid_shared_gpa_bit, map_gpa_range, map_swiotlb_to_shared, reclaim_swiotlb_to_private,
-    sanitize_vmcall_args, strip_shared_gpa_bit, td_ve_info_get, td_vmcall, td_vp_info,
-    tdvmcall_get_info, tdx_shared_gpa_bit, tdx_status_code, validate_map_gpa_request,
+    accept_private_range, accept_private_range_strict, accept_private_range_with_policy,
+    handle_ve_with_backend, has_shared_gpa_bit, install_ve_exception_hook, is_allowed_tdx_cpuid,
+    is_allowed_tdx_io_port, is_allowed_tdx_msr, is_tdx_guest_with, is_valid_shared_gpa_bit,
+    map_gpa_range, map_swiotlb_to_shared, reclaim_swiotlb_to_private, sanitize_vmcall_args,
+    strip_shared_gpa_bit, td_ve_info_get, td_vmcall, td_vp_info, tdvmcall_get_info, tdx_boot_init,
+    tdx_shared_gpa_bit, tdx_status_code, validate_map_gpa_request,
     validate_private_page_table_tree, validate_private_pte, validate_pte_shared_bit_policy,
     ve_exception_gprs_hook, ve_outcome_to_exception_action, AcceptStats, DenyAllMmioDecoder,
     MapGpaStats, MmioAccess, MmioAccessDecoder, MmioDstReg, TdVeInfo, TdVmCallInfo, TdVpInfo,
