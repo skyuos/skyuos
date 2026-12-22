@@ -85,15 +85,17 @@ pub use net_backend::{
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
 pub use packfile::{
-    chunk_nonce, derive_pack_key, encode_chunk_aad, hkdf_expand, hkdf_extract, Aes256Gcm,
-    CompressionKind, ExtentKey, PackId, PackIdRegistry, PackIndex, PackIndexEntry, PackIndexPack,
-    PackKey, PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId,
-    WrittenExtent, AES256_KEY_LEN, EXTENT_HEADER_LEN, GCM_BLOCK_LEN, GCM_NONCE_LEN, GCM_TAG_LEN,
-    MAX_EXTENT_KEY_LEN, MAX_INDEX_ENTRIES, MAX_TENANT_ID_LEN, PACKFILE_CHUNK_OVERHEAD,
+    derive_extent_mac_key, derive_index_key, derive_pack_key, CompressionKind, ExtentKey, IndexId,
+    IndexIdRegistry, PackId, PackIdRegistry, PackIndex, PackIndexEntry, PackIndexPack, PackKey,
+    PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId, WrittenExtent,
+    AES256_KEY_LEN, EXTENT_HEADER_LEN, EXTENT_MAC_HKDF_DOMAIN, GCM_BLOCK_LEN, GCM_NONCE_LEN,
+    GCM_TAG_LEN, INDEX_AAD_DOMAIN, INDEX_HKDF_DOMAIN, INDEX_ID_LEN, MAX_EXTENT_KEY_LEN,
+    MAX_INDEX_ENTRIES, MAX_PACK_INDEX_BYTES, MAX_TENANT_ID_LEN, PACKFILE_CHUNK_OVERHEAD,
     PACKFILE_CHUNK_SIZE, PACKFILE_DEK_LEN, PACKFILE_FOOTER_LEN, PACKFILE_FOOTER_MAGIC,
-    PACKFILE_MAGIC, PACKFILE_MAX_BYTES, PACKFILE_MAX_EXTENT_BYTES, PACKFILE_VERSION,
-    PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN, PACK_INDEX_FOOTER_MAGIC,
-    PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
+    PACKFILE_MAGIC, PACKFILE_MAX_BYTES, PACKFILE_MAX_EXTENT_BYTES, PACKFILE_META_FRAME_LEN,
+    PACKFILE_VERSION, PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN,
+    PACK_INDEX_FOOTER_MAGIC, PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
+    PACK_META_AAD_DOMAIN,
 };
 pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,

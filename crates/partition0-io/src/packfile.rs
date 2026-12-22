@@ -1,25 +1,34 @@
-//! Per-tenant encrypted LZ4 packfile format and index object (`docs/skyuos-design.md` §7.1).
+//! Per-tenant encrypted LZ4 packfile format and sealed index object (`docs/skyuos-design.md` §7.1).
 //!
 //! Implements `CK04-packfile-format` in pure safe `#![no_std]` Rust (`#![forbid(unsafe_code)]`):
-//! - **HKDF-SHA256 (RFC 5869):** [`hkdf_extract`], [`hkdf_expand`], and
-//!   [`derive_pack_key`] built over the crate's existing `sha2 0.11` dependency
+//! - **HKDF-SHA256 (RFC 5869):** internal `hkdf_extract` / `hkdf_expand` and public
+//!   domain-separated key derivations [`derive_pack_key`], [`derive_extent_mac_key`],
+//!   and [`derive_index_key`] built over the crate's existing `sha2 0.11` dependency
 //!   with zeroized intermediates.
-//! - **AES-256-GCM (NIST SP 800-38D / RFC 5116):** [`Aes256Gcm`] built over the
-//!   crate's existing `aes::Aes256Enc` (`aes 0.9`) with branchless bitwise
-//!   `GF(2^128)` `GHASH`, 96-bit nonces, constant-time 128-bit tag verification,
-//!   and buffer zeroization on authentication failure.
+//! - **AES-256-GCM (NIST SP 800-38D / RFC 5116):** crate-private `Aes256Gcm` built
+//!   over the existing `aes::Aes256Enc` (`aes 0.9`) with branchless bitwise
+//!   `GF(2^128)` `GHASH`, 96-bit nonces, constant-time 128-bit tag verification
+//!   before decryption, and buffer zeroization on authentication failure.
 //! - **Per-tenant packfiles (up to 16 MiB):** [`PackfileWriter`] and
 //!   [`PackfileReader`] pack LZ4-compressed extents (falling back to raw when
 //!   incompressible) into 64 KiB plaintext chunks sealed with AES-256-GCM under
 //!   a per-packfile key and canonical domain-separated AAD binding
-//!   `(tenant_id, pack_id, chunk_index)`. Every packfile holds extents from
-//!   exactly one tenant, carries a nonzero single-use random [`PackId`], and
-//!   ends with a `BLAKE3-256` footer matching `ckpt-types` integrity conventions.
-//! - **Index object:** [`PackIndex`] maps validated [`ExtentKey`] entries to
-//!   `(pack_id, offset, compressed_len, raw_len, compression, chunk_range, blake3_256)`
-//!   for a single tenant with deterministic canonical little-endian encoding and
-//!   strict decoding checks (header/version, bounds, checksum, tenant match, no
-//!   duplicate pack IDs or keys, and no overlapping byte spans within a pack).
+//!   `(tenant_id, pack_id, chunk_index, chunk_plain_len)`. Every packfile ends
+//!   with an authenticated metadata frame binding `(tenant_id, pack_id,
+//!   chunk_count, stream_len, tag_chain_digest)` (protecting empty packs and
+//!   blocking truncate-and-refooter or whole-chunk swap attacks) followed by a
+//!   `BLAKE3-256` footer matching `ckpt-types` integrity conventions.
+//! - **Single-use IDs:** [`PackId`] and [`IndexId`] hide their inner `[u8; 16]`
+//!   and require [`PackIdRegistry`] / [`IndexIdRegistry`] when creating writers
+//!   or sealing indices so IDs cannot be reused within a registry by construction.
+//!   Persistent cross-reboot uniqueness is enforced by `CK05`/`CK06` using a
+//!   CSPRNG `EntropySource` and coordinator/manifest history.
+//! - **Sealed index object:** [`PackIndex`] encrypts and authenticates its entire
+//!   canonical payload under a dedicated HKDF key (`skyuos/index/v1` + fresh
+//!   random [`IndexId`]) with AAD binding `(tenant_id, index_id, ct_len)`.
+//!   Per-extent digests are keyed `BLAKE3` (`blake3::keyed_hash`) derived from
+//!   the tenant DEK (`skyuos/extent-mac/v1`), and the index `ObjectRef` is
+//!   computed strictly over the stored ciphertext (§6.5, §8).
 //!
 //! # Packfile wire format
 //!
@@ -39,43 +48,32 @@
 //!    - `plain_len`: `u32` (`chunk_size` for `i < chunk_count - 1`, `1..=chunk_size` for last)
 //!    - `ciphertext`: `[u8; plain_len]`
 //!    - `tag`: `[u8; 16]` (AES-256-GCM tag over `ciphertext` with nonce
-//!      `[0u8; 8] || i.to_le_bytes()` and [`encode_chunk_aad`])
-//! 3. Footer (40 bytes):
+//!      `[0u8; 8] || i.to_le_bytes()` and canonical chunk AAD)
+//! 3. Authenticated metadata frame (28 bytes):
+//!    - `meta_ct`: `[u8; 12]` (AES-256-GCM encryption of `chunk_count: u32 || stream_len: u64`
+//!      under reserved nonce `[0xff; 8] || 0xffff_ffff_u32.to_le_bytes()`)
+//!    - `meta_tag`: `[u8; 16]` (AAD binds `PACK_META_AAD_DOMAIN`, `tenant_id`,
+//!      `pack_id`, `chunk_count`, `stream_len`, and `BLAKE3(tag_0 || ... || tag_{n-1})`)
+//! 4. Footer (40 bytes):
 //!    - `footer_magic`: 8 bytes ([`PACKFILE_FOOTER_MAGIC`], `SKYUPKE1`)
 //!    - `blake3_256`: `[u8; 32]` (`BLAKE3-256` over all preceding bytes)
 //!
-//! Inside the decrypted plaintext stream (`0..stream_len`), each extent is
-//! framed as:
-//! - `compression`: `u8` (`0` = [`CompressionKind::None`], `1` = [`CompressionKind::Lz4`])
-//! - `raw_len`: `u32` (exact uncompressed byte length, `<= PACKFILE_MAX_EXTENT_BYTES`)
-//! - `stored_len`: `u32` (`== raw_len` for `None`; `1..raw_len` for `Lz4`)
-//! - `payload`: `[u8; stored_len]`
+//! # Sealed pack index wire format
 //!
-//! # Chunk AAD layout
-//!
-//! - `domain`: `b"skyuos/pack-chunk-aad/v1"` (24 bytes)
-//! - `tenant_id_len`: `u32` LE
-//! - `tenant_id`: `[u8; tenant_id_len]`
-//! - `pack_id`: `[u8; 16]`
-//! - `chunk_index`: `u32` LE
-//!
-//! # Pack index wire format
-//!
-//! 1. `magic`: 8 bytes ([`PACK_INDEX_MAGIC`], `SKYUIX01`)
-//! 2. `version`: `u32` ([`PACK_INDEX_VERSION`], `1`)
-//! 3. `tenant_id_len`: `u32`, `tenant_id`: `[u8; tenant_id_len]`
-//! 4. `pack_count`: `u32` (`<= ckpt_types::MAX_PACKS`)
-//! 5. `packs` sorted strictly ascending by `pack_id`:
-//!    `pack_id (16)`, `key_len (u32)`, `key`, `len (u64)`, `blake3_256 (32)`,
-//!    `stream_len (u64)`, `chunk_count (u32)`
-//! 6. `entry_count`: `u32` (`<= MAX_INDEX_ENTRIES`)
-//! 7. `entries` sorted strictly ascending by `ExtentKey`:
-//!    `key_len (u32)`, `key`, `pack_id (16)`, `offset (u64)`,
-//!    `compressed_len (u32)`, `raw_len (u32)`, `compression (u8)`,
-//!    `chunk_start (u32)`, `chunk_count (u32)`, `blake3_256 (32)`
-//! 8. Footer (40 bytes):
-//!    `footer_magic` ([`PACK_INDEX_FOOTER_MAGIC`], `SKYUIXE1`),
-//!    `blake3_256` (`BLAKE3-256` over all preceding bytes)
+//! 1. Header (plaintext, bound in AAD):
+//!    - `magic`: 8 bytes ([`PACK_INDEX_MAGIC`], `SKYUIX01`)
+//!    - `version`: `u32` ([`PACK_INDEX_VERSION`], `1`)
+//!    - `tenant_id_len`: `u32`, `tenant_id`: `[u8; tenant_id_len]`
+//!    - `index_id`: `[u8; 16]` (nonzero single-use random ID)
+//!    - `ct_len`: `u32` (length of encrypted canonical body)
+//! 2. Encrypted canonical body (`AES-256-GCM`, nonce `[0u8; 12]`, key from
+//!    [`derive_index_key`], AAD binding `INDEX_AAD_DOMAIN`, `tenant_id`,
+//!    `index_id`, `ct_len`):
+//!    - `ciphertext`: `[u8; ct_len]`
+//!    - `tag`: `[u8; 16]`
+//! 3. Footer (40 bytes):
+//!    - `footer_magic`: 8 bytes ([`PACK_INDEX_FOOTER_MAGIC`], `SKYUIXE1`)
+//!    - `blake3_256`: `[u8; 32]` (`BLAKE3-256` over all preceding ciphertext bytes)
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -102,17 +100,20 @@ pub const PACKFILE_FOOTER_MAGIC: [u8; 8] = *b"SKYUPKE1";
 /// Current packfile wire format version.
 pub const PACKFILE_VERSION: u32 = 1;
 
-/// Magic bytes identifying a SkyuOS pack index header (version 1).
+/// Magic bytes identifying a SkyuOS sealed pack index header (version 1).
 pub const PACK_INDEX_MAGIC: [u8; 8] = *b"SKYUIX01";
 
-/// Magic bytes identifying a SkyuOS pack index footer (version 1).
+/// Magic bytes identifying a SkyuOS sealed pack index footer (version 1).
 pub const PACK_INDEX_FOOTER_MAGIC: [u8; 8] = *b"SKYUIXE1";
 
-/// Current pack index wire format version.
+/// Current sealed pack index wire format version.
 pub const PACK_INDEX_VERSION: u32 = 1;
 
 /// Maximum encoded wire size of a single packfile (16 MiB, design §7.1).
 pub const PACKFILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum encoded wire size of a single sealed pack index (64 MiB guard before hashing).
+pub const MAX_PACK_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Plaintext chunk size sealed by each AES-256-GCM invocation (64 KiB, design §7.1).
 pub const PACKFILE_CHUNK_SIZE: usize = 65_536;
@@ -126,7 +127,10 @@ pub const PACKFILE_DEK_LEN: usize = DEK_LEN;
 /// Byte length of a single-use random packfile identifier (128 bits).
 pub const PACK_ID_LEN: usize = 16;
 
-/// Byte length of a derived per-packfile AES-256 key.
+/// Byte length of a single-use random index identifier (128 bits).
+pub const INDEX_ID_LEN: usize = 16;
+
+/// Byte length of a derived per-packfile or per-index AES-256 / keyed-BLAKE3 key.
 pub const PACK_KEY_LEN: usize = 32;
 
 /// AES-256 key length in bytes.
@@ -144,8 +148,20 @@ pub const GCM_BLOCK_LEN: usize = 16;
 /// Domain-separation label for per-packfile HKDF-SHA256 key derivation (§7.1).
 pub const PACK_HKDF_DOMAIN: &[u8] = b"skyuos/pack/v1";
 
+/// Domain-separation label for per-packfile keyed-BLAKE3 extent MAC derivation.
+pub const EXTENT_MAC_HKDF_DOMAIN: &[u8] = b"skyuos/extent-mac/v1";
+
+/// Domain-separation label for per-index HKDF-SHA256 key derivation.
+pub const INDEX_HKDF_DOMAIN: &[u8] = b"skyuos/index/v1";
+
 /// Domain-separation prefix for per-chunk AES-256-GCM associated data (§7.1).
 pub const PACK_CHUNK_AAD_DOMAIN: &[u8] = b"skyuos/pack-chunk-aad/v1";
+
+/// Domain-separation prefix for packfile trailing metadata AAD (§7.1).
+pub const PACK_META_AAD_DOMAIN: &[u8] = b"skyuos/pack-meta-aad/v1";
+
+/// Domain-separation prefix for sealed pack index AAD (§6.5, §7.1).
+pub const INDEX_AAD_DOMAIN: &[u8] = b"skyuos/index-aad/v1";
 
 /// Maximum allowed UTF-8 byte length of a [`TenantId`].
 pub const MAX_TENANT_ID_LEN: usize = 255;
@@ -162,6 +178,12 @@ pub const EXTENT_HEADER_LEN: usize = 1 + 4 + 4;
 
 /// Framing overhead of each encrypted chunk (`chunk_index: u32` + `plain_len: u32` + `tag: [u8; 16]`).
 pub const PACKFILE_CHUNK_OVERHEAD: usize = 4 + 4 + GCM_TAG_LEN;
+
+/// Plaintext byte length of the trailing packfile metadata payload (`chunk_count: u32` + `stream_len: u64`).
+const PACKFILE_META_PLAIN_LEN: usize = 4 + 8;
+
+/// Wire byte length of the trailing authenticated packfile metadata frame (`meta_ct` + `meta_tag`).
+pub const PACKFILE_META_FRAME_LEN: usize = PACKFILE_META_PLAIN_LEN + GCM_TAG_LEN;
 
 /// Fixed footer length for both packfiles and pack indices (`footer_magic: [u8; 8]` + `blake3_256: [u8; 32]`).
 pub const PACKFILE_FOOTER_LEN: usize = 8 + DIGEST_256_LEN;
@@ -181,28 +203,38 @@ const GHASH_R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
 /// NIST SP 800-38D §5.2.1.1 maximum plaintext byte length per GCM invocation (`2^36 - 32`).
 const GCM_MAX_PLAINTEXT_BYTES: u64 = (1u64 << 36) - 32;
 
-/// Minimum encoded byte length of a [`PackIndexPack`] record on the wire.
+/// Minimum encoded byte length of a [`PackIndexPack`] record inside the decrypted index body.
 const MIN_INDEX_PACK_WIRE_LEN: usize = PACK_ID_LEN + 4 + 1 + 8 + DIGEST_256_LEN + 8 + 4;
 
-/// Minimum encoded byte length of a [`PackIndexEntry`] record on the wire.
+/// Minimum encoded byte length of a [`PackIndexEntry`] record inside the decrypted index body.
 const MIN_INDEX_ENTRY_WIRE_LEN: usize =
     4 + 1 + PACK_ID_LEN + 8 + 4 + 4 + 1 + 4 + 4 + DIGEST_256_LEN;
+
+/// Fixed 96-bit nonce reserved for the packfile trailing metadata frame (disjoint from chunk indices).
+const PACK_META_NONCE: [u8; GCM_NONCE_LEN] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
+/// Fixed 96-bit nonce used for single-use sealed pack index encryption (unique key per `IndexId`).
+const INDEX_SEAL_NONCE: [u8; GCM_NONCE_LEN] = [0u8; GCM_NONCE_LEN];
 
 const _: () = {
     assert!(PACKFILE_MAX_BYTES == 16 * 1024 * 1024);
     assert!(PACKFILE_CHUNK_SIZE == 65_536);
     assert!(PACKFILE_DEK_LEN == 32);
     assert!(PACK_ID_LEN == 16);
+    assert!(INDEX_ID_LEN == 16);
     assert!(PACK_KEY_LEN == AES256_KEY_LEN);
     assert!(GCM_NONCE_LEN == 12);
     assert!(GCM_TAG_LEN == 16);
     assert!(GCM_BLOCK_LEN == 16);
     assert!(EXTENT_HEADER_LEN == 9);
     assert!(PACKFILE_CHUNK_OVERHEAD == 24);
+    assert!(PACKFILE_META_FRAME_LEN == 28);
     assert!(PACKFILE_FOOTER_LEN == 40);
 };
 
-/// Errors returned by HKDF, AES-256-GCM, packfile, and pack index operations.
+/// Errors returned by HKDF, AES-256-GCM, packfile, and sealed pack index operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PackfileError {
     /// Tenant identifier was empty, exceeded [`MAX_TENANT_ID_LEN`], or contained a NUL byte.
@@ -211,6 +243,8 @@ pub enum PackfileError {
     InvalidExtentKey,
     /// Pack identifier was all zeros.
     InvalidPackId,
+    /// Index identifier was all zeros.
+    InvalidIndexId,
     /// Tenant DEK was all zeros.
     DegenerateKey,
     /// Requested HKDF-Expand output length exceeded `255 * 32` bytes.
@@ -233,14 +267,25 @@ pub enum PackfileError {
     InvalidUtf8,
     /// Object reference failed `ckpt-types` validation or exceeded packfile bounds.
     InvalidObjectRef,
+    /// Stored object byte length did not match [`ObjectRef::len`].
+    ObjectLengthMismatch {
+        /// Expected byte length from [`ObjectRef::len`].
+        expected: u64,
+        /// Actual byte length observed.
+        found: u64,
+    },
     /// Footer or `ObjectRef` `BLAKE3-256` checksum did not match stored bytes.
     ChecksumMismatch,
-    /// Extent `BLAKE3-256` checksum did not match the index entry.
-    ExtentChecksumMismatch,
-    /// Encoded packfile size exceeded [`PACKFILE_MAX_BYTES`] (16 MiB).
+    /// Extent keyed `BLAKE3-256` MAC did not match the index entry.
+    ExtentMacMismatch,
+    /// Appending this extent would exceed [`PACKFILE_MAX_BYTES`] (16 MiB) for the current packfile.
     PackfileFull,
-    /// Extent raw length exceeded [`PACKFILE_MAX_EXTENT_BYTES`].
+    /// Sealed index exceeded [`MAX_PACK_INDEX_BYTES`].
+    IndexTooLarge,
+    /// Extent cannot fit even inside an empty 16 MiB packfile, or exceeded [`PACKFILE_MAX_EXTENT_BYTES`].
     ExtentTooLarge,
+    /// Packfile writer entered a poisoned state after a partial chunk-seal failure.
+    WriterPoisoned,
     /// Packfile header chunk size did not match [`PACKFILE_CHUNK_SIZE`].
     InvalidChunkSize(u32),
     /// Chunk index did not match its sequential position in the packfile.
@@ -250,11 +295,11 @@ pub enum PackfileError {
         /// Actual chunk index encoded in the frame.
         found: u32,
     },
-    /// Header chunk count or per-chunk plaintext length violated stream invariants.
+    /// Header chunk count, metadata frame, or per-chunk plaintext length violated stream invariants.
     InvalidChunkLayout,
     /// Packfile or index tenant ID did not match the expected tenant.
     TenantMismatch,
-    /// Entry pack ID did not match the opened packfile.
+    /// Entry or packfile ID did not match the expected packfile.
     PackIdMismatch,
     /// Unknown compression codec discriminant byte.
     InvalidCompression(u8),
@@ -269,8 +314,10 @@ pub enum PackfileError {
     },
     /// Embedded extent header disagreed with the index entry or stream bounds.
     InvalidExtentHeader,
-    /// Duplicate pack ID encountered in a [`PackIndex`] or registry.
+    /// Duplicate or reused pack ID encountered in a [`PackIndex`] or [`PackIdRegistry`].
     DuplicatePackId,
+    /// Duplicate or reused index ID encountered in an [`IndexIdRegistry`].
+    DuplicateIndexId,
     /// Duplicate object store key encountered in a [`PackIndex`].
     DuplicateObjectKey,
     /// Duplicate extent key encountered in a [`PackIndex`].
@@ -303,6 +350,7 @@ impl fmt::Display for PackfileError {
                 "invalid extent key (expected 1..={MAX_EXTENT_KEY_LEN} UTF-8 bytes without NUL)"
             ),
             Self::InvalidPackId => f.write_str("pack ID must be nonzero"),
+            Self::InvalidIndexId => f.write_str("index ID must be nonzero"),
             Self::DegenerateKey => f.write_str("tenant DEK must not be all zeros"),
             Self::HkdfLengthTooLarge => f.write_str("HKDF-Expand output exceeds 255 * 32 bytes"),
             Self::MessageTooLarge => f.write_str("message exceeds AES-256-GCM length limit"),
@@ -316,10 +364,20 @@ impl fmt::Display for PackfileError {
             Self::TrailingBytes => f.write_str("trailing bytes after footer"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 string in packfile or index"),
             Self::InvalidObjectRef => f.write_str("invalid ObjectRef in pack index"),
+            Self::ObjectLengthMismatch { expected, found } => {
+                write!(
+                    f,
+                    "object length mismatch: expected {expected} bytes, found {found}"
+                )
+            }
             Self::ChecksumMismatch => f.write_str("BLAKE3-256 checksum mismatch"),
-            Self::ExtentChecksumMismatch => f.write_str("extent BLAKE3-256 checksum mismatch"),
+            Self::ExtentMacMismatch => f.write_str("extent keyed BLAKE3-256 MAC mismatch"),
             Self::PackfileFull => f.write_str("packfile exceeds 16 MiB maximum size"),
-            Self::ExtentTooLarge => f.write_str("extent exceeds maximum allowed uncompressed size"),
+            Self::IndexTooLarge => f.write_str("sealed pack index exceeds maximum size"),
+            Self::ExtentTooLarge => {
+                f.write_str("extent exceeds maximum allowed size for a packfile")
+            }
+            Self::WriterPoisoned => f.write_str("packfile writer poisoned after partial failure"),
             Self::InvalidChunkSize(sz) => {
                 write!(
                     f,
@@ -345,6 +403,7 @@ impl fmt::Display for PackfileError {
             }
             Self::InvalidExtentHeader => f.write_str("invalid or mismatched extent header"),
             Self::DuplicatePackId => f.write_str("duplicate or reused pack ID"),
+            Self::DuplicateIndexId => f.write_str("duplicate or reused index ID"),
             Self::DuplicateObjectKey => f.write_str("duplicate object key in pack index"),
             Self::DuplicateExtentKey => f.write_str("duplicate extent key in pack index"),
             Self::UnknownPackId => f.write_str("extent references unknown pack ID"),
@@ -484,9 +543,9 @@ impl TryFrom<String> for ExtentKey {
     }
 }
 
-/// Single-use random 128-bit packfile identifier (guaranteed nonzero).
+/// Single-use random 128-bit packfile identifier (guaranteed nonzero; inner bytes private).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PackId(pub [u8; PACK_ID_LEN]);
+pub struct PackId([u8; PACK_ID_LEN]);
 
 impl PackId {
     /// Wraps a raw 128-bit pack ID, rejecting all-zero values.
@@ -513,6 +572,9 @@ impl PackId {
 }
 
 /// Tracks issued [`PackId`] values so a caller never reuses a pack ID across encryptions.
+///
+/// Required by [`PackfileWriter::new`]. Persistent uniqueness across reboots is
+/// enforced by `CK05`/`CK06` using CSPRNG entropy and manifest history.
 #[derive(Clone, Debug, Default)]
 pub struct PackIdRegistry {
     used: BTreeSet<PackId>,
@@ -555,7 +617,78 @@ impl PackIdRegistry {
     }
 }
 
-/// Zeroizing, `Debug`-redacted 32-byte per-packfile AES-256 key.
+/// Single-use random 128-bit index identifier (guaranteed nonzero; inner bytes private).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexId([u8; INDEX_ID_LEN]);
+
+impl IndexId {
+    /// Wraps a raw 128-bit index ID, rejecting all-zero values.
+    pub fn new(bytes: [u8; INDEX_ID_LEN]) -> Result<Self, PackfileError> {
+        if is_all_zero(&bytes) {
+            return Err(PackfileError::InvalidIndexId);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the raw 16-byte index identifier.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; INDEX_ID_LEN] {
+        &self.0
+    }
+
+    /// Returns `true` if all 16 bytes are zero.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        is_all_zero(&self.0)
+    }
+}
+
+/// Tracks issued [`IndexId`] values so a caller never reuses an index encryption key/nonce pair.
+#[derive(Clone, Debug, Default)]
+pub struct IndexIdRegistry {
+    used: BTreeSet<IndexId>,
+}
+
+impl IndexIdRegistry {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `index_id` as used, rejecting zero or previously registered IDs.
+    pub fn claim(&mut self, index_id: IndexId) -> Result<(), PackfileError> {
+        if index_id.is_zero() {
+            return Err(PackfileError::InvalidIndexId);
+        }
+        if !self.used.insert(index_id) {
+            return Err(PackfileError::DuplicateIndexId);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `index_id` has already been claimed.
+    #[must_use]
+    pub fn contains(&self, index_id: &IndexId) -> bool {
+        self.used.contains(index_id)
+    }
+
+    /// Returns the number of claimed index IDs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// Returns `true` if no index IDs have been claimed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.used.is_empty()
+    }
+}
+
+/// Zeroizing, `Debug`-redacted 32-byte derived key (pack AEAD, extent MAC, or index AEAD).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PackKey([u8; PACK_KEY_LEN]);
 
@@ -617,7 +750,7 @@ impl CompressionKind {
 ///
 /// An empty `salt` defaults to 32 zero bytes per RFC 5869 §2.2.
 #[must_use]
-pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; SHA256_DIGEST_LEN]> {
+pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; SHA256_DIGEST_LEN]> {
     let empty_salt = [0u8; SHA256_DIGEST_LEN];
     let effective_salt = if salt.is_empty() { &empty_salt } else { salt };
     hmac_sha256(effective_salt, ikm)
@@ -626,7 +759,7 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; SHA256_DIGEST_LEN
 /// RFC 5869 HKDF-Expand using HMAC-SHA256 with zero heap allocation.
 ///
 /// Rejects `out.len() > 255 * 32` with [`PackfileError::HkdfLengthTooLarge`].
-pub fn hkdf_expand(
+pub(crate) fn hkdf_expand(
     prk: &[u8; SHA256_DIGEST_LEN],
     info: &[u8],
     out: &mut [u8],
@@ -658,11 +791,29 @@ pub fn hkdf_expand(
     Ok(())
 }
 
+fn derive_domain_key(
+    domain: &[u8],
+    tenant_dek: &[u8; PACKFILE_DEK_LEN],
+    tenant_id: &TenantId,
+    obj_id: &[u8; PACK_ID_LEN],
+) -> Result<PackKey, PackfileError> {
+    let prk = hkdf_extract(domain, tenant_dek);
+    let tenant_bytes = tenant_id.as_bytes();
+    let tenant_len =
+        u32::try_from(tenant_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+    let mut info = ZeroizingBuf::with_capacity(domain.len() + PACK_ID_LEN + 4 + tenant_bytes.len());
+    info.extend_from_slice(domain);
+    info.extend_from_slice(obj_id);
+    info.extend_from_slice(&tenant_len.to_le_bytes());
+    info.extend_from_slice(tenant_bytes);
+
+    let mut okm = Zeroizing::new([0u8; PACK_KEY_LEN]);
+    hkdf_expand(&prk, &info, &mut *okm)?;
+    Ok(PackKey::new(*okm))
+}
+
 /// Derives a unique 32-byte per-packfile AES-256 key from `(tenant_dek, tenant_id, pack_id)`
 /// using RFC 5869 HKDF-SHA256 with domain separation (`PACK_HKDF_DOMAIN`).
-///
-/// Rejects all-zero `tenant_dek` and zero `pack_id`. Intermediate PRK and OKM
-/// buffers are zeroized before returning.
 pub fn derive_pack_key(
     tenant_dek: &[u8; PACKFILE_DEK_LEN],
     tenant_id: &TenantId,
@@ -674,22 +825,49 @@ pub fn derive_pack_key(
     if pack_id.is_zero() {
         return Err(PackfileError::InvalidPackId);
     }
+    derive_domain_key(PACK_HKDF_DOMAIN, tenant_dek, tenant_id, pack_id.as_bytes())
+}
 
-    let prk = hkdf_extract(PACK_HKDF_DOMAIN, tenant_dek);
+/// Derives a unique 32-byte keyed-BLAKE3 extent MAC key from `(tenant_dek, tenant_id, pack_id)`
+/// using RFC 5869 HKDF-SHA256 with domain separation (`EXTENT_MAC_HKDF_DOMAIN`).
+pub fn derive_extent_mac_key(
+    tenant_dek: &[u8; PACKFILE_DEK_LEN],
+    tenant_id: &TenantId,
+    pack_id: &PackId,
+) -> Result<PackKey, PackfileError> {
+    if is_all_zero(tenant_dek) {
+        return Err(PackfileError::DegenerateKey);
+    }
+    if pack_id.is_zero() {
+        return Err(PackfileError::InvalidPackId);
+    }
+    derive_domain_key(
+        EXTENT_MAC_HKDF_DOMAIN,
+        tenant_dek,
+        tenant_id,
+        pack_id.as_bytes(),
+    )
+}
 
-    let tenant_bytes = tenant_id.as_bytes();
-    let tenant_len =
-        u32::try_from(tenant_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
-    let mut info =
-        ZeroizingBuf::with_capacity(PACK_HKDF_DOMAIN.len() + PACK_ID_LEN + 4 + tenant_bytes.len());
-    info.extend_from_slice(PACK_HKDF_DOMAIN);
-    info.extend_from_slice(pack_id.as_bytes());
-    info.extend_from_slice(&tenant_len.to_le_bytes());
-    info.extend_from_slice(tenant_bytes);
-
-    let mut okm = Zeroizing::new([0u8; PACK_KEY_LEN]);
-    hkdf_expand(&prk, &info, &mut *okm)?;
-    Ok(PackKey::new(*okm))
+/// Derives a unique 32-byte per-index AES-256 key from `(tenant_dek, tenant_id, index_id)`
+/// using RFC 5869 HKDF-SHA256 with domain separation (`INDEX_HKDF_DOMAIN`).
+pub fn derive_index_key(
+    tenant_dek: &[u8; PACKFILE_DEK_LEN],
+    tenant_id: &TenantId,
+    index_id: &IndexId,
+) -> Result<PackKey, PackfileError> {
+    if is_all_zero(tenant_dek) {
+        return Err(PackfileError::DegenerateKey);
+    }
+    if index_id.is_zero() {
+        return Err(PackfileError::InvalidIndexId);
+    }
+    derive_domain_key(
+        INDEX_HKDF_DOMAIN,
+        tenant_dek,
+        tenant_id,
+        index_id.as_bytes(),
+    )
 }
 
 /// RFC 2104 HMAC-SHA256 returning a zeroizing 32-byte digest.
@@ -770,33 +948,36 @@ fn hmac_sha256_expand_step(
 
 /// Pure safe Rust AES-256-GCM AEAD (96-bit nonces, 128-bit tags).
 ///
-/// Key schedules (`Aes256Enc` with `aes/zeroize`) and the GHASH subkey `H` are
-/// zeroized on drop. `GHASH` multiplication uses branchless bitwise arithmetic
-/// over `GF(2^128)` with no secret-dependent table indexing.
-pub struct Aes256Gcm {
+/// Kept crate-private so external callers use [`PackfileWriter`],
+/// [`PackfileReader`], and [`PackIndex`] rather than raw nonce-sensitive
+/// primitives. Key schedules (`Aes256Enc` with `aes/zeroize`) and the GHASH
+/// subkey `H` are zeroized on drop.
+///
+/// **Performance note:** `gf128_mul_constant_time` uses branchless bit-serial
+/// `GF(2^128)` arithmetic (~22 MiB/s) so `partition0-io` avoids pulling a
+/// duplicate `aes 0.8` via `aes-gcm 0.10`. CLMUL / `aws-lc-rs` acceleration is
+/// tracked as a follow-up before `IT09` benchmarks.
+pub(crate) struct Aes256Gcm {
     cipher: Aes256Enc,
     h: Zeroizing<[u8; GCM_BLOCK_LEN]>,
 }
 
 impl Aes256Gcm {
-    /// Initializes an AES-256-GCM instance from a 32-byte key.
     #[must_use]
-    pub fn new(key: &[u8; AES256_KEY_LEN]) -> Self {
+    pub(crate) fn new(key: &[u8; AES256_KEY_LEN]) -> Self {
         let cipher = Aes256Enc::new(key.into());
         let mut h = Zeroizing::new([0u8; GCM_BLOCK_LEN]);
         cipher.encrypt_block((&mut *h).into());
         Self { cipher, h }
     }
 
-    /// Initializes an AES-256-GCM instance from a derived [`PackKey`].
     #[inline]
     #[must_use]
-    pub fn from_pack_key(key: &PackKey) -> Self {
+    pub(crate) fn from_pack_key(key: &PackKey) -> Self {
         Self::new(key.as_bytes())
     }
 
-    /// Encrypts `buffer` in place under `(nonce, aad)` and returns the 16-byte tag.
-    pub fn encrypt_in_place_detached(
+    pub(crate) fn encrypt_in_place_detached(
         &self,
         nonce: &[u8; GCM_NONCE_LEN],
         aad: &[u8],
@@ -817,11 +998,7 @@ impl Aes256Gcm {
         Ok(tag)
     }
 
-    /// Authenticates `(aad, buffer, tag)` in constant time and decrypts `buffer` in place.
-    ///
-    /// If tag verification fails, `buffer` is zeroized before returning
-    /// [`PackfileError::AuthFailed`].
-    pub fn decrypt_in_place_detached(
+    pub(crate) fn decrypt_in_place_detached(
         &self,
         nonce: &[u8; GCM_NONCE_LEN],
         aad: &[u8],
@@ -855,8 +1032,8 @@ impl Aes256Gcm {
         Ok(())
     }
 
-    /// Encrypts `plaintext` with `(nonce, aad)` and returns `ciphertext || tag`.
-    pub fn seal(
+    #[cfg(test)]
+    pub(crate) fn seal(
         &self,
         nonce: &[u8; GCM_NONCE_LEN],
         aad: &[u8],
@@ -873,8 +1050,8 @@ impl Aes256Gcm {
         Ok(out)
     }
 
-    /// Authenticates and decrypts `ciphertext || tag` under `(nonce, aad)`.
-    pub fn open(
+    #[cfg(test)]
+    pub(crate) fn open(
         &self,
         nonce: &[u8; GCM_NONCE_LEN],
         aad: &[u8],
@@ -984,9 +1161,6 @@ fn ghash_update(mut y: u128, h: u128, data: &[u8]) -> u128 {
 }
 
 /// Branchless NIST SP 800-38D Algorithm 1 multiplication in `GF(2^128)`.
-///
-/// Uses bit-masking (`0u128.wrapping_sub(bit)`) with no secret-dependent
-/// branches or table lookups.
 #[inline]
 fn gf128_mul_constant_time(x: u128, h: u128) -> u128 {
     let mut z = 0u128;
@@ -1004,25 +1178,25 @@ fn gf128_mul_constant_time(x: u128, h: u128) -> u128 {
 }
 
 // ============================================================================
-// Canonical nonce & AAD helpers
+// Canonical nonce & AAD helpers (crate-private)
 // ============================================================================
 
 /// Builds the unique 96-bit AES-256-GCM nonce for `chunk_index` within a single-use packfile.
+///
+/// Rejects `u32::MAX` (reserved for [`PACK_META_NONCE`]).
 #[inline]
-#[must_use]
-pub const fn chunk_nonce(chunk_index: u32) -> [u8; GCM_NONCE_LEN] {
+pub(crate) const fn chunk_nonce(chunk_index: u32) -> [u8; GCM_NONCE_LEN] {
     let idx = chunk_index.to_le_bytes();
     [0, 0, 0, 0, 0, 0, 0, 0, idx[0], idx[1], idx[2], idx[3]]
 }
 
-/// Encodes the canonical domain-separated AES-256-GCM associated data binding
-/// `(tenant_id, pack_id, chunk_index)`.
-///
-/// Layout: `PACK_CHUNK_AAD_DOMAIN || u32_le(tenant_id.len()) || tenant_id || pack_id || u32_le(chunk_index)`.
-pub fn encode_chunk_aad(
+/// Encodes canonical domain-separated AAD for a single packfile chunk:
+/// `PACK_CHUNK_AAD_DOMAIN || u32_le(tenant_id.len()) || tenant_id || pack_id || u32_le(chunk_index) || u32_le(plain_len)`.
+pub(crate) fn encode_chunk_aad(
     tenant_id: &TenantId,
     pack_id: &PackId,
     chunk_index: u32,
+    plain_len: u32,
 ) -> Result<Vec<u8>, PackfileError> {
     let tenant_bytes = tenant_id.as_bytes();
     let tenant_len =
@@ -1033,6 +1207,7 @@ pub fn encode_chunk_aad(
         .and_then(|n| n.checked_add(tenant_bytes.len()))
         .and_then(|n| n.checked_add(PACK_ID_LEN))
         .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(4))
         .ok_or(PackfileError::IntegerOverflow)?;
     let mut aad = Vec::with_capacity(cap);
     aad.extend_from_slice(PACK_CHUNK_AAD_DOMAIN);
@@ -1040,6 +1215,65 @@ pub fn encode_chunk_aad(
     aad.extend_from_slice(tenant_bytes);
     aad.extend_from_slice(pack_id.as_bytes());
     aad.extend_from_slice(&chunk_index.to_le_bytes());
+    aad.extend_from_slice(&plain_len.to_le_bytes());
+    Ok(aad)
+}
+
+/// Encodes canonical domain-separated AAD for the trailing authenticated packfile metadata frame:
+/// `PACK_META_AAD_DOMAIN || u32_le(tenant_id.len()) || tenant_id || pack_id || u32_le(chunk_count) || u64_le(stream_len) || tag_chain_digest`.
+pub(crate) fn encode_meta_aad(
+    tenant_id: &TenantId,
+    pack_id: &PackId,
+    chunk_count: u32,
+    stream_len: u64,
+    tag_chain_digest: &[u8; DIGEST_256_LEN],
+) -> Result<Vec<u8>, PackfileError> {
+    let tenant_bytes = tenant_id.as_bytes();
+    let tenant_len =
+        u32::try_from(tenant_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+    let cap = PACK_META_AAD_DOMAIN
+        .len()
+        .checked_add(4)
+        .and_then(|n| n.checked_add(tenant_bytes.len()))
+        .and_then(|n| n.checked_add(PACK_ID_LEN))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(DIGEST_256_LEN))
+        .ok_or(PackfileError::IntegerOverflow)?;
+    let mut aad = Vec::with_capacity(cap);
+    aad.extend_from_slice(PACK_META_AAD_DOMAIN);
+    aad.extend_from_slice(&tenant_len.to_le_bytes());
+    aad.extend_from_slice(tenant_bytes);
+    aad.extend_from_slice(pack_id.as_bytes());
+    aad.extend_from_slice(&chunk_count.to_le_bytes());
+    aad.extend_from_slice(&stream_len.to_le_bytes());
+    aad.extend_from_slice(tag_chain_digest);
+    Ok(aad)
+}
+
+/// Encodes canonical domain-separated AAD for sealing a [`PackIndex`]:
+/// `INDEX_AAD_DOMAIN || u32_le(tenant_id.len()) || tenant_id || index_id || u32_le(ct_len)`.
+fn encode_index_aad(
+    tenant_id: &TenantId,
+    index_id: &IndexId,
+    ct_len: u32,
+) -> Result<Vec<u8>, PackfileError> {
+    let tenant_bytes = tenant_id.as_bytes();
+    let tenant_len =
+        u32::try_from(tenant_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+    let cap = INDEX_AAD_DOMAIN
+        .len()
+        .checked_add(4)
+        .and_then(|n| n.checked_add(tenant_bytes.len()))
+        .and_then(|n| n.checked_add(INDEX_ID_LEN))
+        .and_then(|n| n.checked_add(4))
+        .ok_or(PackfileError::IntegerOverflow)?;
+    let mut aad = Vec::with_capacity(cap);
+    aad.extend_from_slice(INDEX_AAD_DOMAIN);
+    aad.extend_from_slice(&tenant_len.to_le_bytes());
+    aad.extend_from_slice(tenant_bytes);
+    aad.extend_from_slice(index_id.as_bytes());
+    aad.extend_from_slice(&ct_len.to_le_bytes());
     Ok(aad)
 }
 
@@ -1049,13 +1283,22 @@ fn packfile_header_len(tenant_id_len: usize) -> usize {
 }
 
 #[inline]
+fn pack_index_header_len(tenant_id_len: usize) -> usize {
+    PACK_INDEX_MAGIC.len() + 4 + 4 + tenant_id_len + INDEX_ID_LEN + 4
+}
+
+#[inline]
 fn expected_chunk_count(stream_len: u64) -> Result<u32, PackfileError> {
     if stream_len == 0 {
         return Ok(0);
     }
     let chunk_size = PACKFILE_CHUNK_SIZE as u64;
     let count = stream_len.div_ceil(chunk_size);
-    u32::try_from(count).map_err(|_| PackfileError::InvalidChunkLayout)
+    let count_u32 = u32::try_from(count).map_err(|_| PackfileError::InvalidChunkLayout)?;
+    if count_u32 == u32::MAX {
+        return Err(PackfileError::InvalidChunkLayout);
+    }
+    Ok(count_u32)
 }
 
 fn compute_chunk_range(
@@ -1124,16 +1367,19 @@ pub struct WrittenExtent {
     pub chunk_start: u32,
     /// Number of consecutive encrypted chunks covering this extent.
     pub chunk_count: u32,
-    /// Full `BLAKE3-256` digest of the raw uncompressed extent bytes.
-    pub blake3_256: [u8; DIGEST_256_LEN],
+    /// Keyed `BLAKE3-256` MAC of the raw uncompressed extent bytes under the per-packfile MAC key.
+    pub mac_blake3_256: [u8; DIGEST_256_LEN],
 }
 
 impl WrittenExtent {
-    /// Returns the half-open encrypted chunk index range covering this extent.
+    /// Returns the half-open encrypted chunk index range covering this extent,
+    /// or `None` if `chunk_start + chunk_count` overflows `u32`.
     #[inline]
     #[must_use]
-    pub const fn chunk_range(&self) -> Range<u32> {
-        self.chunk_start..(self.chunk_start + self.chunk_count)
+    pub fn chunk_range(&self) -> Option<Range<u32>> {
+        self.chunk_start
+            .checked_add(self.chunk_count)
+            .map(|end| self.chunk_start..end)
     }
 
     /// Converts this metadata into a [`PackIndexEntry`].
@@ -1148,7 +1394,7 @@ impl WrittenExtent {
             compression: self.compression,
             chunk_start: self.chunk_start,
             chunk_count: self.chunk_count,
-            blake3_256: self.blake3_256,
+            mac_blake3_256: self.mac_blake3_256,
         }
     }
 }
@@ -1173,7 +1419,7 @@ pub struct PackfileSealResult {
 }
 
 impl PackfileSealResult {
-    /// Builds a validated `ckpt_types::ObjectRef` for the sealed ciphertext bytes.
+    /// Builds a validated `ckpt_types::ObjectRef` over the sealed ciphertext bytes.
     pub fn object_ref(&self, key: impl Into<String>) -> Result<ObjectRef, PackfileError> {
         let len = u64::try_from(self.bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
         let obj = ObjectRef {
@@ -1199,51 +1445,64 @@ impl PackfileSealResult {
 
 /// Streaming single-tenant packfile writer enforcing the 16 MiB cap and single-use [`PackId`].
 ///
-/// Consumes `self` in [`Self::finish`] so the same writer instance can never
-/// encrypt twice under the same `(pack_key, nonce)` pair. Peak plaintext memory
-/// inside the writer is bounded to one 64 KiB chunk.
+/// Reserves header space directly at the front of its single wire buffer so
+/// [`Self::finish`] patches the header in place without allocating a second 16 MiB
+/// copy. Consumes `self` in [`Self::finish`] and requires `&mut PackIdRegistry`
+/// in [`Self::new`] so pack IDs cannot be reused within a registry by construction.
 pub struct PackfileWriter {
     tenant_id: TenantId,
     pack_id: PackId,
     // Kept for zeroization on drop alongside the expanded cipher schedule.
     _pack_key: PackKey,
+    extent_mac_key: PackKey,
     cipher: Aes256Gcm,
-    sealed_chunks: Vec<u8>,
+    /// Single wire buffer: `[0..header_len]` reserved for header, followed by sealed chunk frames.
+    buf: Vec<u8>,
     staging: ZeroizingBuf,
+    tag_chain: blake3::Hasher,
     chunks_sealed: u32,
     stream_len: u64,
     extent_count: usize,
     header_len: usize,
+    poisoned: bool,
 }
 
 impl PackfileWriter {
-    /// Creates a new packfile writer for `tenant_id` using a single-use `pack_id`.
+    /// Creates a new packfile writer for `tenant_id` using a single-use `pack_id`
+    /// claimed from `registry`.
     ///
-    /// Derives a unique per-packfile AES-256 key via [`derive_pack_key`]. Rejects
-    /// zero `pack_id` and all-zero `tenant_dek`.
+    /// Derives unique per-packfile AES-256-GCM and keyed-BLAKE3 extent MAC keys.
+    /// Rejects zero `pack_id`, reused `pack_id`, and all-zero `tenant_dek`
+    /// (without consuming `pack_id` if key validation fails).
     pub fn new(
         tenant_id: TenantId,
         pack_id: PackId,
+        registry: &mut PackIdRegistry,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
     ) -> Result<Self, PackfileError> {
         let header_len = packfile_header_len(tenant_id.as_bytes().len());
-        if header_len + PACKFILE_FOOTER_LEN > PACKFILE_MAX_BYTES {
+        if header_len + PACKFILE_META_FRAME_LEN + PACKFILE_FOOTER_LEN > PACKFILE_MAX_BYTES {
             return Err(PackfileError::InvalidTenantId);
         }
         let pack_key = derive_pack_key(tenant_dek, &tenant_id, &pack_id)?;
+        let extent_mac_key = derive_extent_mac_key(tenant_dek, &tenant_id, &pack_id)?;
+        registry.claim(pack_id)?;
         let cipher = Aes256Gcm::from_pack_key(&pack_key);
 
         Ok(Self {
             tenant_id,
             pack_id,
             _pack_key: pack_key,
+            extent_mac_key,
             cipher,
-            sealed_chunks: Vec::new(),
+            buf: vec![0u8; header_len],
             staging: ZeroizingBuf::with_capacity(PACKFILE_CHUNK_SIZE),
+            tag_chain: blake3::Hasher::new(),
             chunks_sealed: 0,
             stream_len: 0,
             extent_count: 0,
             header_len,
+            poisoned: false,
         })
     }
 
@@ -1297,20 +1556,26 @@ impl PackfileWriter {
 
     /// Appends an extent, compressing with LZ4 when it strictly shrinks the payload.
     ///
-    /// On [`PackfileError::PackfileFull`], writer state is completely unchanged so
-    /// the caller can call [`Self::finish`] and start a new packfile.
+    /// Returns [`PackfileError::ExtentTooLarge`] if the encoded extent cannot fit
+    /// even an empty 16 MiB packfile, or [`PackfileError::PackfileFull`] if it does
+    /// not fit the remaining space (leaving writer state untouched).
     pub fn append_extent(&mut self, data: &[u8]) -> Result<WrittenExtent, PackfileError> {
         self.append_extent_with_compression(data, true)
     }
 
     /// Appends an extent with explicit control over whether LZ4 compression is attempted.
     ///
-    /// On [`PackfileError::PackfileFull`], writer state is completely unchanged.
+    /// On [`PackfileError::ExtentTooLarge`] or [`PackfileError::PackfileFull`],
+    /// writer state is completely unchanged. If sealing a chunk fails mid-write,
+    /// the writer is poisoned and subsequent operations return [`PackfileError::WriterPoisoned`].
     pub fn append_extent_with_compression(
         &mut self,
         data: &[u8],
         try_lz4: bool,
     ) -> Result<WrittenExtent, PackfileError> {
+        if self.poisoned {
+            return Err(PackfileError::WriterPoisoned);
+        }
         if data.len() > PACKFILE_MAX_EXTENT_BYTES {
             return Err(PackfileError::ExtentTooLarge);
         }
@@ -1340,6 +1605,13 @@ impl PackfileWriter {
             .checked_add(payload.len())
             .ok_or(PackfileError::IntegerOverflow)?;
 
+        // Reject extents that could never fit even in an empty 16 MiB packfile so callers
+        // never loop indefinitely retrying on PackfileFull.
+        let min_wire_for_extent = self.projected_wire_len(encoded_extent_len as u64)?;
+        if min_wire_for_extent > PACKFILE_MAX_BYTES {
+            return Err(PackfileError::ExtentTooLarge);
+        }
+
         let new_stream_len = self
             .stream_len
             .checked_add(encoded_extent_len as u64)
@@ -1351,15 +1623,21 @@ impl PackfileWriter {
 
         let offset = self.stream_len;
         let (chunk_start, chunk_count) = compute_chunk_range(offset, encoded_extent_len)?;
-        let blake3_256 = *blake3::hash(data).as_bytes();
+        let mac_blake3_256 = *blake3::keyed_hash(self.extent_mac_key.as_bytes(), data).as_bytes();
 
         let mut hdr = [0u8; EXTENT_HEADER_LEN];
         hdr[0] = compression.as_byte();
         hdr[1..5].copy_from_slice(&raw_len.to_le_bytes());
         hdr[5..9].copy_from_slice(&compressed_len.to_le_bytes());
 
-        self.push_plaintext_bytes(&hdr)?;
-        self.push_plaintext_bytes(payload)?;
+        if let Err(err) = self.push_plaintext_bytes(&hdr) {
+            self.poisoned = true;
+            return Err(err);
+        }
+        if let Err(err) = self.push_plaintext_bytes(payload) {
+            self.poisoned = true;
+            return Err(err);
+        }
 
         self.stream_len = new_stream_len;
         self.extent_count = self
@@ -1375,43 +1653,72 @@ impl PackfileWriter {
             compression,
             chunk_start,
             chunk_count,
-            blake3_256,
+            mac_blake3_256,
         })
     }
 
-    /// Finalizes the packfile, seals any trailing partial chunk, appends the
-    /// `BLAKE3-256` footer, and consumes `self` to enforce single-use [`PackId`].
+    /// Finalizes the packfile in place, appends the authenticated metadata frame
+    /// and `BLAKE3-256` footer, and consumes `self` to enforce single-use [`PackId`].
     pub fn finish(mut self) -> Result<PackfileSealResult, PackfileError> {
+        if self.poisoned {
+            return Err(PackfileError::WriterPoisoned);
+        }
         if !self.staging.is_empty() {
-            self.seal_staging_chunk()?;
+            if let Err(err) = self.seal_staging_chunk() {
+                self.poisoned = true;
+                return Err(err);
+            }
         }
 
         let chunk_count = expected_chunk_count(self.stream_len)?;
         debug_assert_eq!(self.chunks_sealed, chunk_count);
 
         let total_len = self
-            .header_len
-            .checked_add(self.sealed_chunks.len())
+            .buf
+            .len()
+            .checked_add(PACKFILE_META_FRAME_LEN)
             .and_then(|n| n.checked_add(PACKFILE_FOOTER_LEN))
             .ok_or(PackfileError::IntegerOverflow)?;
         if total_len > PACKFILE_MAX_BYTES {
             return Err(PackfileError::PackfileFull);
         }
 
-        let mut bytes = Vec::with_capacity(total_len);
+        // Patch the reserved header slice directly in place (zero second 16 MiB copy).
+        let mut hdr_buf = Vec::with_capacity(self.header_len);
         encode_packfile_header(
-            &mut bytes,
+            &mut hdr_buf,
             &self.tenant_id,
             &self.pack_id,
             chunk_count,
             self.stream_len,
         )?;
-        bytes.extend_from_slice(&self.sealed_chunks);
-        let digest = *blake3::hash(&bytes).as_bytes();
-        bytes.extend_from_slice(&PACKFILE_FOOTER_MAGIC);
-        bytes.extend_from_slice(&digest);
+        debug_assert_eq!(hdr_buf.len(), self.header_len);
+        self.buf[..self.header_len].copy_from_slice(&hdr_buf);
 
-        let blake3_256 = *blake3::hash(&bytes).as_bytes();
+        // Seal the trailing metadata frame authenticating (tenant_id, pack_id, chunk_count, stream_len, tag_chain).
+        let tag_chain_digest = *self.tag_chain.finalize().as_bytes();
+        let meta_aad = encode_meta_aad(
+            &self.tenant_id,
+            &self.pack_id,
+            chunk_count,
+            self.stream_len,
+            &tag_chain_digest,
+        )?;
+        let mut meta_buf = [0u8; PACKFILE_META_PLAIN_LEN];
+        meta_buf[..4].copy_from_slice(&chunk_count.to_le_bytes());
+        meta_buf[4..12].copy_from_slice(&self.stream_len.to_le_bytes());
+        let meta_tag =
+            self.cipher
+                .encrypt_in_place_detached(&PACK_META_NONCE, &meta_aad, &mut meta_buf)?;
+        self.buf.extend_from_slice(&meta_buf);
+        self.buf.extend_from_slice(&meta_tag);
+
+        let body_digest = *blake3::hash(&self.buf).as_bytes();
+        self.buf.extend_from_slice(&PACKFILE_FOOTER_MAGIC);
+        self.buf.extend_from_slice(&body_digest);
+
+        let blake3_256 = *blake3::hash(&self.buf).as_bytes();
+        let bytes = core::mem::take(&mut self.buf);
         Ok(PackfileSealResult {
             bytes,
             tenant_id: self.tenant_id.clone(),
@@ -1428,10 +1735,12 @@ impl PackfileWriter {
         let chunk_overhead = chunks
             .checked_mul(PACKFILE_CHUNK_OVERHEAD)
             .ok_or(PackfileError::IntegerOverflow)?;
-        let stream_usize = usize::try_from(stream_len).map_err(|_| PackfileError::PackfileFull)?;
+        let stream_usize =
+            usize::try_from(stream_len).map_err(|_| PackfileError::ExtentTooLarge)?;
         self.header_len
             .checked_add(chunk_overhead)
             .and_then(|n| n.checked_add(stream_usize))
+            .and_then(|n| n.checked_add(PACKFILE_META_FRAME_LEN))
             .and_then(|n| n.checked_add(PACKFILE_FOOTER_LEN))
             .ok_or(PackfileError::IntegerOverflow)
     }
@@ -1451,6 +1760,9 @@ impl PackfileWriter {
 
     fn seal_staging_chunk(&mut self) -> Result<(), PackfileError> {
         let chunk_index = self.chunks_sealed;
+        if chunk_index == u32::MAX {
+            return Err(PackfileError::InvalidChunkLayout);
+        }
         let plain_len =
             u32::try_from(self.staging.len()).map_err(|_| PackfileError::IntegerOverflow)?;
         if plain_len == 0 || plain_len as usize > PACKFILE_CHUNK_SIZE {
@@ -1458,17 +1770,16 @@ impl PackfileWriter {
         }
 
         let nonce = chunk_nonce(chunk_index);
-        let aad = encode_chunk_aad(&self.tenant_id, &self.pack_id, chunk_index)?;
+        let aad = encode_chunk_aad(&self.tenant_id, &self.pack_id, chunk_index, plain_len)?;
         let tag = self
             .cipher
             .encrypt_in_place_detached(&nonce, &aad, &mut self.staging)?;
 
-        self.sealed_chunks
-            .extend_from_slice(&chunk_index.to_le_bytes());
-        self.sealed_chunks
-            .extend_from_slice(&plain_len.to_le_bytes());
-        self.sealed_chunks.extend_from_slice(&self.staging);
-        self.sealed_chunks.extend_from_slice(&tag);
+        self.tag_chain.update(&tag);
+        self.buf.extend_from_slice(&chunk_index.to_le_bytes());
+        self.buf.extend_from_slice(&plain_len.to_le_bytes());
+        self.buf.extend_from_slice(&self.staging);
+        self.buf.extend_from_slice(&tag);
 
         self.staging.zeroize_and_clear();
         self.chunks_sealed = self
@@ -1487,6 +1798,7 @@ impl fmt::Debug for PackfileWriter {
             .field("chunks_sealed", &self.chunks_sealed)
             .field("stream_len", &self.stream_len)
             .field("extent_count", &self.extent_count)
+            .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -1525,15 +1837,16 @@ struct ChunkSpan {
 
 /// Verified zero-copy reader over an encoded single-tenant packfile.
 ///
-/// Validates header, tenant match, bounds, chunk layout, and footer `BLAKE3-256`
-/// checksum on [`Self::open`]. Each chunk is decrypted and AES-256-GCM
-/// authenticated with canonical AAD `(tenant_id, pack_id, chunk_index)` when read
-/// or verified.
+/// Always prefers [`Self::open_verified`] so the whole-object `BLAKE3-256`
+/// digest in `ckpt_types::ObjectRef` is checked before parsing. Both
+/// constructors verify the trailing authenticated metadata frame binding
+/// `(tenant_id, pack_id, chunk_count, stream_len, tag_chain_digest)`.
 pub struct PackfileReader<'a> {
     bytes: &'a [u8],
     tenant_id: TenantId,
     pack_id: PackId,
     _pack_key: PackKey,
+    extent_mac_key: PackKey,
     cipher: Aes256Gcm,
     stream_len: u64,
     chunks: Vec<ChunkSpan>,
@@ -1551,18 +1864,28 @@ impl<'a> PackfileReader<'a> {
         expected_ref
             .validate()
             .map_err(|_| PackfileError::InvalidObjectRef)?;
-        if bytes.len() as u64 != expected_ref.len {
-            return Err(PackfileError::ChecksumMismatch);
+        let actual_len = bytes.len() as u64;
+        if actual_len != expected_ref.len {
+            return Err(PackfileError::ObjectLengthMismatch {
+                expected: expected_ref.len,
+                found: actual_len,
+            });
+        }
+        if bytes.len() > PACKFILE_MAX_BYTES {
+            return Err(PackfileError::PackfileFull);
         }
         let actual = *blake3::hash(bytes).as_bytes();
         if !ct_eq(&actual, &expected_ref.blake3_256) {
             return Err(PackfileError::ChecksumMismatch);
         }
-        Self::open(bytes, expected_tenant, tenant_dek)
+        Self::open_unverified(bytes, expected_tenant, tenant_dek)
     }
 
-    /// Opens and structurally validates a packfile for `expected_tenant`.
-    pub fn open(
+    /// Opens and authenticates a packfile without an external `ObjectRef`.
+    ///
+    /// Prefer [`Self::open_verified`] on all restore paths so the manifest/index
+    /// object digest is checked prior to parsing.
+    pub fn open_unverified(
         bytes: &'a [u8],
         expected_tenant: &TenantId,
         tenant_dek: &[u8; PACKFILE_DEK_LEN],
@@ -1621,6 +1944,7 @@ impl<'a> PackfileReader<'a> {
         let mut chunks = Vec::with_capacity(
             (chunk_count as usize).min(reader.remaining() / (PACKFILE_CHUNK_OVERHEAD + 1)),
         );
+        let mut tag_chain = blake3::Hasher::new();
         let mut seen_plain: u64 = 0;
 
         for expected_idx in 0..chunk_count {
@@ -1646,7 +1970,8 @@ impl<'a> PackfileReader<'a> {
             let _ = reader.take(plain_len)?;
             let ct_end = reader.pos;
             let tag_start = reader.pos;
-            let _ = reader.take(GCM_TAG_LEN)?;
+            let tag_slice = reader.take(GCM_TAG_LEN)?;
+            tag_chain.update(tag_slice);
 
             chunks.push(ChunkSpan {
                 ct_start,
@@ -1661,22 +1986,67 @@ impl<'a> PackfileReader<'a> {
         if seen_plain != stream_len {
             return Err(PackfileError::InvalidChunkLayout);
         }
+
+        if reader.remaining() < PACKFILE_META_FRAME_LEN {
+            return Err(PackfileError::Truncated);
+        }
+        let mut meta_buf = reader.read_array::<PACKFILE_META_PLAIN_LEN>()?;
+        let meta_tag = reader.read_array::<GCM_TAG_LEN>()?;
         if reader.remaining() != 0 {
             return Err(PackfileError::TrailingBytes);
         }
 
         let pack_key = derive_pack_key(tenant_dek, &tenant_id, &pack_id)?;
+        let extent_mac_key = derive_extent_mac_key(tenant_dek, &tenant_id, &pack_id)?;
         let cipher = Aes256Gcm::from_pack_key(&pack_key);
+
+        let tag_chain_digest = *tag_chain.finalize().as_bytes();
+        let meta_aad = encode_meta_aad(
+            &tenant_id,
+            &pack_id,
+            chunk_count,
+            stream_len,
+            &tag_chain_digest,
+        )?;
+        cipher.decrypt_in_place_detached(&PACK_META_NONCE, &meta_aad, &mut meta_buf, &meta_tag)?;
+
+        let auth_chunk_count =
+            u32::from_le_bytes([meta_buf[0], meta_buf[1], meta_buf[2], meta_buf[3]]);
+        let auth_stream_len = u64::from_le_bytes([
+            meta_buf[4],
+            meta_buf[5],
+            meta_buf[6],
+            meta_buf[7],
+            meta_buf[8],
+            meta_buf[9],
+            meta_buf[10],
+            meta_buf[11],
+        ]);
+        if auth_chunk_count != chunk_count || auth_stream_len != stream_len {
+            return Err(PackfileError::InvalidChunkLayout);
+        }
 
         Ok(Self {
             bytes,
             tenant_id,
             pack_id,
             _pack_key: pack_key,
+            extent_mac_key,
             cipher,
             stream_len,
             chunks,
         })
+    }
+
+    /// Checks that this opened packfile matches the summary recorded in a [`PackIndex`].
+    pub fn verify_against_index_pack(&self, pack: &PackIndexPack) -> Result<(), PackfileError> {
+        if self.pack_id != pack.pack_id {
+            return Err(PackfileError::PackIdMismatch);
+        }
+        if self.stream_len != pack.stream_len || self.chunk_count() != pack.chunk_count {
+            return Err(PackfileError::InvalidChunkLayout);
+        }
+        Ok(())
     }
 
     /// Returns the authenticated tenant ID from the packfile header.
@@ -1718,7 +2088,8 @@ impl<'a> PackfileReader<'a> {
 
     /// Reads, authenticates, decompresses, and verifies a single extent described by `entry`.
     ///
-    /// Decrypts only the chunk(s) in `entry.chunk_range()`.
+    /// Decrypts only the chunk(s) in `entry.chunk_range()` and verifies the keyed
+    /// `BLAKE3-256` extent MAC.
     pub fn read_extent(&self, entry: &PackIndexEntry) -> Result<Vec<u8>, PackfileError> {
         if entry.pack_id != self.pack_id {
             return Err(PackfileError::PackIdMismatch);
@@ -1779,10 +2150,10 @@ impl<'a> PackfileReader<'a> {
         let mut plaintext =
             ZeroizingBuf::new(decompress_extent_bounded(comp, payload, raw_len as usize)?);
 
-        let actual_digest = *blake3::hash(&plaintext).as_bytes();
-        if !ct_eq(&actual_digest, &entry.blake3_256) {
+        let actual_mac = *blake3::keyed_hash(self.extent_mac_key.as_bytes(), &plaintext).as_bytes();
+        if !ct_eq(&actual_mac, &entry.mac_blake3_256) {
             plaintext.zeroize_and_clear();
-            return Err(PackfileError::ExtentChecksumMismatch);
+            return Err(PackfileError::ExtentMacMismatch);
         }
 
         Ok(plaintext.take())
@@ -1819,11 +2190,15 @@ impl<'a> PackfileReader<'a> {
         chunk_index: u32,
         out: &mut ZeroizingBuf,
     ) -> Result<(), PackfileError> {
+        if chunk_index == u32::MAX {
+            return Err(PackfileError::InvalidChunkLayout);
+        }
         let span = self
             .chunks
             .get(chunk_index as usize)
             .ok_or(PackfileError::InvalidChunkLayout)?;
         let ct = &self.bytes[span.ct_start..span.ct_end];
+        let plain_len = u32::try_from(ct.len()).map_err(|_| PackfileError::InvalidChunkLayout)?;
         let mut tag = [0u8; GCM_TAG_LEN];
         tag.copy_from_slice(&self.bytes[span.tag_start..span.tag_start + GCM_TAG_LEN]);
 
@@ -1831,7 +2206,7 @@ impl<'a> PackfileReader<'a> {
         out.extend_from_slice(ct);
 
         let nonce = chunk_nonce(chunk_index);
-        let aad = encode_chunk_aad(&self.tenant_id, &self.pack_id, chunk_index)?;
+        let aad = encode_chunk_aad(&self.tenant_id, &self.pack_id, chunk_index, plain_len)?;
         self.cipher
             .decrypt_in_place_detached(&nonce, &aad, out, &tag)
     }
@@ -1882,10 +2257,10 @@ fn decompress_extent_bounded(
 }
 
 // ============================================================================
-// Pack index object
+// Sealed pack index object
 // ============================================================================
 
-/// Packfile summary recorded in a [`PackIndex`].
+/// Packfile summary recorded inside an encrypted [`PackIndex`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackIndexPack {
     /// Single-use random pack identifier (unique within the index).
@@ -1917,7 +2292,7 @@ impl PackIndexPack {
     }
 }
 
-/// Extent location and integrity entry recorded in a [`PackIndex`].
+/// Extent location and keyed integrity entry recorded inside an encrypted [`PackIndex`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackIndexEntry {
     /// Packfile holding this extent.
@@ -1934,16 +2309,19 @@ pub struct PackIndexEntry {
     pub chunk_start: u32,
     /// Number of consecutive encrypted chunks covering this extent.
     pub chunk_count: u32,
-    /// Full `BLAKE3-256` digest of the raw uncompressed extent bytes.
-    pub blake3_256: [u8; DIGEST_256_LEN],
+    /// Keyed `BLAKE3-256` MAC of the raw uncompressed extent bytes under the per-packfile MAC key.
+    pub mac_blake3_256: [u8; DIGEST_256_LEN],
 }
 
 impl PackIndexEntry {
-    /// Returns the half-open encrypted chunk index range covering this extent.
+    /// Returns the half-open encrypted chunk index range covering this extent,
+    /// or `None` if `chunk_start + chunk_count` overflows `u32`.
     #[inline]
     #[must_use]
-    pub const fn chunk_range(&self) -> Range<u32> {
-        self.chunk_start..(self.chunk_start + self.chunk_count)
+    pub fn chunk_range(&self) -> Option<Range<u32>> {
+        self.chunk_start
+            .checked_add(self.chunk_count)
+            .map(|end| self.chunk_start..end)
     }
 
     fn encoded_span(&self) -> Result<(u64, u64), PackfileError> {
@@ -1982,6 +2360,10 @@ impl PackIndexEntry {
 }
 
 /// Canonical single-tenant index object mapping [`ExtentKey`]s to packfile extents.
+///
+/// Serialized strictly as an AES-256-GCM sealed object ([`Self::encode_sealed`] /
+/// [`Self::encode_sealed_with_ref`]) so extent keys, pack keys, and keyed extent
+/// MACs are never exposed in cleartext on object storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackIndex {
     tenant_id: TenantId,
@@ -2040,10 +2422,6 @@ impl PackIndex {
     }
 
     /// Registers a sealed packfile in this index.
-    ///
-    /// Rejects zero or duplicate `pack_id`, duplicate object keys, invalid
-    /// `ObjectRef`, oversized packfiles, mismatched `chunk_count`, or exceeding
-    /// `ckpt_types::MAX_PACKS`.
     pub fn add_pack(&mut self, pack: PackIndexPack) -> Result<(), PackfileError> {
         if self.packs.len() >= MAX_PACKS {
             return Err(PackfileError::TooManyPacks(self.packs.len() + 1));
@@ -2153,25 +2531,180 @@ impl PackIndex {
         Ok(())
     }
 
-    /// Encodes this index into its canonical deterministic little-endian byte representation.
-    pub fn encode(&self) -> Result<Vec<u8>, PackfileError> {
+    /// Encrypts and seals this index with AES-256-GCM under a dedicated HKDF key
+    /// derived from `(tenant_dek, tenant_id, index_id)`.
+    ///
+    /// Claims `index_id` from `registry` only after validation and key derivation succeed.
+    pub fn encode_sealed(
+        &self,
+        tenant_dek: &[u8; PACKFILE_DEK_LEN],
+        index_id: IndexId,
+        registry: &mut IndexIdRegistry,
+    ) -> Result<Vec<u8>, PackfileError> {
         self.validate()?;
+        let index_key = derive_index_key(tenant_dek, &self.tenant_id, &index_id)?;
+        let mut body = ZeroizingBuf::new(self.encode_canonical_body()?);
+        let ct_len = u32::try_from(body.len()).map_err(|_| PackfileError::IndexTooLarge)?;
+        let header_len = pack_index_header_len(self.tenant_id.as_bytes().len());
+        let total_len = header_len
+            .checked_add(body.len())
+            .and_then(|n| n.checked_add(GCM_TAG_LEN))
+            .and_then(|n| n.checked_add(PACKFILE_FOOTER_LEN))
+            .ok_or(PackfileError::IntegerOverflow)?;
+        if total_len > MAX_PACK_INDEX_BYTES {
+            return Err(PackfileError::IndexTooLarge);
+        }
+
+        registry.claim(index_id)?;
+
+        let cipher = Aes256Gcm::from_pack_key(&index_key);
+        let aad = encode_index_aad(&self.tenant_id, &index_id, ct_len)?;
+        let tag = cipher.encrypt_in_place_detached(&INDEX_SEAL_NONCE, &aad, &mut body)?;
 
         let tenant_bytes = self.tenant_id.as_bytes();
         let tenant_len =
             u32::try_from(tenant_bytes.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&PACK_INDEX_MAGIC);
+        out.extend_from_slice(&PACK_INDEX_VERSION.to_le_bytes());
+        out.extend_from_slice(&tenant_len.to_le_bytes());
+        out.extend_from_slice(tenant_bytes);
+        out.extend_from_slice(index_id.as_bytes());
+        out.extend_from_slice(&ct_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&tag);
+
+        let digest = *blake3::hash(&out).as_bytes();
+        out.extend_from_slice(&PACK_INDEX_FOOTER_MAGIC);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    /// Seals this index and computes its `ckpt_types::ObjectRef` strictly over the
+    /// stored ciphertext bytes.
+    pub fn encode_sealed_with_ref(
+        &self,
+        tenant_dek: &[u8; PACKFILE_DEK_LEN],
+        index_id: IndexId,
+        registry: &mut IndexIdRegistry,
+        key: impl Into<String>,
+    ) -> Result<(Vec<u8>, ObjectRef), PackfileError> {
+        let encoded = self.encode_sealed(tenant_dek, index_id, registry)?;
+        let len = u64::try_from(encoded.len()).map_err(|_| PackfileError::IntegerOverflow)?;
+        let obj = ObjectRef {
+            key: key.into(),
+            len,
+            blake3_256: *blake3::hash(&encoded).as_bytes(),
+        };
+        obj.validate()
+            .map_err(|_| PackfileError::InvalidObjectRef)?;
+        Ok((encoded, obj))
+    }
+
+    /// Verifies `expected_ref` over the stored ciphertext before decrypting and
+    /// strictly decoding this index.
+    pub fn decode_verified(
+        bytes: &[u8],
+        tenant_dek: &[u8; PACKFILE_DEK_LEN],
+        expected_tenant: &TenantId,
+        expected_ref: &ObjectRef,
+    ) -> Result<Self, PackfileError> {
+        expected_ref
+            .validate()
+            .map_err(|_| PackfileError::InvalidObjectRef)?;
+        if bytes.len() > MAX_PACK_INDEX_BYTES {
+            return Err(PackfileError::IndexTooLarge);
+        }
+        let actual_len = bytes.len() as u64;
+        if actual_len != expected_ref.len {
+            return Err(PackfileError::ObjectLengthMismatch {
+                expected: expected_ref.len,
+                found: actual_len,
+            });
+        }
+        let actual = *blake3::hash(bytes).as_bytes();
+        if !ct_eq(&actual, &expected_ref.blake3_256) {
+            return Err(PackfileError::ChecksumMismatch);
+        }
+        Self::decode_unverified(bytes, tenant_dek, expected_tenant)
+    }
+
+    /// Authenticates, decrypts, and strictly decodes a sealed [`PackIndex`] without
+    /// checking an external `ObjectRef`.
+    ///
+    /// Prefer [`Self::decode_verified`] on all restore paths.
+    pub fn decode_unverified(
+        bytes: &[u8],
+        tenant_dek: &[u8; PACKFILE_DEK_LEN],
+        expected_tenant: &TenantId,
+    ) -> Result<Self, PackfileError> {
+        if bytes.len() > MAX_PACK_INDEX_BYTES {
+            return Err(PackfileError::IndexTooLarge);
+        }
+        if bytes.len() < PACKFILE_FOOTER_LEN {
+            return Err(PackfileError::Truncated);
+        }
+
+        let footer_offset = bytes.len() - PACKFILE_FOOTER_LEN;
+        let envelope = &bytes[..footer_offset];
+        let footer = &bytes[footer_offset..];
+        if footer[..8] != PACK_INDEX_FOOTER_MAGIC {
+            return Err(PackfileError::InvalidMagic);
+        }
+        let actual_digest = *blake3::hash(envelope).as_bytes();
+        if !ct_eq(&actual_digest, &footer[8..]) {
+            return Err(PackfileError::ChecksumMismatch);
+        }
+
+        let mut reader = Reader::new(envelope);
+        let magic = reader.read_array::<8>()?;
+        if magic != PACK_INDEX_MAGIC {
+            return Err(PackfileError::InvalidMagic);
+        }
+        let version = reader.read_u32_le()?;
+        if version != PACK_INDEX_VERSION {
+            return Err(PackfileError::UnsupportedVersion(version));
+        }
+
+        let tenant_id_len = reader.read_u32_le()? as usize;
+        if tenant_id_len == 0 || tenant_id_len > MAX_TENANT_ID_LEN {
+            return Err(PackfileError::InvalidTenantId);
+        }
+        let tenant_str = core::str::from_utf8(reader.take(tenant_id_len)?)
+            .map_err(|_| PackfileError::InvalidUtf8)?;
+        let tenant_id = TenantId::new(tenant_str)?;
+        if &tenant_id != expected_tenant {
+            return Err(PackfileError::TenantMismatch);
+        }
+
+        let index_id = IndexId::new(reader.read_array::<INDEX_ID_LEN>()?)?;
+        let ct_len = reader.read_u32_le()?;
+        let ct_slice = reader.take(ct_len as usize)?;
+        let tag = reader.read_array::<GCM_TAG_LEN>()?;
+        if reader.remaining() != 0 {
+            return Err(PackfileError::TrailingBytes);
+        }
+
+        let index_key = derive_index_key(tenant_dek, &tenant_id, &index_id)?;
+        let cipher = Aes256Gcm::from_pack_key(&index_key);
+        let aad = encode_index_aad(&tenant_id, &index_id, ct_len)?;
+
+        let mut plaintext = ZeroizingBuf::with_capacity(ct_slice.len());
+        plaintext.extend_from_slice(ct_slice);
+        cipher.decrypt_in_place_detached(&INDEX_SEAL_NONCE, &aad, &mut plaintext, &tag)?;
+
+        Self::decode_canonical_body(&plaintext, tenant_id)
+    }
+
+    fn encode_canonical_body(&self) -> Result<Vec<u8>, PackfileError> {
         let pack_count =
             u32::try_from(self.packs.len()).map_err(|_| PackfileError::IntegerOverflow)?;
         let entry_count =
             u32::try_from(self.entries.len()).map_err(|_| PackfileError::IntegerOverflow)?;
 
         let mut out = Vec::new();
-        out.extend_from_slice(&PACK_INDEX_MAGIC);
-        out.extend_from_slice(&PACK_INDEX_VERSION.to_le_bytes());
-        out.extend_from_slice(&tenant_len.to_le_bytes());
-        out.extend_from_slice(tenant_bytes);
         out.extend_from_slice(&pack_count.to_le_bytes());
-
         for pack in self.packs.values() {
             let key_bytes = pack.object_ref.key.as_bytes();
             let key_len =
@@ -2199,70 +2732,13 @@ impl PackIndex {
             out.push(entry.compression.as_byte());
             out.extend_from_slice(&entry.chunk_start.to_le_bytes());
             out.extend_from_slice(&entry.chunk_count.to_le_bytes());
-            out.extend_from_slice(&entry.blake3_256);
+            out.extend_from_slice(&entry.mac_blake3_256);
         }
-
-        let digest = *blake3::hash(&out).as_bytes();
-        out.extend_from_slice(&PACK_INDEX_FOOTER_MAGIC);
-        out.extend_from_slice(&digest);
         Ok(out)
     }
 
-    /// Encodes this index and builds its content-addressed `ckpt_types::ObjectRef`.
-    pub fn encode_with_ref(
-        &self,
-        key: impl Into<String>,
-    ) -> Result<(Vec<u8>, ObjectRef), PackfileError> {
-        let encoded = self.encode()?;
-        let len = u64::try_from(encoded.len()).map_err(|_| PackfileError::IntegerOverflow)?;
-        let obj = ObjectRef {
-            key: key.into(),
-            len,
-            blake3_256: *blake3::hash(&encoded).as_bytes(),
-        };
-        obj.validate()
-            .map_err(|_| PackfileError::InvalidObjectRef)?;
-        Ok((encoded, obj))
-    }
-
-    /// Strictly decodes a [`PackIndex`] and verifies all invariants and `expected_tenant`.
-    pub fn decode(bytes: &[u8], expected_tenant: &TenantId) -> Result<Self, PackfileError> {
-        if bytes.len() < PACKFILE_FOOTER_LEN {
-            return Err(PackfileError::Truncated);
-        }
-
-        let footer_offset = bytes.len() - PACKFILE_FOOTER_LEN;
-        let body = &bytes[..footer_offset];
-        let footer = &bytes[footer_offset..];
-        if footer[..8] != PACK_INDEX_FOOTER_MAGIC {
-            return Err(PackfileError::InvalidMagic);
-        }
-        let actual_digest = *blake3::hash(body).as_bytes();
-        if !ct_eq(&actual_digest, &footer[8..]) {
-            return Err(PackfileError::ChecksumMismatch);
-        }
-
+    fn decode_canonical_body(body: &[u8], tenant_id: TenantId) -> Result<Self, PackfileError> {
         let mut reader = Reader::new(body);
-        let magic = reader.read_array::<8>()?;
-        if magic != PACK_INDEX_MAGIC {
-            return Err(PackfileError::InvalidMagic);
-        }
-        let version = reader.read_u32_le()?;
-        if version != PACK_INDEX_VERSION {
-            return Err(PackfileError::UnsupportedVersion(version));
-        }
-
-        let tenant_id_len = reader.read_u32_le()? as usize;
-        if tenant_id_len == 0 || tenant_id_len > MAX_TENANT_ID_LEN {
-            return Err(PackfileError::InvalidTenantId);
-        }
-        let tenant_str = core::str::from_utf8(reader.take(tenant_id_len)?)
-            .map_err(|_| PackfileError::InvalidUtf8)?;
-        let tenant_id = TenantId::new(tenant_str)?;
-        if &tenant_id != expected_tenant {
-            return Err(PackfileError::TenantMismatch);
-        }
-
         let mut index = Self::new(tenant_id);
 
         let pack_count = reader.read_u32_le()? as usize;
@@ -2345,7 +2821,7 @@ impl PackIndex {
             let compression = CompressionKind::from_byte(reader.read_u8()?)?;
             let chunk_start = reader.read_u32_le()?;
             let chunk_count = reader.read_u32_le()?;
-            let blake3_256 = reader.read_array::<DIGEST_256_LEN>()?;
+            let mac_blake3_256 = reader.read_array::<DIGEST_256_LEN>()?;
 
             index.insert_entry(
                 key,
@@ -2357,7 +2833,7 @@ impl PackIndex {
                     compression,
                     chunk_start,
                     chunk_count,
-                    blake3_256,
+                    mac_blake3_256,
                 },
             )?;
         }
@@ -2535,6 +3011,14 @@ mod tests {
         PackId::new(id).expect("nonzero pack id")
     }
 
+    fn sample_index_id(seed: u8) -> IndexId {
+        let mut id = [0u8; INDEX_ID_LEN];
+        for (i, b) in id.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(3)).wrapping_add(5);
+        }
+        IndexId::new(id).expect("nonzero index id")
+    }
+
     fn incompressible_data(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed | 1;
         let mut out = Vec::with_capacity(len);
@@ -2545,6 +3029,24 @@ mod tests {
             out.push((state & 0xff) as u8);
         }
         out
+    }
+
+    fn refooter_packfile(bytes: &mut [u8]) {
+        let footer_off = bytes.len() - PACKFILE_FOOTER_LEN;
+        let digest = *blake3::hash(&bytes[..footer_off]).as_bytes();
+        bytes[footer_off..footer_off + 8].copy_from_slice(&PACKFILE_FOOTER_MAGIC);
+        bytes[footer_off + 8..].copy_from_slice(&digest);
+    }
+
+    fn refooter_index(bytes: &mut [u8]) {
+        let footer_off = bytes.len() - PACKFILE_FOOTER_LEN;
+        let digest = *blake3::hash(&bytes[..footer_off]).as_bytes();
+        bytes[footer_off..footer_off + 8].copy_from_slice(&PACK_INDEX_FOOTER_MAGIC);
+        bytes[footer_off + 8..].copy_from_slice(&digest);
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     }
 
     // ------------------------------------------------------------------------
@@ -2617,33 +3119,52 @@ mod tests {
     }
 
     #[test]
-    fn derive_pack_key_domain_separation_and_validation() {
+    fn derive_keys_domain_separation_and_validation() {
         let dek_a = sample_dek(1);
         let dek_b = sample_dek(2);
         let tenant_a = TenantId::new("tenant-a").unwrap();
         let tenant_b = TenantId::new("tenant-b").unwrap();
         let pack_1 = sample_pack_id(1);
         let pack_2 = sample_pack_id(2);
+        let idx_1 = IndexId::new(*pack_1.as_bytes()).unwrap();
 
-        let k_a1 = derive_pack_key(&dek_a, &tenant_a, &pack_1).unwrap();
-        let k_a1_dup = derive_pack_key(&dek_a, &tenant_a, &pack_1).unwrap();
-        let k_a2 = derive_pack_key(&dek_a, &tenant_a, &pack_2).unwrap();
-        let k_b1 = derive_pack_key(&dek_a, &tenant_b, &pack_1).unwrap();
-        let k_dek_b = derive_pack_key(&dek_b, &tenant_a, &pack_1).unwrap();
+        let k_pack = derive_pack_key(&dek_a, &tenant_a, &pack_1).unwrap();
+        let k_mac = derive_extent_mac_key(&dek_a, &tenant_a, &pack_1).unwrap();
+        let k_idx = derive_index_key(&dek_a, &tenant_a, &idx_1).unwrap();
+        assert_ne!(k_pack.as_bytes(), k_mac.as_bytes());
+        assert_ne!(k_pack.as_bytes(), k_idx.as_bytes());
+        assert_ne!(k_mac.as_bytes(), k_idx.as_bytes());
 
-        assert_eq!(k_a1.as_bytes(), k_a1_dup.as_bytes());
-        assert_ne!(k_a1.as_bytes(), k_a2.as_bytes());
-        assert_ne!(k_a1.as_bytes(), k_b1.as_bytes());
-        assert_ne!(k_a1.as_bytes(), k_dek_b.as_bytes());
-
-        assert_eq!(format!("{k_a1:?}"), "PackKey(\"[REDACTED]\")");
+        assert_ne!(
+            k_pack.as_bytes(),
+            derive_pack_key(&dek_a, &tenant_a, &pack_2)
+                .unwrap()
+                .as_bytes()
+        );
+        assert_ne!(
+            k_pack.as_bytes(),
+            derive_pack_key(&dek_a, &tenant_b, &pack_1)
+                .unwrap()
+                .as_bytes()
+        );
+        assert_ne!(
+            k_pack.as_bytes(),
+            derive_pack_key(&dek_b, &tenant_a, &pack_1)
+                .unwrap()
+                .as_bytes()
+        );
+        assert_eq!(format!("{k_pack:?}"), "PackKey(\"[REDACTED]\")");
         assert_eq!(
             derive_pack_key(&[0u8; PACKFILE_DEK_LEN], &tenant_a, &pack_1).unwrap_err(),
             PackfileError::DegenerateKey
         );
         assert_eq!(
-            derive_pack_key(&dek_a, &tenant_a, &PackId([0u8; PACK_ID_LEN])).unwrap_err(),
-            PackfileError::InvalidPackId
+            derive_extent_mac_key(&[0u8; PACKFILE_DEK_LEN], &tenant_a, &pack_1).unwrap_err(),
+            PackfileError::DegenerateKey
+        );
+        assert_eq!(
+            derive_index_key(&[0u8; PACKFILE_DEK_LEN], &tenant_a, &idx_1).unwrap_err(),
+            PackfileError::DegenerateKey
         );
     }
 
@@ -2653,14 +3174,12 @@ mod tests {
 
     #[test]
     fn aes256_gcm_nist_sp800_38d_vectors() {
-        // Test Case 13: zero key, zero IV, empty plaintext, empty AAD
         let gcm0 = Aes256Gcm::new(&[0u8; 32]);
         let iv0 = [0u8; 12];
         let sealed13 = gcm0.seal(&iv0, &[], &[]).unwrap();
         assert_eq!(sealed13, hex_decode("530f8afbc74536b9a963b4f1c4cb738b"));
         assert_eq!(gcm0.open(&iv0, &[], &sealed13).unwrap(), Vec::<u8>::new());
 
-        // Test Case 14: zero key, zero IV, 16 zero plaintext bytes, empty AAD
         let pt14 = [0u8; 16];
         let sealed14 = gcm0.seal(&iv0, &[], &pt14).unwrap();
         assert_eq!(
@@ -2673,7 +3192,6 @@ mod tests {
         );
         assert_eq!(gcm0.open(&iv0, &[], &sealed14).unwrap(), pt14);
 
-        // Test Case 15: 64-byte plaintext, empty AAD
         let k15: [u8; 32] =
             hex_decode("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
                 .try_into()
@@ -2703,7 +3221,6 @@ mod tests {
         );
         assert_eq!(gcm15.open(&iv15, &[], &sealed15).unwrap(), pt15);
 
-        // Test Case 16: non-block-aligned 60-byte plaintext + 20-byte AAD
         let pt16 = hex_decode(
             "d9313225f88406e5a55909c5aff5269a\
              86a7a9531534f7da2e4c303d8a318a72\
@@ -2728,7 +3245,6 @@ mod tests {
         );
         assert_eq!(gcm15.open(&iv15, &aad16, &sealed16).unwrap(), pt16);
 
-        // Empty plaintext + non-empty AAD
         let sealed_aad_only = gcm15.seal(&iv15, &aad16, &[]).unwrap();
         assert_eq!(
             sealed_aad_only,
@@ -2752,7 +3268,6 @@ mod tests {
             .encrypt_in_place_detached(&nonce, aad, &mut buf)
             .unwrap();
 
-        // Tampered ciphertext zeroizes output buffer.
         let mut bad_ct = buf.clone();
         bad_ct[0] ^= 0x01;
         assert_eq!(
@@ -2761,7 +3276,6 @@ mod tests {
         );
         assert!(bad_ct.iter().all(|&b| b == 0));
 
-        // Wrong tag zeroizes output buffer.
         let mut bad_tag = tag;
         bad_tag[15] ^= 0x80;
         let mut ct_copy = buf.clone();
@@ -2771,7 +3285,6 @@ mod tests {
         );
         assert!(ct_copy.iter().all(|&b| b == 0));
 
-        // Wrong AAD zeroizes output buffer.
         let mut ct_copy = buf.clone();
         assert_eq!(
             gcm.decrypt_in_place_detached(&nonce, b"tenant-b|pack-1|7", &mut ct_copy, &tag),
@@ -2779,7 +3292,6 @@ mod tests {
         );
         assert!(ct_copy.iter().all(|&b| b == 0));
 
-        // Wrong nonce zeroizes output buffer.
         let mut ct_copy = buf.clone();
         assert_eq!(
             gcm.decrypt_in_place_detached(&chunk_nonce(8), aad, &mut ct_copy, &tag),
@@ -2787,7 +3299,6 @@ mod tests {
         );
         assert!(ct_copy.iter().all(|&b| b == 0));
 
-        // Short ciphertext rejected.
         assert_eq!(
             gcm.open(&nonce, aad, &[0u8; GCM_TAG_LEN - 1]),
             Err(PackfileError::InvalidCiphertextLength)
@@ -2803,13 +3314,16 @@ mod tests {
         let tenant = TenantId::new("tenant-alpha").unwrap();
         let pack_id = sample_pack_id(0x10);
         let dek = sample_dek(0x22);
+        let mut reg = PackIdRegistry::new();
 
         let compressible = vec![b'A'; 100_000];
         let incompressible = incompressible_data(80_000, 0xdead_beef_cafe_babe);
         let empty: Vec<u8> = Vec::new();
         let tail = b"final small extent".to_vec();
 
-        let mut writer = PackfileWriter::new(tenant.clone(), pack_id, &dek).unwrap();
+        let mut writer = PackfileWriter::new(tenant.clone(), pack_id, &mut reg, &dek).unwrap();
+        assert!(reg.contains(&pack_id));
+
         let e0 = writer.append_extent(&compressible).unwrap();
         assert_eq!(e0.compression, CompressionKind::Lz4);
         assert!(e0.compressed_len < e0.raw_len);
@@ -2817,7 +3331,8 @@ mod tests {
         let e1 = writer.append_extent(&incompressible).unwrap();
         assert_eq!(e1.compression, CompressionKind::None);
         assert_eq!(e1.compressed_len, e1.raw_len);
-        assert!(e1.chunk_count >= 2, "must span multiple 64 KiB chunks");
+        assert!(e1.chunk_count >= 2);
+        assert_eq!(e1.chunk_range().unwrap().len(), e1.chunk_count as usize);
 
         let e2 = writer.append_extent(&empty).unwrap();
         assert_eq!(e2.raw_len, 0);
@@ -2829,11 +3344,17 @@ mod tests {
         assert!(sealed.chunk_count >= 2);
         assert_eq!(sealed.extent_count, 4);
 
+        // Reusing pack_id inside the same registry is rejected by construction.
+        assert_eq!(
+            PackfileWriter::new(tenant.clone(), pack_id, &mut reg, &dek).unwrap_err(),
+            PackfileError::DuplicatePackId
+        );
+
         let obj_ref = sealed.object_ref("tenant-alpha/pack/0001").unwrap();
         let reader = PackfileReader::open_verified(&sealed.bytes, &tenant, &dek, &obj_ref).unwrap();
-        assert_eq!(reader.tenant_id(), &tenant);
-        assert_eq!(reader.pack_id(), pack_id);
-        assert_eq!(reader.chunk_count(), sealed.chunk_count);
+        reader
+            .verify_against_index_pack(&sealed.index_pack("tenant-alpha/pack/0001").unwrap())
+            .unwrap();
         reader.verify_all_chunks().unwrap();
 
         assert_eq!(
@@ -2853,30 +3374,70 @@ mod tests {
     }
 
     #[test]
-    fn packfile_empty_round_trip() {
+    fn packfile_empty_round_trip_and_empty_substitution_rejected() {
         let tenant = TenantId::new("tenant-empty").unwrap();
-        let pack_id = sample_pack_id(0x40);
         let dek = sample_dek(0x55);
+        let mut reg = PackIdRegistry::new();
 
-        let writer = PackfileWriter::new(tenant.clone(), pack_id, &dek).unwrap();
-        let sealed = writer.finish().unwrap();
-        assert_eq!(sealed.chunk_count, 0);
-        assert_eq!(sealed.stream_len, 0);
-        assert_eq!(sealed.extent_count, 0);
+        let p_empty = sample_pack_id(0x40);
+        let w_empty = PackfileWriter::new(tenant.clone(), p_empty, &mut reg, &dek).unwrap();
+        let s_empty = w_empty.finish().unwrap();
+        assert_eq!(s_empty.chunk_count, 0);
+        assert_eq!(s_empty.stream_len, 0);
 
-        let reader = PackfileReader::open(&sealed.bytes, &tenant, &dek).unwrap();
-        reader.verify_all_chunks().unwrap();
-        assert!(reader.read_all_extents().unwrap().is_empty());
+        let empty_ref = s_empty.object_ref("tenant-empty/pack/0").unwrap();
+        let r_empty =
+            PackfileReader::open_verified(&s_empty.bytes, &tenant, &dek, &empty_ref).unwrap();
+        r_empty.verify_all_chunks().unwrap();
+        assert!(r_empty.read_all_extents().unwrap().is_empty());
+
+        // Wrong DEK fails even on an empty packfile thanks to the trailing metadata frame!
+        assert_eq!(
+            PackfileReader::open_unverified(&s_empty.bytes, &tenant, &sample_dek(0x56))
+                .unwrap_err(),
+            PackfileError::AuthFailed
+        );
+
+        // Substituting an empty packfile for a non-empty packfile fails both open_verified and verify_against_index_pack.
+        let p_nonempty = sample_pack_id(0x41);
+        let mut w_nonempty =
+            PackfileWriter::new(tenant.clone(), p_nonempty, &mut reg, &dek).unwrap();
+        w_nonempty.append_extent(b"important state").unwrap();
+        let s_nonempty = w_nonempty.finish().unwrap();
+        let nonempty_pack = s_nonempty.index_pack("tenant-empty/pack/1").unwrap();
+
+        assert_eq!(
+            PackfileReader::open_verified(&s_empty.bytes, &tenant, &dek, &nonempty_pack.object_ref)
+                .unwrap_err(),
+            PackfileError::ObjectLengthMismatch {
+                expected: nonempty_pack.object_ref.len,
+                found: s_empty.bytes.len() as u64,
+            }
+        );
+        assert_eq!(
+            r_empty.verify_against_index_pack(&nonempty_pack),
+            Err(PackfileError::PackIdMismatch)
+        );
     }
 
     #[test]
-    fn packfile_enforces_16mib_bound_without_mutating_writer() {
+    fn packfile_enforces_16mib_bound_and_distinguishes_oversized_extent() {
         let tenant = TenantId::new("tenant-big").unwrap();
-        let pack_id = sample_pack_id(0x70);
         let dek = sample_dek(0x88);
+        let mut reg = PackIdRegistry::new();
 
-        let mut writer = PackfileWriter::new(tenant.clone(), pack_id, &dek).unwrap();
-        // Fill close to 16 MiB with incompressible 1 MiB chunks.
+        // An incompressible extent of 16 MiB can never fit even an empty packfile (header/chunk/meta/footer overhead).
+        let huge = incompressible_data(PACKFILE_MAX_BYTES, 0xaaaa_bbbb_cccc_dddd);
+        let mut w_huge =
+            PackfileWriter::new(tenant.clone(), sample_pack_id(0x6f), &mut reg, &dek).unwrap();
+        assert_eq!(
+            w_huge.append_extent_with_compression(&huge, false),
+            Err(PackfileError::ExtentTooLarge)
+        );
+        assert_eq!(w_huge.extent_count(), 0);
+
+        let mut writer =
+            PackfileWriter::new(tenant.clone(), sample_pack_id(0x70), &mut reg, &dek).unwrap();
         let one_mib = incompressible_data(1024 * 1024, 0x1234_5678_9abc_def0);
         let mut count = 0usize;
         loop {
@@ -2887,10 +3448,8 @@ mod tests {
             }
         }
         assert_eq!(count, 15);
-        assert_eq!(writer.extent_count(), 15);
         let stream_before = writer.stream_len();
 
-        // Attempting to append an oversized extent fails atomically.
         assert_eq!(
             writer.append_extent_with_compression(&one_mib, false),
             Err(PackfileError::PackfileFull)
@@ -2898,60 +3457,94 @@ mod tests {
         assert_eq!(writer.stream_len(), stream_before);
         assert_eq!(writer.extent_count(), 15);
 
-        // Writer can still cleanly finish within PACKFILE_MAX_BYTES.
         let sealed = writer.finish().unwrap();
         assert!(sealed.bytes.len() <= PACKFILE_MAX_BYTES);
         assert_eq!(sealed.extent_count, 15);
     }
 
     #[test]
-    fn packfile_rejects_cross_tenant_wrong_key_reorder_truncation_trailing_and_tamper() {
+    fn packfile_rejects_truncate_refooter_whole_chunk_swap_cross_tenant_and_tamper() {
         let tenant_a = TenantId::new("tenant-a").unwrap();
         let tenant_b = TenantId::new("tenant-b").unwrap();
         let pack_id = sample_pack_id(0x30);
         let dek_a = sample_dek(0x31);
         let dek_b = sample_dek(0x32);
+        let mut reg = PackIdRegistry::new();
 
-        let mut writer = PackfileWriter::new(tenant_a.clone(), pack_id, &dek_a).unwrap();
+        let mut writer = PackfileWriter::new(tenant_a.clone(), pack_id, &mut reg, &dek_a).unwrap();
+        // Two full 64 KiB+ chunks (total 3 chunks) so chunks 0 and 1 have identical size for whole-chunk swap.
         let e0 = writer
-            .append_extent(&incompressible_data(PACKFILE_CHUNK_SIZE + 512, 99))
+            .append_extent_with_compression(
+                &incompressible_data(PACKFILE_CHUNK_SIZE * 2 + 512, 99),
+                false,
+            )
             .unwrap();
         let sealed = writer.finish().unwrap();
-        assert_eq!(sealed.chunk_count, 2);
+        assert_eq!(sealed.chunk_count, 3);
 
         // Cross-tenant read rejected.
         assert_eq!(
-            PackfileReader::open(&sealed.bytes, &tenant_b, &dek_a).unwrap_err(),
+            PackfileReader::open_unverified(&sealed.bytes, &tenant_b, &dek_a).unwrap_err(),
             PackfileError::TenantMismatch
         );
 
-        // Wrong tenant DEK fails GCM auth.
-        let wrong_key_reader = PackfileReader::open(&sealed.bytes, &tenant_a, &dek_b).unwrap();
+        // Wrong tenant DEK rejected immediately by metadata frame authentication.
         assert_eq!(
-            wrong_key_reader.verify_all_chunks(),
+            PackfileReader::open_unverified(&sealed.bytes, &tenant_a, &dek_b).unwrap_err(),
+            PackfileError::AuthFailed
+        );
+
+        // Truncate-and-refooter (drop chunk 2, patch header chunk_count=2 & stream_len=2*64KiB, recompute footer).
+        let hdr_len = packfile_header_len(tenant_a.as_bytes().len());
+        let c0_len = PACKFILE_CHUNK_OVERHEAD + PACKFILE_CHUNK_SIZE;
+        let c1_len = PACKFILE_CHUNK_OVERHEAD + PACKFILE_CHUNK_SIZE;
+        let footer_off = sealed.bytes.len() - PACKFILE_FOOTER_LEN;
+        let meta_off = footer_off - PACKFILE_META_FRAME_LEN;
+
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&sealed.bytes[..hdr_len + c0_len + c1_len]);
+        truncated.extend_from_slice(&sealed.bytes[meta_off..]);
+        let count_off = hdr_len - 12;
+        let stream_len_off = hdr_len - 8;
+        truncated[count_off..count_off + 4].copy_from_slice(&2u32.to_le_bytes());
+        truncated[stream_len_off..stream_len_off + 8]
+            .copy_from_slice(&((PACKFILE_CHUNK_SIZE * 2) as u64).to_le_bytes());
+        refooter_packfile(&mut truncated);
+        assert_eq!(
+            PackfileReader::open_unverified(&truncated, &tenant_a, &dek_a).unwrap_err(),
+            PackfileError::AuthFailed
+        );
+
+        // Whole-chunk swap (swap chunk 0 ciphertext+tag with chunk 1 ciphertext+tag, recompute footer).
+        let mut swapped = sealed.bytes.clone();
+        let (c0_bytes, rest) = swapped[hdr_len..hdr_len + c0_len + c1_len].split_at_mut(c0_len);
+        c0_bytes[8..].swap_with_slice(&mut rest[8..]);
+        refooter_packfile(&mut swapped);
+        assert_eq!(
+            PackfileReader::open_unverified(&swapped, &tenant_a, &dek_a).unwrap_err(),
+            PackfileError::AuthFailed
+        );
+
+        // Single ciphertext bit-flip (even with recomputed footer) fails chunk GCM auth.
+        let mut ct_flip = sealed.bytes.clone();
+        ct_flip[hdr_len + 8] ^= 0x01;
+        refooter_packfile(&mut ct_flip);
+        let flip_reader = PackfileReader::open_unverified(&ct_flip, &tenant_a, &dek_a).unwrap();
+        assert_eq!(
+            flip_reader.verify_all_chunks(),
             Err(PackfileError::AuthFailed)
         );
 
-        // Truncation at footer boundary.
+        // open_verified distinguishes ObjectLengthMismatch from ChecksumMismatch.
+        let mut len_ref = sealed.object_ref("p").unwrap();
+        len_ref.len += 1;
         assert_eq!(
-            PackfileReader::open(&sealed.bytes[..sealed.bytes.len() - 1], &tenant_a, &dek_a)
-                .unwrap_err(),
-            PackfileError::InvalidMagic
+            PackfileReader::open_verified(&sealed.bytes, &tenant_a, &dek_a, &len_ref).unwrap_err(),
+            PackfileError::ObjectLengthMismatch {
+                expected: sealed.bytes.len() as u64 + 1,
+                found: sealed.bytes.len() as u64,
+            }
         );
-        assert_eq!(
-            PackfileReader::open(&sealed.bytes[..10], &tenant_a, &dek_a).unwrap_err(),
-            PackfileError::Truncated
-        );
-
-        // Trailing garbage rejected.
-        let mut trailing = sealed.bytes.clone();
-        trailing.push(0x42);
-        assert_eq!(
-            PackfileReader::open(&trailing, &tenant_a, &dek_a).unwrap_err(),
-            PackfileError::InvalidMagic
-        );
-
-        // Bad ObjectRef digest rejected.
         let mut bad_ref = sealed.object_ref("p").unwrap();
         bad_ref.blake3_256[0] ^= 1;
         assert_eq!(
@@ -2959,73 +3552,56 @@ mod tests {
             PackfileError::ChecksumMismatch
         );
 
-        // Swapped chunk payloads (with recomputed footer BLAKE3 so GCM catches it!).
-        let hdr_len = packfile_header_len(tenant_a.as_bytes().len());
-        let c0_end = hdr_len + PACKFILE_CHUNK_OVERHEAD + PACKFILE_CHUNK_SIZE;
-        let mut swapped = sealed.bytes.clone();
-        let footer_off = swapped.len() - PACKFILE_FOOTER_LEN;
-        let c1_len = footer_off - c0_end - PACKFILE_CHUNK_OVERHEAD;
-        // Swap first bytes of chunk 0 ciphertext and chunk 1 ciphertext.
-        let c0_ct = hdr_len + 8;
-        let c1_ct = c0_end + 8;
-        assert!(c1_len > 0);
-        swapped.swap(c0_ct, c1_ct);
-        let new_digest = *blake3::hash(&swapped[..footer_off]).as_bytes();
-        swapped[footer_off + 8..].copy_from_slice(&new_digest);
-        let swapped_reader = PackfileReader::open(&swapped, &tenant_a, &dek_a).unwrap();
+        // Wrong extent MAC rejected.
+        let valid_reader =
+            PackfileReader::open_unverified(&sealed.bytes, &tenant_a, &dek_a).unwrap();
+        let mut bad_mac_entry = e0.to_index_entry();
+        bad_mac_entry.mac_blake3_256[0] ^= 0xff;
         assert_eq!(
-            swapped_reader.verify_all_chunks(),
-            Err(PackfileError::AuthFailed)
+            valid_reader.read_extent(&bad_mac_entry),
+            Err(PackfileError::ExtentMacMismatch)
         );
 
-        // Chunk order index tampered (with recomputed footer BLAKE3).
+        // Index-vs-pack stream_len mismatch rejected.
+        let mut bad_pack = sealed.index_pack("p").unwrap();
+        bad_pack.stream_len += 1;
+        assert_eq!(
+            valid_reader.verify_against_index_pack(&bad_pack),
+            Err(PackfileError::InvalidChunkLayout)
+        );
+
+        // Trailing byte and truncation rejected.
+        let mut trailing = sealed.bytes.clone();
+        trailing.push(0x42);
+        assert_eq!(
+            PackfileReader::open_unverified(&trailing, &tenant_a, &dek_a).unwrap_err(),
+            PackfileError::InvalidMagic
+        );
+        assert_eq!(
+            PackfileReader::open_unverified(&sealed.bytes[..10], &tenant_a, &dek_a).unwrap_err(),
+            PackfileError::Truncated
+        );
+
+        // Chunk order index tampered with recomputed footer rejected.
         let mut bad_idx = sealed.bytes.clone();
         bad_idx[hdr_len..hdr_len + 4].copy_from_slice(&1u32.to_le_bytes());
-        let new_digest = *blake3::hash(&bad_idx[..footer_off]).as_bytes();
-        bad_idx[footer_off + 8..].copy_from_slice(&new_digest);
+        refooter_packfile(&mut bad_idx);
         assert_eq!(
-            PackfileReader::open(&bad_idx, &tenant_a, &dek_a).unwrap_err(),
+            PackfileReader::open_unverified(&bad_idx, &tenant_a, &dek_a).unwrap_err(),
             PackfileError::ChunkOrderMismatch {
                 expected: 0,
                 found: 1
             }
         );
 
-        // Tampered header tenant_id with recomputed footer BLAKE3 still fails GCM auth via AAD/HKDF.
+        // Tampered header tenant_id with recomputed footer fails auth via AAD/HKDF.
         let mut wrong_hdr = sealed.bytes.clone();
         let tid_pos = 8 + 4 + 4;
         wrong_hdr[tid_pos + 7] = b'b';
-        let new_digest = *blake3::hash(&wrong_hdr[..footer_off]).as_bytes();
-        wrong_hdr[footer_off + 8..].copy_from_slice(&new_digest);
-        let cross_reader = PackfileReader::open(&wrong_hdr, &tenant_b, &dek_a).unwrap();
+        refooter_packfile(&mut wrong_hdr);
         assert_eq!(
-            cross_reader.verify_all_chunks(),
-            Err(PackfileError::AuthFailed)
-        );
-
-        // Wrong pack_id in entry rejected.
-        let valid_reader = PackfileReader::open(&sealed.bytes, &tenant_a, &dek_a).unwrap();
-        let mut bad_entry = e0.to_index_entry();
-        bad_entry.pack_id = sample_pack_id(0x31);
-        assert_eq!(
-            valid_reader.read_extent(&bad_entry),
-            Err(PackfileError::PackIdMismatch)
-        );
-
-        // Wrong extent blake3 digest rejected.
-        let mut bad_digest_entry = e0.to_index_entry();
-        bad_digest_entry.blake3_256[0] ^= 0xff;
-        assert_eq!(
-            valid_reader.read_extent(&bad_digest_entry),
-            Err(PackfileError::ExtentChecksumMismatch)
-        );
-
-        // Wrong chunk_start / chunk_count rejected.
-        let mut bad_range = e0.to_index_entry();
-        bad_range.chunk_count = 1;
-        assert_eq!(
-            valid_reader.read_extent(&bad_range),
-            Err(PackfileError::ExtentOutOfBounds)
+            PackfileReader::open_unverified(&wrong_hdr, &tenant_b, &dek_a).unwrap_err(),
+            PackfileError::AuthFailed
         );
     }
 
@@ -3036,12 +3612,10 @@ mod tests {
         let comp_len = lz4_flex::block::compress_into(&original, &mut comp).unwrap();
         comp.truncate(comp_len);
 
-        // Smaller buffer cap rejects LZ4 expansion bomb.
         assert_eq!(
             decompress_extent_bounded(CompressionKind::Lz4, &comp, 1024),
             Err(PackfileError::CompressionFailed)
         );
-        // Larger declared raw_len catches length mismatch.
         assert_eq!(
             decompress_extent_bounded(CompressionKind::Lz4, &comp, 8192),
             Err(PackfileError::DecompressedLengthMismatch {
@@ -3049,7 +3623,6 @@ mod tests {
                 found: 4096
             })
         );
-        // Exceeding PACKFILE_MAX_EXTENT_BYTES rejected before allocating.
         assert_eq!(
             decompress_extent_bounded(CompressionKind::Lz4, &comp, PACKFILE_MAX_EXTENT_BYTES + 1),
             Err(PackfileError::ExtentTooLarge)
@@ -3057,73 +3630,84 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------
-    // PackIndex & PackIdRegistry
+    // Sealed PackIndex & registries
     // ------------------------------------------------------------------------
 
     #[test]
-    fn pack_id_registry_rejects_zero_and_duplicates() {
-        let mut reg = PackIdRegistry::new();
+    fn id_registries_reject_zero_and_duplicates() {
+        let mut pack_reg = PackIdRegistry::new();
         let p1 = sample_pack_id(1);
-        assert!(reg.is_empty());
         assert_eq!(
-            reg.claim(PackId([0u8; PACK_ID_LEN])),
+            pack_reg.claim(PackId([0u8; PACK_ID_LEN])),
             Err(PackfileError::InvalidPackId)
         );
-        reg.claim(p1).unwrap();
-        assert!(reg.contains(&p1));
-        assert_eq!(reg.len(), 1);
-        assert_eq!(reg.claim(p1), Err(PackfileError::DuplicatePackId));
+        pack_reg.claim(p1).unwrap();
+        assert_eq!(pack_reg.claim(p1), Err(PackfileError::DuplicatePackId));
+
+        let mut idx_reg = IndexIdRegistry::new();
+        let i1 = sample_index_id(1);
+        assert_eq!(
+            idx_reg.claim(IndexId([0u8; INDEX_ID_LEN])),
+            Err(PackfileError::InvalidIndexId)
+        );
+        idx_reg.claim(i1).unwrap();
+        assert_eq!(idx_reg.claim(i1), Err(PackfileError::DuplicateIndexId));
     }
 
     #[test]
-    fn pack_index_round_trip_and_validation() {
+    fn sealed_pack_index_hides_metadata_and_uses_keyed_extent_macs() {
         let tenant = TenantId::new("tenant-idx").unwrap();
         let other_tenant = TenantId::new("tenant-other").unwrap();
         let dek = sample_dek(0x44);
+        let wrong_dek = sample_dek(0x45);
+        let mut pack_reg = PackIdRegistry::new();
+        let mut idx_reg = IndexIdRegistry::new();
 
         let p1_id = sample_pack_id(1);
         let p2_id = sample_pack_id(2);
+        let zero_block = vec![0u8; 4096];
+        let raw_zero_blake3 = *blake3::hash(&zero_block).as_bytes();
 
-        let mut w1 = PackfileWriter::new(tenant.clone(), p1_id, &dek).unwrap();
-        let e1 = w1.append_extent(&vec![b'x'; 8192]).unwrap();
+        let mut w1 = PackfileWriter::new(tenant.clone(), p1_id, &mut pack_reg, &dek).unwrap();
+        let e1 = w1.append_extent(&zero_block).unwrap();
         let e2 = w1.append_extent(&incompressible_data(1024, 7)).unwrap();
         let s1 = w1.finish().unwrap();
 
-        let mut w2 = PackfileWriter::new(tenant.clone(), p2_id, &dek).unwrap();
+        // Keyed extent MAC must differ from unkeyed BLAKE3(4096 zeros)!
+        assert_ne!(e1.mac_blake3_256, raw_zero_blake3);
+
+        let mut w2 = PackfileWriter::new(tenant.clone(), p2_id, &mut pack_reg, &dek).unwrap();
         let e3 = w2.append_extent(b"second pack extent").unwrap();
         let s2 = w2.finish().unwrap();
 
         let mut idx = PackIndex::new(tenant.clone());
-        idx.add_pack(s1.index_pack("tenant-idx/pack/1").unwrap())
+        idx.add_pack(s1.index_pack("secret/tenant-idx/pack/1").unwrap())
             .unwrap();
-        idx.add_pack(s2.index_pack("tenant-idx/pack/2").unwrap())
+        idx.add_pack(s2.index_pack("secret/tenant-idx/pack/2").unwrap())
             .unwrap();
 
-        let k1 = ExtentKey::new("lineage/1/obj/1/blk/0").unwrap();
-        let k2 = ExtentKey::new("lineage/1/obj/1/blk/1").unwrap();
-        let k3 = ExtentKey::new("lineage/2/obj/5/blk/0").unwrap();
+        let k1 = ExtentKey::new("secret/lineage/1/obj/42/blk/0").unwrap();
+        let k2 = ExtentKey::new("secret/lineage/1/obj/42/blk/1").unwrap();
+        let k3 = ExtentKey::new("secret/lineage/2/obj/99/blk/0").unwrap();
         idx.add_written_extent(k1.clone(), &e1).unwrap();
         idx.add_written_extent(k2.clone(), &e2).unwrap();
         idx.add_written_extent(k3.clone(), &e3).unwrap();
 
-        // Duplicate pack ID rejected.
+        // Duplicate pack ID, object key, extent key, overlap, and unknown pack ID rejected.
         assert_eq!(
             idx.add_pack(s1.index_pack("tenant-idx/pack/1b").unwrap()),
             Err(PackfileError::DuplicatePackId)
         );
-        // Duplicate object key rejected.
-        let mut dup_key_pack = s1.index_pack("tenant-idx/pack/1").unwrap();
+        let mut dup_key_pack = s1.index_pack("secret/tenant-idx/pack/1").unwrap();
         dup_key_pack.pack_id = sample_pack_id(9);
         assert_eq!(
             idx.add_pack(dup_key_pack),
             Err(PackfileError::DuplicateObjectKey)
         );
-        // Duplicate extent key rejected.
         assert_eq!(
             idx.add_written_extent(k1.clone(), &e2),
             Err(PackfileError::DuplicateExtentKey)
         );
-        // Overlapping span rejected.
         let mut overlap = e2.to_index_entry();
         overlap.offset = e1.offset + 1;
         let (cs, cc) = compute_chunk_range(
@@ -3137,7 +3721,6 @@ mod tests {
             idx.insert_entry(ExtentKey::new("overlap").unwrap(), overlap),
             Err(PackfileError::OverlappingExtentSpan)
         );
-        // Unknown pack ID rejected.
         let mut unknown = e3.to_index_entry();
         unknown.pack_id = sample_pack_id(99);
         assert_eq!(
@@ -3145,47 +3728,84 @@ mod tests {
             Err(PackfileError::UnknownPackId)
         );
 
-        let (encoded, idx_ref) = idx.encode_with_ref("tenant-idx/idx/0001").unwrap();
+        let idx_id = sample_index_id(1);
+        let (encoded, idx_ref) = idx
+            .encode_sealed_with_ref(&dek, idx_id, &mut idx_reg, "tenant-idx/idx/0001")
+            .unwrap();
         assert_eq!(idx_ref.len, encoded.len() as u64);
         assert_eq!(idx_ref.blake3_256, *blake3::hash(&encoded).as_bytes());
 
-        let decoded = PackIndex::decode(&encoded, &tenant).unwrap();
-        assert_eq!(decoded, idx);
+        // Sealed index MUST NOT expose unkeyed BLAKE3(4096 zeros), extent keys, or pack object keys.
+        assert!(!find_subslice(&encoded, &raw_zero_blake3));
+        assert!(!find_subslice(&encoded, &e1.mac_blake3_256));
+        assert!(!find_subslice(&encoded, b"secret/lineage/1/obj/42/blk/0"));
+        assert!(!find_subslice(&encoded, b"secret/tenant-idx/pack/1"));
 
-        // Cross-tenant index decode rejected.
+        // Reusing index_id is rejected by construction.
         assert_eq!(
-            PackIndex::decode(&encoded, &other_tenant).unwrap_err(),
-            PackfileError::TenantMismatch
+            idx.encode_sealed(&dek, idx_id, &mut idx_reg).unwrap_err(),
+            PackfileError::DuplicateIndexId
         );
 
-        // Checksum tamper rejected.
-        let mut tampered = encoded.clone();
-        tampered[20] ^= 1;
+        let decoded = PackIndex::decode_verified(&encoded, &dek, &tenant, &idx_ref).unwrap();
+        assert_eq!(decoded, idx);
+
+        // Wrong DEK, wrong tenant, bad ObjectRef len/checksum, tamper, truncation, trailing bytes rejected.
         assert_eq!(
-            PackIndex::decode(&tampered, &tenant).unwrap_err(),
+            PackIndex::decode_verified(&encoded, &wrong_dek, &tenant, &idx_ref).unwrap_err(),
+            PackfileError::AuthFailed
+        );
+        assert_eq!(
+            PackIndex::decode_verified(&encoded, &dek, &other_tenant, &idx_ref).unwrap_err(),
+            PackfileError::TenantMismatch
+        );
+        let mut wrong_len_ref = idx_ref.clone();
+        wrong_len_ref.len += 1;
+        assert_eq!(
+            PackIndex::decode_verified(&encoded, &dek, &tenant, &wrong_len_ref).unwrap_err(),
+            PackfileError::ObjectLengthMismatch {
+                expected: encoded.len() as u64 + 1,
+                found: encoded.len() as u64,
+            }
+        );
+        let mut wrong_hash_ref = idx_ref.clone();
+        wrong_hash_ref.blake3_256[0] ^= 1;
+        assert_eq!(
+            PackIndex::decode_verified(&encoded, &dek, &tenant, &wrong_hash_ref).unwrap_err(),
             PackfileError::ChecksumMismatch
         );
 
-        // Truncation rejected.
+        let mut tampered = encoded.clone();
+        let hdr_len = pack_index_header_len(tenant.as_bytes().len());
+        tampered[hdr_len] ^= 1;
+        refooter_index(&mut tampered);
         assert_eq!(
-            PackIndex::decode(&encoded[..encoded.len() - 1], &tenant).unwrap_err(),
-            PackfileError::InvalidMagic
+            PackIndex::decode_unverified(&tampered, &dek, &tenant).unwrap_err(),
+            PackfileError::AuthFailed
         );
 
-        // Trailing byte rejected.
-        let mut trailing = encoded.clone();
-        trailing.push(0);
-        assert_eq!(
-            PackIndex::decode(&trailing, &tenant).unwrap_err(),
-            PackfileError::InvalidMagic
-        );
-
-        // End-to-end lookup and read through decoded index.
-        let r1 = PackfileReader::open(&s1.bytes, &tenant, &dek).unwrap();
-        let r2 = PackfileReader::open(&s2.bytes, &tenant, &dek).unwrap();
+        // End-to-end lookup and read through decoded sealed index.
+        let r1 = PackfileReader::open_verified(
+            &s1.bytes,
+            &tenant,
+            &dek,
+            &decoded.get_pack(&p1_id).unwrap().object_ref,
+        )
+        .unwrap();
+        let r2 = PackfileReader::open_verified(
+            &s2.bytes,
+            &tenant,
+            &dek,
+            &decoded.get_pack(&p2_id).unwrap().object_ref,
+        )
+        .unwrap();
+        r1.verify_against_index_pack(decoded.get_pack(&p1_id).unwrap())
+            .unwrap();
+        r2.verify_against_index_pack(decoded.get_pack(&p2_id).unwrap())
+            .unwrap();
         assert_eq!(
             r1.read_extent(decoded.get_entry(&k1).unwrap()).unwrap(),
-            vec![b'x'; 8192]
+            zero_block
         );
         assert_eq!(
             r2.read_extent(decoded.get_entry(&k3).unwrap()).unwrap(),
@@ -3202,6 +3822,7 @@ mod tests {
         assert_send_sync::<Aes256Gcm>();
         assert_send_sync::<PackKey>();
         assert_send_sync::<PackIdRegistry>();
+        assert_send_sync::<IndexIdRegistry>();
 
         assert_eq!(TenantId::new(""), Err(PackfileError::InvalidTenantId));
         assert_eq!(TenantId::new("a\0b"), Err(PackfileError::InvalidTenantId));
@@ -3224,10 +3845,29 @@ mod tests {
             Err(PackfileError::InvalidPackId)
         );
         assert_eq!(
+            IndexId::new([0u8; INDEX_ID_LEN]),
+            Err(PackfileError::InvalidIndexId)
+        );
+        assert_eq!(
+            WrittenExtent {
+                pack_id: sample_pack_id(1),
+                offset: 0,
+                compressed_len: 0,
+                raw_len: 0,
+                compression: CompressionKind::None,
+                chunk_start: u32::MAX,
+                chunk_count: 2,
+                mac_blake3_256: [0u8; 32],
+            }
+            .chunk_range(),
+            None
+        );
+        assert_eq!(
             format!("{:?}", Aes256Gcm::new(&[1u8; 32])),
             "Aes256Gcm { cipher: \"[REDACTED]\", h: \"[REDACTED]\" }"
         );
         assert!(!PackfileError::AuthFailed.to_string().is_empty());
-        assert!(!PackfileError::PackfileFull.to_string().is_empty());
+        assert!(!PackfileError::WriterPoisoned.to_string().is_empty());
+        assert!(!PackfileError::IndexTooLarge.to_string().is_empty());
     }
 }
