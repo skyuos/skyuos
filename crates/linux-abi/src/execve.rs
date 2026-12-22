@@ -443,7 +443,8 @@ pub struct ExecveParams<'a> {
     /// Exclusive top of the initial user stack (page-aligned, `< USER_VA_LIMIT`).
     pub stack_top: u64,
     /// Total virtual size of the initial user stack VMA (page-aligned, `>= PAGE_SIZE`; fixed-size
-    /// reservation with a non-mergeable `PROT_NONE` guard VMA immediately underneath).
+    /// reservation with an ordinary 1-page `PROT_NONE` guard VMA immediately underneath, which
+    /// `mprotect` can merge into the stack VMA if user code changes its protection).
     pub stack_size: u64,
     /// Maximum number of full file-backed or pure-BSS segment pages eagerly pre-populated during
     /// loading; remaining pages stay lazy (`DemandZero`). Defaults to [`DEFAULT_MAX_PREPOP_PAGES`].
@@ -3633,15 +3634,15 @@ mod tests {
     }
 
     #[test]
-    fn lazy_unlink_fail_closed_prot_none_efault_and_stack_overhead() {
+    fn lazy_unlink_keeps_prepopulated_and_returns_enoent_on_unfaulted() {
         let mut fs = mount_test_fs();
         let mut space = SpyVmSpace::new(4 * 1024 * 1024, 512);
         let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
         let mut cache = FilePageCache::new(64);
 
-        // 1. Unlinking a lazy execve image keeps pre-populated page 0 readable and fails closed
-        //    with ENOENT on unfaulted lazy page #70 (until LX18/LX30 adds exec-image pinning +
-        //    ETXTBSY).
+        // Unlinking a lazy execve image keeps pre-populated page 0 readable and fails closed
+        // with ENOENT on unfaulted lazy page #70 (exec-image pinning + ETXTBSY are LX18/LX30
+        // obligations, not yet implemented in-tree).
         let file_pages = 72u64;
         let phdrs = [Elf64Phdr {
             p_type: PT_LOAD,
@@ -3653,8 +3654,6 @@ mod tests {
             p_memsz: file_pages * PAGE_SIZE,
             p_align: PAGE_SIZE,
         }];
-        let mut data = vec![0x22u8; (file_pages * PAGE_SIZE) as usize];
-        data[0x200] = 0xCC;
         let elf = build_elf(
             ET_EXEC,
             0x0040_0200,
@@ -3694,31 +3693,65 @@ mod tests {
             Err(Errno::ENOENT)
         );
 
-        // 2. copy_exec_string_array maps PROT_NONE fault errors to EFAULT (not EACCES).
-        let guard_va = vmas
-            .find(USER_STACK_TOP - DEFAULT_STACK_SIZE - PAGE_SIZE)
-            .unwrap()
-            .start;
+        vmas.teardown(&mut space, &mut alloc, 1).unwrap();
+        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
+        assert_eq!(alloc.used_pages(), 0);
+    }
+
+    #[test]
+    fn copy_exec_string_array_maps_prot_none_to_efault() {
+        let mut fs = mount_test_fs();
+        let mut space = SpyVmSpace::new(256 * 1024, 64);
+        let mut alloc = FrameAllocator::from_vm_space(&space).unwrap();
+        let mut cache = FilePageCache::new(16);
+        let mut vmas = VmMapSet::new();
+
+        let guard_va = 0x2000_0000u64;
+        vmas.mmap_demand_zero(
+            &mut space,
+            &mut alloc,
+            1,
+            guard_va,
+            PAGE_SIZE,
+            ProtFlags::NONE,
+            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+        )
+        .unwrap();
+
         assert_eq!(
             copy_exec_string_array(
                 &mut space, &mut alloc, &mut vmas, &mut cache, &mut fs, 1, guard_va, 8, 64,
             ),
             Err(Errno::EFAULT)
         );
-
         vmas.teardown(&mut space, &mut alloc, 1).unwrap();
-        cache.evict_unreferenced(&mut space, &mut alloc).unwrap();
         assert_eq!(alloc.used_pages(), 0);
+    }
 
-        // 3. validate_exec_strings accounts for fixed auxv/random/align overhead (319 bytes).
+    #[test]
+    fn validate_exec_strings_enforces_exact_fixed_stack_overhead() {
+        const FIXED_OVERHEAD: usize = 319;
         let chunk = vec![b'a'; MAX_ARG_STR_LEN];
-        let full_chunks = (MAX_STACK_BYTES - 100) / (MAX_ARG_STR_LEN + 9);
-        let mut args: Vec<&[u8]> = vec![&chunk; full_chunks];
-        let used = 2 + 319 + full_chunks * (MAX_ARG_STR_LEN + 9);
-        let rem = MAX_STACK_BYTES - used;
-        let tail = vec![b'b'; rem.saturating_sub(9) + 1];
-        args.push(&tail);
-        let params_over = ExecveParams::new(b"x", &args, &[], TEST_CREDS, TEST_RANDOM);
-        assert_eq!(validate_exec_strings(&params_over), Err(Errno::E2BIG));
+        let stride = MAX_ARG_STR_LEN + 9;
+        // Pick enough full chunks so the remaining budget fits cleanly in one final arg string.
+        let full_chunks = (MAX_STACK_BYTES - FIXED_OVERHEAD - 2 - (MAX_ARG_STR_LEN / 2)) / stride;
+        let base_used = 2 + FIXED_OVERHEAD + full_chunks * stride;
+        let rem = MAX_STACK_BYTES - base_used;
+        let exact_tail_len = rem - 9;
+        assert!(exact_tail_len <= MAX_ARG_STR_LEN);
+
+        // Exact fit at MAX_STACK_BYTES - FIXED_STACK_OVERHEAD succeeds.
+        let tail_fit = vec![b'b'; exact_tail_len];
+        let mut args_fit: Vec<&[u8]> = vec![&chunk; full_chunks];
+        args_fit.push(&tail_fit);
+        let params_fit = ExecveParams::new(b"x", &args_fit, &[], TEST_CREDS, TEST_RANDOM);
+        assert_eq!(validate_exec_strings(&params_fit), Ok(()));
+
+        // 1 byte over (leaving only 318 bytes for fixed overhead) fails with E2BIG.
+        let tail_over_1 = vec![b'b'; exact_tail_len + 1];
+        let mut args_over_1: Vec<&[u8]> = vec![&chunk; full_chunks];
+        args_over_1.push(&tail_over_1);
+        let params_over_1 = ExecveParams::new(b"x", &args_over_1, &[], TEST_CREDS, TEST_RANDOM);
+        assert_eq!(validate_exec_strings(&params_over_1), Err(Errno::E2BIG));
     }
 }
