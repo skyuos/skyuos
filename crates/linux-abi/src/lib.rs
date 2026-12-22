@@ -13,6 +13,8 @@ pub mod fd_table;
 pub mod file_mmap;
 pub mod file_syscalls;
 pub mod frame_alloc;
+pub mod futex_rseq;
+pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;
 pub mod process;
@@ -69,6 +71,45 @@ pub use file_syscalls::{
     S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
+pub use futex_rseq::{
+    read_user_timespec, read_user_u32, read_user_u64, release_clear_child_tid,
+    release_clear_child_tid_with_cow, rseq_preempt_abort_if_in_cs,
+    rseq_preempt_abort_if_in_cs_with_cow, sys_arch_prctl, sys_arch_prctl_with_cow, sys_futex,
+    sys_futex_with_resolver, sys_get_robust_list, sys_get_robust_list_from_table,
+    sys_get_robust_list_with_cow, sys_rseq, sys_rseq_with_cow, sys_set_robust_list,
+    sys_set_tid_address, validate_futex_addr, wake_cleared_child_tids,
+    wake_cleared_child_tids_with_resolver, walk_robust_list_on_exit,
+    walk_robust_list_on_exit_with_cow, walk_robust_list_on_exit_with_resolver, write_user_u32,
+    write_user_u64, FutexKey, FutexTable, FutexWaitOutcome, FutexWaiter, RobustList,
+    RobustListHead, RobustWalkReport, RseqAbi, RseqCs, RseqRegistration, RseqTable, ARCH_GET_FS,
+    ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME,
+    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
+    FUTEX_TID_MASK, FUTEX_WAIT, FUTEX_WAITERS, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET,
+    ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT, RSEQ_ABI_ALIGN, RSEQ_ABI_SIZE,
+    RSEQ_CS_FLAG_NO_RESTART_ON_MIGRATE, RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT,
+    RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL, RSEQ_FLAG_UNREGISTER, SYS_GET_ROBUST_LIST,
+    SYS_SET_ROBUST_LIST,
+};
+pub use misc_syscalls::{
+    copy_uts_field, fstat_for_pseudo_node, generate_boot_id, getrandom_entropy_mode, makedev,
+    readlink_pseudo_node, render_proc_maps, render_proc_node, resolve_pseudo_path,
+    statx_for_pseudo_node, sys_getcpu, sys_getcpu_with_id, sys_getegid, sys_geteuid, sys_getgid,
+    sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getrandom_with_preempt,
+    sys_getresgid, sys_getresgid_with_saved, sys_getresuid, sys_getresuid_with_saved,
+    sys_getrlimit, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setrlimit, sys_setsid,
+    sys_sysinfo, sys_umask, sys_uname, validate_getrandom_flags, EntropyError, EntropyIoOutcome,
+    EntropyMode, EntropySource, MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode,
+    PseudoPathMatch, RLimit, ResourceLimits, SysInfo, UtsName, DEFAULT_RLIMIT_MEMLOCK,
+    DEFAULT_RLIMIT_MSGQUEUE, DEFAULT_RLIMIT_NOFILE_MAX, DEFAULT_RLIMIT_NPROC,
+    DEFAULT_RLIMIT_STACK_CUR, DEVFS_DEV_MINOR, DEV_NULL_RDEV, DEV_RANDOM_RDEV, DEV_URANDOM_RDEV,
+    DEV_ZERO_RDEV, DT_CHR, DT_CHR_TYPE, GETRANDOM_CHUNK_SIZE, GETRANDOM_MAX_LEN, GRND_INSECURE,
+    GRND_NONBLOCK, GRND_RANDOM, GRND_VALID_FLAGS, O_NOFOLLOW, PROCFS_DEV_MINOR, PSEUDO_DEV_MAJOR,
+    PSEUDO_MAX_COMPONENTS, PSEUDO_MAX_PATH_LEN, PSEUDO_MAX_RENDER_BYTES, PSEUDO_OBJECT_ID_BASE,
+    RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_SIZE, RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS,
+    SYSINFO_SIZE, S_IFCHR, UTSNAME_FIELD_LEN, UTSNAME_SIZE,
+};
 pub use page_fault::{
     resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,
     PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER, PF_ERR_WRITE,

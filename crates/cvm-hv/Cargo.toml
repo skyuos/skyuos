@@ -10,5 +10,9 @@ path = "src/bin/cvm-hv.rs"
 test = false
 bench = false
 
+[features]
+default = []
+test-console = ["hv-abi/test-console"]
+
 [dependencies]
 hv-abi = { path = "../hv-abi" }
