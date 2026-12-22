@@ -4,7 +4,25 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 ## HV19
 
-_Pending._
+- Branch: `gemini/HV19-partition-lifecycle`
+- Design amendment (`†`): Amended `docs/skyuos-design.md` §3.2 `PartitionControl` (`0x0105`) bullet with exact internal lifecycle states, transition guards, off-core and bounce-I/O quiescence preconditions, single-pass copy-then-validate reload semantics, fail-closed `Scrubbing` rollback, and error codes (`EPERM`/`EBUSY`/`EIO`/`EINVAL`).
+- Scope (zero `Cargo.toml`/`Cargo.lock` changes; zero `unsafe` in `partition_lifecycle.rs`):
+  - `crates/cvm-hv/src/context_switch.rs`: Added volatile `scrub(&mut self)` (with `compiler_fence(Ordering::SeqCst)`) on `SavedGprs`, `SegmentBases`, and `PartitionContext` (reusing `XsaveArea::scrub`).
+  - `crates/cvm-hv/src/dma_notify.rs`: Added lock-free `WorkerDoorbellSlot::clear_agent` (with `SeqCst` re-check on `pending_agents`) and `WorkerDoorbellTable::clear_agent_all` so stopping/scrubbing an agent never touches sibling doorbells.
+  - `crates/cvm-hv/src/p0_gate.rs`: Added lock-free `SnapAckQueue::clear_agent` (with `SeqCst` re-check on `pending_agents`) and `SnapAckQueueTable::clear_agent_all` so stopping/scrubbing an agent never touches sibling `SnapCommitAck` queue bits.
+  - `crates/cvm-hv/src/bounce_io.rs`: Added read-only `BounceArena::has_in_flight_or_quarantined_for_device` and `BounceIoService::{has_quarantined_for_device, has_any_quarantined, is_device_quiesced}`.
+  - `crates/cvm-hv/src/partition_lifecycle.rs` (exported and explicitly re-exported from `crates/cvm-hv/src/lib.rs`):
+    - **Privilege & target checks:** `check_p0_caller` rejects non-P0 callers with `Eperm`; `validate_target_agent` rejects Partition 0 (`0`), sparse gaps, and out-of-range IDs (`Einval`); `validate_scheduler_core` prevents acting on the wrong core's `CoreScheduler`.
+    - **State machine (`LifecycleSlotState`, `PartitionLifecycleTable`):** `ReadyToLoad` (`Empty`), `Loaded` (`Ready`), `Running`, `Quiescing` (`Stopped`), `Stopped`, `Scrubbing` (`Empty`, `scrub_required = true`), `Faulted`. Prevents double-start, reload-while-running, scrub-while-running, and restart-with-unscrubbed-memory. `mark_faulted` transitions a slot to `Faulted` with `scrub_required = true`, requiring `Stop` -> `Scrub` before reload/restart.
+    - **Quiesce / Stop (`handle_stop`):** Marks halted on `ActiveUserTracker` and `CoreScheduler`, checks off-core execution (sending local interrupt / remote event IPI and returning `Ebusy` while in `Quiescing` if active on core), checks `BounceQuiesceTracker` (`NoBounceActivity`, `PartitionBounceQuiesce`, `BounceIoQuiesceAdapter`), drains target-only pending events, doorbells, and `SnapCommitAck` bits, and unregisters from `CoreScheduler` leaving sibling slots and `host_quantum_deadline_ns` untouched.
+    - **Scrub (`handle_scrub`):** Transitions to `Scrubbing` before mutating, destroys all active user ASIDs (`1..=63`) and kernel ASID (`0`) with per-ASID `InvpcidKind::SingleContext` invalidation, volatile-zeroes `PartitionContext`, `vcpu_state`, entire RAM slice, and `[STATIC_DMA_ARENA]`. Any zeroize error returns `Eio` and keeps the slot in `Scrubbing` (`scrub_required = true`) blocking `LoadElf`/`Start`.
+    - **Reload (`handle_load_elf`):** Strictly bounds and single-pass copies `PartitionLoadSpec`, ELF64 image, and `BootInfo` page from Partition 0 memory (checking `P0ProtLayout::text_end` / `R_0` bounds and disjointness from non-P0 HPAs) into volatile-scrubbed (`ScrubGuard`) private buffers. Validates `BootInfo` via `decode_boot_info_page` + `encode_boot_info_page` + slot identity/geometry match + `validate_vcpu_shared_state_gpa`, validates W^X ELF64 via `validate_elf64`, constructs a verified kernel root via `AddressSpaceSet::init_agent` + `stage_elf_into_ram`, and verifies `verify_vcpu_shared_state_mapping`. Any post-mutation error destroys page tables, invalidates PCID `0`, and re-scrubs RAM/DMA/context (falling back to `Scrubbing` if re-zero fails).
+    - **Restart (`handle_start`):** Fresh starts from `Loaded` install a clean CPL3 `PartitionContext`, clear halted flag and pending events/doorbells/ack-queue bits, and re-register into `CoreScheduler` leaving siblings uninterrupted. Clean `Stopped` slots (`!scrub_required`) resume without clearing state.
+    - **`P0ExtensionHandler` wiring:** `PartitionLifecycleExtHandler` dispatches `P0Call::PartitionControl` (`0x0105`) through `dispatch_p0_call` / `dispatch_unified_hypercall` and forwards other extension calls to `inner`.
+- Pointers for `HV46`, `IT03`, `IT06`:
+  - Wrap `BounceIoExtHandler` (or `NoP0Extension`) with `PartitionLifecycleExtHandler` to handle both `BounceIo*` and `PartitionControl` in a single dispatch path.
+  - Pair `BounceIoQuiesceAdapter::new(&bounce_svc, device_for_partition)` (or `PartitionBounceQuiesce` when multiple agents share one upstream device) with `PartitionLifecycleTable::handle_stop`/`handle_scrub`/`handle_load_elf`.
+  - Note: `handle_load_elf` uses `AddressSpaceSet::init_agent` + `stage_elf_into_ram` (rather than raw `load_elf_image` on a pre-existing root) so `HV08`'s full `[KERNEL_TYPED_MEM]` W^X layout, 2 MiB DMA/untyped mappings, `PML4[511]` entry area, and `verify_partition_isolation` are all enforced on every reload.
 
 ## IO11
 

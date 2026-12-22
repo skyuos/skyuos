@@ -872,6 +872,24 @@ impl SnapAckQueue {
         self.len() == 0
     }
 
+    /// Clears all pending `SnapCommitAck` slot bits exclusively for agent
+    /// `partition_id`, returning the count of cleared slot bits (`0` if none
+    /// were pending or ID is invalid).
+    pub fn clear_agent(&self, partition_id: u16) -> usize {
+        if partition_id == 0 || usize::from(partition_id) > MAX_AGENTS {
+            return 0;
+        }
+        let agent_idx = usize::from(partition_id - 1);
+        let bit = 1u64 << agent_idx;
+        let cleared = self.agent_slots[agent_idx].swap(0, Ordering::AcqRel);
+        self.pending_agents.fetch_and(!bit, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if self.agent_slots[agent_idx].load(Ordering::Acquire) != 0 {
+            self.pending_agents.fetch_or(bit, Ordering::Release);
+        }
+        cleared.count_ones() as usize
+    }
+
     /// Clears all pending agent/slot bits (for quiesced resets/tests).
     pub fn reset(&self) {
         self.pending_agents.store(0, Ordering::Release);
@@ -905,6 +923,16 @@ impl SnapAckQueueTable {
     #[must_use]
     pub fn queue(&self, worker_id: u16) -> Option<&SnapAckQueue> {
         self.queues.get(usize::from(worker_id))
+    }
+
+    /// Clears all pending `SnapCommitAck` slot bits exclusively for agent
+    /// `partition_id` across all Partition 0 worker queues.
+    pub fn clear_agent_all(&self, partition_id: u16) -> usize {
+        let mut cleared = 0usize;
+        for q in &self.queues {
+            cleared += q.clear_agent(partition_id);
+        }
+        cleared
     }
 }
 

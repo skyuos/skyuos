@@ -384,6 +384,33 @@ impl SavedGprs {
     pub const fn validate_sysret_return(&self) -> Result<(), HvStatus> {
         validate_sysret_frame(self.rip, self.rflags)
     }
+
+    /// Volatile-zeroes all saved general-purpose registers, `RSP`, `RIP`, and
+    /// `RFLAGS` followed by a `SeqCst` compiler fence.
+    pub fn scrub(&mut self) {
+        // Safety: every field is uniquely borrowed through `&mut self`.
+        unsafe {
+            core::ptr::write_volatile(&mut self.rax, 0);
+            core::ptr::write_volatile(&mut self.rbx, 0);
+            core::ptr::write_volatile(&mut self.rcx, 0);
+            core::ptr::write_volatile(&mut self.rdx, 0);
+            core::ptr::write_volatile(&mut self.rsi, 0);
+            core::ptr::write_volatile(&mut self.rdi, 0);
+            core::ptr::write_volatile(&mut self.rbp, 0);
+            core::ptr::write_volatile(&mut self.r8, 0);
+            core::ptr::write_volatile(&mut self.r9, 0);
+            core::ptr::write_volatile(&mut self.r10, 0);
+            core::ptr::write_volatile(&mut self.r11, 0);
+            core::ptr::write_volatile(&mut self.r12, 0);
+            core::ptr::write_volatile(&mut self.r13, 0);
+            core::ptr::write_volatile(&mut self.r14, 0);
+            core::ptr::write_volatile(&mut self.r15, 0);
+            core::ptr::write_volatile(&mut self.rsp, 0);
+            core::ptr::write_volatile(&mut self.rip, 0);
+            core::ptr::write_volatile(&mut self.rflags, 0);
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
 }
 
 impl From<&UserRegs> for SavedGprs {
@@ -515,6 +542,18 @@ impl SegmentBases {
         msr.write_msr(IA32_GS_BASE_MSR, self.gs_base);
         msr.write_msr(IA32_KERNEL_GS_BASE_MSR, self.kernel_gs_base);
         Ok(())
+    }
+
+    /// Volatile-zeroes `FSBASE`, `GSBASE`, and `KERNEL_GS_BASE` followed by a
+    /// `SeqCst` compiler fence.
+    pub fn scrub(&mut self) {
+        // Safety: every field is uniquely borrowed through `&mut self`.
+        unsafe {
+            core::ptr::write_volatile(&mut self.fs_base, 0);
+            core::ptr::write_volatile(&mut self.gs_base, 0);
+            core::ptr::write_volatile(&mut self.kernel_gs_base, 0);
+        }
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -1040,6 +1079,15 @@ impl PartitionContext {
         self.segment_bases.validate_user()?;
         self.xsave.validate(config)?;
         Ok(())
+    }
+
+    /// Volatile-zeroes all GPRs, segment bases, and the full 4 KiB `XSAVE`
+    /// buffer, followed by a `SeqCst` compiler fence.
+    pub fn scrub(&mut self) {
+        self.gprs.scrub();
+        self.segment_bases.scrub();
+        self.xsave.scrub();
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
