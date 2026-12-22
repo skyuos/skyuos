@@ -1,9 +1,9 @@
 //! Per-tenant encrypted LZ4 packfile format and sealed index object (`docs/skyuos-design.md` §7.1).
 //!
 //! Implements `CK04-packfile-format` in pure safe `#![no_std]` Rust (`#![forbid(unsafe_code)]`):
-//! - **HKDF-SHA256 (RFC 5869):** internal `hkdf_extract` / `hkdf_expand` and public
-//!   domain-separated key derivations [`derive_pack_key`], [`derive_extent_mac_key`],
-//!   and [`derive_index_key`] built over the crate's existing `sha2 0.11` dependency
+//! - **HKDF-SHA256 (RFC 5869):** internal `hkdf_extract` / `hkdf_expand` and
+//!   domain-separated key derivations `derive_pack_key`, `derive_extent_mac_key`,
+//!   and `derive_index_key` (all crate-private) built over the crate's existing `sha2 0.11` dependency
 //!   with zeroized intermediates.
 //! - **AES-256-GCM (NIST SP 800-38D / RFC 5116):** crate-private `Aes256Gcm` built
 //!   over the existing `aes::Aes256Enc` (`aes 0.9`) with branchless bitwise
@@ -67,7 +67,7 @@
 //!    - `index_id`: `[u8; 16]` (nonzero single-use random ID)
 //!    - `ct_len`: `u32` (length of encrypted canonical body)
 //! 2. Encrypted canonical body (`AES-256-GCM`, nonce `[0u8; 12]`, key from
-//!    [`derive_index_key`], AAD binding `INDEX_AAD_DOMAIN`, `tenant_id`,
+//!    `derive_index_key`, AAD binding `INDEX_AAD_DOMAIN`, `tenant_id`,
 //!    `index_id`, `ct_len`):
 //!    - `ciphertext`: `[u8; ct_len]`
 //!    - `tag`: `[u8; 16]`
@@ -89,6 +89,7 @@ use ckpt_types::{ObjectRef, DIGEST_256_LEN, MAX_OBJECT_KEY_LEN, MAX_PACKS};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::identity::EntropySource;
 use crate::mock_kms::DEK_LEN;
 
 /// Magic bytes identifying a SkyuOS packfile header (version 1).
@@ -170,7 +171,10 @@ pub const MAX_TENANT_ID_LEN: usize = 255;
 pub const MAX_EXTENT_KEY_LEN: usize = MAX_OBJECT_KEY_LEN;
 
 /// Maximum allowed number of entries in a [`PackIndex`].
-pub const MAX_INDEX_ENTRIES: usize = 1_048_576;
+///
+/// Bounded so even worst-case minimum-size entries (`78` bytes each) fit within
+/// [`MAX_PACK_INDEX_BYTES`] (64 MiB).
+pub const MAX_INDEX_ENTRIES: usize = 800_000;
 
 /// Encoded header length of each extent inside the decrypted plaintext stream
 /// (`compression: u8` + `raw_len: u32` + `stored_len: u32`).
@@ -232,6 +236,7 @@ const _: () = {
     assert!(PACKFILE_CHUNK_OVERHEAD == 24);
     assert!(PACKFILE_META_FRAME_LEN == 28);
     assert!(PACKFILE_FOOTER_LEN == 40);
+    assert!(MAX_INDEX_ENTRIES * MIN_INDEX_ENTRY_WIRE_LEN <= MAX_PACK_INDEX_BYTES);
 };
 
 /// Errors returned by HKDF, AES-256-GCM, packfile, and sealed pack index operations.
@@ -245,6 +250,8 @@ pub enum PackfileError {
     InvalidPackId,
     /// Index identifier was all zeros.
     InvalidIndexId,
+    /// CSPRNG [`EntropySource`] failed while generating a fresh ID.
+    EntropyFailed,
     /// Tenant DEK was all zeros.
     DegenerateKey,
     /// Requested HKDF-Expand output length exceeded `255 * 32` bytes.
@@ -351,6 +358,7 @@ impl fmt::Display for PackfileError {
             ),
             Self::InvalidPackId => f.write_str("pack ID must be nonzero"),
             Self::InvalidIndexId => f.write_str("index ID must be nonzero"),
+            Self::EntropyFailed => f.write_str("entropy source failed while generating ID"),
             Self::DegenerateKey => f.write_str("tenant DEK must not be all zeros"),
             Self::HkdfLengthTooLarge => f.write_str("HKDF-Expand output exceeds 255 * 32 bytes"),
             Self::MessageTooLarge => f.write_str("message exceeds AES-256-GCM length limit"),
@@ -548,8 +556,24 @@ impl TryFrom<String> for ExtentKey {
 pub struct PackId([u8; PACK_ID_LEN]);
 
 impl PackId {
-    /// Wraps a raw 128-bit pack ID, rejecting all-zero values.
-    pub fn new(bytes: [u8; PACK_ID_LEN]) -> Result<Self, PackfileError> {
+    /// Generates a fresh nonzero random 128-bit pack ID from `rng`.
+    ///
+    /// Retries once if the entropy source produces all zeros (probability `2^-128`);
+    /// returns [`PackfileError::InvalidPackId`] if a second draw is also zero.
+    pub fn generate(rng: &mut impl EntropySource) -> Result<Self, PackfileError> {
+        let mut bytes = [0u8; PACK_ID_LEN];
+        for _ in 0..2 {
+            rng.fill_bytes(&mut bytes)
+                .map_err(|_| PackfileError::EntropyFailed)?;
+            if !is_all_zero(&bytes) {
+                return Ok(Self(bytes));
+            }
+        }
+        Err(PackfileError::InvalidPackId)
+    }
+
+    /// Wraps a raw 128-bit pack ID decoded from wire bytes, rejecting all-zero values.
+    pub(crate) fn new(bytes: [u8; PACK_ID_LEN]) -> Result<Self, PackfileError> {
         if is_all_zero(&bytes) {
             return Err(PackfileError::InvalidPackId);
         }
@@ -573,9 +597,10 @@ impl PackId {
 
 /// Tracks issued [`PackId`] values so a caller never reuses a pack ID across encryptions.
 ///
-/// Required by [`PackfileWriter::new`]. Persistent uniqueness across reboots is
-/// enforced by `CK05`/`CK06` using CSPRNG entropy and manifest history.
-#[derive(Clone, Debug, Default)]
+/// Intentionally non-`Clone` to prevent accidental registry duplication. Required by
+/// [`PackfileWriter::new`]. Persistent uniqueness across reboots is enforced by
+/// `CK05`/`CK06` using CSPRNG entropy (never re-encrypting a retried/journaled ID).
+#[derive(Debug, Default)]
 pub struct PackIdRegistry {
     used: BTreeSet<PackId>,
 }
@@ -622,8 +647,24 @@ impl PackIdRegistry {
 pub struct IndexId([u8; INDEX_ID_LEN]);
 
 impl IndexId {
-    /// Wraps a raw 128-bit index ID, rejecting all-zero values.
-    pub fn new(bytes: [u8; INDEX_ID_LEN]) -> Result<Self, PackfileError> {
+    /// Generates a fresh nonzero random 128-bit index ID from `rng`.
+    ///
+    /// Retries once if the entropy source produces all zeros (probability `2^-128`);
+    /// returns [`PackfileError::InvalidIndexId`] if a second draw is also zero.
+    pub fn generate(rng: &mut impl EntropySource) -> Result<Self, PackfileError> {
+        let mut bytes = [0u8; INDEX_ID_LEN];
+        for _ in 0..2 {
+            rng.fill_bytes(&mut bytes)
+                .map_err(|_| PackfileError::EntropyFailed)?;
+            if !is_all_zero(&bytes) {
+                return Ok(Self(bytes));
+            }
+        }
+        Err(PackfileError::InvalidIndexId)
+    }
+
+    /// Wraps a raw 128-bit index ID decoded from wire bytes, rejecting all-zero values.
+    pub(crate) fn new(bytes: [u8; INDEX_ID_LEN]) -> Result<Self, PackfileError> {
         if is_all_zero(&bytes) {
             return Err(PackfileError::InvalidIndexId);
         }
@@ -646,7 +687,9 @@ impl IndexId {
 }
 
 /// Tracks issued [`IndexId`] values so a caller never reuses an index encryption key/nonce pair.
-#[derive(Clone, Debug, Default)]
+///
+/// Intentionally non-`Clone` to prevent accidental registry duplication.
+#[derive(Debug, Default)]
 pub struct IndexIdRegistry {
     used: BTreeSet<IndexId>,
 }
@@ -696,14 +739,14 @@ impl PackKey {
     /// Wraps raw 32-byte key material.
     #[inline]
     #[must_use]
-    pub const fn new(bytes: [u8; PACK_KEY_LEN]) -> Self {
+    pub(crate) const fn new(bytes: [u8; PACK_KEY_LEN]) -> Self {
         Self(bytes)
     }
 
     /// Returns the raw 32-byte key material.
     #[inline]
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; PACK_KEY_LEN] {
+    pub(crate) const fn as_bytes(&self) -> &[u8; PACK_KEY_LEN] {
         &self.0
     }
 }
@@ -814,7 +857,7 @@ fn derive_domain_key(
 
 /// Derives a unique 32-byte per-packfile AES-256 key from `(tenant_dek, tenant_id, pack_id)`
 /// using RFC 5869 HKDF-SHA256 with domain separation (`PACK_HKDF_DOMAIN`).
-pub fn derive_pack_key(
+pub(crate) fn derive_pack_key(
     tenant_dek: &[u8; PACKFILE_DEK_LEN],
     tenant_id: &TenantId,
     pack_id: &PackId,
@@ -830,7 +873,7 @@ pub fn derive_pack_key(
 
 /// Derives a unique 32-byte keyed-BLAKE3 extent MAC key from `(tenant_dek, tenant_id, pack_id)`
 /// using RFC 5869 HKDF-SHA256 with domain separation (`EXTENT_MAC_HKDF_DOMAIN`).
-pub fn derive_extent_mac_key(
+pub(crate) fn derive_extent_mac_key(
     tenant_dek: &[u8; PACKFILE_DEK_LEN],
     tenant_id: &TenantId,
     pack_id: &PackId,
@@ -851,7 +894,7 @@ pub fn derive_extent_mac_key(
 
 /// Derives a unique 32-byte per-index AES-256 key from `(tenant_dek, tenant_id, index_id)`
 /// using RFC 5869 HKDF-SHA256 with domain separation (`INDEX_HKDF_DOMAIN`).
-pub fn derive_index_key(
+pub(crate) fn derive_index_key(
     tenant_dek: &[u8; PACKFILE_DEK_LEN],
     tenant_id: &TenantId,
     index_id: &IndexId,
@@ -1183,7 +1226,7 @@ fn gf128_mul_constant_time(x: u128, h: u128) -> u128 {
 
 /// Builds the unique 96-bit AES-256-GCM nonce for `chunk_index` within a single-use packfile.
 ///
-/// Rejects `u32::MAX` (reserved for [`PACK_META_NONCE`]).
+/// Callers must reject `u32::MAX` (reserved for [`PACK_META_NONCE`]).
 #[inline]
 pub(crate) const fn chunk_nonce(chunk_index: u32) -> [u8; GCM_NONCE_LEN] {
     let idx = chunk_index.to_le_bytes();
@@ -1640,10 +1683,11 @@ impl PackfileWriter {
         }
 
         self.stream_len = new_stream_len;
-        self.extent_count = self
-            .extent_count
-            .checked_add(1)
-            .ok_or(PackfileError::IntegerOverflow)?;
+        let Some(new_extent_count) = self.extent_count.checked_add(1) else {
+            self.poisoned = true;
+            return Err(PackfileError::IntegerOverflow);
+        };
+        self.extent_count = new_extent_count;
 
         Ok(WrittenExtent {
             pack_id: self.pack_id,
@@ -3635,6 +3679,64 @@ mod tests {
 
     #[test]
     fn id_registries_reject_zero_and_duplicates() {
+        struct SeqEntropy {
+            outputs: Vec<Result<[u8; 16], crate::identity::IdentityError>>,
+            pos: usize,
+        }
+        impl EntropySource for SeqEntropy {
+            fn fill_bytes(
+                &mut self,
+                dest: &mut [u8],
+            ) -> Result<(), crate::identity::IdentityError> {
+                let item = self.outputs[self.pos];
+                self.pos += 1;
+                let bytes = item?;
+                dest.copy_from_slice(&bytes);
+                Ok(())
+            }
+        }
+
+        // Retries once on zero draw and succeeds on nonzero second draw.
+        let mut rng_retry = SeqEntropy {
+            outputs: vec![Ok([0u8; 16]), Ok([0xab; 16]), Ok([0u8; 16]), Ok([0xcd; 16])],
+            pos: 0,
+        };
+        let gp = PackId::generate(&mut rng_retry).unwrap();
+        assert_eq!(gp.as_bytes(), &[0xab; 16]);
+        let gi = IndexId::generate(&mut rng_retry).unwrap();
+        assert_eq!(gi.as_bytes(), &[0xcd; 16]);
+
+        // Rejects two consecutive zero draws.
+        let mut rng_zero = SeqEntropy {
+            outputs: vec![Ok([0u8; 16]), Ok([0u8; 16]), Ok([0u8; 16]), Ok([0u8; 16])],
+            pos: 0,
+        };
+        assert_eq!(
+            PackId::generate(&mut rng_zero),
+            Err(PackfileError::InvalidPackId)
+        );
+        assert_eq!(
+            IndexId::generate(&mut rng_zero),
+            Err(PackfileError::InvalidIndexId)
+        );
+
+        // Propagates EntropySource errors.
+        let mut rng_fail = SeqEntropy {
+            outputs: vec![
+                Err(crate::identity::IdentityError::EntropyFailed),
+                Err(crate::identity::IdentityError::EntropyFailed),
+            ],
+            pos: 0,
+        };
+        assert_eq!(
+            PackId::generate(&mut rng_fail),
+            Err(PackfileError::EntropyFailed)
+        );
+        assert_eq!(
+            IndexId::generate(&mut rng_fail),
+            Err(PackfileError::EntropyFailed)
+        );
+
         let mut pack_reg = PackIdRegistry::new();
         let p1 = sample_pack_id(1);
         assert_eq!(
