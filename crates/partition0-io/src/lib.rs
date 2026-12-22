@@ -13,9 +13,11 @@ pub mod flush_group;
 pub mod gro_receive;
 pub mod harvester;
 pub mod identity;
+pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
+pub mod packfile;
 pub mod poll_sleep;
 pub mod runtime;
 pub mod upstream_blk;
@@ -68,6 +70,23 @@ pub use identity::{
     EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
     X25519_KEY_LEN,
 };
+pub use l3_forwarder::{
+    build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
+    update_partial_csum_ipv4_addr, AgentId, ArpCache, ArpCacheEntry, ArpConfig, ArpDropReason,
+    ArpPacket, ArpProcessOutcome, ArpResolveOutcome, ArpStats, DropReason, EgressPolicy,
+    EgressRule, ForwarderConfig, ForwarderError, ForwarderStats, ForwardingMode, InboundOutcome,
+    Ipv4Cidr, L3Forwarder, L4Proto, NatEntry, NatKey, OutboundArpOutcome, OutboundOutcome,
+    PendingArpFrame, PortRange, RejectDetail, ARP_FRAME_LEN, ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET,
+    ARP_OP_REPLY, ARP_OP_REQUEST, ARP_PKT_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4, BROADCAST_MAC,
+    DEFAULT_ARP_RETRY_INTERVAL_NS, DEFAULT_ARP_TTL_NS, DEFAULT_MAX_ARP_ENTRIES,
+    DEFAULT_MAX_NAT_ENTRIES, DEFAULT_MAX_NAT_ENTRIES_PER_AGENT, DEFAULT_MAX_PENDING_ARP_FRAMES,
+    DEFAULT_MAX_PENDING_PER_AGENT, DEFAULT_NAT_ICMP_IDLE_TIMEOUT_NS, DEFAULT_NAT_IDLE_TIMEOUT_NS,
+    DEFAULT_NAT_TCP_CLOSED_TIMEOUT_NS, DEFAULT_NAT_TCP_RST_TIMEOUT_NS,
+    DEFAULT_NAT_UDP_IDLE_TIMEOUT_NS, DEFAULT_PENDING_ARP_TTL_NS, DEFAULT_PORT_RANGE_END,
+    DEFAULT_PORT_RANGE_START, DROP_REASON_COUNT, ETH_TYPE_ARP, GUEST_GATEWAY_IPV4, GUEST_IPV4_ADDR,
+    GUEST_IPV4_PREFIX_LEN, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_MIN_HDR_LEN,
+    IPV4_RF_AND_FRAG_MASK, IP_PROTO_ICMP,
+};
 pub use mock_kms::{
     build_pop_transcript, seal_dek_for_recipient, unwrap_dek_with_handle, CoordinatorGrantSigner,
     IssuedNonce, KmsError, MockKms, PlacementGrant, PlaintextDek, ReleaseDeksRequest,
@@ -83,6 +102,18 @@ pub use net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use packfile::{
+    CompressionKind, ExtentKey, IndexId, PackId, PackIndex, PackIndexEntry, PackIndexPack, PackKey,
+    PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId, WrittenExtent,
+    AES256_KEY_LEN, EXTENT_HEADER_LEN, EXTENT_MAC_HKDF_DOMAIN, GCM_BLOCK_LEN, GCM_NONCE_LEN,
+    GCM_TAG_LEN, INDEX_AAD_DOMAIN, INDEX_HKDF_DOMAIN, INDEX_ID_LEN, MAX_EXTENT_KEY_LEN,
+    MAX_INDEX_ENTRIES, MAX_PACK_INDEX_BYTES, MAX_TENANT_ID_LEN, PACKFILE_CHUNK_OVERHEAD,
+    PACKFILE_CHUNK_SIZE, PACKFILE_DEK_LEN, PACKFILE_FOOTER_LEN, PACKFILE_FOOTER_MAGIC,
+    PACKFILE_MAGIC, PACKFILE_MAX_BYTES, PACKFILE_MAX_EXTENT_BYTES, PACKFILE_META_FRAME_LEN,
+    PACKFILE_VERSION, PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN,
+    PACK_INDEX_FOOTER_MAGIC, PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
+    PACK_META_AAD_DOMAIN,
+};
 pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
     FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,

@@ -9,6 +9,7 @@ pub mod console;
 pub mod epoll;
 pub mod errno;
 pub mod eventfd;
+pub mod execve;
 pub mod fd_table;
 pub mod file_mmap;
 pub mod file_syscalls;
@@ -20,6 +21,7 @@ pub mod pipe;
 pub mod process;
 pub mod run_loop;
 pub mod scheduler;
+pub mod signals;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
@@ -44,6 +46,18 @@ pub use errno::Errno;
 pub use eventfd::{
     validate_eventfd_flags, EventFd, EventFdFlags, EventFdTable, EFD_CLOEXEC, EFD_NONBLOCK,
     EFD_SEMAPHORE, EVENTFD_MAX_VALUE, EVENTFD_VALID_FLAGS, EVENTFD_VALUE_SIZE,
+};
+pub use execve::{
+    copy_exec_string_array, execve_elf, load_elf_image, parse_elf64, parse_elf64_from_fs,
+    reset_regs_for_exec, Elf64Header, Elf64Phdr, ExecveError, ExecveParams, ExecveResult,
+    LoadSegment, LoadedImageInfo, ParsedElf, TlsSegment, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY,
+    AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
+    AT_RANDOM, AT_SECURE, AT_UID, DEFAULT_CLKTCK, DEFAULT_INTERP_LOAD_BIAS,
+    DEFAULT_MAX_PREPOP_PAGES, DEFAULT_PIE_LOAD_BIAS, DEFAULT_RFLAGS, DEFAULT_STACK_SIZE,
+    ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN,
+    ET_EXEC, EV_CURRENT, MAX_ARGS, MAX_ARG_STR_LEN, MAX_ELF_TOTAL_MEMSZ, MAX_ENVS, MAX_INTERP_LEN,
+    MAX_PHNUM, MAX_STACK_BYTES, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_STACK,
+    PT_INTERP, PT_LOAD, PT_NULL, PT_PHDR, PT_TLS, USER_STACK_TOP,
 };
 pub use fd_table::{
     FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
@@ -136,6 +150,24 @@ pub use scheduler::{
     clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,
     TimerPreemptHandler, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, DEFAULT_QUANTUM_NS,
     NSEC_PER_SEC,
+};
+pub use signals::{
+    default_action, deliver_pending_signal, force_signal, is_rt_signal, is_uncatchable_signal,
+    is_valid_signal, kill, kill_with_outcome, rt_sigaction, rt_sigprocmask, sanitize_user_rflags,
+    send_signal_group, send_signal_task, should_auto_reap_child, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigreturn_or_kill, tgkill, tgkill_with_outcome,
+    DefaultAction, PendingSignals, QueuedSignal, RtSigFrame, SigAction, SigContext, SigFlags,
+    SigInfo, SigSet, SigStack, SignalDelivery, SignalDispositions, SignalFaultReason,
+    SignalSendOutcome, SignalTable, SigreturnError, UContext, CLD_CONTINUED, CLD_DUMPED,
+    CLD_EXITED, CLD_KILLED, CLD_STOPPED, MAX_RT_SIGNALS_PER_TASK, RED_ZONE_SIZE, RT_SIGFRAME_MAGIC,
+    RT_SIGFRAME_SIGINFO_OFFSET, RT_SIGFRAME_SIZE, RT_SIGFRAME_UCONTEXT_OFFSET, SA_NOCLDSTOP,
+    SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO,
+    SIGABRT, SIGACTION_SIZE, SIGALRM, SIGCONT, SIGCONTEXT_SIZE, SIGFPE, SIGHUP, SIGILL,
+    SIGINFO_SIZE, SIGINT, SIGIO, SIGIOT, SIGPIPE, SIGPOLL, SIGPROF, SIGPWR, SIGQUIT, SIGRTMAX,
+    SIGRTMIN, SIGSET_SIZE, SIGSTKFLT, SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
+    SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN,
+    SIG_SETMASK, SIG_UNBLOCK, SI_KERNEL, SI_QUEUE, SI_TKILL, SI_USER, SS_DISABLE, UCONTEXT_SIZE,
+    USER_CS,
 };
 pub use syscall::*;
 pub use task::{is_valid_user_asid, Task, TaskId, TaskState};

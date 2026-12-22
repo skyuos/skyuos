@@ -976,6 +976,11 @@ impl ProcessTable {
         self.thread_groups.get(&tgid)
     }
 
+    /// Iterates over all live and unreaped zombie thread groups in TGID order.
+    pub fn thread_groups(&self) -> impl Iterator<Item = (&TaskId, &ThreadGroup)> {
+        self.thread_groups.iter()
+    }
+
     /// Returns `(asid, &VmMapSet, refcount)` for `id`.
     pub fn addr_space(&self, id: AddrSpaceId) -> Option<(u16, &VmMapSet, usize)> {
         self.addr_spaces

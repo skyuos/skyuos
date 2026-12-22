@@ -9,6 +9,8 @@ source "${SCRIPT_DIR}/verify-versions.env"
 KANI_PACKAGES=(
     "hv-abi"
     "virtio-guest"
+    "ostd-hv"
+    "partition0-io"
 )
 
 if ! command -v cargo-kani >/dev/null 2>&1; then

@@ -68,6 +68,15 @@ const MMU_OP_SIZE: usize = size_of::<MmuOp>();
 /// `copy_to_user`.
 pub const USER_SHADOW_MAP_CAPACITY: usize = 256;
 
+/// Crate-private backing array capacity for [`ShadowMap`]. Shrunk strictly
+/// under `#[cfg(kani)]` so CBMC checks the real `ShadowMap` / `copy_*_user`
+/// paths without 256x unroll blowup; the re-exported public constant
+/// [`USER_SHADOW_MAP_CAPACITY`] always remains `256`.
+#[cfg(not(kani))]
+const SHADOW_MAP_STORAGE_CAP: usize = USER_SHADOW_MAP_CAPACITY;
+#[cfg(kani)]
+const SHADOW_MAP_STORAGE_CAP: usize = 4;
+
 const _: () = {
     assert!(size_of::<MmuOp>() == 24);
     assert!(align_of::<MmuOp>() == 8);
@@ -78,6 +87,23 @@ const _: () = {
     assert!(MMU_BATCH_STAGING_CAPACITY == MMU_WORK_BUDGET as usize);
     assert!(MMU_BATCH_STAGING_CAPACITY * MMU_OP_SIZE <= MMU_BATCH_STAGING.len);
     assert!(size_of::<ShadowEntry>() == 24);
+    // Drift guards pinning constants mirrored in `verify/verus/ostd_hv_frame.rs`.
+    assert!(PAGE_SIZE == 4096);
+    assert!(hv_abi::LARGE_PAGE_SIZE == 2 * 1024 * 1024);
+    assert!(STATIC_DMA_ARENA_SIZE == 16 * 1024 * 1024);
+    assert!(USER_VA_LIMIT == (1u64 << 47));
+    assert!(MAX_USER_ASIDS == 63);
+    assert!(MMU_WORK_BUDGET == 64);
+    assert!(MMU_BATCH_STAGING.offset == 0);
+    assert!(MMU_BATCH_STAGING.len == 0x1000);
+    assert!(MMU_BATCH_STAGING_CAPACITY == 64);
+    assert!(size_of::<hv_abi::VcpuSharedState>() == 64);
+    assert!(align_of::<hv_abi::VcpuSharedState>() == 64);
+    assert!(USER_SHADOW_MAP_CAPACITY == 256);
+    assert!(ProtFlags::NONE.bits() == 0);
+    assert!(ProtFlags::READ.bits() == 1);
+    assert!(ProtFlags::WRITE.bits() == 2);
+    assert!(ProtFlags::EXEC.bits() == 4);
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -102,14 +128,14 @@ impl ShadowEntry {
 /// translation cache updated strictly from committed `MmuProgress` prefixes.
 #[derive(Debug)]
 struct ShadowMap {
-    entries: [ShadowEntry; USER_SHADOW_MAP_CAPACITY],
+    entries: [ShadowEntry; SHADOW_MAP_STORAGE_CAP],
     len: usize,
 }
 
 impl ShadowMap {
     const fn new() -> Self {
         Self {
-            entries: [ShadowEntry::EMPTY; USER_SHADOW_MAP_CAPACITY],
+            entries: [ShadowEntry::EMPTY; SHADOW_MAP_STORAGE_CAP],
             len: 0,
         }
     }
@@ -451,12 +477,22 @@ impl<'a> OstdUserSpace<'a> {
                 op.flags,
                 op.pad,
             ];
-            for (w_idx, word) in words.into_iter().enumerate() {
-                // SAFETY: `from_raw_parts` guarantees `staging_base` is 4-byte aligned
-                // and has space for `staging_cap * MMU_OP_SIZE` bytes; `idx < staging_cap`
-                // and `w_idx < 6` keep every offset aligned and strictly in bounds.
-                let ptr = unsafe { self.staging_base.add(byte_off + w_idx * 4) }.cast::<u32>();
-                unsafe { AtomicU32::from_ptr(ptr) }.store(word.to_le(), Ordering::Relaxed);
+            // SAFETY: `from_raw_parts` guarantees `staging_base` is 4-byte aligned
+            // and has space for `staging_cap * MMU_OP_SIZE` bytes; `idx < staging_cap`
+            // keeps all 6 word offsets aligned and strictly in bounds.
+            unsafe {
+                AtomicU32::from_ptr(self.staging_base.add(byte_off).cast::<u32>())
+                    .store(words[0].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 4).cast::<u32>())
+                    .store(words[1].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 8).cast::<u32>())
+                    .store(words[2].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 12).cast::<u32>())
+                    .store(words[3].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 16).cast::<u32>())
+                    .store(words[4].to_le(), Ordering::Relaxed);
+                AtomicU32::from_ptr(self.staging_base.add(byte_off + 20).cast::<u32>())
+                    .store(words[5].to_le(), Ordering::Relaxed);
             }
         }
         // Ensure all staged `MmuOp` words are visible before the `MmuBatch` syscall.
@@ -503,10 +539,10 @@ impl<'a> OstdUserSpace<'a> {
             });
         }
         let count = ops.len().min(self.staging_cap);
-        let valid_prefix = ops[..count]
-            .iter()
-            .take_while(|op| self.validate_mmu_op(op))
-            .count();
+        let mut valid_prefix = 0usize;
+        while valid_prefix < count && self.validate_mmu_op(&ops[valid_prefix]) {
+            valid_prefix += 1;
+        }
 
         if valid_prefix == 0 {
             return Ok(MmuProgress {
@@ -608,6 +644,15 @@ impl<'a> OstdUserSpace<'a> {
             });
         }
         let progress = call(asid, vaddr, len).map_err(FrameError::from)?;
+        if progress.status == HvStatus::Ok.as_u32()
+            && (progress.resume_vaddr <= vaddr
+                || progress.resume_vaddr > end
+                || !progress.resume_vaddr.is_multiple_of(PAGE_SIZE))
+        {
+            return Err(FrameError::InvalidState);
+        }
+        // Non-Ok progress still removes `[vaddr, min(resume_vaddr, end))` conservatively
+        // so any prefix unmapped before the error cannot remain usable by `copy_*_user`.
         if progress.resume_vaddr > vaddr {
             let committed_end = progress.resume_vaddr.min(end);
             self.shadow.remove_range(asid, vaddr, committed_end);
@@ -644,7 +689,10 @@ impl<'a> OstdUserSpace<'a> {
             if p.status != HvStatus::Ok.as_u32() {
                 return Ok(p);
             }
-            if p.resume_vaddr <= cur || p.resume_vaddr > end {
+            if p.resume_vaddr <= cur
+                || p.resume_vaddr > end
+                || !p.resume_vaddr.is_multiple_of(PAGE_SIZE)
+            {
                 return Err(FrameError::InvalidState);
             }
             cur = p.resume_vaddr;
@@ -940,6 +988,10 @@ impl VmSpaceOps for OstdUserSpace<'_> {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+#[path = "kani_harnesses.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {
@@ -2122,6 +2174,18 @@ mod tests {
             assert_eq!(
                 us.map_batch_with(asid, &[MmuOp::unmap(va)], |_, _, _| Err(HvStatus::Eio)),
                 Err(FrameError::Hypercall(HvStatus::Eio))
+            );
+            us.copy_from_user(asid, va, &mut buf).unwrap();
+            assert_eq!(buf, [1, 2, 3, 4]);
+
+            // `Ok` with non-advancing `resume_vaddr == vaddr` fails without removing shadow.
+            assert_eq!(
+                us.unmap_with(asid, va, 5 * PAGE_SIZE, |_, cur, _| Ok(MmuProgress {
+                    done: 0,
+                    status: HvStatus::Ok.as_u32(),
+                    resume_vaddr: cur,
+                })),
+                Err(FrameError::InvalidState)
             );
             us.copy_from_user(asid, va, &mut buf).unwrap();
             assert_eq!(buf, [1, 2, 3, 4]);

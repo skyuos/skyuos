@@ -279,6 +279,7 @@ dependencies = [
  "ed25519-dalek",
  "frame-api",
  "hv-abi",
+ "lz4_flex",
  "p0-frame",
  "sha2",
  "snapfs-core",

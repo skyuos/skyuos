@@ -71,11 +71,27 @@ impl GpaSplit {
     pub fn from_boot_info(boot_info: &BootInfo) -> Result<Self, FrameBootError> {
         boot_info.validate()?;
 
-        let ram_len = boot_info.ram_len;
-        let kernel_typed = (boot_info.kernel_typed_base, boot_info.kernel_typed_len);
-        let dma_arena = (boot_info.dma_arena_base, boot_info.dma_arena_len);
-        let user_untyped = (boot_info.user_untyped_base, boot_info.user_untyped_len);
-        let vcpu_shared_state_gpa = boot_info.vcpu_shared_state_gpa;
+        Self::from_validated_segments(
+            boot_info.ram_len,
+            (boot_info.kernel_typed_base, boot_info.kernel_typed_len),
+            (boot_info.dma_arena_base, boot_info.dma_arena_len),
+            (boot_info.user_untyped_base, boot_info.user_untyped_len),
+            boot_info.vcpu_shared_state_gpa,
+        )
+    }
+
+    /// Defense-in-depth three-way GPA segment validator shared by
+    /// [`Self::from_boot_info`] and crate-local Kani harnesses.
+    pub(crate) fn from_validated_segments(
+        ram_len: u64,
+        kernel_typed: (u64, u64),
+        dma_arena: (u64, u64),
+        user_untyped: (u64, u64),
+        vcpu_shared_state_gpa: u64,
+    ) -> Result<Self, FrameBootError> {
+        if ram_len == 0 || !ram_len.is_multiple_of(PAGE_SIZE) || ram_len > hv_abi::USER_VA_LIMIT {
+            return Err(FrameBootError::InvalidLayout);
+        }
 
         // Defense-in-depth layout verification matching BootInfo invariants.
         let kernel_end = checked_segment_end(kernel_typed, ram_len)?;
@@ -178,7 +194,10 @@ impl GpaSplit {
     }
 }
 
-const fn checked_segment_end(seg: (u64, u64), ram_len: u64) -> Result<u64, FrameBootError> {
+pub(crate) const fn checked_segment_end(
+    seg: (u64, u64),
+    ram_len: u64,
+) -> Result<u64, FrameBootError> {
     if seg.1 == 0 || !seg.0.is_multiple_of(PAGE_SIZE) || !seg.1.is_multiple_of(PAGE_SIZE) {
         return Err(FrameBootError::InvalidLayout);
     }
@@ -191,11 +210,11 @@ const fn checked_segment_end(seg: (u64, u64), ram_len: u64) -> Result<u64, Frame
     Ok(end)
 }
 
-const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+pub(crate) const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-const fn range_within(range: (u64, u64), addr: u64, len: u64) -> bool {
+pub(crate) const fn range_within(range: (u64, u64), addr: u64, len: u64) -> bool {
     let Some(range_end) = range.0.checked_add(range.1) else {
         return false;
     };
