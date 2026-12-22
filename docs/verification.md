@@ -49,8 +49,8 @@ Currently included checks and proofs:
   - `hv-abi` (`smoke_kani_placeholder` in [`crates/hv-abi/src/lib.rs`](../crates/hv-abi/src/lib.rs))
   - `virtio-guest` (`VG40` split-ring descriptor index safety and no-double-free harnesses in [`crates/virtio-guest/src/kani_harnesses.rs`](../crates/virtio-guest/src/kani_harnesses.rs))
   - `ostd-hv` (`FR40` GPA split disjointness, `from_raw_parts` bounds, validator/batch/map/protect/unmap confinement & committed-prefix shadow checks, real cap-64 `MmuBatch`, progress monotonicity/alignment, `copy_user` bounds/permissions/round-trip, and `OstdDmaRegion` harnesses in [`crates/ostd-hv/src/kani_harnesses.rs`](../crates/ostd-hv/src/kani_harnesses.rs))
-- **Model checking (zero-dep explicit-state BFS, `cargo test`):**
-  - `partition0-io` (`IO41` two-worker sleep protocol, pure `DmaNotify` ↔ `PollOrHalt`, and two-queue `used_event` mirror + negative mutants + live `IO03`/`VG02` stress in [`crates/partition0-io/tests/sleep_model_check.rs`](../crates/partition0-io/tests/sleep_model_check.rs))
+- **Model checking (zero-dep explicit-state BFS & production schedule enumeration, `cargo test`):**
+  - `partition0-io` (`IO41` production schedule enumeration for `WorkerPoller::transition_to_sleep_with_ops`, `SplitRing::{recheck_used_event_before_halt, push_avail_and_should_notify}` + abstract two-worker sleep / per-queue `used_event` mirror / pure `DmaNotify` ↔ `PollOrHalt` / bidirectional BFS models + negative mutants + non-vacuous live harness in [`crates/partition0-io/tests/sleep_model_check.rs`](../crates/partition0-io/tests/sleep_model_check.rs))
 
 ## Adding New Proofs and Harnesses
 

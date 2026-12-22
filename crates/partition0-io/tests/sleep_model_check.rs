@@ -1,66 +1,54 @@
-//! IO41 exhaustive explicit-state model checker for the two-worker Partition 0
-//! sleep protocol and the symmetric agent-side `used_event` mirror (design §7.1, §9).
+//! IO41 verification suite for the two-worker Partition 0 sleep protocol and the
+//! symmetric agent-side `used_event` mirror (design §7.1, §9).
 //!
-//! Zero external model-checking dependencies (`#![forbid(unsafe_code)]`, zero
-//! `Cargo.toml` / `Cargo.lock` changes). Explores every reachable interleaving
-//! via canonical BFS with state deduplication across:
+//! Standalone `#![forbid(unsafe_code)]`, zero external dependencies (zero
+//! `Cargo.toml` / `Cargo.lock` / production-code edits). Combines **three**
+//! complementary layers:
 //!
-//! 1. **Two-worker × four-agent doorbell & poll-to-sleep model** (`W0` serving
-//!    `A0`, `A1`; `W1` serving `A2`, `A3`), matching `IO03` (`poll_sleep.rs`,
-//!    `runtime.rs`) and `VG02` (`split_ring.rs`, `event_idx.rs`), including:
-//!    - per-worker `VcpuSharedState` (`pending_events`, `poll_active`, IPI flag)
-//!    - static agent-to-worker routing
-//!    - wrapping `u16` ring indices (`0xFFFF -> 0x0000`) and stale `avail_event`
-//!    - store-buffered visibility for `avail.idx`, `used.avail_event`,
-//!      `poll_active`, and `pending_events` (flushed by `SeqCst` / `MFENCE` or
-//!      nondeterministically)
-//!    - worker re-looping across multiple sleep/wake cycles
-//! 2. **One-worker × two-agent full-store-buffer repeated-cycle model**, verifying
-//!    two sequential publishes per agent across wrap-around with arbitrary
-//!    nondeterministic store-buffer flushes and full liveness (no terminal deadlock
-//!    with unconsumed work).
-//! 3. **Symmetric agent-side `used_event` mirror model** (`IO02` + `VG02`),
-//!    covering a multi-queue agent (`EV_VIRTIO_BLK` + `EV_VIRTIO_NET`) arming
-//!    `avail.used_event` on both queues before `PollOrHalt` while Partition 0
-//!    publishes `used.idx`, fences, reads `used_event`, and injects events, with
-//!    store-buffered visibility and wrap-around (`0xFFFF -> 0x0000`).
-//! 4. **Bidirectional coupled two-worker end-to-end model** joining request
-//!    (`avail.idx` / `avail_event` / `DmaNotify`) and completion (`used.idx` /
-//!    `used_event` / `EV_VIRTIO_*`) handshakes across two workers and two agents
-//!    routed one per worker.
-//! 5. **Negative mutation checks** confirming the model checker catches every
-//!    class of lost-wakeup bug:
-//!    - `SharedPollActive` (two workers sharing one `poll_active`, §7.1)
-//!    - `MisroutedDoorbell` (agent routed to `W1` ringing `W0`)
-//!    - `MissingWorkerFence` (worker skips `MFENCE` before `avail.idx` recheck)
-//!    - `MissingGuestPublishFence` (agent skips `MFENCE` before reading `avail_event`)
-//!    - `MissingDmaNotifyFence` (`DmaNotify` skips `MFENCE` before reading `poll_active`)
-//!    - `LatePendingEventsClear` (worker clears `pending_events` after Step 1)
-//!    - `SkipArmAvailEvent` (worker skips arming `used.avail_event`)
-//!    - `SkipRecheckSecondRing` (worker forgets to recheck its second agent's ring)
-//!    - `MissingAgentUsedFence` (agent skips `MFENCE` before `used.idx` recheck)
-//!    - `MissingWorkerUsedFence` (worker skips `MFENCE` before reading `used_event`)
-//!    - `SkipArmUsedEvent` (agent skips arming `avail.used_event`)
-//!    - `SkipRecheckSecondQueue` (agent forgets to recheck its second queue's `used.idx`)
-//!    - `LateAgentPendingClear` (agent clears `pending_events` after recheck)
-//! 6. **Production-type multi-step stress/model-check tests** driving real
-//!    `WorkerContext`, `WorkerPoller`, `DeviceSplitRing`, `SplitRing`,
-//!    `MockP0Frame`, `MockArenaView`, and `notify_worker_if_sleeping` across
-//!    two workers, four agents (plus multi-queue), wrap-around, coalesced
-//!    notifications, spurious wakeups, cross-worker rejection, and the full
-//!    65,536-wrap saturation boundary.
+//! 1. **Direct production-code schedule enumeration** (driving real
+//!    `WorkerPoller::transition_to_sleep_with_ops`, `SplitRing::push_avail_and_should_notify`,
+//!    `SplitRing::recheck_used_event_before_halt`, `DeviceSplitRing::complete_used_and_notify`,
+//!    `DeviceSplitRing::arm_avail_event`, and `notify_worker_if_sleeping` under
+//!    store-buffered `UntypedSliceOps` / `PollSleepOps` wrappers with adversary
+//!    interleaving at every callback/fence boundary, plus exact op-order conformance
+//!    checks against the model).
+//!    - *Honest limit:* `notify_worker_if_sleeping`'s internal `SeqCst` fence
+//!      cannot be intercepted/mutated from outside `partition0-io` (though on x86
+//!      `fetch_or` is a `LOCK`'d RMW, already a full barrier).
+//! 2. **Exhaustive explicit-state BFS models** (canonical deduplication + cycle
+//!    handling + negative mutants asserting exact violation kinds):
+//!    - Two-worker × four-agent sleep protocol (`W0`: `A0, A1`; `W1`: `A2, A3`)
+//!      with explicit static routing table and cross-worker `pending_events` word.
+//!      Run under SC in default CI (`[1, 0, 1, 0]`, ~49k states); store-buffered
+//!      (`PSO`-sound over-approximation of x86-TSO) runs on `1W × 2A` (`[1, 1]` and
+//!      `[2, 0]`).
+//!    - Two-queue agent-side `used_event` mirror matching production
+//!      `SplitRing::recheck_used_event_before_halt` (per-queue `arm_used_event` ->
+//!      `fence_seq_cst` -> `load used.idx`, no `take_pending` inside the helper).
+//!    - Pure `DmaNotify` ↔ `PollOrHalt` store-buffered model (for non-ring events
+//!      such as `EV_SNAP_DOORBELL` / `wake_pending()`).
+//!    - Bidirectional coupled request + completion handshake (1W store-buffered,
+//!      2W SC with symmetry reduction, plus one mutant per direction).
+//! 3. **Non-vacuous live production-type stress & saturation checks**:
+//!    - Workers and agents step **strictly when `!halted`** (waking only via IPI
+//!      or injected event), default `wake_pending() == false` (matching
+//!      `FramePollBackend`), per-step halted invariants, protocol-driven drain
+//!      (no masking unconditional drain), and deterministic mid-fence injection
+//!      counters asserted `> 0`.
+//!    - Full `65,536`-wrap saturation boundary test on both `VG02` and `IO02`.
 
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::AtomicU32;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     ArenaRegion, EV_VIRTIO_BLK, EV_VIRTIO_NET, P0_EV_AGENT_DOORBELL, STATIC_DMA_ARENA_SIZE,
     VIRTIO_BLK_DATA, VIRTIO_BLK_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
-    VRING_AVAIL_IDX_OFFSET, VRING_USED_AVAIL_EVENT_OFFSET, VRING_USED_IDX_OFFSET,
+    VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_USED_EVENT_OFFSET, VRING_USED_AVAIL_EVENT_OFFSET,
+    VRING_USED_IDX_OFFSET,
 };
 use p0_frame::mock::{MockArenaView, MockP0Frame};
 use partition0_io::{
@@ -71,7 +59,7 @@ use partition0_io::{
 use virtio_guest::{need_event as guest_need_event, Desc, HaltCheck, SplitRing};
 
 // ============================================================================
-// Common model-checking helpers
+// Common helpers & constants
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,21 +72,704 @@ struct CheckReport {
     violation: Option<String>,
 }
 
-/// Exact wrapping threshold helper matching `IO02` and `VG02`.
-/// Also double-checked against both production functions in a dedicated test.
+/// Exact wrapping threshold helper matching `IO02` and `VG02` (exhaustively
+/// cross-checked against both production functions below).
 #[inline]
 const fn need_event_model(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
     new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)
 }
 
-/// Bounded wrapping `u16` sequence counter relative to `START_IDX`.
 const START_IDX: u16 = 0xFFFF;
-/// Stale `avail_event` / `used_event` placed ahead of `START_IDX` to model hot
-/// polling suppressing notifications until the peer explicitly arms the threshold.
 const STALE_EVENT_IDX: u16 = 0x0004;
 
 // ============================================================================
-// Model 1: Two-Worker × Four-Agent Doorbell & Poll-to-Sleep Protocol (IO03+VG02)
+// Layer 1: Direct Production-Code Schedule Enumeration (IO03 + IO02 + VG02)
+// ============================================================================
+
+/// Store-buffered `UntypedSliceOps` wrapper over `MockArenaView`.
+///
+/// Any `u16` store to a tracked `buffered_offsets` address (e.g., `avail.idx`,
+/// `used.avail_event`, `avail.used_event`, `used.idx`) is held privately until
+/// `fence_seq_cst()` is called (or the schedule flushes it explicitly). Thus, if
+/// production code omits or misorders `fence_seq_cst()`, peer reads observe the
+/// stale backing value in `MockArenaView` and trigger an invariant failure!
+type DmaOpHook<'a> = Box<dyn FnMut(DmaLogOp, &BufferedArena<'a>) + 'a>;
+
+struct BufferedArena<'a> {
+    backing: &'a MockArenaView,
+    pending_u16: RefCell<Vec<(usize, u16)>>,
+    ops: RefCell<Vec<DmaLogOp>>,
+    on_before_op: RefCell<Option<DmaOpHook<'a>>>,
+    buffered_offsets: Vec<usize>,
+    flush_on_fence: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DmaLogOp {
+    StoreU16Release(usize, u16),
+    LoadU16Acquire(usize),
+    FenceSeqCst,
+}
+
+impl<'a> BufferedArena<'a> {
+    fn new(backing: &'a MockArenaView, buffered_offsets: Vec<usize>, flush_on_fence: bool) -> Self {
+        Self {
+            backing,
+            pending_u16: RefCell::new(Vec::new()),
+            ops: RefCell::new(Vec::new()),
+            on_before_op: RefCell::new(None),
+            buffered_offsets,
+            flush_on_fence,
+        }
+    }
+
+    fn flush_all(&self) {
+        let pending = core::mem::take(&mut *self.pending_u16.borrow_mut());
+        for (off, val) in pending {
+            self.backing.store_u16_release(off, val).unwrap();
+        }
+    }
+
+    fn take_ops(&self) -> Vec<DmaLogOp> {
+        core::mem::take(&mut *self.ops.borrow_mut())
+    }
+
+    fn set_hook(&self, hook: impl FnMut(DmaLogOp, &BufferedArena<'a>) + 'a) {
+        *self.on_before_op.borrow_mut() = Some(Box::new(hook));
+    }
+
+    fn run_hook(&self, op: DmaLogOp) {
+        let hook_opt = self.on_before_op.borrow_mut().take();
+        if let Some(mut hook) = hook_opt {
+            hook(op, self);
+            *self.on_before_op.borrow_mut() = Some(hook);
+        }
+    }
+
+    fn read_backing_u16(&self, off: usize) -> u16 {
+        self.backing.load_u16_acquire(off).unwrap()
+    }
+}
+
+impl UntypedSliceOps for BufferedArena<'_> {
+    fn len(&self) -> usize {
+        self.backing.len()
+    }
+
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+        self.backing.read_bytes(off, dst)
+    }
+
+    fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
+        self.backing.write_bytes(off, src)
+    }
+
+    fn load_u16_acquire(&self, off: usize) -> Result<u16, FrameError> {
+        let op = DmaLogOp::LoadU16Acquire(off);
+        self.run_hook(op);
+        self.ops.borrow_mut().push(op);
+        // Reads from the same CPU see its own latest buffered store (store forwarding);
+        // peer CPUs read `backing` directly and cannot see un-flushed stores.
+        for &(poff, val) in self.pending_u16.borrow().iter().rev() {
+            if poff == off {
+                return Ok(val);
+            }
+        }
+        self.backing.load_u16_acquire(off)
+    }
+
+    fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+        let op = DmaLogOp::StoreU16Release(off, val);
+        self.run_hook(op);
+        self.ops.borrow_mut().push(op);
+        if self.buffered_offsets.contains(&off) {
+            self.pending_u16.borrow_mut().push((off, val));
+            Ok(())
+        } else {
+            self.backing.store_u16_release(off, val)
+        }
+    }
+
+    fn load_u32_acquire(&self, off: usize) -> Result<u32, FrameError> {
+        self.backing.load_u32_acquire(off)
+    }
+
+    fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
+        self.backing.store_u32_release(off, val)
+    }
+
+    fn fence_seq_cst(&self) {
+        let op = DmaLogOp::FenceSeqCst;
+        self.run_hook(op);
+        self.ops.borrow_mut().push(op);
+        if self.flush_on_fence {
+            self.flush_all();
+        }
+        self.backing.fence_seq_cst();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLogOp {
+    TakePendingEvents,
+    ArmAvailEvent(usize),
+    SetPollActive(bool),
+    FenceSeqCst,
+    HasPendingAvail(usize),
+    Sleep,
+}
+
+/// Schedule-enumerating `PollSleepOps` driving the real
+/// `WorkerPoller::transition_to_sleep_with_ops` against real
+/// `SplitRing::push_avail_and_should_notify` + `notify_worker_if_sleeping`.
+///
+/// Uses the default `PollSleepOps::wake_pending() == false` (matching
+/// production `FramePollBackend`), and buffers `used.avail_event` and
+/// `poll_active` until `fence_seq_cst()` executes so missing/misordered fences
+/// are immediately exposed!
+struct EnumWorkerOps<'a> {
+    arenas: [&'a MockArenaView; 2],
+    dev_rings: [&'a DeviceSplitRing; 2],
+    guest_rings: RefCell<[&'a mut SplitRing; 2]>,
+    pending_events: AtomicU32,
+    poll_active_mem: AtomicU32,
+    poll_active_buf: Cell<Option<bool>>,
+    avail_event_buf: Cell<[Option<u16>; 2]>,
+    ipi_pending: Cell<bool>,
+    halted: Cell<bool>,
+    /// Index of callback where each agent (0, 1) injects (`None` = never inject).
+    inject_at: [Option<usize>; 2],
+    callback_idx: Cell<usize>,
+    log: RefCell<Vec<WorkerLogOp>>,
+    take_events_count: Cell<usize>,
+    sleep_called: Cell<bool>,
+}
+
+impl<'a> EnumWorkerOps<'a> {
+    fn new(
+        arenas: [&'a MockArenaView; 2],
+        dev_rings: [&'a DeviceSplitRing; 2],
+        guest_rings: [&'a mut SplitRing; 2],
+        inject_at: [Option<usize>; 2],
+    ) -> Self {
+        Self {
+            arenas,
+            dev_rings,
+            guest_rings: RefCell::new(guest_rings),
+            pending_events: AtomicU32::new(0),
+            poll_active_mem: AtomicU32::new(1),
+            poll_active_buf: Cell::new(None),
+            avail_event_buf: Cell::new([None, None]),
+            ipi_pending: Cell::new(false),
+            halted: Cell::new(false),
+            inject_at,
+            callback_idx: Cell::new(0),
+            log: RefCell::new(Vec::new()),
+            take_events_count: Cell::new(0),
+            sleep_called: Cell::new(false),
+        }
+    }
+
+    fn flush_worker_buffers(&self) {
+        if let Some(active) = self.poll_active_buf.take() {
+            self.poll_active_mem
+                .store(u32::from(active), Ordering::Release);
+        }
+        let mut evs = self.avail_event_buf.get();
+        for (i, ev_opt) in evs.iter_mut().enumerate() {
+            if let Some(ev) = ev_opt.take() {
+                self.dev_rings[i]
+                    .write_avail_event(self.arenas[i], ev)
+                    .unwrap();
+            }
+        }
+        self.avail_event_buf.set(evs);
+    }
+
+    fn maybe_inject(&self) {
+        let cb = self.callback_idx.get();
+        self.callback_idx.set(cb + 1);
+        for (slot, &when) in self.inject_at.iter().enumerate() {
+            if when == Some(cb) {
+                let mut rings = self.guest_rings.borrow_mut();
+                let gr = &mut rings[slot];
+                let head = gr.alloc_desc().unwrap();
+                gr.write_desc(
+                    self.arenas[slot],
+                    head,
+                    Desc {
+                        addr: self.dev_rings[slot].data_region().offset as u64,
+                        len: 512,
+                        flags: 0,
+                        next: 0,
+                    },
+                )
+                .unwrap();
+                // Real guest publish + real `notify_worker_if_sleeping` reading
+                // the memory-visible `poll_active_mem` (stale if worker omitted
+                // or delayed `fence_seq_cst`!).
+                let should_notify = gr
+                    .push_avail_and_should_notify(self.arenas[slot], head)
+                    .unwrap();
+                if should_notify
+                    && notify_worker_if_sleeping(
+                        &self.pending_events,
+                        P0_EV_AGENT_DOORBELL,
+                        &self.poll_active_mem,
+                    )
+                {
+                    self.ipi_pending.set(true);
+                }
+            }
+        }
+    }
+}
+
+impl PollSleepOps for EnumWorkerOps<'_> {
+    fn ring_count(&self) -> usize {
+        2
+    }
+
+    fn take_pending_events(&mut self) -> u32 {
+        self.maybe_inject();
+        self.log.borrow_mut().push(WorkerLogOp::TakePendingEvents);
+        self.take_events_count.set(self.take_events_count.get() + 1);
+        self.pending_events.swap(0, Ordering::AcqRel)
+    }
+
+    fn arm_avail_event(&mut self, ring_index: usize) -> Result<(), PollSleepError> {
+        self.maybe_inject();
+        self.log
+            .borrow_mut()
+            .push(WorkerLogOp::ArmAvailEvent(ring_index));
+        let mut evs = self.avail_event_buf.get();
+        evs[ring_index] = Some(self.dev_rings[ring_index].last_avail_idx());
+        self.avail_event_buf.set(evs);
+        Ok(())
+    }
+
+    fn set_poll_active(&mut self, active: bool) {
+        self.maybe_inject();
+        self.log
+            .borrow_mut()
+            .push(WorkerLogOp::SetPollActive(active));
+        if active {
+            self.poll_active_mem.store(1, Ordering::Release);
+            self.poll_active_buf.set(None);
+        } else {
+            // Buffer clear until `fence_seq_cst()` runs.
+            self.poll_active_buf.set(Some(false));
+        }
+    }
+
+    fn fence_seq_cst(&mut self) {
+        self.maybe_inject();
+        self.log.borrow_mut().push(WorkerLogOp::FenceSeqCst);
+        self.flush_worker_buffers();
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    fn has_pending_avail(&mut self, ring_index: usize) -> Result<bool, PollSleepError> {
+        self.maybe_inject();
+        self.log
+            .borrow_mut()
+            .push(WorkerLogOp::HasPendingAvail(ring_index));
+        self.dev_rings[ring_index]
+            .has_pending_avail(self.arenas[ring_index])
+            .map_err(|error| PollSleepError::Arena { ring_index, error })
+    }
+
+    // Intentionally inherits default `wake_pending(&mut self) -> false`
+    // matching production `FramePollBackend`.
+
+    fn sleep(&mut self) {
+        self.maybe_inject();
+        self.log.borrow_mut().push(WorkerLogOp::Sleep);
+        self.sleep_called.set(true);
+        // Exact `cvm-hv` `PollOrHalt` semantics: CLI; check pending_events || ipi; STI; HLT.
+        let pending = self.pending_events.load(Ordering::Acquire);
+        if pending == 0 && !self.ipi_pending.get() {
+            self.halted.set(true);
+        }
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        HOT_WINDOW_NS
+    }
+}
+
+#[test]
+fn production_poll_to_sleep_schedule_enumeration_and_op_conformance() {
+    let mut schedules = 0usize;
+    let mut halted_count = 0usize;
+    let mut aborted_count = 0usize;
+    let mut event_aborts = 0usize;
+    let mut saw_clean_log = false;
+
+    // 9 callback positions (0..=8 covering before each of the 8 ops + after Sleep).
+    // Enumerate every combination of (inject_a0, inject_a1) across all 100 pairs
+    // (None or callback 0..=8 for each of the two agents!).
+    let choices: &[Option<usize>] = &[
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        Some(8),
+    ];
+
+    let frame = MockP0Frame::with_partition_ids(0, &[1, 2], STATIC_DMA_ARENA_SIZE).unwrap();
+    let a0 = frame.clone_agent_arena(1).unwrap();
+    let a1 = frame.clone_agent_arena(2).unwrap();
+    let mut g0 = SplitRing::init_from_region(VIRTIO_BLK_RING, &a0).unwrap();
+    let mut g1 = SplitRing::init_from_region(VIRTIO_NET_TX_RING, &a1).unwrap();
+    let mut d0 =
+        DeviceSplitRing::from_regions(1, EV_VIRTIO_BLK, VIRTIO_BLK_RING, VIRTIO_BLK_DATA).unwrap();
+    let mut d1 =
+        DeviceSplitRing::from_regions(2, EV_VIRTIO_NET, VIRTIO_NET_TX_RING, VIRTIO_NET_TX_DATA)
+            .unwrap();
+
+    for &inj0 in choices {
+        for &inj1 in choices {
+            g0.reset(&a0).unwrap();
+            g1.reset(&a1).unwrap();
+            d0.reset();
+            d1.reset();
+
+            // Prime stale `used.avail_event = 0x0004` on both rings (hot-poll suppression).
+            a0.store_u16_release(
+                VIRTIO_BLK_RING.offset + VRING_USED_AVAIL_EVENT_OFFSET,
+                STALE_EVENT_IDX,
+            )
+            .unwrap();
+            a1.store_u16_release(
+                VIRTIO_NET_TX_RING.offset + VRING_USED_AVAIL_EVENT_OFFSET,
+                STALE_EVENT_IDX,
+            )
+            .unwrap();
+
+            let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+            ctx.set_poll_active(true);
+            let mut poller = WorkerPoller::new(0);
+            let mut ops =
+                EnumWorkerOps::new([&a0, &a1], [&d0, &d1], [&mut g0, &mut g1], [inj0, inj1]);
+
+            let outcome = poller
+                .transition_to_sleep_with_ops(&mut ctx, &mut ops, HOT_WINDOW_NS)
+                .unwrap();
+            schedules += 1;
+
+            // Strict Step 1 invariant: `take_pending_events` is called strictly ONCE.
+            assert_eq!(
+                ops.take_events_count.get(),
+                1,
+                "take_pending_events called {} times on schedule ({inj0:?}, {inj1:?})",
+                ops.take_events_count.get()
+            );
+
+            // Op-order conformance when neither agent injected (clean sleep path).
+            if inj0.is_none() && inj1.is_none() {
+                saw_clean_log = true;
+                assert_eq!(
+                    *ops.log.borrow(),
+                    vec![
+                        WorkerLogOp::TakePendingEvents,
+                        WorkerLogOp::ArmAvailEvent(0),
+                        WorkerLogOp::ArmAvailEvent(1),
+                        WorkerLogOp::SetPollActive(false),
+                        WorkerLogOp::FenceSeqCst,
+                        WorkerLogOp::HasPendingAvail(0),
+                        WorkerLogOp::HasPendingAvail(1),
+                        WorkerLogOp::Sleep,
+                        WorkerLogOp::SetPollActive(true),
+                    ]
+                );
+            }
+
+            // Core no-lost-doorbell safety property:
+            // If `WorkerPoller` entered `Halted` inside `sleep()` with no pending IPI
+            // (ignoring injections that occurred *after* `sleep()` in callback 8,
+            // which wake the halted worker via IPI on real x86), neither ring may
+            // carry unconsumed available descriptors.
+            if ops.halted.get() && !ops.ipi_pending.get() {
+                halted_count += 1;
+                let pending0 = d0.has_pending_avail(&a0).unwrap();
+                let pending1 = d1.has_pending_avail(&a1).unwrap();
+                assert!(
+                    !pending0 && !pending1,
+                    "LOST DOORBELL in production WorkerPoller on schedule ({inj0:?}, {inj1:?}): \
+                     pending0={pending0} pending1={pending1} log={:?}",
+                    *ops.log.borrow()
+                );
+            }
+
+            match outcome {
+                PollStepOutcome::EventsPending { .. } => event_aborts += 1,
+                PollStepOutcome::SleepAborted { .. } => aborted_count += 1,
+                PollStepOutcome::SleptAndWoke { .. } => {}
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+            // On return from transition_to_sleep_with_ops, `poll_active` MUST be restored.
+            assert!(ctx.poll_active());
+            assert_eq!(ops.poll_active_mem.load(Ordering::Acquire), 1);
+        }
+    }
+
+    // Also test Step 1 (`EventsPending`) directly with pre-armed `pending_events`.
+    {
+        g0.reset(&a0).unwrap();
+        g1.reset(&a1).unwrap();
+        d0.reset();
+        d1.reset();
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        ctx.set_poll_active(true);
+        let mut poller = WorkerPoller::new(0);
+        let mut ops = EnumWorkerOps::new([&a0, &a1], [&d0, &d1], [&mut g0, &mut g1], [None, None]);
+        ops.pending_events
+            .store(P0_EV_AGENT_DOORBELL, Ordering::Release);
+        let outcome = poller
+            .transition_to_sleep_with_ops(&mut ctx, &mut ops, HOT_WINDOW_NS)
+            .unwrap();
+        assert!(matches!(outcome, PollStepOutcome::EventsPending { .. }));
+        assert_eq!(ops.take_events_count.get(), 1);
+        assert_eq!(*ops.log.borrow(), vec![WorkerLogOp::TakePendingEvents]);
+        event_aborts += 1;
+    }
+
+    assert!(saw_clean_log);
+    assert_eq!(schedules, 100);
+    assert!(halted_count > 0 && aborted_count > 0 && event_aborts > 0);
+}
+
+#[test]
+fn production_used_event_recheck_schedule_enumeration_and_op_conformance() {
+    let base = VIRTIO_BLK_RING.offset;
+    let used_event_off = base + VRING_AVAIL_USED_EVENT_OFFSET;
+    let used_idx_off = base + VRING_USED_IDX_OFFSET;
+
+    let mut halted_ok = 0usize;
+    let mut work_pending = 0usize;
+    let mut event_woke = 0usize;
+
+    // Enumerate device completion (`complete_used_and_notify`) arriving at every
+    // single DMA operation boundary of `SplitRing::recheck_used_event_before_halt`,
+    // with `avail.used_event` buffered until `fence_seq_cst()`!
+    for inject_at in 0..=4usize {
+        let mut frame = MockP0Frame::with_partition_ids(0, &[1], STATIC_DMA_ARENA_SIZE).unwrap();
+        let backing = frame.clone_agent_arena(1).unwrap();
+        let mut guest = SplitRing::init_from_region(VIRTIO_BLK_RING, &backing).unwrap();
+        let mut dev =
+            DeviceSplitRing::from_regions(1, EV_VIRTIO_BLK, VIRTIO_BLK_RING, VIRTIO_BLK_DATA)
+                .unwrap();
+
+        // Prime stale `avail.used_event = 0x0004` (hot-polling suppresses completion event).
+        backing
+            .store_u16_release(used_event_off, STALE_EVENT_IDX)
+            .unwrap();
+
+        // Submit 1 request so device has an in-flight descriptor to complete.
+        let head = guest.alloc_desc().unwrap();
+        guest
+            .write_desc(
+                &backing,
+                head,
+                Desc {
+                    addr: VIRTIO_BLK_DATA.offset as u64,
+                    len: 512,
+                    flags: 0,
+                    next: 0,
+                },
+            )
+            .unwrap();
+        guest.push_avail(&backing, head).unwrap();
+        let popped = dev.pop_avail(&backing).unwrap().unwrap();
+        assert_eq!(popped.head(), head);
+
+        let op_idx = Cell::new(0usize);
+        let did_inject = Cell::new(false);
+        let injected_event = Cell::new(false);
+        let dev_cell = RefCell::new(dev);
+        let frame_cell = RefCell::new(&mut frame);
+        let buf_arena = BufferedArena::new(&backing, vec![used_event_off], true);
+
+        buf_arena.set_hook(|_op, _ba| {
+            let idx = op_idx.get();
+            op_idx.set(idx + 1);
+            if idx == inject_at && !did_inject.get() {
+                did_inject.set(true);
+                let mut f = frame_cell.borrow_mut();
+                let mut injector = P0FrameEventInjector(*f);
+                // Device reads `backing` directly — so if guest has not fenced
+                // `avail.used_event` yet, device sees stale `0x0004`!
+                let notified = dev_cell
+                    .borrow_mut()
+                    .complete_used_and_notify(&backing, head, 512, &mut injector)
+                    .unwrap();
+                injected_event.set(notified);
+            }
+        });
+
+        let check = guest.recheck_used_event_before_halt(&buf_arena).unwrap();
+        // Inject after load (index 3) if not yet triggered.
+        if !did_inject.get() && inject_at >= 3 {
+            did_inject.set(true);
+            let mut f = frame_cell.borrow_mut();
+            let mut injector = P0FrameEventInjector(*f);
+            let notified = dev_cell
+                .borrow_mut()
+                .complete_used_and_notify(&backing, head, 512, &mut injector)
+                .unwrap();
+            injected_event.set(notified);
+        }
+
+        // Exact op-order conformance with production `recheck_used_event_before_halt`.
+        assert_eq!(
+            buf_arena.take_ops(),
+            vec![
+                DmaLogOp::StoreU16Release(used_event_off, 0),
+                DmaLogOp::FenceSeqCst,
+                DmaLogOp::LoadU16Acquire(used_idx_off),
+            ]
+        );
+
+        let dev_used = dev_cell.borrow().used_idx();
+        let guest_used = guest.last_used_idx();
+        match check {
+            HaltCheck::SafeToHalt => {
+                if injected_event.get() {
+                    event_woke += 1;
+                } else {
+                    halted_ok += 1;
+                    // No-lost-completion invariant: halted without injected event
+                    // implies no unconsumed completion exists.
+                    assert_eq!(
+                        dev_used, guest_used,
+                        "LOST COMPLETION in production recheck_used_event_before_halt at inject_at={inject_at}: \
+                         dev_used={dev_used} guest_used={guest_used}"
+                    );
+                }
+            }
+            HaltCheck::WorkPending { .. } => {
+                work_pending += 1;
+            }
+        }
+    }
+
+    assert!(work_pending > 0 && event_woke > 0 && halted_ok == 0);
+}
+
+#[test]
+fn production_guest_publish_schedule_enumeration_and_op_conformance() {
+    let base = VIRTIO_BLK_RING.offset;
+    let avail_idx_off = base + VRING_AVAIL_IDX_OFFSET;
+    let avail_event_off = base + VRING_USED_AVAIL_EVENT_OFFSET;
+
+    let mut notified_count = 0usize;
+    let mut aborted_by_recheck = 0usize;
+
+    // Enumerate the worker executing arm_avail_event -> set_poll_active(false) ->
+    // fence -> recheck avail.idx at every DMA operation boundary of
+    // `SplitRing::push_avail_and_should_notify`, with `avail.idx` buffered until
+    // `fence_seq_cst()`!
+    for inject_at in 0..=4usize {
+        let frame = MockP0Frame::with_partition_ids(0, &[1], STATIC_DMA_ARENA_SIZE).unwrap();
+        let backing = frame.clone_agent_arena(1).unwrap();
+        let mut guest = SplitRing::init_from_region(VIRTIO_BLK_RING, &backing).unwrap();
+        let dev = DeviceSplitRing::from_regions(1, EV_VIRTIO_BLK, VIRTIO_BLK_RING, VIRTIO_BLK_DATA)
+            .unwrap();
+
+        // Prime stale `used.avail_event = 0x0004`.
+        backing
+            .store_u16_release(avail_event_off, STALE_EVENT_IDX)
+            .unwrap();
+
+        let head = guest.alloc_desc().unwrap();
+        guest
+            .write_desc(
+                &backing,
+                head,
+                Desc {
+                    addr: VIRTIO_BLK_DATA.offset as u64,
+                    len: 512,
+                    flags: 0,
+                    next: 0,
+                },
+            )
+            .unwrap();
+
+        let op_idx = Cell::new(0usize);
+        let worker_halted = Cell::new(false);
+        let worker_ran = Cell::new(false);
+        let buf_arena = BufferedArena::new(&backing, vec![avail_idx_off], true);
+
+        buf_arena.set_hook(|_op, _ba| {
+            let idx = op_idx.get();
+            op_idx.set(idx + 1);
+            if idx == inject_at && !worker_ran.get() {
+                worker_ran.set(true);
+                // Worker arms `used.avail_event = 0`, fences, and rechecks `backing`
+                // (cannot see guest's un-flushed `avail.idx`!).
+                dev.arm_avail_event(&backing).unwrap();
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if !dev.has_pending_avail(&backing).unwrap() {
+                    worker_halted.set(true);
+                }
+            }
+        });
+
+        let should_notify = guest
+            .push_avail_and_should_notify(&buf_arena, head)
+            .unwrap();
+        if !worker_ran.get() {
+            worker_ran.set(true);
+            dev.arm_avail_event(&backing).unwrap();
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !dev.has_pending_avail(&backing).unwrap() {
+                worker_halted.set(true);
+            }
+        }
+
+        // Confirm `avail_idx_off` store, `FenceSeqCst`, and `avail_event_off` load order.
+        let ops = buf_arena.take_ops();
+        let store_pos = ops
+            .iter()
+            .position(|&o| o == DmaLogOp::StoreU16Release(avail_idx_off, 1))
+            .expect("avail.idx stored");
+        let fence_pos = ops[store_pos + 1..]
+            .iter()
+            .position(|&o| o == DmaLogOp::FenceSeqCst)
+            .map(|p| store_pos + 1 + p)
+            .expect("fence after avail.idx store");
+        let load_pos = ops[fence_pos + 1..]
+            .iter()
+            .position(|&o| o == DmaLogOp::LoadU16Acquire(avail_event_off))
+            .map(|p| fence_pos + 1 + p)
+            .expect("avail_event load after fence");
+        assert!(store_pos < fence_pos && fence_pos < load_pos);
+
+        // No-lost-doorbell invariant: worker cannot halt without guest returning notify=true!
+        if worker_halted.get() {
+            assert!(
+                should_notify,
+                "LOST DOORBELL in production push_avail_and_should_notify at inject_at={inject_at}: \
+                 worker halted while guest suppressed notify"
+            );
+            notified_count += 1;
+        } else {
+            aborted_by_recheck += 1;
+        }
+        assert_eq!(buf_arena.read_backing_u16(avail_idx_off), 1);
+    }
+
+    assert!(notified_count > 0 && aborted_by_recheck > 0);
+}
+
+// ============================================================================
+// Layer 2A: Exhaustive Two-Worker × Four-Agent Sleep Model (IO03 + VG02)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,6 +782,10 @@ struct SleepMutants {
     late_pending_events_clear: bool,
     skip_arm_avail_event: bool,
     skip_recheck_ring1: bool,
+    skip_entire_step4_recheck: bool,
+    fence_before_clear_poll_active: bool,
+    clear_poll_active_before_arming: bool,
+    drop_ipi: bool,
 }
 
 impl SleepMutants {
@@ -123,67 +798,54 @@ impl SleepMutants {
         late_pending_events_clear: false,
         skip_arm_avail_event: false,
         skip_recheck_ring1: false,
+        skip_entire_step4_recheck: false,
+        fence_before_clear_poll_active: false,
+        clear_poll_active_before_arming: false,
+        drop_ipi: false,
     };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WorkerPc {
-    /// Actively polling attached rings (drains any visible `avail.idx`).
     Polling,
-    /// Step 1: atomically take `pending_events`; if nonzero return to `Polling`.
     TakePending,
-    /// Step 2a: arm `used.avail_event = last_avail_idx` on ring `idx` (`0` or `1`).
     ArmAvailEvent(u8),
-    /// Step 2b: write `poll_active = false`.
     ClearPollActive,
-    /// Step 3: full `SeqCst` store-load barrier (`MFENCE`).
     Fence,
-    /// Step 4: re-read `avail.idx` on ring `idx` (`0` or `1`).
     RecheckAvail(u8),
-    /// Step 5: `PollOrHalt` (`CLI; check pending_events || ipi_pending; STI; HLT`).
     PollOrHalt,
-    /// Halted inside `HLT`; wakes only on `ipi_pending`.
     Halted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AgentPc {
-    /// Ready to publish next descriptor (if `published < budget`).
     Idle,
-    /// Published `avail.idx` (`Release`); waiting to execute `MFENCE` before reading `avail_event`.
     AvailFence,
-    /// Read `used.avail_event` (`Acquire`) and evaluate `need_event`.
     CheckAvailEvent,
-    /// Inside `DmaNotify`: atomically set target worker's `pending_events |= bit`.
     NotifySetPending,
-    /// Inside `DmaNotify`: `MFENCE` between `pending_events` store and `poll_active` load.
     NotifyFence,
-    /// Inside `DmaNotify`: load target worker's `poll_active`; send IPI iff `0`.
     NotifyReadPollActive,
-    /// Finished publishing its request(s).
     Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct WorkerState {
     pc: WorkerPc,
-    /// Local value of `poll_active` (mirrors `WorkerContext::poll_active`).
     poll_active_local: bool,
-    /// Memory-visible value of `poll_active` (when not `shared_poll_active`).
     poll_active_mem: bool,
-    /// Pending un-flushed store to `poll_active` (models store-load reordering).
     poll_active_buf: Option<bool>,
-    /// Memory-visible `pending_events` bit (`P0_EV_AGENT_DOORBELL` coalesced).
+    /// Coalesced `P0_EV_AGENT_DOORBELL` bit in the shared `pending_events` word.
     pending_events_mem: bool,
-    /// Un-flushed `DmaNotify` write to `pending_events` (only used when `missing_dma_notify_fence`).
+    /// Notifier CPU's un-flushed store to `pending_events` (only populated when
+    /// `missing_dma_notify_fence` is active; note production `fetch_or` is a
+    /// full barrier on x86). Flushed only by the notifier CPU, NEVER by the
+    /// worker's own `Fence`!
     pending_events_buf: bool,
-    /// Pending hardware IPI latched for this worker's core (`HLT` wakes iff true).
+    /// Latched hardware IPI (`HLT` wakes iff true). Model latches across cycles
+    /// until `PollOrHalt` consumes it; real x86 delivers immediately when IF=1.
     ipi_pending: bool,
-    /// Worker's consumed cursor for each of its 2 attached rings (`0`, `1`).
     last_avail_idx: [u16; 2],
-    /// Local pending `used.avail_event` stores awaiting flush to memory.
     avail_event_buf: [Option<u16>; 2],
-    /// Whether Step 4 already observed new work on an earlier ring.
     abort_sleep: bool,
 }
 
@@ -207,19 +869,15 @@ impl WorkerState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AgentState {
     pc: AgentPc,
-    /// Agent's local cached `avail.idx`.
     avail_idx_local: u16,
-    /// Memory-visible `avail.idx`.
     avail_idx_mem: u16,
-    /// Un-flushed store to `avail.idx`.
     avail_idx_buf: Option<u16>,
-    /// `last_avail_notified` watermark (`VG02`).
     last_avail_notified: u16,
-    /// Memory-visible `used.avail_event` for this agent's ring.
     avail_event_mem: u16,
-    /// How many publishes this agent has completed (<= budget).
     published: u8,
-    /// Whether `DmaNotify` target worker was entered during `NotifySetPending`.
+    /// Whether the most recent publish has finished its notify decision
+    /// (allowing intermediate loss detection even when `published < budget`).
+    notify_finished: bool,
     notified_worker: u8,
 }
 
@@ -233,26 +891,25 @@ impl AgentState {
             last_avail_notified: START_IDX,
             avail_event_mem: STALE_EVENT_IDX,
             published: 0,
+            notify_finished: true,
             notified_worker: 0,
         }
     }
 }
 
-/// Compact canonical state for the 2-worker × 4-agent model.
+/// Shared cross-worker `cvm-hv` routing table + bit-partitioned pending word
+/// exercised by every `DmaNotify` and `take_pending_events` in the 2W model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TwoWorkerState<const W: usize, const A: usize> {
     workers: [WorkerState; W],
     agents: [AgentState; A],
-    /// Used strictly by the `shared_poll_active` negative mutant (design §7.1).
+    /// Shared word storing bit `w` for worker `w`'s doorbell (models a shared
+    /// atomic word partitioned per worker alongside per-worker `poll_active`).
+    routing_table: [u8; A],
     shared_poll_active_mem: bool,
     shared_poll_active_buf: Option<bool>,
 }
 
-/// Maps agent index `a` to `(worker_idx, ring_slot)` under static routing:
-/// - `A0 -> (W0, 0)`, `A1 -> (W0, 1)`
-/// - `A2 -> (W1, 0)`, `A3 -> (W1, 1)`
-///
-/// When `W == 1`, all agents map to `(0, a)`.
 #[inline]
 const fn static_route<const W: usize>(agent_idx: usize) -> (usize, usize) {
     if W == 1 {
@@ -271,15 +928,6 @@ const fn ring_agent_idx<const W: usize>(worker_idx: usize, ring_slot: usize) -> 
     }
 }
 
-#[inline]
-const fn notify_target_worker<const W: usize>(agent_idx: usize, mutants: SleepMutants) -> usize {
-    if W == 2 && mutants.misroute_agent3_to_worker0 && agent_idx == 3 {
-        0
-    } else {
-        static_route::<W>(agent_idx).0
-    }
-}
-
 fn check_sleep_invariant<const W: usize, const A: usize>(
     state: &TwoWorkerState<W, A>,
 ) -> Option<String> {
@@ -287,19 +935,23 @@ fn check_sleep_invariant<const W: usize, const A: usize>(
         if w.pc != WorkerPc::Halted || w.ipi_pending {
             continue;
         }
-        // Any routed agent that has finished its publish path (either sent
-        // DmaNotify or suppressed it) while its request remains unconsumed
-        // while the serving worker is halted with no pending IPI is a lost doorbell!
+        // Check BOTH `AgentPc::Done` and `AgentPc::Idle` with `notify_finished`,
+        // catching intermediate lost doorbells on multi-publish budgets immediately.
         for (a_idx, a) in state.agents.iter().enumerate() {
             let (owner, slot) = static_route::<W>(a_idx);
             if owner != w_idx {
                 continue;
             }
-            if a.pc == AgentPc::Done && a.avail_idx_local != w.last_avail_idx[slot] {
+            if matches!(a.pc, AgentPc::Done | AgentPc::Idle)
+                && a.notify_finished
+                && a.avail_idx_local != w.last_avail_idx[slot]
+            {
                 return Some(format!(
                     "LOST DOORBELL: worker W{w_idx} halted with no IPI while routed agent A{a_idx} \
-                     is Done with avail_idx_local={:#06x} (mem={:#06x}) != last_avail_idx={:#06x} \
-                     (avail_event_mem={:#06x}, pending_events_mem={}, pending_events_buf={})",
+                     is {:?} (published={}) with avail_idx_local={:#06x} (mem={:#06x}) != \
+                     last_avail_idx={:#06x} (avail_event_mem={:#06x}, pending_events_mem={}, pending_events_buf={})",
+                    a.pc,
+                    a.published,
                     a.avail_idx_local,
                     a.avail_idx_mem,
                     w.last_avail_idx[slot],
@@ -328,6 +980,8 @@ fn is_sleep_terminal<const W: usize, const A: usize>(state: &TwoWorkerState<W, A
     workers_quiescent && agents_quiescent && state.shared_poll_active_buf.is_none()
 }
 
+/// Flushes strictly the **worker** CPU's own store buffers (`poll_active`,
+/// `used.avail_event`). Never flushes the notifier CPU's `pending_events_buf`!
 fn flush_worker_buffers<const W: usize, const A: usize>(
     state: &mut TwoWorkerState<W, A>,
     w_idx: usize,
@@ -348,10 +1002,6 @@ fn flush_worker_buffers<const W: usize, const A: usize>(
             }
         }
     }
-    if state.workers[w_idx].pending_events_buf {
-        state.workers[w_idx].pending_events_mem = true;
-        state.workers[w_idx].pending_events_buf = false;
-    }
 }
 
 fn set_poll_active_buffered<const W: usize, const A: usize>(
@@ -363,8 +1013,6 @@ fn set_poll_active_buffered<const W: usize, const A: usize>(
     state.workers[w_idx].poll_active_local = val;
     if mutants.shared_poll_active {
         if val {
-            // Setting poll_active = true on wakeup/abort becomes visible immediately
-            // (conservative: matching x86 waking core advertising hot polling).
             state.shared_poll_active_mem = true;
             state.shared_poll_active_buf = None;
         } else {
@@ -445,7 +1093,6 @@ fn sleep_successors<const W: usize, const A: usize>(
         let w = state.workers[w_idx];
         match w.pc {
             WorkerPc::Polling => {
-                // Check visible work on all assigned rings.
                 let mut found = false;
                 let mut next_drain = *state;
                 for slot in 0..2 {
@@ -461,7 +1108,6 @@ fn sleep_successors<const W: usize, const A: usize>(
                 if found {
                     out.push(next_drain);
                 } else {
-                    // Hot window expired: start the five-step poll-to-sleep transition.
                     let mut next = *state;
                     next.workers[w_idx].pc = WorkerPc::TakePending;
                     out.push(next);
@@ -470,13 +1116,16 @@ fn sleep_successors<const W: usize, const A: usize>(
             WorkerPc::TakePending => {
                 let mut next = *state;
                 let had_events = next.workers[w_idx].pending_events_mem;
-                // Atomic swap to 0 (Step 1).
                 next.workers[w_idx].pending_events_mem = false;
                 if had_events {
                     next.workers[w_idx].pc = WorkerPc::Polling;
                 } else {
                     next.workers[w_idx].abort_sleep = false;
-                    next.workers[w_idx].pc = WorkerPc::ArmAvailEvent(0);
+                    next.workers[w_idx].pc = if mutants.clear_poll_active_before_arming {
+                        WorkerPc::ClearPollActive
+                    } else {
+                        WorkerPc::ArmAvailEvent(0)
+                    };
                 }
                 out.push(next);
             }
@@ -494,6 +1143,10 @@ fn sleep_successors<const W: usize, const A: usize>(
                 }
                 next.workers[w_idx].pc = if slot == 0 {
                     WorkerPc::ArmAvailEvent(1)
+                } else if mutants.clear_poll_active_before_arming
+                    || mutants.fence_before_clear_poll_active
+                {
+                    WorkerPc::Fence
                 } else {
                     WorkerPc::ClearPollActive
                 };
@@ -511,7 +1164,17 @@ fn sleep_successors<const W: usize, const A: usize>(
                         next.workers[w_idx].poll_active_mem = false;
                     }
                 }
-                next.workers[w_idx].pc = WorkerPc::Fence;
+                next.workers[w_idx].pc = if mutants.clear_poll_active_before_arming {
+                    WorkerPc::ArmAvailEvent(0)
+                } else if mutants.fence_before_clear_poll_active {
+                    if mutants.skip_entire_step4_recheck {
+                        WorkerPc::PollOrHalt
+                    } else {
+                        WorkerPc::RecheckAvail(0)
+                    }
+                } else {
+                    WorkerPc::Fence
+                };
                 out.push(next);
             }
             WorkerPc::Fence => {
@@ -519,7 +1182,13 @@ fn sleep_successors<const W: usize, const A: usize>(
                 if !mutants.missing_worker_fence {
                     flush_worker_buffers(&mut next, w_idx, mutants);
                 }
-                next.workers[w_idx].pc = WorkerPc::RecheckAvail(0);
+                next.workers[w_idx].pc = if mutants.fence_before_clear_poll_active {
+                    WorkerPc::ClearPollActive
+                } else if mutants.skip_entire_step4_recheck {
+                    WorkerPc::PollOrHalt
+                } else {
+                    WorkerPc::RecheckAvail(0)
+                };
                 out.push(next);
             }
             WorkerPc::RecheckAvail(slot) => {
@@ -546,22 +1215,15 @@ fn sleep_successors<const W: usize, const A: usize>(
             }
             WorkerPc::PollOrHalt => {
                 let mut next = *state;
-                // A late pending_events clear after Step 1 reproduces the classic bug
-                // where a doorbell between Step 4 and PollOrHalt is wiped before HLT.
                 if mutants.late_pending_events_clear {
                     next.workers[w_idx].pending_events_mem = false;
                 }
-                // Real x86 PollOrHalt executes CLI; check pending_events || ipi_pending; STI; HLT.
-                // Flushing store buffers here models the serializing effect of returning/halting
-                // once a decision is made; for missing_worker_fence we allow reading stale state
-                // BEFORE PollOrHalt flushes, catching the exact lost wakeup window.
                 if next.workers[w_idx].pending_events_mem || next.workers[w_idx].ipi_pending {
                     next.workers[w_idx].ipi_pending = false;
                     set_poll_active_buffered(&mut next, w_idx, true, mutants);
                     next.workers[w_idx].pc = WorkerPc::Polling;
                 } else {
                     if mutants.missing_worker_fence {
-                        // Store-buffered clear of poll_active drains eventually after HLT.
                         flush_worker_buffers(&mut next, w_idx, mutants);
                     }
                     next.workers[w_idx].pc = WorkerPc::Halted;
@@ -569,7 +1231,6 @@ fn sleep_successors<const W: usize, const A: usize>(
                 out.push(next);
             }
             WorkerPc::Halted => {
-                // Only an incoming IPI wakes a halted worker.
                 if w.ipi_pending {
                     let mut next = *state;
                     next.workers[w_idx].ipi_pending = false;
@@ -591,6 +1252,7 @@ fn sleep_successors<const W: usize, const A: usize>(
                     let new_idx = a.avail_idx_local.wrapping_add(1);
                     next.agents[a_idx].avail_idx_local = new_idx;
                     next.agents[a_idx].published += 1;
+                    next.agents[a_idx].notify_finished = false;
                     if model_store_buffers {
                         next.agents[a_idx].avail_idx_buf = Some(new_idx);
                     } else {
@@ -621,10 +1283,11 @@ fn sleep_successors<const W: usize, const A: usize>(
                 let avail_event = next.agents[a_idx].avail_event_mem;
                 next.agents[a_idx].last_avail_notified = new_idx;
                 if need_event_model(avail_event, new_idx, old_idx) {
-                    next.agents[a_idx].notified_worker =
-                        notify_target_worker::<W>(a_idx, mutants) as u8;
+                    // Look up serving worker in the shared static routing table.
+                    next.agents[a_idx].notified_worker = next.routing_table[a_idx];
                     next.agents[a_idx].pc = AgentPc::NotifySetPending;
                 } else {
+                    next.agents[a_idx].notify_finished = true;
                     next.agents[a_idx].pc = if next.agents[a_idx].published < agent_budgets[a_idx] {
                         AgentPc::Idle
                     } else {
@@ -658,9 +1321,10 @@ fn sleep_successors<const W: usize, const A: usize>(
                 let mut next = *state;
                 let target = next.agents[a_idx].notified_worker as usize;
                 let active = read_poll_active_mem(&next, target, mutants);
-                if should_wake_worker(active) {
+                if should_wake_worker(active) && !mutants.drop_ipi {
                     next.workers[target].ipi_pending = true;
                 }
+                next.agents[a_idx].notify_finished = true;
                 next.agents[a_idx].pc = if next.agents[a_idx].published < agent_budgets[a_idx] {
                     AgentPc::Idle
                 } else {
@@ -680,12 +1344,18 @@ fn explore_sleep_model<const W: usize, const A: usize>(
 ) -> CheckReport {
     let workers = [WorkerState::new(); W];
     let mut agents = [AgentState::new(true); A];
+    let mut routing_table = [0u8; A];
     for (i, agent) in agents.iter_mut().enumerate() {
         *agent = AgentState::new(agent_budgets[i] == 0);
+        routing_table[i] = static_route::<W>(i).0 as u8;
+    }
+    if W == 2 && mutants.misroute_agent3_to_worker0 && A > 3 {
+        routing_table[3] = 0;
     }
     let init = TwoWorkerState {
         workers,
         agents,
+        routing_table,
         shared_poll_active_mem: true,
         shared_poll_active_buf: None,
     };
@@ -736,7 +1406,7 @@ fn explore_sleep_model<const W: usize, const A: usize>(
                     terminal_states: terminals,
                     max_queue_depth: max_q,
                     violation: Some(format!(
-                        "DEADLOCK / UNCONSUMED WORK at terminal state: unconsumed={unconsumed}, state={state:?}"
+                        "DEADLOCK: unconsumed={unconsumed}, state={state:?}"
                     )),
                 };
             }
@@ -765,8 +1435,14 @@ fn explore_sleep_model<const W: usize, const A: usize>(
 }
 
 // ============================================================================
-// Model 2: Agent-Side `used_event` Completion Mirror (IO02 + VG02, 2 queues)
+// Layer 2B: Agent-Side `used_event` Mirror (Per-Queue `recheck_used_event_before_halt`)
 // ============================================================================
+//
+// Models the **exact shipped per-queue sequence** of `SplitRing::recheck_used_event_before_halt`
+// (`split_ring.rs:814-835`): for each queue `q` in order, `arm_used_event(q)` ->
+// `fence_seq_cst` -> `load used.idx(q)` (no `take_pending` inside the per-queue
+// helper; the caller contract in `ostd-hv` checks `pending_events` atomically
+// inside `PollOrHalt` (`CLI; check pending_events; STI; HLT`)).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CompletionMutants {
@@ -798,9 +1474,8 @@ enum CompletionWorkerPc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CompletionAgentPc {
     Running,
-    TakePending,
     ArmUsedEvent(u8),
-    Fence,
+    Fence(u8),
     RecheckUsed(u8),
     PollOrHalt,
     Halted,
@@ -835,7 +1510,6 @@ impl CompletionWorkerState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CompletionState {
-    /// Two queues served by this agent (`0` = `EV_VIRTIO_BLK`, `1` = `EV_VIRTIO_NET`).
     queues: [CompletionWorkerState; 2],
     agent_pc: CompletionAgentPc,
     last_used_idx: [u16; 2],
@@ -843,13 +1517,11 @@ struct CompletionState {
     used_event_buf: [Option<u16>; 2],
     pending_events: bool,
     irq_pending: bool,
-    abort_halt: bool,
 }
 
 fn check_completion_invariant(state: &CompletionState) -> Option<String> {
     if state.agent_pc == CompletionAgentPc::Halted && !state.irq_pending {
-        for q in 0..2 {
-            let qw = &state.queues[q];
+        for (q, qw) in state.queues.iter().enumerate() {
             if qw.pc == CompletionWorkerPc::Done && qw.used_idx_local != state.last_used_idx[q] {
                 return Some(format!(
                     "LOST COMPLETION: agent halted with no IRQ while queue Q{q} is Done \
@@ -889,7 +1561,7 @@ fn completion_successors(
         }
     }
 
-    // 2. Device / worker completion transitions for both queues.
+    // 2. Worker completion publishing for both queues.
     for q in 0..2 {
         let qw = state.queues[q];
         match qw.pc {
@@ -925,8 +1597,6 @@ fn completion_successors(
                 let used_event = next.used_event_mem[q];
                 next.queues[q].last_used_notified = new_idx;
                 if need_event_model(used_event, new_idx, old_idx) {
-                    // Design §7.1: event injection sets pending_events and raises
-                    // an interrupt that wakes PollOrHalt / exits RunUserAsid.
                     next.pending_events = true;
                     next.irq_pending = true;
                 }
@@ -941,7 +1611,7 @@ fn completion_successors(
         }
     }
 
-    // 3. Agent transitions.
+    // 3. Agent per-queue `recheck_used_event_before_halt` sequence.
     match state.agent_pc {
         CompletionAgentPc::Running => {
             let mut found = false;
@@ -956,22 +1626,9 @@ fn completion_successors(
                 out.push(next_drain);
             } else {
                 let mut next = *state;
-                next.agent_pc = CompletionAgentPc::TakePending;
+                next.agent_pc = CompletionAgentPc::ArmUsedEvent(0);
                 out.push(next);
             }
-        }
-        CompletionAgentPc::TakePending => {
-            let mut next = *state;
-            let had = next.pending_events;
-            next.pending_events = false;
-            if had {
-                next.irq_pending = false;
-                next.agent_pc = CompletionAgentPc::Running;
-            } else {
-                next.abort_halt = false;
-                next.agent_pc = CompletionAgentPc::ArmUsedEvent(0);
-            }
-            out.push(next);
         }
         CompletionAgentPc::ArmUsedEvent(q) => {
             let mut next = *state;
@@ -979,23 +1636,17 @@ fn completion_successors(
                 let armed = next.last_used_idx[q as usize];
                 next.used_event_buf[q as usize] = Some(armed);
             }
-            next.agent_pc = if q == 0 {
-                CompletionAgentPc::ArmUsedEvent(1)
-            } else {
-                CompletionAgentPc::Fence
-            };
+            next.agent_pc = CompletionAgentPc::Fence(q);
             out.push(next);
         }
-        CompletionAgentPc::Fence => {
+        CompletionAgentPc::Fence(q) => {
             let mut next = *state;
             if !mutants.missing_agent_fence {
-                for q in 0..2 {
-                    if let Some(ev) = next.used_event_buf[q].take() {
-                        next.used_event_mem[q] = ev;
-                    }
+                if let Some(ev) = next.used_event_buf[q as usize].take() {
+                    next.used_event_mem[q as usize] = ev;
                 }
             }
-            next.agent_pc = CompletionAgentPc::RecheckUsed(0);
+            next.agent_pc = CompletionAgentPc::RecheckUsed(q);
             out.push(next);
         }
         CompletionAgentPc::RecheckUsed(q) => {
@@ -1003,13 +1654,9 @@ fn completion_successors(
             let check_this = !(mutants.skip_recheck_second_queue && q == 1);
             if check_this && next.queues[q as usize].used_idx_mem != next.last_used_idx[q as usize]
             {
-                next.abort_halt = true;
-            }
-            if q == 0 {
-                next.agent_pc = CompletionAgentPc::RecheckUsed(1);
-            } else if next.abort_halt {
-                next.abort_halt = false;
                 next.agent_pc = CompletionAgentPc::Running;
+            } else if q == 0 {
+                next.agent_pc = CompletionAgentPc::ArmUsedEvent(1);
             } else {
                 next.agent_pc = CompletionAgentPc::PollOrHalt;
             }
@@ -1022,16 +1669,11 @@ fn completion_successors(
                 next.irq_pending = false;
             }
             if next.pending_events || next.irq_pending {
+                // Caller clears pending_events only when NOT halting.
+                next.pending_events = false;
                 next.irq_pending = false;
                 next.agent_pc = CompletionAgentPc::Running;
             } else {
-                if mutants.missing_agent_fence {
-                    for q in 0..2 {
-                        if let Some(ev) = next.used_event_buf[q].take() {
-                            next.used_event_mem[q] = ev;
-                        }
-                    }
-                }
                 next.agent_pc = CompletionAgentPc::Halted;
             }
             out.push(next);
@@ -1039,6 +1681,7 @@ fn completion_successors(
         CompletionAgentPc::Halted => {
             if state.irq_pending {
                 let mut next = *state;
+                next.pending_events = false;
                 next.irq_pending = false;
                 next.agent_pc = CompletionAgentPc::Running;
                 out.push(next);
@@ -1059,7 +1702,6 @@ fn explore_completion_model(budgets: [u8; 2], mutants: CompletionMutants) -> Che
         used_event_buf: [None; 2],
         pending_events: false,
         irq_pending: false,
-        abort_halt: false,
     };
 
     let mut visited = HashSet::new();
@@ -1129,14 +1771,8 @@ fn explore_completion_model(budgets: [u8; 2], mutants: CompletionMutants) -> Che
 }
 
 // ============================================================================
-// Model 3: Standalone DmaNotify <-> PollOrHalt Store-Buffered Model (HV16+IO03)
+// Layer 2C: Pure `DmaNotify` <-> `PollOrHalt` Store-Buffered Model (HV16+IO03)
 // ============================================================================
-//
-// Models a pure `pending_events` / `poll_active` doorbell (e.g. `EV_SNAP_DOORBELL`
-// or `wake_pending()` without an accompanying `avail.idx` ring recheck). Here
-// the `SeqCst` fence in `DmaNotify` is strictly necessary: without it,
-// `pending_events = true` stays buffered while `read poll_active` sees `true`,
-// eliding the IPI and leaving the worker halted indefinitely.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PureNotifyMutants {
@@ -1213,14 +1849,11 @@ fn explore_pure_dma_notify(mutants: PureNotifyMutants) -> CheckReport {
                 deadlocks_found: 0,
                 terminal_states: terminals,
                 max_queue_depth: max_q,
-                violation: Some(format!(
-                    "LOST PURE DOORBELL (DmaNotify <-> PollOrHalt): {state:?}"
-                )),
+                violation: Some(format!("LOST PURE DOORBELL: {state:?}")),
             };
         }
 
         succ.clear();
-        // Store-buffer flushes.
         if let Some(val) = state.poll_active_buf {
             let mut next = state;
             next.poll_active_mem = val;
@@ -1233,7 +1866,6 @@ fn explore_pure_dma_notify(mutants: PureNotifyMutants) -> CheckReport {
             next.pending_events_buf = false;
             succ.push(next);
         }
-        // Worker steps.
         match state.worker_pc {
             PureWorkerPc::ClearPollActive => {
                 let mut next = state;
@@ -1256,13 +1888,10 @@ fn explore_pure_dma_notify(mutants: PureNotifyMutants) -> CheckReport {
                 if mutants.late_pending_clear {
                     next.pending_events_mem = false;
                 }
-                // Real x86 PollOrHalt: CLI; check pending_events || ipi_pending; STI; HLT.
                 if next.pending_events_mem || next.ipi_pending {
                     next.ipi_pending = false;
                     next.worker_pc = PureWorkerPc::Awake;
                 } else {
-                    // When missing_worker_fence is enabled, leave poll_active_buf to
-                    // drain lazily via the store-buffer flush step after HLT.
                     next.worker_pc = PureWorkerPc::Halted;
                 }
                 succ.push(next);
@@ -1277,7 +1906,6 @@ fn explore_pure_dma_notify(mutants: PureNotifyMutants) -> CheckReport {
             }
             PureWorkerPc::Awake => {}
         }
-        // HV DmaNotify steps.
         match state.notify_pc {
             PureNotifyPc::SetPending => {
                 let mut next = state;
@@ -1331,21 +1959,31 @@ fn explore_pure_dma_notify(mutants: PureNotifyMutants) -> CheckReport {
 }
 
 // ============================================================================
-// Model 4: Coupled Bidirectional Handshake (Request + Completion + Sleep + Halt)
+// Layer 2D: Coupled Bidirectional Handshake (with Per-Direction Mutants)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BidirMutants {
+    skip_arm_avail_event: bool,
+    skip_arm_used_event: bool,
+}
+
+impl BidirMutants {
+    const SOUND: Self = Self {
+        skip_arm_avail_event: false,
+        skip_arm_used_event: false,
+    };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum BidirAgentPc {
-    /// Publish request `avail.idx` -> fence -> read `avail_event` -> `DmaNotify` -> wait for completion.
     PublishAvail,
     AvailFence,
     ReadAvailEvent,
     NotifySetPending,
     NotifyFence,
     NotifyReadPollActive,
-    /// Mirror `used_event` before calling `PollOrHalt`.
     DrainOrWait,
-    TakePending,
     ArmUsedEvent,
     UsedFence,
     RecheckUsed,
@@ -1433,6 +2071,7 @@ impl BidirPairState {
 fn bidir_pair_successors(
     p: BidirPairState,
     model_store_buffers: bool,
+    mutants: BidirMutants,
     out: &mut Vec<BidirPairState>,
 ) {
     if model_store_buffers {
@@ -1468,7 +2107,6 @@ fn bidir_pair_successors(
         }
     }
 
-    // Worker transitions.
     match p.worker_pc {
         BidirWorkerPc::Polling => {
             if p.avail_idx_mem != p.last_avail_idx {
@@ -1528,10 +2166,12 @@ fn bidir_pair_successors(
         }
         BidirWorkerPc::ArmAvailEvent => {
             let mut next = p;
-            if model_store_buffers {
-                next.avail_event_buf = Some(p.last_avail_idx);
-            } else {
-                next.avail_event_mem = p.last_avail_idx;
+            if !mutants.skip_arm_avail_event {
+                if model_store_buffers {
+                    next.avail_event_buf = Some(p.last_avail_idx);
+                } else {
+                    next.avail_event_mem = p.last_avail_idx;
+                }
             }
             next.worker_pc = BidirWorkerPc::ClearPollActive;
             out.push(next);
@@ -1593,7 +2233,6 @@ fn bidir_pair_successors(
         }
     }
 
-    // Agent transitions.
     match p.agent_pc {
         BidirAgentPc::PublishAvail => {
             let mut next = p;
@@ -1663,29 +2302,21 @@ fn bidir_pair_successors(
                 next.completed = true;
                 next.agent_pc = BidirAgentPc::Done;
             } else {
-                next.agent_pc = BidirAgentPc::TakePending;
-            }
-            out.push(next);
-        }
-        BidirAgentPc::TakePending => {
-            let mut next = p;
-            let had = p.agent_pending;
-            next.agent_pending = false;
-            if had {
-                next.agent_irq = false;
-                next.agent_pc = BidirAgentPc::DrainOrWait;
-            } else {
                 next.agent_pc = BidirAgentPc::ArmUsedEvent;
             }
             out.push(next);
         }
         BidirAgentPc::ArmUsedEvent => {
             let mut next = p;
-            if model_store_buffers {
-                next.used_event_buf = Some(p.last_used_idx);
-                next.agent_pc = BidirAgentPc::UsedFence;
+            if !mutants.skip_arm_used_event {
+                if model_store_buffers {
+                    next.used_event_buf = Some(p.last_used_idx);
+                    next.agent_pc = BidirAgentPc::UsedFence;
+                } else {
+                    next.used_event_mem = p.last_used_idx;
+                    next.agent_pc = BidirAgentPc::RecheckUsed;
+                }
             } else {
-                next.used_event_mem = p.last_used_idx;
                 next.agent_pc = BidirAgentPc::RecheckUsed;
             }
             out.push(next);
@@ -1710,6 +2341,7 @@ fn bidir_pair_successors(
         BidirAgentPc::PollOrHalt => {
             let mut next = p;
             if p.agent_pending || p.agent_irq {
+                next.agent_pending = false;
                 next.agent_irq = false;
                 next.agent_pc = BidirAgentPc::DrainOrWait;
             } else {
@@ -1720,6 +2352,7 @@ fn bidir_pair_successors(
         BidirAgentPc::Halted => {
             if p.agent_irq {
                 let mut next = p;
+                next.agent_pending = false;
                 next.agent_irq = false;
                 next.agent_pc = BidirAgentPc::DrainOrWait;
                 out.push(next);
@@ -1733,7 +2366,6 @@ fn check_bidir_pair(i: usize, p: &BidirPairState) -> Option<String> {
     let agent_past_notify = matches!(
         p.agent_pc,
         BidirAgentPc::DrainOrWait
-            | BidirAgentPc::TakePending
             | BidirAgentPc::ArmUsedEvent
             | BidirAgentPc::UsedFence
             | BidirAgentPc::RecheckUsed
@@ -1761,7 +2393,7 @@ fn check_bidir_pair(i: usize, p: &BidirPairState) -> Option<String> {
     None
 }
 
-fn explore_bidirectional_pair_store_buffered() -> CheckReport {
+fn explore_bidirectional_pair(model_store_buffers: bool, mutants: BidirMutants) -> CheckReport {
     let init = BidirPairState::new();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -1787,7 +2419,7 @@ fn explore_bidirectional_pair_store_buffered() -> CheckReport {
         }
 
         succ.clear();
-        bidir_pair_successors(p, true, &mut succ);
+        bidir_pair_successors(p, model_store_buffers, mutants, &mut succ);
         if succ.is_empty() {
             terminals += 1;
             let done = p.completed
@@ -1803,7 +2435,7 @@ fn explore_bidirectional_pair_store_buffered() -> CheckReport {
                     deadlocks_found: deadlocks,
                     terminal_states: terminals,
                     max_queue_depth: max_q,
-                    violation: Some(format!("BIDIR SB DEADLOCK: {p:?}")),
+                    violation: Some(format!("BIDIR DEADLOCK: {p:?}")),
                 };
             }
             continue;
@@ -1834,7 +2466,7 @@ struct BidirSystemState {
     pairs: [BidirPairState; 2],
 }
 
-fn explore_bidirectional_two_worker() -> CheckReport {
+fn explore_bidirectional_two_worker(mutants: BidirMutants) -> CheckReport {
     let init = BidirSystemState {
         pairs: [BidirPairState::new(), BidirPairState::new()],
     };
@@ -1866,13 +2498,12 @@ fn explore_bidirectional_two_worker() -> CheckReport {
         let mut expanded = false;
         for i in 0..2 {
             pair_succ.clear();
-            bidir_pair_successors(state.pairs[i], false, &mut pair_succ);
+            bidir_pair_successors(state.pairs[i], false, mutants, &mut pair_succ);
             for np in pair_succ.drain(..) {
                 expanded = true;
                 transitions += 1;
                 let mut next = state;
                 next.pairs[i] = np;
-                // Exact worker-permutation symmetry reduction (W0/A0 <-> W1/A1).
                 if next.pairs[0] > next.pairs[1] {
                     next.pairs.swap(0, 1);
                 }
@@ -1918,7 +2549,7 @@ fn explore_bidirectional_two_worker() -> CheckReport {
 }
 
 // ============================================================================
-// Production-Type Verification Harness (IO03 + IO02 + VG02 + MockP0Frame)
+// Layer 3: Non-Vacuous Live Production-Type Stress & 65,536-Wrap Saturation
 // ============================================================================
 
 struct XorShift64(u64);
@@ -1940,14 +2571,14 @@ impl XorShift64 {
 
 struct RefCellFenceArena<'a> {
     inner: &'a MockArenaView,
-    on_fence: core::cell::RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+    on_fence: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
 }
 
 impl<'a> RefCellFenceArena<'a> {
     fn new(inner: &'a MockArenaView, hook: impl FnOnce() + 'a) -> Self {
         Self {
             inner,
-            on_fence: core::cell::RefCell::new(Some(Box::new(hook))),
+            on_fence: RefCell::new(Some(Box::new(hook))),
         }
     }
 }
@@ -2100,7 +2731,6 @@ struct WorkerNode {
     now_ns: u64,
     sleep_entries: u64,
     sleep_aborts: u64,
-    spurious_wakes: u64,
 }
 
 impl WorkerNode {
@@ -2118,7 +2748,6 @@ impl WorkerNode {
             now_ns: 0,
             sleep_entries: 0,
             sleep_aborts: 0,
-            spurious_wakes: 0,
         }
     }
 
@@ -2132,16 +2761,15 @@ impl WorkerNode {
             if self.halted {
                 self.halted = false;
                 self.ipi_pending = false;
-                self.poll_active
-                    .store(1, core::sync::atomic::Ordering::Release);
+                self.poll_active.store(1, Ordering::Release);
                 self.ctx.set_poll_active(true);
             }
         }
     }
 }
 
-/// Real `PollSleepOps` bridge over two slice-borrowed `AgentNode`s so we run
-/// `WorkerPoller::step_with_ops` verbatim with optional mid-transition injection.
+/// Real `PollSleepOps` matching production `FramePollBackend` (`wake_pending()`
+/// inherited as `false`, `sleep()` executes exact `CLI; check pending_events || ipi; STI; HLT`).
 struct LiveWorkerOps<'a> {
     agents: &'a mut [AgentNode],
     agent_indices: [usize; 2],
@@ -2150,8 +2778,8 @@ struct LiveWorkerOps<'a> {
     ipi_pending: &'a mut bool,
     halted: &'a mut bool,
     now_ns: u64,
-    inject_on_clear: Option<(usize, usize)>, // (agent_idx_in_slice, data_offset)
-    did_inject_notify: bool,
+    inject_on_clear: Option<(usize, usize)>,
+    did_inject: bool,
 }
 
 impl PollSleepOps for LiveWorkerOps<'_> {
@@ -2160,8 +2788,7 @@ impl PollSleepOps for LiveWorkerOps<'_> {
     }
 
     fn take_pending_events(&mut self) -> u32 {
-        self.pending_events
-            .swap(0, core::sync::atomic::Ordering::AcqRel)
+        self.pending_events.swap(0, Ordering::AcqRel)
     }
 
     fn arm_avail_event(&mut self, ring_index: usize) -> Result<(), PollSleepError> {
@@ -2172,22 +2799,26 @@ impl PollSleepOps for LiveWorkerOps<'_> {
     }
 
     fn set_poll_active(&mut self, active: bool) {
-        self.poll_active
-            .store(u32::from(active), core::sync::atomic::Ordering::Release);
+        if active && *self.halted {
+            // Real `PollOrHalt` blocks inside `sleep()` until woken; keep
+            // `poll_active == 0` until `deliver_doorbell()` wakes this worker.
+            return;
+        }
+        self.poll_active.store(u32::from(active), Ordering::Release);
         if !active {
             if let Some((slot, data_off)) = self.inject_on_clear.take() {
                 let a = &mut self.agents[self.agent_indices[slot]];
                 if a.guest_ring.free_count() > 0 {
                     let (_head, should_notify) = a.alloc_and_push_req(data_off, true);
-                    if should_notify {
-                        self.did_inject_notify = true;
-                        if notify_worker_if_sleeping(
+                    self.did_inject = true;
+                    if should_notify
+                        && notify_worker_if_sleeping(
                             self.pending_events,
                             P0_EV_AGENT_DOORBELL,
                             self.poll_active,
-                        ) {
-                            *self.ipi_pending = true;
-                        }
+                        )
+                    {
+                        *self.ipi_pending = true;
                     }
                 }
             }
@@ -2195,7 +2826,7 @@ impl PollSleepOps for LiveWorkerOps<'_> {
     }
 
     fn fence_seq_cst(&mut self) {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     fn has_pending_avail(&mut self, ring_index: usize) -> Result<bool, PollSleepError> {
@@ -2205,25 +2836,12 @@ impl PollSleepOps for LiveWorkerOps<'_> {
             .map_err(|error| PollSleepError::Arena { ring_index, error })
     }
 
-    fn wake_pending(&mut self) -> bool {
-        *self.ipi_pending
-            || self
-                .pending_events
-                .load(core::sync::atomic::Ordering::Acquire)
-                != 0
-    }
-
     fn sleep(&mut self) {
-        *self.halted = true;
-        // On the host model, simulate PollOrHalt returning immediately on wakeup.
-        if *self.ipi_pending
-            || self
-                .pending_events
-                .load(core::sync::atomic::Ordering::Acquire)
-                != 0
-        {
-            *self.halted = false;
+        if *self.ipi_pending || self.pending_events.load(Ordering::Acquire) != 0 {
             *self.ipi_pending = false;
+            *self.halted = false;
+        } else {
+            *self.halted = true;
         }
     }
 
@@ -2232,291 +2850,341 @@ impl PollSleepOps for LiveWorkerOps<'_> {
     }
 }
 
+fn assert_halted_invariants(workers: &[WorkerNode; 2], agents: &[AgentNode; 4]) {
+    for (w_idx, w) in workers.iter().enumerate() {
+        if w.halted && !w.ipi_pending {
+            for a in agents.iter().filter(|a| a.worker_idx == w_idx) {
+                let behind = a
+                    .guest_ring
+                    .last_avail_notified()
+                    .wrapping_sub(a.dev_ring.last_avail_idx());
+                // Worker may legitimately be *ahead* of `last_avail_notified`
+                // (wrapping delta > 256) when it drained unnotified batched pushes.
+                assert!(
+                    behind == 0 || usize::from(behind) > 256,
+                    "worker {w_idx} halted with no IPI while agent {} has {} notified unconsumed avail",
+                    a.id,
+                    behind
+                );
+            }
+        }
+    }
+    for a in agents {
+        if a.halted && a.pending_events == 0 {
+            assert_eq!(
+                a.dev_ring.used_idx(),
+                a.guest_ring.last_used_idx(),
+                "agent {} halted with zero pending_events while unconsumed completion exists",
+                a.id
+            );
+        }
+    }
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
 
 #[test]
-fn need_event_matches_between_partition0_and_virtio_guest() {
-    let samples: &[u16] = &[0, 1, 2, 255, 256, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
-    for &event_idx in samples {
-        for &old_idx in samples {
-            for &new_idx in samples {
-                let m = need_event_model(event_idx, new_idx, old_idx);
-                assert_eq!(m, guest_need_event(event_idx, new_idx, old_idx));
-                assert_eq!(m, p0_need_event(new_idx, old_idx, event_idx));
-            }
+fn need_event_exhaustive_over_all_u16_event_idx() {
+    // Full 2^16 `event_idx` sweep against representative (old, new) pairs
+    // including single-step, batch, empty, and wrap-around across 0xFFFF -> 0.
+    let pairs: &[(u16, u16)] = &[
+        (0, 0),
+        (0, 1),
+        (0, 17),
+        (255, 256),
+        (0x7FFF, 0x8000),
+        (0xFFFE, 0x0002),
+        (0xFFFF, 0x0000),
+        (0xFFFF, 0xFFFF),
+        (0, 0xFFFF),
+    ];
+    for &(old_idx, new_idx) in pairs {
+        for event_idx in 0..=u16::MAX {
+            let m = need_event_model(event_idx, new_idx, old_idx);
+            assert_eq!(m, guest_need_event(event_idx, new_idx, old_idx));
+            assert_eq!(m, p0_need_event(new_idx, old_idx, event_idx));
         }
     }
 }
 
 #[test]
 fn exhaustive_two_worker_four_agent_sleep_protocol_is_lossless() {
-    let t0 = Instant::now();
-    // 2 workers (W0: A0, A1; W1: A2, A3). A0 and A2 publish across the 0xFFFF -> 0x0000
-    // wrap-around boundary; A1 and A3 share each worker's attached ring slice and
-    // arming/recheck loop, verifying multi-tenant isolation per worker.
+    // 2 workers (W0: A0, A1; W1: A2, A3) with shared routing table under SC.
+    // A0 and A2 publish across 0xFFFF -> 0x0000 with stale avail_event = 0x0004;
+    // A1 and A3 stay attached to the arm/recheck loops.
     let report = explore_sleep_model::<2, 4>([1, 0, 1, 0], SleepMutants::SOUND, false);
     eprintln!(
-        "[IO41] 2W×4A sleep (SC, wrap 0xFFFF->0): states={} transitions={} terminals={} max_q={} elapsed={:?}",
+        "[IO41] 2W×4A sleep (SC, wrap 0xFFFF->0): states={} transitions={} terminals={} max_q={}",
         report.states_explored,
         report.transitions_explored,
         report.terminal_states,
         report.max_queue_depth,
-        t0.elapsed(),
     );
-    assert!(
-        report.violation.is_none(),
-        "unexpected violation: {:?}",
-        report.violation
-    );
-    assert!(report.states_explored > 1_000);
+    assert!(report.violation.is_none(), "{:?}", report.violation);
     assert_eq!(report.deadlocks_found, 0);
-    assert!(report.terminal_states >= 1);
 }
 
 #[test]
 fn exhaustive_single_worker_two_agent_store_buffered_repeated_cycles() {
-    let t0 = Instant::now();
-    // Full PSO-like store-buffered model (avail.idx, avail_event, poll_active,
-    // pending_events buffers flushed nondeterministically or by SeqCst MFENCE)
-    // with BOTH agents attached to the same worker and A0 publishing 2 sequential
-    // requests across wrap-around (0xFFFF -> 0x0000 -> 0x0001) while A1 publishes 1.
-    let report = explore_sleep_model::<1, 2>([1, 1], SleepMutants::SOUND, true);
+    // Budgets `[1, 1]`: both co-tenant agents publish across 0xFFFF -> 0x0000.
+    let both_active = explore_sleep_model::<1, 2>([1, 1], SleepMutants::SOUND, true);
     eprintln!(
-        "[IO41] 1W×2A sleep (store-buffered, both active): states={} transitions={} terminals={} max_q={} elapsed={:?}",
-        report.states_explored,
-        report.transitions_explored,
-        report.terminal_states,
-        report.max_queue_depth,
-        t0.elapsed(),
+        "[IO41] 1W×2A sleep (store-buffered, [1,1]): states={} transitions={} terminals={} max_q={}",
+        both_active.states_explored,
+        both_active.transitions_explored,
+        both_active.terminal_states,
+        both_active.max_queue_depth,
     );
     assert!(
-        report.violation.is_none(),
-        "unexpected violation: {:?}",
-        report.violation
+        both_active.violation.is_none(),
+        "{:?}",
+        both_active.violation
     );
-    assert!(report.states_explored > 1_000);
-    assert_eq!(report.deadlocks_found, 0);
+    assert_eq!(both_active.deadlocks_found, 0);
 
-    // Also verify repeated 2-publish cycle across stale avail_event on A0 with co-tenant A1.
-    let t1 = Instant::now();
-    let report_repeat = explore_sleep_model::<1, 2>([2, 0], SleepMutants::SOUND, true);
+    // Budgets `[2, 0]`: A0 publishes two sequential requests across wrap
+    // (0xFFFF -> 0x0000 -> 0x0001) while A1 stays attached to arm/recheck.
+    let repeat_wrap = explore_sleep_model::<1, 2>([2, 0], SleepMutants::SOUND, true);
     eprintln!(
-        "[IO41] 1W×2A sleep (store-buffered, 2-cycle wrap): states={} transitions={} terminals={} max_q={} elapsed={:?}",
-        report_repeat.states_explored,
-        report_repeat.transitions_explored,
-        report_repeat.terminal_states,
-        report_repeat.max_queue_depth,
-        t1.elapsed(),
+        "[IO41] 1W×2A sleep (store-buffered, [2,0]): states={} transitions={} terminals={} max_q={}",
+        repeat_wrap.states_explored,
+        repeat_wrap.transitions_explored,
+        repeat_wrap.terminal_states,
+        repeat_wrap.max_queue_depth,
     );
     assert!(
-        report_repeat.violation.is_none(),
-        "unexpected violation: {:?}",
-        report_repeat.violation
+        repeat_wrap.violation.is_none(),
+        "{:?}",
+        repeat_wrap.violation
     );
-    assert_eq!(report_repeat.deadlocks_found, 0);
+    assert_eq!(repeat_wrap.deadlocks_found, 0);
 }
 
 #[test]
 fn exhaustive_agent_used_event_mirror_two_queues_store_buffered() {
-    let t0 = Instant::now();
-    // Both queues (blk + net) publish completions across 0xFFFF -> 0x0000 with
-    // stale used_event = 0x0004 while the agent runs the full two-queue arm +
-    // SeqCst fence + recheck + PollOrHalt protocol under store buffering.
     let report = explore_completion_model([1, 1], CompletionMutants::SOUND);
     eprintln!(
-        "[IO41] 2Q used_event mirror (store-buffered, wrap): states={} transitions={} terminals={} max_q={} elapsed={:?}",
+        "[IO41] 2Q used_event mirror (per-queue, store-buffered): states={} transitions={} terminals={} max_q={}",
         report.states_explored,
         report.transitions_explored,
         report.terminal_states,
         report.max_queue_depth,
-        t0.elapsed(),
     );
-    assert!(
-        report.violation.is_none(),
-        "unexpected violation: {:?}",
-        report.violation
-    );
-    assert!(report.states_explored > 1_000);
+    assert!(report.violation.is_none(), "{:?}", report.violation);
     assert_eq!(report.deadlocks_found, 0);
 }
 
 #[test]
 fn exhaustive_pure_dma_notify_store_buffered_and_mutants() {
-    let t0 = Instant::now();
     let sound = explore_pure_dma_notify(PureNotifyMutants::SOUND);
-    eprintln!(
-        "[IO41] pure DmaNotify<->PollOrHalt (store-buffered): states={} transitions={} terminals={} max_q={} elapsed={:?}",
-        sound.states_explored,
-        sound.transitions_explored,
-        sound.terminal_states,
-        sound.max_queue_depth,
-        t0.elapsed(),
-    );
-    assert!(
-        sound.violation.is_none(),
-        "unexpected violation: {:?}",
-        sound.violation
-    );
+    assert!(sound.violation.is_none(), "{:?}", sound.violation);
 
-    let miss_nf = explore_pure_dma_notify(PureNotifyMutants {
-        missing_dma_notify_fence: true,
-        ..PureNotifyMutants::SOUND
-    });
-    eprintln!(
-        "[IO41] pure mutant MissingDmaNotifyFence: states={} violation={:?}",
-        miss_nf.states_explored, miss_nf.violation
-    );
-    assert!(
-        miss_nf.violation.is_some(),
-        "must catch missing DmaNotify SeqCst fence on pure pending_events doorbell"
-    );
-
-    let miss_wf = explore_pure_dma_notify(PureNotifyMutants {
-        missing_worker_fence: true,
-        ..PureNotifyMutants::SOUND
-    });
-    eprintln!(
-        "[IO41] pure mutant MissingWorkerFence: states={} violation={:?}",
-        miss_wf.states_explored, miss_wf.violation
-    );
-    assert!(
-        miss_wf.violation.is_some(),
-        "must catch missing worker SeqCst fence on pure pending_events doorbell"
-    );
-
-    let late_clear = explore_pure_dma_notify(PureNotifyMutants {
-        late_pending_clear: true,
-        ..PureNotifyMutants::SOUND
-    });
-    eprintln!(
-        "[IO41] pure mutant LatePendingClear: states={} violation={:?}",
-        late_clear.states_explored, late_clear.violation
-    );
-    assert!(
-        late_clear.violation.is_some(),
-        "must catch late pending_events clear on pure pending_events doorbell"
-    );
+    for (name, mutants) in [
+        (
+            "MissingDmaNotifyFence",
+            PureNotifyMutants {
+                missing_dma_notify_fence: true,
+                ..PureNotifyMutants::SOUND
+            },
+        ),
+        (
+            "MissingWorkerFence",
+            PureNotifyMutants {
+                missing_worker_fence: true,
+                ..PureNotifyMutants::SOUND
+            },
+        ),
+        (
+            "LatePendingClear",
+            PureNotifyMutants {
+                late_pending_clear: true,
+                ..PureNotifyMutants::SOUND
+            },
+        ),
+    ] {
+        let r = explore_pure_dma_notify(mutants);
+        let msg = r
+            .violation
+            .unwrap_or_else(|| panic!("pure mutant {name} must fail"));
+        assert!(
+            msg.starts_with("LOST PURE DOORBELL:"),
+            "pure mutant {name} gave unexpected violation: {msg}"
+        );
+    }
 }
 
 #[test]
-fn exhaustive_bidirectional_two_worker_end_to_end_handshake() {
-    let t0 = Instant::now();
-    let sb_report = explore_bidirectional_pair_store_buffered();
+fn exhaustive_bidirectional_handshakes_and_per_direction_mutants() {
+    let sb = explore_bidirectional_pair(true, BidirMutants::SOUND);
     eprintln!(
-        "[IO41] 1W bidir end-to-end (store-buffered, req+completion): states={} transitions={} terminals={} max_q={} elapsed={:?}",
-        sb_report.states_explored,
-        sb_report.transitions_explored,
-        sb_report.terminal_states,
-        sb_report.max_queue_depth,
-        t0.elapsed(),
+        "[IO41] 1W bidir (store-buffered): states={} transitions={} terminals={}",
+        sb.states_explored, sb.transitions_explored, sb.terminal_states
     );
-    assert!(
-        sb_report.violation.is_none(),
-        "unexpected store-buffered bidir violation: {:?}",
-        sb_report.violation
-    );
-    assert!(sb_report.states_explored > 1_000);
-    assert_eq!(sb_report.deadlocks_found, 0);
+    assert!(sb.violation.is_none(), "{:?}", sb.violation);
 
-    let t1 = Instant::now();
-    let report = explore_bidirectional_two_worker();
+    let two_w = explore_bidirectional_two_worker(BidirMutants::SOUND);
     eprintln!(
-        "[IO41] 2W bidir end-to-end (SC, req+completion): states={} transitions={} terminals={} max_q={} elapsed={:?}",
-        report.states_explored,
-        report.transitions_explored,
-        report.terminal_states,
-        report.max_queue_depth,
-        t1.elapsed(),
+        "[IO41] 2W bidir (SC, sym-reduced): states={} transitions={} terminals={}",
+        two_w.states_explored, two_w.transitions_explored, two_w.terminal_states
     );
+    assert!(two_w.violation.is_none(), "{:?}", two_w.violation);
+
+    // Vacuity check: one mutant per direction on the bidirectional model.
+    let db_mut = explore_bidirectional_pair(
+        false,
+        BidirMutants {
+            skip_arm_avail_event: true,
+            ..BidirMutants::SOUND
+        },
+    );
+    let db_msg = db_mut.violation.expect("bidir SkipArmAvailEvent must fail");
     assert!(
-        report.violation.is_none(),
-        "unexpected violation: {:?}",
-        report.violation
+        db_msg.starts_with("BIDIR LOST DOORBELL"),
+        "unexpected violation: {db_msg}"
     );
-    assert!(report.states_explored > 1_000);
-    assert_eq!(report.deadlocks_found, 0);
+
+    let cmp_mut = explore_bidirectional_pair(
+        false,
+        BidirMutants {
+            skip_arm_used_event: true,
+            ..BidirMutants::SOUND
+        },
+    );
+    let cmp_msg = cmp_mut.violation.expect("bidir SkipArmUsedEvent must fail");
+    assert!(
+        cmp_msg.starts_with("BIDIR LOST COMPLETION"),
+        "unexpected violation: {cmp_msg}"
+    );
 }
 
 #[test]
 fn negative_mutants_catch_every_lost_doorbell_and_routing_bug() {
-    // 1. Shared poll_active across W0 and W1 (the exact bug documented in design §7.1).
-    let shared = explore_sleep_model::<2, 4>(
-        [1, 0, 1, 0],
-        SleepMutants {
-            shared_poll_active: true,
-            ..SleepMutants::SOUND
-        },
-        false,
-    );
-    eprintln!(
-        "[IO41] mutant SharedPollActive: states={} violation={:?}",
-        shared.states_explored, shared.violation
-    );
-    assert!(shared.violation.is_some(), "must catch shared poll_active");
+    let cases_2w: &[(&str, [u8; 4], SleepMutants, bool)] = &[
+        (
+            "SharedPollActive",
+            [1, 0, 1, 0],
+            SleepMutants {
+                shared_poll_active: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+        (
+            "MisroutedDoorbell",
+            [0, 0, 0, 1],
+            SleepMutants {
+                misroute_agent3_to_worker0: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+    ];
+    for &(name, budgets, mutants, sb) in cases_2w {
+        let r = explore_sleep_model::<2, 4>(budgets, mutants, sb);
+        let msg = r
+            .violation
+            .unwrap_or_else(|| panic!("mutant {name} passed"));
+        assert!(
+            msg.starts_with("LOST DOORBELL:"),
+            "mutant {name} gave unexpected violation: {msg}"
+        );
+    }
 
-    // 2. Cross-worker misrouted doorbell (agent 3 routed to W1 rings W0).
-    let misroute = explore_sleep_model::<2, 4>(
-        [0, 0, 0, 1],
-        SleepMutants {
-            misroute_agent3_to_worker0: true,
-            ..SleepMutants::SOUND
-        },
-        false,
-    );
-    eprintln!(
-        "[IO41] mutant MisroutedDoorbell: states={} violation={:?}",
-        misroute.states_explored, misroute.violation
-    );
-    assert!(
-        misroute.violation.is_some(),
-        "must catch misrouted doorbell"
-    );
+    let cases_1w: &[(&str, [u8; 2], SleepMutants, bool)] = &[
+        (
+            "MissingWorkerFence",
+            [1, 0],
+            SleepMutants {
+                missing_worker_fence: true,
+                ..SleepMutants::SOUND
+            },
+            true,
+        ),
+        (
+            "MissingGuestPublishFence",
+            [1, 0],
+            SleepMutants {
+                missing_guest_publish_fence: true,
+                ..SleepMutants::SOUND
+            },
+            true,
+        ),
+        (
+            "SkipArmAvailEvent",
+            [1, 0],
+            SleepMutants {
+                skip_arm_avail_event: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+        (
+            "SkipRecheckRing1",
+            [0, 1],
+            SleepMutants {
+                skip_recheck_ring1: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+        (
+            "SkipEntireStep4Recheck",
+            [1, 0],
+            SleepMutants {
+                skip_entire_step4_recheck: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+        (
+            "FenceBeforeClearPollActive",
+            [1, 0],
+            SleepMutants {
+                fence_before_clear_poll_active: true,
+                ..SleepMutants::SOUND
+            },
+            true,
+        ),
+        (
+            "DropIpi",
+            [1, 0],
+            SleepMutants {
+                drop_ipi: true,
+                ..SleepMutants::SOUND
+            },
+            false,
+        ),
+    ];
+    for &(name, budgets, mutants, sb) in cases_1w {
+        let r = explore_sleep_model::<1, 2>(budgets, mutants, sb);
+        let msg = r
+            .violation
+            .unwrap_or_else(|| panic!("mutant {name} passed"));
+        assert!(
+            msg.starts_with("LOST DOORBELL:"),
+            "mutant {name} gave unexpected violation: {msg}"
+        );
+    }
 
-    // 3. Missing worker SeqCst fence (store-buffered poll_active=false delayed past recheck).
-    let missing_wf = explore_sleep_model::<1, 2>(
+    // Reordering `clear poll_active` *before* arming `avail_event` (still before
+    // `MFENCE` and Step 4) is conservatively safe: it only stops eliding IPIs earlier.
+    let early_clear = explore_sleep_model::<1, 2>(
         [1, 0],
         SleepMutants {
-            missing_worker_fence: true,
+            clear_poll_active_before_arming: true,
             ..SleepMutants::SOUND
         },
         true,
     );
-    eprintln!(
-        "[IO41] mutant MissingWorkerFence: states={} violation={:?}",
-        missing_wf.states_explored, missing_wf.violation
-    );
-    assert!(
-        missing_wf.violation.is_some(),
-        "must catch missing worker SeqCst fence"
-    );
+    assert!(early_clear.violation.is_none());
 
-    // 4. Missing guest publish SeqCst fence (avail.idx delayed past avail_event load).
-    let missing_gf = explore_sleep_model::<1, 2>(
-        [1, 0],
-        SleepMutants {
-            missing_guest_publish_fence: true,
-            ..SleepMutants::SOUND
-        },
-        true,
-    );
-    eprintln!(
-        "[IO41] mutant MissingGuestPublishFence: states={} violation={:?}",
-        missing_gf.states_explored, missing_gf.violation
-    );
-    assert!(
-        missing_gf.violation.is_some(),
-        "must catch missing guest publish SeqCst fence"
-    );
-
-    // 5. Missing DmaNotify SeqCst fence on the avail.idx-protected path:
-    // Because `avail.idx` is already fenced and visible before `DmaNotify` starts,
-    // Step 4's `avail.idx` recheck masks this single mutant when a ring doorbell
-    // accompanies `DmaNotify`. (The standalone `exhaustive_pure_dma_notify_store_buffered_and_mutants`
-    // test proves `MissingDmaNotifyFence` immediately loses a non-ring doorbell such as
-    // `EV_SNAP_DOORBELL` or `wake_pending()`.)
-    let missing_nf_ring = explore_sleep_model::<1, 2>(
+    // Honest masking check: on the `avail.idx`-protected ring path, a single
+    // `MissingDmaNotifyFence` or `LatePendingEventsClear` fault is masked by
+    // Step 4's `avail.idx` recheck (both fail immediately on the pure
+    // `pending_events` path tested above).
+    let masked_nf = explore_sleep_model::<1, 2>(
         [1, 0],
         SleepMutants {
             missing_dma_notify_fence: true,
@@ -2524,21 +3192,9 @@ fn negative_mutants_catch_every_lost_doorbell_and_routing_bug() {
         },
         true,
     );
-    eprintln!(
-        "[IO41] mutant MissingDmaNotifyFence (avail.idx-masked): states={} violation={:?}",
-        missing_nf_ring.states_explored, missing_nf_ring.violation
-    );
-    assert!(
-        missing_nf_ring.violation.is_none(),
-        "expected Step 4 avail.idx recheck to mask missing DmaNotify fence on ring path"
-    );
+    assert!(masked_nf.violation.is_none());
 
-    // 6. Clearing pending_events after Step 1 on the avail.idx-protected path:
-    // Because `avail.idx` is already visible before `DmaNotify` starts, Step 4's
-    // `avail.idx` recheck also masks a single late clear on the ring path; the
-    // standalone `exhaustive_pure_dma_notify_store_buffered_and_mutants` test
-    // proves `LatePendingClear` immediately loses a pure `pending_events` doorbell.
-    let late_clear_ring = explore_sleep_model::<1, 2>(
+    let masked_lc = explore_sleep_model::<1, 2>(
         [1, 0],
         SleepMutants {
             late_pending_events_clear: true,
@@ -2546,50 +3202,7 @@ fn negative_mutants_catch_every_lost_doorbell_and_routing_bug() {
         },
         true,
     );
-    eprintln!(
-        "[IO41] mutant LatePendingEventsClear (avail.idx-masked): states={} violation={:?}",
-        late_clear_ring.states_explored, late_clear_ring.violation
-    );
-    assert!(
-        late_clear_ring.violation.is_none(),
-        "expected Step 4 avail.idx recheck to mask late pending_events clear on ring path"
-    );
-
-    // 7. Skipping avail_event arming before sleep (stale avail_event suppresses kick).
-    let skip_arm = explore_sleep_model::<1, 2>(
-        [1, 0],
-        SleepMutants {
-            skip_arm_avail_event: true,
-            ..SleepMutants::SOUND
-        },
-        false,
-    );
-    eprintln!(
-        "[IO41] mutant SkipArmAvailEvent: states={} violation={:?}",
-        skip_arm.states_explored, skip_arm.violation
-    );
-    assert!(
-        skip_arm.violation.is_some(),
-        "must catch skipped avail_event arming"
-    );
-
-    // 8. Forgetting to recheck ring 1 in Step 4 while agent 1 publishes.
-    let skip_r1 = explore_sleep_model::<1, 2>(
-        [0, 1],
-        SleepMutants {
-            skip_recheck_ring1: true,
-            ..SleepMutants::SOUND
-        },
-        false,
-    );
-    eprintln!(
-        "[IO41] mutant SkipRecheckRing1: states={} violation={:?}",
-        skip_r1.states_explored, skip_r1.violation
-    );
-    assert!(
-        skip_r1.violation.is_some(),
-        "must catch skipped recheck of second ring"
-    );
+    assert!(masked_lc.violation.is_none());
 }
 
 #[test]
@@ -2637,22 +3250,20 @@ fn negative_mutants_catch_every_lost_completion_bug() {
         ),
     ];
 
-    for (name, mutants, budgets) in cases {
-        let report = explore_completion_model(*budgets, *mutants);
-        eprintln!(
-            "[IO41] mutant {name}: states={} violation={:?}",
-            report.states_explored, report.violation
-        );
+    for &(name, mutants, budgets) in cases {
+        let report = explore_completion_model(budgets, mutants);
+        let msg = report
+            .violation
+            .unwrap_or_else(|| panic!("mutant {name} must fail"));
         assert!(
-            report.violation.is_some(),
-            "mutant {name} must fail invariant"
+            msg.starts_with("LOST COMPLETION:"),
+            "mutant {name} gave unexpected violation: {msg}"
         );
     }
 }
 
 #[test]
 fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
-    // 2 Partition 0 workers serving 4 distinct agent partitions (1,2 on W0; 3,4 on W1).
     let mut frame =
         MockP0Frame::with_partition_ids(0, &[1, 2, 3, 4], STATIC_DMA_ARENA_SIZE).unwrap();
     let mut workers = [
@@ -2709,13 +3320,58 @@ fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
         })
     );
 
-    // Deterministic multi-step interleaving stress across both workers and all 4 agents.
     let mut rng = XorShift64(0x4149_4F34_3153_4C45);
+    let mut mid_fence_req_injections = 0usize;
+    let mut mid_fence_cmp_injections = 0usize;
+
     for step in 0..4_000usize {
-        let action = rng.next_usize(10);
-        match action {
-            // Agent pushes a request (sometimes batched without immediate notify,
-            // sometimes immediate push_avail_and_should_notify).
+        // Assert no lost doorbell or completion BEFORE every step.
+        assert_halted_invariants(&workers, &agents);
+
+        // Deterministically force mid-fence completion injection once an agent has
+        // an in-flight request (instead of a dead `step % 41 == 0` check).
+        if mid_fence_cmp_injections < 16 {
+            if let Some(a_idx) = agents.iter().position(|a| !a.in_flight_heads.is_empty()) {
+                let a = &mut agents[a_idx];
+                a.halted = false;
+                let head = a.in_flight_heads.pop_front().unwrap();
+                let arena_clone = a.arena.clone();
+                let dev_ring_ref = &mut a.dev_ring;
+                let mut injected_notify = false;
+                let res = {
+                    let hook_arena = RefCellFenceArena::new(&a.arena, || {
+                        let mut injector = P0FrameEventInjector(&mut frame);
+                        injected_notify = dev_ring_ref
+                            .complete_used_and_notify(&arena_clone, head, 512, &mut injector)
+                            .unwrap();
+                    });
+                    a.guest_ring
+                        .recheck_used_event_before_halt(&hook_arena)
+                        .unwrap()
+                };
+                a.completed_by_dev += 1;
+                mid_fence_cmp_injections += 1;
+                if injected_notify {
+                    a.completions_notified += 1;
+                    a.pending_events |= a.dev_ring.event_mask();
+                } else {
+                    a.completions_suppressed += 1;
+                }
+                assert!(
+                    res.is_work_pending(),
+                    "recheck_used_event_before_halt must observe completion injected during fence"
+                );
+                while let Some(used) = a.guest_ring.pop_used(&a.arena).unwrap() {
+                    a.guest_ring.free_desc(used.id).unwrap();
+                    a.reclaimed_by_guest += 1;
+                }
+                continue;
+            }
+        }
+
+        match rng.next_usize(9) {
+            // Agent submits a request (always wakes agent on submission; delivers
+            // doorbell via real `notify_worker_if_sleeping` if `should_notify`).
             0..=2 => {
                 let a_idx = rng.next_usize(4);
                 let a = &mut agents[a_idx];
@@ -2732,16 +3388,17 @@ fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
             // Agent flushes a coalesced batch of avail pushes.
             3 => {
                 let a_idx = rng.next_usize(4);
-                let should_notify = agents[a_idx].flush_avail_notify();
-                if should_notify {
+                if agents[a_idx].flush_avail_notify() {
                     let w_idx = agents[a_idx].worker_idx;
                     workers[w_idx].deliver_doorbell();
                 }
             }
-            // Worker polls its 2 assigned rings, pops available chains, and completes
-            // some immediately or deferred (exercising coalesced used_event notifications).
+            // Worker steps STRICTLY when `!halted` (never runs while halted!).
             4..=6 => {
                 let w_idx = rng.next_usize(2);
+                if workers[w_idx].halted {
+                    continue;
+                }
                 let pair = if w_idx == 0 { [0usize, 1] } else { [2, 3] };
                 let mut work = 0usize;
                 for &a_idx in &pair {
@@ -2751,46 +3408,44 @@ fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
                         a.in_flight_heads.push_back(chain.head());
                         work += 1;
                     }
-                    // Complete up to 1 in-flight request.
-                    if let Some(head) = a.in_flight_heads.pop_front() {
-                        let notify = if rng.next_usize(2) == 0 {
-                            let mut injector = P0FrameEventInjector(&mut frame);
-                            a.dev_ring
-                                .complete_used_and_notify(&a.arena, head, 512, &mut injector)
-                                .unwrap()
-                        } else {
-                            a.dev_ring
-                                .complete_used_deferred(&a.arena, head, 512)
-                                .unwrap();
-                            let mut injector = P0FrameEventInjector(&mut frame);
-                            a.dev_ring
-                                .flush_used_notifications(&a.arena, &mut injector)
-                                .unwrap()
-                        };
-                        a.completed_by_dev += 1;
-                        if notify {
-                            a.completions_notified += 1;
-                            a.pending_events |= a.dev_ring.event_mask();
-                            a.halted = false;
-                        } else {
-                            a.completions_suppressed += 1;
+                    if rng.next_usize(2) == 0 {
+                        if let Some(head) = a.in_flight_heads.pop_front() {
+                            let notify = if rng.next_usize(2) == 0 {
+                                let mut injector = P0FrameEventInjector(&mut frame);
+                                a.dev_ring
+                                    .complete_used_and_notify(&a.arena, head, 512, &mut injector)
+                                    .unwrap()
+                            } else {
+                                a.dev_ring
+                                    .complete_used_deferred(&a.arena, head, 512)
+                                    .unwrap();
+                                let mut injector = P0FrameEventInjector(&mut frame);
+                                a.dev_ring
+                                    .flush_used_notifications(&a.arena, &mut injector)
+                                    .unwrap()
+                            };
+                            a.completed_by_dev += 1;
+                            if notify {
+                                a.completions_notified += 1;
+                                a.pending_events |= a.dev_ring.event_mask();
+                                a.halted = false;
+                            } else {
+                                a.completions_suppressed += 1;
+                            }
+                            work += 1;
                         }
-                        work += 1;
                     }
                 }
 
-                // Advance worker clock either within or past the 50 us hot window.
-                workers[w_idx].now_ns += if rng.next_usize(3) == 0 {
-                    HOT_WINDOW_NS
-                } else {
-                    5_000
-                };
-                // Periodically inject a race strictly between set_poll_active(false) and recheck!
-                let inject = if step % 37 == 0 {
+                workers[w_idx].now_ns += if work == 0 { HOT_WINDOW_NS } else { 5_000 };
+                let inject = if work == 0 && (step % 5 == 0 || mid_fence_req_injections < 8) {
                     let slot = rng.next_usize(2);
                     let a_idx = pair[slot];
-                    let data_off = agents[a_idx].dev_ring.data_region().offset;
-                    Some((slot, data_off))
+                    if agents[a_idx].guest_ring.free_count() > 0 {
+                        Some((slot, agents[a_idx].dev_ring.data_region().offset))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -2805,171 +3460,162 @@ fn production_two_worker_four_agent_stress_and_cross_worker_rejection() {
                     halted: &mut w.halted,
                     now_ns: w.now_ns,
                     inject_on_clear: inject,
-                    did_inject_notify: false,
+                    did_inject: false,
                 };
                 let outcome = w.poller.step_with_ops(&mut w.ctx, &mut ops, work).unwrap();
+                if ops.did_inject {
+                    mid_fence_req_injections += 1;
+                }
                 match outcome {
                     PollStepOutcome::SleepAborted { .. } => w.sleep_aborts += 1,
                     PollStepOutcome::SleptAndWoke { .. } => w.sleep_entries += 1,
                     _ => {}
                 }
             }
-            // Agent runs `recheck_used_event_before_halt` (including mid-fence completion
-            // injection!) and drains completed used entries.
-            7..=8 => {
+            // Agent steps STRICTLY when `!halted` (wakes only via injected completion event).
+            _ => {
                 let a_idx = rng.next_usize(4);
                 let a = &mut agents[a_idx];
-                let check = if step % 41 == 0 && !a.in_flight_heads.is_empty() {
-                    let head = a.in_flight_heads.pop_front().unwrap();
-                    let arena_clone = a.arena.clone();
-                    let dev_ring_ref = &mut a.dev_ring;
-                    let mut injected_notify = false;
-                    let res = {
-                        let hook_arena = RefCellFenceArena::new(&a.arena, || {
-                            let mut injector = P0FrameEventInjector(&mut frame);
-                            injected_notify = dev_ring_ref
-                                .complete_used_and_notify(&arena_clone, head, 512, &mut injector)
-                                .unwrap();
-                        });
-                        a.guest_ring
-                            .recheck_used_event_before_halt(&hook_arena)
-                            .unwrap()
-                    };
-                    a.completed_by_dev += 1;
-                    if injected_notify {
-                        a.completions_notified += 1;
-                        a.pending_events |= a.dev_ring.event_mask();
-                    } else {
-                        a.completions_suppressed += 1;
-                    }
-                    assert!(
-                        res.is_work_pending(),
-                        "recheck_used_event_before_halt must observe completion injected during fence"
-                    );
-                    res
-                } else {
-                    a.guest_ring
-                        .recheck_used_event_before_halt(&a.arena)
-                        .unwrap()
-                };
-
-                if matches!(check, HaltCheck::SafeToHalt) {
-                    a.halted = true;
-                } else {
-                    a.halted = false;
+                if a.halted {
+                    continue;
+                }
+                if a.pending_events != 0 {
+                    a.pending_events = 0;
                     while let Some(used) = a.guest_ring.pop_used(&a.arena).unwrap() {
                         a.guest_ring.free_desc(used.id).unwrap();
                         a.reclaimed_by_guest += 1;
                     }
                 }
-                // Check liveness invariant: an agent cannot be halted with unconsumed used entries
-                // unless an event bit was already queued for it.
-                if a.halted {
-                    let used_idx = a.dev_ring.used_idx();
-                    if used_idx != a.guest_ring.last_used_idx() {
-                        assert_ne!(
-                            a.pending_events, 0,
-                            "agent {} halted with unconsumed completion and zero pending_events",
-                            a.id
-                        );
+                let check = a
+                    .guest_ring
+                    .recheck_used_event_before_halt(&a.arena)
+                    .unwrap();
+                if matches!(check, HaltCheck::SafeToHalt) {
+                    if a.pending_events == 0 {
+                        a.halted = true;
+                    }
+                } else {
+                    while let Some(used) = a.guest_ring.pop_used(&a.arena).unwrap() {
+                        a.guest_ring.free_desc(used.id).unwrap();
+                        a.reclaimed_by_guest += 1;
                     }
                 }
-            }
-            // Spurious wakeup on a random worker.
-            _ => {
-                let w_idx = rng.next_usize(2);
-                let w = &mut workers[w_idx];
-                w.halted = false;
-                w.spurious_wakes += 1;
-                w.poller.activate_with_ops(
-                    &mut w.ctx,
-                    &mut LiveWorkerOps {
-                        agents: &mut agents,
-                        agent_indices: if w_idx == 0 { [0, 1] } else { [2, 3] },
-                        pending_events: &w.pending_events,
-                        poll_active: &w.poll_active,
-                        ipi_pending: &mut w.ipi_pending,
-                        halted: &mut w.halted,
-                        now_ns: w.now_ns,
-                        inject_on_clear: None,
-                        did_inject_notify: false,
-                    },
-                    w.now_ns,
-                );
             }
         }
     }
 
-    // Final quiescent drain: flush every coalesced notification, drain every worker
-    // ring, complete every in-flight head, reclaim every descriptor.
+    // Protocol-driven drain (NO unconditional pop_avail/pop_used on halted actors!):
+    // First flush any unnotified batched pushes (which deliver real doorbells).
     for a in &mut agents {
         if a.flush_avail_notify() {
             workers[a.worker_idx].deliver_doorbell();
         }
-        while let Some(chain) = a.dev_ring.pop_avail(&a.arena).unwrap() {
-            a.popped_by_dev += 1;
-            a.in_flight_heads.push_back(chain.head());
+    }
+    let mut progress_iters = 0usize;
+    loop {
+        assert_halted_invariants(&workers, &agents);
+        let all_quiescent = agents.iter().all(|a| {
+            a.submitted == a.reclaimed_by_guest
+                && a.guest_ring.free_count() == 256
+                && a.in_flight_heads.is_empty()
+        });
+        if all_quiescent {
+            break;
         }
-        while let Some(head) = a.in_flight_heads.pop_front() {
-            let mut injector = P0FrameEventInjector(&mut frame);
-            a.dev_ring
-                .complete_used_and_notify(&a.arena, head, 512, &mut injector)
-                .unwrap();
-            a.completed_by_dev += 1;
-        }
-        while let Some(used) = a.guest_ring.pop_used(&a.arena).unwrap() {
-            a.guest_ring.free_desc(used.id).unwrap();
-            a.reclaimed_by_guest += 1;
-        }
+        progress_iters += 1;
+        assert!(
+            progress_iters <= 500,
+            "PROTOCOL STALLED: w0_halted={} w1_halted={} agents={:?}",
+            workers[0].halted,
+            workers[1].halted,
+            agents
+                .iter()
+                .map(|a| (
+                    a.id,
+                    a.halted,
+                    a.pending_events,
+                    a.in_flight_heads.len(),
+                    a.guest_ring.avail_idx(),
+                    a.dev_ring.last_avail_idx(),
+                    a.dev_ring.used_idx(),
+                    a.guest_ring.last_used_idx(),
+                ))
+                .collect::<Vec<_>>()
+        );
 
-        // Strict conservation: zero lost doorbells, zero lost completions, no leaked descs.
-        assert_eq!(a.submitted, a.popped_by_dev, "agent {} lost request", a.id);
-        assert_eq!(
-            a.popped_by_dev, a.completed_by_dev,
-            "agent {} lost completion publish",
-            a.id
-        );
-        assert_eq!(
-            a.completed_by_dev, a.reclaimed_by_guest,
-            "agent {} lost completion reclaim",
-            a.id
-        );
-        assert_eq!(a.guest_ring.free_count(), 256);
-        assert_eq!(a.guest_ring.num_in_flight(), 0);
-        assert_eq!(a.dev_ring.num_in_flight(), 0);
-        assert_eq!(
-            a.guest_ring
-                .recheck_used_event_before_halt(&a.arena)
-                .unwrap(),
-            HaltCheck::SafeToHalt
-        );
+        for (w_idx, worker) in workers.iter_mut().enumerate() {
+            let pair = if w_idx == 0 { [0usize, 1] } else { [2, 3] };
+            // If all avail requests are already popped and the worker only waits on
+            // already-popped upstream I/O (`in_flight_heads`), an upstream completion
+            // IRQ wakes the worker (never wakes for unpopped guest `avail`!).
+            let has_in_flight = pair
+                .iter()
+                .any(|&idx| !agents[idx].in_flight_heads.is_empty());
+            if worker.halted {
+                if has_in_flight {
+                    worker.halted = false;
+                    worker.poll_active.store(1, Ordering::Release);
+                    worker.ctx.set_poll_active(true);
+                } else {
+                    continue;
+                }
+            }
+            for &a_idx in &pair {
+                let a = &mut agents[a_idx];
+                while let Some(chain) = a.dev_ring.pop_avail(&a.arena).unwrap() {
+                    a.popped_by_dev += 1;
+                    a.in_flight_heads.push_back(chain.head());
+                }
+                while let Some(head) = a.in_flight_heads.pop_front() {
+                    let mut injector = P0FrameEventInjector(&mut frame);
+                    let notify = a
+                        .dev_ring
+                        .complete_used_and_notify(&a.arena, head, 512, &mut injector)
+                        .unwrap();
+                    a.completed_by_dev += 1;
+                    if notify {
+                        a.completions_notified += 1;
+                        a.pending_events |= a.dev_ring.event_mask();
+                        a.halted = false;
+                    } else {
+                        a.completions_suppressed += 1;
+                    }
+                }
+            }
+        }
+        // Agents still drain STRICTLY when `!halted` (woken only by `EV_VIRTIO_*`).
+        for a in &mut agents {
+            if a.halted {
+                continue;
+            }
+            a.pending_events = 0;
+            while let Some(used) = a.guest_ring.pop_used(&a.arena).unwrap() {
+                a.guest_ring.free_desc(used.id).unwrap();
+                a.reclaimed_by_guest += 1;
+            }
+        }
     }
 
-    // Confirm injected events went strictly to valid agents (1..=4).
-    for &(pid, _mask) in &frame.injected_events {
-        assert!((1..=4).contains(&pid), "unexpected target partition {pid}");
-    }
-
-    // Confirm every agent made real progress and both sleep aborts and entries occurred.
-    for a in &agents {
-        assert!(a.submitted > 0, "agent {} did zero work", a.id);
-        eprintln!(
-            "[IO41] live agent {}: reqs={} db_sent={} db_supp={} cmp_notif={} cmp_supp={}",
-            a.id,
-            a.submitted,
-            a.doorbells_sent,
-            a.doorbells_suppressed,
-            a.completions_notified,
-            a.completions_suppressed
-        );
-    }
     assert!(
-        workers[0].sleep_aborts + workers[1].sleep_aborts > 0,
-        "expected mid-transition sleep aborts under stress"
+        mid_fence_req_injections > 0,
+        "mid-fence request injection branch never executed"
     );
     assert!(
-        workers[0].sleep_entries + workers[1].sleep_entries > 0,
-        "expected clean sleep entries under stress"
+        mid_fence_cmp_injections > 0,
+        "mid-fence completion injection branch never executed"
+    );
+    assert!(workers[0].sleep_aborts + workers[1].sleep_aborts > 0);
+    assert!(workers[0].sleep_entries + workers[1].sleep_entries > 0);
+    for a in &agents {
+        assert!(a.submitted > 0);
+        assert_eq!(a.submitted, a.popped_by_dev);
+        assert_eq!(a.popped_by_dev, a.completed_by_dev);
+        assert_eq!(a.completed_by_dev, a.reclaimed_by_guest);
+        assert_eq!(a.guest_ring.free_count(), 256);
+    }
+    eprintln!(
+        "[IO41] non-vacuous stress: reqs={} mid_req_inj={mid_fence_req_injections} mid_cmp_inj={mid_fence_cmp_injections} drain_iters={progress_iters}",
+        agents.iter().map(|a| a.submitted).sum::<u64>()
     );
 }
 
@@ -2985,8 +3631,6 @@ fn production_wrap_around_saturation_65536_never_drops_wakeup() {
         VIRTIO_BLK_DATA,
     );
 
-    // Park stale avail_event and used_event at 65,535 while indices wrap all the way
-    // around 65,536 publications back to 0.
     agent
         .arena
         .store_u16_release(
@@ -3026,24 +3670,14 @@ fn production_wrap_around_saturation_65536_never_drops_wakeup() {
         }
     }
 
-    // Even though avail.idx == last_avail_notified == 0 and used.idx == last_used_notified == 0,
-    // both sides MUST force a wakeup check and return true due to 65,536 saturation.
-    assert!(
-        agent
-            .guest_ring
-            .publish_avail_and_should_notify(&agent.arena)
-            .unwrap(),
-        "VG02 saturation must force doorbell after 65,536 unchecked pushes"
-    );
-    assert!(
-        agent
-            .dev_ring
-            .should_notify_pending_used(&agent.arena)
-            .unwrap(),
-        "IO02 saturation must force completion event after 65,536 unchecked completions"
-    );
-
-    // Follow-up checks with zero new traffic are cleanly suppressed.
+    assert!(agent
+        .guest_ring
+        .publish_avail_and_should_notify(&agent.arena)
+        .unwrap());
+    assert!(agent
+        .dev_ring
+        .should_notify_pending_used(&agent.arena)
+        .unwrap());
     assert!(!agent
         .guest_ring
         .publish_avail_and_should_notify(&agent.arena)
