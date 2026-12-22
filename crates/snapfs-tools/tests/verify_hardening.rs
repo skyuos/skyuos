@@ -406,8 +406,10 @@ fn verify_rejects_every_structural_defect_variant() {
             let ind_blk = allocator.allocate_one().unwrap();
             let raw = [0u8; BLOCK_SIZE];
             let phys = snapfs_core::phys_blake3_128(&raw);
-            let logical =
-                snapfs_core::logical_blake3_ptr_entries(snapfs_core::DOMAIN_PTR_BLOCK, &[]);
+            let logical = snapfs_core::logical_blake3_ptr_entries(
+                snapfs_core::DOMAIN_PTR_BLOCK,
+                &[BlkPtr::hole(); BLKPTRS_PER_INDIRECT],
+            );
             dev.write_blocks(ind_blk, &raw).unwrap();
             fd.root_bp = BlkPtr {
                 offset_blocks: ind_blk,

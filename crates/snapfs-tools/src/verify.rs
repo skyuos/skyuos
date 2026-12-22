@@ -20,11 +20,12 @@ use std::path::{Path, PathBuf};
 use snapfs_core::{
     canonical_nlevels, decode_alloc_leaf, decode_deadlist_leaf, decode_dnode_block,
     dir::{self, DirEntryKind},
+    logical_blake3_dnode_block, logical_blake3_leaf, logical_blake3_ptr_entries,
     open_newest_uberblock, read_object_block, read_verified_block, replay_intent_log, BlkPtr,
     BlockCache, BlockId, BlockIo, Dnode, ObjHandle, ObjSet, ObjectId, ObjectType, PoolAllocator,
     PoolLayout, SnapshotSlot, Txg, Uberblock, BLKPTRS_PER_INDIRECT, BLKPTR_LEN, BLOCK_SIZE,
-    DNODES_PER_BLOCK, MAX_FILE_SIZE, MAX_META_DNODE_BYTES, MAX_NLEVELS, MIN_DATA_BLOCKS,
-    MIN_LOG_BLOCKS, UBERBLOCK_RING_SLOTS,
+    DNODES_PER_BLOCK, DOMAIN_PTR_BLOCK, MAX_FILE_SIZE, MAX_META_DNODE_BYTES, MAX_NLEVELS,
+    MIN_DATA_BLOCKS, MIN_LOG_BLOCKS, UBERBLOCK_RING_SLOTS,
 };
 
 use crate::build_image::{canonical_mode, os_str_bytes, special_file_kind};
@@ -435,13 +436,56 @@ fn validate_dnode_mode(id: ObjectId, dnode: &Dnode) -> Result<(), ToolsError> {
     Ok(())
 }
 
-/// Validates object `size`, `mode`, tree checksums, `obj_type`, `level`,
-/// data-region bounds, `birth_txg` monotonicity, absence of all-hole indirects,
-/// leaf indices within EOF, canonical tree height, and `used_blocks`.
+/// Full content-addressed `BlkPtr` identity key for memoizing verified CoW
+/// subtrees across shared snapshots.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MemoKey {
+    offset_blocks: BlockId,
+    phys_blake3: [u8; 16],
+    logical_blake3: [u8; 16],
+    compression_bits: u8,
+    phys_len_sectors: u16,
+    level: u8,
+    obj_type: u8,
+}
+
+impl MemoKey {
+    #[inline]
+    fn from_blkptr(bp: &BlkPtr) -> Self {
+        Self {
+            offset_blocks: bp.offset_blocks,
+            phys_blake3: bp.phys_blake3,
+            logical_blake3: bp.logical_blake3,
+            compression_bits: bp.compression.to_bits(),
+            phys_len_sectors: bp.phys_len_sectors,
+            level: bp.level,
+            obj_type: bp.obj_type,
+        }
+    }
+}
+
+/// Cached structural summary for a verified subtree, enabling O(1) validation
+/// of `birth_txg`, EOF bounds, `canonical_nlevels`, and `dnode.used_blocks` on
+/// memo hits across shared CoW snapshots.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SubtreeSummary {
+    /// Total non-hole blocks in this subtree (including the subtree root itself).
+    blocks: u64,
+    /// Highest non-hole leaf index relative to this subtree's `base_block_idx`.
+    highest_rel_leaf: Option<u64>,
+    /// Maximum `birth_txg` among all proper descendant non-hole blocks (`Txg::ZERO` for leaves).
+    max_child_birth: Txg,
+}
+
+/// Validates object `size`, `mode`, tree checksums (both physical and logical
+/// `BLAKE3-128`), `obj_type`, `level`, data-region bounds, `birth_txg`
+/// monotonicity, absence of all-hole indirects, leaf indices within EOF,
+/// canonical tree height, and `used_blocks`.
 ///
 /// When `memo` is provided (for shared CoW snapshot trees), already-verified
-/// `(block_id, phys_blake3)` subtrees are skipped to prevent exponential DAG
-/// re-traversal.
+/// subtrees keyed by full [`MemoKey`] are skipped in O(1) while still checking
+/// `max_child_birth <= bp.birth_txg`, leaf EOF bounds, canonical height, and
+/// exact `used_blocks`.
 #[allow(clippy::too_many_arguments)]
 fn verify_object_tree(
     dev: &mut FileBlockDev,
@@ -451,7 +495,7 @@ fn verify_object_tree(
     dnode: &Dnode,
     max_birth_txg: Txg,
     owner_kind: BlockOwnerKind,
-    memo: Option<&mut BTreeSet<(BlockId, [u8; 16])>>,
+    memo: Option<&mut BTreeMap<MemoKey, SubtreeSummary>>,
     record_block: &mut impl FnMut(BlockId, BlockOwner) -> Result<(), ToolsError>,
 ) -> Result<u64, ToolsError> {
     dnode.validate()?;
@@ -510,157 +554,338 @@ fn verify_object_tree(
         });
     }
 
-    let mut actual_blocks: u64 = 0;
-    let mut highest_leaf: Option<u64> = None;
+    let max_logical_blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
 
-    // Track whether memoization skipped any subtree; when a subtree is skipped,
-    // `actual_blocks` and `highest_leaf` only cover newly visited nodes, so the
-    // caller relies on the prior pass having verified the skipped subtree's
-    // height/counts (snapshot trees always check canonical height when unshared).
-    let mut skipped_memo = false;
-
-    struct TreeFrame {
-        bp: BlkPtr,
-        expected_level: u8,
-        parent_birth: Txg,
-        base_block_idx: u64,
+    struct ActiveNode {
+        key: MemoKey,
+        birth_txg: Txg,
+        slot_rel_base: u64,
+        parent_idx: Option<usize>,
+        blocks: u64,
+        highest_rel_leaf: Option<u64>,
+        max_child_birth: Txg,
     }
 
-    let mut stack = vec![TreeFrame {
+    enum Frame {
+        Enter {
+            bp: BlkPtr,
+            expected_level: u8,
+            parent_birth: Txg,
+            base_block_idx: u64,
+            slot_rel_base: u64,
+            parent_idx: Option<usize>,
+        },
+        Exit {
+            node_idx: usize,
+        },
+    }
+
+    let fold_into_parent = |active: &mut [Option<ActiveNode>],
+                            parent_idx: Option<usize>,
+                            child_bp_birth: Txg,
+                            slot_rel_base: u64,
+                            summary: SubtreeSummary,
+                            root_summary: &mut Option<SubtreeSummary>|
+     -> Result<(), ToolsError> {
+        match parent_idx {
+            Some(p_idx) => {
+                let parent = active[p_idx].as_mut().expect("parent node active");
+                parent.blocks = parent.blocks.checked_add(summary.blocks).ok_or_else(|| {
+                    ToolsError::InvalidObject {
+                        id,
+                        reason: "subtree block count overflow".to_string(),
+                    }
+                })?;
+                if let Some(child_rel) = summary.highest_rel_leaf {
+                    let rel_in_parent = slot_rel_base.checked_add(child_rel).ok_or_else(|| {
+                        ToolsError::InvalidObject {
+                            id,
+                            reason: "relative leaf block index overflow".to_string(),
+                        }
+                    })?;
+                    parent.highest_rel_leaf = Some(
+                        parent
+                            .highest_rel_leaf
+                            .map_or(rel_in_parent, |h| h.max(rel_in_parent)),
+                    );
+                }
+                if child_bp_birth > parent.max_child_birth {
+                    parent.max_child_birth = child_bp_birth;
+                }
+                Ok(())
+            }
+            None => {
+                *root_summary = Some(summary);
+                Ok(())
+            }
+        }
+    };
+
+    let mut active: Vec<Option<ActiveNode>> = Vec::new();
+    let mut root_summary: Option<SubtreeSummary> = None;
+    let mut stack = vec![Frame::Enter {
         bp: dnode.root_bp,
         expected_level: dnode.nlevels - 1,
         parent_birth: max_birth_txg,
         base_block_idx: 0,
+        slot_rel_base: 0,
+        parent_idx: None,
     }];
     let mut buf = [0u8; BLOCK_SIZE];
     let mut scratch = [0u8; BLOCK_SIZE];
     let mut memo = memo;
 
     while let Some(frame) = stack.pop() {
-        let bp = &frame.bp;
-        if bp.is_hole() {
-            continue;
-        }
-        if !layout.is_data_block(bp.offset_blocks) {
-            return Err(ToolsError::InvalidObject {
-                id,
-                reason: format!("block {} outside data region", bp.offset_blocks.get()),
-            });
-        }
-        if bp.level != frame.expected_level {
-            return Err(ToolsError::InvalidObject {
-                id,
-                reason: format!(
-                    "block {} level mismatch: expected {}, found {}",
-                    bp.offset_blocks.get(),
-                    frame.expected_level,
-                    bp.level
-                ),
-            });
-        }
-        if bp.obj_type != dnode.obj_type.as_u8() {
-            return Err(ToolsError::InvalidObject {
-                id,
-                reason: format!(
-                    "block {} obj_type mismatch: expected {:?}, found {}",
-                    bp.offset_blocks.get(),
-                    dnode.obj_type,
-                    bp.obj_type
-                ),
-            });
-        }
-        if bp.birth_txg > frame.parent_birth {
-            return Err(ToolsError::InvalidObject {
-                id,
-                reason: format!(
-                    "child block {} birth_txg {} > parent {}",
-                    bp.offset_blocks.get(),
-                    bp.birth_txg.get(),
-                    frame.parent_birth.get()
-                ),
-            });
-        }
+        match frame {
+            Frame::Enter {
+                bp,
+                expected_level,
+                parent_birth,
+                base_block_idx,
+                slot_rel_base,
+                parent_idx,
+            } => {
+                if bp.is_hole() {
+                    continue;
+                }
+                if !layout.is_data_block(bp.offset_blocks) {
+                    return Err(ToolsError::InvalidObject {
+                        id,
+                        reason: format!("block {} outside data region", bp.offset_blocks.get()),
+                    });
+                }
+                if bp.level != expected_level {
+                    return Err(ToolsError::InvalidObject {
+                        id,
+                        reason: format!(
+                            "block {} level mismatch: expected {expected_level}, found {}",
+                            bp.offset_blocks.get(),
+                            bp.level
+                        ),
+                    });
+                }
+                if bp.obj_type != dnode.obj_type.as_u8() {
+                    return Err(ToolsError::InvalidObject {
+                        id,
+                        reason: format!(
+                            "block {} obj_type mismatch: expected {:?}, found {}",
+                            bp.offset_blocks.get(),
+                            dnode.obj_type,
+                            bp.obj_type
+                        ),
+                    });
+                }
+                if bp.birth_txg > parent_birth {
+                    return Err(ToolsError::InvalidObject {
+                        id,
+                        reason: format!(
+                            "child block {} birth_txg {} > parent {}",
+                            bp.offset_blocks.get(),
+                            bp.birth_txg.get(),
+                            parent_birth.get()
+                        ),
+                    });
+                }
 
-        if let Some(ref mut seen) = memo {
-            if !seen.insert((bp.offset_blocks, bp.phys_blake3)) {
-                skipped_memo = true;
-                continue;
+                let key = MemoKey::from_blkptr(&bp);
+                if let Some(ref seen) = memo {
+                    if let Some(&summary) = seen.get(&key) {
+                        if summary.max_child_birth > bp.birth_txg {
+                            return Err(ToolsError::InvalidObject {
+                                id,
+                                reason: format!(
+                                    "memoized block {} max_child_birth {} > birth_txg {}",
+                                    bp.offset_blocks.get(),
+                                    summary.max_child_birth.get(),
+                                    bp.birth_txg.get()
+                                ),
+                            });
+                        }
+                        if let Some(rel_leaf) = summary.highest_rel_leaf {
+                            let abs_leaf =
+                                base_block_idx.checked_add(rel_leaf).ok_or_else(|| {
+                                    ToolsError::InvalidObject {
+                                        id,
+                                        reason: "memoized leaf block index overflow".to_string(),
+                                    }
+                                })?;
+                            if abs_leaf >= max_logical_blocks {
+                                return Err(ToolsError::InvalidObject {
+                                    id,
+                                    reason: format!(
+                                        "non-hole leaf block {abs_leaf} exceeds object size {} ({max_logical_blocks} blocks)",
+                                        dnode.size
+                                    ),
+                                });
+                            }
+                        }
+                        fold_into_parent(
+                            &mut active,
+                            parent_idx,
+                            bp.birth_txg,
+                            slot_rel_base,
+                            summary,
+                            &mut root_summary,
+                        )?;
+                        continue;
+                    }
+                }
+
+                read_verified_block(dev, cache, layout, &bp, &mut buf, &mut scratch)?;
+                record_block(
+                    bp.offset_blocks,
+                    BlockOwner {
+                        kind: owner_kind,
+                        id,
+                        level: expected_level,
+                    },
+                )?;
+
+                if expected_level == 0 {
+                    let computed_logical = if dnode.obj_type == ObjectType::MetaDnode {
+                        let dnodes = decode_dnode_block(&buf)?;
+                        logical_blake3_dnode_block(&dnodes)?
+                    } else {
+                        logical_blake3_leaf(&buf)
+                    };
+                    if computed_logical != bp.logical_blake3 {
+                        return Err(ToolsError::InvalidObject {
+                            id,
+                            reason: format!(
+                                "leaf block {} logical_blake3 mismatch",
+                                bp.offset_blocks.get()
+                            ),
+                        });
+                    }
+                    if base_block_idx >= max_logical_blocks {
+                        return Err(ToolsError::InvalidObject {
+                            id,
+                            reason: format!(
+                                "non-hole leaf block {base_block_idx} exceeds object size {} ({max_logical_blocks} blocks)",
+                                dnode.size
+                            ),
+                        });
+                    }
+                    let summary = SubtreeSummary {
+                        blocks: 1,
+                        highest_rel_leaf: Some(0),
+                        max_child_birth: Txg::ZERO,
+                    };
+                    if let Some(ref mut seen) = memo {
+                        seen.insert(key, summary);
+                    }
+                    fold_into_parent(
+                        &mut active,
+                        parent_idx,
+                        bp.birth_txg,
+                        slot_rel_base,
+                        summary,
+                        &mut root_summary,
+                    )?;
+                    continue;
+                }
+
+                let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+                for (slot, dst) in ptrs.iter_mut().enumerate() {
+                    let off = slot * BLKPTR_LEN;
+                    let raw_ptr: &[u8; BLKPTR_LEN] = buf[off..off + BLKPTR_LEN]
+                        .try_into()
+                        .expect("exact BlkPtr slice");
+                    *dst = BlkPtr::decode(raw_ptr)?;
+                }
+                let computed_logical = logical_blake3_ptr_entries(DOMAIN_PTR_BLOCK, &ptrs);
+                if computed_logical != bp.logical_blake3 {
+                    return Err(ToolsError::InvalidObject {
+                        id,
+                        reason: format!(
+                            "indirect block {} logical_blake3 mismatch",
+                            bp.offset_blocks.get()
+                        ),
+                    });
+                }
+
+                let node_idx = active.len();
+                active.push(Some(ActiveNode {
+                    key,
+                    birth_txg: bp.birth_txg,
+                    slot_rel_base,
+                    parent_idx,
+                    blocks: 1,
+                    highest_rel_leaf: None,
+                    max_child_birth: Txg::ZERO,
+                }));
+                stack.push(Frame::Exit { node_idx });
+
+                let child_span = 1u64 << (6 * (expected_level - 1) as u32);
+                let mut any_non_hole = false;
+                for (slot, child_bp) in ptrs.into_iter().enumerate().rev() {
+                    if !child_bp.is_hole() {
+                        any_non_hole = true;
+                        let child_rel_base = (slot as u64) * child_span;
+                        let child_base =
+                            base_block_idx.checked_add(child_rel_base).ok_or_else(|| {
+                                ToolsError::InvalidObject {
+                                    id,
+                                    reason: "child block index overflow".to_string(),
+                                }
+                            })?;
+                        stack.push(Frame::Enter {
+                            bp: child_bp,
+                            expected_level: expected_level - 1,
+                            parent_birth: bp.birth_txg,
+                            base_block_idx: child_base,
+                            slot_rel_base: child_rel_base,
+                            parent_idx: Some(node_idx),
+                        });
+                    }
+                }
+                if !any_non_hole {
+                    return Err(ToolsError::AllHoleIndirect {
+                        id,
+                        block: bp.offset_blocks,
+                        level: expected_level,
+                    });
+                }
             }
-        }
-
-        read_verified_block(dev, cache, layout, bp, &mut buf, &mut scratch)?;
-        record_block(
-            bp.offset_blocks,
-            BlockOwner {
-                kind: owner_kind,
-                id,
-                level: frame.expected_level,
-            },
-        )?;
-        actual_blocks += 1;
-
-        if frame.expected_level == 0 {
-            highest_leaf =
-                Some(highest_leaf.map_or(frame.base_block_idx, |h| h.max(frame.base_block_idx)));
-            let max_logical_blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
-            if frame.base_block_idx >= max_logical_blocks {
-                return Err(ToolsError::InvalidObject {
-                    id,
-                    reason: format!(
-                        "non-hole leaf block {} exceeds object size {} ({max_logical_blocks} blocks)",
-                        frame.base_block_idx, dnode.size
-                    ),
-                });
+            Frame::Exit { node_idx } => {
+                let node = active[node_idx].take().expect("active node on exit");
+                let summary = SubtreeSummary {
+                    blocks: node.blocks,
+                    highest_rel_leaf: node.highest_rel_leaf,
+                    max_child_birth: node.max_child_birth,
+                };
+                if let Some(ref mut seen) = memo {
+                    seen.insert(node.key, summary);
+                }
+                fold_into_parent(
+                    &mut active,
+                    node.parent_idx,
+                    node.birth_txg,
+                    node.slot_rel_base,
+                    summary,
+                    &mut root_summary,
+                )?;
             }
-            continue;
-        }
-
-        let child_span = 1u64 << (6 * (frame.expected_level - 1) as u32);
-        let mut any_non_hole = false;
-        for slot in (0..BLKPTRS_PER_INDIRECT).rev() {
-            let off = slot * BLKPTR_LEN;
-            let raw_ptr: &[u8; BLKPTR_LEN] = buf[off..off + BLKPTR_LEN]
-                .try_into()
-                .expect("exact BlkPtr slice");
-            let child_bp = BlkPtr::decode(raw_ptr)?;
-            if !child_bp.is_hole() {
-                any_non_hole = true;
-                let child_base = frame.base_block_idx + (slot as u64) * child_span;
-                stack.push(TreeFrame {
-                    bp: child_bp,
-                    expected_level: frame.expected_level - 1,
-                    parent_birth: bp.birth_txg,
-                    base_block_idx: child_base,
-                });
-            }
-        }
-        if !any_non_hole {
-            return Err(ToolsError::AllHoleIndirect {
-                id,
-                block: bp.offset_blocks,
-                level: frame.expected_level,
-            });
         }
     }
 
-    if !skipped_memo {
-        let expected_nlevels = canonical_nlevels(highest_leaf);
-        if dnode.nlevels != expected_nlevels {
-            return Err(ToolsError::NonCanonicalHeight {
-                id,
-                nlevels: dnode.nlevels,
-                expected: expected_nlevels,
-            });
-        }
-        if dnode.used_blocks != actual_blocks {
-            return Err(ToolsError::UsedBlocksMismatch {
-                id,
-                dnode_used: dnode.used_blocks,
-                actual_used: actual_blocks,
-            });
-        }
+    let root = root_summary.expect("non-hole root always yields summary");
+    let expected_nlevels = canonical_nlevels(root.highest_rel_leaf);
+    if dnode.nlevels != expected_nlevels {
+        return Err(ToolsError::NonCanonicalHeight {
+            id,
+            nlevels: dnode.nlevels,
+            expected: expected_nlevels,
+        });
     }
-    Ok(actual_blocks)
+    if dnode.used_blocks != root.blocks {
+        return Err(ToolsError::UsedBlocksMismatch {
+            id,
+            dnode_used: dnode.used_blocks,
+            actual_used: root.blocks,
+        });
+    }
+    Ok(root.blocks)
 }
 
 /// Walks an `alloc_tree` or `deadlist` tree collecting all physical node blocks,
@@ -1191,7 +1416,7 @@ fn verify_snapshot_blocks(
     cache: &mut BlockCache,
     layout: &PoolLayout,
     snap: &SnapshotSlot,
-    memo: &mut BTreeSet<(BlockId, [u8; 16])>,
+    memo: &mut BTreeMap<MemoKey, SubtreeSummary>,
     accountant: &mut BlockAccountant,
 ) -> Result<(), ToolsError> {
     if snap.root_bp.is_hole() {
@@ -1385,7 +1610,7 @@ fn verify_open_dev(
 
     // Verify all active snapshot trees first (memoized DAG traversal allowing
     // CoW sharing with the active dataset and across snapshots).
-    let mut snap_memo = BTreeSet::new();
+    let mut snap_memo: BTreeMap<MemoKey, SubtreeSummary> = BTreeMap::new();
     for snap in ub.active_snapshots() {
         verify_snapshot_blocks(
             dev,
@@ -1845,5 +2070,318 @@ mod tests {
             acc2.verify_conservation(&layout, &alloc),
             Err(ToolsError::BlockOverlapWithFree { .. })
         ));
+    }
+
+    #[test]
+    fn memoized_subtree_validates_key_birth_eof_height_and_used_blocks() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "snapfs-memo-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let layout = PoolLayout::new(UBERBLOCK_RING_SLOTS * 2 + 8 + 64, 8).unwrap();
+        let mut dev = FileBlockDev::create(&path, layout.total_blocks(), true).unwrap();
+        let mut alloc = PoolAllocator::new_empty_pool(&layout);
+        let mut cache = BlockCache::new(16).unwrap();
+
+        // Write 1 leaf block born at txg 5.
+        let mut leaf_data = [0u8; BLOCK_SIZE];
+        leaf_data[0] = 0x7E;
+        let enc_leaf = snapfs_core::encode_data_block(&leaf_data, false);
+        let snapfs_core::EncodedBlock::Stored {
+            compression: l_comp,
+            phys_len_sectors: l_len,
+            phys_blake3: l_phys,
+            logical_blake3: l_log,
+            ..
+        } = enc_leaf
+        else {
+            panic!("expected Stored leaf");
+        };
+        let leaf_blk = alloc.allocate_one().unwrap();
+        dev.write_blocks(leaf_blk, enc_leaf.io_block().unwrap())
+            .unwrap();
+        let leaf_bp = BlkPtr {
+            offset_blocks: leaf_blk,
+            birth_txg: Txg::new(5),
+            phys_len_sectors: l_len,
+            compression: l_comp,
+            level: 0,
+            obj_type: ObjectType::FileData.as_u8(),
+            phys_blake3: l_phys,
+            logical_blake3: l_log,
+        };
+
+        // Write an indirect block pointing to `leaf_bp` at slot 63 (valid birth_txg 6).
+        let mut ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs[63] = leaf_bp;
+        let enc_ind = snapfs_core::encode_indirect_block(&ptrs, false).unwrap();
+        let snapfs_core::EncodedBlock::Stored {
+            compression: i_comp,
+            phys_len_sectors: i_len,
+            phys_blake3: i_phys,
+            logical_blake3: i_log,
+            ..
+        } = enc_ind
+        else {
+            panic!("expected Stored indirect");
+        };
+        let ind_blk = alloc.allocate_one().unwrap();
+        dev.write_blocks(ind_blk, enc_ind.io_block().unwrap())
+            .unwrap();
+        let ind_bp = BlkPtr {
+            offset_blocks: ind_blk,
+            birth_txg: Txg::new(6),
+            phys_len_sectors: i_len,
+            compression: i_comp,
+            level: 1,
+            obj_type: ObjectType::FileData.as_u8(),
+            phys_blake3: i_phys,
+            logical_blake3: i_log,
+        };
+        dev.flush().unwrap();
+
+        let good_dnode = Dnode {
+            obj_type: ObjectType::FileData,
+            nlevels: 2,
+            mode: 0o100_644,
+            size: 64 * BLOCK_SIZE as u64,
+            generation: 1,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            flags: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            root_bp: ind_bp,
+            used_blocks: 2,
+        };
+
+        let mut memo: BTreeMap<MemoKey, SubtreeSummary> = BTreeMap::new();
+        let mut visited_count = 0usize;
+        let count = verify_object_tree(
+            &mut dev,
+            &mut cache,
+            &layout,
+            ObjectId::new(2),
+            &good_dnode,
+            Txg::new(10),
+            BlockOwnerKind::FileData,
+            Some(&mut memo),
+            &mut |_blk, _owner| {
+                visited_count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(visited_count, 2);
+
+        // (a) Second pass over identical shared root is a full O(1) memo hit (0 new reads/visits).
+        let mut second_visits = 0usize;
+        let count2 = verify_object_tree(
+            &mut dev,
+            &mut cache,
+            &layout,
+            ObjectId::new(2),
+            &good_dnode,
+            Txg::new(10),
+            BlockOwnerKind::FileData,
+            Some(&mut memo),
+            &mut |_blk, _owner| {
+                second_visits += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count2, 2);
+        assert_eq!(second_visits, 0);
+
+        // (b) Forged logical_blake3 misses the memo key and is rejected.
+        let mut bad_logical = good_dnode;
+        bad_logical.root_bp.logical_blake3[0] ^= 0xFF;
+        assert!(matches!(
+            verify_object_tree(
+                &mut dev,
+                &mut cache,
+                &layout,
+                ObjectId::new(2),
+                &bad_logical,
+                Txg::new(10),
+                BlockOwnerKind::FileData,
+                Some(&mut memo),
+                &mut |_, _| Ok(()),
+            ),
+            Err(ToolsError::InvalidObject { .. })
+        ));
+
+        // (c) Forged birth_txg below max_child_birth (5) is rejected in O(1) on memo hit.
+        let mut bad_birth = good_dnode;
+        bad_birth.root_bp.birth_txg = Txg::new(4);
+        assert!(matches!(
+            verify_object_tree(
+                &mut dev,
+                &mut cache,
+                &layout,
+                ObjectId::new(2),
+                &bad_birth,
+                Txg::new(10),
+                BlockOwnerKind::FileData,
+                Some(&mut memo),
+                &mut |_, _| Ok(()),
+            ),
+            Err(ToolsError::InvalidObject { .. })
+        ));
+
+        // (d) Past-EOF memoized reference (slot 63 exceeds size = 10 blocks) rejected in O(1).
+        let mut past_eof = good_dnode;
+        past_eof.size = 10 * BLOCK_SIZE as u64;
+        assert!(matches!(
+            verify_object_tree(
+                &mut dev,
+                &mut cache,
+                &layout,
+                ObjectId::new(2),
+                &past_eof,
+                Txg::new(10),
+                BlockOwnerKind::FileData,
+                Some(&mut memo),
+                &mut |_, _| Ok(()),
+            ),
+            Err(ToolsError::InvalidObject { .. })
+        ));
+
+        // (e) Wrong dnode.used_blocks is still rejected on a full memo hit!
+        let mut bad_used = good_dnode;
+        bad_used.used_blocks = 9;
+        assert!(matches!(
+            verify_object_tree(
+                &mut dev,
+                &mut cache,
+                &layout,
+                ObjectId::new(2),
+                &bad_used,
+                Txg::new(10),
+                BlockOwnerKind::FileData,
+                Some(&mut memo),
+                &mut |_, _| Ok(()),
+            ),
+            Err(ToolsError::UsedBlocksMismatch {
+                dnode_used: 9,
+                actual_used: 2,
+                ..
+            })
+        ));
+
+        // (f) Non-canonical height on a memoized shared subtree is still rejected!
+        let mut ptrs_l2 = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        ptrs_l2[0] = ind_bp;
+        let enc_l2 = snapfs_core::encode_indirect_block(&ptrs_l2, false).unwrap();
+        let snapfs_core::EncodedBlock::Stored {
+            compression: l2_comp,
+            phys_len_sectors: l2_len,
+            phys_blake3: l2_phys,
+            logical_blake3: l2_log,
+            ..
+        } = enc_l2
+        else {
+            panic!("expected Stored level-2 indirect");
+        };
+        let l2_blk = alloc.allocate_one().unwrap();
+        dev.write_blocks(l2_blk, enc_l2.io_block().unwrap())
+            .unwrap();
+        let bad_height = Dnode {
+            nlevels: 3,
+            root_bp: BlkPtr {
+                offset_blocks: l2_blk,
+                birth_txg: Txg::new(7),
+                phys_len_sectors: l2_len,
+                compression: l2_comp,
+                level: 2,
+                obj_type: ObjectType::FileData.as_u8(),
+                phys_blake3: l2_phys,
+                logical_blake3: l2_log,
+            },
+            used_blocks: 3,
+            ..good_dnode
+        };
+        assert!(matches!(
+            verify_object_tree(
+                &mut dev,
+                &mut cache,
+                &layout,
+                ObjectId::new(2),
+                &bad_height,
+                Txg::new(10),
+                BlockOwnerKind::FileData,
+                Some(&mut memo),
+                &mut |_, _| Ok(()),
+            ),
+            Err(ToolsError::NonCanonicalHeight {
+                nlevels: 3,
+                expected: 2,
+                ..
+            })
+        ));
+
+        // (g) Diamond-shared indirect block in a single valid height-3 object
+        //     (slots 0 and 1 both pointing to `ind_bp`) yields exact block count 3
+        //     with only 1 visit to `ind_bp` (0 re-traversal!).
+        let mut diamond_ptrs = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        diamond_ptrs[0] = ind_bp;
+        diamond_ptrs[1] = ind_bp;
+        let enc_d = snapfs_core::encode_indirect_block(&diamond_ptrs, false).unwrap();
+        let snapfs_core::EncodedBlock::Stored {
+            compression: d_comp,
+            phys_len_sectors: d_len,
+            phys_blake3: d_phys,
+            logical_blake3: d_log,
+            ..
+        } = enc_d
+        else {
+            panic!("expected Stored diamond root");
+        };
+        let d_blk = alloc.allocate_one().unwrap();
+        dev.write_blocks(d_blk, enc_d.io_block().unwrap()).unwrap();
+        let diamond_dnode = Dnode {
+            nlevels: 3,
+            size: 128 * BLOCK_SIZE as u64,
+            root_bp: BlkPtr {
+                offset_blocks: d_blk,
+                birth_txg: Txg::new(8),
+                phys_len_sectors: d_len,
+                compression: d_comp,
+                level: 2,
+                obj_type: ObjectType::FileData.as_u8(),
+                phys_blake3: d_phys,
+                logical_blake3: d_log,
+            },
+            // Root (1) + ind_bp folded twice via memo (2 * 2 = 4) => 5 logical tree entries.
+            used_blocks: 5,
+            ..good_dnode
+        };
+        let mut diamond_visits = 0usize;
+        let d_count = verify_object_tree(
+            &mut dev,
+            &mut cache,
+            &layout,
+            ObjectId::new(2),
+            &diamond_dnode,
+            Txg::new(10),
+            BlockOwnerKind::FileData,
+            Some(&mut memo),
+            &mut |_blk, _owner| {
+                diamond_visits += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(d_count, 5);
+        assert_eq!(diamond_visits, 1, "only new diamond root should be read");
+
+        let _ = fs::remove_file(&path);
     }
 }
