@@ -2151,10 +2151,20 @@ mod boot {
         test_core0_bounce_io();
         #[cfg(feature = "tee")]
         {
+            // Plain QEMU TCG reports Inactive; full SNP launch bring-up (PSP-validated
+            // CPUID page, GHCB allocation in L0_SWIOTLB, install_vc_exception_hook,
+            // and validate_boot_private_ram) is wired in IT07.
             let mut snp_ops = cvm_hv::snp::BareMetalSnpOps::uninitialized();
-            let det = cvm_hv::snp::detect_sev_snp(&mut snp_ops)
-                .expect("HV20: SEV-SNP detection must not fail on non-SNP QEMU TCG");
-            assert_eq!(det, cvm_hv::snp::SnpDetection::Inactive);
+            match cvm_hv::snp::detect_sev_snp(&mut snp_ops)
+                .expect("HV20: SEV-SNP detection must not fail")
+            {
+                cvm_hv::snp::SnpDetection::Inactive => {}
+                cvm_hv::snp::SnpDetection::Active { c_bit_pos, .. } => {
+                    cvm_hv::serial::write_fmt(format_args!(
+                        "cvm-hv: SEV-SNP active (c_bit={c_bit_pos}; IT07 completes full GHCB/PVALIDATE bring-up)\n"
+                    ));
+                }
+            }
         }
 
         if topo.logical_cpus >= 2 {

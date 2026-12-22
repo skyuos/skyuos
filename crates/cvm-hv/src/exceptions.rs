@@ -1375,9 +1375,12 @@ mod arch {
             jne 3f
 
             mov r14, qword ptr [rsp + {frame_off_rip}]
-            // Copy back private-stack SavedExceptionGprs (15 qwords) so #VC
-            // exits (CPUID, IOIO IN, RDMSR) return updated registers without
-            // allowing hooks to alter CS/RFLAGS/RSP/SS.
+            // Copy back private-stack SavedExceptionGprs (15 qwords) strictly
+            // for #VC (vector 29) so CPUID/IOIO IN/RDMSR return updated
+            // registers without altering CS/RFLAGS/RSP/SS or touching non-#VC
+            // resume paths.
+            cmp qword ptr [rsp], {vec_vc}
+            jne 8f
             xor ecx, ecx
         7:
             mov rax, qword ptr [rsp + rcx*8 + 80]
@@ -1385,6 +1388,7 @@ mod arch {
             inc ecx
             cmp ecx, 15
             jne 7b
+        8:
             mov rsp, rbx
             mov qword ptr [rsp + 144], r14
 
@@ -2137,5 +2141,74 @@ mod tests {
         assert_eq!(ist_subset.ve, handlers.ve());
         assert_eq!(ist_subset.vc, handlers.vc());
         assert_eq!(ist_subset.default_handler, 0);
+    }
+
+    #[test]
+    fn vc_hook_dispatch_mutates_gprs_only_for_vector_29() {
+        fn mock_vc_hook(
+            frame: &mut ExceptionFrame,
+            gprs: &mut SavedExceptionGprs,
+        ) -> Option<ExceptionAction> {
+            gprs.rax = 0xCAFE_BABE;
+            Some(ExceptionAction::AdvanceRip {
+                next_rip: frame.rip + 2,
+            })
+        }
+
+        #[cfg(feature = "tee")]
+        let prev = crate::snp::install_vc_exception_hook(mock_vc_hook);
+        #[cfg(not(feature = "tee"))]
+        let prev = swap_vc_exception_hook(Some(mock_vc_hook));
+        let mut vc_frame = ExceptionFrame {
+            vector: VEC_VC as u64,
+            error_code: 0x72,
+            rip: 0xFFFF_FFFF_C000_0100,
+            cs: u64::from(HV_CODE64_SELECTOR),
+            from_user: 0,
+            saved_cr3: 0x20_0000,
+            ..ExceptionFrame::default()
+        };
+        let mut gprs = SavedExceptionGprs::default();
+        let status = unsafe {
+            cvm_hv_exception_dispatch_with_gprs(
+                vc_frame.vector,
+                vc_frame.error_code,
+                &mut vc_frame,
+                vc_frame.saved_cr3,
+                vc_frame.from_user,
+                &mut gprs,
+            )
+        };
+        assert_eq!(status, STUB_ACTION_RESUME);
+        assert_eq!(vc_frame.rip, 0xFFFF_FFFF_C000_0102);
+        assert_eq!(gprs.rax, 0xCAFE_BABE);
+
+        // Non-#VC vector must NOT invoke the #VC hook or mutate GPRs.
+        let mut pf_frame = ExceptionFrame {
+            vector: u64::from(ExceptionVector::PageFault.as_u8()),
+            error_code: 0,
+            rip: 0x40_1000,
+            cs: u64::from(USER_CODE64_SELECTOR),
+            from_user: 1,
+            saved_cr3: 0x80_0000,
+            ..ExceptionFrame::default()
+        };
+        let mut pf_gprs = SavedExceptionGprs {
+            rax: 0x1111,
+            ..SavedExceptionGprs::default()
+        };
+        let pf_status = unsafe {
+            cvm_hv_exception_dispatch_with_gprs(
+                pf_frame.vector,
+                pf_frame.error_code,
+                &mut pf_frame,
+                pf_frame.saved_cr3,
+                pf_frame.from_user,
+                &mut pf_gprs,
+            )
+        };
+        assert_eq!(pf_status, STUB_ACTION_FATAL_HALT);
+        assert_eq!(pf_gprs.rax, 0x1111);
+        swap_vc_exception_hook(prev);
     }
 }

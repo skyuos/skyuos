@@ -129,6 +129,10 @@ pub const GHCB_MSR_INFO_MASK: u64 = 0xFFF;
 pub const GHCB_MSR_SEV_INFO_RESP: u64 = 0x001;
 /// GHCB MSR protocol: `SEV_INFO_REQ` (`0x002`).
 pub const GHCB_MSR_SEV_INFO_REQ: u64 = 0x002;
+/// GHCB MSR protocol: `CPUID_REQ` (`0x004`).
+pub const GHCB_MSR_CPUID_REQ: u64 = 0x004;
+/// GHCB MSR protocol: `CPUID_RESP` (`0x005`).
+pub const GHCB_MSR_CPUID_RESP: u64 = 0x005;
 /// GHCB MSR protocol: `SNP_GPA_REGISTER_REQ` (`0x012`).
 pub const GHCB_MSR_SNP_GPA_REGISTER_REQ: u64 = 0x012;
 /// GHCB MSR protocol: `SNP_GPA_REGISTER_RESP` (`0x013`).
@@ -491,6 +495,12 @@ pub enum SnpError {
     OriginMismatch { cs: u64, from_user: u64 },
     /// `SnpPageStateEntry` carried nonzero `cur_page` or reserved bits `63:57`.
     InvalidPscEntry { entry: u64 },
+    /// Candidate MMIO allowlist exceeded [`MAX_MMIO_ALLOWLIST_ENTRIES`].
+    MmioAllowlistFull { count: usize, max: usize },
+    /// Candidate MMIO allowlist window is empty, overflows, or exceeds `MAX_HPA_END`.
+    InvalidMmioWindow { base: u64, len: u64 },
+    /// GHCB MSR `CPUID_RESP` had unexpected code or nonzero reserved bits.
+    GhcbCpuidInvalidResponse { raw: u64 },
 }
 
 impl From<PartitionMapError> for SnpError {
@@ -517,6 +527,8 @@ impl From<SnpError> for HvStatus {
             | SnpError::UnalignedMmioAddress { .. }
             | SnpError::PscTooManyEntries { .. }
             | SnpError::InvalidPscEntry { .. }
+            | SnpError::MmioAllowlistFull { .. }
+            | SnpError::InvalidMmioWindow { .. }
             | SnpError::InvalidCoreId { .. }
             | SnpError::InvalidVcVector { .. }
             | SnpError::InvalidAdvanceRip { .. }
@@ -968,23 +980,23 @@ impl MmioAllowlist {
     pub fn build(map: &StaticPartitionMap, windows: &[HpaRange]) -> Result<Self, SnpError> {
         map.validate()?;
         if windows.len() > MAX_MMIO_ALLOWLIST_ENTRIES {
-            return Err(SnpError::MmioAllowlistOverlapsPrivateMemory {
-                base: 0,
-                len: windows.len() as u64,
+            return Err(SnpError::MmioAllowlistFull {
+                count: windows.len(),
+                max: MAX_MMIO_ALLOWLIST_ENTRIES,
             });
         }
         let mut out = Self::empty();
         for &w in windows {
             let Some(end) = w.end() else {
-                return Err(SnpError::UnalignedMmioAddress {
-                    gpa: w.base,
-                    width: 0,
+                return Err(SnpError::InvalidMmioWindow {
+                    base: w.base,
+                    len: w.len,
                 });
             };
             if w.is_empty() || end > MAX_HPA_END {
-                return Err(SnpError::UnalignedMmioAddress {
-                    gpa: w.base,
-                    width: 0,
+                return Err(SnpError::InvalidMmioWindow {
+                    base: w.base,
+                    len: w.len,
                 });
             }
             if w.overlaps(&map.hv_reserved)
@@ -1188,6 +1200,44 @@ pub fn negotiate_ghcb_version<O: SnpHardwareOps>(
     decode_ghcb_msr_sev_info_resp(resp, expected_c_bit)
 }
 
+/// Encodes a GHCB MSR protocol `CPUID_REQ` (`0x004`) for `leaf` and register
+/// selector `reg_idx` (`0 = EAX`, `1 = EBX`, `2 = ECX`, `3 = EDX`).
+#[must_use]
+pub const fn encode_ghcb_msr_cpuid_req(leaf: u32, reg_idx: u8) -> u64 {
+    GHCB_MSR_CPUID_REQ | (((reg_idx & 0x3) as u64) << 30) | ((leaf as u64) << 32)
+}
+
+/// Decodes a GHCB MSR protocol `CPUID_RESP` (`0x005`), returning the 32-bit
+/// register value from bits `63:32` and rejecting nonzero reserved bits `31:12`.
+pub const fn decode_ghcb_msr_cpuid_resp(resp: u64) -> Result<u32, SnpError> {
+    if (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_CPUID_RESP || ((resp >> 12) & 0xF_FFFF) != 0 {
+        return Err(SnpError::GhcbCpuidInvalidResponse { raw: resp });
+    }
+    Ok((resp >> 32) as u32)
+}
+
+/// Queries all four registers (`EAX`, `EBX`, `ECX`, `EDX`) of `leaf` via the
+/// GHCB MSR protocol (`0x004`/`0x005`).
+///
+/// Production SNP boot (`IT07`) must cross-check or serve `CPUID` from the
+/// PSP-validated SNP CPUID page rather than trusting unvalidated host values.
+pub fn ghcb_msr_cpuid<O: SnpHardwareOps>(ops: &mut O, leaf: u32) -> Result<CpuidResult, SnpError> {
+    let eax = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 0))?)?;
+    let ebx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 1))?)?;
+    let ecx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 2))?)?;
+    let edx = decode_ghcb_msr_cpuid_resp(ops.vmgexit_msr(encode_ghcb_msr_cpuid_req(leaf, 3))?)?;
+    Ok(CpuidResult { eax, ebx, ecx, edx })
+}
+
+/// Installs `hook` as the dedicated `#VC` (vector `29`) exception handler via
+/// [`crate::exceptions::swap_vc_exception_hook`], returning the previously
+/// installed hook (if any).
+pub fn install_vc_exception_hook(
+    hook: crate::exceptions::VcExceptionHook,
+) -> Option<crate::exceptions::VcExceptionHook> {
+    crate::exceptions::swap_vc_exception_hook(Some(hook))
+}
+
 /// Encodes `GHCB_MSR_TERMINATE_REQ` for `reason`.
 #[must_use]
 pub const fn encode_ghcb_terminate_req(reason: TerminateReason) -> u64 {
@@ -1368,6 +1418,7 @@ fn pvalidate_single_4k<O: SnpHardwareOps>(
 fn pvalidate_range_inner<O: SnpHardwareOps>(
     range: HpaRange,
     validate: bool,
+    ops_used: &mut usize,
     max_ops: usize,
     ops: &mut O,
 ) -> Result<PvalidateSummary, SnpError> {
@@ -1385,16 +1436,15 @@ fn pvalidate_range_inner<O: SnpHardwareOps>(
     }
 
     let mut summary = PvalidateSummary::default();
-    let mut ops_used = 0usize;
     let mut cur = range.base;
 
     while cur < end {
         let remaining = end - cur;
         if (cur & (LARGE_PAGE_SIZE - 1)) == 0 && remaining >= LARGE_PAGE_SIZE {
-            if ops_used >= max_ops {
+            if *ops_used >= max_ops {
                 return Err(SnpError::PvalidateBudgetExceeded { max_ops });
             }
-            ops_used += 1;
+            *ops_used += 1;
             let res = ops.pvalidate(cur, PvalidatePageSize::Size2M, validate);
             match res.error_code {
                 PVALIDATE_OK => {
@@ -1413,7 +1463,7 @@ fn pvalidate_range_inner<O: SnpHardwareOps>(
                     let mut i = 0u64;
                     while i < PAGES_PER_2M {
                         let sub_gpa = cur + i * PAGE_SIZE;
-                        pvalidate_single_4k(sub_gpa, validate, ops, &mut ops_used, max_ops)?;
+                        pvalidate_single_4k(sub_gpa, validate, ops, ops_used, max_ops)?;
                         summary.pages_4k += 1;
                         summary.validated_bytes += PAGE_SIZE;
                         i += 1;
@@ -1435,7 +1485,7 @@ fn pvalidate_range_inner<O: SnpHardwareOps>(
                 }
             }
         } else {
-            pvalidate_single_4k(cur, validate, ops, &mut ops_used, max_ops)?;
+            pvalidate_single_4k(cur, validate, ops, ops_used, max_ops)?;
             summary.pages_4k += 1;
             summary.validated_bytes += PAGE_SIZE;
             cur += PAGE_SIZE;
@@ -1443,6 +1493,39 @@ fn pvalidate_range_inner<O: SnpHardwareOps>(
     }
 
     Ok(summary)
+}
+
+fn pvalidate_range_excluding<O: SnpHardwareOps>(
+    range: HpaRange,
+    skip: Option<HpaRange>,
+    ops_used: &mut usize,
+    max_ops: usize,
+    ops: &mut O,
+) -> Result<PvalidateSummary, SnpError> {
+    let Some(skip) = skip else {
+        return pvalidate_range_inner(range, true, ops_used, max_ops, ops);
+    };
+    if !range.overlaps(&skip) {
+        return pvalidate_range_inner(range, true, ops_used, max_ops, ops);
+    }
+    let range_end = range.end().ok_or(SnpError::PvalidateUnaligned {
+        base: range.base,
+        len: range.len,
+    })?;
+    let skip_end = skip.end().ok_or(SnpError::PvalidateUnaligned {
+        base: skip.base,
+        len: skip.len,
+    })?;
+    let mut total = PvalidateSummary::default();
+    if skip.base > range.base {
+        let prefix = HpaRange::new(range.base, skip.base - range.base);
+        total.merge(pvalidate_range_inner(prefix, true, ops_used, max_ops, ops)?);
+    }
+    if skip_end < range_end {
+        let suffix = HpaRange::new(skip_end, range_end - skip_end);
+        total.merge(pvalidate_range_inner(suffix, true, ops_used, max_ops, ops)?);
+    }
+    Ok(total)
 }
 
 /// Validates a private RAM range via `PVALIDATE(validate = true)`, refusing any
@@ -1460,28 +1543,66 @@ pub fn pvalidate_private_range<O: SnpHardwareOps>(
             len: range.len,
         });
     }
-    pvalidate_range_inner(range, true, max_ops, ops)
+    let mut ops_used = 0usize;
+    pvalidate_range_inner(range, true, &mut ops_used, max_ops, ops)
 }
 
 /// Validates all private RAM regions in `map` (`hv_reserved`, `pt_pool`, and
-/// every static partition slice `R_0..=R_N`) while strictly skipping
-/// `map.swiotlb`.
+/// every static partition slice `R_0..=R_N`) under a single shared `max_ops`
+/// budget while strictly skipping `map.swiotlb` and any optional
+/// `pre_validated_launch_range` (firmware-measured image already validated at
+/// launch, avoiding `CF = 1` double-validate failures).
 pub fn validate_boot_private_ram<O: SnpHardwareOps>(
     map: &StaticPartitionMap,
+    pre_validated_launch_range: Option<HpaRange>,
     max_ops: usize,
     ops: &mut O,
 ) -> Result<PvalidateSummary, SnpError> {
     map.validate()?;
-    let mut total = PvalidateSummary::default();
+    if let Some(skip) = pre_validated_launch_range {
+        let Some(end) = skip.end() else {
+            return Err(SnpError::PvalidateUnaligned {
+                base: skip.base,
+                len: skip.len,
+            });
+        };
+        if skip.is_empty() || end > MAX_HPA_END || !skip.is_aligned_to(PAGE_SIZE) {
+            return Err(SnpError::PvalidateUnaligned {
+                base: skip.base,
+                len: skip.len,
+            });
+        }
+    }
 
-    let hv_sum = pvalidate_private_range(map.hv_reserved, map, max_ops, ops)?;
+    let mut total = PvalidateSummary::default();
+    let mut ops_used = 0usize;
+
+    let hv_sum = pvalidate_range_excluding(
+        map.hv_reserved,
+        pre_validated_launch_range,
+        &mut ops_used,
+        max_ops,
+        ops,
+    )?;
     total.merge(hv_sum);
 
-    let pt_sum = pvalidate_private_range(map.pt_pool.hpa, map, max_ops, ops)?;
+    let pt_sum = pvalidate_range_excluding(
+        map.pt_pool.hpa,
+        pre_validated_launch_range,
+        &mut ops_used,
+        max_ops,
+        ops,
+    )?;
     total.merge(pt_sum);
 
     for slice in map.partitions[..map.partition_count].iter().flatten() {
-        let part_sum = pvalidate_private_range(slice.hpa, map, max_ops, ops)?;
+        let part_sum = pvalidate_range_excluding(
+            slice.hpa,
+            pre_validated_launch_range,
+            &mut ops_used,
+            max_ops,
+            ops,
+        )?;
         total.merge(part_sum);
     }
 
@@ -1493,6 +1614,7 @@ pub fn validate_boot_private_ram<O: SnpHardwareOps>(
 /// on plain QEMU TCG / non-SNP platforms.
 pub fn validate_boot_private_ram_if_snp<O: SnpHardwareOps>(
     map: &StaticPartitionMap,
+    pre_validated_launch_range: Option<HpaRange>,
     max_ops: usize,
     ops: &mut O,
 ) -> Result<(SnpDetection, PvalidateSummary), SnpError> {
@@ -1500,7 +1622,7 @@ pub fn validate_boot_private_ram_if_snp<O: SnpHardwareOps>(
     match det {
         SnpDetection::Inactive => Ok((det, PvalidateSummary::noop())),
         SnpDetection::Active { .. } => {
-            let summary = validate_boot_private_ram(map, max_ops, ops)?;
+            let summary = validate_boot_private_ram(map, pre_validated_launch_range, max_ops, ops)?;
             Ok((det, summary))
         }
     }
@@ -1509,6 +1631,15 @@ pub fn validate_boot_private_ram_if_snp<O: SnpHardwareOps>(
 /// Builds and submits one GHCB Page-State Change (`SVM_VMGEXIT_PSC`) batch of
 /// `<= MAX_PSC_ENTRIES` entries, validating single-read completion status and
 /// zeroizing the GHCB page afterward.
+///
+/// **Partial progress policy:** `cvm-hv` fails closed with
+/// [`SnpError::PscPageError`] whenever the hypervisor returns nonzero
+/// `sw_exit_info_1`/`sw_exit_info_2` or `cur_entry != entries.len()` (rather
+/// than looping on untrusted progress counters). Callers must abort the
+/// transition or quarantine the range on error.
+///
+/// Note: `GhcbRequest` is `~2.2 KiB` on the stack, well inside the `16 KiB`
+/// `IST_VC_VE` and `64 KiB` private hypervisor stacks.
 pub fn submit_psc_batch<O: SnpHardwareOps>(
     entries: &[SnpPageStateEntry],
     ghcb_gpa: u64,
@@ -1531,13 +1662,12 @@ pub fn submit_psc_batch<O: SnpHardwareOps>(
         if entry.cur_page() != 0 || (entry.0 >> 57) != 0 {
             return Err(SnpError::InvalidPscEntry { entry: entry.0 });
         }
-        let Some(op) = entry.op() else {
+        if entry.op().is_none() {
             return Err(SnpError::SharedRangeEmptyOrOverflow {
                 base: entry.gfn() << 12,
                 len: 0,
             });
-        };
-        let _ = op;
+        }
         let entry_gpa = entry.gfn() << 12;
         let entry_len = entry.page_size().byte_len();
         if (entry_gpa & (entry_len - 1)) != 0 {
@@ -1640,12 +1770,13 @@ fn send_psc_range<O: SnpHardwareOps>(
 /// Transitions a range strictly inside `L0_SWIOTLB` from `Private` to `Shared`:
 /// 1. Enforces [`verify_shared_range_in_swiotlb`].
 /// 2. Zeroizes the range so stale private bytes never leak to L0.
-/// 3. Rescinds RMP validation via `PVALIDATE(validate = false)`.
+/// 3. Rescinds RMP validation via `PVALIDATE(validate = false)` bounded by `max_ops`.
 /// 4. Submits batched `SVM_VMGEXIT_PSC(Shared)` entries.
 pub fn transition_range_to_shared<O: SnpHardwareOps>(
     range: HpaRange,
     ghcb_gpa: u64,
     map: &StaticPartitionMap,
+    max_ops: usize,
     ops: &mut O,
 ) -> Result<usize, SnpError> {
     verify_shared_range_in_swiotlb(range, map)?;
@@ -1657,14 +1788,15 @@ pub fn transition_range_to_shared<O: SnpHardwareOps>(
             len: range.len,
         });
     }
-    pvalidate_range_inner(range, false, MAX_PVALIDATE_OPS, ops)?;
+    let mut ops_used = 0usize;
+    pvalidate_range_inner(range, false, &mut ops_used, max_ops, ops)?;
     send_psc_range(range, PscOp::Shared, ghcb_gpa, map, ops)
 }
 
 /// Revokes a shared `L0_SWIOTLB` range back to `Private`:
 /// 1. Enforces [`verify_shared_range_in_swiotlb`].
 /// 2. Submits batched `SVM_VMGEXIT_PSC(Private)` entries (removes L0 access).
-/// 3. Re-validates the range private via `PVALIDATE(validate = true)`.
+/// 3. Re-validates the range private via `PVALIDATE(validate = true)` bounded by `max_ops`.
 /// 4. Zeroizes the range **after** `PVALIDATE(true)` so ciphertext garbage from
 ///    the shared-to-private transition is cleared without exposing concurrent
 ///    L0 writes.
@@ -1679,7 +1811,8 @@ pub fn transition_range_to_private<O: SnpHardwareOps>(
     verify_shared_range_in_swiotlb(HpaRange::new(ghcb_gpa, PAGE_SIZE), map)?;
 
     send_psc_range(range, PscOp::Private, ghcb_gpa, map, ops)?;
-    let summary = pvalidate_range_inner(range, true, max_ops, ops)?;
+    let mut ops_used = 0usize;
+    let summary = pvalidate_range_inner(range, true, &mut ops_used, max_ops, ops)?;
     if ops.zeroize_range(range).is_err() {
         return Err(SnpError::ZeroizeFailed {
             base: range.base,
@@ -1690,6 +1823,12 @@ pub fn transition_range_to_private<O: SnpHardwareOps>(
 }
 
 /// Strict `CPUID` leaf allowlist permitted to exit to L0 via `#VC`.
+///
+/// Leaf `0x0000_000D` (XSAVE enumeration) is intentionally excluded because
+/// AMD GHCB v2 requires a valid guest-supplied `XCR0` for leaf `0xD`.
+/// Production SNP boot (`IT07`) must serve `CPUID` and derive `c_bit_pos` from
+/// the PSP-validated SNP CPUID page rather than trusting unvalidated host
+/// responses.
 #[must_use]
 pub const fn is_allowed_cpuid_leaf(leaf: u32) -> bool {
     matches!(
@@ -1698,7 +1837,6 @@ pub const fn is_allowed_cpuid_leaf(leaf: u32) -> bool {
             | 0x0000_0001
             | 0x0000_0007
             | 0x0000_000B
-            | 0x0000_000D
             | 0x0000_0015
             | 0x0000_0016
             | 0x0000_001F
@@ -2221,32 +2359,39 @@ pub fn handle_vc_exception<O: SnpHardwareOps>(
 pub struct BareMetalSnpOps {
     ghcb_va: *mut GhcbPage,
     direct_map_offset: u64,
+    initialized: bool,
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 impl BareMetalSnpOps {
-    /// Creates an uninitialized backend suitable for runtime detection on plain
-    /// QEMU TCG before any GHCB page is allocated.
+    /// Creates an uninitialized backend suitable only for runtime detection
+    /// (`detect_sev_snp`) on plain QEMU TCG before any GHCB or direct map is
+    /// established. Calls to `pvalidate`, `zeroize_range`, or GHCB-page methods
+    /// fail closed while uninitialized.
     #[must_use]
     pub const fn uninitialized() -> Self {
         Self {
             ghcb_va: core::ptr::null_mut(),
             direct_map_offset: 0,
+            initialized: false,
         }
     }
 
     /// Creates a backend bound to a mapped 4 KiB-aligned GHCB page in
-    /// `L0_SWIOTLB`.
+    /// `L0_SWIOTLB` and a valid direct-map offset for `pvalidate`/`zeroize_range`.
     ///
     /// # Safety
     ///
-    /// `ghcb_va` must point to an exclusively owned, mapped, 4 KiB-aligned
-    /// [`GhcbPage`] residing in `L0_SWIOTLB` (shared/unencrypted).
+    /// - `ghcb_va` must point to an exclusively owned, mapped, 4 KiB-aligned
+    ///   [`GhcbPage`] residing in `L0_SWIOTLB` (shared/unencrypted).
+    /// - `direct_map_offset` must map every GPA passed to `pvalidate` or
+    ///   `zeroize_range` linearly into valid writable Ring-0 virtual memory.
     #[must_use]
     pub const unsafe fn new(ghcb_va: *mut GhcbPage, direct_map_offset: u64) -> Self {
         Self {
             ghcb_va,
             direct_map_offset,
+            initialized: true,
         }
     }
 
@@ -2264,10 +2409,12 @@ impl BareMetalSnpOps {
     }
 
     /// Issues `GHCB_MSR_TERMINATE_REQ` via `MSR_AMD64_SEV_ES_GHCB` + `vmgexit`,
-    /// then halts indefinitely.
+    /// then halts indefinitely. Never returns to an interrupted context (used
+    /// for nested or uninitialized `#VC` on bare metal).
     pub fn terminate_halt(reason: TerminateReason) -> ! {
         let val = encode_ghcb_terminate_req(reason);
-        // Safety: terminates the guest cleanly via GHCB MSR protocol.
+        // Safety: writes GHCB_MSR_TERMINATE_REQ and executes VMGEXIT to abort
+        // execution unconditionally; falls through to cli; hlt if it returns.
         unsafe {
             crate::syscall::wrmsr(MSR_AMD64_SEV_ES_GHCB, val);
             core::arch::asm!(".byte 0xf3, 0x0f, 0x01, 0xd9", options(nostack));
@@ -2283,12 +2430,14 @@ impl SnpHardwareOps for BareMetalSnpOps {
     }
 
     fn rdmsr(&mut self, msr: u32) -> Result<u64, SnpError> {
-        // Safety: caller verified CPUID feature presence before reading MSRs.
+        // Safety: `detect_sev_snp` verifies AuthenticAMD and CPUID 0x8000_001F
+        // before calling `rdmsr(MSR_AMD64_SEV)`.
         Ok(unsafe { crate::syscall::rdmsr(msr) })
     }
 
     fn wrmsr(&mut self, msr: u32, val: u64) -> Result<(), SnpError> {
-        // Safety: caller validated MSR index and value per GHCB spec.
+        // Safety: callers validate the MSR index and value against the GHCB v2
+        // MSR protocol before invoking `wrmsr`.
         unsafe { crate::syscall::wrmsr(msr, val) };
         Ok(())
     }
@@ -2299,13 +2448,25 @@ impl SnpHardwareOps for BareMetalSnpOps {
         size: PvalidatePageSize,
         validate: bool,
     ) -> PvalidateHwResult {
-        let va = gpa.wrapping_add(self.direct_map_offset);
+        if !self.initialized {
+            return PvalidateHwResult {
+                error_code: PVALIDATE_FAIL_INPUT,
+                cf: false,
+            };
+        }
+        let Some(va) = gpa.checked_add(self.direct_map_offset) else {
+            return PvalidateHwResult {
+                error_code: PVALIDATE_FAIL_INPUT,
+                cf: false,
+            };
+        };
         let size_code = size.rcx_value();
         let val_flag = u64::from(validate);
         let err_code: u32;
         let cf_byte: u8;
-        // Safety: AMD SEV-SNP PVALIDATE instruction (F2 0F 01 FF) validates or
-        // rescinds RMP validation on a mapped, aligned GPA.
+        // Safety: `self.initialized` is true so `BareMetalSnpOps::new`'s caller
+        // guaranteed `va = gpa + direct_map_offset` maps an aligned, valid
+        // guest-physical page in Ring-0 memory.
         unsafe {
             core::arch::asm!(
                 ".byte 0xf2, 0x0f, 0x01, 0xff",
@@ -2436,18 +2597,34 @@ impl SnpHardwareOps for BareMetalSnpOps {
     }
 
     fn zeroize_range(&mut self, range: HpaRange) -> Result<(), SnpError> {
-        if range.end().is_none() || !range.is_aligned_to(PAGE_SIZE) {
+        if !self.initialized || range.end().is_none() || !range.is_aligned_to(PAGE_SIZE) {
             return Err(SnpError::ZeroizeFailed {
                 base: range.base,
                 len: range.len,
             });
         }
-        let va = range.base.wrapping_add(self.direct_map_offset) as *mut u8;
+        let va_addr =
+            range
+                .base
+                .checked_add(self.direct_map_offset)
+                .ok_or(SnpError::ZeroizeFailed {
+                    base: range.base,
+                    len: range.len,
+                })?;
         let len = usize::try_from(range.len).map_err(|_| SnpError::ZeroizeFailed {
             base: range.base,
             len: range.len,
         })?;
-        // Safety: caller guarantees `range` is mapped via direct map and owned.
+        if va_addr.checked_add(range.len).is_none() {
+            return Err(SnpError::ZeroizeFailed {
+                base: range.base,
+                len: range.len,
+            });
+        }
+        let va = va_addr as *mut u8;
+        // Safety: `self.initialized` is true and checked addition succeeded, so
+        // `BareMetalSnpOps::new`'s caller guarantees `[va, va + len)` is mapped
+        // writable and exclusively owned.
         unsafe {
             let mut i = 0;
             while i < len {
@@ -2527,9 +2704,17 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum MockOp {
-        Pvalidate(bool),
-        Psc(u64),
-        Zeroize,
+        Pvalidate {
+            gpa: u64,
+            size: PvalidatePageSize,
+            validate: bool,
+        },
+        Psc {
+            op: PscOp,
+        },
+        Zeroize {
+            range: HpaRange,
+        },
     }
 
     struct MockSnpOps {
@@ -2670,7 +2855,11 @@ mod tests {
             validate: bool,
         ) -> PvalidateHwResult {
             self.pvalidate_calls += 1;
-            self.push_op(MockOp::Pvalidate(validate));
+            self.push_op(MockOp::Pvalidate {
+                gpa,
+                size,
+                validate,
+            });
             if self.fail_input_at_gpa == Some(gpa) {
                 return PvalidateHwResult {
                     error_code: PVALIDATE_FAIL_INPUT,
@@ -2715,8 +2904,20 @@ mod tests {
         fn vmgexit_ghcb(&mut self) -> Result<(), SnpError> {
             self.vmgexit_count += 1;
             if let Some(req) = self.ghcb_req {
-                if req.sw_exit_code == SVM_VMGEXIT_PSC {
-                    self.push_op(MockOp::Psc(req.sw_exit_code));
+                if req.sw_exit_code == SVM_VMGEXIT_PSC && req.shared_buf_len >= 16 {
+                    let raw = u64::from_le_bytes([
+                        req.shared_buf[8],
+                        req.shared_buf[9],
+                        req.shared_buf[10],
+                        req.shared_buf[11],
+                        req.shared_buf[12],
+                        req.shared_buf[13],
+                        req.shared_buf[14],
+                        req.shared_buf[15],
+                    ]);
+                    if let Some(op) = SnpPageStateEntry(raw).op() {
+                        self.push_op(MockOp::Psc { op });
+                    }
                 }
             }
             Ok(())
@@ -2732,7 +2933,7 @@ mod tests {
         }
 
         fn zeroize_range(&mut self, range: HpaRange) -> Result<(), SnpError> {
-            self.push_op(MockOp::Zeroize);
+            self.push_op(MockOp::Zeroize { range });
             if self.fail_zeroize {
                 return Err(SnpError::ZeroizeFailed {
                     base: range.base,
@@ -2831,11 +3032,30 @@ mod tests {
 
         // Boot private RAM validator strictly skips L0_SWIOTLB.
         let mut boot_ops = MockSnpOps::active_snp();
-        let boot_sum = validate_boot_private_ram(&map, MAX_PVALIDATE_OPS, &mut boot_ops)
+        let boot_sum = validate_boot_private_ram(&map, None, MAX_PVALIDATE_OPS, &mut boot_ops)
             .expect("boot private ram validates");
         let expected_bytes = HV_LEN + PT_POOL_LEN + P0_LEN + AGENT_LEN;
         assert_eq!(boot_sum.validated_bytes, expected_bytes);
         assert_eq!(boot_sum.pages_2m, expected_bytes / LARGE_PAGE_SIZE);
+
+        // Skipping pre_validated_launch_range avoids double-validating firmware-measured memory.
+        let mut skip_ops = MockSnpOps::active_snp();
+        skip_ops.cf_at_gpa = Some(HV_BASE);
+        let skip_sum = validate_boot_private_ram(
+            &map,
+            Some(map.hv_reserved),
+            MAX_PVALIDATE_OPS,
+            &mut skip_ops,
+        )
+        .expect("launch-measured range skipped cleanly");
+        assert_eq!(skip_sum.validated_bytes, expected_bytes - HV_LEN);
+
+        // Shared global budget across all boot regions fails closed when exhausted.
+        let mut global_budget_ops = MockSnpOps::active_snp();
+        assert_eq!(
+            validate_boot_private_ram(&map, None, 2, &mut global_budget_ops),
+            Err(SnpError::PvalidateBudgetExceeded { max_ops: 2 })
+        );
 
         // Direct private PVALIDATE on L0_SWIOTLB is rejected.
         assert_eq!(
@@ -2955,7 +3175,7 @@ mod tests {
         };
         ops.ghcb_snap.shared_head = hdr.to_le_bytes();
         ops.clear_op_log();
-        let count = transition_range_to_shared(target, GHCB_GPA, &map, &mut ops)
+        let count = transition_range_to_shared(target, GHCB_GPA, &map, MAX_PVALIDATE_OPS, &mut ops)
             .expect("share inside swiotlb succeeds");
         assert_eq!(count, 2);
         assert_eq!(ops.zeroize_count, 1);
@@ -2964,10 +3184,18 @@ mod tests {
         assert_eq!(
             &ops.op_log[..ops.op_log_len],
             &[
-                Some(MockOp::Zeroize),
-                Some(MockOp::Pvalidate(false)),
-                Some(MockOp::Pvalidate(false)),
-                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
+                Some(MockOp::Zeroize { range: target }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base,
+                    size: PvalidatePageSize::Size4K,
+                    validate: false,
+                }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base + PAGE_SIZE,
+                    size: PvalidatePageSize::Size4K,
+                    validate: false,
+                }),
+                Some(MockOp::Psc { op: PscOp::Shared }),
             ]
         );
 
@@ -2985,10 +3213,18 @@ mod tests {
         assert_eq!(
             &ops.op_log[..ops.op_log_len],
             &[
-                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
-                Some(MockOp::Pvalidate(true)),
-                Some(MockOp::Pvalidate(true)),
-                Some(MockOp::Zeroize),
+                Some(MockOp::Psc { op: PscOp::Private }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base,
+                    size: PvalidatePageSize::Size4K,
+                    validate: true,
+                }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base + PAGE_SIZE,
+                    size: PvalidatePageSize::Size4K,
+                    validate: true,
+                }),
+                Some(MockOp::Zeroize { range: target }),
             ]
         );
 
@@ -3002,10 +3238,18 @@ mod tests {
         assert_eq!(
             &ops.op_log[..ops.op_log_len],
             &[
-                Some(MockOp::Psc(SVM_VMGEXIT_PSC)),
-                Some(MockOp::Pvalidate(true)),
-                Some(MockOp::Pvalidate(true)),
-                Some(MockOp::Zeroize),
+                Some(MockOp::Psc { op: PscOp::Private }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base,
+                    size: PvalidatePageSize::Size4K,
+                    validate: true,
+                }),
+                Some(MockOp::Pvalidate {
+                    gpa: target.base + PAGE_SIZE,
+                    size: PvalidatePageSize::Size4K,
+                    validate: true,
+                }),
+                Some(MockOp::Zeroize { range: target }),
             ]
         );
     }
@@ -3396,7 +3640,7 @@ mod tests {
     }
 
     #[test]
-    fn vc_ioio_decoder_and_psc_batch_limits_and_hook_dispatch() {
+    fn vc_ioio_decoder_and_psc_batch_limits() {
         // Minimal IOIO decoder accepts direct in/out and rejects REP/INS/OUTS.
         assert_eq!(decode_ioio_insn(&[0xEF]), Ok((false, 4, None, 1)));
         assert_eq!(decode_ioio_insn(&[0x66, 0xED]), Ok((true, 2, None, 2)));
@@ -3471,5 +3715,471 @@ mod tests {
             })
         );
         assert_eq!(ops.vmgexit_count, prev_exits);
+    }
+
+    #[test]
+    fn hostile_response_and_mutant_killing_tests() {
+        let map = test_map();
+        let allowlist = MmioAllowlist::build(&map, &[HpaRange::new(MMIO_DEV_BASE, MMIO_DEV_LEN)])
+            .expect("valid allowlist");
+        let ctx = VcContext {
+            map: &map,
+            mmio_allowlist: &allowlist,
+        };
+        let mut core_state = VcCoreState::new(0);
+        core_state.configure(GHCB_GPA, TEST_CBIT);
+
+        // 1. MmioAllowlist::build typed errors (too many windows, overflow).
+        let too_many_windows =
+            [HpaRange::new(MMIO_DEV_BASE, PAGE_SIZE); MAX_MMIO_ALLOWLIST_ENTRIES + 1];
+        assert_eq!(
+            MmioAllowlist::build(&map, &too_many_windows).unwrap_err(),
+            SnpError::MmioAllowlistFull {
+                count: MAX_MMIO_ALLOWLIST_ENTRIES + 1,
+                max: MAX_MMIO_ALLOWLIST_ENTRIES,
+            }
+        );
+        assert_eq!(
+            MmioAllowlist::build(&map, &[HpaRange::new(u64::MAX - 0x100, 0x1000)]).unwrap_err(),
+            SnpError::InvalidMmioWindow {
+                base: u64::MAX - 0x100,
+                len: 0x1000,
+            }
+        );
+
+        // 2. Nonzero sw_exit_info1/info2 on CPUID, IOIO, MSR, MMIO, PSC.
+        let mut ops = MockSnpOps::active_snp();
+        for (info1, info2) in [(1, 0), (0, 1)] {
+            ops.ghcb_snap = GhcbResponseSnapshot {
+                sw_exit_info_1: info1,
+                sw_exit_info_2: info2,
+                ..GhcbResponseSnapshot::default()
+            };
+            MockSnpOps::set_snap_valid(&mut ops.ghcb_snap, GHCB_OFF_RAX);
+            MockSnpOps::set_snap_valid(&mut ops.ghcb_snap, GHCB_OFF_RBX);
+            MockSnpOps::set_snap_valid(&mut ops.ghcb_snap, GHCB_OFF_RCX);
+            MockSnpOps::set_snap_valid(&mut ops.ghcb_snap, GHCB_OFF_RDX);
+
+            let mut frame = ExceptionFrame {
+                vector: VEC_VC as u64,
+                error_code: SVM_EXIT_CPUID,
+                rip: 0xFFFF_FFFF_C000_0100,
+                cs: u64::from(HV_CODE64_SELECTOR),
+                from_user: 0,
+                ..ExceptionFrame::default()
+            };
+            let mut gprs = SavedExceptionGprs {
+                rax: 0,
+                rcx: 0,
+                ..SavedExceptionGprs::default()
+            };
+            assert_eq!(
+                handle_vc_exception(
+                    &mut frame,
+                    &mut gprs,
+                    &[0x0F, 0xA2],
+                    &core_state,
+                    &ctx,
+                    &mut ops
+                ),
+                Err(SnpError::GhcbResponseInvalidInfo {
+                    exit_code: SVM_EXIT_CPUID,
+                    info1,
+                    info2,
+                })
+            );
+
+            frame.error_code = SVM_EXIT_IOIO;
+            gprs.rdx = u64::from(DEBUG_EXIT_PORT);
+            assert_eq!(
+                handle_vc_exception(&mut frame, &mut gprs, &[0xEF], &core_state, &ctx, &mut ops),
+                Err(SnpError::GhcbResponseInvalidInfo {
+                    exit_code: SVM_EXIT_IOIO,
+                    info1,
+                    info2,
+                })
+            );
+
+            frame.error_code = SVM_EXIT_MSR;
+            gprs.rcx = u64::from(IA32_APIC_BASE_MSR);
+            assert_eq!(
+                handle_vc_exception(
+                    &mut frame,
+                    &mut gprs,
+                    &[0x0F, 0x32],
+                    &core_state,
+                    &ctx,
+                    &mut ops
+                ),
+                Err(SnpError::GhcbResponseInvalidInfo {
+                    exit_code: SVM_EXIT_MSR,
+                    info1,
+                    info2,
+                })
+            );
+
+            assert_eq!(
+                handle_mmio_vmgexit(
+                    MmioRequest {
+                        gpa: MMIO_DEV_BASE,
+                        width: 4,
+                        write_data: None,
+                    },
+                    GHCB_GPA,
+                    &map,
+                    &allowlist,
+                    &mut ops,
+                ),
+                Err(SnpError::GhcbResponseInvalidInfo {
+                    exit_code: SVM_VMGEXIT_MMIO_READ,
+                    info1,
+                    info2,
+                })
+            );
+
+            let valid_entry = SnpPageStateEntry::new(
+                SWIOTLB_BASE + 0x2000,
+                PscOp::Shared,
+                PvalidatePageSize::Size4K,
+            )
+            .unwrap();
+            assert!(matches!(
+                submit_psc_batch(&[valid_entry], GHCB_GPA, &map, &mut ops),
+                Err(SnpError::PscPageError { .. })
+            ));
+        }
+
+        // 3. PSC response header tampering (cur_entry != len, end_entry != len - 1).
+        let valid_entry = SnpPageStateEntry::new(
+            SWIOTLB_BASE + 0x2000,
+            PscOp::Shared,
+            PvalidatePageSize::Size4K,
+        )
+        .unwrap();
+        for bad_hdr in [
+            SnpPageStateHeader {
+                cur_entry: 0,
+                end_entry: 0,
+                reserved: 0,
+            },
+            SnpPageStateHeader {
+                cur_entry: 1,
+                end_entry: 5,
+                reserved: 0,
+            },
+        ] {
+            ops.ghcb_snap = GhcbResponseSnapshot {
+                shared_head: bad_hdr.to_le_bytes(),
+                ..GhcbResponseSnapshot::default()
+            };
+            assert!(matches!(
+                submit_psc_batch(&[valid_entry], GHCB_GPA, &map, &mut ops),
+                Err(SnpError::PscPageError { .. })
+            ));
+        }
+
+        // 4. 4 KiB PVALIDATE CF=1, FAIL_INPUT, unknown code, and 2 MiB budget exhaustion.
+        let one_4k = HpaRange::new(HV_BASE, PAGE_SIZE);
+        let mut p4k = MockSnpOps::active_snp();
+        p4k.cf_at_gpa = Some(HV_BASE);
+        assert_eq!(
+            pvalidate_private_range(one_4k, &map, MAX_PVALIDATE_OPS, &mut p4k),
+            Err(SnpError::PvalidateAlreadyInState {
+                gpa: HV_BASE,
+                size: PvalidatePageSize::Size4K,
+            })
+        );
+        p4k.cf_at_gpa = None;
+        p4k.fail_input_at_gpa = Some(HV_BASE);
+        assert_eq!(
+            pvalidate_private_range(one_4k, &map, MAX_PVALIDATE_OPS, &mut p4k),
+            Err(SnpError::PvalidateInvalidInput {
+                gpa: HV_BASE,
+                size: PvalidatePageSize::Size4K,
+            })
+        );
+        p4k.fail_input_at_gpa = None;
+        p4k.pvalidate_4k_result = PvalidateHwResult {
+            error_code: 99,
+            cf: false,
+        };
+        assert_eq!(
+            pvalidate_private_range(one_4k, &map, MAX_PVALIDATE_OPS, &mut p4k),
+            Err(SnpError::PvalidateUnexpectedError {
+                gpa: HV_BASE,
+                size: PvalidatePageSize::Size4K,
+                code: 99,
+            })
+        );
+        assert_eq!(
+            pvalidate_private_range(HpaRange::new(HV_BASE, LARGE_PAGE_SIZE), &map, 0, &mut p4k),
+            Err(SnpError::PvalidateBudgetExceeded { max_ops: 0 })
+        );
+
+        // 5. register_ghcb_gpa and msr_page_state_change bad responses + unaligned GPA.
+        let mut msr_ops = MockSnpOps::active_snp();
+        assert_eq!(
+            register_ghcb_gpa(&mut msr_ops, GHCB_GPA + 1, &map),
+            Err(SnpError::GhcbGpaNotAligned { gpa: GHCB_GPA + 1 })
+        );
+        for bad_resp in [
+            GHCB_MSR_GPA_REGISTER_ERROR,
+            GHCB_GPA | 0x001,
+            (GHCB_GPA + PAGE_SIZE) | GHCB_MSR_SNP_GPA_REGISTER_RESP,
+        ] {
+            msr_ops.msr_resp = bad_resp;
+            assert_eq!(
+                register_ghcb_gpa(&mut msr_ops, GHCB_GPA, &map),
+                Err(SnpError::GhcbRegisterRejected {
+                    expected_gpa: GHCB_GPA,
+                    resp: bad_resp,
+                })
+            );
+        }
+        for bad_psc in [
+            GHCB_MSR_PAGE_STATE_CHANGE_RESP | (1u64 << 32),
+            GHCB_MSR_PAGE_STATE_CHANGE_RESP | (1u64 << 12),
+            0x013,
+        ] {
+            msr_ops.msr_resp = bad_psc;
+            assert_eq!(
+                msr_page_state_change(&mut msr_ops, GHCB_GPA, PscOp::Shared, &map),
+                Err(SnpError::GhcbPscMsrFailed { resp: bad_psc })
+            );
+        }
+
+        // 6. User RDMSR, MSR RCX high bits, IA32_APIC_BASE write, missing RAX valid bit.
+        let mut vc_ops = MockSnpOps::active_snp();
+        let mut frame = ExceptionFrame {
+            vector: VEC_VC as u64,
+            error_code: SVM_EXIT_MSR,
+            rip: 0x40_1000,
+            cs: u64::from(USER_CODE64_SELECTOR),
+            from_user: 1,
+            ..ExceptionFrame::default()
+        };
+        let mut gprs = SavedExceptionGprs {
+            rcx: u64::from(IA32_APIC_BASE_MSR),
+            ..SavedExceptionGprs::default()
+        };
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0x32],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::DisallowedMsr {
+                msr: IA32_APIC_BASE_MSR,
+                is_write: false,
+                is_user: true,
+            })
+        );
+        frame.cs = u64::from(HV_CODE64_SELECTOR);
+        frame.from_user = 0;
+        frame.rip = 0xFFFF_FFFF_C000_0100;
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0x30],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::DisallowedMsr {
+                msr: IA32_APIC_BASE_MSR,
+                is_write: true,
+                is_user: false,
+            })
+        );
+        gprs.rcx = (1u64 << 32) | u64::from(IA32_APIC_BASE_MSR);
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0x32],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::DisallowedMsr {
+                msr: IA32_APIC_BASE_MSR,
+                is_write: false,
+                is_user: false,
+            })
+        );
+        gprs.rcx = u64::from(IA32_APIC_BASE_MSR);
+        vc_ops.ghcb_snap = GhcbResponseSnapshot::default();
+        MockSnpOps::set_snap_valid(&mut vc_ops.ghcb_snap, GHCB_OFF_RDX);
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0x32],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::GhcbResponseMissingBits {
+                exit_code: SVM_EXIT_MSR,
+                field_offset: GHCB_OFF_RAX,
+            })
+        );
+
+        // 7. Missing RAX on CPUID, SNP-bit tampering on 0x8000_001F, disallowed leaf 0xD,
+        //    bad CPUID opcode, wrong vector, uninitialized core, non-canonical RIP.
+        frame.error_code = SVM_EXIT_CPUID;
+        gprs.rax = u64::from(CPUID_AMD_MEM_ENCRYPT_LEAF);
+        vc_ops.ghcb_snap = GhcbResponseSnapshot::default();
+        MockSnpOps::set_snap_valid(&mut vc_ops.ghcb_snap, GHCB_OFF_RBX);
+        MockSnpOps::set_snap_valid(&mut vc_ops.ghcb_snap, GHCB_OFF_RCX);
+        MockSnpOps::set_snap_valid(&mut vc_ops.ghcb_snap, GHCB_OFF_RDX);
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::GhcbResponseMissingBits {
+                exit_code: SVM_EXIT_CPUID,
+                field_offset: GHCB_OFF_RAX,
+            })
+        );
+        MockSnpOps::set_snap_valid(&mut vc_ops.ghcb_snap, GHCB_OFF_RAX);
+        vc_ops.ghcb_snap.rax = u64::from(CPUID_8000_001F_EAX_SEV | CPUID_8000_001F_EAX_SEV_ES);
+        vc_ops.ghcb_snap.rbx = u64::from(TEST_CBIT);
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::GhcbResponseInvalidInfo {
+                exit_code: SVM_EXIT_CPUID,
+                info1: u64::from(CPUID_8000_001F_EAX_SEV | CPUID_8000_001F_EAX_SEV_ES),
+                info2: u64::from(TEST_CBIT),
+            })
+        );
+        gprs.rax = 0x0000_000D;
+        gprs.rcx = 0;
+        assert!(!is_allowed_cpuid_leaf(0x0000_000D));
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::DisallowedCpuidLeaf {
+                leaf: 0x0000_000D,
+                subleaf: 0,
+            })
+        );
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x90, 0x90],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::UnsupportedInstructionEncoding {
+                exit_code: SVM_EXIT_CPUID,
+            })
+        );
+        frame.vector = 14;
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::InvalidVcVector { vector: 14 })
+        );
+        frame.vector = VEC_VC as u64;
+        frame.rip = u64::MAX;
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &core_state,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::InvalidAdvanceRip { next_rip: u64::MAX })
+        );
+        let uninit_core = VcCoreState::new(0);
+        vc_ops.msr_req_count = 0;
+        assert_eq!(
+            handle_vc_exception(
+                &mut frame,
+                &mut gprs,
+                &[0x0F, 0xA2],
+                &uninit_core,
+                &ctx,
+                &mut vc_ops
+            ),
+            Err(SnpError::GhcbNotInitialized)
+        );
+        assert_eq!(
+            vc_ops.msr_reqs[0],
+            encode_ghcb_terminate_req(TerminateReason::ProtocolError)
+        );
+
+        // 8. Unassigned GPA outside L0_SWIOTLB (not overlapping HV/pt_pool/partition)
+        //    and valid-count PSC entry outside L0_SWIOTLB rejected before VMGEXIT.
+        let unassigned = HpaRange::new(0x1000_0000, PAGE_SIZE);
+        assert_eq!(
+            verify_shared_range_in_swiotlb(unassigned, &map),
+            Err(SnpError::SharedRangeOutsideSwiotlb {
+                base: unassigned.base,
+                len: unassigned.len,
+            })
+        );
+        let bad_entry =
+            SnpPageStateEntry::new(unassigned.base, PscOp::Shared, PvalidatePageSize::Size4K)
+                .unwrap();
+        let prev_exits = vc_ops.vmgexit_count;
+        assert_eq!(
+            submit_psc_batch(&[bad_entry], GHCB_GPA, &map, &mut vc_ops),
+            Err(SnpError::SharedRangeOutsideSwiotlb {
+                base: unassigned.base,
+                len: unassigned.len,
+            })
+        );
+        assert_eq!(vc_ops.vmgexit_count, prev_exits);
+    }
+
+    #[test]
+    fn ghcb_msr_cpuid_works() {
+        let mut ops = MockSnpOps::active_snp();
+        ops.msr_resp = GHCB_MSR_CPUID_RESP | (0xCAFE_BABEu64 << 32);
+        let res = ghcb_msr_cpuid(&mut ops, 0x8000_001F).expect("ghcb msr cpuid ok");
+        assert_eq!(res.eax, 0xCAFE_BABE);
+        assert_eq!(ops.msr_reqs[0], encode_ghcb_msr_cpuid_req(0x8000_001F, 0));
+        assert_eq!(ops.msr_reqs[3], encode_ghcb_msr_cpuid_req(0x8000_001F, 3));
+
+        // Bad response code or reserved bits rejected.
+        let bad = GHCB_MSR_CPUID_RESP | (1u64 << 12);
+        assert_eq!(
+            decode_ghcb_msr_cpuid_resp(bad),
+            Err(SnpError::GhcbCpuidInvalidResponse { raw: bad })
+        );
     }
 }
