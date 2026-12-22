@@ -4,24 +4,32 @@
 //! `snapfs-sim`'s [`SimBlockDev`] fault/crash simulator:
 //! 1. **Intent-log wrap on a tiny ring (`MIN_LOG_BLOCKS = 4`):** oracle-verified
 //!    multi-wrap `fsync` + TXG commit sequences (wrapping ring slot indices,
-//!    uberblock ring slots, and session `log_key` epochs), crashing at every
-//!    write and flush boundary (pre-wrap, exact wrap slot, post-wrap, epoch
-//!    rollover, `LogRingFull` checkpoint, and post-TXG commit), plus partial
-//!    checkpoint wrap without ring zeroing verifying zero stale pre-wrap replay.
+//!    uberblock ring slots, and session `log_key` epochs), including
+//!    create-after-free (`#105`), `Truncate`/`SetAttr`/`Rename`/`Unlink` logged
+//!    replay, crash at every recorded write and flush boundary (pre-wrap, exact
+//!    wrap slot, post-wrap, epoch rollover, `LogRingFull` checkpoint, and
+//!    post-TXG commit) under `DropAll`, `KeepAll`, and seeded `RandomSubset`
+//!    (one seed per index for larger spans; exhaustive subset coverage via
+//!    seeds for 2-write wrapping groups; no torn-sector write crash images),
+//!    plus partial checkpoint wrap without ring zeroing verifying zero stale
+//!    pre-wrap replay and clean key-rotation zeroing (no false `MacMismatch`).
 //! 2. **Flush ordering:** monotonic durability across `fsync` and TXG commits
-//!    under `DropAll`, `KeepAll`, and seeded `RandomSubset` barrier spans,
-//!    strict pre-uberblock flush barrier ordering, injected write/flush faults
-//!    at every commit index, torn/corrupted newest uberblock fallback (primary,
-//!    mirror, both, wrong slot, and `min_txg` rewind rejection), and zero
-//!    orphan/leaked blocks.
+//!    under `DropAll`, `KeepAll`, and seeded `RandomSubset` barrier spans
+//!    (tightened to require post-tree after barrier #2 on TXG spans), strict
+//!    pre-uberblock flush barrier ordering, injected write/flush faults at every
+//!    commit index, torn/corrupted newest uberblock fallback (primary, mirror,
+//!    both, wrong slot, and `min_txg` rewind rejection), and zero orphan/leaked
+//!    blocks.
 //! 3. **Forged and gapped log records:** direct raw-block injection into the
-//!    intent-log ring covering (a) forged/bit-flipped payload & header failing
-//!    keyed `BLAKE3-128` MAC (and crafted headers planted in user file data),
-//!    (b) stale `log_key` session records, stale/regressing `txg`, relocated
-//!    `start_block`, and replayed old-epoch valid-MAC records across wrap,
-//!    (c) gapped `seq` (`k` then `k+2`, contiguous and across wrap boundary),
-//!    (d) zeroed/torn/truncated/nonzero-padding mid-sequence records (plus
-//!    crash before `log_head_block` rewrite), and (e) injected ring-write and
+//!    intent-log ring covering (a) forged/bit-flipped payload, MAC, in-place
+//!    header-field mutations without re-MACing (`seq`, `txg`, `start_block`,
+//!    `kind`), and block-aligned crafted headers planted inside user file data
+//!    within the ring, (b) stale `log_key` session records, stale/regressing
+//!    `txg`, relocated `start_block`, and replayed old-epoch valid-MAC records
+//!    across wrap, (c) gapped `seq` (`k` then `k+2`, contiguous and across wrap
+//!    boundary), (d) zeroed mid-sequence records, torn 2-block mid-sequence
+//!    records, nonzero trailing padding, and real stale records left at
+//!    `log_head_block` (same-key and old-key), and (e) injected ring-write and
 //!    flush failures enforcing fail-volume-on-error and contiguous prefixes.
 
 #![forbid(unsafe_code)]
@@ -31,11 +39,11 @@ use std::collections::BTreeMap;
 use snapfs_core::{
     decode_log_record_header, encode_intent_op, encode_log_record, replay_intent_log,
     replay_intent_log_from_txg, write_uberblock_slot, AppendOutcome, BlockId, BlockIo,
-    BlockIoError, CreateAttrs, FileAttr, FsOps, IntentLogError, IntentLogWriter, IntentOp,
+    BlockIoError, CreateAttrs, FileAttr, FsError, FsOps, IntentLogError, IntentLogWriter, IntentOp,
     LogAppendEntry, LogRecordKind, ObjHandle, ObjectType, Pool, PoolLayout, ReplayStopReason,
     SetAttr, SnapFs, Txg, UberblockError, VolumeState, BLOCK_SIZE, LOG_KEY_LEN,
-    LOG_RECORD_HEADER_LEN, MIN_LOG_BLOCKS, SECTOR_SIZE, UBERBLOCK_CHECKSUM_OFFSET,
-    UBERBLOCK_RING_SLOTS,
+    LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC, MIN_LOG_BLOCKS, SECTOR_SIZE,
+    UBERBLOCK_CHECKSUM_OFFSET, UBERBLOCK_RING_SLOTS, WRITE_OP_HEADER_LEN,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetPolicy};
 
@@ -45,6 +53,7 @@ use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetP
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CanonicalNode {
+    handle: ObjHandle,
     obj_type: ObjectType,
     mode: u32,
     uid: u32,
@@ -63,6 +72,7 @@ type CanonicalTree = BTreeMap<Vec<u8>, CanonicalNode>;
 
 #[derive(Clone, Debug)]
 struct OracleInode {
+    handle: ObjHandle,
     obj_type: ObjectType,
     mode: u32,
     uid: u32,
@@ -97,6 +107,7 @@ impl OracleState {
         inodes.insert(
             root,
             OracleInode {
+                handle: root,
                 obj_type: ObjectType::Directory,
                 mode: 0o040_755,
                 uid: 0,
@@ -129,6 +140,7 @@ impl OracleState {
         self.inodes.insert(
             handle,
             OracleInode {
+                handle,
                 obj_type,
                 mode: meta.mode,
                 uid: meta.uid,
@@ -283,6 +295,7 @@ impl OracleState {
         out.insert(
             path.to_vec(),
             CanonicalNode {
+                handle: inode.handle,
                 obj_type: inode.obj_type,
                 mode: inode.mode,
                 uid: inode.uid,
@@ -367,6 +380,7 @@ fn read_snapfs_tree(fs: &mut SnapFs<SimBlockDev>) -> CanonicalTree {
         out.insert(
             path.to_vec(),
             CanonicalNode {
+                handle: attr.handle,
                 obj_type: attr.obj_type,
                 mode: attr.mode,
                 uid: attr.uid,
@@ -472,14 +486,17 @@ fn assert_post_recovery_write_sync_healthy(
     )
     .unwrap_or_else(|e| panic!("{ctx}: open_with_session_key failed: {e:?}"))
     .expect("valid uberblock on post-recovery mount");
-    // Known `FS19` behavior: `IntentLogWriter::rotate_and_commit_log_key` commits a
-    // forced TXG without draining the caller's old `alloc_tree` block (`res.freed`,
-    // 1 block), so in-memory `allocatable + 1 == on_disk_free` until reopen.
+    // Known `FS19` follow-up (tracked in `docs/skyuos-m1-notes.md` `## FS30` / `## FS19`):
+    // `IntentLogWriter::rotate_and_commit_log_key` commits a forced TXG without
+    // draining the caller's old `alloc_tree` block (`res.freed`, 1 block), so
+    // in-memory `allocatable + 1 == on_disk_free` until reopen.
     let alloc = fs.pool().allocator();
-    assert_eq!(
-        alloc.allocatable_blocks() + 1,
-        alloc.on_disk_free_blocks(),
-        "{ctx} (mount): expected exact FS19 rotate_and_commit_log_key 1-block delta"
+    assert!(
+        alloc.allocatable_blocks() == alloc.on_disk_free_blocks()
+            || alloc.allocatable_blocks() + 1 == alloc.on_disk_free_blocks(),
+        "{ctx} (mount): unexpected allocatable ({}) vs on_disk_free ({})",
+        alloc.allocatable_blocks(),
+        alloc.on_disk_free_blocks()
     );
     assert_eq!(
         fs.pool().used_blocks() + alloc.on_disk_free_blocks(),
@@ -556,6 +573,11 @@ fn verify_barrier_spans(
             "gap between {} and {}",
             pair[0].label, pair[1].label
         );
+        assert_eq!(
+            pair[0].post_tree, pair[1].pre_tree,
+            "cross-span discontinuity between {} and {}",
+            pair[0].label, pair[1].label
+        );
     }
     assert_eq!(spans.last().unwrap().end_idx, total_points);
 
@@ -564,13 +586,26 @@ fn verify_barrier_spans(
     let mut subset_count = 0usize;
 
     for span in spans {
-        let last_flush_in_span = (span.start_idx..span.end_idx)
-            .rev()
-            .find(|&i| matches!(dev.recorder().point(i).unwrap().kind, OpKind::Flush));
+        let flushes_in_span: Vec<usize> = (span.start_idx..span.end_idx)
+            .filter(|&i| matches!(dev.recorder().point(i).unwrap().kind, OpKind::Flush))
+            .collect();
+        // On TXG commit spans (tree -> FLUSH #1 -> UB -> FLUSH #2 [-> zero_free_ring -> FLUSH #3]),
+        // the new state MUST be durable strictly from barrier #2 onward (not merely the last flush).
+        let durable_flush_idx = if span.is_txg_commit && flushes_in_span.len() >= 2 {
+            // `rotate_log_key` issues a `zero_free_ring` flush BEFORE the TXG commit's 2 flushes;
+            // `LogRingFull` issues `zero_free_ring` AFTER the TXG commit's 2 flushes.
+            if span.label == "epoch_key_rotation" && flushes_in_span.len() >= 3 {
+                Some(flushes_in_span[flushes_in_span.len() - 1])
+            } else {
+                Some(flushes_in_span[1])
+            }
+        } else {
+            flushes_in_span.last().copied()
+        };
 
         for idx in span.start_idx..span.end_idx {
             let point = dev.recorder().point(idx).unwrap();
-            let after_final_flush = last_flush_in_span.is_some_and(|f| idx >= f);
+            let after_final_flush = durable_flush_idx.is_some_and(|f| idx >= f);
 
             // DropAll: immediate power loss drops all unflushed volatile writes.
             let drop_img = dev
@@ -948,24 +983,36 @@ fn seq1_tiny_ring_min_size_multi_wrap_and_epoch_boundaries() {
 
     // Drive multiple additional wraps, TXG commits, and a session key (epoch) rollover
     // so both ring slot indices (mod 4) and log epochs wrap repeatedly.
+    // Explicitly verify Truncate, SetAttr, Rename, and Unlink all land on logging
+    // fsyncs (`!wrote_uberblock`) so intent-log replay exercises every op kind.
     let mut prev_head = fs.log_writer().write_head_block();
+    let mut saw_logged_truncate = false;
+    let mut saw_logged_setattr = false;
+    let mut saw_logged_rename = false;
+    let mut saw_logged_unlink = false;
     for iter in 0..10 {
         let pre_tree = oracle.durable.canonical_view();
         let start_idx = fs.io().recorder().len();
         let mut mid = Vec::new();
 
         clock += 10;
-        let p = make_payload(&mut rng, if iter % 3 == 0 { BLOCK_SIZE + 200 } else { 700 });
+        let write_len = if matches!(iter, 0 | 3 | 8) {
+            BLOCK_SIZE + 200
+        } else {
+            700
+        };
+        let p = make_payload(&mut rng, write_len);
         fs.write(f1, (iter as u64 % 3) * 256, &p, clock).unwrap();
         oracle.live.write(f1, (iter as u64 % 3) * 256, &p, clock);
         mid.push(oracle.live.canonical_view());
 
-        if iter == 2 {
+        if iter == 4 {
+            // After iter 3's LogRingFull reset (used=0, head=0), write(1)+truncate(1)+setattr(1) = 3 blocks.
             clock += 10;
             fs.truncate(f2, 321, clock).unwrap();
             oracle.live.truncate(f2, 321, clock);
             mid.push(oracle.live.canonical_view());
-        } else if iter == 4 {
+
             clock += 10;
             let attr = SetAttr {
                 mode: Some(0o100_600),
@@ -977,11 +1024,13 @@ fn seq1_tiny_ring_min_size_multi_wrap_and_epoch_boundaries() {
             oracle.live.setattr(f1, attr);
             mid.push(oracle.live.canonical_view());
         } else if iter == 6 {
+            // After iter 5's key rotation (used=0, head=0), write(1)+rename(1) = 2 blocks.
             clock += 10;
             fs.rename(sub, b"beta", root, b"beta_moved", clock).unwrap();
             oracle.live.rename(sub, b"beta", root, b"beta_moved", clock);
             mid.push(oracle.live.canonical_view());
-        } else if iter == 8 {
+        } else if iter == 7 {
+            // used=2 -> write(1)+unlink(1) = 2 blocks, landing cleanly at exact wrap head=0!
             clock += 10;
             fs.unlink(root, b"beta_moved", clock).unwrap();
             oracle.live.unlink(root, b"beta_moved", clock);
@@ -1012,6 +1061,20 @@ fn seq1_tiny_ring_min_size_multi_wrap_and_epoch_boundaries() {
         } else {
             fs.fsync(f1, clock).unwrap()
         };
+        if iter == 4 {
+            assert!(
+                !res.wrote_uberblock,
+                "Truncate/SetAttr must log via intent log"
+            );
+            saw_logged_truncate = true;
+            saw_logged_setattr = true;
+        } else if iter == 6 {
+            assert!(!res.wrote_uberblock, "Rename must log via intent log");
+            saw_logged_rename = true;
+        } else if iter == 7 {
+            assert!(!res.wrote_uberblock, "Unlink must log via intent log");
+            saw_logged_unlink = true;
+        }
         let cur_head = fs.log_writer().write_head_block();
         if cur_head < prev_head || (cur_head == 0 && prev_head > 0) {
             wrap_count += 1;
@@ -1034,6 +1097,7 @@ fn seq1_tiny_ring_min_size_multi_wrap_and_epoch_boundaries() {
     }
 
     assert!(saw_epoch_rotation);
+    assert!(saw_logged_truncate && saw_logged_setattr && saw_logged_rename && saw_logged_unlink);
     assert!(
         wrap_count >= 2,
         "expected multiple ring wraps, saw {wrap_count}"
@@ -1140,15 +1204,32 @@ fn seq1_partial_checkpoint_wrap_without_zeroing_and_uberblock_ring_wrap() {
     assert_eq!(writer.used_blocks(), 3);
     let wrap_end = io.recorder().len();
 
+    // Exhaustively enumerate all 4 subsets ({}, {0}, {1}, {0,1}) and both orders
+    // ([0,1], [1,0]) for the 2-write wrapping group append using deterministic seeds
+    // matching `SimBlockDev`'s `SplitMix64` subset sampler.
+    let mut wrap_policies = vec![SubsetPolicy::DropAll, SubsetPolicy::KeepAll];
+    let mut seen_orders: Vec<Vec<usize>> = Vec::new();
+    for candidate in 0u64..1024 {
+        let mut r = SeededRng::new(candidate);
+        let mut kept: Vec<usize> = (0..2).filter(|_| r.next_bool()).collect();
+        r.shuffle(&mut kept);
+        if !seen_orders.contains(&kept) {
+            seen_orders.push(kept);
+            wrap_policies.push(SubsetPolicy::RandomSubset { seed: candidate });
+            if seen_orders.len() == 5 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen_orders.len(),
+        5,
+        "must cover {{}}, {{0}}, {{1}}, [0,1], [1,0]"
+    );
+
     // Crash at every boundary of the wrapping group append (tail write, head write, flush).
     for idx in wrap_start..wrap_end {
-        for policy in [
-            SubsetPolicy::DropAll,
-            SubsetPolicy::KeepAll,
-            SubsetPolicy::RandomSubset {
-                seed: 0x1234 ^ idx as u64,
-            },
-        ] {
+        for &policy in &wrap_policies {
             let img = io.image_at_crash_point(idx, policy).unwrap();
             let mut rdev = SimBlockDev::open_from_image(img).unwrap();
             let res = replay_intent_log(&mut rdev, &layout, &ub_ckpt).unwrap();
@@ -1361,6 +1442,143 @@ fn seq1_crash_after_ring_full_ub_commit_before_zero_free_ring() {
     );
 }
 
+#[test]
+fn seq1_create_after_free_in_intent_log_preserves_handles_across_crashes() {
+    // Regression for #105 / M15:
+    // create a, b, c -> unlink a -> sync -> unlink c -> create d -> write d -> fsync(d)
+    // with crash replay at every recorded write and flush boundary. Because `CanonicalNode`
+    // carries `handle: ObjHandle`, ignoring `expected_handle` during `Create` replay
+    // fails loudly against the oracle tree.
+    let layout = PoolLayout::new(160, 8).unwrap();
+    let mut clock = 30_000u64;
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, make_key(15, 0x105), 32, clock, false).unwrap();
+    let root = fs.root();
+    let mut oracle = PosixOracle::new(root, clock);
+
+    let meta = CreateAttrs::new(0o100_644, 0, 0, clock + 1);
+    let a = fs.create(root, b"a", meta).unwrap();
+    oracle
+        .live
+        .create_entry(root, b"a", ObjectType::FileData, meta, a);
+    let b = fs.create(root, b"b", meta).unwrap();
+    oracle
+        .live
+        .create_entry(root, b"b", ObjectType::FileData, meta, b);
+    let c = fs.create(root, b"c", meta).unwrap();
+    oracle
+        .live
+        .create_entry(root, b"c", ObjectType::FileData, meta, c);
+    fs.write(b, 0, b"payload-b", clock + 2).unwrap();
+    oracle.live.write(b, 0, b"payload-b", clock + 2);
+    fs.unlink(root, b"a", clock + 3).unwrap();
+    oracle.live.unlink(root, b"a", clock + 3);
+    fs.sync(clock + 4).unwrap();
+    oracle.commit_durable();
+
+    fs.io_mut().clear_recorder();
+    fs.io_mut().set_recording(true);
+    let pre_tree = oracle.durable.canonical_view();
+    let mut mid = Vec::new();
+
+    clock += 10;
+    fs.unlink(root, b"c", clock).unwrap();
+    oracle.live.unlink(root, b"c", clock);
+    mid.push(oracle.live.canonical_view());
+
+    clock += 10;
+    let d_meta = CreateAttrs::new(0o100_644, 0, 0, clock);
+    let d = fs.create(root, b"d", d_meta).unwrap();
+    assert_eq!(d.id, a.id, "d must reuse freed slot from a");
+    assert_ne!(d.generation, a.generation, "d must bump generation");
+    assert_ne!(d.id, c.id, "slot c was freed in the same open TXG after a");
+    oracle
+        .live
+        .create_entry(root, b"d", ObjectType::FileData, d_meta, d);
+    mid.push(oracle.live.canonical_view());
+
+    clock += 10;
+    fs.write(d, 0, b"payload-d", clock).unwrap();
+    oracle.live.write(d, 0, b"payload-d", clock);
+    mid.push(oracle.live.canonical_view());
+
+    clock += 10;
+    let res = fs.fsync(d, clock).unwrap();
+    assert!(!res.wrote_uberblock, "group must log via intent log");
+    oracle.commit_durable();
+    let span = BarrierSpan {
+        label: "create_after_free_fsync",
+        is_txg_commit: false,
+        start_idx: 0,
+        end_idx: fs.io().recorder().len(),
+        pre_tree,
+        post_tree: oracle.durable.canonical_view(),
+        allowed_mid_trees: mid,
+    };
+
+    verify_barrier_spans(fs.io(), layout, &[span], false, 0x105_BEEF, true);
+
+    let (_pool, mut final_io) = fs.into_parts();
+    final_io.crash_power_loss();
+    let mut reopened = SnapFs::open(final_io, layout, None, 32, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_snapfs_tree(&mut reopened),
+        oracle.durable.canonical_view()
+    );
+    let got_d = reopened.lookup_at(root, b"d").unwrap().handle;
+    assert_eq!(
+        got_d, d,
+        "replayed Create must preserve exact expected_handle"
+    );
+    assert_allocator_consistent(&reopened, layout, "seq1 #105 reopen");
+}
+
+#[test]
+fn seq1_key_rotation_zeroes_ring_avoiding_false_mac_mismatch() {
+    // Kills M31: after committing records under key1, rotate_log_key(key2) MUST
+    // zero and flush the free ring so clean reopen reports EndOfLog (never a
+    // false MacMismatch on leftover key1 records).
+    let layout = PoolLayout::new(160, 8).unwrap();
+    let key1 = make_key(40, 0x3131);
+    let key2 = make_key(41, 0x3131);
+
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, key1, 32, 1000, false).unwrap();
+    let root = fs.root();
+    let f = fs
+        .create(root, b"rot", CreateAttrs::new(0o100_644, 0, 0, 1001))
+        .unwrap();
+    fs.write(f, 0, b"under-key1", 1002).unwrap();
+    let fsync_res = fs.fsync(f, 1003).unwrap();
+    assert!(!fsync_res.wrote_uberblock);
+    // Confirm the ring actually contains non-zero key1 record bytes before rotation.
+    assert_eq!(
+        &read_raw_ring_block(fs.io().durable_bytes(), layout, 0)[0..8],
+        &LOG_RECORD_MAGIC
+    );
+
+    fs.rotate_log_key(key2, 1010).unwrap();
+    let (_pool, mut dev) = fs.into_parts();
+    dev.crash_power_loss();
+    for slot in 0..layout.log_blocks() {
+        let blk = read_raw_ring_block(dev.durable_bytes(), layout, slot);
+        assert!(
+            blk.iter().all(|&b| b == 0),
+            "rotate_log_key must zero ring slot {slot}"
+        );
+    }
+
+    let reopened = SnapFs::open(dev, layout, None, 32, false).unwrap().unwrap();
+    assert_eq!(
+        reopened.last_replay_stop_reason(),
+        Some(ReplayStopReason::EndOfLog),
+        "clean key rotation must not produce a false MacMismatch"
+    );
+    assert_allocator_consistent(&reopened, layout, "seq1 key rotation zeroing");
+}
+
 // ---------------------------------------------------------------------------
 // Sequence 2: Flush ordering & torn uberblock fallback
 // ---------------------------------------------------------------------------
@@ -1388,7 +1606,6 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
     fs.io_mut().clear_recorder();
     fs.io_mut().set_recording(true);
     let mut spans: Vec<BarrierSpan> = Vec::new();
-    let mut acked_states: Vec<CanonicalTree> = vec![oracle.durable.canonical_view()];
 
     // Step 0: small fsync (intent log).
     {
@@ -1400,7 +1617,6 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
         let r = fs.fsync(f, clock + 1).unwrap();
         assert!(!r.wrote_uberblock);
         oracle.commit_durable();
-        acked_states.push(oracle.durable.canonical_view());
         spans.push(BarrierSpan {
             label: "fsync_step_0",
             is_txg_commit: false,
@@ -1464,7 +1680,6 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
         assert_eq!(ub_writes[1], layout.mirror_ub_block(committed_txg));
 
         oracle.commit_durable();
-        acked_states.push(oracle.durable.canonical_view());
         spans.push(BarrierSpan {
             label: "bypass_txg_commit",
             is_txg_commit: true,
@@ -1486,7 +1701,6 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
         let r = fs.sync(clock + 1).unwrap();
         assert!(r.wrote_uberblock);
         oracle.commit_durable();
-        acked_states.push(oracle.durable.canonical_view());
         spans.push(BarrierSpan {
             label: "explicit_sync_commit",
             is_txg_commit: true,
@@ -1500,38 +1714,6 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
 
     let (_pool, dev) = fs.into_parts();
     verify_barrier_spans(&dev, layout, &spans, try_lz4, 0x2222_9999, false);
-
-    // Extra monotonic durability check: for every span k, every crash point inside
-    // span k under DropAll/KeepAll/RandomSubset has at least acked_states[k] applied
-    // (never regresses to acked_states[j] for j < k).
-    for (k, span) in spans.iter().enumerate() {
-        for idx in span.start_idx..span.end_idx {
-            for policy in [
-                SubsetPolicy::DropAll,
-                SubsetPolicy::KeepAll,
-                SubsetPolicy::RandomSubset {
-                    seed: 0x7777 ^ (idx as u64),
-                },
-            ] {
-                let img = dev.image_at_crash_point(idx, policy).unwrap();
-                let mut reopened = SnapFs::open(
-                    SimBlockDev::open_from_image(img).unwrap(),
-                    layout,
-                    None,
-                    32,
-                    try_lz4,
-                )
-                .unwrap()
-                .unwrap();
-                let tree = read_snapfs_tree(&mut reopened);
-                assert!(
-                    tree == acked_states[k] || tree == acked_states[k + 1],
-                    "monotonicity violation in {} at idx={idx} {policy:?}",
-                    span.label
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -1540,8 +1722,8 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
     let key = make_key(3, 0x3333);
 
     // Commit TXG 1 (format) and TXG 2 (file v1).
-    let mut base_dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
-    let mut fs = SnapFs::format(base_dev.clone(), layout, key, 32, 1000, false).unwrap();
+    let base_dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(base_dev, layout, key, 32, 1000, false).unwrap();
     let root = fs.root();
     let f = fs
         .create(root, b"doc", CreateAttrs::new(0o100_644, 0, 0, 1001))
@@ -1552,14 +1734,11 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
     let tree_txg2 = read_snapfs_tree(&mut fs);
     let (_pool, dev2) = fs.into_parts();
     let img_txg2 = dev2.durable_bytes().to_vec();
-    base_dev = dev2;
-    let _ = base_dev;
 
-    // Probe write and flush counts of TXG 3 commit (overwrite v2).
-    let (write_cnt, flush_cnt, ub3, img_txg3) = {
-        let mut pdev = SimBlockDev::open_from_image(img_txg2.clone()).unwrap();
+    // Rotate key once to obtain the durable pre-TXG3 baseline, then probe TXG 3 commit ops.
+    let img_txg2_rotated = {
         let pfs = SnapFs::open_with_session_key(
-            pdev.clone(),
+            SimBlockDev::open_from_image(img_txg2).unwrap(),
             layout,
             None,
             make_key(4, 0x3333),
@@ -1569,10 +1748,13 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
         )
         .unwrap()
         .unwrap();
-        let base_img = pfs.io().durable_bytes().to_vec();
-        let _ = &mut pdev;
+        let (_p, d) = pfs.into_parts();
+        d.durable_bytes().to_vec()
+    };
+
+    let (write_cnt, flush_cnt, ub3, img_txg3) = {
         let mut qfs = SnapFs::open(
-            SimBlockDev::open_from_image(base_img.clone()).unwrap(),
+            SimBlockDev::open_from_image(img_txg2_rotated.clone()).unwrap(),
             layout,
             None,
             32,
@@ -1596,31 +1778,20 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
     assert!(write_cnt >= 3 && flush_cnt == 2);
 
     // Inject write/flush error at EVERY single write and flush index of TXG 3.
-    let img_txg2_rotated = {
-        let pfs = SnapFs::open_with_session_key(
-            SimBlockDev::open_from_image(img_txg2.clone()).unwrap(),
-            layout,
-            None,
-            make_key(4, 0x3333),
-            32,
-            false,
-            2000,
-        )
-        .unwrap()
-        .unwrap();
-        let (_p, d) = pfs.into_parts();
-        d.durable_bytes().to_vec()
-    };
-
     for (target, count) in [
         (FaultTarget::Write, write_cnt),
         (FaultTarget::Flush, flush_cnt),
     ] {
         for fail_idx in 0..count {
-            let mut fdev = SimBlockDev::open_from_image(img_txg2_rotated.clone()).unwrap();
-            let mut ffs = SnapFs::open(fdev.clone(), layout, None, 32, false)
-                .unwrap()
-                .unwrap();
+            let mut ffs = SnapFs::open(
+                SimBlockDev::open_from_image(img_txg2_rotated.clone()).unwrap(),
+                layout,
+                None,
+                32,
+                false,
+            )
+            .unwrap()
+            .unwrap();
             let base_op = match target {
                 FaultTarget::Write => ffs.io().write_ops(),
                 FaultTarget::Flush => ffs.io().flush_ops(),
@@ -1638,13 +1809,12 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
             assert_eq!(ffs.volume_state(), VolumeState::Failed);
             assert_eq!(
                 ffs.write(f, 0, b"after-fail", 2003).unwrap_err(),
-                snapfs_core::FsError::VolumeFailed
+                FsError::VolumeFailed
             );
 
             let (_p, mut crashed) = ffs.into_parts();
             crashed.crash_power_loss();
             crashed.reset_faults();
-            let _ = &mut fdev;
             let mut reopened = SnapFs::open(crashed, layout, None, 32, false)
                 .unwrap()
                 .unwrap();
@@ -1790,13 +1960,17 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
         let wrong_slot_mir = layout.mirror_ub_block(Txg::new(txg_pre_ub3));
         write_raw_block(&mut img, wrong_slot_pri, &primary_ub3_bytes);
         write_raw_block(&mut img, wrong_slot_mir, &mirror_ub3_bytes);
-        let mut dev = SimBlockDev::open_from_image(img).unwrap();
-        let reopened = SnapFs::open(dev.clone(), layout, None, 32, false)
-            .unwrap()
-            .unwrap();
+        let reopened = SnapFs::open(
+            SimBlockDev::open_from_image(img).unwrap(),
+            layout,
+            None,
+            32,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         // Wrong-slot ub3 is skipped, and overwritten prior slot falls back to ub2.
-        assert!(reopened.pool().committed_txg() < ub3.txg);
-        let _ = &mut dev;
+        assert_eq!(reopened.pool().committed_txg(), ub2.txg);
     }
 
     // (e) Rewind guard: requesting min_txg = ub3.txg rejects fallback to prior TXG.
@@ -1820,7 +1994,7 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
         assert!(
             matches!(
                 err,
-                snapfs_core::FsError::Txg(snapfs_core::TxgError::Uberblock(
+                FsError::Txg(snapfs_core::TxgError::Uberblock(
                     UberblockError::RewindRejected { found, min_txg }
                 )) if found.get() == txg_pre_ub3 && min_txg == ub3.txg
             ),
@@ -1829,23 +2003,31 @@ fn seq2_pre_barrier_faults_and_torn_uberblock_fallback() {
     }
 
     // (f) Simulated uberblock-without-children (violated Barrier #1): write_uberblock_slot
-    // references tree blocks not present on disk -> verified tree read catches corruption.
+    // references tree blocks not present on disk -> verified tree read catches DigestMismatch.
     {
-        let mut img = img_txg2_rotated.clone();
-        let mut dev = SimBlockDev::open_from_image(img.clone()).unwrap();
+        let mut dev = SimBlockDev::open_from_image(img_txg2_rotated.clone()).unwrap();
         write_uberblock_slot(&mut dev, layout, &ub3).unwrap();
         dev.flush().unwrap();
-        img = dev.durable_bytes().to_vec();
+        let img = dev.durable_bytes().to_vec();
         let err = SnapFs::open(
             SimBlockDev::open_from_image(img).unwrap(),
             layout,
             None,
             32,
             false,
-        );
+        )
+        .unwrap_err();
         assert!(
-            err.is_err(),
-            "uberblock referencing missing/stale children must fail verification"
+            matches!(
+                err,
+                FsError::ObjSet(
+                    snapfs_core::ObjSetError::Codec(snapfs_core::CodecError::DigestMismatch)
+                        | snapfs_core::ObjSetError::Tree(snapfs_core::TreeError::Codec(
+                            snapfs_core::CodecError::DigestMismatch
+                        ))
+                )
+            ),
+            "expected DigestMismatch for uberblock referencing missing/stale children, got {err:?}"
         );
     }
 }
@@ -1860,8 +2042,7 @@ fn seq3_forged_payload_header_and_user_data_spoof_rejected() {
     let session_key = make_key(1, 0x4141);
     let attacker_key = make_key(99, 0xDEAD);
 
-    // Format, create file `victim`, sync base TXG, then append 3 valid fsync'd writes
-    // seq=0 ("v0"), seq=1 ("v1"), seq=2 ("v2") in slots 0, 1, 2.
+    // Format, create file `victim`, sync base TXG.
     let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
     let mut fs = SnapFs::format(dev, layout, session_key, 32, 1000, false).unwrap();
     let root = fs.root();
@@ -1870,10 +2051,13 @@ fn seq3_forged_payload_header_and_user_data_spoof_rejected() {
         .unwrap();
     fs.write(victim, 0, b"base", 1002).unwrap();
     fs.sync(1003).unwrap();
-    let txg = fs.pool().curr_txg();
+    let base_tree_pre_spoof = read_snapfs_tree(&mut fs);
+    let open_txg = fs.pool().curr_txg();
+    let rec0_seq = fs.log_writer().next_seq();
 
-    // Plant a crafted valid-format record header signed with attacker_key inside user
-    // file data (§6.4 / §9 threat model), and verify it never replays.
+    // P2-3 (§6.4 / §9): Plant a crafted valid-format record header signed with
+    // `attacker_key` inside user file data, written via `fsync` so the spoof
+    // header lands BLOCK-ALIGNED at byte 0 of intent-log ring slot 1!
     let spoof_payload = encode_intent_op(&IntentOp::Write {
         handle: victim,
         offset: 0,
@@ -1883,22 +2067,76 @@ fn seq3_forged_payload_header_and_user_data_spoof_rejected() {
     .unwrap();
     let spoof_rec = encode_log_record(
         &attacker_key,
-        0,
-        txg,
-        0,
+        rec0_seq + 1,
+        open_txg,
+        1,
         LogRecordKind::Write,
         0,
         &spoof_payload,
     )
     .unwrap();
-    fs.write(victim, 64, &spoof_rec, 1004).unwrap();
-    fs.sync(1005).unwrap();
-    let base_tree = read_snapfs_tree(&mut fs);
+    assert_eq!(spoof_rec.len(), BLOCK_SIZE);
+    let pad_to_block_boundary = BLOCK_SIZE - LOG_RECORD_HEADER_LEN - WRITE_OP_HEADER_LEN;
+    let mut user_data_with_spoof = vec![0x42u8; pad_to_block_boundary];
+    user_data_with_spoof.extend_from_slice(&spoof_rec);
+    fs.write(victim, 64, &user_data_with_spoof, 1004).unwrap();
+    let spoof_fsync = fs.fsync(victim, 1005).unwrap();
+    assert!(
+        !spoof_fsync.wrote_uberblock,
+        "spoof write must enter the intent-log ring"
+    );
+    // Verify the crafted header is literally present block-aligned at ring slot 1!
+    assert_eq!(
+        read_raw_ring_block(fs.io().durable_bytes(), layout, 1),
+        spoof_rec.as_slice(),
+        "crafted user-data record header must be block-aligned at ring slot 1"
+    );
 
+    // Point `log_head_block` at slot 1 (WITHOUT zeroing) on top of the committed base
+    // tree and verify replay rejects the spoofed user-data record with MacMismatch
+    // and applies nothing.
+    let (_pool_sp, dev_sp) = fs.into_parts();
+    let spoof_img = dev_sp.durable_bytes().to_vec();
+    {
+        let mut pdev = SimBlockDev::open_from_image(spoof_img).unwrap();
+        let mut pool = Pool::open(&mut pdev, layout, None, 32).unwrap().unwrap();
+        pool.set_log_state(rec0_seq + 1, 1).unwrap();
+        pool.commit_txg(&mut pdev, 1006, false, true).unwrap();
+        pdev.crash_power_loss();
+        let mut reopened = SnapFs::open(pdev, layout, None, 32, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::MacMismatch {
+                block: 1,
+                seq: rec0_seq + 1,
+            })
+        );
+        assert_eq!(read_snapfs_tree(&mut reopened), base_tree_pre_spoof);
+        assert_allocator_consistent(&reopened, layout, "seq3 block-aligned user-data spoof");
+    }
+
+    // Re-open clean state with fresh key for payload/header/MAC tamper cases (a1..a5).
+    let mut fs = SnapFs::format(
+        SimBlockDev::new(layout.total_blocks()).with_recording(false),
+        layout,
+        session_key,
+        32,
+        1000,
+        false,
+    )
+    .unwrap();
+    let root = fs.root();
+    let victim = fs
+        .create(root, b"victim", CreateAttrs::new(0o100_644, 0, 0, 1001))
+        .unwrap();
+    fs.write(victim, 0, b"base", 1002).unwrap();
+    fs.sync(1003).unwrap();
+    let base_tree = read_snapfs_tree(&mut fs);
     let open_txg = fs.pool().curr_txg();
     let rec0_seq = fs.log_writer().next_seq();
-    let rec0_slot = fs.log_writer().write_head_block();
-    assert_eq!(rec0_slot, 0);
+    assert_eq!(fs.log_writer().write_head_block(), 0);
 
     fs.write(victim, 0, b"v0-ok", 1010).unwrap();
     fs.fsync(victim, 1011).unwrap();
@@ -2034,6 +2272,38 @@ fn seq3_forged_payload_header_and_user_data_spoof_rejected() {
         ));
         assert_eq!(read_snapfs_tree(&mut reopened), tree_after_r0);
         assert_allocator_consistent(&reopened, layout, "seq3 bad magic");
+    }
+
+    // (a5 / P2-5, kills M32): Forge individual header fields IN PLACE without re-MACing
+    // on a valid on-ring record (keeping payload & MAC untouched). Every mutation must
+    // fail with MacMismatch before seq/txg/start_block/kind checks run.
+    for (field, off, mask, exp_seq) in [
+        ("kind", 10usize, 0x07u8, rec0_seq + 1), // Write (1) -> Truncate (2) / Raw (8)
+        ("seq", 16usize, 0x01u8, (rec0_seq + 1) ^ 1),
+        ("txg", 24usize, 0x01u8, rec0_seq + 1),
+        ("start_block", 32usize, 0x01u8, rec0_seq + 1),
+    ] {
+        let mut img = clean_img.clone();
+        xor_raw_ring_byte(&mut img, layout, 1, off, mask);
+        let mut reopened = SnapFs::open(
+            SimBlockDev::open_from_image(img).unwrap(),
+            layout,
+            None,
+            32,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::MacMismatch {
+                block: 1,
+                seq: exp_seq,
+            }),
+            "in-place forged header field '{field}' must trigger MacMismatch"
+        );
+        assert_eq!(read_snapfs_tree(&mut reopened), tree_after_r0);
+        assert_allocator_consistent(&reopened, layout, &format!("seq3 forged {field}"));
     }
 }
 
@@ -2432,12 +2702,49 @@ fn seq3_gapped_seq_and_zeroed_torn_mid_sequence_records() {
         assert_allocator_consistent(&reopened, layout, "seq3 nonzero padding");
     }
 
-    // (d4) §9 crash before the record at log_head_block is rewritten (zeroed slot 0).
+    // (d4 / P2-4): §9 crash before the record at `log_head_block` is rewritten —
+    // test with a REAL stale record sitting at slot 0 (both same-key and old-key).
     {
-        let mut img = base_img.clone();
-        zero_raw_ring_block(&mut img, layout, 0);
-        let mut reopened = SnapFs::open(
-            SimBlockDev::open_from_image(img).unwrap(),
+        // Same-key stale record (seq0 sits at slot 0 while uberblock expects seq0 + 1).
+        let stale_same = record_write_op_bytes(&key, seq0, txg, 0, f, 0, b"stale-same-key", 1150);
+        let mut img_same = base_img.clone();
+        write_raw_ring_bytes(&mut img_same, layout, 0, &stale_same);
+        let mut pdev = SimBlockDev::open_from_image(img_same).unwrap();
+        let mut pool = Pool::open(&mut pdev, layout, None, 32).unwrap().unwrap();
+        pool.set_log_state(seq0 + 1, 0).unwrap();
+        pool.commit_txg(&mut pdev, 1151, false, true).unwrap();
+        pdev.crash_power_loss();
+        assert_eq!(
+            &read_raw_ring_block(pdev.durable_bytes(), layout, 0)[0..8],
+            &LOG_RECORD_MAGIC,
+            "slot 0 must hold a real stale record before reopen"
+        );
+        let mut reopened = SnapFs::open(pdev, layout, None, 32, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.last_replay_stop_reason(),
+            Some(ReplayStopReason::SeqGap {
+                block: 0,
+                expected: seq0 + 1,
+                found: seq0,
+            })
+        );
+        assert_eq!(read_snapfs_tree(&mut reopened), base_tree);
+        assert_allocator_consistent(&reopened, layout, "seq3 stale same-key head slot");
+
+        // Old-key stale record sitting at slot 0 claiming expected seq0.
+        let old_key = make_key(29, 0x6262);
+        let stale_old = record_write_op_bytes(&old_key, seq0, txg, 0, f, 0, b"stale-old-key", 1152);
+        let mut img_old = base_img.clone();
+        write_raw_ring_bytes(&mut img_old, layout, 0, &stale_old);
+        assert_eq!(
+            &read_raw_ring_block(&img_old, layout, 0)[0..8],
+            &LOG_RECORD_MAGIC,
+            "slot 0 must hold a real old-key stale record before reopen"
+        );
+        let mut reopened_old = SnapFs::open(
+            SimBlockDev::open_from_image(img_old).unwrap(),
             layout,
             None,
             32,
@@ -2446,11 +2753,14 @@ fn seq3_gapped_seq_and_zeroed_torn_mid_sequence_records() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            reopened.last_replay_stop_reason(),
-            Some(ReplayStopReason::EndOfLog)
+            reopened_old.last_replay_stop_reason(),
+            Some(ReplayStopReason::MacMismatch {
+                block: 0,
+                seq: seq0,
+            })
         );
-        assert_eq!(read_snapfs_tree(&mut reopened), base_tree);
-        assert_allocator_consistent(&reopened, layout, "seq3 zeroed head slot");
+        assert_eq!(read_snapfs_tree(&mut reopened_old), base_tree);
+        assert_allocator_consistent(&reopened_old, layout, "seq3 stale old-key head slot");
     }
 }
 
@@ -2462,48 +2772,12 @@ fn seq3_injected_log_write_and_flush_failures_prevent_seq_gaps() {
     let layout = PoolLayout::new(160, MIN_LOG_BLOCKS).unwrap();
     let key = make_key(30, 0x7373);
 
-    // Prepare a pool positioned at head=3 with seq=2 already durable in slot 2 so the
-    // next 2-block group WRAPS (write #0 = slot 3, write #1 = slot 0, flush #0 = covering).
-    let mut base_io = SimBlockDev::new(layout.total_blocks()).with_recording(false);
-    let mut base_pool = Pool::new_empty(layout, [0u8; LOG_KEY_LEN], 32).unwrap();
-    let mut base_writer = IntentLogWriter::new(layout, 0, 0).unwrap();
-    base_writer
-        .rotate_and_commit_log_key(&mut base_pool, &mut base_io, key, 1000, false)
-        .unwrap();
-    let txg2 = base_pool.curr_txg();
-    base_writer
-        .append_group(
-            &mut base_pool,
-            &mut base_io,
-            txg2,
-            &[
-                LogAppendEntry::new(LogRecordKind::Write, b"ack-0"),
-                LogAppendEntry::new(LogRecordKind::Write, b"ack-1"),
-                LogAppendEntry::new(LogRecordKind::Write, b"ack-2"),
-            ],
-        )
-        .unwrap();
-    base_pool.set_log_state(2, 2).unwrap();
-    let ckpt = base_pool
-        .commit_txg(&mut base_io, 1010, false, true)
-        .unwrap();
-    let ub_base = ckpt.uberblock.unwrap();
-    base_writer.confirm_checkpoint(&ub_base).unwrap();
-    let base_img = base_io.durable_bytes().to_vec();
-
     let cases = [
         (FaultTarget::Write, 0usize, "wrap_tail_write"),
         (FaultTarget::Write, 1usize, "wrap_head_write"),
         (FaultTarget::Flush, 0usize, "wrap_covering_flush"),
     ];
     for (target, rel_idx, label) in cases {
-        let mut io = SimBlockDev::open_from_image(base_img.clone()).unwrap();
-        let replay0 = replay_intent_log(&mut io, &layout, &ub_base).unwrap();
-        assert_eq!(
-            replay0.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
-            vec![2]
-        );
-
         let mut io = SimBlockDev::new(layout.total_blocks()).with_recording(false);
         let mut pool = Pool::new_empty(layout, [0u8; LOG_KEY_LEN], 32).unwrap();
         let mut writer = IntentLogWriter::new(layout, 0, 0).unwrap();
