@@ -229,7 +229,34 @@ _Pending._
 
 ## IO41
 
-_Pending._
+- Branch: `gemini/IO41-model-check-sleep`
+- Scope:
+  - `crates/partition0-io/tests/sleep_model_check.rs`: Standalone `#![forbid(unsafe_code)]`, zero-external-dependency verification suite (zero `Cargo.toml` / `Cargo.lock` / production-code edits) organized in three layers (design §7.1, §9):
+    1. **Direct production-code bounded injection-point enumeration** (store-buffered `UntypedSliceOps` / `PollSleepOps` wrappers with adversary injection at each callback/DMA boundary + exact op-order conformance checks):
+       - `WorkerPoller::transition_to_sleep_with_ops` (`default wake_pending() == false` matching `FramePollBackend`, buffering `avail_event` and `poll_active` until `fence_seq_cst()`, with `EnumWorkerOps::arm_avail_event` wrapping `DeviceSplitRing::write_avail_event`) across all 100 `(inj_a0, inj_a1)` callback schedules over two real `DeviceSplitRing`s + real `SplitRing::push_avail_and_should_notify` + `notify_worker_if_sleeping`, plus direct Step 1 `EventsPending` check: 0 lost doorbells, `take_pending_events` called strictly once, exact 9-op clean-sleep log conformance.
+       - `SplitRing::recheck_used_event_before_halt` (buffering `avail.used_event` until `fence_seq_cst()`) against real `DeviceSplitRing::complete_used_and_notify` (running over the raw backing arena; `should_notify_used`'s fence is covered by `partition0-io` lib unit tests) at every DMA op boundary: 0 lost completions, exact 3-op conformance (`StoreU16Release` -> `FenceSeqCst` -> `LoadU16Acquire`).
+       - `SplitRing::push_avail_and_should_notify` (buffering `avail.idx` until `fence_seq_cst()`) against worker `arm_avail_event` + fence + `has_pending_avail` at every DMA op boundary: 0 lost doorbells (asserted before op-order check), confirmed `avail.idx` store -> `FenceSeqCst` -> `avail_event` load order.
+       - **Full `u16` `need_event` equivalence:** sweeps all `65,536` `event_idx` values across 9 representative `(old, new)` pairs (including wrap `0xFFFF -> 0x0000`) confirming `partition0_io::need_event` and `virtio_guest::need_event` match identically (with reversed argument order).
+    2. **Exhaustive explicit-state BFS models** (canonical deduplication + cycle handling + negative mutants asserting exact expected violation prefixes `LOST DOORBELL:` / `LOST COMPLETION:` / `LOST PURE DOORBELL:` / `BIDIR LOST DOORBELL` / `BIDIR LOST COMPLETION`; exact state counts pinned by assertions):
+       - `2W × 4A` sleep protocol (`W0`: `A0, A1`; `W1`: `A2, A3`, per-worker `pending_events`, explicit shared `routing_table: [u8; 4]`, SC, wrap `0xFFFF -> 0x0000`, stale `avail_event = 0x0004`, re-looping): **48,816 states**, **157,086 transitions**, 2 terminals — 0 lost doorbells, 0 deadlocks.
+       - `1W × 2A` store-buffered sleep (`PSO`-sound over-approximation of x86-TSO; worker `Fence` flushes only worker buffers, never the notifier's `pending_events_buf`): `[1, 1]` both active **9,492 states / 32,674 transitions**; `[2, 0]` two-cycle wrap **1,771 / 4,827** — 0 lost doorbells, 0 deadlocks.
+       - Per-queue `2Q` `used_event` mirror matching production `SplitRing::recheck_used_event_before_halt` (`arm_used_event(q)` -> `fence_seq_cst` -> `load used.idx(q)` per queue, no `take_pending` inside the helper; caller checks `pending_events` atomically in `PollOrHalt`): **1,386 states / 3,679 transitions** — 0 lost completions, 0 deadlocks.
+       - Pure `DmaNotify` ↔ `PollOrHalt` store-buffered model (non-ring events such as `EV_SNAP_DOORBELL` / `wake_pending()`): **0 lost doorbells**; catches `MissingDmaNotifyFence`, `MissingWorkerFence`, and `LatePendingClear`.
+       - Coupled bidirectional handshake: `1W` store-buffered **1,076 states / 2,441 transitions**; `2W` SC (worker-permutation symmetry reduced) **93,096 states / 319,248 transitions**; vacuity mutants catch `SkipArmAvailEvent` (`BIDIR LOST DOORBELL`) and `SkipArmUsedEvent` (`BIDIR LOST COMPLETION`).
+       - Sleep/completion mutants caught with exact prefixes: `SharedPollActive`, `MisroutedDoorbell`, `MissingWorkerFence`, `MissingGuestPublishFence`, `SkipArmAvailEvent`, `SkipRecheckRing1`, `SkipEntireStep4Recheck`, `FenceBeforeClearPollActive`, `DropIpi`, `MissingAgentUsedFence`, `MissingWorkerUsedFence`, `SkipArmUsedEvent`, `SkipRecheckSecondQueue`, `LateAgentPendingClear`. (`ClearPollActiveBeforeArming` is verified conservatively safe; single-fault `MissingDmaNotifyFence` and `LatePendingEventsClear` are masked by Step 4's `avail.idx` recheck on the ring path and caught on the pure `pending_events` path.)
+    3. **Non-vacuous live production-type stress & `65,536`-wrap saturation:**
+       - 4,000-step deterministic stress across 2 `WorkerContext`/`WorkerPoller` workers and 4 `SplitRing`/`DeviceSplitRing` rings: workers and agents step **strictly when `!halted`** (default `wake_pending() == false`, `poll_active` kept `0` while halted), per-step wrapping halted invariants asserted before every step, protocol-driven drain (no unconditional drain masking lost doorbells/completions; halted workers with already-popped `in_flight_heads` wake during drain as on an upstream completion IRQ), cross-worker `UnassignedPartition` rejection, and deterministic injection counters (requests injected inside `set_poll_active(false)` before the fence, completions injected inside `fence_seq_cst`) asserted `> 0`: **820 requests**, `mid_req_inj=14`, `mid_cmp_inj=16`, `drain_iters=1`.
+       - Full `65,536`-wrap saturation confirms both `VG02` and `IO02` force a wakeup check across wrap-to-`0` and suppress on follow-up idle checks.
+  - `docs/verification.md`: Added a 1-item model-checking entry under included checks.
+- **Explicit scope limits (tracked follow-up):**
+  - `notify_worker_if_sleeping`'s internal `SeqCst` fence and `poll_active`-before-`fetch_or` ordering cannot be intercepted/mutated from outside `partition0-io` (though on x86 `fetch_or` is a `LOCK`'d RMW, already a full barrier).
+  - `DeviceSplitRing::complete_used_and_notify` runs over the raw backing arena in Layer 1; `should_notify_used`'s fence is covered by `partition0-io` lib unit tests.
+  - The abstract BFS models correspond to `IO03`/`IO02`/`VG02` by inspection; `2W × 4A` sleep (`[1,0,1,0]`) and `2W` bidir run under SC (store-buffered `2W × 4A` `[1,1,1,1]` is out of scope for default debug CI).
+  - `ipi_pending` latches across cycles in the abstract model until `PollOrHalt` consumes it (real x86 consumes an IPI immediately when `IF=1`).
+  - `MissingDmaNotifyFence` models a plain-store notifier; production uses `AtomicU32::fetch_or`.
+  - Bounded request budgets (1–2 publishes per agent) verify safety and deadlock freedom, not unbounded starvation freedom.
+- Verification (`CARGO_BUILD_JOBS=2`):
+  - `cargo test --locked -p partition0-io --test sleep_model_check`: **13 passed, 0 failed**.
 
 ## IO42
 
