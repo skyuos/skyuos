@@ -631,6 +631,12 @@ pub fn run_user_asid<B: UserRunBackend>(
 
     // Copy-on-success: write back updated UserRegs (and XSAVE) only after the
     // exit has been validated as deliverable.
+    // x86-64 hardware (and QEMU >= 9 TCG) sets RFLAGS.RF (bit 16) in the saved
+    // interrupt frame on fault-class exceptions (e.g., #PF). Clear RF on exit
+    // capture so resuming the returned UserRegs passes validate_user_regs_frame
+    // (§3.3) without relaxing entry validation of TF/IOPL/NT/RF/AC.
+    let mut exit_gprs = exit_gprs;
+    exit_gprs.rflags &= !crate::syscall::RFLAGS_RF;
     let exit_regs = exit_gprs.to_user_regs(exit_segments.fs_base, exit_segments.gs_base);
     let out_bytes = encode_user_regs_le(&exit_regs);
     backend.write_user_regs(regs_gpa, &out_bytes)?;
@@ -2202,6 +2208,116 @@ mod tests {
         assert_eq!(hc.rdx, (1u64) | (14u64 << 32));
         assert_eq!(hc.rsi, fault_va);
         assert_eq!(hc.rdi, err_code);
+
+        set.destroy_all(&mut mem);
+    }
+
+    #[test]
+    fn fault_exit_clears_rflags_rf_while_direct_entry_still_rejects_it() {
+        use crate::syscall::{RFLAGS_DF, RFLAGS_RF};
+
+        let (map, mut mem, mut set, user_root) = setup_env();
+        let cfg = XsaveConfig::sse_default();
+        let mut xsave = XsaveArea::new_init(&cfg).unwrap();
+        let entry_regs = valid_user_regs();
+        // Arithmetic (CF/PF/AF/ZF/SF/OF) + DF + IF + hardware-pushed RF.
+        let preserved_flags = VALID_USER_RFLAGS | RFLAGS_DF | 0x08D5;
+        let fault_rflags = preserved_flags | RFLAGS_RF;
+
+        // Direct entry with RFLAGS.RF set MUST still fail with HvStatus::Einval.
+        let mut rf_entry = entry_regs;
+        rf_entry.rflags = fault_rflags;
+        let mut rf_backend = MockBackend::new(&rf_entry, None);
+        assert_eq!(
+            run_user_asid(
+                &set,
+                &map,
+                &mut rf_backend,
+                1,
+                1,
+                TEST_REGS_GPA,
+                &mut xsave,
+                &cfg,
+            ),
+            Err(HvStatus::Einval)
+        );
+        assert!(rf_backend.entered_user_roots.is_empty());
+
+        // Both PageFault and Exception exits clear RF on write-back while preserving
+        // all other user flags, and resuming with the written-back UserRegs succeeds.
+        for trap in [
+            {
+                let mut gprs = SavedGprs::from_user_regs(&entry_regs);
+                gprs.rflags = fault_rflags;
+                UserExitTrap::PageFault {
+                    gprs,
+                    segments: SegmentBases::from_user_regs(&entry_regs),
+                    xsave,
+                    cr2: 0x0000_0000_0060_0040,
+                    error_code: 0b100,
+                }
+            },
+            {
+                let mut gprs = SavedGprs::from_user_regs(&entry_regs);
+                gprs.rflags = fault_rflags;
+                UserExitTrap::Exception {
+                    gprs,
+                    segments: SegmentBases::from_user_regs(&entry_regs),
+                    xsave,
+                    frame: ExceptionFrame {
+                        vector: ExceptionVector::GeneralProtection as u64,
+                        error_code: 0,
+                        rip: entry_regs.rip,
+                        cs: USER_CODE64_SELECTOR as u64,
+                        rflags: fault_rflags,
+                        rsp: entry_regs.rsp,
+                        ss: USER_DATA_SELECTOR as u64,
+                        cr2: 0,
+                        saved_cr3: user_root.cr3_value(),
+                        from_user: 1,
+                    },
+                }
+            },
+        ] {
+            let mut backend = MockBackend::new(&entry_regs, Some(trap));
+            let _info = run_user_asid(
+                &set,
+                &map,
+                &mut backend,
+                1,
+                1,
+                TEST_REGS_GPA,
+                &mut xsave,
+                &cfg,
+            )
+            .expect("fault exit succeeds");
+
+            let mut out_buf = [0u8; USER_REGS_SIZE];
+            backend.read_user_regs(TEST_REGS_GPA, &mut out_buf).unwrap();
+            let written_back = decode_user_regs_le(&out_buf);
+            assert_eq!(written_back.rflags & RFLAGS_RF, 0);
+            assert_eq!(written_back.rflags, preserved_flags);
+
+            // Resume call with the exact written-back UserRegs must succeed.
+            let resume_trap = UserExitTrap::Syscall {
+                gprs: SavedGprs::from_user_regs(&written_back),
+                segments: SegmentBases::from_user_regs(&written_back),
+                xsave,
+            };
+            let mut resume_backend = MockBackend::new(&written_back, Some(resume_trap));
+            let resume_info = run_user_asid(
+                &set,
+                &map,
+                &mut resume_backend,
+                1,
+                1,
+                TEST_REGS_GPA,
+                &mut xsave,
+                &cfg,
+            )
+            .expect("resume with written-back UserRegs succeeds");
+            assert_eq!(resume_info.reason, UserExitReason::Syscall as u32);
+        }
 
         set.destroy_all(&mut mem);
     }

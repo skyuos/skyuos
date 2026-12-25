@@ -944,73 +944,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let _ = self.console.write_to_frame(&mut self.frame, msg);
     }
 
-    fn log_fatal_fault(
-        &mut self,
-        vector: u32,
-        fault_addr: u64,
-        error_code: u64,
-        errno: Option<Errno>,
-        rip: u64,
-    ) {
-        struct StackBuf {
-            buf: [u8; 160],
-            len: usize,
-        }
-        impl fmt::Write for StackBuf {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                let bytes = s.as_bytes();
-                let avail = self.buf.len().saturating_sub(self.len);
-                let take = bytes.len().min(avail);
-                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-                self.len += take;
-                Ok(())
-            }
-        }
-        use fmt::Write;
-        let mut out = StackBuf {
-            buf: [0u8; 160],
-            len: 0,
-        };
-        let errno_code = errno.map_or(0, Errno::as_i32);
-        let _ = writeln!(
-            out,
-            "agent-kernel: fatal fault vec={vector} addr={fault_addr:#x} err={error_code:#x} errno={errno_code} rip={rip:#x}"
-        );
-        let _ = self
-            .console
-            .write_to_frame(&mut self.frame, &out.buf[..out.len]);
-    }
-
-    fn log_fatal_regs(&mut self, regs: &UserRegs) {
-        struct StackBuf {
-            buf: [u8; 160],
-            len: usize,
-        }
-        impl fmt::Write for StackBuf {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                let bytes = s.as_bytes();
-                let avail = self.buf.len().saturating_sub(self.len);
-                let take = bytes.len().min(avail);
-                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-                self.len += take;
-                Ok(())
-            }
-        }
-        use fmt::Write;
-        let mut out = StackBuf {
-            buf: [0u8; 160],
-            len: 0,
-        };
-        let _ = writeln!(
-            out,
-            "agent-kernel: regs rfl={:#x} rsp={:#x} rcx={:#x} rdx={:#x} fs={:#x} gs={:#x}",
-            regs.rflags, regs.rsp, regs.rcx, regs.rdx, regs.fs_base, regs.gs_base
-        );
-        let _ = self
-            .console
-            .write_to_frame(&mut self.frame, &out.buf[..out.len]);
-    }
-
     fn load_p2g_tail_shadow(&mut self) -> Result<u32, FrameError> {
         if let Some(tail) = self.p2g_tail_shadow {
             return Ok(tail);
@@ -1437,21 +1370,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
             if let Some(delivery) = self.try_deliver_pending_signal(tid) {
                 match delivery {
-                    SignalDelivery::Terminated { exit_outcome, .. } => {
-                        self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
-                        steps += 1;
-                        continue;
-                    }
-                    SignalDelivery::Faulted { exit_outcome, .. } => {
-                        if tid == init_pid() {
-                            self.log_fatal_fault(
-                                0xfd,
-                                task.regs.rip,
-                                task.regs.rflags,
-                                None,
-                                task.regs.rsp,
-                            );
-                        }
+                    SignalDelivery::Terminated { exit_outcome, .. }
+                    | SignalDelivery::Faulted { exit_outcome, .. } => {
                         self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
                         steps += 1;
                         continue;
@@ -1521,20 +1441,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         let _ = self.sched.preempt_current();
                     }
                 }
-                StepOutcome::PageFaultFatal {
-                    fault_addr,
-                    error_code,
-                    errno,
-                } => {
-                    if tid == init_pid() {
-                        self.log_fatal_fault(
-                            14,
-                            fault_addr,
-                            error_code,
-                            Some(errno),
-                            task.regs.rip,
-                        );
-                    }
+                StepOutcome::PageFaultFatal { errno, .. } => {
                     let sig = if errno == Errno::EIO || errno == Errno::ENOENT {
                         SIGBUS
                     } else {
@@ -1542,28 +1449,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     };
                     self.terminate_task_by_signal(tid, sig);
                 }
-                StepOutcome::Exception {
-                    vector,
-                    fault_addr,
-                    error_code,
-                } => {
-                    if tid == init_pid() {
-                        self.log_fatal_fault(vector, fault_addr, error_code, None, task.regs.rip);
-                    }
+                StepOutcome::Exception { .. } => {
                     self.terminate_task_by_signal(tid, SIGSEGV);
                 }
                 StepOutcome::Stopped(state) => match state {
                     TaskState::Exited(code) => self.handle_task_exit(tid, code, false),
-                    TaskState::Faulted {
-                        fault_addr,
-                        error_code,
-                    } => {
-                        if tid == init_pid() {
-                            self.log_fatal_fault(0xfe, fault_addr, error_code, None, task.regs.rip);
-                            self.log_fatal_regs(&task.regs);
-                        }
-                        self.terminate_task_by_signal(tid, SIGSEGV);
-                    }
+                    TaskState::Faulted { .. } => self.terminate_task_by_signal(tid, SIGSEGV),
                     TaskState::Blocked => {
                         if self.sched.current_id() == Some(tid) {
                             let _ = self.sched.block_current();

@@ -211,16 +211,10 @@ impl<S, P, E> KernelLoop<S, P, E> {
                     exit_info.fault_addr,
                     exit_info.error_code,
                 ) {
-                    Ok(()) => {
-                        // Clear transient architectural RFLAGS.RF (bit 16): QEMU 10.x
-                        // TCG can latch RF on fault exit, and cvm-hv's §3.3
-                        // `validate_sysret_frame` rejects RF with `HvStatus::Einval`.
-                        task.regs.rflags &= !(1u64 << 16);
-                        Ok(StepOutcome::PageFaultHandled {
-                            fault_addr: exit_info.fault_addr,
-                            error_code: exit_info.error_code,
-                        })
-                    }
+                    Ok(()) => Ok(StepOutcome::PageFaultHandled {
+                        fault_addr: exit_info.fault_addr,
+                        error_code: exit_info.error_code,
+                    }),
                     Err(errno) => {
                         task.state = TaskState::Faulted {
                             fault_addr: exit_info.fault_addr,
