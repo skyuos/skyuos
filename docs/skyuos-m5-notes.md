@@ -212,7 +212,22 @@ _Pending._
 
 ## LX17
 
-_Pending._
+- Branch: `gemini/LX17-checkpoint-doorbell`
+- Scope (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes; `crates/ostd-hv/src/bin/agent-kernel.rs` unchanged because it calls `linux_abi::agent_kernel::run_agent_kernel_with`):
+  - `crates/linux-abi/src/agent_kernel.rs`:
+    - Added `lineage_id: [u8; SNAP_LINEAGE_ID_LEN]` and `snap_boot_nonce: Option<u32>` to `AgentKernelConfig` (defaulting to `[0; 16]` and `None` -> fresh per-boot `u32` nonce drawn from `EntropySource` during `AgentKernel::boot`).
+    - In read-write mode, `AgentKernel::boot` attaches a `snapfs_core::CheckpointStep` seeded via `boot_hold_id_seed_with_nonce(snap_boot_nonce)` (honoring `BootInfo::hold_reserve_blocks` when nonzero, or default 10%-of-data-region cap when zero) so non-doorbell commits (`fsync`/`sync`) and write-path `NoSpace` reclaim also route through active send holds.
+    - Added `SnapDoorbellReport`, `AgentKernel::service_snap_doorbell`, `pending_snap_revokes_len`, `has_pending_snap_ack`, and `last_snap_report`:
+      - Drains `SNAP_CTRL_P2G_RING` from a private 4 KiB stack copy of `SNAP_CTRL_P2G_DATA` (§3.2), checking wrapping occupancy (`head.wrapping_sub(tail) <= 128`, failing closed without mutating `tail` or holds on corrupt cursors or undersized DMA), advancing `tail` past malformed records without corrupting holds, and ignoring unknown/stale-nonce/duplicate `hold_id`s idempotently.
+      - Handles both active-task `UserExitReason::PendingEvent` (`step_task`) and idle `Scheduler::idle_step` (`IdleResult::Woken`) wakeups carrying `EventMask::SNAP_DOORBELL`, and flushes non-doorbell `SnapRevoke` notices after `step_task`.
+      - When `SNAP_CTRL_P2G_RING` drained one or more `SnapRelease` entries on a clean pool (`!pool.is_dirty()`), emits `SnapAck::skipped(lineage_id)` instead of re-holding the same clean uberblock (preventing an idle `SnapAck` <-> `SnapRelease` ping-pong loop).
+      - In read-only mode (`read_only == true`), no `CheckpointStep` is attached and the block device is never written; `SNAP_CTRL_P2G_RING` is still drained cleanly (ignoring valid releases, counting malformed slots fail-closed) and `SnapAck::skipped(lineage_id)` is published via `VerifiedFrame::ack_snapshot_commit`.
+      - Buffers `SnapRevoke` notices in a bounded FIFO (`MAX_PENDING_SNAP_REVOKES = 128`), emits them into `SNAP_CTRL_G2P_RING` as 128 B zero-padded slots (`encode_g2p_revoke_slot`) **before** `frame.ack_snapshot_commit(&ack)` while reserving 1 slot for `SnapAck`, and retains `pending_snap_ack` strictly on `FrameError::InvalidState` (ring full before `head` advances) so retries never double-commit or double-publish.
+    - Added 7 unit tests covering rw doorbell commit/hold/ack, 2-hold `MAX_SEND_HOLDS` skip cap, read-only zero-write `Skipped` ack + P2G drain, `SnapRelease` apply/duplicate/stale-nonce/malformed/corrupt-cursor, `P2G` (> 128) & `G2P` (> 32) wrap-around across `u32::MAX`, `SnapRevoke` (`ReserveExceeded`) ordering before `SnapAck` + `G2P` ring-full backpressure, and `idle_step` wakeup routing.
+- Design notes & follow-ups:
+  - `hv_abi` exposes a single `EV_SNAP_DOORBELL` event bit; `service_snap_doorbell` drains `SNAP_CTRL_P2G_RING` first on every doorbell and emits `SnapAck::skipped` when a release-only doorbell arrives on a clean pool, while committing normally when the pool is dirty.
+  - `BootInfo` does not yet carry a guest `lineage_id` field; `AgentKernelConfig::lineage_id` allows callers/tests to configure it today (default `[0; 16]`).
+
 
 ## IT06
 
