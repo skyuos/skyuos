@@ -546,6 +546,18 @@ pub fn verify_signed_request(
     Ok(())
 }
 
+fn validate_manifest_and_id(
+    manifest: &CheckpointManifest,
+) -> Result<(ManifestId, u64), WriterEpochError> {
+    if manifest.writer_epoch == 0 {
+        return Err(WriterEpochError::Coordinator(
+            CoordinatorError::InvalidEpoch,
+        ));
+    }
+    let (_, manifest_id) = manifest.encode_with_id()?;
+    Ok((manifest_id, manifest.seq))
+}
+
 fn verify_checkpoint_manifest(
     manifest: &CheckpointManifest,
     expected_lineage: LineageId,
@@ -556,22 +568,22 @@ fn verify_checkpoint_manifest(
             actual: manifest.lineage_id,
         });
     }
-    if manifest.writer_epoch == 0 {
-        return Err(WriterEpochError::Coordinator(
-            CoordinatorError::InvalidEpoch,
-        ));
-    }
-    let (_, manifest_id) = manifest.encode_with_id()?;
-    Ok((manifest_id, manifest.seq))
+    validate_manifest_and_id(manifest)
 }
 
 /// Acquires a fencing writer epoch for `lineage_id` at `expected_head` on resume (§6.5).
 ///
 /// - When `expected_head` is `Some(manifest)`, validates `manifest` strictly
-///   (`lineage_id` match, nonzero `writer_epoch`, and canonical
-///   [`CheckpointManifest::encode_with_id`]) and derives both `ManifestId` and
-///   `seq` from it **before** signing or calling [`Coordinator::acquire_writer`].
-///   Callers cannot supply a mismatched `(ManifestId, seq)` pair.
+///   (nonzero `writer_epoch` and canonical [`CheckpointManifest::encode_with_id`])
+///   and derives both `ManifestId` and `seq` from it **before** signing or
+///   calling [`Coordinator::acquire_writer`]. Callers cannot supply a
+///   mismatched `(ManifestId, seq)` pair.
+/// - Enforces `manifest.lineage_id == lineage_id`, **except** for the exact
+///   un-advanced fork-root state where the child lineage's coordinator snapshot
+///   has `head == Some(manifest_id)` and `pinned_history == [manifest_id]`
+///   (allowing crash-after-fork recovery before the first child manifest is
+///   pinned). Every other cross-lineage manifest fails closed with
+///   [`WriterEpochError::ManifestLineageMismatch`] before any RPC.
 /// - Signs and strictly verifies a canonical `AcquireWriter` envelope before
 ///   calling [`Coordinator::acquire_writer`].
 /// - Rejects non-head `expected_head` with
@@ -581,20 +593,32 @@ fn verify_checkpoint_manifest(
 ///   [`Coordinator::get_lineage`] and verifying our `instance_key` owns an
 ///   epoch strictly greater than the pre-RPC epoch (or `1` on initial creation)
 ///   at `expected_head`; fails closed otherwise.
-/// - Note: `manifest.lineage_id == lineage_id` is enforced strictly; resuming a
-///   freshly-forked lineage before its first child manifest is pinned (when the
-///   sole head still carries the parent's `lineage_id`) is intentionally rejected
-///   here until a dedicated fork-root resume path is needed.
 pub fn acquire_writer_on_resume(
     coordinator: &mut dyn Coordinator,
     signing_key: &SigningKeyHandle,
     lineage_id: LineageId,
     expected_head: Option<&CheckpointManifest>,
 ) -> Result<WriterLease, WriterEpochError> {
+    // Read-only observation prior to the RPC serves both fork-root validation
+    // and dropped-reply recovery (confirming the epoch strictly advanced).
+    let prior_snapshot = coordinator.get_lineage(lineage_id);
+
     let (expected_head_id, expected_head_seq) = match expected_head {
         None => (None, None),
         Some(manifest) => {
-            let (id, seq) = verify_checkpoint_manifest(manifest, lineage_id)?;
+            let (id, seq) = validate_manifest_and_id(manifest)?;
+            let is_unadvanced_fork_root = manifest.lineage_id != lineage_id
+                && prior_snapshot.as_ref().is_some_and(|snap| {
+                    snap.lineage_id == lineage_id
+                        && snap.head == Some(id)
+                        && snap.pinned_history.as_slice() == [id]
+                });
+            if manifest.lineage_id != lineage_id && !is_unadvanced_fork_root {
+                return Err(WriterEpochError::ManifestLineageMismatch {
+                    expected: lineage_id,
+                    actual: manifest.lineage_id,
+                });
+            }
             (Some(id), Some(seq))
         }
     };
@@ -611,11 +635,7 @@ pub fn acquire_writer_on_resume(
     )?;
     verify_signed_request(&signed, &instance_key)?;
 
-    // Read-only observation prior to the RPC so dropped-reply recovery can
-    // confirm the epoch actually advanced rather than returning a stale lease.
-    let prior_epoch = coordinator
-        .get_lineage(lineage_id)
-        .map(|snap| snap.writer_epoch);
+    let prior_epoch = prior_snapshot.map(|snap| snap.writer_epoch);
 
     let writer_epoch = match coordinator.acquire_writer(&session, lineage_id, expected_head_id) {
         Ok(epoch) => {
@@ -1508,6 +1528,142 @@ mod tests {
         // Parent still completely unchanged at epoch 1.
         let parent_after = coord.get_lineage(lid(7)).expect("parent exists");
         assert_eq!(parent_after, parent_snap);
+    }
+
+    #[test]
+    fn crash_after_fork_resumes_with_parent_manifest_fences_old_writer_and_pins_first_child() {
+        let id_parent = identity(81);
+        let id_child_old = identity(82);
+        let id_child_new = identity(83);
+        let session_parent = session_from_identity(&id_parent).expect("parent session");
+        let session_child_old = session_from_identity(&id_child_old).expect("old child session");
+        let session_child_new = session_from_identity(&id_child_new).expect("new child session");
+        let mut coord = MockCoordinator::new();
+        let mut parent_batcher = PinBatcher::new();
+
+        // Parent pins M0 (seq=0) and M1 (seq=1).
+        let _parent_lease =
+            acquire_writer_on_resume(&mut coord, id_parent.signing_key(), lid(80), None)
+                .expect("create parent");
+        let m0 = make_published(1, lid(80), 0, 1, 1, None, 0x10, 0);
+        let m1 = make_published(1, lid(80), 1, 1, 2, Some(m0.manifest_id), 0x20, 0);
+        parent_batcher.enqueue(&m0).expect("enqueue m0");
+        parent_batcher.enqueue(&m1).expect("enqueue m1");
+        assert_eq!(
+            parent_batcher
+                .tick(&mut coord, &session_parent, 100)
+                .confirmed
+                .len(),
+            1
+        );
+        assert_eq!(
+            parent_batcher
+                .tick(&mut coord, &session_parent, 150)
+                .confirmed
+                .len(),
+            1
+        );
+
+        // Child forks from M0 (seq=0) at epoch 1, then crashes BEFORE pinning its first child manifest.
+        let _old_fork_lease = fork_from_checkpoint(
+            &mut coord,
+            id_child_old.signing_key(),
+            lid(80),
+            &m0.manifest,
+            lid(81),
+        )
+        .expect("fork child");
+
+        // Non-root parent manifest M1 is rejected for child lineage 81 without mutating epoch.
+        assert_eq!(
+            acquire_writer_on_resume(
+                &mut coord,
+                id_child_new.signing_key(),
+                lid(81),
+                Some(&m1.manifest),
+            ),
+            Err(WriterEpochError::ManifestLineageMismatch {
+                expected: lid(81),
+                actual: lid(80),
+            })
+        );
+        assert_eq!(coord.get_lineage(lid(81)).expect("child").writer_epoch, 1);
+
+        // Tampered seq on parent fork-root M0 is rejected without mutating epoch.
+        let mut tampered_m0 = m0.manifest.clone();
+        tampered_m0.seq = 7;
+        assert_eq!(
+            acquire_writer_on_resume(
+                &mut coord,
+                id_child_new.signing_key(),
+                lid(81),
+                Some(&tampered_m0),
+            ),
+            Err(WriterEpochError::ManifestLineageMismatch {
+                expected: lid(81),
+                actual: lid(80),
+            })
+        );
+        assert_eq!(coord.get_lineage(lid(81)).expect("child").writer_epoch, 1);
+
+        // Resuming the un-advanced child lineage with the authentic parent fork-root manifest M0
+        // succeeds, advances epoch 1 -> 2, and fences the old child writer.
+        let resumed_lease = acquire_writer_on_resume(
+            &mut coord,
+            id_child_new.signing_key(),
+            lid(81),
+            Some(&m0.manifest),
+        )
+        .expect("recover un-advanced fork root");
+        assert_eq!(resumed_lease.lineage_id(), lid(81));
+        assert_eq!(resumed_lease.writer_epoch(), 2);
+        assert_eq!(resumed_lease.head(), Some(m0.manifest_id));
+        assert_eq!(resumed_lease.head_seq(), Some(0));
+        assert_eq!(
+            resumed_lease.instance_key(),
+            session_child_new.instance_key()
+        );
+
+        // Old child writer's epoch-1 pin fails with FencedEpoch.
+        let mut old_batcher = PinBatcher::new();
+        assert!(old_batcher.lineage_head(lid(81)).is_none());
+        old_batcher.seed_lineage_head(lid(81), m0.manifest_id, 0);
+        let stale_child_m1 = make_published(1, lid(81), 1, 1, 3, Some(m0.manifest_id), 0x30, 0);
+        old_batcher
+            .enqueue(&stale_child_m1)
+            .expect("enqueue stale child m1");
+        let old_report = old_batcher.tick(&mut coord, &session_child_old, 200);
+        assert_eq!(old_report.failed.len(), 1);
+        assert_eq!(
+            old_report.failed[0].reason,
+            PinTerminalReason::FencedEpoch { current_epoch: 2 }
+        );
+
+        // Resumed child writer pins its first child manifest (seq=1, base=Some(m0), epoch=2).
+        let mut new_batcher = PinBatcher::new();
+        assert!(resumed_lease.seed_pin_batcher(&mut new_batcher));
+        let child_m1 = make_published(1, lid(81), 1, 2, 3, Some(m0.manifest_id), 0x31, 0);
+        new_batcher.enqueue(&child_m1).expect("enqueue child m1");
+        let report = new_batcher.tick(&mut coord, &session_child_new, 250);
+        assert_eq!(report.confirmed.len(), 1);
+        assert_eq!(report.confirmed[0].writer_epoch, 2);
+        assert_eq!(report.confirmed[0].expected_head, Some(m0.manifest_id));
+        assert_eq!(report.confirmed[0].identity.seq, 1);
+
+        // Once child_m1 is pinned, parent manifest M0 is no longer accepted for child lineage 81.
+        assert_eq!(
+            acquire_writer_on_resume(
+                &mut coord,
+                id_child_old.signing_key(),
+                lid(81),
+                Some(&m0.manifest),
+            ),
+            Err(WriterEpochError::ManifestLineageMismatch {
+                expected: lid(81),
+                actual: lid(80),
+            })
+        );
+        assert_eq!(coord.get_lineage(lid(81)).expect("child").writer_epoch, 2);
     }
 
     #[test]
