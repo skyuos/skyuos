@@ -2341,6 +2341,8 @@ pub fn force_signal<F: VerifiedFrame>(
         Some(QueuedSignal { sig, info }),
         alloc,
         ofd_hook,
+        None,
+        None,
     )
 }
 
@@ -2425,7 +2427,36 @@ pub fn deliver_pending_signal<F: VerifiedFrame>(
     alloc: &mut FrameAllocator,
     ofd_hook: &mut impl OfdRefHook,
 ) -> Result<SignalDelivery, Errno> {
-    deliver_signal_inner(frame, procs, signals, tid, None, alloc, ofd_hook)
+    deliver_signal_inner(
+        frame, procs, signals, tid, None, alloc, ofd_hook, None, None,
+    )
+}
+
+/// Like [`deliver_pending_signal`], additionally accepting an optional alternate signal stack
+/// (honored when `SA_ONSTACK` is set) and an optional saved signal mask override to store into
+/// `ucontext.uc_sigmask` (used when `ppoll` wakes with a temporary signal mask).
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_pending_signal_with_options<F: VerifiedFrame>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    tid: TaskId,
+    alloc: &mut FrameAllocator,
+    ofd_hook: &mut impl OfdRefHook,
+    alt_stack: Option<SigStack>,
+    saved_sigmask_override: Option<u64>,
+) -> Result<SignalDelivery, Errno> {
+    deliver_signal_inner(
+        frame,
+        procs,
+        signals,
+        tid,
+        None,
+        alloc,
+        ofd_hook,
+        alt_stack,
+        saved_sigmask_override,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2437,6 +2468,8 @@ fn deliver_signal_inner<F: VerifiedFrame>(
     mut forced: Option<QueuedSignal>,
     alloc: &mut FrameAllocator,
     ofd_hook: &mut impl OfdRefHook,
+    alt_stack: Option<SigStack>,
+    saved_sigmask_override: Option<u64>,
 ) -> Result<SignalDelivery, Errno> {
     let (tgid, asid, as_id, sighand, ppid, uid) = {
         let rec = procs.process(tid).ok_or(Errno::ESRCH)?;
@@ -2660,7 +2693,34 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         }
 
         let saved_regs = procs.process(tid).ok_or(Errno::ESRCH)?.task.regs;
-        let Some(frame_va) = compute_sigframe_va(saved_regs.rsp) else {
+        let use_alt_stack = flags.contains(SigFlags::ONSTACK)
+            && alt_stack.is_some_and(|ss| {
+                if (ss.ss_flags & SS_DISABLE) != 0 || ss.ss_sp == 0 || ss.ss_size == 0 {
+                    return false;
+                }
+                let Some(ss_end) = ss.ss_sp.checked_add(ss.ss_size) else {
+                    return false;
+                };
+                !(saved_regs.rsp >= ss.ss_sp && saved_regs.rsp < ss_end)
+            });
+        let frame_va_opt = if use_alt_stack {
+            let ss = alt_stack.unwrap();
+            let ss_end = ss.ss_sp.checked_add(ss.ss_size);
+            ss_end.and_then(|top| {
+                // Place RtSigFrame at top of alt stack, 16-byte aligned with 8-byte return addr.
+                let aligned = top & !0xFu64;
+                let va = aligned.checked_sub(RT_SIGFRAME_SIZE as u64)?;
+                let va = (va & !0xFu64).checked_sub(8)?;
+                if va >= ss.ss_sp && va.checked_add(RT_SIGFRAME_SIZE as u64)? <= top {
+                    Some(va)
+                } else {
+                    None
+                }
+            })
+        } else {
+            compute_sigframe_va(saved_regs.rsp)
+        };
+        let Some(frame_va) = frame_va_opt else {
             return terminate_delivery_fault(
                 frame,
                 procs,
@@ -2674,7 +2734,10 @@ fn deliver_signal_inner<F: VerifiedFrame>(
             );
         };
 
-        let sigframe = RtSigFrame::new(action.sa_restorer, queued.info, &saved_regs, old_mask);
+        let frame_sigmask = saved_sigmask_override
+            .map(SigSet::from_raw)
+            .unwrap_or(old_mask);
+        let sigframe = RtSigFrame::new(action.sa_restorer, queued.info, &saved_regs, frame_sigmask);
         let bytes = sigframe.to_le_bytes();
         let copy_res = {
             let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;

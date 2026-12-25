@@ -69,23 +69,24 @@ use crate::page_fault::{resolve_page_fault, PageFaultOutcome};
 use crate::pipe::PipeTable;
 use crate::process::{
     copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
-    Credentials, ExitOutcome, ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_VM, SIGSEGV,
+    Credentials, ExitOutcome, ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_FS, CLONE_VM,
+    SIGSEGV,
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack, normalize_posix_path,
-    sys_capget, sys_faccessat, sys_getrusage, sys_ioctl, sys_newfstatat, sys_readlinkat,
-    sys_sched_getaffinity, validate_new_sigstack, PollFd, TaskRuntimeState, MAX_POLL_FDS,
-    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-    SIGSTACK_SIZE, TASK_COMM_LEN,
+    on_alt_stack, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl, sys_newfstatat,
+    sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoTable, PollFd,
+    TaskRuntimeState, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE,
+    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
+    PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_REALTIME,
     DEFAULT_QUANTUM_NS, NSEC_PER_SEC,
 };
 use crate::signals::{
-    deliver_pending_signal, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
+    deliver_pending_signal_with_options, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigreturn_or_kill, tgkill_with_outcome, SignalDelivery, SignalSendOutcome, SignalTable,
     SIGBUS, SIGSET_SIZE,
 };
@@ -176,6 +177,8 @@ const MAP_PRIVATE: u32 = 0x02;
 const MAP_FIXED: u32 = 0x10;
 /// Linux `MAP_FIXED_NOREPLACE` flag (`0x100000`).
 const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
+/// Linux `MAP_DENYWRITE` flag (`0x0800`, accepted and ignored).
+const MAP_DENYWRITE: u32 = 0x0800;
 /// Linux `MAP_NORESERVE` flag (`0x4000`).
 const MAP_NORESERVE: u32 = 0x4000;
 /// Linux `MAP_POPULATE` flag (`0x8000`).
@@ -648,8 +651,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     rseqs: RseqTable,
     misc: MiscProcessState,
     task_runtime: BTreeMap<TaskId, TaskRuntimeState>,
-    cwd_path: Vec<u8>,
-    boot_monotonic_ns: u64,
+    fs_infos: FsInfoTable,
     entropy: E,
     console: ConsoleRingWriter,
     init_cmdline: ParsedCmdline,
@@ -805,9 +807,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             None => ConsoleRingWriter::new(),
         };
 
-        let boot_monotonic_ns = frame.monotonic_ns();
+        let (fs_infos, init_fs_info) = FsInfoTable::new(fs_ctx.root());
         let mut task_runtime = BTreeMap::new();
-        task_runtime.insert(init_tid, TaskRuntimeState::new(b"init"));
+        task_runtime.insert(init_tid, TaskRuntimeState::new(b"init", init_fs_info));
 
         Ok(Self {
             frame,
@@ -828,8 +830,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             rseqs: RseqTable::new(),
             misc: MiscProcessState::with_config(config.uts, boot_id),
             task_runtime,
-            cwd_path: alloc::vec![b'/'],
-            boot_monotonic_ns,
+            fs_infos,
             entropy,
             console,
             init_cmdline: cmdline,
@@ -2824,12 +2825,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 &mut self.sched,
             );
         }
+        let mut exited_cpu_ns = 0u64;
         for exited_tid in &outcome.terminated_tids {
             let _ = self.sched.remove_task(*exited_tid);
             self.pending_syscall.remove(exited_tid);
             self.rseqs.remove_task(*exited_tid);
-            self.task_runtime.remove(exited_tid);
+            if let Some(rt) = self.task_runtime.remove(exited_tid) {
+                self.fs_infos.release(rt.fs_info);
+                exited_cpu_ns = exited_cpu_ns.saturating_add(rt.user_cpu_ns);
+            }
             self.signals.release_task(*exited_tid);
+        }
+        if exited_cpu_ns > 0 {
+            if let Some(ptgid) = parent_tgid {
+                if let Some(prt) = self.task_runtime.get_mut(&ptgid) {
+                    prt.children_cpu_ns = prt.children_cpu_ns.saturating_add(exited_cpu_ns);
+                }
+            }
         }
         if outcome.group_became_zombie {
             self.misc.remove_thread_group(group_tgid);
@@ -2929,7 +2941,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
         };
         if has_signal {
-            restore_sigmask(&mut self.procs);
+            // Keep `saved_sigmask` on the task so signal delivery stores it into `uc_sigmask`
+            // and `rt_sigreturn` restores the original mask *after* the handler finishes.
+            if let Some(saved) = wait.saved_sigmask {
+                if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                    rt.pending_sigmask_restore = Some(saved);
+                } else {
+                    let _ = self.procs.set_sigmask(tid, saved);
+                }
+            }
             return Err(Errno::EINTR);
         }
         let fd_id = self
@@ -2969,11 +2989,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let now = self.frame.monotonic_ns();
         let timed_out = wait.deadline_ns.is_some_and(|dl| now >= dl);
         if ready > 0 || timed_out {
-            if total > 0 {
-                for (i, pfd) in pfds.iter().enumerate() {
-                    let off = i * POLLFD_SIZE;
-                    raw[off..off + POLLFD_SIZE].copy_from_slice(&pfd.to_le_bytes());
-                }
+            // Write ONLY the 2-byte `revents` field per entry (offset +6) so `fd`/`events` are untouched.
+            for (i, pfd) in pfds.iter().enumerate() {
+                let Some(revents_va) = wait.fds_va.checked_add((i * POLLFD_SIZE + 6) as u64) else {
+                    restore_sigmask(&mut self.procs);
+                    return Err(Errno::EFAULT);
+                };
                 if let Err(err) = ensure_user_writable_any(
                     &mut self.frame,
                     &mut self.procs,
@@ -2982,17 +3003,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     &mut self.fs,
                     as_id,
                     asid,
-                    wait.fds_va,
-                    total,
+                    revents_va,
+                    2,
                 ) {
                     restore_sigmask(&mut self.procs);
                     return Err(err);
                 }
-                if let Err(err) = self
-                    .frame
-                    .user_space_mut()
-                    .copy_to_user(asid, wait.fds_va, &raw)
-                {
+                if let Err(err) = self.frame.user_space_mut().copy_to_user(
+                    asid,
+                    revents_va,
+                    &pfd.revents.to_le_bytes(),
+                ) {
                     restore_sigmask(&mut self.procs);
                     return Err(Errno::from(err));
                 }
@@ -3066,6 +3087,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let (tgid, sigmask) = self.procs.process(tid).map(|r| (r.task.tgid, r.sigmask))?;
         let pending = self.signals.pending_mask(tid, tgid).bits();
         let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+        let saved_override = self
+            .task_runtime
+            .get_mut(&tid)
+            .and_then(|rt| rt.pending_sigmask_restore.take());
+        let alt_stack = self.task_runtime.get(&tid).map(|rt| rt.alt_stack);
         if (pending & (!sigmask | uncatchable)) != 0 && self.check_rseq_abort(tid).is_err() {
             let mut hook = KernelOfdHook {
                 fs_ctx: &mut self.fs_ctx,
@@ -3100,15 +3126,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
         };
-        deliver_pending_signal(
+        let delivered = deliver_pending_signal_with_options(
             &mut self.frame,
             &mut self.procs,
             &mut self.signals,
             tid,
             &mut self.frame_alloc,
             &mut hook,
+            alt_stack,
+            saved_override,
         )
-        .ok()
+        .ok();
+        // If no user handler was invoked, restore any deferred `ppoll` signal mask immediately.
+        if let Some(orig_mask) = saved_override {
+            if !matches!(delivered, Some(SignalDelivery::HandlerInvoked { .. })) {
+                let _ = self.procs.set_sigmask(tid, orig_mask);
+            }
+        }
+        delivered
     }
 
     #[allow(clippy::type_complexity)]
@@ -3120,6 +3155,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let captured_fault: Cell<Option<(u64, u64)>> = Cell::new(None);
         let captured_events: Cell<Option<EventMask>> = Cell::new(None);
         let mut pending_exit: Option<(ExitOutcome, Option<TaskId>, TaskId)> = None;
+        let step_start_ns = self.frame.monotonic_ns();
+        let step_tid = task.tid;
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -3141,8 +3178,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     rseqs: &mut self.rseqs,
                     misc: &mut self.misc,
                     task_runtime: &mut self.task_runtime,
-                    cwd_path: &mut self.cwd_path,
-                    boot_monotonic_ns: self.boot_monotonic_ns,
+                    fs_infos: &mut self.fs_infos,
                     entropy: &mut self.entropy,
                     console: &self.console,
                     init_cmdline: &self.init_cmdline.path,
@@ -3162,6 +3198,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .step_once(&mut latch, task)
                 .map_err(AgentKernelError::Frame)?
         };
+        let step_elapsed = self.frame.monotonic_ns().saturating_sub(step_start_ns);
+        if step_elapsed > 0 {
+            if let Some(rt) = self.task_runtime.get_mut(&step_tid) {
+                rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(step_elapsed);
+            }
+        }
 
         let result = if pending_exit.is_some() {
             (raw_outcome, pending_exit)
@@ -3475,6 +3517,7 @@ fn parse_mmap_flags(raw: u32) -> Result<(MmapFlags, bool), Errno> {
         | MAP_ANONYMOUS
         | MAP_FIXED
         | MAP_FIXED_NOREPLACE
+        | MAP_DENYWRITE
         | MAP_NORESERVE
         | MAP_POPULATE
         | MAP_STACK;
@@ -3919,8 +3962,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     rseqs: &'a mut RseqTable,
     misc: &'a mut MiscProcessState,
     task_runtime: &'a mut BTreeMap<TaskId, TaskRuntimeState>,
-    cwd_path: &'a mut Vec<u8>,
-    boot_monotonic_ns: u64,
+    fs_infos: &'a mut FsInfoTable,
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
     init_cmdline: &'a [u8],
@@ -4374,6 +4416,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             )
         };
         let asid = task.asid();
+        let (cwd_path, pseudo_cwd, fs_info_id) = {
+            let fi_id = self
+                .task_runtime
+                .get(&tid)
+                .map_or(crate::runtime_syscalls::FsInfoId(1), |rt| rt.fs_info);
+            if let Some(fi) = self.fs_infos.get(fi_id) {
+                self.fs_ctx.set_cwd(fi.cwd_handle);
+                (fi.cwd_path.clone(), fi.pseudo_cwd, fi_id)
+            } else {
+                (alloc::vec![b'/'], None, fi_id)
+            }
+        };
 
         match args.nr {
             // --- Exit / Process termination ---
@@ -5111,7 +5165,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mode = args.args[3] as u32;
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_EXEC_PATH_LEN)?;
-                if matches!(resolve_pseudo_path(&path)?, PseudoPathMatch::Node(_)) {
+                let pseudo_lookup_path =
+                    if !path.starts_with(b"/") && dirfd == AT_FDCWD && pseudo_cwd.is_some() {
+                        normalize_posix_path(&cwd_path, &path).unwrap_or_else(|_| path.clone())
+                    } else {
+                        path.clone()
+                    };
+                if matches!(
+                    resolve_pseudo_path(&pseudo_lookup_path)?,
+                    PseudoPathMatch::Node(_)
+                ) {
                     let now = frame.monotonic_ns();
                     let pgid = self
                         .misc
@@ -5148,7 +5211,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                     let fd = self
                         .pseudo_fs
-                        .try_open_path(fds, &path, flags, &snap)?
+                        .try_open_path(fds, &pseudo_lookup_path, flags, &snap)?
                         .ok_or(Errno::ENOENT)?;
                     return Ok(SyscallOutcome::Return(fd as u64));
                 }
@@ -6299,7 +6362,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
                     self.signals.fork_sighand(sighand_id, child_sighand);
                     self.rseqs.inherit(tid, child_tid);
-                    let rt = self.task_runtime.get(&tid).cloned().unwrap_or_default();
+                    let child_fs = self.fs_infos.clone_entry(fs_info_id);
+                    let mut rt = self
+                        .task_runtime
+                        .get(&tid)
+                        .cloned()
+                        .unwrap_or_else(|| TaskRuntimeState::new(b"init", child_fs));
+                    rt.fs_info = child_fs;
+                    rt.pending_sigmask_restore = None;
+                    rt.user_cpu_ns = 0;
+                    rt.children_cpu_ns = 0;
                     self.task_runtime.insert(child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
@@ -6353,7 +6425,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     } else {
                         self.rseqs.remove_task(child_tid);
                     }
-                    let rt = self.task_runtime.get(&tid).cloned().unwrap_or_default();
+                    let child_fs = if (flags & CLONE_FS) != 0 {
+                        self.fs_infos.retain(fs_info_id);
+                        fs_info_id
+                    } else {
+                        self.fs_infos.clone_entry(fs_info_id)
+                    };
+                    let mut rt = self
+                        .task_runtime
+                        .get(&tid)
+                        .cloned()
+                        .unwrap_or_else(|| TaskRuntimeState::new(b"init", child_fs));
+                    rt.fs_info = child_fs;
+                    if (flags & CLONE_VM) != 0 {
+                        rt.alt_stack = disabled_sigstack();
+                    }
+                    rt.pending_sigmask_restore = None;
+                    rt.user_cpu_ns = 0;
+                    rt.children_cpu_ns = 0;
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -6393,7 +6482,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     } else {
                         self.rseqs.remove_task(child_tid);
                     }
-                    let rt = self.task_runtime.get(&tid).cloned().unwrap_or_default();
+                    let child_fs = if (clone_args.flags & CLONE_FS) != 0 {
+                        self.fs_infos.retain(fs_info_id);
+                        fs_info_id
+                    } else {
+                        self.fs_infos.clone_entry(fs_info_id)
+                    };
+                    let mut rt = self
+                        .task_runtime
+                        .get(&tid)
+                        .cloned()
+                        .unwrap_or_else(|| TaskRuntimeState::new(b"init", child_fs));
+                    rt.fs_info = child_fs;
+                    if (clone_args.flags & CLONE_VM) != 0 {
+                        rt.alt_stack = disabled_sigstack();
+                    }
+                    rt.pending_sigmask_restore = None;
+                    rt.user_cpu_ns = 0;
+                    rt.children_cpu_ns = 0;
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -6451,6 +6557,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.rseqs.remove_task(tid);
+                if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                    rt.alt_stack = disabled_sigstack();
+                    rt.pending_sigmask_restore = None;
+                }
                 self.pending_syscall.remove(&tid);
                 if let Some(_err) = res.teardown_error {
                     return Err(Errno::EIO);
@@ -6792,20 +6902,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
             }
 
-            // --- LX31 runtime syscalls (Python/Node startup & smoke suites) ---
+            // --- LX31a runtime syscalls (Python/Node startup & smoke suites) ---
             SYS_GETCWD => {
                 let buf_va = args.args[0];
-                let size = usize::try_from(args.args[1]).map_err(|_| Errno::EINVAL)?;
+                let size = usize::try_from(args.args[1]).map_err(|_| Errno::ERANGE)?;
                 if size == 0 {
-                    return Err(Errno::EINVAL);
+                    return Err(Errno::ERANGE);
                 }
-                let needed = self.cwd_path.len().checked_add(1).ok_or(Errno::ERANGE)?;
+                let needed = cwd_path.len().checked_add(1).ok_or(Errno::ERANGE)?;
                 if needed > size {
                     return Err(Errno::ERANGE);
                 }
                 validate_user_range(buf_va, needed)?;
                 self.ensure_writable(frame, as_id, asid, buf_va, needed)?;
-                let mut out = self.cwd_path.clone();
+                let mut out = cwd_path;
                 out.push(0);
                 frame
                     .user_space_mut()
@@ -6820,7 +6930,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[0],
                     MAX_RUNTIME_PATH_LEN,
                 )?;
-                let normalized = normalize_posix_path(self.cwd_path, &raw)?;
+                let normalized = normalize_posix_path(&cwd_path, &raw)?;
+                if let PseudoPathMatch::Node(node) = resolve_pseudo_path(&normalized)? {
+                    if !node.is_dir() {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+                        fi.cwd_path = normalized;
+                        fi.pseudo_cwd = Some(node);
+                    }
+                    return Ok(SyscallOutcome::Return(0));
+                }
                 let entry = self
                     .fs
                     .lookup_path_at(self.fs_ctx.root(), &normalized)
@@ -6830,7 +6950,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     return Err(Errno::ENOTDIR);
                 }
                 self.fs_ctx.set_cwd(entry.handle);
-                *self.cwd_path = normalized;
+                if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+                    fi.cwd_handle = entry.handle;
+                    fi.cwd_path = normalized;
+                    fi.pseudo_cwd = None;
+                }
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_NEWFSTATAT => {
@@ -6855,6 +6979,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .task_runtime
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
+                validate_user_range(stat_va, crate::file_syscalls::STAT_SIZE_BYTES)?;
+                self.ensure_writable(
+                    frame,
+                    as_id,
+                    asid,
+                    stat_va,
+                    crate::file_syscalls::STAT_SIZE_BYTES,
+                )?;
                 let snap = ProcSnapshot {
                     pid: task.tgid,
                     ppid,
@@ -6875,42 +7007,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     uts: self.misc.uts(),
                     boot_id: self.misc.boot_id(),
                 };
-                let ret = {
-                    let mut tmp_vmas = {
-                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                        core::mem::take(vmas)
-                    };
-                    let inner = {
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        sys_newfstatat(
-                            frame,
-                            fds,
-                            self.fs,
-                            self.fs_ctx,
-                            self.pseudo_fs,
-                            &snap,
-                            asid,
-                            dirfd,
-                            path_va,
-                            stat_va,
-                            flags,
-                            |f, va, len| {
-                                ensure_user_writable_with_cow(
-                                    f.user_space_mut(),
-                                    self.frame_alloc,
-                                    &mut tmp_vmas,
-                                    asid,
-                                    va,
-                                    len,
-                                )
-                            },
-                        )
-                    };
-                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                        *vmas = tmp_vmas;
-                    }
-                    inner?
-                };
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let ret = sys_newfstatat(
+                    frame,
+                    fds,
+                    self.fs,
+                    self.fs_ctx,
+                    &cwd_path,
+                    pseudo_cwd,
+                    self.pseudo_fs,
+                    &snap,
+                    asid,
+                    dirfd,
+                    path_va,
+                    stat_va,
+                    flags,
+                    |_, _, _| Ok(()),
+                )?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_ACCESS => {
@@ -6920,6 +7033,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     fds,
                     self.fs,
                     self.fs_ctx,
+                    &cwd_path,
+                    pseudo_cwd,
+                    self.pseudo_fs,
                     creds,
                     asid,
                     AT_FDCWD,
@@ -6937,6 +7053,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     fds,
                     self.fs,
                     self.fs_ctx,
+                    &cwd_path,
+                    pseudo_cwd,
+                    self.pseudo_fs,
                     creds,
                     asid,
                     args.args[0] as i32,
@@ -6954,6 +7073,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     fds,
                     self.fs,
                     self.fs_ctx,
+                    &cwd_path,
+                    pseudo_cwd,
+                    self.pseudo_fs,
                     creds,
                     asid,
                     args.args[0] as i32,
@@ -6976,6 +7098,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )
                 };
                 let buf_len = usize::try_from(buf_len_u64).map_err(|_| Errno::EINVAL)?;
+                if buf_len == 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let now = frame.monotonic_ns();
                 let pgid = self
                     .misc
@@ -6993,62 +7118,45 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .task_runtime
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
-                let ret = {
-                    let mut tmp_vmas = {
-                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                        core::mem::take(vmas)
-                    };
-                    let inner = {
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: &comm_owned,
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: Some(fds),
-                            fd_targets: None,
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
-                        sys_readlinkat(
-                            frame,
-                            fds,
-                            self.fs,
-                            self.fs_ctx,
-                            self.pseudo_fs,
-                            &snap,
-                            asid,
-                            dirfd,
-                            path_va,
-                            buf_va,
-                            buf_len,
-                            |f, va, len| {
-                                ensure_user_writable_with_cow(
-                                    f.user_space_mut(),
-                                    self.frame_alloc,
-                                    &mut tmp_vmas,
-                                    asid,
-                                    va,
-                                    len,
-                                )
-                            },
-                        )
-                    };
-                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                        *vmas = tmp_vmas;
-                    }
-                    inner?
+                validate_user_range(buf_va, buf_len)?;
+                self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let snap = ProcSnapshot {
+                    pid: task.tgid,
+                    ppid,
+                    pgid,
+                    sid,
+                    creds,
+                    thread_count,
+                    comm: &comm_owned,
+                    cmdline: self.init_cmdline,
+                    environ: b"",
+                    exe_path: self.init_cmdline,
+                    vmas: None,
+                    fds: Some(fds),
+                    fd_targets: None,
+                    total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
+                    free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
+                    monotonic_ns: now,
+                    uts: self.misc.uts(),
+                    boot_id: self.misc.boot_id(),
                 };
+                let ret = sys_readlinkat(
+                    frame,
+                    fds,
+                    self.fs,
+                    self.fs_ctx,
+                    &cwd_path,
+                    pseudo_cwd,
+                    self.pseudo_fs,
+                    &snap,
+                    asid,
+                    dirfd,
+                    path_va,
+                    buf_va,
+                    buf_len,
+                    |_, _, _| Ok(()),
+                )?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_IOCTL => {
@@ -7074,8 +7182,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if len == 0 {
                     return Ok(SyscallOutcome::Return(0));
                 }
+                let rem = len & (PAGE_SIZE - 1);
+                let aligned_len = if rem == 0 {
+                    len
+                } else {
+                    len.checked_add(PAGE_SIZE - rem).ok_or(Errno::EINVAL)?
+                };
+                let end = addr.checked_add(aligned_len).ok_or(Errno::ENOMEM)?;
+                if end > hv_abi::USER_VA_LIMIT {
+                    return Err(Errno::ENOMEM);
+                }
+                let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
+                vmas.verify_covered(addr, end)?;
                 if is_dontneed {
-                    let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
                     vmas.madvise_dontneed(
                         frame.user_space_mut(),
                         self.frame_alloc,
@@ -7091,60 +7210,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let pid = args.args[0] as i32;
                 let cpusetsize = args.args[1];
                 let mask_va = args.args[2];
-                let ret = {
-                    let mut tmp_vmas = {
-                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                        core::mem::take(vmas)
-                    };
-                    let inner = sys_sched_getaffinity(
-                        frame,
-                        asid,
-                        tid,
-                        task.tgid,
-                        pid,
-                        cpusetsize,
-                        mask_va,
-                        |f, va, len| {
-                            ensure_user_writable_with_cow(
-                                f.user_space_mut(),
-                                self.frame_alloc,
-                                &mut tmp_vmas,
-                                asid,
-                                va,
-                                len,
-                            )
-                        },
-                    );
-                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                        *vmas = tmp_vmas;
-                    }
-                    inner?
-                };
+                let ret = sys_sched_getaffinity(
+                    frame,
+                    asid,
+                    tid,
+                    task.tgid,
+                    pid,
+                    cpusetsize,
+                    mask_va,
+                    |f, va, len| {
+                        ensure_user_writable_any(
+                            f,
+                            self.procs,
+                            self.frame_alloc,
+                            self.file_cache,
+                            self.fs,
+                            as_id,
+                            asid,
+                            va,
+                            len,
+                        )
+                    },
+                )?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_CAPGET => {
                 let hdr_va = args.args[0];
                 let data_va = args.args[1];
-                let ret = {
-                    let mut tmp_vmas = {
-                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                        core::mem::take(vmas)
-                    };
-                    let inner = sys_capget(frame, asid, hdr_va, data_va, |f, va, len| {
-                        ensure_user_writable_with_cow(
-                            f.user_space_mut(),
-                            self.frame_alloc,
-                            &mut tmp_vmas,
-                            asid,
-                            va,
-                            len,
-                        )
-                    });
-                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                        *vmas = tmp_vmas;
-                    }
-                    inner?
-                };
+                let ret = sys_capget(frame, asid, hdr_va, data_va, |f, va, len| {
+                    ensure_user_writable_any(
+                        f,
+                        self.procs,
+                        self.frame_alloc,
+                        self.file_cache,
+                        self.fs,
+                        as_id,
+                        asid,
+                        va,
+                        len,
+                    )
+                })?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_PRCTL => {
@@ -7156,7 +7261,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 match option {
                     PR_SET_NAME => {
                         let name = copy_cstr_from_user(frame.user_space(), asid, arg2, 64)?;
-                        self.task_runtime.entry(tid).or_default().set_comm(&name);
+                        self.task_runtime
+                            .entry(tid)
+                            .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                            .set_comm(&name);
                         Ok(SyscallOutcome::Return(0))
                     }
                     PR_GET_NAME => {
@@ -7180,14 +7288,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         if arg2 != 0 && arg2 != 1 {
                             return Err(Errno::EINVAL);
                         }
-                        self.task_runtime.entry(tid).or_default().dumpable = arg2 == 1;
+                        self.task_runtime
+                            .entry(tid)
+                            .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                            .dumpable = arg2 == 1;
                         Ok(SyscallOutcome::Return(0))
                     }
                     PR_SET_NO_NEW_PRIVS => {
                         if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                             return Err(Errno::EINVAL);
                         }
-                        self.task_runtime.entry(tid).or_default().no_new_privs = true;
+                        self.task_runtime
+                            .entry(tid)
+                            .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                            .no_new_privs = true;
                         Ok(SyscallOutcome::Return(0))
                     }
                     PR_GET_NO_NEW_PRIVS => {
@@ -7209,11 +7323,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_SIGALTSTACK => {
                 let ss_va = args.args[0];
                 let old_ss_va = args.args[1];
-                let old_ss = self
+                let mut old_ss = self
                     .task_runtime
                     .get(&tid)
                     .map_or(disabled_sigstack(), |rt| rt.alt_stack);
+                let currently_on = on_alt_stack(task.regs.rsp, old_ss);
+                if currently_on {
+                    old_ss.ss_flags |= SS_ONSTACK;
+                }
                 let parsed_new = if ss_va != 0 {
+                    if currently_on {
+                        return Err(Errno::EPERM);
+                    }
                     validate_user_range(ss_va, SIGSTACK_SIZE)?;
                     let mut buf = [0u8; SIGSTACK_SIZE];
                     frame
@@ -7234,35 +7355,54 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         .map_err(Errno::from)?;
                 }
                 if let Some(new_ss) = parsed_new {
-                    self.task_runtime.entry(tid).or_default().alt_stack = new_ss;
+                    self.task_runtime
+                        .entry(tid)
+                        .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                        .alt_stack = new_ss;
                 }
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_GETRUSAGE => {
                 let who = args.args[0] as i32;
                 let usage_va = args.args[1];
-                let elapsed_ns = frame.monotonic_ns().saturating_sub(self.boot_monotonic_ns);
-                let ret = {
-                    let mut tmp_vmas = {
-                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                        core::mem::take(vmas)
-                    };
-                    let inner =
-                        sys_getrusage(frame, asid, who, usage_va, elapsed_ns, |f, va, len| {
-                            ensure_user_writable_with_cow(
-                                f.user_space_mut(),
-                                self.frame_alloc,
-                                &mut tmp_vmas,
-                                asid,
-                                va,
-                                len,
+                let thread_ns = self.task_runtime.get(&tid).map_or(0, |rt| rt.user_cpu_ns);
+                let self_ns: u64 = self
+                    .procs
+                    .thread_group(task.tgid)
+                    .map(|g| {
+                        g.threads.iter().fold(0u64, |acc, t| {
+                            acc.saturating_add(
+                                self.task_runtime.get(t).map_or(0, |rt| rt.user_cpu_ns),
                             )
-                        });
-                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                        *vmas = tmp_vmas;
-                    }
-                    inner?
-                };
+                        })
+                    })
+                    .unwrap_or(thread_ns);
+                let children_ns = self
+                    .task_runtime
+                    .get(&task.tgid)
+                    .map_or(0, |rt| rt.children_cpu_ns);
+                let ret = sys_getrusage(
+                    frame,
+                    asid,
+                    who,
+                    usage_va,
+                    self_ns,
+                    thread_ns,
+                    children_ns,
+                    |f, va, len| {
+                        ensure_user_writable_any(
+                            f,
+                            self.procs,
+                            self.frame_alloc,
+                            self.file_cache,
+                            self.fs,
+                            as_id,
+                            asid,
+                            va,
+                            len,
+                        )
+                    },
+                )?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_POLL | SYS_PPOLL => {
@@ -7342,15 +7482,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )
                 };
                 if ready > 0 || deadline_ns.is_some_and(|dl| dl <= now) {
-                    if total > 0 {
-                        for (i, pfd) in pfds.iter().enumerate() {
-                            let off = i * POLLFD_SIZE;
-                            raw[off..off + POLLFD_SIZE].copy_from_slice(&pfd.to_le_bytes());
-                        }
-                        self.ensure_writable(frame, as_id, asid, fds_va, total)?;
+                    // Write ONLY the 2-byte `revents` field per entry (offset +6).
+                    for (i, pfd) in pfds.iter().enumerate() {
+                        let revents_va = fds_va
+                            .checked_add((i * POLLFD_SIZE + 6) as u64)
+                            .ok_or(Errno::EFAULT)?;
+                        self.ensure_writable(frame, as_id, asid, revents_va, 2)?;
                         frame
                             .user_space_mut()
-                            .copy_to_user(asid, fds_va, &raw)
+                            .copy_to_user(asid, revents_va, &pfd.revents.to_le_bytes())
                             .map_err(Errno::from)?;
                     }
                     return Ok(SyscallOutcome::Return(ready as u64));
@@ -7358,6 +7498,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let saved_sigmask = if let Some(new_mask) = temp_sigmask {
                     let old = self.procs.process(tid).map(|r| r.sigmask).unwrap_or(0);
                     let _ = self.procs.set_sigmask(tid, new_mask);
+                    // Check immediately if a signal is already pending/deliverable under `new_mask`
+                    // before parking (prevents infinite-timeout ppoll hangs).
+                    if self.is_signal_deliverable(tid) {
+                        self.task_runtime
+                            .entry(tid)
+                            .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                            .pending_sigmask_restore = Some(old);
+                        return Err(Errno::EINTR);
+                    }
                     Some(old)
                 } else {
                     None

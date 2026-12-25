@@ -1341,8 +1341,13 @@ fn agent_kernel_5_domain_and_startup_syscalls_smoke() {
                     let r0 = PollFd::from_le_bytes(raw[0..8].try_into().unwrap());
                     let r1 = PollFd::from_le_bytes(raw[8..16].try_into().unwrap());
                     let r2 = PollFd::from_le_bytes(raw[16..24].try_into().unwrap());
+                    assert_eq!(r0.fd, ef.load(Ordering::SeqCst));
+                    assert_eq!(r0.events, POLLIN as i16);
                     assert_ne!(r0.revents & POLLIN as i16, 0);
+                    assert_eq!(r1.fd, -1);
+                    assert_eq!(r1.events, POLLIN as i16);
                     assert_eq!(r1.revents, 0);
+                    assert_eq!(r2.fd, 999);
                     assert_ne!(r2.revents & POLLNVAL as i16, 0);
                     let p = PollFd {
                         fd: p0.load(Ordering::SeqCst),
@@ -1831,4 +1836,621 @@ fn agent_kernel_pt_interp_dynamic_elf_load() {
         found.iter().all(|&x| x),
         "missing expected auxv entries: {found:?}"
     );
+}
+
+#[test]
+fn lx31a_dirfd_per_process_cwd_clone_fs_and_pseudo_cwd() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let pstep = Arc::new(AtomicUsize::new(0));
+    let cstep = Arc::new(AtomicUsize::new(0));
+    let ps = pstep.clone();
+    let cs = cstep.clone();
+    let dir_fd = Arc::new(AtomicI32::new(-1));
+    let df = dir_fd.clone();
+    let child_pid = Arc::new(AtomicU64::new(0));
+    let cp = child_pid.clone();
+    let thread_chdired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tc = thread_chdired.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(move |asid, regs, mem| {
+            if asid == 1 {
+                match ps.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        0x4000,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        assert_eq!(regs.rax, SCRATCH_VA);
+                        mem.copy_to_user(asid, SCRATCH_VA, b"/sub\0").unwrap();
+                        syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
+                    }
+                    2 => {
+                        assert_eq!(regs.rax, 0);
+                        // Open /sub with O_DIRECTORY (0o200000) and verify dirfd in *at syscalls.
+                        syscall_exit(
+                            SYS_OPENAT,
+                            AT_FDCWD,
+                            SCRATCH_VA,
+                            0o20_0000u64,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    3 => {
+                        let fd = regs.rax as i32;
+                        assert!(fd >= 3);
+                        df.store(fd, Ordering::SeqCst);
+                        mem.copy_to_user(asid, SCRATCH_VA + 16, b"item\0").unwrap();
+                        syscall_exit(
+                            SYS_OPENAT,
+                            fd as u64,
+                            SCRATCH_VA + 16,
+                            (O_RDWR | O_CREAT) as u64,
+                            0o644,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    4 => {
+                        let f = regs.rax as i32;
+                        assert!(f >= 3);
+                        syscall_exit(SYS_CLOSE, f as u64, 0, 0, 0, 0, 0, regs)
+                    }
+                    5 => {
+                        // newfstatat relative to dirfd
+                        syscall_exit(
+                            SYS_NEWFSTATAT,
+                            df.load(Ordering::SeqCst) as u64,
+                            SCRATCH_VA + 16,
+                            SCRATCH_VA + 128,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    6 => {
+                        assert_eq!(regs.rax, 0);
+                        // newfstatat AT_EMPTY_PATH on dirfd must report S_IFDIR (0o040000)
+                        mem.copy_to_user(asid, SCRATCH_VA + 32, b"\0").unwrap();
+                        syscall_exit(
+                            SYS_NEWFSTATAT,
+                            df.load(Ordering::SeqCst) as u64,
+                            SCRATCH_VA + 32,
+                            SCRATCH_VA + 128,
+                            0x1000,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    7 => {
+                        assert_eq!(regs.rax, 0);
+                        let mut st = [0u8; STAT_SIZE_BYTES];
+                        mem.copy_from_user(asid, SCRATCH_VA + 128, &mut st).unwrap();
+                        let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+                        assert_eq!(
+                            mode & S_IFMT,
+                            0o040_000,
+                            "dirfd AT_EMPTY_PATH must be S_IFDIR"
+                        );
+                        // faccessat AT_EMPTY_PATH on dirfd must succeed
+                        syscall_exit(
+                            SYS_FACCESSAT2,
+                            df.load(Ordering::SeqCst) as u64,
+                            SCRATCH_VA + 32,
+                            F_OK as u64,
+                            0x1000,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    8 => {
+                        assert_eq!(regs.rax, 0);
+                        // readlinkat relative to dirfd on regular file returns EINVAL
+                        syscall_exit(
+                            SYS_READLINKAT,
+                            df.load(Ordering::SeqCst) as u64,
+                            SCRATCH_VA + 16,
+                            SCRATCH_VA + 512,
+                            64,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    9 => {
+                        assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                        // Fork child that chdirs to /sub; parent cwd must stay "/".
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, 0, regs)
+                    }
+                    10 => {
+                        let pid = regs.rax;
+                        cp.store(pid, Ordering::SeqCst);
+                        syscall_exit(SYS_WAIT4, pid, SCRATCH_VA + 256, 0, 0, 0, 0, regs)
+                    }
+                    11 => {
+                        assert_eq!(regs.rax, cp.load(Ordering::SeqCst));
+                        let mut ws = [0u8; 4];
+                        mem.copy_from_user(asid, SCRATCH_VA + 256, &mut ws).unwrap();
+                        assert_eq!((i32::from_le_bytes(ws) >> 8) & 0xFF, 0);
+                        syscall_exit(SYS_GETCWD, SCRATCH_VA + 300, 64, 0, 0, 0, 0, regs)
+                    }
+                    12 => {
+                        assert_eq!(regs.rax, 2, "parent cwd must stay / after fork child chdir");
+                        let mut b = [0u8; 2];
+                        mem.copy_from_user(asid, SCRATCH_VA + 300, &mut b).unwrap();
+                        assert_eq!(&b, b"/\0");
+                        // chdir("/proc") + relative newfstatat("self/exe") + chdir("/dev/null") -> ENOTDIR
+                        mem.copy_to_user(asid, SCRATCH_VA + 400, b"/proc\0")
+                            .unwrap();
+                        syscall_exit(SYS_CHDIR, SCRATCH_VA + 400, 0, 0, 0, 0, 0, regs)
+                    }
+                    13 => {
+                        assert_eq!(regs.rax, 0);
+                        mem.copy_to_user(asid, SCRATCH_VA + 416, b"self/exe\0")
+                            .unwrap();
+                        syscall_exit(
+                            SYS_NEWFSTATAT,
+                            AT_FDCWD,
+                            SCRATCH_VA + 416,
+                            SCRATCH_VA + 128,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    14 => {
+                        assert_eq!(regs.rax, 0);
+                        mem.copy_to_user(asid, SCRATCH_VA + 432, b"/dev/null\0")
+                            .unwrap();
+                        syscall_exit(SYS_CHDIR, SCRATCH_VA + 432, 0, 0, 0, 0, 0, regs)
+                    }
+                    15 => {
+                        assert_eq!(regs.rax, Errno::ENOTDIR.to_linux_ret());
+                        // Spawn CLONE_FS child (shares cwd) -> chdir("/sub") updates parent too!
+                        let ca = CloneArgs {
+                            flags: linux_abi::process::CLONE_FS
+                                | linux_abi::process::CLONE_FILES
+                                | linux_abi::process::CLONE_SIGHAND
+                                | CLONE_VM
+                                | CLONE_THREAD,
+                            pidfd: 0,
+                            child_tid: 0,
+                            parent_tid: 0,
+                            exit_signal: 0,
+                            stack: SCRATCH_VA + 0x2000,
+                            stack_size: 0x1000,
+                            tls: 0,
+                            set_tid: 0,
+                            set_tid_size: 0,
+                            cgroup: 0,
+                        };
+                        let mut cab = [0u8; 88];
+                        cab[0..8].copy_from_slice(&ca.flags.to_le_bytes());
+                        cab[40..48].copy_from_slice(&ca.stack.to_le_bytes());
+                        cab[48..56].copy_from_slice(&ca.stack_size.to_le_bytes());
+                        mem.copy_to_user(asid, SCRATCH_VA + 600, &cab).unwrap();
+                        syscall_exit(SYS_CLONE3, SCRATCH_VA + 600, 88, 0, 0, 0, 0, regs)
+                    }
+                    n => {
+                        if regs.rsp >= SCRATCH_VA + 0x2000 && regs.rsp <= SCRATCH_VA + 0x3000 {
+                            if !tc.load(Ordering::SeqCst) {
+                                tc.store(true, Ordering::SeqCst);
+                                return syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, 0, regs);
+                            }
+                            assert_eq!(regs.rax, 0);
+                            return syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, 0, regs);
+                        }
+                        if !tc.load(Ordering::SeqCst) {
+                            return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0, regs);
+                        }
+                        if regs.rax != 5 {
+                            if n > 40 {
+                                panic!(
+                                    "timed out waiting for CLONE_FS thread chdir; last rax={}",
+                                    regs.rax
+                                );
+                            }
+                            return syscall_exit(
+                                SYS_GETCWD,
+                                SCRATCH_VA + 300,
+                                64,
+                                0,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            );
+                        }
+                        let mut b = [0u8; 5];
+                        mem.copy_from_user(asid, SCRATCH_VA + 300, &mut b).unwrap();
+                        assert_eq!(&b, b"/sub\0");
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            } else {
+                match cs.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            }
+        }),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(120),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(5)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_ppoll_sigmask_immediate_wake_and_sa_onstack_restore() {
+    use linux_abi::signals::{SA_ONSTACK, SA_RESTORER, SIG_SETMASK};
+    use linux_abi::syscall::{SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN};
+
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let alt_base = 0x00A0_0000u64;
+    let alt_size = 0x4000u64;
+    let handler_va = 0x0040_1000u64;
+    let restorer_va = 0x0040_1000u64;
+    let sigusr1_bit = 1u64 << (SIGUSR1 - 1);
+    let saw_handler = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sh = saw_handler.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    0x2000,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    assert_eq!(regs.rax, SCRATCH_VA);
+                    syscall_exit(
+                        SYS_MMAP,
+                        alt_base,
+                        alt_size,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                2 => {
+                    assert_eq!(regs.rax, alt_base);
+                    let mut ss = [0u8; SIGSTACK_SIZE];
+                    ss[0..8].copy_from_slice(&alt_base.to_le_bytes());
+                    ss[16..24].copy_from_slice(&alt_size.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA, &ss).unwrap();
+                    syscall_exit(SYS_SIGALTSTACK, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    // Install SIGUSR1 handler with SA_ONSTACK | SA_RESTORER.
+                    let mut sa = [0u8; 32];
+                    sa[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                    sa[8..16].copy_from_slice(&(SA_ONSTACK | SA_RESTORER).to_le_bytes());
+                    sa[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, &sa).unwrap();
+                    syscall_exit(
+                        SYS_RT_SIGACTION,
+                        SIGUSR1 as u64,
+                        SCRATCH_VA + 64,
+                        0,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    // Block SIGUSR1.
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, &sigusr1_bit.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RT_SIGPROCMASK,
+                        SIG_SETMASK as u64,
+                        SCRATCH_VA + 128,
+                        0,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                5 => {
+                    assert_eq!(regs.rax, 0);
+                    // Raise SIGUSR1 while blocked (stays pending).
+                    syscall_exit(SYS_KILL, 1, SIGUSR1 as u64, 0, 0, 0, 0, regs)
+                }
+                6 => {
+                    assert_eq!(regs.rax, 0);
+                    // Open pipe so ppoll has a non-ready fd.
+                    syscall_exit(SYS_PIPE2, SCRATCH_VA + 160, 0, 0, 0, 0, 0, regs)
+                }
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut fds = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 160, &mut fds)
+                        .unwrap();
+                    let rfd = i32::from_le_bytes(fds[0..4].try_into().unwrap());
+                    let pfd = PollFd {
+                        fd: rfd,
+                        events: POLLIN as i16,
+                        revents: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 200, &pfd.to_le_bytes())
+                        .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 220, &0u64.to_le_bytes())
+                        .unwrap();
+                    // ppoll with timeout = NULL and sigmask = 0 must wake IMMEDIATELY with -EINTR!
+                    syscall_exit(
+                        SYS_PPOLL,
+                        SCRATCH_VA + 200,
+                        1,
+                        0,
+                        SCRATCH_VA + 220,
+                        8,
+                        0,
+                        regs,
+                    )
+                }
+                8 => {
+                    // We are now inside the SA_ONSTACK SIGUSR1 handler!
+                    assert!(
+                    regs.rsp >= alt_base && regs.rsp < alt_base + alt_size,
+                    "SA_ONSTACK handler rsp={:#x} must be inside alt stack [{alt_base:#x}, {:#x})",
+                    regs.rsp,
+                    alt_base + alt_size
+                );
+                    assert_eq!(regs.rdi, SIGUSR1 as u64);
+                    sh.store(true, Ordering::SeqCst);
+                    // Attempting to change sigaltstack while on alt stack must return EPERM.
+                    syscall_exit(
+                        SYS_SIGALTSTACK,
+                        SCRATCH_VA,
+                        SCRATCH_VA + 300,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                9 => {
+                    assert_eq!(regs.rax, Errno::EPERM.to_linux_ret());
+                    // Query old_ss (ss_va == 0) must report SS_ONSTACK.
+                    syscall_exit(SYS_SIGALTSTACK, 0, SCRATCH_VA + 300, 0, 0, 0, 0, regs)
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut old = [0u8; SIGSTACK_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 300, &mut old)
+                        .unwrap();
+                    let flags = i32::from_le_bytes(old[8..12].try_into().unwrap());
+                    assert_ne!(flags & linux_abi::SS_ONSTACK, 0);
+                    // Simulate handler `ret` popping pretcode so `sa_restorer` sees frame_va + 8.
+                    regs.rsp += 8;
+                    syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, 0, regs)
+                }
+                11 => {
+                    assert_eq!(regs.rax, Errno::EINTR.to_linux_ret());
+                    // Confirm SIGUSR1 is blocked again after rt_sigreturn.
+                    syscall_exit(
+                        SYS_RT_SIGPROCMASK,
+                        SIG_SETMASK as u64,
+                        0,
+                        SCRATCH_VA + 360,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => {
+                    assert_eq!(regs.rax, 0);
+                    let mut cur = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 360, &mut cur)
+                        .unwrap();
+                    assert_eq!(
+                        u64::from_le_bytes(cur),
+                        sigusr1_bit,
+                        "ppoll original sigmask must be restored after handler returns"
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(80),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(11)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+    assert!(saw_handler.load(Ordering::SeqCst));
+}
+
+#[test]
+fn lx31a_map_denywrite_unfaulted_file_mmap_erange_and_madvise_enomem() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let data = vec![0xAAu8; 8192];
+    let blk = build_snapfs(&[("/init", &init_elf), ("/buf", &data)]);
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let fbuf_va = Arc::new(AtomicU64::new(0));
+    let fv = fbuf_va.clone();
+    let bfd = Arc::new(AtomicI32::new(-1));
+    let bf = bfd.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    assert_eq!(regs.rax, SCRATCH_VA);
+                    // getcwd(buf, 0) must return ERANGE.
+                    syscall_exit(SYS_GETCWD, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                2 => {
+                    assert_eq!(regs.rax, Errno::ERANGE.to_linux_ret());
+                    // madvise on unmapped range must return ENOMEM even for hint-only MADV_NORMAL.
+                    syscall_exit(
+                        SYS_MADVISE,
+                        0x2000_0000,
+                        PAGE_SIZE,
+                        MADV_NORMAL as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                3 => {
+                    assert_eq!(regs.rax, Errno::ENOMEM.to_linux_ret());
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/buf\0").unwrap();
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA,
+                        O_RDWR as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    bf.store(fd, Ordering::SeqCst);
+                    // MAP_DENYWRITE (0x0800) on file-backed MAP_PRIVATE mapping must succeed.
+                    syscall_exit(SYS_MMAP, 0, 8192, 3, 0x02 | 0x0800, fd as u64, 0, regs)
+                }
+                5 => {
+                    assert!(regs.rax > 0);
+                    fv.store(regs.rax, Ordering::SeqCst);
+                    // Write newfstatat output directly into unfaulted MAP_PRIVATE file-backed page!
+                    syscall_exit(
+                        SYS_NEWFSTATAT,
+                        AT_FDCWD,
+                        SCRATCH_VA,
+                        regs.rax,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    assert_eq!(
+                        regs.rax, 0,
+                        "newfstatat into unfaulted file-mmap must succeed"
+                    );
+                    // Write getrusage output directly into second unfaulted file-mmap page!
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_SELF as u64,
+                        fv.load(Ordering::SeqCst) + PAGE_SIZE,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(
+                        regs.rax, 0,
+                        "getrusage into unfaulted file-mmap must succeed"
+                    );
+                    let mut ru = [0u8; RUSAGE_SIZE];
+                    mem.copy_from_user(asid, fv.load(Ordering::SeqCst) + PAGE_SIZE, &mut ru)
+                        .unwrap();
+                    let tv_sec = i64::from_le_bytes(ru[0..8].try_into().unwrap());
+                    let tv_usec = i64::from_le_bytes(ru[8..16].try_into().unwrap());
+                    assert!(tv_sec >= 0 && (0..1_000_000).contains(&tv_usec));
+                    syscall_exit(
+                        SYS_CLOSE,
+                        bf.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(60),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(9)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
 }

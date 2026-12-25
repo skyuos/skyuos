@@ -35,8 +35,12 @@ typedef i64 ssize_t;
 #define SYS_SCHED_YIELD       24
 #define SYS_MADVISE           28
 #define SYS_NANOSLEEP         35
+#define SYS_RT_SIGACTION      13
+#define SYS_RT_SIGPROCMASK    14
+#define SYS_RT_SIGRETURN      15
 #define SYS_FORK              57
 #define SYS_WAIT4             61
+#define SYS_KILL              62
 #define SYS_FCNTL             72
 #define SYS_GETCWD            79
 #define SYS_CHDIR             80
@@ -74,6 +78,7 @@ typedef i64 ssize_t;
 #define O_CREAT             0100
 #define O_TRUNC             01000
 #define O_NONBLOCK          04000
+#define O_DIRECTORY         0200000
 #define FD_CLOEXEC          1
 #define F_GETFD             1
 #define F_GETFL             3
@@ -83,6 +88,7 @@ typedef i64 ssize_t;
 #define PROT_WRITE          0x2
 #define MAP_PRIVATE         0x02
 #define MAP_ANONYMOUS       0x20
+#define MAP_DENYWRITE       0x0800
 #define MAP_NORESERVE       0x4000
 #define MAP_POPULATE        0x8000
 #define MAP_STACK           0x20000
@@ -116,7 +122,13 @@ typedef i64 ssize_t;
 #define PR_SET_VMA          0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
 
+#define SS_ONSTACK          1
 #define SS_DISABLE          2
+#define SIGUSR1             10
+#define SIG_SETMASK         2
+#define SA_RESTORER         0x04000000UL
+#define SA_ONSTACK          0x08000000UL
+
 #define RUSAGE_SELF         0
 #define RUSAGE_CHILDREN     (-1)
 #define RUSAGE_THREAD       1
@@ -141,6 +153,8 @@ typedef i64 ssize_t;
 #define RSEQ_FLAG_UNREGISTER 1
 #define RSEQ_SIG             0x53053053U
 
+#define EPERM               1
+#define EINTR               4
 #define EINVAL              22
 #define ENOTTY              25
 #define ENOTDIR             20
@@ -151,6 +165,13 @@ typedef i64 ssize_t;
 #define S_IFMT              0170000U
 #define S_IFREG             0100000U
 #define S_IFDIR             0040000U
+
+struct sigaction_abi {
+    u64 sa_handler;
+    u64 sa_flags;
+    u64 sa_restorer;
+    u64 sa_mask;
+};
 
 struct timespec {
     i64 tv_sec;
@@ -334,9 +355,10 @@ static void case_vm_prot_none_512m_and_madvise(void) {
     }
     if (sys3(SYS_MADVISE, sub, 4096UL, MADV_NORMAL) != 0 ||
         sys3(SYS_MADVISE, sub, 4096UL, MADV_FREE) != 0 ||
-        sys3(SYS_MADVISE, sub, 4096UL, 999) != -EINVAL) {
+        sys3(SYS_MADVISE, sub, 4096UL, 999) != -EINVAL ||
+        sys3(SYS_MADVISE, 0x20000000UL, 4096UL, MADV_NORMAL) != -ENOMEM) {
         (void)sys2(SYS_MUNMAP, (u64)addr, HUGE);
-        report_case("vm_prot_none_512m_and_madvise", 0, "madvise hints/EINVAL failed");
+        report_case("vm_prot_none_512m_and_madvise", 0, "madvise hints/EINVAL/ENOMEM failed");
         return;
     }
     if (sys2(SYS_MUNMAP, (u64)addr, HUGE) != 0) {
@@ -352,10 +374,21 @@ static void case_vm_prot_none_512m_and_madvise(void) {
     }
     *(volatile u64 *)(u64)stk = 0x55AAUL;
     (void)sys2(SYS_MUNMAP, (u64)stk, 8192UL);
+    /* Verify MAP_DENYWRITE is accepted on file-backed mmap. */
+    i64 ifd = sys4(SYS_OPENAT, (u64)AT_FDCWD, (u64)"/init", O_RDONLY, 0);
+    if (ifd >= 0) {
+        i64 fm = sys6(SYS_MMAP, 0, 4096UL, PROT_READ, MAP_PRIVATE | MAP_DENYWRITE, (u64)ifd, 0);
+        (void)sys1(SYS_CLOSE, (u64)ifd);
+        if (fm < 0) {
+            report_case("vm_prot_none_512m_and_madvise", 0, "MAP_DENYWRITE file mmap failed");
+            return;
+        }
+        (void)sys2(SYS_MUNMAP, (u64)fm, 4096UL);
+    }
     report_case("vm_prot_none_512m_and_madvise", 1, NULL);
 }
 
-/* ---- Case 2: getcwd, chdir, newfstatat, access/faccessat/faccessat2 ---- */
+/* ---- Case 2: getcwd, chdir, newfstatat, access/faccessat/faccessat2, dirfd, pseudo cwd ---- */
 static void case_fs_cwd_chdir_newfstatat_access(void) {
     char buf[128];
     i64 n = sys2(SYS_GETCWD, (u64)buf, sizeof(buf));
@@ -363,7 +396,8 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "initial getcwd != /");
         return;
     }
-    if (sys2(SYS_GETCWD, (u64)buf, 1) != -ERANGE) {
+    if (sys2(SYS_GETCWD, (u64)buf, 0) != -ERANGE ||
+        sys2(SYS_GETCWD, (u64)buf, 1) != -ERANGE) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "getcwd ERANGE");
         return;
     }
@@ -371,6 +405,22 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "mkdirat /lx31dir");
         return;
     }
+    /* Open directory fd with O_DIRECTORY and verify *at + AT_EMPTY_PATH -> S_IFDIR. */
+    i64 dfd = sys4(SYS_OPENAT, (u64)AT_FDCWD, (u64)"/lx31dir", O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) {
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "openat O_DIRECTORY");
+        return;
+    }
+    struct stat_abi st;
+    if (sys4(SYS_NEWFSTATAT, (u64)dfd, (u64)"", (u64)&st, AT_EMPTY_PATH) != 0 ||
+        (st.st_mode & S_IFMT) != S_IFDIR ||
+        sys4(SYS_FACCESSAT2, (u64)dfd, (u64)"", F_OK, AT_EMPTY_PATH) != 0) {
+        (void)sys1(SYS_CLOSE, (u64)dfd);
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "dirfd AT_EMPTY_PATH");
+        return;
+    }
+    (void)sys1(SYS_CLOSE, (u64)dfd);
+
     if (sys1(SYS_CHDIR, (u64)"/lx31dir") != 0) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "chdir /lx31dir");
         return;
@@ -378,6 +428,19 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
     n = sys2(SYS_GETCWD, (u64)buf, sizeof(buf));
     if (n != 9 || !seq(buf, "/lx31dir")) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "getcwd /lx31dir");
+        return;
+    }
+    /* Verify per-process cwd isolation across fork. */
+    i64 fpid = sys0(SYS_FORK);
+    if (fpid == 0) {
+        (void)sys1(SYS_CHDIR, (u64)"/");
+        (void)sys1(SYS_EXIT_GROUP, 0);
+    }
+    i32 fws = 0;
+    if (fpid > 0) (void)sys4(SYS_WAIT4, (u64)fpid, (u64)&fws, 0, 0);
+    n = sys2(SYS_GETCWD, (u64)buf, sizeof(buf));
+    if (n != 9 || !seq(buf, "/lx31dir")) {
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "fork child modified parent cwd");
         return;
     }
     i64 fd = sys4(SYS_OPENAT, (u64)AT_FDCWD, (u64)"hello.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -392,7 +455,6 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "chdir file != ENOTDIR");
         return;
     }
-    struct stat_abi st;
     if (sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"hello.txt", (u64)&st, 0) != 0 ||
         (st.st_mode & S_IFMT) != S_IFREG || st.st_size != 5) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "newfstatat relative");
@@ -410,9 +472,11 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         return;
     }
     if (sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != 0 ||
+        sys1(SYS_CHDIR, (u64)"/proc") != 0 ||
+        sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"self/exe", (u64)&st, 0) != 0 ||
         sys1(SYS_CHDIR, (u64)"/lx31dir/..") != 0 ||
         sys1(SYS_RMDIR, (u64)"/lx31dir") != 0) {
-        report_case("fs_cwd_chdir_newfstatat_access", 0, "cleanup failed");
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "pseudo cwd/cleanup failed");
         return;
     }
     n = sys2(SYS_GETCWD, (u64)buf, sizeof(buf));
@@ -511,8 +575,9 @@ static void case_startup_ioctl_capget_prctl_aff(void) {
         report_case("startup_ioctl_capget_prctl_aff", 0, "sched_yield");
         return;
     }
-    u8 rusage[144];
+    i64 rusage[18];
     if (sys2(SYS_GETRUSAGE, RUSAGE_SELF, (u64)rusage) != 0 ||
+        rusage[0] < 0 || rusage[1] < 0 || rusage[1] >= 1000000 ||
         sys2(SYS_GETRUSAGE, RUSAGE_THREAD, (u64)rusage) != 0 ||
         sys2(SYS_GETRUSAGE, RUSAGE_CHILDREN, (u64)rusage) != 0 ||
         sys2(SYS_GETRUSAGE, 99, (u64)rusage) != -EINVAL) {
@@ -570,6 +635,19 @@ static void case_proc_threads_futex_rseq(void) {
         report_case("proc_threads_futex_rseq", 0, "fork rseq inherit failed");
         return;
     }
+    /* Verify malformed rseq_cs triggers SIGSEGV on signal delivery in a forked child. */
+    i64 apid = sys0(SYS_FORK);
+    if (apid == 0) {
+        rs.rseq_cs = 0x12345679UL; /* unaligned */
+        (void)sys2(SYS_KILL, (u64)sys0(SYS_GETTID), SIGUSR1);
+        (void)sys1(SYS_EXIT_GROUP, 3);
+    }
+    ws = 0;
+    if (apid > 0) (void)sys4(SYS_WAIT4, (u64)apid, (u64)&ws, 0, 0);
+    if ((ws & 0x7F) != 11) {
+        report_case("proc_threads_futex_rseq", 0, "rseq abort != SIGSEGV");
+        return;
+    }
     if (sys4(SYS_RSEQ, (u64)&rs, sizeof(rs), RSEQ_FLAG_UNREGISTER, RSEQ_SIG) != 0) {
         report_case("proc_threads_futex_rseq", 0, "rseq unregister failed");
         return;
@@ -589,7 +667,6 @@ static void case_proc_threads_futex_rseq(void) {
         report_case("proc_threads_futex_rseq", 0, "clone3 failed");
         return;
     }
-    /* Wait for CLONE_CHILD_CLEARTID via futex when still non-zero. */
     i32 cur = g_child_tid_word;
     if (cur != 0) {
         struct timespec ts = { 1, 0 };
@@ -600,8 +677,34 @@ static void case_proc_threads_futex_rseq(void) {
     report_case("proc_threads_futex_rseq", ok, "thread/futex cleartid");
 }
 
-/* ---- Case 6: sigaltstack + timers ---- */
+/* ---- Case 6: sigaltstack + SA_ONSTACK + ppoll sigmask + timers ---- */
 static u8 g_altstack[8192] __attribute__((aligned(16)));
+static volatile i32 g_onstack_ok = 0;
+static volatile i32 g_onstack_eperm_ok = 0;
+
+__attribute__((naked))
+static void sig_restorer(void) {
+    __asm__ volatile(
+        "mov $15, %rax\n\t"
+        "syscall\n\t"
+        "ud2\n\t");
+}
+
+static void onstack_handler(int sig) {
+    u64 rsp = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+    u64 base = (u64)g_altstack;
+    if (sig == SIGUSR1 && rsp >= base && rsp < base + sizeof(g_altstack)) {
+        g_onstack_ok = 1;
+    }
+    struct stack_t_abi q;
+    if (sys2(SYS_SIGALTSTACK, 0, (u64)&q) == 0 && (q.ss_flags & SS_ONSTACK) != 0) {
+        struct stack_t_abi dis = { 0, SS_DISABLE, 0, 0 };
+        if (sys2(SYS_SIGALTSTACK, (u64)&dis, 0) == -EPERM) {
+            g_onstack_eperm_ok = 1;
+        }
+    }
+}
 
 static void case_sig_altstack_and_timers(void) {
     struct stack_t_abi old_ss, new_ss;
@@ -609,7 +712,6 @@ static void case_sig_altstack_and_timers(void) {
         report_case("sig_altstack_and_timers", 0, "initial sigaltstack");
         return;
     }
-    /* Tiny stack must return ENOMEM. */
     new_ss.ss_sp = (u64)g_altstack;
     new_ss.ss_flags = 0;
     new_ss.pad = 0;
@@ -623,12 +725,34 @@ static void case_sig_altstack_and_timers(void) {
         report_case("sig_altstack_and_timers", 0, "sigaltstack install");
         return;
     }
-    if (sys2(SYS_SIGALTSTACK, 0, (u64)&old_ss) != 0 ||
-        old_ss.ss_sp != (u64)g_altstack || old_ss.ss_size != sizeof(g_altstack) ||
-        old_ss.ss_flags != 0) {
-        report_case("sig_altstack_and_timers", 0, "sigaltstack query");
+    /* Install SA_ONSTACK SIGUSR1 handler, block SIGUSR1, raise it, wake immediately via ppoll. */
+    g_onstack_ok = 0;
+    g_onstack_eperm_ok = 0;
+    struct sigaction_abi sa = { (u64)onstack_handler, SA_ONSTACK | SA_RESTORER, (u64)sig_restorer, 0 };
+    if (sys4(SYS_RT_SIGACTION, SIGUSR1, (u64)&sa, 0, 8) != 0) {
+        report_case("sig_altstack_and_timers", 0, "rt_sigaction");
         return;
     }
+    u64 blk_mask = 1UL << (SIGUSR1 - 1);
+    u64 empty_mask = 0;
+    u64 after_mask = 0;
+    int pfd[2];
+    if (sys2(SYS_PIPE2, (u64)pfd, 0) != 0) {
+        report_case("sig_altstack_and_timers", 0, "pipe2");
+        return;
+    }
+    (void)sys4(SYS_RT_SIGPROCMASK, SIG_SETMASK, (u64)&blk_mask, 0, 8);
+    (void)sys2(SYS_KILL, (u64)sys0(SYS_GETTID), SIGUSR1);
+    struct pollfd wait_fd = { pfd[0], POLLIN, 0 };
+    i64 pr = sys5(SYS_PPOLL, (u64)&wait_fd, 1, 0, (u64)&empty_mask, 8);
+    (void)sys4(SYS_RT_SIGPROCMASK, SIG_SETMASK, 0, (u64)&after_mask, 8);
+    (void)sys1(SYS_CLOSE, (u64)pfd[0]);
+    (void)sys1(SYS_CLOSE, (u64)pfd[1]);
+    if (pr != -EINTR || !g_onstack_ok || !g_onstack_eperm_ok || after_mask != blk_mask) {
+        report_case("sig_altstack_and_timers", 0, "ppoll/SA_ONSTACK/mask restore");
+        return;
+    }
+    (void)sys4(SYS_RT_SIGPROCMASK, SIG_SETMASK, (u64)&empty_mask, 0, 8);
     new_ss.ss_sp = 0;
     new_ss.ss_flags = SS_DISABLE;
     new_ss.ss_size = 0;
@@ -666,12 +790,14 @@ static void case_ipc_poll_and_ppoll(void) {
     fds[0].fd = pfd[0]; fds[0].events = POLLIN; fds[0].revents = 0;
     fds[1].fd = -1;     fds[1].events = POLLIN; fds[1].revents = 0x77;
     fds[2].fd = 999;    fds[2].events = POLLIN; fds[2].revents = 0;
-    if (sys3(SYS_POLL, (u64)fds, 3, 0) != 1 || fds[1].revents != 0 ||
-        (fds[2].revents & POLLNVAL) == 0) {
+    if (sys3(SYS_POLL, (u64)fds, 3, 0) != 1 ||
+        fds[0].fd != pfd[0] || fds[0].events != POLLIN ||
+        fds[1].fd != -1 || fds[1].events != POLLIN || fds[1].revents != 0 ||
+        fds[2].fd != 999 || (fds[2].revents & POLLNVAL) == 0) {
         (void)sys1(SYS_CLOSE, (u64)pfd[0]);
         (void)sys1(SYS_CLOSE, (u64)pfd[1]);
         (void)sys1(SYS_CLOSE, (u64)efd);
-        report_case("ipc_poll_and_ppoll", 0, "poll POLLNVAL/skip");
+        report_case("ipc_poll_and_ppoll", 0, "poll POLLNVAL/skip/no-clobber");
         return;
     }
     /* Timeout = 2 ms on empty pipe & eventfd via ppoll. */

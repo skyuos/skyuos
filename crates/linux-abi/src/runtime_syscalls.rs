@@ -1,24 +1,25 @@
-//! Runtime syscall codecs and helpers introduced for `LX31` Python/Node startup compatibility.
+//! Runtime syscall codecs and helpers introduced for `LX31a-runtime-prereqs`.
 //!
 //! All types and helpers are `#![no_std]`, `#![forbid(unsafe_code)]`, panic-free, and use
 //! explicit little-endian byte codecs for Linux x86-64 ABI structures (`pollfd`, `stack_t`,
 //! `rusage`, `__user_cap_header_struct`, `__user_cap_data_struct`).
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
-use snapfs_core::{FsOps, ObjectType};
+use snapfs_core::{FsOps, ObjHandle, ObjectType};
 
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use crate::file_syscalls::{
-    compose_posix_mode, FsContext, LinuxStat, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW,
-    STAT_SIZE_BYTES,
+    compose_posix_mode, resolve_base_dir, FsContext, LinuxStat, AT_EMPTY_PATH, AT_FDCWD,
+    AT_SYMLINK_NOFOLLOW, STAT_SIZE_BYTES,
 };
 use crate::misc_syscalls::{
-    fstat_for_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs, PseudoPathMatch,
+    fstat_for_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch,
 };
 use crate::process::{Credentials, RUSAGE_SIZE};
 use crate::scheduler::NSEC_PER_SEC;
@@ -128,6 +129,106 @@ pub const MAX_POLL_FDS: usize = 1024;
 /// Maximum path length for `getcwd` / `chdir` / `newfstatat` / `access` / `readlinkat`.
 pub const MAX_RUNTIME_PATH_LEN: usize = 4096;
 
+/// Opaque identifier for a refcounted [`FsInfo`] entry (shared across tasks only via `CLONE_FS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FsInfoId(pub u64);
+
+/// Per-process (or `CLONE_FS`-shared) filesystem working-directory state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsInfo {
+    /// Backing SnapFS directory handle used when `pseudo_cwd` is `None`.
+    pub cwd_handle: ObjHandle,
+    /// Canonical normalized absolute POSIX path for `getcwd`.
+    pub cwd_path: Vec<u8>,
+    /// Populated when `chdir` targeted a pseudo-directory (`/dev`, `/proc`, `/proc/self`,
+    /// `/proc/self/fd`).
+    pub pseudo_cwd: Option<PseudoNode>,
+}
+
+struct FsInfoEntry {
+    info: FsInfo,
+    refs: usize,
+}
+
+/// Refcounted table of [`FsInfo`] instances keyed by [`FsInfoId`].
+#[derive(Default)]
+pub struct FsInfoTable {
+    entries: BTreeMap<FsInfoId, FsInfoEntry>,
+    next_id: u64,
+}
+
+impl FsInfoTable {
+    /// Creates a new table seeded with an initial root [`FsInfo`] entry (refcount 1).
+    pub fn new(root_handle: ObjHandle) -> (Self, FsInfoId) {
+        let mut table = Self {
+            entries: BTreeMap::new(),
+            next_id: 2,
+        };
+        let id = FsInfoId(1);
+        table.entries.insert(
+            id,
+            FsInfoEntry {
+                info: FsInfo {
+                    cwd_handle: root_handle,
+                    cwd_path: vec![b'/'],
+                    pseudo_cwd: None,
+                },
+                refs: 1,
+            },
+        );
+        (table, id)
+    }
+
+    /// Clones `src_id` into a brand-new unshared [`FsInfoId`] (refcount 1) for `fork` / non-`CLONE_FS`.
+    pub fn clone_entry(&mut self, src_id: FsInfoId) -> FsInfoId {
+        let cloned = self
+            .entries
+            .get(&src_id)
+            .map(|e| e.info.clone())
+            .expect("FsInfoTable::clone_entry: valid src_id");
+        let id = FsInfoId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entries.insert(
+            id,
+            FsInfoEntry {
+                info: cloned,
+                refs: 1,
+            },
+        );
+        id
+    }
+
+    /// Increments the reference count on `id` when sharing via `CLONE_FS`.
+    pub fn retain(&mut self, id: FsInfoId) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.refs = entry.refs.saturating_add(1);
+        }
+    }
+
+    /// Decrements the reference count on `id`, freeing the entry when it drops to zero.
+    pub fn release(&mut self, id: FsInfoId) {
+        let remove = if let Some(entry) = self.entries.get_mut(&id) {
+            entry.refs = entry.refs.saturating_sub(1);
+            entry.refs == 0
+        } else {
+            false
+        };
+        if remove {
+            self.entries.remove(&id);
+        }
+    }
+
+    /// Returns a shared reference to the [`FsInfo`] for `id`.
+    pub fn get(&self, id: FsInfoId) -> Option<&FsInfo> {
+        self.entries.get(&id).map(|e| &e.info)
+    }
+
+    /// Returns a mutable reference to the [`FsInfo`] for `id`.
+    pub fn get_mut(&mut self, id: FsInfoId) -> Option<&mut FsInfo> {
+        self.entries.get_mut(&id).map(|e| &mut e.info)
+    }
+}
+
 /// Decoded Linux `struct pollfd` (8 bytes, little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PollFd {
@@ -164,7 +265,6 @@ pub fn encode_sigstack(ss: SigStack) -> [u8; SIGSTACK_SIZE] {
     let mut out = [0u8; SIGSTACK_SIZE];
     out[0..8].copy_from_slice(&ss.ss_sp.to_le_bytes());
     out[8..12].copy_from_slice(&ss.ss_flags.to_le_bytes());
-    // bytes 12..16 are padding (zeroed)
     out[16..24].copy_from_slice(&ss.ss_size.to_le_bytes());
     out
 }
@@ -176,6 +276,17 @@ pub const fn disabled_sigstack() -> SigStack {
         ss_flags: SS_DISABLE,
         _pad: 0,
         ss_size: 0,
+    }
+}
+
+/// Returns `true` if `rsp` currently lies inside an enabled alternate signal stack `ss`.
+pub const fn on_alt_stack(rsp: u64, ss: SigStack) -> bool {
+    if (ss.ss_flags & SS_DISABLE) != 0 || ss.ss_sp == 0 || ss.ss_size == 0 {
+        return false;
+    }
+    match ss.ss_sp.checked_add(ss.ss_size) {
+        Some(end) => rsp >= ss.ss_sp && rsp < end,
+        None => false,
     }
 }
 
@@ -220,28 +331,37 @@ pub fn validate_new_sigstack(new_ss: SigStack) -> Result<SigStack, Errno> {
     })
 }
 
-/// Per-task runtime metadata tracked by `AgentKernel` for `LX31` syscalls (`prctl`, `sigaltstack`).
+/// Per-task runtime metadata tracked by `AgentKernel` for `LX31a` syscalls (`prctl`,
+/// `sigaltstack`, per-process `FsInfo`, `ppoll` pending sigmask restore, and `getrusage` CPU time).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRuntimeState {
     /// Thread name (`PR_SET_NAME` / `PR_GET_NAME`), NUL-terminated inside 16 bytes.
     pub comm: [u8; TASK_COMM_LEN],
     /// `PR_SET_NO_NEW_PRIVS` flag (`false` initially).
     pub no_new_privs: bool,
-    /// `PR_SET_DUMPABLE` flag (`1` initially).
+    /// `PR_SET_DUMPABLE` flag (`true` initially).
     pub dumpable: bool,
     /// Alternate signal stack (`sigaltstack`).
     pub alt_stack: SigStack,
+    /// Refcounted filesystem working-directory state (`CLONE_FS` shares this ID).
+    pub fs_info: FsInfoId,
+    /// Original signal mask saved by `ppoll` across `-EINTR` until signal delivery / return.
+    pub pending_sigmask_restore: Option<u64>,
+    /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
+    pub user_cpu_ns: u64,
+    /// Accumulated user-mode execution time of waited-for children (`RUSAGE_CHILDREN`).
+    pub children_cpu_ns: u64,
 }
 
 impl Default for TaskRuntimeState {
     fn default() -> Self {
-        Self::new(b"init")
+        Self::new(b"init", FsInfoId(1))
     }
 }
 
 impl TaskRuntimeState {
-    /// Creates a new [`TaskRuntimeState`] initialized with `comm_name` (truncated to 15 bytes).
-    pub fn new(comm_name: &[u8]) -> Self {
+    /// Creates a new [`TaskRuntimeState`] initialized with `comm_name` and `fs_info`.
+    pub fn new(comm_name: &[u8], fs_info: FsInfoId) -> Self {
         let mut comm = [0u8; TASK_COMM_LEN];
         let n = comm_name.len().min(TASK_COMM_LEN - 1);
         comm[..n].copy_from_slice(&comm_name[..n]);
@@ -250,6 +370,10 @@ impl TaskRuntimeState {
             no_new_privs: false,
             dumpable: true,
             alt_stack: disabled_sigstack(),
+            fs_info,
+            pending_sigmask_restore: None,
+            user_cpu_ns: 0,
+            children_cpu_ns: 0,
         }
     }
 
@@ -330,7 +454,6 @@ pub fn sys_ioctl<F: VerifiedFrame>(
     cmd: u64,
     arg: u64,
 ) -> Result<u64, Errno> {
-    // Validate fd exists before inspecting cmd.
     let _ = fds.get(fd)?;
     match cmd {
         FIOCLEX => {
@@ -391,7 +514,6 @@ pub fn sys_capget<F: VerifiedFrame>(
         _LINUX_CAPABILITY_VERSION_1 => 1usize,
         _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3 => 2usize,
         _ => {
-            // Match Linux capget(2): write supported v3 version back to header on EINVAL.
             ensure_writable(frame, hdr_va, 4)?;
             frame
                 .user_space_mut()
@@ -446,18 +568,22 @@ pub fn sys_sched_getaffinity<F: VerifiedFrame>(
     Ok(8)
 }
 
-/// Implements `getrusage(who, usage)` with monotonic elapsed CPU time approximation.
+/// Implements `getrusage(who, usage)` with accumulated per-task `user_cpu_ns`.
+#[allow(clippy::too_many_arguments)]
 pub fn sys_getrusage<F: VerifiedFrame>(
     frame: &mut F,
     asid: u16,
     who: i32,
     usage_va: u64,
-    elapsed_ns: u64,
+    self_ns: u64,
+    thread_ns: u64,
+    children_ns: u64,
     mut ensure_writable: impl FnMut(&mut F, u64, usize) -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
     let utime_ns = match who {
-        RUSAGE_SELF | RUSAGE_THREAD => elapsed_ns,
-        RUSAGE_CHILDREN => 0,
+        RUSAGE_SELF => self_ns,
+        RUSAGE_THREAD => thread_ns,
+        RUSAGE_CHILDREN => children_ns,
         _ => return Err(Errno::EINVAL),
     };
     validate_user_range(usage_va, RUSAGE_SIZE)?;
@@ -465,7 +591,6 @@ pub fn sys_getrusage<F: VerifiedFrame>(
     let mut buf = [0u8; RUSAGE_SIZE];
     let sec = (utime_ns / NSEC_PER_SEC) as i64;
     let usec = ((utime_ns % NSEC_PER_SEC) / 1000) as i64;
-    // `struct timeval ru_utime` resides at offset 0 (tv_sec i64, tv_usec i64).
     buf[0..8].copy_from_slice(&sec.to_le_bytes());
     buf[8..16].copy_from_slice(&usec.to_le_bytes());
     frame
@@ -515,24 +640,27 @@ pub fn check_mode_access(
     Ok(())
 }
 
-/// Resolves `dirfd` + `path` for `newfstatat` / `faccessat` / `readlinkat`.
-fn resolve_at_base(
-    fds: &FDTable,
-    ctx: &FsContext,
+/// Resolves a path candidate against `pseudo_cwd` when `dirfd == AT_FDCWD` and `path` is relative.
+fn try_resolve_pseudo_node(
     dirfd: i32,
+    cwd_path: &[u8],
+    pseudo_cwd: Option<PseudoNode>,
     path: &[u8],
-) -> Result<snapfs_core::ObjHandle, Errno> {
-    if !path.is_empty() && path[0] == b'/' {
-        return Ok(ctx.root());
+) -> Result<Option<PseudoNode>, Errno> {
+    if path.starts_with(b"/") {
+        return match resolve_pseudo_path(path)? {
+            PseudoPathMatch::Node(node) => Ok(Some(node)),
+            _ => Ok(None),
+        };
     }
-    if dirfd == AT_FDCWD {
-        return Ok(ctx.cwd());
+    if dirfd == AT_FDCWD && pseudo_cwd.is_some() {
+        let abs = normalize_posix_path(cwd_path, path)?;
+        return match resolve_pseudo_path(&abs)? {
+            PseudoPathMatch::Node(node) => Ok(Some(node)),
+            _ => Ok(None),
+        };
     }
-    let ofd = fds.get(dirfd)?;
-    match ofd.kind {
-        OfdKind::File(handle) => Ok(handle),
-        _ => Err(Errno::ENOTDIR),
-    }
+    Ok(None)
 }
 
 /// Implements `newfstatat(dirfd, pathname, statbuf, flags)` over `PseudoFs` and `SnapFS`.
@@ -542,6 +670,8 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
+    cwd_path: &[u8],
+    pseudo_cwd: Option<PseudoNode>,
     pseudo: &PseudoFs,
     snap: &ProcSnapshot<'_>,
     asid: u16,
@@ -558,12 +688,16 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
     let path = copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
     let st = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
         if dirfd == AT_FDCWD {
-            let attr = fs.getattr(ctx.cwd()).map_err(Errno::from)?;
-            LinuxStat::from_file_attr(&attr)
+            if let Some(node) = pseudo_cwd {
+                fstat_for_pseudo_node(node, Some(snap))
+            } else {
+                let attr = fs.getattr(ctx.cwd()).map_err(Errno::from)?;
+                LinuxStat::from_file_attr(&attr)
+            }
         } else {
             let ofd = fds.get(dirfd)?;
             match ofd.kind {
-                OfdKind::File(h) => {
+                OfdKind::File(h) | OfdKind::Dir(h) => {
                     let attr = fs.getattr(h).map_err(Errno::from)?;
                     LinuxStat::from_file_attr(&attr)
                 }
@@ -586,17 +720,10 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
                 },
             }
         }
-    } else if path.starts_with(b"/") {
-        if let PseudoPathMatch::Node(node) = resolve_pseudo_path(&path)? {
-            fstat_for_pseudo_node(node, Some(snap))
-        } else {
-            let base = resolve_at_base(fds, ctx, dirfd, &path)?;
-            let entry = fs.lookup_path_at(base, &path).map_err(Errno::from)?;
-            let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
-            LinuxStat::from_file_attr(&attr)
-        }
+    } else if let Some(node) = try_resolve_pseudo_node(dirfd, cwd_path, pseudo_cwd, &path)? {
+        fstat_for_pseudo_node(node, Some(snap))
     } else {
-        let base = resolve_at_base(fds, ctx, dirfd, &path)?;
+        let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
         let entry = fs.lookup_path_at(base, &path).map_err(Errno::from)?;
         let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
         LinuxStat::from_file_attr(&attr)
@@ -618,6 +745,9 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
+    cwd_path: &[u8],
+    pseudo_cwd: Option<PseudoNode>,
+    pseudo: &PseudoFs,
     creds: Credentials,
     asid: u16,
     dirfd: i32,
@@ -637,16 +767,16 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
     if path.is_empty() && (flags & AT_EMPTY_PATH) == 0 {
         return Err(Errno::ENOENT);
     }
-    if path.starts_with(b"/") {
-        if let PseudoPathMatch::Node(node) = resolve_pseudo_path(&path)? {
+    if !path.is_empty() {
+        if let Some(node) = try_resolve_pseudo_node(dirfd, cwd_path, pseudo_cwd, &path)? {
             let st = fstat_for_pseudo_node(node, None);
             let ro = read_only_fs
                 || !matches!(
                     node,
-                    crate::misc_syscalls::PseudoNode::DevNull
-                        | crate::misc_syscalls::PseudoNode::DevZero
-                        | crate::misc_syscalls::PseudoNode::DevRandom
-                        | crate::misc_syscalls::PseudoNode::DevUrandom
+                    PseudoNode::DevNull
+                        | PseudoNode::DevZero
+                        | PseudoNode::DevRandom
+                        | PseudoNode::DevUrandom
                 );
             check_mode_access(
                 st.st_mode,
@@ -660,18 +790,55 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
             return Ok(0);
         }
     }
-    let base = resolve_at_base(fds, ctx, dirfd, &path)?;
     let attr = if path.is_empty() {
         if dirfd == AT_FDCWD {
+            if let Some(node) = pseudo_cwd {
+                let st = fstat_for_pseudo_node(node, None);
+                check_mode_access(
+                    st.st_mode,
+                    st.st_uid,
+                    st.st_gid,
+                    creds,
+                    mode,
+                    (flags & AT_EACCESS) != 0,
+                    true,
+                )?;
+                return Ok(0);
+            }
             fs.getattr(ctx.cwd()).map_err(Errno::from)?
         } else {
             let ofd = fds.get(dirfd)?;
             match ofd.kind {
-                OfdKind::File(h) => fs.getattr(h).map_err(Errno::from)?,
+                OfdKind::File(h) | OfdKind::Dir(h) => fs.getattr(h).map_err(Errno::from)?,
+                OfdKind::Custom(_) => {
+                    let Some(node) = pseudo.node_for_ofd(ofd) else {
+                        return Err(Errno::EBADF);
+                    };
+                    let st = fstat_for_pseudo_node(node, None);
+                    let ro = read_only_fs
+                        || !matches!(
+                            node,
+                            PseudoNode::DevNull
+                                | PseudoNode::DevZero
+                                | PseudoNode::DevRandom
+                                | PseudoNode::DevUrandom
+                        );
+                    check_mode_access(
+                        st.st_mode,
+                        st.st_uid,
+                        st.st_gid,
+                        creds,
+                        mode,
+                        (flags & AT_EACCESS) != 0,
+                        ro,
+                    )?;
+                    return Ok(0);
+                }
                 _ => return Err(Errno::EBADF),
             }
         }
     } else {
+        let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
         let entry = fs.lookup_path_at(base, &path).map_err(Errno::from)?;
         fs.getattr(entry.handle).map_err(Errno::from)?
     };
@@ -697,6 +864,8 @@ pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
+    cwd_path: &[u8],
+    pseudo_cwd: Option<PseudoNode>,
     pseudo: &PseudoFs,
     snap: &ProcSnapshot<'_>,
     asid: u16,
@@ -710,14 +879,20 @@ pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
         return Err(Errno::EINVAL);
     }
     let path = copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-    if path.starts_with(b"/") && matches!(resolve_pseudo_path(&path)?, PseudoPathMatch::Node(_)) {
+    if let Some(_node) = try_resolve_pseudo_node(dirfd, cwd_path, pseudo_cwd, &path)? {
+        let abs = if path.starts_with(b"/") {
+            path
+        } else {
+            normalize_posix_path(cwd_path, &path)?
+        };
         validate_user_range(buf_va, buf_len)?;
         ensure_writable(frame, buf_va, buf_len)?;
-        if let Some(n) = pseudo.try_readlink(frame, asid, &path, buf_va, buf_len, snap)? {
+        if let Some(n) = pseudo.try_readlink(frame, asid, &abs, buf_va, buf_len, snap)? {
             return Ok(n);
         }
+        return Err(Errno::EINVAL);
     }
-    let base = resolve_at_base(fds, ctx, dirfd, &path)?;
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
     let entry = fs.lookup_path_at(base, &path).map_err(Errno::from)?;
     let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
     match attr.obj_type {

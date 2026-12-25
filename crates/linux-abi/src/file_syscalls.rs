@@ -534,7 +534,7 @@ fn split_parent_and_leaf(path: &[u8]) -> Result<SplitRelativePath<'_>, Errno> {
     }
 }
 
-fn resolve_base_dir<S: FsOps>(
+pub(crate) fn resolve_base_dir<S: FsOps>(
     fs: &S,
     fds: &FDTable,
     ctx: &FsContext,

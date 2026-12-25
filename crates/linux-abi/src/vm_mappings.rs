@@ -43,6 +43,8 @@ impl MmapFlags {
     pub const FIXED: Self = Self(0x10);
     /// Mapping is not backed by any file and is zero-initialized (`MAP_ANONYMOUS`).
     pub const ANONYMOUS: Self = Self(0x20);
+    /// Legacy ignored flag (`MAP_DENYWRITE`).
+    pub const DENYWRITE: Self = Self(0x0800);
     /// Do not reserve swap space (`MAP_NORESERVE`).
     pub const NORESERVE: Self = Self(0x4000);
     /// Populate (prefault) page tables for a mapping (`MAP_POPULATE`, accepted as hint).
@@ -57,6 +59,7 @@ impl MmapFlags {
         | Self::PRIVATE.0
         | Self::FIXED.0
         | Self::ANONYMOUS.0
+        | Self::DENYWRITE.0
         | Self::NORESERVE.0
         | Self::POPULATE.0
         | Self::STACK.0
@@ -2044,7 +2047,7 @@ impl VmMapSet {
         }
     }
 
-    fn verify_covered(&self, start: u64, end: u64) -> Result<(), Errno> {
+    pub(crate) fn verify_covered(&self, start: u64, end: u64) -> Result<(), Errno> {
         let mut cursor = start;
         for key in self.overlapping_keys(start, end) {
             let Some(vma) = self.mappings.get(&key) else {
