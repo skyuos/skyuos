@@ -958,6 +958,16 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
                 let xml = b"<?xml version=\"1.0\"?><Error><Code>InternalError</Code><Message>commit failed after 200</Message></Error>";
                 return build_http_resp(200, "OK", &[("Content-Type", "application/xml")], xml);
             }
+            if req.header("if-none-match") == Some("*") && st.objects.contains_key(&key) {
+                let xml =
+                    b"<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>";
+                return build_http_resp(
+                    412,
+                    "Precondition Failed",
+                    &[("Content-Type", "application/xml")],
+                    xml,
+                );
+            }
             let Some(mp) = st.multiparts.remove(&upload_id) else {
                 return build_http_resp(404, "Not Found", &[], b"no upload");
             };
@@ -1018,6 +1028,16 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
             build_http_resp(204, "No Content", &[], b"")
         }
         "PUT" => {
+            if req.header("if-none-match") == Some("*") && st.objects.contains_key(&key) {
+                let xml =
+                    b"<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>";
+                return build_http_resp(
+                    412,
+                    "Precondition Failed",
+                    &[("Content-Type", "application/xml")],
+                    xml,
+                );
+            }
             let mut sha_b64 = base64_encode(&Sha256::digest(&req.body));
             if st.corrupt_put_checksum {
                 st.corrupt_put_checksum = false;
@@ -1051,8 +1071,10 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
                 if let Some(ref b) = obj.blake3_hex {
                     hdrs.push(("x-amz-meta-skyuos-blake3", b.as_str()));
                 }
-                if let Some(ref s) = obj.checksum_sha256 {
-                    hdrs.push(("x-amz-checksum-sha256", s.as_str()));
+                if req.header("x-amz-checksum-mode") == Some("ENABLED") {
+                    if let Some(ref s) = obj.checksum_sha256 {
+                        hdrs.push(("x-amz-checksum-sha256", s.as_str()));
+                    }
                 }
             }
             build_http_resp(200, "OK", &hdrs, &obj.data)
@@ -1065,6 +1087,11 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
             let mut hdrs = vec![("Content-Length", cl.as_str())];
             if let Some(ref b) = obj.blake3_hex {
                 hdrs.push(("x-amz-meta-skyuos-blake3", b.as_str()));
+            }
+            if req.header("x-amz-checksum-mode") == Some("ENABLED") {
+                if let Some(ref s) = obj.checksum_sha256 {
+                    hdrs.push(("x-amz-checksum-sha256", s.as_str()));
+                }
             }
             build_http_resp(200, "OK", &hdrs, b"")
         }
@@ -1106,6 +1133,7 @@ struct GcsServerState {
     ssrf_location_override: Option<String>,
     fail_503_count: usize,
     commit_then_503_on_media_post: bool,
+    delete_then_503_once: bool,
     fail_503_on_resumable_init: bool,
     fail_503_on_chunk_put: usize,
     omit_get_integrity_headers: bool,
@@ -1366,31 +1394,49 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         let name = percent_decode(enc_name);
         match req.method.as_str() {
             "GET" => {
+                let is_media = req.query_param("alt") == Some("media");
                 let omit_hdrs = st.omit_get_integrity_headers;
-                if omit_hdrs {
+                if omit_hdrs && !is_media {
                     st.omit_get_integrity_headers = false;
                 }
                 let corrupt_get = st.corrupt_get_crc32c;
-                if corrupt_get {
+                if corrupt_get && is_media {
                     st.corrupt_get_crc32c = false;
                 }
                 let Some(obj) = st.objects.get(&name) else {
                     return build_http_resp(404, "Not Found", &[], b"");
                 };
-                if omit_hdrs {
-                    return build_http_resp(200, "OK", &[], &obj.data);
+                if !is_media {
+                    let body = if omit_hdrs {
+                        format!("{{\"size\":\"{}\"}}", obj.data.len())
+                    } else {
+                        let b3 = obj.blake3_hex.as_deref().unwrap_or("");
+                        format!(
+                            "{{\"size\":\"{}\",\"crc32c\":\"{}\",\"metadata\":{{\"skyuos-blake3\":\"{b3}\"}}}}",
+                            obj.data.len(),
+                            obj.crc32c_b64
+                        )
+                    };
+                    return build_http_resp(
+                        200,
+                        "OK",
+                        &[("Content-Type", "application/json")],
+                        body.as_bytes(),
+                    );
                 }
+                // Real GCS `alt=media` responses do NOT carry `x-goog-meta-*` headers.
                 let crc = if corrupt_get {
                     base64_encode(&[0xFF, 0x00, 0xFF, 0x00])
                 } else {
                     obj.crc32c_b64.clone()
                 };
                 let hash_hdr = format!("crc32c={crc}");
-                let mut hdrs = vec![("x-goog-hash", hash_hdr.as_str())];
-                if let Some(ref b) = obj.blake3_hex {
-                    hdrs.push(("x-goog-meta-skyuos-blake3", b.as_str()));
-                }
-                return build_http_resp(200, "OK", &hdrs, &obj.data);
+                return build_http_resp(
+                    200,
+                    "OK",
+                    &[("x-goog-hash", hash_hdr.as_str())],
+                    &obj.data,
+                );
             }
             "HEAD" => {
                 let Some(obj) = st.objects.get(&name) else {
@@ -1404,6 +1450,11 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                 return build_http_resp(200, "OK", &hdrs, b"");
             }
             "DELETE" => {
+                if st.delete_then_503_once {
+                    st.delete_then_503_once = false;
+                    st.objects.remove(&name);
+                    return build_http_resp(503, "Service Unavailable", &[], b"deleted then 503");
+                }
                 if st.objects.remove(&name).is_some() {
                     return build_http_resp(204, "No Content", &[], b"");
                 }
@@ -1755,23 +1806,27 @@ fn gcs_single_resumable_ssrf_cancel_retry_and_crc32c_over_tls13() {
     assert_eq!(store.get_object("t1/small").unwrap(), small);
     store.delete_object("t1/small").unwrap();
 
-    // Non-idempotent single-shot media POST committing then returning 503 must NOT auto-retry
+    // Non-idempotent small multipart POST committing then returning 503 must NOT auto-retry
+    // and must reconcile via JSON metadata GET to return Ok.
     let media_before = state.lock().unwrap().media_posts_seen;
     state.lock().unwrap().commit_then_503_on_media_post = true;
-    assert_eq!(
-        store.put_object("t1/media-commit-503", small),
-        Err(ObjectStoreError::IoError)
-    );
-    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
+    let rec_small = store.put_object("t1/media-commit-503", small).unwrap();
+    assert_eq!(rec_small.blake3_256, *blake3::hash(small).as_bytes());
     assert_eq!(store.driver().retries, 0);
     assert_eq!(state.lock().unwrap().media_posts_seen, media_before + 1);
+
+    // GCS DELETE deleting object then returning 503, retrying into 404, must succeed idempotently.
+    state.lock().unwrap().delete_then_503_once = true;
+    store.delete_object("t1/media-commit-503").unwrap();
+    assert_eq!(store.driver().retries, 1);
+    let retries_base = 1;
 
     // Resumable multipart PUT (3 chunks: 512 + 512 + 250 = 1274 bytes) with idempotent chunk PUT 503 retry
     let big: Vec<u8> = (0..1274).map(|i| (i * 29 + 3) as u8).collect();
     state.lock().unwrap().fail_503_on_chunk_put = 1;
     let mr = store.put_object("t1/big", &big).unwrap();
     assert_eq!(mr.blake3_256, *blake3::hash(&big).as_bytes());
-    assert_eq!(store.driver().retries, 1);
+    assert_eq!(store.driver().retries, retries_base + 1);
     assert_eq!(store.head_object("t1/big").unwrap(), mr);
     assert_eq!(store.get_object("t1/big").unwrap(), big);
 
@@ -1783,7 +1838,7 @@ fn gcs_single_resumable_ssrf_cancel_retry_and_crc32c_over_tls13() {
         Err(ObjectStoreError::IoError)
     );
     assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
-    assert_eq!(store.driver().retries, 1);
+    assert_eq!(store.driver().retries, retries_base + 1);
     assert_eq!(
         state.lock().unwrap().resumable_init_posts_seen,
         init_before + 1
@@ -2143,4 +2198,96 @@ fn gcs_low_progress_308_cancels_session() {
     let st = state.lock().unwrap();
     assert_eq!(st.cancelled_sessions.len(), 1);
     assert!(st.requests_seen <= 16);
+}
+
+#[test]
+fn create_only_enforced_for_s3_and_gcs() {
+    // S3 create_only sends If-None-Match: * on both single-part PUT and CompleteMultipartUpload.
+    let s3_bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(90)),
+        TestKey::ed25519(make_seed(91)),
+        &[S3_HOST],
+    );
+    let s3_state = Arc::new(Mutex::new(S3ServerState::default()));
+    let handler = Arc::new(Mutex::new({
+        let s3_state = s3_state.clone();
+        move |req| handle_s3_request(&s3_state, req)
+    }));
+    let server = TlsHttpServer::new(&s3_bundle, true, 192, handler);
+    let (ep, tls_cfg) = make_endpoint(&s3_bundle, 92, MIN_UNIX_FLOOR);
+    let creds = AwsCredentials::new(S3_ACCESS_KEY, S3_SECRET_KEY).unwrap();
+    let mut cfg = S3Config::new(
+        S3_HOST,
+        SERVER_IP,
+        S3_BUCKET,
+        S3_REGION,
+        creds,
+        MIN_UNIX_FLOOR,
+    )
+    .unwrap();
+    cfg.multipart_threshold = 1024;
+    cfg.multipart_part_size = 512;
+    cfg.allow_non_standard_part_sizes = true;
+    cfg.create_only = true;
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut s3_store = S3ObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+
+    // Single-part create succeeds, overwrite fails with 412.
+    s3_store.put_object("imm/small", b"first").unwrap();
+    assert_eq!(
+        s3_store.put_object("imm/small", b"second"),
+        Err(ObjectStoreError::IoError)
+    );
+    assert!(matches!(
+        s3_store.last_error(),
+        Some(ClientError::S3XmlError { code, .. }) if code == "PreconditionFailed"
+    ));
+
+    // Multipart create succeeds, overwrite fails with 412 on CompleteMultipartUpload.
+    let big = vec![0x33u8; 1200];
+    s3_store.put_object("imm/big", &big).unwrap();
+    assert_eq!(
+        s3_store.put_object("imm/big", &big),
+        Err(ObjectStoreError::IoError)
+    );
+    assert!(matches!(
+        s3_store.last_error(),
+        Some(ClientError::S3XmlError { code, .. }) if code == "PreconditionFailed"
+    ));
+
+    // GCS create_only appends ifGenerationMatch=0 on both multipart and resumable uploads.
+    let gcs_bundle = make_cert_bundle(
+        TestKey::p256([0x77; 32]),
+        TestKey::p256([0x88; 32]),
+        &[GCS_HOST],
+    );
+    let gcs_state = Arc::new(Mutex::new(GcsServerState::default()));
+    let g_handler = Arc::new(Mutex::new({
+        let gcs_state = gcs_state.clone();
+        move |req| handle_gcs_request(&gcs_state, req)
+    }));
+    let g_server = TlsHttpServer::new(&gcs_bundle, false, 193, g_handler);
+    let (g_ep, g_tls_cfg) = make_endpoint(&gcs_bundle, 93, MIN_UNIX_FLOOR);
+    let g_creds = GcsCredentials::new(GCS_TOKEN).unwrap();
+    let mut g_cfg =
+        GcsConfig::new(GCS_HOST, SERVER_IP, GCS_BUCKET, g_creds, MIN_UNIX_FLOOR).unwrap();
+    g_cfg.resumable_threshold = 1024;
+    g_cfg.resumable_chunk_size = 512;
+    g_cfg.allow_non_standard_part_sizes = true;
+    g_cfg.create_only = true;
+    let g_driver = LoopbackDriver {
+        server: g_server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut gcs_store = GcsObjectStore::new(g_cfg, g_ep, g_tls_cfg, g_driver).unwrap();
+    gcs_store.put_object("imm/g-small", b"abc").unwrap();
+    gcs_store.put_object("imm/g-big", &big).unwrap();
+    assert_eq!(gcs_state.lock().unwrap().create_only_seen, 2);
 }

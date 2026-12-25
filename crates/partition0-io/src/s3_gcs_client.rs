@@ -68,8 +68,10 @@ pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CHUNK_LINE_BYTES: usize = 256;
 /// Default maximum number of chunks accepted in a chunked transfer-encoded response.
 pub const DEFAULT_MAX_CHUNKS: usize = 65_536;
-/// Default maximum poll iterations executed per HTTP request before timing out.
-pub const DEFAULT_MAX_POLLS_PER_REQUEST: usize = 10_000;
+/// Default maximum poll iterations safety cap for a single HTTP request exchange
+/// (high enough that [`DEFAULT_REQUEST_TIMEOUT_NS`] governs under normal polling while
+/// still preventing infinite loops on frozen clocks).
+pub const DEFAULT_MAX_POLLS_PER_REQUEST: usize = 10_000_000;
 /// Default wall/monotonic timeout for a single HTTP request exchange (30 seconds).
 pub const DEFAULT_REQUEST_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Maximum `Retry-After` delay honored in milliseconds (60 seconds).
@@ -767,8 +769,21 @@ pub fn sign_aws_sigv4(
     }
     canon_hdrs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut canonical_headers_str = Zeroizing::new(String::new());
-    let mut signed_headers = String::new();
+    let mut canon_cap = 0usize;
+    let mut signed_cap = 0usize;
+    for (i, (k, v)) in canon_hdrs.iter().enumerate() {
+        if i > 0 {
+            signed_cap = signed_cap.saturating_add(1);
+        }
+        signed_cap = signed_cap.saturating_add(k.len());
+        canon_cap = canon_cap
+            .saturating_add(k.len())
+            .saturating_add(1)
+            .saturating_add(v.len())
+            .saturating_add(1);
+    }
+    let mut canonical_headers_str = Zeroizing::new(String::with_capacity(canon_cap));
+    let mut signed_headers = String::with_capacity(signed_cap);
     for (i, (k, v)) in canon_hdrs.iter().enumerate() {
         if i > 0 {
             signed_headers.push(';');
@@ -1607,11 +1622,15 @@ fn json_escape(input: &str) -> String {
 
 fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
     let slice = bytes.get(start..start + 4)?;
+    if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let s = core::str::from_utf8(slice).ok()?;
     u16::from_str_radix(s, 16).ok()
 }
 
-fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+fn parse_json_string(json: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = json.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
@@ -1688,8 +1707,8 @@ fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
                 i += 1;
             }
             _ => {
-                let s = core::str::from_utf8(bytes.get(i..)?).ok()?;
-                let ch = s.chars().next()?;
+                // `json` is already valid UTF-8, so `str::get(i..)` is O(1).
+                let ch = json.get(i..)?.chars().next()?;
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -1716,7 +1735,7 @@ fn extract_json_object_slice<'a>(json: &'a str, target_key: &str) -> Option<&'a 
         if bytes.get(i) == Some(&b'}') {
             return None;
         }
-        let (key, next_i) = parse_json_string(bytes, i)?;
+        let (key, next_i) = parse_json_string(json, i)?;
         i = next_i;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -1763,7 +1782,7 @@ fn extract_json_object_slice<'a>(json: &'a str, target_key: &str) -> Option<&'a 
         // Skip arbitrary JSON value at depth 0.
         match bytes.get(i).copied()? {
             b'"' => {
-                let (_, end) = parse_json_string(bytes, i)?;
+                let (_, end) = parse_json_string(json, i)?;
                 i = end;
             }
             b'{' | b'[' => {
@@ -1825,7 +1844,7 @@ fn extract_json_string_field(json: &str, target_key: &str) -> Option<String> {
         if bytes.get(i) == Some(&b'}') {
             return None;
         }
-        let (key, next_i) = parse_json_string(bytes, i)?;
+        let (key, next_i) = parse_json_string(json, i)?;
         i = next_i;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -1839,7 +1858,7 @@ fn extract_json_string_field(json: &str, target_key: &str) -> Option<String> {
         }
         match bytes.get(i).copied()? {
             b'"' => {
-                let (val, end) = parse_json_string(bytes, i)?;
+                let (val, end) = parse_json_string(json, i)?;
                 if key == target_key {
                     return Some(val);
                 }
@@ -2166,18 +2185,17 @@ fn drive_http_session<T: P0NetTransport, D: ClientDriver<T>>(
                         return parser.finish_eof();
                     }
                     Ok(n) => {
-                        if let Some(resp) = parser.feed(&read_buf[..n])? {
+                        let mut feed_res = parser.feed(&read_buf[..n])?;
+                        while let Some(resp) = feed_res {
                             if (100..200).contains(&resp.status) {
-                                // Skip interim 1xx responses (e.g., 100 Continue) and keep parsing.
+                                // Skip interim 1xx responses (e.g., 100 Continue / 102 / 103).
                                 let leftover = core::mem::take(&mut parser.buf);
                                 parser = HttpResponseParser::new(limits, is_head);
-                                if !leftover.is_empty() {
-                                    if let Some(final_resp) = parser.feed(&leftover)? {
-                                        if !(100..200).contains(&final_resp.status) {
-                                            return Ok(final_resp);
-                                        }
-                                    }
-                                }
+                                feed_res = if leftover.is_empty() {
+                                    None
+                                } else {
+                                    parser.feed(&leftover)?
+                                };
                                 continue;
                             }
                             return Ok(resp);
@@ -2514,8 +2532,19 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         Err(ClientError::RetryExhausted(503))
     }
 
-    fn reconcile_committed_head(&mut self, canonical_uri: &str, expected: &ObjectRef) -> bool {
-        let Ok(resp) = self.signed_request_with_retry("HEAD", canonical_uri, &[], &[], &[]) else {
+    fn reconcile_committed_head(
+        &mut self,
+        canonical_uri: &str,
+        expected: &ObjectRef,
+        expected_sha256: &str,
+    ) -> bool {
+        let Ok(resp) = self.signed_request_with_retry(
+            "HEAD",
+            canonical_uri,
+            &[],
+            &[("x-amz-checksum-mode", "ENABLED")],
+            &[],
+        ) else {
             return false;
         };
         if resp.status != 200 {
@@ -2536,7 +2565,29 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         let Ok(parsed_b3) = hex_decode_32(meta_b3) else {
             return false;
         };
-        ct_eq_bytes(&parsed_b3, &expected.blake3_256)
+        if !ct_eq_bytes(&parsed_b3, &expected.blake3_256) {
+            return false;
+        }
+        match unique_header_value(&resp, S3_CHECKSUM_SHA256_HEADER) {
+            Ok(Some(actual_sha)) => ct_eq_bytes(actual_sha.as_bytes(), expected_sha256.as_bytes()),
+            Ok(None) => false, // Require provider checksum confirmation on reconcile.
+            Err(_) => false,
+        }
+    }
+
+    fn is_ambiguous_xml_error(err: &ClientError) -> bool {
+        matches!(
+            err,
+            ClientError::S3XmlError { code, .. }
+                if matches!(
+                    code.as_str(),
+                    "InternalError"
+                        | "NoSuchUpload"
+                        | "RequestTimeout"
+                        | "ServiceUnavailable"
+                        | "SlowDown"
+                )
+        )
     }
 
     fn put_single_part(
@@ -2558,7 +2609,38 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             hdrs.push(("if-none-match", "*"));
         }
 
-        let resp = self.signed_request_with_retry("PUT", canonical_uri, &[], &hdrs, data)?;
+        let resp = if self.config.create_only {
+            // Reconcile 503->412 if a conditional PUT committed on an earlier attempt.
+            let mut saw_retryable = false;
+            let mut final_resp = None;
+            for attempt in 0..=self.config.max_retries {
+                let r = self.signed_request_once("PUT", canonical_uri, &[], &hdrs, data)?;
+                if is_retryable_status(r.status) {
+                    saw_retryable = true;
+                    if attempt < self.config.max_retries {
+                        let delay = retry_delay_ms(&r, attempt + 1);
+                        self.driver
+                            .on_retry_with_delay(attempt + 1, r.status, delay);
+                        continue;
+                    }
+                    if self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64) {
+                        return Ok(obj_ref);
+                    }
+                    return Err(ClientError::RetryExhausted(r.status));
+                }
+                if saw_retryable
+                    && r.status == 412
+                    && self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64)
+                {
+                    return Ok(obj_ref);
+                }
+                final_resp = Some(r);
+                break;
+            }
+            final_resp.ok_or(ClientError::RetryExhausted(503))?
+        } else {
+            self.signed_request_with_retry("PUT", canonical_uri, &[], &hdrs, data)?
+        };
 
         if let Some(err) = detect_s3_xml_error(&resp.body) {
             return Err(err);
@@ -2609,13 +2691,11 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         }
 
         // 1. InitiateMultipartUpload (`POST ?uploads`) — non-idempotent POST, do not auto-retry.
-        let mut init_hdrs = vec![
+        // Per AWS S3 docs, conditional `If-None-Match: *` belongs on `CompleteMultipartUpload`.
+        let init_hdrs = [
             (S3_CHECKSUM_ALG_HEADER, "SHA256"),
             (S3_METADATA_BLAKE3_HEADER, blake3_hex.as_str()),
         ];
-        if self.config.create_only {
-            init_hdrs.push(("if-none-match", "*"));
-        }
         let init_resp =
             self.signed_request_once("POST", canonical_uri, &[("uploads", "")], &init_hdrs, &[])?;
         if let Some(err) = detect_s3_xml_error(&init_resp.body) {
@@ -2688,7 +2768,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         }
 
         // 3. CompleteMultipartUpload (`POST ?uploadId=...`) — non-idempotent POST.
-        // Do not blindly retry; on ambiguous 429/5xx or transport failure, reconcile via HEAD.
+        // Do not blindly retry; on ambiguous 408/429/5xx, XML InternalError/NoSuchUpload,
+        // InvalidXml, or transport failure, reconcile via HEAD (length + BLAKE3 + composite SHA-256).
         let mut concat_hasher = Sha256::new();
         let mut xml = String::from(
             "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -2706,11 +2787,15 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         let composite_digest = concat_hasher.finalize();
         let expected_composite = format!("{}-{}", base64_encode(&composite_digest), parts.len());
 
+        let mut complete_hdrs = vec![("content-type", "application/xml")];
+        if self.config.create_only {
+            complete_hdrs.push(("if-none-match", "*"));
+        }
         let complete_res = self.signed_request_once(
             "POST",
             canonical_uri,
             &[("uploadId", &upload_id)],
-            &[("content-type", "application/xml")],
+            &complete_hdrs,
             xml.as_bytes(),
         );
         let complete_resp = match complete_res {
@@ -2722,7 +2807,9 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
                         | ClientError::PollTimeout
                         | ClientError::InvalidHttpResponse(_)
                 );
-                if ambiguous && self.reconcile_committed_head(canonical_uri, &obj_ref) {
+                if ambiguous
+                    && self.reconcile_committed_head(canonical_uri, &obj_ref, &expected_composite)
+                {
                     return Ok(obj_ref);
                 }
                 self.abort_multipart_upload(canonical_uri, &upload_id);
@@ -2730,13 +2817,20 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             }
         };
 
-        // S3 may return HTTP 200 OK with an embedded XML `<Error>` body.
+        let status_ambiguous =
+            complete_resp.status == 408 || is_retryable_status(complete_resp.status);
+        // S3 may return HTTP 200 OK or 5xx with an embedded XML `<Error>` body.
         if let Some(err) = detect_s3_xml_error(&complete_resp.body) {
+            if (status_ambiguous || Self::is_ambiguous_xml_error(&err))
+                && self.reconcile_committed_head(canonical_uri, &obj_ref, &expected_composite)
+            {
+                return Ok(obj_ref);
+            }
             self.abort_multipart_upload(canonical_uri, &upload_id);
             return Err(err);
         }
-        if is_retryable_status(complete_resp.status) {
-            if self.reconcile_committed_head(canonical_uri, &obj_ref) {
+        if status_ambiguous {
+            if self.reconcile_committed_head(canonical_uri, &obj_ref, &expected_composite) {
                 return Ok(obj_ref);
             }
             self.abort_multipart_upload(canonical_uri, &upload_id);
@@ -2750,6 +2844,11 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         let xml_checksum = match parse_s3_complete_checksum(&complete_resp.body) {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, ClientError::InvalidXml(_))
+                    && self.reconcile_committed_head(canonical_uri, &obj_ref, &expected_composite)
+                {
+                    return Ok(obj_ref);
+                }
                 self.abort_multipart_upload(canonical_uri, &upload_id);
                 return Err(e);
             }
@@ -2815,13 +2914,36 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for S3ObjectStore<T, D> 
         }
         let uri = self.canonical_uri_for(key);
         let res = (|| {
-            let resp = self.signed_request_with_retry(
-                "GET",
-                &uri,
-                &[],
-                &[("x-amz-checksum-mode", "ENABLED")],
-                &[],
-            )?;
+            let mut resp_opt = None;
+            for attempt in 0..=self.config.max_retries {
+                match self.signed_request_with_retry(
+                    "GET",
+                    &uri,
+                    &[],
+                    &[("x-amz-checksum-mode", "ENABLED")],
+                    &[],
+                ) {
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        let truncated = matches!(
+                            e,
+                            ClientError::Transport(P0NetError::PeerClosedWithoutCloseNotify)
+                                | ClientError::InvalidHttpResponse("truncated HTTP response")
+                        );
+                        if truncated && attempt < self.config.max_retries {
+                            let delay = (100u64.saturating_mul(1u64 << attempt.min(8)))
+                                .min(MAX_RETRY_AFTER_MS);
+                            self.driver.on_retry_with_delay(attempt + 1, 0, delay);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let resp = resp_opt.ok_or(ClientError::RetryExhausted(503))?;
             if resp.status == 404 {
                 return Err(ClientError::NotFound);
             }
@@ -3122,6 +3244,19 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         body: &[u8],
         allow_retry: bool,
     ) -> Result<HttpResponse, ClientError> {
+        let (resp, _saw_retryable) =
+            self.request_inner_with_meta(method, target, extra_headers, body, allow_retry)?;
+        Ok(resp)
+    }
+
+    fn request_inner_with_meta(
+        &mut self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        allow_retry: bool,
+    ) -> Result<(HttpResponse, bool), ClientError> {
         let host_header = format_host_header(&self.config.host, self.config.remote_port);
         let auth_header = Zeroizing::new(format!(
             "Bearer {}",
@@ -3133,6 +3268,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         } else {
             0
         };
+        let mut saw_retryable = false;
 
         for attempt in 0..=max_attempts {
             let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 4);
@@ -3160,6 +3296,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
             )?;
 
             if allow_retry && is_retryable_status(resp.status) {
+                saw_retryable = true;
                 if attempt < max_attempts {
                     let delay = retry_delay_ms(&resp, attempt + 1);
                     self.driver
@@ -3168,10 +3305,73 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
                 }
                 return Err(ClientError::RetryExhausted(resp.status));
             }
-            return Ok(resp);
+            return Ok((resp, saw_retryable));
         }
 
         Err(ClientError::RetryExhausted(503))
+    }
+
+    fn fetch_object_metadata(
+        &mut self,
+        key: &str,
+    ) -> Result<(ObjectRef, Option<u32>), ClientError> {
+        let enc_name = uri_encode_segment(&self.full_object_name(key));
+        let target = format!("/storage/v1/b/{}/o/{enc_name}", self.config.bucket);
+        let resp = self.request_with_retry("GET", &target, &[], &[])?;
+        if resp.status == 404 {
+            return Err(ClientError::NotFound);
+        }
+        if resp.status != 200 {
+            return Err(ClientError::HttpStatus(resp.status));
+        }
+        let text = core::str::from_utf8(&resp.body)
+            .map_err(|_| ClientError::InvalidHttpResponse("non-UTF-8 GCS metadata JSON"))?;
+        let size_str = extract_json_string_field(text, "size").ok_or(
+            ClientError::InvalidHttpResponse("GCS metadata missing size"),
+        )?;
+        let len = size_str
+            .parse::<u64>()
+            .map_err(|_| ClientError::InvalidHttpResponse("GCS metadata invalid size"))?;
+        let crc32c = extract_json_string_field(text, "crc32c")
+            .map(|b64| {
+                let raw = base64_decode(&b64)?;
+                if raw.len() != 4 {
+                    return Err(ClientError::ChecksumMismatch);
+                }
+                Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+            })
+            .transpose()?;
+        let meta_obj =
+            extract_json_object_slice(text, "metadata").ok_or(ClientError::ChecksumMismatch)?;
+        let meta_b3 = extract_json_string_field(meta_obj, "skyuos-blake3")
+            .ok_or(ClientError::ChecksumMismatch)?;
+        let blake3_256 = hex_decode_32(&meta_b3)?;
+        let obj_ref = ObjectRef {
+            key: String::from(key),
+            len,
+            blake3_256,
+        };
+        obj_ref.validate().map_err(|_| ClientError::InvalidKey)?;
+        Ok((obj_ref, crc32c))
+    }
+
+    fn reconcile_committed_gcs_metadata(
+        &mut self,
+        key: &str,
+        expected: &ObjectRef,
+        expected_crc32c: u32,
+    ) -> bool {
+        let Ok((meta_ref, meta_crc)) = self.fetch_object_metadata(key) else {
+            return false;
+        };
+        if meta_ref.len != expected.len || !ct_eq_bytes(&meta_ref.blake3_256, &expected.blake3_256)
+        {
+            return false;
+        }
+        match meta_crc {
+            Some(c) => c == expected_crc32c,
+            None => true,
+        }
     }
 
     fn verify_gcs_upload_confirmation(
@@ -3268,12 +3468,32 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         multipart_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         // Non-idempotent multipart creation POST: do not blindly retry on 429/5xx.
-        let resp = self.request_once(
+        // On ambiguous 408/429/5xx/transport error, reconcile via JSON metadata GET.
+        let resp = match self.request_once(
             "POST",
             &target,
             &[("content-type", content_type.as_str())],
             &multipart_body,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let ambiguous = matches!(
+                    e,
+                    ClientError::Transport(_)
+                        | ClientError::PollTimeout
+                        | ClientError::InvalidHttpResponse(_)
+                );
+                if ambiguous && self.reconcile_committed_gcs_metadata(key, &obj_ref, crc32c) {
+                    return Ok(obj_ref);
+                }
+                return Err(e);
+            }
+        };
+        if (resp.status == 408 || is_retryable_status(resp.status))
+            && self.reconcile_committed_gcs_metadata(key, &obj_ref, crc32c)
+        {
+            return Ok(obj_ref);
+        }
         if !matches!(resp.status, 200 | 201) {
             return Err(ClientError::HttpStatus(resp.status));
         }
@@ -3450,24 +3670,56 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
             self.config.bucket
         );
         let res = (|| {
-            let resp = self.request_with_retry("GET", &target, &[], &[])?;
+            // GCS `alt=media` responses do not carry `x-goog-meta-*` headers; read
+            // authoritative `size`, `crc32c`, and `metadata.skyuos-blake3` from the
+            // JSON object resource first.
+            let (meta_ref, meta_crc) = self.fetch_object_metadata(key)?;
+            let mut resp_opt = None;
+            for attempt in 0..=self.config.max_retries {
+                match self.request_with_retry("GET", &target, &[], &[]) {
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        let truncated = matches!(
+                            e,
+                            ClientError::Transport(P0NetError::PeerClosedWithoutCloseNotify)
+                                | ClientError::InvalidHttpResponse("truncated HTTP response")
+                        );
+                        if truncated && attempt < self.config.max_retries {
+                            let delay = (100u64.saturating_mul(1u64 << attempt.min(8)))
+                                .min(MAX_RETRY_AFTER_MS);
+                            self.driver.on_retry_with_delay(attempt + 1, 0, delay);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let resp = resp_opt.ok_or(ClientError::RetryExhausted(503))?;
             if resp.status == 404 {
                 return Err(ClientError::NotFound);
             }
             if resp.status != 200 {
                 return Err(ClientError::HttpStatus(resp.status));
             }
-            if let Some(expected_crc) = parse_goog_crc32c_header(&resp)? {
-                let actual_crc = crc32c_checksum(&resp.body);
+            if (resp.body.len() as u64) != meta_ref.len {
+                return Err(ClientError::ChecksumMismatch);
+            }
+            let actual_crc = crc32c_checksum(&resp.body);
+            if let Some(expected_crc) = meta_crc {
                 if actual_crc != expected_crc {
                     return Err(ClientError::ChecksumMismatch);
                 }
             }
-            let meta_b3 = unique_header_value(&resp, GCS_METADATA_BLAKE3_HEADER)?
-                .ok_or(ClientError::ChecksumMismatch)?;
-            let expected = hex_decode_32(meta_b3)?;
-            let actual = *blake3::hash(&resp.body).as_bytes();
-            if !ct_eq_bytes(&expected, &actual) {
+            if let Some(expected_crc) = parse_goog_crc32c_header(&resp)? {
+                if actual_crc != expected_crc {
+                    return Err(ClientError::ChecksumMismatch);
+                }
+            }
+            let actual_b3 = *blake3::hash(&resp.body).as_bytes();
+            if !ct_eq_bytes(&meta_ref.blake3_256, &actual_b3) {
                 return Err(ClientError::ChecksumMismatch);
             }
             Ok(resp.body)
@@ -3479,38 +3731,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
         if let Err(e) = validate_object_key(key) {
             return self.record_err(Err(e));
         }
-        let enc_name = uri_encode_segment(&self.full_object_name(key));
-        let target = format!(
-            "/storage/v1/b/{}/o/{enc_name}?alt=media",
-            self.config.bucket
-        );
-        let res = (|| {
-            let resp = self.request_with_retry("HEAD", &target, &[], &[])?;
-            if resp.status == 404 {
-                return Err(ClientError::NotFound);
-            }
-            if resp.status != 200 {
-                return Err(ClientError::HttpStatus(resp.status));
-            }
-            let len_str = resp
-                .header("content-length")
-                .ok_or(ClientError::InvalidHttpResponse(
-                    "HEAD missing Content-Length",
-                ))?;
-            let len = len_str
-                .parse::<u64>()
-                .map_err(|_| ClientError::InvalidHttpResponse("HEAD invalid Content-Length"))?;
-            let meta_b3 = unique_header_value(&resp, GCS_METADATA_BLAKE3_HEADER)?
-                .ok_or(ClientError::ChecksumMismatch)?;
-            let blake3_256 = hex_decode_32(meta_b3)?;
-            let obj_ref = ObjectRef {
-                key: String::from(key),
-                len,
-                blake3_256,
-            };
-            obj_ref.validate().map_err(|_| ClientError::InvalidKey)?;
-            Ok(obj_ref)
-        })();
+        let res = self.fetch_object_metadata(key).map(|(obj_ref, _)| obj_ref);
         self.record_err(res)
     }
 
@@ -3521,8 +3742,12 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
         let enc_name = uri_encode_segment(&self.full_object_name(key));
         let target = format!("/storage/v1/b/{}/o/{enc_name}", self.config.bucket);
         let res = (|| {
-            let resp = self.request_with_retry("DELETE", &target, &[], &[])?;
+            let (resp, saw_retryable) =
+                self.request_inner_with_meta("DELETE", &target, &[], &[], true)?;
             if resp.status == 404 {
+                if saw_retryable {
+                    return Ok(());
+                }
                 return Err(ClientError::NotFound);
             }
             if !matches!(resp.status, 200 | 204) {
@@ -3785,6 +4010,21 @@ mod tests {
         let json = "{\"name\":\"obj-\u{00e9}-\\u0041-\\uD83D\\uDE00\",\"crc32c\":\"4waSgw==\",\"metadata\":{\"skyuos-blake3\":\"00\"}}";
         assert_eq!(
             extract_json_string_field(json, "crc32c").as_deref(),
+            Some("4waSgw==")
+        );
+        // parse_hex4 must reject non-hex sign chars like `+`.
+        assert_eq!(parse_hex4(b"+041", 0), None);
+        assert_eq!(
+            extract_json_string_field("{\"name\":\"\\u+041\",\"crc32c\":\"4waSgw==\"}", "crc32c"),
+            None
+        );
+        // P1-4: Non-ASCII JSON parsing must stay linear (128 KiB non-ASCII runs cleanly).
+        let big_non_ascii = alloc::format!(
+            "{{\"name\":\"{}\",\"crc32c\":\"4waSgw==\"}}",
+            "\u{00e9}".repeat(64 * 1024)
+        );
+        assert_eq!(
+            extract_json_string_field(&big_non_ascii, "crc32c").as_deref(),
             Some("4waSgw==")
         );
 
