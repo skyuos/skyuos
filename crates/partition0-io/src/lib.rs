@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod blk_backend;
 pub mod console_drain;
 pub mod coord_attest;
+pub mod coord_client;
 pub mod coordinator;
 pub mod device_ring;
 pub mod flush_group;
@@ -51,6 +52,17 @@ pub use coord_attest::{
     build_coord_attest_request, build_coord_pop_transcript, prepare_coord_attestation_req,
     CoordAttestError, CoordAttestRequest, CoordIssuedNonce, MockCoordAttestationVerifier,
     COORD_POP_TRANSCRIPT_DOMAIN, DEFAULT_MAX_PENDING_NONCES, MAX_NONCE_TTL_NS,
+};
+pub use coord_client::{
+    decode_request_frame, decode_response_frame, encode_request_frame, encode_response_frame,
+    CoordClientConfig, CoordClientError, CoordClock, CoordConnState, CoordDispatchOutcome,
+    CoordEvidenceProvider, CoordFrameDecoder, CoordRpcRequest, CoordRpcResponse,
+    CoordServerDispatcher, CoordServerErrorCode, CoordWireError, CoordinatorClient,
+    COORD_FRAME_HEADER_LEN, COORD_TLS_EXPORTER_CONTEXT, COORD_TLS_EXPORTER_LABEL, COORD_WIRE_MAGIC,
+    COORD_WIRE_VERSION, DEFAULT_COORD_MAX_POLL_STEPS, DEFAULT_COORD_NONCE_TTL_NS,
+    DEFAULT_COORD_POLL_STEP_NS, DEFAULT_COORD_RPC_TIMEOUT_NS, DEFAULT_MAX_CHALLENGES_PER_CONN,
+    MAX_COORD_FRAME_LEN, MAX_COORD_FRAME_PAYLOAD_LEN, MAX_LINEAGE_HISTORY_LEN,
+    MAX_PIN_BATCH_ENTRIES,
 };
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,

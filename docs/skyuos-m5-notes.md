@@ -240,7 +240,27 @@ _Pending._
 
 ## CK13
 
-_Pending._
+- Branch: `gemini/CK13-coordinator-client`
+- Status: **Wired to `IO14` `P0NetEndpoint` TLS 1.3 + `CK12` `MockCoordAttestationVerifier` + `MockCoordinator`** (test Ed25519 evidence verifier only; zero `Cargo.toml`/`Cargo.lock` edits).
+- Design doc amendment (`†`): `docs/skyuos-design.md` §6.5 now specifies the canonical attested coordinator wire protocol (20-byte header with `"P0CD"` magic, version `1`, flags `0`, monotonic non-zero `request_id`, `payload_len <= 64 KiB`, RFC 8446 §7.5 EKM binding with label `"EXPORTER-skyuos-p0-coord-v1"` and context `"skyuos/p0-coord/v1"`, `GetChallenge`/`AttestSession` handshake under `"skyuos/p0-coord/v1"`, RPC bounds for `AcquireWriter`/`Fork`/`PinRoots`/`QueryHead`, fail-closed teardown, and idempotent `PinRoots` retry across reconnect + fresh re-attestation).
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, `Send + Sync`):
+  - `crates/partition0-io/src/coord_client.rs` (re-exported from `crates/partition0-io/src/lib.rs`):
+    - Canonical binary wire codec (`CoordRpcRequest`, `CoordRpcResponse`, `encode_request_frame`, `decode_request_frame`, `encode_response_frame`, `decode_response_frame`, `CoordServerErrorCode`, `CoordWireError`) enforcing exact framing, non-zero `request_id`, `flags == 0`, strict bounds (`MAX_COORD_FRAME_PAYLOAD_LEN = 65_536`, `MAX_PIN_BATCH_ENTRIES = 256`, `MAX_LINEAGE_HISTORY_LEN = 512`), valid booleans/`Option`/enum tags, and zero trailing bytes. `P0KmsV1` tags remain decodable on the wire so the server explicitly receives and rejects cross-protocol KMS evidence replays with `WrongDomainTag`.
+    - `CoordFrameDecoder`: bounded streaming frame reassembler validating the 20-byte header immediately upon arrival so oversized `payload_len` headers fail closed without buffering, zeroizing cleared/consumed bytes.
+    - `CoordServerDispatcher` + `CoordConnState`: server-side adapter enforcing per-connection `GetChallenge` rate limiting (`DEFAULT_MAX_CHALLENGES_PER_CONN = 4`), `AttestSession` via `CK12`'s `MockCoordAttestationVerifier` using only the server's live TLS exporter, fail-closed rejection/teardown of unattested RPCs and re-attestation attempts, `CoordinatorError::HeadMismatch { current_head }` wire preservation, and `CoordDispatchOutcome::DropReplyAndClose` when `MockCoordinator` returns `ReplyDropped` after commit.
+    - `CoordinatorClient<T: P0NetTransport, C: CoordClock>`: implements `Coordinator` over `P0NetEndpoint` TLS 1.3 with `CoordEvidenceProvider` (reusing `prepare_coord_attestation_req` and `build_coord_attest_request`). Enforces fail-closed teardown (aborting the TLS slot and zeroizing buffered plaintext/exporter) on any framing, attestation, `session_key`, `request_id`, opcode, timeout, or EOF failure, and verifies `session.instance_key()` locally before transmitting any RPC. `Coordinator::get_lineage(&self)` returns the snapshot cached by `query_head(&mut self, ...)` (invalidated on mutating RPCs and teardown).
+    - Unit tests covering `Send + Sync`, full wire round-trips for all request/response/`PinRootOutcome` variants, malformed/truncated/trailing/oversized/zero-`request_id` rejections, invalid config, and dispatcher enforcement (unattested RPC, KMS wrong-domain evidence, EKM mismatch, challenge rate limiting, double-attest rejection, and post-commit `DropReplyAndClose`).
+  - `crates/partition0-io/tests/ck13_coordinator_client.rs`: 7 end-to-end tests running the real `CoordinatorClient` → wire → `P0NetEndpoint` TLS 1.3 → in-memory L2 Ethernet loopback → `UnbufferedServerConnection` → `CoordServerDispatcher` → `MockCoordAttestationVerifier` → `MockCoordinator` stack:
+    1. `full_attested_tls_coordinator_lifecycle` (live TLS 1.3 + matching exporter + `acquire_writer` + `pin_roots` + `query_head`/cache + `fork` + lossless `HeadMismatch` + cache invalidation)
+    2. `wrong_domain_kms_evidence_rejected_and_tears_down`
+    3. `ekm_mismatch_and_cross_session_replay_rejected` (both client replay of `ekm_1` into session 2 and server-side exporter override)
+    4. `mismatched_session_key_and_unattested_rpcs_rejected` (local pre-send checks + raw unattested RPC directly over TLS 1.3)
+    5. `malformed_wrong_id_truncated_and_oversized_responses_fail_closed` (mismatched `Attested` key, wrong `request_id`, oversized header, truncated reply + `close_notify`, wrong opcode)
+    6. `dropped_reply_after_commit_reconnect_reattest_idempotent_pin_retry` (verifies `ekm_1 != ekm_2` and `IdempotentRetry` with no duplicate history)
+    7. `fenced_epoch_and_batch_partial_failure_isolation` (`FencedEpoch`, `UnauthorizedKey`, `Pinned`, `HeadMismatch`, `UnknownLineage` in one batch + `AlreadyPinned` rollback)
+- Security boundaries:
+  - Test Ed25519 evidence verifier only (no hardware SEV-SNP/TDX quote chain verification).
+  - Security-sensitive callers must supply a trusted timestamp floor via `P0NetConfig::with_min_unix_secs`.
 
 ## CK30
 
