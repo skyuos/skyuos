@@ -32,7 +32,7 @@ pub mod wait_queue;
 pub use agent_kernel::{
     parse_init_cmdline, run_agent_kernel, run_agent_kernel_with, AgentKernel, AgentKernelConfig,
     AgentKernelError, CmdlineError, ParsedCmdline, UnseededEntropy, VirtioBlkBlockIo,
-    DEFAULT_MAX_STEPS, DEFAULT_SNAPFS_CACHE_CAPACITY,
+    DEFAULT_SNAPFS_CACHE_CAPACITY,
 };
 pub use console::{
     init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,

@@ -95,10 +95,6 @@ use crate::wait_queue::{IoResult, PollEvents, WaitQueueId, WatcherId};
 /// Default SnapFS block cache capacity (in 4 KiB blocks) for [`AgentKernel`].
 pub const DEFAULT_SNAPFS_CACHE_CAPACITY: usize = 64;
 
-/// Default maximum `KernelLoop` transitions before [`AgentKernel::run`] stops
-/// with [`AgentKernelError::StepLimitExceeded`].
-pub const DEFAULT_MAX_STEPS: usize = 1_000_000;
-
 /// Linux `MAP_ANONYMOUS` flag (`0x20`).
 const MAP_ANONYMOUS: u32 = 0x20;
 /// Linux `MAP_SHARED` flag (`0x01`).
@@ -470,6 +466,15 @@ enum PendingSyscall {
         buf_va: u64,
         len: usize,
     },
+    PipeWrite {
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+    },
+    EventFdRead {
+        fd: i32,
+        buf_va: u64,
+    },
     Wait4 {
         pid: i32,
         wstatus_ptr: u64,
@@ -726,21 +731,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 Some(r) => (Some(r.ppid), r.task.tgid),
                 None => (None, tid),
             };
-            if let Some(delivery) = self.try_deliver_pending_signal(tid) {
-                match delivery {
-                    SignalDelivery::Terminated { exit_outcome, .. }
-                    | SignalDelivery::Faulted { exit_outcome, .. } => {
-                        self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
-                        steps += 1;
-                        continue;
-                    }
-                    SignalDelivery::HandlerInvoked { .. }
-                    | SignalDelivery::Stopped { .. }
-                    | SignalDelivery::Continued { .. }
-                    | SignalDelivery::None => {}
-                }
-            }
-
             let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
                 let _ = self.sched.remove_task(tid);
                 self.pending_syscall.remove(&tid);
@@ -748,8 +738,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 continue;
             };
 
-            if self.pending_syscall.contains_key(&tid) && task.state == TaskState::Blocked {
-                // Scheduler selected this task because its wait queue, child exit, timer, or signal woke it.
+            if task.state == TaskState::Blocked
+                && (self.pending_syscall.contains_key(&tid)
+                    || self
+                        .sched
+                        .task(tid)
+                        .is_some_and(|t| t.state == TaskState::Runnable))
+            {
+                // Scheduler selected this task because its timer, futex, wait queue,
+                // child exit, or signal woke it.
                 task.state = TaskState::Runnable;
                 if let Some(rec) = self.procs.process_mut(tid) {
                     rec.task.state = TaskState::Runnable;
@@ -757,13 +754,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
 
             if !task.is_runnable() {
-                let _ = self.sched.block_current();
+                if self.sched.current_id() == Some(tid) {
+                    let _ = self.sched.block_current();
+                }
                 steps += 1;
                 continue;
             }
 
-            // Complete any pending blocked syscall (`epoll_wait`, `read(pipe)`, `wait4`)
-            // before re-entering user mode so the caller receives the real return value.
+            // Complete any pending blocked syscall (`epoll_wait`, `read`/`write(pipe)`,
+            // `read(eventfd)`, `wait4`) BEFORE delivering a pending signal handler frame so
+            // the handler frame's `rax` is never overwritten by a resumed syscall return value.
             if let Some(pending) = self.pending_syscall.remove(&tid) {
                 match self.resume_pending_syscall(&mut task, pending) {
                     Ok(Some(ret)) => {
@@ -779,7 +779,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         if let Some(rec) = self.procs.process_mut(tid) {
                             rec.task.state = TaskState::Blocked;
                         }
-                        let _ = self.sched.block_current();
+                        if self.sched.current_id() == Some(tid) {
+                            let _ = self.sched.block_current();
+                        }
                         steps += 1;
                         continue;
                     }
@@ -795,6 +797,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
 
+            if let Some(delivery) = self.try_deliver_pending_signal(tid) {
+                match delivery {
+                    SignalDelivery::Terminated { exit_outcome, .. }
+                    | SignalDelivery::Faulted { exit_outcome, .. } => {
+                        self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
+                        steps += 1;
+                        continue;
+                    }
+                    SignalDelivery::HandlerInvoked { .. }
+                    | SignalDelivery::Stopped { .. }
+                    | SignalDelivery::Continued { .. }
+                    | SignalDelivery::None => {}
+                }
+                if let Some(updated) = self.procs.process(tid).map(|r| r.task.clone()) {
+                    task = updated;
+                }
+            }
+
             let (step_outcome, rt_sigreturn_exit) = self.step_task(&mut task)?;
             steps += 1;
 
@@ -803,11 +823,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 continue;
             }
 
+            // P1-A: Preserve `Blocked` set directly on either `ProcessTable` (`wait4`) or
+            // `Scheduler` (`nanosleep`, `FUTEX_WAIT`, blocking pipes/eventfd/epoll) instead
+            // of clobbering it back to `Runnable` from the stale local clone.
             let proc_blocked = self
                 .procs
                 .process(tid)
                 .is_some_and(|r| r.task.state == TaskState::Blocked);
-            if proc_blocked && task.state == TaskState::Runnable {
+            let sched_blocked = self
+                .sched
+                .task(tid)
+                .is_some_and(|t| t.state == TaskState::Blocked);
+            let sched_deselected = self.sched.current_id() != Some(tid);
+            if (proc_blocked || sched_blocked || sched_deselected)
+                && task.state == TaskState::Runnable
+            {
                 task.state = TaskState::Blocked;
             }
             if let Some(rec) = self.procs.process_mut(tid) {
@@ -827,10 +857,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     self.handle_task_exit(tid, code, true);
                 }
                 StepOutcome::Yield => {
-                    if task.state == TaskState::Blocked {
-                        let _ = self.sched.block_current();
-                    } else {
-                        let _ = self.sched.yield_current();
+                    if self.sched.current_id() == Some(tid) {
+                        if task.state == TaskState::Blocked {
+                            let _ = self.sched.block_current();
+                        } else {
+                            let _ = self.sched.yield_current();
+                        }
                     }
                 }
                 StepOutcome::EventsHandled { disposition, .. } => {
@@ -853,7 +885,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     TaskState::Exited(code) => self.handle_task_exit(tid, code, false),
                     TaskState::Faulted { .. } => self.terminate_task_by_signal(tid, SIGSEGV),
                     TaskState::Blocked => {
-                        let _ = self.sched.block_current();
+                        if self.sched.current_id() == Some(tid) {
+                            let _ = self.sched.block_current();
+                        }
                     }
                     TaskState::Runnable => {}
                 },
@@ -872,19 +906,29 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     ) -> Result<Option<u64>, Errno> {
         let tid = task.tid;
         let asid = task.asid();
-        let (as_id, fd_id) = {
+        let (as_id, fd_id, blocked_mask) = {
             let rec = self.procs.process(tid).ok_or(Errno::ESRCH)?;
-            (rec.addr_space, rec.fd_table)
+            (rec.addr_space, rec.fd_table, rec.sigmask)
         };
-        let has_signal = !self.signals.pending_mask(tid, task.tgid).is_empty();
+        // Only unmasked deliverable signals may interrupt a still-blocked syscall.
+        let has_signal = (self.signals.pending_mask(tid, task.tgid).bits() & !blocked_mask) != 0;
         match pending {
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
             PendingSyscall::PipeRead { fd, buf_va, len } => {
-                if has_signal {
-                    return Err(Errno::EINTR);
-                }
+                // Fault destination pages BEFORE consuming any bytes from the pipe.
+                ensure_user_writable_any(
+                    &mut self.frame,
+                    &mut self.procs,
+                    &mut self.frame_alloc,
+                    &mut self.file_cache,
+                    &mut self.fs,
+                    as_id,
+                    asid,
+                    buf_va,
+                    len,
+                )?;
                 let mut kbuf = vec![0u8; len];
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -899,17 +943,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let _ = self.epolls.flush_wakeups(&mut self.sched);
                 match res.0 {
                     IoResult::Completed(got) => {
-                        ensure_user_writable_any(
-                            &mut self.frame,
-                            &mut self.procs,
-                            &mut self.frame_alloc,
-                            &mut self.file_cache,
-                            &mut self.fs,
-                            as_id,
-                            asid,
-                            buf_va,
-                            len,
-                        )?;
                         copy_to_user_chunked(
                             &mut self.frame,
                             asid,
@@ -920,8 +953,87 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         Ok(Some(got as u64))
                     }
                     IoResult::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
                         self.pending_syscall
                             .insert(tid, PendingSyscall::PipeRead { fd, buf_va, len });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::PipeWrite { fd, buf_va, len } => {
+                let mut kbuf = vec![0u8; len];
+                copy_from_user_chunked(&mut self.frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                let res = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.pipes
+                        .write_fd_for_task_with_hook(
+                            fds,
+                            fd,
+                            &kbuf,
+                            &mut self.sched,
+                            &mut self.epolls,
+                        )
+                        .map_err(|e| e.errno)?
+                };
+                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                match res.0 {
+                    IoResult::Completed(written) => Ok(Some(written as u64)),
+                    IoResult::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::PipeWrite { fd, buf_va, len });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::EventFdRead { fd, buf_va } => {
+                // Fault destination pages BEFORE consuming the eventfd counter.
+                ensure_user_writable_any(
+                    &mut self.frame,
+                    &mut self.procs,
+                    &mut self.frame_alloc,
+                    &mut self.file_cache,
+                    &mut self.fs,
+                    as_id,
+                    asid,
+                    buf_va,
+                    8,
+                )?;
+                let mut kbuf = [0u8; 8];
+                let res = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.eventfds.read_fd_for_task_with_hook(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        &mut self.sched,
+                        &mut self.epolls,
+                    )?
+                };
+                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                match res.0 {
+                    IoResult::Completed(got) => {
+                        copy_to_user_chunked(
+                            &mut self.frame,
+                            asid,
+                            buf_va,
+                            &kbuf[..got],
+                            |_, _| Ok(()),
+                        )?;
+                        Ok(Some(got as u64))
+                    }
+                    IoResult::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::EventFdRead { fd, buf_va });
                         task.state = TaskState::Blocked;
                         Ok(None)
                     }
@@ -2134,9 +2246,31 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                         self.ensure_writable(frame, as_id, asid, buf_va, 8)?;
                         let mut kbuf = [0u8; 8];
-                        let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
-                        copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| Ok(()))?;
-                        got as u64
+                        let res = {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            self.eventfds.read_fd_for_task_with_hook(
+                                fds,
+                                fd,
+                                &mut kbuf,
+                                self.sched,
+                                self.epolls,
+                            )?
+                        };
+                        let _ = self.epolls.flush_wakeups(self.sched);
+                        match res.0 {
+                            IoResult::Completed(got) => {
+                                copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| {
+                                    Ok(())
+                                })?;
+                                got as u64
+                            }
+                            IoResult::Blocked => {
+                                self.pending_syscall
+                                    .insert(tid, PendingSyscall::EventFdRead { fd, buf_va });
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
                     }
                     OfdKind::Custom(_) => {
                         let now = frame.monotonic_ns();
@@ -2216,7 +2350,34 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let chunk = len.min(64 * 1024);
                         let mut kbuf = vec![0u8; chunk];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                        self.pipe_write_wake(fd_id, fd, &kbuf)? as u64
+                        let res = {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            self.pipes
+                                .write_fd_for_task_with_hook(
+                                    fds,
+                                    fd,
+                                    &kbuf,
+                                    self.sched,
+                                    self.epolls,
+                                )
+                                .map_err(|e| e.errno)?
+                        };
+                        let _ = self.epolls.flush_wakeups(self.sched);
+                        match res.0 {
+                            IoResult::Completed(written) => written as u64,
+                            IoResult::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::PipeWrite {
+                                        fd,
+                                        buf_va,
+                                        len: chunk,
+                                    },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
                     }
                     OfdKind::EventFd(_) => {
                         if len < 8 {
@@ -5819,5 +5980,501 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kernel.run().unwrap(), 0);
+    }
+
+    #[test]
+    fn nanosleep_nonzero_blocks_and_wakes_at_deadline() {
+        assert_eq!(AgentKernelConfig::default().max_steps, None);
+
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"n", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    // 1 ms non-zero nanosleep MUST block and wake cleanly at deadline returning 0.
+                    1 => syscall_exit(SYS_NANOSLEEP, scratch, 0, 0, 0, 0, regs),
+                    2 => {
+                        assert_eq!(regs.rax, 0, "nanosleep(>0) must return 0 after waking");
+                        syscall_exit(SYS_EXIT_GROUP, 17, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(101),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut saw_blocked = false;
+        for _ in 0..16 {
+            if !staged && step.load(Ordering::SeqCst) == 1 {
+                let ts = TimeSpec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000, // 1 ms
+                };
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch, &ts.to_le_bytes())
+                    .unwrap();
+                staged = true;
+            }
+            if step.load(Ordering::SeqCst) == 2 && !saw_blocked {
+                let tid = init_pid();
+                assert_eq!(
+                    kernel.sched.task(tid).map(|t| t.state),
+                    Some(TaskState::Blocked),
+                    "nanosleep(>0) must remain Blocked in scheduler until deadline"
+                );
+                assert_eq!(
+                    kernel.procs.process(tid).map(|r| r.task.state),
+                    Some(TaskState::Blocked),
+                    "nanosleep(>0) must remain Blocked in ProcessTable until deadline"
+                );
+                saw_blocked = true;
+                // Advance monotonic clock past the 1 ms deadline.
+                kernel.frame_mut().inner.advance_ns(2_000_000);
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            match kernel.run() {
+                Err(AgentKernelError::StepLimitExceeded { steps: 1 }) => {}
+                Ok(code) => {
+                    assert_eq!(code, 17);
+                    break;
+                }
+                other => panic!("unexpected run result: {other:?}"),
+            }
+        }
+        assert!(saw_blocked, "task must actually block during nanosleep(>0)");
+        assert_eq!(kernel.init_exit_code(), Some(17));
+    }
+
+    #[test]
+    fn clone_cleartid_futex_wait_wakes_joiner_on_worker_exit() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"j", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let child_tid_val = Arc::new(AtomicUsize::new(0));
+        let child_tid_val_cb = Arc::clone(&child_tid_val);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_CHILD_SETTID
+            | crate::process::CLONE_CHILD_CLEARTID;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                if regs.r13 == 0xF073
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    worker_started_cb.store(2, Ordering::SeqCst);
+                    syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                } else {
+                    if regs.r13 == 0xF073 {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => {
+                            regs.r13 = 0xF073;
+                            // `child_tid` ptr = `scratch` (args[3] for x86-64 SYS_CLONE).
+                            syscall_exit(
+                                SYS_CLONE,
+                                clone_flags,
+                                scratch + PAGE_SIZE,
+                                0,
+                                scratch,
+                                0,
+                                regs,
+                            )
+                        }
+                        2 => {
+                            let ctid = regs.rax as usize;
+                            assert!(ctid >= 2);
+                            child_tid_val_cb.store(ctid, Ordering::SeqCst);
+                            // FUTEX_WAIT_PRIVATE on `scratch` expecting `ctid`: blocks until worker exits and clears word to 0.
+                            syscall_exit(
+                                SYS_FUTEX,
+                                scratch,
+                                0x80, /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+                                ctid as u64,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        3 => {
+                            assert_eq!(regs.rax, 0, "FUTEX_WAIT joiner must wake with 0");
+                            syscall_exit(SYS_GETPID, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(102),
+        )
+        .unwrap();
+        let mut saw_futex_blocked = false;
+        let mut final_ctid_word = u32::MAX;
+        for _ in 0..32 {
+            if !saw_futex_blocked
+                && leader_step.load(Ordering::SeqCst) == 3
+                && worker_started.load(Ordering::SeqCst) == 0
+            {
+                assert_eq!(
+                    kernel.sched.task(init_pid()).map(|t| t.state),
+                    Some(TaskState::Blocked),
+                    "FUTEX_WAIT must stay Blocked in scheduler until worker exits"
+                );
+                saw_futex_blocked = true;
+            }
+            if leader_step.load(Ordering::SeqCst) == 4 && final_ctid_word == u32::MAX {
+                let mut raw = [0u8; 4];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut raw)
+                    .unwrap();
+                final_ctid_word = u32::from_le_bytes(raw);
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert!(
+            saw_futex_blocked,
+            "leader must actually block in FUTEX_WAIT"
+        );
+        assert_eq!(
+            final_ctid_word, 0,
+            "worker exit must clear clear_child_tid word"
+        );
+        assert_eq!(kernel.init_exit_code(), Some(0));
+    }
+
+    #[test]
+    fn signals_wake_blocked_wait4_and_report_exact_wstatus() {
+        // Test SIGKILL (0x9), SIGTERM (0xf), and SIGUSR1 (0xa) child termination wstatus values.
+        for (sig, expected_ws) in [(9u64, 0x09i32), (15u64, 0x0fi32), (10u64, 0x0ai32)] {
+            let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"k", 0);
+            let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let scratch = TEST_SCRATCH_VA;
+            let parent_step = Arc::new(AtomicUsize::new(0));
+            let parent_step_cb = Arc::clone(&parent_step);
+            let child_pid = Arc::new(AtomicUsize::new(0));
+            let child_pid_cb = Arc::clone(&child_pid);
+            let child_step = Arc::new(AtomicUsize::new(0));
+            let child_step_cb = Arc::clone(&child_step);
+
+            frame
+                .user_space_mut()
+                .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                    if asid != 1 {
+                        // Child sleeps for 10 seconds until killed by parent's SYS_KILL.
+                        let _ = child_step_cb.fetch_add(1, Ordering::SeqCst);
+                        return syscall_exit(SYS_NANOSLEEP, scratch + 64, 0, 0, 0, 0, regs);
+                    }
+                    match parent_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs),
+                        2 => {
+                            let cpid = regs.rax as usize;
+                            child_pid_cb.store(cpid, Ordering::SeqCst);
+                            syscall_exit(SYS_KILL, cpid as u64, sig, 0, 0, 0, regs)
+                        }
+                        3 => {
+                            assert_eq!(regs.rax, 0);
+                            syscall_exit(SYS_WAIT4, u64::MAX, scratch, 0, 0, 0, regs)
+                        }
+                        4 => {
+                            assert_eq!(regs.rax as usize, child_pid_cb.load(Ordering::SeqCst));
+                            syscall_exit(SYS_GETPID, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    }
+                })));
+
+            let mut kernel = AgentKernel::boot(
+                frame,
+                blk,
+                test_config(TEST_LOG_BLOCKS, false),
+                DeterministicEntropySource::from_u64(103 + sig),
+            )
+            .unwrap();
+            let mut staged = false;
+            let mut ws_got = None;
+            for _ in 0..32 {
+                if !staged && parent_step.load(Ordering::SeqCst) == 1 {
+                    let ts = TimeSpec {
+                        tv_sec: 10,
+                        tv_nsec: 0,
+                    };
+                    kernel
+                        .frame_mut()
+                        .user_space_mut()
+                        .copy_to_user(1, scratch + 64, &ts.to_le_bytes())
+                        .unwrap();
+                    staged = true;
+                }
+                if parent_step.load(Ordering::SeqCst) == 5 && ws_got.is_none() {
+                    let mut raw = [0u8; 4];
+                    kernel
+                        .frame()
+                        .user_space()
+                        .copy_from_user(1, scratch, &mut raw)
+                        .unwrap();
+                    ws_got = Some(i32::from_le_bytes(raw));
+                }
+                if kernel.init_exit_code().is_some() {
+                    break;
+                }
+                kernel.max_steps = Some(1);
+                let _ = kernel.run();
+            }
+            assert_eq!(kernel.init_exit_code(), Some(0));
+            assert_eq!(
+                ws_got,
+                Some(expected_ws),
+                "unexpected wait4 wstatus for signal {sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocking_eventfd_read_and_pipe_write_wake_properly() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"v", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let efd = Arc::new(AtomicUsize::new(0));
+        let efd_cb = Arc::clone(&efd);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                if regs.r13 == 0xEFD0
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    if worker_started_cb.swap(2, Ordering::SeqCst) != 2 {
+                        let e = efd_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_WRITE, e, scratch + 64, 8, 0, 0, regs)
+                    } else {
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                    }
+                } else {
+                    if regs.r13 == 0xEFD0 {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_EVENTFD2, 0, 0, 0, 0, 0, regs),
+                        2 => {
+                            efd_cb.store(regs.rax as usize, Ordering::SeqCst);
+                            regs.r13 = 0xEFD0;
+                            syscall_exit(SYS_CLONE, clone_flags, scratch + PAGE_SIZE, 0, 0, 0, regs)
+                        }
+                        3 => {
+                            // Blocks on counter==0 until worker writes 42; resumes returning 8.
+                            let e = efd_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(SYS_READ, e, scratch + 128, 8, 0, 0, regs)
+                        }
+                        4 => {
+                            assert_eq!(
+                                regs.rax, 8,
+                                "blocking eventfd read must return 8 after wake"
+                            );
+                            syscall_exit(SYS_GETPID, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(104),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut got_val = 0u64;
+        for _ in 0..32 {
+            if !staged && leader_step.load(Ordering::SeqCst) == 2 {
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch + 64, &42u64.to_le_bytes())
+                    .unwrap();
+                staged = true;
+            }
+            if leader_step.load(Ordering::SeqCst) == 5 && got_val == 0 {
+                let mut raw = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut raw)
+                    .unwrap();
+                got_val = u64::from_le_bytes(raw);
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(got_val, 42);
+    }
+
+    #[test]
+    fn config_defaults_pipe2_efault_rollback_mmap_flags_and_cmdline_max_len() {
+        // Cmdline length > INIT_CMDLINE_MAX rejected with TooLong.
+        let mut bi = BootInfo::zeroed();
+        bi.init_cmdline_len = (INIT_CMDLINE_MAX + 1) as u32;
+        bi.init_cmdline.fill(b'a');
+        bi.init_cmdline[0] = b'/';
+        assert_eq!(parse_init_cmdline(&bi), Err(CmdlineError::TooLong));
+
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"f", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    // MAP_SHARED (0x01) rejected cleanly with ENOSYS.
+                    0 => syscall_exit(SYS_MMAP, scratch, PAGE_SIZE, 3, 0x21, 0, regs),
+                    // pipe2 into unmapped user address returns EFAULT and leaks zero FDs.
+                    1 => {
+                        assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                        syscall_exit(SYS_PIPE2, 0x9000_0000, 0, 0, 0, 0, regs)
+                    }
+                    // Verify next pipe2 gets fd 3 & 4 (no leak from failed pipe2).
+                    2 => {
+                        assert_eq!(regs.rax, Errno::EFAULT.to_linux_ret());
+                        syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        )
+                    }
+                    3 => syscall_exit(SYS_PIPE2, scratch, 0, 0, 0, 0, regs),
+                    _ => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(105),
+        )
+        .unwrap();
+        let mut pair_got = [0u8; 8];
+        for _ in 0..16 {
+            if step.load(Ordering::SeqCst) == 4 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut pair_got)
+                    .unwrap();
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(i32::from_le_bytes(pair_got[0..4].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(pair_got[4..8].try_into().unwrap()), 4);
     }
 }

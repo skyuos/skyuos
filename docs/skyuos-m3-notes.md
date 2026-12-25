@@ -322,8 +322,9 @@ Shared implementation notes for Milestone M3 (*First user process*). Each task o
     - `scripts/run-kani.sh`: Invokes `cargo kani -p ostd-hv --lib` since `agent-kernel` requires the optional `agent-kernel` feature and contains zero Kani harnesses.
 - **HV09 ELF64 verification (debug build via `./scripts/build-agent-kernel.sh`):**
   - `ET_EXEC`, `EM_X86_64`, `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `e_entry = 0x200000` (inside `R-X` `text`).
-  - `PT_LOAD[0] R-X 0x200000..0x5a6c2f` (pages `0x200000..0x5a7000`, off `0x1000`, filesz `0x3a6c2f`), `PT_LOAD[1] R-- 0x5a7000..0x5bf9db` (pages `0x5a7000..0x5c0000`, off `0x3a8000`, filesz `0x189db`), `PT_LOAD[2] RW- 0x5c0000..0x9dc000` (pages `0x5c0000..0x9dc000`, off `0x3c1000`, filesz `0x19490`), `max_page_end = 0x9dc000` (`9.86 MiB <= 16.00 MiB [KERNEL_TYPED_MEM]`).
+  - `PT_LOAD[0] R-X 0x200000..0x5a92ef` (pages `0x200000..0x5aa000`, off `0x1000`, filesz `0x3a92ef`), `PT_LOAD[1] R-- 0x5aa000..0x5c2b9b` (pages `0x5aa000..0x5c3000`, off `0x3ab000`, filesz `0x18b9b`), `PT_LOAD[2] RW- 0x5c3000..0x9df000` (pages `0x5c3000..0x9df000`, off `0x3c4000`, filesz `0x19490`), `max_page_end = 0x9df000` (`9.87 MiB <= 16.00 MiB [KERNEL_TYPED_MEM]`).
 - **Gotchas / Follow-ups for `LX30` / `IT02`:**
+  - `PendingSyscall` handles blocking `epoll_wait`/`epoll_pwait`, `read(pipe)`, `write(pipe)`, `read(eventfd)`, and `wait4`; vector `readv`/`writev` on empty/full blocking pipes still return `EAGAIN` if zero bytes transferred.
   - `BootInfo` does not yet carry device-offered `virtio-blk` feature bits, so `agent-kernel.rs` passes `REQUIRED_BLK_FEATURES`.
   - Kernel heap is fixed at 4 MiB with infallible `vec!` allocations in syscall paths; eager anonymous `mmap` can hit frame exhaustion before lazy paging.
   - `getcwd`/`chdir` are not yet wired into `AgentKernel`; `/proc` `comm`/cmdline currently expose `init` / `init_cmdline` rather than per-task exec metadata.

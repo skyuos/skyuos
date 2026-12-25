@@ -16,7 +16,12 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo rustc --locked \
     -C link-arg=-Tcrates/ostd-hv/agent-kernel.ld \
     -C link-arg=-no-pie
 
-python3 - "${REPO_ROOT}/target/x86_64-unknown-none/debug/agent-kernel" <<'PY'
+TARGET_DIR="$(
+    cargo metadata --no-deps --format-version 1 \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+)"
+
+python3 - "${TARGET_DIR}/x86_64-unknown-none/debug/agent-kernel" <<'PY'
 import struct, sys
 
 path = sys.argv[1]

@@ -57,3 +57,4 @@ jobs:
         run: |
           cargo check -p hv-abi -p frame-api -p ckpt-types -p snapfs-core -p virtio-guest -p net-core -p linux-abi -p ostd-hv -p cvm-hv -p p0-frame -p p0-vaes -p partition0-io --target x86_64-unknown-none
           cargo check -p frame-mock --no-default-features --target x86_64-unknown-none
+          ./scripts/build-agent-kernel.sh
