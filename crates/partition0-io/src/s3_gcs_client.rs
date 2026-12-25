@@ -2174,6 +2174,43 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<HttpResponse, ClientError> {
+        self.signed_request_inner(
+            method,
+            canonical_uri,
+            query_params,
+            extra_headers,
+            body,
+            true,
+        )
+    }
+
+    fn signed_request_once(
+        &mut self,
+        method: &str,
+        canonical_uri: &str,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse, ClientError> {
+        self.signed_request_inner(
+            method,
+            canonical_uri,
+            query_params,
+            extra_headers,
+            body,
+            false,
+        )
+    }
+
+    fn signed_request_inner(
+        &mut self,
+        method: &str,
+        canonical_uri: &str,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        allow_retry: bool,
+    ) -> Result<HttpResponse, ClientError> {
         let host_header = format_host_header(&self.config.host, self.config.remote_port);
         let payload_sha256_hex = hex_encode(&Sha256::digest(body));
         let canon_query = canonicalize_query(query_params);
@@ -2183,8 +2220,13 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             format!("{canonical_uri}?{}", format_request_query(query_params))
         };
         let content_len_str = body.len().to_string();
+        let max_attempts = if allow_retry {
+            self.config.max_retries
+        } else {
+            0
+        };
 
-        for attempt in 0..=self.config.max_retries {
+        for attempt in 0..=max_attempts {
             let now_unix = self
                 .driver
                 .now_unix_secs()
@@ -2237,8 +2279,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
                 body,
             )?;
 
-            if is_retryable_status(resp.status) {
-                if attempt < self.config.max_retries {
+            if allow_retry && is_retryable_status(resp.status) {
+                if attempt < max_attempts {
                     self.driver.on_retry(attempt + 1, resp.status);
                     continue;
                 }
@@ -2249,6 +2291,31 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         }
 
         Err(ClientError::RetryExhausted(503))
+    }
+
+    fn reconcile_committed_head(&mut self, canonical_uri: &str, expected: &ObjectRef) -> bool {
+        let Ok(resp) = self.signed_request_with_retry("HEAD", canonical_uri, &[], &[], &[]) else {
+            return false;
+        };
+        if resp.status != 200 {
+            return false;
+        }
+        let Some(len_str) = resp.header("content-length") else {
+            return false;
+        };
+        let Ok(len) = len_str.parse::<u64>() else {
+            return false;
+        };
+        if len != expected.len {
+            return false;
+        }
+        let Some(meta_b3) = resp.header(S3_METADATA_BLAKE3_HEADER) else {
+            return false;
+        };
+        let Ok(parsed_b3) = hex_decode_32(meta_b3) else {
+            return false;
+        };
+        ct_eq_bytes(&parsed_b3, &expected.blake3_256)
     }
 
     fn put_single_part(
@@ -2322,8 +2389,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             ));
         }
 
-        // 1. InitiateMultipartUpload (`POST ?uploads`)
-        let init_resp = self.signed_request_with_retry(
+        // 1. InitiateMultipartUpload (`POST ?uploads`) — non-idempotent POST, do not auto-retry.
+        let init_resp = self.signed_request_once(
             "POST",
             canonical_uri,
             &[("uploads", "")],
@@ -2341,7 +2408,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         }
         let upload_id = parse_s3_upload_id(&init_resp.body)?;
 
-        // 2. UploadPart (`PUT ?partNumber=N&uploadId=...`)
+        // 2. UploadPart (`PUT ?partNumber=N&uploadId=...`) — idempotent PUT, retry on 429/5xx.
         let mut parts: Vec<UploadedPart> = Vec::with_capacity(num_parts);
         for (idx, chunk) in data.chunks(self.config.multipart_part_size).enumerate() {
             let part_number = idx + 1;
@@ -2399,7 +2466,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             });
         }
 
-        // 3. CompleteMultipartUpload (`POST ?uploadId=...`) with composite SHA-256 check.
+        // 3. CompleteMultipartUpload (`POST ?uploadId=...`) — non-idempotent POST.
+        // Do not blindly retry; on ambiguous 429/5xx or transport failure, reconcile via HEAD.
         let mut concat_hasher = Sha256::new();
         let mut xml = String::from(
             "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -2417,7 +2485,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         let composite_digest = concat_hasher.finalize();
         let expected_composite = format!("{}-{}", base64_encode(&composite_digest), parts.len());
 
-        let complete_res = self.signed_request_with_retry(
+        let complete_res = self.signed_request_once(
             "POST",
             canonical_uri,
             &[("uploadId", &upload_id)],
@@ -2427,6 +2495,15 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         let complete_resp = match complete_res {
             Ok(r) => r,
             Err(e) => {
+                let ambiguous = matches!(
+                    e,
+                    ClientError::Transport(_)
+                        | ClientError::PollTimeout
+                        | ClientError::InvalidHttpResponse(_)
+                );
+                if ambiguous && self.reconcile_committed_head(canonical_uri, &obj_ref) {
+                    return Ok(obj_ref);
+                }
                 self.abort_multipart_upload(canonical_uri, &upload_id);
                 return Err(e);
             }
@@ -2436,6 +2513,13 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         if let Some(err) = detect_s3_xml_error(&complete_resp.body) {
             self.abort_multipart_upload(canonical_uri, &upload_id);
             return Err(err);
+        }
+        if is_retryable_status(complete_resp.status) {
+            if self.reconcile_committed_head(canonical_uri, &obj_ref) {
+                return Ok(obj_ref);
+            }
+            self.abort_multipart_upload(canonical_uri, &upload_id);
+            return Err(ClientError::HttpStatus(complete_resp.status));
         }
         if complete_resp.status != 200 {
             self.abort_multipart_upload(canonical_uri, &upload_id);
@@ -2514,12 +2598,13 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for S3ObjectStore<T, D> 
                 }
                 return Err(ClientError::HttpStatus(resp.status));
             }
-            if let Some(meta_b3) = resp.header(S3_METADATA_BLAKE3_HEADER) {
-                let expected = hex_decode_32(meta_b3)?;
-                let actual = *blake3::hash(&resp.body).as_bytes();
-                if !ct_eq_bytes(&expected, &actual) {
-                    return Err(ClientError::ChecksumMismatch);
-                }
+            let meta_b3 = resp
+                .header(S3_METADATA_BLAKE3_HEADER)
+                .ok_or(ClientError::ChecksumMismatch)?;
+            let expected = hex_decode_32(meta_b3)?;
+            let actual = *blake3::hash(&resp.body).as_bytes();
+            if !ct_eq_bytes(&expected, &actual) {
+                return Err(ClientError::ChecksumMismatch);
             }
             if let Some(hdr_sha) = resp.header(S3_CHECKSUM_SHA256_HEADER) {
                 if !hdr_sha.contains('-') {
@@ -2757,14 +2842,40 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<HttpResponse, ClientError> {
+        self.request_inner(method, target, extra_headers, body, true)
+    }
+
+    fn request_once(
+        &mut self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse, ClientError> {
+        self.request_inner(method, target, extra_headers, body, false)
+    }
+
+    fn request_inner(
+        &mut self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        allow_retry: bool,
+    ) -> Result<HttpResponse, ClientError> {
         let host_header = format_host_header(&self.config.host, self.config.remote_port);
         let auth_header = Zeroizing::new(format!(
             "Bearer {}",
             self.config.credentials.bearer_token.as_str()
         ));
         let content_len_str = body.len().to_string();
+        let max_attempts = if allow_retry {
+            self.config.max_retries
+        } else {
+            0
+        };
 
-        for attempt in 0..=self.config.max_retries {
+        for attempt in 0..=max_attempts {
             let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 4);
             hdrs.push(("host", &host_header));
             hdrs.push(("authorization", auth_header.as_str()));
@@ -2789,8 +2900,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
                 body,
             )?;
 
-            if is_retryable_status(resp.status) {
-                if attempt < self.config.max_retries {
+            if allow_retry && is_retryable_status(resp.status) {
+                if attempt < max_attempts {
                     self.driver.on_retry(attempt + 1, resp.status);
                     continue;
                 }
@@ -2867,7 +2978,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         let crc_hdr = format!("crc32c={}", base64_encode(&crc32c.to_be_bytes()));
         let blake3_hex = hex_encode(&obj_ref.blake3_256);
 
-        let resp = self.request_with_retry(
+        // Non-idempotent media POST: do not blindly retry on 429/5xx.
+        let resp = self.request_once(
             "POST",
             &target,
             &[
@@ -2905,8 +3017,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
             blake3_hex
         );
 
-        // 1. Initiate resumable session.
-        let init_resp = self.request_with_retry(
+        // 1. Initiate resumable session — non-idempotent POST, do not auto-retry.
+        let init_resp = self.request_once(
             "POST",
             &init_target,
             &[
@@ -3047,12 +3159,13 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
                     return Err(ClientError::ChecksumMismatch);
                 }
             }
-            if let Some(meta_b3) = resp.header(GCS_METADATA_BLAKE3_HEADER) {
-                let expected = hex_decode_32(meta_b3)?;
-                let actual = *blake3::hash(&resp.body).as_bytes();
-                if !ct_eq_bytes(&expected, &actual) {
-                    return Err(ClientError::ChecksumMismatch);
-                }
+            let meta_b3 = resp
+                .header(GCS_METADATA_BLAKE3_HEADER)
+                .ok_or(ClientError::ChecksumMismatch)?;
+            let expected = hex_decode_32(meta_b3)?;
+            let actual = *blake3::hash(&resp.body).as_bytes();
+            if !ct_eq_bytes(&expected, &actual) {
+                return Err(ClientError::ChecksumMismatch);
             }
             Ok(resp.body)
         })();

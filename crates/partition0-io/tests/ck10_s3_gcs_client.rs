@@ -801,10 +801,16 @@ struct S3ServerState {
     next_upload: u64,
     aborted_uploads: Vec<String>,
     fail_503_count: usize,
+    fail_503_on_initiate: bool,
+    commit_then_503_on_complete: bool,
+    fail_503_on_complete_no_commit: bool,
+    omit_get_integrity_headers: bool,
     corrupt_put_checksum: bool,
     inject_complete_http200_xml_error: bool,
     corrupt_complete_composite_checksum: bool,
     fail_part_number: Option<usize>,
+    initiate_posts_seen: usize,
+    complete_posts_seen: usize,
     sigv4_verified: usize,
     requests_seen: usize,
 }
@@ -886,6 +892,11 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
 
     match req.method.as_str() {
         "POST" if req.query_param("uploads").is_some() => {
+            st.initiate_posts_seen += 1;
+            if st.fail_503_on_initiate {
+                st.fail_503_on_initiate = false;
+                return build_http_resp(503, "Service Unavailable", &[], b"init unavailable");
+            }
             st.next_upload += 1;
             let upload_id = format!("up-{}", st.next_upload);
             st.multiparts.insert(
@@ -936,7 +947,12 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
             )
         }
         "POST" if req.query_param("uploadId").is_some() => {
+            st.complete_posts_seen += 1;
             let upload_id = req.query_param("uploadId").unwrap().to_string();
+            if st.fail_503_on_complete_no_commit {
+                st.fail_503_on_complete_no_commit = false;
+                return build_http_resp(503, "Service Unavailable", &[], b"complete failed");
+            }
             if st.inject_complete_http200_xml_error {
                 st.inject_complete_http200_xml_error = false;
                 let xml = b"<?xml version=\"1.0\"?><Error><Code>InternalError</Code><Message>commit failed after 200</Message></Error>";
@@ -964,6 +980,10 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
                         checksum_sha256: Some(composite.clone()),
                     },
                 );
+            }
+            if st.commit_then_503_on_complete {
+                st.commit_then_503_on_complete = false;
+                return build_http_resp(503, "Service Unavailable", &[], b"committed then failed");
             }
             let xml = format!(
                 "<CompleteMultipartUploadResult><ChecksumSHA256>{composite}</ChecksumSHA256></CompleteMultipartUploadResult>"
@@ -1006,15 +1026,21 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
             build_http_resp(200, "OK", &hdrs, b"")
         }
         "GET" => {
+            let omit_hdrs = st.omit_get_integrity_headers;
+            if omit_hdrs {
+                st.omit_get_integrity_headers = false;
+            }
             let Some(obj) = st.objects.get(&key) else {
                 return build_http_resp(404, "Not Found", &[], b"");
             };
             let mut hdrs: Vec<(&str, &str)> = Vec::new();
-            if let Some(ref b) = obj.blake3_hex {
-                hdrs.push(("x-amz-meta-skyuos-blake3", b.as_str()));
-            }
-            if let Some(ref s) = obj.checksum_sha256 {
-                hdrs.push(("x-amz-checksum-sha256", s.as_str()));
+            if !omit_hdrs {
+                if let Some(ref b) = obj.blake3_hex {
+                    hdrs.push(("x-amz-meta-skyuos-blake3", b.as_str()));
+                }
+                if let Some(ref s) = obj.checksum_sha256 {
+                    hdrs.push(("x-amz-checksum-sha256", s.as_str()));
+                }
             }
             build_http_resp(200, "OK", &hdrs, &obj.data)
         }
@@ -1066,9 +1092,15 @@ struct GcsServerState {
     cancelled_sessions: Vec<String>,
     ssrf_location_override: Option<String>,
     fail_503_count: usize,
+    commit_then_503_on_media_post: bool,
+    fail_503_on_resumable_init: bool,
+    fail_503_on_chunk_put: usize,
+    omit_get_integrity_headers: bool,
     corrupt_crc32c: bool,
     corrupt_get_crc32c: bool,
     corrupt_resume_range: bool,
+    media_posts_seen: usize,
+    resumable_init_posts_seen: usize,
     auth_ok: usize,
     requests_seen: usize,
 }
@@ -1116,6 +1148,7 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         let upload_type = req.query_param("uploadType").unwrap_or("");
         let name = percent_decode(req.query_param("name").unwrap_or(""));
         if upload_type == "media" {
+            st.media_posts_seen += 1;
             let mut crc_b64 = base64_encode(&crc32c_checksum(&req.body).to_be_bytes());
             if st.corrupt_crc32c {
                 st.corrupt_crc32c = false;
@@ -1130,6 +1163,10 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                     blake3_hex: b3.clone(),
                 },
             );
+            if st.commit_then_503_on_media_post {
+                st.commit_then_503_on_media_post = false;
+                return build_http_resp(503, "Service Unavailable", &[], b"committed then failed");
+            }
             let hash_hdr = format!("crc32c={crc_b64}");
             let body = format!("{{\"crc32c\":\"{crc_b64}\"}}");
             let mut hdrs = vec![
@@ -1142,6 +1179,11 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
             return build_http_resp(200, "OK", &hdrs, body.as_bytes());
         }
         if upload_type == "resumable" {
+            st.resumable_init_posts_seen += 1;
+            if st.fail_503_on_resumable_init {
+                st.fail_503_on_resumable_init = false;
+                return build_http_resp(503, "Service Unavailable", &[], b"init unavailable");
+            }
             if let Some(evil_loc) = st.ssrf_location_override.take() {
                 return build_http_resp(200, "OK", &[("Location", &evil_loc)], b"");
             }
@@ -1169,6 +1211,10 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
     }
 
     if req.method == "PUT" && req.path == upload_prefix {
+        if st.fail_503_on_chunk_put > 0 {
+            st.fail_503_on_chunk_put -= 1;
+            return build_http_resp(503, "Service Unavailable", &[], b"retry chunk");
+        }
         let sid = req.query_param("upload_id").unwrap().to_string();
         let corrupt_range = st.corrupt_resume_range;
         let corrupt_crc = st.corrupt_crc32c;
@@ -1225,6 +1271,10 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         let name = percent_decode(enc_name);
         match req.method.as_str() {
             "GET" => {
+                let omit_hdrs = st.omit_get_integrity_headers;
+                if omit_hdrs {
+                    st.omit_get_integrity_headers = false;
+                }
                 let corrupt_get = st.corrupt_get_crc32c;
                 if corrupt_get {
                     st.corrupt_get_crc32c = false;
@@ -1232,6 +1282,9 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                 let Some(obj) = st.objects.get(&name) else {
                     return build_http_resp(404, "Not Found", &[], b"");
                 };
+                if omit_hdrs {
+                    return build_http_resp(200, "OK", &[], &obj.data);
+                }
                 let crc = if corrupt_get {
                     base64_encode(&[0xFF, 0x00, 0xFF, 0x00])
                 } else {
@@ -1511,6 +1564,59 @@ fn s3_single_part_multipart_retry_abort_and_errors_over_tls13() {
         .unwrap()
         .objects
         .contains_key("tenant-a/fail-part2"));
+    state.lock().unwrap().fail_part_number = None;
+
+    // Non-idempotent InitiateMultipartUpload POST must NOT auto-retry on 503
+    let init_before = state.lock().unwrap().initiate_posts_seen;
+    state.lock().unwrap().fail_503_on_initiate = true;
+    assert_eq!(
+        store.put_object("tenant-a/init-503", &big),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
+    assert_eq!(state.lock().unwrap().initiate_posts_seen, init_before + 1);
+
+    // CompleteMultipartUpload commits then returns 503 -> reconciled via HEAD without retry or abort
+    let complete_before = state.lock().unwrap().complete_posts_seen;
+    let aborts_before = state.lock().unwrap().aborted_uploads.len();
+    state.lock().unwrap().commit_then_503_on_complete = true;
+    let reconciled_ref = store.put_object("tenant-a/commit-503", &big).unwrap();
+    assert_eq!(reconciled_ref.blake3_256, *blake3::hash(&big).as_bytes());
+    assert_eq!(
+        state.lock().unwrap().complete_posts_seen,
+        complete_before + 1
+    );
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), aborts_before);
+
+    // CompleteMultipartUpload returns 503 without committing -> HEAD misses -> aborted, no retry
+    let complete_before = state.lock().unwrap().complete_posts_seen;
+    let aborts_before = state.lock().unwrap().aborted_uploads.len();
+    state.lock().unwrap().fail_503_on_complete_no_commit = true;
+    assert_eq!(
+        store.put_object("tenant-a/nocommit-503", &big),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
+    assert_eq!(
+        state.lock().unwrap().complete_posts_seen,
+        complete_before + 1
+    );
+    assert_eq!(
+        state.lock().unwrap().aborted_uploads.len(),
+        aborts_before + 1
+    );
+    assert!(!state
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key("tenant-a/nocommit-503"));
+
+    // GET 200 omitting integrity headers must fail closed with ChecksumMismatch
+    state.lock().unwrap().omit_get_integrity_headers = true;
+    assert_eq!(
+        store.get_object("tenant-a/big"),
+        Err(ObjectStoreError::ChecksumMismatch)
+    );
 
     // Confirm every single S3 request passed server-side SigV4 verification!
     let st = state.lock().unwrap();
@@ -1544,22 +1650,54 @@ fn gcs_single_resumable_ssrf_cancel_retry_and_crc32c_over_tls13() {
         Err(ObjectStoreError::NotFound)
     );
 
-    // Single-shot media upload with 503 retry
-    state.lock().unwrap().fail_503_count = 1;
+    // Single-shot media upload succeeds without retry
     let small = b"gcs single-shot payload";
     let r = store.put_object("t1/small", small).unwrap();
     assert_eq!(r.blake3_256, *blake3::hash(small).as_bytes());
-    assert_eq!(store.driver().retries, 1);
     assert_eq!(store.head_object("t1/small").unwrap(), r);
     assert_eq!(store.get_object("t1/small").unwrap(), small);
     store.delete_object("t1/small").unwrap();
 
-    // Resumable multipart PUT (3 chunks: 512 + 512 + 250 = 1274 bytes)
+    // Non-idempotent single-shot media POST committing then returning 503 must NOT auto-retry
+    let media_before = state.lock().unwrap().media_posts_seen;
+    state.lock().unwrap().commit_then_503_on_media_post = true;
+    assert_eq!(
+        store.put_object("t1/media-commit-503", small),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
+    assert_eq!(store.driver().retries, 0);
+    assert_eq!(state.lock().unwrap().media_posts_seen, media_before + 1);
+
+    // Resumable multipart PUT (3 chunks: 512 + 512 + 250 = 1274 bytes) with idempotent chunk PUT 503 retry
     let big: Vec<u8> = (0..1274).map(|i| (i * 29 + 3) as u8).collect();
+    state.lock().unwrap().fail_503_on_chunk_put = 1;
     let mr = store.put_object("t1/big", &big).unwrap();
     assert_eq!(mr.blake3_256, *blake3::hash(&big).as_bytes());
+    assert_eq!(store.driver().retries, 1);
     assert_eq!(store.head_object("t1/big").unwrap(), mr);
     assert_eq!(store.get_object("t1/big").unwrap(), big);
+
+    // Non-idempotent resumable session-creation POST must NOT auto-retry on 503
+    let init_before = state.lock().unwrap().resumable_init_posts_seen;
+    state.lock().unwrap().fail_503_on_resumable_init = true;
+    assert_eq!(
+        store.put_object("t1/resumable-init-503", &big),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(503)));
+    assert_eq!(store.driver().retries, 1);
+    assert_eq!(
+        state.lock().unwrap().resumable_init_posts_seen,
+        init_before + 1
+    );
+
+    // GET 200 omitting integrity headers must fail closed with ChecksumMismatch
+    state.lock().unwrap().omit_get_integrity_headers = true;
+    assert_eq!(
+        store.get_object("t1/big"),
+        Err(ObjectStoreError::ChecksumMismatch)
+    );
 
     // Corrupted GET CRC32C rejected
     state.lock().unwrap().corrupt_get_crc32c = true;
