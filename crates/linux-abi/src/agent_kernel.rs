@@ -800,6 +800,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         continue;
                     }
                     Err(errno) => {
+                        // Cancel any wait registration left behind by the non-ready probe
+                        // inside `resume_pending_syscall` so future readiness/exit events
+                        // cannot spuriously wake `tid` while it sleeps elsewhere.
+                        self.pipes.remove_waiter(tid);
+                        self.eventfds.remove_waiter(tid);
+                        self.epolls.remove_waiter(tid);
+                        self.procs.cancel_waiter(tid);
                         task.regs.rax = errno.to_linux_ret();
                         task.state = TaskState::Runnable;
                         if let Some(rec) = self.procs.process_mut(tid) {
@@ -1909,6 +1916,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             if !self.is_signal_deliverable(wtid) {
                 continue;
             }
+            // Prefer `FutexTable::interrupt_waiter` so futex queues, `tid_to_key`,
+            // sleep timer, enqueue, and `-EINTR` are all handled atomically.
+            if self.futexes.interrupt_waiter(wtid, self.sched) {
+                if let Some(rec) = self.procs.process_mut(wtid) {
+                    rec.task.state = TaskState::Runnable;
+                    rec.task.regs.rax = Errno::EINTR.to_linux_ret();
+                }
+                continue;
+            }
             let is_pending_syscall = self.pending_syscall.contains_key(&wtid);
             let was_blocked = self
                 .sched
@@ -1918,6 +1934,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .procs
                     .process(wtid)
                     .is_some_and(|rec| rec.task.state == TaskState::Blocked);
+            if was_blocked && !is_pending_syscall {
+                self.sched.cancel_sleep(wtid);
+            }
             if let Some(rec) = self.procs.process_mut(wtid) {
                 if rec.task.state == TaskState::Blocked {
                     rec.task.state = TaskState::Runnable;
@@ -7389,5 +7408,317 @@ mod tests {
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(51));
+    }
+
+    #[test]
+    fn eintr_cancels_pipe_waiter_so_unrelated_sleep_is_undisturbed() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"c", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let handler_va = 0x0040_5000u64;
+        let restorer_va = 0x0040_6000u64;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_step = Arc::new(AtomicUsize::new(0));
+        let worker_step_cb = Arc::clone(&worker_step);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+        let leader_sleeping = Arc::new(AtomicUsize::new(0));
+        let leader_sleeping_cb = Arc::clone(&leader_sleeping);
+        let old_pipe_fed = Arc::new(AtomicUsize::new(0));
+        let old_pipe_fed_cb = Arc::clone(&old_pipe_fed);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                if regs.rip == handler_va {
+                    regs.rsp = regs.rsp.wrapping_add(8);
+                    return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                }
+                if regs.r13 == 0xC1EA
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    worker_started_cb.store(2, Ordering::SeqCst);
+                    match worker_step_cb.load(Ordering::SeqCst) {
+                        // Step 0: interrupt leader's blocked pipe read with SIGUSR1.
+                        0 => {
+                            worker_step_cb.store(1, Ordering::SeqCst);
+                            syscall_exit(SYS_TGKILL, 1, 1, 10, 0, 0, regs)
+                        }
+                        // Step 1: once leader is sleeping on unrelated nanosleep, write to old pipe.
+                        1 => {
+                            if leader_sleeping_cb.load(Ordering::SeqCst) == 0 {
+                                syscall_exit(SYS_NANOSLEEP, scratch + 320, 0, 0, 0, 0, regs)
+                            } else {
+                                worker_step_cb.store(2, Ordering::SeqCst);
+                                old_pipe_fed_cb.store(1, Ordering::SeqCst);
+                                let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                                syscall_exit(SYS_WRITE, w, scratch + 128, 4, 0, 0, regs)
+                            }
+                        }
+                        _ => syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs),
+                    }
+                } else {
+                    if regs.r13 == 0xC1EA {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            2 * PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_RT_SIGACTION, 10, scratch, 0, 8, 0, regs),
+                        2 => syscall_exit(SYS_PIPE2, scratch + 64, 0, 0, 0, 0, regs),
+                        3 => {
+                            regs.r13 = 0xC1EA;
+                            syscall_exit(
+                                SYS_CLONE,
+                                clone_flags,
+                                scratch + 2 * PAGE_SIZE,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        4 => {
+                            let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(SYS_READ, r, scratch + 192, 4, 0, 0, regs)
+                        }
+                        5 => {
+                            assert_eq!(regs.rax, Errno::EINTR.to_linux_ret());
+                            leader_sleeping_cb.store(1, Ordering::SeqCst);
+                            // Unrelated 10s sleep: writing to the old interrupted pipe MUST NOT wake it.
+                            syscall_exit(SYS_NANOSLEEP, scratch + 256, 0, 0, 0, 0, regs)
+                        }
+                        6 => {
+                            assert_eq!(
+                                regs.rax, 0,
+                                "unrelated nanosleep must return 0 after deadline"
+                            );
+                            syscall_exit(SYS_EXIT_GROUP, 61, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(150),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut pipe_captured = false;
+        let mut checked_cancelled = false;
+        let mut checked_undisturbed = false;
+        for _ in 0..64 {
+            if !staged && leader_step.load(Ordering::SeqCst) == 1 {
+                let mut sa = [0u8; 32];
+                sa[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                sa[8..16].copy_from_slice(&0x0400_0000u64.to_le_bytes());
+                sa[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                let long_ts = TimeSpec {
+                    tv_sec: 10,
+                    tv_nsec: 0,
+                };
+                let short_ts = TimeSpec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000, // 1 ms yield so leader runs immediately
+                };
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch, &sa).unwrap();
+                vm.copy_to_user(1, scratch + 128, b"late").unwrap();
+                vm.copy_to_user(1, scratch + 256, &long_ts.to_le_bytes())
+                    .unwrap();
+                vm.copy_to_user(1, scratch + 320, &short_ts.to_le_bytes())
+                    .unwrap();
+                staged = true;
+            }
+            if !pipe_captured && leader_step.load(Ordering::SeqCst) == 3 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 64, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_captured = true;
+            }
+            if !checked_cancelled
+                && leader_sleeping.load(Ordering::SeqCst) == 1
+                && leader_step.load(Ordering::SeqCst) == 6
+            {
+                assert_eq!(
+                    kernel.pipes.total_waiters(),
+                    0,
+                    "EINTR must cancel pipe waiter registration"
+                );
+                checked_cancelled = true;
+                // Wake worker (1 ms sleep) without reaching leader's 10 s deadline.
+                kernel.frame_mut().inner.advance_ns(2_000_000);
+            }
+            if !checked_undisturbed
+                && old_pipe_fed.load(Ordering::SeqCst) == 1
+                && leader_step.load(Ordering::SeqCst) == 6
+            {
+                assert_eq!(
+                    kernel.sched.task(init_pid()).map(|t| t.state),
+                    Some(TaskState::Blocked),
+                    "old pipe write must NOT disturb unrelated nanosleep"
+                );
+                checked_undisturbed = true;
+                kernel.frame_mut().inner.advance_ns(11_000_000_000);
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert!(
+            checked_cancelled && checked_undisturbed,
+            "checked_cancelled={checked_cancelled} checked_undisturbed={checked_undisturbed}"
+        );
+        assert_eq!(kernel.init_exit_code(), Some(61));
+    }
+
+    #[test]
+    fn futex_wait_interrupted_by_sigusr1_clears_total_waiters_and_returns_eintr() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let handler_va = 0x0040_5000u64;
+        let restorer_va = 0x0040_6000u64;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                if regs.rip == handler_va {
+                    regs.rsp = regs.rsp.wrapping_add(8);
+                    return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                }
+                if regs.r13 == 0xF100
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    if worker_started_cb.swap(2, Ordering::SeqCst) != 2 {
+                        syscall_exit(SYS_TGKILL, 1, 1, 10, 0, 0, regs)
+                    } else {
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                    }
+                } else {
+                    if regs.r13 == 0xF100 {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            2 * PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_RT_SIGACTION, 10, scratch + 64, 0, 8, 0, regs),
+                        2 => {
+                            assert_eq!(regs.rax, 0);
+                            regs.r13 = 0xF100;
+                            syscall_exit(
+                                SYS_CLONE,
+                                clone_flags,
+                                scratch + 2 * PAGE_SIZE,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        3 => syscall_exit(
+                            SYS_FUTEX, scratch, 0x80, /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+                            0, 0, 0, regs,
+                        ),
+                        4 => {
+                            assert_eq!(
+                                regs.rax,
+                                Errno::EINTR.to_linux_ret(),
+                                "signal-interrupted FUTEX_WAIT must observe -EINTR"
+                            );
+                            syscall_exit(SYS_EXIT_GROUP, 71, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(151),
+        )
+        .unwrap();
+        let mut staged = false;
+        for _ in 0..32 {
+            if !staged && leader_step.load(Ordering::SeqCst) == 1 {
+                let mut sa = [0u8; 32];
+                sa[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                sa[8..16].copy_from_slice(&0x0400_0000u64.to_le_bytes());
+                sa[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch + 64, &sa)
+                    .unwrap();
+                staged = true;
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(
+            kernel.futexes.total_waiters(),
+            0,
+            "FutexTable::interrupt_waiter must dequeue waiter and leave total_waiters == 0"
+        );
+        assert_eq!(kernel.init_exit_code(), Some(71));
     }
 }
