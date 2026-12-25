@@ -801,16 +801,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     ///    copy of `SNAP_CTRL_P2G_DATA` (handling wrap-around, rejecting malformed
     ///    records fail-closed without corrupting holds, and ignoring unknown,
     ///    stale boot-nonce, or duplicate `hold_id`s idempotently).
-    /// 2. Collects any `SnapRevoke` notices buffered from non-doorbell commits.
-    /// 3. If a previous `SnapAck` hit `G2P` ring-full (`FrameError::InvalidState`),
-    ///    retries publishing that exact `SnapAck` without re-committing.
-    /// 4. Otherwise, when `SNAP_CTRL_G2P_RING` has free space and valid cursors:
-    ///    - Read-only mode: never writes to the block device; publishes
-    ///      `SnapAck::skipped(lineage_id)` via `frame.ack_snapshot_commit`.
+    /// 2. Collects any `SnapRevoke` notices buffered from non-doorbell commits
+    ///    and flushes queued revocations into `SNAP_CTRL_G2P_RING` first (never
+    ///    reserving a slot for `SnapAck` at the expense of stalling revocations).
+    /// 3. If a previous `SnapAck` was deferred (due to queued revocations or
+    ///    `G2P` ring-full `FrameError::InvalidState`), retries it only once
+    ///    `pending_snap_revokes` is completely drained.
+    /// 4. Otherwise, when `pending_snap_revokes` is empty and `SNAP_CTRL_G2P_RING`
+    ///    has free space and valid cursors:
+    ///    - Read-only mode: never writes to the block device; publishes (or
+    ///      defers) `SnapAck::skipped(lineage_id)`.
+    ///    - Release-only clean doorbell: emits (or defers) `SnapAck::skipped`
+    ///      instead of re-holding the same clean uberblock.
     ///    - Read-write mode: runs `SnapFs::checkpoint_for_send`, queues emitted
-    ///      `SnapRevoke` notices, flushes revocations (reserving 1 slot for the
-    ///      `SnapAck`), and publishes `SnapAck` via `frame.ack_snapshot_commit`.
-    /// 5. Flushes any remaining queued `SnapRevoke` notices into free `G2P` slots.
+    ///      `SnapRevoke` notices, flushes all revocations into `G2P` first, and
+    ///      publishes `SnapAck` only when `pending_snap_revokes` is empty
+    ///      (otherwise deferring `SnapAck` in `pending_snap_ack` for retry).
     pub fn service_snap_doorbell(&mut self) -> SnapDoorbellReport {
         let mut report = SnapDoorbellReport::default();
 
@@ -821,40 +827,40 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let fs_revokes = self.fs.take_pending_revokes();
         self.queue_snap_revokes(fs_revokes, &mut report);
 
-        // If a prior SnapAck failed strictly with InvalidState (ring full), retry it first.
-        if let Some(pending_ack) = self.pending_snap_ack {
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(1);
-            if self.publish_snap_ack(pending_ack, &mut report) {
-                self.pending_snap_ack = None;
-            }
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+        // Always drain revocations first (reserve = 0) so revokes never deadlock behind a 1-slot ring.
+        report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+
+        // If a prior SnapAck was deferred, retry it only once all revocations are flushed.
+        if let Some(pending_ack) = self.pending_snap_ack.take() {
+            self.publish_or_defer_snap_ack(pending_ack, &mut report);
             self.last_snap_report = Some(report);
             return report;
         }
 
-        // Do not commit a new TXG/hold if P2G cursors/data failed validation or G2P is full/corrupt.
-        let free_slots = match self.g2p_ring_free_slots() {
-            Ok(free) if free > 0 => free,
+        // Do not commit a new TXG/hold while revocations remain queued or G2P is full/corrupt.
+        if !self.pending_snap_revokes.is_empty() {
+            report.g2p_ring_blocked = true;
+            self.last_snap_report = Some(report);
+            return report;
+        }
+        match self.g2p_ring_free_slots() {
+            Ok(free) if free > 0 => {}
             Ok(_) | Err(_) => {
                 report.g2p_ring_blocked = true;
                 self.last_snap_report = Some(report);
                 return report;
             }
-        };
-        let _ = free_slots;
+        }
 
         if self.read_only {
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(1);
             let skipped = SnapAck::skipped(self.snap_lineage_id);
-            let _ = self.publish_snap_ack(skipped, &mut report);
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+            self.publish_or_defer_snap_ack(skipped, &mut report);
             self.last_snap_report = Some(report);
             return report;
         }
 
         if report.p2g_ring_error {
             // Avoid placing a new hold while P2G release state is unreadable or corrupt.
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
             self.last_snap_report = Some(report);
             return report;
         }
@@ -865,16 +871,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if !self.fs.pool().is_dirty()
             && (report.releases_applied > 0 || report.releases_ignored > 0)
         {
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(1);
             let skipped = SnapAck::skipped(self.snap_lineage_id);
-            let _ = self.publish_snap_ack(skipped, &mut report);
-            report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+            self.publish_or_defer_snap_ack(skipped, &mut report);
             self.last_snap_report = Some(report);
             return report;
         }
-
-        // Flush already-queued revocations before committing while keeping 1 slot for SnapAck.
-        report.revokes_published += self.flush_pending_snap_revokes_with_reserve(1);
 
         let now_ns = self.frame.wall_clock_ns();
         match self.fs.checkpoint_for_send(now_ns, false) {
@@ -888,18 +889,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
                 self.queue_snap_revokes(extra_revokes, &mut report);
 
-                // Emit any newly generated SnapRevoke records BEFORE SnapAck (keeping 1 slot).
-                report.revokes_published += self.flush_pending_snap_revokes_with_reserve(1);
-                let _ = self.publish_snap_ack(*ack.ack(), &mut report);
+                // Strictly publish all SnapRevoke records BEFORE SnapAck; defer SnapAck if any remain.
+                self.publish_or_defer_snap_ack(*ack.ack(), &mut report);
             }
             Err(err) => {
                 report.checkpoint_error = Some(err);
                 let extra_revokes = self.fs.take_pending_revokes();
                 self.queue_snap_revokes(extra_revokes, &mut report);
+                report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
             }
         }
 
-        report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
         self.last_snap_report = Some(report);
         report
     }
@@ -1070,6 +1070,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             published += 1;
         }
         published
+    }
+
+    fn publish_or_defer_snap_ack(&mut self, ack: SnapAck, report: &mut SnapDoorbellReport) {
+        report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+        if !self.pending_snap_revokes.is_empty() {
+            // Strict revoke-before-ack ordering: defer SnapAck until every queued
+            // SnapRevoke has been published into SNAP_CTRL_G2P_RING.
+            self.pending_snap_ack = Some(ack);
+            report.g2p_ring_blocked = true;
+            return;
+        }
+        let _ = self.publish_snap_ack(ack, report);
     }
 
     fn publish_snap_ack(&mut self, ack: SnapAck, report: &mut SnapDoorbellReport) -> bool {
@@ -8868,5 +8880,229 @@ mod tests {
             }
             other => panic!("expected Committed SnapAck from idle wakeup, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn snap_doorbell_one_free_g2p_slot_flushes_revoke_before_deferred_ack() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        frame.boot_info.hold_reserve_blocks = 1;
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0x4444_5555),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A08),
+        )
+        .unwrap();
+
+        // Create a 3-block file and place hold h1 (exceeded once overwritten).
+        let root = kernel.fs().root();
+        let fh = kernel
+            .fs_mut()
+            .create(root, b"rev1.bin", CreateAttrs::new(0o644, 0, 0, 100))
+            .unwrap();
+        kernel
+            .fs_mut()
+            .write(fh, 0, &vec![0x11u8; BLOCK_SIZE * 3], 100)
+            .unwrap();
+        let r1 = kernel.service_snap_doorbell();
+        assert_eq!(r1.ack_status, Some(SnapAckStatus::Committed));
+        let h1 = match drain_g2p_records(kernel.frame())[0] {
+            snapfs_core::G2pRecord::Ack(ack) => ack.hold_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+
+        // Overwrite all 3 blocks so the next commit revokes h1.
+        kernel
+            .fs_mut()
+            .write(fh, 0, &vec![0x22u8; BLOCK_SIZE * 3], 200)
+            .unwrap();
+
+        // Leave exactly 1 free slot in SNAP_CTRL_G2P_RING (31 occupied of 32).
+        let base_tail = kernel
+            .frame()
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF)
+            .unwrap();
+        let pre_head = base_tail.wrapping_add((SNAP_CTRL_G2P_SLOTS - 1) as u32);
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_HEAD_OFF, pre_head)
+            .unwrap();
+
+        // Doorbell must publish SnapRevoke(h1) into the 1 free slot FIRST and defer SnapAck(h2).
+        let r2 = kernel.service_snap_doorbell();
+        assert_eq!(r2.revokes_published, 1);
+        assert!(r2.ack_status.is_none());
+        assert!(r2.g2p_ring_blocked);
+        assert!(kernel.has_pending_snap_ack());
+        assert_eq!(kernel.pending_snap_revokes_len(), 0);
+
+        let slot_off = snap_ctrl_g2p_slot_offset(pre_head);
+        let mut raw = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
+        kernel
+            .frame()
+            .dma_region()
+            .read_bytes(slot_off, &mut raw)
+            .unwrap();
+        match snapfs_core::decode_g2p_slot(&raw).unwrap() {
+            snapfs_core::G2pRecord::Revoke(rev) => {
+                assert_eq!(
+                    rev.reason,
+                    hv_abi::snap_ctrl::SnapRevokeReason::ReserveExceeded
+                );
+                assert_eq!(rev.hold_id, h1);
+            }
+            other => panic!("expected SnapRevoke in the single free slot, got {other:?}"),
+        }
+
+        // Partition 0 frees the ring -> next doorbell publishes the deferred SnapAck.
+        let new_head = kernel
+            .frame()
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_G2P_HEAD_OFF)
+            .unwrap();
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, new_head)
+            .unwrap();
+
+        let r3 = kernel.service_snap_doorbell();
+        assert_eq!(r3.ack_status, Some(SnapAckStatus::Committed));
+        assert!(!r3.g2p_ring_blocked);
+        assert!(!kernel.has_pending_snap_ack());
+        let records = drain_g2p_records(kernel.frame());
+        assert_eq!(records.len(), 1);
+        match records[0] {
+            snapfs_core::G2pRecord::Ack(ack) => {
+                assert_eq!(ack.status, SnapAckStatus::Committed);
+                assert_ne!(ack.hold_id, h1);
+            }
+            other => panic!("expected deferred Committed SnapAck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snap_doorbell_pending_ack_retry_waits_for_newly_queued_revokes() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0x6666_7777),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A09),
+        )
+        .unwrap();
+
+        // Defer a SnapAck and queue 2 new SnapRevokes with only 1 free G2P slot.
+        let deferred_ack = SnapAck::skipped(test_snap_lineage());
+        kernel.pending_snap_ack = Some(deferred_ack);
+        let rev1 = hv_abi::snap_ctrl::SnapRevoke {
+            reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+            hold_id: 101,
+        };
+        let rev2 = hv_abi::snap_ctrl::SnapRevoke {
+            reason: hv_abi::snap_ctrl::SnapRevokeReason::ReserveExceeded,
+            hold_id: 102,
+        };
+        kernel.pending_snap_revokes.push_back(rev1);
+        kernel.pending_snap_revokes.push_back(rev2);
+
+        let base_tail = kernel
+            .frame()
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF)
+            .unwrap();
+        let slot1_head = base_tail.wrapping_add((SNAP_CTRL_G2P_SLOTS - 1) as u32);
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_HEAD_OFF, slot1_head)
+            .unwrap();
+
+        // Step 1: only rev1 fits; rev2 remains queued so deferred_ack MUST stay deferred.
+        let r1 = kernel.service_snap_doorbell();
+        assert_eq!(r1.revokes_published, 1);
+        assert!(r1.ack_status.is_none());
+        assert!(r1.g2p_ring_blocked);
+        assert!(kernel.has_pending_snap_ack());
+        assert_eq!(kernel.pending_snap_revokes_len(), 1);
+        let mut raw = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
+        kernel
+            .frame()
+            .dma_region()
+            .read_bytes(snap_ctrl_g2p_slot_offset(slot1_head), &mut raw)
+            .unwrap();
+        assert_eq!(
+            snapfs_core::decode_g2p_slot(&raw).unwrap(),
+            snapfs_core::G2pRecord::Revoke(rev1)
+        );
+
+        // Step 2: free 1 slot; rev2 fits, ring becomes full so deferred_ack stays deferred.
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, base_tail.wrapping_add(1))
+            .unwrap();
+        let r2 = kernel.service_snap_doorbell();
+        assert_eq!(r2.revokes_published, 1);
+        assert!(r2.ack_status.is_none());
+        assert!(r2.g2p_ring_blocked);
+        assert!(kernel.has_pending_snap_ack());
+        assert_eq!(kernel.pending_snap_revokes_len(), 0);
+        kernel
+            .frame()
+            .dma_region()
+            .read_bytes(
+                snap_ctrl_g2p_slot_offset(slot1_head.wrapping_add(1)),
+                &mut raw,
+            )
+            .unwrap();
+        assert_eq!(
+            snapfs_core::decode_g2p_slot(&raw).unwrap(),
+            snapfs_core::G2pRecord::Revoke(rev2)
+        );
+
+        // Step 3: free 1 slot; all revokes are now flushed so deferred_ack publishes cleanly.
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, base_tail.wrapping_add(2))
+            .unwrap();
+        let r3 = kernel.service_snap_doorbell();
+        assert_eq!(r3.revokes_published, 0);
+        assert_eq!(r3.ack_status, Some(SnapAckStatus::Skipped));
+        assert!(!r3.g2p_ring_blocked);
+        assert!(!kernel.has_pending_snap_ack());
+        kernel
+            .frame()
+            .dma_region()
+            .read_bytes(
+                snap_ctrl_g2p_slot_offset(slot1_head.wrapping_add(2)),
+                &mut raw,
+            )
+            .unwrap();
+        assert_eq!(
+            snapfs_core::decode_g2p_slot(&raw).unwrap(),
+            snapfs_core::G2pRecord::Ack(deferred_ack)
+        );
     }
 }
