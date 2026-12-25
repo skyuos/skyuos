@@ -118,7 +118,22 @@ _Pending._
 
 ## CK08
 
-_Pending._
+- Branch: `gemini/CK08-writer-epochs-fork`
+- Status: **Library-only / currently unwired** (no non-test caller in the workspace yet; `CK11` wires these helpers into Partition 0, and `CK12`/`CK13` provide attested `"skyuos/p0-coord/v1"` transport).
+- Scope (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `Cargo.toml`/`Cargo.lock`/`coordinator.rs`/`restore.rs` edits):
+  - `crates/partition0-io/src/writer_epoch.rs`:
+    - **Signed coordinator request envelopes (`KM01`):** Canonical length-prefixed, domain-separated (`COORD_REQ_DOMAIN = b"skyuos/p0-coord-req/v1"`) envelopes for `AcquireWriter` (`COORD_OP_ACQUIRE_WRITER = 1`) and `Fork` (`COORD_OP_FORK = 2`), signed via `SigningKeyHandle::sign` (verify-after-sign) with signer public key == 32-byte Ed25519 `InstanceKey`. `verify_signed_request` runs `ed25519_dalek::VerifyingKey::verify_strict` before checking domain, op tag, and constant-time signer key match, so any single-field tamper reports `InvalidSignature` while validly signed cross-domain / cross-op / wrong-key replays report their specific mismatch errors. `session_from_signing_key` / `session_from_identity` derive `CoordinatorSession` directly from `SigningKeyHandle` / `BootIdentity`.
+    - **Resume-at-head (`acquire_writer_on_resume`):** Signs & verifies the request, captures the pre-RPC epoch read-only, calls `Coordinator::acquire_writer`, and returns a non-`Clone` / non-`Copy` `WriterLease` (`lineage_id`, `writer_epoch`, `head`, `head_seq`, `instance_key`). Non-head `expected_head` fails with `CoordinatorError::HeadMismatch` without fencing the active writer. `ReplyDropped` recovers via `Coordinator::get_lineage` only when our `InstanceKey` owns a strictly advanced epoch (or `1` on initial creation) at `expected_head`, failing closed if a foreign writer won or the epoch did not advance. `WriterLease::seed_pin_batcher` seeds `PinBatcher` on resume.
+    - **Read-only non-head open (`open_readonly`):** Validates manifest membership via `Coordinator::get_lineage` without calling `acquire_writer` or `fork`, leaving the active writer unfenced. Returns `ReadOnlyCheckpoint`, which structurally cannot produce a `WriterLease` or enqueue into `PinBatcher` (§6.6 enforced at the type level).
+    - **Lineage `Fork` (`fork_from_checkpoint`):** Rejects `new_lineage_id == parent_lineage`, signs & verifies the request, calls `Coordinator::fork`, leaves the parent lineage untouched, and returns a non-`Clone` `WriterLease` at `writer_epoch = 1` with `head = Some(forked_manifest)` and `head_seq = Some(forked_seq)`. `ReplyDropped` verifies `epoch == 1`, `head == Some(forked_manifest)`, `pinned_history == [forked_manifest]`, and constant-time `bound_key == instance_key` (failing closed if a foreign key owns `new_lineage_id`).
+    - **Fork rebind helpers (§6.5, `CK07`, `CK09`):** `rebind_base_state_for_fork` (`clear_on_branch_switch` + `set_from_pin` using local receiving pool TXG, never `sender_txg`), `rebind_pin_batcher_for_fork` (`clear_base_on_branch_switch` + `seed_lineage_head`), and `rebind_streamer_for_fork` (`clear_base_on_branch_switch` + `confirm_pin` keeping `base_gen` in lockstep) ensure the first forked checkpoint pins with `expected_head = Some(forked_manifest)`, `base = Some(forked_manifest)`, `seq = forked_seq + 1`, and `writer_epoch = 1`.
+  - `crates/partition0-io/src/lib.rs`: Exports `writer_epoch` and re-exports its public types, constants, and functions.
+- Design choices & remaining boundaries:
+  - Because `Coordinator` currently accepts `&CoordinatorSession` rather than a raw wire envelope, `acquire_writer_on_resume` and `fork_from_checkpoint` verify the signed envelope locally before calling the trait; `CK12`/`CK13` carry signed requests over attested transport.
+  - `Coordinator::get_lineage` already returns `pinned_history: Vec<ManifestId>`, so `coordinator.rs` needed zero changes.
+  - Cross-reference for `CK11`: `CK09` documents that fork chains currently assume a single shared `manifest_prefix`.
+  - Zero private keys or DEKs are stored in any `writer_epoch` struct; `BootIdentity` / `SigningKeyHandle` redact private key material from `Debug`.
+
 
 ## CK09
 

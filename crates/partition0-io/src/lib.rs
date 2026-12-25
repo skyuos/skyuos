@@ -26,6 +26,7 @@ pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
+pub mod writer_epoch;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -176,6 +177,13 @@ pub use volume_crypto::{
     VolumeCryptoError, VolumeDek, VolumeGuard, VolumeKeyTable, VolumeXtsKey, XtsAes256,
     XTS_AES_KEY_LEN, XTS_BLOCK_LEN, XTS_DATA_UNIT_SIZE, XTS_DEK_LEN, XTS_HKDF_INFO_DOMAIN,
     XTS_HKDF_SALT, XTS_KEY_LEN, XTS_SECTOR_SIZE,
+};
+pub use writer_epoch::{
+    acquire_writer_on_resume, fork_from_checkpoint, open_readonly, rebind_base_state_for_fork,
+    rebind_pin_batcher_for_fork, rebind_streamer_for_fork, session_from_identity,
+    session_from_signing_key, sign_coordinator_request, verify_signed_request, CoordinatorRequest,
+    ReadOnlyCheckpoint, RecoveryFailureReason, SignedCoordinatorRequest, WriterEpochError,
+    WriterLease, COORD_OP_ACQUIRE_WRITER, COORD_OP_FORK, COORD_REQ_DOMAIN, COORD_REQ_DOMAIN_LEN,
 };
 
 #[cfg(test)]
