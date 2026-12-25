@@ -13,11 +13,13 @@ use std::sync::Arc;
 
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519DalekSigningKey};
 use partition0_io::{
-    build_pop_transcript, derive_tls13_exporter, p0_crypto_provider, seed_global_bytes,
-    AttestationProtocolTag, BootIdentity, CoordinatorGrantSigner, Ed25519SigningKey, EntropySource,
-    EvidencePolicy, ExporterKeyLog, ExporterSecretSlot, HpkeDekEnvelope, IdentityError, KmsClient,
-    KmsClientError, KmsError, LaunchDigest, MockKms, P0NetConfig, P0NetEndpoint, P0NetError,
-    P0NetTransport, P0SessionId, P0TimeProvider, P0TlsConfig, TenantDekTable, TestEvidenceSigner,
+    build_hpke_dek_aad, build_pop_transcript, derive_tls13_exporter, p0_crypto_provider,
+    seal_dek_hpke_for_recipient, seed_global_bytes, unwrap_dek_hpke_with_handle,
+    AttestationEvidence, AttestationProtocolTag, BootIdentity, CoordinatorGrantSigner,
+    Ed25519SigningKey, EntropySource, EvidencePolicy, ExporterKeyLog, ExporterSecretSlot,
+    HpkeDekEnvelope, IdentityError, KmsClient, KmsClientError, KmsError, LaunchDigest, MockKms,
+    P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport, P0SessionId, P0TimeProvider,
+    P0TlsConfig, PlacementGrant, ReleaseDeksRequest, TenantDekTable, TestEvidenceSigner,
     TestEvidenceVerifier, Tls13HashSuite, VerificationError, VolumeCrypto, VolumeCryptoError,
     VolumeKeyTable, DEK_LEN, GRANT_ID_LEN, KMS_TLS_EXPORTER_CONTEXT, KMS_TLS_EXPORTER_LABEL,
     LAUNCH_DIGEST_LEN, P0_KEY_PROVIDER, P0_SECURE_RANDOM, SUPPORTED_SIG_ALGS,
@@ -51,6 +53,8 @@ const MIN_TCB: u64 = 12;
 const NOW_NS: u64 = 5_000_000_000;
 const NONCE_TTL_NS: u64 = 10_000;
 const DEK_TENANT_A: [u8; DEK_LEN] = [0xA1; DEK_LEN];
+const DEK_TENANT_A_V2: [u8; DEK_LEN] = [0xA2; DEK_LEN];
+const DEK_TENANT_A_V3: [u8; DEK_LEN] = [0xA3; DEK_LEN];
 const DEK_TENANT_B: [u8; DEK_LEN] = [0xB2; DEK_LEN];
 
 // -----------------------------------------------------------------------------
@@ -605,7 +609,7 @@ impl KmsTestFixture {
         }
     }
 
-    fn sign_valid_evidence(&self, report_data: [u8; 64]) -> partition0_io::AttestationEvidence {
+    fn sign_valid_evidence(&self, report_data: [u8; 64]) -> AttestationEvidence {
         self.evidence_signer
             .sign_evidence(
                 AttestationProtocolTag::P0KmsV1,
@@ -624,7 +628,7 @@ impl KmsTestFixture {
         tenants: Vec<String>,
         issued_at_ns: u64,
         expires_at_ns: u64,
-    ) -> partition0_io::PlacementGrant {
+    ) -> PlacementGrant {
         self.coord_signer
             .sign_grant(
                 [0x77; GRANT_ID_LEN],
@@ -636,6 +640,65 @@ impl KmsTestFixture {
                 expires_at_ns,
             )
             .unwrap()
+    }
+
+    /// Helper to perform a full honest release for `p0` over `(sid, exporter)`.
+    fn issue_and_release<'a>(
+        &mut self,
+        p0: &'a BootIdentity,
+        sid: P0SessionId,
+        exporter: &[u8; TLS_EXPORTER_LEN],
+        tenants: Vec<String>,
+    ) -> (partition0_io::KmsSession<'a>, Vec<HpkeDekEnvelope>) {
+        let issued = self
+            .kms
+            .issue_nonce(&mut self.rng, NOW_NS, NONCE_TTL_NS)
+            .unwrap();
+        let mut session = KmsClient::new(p0)
+            .start_session_from_endpoint(&self.tls.client, sid, issued.nonce)
+            .unwrap();
+        let ev = self.sign_valid_evidence(session.report_data().unwrap());
+        let grant = self.sign_grant(p0, tenants.clone(), NOW_NS, NOW_NS + 60_000);
+        let req = session
+            .build_release_request(ev, tenants, Some(grant))
+            .unwrap();
+        let envelopes = self
+            .kms
+            .release_deks_hpke(&req, exporter, NOW_NS, &mut self.rng)
+            .unwrap();
+        (session, envelopes)
+    }
+
+    /// Crafts a raw request directly (bypassing honest `KmsSession` client-side
+    /// guards) to test server-side `MockKms` enforcement against hostile peers.
+    fn craft_raw_request(
+        p0: &BootIdentity,
+        evidence: AttestationEvidence,
+        nonce: [u8; 32],
+        exporter: &[u8; TLS_EXPORTER_LEN],
+        tenants: Vec<String>,
+        grant: Option<PlacementGrant>,
+    ) -> ReleaseDeksRequest {
+        let hpke_pubkey = *p0.hpke_recipient().public_key();
+        let signing_pubkey = *p0.signing_key().public_key();
+        let transcript = build_pop_transcript(
+            AttestationProtocolTag::P0KmsV1,
+            &nonce,
+            exporter,
+            &hpke_pubkey,
+            &signing_pubkey,
+            &tenants,
+        );
+        let pop_signature = p0.signing_key().sign(&transcript).unwrap();
+        ReleaseDeksRequest {
+            evidence,
+            hpke_pubkey,
+            signing_pubkey,
+            nonce,
+            requested_tenant_ids: tenants,
+            pop_signature,
+            placement_grant: grant,
+        }
     }
 }
 
@@ -649,7 +712,7 @@ fn happy_path_tls_kms_release_and_io07_volume_crypto() {
         .unwrap();
 
     let client = KmsClient::new(&fx.p0_a);
-    let session = client
+    let mut session = client
         .start_session_from_endpoint(&fx.tls.client, sid, issued.nonce)
         .unwrap();
     let req_abi = session.build_attestation_req().unwrap();
@@ -660,8 +723,9 @@ fn happy_path_tls_kms_release_and_io07_volume_crypto() {
     let tenants = vec!["tenant-a".to_string(), "tenant-b".to_string()];
     let grant = fx.sign_grant(&fx.p0_a, tenants.clone(), NOW_NS, NOW_NS + 60_000);
     let release_req = session
-        .build_release_request(evidence, tenants.clone(), Some(grant))
+        .build_release_request(evidence, tenants, Some(grant))
         .unwrap();
+    assert!(session.has_pending_release());
 
     let envelopes = fx
         .kms
@@ -670,10 +734,9 @@ fn happy_path_tls_kms_release_and_io07_volume_crypto() {
     assert_eq!(envelopes.len(), 2);
 
     let mut table = TenantDekTable::new();
-    let installed = session
-        .unwrap_into_table(&envelopes, &tenants, &mut table)
-        .unwrap();
+    let installed = session.unwrap_into_table(&envelopes, &mut table).unwrap();
     assert_eq!(installed, 2);
+    assert!(!session.has_pending_release());
     assert_eq!(table.key_id("tenant-a"), Some("dek-a-v1"));
     assert_eq!(table.key_id("tenant-b"), Some("dek-b-v2"));
     assert_eq!(
@@ -763,7 +826,7 @@ fn acceptance_1_allowed_image_different_recipient_key_rejected() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session_a = KmsClient::new(&fx.p0_a)
+    let mut session_a = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, issued_1.nonce)
         .unwrap();
     let ev_a = fx.sign_valid_evidence(session_a.report_data().unwrap());
@@ -783,7 +846,7 @@ fn acceptance_1_allowed_image_different_recipient_key_rejected() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session_a2 = KmsClient::new(&fx.p0_a)
+    let mut session_a2 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, issued_2.nonce)
         .unwrap();
     let ev_a2 = fx.sign_valid_evidence(session_a2.report_data().unwrap());
@@ -810,13 +873,15 @@ fn acceptance_1_allowed_image_different_recipient_key_rejected() {
             .report_data()
             .unwrap(),
     );
-    let session_b = KmsClient::new(&fx.p0_b)
-        .start_session_from_endpoint(&fx.tls.client, sid, issued_3.nonce)
-        .unwrap();
     let grant_b = fx.sign_grant(&fx.p0_b, tenants.clone(), NOW_NS, NOW_NS + 60_000);
-    let req_b_with_ev_a = session_b
-        .build_release_request(ev_for_a, tenants, Some(grant_b))
-        .unwrap();
+    let req_b_with_ev_a = KmsTestFixture::craft_raw_request(
+        &fx.p0_b,
+        ev_for_a,
+        issued_3.nonce,
+        &server_exporter,
+        tenants,
+        Some(grant_b),
+    );
     assert_eq!(
         fx.kms
             .release_deks_hpke(&req_b_with_ev_a, &server_exporter, NOW_NS, &mut fx.rng),
@@ -835,7 +900,7 @@ fn acceptance_2_replayed_nonce_and_wrong_tls_session_rejected() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session_1 = KmsClient::new(&fx.p0_a)
+    let mut session_1 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid_1, nonce_1.nonce)
         .unwrap();
     let ev_1 = fx.sign_valid_evidence(session_1.report_data().unwrap());
@@ -874,7 +939,7 @@ fn acceptance_2_replayed_nonce_and_wrong_tls_session_rejected() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session_1_bound = KmsClient::new(&fx.p0_a).start_session(nonce_2.nonce, exporter_1);
+    let mut session_1_bound = KmsClient::new(&fx.p0_a).start_session(nonce_2.nonce, exporter_1);
     let ev_wrong_tls = fx.sign_valid_evidence(session_1_bound.report_data().unwrap());
     let req_wrong_tls = session_1_bound
         .build_release_request(ev_wrong_tls, tenants.clone(), Some(grant.clone()))
@@ -885,7 +950,35 @@ fn acceptance_2_replayed_nonce_and_wrong_tls_session_rejected() {
         Err(KmsError::ReportDataMismatch)
     );
 
-    // Cross-protocol P0CoordV1 evidence replayed to KMS is rejected.
+    // Different TLS exporter label over the SAME live TLS 1.3 session is rejected.
+    let nonce_lbl = fx
+        .kms
+        .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+        .unwrap();
+    let mut wrong_label_exporter = [0u8; TLS_EXPORTER_LEN];
+    fx.tls
+        .client
+        .export_keying_material(
+            sid_2,
+            b"EXPORTER-wrong-kms-label",
+            Some(KMS_TLS_EXPORTER_CONTEXT),
+            &mut wrong_label_exporter,
+        )
+        .unwrap();
+    assert_ne!(wrong_label_exporter, exporter_2);
+    let mut session_wrong_lbl =
+        KmsClient::new(&fx.p0_a).start_session(nonce_lbl.nonce, wrong_label_exporter);
+    let ev_wrong_lbl = fx.sign_valid_evidence(session_wrong_lbl.report_data().unwrap());
+    let req_wrong_lbl = session_wrong_lbl
+        .build_release_request(ev_wrong_lbl, tenants.clone(), Some(grant.clone()))
+        .unwrap();
+    assert_eq!(
+        fx.kms
+            .release_deks_hpke(&req_wrong_lbl, &exporter_2, NOW_NS, &mut fx.rng),
+        Err(KmsError::ReportDataMismatch)
+    );
+
+    // Cross-protocol P0CoordV1 evidence replayed to KMS is rejected server-side.
     let nonce_3 = fx
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
@@ -909,12 +1002,14 @@ fn acceptance_2_replayed_nonce_and_wrong_tls_session_rejected() {
             coord_rd,
         )
         .unwrap();
-    let session_2 = KmsClient::new(&fx.p0_a)
-        .start_session_from_endpoint(&fx.tls.client, sid_2, nonce_3.nonce)
-        .unwrap();
-    let req_coord_replay = session_2
-        .build_release_request(coord_ev, tenants.clone(), Some(grant.clone()))
-        .unwrap();
+    let req_coord_replay = KmsTestFixture::craft_raw_request(
+        &fx.p0_a,
+        coord_ev,
+        nonce_3.nonce,
+        &exporter_2,
+        tenants.clone(),
+        Some(grant.clone()),
+    );
     assert_eq!(
         fx.kms
             .release_deks_hpke(&req_coord_replay, &exporter_2, NOW_NS, &mut fx.rng),
@@ -928,7 +1023,7 @@ fn acceptance_2_replayed_nonce_and_wrong_tls_session_rejected() {
 
     // Expired nonce rejected.
     let nonce_4 = fx.kms.issue_nonce(&mut fx.rng, NOW_NS, 100).unwrap();
-    let session_exp = KmsClient::new(&fx.p0_a)
+    let mut session_exp = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid_2, nonce_4.nonce)
         .unwrap();
     let ev_exp = fx.sign_valid_evidence(session_exp.report_data().unwrap());
@@ -956,7 +1051,7 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let s1 = KmsClient::new(&fx.p0_a)
+    let mut s1 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, n1.nonce)
         .unwrap();
     let ev1 = fx.sign_valid_evidence(s1.report_data().unwrap());
@@ -974,7 +1069,7 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let s2 = KmsClient::new(&fx.p0_a)
+    let mut s2 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, n2.nonce)
         .unwrap();
     let ev2 = fx.sign_valid_evidence(s2.report_data().unwrap());
@@ -998,7 +1093,7 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let s3 = KmsClient::new(&fx.p0_a)
+    let mut s3 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, n3.nonce)
         .unwrap();
     let ev3 = fx.sign_valid_evidence(s3.report_data().unwrap());
@@ -1017,7 +1112,7 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let s4 = KmsClient::new(&fx.p0_a)
+    let mut s4 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, n4.nonce)
         .unwrap();
     let ev4 = fx.sign_valid_evidence(s4.report_data().unwrap());
@@ -1039,20 +1134,12 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let s5 = KmsClient::new(&fx.p0_a)
+    let mut s5 = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, n5.nonce)
         .unwrap();
     let ev5 = fx.sign_valid_evidence(s5.report_data().unwrap());
     let tenants = vec!["tenant-a".to_string()];
     let valid_grant = fx.sign_grant(&fx.p0_a, tenants.clone(), NOW_NS, NOW_NS + 60_000);
-    let _transcript = build_pop_transcript(
-        AttestationProtocolTag::P0KmsV1,
-        &n5.nonce,
-        &exporter,
-        fx.p0_a.hpke_recipient().public_key(),
-        fx.p0_a.signing_key().public_key(),
-        &tenants,
-    );
     let mut bad_pop = s5
         .build_release_request(ev5, tenants, Some(valid_grant))
         .unwrap();
@@ -1065,73 +1152,311 @@ fn acceptance_3_valid_p0_without_placement_grant_receives_nothing() {
 }
 
 #[test]
-fn hpke_envelope_aad_binding_tamper_rejection_and_atomic_install() {
+fn dek_lifecycle_strict_binding_single_use_and_mutant_killers() {
     let mut fx = KmsTestFixture::new(5);
     let (sid, exporter) = fx.tls.handshake_session();
-    let tenants = vec!["tenant-a".to_string(), "tenant-b".to_string()];
-    let nonce = fx
+    let p0_a_owned = BootIdentity::generate(&mut fx.rng).unwrap();
+    let p0_b_owned = BootIdentity::generate(&mut fx.rng).unwrap();
+    let p0_a = &p0_a_owned;
+    let p0_b = &p0_b_owned;
+
+    // 1. Direct tenant_id AAD check (kills mutant dropping tenant_id from HPKE AAD).
+    assert_ne!(
+        build_hpke_dek_aad("tenant-a", "dek-a-v1"),
+        build_hpke_dek_aad("tenant-b", "dek-a-v1")
+    );
+    let sealed_a = seal_dek_hpke_for_recipient(
+        &mut fx.rng,
+        p0_a.hpke_recipient().public_key(),
+        "tenant-a",
+        "dek-a-v1",
+        &DEK_TENANT_A,
+    )
+    .unwrap();
+    let mut swapped_tenant_env = sealed_a.clone();
+    swapped_tenant_env.tenant_id = "tenant-b".to_string();
+    assert!(matches!(
+        unwrap_dek_hpke_with_handle(p0_a.hpke_recipient(), &swapped_tenant_env),
+        Err(KmsError::Hpke(_))
+    ));
+
+    // Also test through unwrap_into_table with a pending release matching the
+    // swapped tenant name so UnexpectedTenant does NOT mask the AAD check.
+    let mut table = TenantDekTable::new();
+    let n_aad = fx
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session = KmsClient::new(&fx.p0_a)
-        .start_session_from_endpoint(&fx.tls.client, sid, nonce.nonce)
+    let mut s_aad = KmsClient::new(p0_a)
+        .start_session_from_endpoint(&fx.tls.client, sid, n_aad.nonce)
         .unwrap();
-    let ev = fx.sign_valid_evidence(session.report_data().unwrap());
-    let grant = fx.sign_grant(&fx.p0_a, tenants.clone(), NOW_NS, NOW_NS + 60_000);
-    let req = session
-        .build_release_request(ev, tenants.clone(), Some(grant))
+    let ev_aad = fx.sign_valid_evidence(s_aad.report_data().unwrap());
+    let g_aad = fx.sign_grant(p0_a, vec!["tenant-b".to_string()], NOW_NS, NOW_NS + 60_000);
+    let _ = s_aad
+        .build_release_request(ev_aad, vec!["tenant-b".to_string()], Some(g_aad))
         .unwrap();
-    let envelopes = fx
-        .kms
-        .release_deks_hpke(&req, &exporter, NOW_NS, &mut fx.rng)
-        .unwrap();
-
-    // Tamper tenant-b's key_id (AAD mismatch) -> table MUST remain empty (atomic).
-    let mut bad_key_id: Vec<HpkeDekEnvelope> = envelopes.clone();
-    bad_key_id[1].key_id = "dek-b-v999".to_string();
-    let mut table = TenantDekTable::new();
     assert!(matches!(
-        session.unwrap_into_table(&bad_key_id, &tenants, &mut table),
+        s_aad.unwrap_into_table(&[swapped_tenant_env], &mut table),
         Err(KmsClientError::Kms(KmsError::Hpke(_)))
     ));
-    assert_eq!(table.tenant_count(), 0);
     assert!(!table.has_live_keys());
-
-    // Tamper tenant-b's tenant_id -> UnexpectedTenant.
-    let mut bad_tenant = envelopes.clone();
-    bad_tenant[1].tenant_id = "tenant-c".to_string();
+    // Pending release was consumed on the failed unwrap.
     assert_eq!(
-        session.unwrap_into_table(&bad_tenant, &tenants, &mut table),
-        Err(KmsClientError::UnexpectedTenant)
+        s_aad.unwrap_into_table(&[], &mut table),
+        Err(KmsClientError::NoPendingRelease)
     );
-    assert_eq!(table.tenant_count(), 0);
 
-    // Tamper ciphertext byte -> AEAD auth failure, table still empty.
-    let mut bad_ct = envelopes.clone();
-    bad_ct[1].ciphertext[0] ^= 0x40;
-    assert!(matches!(
-        session.unwrap_into_table(&bad_ct, &tenants, &mut table),
-        Err(KmsClientError::Kms(KmsError::Hpke(_)))
-    ));
-    assert_eq!(table.tenant_count(), 0);
-
-    // Duplicate tenant envelope -> DuplicateTenant.
-    let dup = vec![envelopes[0].clone(), envelopes[0].clone()];
+    // 2. build_release_request rejects empty/duplicate tenants & mismatched report_data
+    //    WITHOUT spending the KMS nonce.
+    let n_local = fx
+        .kms
+        .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+        .unwrap();
+    let mut s_local = KmsClient::new(p0_a)
+        .start_session_from_endpoint(&fx.tls.client, sid, n_local.nonce)
+        .unwrap();
+    let ev_local = fx.sign_valid_evidence(s_local.report_data().unwrap());
+    let ev_bad_rd = fx.sign_valid_evidence([0xEE; 64]);
+    let g_ab = fx.sign_grant(
+        p0_a,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+        NOW_NS,
+        NOW_NS + 60_000,
+    );
     assert_eq!(
-        session.unwrap_into_table(&dup, &tenants, &mut table),
+        s_local.unwrap_into_table(&[], &mut table),
+        Err(KmsClientError::NoPendingRelease)
+    );
+    assert_eq!(
+        s_local.build_release_request(ev_local.clone(), vec![], Some(g_ab.clone())),
+        Err(KmsClientError::EmptyTenantRequest)
+    );
+    assert_eq!(
+        s_local.build_release_request(
+            ev_local.clone(),
+            vec!["tenant-a".to_string(), "tenant-a".to_string()],
+            Some(g_ab.clone()),
+        ),
         Err(KmsClientError::DuplicateTenant)
     );
-    assert_eq!(table.tenant_count(), 0);
+    assert_eq!(
+        s_local.build_release_request(ev_bad_rd, vec!["tenant-a".to_string()], Some(g_ab.clone()),),
+        Err(KmsClientError::ReportDataMismatch)
+    );
+    // Now the valid request on the SAME nonce succeeds and records pending release.
+    let req_local = s_local
+        .build_release_request(
+            ev_local.clone(),
+            vec!["tenant-a".to_string(), "tenant-b".to_string()],
+            Some(g_ab.clone()),
+        )
+        .unwrap();
+    // Second build_release_request rejected while one is pending.
+    assert_eq!(
+        s_local.build_release_request(ev_local, vec!["tenant-a".to_string()], Some(g_ab)),
+        Err(KmsClientError::ReleaseAlreadyPending)
+    );
+    let envelopes = fx
+        .kms
+        .release_deks_hpke(&req_local, &exporter, NOW_NS, &mut fx.rng)
+        .unwrap();
+    assert_eq!(envelopes.len(), 2);
 
-    // Unwrapping with wrong BootIdentity fails closed.
-    let wrong_session = KmsClient::new(&fx.p0_b)
-        .start_session_from_endpoint(&fx.tls.client, sid, nonce.nonce)
+    // 3. Missing envelope count check (1 instead of 2) -> EnvelopeCountMismatch.
+    assert_eq!(
+        s_local.unwrap_into_table(&envelopes[..1], &mut table),
+        Err(KmsClientError::EnvelopeCountMismatch {
+            expected: 2,
+            actual: 1,
+        })
+    );
+    assert!(!table.has_live_keys());
+
+    // 4. Extra envelope count check (3 instead of 2) -> EnvelopeCountMismatch.
+    let (mut s_extra, envs_extra) = fx.issue_and_release(
+        p0_a,
+        sid,
+        &exporter,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+    );
+    let three = vec![
+        envs_extra[0].clone(),
+        envs_extra[1].clone(),
+        envs_extra[0].clone(),
+    ];
+    assert_eq!(
+        s_extra.unwrap_into_table(&three, &mut table),
+        Err(KmsClientError::EnvelopeCountMismatch {
+            expected: 2,
+            actual: 3,
+        })
+    );
+    assert!(!table.has_live_keys());
+
+    // 5. Duplicate tenant envelope check ([env_a, env_a]) -> DuplicateTenant.
+    let (mut s_dup, envs_dup) = fx.issue_and_release(
+        p0_a,
+        sid,
+        &exporter,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+    );
+    let dup = vec![envs_dup[0].clone(), envs_dup[0].clone()];
+    assert_eq!(
+        s_dup.unwrap_into_table(&dup, &mut table),
+        Err(KmsClientError::DuplicateTenant)
+    );
+    assert!(!table.has_live_keys());
+
+    // 6. Install initial dek-a-v1 + dek-b-v2, verify idempotency and single-use.
+    let (mut s_init, envs_init) = fx.issue_and_release(
+        p0_a,
+        sid,
+        &exporter,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+    );
+    let v1_env_for_a = envs_init[0].clone();
+    assert_eq!(s_init.unwrap_into_table(&envs_init, &mut table), Ok(2));
+    assert_eq!(
+        s_init.unwrap_into_table(&envs_init, &mut table),
+        Err(KmsClientError::NoPendingRelease)
+    );
+
+    // Reinstall identical (key_id, bytes) is idempotent.
+    let (mut s_idem, envs_idem) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(s_idem.unwrap_into_table(&envs_idem, &mut table), Ok(1));
+
+    // Same key_id with different bytes -> DekKeyConflict (original bytes preserved).
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v1", DEK_TENANT_A_V2)
+        .unwrap();
+    let (mut s_conflict, envs_conflict) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(
+        s_conflict.unwrap_into_table(&envs_conflict, &mut table),
+        Err(KmsClientError::DekKeyConflict)
+    );
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A
+    );
+
+    // Different key_id (dek-a-v2) via unwrap_into_table -> DekRotationRequired.
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v2", DEK_TENANT_A_V2)
+        .unwrap();
+    let (mut s_no_rot, envs_v2) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(
+        s_no_rot.unwrap_into_table(&envs_v2, &mut table),
+        Err(KmsClientError::DekRotationRequired)
+    );
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v1"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A
+    );
+
+    // Explicit rotation succeeds and retires dek-a-v1 (not a no-op!).
+    let (mut s_rot, envs_rot) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(s_rot.rotate_into_table(&envs_rot, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v2"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A_V2
+    );
+
+    // Replaying dek-a-v1 envelope via a new KmsSession fails with DekRollbackRejected.
+    let n_rb = fx
+        .kms
+        .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+        .unwrap();
+    let mut s_rb = KmsClient::new(p0_a)
+        .start_session_from_endpoint(&fx.tls.client, sid, n_rb.nonce)
+        .unwrap();
+    let ev_rb = fx.sign_valid_evidence(s_rb.report_data().unwrap());
+    let g_rb = fx.sign_grant(p0_a, vec!["tenant-a".to_string()], NOW_NS, NOW_NS + 60_000);
+    let _ = s_rb
+        .build_release_request(ev_rb, vec!["tenant-a".to_string()], Some(g_rb))
+        .unwrap();
+    assert_eq!(
+        s_rb.rotate_into_table(std::slice::from_ref(&v1_env_for_a), &mut table),
+        Err(KmsClientError::DekRollbackRejected)
+    );
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v2"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A_V2
+    );
+
+    // Removing dek-a-v2 retires it; reinstalling dek-a-v2 is rejected, fresh v3 succeeds.
+    assert!(table.remove_tenant_dek("tenant-a"));
+    let (mut s_resurrect, envs_resurrect) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(
+        s_resurrect.unwrap_into_table(&envs_resurrect, &mut table),
+        Err(KmsClientError::DekRollbackRejected)
+    );
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v3", DEK_TENANT_A_V3)
+        .unwrap();
+    let (mut s_v3, envs_v3) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(s_v3.unwrap_into_table(&envs_v3, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+
+    // 7. Strict bind_volume: idempotent same-tenant, rejects cross-tenant until unbound.
+    table.bind_volume(55, "tenant-a").unwrap();
+    table.bind_volume(55, "tenant-a").unwrap();
+    assert_eq!(
+        table.bind_volume(55, "tenant-b"),
+        Err(KmsClientError::VolumeAlreadyBound { volume_id: 55 })
+    );
+    assert_eq!(
+        table.get_volume_dek(55).unwrap().as_bytes(),
+        &DEK_TENANT_A_V3
+    );
+    assert!(table.unbind_volume(55));
+    table.bind_volume(55, "tenant-b").unwrap();
+    assert_eq!(table.get_volume_dek(55).unwrap().as_bytes(), &DEK_TENANT_B);
+
+    // 8. Wrong BootIdentity fails closed without modifying table.
+    let n_wrong = fx
+        .kms
+        .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+        .unwrap();
+    let mut s_wrong = KmsClient::new(p0_b)
+        .start_session_from_endpoint(&fx.tls.client, sid, n_wrong.nonce)
+        .unwrap();
+    let ev_wrong = fx.sign_valid_evidence(s_wrong.report_data().unwrap());
+    let g_wrong = fx.sign_grant(p0_b, vec!["tenant-a".to_string()], NOW_NS, NOW_NS + 60_000);
+    let _ = s_wrong
+        .build_release_request(ev_wrong, vec!["tenant-a".to_string()], Some(g_wrong))
         .unwrap();
     assert!(matches!(
-        wrong_session.unwrap_into_table(&envelopes, &tenants, &mut table),
+        s_wrong.unwrap_into_table(&envs_v3, &mut table),
         Err(KmsClientError::Kms(KmsError::Hpke(_)))
     ));
-    assert_eq!(table.tenant_count(), 0);
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+
+    // 9. Tampered key_id / ciphertext rejected atomically.
+    let mut bad_key_id = envs_v3.clone();
+    bad_key_id[0].key_id = "dek-a-v999".to_string();
+    let (mut s_bad_kid, _) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert!(matches!(
+        s_bad_kid.unwrap_into_table(&bad_key_id, &mut table),
+        Err(KmsClientError::Kms(KmsError::Hpke(_)))
+    ));
+    let mut bad_ct = envs_v3.clone();
+    bad_ct[0].ciphertext[0] ^= 0x40;
+    let (mut s_bad_ct, _) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert!(matches!(
+        s_bad_ct.unwrap_into_table(&bad_ct, &mut table),
+        Err(KmsClientError::Kms(KmsError::Hpke(_)))
+    ));
 }
 
 #[cfg(feature = "dual-check-crypto")]
@@ -1144,13 +1469,13 @@ fn dual_check_fault_halts_and_zeroizes_tenant_dek_table() {
         .kms
         .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
         .unwrap();
-    let session = KmsClient::new(&fx.p0_a)
+    let mut session = KmsClient::new(&fx.p0_a)
         .start_session_from_endpoint(&fx.tls.client, sid, nonce.nonce)
         .unwrap();
     let ev = fx.sign_valid_evidence(session.report_data().unwrap());
     let grant = fx.sign_grant(&fx.p0_a, tenants.clone(), NOW_NS, NOW_NS + 60_000);
     let req = session
-        .build_release_request(ev, tenants.clone(), Some(grant))
+        .build_release_request(ev, tenants, Some(grant))
         .unwrap();
     let envelopes = fx
         .kms
@@ -1158,9 +1483,7 @@ fn dual_check_fault_halts_and_zeroizes_tenant_dek_table() {
         .unwrap();
 
     let mut table = TenantDekTable::new();
-    session
-        .unwrap_into_table(&envelopes, &tenants, &mut table)
-        .unwrap();
+    session.unwrap_into_table(&envelopes, &mut table).unwrap();
     table.bind_volume(77, "tenant-a").unwrap();
 
     let mut codec = VolumeCrypto::new(table);

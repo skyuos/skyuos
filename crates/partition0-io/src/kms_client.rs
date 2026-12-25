@@ -5,16 +5,20 @@
 //! - [`KmsClient`] / [`KmsSession`] bind a live TLS 1.3 exporter value
 //!   (`"EXPORTER-skyuos-kms-v1"`) and fresh KMS challenge nonce to Partition 0's
 //!   [`BootIdentity`] under [`AttestationProtocolTag::P0KmsV1`].
-//! - [`KmsSession::build_release_request`] signs the canonical
-//!   proof-of-possession transcript ([`build_pop_transcript`]) using the boot
-//!   identity's verify-after-sign [`crate::identity::SigningKeyHandle`].
-//! - [`KmsSession::unwrap_into_table`] atomically unwraps RFC 9180 HPKE Base
-//!   mode [`HpkeDekEnvelope`]s into [`TenantDekTable`] (validating tenant set
-//!   equality, duplicate rejection, and `(tenant_id, key_id)` AAD binding
-//!   before committing any DEK).
+//! - [`KmsSession::build_release_request`] validates `requested_tenant_ids`
+//!   (non-empty, unique, non-empty strings) and checks `evidence.report_data`
+//!   matches this session before signing the canonical proof-of-possession
+//!   transcript ([`build_pop_transcript`]) and recording a single-use pending
+//!   release on the session.
+//! - [`KmsSession::unwrap_into_table`] and [`KmsSession::rotate_into_table`]
+//!   consume that single-use pending release and atomically unwrap RFC 9180
+//!   HPKE Base mode [`HpkeDekEnvelope`]s into [`TenantDekTable`], enforcing
+//!   exact tenant-set equality, duplicate rejection, `(tenant_id, key_id)` AAD
+//!   binding, anti-rollback (`retired_key_ids`), and explicit rotation before
+//!   mutating the table.
 //! - [`TenantDekTable`] implements `IO07`'s [`VolumeKeyTable`] trait with
-//!   `ZeroizeOnDrop`, fail-closed halt latching (`halt_and_zeroize`), and
-//!   redacted `Debug` output.
+//!   `ZeroizeOnDrop`, fail-closed halt latching (`halt_and_zeroize`), explicit
+//!   volume unbind before cross-tenant rebinding, and redacted `Debug` output.
 //!
 //! Note: Wire transport over [`P0NetEndpoint`] belongs to `KM04`.
 
@@ -26,8 +30,8 @@ use core::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{
-    AttestationEvidence, AttestationProtocolTag, AttestationReq, BootIdentity, HpkeRecipientHandle,
-    IdentityError, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
+    AttestationEvidence, AttestationProtocolTag, AttestationReq, BootIdentity, IdentityError,
+    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
 };
 use crate::mock_kms::{
     build_pop_transcript, unwrap_dek_hpke_with_handle, HpkeDekEnvelope, KmsError, PlacementGrant,
@@ -57,6 +61,14 @@ pub enum KmsClientError {
     TableHalted,
     /// A tenant identifier or key identifier was empty.
     InvalidIdentifier,
+    /// Release request listed no tenant IDs.
+    EmptyTenantRequest,
+    /// Supplied evidence `REPORT_DATA` did not match this session's binding.
+    ReportDataMismatch,
+    /// A release request is already pending on this session.
+    ReleaseAlreadyPending,
+    /// No unconsumed pending release exists on this session.
+    NoPendingRelease,
     /// A DEK was all-zero (degenerate key material).
     DegenerateKey,
     /// Number of returned envelopes did not match the requested tenant count.
@@ -70,6 +82,21 @@ pub enum KmsClientError {
     DuplicateTenant,
     /// Returned envelopes did not match the requested tenant set exactly.
     UnexpectedTenant,
+    /// Same `(tenant_id, key_id)` presented different DEK bytes than installed.
+    DekKeyConflict,
+    /// A different `key_id` was supplied to [`KmsSession::unwrap_into_table`]
+    /// without calling [`KmsSession::rotate_into_table`] or
+    /// [`TenantDekTable::remove_tenant_dek`].
+    DekRotationRequired,
+    /// Attempted to install or rotate back to a retired (previously rotated out
+    /// or removed) `key_id` for the tenant.
+    DekRollbackRejected,
+    /// `volume_id` is already bound to a different tenant; call
+    /// [`TenantDekTable::unbind_volume`] first.
+    VolumeAlreadyBound {
+        /// Conflicting volume identifier.
+        volume_id: u64,
+    },
     /// No DEK is currently installed for the requested tenant.
     UnknownTenant,
 }
@@ -82,6 +109,14 @@ impl fmt::Display for KmsClientError {
             Self::Tls(err) => write!(f, "KMS TLS exporter error: {err}"),
             Self::TableHalted => f.write_str("tenant DEK table halted and zeroized"),
             Self::InvalidIdentifier => f.write_str("tenant ID and key ID must be non-empty"),
+            Self::EmptyTenantRequest => f.write_str("DEK release request contained no tenant IDs"),
+            Self::ReportDataMismatch => {
+                f.write_str("evidence REPORT_DATA does not match KMS session binding")
+            }
+            Self::ReleaseAlreadyPending => {
+                f.write_str("KMS session already has an unconsumed pending release")
+            }
+            Self::NoPendingRelease => f.write_str("KMS session has no pending release to unwrap"),
             Self::DegenerateKey => f.write_str("degenerate all-zero DEK rejected"),
             Self::EnvelopeCountMismatch { expected, actual } => write!(
                 f,
@@ -91,6 +126,19 @@ impl fmt::Display for KmsClientError {
             Self::UnexpectedTenant => {
                 f.write_str("DEK envelope tenant ID did not match requested tenants")
             }
+            Self::DekKeyConflict => {
+                f.write_str("conflicting DEK bytes supplied for already-installed key ID")
+            }
+            Self::DekRotationRequired => {
+                f.write_str("replacing an active tenant DEK key ID requires explicit rotation")
+            }
+            Self::DekRollbackRejected => {
+                f.write_str("rejected rollback to a retired tenant DEK key ID")
+            }
+            Self::VolumeAlreadyBound { volume_id } => write!(
+                f,
+                "volume {volume_id} is already bound to a different tenant; unbind first"
+            ),
             Self::UnknownTenant => f.write_str("no DEK installed for tenant"),
         }
     }
@@ -142,11 +190,13 @@ impl fmt::Debug for StoredTenantDek {
 /// [`VolumeKeyTable`] trait.
 ///
 /// Stores unwrapped per-tenant DEKs alongside explicit `volume_id -> tenant_id`
-/// bindings. Calling [`Self::halt_and_zeroize`] (or dropping the table) wipes
-/// every stored DEK and latches a permanent halted state refusing all future
-/// lookups and mutations.
+/// bindings and a per-tenant retired `key_id` set preventing key rollback.
+/// Calling [`Self::halt_and_zeroize`] (or dropping the table) wipes every
+/// stored DEK and latches a permanent halted state refusing all future lookups
+/// and mutations.
 pub struct TenantDekTable {
     tenant_deks: BTreeMap<String, StoredTenantDek>,
+    retired_key_ids: BTreeMap<String, BTreeSet<String>>,
     volume_tenants: BTreeMap<u64, String>,
     halted: bool,
 }
@@ -157,6 +207,7 @@ impl TenantDekTable {
     pub const fn new() -> Self {
         Self {
             tenant_deks: BTreeMap::new(),
+            retired_key_ids: BTreeMap::new(),
             volume_tenants: BTreeMap::new(),
             halted: false,
         }
@@ -189,25 +240,11 @@ impl TenantDekTable {
         self.tenant_deks.get(tenant_id).map(|s| s.key_id.as_str())
     }
 
-    /// Unwraps a single RFC 9180 HPKE [`HpkeDekEnvelope`] using `recipient` and
-    /// installs the resulting DEK into this table.
-    pub fn install_envelope(
-        &mut self,
-        recipient: &HpkeRecipientHandle,
-        envelope: &HpkeDekEnvelope,
-    ) -> Result<(), KmsClientError> {
-        if self.halted {
-            return Err(KmsClientError::TableHalted);
-        }
-        if envelope.tenant_id.is_empty() || envelope.key_id.is_empty() {
-            return Err(KmsClientError::InvalidIdentifier);
-        }
-        let plain = unwrap_dek_hpke_with_handle(recipient, envelope)?;
-        let dek = VolumeDek::from_plaintext_dek(&plain);
-        self.insert_checked(&envelope.tenant_id, &envelope.key_id, dek)
-    }
-
     /// Binds `volume_id` to `tenant_id` for `IO07` [`VolumeKeyTable`] lookups.
+    ///
+    /// Re-binding to the **same** tenant is idempotent (`Ok(())`). Re-binding
+    /// to a **different** tenant returns [`KmsClientError::VolumeAlreadyBound`]
+    /// until [`Self::unbind_volume`] is called explicitly.
     pub fn bind_volume(
         &mut self,
         volume_id: u64,
@@ -220,6 +257,12 @@ impl TenantDekTable {
         if tenant_id.is_empty() {
             return Err(KmsClientError::InvalidIdentifier);
         }
+        if let Some(existing) = self.volume_tenants.get(&volume_id) {
+            if existing == &tenant_id {
+                return Ok(());
+            }
+            return Err(KmsClientError::VolumeAlreadyBound { volume_id });
+        }
         self.volume_tenants.insert(volume_id, tenant_id);
         Ok(())
     }
@@ -229,12 +272,18 @@ impl TenantDekTable {
         self.volume_tenants.remove(&volume_id).is_some()
     }
 
-    /// Zeroizes and removes the DEK for `tenant_id`, leaving all other tenants intact.
+    /// Zeroizes and removes the DEK for `tenant_id`, retiring its `key_id` so
+    /// it cannot be silently reinstalled/rolled back later.
     ///
     /// Returns `true` if a DEK was present and zeroized.
     pub fn remove_tenant_dek(&mut self, tenant_id: &str) -> bool {
         if let Some(mut entry) = self.tenant_deks.remove(tenant_id) {
+            let retired_key = entry.key_id.clone();
             entry.zeroize();
+            self.retired_key_ids
+                .entry(tenant_id.to_string())
+                .or_default()
+                .insert(retired_key);
             true
         } else {
             false
@@ -257,11 +306,12 @@ impl TenantDekTable {
         Ok(VolumeDek::new(*entry.dek.as_bytes()))
     }
 
-    fn insert_checked(
-        &mut self,
+    fn validate_entry(
+        &self,
         tenant_id: &str,
         key_id: &str,
-        dek: VolumeDek,
+        dek: &VolumeDek,
+        allow_rotation: bool,
     ) -> Result<(), KmsClientError> {
         if self.halted {
             return Err(KmsClientError::TableHalted);
@@ -272,6 +322,41 @@ impl TenantDekTable {
         if is_all_zero(dek.as_bytes()) {
             return Err(KmsClientError::DegenerateKey);
         }
+        if self
+            .retired_key_ids
+            .get(tenant_id)
+            .is_some_and(|retired| retired.contains(key_id))
+        {
+            return Err(KmsClientError::DekRollbackRejected);
+        }
+        if let Some(existing) = self.tenant_deks.get(tenant_id) {
+            if existing.key_id == key_id {
+                if ct_eq(existing.dek.as_bytes(), dek.as_bytes()) {
+                    return Ok(());
+                }
+                return Err(KmsClientError::DekKeyConflict);
+            }
+            if !allow_rotation {
+                return Err(KmsClientError::DekRotationRequired);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_validated_entry(
+        &mut self,
+        tenant_id: &str,
+        key_id: &str,
+        dek: VolumeDek,
+        allow_rotation: bool,
+    ) -> Result<(), KmsClientError> {
+        self.validate_entry(tenant_id, key_id, &dek, allow_rotation)?;
+        if let Some(existing) = self.tenant_deks.get(tenant_id) {
+            if existing.key_id == key_id {
+                // Identical (key_id, bytes) already validated: idempotent no-op.
+                return Ok(());
+            }
+        }
         if let Some(mut old) = self.tenant_deks.insert(
             tenant_id.to_string(),
             StoredTenantDek {
@@ -279,7 +364,12 @@ impl TenantDekTable {
                 dek,
             },
         ) {
+            let retired_key = old.key_id.clone();
             old.zeroize();
+            self.retired_key_ids
+                .entry(tenant_id.to_string())
+                .or_default()
+                .insert(retired_key);
         }
         Ok(())
     }
@@ -316,6 +406,7 @@ impl VolumeKeyTable for TenantDekTable {
             entry.zeroize();
         }
         self.tenant_deks.clear();
+        self.retired_key_ids.clear();
         self.volume_tenants.clear();
     }
 
@@ -336,6 +427,7 @@ impl fmt::Debug for TenantDekTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantDekTable")
             .field("tenant_count", &self.tenant_deks.len())
+            .field("retired_tenant_count", &self.retired_key_ids.len())
             .field("volume_binding_count", &self.volume_tenants.len())
             .field("halted", &self.halted)
             .finish()
@@ -374,6 +466,7 @@ impl<'id> KmsClient<'id> {
             identity: self.identity,
             nonce,
             tls_exporter: Zeroizing::new(tls_exporter),
+            pending_release: None,
         }
     }
 
@@ -396,6 +489,7 @@ impl<'id> KmsClient<'id> {
             identity: self.identity,
             nonce,
             tls_exporter,
+            pending_release: None,
         })
     }
 }
@@ -414,6 +508,7 @@ pub struct KmsSession<'id> {
     identity: &'id BootIdentity,
     nonce: [u8; NONCE_LEN],
     tls_exporter: Zeroizing<[u8; TLS_EXPORTER_LEN]>,
+    pending_release: Option<Vec<String>>,
 }
 
 impl KmsSession<'_> {
@@ -422,6 +517,15 @@ impl KmsSession<'_> {
     #[must_use]
     pub const fn nonce(&self) -> &[u8; NONCE_LEN] {
         &self.nonce
+    }
+
+    /// Returns `true` if a single-use pending release is currently recorded on
+    /// this session waiting to be consumed by [`Self::unwrap_into_table`] or
+    /// [`Self::rotate_into_table`].
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_release(&self) -> bool {
+        self.pending_release.is_some()
     }
 
     /// Computes §8.1 `REPORT_DATA` under [`AttestationProtocolTag::P0KmsV1`].
@@ -443,14 +547,39 @@ impl KmsSession<'_> {
         )?)
     }
 
-    /// Signs the §8.1 proof-of-possession transcript with verify-after-sign and
-    /// assembles a [`ReleaseDeksRequest`].
+    /// Validates inputs, signs the §8.1 proof-of-possession transcript with
+    /// verify-after-sign, records a single-use pending release on this session,
+    /// and returns a [`ReleaseDeksRequest`].
+    ///
+    /// Rejects empty/duplicate tenant lists and mismatched `evidence.report_data`
+    /// locally **before** returning a request (so a bad request never spends
+    /// the KMS challenge nonce).
     pub fn build_release_request(
-        &self,
+        &mut self,
         evidence: AttestationEvidence,
         requested_tenant_ids: Vec<String>,
         placement_grant: Option<PlacementGrant>,
     ) -> Result<ReleaseDeksRequest, KmsClientError> {
+        if self.pending_release.is_some() {
+            return Err(KmsClientError::ReleaseAlreadyPending);
+        }
+        if requested_tenant_ids.is_empty() {
+            return Err(KmsClientError::EmptyTenantRequest);
+        }
+        let mut seen = BTreeSet::new();
+        for tenant in &requested_tenant_ids {
+            if tenant.is_empty() {
+                return Err(KmsClientError::InvalidIdentifier);
+            }
+            if !seen.insert(tenant.as_str()) {
+                return Err(KmsClientError::DuplicateTenant);
+            }
+        }
+        let expected_report_data = self.report_data()?;
+        if !ct_eq(&evidence.report_data, &expected_report_data) {
+            return Err(KmsClientError::ReportDataMismatch);
+        }
+
         let hpke_pubkey = *self.identity.hpke_recipient().public_key();
         let signing_pubkey = *self.identity.signing_key().public_key();
         let transcript = build_pop_transcript(
@@ -462,6 +591,7 @@ impl KmsSession<'_> {
             &requested_tenant_ids,
         );
         let pop_signature = self.identity.signing_key().sign(&transcript)?;
+        self.pending_release = Some(requested_tenant_ids.clone());
         Ok(ReleaseDeksRequest {
             evidence,
             hpke_pubkey,
@@ -473,20 +603,53 @@ impl KmsSession<'_> {
         })
     }
 
-    /// Atomically unwraps RFC 9180 HPKE [`HpkeDekEnvelope`]s returned by the KMS
-    /// and installs them into `table`.
+    /// Consumes this session's single-use pending release, atomically unwraps
+    /// the returned RFC 9180 HPKE [`HpkeDekEnvelope`]s, and installs them into
+    /// `table`.
     ///
-    /// Fails closed without modifying `table` if `table` is halted, if any
-    /// tenant is missing, unexpected, or duplicated, or if any envelope fails
-    /// HPKE / `(tenant_id, key_id)` AAD authentication.
+    /// - Reinstalling the exact same `(tenant_id, key_id, bytes)` is idempotent.
+    /// - Same `key_id` with different bytes fails with [`KmsClientError::DekKeyConflict`].
+    /// - A different `key_id` fails with [`KmsClientError::DekRotationRequired`]
+    ///   (use [`Self::rotate_into_table`] or [`TenantDekTable::remove_tenant_dek`]).
+    /// - A retired `key_id` fails with [`KmsClientError::DekRollbackRejected`].
     pub fn unwrap_into_table(
-        &self,
+        &mut self,
         envelopes: &[HpkeDekEnvelope],
-        expected_tenants: &[String],
         table: &mut TenantDekTable,
     ) -> Result<usize, KmsClientError> {
+        self.consume_into_table(envelopes, table, false)
+    }
+
+    /// Consumes this session's single-use pending release, atomically unwraps
+    /// the returned RFC 9180 HPKE [`HpkeDekEnvelope`]s, and explicitly rotates
+    /// active tenant DEKs in `table`, retiring superseded `key_id`s and
+    /// zeroizing old key material.
+    ///
+    /// Still rejects retired `key_id`s ([`KmsClientError::DekRollbackRejected`])
+    /// and same `key_id` with conflicting bytes ([`KmsClientError::DekKeyConflict`]).
+    pub fn rotate_into_table(
+        &mut self,
+        envelopes: &[HpkeDekEnvelope],
+        table: &mut TenantDekTable,
+    ) -> Result<usize, KmsClientError> {
+        self.consume_into_table(envelopes, table, true)
+    }
+
+    fn consume_into_table(
+        &mut self,
+        envelopes: &[HpkeDekEnvelope],
+        table: &mut TenantDekTable,
+        allow_rotation: bool,
+    ) -> Result<usize, KmsClientError> {
+        let expected_tenants = self
+            .pending_release
+            .take()
+            .ok_or(KmsClientError::NoPendingRelease)?;
         if table.is_halted() {
             return Err(KmsClientError::TableHalted);
+        }
+        if expected_tenants.is_empty() {
+            return Err(KmsClientError::EmptyTenantRequest);
         }
         if envelopes.len() != expected_tenants.len() {
             return Err(KmsClientError::EnvelopeCountMismatch {
@@ -496,7 +659,7 @@ impl KmsSession<'_> {
         }
 
         let mut expected_set = BTreeSet::new();
-        for tenant in expected_tenants {
+        for tenant in &expected_tenants {
             if tenant.is_empty() {
                 return Err(KmsClientError::InvalidIdentifier);
             }
@@ -519,15 +682,18 @@ impl KmsSession<'_> {
             }
             let plain = unwrap_dek_hpke_with_handle(self.identity.hpke_recipient(), env)?;
             let dek = VolumeDek::from_plaintext_dek(&plain);
-            if is_all_zero(dek.as_bytes()) {
-                return Err(KmsClientError::DegenerateKey);
-            }
+            table.validate_entry(
+                env.tenant_id.as_str(),
+                env.key_id.as_str(),
+                &dek,
+                allow_rotation,
+            )?;
             staged.push((env.tenant_id.as_str(), env.key_id.as_str(), dek));
         }
 
         let count = staged.len();
         for (tenant_id, key_id, dek) in staged {
-            table.insert_checked(tenant_id, key_id, dek)?;
+            table.apply_validated_entry(tenant_id, key_id, dek, allow_rotation)?;
         }
         Ok(count)
     }
@@ -540,6 +706,7 @@ impl fmt::Debug for KmsSession<'_> {
             .field("signing_pubkey", self.identity.signing_key().public_key())
             .field("nonce", &"[REDACTED]")
             .field("tls_exporter", &"[REDACTED]")
+            .field("has_pending_release", &self.pending_release.is_some())
             .finish()
     }
 }
@@ -550,6 +717,17 @@ fn is_all_zero(bytes: &[u8; XTS_DEK_LEN]) -> bool {
         acc |= b;
     }
     acc == 0
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -567,17 +745,52 @@ mod tests {
     }
 
     #[test]
-    fn table_redacts_debug_and_enforces_halt() {
+    fn table_redacts_debug_enforces_halt_and_strict_binding() {
         let mut table = TenantDekTable::new();
         let secret = [0xABu8; XTS_DEK_LEN];
+        let alt_secret = [0xCDu8; XTS_DEK_LEN];
         table
-            .insert_checked("tenant-a", "dek-v1", VolumeDek::new(secret))
+            .apply_validated_entry("tenant-a", "dek-v1", VolumeDek::new(secret), false)
             .unwrap();
+        // Idempotent reinstall with same key_id and bytes.
+        table
+            .apply_validated_entry("tenant-a", "dek-v1", VolumeDek::new(secret), false)
+            .unwrap();
+        // Same key_id with different bytes rejected.
+        assert_eq!(
+            table.apply_validated_entry("tenant-a", "dek-v1", VolumeDek::new(alt_secret), false),
+            Err(KmsClientError::DekKeyConflict)
+        );
+        // Different key_id rejected without explicit rotation.
+        assert_eq!(
+            table.apply_validated_entry("tenant-a", "dek-v2", VolumeDek::new(alt_secret), false),
+            Err(KmsClientError::DekRotationRequired)
+        );
+        // Explicit rotation succeeds and retires dek-v1.
+        table
+            .apply_validated_entry("tenant-a", "dek-v2", VolumeDek::new(alt_secret), true)
+            .unwrap();
+        assert_eq!(table.key_id("tenant-a"), Some("dek-v2"));
+        assert_eq!(
+            table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+            &alt_secret
+        );
+        // Rollback to retired dek-v1 rejected even with allow_rotation = true.
+        assert_eq!(
+            table.apply_validated_entry("tenant-a", "dek-v1", VolumeDek::new(secret), true),
+            Err(KmsClientError::DekRollbackRejected)
+        );
+
         table.bind_volume(7, "tenant-a").unwrap();
-        assert_eq!(table.tenant_count(), 1);
-        assert_eq!(table.volume_binding_count(), 1);
-        assert_eq!(table.key_id("tenant-a"), Some("dek-v1"));
-        assert!(!table.is_halted());
+        // Idempotent same-tenant rebind.
+        table.bind_volume(7, "tenant-a").unwrap();
+        // Cross-tenant rebind rejected until explicitly unbound.
+        assert_eq!(
+            table.bind_volume(7, "tenant-b"),
+            Err(KmsClientError::VolumeAlreadyBound { volume_id: 7 })
+        );
+        assert!(table.unbind_volume(7));
+        table.bind_volume(7, "tenant-b").unwrap();
 
         let dbg = format!("{table:?}");
         assert!(!dbg.contains("171, 171"));
@@ -586,18 +799,21 @@ mod tests {
         let entry_dbg = format!(
             "{:?}",
             StoredTenantDek {
-                key_id: "dek-v1".to_string(),
-                dek: VolumeDek::new(secret),
+                key_id: "dek-v2".to_string(),
+                dek: VolumeDek::new(alt_secret),
             }
         );
         assert!(entry_dbg.contains("[REDACTED]"));
-        assert!(!entry_dbg.contains("171"));
+        assert!(!entry_dbg.contains("205"));
 
         assert_eq!(
             table.get_volume_dek(999).unwrap_err(),
             VolumeCryptoError::UnknownVolume { volume_id: 999 }
         );
-        assert_eq!(table.get_volume_dek(7).unwrap().as_bytes(), &secret);
+        assert_eq!(
+            table.get_volume_dek(7).unwrap_err(),
+            VolumeCryptoError::KeyUnavailable { volume_id: 7 }
+        );
 
         table.halt_and_zeroize();
         assert!(table.is_halted());
@@ -612,7 +828,12 @@ mod tests {
             KmsClientError::TableHalted
         );
         assert_eq!(
-            table.insert_checked("tenant-b", "dek-v2", VolumeDek::new([0x22; XTS_DEK_LEN])),
+            table.apply_validated_entry(
+                "tenant-b",
+                "dek-v3",
+                VolumeDek::new([0x22; XTS_DEK_LEN]),
+                false
+            ),
             Err(KmsClientError::TableHalted)
         );
     }

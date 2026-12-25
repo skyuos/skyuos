@@ -632,13 +632,12 @@ pub fn unwrap_dek_hpke_with_handle(
     if plain.len() != DEK_LEN {
         return Err(KmsError::Hpke(HpkeError::InvalidLength));
     }
-    let mut dek = [0u8; DEK_LEN];
-    dek.copy_from_slice(&plain);
-    if is_all_zero(&dek) {
-        dek.zeroize();
+    let mut out = PlaintextDek([0u8; DEK_LEN]);
+    out.0.copy_from_slice(&plain);
+    if is_all_zero(&out.0) {
         return Err(KmsError::Identity(IdentityError::DegenerateKey));
     }
-    Ok(PlaintextDek(dek))
+    Ok(out)
 }
 
 #[derive(Copy, Clone, Debug)]

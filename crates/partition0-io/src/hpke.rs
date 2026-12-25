@@ -1,12 +1,26 @@
 //! RFC 9180 HPKE Base Mode (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`,
 //! `AES-256-GCM`) with dual host (`aws-lc-rs`) and bare-metal (`no_std`) backends.
 //!
-//! - Host targets (`cfg(not(target_os = "none"))`) execute KEM agreement,
-//!   HKDF-SHA256, and AES-GCM through `aws-lc-rs`.
-//! - Bare-metal targets (`cfg(target_os = "none")`) execute the exact same
-//!   RFC 9180 protocol through pure-Rust `#![no_std]` crates (`x25519-dalek`,
-//!   `hkdf`, `sha2`, `aes-gcm`) so `partition0-io` builds cleanly for
-//!   `x86_64-unknown-none` without `aws-lc-sys` or C toolchains.
+//! # Target Backend Split (Deviation Pending Owner Sign-Off)
+//!
+//! - **Host targets (`cfg(not(target_os = "none"))`):** Execute `HKDF-SHA256`
+//!   (`hmac::HMAC_SHA256` extract, `hkdf::HKDF_SHA256` expand), `AES-GCM`
+//!   (`aead::AES_256_GCM` / `AES_128_GCM`), and raw-key `X25519` agreement
+//!   (`agreement::X25519`) through `aws-lc-rs`. **Note:** When unwrapping via
+//!   [`HpkeRecipientHandle::diffie_hellman`] (used by `MockKms` / `KmsSession`
+//!   so the private scalar never leaves the opaque handle), the recipient
+//!   `X25519` Diffie-Hellman step executes inside `identity.rs` using
+//!   `x25519-dalek`; `aws-lc-rs` performs the subsequent `ExtractAndExpand`,
+//!   `KeyScheduleBase`, and `AES-256-GCM` open.
+//! - **Bare-metal targets (`cfg(target_os = "none")`, `x86_64-unknown-none`):**
+//!   Execute the entire HPKE pipeline through pure-Rust `#![no_std]` crates
+//!   (`x25519-dalek`, `hkdf`, `sha2`, `aes-gcm`) without `aws-lc-sys` or a C
+//!   toolchain.
+//! - **Deviation status:** Using RustCrypto on `x86_64-unknown-none` and
+//!   `x25519-dalek` inside `HpkeRecipientHandle` on the host deviates from the
+//!   `KM03` plan row ("on `aws-lc-rs`") and design §4.3/§8. This split is
+//!   **pending owner sign-off**, with a follow-up task covering scalar blinding
+//!   and bare-metal crypto backend parity.
 //! - Under `cfg(test)` on the host, both backends are compiled and tested
 //!   against the official RFC 9180 Appendix A.1.1 (`AES-128-GCM`) and CFRG
 //!   `AES-256-GCM` test vectors as well as cross-backend seal/open interop.
@@ -648,9 +662,10 @@ impl HpkeCryptoBackend for BareCrypto {
         salt: &[u8],
         ikm: &[u8],
     ) -> Result<Zeroizing<[u8; HKDF_SHA256_LEN]>, HpkeError> {
-        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), ikm);
+        let (mut prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), ikm);
         let mut out = Zeroizing::new([0u8; HKDF_SHA256_LEN]);
         out.copy_from_slice(prk.as_slice());
+        zeroize::Zeroize::zeroize(prk.as_mut_slice());
         Ok(out)
     }
 
