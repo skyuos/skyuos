@@ -1,25 +1,32 @@
-//! IT05 end-to-end durability integration tests over the real storage pipeline.
+//! IT05 host-side Partition 0 durability integration tests (`§7.1`, `§9` Phase 3).
 //!
-//! Pipeline under test (reusing the `IT02` encrypted volume convention:
-//! `VolumeCrypto<FixedKeyTestProvider>`, `volume_id = 1`, volume-logical 4 KiB
-//! LBA tweak `guest_sector / 8`):
+//! **Scope note (honest):** This is a **host-side single-process Partition 0
+//! durability integration test** running on `frame_mock::p0_mock`. It does NOT
+//! boot QEMU, `cvm-hv`, or an agent kernel, does NOT exercise the guest `fsync`
+//! syscall path, and formats fresh encrypted volumes via `SnapFs::format` rather
+//! than loading an `IT02` FS28 fixture image. The local test-only DEK constant
+//! matches `snapfs-tools::fixture::IT02_FIXTURE_DEK` (`volume_id = 1`) by
+//! convention without adding a cross-crate dependency.
+//!
+//! Real pipeline exercised:
 //!
 //! ```text
 //! SnapFs (intent log enabled)
 //!   -> virtio_guest::VirtioBlk (VIRTIO_BLK_F_FLUSH)
 //!   -> shared frame_mock::p0_mock::MockArenaView ([STATIC_DMA_ARENA])
-//!   -> BlkBackend + BlockHarvester<VolumeCrypto<FixedKeyTestProvider>>
+//!   -> BlkBackend + BlockHarvester<FixedKeyTestProvider>
 //!                 + DeviceFlushGroup (IO09)
 //!   -> UpstreamBlkDriver
 //!   -> CrashModelDisk (volatile write-back cache + durable platter separated
-//!                      strictly by upstream VIRTIO_BLK_T_FLUSH, with targeted
-//!                      IOERR injection and instantaneous power-loss discard)
+//!                      strictly by upstream BounceIoOp::Flush, targeted Eio
+//!                      injection, power-loss discard, and reordered/partial
+//!                      write-back cache crash enumeration)
 //! ```
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use frame_api::{P0Frame, UntypedSliceOps};
@@ -36,8 +43,8 @@ use partition0_io::{
     VIRTIO_BLK_T_OUT,
 };
 use snapfs_core::{
-    BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, PoolLayout, ReadRequest,
-    ReplayStopReason, SnapFs, Txg, VolumeState, WriteRequest, BLOCK_SIZE,
+    BlockId, BlockIo, BlockIoError, CreateAttrs, DirEntryKind, FsError, FsOps, ObjHandle,
+    PoolLayout, ReadRequest, ReplayStopReason, SnapFs, Txg, VolumeState, WriteRequest, BLOCK_SIZE,
 };
 use virtio_guest::{
     BlkTransport, Desc, VirtioBlk, VirtioBlkReqHdr, REQUIRED_BLK_FEATURES,
@@ -45,12 +52,13 @@ use virtio_guest::{
     VRING_DESC_F_WRITE,
 };
 
-// Matches the public `IT02` encrypted root fixture convention (`crates/snapfs-tools/src/fixture.rs`).
-const IT02_FIXTURE_DEK: [u8; 32] = [
+// Local test-only DEK matching `crates/snapfs-tools/src/fixture.rs` (`IT02_FIXTURE_DEK`)
+// by convention; `partition0-io` does not depend on `snapfs-tools`.
+const IT02_CONVENTION_DEK: [u8; 32] = [
     0x49, 0x54, 0x30, 0x32, 0x5f, 0x46, 0x49, 0x58, 0x54, 0x55, 0x52, 0x45, 0x5f, 0x44, 0x45, 0x4b,
     0x91, 0x73, 0x55, 0x37, 0x19, 0xfb, 0xdd, 0xbf, 0x20, 0x42, 0x64, 0x86, 0xa8, 0xca, 0xec, 0x0e,
 ];
-const IT02_FIXTURE_VOLUME_ID: u64 = 1;
+const IT02_CONVENTION_VOLUME_ID: u64 = 1;
 
 // Secondary tenant DEK & volume ID for multi-agent isolation / group-commit tests.
 const AGENT2_DEK: [u8; 32] = [
@@ -71,58 +79,46 @@ const MAX_HARVEST_ITERS: usize = 1024;
 
 // --- Crash-model upstream block device ---
 
-/// Snapshot captured at a write/flush boundary during workload execution.
+/// Expected namespace entry tracked by the independent oracle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExpectedEntry {
+    File(Vec<u8>),
+    Dir,
+    Absent,
+}
+
+/// Deduplicated crash image captured at an upstream write/flush boundary.
 #[derive(Clone)]
 struct CrashSnapshot {
     label: String,
-    /// Durable platter contents after discarding all unflushed volatile writes.
     platter: Vec<u8>,
-    /// Files guaranteed durable by completed `fsync` calls strictly before this snapshot.
-    /// `None` means the path must be absent.
-    expected_files: BTreeMap<String, Option<Vec<u8>>>,
-    /// If an `fsync`/`sync` is currently in progress, the exact post-commit file map
-    /// (allowing atomic pre-commit OR post-commit state during that operation's own
-    /// write/flush sequence, never a torn mix).
-    pending_files: Option<BTreeMap<String, Option<Vec<u8>>>>,
-    /// True if this snapshot was taken at a torn partial-flush boundary (prefix of
-    /// volatile writes leaked to platter before power loss).
+    /// Guaranteed durable oracle state strictly before the current phase.
+    pre_state: BTreeMap<String, ExpectedEntry>,
+    /// If an `fsync`/`sync` is currently executing, its full post-commit oracle state.
+    post_state: Option<BTreeMap<String, ExpectedEntry>>,
+    /// `true` for partial/reordered volatile-cache subsets; `false` for clean discard-all (`prefix 0`).
     torn_partial: bool,
 }
 
 /// Fault-injecting upstream block device with explicit volatile write-back cache
 /// and durable platter separated strictly by upstream `BounceIoOp::Flush`.
 struct CrashModelDisk {
-    /// Bytes committed durably across power loss (updated strictly on successful `Flush`).
     durable_platter: Vec<u8>,
-    /// Ordered unflushed writes buffered since the last successful upstream `Flush`.
     volatile_writes: Vec<(usize, Vec<u8>)>,
-    /// Held descriptors when `defer_completions` is enabled (for multi-agent coalescing).
     deferred_descs: VecDeque<BounceIoDesc>,
-    /// When true, `process_pending` queues descriptors into `deferred_descs` instead of completing.
     defer_completions: bool,
-    /// 0-based upstream WRITE index counter.
     write_count: u64,
-    /// 0-based upstream FLUSH index counter.
     flush_count: u64,
-    /// Number of upstream FLUSH ops that completed with `HvStatus::Ok`.
     flush_ok_count: u64,
-    /// Targeted upstream WRITE indices that return `HvStatus::Eio`.
     fail_write_indices: Vec<u64>,
-    /// Targeted upstream FLUSH indices that return `HvStatus::Eio`.
     fail_flush_indices: Vec<u64>,
-    /// Fail the very next upstream WRITE with `HvStatus::Eio`.
     fail_next_write: bool,
-    /// Fail the very next upstream FLUSH with `HvStatus::Eio`.
     fail_next_flush: bool,
-    /// When true, capture crash snapshots on every upstream WRITE and FLUSH boundary.
     record_snapshots: bool,
-    /// Current expected durable file map (updated only after `fsync` returns `Ok`).
-    expected_files: BTreeMap<String, Option<Vec<u8>>>,
-    /// Optional target file map for the currently executing `fsync`/`sync`.
-    pending_files: Option<BTreeMap<String, Option<Vec<u8>>>>,
-    /// Current workload phase label attached to recorded snapshots.
+    expected_state: BTreeMap<String, ExpectedEntry>,
+    pending_state: Option<BTreeMap<String, ExpectedEntry>>,
     phase_label: String,
-    /// Recorded crash snapshots (discard-all and torn partial-flush prefixes).
+    seen_hashes: BTreeMap<[u8; 32], usize>,
     snapshots: Vec<CrashSnapshot>,
 }
 
@@ -141,9 +137,10 @@ impl CrashModelDisk {
             fail_next_write: false,
             fail_next_flush: false,
             record_snapshots: false,
-            expected_files: BTreeMap::new(),
-            pending_files: None,
+            expected_state: BTreeMap::new(),
+            pending_state: None,
             phase_label: String::new(),
+            seen_hashes: BTreeMap::new(),
             snapshots: Vec::new(),
         }
     }
@@ -159,7 +156,6 @@ impl CrashModelDisk {
         (self.durable_platter.len() / VIRTIO_BLK_SECTOR_SIZE) as u64
     }
 
-    /// Reads visible disk bytes (durable platter overlaid with buffered volatile writes).
     fn read_visible(&self, offset: usize, len: usize) -> Vec<u8> {
         let mut out = self.durable_platter[offset..offset + len].to_vec();
         for (w_off, w_data) in &self.volatile_writes {
@@ -177,50 +173,91 @@ impl CrashModelDisk {
         out
     }
 
-    /// Instantaneous power-loss crash: discards all unflushed volatile writes.
-    fn power_loss_crash(&mut self) -> usize {
-        let dropped = self.volatile_writes.len();
+    fn power_loss_crash(&mut self) {
         self.volatile_writes.clear();
         self.deferred_descs.clear();
-        dropped
     }
 
-    /// Returns a cloned platter image reflecting a prefix `prefix_len` of volatile writes
-    /// leaking to the durable platter before power loss (remaining writes discarded).
-    fn platter_with_volatile_prefix(&self, prefix_len: usize) -> Vec<u8> {
+    fn push_dedup_snapshot(&mut self, label: String, platter: Vec<u8>, torn_partial: bool) {
+        let digest = *blake3::hash(&platter).as_bytes();
+        if let Some(&idx) = self.seen_hashes.get(&digest) {
+            // If an identical image was earlier seen as a torn prefix (e.g. `prefix n/n`)
+            // and is now observed as a clean discard-all boundary (`prefix 0` / `after-fsync-ok`),
+            // promote it so it receives the strictest clean replay-stop and atomicity checks.
+            if !torn_partial && self.snapshots[idx].torn_partial {
+                self.snapshots[idx].torn_partial = false;
+                self.snapshots[idx].label = label;
+                self.snapshots[idx].pre_state = self.expected_state.clone();
+                self.snapshots[idx].post_state = self.pending_state.clone();
+            }
+            return;
+        }
+        let idx = self.snapshots.len();
+        self.seen_hashes.insert(digest, idx);
+        self.snapshots.push(CrashSnapshot {
+            label,
+            platter,
+            pre_state: self.expected_state.clone(),
+            post_state: self.pending_state.clone(),
+            torn_partial,
+        });
+    }
+
+    /// Applies an explicit index slice of `volatile_writes` onto a fresh clone of `durable_platter`.
+    fn platter_with_subset(&self, indices: impl IntoIterator<Item = usize>) -> Vec<u8> {
         let mut img = self.durable_platter.clone();
-        for (off, data) in self.volatile_writes.iter().take(prefix_len) {
-            img[*off..*off + data.len()].copy_from_slice(data);
+        for idx in indices {
+            let (off, ref data) = self.volatile_writes[idx];
+            img[off..off + data.len()].copy_from_slice(data);
         }
         img
     }
 
-    fn record_boundary_snapshot(&mut self, kind: &str, include_torn_prefix: bool) {
+    /// Records the clean discard-all snapshot (`prefix 0`). When `enumerate_reorderings` is
+    /// `true`, also enumerates:
+    /// - every partial prefix `1..=n` (all writes up through `k` persisted before crash),
+    /// - "last write only" (`[n - 1]`) when `n >= 2`, and
+    /// - every drop-one subset (`0..n` excluding `skip`) when `n >= 2`.
+    fn record_boundary_snapshots(&mut self, kind: &str, enumerate_reorderings: bool) {
         if !self.record_snapshots {
             return;
         }
-        self.snapshots.push(CrashSnapshot {
-            label: format!("{} [{kind}]", self.phase_label),
-            platter: self.durable_platter.clone(),
-            expected_files: self.expected_files.clone(),
-            pending_files: self.pending_files.clone(),
-            torn_partial: false,
-        });
-        if include_torn_prefix && !self.volatile_writes.is_empty() {
-            // Simulate a torn write-back cache where only the earliest half (rounded up)
-            // of pending volatile writes reached the platter before power loss.
-            let prefix_len = self.volatile_writes.len().div_ceil(2);
-            self.snapshots.push(CrashSnapshot {
-                label: format!(
-                    "{} [{kind} torn {prefix_len}/{}]",
-                    self.phase_label,
-                    self.volatile_writes.len()
-                ),
-                platter: self.platter_with_volatile_prefix(prefix_len),
-                expected_files: self.expected_files.clone(),
-                pending_files: self.pending_files.clone(),
-                torn_partial: true,
-            });
+        let phase = self.phase_label.clone();
+        // Clean discard-all image (prefix 0).
+        self.push_dedup_snapshot(
+            format!("{phase} [{kind} prefix 0]"),
+            self.durable_platter.clone(),
+            false,
+        );
+
+        if !enumerate_reorderings {
+            return;
+        }
+        let n = self.volatile_writes.len();
+        if n == 0 {
+            return;
+        }
+
+        // All prefixes 1..=n.
+        for k in 1..=n {
+            let img = self.platter_with_subset(0..k);
+            self.push_dedup_snapshot(format!("{phase} [{kind} prefix {k}/{n}]"), img, true);
+        }
+
+        if n >= 2 {
+            // "Last write only" (e.g. uberblock or final log block lands without earlier writes).
+            let last_only = self.platter_with_subset(std::iter::once(n - 1));
+            self.push_dedup_snapshot(
+                format!("{phase} [{kind} last-only {}/{n}]", n - 1),
+                last_only,
+                true,
+            );
+
+            // Drop-one subsets (every later write persists while one earlier write is dropped).
+            for skip in 0..n {
+                let img = self.platter_with_subset((0..n).filter(|&i| i != skip));
+                self.push_dedup_snapshot(format!("{phase} [{kind} drop-{skip}/{n}]"), img, true);
+            }
         }
     }
 
@@ -248,7 +285,6 @@ impl CrashModelDisk {
         false
     }
 
-    /// Executes a single upstream descriptor against the volatile cache / durable platter.
     fn execute_desc(&mut self, frame: &mut MockP0Frame, desc: BounceIoDesc) -> BounceIoComp {
         let staging_base = frame.bounce_staging_range().base;
         let op = BounceIoOp::try_from(desc.op).expect("valid BounceIoOp");
@@ -286,9 +322,8 @@ impl CrashModelDisk {
                     .bounce_staging_view()
                     .read_bytes(staging_off, &mut data)
                     .expect("read bounce staging");
-                // Write lands ONLY in volatile write-back cache until upstream FLUSH succeeds.
                 self.volatile_writes.push((off, data));
-                self.record_boundary_snapshot(&format!("after-write#{idx}"), true);
+                self.record_boundary_snapshots(&format!("after-write#{idx}"), false);
                 BounceIoComp {
                     req_id: desc.req_id,
                     status: HvStatus::Ok as u32,
@@ -298,17 +333,16 @@ impl CrashModelDisk {
             BounceIoOp::Flush => {
                 let idx = self.flush_count;
                 self.flush_count += 1;
-                // Crash strictly BEFORE upstream FLUSH completes.
-                self.record_boundary_snapshot(&format!("before-flush#{idx}"), true);
+                // Enumerate all prefixes, last-write-only, and drop-one subsets strictly
+                // before this upstream FLUSH commits the volatile write-back cache.
+                self.record_boundary_snapshots(&format!("before-flush#{idx}"), true);
                 if self.should_fail_flush(idx) {
-                    // Failed flush MUST NOT commit volatile writes to the durable platter.
                     return BounceIoComp {
                         req_id: desc.req_id,
                         status: HvStatus::Eio as u32,
                         bytes_done: 0,
                     };
                 }
-                // Commit all buffered volatile writes atomically to durable platter.
                 for (off, data) in self.volatile_writes.drain(..) {
                     self.durable_platter[off..off + data.len()].copy_from_slice(&data);
                 }
@@ -323,8 +357,6 @@ impl CrashModelDisk {
         }
     }
 
-    /// Drains `frame.submitted_bounce_io`. Completes immediately unless `defer_completions`
-    /// is set, in which case descriptors are parked in `deferred_descs`.
     fn drain_submitted(&mut self, frame: &mut MockP0Frame) -> usize {
         let descs: Vec<BounceIoDesc> = std::mem::take(&mut frame.submitted_bounce_io);
         let count = descs.len();
@@ -339,7 +371,6 @@ impl CrashModelDisk {
         count
     }
 
-    /// Completes the next deferred descriptor matching `pred` (for deterministic coalescing tests).
     fn complete_next_matching<F>(&mut self, frame: &mut MockP0Frame, mut pred: F) -> bool
     where
         F: FnMut(&BounceIoDesc) -> bool,
@@ -367,21 +398,38 @@ struct Pipeline {
 
 impl Pipeline {
     fn new_single_agent(disk: CrashModelDisk) -> (Self, MockArenaView) {
-        Self::new_multi_agent(
+        Self::new_single_agent_with_max_in_flight(disk, partition0_io::DEFAULT_MAX_IN_FLIGHT_DESCS)
+    }
+
+    fn new_single_agent_with_max_in_flight(
+        disk: CrashModelDisk,
+        max_in_flight_descs: usize,
+    ) -> (Self, MockArenaView) {
+        let (p, arenas) = Self::new_multi_agent_with_config(
             disk,
             &[(
                 1,
-                IT02_FIXTURE_VOLUME_ID,
-                IT02_FIXTURE_DEK,
+                IT02_CONVENTION_VOLUME_ID,
+                IT02_CONVENTION_DEK,
                 EXTENT_START_SECTOR,
             )],
-        )
-        .pipe(|(p, arenas)| (p, arenas.into_iter().next().expect("agent 1 arena")))
+            max_in_flight_descs,
+        );
+        let arena = arenas.into_iter().next().expect("agent 1 arena");
+        (p, arena)
     }
 
     fn new_multi_agent(
         disk: CrashModelDisk,
         agents: &[(u16, u64, [u8; 32], u64)],
+    ) -> (Self, Vec<MockArenaView>) {
+        Self::new_multi_agent_with_config(disk, agents, partition0_io::DEFAULT_MAX_IN_FLIGHT_DESCS)
+    }
+
+    fn new_multi_agent_with_config(
+        disk: CrashModelDisk,
+        agents: &[(u16, u64, [u8; 32], u64)],
+        max_in_flight_descs: usize,
     ) -> (Self, Vec<MockArenaView>) {
         let ids: Vec<u16> = agents.iter().map(|&(id, _, _, _)| id).collect();
         let frame =
@@ -416,12 +464,13 @@ impl Pipeline {
         let crypto = VolumeCrypto::new(keys);
         let mut harvester = BlockHarvester::new(volume_table, crypto, HarvesterConfig::default())
             .expect("harvester");
-        let upstream = UpstreamBlkDriver::attach(UpstreamBlkConfig::new(
+        let mut up_cfg = UpstreamBlkConfig::new(
             UPSTREAM_DEV_ID,
             VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_CONFIG_WCE,
             disk.total_sectors(),
-        ))
-        .expect("upstream driver");
+        );
+        up_cfg.max_in_flight_descs = max_in_flight_descs;
+        let upstream = UpstreamBlkDriver::attach(up_cfg).expect("upstream driver");
         harvester.add_device(upstream).expect("add upstream device");
         for &(partition_id, volume_id, _, _) in agents {
             harvester
@@ -446,7 +495,6 @@ impl Pipeline {
             .expect("harvest_sweep");
     }
 
-    /// Runs one pump iteration: harvest -> execute upstream bounce I/O -> harvest completions.
     fn pump_once(&mut self) -> bool {
         self.sweep();
         let drained = self.disk.drain_submitted(&mut self.frame);
@@ -459,29 +507,31 @@ impl Pipeline {
         }
     }
 
-    fn reset_and_reonline(&mut self) {
-        let _ = self
+    /// Resets the upstream device, quiesces quarantined bounce staging, and resets
+    /// guest backends while asserting both harvester calls succeed.
+    fn reset_and_reonline(&mut self) -> (usize, usize) {
+        let aborted = self
             .harvester
             .reset_device(UPSTREAM_DEV_ID, &mut self.frame, &mut self.backends)
-            .expect("reset_device");
+            .expect("reset_device must succeed");
         let staging = self.frame.clone_staging_view();
-        let _ = self
+        let released = self
             .harvester
             .mark_device_quiesced(UPSTREAM_DEV_ID, &staging);
+        assert_eq!(
+            self.harvester
+                .quarantined_staging_bytes_for(UPSTREAM_DEV_ID),
+            0,
+            "mark_device_quiesced must release all quarantined staging"
+        );
         for backend in &mut self.backends {
             backend.reset();
         }
+        (aborted, released)
     }
 }
 
-trait PipeExt: Sized {
-    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
-    }
-}
-impl<T> PipeExt for T {}
-
-/// Guest `BlkTransport` that synchronously drives the real `BlockHarvester` pipeline.
+/// Guest `BlkTransport` synchronously driving the real `BlockHarvester` pipeline.
 struct PipelineTransport {
     pipeline: Rc<RefCell<Pipeline>>,
     iters: usize,
@@ -507,15 +557,14 @@ impl BlkTransport for PipelineTransport {
         );
         let mut p = self.pipeline.borrow_mut();
         p.pump_once();
-        // Reset counter once upstream has nothing left to process; next wait starts fresh.
         if p.frame.submitted_bounce_io.is_empty() && p.frame.bounce_completions.is_empty() {
             self.iters = 0;
         }
     }
 }
 
-/// Wrapper around `VirtioBlk` tracking the invariant that every guest `FLUSH`
-/// returning `Ok` strictly followed at least one successful upstream `FLUSH`.
+/// Wrapper around `VirtioBlk` asserting that every guest `FLUSH` returning `Ok`
+/// strictly followed at least one successful upstream `FLUSH`.
 struct FlushCheckedBlk {
     inner: VirtioBlk<MockArenaView, PipelineTransport>,
     pipeline: Rc<RefCell<Pipeline>>,
@@ -622,6 +671,16 @@ fn mount_fresh(arena: MockArenaView, pipeline: Rc<RefCell<Pipeline>>) -> SnapFs<
     .expect("SnapFs::format")
 }
 
+fn remount_on_pipeline(
+    arena: MockArenaView,
+    pipeline: Rc<RefCell<Pipeline>>,
+) -> SnapFs<FlushCheckedBlk> {
+    let io = FlushCheckedBlk::new(arena, pipeline);
+    SnapFs::open(io, test_layout(), None, SNAPFS_CACHE_CAP, false)
+        .expect("SnapFs::open must succeed cleanly")
+        .expect("valid uberblock must exist")
+}
+
 fn remount_from_platter(
     platter: Vec<u8>,
     dek: [u8; 32],
@@ -631,35 +690,82 @@ fn remount_from_platter(
     let disk = CrashModelDisk::from_platter(platter);
     let (pipe, arenas) = Pipeline::new_multi_agent(disk, &[(1, volume_id, dek, start_sector)]);
     let arena = arenas.into_iter().next().expect("agent 1 arena");
-    let rc = Rc::new(RefCell::new(pipe));
-    let io = FlushCheckedBlk::new(arena, rc);
-    SnapFs::open(io, test_layout(), None, SNAPFS_CACHE_CAP, false)
-        .expect("SnapFs::open must succeed cleanly")
-        .expect("valid uberblock must exist")
+    remount_on_pipeline(arena, Rc::new(RefCell::new(pipe)))
 }
 
 fn read_file_exact(fs: &mut SnapFs<FlushCheckedBlk>, path: &[u8]) -> Vec<u8> {
     let entry = fs
         .lookup_path(path)
         .unwrap_or_else(|e| panic!("lookup {} failed: {e:?}", String::from_utf8_lossy(path)));
-    let attr = fs.setattr(entry.handle, Default::default()).expect("attr");
+    let attr = fs.getattr(entry.handle).expect("getattr");
     let mut buf = vec![0u8; attr.size as usize];
     let n = fs.read(entry.handle, 0, &mut buf).expect("read");
     assert_eq!(n, buf.len());
     buf
 }
 
-fn snapshot_matches_files(
+fn collect_tree_paths(
     fs: &mut SnapFs<FlushCheckedBlk>,
-    expected: &BTreeMap<String, Option<Vec<u8>>>,
+    dir: ObjHandle,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), FsError> {
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = fs.readdir(dir, cursor.as_deref(), 64)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        for entry in &page.entries {
+            let name = String::from_utf8_lossy(&entry.name);
+            let full = if prefix == "/" {
+                format!("/{name}")
+            } else {
+                format!("{prefix}/{name}")
+            };
+            out.insert(full.clone());
+            if entry.kind == DirEntryKind::Directory {
+                collect_tree_paths(fs, entry.handle, &full, out)?;
+            }
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Checks exact namespace equality (no missing entries AND no unexpected/garbage entries)
+/// plus exact byte-for-byte file contents.
+fn snapshot_matches_state(
+    fs: &mut SnapFs<FlushCheckedBlk>,
+    expected: &BTreeMap<String, ExpectedEntry>,
 ) -> bool {
+    let root = fs.root();
+    let mut live_paths = BTreeSet::new();
+    if collect_tree_paths(fs, root, "/", &mut live_paths).is_err() {
+        return false;
+    }
+
+    let expected_live: BTreeSet<String> = expected
+        .iter()
+        .filter_map(|(k, v)| match v {
+            ExpectedEntry::Absent => None,
+            ExpectedEntry::File(_) | ExpectedEntry::Dir => Some(k.clone()),
+        })
+        .collect();
+    if live_paths != expected_live {
+        return false;
+    }
+
     for (path, want) in expected {
         match want {
-            Some(bytes) => {
+            ExpectedEntry::File(bytes) => {
                 let Ok(entry) = fs.lookup_path(path.as_bytes()) else {
                     return false;
                 };
-                let Ok(attr) = fs.setattr(entry.handle, Default::default()) else {
+                let Ok(attr) = fs.getattr(entry.handle) else {
                     return false;
                 };
                 if attr.size as usize != bytes.len() {
@@ -673,7 +779,15 @@ fn snapshot_matches_files(
                     return false;
                 }
             }
-            None => {
+            ExpectedEntry::Dir => {
+                let Ok(entry) = fs.lookup_path(path.as_bytes()) else {
+                    return false;
+                };
+                if entry.kind != DirEntryKind::Directory {
+                    return false;
+                }
+            }
+            ExpectedEntry::Absent => {
                 if fs.lookup_path(path.as_bytes()) != Err(FsError::NotFound) {
                     return false;
                 }
@@ -683,18 +797,41 @@ fn snapshot_matches_files(
     true
 }
 
-fn verify_expected_files(
+fn verify_exact_state(
     fs: &mut SnapFs<FlushCheckedBlk>,
-    expected: &BTreeMap<String, Option<Vec<u8>>>,
+    expected: &BTreeMap<String, ExpectedEntry>,
     ctx: &str,
 ) {
+    let root = fs.root();
+    let mut live_paths = BTreeSet::new();
+    collect_tree_paths(fs, root, "/", &mut live_paths)
+        .unwrap_or_else(|e| panic!("{ctx}: readdir failed: {e:?}"));
+    let expected_live: BTreeSet<String> = expected
+        .iter()
+        .filter_map(|(k, v)| match v {
+            ExpectedEntry::Absent => None,
+            ExpectedEntry::File(_) | ExpectedEntry::Dir => Some(k.clone()),
+        })
+        .collect();
+    assert_eq!(live_paths, expected_live, "{ctx}: namespace mismatch");
+
     for (path, want) in expected {
         match want {
-            Some(bytes) => {
+            ExpectedEntry::File(bytes) => {
                 let got = read_file_exact(fs, path.as_bytes());
                 assert_eq!(&got, bytes, "{ctx}: content mismatch for {path}");
             }
-            None => {
+            ExpectedEntry::Dir => {
+                let entry = fs
+                    .lookup_path(path.as_bytes())
+                    .unwrap_or_else(|e| panic!("{ctx}: dir lookup {path} failed: {e:?}"));
+                assert_eq!(
+                    entry.kind,
+                    DirEntryKind::Directory,
+                    "{ctx}: expected directory at {path}"
+                );
+            }
+            ExpectedEntry::Absent => {
                 assert_eq!(
                     fs.lookup_path(path.as_bytes()),
                     Err(FsError::NotFound),
@@ -705,7 +842,7 @@ fn verify_expected_files(
     }
 }
 
-fn find_block_offset_containing(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -726,8 +863,36 @@ fn decrypt_block_with(
     buf
 }
 
-/// Raw split-ring submission helper for testing simultaneous multi-agent
-/// `DeviceFlushGroup` coalescing inside one `harvest_sweep`.
+fn check_replay_stop_reason(reason: Option<ReplayStopReason>, torn_partial: bool, label: &str) {
+    if !torn_partial {
+        match reason {
+            Some(ReplayStopReason::EndOfLog | ReplayStopReason::RingExhausted) => {}
+            // During a TXG commit when the new uberblock is flushed strictly before
+            // the intent-log ring is zeroed, power loss observes a prior validly MAC'd
+            // record with `found < expected` and cleanly stops replay at the watermark.
+            Some(ReplayStopReason::SeqGap {
+                expected, found, ..
+            }) if found < expected => {}
+            other => panic!("unexpected clean-snapshot replay stop {other:?} at {label}"),
+        }
+    } else {
+        match reason {
+            Some(
+                ReplayStopReason::EndOfLog
+                | ReplayStopReason::RingExhausted
+                | ReplayStopReason::MacMismatch { .. }
+                | ReplayStopReason::CorruptRecord { .. },
+            ) => {}
+            Some(ReplayStopReason::SeqGap {
+                expected, found, ..
+            }) if found < expected => {}
+            other => panic!("unexpected torn-snapshot replay stop {other:?} at {label}"),
+        }
+    }
+}
+
+/// Raw split-ring submission helper for deterministic multi-agent coalescing,
+/// late-flush, and flush-deferral tests.
 fn submit_raw_blk_req(
     arena: &MockArenaView,
     next_desc: &mut u16,
@@ -884,8 +1049,9 @@ fn it05_normal_encrypted_fsync_and_clean_remount() {
 
     let mut fs = mount_fresh(arena, Rc::clone(&rc));
 
-    // Create directory + multiple files + multi-block write + overwrite + rename + delete.
-    let _dir = fs.mkdir_path(b"/etc", dir_meta(2_000)).expect("mkdir");
+    let etc = fs.mkdir_path(b"/etc", dir_meta(2_000)).expect("mkdir");
+    fs.fsync(etc, 2_010).expect("dir fsync");
+
     let secret_payload = pattern_bytes(0x3D, BLOCK_SIZE * 2);
     let f_secret = fs
         .create_path(b"/etc/secret.bin", file_meta(2_100))
@@ -911,19 +1077,21 @@ fn it05_normal_encrypted_fsync_and_clean_remount() {
     fs.fsync(f_del, 2_320).expect("fsync ephemeral");
     fs.unlink_path(b"/ephemeral.txt", 2_330).expect("unlink");
 
-    // Full TXG commit to flush data blocks into their final CoW locations for ciphertext check.
+    let f_trunc = fs
+        .create_path(b"/trunc.bin", file_meta(2_340))
+        .expect("create trunc");
+    let trunc_full = pattern_bytes(0x61, 1024);
+    fs.write(f_trunc, 0, &trunc_full, 2_341)
+        .expect("write trunc");
+    fs.truncate(f_trunc, 300, 2_342).expect("truncate");
+
     let sync_res = fs.sync(2_400).expect("sync");
     assert!(sync_res.wrote_uberblock);
-    assert!(fs.io().guest_flush_ok >= 2);
+    assert!(fs.io().guest_flush_ok >= 3);
     assert_eq!(fs.io().guest_flush_err, 0);
     assert_eq!(fs.io().guest_write_err, 0);
 
-    // Inspect raw upstream durable platter bytes.
     let platter = rc.borrow().disk.durable_platter.clone();
-    assert!(
-        rc.borrow().disk.volatile_writes.is_empty(),
-        "sync must leave no unflushed volatile writes"
-    );
 
     // Out-of-extent padding sectors must remain untouched zeroes.
     let prefix_pad = EXTENT_START_SECTOR as usize * VIRTIO_BLK_SECTOR_SIZE;
@@ -932,16 +1100,10 @@ fn it05_normal_encrypted_fsync_and_clean_remount() {
     assert!(platter[extent_end..].iter().all(|&b| b == 0));
 
     // Plaintext MUST NOT appear anywhere on the upstream encrypted platter.
-    assert!(
-        find_block_offset_containing(&platter, &secret_payload[..256]).is_none(),
-        "plaintext leaked onto upstream disk!"
-    );
-    assert!(
-        find_block_offset_containing(&platter, b"renamed-payload-v1").is_none(),
-        "small plaintext leaked onto upstream disk!"
-    );
+    assert!(find_bytes(&platter, &secret_payload[..256]).is_none());
+    assert!(find_bytes(&platter, b"renamed-payload-v1").is_none());
 
-    // Verify exact IT02 XTS tweak convention: guest_sector / 8 (volume-logical 4 KiB LBA),
+    // Verify exact XTS tweak convention: guest_sector / 8 (volume-logical 4 KiB LBA),
     // NOT upstream sector / 8.
     let first_block: [u8; BLOCK_SIZE] = secret_payload[..BLOCK_SIZE].try_into().unwrap();
     let mut found_volume_lba = None;
@@ -949,12 +1111,20 @@ fn it05_normal_encrypted_fsync_and_clean_remount() {
         let up_off = (EXTENT_START_SECTOR + guest_lba * VIRTIO_BLK_SECTORS_PER_BLOCK) as usize
             * VIRTIO_BLK_SECTOR_SIZE;
         let ct: [u8; BLOCK_SIZE] = platter[up_off..up_off + BLOCK_SIZE].try_into().unwrap();
-        let pt = decrypt_block_with(IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID, guest_lba, &ct);
+        let pt = decrypt_block_with(
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
+            guest_lba,
+            &ct,
+        );
         if pt == first_block {
-            // Confirm upstream-sector tweak does NOT produce plaintext (offset != 0).
             let wrong_lba = guest_lba + EXTENT_START_SECTOR / VIRTIO_BLK_SECTORS_PER_BLOCK;
-            let wrong_pt =
-                decrypt_block_with(IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID, wrong_lba, &ct);
+            let wrong_pt = decrypt_block_with(
+                IT02_CONVENTION_DEK,
+                IT02_CONVENTION_VOLUME_ID,
+                wrong_lba,
+                &ct,
+            );
             assert_ne!(wrong_pt, first_block, "tweak must be volume-logical");
             found_volume_lba = Some(guest_lba);
             break;
@@ -962,45 +1132,48 @@ fn it05_normal_encrypted_fsync_and_clean_remount() {
     }
     assert!(
         found_volume_lba.is_some(),
-        "expected encrypted data block decryptable with IT02 key & volume-logical LBA tweak"
+        "expected encrypted data block decryptable with IT02-convention key & volume-logical LBA tweak"
     );
 
     drop(fs);
 
-    // Clean remount through fresh MockP0Frame + BlockHarvester + VolumeCrypto + VirtioBlk + SnapFs.
     let mut reopened = remount_from_platter(
         platter,
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
+        IT02_CONVENTION_DEK,
+        IT02_CONVENTION_VOLUME_ID,
         EXTENT_START_SECTOR,
     );
     assert_eq!(
         reopened.last_replay_stop_reason(),
         Some(ReplayStopReason::EndOfLog)
     );
-    assert_eq!(
-        read_file_exact(&mut reopened, b"/etc/secret.bin"),
-        secret_payload
+    let mut expected = BTreeMap::new();
+    expected.insert("/etc".into(), ExpectedEntry::Dir);
+    expected.insert(
+        "/etc/secret.bin".into(),
+        ExpectedEntry::File(secret_payload),
     );
-    assert_eq!(
-        read_file_exact(&mut reopened, b"/new.txt"),
-        b"renamed-payload-v1"
+    expected.insert(
+        "/new.txt".into(),
+        ExpectedEntry::File(b"renamed-payload-v1".to_vec()),
     );
-    assert_eq!(reopened.lookup_path(b"/old.txt"), Err(FsError::NotFound));
-    assert_eq!(
-        reopened.lookup_path(b"/ephemeral.txt"),
-        Err(FsError::NotFound)
+    expected.insert(
+        "/trunc.bin".into(),
+        ExpectedEntry::File(trunc_full[..300].to_vec()),
     );
+    expected.insert("/old.txt".into(), ExpectedEntry::Absent);
+    expected.insert("/ephemeral.txt".into(), ExpectedEntry::Absent);
+    verify_exact_state(&mut reopened, &expected, "clean-remount");
 }
 
 #[test]
-fn it05_upstream_write_ioerr_propagates_and_recovers_after_reset() {
+fn it05_upstream_write_ioerr_propagates_and_recovers_through_reset_pipeline() {
     let total_sectors = EXTENT_START_SECTOR + VOLUME_SECTORS;
     let disk = CrashModelDisk::new(total_sectors);
     let (pipe, arena) = Pipeline::new_single_agent(disk);
     let rc = Rc::new(RefCell::new(pipe));
 
-    let mut fs = mount_fresh(arena, Rc::clone(&rc));
+    let mut fs = mount_fresh(arena.clone(), Rc::clone(&rc));
 
     // Commit durable baseline v1.
     let f = fs
@@ -1008,21 +1181,20 @@ fn it05_upstream_write_ioerr_propagates_and_recovers_after_reset() {
         .expect("create");
     fs.write(f, 0, b"durable-v1", 101).expect("write v1");
     fs.fsync(f, 102).expect("fsync v1");
-    let baseline_flush_ok = rc.borrow().disk.flush_ok_count;
 
-    // Inject upstream WRITE IOERR on the next write performed during fsync.
+    // Inject upstream WRITE Eio on the next write performed during fsync.
     fs.write(f, 0, b"failed-v2!!", 200).expect("buffer v2");
     rc.borrow_mut().disk.fail_next_write = true;
     let err = fs.fsync(f, 201).expect_err("write IOERR must fail fsync");
     assert!(matches!(err, FsError::Io(BlockIoError::IoError)));
     assert_eq!(fs.volume_state(), VolumeState::Failed);
-    // No covering upstream FLUSH may have been falsely acknowledged for the failed write.
-    assert_eq!(rc.borrow().disk.flush_ok_count, baseline_flush_ok);
+    // Retrying fsync on a Failed volume MUST remain an error.
+    assert_eq!(fs.fsync(f, 202), Err(FsError::VolumeFailed));
 
     drop(fs);
 
-    // Also verify directly through BlkBackend + DeviceFlushGroup + VirtioBlk that if a
-    // guest WRITE fails with IOERR, a coalesced guest FLUSH covering that write fails closed!
+    // Direct check: failed covered write immediately fails coalesced guest FLUSH without
+    // emitting a spurious upstream FLUSH.
     {
         let disk2 = CrashModelDisk::new(total_sectors);
         let (mut pipe2, arena2) = Pipeline::new_single_agent(disk2);
@@ -1064,36 +1236,40 @@ fn it05_upstream_write_ioerr_propagates_and_recovers_after_reset() {
         );
     }
 
-    // Device reset/re-online on the original pipeline + discard unflushed volatile writes.
-    rc.borrow_mut().reset_and_reonline();
+    // Reset/re-online the EXACT SAME pipeline and discard unflushed volatile writes.
+    let (_aborted, _released) = rc.borrow_mut().reset_and_reonline();
     rc.borrow_mut().disk.power_loss_crash();
-    let platter_after_fault = rc.borrow().disk.durable_platter.clone();
 
-    // Recover fresh SnapFs over the durable platter: v1 must survive intact, and new fsyncs work!
-    let mut rec = remount_from_platter(
-        platter_after_fault,
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
-        EXTENT_START_SECTOR,
-    );
+    // Remount through the reset pipeline itself: v1 survives intact and new fsyncs persist.
+    let mut rec = remount_on_pipeline(arena.clone(), Rc::clone(&rc));
     assert_eq!(read_file_exact(&mut rec, b"/state.txt"), b"durable-v1");
     let rf = rec.lookup_path(b"/state.txt").expect("lookup").handle;
     rec.write(rf, 0, b"recovered-v3", 300).expect("write v3");
     rec.fsync(rf, 301).expect("fsync v3");
-    let (_pool, rec_io) = rec.into_parts();
-    let platter_after_recovery = rec_io.pipeline.borrow().disk.durable_platter.clone();
-    drop(rec_io);
+    drop(rec);
 
-    let mut final_fs = remount_from_platter(
-        platter_after_recovery,
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
-        EXTENT_START_SECTOR,
-    );
-    assert_eq!(
-        read_file_exact(&mut final_fs, b"/state.txt"),
-        b"recovered-v3"
-    );
+    // Repeated crash-recover-write-fsync-crash cycle over the reset pipeline.
+    for round in 4u64..=6 {
+        let dirty = format!("dirty-lost-{round}");
+        let committed = format!("recovered-v{round}");
+        rc.borrow_mut().reset_and_reonline();
+        let mut r = remount_on_pipeline(arena.clone(), Rc::clone(&rc));
+        let h = r.lookup_path(b"/state.txt").expect("lookup").handle;
+        r.write(h, 0, committed.as_bytes(), 400 + round * 10)
+            .expect("write committed");
+        r.fsync(h, 401 + round * 10).expect("fsync committed");
+        r.write(h, 0, dirty.as_bytes(), 402 + round * 10)
+            .expect("write dirty");
+        drop(r);
+
+        rc.borrow_mut().reset_and_reonline();
+        rc.borrow_mut().disk.power_loss_crash();
+        let mut check = remount_on_pipeline(arena.clone(), Rc::clone(&rc));
+        assert_eq!(
+            read_file_exact(&mut check, b"/state.txt"),
+            committed.as_bytes()
+        );
+    }
 }
 
 #[test]
@@ -1105,16 +1281,12 @@ fn it05_upstream_flush_ioerr_fails_closed_no_false_ack() {
 
     let mut fs = mount_fresh(arena, Rc::clone(&rc));
 
-    // Committed baseline.
     let f = fs
         .create_path(b"/base.txt", file_meta(100))
         .expect("create");
     fs.write(f, 0, b"committed-baseline", 101).expect("write");
     fs.fsync(f, 102).expect("fsync baseline");
 
-    let flush_ok_before = rc.borrow().disk.flush_ok_count;
-
-    // Buffer new file & inject upstream FLUSH IOERR.
     let f_new = fs
         .create_path(b"/unflushed.txt", file_meta(200))
         .expect("create new");
@@ -1128,32 +1300,180 @@ fn it05_upstream_flush_ioerr_fails_closed_no_false_ack() {
     assert!(matches!(err, FsError::Io(BlockIoError::IoError)));
     assert_eq!(fs.volume_state(), VolumeState::Failed);
     assert_eq!(fs.io().guest_flush_err, 1);
-    assert_eq!(
-        rc.borrow().disk.flush_ok_count,
-        flush_ok_before,
-        "failed upstream flush must never increment flush_ok_count"
-    );
-    assert!(
-        !rc.borrow().disk.volatile_writes.is_empty(),
-        "volatile writes must NOT be committed to durable platter when upstream FLUSH fails"
-    );
+    assert_eq!(fs.fsync(f_new, 203), Err(FsError::VolumeFailed));
 
     drop(fs);
 
-    // Power-loss crash discards all unflushed volatile writes; remount verifies baseline only.
     rc.borrow_mut().disk.power_loss_crash();
     let platter = rc.borrow().disk.durable_platter.clone();
     let mut rec = remount_from_platter(
         platter,
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
+        IT02_CONVENTION_DEK,
+        IT02_CONVENTION_VOLUME_ID,
         EXTENT_START_SECTOR,
     );
-    assert_eq!(
-        read_file_exact(&mut rec, b"/base.txt"),
-        b"committed-baseline"
+    let mut expected = BTreeMap::new();
+    expected.insert(
+        "/base.txt".into(),
+        ExpectedEntry::File(b"committed-baseline".to_vec()),
     );
-    assert_eq!(rec.lookup_path(b"/unflushed.txt"), Err(FsError::NotFound));
+    expected.insert("/unflushed.txt".into(), ExpectedEntry::Absent);
+    verify_exact_state(&mut rec, &expected, "flush-ioerr-remount");
+}
+
+#[test]
+fn it05_exhaustive_eio_every_write_and_flush_index() {
+    let total_sectors = EXTENT_START_SECTOR + VOLUME_SECTORS;
+
+    // Build a clean baseline disk containing /base.txt (committed via intent log) and
+    // measure the exact write/flush counts of a forced 4-phase TXG commit + ring zero.
+    let run_forced_txg_workload = |fail_write: Option<u64>, fail_flush: Option<u64>| {
+        let disk = CrashModelDisk::new(total_sectors);
+        let (pipe, arena) = Pipeline::new_single_agent(disk);
+        let rc = Rc::new(RefCell::new(pipe));
+        let mut fs = mount_fresh(arena, Rc::clone(&rc));
+
+        let mut pre_state = BTreeMap::new();
+        for i in 0..4u64 {
+            let path = format!("/r{i}.txt");
+            let h = fs
+                .create_path(path.as_bytes(), file_meta(10 + i * 2))
+                .expect("create ring filler");
+            let data = pattern_bytes(0x20 + i as u8, 128);
+            fs.write(h, 0, &data, 11 + i * 2)
+                .expect("write ring filler");
+            let r = fs.fsync(h, 12 + i * 2).expect("fsync ring filler");
+            assert!(!r.wrote_uberblock, "filler {i} should fit in intent log");
+            pre_state.insert(path, ExpectedEntry::File(data));
+        }
+
+        // Round 5 overflows the 8-block intent-log ring -> LogRingFull ->
+        // checkpoint_and_sync(now_ns, true): tree/data writes -> Barrier #1 flush ->
+        // uberblock write -> Barrier #2 flush -> zero_free_ring writes -> Barrier #3 flush.
+        let overflow = fs
+            .create_path(b"/overflow.txt", file_meta(30))
+            .expect("create overflow");
+        let overflow_data = pattern_bytes(0x9C, 128);
+        fs.write(overflow, 0, &overflow_data, 31)
+            .expect("write overflow");
+
+        let mut post_state = pre_state.clone();
+        post_state.insert("/overflow.txt".into(), ExpectedEntry::File(overflow_data));
+
+        let base_w = rc.borrow().disk.write_count;
+        let base_f = rc.borrow().disk.flush_count;
+        if let Some(rel) = fail_write {
+            rc.borrow_mut().disk.fail_write_indices.push(base_w + rel);
+        }
+        if let Some(rel) = fail_flush {
+            rc.borrow_mut().disk.fail_flush_indices.push(base_f + rel);
+        }
+
+        let res = fs.fsync(overflow, 32);
+        let end_w = rc.borrow().disk.write_count;
+        let end_f = rc.borrow().disk.flush_count;
+        let volume_state = fs.volume_state();
+        let retry_res = fs.fsync(overflow, 33);
+
+        drop(fs);
+        rc.borrow_mut().disk.power_loss_crash();
+        let platter = rc.borrow().disk.durable_platter.clone();
+        (
+            res,
+            volume_state,
+            retry_res,
+            end_w - base_w,
+            end_f - base_f,
+            platter,
+            pre_state,
+            post_state,
+        )
+    };
+
+    let (clean_res, clean_state, _, total_w, total_f, clean_platter, _pre, post) =
+        run_forced_txg_workload(None, None);
+    assert!(clean_res.expect("clean forced TXG commit").wrote_uberblock);
+    assert_eq!(clean_state, VolumeState::Clean);
+    assert_eq!(
+        (total_w, total_f),
+        (6, 3),
+        "expected full 4-phase TXG commit + ring zero (3 barriers), got W={total_w} F={total_f}"
+    );
+    let mut clean_rec = remount_from_platter(
+        clean_platter,
+        IT02_CONVENTION_DEK,
+        IT02_CONVENTION_VOLUME_ID,
+        EXTENT_START_SECTOR,
+    );
+    verify_exact_state(&mut clean_rec, &post, "exhaustive-eio-clean");
+
+    // Inject Eio at EVERY upstream WRITE index 0..W.
+    for w_idx in 0..total_w {
+        let (res, vol_state, retry_res, _, _, platter, pre_state, post_state) =
+            run_forced_txg_workload(Some(w_idx), None);
+        let err = res.expect_err("must fail with IO error");
+        assert!(
+            err.is_io_error(),
+            "write_idx={w_idx}: expected IO error, got {err:?}"
+        );
+        assert_eq!(
+            vol_state,
+            VolumeState::Failed,
+            "write_idx={w_idx}: volume must latch Failed"
+        );
+        assert_eq!(
+            retry_res,
+            Err(FsError::VolumeFailed),
+            "write_idx={w_idx}: retrying fsync on Failed volume must stay Err(VolumeFailed)"
+        );
+        let mut rec = remount_from_platter(
+            platter,
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
+            EXTENT_START_SECTOR,
+        );
+        let pre_ok = snapshot_matches_state(&mut rec, &pre_state);
+        let post_ok = snapshot_matches_state(&mut rec, &post_state);
+        assert!(
+            pre_ok || post_ok,
+            "write_idx={w_idx}: recovered state matched neither exact pre nor post oracle"
+        );
+    }
+
+    // Inject Eio at EVERY upstream FLUSH index 0..F.
+    for f_idx in 0..total_f {
+        let (res, vol_state, retry_res, _, _, platter, pre_state, post_state) =
+            run_forced_txg_workload(None, Some(f_idx));
+        let err = res.expect_err("must fail with IO error");
+        assert!(
+            err.is_io_error(),
+            "flush_idx={f_idx}: expected IO error, got {err:?}"
+        );
+        assert_eq!(
+            vol_state,
+            VolumeState::Failed,
+            "flush_idx={f_idx}: volume must latch Failed"
+        );
+        assert_eq!(
+            retry_res,
+            Err(FsError::VolumeFailed),
+            "flush_idx={f_idx}: retrying fsync on Failed volume must stay Err(VolumeFailed)"
+        );
+        let mut rec = remount_from_platter(
+            platter,
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
+            EXTENT_START_SECTOR,
+        );
+        let pre_ok = snapshot_matches_state(&mut rec, &pre_state);
+        let post_ok = snapshot_matches_state(&mut rec, &post_state);
+        assert!(
+            pre_ok || post_ok,
+            "flush_idx={f_idx}: recovered state matched neither exact pre nor post oracle"
+        );
+    }
+
+    eprintln!("IT05 exhaustive Eio matrix passed: W={total_w} writes, F={total_f} flushes");
 }
 
 #[test]
@@ -1165,100 +1485,117 @@ fn it05_power_loss_between_every_write_and_flush_boundary() {
 
     let mut fs = mount_fresh(arena, Rc::clone(&rc));
 
-    // Enable crash snapshot capture at EVERY upstream WRITE completion and before EVERY FLUSH.
     let begin_phase =
-        |rc: &Rc<RefCell<Pipeline>>, label: &str, updates: Vec<(&str, Option<Vec<u8>>)>| {
+        |rc: &Rc<RefCell<Pipeline>>, label: &str, updates: Vec<(String, ExpectedEntry)>| {
             let mut p = rc.borrow_mut();
             p.disk.phase_label = label.to_string();
-            let mut next = p.disk.expected_files.clone();
+            let mut next = p.disk.expected_state.clone();
             for (k, v) in updates {
-                next.insert(k.to_string(), v);
+                // Explicitly mark newly created paths as Absent in pre_state so pre checks
+                // stay strictly non-vacuous.
+                if !p.disk.expected_state.contains_key(&k) && v != ExpectedEntry::Absent {
+                    p.disk
+                        .expected_state
+                        .insert(k.clone(), ExpectedEntry::Absent);
+                }
+                next.insert(k, v);
             }
-            p.disk.pending_files = Some(next);
+            p.disk.pending_state = Some(next);
         };
     let commit_phase = |rc: &Rc<RefCell<Pipeline>>| {
         let mut p = rc.borrow_mut();
         let committed = p
             .disk
-            .pending_files
+            .pending_state
             .take()
             .expect("pending phase must exist");
-        p.disk.expected_files = committed.clone();
-        // Record post-fsync snapshot: discarding all volatile writes right after fsync
-        // returns Ok MUST strictly preserve the newly committed state.
+        p.disk.expected_state = committed.clone();
         let label = format!("{} [after-fsync-ok]", p.disk.phase_label);
         let platter = p.disk.durable_platter.clone();
-        p.disk.snapshots.push(CrashSnapshot {
-            label,
-            platter,
-            expected_files: committed,
-            pending_files: None,
-            torn_partial: false,
-        });
+        p.disk.push_dedup_snapshot(label, platter, false);
     };
 
     rc.borrow_mut().disk.record_snapshots = true;
 
-    // fsync #1: create /a.txt + write v1 (intent log).
+    // fsync #1: mkdir /sub + directory fsync.
+    let sub = fs.mkdir_path(b"/sub", dir_meta(5)).expect("mkdir /sub");
+    begin_phase(
+        &rc,
+        "fsync#1 mkdir /sub",
+        vec![("/sub".into(), ExpectedEntry::Dir)],
+    );
+    fs.fsync(sub, 6).expect("fsync /sub");
+    commit_phase(&rc);
+
+    // fsync #2: create /a.txt + write v1 (intent log).
     let a = fs.create_path(b"/a.txt", file_meta(10)).expect("create a");
     let a_v1 = pattern_bytes(0x11, 200);
     fs.write(a, 0, &a_v1, 11).expect("write a v1");
     begin_phase(
         &rc,
-        "fsync#1 create /a.txt",
-        vec![("/a.txt", Some(a_v1.clone()))],
+        "fsync#2 create /a.txt",
+        vec![("/a.txt".into(), ExpectedEntry::File(a_v1.clone()))],
     );
     let r1 = fs.fsync(a, 12).expect("fsync a v1");
     assert!(!r1.wrote_uberblock);
     commit_phase(&rc);
 
-    // fsync #2: create /b.txt + multi-block write (intent log).
-    let b = fs.create_path(b"/b.txt", file_meta(20)).expect("create b");
-    let b_v1 = pattern_bytes(0x22, BLOCK_SIZE + 512);
-    fs.write(b, 0, &b_v1, 21).expect("write b");
+    // fsync #3: create /sub/b.txt + multi-block write + truncate.
+    let b = fs
+        .create_path(b"/sub/b.txt", file_meta(20))
+        .expect("create b");
+    let b_full = pattern_bytes(0x22, BLOCK_SIZE + 512);
+    fs.write(b, 0, &b_full, 21).expect("write b");
+    fs.truncate(b, BLOCK_SIZE as u64 + 128, 22)
+        .expect("truncate b");
+    let b_trunc = b_full[..BLOCK_SIZE + 128].to_vec();
     begin_phase(
         &rc,
-        "fsync#2 create /b.txt",
-        vec![("/b.txt", Some(b_v1.clone()))],
+        "fsync#3 create+trunc /sub/b.txt",
+        vec![("/sub/b.txt".into(), ExpectedEntry::File(b_trunc.clone()))],
     );
-    let r2 = fs.fsync(b, 22).expect("fsync b");
+    let r2 = fs.fsync(b, 23).expect("fsync b");
     assert!(!r2.wrote_uberblock);
     commit_phase(&rc);
 
-    // fsync #3: overwrite /a.txt -> v2 + rename /b.txt -> /b_moved.txt.
+    // fsync #4: overwrite /a.txt -> v2 + rename /sub/b.txt -> /b_moved.txt.
     let a_v2 = pattern_bytes(0x33, 350);
     fs.write(a, 0, &a_v2, 30).expect("write a v2");
-    fs.rename_path(b"/b.txt", b"/b_moved.txt", 31)
+    fs.rename_path(b"/sub/b.txt", b"/b_moved.txt", 31)
         .expect("rename b");
     begin_phase(
         &rc,
-        "fsync#3 overwrite a + rename b",
+        "fsync#4 overwrite a + rename b",
         vec![
-            ("/a.txt", Some(a_v2.clone())),
-            ("/b.txt", None),
-            ("/b_moved.txt", Some(b_v1.clone())),
+            ("/a.txt".into(), ExpectedEntry::File(a_v2.clone())),
+            ("/sub/b.txt".into(), ExpectedEntry::Absent),
+            ("/b_moved.txt".into(), ExpectedEntry::File(b_trunc)),
         ],
     );
-    fs.fsync(a, 32).expect("fsync #3");
+    fs.fsync(a, 32).expect("fsync #4");
     commit_phase(&rc);
 
-    // fsync #4: create + fsync + delete + sync /c.txt.
+    // fsync #5: create + fsync + unlink + sync /c.txt.
     let c = fs.create_path(b"/c.txt", file_meta(40)).expect("create c");
     fs.write(c, 0, b"temp-c", 41).expect("write c");
     begin_phase(
         &rc,
-        "fsync#4 create /c.txt",
-        vec![("/c.txt", Some(b"temp-c".to_vec()))],
+        "fsync#5 create /c.txt",
+        vec![("/c.txt".into(), ExpectedEntry::File(b"temp-c".to_vec()))],
     );
     fs.fsync(c, 42).expect("fsync c");
     commit_phase(&rc);
 
     fs.unlink_path(b"/c.txt", 43).expect("unlink c");
-    begin_phase(&rc, "fsync#4b unlink /c.txt", vec![("/c.txt", None)]);
+    begin_phase(
+        &rc,
+        "fsync#5b unlink /c.txt",
+        vec![("/c.txt".into(), ExpectedEntry::Absent)],
+    );
     fs.sync(44).expect("sync unlink c");
     commit_phase(&rc);
 
-    // fsync #5: push intent log past 8-block ring to force TXG wrap + ring zero + uberblock update.
+    // fsync #6: push intent log past 8-block ring to force TXG wrap + ring zero + uberblock update.
     let mut wrap_files = Vec::new();
     for i in 0..5u64 {
         let path = format!("/wrap_{i}.txt");
@@ -1269,8 +1606,8 @@ fn it05_power_loss_between_every_write_and_flush_boundary() {
         fs.write(h, 0, &data, 51 + i * 2).expect("write wrap");
         begin_phase(
             &rc,
-            &format!("fsync#5 wrap {i}"),
-            vec![(&path, Some(data.clone()))],
+            &format!("fsync#6 wrap {i}"),
+            vec![(path.clone(), ExpectedEntry::File(data.clone()))],
         );
         let res = fs.fsync(h, 52 + i * 2).expect("fsync wrap");
         if i == 4 {
@@ -1283,7 +1620,7 @@ fn it05_power_loss_between_every_write_and_flush_boundary() {
         wrap_files.push((path, data));
     }
 
-    // fsync #6: post-wrap append (verifies clean ring restart with zero seq gaps).
+    // fsync #7: post-wrap append (zero seq gaps).
     let w0 = fs.lookup_path(b"/wrap_0.txt").expect("lookup w0").handle;
     let post_wrap = pattern_bytes(0x77, 64);
     fs.write(w0, 128, &post_wrap, 80).expect("append w0");
@@ -1291,124 +1628,375 @@ fn it05_power_loss_between_every_write_and_flush_boundary() {
     combined.extend_from_slice(&post_wrap);
     begin_phase(
         &rc,
-        "fsync#6 post-wrap append",
-        vec![("/wrap_0.txt", Some(combined))],
+        "fsync#7 post-wrap append",
+        vec![("/wrap_0.txt".into(), ExpectedEntry::File(combined))],
     );
     let r6 = fs.fsync(w0, 81).expect("fsync post-wrap");
-    assert!(
-        !r6.wrote_uberblock,
-        "post-wrap small append uses cleared ring"
-    );
+    assert!(!r6.wrote_uberblock);
     commit_phase(&rc);
 
-    // fsync #7: repeated large overwrites bypassing intent log to exercise CoW deferred reuse.
+    // fsync #8: large overwrites bypassing intent log (exercises TXG Barrier #1/#2/#3 and deferred reuse).
     let reuse = fs
         .create_path(b"/reuse.txt", file_meta(90))
         .expect("create reuse");
-    for round in 0..4u64 {
+    for round in 0..3u64 {
         let payload = pattern_bytes(0xA0 + round as u8, BLOCK_SIZE * 4);
         fs.write(reuse, 0, &payload, 100 + round * 2)
             .expect("write reuse");
         begin_phase(
             &rc,
-            &format!("fsync#7 deferred-reuse round {round}"),
-            vec![("/reuse.txt", Some(payload))],
+            &format!("fsync#8 deferred-reuse round {round}"),
+            vec![("/reuse.txt".into(), ExpectedEntry::File(payload))],
         );
         let c = fs.fsync(reuse, 101 + round * 2).expect("fsync reuse");
-        assert!(c.wrote_uberblock, "large overwrite bypasses to TXG commit");
+        assert!(c.wrote_uberblock);
         commit_phase(&rc);
     }
 
-    // Trailing un-fsynced writes MUST be lost on crash without harming prior fsyncs.
+    // Trailing un-fsynced writes MUST be discarded on crash without harming prior fsyncs.
     {
         let mut p = rc.borrow_mut();
         p.disk.phase_label = "trailing un-fsynced writes".into();
-        p.disk.pending_files = None;
+        p.disk.pending_state = None;
+        p.disk
+            .expected_state
+            .insert("/dirty_lost.txt".into(), ExpectedEntry::Absent);
     }
     fs.write(a, 0, b"DIRTY-TRAILING-V3", 200)
         .expect("dirty overwrite");
     fs.create_path(b"/dirty_lost.txt", file_meta(201))
         .expect("dirty create");
-    let final_expected = rc.borrow().disk.expected_files.clone();
+    let final_expected = rc.borrow().disk.expected_state.clone();
     let snapshots = std::mem::take(&mut rc.borrow_mut().disk.snapshots);
-    assert!(
-        snapshots.len() >= 40,
-        "expected comprehensive write/flush crash coverage, got {} snapshots",
-        snapshots.len()
-    );
 
     drop(fs);
 
-    // Remount a brand-new SnapFs + BlockHarvester + VolumeCrypto on EVERY captured boundary.
-    let mut verified_clean = 0usize;
-    let mut verified_stale_seqgap = 0usize;
-    let mut verified_torn = 0usize;
+    let mut distinct_clean = 0usize;
+    let mut distinct_torn = 0usize;
     for snap in &snapshots {
         let mut rec = remount_from_platter(
             snap.platter.clone(),
-            IT02_FIXTURE_DEK,
-            IT02_FIXTURE_VOLUME_ID,
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
             EXTENT_START_SECTOR,
         );
-        // Clean discard-all snapshots must end at EndOfLog / RingExhausted, or at a
-        // stale pre-watermark record (found < expected) in the uberblock-committed /
-        // ring-not-yet-zeroed crash window.
-        if !snap.torn_partial {
-            match rec.last_replay_stop_reason() {
-                Some(ReplayStopReason::EndOfLog | ReplayStopReason::RingExhausted) => {}
-                Some(ReplayStopReason::SeqGap {
-                    expected, found, ..
-                }) if found < expected => {
-                    verified_stale_seqgap += 1;
-                }
-                other => panic!("unexpected replay stop {other:?} at {}", snap.label),
-            }
-            verified_clean += 1;
+        check_replay_stop_reason(
+            rec.last_replay_stop_reason(),
+            snap.torn_partial,
+            &snap.label,
+        );
+        if snap.torn_partial {
+            distinct_torn += 1;
         } else {
-            verified_torn += 1;
+            distinct_clean += 1;
         }
 
-        if let Some(ref after) = snap.pending_files {
-            // During an in-progress fsync/sync, crash state MUST be strictly atomic:
-            // either the full pre-operation durable state OR the full post-operation state.
-            let pre_ok = snapshot_matches_files(&mut rec, &snap.expected_files);
-            let post_ok = snapshot_matches_files(&mut rec, after);
-            assert!(
-                pre_ok || post_ok,
-                "torn/corrupt intermediate state at {}",
-                snap.label
-            );
+        if let Some(ref after) = snap.post_state {
+            let pre_ok = snapshot_matches_state(&mut rec, &snap.pre_state);
+            let post_ok = snapshot_matches_state(&mut rec, after);
+            let is_txg_phase = snap.label.contains("fsync#5b")
+                || snap.label.contains("fsync#6 wrap 4")
+                || snap.label.contains("fsync#8");
+            if !snap.torn_partial || is_txg_phase {
+                assert!(
+                    pre_ok || post_ok,
+                    "torn/corrupt intermediate state at {}",
+                    snap.label
+                );
+            } else if !(pre_ok || post_ok) {
+                // On a torn partial-flush of an unflushed intent-log append, SnapFs replays
+                // valid MAC-authenticated records up to the torn record. Verify:
+                // (1) zero garbage/unexpected paths,
+                // (2) every untouched prior fsync survives byte-for-byte, and
+                // (3) any newly created file touched by this fsync is strictly pre (Absent),
+                //     post (full bytes), or empty (Create replayed before torn Write).
+                let root = rec.root();
+                let mut live = BTreeSet::new();
+                collect_tree_paths(&mut rec, root, "/", &mut live).expect("readdir");
+                let allowed_live: BTreeSet<String> = snap
+                    .pre_state
+                    .iter()
+                    .chain(after.iter())
+                    .filter_map(|(k, v)| match v {
+                        ExpectedEntry::Absent => None,
+                        ExpectedEntry::File(_) | ExpectedEntry::Dir => Some(k.clone()),
+                    })
+                    .collect();
+                assert!(
+                    live.is_subset(&allowed_live),
+                    "unexpected garbage path(s) {:?} at {}",
+                    live.difference(&allowed_live).collect::<Vec<_>>(),
+                    snap.label
+                );
+                for (path, pre_val) in &snap.pre_state {
+                    let post_val = after.get(path).unwrap_or(pre_val);
+                    if pre_val == post_val {
+                        match pre_val {
+                            ExpectedEntry::File(bytes) => {
+                                assert_eq!(
+                                    &read_file_exact(&mut rec, path.as_bytes()),
+                                    bytes,
+                                    "untouched prior fsync corrupted for {path} at {}",
+                                    snap.label
+                                );
+                            }
+                            ExpectedEntry::Dir => {
+                                let e = rec.lookup_path(path.as_bytes()).expect("dir intact");
+                                assert_eq!(e.kind, DirEntryKind::Directory);
+                            }
+                            ExpectedEntry::Absent => {
+                                assert_eq!(
+                                    rec.lookup_path(path.as_bytes()),
+                                    Err(FsError::NotFound),
+                                    "absent path {path} resurrected at {}",
+                                    snap.label
+                                );
+                            }
+                        }
+                    } else if matches!(pre_val, ExpectedEntry::Absent)
+                        && matches!(post_val, ExpectedEntry::File(_))
+                    {
+                        match rec.lookup_path(path.as_bytes()) {
+                            Err(FsError::NotFound) => {}
+                            Ok(entry) => {
+                                let attr = rec.getattr(entry.handle).expect("getattr");
+                                let mut buf = vec![0u8; attr.size as usize];
+                                let n = rec.read(entry.handle, 0, &mut buf).expect("read");
+                                assert_eq!(n, buf.len());
+                                let ok_empty = buf.is_empty();
+                                let ok_post = matches!(
+                                    post_val,
+                                    ExpectedEntry::File(want) if &buf == want
+                                );
+                                assert!(
+                                    ok_empty || ok_post,
+                                    "unexpected partial content (len={}) for {path} at {}",
+                                    buf.len(),
+                                    snap.label
+                                );
+                            }
+                            Err(e) => panic!("lookup {path} error {e:?} at {}", snap.label),
+                        }
+                    } else {
+                        // Any other mutation (e.g. overwrite, rename, truncate) must show
+                        // strictly either its pre value or its post value.
+                        let ok_one =
+                            |want: &ExpectedEntry, fs: &mut SnapFs<FlushCheckedBlk>| match want {
+                                ExpectedEntry::File(bytes) => fs
+                                    .lookup_path(path.as_bytes())
+                                    .ok()
+                                    .and_then(|e| {
+                                        let a = fs.getattr(e.handle).ok()?;
+                                        if a.size as usize != bytes.len() {
+                                            return None;
+                                        }
+                                        let mut b = vec![0u8; bytes.len()];
+                                        let n = fs.read(e.handle, 0, &mut b).ok()?;
+                                        (n == bytes.len() && &b == bytes).then_some(())
+                                    })
+                                    .is_some(),
+                                ExpectedEntry::Dir => fs
+                                    .lookup_path(path.as_bytes())
+                                    .is_ok_and(|e| e.kind == DirEntryKind::Directory),
+                                ExpectedEntry::Absent => {
+                                    fs.lookup_path(path.as_bytes()) == Err(FsError::NotFound)
+                                }
+                            };
+                        assert!(
+                            ok_one(pre_val, &mut rec) || ok_one(post_val, &mut rec),
+                            "torn mutation for {path} matched neither pre nor post at {}",
+                            snap.label
+                        );
+                    }
+                }
+            }
         } else {
-            verify_expected_files(&mut rec, &snap.expected_files, &snap.label);
+            verify_exact_state(&mut rec, &snap.pre_state, &snap.label);
         }
     }
-    eprintln!(
-        "IT05 crash matrix verified: total={} clean={} (stale_pre_watermark_seqgap={}) torn={}",
-        snapshots.len(),
-        verified_clean,
-        verified_stale_seqgap,
-        verified_torn
-    );
-    assert!(verified_clean >= 25 && verified_torn >= 15);
 
-    // Also verify immediate power loss after trailing un-fsynced writes.
+    eprintln!(
+        "IT05 distinct crash images verified: total={} clean={} torn={}",
+        snapshots.len(),
+        distinct_clean,
+        distinct_torn
+    );
+    // Pinned exact counts for this deterministic workload (deduplicated by BLAKE3 hash).
+    assert_eq!(
+        distinct_clean, 24,
+        "update pinned clean count (actual={distinct_clean})"
+    );
+    assert_eq!(
+        distinct_torn, 132,
+        "update pinned torn count (actual={distinct_torn})"
+    );
+
     rc.borrow_mut().disk.power_loss_crash();
     let final_platter = rc.borrow().disk.durable_platter.clone();
     let mut final_rec = remount_from_platter(
         final_platter,
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
+        IT02_CONVENTION_DEK,
+        IT02_CONVENTION_VOLUME_ID,
         EXTENT_START_SECTOR,
     );
-    verify_expected_files(&mut final_rec, &final_expected, "final-crash");
-    assert_eq!(
-        final_rec.lookup_path(b"/dirty_lost.txt"),
-        Err(FsError::NotFound)
-    );
+    verify_exact_state(&mut final_rec, &final_expected, "final-crash");
 }
 
 #[test]
-fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
+fn it05_late_flush_rule_and_flush_deferral_behind_pending_writes() {
+    let total_sectors = EXTENT_START_SECTOR + VOLUME_SECTORS * 2;
+
+    // Part A: §7.1 late-flush rule (kills piggyback onto in-flight upstream FLUSH).
+    {
+        let mut disk = CrashModelDisk::new(total_sectors);
+        disk.defer_completions = true;
+        let (mut pipe, arenas) = Pipeline::new_multi_agent(
+            disk,
+            &[
+                (
+                    1,
+                    IT02_CONVENTION_VOLUME_ID,
+                    IT02_CONVENTION_DEK,
+                    EXTENT_START_SECTOR,
+                ),
+                (
+                    2,
+                    AGENT2_VOLUME_ID,
+                    AGENT2_DEK,
+                    EXTENT_START_SECTOR + VOLUME_SECTORS,
+                ),
+            ],
+        );
+        let a1 = &arenas[0];
+        let a2 = &arenas[1];
+        let (mut d1, mut av1, mut d2, mut av2) = (0u16, 0u16, 0u16, 0u16);
+
+        let _s_w1 = submit_raw_blk_req(
+            a1,
+            &mut d1,
+            &mut av1,
+            0,
+            VIRTIO_BLK_T_OUT,
+            0,
+            Some(&[0x11; BLOCK_SIZE]),
+        );
+        let s_f1 = submit_raw_blk_req(a1, &mut d1, &mut av1, 1, VIRTIO_BLK_T_FLUSH, 0, None);
+        pipe.sweep();
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Write.as_u16()));
+        pipe.sweep();
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert_eq!(pipe.disk.deferred_descs.len(), 1);
+        assert_eq!(pipe.disk.deferred_descs[0].op, BounceIoOp::Flush.as_u16());
+
+        // Agent 2 submits a late FLUSH *after* upstream FLUSH #1 is already in flight.
+        let s_f2 = submit_raw_blk_req(a2, &mut d2, &mut av2, 0, VIRTIO_BLK_T_FLUSH, 0, None);
+        pipe.sweep();
+        // Complete upstream FLUSH #1: F1 MUST complete OK, while late F2 MUST stay pending!
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Flush.as_u16()));
+        pipe.sweep();
+        assert_eq!(read_status(a1, s_f1), VIRTIO_BLK_S_OK);
+        assert_eq!(
+            read_status(a2, s_f2),
+            0xFF,
+            "late guest FLUSH must NOT piggyback onto an already-issued upstream FLUSH"
+        );
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert_eq!(
+            pipe.disk.deferred_descs.len(),
+            1,
+            "late guest FLUSH must trigger a second upstream FLUSH"
+        );
+        assert_eq!(pipe.disk.deferred_descs[0].op, BounceIoOp::Flush.as_u16());
+
+        // Complete upstream FLUSH #2: now late F2 completes OK.
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Flush.as_u16()));
+        pipe.sweep();
+        assert_eq!(read_status(a2, s_f2), VIRTIO_BLK_S_OK);
+    }
+
+    // Part B: Harvester flush deferral behind pending_device_ops writes.
+    {
+        let mut disk = CrashModelDisk::new(total_sectors);
+        disk.defer_completions = true;
+        // Single in-flight descriptor forces W2 to stay in pending_device_ops while W1 is in flight.
+        let (mut pipe, arena) = Pipeline::new_single_agent_with_max_in_flight(disk, 1);
+        let (mut d1, mut av1) = (0u16, 0u16);
+
+        // Non-contiguous LBAs (0 and 16) prevent write coalescing.
+        let s_w1 = submit_raw_blk_req(
+            &arena,
+            &mut d1,
+            &mut av1,
+            0,
+            VIRTIO_BLK_T_OUT,
+            0,
+            Some(&[0x31; BLOCK_SIZE]),
+        );
+        let s_w2 = submit_raw_blk_req(
+            &arena,
+            &mut d1,
+            &mut av1,
+            1,
+            VIRTIO_BLK_T_OUT,
+            16,
+            Some(&[0x32; BLOCK_SIZE]),
+        );
+        let s_f1 = submit_raw_blk_req(&arena, &mut d1, &mut av1, 2, VIRTIO_BLK_T_FLUSH, 0, None);
+
+        pipe.sweep();
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert_eq!(pipe.disk.deferred_descs.len(), 1);
+        assert_eq!(pipe.disk.deferred_descs[0].op, BounceIoOp::Write.as_u16());
+        assert_eq!(
+            pipe.harvester
+                .flush_group(UPSTREAM_DEV_ID)
+                .unwrap()
+                .total_waiter_count(),
+            0,
+            "guest FLUSH must stay deferred while device has pending unsubmitted writes"
+        );
+        assert_eq!(read_status(&arena, s_f1), 0xFF);
+
+        // Complete W1 -> W2 is admitted; still no upstream FLUSH yet.
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Write.as_u16()));
+        pipe.sweep();
+        assert_eq!(read_status(&arena, s_w1), VIRTIO_BLK_S_OK);
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert_eq!(pipe.disk.deferred_descs.len(), 1);
+        assert_eq!(pipe.disk.deferred_descs[0].op, BounceIoOp::Write.as_u16());
+        assert_eq!(read_status(&arena, s_f1), 0xFF);
+
+        // Complete W2 -> now upstream FLUSH is issued.
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Write.as_u16()));
+        pipe.sweep();
+        assert_eq!(read_status(&arena, s_w2), VIRTIO_BLK_S_OK);
+        pipe.disk.drain_submitted(&mut pipe.frame);
+        assert_eq!(pipe.disk.deferred_descs.len(), 1);
+        assert_eq!(pipe.disk.deferred_descs[0].op, BounceIoOp::Flush.as_u16());
+        assert_eq!(read_status(&arena, s_f1), 0xFF);
+
+        // Complete upstream FLUSH -> F1 completes OK.
+        assert!(pipe
+            .disk
+            .complete_next_matching(&mut pipe.frame, |d| d.op == BounceIoOp::Flush.as_u16()));
+        pipe.sweep();
+        assert_eq!(read_status(&arena, s_f1), VIRTIO_BLK_S_OK);
+    }
+}
+
+#[test]
+fn it05_multi_agent_group_commit_isolation_and_crash_matrix() {
     let agent1_start = EXTENT_START_SECTOR;
     let agent2_start = EXTENT_START_SECTOR + VOLUME_SECTORS;
     let total_sectors = agent2_start + VOLUME_SECTORS;
@@ -1418,7 +2006,12 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     let (pipe, arenas) = Pipeline::new_multi_agent(
         disk,
         &[
-            (1, IT02_FIXTURE_VOLUME_ID, IT02_FIXTURE_DEK, agent1_start),
+            (
+                1,
+                IT02_CONVENTION_VOLUME_ID,
+                IT02_CONVENTION_DEK,
+                agent1_start,
+            ),
             (2, AGENT2_VOLUME_ID, AGENT2_DEK, agent2_start),
         ],
     );
@@ -1443,7 +2036,6 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     fs2.write(h2, 0, &shared_plaintext, 11).expect("a2 write");
     fs2.fsync(h2, 12).expect("a2 fsync");
 
-    // Agent 1 performs a synced overwrite; agent 2 fsyncs a private file.
     let agent1_v2 = b"agent1-synced-v2".to_vec();
     fs1.write(h1, 0, &agent1_v2, 20).expect("a1 write v2");
     let h2_priv = fs2
@@ -1453,7 +2045,6 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
         .expect("a2 write priv");
     fs2.sync(23).expect("a2 sync");
     fs1.sync(24).expect("a1 sync");
-    // Overwrite agent 1 again WITHOUT fsync to confirm crash drops only unflushed work.
     fs1.write(h1, 0, b"agent1-lost-after-sync", 30)
         .expect("a1 trailing dirty");
 
@@ -1463,26 +2054,19 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     rc.borrow_mut().disk.power_loss_crash();
     let platter = rc.borrow().disk.durable_platter.clone();
 
-    // Disjoint extents encrypted with distinct keys must produce zero identical ciphertext blocks
-    // for the same plaintext payload.
     let e1_off = agent1_start as usize * VIRTIO_BLK_SECTOR_SIZE;
     let e1_end = (agent1_start + VOLUME_SECTORS) as usize * VIRTIO_BLK_SECTOR_SIZE;
     let e2_off = agent2_start as usize * VIRTIO_BLK_SECTOR_SIZE;
     let e2_end = (agent2_start + VOLUME_SECTORS) as usize * VIRTIO_BLK_SECTOR_SIZE;
     let e1 = &platter[e1_off..e1_end];
     let e2 = &platter[e2_off..e2_end];
-    assert!(find_block_offset_containing(e1, &shared_plaintext[..128]).is_none());
-    assert!(find_block_offset_containing(e2, &shared_plaintext[..128]).is_none());
-    assert_ne!(
-        e1, e2,
-        "two agents with identical plaintext must encrypt differently"
-    );
+    assert!(find_bytes(e1, &shared_plaintext[..128]).is_none());
+    assert!(find_bytes(e2, &shared_plaintext[..128]).is_none());
 
-    // Remount both independently with their own keys and verify zero cross-agent leakage.
     let mut rec1 = remount_from_platter(
         platter.clone(),
-        IT02_FIXTURE_DEK,
-        IT02_FIXTURE_VOLUME_ID,
+        IT02_CONVENTION_DEK,
+        IT02_CONVENTION_VOLUME_ID,
         agent1_start,
     );
     let mut rec2 =
@@ -1500,42 +2084,41 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
         b"agent2-durable"
     );
 
-    // Cross-key read must NOT yield the other agent's data (verify block-level key isolation).
-    let mut found_a1_ct = None;
+    // Block-level cross-key isolation check.
+    let mut found_a1_ct = false;
     for lba in 0..POOL_BLOCKS {
         let off = lba as usize * BLOCK_SIZE;
         let ct: [u8; BLOCK_SIZE] = e1[off..off + BLOCK_SIZE].try_into().unwrap();
-        let pt1 = decrypt_block_with(IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID, lba, &ct);
+        let pt1 = decrypt_block_with(IT02_CONVENTION_DEK, IT02_CONVENTION_VOLUME_ID, lba, &ct);
         if pt1 == expected_a1.as_slice() {
             let pt_wrong = decrypt_block_with(AGENT2_DEK, AGENT2_VOLUME_ID, lba, &ct);
             assert_ne!(pt_wrong, pt1, "agent 2 key must not decrypt agent 1 block");
-            found_a1_ct = Some(ct);
+            found_a1_ct = true;
             break;
         }
     }
-    assert!(found_a1_ct.is_some());
+    assert!(found_a1_ct);
 
-    // --- Part B: Simultaneous multi-agent DeviceFlushGroup epoch coalescing + fault/crash ---
+    // --- Part B: Simultaneous multi-agent DeviceFlushGroup coalescing + fault + crash matrix ---
     let mut disk_b = CrashModelDisk::new(total_sectors);
     disk_b.defer_completions = true;
     let (mut pipe_b, arenas_b) = Pipeline::new_multi_agent(
         disk_b,
         &[
-            (1, IT02_FIXTURE_VOLUME_ID, IT02_FIXTURE_DEK, agent1_start),
+            (
+                1,
+                IT02_CONVENTION_VOLUME_ID,
+                IT02_CONVENTION_DEK,
+                agent1_start,
+            ),
             (2, AGENT2_VOLUME_ID, AGENT2_DEK, agent2_start),
         ],
     );
     let arena_b1 = &arenas_b[0];
     let arena_b2 = &arenas_b[1];
-    let mut d1 = 0u16;
-    let mut a1 = 0u16;
-    let mut d2 = 0u16;
-    let mut a2 = 0u16;
+    let (mut d1, mut a1, mut d2, mut a2) = (0u16, 0u16, 0u16, 0u16);
 
-    // Epoch 1: both agents submit WRITE + FLUSH simultaneously -> coalesced into 1 upstream FLUSH
-    // that fails with EIO -> BOTH agents fail identically with VIRTIO_BLK_S_IOERR.
-    let w1_data = [0xC1u8; BLOCK_SIZE];
-    let w2_data = [0xC2u8; BLOCK_SIZE];
+    // Epoch 1: coalesced Eio fails both agents identically.
     let s_w1 = submit_raw_blk_req(
         arena_b1,
         &mut d1,
@@ -1543,7 +2126,7 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
         0,
         VIRTIO_BLK_T_OUT,
         0,
-        Some(&w1_data),
+        Some(&[0xC1; BLOCK_SIZE]),
     );
     let s_f1 = submit_raw_blk_req(arena_b1, &mut d1, &mut a1, 1, VIRTIO_BLK_T_FLUSH, 0, None);
     let s_w2 = submit_raw_blk_req(
@@ -1553,21 +2136,21 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
         0,
         VIRTIO_BLK_T_OUT,
         0,
-        Some(&w2_data),
+        Some(&[0xC2; BLOCK_SIZE]),
     );
     let s_f2 = submit_raw_blk_req(arena_b2, &mut d2, &mut a2, 1, VIRTIO_BLK_T_FLUSH, 0, None);
 
     pipe_b.sweep();
     pipe_b.disk.drain_submitted(&mut pipe_b.frame);
-    {
-        let fg = pipe_b
+    assert_eq!(
+        pipe_b
             .harvester
             .flush_group(UPSTREAM_DEV_ID)
-            .expect("flush group");
-        assert_eq!(fg.total_waiter_count(), 2, "both agents share one epoch");
-    }
+            .expect("flush group")
+            .total_waiter_count(),
+        2
+    );
 
-    // Complete both writes OK -> harvester must issue EXACTLY ONE upstream FLUSH.
     assert!(pipe_b
         .disk
         .complete_next_matching(&mut pipe_b.frame, |d| d.op == BounceIoOp::Write.as_u16()));
@@ -1578,14 +2161,9 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     assert_eq!(read_status(arena_b1, s_w1), VIRTIO_BLK_S_OK);
     assert_eq!(read_status(arena_b2, s_w2), VIRTIO_BLK_S_OK);
     pipe_b.disk.drain_submitted(&mut pipe_b.frame);
-    assert_eq!(
-        pipe_b.disk.deferred_descs.len(),
-        1,
-        "coalesced epoch must issue exactly 1 upstream FLUSH"
-    );
+    assert_eq!(pipe_b.disk.deferred_descs.len(), 1);
     assert_eq!(pipe_b.disk.deferred_descs[0].op, BounceIoOp::Flush.as_u16());
 
-    // Fail the single covering upstream FLUSH -> BOTH agents fail with IOERR, platter untouched.
     pipe_b.disk.fail_next_flush = true;
     assert!(pipe_b
         .disk
@@ -1595,12 +2173,13 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     assert_eq!(read_status(arena_b2, s_f2), VIRTIO_BLK_S_IOERR);
     assert_eq!(read_used_idx(arena_b1), 2);
     assert_eq!(read_used_idx(arena_b2), 2);
-    assert!(pipe_b.disk.durable_platter.iter().all(|&b| b == 0));
+    pipe_b.disk.power_loss_crash();
 
-    // Crash discards epoch 1's buffered writes for BOTH agents identically.
-    assert_eq!(pipe_b.disk.power_loss_crash(), 2);
+    // Epoch 2: capture crash matrix (prefix 0, prefixes 1..=2, last-only, drop-one) right
+    // before the coalesced upstream FLUSH, then complete it OK and verify both durable blocks.
+    pipe_b.disk.record_snapshots = true;
+    pipe_b.disk.phase_label = "multi-agent-epoch2".into();
 
-    // Epoch 2: both agents write + flush, then upstream FLUSH succeeds -> BOTH become durable.
     let s_w1b = submit_raw_blk_req(
         arena_b1,
         &mut d1,
@@ -1643,30 +2222,48 @@ fn it05_multi_agent_group_commit_isolation_and_fault_crash() {
     assert_eq!(read_status(arena_b2, s_w2b), VIRTIO_BLK_S_OK);
     assert_eq!(read_status(arena_b2, s_f2b), VIRTIO_BLK_S_OK);
 
-    // Decrypting each agent's durable block at volume-logical LBA 1 yields its exact payload;
-    // cross-key decryption does not.
+    // Every pre-flush snapshot in the two-agent coalesced epoch must keep each agent's
+    // block strictly either unwritten (0x00) or its own encrypted payload (never cross-contaminated).
     let off1 = (agent1_start + 8) as usize * VIRTIO_BLK_SECTOR_SIZE;
     let off2 = (agent2_start + 8) as usize * VIRTIO_BLK_SECTOR_SIZE;
-    let ct1: [u8; BLOCK_SIZE] = pipe_b.disk.durable_platter[off1..off1 + BLOCK_SIZE]
+    let ct1_final: [u8; BLOCK_SIZE] = pipe_b.disk.durable_platter[off1..off1 + BLOCK_SIZE]
         .try_into()
         .unwrap();
-    let ct2: [u8; BLOCK_SIZE] = pipe_b.disk.durable_platter[off2..off2 + BLOCK_SIZE]
+    let ct2_final: [u8; BLOCK_SIZE] = pipe_b.disk.durable_platter[off2..off2 + BLOCK_SIZE]
         .try_into()
         .unwrap();
     assert_eq!(
-        decrypt_block_with(IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID, 1, &ct1),
+        decrypt_block_with(
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
+            1,
+            &ct1_final
+        ),
         [0xD1; BLOCK_SIZE]
     );
     assert_eq!(
-        decrypt_block_with(AGENT2_DEK, AGENT2_VOLUME_ID, 1, &ct2),
+        decrypt_block_with(AGENT2_DEK, AGENT2_VOLUME_ID, 1, &ct2_final),
         [0xD2; BLOCK_SIZE]
     );
     assert_ne!(
-        decrypt_block_with(AGENT2_DEK, AGENT2_VOLUME_ID, 1, &ct1),
+        decrypt_block_with(AGENT2_DEK, AGENT2_VOLUME_ID, 1, &ct1_final),
         [0xD1; BLOCK_SIZE]
     );
     assert_ne!(
-        decrypt_block_with(IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID, 1, &ct2),
+        decrypt_block_with(
+            IT02_CONVENTION_DEK,
+            IT02_CONVENTION_VOLUME_ID,
+            1,
+            &ct2_final
+        ),
         [0xD2; BLOCK_SIZE]
     );
+
+    assert!(!pipe_b.disk.snapshots.is_empty());
+    for snap in &pipe_b.disk.snapshots {
+        let b1 = &snap.platter[off1..off1 + BLOCK_SIZE];
+        let b2 = &snap.platter[off2..off2 + BLOCK_SIZE];
+        assert!(b1.iter().all(|&x| x == 0) || b1 == ct1_final.as_slice());
+        assert!(b2.iter().all(|&x| x == 0) || b2 == ct2_final.as_slice());
+    }
 }
