@@ -13,8 +13,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use net_core::{
-    NetTokenTransport, PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketAddrV4, SocketError,
-    SocketHandleId, SocketOps, SocketOption, SocketOptionValue, SocketReadiness, SocketStack,
+    L3Config, NetTokenTransport, PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketAddrV4,
+    SocketError, SocketHandleId, SocketOps, SocketOption, SocketOptionValue, SocketReadiness,
+    SocketStack, SocketTableConfig,
 };
 
 pub use net_core::{
@@ -28,6 +29,7 @@ use crate::epoll::EpollSource;
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
 use crate::scheduler::Scheduler;
+use crate::task::TaskId;
 use crate::wait_queue::{
     NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook, WaitQueue, WaitQueueId,
     WaitQueueIdAlloc, WaitQueueKind, WakeSummary, WatcherId,
@@ -60,6 +62,41 @@ pub const MAX_SOCKET_IO_BYTES: usize = 65_536;
 pub const MAX_LISTEN_BACKLOG_ARG: usize = 1_024;
 /// Maximum `iovec` entries allowed in `sendmsg`/`recvmsg` (matching `UIO_MAXIOV`).
 pub const MAX_MSG_IOV: usize = 1_024;
+
+/// Maximum simultaneously open user sockets in `agent-kernel`'s 4 MiB heap budget.
+pub const AGENT_MAX_SOCKETS: usize = 32;
+/// Maximum extra TCP listener backlog slots in `agent-kernel`'s 4 MiB heap budget.
+pub const AGENT_MAX_EXTRA_LISTENER_SLOTS: usize = 32;
+/// Maximum per-listener TCP backlog in `agent-kernel`.
+pub const AGENT_MAX_LISTEN_BACKLOG: usize = 16;
+/// Per-socket TCP receive/transmit ring buffer size in `agent-kernel` (8 KiB each = 16 KiB/socket).
+pub const AGENT_TCP_BUF_BYTES: usize = 8 * 1024;
+/// Per-socket UDP receive/transmit payload ring buffer size in `agent-kernel` (8 KiB each).
+pub const AGENT_UDP_BUF_BYTES: usize = 8 * 1024;
+/// Worst-case socket ring-buffer budget inside `ostd-hv`'s 4 MiB `DEFAULT_AGENT_HEAP_SIZE`.
+pub const AGENT_SOCKET_RING_BUDGET_BYTES: usize = 1024 * 1024;
+
+const _: () = {
+    let max_backing = AGENT_MAX_SOCKETS + AGENT_MAX_EXTRA_LISTENER_SLOTS;
+    assert!(max_backing * (AGENT_TCP_BUF_BYTES * 2) <= AGENT_SOCKET_RING_BUDGET_BYTES);
+    assert!(max_backing * (AGENT_UDP_BUF_BYTES * 2) <= AGENT_SOCKET_RING_BUDGET_BYTES);
+};
+
+/// Returns a [`SocketTableConfig`] sized to fit comfortably within `agent-kernel`'s 4 MiB
+/// `DEFAULT_AGENT_HEAP_SIZE` (worst-case `(32 + 32) * 16 KiB = 1 MiB` ring buffers).
+pub const fn agent_socket_table_config(l3_cfg: &L3Config) -> SocketTableConfig {
+    let base = SocketTableConfig::from_l3_config(l3_cfg);
+    SocketTableConfig {
+        max_sockets: AGENT_MAX_SOCKETS,
+        max_listen_backlog: AGENT_MAX_LISTEN_BACKLOG,
+        max_extra_listener_slots: AGENT_MAX_EXTRA_LISTENER_SLOTS,
+        tcp_rx_buf_bytes: AGENT_TCP_BUF_BYTES,
+        tcp_tx_buf_bytes: AGENT_TCP_BUF_BYTES,
+        udp_rx_buf_bytes: AGENT_UDP_BUF_BYTES,
+        udp_tx_buf_bytes: AGENT_UDP_BUF_BYTES,
+        ..base
+    }
+}
 
 /// Mask of valid `accept4(2)` flags.
 pub const ACCEPT4_VALID_FLAGS: u32 = (SOCK_NONBLOCK | SOCK_CLOEXEC) as u32;
@@ -538,6 +575,14 @@ impl<S: SocketOps> SocketTable<S> {
         Ok(self.entries.get(&id).ok_or(Errno::EBADF)?.connecting)
     }
 
+    /// Removes `tid` from every socket wait queue (used on `EINTR` or cancellation so stale
+    /// registrations cannot spuriously wake a task sleeping elsewhere).
+    pub fn remove_waiter(&mut self, tid: TaskId) {
+        for entry in self.entries.values_mut() {
+            entry.wait_queue.remove_waiter(tid);
+        }
+    }
+
     /// Looks up `(ObjectId, OpenFlags)` for socket descriptor `fd` (`EBADF` / `ENOTSOCK`).
     pub fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
@@ -782,6 +827,9 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<SocketOpOutcome<(i32, SocketAddrV4)>, Errno> {
         let (ofd_flags, fd_flags) = parse_accept4_flags(flags)?;
         let (obj_id, listen_flags) = self.lookup_fd(fds, fd)?;
+        if !fds.has_free_slot() {
+            return Err(Errno::EMFILE);
+        }
         let nonblock = listen_flags.contains(OpenFlags::NONBLOCK);
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         match self.ops.accept(handle) {
@@ -910,6 +958,10 @@ impl<S: SocketOps> SocketTable<S> {
     }
 
     /// Implements Linux `sendto(fd, data, msg_flags, dest)` with optional blocking wait.
+    ///
+    /// For blocking TCP sockets, this returns a partial byte count (`> 0`) if the socket's
+    /// transmit ring fills after accepting a prefix of `data` (matching `pipe` writes); callers
+    /// loop on short writes if full delivery is required.
     pub fn sys_sendto_for_task(
         &mut self,
         fds: &FDTable,
@@ -1020,9 +1072,45 @@ impl<S: SocketOps> SocketTable<S> {
 
     /// Implements Linux `shutdown(fd, how)`.
     pub fn sys_shutdown(&mut self, fds: &FDTable, fd: i32, how: i32) -> Result<(), Errno> {
-        let handle = self.handle_for_fd(fds, fd)?;
+        let mut noop = NoopReadinessHook;
+        self.sys_shutdown_with_hook(fds, fd, how, None, &mut noop)
+    }
+
+    /// Implements Linux `shutdown(fd, how)`, waking blocked readers/writers and notifying `epoll`
+    /// watchers on half- or full-duplex shutdown.
+    pub fn sys_shutdown_with_hook<H: ReadinessHook + ?Sized>(
+        &mut self,
+        fds: &FDTable,
+        fd: i32,
+        how: i32,
+        sched: Option<&mut Scheduler>,
+        hook: &mut H,
+    ) -> Result<(), Errno> {
+        let (obj_id, _) = self.lookup_fd(fds, fd)?;
+        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let shut_how = ShutdownHow::from_linux(how).ok_or(Errno::EINVAL)?;
-        self.ops.shutdown(handle, shut_how).map_err(Errno::from)
+        self.ops.shutdown(handle, shut_how).map_err(Errno::from)?;
+        let mut wake_events = self
+            .ops
+            .poll_readiness(handle)
+            .map(|r| PollEvents::from_bits_truncate(r.bits()))
+            .unwrap_or(PollEvents::EMPTY);
+        match shut_how {
+            ShutdownHow::Read => wake_events.insert(PollEvents::READABLE | PollEvents::RDHUP),
+            ShutdownHow::Write => wake_events.insert(PollEvents::WRITABLE),
+            ShutdownHow::ReadWrite => {
+                wake_events.insert(PollEvents::READABLE | PollEvents::WRITABLE | PollEvents::HUP);
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(&obj_id) {
+            entry.last_readiness = wake_events;
+            if let Some(sched) = sched {
+                let _ = entry.wait_queue.notify_with_hook(sched, wake_events, hook);
+            } else {
+                hook.on_ready(entry.queue_id, wake_events);
+            }
+        }
+        Ok(())
     }
 
     /// Implements Linux `getsockname(fd)`.

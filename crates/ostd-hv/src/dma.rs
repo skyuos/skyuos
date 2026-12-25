@@ -1060,4 +1060,100 @@ mod tests {
         // Zero-length probe at exact exclusive end is allowed on user_dma.
         assert_eq!(user_dma.read_bytes(VIRTIO_BLK_RING.end(), &mut []), Ok(()));
     }
+
+    #[test]
+    fn into_blk_net_split_enforces_strict_byte_disjointness() {
+        use hv_abi::{CONSOLE_RING, MMU_BATCH_STAGING};
+
+        let mut buf = vec![0u32; STATIC_DMA_ARENA_SIZE / 4];
+        let full = unsafe {
+            OstdDmaRegion::from_raw_parts(buf.as_mut_ptr().cast::<u8>(), STATIC_DMA_ARENA_SIZE)
+        }
+        .unwrap();
+        let (user_dma, blk_dma, net_dma) = full.into_blk_net_split();
+        let mut r = [0u8; 4];
+        let mut one = [0u8; 1];
+
+        // OstdNetDmaRegion permits all four VIRTIO_NET_{RX,TX}_{RING,DATA} regions.
+        for reg in [
+            VIRTIO_NET_RX_RING,
+            VIRTIO_NET_TX_RING,
+            VIRTIO_NET_RX_DATA,
+            VIRTIO_NET_TX_DATA,
+        ] {
+            net_dma.write_bytes(reg.offset, b"net!").unwrap();
+            net_dma.read_bytes(reg.offset, &mut r).unwrap();
+            assert_eq!(&r, b"net!");
+            // Exact last byte permitted.
+            net_dma.write_bytes(reg.end() - 1, &[0x5A]).unwrap();
+            net_dma.read_bytes(reg.end() - 1, &mut one).unwrap();
+            assert_eq!(one, [0x5A]);
+            // Crossing boundaries rejected.
+            assert_eq!(
+                net_dma.read_bytes(reg.offset - 2, &mut r),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                net_dma.read_bytes(reg.end() - 2, &mut r),
+                Err(FrameError::OutOfBounds)
+            );
+            // User and blk handles strictly reject every net region (including 0-len interior probes).
+            assert_eq!(
+                user_dma.read_bytes(reg.offset, &mut r),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                user_dma.write_bytes(reg.end() - 1, &[1]),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                user_dma.read_bytes(reg.offset, &mut []),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                blk_dma.read_bytes(reg.offset, &mut r),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                blk_dma.write_bytes(reg.end() - 1, &[1]),
+                Err(FrameError::OutOfBounds)
+            );
+        }
+
+        // Net region strictly rejects user/control and virtio-blk regions.
+        for reg in [
+            CONSOLE_RING,
+            SNAP_CTRL_G2P_RING,
+            MMU_BATCH_STAGING,
+            VIRTIO_BLK_RING,
+            VIRTIO_BLK_DATA,
+        ] {
+            assert_eq!(
+                net_dma.read_bytes(reg.offset, &mut one),
+                Err(FrameError::OutOfBounds)
+            );
+            assert_eq!(
+                net_dma.write_bytes(reg.offset, &[0xAA]),
+                Err(FrameError::OutOfBounds)
+            );
+        }
+        // Arena upper bound rejected.
+        assert_eq!(
+            net_dma.read_bytes(STATIC_DMA_ARENA_SIZE, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        // Valid non-blk/non-net regions remain accessible via user_dma, and blk regions via blk_dma.
+        user_dma.write_bytes(CONSOLE_RING.offset, b"ok!").unwrap();
+        blk_dma.write_bytes(VIRTIO_BLK_RING.offset, b"blk").unwrap();
+        // VIRTIO_NET_RX_RING.end() touches the adjacent TX ring and must be rejected;
+        // a zero-length probe at the exact exclusive end of VIRTIO_NET_TX_DATA is allowed.
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_NET_RX_RING.end(), &mut []),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_NET_TX_DATA.end(), &mut []),
+            Ok(())
+        );
+    }
 }

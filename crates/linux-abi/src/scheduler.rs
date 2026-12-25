@@ -241,6 +241,7 @@ pub struct Scheduler {
     current: Option<TaskId>,
     current_deadline_ns: Option<u64>,
     timer_armed_ns: Option<u64>,
+    extra_timer_deadline_ns: Option<u64>,
 }
 
 impl Default for Scheduler {
@@ -272,7 +273,19 @@ impl Scheduler {
             current: None,
             current_deadline_ns: None,
             timer_armed_ns: None,
+            extra_timer_deadline_ns: None,
         }
+    }
+
+    /// Registers an optional external monotonic timer deadline (e.g., `net-core` poll timer)
+    /// folded into `pick_next`, `idle_step`, and `reprogram_timer`.
+    pub fn set_extra_timer_deadline(&mut self, deadline_ns: Option<u64>) {
+        self.extra_timer_deadline_ns = deadline_ns;
+    }
+
+    /// Returns the currently registered external monotonic timer deadline, if any.
+    pub const fn extra_timer_deadline(&self) -> Option<u64> {
+        self.extra_timer_deadline_ns
     }
 
     /// Returns the effective per-task preemption quantum in nanoseconds.
@@ -516,9 +529,12 @@ impl Scheduler {
         if let Some(tid) = self.current {
             let quantum_deadline = now.saturating_add(self.quantum_ns);
             self.current_deadline_ns = Some(quantum_deadline);
-            let deadline = self
+            let mut deadline = self
                 .earliest_sleep_deadline()
                 .map_or(quantum_deadline, |sleep_dl| sleep_dl.min(quantum_deadline));
+            if let Some(extra_dl) = self.extra_timer_deadline_ns {
+                deadline = deadline.min(extra_dl);
+            }
             frame.arm_timer(deadline);
             self.timer_armed_ns = Some(deadline);
             Some(tid)
@@ -668,13 +684,22 @@ impl Scheduler {
             return IdleResult::TaskRunnable;
         }
 
-        if let Some(deadline) = self.earliest_sleep_deadline() {
+        let next_idle_dl = match (self.earliest_sleep_deadline(), self.extra_timer_deadline_ns) {
+            (Some(s), Some(e)) => Some(s.min(e)),
+            (Some(s), None) => Some(s),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next_idle_dl {
             if deadline <= now {
                 self.wake_expired(now);
                 return if self.runnable_count() > 0 {
                     IdleResult::TaskRunnable
                 } else {
-                    IdleResult::StillIdle
+                    IdleResult::Woken {
+                        events: EventMask::TIMER,
+                        woken_tasks: 0,
+                    }
                 };
             }
             frame.arm_timer(deadline);
@@ -781,12 +806,16 @@ impl Scheduler {
             self.current_deadline_ns = None;
             None
         };
-        let next = match (quantum_dl, sleep_dl) {
+        let extra_dl = self.extra_timer_deadline_ns.filter(|&e| e > now_ns);
+        let mut next = match (quantum_dl, sleep_dl) {
             (Some(q), Some(s)) => Some(q.min(s)),
             (Some(q), None) => Some(q),
             (None, Some(s)) => Some(s),
             (None, None) => None,
         };
+        if let Some(e) = extra_dl {
+            next = Some(next.map_or(e, |cur| cur.min(e)));
+        }
         if let Some(deadline) = next {
             frame.arm_timer(deadline);
         }

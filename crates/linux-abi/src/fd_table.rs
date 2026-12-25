@@ -502,6 +502,11 @@ impl<H> FDTable<H> {
         i32::try_from(fd_idx).map_err(|_| Errno::EMFILE)
     }
 
+    /// Returns `true` if at least one descriptor slot is free below `max_fds`.
+    pub const fn has_free_slot(&self) -> bool {
+        self.open_count < self.max_fds
+    }
+
     /// Returns a shared reference to the open file description referenced by `fd`.
     ///
     /// Returns [`Errno::EBADF`] if `fd` is negative, out of range, or closed.
