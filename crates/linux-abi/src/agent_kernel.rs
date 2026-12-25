@@ -566,9 +566,13 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     console: ConsoleRingWriter,
     init_cmdline: ParsedCmdline,
     pending_syscall: BTreeMap<TaskId, PendingSyscall>,
+    deferred_events: EventMask,
     snap_lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
     pending_snap_ack: Option<SnapAck>,
     pending_snap_revokes: VecDeque<hv_abi::snap_ctrl::SnapRevoke>,
+    total_revokes_dropped: usize,
+    g2p_head_shadow: Option<u32>,
+    p2g_tail_shadow: Option<u32>,
     last_snap_report: Option<SnapDoorbellReport>,
     read_only: bool,
     max_steps: Option<usize>,
@@ -631,18 +635,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .fill_bytes(&mut random16, EntropyMode::NonBlock)
             .map_err(AgentKernelError::Entropy)?;
         let boot_id = generate_boot_id(&mut entropy).map_err(AgentKernelError::InitLoad)?;
-        let snap_boot_nonce = match config.snap_boot_nonce {
-            Some(nonce) => nonce,
-            None => {
-                let mut nonce_bytes = [0u8; 4];
-                entropy
-                    .fill_bytes(&mut nonce_bytes, EntropyMode::NonBlock)
-                    .map_err(AgentKernelError::Entropy)?;
-                u32::from_le_bytes(nonce_bytes)
-            }
-        };
 
         if !config.read_only {
+            let snap_boot_nonce = match config.snap_boot_nonce {
+                Some(nonce) => nonce,
+                None => {
+                    let mut nonce_bytes = [0u8; 4];
+                    entropy
+                        .fill_bytes(&mut nonce_bytes, EntropyMode::NonBlock)
+                        .map_err(AgentKernelError::Entropy)?;
+                    u32::from_le_bytes(nonce_bytes)
+                }
+            };
             let reserve = frame.boot_info().hold_reserve_blocks;
             let try_lz4 = fs.try_lz4();
             let step = if reserve > 0 {
@@ -733,9 +737,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             console,
             init_cmdline: cmdline,
             pending_syscall: BTreeMap::new(),
+            deferred_events: EventMask::EMPTY,
             snap_lineage_id: config.lineage_id,
             pending_snap_ack: None,
             pending_snap_revokes: VecDeque::new(),
+            total_revokes_dropped: 0,
+            g2p_head_shadow: None,
+            p2g_tail_shadow: None,
             last_snap_report: None,
             read_only: config.read_only,
             max_steps: config.max_steps,
@@ -791,6 +799,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         self.pending_snap_ack.is_some()
     }
 
+    /// Returns the cumulative number of `SnapRevoke` records dropped because
+    /// `MAX_PENDING_SNAP_REVOKES` was full.
+    pub const fn total_revokes_dropped(&self) -> usize {
+        self.total_revokes_dropped
+    }
+
     /// Returns the summary of the most recent [`Self::service_snap_doorbell`] call.
     pub const fn last_snap_report(&self) -> Option<SnapDoorbellReport> {
         self.last_snap_report
@@ -800,10 +814,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     /// 1. Drains and applies all pending `SnapRelease` records from a private
     ///    copy of `SNAP_CTRL_P2G_DATA` (handling wrap-around, rejecting malformed
     ///    records fail-closed without corrupting holds, and ignoring unknown,
-    ///    stale boot-nonce, or duplicate `hold_id`s idempotently).
+    ///    stale boot-nonce, or duplicate `hold_id`s idempotently). On any drain
+    ///    error, sets `p2g_ring_error = true` so no new hold is committed over a
+    ///    possibly lost release.
     /// 2. Collects any `SnapRevoke` notices buffered from non-doorbell commits
     ///    and flushes queued revocations into `SNAP_CTRL_G2P_RING` first (never
     ///    reserving a slot for `SnapAck` at the expense of stalling revocations).
+    ///    Note: `frame_api::VerifiedFrame` has no revoke-only notify hypercall
+    ///    (`HvCall::SnapCommitAck` is reserved for `SnapAck`), so Partition 0
+    ///    observes non-doorbell `SnapRevoke` slots when polling `G2P` or on the
+    ///    next `SnapAck`.
     /// 3. If a previous `SnapAck` was deferred (due to queued revocations or
     ///    `G2P` ring-full `FrameError::InvalidState`), retries it only once
     ///    `pending_snap_revokes` is completely drained.
@@ -811,6 +831,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     ///    has free space and valid cursors:
     ///    - Read-only mode: never writes to the block device; publishes (or
     ///      defers) `SnapAck::skipped(lineage_id)`.
+    ///    - `p2g_ring_error` or `checkpoint_for_send` `Err`: logs a diagnostic
+    ///      to `CONSOLE_RING` and publishes (or defers) `SnapAck::skipped` so
+    ///      Partition 0 does not hang waiting for an ack.
     ///    - Release-only clean doorbell: emits (or defers) `SnapAck::skipped`
     ///      instead of re-holding the same clean uberblock.
     ///    - Read-write mode: runs `SnapFs::checkpoint_for_send`, queues emitted
@@ -860,7 +883,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
 
         if report.p2g_ring_error {
-            // Avoid placing a new hold while P2G release state is unreadable or corrupt.
+            // Avoid placing a new hold while P2G release state is unreadable or corrupt;
+            // still emit Skipped + diagnostic so Partition 0 does not stall indefinitely.
+            self.emit_snap_diag(b"snap-doorbell: p2g ring error\n");
+            let skipped = SnapAck::skipped(self.snap_lineage_id);
+            self.publish_or_defer_snap_ack(skipped, &mut report);
             self.last_snap_report = Some(report);
             return report;
         }
@@ -894,9 +921,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             Err(err) => {
                 report.checkpoint_error = Some(err);
+                self.emit_snap_diag(b"snap-doorbell: checkpoint error\n");
                 let extra_revokes = self.fs.take_pending_revokes();
                 self.queue_snap_revokes(extra_revokes, &mut report);
-                report.revokes_published += self.flush_pending_snap_revokes_with_reserve(0);
+                let skipped = SnapAck::skipped(self.snap_lineage_id);
+                self.publish_or_defer_snap_ack(skipped, &mut report);
             }
         }
 
@@ -904,18 +933,53 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         report
     }
 
+    fn service_deferred_snap_doorbell(&mut self) {
+        if self.deferred_events.contains(EventMask::SNAP_DOORBELL) {
+            self.deferred_events.remove(EventMask::SNAP_DOORBELL);
+            let _ = self.service_snap_doorbell();
+        }
+    }
+
+    fn emit_snap_diag(&mut self, msg: &[u8]) {
+        let _ = self.console.write_to_frame(&mut self.frame, msg);
+    }
+
+    fn load_p2g_tail_shadow(&mut self) -> Result<u32, FrameError> {
+        if let Some(tail) = self.p2g_tail_shadow {
+            return Ok(tail);
+        }
+        let tail = self
+            .frame
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_P2G_TAIL_OFF)?;
+        self.p2g_tail_shadow = Some(tail);
+        Ok(tail)
+    }
+
+    fn load_g2p_head_shadow(&mut self) -> Result<u32, FrameError> {
+        if let Some(head) = self.g2p_head_shadow {
+            return Ok(head);
+        }
+        let head = self
+            .frame
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_G2P_HEAD_OFF)?;
+        self.g2p_head_shadow = Some(head);
+        Ok(head)
+    }
+
     fn drain_p2g_releases(&mut self, report: &mut SnapDoorbellReport) {
-        let (p2g_head, p2g_tail) = {
-            let dma = self.frame.dma_region();
-            let Ok(head) = dma.load_u32_acquire(SNAP_CTRL_P2G_HEAD_OFF) else {
-                report.p2g_ring_error = true;
-                return;
-            };
-            let Ok(tail) = dma.load_u32_acquire(SNAP_CTRL_P2G_TAIL_OFF) else {
-                report.p2g_ring_error = true;
-                return;
-            };
-            (head, tail)
+        let Ok(p2g_tail) = self.load_p2g_tail_shadow() else {
+            report.p2g_ring_error = true;
+            return;
+        };
+        let Ok(p2g_head) = self
+            .frame
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_P2G_HEAD_OFF)
+        else {
+            report.p2g_ring_error = true;
+            return;
         };
 
         let used = p2g_head.wrapping_sub(p2g_tail);
@@ -980,11 +1044,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
                 Err(err) => {
                     report.checkpoint_error = Some(err);
+                    // Fail closed so subsequent code does not commit a new hold over a lost release.
+                    report.p2g_ring_error = true;
                 }
             }
         }
 
         if next_tail != p2g_tail {
+            self.p2g_tail_shadow = Some(next_tail);
             let _ = self
                 .frame
                 .dma_region()
@@ -992,10 +1059,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
     }
 
-    fn g2p_ring_free_slots(&self) -> Result<usize, FrameError> {
-        let dma = self.frame.dma_region();
-        let tail = dma.load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF)?;
-        let head = dma.load_u32_acquire(SNAP_CTRL_G2P_HEAD_OFF)?;
+    fn g2p_ring_free_slots(&mut self) -> Result<usize, FrameError> {
+        let head = self.load_g2p_head_shadow()?;
+        let tail = self
+            .frame
+            .dma_region()
+            .load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF)?;
         let used = head.wrapping_sub(tail);
         if used > SNAP_CTRL_G2P_SLOTS as u32 {
             return Err(FrameError::InvalidState);
@@ -1014,6 +1083,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             } else {
                 // Fail-safe per §6.3 step 4: reused blocks fail phys_blake3 in Partition 0.
                 report.revokes_dropped += 1;
+                self.total_revokes_dropped = self.total_revokes_dropped.saturating_add(1);
             }
         }
     }
@@ -1021,11 +1091,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     fn collect_and_flush_snap_revokes(&mut self, reserve: usize) {
         let fs_revokes = self.fs.take_pending_revokes();
         if !fs_revokes.is_empty() {
-            for rev in fs_revokes {
-                if self.pending_snap_revokes.len() < MAX_PENDING_SNAP_REVOKES {
-                    self.pending_snap_revokes.push_back(rev);
-                }
-            }
+            let mut scratch = SnapDoorbellReport::default();
+            self.queue_snap_revokes(fs_revokes, &mut scratch);
         }
         let _ = self.flush_pending_snap_revokes_with_reserve(reserve);
     }
@@ -1034,12 +1101,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if self.pending_snap_revokes.is_empty() {
             return 0;
         }
+        let Ok(mut head) = self.load_g2p_head_shadow() else {
+            return 0;
+        };
         let mut published = 0usize;
         let dma = self.frame.dma_region();
         let Ok(tail) = dma.load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF) else {
-            return 0;
-        };
-        let Ok(mut head) = dma.load_u32_acquire(SNAP_CTRL_G2P_HEAD_OFF) else {
             return 0;
         };
         let used = head.wrapping_sub(tail);
@@ -1066,10 +1133,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             let _ = self.pending_snap_revokes.pop_front();
             head = next_head;
+            self.g2p_head_shadow = Some(next_head);
             free -= 1;
             published += 1;
         }
         published
+    }
+
+    fn cancel_hold_on_fs(&mut self, hold_id: u64) {
+        if hold_id == 0 {
+            return;
+        }
+        if let Some(mut step) = self.fs.detach_checkpoint_step() {
+            let _ = step.cancel_hold(hold_id, self.fs.pool_mut());
+            self.fs.attach_checkpoint_step(step);
+        }
     }
 
     fn publish_or_defer_snap_ack(&mut self, ack: SnapAck, report: &mut SnapDoorbellReport) {
@@ -1085,8 +1163,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     }
 
     fn publish_snap_ack(&mut self, ack: SnapAck, report: &mut SnapDoorbellReport) -> bool {
+        let prev_head = self.load_g2p_head_shadow().ok();
         match self.frame.ack_snapshot_commit(&ack) {
             Ok(()) => {
+                if let Some(h) = prev_head {
+                    self.g2p_head_shadow = Some(h.wrapping_add(1));
+                }
                 report.ack_status = Some(ack.status);
                 true
             }
@@ -1097,9 +1179,34 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 report.ack_error = Some(FrameError::InvalidState);
                 false
             }
-            Err(err) => {
-                // Do NOT re-queue on hypercall/post-advance errors to avoid double-publishing.
+            Err(
+                err @ (FrameError::InvalidRecord | FrameError::OutOfBounds | FrameError::Unaligned),
+            ) => {
+                // Guaranteed pre-advance publish failure: cancel newly placed hold so it does not leak.
+                if ack.status == SnapAckStatus::Committed {
+                    self.cancel_hold_on_fs(ack.hold_id);
+                }
                 report.ack_error = Some(err);
+                self.emit_snap_diag(b"snap-doorbell: ack publish error\n");
+                false
+            }
+            Err(err) => {
+                // Potentially post-advance hypercall error (`VerifiedFrame` has no `renotify_snapshot_commit`):
+                // do NOT re-queue (avoid double-publishing) and do NOT cancel the hold (P0 may have seen it).
+                // Advance the private head shadow only if shared `head` stepped by exactly +1.
+                if let Some(h) = prev_head {
+                    let expected = h.wrapping_add(1);
+                    if self
+                        .frame
+                        .dma_region()
+                        .load_u32_acquire(SNAP_CTRL_G2P_HEAD_OFF)
+                        == Ok(expected)
+                    {
+                        self.g2p_head_shadow = Some(expected);
+                    }
+                }
+                report.ack_error = Some(err);
+                self.emit_snap_diag(b"snap-doorbell: ack notify error\n");
                 false
             }
         }
@@ -1210,7 +1317,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             // `read(eventfd)`, `wait4`) BEFORE delivering a pending signal handler frame so
             // the handler frame's `rax` is never overwritten by a resumed syscall return value.
             if let Some(pending) = self.pending_syscall.remove(&tid) {
-                match self.resume_pending_syscall(&mut task, pending) {
+                let resume_res = self.resume_pending_syscall(&mut task, pending);
+                self.service_deferred_snap_doorbell();
+                self.collect_and_flush_snap_revokes(0);
+                match resume_res {
                     Ok(Some(ret)) => {
                         task.regs.rax = ret;
                         if let Some(rec) = self.procs.process_mut(tid) {
@@ -1404,8 +1514,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let _ = self.epolls.flush_wakeups(&mut self.sched);
                 match res.0 {
                     IoResult::Completed(got) => {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
                         copy_to_user_chunked(
-                            &mut self.frame,
+                            &mut latch,
                             asid,
                             buf_va,
                             &kbuf[..got],
@@ -1426,7 +1540,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             PendingSyscall::PipeWrite { fd, buf_va, len } => {
                 let mut kbuf = vec![0u8; len];
-                copy_from_user_chunked(&mut self.frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                }
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     self.pipes
@@ -1480,8 +1600,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let _ = self.epolls.flush_wakeups(&mut self.sched);
                 match res.0 {
                     IoResult::Completed(got) => {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
                         copy_to_user_chunked(
-                            &mut self.frame,
+                            &mut latch,
                             asid,
                             buf_va,
                             &kbuf[..got],
@@ -1593,9 +1717,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         wait.events_va,
                         raw.len(),
                     )?;
-                    copy_to_user_chunked(&mut self.frame, asid, wait.events_va, &raw, |_, _| {
-                        Ok(())
-                    })?;
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    copy_to_user_chunked(&mut latch, asid, wait.events_va, &raw, |_, _| Ok(()))?;
                 }
                 Ok(Some(n as u64))
             }
@@ -1647,8 +1773,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 wait.events_va,
                                 raw.len(),
                             )?;
+                            let mut latch = EventLatchingFrame {
+                                inner: &mut self.frame,
+                                deferred_events: &mut self.deferred_events,
+                            };
                             copy_to_user_chunked(
-                                &mut self.frame,
+                                &mut latch,
                                 asid,
                                 wait.events_va,
                                 &raw,
@@ -1886,16 +2016,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 CaptureFaultHandler(&captured_fault),
                 CaptureEventHandler(&captured_events),
             );
+            let mut latch = EventLatchingFrame {
+                inner: &mut self.frame,
+                deferred_events: &mut self.deferred_events,
+            };
             kloop
-                .step_once(&mut self.frame, task)
+                .step_once(&mut latch, task)
                 .map_err(AgentKernelError::Frame)?
         };
 
-        if pending_exit.is_some() {
-            return Ok((raw_outcome, pending_exit));
-        }
-
-        if let Some((fault_addr, error_code)) = captured_fault.get() {
+        let result = if pending_exit.is_some() {
+            (raw_outcome, pending_exit)
+        } else if let Some((fault_addr, error_code)) = captured_fault.get() {
             let res = resolve_fault_with_state(
                 &mut self.procs,
                 &mut self.frame_alloc,
@@ -1907,44 +2039,117 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 error_code,
             );
             match res {
-                Ok(()) => Ok((
+                Ok(()) => (
                     StepOutcome::PageFaultHandled {
                         fault_addr,
                         error_code,
                     },
                     None,
-                )),
+                ),
                 Err(errno) => {
                     task.state = TaskState::Faulted {
                         fault_addr,
                         error_code,
                     };
-                    Ok((
+                    (
                         StepOutcome::PageFaultFatal {
                             fault_addr,
                             error_code,
                             errno,
                         },
                         None,
-                    ))
+                    )
                 }
             }
         } else if let Some(events) = captured_events.get() {
             if events.contains(EventMask::SNAP_DOORBELL) {
-                let _ = self.service_snap_doorbell();
+                self.deferred_events.insert(EventMask::SNAP_DOORBELL);
             }
             let disposition = self.sched.handle_events(&mut self.frame, task, events);
-            Ok((
+            (
                 StepOutcome::EventsHandled {
                     events,
                     disposition,
                 },
                 None,
-            ))
+            )
         } else {
-            self.collect_and_flush_snap_revokes(0);
-            Ok((raw_outcome, None))
-        }
+            (raw_outcome, None)
+        };
+
+        // Always service any EV_SNAP_DOORBELL latched during PendingEvent or in-syscall
+        // preempt points (copy_*_user_chunked, file_syscalls, getrandom, console wait),
+        // and flush non-doorbell SnapRevoke notices across all step_task outcomes.
+        self.service_deferred_snap_doorbell();
+        self.collect_and_flush_snap_revokes(0);
+        Ok(result)
+    }
+}
+
+/// Wraps `&mut F` so every in-syscall preempt-point `take_pending_events()` call
+/// latches drained bits into `deferred_events` instead of dropping edge-triggered
+/// events such as `EV_SNAP_DOORBELL`.
+struct EventLatchingFrame<'a, F: VerifiedFrame> {
+    inner: &'a mut F,
+    deferred_events: &'a mut EventMask,
+}
+
+impl<F: VerifiedFrame> VerifiedFrame for EventLatchingFrame<'_, F> {
+    type UserSpace = F::UserSpace;
+    type DmaRegion = F::DmaRegion;
+
+    fn boot_info(&self) -> &BootInfo {
+        self.inner.boot_info()
+    }
+
+    fn user_space(&self) -> &Self::UserSpace {
+        self.inner.user_space()
+    }
+
+    fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+        self.inner.user_space_mut()
+    }
+
+    fn dma_region(&self) -> &Self::DmaRegion {
+        self.inner.dma_region()
+    }
+
+    fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+        self.inner.dma_region_mut()
+    }
+
+    fn take_pending_events(&mut self) -> EventMask {
+        let events = self.inner.take_pending_events();
+        self.deferred_events.insert(events);
+        events
+    }
+
+    fn set_events_masked(&mut self, masked: bool) {
+        self.inner.set_events_masked(masked);
+    }
+
+    fn dma_notify(&mut self, dev_queue_mask: u32) {
+        self.inner.dma_notify(dev_queue_mask);
+    }
+
+    fn arm_timer(&mut self, deadline_ns: u64) {
+        self.inner.arm_timer(deadline_ns);
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        self.inner.monotonic_ns()
+    }
+
+    fn wall_clock_ns(&self) -> u64 {
+        self.inner.wall_clock_ns()
+    }
+
+    fn halt_until_event(&mut self) {
+        self.inner.halt_until_event();
+    }
+
+    fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
+        self.inner.ack_snapshot_commit(ack)
     }
 }
 
@@ -4497,6 +4702,10 @@ mod tests {
     struct TestFrame {
         inner: MockFrame,
         boot_info: BootInfo,
+        halt_inject: Option<EventMask>,
+        halt_count: usize,
+        inject_ack_error: Option<(FrameError, bool)>,
+        preempt_inject: Option<(Arc<std::sync::atomic::AtomicBool>, EventMask)>,
     }
 
     impl TestFrame {
@@ -4517,6 +4726,10 @@ mod tests {
             Self {
                 inner,
                 boot_info: bi,
+                halt_inject: None,
+                halt_count: 0,
+                inject_ack_error: None,
+                preempt_inject: None,
             }
         }
     }
@@ -4546,7 +4759,13 @@ mod tests {
         }
 
         fn take_pending_events(&mut self) -> EventMask {
-            self.inner.take_pending_events()
+            let mut events = self.inner.take_pending_events();
+            if let Some((armed, mask)) = &self.preempt_inject {
+                if armed.swap(false, Ordering::SeqCst) {
+                    events.insert(*mask);
+                }
+            }
+            events
         }
 
         fn set_events_masked(&mut self, masked: bool) {
@@ -4570,10 +4789,20 @@ mod tests {
         }
 
         fn halt_until_event(&mut self) {
+            self.halt_count += 1;
+            if let Some(mask) = self.halt_inject.take() {
+                self.inner.inject_events(mask);
+            }
             self.inner.halt_until_event();
         }
 
         fn ack_snapshot_commit(&mut self, ack: &hv_abi::SnapAck) -> Result<(), FrameError> {
+            if let Some((err, advance_head_first)) = self.inject_ack_error.take() {
+                if advance_head_first {
+                    let _ = self.inner.ack_snapshot_commit(ack);
+                }
+                return Err(err);
+            }
             self.inner.ack_snapshot_commit(ack)
         }
     }
@@ -8583,6 +8812,17 @@ mod tests {
             .unwrap();
         let r_corrupt = kernel.service_snap_doorbell();
         assert!(r_corrupt.p2g_ring_error);
+        assert_eq!(r_corrupt.ack_status, Some(SnapAckStatus::Skipped));
+        assert!(
+            std::string::String::from_utf8_lossy(&read_console_output(kernel.frame()))
+                .contains("p2g ring error")
+        );
+        assert_eq!(
+            drain_g2p_records(kernel.frame()),
+            vec![snapfs_core::G2pRecord::Ack(SnapAck::skipped(
+                test_snap_lineage()
+            ))]
+        );
         assert_eq!(
             kernel
                 .frame()
@@ -8776,14 +9016,15 @@ mod tests {
             other => panic!("expected Ack after SnapRevoke, got {other:?}"),
         };
 
-        // Fill all 32 G2P slots; doorbell must still drain P2G releases without committing/leaking.
-        let dma = kernel.frame().dma_region();
-        let tail = dma.load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF).unwrap();
-        dma.store_u32_release(
-            SNAP_CTRL_G2P_HEAD_OFF,
-            tail.wrapping_add(SNAP_CTRL_G2P_SLOTS as u32),
-        )
-        .unwrap();
+        // Fill all 32 G2P slots via consumer tail backpressure (respecting private head shadow);
+        // doorbell must still drain P2G releases without committing/leaking.
+        let head = kernel.g2p_head_shadow.unwrap();
+        let full_tail = head.wrapping_sub(SNAP_CTRL_G2P_SLOTS as u32);
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, full_tail)
+            .unwrap();
         push_p2g_release(
             kernel.frame(),
             hv_abi::snap_ctrl::SnapReleaseOutcome::Staged,
@@ -8807,10 +9048,7 @@ mod tests {
         kernel
             .frame()
             .dma_region()
-            .store_u32_release(
-                SNAP_CTRL_G2P_TAIL_OFF,
-                tail.wrapping_add(SNAP_CTRL_G2P_SLOTS as u32),
-            )
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, head)
             .unwrap();
         let r_unblocked = kernel.service_snap_doorbell();
         assert!(!r_unblocked.g2p_ring_blocked);
@@ -8831,7 +9069,7 @@ mod tests {
             .set_run_user_callback(Some(Box::new(move |_asid, regs| {
                 let s = step_cb.fetch_add(1, Ordering::SeqCst);
                 match s {
-                    // Sleep long enough that run() enters idle_step and wakes via EV_SNAP_DOORBELL.
+                    // Sleep long enough that run() actually enters Scheduler::idle_step.
                     0 => syscall_exit(SYS_NANOSLEEP, req_va, 0, 0, 0, 0, regs),
                     _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
                 }
@@ -8867,9 +9105,17 @@ mod tests {
             .unwrap();
         kernel.fs_mut().write(fh, 0, b"idle-snap", 100).unwrap();
 
-        // Inject EV_SNAP_DOORBELL directly so idle_step observes it.
-        kernel.frame.inner.inject_events(EventMask::SNAP_DOORBELL);
-        let _ = kernel.run();
+        // Inject EV_SNAP_DOORBELL STRICTLY inside halt_until_event so only idle_step can observe it.
+        kernel.frame.halt_inject = Some(EventMask::SNAP_DOORBELL);
+        assert_eq!(
+            kernel.run(),
+            Err(AgentKernelError::StepLimitExceeded { steps: 2 })
+        );
+        assert_eq!(kernel.frame.halt_count, 1);
+        assert_eq!(
+            kernel.last_snap_report().and_then(|r| r.ack_status),
+            Some(SnapAckStatus::Committed)
+        );
 
         let records = drain_g2p_records(kernel.frame());
         assert_eq!(records.len(), 1);
@@ -8926,17 +9172,13 @@ mod tests {
             .write(fh, 0, &vec![0x22u8; BLOCK_SIZE * 3], 200)
             .unwrap();
 
-        // Leave exactly 1 free slot in SNAP_CTRL_G2P_RING (31 occupied of 32).
-        let base_tail = kernel
-            .frame()
-            .dma_region()
-            .load_u32_acquire(SNAP_CTRL_G2P_TAIL_OFF)
-            .unwrap();
-        let pre_head = base_tail.wrapping_add((SNAP_CTRL_G2P_SLOTS - 1) as u32);
+        // Leave exactly 1 free slot in SNAP_CTRL_G2P_RING (31 occupied of 32) via consumer tail.
+        let pre_head = kernel.g2p_head_shadow.unwrap();
+        let tail_for_one_free = pre_head.wrapping_sub((SNAP_CTRL_G2P_SLOTS - 1) as u32);
         kernel
             .frame()
             .dma_region()
-            .store_u32_release(SNAP_CTRL_G2P_HEAD_OFF, pre_head)
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, tail_for_one_free)
             .unwrap();
 
         // Doorbell must publish SnapRevoke(h1) into the 1 free slot FIRST and defer SnapAck(h2).
@@ -9103,6 +9345,377 @@ mod tests {
         assert_eq!(
             snapfs_core::decode_g2p_slot(&raw).unwrap(),
             snapfs_core::G2pRecord::Ack(deferred_ack)
+        );
+    }
+
+    #[test]
+    fn snap_doorbell_survives_in_syscall_preempt_point_getrandom() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let arm_doorbell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let arm_cb = Arc::clone(&arm_doorbell);
+        frame.preempt_inject = Some((arm_doorbell, EventMask::SNAP_DOORBELL));
+        let buf_va = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let buf_va_cb = Arc::clone(&buf_va);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                let s = step_cb.fetch_add(1, Ordering::SeqCst);
+                match s {
+                    0 => syscall_exit(SYS_MMAP, 0, 0x4_0000, 3, 0x22, u64::MAX, regs),
+                    1 => {
+                        let va = regs.rax;
+                        assert!(va > 0 && va < hv_abi::USER_VA_LIMIT);
+                        buf_va_cb.store(va, Ordering::SeqCst);
+                        // Arm EV_SNAP_DOORBELL injection for the in-syscall preempt point.
+                        arm_cb.store(true, Ordering::SeqCst);
+                        syscall_exit(SYS_GETRANDOM, va, 200_000, 0, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, 200_000);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0x8899_AABB),
+            max_steps: Some(16),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A10),
+        )
+        .unwrap();
+
+        let root = kernel.fs().root();
+        let fh = kernel
+            .fs_mut()
+            .create(root, b"preempt.txt", CreateAttrs::new(0o644, 0, 0, 100))
+            .unwrap();
+        kernel.fs_mut().write(fh, 0, b"after-preempt", 100).unwrap();
+
+        assert_eq!(kernel.run().unwrap(), 0);
+        let report = kernel
+            .last_snap_report()
+            .expect("doorbell must not be dropped");
+        assert_eq!(report.ack_status, Some(SnapAckStatus::Committed));
+
+        let records = drain_g2p_records(kernel.frame());
+        assert_eq!(records.len(), 1);
+        match records[0] {
+            snapfs_core::G2pRecord::Ack(ack) => {
+                assert_eq!(ack.status, SnapAckStatus::Committed);
+                assert_eq!(ack.lineage_id, test_snap_lineage());
+            }
+            other => panic!("expected Committed SnapAck after preempt point, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snap_doorbell_read_only_empty_p2g_skips_without_write_or_nonce_entropy() {
+        struct CountingEntropy {
+            inner: DeterministicEntropySource,
+            bytes_drawn: usize,
+        }
+        impl EntropySource for CountingEntropy {
+            fn fill_bytes(
+                &mut self,
+                dst: &mut [u8],
+                mode: EntropyMode,
+            ) -> Result<(), EntropyError> {
+                self.bytes_drawn += dst.len();
+                self.inner.fill_bytes(dst, mode)
+            }
+            fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno> {
+                self.inner.reseed(seed)
+            }
+        }
+
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let before_disk = disk.borrow().clone();
+        let (blk, notify) = make_blk(
+            disk.clone(),
+            virtio_guest::REQUIRED_BLK_FEATURES,
+            true,
+            false,
+        );
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            read_only: true,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: None,
+            ..AgentKernelConfig::default()
+        };
+        let rng = CountingEntropy {
+            inner: DeterministicEntropySource::from_u64(0x5A11),
+            bytes_drawn: 0,
+        };
+        let mut kernel = AgentKernel::boot(frame, blk, cfg, rng).unwrap();
+        // Read-only boot draws only AT_RANDOM (16 B) + boot_id (16 B) — never a snap boot nonce.
+        assert_eq!(kernel.entropy.bytes_drawn, 32);
+
+        let notifies_before = *notify.borrow();
+        let r = kernel.service_snap_doorbell();
+        assert_eq!(r.releases_applied, 0);
+        assert_eq!(r.releases_ignored, 0);
+        assert_eq!(r.decode_errors, 0);
+        assert_eq!(r.ack_status, Some(SnapAckStatus::Skipped));
+        assert_eq!(*disk.borrow(), before_disk);
+        assert_eq!(*notify.borrow(), notifies_before);
+        assert_eq!(
+            drain_g2p_records(kernel.frame()),
+            vec![snapfs_core::G2pRecord::Ack(SnapAck::skipped(
+                test_snap_lineage()
+            ))]
+        );
+    }
+
+    #[test]
+    fn snap_doorbell_ack_errors_retry_cancel_and_post_advance_policy() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0x3344_5566),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A12),
+        )
+        .unwrap();
+
+        let root = kernel.fs().root();
+        let fh = kernel
+            .fs_mut()
+            .create(root, b"ackerr", CreateAttrs::new(0o644, 0, 0, 100))
+            .unwrap();
+        kernel.fs_mut().write(fh, 0, b"data1", 100).unwrap();
+
+        // 1. Retryable pre-advance InvalidState -> retained in pending_snap_ack, retried & cleared.
+        kernel.frame.inject_ack_error = Some((FrameError::InvalidState, false));
+        let r_retry = kernel.service_snap_doorbell();
+        assert_eq!(r_retry.ack_error, Some(FrameError::InvalidState));
+        assert!(r_retry.g2p_ring_blocked);
+        assert!(kernel.has_pending_snap_ack());
+        assert_eq!(
+            kernel
+                .fs()
+                .checkpoint_step()
+                .unwrap()
+                .holds()
+                .active_hold_count(),
+            1
+        );
+
+        let r_ok = kernel.service_snap_doorbell();
+        assert_eq!(r_ok.ack_status, Some(SnapAckStatus::Committed));
+        assert!(!kernel.has_pending_snap_ack());
+        assert!(r_ok.ack_error.is_none());
+        let _ = drain_g2p_records(kernel.frame());
+
+        // 2. Guaranteed pre-advance non-retryable OutOfBounds -> hold canceled, not retained, logged.
+        kernel.fs_mut().write(fh, 0, b"data2", 200).unwrap();
+        kernel.frame.inject_ack_error = Some((FrameError::OutOfBounds, false));
+        let r_pre = kernel.service_snap_doorbell();
+        assert_eq!(r_pre.ack_error, Some(FrameError::OutOfBounds));
+        assert!(!kernel.has_pending_snap_ack());
+        assert_eq!(
+            kernel
+                .fs()
+                .checkpoint_step()
+                .unwrap()
+                .holds()
+                .active_hold_count(),
+            1,
+            "newly placed hold must be canceled on guaranteed pre-advance publish error"
+        );
+        assert!(
+            std::string::String::from_utf8_lossy(&read_console_output(kernel.frame()))
+                .contains("ack publish error")
+        );
+
+        // 3. Post-advance Hypercall(Ebusy) -> NOT retained, hold NOT canceled, shadow stepped +1, logged.
+        let shadow_before = kernel.g2p_head_shadow.unwrap();
+        kernel.fs_mut().write(fh, 0, b"data3", 300).unwrap();
+        kernel.frame.inject_ack_error =
+            Some((FrameError::Hypercall(hv_abi::HvStatus::Ebusy), true));
+        let r_post = kernel.service_snap_doorbell();
+        assert_eq!(
+            r_post.ack_error,
+            Some(FrameError::Hypercall(hv_abi::HvStatus::Ebusy))
+        );
+        assert!(!kernel.has_pending_snap_ack());
+        assert_eq!(
+            kernel
+                .fs()
+                .checkpoint_step()
+                .unwrap()
+                .holds()
+                .active_hold_count(),
+            2
+        );
+        assert_eq!(kernel.g2p_head_shadow, Some(shadow_before.wrapping_add(1)));
+        assert!(
+            std::string::String::from_utf8_lossy(&read_console_output(kernel.frame()))
+                .contains("ack notify error")
+        );
+    }
+
+    #[test]
+    fn snap_doorbell_shadow_cursor_ignores_host_head_tamper_and_corrupt_g2p_tail() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0x9988_7766),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A13),
+        )
+        .unwrap();
+
+        let r1 = kernel.service_snap_doorbell();
+        assert_eq!(r1.ack_status, Some(SnapAckStatus::Committed));
+        let shadow = kernel.g2p_head_shadow.unwrap();
+        assert_eq!(shadow, 1);
+
+        // Host tampers with G2P_HEAD by +7; guest shadow must remain 1.
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_HEAD_OFF, shadow.wrapping_add(7))
+            .unwrap();
+        assert_eq!(kernel.g2p_head_shadow, Some(1));
+
+        // Corrupt consumer G2P_TAIL making used > SNAP_CTRL_G2P_SLOTS must block precheck (M14).
+        let bad_tail = shadow.wrapping_sub(SNAP_CTRL_G2P_SLOTS as u32 + 1);
+        kernel
+            .frame()
+            .dma_region()
+            .store_u32_release(SNAP_CTRL_G2P_TAIL_OFF, bad_tail)
+            .unwrap();
+        let r_bad = kernel.service_snap_doorbell();
+        assert!(r_bad.g2p_ring_blocked);
+        assert!(r_bad.ack_status.is_none());
+    }
+
+    #[test]
+    fn snap_doorbell_revoke_queue_cap_checkpoint_error_and_dirty_release_timestamp() {
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, virtio_guest::REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            lineage_id: test_snap_lineage(),
+            snap_boot_nonce: Some(0xABCD_EF01),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A14),
+        )
+        .unwrap();
+
+        // 1. Dirty-pool release still commits and stamps wall_clock_ns (kills M09 & M28).
+        let root = kernel.fs().root();
+        let fh = kernel
+            .fs_mut()
+            .create(root, b"ts.bin", CreateAttrs::new(0o644, 0, 0, 100))
+            .unwrap();
+        kernel.fs_mut().write(fh, 0, b"v1", 100).unwrap();
+        let r1 = kernel.service_snap_doorbell();
+        assert_eq!(r1.ack_status, Some(SnapAckStatus::Committed));
+        let h1 = match drain_g2p_records(kernel.frame())[0] {
+            snapfs_core::G2pRecord::Ack(ack) => ack.hold_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        let ub_ts = kernel.fs().pool().last_uberblock().unwrap().timestamp_ns;
+        assert_eq!(ub_ts, kernel.frame().wall_clock_ns());
+        assert!(ub_ts > 0);
+
+        kernel.fs_mut().write(fh, 0, b"v2", 200).unwrap();
+        push_p2g_release(
+            kernel.frame(),
+            hv_abi::snap_ctrl::SnapReleaseOutcome::Staged,
+            h1,
+        );
+        let r2 = kernel.service_snap_doorbell();
+        assert_eq!(r2.releases_applied, 1);
+        assert_eq!(r2.ack_status, Some(SnapAckStatus::Committed));
+        let _ = drain_g2p_records(kernel.frame());
+
+        // 2. Exact full P2G ring (128 slots) succeeds (kills M03).
+        for i in 0..SNAP_CTRL_P2G_SLOTS as u64 {
+            push_p2g_release(
+                kernel.frame(),
+                hv_abi::snap_ctrl::SnapReleaseOutcome::Staged,
+                0x8000_0000 + i,
+            );
+        }
+        let r_full_p2g = kernel.service_snap_doorbell();
+        assert!(!r_full_p2g.p2g_ring_error);
+        assert_eq!(r_full_p2g.releases_ignored, SNAP_CTRL_P2G_SLOTS);
+        let _ = drain_g2p_records(kernel.frame());
+
+        // 3. Revoke queue cap counts dropped revokes (kills M22).
+        let mut scratch = SnapDoorbellReport::default();
+        let overflow: Vec<_> = (0..(MAX_PENDING_SNAP_REVOKES + 2))
+            .map(|i| hv_abi::snap_ctrl::SnapRevoke {
+                reason: hv_abi::snap_ctrl::SnapRevokeReason::AllocatorPressure,
+                hold_id: 500 + i as u64,
+            })
+            .collect();
+        kernel.queue_snap_revokes(overflow, &mut scratch);
+        assert_eq!(scratch.revokes_dropped, 2);
+        assert_eq!(kernel.total_revokes_dropped(), 2);
+        assert_eq!(kernel.pending_snap_revokes_len(), MAX_PENDING_SNAP_REVOKES);
+        kernel.pending_snap_revokes.clear();
+
+        // 4. Failed volume checkpoint error logs diagnostic and emits SnapAck::skipped (P2-4, M32).
+        kernel.fs_mut().pool_mut().fail_volume();
+        let r_fail = kernel.service_snap_doorbell();
+        assert_eq!(
+            r_fail.checkpoint_error,
+            Some(CheckpointError::Txg(snapfs_core::TxgError::VolumeFailed))
+        );
+        assert_eq!(r_fail.ack_status, Some(SnapAckStatus::Skipped));
+        assert!(
+            std::string::String::from_utf8_lossy(&read_console_output(kernel.frame()))
+                .contains("checkpoint error")
+        );
+        assert_eq!(
+            drain_g2p_records(kernel.frame()),
+            vec![snapfs_core::G2pRecord::Ack(SnapAck::skipped(
+                test_snap_lineage()
+            ))]
         );
     }
 }
