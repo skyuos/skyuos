@@ -1,18 +1,17 @@
-//! Host-level integration tests for `IT03-multi-agent` (design §4.2, §7.1, §7.3).
+//! Host-level `HV19` 64-agent §7.3 geometry & lifecycle isolation harness (`IT03-multi-agent`).
 //!
-//! Exercises the exact §7.3 16-core / 64 GiB CVM layout:
-//! - 2 dedicated Partition 0 worker cores (`0..=1`), 14 shared agent cores (`2..=15`)
-//! - 64 concurrent 1-vCPU agent partitions (`partition_id 1..=64`, 4–5 per agent core)
-//! - 592 MiB `cvm-hv` + `L0_SWIOTLB` (8 MiB reserved + 64 MiB SWIOTLB + 520 MiB PT pool)
-//! - 512 MiB Partition 0 RAM + 64 × 1006 MiB agent slices (32 MiB fixed + 974 MiB payload)
-//! - `WorkerDoorbellTable` and `SnapAckQueueTable` strict 32/32 routing across P0 workers
-//! - Per-agent 2,048-frame PT quota isolation (`ENOMEM` with zero cross-agent impact)
-//! - Isolated single-agent `Stop` -> `Scrub` -> `LoadElf` -> `Start` restart on a 5-agent core
-//! - Shootdown and zeroize fault injection (`Scrubbing` fail-closed) + zero PT-frame leaks
+//! **Honest scope:** This is a host-side in-process integration suite exercising real `cvm-hv`
+//! library types (`StaticPartitionMap`, `AddressSpaceSet`, `mmu_map`, `PartitionLifecycleTable`,
+//! `PartitionLifecycleExtHandler` / `dispatch_p0_call`, `CoreScheduler`, `ActiveUserTracker`,
+//! `WorkerDoorbellTable`, and `SnapAckQueueTable`) over sparse/mocked hardware seams
+//! (`PoolBackedPtMem`, `SparseSlotMem`, `MockP0Mem`, `MockCoreTlb`, `RecordingIpi`). No QEMU
+//! VM or guest code executes here.
 //!
-//! Note: 64 GiB exceeds standard 16 GiB CI QEMU runners, so agent RAM slices and the
-//! 520 MiB page-table pool are modeled with sparse page-granular host storage enforcing
-//! exact §7.3 bounds, alignment, quotas, frame accounting, and volatile scrubbing.
+//! **Explicitly open bare-metal follow-up work (owned by `IT06`/`IT09`, NOT closed here):**
+//! 1. Wiring `P0Call::PartitionControl` (`0x0105`) in `crates/cvm-hv/src/bin/cvm-hv.rs`.
+//! 2. Physical-HPA volatile-zeroing `PartitionSlotMemory` implementation.
+//! 3. Synchronous remote-core `CoreTlbInvalidator` shootdown IPI implementation.
+//! 4. Bare-metal QEMU stop-scrub-reload-start self-test with live agent output/exit checks.
 
 #![forbid(unsafe_code)]
 
@@ -21,11 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cvm_hv::address_space::{AddressSpaceSet, P0ProtLayout};
-use cvm_hv::context_switch::{scrub_slice_volatile, PartitionContext, SegmentBases, XsaveConfig};
+use cvm_hv::context_switch::{
+    scrub_slice_volatile, PartitionContext, SavedGprs, SegmentBases, XsaveArea, XsaveConfig,
+};
 use cvm_hv::dma_notify::{
     handle_dma_notify, ring_index_to_mask, DmaNotifyError, DoorbellIpiSender, WorkerDoorbellTable,
 };
-use cvm_hv::elf_loader::encode_boot_info_page;
+use cvm_hv::elf_loader::{encode_boot_info_page, INITIAL_CPL3_RFLAGS};
 use cvm_hv::entry_area::{build_entry_area_pdpt, EntryAreaFrames, STACK_PAGES};
 use cvm_hv::events_timer::{AtomicVcpuSharedState, SharedStateOps};
 use cvm_hv::mmu_map::{mmu_map, InvpcidDescriptor, InvpcidKind, TlbInvalidator};
@@ -33,11 +34,13 @@ use cvm_hv::p0_gate::{
     dispatch_p0_call, ActiveUserTracker, EventIpiSender, NoP0Extension, P0GateError, P0MemIo,
     SnapAckQueueTable,
 };
-use cvm_hv::page_table::{FrameId, PageTableEntry, PageTableMemory, ENTRIES_PER_TABLE};
+use cvm_hv::page_table::{
+    encode_user_leaf_4k, FrameId, PageTableEntry, PageTableMemory, ENTRIES_PER_TABLE,
+};
 use cvm_hv::partition_lifecycle::{
-    encode_load_spec_le, CoreTlbInvalidator, LifecycleError, LifecycleSlotState, NoBounceActivity,
-    PartitionLifecycleExtHandler, PartitionLifecycleTable, PartitionSlotMemory, ScrubPhase,
-    SlotLoadLayout,
+    check_p0_caller, encode_load_spec_le, CoreTlbInvalidator, LifecycleError, LifecycleSlotState,
+    NoBounceActivity, PartitionLifecycleExtHandler, PartitionLifecycleTable, PartitionSlotMemory,
+    ScrubOutcome, ScrubPhase, SlotLoadLayout,
 };
 use cvm_hv::partition_map::{
     HpaRange, PartitionKind, PartitionMapError, StaticPartitionMap, AGENT_DMA_ARENA_SIZE,
@@ -47,9 +50,9 @@ use cvm_hv::partition_map::{
 use cvm_hv::scheduler::{CoreScheduler, HOST_QUANTUM_NS};
 use cvm_hv::syscall::HypercallRegs;
 use hv_abi::{
-    BootInfo, HvStatus, P0Call, PartitionLoadSpec, PartitionOp, PartitionState, ProtFlags,
-    BOOT_INFO_MAGIC, BOOT_INFO_VERSION, LARGE_PAGE_SIZE, P0_EV_AGENT_DOORBELL, PAGE_SIZE,
-    SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_SLOT_SIZE, STATIC_DMA_ARENA_SIZE,
+    BootInfo, HvStatus, MmuProgress, P0Call, PartitionLoadSpec, PartitionOp, PartitionState,
+    ProtFlags, BOOT_INFO_MAGIC, BOOT_INFO_VERSION, LARGE_PAGE_SIZE, P0_EV_AGENT_DOORBELL,
+    PAGE_SIZE, SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_SLOT_SIZE, STATIC_DMA_ARENA_SIZE,
 };
 
 const BASE_HPA: u64 = 0x0010_0000_0000; // 64 GiB, 2 MiB-aligned
@@ -92,6 +95,11 @@ fn test_p0_prot() -> P0ProtLayout {
 
 fn test_xsave_cfg() -> XsaveConfig {
     XsaveConfig::new(0x3, 4096, 0xFFFF, false).expect("valid xsave config")
+}
+
+/// Independent oracle matching §7.3 alternating assignment across 2 P0 workers.
+const fn expected_worker_for_agent(pid: u16) -> u16 {
+    (pid - 1) % 2
 }
 
 fn sample_entry_area_frames(base: u64) -> EntryAreaFrames {
@@ -288,13 +296,20 @@ impl PageTableMemory for PoolBackedPtMem {
     }
 }
 
-type AgentMemSnapshot = (Vec<(u64, u8)>, Vec<(u64, u8)>, [u8; 64]);
+type FullPageVec = Vec<(u64, Box<[u8; PAGE_SIZE as usize]>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentMemSnapshot {
+    ram_pages: FullPageVec,
+    dma_pages: FullPageVec,
+    vcpu: [u8; 64],
+}
 
 /// Sparse page-granular backing for all 64 × 1006 MiB agent slices + 16 MiB DMA arenas
 /// + `vcpu_state` slots.
 ///
 /// Avoids allocating 64 GiB of host RAM while enforcing exact §7.3 slice lengths, bounds
-/// checks, volatile zeroing, and per-agent audit counters.
+/// checks, volatile zeroing, full-page snapshotting, and per-agent audit counters.
 struct SparseSlotMem {
     ram_lens: BTreeMap<u16, u64>,
     ram_pages: BTreeMap<u16, BTreeMap<u64, Box<[u8; PAGE_SIZE as usize]>>>,
@@ -343,7 +358,7 @@ impl SparseSlotMem {
         }
     }
 
-    fn write_ram_page(&mut self, pid: u16, page_off: u64, fill: u8) {
+    fn write_ram_page_pattern(&mut self, pid: u16, page_off: u64, seed: u8) {
         assert_eq!(page_off & (PAGE_SIZE - 1), 0);
         let len = self.ram_lens[&pid];
         assert!(page_off + PAGE_SIZE <= len);
@@ -353,7 +368,9 @@ impl SparseSlotMem {
             .unwrap()
             .entry(page_off)
             .or_insert_with(|| Box::new([0u8; PAGE_SIZE as usize]));
-        page.fill(fill);
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(7));
+        }
     }
 
     fn read_ram_page(&self, pid: u16, page_off: u64) -> [u8; PAGE_SIZE as usize] {
@@ -362,7 +379,7 @@ impl SparseSlotMem {
             .map_or([0u8; PAGE_SIZE as usize], |b| **b)
     }
 
-    fn write_dma_page(&mut self, pid: u16, page_off: u64, fill: u8) {
+    fn write_dma_page_pattern(&mut self, pid: u16, page_off: u64, seed: u8) {
         assert_eq!(page_off & (PAGE_SIZE - 1), 0);
         assert!(page_off + PAGE_SIZE <= AGENT_DMA_ARENA_SIZE);
         let page = self
@@ -371,7 +388,9 @@ impl SparseSlotMem {
             .unwrap()
             .entry(page_off)
             .or_insert_with(|| Box::new([0u8; PAGE_SIZE as usize]));
-        page.fill(fill);
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(11));
+        }
     }
 
     fn read_dma_page(&self, pid: u16, page_off: u64) -> [u8; PAGE_SIZE as usize] {
@@ -380,8 +399,10 @@ impl SparseSlotMem {
             .map_or([0u8; PAGE_SIZE as usize], |b| **b)
     }
 
-    fn set_vcpu_marker(&mut self, pid: u16, fill: u8) {
-        self.vcpu.get_mut(&pid).unwrap().fill(fill);
+    fn set_vcpu_marker(&mut self, pid: u16, seed: u8) {
+        for (i, b) in self.vcpu.get_mut(&pid).unwrap().iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(13));
+        }
     }
 
     fn vcpu_marker(&self, pid: u16) -> [u8; 64] {
@@ -390,13 +411,17 @@ impl SparseSlotMem {
 
     fn fill_agent_dirty_markers(&mut self, pid: u16, marker: u8) {
         let len = self.ram_lens[&pid];
-        // Dirty pages across kernel-typed, payload start, midpoint, and tail of 1006 MiB slice.
-        self.write_ram_page(pid, 0x0000_0000, marker);
-        self.write_ram_page(pid, AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE, marker);
-        self.write_ram_page(pid, (len / 2) & !(PAGE_SIZE - 1), marker);
-        self.write_ram_page(pid, len - PAGE_SIZE, marker);
-        self.write_dma_page(pid, 0, marker ^ 0xA5);
-        self.write_dma_page(pid, AGENT_DMA_ARENA_SIZE - PAGE_SIZE, marker ^ 0x5A);
+        // Distinct per-byte patterns across kernel-typed, payload start, midpoint, tail, DMA, and vcpu_state.
+        self.write_ram_page_pattern(pid, 0x0000_0000, marker);
+        self.write_ram_page_pattern(
+            pid,
+            AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE,
+            marker ^ 0x11,
+        );
+        self.write_ram_page_pattern(pid, (len / 2) & !(PAGE_SIZE - 1), marker ^ 0x22);
+        self.write_ram_page_pattern(pid, len - PAGE_SIZE, marker ^ 0x33);
+        self.write_dma_page_pattern(pid, 0, marker ^ 0xA5);
+        self.write_dma_page_pattern(pid, AGENT_DMA_ARENA_SIZE - PAGE_SIZE, marker ^ 0x5A);
         self.set_vcpu_marker(pid, marker ^ 0x3C);
     }
 
@@ -432,15 +457,19 @@ impl SparseSlotMem {
     }
 
     fn snapshot_agent(&self, pid: u16) -> AgentMemSnapshot {
-        let ram = self.ram_pages[&pid]
+        let ram_pages = self.ram_pages[&pid]
             .iter()
-            .map(|(&off, p)| (off, p[0]))
+            .map(|(&off, p)| (off, p.clone()))
             .collect();
-        let dma = self.dma_pages[&pid]
+        let dma_pages = self.dma_pages[&pid]
             .iter()
-            .map(|(&off, p)| (off, p[0]))
+            .map(|(&off, p)| (off, p.clone()))
             .collect();
-        (ram, dma, self.vcpu[&pid])
+        AgentMemSnapshot {
+            ram_pages,
+            dma_pages,
+            vcpu: self.vcpu[&pid],
+        }
     }
 }
 
@@ -747,6 +776,79 @@ fn agents_on_core(map: &StaticPartitionMap, core_id: u16) -> Vec<u16> {
         .collect()
 }
 
+/// Fills every GPR, segment base, and XSAVE payload byte (`512..4096`) with distinct
+/// per-agent values while keeping the XSAVE header valid for `XsaveConfig`.
+fn dirty_agent_context(ctx: &mut PartitionContext, xsave_cfg: &XsaveConfig, pid: u16, marker: u8) {
+    let base = u64::from(pid);
+    ctx.gprs = SavedGprs {
+        rax: 0xAA01_0000_0000_0000 | base,
+        rbx: 0xAA02_0000_0000_0000 | base,
+        rcx: 0xAA03_0000_0000_0000 | base,
+        rdx: 0xAA04_0000_0000_0000 | base,
+        rsi: 0xAA05_0000_0000_0000 | base,
+        rdi: 0xAA06_0000_0000_0000 | base,
+        rbp: 0xAA07_0000_0000_0000 | base,
+        r8: 0xAA08_0000_0000_0000 | base,
+        r9: 0xAA09_0000_0000_0000 | base,
+        r10: 0xAA0A_0000_0000_0000 | base,
+        r11: 0xAA0B_0000_0000_0000 | base,
+        r12: 0xAA0C_0000_0000_0000 | base,
+        r13: 0xAA0D_0000_0000_0000 | base,
+        r14: 0xAA0E_0000_0000_0000 | base,
+        r15: 0xAA0F_0000_0000_0000 | base,
+        rsp: INITIAL_RSP - base * 0x10,
+        rip: 0x0010_0040 + base * 0x10,
+        rflags: INITIAL_CPL3_RFLAGS,
+    };
+    ctx.segment_bases = SegmentBases {
+        fs_base: 0x0000_7000_0000_0000 + base * 0x1000,
+        gs_base: 0x0000_7100_0000_0000 + base * 0x1000,
+        kernel_gs_base: 0x0000_7200_0000_0000 + base * 0x1000,
+    };
+    ctx.xsave = XsaveArea::new_init(xsave_cfg).expect("valid xsave init");
+    // XSAVE header lives at [512..576]; dirty the extended payload [576..4096] so validate() stays green.
+    for (i, b) in ctx.xsave.as_bytes_mut()[576..].iter_mut().enumerate() {
+        *b = marker.wrapping_add((i as u8).wrapping_mul(3));
+    }
+}
+
+fn translate_user_leaf(pt_mem: &PoolBackedPtMem, root_hpa: FrameId, vaddr: u64) -> Option<u64> {
+    let i4 = ((vaddr >> 39) & 0x1FF) as usize;
+    let i3 = ((vaddr >> 30) & 0x1FF) as usize;
+    let i2 = ((vaddr >> 21) & 0x1FF) as usize;
+    let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+    let pml4e = PageTableEntry(pt_mem.read_entry(root_hpa, i4));
+    if !pml4e.is_present() {
+        return None;
+    }
+    let pdpte = PageTableEntry(pt_mem.read_entry(pml4e.addr(), i3));
+    if !pdpte.is_present() {
+        return None;
+    }
+    let pde = PageTableEntry(pt_mem.read_entry(pdpte.addr(), i2));
+    if !pde.is_present() {
+        return None;
+    }
+    let pte = PageTableEntry(pt_mem.read_entry(pde.addr(), i1));
+    pte.is_present().then_some(pte.bits())
+}
+
+type UserRootSnapshot = (u16, FrameId, Vec<(u64, u64)>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentSnapshot {
+    pid: u16,
+    kernel_root: FrameId,
+    user_roots: Vec<UserRootSnapshot>,
+    mem: AgentMemSnapshot,
+    context: PartitionContext,
+    pending_events: u32,
+    doorbell_queues: u32,
+    ack_pending: bool,
+    run_quanta: u64,
+    reload_count: u64,
+}
+
 /// Complete 64-agent §7.3 test rig matching production hypervisor components.
 struct Cluster64 {
     map: StaticPartitionMap,
@@ -761,6 +863,7 @@ struct Cluster64 {
     shared_storage: Vec<AtomicVcpuSharedState>,
     contexts: Vec<PartitionContext>,
     schedulers: Vec<CoreScheduler>,
+    expected_quanta: Vec<u64>,
     active_users: ActiveUserTracker,
     doorbells: WorkerDoorbellTable,
     ack_queues: SnapAckQueueTable,
@@ -800,7 +903,7 @@ impl Cluster64 {
             .map(CoreScheduler::new)
             .collect();
         for s in &mut schedulers {
-            let _ = s.start(0);
+            assert_eq!(s.start(0), None);
         }
 
         let mut cluster = Self {
@@ -816,6 +919,7 @@ impl Cluster64 {
             shared_storage,
             contexts,
             schedulers,
+            expected_quanta: vec![0u64; MAX_AGENTS + 1],
             active_users: ActiveUserTracker::new(),
             doorbells: WorkerDoorbellTable::new(),
             ack_queues: SnapAckQueueTable::new(),
@@ -849,6 +953,17 @@ impl Cluster64 {
         );
         cluster.pt_mem.assert_pool_conservation();
         cluster
+    }
+
+    fn tick_core(&mut self, core_id: u16, now_ns: u64) -> Option<u16> {
+        let cidx = core_idx(core_id);
+        let out = self.schedulers[cidx].on_lapic_timer_tick(now_ns, false, None);
+        if out.host_preempt {
+            if let Some(prev) = out.prev_partition {
+                self.expected_quanta[usize::from(prev)] += 1;
+            }
+        }
+        out.next_partition
     }
 
     fn load_and_start_agent(&mut self, pid: u16, elf: &[u8]) {
@@ -897,6 +1012,8 @@ impl Cluster64 {
                 &self.xsave_cfg,
             )
             .expect("start");
+        // Fresh start always installs a fresh scheduler slot with run_quanta == 0.
+        self.expected_quanta[usize::from(pid)] = 0;
     }
 
     fn stop_agent(&mut self, pid: u16) -> Result<(), LifecycleError> {
@@ -922,10 +1039,7 @@ impl Cluster64 {
         )
     }
 
-    fn scrub_agent(
-        &mut self,
-        pid: u16,
-    ) -> Result<cvm_hv::partition_lifecycle::ScrubOutcome, LifecycleError> {
+    fn scrub_agent(&mut self, pid: u16) -> Result<ScrubOutcome, LifecycleError> {
         let cidx = core_idx(self.map.partition(pid).unwrap().core_id);
         let shared_refs: Vec<Option<&AtomicVcpuSharedState>> = self
             .shared_storage
@@ -951,14 +1065,213 @@ impl Cluster64 {
         )
     }
 
+    fn resume_stopped_agent(&mut self, pid: u16) -> Result<(), LifecycleError> {
+        let cidx = core_idx(self.map.partition(pid).unwrap().core_id);
+        let shared_refs: Vec<Option<&AtomicVcpuSharedState>> = self
+            .shared_storage
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i != 0).then_some(s))
+            .collect();
+        self.lifecycle.handle_start(
+            &self.map,
+            0,
+            pid,
+            &self.address_spaces,
+            &shared_refs,
+            &mut self.contexts,
+            &mut self.schedulers[cidx],
+            &self.active_users,
+            &self.doorbells,
+            &self.ack_queues,
+            &self.xsave_cfg,
+        )
+    }
+
     fn rotate_core_off(&mut self, core_id: u16, target_pid: u16, now_ns: &mut u64) {
         let cidx = core_idx(core_id);
         let mut spins = 0usize;
         while self.schedulers[cidx].current() == Some(target_pid) {
             *now_ns += HOST_QUANTUM_NS;
-            let _ = self.schedulers[cidx].on_lapic_timer_tick(*now_ns, false, None);
+            assert!(self.tick_core(core_id, *now_ns).is_some());
             spins += 1;
             assert!(spins <= 8, "core {core_id} stuck on agent {target_pid}");
+        }
+    }
+
+    fn dirty_all_64_agents(&mut self) {
+        let mut local_tlb = NoopLocalTlb::default();
+        let untyped_gpa = AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE;
+        let rw_bits = ProtFlags::READ.union(ProtFlags::WRITE).bits();
+        let rx_bits = ProtFlags::READ.union(ProtFlags::EXEC).bits();
+        let worker_shared_storage = [AtomicVcpuSharedState::new(), AtomicVcpuSharedState::new()];
+        let worker_shared = [&worker_shared_storage[0], &worker_shared_storage[1]];
+
+        for pid in 1..=(MAX_AGENTS as u16) {
+            let marker = (pid as u8).wrapping_mul(3).wrapping_add(0x11);
+            self.slot_mem.fill_agent_dirty_markers(pid, marker);
+
+            for asid in 1..=2u16 {
+                let va = 0x0000_2000_0000 + u64::from(asid) * 0x0020_0000;
+                let prot = if asid == 1 { rx_bits } else { rw_bits };
+                let gpa = untyped_gpa + u64::from(asid - 1) * PAGE_SIZE;
+                let res = mmu_map(
+                    &mut self.address_spaces,
+                    &mut self.pt_mem,
+                    &mut local_tlb,
+                    pid,
+                    asid,
+                    va,
+                    gpa,
+                    prot,
+                );
+                assert_eq!(
+                    res,
+                    Ok(MmuProgress {
+                        done: 1,
+                        status: 0,
+                        resume_vaddr: 0
+                    })
+                );
+            }
+
+            dirty_agent_context(
+                &mut self.contexts[usize::from(pid)],
+                &self.xsave_cfg,
+                pid,
+                marker,
+            );
+            self.shared_storage[usize::from(pid)]
+                .swap_pending_events(1u32 << (pid % 4), Ordering::Release);
+            let qmask = ring_index_to_mask(u32::from(pid % 4)).unwrap();
+            handle_dma_notify(
+                &self.map,
+                &self.doorbells,
+                &worker_shared,
+                pid,
+                qmask,
+                &mut self.ipi,
+            )
+            .expect("doorbell notify");
+            let worker = expected_worker_for_agent(pid);
+            let slot_off = SNAP_CTRL_G2P_DATA.offset as u32;
+            assert!(self
+                .ack_queues
+                .queue(worker)
+                .unwrap()
+                .record_slot(pid, slot_off)
+                .unwrap());
+        }
+    }
+
+    fn snapshot_all_except(&self, excluded_pid: u16) -> Vec<AgentSnapshot> {
+        let mut snaps = Vec::with_capacity(MAX_AGENTS - 1);
+        for pid in 1..=(MAX_AGENTS as u16) {
+            if pid == excluded_pid {
+                continue;
+            }
+            let sp = self.address_spaces.get(pid).expect("sibling AS live");
+            let kernel_root = sp
+                .agent_kernel_root()
+                .expect("sibling kernel root")
+                .root_hpa;
+            let mut user_roots = Vec::new();
+            for asid in 1..=2u16 {
+                if let Some(root) = sp.user_root(asid) {
+                    let va = 0x0000_2000_0000 + u64::from(asid) * 0x0020_0000;
+                    let pte = translate_user_leaf(&self.pt_mem, root.root_hpa, va)
+                        .expect("mapped leaf present");
+                    user_roots.push((asid, root.root_hpa, vec![(va, pte)]));
+                }
+            }
+            let w = expected_worker_for_agent(pid);
+            let cidx = core_idx(self.map.partition(pid).unwrap().core_id);
+            snaps.push(AgentSnapshot {
+                pid,
+                kernel_root,
+                user_roots,
+                mem: self.slot_mem.snapshot_agent(pid),
+                context: self.contexts[usize::from(pid)],
+                pending_events: self.shared_storage[usize::from(pid)]
+                    .load_pending_events(Ordering::Acquire),
+                doorbell_queues: self.doorbells.slot(w).unwrap().pending_queues_for(pid),
+                ack_pending: (self.ack_queues.queue(w).unwrap().pending_agents()
+                    & (1u64 << (pid - 1)))
+                    != 0,
+                run_quanta: self.expected_quanta[usize::from(pid)],
+                reload_count: self.lifecycle.slot(pid).unwrap().reload_count(),
+            });
+            assert_eq!(
+                self.schedulers[cidx].slot(pid).unwrap().run_quanta,
+                self.expected_quanta[usize::from(pid)]
+            );
+        }
+        snaps
+    }
+
+    fn assert_snapshots_exact(&self, snaps: &[AgentSnapshot]) {
+        for snap in snaps {
+            let pid = snap.pid;
+            assert_eq!(self.lifecycle.state(pid), Some(LifecycleSlotState::Running));
+            assert_eq!(
+                self.lifecycle.slot(pid).unwrap().reload_count(),
+                snap.reload_count,
+                "sibling {pid} reload_count changed"
+            );
+
+            let sp = self.address_spaces.get(pid).expect("sibling AS live");
+            assert_eq!(
+                sp.agent_kernel_root().expect("kernel root").root_hpa,
+                snap.kernel_root,
+                "sibling {pid} kernel root changed"
+            );
+            for (asid, root_hpa, leaves) in &snap.user_roots {
+                assert_eq!(
+                    sp.user_root(*asid).expect("user root").root_hpa,
+                    *root_hpa,
+                    "sibling {pid} ASID {asid} root changed"
+                );
+                for (va, expected_pte) in leaves {
+                    assert_eq!(
+                        translate_user_leaf(&self.pt_mem, *root_hpa, *va),
+                        Some(*expected_pte),
+                        "sibling {pid} ASID {asid} PTE at {va:#x} changed"
+                    );
+                }
+            }
+
+            assert_eq!(
+                self.slot_mem.snapshot_agent(pid),
+                snap.mem,
+                "sibling {pid} RAM/DMA/vcpu_state corrupted"
+            );
+            assert_eq!(
+                self.contexts[usize::from(pid)],
+                snap.context,
+                "sibling {pid} PartitionContext corrupted"
+            );
+            assert_eq!(
+                self.shared_storage[usize::from(pid)].load_pending_events(Ordering::Acquire),
+                snap.pending_events,
+                "sibling {pid} pending_events changed"
+            );
+            let w = expected_worker_for_agent(pid);
+            assert_eq!(
+                self.doorbells.slot(w).unwrap().pending_queues_for(pid),
+                snap.doorbell_queues,
+                "sibling {pid} doorbell mask changed"
+            );
+            assert_eq!(
+                (self.ack_queues.queue(w).unwrap().pending_agents() & (1u64 << (pid - 1))) != 0,
+                snap.ack_pending,
+                "sibling {pid} ack_queue pending bit changed"
+            );
+            let cidx = core_idx(self.map.partition(pid).unwrap().core_id);
+            assert_eq!(
+                self.schedulers[cidx].slot(pid).unwrap().run_quanta,
+                self.expected_quanta[usize::from(pid)],
+                "sibling {pid} run_quanta corrupted or lost"
+            );
         }
     }
 
@@ -973,7 +1286,7 @@ impl Cluster64 {
             let mut spins = 0usize;
             while self.schedulers[cidx].current() == Some(pid) && spins < 8 {
                 now_ns += HOST_QUANTUM_NS;
-                let _ = self.schedulers[cidx].on_lapic_timer_tick(now_ns, false, None);
+                assert!(self.tick_core(core_id, now_ns).is_some());
                 spins += 1;
             }
             if self.schedulers[cidx].current() == Some(pid) {
@@ -996,7 +1309,7 @@ impl Cluster64 {
                         | LifecycleSlotState::Loaded
                 )
             ) {
-                self.scrub_agent(pid).expect("scrub during teardown");
+                let _ = self.scrub_agent(pid).expect("scrub during teardown");
             }
         }
         assert!(self.address_spaces.destroy_partition(0, &mut self.pt_mem));
@@ -1005,27 +1318,6 @@ impl Cluster64 {
         assert_eq!(self.pt_mem.live_pool_frames(), 0);
         self.pt_mem.assert_pool_conservation();
     }
-}
-
-fn translate_user_leaf(pt_mem: &PoolBackedPtMem, root_hpa: FrameId, vaddr: u64) -> Option<u64> {
-    let i4 = ((vaddr >> 39) & 0x1FF) as usize;
-    let i3 = ((vaddr >> 30) & 0x1FF) as usize;
-    let i2 = ((vaddr >> 21) & 0x1FF) as usize;
-    let i1 = ((vaddr >> 12) & 0x1FF) as usize;
-    let pml4e = PageTableEntry(pt_mem.read_entry(root_hpa, i4));
-    if !pml4e.is_present() {
-        return None;
-    }
-    let pdpte = PageTableEntry(pt_mem.read_entry(pml4e.addr(), i3));
-    if !pdpte.is_present() {
-        return None;
-    }
-    let pde = PageTableEntry(pt_mem.read_entry(pdpte.addr(), i2));
-    if !pde.is_present() {
-        return None;
-    }
-    let pte = PageTableEntry(pt_mem.read_entry(pde.addr(), i1));
-    pte.is_present().then_some(pte.bits())
 }
 
 #[test]
@@ -1080,6 +1372,8 @@ fn section_7_3_layout_memory_budget_and_pinning() {
         assert_eq!(slice.hpa.len, 1006 * MIB);
         assert_eq!(slice.pt_quota_frames, AGENT_PT_QUOTA_FRAMES);
         assert!((AGENT_CORES_START..=AGENT_CORES_END).contains(&slice.core_id));
+        // Independent worker oracle catches alternating-vs-halves drift.
+        assert_eq!(slice.p0_worker_id, expected_worker_for_agent(pid));
         per_core_counts[core_idx(slice.core_id)] += 1;
         per_worker_counts[usize::from(slice.p0_worker_id)] += 1;
 
@@ -1173,25 +1467,27 @@ fn worker_doorbell_and_snap_ack_routing_splits_64_agents_strictly_32_32() {
 
     let mut worker_counts = [0usize; 2];
     for pid in 1..=(MAX_AGENTS as u16) {
-        let assigned_worker = map.worker_for_agent(pid).expect("assigned worker");
-        let other_worker = 1 - assigned_worker;
-        let assigned_core = map.worker_core(assigned_worker).expect("worker core");
-        worker_counts[usize::from(assigned_worker)] += 1;
+        let expected_worker = expected_worker_for_agent(pid);
+        let expected_core = expected_worker; // worker 0 -> core 0, worker 1 -> core 1
+        let other_worker = 1 - expected_worker;
+        assert_eq!(map.worker_for_agent(pid), Some(expected_worker));
+        assert_eq!(map.worker_core(expected_worker), Some(expected_core));
+        worker_counts[usize::from(expected_worker)] += 1;
 
         let qmask = ring_index_to_mask(u32::from(pid % 4)).expect("valid queue mask");
         let prev_ipis = ipi.doorbells.len();
         let outcome = handle_dma_notify(&map, &doorbells, &worker_shared, pid, qmask, &mut ipi)
             .expect("dma notify");
 
-        assert_eq!(outcome.worker_id, assigned_worker);
-        assert_eq!(outcome.target_core_id, assigned_core);
+        assert_eq!(outcome.worker_id, expected_worker);
+        assert_eq!(outcome.target_core_id, expected_core);
         assert!(doorbells
-            .slot(assigned_worker)
+            .slot(expected_worker)
             .unwrap()
             .has_agent_pending(pid));
         assert_eq!(
             doorbells
-                .slot(assigned_worker)
+                .slot(expected_worker)
                 .unwrap()
                 .pending_queues_for(pid),
             qmask
@@ -1205,18 +1501,18 @@ fn worker_doorbell_and_snap_ack_routing_splits_64_agents_strictly_32_32() {
             0
         );
         assert_eq!(
-            worker_shared[usize::from(assigned_worker)].load_pending_events(Ordering::Acquire)
+            worker_shared[usize::from(expected_worker)].load_pending_events(Ordering::Acquire)
                 & P0_EV_AGENT_DOORBELL,
             P0_EV_AGENT_DOORBELL
         );
-        assert_eq!(ipi.doorbells[prev_ipis..], [assigned_core]);
+        assert_eq!(ipi.doorbells[prev_ipis..], [expected_core]);
 
         // Also populate SnapAckQueue strictly on the assigned worker.
         let slot_off =
             (SNAP_CTRL_G2P_DATA.offset + usize::from(pid % 8) * SNAP_CTRL_G2P_SLOT_SIZE) as u32;
         assert_eq!(
             ack_queues
-                .queue(assigned_worker)
+                .queue(expected_worker)
                 .unwrap()
                 .record_slot(pid, slot_off),
             Ok(true)
@@ -1226,7 +1522,7 @@ fn worker_doorbell_and_snap_ack_routing_splits_64_agents_strictly_32_32() {
 
     // Clearing one agent affects ONLY that agent on its assigned worker.
     let target = 29u16;
-    let target_worker = map.worker_for_agent(target).unwrap();
+    let target_worker = expected_worker_for_agent(target);
     let other_worker = 1 - target_worker;
     assert_ne!(doorbells.clear_agent_all(target), 0);
     assert_eq!(ack_queues.clear_agent_all(target), 1);
@@ -1256,7 +1552,7 @@ fn worker_doorbell_and_snap_ack_routing_splits_64_agents_strictly_32_32() {
 
     for pid in 1..=(MAX_AGENTS as u16) {
         if pid != target {
-            let w = map.worker_for_agent(pid).unwrap();
+            let w = expected_worker_for_agent(pid);
             assert!(doorbells.slot(w).unwrap().has_agent_pending(pid));
         }
     }
@@ -1278,7 +1574,8 @@ fn full_64_agent_bringup_and_pt_quota_isolation() {
     assert_eq!(victim_limit, AGENT_PT_QUOTA_FRAMES as usize);
 
     let untyped_gpa = AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE;
-    let rw_bits = ProtFlags::READ.union(ProtFlags::WRITE).bits();
+    let rw_prot = ProtFlags::READ.union(ProtFlags::WRITE);
+    let rw_bits = rw_prot.bits();
     let mut mapped_count = 0u64;
     let mut hit_enomem = false;
 
@@ -1295,7 +1592,17 @@ fn full_64_agent_bringup_and_pt_quota_isolation() {
             untyped_gpa,
             rw_bits,
         ) {
-            Ok(_) => mapped_count += 1,
+            Ok(prog) => {
+                assert_eq!(
+                    prog,
+                    MmuProgress {
+                        done: 1,
+                        status: 0,
+                        resume_vaddr: 0
+                    }
+                );
+                mapped_count += 1;
+            }
             Err(HvStatus::Enomem) => {
                 hit_enomem = true;
                 break;
@@ -1333,21 +1640,40 @@ fn full_64_agent_bringup_and_pt_quota_isolation() {
     );
     assert_eq!(c.pt_mem.free_count(), free_before_retry);
 
-    // All 63 other agents still allocate and map user ASID pages cleanly.
+    // All 63 other agents still allocate and map user ASID pages with exact leaf PTEs.
     for pid in 2..=(MAX_AGENTS as u16) {
+        let va = 0x0000_4000_0000u64;
         let res = mmu_map(
             &mut c.address_spaces,
             &mut c.pt_mem,
             &mut local_tlb,
             pid,
             1,
-            0x0000_4000_0000,
+            va,
             untyped_gpa,
             rw_bits,
         );
-        assert!(
-            res.is_ok(),
-            "sibling agent {pid} blocked by agent 1 quota: {res:?}"
+        assert_eq!(
+            res,
+            Ok(MmuProgress {
+                done: 1,
+                status: 0,
+                resume_vaddr: 0
+            }),
+            "sibling agent {pid} blocked by agent 1 quota"
+        );
+        let root_hpa = c
+            .address_spaces
+            .get(pid)
+            .unwrap()
+            .user_root(1)
+            .unwrap()
+            .root_hpa;
+        let expected_hpa = c.map.gpa_to_hpa(pid, untyped_gpa).unwrap();
+        let expected_pte = encode_user_leaf_4k(expected_hpa, rw_prot);
+        assert_eq!(
+            translate_user_leaf(&c.pt_mem, root_hpa, va),
+            Some(expected_pte)
         );
     }
 
@@ -1360,349 +1686,420 @@ fn full_64_agent_bringup_and_pt_quota_isolation() {
 }
 
 #[test]
-fn single_agent_restart_isolates_all_63_siblings_on_packed_core() {
+fn single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores() {
     let mut c = Cluster64::boot_all_64();
     let mut local_tlb = NoopLocalTlb::default();
     let untyped_gpa = AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE;
     let rw_bits = ProtFlags::READ.union(ProtFlags::WRITE).bits();
-    let rx_bits = ProtFlags::READ.union(ProtFlags::EXEC).bits();
 
-    // Verify core 2 holds 5 agents and pick the middle one as target.
-    let core2_agents = agents_on_core(&c.map, 2);
-    assert_eq!(
-        core2_agents.len(),
-        5,
-        "core 2 must be heavily packed with 5 agents"
-    );
-    let target = core2_agents[2];
-    let siblings_on_core2: Vec<u16> = core2_agents
-        .iter()
-        .copied()
-        .filter(|&p| p != target)
-        .collect();
-    assert_eq!(siblings_on_core2.len(), 4);
-
-    // Populate live user ASIDs, dirty RAM/DMA/vcpu_state, GPRs, segment bases, XSAVE,
-    // doorbells, SnapAckQueue slots, and pending events across ALL 64 agents.
-    let worker_shared_storage = [AtomicVcpuSharedState::new(), AtomicVcpuSharedState::new()];
-    let worker_shared = [&worker_shared_storage[0], &worker_shared_storage[1]];
-
-    for pid in 1..=(MAX_AGENTS as u16) {
-        let marker = (pid as u8).wrapping_mul(3).wrapping_add(0x11);
-        c.slot_mem.fill_agent_dirty_markers(pid, marker);
-
-        // User ASIDs 1 and 2 live on every agent; target also has ASID 3.
-        let asid_count = if pid == target { 3u16 } else { 2u16 };
-        for asid in 1..=asid_count {
-            let va = 0x0000_2000_0000 + u64::from(asid) * 0x0020_0000;
-            let prot = if asid == 1 { rx_bits } else { rw_bits };
-            mmu_map(
-                &mut c.address_spaces,
-                &mut c.pt_mem,
-                &mut local_tlb,
-                pid,
-                asid,
-                va,
-                untyped_gpa + u64::from(asid - 1) * PAGE_SIZE,
-                prot,
-            )
-            .expect("live user ASID map");
-        }
-
-        // Dirty GPRs, segment bases, and full 4 KiB XSAVE payload.
-        let ctx = &mut c.contexts[usize::from(pid)];
-        ctx.gprs.rax = 0xAAAA_0000_0000_0000 | u64::from(pid);
-        ctx.gprs.rbx = 0xBBBB_0000_0000_0000 | u64::from(pid);
-        ctx.gprs.rip = 0x0010_0040 + u64::from(pid) * 0x10;
-        ctx.gprs.rsp = INITIAL_RSP - u64::from(pid) * 0x10;
-        ctx.segment_bases = SegmentBases {
-            fs_base: 0x0000_7000_0000_0000 + u64::from(pid) * 0x1000,
-            gs_base: 0x0000_7100_0000_0000 + u64::from(pid) * 0x1000,
-            kernel_gs_base: 0x0000_7200_0000_0000 + u64::from(pid) * 0x1000,
-        };
-        ctx.xsave.as_bytes_mut()[512..1024].fill(marker);
-
-        c.shared_storage[usize::from(pid)]
-            .swap_pending_events(1u32 << (pid % 4), Ordering::Release);
-        let qmask = ring_index_to_mask(u32::from(pid % 4)).unwrap();
-        handle_dma_notify(&c.map, &c.doorbells, &worker_shared, pid, qmask, &mut c.ipi)
-            .expect("doorbell notify");
-        let worker = c.map.worker_for_agent(pid).unwrap();
-        let slot_off = SNAP_CTRL_G2P_DATA.offset as u32;
-        assert!(c
-            .ack_queues
-            .queue(worker)
-            .unwrap()
-            .record_slot(pid, slot_off)
-            .unwrap());
-    }
+    c.dirty_all_64_agents();
 
     // Advance all 14 agent cores through 5 host quanta (10 ms) so every agent runs.
     let mut now_ns = 0u64;
     for _tick in 0..5 {
         now_ns += HOST_QUANTUM_NS;
-        for sched in &mut c.schedulers {
-            let _ = sched.on_lapic_timer_tick(now_ns, false, None);
+        for core_id in AGENT_CORES_START..=AGENT_CORES_END {
+            assert!(c.tick_core(core_id, now_ns).is_some());
         }
     }
     for pid in 1..=(MAX_AGENTS as u16) {
         let cidx = core_idx(c.map.partition(pid).unwrap().core_id);
-        assert!(
-            c.schedulers[cidx].slot(pid).unwrap().run_quanta >= 1,
-            "agent {pid} did not receive a quantum"
+        assert!(c.expected_quanta[usize::from(pid)] >= 1);
+        assert_eq!(
+            c.schedulers[cidx].slot(pid).unwrap().run_quanta,
+            c.expected_quanta[usize::from(pid)]
         );
     }
 
-    // Snapshot all 63 non-target agents before restarting `target`.
-    struct SiblingSnap {
-        pid: u16,
-        user_roots: [FrameId; 2],
-        leaf_ptes: [Option<u64>; 2],
-        ram_dma_vcpu: AgentMemSnapshot,
-        rax: u64,
-        rbx: u64,
-        fs_base: u64,
-        xsave_byte: u8,
-        pending_events: u32,
-        doorbell_queues: u32,
-        run_quanta: u64,
-        reload_count: u64,
-    }
-    let mut snaps = Vec::with_capacity(63);
-    for pid in 1..=(MAX_AGENTS as u16) {
-        if pid == target {
-            continue;
-        }
-        let sp = c.address_spaces.get(pid).unwrap();
-        let r1 = sp.user_root(1).unwrap().root_hpa;
-        let r2 = sp.user_root(2).unwrap().root_hpa;
-        let pte1 = translate_user_leaf(&c.pt_mem, r1, 0x0000_2020_0000);
-        let pte2 = translate_user_leaf(&c.pt_mem, r2, 0x0000_2040_0000);
-        let ctx = &c.contexts[usize::from(pid)];
-        let w = c.map.worker_for_agent(pid).unwrap();
-        let cidx = core_idx(c.map.partition(pid).unwrap().core_id);
-        snaps.push(SiblingSnap {
-            pid,
-            user_roots: [r1, r2],
-            leaf_ptes: [pte1, pte2],
-            ram_dma_vcpu: c.slot_mem.snapshot_agent(pid),
-            rax: ctx.gprs.rax,
-            rbx: ctx.gprs.rbx,
-            fs_base: ctx.segment_bases.fs_base,
-            xsave_byte: ctx.xsave.as_bytes()[600],
-            pending_events: c.shared_storage[usize::from(pid)]
-                .load_pending_events(Ordering::Acquire),
-            doorbell_queues: c.doorbells.slot(w).unwrap().pending_queues_for(pid),
-            run_quanta: c.schedulers[cidx].slot(pid).unwrap().run_quanta,
-            reload_count: c.lifecycle.slot(pid).unwrap().reload_count(),
-        });
-    }
+    // Exercise full restart + complete 63-sibling verification for:
+    //   1. `pid 29` (middle of 5-agent `core 2`), with a sibling actively holding a user ASID.
+    //   2. A target on 4-agent `core 10`.
+    //   3. `pid 64` (normal non-fault restart on `core 9`).
+    let core2_agents = agents_on_core(&c.map, 2);
+    assert_eq!(core2_agents.len(), 5);
+    let core10_agents = agents_on_core(&c.map, 10);
+    assert_eq!(core10_agents.len(), 4);
+    let target_list = [core2_agents[2], core10_agents[1], 64u16];
 
-    let target_used_frames = c.address_spaces.get(target).unwrap().quota().used_frames();
-    let pool_free_before = c.pt_mem.free_count();
+    for &target in &target_list {
+        let target_core = c.map.partition(target).unwrap().core_id;
+        let core_agents = agents_on_core(&c.map, target_core);
+        let c_idx = core_idx(target_core);
 
-    // Put target in active user ASID on core 2; Stop must reject with PartitionActiveOnCore.
-    assert_eq!(
-        c.active_users
-            .try_enter_user_asid(2, target, &c.shared_storage[usize::from(target)]),
-        Ok(false) // pending event prevents entering user ASID — clear once to simulate live entry
-    );
-    let saved_target_ev =
-        c.shared_storage[usize::from(target)].swap_pending_events(0, Ordering::AcqRel);
-    assert_eq!(
-        c.active_users
-            .try_enter_user_asid(2, target, &c.shared_storage[usize::from(target)]),
-        Ok(true)
-    );
-    assert!(matches!(
-        c.stop_agent(target),
-        Err(LifecycleError::PartitionActiveOnCore {
-            partition_id,
-            core_id: 2
-        }) if partition_id == target
-    ));
-    assert_eq!(
-        c.lifecycle.state(target),
-        Some(LifecycleSlotState::Quiescing)
-    );
-    c.shared_storage[usize::from(target)].swap_pending_events(saved_target_ev, Ordering::Release);
+        // Give target an extra user ASID 3 so multi-ASID flush-before-free is exercised.
+        let asid3_va = 0x0000_2060_0000u64;
+        assert_eq!(
+            mmu_map(
+                &mut c.address_spaces,
+                &mut c.pt_mem,
+                &mut local_tlb,
+                target,
+                3,
+                asid3_va,
+                untyped_gpa + 2 * PAGE_SIZE,
+                rw_bits,
+            ),
+            Ok(MmuProgress {
+                done: 1,
+                status: 0,
+                resume_vaddr: 0
+            })
+        );
 
-    // Exit user ASID and rotate core 2 off target's kernel ASID.
-    c.active_users.exit_user_asid(2, target);
-    c.rotate_core_off(2, target, &mut now_ns);
-
-    // Stop target cleanly.
-    c.stop_agent(target).expect("stop target");
-    assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Stopped));
-
-    // Attach shared sequence counter to prove synchronous TLB shootdown finishes strictly
-    // BEFORE the very first PT frame is freed back to the pool.
-    c.slot_mem.reset_audit();
-    c.tlb.clear();
-    let seq = Arc::new(AtomicU64::new(0));
-    c.tlb.seq = Some(Arc::clone(&seq));
-    c.pt_mem.attach_seq(Arc::clone(&seq));
-
-    let scrub_out = c.scrub_agent(target).expect("scrub target");
-    assert_eq!(scrub_out.destroyed_user_asids, 3);
-    assert!(scrub_out.destroyed_kernel_asid);
-    assert_ne!(scrub_out.cleared_doorbells, 0);
-    assert_eq!(scrub_out.cleared_snap_acks, 1);
-
-    // Ordering: all target ASIDs (1, 2, 3) + kernel ASID (0) flushed on core 2 ONLY, before free!
-    assert_eq!(c.tlb.calls, vec![(2, 1), (2, 2), (2, 3), (2, 0)]);
-    let first_free = c.pt_mem.first_free_seq.expect("PT frames freed on scrub");
-    assert!(
-        c.tlb.last_flush_seq < first_free,
-        "TLB shootdown ({}) must complete strictly before first frame free ({})",
-        c.tlb.last_flush_seq,
-        first_free
-    );
-    c.pt_mem.clear_seq();
-    c.tlb.seq = None;
-
-    // Exact PT frame return and full RAM/DMA/vcpu/context scrub verification.
-    assert_eq!(c.pt_mem.free_count(), pool_free_before + target_used_frames);
-    assert!(c.address_spaces.get(target).is_none());
-    c.slot_mem.assert_agent_completely_zero(target);
-    assert_eq!(
-        c.slot_mem.zero_ram_calls[&target],
-        vec![(0, c.map.partition(target).unwrap().hpa.len)]
-    );
-    assert_eq!(c.slot_mem.zero_dma_calls[&target], 1);
-    assert_eq!(c.slot_mem.scrub_vcpu_calls[&target], 1);
-    let tctx = &c.contexts[usize::from(target)];
-    assert_eq!(tctx.gprs.rax, 0);
-    assert_eq!(tctx.gprs.rbx, 0);
-    assert_eq!(tctx.segment_bases.fs_base, 0);
-    assert!(tctx.xsave.as_bytes().iter().all(|&b| b == 0));
-    assert_eq!(
-        c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire),
-        0
-    );
-
-    // Zero scrub calls touched any of the 63 sibling agents.
-    for pid in 1..=(MAX_AGENTS as u16) {
-        if pid != target {
-            assert!(c.slot_mem.zero_ram_calls[&pid].is_empty());
-            assert_eq!(c.slot_mem.zero_dma_calls[&pid], 0);
-            assert_eq!(c.slot_mem.scrub_vcpu_calls[&pid], 0);
-        }
-    }
-
-    // While target is scrubbed/unregistered, all 4 core-2 siblings AND all 59 agents
-    // on the other 13 agent cores keep rotating cleanly under 2 ms host quanta.
-    let c2_idx = core_idx(2);
-    assert!(c.schedulers[c2_idx].slot(target).is_none());
-    let mut seen_during_restart = BTreeSet::new();
-    for _ in 0..4 {
-        now_ns += HOST_QUANTUM_NS;
-        let out = c.schedulers[c2_idx].on_lapic_timer_tick(now_ns, false, None);
-        let cur = out.next_partition.expect("sibling runnable on core 2");
-        assert_ne!(cur, target);
-        seen_during_restart.insert(cur);
-        for (idx, sched) in c.schedulers.iter_mut().enumerate() {
-            if idx != c2_idx {
-                let tick = sched.on_lapic_timer_tick(now_ns, false, None);
-                assert!(tick.next_partition.is_some());
-            }
-        }
-    }
-    assert_eq!(seen_during_restart.len(), 4);
-
-    // Reload target with a fresh distinct ELF64 image and start it.
-    let elf_v2 = make_static_elf(ELF_TEXT_VADDR_V2, 0xCC, 0xDD);
-    c.load_and_start_agent(target, &elf_v2);
-    assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Running));
-    assert_eq!(c.lifecycle.slot(target).unwrap().reload_count(), 2);
-    assert!(!c.lifecycle.slot(target).unwrap().scrub_required());
-    assert_eq!(
-        c.lifecycle
-            .slot(target)
+        let old_kernel_root = c
+            .address_spaces
+            .get(target)
             .unwrap()
-            .loaded()
+            .agent_kernel_root()
             .unwrap()
-            .entry_point,
-        ELF_TEXT_VADDR_V2
-    );
-    // Fresh RAM contains new .text at V2, zero old .text at V1, and clean DMA.
-    assert!(c
-        .slot_mem
-        .read_ram_page(target, ELF_TEXT_VADDR_V2)
-        .iter()
-        .all(|&b| b == 0xCC));
-    assert!(c
-        .slot_mem
-        .read_ram_page(target, ELF_TEXT_VADDR_V1)
-        .iter()
-        .all(|&b| b == 0));
-    assert!(c.slot_mem.read_dma_page(target, 0).iter().all(|&b| b == 0));
-    assert!(c.slot_mem.vcpu_marker(target).iter().all(|&b| b == 0));
+            .root_hpa;
+        let snaps = c.snapshot_all_except(target);
+        let target_used_frames = c.address_spaces.get(target).unwrap().quota().used_frames();
+        let pool_free_before = c.pt_mem.free_count();
+        let target_worker = expected_worker_for_agent(target);
+        let target_ev =
+            c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire);
+        let target_db = c
+            .doorbells
+            .slot(target_worker)
+            .unwrap()
+            .pending_queues_for(target);
+        assert_ne!(target_ev, 0);
+        assert_ne!(target_db, 0);
 
-    // Rotate core 2 through 5 full host quanta: target + all 4 siblings run.
-    let mut seen_after_restart = BTreeSet::new();
-    for _ in 0..5 {
-        now_ns += HOST_QUANTUM_NS;
-        let out = c.schedulers[c2_idx].on_lapic_timer_tick(now_ns, false, None);
-        seen_after_restart.insert(out.next_partition.unwrap());
-    }
-    assert_eq!(seen_after_restart.len(), 5);
-    assert!(seen_after_restart.contains(&target));
-
-    // Verify exact SnapAckQueue per-worker isolation (only target cleared).
-    let target_worker = c.map.worker_for_agent(target).unwrap();
-    let other_worker = 1 - target_worker;
-    assert_eq!(c.ack_queues.queue(target_worker).unwrap().len(), 31);
-    assert_eq!(c.ack_queues.queue(other_worker).unwrap().len(), 32);
-    assert_eq!(
-        c.ack_queues.queue(target_worker).unwrap().pending_agents() & (1u64 << (target - 1)),
-        0
-    );
-
-    // Confirm ALL 63 other agents remained completely untouched and Running.
-    for snap in snaps {
-        let pid = snap.pid;
-        assert_eq!(c.lifecycle.state(pid), Some(LifecycleSlotState::Running));
+        // 1. Stop rejects while target is executing user ASID on `target_core`.
+        let saved_ev =
+            c.shared_storage[usize::from(target)].swap_pending_events(0, Ordering::AcqRel);
         assert_eq!(
-            c.lifecycle.slot(pid).unwrap().reload_count(),
-            snap.reload_count
+            c.active_users.try_enter_user_asid(
+                target_core,
+                target,
+                &c.shared_storage[usize::from(target)]
+            ),
+            Ok(true)
         );
-
-        let sp = c.address_spaces.get(pid).expect("sibling AS still live");
-        assert_eq!(sp.user_root(1).unwrap().root_hpa, snap.user_roots[0]);
-        assert_eq!(sp.user_root(2).unwrap().root_hpa, snap.user_roots[1]);
+        assert!(matches!(
+            c.stop_agent(target),
+            Err(LifecycleError::PartitionActiveOnCore {
+                partition_id,
+                core_id,
+            }) if partition_id == target && core_id == target_core
+        ));
         assert_eq!(
-            translate_user_leaf(&c.pt_mem, snap.user_roots[0], 0x0000_2020_0000),
-            snap.leaf_ptes[0]
+            c.lifecycle.state(target),
+            Some(LifecycleSlotState::Quiescing)
+        );
+        c.shared_storage[usize::from(target)].swap_pending_events(saved_ev, Ordering::Release);
+
+        // Exit user ASID, rotate core off target, and stop cleanly.
+        c.active_users.exit_user_asid(target_core, target);
+        c.rotate_core_off(target_core, target, &mut now_ns);
+        c.stop_agent(target).expect("stop target");
+        assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Stopped));
+
+        // Stop MUST preserve pending events, doorbell bits, and SnapAckQueue bits (for resume).
+        assert_eq!(
+            c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire),
+            target_ev,
+            "Stop must not drain pending_events"
         );
         assert_eq!(
-            translate_user_leaf(&c.pt_mem, snap.user_roots[1], 0x0000_2040_0000),
-            snap.leaf_ptes[1]
-        );
-
-        assert_eq!(c.slot_mem.snapshot_agent(pid), snap.ram_dma_vcpu);
-        let ctx = &c.contexts[usize::from(pid)];
-        assert_eq!(ctx.gprs.rax, snap.rax);
-        assert_eq!(ctx.gprs.rbx, snap.rbx);
-        assert_eq!(ctx.segment_bases.fs_base, snap.fs_base);
-        assert!(ctx.xsave.as_bytes()[512..1024]
-            .iter()
-            .all(|&b| b == snap.xsave_byte));
-        assert_eq!(
-            c.shared_storage[usize::from(pid)].load_pending_events(Ordering::Acquire),
-            snap.pending_events
-        );
-        let w = c.map.worker_for_agent(pid).unwrap();
-        assert_eq!(
-            c.doorbells.slot(w).unwrap().pending_queues_for(pid),
-            snap.doorbell_queues
+            c.doorbells
+                .slot(target_worker)
+                .unwrap()
+                .pending_queues_for(target),
+            target_db,
+            "Stop must not drain doorbells"
         );
         assert_ne!(
-            c.ack_queues.queue(w).unwrap().pending_agents() & (1u64 << (pid - 1)),
+            c.ack_queues.queue(target_worker).unwrap().pending_agents() & (1u64 << (target - 1)),
+            0,
+            "Stop must not drain SnapAckQueue"
+        );
+
+        // 2. Verify clean Stop -> Start resume preserves pending events/doorbells/ack bits.
+        c.resume_stopped_agent(target)
+            .expect("resume stopped target");
+        assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Running));
+        assert!(!c.active_users.is_halted(target));
+        assert_eq!(
+            c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire),
+            target_ev
+        );
+        assert_eq!(
+            c.doorbells
+                .slot(target_worker)
+                .unwrap()
+                .pending_queues_for(target),
+            target_db
+        );
+
+        // Stop again for full scrub -> reload -> start restart.
+        c.rotate_core_off(target_core, target, &mut now_ns);
+        c.stop_agent(target).expect("stop before scrub");
+
+        // 3. Scrub MUST reject while target is still active in user ASID on `target_core`.
+        let saved_ev2 =
+            c.shared_storage[usize::from(target)].swap_pending_events(0, Ordering::AcqRel);
+        assert_eq!(
+            c.active_users.try_enter_user_asid(
+                target_core,
+                target,
+                &c.shared_storage[usize::from(target)]
+            ),
+            Ok(true)
+        );
+        assert!(matches!(
+            c.scrub_agent(target),
+            Err(LifecycleError::PartitionActiveOnCore {
+                partition_id,
+                core_id,
+            }) if partition_id == target && core_id == target_core
+        ));
+        assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Stopped));
+        c.shared_storage[usize::from(target)].swap_pending_events(saved_ev2, Ordering::Release);
+        c.active_users.exit_user_asid(target_core, target);
+
+        // Put a sibling on the SAME core into an active user ASID during target's restart.
+        let sibling_on_core = core_agents.iter().copied().find(|&p| p != target).unwrap();
+        let sib_saved_ev =
+            c.shared_storage[usize::from(sibling_on_core)].swap_pending_events(0, Ordering::AcqRel);
+        assert_eq!(
+            c.active_users.try_enter_user_asid(
+                target_core,
+                sibling_on_core,
+                &c.shared_storage[usize::from(sibling_on_core)],
+            ),
+            Ok(true)
+        );
+
+        // Clear halted right before scrub to ensure `handle_scrub` itself calls `mark_halted`.
+        c.active_users.clear_halted(target);
+        assert!(!c.active_users.is_halted(target));
+
+        // Attach sequence counter to verify synchronous TLB shootdown completes before free.
+        c.slot_mem.reset_audit();
+        c.tlb.clear();
+        let seq = Arc::new(AtomicU64::new(0));
+        c.tlb.seq = Some(Arc::clone(&seq));
+        c.pt_mem.attach_seq(Arc::clone(&seq));
+
+        let scrub_out = c.scrub_agent(target).expect("scrub target");
+        assert_eq!(scrub_out.destroyed_user_asids, 3);
+        assert!(scrub_out.destroyed_kernel_asid);
+        assert_ne!(scrub_out.cleared_doorbells, 0);
+        assert_eq!(scrub_out.cleared_snap_acks, 1);
+        assert!(
+            c.active_users.is_halted(target),
+            "handle_scrub must mark target halted"
+        );
+        // Same-core sibling stays active in its user ASID!
+        assert_eq!(
+            c.active_users.active_partition(target_core),
+            sibling_on_core
+        );
+
+        // Shootdown hits ONLY `target_core` for PCIDs [1, 2, 3, 0] strictly before first free.
+        assert_eq!(
+            c.tlb.calls,
+            vec![
+                (target_core, 1),
+                (target_core, 2),
+                (target_core, 3),
+                (target_core, 0)
+            ]
+        );
+        let first_free = c.pt_mem.first_free_seq.expect("PT frames freed on scrub");
+        assert!(c.tlb.last_flush_seq < first_free);
+        c.pt_mem.clear_seq();
+        c.tlb.seq = None;
+
+        // Exact PT frame return and COMPLETE scrub zeroization (every GPR, seg base, all 4 KiB XSAVE).
+        assert_eq!(c.pt_mem.free_count(), pool_free_before + target_used_frames);
+        assert!(c.address_spaces.get(target).is_none());
+        c.slot_mem.assert_agent_completely_zero(target);
+        assert_eq!(
+            c.slot_mem.zero_ram_calls[&target],
+            vec![(0, c.map.partition(target).unwrap().hpa.len)]
+        );
+        assert_eq!(c.slot_mem.zero_dma_calls[&target], 1);
+        assert_eq!(c.slot_mem.scrub_vcpu_calls[&target], 1);
+        let tctx = &c.contexts[usize::from(target)];
+        assert_eq!(tctx.gprs, SavedGprs::zeroed());
+        assert_eq!(tctx.segment_bases, SegmentBases::zeroed());
+        assert!(tctx.xsave.as_bytes().iter().all(|&b| b == 0));
+        assert_eq!(
+            c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire),
             0
         );
-        let cidx = core_idx(c.map.partition(pid).unwrap().core_id);
-        assert!(c.schedulers[cidx].slot(pid).unwrap().run_quanta >= snap.run_quanta);
+        assert_eq!(
+            c.doorbells
+                .slot(target_worker)
+                .unwrap()
+                .pending_queues_for(target),
+            0
+        );
+        assert_eq!(
+            c.ack_queues.queue(target_worker).unwrap().pending_agents() & (1u64 << (target - 1)),
+            0
+        );
+
+        // Zero scrub calls touched any of the 63 sibling agents.
+        for pid in 1..=(MAX_AGENTS as u16) {
+            if pid != target {
+                assert!(c.slot_mem.zero_ram_calls[&pid].is_empty());
+                assert_eq!(c.slot_mem.zero_dma_calls[&pid], 0);
+                assert_eq!(c.slot_mem.scrub_vcpu_calls[&pid], 0);
+            }
+        }
+
+        // Rotate all 14 agent cores during the restart window.
+        assert!(c.schedulers[c_idx].slot(target).is_none());
+        let mut seen_during_restart = BTreeSet::new();
+        for _ in 0..(core_agents.len() - 1) {
+            now_ns += HOST_QUANTUM_NS;
+            for core_id in AGENT_CORES_START..=AGENT_CORES_END {
+                let cur = c.tick_core(core_id, now_ns).expect("runnable agent");
+                if core_id == target_core {
+                    assert_ne!(cur, target);
+                    seen_during_restart.insert(cur);
+                }
+            }
+        }
+        assert_eq!(seen_during_restart.len(), core_agents.len() - 1);
+
+        // Release sibling's active user ASID and restore its saved event mask before comparing.
+        assert_eq!(
+            c.active_users.active_partition(target_core),
+            sibling_on_core
+        );
+        c.active_users.exit_user_asid(target_core, sibling_on_core);
+        c.shared_storage[usize::from(sibling_on_core)]
+            .swap_pending_events(sib_saved_ev, Ordering::Release);
+
+        // Reload target with a fresh distinct ELF64 (V2) and start it.
+        let elf_v2 = make_static_elf(ELF_TEXT_VADDR_V2, 0xCC, 0xDD);
+        c.load_and_start_agent(target, &elf_v2);
+        assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Running));
+        assert!(!c.active_users.is_halted(target));
+        assert_eq!(c.lifecycle.slot(target).unwrap().reload_count(), 2);
+        assert!(!c.lifecycle.slot(target).unwrap().scrub_required());
+        assert_eq!(
+            c.lifecycle
+                .slot(target)
+                .unwrap()
+                .loaded()
+                .unwrap()
+                .entry_point,
+            ELF_TEXT_VADDR_V2
+        );
+
+        // Verify target's fresh post-restart context (exact V2 rip, rsp, CPL3 rflags, zero segs, clean XSAVE).
+        let started_ctx = &c.contexts[usize::from(target)];
+        assert_eq!(started_ctx.gprs.rip, ELF_TEXT_VADDR_V2);
+        assert_eq!(started_ctx.gprs.rsp, INITIAL_RSP);
+        assert_eq!(started_ctx.gprs.rflags, INITIAL_CPL3_RFLAGS);
+        assert_eq!(started_ctx.segment_bases, SegmentBases::zeroed());
+        assert_eq!(
+            started_ctx.xsave,
+            XsaveArea::new_init(&c.xsave_cfg).unwrap()
+        );
+
+        // Verify old user ASIDs 1..=3 are gone, fresh kernel root exists, and re-entry works.
+        let new_sp = c.address_spaces.get(target).unwrap();
+        assert!(new_sp.user_root(1).is_none());
+        assert!(new_sp.user_root(2).is_none());
+        assert!(new_sp.user_root(3).is_none());
+        let new_kernel_root = new_sp.agent_kernel_root().unwrap().root_hpa;
+        assert!(
+            new_kernel_root == old_kernel_root || c.pt_mem.frames.contains_key(&new_kernel_root)
+        );
+        assert_eq!(
+            c.active_users.try_enter_user_asid(
+                target_core,
+                target,
+                &c.shared_storage[usize::from(target)]
+            ),
+            Ok(true)
+        );
+        c.active_users.exit_user_asid(target_core, target);
+
+        // Fresh RAM has new .text at V2, zero old .text at V1, clean DMA/vcpu_state.
+        assert!(c
+            .slot_mem
+            .read_ram_page(target, ELF_TEXT_VADDR_V2)
+            .iter()
+            .all(|&b| b == 0xCC));
+        assert!(c
+            .slot_mem
+            .read_ram_page(target, ELF_TEXT_VADDR_V1)
+            .iter()
+            .all(|&b| b == 0));
+        assert!(c.slot_mem.read_dma_page(target, 0).iter().all(|&b| b == 0));
+        assert!(c.slot_mem.vcpu_marker(target).iter().all(|&b| b == 0));
+
+        // Full quantum cycle on target's core includes target and all siblings.
+        let mut seen_after_restart = BTreeSet::new();
+        for _ in 0..core_agents.len() {
+            now_ns += HOST_QUANTUM_NS;
+            let cur = c.tick_core(target_core, now_ns).expect("runnable agent");
+            seen_after_restart.insert(cur);
+        }
+        assert_eq!(seen_after_restart.len(), core_agents.len());
+        assert!(seen_after_restart.contains(&target));
+
+        // Exact snapshot verification for ALL 63 sibling agents (full context, full pages, exact run_quanta).
+        c.assert_snapshots_exact(&snaps);
+
+        // Re-dirty target before next iteration's sibling snapshot.
+        let marker = (target as u8).wrapping_mul(5).wrapping_add(0x21);
+        c.slot_mem.fill_agent_dirty_markers(target, marker);
+        dirty_agent_context(
+            &mut c.contexts[usize::from(target)],
+            &c.xsave_cfg,
+            target,
+            marker,
+        );
+        c.shared_storage[usize::from(target)]
+            .swap_pending_events(1u32 << (target % 4), Ordering::Release);
+        let qmask = ring_index_to_mask(u32::from(target % 4)).unwrap();
+        let worker_shared_storage = [AtomicVcpuSharedState::new(), AtomicVcpuSharedState::new()];
+        let worker_shared = [&worker_shared_storage[0], &worker_shared_storage[1]];
+        handle_dma_notify(
+            &c.map,
+            &c.doorbells,
+            &worker_shared,
+            target,
+            qmask,
+            &mut c.ipi,
+        )
+        .expect("re-notify");
+        assert!(c
+            .ack_queues
+            .queue(target_worker)
+            .unwrap()
+            .record_slot(target, SNAP_CTRL_G2P_DATA.offset as u32)
+            .unwrap());
+        for asid in 1..=2u16 {
+            let va = 0x0000_2000_0000 + u64::from(asid) * 0x0020_0000;
+            assert_eq!(
+                mmu_map(
+                    &mut c.address_spaces,
+                    &mut c.pt_mem,
+                    &mut local_tlb,
+                    target,
+                    asid,
+                    va,
+                    untyped_gpa + u64::from(asid - 1) * PAGE_SIZE,
+                    rw_bits,
+                ),
+                Ok(MmuProgress {
+                    done: 1,
+                    status: 0,
+                    resume_vaddr: 0
+                })
+            );
+        }
     }
 
     assert_eq!(
@@ -1715,25 +2112,21 @@ fn single_agent_restart_isolates_all_63_siblings_on_packed_core() {
 #[test]
 fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() {
     let mut c = Cluster64::boot_all_64();
-    let mut local_tlb = NoopLocalTlb::default();
-    let untyped_gpa = AGENT_FIXED_KERNEL_MEM + AGENT_DMA_ARENA_SIZE;
-    let rw_bits = ProtFlags::READ.union(ProtFlags::WRITE).bits();
-    let mut now_ns = 0u64;
+    c.dirty_all_64_agents();
 
-    // 1. Shootdown failure on agent 29 (core 2) leaves ONLY slot 29 in Scrubbing with frames unfreed.
+    let mut now_ns = 0u64;
+    for _tick in 0..5 {
+        now_ns += HOST_QUANTUM_NS;
+        for core_id in AGENT_CORES_START..=AGENT_CORES_END {
+            assert!(c.tick_core(core_id, now_ns).is_some());
+        }
+    }
+
+    // 1. Shootdown failure on agent 29 (core 2): frames stay unfreed, ONLY slot 29 in Scrubbing,
+    //    and all 63 siblings keep exact full state.
     let target_tlb = 29u16;
     assert_eq!(c.map.partition(target_tlb).unwrap().core_id, 2);
-    mmu_map(
-        &mut c.address_spaces,
-        &mut c.pt_mem,
-        &mut local_tlb,
-        target_tlb,
-        2,
-        0x0000_2040_0000,
-        untyped_gpa,
-        rw_bits,
-    )
-    .expect("map ASID 2");
+    let snaps_tlb = c.snapshot_all_except(target_tlb);
     let free_before_tlb_fail = c.pt_mem.free_count();
 
     c.rotate_core_off(2, target_tlb, &mut now_ns);
@@ -1753,7 +2146,6 @@ fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() 
         Some(LifecycleSlotState::Scrubbing)
     );
     assert!(c.lifecycle.slot(target_tlb).unwrap().scrub_required());
-    // PT frames MUST remain allocated on shootdown failure!
     assert_eq!(c.pt_mem.free_count(), free_before_tlb_fail);
     assert!(c.address_spaces.get(target_tlb).is_some());
 
@@ -1810,21 +2202,17 @@ fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() 
             ..
         })
     ));
-    // All 63 other agents remain Running.
-    for pid in 1..=(MAX_AGENTS as u16) {
-        if pid != target_tlb {
-            assert_eq!(c.lifecycle.state(pid), Some(LifecycleSlotState::Running));
-        }
-    }
+    c.assert_snapshots_exact(&snaps_tlb);
 
     // Clear shootdown fault and recover agent 29 cleanly.
     c.tlb.fail_on_core_pcid = None;
-    c.scrub_agent(target_tlb).expect("retry scrub ok");
+    let _ = c.scrub_agent(target_tlb).expect("retry scrub ok");
     c.load_and_start_agent(target_tlb, &elf_v2);
     assert_eq!(
         c.lifecycle.state(target_tlb),
         Some(LifecycleSlotState::Running)
     );
+    c.assert_snapshots_exact(&snaps_tlb);
 
     // 2. Zeroize faults across RAM, DMA, and vcpu_state on 3 different agents/cores.
     let fault_cases = [
@@ -1834,6 +2222,7 @@ fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() 
     ];
     for (pid, expected_phase) in fault_cases {
         let core_id = c.map.partition(pid).unwrap().core_id;
+        let snaps = c.snapshot_all_except(pid);
         c.rotate_core_off(core_id, pid, &mut now_ns);
         c.stop_agent(pid).expect("stop before zeroize fault");
         match expected_phase {
@@ -1848,32 +2237,34 @@ fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() 
         ));
         assert_eq!(c.lifecycle.state(pid), Some(LifecycleSlotState::Scrubbing));
         assert!(c.lifecycle.slot(pid).unwrap().scrub_required());
-        for other in 1..=(MAX_AGENTS as u16) {
-            if other != pid {
-                assert_eq!(c.lifecycle.state(other), Some(LifecycleSlotState::Running));
-            }
-        }
+        c.assert_snapshots_exact(&snaps);
+
         c.slot_mem.fail_ram_zero = None;
         c.slot_mem.fail_dma_zero = None;
         c.slot_mem.fail_vcpu_scrub = None;
-        c.scrub_agent(pid).expect("recovery scrub");
+        let _ = c.scrub_agent(pid).expect("recovery scrub");
         let fresh = make_static_elf(ELF_TEXT_VADDR_V2, 0x33, 0x44);
         c.load_and_start_agent(pid, &fresh);
         assert_eq!(c.lifecycle.state(pid), Some(LifecycleSlotState::Running));
+        c.assert_snapshots_exact(&snaps);
     }
 
-    // 3. Repeated restarts across ALL 14 agent cores (+ repeat on core 2): zero PT-frame leaks!
-    let baseline_free = c.pt_mem.free_count();
+    // 3. Repeated restarts across ALL 14 agent cores (+ repeat on core 2): exact sibling
+    //    isolation AND zero PT-frame leaks after every single restart!
     let mut restart_targets: Vec<u16> = (AGENT_CORES_START..=AGENT_CORES_END)
         .map(|core_id| agents_on_core(&c.map, core_id)[0])
         .collect();
-    restart_targets.push(agents_on_core(&c.map, 2)[0]); // second consecutive restart on same slot
+    restart_targets.push(agents_on_core(&c.map, 2)[0]);
 
     for (round, pid) in restart_targets.into_iter().enumerate() {
         let core_id = c.map.partition(pid).unwrap().core_id;
+        let snaps = c.snapshot_all_except(pid);
+        let used = c.address_spaces.get(pid).unwrap().quota().used_frames();
+        let free_before = c.pt_mem.free_count();
         c.rotate_core_off(core_id, pid, &mut now_ns);
         c.stop_agent(pid).expect("stop in loop");
-        c.scrub_agent(pid).expect("scrub in loop");
+        let _ = c.scrub_agent(pid).expect("scrub in loop");
+        assert_eq!(c.pt_mem.free_count(), free_before + used);
         let elf = make_static_elf(
             if round % 2 == 0 {
                 ELF_TEXT_VADDR_V1
@@ -1884,35 +2275,67 @@ fn fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free() 
             0xEE,
         );
         c.load_and_start_agent(pid, &elf);
+        let reloaded_used = c.address_spaces.get(pid).unwrap().quota().used_frames();
         assert_eq!(
             c.pt_mem.free_count(),
-            baseline_free,
+            free_before + used - reloaded_used,
             "PT frame leak after restart round {round} (agent {pid})"
         );
+        c.assert_snapshots_exact(&snaps);
     }
 
     c.teardown_all();
 }
 
 #[test]
-fn partition_control_wire_dispatch_enforces_p0_only_under_64_agents() {
+fn partition_control_wire_dispatch_and_direct_check_p0_caller_under_64_agents() {
     let mut c = Cluster64::boot_all_64();
+    c.dirty_all_64_agents();
+
     let target = 43u16; // core 2
     let c2_idx = core_idx(2);
-
-    let raw = P0Call::PartitionControl {
-        target_partition: target,
-        op: PartitionOp::QueryState,
-        arg_gpa: 0,
+    let mut now_ns = 0u64;
+    for _tick in 0..5 {
+        now_ns += HOST_QUANTUM_NS;
+        for core_id in AGENT_CORES_START..=AGENT_CORES_END {
+            assert!(c.tick_core(core_id, now_ns).is_some());
+        }
     }
-    .to_raw_regs();
-    let regs = HypercallRegs {
-        rax: raw[0],
-        rdi: raw[1],
-        rsi: raw[2],
-        rdx: raw[3],
-        r10: raw[4],
-        ..HypercallRegs::default()
+    let snaps = c.snapshot_all_except(target);
+
+    // Direct HV19 `check_p0_caller` and `handle_query_state` reject all 64 non-P0 callers
+    // independently of `p0_gate::check_caller_permission`.
+    assert_eq!(check_p0_caller(0), Ok(()));
+    for caller in 1..=(MAX_AGENTS as u16) {
+        assert_eq!(
+            check_p0_caller(caller),
+            Err(LifecycleError::NotPartition0 {
+                caller_partition_id: caller
+            })
+        );
+        assert_eq!(
+            c.lifecycle.handle_query_state(&c.map, caller, target),
+            Err(LifecycleError::NotPartition0 {
+                caller_partition_id: caller
+            })
+        );
+    }
+
+    let make_regs = |op: PartitionOp, arg_gpa: u64| {
+        let raw = P0Call::PartitionControl {
+            target_partition: target,
+            op,
+            arg_gpa,
+        }
+        .to_raw_regs();
+        HypercallRegs {
+            rax: raw[0],
+            rdi: raw[1],
+            rsi: raw[2],
+            rdx: raw[3],
+            r10: raw[4],
+            ..HypercallRegs::default()
+        }
     };
 
     #[cfg(feature = "test-console")]
@@ -1923,6 +2346,10 @@ fn partition_control_wire_dispatch_enforces_p0_only_under_64_agents() {
             Ok(())
         }
     }
+
+    let elf_v2 = make_static_elf(ELF_TEXT_VADDR_V2, 0x99, 0x88);
+    stage_load_in_p0(&c.map, &mut c.p0_mem, target, &elf_v2);
+    c.rotate_core_off(2, target, &mut now_ns);
 
     let mut p0_mem_gate = MockP0Mem::new(P0_TEST_MEM_LEN);
     let mut ipi_gate = RecordingIpi::default();
@@ -1958,7 +2385,8 @@ fn partition_control_wire_dispatch_enforces_p0_only_under_64_agents() {
     #[cfg(feature = "test-console")]
     let mut console = NoConsole;
 
-    // Every agent 1..=64 is rejected with Eperm on P0Call::PartitionControl (0x0105).
+    // Helper calling dispatch_p0_call through the wire path.
+    let q_regs = make_regs(PartitionOp::QueryState, 0);
     for caller in 1..=(MAX_AGENTS as u16) {
         let res = dispatch_p0_call(
             &c.map,
@@ -1966,7 +2394,7 @@ fn partition_control_wire_dispatch_enforces_p0_only_under_64_agents() {
             0,
             0,
             0x10_0000,
-            &regs,
+            &q_regs,
             &shared_refs,
             None,
             &c.active_users,
@@ -1980,26 +2408,64 @@ fn partition_control_wire_dispatch_enforces_p0_only_under_64_agents() {
         assert_eq!(res.rax, HvStatus::Eperm.as_u64());
     }
 
-    // Partition 0 queries Running state for target via wire dispatch.
-    let res = dispatch_p0_call(
-        &c.map,
-        0,
-        0,
-        0,
-        0x10_0000,
-        &regs,
-        &shared_refs,
-        None,
-        &c.active_users,
-        &c.ack_queues,
-        &mut p0_mem_gate,
-        &mut ipi_gate,
-        &mut ext,
-        #[cfg(feature = "test-console")]
-        &mut console,
+    // Full Stop -> Scrub -> LoadElf -> Start restart cycle through 0x0105 wire dispatch.
+    let steps = [
+        (PartitionOp::QueryState, 0, PartitionState::Running),
+        (PartitionOp::Stop, 0, PartitionState::Stopped),
+        (PartitionOp::Scrub, 0, PartitionState::Empty),
+        (PartitionOp::LoadElf, P0_SPEC_GPA, PartitionState::Ready),
+        (PartitionOp::Start, 0, PartitionState::Running),
+    ];
+    for (op, arg_gpa, expected_state) in steps {
+        if op != PartitionOp::QueryState {
+            let regs = make_regs(op, arg_gpa);
+            let res = dispatch_p0_call(
+                &c.map,
+                0,
+                0,
+                0,
+                0x10_0000,
+                &regs,
+                &shared_refs,
+                None,
+                &c.active_users,
+                &c.ack_queues,
+                &mut p0_mem_gate,
+                &mut ipi_gate,
+                &mut ext,
+                #[cfg(feature = "test-console")]
+                &mut console,
+            );
+            assert_eq!(res.rax, HvStatus::Ok.as_u64(), "wire op {op:?} failed");
+        }
+        let qres = dispatch_p0_call(
+            &c.map,
+            0,
+            0,
+            0,
+            0x10_0000,
+            &q_regs,
+            &shared_refs,
+            None,
+            &c.active_users,
+            &c.ack_queues,
+            &mut p0_mem_gate,
+            &mut ipi_gate,
+            &mut ext,
+            #[cfg(feature = "test-console")]
+            &mut console,
+        );
+        assert_eq!(qres.rax, HvStatus::Ok.as_u64());
+        assert_eq!(qres.rdx, u64::from(expected_state.as_u32()));
+    }
+    c.expected_quanta[usize::from(target)] = 0;
+    assert_eq!(c.contexts[usize::from(target)].gprs.rip, ELF_TEXT_VADDR_V2);
+    assert_eq!(c.contexts[usize::from(target)].gprs.rsp, INITIAL_RSP);
+    assert_eq!(
+        c.contexts[usize::from(target)].gprs.rflags,
+        INITIAL_CPL3_RFLAGS
     );
-    assert_eq!(res.rax, HvStatus::Ok.as_u64());
-    assert_eq!(res.rdx, u64::from(PartitionState::Running.as_u32()));
+    c.assert_snapshots_exact(&snaps);
 
     c.teardown_all();
 }
