@@ -175,7 +175,27 @@ _Pending._
 
 ## CK12
 
-_Pending._
+- Branch: `gemini/CK12-coordinator-attestation`
+- Status: **Library-only / test-verifier backed** (`CK13` wires this handshake into the networked coordinator transport once `IO14` lands).
+- Scope (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`, zero `Cargo.toml`/`Cargo.lock`/`identity.rs`/`mock_kms.rs`/`coordinator.rs`/`writer_epoch.rs` edits):
+  - `crates/partition0-io/src/coord_attest.rs`:
+    - Reuses `identity.rs` (`BootIdentity`, `AttestationProtocolTag::P0CoordV1`, `build_attestation_req`, `compute_report_data`, `AttestationEvidence`, `TestEvidenceVerifier`, `verify_ed25519_signature`) and `coordinator.rs` (`CoordinatorSession`, `InstanceKey`).
+    - `MockCoordAttestationVerifier::new` (mirrors `MockKms` naming) rejects any `TestEvidenceVerifier` not configured for `AttestationProtocolTag::P0CoordV1` (`CoordAttestError::InvalidEvidencePolicy`).
+    - `MockCoordAttestationVerifier::verify_and_open_session` enforces strict §8.1 step-4 verification order before issuing a `CoordinatorSession` bound to `InstanceKey::new(&req.signing_pubkey)`:
+      1. Evidence verification via `TestEvidenceVerifier` (Ed25519 signature first, exact `P0CoordV1` domain tag, allowed launch digest, `tcb_version >= min_tcb_version`, `!smt_enabled`, `!debug_enabled`).
+      2. Nonce freshness check (`UnknownNonce`, `ExpiredNonce` when `now_ns >= expires_at_ns` purging expired records, `ReplayedNonce` for unexpired consumed records). Not yet marked consumed so bad evidence at step 1 cannot burn a valid nonce.
+      3. Rejects degenerate all-zero `req.hpke_pubkey` (`Identity(DegenerateKey)`), recomputes `REPORT_DATA` from `(P0CoordV1, req.hpke_pubkey, req.signing_pubkey, req.nonce, session_tls_exporter)` using the server's separately supplied `session_tls_exporter` (never carried in `CoordAttestRequest`), verifies in constant time (`ct_eq`) against `req.evidence.report_data`, and **only then** marks the nonce consumed and purges expired records — preventing stale valid `P0CoordV1` evidence from burning another session's fresh nonce.
+      4. Strict Ed25519 proof-of-possession signature verification (`verify_ed25519_signature`) over `build_coord_pop_transcript` using the distinct domain tag `COORD_POP_TRANSCRIPT_DOMAIN = b"skyuos/p0-coord-pop/v1"` (explicitly distinct from KMS `b"skyuos/p0-kms-pop/v1"`). PoP failures still consume the nonce.
+    - Client helpers `prepare_coord_attestation_req` (wraps `build_attestation_req` under `P0CoordV1`) and `build_coord_attest_request` (signs the coordinator PoP transcript via `SigningKeyHandle::sign` with verify-after-sign).
+    - Bounded challenge nonce table (`DEFAULT_MAX_PENDING_NONCES = 1024`, configurable via `MockCoordAttestationVerifier::with_max_nonces`, rejecting `0` with `InvalidNonceCapacity`; TTL bounded to `1..=MAX_NONCE_TTL_NS` = 5 min): the cap covers **both pending and unexpired consumed** records until expiry. Expired entries (`now_ns >= expires_at_ns`, both pending and consumed) are purged on `issue_nonce`, on expiry hits, and after step-3 consumption in `verify_and_open_session`, while **unexpired** consumed records stay until expiry so replays return `ReplayedNonce` instead of `UnknownNonce`. When full after purging expired entries, `issue_nonce` fails closed with `NonceTableFull { capacity }` without evicting live entries or drawing entropy.
+    - Unit tests covering `Send + Sync`, all `CoordAttestError` `Display` variants, constructor rejecting `P0KmsV1` and zero capacity, `issue_nonce` validation (including `MAX_NONCE_TTL_NS` and zero entropy drawn on `NonceTableFull`), `purge_expired_nonces` exact return count and expiry purge during `verify_and_open_session`, bounded-table sustained-issuance stress test, `ct_eq` first/last-byte mismatch, literal known-answer `build_coord_pop_transcript` bytes + domain-only-swap rejection in both directions, bidirectional cross-protocol evidence replay rejection (`P0KmsV1` ↔ `P0CoordV1` against `MockKms::release_deks`), every §8.1 negative check (including all-zero `hpke_pubkey`, bad-evidence-does-not-burn-nonce, stale-`REPORT_DATA`-does-not-burn-nonce, and PoP-failure-consumes-nonce), and an end-to-end happy path executing `prepare_acquire_writer` → `execute_signed_acquire_writer` (propagating `prepared.origin()` including `ForkRootResume`), `PinRoots`, rogue-key `UnauthorizedKey` rejection, and `prepare_fork` → `execute_signed_fork` against `MockCoordinator`.
+  - `crates/partition0-io/src/lib.rs`: Exports `coord_attest` and re-exports its public items (including `MockCoordAttestationVerifier`, `DEFAULT_MAX_PENDING_NONCES`, and `MAX_NONCE_TTL_NS`).
+- Design choices & security boundaries:
+  - **Test verifier only:** `MockCoordAttestationVerifier` verifies test Ed25519 evidence signatures via `TestEvidenceVerifier` — it does not verify hardware SEV-SNP or TDX quote chains.
+  - **Session boundary:** `CoordinatorSession::new` remains `pub` in `coordinator.rs`; `CK13` must enforce attestation at the session-open boundary rather than relying on the `CoordinatorSession` type alone.
+  - **Rate limiting:** Per-session / per-peer challenge issuance rate limiting is `CK13`'s transport responsibility.
+  - `coordinator.rs` exposes `InstanceKey::new(&[u8])` rather than a dedicated `InstanceKey::ed25519` constructor; `verify_and_open_session` validates `req.signing_pubkey` via `verify_ed25519_signature` in step 4 before wrapping it with `InstanceKey::new`.
+  - `CoordIssuedNonce` is defined locally rather than reusing `mock_kms::IssuedNonce` so coordinator attestation stays decoupled from `mock_kms`.
 
 ## CK13
 
