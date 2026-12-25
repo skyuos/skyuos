@@ -1408,6 +1408,8 @@ static int case_misc_pseudofs(void) {
 }
 
 void __attribute__((noreturn)) ltp_main(void) {
+    print_str("LX30_BOOT_OK\n");
+
     /* 1. Filesystem & SnapFS */
     run_case("fs_open_rw_lseek", case_fs_open_rw_lseek);
     run_case("fs_trunc_append_pread_pwrite", case_fs_trunc_append_pread_pwrite);
@@ -1457,9 +1459,10 @@ void __attribute__((noreturn)) ltp_main(void) {
 }
 
 __asm__(
-    ".text\n"
+    ".section .text._start,\"ax\",@progbits\n"
     ".globl _start\n"
     "_start:\n"
     "  and $-16, %rsp\n"
     "  call ltp_main\n"
-    "  ud2\n");
+    "  ud2\n"
+    ".text\n");

@@ -61,10 +61,11 @@ void __attribute__((noreturn)) echo_exit_main(unsigned long *sp) {
 }
 
 __asm__(
-    ".text\n"
+    ".section .text._start,\"ax\",@progbits\n"
     ".globl _start\n"
     "_start:\n"
     "  mov %rsp, %rdi\n"
     "  and $-16, %rsp\n"
     "  call echo_exit_main\n"
-    "  ud2\n");
+    "  ud2\n"
+    ".text\n");

@@ -80,14 +80,37 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # 1. Compile static freestanding x86-64 C LTP-subset /init and /bin/echo_exit helper.
 echo "==> Compiling LX30 LTP subset C binaries"
 CC="${CC:-gcc}"
+"${CC}" --version | head -n 1
 CFLAGS=(
-  -static -nostdlib -fno-stack-protector -ffreestanding -fno-pie -no-pie
+  -march=x86-64 -mtune=generic
+  -static -nostdlib -ffreestanding -fno-pic -fno-pie -no-pie
+  -fno-stack-protector -fno-asynchronous-unwind-tables -fcf-protection=none
+  -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-tree-loop-distribute-patterns
   -O2 -Wall -Wextra -Werror
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
-  -Wl,--build-id=none -Wl,-e,_start
+  -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/echo_exit.c" -o "${WORK_DIR}/echo_exit"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/ltp_subset.c" -o "${WORK_DIR}/init"
+
+for bin in "${WORK_DIR}/init" "${WORK_DIR}/echo_exit"; do
+  echo "==> ELF layout for $(basename "${bin}")"
+  readelf -h -l "${bin}"
+  if readelf -l "${bin}" | grep -qE 'INTERP|RWE'; then
+    echo "error: forbidden INTERP or RWE segment in ${bin}" >&2
+    exit 1
+  fi
+  if ! readelf -r "${bin}" | grep -qF 'There are no relocations in this file.'; then
+    echo "error: unexpected relocations in ${bin}" >&2
+    readelf -r "${bin}" >&2
+    exit 1
+  fi
+  if objdump -d "${bin}" | grep -qE 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu'; then
+    echo "error: unexpected SSE/AVX/CET instruction in ${bin}" >&2
+    objdump -d "${bin}" | grep -E 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' | head -n 20 >&2
+    exit 1
+  fi
+done
 
 # 2. Package encrypted FS28 SnapFS root image via it02-fixture --init-bin/--extra-file.
 echo "==> Building LX30 encrypted FS28 SnapFS fixture"
