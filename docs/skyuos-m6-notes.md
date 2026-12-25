@@ -51,7 +51,21 @@ _Pending._
 
 ## HV23
 
-_Pending._
+- Branch: `gemini/HV23-tdx-report-quote`
+- Scope (`#![no_std]`, zero heap allocation, zero `unsafe`, `Cargo.toml` / `Cargo.lock` / `exceptions.rs` / `bin/cvm-hv.rs` untouched):
+  - `crates/cvm-hv/src/tdx.rs`:
+    - Added `TDG_MR_REPORT` (`4`) and `TDVMCALL_GET_QUOTE` (`0x10002`) constants.
+    - Allowlisted `TDG_MR_REPORT` in bare-metal `HardwareTdcallBackend::tdcall`.
+  - `crates/cvm-hv/src/tdx_report.rs` (exported via `pub mod tdx_report;` and re-exports in `crates/cvm-hv/src/lib.rs`):
+    - **Strict Partition 0 only (§3.2, §8.1):** `check_partition0_only` rejects any `caller_partition_id != PARTITION0_ID` (`0`) or missing `PartitionKind::Partition0` entry with `TdxReportError::NotPartition0` (`HvStatus::Eperm`) before decoding request bytes, issuing any `TDCALL`, or touching `L0_SWIOTLB`.
+    - **Domain-tagged `REPORT_DATA` (§8.1):** Zero-dependency pure-safe FIPS 180-4 `sha512_digest` + `compute_report_data` / `report_data_for_req` matching `crates/partition0-io/src/identity.rs` byte-for-byte (`SHA-512(domain_tag || u32_le(len(hpke_pk)) || hpke_pk || u32_le(len(sign_pk)) || sign_pk || nonce || tls_exporter)`).
+    - **`TDG.MR.REPORT` (leaf `4`):** `tdg_mr_report` validates alignment (`TDREPORT_STRUCT` `1024`-B aligned, `REPORTDATA` `64`-B aligned), non-shared private GPA confinement inside `StaticPartitionMap::hv_reserved` (never `L0_SWIOTLB` or agent slices), non-overlap, bounded `TDX_OPERAND_BUSY` retries (`MAX_MR_REPORT_BUSY_RETRIES = 16`), constant-time verification of echoed `REPORTMACSTRUCT.REPORTDATA` (`[128..192]`), and mandatory scrub of both private staging GPAs and transient buffers on every exit path.
+    - **`GetQuote` relay (`TDG.VP.VMCALL` `0x10002`, GHCI v1.5 §3.3):** `tdx_get_quote_with_sink` (shared streaming helper wrapped by `tdx_get_quote`) validates 4 KiB alignment, bounded size (`4 KiB..=64 KiB`), and strict confinement inside `StaticPartitionMap::swiotlb` (addressed with `shared_gpa_bit` set); re-zeros and re-stages canonical `req_hdr` + 1024-byte `TDREPORT_STRUCT` on every `TDVMCALL_STATUS_RETRY` attempt; performs single-pass stack header validation (`version == 1`, allowlisted `GET_QUOTE_*` status codes, non-zero bounded `out_len`); enforces bounded `TDVMCALL_STATUS_RETRY` (`8`) and `GET_QUOTE_IN_FLIGHT` (`64`) loops; quarantines the slot in `QuoteBounceState::InFlight` (skipping `zero_swiotlb`, rejecting subsequent calls with `QuoteSlotInFlight`/`Ebusy` until a later probe observes `hdr.status != GET_QUOTE_IN_FLIGHT` and scrubs cleanly); and scrubs the `L0_SWIOTLB` bounce buffer **before** returning `Ok` (failing closed on scrub errors while keeping the slot quarantined).
+    - **`P0ExtensionHandler` wiring:** `handle_tdx_get_attestation_report` validates `L0_SWIOTLB` confinement and checks/reclaims `QuoteBounceState` **before** issuing `TDG.MR.REPORT`, streams quote bytes via `tdx_get_quote_with_sink`, and commits `AttestationRespHeader` to `p0_mem` only after `L0_SWIOTLB` scrubbing succeeds. `TdxReportExtHandler` wraps `inner: &'a mut E` (`E: P0ExtensionHandler + ?Sized`, defaulting to `NoP0Extension`) and delegates all non-`GetAttestationReport` calls so handlers compose cleanly in `p0_gate::dispatch_p0_call`.
+  - Host unit tests cover NIST FIPS 180-4 SHA-512 vectors, domain-tagged `REPORT_DATA` separation (`P0KmsV1` vs `P0CoordV1`), agent rejection before `TDCALL`/`L0_SWIOTLB`, misaligned/shared/SWIOTLB/overlapping `TDG.MR.REPORT` buffers, `TDX_OPERAND_BUSY` retry, echoed `REPORTDATA` mismatch scrub, `GetQuote` confinement, `GET_QUOTE_IN_FLIGHT` polling, timeout-quarantine -> `Ebusy` -> late completion -> scrub & reclaim, hostile L0 tampering across `TDVMCALL_STATUS_RETRY`, invalid SWIOTLB short-circuit before `TDG.MR.REPORT`, `BounceScrubFailed` leaving no valid header in `p0_mem`, hostile L0 version/status/error/empty/oversized/timeout/scrub-failure cases, and `TdxReportExtHandler` dispatch + delegation.
+- Follow-ups (`IT08`):
+  - Wire `TdxReportExtHandler` with live bare-metal `PrivateTdcallMem`, `BounceMem`, and `HardwareTdcallBackend` inside `cvm-hv` once `IT08` runs on TDX hardware with a Quoting Enclave.
+  - `test-console` stays disabled in confidential builds; `TDX` feature gating follows `#122` (`tee`).
 
 ## HV24
 
