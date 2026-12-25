@@ -34,7 +34,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 use hv_abi::{HvCall, HvCallNumber, HvStatus, P0_EV_AGENT_DOORBELL};
 
@@ -507,6 +507,25 @@ impl WorkerDoorbellSlot {
         self.ipi_elided_count.load(Ordering::Relaxed)
     }
 
+    /// Clears pending doorbell bits exclusively for agent `partition_id`,
+    /// returning the cleared queue mask (`0` if none were pending or ID is invalid).
+    ///
+    /// Uses a `SeqCst` re-check on `pending_agents` matching `SnapAckQueue` so a
+    /// concurrent producer never loses a newly posted doorbell bit.
+    pub fn clear_agent(&self, partition_id: u16) -> u32 {
+        let Ok(bit) = agent_bit_for_partition(partition_id) else {
+            return 0;
+        };
+        let idx = usize::from(partition_id - 1);
+        let cleared = self.agent_queues[idx].swap(0, Ordering::AcqRel);
+        self.pending_agents.fetch_and(!bit, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if self.agent_queues[idx].load(Ordering::Acquire) != 0 {
+            self.pending_agents.fetch_or(bit, Ordering::Release);
+        }
+        cleared
+    }
+
     /// Clears all pending bits and telemetry counters (for quiesced resets/tests).
     pub fn reset(&self) {
         self.pending_agents.store(0, Ordering::Release);
@@ -548,6 +567,16 @@ impl WorkerDoorbellTable {
     pub fn slot_checked(&self, worker_id: u16) -> Result<&WorkerDoorbellSlot, DmaNotifyError> {
         self.slot(worker_id)
             .ok_or(DmaNotifyError::InvalidWorkerId { worker_id })
+    }
+
+    /// Clears pending doorbell bits exclusively for agent `partition_id` across
+    /// all Partition 0 worker slots, returning the OR of all cleared queue masks.
+    pub fn clear_agent_all(&self, partition_id: u16) -> u32 {
+        let mut cleared = 0u32;
+        for slot in &self.slots {
+            cleared |= slot.clear_agent(partition_id);
+        }
+        cleared
     }
 
     /// Returns the sum of delivered IPIs across all workers.

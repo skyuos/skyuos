@@ -11,8 +11,12 @@ test = false
 bench = false
 
 [features]
-default = []
+default = ["tee"]
+tee = []
 test-console = ["hv-abi/test-console"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

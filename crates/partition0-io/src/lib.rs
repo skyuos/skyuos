@@ -19,6 +19,7 @@ pub mod net_backend;
 pub mod object_store;
 pub mod packfile;
 pub mod poll_sleep;
+pub mod publisher;
 pub mod runtime;
 pub mod streamer;
 pub mod upstream_blk;
@@ -119,6 +120,12 @@ pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,
     FramePollBackend, PollSleepError, PollSleepOps, PollStepOutcome, WorkerPollState, WorkerPoller,
     HOT_WINDOW_NS,
+};
+pub use publisher::{
+    index_object_key, manifest_object_key, pack_object_key, CheckpointPublisher, ClosedPack,
+    ConfirmationMismatchKind, PendingAgentCheckpoint, PublishMetadata, PublishPhase,
+    PublishedCheckpoint, PublisherConfig, PublisherError, PublisherMetrics, TenantTickReport,
+    TickPublishReport,
 };
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,

@@ -129,7 +129,10 @@ const fn map_address_space_err(err: AddressSpaceError) -> HvStatus {
     }
 }
 
-const fn validate_batch_staging(batch_dma_off: u32, count: u16) -> Result<usize, HvStatus> {
+pub(crate) const fn validate_batch_staging(
+    batch_dma_off: u32,
+    count: u16,
+) -> Result<usize, HvStatus> {
     let count_usize = count as usize;
     if count_usize > MMU_WORK_BUDGET as usize {
         return Err(HvStatus::Einval);
