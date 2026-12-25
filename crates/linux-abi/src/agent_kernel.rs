@@ -3568,17 +3568,67 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_GETDENTS64 => {
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_getdents64(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?,
-                )?;
+                let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let buf_len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let kind = self
+                    .procs
+                    .fd_table(fd_id)
+                    .ok_or(Errno::EBADF)?
+                    .0
+                    .get(fd)?
+                    .kind;
+                let n = match kind {
+                    OfdKind::Custom(_) => {
+                        if buf_len > 0 {
+                            self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
+                        }
+                        let now = frame.monotonic_ns();
+                        let pgid = self
+                            .misc
+                            .effective_pgid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let sid = self
+                            .misc
+                            .effective_sid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let thread_count = self
+                            .procs
+                            .thread_group(task.tgid)
+                            .map_or(1, |g| g.threads.len());
+                        let total_mem_bytes = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
+                        let free_mem_bytes = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
+                        let snap = ProcSnapshot {
+                            pid: task.tgid,
+                            ppid,
+                            pgid,
+                            sid,
+                            creds,
+                            thread_count,
+                            comm: b"init",
+                            cmdline: self.init_cmdline,
+                            environ: b"",
+                            exe_path: self.init_cmdline,
+                            vmas: None,
+                            fds: None,
+                            fd_targets: None,
+                            total_mem_bytes,
+                            free_mem_bytes,
+                            monotonic_ns: now,
+                            uts: self.misc.uts(),
+                            boot_id: self.misc.boot_id(),
+                        };
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        let res = self
+                            .pseudo_fs
+                            .try_getdents64_fd(frame, asid, fds, fd, buf_va, buf_len, &snap)?;
+                        res.ok_or(Errno::EBADF)?
+                    }
+                    _ => {
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        sys_getdents64(frame, task, fds, self.fs, self.fs_ctx, fd, buf_va, buf_len)?
+                    }
+                };
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_FSYNC => {

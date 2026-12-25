@@ -275,7 +275,28 @@ _Pending._
 
 ## LX30
 
-_Pending._
+- Branch: `gemini/LX30-ltp-subset`
+- Scope (zero `Cargo.toml`/`Cargo.lock` edits; zero `crates/cvm-hv/` edits — reuses `cvm-hv --features it02-first-boot` directly; preserves `#![forbid(unsafe_code)]`, `#![no_std]`, and `agent-kernel <= 16 MiB`):
+  - `crates/snapfs-tools/src/fixture.rs` + `crates/snapfs-tools/src/bin/it02_fixture.rs`: Added `ExtraFixtureFile`, `FixtureOptions::{custom_init_elf, extra_files}`, and optional CLI flags `--init-bin <path>` and repeatable `--extra-file <guest_path>=<host_path>` (with strict guest-path validation rejecting empty, `.`, `..`, trailing `/`, NUL, and `/init` overwrite) so any static x86-64 ELF64 `/init` and extra root files (e.g. `/bin/echo_exit`) can be packaged into an encrypted `FS28` SnapFS root image. Default `IT02` behavior is unchanged when omitted.
+  - `crates/linux-abi/src/agent_kernel.rs` (bug fix surfaced by `misc_pseudofs`): `SYS_GETDENTS64` now matches `OfdKind::Custom(_)` and routes through `PseudoFs::try_getdents64_fd` (mirroring `SYS_FSTAT`, with `ensure_writable` for demand-zero/CoW buffers and a scalar `ProcSnapshot` avoiding `&self.procs` borrow conflict). Previously `getdents64("/proc/self/fd")` returned `-ENOTDIR` (`-20`).
+  - `tests/lx30-ltp/ltp_subset.c` + `tests/lx30-ltp/echo_exit.c`: Freestanding static x86-64 C LTP syscall conformance subset (`gcc -static -nostdlib -fno-stack-protector -ffreestanding -fno-pie -no-pie -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096 -Wl,--build-id=none -Wl,-e,_start`; zero external toolchain/network downloads). Emits `LTP_CASE <name>: PASS|FAIL (...)`, `LX30_LTP_SUMMARY: <passed>/<total> PASS`, and only on 100% pass emits `IT02_FIRST_BOOT_MARKER\n` + `exit_group(42)` (exits `1` on any failure).
+  - `scripts/run-qemu-lx30.sh` + `.github/workflows/qemu.yml`: Auto KVM/TCG runner compiling both C binaries, packaging the encrypted `FS28` image via `it02-fixture --init-bin ... --extra-file /bin/echo_exit=...`, booting `cvm-hv --features it02-first-boot`, verifying every `LTP_CASE ...: PASS` line, zero `: FAIL`, exact `LX30_LTP_SUMMARY: 23/23 PASS`, `exited with status 42`, `IT02_FIRST_BOOT_MARKER`, `cvm-hv: IT02 first boot ok`, and QEMU exit `33`. Wired into `qemu-hv-boot` (keeping `run-qemu-hv.sh`, `run-qemu-it02.sh`, and both clippy checks intact; `timeout-minutes` bumped from `15` to `20`).
+- Selected LTP-subset catalog (23 cases across 5 categories):
+  - **Filesystem & SnapFS (7):** `fs_open_rw_lseek` (`openat` `O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC`, duplicate `-EEXIST`, `write`, `lseek`, `read`), `fs_trunc_append_pread_pwrite` (`O_TRUNC`, `pwrite64`/`pread64` preserving fd offset, `ftruncate`/`truncate`, `O_APPEND`), `fs_readv_writev` (3-iovec scatter/gather), `fs_fstat_statx_getdents64` (`fstat`/`statx` size+mode, `getdents64("/")`), `fs_dir_rename_unlink_rmdir` (`mkdirat`, `renameat2`, `unlinkat`, `rmdir`), `fs_fsync_fdatasync`, `fs_negative_errnos` (`ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT`).
+  - **Memory (4):** `mm_mmap_anon_demand` (4-page `MAP_PRIVATE|MAP_ANONYMOUS` demand-zero fault-in), `mm_mmap_file_private` (CoW private write isolation vs disk), `mm_mprotect_munmap` (`RW -> R -> RW` + `munmap`), `mm_brk` (query, grow, demand-zero write/read, shrink).
+  - **Descriptors, pipes & event loop (4):** `ipc_dup_and_fcntl` (`dup`/`dup2`/`dup3` `O_CLOEXEC` + same-fd `-EINVAL`, `F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`/`F_DUPFD_CLOEXEC`), `ipc_pipe2` (`O_NONBLOCK` `-EAGAIN`, write/read, EOF), `ipc_eventfd2` (`EFD_NONBLOCK` `-EAGAIN`, counter drain, `EFD_SEMAPHORE`), `ipc_epoll` (`epoll_create1`, `epoll_ctl` ADD/DEL, `epoll_wait`/`epoll_pwait` on pipe + eventfd for `EPOLLOUT`/`EPOLLIN`/`EPOLLHUP`).
+  - **Processes, threads, futex & signals (4):** `proc_fork_cow_wait4` (`ECHILD` with `WNOHANG`, `fork` CoW isolation, `wait4` exit status `55`), `proc_clone3_futex` (`FUTEX_WAIT` mismatch `-EAGAIN`, `clone3` `CLONE_VM|CLONE_THREAD|CLONE_FILES|CLONE_SIGHAND|CLONE_SETTLS|CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID`, `FUTEX_WAKE`, child TID clear), `proc_execve_helper` (`fork` + `execve("/bin/echo_exit", ["/bin/echo_exit", "skyuos", NULL], ["LX30_ENV=ok", NULL])` verifying `ECHO_EXIT_OK` and exit status `73`), `proc_signals` (`rt_sigaction` `SA_RESTORER|SA_SIGINFO`, `rt_sigprocmask` block/defer/unblock delivery via `rt_sigreturn`, `kill`, `tgkill`).
+  - **Misc & pseudo-fs (4):** `misc_ids_session_umask` (`getpid`/`getppid`/`gettid`/`getuid`/`geteuid`/`getgid`/`getegid`, `umask` round-trip, child `getppid() == 1` + `setsid()`), `misc_uname_prlimit_sysinfo` (`uname`, `prlimit64(RLIMIT_NOFILE)`, `sysinfo`), `misc_clock_getrandom` (`CLOCK_MONOTONIC`, `CLOCK_REALTIME`, `getrandom`), `misc_pseudofs` (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/proc/self/stat`, `/proc/self/fd` `getdents64`).
+- Notes:
+  - PID 1 `getppid()` returns `1` in SkyuOS (`LX16` uses `NonZeroU32` `TaskId`; `ProcessTable::register_init` passes `ppid = init_pid()`, asserted in `misc_syscalls.rs`).
+- QEMU output (`./scripts/run-qemu-lx30.sh`, TCG, `exit=33`):
+  - `ECHO_EXIT_OK`
+  - All 23 `LTP_CASE <name>: PASS` lines
+  - `LX30_LTP_SUMMARY: 23/23 PASS`
+  - `IT02_FIRST_BOOT_MARKER`
+  - `p0-kernel: agent 1 exited with status 42`
+  - `cvm-hv: IT02 first boot ok`
+
 
 ## LX31
 
