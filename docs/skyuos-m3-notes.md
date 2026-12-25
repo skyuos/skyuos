@@ -354,4 +354,41 @@ Shared implementation notes for Milestone M3 (*First user process*). Each task o
 
 ## IT02
 
-_Pending._
+- Branch: `gemini/IT02-first-boot`
+- Scope (M3 final gate; `Cargo.lock` contains **only** 4 workspace-local path edges: `p0-frame -> frame-mock`, `p0-frame -> partition0-io`, `partition0-io: p0-frame -> frame-mock`, `snapfs-tools -> partition0-io`; zero external crates added or bumped; `scripts/check-unsafe.py` 4-crate allowlist untouched):
+  - **Symmetric `P0Frame` cycle elimination (`frame-api`, `frame-mock`, `p0-frame`, `partition0-io`):**
+    - Moved pure-safe `P0Frame`, `AgentArenaSlot`, `BounceStagingRange`, `validate_agent_arena_slots`, `find_agent_arena_index`, and `find_agent_arena` into `crates/frame-api/src/p0.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `test-console = ["hv-abi/test-console"]`).
+    - Moved pure-safe `MockArenaView`, `MockP0Frame`, and default staging constants into `crates/frame-mock/src/p0_mock.rs` (`#![forbid(unsafe_code)]`, `std`-gated, `test-console = ["frame-api/test-console"]`).
+    - Re-exported both verbatim from `crates/p0-frame` and `crates/p0-frame/src/mock.rs` for 100% backward compatibility.
+    - Switched `crates/partition0-io/Cargo.toml` to depend on `frame-api` (`test-console = ["frame-api/test-console", "frame-mock?/test-console"]`) and dev-depend on `frame-mock`, eliminating the cycle completely so `p0-frame` depends optionally on `partition0-io` under feature `p0-kernel`.
+    - Fixed two pre-existing `#[cfg(feature = "test-console")]` return-type mismatches in `crates/partition0-io/src/harvester.rs` (`FaultOnSecondSubmitFrame::console_write`, `FailStagingWriteFrame::console_write`: `Result<usize, FrameError>` -> `Result<(), FrameError>`).
+    - Added `CONSOLE_RING_EXIT_VALID_OFFSET`, `CONSOLE_RING_EXIT_STATUS_OFFSET`, and `read_agent_exit_status(arena)` (using `Acquire` load on `exit_status_valid == 1` before reading `exit_status`) in `crates/partition0-io/src/console_drain.rs` (re-exported from `partition0-io`).
+  - **Shared `P0BootInfo` ABI (`crates/hv-abi/src/p0.rs`):**
+    - Added `#[repr(C)]` `P0BootInfo` (`P0_BOOT_INFO_MAGIC = "SKYUP0BI"`, `P0_BOOT_INFO_VERSION = 1`) carrying `worker_id`, `agent_count`, `shared_state_gpa`, `staging_base_gpa`/`staging_len`, `agent1_arena_va`/`agent1_arena_len`, `blk_capacity_sectors`, `blk_volume_id`, and `fixture_dek` (test-only; left zeroed in production/TEE `IT07`/`IT08` where KMS releases DEKs).
+  - **Bare-metal `p0-kernel` (`crates/p0-frame/p0-kernel.ld`, `crates/p0-frame/src/bin/p0-kernel.rs`):**
+    - Static W^X `ET_EXEC` ELF64 (`text` `R-X` at `0x20_0000`, `rodata` `R--` ending at `__rodata_end`, `data`+`bss` `RW-` with 4 MiB coalescing free-list heap).
+    - Wires `BareMetalP0Frame`, `BlockHarvester<VolumeCrypto<FixedKeyTestProvider>>`, `UpstreamBlkDriver`, `BlkBackend`, and `ConsoleDrainer`, using volume-logical 4 KiB block LBA tweaks (`guest_sector / 8`) matching `IO07`/`IO09`.
+    - Drains `CONSOLE_RING` bytes via `ConsoleDrainer` and reports `p0-kernel: agent 1 exited with status <code>\n` via `P0Call::ConsoleWrite` under `test-console`.
+    - **Bare-metal crypto backend note:** `curve25519-dalek`, `sha2`, and `aes` require software backend cfgs when linking `x86_64-unknown-none` without SSE/AVX (`RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft"'`).
+  - **Reusable encrypted `FS28` fixture (`crates/snapfs-tools/src/fixture.rs`, `crates/snapfs-tools/src/bin/it02_fixture.rs`, feature `fixture`):**
+    - Pure-Rust static x86-64 `ET_EXEC` ELF64 `/init` generator (`build_marker_init_elf`, single `PF_R | PF_X` `PT_LOAD` at `0x40_1000` / offset `0x1000`, writes `IT02_FIRST_BOOT_MARKER\n` to `fd 1` and invokes `exit_group(42)`).
+    - Packs `/init` into a 16 MiB `FS28` SnapFS root image (`DEFAULT_LOG_BLOCKS = 2048`) and encrypts every 4 KiB block through `IO07` `VolumeCrypto<FixedKeyTestProvider>` under `IT02_FIXTURE_DEK` and `IT02_FIXTURE_VOLUME_ID = 1`.
+    - **Reuse guide for `IT03`, `IT05`, `IT06`:**
+      - Library API (`snapfs-tools` with `features = ["fixture"]`): `IT02_FIXTURE_DEK`, `IT02_FIXTURE_VOLUME_ID`, `IT02_FIRST_BOOT_MARKER`, `IT02_EXPECTED_EXIT_STATUS`, `IT02_DEFAULT_IMAGE_SIZE_BYTES`, `FixtureOptions`, `build_marker_init_elf`, `encrypt_volume_inplace`, `decrypt_volume_inplace`, `encrypt_image_file`, `build_encrypted_fixture_image`.
+      - CLI: `cargo run --locked -p snapfs-tools --features fixture --bin it02-fixture -- <out.img> [--size-bytes <N>] [--volume-id <N>] [--force]`.
+      - **Security note:** `IT02_FIXTURE_DEK` is a public deterministic test-only key. `IT07`/`IT08` must use KMS-released DEKs and build without `test-console`.
+  - **`cvm-hv` `it02-first-boot` runner (`crates/cvm-hv/src/it02_runner.rs`, `Cargo.toml`, `build.rs`, `bin/cvm-hv.rs`):**
+    - Default-off feature `it02-first-boot = ["test-console"]` gated by `it02_has_images` (`IT02_P0_ELF`, `IT02_AGENT_ELF`, `IT02_DEK_HEX`) with `compile_error!` when enabled without images.
+    - Maps `0xC000_0000..0xC020_0000` uncacheable in `__boot_pdpt[3]`'s PD table, probes PCI bus 0 via PIO `0xCF8`/`0xCFC`, programs MMIO BARs for modern `virtio-blk-pci` (`0x1AF4:0x1042`, QEMU `disable-legacy=on`), reads real device capacity (`32768` sectors), and attaches via `BounceIoService::attach_virtio_pci_device` with `VolatileBounceMem` and `VolatileMmioBus`.
+    - Cooperatively schedules Partition 0 (`p0-kernel`) and Agent 1 (`agent-kernel`) in CPL3 via `execute_user_asid_via_trampoline` and `dispatch_unified_hypercall` (`BounceIoBusExtHandler` + `It02SerialConsoleSink`), exiting QEMU with `EXIT_SUCCESS` (`33`) once both `IT02_FIRST_BOOT_MARKER` and `exited with status 42` appear on COM1.
+  - **Memory map (`-m 256M`):**
+    - `IT02_P0_RAM` (`32 MiB`, 2 MiB-aligned): `0x0020_0000..p0_rodata_end` (`R-X`/`R--` `p0-kernel`), `p0_rodata_end..0x0080_0000` (`RW-` data/bss/4 MiB heap), `0x0100_0000..0x0110_0000` (1 MiB bounce staging), `0x0110_0000..0x0118_0000` (512 KiB stack, `RSP = 0x0118_0000`), `0x0118_0000` (`P0BootInfo`), `0x0118_1000` (`VcpuSharedState`), `0x0200_0000..0x0300_0000` (Agent 1 `[STATIC_DMA_ARENA]`).
+    - `IT02_AGENT_RAM` (`48 MiB`, 2 MiB-aligned): `0x0000_0000..0x0100_0000` (`[KERNEL_TYPED_MEM]`: `0x1000` `VcpuSharedState`, `0x2000` `BootInfo`, `0x0020_0000..` `agent-kernel`, `RSP = 0x0100_0000`), `0x0100_0000..0x0200_0000` (`[STATIC_DMA_ARENA]`), `0x0200_0000..0x0300_0000` (`[USER_AND_CACHE_UNTYPED]`).
+    - `IT02_SWIOTLB`: `4 MiB` (2 MiB-aligned); `IT02_PT_POOL`: `16 MiB` (2 MiB-aligned, 4096 frames, 2048 quota each).
+    - **Note:** `IT02_AGENT_BOOT_INFO_GPA` is `0x2000` (not `0x0`, which `ostd_hv::boot_with_entry` rejects as null).
+  - **QEMU runner & CI:** Added `scripts/run-qemu-it02.sh` (auto-detects `/dev/kvm` vs TCG, supports `--release`, 60s timeout, asserts marker, exit status `42`, banner, and QEMU exit `33`) and wired into `.github/workflows/qemu.yml` alongside untouched `HV30` steps.
+- **Verification commands:**
+  - `./scripts/run-qemu-it02.sh` (debug, TCG fallback, exit `33`)
+  - `./scripts/run-qemu-it02.sh --release` (release, TCG fallback, exit `33`)
+  - `./scripts/run-qemu-hv.sh` (regression check, exit `33`)
+

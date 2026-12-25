@@ -31,3 +31,11 @@ jobs:
           cargo clippy --locked -p ostd-hv --features hv30-guest --target x86_64-unknown-none -- -D warnings
           HV30_GUEST_ELF="${PWD}/target/x86_64-unknown-none/debug/hv30-guest" \
             cargo clippy --locked -p cvm-hv --features hv30-conformance --target x86_64-unknown-none -- -D warnings
+
+      - name: IT02 first boot under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
+        run: ./scripts/run-qemu-it02.sh
+
+      - name: Clippy IT02 p0-kernel bare-metal target
+        run: |
+          RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft"' \
+            cargo clippy --locked -p p0-frame --features p0-kernel,test-console --target x86_64-unknown-none -- -D warnings

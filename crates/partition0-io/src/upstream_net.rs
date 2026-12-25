@@ -2722,7 +2722,7 @@ impl UpstreamNetDriver {
 }
 
 fn validate_staging_slot(
-    staging_range: p0_frame::BounceStagingRange,
+    staging_range: frame_api::BounceStagingRange,
     effective_staging_len: u64,
     buf_offset: usize,
     len: usize,
@@ -2763,8 +2763,8 @@ fn validate_staging_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p0_frame::mock::MockP0Frame;
-    use p0_frame::BounceStagingRange;
+    use frame_api::BounceStagingRange;
+    use frame_mock::p0_mock::MockP0Frame;
 
     const SRC_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const DST_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];

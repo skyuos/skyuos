@@ -78,15 +78,15 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ckpt_types::{CheckpointManifest, ManifestId, ObjectRef, DIGEST_128_LEN};
+use frame_api::P0Frame;
 use frame_api::UntypedSliceOps;
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, snap_ctrl_p2g_slot_offset, SnapAck, SnapAckStatus,
     SnapCommitAckNotice, SnapRelease, SnapReleaseOutcome, SnapRevoke, SnapRevokeReason,
     EV_SNAP_DOORBELL, SNAP_CTRL_G2P_RING, SNAP_CTRL_G2P_SLOT_SIZE, SNAP_CTRL_P2G_DATA,
     SNAP_CTRL_P2G_RING, SNAP_RELEASE_LEN,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
-use p0_frame::P0Frame;
 use partition0_io::{
     manifest_object_key, AgentId, AgentStreamConfig, CancelSignal, CheckpointPublisher,
     CheckpointStreamer, ConfirmationMismatchKind, EntropySource, FallbackReason, IdentityError,

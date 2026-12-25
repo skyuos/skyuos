@@ -828,6 +828,88 @@ fn expect_zero(val: u64) -> Result<(), HvStatus> {
     }
 }
 
+/// Magic value identifying a [`P0BootInfo`] page (`"SKYUP0BI"` little-endian).
+pub const P0_BOOT_INFO_MAGIC: u64 = u64::from_le_bytes(*b"SKYUP0BI");
+
+/// Schema version for [`P0BootInfo`].
+pub const P0_BOOT_INFO_VERSION: u32 = 1;
+
+/// Boot parameter structure passed to Partition 0 (`p0-kernel`) in `RDI`.
+///
+/// Used for `IT02`/`IT03`/`IT05`/`IT06` first-boot bring-up. Production and TEE
+/// deployments (`IT07`/`IT08`) leave `fixture_dek` zeroed and obtain volume DEKs
+/// exclusively via KMS attestation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P0BootInfo {
+    /// Format magic ([`P0_BOOT_INFO_MAGIC`]).
+    pub magic: u64,
+    /// Schema version ([`P0_BOOT_INFO_VERSION`]).
+    pub version: u32,
+    /// Static Partition 0 worker identifier (`0` for single-worker bring-up).
+    pub worker_id: u16,
+    /// Number of configured agent partitions (`1` for `IT02`).
+    pub agent_count: u16,
+    /// GPA of this worker's 64-byte [`VcpuSharedState`](crate::VcpuSharedState).
+    pub shared_state_gpa: u64,
+    /// Base GPA of Partition 0's dedicated untyped bounce-staging region.
+    pub staging_base_gpa: u64,
+    /// Byte length of Partition 0's dedicated untyped bounce-staging region.
+    pub staging_len: u64,
+    /// Virtual address where agent 1's `[STATIC_DMA_ARENA]` is mapped in P0.
+    pub agent1_arena_va: u64,
+    /// Length of agent 1's `[STATIC_DMA_ARENA]` (`STATIC_DMA_ARENA_SIZE`).
+    pub agent1_arena_len: u64,
+    /// Upstream `virtio-blk` capacity in 512-byte sectors.
+    pub blk_capacity_sectors: u64,
+    /// Volume ID bound to agent 1 (`1` for `IT02`).
+    pub blk_volume_id: u64,
+    /// Test-only fixed DEK for `IT02`/`IT03`/`IT05`/`IT06` (`[0; 32]` in production/TEE).
+    pub fixture_dek: [u8; 32],
+}
+
+impl P0BootInfo {
+    /// Returns a zero-initialized [`P0BootInfo`].
+    pub const fn zeroed() -> Self {
+        Self {
+            magic: 0,
+            version: 0,
+            worker_id: 0,
+            agent_count: 0,
+            shared_state_gpa: 0,
+            staging_base_gpa: 0,
+            staging_len: 0,
+            agent1_arena_va: 0,
+            agent1_arena_len: 0,
+            blk_capacity_sectors: 0,
+            blk_volume_id: 0,
+            fixture_dek: [0; 32],
+        }
+    }
+
+    /// Validates magic, version, and required nonzero geometry fields.
+    pub fn validate(&self) -> Result<(), HvStatus> {
+        if self.magic != P0_BOOT_INFO_MAGIC || self.version != P0_BOOT_INFO_VERSION {
+            return Err(HvStatus::Einval);
+        }
+        if self.agent_count == 0
+            || self.shared_state_gpa == 0
+            || self.staging_len == 0
+            || self
+                .staging_base_gpa
+                .checked_add(self.staging_len)
+                .is_none()
+            || self.agent1_arena_va == 0
+            || self.agent1_arena_len == 0
+            || self.blk_capacity_sectors == 0
+            || self.blk_volume_id == 0
+        {
+            return Err(HvStatus::Einval);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, offset_of, size_of};

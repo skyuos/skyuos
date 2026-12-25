@@ -24,12 +24,12 @@
 use core::fmt;
 use core::mem::offset_of;
 
+use frame_api::P0Frame;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
     CONSOLE_RING_HEADER_LEN, STATIC_DMA_ARENA_SIZE,
 };
-use p0_frame::P0Frame;
 
 /// Byte offset of [`ConsoleRingHeader::head`] within an agent's `[STATIC_DMA_ARENA]`.
 pub const CONSOLE_RING_HEAD_OFFSET: usize =
@@ -38,6 +38,14 @@ pub const CONSOLE_RING_HEAD_OFFSET: usize =
 /// Byte offset of [`ConsoleRingHeader::tail`] within an agent's `[STATIC_DMA_ARENA]`.
 pub const CONSOLE_RING_TAIL_OFFSET: usize =
     CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, tail);
+
+/// Byte offset of [`ConsoleRingHeader::exit_status_valid`] within an agent's `[STATIC_DMA_ARENA]`.
+pub const CONSOLE_RING_EXIT_VALID_OFFSET: usize =
+    CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status_valid);
+
+/// Byte offset of [`ConsoleRingHeader::exit_status`] within an agent's `[STATIC_DMA_ARENA]`.
+pub const CONSOLE_RING_EXIT_STATUS_OFFSET: usize =
+    CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status);
 
 /// Bitmask for wrapping byte offsets inside [`CONSOLE_RING_DATA`].
 pub const CONSOLE_RING_MASK: usize = CONSOLE_RING_DATA_LEN - 1;
@@ -56,8 +64,12 @@ const _: () = {
     assert!(CONSOLE_RING_HEADER_LEN == core::mem::size_of::<ConsoleRingHeader>());
     assert!(CONSOLE_RING_HEAD_OFFSET.is_multiple_of(4));
     assert!(CONSOLE_RING_TAIL_OFFSET.is_multiple_of(4));
+    assert!(CONSOLE_RING_EXIT_VALID_OFFSET.is_multiple_of(4));
+    assert!(CONSOLE_RING_EXIT_STATUS_OFFSET.is_multiple_of(4));
     assert!(CONSOLE_RING.contains_range(CONSOLE_RING_HEAD_OFFSET, 4));
     assert!(CONSOLE_RING.contains_range(CONSOLE_RING_TAIL_OFFSET, 4));
+    assert!(CONSOLE_RING.contains_range(CONSOLE_RING_EXIT_VALID_OFFSET, 4));
+    assert!(CONSOLE_RING.contains_range(CONSOLE_RING_EXIT_STATUS_OFFSET, 4));
     assert!(CONSOLE_RING.contains_range(CONSOLE_RING_DATA.offset, CONSOLE_RING_DATA.len));
     assert!(CONSOLE_RING.end() <= STATIC_DMA_ARENA_SIZE);
     assert!(DEFAULT_CONSOLE_DRAIN_BUDGET > 0);
@@ -203,6 +215,33 @@ fn inspect_console_ring(
         });
     }
     Ok(Some((tail, available)))
+}
+
+/// Reads an agent's published `init` exit status from [`ConsoleRingHeader`].
+///
+/// Uses `Acquire` ordering on `exit_status_valid` before reading `exit_status`,
+/// matching the guest's `Release`-ordered publication in `LX19`
+/// (`exit_status` stored before `exit_status_valid = 1`).
+///
+/// Returns `Ok(None)` when `exit_status_valid != 1`, `Ok(Some(code))` once
+/// published, or `Err(ConsoleDrainError::Arena(_))` if `arena` is truncated or
+/// inaccessible.
+pub fn read_agent_exit_status(
+    arena: &impl UntypedSliceOps,
+) -> Result<Option<i32>, ConsoleDrainError> {
+    if arena.len() < CONSOLE_RING.end() {
+        return Err(ConsoleDrainError::Arena(FrameError::OutOfBounds));
+    }
+    let valid = arena
+        .load_u32_acquire(CONSOLE_RING_EXIT_VALID_OFFSET)
+        .map_err(ConsoleDrainError::Arena)?;
+    if valid != 1 {
+        return Ok(None);
+    }
+    let raw_status = arena
+        .load_u32_acquire(CONSOLE_RING_EXIT_STATUS_OFFSET)
+        .map_err(ConsoleDrainError::Arena)?;
+    Ok(Some(raw_status as i32))
 }
 
 /// Reads at most two contiguous wrapped slices totaling `chunk_len` bytes from
@@ -479,7 +518,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::Cell;
 
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 
     use super::*;
 
@@ -853,5 +892,35 @@ mod tests {
                 (expected.wrapping_add(40), expected.wrapping_add(40))
             );
         }
+    }
+
+    #[test]
+    fn read_agent_exit_status_validates_bounds_and_flag() {
+        let short = MockArenaView::with_len(CONSOLE_RING.offset + 64).unwrap();
+        assert_eq!(
+            read_agent_exit_status(&short),
+            Err(ConsoleDrainError::Arena(FrameError::OutOfBounds))
+        );
+
+        let arena = MockArenaView::with_len(CONSOLE_RING.end()).unwrap();
+        assert_eq!(read_agent_exit_status(&arena), Ok(None));
+
+        // Status written before valid flag == 1 is not exposed yet.
+        arena
+            .store_u32_release(CONSOLE_RING_EXIT_STATUS_OFFSET, 42)
+            .unwrap();
+        assert_eq!(read_agent_exit_status(&arena), Ok(None));
+
+        // Valid flag values other than 1 are ignored.
+        arena
+            .store_u32_release(CONSOLE_RING_EXIT_VALID_OFFSET, 2)
+            .unwrap();
+        assert_eq!(read_agent_exit_status(&arena), Ok(None));
+
+        // Valid flag == 1 exposes exit status.
+        arena
+            .store_u32_release(CONSOLE_RING_EXIT_VALID_OFFSET, 1)
+            .unwrap();
+        assert_eq!(read_agent_exit_status(&arena), Ok(Some(42)));
     }
 }

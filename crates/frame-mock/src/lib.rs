@@ -8,9 +8,13 @@ pub mod contract;
 
 #[cfg(feature = "std")]
 pub mod mock;
+#[cfg(feature = "std")]
+pub mod p0_mock;
 
 #[cfg(feature = "std")]
 pub use mock::*;
+#[cfg(feature = "std")]
+pub use p0_mock::*;
 
 #[cfg(all(test, feature = "std"))]
 mod tests {

@@ -2180,13 +2180,13 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
 
+    use frame_api::P0Frame;
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         snap_ctrl_g2p_slot_offset, snap_ctrl_p2g_slot_offset, SnapAck, SnapRelease,
         SnapReleaseOutcome, SnapRevoke, SnapRevokeReason, SNAP_CTRL_G2P_RING, SNAP_CTRL_P2G_DATA,
         SNAP_CTRL_P2G_RING, SNAP_CTRL_P2G_SLOTS, SNAP_RELEASE_LEN, SNAP_REVOKE_LEN,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
-    use p0_frame::P0Frame;
     use snapfs_core::{
         encode_g2p_revoke_slot, recv_bytes_with_base, CheckpointAck, CheckpointStep, CreateAttrs,
         FsOps, ObjectType, Pool, SnapFs, DEFAULT_LOG_BLOCKS,
