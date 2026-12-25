@@ -17,7 +17,8 @@ use alloc::vec;
 use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 use virtio_guest::net::{
-    VirtioNetHdr, NET_MAX_PAYLOAD_LEN, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
+    VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_HDR_GSO_NONE,
 };
 
 use crate::checksum::{
@@ -244,7 +245,9 @@ impl<'a> phy::RxToken for NetRxToken<'a> {
 ///
 /// If [`phy::TxToken::consume`] is called with `len == 0` or `len > ext_mtu`, it invokes
 /// `f(&mut [])`, increments the corresponding drop counter, and does **not** emit an
-/// oversized or empty packet to the transport.
+/// oversized or empty packet to the transport. (`smoltcp` never requests `len > ext_mtu`
+/// without fragmentation enabled; direct callers passing an oversized `len` must check
+/// `buf.len()` before indexing.)
 pub struct NetTxToken<'a, T: NetTokenTransport> {
     transport: &'a mut T,
     tx_buf: &'a mut [u8],
@@ -300,6 +303,10 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
     }
 }
 
+/// Upper bound on Rx completions inspected in a single [`Device::receive`] call so a peer
+/// completing reposted buffers continuously cannot starve the guest polling loop.
+const MAX_RX_LOOP_ITERS: usize = NET_RX_SLOTS;
+
 impl<T: NetTokenTransport> Device for NetDevice<T> {
     type RxToken<'a>
         = NetRxToken<'a>
@@ -319,13 +326,28 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
         }
 
         let max_non_gso = usize::from(self.ext_mtu);
-        let accepted = loop {
+        let mut accepted = None;
+        for _ in 0..MAX_RX_LOOP_ITERS {
             let (token, hdr, payload_len) = match self.transport.poll_rx_token() {
                 Ok(Some(item)) => item,
                 Ok(None) => return None,
                 Err(_) => {
                     self.stats.rx_transport_errors += 1;
-                    return None;
+                    // On per-frame errors (e.g. malformed used.len/header), virtio-guest releases
+                    // the slot to Free. Refill immediately so malformed completions cannot drain
+                    // the Rx ring; bail out if refill itself fails (persistent DMA fault).
+                    match self.transport.fill_rx() {
+                        Ok(status) => {
+                            if status.should_notify {
+                                self.rx_notify_needed = true;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            self.stats.rx_repost_errors += 1;
+                            return None;
+                        }
+                    }
                 }
             };
 
@@ -334,7 +356,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
                 self.repost_token(token);
                 continue;
             }
-            if payload_len > NET_MAX_PAYLOAD_LEN || payload_len > self.rx_buf.len() {
+            if payload_len > self.rx_buf.len() {
                 self.stats.rx_dropped_oversized += 1;
                 self.repost_token(token);
                 continue;
@@ -368,6 +390,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             }
 
             let pkt = &mut self.rx_buf[..payload_len];
+            // Reachable for custom transports or odd csum_offset values even after validate_rx.
             if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
                 && complete_partial_checksum(&hdr, pkt).is_err()
             {
@@ -384,10 +407,11 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
                 self.stats.rx_mss_clamped += 1;
             }
 
-            break (hdr, payload_len);
-        };
+            accepted = Some((hdr, payload_len));
+            break;
+        }
 
-        let (hdr, payload_len) = accepted;
+        let (hdr, payload_len) = accepted?;
         let meta = RxPacketMeta {
             header: hdr,
             payload_len,

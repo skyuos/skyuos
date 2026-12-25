@@ -140,18 +140,23 @@ pub fn validate_ipv4_l3_frame(l3: &[u8]) -> Result<Ipv4HeaderInfo, PacketError> 
 
 /// Accumulates big-endian 16-bit words of `data` into an RFC 1071 ones'-complement sum.
 ///
-/// An odd trailing byte is treated as the high byte of a zero-padded 16-bit word, so callers
-/// must only pass an even-length prefix when chaining multiple chunks.
+/// Uses a `u64` accumulator and folds carries before returning so chained calls over long
+/// buffers never lose carries. An odd trailing byte is treated as the high byte of a
+/// zero-padded 16-bit word, so callers must only pass an even-length prefix when chaining
+/// multiple chunks.
 pub fn ones_complement_sum(initial: u32, data: &[u8]) -> u32 {
-    let mut sum = initial;
+    let mut sum = u64::from(initial);
     let (pairs, remainder) = data.as_chunks::<2>();
     for &pair in pairs {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes(pair)));
+        sum += u64::from(u16::from_be_bytes(pair));
     }
     if let Some(&tail) = remainder.first() {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([tail, 0])));
+        sum += u64::from(u16::from_be_bytes([tail, 0]));
     }
-    sum
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum as u32
 }
 
 /// Folds a 32-bit ones'-complement accumulator to 16 bits and returns its bitwise inverse.
@@ -304,8 +309,15 @@ pub fn complete_partial_checksum(hdr: &VirtioNetHdr, l3: &mut [u8]) -> Result<()
         let pseudo = ipv4_pseudo_header_sum(i.src, i.dst, i.protocol, l4_len);
         fold_checksum(ones_complement_sum(pseudo, &l3[start..]))
     } else {
-        // Generic Virtio partial checksum completion: the target field initially holds the
-        // pre-seeded ones'-complement partial sum (e.g. pseudo-header).
+        // Generic Virtio partial checksum completion: the target 16-bit field must be at an
+        // even offset relative to `csum_start` and initially hold the seeded partial sum.
+        if !offset.is_multiple_of(2) {
+            return Err(PacketError::InvalidChecksumOffsets {
+                csum_start: hdr.csum_start,
+                csum_offset: hdr.csum_offset,
+                len: l3.len(),
+            });
+        }
         let seed = u16::from_be_bytes([l3[field_pos], l3[field_pos + 1]]);
         l3[field_pos] = 0;
         l3[field_pos + 1] = 0;

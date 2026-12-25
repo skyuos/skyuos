@@ -27,13 +27,13 @@ use smoltcp::wire::{
     Icmpv4Packet, Icmpv4Repr, IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address,
 };
 use virtio_guest::net::{
-    VirtioNetDevice, VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, NET_TOKEN_BUF_SIZE,
+    NetError, VirtioNetDevice, VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, NET_TOKEN_BUF_SIZE,
     NET_TX_SLOTS, REQUIRED_NET_FEATURES, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_NEEDS_CSUM,
     VIRTIO_NET_HDR_F_RSC_INFO, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_LEN,
 };
 use virtio_guest::split_ring::{
-    AVAIL_IDX_OFFSET, AVAIL_RING_OFFSET, DESC_SIZE, DESC_TABLE_OFFSET, RING_MASK,
+    VirtioError, AVAIL_IDX_OFFSET, AVAIL_RING_OFFSET, DESC_SIZE, DESC_TABLE_OFFSET, RING_MASK,
     USED_AVAIL_EVENT_OFFSET, USED_IDX_OFFSET, USED_RING_OFFSET,
 };
 
@@ -886,10 +886,14 @@ fn checksum_and_ipv4_framing_helpers() {
         csum_offset: 10,
         ..VirtioNetHdr::plain()
     };
-    assert!(matches!(
+    assert_eq!(
         complete_partial_checksum(&oob_hdr, &mut tcp_pkt),
-        Err(PacketError::InvalidChecksumOffsets { .. })
-    ));
+        Err(PacketError::InvalidChecksumOffsets {
+            csum_start: u16::MAX,
+            csum_offset: 10,
+            len: tcp_pkt.len(),
+        })
+    );
 
     // Invalid IPv4 header checksum lengths return None.
     assert_eq!(ipv4_header_checksum(&[0u8; 19]), None);
@@ -1359,27 +1363,45 @@ fn virtio_net_adapter_icmp_tcp_and_ring_wrap_zero_leaks() {
     guest_dev.reclaim_tx().unwrap();
     peer_dev.reclaim_tx().unwrap();
 
-    // Inject malformed used.len & header through real split ring and verify recovery + zero leaks.
+    // Inject 3 malformed used.len/header completions followed by 1 good ICMP echo request.
+    // A single poll() must drain all 3 bad completions, auto-refill Rx without draining the
+    // ring, and answer the good frame immediately with no manual fill_rx().
     assert!(guest_link.deliver_rx_raw(&[0u8; 4])); // shorter than VIRTIO_NET_HDR_LEN
     assert!(guest_link.deliver_rx_raw(&vec![0u8; NET_TOKEN_BUF_SIZE + 1])); // > 64 KiB
     let mut bad_flags = [0u8; VIRTIO_NET_HDR_LEN + 20];
     bad_flags[0] = VIRTIO_NET_HDR_F_RSC_INFO;
     assert!(guest_link.deliver_rx_raw(&bad_flags));
-    for i in 0..3 {
-        g_iface.poll(
-            now + smoltcp::time::Duration::from_millis(500 + i),
-            &mut guest_dev,
-            &mut g_socks,
-        );
-    }
-    assert_eq!(guest_dev.stats().rx_transport_errors, 3);
+    let good_icmp = build_icmp_echo_req([10, 0, 2, 1], [10, 0, 2, 2], 0xABCD, 999, b"after-bad");
+    assert!(guest_link.deliver_rx(VirtioNetHdr::plain(), &good_icmp));
 
-    // Refill RX and verify zero leaked slots across the entire run.
-    guest_dev.fill_rx().unwrap();
-    peer_dev.fill_rx().unwrap();
+    g_iface.poll(
+        now + smoltcp::time::Duration::from_millis(500),
+        &mut guest_dev,
+        &mut g_socks,
+    );
+    assert_eq!(guest_dev.stats().rx_transport_errors, 3);
+    peer_link.forward_from(&mut guest_link);
+    p_iface.poll(
+        now + smoltcp::time::Duration::from_millis(501),
+        &mut peer_dev,
+        &mut p_socks,
+    );
+    let (reply_bytes, _) = p_socks.get_mut::<icmp::Socket>(p_icmp).recv().unwrap();
+    let reply = Icmpv4Packet::new_checked(reply_bytes).unwrap();
+    assert_eq!(reply.echo_seq_no(), 999);
+    assert_eq!(reply.data(), b"after-bad");
+
+    // Verify zero leaked slots and full Rx ring auto-refill without manual fill_rx().
+    guest_dev.reclaim_tx().unwrap();
     let gc = guest_dev.slot_counts();
     let pc = peer_dev.slot_counts();
-    assert_eq!(gc.rx_free + gc.rx_in_flight, NET_RX_SLOTS);
+    assert_eq!(
+        gc.rx_in_flight,
+        NET_RX_SLOTS,
+        "gc={gc:?}, stats={:?}",
+        guest_dev.stats()
+    );
+    assert_eq!(gc.rx_free, 0);
     assert_eq!(gc.tx_free, NET_TX_SLOTS);
     assert_eq!(gc.tx_in_flight, 0);
     assert_eq!(pc.rx_free + pc.rx_in_flight, NET_RX_SLOTS);
@@ -1446,9 +1468,12 @@ fn virtio_net_adapter_dma_fault_recovery_and_deferred_notify() {
 
     // Fail write to slot 0 during submit_tx -> slot & descriptor must roll back (zero leak).
     *fault_dma.fail_write_at.borrow_mut() = Some(VIRTIO_NET_TX_DATA.offset);
-    assert!(adapter
-        .submit_tx(&VirtioNetHdr::plain(), &[0x45; 20])
-        .is_err());
+    assert_eq!(
+        adapter.submit_tx(&VirtioNetHdr::plain(), &[0x45; 20]),
+        Err(TransportError::Virtio(NetError::Frame(
+            FrameError::OutOfBounds
+        )))
+    );
     assert_eq!(adapter.slot_counts().tx_free, NET_TX_SLOTS);
     assert_eq!(adapter.slot_counts().tx_in_flight, 0);
     assert!(!adapter.has_pending_tx_notify());
@@ -1457,19 +1482,64 @@ fn virtio_net_adapter_dma_fault_recovery_and_deferred_notify() {
     // Fail avail_event read after push_avail commits -> slot stays InFlight and pending_tx_notify is set.
     let tx_avail_event_off = VIRTIO_NET_TX_RING.offset + USED_AVAIL_EVENT_OFFSET;
     *fault_dma.fail_load_u16_at.borrow_mut() = Some(tx_avail_event_off);
-    assert!(adapter
-        .submit_tx(&VirtioNetHdr::plain(), &[0x45; 20])
-        .is_err());
+    assert_eq!(
+        adapter.submit_tx(&VirtioNetHdr::plain(), &[0x45; 20]),
+        Err(TransportError::Virtio(NetError::Virtio(
+            VirtioError::Frame(FrameError::OutOfBounds)
+        )))
+    );
     assert_eq!(adapter.slot_counts().tx_in_flight, 1);
     assert!(adapter.has_pending_tx_notify());
 
-    // Clear fault and verify flush_tx_notify clears pending flag cleanly.
+    // Clear fault and verify reclaim_tx retries and clears pending_tx_notify.
     *fault_dma.fail_load_u16_at.borrow_mut() = None;
-    let _ = adapter.flush_tx_notify().unwrap();
+    assert_eq!(adapter.reclaim_tx().unwrap(), 0);
     assert!(!adapter.has_pending_tx_notify());
 
-    // Verify RX fault before posting does not set pending_rx_notify, and verify ring region sanity.
+    // Fail RX avail_event read during fill_rx -> slots posted, pending_rx_notify set, flush_rx_notify clears it.
+    let rx_avail_event_off = VIRTIO_NET_RX_RING.offset + USED_AVAIL_EVENT_OFFSET;
+    *fault_dma.fail_load_u16_at.borrow_mut() = Some(rx_avail_event_off);
+    assert_eq!(
+        adapter.fill_rx(),
+        Err(TransportError::Virtio(NetError::Virtio(
+            VirtioError::Frame(FrameError::OutOfBounds)
+        )))
+    );
+    assert_eq!(adapter.slot_counts().rx_in_flight, NET_RX_SLOTS);
+    assert!(adapter.has_pending_rx_notify());
+    *fault_dma.fail_load_u16_at.borrow_mut() = None;
+    let _ = adapter.flush_rx_notify().unwrap();
     assert!(!adapter.has_pending_rx_notify());
+
+    // Latch both pending notify flags, then verify reset() clears both and restores full free pools.
+    *fault_dma.fail_load_u16_at.borrow_mut() = Some(tx_avail_event_off);
+    assert_eq!(
+        adapter.submit_tx(&VirtioNetHdr::plain(), &[0x45; 20]),
+        Err(TransportError::Virtio(NetError::Virtio(
+            VirtioError::Frame(FrameError::OutOfBounds)
+        )))
+    );
+    assert!(adapter.has_pending_tx_notify());
+    *fault_dma.fail_load_u16_at.borrow_mut() = None;
+    adapter.reset().unwrap();
+    assert!(!adapter.has_pending_tx_notify());
+    assert!(!adapter.has_pending_rx_notify());
+    assert_eq!(adapter.slot_counts().rx_free, NET_RX_SLOTS);
+    assert_eq!(adapter.slot_counts().rx_in_flight, 0);
+    assert_eq!(adapter.slot_counts().tx_free, NET_TX_SLOTS);
+    assert_eq!(adapter.slot_counts().tx_in_flight, 0);
+
+    // Exhaust all TX slots and verify can_transmit() == false + TxBusy.
+    for _ in 0..NET_TX_SLOTS {
+        let _ = adapter
+            .submit_tx(&VirtioNetHdr::plain(), &[0x45; 20])
+            .unwrap();
+    }
+    assert!(!adapter.can_transmit());
+    assert_eq!(
+        adapter.submit_tx(&VirtioNetHdr::plain(), &[0x45; 20]),
+        Err(TransportError::TxBusy)
+    );
     assert_eq!(VIRTIO_NET_RX_DATA.len / NET_TOKEN_BUF_SIZE, NET_RX_SLOTS);
     const {
         assert!(VIRTIO_NET_RX_RING.offset < VIRTIO_NET_TX_RING.offset);
@@ -1800,4 +1870,311 @@ fn ext_mss_clamps_syn_and_caps_tcp_payload_without_limiting_udp() {
 
     guest_dev.transport().assert_no_leaks();
     peer_dev.transport().assert_no_leaks();
+}
+
+#[test]
+fn checksum_known_answer_vectors_and_framing_boundaries() {
+    // RFC 1071 §3 known-answer vector: sum yields 0xdd2 -> folded complement 0x220d.
+    let rfc_bytes = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+    assert_eq!(fold_checksum(ones_complement_sum(0, &rfc_bytes)), 0x220d);
+
+    // Odd-length tail byte order: [0x01, 0x02, 0x03] => 0x0102 + 0x0300 = 0x0402 -> !0x0402 = 0xfbfd.
+    assert_eq!(
+        fold_checksum(ones_complement_sum(0, &[0x01, 0x02, 0x03])),
+        0xfbfd
+    );
+
+    // Long buffer of 65_535 0xFF bytes: u64 accumulator preserves every carry.
+    let long_ff = vec![0xFFu8; 65_535];
+    let mut ref_sum: u64 = 0;
+    for &chunk in long_ff.as_chunks::<2>().0 {
+        ref_sum += u64::from(u16::from_be_bytes(chunk));
+    }
+    ref_sum += u64::from(u16::from_be_bytes([0xFF, 0x00]));
+    while (ref_sum >> 16) != 0 {
+        ref_sum = (ref_sum & 0xFFFF) + (ref_sum >> 16);
+    }
+    assert_eq!(
+        fold_checksum(ones_complement_sum(0, &long_ff)),
+        !(ref_sum as u16)
+    );
+
+    // Standard IPv4 header checksum known-answer vectors (0xb861 and 0xb1e6).
+    let ipv4_vec1 = [
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8, 0x00,
+        0x01, 0xc0, 0xa8, 0x00, 0xc7,
+    ];
+    assert_eq!(ipv4_header_checksum(&ipv4_vec1), Some(0xb861));
+    let mut ipv4_vec1_ok = vec![0u8; 0x0073];
+    ipv4_vec1_ok[..20].copy_from_slice(&ipv4_vec1);
+    ipv4_vec1_ok[10..12].copy_from_slice(&0xb861u16.to_be_bytes());
+    assert!(verify_ipv4_header_checksum(&ipv4_vec1_ok));
+    ipv4_vec1_ok[8] ^= 0x01;
+    assert!(!verify_ipv4_header_checksum(&ipv4_vec1_ok));
+
+    let ipv4_vec2 = [
+        0x45, 0x00, 0x00, 0x3c, 0x1c, 0x46, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, 0xac, 0x10, 0x0a,
+        0x63, 0xac, 0x10, 0x0a, 0x0c,
+    ];
+    assert_eq!(ipv4_header_checksum(&ipv4_vec2), Some(0xb1e6));
+
+    // Trailing bytes after total_len must be rejected.
+    let mut trailing = vec![0u8; 24];
+    trailing[0] = 0x45;
+    trailing[2..4].copy_from_slice(&20u16.to_be_bytes());
+    assert_eq!(
+        validate_ipv4_l3_frame(&trailing),
+        Err(PacketError::InvalidTotalLen {
+            total_len: 20,
+            hdr_len: 20,
+            frame_len: 24,
+        })
+    );
+
+    // Fragment flags: DF alone is unfragmented; MF or nonzero offset is fragmented.
+    let mut frag = [0u8; 20];
+    frag[0] = 0x45;
+    frag[2..4].copy_from_slice(&20u16.to_be_bytes());
+    frag[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF only
+    assert!(!validate_ipv4_l3_frame(&frag).unwrap().is_fragmented);
+    frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF
+    assert!(validate_ipv4_l3_frame(&frag).unwrap().is_fragmented);
+    frag[6..8].copy_from_slice(&0x0001u16.to_be_bytes()); // frag offset = 1
+    assert!(validate_ipv4_l3_frame(&frag).unwrap().is_fragmented);
+
+    // IHL > 5 (24-byte IPv4 header with 4-byte options).
+    let mut opts_pkt = [0u8; 24];
+    opts_pkt[0] = 0x46;
+    opts_pkt[2..4].copy_from_slice(&24u16.to_be_bytes());
+    let opts_csum = ipv4_header_checksum(&opts_pkt).unwrap();
+    opts_pkt[10..12].copy_from_slice(&opts_csum.to_be_bytes());
+    assert_eq!(validate_ipv4_l3_frame(&opts_pkt).unwrap().hdr_len, 24);
+    assert!(verify_ipv4_header_checksum(&opts_pkt));
+
+    // complete_partial_checksum boundary: field_end == len + 1 must fail without mutating buffer.
+    let mut pkt = build_icmp_echo_req([10, 0, 2, 1], [10, 0, 2, 2], 1, 2, b"test");
+    let before = pkt.clone();
+    let hdr_edge = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: (pkt.len() - 1) as u16,
+        csum_offset: 0,
+        ..VirtioNetHdr::plain()
+    };
+    assert_eq!(
+        complete_partial_checksum(&hdr_edge, &mut pkt),
+        Err(PacketError::InvalidChecksumOffsets {
+            csum_start: (before.len() - 1) as u16,
+            csum_offset: 0,
+            len: before.len(),
+        })
+    );
+    assert_eq!(pkt, before);
+
+    // Generic seed path (ICMPv4 with csum_start=20, csum_offset=2, zero seed).
+    let orig_icmp_csum = [pkt[22], pkt[23]];
+    pkt[22..24].copy_from_slice(&[0, 0]);
+    let hdr_icmp = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: 20,
+        csum_offset: 2,
+        ..VirtioNetHdr::plain()
+    };
+    complete_partial_checksum(&hdr_icmp, &mut pkt).unwrap();
+    assert_eq!(&pkt[22..24], &orig_icmp_csum);
+    assert!(verify_l4_checksum(&pkt));
+
+    // Odd csum_offset in generic path must be rejected without mutating buffer.
+    let before_odd = pkt.clone();
+    let hdr_odd = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: 20,
+        csum_offset: 5,
+        ..VirtioNetHdr::plain()
+    };
+    assert_eq!(
+        complete_partial_checksum(&hdr_odd, &mut pkt),
+        Err(PacketError::InvalidChecksumOffsets {
+            csum_start: 20,
+            csum_offset: 5,
+            len: before_odd.len(),
+        })
+    );
+    assert_eq!(pkt, before_odd);
+
+    // Non-zero pseudo-header seed on TCP NEEDS_CSUM is replaced with the valid completed checksum.
+    let mut tcp = build_tcp_ipv4([10, 0, 2, 1], [10, 0, 2, 2], 4000, 80, b"seed-test");
+    let expected_csum = [tcp[36], tcp[37]];
+    let pseudo = ipv4_pseudo_header_sum([10, 0, 2, 1], [10, 0, 2, 2], IP_PROTO_TCP, 29);
+    let pseudo_seed = (!fold_checksum(pseudo)).to_be_bytes();
+    assert_ne!(pseudo_seed, [0, 0]);
+    assert_ne!(pseudo_seed, expected_csum);
+    tcp[36..38].copy_from_slice(&pseudo_seed);
+    let hdr_tcp = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: 20,
+        csum_offset: TCP_CSUM_OFFSET as u16,
+        ..VirtioNetHdr::plain()
+    };
+    complete_partial_checksum(&hdr_tcp, &mut tcp).unwrap();
+    assert_eq!(&tcp[36..38], &expected_csum);
+    assert!(verify_l4_checksum(&tcp));
+}
+
+#[test]
+fn rx_needs_csum_tcp_and_odd_csum_offset_rejected() {
+    let (tr, _peer) = MemTransport::pair(8, 8);
+    let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460, 0x5555).unwrap();
+    let mut dev = NetDevice::from_config(tr, &cfg);
+    dev.fill_rx().unwrap();
+
+    // 1. TCP SYN with non-zero pseudo-header seed and NEEDS_CSUM must be completed so
+    //    NetDevice delivers a valid checksummed packet to smoltcp.
+    let mut syn = build_tcp_syn_with_options(
+        [10, 0, 2, 1],
+        [10, 0, 2, 2],
+        45000,
+        8080,
+        &[2, 4, 0x05, 0xB4],
+    );
+    let expected = [syn[36], syn[37]];
+    let pseudo = ipv4_pseudo_header_sum([10, 0, 2, 1], [10, 0, 2, 2], IP_PROTO_TCP, 24);
+    syn[36..38].copy_from_slice(&(!fold_checksum(pseudo)).to_be_bytes());
+    let hdr_tcp = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: 20,
+        csum_offset: TCP_CSUM_OFFSET as u16,
+        ..VirtioNetHdr::plain()
+    };
+    dev.transport().inject_raw_rx(hdr_tcp, syn);
+
+    // 2. Odd csum_offset must be rejected with rx_dropped_bad_csum incremented.
+    let icmp = build_icmp_echo_req([10, 0, 2, 1], [10, 0, 2, 2], 1, 1, b"odd");
+    let hdr_odd = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+        csum_start: 20,
+        csum_offset: 5,
+        ..VirtioNetHdr::plain()
+    };
+    dev.transport().inject_raw_rx(hdr_odd, icmp);
+
+    let (rx, _tx) = dev.receive(Instant::from_millis(0)).unwrap();
+    let mut received = Vec::new();
+    smoltcp::phy::RxToken::consume(rx, |b| received.extend_from_slice(b));
+    assert_eq!(&received[36..38], &expected);
+    assert!(verify_l4_checksum(&received));
+
+    assert!(dev.receive(Instant::from_millis(1)).is_none());
+    assert_eq!(dev.stats().rx_dropped_bad_csum, 1);
+    dev.transport().assert_no_leaks();
+}
+
+#[test]
+fn gateway_route_forwards_off_subnet_and_no_route_drops() {
+    let (tr, _peer) = MemTransport::pair(8, 8);
+    let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460, 0x7777).unwrap();
+    let mut dev = NetDevice::from_config(tr, &cfg);
+    dev.fill_rx().unwrap();
+    let now = Instant::from_millis(0);
+    let mut iface = L3Interface::new(cfg, &mut dev, now).unwrap();
+
+    let mut storage: [SocketStorage<'_>; 2] = Default::default();
+    let mut socks = SocketSet::new(&mut storage[..]);
+    let udp_h = socks.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]),
+    ));
+    socks
+        .get_mut::<udp::Socket>(udp_h)
+        .bind(IpListenEndpoint::from(5300))
+        .unwrap();
+
+    // Default IPv4 route must point to the configured gateway (kills missing-route & self-route mutants).
+    let default_route = iface
+        .interface_mut()
+        .routes_mut()
+        .get_default_ipv4_route()
+        .expect("default IPv4 gateway route must be installed");
+    assert_eq!(default_route.via_router, IpAddress::v4(10, 0, 2, 1));
+
+    // Off-subnet destination (93.184.216.34) MUST egress with guest src and remote dst.
+    let remote = IpEndpoint::new(IpAddress::v4(93, 184, 216, 34), 53);
+    socks
+        .get_mut::<udp::Socket>(udp_h)
+        .send_slice(b"dns-query", remote)
+        .unwrap();
+    iface.poll(now, &mut dev, &mut socks);
+    let log = dev.transport().tx_log();
+    assert_eq!(log.len(), 1);
+    let info = validate_ipv4_l3_frame(&log[0].1).unwrap();
+    assert_eq!(info.src, [10, 0, 2, 2]);
+    assert_eq!(info.dst, [93, 184, 216, 34]);
+
+    // Removing the default IPv4 route clears the route table entry (note: smoltcp's Medium::Ip
+    // dispatches L3 frames directly over the point-to-point link without ARP/next-hop lookup).
+    assert_eq!(
+        iface
+            .interface_mut()
+            .routes_mut()
+            .remove_default_ipv4_route()
+            .map(|r| r.via_router),
+        Some(IpAddress::v4(10, 0, 2, 1))
+    );
+    assert!(iface
+        .interface_mut()
+        .routes_mut()
+        .get_default_ipv4_route()
+        .is_none());
+    dev.reclaim_tx().unwrap();
+    dev.transport().assert_no_leaks();
+}
+
+#[test]
+fn virtio_net_adapter_full_rx_drain_auto_refills_and_delivers_good_frame() {
+    let guest_dma = MockDmaRegion::new(STATIC_DMA_ARENA_SIZE);
+    let guest_virtio = VirtioNetDevice::init_default(REQUIRED_NET_FEATURES, &guest_dma).unwrap();
+    let cfg = L3Config::from_boot_info(&valid_boot_info(), 0x4242).unwrap();
+    let mut guest_dev =
+        NetDevice::from_config(VirtioNetAdapter::new(guest_virtio, guest_dma.clone()), &cfg);
+    let mut guest_link = FakeNetPeer::new(guest_dma);
+
+    assert_eq!(guest_dev.fill_rx().unwrap(), NET_RX_SLOTS);
+    assert!(guest_dev.take_rx_notify());
+    assert!(!guest_dev.take_rx_notify());
+
+    let now = Instant::from_millis(0);
+    let mut g_iface = L3Interface::new(cfg, &mut guest_dev, now).unwrap();
+    let mut g_storage: [SocketStorage<'_>; 2] = Default::default();
+    let mut g_socks = SocketSet::new(&mut g_storage[..]);
+
+    // Pump >= NET_RX_SLOTS (96) malformed used.len completions, then queue 1 good ICMP echo.
+    // Without auto-refill, the Rx ring would be drained to 0 before the good frame can even be delivered.
+    for _ in 0..NET_RX_SLOTS {
+        assert!(guest_link.deliver_rx_raw(&[0u8; 4]));
+    }
+    g_iface.poll(now, &mut guest_dev, &mut g_socks);
+    assert_eq!(guest_dev.stats().rx_transport_errors, NET_RX_SLOTS as u64);
+    assert_eq!(guest_dev.slot_counts().rx_in_flight, NET_RX_SLOTS);
+    assert_eq!(guest_dev.slot_counts().rx_free, 0);
+
+    let good_icmp = build_icmp_echo_req([10, 0, 2, 1], [10, 0, 2, 2], 0x4242, 1, b"still-alive");
+    assert!(guest_link.deliver_rx(VirtioNetHdr::plain(), &good_icmp));
+    g_iface.poll(
+        now + smoltcp::time::Duration::from_millis(1),
+        &mut guest_dev,
+        &mut g_socks,
+    );
+    let replies = guest_link.drain_tx();
+    assert_eq!(replies.len(), 1);
+    let info = validate_ipv4_l3_frame(&replies[0].1).unwrap();
+    let reply = Icmpv4Packet::new_checked(&replies[0].1[info.hdr_len..]).unwrap();
+    assert_eq!(reply.echo_ident(), 0x4242);
+    assert_eq!(reply.data(), b"still-alive");
+    assert!(guest_dev.take_tx_notify());
+    assert!(!guest_dev.take_tx_notify());
 }

@@ -8,7 +8,7 @@
 //! - [`NetDevice`] implements [`smoltcp::phy::Device`] with [`smoltcp::phy::Medium::Ip`] and
 //!   `max_transmission_unit == usize::from(ext_mtu)` (never `65_536`).
 //! - [`L3Interface`] configures [`smoltcp::iface::Interface`] with the guest CIDR and default
-//!   IPv4 gateway route for ICMPv4, UDP, TCP, and raw sockets.
+//!   IPv4 gateway route for ICMPv4, UDP, and TCP sockets (raw sockets are omitted per §5).
 
 #![no_std]
 #![forbid(unsafe_code)]

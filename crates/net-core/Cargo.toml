@@ -13,7 +13,6 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "medium-ip",
     "proto-ipv4",
     "socket-icmp",
-    "socket-raw",
     "socket-tcp",
     "socket-udp",
 ] }
