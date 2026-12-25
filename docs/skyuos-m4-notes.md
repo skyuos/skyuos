@@ -318,7 +318,22 @@ _Pending._
 
 ## IT03
 
-_Pending._
+- Branch: `gemini/IT03-multi-agent`
+- **Honest scope:** Host-level `HV19` 64-agent §7.3 geometry & lifecycle isolation harness (`crates/cvm-hv/tests/it03_multi_agent.rs`, `#![forbid(unsafe_code)]`; zero `Cargo.toml`, `Cargo.lock`, `.github/`, or `crates/cvm-hv/src/` changes). Exercises real `StaticPartitionMap`, `AddressSpaceSet`, `mmu_map`, `PartitionLifecycleTable`, `PartitionLifecycleExtHandler` / `dispatch_p0_call`, `CoreScheduler` (14 agent cores, 2 ms `HOST_QUANTUM_NS`), `ActiveUserTracker`, `WorkerDoorbellTable`, and `SnapAckQueueTable` over sparse/mocked hardware seams (`PoolBackedPtMem`, `SparseSlotMem`, `MockP0Mem`, `MockCoreTlb`, `RecordingIpi`). No QEMU VM or live guest code executes in this PR.
+- **Explicitly open bare-metal follow-up work (NOT closed by this PR; owned by `IT06`/`IT09` bare-metal integration):**
+  1. Wiring `P0Call::PartitionControl` (`0x0105`) in `crates/cvm-hv/src/bin/cvm-hv.rs`.
+  2. Real physical-HPA volatile-zeroing `PartitionSlotMemory` implementation.
+  3. Synchronous remote-core `CoreTlbInvalidator` shootdown IPI implementation.
+  4. Bare-metal QEMU stop-scrub-reload-start self-test with live agent output/exit verification.
+- Coverage (6 host integration tests):
+  - `section_7_3_layout_memory_budget_and_pinning`: 2 dedicated P0 cores (`0..=1`), 14 shared agent cores (`2..=15`; 8 cores × 5 agents + 6 cores × 4 agents), 2 ms host quantum, exact 592 MiB `cvm-hv` + `L0_SWIOTLB` (8 MiB reserved + 64 MiB SWIOTLB + 520 MiB PT pool = 133,120 frames), 512 MiB P0 RAM, 64 × 1,006 MiB disjoint 2 MiB-aligned agent slices (32 MiB fixed kernel+DMA + 974 MiB payload ≈ 60.9 GiB; 65,488 MiB total span within 64 GiB, 48 MiB spare), independent `(pid - 1) % 2` worker-routing oracle, `hv_abi::BootInfo` cross-validation, and negative layout rejection checks.
+  - `worker_doorbell_and_snap_ack_routing_splits_64_agents_strictly_32_32`: Asserts exact expected worker `(pid - 1) % 2` per agent (32/32 split) via `handle_dma_notify` (`P0_EV_AGENT_DOORBELL`, queue masks, worker core IPI targets) and isolated `SnapAckQueueTable::clear_agent_all`.
+  - `full_64_agent_bringup_and_pt_quota_isolation`: Brings up P0 + all 64 agents via `HV19` lifecycle + `AddressSpaceSet` (`verify_all_isolation == Ok(())`), exhausts agent 1's exact 2,048-frame PT quota via `mmu_map` (`HvStatus::Enomem`, zero leaked frames), confirms all 63 siblings map exact leaf PTEs cleanly, and verifies exact `133,120` free pool frames after teardown.
+  - `single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores`: Full `Stop` -> `Scrub` -> `LoadElf` -> `Start` isolation across `pid 29` (5-agent `core 2`), a 4-agent `core 10` target, and `pid 64` (normal restart), with a same-core sibling holding an active user ASID during restart. Verifies `Stop` rejects on-core user ASID (`Quiescing`) and preserves pending events/doorbells/ack bits (including clean `Stop` -> `Start` resume), `Scrub` rejects while on-core, marks halted, issues target-core-only `INVPCID` `[1, 2, 3, 0]` strictly before first frame free, returns exact PT frames, and fully zeroizes RAM/DMA/`vcpu_state`/all GPRs (incl. `rip`/`rsp`)/all segment bases/all 4,096 XSAVE bytes; verifies post-restart V2 `rip`/`rsp`/CPL3 `rflags`/clean XSAVE/absent old ASIDs 1..=3/fresh kernel root/re-entry/`clear_halted`; rotates all 14 agent cores during restart; and asserts **exact equality** across all 63 siblings for full `PartitionContext`, full 4 KiB RAM/DMA pages, `vcpu_state`, kernel/user roots & leaf PTEs, pending events/doorbells/ack bits, and exact `run_quanta`.
+  - `fault_injection_shootdown_and_zeroize_failures_stay_isolated_and_leak_free`: Shootdown failure (frames remain unfreed) and RAM/DMA/`vcpu_state` zeroize failures keep only the failed slot in `Scrubbing` (refusing `LoadElf`/`Start`) while asserting full sibling snapshots remain exact; repeats restarts across all 14 agent cores checking both exact sibling snapshots and exact PT-frame conservation (`133,120` free after teardown).
+  - `partition_control_wire_dispatch_and_direct_check_p0_caller_under_64_agents`: Direct `check_p0_caller` / `handle_query_state` rejections for all 64 non-P0 callers (not masked by `p0_gate`), plus a full `Stop` -> `Scrub` -> `LoadElf` -> `Start` restart sequence through `dispatch_p0_call` (`0x0105`) verifying exact post-restart context and untouched full sibling snapshots.
+- Note on `HV46` sole-runnable-partition `Stop` liveness limit: During test `teardown_all`, the last remaining runnable agent on a core has no sibling to rotate to, so teardown calls `CoreScheduler::mark_halted` before `handle_stop` (matching the documented `HV46` precondition).
+
 
 ## IT04
 
