@@ -389,26 +389,27 @@ _Pending._
   - `crates/net-core/src/device.rs:364`: Changed `let _ = fill_tcp_checksum_ipv4(buf);` to drop malformed non-GSO outbound TCP frames (`self.stats.tx_dropped_malformed += 1; return result;`) instead of transmitting them with an uncomputed checksum (owner-approved in PR #147 follow-up).
   - `.github/workflows/verify.yml:15`: Bumped `verify` job `timeout-minutes` from `30` to `45` for Kani CI headroom (job name unchanged).
   - `docs/verification.md`: Added `net-core` row under Kani inventory.
-  - `scripts/run-kani.sh`: Added `"net-core"` to `KANI_PACKAGES` so CI `verify` runs all 16 `NET40` harnesses and enforces 100% `kani::cover!` satisfaction.
-  - `crates/net-core/src/parser_kani.rs`: **16 Kani proof harnesses** (mirroring `crates/partition0-io/src/net_backend_kani.rs` style):
+  - `scripts/run-kani.sh`: Added `"net-core"` to `KANI_PACKAGES` so CI `verify` runs all 17 `NET40` harnesses and enforces 100% `kani::cover!` satisfaction.
+  - `crates/net-core/src/parser_kani.rs`: **17 Kani proof harnesses** (mirroring `crates/partition0-io/src/net_backend_kani.rs` style):
     - **Full 64 KiB symbolic-length harnesses (read-only validators):**
       1. `proof_validate_ipv4_l3_frame_64k` (`[u8; 65_535]`, symbolic `len`, exact bidirectional `Ok`/`Err`): **0 / 646 failed, 9 / 9 cover, 221.90s**.
       2. `proof_validate_gso_tcpv4_hdr_64k` (`[u8; 65_525]`, symbolic `len`, Tx & Rx, concrete `IHL = 5` write offset to avoid 65k write-mux blowup, §7.1 invariants + `PacketTooLarge`): **0 / 1196 failed, 5 / 5 cover, 207.78s**.
-      3. `proof_tcp_payload_len_64k` (`[u8; 65_535]`, symbolic `len`, concrete `IHL = 5` write offset): **0 / 300 failed, 3 / 3 cover, 277.94s**.
+      3. `proof_tcp_payload_len_64k` (`[u8; 65_535]`, symbolic `len`, concrete `IHL = 5` write offset, exact bidirectional `Some`/`None` equivalence): **0 / 322 failed, 3 / 3 cover, 301.77s**.
     - **Bounded & boundary harnesses:**
-      4. `proof_validate_gso_tcpv4_hdr_bounded` (`[u8; 80]`, symbolic `IHL = 5..=15`, Tx & Rx, exact bidirectional `Ok`/`Err`): **0 / 1734 failed, 18 / 18 cover, 87.22s**.
-      5. `proof_64k_length_hdr_boundaries` (symbolic `VirtioNetHdr`, `payload_len` in `{65_523, 65_524, 65_525, usize::MAX}` across `validate_tx`/`validate_rx`): **0 / 48 failed, 6 / 6 cover, 8.59s**.
-      6. `proof_complete_partial_checksum_bounded` (`[u8; 40]`, `unwind(24)`, symbolic `VirtioNetHdr`, `GSO_NONE`/`GSO_TCPV4`, odd `csum_offset`, RFC 768 non-zero UDP, untouched on error/no-op): **0 / 786 failed (5 unreachable), 7 / 7 cover, 52.80s**.
-      7. `proof_complete_partial_checksum_values` (concrete lengths: TCP 40 B, UDP 28 B, generic 4 B; verifies `verify_l4_checksum` and seeded RFC 1071 generic sum, killing C14/C15): **0 / 585 failed (8 unreachable), 3 / 3 cover, 19.19s**.
-      8. `proof_complete_partial_checksum_overflow_boundaries` (`[u8; 16]`, `unwind(12)`, `u16::MAX`, `len - 1`, `len`, odd offsets): **0 / 522 failed (42 unreachable), 4 / 4 cover, 13.39s**.
-      9. `proof_clamp_tcp_mss_ipv4_bounded` (`[u8; 52]`, `unwind(16)`, IPv4 20 B + TCP 20 B + 12 symbolic option bytes, independent RFC 793 frame condition asserting only spec-visited MSS value bytes and checksum bytes change, killing `opt_len < 2 -> < 1`): **0 / 548 failed (4 unreachable), 3 / 3 cover, 305.34s**.
-      10. `proof_clamp_tcp_mss_ipv4_rfc1624` (`[u8; 48]`, `unwind(10)`, even- and odd-aligned MSS options verified against closed-form RFC 1071 sum `spec_tcp_csum_48`): **0 / 484 failed (4 unreachable), 3 / 3 cover, 111.76s**.
-      11. `proof_validate_and_prepare_rx_gso_tcpv4_bounded` (`[u8; 48]`, `unwind(18)`, untouched on error or clear `NEEDS_CSUM`, wire-seed completion when `NEEDS_CSUM` set): **0 / 784 failed (8 unreachable), 3 / 3 cover, 79.97s**.
-      12. `proof_prepare_tx_gso_tcpv4_bounded` (`[u8; 80]`, `unwind(4)`, untouched on error, `gso_size == requested.min(ext_mss)`, independent `spec_tcpv4_pseudo_sum`, round-trip `validate_gso_tcpv4_hdr(..., true).is_ok()`): **0 / 865 failed (4 unreachable), 5 / 5 cover, 132.87s**.
-      13. `proof_l3_config_new_and_net_device_try_new` (symbolic `ipv4_addr`, `prefix_len`, `gateway`, `ext_mtu`, `ext_mss`, `random_seed`): **0 / 548 failed (4 unreachable), 11 / 11 cover, 5.62s**.
-      14. `proof_tcpv4_partial_csum_spec` (`unwind(4)`, independent RFC 791/1071 `spec_tcpv4_pseudo_sum`, non-tautological): **0 / 85 failed, 2 / 2 cover, 2.39s**.
-      15. `proof_ipv4_header_checksum_bounded` (`[u8; 64]`, `unwind(34)`, domain `20..=60` multiple of 4, independence from bytes `10..12`): **0 / 232 failed (6 unreachable), 2 / 2 cover, 31.26s**.
-      16. `proof_fill_tcp_checksum_ipv4_bounded` (`[u8; 44]`, `unwind(16)`, fragmented/non-TCP no-op, IPv4 `TooShort` & L4 `< 20` rejection, exact 20-byte TCP boundary): **0 / 598 failed (11 unreachable), 6 / 6 cover, 79.46s**.
+      4. `proof_tcp_payload_len_bounded` (`[u8; 64]`, symbolic `IHL = 5..=15` covering IPv4 options `hdr_len > 20`, exact bidirectional `Some`/`None` equivalence): **0 / 415 failed, 3 / 3 cover, 4.90s**.
+      5. `proof_validate_gso_tcpv4_hdr_bounded` (`[u8; 80]`, symbolic `IHL = 5..=15`, Tx & Rx, exact bidirectional `Ok`/`Err`): **0 / 1734 failed, 18 / 18 cover, 87.22s**.
+      6. `proof_64k_length_hdr_boundaries` (symbolic `VirtioNetHdr`, `payload_len` in `{65_523, 65_524, 65_525, usize::MAX}` across `validate_tx`/`validate_rx`): **0 / 48 failed, 6 / 6 cover, 8.59s**.
+      7. `proof_complete_partial_checksum_bounded` (`[u8; 40]`, `unwind(24)`, symbolic `VirtioNetHdr`, `GSO_NONE`/`GSO_TCPV4`, odd `csum_offset`, RFC 768 non-zero UDP, untouched on error/no-op): **0 / 786 failed (5 unreachable), 7 / 7 cover, 52.80s**.
+      8. `proof_complete_partial_checksum_values` (concrete lengths: TCP 40 B, UDP 28 B, generic 4 B; verifies `verify_l4_checksum` and seeded RFC 1071 generic sum, killing C14/C15): **0 / 585 failed (8 unreachable), 3 / 3 cover, 19.19s**.
+      9. `proof_complete_partial_checksum_overflow_boundaries` (`[u8; 16]`, `unwind(12)`, `u16::MAX`, `len - 1`, `len`, odd offsets): **0 / 522 failed (42 unreachable), 4 / 4 cover, 13.39s**.
+      10. `proof_clamp_tcp_mss_ipv4_bounded` (`[u8; 52]`, `unwind(16)`, IPv4 20 B + TCP 20 B + 12 symbolic option bytes, independent RFC 793 frame condition asserting only spec-visited MSS value bytes and checksum bytes change, killing `opt_len < 2 -> < 1`): **0 / 548 failed (4 unreachable), 3 / 3 cover, 305.34s**.
+      11. `proof_clamp_tcp_mss_ipv4_rfc1624` (`[u8; 48]`, `unwind(10)`, even- and odd-aligned MSS options verified against closed-form RFC 1071 sum `spec_tcp_csum_48`): **0 / 484 failed (4 unreachable), 3 / 3 cover, 111.76s**.
+      12. `proof_validate_and_prepare_rx_gso_tcpv4_bounded` (`[u8; 48]`, `unwind(18)`, untouched on error or clear `NEEDS_CSUM`, wire-seed completion when `NEEDS_CSUM` set): **0 / 784 failed (8 unreachable), 3 / 3 cover, 79.97s**.
+      13. `proof_prepare_tx_gso_tcpv4_bounded` (`[u8; 80]`, `unwind(4)`, untouched on error, `gso_size == requested.min(ext_mss)`, independent `spec_tcpv4_pseudo_sum`, round-trip `validate_gso_tcpv4_hdr(..., true).is_ok()`): **0 / 865 failed (4 unreachable), 5 / 5 cover, 132.87s**.
+      14. `proof_l3_config_new_and_net_device_try_new` (symbolic `ipv4_addr`, `prefix_len`, `gateway`, `ext_mtu`, `ext_mss`, `random_seed`): **0 / 548 failed (4 unreachable), 11 / 11 cover, 5.62s**.
+      15. `proof_tcpv4_partial_csum_spec` (`unwind(4)`, independent RFC 791/1071 `spec_tcpv4_pseudo_sum`, non-tautological): **0 / 85 failed, 2 / 2 cover, 2.39s**.
+      16. `proof_ipv4_header_checksum_bounded` (`[u8; 64]`, `unwind(34)`, domain `20..=60` multiple of 4, independence from bytes `10..12`): **0 / 232 failed (6 unreachable), 2 / 2 cover, 31.26s**.
+      17. `proof_fill_tcp_checksum_ipv4_bounded` (`[u8; 44]`, `unwind(16)`, fragmented/non-TCP no-op, IPv4 `TooShort` & L4 `< 20` rejection, exact 20-byte TCP boundary): **0 / 598 failed (11 unreachable), 6 / 6 cover, 79.46s**.
   - `crates/net-core/tests/net40_parser_props.rs`: Deterministic pure-Rust `SplitMix64` property tests (optional `NET40_SEED` override; seed + case index in assertions) + regressions + all Fable `8059067364` `NET02` follow-ups:
     - `prop_validate_ipv4_l3_frame_50k` (50,000 frames up to `65_535` B; checks `is_fragmented` and exact `Err` variants)
     - `prop_complete_partial_checksum_30k` (30,000 frames; buffer untouched on error/no-op, `verify_l4_checksum` on TCP/UDP, RFC 768 non-zero UDP)
@@ -416,13 +417,13 @@ _Pending._
     - `prop_gso_validators_and_preparers_30k` (30,000 frames across Tx & Rx; buffer untouched on error, wire checksum untouched without `NEEDS_CSUM`, seed-based completion with `NEEDS_CSUM`, `prepare_tx_gso_tcpv4` round-trip)
     - `prop_net_device_receive_fuzz_20k` (20,000 frames with crafted valid GSO, valid non-GSO, odd-csum, malformed IPv6, and bad-GSO shares; asserts `accepted >= 3_500`, `accepted_gso >= 1_500`, per-drop-counter minimums, single accounting event, zero slot leaks, and no non-GSO `> ext_mtu`)
     - Regressions: `prepare_tx_gso_tcpv4_rejects_oversize_consistent_total_len_without_mutating` (`65_525..=65_535`, kills `gso.rs:367`), `clamp_tcp_mss_opt_len_1_does_not_fall_through_to_mss` (kills C27), plus all 7 `net02_followup_*` tests.
-- **Notes & explicit scope limits (Fable `8059067364` & `8062814331`):**
+- **Notes & explicit scope limits (Fable `8059067364`, `8062814331` & `8066925920`):**
   - **`stray-offset` strictness:** In `validate_gso_tcpv4_hdr` (`gso.rs:323`), on Rx even when `VIRTIO_NET_HDR_F_NEEDS_CSUM` is clear (`flags == 0` or `DATA_VALID`), any nonzero `csum_start` or `csum_offset` triggers strict `csum_start == ip_hdr_len && csum_offset == 16 && end <= total_hdr_len` validation.
   - **`gso_size` small-MSS segment count bound (`IO11`/`IT04`):** `validate_gso_tcpv4_hdr` enforces `1 <= gso_size <= ext_mss`; a peer sending `gso_size = 1` on a `65_484`-byte TCP payload could expand into up to `65_484` segments during software segmentation. `IO11`/`IT04` should enforce a minimum `gso_size` or cap emitted segment counts where software segmentation runs.
   - **Deferred to `IT04`:** Differential verification of `software_segment_gso_tcpv4` (TSO on vs. off end-to-end payload equivalence).
   - **Kani 64 KiB boundary note:** Read-only validators (`validate_ipv4_l3_frame`, `validate_gso_tcpv4_hdr`, `tcp_payload_len`) are verified directly on `65_525..=65_535`-byte symbolic-length arrays in Kani. By contrast, a 65,535-byte `&mut [u8]` Kani harness for `prepare_tx_gso_tcpv4` climbed past `8.5 GiB` RAM in CBMC (risking OOM on `16 GiB` `ubuntu-latest` runners), so `prepare_tx_gso_tcpv4` uses `[u8; 80]` in Kani plus exhaustive deterministic `65_525..=65_535` consistent-`total_len` reject verification in `net40_parser_props.rs` (killing `gso.rs:367`). Checksum/RFC 1624/MSS-clamping harnesses use `16..=64`-byte buffers to avoid unwinding 32,762-iteration sum loops in CBMC.
 - Verification (`Kani Rust Verifier 0.68.0`, `CBMC 6.11.0`, `CARGO_BUILD_JOBS=2`):
-  - `cargo kani -p net-core --output-format terse` (all 16 harnesses verified across targeted local runs; full suite runs in CI `verify` with `timeout-minutes: 45`): **16 / 16 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures, 90 / 90 `kani::cover!` properties satisfied** (~1637.5s sum of CBMC verification times).
+  - `cargo kani -p net-core --output-format terse` (all 17 harnesses verified across targeted local runs; full suite runs in CI `verify` with `timeout-minutes: 45`): **17 / 17 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures, 93 / 93 `kani::cover!` properties satisfied** (~1666.2s sum of CBMC verification times).
   - `git diff origin/main -- Cargo.toml Cargo.lock`: empty.
   - `python3 scripts/check-unsafe.py`: OK.
   - `cargo fmt --all -- --check`: OK.

@@ -96,7 +96,7 @@ fn assert_bytes_eq(a: &[u8], b: &[u8]) {
 }
 
 /// Independent RFC 791/1071 16-bit folded ones'-complement sum for a TCPv4 pseudo-header
-/// (avoids reusing `ipv4_pseudo_header_sum` so `proof_tcpv4_partial_csum_and_tcp_payload_len`
+/// (avoids reusing `ipv4_pseudo_header_sum` so `proof_tcpv4_partial_csum_spec`
 /// is non-tautological).
 const fn spec_tcpv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], l4_len: u16) -> u16 {
     let mut sum: u32 = ((src[0] as u32) << 8) | (src[1] as u32);
@@ -472,7 +472,9 @@ fn proof_validate_gso_tcpv4_hdr_64k() {
     }
 }
 
-/// Proves `tcp_payload_len` is panic-free and exact across symbolic lengths `0..=65_535`.
+/// Proves `tcp_payload_len` is panic-free and exact (bidirectional `Some`/`None` equivalence)
+/// across symbolic lengths `0..=65_535` (concrete `IHL = 5` write offset; symbolic `IHL = 5..=15`
+/// with IP options is verified in `proof_tcp_payload_len_bounded`).
 #[kani::proof]
 fn proof_tcp_payload_len_64k() {
     let mut buf = [0u8; u16::MAX as usize];
@@ -481,18 +483,91 @@ fn proof_tcp_payload_len_64k() {
     seed_symbolic_ipv4_hdr(&mut buf);
     buf[20 + 12] = kani::any(); // data_offset (IHL=5)
 
-    if let Some(plen) = tcp_payload_len(&buf[..len]) {
-        let info = validate_ipv4_l3_frame(&buf[..len]).unwrap();
-        assert!(!info.is_fragmented);
-        assert_eq!(info.protocol, IP_PROTO_TCP);
-        let d_off = usize::from(buf[info.hdr_len + 12] >> 4) * 4;
-        assert!(d_off >= MIN_TCP_HDR_LEN && info.hdr_len + d_off <= len);
-        assert_eq!(plen, len - info.hdr_len - d_off);
-        kani::cover!(plen == 0, "tcp_plen_64k_zero");
-        kani::cover!(len == u16::MAX as usize, "tcp_plen_64k_u16_max");
+    let orig_ver = buf[0] >> 4;
+    let orig_ihl = buf[0] & 0x0F;
+    let orig_hdr_len = usize::from(orig_ihl) * 4;
+    let orig_total_len = u16::from_be_bytes([buf[2], buf[3]]);
+    let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
+    let orig_proto = buf[9];
+
+    let spec_expected = if len >= MIN_IPV4_HDR_LEN
+        && orig_ver == 4
+        && orig_ihl >= 5
+        && orig_hdr_len <= len
+        && usize::from(orig_total_len) == len
+        && !orig_frag
+        && orig_proto == IP_PROTO_TCP
+    {
+        let l4_len = len - orig_hdr_len;
+        if l4_len >= MIN_TCP_HDR_LEN {
+            let d_off = usize::from(buf[orig_hdr_len + 12] >> 4) * 4;
+            if d_off >= MIN_TCP_HDR_LEN && d_off <= l4_len {
+                Some(l4_len - d_off)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
-        kani::cover!(true, "tcp_plen_64k_none");
-    }
+        None
+    };
+
+    let got = tcp_payload_len(&buf[..len]);
+    assert_eq!(got, spec_expected);
+    kani::cover!(got == Some(0), "tcp_plen_64k_zero");
+    kani::cover!(
+        len == u16::MAX as usize && got.is_some(),
+        "tcp_plen_64k_u16_max"
+    );
+    kani::cover!(got.is_none(), "tcp_plen_64k_none");
+}
+
+/// Proves `tcp_payload_len` is panic-free and exact (bidirectional `Some`/`None` equivalence)
+/// across `<= 64`-byte frames with symbolic `IHL = 5..=15` (covering IPv4 options `hdr_len > 20`).
+#[kani::proof]
+fn proof_tcp_payload_len_bounded() {
+    let mut buf = [0u8; 64];
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    seed_symbolic_ipv4_hdr(&mut buf);
+    seed_symbolic_tcp_at_ihl(&mut buf);
+
+    let orig_ver = buf[0] >> 4;
+    let orig_ihl = buf[0] & 0x0F;
+    let orig_hdr_len = usize::from(orig_ihl) * 4;
+    let orig_total_len = u16::from_be_bytes([buf[2], buf[3]]);
+    let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
+    let orig_proto = buf[9];
+
+    let spec_expected = if len >= MIN_IPV4_HDR_LEN
+        && orig_ver == 4
+        && orig_ihl >= 5
+        && orig_hdr_len <= len
+        && usize::from(orig_total_len) == len
+        && !orig_frag
+        && orig_proto == IP_PROTO_TCP
+    {
+        let l4_len = len - orig_hdr_len;
+        if l4_len >= MIN_TCP_HDR_LEN {
+            let d_off = usize::from(buf[orig_hdr_len + 12] >> 4) * 4;
+            if d_off >= MIN_TCP_HDR_LEN && d_off <= l4_len {
+                Some(l4_len - d_off)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let got = tcp_payload_len(&buf[..len]);
+    assert_eq!(got, spec_expected);
+    kani::cover!(got.is_some() && orig_hdr_len > 20, "tcp_plen_opt_some");
+    kani::cover!(got == Some(0), "tcp_plen_zero");
+    kani::cover!(got.is_none(), "tcp_plen_none");
 }
 
 /// Proves `validate_gso_tcpv4_hdr` enforces §7.1 invariants and exact bidirectional `Ok`/`Err`
