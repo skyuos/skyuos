@@ -692,7 +692,9 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
         .collect();
     assert_eq!(manifests_after_retry, manifests_before_retry);
 
-    // (a) Non-idempotent retry: same new_head = m0 with mismatched expected_head fails.
+    // (a) Non-idempotent retry: same new_head = m0 with mismatched expected_head
+    // (`Some(m0)` != recorded `None`) is rejected as `AlreadyPinned` because
+    // `expected_head == new_head`.
     let bad_expected = coordinator
         .pin_roots(
             &session_a,
@@ -746,6 +748,12 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
     batcher.enqueue(&pub1).unwrap();
     coordinator.inject_fault(CoordinatorFault::DropNextPinReply);
     let r1_tick_ms = retry_at + batcher_cfg.tick_interval_ms;
+    // Tick before `last_tick_ms + tick_interval_ms` is gated even with no backoff active.
+    assert!(
+        !batcher
+            .tick(&mut coordinator, &session_a, r1_tick_ms.saturating_sub(1))
+            .rpc_issued
+    );
     let r1_drop = batcher.tick(&mut coordinator, &session_a, r1_tick_ms);
     assert_eq!(r1_drop.rpc_error, Some(CoordinatorError::ReplyDropped));
     let r1_retry_ms = r1_drop.retried[0].next_retry_at_ms;
@@ -1029,7 +1037,9 @@ fn fenced_epoch_wrong_key_and_tampered_signed_requests_rejected() {
     );
     assert_eq!(coordinator.get_lineage(lineage).unwrap(), snap_before);
 
-    // Cross-op: Fork request envelope rejected by execute_signed_acquire_writer.
+    // Cross-op: a validly signed Fork envelope (op_tag == COORD_OP_FORK) passes
+    // signature/domain/nonce/signer checks, then is rejected with OpTagMismatch
+    // by execute_signed_acquire_writer before any coordinator mutation.
     let prepared_fork = prepare_fork(
         id_a.signing_key(),
         lineage,
@@ -1888,6 +1898,51 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
         vec![PinRootOutcome::UnauthorizedKey]
     );
     assert_eq!(coordinator.get_lineage(child_lineage).unwrap(), child_snap);
+    // Same-key idempotent fork retry returns epoch 1 without mutating child_lineage.
+    let retry_fork_lease = fork_from_checkpoint(
+        &mut coordinator,
+        id_b.signing_key(),
+        parent_lineage,
+        &pub1.manifest,
+        child_lineage,
+        [0x24; 32],
+    )
+    .unwrap()
+    .lease;
+    assert_eq!(retry_fork_lease.writer_epoch(), 1);
+    assert_eq!(retry_fork_lease.head(), Some(m1));
+    assert_eq!(coordinator.get_lineage(child_lineage).unwrap(), child_snap);
+    // Positive pin by session_b at epoch 1 on a separate forked lineage (keeps
+    // `child_lineage` un-advanced for the `ForkRootResume` check below).
+    let child_b_only: LineageId = [0x78; 16];
+    let _child_b_lease = fork_from_checkpoint(
+        &mut coordinator,
+        id_b.signing_key(),
+        parent_lineage,
+        &pub1.manifest,
+        child_b_only,
+        [0x25; 32],
+    )
+    .unwrap()
+    .lease;
+    let b_only_head = ManifestId::from_bytes([0xE1; 32]);
+    assert_eq!(
+        coordinator
+            .pin_roots(
+                &session_b,
+                &[PinRootEntry {
+                    lineage_id: child_b_only,
+                    writer_epoch: 1,
+                    expected_head: Some(m1),
+                    new_head: b_only_head,
+                }],
+            )
+            .unwrap(),
+        vec![PinRootOutcome::Pinned {
+            head: b_only_head,
+            writer_epoch: 1,
+        }]
+    );
     // Forking the same child_lineage again under a different key fails with DuplicateLineage.
     assert_eq!(
         fork_from_checkpoint(
@@ -1923,7 +1978,28 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
         ),
         Err(WriterEpochError::NotAForkLease)
     );
-    // Negative rebind: hole / mismatched root_bp rejected.
+    // Negative rebind: wrong base manifest rejected.
+    let mut wrong_base_state = snapfs_core::AgentBaseState::new();
+    wrong_base_state
+        .set_from_pin(
+            m0,
+            child_base_state.current().unwrap().base_logical_digest,
+            child_base_state.current().unwrap().local_txg,
+            parent_lineage,
+        )
+        .unwrap();
+    assert_eq!(
+        rebind_for_fork(
+            &fork_lease,
+            child_agent,
+            &mut wrong_base_state,
+            &mut child_batcher,
+            &mut streamer,
+            child_root_bp,
+        ),
+        Err(WriterEpochError::ForkBaseMismatch)
+    );
+    // Negative rebind: hole root_bp, non-hole wrong digest, and too-new birth_txg rejected.
     assert_eq!(
         rebind_for_fork(
             &fork_lease,
@@ -1932,6 +2008,33 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
             &mut child_batcher,
             &mut streamer,
             snapfs_core::BlkPtr::hole(),
+        ),
+        Err(WriterEpochError::ForkRootBpMismatch)
+    );
+    let mut bad_digest_bp = child_root_bp;
+    bad_digest_bp.logical_blake3[0] ^= 0xFF;
+    assert_eq!(
+        rebind_for_fork(
+            &fork_lease,
+            child_agent,
+            &mut child_base_state,
+            &mut child_batcher,
+            &mut streamer,
+            bad_digest_bp,
+        ),
+        Err(WriterEpochError::ForkRootBpMismatch)
+    );
+    let mut future_txg_bp = child_root_bp;
+    future_txg_bp.birth_txg =
+        snapfs_core::Txg(child_base_state.current().unwrap().local_txg.get() + 1);
+    assert_eq!(
+        rebind_for_fork(
+            &fork_lease,
+            child_agent,
+            &mut child_base_state,
+            &mut child_batcher,
+            &mut streamer,
+            future_txg_bp,
         ),
         Err(WriterEpochError::ForkRootBpMismatch)
     );
@@ -1944,6 +2047,7 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
         child_root_bp,
     )
     .unwrap();
+    // Fresh child_batcher has no queued stale pins for child_agent.
     assert_eq!(purged, 0);
     // Idempotent second call returns Ok(0).
     assert_eq!(
