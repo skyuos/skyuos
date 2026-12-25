@@ -89,7 +89,10 @@ impl BlockIo for MemIo {
 struct FaultIo {
     inner: MemIo,
     total_writes: usize,
+    total_flushes: usize,
     fail_after_writes: Option<usize>,
+    fail_once_on_write: Option<usize>,
+    fail_once_on_flush: Option<usize>,
     fail_ub_writes: bool,
     fail_flush: bool,
     ub_end: u64,
@@ -101,7 +104,10 @@ impl FaultIo {
         Self {
             inner: MemIo::new(layout.total_blocks()),
             total_writes: 0,
+            total_flushes: 0,
             fail_after_writes: None,
+            fail_once_on_write: None,
+            fail_once_on_flush: None,
             fail_ub_writes: false,
             fail_flush: false,
             ub_end: UBERBLOCK_RING_SLOTS,
@@ -128,6 +134,12 @@ impl BlockIo for FaultIo {
         if self.fail_ub_writes && self.is_ub_block(start) {
             return Err(BlockIoError::IoError);
         }
+        if let Some(target) = self.fail_once_on_write {
+            if self.total_writes == target {
+                self.fail_once_on_write = None;
+                return Err(BlockIoError::IoError);
+            }
+        }
         if let Some(limit) = self.fail_after_writes {
             if self.total_writes >= limit {
                 return Err(BlockIoError::IoError);
@@ -138,9 +150,16 @@ impl BlockIo for FaultIo {
     }
 
     fn flush(&mut self) -> Result<(), BlockIoError> {
+        if let Some(target) = self.fail_once_on_flush {
+            if self.total_flushes == target {
+                self.fail_once_on_flush = None;
+                return Err(BlockIoError::IoError);
+            }
+        }
         if self.fail_flush {
             return Err(BlockIoError::IoError);
         }
+        self.total_flushes += 1;
         self.inner.flush()
     }
 }
@@ -2152,4 +2171,165 @@ fn stream_header_mismatch_and_final_logical_digest_mismatch() {
     assert!(Pool::open(&mut dst_io2, layout, None, 16)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn step0_mirror_uberblock_failure_scrubs_and_retries_cleanly() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+
+    // Measure exact write count on a clean restore; the final write is the mirror uberblock.
+    let mut probe = FaultIo::new(layout);
+    let _ = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut probe,
+    )
+    .expect("probe restore");
+    let total_writes = probe.total_writes;
+    assert!(total_writes >= 2);
+
+    // Fail once on the mirror uberblock write (after primary uberblock was written on step 0).
+    let mut target = FaultIo::new(layout);
+    target.fail_once_on_write = Some(total_writes - 1);
+    let err = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RestoreError::Recv(_)));
+    assert!(Pool::open(&mut target, layout, None, 16).unwrap().is_none());
+
+    // Retrying on the exact same target succeeds cleanly without TargetVolumeNotEmpty!
+    let res = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .expect("retry after step-0 mirror uberblock scrub succeeds");
+    assert_eq!(res.local_commit_txg, Txg::new(1));
+    drop(res);
+
+    let mut reopened = SnapFs::open(target.inner, layout, None, 64, false)
+        .unwrap()
+        .expect("reopen retried volume");
+    let root = reopened.root();
+    let h = reopened.lookup_at(root, b"secret.bin").unwrap().handle;
+    assert_eq!(read_all_file(&mut reopened, h), data);
+}
+
+#[test]
+fn step0_final_barrier_flush_failure_scrubs_and_retries_cleanly() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+
+    let mut probe = FaultIo::new(layout);
+    let _ = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut probe,
+    )
+    .expect("probe restore");
+    let total_flushes = probe.total_flushes;
+    assert!(total_flushes >= 1);
+
+    // One-shot failure on the final durability flush barrier after both uberblocks were written.
+    let mut target = FaultIo::new(layout);
+    target.fail_once_on_flush = Some(total_flushes - 1);
+    let err = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RestoreError::Recv(_)));
+    assert!(Pool::open(&mut target, layout, None, 16).unwrap().is_none());
+
+    // Retrying on the exact same target succeeds cleanly!
+    let res = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .expect("retry after step-0 final barrier scrub succeeds");
+    assert_eq!(res.local_commit_txg, Txg::new(1));
+}
+
+#[test]
+fn multi_extent_single_pack_opens_reader_once_per_run() {
+    let (
+        layout,
+        lineage,
+        tenant,
+        dek,
+        mut rng,
+        mut streamer,
+        mut publisher,
+        mut store,
+        mut frame,
+        mut fs,
+        mut step,
+    ) = setup_env();
+
+    let root = fs.root();
+    let f = fs.create(root, b"many.bin", file_attrs(10)).unwrap();
+    // 24 KiB with extent_target_bytes = 4096 produces >= 6 consecutive extents in 1 packfile.
+    let payload: Vec<u8> = (0..(24 * 1024))
+        .map(|i| ((i * 13 + 3) % 251) as u8)
+        .collect();
+    fs.write(f, 0, &payload, 11).unwrap();
+    let (_staged, pub_cp) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        0,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        0,
+        1,
+        "alpha/a1",
+        20,
+    );
+    assert_eq!(pub_cp.pack_refs.len(), 1);
+
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x22; 32]);
+    let mut dst_io = MemIo::new(layout.total_blocks());
+    let res = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut dst_io,
+    )
+    .expect("multi-extent single-pack restore succeeds");
+    assert!(
+        res.metrics.extents_read >= 6,
+        "expected >= 6 extents, got {}",
+        res.metrics.extents_read
+    );
+    assert_eq!(res.metrics.packs_fetched, 1);
+    assert_eq!(res.metrics.pack_readers_opened, 1);
 }

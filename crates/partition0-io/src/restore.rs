@@ -254,6 +254,10 @@ pub struct RestoreMetrics {
     pub packs_fetched: usize,
     /// Number of packfile lookups satisfied by the bounded cache.
     pub pack_cache_hits: usize,
+    /// Number of times `PackfileReader::open_verified` was invoked (one per
+    /// contiguous run of extents sharing a `pack_id`, plus one per unreferenced
+    /// packfile).
+    pub pack_readers_opened: usize,
     /// Total packfile ciphertext bytes fetched from the object store.
     pub pack_bytes_fetched: u64,
     /// Total extent records read, decompressed, and MAC-verified.
@@ -928,10 +932,12 @@ fn restore_checkpoint_inner(
     }
 
     // Phase 2: apply chronologically via recv_bytes (supports §6.5 fork lineage
-    // transitions). If any step fails after committing >= 1 step, scrub both
-    // uberblock rings so the target never exposes a half-applied older checkpoint.
+    // transitions). Track whether any recv_bytes call may have touched the
+    // uberblock rings (including step 0 failing between primary and mirror
+    // uberblock writes) and scrub/flush both rings on error.
     let mut pool = Pool::new_empty(config.layout, *config.log_key, config.cache_blocks)?;
     let mut steps_applied = 0usize;
+    let mut target_touched = false;
     let apply_result = apply_verified_chain(
         store,
         &mut pack_cache,
@@ -943,12 +949,13 @@ fn restore_checkpoint_inner(
         target_io,
         &mut metrics,
         &mut steps_applied,
+        &mut target_touched,
     );
 
     let (final_summary, chain_ids) = match apply_result {
         Ok(ok) => ok,
         Err(err) => {
-            if steps_applied > 0 {
+            if target_touched {
                 if let Err(cleanup_error) = scrub_uberblock_rings(target_io, config.layout) {
                     return Err(RestoreError::RollbackCleanupFailed {
                         steps_applied,
@@ -1030,6 +1037,7 @@ fn apply_verified_chain(
     target_io: &mut impl BlockIo,
     metrics: &mut RestoreMetrics,
     steps_applied: &mut usize,
+    target_touched: &mut bool,
 ) -> Result<(snapfs_core::RecvSummary, Vec<ManifestId>), RestoreError> {
     let mut prev_manifest: Option<(ManifestId, [u8; DIGEST_128_LEN])> = None;
     let mut last_summary = None;
@@ -1065,6 +1073,7 @@ fn apply_verified_chain(
             ),
         };
 
+        *target_touched = true;
         let summary = recv_bytes(pool, target_io, &stream_bytes, opts)?;
         metrics.stream_bytes_replayed = metrics
             .stream_bytes_replayed
@@ -1232,55 +1241,65 @@ fn load_and_verify_manifest_stream(
         referenced_packs.insert(entry.pack_id);
     }
 
-    // Load packs lazily: keep at most one active packfile outside PackfileCache
-    // (reused across consecutive extents sharing the same pack_id).
+    // Group consecutive extent entries by pack_id so each contiguous run opens
+    // and full-pack-hashes its PackfileReader once while keeping at most one
+    // active packfile outside PackfileCache and preserving exact output order.
+    let mut runs: Vec<(PackId, Vec<&crate::packfile::PackIndexEntry>)> = Vec::new();
+    for entry in index.entries().values() {
+        match runs.last_mut() {
+            Some((run_pack_id, run_entries)) if *run_pack_id == entry.pack_id => {
+                run_entries.push(entry);
+            }
+            _ => runs.push((entry.pack_id, alloc::vec![entry])),
+        }
+    }
+
     let mut verified_packs: BTreeSet<PackId> = BTreeSet::new();
-    let mut active_pack: Option<(PackId, Arc<[u8]>)> = None;
     let mut stream = ZeroizingBuf::with_capacity(total_raw_len);
 
-    for entry in index.entries().values() {
+    for (pack_id, run_entries) in runs {
         let idx_pack = index
-            .get_pack(&entry.pack_id)
+            .get_pack(&pack_id)
             .ok_or(RestoreError::PackListMismatch {
                 manifest_id: vm.manifest_id,
             })?;
-
-        let raw = match active_pack.as_ref() {
-            Some((active_id, bytes)) if *active_id == entry.pack_id => Arc::clone(bytes),
-            _ => {
-                let fetched = pack_cache.get_or_fetch(store, &idx_pack.object_ref, metrics)?;
-                active_pack = Some((entry.pack_id, Arc::clone(&fetched)));
-                fetched
-            }
-        };
-
+        let raw = pack_cache.get_or_fetch(store, &idx_pack.object_ref, metrics)?;
         let reader = PackfileReader::open_verified(&raw, tenant_id, dek, &idx_pack.object_ref)?;
-        if verified_packs.insert(entry.pack_id) {
-            reader.verify_against_index_pack(idx_pack)?;
-        }
-        let extent = ZeroizingBuf::new(reader.read_extent(entry)?);
-        let new_len = stream
-            .len()
-            .checked_add(extent.len())
-            .ok_or(RestoreError::StreamTooLarge { max_stream_bytes })?;
-        if new_len > max_stream_bytes {
-            return Err(RestoreError::StreamTooLarge { max_stream_bytes });
-        }
-        stream.extend_from_slice(&extent);
-        metrics.extents_read = metrics
-            .extents_read
+        metrics.pack_readers_opened = metrics
+            .pack_readers_opened
             .checked_add(1)
             .ok_or(RestoreError::IntegerOverflow)?;
+        if verified_packs.insert(pack_id) {
+            reader.verify_against_index_pack(idx_pack)?;
+        }
+        for entry in run_entries {
+            let extent = ZeroizingBuf::new(reader.read_extent(entry)?);
+            let new_len = stream
+                .len()
+                .checked_add(extent.len())
+                .ok_or(RestoreError::StreamTooLarge { max_stream_bytes })?;
+            if new_len > max_stream_bytes {
+                return Err(RestoreError::StreamTooLarge { max_stream_bytes });
+            }
+            stream.extend_from_slice(&extent);
+            metrics.extents_read = metrics
+                .extents_read
+                .checked_add(1)
+                .ok_or(RestoreError::IntegerOverflow)?;
+        }
         drop(reader);
         drop(raw);
     }
-    drop(active_pack);
 
     // Authenticate every chunk of any packfile that has no indexed extents.
     for (pack_id, idx_pack) in index.packs() {
         if !referenced_packs.contains(pack_id) {
             let raw = pack_cache.get_or_fetch(store, &idx_pack.object_ref, metrics)?;
             let reader = PackfileReader::open_verified(&raw, tenant_id, dek, &idx_pack.object_ref)?;
+            metrics.pack_readers_opened = metrics
+                .pack_readers_opened
+                .checked_add(1)
+                .ok_or(RestoreError::IntegerOverflow)?;
             reader.verify_against_index_pack(idx_pack)?;
             reader.verify_all_chunks()?;
         }
