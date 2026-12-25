@@ -22,6 +22,10 @@ pub fn instant_from_nanos(monotonic_ns: u64) -> Instant {
 }
 
 /// Configured `smoltcp` IP-medium (`Medium::Ip`) interface bound to an [`L3Config`].
+///
+/// Uses `smoltcp 0.14.0`'s `segmentation-offload` hook exposed by [`NetDevice`] so TCP emits
+/// and consumes up to 64 KiB (`65_524`-byte) `GSO_TCPV4` super-segments while UDP and ICMP
+/// stay bounded by `ext_mtu`.
 pub struct L3Interface {
     config: L3Config,
     iface: Interface,

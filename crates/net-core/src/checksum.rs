@@ -159,12 +159,18 @@ pub fn ones_complement_sum(initial: u32, data: &[u8]) -> u32 {
     sum as u32
 }
 
-/// Folds a 32-bit ones'-complement accumulator to 16 bits and returns its bitwise inverse.
-pub const fn fold_checksum(mut sum: u32) -> u16 {
+/// Folds a 32-bit ones'-complement accumulator to 16 bits without inverting (used for the
+/// uncomplemented IPv4 pseudo-header sum required by Virtio 1.2 §5.1.6.2 `NEEDS_CSUM`).
+pub const fn fold_ones_complement(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    sum as u16
+}
+
+/// Folds a 32-bit ones'-complement accumulator to 16 bits and returns its bitwise inverse.
+pub const fn fold_checksum(sum: u32) -> u16 {
+    !fold_ones_complement(sum)
 }
 
 /// Computes the uncomplemented RFC 1071 IPv4 pseudo-header sum for TCP/UDP checksums.
@@ -242,6 +248,34 @@ pub fn verify_l4_checksum(l3: &[u8]) -> bool {
         }
         _ => true,
     }
+}
+
+/// Computes and writes the full RFC 1071 TCP checksum into an unfragmented IPv4/TCP frame.
+///
+/// Used when `smoltcp` runs with `Checksum::Rx` on TCP (required by `segmentation-offload`)
+/// to finalize non-GSO outbound TCP segments and to complete inbound `GSO_TCPV4` frames
+/// carrying `VIRTIO_NET_HDR_F_NEEDS_CSUM`.
+pub fn fill_tcp_checksum_ipv4(l3: &mut [u8]) -> Result<(), PacketError> {
+    let info = validate_ipv4_l3_frame(l3)?;
+    if info.is_fragmented || info.protocol != IP_PROTO_TCP {
+        return Ok(());
+    }
+    let frame_len = l3.len();
+    let l4 = &mut l3[info.hdr_len..];
+    if l4.len() < 20 {
+        return Err(PacketError::TooShort { len: l4.len() });
+    }
+    let l4_len = u16::try_from(l4.len()).map_err(|_| PacketError::InvalidTotalLen {
+        total_len: u16::MAX,
+        hdr_len: info.hdr_len,
+        frame_len,
+    })?;
+    l4[TCP_CSUM_OFFSET] = 0;
+    l4[TCP_CSUM_OFFSET + 1] = 0;
+    let pseudo = ipv4_pseudo_header_sum(info.src, info.dst, info.protocol, l4_len);
+    let csum = fold_checksum(ones_complement_sum(pseudo, l4));
+    l4[TCP_CSUM_OFFSET..TCP_CSUM_OFFSET + 2].copy_from_slice(&csum.to_be_bytes());
+    Ok(())
 }
 
 /// Completes a Virtio 1.2 partial checksum in place for a non-GSO (`GSO_NONE`) packet.

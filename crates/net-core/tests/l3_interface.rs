@@ -14,10 +14,10 @@ use hv_abi::{
 use net_core::{
     clamp_tcp_mss_ipv4, complete_partial_checksum, fold_checksum, instant_from_nanos,
     ipv4_header_checksum, ipv4_pseudo_header_sum, ones_complement_sum, tcp_payload_len,
-    validate_ipv4_l3_frame, verify_ipv4_header_checksum, verify_l4_checksum, L3Config,
-    L3ConfigError, L3Interface, NetDevice, NetTokenTransport, PacketError, RxFillStatus,
-    TransportError, TransportSlotCounts, VirtioNetAdapter, IP_PROTO_TCP, IP_PROTO_UDP,
-    TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
+    validate_gso_tcpv4_hdr, validate_ipv4_l3_frame, verify_ipv4_header_checksum,
+    verify_l4_checksum, L3Config, L3ConfigError, L3Interface, NetDevice, NetTokenTransport,
+    PacketError, RxFillStatus, TransportError, TransportSlotCounts, VirtioNetAdapter, IP_PROTO_TCP,
+    IP_PROTO_UDP, TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
 };
 use smoltcp::iface::{SocketSet, SocketStorage};
 use smoltcp::phy::{Checksum, Device, Medium, TxToken as _};
@@ -956,9 +956,14 @@ fn device_capabilities_enforce_ext_mtu_not_64k() {
         assert_ne!(caps.max_transmission_unit, NET_TOKEN_BUF_SIZE);
         assert_ne!(caps.max_transmission_unit, NET_MAX_PAYLOAD_LEN);
         assert!(matches!(caps.checksum.ipv4, Checksum::Both));
-        assert!(matches!(caps.checksum.tcp, Checksum::Both));
+        assert!(matches!(caps.checksum.tcp, Checksum::Rx));
         assert!(matches!(caps.checksum.udp, Checksum::Both));
         assert!(matches!(caps.checksum.icmpv4, Checksum::Both));
+        assert_eq!(
+            caps.segmentation.tcpv4.map(|v| v.get()),
+            Some(NET_MAX_PAYLOAD_LEN)
+        );
+        assert_eq!(caps.segmentation.tcpv6, None);
 
         // Direct TxToken bounds enforcement: empty and oversized are dropped, never sent.
         let tok0 = dev.transmit(Instant::from_millis(0)).unwrap();
@@ -1145,8 +1150,17 @@ fn mem_loopback_icmp_udp_and_tcp_exchange() {
 
     assert_eq!(p_recv, send_data);
     assert_eq!(g_recv, send_data);
-    assert!(guest_dev.transport().max_tx_len_seen() <= 1500);
-    assert!(peer_dev.transport().max_tx_len_seen() <= 1500);
+    assert!(guest_dev.transport().max_tx_len_seen() <= NET_MAX_PAYLOAD_LEN);
+    assert!(peer_dev.transport().max_tx_len_seen() <= NET_MAX_PAYLOAD_LEN);
+    for (hdr, pkt) in guest_dev.transport().tx_log() {
+        if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
+            assert!(hdr.gso_size > 0 && hdr.gso_size <= 1460);
+        } else {
+            assert!(pkt.len() <= 1500);
+        }
+    }
+    guest_dev.reclaim_tx().unwrap();
+    peer_dev.reclaim_tx().unwrap();
     guest_dev.transport().assert_no_leaks();
     peer_dev.transport().assert_no_leaks();
 }
@@ -1257,7 +1271,8 @@ fn rx_needs_csum_completion_bad_checksum_drop_and_malformed_rejection() {
     let stats = guest_dev.stats();
     assert_eq!(stats.rx_dropped_empty, 1);
     assert_eq!(stats.rx_dropped_bad_hdr, 2);
-    assert_eq!(stats.rx_dropped_gso_unsupported, 1);
+    assert_eq!(stats.rx_dropped_bad_gso, 1);
+    assert_eq!(stats.rx_dropped_gso_unsupported, 0);
     assert_eq!(stats.rx_dropped_oversized, 2);
     assert_eq!(stats.rx_dropped_malformed, 2);
     assert!(!socks.get_mut::<udp::Socket>(udp_h).can_recv());
@@ -1855,16 +1870,27 @@ fn ext_mss_clamps_syn_and_caps_tcp_payload_without_limiting_udp() {
 
     let mut saw_syn = false;
     let mut max_tcp_payload = 0usize;
-    for (_hdr, pkt) in guest_dev.transport().tx_log() {
+    for (hdr, pkt) in guest_dev.transport().tx_log() {
         assert!(verify_ipv4_header_checksum(&pkt));
-        assert!(verify_l4_checksum(&pkt));
-        if let Some((_seq, mss)) = parse_tcp_syn_seq_and_mss(&pkt) {
-            saw_syn = true;
-            assert_eq!(mss, Some(1200));
-        }
-        if let Some(plen) = tcp_payload_len(&pkt) {
-            assert!(plen <= 1200, "TCP payload {plen} exceeded ext_mss=1200");
-            max_tcp_payload = max_tcp_payload.max(plen);
+        if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
+            assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+            assert!(
+                hdr.gso_size > 0 && hdr.gso_size <= 1200,
+                "GSO gso_size={} exceeded ext_mss=1200",
+                hdr.gso_size
+            );
+            validate_gso_tcpv4_hdr(&hdr, &pkt, 1200, true).unwrap();
+            max_tcp_payload = max_tcp_payload.max(usize::from(hdr.gso_size));
+        } else {
+            assert!(verify_l4_checksum(&pkt));
+            if let Some((_seq, mss)) = parse_tcp_syn_seq_and_mss(&pkt) {
+                saw_syn = true;
+                assert_eq!(mss, Some(1200));
+            }
+            if let Some(plen) = tcp_payload_len(&pkt) {
+                assert!(plen <= 1200, "TCP payload {plen} exceeded ext_mss=1200");
+                max_tcp_payload = max_tcp_payload.max(plen);
+            }
         }
     }
     assert!(saw_syn);
@@ -1907,7 +1933,16 @@ fn ext_mss_clamps_syn_and_caps_tcp_payload_without_limiting_udp() {
         .unwrap();
     assert_eq!(n, 1472);
     assert_eq!(&rx_buf[..n], &full_udp[..]);
-    assert_eq!(guest_dev.transport().max_tx_len_seen(), 1500);
+    let max_non_gso = guest_dev
+        .transport()
+        .tx_log()
+        .into_iter()
+        .filter(|(hdr, _)| hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE)
+        .map(|(_, pkt)| pkt.len())
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_non_gso, 1500);
+    assert!(guest_dev.transport().max_tx_len_seen() <= NET_MAX_PAYLOAD_LEN);
     assert_eq!(guest_dev.stats().tx_dropped_oversized, 0);
 
     guest_dev.transport().assert_no_leaks();
