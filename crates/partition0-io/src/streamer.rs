@@ -956,6 +956,21 @@ impl CheckpointStreamer {
         Ok(self.agent(agent_id)?.epoch)
     }
 
+    /// Returns the current base-record generation for `agent_id`.
+    ///
+    /// Incremented on rollback, branch switch, and base-invalidating restart so
+    /// late confirmations from an earlier generation are rejected with
+    /// [`StreamerError::StaleBaseGeneration`].
+    pub fn agent_base_gen(&self, agent_id: AgentId) -> Result<u64, StreamerError> {
+        Ok(self.agent(agent_id)?.base_gen)
+    }
+
+    /// Returns the pinned `ObjSetRoot` block pointer associated with
+    /// `agent_id`'s current base record, if any.
+    pub fn base_root_bp(&self, agent_id: AgentId) -> Result<Option<BlkPtr>, StreamerError> {
+        Ok(self.agent(agent_id)?.base_root_bp)
+    }
+
     /// Returns the number of queued `SnapRelease` messages awaiting `P2G` space.
     pub fn pending_release_count(&self, agent_id: AgentId) -> Result<usize, StreamerError> {
         Ok(self.agent(agent_id)?.pending_releases.len())
@@ -992,6 +1007,49 @@ impl CheckpointStreamer {
         Ok(())
     }
 
+    /// Updates an agent's fast-path [`BaseRecord`] after verifying both
+    /// `staged_epoch` and `staged_base_gen` match the agent's live state.
+    ///
+    /// Rejects stale checkpoints from an earlier guest-restart epoch
+    /// ([`StreamerError::StaleEpoch`]) or earlier base generation after a
+    /// rollback, branch switch, or base-invalidating restart
+    /// ([`StreamerError::StaleBaseGeneration`]), without clearing
+    /// `base_invalidated_by_restart` or mutating the active [`BaseRecord`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_pin_checked(
+        &mut self,
+        agent_id: AgentId,
+        staged_epoch: u64,
+        staged_base_gen: u64,
+        manifest_id: ManifestId,
+        base_logical_digest: [u8; DIGEST_128_LEN],
+        local_txg: Txg,
+        root_bp: BlkPtr,
+        lineage_id: LineageId,
+    ) -> Result<(), StreamerError> {
+        let state = self.agent(agent_id)?;
+        if staged_epoch != state.epoch {
+            return Err(StreamerError::StaleEpoch {
+                staged_epoch,
+                current_epoch: state.epoch,
+            });
+        }
+        if staged_base_gen != state.base_gen {
+            return Err(StreamerError::StaleBaseGeneration {
+                staged_base_gen,
+                current_base_gen: state.base_gen,
+            });
+        }
+        self.confirm_pin(
+            agent_id,
+            manifest_id,
+            base_logical_digest,
+            local_txg,
+            root_bp,
+            lineage_id,
+        )
+    }
+
     /// Convenience helper confirming a pin directly from a [`StagedCheckpoint`].
     ///
     /// Rejects stale checkpoints staged in an earlier guest-restart epoch
@@ -1004,21 +1062,10 @@ impl CheckpointStreamer {
         staged: &StagedCheckpoint,
         manifest_id: ManifestId,
     ) -> Result<(), StreamerError> {
-        let state = self.agent(staged.agent_id)?;
-        if staged.epoch != state.epoch {
-            return Err(StreamerError::StaleEpoch {
-                staged_epoch: staged.epoch,
-                current_epoch: state.epoch,
-            });
-        }
-        if staged.base_gen != state.base_gen {
-            return Err(StreamerError::StaleBaseGeneration {
-                staged_base_gen: staged.base_gen,
-                current_base_gen: state.base_gen,
-            });
-        }
-        self.confirm_pin(
+        self.confirm_pin_checked(
             staged.agent_id,
+            staged.epoch,
+            staged.base_gen,
             manifest_id,
             staged.root_logical_blake3,
             staged.local_txg,

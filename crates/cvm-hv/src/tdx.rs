@@ -1057,22 +1057,11 @@ pub fn tdx_boot_init(
     Ok((info, total))
 }
 
-/// Strict `L0_SWIOTLB` confinement guard for `TDG.VP.VMCALL<MapGPA>` (`HV45`).
-///
-/// Validates:
-/// - `map` passes full validation and `map.swiotlb` is disjoint from `hv_reserved`,
-///   `pt_pool`, and all partition slices `R_0..=R_N`.
-/// - `shared_bit` is exact (`1 << 47` or `1 << 51`).
-/// - `len > 0`, 4 KiB-aligned `gpa` and `len`, no overflow, and base end `<= shared_bit`.
-/// - Input `gpa` matches `to_shared` polarity (`shared_bit` set iff transitioning
-///   an already-shared range, or callers pass raw canonical GPA to
-///   [`map_swiotlb_to_shared`]).
-/// - The entire unmasked range lies strictly inside `map.swiotlb` AND is disjoint
-///   from all private regions.
-///
-/// Returns the unmasked base GPA on success.
-pub fn validate_map_gpa_request(
+/// Core confinement checks for [`validate_map_gpa_request`] given an
+/// already-validated `map` and `swiotlb`.
+pub(crate) fn validate_map_gpa_against_validated_map(
     map: &StaticPartitionMap,
+    swiotlb: HpaRange,
     shared_bit: u64,
     raw_gpa: u64,
     len: u64,
@@ -1081,7 +1070,6 @@ pub fn validate_map_gpa_request(
     if !is_valid_shared_gpa_bit(shared_bit) {
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
-    let swiotlb = verify_swiotlb_disjoint(map).map_err(|_| TdxError::SwiotlbOverlap)?;
     let has_shared = has_shared_gpa_bit(raw_gpa, shared_bit);
     if has_shared != to_shared {
         return Err(TdxError::UnexpectedSharedBitPolarity {
@@ -1106,6 +1094,36 @@ pub fn validate_map_gpa_request(
         return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
     }
     Ok(base)
+}
+
+/// Strict `L0_SWIOTLB` confinement guard for `TDG.VP.VMCALL<MapGPA>` (`HV45`).
+///
+/// Validates:
+/// - `map` passes full validation and `map.swiotlb` is disjoint from `hv_reserved`,
+///   `pt_pool`, and all partition slices `R_0..=R_N`.
+/// - `shared_bit` is exact (`1 << 47` or `1 << 51`).
+/// - `len > 0`, 4 KiB-aligned `gpa` and `len`, no overflow, and base end `<= shared_bit`.
+/// - Input `gpa` matches `to_shared` polarity (`shared_bit` set iff transitioning
+///   an already-shared range, or callers pass raw canonical GPA to
+///   [`map_swiotlb_to_shared`]).
+/// - The entire unmasked range lies strictly inside `map.swiotlb` AND is disjoint
+///   from all private regions.
+///
+/// Returns the unmasked base GPA on success.
+pub fn validate_map_gpa_request(
+    map: &StaticPartitionMap,
+    shared_bit: u64,
+    raw_gpa: u64,
+    len: u64,
+    to_shared: bool,
+) -> Result<u64, TdxError> {
+    // Deliberate fail-fast check before verify_swiotlb_disjoint; also
+    // re-checked in validate_map_gpa_against_validated_map for direct callers.
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    let swiotlb = verify_swiotlb_disjoint(map).map_err(|_| TdxError::SwiotlbOverlap)?;
+    validate_map_gpa_against_validated_map(map, swiotlb, shared_bit, raw_gpa, len, to_shared)
 }
 
 /// Converts a range strictly inside `L0_SWIOTLB` to shared (`to_shared = true`)

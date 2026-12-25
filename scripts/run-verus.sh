@@ -13,10 +13,12 @@ VERUS_FILES=(
     "verify/verus/hv_mmu_bounds.rs"
     "verify/verus/hv_context_quantum.rs"
     "verify/verus/hv_entry_return.rs"
+    "verify/verus/hv_swiotlb_confinement.rs"
     "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/snapfs_block_conservation.rs"
     "verify/verus/snapfs_crash_atomicity.rs"
+    "verify/verus/snapfs_send_recv.rs"
     "verify/verus/virtio_ring_progress.rs"
     "verify/verus/ostd_hv_frame.rs"
     "verify/verus/io_dual_check_flush.rs"
@@ -276,6 +278,110 @@ if errors:
         print(f"error: {e}", file=sys.stderr)
     sys.exit(1)
 print(f"HV43 constants drift check OK ({len(checked)} constants matched)")
+PY
+
+echo "Checking HV45 mirrored constants against cvm-hv and hv-abi..."
+python3 - "${REPO_ROOT}" <<'PY'
+import ast, pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+sources = [
+    root / "crates/hv-abi/src/hypercall.rs",
+    root / "crates/cvm-hv/src/partition_map.rs",
+    root / "crates/cvm-hv/src/page_table.rs",
+    root / "crates/cvm-hv/src/bounce_io.rs",
+    root / "crates/cvm-hv/src/snp.rs",
+    root / "crates/cvm-hv/src/tdx.rs",
+]
+verus_file = root / "verify/verus/hv_swiotlb_confinement.rs"
+
+const_re = re.compile(r"^\s*(?:pub\s+)?const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
+int_suffix_re = re.compile(r"\b(0[xXbBoO][0-9a-fA-F_]+|[0-9][0-9_]*)(u8|u16|u32|u64|usize)\b")
+cast_re = re.compile(r"\bas\s+(u8|u16|u32|u64|usize)\b")
+
+def parse_consts(path: pathlib.Path) -> dict[str, str]:
+    text = re.sub(r"//.*", "", path.read_text())
+    out = {}
+    for m in const_re.finditer(text):
+        name, expr = m.group(1), " ".join(m.group(2).split())
+        out.setdefault(name, expr)
+    return out
+
+def safe_eval(expr: str, env: dict[str, int]) -> int:
+    cleaned = cast_re.sub("", int_suffix_re.sub(r"\1", expr))
+    tree = ast.parse(cleaned, mode="eval")
+    def ev(node):
+        if isinstance(node, ast.Expression): return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+        if isinstance(node, ast.Name) and node.id in env: return env[node.id]
+        if isinstance(node, ast.BinOp):
+            l, r = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.BitOr): return l | r
+            if isinstance(node.op, ast.BitAnd): return l & r
+            if isinstance(node.op, ast.LShift): return l << r
+            if isinstance(node.op, ast.RShift): return l >> r
+            if isinstance(node.op, ast.Add): return l + r
+            if isinstance(node.op, ast.Sub): return l - r
+            if isinstance(node.op, ast.Mult): return l * r
+            if isinstance(node.op, (ast.Div, ast.FloorDiv)): return l // r
+        raise ValueError(f"unsupported expression: {expr!r}")
+    return ev(tree)
+
+def resolve_all(raw: dict[str, str]) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for _ in range(8):
+        progressed = False
+        for k, v in raw.items():
+            if k in vals: continue
+            try:
+                vals[k] = safe_eval(v, vals)
+                progressed = True
+            except (SyntaxError, ValueError, KeyError, ZeroDivisionError):
+                pass
+        if not progressed: break
+    return vals
+
+src_raw: dict[str, str] = {}
+for p in sources:
+    for k, v in parse_consts(p).items():
+        src_raw.setdefault(k, v)
+src_vals = resolve_all(src_raw)
+verus_raw = parse_consts(verus_file)
+verus_vals = resolve_all(verus_raw)
+
+checked = [
+    "PAGE_SIZE", "LARGE_PAGE_SIZE", "MAX_PARTITIONS",
+    "HV_CODE_DATA_SIZE", "SWIOTLB_DEFAULT_SIZE", "MAX_HPA_END",
+    "SWIOTLB_FRAME_SIZE", "SWIOTLB_MAX_FRAMES",
+    "PTE_PRESENT", "PTE_HUGE", "PTE_ADDR_MASK",
+    "PVALIDATE_OK", "PAGES_PER_2M",
+    "GHCB_SHARED_BUF_SIZE", "MAX_PSC_ENTRIES",
+    "GHCB_MSR_INFO_MASK", "GHCB_MSR_CPUID_RESP",
+    "GHCB_MSR_SNP_GPA_REGISTER_REQ", "GHCB_MSR_SNP_GPA_REGISTER_RESP",
+    "GHCB_MSR_PAGE_STATE_CHANGE_REQ", "GHCB_MSR_PAGE_STATE_CHANGE_RESP",
+    "SVM_VMGEXIT_PSC",
+    "TDX_SUCCESS", "TDX_PAGE_ALREADY_ACCEPTED", "TDVMCALL_MAP_GPA",
+    "TDX_GPAW_48", "TDX_GPAW_52", "TDX_PAGE_LEVEL_4K", "TDX_PAGE_LEVEL_2M",
+    "MAX_MAP_GPA_RETRIES", "MAX_ACCEPT_BUSY_RETRIES", "HUGE_2M_RESERVED_MASK",
+]
+
+errors = []
+unresolved_verus = sorted(set(verus_raw.keys()) - set(verus_vals.keys()))
+if unresolved_verus:
+    errors.append(f"unparsed/unresolved Verus constants: {unresolved_verus}")
+for name in checked:
+    if name not in src_vals:
+        errors.append(f"missing source constant: {name}")
+    elif name not in verus_vals:
+        errors.append(f"missing Verus constant: {name}")
+    elif src_vals[name] != verus_vals[name]:
+        errors.append(f"constant drift for {name}: source={src_vals[name]:#x}, verus={verus_vals[name]:#x}")
+
+if errors:
+    for e in errors:
+        print(f"error: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"HV45 constants drift check OK ({len(checked)} constants matched)")
 PY
 
 echo "Checking HV46 mirrored constants and enum discriminants against cvm-hv and hv-abi..."
