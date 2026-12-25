@@ -915,7 +915,7 @@ enum SocketProtocolState {
         peer_closed: bool,
         reset_detected: bool,
         timeout_armed: bool,
-        last_activity_ns: u64,
+        timeout_started_ns: Option<u64>,
         last_send_queue: usize,
         last_recv_queue: usize,
         local_addr: Option<SocketAddrV4>,
@@ -969,7 +969,8 @@ impl SocketEntry {
 struct PendingClose {
     handle: SocketHandle,
     abort: bool,
-    deadline_ns: u64,
+    started_ns: Option<u64>,
+    last_send_queue: usize,
     local: Option<SocketAddrV4>,
     remote: Option<SocketAddrV4>,
 }
@@ -1087,16 +1088,20 @@ impl SmoltcpSocketTable {
             next_poll_delay_ns = Some(next_poll_delay_ns.map_or(rem, |cur| cur.min(rem)));
         };
         for p in &self.pending_close {
-            fold_delay(p.deadline_ns);
+            let start = p.started_ns.unwrap_or(now_ns);
+            fold_delay(start.saturating_add(self.config.pending_close_timeout_ns));
         }
         for entry in self.slots.iter().flatten() {
             match &entry.proto {
                 SocketProtocolState::Tcp {
                     role: TcpRole::Active { .. },
                     timeout_armed: true,
-                    last_activity_ns,
+                    timeout_started_ns,
                     ..
-                } => fold_delay(last_activity_ns.saturating_add(entry.options.tcp_timeout_ns)),
+                } => {
+                    let start = timeout_started_ns.unwrap_or(now_ns);
+                    fold_delay(start.saturating_add(entry.options.tcp_timeout_ns));
+                }
                 SocketProtocolState::Tcp {
                     role: TcpRole::Listening { slots, .. },
                     ..
@@ -1123,17 +1128,31 @@ impl SmoltcpSocketTable {
     fn reclaim_pending_close(&mut self, now_ns: u64) {
         let count = self.pending_close.len();
         for _ in 0..count {
-            let Some(pending) = self.pending_close.pop_front() else {
+            let Some(mut pending) = self.pending_close.pop_front() else {
                 break;
             };
-            let (st, tuple_cleared) = {
+            let (st, tuple_cleared, cur_send_q) = {
                 let sock = self.sockets.get::<tcp::Socket<'_>>(pending.handle);
-                (sock.state(), sock.remote_endpoint().is_none())
+                (
+                    sock.state(),
+                    sock.remote_endpoint().is_none(),
+                    sock.send_queue(),
+                )
+            };
+            let start = *pending.started_ns.get_or_insert(now_ns);
+            let start = if cur_send_q < pending.last_send_queue {
+                pending.started_ns = Some(now_ns);
+                pending.last_send_queue = cur_send_q;
+                now_ns
+            } else {
+                pending.last_send_queue = cur_send_q;
+                start
             };
             let rst_sent = pending.abort && st == tcp::State::Closed && tuple_cleared;
             let finished =
                 !pending.abort && matches!(st, tcp::State::Closed | tcp::State::TimeWait);
-            if rst_sent || finished || now_ns >= pending.deadline_ns {
+            let expired = now_ns.saturating_sub(start) >= self.config.pending_close_timeout_ns;
+            if rst_sent || finished || expired {
                 self.remove_socket_handle(pending.handle);
             } else {
                 self.pending_close.push_back(pending);
@@ -1218,7 +1237,7 @@ impl SmoltcpSocketTable {
                 peer_closed: false,
                 reset_detected: false,
                 timeout_armed: false,
-                last_activity_ns: self.last_now_ns,
+                timeout_started_ns: None,
                 last_send_queue: 0,
                 last_recv_queue: 0,
                 local_addr: None,
@@ -1478,7 +1497,7 @@ impl SmoltcpSocketTable {
                 peer_closed: false,
                 reset_detected: false,
                 timeout_armed: false,
-                last_activity_ns: self.last_now_ns,
+                timeout_started_ns: None,
                 last_send_queue: 0,
                 last_recv_queue: 0,
                 local_addr: Some(endpoint),
@@ -1589,7 +1608,7 @@ impl SmoltcpSocketTable {
                     peer_closed,
                     reset_detected: false,
                     timeout_armed: false,
-                    last_activity_ns: self.last_now_ns,
+                    timeout_started_ns: None,
                     last_send_queue: 0,
                     last_recv_queue: 0,
                     local_addr: Some(pending.local),
@@ -1733,7 +1752,6 @@ impl SmoltcpSocketTable {
             })?;
         }
 
-        let now_ns = self.last_now_ns;
         if let Some(entry) = self.slots[slot_idx].as_mut() {
             entry.pending_error = None;
             if let SocketProtocolState::Tcp {
@@ -1744,7 +1762,7 @@ impl SmoltcpSocketTable {
                 last_peer,
                 reset_detected,
                 timeout_armed,
-                last_activity_ns,
+                timeout_started_ns,
                 last_send_queue,
                 last_recv_queue,
                 ..
@@ -1757,7 +1775,7 @@ impl SmoltcpSocketTable {
                 *last_peer = Some(addr);
                 *reset_detected = false;
                 *timeout_armed = true;
-                *last_activity_ns = now_ns;
+                *timeout_started_ns = None;
                 *last_send_queue = 0;
                 *last_recv_queue = 0;
             }
@@ -1904,12 +1922,11 @@ impl SmoltcpSocketTable {
                 };
             }
         };
-        let now_ns = self.last_now_ns;
         if let Some(SocketEntry {
             proto:
                 SocketProtocolState::Tcp {
                     timeout_armed,
-                    last_activity_ns,
+                    timeout_started_ns,
                     ..
                 },
             ..
@@ -1917,7 +1934,7 @@ impl SmoltcpSocketTable {
         {
             if !*timeout_armed {
                 *timeout_armed = true;
-                *last_activity_ns = now_ns;
+                *timeout_started_ns = None;
             }
         }
         Ok(sent)
@@ -2246,9 +2263,6 @@ impl SmoltcpSocketTable {
         self.generations[slot_idx] = if next_gen == 0 { 1 } else { next_gen };
 
         let abort_on_close = entry.options.linger_on && entry.options.linger_secs == 0;
-        let deadline_ns = self
-            .last_now_ns
-            .saturating_add(self.config.pending_close_timeout_ns);
         match entry.proto {
             SocketProtocolState::Tcp {
                 role,
@@ -2257,9 +2271,10 @@ impl SmoltcpSocketTable {
                 ..
             } => match role {
                 TcpRole::Active { handle } => {
-                    let (st, local, remote) = {
+                    let (st, local, remote, send_q) = {
                         let sock = self.sockets.get_mut::<tcp::Socket<'_>>(handle);
                         let prev = sock.state();
+                        let sq = sock.send_queue();
                         let l = sock
                             .local_endpoint()
                             .and_then(SocketAddrV4::from_ip_endpoint)
@@ -2273,13 +2288,14 @@ impl SmoltcpSocketTable {
                         } else {
                             sock.close();
                         }
-                        (prev, l, r)
+                        (prev, l, r, sq)
                     };
                     if abort_on_close && !matches!(st, tcp::State::Closed | tcp::State::Listen) {
                         self.pending_close.push_back(PendingClose {
                             handle,
                             abort: true,
-                            deadline_ns,
+                            started_ns: None,
+                            last_send_queue: send_q,
                             local,
                             remote,
                         });
@@ -2298,7 +2314,8 @@ impl SmoltcpSocketTable {
                         self.pending_close.push_back(PendingClose {
                             handle,
                             abort: false,
-                            deadline_ns,
+                            started_ns: None,
+                            last_send_queue: send_q,
                             local,
                             remote,
                         });
@@ -2313,9 +2330,10 @@ impl SmoltcpSocketTable {
                 } => {
                     for s in slots {
                         let h = s.handle;
-                        let (st, local, remote) = {
+                        let (st, local, remote, send_q) = {
                             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(h);
                             let prev = sock.state();
+                            let sq = sock.send_queue();
                             let l = sock
                                 .local_endpoint()
                                 .and_then(SocketAddrV4::from_ip_endpoint);
@@ -2323,7 +2341,7 @@ impl SmoltcpSocketTable {
                                 .remote_endpoint()
                                 .and_then(SocketAddrV4::from_ip_endpoint);
                             sock.abort();
-                            (prev, l, r)
+                            (prev, l, r, sq)
                         };
                         if matches!(st, tcp::State::Closed | tcp::State::Listen) {
                             self.remove_socket_handle(h);
@@ -2331,18 +2349,20 @@ impl SmoltcpSocketTable {
                             self.pending_close.push_back(PendingClose {
                                 handle: h,
                                 abort: true,
-                                deadline_ns,
+                                started_ns: None,
+                                last_send_queue: send_q,
                                 local,
                                 remote,
                             });
                         }
                     }
                     for p in accept_queue {
-                        let st = {
+                        let (st, send_q) = {
                             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(p.handle);
                             let prev = sock.state();
+                            let sq = sock.send_queue();
                             sock.abort();
-                            prev
+                            (prev, sq)
                         };
                         if st == tcp::State::Closed {
                             self.remove_socket_handle(p.handle);
@@ -2350,7 +2370,8 @@ impl SmoltcpSocketTable {
                             self.pending_close.push_back(PendingClose {
                                 handle: p.handle,
                                 abort: true,
-                                deadline_ns,
+                                started_ns: None,
+                                last_send_queue: send_q,
                                 local: Some(p.local),
                                 remote: Some(p.peer),
                             });
@@ -2724,6 +2745,9 @@ impl SmoltcpSocketTable {
                         let sock = self.sockets.get_mut::<tcp::Socket<'_>>(h);
                         let st = sock.state();
                         if is_acceptable_state(st) {
+                            // Clear the listener handshake timeout once established so unaccepted
+                            // connections in accept_queue do not die after tcp_handshake_timeout_ns.
+                            sock.set_timeout(None);
                             let local = sock
                                 .local_endpoint()
                                 .and_then(SocketAddrV4::from_ip_endpoint)
@@ -2777,7 +2801,7 @@ impl SmoltcpSocketTable {
                     peer_closed,
                     reset_detected,
                     timeout_armed,
-                    last_activity_ns,
+                    timeout_started_ns,
                     last_send_queue,
                     last_recv_queue,
                     last_peer,
@@ -2822,8 +2846,9 @@ impl SmoltcpSocketTable {
                     if st == tcp::State::Closed && *last_state != tcp::State::Closed {
                         let timed_out = !tuple_cleared
                             || (*timeout_armed
-                                && now_ns.saturating_sub(*last_activity_ns)
-                                    >= entry.options.tcp_timeout_ns);
+                                && timeout_started_ns.is_some_and(|start| {
+                                    now_ns.saturating_sub(start) >= entry.options.tcp_timeout_ns
+                                }));
                         if !*was_connected && (*connecting || *last_state == tcp::State::SynSent) {
                             let err = if timed_out {
                                 SocketError::TimedOut
@@ -2850,19 +2875,21 @@ impl SmoltcpSocketTable {
                             entry.pending_error = Some(err);
                         }
                         *timeout_armed = false;
+                        *timeout_started_ns = None;
                         *last_state = st;
                     } else if st == tcp::State::Closed {
                         *timeout_armed = false;
+                        *timeout_started_ns = None;
                         *last_state = st;
                     } else if !needs_tcp_progress_timeout(st, cur_send_q) {
                         *timeout_armed = false;
-                        *last_activity_ns = now_ns;
+                        *timeout_started_ns = None;
                         *last_send_queue = cur_send_q;
                         *last_recv_queue = cur_recv_q;
                         *last_state = st;
-                    } else if !*timeout_armed {
+                    } else if !*timeout_armed || timeout_started_ns.is_none() {
                         *timeout_armed = true;
-                        *last_activity_ns = now_ns;
+                        *timeout_started_ns = Some(now_ns);
                         *last_send_queue = cur_send_q;
                         *last_recv_queue = cur_recv_q;
                         *last_state = st;
@@ -2870,17 +2897,18 @@ impl SmoltcpSocketTable {
                         || cur_send_q < *last_send_queue
                         || cur_recv_q > *last_recv_queue
                     {
-                        *last_activity_ns = now_ns;
+                        *timeout_started_ns = Some(now_ns);
                         *last_send_queue = cur_send_q;
                         *last_recv_queue = cur_recv_q;
                         *last_state = st;
-                    } else if now_ns.saturating_sub(*last_activity_ns)
-                        >= entry.options.tcp_timeout_ns
-                    {
+                    } else if timeout_started_ns.is_some_and(|start| {
+                        now_ns.saturating_sub(start) >= entry.options.tcp_timeout_ns
+                    }) {
                         self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
                         *reset_detected = true;
                         entry.pending_error = Some(SocketError::TimedOut);
                         *timeout_armed = false;
+                        *timeout_started_ns = None;
                         *last_send_queue = 0;
                         *last_recv_queue = 0;
                         *last_state = tcp::State::Closed;

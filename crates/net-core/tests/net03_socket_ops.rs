@@ -1532,7 +1532,9 @@ fn duplicate_tcp_4tuple_rejected_across_live_and_pending_close() {
         Err(SocketError::AddressNotAvailable)
     );
 
-    // Once pending_close expires, the 4-tuple is free again.
+    // First poll stamps lazy pending_close started_ns; once expired, the 4-tuple is free again.
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 1);
     now += DEFAULT_PENDING_CLOSE_TIMEOUT_NS + 1_000_000;
     let _ = client.poll(now);
     assert_eq!(client.table().pending_close_count(), 0);
@@ -1807,10 +1809,11 @@ fn idle_established_tcp_survives_past_tcp_timeout() {
     assert_eq!(client.recv(cli, &mut buf, RecvFlags::default()), Ok(9));
     assert_eq!(&buf[..9], b"pong-idle");
 
-    // Once a post-idle send is unacked against a blackhole, it still gets a full timeout window.
-    let _ = client.poll(now);
+    // Once a post-idle send is unacked against a blackhole, it still gets a full timeout window
+    // stamped lazily on the first poll(now) after send().
     wire.borrow_mut().drop_all = true;
     assert_eq!(client.send(cli, b"blackhole", SendFlags::default()), Ok(9));
+    let _ = client.poll(now);
     now += DEFAULT_TCP_TIMEOUT_NS - 1_000_000;
     let _ = client.poll(now);
     assert_eq!(
@@ -1823,4 +1826,236 @@ fn idle_established_tcp_survives_past_tcp_timeout() {
         client.getsockopt(cli, SocketOption::Error),
         Ok(SocketOptionValue::Int(SocketError::TimedOut.to_errno()))
     );
+}
+
+#[test]
+fn unaccepted_connection_survives_past_handshake_timeout() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9700))
+        .unwrap();
+    server.listen(srv, 4).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9700)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.send(cli, b"queued-before-accept", SendFlags::default()),
+        Ok(20)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+
+    // Wait 15 s (> tcp_handshake_timeout_ns = 10 s) before calling accept().
+    now += DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS + 5_000_000_000;
+    let _ = server.poll(now);
+    let _ = client.poll(now);
+    assert!(server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::READABLE));
+
+    let (accepted, peer) = server.accept(srv).unwrap();
+    assert_eq!(peer.ip, CLIENT_IP);
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        server.recv(accepted, &mut buf, RecvFlags::default()),
+        Ok(20)
+    );
+    assert_eq!(&buf[..20], b"queued-before-accept");
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+}
+
+#[test]
+fn stale_clock_before_send_close_and_connect_refused() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9710))
+        .unwrap();
+    server.listen(srv, 2).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9710)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    // 1. Go 12 s unpolled (> pending_close_timeout_ns), then send + close -> peer gets payload + EOF.
+    now += DEFAULT_PENDING_CLOSE_TIMEOUT_NS + 2_000_000_000;
+    assert_eq!(client.send(cli, b"graceful", SendFlags::default()), Ok(8));
+    client.close(cli).unwrap();
+    pump_pair(&mut client, &mut server, &mut now, 12);
+
+    let mut buf = [0u8; 32];
+    assert_eq!(server.recv(conn, &mut buf, RecvFlags::default()), Ok(8));
+    assert_eq!(&buf[..8], b"graceful");
+    assert_eq!(server.recv(conn, &mut buf, RecvFlags::default()), Ok(0));
+
+    // 2. Go 60 s unpolled (> tcp_timeout_ns), then connect to closed port -> ECONNREFUSED.
+    now += DEFAULT_TCP_TIMEOUT_NS * 2;
+    let cli2 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli2, SocketAddrV4::new(SERVER_IP, 9799)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.connect(cli2, SocketAddrV4::new(SERVER_IP, 9799)),
+        Err(SocketError::ConnectionRefused)
+    );
+}
+
+#[test]
+fn pending_close_deadline_resets_on_send_queue_progress() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |cfg| {
+        cfg.tcp_tx_buf_bytes = 4096;
+        cfg.tcp_rx_buf_bytes = 1024;
+    });
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9720))
+        .unwrap();
+    server.listen(srv, 1).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9720)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    // Queue more data than server RX window so part remains buffered in client TX.
+    let payload = vec![0x5Au8; 3000];
+    assert_eq!(client.send(cli, &payload, SendFlags::default()), Ok(3000));
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    client.close(cli).unwrap();
+    assert_eq!(client.table().pending_close_count(), 1);
+
+    // Stamp pending_close start.
+    let _ = client.poll(now);
+    // Advance 8 s (< 10 s), drain some bytes on server so send_queue shrinks -> deadline resets.
+    now += 8_000_000_000;
+    let mut rx = vec![0u8; 1024];
+    assert!(server.recv(conn, &mut rx, RecvFlags::default()).unwrap() > 0);
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert_eq!(client.table().pending_close_count(), 1);
+
+    // Freeze wire and advance 8 s more (16 s total from original close, but only 8 s since
+    // send_queue progress): must STILL be alive in pending_close.
+    wire.borrow_mut().drop_all = true;
+    now += 8_000_000_000;
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 1);
+
+    // Past 10 s without further progress -> reclaimed cleanly.
+    now += 3_000_000_000;
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 0);
+}
+
+#[test]
+fn extra_listener_budget_strictly_reserves_handle_slots() {
+    let (mut a, _, _) = make_pair(1500, 1460, |cfg| {
+        cfg.max_sockets = 4;
+        cfg.max_listen_backlog = 16;
+        cfg.max_extra_listener_slots = 2;
+    });
+    let l = a.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    a.bind(l, SocketAddrV4::new([0, 0, 0, 0], 12_345)).unwrap();
+    a.listen(l, 16).unwrap();
+    // 1 handle slot + at most 2 extra slots = 3 backing slots (leaving 3 reserved for future opens).
+    assert_eq!(a.table().backing_socket_count(), 3);
+
+    // All remaining 3 handle slots succeed without hitting ENOBUFS.
+    let _s1 = a.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    let _s2 = a.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    let _s3 = a.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    assert_eq!(a.table().open_socket_count(), 4);
+    assert_eq!(a.table().backing_socket_count(), 6);
+    assert_eq!(
+        a.socket(AF_INET, SOCK_DGRAM, 0),
+        Err(SocketError::TooManyOpenFiles)
+    );
+}
+
+#[test]
+fn connected_udp_msg_peek_skips_multiple_wrong_peer_datagrams() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 7200))
+        .unwrap();
+
+    let good = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(good, SocketAddrV4::new(CLIENT_IP, 13000))
+        .unwrap();
+    let bad1 = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(bad1, SocketAddrV4::new(CLIENT_IP, 13001))
+        .unwrap();
+    let bad2 = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(bad2, SocketAddrV4::new(CLIENT_IP, 13002))
+        .unwrap();
+    let bad3 = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(bad3, SocketAddrV4::new(CLIENT_IP, 13003))
+        .unwrap();
+
+    server
+        .connect(srv, SocketAddrV4::new(CLIENT_IP, 13000))
+        .unwrap();
+
+    let dst = SocketAddrV4::new(SERVER_IP, 7200);
+    assert_eq!(
+        client.sendto(bad1, b"bad-1", SendFlags::default(), Some(dst)),
+        Ok(5)
+    );
+    assert_eq!(
+        client.sendto(bad2, b"bad-2", SendFlags::default(), Some(dst)),
+        Ok(5)
+    );
+    assert_eq!(
+        client.sendto(bad3, b"bad-3", SendFlags::default(), Some(dst)),
+        Ok(5)
+    );
+    assert_eq!(
+        client.sendto(good, b"target", SendFlags::default(), Some(dst)),
+        Ok(6)
+    );
+
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 6);
+
+    let peek = RecvFlags {
+        peek: true,
+        ..RecvFlags::default()
+    };
+    let mut buf = [0u8; 32];
+    let (n, peer) = server.recvfrom(srv, &mut buf, peek).unwrap();
+    assert_eq!(&buf[..n], b"target");
+    assert_eq!(peer, Some(SocketAddrV4::new(CLIENT_IP, 13000)));
+    buf.fill(0);
+    let (n2, _) = server
+        .recvfrom(srv, &mut buf, RecvFlags::default())
+        .unwrap();
+    assert_eq!(&buf[..n2], b"target");
+    assert!(!server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::IN));
 }
