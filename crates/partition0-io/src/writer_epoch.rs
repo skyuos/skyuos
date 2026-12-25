@@ -670,6 +670,53 @@ pub struct AcquiredLease {
     pub signed_request: SignedCoordinatorRequest,
 }
 
+/// Validated, signed `AcquireWriter` request prepared without mutating the coordinator.
+///
+/// Returned by [`prepare_acquire_writer`]. `CK12`/`CK13` transports transmit
+/// [`Self::signed_request`] (encoded via [`SignedCoordinatorRequest::encode`]),
+/// and the server-side boundary verifies it via [`execute_signed_acquire_writer`]
+/// **before** invoking [`Coordinator::acquire_writer`].
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedAcquireWriter {
+    /// Canonical signed `AcquireWriter` envelope ready for wire transmission.
+    pub signed_request: SignedCoordinatorRequest,
+    head_seq: Option<u64>,
+}
+
+impl PreparedAcquireWriter {
+    /// Returns the verified manifest sequence number derived from `expected_head`,
+    /// or `None` for initial lineage creation.
+    #[inline]
+    #[must_use]
+    pub const fn head_seq(&self) -> Option<u64> {
+        self.head_seq
+    }
+}
+
+/// Validated, signed `Fork` request prepared without mutating the coordinator.
+///
+/// Returned by [`prepare_fork`]. `CK12`/`CK13` transports transmit
+/// [`Self::signed_request`] (encoded via [`SignedCoordinatorRequest::encode`]),
+/// and the server-side boundary verifies it via [`execute_signed_fork`]
+/// **before** invoking [`Coordinator::fork`].
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedFork {
+    /// Canonical signed `Fork` envelope ready for wire transmission.
+    pub signed_request: SignedCoordinatorRequest,
+    forked_seq: u64,
+}
+
+impl PreparedFork {
+    /// Returns the verified manifest sequence number derived from `forked_manifest`.
+    #[inline]
+    #[must_use]
+    pub const fn forked_seq(&self) -> u64 {
+        self.forked_seq
+    }
+}
+
 /// Read-only inspection handle returned by [`open_readonly`] after checking
 /// pinned-history membership on `Coordinator::get_lineage`.
 ///
@@ -826,38 +873,31 @@ fn verify_checkpoint_manifest(
     validate_manifest_and_id(manifest)
 }
 
-/// Acquires a fencing writer epoch for `lineage_id` at `expected_head` on resume (§6.5).
+/// Validates and signs an `AcquireWriter` request without mutating `coordinator`.
 ///
 /// - When `expected_head` is `Some(manifest)`, validates `manifest` strictly
 ///   (nonzero `writer_epoch` and canonical [`CheckpointManifest::encode_with_id`])
-///   and derives both `ManifestId` and `seq` from it **before** signing or
-///   calling [`Coordinator::acquire_writer`].
+///   and derives both `ManifestId` and `seq` from it **before** signing.
 /// - Enforces `manifest.lineage_id == lineage_id`, **except** for the exact
 ///   un-advanced fork-root state where the child lineage's coordinator snapshot
 ///   has `head == Some(manifest_id)` and `pinned_history == [manifest_id]`.
 ///   Every other cross-lineage manifest fails closed with
-///   [`WriterEpochError::ManifestLineageMismatch`] before any RPC.
-/// - Signs a canonical `AcquireWriter` envelope bound to `challenge_nonce` and
-///   returns it alongside the non-`Clone` [`WriterLease`] in [`AcquiredLease`]
+///   [`WriterEpochError::ManifestLineageMismatch`].
+/// - Signs a canonical `AcquireWriter` envelope bound to `challenge_nonce`
 ///   (`SigningKeyHandle::sign` already performs verify-after-sign per §8.1).
-/// - Pre-RPC `prior_epoch` inspection assumes linearizable `get_lineage`. If
-///   the coordinator returns `Ok(epoch)` with `epoch <= prior_epoch`, returns
-///   [`WriterEpochError::EpochDidNotAdvance`] (distinct from
-///   [`WriterEpochError::RecoveryFailed`]).
-/// - Recovers from [`CoordinatorError::ReplyDropped`] by reading
-///   [`Coordinator::get_lineage`] and verifying our `instance_key` owns an
-///   epoch strictly greater than the pre-RPC epoch (or `1` on initial creation)
-///   at `expected_head`; fails closed otherwise.
-pub fn acquire_writer_on_resume(
-    coordinator: &mut dyn Coordinator,
+///
+/// Transmit [`PreparedAcquireWriter::signed_request`] to the coordinator
+/// transport, which must verify and execute it via [`execute_signed_acquire_writer`].
+pub fn prepare_acquire_writer(
+    coordinator: &dyn Coordinator,
     signing_key: &SigningKeyHandle,
     lineage_id: LineageId,
     expected_head: Option<&CheckpointManifest>,
     challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
-) -> Result<AcquiredLease, WriterEpochError> {
+) -> Result<PreparedAcquireWriter, WriterEpochError> {
     let prior_snapshot = coordinator.get_lineage(lineage_id);
 
-    let (expected_head_id, expected_head_seq) = match expected_head {
+    let (expected_head_id, head_seq) = match expected_head {
         None => (None, None),
         Some(manifest) => {
             let (id, seq) = validate_manifest_and_id(manifest)?;
@@ -877,9 +917,6 @@ pub fn acquire_writer_on_resume(
         }
     };
 
-    let session = session_from_signing_key(signing_key)?;
-    let instance_key = *session.instance_key();
-
     let signed_request = sign_coordinator_request(
         signing_key,
         CoordinatorRequest::AcquireWriter {
@@ -889,9 +926,57 @@ pub fn acquire_writer_on_resume(
         challenge_nonce,
     )?;
 
-    let prior_epoch = prior_snapshot.map(|snap| snap.writer_epoch);
+    Ok(PreparedAcquireWriter {
+        signed_request,
+        head_seq,
+    })
+}
 
-    let writer_epoch = match coordinator.acquire_writer(&session, lineage_id, expected_head_id) {
+/// Verifies a signed `AcquireWriter` envelope **before** invoking
+/// [`Coordinator::acquire_writer`], returning a non-`Clone` [`WriterLease`].
+///
+/// **Server-side / transport boundary:** [`Coordinator`] itself in
+/// `coordinator.rs` remains unauthenticated; `CK12`/`CK13` transports must run
+/// this verification boundary (against the session's authenticated
+/// `expected_signer` and fresh `expected_nonce`) **before** mutating state.
+///
+/// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., a
+///   `Fork` envelope), stale/mismatched `challenge_nonce`, wrong signer key, or
+///   `expected_head`/`head_seq` parity mismatch **without** calling
+///   `coordinator.acquire_writer`.
+/// - Pre-RPC `prior_epoch` inspection assumes linearizable `get_lineage`. If
+///   the coordinator returns `Ok(epoch)` with `epoch <= prior_epoch`, returns
+///   [`WriterEpochError::EpochDidNotAdvance`].
+/// - Recovers from [`CoordinatorError::ReplyDropped`] by reading
+///   [`Coordinator::get_lineage`] and verifying `expected_signer` owns an epoch
+///   strictly greater than the pre-RPC epoch (or `1` on initial creation) at
+///   `expected_head`; fails closed otherwise.
+pub fn execute_signed_acquire_writer(
+    coordinator: &mut dyn Coordinator,
+    signed_request: &SignedCoordinatorRequest,
+    expected_signer: &InstanceKey,
+    expected_nonce: &[u8; COORD_REQ_NONCE_LEN],
+    head_seq: Option<u64>,
+) -> Result<WriterLease, WriterEpochError> {
+    verify_signed_request(signed_request, expected_signer, expected_nonce)?;
+
+    let CoordinatorRequest::AcquireWriter {
+        lineage_id,
+        expected_head,
+    } = signed_request.request
+    else {
+        return Err(WriterEpochError::OpTagMismatch);
+    };
+    if expected_head.is_some() != head_seq.is_some() {
+        return Err(WriterEpochError::InvalidEncoding);
+    }
+
+    let prior_epoch = coordinator
+        .get_lineage(lineage_id)
+        .map(|snap| snap.writer_epoch);
+    let session = CoordinatorSession::new(*expected_signer);
+
+    let writer_epoch = match coordinator.acquire_writer(&session, lineage_id, expected_head) {
         Ok(epoch) => {
             if epoch == 0 {
                 return Err(WriterEpochError::Coordinator(
@@ -911,23 +996,55 @@ pub fn acquire_writer_on_resume(
         Err(CoordinatorError::ReplyDropped) => recover_acquire_writer_after_dropped_reply(
             coordinator,
             lineage_id,
-            expected_head_id,
-            &instance_key,
+            expected_head,
+            expected_signer,
             prior_epoch,
         )?,
         Err(err) => return Err(WriterEpochError::Coordinator(err)),
     };
 
+    Ok(WriterLease {
+        lineage_id,
+        writer_epoch,
+        head: expected_head,
+        head_seq,
+        instance_key: *expected_signer,
+        origin: LeaseOrigin::Resume,
+    })
+}
+
+/// Convenience helper composing [`prepare_acquire_writer`] and
+/// [`execute_signed_acquire_writer`] so the signed envelope is strictly verified
+/// **before** `coordinator.acquire_writer` is invoked (§6.5).
+///
+/// Note that [`Coordinator`] itself in `coordinator.rs` remains unauthenticated;
+/// production `CK12`/`CK13` transports must split these steps across the wire
+/// and enforce [`execute_signed_acquire_writer`] server-side before mutating.
+pub fn acquire_writer_on_resume(
+    coordinator: &mut dyn Coordinator,
+    signing_key: &SigningKeyHandle,
+    lineage_id: LineageId,
+    expected_head: Option<&CheckpointManifest>,
+    challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
+) -> Result<AcquiredLease, WriterEpochError> {
+    let prepared = prepare_acquire_writer(
+        coordinator,
+        signing_key,
+        lineage_id,
+        expected_head,
+        challenge_nonce,
+    )?;
+    let expected_signer = prepared.signed_request.signer_key;
+    let lease = execute_signed_acquire_writer(
+        coordinator,
+        &prepared.signed_request,
+        &expected_signer,
+        &challenge_nonce,
+        prepared.head_seq,
+    )?;
     Ok(AcquiredLease {
-        lease: WriterLease {
-            lineage_id,
-            writer_epoch,
-            head: expected_head_id,
-            head_seq: expected_head_seq,
-            instance_key,
-            origin: LeaseOrigin::Resume,
-        },
-        signed_request,
+        lease,
+        signed_request: prepared.signed_request,
     })
 }
 
@@ -963,41 +1080,30 @@ pub fn open_readonly(
     })
 }
 
-/// Forks `new_lineage_id` from `forked_manifest` in `parent_lineage`'s history (§6.5).
+/// Validates and signs a `Fork` request without touching any coordinator.
 ///
+/// - Rejects `new_lineage_id == parent_lineage` ([`WriterEpochError::InvalidForkTarget`]).
 /// - Validates `forked_manifest` strictly (`lineage_id == parent_lineage`,
 ///   nonzero `writer_epoch`, and canonical [`CheckpointManifest::encode_with_id`])
-///   and derives both `ManifestId` and `seq` from it **before** signing or
-///   calling [`Coordinator::fork`].
-/// - Signs a canonical `Fork` envelope bound to `challenge_nonce` and returns
-///   it alongside the non-`Clone` [`WriterLease`] (tagged [`LeaseOrigin::Fork`])
-///   in [`AcquiredLease`] (`SigningKeyHandle::sign` already performs
-///   verify-after-sign per §8.1).
-/// - Leaves `parent_lineage` untouched and returns `writer_epoch = 1` with
-///   `head = Some(forked_manifest_id)` and `head_seq = Some(forked_manifest.seq)`.
-/// - Recovers from [`CoordinatorError::ReplyDropped`] by reading
-///   [`Coordinator::get_lineage`] and verifying `epoch == 1`,
-///   `head == Some(forked_manifest_id)`, `pinned_history == [forked_manifest_id]`,
-///   and `bound_key == instance_key`; fails closed if a foreign key owns
-///   `new_lineage_id`. (Note: a wire client could alternatively retry the
-///   idempotent `fork` RPC directly.)
-pub fn fork_from_checkpoint(
-    coordinator: &mut dyn Coordinator,
+///   and derives both `ManifestId` and `seq` from it **before** signing.
+/// - Signs a canonical `Fork` envelope bound to `challenge_nonce`
+///   (`SigningKeyHandle::sign` already performs verify-after-sign per §8.1).
+///
+/// Transmit [`PreparedFork::signed_request`] to the coordinator transport, which
+/// must verify and execute it via [`execute_signed_fork`].
+pub fn prepare_fork(
     signing_key: &SigningKeyHandle,
     parent_lineage: LineageId,
     forked_manifest: &CheckpointManifest,
     new_lineage_id: LineageId,
     challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
-) -> Result<AcquiredLease, WriterEpochError> {
+) -> Result<PreparedFork, WriterEpochError> {
     if new_lineage_id == parent_lineage {
         return Err(WriterEpochError::InvalidForkTarget);
     }
 
     let (forked_manifest_id, forked_seq) =
         verify_checkpoint_manifest(forked_manifest, parent_lineage)?;
-
-    let session = session_from_signing_key(signing_key)?;
-    let instance_key = *session.instance_key();
 
     let signed_request = sign_coordinator_request(
         signing_key,
@@ -1009,8 +1115,53 @@ pub fn fork_from_checkpoint(
         challenge_nonce,
     )?;
 
+    Ok(PreparedFork {
+        signed_request,
+        forked_seq,
+    })
+}
+
+/// Verifies a signed `Fork` envelope **before** invoking [`Coordinator::fork`],
+/// returning a non-`Clone` [`WriterLease`] tagged [`LeaseOrigin::Fork`] at
+/// `writer_epoch = 1`.
+///
+/// **Server-side / transport boundary:** [`Coordinator`] itself in
+/// `coordinator.rs` remains unauthenticated; `CK12`/`CK13` transports must run
+/// this verification boundary (against the session's authenticated
+/// `expected_signer` and fresh `expected_nonce`) **before** mutating state.
+///
+/// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., an
+///   `AcquireWriter` envelope), stale/mismatched `challenge_nonce`, wrong signer
+///   key, or `new_lineage_id == parent_lineage` **without** calling
+///   `coordinator.fork`.
+/// - Leaves `parent_lineage` untouched and recovers from
+///   [`CoordinatorError::ReplyDropped`] by reading [`Coordinator::get_lineage`]
+///   and verifying `epoch == 1`, `head == Some(forked_manifest)`,
+///   `pinned_history == [forked_manifest]`, and `bound_key == expected_signer`.
+pub fn execute_signed_fork(
+    coordinator: &mut dyn Coordinator,
+    signed_request: &SignedCoordinatorRequest,
+    expected_signer: &InstanceKey,
+    expected_nonce: &[u8; COORD_REQ_NONCE_LEN],
+    forked_seq: u64,
+) -> Result<WriterLease, WriterEpochError> {
+    verify_signed_request(signed_request, expected_signer, expected_nonce)?;
+
+    let CoordinatorRequest::Fork {
+        parent_lineage,
+        forked_manifest,
+        new_lineage_id,
+    } = signed_request.request
+    else {
+        return Err(WriterEpochError::OpTagMismatch);
+    };
+    if new_lineage_id == parent_lineage {
+        return Err(WriterEpochError::InvalidForkTarget);
+    }
+
+    let session = CoordinatorSession::new(*expected_signer);
     let writer_epoch =
-        match coordinator.fork(&session, parent_lineage, forked_manifest_id, new_lineage_id) {
+        match coordinator.fork(&session, parent_lineage, forked_manifest, new_lineage_id) {
             Ok(epoch) => {
                 if epoch != 1 {
                     return Err(WriterEpochError::UnexpectedForkEpoch {
@@ -1023,22 +1174,55 @@ pub fn fork_from_checkpoint(
             Err(CoordinatorError::ReplyDropped) => recover_fork_after_dropped_reply(
                 coordinator,
                 new_lineage_id,
-                forked_manifest_id,
-                &instance_key,
+                forked_manifest,
+                expected_signer,
             )?,
             Err(err) => return Err(WriterEpochError::Coordinator(err)),
         };
 
+    Ok(WriterLease {
+        lineage_id: new_lineage_id,
+        writer_epoch,
+        head: Some(forked_manifest),
+        head_seq: Some(forked_seq),
+        instance_key: *expected_signer,
+        origin: LeaseOrigin::Fork,
+    })
+}
+
+/// Convenience helper composing [`prepare_fork`] and [`execute_signed_fork`] so
+/// the signed envelope is strictly verified **before** `coordinator.fork` is
+/// invoked (§6.5).
+///
+/// Note that [`Coordinator`] itself in `coordinator.rs` remains unauthenticated;
+/// production `CK12`/`CK13` transports must split these steps across the wire
+/// and enforce [`execute_signed_fork`] server-side before mutating.
+pub fn fork_from_checkpoint(
+    coordinator: &mut dyn Coordinator,
+    signing_key: &SigningKeyHandle,
+    parent_lineage: LineageId,
+    forked_manifest: &CheckpointManifest,
+    new_lineage_id: LineageId,
+    challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
+) -> Result<AcquiredLease, WriterEpochError> {
+    let prepared = prepare_fork(
+        signing_key,
+        parent_lineage,
+        forked_manifest,
+        new_lineage_id,
+        challenge_nonce,
+    )?;
+    let expected_signer = prepared.signed_request.signer_key;
+    let lease = execute_signed_fork(
+        coordinator,
+        &prepared.signed_request,
+        &expected_signer,
+        &challenge_nonce,
+        prepared.forked_seq,
+    )?;
     Ok(AcquiredLease {
-        lease: WriterLease {
-            lineage_id: new_lineage_id,
-            writer_epoch,
-            head: Some(forked_manifest_id),
-            head_seq: Some(forked_seq),
-            instance_key,
-            origin: LeaseOrigin::Fork,
-        },
-        signed_request,
+        lease,
+        signed_request: prepared.signed_request,
     })
 }
 
@@ -2969,5 +3153,261 @@ mod tests {
         }
         .to_string()
         .contains("prior 1, observed 1"));
+    }
+
+    struct CountingCoordinator {
+        inner: MockCoordinator,
+        acquire_calls: usize,
+        fork_calls: usize,
+    }
+
+    impl CountingCoordinator {
+        fn new(inner: MockCoordinator) -> Self {
+            Self {
+                inner,
+                acquire_calls: 0,
+                fork_calls: 0,
+            }
+        }
+    }
+
+    impl Coordinator for CountingCoordinator {
+        fn pin_roots(
+            &mut self,
+            session: &CoordinatorSession,
+            entries: &[PinRootEntry],
+        ) -> Result<Vec<PinRootOutcome>, CoordinatorError> {
+            self.inner.pin_roots(session, entries)
+        }
+
+        fn acquire_writer(
+            &mut self,
+            session: &CoordinatorSession,
+            lineage_id: LineageId,
+            expected_head: Option<ManifestId>,
+        ) -> Result<u64, CoordinatorError> {
+            self.acquire_calls += 1;
+            self.inner
+                .acquire_writer(session, lineage_id, expected_head)
+        }
+
+        fn fork(
+            &mut self,
+            session: &CoordinatorSession,
+            parent_lineage: LineageId,
+            forked_manifest: ManifestId,
+            new_lineage_id: LineageId,
+        ) -> Result<u64, CoordinatorError> {
+            self.fork_calls += 1;
+            self.inner
+                .fork(session, parent_lineage, forked_manifest, new_lineage_id)
+        }
+
+        fn get_lineage(&self, lineage_id: LineageId) -> Option<LineageSnapshot> {
+            self.inner.get_lineage(lineage_id)
+        }
+    }
+
+    #[test]
+    fn transport_boundary_rejects_stale_wrong_key_op_and_tampered_wire_before_mutation() {
+        let id_owner = identity(91);
+        let id_other = identity(92);
+        let session_owner = session_from_identity(&id_owner).expect("owner session");
+        let session_other = session_from_identity(&id_other).expect("other session");
+        let fresh_nonce = nonce(0xa5);
+        let stale_nonce = nonce(0x5a);
+
+        // Seed parent lineage with M0 via normal flow.
+        let mut inner = MockCoordinator::new();
+        let mut batcher = PinBatcher::new();
+        let _init = acquire_writer_on_resume(
+            &mut inner,
+            id_owner.signing_key(),
+            lid(90),
+            None,
+            fresh_nonce,
+        )
+        .expect("create lineage");
+        let m0 = make_published(1, lid(90), 0, 1, 1, None, 0x10, 0);
+        batcher.enqueue(&m0).expect("enqueue m0");
+        assert_eq!(
+            batcher
+                .tick(&mut inner, &session_owner, 100)
+                .confirmed
+                .len(),
+            1
+        );
+        let snapshot_before = inner.get_lineage(lid(90)).expect("parent snapshot");
+
+        let mut coord = CountingCoordinator::new(inner);
+
+        // Prepare both requests without mutating the coordinator.
+        let prep_acquire = prepare_acquire_writer(
+            &coord,
+            id_other.signing_key(),
+            lid(90),
+            Some(&m0.manifest),
+            fresh_nonce,
+        )
+        .expect("prepare acquire");
+        let prep_fork = prepare_fork(
+            id_other.signing_key(),
+            lid(90),
+            &m0.manifest,
+            lid(91),
+            fresh_nonce,
+        )
+        .expect("prepare fork");
+        assert_eq!(coord.acquire_calls, 0);
+        assert_eq!(coord.fork_calls, 0);
+        assert_eq!(prep_acquire.head_seq(), Some(0));
+        assert_eq!(prep_fork.forked_seq(), 0);
+
+        // --- AcquireWriter transport boundary rejections ---
+        // 1. Stale nonce
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &prep_acquire.signed_request,
+                session_other.instance_key(),
+                &stale_nonce,
+                prep_acquire.head_seq(),
+            ),
+            Err(WriterEpochError::NonceMismatch)
+        );
+        // 2. Wrong authenticated signer key
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &prep_acquire.signed_request,
+                session_owner.instance_key(),
+                &fresh_nonce,
+                prep_acquire.head_seq(),
+            ),
+            Err(WriterEpochError::SignerKeyMismatch)
+        );
+        // 3. Wrong operation (Fork envelope sent to AcquireWriter endpoint)
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &prep_fork.signed_request,
+                session_other.instance_key(),
+                &fresh_nonce,
+                prep_acquire.head_seq(),
+            ),
+            Err(WriterEpochError::OpTagMismatch)
+        );
+        // 4. Single-byte-tampered wire envelope (flip last byte in signature)
+        let mut tampered_acq_wire = prep_acquire.signed_request.encode();
+        let last = tampered_acq_wire.len() - 1;
+        tampered_acq_wire[last] ^= 0x01;
+        let tampered_acq =
+            SignedCoordinatorRequest::decode(&tampered_acq_wire).expect("decode tampered acquire");
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &tampered_acq,
+                session_other.instance_key(),
+                &fresh_nonce,
+                prep_acquire.head_seq(),
+            ),
+            Err(WriterEpochError::InvalidSignature)
+        );
+        // 5. Head/seq parity mismatch
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &prep_acquire.signed_request,
+                session_other.instance_key(),
+                &fresh_nonce,
+                None,
+            ),
+            Err(WriterEpochError::InvalidEncoding)
+        );
+
+        // --- Fork transport boundary rejections ---
+        // 1. Stale nonce
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &prep_fork.signed_request,
+                session_other.instance_key(),
+                &stale_nonce,
+                prep_fork.forked_seq(),
+            ),
+            Err(WriterEpochError::NonceMismatch)
+        );
+        // 2. Wrong authenticated signer key
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &prep_fork.signed_request,
+                session_owner.instance_key(),
+                &fresh_nonce,
+                prep_fork.forked_seq(),
+            ),
+            Err(WriterEpochError::SignerKeyMismatch)
+        );
+        // 3. Wrong operation (AcquireWriter envelope sent to Fork endpoint)
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &prep_acquire.signed_request,
+                session_other.instance_key(),
+                &fresh_nonce,
+                prep_fork.forked_seq(),
+            ),
+            Err(WriterEpochError::OpTagMismatch)
+        );
+        // 4. Single-byte-tampered wire envelope (flip last byte in signature)
+        let mut tampered_fork_wire = prep_fork.signed_request.encode();
+        let last_f = tampered_fork_wire.len() - 1;
+        tampered_fork_wire[last_f] ^= 0x01;
+        let tampered_fork =
+            SignedCoordinatorRequest::decode(&tampered_fork_wire).expect("decode tampered fork");
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &tampered_fork,
+                session_other.instance_key(),
+                &fresh_nonce,
+                prep_fork.forked_seq(),
+            ),
+            Err(WriterEpochError::InvalidSignature)
+        );
+
+        // Zero mutation RPCs ran and coordinator state is untouched.
+        assert_eq!(coord.acquire_calls, 0);
+        assert_eq!(coord.fork_calls, 0);
+        assert_eq!(coord.get_lineage(lid(90)), Some(snapshot_before));
+        assert_eq!(coord.get_lineage(lid(91)), None);
+
+        // Valid wire-decoded envelopes pass verification and execute exactly once each.
+        let decoded_acq =
+            SignedCoordinatorRequest::decode(&prep_acquire.signed_request.encode()).expect("dec");
+        let lease_acq = execute_signed_acquire_writer(
+            &mut coord,
+            &decoded_acq,
+            session_other.instance_key(),
+            &fresh_nonce,
+            prep_acquire.head_seq(),
+        )
+        .expect("valid acquire executes");
+        assert_eq!(lease_acq.writer_epoch(), 2);
+        assert_eq!(coord.acquire_calls, 1);
+
+        let decoded_fork =
+            SignedCoordinatorRequest::decode(&prep_fork.signed_request.encode()).expect("dec");
+        let lease_fork = execute_signed_fork(
+            &mut coord,
+            &decoded_fork,
+            session_other.instance_key(),
+            &fresh_nonce,
+            prep_fork.forked_seq(),
+        )
+        .expect("valid fork executes");
+        assert_eq!(lease_fork.writer_epoch(), 1);
+        assert_eq!(lease_fork.origin(), LeaseOrigin::Fork);
+        assert_eq!(coord.fork_calls, 1);
     }
 }

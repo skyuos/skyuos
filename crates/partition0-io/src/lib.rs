@@ -186,12 +186,13 @@ pub use volume_crypto::{
     XTS_HKDF_SALT, XTS_KEY_LEN, XTS_SECTOR_SIZE,
 };
 pub use writer_epoch::{
-    acquire_writer_on_resume, fork_from_checkpoint, open_readonly, rebind_for_fork,
+    acquire_writer_on_resume, execute_signed_acquire_writer, execute_signed_fork,
+    fork_from_checkpoint, open_readonly, prepare_acquire_writer, prepare_fork, rebind_for_fork,
     session_from_identity, session_from_signing_key, sign_coordinator_request,
-    verify_signed_request, AcquiredLease, CoordinatorRequest, LeaseOrigin, ReadOnlyCheckpoint,
-    RecoveryFailureReason, SignedCoordinatorRequest, WriterEpochError, WriterLease,
-    COORD_OP_ACQUIRE_WRITER, COORD_OP_FORK, COORD_REQ_DOMAIN, COORD_REQ_DOMAIN_LEN,
-    COORD_REQ_NONCE_LEN,
+    verify_signed_request, AcquiredLease, CoordinatorRequest, LeaseOrigin, PreparedAcquireWriter,
+    PreparedFork, ReadOnlyCheckpoint, RecoveryFailureReason, SignedCoordinatorRequest,
+    WriterEpochError, WriterLease, COORD_OP_ACQUIRE_WRITER, COORD_OP_FORK, COORD_REQ_DOMAIN,
+    COORD_REQ_DOMAIN_LEN, COORD_REQ_NONCE_LEN,
 };
 
 #[cfg(test)]
