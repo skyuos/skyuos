@@ -477,6 +477,7 @@ fn partial_upload_leaves_old_head_and_clean_retry_advances() {
             err: ObjectStoreError::PartialUpload,
         }
     );
+    assert!(store.contains_key(&pack1_key));
     assert!(!store.contains_key(&staged1.index_ref.key));
     let snap = coordinator.get_lineage(lineage).unwrap();
     assert_eq!(snap.head, Some(m0));
@@ -509,6 +510,8 @@ fn partial_upload_leaves_old_head_and_clean_retry_advances() {
             err: ObjectStoreError::PartialUpload,
         }
     );
+    assert!(store.contains_key(&pack1_key));
+    assert!(store.contains_key(&staged1.index_ref.key));
     assert!(!store.contains_key(&m1_key));
     let snap = coordinator.get_lineage(lineage).unwrap();
     assert_eq!(snap.head, Some(m0));
@@ -586,7 +589,13 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
         )
         .unwrap();
     let mut publisher = CheckpointPublisher::new();
-    let mut batcher = PinBatcher::with_config(PinBatcherConfig::default()).unwrap();
+    let batcher_cfg = PinBatcherConfig {
+        tick_interval_ms: 25,
+        initial_retry_backoff_ms: 60,
+        max_retry_backoff_ms: 200,
+        ..PinBatcherConfig::default()
+    };
+    let mut batcher = PinBatcher::with_config(batcher_cfg).unwrap();
     let mut frame = MockP0Frame::with_arena_size(0, 2, 0x6000).unwrap();
 
     let lease = acquire_writer_on_resume(
@@ -653,21 +662,18 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
     assert_eq!(snap_mid.head, Some(m0));
     assert_eq!(snap_mid.pinned_history, vec![m0]);
 
-    // Early tick before tick interval / backoff expires must not fire another RPC.
+    // Backoff (60 ms) exceeds tick interval (25 ms), so ticking at
+    // next_retry_at_ms - 1 specifically exercises the backoff gate.
     let retry_at = r_drop.retried[0].next_retry_at_ms;
-    let effective_retry_ms = retry_at.max(1_000 + PinBatcherConfig::default().tick_interval_ms);
+    assert_eq!(retry_at, 1_000 + batcher_cfg.initial_retry_backoff_ms);
     assert!(
         !batcher
-            .tick(
-                &mut coordinator,
-                &session_a,
-                effective_retry_ms.saturating_sub(1)
-            )
+            .tick(&mut coordinator, &session_a, retry_at.saturating_sub(1))
             .rpc_issued
     );
 
     // Retry tick confirms idempotently to the exact same (m0, seq 0) with zero duplication.
-    let r_ok = batcher.tick(&mut coordinator, &session_a, effective_retry_ms);
+    let r_ok = batcher.tick(&mut coordinator, &session_a, retry_at);
     assert!(r_ok.rpc_issued);
     assert!(r_ok.rpc_error.is_none());
     assert_eq!(r_ok.confirmed.len(), 1);
@@ -685,6 +691,24 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
         .filter(|k| k.contains("/manifest-"))
         .collect();
     assert_eq!(manifests_after_retry, manifests_before_retry);
+
+    // (a) Non-idempotent retry: same new_head = m0 with mismatched expected_head fails.
+    let bad_expected = coordinator
+        .pin_roots(
+            &session_a,
+            &[PinRootEntry {
+                lineage_id: lineage,
+                writer_epoch: lease.writer_epoch(),
+                expected_head: Some(m0),
+                new_head: m0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        bad_expected,
+        vec![PinRootOutcome::AlreadyPinned { current_head: m0 }]
+    );
+    assert_eq!(coordinator.get_lineage(lineage).unwrap(), snap_after);
 
     PinBatcher::apply_confirmed_to_streamer(&mut streamer, &r_ok.confirmed[0]).unwrap();
 
@@ -721,12 +745,19 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
 
     batcher.enqueue(&pub1).unwrap();
     coordinator.inject_fault(CoordinatorFault::DropNextPinReply);
-    let r1_tick_ms = effective_retry_ms + PinBatcherConfig::default().tick_interval_ms;
+    let r1_tick_ms = retry_at + batcher_cfg.tick_interval_ms;
     let r1_drop = batcher.tick(&mut coordinator, &session_a, r1_tick_ms);
     assert_eq!(r1_drop.rpc_error, Some(CoordinatorError::ReplyDropped));
-    let r1_retry_ms = r1_drop.retried[0]
-        .next_retry_at_ms
-        .max(r1_tick_ms + PinBatcherConfig::default().tick_interval_ms);
+    let r1_retry_ms = r1_drop.retried[0].next_retry_at_ms;
+    assert_eq!(
+        r1_retry_ms,
+        r1_tick_ms + batcher_cfg.initial_retry_backoff_ms
+    );
+    assert!(
+        !batcher
+            .tick(&mut coordinator, &session_a, r1_retry_ms.saturating_sub(1))
+            .rpc_issued
+    );
     let r1_ok = batcher.tick(&mut coordinator, &session_a, r1_retry_ms);
     assert_eq!(r1_ok.confirmed.len(), 1);
     assert!(r1_ok.confirmed[0].idempotent_retry);
@@ -737,6 +768,44 @@ fn lost_pin_reply_retries_idempotently_to_same_head() {
     let snap_final = coordinator.get_lineage(lineage).unwrap();
     assert_eq!(snap_final.head, Some(m1));
     assert_eq!(snap_final.pinned_history, vec![m0, m1]);
+
+    // (b) Stale expected_head pin returns HeadMismatch without mutating coordinator.
+    let stale_cas = coordinator
+        .pin_roots(
+            &session_a,
+            &[PinRootEntry {
+                lineage_id: lineage,
+                writer_epoch: lease.writer_epoch(),
+                expected_head: Some(m0),
+                new_head: ManifestId::from_bytes([0xDD; 32]),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        stale_cas,
+        vec![PinRootOutcome::HeadMismatch {
+            current_head: Some(m1),
+        }]
+    );
+    assert_eq!(coordinator.get_lineage(lineage).unwrap(), snap_final);
+
+    // (c) Re-pinning m0 after m1 returns AlreadyPinned without mutating coordinator.
+    let rollback_pin = coordinator
+        .pin_roots(
+            &session_a,
+            &[PinRootEntry {
+                lineage_id: lineage,
+                writer_epoch: lease.writer_epoch(),
+                expected_head: Some(m1),
+                new_head: m0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        rollback_pin,
+        vec![PinRootOutcome::AlreadyPinned { current_head: m1 }]
+    );
+    assert_eq!(coordinator.get_lineage(lineage).unwrap(), snap_final);
 
     let (mut restored, _, _) = restore_and_open(
         &mut store, prefix, m1, &tenant, lineage, &dek, layout, [0x93; 32],
@@ -1215,11 +1284,24 @@ fn no_packfile_mixes_tenants_under_interleaved_publishing() {
             .expect("packfile opens under owning tenant and DEK");
         assert_eq!(reader.tenant_id(), expected_tenant);
         reader.verify_all_chunks().expect("all chunks authenticate");
+        let extents = reader
+            .read_all_extents()
+            .expect("all stored extents decode");
+        assert!(!extents.is_empty());
 
-        // Cross-tenant decryption MUST fail closed on every combination.
-        assert!(PackfileReader::open_unverified(&bytes, wrong_tenant, wrong_dek).is_err());
-        assert!(PackfileReader::open_unverified(&bytes, expected_tenant, wrong_dek).is_err());
-        assert!(PackfileReader::open_unverified(&bytes, wrong_tenant, expected_dek).is_err());
+        // Cross-tenant decryption MUST fail closed with exact error variants.
+        assert_eq!(
+            PackfileReader::open_unverified(&bytes, wrong_tenant, wrong_dek).unwrap_err(),
+            PackfileError::TenantMismatch
+        );
+        assert_eq!(
+            PackfileReader::open_unverified(&bytes, expected_tenant, wrong_dek).unwrap_err(),
+            PackfileError::AuthFailed
+        );
+        assert_eq!(
+            PackfileReader::open_unverified(&bytes, wrong_tenant, expected_dek).unwrap_err(),
+            PackfileError::TenantMismatch
+        );
 
         pack_owner.insert(key, expected_tenant.clone());
     }
@@ -1260,19 +1342,32 @@ fn no_packfile_mixes_tenants_under_interleaved_publishing() {
             assert_eq!(owner, &pub_ckpt.tenant_id);
         }
 
-        // Cross-tenant index decryption fails closed.
+        // Cross-tenant index decryption fails closed with exact error variants.
         let (wrong_tenant, wrong_dek) = if pub_ckpt.tenant_id == tenant_a {
             (&tenant_b, &dek_b)
         } else {
             (&tenant_a, &dek_a)
         };
-        assert!(PackIndex::decode_verified(
-            &idx_bytes,
-            wrong_dek,
-            wrong_tenant,
-            &pub_ckpt.index_ref
-        )
-        .is_err());
+        assert_eq!(
+            PackIndex::decode_verified(&idx_bytes, wrong_dek, wrong_tenant, &pub_ckpt.index_ref)
+                .unwrap_err(),
+            PackfileError::TenantMismatch
+        );
+        assert_eq!(
+            PackIndex::decode_verified(
+                &idx_bytes,
+                wrong_dek,
+                &pub_ckpt.tenant_id,
+                &pub_ckpt.index_ref
+            )
+            .unwrap_err(),
+            PackfileError::AuthFailed
+        );
+        assert_eq!(
+            PackIndex::decode_verified(&idx_bytes, dek, wrong_tenant, &pub_ckpt.index_ref)
+                .unwrap_err(),
+            PackfileError::TenantMismatch
+        );
     }
 
     // End-to-end restore check for all 3 interleaved checkpoints.
@@ -1448,18 +1543,19 @@ fn destroying_one_dek_leaves_other_tenants_restorable() {
     let pin_report = batcher.tick(&mut coordinator, &session, 0);
     assert_eq!(pin_report.confirmed.len(), 2);
 
-    // 4. Destroy tenant A's DEK (and zeroize local copy).
+    // 4. Save an out-of-band backup copy solely to prove failure is strictly
+    // due to key loss, then destroy tenant A's live DEK (modelled via
+    // `RevocableKeyTable` because `FixedKeyTestProvider` has no delete API).
+    let saved_dek_a = zeroize::Zeroizing::new(dek_a);
     crypto.key_table_mut().destroy_volume(vol_a);
     dek_a.zeroize();
 
-    // Isolated FixedKeyTestProvider halt for A leaves an isolated provider for B live.
-    let mut iso_a = FixedKeyTestProvider::new([0xE1; PACKFILE_DEK_LEN]).unwrap();
-    let iso_b = FixedKeyTestProvider::new([0xE2; PACKFILE_DEK_LEN]).unwrap();
-    iso_a.halt_and_zeroize();
-    assert!(!iso_a.has_live_keys());
-    assert!(iso_a.get_volume_dek(vol_a).is_err());
-    assert!(iso_b.has_live_keys());
-    assert!(iso_b.get_volume_dek(vol_b).is_ok());
+    // Tenant A's encrypted objects remain intact in the object store.
+    assert!(store.contains_key(&pub_a.manifest_ref.key));
+    assert!(store.contains_key(&pub_a.index_ref.key));
+    for pack_ref in &pub_a.pack_refs {
+        assert!(store.contains_key(&pack_ref.key));
+    }
 
     // Tenant A volume decrypt fails closed.
     let mut attempt_a = ct_a.clone();
@@ -1494,6 +1590,23 @@ fn destroying_one_dek_leaves_other_tenants_restorable() {
         ),
         Err(RestoreError::Packfile(PackfileError::AuthFailed))
     ));
+
+    // With the saved original key, tenant A's objects decrypt and restore cleanly,
+    // proving failure above was strictly caused by destroying tenant A's DEK.
+    let (mut restored_a_backup, _, _) = restore_and_open(
+        &mut store,
+        "shred-a/a1",
+        pub_a.manifest_id,
+        &tenant_a,
+        lin_a,
+        &saved_dek_a,
+        layout,
+        [0x73; 32],
+    );
+    assert_eq!(
+        read_file_by_name(&mut restored_a_backup, b"secret-a.txt"),
+        Some(secret_a)
+    );
 
     // Tenant B volume decrypt and checkpoint restore both succeed byte-for-byte.
     crypto.decrypt_blocks(vol_b, 0, &mut ct_b).unwrap();
@@ -1675,12 +1788,25 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
     assert_eq!(parent_snap_before.writer_epoch, 1);
     assert_eq!(parent_snap_before.pinned_history, vec![m0, m1, m2]);
 
-    // 1. Read-only open of non-head seq 1 (m1): must NOT advance or mutate coordinator state.
+    // 1. Read-only open of non-head seq 1 (m1), head seq 2 (m2), and unknown ID.
     let ro = open_readonly(&coordinator, parent_lineage, m1).unwrap();
     assert!(!ro.is_head());
     assert_eq!(ro.manifest_id(), m1);
     assert_eq!(ro.observed_head(), Some(m2));
     assert_eq!(ro.observed_epoch(), 1);
+    let ro_head = open_readonly(&coordinator, parent_lineage, m2).unwrap();
+    assert!(ro_head.is_head());
+    assert_eq!(ro_head.manifest_id(), m2);
+    assert_eq!(
+        open_readonly(
+            &coordinator,
+            parent_lineage,
+            ManifestId::from_bytes([0xAB; 32])
+        ),
+        Err(WriterEpochError::Coordinator(
+            CoordinatorError::ManifestNotInHistory
+        ))
+    );
     assert_eq!(
         coordinator.get_lineage(parent_lineage).unwrap(),
         parent_snap_before
@@ -1706,7 +1832,27 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
     );
     assert_eq!(read_file_by_name(&mut ro_fs, b"parent_only.txt"), None);
 
+    // Negative fork: unpinned manifest on parent_lineage is rejected.
+    let mut unpinned_manifest = pub1.manifest.clone();
+    unpinned_manifest.seq = 99;
+    let unused_fork_lineage: LineageId = [0x79; 16];
+    assert_eq!(
+        fork_from_checkpoint(
+            &mut coordinator,
+            id_b.signing_key(),
+            parent_lineage,
+            &unpinned_manifest,
+            unused_fork_lineage,
+            [0x21; 32],
+        ),
+        Err(WriterEpochError::Coordinator(
+            CoordinatorError::ManifestNotInHistory
+        ))
+    );
+    assert!(coordinator.get_lineage(unused_fork_lineage).is_none());
+
     // 2. Fork from seq 1 into child_lineage under instance B.
+    let key_b = InstanceKey::new(id_b.signing_key().public_key()).unwrap();
     let fork_lease = fork_from_checkpoint(
         &mut coordinator,
         id_b.signing_key(),
@@ -1721,6 +1867,41 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
     assert_eq!(fork_lease.writer_epoch(), 1);
     assert_eq!(fork_lease.head(), Some(m1));
     assert_eq!(fork_lease.head_seq(), Some(1));
+    // Verify child lineage key binding and history on the coordinator.
+    let child_snap = coordinator.get_lineage(child_lineage).unwrap();
+    assert_eq!(child_snap.bound_key, key_b);
+    assert_eq!(child_snap.writer_epoch, 1);
+    assert_eq!(child_snap.pinned_history, vec![m1]);
+    // Wrong key (session_a) presenting child's epoch 1 is rejected as UnauthorizedKey.
+    assert_eq!(
+        coordinator
+            .pin_roots(
+                &session_a,
+                &[PinRootEntry {
+                    lineage_id: child_lineage,
+                    writer_epoch: 1,
+                    expected_head: Some(m1),
+                    new_head: ManifestId::from_bytes([0xEF; 32]),
+                }],
+            )
+            .unwrap(),
+        vec![PinRootOutcome::UnauthorizedKey]
+    );
+    assert_eq!(coordinator.get_lineage(child_lineage).unwrap(), child_snap);
+    // Forking the same child_lineage again under a different key fails with DuplicateLineage.
+    assert_eq!(
+        fork_from_checkpoint(
+            &mut coordinator,
+            id_a.signing_key(),
+            parent_lineage,
+            &pub1.manifest,
+            child_lineage,
+            [0x23; 32],
+        ),
+        Err(WriterEpochError::Coordinator(
+            CoordinatorError::DuplicateLineage
+        ))
+    );
     // Parent lineage must remain completely untouched.
     assert_eq!(
         coordinator.get_lineage(parent_lineage).unwrap(),
@@ -1730,6 +1911,30 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
     // Rebind base_state, batcher, and streamer atomically to the forked lineage.
     let mut child_base_state = ro_restore.base_state;
     let mut child_batcher = PinBatcher::with_config(PinBatcherConfig::default()).unwrap();
+    // Negative rebind: Resume lease rejected.
+    assert_eq!(
+        rebind_for_fork(
+            &parent_lease,
+            child_agent,
+            &mut child_base_state,
+            &mut child_batcher,
+            &mut streamer,
+            child_root_bp,
+        ),
+        Err(WriterEpochError::NotAForkLease)
+    );
+    // Negative rebind: hole / mismatched root_bp rejected.
+    assert_eq!(
+        rebind_for_fork(
+            &fork_lease,
+            child_agent,
+            &mut child_base_state,
+            &mut child_batcher,
+            &mut streamer,
+            snapfs_core::BlkPtr::hole(),
+        ),
+        Err(WriterEpochError::ForkRootBpMismatch)
+    );
     let purged = rebind_for_fork(
         &fork_lease,
         child_agent,
