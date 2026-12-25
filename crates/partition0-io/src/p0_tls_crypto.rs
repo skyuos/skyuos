@@ -6,7 +6,7 @@
 //! - **Key exchange:** `X25519` (`x25519-dalek`) and `secp256r1` (`p256::ecdh`),
 //!   with constant-time all-zero shared-secret rejection.
 //! - **Signature verification:** `ED25519` (`ed25519-dalek` strict verification) and
-//!   `ECDSA_P256_SHA256` (`p256::ecdsa` ASN.1 DER verification).
+//!   `ECDSA_P256_SHA256` (`p256::ecdsa` ASN.1 DER verification, uncompressed SEC1 only).
 //! - **Signing keys (`KeyProvider`):** PKCS#8 Ed25519 and PKCS#8/SEC1 P-256
 //!   (for mTLS client authentication and in-tree TLS 1.3 server tests).
 //! - **Randomness (`SecureRandom`):** fail-closed SHA-256 ratcheting DRBG seeded
@@ -15,6 +15,20 @@
 //! - **Wall clock (`TimeProvider`):** [`P0TimeProvider`] backed by caller-injected
 //!   Unix epoch seconds (returns `None` when unset so certificate validity checks
 //!   fail closed instead of silently trusting epoch 0).
+//!
+//! ## Scope & §4.3 / §7.3 Design Note
+//! This `#![no_std]` pure-Rust provider supports **Ed25519 and ECDSA-P256-SHA256
+//! certificate chains only** (suitable for private PKIs / mTLS coordinator, KMS,
+//! and private object-store endpoints). RSA and P-384 public CA chains are
+//! intentionally excluded to avoid pure-Rust `rsa` Marvin-attack risk on bare-metal
+//! software backends; peers offering only RSA/P-384 fail closed with a TLS
+//! handshake error (`HandshakeFailure` / `CertificateError`).
+//!
+//! Bare-metal `p0-kernel` builds on `x86_64-unknown-none` compile with software
+//! backends (`curve25519_dalek_backend="serial"`, `sha2_backend="soft"`,
+//! `aes_backend="soft"`, `polyval_backend="soft"`), which intentionally deviates
+//! from §4.3 (`aws-lc-rs`) and §7.3's 10+ Gbps throughput target until hardware
+//! offload / `aws-lc-rs` integration (`KM03` / `p0-vaes`) is wired.
 //!
 //! All symmetric keys, IVs, HMAC keys, ephemeral KX seeds, and private signing keys
 //! are zeroized on drop and redacted in `Debug` output.
@@ -1197,11 +1211,16 @@ fn parse_pkcs8_private_key(der: &[u8]) -> Result<Arc<dyn RustlsSigningKey>, Rust
     if oid_tag != 0x06 {
         return Err(RustlsError::General("invalid PKCS#8 algorithm OID".into()));
     }
-    let (pk_tag, pk_val, _optional_tail) = read_der_tlv(rest)
+    let (pk_tag, pk_val, tail) = read_der_tlv(rest)
         .ok_or_else(|| RustlsError::General("missing PKCS#8 privateKey OCTET STRING".into()))?;
     if pk_tag != 0x04 {
         return Err(RustlsError::General(
             "invalid PKCS#8 privateKey OCTET STRING".into(),
+        ));
+    }
+    if !tail.is_empty() {
+        return Err(RustlsError::General(
+            "trailing bytes in PKCS#8 PrivateKeyInfo".into(),
         ));
     }
 

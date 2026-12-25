@@ -2,22 +2,32 @@
 //! `#![no_std]` `rustls` TLS 1.3 client.
 //!
 //! Used by `CK10` (object store client), `CK13` (attested coordinator client),
-//! and `KM04` (KMS session with live TLS exporter binding).
+//! and `KM04` (KMS session with live TLS exporter binding). Those tasks wire
+//! [`P0NetTransport`] to the `IO11` upstream virtio-net driver via
+//! [`UpstreamNetDemux`].
 //!
 //! Design properties:
 //! - Strictly `#![no_std]` + `extern crate alloc` and `#![forbid(unsafe_code)]`.
 //! - Strict certificate validation via `rustls::client::WebPkiServerVerifier`
 //!   (no skip-verify / dangerous-verifier bypass API).
 //! - TLS 1.3 only (`TLS13_AES_256_GCM_SHA384`, `TLS13_AES_128_GCM_SHA256`),
-//!   backed by [`crate::p0_tls_crypto::p0_crypto_provider`].
+//!   Ed25519 and ECDSA-P256-SHA256 certificate chains only (see
+//!   [`crate::p0_tls_crypto`] for the RSA/P-384 exclusion and §4.3/§7.3
+//!   soft-backend design note).
 //! - RFC 8446 §7.5 `export_keying_material`: `rustls 0.23` in `#![no_std]` only
 //!   exposes `UnbufferedClientConnection` (which lacks `export_keying_material`),
 //!   so each session clones `ClientConfig` with a per-session [`ExporterKeyLog`]
 //!   that captures **only** `"EXPORTER_SECRET"` into a zeroizing slot (never
 //!   traffic or handshake keys) and fails closed until handshake completion.
 //! - Bounded socket table, bounded RX/TX ring queues, lazy-stamped connect/handshake/
-//!   TX-stall timeouts (healthy idle established sessions never time out).
-//! - Zeroizes `random_seed`, session plaintext/TLS buffers, and exporter secrets on drop.
+//!   close timeouts, and progress-based TX-stall detection using cumulative ACKed
+//!   bytes (healthy continuous uploads and idle established sessions never time out).
+//! - Default ephemeral ports (`60001..=65535`) are disjoint from `L3Forwarder`'s
+//!   agent NAPT pool (`40000..=60000`), with a DRBG-randomized starting port.
+//! - Monotonic wall-clock high-water mark seeded from a configurable floor
+//!   ([`DEFAULT_P0_MIN_UNIX_SECS`]) resists host clock rollback.
+//! - Zeroizes the `random_seed` immediately after seeding the DRBG, and zeroizes
+//!   session plaintext/TLS buffers, scratch buffers, and exporter secrets on drop.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -31,7 +41,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use p256::elliptic_curve::subtle::ConstantTimeEq;
 use rustls::client::{Resumption, UnbufferedClientConnection, WebPkiServerVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, SecureRandom};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::unbuffered::{ConnectionState, EncodeError};
 use rustls::{ClientConfig, KeyLog, RootCertStore};
@@ -52,7 +62,7 @@ use crate::l3_forwarder::{
 };
 use crate::net_backend::{IPV4_MIN_HDR_LEN, IP_PROTO_TCP};
 use crate::p0_tls_crypto::{
-    derive_tls13_exporter, seed_global_bytes, P0TimeProvider, Tls13HashSuite,
+    derive_tls13_exporter, seed_global_bytes, P0TimeProvider, Tls13HashSuite, P0_SECURE_RANDOM,
 };
 use crate::upstream_net::{EthernetHdr, ETH_ADDR_LEN, ETH_HDR_LEN, ETH_TYPE_IPV4, IP_PROTO_UDP};
 
@@ -86,14 +96,18 @@ pub const MAX_TLS13_PLAINTEXT_RECORD_BYTES: usize = 16_384;
 pub const DEFAULT_P0_TCP_CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 /// Default TLS 1.3 handshake timeout in nanoseconds (10 s).
 pub const DEFAULT_P0_TLS_HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000;
-/// Default TCP TX-stall timeout in nanoseconds (30 s).
+/// Default TCP TX-stall / close-drain timeout in nanoseconds (30 s).
 pub const DEFAULT_P0_TCP_STALL_TIMEOUT_NS: u64 = 30_000_000_000;
-/// Default start of the Partition 0 ephemeral TCP source-port range.
-pub const DEFAULT_P0_EPHEMERAL_PORT_START: u16 = 49_152;
+/// Default start of the Partition 0 ephemeral TCP source-port range
+/// (disjoint from `L3Forwarder`'s default agent NAPT range `40000..=60000`).
+pub const DEFAULT_P0_EPHEMERAL_PORT_START: u16 = 60_001;
 /// Default end of the Partition 0 ephemeral TCP source-port range.
 pub const DEFAULT_P0_EPHEMERAL_PORT_END: u16 = 65_535;
 /// Default bounded frame queue capacity on the `smoltcp` device adapter.
 pub const DEFAULT_P0_FRAME_QUEUE_CAP: usize = 128;
+/// Default minimum Unix epoch timestamp floor (`2025-01-01T00:00:00Z`) used to
+/// seed [`P0NetEndpoint`]'s monotonic clock high-water mark.
+pub const DEFAULT_P0_MIN_UNIX_SECS: u64 = 1_735_689_600;
 
 const MIN_TCP_BUF_BYTES: usize = 2_048;
 const MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -270,6 +284,7 @@ pub struct P0NetConfig {
     ephemeral_port_end: u16,
     max_rx_queue_frames: usize,
     max_tx_queue_frames: usize,
+    min_unix_secs: u64,
     random_seed: [u8; 32],
 }
 
@@ -295,6 +310,7 @@ impl fmt::Debug for P0NetConfig {
             .field("ephemeral_port_end", &self.ephemeral_port_end)
             .field("max_rx_queue_frames", &self.max_rx_queue_frames)
             .field("max_tx_queue_frames", &self.max_tx_queue_frames)
+            .field("min_unix_secs", &self.min_unix_secs)
             .field("random_seed", &"[REDACTED]")
             .finish()
     }
@@ -341,6 +357,7 @@ impl P0NetConfig {
             ephemeral_port_end: DEFAULT_P0_EPHEMERAL_PORT_END,
             max_rx_queue_frames: DEFAULT_P0_FRAME_QUEUE_CAP,
             max_tx_queue_frames: DEFAULT_P0_FRAME_QUEUE_CAP,
+            min_unix_secs: DEFAULT_P0_MIN_UNIX_SECS,
             random_seed,
         };
         cfg.validate()?;
@@ -502,6 +519,20 @@ impl P0NetConfig {
         self.max_tx_queue_frames = tx_frames;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Sets the minimum Unix epoch timestamp floor for monotonic clock clamping.
+    ///
+    /// Defaults to [`DEFAULT_P0_MIN_UNIX_SECS`] (`2025-01-01T00:00:00Z`).
+    /// Tests may override this when verifying pre-2025 certificate validity windows.
+    pub fn with_min_unix_secs(mut self, min_unix_secs: u64) -> Self {
+        self.min_unix_secs = min_unix_secs;
+        self
+    }
+
+    /// Configured minimum Unix epoch timestamp floor.
+    pub fn min_unix_secs(&self) -> u64 {
+        self.min_unix_secs
     }
 
     /// Local Ethernet MAC address.
@@ -925,6 +956,22 @@ impl KeyLog for ExporterKeyLog {
 ///
 /// Always enforces [`WebPkiServerVerifier`] certificate chain, hostname/SAN, and
 /// validity-period verification. No skip-verify or dangerous-verifier bypass exists.
+///
+/// ## Security Notes
+/// - When paired with [`crate::p0_tls_crypto::p0_crypto_provider`], only **Ed25519**
+///   and **ECDSA-P256-SHA256** certificate chains are supported (RSA and P-384 are
+///   intentionally excluded; see [`crate::p0_tls_crypto`] module docs).
+/// - [`P0NetEndpoint`] ratchets wall-clock time monotonically from a configurable
+///   floor ([`DEFAULT_P0_MIN_UNIX_SECS`]) to resist host clock rollback, but KMS
+///   and coordinator attestation protocols (`CK13`, `KM04`) **must not** rely on
+///   X.509 validity timestamps alone (always bind fresh server nonces + hardware
+///   attestation reports).
+/// - **mTLS timing caveat:** In `rustls`, client `may_send_application_data` can
+///   become `true` right after the client finishes sending its `Certificate` /
+///   `CertificateVerify` / `Finished` flight, before the server has verified it.
+///   Callers using [`Self::with_client_auth`] should confirm server acceptance via
+///   an authenticated server response alongside [`P0NetEndpoint::is_handshake_complete`]
+///   and [`P0NetEndpoint::export_keying_material`].
 #[derive(Clone, Debug)]
 pub struct P0TlsConfig {
     client_config: ClientConfig,
@@ -1106,34 +1153,40 @@ struct TlsSession {
     outgoing_tls: Vec<u8>,
     plaintext_rx: VecDeque<u8>,
     plaintext_tx: VecDeque<u8>,
+    tls_scratch: Zeroizing<Vec<u8>>,
     tcp_established: bool,
     handshake_complete: bool,
     peer_close_notify: bool,
     sent_close_notify: bool,
     pending_close_notify: bool,
     close_requested: bool,
+    tcp_close_issued: bool,
     tls_closed: bool,
     terminal_error: Option<P0NetError>,
     /// Lazy-stamped on the first `poll(now_ns, _)` so unpolled setup time never expires early.
     connect_started_ns: Option<u64>,
     handshake_started_ns: Option<u64>,
-    /// Progress-based TX stall detector; cleared whenever nothing is in flight.
+    close_started_ns: Option<u64>,
+    /// Cumulative bytes queued into `smoltcp`'s TCP send buffer.
+    tx_bytes_queued_to_tcp: u64,
+    /// Progress-based TX stall detector keyed off cumulative ACKed bytes.
     tx_stall_since_ns: Option<u64>,
-    last_tx_pending_bytes: usize,
+    last_tx_bytes_acked: u64,
 }
 
 impl Zeroize for TlsSession {
     fn zeroize(&mut self) {
         self.incoming_tls.zeroize();
         self.outgoing_tls.zeroize();
-        for b in &mut self.plaintext_rx {
-            *b = 0;
-        }
+        let (s1, s2) = self.plaintext_rx.as_mut_slices();
+        s1.zeroize();
+        s2.zeroize();
         self.plaintext_rx.clear();
-        for b in &mut self.plaintext_tx {
-            *b = 0;
-        }
+        let (t1, t2) = self.plaintext_tx.as_mut_slices();
+        t1.zeroize();
+        t2.zeroize();
         self.plaintext_tx.clear();
+        self.tls_scratch.zeroize();
         self.exporter_secret.clear();
     }
 }
@@ -1169,6 +1222,13 @@ impl TlsSession {
     }
 }
 
+fn ensure_scratch(buf: &mut Vec<u8>, min_len: usize) -> &mut [u8] {
+    if buf.len() < min_len {
+        buf.resize(min_len, 0);
+    }
+    &mut buf[..min_len]
+}
+
 // ============================================================================
 // P0NetEndpoint
 // ============================================================================
@@ -1188,6 +1248,64 @@ fn derive_smoltcp_seed(seed: &[u8; 32]) -> u64 {
     u64::from_le_bytes(out)
 }
 
+fn drain_deque_into(deque: &mut VecDeque<u8>, dst: &mut [u8]) -> usize {
+    let n = dst.len().min(deque.len());
+    if n == 0 {
+        return 0;
+    }
+    let (s1, s2) = deque.as_slices();
+    let first = n.min(s1.len());
+    dst[..first].copy_from_slice(&s1[..first]);
+    if first < n {
+        dst[first..n].copy_from_slice(&s2[..n - first]);
+    }
+    let (m1, m2) = deque.as_mut_slices();
+    let z1 = n.min(m1.len());
+    m1[..z1].zeroize();
+    if z1 < n {
+        m2[..n - z1].zeroize();
+    }
+    deque.drain(..n);
+    n
+}
+
+fn copy_deque_prefix_to_vec(deque: &mut VecDeque<u8>, out: &mut Vec<u8>, max_len: usize) {
+    let n = max_len.min(deque.len());
+    out.clear();
+    if n == 0 {
+        return;
+    }
+    out.reserve(n);
+    let (s1, s2) = deque.as_slices();
+    let first = n.min(s1.len());
+    out.extend_from_slice(&s1[..first]);
+    if first < n {
+        out.extend_from_slice(&s2[..n - first]);
+    }
+    let (m1, m2) = deque.as_mut_slices();
+    let z1 = n.min(m1.len());
+    m1[..z1].zeroize();
+    if z1 < n {
+        m2[..n - z1].zeroize();
+    }
+    deque.drain(..n);
+}
+
+fn restore_deque_prefix(deque: &mut VecDeque<u8>, prefix: &[u8]) {
+    if prefix.is_empty() {
+        return;
+    }
+    let mut restored = VecDeque::with_capacity(prefix.len().saturating_add(deque.len()));
+    restored.extend(prefix);
+    let (s1, s2) = deque.as_slices();
+    restored.extend(s1);
+    restored.extend(s2);
+    let (m1, m2) = deque.as_mut_slices();
+    m1.zeroize();
+    m2.zeroize();
+    *deque = restored;
+}
+
 /// Partition 0's own TCP/IP + `#![no_std]` `rustls` TLS 1.3 client endpoint.
 pub struct P0NetEndpoint<T: P0NetTransport> {
     config: P0NetConfig,
@@ -1199,7 +1317,7 @@ pub struct P0NetEndpoint<T: P0NetTransport> {
     next_session_id: u64,
     next_ephemeral_port: u16,
     last_now_ns: u64,
-    last_unix_secs: Option<u64>,
+    high_water_unix_secs: u64,
     stats: P0NetStats,
 }
 
@@ -1207,10 +1325,15 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
     /// Constructs a new Partition 0 TCP/IP + TLS 1.3 endpoint.
     ///
     /// Validates `config`, mixes its mandatory non-zero `random_seed` into the
-    /// Partition 0 TLS DRBG, and configures a `smoltcp` `Medium::Ethernet` interface.
-    pub fn new(config: P0NetConfig, transport: T) -> Result<Self, P0NetError> {
+    /// Partition 0 TLS DRBG, **immediately zeroizes** the seed copy stored in
+    /// `config`, randomizes the starting ephemeral port offset via the DRBG,
+    /// and configures a `smoltcp` `Medium::Ethernet` interface.
+    pub fn new(mut config: P0NetConfig, transport: T) -> Result<Self, P0NetError> {
         config.validate()?;
         seed_global_bytes(&config.random_seed).map_err(|_| P0NetError::ZeroRandomSeed)?;
+        let smoltcp_seed = derive_smoltcp_seed(&config.random_seed);
+        // Zeroize the seed immediately so no long-lived copy remains in `P0NetEndpoint`.
+        config.random_seed.zeroize();
 
         let mut device = SmoltTransportDevice::new(
             config.mtu,
@@ -1220,7 +1343,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         let mut iface_cfg =
             IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(config.local_mac)));
-        iface_cfg.random_seed = derive_smoltcp_seed(&config.random_seed);
+        iface_cfg.random_seed = smoltcp_seed;
 
         let mut iface = Interface::new(iface_cfg, &mut device, Instant::from_micros(0));
         iface.update_ip_addrs(|addrs| {
@@ -1237,7 +1360,18 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         let mut sessions = Vec::with_capacity(max_sessions);
         sessions.resize_with(max_sessions, || None);
 
-        let next_ephemeral_port = config.ephemeral_port_start;
+        let port_span = (config.ephemeral_port_end - config.ephemeral_port_start) as u32 + 1;
+        let mut rand_port_bytes = [0u8; 4];
+        let next_ephemeral_port =
+            if port_span > 1 && P0_SECURE_RANDOM.fill(&mut rand_port_bytes).is_ok() {
+                let offset = (u32::from_le_bytes(rand_port_bytes) % port_span) as u16;
+                rand_port_bytes.zeroize();
+                config.ephemeral_port_start.saturating_add(offset)
+            } else {
+                config.ephemeral_port_start
+            };
+
+        let high_water_unix_secs = config.min_unix_secs;
 
         Ok(Self {
             config,
@@ -1249,7 +1383,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             next_session_id: 1,
             next_ephemeral_port,
             last_now_ns: 0,
-            last_unix_secs: None,
+            high_water_unix_secs,
             stats: P0NetStats::default(),
         })
     }
@@ -1272,6 +1406,11 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
     /// Returns cumulative endpoint counters.
     pub fn stats(&self) -> P0NetStats {
         self.stats
+    }
+
+    /// Returns the monotonic wall-clock high-water mark in Unix epoch seconds.
+    pub fn high_water_unix_secs(&self) -> u64 {
+        self.high_water_unix_secs
     }
 
     /// Returns the number of currently occupied session slots.
@@ -1318,9 +1457,11 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
     /// Opens a new non-blocking TCP + TLS 1.3 client session.
     ///
-    /// `now_unix_secs` sets the caller-injected wall clock used for X.509
-    /// `notBefore`/`notAfter` certificate checks. Call [`Self::poll`] to drive
-    /// the TCP handshake, TLS 1.3 handshake, and application data transfer.
+    /// `now_unix_secs` advances the endpoint's monotonic wall-clock high-water
+    /// mark (never rolling backward below `min_unix_secs` or any previously
+    /// observed timestamp) for X.509 `notBefore`/`notAfter` certificate checks.
+    /// Call [`Self::poll`] to drive the TCP handshake, TLS 1.3 handshake, and
+    /// application data transfer.
     pub fn connect_tls(
         &mut self,
         server_name: &str,
@@ -1339,8 +1480,10 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         let slot_idx = self.alloc_slot_index()?;
         let local_port = self.alloc_ephemeral_port()?;
 
-        tls_config.time_provider.set_unix_secs(now_unix_secs);
-        self.last_unix_secs = Some(now_unix_secs);
+        self.high_water_unix_secs = self.high_water_unix_secs.max(now_unix_secs);
+        tls_config
+            .time_provider
+            .set_unix_secs(self.high_water_unix_secs);
 
         // Clone per session so each session gets its own isolated EXPORTER_SECRET slot.
         let exporter_secret = Arc::new(ExporterSecretSlot::new());
@@ -1354,7 +1497,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         let tx_buf = TcpSocketBuffer::new(vec![0u8; self.config.tcp_tx_buf_bytes]);
         let mut socket = TcpSocket::new(rx_buf, tx_buf);
         // Disable smoltcp's receive-inactivity timeout so healthy idle TLS sessions stay alive;
-        // we enforce connect, handshake, and TX-stall deadlines explicitly in `poll`.
+        // we enforce connect, handshake, close, and cumulative-ACK TX-stall deadlines explicitly.
         socket.set_timeout(None);
 
         let remote = IpEndpoint::new(
@@ -1380,18 +1523,22 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             outgoing_tls: Vec::new(),
             plaintext_rx: VecDeque::new(),
             plaintext_tx: VecDeque::new(),
+            tls_scratch: Zeroizing::new(Vec::new()),
             tcp_established: false,
             handshake_complete: false,
             peer_close_notify: false,
             sent_close_notify: false,
             pending_close_notify: false,
             close_requested: false,
+            tcp_close_issued: false,
             tls_closed: false,
             terminal_error: None,
             connect_started_ns: None,
             handshake_started_ns: None,
+            close_started_ns: None,
+            tx_bytes_queued_to_tcp: 0,
             tx_stall_since_ns: None,
-            last_tx_pending_bytes: 0,
+            last_tx_bytes_acked: 0,
         };
 
         self.sessions[slot_idx] = Some(session);
@@ -1408,7 +1555,8 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
     ) -> Result<P0NetPollOutcome, P0NetError> {
         let now_ns = now_ns.max(self.last_now_ns);
         self.last_now_ns = now_ns;
-        self.last_unix_secs = Some(now_unix_secs);
+        self.high_water_unix_secs = self.high_water_unix_secs.max(now_unix_secs);
+        let clamped_unix_secs = self.high_water_unix_secs;
         let instant = ns_to_instant(now_ns);
 
         let mut outcome = P0NetPollOutcome::default();
@@ -1442,7 +1590,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             if self.sessions[idx].is_none() {
                 continue;
             }
-            let (io_dirty, session_delay) = self.drive_session(idx, now_ns, now_unix_secs);
+            let (io_dirty, session_delay) = self.drive_session(idx, now_ns, clamped_unix_secs);
             any_socket_io |= io_dirty;
             if let Some(d) = session_delay {
                 next_delay_ns = Some(next_delay_ns.map_or(d, |cur| cur.min(d)));
@@ -1481,11 +1629,28 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         Ok(sent)
     }
 
+    fn flush_outgoing_tls(session: &mut TlsSession, socket: &mut TcpSocket) -> bool {
+        if session.outgoing_tls.is_empty() || !socket.can_send() {
+            return false;
+        }
+        if let Ok(sent) = socket.send_slice(&session.outgoing_tls) {
+            if sent > 0 {
+                session.tx_bytes_queued_to_tcp =
+                    session.tx_bytes_queued_to_tcp.saturating_add(sent as u64);
+                // Zeroize bytes leaving the TLS buffer.
+                session.outgoing_tls[..sent].zeroize();
+                session.outgoing_tls.drain(..sent);
+                return true;
+            }
+        }
+        false
+    }
+
     fn drive_session(
         &mut self,
         idx: usize,
         now_ns: u64,
-        now_unix_secs: u64,
+        clamped_unix_secs: u64,
     ) -> (bool, Option<u64>) {
         let cfg_tls_in = self.config.tls_in_buf_bytes;
         let cfg_tls_out = self.config.tls_out_buf_bytes;
@@ -1504,7 +1669,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             return (false, None);
         }
 
-        session.time_provider.set_unix_secs(now_unix_secs);
+        session.time_provider.set_unix_secs(clamped_unix_secs);
         let socket = self.sockets.get_mut::<TcpSocket>(session.socket_handle);
 
         // Stamp lazy connect deadline on first poll.
@@ -1553,15 +1718,8 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         }
 
         // Flush any already-encoded TLS ciphertext into TCP socket.
-        if !session.outgoing_tls.is_empty() && socket.can_send() {
-            if let Ok(sent) = socket.send_slice(&session.outgoing_tls) {
-                if sent > 0 {
-                    // Zeroize bytes leaving the TLS buffer.
-                    session.outgoing_tls[..sent].zeroize();
-                    session.outgoing_tls.drain(..sent);
-                    io_dirty = true;
-                }
-            }
+        if Self::flush_outgoing_tls(session, socket) {
+            io_dirty = true;
         }
 
         // Read inbound encrypted TLS records from TCP into session.incoming_tls.
@@ -1582,7 +1740,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         // Drive rustls UnbufferedClientConnection state machine.
         let mut newly_completed = false;
         let mut should_abort = false;
-        let mut should_close_tcp = false;
+        let mut pt_chunk = Zeroizing::new(Vec::new());
 
         for _ in 0..MAX_PROCESS_ITERS_PER_POLL {
             let mut total_discard = 0usize;
@@ -1620,17 +1778,16 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                 Ok(ConnectionState::EncodeTlsData(mut enc)) => {
                     let out_avail = cfg_tls_out.saturating_sub(session.outgoing_tls.len());
                     if out_avail == 0 {
-                        // Output buffer full; flush on next poll.
                         keep_going = false;
                     } else {
-                        let mut scratch = Zeroizing::new(vec![0u8; out_avail]);
-                        match enc.encode(&mut scratch) {
+                        let scratch = ensure_scratch(&mut session.tls_scratch, out_avail);
+                        match enc.encode(scratch) {
                             Ok(written) => {
                                 session.outgoing_tls.extend_from_slice(&scratch[..written]);
+                                scratch[..written].zeroize();
                                 keep_going = true;
                             }
                             Err(EncodeError::InsufficientSize(_)) => {
-                                // Retry after TCP drains outgoing_tls.
                                 keep_going = false;
                             }
                             Err(e) => {
@@ -1665,27 +1822,27 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                                 .min(session.plaintext_tx.len())
                                 .min(out_avail.saturating_sub(32));
                             if max_chunk > 0 {
-                                let mut pt_chunk = Zeroizing::new(Vec::with_capacity(max_chunk));
-                                for _ in 0..max_chunk {
-                                    if let Some(b) = session.plaintext_tx.pop_front() {
-                                        pt_chunk.push(b);
-                                    }
-                                }
-                                let mut scratch = Zeroizing::new(vec![0u8; out_avail]);
-                                match write_traffic.encrypt(&pt_chunk, &mut scratch) {
+                                copy_deque_prefix_to_vec(
+                                    &mut session.plaintext_tx,
+                                    &mut pt_chunk,
+                                    max_chunk,
+                                );
+                                let scratch = ensure_scratch(&mut session.tls_scratch, out_avail);
+                                match write_traffic.encrypt(&pt_chunk, scratch) {
                                     Ok(written) => {
                                         session.outgoing_tls.extend_from_slice(&scratch[..written]);
+                                        scratch[..written].zeroize();
                                         io_dirty = true;
                                         keep_going = !session.plaintext_tx.is_empty();
                                     }
                                     Err(_) => {
                                         // Restore plaintext to front if record didn't fit.
-                                        for &b in pt_chunk.iter().rev() {
-                                            session.plaintext_tx.push_front(b);
-                                        }
+                                        restore_deque_prefix(&mut session.plaintext_tx, &pt_chunk);
                                         keep_going = false;
                                     }
                                 }
+                                pt_chunk.zeroize();
+                                pt_chunk.clear();
                             }
                         }
                     }
@@ -1697,16 +1854,13 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                     {
                         let out_avail = cfg_tls_out.saturating_sub(session.outgoing_tls.len());
                         if out_avail >= 64 {
-                            let mut scratch = Zeroizing::new(vec![0u8; out_avail]);
-                            if let Ok(written) = write_traffic.queue_close_notify(&mut scratch) {
+                            let scratch = ensure_scratch(&mut session.tls_scratch, out_avail);
+                            if let Ok(written) = write_traffic.queue_close_notify(scratch) {
                                 session.outgoing_tls.extend_from_slice(&scratch[..written]);
+                                scratch[..written].zeroize();
                                 session.sent_close_notify = true;
                                 session.pending_close_notify = false;
                                 io_dirty = true;
-                                if session.peer_close_notify {
-                                    session.tls_closed = true;
-                                    should_close_tcp = true;
-                                }
                             }
                         }
                     }
@@ -1716,16 +1870,10 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                 }
                 Ok(ConnectionState::PeerClosed) => {
                     session.peer_close_notify = true;
-                    if session.sent_close_notify {
-                        session.tls_closed = true;
-                        should_close_tcp = true;
-                    }
                     keep_going = false;
                 }
                 Ok(ConnectionState::Closed) => {
                     session.peer_close_notify = true;
-                    session.tls_closed = true;
-                    should_close_tcp = true;
                     keep_going = false;
                 }
                 Ok(_) => {
@@ -1744,7 +1892,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                 session.incoming_tls.drain(..discard);
             }
 
-            if should_abort || should_close_tcp || !keep_going {
+            if should_abort || !keep_going {
                 break;
             }
         }
@@ -1759,58 +1907,77 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         }
 
         // Flush any newly encoded TLS bytes into TCP.
-        if !session.outgoing_tls.is_empty() && socket.can_send() {
-            if let Ok(sent) = socket.send_slice(&session.outgoing_tls) {
-                if sent > 0 {
-                    session.outgoing_tls[..sent].zeroize();
-                    session.outgoing_tls.drain(..sent);
-                    io_dirty = true;
-                }
-            }
-        }
-
-        if should_close_tcp && session.outgoing_tls.is_empty() {
-            socket.close();
+        if Self::flush_outgoing_tls(session, socket) {
             io_dirty = true;
         }
 
-        // Check for abrupt TCP close / RST without TLS close_notify.
+        // Issue TCP FIN only after all plaintext, outgoing TLS bytes, and rustls
+        // sendable_tls (including close_notify) have been flushed into TCP.
+        if session.sent_close_notify
+            && session.plaintext_tx.is_empty()
+            && session.outgoing_tls.is_empty()
+            && !session.conn.wants_write()
+            && !session.tcp_close_issued
+        {
+            socket.close();
+            session.tcp_close_issued = true;
+            io_dirty = true;
+        }
+
         let sock_state_after = socket.state();
-        if session.terminal_error.is_none() && !session.tls_closed {
-            let tcp_done_recv = !socket.may_recv() && socket.recv_queue() == 0;
-            if sock_state_after == tcp::State::Closed && !session.handshake_complete {
-                session.fail(P0NetError::PeerReset);
-                self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
-                return (io_dirty, None);
-            }
-            if tcp_done_recv
-                && session.incoming_tls.is_empty()
-                && !session.peer_close_notify
-                && session.handshake_complete
-                && session.plaintext_rx.is_empty()
-            {
+        let tcp_done_recv = !socket.may_recv() && socket.recv_queue() == 0;
+
+        // Check for abrupt TCP close / RST without TLS close_notify — regardless of
+        // whether partial TLS record bytes remain buffered in `incoming_tls`.
+        if session.terminal_error.is_none() && !session.tls_closed && !session.peer_close_notify {
+            let truncated =
+                tcp_done_recv && (!session.handshake_complete || session.plaintext_rx.is_empty());
+            if truncated {
+                socket.abort();
                 session.fail(P0NetError::PeerClosedWithoutCloseNotify);
                 self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
-                return (io_dirty, None);
+                return (true, None);
             }
         }
 
-        // Progress-based TX stall timeout (only when bytes are queued/in-flight).
-        let pending_tx = socket
-            .send_queue()
-            .saturating_add(session.outgoing_tls.len());
-        if pending_tx > 0 && !session.tls_closed {
+        // Transition to `Closed` only once both TLS close_notify directions have
+        // completed AND TCP has completely drained all queued outbound bytes.
+        if session.terminal_error.is_none()
+            && session.sent_close_notify
+            && session.peer_close_notify
+            && session.tcp_close_issued
+            && session.plaintext_tx.is_empty()
+            && session.outgoing_tls.is_empty()
+            && !session.conn.wants_write()
+            && socket.send_queue() == 0
+            && matches!(sock_state_after, tcp::State::Closed | tcp::State::TimeWait)
+        {
+            session.tls_closed = true;
+            session.tx_stall_since_ns = None;
+            session.close_started_ns = None;
+            return (io_dirty, None);
+        }
+
+        // Progress-based TX stall timeout keyed off cumulative ACKed bytes so
+        // continuous full-pipeline uploads never falsely time out while stalled
+        // peers deterministically fail at `stall_timeout`.
+        let tx_bytes_acked = session
+            .tx_bytes_queued_to_tcp
+            .saturating_sub(socket.send_queue() as u64);
+        let has_pending_tx = socket.send_queue() > 0 || !session.outgoing_tls.is_empty();
+        if has_pending_tx && !session.tls_closed {
             match session.tx_stall_since_ns {
                 None => {
                     session.tx_stall_since_ns = Some(now_ns);
-                    session.last_tx_pending_bytes = pending_tx;
+                    session.last_tx_bytes_acked = tx_bytes_acked;
                     next_delay_ns =
                         Some(next_delay_ns.map_or(stall_timeout, |d| d.min(stall_timeout)));
                 }
                 Some(since) => {
-                    if pending_tx < session.last_tx_pending_bytes {
+                    if tx_bytes_acked > session.last_tx_bytes_acked {
                         session.tx_stall_since_ns = Some(now_ns);
-                        session.last_tx_pending_bytes = pending_tx;
+                        session.last_tx_bytes_acked = tx_bytes_acked;
+                        session.close_started_ns = session.close_started_ns.map(|_| now_ns);
                         next_delay_ns =
                             Some(next_delay_ns.map_or(stall_timeout, |d| d.min(stall_timeout)));
                     } else {
@@ -1829,13 +1996,32 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             }
         } else {
             session.tx_stall_since_ns = None;
-            session.last_tx_pending_bytes = 0;
+            session.last_tx_bytes_acked = tx_bytes_acked;
+        }
+
+        // Bounded close timeout so a silent peer during close_notify/FIN wait
+        // cannot pin a session slot indefinitely.
+        if session.close_requested && session.plaintext_tx.is_empty() && !session.tls_closed {
+            let close_start = *session.close_started_ns.get_or_insert(now_ns);
+            let elapsed = now_ns.saturating_sub(close_start);
+            if elapsed >= stall_timeout {
+                socket.abort();
+                session.fail(P0NetError::TcpTimeout);
+                self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
+                return (true, None);
+            }
+            let rem = stall_timeout - elapsed;
+            next_delay_ns = Some(next_delay_ns.map_or(rem, |d| d.min(rem)));
         }
 
         (io_dirty, next_delay_ns)
     }
 
     /// Returns `true` if the TLS 1.3 handshake for `session_id` has completed.
+    ///
+    /// Note: in mTLS (`P0TlsConfig::with_client_auth`), `rustls` may mark this
+    /// `true` right after sending the client's `Finished` flight before the
+    /// server finishes verifying the client certificate.
     pub fn is_handshake_complete(&self, session_id: P0SessionId) -> Result<bool, P0NetError> {
         let idx = self.find_session_idx(session_id)?;
         let session = self.sessions[idx]
@@ -1914,13 +2100,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             .ok_or(P0NetError::SessionNotFound)?;
 
         if !session.plaintext_rx.is_empty() {
-            let n = out.len().min(session.plaintext_rx.len());
-            for dst in &mut out[..n] {
-                if let Some(mut b) = session.plaintext_rx.pop_front() {
-                    *dst = b;
-                    b.zeroize();
-                }
-            }
+            let n = drain_deque_into(&mut session.plaintext_rx, out);
             self.stats.plaintext_bytes_rx = self.stats.plaintext_bytes_rx.saturating_add(n as u64);
             return Ok(n);
         }
@@ -1979,9 +2159,10 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             .map_err(P0NetError::InvalidExporterArgs)
     }
 
-    /// Requests graceful shutdown of `session_id` (queues TLS `close_notify` when
-    /// established) or immediately aborts and reclaims the slot if handshaking,
-    /// already closed, or failed.
+    /// Requests graceful shutdown of `session_id` (drains queued plaintext,
+    /// emits TLS `close_notify`, and waits for TCP drain before transitioning
+    /// to [`P0SessionState::Closed`]), or immediately aborts and reclaims the
+    /// slot if handshaking, already closed, or failed.
     pub fn close(&mut self, session_id: P0SessionId) -> Result<(), P0NetError> {
         let idx = self.find_session_idx(session_id)?;
         let reclaim_now = {

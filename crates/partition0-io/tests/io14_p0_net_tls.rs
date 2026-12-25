@@ -4,13 +4,17 @@
 //!   connected to `P0NetEndpoint` (`smoltcp` `Medium::Ethernet` + `UnbufferedClientConnection`).
 //! - Full TLS 1.3 handshake + 64 KiB bidirectional encrypted round-trip across all 4 matrix
 //!   combinations (AES-256-GCM-SHA384 / AES-128-GCM-SHA256 x X25519 / P-256 x Ed25519 / P-256).
-//! - RFC 8446 §7.5 `export_keying_material` parity, label/context/session separation, and
-//!   fail-closed pre-handshake rejection.
+//! - RustCrypto cross-check for RFC 8446 §7.5 `export_keying_material`, RFC 8448 §3
+//!   HKDF-Expand-Label KAT, label/context/session separation, and fail-closed pre-handshake check.
+//! - NIST SP 800-38D AES-128-GCM and AES-256-GCM KATs + wrong-AAD / wrong-seq / flipped-tag checks.
 //! - Fail-closed negatives: untrusted CA, wrong hostname/SAN, expired cert, not-yet-valid cert,
-//!   unset clock, corrupted TLS record/AEAD tag, peer TCP reset, premature close without
-//!   `close_notify`, blackhole TCP/TLS timeouts with slot reclamation, session cap exhaustion,
-//!   unseeded/zero RNG, `Debug` redaction, `P0KeyProvider` PKCS#8/SEC1 loading, healthy idle
-//!   session survival, clean bidirectional shutdown, and `UpstreamNetDemux`.
+//!   forged cert / forged CertificateVerify, non-canonical Ed25519, low-order X25519, invalid P-256,
+//!   unset clock, clock rollback floor, corrupted TLS record/AEAD tag, peer TCP reset, premature
+//!   close/RST with partial TLS record buffered, continuous > 35 s upload vs stalled-peer timeout,
+//!   tail-draining `close()` + silent-peer close timeout, blackhole/handshake timeouts with slot
+//!   reclamation, session cap exhaustion, unseeded/zero RNG, `Debug` redaction, PKCS#8 trailing bytes
+//!   and wrong curve OID, compressed P-256 SPKI rejection, ALPN, clean EOF vs `WouldBlock`,
+//!   and `UpstreamNetDemux`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,13 +23,15 @@ use ed25519_dalek::{Signer as _, SigningKey as Ed25519DalekSigningKey};
 use hkdf::Hkdf;
 use p256::ecdsa::SigningKey as P256EcdsaSigningKey;
 use partition0_io::{
-    build_arp_reply_frame, build_arp_request_frame, p0_crypto_provider, seed_global_bytes,
-    ArpPacket, DemuxDestination, DemuxDropReason, Ed25519SigningKey, EntropySource, EthernetHdr,
-    ExporterKeyLog, ExporterSecretSlot, IdentityError, P0NetConfig, P0NetEndpoint, P0NetError,
-    P0NetTransport, P0SecureRandom, P0SessionId, P0SessionState, P0TimeProvider, P0TlsConfig,
-    P256SigningKey, PortRange, UpstreamNetDemux, ARP_FRAME_LEN, ARP_OP_REPLY, BROADCAST_MAC,
-    ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, KX_SECP256R1, KX_X25519, P0_KEY_PROVIDER,
-    P0_SECURE_RANDOM, SUPPORTED_SIG_ALGS, TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    build_arp_reply_frame, build_arp_request_frame, hkdf_expand_label_rfc8446, p0_crypto_provider,
+    seed_global_bytes, ArpPacket, DemuxDestination, DemuxDropReason, Ed25519SigningKey,
+    EntropySource, EthernetHdr, ExporterKeyLog, ExporterSecretSlot, IdentityError, P0NetConfig,
+    P0NetEndpoint, P0NetError, P0NetTransport, P0SecureRandom, P0SessionId, P0SessionState,
+    P0TimeProvider, P0TlsConfig, P256SigningKey, PortRange, Tls13HashSuite, UpstreamNetDemux,
+    ARP_FRAME_LEN, ARP_OP_REPLY, BROADCAST_MAC, DEFAULT_P0_EPHEMERAL_PORT_START,
+    DEFAULT_P0_MIN_UNIX_SECS, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, KX_SECP256R1, KX_X25519,
+    P0_KEY_PROVIDER, P0_SECURE_RANDOM, SUPPORTED_SIG_ALGS, TLS13_AES_128_GCM_SHA256,
+    TLS13_AES_256_GCM_SHA384, VERIFY_ECDSA_P256_SHA256, VERIFY_ED25519,
 };
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{
@@ -1396,7 +1402,7 @@ fn detects_peer_reset_and_truncation_without_close_notify() {
     );
     assert_eq!(
         ep1.session_state(s1).unwrap(),
-        P0SessionState::Failed(P0NetError::PeerReset)
+        P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
     );
     ep1.close(s1).unwrap();
     assert_eq!(ep1.active_session_count(), 0);
@@ -1892,4 +1898,989 @@ fn upstream_net_demux_separates_p0_and_agent_frames() {
         shared_demux.demux_frame(&shared_arp_reply),
         DemuxDestination::BothArp
     );
+}
+
+// ============================================================================
+// Fable review #8061791827 regression tests, KATs, and crypto negatives
+// ============================================================================
+
+#[test]
+fn continuous_upload_over_35s_never_times_out() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(201)),
+        TestKey::ed25519(make_seed(202)),
+        "SkyuOS CA",
+        &["storage.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    // Use the default 30 s tcp_stall_timeout_ns.
+    let cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(200)).unwrap();
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 200);
+    let mut ep = new_endpoint(200, Some(cfg));
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+
+    let sid = ep
+        .connect_tls(
+            "storage.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Stream 1 KiB every 100 ms for 36 seconds (> 30 s tcp_stall_timeout_ns),
+    // keeping outbound traffic continuously active while the server ACKs steadily.
+    let chunk = vec![0x5au8; 1024];
+    let mut total_sent = 0usize;
+    let start_ns = now_ns;
+    for step in 0..360u64 {
+        let _ = step;
+        let wrote = ep.write_plaintext(sid, &chunk).unwrap();
+        total_sent += wrote;
+
+        // Advance 100 ms in 20 ms ticks, pumping frames in both directions.
+        for _ in 0..5 {
+            now_ns += 20_000_000;
+            ep.poll(now_ns, NOW_UNIX_VALID).unwrap();
+            while let Some(f) = ep.transport_mut().tx_to_server.pop_front() {
+                srv.device.rx.push_back(f);
+            }
+            srv.poll(now_ns);
+            while let Some(f) = srv.device.tx.pop_front() {
+                ep.transport_mut().rx_from_server.push_back(f);
+            }
+        }
+        assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Established);
+    }
+    assert!(now_ns - start_ns >= 35_000_000_000);
+    // Final drain to verify all bytes arrived intact.
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        20,
+        &mut fault,
+    );
+    assert_eq!(srv.rx_plaintext.len(), total_sent);
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Established);
+}
+
+#[test]
+fn stalled_peer_times_out_at_30s() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(211)),
+        TestKey::ed25519(make_seed(212)),
+        "SkyuOS CA",
+        &["storage.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(210)).unwrap();
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 210);
+    let mut ep = new_endpoint(210, Some(cfg));
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+
+    let sid = ep
+        .connect_tls(
+            "storage.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let mut no_fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut no_fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Write data while dropping all server ACKs (blackhole).
+    let payload = vec![0xa5u8; 4096];
+    assert_eq!(ep.write_plaintext(sid, &payload).unwrap(), payload.len());
+    let mut blackhole = WireFault::Blackhole;
+    ep.poll(now_ns, NOW_UNIX_VALID).unwrap();
+    ep.transport_mut().tx_to_server.clear();
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Established);
+
+    // At 29.5 s the session must still be open.
+    now_ns += 29_500_000_000;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        1,
+        &mut blackhole,
+    );
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Established);
+
+    // At >= 30.0 s without ACK progress, the session fails with TcpTimeout.
+    now_ns += 600_000_000;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        1,
+        &mut blackhole,
+    );
+    assert_eq!(
+        ep.session_state(sid).unwrap(),
+        P0SessionState::Failed(P0NetError::TcpTimeout)
+    );
+    ep.close(sid).unwrap();
+    assert_eq!(ep.active_session_count(), 0);
+}
+
+#[test]
+fn close_drains_64k_tail_data_and_close_notify_before_closed() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(221)),
+        TestKey::ed25519(make_seed(222)),
+        "SkyuOS CA",
+        &["storage.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 220);
+    let mut ep = new_endpoint(220, None);
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+
+    let sid = ep
+        .connect_tls(
+            "storage.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+
+    let mut now_ns = 0u64;
+    let mut no_fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut no_fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Server sends close_notify first (half-close).
+    srv.queue_close_notify = true;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        10,
+        &mut no_fault,
+    );
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::PeerClosing);
+
+    // Client writes full 65,536-byte tail payload and immediately calls close().
+    let tail: Vec<u8> = (0..65_536usize)
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    assert_eq!(ep.write_plaintext(sid, &tail).unwrap(), tail.len());
+    ep.close(sid).unwrap();
+
+    // Poll while withholding ACKs: MUST NOT prematurely report Closed!
+    let mut blackhole = WireFault::Blackhole;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        10,
+        &mut blackhole,
+    );
+    assert_ne!(ep.session_state(sid).unwrap(), P0SessionState::Closed);
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::PeerClosing);
+
+    // Now resume normal forwarding (allowing time for smoltcp's TCP RTO after dropped packets);
+    // server must receive all 65,536 bytes AND close_notify.
+    for _ in 0..160 {
+        now_ns += 25_000_000;
+        ep.poll(now_ns, NOW_UNIX_VALID).unwrap();
+        while let Some(f) = ep.transport_mut().tx_to_server.pop_front() {
+            srv.device.rx.push_back(f);
+        }
+        srv.poll(now_ns);
+        while let Some(f) = srv.device.tx.pop_front() {
+            ep.transport_mut().rx_from_server.push_back(f);
+        }
+        if ep.session_state(sid).unwrap() == P0SessionState::Closed && srv.peer_closed {
+            break;
+        }
+    }
+    assert_eq!(srv.rx_plaintext.len(), tail.len());
+    assert!(srv.rx_plaintext == tail, "server tail payload mismatch");
+    assert!(srv.peer_closed);
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Closed);
+    ep.close(sid).unwrap();
+    assert_eq!(ep.active_session_count(), 0);
+}
+
+#[test]
+fn silent_peer_close_timeout_reclaims_slot() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(226)),
+        TestKey::ed25519(make_seed(227)),
+        "SkyuOS CA",
+        &["storage.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(225))
+        .unwrap()
+        .with_max_sessions(1)
+        .unwrap()
+        .with_timeouts(1_000_000_000, 1_000_000_000, 1_000_000_000)
+        .unwrap();
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 225);
+    let mut ep = new_endpoint(225, Some(cfg));
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+
+    let sid = ep
+        .connect_tls(
+            "storage.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut no_fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut no_fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    ep.close(sid).unwrap();
+    let mut blackhole = WireFault::Blackhole;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        5,
+        &mut blackhole,
+    );
+    now_ns += 1_500_000_000;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        2,
+        &mut blackhole,
+    );
+    assert_eq!(
+        ep.session_state(sid).unwrap(),
+        P0SessionState::Failed(P0NetError::TcpTimeout)
+    );
+    ep.close(sid).unwrap();
+    assert_eq!(ep.active_session_count(), 0);
+}
+
+fn send_raw_server_bytes_and_close(
+    srv: &mut TlsTestServer,
+    ep: &mut P0NetEndpoint<LoopbackTransport>,
+    now_ns: &mut u64,
+    bytes: &[u8],
+    abort_rst: bool,
+) {
+    let sock = srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle);
+    sock.send_slice(bytes).unwrap();
+    if abort_rst {
+        // Flush partial bytes first, then send RST.
+        let instant = Instant::from_micros((*now_ns / 1_000) as i64);
+        let _ = srv.iface.poll(instant, &mut srv.device, &mut srv.sockets);
+        while let Some(f) = srv.device.tx.pop_front() {
+            ep.transport_mut().rx_from_server.push_back(f);
+        }
+        *now_ns += 5_000_000;
+        ep.poll(*now_ns, NOW_UNIX_VALID).unwrap();
+        let sock = srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle);
+        sock.abort();
+    } else {
+        sock.close();
+    }
+    let instant = Instant::from_micros((*now_ns / 1_000) as i64);
+    let _ = srv.iface.poll(instant, &mut srv.device, &mut srv.sockets);
+    while let Some(f) = srv.device.tx.pop_front() {
+        ep.transport_mut().rx_from_server.push_back(f);
+    }
+    for _ in 0..4 {
+        *now_ns += 5_000_000;
+        ep.poll(*now_ns, NOW_UNIX_VALID).unwrap();
+        while let Some(f) = ep.transport_mut().tx_to_server.pop_front() {
+            srv.device.rx.push_back(f);
+        }
+        let instant = Instant::from_micros((*now_ns / 1_000) as i64);
+        let _ = srv.iface.poll(instant, &mut srv.device, &mut srv.sockets);
+        while let Some(f) = srv.device.tx.pop_front() {
+            ep.transport_mut().rx_from_server.push_back(f);
+        }
+    }
+}
+
+#[test]
+fn truncation_with_partial_tls_record_fails_immediately() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(231)),
+        TestKey::ed25519(make_seed(232)),
+        "SkyuOS CA",
+        &["kms.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+    // Partial TLS ApplicationData record header claiming 100 bytes, only 5 bytes present.
+    let partial_app_record = [0x17, 0x03, 0x03, 0x00, 0x64, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+
+    // 1. Peer FIN mid-record during Established.
+    let mut srv1 = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 230);
+    let mut ep1 = new_endpoint(230, None);
+    let s1 = ep1
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut no_fault = WireFault::None;
+    pump(
+        &mut ep1,
+        &mut srv1,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut no_fault,
+    );
+    assert!(ep1.is_handshake_complete(s1).unwrap());
+    srv1.conn = None; // bypass server rustls so raw partial bytes are sent
+    send_raw_server_bytes_and_close(&mut srv1, &mut ep1, &mut now_ns, &partial_app_record, false);
+    assert_eq!(
+        ep1.session_state(s1).unwrap(),
+        P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
+    );
+    ep1.close(s1).unwrap();
+    assert_eq!(ep1.active_session_count(), 0);
+
+    // 2. Peer RST mid-record during Established.
+    let mut srv2 = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 233);
+    let mut ep2 = new_endpoint(233, None);
+    let s2 = ep2
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    now_ns = 0;
+    pump(
+        &mut ep2,
+        &mut srv2,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut no_fault,
+    );
+    assert!(ep2.is_handshake_complete(s2).unwrap());
+    srv2.conn = None;
+    send_raw_server_bytes_and_close(&mut srv2, &mut ep2, &mut now_ns, &partial_app_record, true);
+    assert_eq!(
+        ep2.session_state(s2).unwrap(),
+        P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
+    );
+    ep2.close(s2).unwrap();
+    assert_eq!(ep2.active_session_count(), 0);
+
+    // 3. Peer FIN mid-handshake with partial handshake record buffered.
+    let mut srv3 = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 236);
+    srv3.hang_tls = true;
+    let mut ep3 = new_endpoint(236, None);
+    let s3 = ep3
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    now_ns = 0;
+    pump(
+        &mut ep3,
+        &mut srv3,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        10,
+        &mut no_fault,
+    );
+    assert_eq!(
+        ep3.session_state(s3).unwrap(),
+        P0SessionState::HandshakeInProgress
+    );
+    let partial_hs_record = [0x16, 0x03, 0x03, 0x00, 0x50, 0x02, 0x00, 0x00, 0x4c, 0x03];
+    send_raw_server_bytes_and_close(&mut srv3, &mut ep3, &mut now_ns, &partial_hs_record, false);
+    assert_eq!(
+        ep3.session_state(s3).unwrap(),
+        P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
+    );
+    ep3.close(s3).unwrap();
+    assert_eq!(ep3.active_session_count(), 0);
+}
+
+#[test]
+fn default_ephemeral_ports_disjoint_from_napt_and_clock_floor_monotonic() {
+    assert_eq!(DEFAULT_P0_EPHEMERAL_PORT_START, 60_001);
+    const {
+        assert!(DEFAULT_P0_EPHEMERAL_PORT_START > 60_000);
+    }
+    assert_eq!(DEFAULT_P0_MIN_UNIX_SECS, 1_735_689_600);
+
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(241)),
+        TestKey::ed25519(make_seed(242)),
+        "SkyuOS CA",
+        &["kms.skyuos.internal"],
+        CERT_NOT_BEFORE, // 2026-01-01
+        CERT_NOT_AFTER,  // 2027-01-01
+    );
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 240);
+    let mut ep = new_endpoint(240, None);
+    assert_eq!(ep.high_water_unix_secs(), DEFAULT_P0_MIN_UNIX_SECS);
+
+    // Advance high-water mark past cert expiration (2027-02-01).
+    let future_unix = 1_801_440_000;
+    ep.poll(0, future_unix).unwrap();
+    assert_eq!(ep.high_water_unix_secs(), future_unix);
+
+    // Attempt to roll clock back to NOW_UNIX_VALID (2026-06-15): MUST clamp to future_unix!
+    let sid = ep
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    assert_eq!(ep.high_water_unix_secs(), future_unix);
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(matches!(
+        ep.session_state(sid).unwrap(),
+        P0SessionState::Failed(P0NetError::TlsError(_))
+    ));
+}
+
+#[test]
+fn pkcs8_rejects_trailing_bytes_and_wrong_curve_and_compressed_p256_spki() {
+    let ed_t = TestKey::ed25519(make_seed(246));
+    let mut ed_trailing = match ed_t.pkcs8_der() {
+        PrivateKeyDer::Pkcs8(d) => d.secret_pkcs8_der().to_vec(),
+        _ => unreachable!(),
+    };
+    // Insert a trailing byte inside the outer SEQUENCE and adjust length.
+    ed_trailing.push(0x00);
+    ed_trailing[1] += 1;
+    assert!(P0_KEY_PROVIDER
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ed_trailing)))
+        .is_err());
+
+    // PKCS#8 EC key advertising secp384r1 (OID 1.3.132.0.34) instead of secp256r1.
+    let p256_t = TestKey::p256(make_seed(247));
+    let scalar = match &p256_t {
+        TestKey::P256(sk) => sk.to_bytes(),
+        _ => unreachable!(),
+    };
+    let ec_priv = der_seq(&[der_integer_u64(1), der_octet_string(&scalar)]);
+    let wrong_curve_pkcs8 = der_seq(&[
+        der_integer_u64(0),
+        der_seq(&[
+            der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+            der_oid(&[0x2b, 0x81, 0x04, 0x00, 0x22]), // secp384r1
+        ]),
+        der_octet_string(&ec_priv),
+    ]);
+    assert!(P0_KEY_PROVIDER
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            wrong_curve_pkcs8
+        )))
+        .is_err());
+
+    // Compressed SEC1 P-256 SPKI key (33 bytes, leading 0x02/0x03) must be rejected.
+    let p256_sk = P256SigningKey::from_secret_bytes(&make_seed(248)).unwrap();
+    let uncompressed = p256_sk.public_key_sec1();
+    let mut compressed = [0u8; 33];
+    compressed[0] = 0x02 | (uncompressed[64] & 1);
+    compressed[1..].copy_from_slice(&uncompressed[1..33]);
+    let msg = b"compressed-spki-test";
+    let sig = p256_t.sign_raw(msg);
+    assert!(VERIFY_ECDSA_P256_SHA256
+        .verify_signature(&compressed, msg, &sig)
+        .is_err());
+}
+
+fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0);
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn nist_sp800_38d_aes128_and_aes256_gcm_kats() {
+    use aes_gcm::aead::inout::InOutBuf;
+    use aes_gcm::aead::{AeadInOut, KeyInit};
+    use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+    use rustls::crypto::cipher::{
+        AeadKey, InboundOpaqueMessage, Iv, OutboundChunks, OutboundPlainMessage,
+    };
+    use rustls::{ContentType, ProtocolVersion, SupportedCipherSuite};
+
+    // NIST SP 800-38D Test Case 4 (AES-128-GCM with AAD).
+    let key128 = hex_to_bytes("feffe9928665731c6d6a8f9467308308");
+    let iv128 = hex_to_bytes("cafebabefacedbaddecaf888");
+    let aad128 = hex_to_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let pt128 = hex_to_bytes(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+         1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+    );
+    let expected_ct128 = hex_to_bytes(
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+         21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+    );
+    let expected_tag128 = hex_to_bytes("5bc94fbc3221a5db94fae95ae7121a47");
+
+    let c128 = Aes128Gcm::new_from_slice(&key128).unwrap();
+    let mut buf128 = pt128.clone();
+    let tag128 = c128
+        .encrypt_inout_detached(
+            &Nonce::try_from(iv128.as_slice()).unwrap(),
+            &aad128,
+            InOutBuf::from(buf128.as_mut_slice()),
+        )
+        .unwrap();
+    assert_eq!(buf128, expected_ct128);
+    assert_eq!(tag128.as_slice(), expected_tag128.as_slice());
+
+    // Wrong AAD must fail decryption.
+    let mut bad_aad = aad128.clone();
+    bad_aad[0] ^= 0x01;
+    let mut dec128 = buf128.clone();
+    assert!(c128
+        .decrypt_inout_detached(
+            &Nonce::try_from(iv128.as_slice()).unwrap(),
+            &bad_aad,
+            InOutBuf::from(dec128.as_mut_slice()),
+            &tag128,
+        )
+        .is_err());
+
+    // NIST SP 800-38D Test Case 16 (AES-256-GCM with AAD).
+    let key256 = hex_to_bytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+    let iv256 = hex_to_bytes("cafebabefacedbaddecaf888");
+    let aad256 = hex_to_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let pt256 = pt128.clone();
+    let expected_ct256 = hex_to_bytes(
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+         8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+    );
+    let expected_tag256 = hex_to_bytes("76fc6ece0f4e1768cddf8853bb2d551b");
+
+    let c256 = Aes256Gcm::new_from_slice(&key256).unwrap();
+    let mut buf256 = pt256.clone();
+    let tag256 = c256
+        .encrypt_inout_detached(
+            &Nonce::try_from(iv256.as_slice()).unwrap(),
+            &aad256,
+            InOutBuf::from(buf256.as_mut_slice()),
+        )
+        .unwrap();
+    assert_eq!(buf256, expected_ct256);
+    assert_eq!(tag256.as_slice(), expected_tag256.as_slice());
+
+    // Exercise rustls MessageEncrypter / MessageDecrypter wrong-seq & flipped-tag rejection.
+    let SupportedCipherSuite::Tls13(suite) = TLS13_AES_256_GCM_SHA384;
+    let k_arr: [u8; 32] = key256.try_into().unwrap();
+    let iv_arr: [u8; 12] = iv256.try_into().unwrap();
+    let mut enc = suite
+        .aead_alg
+        .encrypter(AeadKey::from(k_arr), Iv::from(iv_arr));
+    let mut dec = suite
+        .aead_alg
+        .decrypter(AeadKey::from(k_arr), Iv::from(iv_arr));
+    let opaque = enc
+        .encrypt(
+            OutboundPlainMessage {
+                typ: ContentType::ApplicationData,
+                version: ProtocolVersion::TLSv1_2,
+                payload: OutboundChunks::Single(b"hello-tls13-kat"),
+            },
+            7,
+        )
+        .unwrap();
+    let mut raw_wrong_seq = opaque.payload.as_ref().to_vec();
+    assert!(dec
+        .decrypt(
+            InboundOpaqueMessage::new(opaque.typ, opaque.version, &mut raw_wrong_seq),
+            8,
+        )
+        .is_err());
+
+    let mut raw_flipped_tag = opaque.payload.as_ref().to_vec();
+    *raw_flipped_tag.last_mut().unwrap() ^= 0x80;
+    assert!(dec
+        .decrypt(
+            InboundOpaqueMessage::new(opaque.typ, opaque.version, &mut raw_flipped_tag),
+            7,
+        )
+        .is_err());
+
+    let mut raw_ok = opaque.payload.as_ref().to_vec();
+    let plain = dec
+        .decrypt(
+            InboundOpaqueMessage::new(opaque.typ, opaque.version, &mut raw_ok),
+            7,
+        )
+        .unwrap();
+    assert_eq!(plain.payload, b"hello-tls13-kat");
+}
+
+#[test]
+fn rfc8448_hkdf_expand_label_kat() {
+    // RFC 8448 §3 "Early Secret" -> Derive-Secret(..., "derived", "") test vector.
+    let early_secret =
+        hex_to_bytes("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
+    let empty_sha256 =
+        hex_to_bytes("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let expected_derived =
+        hex_to_bytes("6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba");
+
+    let mut out = [0u8; 32];
+    hkdf_expand_label_rfc8446(
+        Tls13HashSuite::Sha256,
+        &early_secret,
+        b"derived",
+        &empty_sha256,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.as_slice(), expected_derived.as_slice());
+
+    // Distinct context produces distinct output.
+    let mut ctx2 = empty_sha256.clone();
+    ctx2[0] ^= 0xff;
+    let mut out2 = [0u8; 32];
+    hkdf_expand_label_rfc8446(
+        Tls13HashSuite::Sha256,
+        &early_secret,
+        b"derived",
+        &ctx2,
+        &mut out2,
+    )
+    .unwrap();
+    assert_ne!(out, out2);
+
+    // Wrong secret length fails closed.
+    assert!(hkdf_expand_label_rfc8446(
+        Tls13HashSuite::Sha256,
+        &early_secret[..16],
+        b"derived",
+        &empty_sha256,
+        &mut out,
+    )
+    .is_err());
+}
+
+#[test]
+fn crypto_negatives_forged_cert_noncanonical_ed25519_and_bad_kx_shares() {
+    // 1. Forged-signature leaf cert under trusted CA issuer name rejected.
+    let ca_key = TestKey::ed25519(make_seed(250));
+    let attacker_key = TestKey::ed25519(make_seed(251));
+    let leaf_key = TestKey::ed25519(make_seed(252));
+    let ca_cert = build_x509_v3_cert(CertSpec {
+        serial: 1,
+        issuer_cn: "SkyuOS CA",
+        subject_cn: "SkyuOS CA",
+        not_before: (2025, 1, 1),
+        not_after: (2030, 1, 1),
+        subject_key: &ca_key,
+        issuer_key: &ca_key,
+        is_ca: true,
+        san_dns: &[],
+    });
+    let forged_leaf = build_x509_v3_cert(CertSpec {
+        serial: 9,
+        issuer_cn: "SkyuOS CA",
+        subject_cn: "kms.skyuos.internal",
+        not_before: CERT_NOT_BEFORE,
+        not_after: CERT_NOT_AFTER,
+        subject_key: &leaf_key,
+        issuer_key: &attacker_key, // wrong issuer key!
+        is_ca: false,
+        san_dns: &["kms.skyuos.internal"],
+    });
+    let forged_bundle = TestCertBundle {
+        ca_cert: ca_cert.clone(),
+        leaf_cert: forged_leaf,
+        leaf_key: leaf_key.clone(),
+    };
+    let mut srv = TlsTestServer::new(&forged_bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 250);
+    let mut ep = new_endpoint(250, None);
+    let tls_cfg = client_tls_cfg(&ca_cert, TLS13_AES_256_GCM_SHA384, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(matches!(
+        ep.session_state(sid).unwrap(),
+        P0SessionState::Failed(P0NetError::TlsError(_))
+    ));
+
+    // 2. Forged CertificateVerify (server signs handshake with wrong private key).
+    let valid_bundle = make_cert_bundle(
+        ca_key.clone(),
+        leaf_key,
+        "SkyuOS CA",
+        &["kms.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let wrong_cv_bundle = TestCertBundle {
+        ca_cert: valid_bundle.ca_cert.clone(),
+        leaf_cert: valid_bundle.leaf_cert,
+        leaf_key: attacker_key, // mismatched signing key for CertificateVerify!
+    };
+    let mut srv2 = TlsTestServer::new(&wrong_cv_bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, 253);
+    let mut ep2 = new_endpoint(253, None);
+    let sid2 = ep2
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    now_ns = 0;
+    pump(
+        &mut ep2,
+        &mut srv2,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(matches!(
+        ep2.session_state(sid2).unwrap(),
+        P0SessionState::Failed(P0NetError::TlsError(_))
+    ));
+
+    // 3. Non-canonical Ed25519 signature (S + L) rejected by verify_strict.
+    let ed_sk = Ed25519DalekSigningKey::from_bytes(&make_seed(254));
+    let ed_pk = ed_sk.verifying_key().to_bytes();
+    const ED_ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let mut found_non_canonical = false;
+    for i in 0u8..=255 {
+        let msg = [i; 16];
+        let mut sig = ed_sk.sign(&msg).to_bytes();
+        // Only add L if S + L stays < 2^256 (avoid overflow).
+        let mut carry = 0u16;
+        let mut non_canon = sig;
+        for j in 0..32 {
+            let sum = non_canon[32 + j] as u16 + ED_ORDER_L[j] as u16 + carry;
+            non_canon[32 + j] = sum as u8;
+            carry = sum >> 8;
+        }
+        if carry == 0 {
+            assert!(VERIFY_ED25519.verify_signature(&ed_pk, &msg, &sig).is_ok());
+            assert!(VERIFY_ED25519
+                .verify_signature(&ed_pk, &msg, &non_canon)
+                .is_err());
+            sig[0] ^= 0xff;
+            assert!(VERIFY_ED25519.verify_signature(&ed_pk, &msg, &sig).is_err());
+            found_non_canonical = true;
+            break;
+        }
+    }
+    assert!(found_non_canonical);
+
+    // 4. X25519 low-order / all-zero shared secret rejection.
+    seed_global_bytes(&make_seed(255)).unwrap();
+    let x_low_zero = [0u8; 32];
+    let mut x_low_one = [0u8; 32];
+    x_low_one[0] = 1;
+    assert!(KX_X25519.start().unwrap().complete(&x_low_zero).is_err());
+    assert!(KX_X25519.start().unwrap().complete(&x_low_one).is_err());
+    assert!(KX_X25519.start().unwrap().complete(&[0u8; 31]).is_err());
+
+    // 5. P-256 invalid peer public keys (off-curve, identity, compressed, bad length).
+    let identity_uncompressed = {
+        let mut b = [0u8; 65];
+        b[0] = 0x04;
+        b
+    };
+    let off_curve = {
+        let mut b = [0u8; 65];
+        b[0] = 0x04;
+        b[32] = 1;
+        b[64] = 1;
+        b
+    };
+    let compressed = {
+        let mut b = [0u8; 33];
+        b[0] = 0x02;
+        b[32] = 1;
+        b
+    };
+    assert!(KX_SECP256R1
+        .start()
+        .unwrap()
+        .complete(&identity_uncompressed)
+        .is_err());
+    assert!(KX_SECP256R1.start().unwrap().complete(&off_curve).is_err());
+    assert!(KX_SECP256R1.start().unwrap().complete(&compressed).is_err());
+    assert!(KX_SECP256R1.start().unwrap().complete(&[0x04; 10]).is_err());
+}
+
+#[test]
+fn alpn_eof_vs_wouldblock_and_drbg_multiblock_distinctness() {
+    use rustls::crypto::SecureRandom;
+
+    // Multi-block DRBG fill produces distinct blocks and ratchets cleanly.
+    let rng = P0SecureRandom::new_unseeded();
+    rng.mix_seed(&make_seed(17)).unwrap();
+    let mut big1 = [0u8; 96];
+    let mut big2 = [0u8; 96];
+    rng.fill(&mut big1).unwrap();
+    rng.fill(&mut big2).unwrap();
+    assert_ne!(&big1[..32], &big1[32..64]);
+    assert_ne!(&big1[32..64], &big1[64..96]);
+    assert_ne!(big1, big2);
+
+    // ALPN + P-256 KX + WouldBlock vs clean Ok(0) EOF distinction.
+    let bundle = make_cert_bundle(
+        TestKey::p256(make_seed(18)),
+        TestKey::p256(make_seed(19)),
+        "SkyuOS CA",
+        &["kms.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_SECP256R1, 16);
+    let mut ep = new_endpoint(16, None);
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_256_GCM_SHA384, KX_SECP256R1)
+        .with_alpn(vec![b"skyuos-kms/1".to_vec()]);
+    let sid = ep
+        .connect_tls(
+            "kms.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Still open with no data -> WouldBlock (NOT Ok(0)!).
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        ep.read_plaintext(sid, &mut buf),
+        Err(P0NetError::WouldBlock)
+    );
+
+    // Clean peer close_notify -> Ok(0) EOF.
+    srv.queue_close_notify = true;
+    ep.close(sid).unwrap();
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        20,
+        &mut fault,
+    );
+    assert_eq!(ep.read_plaintext(sid, &mut buf), Ok(0));
+    assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Closed);
 }
