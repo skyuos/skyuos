@@ -23,6 +23,9 @@ pub mod iface;
 pub mod socket_ops;
 pub mod transport;
 
+#[cfg(kani)]
+mod parser_kani;
+
 pub use checksum::{
     clamp_tcp_mss_ipv4, complete_partial_checksum, fill_tcp_checksum_ipv4, fold_checksum,
     fold_ones_complement, ipv4_header_checksum, ipv4_pseudo_header_sum, ones_complement_sum,

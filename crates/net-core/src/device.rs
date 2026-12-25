@@ -361,7 +361,10 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
             }
             // smoltcp leaves the TCP checksum zeroed when caps.checksum.tcp == Checksum::Rx;
             // finalize non-GSO TCP frames honestly before emitting VirtioNetHdr::plain().
-            let _ = fill_tcp_checksum_ipv4(buf);
+            if fill_tcp_checksum_ipv4(buf).is_err() {
+                self.stats.tx_dropped_malformed += 1;
+                return result;
+            }
             (VirtioNetHdr::plain(), false)
         };
 
