@@ -3,13 +3,13 @@
 //! validator (`IO40`, design §4.3 & §7.1).
 
 use frame_api::{FrameError, UntypedSliceOps};
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     EV_VIRTIO_NET, VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET, VRING_DESC_SIZE,
     VRING_QUEUE_SIZE, VRING_RING_MASK, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET,
     VRING_USED_RING_OFFSET,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
 use partition0_io::{
     need_event, rfc1624_update_u16, validate_and_clamp_frame, validate_and_clamp_packet,
     ChainError, DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector, NetDirection,

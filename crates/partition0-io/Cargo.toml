@@ -6,25 +6,33 @@ license.workspace = true
 
 [features]
 default = []
-test-console = ["p0-frame/test-console"]
+test-console = ["frame-api/test-console", "frame-mock?/test-console"]
 dual-check-crypto = []
 
 [dependencies]
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 blake3 = { version = "1", default-features = false }
 ckpt-types = { path = "../ckpt-types" }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 frame-api = { path = "../frame-api" }
+frame-mock = { path = "../frame-mock", default-features = false, optional = true }
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 hv-abi = { path = "../hv-abi" }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
-p0-frame = { path = "../p0-frame" }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "ecdh"] }
+rustls = { version = "0.23", default-features = false }
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11", default-features = false }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
 snapfs-core = { path = "../snapfs-core" }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
-p0-frame = { path = "../p0-frame", features = ["mock"] }
+frame-mock = { path = "../frame-mock" }
 virtio-guest = { path = "../virtio-guest" }
 
 [lints.rust]

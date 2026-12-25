@@ -4,5 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+fixture = ["dep:partition0-io"]
+
 [dependencies]
+partition0-io = { path = "../partition0-io", optional = true }
 snapfs-core = { path = "../snapfs-core" }
+
+[[bin]]
+name = "it02-fixture"
+path = "src/bin/it02_fixture.rs"
+required-features = ["fixture"]

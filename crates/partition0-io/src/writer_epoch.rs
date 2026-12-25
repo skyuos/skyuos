@@ -1627,13 +1627,13 @@ mod tests {
     use alloc::vec;
 
     use ckpt_types::{ObjectRef, DIGEST_128_LEN};
+    use frame_api::P0Frame;
     use frame_api::UntypedSliceOps;
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         snap_ctrl_g2p_slot_offset, SnapAck, SnapCommitAckNotice, SNAP_CTRL_P2G_DATA,
         SNAP_CTRL_P2G_RING,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
-    use p0_frame::P0Frame;
     use snapfs_core::{
         validate_block_range, BlockId, BlockIo, BlockIoError, CheckpointAck, CheckpointStep,
         CreateAttrs, FsOps, PoolLayout, SnapFs, Txg, BLOCK_SIZE, DEFAULT_LOG_BLOCKS,

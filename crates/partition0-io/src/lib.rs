@@ -18,6 +18,8 @@ pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
+pub mod p0_net_tls;
+pub mod p0_tls_crypto;
 pub mod packfile;
 pub mod pin_batcher;
 pub mod poll_sleep;
@@ -39,7 +41,8 @@ pub use blk_backend::{
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 pub use console_drain::{
-    ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer, CONSOLE_RING_HEAD_OFFSET,
+    read_agent_exit_status, ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer,
+    CONSOLE_RING_EXIT_STATUS_OFFSET, CONSOLE_RING_EXIT_VALID_OFFSET, CONSOLE_RING_HEAD_OFFSET,
     CONSOLE_RING_MASK, CONSOLE_RING_TAIL_OFFSET, DEFAULT_CONSOLE_DRAIN_BUDGET,
 };
 #[cfg(feature = "test-console")]
@@ -113,6 +116,26 @@ pub use net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 pub use object_store::{MockObjectStore, ObjectStore, ObjectStoreError};
+pub use p0_net_tls::{
+    DemuxDestination, DemuxDropReason, ExporterKeyLog, ExporterSecretSlot, P0NetConfig,
+    P0NetEndpoint, P0NetError, P0NetPollOutcome, P0NetStats, P0NetTransport, P0SessionId,
+    P0SessionState, P0TlsConfig, UpstreamNetDemux, DEFAULT_P0_EPHEMERAL_PORT_END,
+    DEFAULT_P0_EPHEMERAL_PORT_START, DEFAULT_P0_FRAME_QUEUE_CAP, DEFAULT_P0_MAX_SESSIONS,
+    DEFAULT_P0_MIN_UNIX_SECS, DEFAULT_P0_MTU, DEFAULT_P0_PLAINTEXT_RX_BUF_BYTES,
+    DEFAULT_P0_PLAINTEXT_TX_BUF_BYTES, DEFAULT_P0_TCP_CONNECT_TIMEOUT_NS,
+    DEFAULT_P0_TCP_RX_BUF_BYTES, DEFAULT_P0_TCP_STALL_TIMEOUT_NS, DEFAULT_P0_TCP_TX_BUF_BYTES,
+    DEFAULT_P0_TLS_HANDSHAKE_TIMEOUT_NS, DEFAULT_P0_TLS_IN_BUF_BYTES, DEFAULT_P0_TLS_OUT_BUF_BYTES,
+    MAX_P0_MTU, MAX_P0_SESSIONS, MAX_TLS13_PLAINTEXT_RECORD_BYTES, MIN_P0_MTU,
+    MIN_P0_TLS_BUF_BYTES,
+};
+pub use p0_tls_crypto::{
+    crypto_provider_from_entropy, derive_tls13_exporter, hkdf_expand_label_rfc8446,
+    p0_crypto_provider, seed_global_bytes, seed_global_entropy, seeded_crypto_provider,
+    Ed25519SigningKey, P0SecureRandom, P0TimeProvider, P256SigningKey, Tls13HashSuite,
+    KX_SECP256R1, KX_X25519, P0_KEY_PROVIDER, P0_SECURE_RANDOM, SUPPORTED_CIPHER_SUITES,
+    SUPPORTED_KX_GROUPS, SUPPORTED_SIG_ALGS, TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    VERIFY_ECDSA_P256_SHA256, VERIFY_ED25519,
+};
 pub use packfile::{
     CompressionKind, ExtentKey, IndexId, PackId, PackIndex, PackIndexEntry, PackIndexPack, PackKey,
     PackfileError, PackfileReader, PackfileSealResult, PackfileWriter, TenantId, WrittenExtent,

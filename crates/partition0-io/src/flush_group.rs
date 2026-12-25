@@ -751,9 +751,9 @@ impl DeviceFlushGroup {
 mod tests {
     use alloc::vec;
 
+    use frame_api::BounceStagingRange;
+    use frame_mock::p0_mock::MockP0Frame;
     use hv_abi::{BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus};
-    use p0_frame::mock::MockP0Frame;
-    use p0_frame::BounceStagingRange;
 
     use super::*;
     use crate::upstream_blk::{desc_id_device, CompletionMatch, SgSegment, UpstreamBlkConfig};

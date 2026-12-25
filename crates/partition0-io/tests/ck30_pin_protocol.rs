@@ -14,12 +14,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ckpt_types::ManifestId;
+use frame_api::P0Frame;
 use frame_api::UntypedSliceOps;
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, SnapAck, SnapCommitAckNotice, SNAP_CTRL_P2G_DATA, SNAP_CTRL_P2G_RING,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
-use p0_frame::P0Frame;
 use partition0_io::{
     acquire_writer_on_resume, execute_signed_acquire_writer, execute_signed_fork,
     fork_from_checkpoint, manifest_object_key, open_readonly, prepare_acquire_writer, prepare_fork,

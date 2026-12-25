@@ -15,6 +15,7 @@ default = ["tee"]
 tee = []
 test-console = ["hv-abi/test-console"]
 hv30-conformance = []
+it02-first-boot = ["test-console"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }

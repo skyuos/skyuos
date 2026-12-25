@@ -10,6 +10,8 @@ pub mod build_image;
 pub mod digest;
 pub mod error;
 pub mod file_dev;
+#[cfg(feature = "fixture")]
+pub mod fixture;
 pub mod mkfs;
 pub mod verify;
 

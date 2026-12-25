@@ -7,12 +7,12 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+pub use frame_api::P0Frame;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     SnapAck, SnapCtrlError, SnapRevoke, SNAP_ACK_LEN, SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_SLOT_SIZE,
     SNAP_REVOKE_LEN, STATIC_DMA_ARENA_SIZE,
 };
-pub use p0_frame::P0Frame;
 
 /// Error returned when constructing or validating a [`WorkerContext`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,12 +250,12 @@ pub fn copy_bytes_bounded(
 mod tests {
     use core::cell::Cell;
 
+    use frame_api::P0Frame;
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         snap_ctrl_g2p_slot_offset, SnapAck, SnapRevoke, SnapRevokeReason, EV_VIRTIO_BLK,
         SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_RING, SNAP_CTRL_P2G_DATA,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
-    use p0_frame::P0Frame;
 
     use super::*;
 
