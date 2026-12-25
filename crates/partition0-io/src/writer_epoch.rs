@@ -107,19 +107,24 @@ pub enum LeaseOrigin {
 /// Mutating coordinator request payload covered by [`SignedCoordinatorRequest`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorRequest {
-    /// Request to acquire the fencing writer epoch for `lineage_id` at `expected_head`.
+    /// Request to acquire the fencing writer epoch for `lineage_id` at
+    /// `(expected_head, expected_head_seq)`.
     AcquireWriter {
         /// Target single-writer lineage identifier.
         lineage_id: LineageId,
         /// Expected current lineage head (`None` only when creating a new lineage).
         expected_head: Option<ManifestId>,
+        /// Manifest sequence number bound to `expected_head` (must have matching `Some`/`None` parity).
+        expected_head_seq: Option<u64>,
     },
-    /// Request to fork `new_lineage_id` from `forked_manifest` in `parent_lineage`.
+    /// Request to fork `new_lineage_id` from `(forked_manifest, forked_seq)` in `parent_lineage`.
     Fork {
         /// Existing parent lineage whose pinned history contains `forked_manifest`.
         parent_lineage: LineageId,
         /// Manifest in `parent_lineage`'s history that seeds the child lineage head.
         forked_manifest: ManifestId,
+        /// Manifest sequence number bound to `forked_manifest`.
+        forked_seq: u64,
         /// Fresh identifier for the forked child lineage.
         new_lineage_id: LineageId,
     },
@@ -136,28 +141,54 @@ impl CoordinatorRequest {
         }
     }
 
+    fn has_valid_parity(&self) -> bool {
+        match self {
+            Self::AcquireWriter {
+                expected_head,
+                expected_head_seq,
+                ..
+            } => expected_head.is_some() == expected_head_seq.is_some(),
+            Self::Fork { .. } => true,
+        }
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Self::AcquireWriter {
                 lineage_id,
                 expected_head,
+                expected_head_seq,
             } => {
                 out.extend_from_slice(lineage_id);
-                match expected_head {
-                    None => out.push(EXPECTED_HEAD_NONE),
-                    Some(manifest_id) => {
+                match (expected_head, expected_head_seq) {
+                    (None, None) => out.push(EXPECTED_HEAD_NONE),
+                    (Some(manifest_id), Some(seq)) => {
                         out.push(EXPECTED_HEAD_SOME);
                         out.extend_from_slice(manifest_id.as_bytes());
+                        out.extend_from_slice(&seq.to_le_bytes());
+                    }
+                    // Callers (`sign_coordinator_request`, `verify_signed_request`)
+                    // reject mismatched parity before signing/verifying; encode
+                    // distinctly here so a mismatched payload cannot alias a valid one.
+                    (Some(manifest_id), None) => {
+                        out.push(2);
+                        out.extend_from_slice(manifest_id.as_bytes());
+                    }
+                    (None, Some(seq)) => {
+                        out.push(3);
+                        out.extend_from_slice(&seq.to_le_bytes());
                     }
                 }
             }
             Self::Fork {
                 parent_lineage,
                 forked_manifest,
+                forked_seq,
                 new_lineage_id,
             } => {
                 out.extend_from_slice(parent_lineage);
                 out.extend_from_slice(forked_manifest.as_bytes());
+                out.extend_from_slice(&forked_seq.to_le_bytes());
                 out.extend_from_slice(new_lineage_id);
             }
         }
@@ -168,6 +199,10 @@ impl CoordinatorRequest {
 ///
 /// The canonical signed byte string ([`Self::canonical_payload`]) is:
 /// `u32_le(domain.len()) || domain || op_tag || challenge_nonce (32 B) || u32_le(signer_key.len()) || signer_key || request_body`.
+///
+/// `request_body` is:
+/// - `AcquireWriter`: `lineage_id (16 B) || 0u8` (create) or `lineage_id (16 B) || 1u8 || expected_head (32 B) || u64_le(expected_head_seq)` (resume).
+/// - `Fork`: `parent_lineage (16 B) || forked_manifest (32 B) || u64_le(forked_seq) || new_lineage_id (16 B)`.
 ///
 /// The wire encoding ([`Self::encode`]) appends the 64-byte Ed25519 signature
 /// immediately after [`Self::canonical_payload`].
@@ -202,6 +237,7 @@ impl SignedCoordinatorRequest {
                 + self.signer_key.len()
                 + 16
                 + 32
+                + 8
                 + 16,
         );
         let domain_len = self.domain.len() as u32;
@@ -228,9 +264,10 @@ impl SignedCoordinatorRequest {
     /// Decodes a canonical wire-encoded [`SignedCoordinatorRequest`].
     ///
     /// Rejects truncated buffers, trailing bytes, unexpected domain lengths,
-    /// unknown operation tags, invalid `Option` tags, and invalid instance keys
-    /// with [`WriterEpochError::InvalidEncoding`]. Cryptographic verification is
-    /// performed separately by [`verify_signed_request`].
+    /// unknown operation tags, invalid `Option` tags (so `AcquireWriter` can
+    /// never decode mismatched `expected_head`/`expected_head_seq` parity), and
+    /// invalid instance keys with [`WriterEpochError::InvalidEncoding`].
+    /// Cryptographic verification is performed separately by [`verify_signed_request`].
     pub fn decode(bytes: &[u8]) -> Result<Self, WriterEpochError> {
         let mut cursor = ByteCursor::new(bytes);
 
@@ -263,20 +300,22 @@ impl SignedCoordinatorRequest {
                     .try_into()
                     .map_err(|_| WriterEpochError::InvalidEncoding)?;
                 let head_tag = cursor.read_u8()?;
-                let expected_head = match head_tag {
-                    EXPECTED_HEAD_NONE => None,
+                let (expected_head, expected_head_seq) = match head_tag {
+                    EXPECTED_HEAD_NONE => (None, None),
                     EXPECTED_HEAD_SOME => {
                         let raw: [u8; DIGEST_256_LEN] = cursor
                             .take(DIGEST_256_LEN)?
                             .try_into()
                             .map_err(|_| WriterEpochError::InvalidEncoding)?;
-                        Some(ManifestId::from_bytes(raw))
+                        let seq = cursor.read_u64_le()?;
+                        (Some(ManifestId::from_bytes(raw)), Some(seq))
                     }
                     _ => return Err(WriterEpochError::InvalidEncoding),
                 };
                 CoordinatorRequest::AcquireWriter {
                     lineage_id,
                     expected_head,
+                    expected_head_seq,
                 }
             }
             COORD_OP_FORK => {
@@ -288,6 +327,7 @@ impl SignedCoordinatorRequest {
                     .take(DIGEST_256_LEN)?
                     .try_into()
                     .map_err(|_| WriterEpochError::InvalidEncoding)?;
+                let forked_seq = cursor.read_u64_le()?;
                 let new_lineage_id: LineageId = cursor
                     .take(LINEAGE_ID_LEN)?
                     .try_into()
@@ -295,6 +335,7 @@ impl SignedCoordinatorRequest {
                 CoordinatorRequest::Fork {
                     parent_lineage,
                     forked_manifest: ManifestId::from_bytes(raw_manifest),
+                    forked_seq,
                     new_lineage_id,
                 }
             }
@@ -358,6 +399,14 @@ impl<'a> ByteCursor<'a> {
             .try_into()
             .map_err(|_| WriterEpochError::InvalidEncoding)?;
         Ok(u32::from_le_bytes(raw))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, WriterEpochError> {
+        let raw: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| WriterEpochError::InvalidEncoding)?;
+        Ok(u64::from_le_bytes(raw))
     }
 }
 
@@ -442,6 +491,14 @@ pub enum WriterEpochError {
     OpTagMismatch,
     /// `SignedCoordinatorRequest::challenge_nonce` did not match the expected nonce.
     NonceMismatch,
+    /// Caller-supplied sequence did not match the sequence bound inside the
+    /// verified [`SignedCoordinatorRequest`].
+    SequenceMismatch {
+        /// Sequence signed inside the request envelope.
+        expected: Option<u64>,
+        /// Caller-supplied sequence passed to `execute_signed_*`.
+        actual: Option<u64>,
+    },
     /// Strict Ed25519 signature verification failed.
     InvalidSignature,
     /// Underlying `KM01` signing or verification error.
@@ -504,6 +561,10 @@ impl fmt::Display for WriterEpochError {
             Self::DomainMismatch => f.write_str("signed request domain mismatch"),
             Self::OpTagMismatch => f.write_str("signed request operation tag mismatch"),
             Self::NonceMismatch => f.write_str("signed request challenge nonce mismatch"),
+            Self::SequenceMismatch { expected, actual } => write!(
+                f,
+                "signed request sequence mismatch (signed {expected:?}, supplied {actual:?})"
+            ),
             Self::InvalidSignature => f.write_str("invalid signed request Ed25519 signature"),
             Self::Identity(err) => write!(f, "identity error: {err}"),
             Self::Coordinator(err) => write!(f, "coordinator error: {err}"),
@@ -791,6 +852,9 @@ pub fn sign_coordinator_request(
     request: CoordinatorRequest,
     challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
 ) -> Result<SignedCoordinatorRequest, WriterEpochError> {
+    if !request.has_valid_parity() {
+        return Err(WriterEpochError::InvalidEncoding);
+    }
     let signer_key = InstanceKey::new(signing_key.public_key())?;
     let mut domain = [0u8; COORD_REQ_DOMAIN_LEN];
     domain.copy_from_slice(COORD_REQ_DOMAIN);
@@ -833,6 +897,9 @@ pub fn verify_signed_request(
     vk.verify_strict(&payload, &sig)
         .map_err(|_| WriterEpochError::InvalidSignature)?;
 
+    if !signed.request.has_valid_parity() {
+        return Err(WriterEpochError::InvalidEncoding);
+    }
     if !ct_eq(&signed.domain, COORD_REQ_DOMAIN) {
         return Err(WriterEpochError::DomainMismatch);
     }
@@ -922,6 +989,7 @@ pub fn prepare_acquire_writer(
         CoordinatorRequest::AcquireWriter {
             lineage_id,
             expected_head: expected_head_id,
+            expected_head_seq: head_seq,
         },
         challenge_nonce,
     )?;
@@ -942,8 +1010,9 @@ pub fn prepare_acquire_writer(
 ///
 /// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., a
 ///   `Fork` envelope), stale/mismatched `challenge_nonce`, wrong signer key, or
-///   `expected_head`/`head_seq` parity mismatch **without** calling
-///   `coordinator.acquire_writer`.
+///   mismatched `head_seq` (`WriterEpochError::SequenceMismatch` — the sequence
+///   is bound inside the signed envelope and cannot be substituted by a
+///   transport) **without** calling `coordinator.acquire_writer`.
 /// - Pre-RPC `prior_epoch` inspection assumes linearizable `get_lineage`. If
 ///   the coordinator returns `Ok(epoch)` with `epoch <= prior_epoch`, returns
 ///   [`WriterEpochError::EpochDidNotAdvance`].
@@ -963,12 +1032,16 @@ pub fn execute_signed_acquire_writer(
     let CoordinatorRequest::AcquireWriter {
         lineage_id,
         expected_head,
+        expected_head_seq,
     } = signed_request.request
     else {
         return Err(WriterEpochError::OpTagMismatch);
     };
-    if expected_head.is_some() != head_seq.is_some() {
-        return Err(WriterEpochError::InvalidEncoding);
+    if expected_head_seq != head_seq {
+        return Err(WriterEpochError::SequenceMismatch {
+            expected: expected_head_seq,
+            actual: head_seq,
+        });
     }
 
     let prior_epoch = coordinator
@@ -1007,7 +1080,7 @@ pub fn execute_signed_acquire_writer(
         lineage_id,
         writer_epoch,
         head: expected_head,
-        head_seq,
+        head_seq: expected_head_seq,
         instance_key: *expected_signer,
         origin: LeaseOrigin::Resume,
     })
@@ -1110,6 +1183,7 @@ pub fn prepare_fork(
         CoordinatorRequest::Fork {
             parent_lineage,
             forked_manifest: forked_manifest_id,
+            forked_seq,
             new_lineage_id,
         },
         challenge_nonce,
@@ -1132,7 +1206,9 @@ pub fn prepare_fork(
 ///
 /// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., an
 ///   `AcquireWriter` envelope), stale/mismatched `challenge_nonce`, wrong signer
-///   key, or `new_lineage_id == parent_lineage` **without** calling
+///   key, mismatched `forked_seq` (`WriterEpochError::SequenceMismatch` — the
+///   sequence is bound inside the signed envelope and cannot be substituted by
+///   a transport), or `new_lineage_id == parent_lineage` **without** calling
 ///   `coordinator.fork`.
 /// - Leaves `parent_lineage` untouched and recovers from
 ///   [`CoordinatorError::ReplyDropped`] by reading [`Coordinator::get_lineage`]
@@ -1150,11 +1226,18 @@ pub fn execute_signed_fork(
     let CoordinatorRequest::Fork {
         parent_lineage,
         forked_manifest,
+        forked_seq: signed_forked_seq,
         new_lineage_id,
     } = signed_request.request
     else {
         return Err(WriterEpochError::OpTagMismatch);
     };
+    if signed_forked_seq != forked_seq {
+        return Err(WriterEpochError::SequenceMismatch {
+            expected: Some(signed_forked_seq),
+            actual: Some(forked_seq),
+        });
+    }
     if new_lineage_id == parent_lineage {
         return Err(WriterEpochError::InvalidForkTarget);
     }
@@ -1184,7 +1267,7 @@ pub fn execute_signed_fork(
         lineage_id: new_lineage_id,
         writer_epoch,
         head: Some(forked_manifest),
-        head_seq: Some(forked_seq),
+        head_seq: Some(signed_forked_seq),
         instance_key: *expected_signer,
         origin: LeaseOrigin::Fork,
     })
@@ -1761,12 +1844,13 @@ mod tests {
         let session_b = session_from_identity(&id_b).expect("session b");
         let n = nonce(0x42);
 
-        // AcquireWriter golden canonical payload check.
+        // AcquireWriter golden canonical payload check (binding expected_head_seq).
         let acquire = sign_coordinator_request(
             id_a.signing_key(),
             CoordinatorRequest::AcquireWriter {
                 lineage_id: lid(1),
                 expected_head: Some(mid(0xaa)),
+                expected_head_seq: Some(7),
             },
             n,
         )
@@ -1781,7 +1865,34 @@ mod tests {
         expected_payload.extend_from_slice(&lid(1));
         expected_payload.push(1);
         expected_payload.extend_from_slice(&[0xaa; 32]);
+        expected_payload.extend_from_slice(&7u64.to_le_bytes());
         assert_eq!(acquire.canonical_payload(), expected_payload);
+
+        // Mismatched head/seq parity rejected by sign_coordinator_request.
+        assert_eq!(
+            sign_coordinator_request(
+                id_a.signing_key(),
+                CoordinatorRequest::AcquireWriter {
+                    lineage_id: lid(1),
+                    expected_head: Some(mid(0xaa)),
+                    expected_head_seq: None,
+                },
+                n,
+            ),
+            Err(WriterEpochError::InvalidEncoding)
+        );
+        assert_eq!(
+            sign_coordinator_request(
+                id_a.signing_key(),
+                CoordinatorRequest::AcquireWriter {
+                    lineage_id: lid(1),
+                    expected_head: None,
+                    expected_head_seq: Some(0),
+                },
+                n,
+            ),
+            Err(WriterEpochError::InvalidEncoding)
+        );
 
         // Wire encode/decode round-trip.
         let wire = acquire.encode();
@@ -1820,12 +1931,11 @@ mod tests {
             Err(WriterEpochError::InvalidEncoding)
         );
 
-        // Flip every byte offset in the canonical payload + signature and verify rejection.
+        // Flip every byte offset in the canonical payload (including expected_head_seq) + signature.
         for i in 0..expected_payload.len() {
             let mut tampered = acquire.clone();
             let mut raw = tampered.encode();
             raw[i] ^= 0x01;
-            // Bytes that break framing return InvalidEncoding; bytes that decode must fail verify_strict.
             if let Ok(dec) = SignedCoordinatorRequest::decode(&raw) {
                 let err = verify_signed_request(&dec, session_a.instance_key(), &n)
                     .expect_err("tampered payload byte must fail verification");
@@ -1850,7 +1960,7 @@ mod tests {
             );
         }
 
-        // Validly signed mismatch checks: domain, op tag swap, nonce, signer key.
+        // Validly signed mismatch checks: domain, op tag swap, nonce, signer key, parity.
         let mut wrong_domain = acquire.clone();
         wrong_domain.domain[0] ^= 0x01;
         wrong_domain.signature = id_a
@@ -1873,6 +1983,21 @@ mod tests {
             Err(WriterEpochError::OpTagMismatch)
         );
 
+        let mut bad_parity = acquire.clone();
+        bad_parity.request = CoordinatorRequest::AcquireWriter {
+            lineage_id: lid(1),
+            expected_head: Some(mid(0xaa)),
+            expected_head_seq: None,
+        };
+        bad_parity.signature = id_a
+            .signing_key()
+            .sign(&bad_parity.canonical_payload())
+            .expect("sign");
+        assert_eq!(
+            verify_signed_request(&bad_parity, session_a.instance_key(), &n),
+            Err(WriterEpochError::InvalidEncoding)
+        );
+
         let other_nonce = nonce(0x99);
         assert_eq!(
             verify_signed_request(&acquire, session_a.instance_key(), &other_nonce),
@@ -1891,17 +2016,31 @@ mod tests {
             Err(WriterEpochError::InvalidSignerKey)
         );
 
-        // Fork golden canonical payload, decode round-trip, and per-field tamper.
+        // Fork golden canonical payload (binding forked_seq), decode round-trip, and per-field tamper.
         let fork_req = sign_coordinator_request(
             id_a.signing_key(),
             CoordinatorRequest::Fork {
                 parent_lineage: lid(1),
                 forked_manifest: mid(0x11),
+                forked_seq: 5,
                 new_lineage_id: lid(9),
             },
             n,
         )
         .expect("sign fork");
+        let mut expected_fork = Vec::new();
+        expected_fork.extend_from_slice(&(COORD_REQ_DOMAIN_LEN as u32).to_le_bytes());
+        expected_fork.extend_from_slice(b"skyuos/p0-coord-req/v1");
+        expected_fork.push(2);
+        expected_fork.extend_from_slice(&n);
+        expected_fork.extend_from_slice(&32u32.to_le_bytes());
+        expected_fork.extend_from_slice(id_a.signing_key().public_key());
+        expected_fork.extend_from_slice(&lid(1));
+        expected_fork.extend_from_slice(&[0x11; 32]);
+        expected_fork.extend_from_slice(&5u64.to_le_bytes());
+        expected_fork.extend_from_slice(&lid(9));
+        assert_eq!(fork_req.canonical_payload(), expected_fork);
+
         let fork_wire = fork_req.encode();
         let fork_decoded = SignedCoordinatorRequest::decode(&fork_wire).expect("decode fork");
         assert_eq!(fork_decoded, fork_req);
@@ -1911,6 +2050,7 @@ mod tests {
         bad_parent.request = CoordinatorRequest::Fork {
             parent_lineage: lid(2),
             forked_manifest: mid(0x11),
+            forked_seq: 5,
             new_lineage_id: lid(9),
         };
         assert_eq!(
@@ -1922,6 +2062,7 @@ mod tests {
         bad_manifest.request = CoordinatorRequest::Fork {
             parent_lineage: lid(1),
             forked_manifest: mid(0x12),
+            forked_seq: 5,
             new_lineage_id: lid(9),
         };
         assert_eq!(
@@ -1929,10 +2070,23 @@ mod tests {
             Err(WriterEpochError::InvalidSignature)
         );
 
+        let mut bad_fork_seq = fork_req.clone();
+        bad_fork_seq.request = CoordinatorRequest::Fork {
+            parent_lineage: lid(1),
+            forked_manifest: mid(0x11),
+            forked_seq: 6,
+            new_lineage_id: lid(9),
+        };
+        assert_eq!(
+            verify_signed_request(&bad_fork_seq, session_a.instance_key(), &n),
+            Err(WriterEpochError::InvalidSignature)
+        );
+
         let mut bad_new_lineage = fork_req.clone();
         bad_new_lineage.request = CoordinatorRequest::Fork {
             parent_lineage: lid(1),
             forked_manifest: mid(0x11),
+            forked_seq: 5,
             new_lineage_id: lid(10),
         };
         assert_eq!(
@@ -1940,12 +2094,13 @@ mod tests {
             Err(WriterEpochError::InvalidSignature)
         );
 
-        // AcquireWriter(None) round-trip.
+        // AcquireWriter(None, None) round-trip.
         let create_req = sign_coordinator_request(
             id_a.signing_key(),
             CoordinatorRequest::AcquireWriter {
                 lineage_id: lid(5),
                 expected_head: None,
+                expected_head_seq: None,
             },
             n,
         )
@@ -1976,6 +2131,7 @@ mod tests {
             CoordinatorRequest::AcquireWriter {
                 lineage_id: lid(1),
                 expected_head: None,
+                expected_head_seq: None,
             }
         );
         assert_eq!(acq_a.lease.origin(), LeaseOrigin::Resume);
@@ -2022,6 +2178,7 @@ mod tests {
             CoordinatorRequest::AcquireWriter {
                 lineage_id: lid(1),
                 expected_head: Some(m1.manifest_id),
+                expected_head_seq: Some(1),
             }
         );
         assert_eq!(acq_b.lease.writer_epoch(), 2);
@@ -2204,6 +2361,7 @@ mod tests {
             CoordinatorRequest::Fork {
                 parent_lineage: lid(80),
                 forked_manifest: m0.manifest_id,
+                forked_seq: 0,
                 new_lineage_id: lid(81),
             }
         );
@@ -3313,7 +3471,7 @@ mod tests {
             ),
             Err(WriterEpochError::InvalidSignature)
         );
-        // 5. Head/seq parity mismatch
+        // 5. Mismatched head_seq (None vs signed Some(0), and Some(1) vs signed Some(0))
         assert_eq!(
             execute_signed_acquire_writer(
                 &mut coord,
@@ -3322,7 +3480,23 @@ mod tests {
                 &fresh_nonce,
                 None,
             ),
-            Err(WriterEpochError::InvalidEncoding)
+            Err(WriterEpochError::SequenceMismatch {
+                expected: Some(0),
+                actual: None,
+            })
+        );
+        assert_eq!(
+            execute_signed_acquire_writer(
+                &mut coord,
+                &prep_acquire.signed_request,
+                session_other.instance_key(),
+                &fresh_nonce,
+                Some(1),
+            ),
+            Err(WriterEpochError::SequenceMismatch {
+                expected: Some(0),
+                actual: Some(1),
+            })
         );
 
         // --- Fork transport boundary rejections ---
@@ -3374,6 +3548,20 @@ mod tests {
                 prep_fork.forked_seq(),
             ),
             Err(WriterEpochError::InvalidSignature)
+        );
+        // 5. Mismatched forked_seq (1 vs signed 0)
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &prep_fork.signed_request,
+                session_other.instance_key(),
+                &fresh_nonce,
+                prep_fork.forked_seq() + 1,
+            ),
+            Err(WriterEpochError::SequenceMismatch {
+                expected: Some(0),
+                actual: Some(1),
+            })
         );
 
         // Zero mutation RPCs ran and coordinator state is untouched.
