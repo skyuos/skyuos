@@ -27,6 +27,7 @@ pub mod poll_sleep;
 pub mod publisher;
 pub mod restore;
 pub mod runtime;
+pub mod s3_gcs_client;
 pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
@@ -189,6 +190,18 @@ pub use restore::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use s3_gcs_client::{
+    base64_decode, base64_encode, crc32c_checksum, crc32c_update, format_amz_date, hex_encode,
+    parse_http_response, sign_aws_sigv4, uri_encode_path, uri_encode_segment,
+    validate_same_origin_location, AwsCredentials, ClientDriver, ClientError, GcsConfig,
+    GcsCredentials, GcsObjectStore, HttpLimits, HttpResponse, HttpResponseParser, S3Config,
+    S3ObjectStore, SigV4Request, SigV4Signature, DEFAULT_GCS_RESUMABLE_CHUNK_SIZE,
+    DEFAULT_GCS_RESUMABLE_THRESHOLD, DEFAULT_HTTPS_PORT, DEFAULT_MAX_CHUNKS,
+    DEFAULT_MAX_CHUNK_LINE_BYTES, DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_HTTP_HEADERS,
+    DEFAULT_MAX_HTTP_HEADER_BYTES, DEFAULT_MAX_POLLS_PER_REQUEST, DEFAULT_OBJECT_STORE_MAX_RETRIES,
+    DEFAULT_REQUEST_TIMEOUT_NS, DEFAULT_S3_MULTIPART_THRESHOLD, DEFAULT_S3_PART_SIZE,
+    EMPTY_SHA256_HEX, MAX_S3_MULTIPART_PARTS,
 };
 pub use streamer::{
     is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
