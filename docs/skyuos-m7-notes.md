@@ -383,7 +383,45 @@ _Pending._
 
 ## NET40
 
-_Pending._
+- Branch: `gemini/NET40-kani-net-parsers`
+- Scope (zero `Cargo.toml` / `Cargo.lock` changes; `#![no_std]` + `extern crate alloc` + `#![forbid(unsafe_code)]` preserved; `socket_ops.rs`, `## NET02`, and `## NET03` untouched):
+  - `crates/net-core/src/lib.rs`: Wired `#[cfg(kani)] mod parser_kani;` (`unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` already present in `crates/net-core/Cargo.toml`).
+  - `crates/net-core/src/device.rs:364`: Changed `let _ = fill_tcp_checksum_ipv4(buf);` to drop malformed non-GSO outbound TCP frames (`self.stats.tx_dropped_malformed += 1; return result;`) instead of transmitting them with an uncomputed checksum.
+  - `crates/net-core/src/parser_kani.rs`: 12 bounded Kani proof harnesses (mirroring `crates/partition0-io/src/net_backend_kani.rs` style; uses an O(1) universal symbolic index check in `assert_bytes_eq` to prove buffer immutability without `memcmp` unwind blowups, and small symbolic arrays paired with zero-alloc `VirtioNetHdr` 64 KiB length and `u16::MAX` overflow boundary harnesses):
+    1. `proof_validate_ipv4_l3_frame_bounded` (`[u8; 64]`, symbolic len `0..=64`, symbolic IPv4 header): **0 / 496 failed, 7 / 7 cover, 8.10s**.
+    2. `proof_64k_length_hdr_boundaries` (symbolic `VirtioNetHdr`, `payload_len` in `{65_523, 65_524, 65_525, usize::MAX}` across `validate_tx` and `validate_rx`): **0 / 48 failed, 6 / 6 cover, 8.59s**.
+    3. `proof_complete_partial_checksum_bounded` (`[u8; 40]`, `unwind(24)`, symbolic `VirtioNetHdr`, `GSO_NONE`/`GSO_TCPV4`, odd `csum_offset`, RFC 768 non-zero UDP checksum, untouched on error/no-op): **0 / 786 failed (5 unreachable), 7 / 7 cover, 72.27s**.
+    4. `proof_complete_partial_checksum_overflow_boundaries` (`[u8; 16]`, `unwind(12)`, `csum_start`/`csum_offset` across `u16::MAX`, `u16::MAX - 1`, `len`, `len - 1`, `len - 2`, odd offsets): **0 / 522 failed (42 unreachable), 4 / 4 cover, 13.39s**.
+    5. `proof_clamp_tcp_mss_ipv4_bounded` (`[u8; 52]`, `unwind(16)`, IPv4 20 B + TCP 20 B + 12 symbolic option bytes covering `opt_len` 0/1, overruns, EOL, NOP, MSS len != 4, multiple MSS, non-SYN, fragments; proves termination, untouched on `Err`/`Ok(false)`, and every valid MSS `<= max_mss`): **0 / 553 failed (4 unreachable), 3 / 3 cover, 258.07s**.
+    6. `proof_validate_gso_tcpv4_hdr_bounded` (`[u8; 80]`, Tx & Rx, symbolic `VirtioNetHdr`, `ext_mss`, `IHL` 5..=15 via `seed_symbolic_tcp_at_ihl`, `SYN`/`RST`, empty payload, IPv6/non-TCP/fragmented, truncated TCP `l4.len() < 20`): **0 / 786 failed, 16 / 16 cover, 49.53s**.
+    7. `proof_validate_and_prepare_rx_gso_tcpv4_bounded` (`[u8; 48]`, `unwind(18)`, untouched on error or clear `NEEDS_CSUM`, wire-seed completion when `NEEDS_CSUM` set): **0 / 784 failed (8 unreachable), 3 / 3 cover, 79.97s**.
+    8. `proof_prepare_tx_gso_tcpv4_bounded` (`[u8; 80]`, `unwind(4)`, untouched on error, `gso_size == requested.min(ext_mss)`, exact partial pseudo-header sum, round-trip `validate_gso_tcpv4_hdr(..., true).is_ok()`): **0 / 836 failed (4 unreachable), 5 / 5 cover, 122.77s**.
+    9. `proof_l3_config_new_and_net_device_try_new` (symbolic `ipv4_addr`, `prefix_len`, `gateway`, `ext_mtu`, `ext_mss`, `random_seed`): **0 / 548 failed (4 unreachable), 11 / 11 cover, 5.62s**.
+    10. `proof_tcpv4_partial_csum_and_tcp_payload_len` (`[u8; 64]`, `unwind(4)`, folding idempotence and exact payload length): **0 / 445 failed, 3 / 3 cover, 9.88s**.
+    11. `proof_ipv4_header_checksum_bounded` (`[u8; 64]`, `unwind(34)`, domain `20..=60` multiple of 4 and independence from bytes `10..12`): **0 / 232 failed (6 unreachable), 2 / 2 cover, 31.26s**.
+    12. `proof_fill_tcp_checksum_ipv4_bounded` (`[u8; 44]`, `unwind(16)`, fragmented/non-TCP no-op, IPv4 `TooShort` & L4 `< 20` rejection, exact 20-byte TCP header boundary verified via `verify_l4_checksum`): **0 / 598 failed (11 unreachable), 6 / 6 cover, 79.46s**.
+  - `scripts/run-kani.sh`: Added `"net-core"` to `KANI_PACKAGES` so CI `verify` runs all 12 `NET40` harnesses and enforces 100% `kani::cover!` satisfaction.
+  - `crates/net-core/tests/net40_parser_props.rs`: Deterministic pure-Rust `SplitMix64` property tests (zero new crates) + all Fable `8059067364` `NET02` follow-ups:
+    - `prop_validate_ipv4_l3_frame_50k` (50,000 frames up to `65_525` B)
+    - `prop_complete_partial_checksum_30k` (30,000 frames; buffer untouched on error/no-op, RFC 768 non-zero UDP checksum)
+    - `prop_clamp_tcp_mss_ipv4_30k` (30,000 frames; malformed options, odd/even alignment, RFC 1624 validity preservation, untouched on error/`Ok(false)`)
+    - `prop_gso_validators_and_preparers_30k` (30,000 frames across Tx & Rx; buffer untouched on error, wire checksum untouched without `NEEDS_CSUM`, seed-based completion with `NEEDS_CSUM`, `prepare_tx_gso_tcpv4` round-trip)
+    - `prop_net_device_receive_fuzz_20k` (20,000 untrusted frames through `NetDevice::receive`: panic-free, single accounting event per polled frame, zero slot leaks on unconsumed token drops, no non-GSO frame `> ext_mtu`)
+    - Follow-up regressions: `net02_followup_gso_size_below_ext_mss_peer_536`, `net02_followup_gso_with_tcp_timestamps_options_hdr_len_52`, `net02_followup_rx_gso_with_tcp_options_wrong_hdr_len_40`, `net02_followup_device_ext_mss_wiring_rx_and_tx`, `net02_followup_validate_gso_l4_len_lt_20_guard_ihl7_total40` (using `csum_start = 20` and plain Rx `flags = 0` so `VirtioNetHdr::validate_*` passes and `l4.len() < 20` triggers), `net02_followup_fill_tcp_checksum_fragmented_and_20b_boundary`, and `net02_followup_tx_token_drops_malformed_truncated_tcp`.
+- **Notes & explicit scope limits (Fable `8059067364`):**
+  - **`stray-offset` strictness:** In `validate_gso_tcpv4_hdr` (`gso.rs:323`), on Rx even when `VIRTIO_NET_HDR_F_NEEDS_CSUM` is clear (`flags == 0` or `DATA_VALID`), any nonzero `csum_start` or `csum_offset` triggers strict `csum_start == ip_hdr_len && csum_offset == 16 && end <= total_hdr_len` validation.
+  - **`gso_size` small-MSS segment count bound (`IO11`/`IT04`):** `validate_gso_tcpv4_hdr` enforces `1 <= gso_size <= ext_mss`; a peer sending `gso_size = 1` on a `65_484`-byte TCP payload could expand into up to `65_484` segments during software segmentation. `IO11`/`IT04` should enforce a minimum `gso_size` or cap emitted segment counts where software segmentation runs.
+  - **Deferred to `IT04`:** Differential verification of `software_segment_gso_tcpv4` (TSO on vs. off end-to-end payload equivalence).
+  - **Kani 64 KiB array bound:** Reading/writing a symbolic offset inside a `65_524`-byte CBMC array times out; Kani verifies full symbolic parsers on `16..=80`-byte arrays plus zero-alloc `65_523..=65_525` / `usize::MAX` `VirtioNetHdr` boundaries and `u16::MAX` checksum-offset overflow checks, while `net40_parser_props.rs` fuzzes full `65_524`/`65_525`-byte heap buffers deterministically across 160,000 frames.
+- Verification (`Kani Rust Verifier 0.68.0`, `CBMC 6.11.0`, `CARGO_BUILD_JOBS=2`):
+  - `cargo kani -p net-core --output-format terse` (all 12 harnesses verified across targeted runs; 9 bounded + 3 final boundary/framing harnesses): **12 / 12 harnesses `VERIFICATION:- SUCCESSFUL`, 0 failures, 73 / 73 `kani::cover!` properties satisfied** (~738.9s sum of CBMC verification times).
+  - `git diff origin/main -- Cargo.toml Cargo.lock`: empty.
+  - `python3 scripts/check-unsafe.py`: OK.
+  - `cargo fmt --all -- --check`: OK.
+  - `cargo clippy --locked -p net-core --all-targets -- -D warnings`: OK.
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --locked -p net-core --no-deps`: OK.
+  - `cargo test --locked -p net-core`: **19 (`l3_interface`) + 9 (`net02_gso_gro`) + 12 (`net40_parser_props`) + 2 doc-tests = 42 passed, 0 failed**.
+  - `cargo check --locked -p net-core --target x86_64-unknown-none`: OK.
 
 ## LX40
 

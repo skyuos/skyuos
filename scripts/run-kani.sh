@@ -12,6 +12,7 @@ KANI_PACKAGES=(
     "virtio-guest"
     "ostd-hv"
     "partition0-io"
+    "net-core"
 )
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
