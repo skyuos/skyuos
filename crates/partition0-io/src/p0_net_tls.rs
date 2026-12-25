@@ -1975,12 +1975,12 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         }
 
         // On TCP RST, writes fail immediately (`session.peer_rst`), while any
-        // already-received TLS records (including a queued `close_notify`) keep
-        // decrypting under RX backpressure or `hit_iter_cap` until drained.
+        // already-received TCP/TLS bytes (including a queued `close_notify`) keep
+        // decrypting until `tcp_done_recv`, `rx_backpressured`, and `hit_iter_cap` clear.
         if session.terminal_error.is_none()
             && !session.tls_closed
             && !session.peer_close_notify
-            && (session.peer_rst || tcp_done_recv)
+            && tcp_done_recv
             && !rx_backpressured
             && !hit_iter_cap
         {
@@ -2028,12 +2028,12 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         // Progress-based TX stall timeout keyed off cumulative ACKed bytes so
         // continuous full-pipeline uploads never falsely time out while stalled
-        // peers deterministically fail at `stall_timeout`.
+        // peers deterministically fail at `stall_timeout`. Skip once `peer_rst` is set.
         let tx_bytes_acked = session
             .tx_bytes_queued_to_tcp
             .saturating_sub(socket.send_queue() as u64);
         let has_pending_tx = socket.send_queue() > 0 || !session.outgoing_tls.is_empty();
-        if has_pending_tx && !session.tls_closed {
+        if has_pending_tx && !session.tls_closed && !session.peer_rst {
             match session.tx_stall_since_ns {
                 None => {
                     session.tx_stall_since_ns = Some(now_ns);

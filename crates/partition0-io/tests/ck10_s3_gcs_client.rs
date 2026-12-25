@@ -504,6 +504,9 @@ struct TlsHttpServer {
     responded: bool,
     queue_close_notify: bool,
     sent_close_notify: bool,
+    early_403_rst_once: bool,
+    skip_close_notify_once: bool,
+    force_rst_after_tx: bool,
     handler: Arc<Mutex<dyn FnMut(ParsedHttpReq) -> Vec<u8> + Send>>,
 }
 
@@ -583,6 +586,9 @@ impl TlsHttpServer {
             responded: false,
             queue_close_notify: false,
             sent_close_notify: false,
+            early_403_rst_once: false,
+            skip_close_notify_once: false,
+            force_rst_after_tx: false,
             handler,
         }
     }
@@ -596,6 +602,7 @@ impl TlsHttpServer {
         self.responded = false;
         self.queue_close_notify = false;
         self.sent_close_notify = false;
+        self.force_rst_after_tx = false;
         let sock = self.sockets.get_mut::<TcpSocket>(self.tcp_handle);
         sock.abort();
         sock.listen(SERVER_PORT).unwrap();
@@ -652,11 +659,26 @@ impl TlsHttpServer {
                             keep_going = true;
                         }
                         if !self.responded {
-                            if let Some(req) = try_parse_http_request(&self.rx_plaintext) {
+                            if self.early_403_rst_once
+                                && self.rx_plaintext.windows(4).any(|w| w == b"\r\n\r\n")
+                            {
+                                self.early_403_rst_once = false;
+                                let resp = build_http_resp(403, "Forbidden", &[], b"denied");
+                                self.tx_plaintext.extend(resp);
+                                self.responded = true;
+                                self.queue_close_notify = false;
+                                self.force_rst_after_tx = true;
+                                keep_going = true;
+                            } else if let Some(req) = try_parse_http_request(&self.rx_plaintext) {
                                 let resp = (self.handler.lock().unwrap())(req);
                                 self.tx_plaintext.extend(resp);
                                 self.responded = true;
-                                self.queue_close_notify = true;
+                                if self.skip_close_notify_once {
+                                    self.skip_close_notify_once = false;
+                                    self.queue_close_notify = false;
+                                } else {
+                                    self.queue_close_notify = true;
+                                }
                                 keep_going = true;
                             }
                         }
@@ -717,7 +739,25 @@ impl TlsHttpServer {
                 self.outgoing_tls.drain(..n);
             }
         }
-        if self.sent_close_notify && self.outgoing_tls.is_empty() && self.tx_plaintext.is_empty() {
+        if self.force_rst_after_tx && self.outgoing_tls.is_empty() && self.tx_plaintext.is_empty() {
+            if self.early_403_rst_once {
+                self.early_403_rst_once = false;
+            }
+            if !self.device.tx.is_empty() {
+                // Let the driver deliver the queued 403 segment before sending RST.
+            } else {
+                let _ = self
+                    .iface
+                    .poll(instant, &mut self.device, &mut self.sockets);
+                if self.device.tx.is_empty() {
+                    let sock = self.sockets.get_mut::<TcpSocket>(self.tcp_handle);
+                    sock.abort();
+                }
+            }
+        } else if ((self.responded && !self.queue_close_notify) || self.sent_close_notify)
+            && self.outgoing_tls.is_empty()
+            && self.tx_plaintext.is_empty()
+        {
             sock.close();
         }
         let _ = self
@@ -2486,4 +2526,135 @@ fn p2_4_s3_reconcile_xml_503_and_forged_blake3_mismatch_abort() {
     *mode.lock().unwrap() = 4;
     store.put_object("rec/invalidxml", &big).unwrap();
     assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+}
+
+#[test]
+fn p2_1_early_403_plus_rst_on_100k_put_returns_403_with_zero_retries() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(97)),
+        TestKey::ed25519(make_seed(98)),
+        &[S3_HOST],
+    );
+    // Inject 403 + immediate TCP RST as soon as headers arrive on a 100 KiB PUT.
+    let s2 = Arc::new(Mutex::new(S3ServerState::default()));
+    let handler = Arc::new(Mutex::new(move |req| handle_s3_request(&s2, req)));
+    let mut server = TlsHttpServer::new(&bundle, true, 198, handler);
+    server.early_403_rst_once = true;
+    let (ep, tls_cfg) = make_endpoint(&bundle, 98, MIN_UNIX_FLOOR);
+    let creds = AwsCredentials::new(S3_ACCESS_KEY, S3_SECRET_KEY).unwrap();
+    let cfg = S3Config::new(
+        S3_HOST,
+        SERVER_IP,
+        S3_BUCKET,
+        S3_REGION,
+        creds,
+        MIN_UNIX_FLOOR,
+    )
+    .unwrap();
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut store = S3ObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+    let payload = vec![0x77u8; 100 * 1024];
+    assert_eq!(
+        store.put_object("early/403", &payload),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::HttpStatus(403)));
+    assert_eq!(store.driver().retries, 0);
+}
+
+#[test]
+fn p2_3_gcs_pinned_404_refetches_metadata_and_succeeds() {
+    let bundle = make_cert_bundle(
+        TestKey::p256([0x91; 32]),
+        TestKey::p256([0x92; 32]),
+        &[GCS_HOST],
+    );
+    let state = Arc::new(Mutex::new(GcsServerState::default()));
+    let overwrite_once = Arc::new(Mutex::new(true));
+    let handler = Arc::new(Mutex::new({
+        let state = state.clone();
+        let overwrite_once = overwrite_once.clone();
+        move |req: ParsedHttpReq| {
+            let mut flag = overwrite_once.lock().unwrap();
+            if *flag && req.method == "GET" && req.query_param("alt") == Some("media") {
+                *flag = false;
+                // Simulate concurrent overwrite between metadata GET and pinned media GET.
+                let mut st = state.lock().unwrap();
+                st.next_generation += 1;
+                let new_gen = st.next_generation;
+                let new_data = b"version-2".to_vec();
+                let new_crc = base64_encode(&crc32c_checksum(&new_data).to_be_bytes());
+                let new_b3 = hex_encode(blake3::hash(&new_data).as_bytes());
+                st.objects.insert(
+                    "race/key".to_string(),
+                    StoredGcsObj {
+                        data: new_data,
+                        crc32c_b64: new_crc,
+                        blake3_hex: Some(new_b3),
+                        generation: new_gen,
+                    },
+                );
+            }
+            drop(flag);
+            handle_gcs_request(&state, req)
+        }
+    }));
+    let server = TlsHttpServer::new(&bundle, false, 199, handler);
+    let (ep, tls_cfg) = make_endpoint(&bundle, 99, MIN_UNIX_FLOOR);
+    let creds = GcsCredentials::new(GCS_TOKEN).unwrap();
+    let cfg = GcsConfig::new(GCS_HOST, SERVER_IP, GCS_BUCKET, creds, MIN_UNIX_FLOOR).unwrap();
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut store = GcsObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+    store.put_object("race/key", b"version-1").unwrap();
+    // Pinned GET for gen 1 hits 404, refetches metadata for gen 2, and succeeds.
+    assert_eq!(store.get_object("race/key").unwrap(), b"version-2");
+    assert_eq!(store.driver().retries, 1);
+}
+
+#[test]
+fn p2_4_s3_503_fin_without_close_notify_is_retried_and_succeeds() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(99)),
+        TestKey::ed25519(make_seed(100)),
+        &[S3_HOST],
+    );
+    let state = Arc::new(Mutex::new(S3ServerState::default()));
+    state.lock().unwrap().fail_503_count = 1;
+    let handler = Arc::new(Mutex::new({
+        let state = state.clone();
+        move |req| handle_s3_request(&state, req)
+    }));
+    let mut server = TlsHttpServer::new(&bundle, true, 200, handler);
+    server.skip_close_notify_once = true;
+    let (ep, tls_cfg) = make_endpoint(&bundle, 100, MIN_UNIX_FLOOR);
+    let creds = AwsCredentials::new(S3_ACCESS_KEY, S3_SECRET_KEY).unwrap();
+    let cfg = S3Config::new(
+        S3_HOST,
+        SERVER_IP,
+        S3_BUCKET,
+        S3_REGION,
+        creds,
+        MIN_UNIX_FLOOR,
+    )
+    .unwrap();
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut store = S3ObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+    let r = store.put_object("fin/503", b"payload").unwrap();
+    assert_eq!(r.blake3_256, *blake3::hash(b"payload").as_bytes());
+    assert_eq!(store.driver().retries, 1);
 }

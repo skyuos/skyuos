@@ -2203,6 +2203,37 @@ fn drive_http_session<T: P0NetTransport, D: ClientDriver<T>>(
                     driver.step(endpoint, now_ns, now_unix);
                 }
                 Err(P0NetError::WouldBlock) => {}
+                Err(P0NetError::PeerClosedWithoutCloseNotify) => {
+                    // Drain any already-authenticated early HTTP response (e.g., 403 + RST
+                    // during a large PUT) before reporting truncation so non-retryable 4xx
+                    // statuses are preserved with 0 retries.
+                    loop {
+                        match endpoint.read_plaintext(sid, &mut read_buf) {
+                            Ok(0) => return parser.finish_eof(),
+                            Ok(n) => {
+                                let mut feed_res = parser.feed(&read_buf[..n])?;
+                                while let Some(resp) = feed_res {
+                                    if (100..200).contains(&resp.status) {
+                                        let leftover = core::mem::take(&mut parser.buf);
+                                        parser = HttpResponseParser::new(limits, is_head);
+                                        feed_res = if leftover.is_empty() {
+                                            None
+                                        } else {
+                                            parser.feed(&leftover)?
+                                        };
+                                        continue;
+                                    }
+                                    return Ok(resp);
+                                }
+                            }
+                            Err(P0NetError::WouldBlock) => break,
+                            Err(e) => return Err(ClientError::Transport(e)),
+                        }
+                    }
+                    return Err(ClientError::Transport(
+                        P0NetError::PeerClosedWithoutCloseNotify,
+                    ));
+                }
                 Err(e) => return Err(ClientError::Transport(e)),
             }
         }
@@ -3762,15 +3793,40 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
             // GCS `alt=media` responses do not carry `x-goog-meta-*` headers; read
             // authoritative `size`, `generation`, `crc32c`, and `metadata.skyuos-blake3`
             // from the JSON object resource first and pin the media GET to that generation.
-            let (meta_ref, meta_crc, generation) = self.fetch_object_metadata(key)?;
-            let media_target = match generation {
-                Some(ref g) => format!("{target}&generation={g}"),
-                None => target.clone(),
-            };
+            // Use a single flat retry loop (no nested `(max_retries+1)^2` retries) so a
+            // concurrent overwrite between metadata and media GET (404 on old generation)
+            // cleanly refetches metadata and retries within `max_retries`.
+            let (mut meta_ref, mut meta_crc, mut generation) = self.fetch_object_metadata(key)?;
             let mut resp_opt = None;
             for attempt in 0..=self.config.max_retries {
-                match self.request_with_retry("GET", &media_target, &[], &[]) {
+                let media_target = match generation {
+                    Some(ref g) => format!("{target}&generation={g}"),
+                    None => target.clone(),
+                };
+                match self.request_once("GET", &media_target, &[], &[]) {
                     Ok(r) => {
+                        if is_retryable_status(r.status) {
+                            if attempt < self.config.max_retries {
+                                let delay = retry_delay_ms(&r, attempt + 1);
+                                self.driver
+                                    .on_retry_with_delay(attempt + 1, r.status, delay);
+                                continue;
+                            }
+                            return Err(ClientError::RetryExhausted(r.status));
+                        }
+                        if r.status == 404
+                            && generation.is_some()
+                            && attempt < self.config.max_retries
+                        {
+                            let delay = (100u64.saturating_mul(1u64 << attempt.min(8)))
+                                .min(MAX_RETRY_AFTER_MS);
+                            self.driver.on_retry_with_delay(attempt + 1, 404, delay);
+                            let (new_ref, new_crc, new_gen) = self.fetch_object_metadata(key)?;
+                            meta_ref = new_ref;
+                            meta_crc = new_crc;
+                            generation = new_gen;
+                            continue;
+                        }
                         resp_opt = Some(r);
                         break;
                     }

@@ -3234,3 +3234,101 @@ fn p2_1_close_with_queued_plaintext_tx_under_rx_backpressure_does_not_hang() {
     }
     assert_ne!(ep.session_state(sid).unwrap(), P0SessionState::Established);
 }
+
+#[test]
+fn p2_2_large_256k_rx_buffer_drains_500k_body_with_close_notify_and_rst() {
+    // 500,000 B body with 256 KiB plaintext_rx and 256 KiB tcp_rx + close_notify + RST
+    // must deliver all 500,000 bytes (no RST drop of bytes left in TCP RX buffer).
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(28)),
+        TestKey::ed25519(make_seed(29)),
+        "SkyuOS CA",
+        &["bulk.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 28);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(28))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(256 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(256 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "bulk.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    let expected: Vec<u8> = (0..500_000usize).map(|i| (i * 37 + 11) as u8).collect();
+    srv.tx_plaintext.extend(expected.iter().copied());
+    srv.queue_close_notify = true;
+
+    let mut received = Vec::with_capacity(expected.len());
+    let mut buf = [0u8; 16 * 1024];
+    let mut sent_rst = false;
+    for _ in 0..400 {
+        pump(
+            &mut ep,
+            &mut srv,
+            &mut now_ns,
+            NOW_UNIX_VALID,
+            2,
+            &mut fault,
+        );
+        if !sent_rst
+            && srv.tx_plaintext.is_empty()
+            && srv.sent_close_notify
+            && srv.outgoing_tls.is_empty()
+            && srv
+                .sockets
+                .get_mut::<TcpSocket>(srv.tcp_handle)
+                .send_queue()
+                == 0
+        {
+            // Peer sends TCP RST only after all 500,000 bytes + close_notify have
+            // arrived on the wire at the client (buffered across tcp_rx/incoming_tls/plaintext_rx).
+            srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle).abort();
+            sent_rst = true;
+            pump(
+                &mut ep,
+                &mut srv,
+                &mut now_ns,
+                NOW_UNIX_VALID,
+                2,
+                &mut fault,
+            );
+        }
+        loop {
+            match ep.read_plaintext(sid, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(P0NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected truncation at {}: {e:?}", received.len()),
+            }
+        }
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}
