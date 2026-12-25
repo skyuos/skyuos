@@ -38,6 +38,9 @@ jobs:
       - name: LX30 LTP syscall conformance subset under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-lx30.sh
 
+      - name: LX31 runtime smoke suite under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
+        run: ./scripts/run-qemu-lx31.sh
+
       - name: Clippy IT02 bare-metal targets
         run: |
           RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft" --cfg polyval_backend="soft"' \

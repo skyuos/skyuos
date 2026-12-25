@@ -1,0 +1,1834 @@
+//! Integration tests for `LX31-runtime-python-node`:
+//! - Lazy zero-frame 512 MiB `PROT_NONE | MAP_NORESERVE` reservations, `mprotect`, `MADV_DONTNEED`,
+//!   CoW `fork`, and O(1) `teardown_step`.
+//! - Full 5-domain `AgentKernel` smoke suite (files, processes, threads + futex + rseq, timers +
+//!   `poll`/`ppoll`, and TCP/UDP sockets over `LX15` `SocketStack`) plus Python 3.12 / Node.js 22
+//!   startup syscalls (`getcwd`, `chdir`, `newfstatat`, `access`/`faccessat`/`faccessat2`,
+//!   `readlink`/`readlinkat`, `ioctl`, `madvise`, `capget`, `prctl`, `sched_getaffinity`,
+//!   `sched_yield`, `getrusage`, `sigaltstack`).
+//! - `rseq` abort on signal delivery (`SIGSEGV` on malformed `rseq_cs`).
+//! - `PT_INTERP` dynamic `ET_DYN` ELF load (`AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_RANDOM`).
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use frame_api::{EventMask, FrameError, VerifiedFrame, VmSpaceOps};
+use frame_mock::{MockConfig, MockDmaRegion, MockFrame, MockUserSpace};
+use hv_abi::{
+    BootInfo, MmuOp, MmuProgress, ProtFlags, SnapAck, UserExitInfo, UserExitReason, UserRegs,
+    INIT_CMDLINE_MAX, PAGE_SIZE,
+};
+use linux_abi::agent_kernel::{AgentKernel, AgentKernelConfig};
+use linux_abi::errno::Errno;
+use linux_abi::execve::{
+    load_elf_image, ExecveParams, AT_BASE, AT_ENTRY, AT_PHDR, AT_RANDOM, DEFAULT_INTERP_LOAD_BIAS,
+    DEFAULT_PIE_LOAD_BIAS, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC,
+    EM_X86_64, ET_DYN, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_INTERP, PT_LOAD, USER_STACK_TOP,
+};
+use linux_abi::fd_table::{FD_CLOEXEC, F_GETFD, F_GETFL, O_CREAT, O_NONBLOCK, O_RDWR};
+use linux_abi::file_mmap::FilePageCache;
+use linux_abi::frame_alloc::FrameAllocator;
+use linux_abi::futex_rseq::{RSEQ_ABI_SIZE, RSEQ_FLAG_UNREGISTER};
+use linux_abi::page_fault::{resolve_page_fault, PF_ERR_USER, PF_ERR_WRITE};
+use linux_abi::process::{
+    CloneArgs, Credentials, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_SIGHAND,
+    CLONE_THREAD, CLONE_VM,
+};
+use linux_abi::runtime_syscalls::{
+    PollFd, _LINUX_CAPABILITY_VERSION_3, AT_EACCESS, CAP_DATA_SIZE, CAP_HEADER_SIZE, FIOCLEX,
+    FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED, MADV_FREE, MADV_NORMAL, POLLFD_SIZE, PR_GET_DUMPABLE,
+    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, R_OK, SIGSTACK_SIZE,
+    TASK_COMM_LEN, TCGETS, TIOCGWINSZ, W_OK, X_OK,
+};
+use linux_abi::scheduler::{TimeSpec, CLOCK_MONOTONIC};
+use linux_abi::signals::{SIGUSR1, SS_DISABLE};
+use linux_abi::socket_syscalls::{SockAddrIn, AF_INET, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
+use linux_abi::syscall::{
+    SYS_ACCESS, SYS_CAPGET, SYS_CHDIR, SYS_CLOCK_GETTIME, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT,
+    SYS_EVENTFD2, SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCNTL, SYS_FORK,
+    SYS_GETCWD, SYS_GETRUSAGE, SYS_IOCTL, SYS_KILL, SYS_MADVISE, SYS_MKDIRAT, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_PIPE2, SYS_POLL,
+    SYS_PPOLL, SYS_PRCTL, SYS_READLINK, SYS_READLINKAT, SYS_RECVFROM, SYS_RSEQ,
+    SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SENDTO, SYS_SIGALTSTACK, SYS_SOCKET, SYS_WAIT4,
+    SYS_WRITE,
+};
+use linux_abi::vm_mappings::{MmapFlags, PageSlot, VmMapSet};
+use linux_abi::wait_queue::{POLLIN, POLLNVAL};
+use linux_abi::{
+    EntropyError, EntropyMode, EntropySource, RUSAGE_SIZE, STAT_SIZE_BYTES, S_IFMT, S_IFREG,
+};
+use net_core::{
+    instant_from_nanos, L3Config, L3Interface, NetDevice, NetTokenTransport, PollOutcome,
+    RecvFlags, RxFillStatus, SendFlags, ShutdownHow, SocketAddrV4, SocketError, SocketHandleId,
+    SocketOps, SocketOption, SocketOptionValue, SocketReadiness, SocketStack, TransportError,
+    TransportSlotCounts,
+};
+use snapfs_core::{BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, PoolLayout, SnapFs};
+use virtio_guest::net::VirtioNetHdr;
+
+const CLIENT_IP: [u8; 4] = [10, 0, 2, 2];
+const SERVER_IP: [u8; 4] = [10, 0, 2, 1];
+const EXT_MTU: u16 = 1500;
+const EXT_MSS: u16 = 1460;
+const AT_FDCWD: u64 = (-100i64) as u64;
+const SCRATCH_VA: u64 = 0x0080_0000;
+const MAP_PRIV_ANON: u64 = 0x22;
+const MAP_PRIV_ANON_FIXED: u64 = 0x32;
+const MAP_NORESERVE: u64 = 0x4000;
+const MAP_POPULATE: u64 = 0x8000;
+const MAP_STACK: u64 = 0x2_0000;
+const RSEQ_SIG: u64 = 0x5305_3053;
+const TOTAL_BLOCKS: u64 = 256;
+
+type FrameQueue = Rc<RefCell<VecDeque<(VirtioNetHdr, Vec<u8>)>>>;
+
+#[derive(Clone, Default)]
+struct FramePipe {
+    a_to_b: FrameQueue,
+    b_to_a: FrameQueue,
+}
+
+impl FramePipe {
+    fn new_pair() -> (PipeTransport, PipeTransport) {
+        let p = Self::default();
+        (
+            PipeTransport {
+                tx: p.a_to_b.clone(),
+                rx: p.b_to_a.clone(),
+            },
+            PipeTransport {
+                tx: p.b_to_a,
+                rx: p.a_to_b,
+            },
+        )
+    }
+}
+
+struct PipeTransport {
+    tx: FrameQueue,
+    rx: FrameQueue,
+}
+
+struct PipeRxToken {
+    payload: Vec<u8>,
+}
+
+impl NetTokenTransport for PipeTransport {
+    type RxToken = PipeRxToken;
+
+    fn fill_rx(&mut self) -> Result<RxFillStatus, TransportError> {
+        Ok(RxFillStatus {
+            posted: 0,
+            should_notify: false,
+        })
+    }
+
+    fn poll_rx_token(
+        &mut self,
+    ) -> Result<Option<(Self::RxToken, VirtioNetHdr, usize)>, TransportError> {
+        let Some((hdr, payload)) = self.rx.borrow_mut().pop_front() else {
+            return Ok(None);
+        };
+        let len = payload.len();
+        Ok(Some((PipeRxToken { payload }, hdr, len)))
+    }
+
+    fn read_rx_payload(
+        &self,
+        token: &Self::RxToken,
+        payload_off: usize,
+        dst: &mut [u8],
+    ) -> Result<(), TransportError> {
+        let end = payload_off
+            .checked_add(dst.len())
+            .ok_or(TransportError::OutOfBounds)?;
+        if end > token.payload.len() {
+            return Err(TransportError::OutOfBounds);
+        }
+        dst.copy_from_slice(&token.payload[payload_off..end]);
+        Ok(())
+    }
+
+    fn repost_rx_token(&mut self, _token: Self::RxToken) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
+    fn release_rx_token(&mut self, _token: Self::RxToken) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn submit_tx(&mut self, header: &VirtioNetHdr, payload: &[u8]) -> Result<bool, TransportError> {
+        self.tx.borrow_mut().push_back((*header, payload.to_vec()));
+        Ok(true)
+    }
+
+    fn reclaim_tx(&mut self) -> Result<usize, TransportError> {
+        Ok(0)
+    }
+
+    fn can_transmit(&self) -> bool {
+        true
+    }
+
+    fn slot_counts(&self) -> TransportSlotCounts {
+        TransportSlotCounts {
+            rx_free: 16,
+            rx_in_flight: 16,
+            tx_free: 16,
+            tx_in_flight: 0,
+        }
+    }
+}
+
+fn build_stack(
+    local_ip: [u8; 4],
+    gateway: [u8; 4],
+    seed: u64,
+    transport: PipeTransport,
+) -> SocketStack<PipeTransport> {
+    let cfg = L3Config::new(local_ip, 30, gateway, EXT_MTU, EXT_MSS, seed).unwrap();
+    let mut dev = NetDevice::try_new(transport, EXT_MTU, EXT_MSS).unwrap();
+    let iface = L3Interface::new(cfg, &mut dev, instant_from_nanos(0)).unwrap();
+    SocketStack::from_interface(iface, dev).unwrap()
+}
+
+struct SharedPeer {
+    stack: SocketStack<PipeTransport>,
+    tcp_listen: SocketHandleId,
+    tcp_conn: Option<SocketHandleId>,
+    udp_sock: SocketHandleId,
+    got_tcp: Arc<Mutex<Vec<u8>>>,
+    got_udp: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SharedPeer {
+    fn new(tr: PipeTransport, got_tcp: Arc<Mutex<Vec<u8>>>, got_udp: Arc<Mutex<Vec<u8>>>) -> Self {
+        let mut stack = build_stack(SERVER_IP, CLIENT_IP, 0x2222, tr);
+        let tcp_listen = stack.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        stack
+            .bind(tcp_listen, SocketAddrV4::new(SERVER_IP, 9000))
+            .unwrap();
+        stack.listen(tcp_listen, 4).unwrap();
+        let udp_sock = stack.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        stack
+            .bind(udp_sock, SocketAddrV4::new(SERVER_IP, 9001))
+            .unwrap();
+        Self {
+            stack,
+            tcp_listen,
+            tcp_conn: None,
+            udp_sock,
+            got_tcp,
+            got_udp,
+        }
+    }
+
+    fn pump(&mut self, now_ns: u64) {
+        let _ = self.stack.poll(now_ns);
+        if self.tcp_conn.is_none() {
+            if let Ok((c, _)) = self.stack.accept(self.tcp_listen) {
+                self.tcp_conn = Some(c);
+            }
+        }
+        if let Some(c) = self.tcp_conn {
+            let mut buf = [0u8; 256];
+            if let Ok(n) = self.stack.recv(c, &mut buf, RecvFlags::default()) {
+                if n > 0 {
+                    self.got_tcp.lock().unwrap().extend_from_slice(&buf[..n]);
+                    let _ = self.stack.send(c, &buf[..n], SendFlags::default());
+                }
+            }
+        }
+        let mut buf = [0u8; 256];
+        if let Ok((n, Some(from))) =
+            self.stack
+                .recvfrom(self.udp_sock, &mut buf, RecvFlags::default())
+        {
+            if n > 0 {
+                self.got_udp.lock().unwrap().extend_from_slice(&buf[..n]);
+                let _ =
+                    self.stack
+                        .sendto(self.udp_sock, &buf[..n], SendFlags::default(), Some(from));
+            }
+        }
+        let _ = self.stack.poll(now_ns);
+    }
+}
+
+struct ClientNetStack {
+    inner: SocketStack<PipeTransport>,
+    peer: SharedPeer,
+    now_ns: u64,
+}
+
+impl ClientNetStack {
+    fn sync_peer(&mut self) {
+        let _ = self.inner.poll(self.now_ns);
+        self.peer.pump(self.now_ns);
+        let _ = self.inner.poll(self.now_ns);
+    }
+}
+
+impl linux_abi::SocketPollOps for ClientNetStack {
+    fn poll(&mut self, now_ns: u64) -> PollOutcome {
+        self.now_ns = now_ns;
+        let out = self.inner.poll(now_ns);
+        self.peer.pump(now_ns);
+        let out2 = self.inner.poll(now_ns);
+        let mut rc = out.readiness_changes;
+        rc.extend(out2.readiness_changes);
+        PollOutcome {
+            socket_state_changed: out.socket_state_changed || out2.socket_state_changed,
+            next_poll_delay_ns: out2.next_poll_delay_ns.or(out.next_poll_delay_ns),
+            rx_notify: out.rx_notify || out2.rx_notify,
+            tx_notify: out.tx_notify || out2.tx_notify,
+            readiness_changes: rc,
+        }
+    }
+
+    fn open_socket_count(&self) -> usize {
+        self.inner.open_socket_count()
+    }
+
+    fn pending_close_count(&self) -> usize {
+        self.inner.pending_close_count()
+    }
+}
+
+impl SocketOps for ClientNetStack {
+    fn socket(&mut self, d: i32, t: i32, p: i32) -> Result<SocketHandleId, SocketError> {
+        self.inner.socket(d, t, p)
+    }
+    fn bind(&mut self, h: SocketHandleId, a: SocketAddrV4) -> Result<(), SocketError> {
+        self.inner.bind(h, a)
+    }
+    fn listen(&mut self, h: SocketHandleId, b: usize) -> Result<(), SocketError> {
+        self.inner.listen(h, b)
+    }
+    fn accept(&mut self, h: SocketHandleId) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+        self.inner.accept(h)
+    }
+    fn connect(&mut self, h: SocketHandleId, a: SocketAddrV4) -> Result<(), SocketError> {
+        let r = self.inner.connect(h, a);
+        self.sync_peer();
+        r
+    }
+    fn send(&mut self, h: SocketHandleId, buf: &[u8], f: SendFlags) -> Result<usize, SocketError> {
+        let r = self.inner.send(h, buf, f);
+        self.sync_peer();
+        r
+    }
+    fn sendto(
+        &mut self,
+        h: SocketHandleId,
+        buf: &[u8],
+        f: SendFlags,
+        to: Option<SocketAddrV4>,
+    ) -> Result<usize, SocketError> {
+        let r = self.inner.sendto(h, buf, f, to);
+        self.sync_peer();
+        r
+    }
+    fn recv(
+        &mut self,
+        h: SocketHandleId,
+        buf: &mut [u8],
+        f: RecvFlags,
+    ) -> Result<usize, SocketError> {
+        self.sync_peer();
+        self.inner.recv(h, buf, f)
+    }
+    fn recvfrom(
+        &mut self,
+        h: SocketHandleId,
+        buf: &mut [u8],
+        f: RecvFlags,
+    ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+        self.sync_peer();
+        self.inner.recvfrom(h, buf, f)
+    }
+    fn shutdown(&mut self, h: SocketHandleId, how: ShutdownHow) -> Result<(), SocketError> {
+        self.inner.shutdown(h, how)
+    }
+    fn close(&mut self, h: SocketHandleId) -> Result<(), SocketError> {
+        self.inner.close(h)
+    }
+    fn getsockname(&self, h: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+        self.inner.getsockname(h)
+    }
+    fn getpeername(&self, h: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+        self.inner.getpeername(h)
+    }
+    fn getsockopt(
+        &mut self,
+        h: SocketHandleId,
+        o: SocketOption,
+    ) -> Result<SocketOptionValue, SocketError> {
+        self.inner.getsockopt(h, o)
+    }
+    fn setsockopt(
+        &mut self,
+        h: SocketHandleId,
+        o: SocketOption,
+        v: SocketOptionValue,
+    ) -> Result<(), SocketError> {
+        self.inner.setsockopt(h, o, v)
+    }
+    fn poll_readiness(&self, h: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+        self.inner.poll_readiness(h)
+    }
+    fn max_udp_payload_len(&self) -> usize {
+        self.inner.max_udp_payload_len()
+    }
+}
+
+#[derive(Clone)]
+struct MemBlk {
+    disk: Rc<RefCell<Vec<u8>>>,
+    blocks: u64,
+}
+
+impl BlockIo for MemBlk {
+    fn num_blocks(&self) -> u64 {
+        self.blocks
+    }
+    fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+        let off = (start.get() as usize) * 4096;
+        buf.copy_from_slice(&self.disk.borrow()[off..off + buf.len()]);
+        Ok(())
+    }
+    fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
+        let off = (start.get() as usize) * 4096;
+        self.disk.borrow_mut()[off..off + buf.len()].copy_from_slice(buf);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), BlockIoError> {
+        Ok(())
+    }
+}
+
+struct TestEntropy(u8);
+
+impl EntropySource for TestEntropy {
+    fn fill_bytes(&mut self, dst: &mut [u8], _mode: EntropyMode) -> Result<(), EntropyError> {
+        for b in dst.iter_mut() {
+            self.0 = self.0.wrapping_add(13);
+            *b = self.0;
+        }
+        Ok(())
+    }
+    fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno> {
+        self.0 = seed[0];
+        Ok(())
+    }
+}
+
+type RunCb = Box<dyn FnMut(u16, &mut UserRegs, &mut MockUserSpace) -> UserExitInfo>;
+
+struct ScriptedUserSpace {
+    inner: MockUserSpace,
+    cb: RunCb,
+}
+
+impl VmSpaceOps for ScriptedUserSpace {
+    fn untyped_ram_range(&self) -> (u64, u64) {
+        self.inner.untyped_ram_range()
+    }
+    fn map_untyped(
+        &mut self,
+        a: u16,
+        v: u64,
+        g: u64,
+        p: ProtFlags,
+    ) -> Result<MmuProgress, FrameError> {
+        self.inner.map_untyped(a, v, g, p)
+    }
+    fn map_batch(&mut self, a: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+        self.inner.map_batch(a, ops)
+    }
+    fn unmap(&mut self, a: u16, v: u64, l: u64) -> Result<MmuProgress, FrameError> {
+        self.inner.unmap(a, v, l)
+    }
+    fn run_user(&mut self, a: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+        Ok((self.cb)(a, regs, &mut self.inner))
+    }
+    fn copy_from_user(&self, a: u16, v: u64, d: &mut [u8]) -> Result<(), FrameError> {
+        self.inner.copy_from_user(a, v, d)
+    }
+    fn copy_to_user(&mut self, a: u16, v: u64, s: &[u8]) -> Result<(), FrameError> {
+        self.inner.copy_to_user(a, v, s)
+    }
+    fn protect(&mut self, a: u16, v: u64, l: u64, p: ProtFlags) -> Result<MmuProgress, FrameError> {
+        self.inner.protect(a, v, l, p)
+    }
+    fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+        self.inner.read_untyped(gpa, dst)
+    }
+    fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+        self.inner.write_untyped(gpa, src)
+    }
+    fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+        self.inner.zero_untyped_page(gpa)
+    }
+    fn copy_untyped_page(&mut self, src_gpa: u64, dst_gpa: u64) -> Result<(), FrameError> {
+        self.inner.copy_untyped_page(src_gpa, dst_gpa)
+    }
+}
+
+struct TestFrame {
+    us: ScriptedUserSpace,
+    dma: MockDmaRegion,
+    boot_info: BootInfo,
+    step: usize,
+}
+
+impl VerifiedFrame for TestFrame {
+    type UserSpace = ScriptedUserSpace;
+    type DmaRegion = MockDmaRegion;
+
+    fn boot_info(&self) -> &BootInfo {
+        &self.boot_info
+    }
+    fn user_space(&self) -> &Self::UserSpace {
+        &self.us
+    }
+    fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+        &mut self.us
+    }
+    fn dma_region(&self) -> &Self::DmaRegion {
+        &self.dma
+    }
+    fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+        &mut self.dma
+    }
+    fn take_pending_events(&mut self) -> EventMask {
+        EventMask::EMPTY
+    }
+    fn set_events_masked(&mut self, _masked: bool) {}
+    fn dma_notify(&mut self, _dev_queue_mask: u32) {}
+    fn arm_timer(&mut self, _deadline_ns: u64) {}
+    fn monotonic_ns(&self) -> u64 {
+        (self.step as u64) * 1_000_000 + 1_000_000
+    }
+    fn wall_clock_ns(&self) -> u64 {
+        1_700_000_000_000_000_000
+    }
+    fn halt_until_event(&mut self) {
+        self.step += 1;
+    }
+    fn ack_snapshot_commit(&mut self, _ack: &SnapAck) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn syscall_exit(
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    regs: &mut UserRegs,
+) -> UserExitInfo {
+    regs.rax = nr;
+    regs.rdi = a0;
+    regs.rsi = a1;
+    regs.rdx = a2;
+    regs.r10 = a3;
+    regs.r8 = a4;
+    regs.r9 = a5;
+    UserExitInfo {
+        reason: UserExitReason::Syscall as u32,
+        vector: 0,
+        fault_addr: 0,
+        error_code: 0,
+    }
+}
+
+fn make_elf64(
+    e_type: u16,
+    e_entry: u64,
+    phdrs: &[(u32, u32, u64, u64, u64, u64, u64)],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x1000 + payload.len()];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = EV_CURRENT;
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    buf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+    buf[24..32].copy_from_slice(&e_entry.to_le_bytes());
+    buf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+    for (i, &(p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align)) in
+        phdrs.iter().enumerate()
+    {
+        let off = ELF64_EHDR_SIZE + i * ELF64_PHDR_SIZE;
+        buf[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&p_offset.to_le_bytes());
+        buf[off + 16..off + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+        buf[off + 24..off + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+        buf[off + 32..off + 40].copy_from_slice(&p_filesz.to_le_bytes());
+        buf[off + 40..off + 48].copy_from_slice(&p_memsz.to_le_bytes());
+        buf[off + 48..off + 56].copy_from_slice(&p_align.to_le_bytes());
+    }
+    buf[0x1000..].copy_from_slice(payload);
+    buf
+}
+
+fn build_snapfs(files: &[(&str, &[u8])]) -> MemBlk {
+    let layout = PoolLayout::new(TOTAL_BLOCKS, 8).unwrap();
+    let blk = MemBlk {
+        disk: Rc::new(RefCell::new(vec![0u8; (TOTAL_BLOCKS as usize) * 4096])),
+        blocks: TOTAL_BLOCKS,
+    };
+    let mut fs = SnapFs::format(blk.clone(), layout, [0x42; 32], 16, 1000, false).unwrap();
+    let root = fs.root();
+    for &(path, bytes) in files {
+        let name = path.trim_start_matches('/').as_bytes();
+        let h = fs
+            .create(root, name, CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        if !bytes.is_empty() {
+            fs.write(h, 0, bytes, 1000).unwrap();
+        }
+    }
+    fs.sync(1000).unwrap();
+    blk
+}
+
+fn make_test_frame(cmdline: &[u8], cb: RunCb) -> TestFrame {
+    let mock = MockFrame::new(MockConfig {
+        partition_id: 1,
+        kernel_typed_len: 16 * 1024 * 1024,
+        user_untyped_len: 16 * 1024 * 1024,
+        ..MockConfig::default()
+    });
+    let mut bi = *mock.boot_info();
+    bi.blk_capacity_sectors = TOTAL_BLOCKS * 8;
+    bi.ipv4_addr = CLIENT_IP;
+    bi.ipv4_prefix_len = 30;
+    bi.ipv4_gateway = SERVER_IP;
+    bi.ext_mtu = EXT_MTU;
+    bi.ext_mss = EXT_MSS;
+    bi.init_cmdline = [0u8; INIT_CMDLINE_MAX];
+    bi.init_cmdline_len = cmdline.len() as u32;
+    bi.init_cmdline[..cmdline.len()].copy_from_slice(cmdline);
+    bi.validate().unwrap();
+    let (base, len) = mock.user_space().untyped_ram_range();
+    let mock_us = MockUserSpace::new(base, len as usize, 2048);
+    let dma = mock.dma_region().clone();
+    TestFrame {
+        us: ScriptedUserSpace { inner: mock_us, cb },
+        dma,
+        boot_info: bi,
+        step: 0,
+    }
+}
+
+#[test]
+fn lazy_prot_none_512m_mprotect_fault_madvise_dontneed_and_fork() {
+    let mut frame = MockFrame::new(MockConfig {
+        user_untyped_len: 1024 * 1024, // Only 1 MiB physical RAM!
+        pt_quota_frames: 256,
+        ..MockConfig::default()
+    });
+    let (base, len) = frame.user_space().untyped_ram_range();
+    let mut alloc = FrameAllocator::new(base, len).unwrap();
+    let free_before = alloc.free_pages();
+    let mut vmas = VmMapSet::new();
+
+    let huge = 512 * 1024 * 1024u64;
+    let flags = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::NORESERVE;
+    let addr = vmas
+        .mmap(
+            frame.user_space_mut(),
+            &mut alloc,
+            1,
+            0,
+            huge,
+            ProtFlags::NONE,
+            flags,
+        )
+        .unwrap();
+    assert_eq!(
+        alloc.free_pages(),
+        free_before,
+        "PROT_NONE must use 0 physical frames"
+    );
+    assert!(vmas.find(addr).unwrap().is_sparse());
+
+    // Promote 8 KiB subrange to RW without allocating frames yet.
+    let sub = addr + PAGE_SIZE;
+    let rw = ProtFlags::READ.union(ProtFlags::WRITE);
+    vmas.mprotect(frame.user_space_mut(), 1, sub, 2 * PAGE_SIZE, rw)
+        .unwrap();
+    assert_eq!(alloc.free_pages(), free_before);
+    assert_eq!(vmas.len(), 3);
+
+    // Fault first page of promoted subrange -> allocates exactly 1 physical frame.
+    let _ = resolve_page_fault(
+        frame.user_space_mut(),
+        &mut alloc,
+        &mut vmas,
+        1,
+        sub,
+        PF_ERR_USER | PF_ERR_WRITE,
+    )
+    .unwrap();
+    assert_eq!(alloc.free_pages(), free_before - 1);
+    frame
+        .user_space_mut()
+        .copy_to_user(1, sub, &[0xAB; 16])
+        .unwrap();
+
+    // Fork CoW shares sparse 512 MiB tails with 0 frame cost and dense 8 KiB middle.
+    let mut child_vmas = VmMapSet::new();
+    vmas.share_cow_into(frame.user_space_mut(), &mut alloc, 1, 2, &mut child_vmas)
+        .unwrap();
+    assert_eq!(alloc.free_pages(), free_before - 1);
+    assert_eq!(
+        vmas.find(sub).unwrap().page_slot(sub),
+        child_vmas.find(sub).unwrap().page_slot(sub)
+    );
+    assert!(child_vmas.find(addr).unwrap().is_sparse());
+
+    // Tear down child quickly (sparse tails drop in O(1)).
+    let mut steps = 0;
+    while !child_vmas
+        .teardown_step(frame.user_space_mut(), &mut alloc, 2)
+        .unwrap()
+    {
+        steps += 1;
+        assert!(steps < 10, "sparse teardown must be O(1)");
+    }
+    assert_eq!(alloc.free_pages(), free_before - 1);
+
+    // MADV_DONTNEED releases and scrubs the parent's frame back to DemandZero + sparse.
+    vmas.madvise_dontneed(frame.user_space_mut(), &mut alloc, 1, sub, 2 * PAGE_SIZE)
+        .unwrap();
+    assert_eq!(alloc.free_pages(), free_before);
+    assert_eq!(vmas.page_slot(sub).unwrap().2, PageSlot::DemandZero);
+    assert!(vmas.find(sub).unwrap().is_sparse());
+
+    // Re-fault yields zeroed memory.
+    let _ = resolve_page_fault(
+        frame.user_space_mut(),
+        &mut alloc,
+        &mut vmas,
+        1,
+        sub,
+        PF_ERR_USER | PF_ERR_WRITE,
+    )
+    .unwrap();
+    let mut check = [0xFFu8; 16];
+    frame
+        .user_space()
+        .copy_from_user(1, sub, &mut check)
+        .unwrap();
+    assert_eq!(check, [0u8; 16]);
+
+    vmas.teardown(frame.user_space_mut(), &mut alloc, 1)
+        .unwrap();
+    assert_eq!(alloc.free_pages(), free_before);
+}
+
+#[test]
+fn agent_kernel_5_domain_and_startup_syscalls_smoke() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+
+    let (client_tr, peer_tr) = FramePipe::new_pair();
+    let got_tcp = Arc::new(Mutex::new(Vec::new()));
+    let got_udp = Arc::new(Mutex::new(Vec::new()));
+    let peer = SharedPeer::new(peer_tr, got_tcp.clone(), got_udp.clone());
+    let client_stack = ClientNetStack {
+        inner: build_stack(CLIENT_IP, SERVER_IP, 0x1111, client_tr),
+        peer,
+        now_ns: 0,
+    };
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let pfd0 = Arc::new(AtomicI32::new(-1));
+    let pfd1 = Arc::new(AtomicI32::new(-1));
+    let efd = Arc::new(AtomicI32::new(-1));
+    let tcp_fd = Arc::new(AtomicI32::new(-1));
+    let udp_fd = Arc::new(AtomicI32::new(-1));
+    let huge_va = Arc::new(AtomicU64::new(0));
+    let child_pid = Arc::new(AtomicI32::new(0));
+
+    let s = step.clone();
+    let p0 = pfd0.clone();
+    let p1 = pfd1.clone();
+    let ef = efd.clone();
+    let tf = tcp_fd.clone();
+    let uf = udp_fd.clone();
+    let hv = huge_va.clone();
+    let cp = child_pid.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(move |asid, regs, mem| {
+            let k = s.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    0x4000,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                // Domain 1 (files): getcwd("/") -> mkdirat -> chdir -> openat -> write -> close -> newfstatat -> access -> readlink
+                1 => {
+                    assert_eq!(regs.rax, SCRATCH_VA);
+                    syscall_exit(SYS_GETCWD, SCRATCH_VA, 64, 0, 0, 0, 0, regs)
+                }
+                2 => {
+                    assert_eq!(regs.rax, 2);
+                    let mut b = [0u8; 2];
+                    mem.copy_from_user(asid, SCRATCH_VA, &mut b).unwrap();
+                    assert_eq!(&b, b"/\0");
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/d\0").unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 64, 0o755, 0, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA + 64, 0, 0, 0, 0, 0, regs)
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"f.txt\0").unwrap();
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        (O_RDWR | O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                5 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, b"hello").unwrap();
+                    p0.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_WRITE, fd as u64, SCRATCH_VA + 128, 5, 0, 0, 0, regs)
+                }
+                6 => {
+                    assert_eq!(regs.rax, 5);
+                    syscall_exit(
+                        SYS_CLOSE,
+                        p0.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_NEWFSTATAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        SCRATCH_VA + 256,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                8 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut st = [0u8; STAT_SIZE_BYTES];
+                    mem.copy_from_user(asid, SCRATCH_VA + 256, &mut st).unwrap();
+                    let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+                    let size = i64::from_le_bytes(st[48..56].try_into().unwrap());
+                    assert_eq!(mode & S_IFMT, S_IFREG);
+                    assert_eq!(size, 5);
+                    syscall_exit(
+                        SYS_ACCESS,
+                        SCRATCH_VA + 64,
+                        (R_OK | W_OK) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                9 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_FACCESSAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        F_OK as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_FACCESSAT2,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        X_OK as u64,
+                        AT_EACCESS as u64,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                11 => {
+                    assert_eq!(regs.rax, Errno::EACCES.to_linux_ret());
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/proc/self/exe\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_READLINK,
+                        SCRATCH_VA + 64,
+                        SCRATCH_VA + 512,
+                        64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                12 => {
+                    let n = regs.rax as usize;
+                    assert!(n > 0);
+                    let mut b = vec![0u8; n];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut b).unwrap();
+                    assert_eq!(&b, b"/init");
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/proc/self/fd/1\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_READLINKAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        SCRATCH_VA + 512,
+                        64,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                // Startup misc: pipe2 + ioctl + capget + prctl + sched_getaffinity + sched_yield + getrusage + sigaltstack
+                13 => {
+                    assert!(regs.rax > 0);
+                    syscall_exit(SYS_PIPE2, SCRATCH_VA + 600, 0, 0, 0, 0, 0, regs)
+                }
+                14 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut fds = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 600, &mut fds)
+                        .unwrap();
+                    p0.store(
+                        i32::from_le_bytes(fds[0..4].try_into().unwrap()),
+                        Ordering::SeqCst,
+                    );
+                    p1.store(
+                        i32::from_le_bytes(fds[4..8].try_into().unwrap()),
+                        Ordering::SeqCst,
+                    );
+                    syscall_exit(
+                        SYS_IOCTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        TCGETS,
+                        SCRATCH_VA + 620,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                15 => {
+                    assert_eq!(regs.rax, Errno::ENOTTY.to_linux_ret());
+                    syscall_exit(
+                        SYS_IOCTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        TIOCGWINSZ,
+                        SCRATCH_VA + 620,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                16 => {
+                    assert_eq!(regs.rax, Errno::ENOTTY.to_linux_ret());
+                    syscall_exit(
+                        SYS_IOCTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        FIOCLEX,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                17 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_FCNTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        F_GETFD as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                18 => {
+                    assert_ne!(regs.rax as u32 & FD_CLOEXEC, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 620, &1i32.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_IOCTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        FIONBIO,
+                        SCRATCH_VA + 620,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                19 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_FCNTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        F_GETFL as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                20 => {
+                    assert_ne!(regs.rax as u32 & O_NONBLOCK, 0);
+                    syscall_exit(
+                        SYS_IOCTL,
+                        p0.load(Ordering::SeqCst) as u64,
+                        FIONCLEX,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                21 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut hdr = [0u8; CAP_HEADER_SIZE];
+                    hdr[0..4].copy_from_slice(&_LINUX_CAPABILITY_VERSION_3.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 640, &hdr).unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 648, &[0xFF; 2 * CAP_DATA_SIZE])
+                        .unwrap();
+                    syscall_exit(
+                        SYS_CAPGET,
+                        SCRATCH_VA + 640,
+                        SCRATCH_VA + 648,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                22 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut data = [0u8; 2 * CAP_DATA_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 648, &mut data)
+                        .unwrap();
+                    assert!(data.iter().all(|&b| b == 0));
+                    mem.copy_to_user(asid, SCRATCH_VA + 680, b"py-worker\0")
+                        .unwrap();
+                    syscall_exit(SYS_PRCTL, PR_SET_NAME, SCRATCH_VA + 680, 0, 0, 0, 0, regs)
+                }
+                23 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_PRCTL, PR_GET_NAME, SCRATCH_VA + 700, 0, 0, 0, 0, regs)
+                }
+                24 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut comm = [0u8; TASK_COMM_LEN];
+                    mem.copy_from_user(asid, SCRATCH_VA + 700, &mut comm)
+                        .unwrap();
+                    assert!(comm.starts_with(b"py-worker\0"));
+                    syscall_exit(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0, regs)
+                }
+                25 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_PRCTL, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0, 0, regs)
+                }
+                26 => {
+                    assert_eq!(regs.rax, 1);
+                    syscall_exit(SYS_PRCTL, PR_GET_DUMPABLE, 0, 0, 0, 0, 0, regs)
+                }
+                27 => {
+                    assert_eq!(regs.rax, 1);
+                    syscall_exit(
+                        SYS_PRCTL,
+                        PR_SET_VMA,
+                        PR_SET_VMA_ANON_NAME,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                28 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_SCHED_GETAFFINITY, 0, 8, SCRATCH_VA + 720, 0, 0, 0, regs)
+                }
+                29 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut mask = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 720, &mut mask)
+                        .unwrap();
+                    assert_eq!(mask[0], 1);
+                    syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0, regs)
+                }
+                30 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_SELF as u64,
+                        SCRATCH_VA + 740,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                31 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut ru = [0u8; RUSAGE_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 740, &mut ru).unwrap();
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_THREAD as u64,
+                        SCRATCH_VA + 740,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                32 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_CHILDREN as u64,
+                        SCRATCH_VA + 740,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                33 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut ss = [0u8; SIGSTACK_SIZE];
+                    ss[0..8].copy_from_slice(&0x9000_0000u64.to_le_bytes());
+                    ss[16..24].copy_from_slice(&8192u64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 900, &ss).unwrap();
+                    syscall_exit(
+                        SYS_SIGALTSTACK,
+                        SCRATCH_VA + 900,
+                        SCRATCH_VA + 924,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                34 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut old = [0u8; SIGSTACK_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 924, &mut old)
+                        .unwrap();
+                    assert_eq!(
+                        i32::from_le_bytes(old[8..12].try_into().unwrap()),
+                        SS_DISABLE
+                    );
+                    // Domain 2 (VM): 512 MiB PROT_NONE | MAP_NORESERVE + mprotect + MADV_DONTNEED
+                    syscall_exit(
+                        SYS_MMAP,
+                        0,
+                        512 * 1024 * 1024,
+                        0,
+                        MAP_PRIV_ANON | MAP_NORESERVE,
+                        u64::MAX,
+                        0,
+                        regs,
+                    )
+                }
+                35 => {
+                    assert!(regs.rax > 0);
+                    hv.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(
+                        SYS_MPROTECT,
+                        regs.rax + PAGE_SIZE,
+                        PAGE_SIZE,
+                        3,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                36 => {
+                    assert_eq!(regs.rax, 0);
+                    let va = hv.load(Ordering::SeqCst) + PAGE_SIZE;
+                    syscall_exit(
+                        SYS_MADVISE,
+                        va,
+                        PAGE_SIZE,
+                        MADV_DONTNEED as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                37 => {
+                    assert_eq!(regs.rax, 0);
+                    let va = hv.load(Ordering::SeqCst) + PAGE_SIZE;
+                    syscall_exit(
+                        SYS_MADVISE,
+                        va,
+                        PAGE_SIZE,
+                        MADV_NORMAL as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                38 => {
+                    assert_eq!(regs.rax, 0);
+                    let va = hv.load(Ordering::SeqCst) + PAGE_SIZE;
+                    syscall_exit(SYS_MADVISE, va, PAGE_SIZE, MADV_FREE as u64, 0, 0, 0, regs)
+                }
+                39 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_MUNMAP,
+                        hv.load(Ordering::SeqCst),
+                        512 * 1024 * 1024,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                40 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(
+                        SYS_MMAP,
+                        0,
+                        8192,
+                        3,
+                        MAP_PRIV_ANON | MAP_STACK | MAP_POPULATE,
+                        u64::MAX,
+                        0,
+                        regs,
+                    )
+                }
+                // Domain 3 (timers + poll/ppoll)
+                41 => {
+                    assert!(regs.rax > 0);
+                    syscall_exit(
+                        SYS_CLOCK_GETTIME,
+                        CLOCK_MONOTONIC as u64,
+                        SCRATCH_VA + 960,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                42 => {
+                    assert_eq!(regs.rax, 0);
+                    let ts = TimeSpec {
+                        tv_sec: 0,
+                        tv_nsec: 1_000_000,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 960, &ts.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(SYS_NANOSLEEP, SCRATCH_VA + 960, 0, 0, 0, 0, 0, regs)
+                }
+                43 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_EVENTFD2, 1, 0, 0, 0, 0, 0, regs)
+                }
+                44 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    ef.store(fd, Ordering::SeqCst);
+                    let pfds = [
+                        PollFd {
+                            fd,
+                            events: POLLIN as i16,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: -1,
+                            events: POLLIN as i16,
+                            revents: 0x55,
+                        },
+                        PollFd {
+                            fd: 999,
+                            events: POLLIN as i16,
+                            revents: 0,
+                        },
+                    ];
+                    let mut raw = [0u8; 3 * POLLFD_SIZE];
+                    for (i, p) in pfds.iter().enumerate() {
+                        raw[i * POLLFD_SIZE..(i + 1) * POLLFD_SIZE]
+                            .copy_from_slice(&p.to_le_bytes());
+                    }
+                    mem.copy_to_user(asid, SCRATCH_VA + 1000, &raw).unwrap();
+                    syscall_exit(SYS_POLL, SCRATCH_VA + 1000, 3, 0, 0, 0, 0, regs)
+                }
+                45 => {
+                    assert_eq!(regs.rax, 2);
+                    let mut raw = [0u8; 3 * POLLFD_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 1000, &mut raw)
+                        .unwrap();
+                    let r0 = PollFd::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let r1 = PollFd::from_le_bytes(raw[8..16].try_into().unwrap());
+                    let r2 = PollFd::from_le_bytes(raw[16..24].try_into().unwrap());
+                    assert_ne!(r0.revents & POLLIN as i16, 0);
+                    assert_eq!(r1.revents, 0);
+                    assert_ne!(r2.revents & POLLNVAL as i16, 0);
+                    let p = PollFd {
+                        fd: p0.load(Ordering::SeqCst),
+                        events: POLLIN as i16,
+                        revents: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 1000, &p.to_le_bytes())
+                        .unwrap();
+                    let ts = TimeSpec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 960, &ts.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_PPOLL,
+                        SCRATCH_VA + 1000,
+                        1,
+                        SCRATCH_VA + 960,
+                        0,
+                        8,
+                        0,
+                        regs,
+                    )
+                }
+                // Domain 4 (processes + threads + rseq)
+                46 => {
+                    assert_eq!(regs.rax, 0);
+                    let rs = [0u8; RSEQ_ABI_SIZE as usize];
+                    mem.copy_to_user(asid, SCRATCH_VA + 1024, &rs).unwrap();
+                    syscall_exit(
+                        SYS_RSEQ,
+                        SCRATCH_VA + 1024,
+                        RSEQ_ABI_SIZE as u64,
+                        0,
+                        RSEQ_SIG,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                47 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, 0, regs)
+                }
+                48 => {
+                    if regs.rax == 0 {
+                        syscall_exit(
+                            SYS_RSEQ,
+                            SCRATCH_VA + 1024,
+                            RSEQ_ABI_SIZE as u64,
+                            RSEQ_FLAG_UNREGISTER as u64,
+                            RSEQ_SIG,
+                            0,
+                            0,
+                            regs,
+                        )
+                    } else {
+                        cp.store(regs.rax as i32, Ordering::SeqCst);
+                        syscall_exit(SYS_WAIT4, regs.rax, SCRATCH_VA + 1100, 0, 0, 0, 0, regs)
+                    }
+                }
+                49 => {
+                    if asid != 1 {
+                        assert_eq!(regs.rax, 0);
+                        return syscall_exit(SYS_EXIT_GROUP, 11, 0, 0, 0, 0, 0, regs);
+                    }
+                    let child = cp.load(Ordering::SeqCst) as u64;
+                    assert_eq!(regs.rax, child);
+                    let mut ws = [0u8; 4];
+                    mem.copy_from_user(asid, SCRATCH_VA + 1100, &mut ws)
+                        .unwrap();
+                    assert_eq!((i32::from_le_bytes(ws) >> 8) & 0xFF, 11);
+                    let ca = CloneArgs {
+                        flags: CLONE_VM
+                            | CLONE_FILES
+                            | CLONE_SIGHAND
+                            | CLONE_THREAD
+                            | CLONE_CHILD_SETTID
+                            | CLONE_CHILD_CLEARTID,
+                        pidfd: 0,
+                        child_tid: SCRATCH_VA + 1120,
+                        parent_tid: 0,
+                        exit_signal: 0,
+                        stack: SCRATCH_VA + 0x2000,
+                        stack_size: 0x1000,
+                        tls: 0,
+                        set_tid: 0,
+                        set_tid_size: 0,
+                        cgroup: 0,
+                    };
+                    let mut cab = [0u8; 88];
+                    cab[0..8].copy_from_slice(&ca.flags.to_le_bytes());
+                    cab[16..24].copy_from_slice(&ca.child_tid.to_le_bytes());
+                    cab[40..48].copy_from_slice(&ca.stack.to_le_bytes());
+                    cab[48..56].copy_from_slice(&ca.stack_size.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 1200, &cab).unwrap();
+                    syscall_exit(SYS_CLONE3, SCRATCH_VA + 1200, 88, 0, 0, 0, 0, regs)
+                }
+                50 => {
+                    // Thread exits immediately; parent continues to sockets.
+                    if regs.rax == 0 {
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, 0, regs)
+                    } else {
+                        syscall_exit(
+                            SYS_SOCKET,
+                            AF_INET as u64,
+                            (SOCK_STREAM | SOCK_NONBLOCK) as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                }
+                // Domain 5 (sockets: TCP + UDP over SocketStack)
+                51 => {
+                    if regs.rax == 0 {
+                        return syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, 0, regs);
+                    }
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    tf.store(fd, Ordering::SeqCst);
+                    let sa = SockAddrIn::from_v4(SocketAddrV4::new(SERVER_IP, 9000));
+                    mem.copy_to_user(asid, SCRATCH_VA + 1400, &sa.to_bytes())
+                        .unwrap();
+                    syscall_exit(SYS_CONNECT, fd as u64, SCRATCH_VA + 1400, 16, 0, 0, 0, regs)
+                }
+                52 => {
+                    assert!(regs.rax == 0 || regs.rax == Errno::EINPROGRESS.to_linux_ret());
+                    syscall_exit(
+                        SYS_SOCKET,
+                        AF_INET as u64,
+                        (SOCK_DGRAM | SOCK_NONBLOCK) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                53 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    uf.store(fd, Ordering::SeqCst);
+                    let sa = SockAddrIn::from_v4(SocketAddrV4::new(SERVER_IP, 9001));
+                    mem.copy_to_user(asid, SCRATCH_VA + 1420, &sa.to_bytes())
+                        .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 1440, b"lx31-udp")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_SENDTO,
+                        fd as u64,
+                        SCRATCH_VA + 1440,
+                        8,
+                        0,
+                        SCRATCH_VA + 1420,
+                        16,
+                        regs,
+                    )
+                }
+                54 => {
+                    assert_eq!(regs.rax, 8);
+                    syscall_exit(
+                        SYS_RECVFROM,
+                        uf.load(Ordering::SeqCst) as u64,
+                        SCRATCH_VA + 1460,
+                        16,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                55 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 1460, &mut b).unwrap();
+                    assert_eq!(&b, b"lx31-udp");
+                    mem.copy_to_user(asid, SCRATCH_VA + 1500, b"lx31-tcp")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_SENDTO,
+                        tf.load(Ordering::SeqCst) as u64,
+                        SCRATCH_VA + 1500,
+                        8,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                56 => {
+                    assert_eq!(regs.rax, 8);
+                    syscall_exit(
+                        SYS_RECVFROM,
+                        tf.load(Ordering::SeqCst) as u64,
+                        SCRATCH_VA + 1520,
+                        16,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                57 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 1520, &mut b).unwrap();
+                    assert_eq!(&b, b"lx31-tcp");
+                    syscall_exit(
+                        SYS_CLOSE,
+                        p0.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                58 => syscall_exit(
+                    SYS_CLOSE,
+                    p1.load(Ordering::SeqCst) as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                59 => syscall_exit(
+                    SYS_CLOSE,
+                    ef.load(Ordering::SeqCst) as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                60 => syscall_exit(
+                    SYS_CLOSE,
+                    tf.load(Ordering::SeqCst) as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                61 => syscall_exit(
+                    SYS_CLOSE,
+                    uf.load(Ordering::SeqCst) as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+            }
+        }),
+    );
+
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(300),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(7)).unwrap();
+    kernel.attach_net(client_stack);
+    let code = kernel.run().unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(&*got_udp.lock().unwrap(), b"lx31-udp");
+    assert_eq!(&*got_tcp.lock().unwrap(), b"lx31-tcp");
+}
+
+#[test]
+fn agent_kernel_rseq_abort_on_signal_delivers_sigsegv() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let pstep = Arc::new(AtomicUsize::new(0));
+    let cstep = Arc::new(AtomicUsize::new(0));
+    let ps = pstep.clone();
+    let cs = cstep.clone();
+    let child_pid = Arc::new(AtomicU64::new(0));
+    let cp = child_pid.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(move |asid, regs, mem| {
+            if asid == 1 {
+                match ps.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        assert_eq!(regs.rax, SCRATCH_VA);
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, 0, regs)
+                    }
+                    2 => {
+                        let child = regs.rax;
+                        cp.store(child, Ordering::SeqCst);
+                        syscall_exit(SYS_WAIT4, child, SCRATCH_VA + 64, 0, 0, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, cp.load(Ordering::SeqCst));
+                        let mut ws = [0u8; 4];
+                        mem.copy_from_user(asid, SCRATCH_VA + 64, &mut ws).unwrap();
+                        let status = i32::from_le_bytes(ws);
+                        assert_eq!(
+                            status & 0x7F,
+                            11,
+                            "child must be killed by SIGSEGV, got status={status:#x}"
+                        );
+                        syscall_exit(SYS_EXIT_GROUP, 139, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            } else {
+                let child_va = SCRATCH_VA + 0x2000;
+                match cs.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        child_va,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        assert_eq!(regs.rax, child_va);
+                        let rs = [0u8; RSEQ_ABI_SIZE as usize];
+                        mem.copy_to_user(asid, child_va, &rs).unwrap();
+                        syscall_exit(
+                            SYS_RSEQ,
+                            child_va,
+                            RSEQ_ABI_SIZE as u64,
+                            0,
+                            RSEQ_SIG,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    2 => {
+                        assert_eq!(regs.rax, 0);
+                        // Corrupt rseq_cs AFTER registration to trigger abort error on signal delivery.
+                        mem.copy_to_user(asid, child_va + 8, &0x1234_5679u64.to_le_bytes())
+                            .unwrap();
+                        syscall_exit(
+                            SYS_KILL,
+                            cp.load(Ordering::SeqCst).max(2),
+                            SIGUSR1 as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0, regs),
+                }
+            }
+        }),
+    );
+
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(80),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(3)).unwrap();
+    let code = kernel.run().unwrap();
+    assert_eq!(
+        code, 139,
+        "malformed rseq_cs on signal delivery must terminate child with SIGSEGV"
+    );
+}
+
+#[test]
+fn agent_kernel_pt_interp_dynamic_elf_load() {
+    let interp_path = b"/ld.so\0";
+    let ld_elf = make_elf64(
+        ET_DYN,
+        0x200,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0, 0x400, 0x400, 0x1000)],
+        &[0x90; 0x400],
+    );
+    let mut payload = vec![0x90u8; 0x400];
+    payload[..interp_path.len()].copy_from_slice(interp_path);
+    let main_elf = make_elf64(
+        ET_DYN,
+        0x1300,
+        &[
+            (
+                PT_INTERP,
+                PF_R,
+                0x1000,
+                0x1000,
+                interp_path.len() as u64,
+                interp_path.len() as u64,
+                1,
+            ),
+            (PT_LOAD, PF_R | PF_X, 0, 0, 0x1400, 0x1400, 0x1000),
+        ],
+        &payload,
+    );
+
+    let blk = build_snapfs(&[("/ld.so", &ld_elf), ("/app", &main_elf)]);
+    let layout = PoolLayout::new(TOTAL_BLOCKS, 8).unwrap();
+    let mut fs = SnapFs::open(blk, layout, None, 16, false)
+        .unwrap()
+        .expect("mount SnapFS");
+    let app_handle = fs.lookup_path(b"/app").unwrap();
+
+    let mut frame = MockFrame::new(MockConfig {
+        user_untyped_len: 4 * 1024 * 1024,
+        pt_quota_frames: 256,
+        ..MockConfig::default()
+    });
+    let (base, len) = frame.user_space().untyped_ram_range();
+    let mut alloc = FrameAllocator::new(base, len).unwrap();
+    let mut cache = FilePageCache::new(16);
+    let creds = Credentials {
+        uid: 0,
+        gid: 0,
+        euid: 0,
+        egid: 0,
+    };
+    let params = ExecveParams::new(b"/app", &[b"/app"], &[], creds, [0x5A; 16]);
+    let (_vmas, info) = load_elf_image(
+        frame.user_space_mut(),
+        &mut alloc,
+        &mut cache,
+        &mut fs,
+        1,
+        app_handle.handle,
+        &params,
+    )
+    .unwrap();
+
+    assert_eq!(info.entry_rip, DEFAULT_INTERP_LOAD_BIAS + 0x200);
+    assert_eq!(info.main_entry, DEFAULT_PIE_LOAD_BIAS + 0x1300);
+    assert_eq!(info.interp_base, DEFAULT_INTERP_LOAD_BIAS);
+
+    let read_len = (USER_STACK_TOP - info.rsp).min(4096) as usize;
+    let mut stk_exact = vec![0u8; read_len];
+    frame
+        .user_space()
+        .copy_from_user(1, info.rsp, &mut stk_exact)
+        .unwrap();
+    let words: Vec<u64> = stk_exact
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let mut found = [false; 4];
+    for pair in words.windows(2) {
+        match pair[0] {
+            AT_BASE => found[0] = pair[1] == DEFAULT_INTERP_LOAD_BIAS,
+            AT_ENTRY => found[1] = pair[1] == DEFAULT_PIE_LOAD_BIAS + 0x1300,
+            AT_PHDR => found[2] = pair[1] == DEFAULT_PIE_LOAD_BIAS + ELF64_EHDR_SIZE as u64,
+            AT_RANDOM => found[3] = pair[1] != 0,
+            _ => {}
+        }
+    }
+    assert!(
+        found.iter().all(|&x| x),
+        "missing expected auxv entries: {found:?}"
+    );
+}

@@ -21,6 +21,7 @@ pub mod page_fault;
 pub mod pipe;
 pub mod process;
 pub mod run_loop;
+pub mod runtime_syscalls;
 pub mod scheduler;
 pub mod signals;
 pub mod socket_syscalls;
@@ -152,6 +153,18 @@ pub use process::{
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
     PageFaultHandler, RunStopReason, StepOutcome,
+};
+pub use runtime_syscalls::{
+    check_mode_access, classify_madvise, decode_sigstack, encode_sigstack, normalize_posix_path,
+    sys_capget, sys_faccessat, sys_getrusage, sys_ioctl, sys_newfstatat, sys_readlinkat,
+    sys_sched_getaffinity, validate_new_sigstack, PollFd, TaskRuntimeState,
+    _LINUX_CAPABILITY_VERSION_1, _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3,
+    AT_EACCESS, CAP_DATA_SIZE, CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED,
+    MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS,
+    MAX_RUNTIME_PATH_LEN, MINSIGSTKSZ, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, R_OK, SIGSTACK_SIZE,
+    SS_ONSTACK, TASK_COMM_LEN, TCGETS, TIOCGWINSZ, W_OK, X_OK,
 };
 pub use scheduler::{
     clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,

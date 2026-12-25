@@ -4,10 +4,12 @@
 //! [`FrameAllocator`] under `#![no_std]` and `#![forbid(unsafe_code)]`.
 //!
 //! Because x86-64 present leaf PTEs are always hardware-readable, [`VmSpaceOps`] rejects
-//! [`ProtFlags::NONE`]. Consistent with the `frame-api` contract, [`VmMapSet`] represents
-//! `PROT_NONE` VMAs by retaining their zeroed backing [`PageFrame`]s (holding their
-//! [`FrameAllocator`] reference counts) while keeping their PTEs unmapped. A subsequent
-//! `mprotect` to non-`NONE` remaps those retained frames via `MmuOp::map`.
+//! [`ProtFlags::NONE`]. [`VmMapSet`] represents anonymous `PROT_NONE` reservations lazily with
+//! zero allocated physical frames and zero page-table frames (using an empty `pages` vector to
+//! represent all-[`PageSlot::DemandZero`] slots without heap overhead). A subsequent `mprotect`
+//! granting read/write/exec splits out the promoted subrange as demand-zero, and the first valid
+//! fault allocates and maps backing frames on demand. Existing present frames demoted to
+//! `PROT_NONE` via `mprotect` are retained unmapped so they can be remapped without data loss.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -41,6 +43,12 @@ impl MmapFlags {
     pub const FIXED: Self = Self(0x10);
     /// Mapping is not backed by any file and is zero-initialized (`MAP_ANONYMOUS`).
     pub const ANONYMOUS: Self = Self(0x20);
+    /// Do not reserve swap space (`MAP_NORESERVE`).
+    pub const NORESERVE: Self = Self(0x4000);
+    /// Populate (prefault) page tables for a mapping (`MAP_POPULATE`, accepted as hint).
+    pub const POPULATE: Self = Self(0x8000);
+    /// Allocation is suitable for a process or thread stack (`MAP_STACK`, accepted as hint).
+    pub const STACK: Self = Self(0x2_0000);
     /// Like [`Self::FIXED`], but fail with [`Errno::EEXIST`] instead of replacing overlaps
     /// (`MAP_FIXED_NOREPLACE`).
     pub const FIXED_NOREPLACE: Self = Self(0x10_0000);
@@ -49,6 +57,9 @@ impl MmapFlags {
         | Self::PRIVATE.0
         | Self::FIXED.0
         | Self::ANONYMOUS.0
+        | Self::NORESERVE.0
+        | Self::POPULATE.0
+        | Self::STACK.0
         | Self::FIXED_NOREPLACE.0;
 
     /// Constructs [`MmapFlags`] if no unknown bits are set.
@@ -215,15 +226,29 @@ impl VmMapping {
         self.start == self.end
     }
 
+    /// Returns `true` if this is a sparse anonymous reservation whose `pages` vector is empty,
+    /// representing all-[`PageSlot::DemandZero`] slots with zero physical/heap allocation.
+    pub fn is_sparse(&self) -> bool {
+        self.pages.is_empty() && self.start < self.end && self.file_backing.is_none()
+    }
+
     /// Returns the total number of 4 KiB virtual pages covered by this mapping (including
-    /// [`PageSlot::DemandZero`] slots).
+    /// [`PageSlot::DemandZero`] and sparse reservation slots).
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        if self.is_sparse() {
+            ((self.end - self.start) / PAGE_SIZE) as usize
+        } else {
+            self.pages.len()
+        }
     }
 
     /// Returns the number of [`PageSlot::Present`] backing frames owned by this mapping.
     pub fn allocated_page_count(&self) -> usize {
-        self.pages.iter().filter(|slot| slot.is_present()).count()
+        if self.is_sparse() {
+            0
+        } else {
+            self.pages.iter().filter(|slot| slot.is_present()).count()
+        }
     }
 
     /// Returns `true` if `va` falls within `[start, end)`.
@@ -246,6 +271,9 @@ impl VmMapping {
         if !self.contains(va) {
             return None;
         }
+        if self.is_sparse() {
+            return Some(PageSlot::DemandZero);
+        }
         let idx = usize::try_from((va - self.start) / PAGE_SIZE).ok()?;
         self.pages.get(idx).copied()
     }
@@ -257,6 +285,9 @@ impl VmMapping {
     }
 
     fn has_present_in_range(&self, start: u64, end: u64) -> bool {
+        if self.is_sparse() {
+            return false;
+        }
         let sub_start = self.start.max(start);
         let sub_end = self.end.min(end);
         if sub_start >= sub_end {
@@ -584,10 +615,33 @@ impl VmMapSet {
         Some((vma.prot, vma.flags, slot))
     }
 
+    /// Materializes a sparse anonymous VMA's `pages` vector as all [`PageSlot::DemandZero`] so a
+    /// subsequent [`Self::set_page_slot_unchecked`] call can store a [`PageSlot::Present`] frame
+    /// without allocating after a hardware PTE update.
+    pub(crate) fn ensure_dense_slot(&mut self, va: u64) -> Result<(), Errno> {
+        let (_, vma) = self
+            .mappings
+            .range_mut(..=va)
+            .next_back()
+            .ok_or(Errno::EFAULT)?;
+        if !vma.contains(va) {
+            return Err(Errno::EFAULT);
+        }
+        if vma.is_sparse() {
+            let count =
+                usize::try_from((vma.end - vma.start) / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
+            vma.pages
+                .try_reserve_exact(count)
+                .map_err(|_| Errno::ENOMEM)?;
+            vma.pages.resize(count, PageSlot::DemandZero);
+        }
+        Ok(())
+    }
+
     /// Updates a single page slot in place without adjusting [`FrameAllocator`] refcounts or PTEs.
     ///
-    /// Callers (`crate::page_fault`) must keep `FrameAllocator` refcounts and hardware PTEs
-    /// synchronized with the updated slot.
+    /// Callers (`crate::page_fault`) must call [`Self::ensure_dense_slot`] before mapping a frame
+    /// on a sparse VMA and keep `FrameAllocator` refcounts and hardware PTEs synchronized.
     pub(crate) fn set_page_slot_unchecked(&mut self, va: u64, slot: PageSlot) -> Result<(), Errno> {
         let (_, vma) = self
             .mappings
@@ -596,6 +650,17 @@ impl VmMapSet {
             .ok_or(Errno::EFAULT)?;
         if !vma.contains(va) {
             return Err(Errno::EFAULT);
+        }
+        if vma.is_sparse() {
+            if slot == PageSlot::DemandZero {
+                return Ok(());
+            }
+            let count =
+                usize::try_from((vma.end - vma.start) / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
+            vma.pages
+                .try_reserve_exact(count)
+                .map_err(|_| Errno::ENOMEM)?;
+            vma.pages.resize(count, PageSlot::DemandZero);
         }
         let idx = usize::try_from((va - vma.start) / PAGE_SIZE).map_err(|_| Errno::EFAULT)?;
         let target = vma.pages.get_mut(idx).ok_or(Errno::EFAULT)?;
@@ -616,7 +681,7 @@ impl VmMapSet {
         }
         let expected_pages =
             usize::try_from((vma.end - vma.start) / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
-        if vma.pages.len() != expected_pages {
+        if vma.pages.len() != expected_pages && !vma.is_sparse() {
             return Err(Errno::EINVAL);
         }
         if self.has_overlap(vma.start, vma.end) {
@@ -631,7 +696,7 @@ impl VmMapSet {
     pub(crate) fn collect_all_mapped_ops(&self) -> Result<Vec<MmuOp>, Errno> {
         let mut ops = Vec::new();
         for vma in self.mappings.values() {
-            if !vma.is_mapped() {
+            if !vma.is_mapped() || vma.is_sparse() {
                 continue;
             }
             for (idx, slot) in vma.pages.iter().enumerate() {
@@ -739,44 +804,35 @@ impl VmMapSet {
         };
 
         let stored_flags = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS;
-        let new_pages = alloc_zeroed_pages(space, alloc, page_count)?;
-        let new_slots = match frames_to_slots(&new_pages, false) {
-            Ok(slots) => slots,
-            Err(err) => {
-                release_new_pages(alloc, &new_pages);
-                return Err(err);
-            }
-        };
-
-        if prot == ProtFlags::NONE {
-            // For `MAP_FIXED` + `PROT_NONE`, unmap any currently mapped displaced pages first so
-            // metadata and page tables stay in lockstep on error.
+        let new_slots = if prot == ProtFlags::NONE {
+            // Lazy PROT_NONE reservation: zero physical frames, zero PT frames, zero slot-array heap.
             if is_fixed {
-                let saved = match self.collect_mapped_pages_in_range(start, end) {
-                    Ok(saved) => saved,
-                    Err(err) => {
-                        release_new_pages(alloc, &new_pages);
-                        return Err(err);
-                    }
-                };
+                let saved = self.collect_mapped_pages_in_range(start, end)?;
                 if !saved.is_empty() {
                     let mut unmap_ops = Vec::new();
-                    if unmap_ops.try_reserve_exact(saved.len()).is_err() {
-                        release_new_pages(alloc, &new_pages);
-                        return Err(Errno::ENOMEM);
-                    }
+                    unmap_ops
+                        .try_reserve_exact(saved.len())
+                        .map_err(|_| Errno::ENOMEM)?;
                     for entry in &saved {
                         unmap_ops.push(MmuOp::unmap(entry.va));
                     }
                     let (applied, res) = run_map_batch_resumable(space, asid, &unmap_ops);
                     if let Err(err) = res {
                         let _ = self.restore_saved_pages(space, asid, &saved[..applied]);
-                        release_new_pages(alloc, &new_pages);
                         return Err(Errno::from(err));
                     }
                 }
             }
+            Vec::new()
         } else {
+            let new_pages = alloc_zeroed_pages(space, alloc, page_count)?;
+            let slots = match frames_to_slots(&new_pages, false) {
+                Ok(slots) => slots,
+                Err(err) => {
+                    release_new_pages(alloc, &new_pages);
+                    return Err(err);
+                }
+            };
             let map_ops = match build_map_ops(start, &new_pages, prot) {
                 Ok(ops) => ops,
                 Err(err) => {
@@ -802,7 +858,8 @@ impl VmMapSet {
                 release_new_pages(alloc, &new_pages);
                 return Err(Errno::from(err));
             }
-        }
+            slots
+        };
 
         // Page-table update succeeded; displace any overlapping VMAs (for `MAP_FIXED`) and insert.
         // If scrubbing a displaced frame fails, `dec_ref_and_scrub` keeps that frame allocated at
@@ -830,8 +887,9 @@ impl VmMapSet {
     /// Creates a lazy demand-zero private anonymous mapping without allocating physical frames or
     /// page-table frames up front.
     ///
-    /// Each slot is initialized to [`PageSlot::DemandZero`] and is materialized on first valid
-    /// access by [`crate::page_fault::resolve_page_fault`] (or [`Self::handle_page_fault`]).
+    /// Each slot is initialized to [`PageSlot::DemandZero`] (or kept sparse with an empty `pages`
+    /// vector when `prot == ProtFlags::NONE`) and is materialized on first valid access by
+    /// [`crate::page_fault::resolve_page_fault`] (or [`Self::handle_page_fault`]).
     /// For [`MmapFlags::FIXED`], any displaced mapped pages in `[start, end)` are unmapped and
     /// scrubbed before inserting the new VMA (rolling back unmaps on error).
     #[allow(clippy::too_many_arguments)]
@@ -884,11 +942,14 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(page_count)
-            .map_err(|_| Errno::ENOMEM)?;
-        slots.resize(page_count, PageSlot::DemandZero);
+        let slots = if prot == ProtFlags::NONE {
+            Vec::new()
+        } else {
+            let mut s = Vec::new();
+            s.try_reserve_exact(page_count).map_err(|_| Errno::ENOMEM)?;
+            s.resize(page_count, PageSlot::DemandZero);
+            s
+        };
 
         if is_fixed {
             let saved = self.collect_mapped_pages_in_range(start, end)?;
@@ -1274,7 +1335,7 @@ impl VmMapSet {
             let Some(vma) = self.mappings.get(&key) else {
                 continue;
             };
-            if !vma.is_mapped() {
+            if !vma.is_mapped() || vma.is_sparse() {
                 continue;
             }
             let sub_start = vma.start.max(addr);
@@ -1312,6 +1373,9 @@ impl VmMapSet {
             let Some(vma) = self.mappings.get_mut(&key) else {
                 continue;
             };
+            if vma.is_sparse() {
+                continue;
+            }
             let sub_start = vma.start.max(addr);
             let sub_end = vma.end.min(end);
             let first_idx = ((sub_start - vma.start) / PAGE_SIZE) as usize;
@@ -1325,11 +1389,100 @@ impl VmMapSet {
         Ok(())
     }
 
+    /// Releases and scrubs anonymous (or `MAP_PRIVATE` file-backed) present pages in
+    /// `[addr, align_up(addr + len))`, resetting them to [`PageSlot::DemandZero`] so future
+    /// accesses fault in fresh zero (or reloaded file) pages (`madvise(MADV_DONTNEED)`).
+    pub fn madvise_dontneed<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        asid: u16,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), Errno> {
+        if !is_valid_user_asid(asid) {
+            return Err(Errno::EINVAL);
+        }
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let aligned_len = align_up_page(len).ok_or(Errno::EINVAL)?;
+        let end = addr.checked_add(aligned_len).ok_or(Errno::ENOMEM)?;
+        if addr >= USER_VA_LIMIT || end > USER_VA_LIMIT {
+            return Err(Errno::ENOMEM);
+        }
+        self.verify_covered(addr, end)?;
+
+        let keys = self.overlapping_keys(addr, end);
+        let mut first_err: Option<Errno> = None;
+        for key in keys {
+            let (sub_start, sub_end, is_mapped, is_sparse) = match self.mappings.get(&key) {
+                Some(vma) => {
+                    let s = vma.start.max(addr);
+                    let e = vma.end.min(end);
+                    (
+                        s,
+                        e,
+                        vma.is_mapped() && vma.has_present_in_range(s, e),
+                        vma.is_sparse(),
+                    )
+                }
+                None => continue,
+            };
+            if is_sparse {
+                continue;
+            }
+            let mut cleared_end = sub_end;
+            if is_mapped {
+                let (unmapped_end, res) =
+                    run_unmap_resumable(space, asid, sub_start, sub_end - sub_start);
+                if let Err(err) = res {
+                    cleared_end = unmapped_end;
+                    if first_err.is_none() {
+                        first_err = Some(Errno::from(err));
+                    }
+                }
+            }
+            if cleared_end > sub_start {
+                if let Some(vma) = self.mappings.get_mut(&key) {
+                    let first_idx = ((sub_start - vma.start) / PAGE_SIZE) as usize;
+                    let last_idx = ((cleared_end - vma.start) / PAGE_SIZE) as usize;
+                    if let Err(err) =
+                        release_and_scrub_slots(space, alloc, &vma.pages[first_idx..last_idx])
+                    {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    } else {
+                        for slot in &mut vma.pages[first_idx..last_idx] {
+                            *slot = PageSlot::DemandZero;
+                        }
+                        if vma.file_backing.is_none()
+                            && vma.pages.iter().all(|slot| slot.is_demand_zero())
+                        {
+                            vma.pages = Vec::new();
+                        }
+                    }
+                }
+            }
+            if first_err.is_some() && cleared_end < sub_end {
+                break;
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Shares all VMAs from `self` (`src_asid`) into an empty `dst` (`dst_asid`) with
     /// copy-on-write semantics (design §3.2: one resumable `MmuBatch` stream per ASID).
     ///
-    /// - [`PageSlot::DemandZero`] slots are copied as `DemandZero` with no frame allocation or
-    ///   PTE updates.
+    /// - [`PageSlot::DemandZero`] slots (and sparse reservations) are copied with no frame
+    ///   allocation or PTE updates.
     /// - [`PageSlot::Present`] slots have their [`FrameAllocator`] reference counts incremented
     ///   and are marked `cow = true` in both `self` and `dst`, including currently read-only or
     ///   `PROT_NONE` slots so subsequent `mprotect` to writable cannot expose shared frames.
@@ -1361,6 +1514,20 @@ impl VmMapSet {
         for (&start, vma) in &self.mappings {
             if vma.flags.contains(MmapFlags::SHARED) {
                 return Err(Errno::EINVAL);
+            }
+            if vma.is_sparse() {
+                child_mappings.insert(
+                    start,
+                    VmMapping {
+                        start: vma.start,
+                        end: vma.end,
+                        prot: vma.prot,
+                        flags: vma.flags,
+                        file_backing: None,
+                        pages: Vec::new(),
+                    },
+                );
+                continue;
             }
             let mut child_pages = Vec::new();
             child_pages
@@ -1514,6 +1681,16 @@ impl VmMapSet {
             self.brk_cur = 0;
             return Ok(true);
         };
+
+        // Sparse reservations own zero PTEs and zero physical frames, so release in O(1).
+        if vma.is_sparse() {
+            let _ = self.mappings.remove(&start);
+            if self.mappings.is_empty() {
+                self.brk_base = 0;
+                self.brk_cur = 0;
+            }
+            return Ok(self.mappings.is_empty());
+        }
 
         let max_step_bytes = (MMU_WORK_BUDGET as u64) * PAGE_SIZE;
         let step_end = start.saturating_add(max_step_bytes).min(vma.end);
@@ -1762,9 +1939,38 @@ impl VmMapSet {
             let Some(vma) = self.mappings.remove(&key) else {
                 continue;
             };
-            let mut pages = vma.pages;
             let left_end = start.max(vma.start);
             let right_start = end.min(vma.end);
+            if vma.is_sparse() {
+                if right_start < vma.end {
+                    self.mappings.insert(
+                        right_start,
+                        VmMapping {
+                            start: right_start,
+                            end: vma.end,
+                            prot: vma.prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            pages: Vec::new(),
+                        },
+                    );
+                }
+                if vma.start < left_end {
+                    self.mappings.insert(
+                        vma.start,
+                        VmMapping {
+                            start: vma.start,
+                            end: left_end,
+                            prot: vma.prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            pages: Vec::new(),
+                        },
+                    );
+                }
+                continue;
+            }
+            let mut pages = vma.pages;
             let left_idx = ((left_end - vma.start) / PAGE_SIZE) as usize;
             let right_idx = ((right_start - vma.start) / PAGE_SIZE) as usize;
 
@@ -1867,7 +2073,7 @@ impl VmMapSet {
             let Some(vma) = self.mappings.get(&key) else {
                 continue;
             };
-            if vma.prot == new_prot {
+            if vma.prot == new_prot || vma.is_sparse() {
                 continue;
             }
             let sub_start = vma.start.max(start);
@@ -1946,9 +2152,51 @@ impl VmMapSet {
                 self.mappings.insert(key, vma);
                 continue;
             }
-            let mut pages = vma.pages;
             let left_end = start.max(vma.start);
             let right_start = end.min(vma.end);
+            if vma.is_sparse() {
+                if right_start < vma.end {
+                    self.mappings.insert(
+                        right_start,
+                        VmMapping {
+                            start: right_start,
+                            end: vma.end,
+                            prot: vma.prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            pages: Vec::new(),
+                        },
+                    );
+                }
+                if left_end < right_start {
+                    self.mappings.insert(
+                        left_end,
+                        VmMapping {
+                            start: left_end,
+                            end: right_start,
+                            prot: new_prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            pages: Vec::new(),
+                        },
+                    );
+                }
+                if vma.start < left_end {
+                    self.mappings.insert(
+                        vma.start,
+                        VmMapping {
+                            start: vma.start,
+                            end: left_end,
+                            prot: vma.prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            pages: Vec::new(),
+                        },
+                    );
+                }
+                continue;
+            }
+            let mut pages = vma.pages;
             let left_idx = ((left_end - vma.start) / PAGE_SIZE) as usize;
             let right_idx = ((right_start - vma.start) / PAGE_SIZE) as usize;
 
@@ -2025,6 +2273,7 @@ impl VmMapSet {
             let cur_flags = cur.flags;
             let cur_len = cur.len();
             let cur_backing = cur.file_backing;
+            let cur_sparse = cur.is_sparse();
 
             let can_merge = self.mappings.get(&cur_end).is_some_and(|next| {
                 let backing_ok = match (cur_backing, next.file_backing) {
@@ -2035,6 +2284,7 @@ impl VmMapSet {
                 next.start == cur_end
                     && next.prot == cur_prot
                     && next.flags == cur_flags
+                    && next.is_sparse() == cur_sparse
                     && backing_ok
             });
 
@@ -2044,7 +2294,9 @@ impl VmMapSet {
                     self.mappings.remove(&cur_end),
                 ) {
                     cur_vma.end = next_vma.end;
-                    cur_vma.pages.extend(next_vma.pages);
+                    if !cur_sparse {
+                        cur_vma.pages.extend(next_vma.pages);
+                    }
                     self.mappings.insert(cur_start, cur_vma);
                     continue;
                 }
@@ -2843,8 +3095,9 @@ mod tests {
         }
         verify_all_pages_allocated(&s_alloc, &s_vmas);
 
-        // 5. mprotect PROT_NONE -> RW hitting real PT quota exhaustion rolls back cleanly.
-        let mut none_frame = MockFrame::with_pt_quota(4);
+        // 5. Lazy PROT_NONE reservation uses 0 frames/PT frames; promoting via mprotect stays lazy
+        //    and hitting real PT quota exhaustion on first fault rolls back cleanly.
+        let mut none_frame = MockFrame::with_pt_quota(3);
         let mut none_alloc = FrameAllocator::from_vm_space(none_frame.user_space()).unwrap();
         let mut none_vmas = VmMapSet::new();
         let none_vm = none_frame.user_space_mut();
@@ -2860,14 +3113,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(none_vm.pt_frames_used(), 0);
-        assert_eq!(none_alloc.used_pages(), 4);
+        assert_eq!(none_alloc.used_pages(), 0);
+        assert!(none_vmas.find(boundary).unwrap().is_sparse());
         assert_eq!(
             none_vmas.mprotect(none_vm, ASID, boundary, 4 * PAGE_SIZE, RW),
+            Ok(())
+        );
+        assert_eq!(none_vmas.find(boundary).unwrap().prot, RW);
+        assert_eq!(none_vm.pt_frames_used(), 0);
+        assert_eq!(none_alloc.used_pages(), 0);
+        assert_eq!(
+            none_vmas.handle_page_fault(
+                none_vm,
+                &mut none_alloc,
+                ASID,
+                boundary,
+                crate::page_fault::PF_ERR_USER | crate::page_fault::PF_ERR_WRITE,
+            ),
             Err(Errno::ENOMEM)
         );
-        assert_eq!(none_vmas.find(boundary).unwrap().prot, ProtFlags::NONE);
-        assert_eq!(none_vm.pt_frames_used(), 0);
-        assert_eq!(none_alloc.used_pages(), 4);
+        assert_eq!(none_alloc.used_pages(), 0);
         let mut none_buf = [0u8; 1];
         assert_eq!(
             none_vm.copy_from_user(ASID, boundary, &mut none_buf),

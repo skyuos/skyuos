@@ -332,7 +332,29 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 ## LX31
 
-_Pending._
+- Branch: `gemini/LX31-runtime-python-node`
+- **Honest scope statement:** Unmodified `glibc` and `musl` Python 3.12 and Node.js 22 binaries are **not** executed inside QEMU yet (see remaining prerequisites below). Zero `Cargo.toml`/`Cargo.lock` edits; preserves `#![no_std]`, `#![forbid(unsafe_code)]`, and `HV09 <= 16.00 MiB`.
+- Changes delivered:
+  - **Lazy zero-frame `PROT_NONE` reservations & `mmap` flags (`crates/linux-abi/src/vm_mappings.rs`, `page_fault.rs`, `agent_kernel.rs`):**
+    - Anonymous `PROT_NONE` reservations store `pages: Vec::new()` (**0 physical frames**, **0 PT frames**, **0 bytes of `PageSlot` heap**), allowing V8-style `512 MiB+` `PROT_NONE | MAP_NORESERVE` arenas inside `IT02`'s `16 MiB` guest RAM and `4 MiB` agent heap.
+    - `mprotect` splits sparse VMAs lazily; `page_fault::resolve_page_fault` calls `VmMapSet::ensure_dense_slot` before allocating/mapping so OOM fails cleanly with zero leaks; `VmMapSet::madvise_dontneed` unmaps, scrubs, releases frames, and collapses all-`DemandZero` anonymous VMAs back to sparse; `teardown_step` releases sparse VMAs in `O(1)`.
+    - Accepted `MAP_NORESERVE` (`0x4000`), `MAP_POPULATE` (`0x8000`), and `MAP_STACK` (`0x20000`) (`MAP_SHARED` remains `ENOSYS` in `agent_kernel.rs` and `EINVAL` in `file_mmap.rs`, preserving existing tests).
+  - **Python 3.12 / Node.js 22 startup & runtime syscalls (`crates/linux-abi/src/runtime_syscalls.rs`, `errno.rs`, `syscall.rs`, `socket_syscalls.rs`, `agent_kernel.rs`):**
+    - Wired **18** syscalls: `getcwd`, `chdir` (with lexical `.`/`..` normalization and `ENOTDIR` check), `newfstatat` (`AT_FDCWD`, `AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`, `PseudoFs` + `SnapFS`), `access`/`faccessat`/`faccessat2` (`F_OK`/`R_OK`/`W_OK`/`X_OK`, `AT_EACCESS`, read-only FS `EROFS`), `readlink`/`readlinkat` (reusing `PseudoFs::try_readlink`; `EINVAL` on regular files/dirs, honest `ENOSYS` on `ObjectType::Symlink` since `snapfs-core` lacks symlink payload read), `ioctl` (`TCGETS`/`TIOCGWINSZ` → `ENOTTY`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`), `madvise` (`MADV_DONTNEED` discard/zero-refill + hint-only `MADV_NORMAL`/`MADV_RANDOM`/`MADV_SEQUENTIAL`/`MADV_WILLNEED`/`MADV_FREE`), `sched_getaffinity` (1-vCPU mask `0x1`), `sched_yield`, `prctl` (`PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_SET_VMA`/`PR_SET_VMA_ANON_NAME`), `capget` (v1/v2/v3 zero caps; bad version writes v3 back with `EINVAL`), `sigaltstack` (`stack_t` LE codec, `SS_DISABLE`, `MINSIGSTKSZ = 2048` → `ENOMEM`), `getrusage` (`RUSAGE_SELF`/`RUSAGE_THREAD`/`RUSAGE_CHILDREN`), and `poll`/`ppoll` (immediate + blocking `PendingSyscall::Poll` across pipes, `eventfd2`, `epoll`, and sockets via `SocketTable::wait_queue_mut_for_fd`, `POLLNVAL`, negative-fd skip, `timespec` timeout, temp `sigmask`).
+    - Added `Errno::ENOTTY` (`25`).
+  - **`LX12` `rseq` runtime wiring (`crates/linux-abi/src/agent_kernel.rs`):**
+    - `rseqs.inherit(tid, child_tid)` on `fork` / non-`CLONE_VM` `clone`/`clone3`; `rseqs.remove_task(child_tid)` on `CLONE_VM` (and existing `execve`/exit cleanup).
+    - `rseq_preempt_abort_if_in_cs_with_cow` invoked on both `EventDisposition::Preempt` and deliverable signal entry (`try_deliver_pending_signal`), terminating with `SIGSEGV` on `Err(_)`.
+  - **Dual test coverage:**
+    - Host 5-domain integration suite (`crates/linux-abi/tests/lx31_runtime_smoke.rs`, `#![forbid(unsafe_code)]`, **4/4 passed**): lazy `512 MiB` `PROT_NONE | MAP_NORESERVE` on `1 MiB` RAM + `mprotect` + CoW `fork` + `O(1)` teardown + `MADV_DONTNEED`, full 5-domain `AgentKernel` boot (files, processes, threads + `rseq`, timers + `poll`/`ppoll`, and TCP/UDP echo over `LX15` `SocketStack`) + all startup syscalls, malformed `rseq_cs` abort on signal delivery (`SIGSEGV`), and `PT_INTERP` dynamic `ET_DYN` ELF load (`AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_RANDOM`).
+    - Bare-metal QEMU smoke suite (`tests/lx31-runtime/{CATALOG.md, runtime_smoke.c}`, `scripts/run-qemu-lx31.sh`, wired into `.github/workflows/qemu.yml` after `run-qemu-lx30.sh`): **7/7 TPASS** (`exit=33`, `agent 1 exited with status 42`, `LX31_SUITE_OK`, `IT02_FIRST_BOOT_MARKER`).
+- **Remaining prerequisites for unmodified `glibc` & `musl` Python 3.12 / Node.js 22 in QEMU:**
+  1. **No `musl` toolchain or `musl` Python/Node binaries** on the VM or stock `ubuntu-latest` CI (only dynamically linked `glibc` builds exist: `/usr/bin/python3.12` 7.7 MiB + 25 MiB stdlib; `/opt/pyenv/.../python3.12` → 30 MiB `libpython3.12.so.1.0` + 693 MiB stdlib; `/opt/nvm/.../node` v22.23.5 120 MiB).
+  2. **Guest RAM & rootfs budgets:** `crates/cvm-hv/src/it02_runner.rs` provisions `IT02_AGENT_USER_UNTYPED_LEN = 16 MiB` and `crates/snapfs-tools/src/fixture.rs` defaults to `16 MiB` total disk (8 MiB log ring), whereas `node` v22 peak RSS is `23.3 MiB` for `console.log('ok')` and stdlib/binaries span `25–120 MiB`.
+  3. **Live `virtio-net-pci` & loopback:** `cvm-hv/src/it02_runner.rs` and `run-qemu-{it02,lx30,lx31}.sh` only attach `virtio-blk-pci` (`socket()` returns `-ENODEV` in QEMU), and `net-core` explicitly omits `127.0.0.1` loopback (`bind(127.0.0.1)` → `EADDRNOTAVAIL`).
+  4. **Per-task FP/XSAVE & signal `fpstate`:** `crates/linux-abi/src/signals.rs` keeps `SigContext.fpstate = 0` (`LX11` hard prerequisite) and `cvm-hv/src/it02_runner.rs` holds a single shared `IT02_USER_XSAVE` buffer across user ASIDs.
+  5. **Additional ABI items as needed by real interpreters:** `MAP_SHARED` (currently `ENOSYS`/`EINVAL`; used by `ld.so` for `/etc/ld.so.cache`), `AF_UNIX`/`socketpair`, `timerfd_*`, `select`/`pselect6`, and SnapFS symlink payload reading.
+
 
 ## LX32
 
