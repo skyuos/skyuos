@@ -2806,6 +2806,58 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
+    fn proc_snapshot_scalars(&self, task: &Task) -> (TaskId, TaskId, usize, u64, u64) {
+        let pgid = self
+            .misc
+            .effective_pgid(self.procs, task.tgid)
+            .unwrap_or(task.tgid);
+        let sid = self
+            .misc
+            .effective_sid(self.procs, task.tgid)
+            .unwrap_or(task.tgid);
+        let thread_count = self
+            .procs
+            .thread_group(task.tgid)
+            .map_or(1, |g| g.threads.len());
+        let total_mem_bytes = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
+        let free_mem_bytes = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
+        (pgid, sid, thread_count, total_mem_bytes, free_mem_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_proc_snapshot<'s>(
+        &'s self,
+        task: &Task,
+        creds: Credentials,
+        ppid: TaskId,
+        monotonic_ns: u64,
+        scalars: (TaskId, TaskId, usize, u64, u64),
+        vmas: Option<&'s crate::vm_mappings::VmMapSet>,
+        fds: Option<&'s FDTable<OfdKind>>,
+    ) -> ProcSnapshot<'s> {
+        let (pgid, sid, thread_count, total_mem_bytes, free_mem_bytes) = scalars;
+        ProcSnapshot {
+            pid: task.tgid,
+            ppid,
+            pgid,
+            sid,
+            creds,
+            thread_count,
+            comm: b"init",
+            cmdline: self.init_cmdline,
+            environ: b"",
+            exe_path: self.init_cmdline,
+            vmas,
+            fds,
+            fd_targets: None,
+            total_mem_bytes,
+            free_mem_bytes,
+            monotonic_ns,
+            uts: self.misc.uts(),
+            boot_id: self.misc.boot_id(),
+        }
+    }
+
     fn make_proc_snapshot<'s>(
         &'s self,
         task: &'s Task,
@@ -2815,35 +2867,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         as_id: AddrSpaceId,
         monotonic_ns: u64,
     ) -> ProcSnapshot<'s> {
-        ProcSnapshot {
-            pid: task.tgid,
-            ppid,
-            pgid: self
-                .misc
-                .effective_pgid(self.procs, task.tgid)
-                .unwrap_or(task.tgid),
-            sid: self
-                .misc
-                .effective_sid(self.procs, task.tgid)
-                .unwrap_or(task.tgid),
-            creds,
-            thread_count: self
-                .procs
-                .thread_group(task.tgid)
-                .map_or(1, |g| g.threads.len()),
-            comm: b"init",
-            cmdline: self.init_cmdline,
-            environ: b"",
-            exe_path: self.init_cmdline,
-            vmas: self.procs.addr_space(as_id).map(|(_, v, _)| v),
-            fds: self.procs.fd_table(fd_id).map(|(f, _)| f),
-            fd_targets: None,
-            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-            monotonic_ns,
-            uts: self.misc.uts(),
-            boot_id: self.misc.boot_id(),
-        }
+        let scalars = self.proc_snapshot_scalars(task);
+        let vmas = self.procs.addr_space(as_id).map(|(_, v, _)| v);
+        let fds = self.procs.fd_table(fd_id).map(|(f, _)| f);
+        self.build_proc_snapshot(task, creds, ppid, monotonic_ns, scalars, vmas, fds)
     }
 }
 
@@ -3568,17 +3595,67 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_GETDENTS64 => {
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_getdents64(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?,
-                )?;
+                let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let buf_len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let kind = self
+                    .procs
+                    .fd_table(fd_id)
+                    .ok_or(Errno::EBADF)?
+                    .0
+                    .get(fd)?
+                    .kind;
+                let n = match kind {
+                    OfdKind::Custom(_) => {
+                        if buf_len > 0 {
+                            self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
+                        }
+                        let now = frame.monotonic_ns();
+                        let pgid = self
+                            .misc
+                            .effective_pgid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let sid = self
+                            .misc
+                            .effective_sid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let thread_count = self
+                            .procs
+                            .thread_group(task.tgid)
+                            .map_or(1, |g| g.threads.len());
+                        let total_mem_bytes = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
+                        let free_mem_bytes = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
+                        let snap = ProcSnapshot {
+                            pid: task.tgid,
+                            ppid,
+                            pgid,
+                            sid,
+                            creds,
+                            thread_count,
+                            comm: b"init",
+                            cmdline: self.init_cmdline,
+                            environ: b"",
+                            exe_path: self.init_cmdline,
+                            vmas: None,
+                            fds: None,
+                            fd_targets: None,
+                            total_mem_bytes,
+                            free_mem_bytes,
+                            monotonic_ns: now,
+                            uts: self.misc.uts(),
+                            boot_id: self.misc.boot_id(),
+                        };
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        let res = self
+                            .pseudo_fs
+                            .try_getdents64_fd(frame, asid, fds, fd, buf_va, buf_len, &snap)?;
+                        res.ok_or(Errno::EBADF)?
+                    }
+                    _ => {
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        sys_getdents64(frame, task, fds, self.fs, self.fs_ctx, fd, buf_va, buf_len)?
+                    }
+                };
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_FSYNC => {
@@ -9717,5 +9794,139 @@ mod tests {
                 test_snap_lineage()
             ))]
         );
+    }
+
+    #[test]
+    fn getdents64_proc_self_fd_lists_entries_and_rejects_non_dir_pseudo_file() {
+        let data = b"/proc/self/fd\0/dev/null\0";
+        let proc_path_va = 0x40_2000u64;
+        let dev_null_va = 0x40_2000u64 + 14;
+        let elf = make_static_elf64(&[0x90; 16], data, 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let proc_fd = Arc::new(AtomicUsize::new(0));
+        let proc_fd_cb = Arc::clone(&proc_fd);
+        let dev_null_fd = Arc::new(AtomicUsize::new(0));
+        let dev_null_fd_cb = Arc::clone(&dev_null_fd);
+        let dev_null_ret = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let dev_null_ret_cb = Arc::clone(&dev_null_ret);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                let s = step_cb.fetch_add(1, Ordering::SeqCst);
+                match s {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        assert_eq!(regs.rax, scratch);
+                        syscall_exit(
+                            SYS_OPENAT,
+                            AT_FDCWD as u64,
+                            proc_path_va,
+                            0x10000, // O_DIRECTORY
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    2 => {
+                        let fd = regs.rax as usize;
+                        assert!(fd >= 3, "expected valid /proc/self/fd fd, got {fd}");
+                        proc_fd_cb.store(fd, Ordering::SeqCst);
+                        syscall_exit(SYS_GETDENTS64, fd as u64, scratch, 1024, 0, 0, regs)
+                    }
+                    3 => {
+                        let n = regs.rax as usize;
+                        assert!(
+                            n > 0 && n <= 1024,
+                            "unexpected getdents64 return: {}",
+                            regs.rax as i64
+                        );
+                        syscall_exit(SYS_WRITE, STDOUT_FD as u64, scratch, n as u64, 0, 0, regs)
+                    }
+                    4 => syscall_exit(SYS_OPENAT, AT_FDCWD as u64, dev_null_va, 2, 0, 0, regs),
+                    5 => {
+                        let fd = regs.rax as usize;
+                        assert!(fd >= 3);
+                        dev_null_fd_cb.store(fd, Ordering::SeqCst);
+                        syscall_exit(SYS_GETDENTS64, fd as u64, scratch, 256, 0, 0, regs)
+                    }
+                    6 => {
+                        dev_null_ret_cb.store(regs.rax, Ordering::SeqCst);
+                        syscall_exit(
+                            SYS_CLOSE,
+                            dev_null_fd_cb.load(Ordering::SeqCst) as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    7 => syscall_exit(
+                        SYS_CLOSE,
+                        proc_fd_cb.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    8 => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    _ => syscall_exit(SYS_EXIT_GROUP, 1, 0, 0, 0, 0, regs),
+                }
+            })));
+
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A15),
+        )
+        .unwrap();
+        assert_eq!(kernel.run().unwrap(), 0);
+        assert_eq!(
+            dev_null_ret.load(Ordering::SeqCst),
+            Errno::ENOTDIR.to_linux_ret()
+        );
+
+        let dirent_bytes = read_console_output(kernel.frame());
+        assert!(!dirent_bytes.is_empty());
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while off < dirent_bytes.len() {
+            assert!(off + 19 <= dirent_bytes.len());
+            let reclen =
+                u16::from_le_bytes([dirent_bytes[off + 16], dirent_bytes[off + 17]]) as usize;
+            assert!(reclen >= 20 && off + reclen <= dirent_bytes.len());
+            let name_slice = &dirent_bytes[off + 19..off + reclen];
+            let nul = name_slice.iter().position(|&b| b == 0).unwrap();
+            names.push(alloc::string::String::from(
+                core::str::from_utf8(&name_slice[..nul]).unwrap(),
+            ));
+            off += reclen;
+        }
+        for expected in [".", "..", "0", "1", "2"] {
+            assert!(
+                names.iter().any(|nm| nm == expected),
+                "/proc/self/fd missing {expected:?} in {names:?}"
+            );
+        }
     }
 }

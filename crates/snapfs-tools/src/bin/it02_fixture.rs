@@ -1,16 +1,33 @@
 //! CLI wrapper building the reusable `IT02` encrypted SnapFS root fixture image.
 //!
-//! Usage: `it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--force]`
+//! Usage:
+//! `it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]`
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use snapfs_tools::fixture::{
-    build_encrypted_fixture_image, FixtureOptions, IT02_EXPECTED_EXIT_STATUS,
+    build_encrypted_fixture_image, ExtraFixtureFile, FixtureOptions, IT02_EXPECTED_EXIT_STATUS,
     IT02_FIRST_BOOT_MARKER,
 };
+
+fn read_host_file(path: &Path) -> Result<(Vec<u8>, u32), String> {
+    let contents =
+        fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o755;
+    Ok((contents, mode))
+}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -61,6 +78,46 @@ fn main() -> ExitCode {
                     }
                     continue;
                 }
+                "--init-bin" => {
+                    let Some(val) = args.next() else {
+                        eprintln!("error: --init-bin requires a host path");
+                        return ExitCode::from(2);
+                    };
+                    let host_path = PathBuf::from(val);
+                    match read_host_file(&host_path) {
+                        Ok((bytes, _)) => opts.custom_init_elf = Some(bytes),
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                    continue;
+                }
+                "--extra-file" => {
+                    let Some(val) = args.next() else {
+                        eprintln!("error: --extra-file requires <guest_path>=<host_path>");
+                        return ExitCode::from(2);
+                    };
+                    let Some((guest_path, host_str)) = val.split_once('=') else {
+                        eprintln!(
+                            "error: invalid --extra-file '{val}': expected <guest_path>=<host_path>"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    let host_path = PathBuf::from(host_str);
+                    match read_host_file(&host_path) {
+                        Ok((contents, mode)) => opts.extra_files.push(ExtraFixtureFile {
+                            guest_path: guest_path.to_string(),
+                            contents,
+                            mode,
+                        }),
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                    continue;
+                }
                 s if s.starts_with('-') => {
                     eprintln!("error: unknown flag: {s}");
                     return ExitCode::from(2);
@@ -77,21 +134,33 @@ fn main() -> ExitCode {
 
     let Some(out_path) = output else {
         eprintln!(
-            "usage: it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--force]"
+            "usage: it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]"
         );
         return ExitCode::from(2);
     };
 
+    let has_custom_init = opts.custom_init_elf.is_some();
+    let extra_count = opts.extra_files.len();
     match build_encrypted_fixture_image(&out_path, &opts) {
         Ok(summary) => {
-            println!(
-                "built encrypted IT02 fixture: {} ({} bytes, volume_id={}, marker={:?}, exit_status={})",
-                summary.image_path.display(),
-                summary.total_image_bytes,
-                opts.volume_id,
-                String::from_utf8_lossy(IT02_FIRST_BOOT_MARKER),
-                IT02_EXPECTED_EXIT_STATUS,
-            );
+            if has_custom_init {
+                println!(
+                    "built encrypted fixture: {} ({} bytes, volume_id={}, custom_init=true, extra_files={})",
+                    summary.image_path.display(),
+                    summary.total_image_bytes,
+                    opts.volume_id,
+                    extra_count,
+                );
+            } else {
+                println!(
+                    "built encrypted IT02 fixture: {} ({} bytes, volume_id={}, marker={:?}, exit_status={})",
+                    summary.image_path.display(),
+                    summary.total_image_bytes,
+                    opts.volume_id,
+                    String::from_utf8_lossy(IT02_FIRST_BOOT_MARKER),
+                    IT02_EXPECTED_EXIT_STATUS,
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

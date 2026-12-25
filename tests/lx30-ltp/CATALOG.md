@@ -1,0 +1,73 @@
+# LX30 LTP-Derived Syscall Conformance Suite Catalog
+
+`tests/lx30-ltp/` is a **freestanding static x86-64 C LTP-derived syscall conformance suite** running end-to-end inside `cvm-hv --features it02-first-boot` + `p0-kernel` + `agent-kernel` + encrypted `FS28` SnapFS under QEMU.
+
+> **Honest scope note:** These tests are **not** compiled from upstream `linux-test-project/ltp`'s `lib/tst_test.c`. Upstream `lib/tst_test.c` unconditionally requires syscalls and semantics that SkyuOS's pruned Linux ABI (§5) intentionally omits:
+> - `MAP_SHARED` file mappings (rejected with `-EINVAL` in `crates/linux-abi/src/file_mmap.rs:771`)
+> - SysV IPC (`shmget` / `shmat`)
+> - `chdir` / `getcwd` / `mkdtemp`
+> - `statfs`
+> - `alarm` / `setitimer`
+> - `sigaltstack`
+>
+> Instead, each `LX30_CASE` models the core conformance contract of the corresponding upstream LTP `runtest/syscalls` test ID(s) directly over raw Linux x86-64 `SYSCALL` instructions, emitting LTP-style `TPASS` / `TFAIL` markers (`LX30_CASE <name>: TPASS` / `TFAIL (<detail>)`) and `LX30_LTP_SUMMARY: <passed>/<total> TPASS`.
+>
+> On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
+
+## Included Cases (23 Cases, 5 Categories)
+
+### 1. Filesystem & SnapFS (7)
+
+| Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
+|---|---|---|
+| `fs_open_rw_lseek` | `openat01`, `read01`, `write01`, `lseek01` | `openat` (`O_CREAT\|O_EXCL\|O_RDWR\|O_CLOEXEC`), duplicate `-EEXIST`, `write`, `lseek(SEEK_SET)`, `read`, `close`, cleanup |
+| `fs_trunc_append_pread_pwrite` | `truncate01`, `ftruncate01`, `pread01`, `pwrite01`, `lseek01` | `O_TRUNC`, `pwrite64`/`pread64` preserving fd offset, `ftruncate`, `truncate`, `O_APPEND` |
+| `fs_readv_writev` | `readv01`, `writev01` | 3-iovec scatter/gather `writev` + `readv` across split buffers |
+| `fs_fstat_statx_getdents64` | `fstat02`, `statx01`, `getdents02` | `fstat` and `statx` size/mode checks, `getdents64("/")` finding `init`, `bin`, and its own scratch file |
+| `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
+| `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
+| `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
+
+### 2. Memory (4)
+
+| Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
+|---|---|---|
+| `mm_mmap_anon_demand` | `mmap01`, `munmap01` | 4-page `MAP_PRIVATE\|MAP_ANONYMOUS` demand-zero fault-in, read/write, `munmap` |
+| `mm_mmap_file_private` | `mmap02`, `munmap01` | File-backed `MAP_PRIVATE` CoW read/write (volatile store check) without mutating disk backing |
+| `mm_mprotect_munmap` | `mprotect01`, `munmap01` | `RW -> R -> RW` transitions verifying `PROT_READ` rejects writes (`SIGSEGV` in forked child) and `munmap` rejects reads (`SIGSEGV` in forked child) |
+| `mm_brk` | `brk01` | `brk(0)` query, grow 2 pages, verify demand-zero bytes before writing, shrink back |
+
+### 3. Descriptors, Pipes & Event Loop (4)
+
+| Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
+|---|---|---|
+| `ipc_dup_and_fcntl` | `dup01`, `dup201`, `dup3_01`, `fcntl01` | `dup`, `dup2`, `dup3(O_CLOEXEC)` + same-fd `-EINVAL`, `F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`/`F_DUPFD_CLOEXEC` |
+| `ipc_pipe2` | `pipe2_01` | `O_NONBLOCK` empty `-EAGAIN`, write/read payload, EOF (`0`) after closing write end |
+| `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
+| `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
+
+### 4. Processes, Threads, Futex & Signals (4)
+
+| Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
+|---|---|---|
+| `proc_fork_cow_wait4` | `fork01`, `wait401` | `wait4(WNOHANG)` returns `-ECHILD`, `fork` CoW isolation, exit status `55` |
+| `proc_clone3_futex` | `clone301`, `futex_wait01` | `FUTEX_WAIT` mismatch `-EAGAIN`, `clone3` (`CLONE_VM\|CLONE_THREAD\|CLONE_FILES\|CLONE_SIGHAND\|CLONE_SETTLS\|CLONE_CHILD_SETTID\|CLONE_CHILD_CLEARTID`), `FUTEX_WAKE`, assert `CLONE_CHILD_SETTID` populated and `CLONE_CHILD_CLEARTID` cleared to `0` |
+| `proc_execve_helper` | `execve01` | `fork` + `execve("/bin/echo_exit", ["/bin/echo_exit", "skyuos", NULL], ["LX30_ENV=ok", NULL])` verifying `ECHO_EXIT_OK` and exit status `73` (child exits `99` if `execve` returns) |
+| `proc_signals` | `rt_sigaction01`, `rt_sigprocmask01`, `kill01`, `tgkill01` | `SA_RESTORER\|SA_SIGINFO` with pure-asm `sig_restorer`, block/defer/unblock delivery via `rt_sigreturn`, `kill`, `tgkill` |
+
+### 5. Misc & Pseudo-FS (4)
+
+| Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
+|---|---|---|
+| `misc_ids_session_umask` | `getpid01`, `getuid01`, `setsid01`, `umask01` | `getpid`/`getppid`/`gettid`/`getuid`/`geteuid`/`getgid`/`getegid` (noting SkyuOS `LX16` PID 1 `getppid() == 1`), `umask` round-trip, forked child `getppid() == 1` and `setsid()` |
+| `misc_uname_prlimit_sysinfo` | `uname01`, `prlimit01`, `sysinfo01` | `uname`, `prlimit64(RLIMIT_NOFILE)`, `sysinfo` |
+| `misc_clock_getrandom` | `clock_gettime01`, `getrandom01` | `CLOCK_MONOTONIC` non-decreasing with valid `tv_nsec`, `CLOCK_REALTIME` with `0 <= tv_nsec < 1_000_000_000`, `getrandom` non-all-zero |
+| `misc_pseudofs` | `openat01`, `read01`, `write01`, `getdents02` | `/dev/null`, `/dev/zero`, `/dev/urandom`, `/proc/self/stat`, `/proc/self/fd` `getdents64` |
+
+## Excluded LTP Syscall Categories
+
+| Category | Status / Owner | Reason |
+|---|---|---|
+| Networking / sockets (`socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, etc.) | Deferred to `LX15` / `IT04` | Socket syscall wiring into `AgentKernel` over `net-core` (`NET01`–`NET03`) lands in `LX15` / `IT04` |
+| `MAP_SHARED`, SysV IPC (`shmget`/`shmat`/`msgget`/`semget`), mounts/pivot_root/namespaces, POSIX timers (`alarm`/`setitimer`), `sigaltstack`, `ptrace`, `chdir`/`getcwd`/`mkdtemp`, `statfs` | Intentionally pruned (§5) | Excluded from SkyuOS's minimal confidential-agent Linux ABI by design (`docs/skyuos-design.md` §5) |
+| Unmodified `glibc` / `musl` dynamically & statically linked binaries (and upstream `lib/tst_test.c` harness binaries) | Deferred to `LX31` | Full runtime compatibility (`FP/XSAVE` signal state, dynamic loader/libc bring-up) is tracked in `LX31` |
