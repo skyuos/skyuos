@@ -24,8 +24,12 @@
 //!   bytes (healthy continuous uploads and idle established sessions never time out).
 //! - Default ephemeral ports (`60001..=65535`) are disjoint from `L3Forwarder`'s
 //!   agent NAPT pool (`40000..=60000`), with a DRBG-randomized starting port.
-//! - Monotonic wall-clock high-water mark seeded from a configurable floor
-//!   ([`DEFAULT_P0_MIN_UNIX_SECS`]) resists host clock rollback.
+//! - Within-endpoint monotonic wall-clock high-water mark seeded from a
+//!   configurable baseline floor ([`DEFAULT_P0_MIN_UNIX_SECS`], overridable via
+//!   [`P0NetConfig::with_min_unix_secs`]). This resets if the endpoint is
+//!   recreated; security-sensitive callers (`CK10`/`CK13`/`KM04`) MUST supply a
+//!   trusted build/image or persisted/attested floor and MUST NOT rely on PKI
+//!   validity timestamps alone under the CVM threat model.
 //! - Zeroizes the `random_seed` immediately after seeding the DRBG, and zeroizes
 //!   session plaintext/TLS buffers, scratch buffers, and exporter secrets on drop.
 
@@ -105,8 +109,13 @@ pub const DEFAULT_P0_EPHEMERAL_PORT_START: u16 = 60_001;
 pub const DEFAULT_P0_EPHEMERAL_PORT_END: u16 = 65_535;
 /// Default bounded frame queue capacity on the `smoltcp` device adapter.
 pub const DEFAULT_P0_FRAME_QUEUE_CAP: usize = 128;
-/// Default minimum Unix epoch timestamp floor (`2025-01-01T00:00:00Z`) used to
-/// seed [`P0NetEndpoint`]'s monotonic clock high-water mark.
+/// Baseline minimum Unix epoch timestamp floor (`2025-01-01T00:00:00Z`) used to
+/// seed [`P0NetEndpoint`]'s within-endpoint monotonic clock high-water mark.
+///
+/// This resets when an endpoint is recreated and does **not** provide
+/// cross-restart rollback resistance. Callers performing security-sensitive TLS
+/// (`CK10`/`CK13`/`KM04`) **must** supply a trusted image/build-time or
+/// persisted/attested floor via [`P0NetConfig::with_min_unix_secs`].
 pub const DEFAULT_P0_MIN_UNIX_SECS: u64 = 1_735_689_600;
 
 const MIN_TCP_BUF_BYTES: usize = 2_048;
@@ -521,10 +530,15 @@ impl P0NetConfig {
         Ok(self)
     }
 
-    /// Sets the minimum Unix epoch timestamp floor for monotonic clock clamping.
+    /// Sets the minimum Unix epoch timestamp floor for within-endpoint monotonic
+    /// clock clamping.
     ///
-    /// Defaults to [`DEFAULT_P0_MIN_UNIX_SECS`] (`2025-01-01T00:00:00Z`).
-    /// Tests may override this when verifying pre-2025 certificate validity windows.
+    /// Defaults to [`DEFAULT_P0_MIN_UNIX_SECS`] (`2025-01-01T00:00:00Z`), which is
+    /// only a baseline floor and resets if the endpoint is recreated. Callers
+    /// performing security-sensitive TLS (`CK10`/`CK13`/`KM04`) **must** supply a
+    /// trusted image/build-time or persisted/attested floor here, and **must not**
+    /// rely on X.509 validity timestamps alone under the CVM threat model where the
+    /// host controls the clock.
     pub fn with_min_unix_secs(mut self, min_unix_secs: u64) -> Self {
         self.min_unix_secs = min_unix_secs;
         self
@@ -961,11 +975,14 @@ impl KeyLog for ExporterKeyLog {
 /// - When paired with [`crate::p0_tls_crypto::p0_crypto_provider`], only **Ed25519**
 ///   and **ECDSA-P256-SHA256** certificate chains are supported (RSA and P-384 are
 ///   intentionally excluded; see [`crate::p0_tls_crypto`] module docs).
-/// - [`P0NetEndpoint`] ratchets wall-clock time monotonically from a configurable
-///   floor ([`DEFAULT_P0_MIN_UNIX_SECS`]) to resist host clock rollback, but KMS
-///   and coordinator attestation protocols (`CK13`, `KM04`) **must not** rely on
-///   X.509 validity timestamps alone (always bind fresh server nonces + hardware
-///   attestation reports).
+/// - [`P0NetEndpoint`] maintains a **within-endpoint** monotonic clock
+///   high-water mark seeded from [`P0NetConfig::min_unix_secs`] (baseline
+///   [`DEFAULT_P0_MIN_UNIX_SECS`]). It resets if the endpoint is recreated;
+///   callers performing security-sensitive TLS (`CK10`/`CK13`/`KM04`) **must**
+///   supply a trusted image/build-time or persisted/attested floor via
+///   [`P0NetConfig::with_min_unix_secs`], and **must not** rely on X.509 validity
+///   timestamps alone under the CVM threat model (always bind fresh server nonces
+///   + hardware attestation reports).
 /// - **mTLS timing caveat:** In `rustls`, client `may_send_application_data` can
 ///   become `true` right after the client finishes sending its `Certificate` /
 ///   `CertificateVerify` / `Finished` flight, before the server has verified it.
@@ -1202,6 +1219,23 @@ impl TlsSession {
         if self.terminal_error.is_none() {
             self.terminal_error = Some(err);
             self.zeroize();
+        }
+    }
+
+    /// Records a truncation failure immediately and zeroizes all secret/unauthenticated
+    /// buffers, while preserving already-authenticated `plaintext_rx` bytes so
+    /// [`P0NetEndpoint::read_plaintext`] delivers them before returning `err`.
+    fn fail_preserving_authenticated_rx(&mut self, err: P0NetError) {
+        if self.terminal_error.is_none() {
+            self.terminal_error = Some(err);
+            self.incoming_tls.zeroize();
+            self.outgoing_tls.zeroize();
+            let (t1, t2) = self.plaintext_tx.as_mut_slices();
+            t1.zeroize();
+            t2.zeroize();
+            self.plaintext_tx.clear();
+            self.tls_scratch.zeroize();
+            self.exporter_secret.clear();
         }
     }
 
@@ -1928,16 +1962,18 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         let tcp_done_recv = !socket.may_recv() && socket.recv_queue() == 0;
 
         // Check for abrupt TCP close / RST without TLS close_notify — regardless of
-        // whether partial TLS record bytes remain buffered in `incoming_tls`.
-        if session.terminal_error.is_none() && !session.tls_closed && !session.peer_close_notify {
-            let truncated =
-                tcp_done_recv && (!session.handshake_complete || session.plaintext_rx.is_empty());
-            if truncated {
-                socket.abort();
-                session.fail(P0NetError::PeerClosedWithoutCloseNotify);
-                self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
-                return (true, None);
-            }
+        // whether partial TLS record bytes remain in `incoming_tls` or authenticated
+        // bytes remain unread in `plaintext_rx` (which `read_plaintext` drains first
+        // before returning `PeerClosedWithoutCloseNotify`).
+        if session.terminal_error.is_none()
+            && !session.tls_closed
+            && !session.peer_close_notify
+            && tcp_done_recv
+        {
+            socket.abort();
+            session.fail_preserving_authenticated_rx(P0NetError::PeerClosedWithoutCloseNotify);
+            self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
+            return (true, None);
         }
 
         // Transition to `Closed` only once both TLS close_notify directions have

@@ -2368,6 +2368,50 @@ fn truncation_with_partial_tls_record_fails_immediately() {
     );
     ep3.close(s3).unwrap();
     assert_eq!(ep3.active_session_count(), 0);
+
+    // 4 & 5. Valid authenticated record left unread in plaintext_rx, followed by
+    // a partial next TLS record + FIN or RST: session transitions immediately to
+    // Failed(PeerClosedWithoutCloseNotify), while read_plaintext delivers the
+    // authenticated bytes first and then returns Err(PeerClosedWithoutCloseNotify).
+    for (idx, abort_rst) in [false, true].into_iter().enumerate() {
+        let seed_tag = 238u8.wrapping_add(idx as u8);
+        let mut srv = TlsTestServer::new(&bundle, TLS13_AES_256_GCM_SHA384, KX_X25519, seed_tag);
+        let mut ep = new_endpoint(seed_tag, None);
+        let sid = ep
+            .connect_tls(
+                "kms.skyuos.internal",
+                SERVER_IP,
+                SERVER_PORT,
+                &tls_cfg,
+                NOW_UNIX_VALID,
+            )
+            .unwrap();
+        let mut t = 0u64;
+        pump(&mut ep, &mut srv, &mut t, NOW_UNIX_VALID, 30, &mut no_fault);
+        assert!(ep.is_handshake_complete(sid).unwrap());
+
+        let auth_msg = b"authenticated-prefix-before-truncation";
+        srv.tx_plaintext.extend(auth_msg);
+        pump(&mut ep, &mut srv, &mut t, NOW_UNIX_VALID, 10, &mut no_fault);
+
+        // Intentionally do NOT call read_plaintext yet; inject partial next record + FIN/RST.
+        srv.conn = None;
+        send_raw_server_bytes_and_close(&mut srv, &mut ep, &mut t, &partial_app_record, abort_rst);
+
+        assert_eq!(
+            ep.session_state(sid).unwrap(),
+            P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
+        );
+        let mut buf = [0u8; 64];
+        let n = ep.read_plaintext(sid, &mut buf).unwrap();
+        assert_eq!(&buf[..n], auth_msg);
+        assert_eq!(
+            ep.read_plaintext(sid, &mut buf),
+            Err(P0NetError::PeerClosedWithoutCloseNotify)
+        );
+        ep.close(sid).unwrap();
+        assert_eq!(ep.active_session_count(), 0);
+    }
 }
 
 #[test]
