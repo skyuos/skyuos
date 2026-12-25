@@ -20,6 +20,7 @@ pub mod object_store;
 pub mod packfile;
 pub mod poll_sleep;
 pub mod publisher;
+pub mod restore;
 pub mod runtime;
 pub mod streamer;
 pub mod upstream_blk;
@@ -126,6 +127,12 @@ pub use publisher::{
     ConfirmationMismatchKind, PendingAgentCheckpoint, PublishMetadata, PublishPhase,
     PublishedCheckpoint, PublisherConfig, PublisherError, PublisherMetrics, TenantTickReport,
     TickPublishReport,
+};
+pub use restore::{
+    fetch_and_verify_chain, restore_checkpoint, restore_checkpoint_from_ref, RestoreConfig,
+    RestoreError, RestoreMetrics, RestoreResult, VerifiedManifest, DEFAULT_MAX_CHAIN_LEN,
+    DEFAULT_MAX_PACK_CACHE_BYTES, DEFAULT_MAX_STREAM_BYTES, DEFAULT_RESTORE_CACHE_BLOCKS,
+    MAX_MANIFEST_BYTES,
 };
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
