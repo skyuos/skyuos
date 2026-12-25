@@ -353,6 +353,36 @@ pub trait Coordinator {
 
     /// Returns a snapshot of `lineage_id`'s current state, if it exists.
     fn get_lineage(&self, lineage_id: LineageId) -> Option<LineageSnapshot>;
+
+    /// Live, fallible read of `lineage_id`'s current state (may perform network I/O).
+    ///
+    /// Networked implementations distinguish confirmed absence (`Ok(None)`) from
+    /// transport failures (`Err(CoordinatorError::...)`) and may reconnect/re-attest
+    /// on demand when disconnected.
+    fn fetch_lineage(
+        &mut self,
+        lineage_id: LineageId,
+    ) -> Result<Option<LineageSnapshot>, CoordinatorError> {
+        Ok(self.get_lineage(lineage_id))
+    }
+
+    /// Checks whether `manifest_id` is in `lineage_id`'s full pinned history,
+    /// returning `Ok(Some((snapshot, is_member)))` if the lineage exists or
+    /// `Ok(None)` if it does not.
+    ///
+    /// Networked implementations with bounded `QueryHead` windows override this
+    /// with a server-side membership check so old manifests (>512 pins) never
+    /// suffer silent truncation.
+    fn query_manifest_membership(
+        &mut self,
+        lineage_id: LineageId,
+        manifest_id: ManifestId,
+    ) -> Result<Option<(LineageSnapshot, bool)>, CoordinatorError> {
+        Ok(self.fetch_lineage(lineage_id)?.map(|snap| {
+            let member = snap.pinned_history.contains(&manifest_id);
+            (snap, member)
+        }))
+    }
 }
 
 /// Deterministic one-shot fault injectable into [`MockCoordinator`].

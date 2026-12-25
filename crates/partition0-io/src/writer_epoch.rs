@@ -451,6 +451,9 @@ pub enum RecoveryFailureReason {
         /// Actual epoch observed on the coordinator.
         actual: u64,
     },
+    /// `fetch_lineage` failed with a transport/protocol error after a dropped reply,
+    /// so commit status remains ambiguous.
+    StateUnreadable,
 }
 
 impl fmt::Display for RecoveryFailureReason {
@@ -479,6 +482,9 @@ impl fmt::Display for RecoveryFailureReason {
                 f,
                 "unexpected fork writer epoch (expected {expected}, got {actual})"
             ),
+            Self::StateUnreadable => {
+                f.write_str("coordinator state unreadable after dropped reply")
+            }
         }
     }
 }
@@ -994,15 +1000,17 @@ fn verify_checkpoint_manifest(
 ///   `SigningKeyHandle::sign` already performs verify-after-sign per §8.1).
 ///
 /// Transmit [`PreparedAcquireWriter::signed_request`] to the coordinator
-/// transport, which must verify and execute it via [`execute_signed_acquire_writer`].
+/// transport, which may verify and execute it via [`execute_signed_acquire_writer`]
+/// (note: `CK13` wire v1 defers per-request signed envelopes, pending owner
+/// sign-off, because it runs over an attested TLS 1.3 channel).
 pub fn prepare_acquire_writer(
-    coordinator: &dyn Coordinator,
+    coordinator: &mut dyn Coordinator,
     signing_key: &SigningKeyHandle,
     lineage_id: LineageId,
     expected_head: Option<&CheckpointManifest>,
     challenge_nonce: [u8; COORD_REQ_NONCE_LEN],
 ) -> Result<PreparedAcquireWriter, WriterEpochError> {
-    let prior_snapshot = coordinator.get_lineage(lineage_id);
+    let prior_snapshot = coordinator.fetch_lineage(lineage_id)?;
 
     let (expected_head_id, head_seq, origin) = match expected_head {
         None => (None, None, LeaseOrigin::Resume),
@@ -1050,15 +1058,15 @@ pub fn prepare_acquire_writer(
 /// [`Coordinator::acquire_writer`], returning a non-`Clone` [`WriterLease`].
 ///
 /// **Server-side / transport boundary:** [`Coordinator`] itself in
-/// `coordinator.rs` remains unauthenticated; `CK12`/`CK13` transports must run
-/// this verification boundary (against the session's authenticated
-/// `expected_signer` and fresh single-use `expected_nonce`; replay protection
-/// is transport-enforced) **before** any mutating RPC.
+/// `coordinator.rs` remains unauthenticated. Full per-request envelope
+/// verification is provided here for signed-envelope transports; `CK13` wire v1
+/// defers per-request signed envelopes (pending owner sign-off) because it runs
+/// over an attested TLS 1.3 channel.
 ///
-/// Note: because `Coordinator::get_lineage` does not expose `fork_origin`,
+/// Note: because `Coordinator::fetch_lineage` does not expose `fork_origin`,
 /// callers pass `origin` (typically [`PreparedAcquireWriter::origin`]).
-/// [`LeaseOrigin::ForkRootResume`] reflects the pre-RPC unauthenticated
-/// `get_lineage` shape and widens only what [`rebind_for_fork`] accepts; it
+/// [`LeaseOrigin::ForkRootResume`] reflects the pre-RPC
+/// `fetch_lineage` shape and widens only what [`rebind_for_fork`] accepts; it
 /// mints no epoch. Passing [`LeaseOrigin::Fork`] (or `ForkRootResume` when
 /// `expected_head` is `None`) is rejected with [`WriterEpochError::InvalidEncoding`]
 /// before any mutating RPC.
@@ -1068,11 +1076,11 @@ pub fn prepare_acquire_writer(
 ///   mismatched `head_seq` (`WriterEpochError::SequenceMismatch` — the sequence
 ///   is bound inside the signed envelope and cannot be substituted by a
 ///   transport) **without** calling `coordinator.acquire_writer`.
-/// - Pre-RPC `prior_epoch` inspection assumes linearizable `get_lineage`. If
+/// - Pre-RPC `prior_epoch` inspection assumes linearizable `fetch_lineage`. If
 ///   the coordinator returns `Ok(epoch)` with `epoch <= prior_epoch`, returns
 ///   [`WriterEpochError::EpochDidNotAdvance`].
 /// - Recovers from [`CoordinatorError::ReplyDropped`] by reading
-///   [`Coordinator::get_lineage`] and verifying `expected_signer` owns an epoch
+///   [`Coordinator::fetch_lineage`] and verifying `expected_signer` owns an epoch
 ///   strictly greater than the pre-RPC epoch (or `1` on initial creation) at
 ///   `expected_head`; fails closed otherwise.
 pub fn execute_signed_acquire_writer(
@@ -1106,7 +1114,7 @@ pub fn execute_signed_acquire_writer(
     }
 
     let prior_epoch = coordinator
-        .get_lineage(lineage_id)
+        .fetch_lineage(lineage_id)?
         .map(|snap| snap.writer_epoch);
     let session = CoordinatorSession::new(*expected_signer);
 
@@ -1185,24 +1193,23 @@ pub fn acquire_writer_on_resume(
 }
 
 /// Checks whether `manifest_id` is in `lineage_id`'s pinned history via
-/// [`Coordinator::get_lineage`] (§6.6).
+/// [`Coordinator::query_manifest_membership`] (§6.6).
 ///
 /// Never calls `acquire_writer` or `fork`, never bumps `writer_epoch`, and
-/// never fences the active writer. Note that `get_lineage` is unauthenticated
-/// in the current [`Coordinator`] trait, and on a forked child lineage this
-/// returns [`CoordinatorError::ManifestNotInHistory`] for ancestors before the
-/// fork point.
+/// never fences the active writer. On a forked child lineage this returns
+/// [`CoordinatorError::ManifestNotInHistory`] for ancestors before the fork
+/// point.
 pub fn open_readonly(
-    coordinator: &dyn Coordinator,
+    coordinator: &mut dyn Coordinator,
     lineage_id: LineageId,
     manifest_id: ManifestId,
 ) -> Result<ReadOnlyCheckpoint, WriterEpochError> {
-    let snapshot = coordinator
-        .get_lineage(lineage_id)
+    let (snapshot, is_member) = coordinator
+        .query_manifest_membership(lineage_id, manifest_id)?
         .ok_or(WriterEpochError::Coordinator(
             CoordinatorError::UnknownLineage,
         ))?;
-    if !snapshot.pinned_history.contains(&manifest_id) {
+    if !is_member {
         return Err(WriterEpochError::Coordinator(
             CoordinatorError::ManifestNotInHistory,
         ));
@@ -1263,10 +1270,10 @@ pub fn prepare_fork(
 /// `writer_epoch = 1`.
 ///
 /// **Server-side / transport boundary:** [`Coordinator`] itself in
-/// `coordinator.rs` remains unauthenticated; `CK12`/`CK13` transports must run
-/// this verification boundary (against the session's authenticated
-/// `expected_signer` and fresh single-use `expected_nonce`; replay protection
-/// is transport-enforced) **before** any mutating RPC.
+/// `coordinator.rs` remains unauthenticated. Full per-request envelope
+/// verification is provided here for signed-envelope transports; `CK13` wire v1
+/// defers per-request signed envelopes (pending owner sign-off) because it runs
+/// over an attested TLS 1.3 channel.
 ///
 /// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., an
 ///   `AcquireWriter` envelope), stale/mismatched `challenge_nonce`, wrong signer
@@ -1275,7 +1282,7 @@ pub fn prepare_fork(
 ///   a transport), or `new_lineage_id == parent_lineage` **without** calling
 ///   `coordinator.fork`.
 /// - Leaves `parent_lineage` untouched and recovers from
-///   [`CoordinatorError::ReplyDropped`] by reading [`Coordinator::get_lineage`]
+///   [`CoordinatorError::ReplyDropped`] by reading [`Coordinator::fetch_lineage`]
 ///   and verifying `epoch == 1`, `head == Some(forked_manifest)`,
 ///   `pinned_history == [forked_manifest]`, and `bound_key == expected_signer`.
 pub fn execute_signed_fork(
@@ -1517,16 +1524,24 @@ pub fn rebind_for_fork(
 }
 
 fn recover_acquire_writer_after_dropped_reply(
-    coordinator: &dyn Coordinator,
+    coordinator: &mut dyn Coordinator,
     lineage_id: LineageId,
     expected_head: Option<ManifestId>,
     instance_key: &InstanceKey,
     prior_epoch: Option<u64>,
 ) -> Result<u64, WriterEpochError> {
-    let Some(snapshot) = coordinator.get_lineage(lineage_id) else {
-        return Err(WriterEpochError::RecoveryFailed {
-            reason: RecoveryFailureReason::LineageMissing,
-        });
+    let snapshot = match coordinator.fetch_lineage(lineage_id) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::LineageMissing,
+            });
+        }
+        Err(_) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::StateUnreadable,
+            });
+        }
     };
     if snapshot.lineage_id != lineage_id {
         return Err(WriterEpochError::RecoveryFailed {
@@ -1564,15 +1579,23 @@ fn recover_acquire_writer_after_dropped_reply(
 }
 
 fn recover_fork_after_dropped_reply(
-    coordinator: &dyn Coordinator,
+    coordinator: &mut dyn Coordinator,
     new_lineage_id: LineageId,
     forked_manifest: ManifestId,
     instance_key: &InstanceKey,
 ) -> Result<u64, WriterEpochError> {
-    let Some(snapshot) = coordinator.get_lineage(new_lineage_id) else {
-        return Err(WriterEpochError::RecoveryFailed {
-            reason: RecoveryFailureReason::LineageMissing,
-        });
+    let snapshot = match coordinator.fetch_lineage(new_lineage_id) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::LineageMissing,
+            });
+        }
+        Err(_) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::StateUnreadable,
+            });
+        }
     };
     if snapshot.lineage_id != new_lineage_id {
         return Err(WriterEpochError::RecoveryFailed {
@@ -3058,21 +3081,21 @@ mod tests {
         assert_eq!(batcher.tick(&mut coord, &session_a, 150).confirmed.len(), 1);
         assert_eq!(batcher.tick(&mut coord, &session_a, 200).confirmed.len(), 1);
 
-        let ro = open_readonly(&coord, lid(2), m0.manifest_id).expect("readonly m0");
+        let ro = open_readonly(&mut coord, lid(2), m0.manifest_id).expect("readonly m0");
         assert!(!ro.is_head());
         assert_eq!(ro.observed_head(), Some(m2.manifest_id));
         assert_eq!(ro.observed_epoch(), 1);
-        assert!(open_readonly(&coord, lid(2), m2.manifest_id)
+        assert!(open_readonly(&mut coord, lid(2), m2.manifest_id)
             .expect("readonly head")
             .is_head());
         assert_eq!(
-            open_readonly(&coord, lid(99), m0.manifest_id),
+            open_readonly(&mut coord, lid(99), m0.manifest_id),
             Err(WriterEpochError::Coordinator(
                 CoordinatorError::UnknownLineage
             ))
         );
         assert_eq!(
-            open_readonly(&coord, lid(2), mid(0xff)),
+            open_readonly(&mut coord, lid(2), mid(0xff)),
             Err(WriterEpochError::Coordinator(
                 CoordinatorError::ManifestNotInHistory
             ))
@@ -3089,12 +3112,12 @@ mod tests {
         )
         .expect("fork");
         assert_eq!(
-            open_readonly(&coord, lid(3), m0.manifest_id),
+            open_readonly(&mut coord, lid(3), m0.manifest_id),
             Err(WriterEpochError::Coordinator(
                 CoordinatorError::ManifestNotInHistory
             ))
         );
-        assert!(open_readonly(&coord, lid(3), m1.manifest_id)
+        assert!(open_readonly(&mut coord, lid(3), m1.manifest_id)
             .expect("child root")
             .is_head());
     }
@@ -3878,7 +3901,7 @@ mod tests {
 
         // Prepare both requests with distinct single-use nonces without mutating coordinator.
         let prep_acquire = prepare_acquire_writer(
-            &coord,
+            &mut coord,
             id_other.signing_key(),
             lid(90),
             Some(&m0.manifest),
@@ -4131,7 +4154,7 @@ mod tests {
         // execute_signed_acquire_writer -> rebind_for_fork succeeds.
         let split_nonce = nonce(0xd2);
         let prep_fork_root = prepare_acquire_writer(
-            &coord,
+            &mut coord,
             id_owner.signing_key(),
             lid(91),
             Some(&m0.manifest),

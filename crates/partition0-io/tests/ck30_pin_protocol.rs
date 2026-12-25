@@ -985,7 +985,7 @@ fn fenced_epoch_wrong_key_and_tampered_signed_requests_rejected() {
     let nonce_fresh = [0xAA; 32];
     let nonce_stale = [0xBB; 32];
     let prepared_acq = prepare_acquire_writer(
-        &coordinator,
+        &mut coordinator,
         id_a.signing_key(),
         lineage,
         Some(&pub0.manifest),
@@ -1799,17 +1799,17 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
     assert_eq!(parent_snap_before.pinned_history, vec![m0, m1, m2]);
 
     // 1. Read-only open of non-head seq 1 (m1), head seq 2 (m2), and unknown ID.
-    let ro = open_readonly(&coordinator, parent_lineage, m1).unwrap();
+    let ro = open_readonly(&mut coordinator, parent_lineage, m1).unwrap();
     assert!(!ro.is_head());
     assert_eq!(ro.manifest_id(), m1);
     assert_eq!(ro.observed_head(), Some(m2));
     assert_eq!(ro.observed_epoch(), 1);
-    let ro_head = open_readonly(&coordinator, parent_lineage, m2).unwrap();
+    let ro_head = open_readonly(&mut coordinator, parent_lineage, m2).unwrap();
     assert!(ro_head.is_head());
     assert_eq!(ro_head.manifest_id(), m2);
     assert_eq!(
         open_readonly(
-            &coordinator,
+            &mut coordinator,
             parent_lineage,
             ManifestId::from_bytes([0xAB; 32])
         ),
@@ -2065,7 +2065,7 @@ fn fork_resume_and_readonly_non_head_open_end_to_end() {
 
     // 3. Also exercise ForkRootResume: instance C acquires epoch 2 on the un-advanced fork root.
     let prepared_resume = prepare_acquire_writer(
-        &coordinator,
+        &mut coordinator,
         id_c.signing_key(),
         child_lineage,
         Some(&pub1.manifest),
