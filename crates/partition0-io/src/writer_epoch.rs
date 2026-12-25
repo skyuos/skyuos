@@ -81,8 +81,8 @@ pub const COORD_REQ_DOMAIN: &[u8] = b"skyuos/p0-coord-req/v1";
 /// Byte length of [`COORD_REQ_DOMAIN`].
 pub const COORD_REQ_DOMAIN_LEN: usize = COORD_REQ_DOMAIN.len();
 
-/// Byte length of the per-request freshness nonce (coordinator challenge or
-/// session transcript hash).
+/// Byte length of the single-use per-request freshness nonce (coordinator
+/// challenge or session transcript hash; replay protection is transport-enforced).
 pub const COORD_REQ_NONCE_LEN: usize = 32;
 
 /// Canonical operation tag for [`CoordinatorRequest::AcquireWriter`].
@@ -95,11 +95,16 @@ const EXPECTED_HEAD_NONE: u8 = 0;
 const EXPECTED_HEAD_SOME: u8 = 1;
 
 /// Indicates whether a [`WriterLease`] was acquired by resuming an existing
-/// lineage (`AcquireWriter`) or by creating a forked child lineage (`Fork`).
+/// lineage (`AcquireWriter`), resuming an un-advanced fork root before its
+/// first child manifest is pinned, or creating a forked child lineage (`Fork`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LeaseOrigin {
-    /// Granted by [`acquire_writer_on_resume`] (`Coordinator::acquire_writer`).
+    /// Granted by [`acquire_writer_on_resume`] (`Coordinator::acquire_writer`)
+    /// on a lineage whose head already belongs to that lineage (or is empty).
     Resume,
+    /// Granted by [`acquire_writer_on_resume`] on an un-advanced forked child
+    /// lineage whose sole pinned manifest still carries the parent's `lineage_id`.
+    ForkRootResume,
     /// Granted by [`fork_from_checkpoint`] (`Coordinator::fork`).
     Fork,
 }
@@ -289,6 +294,9 @@ impl SignedCoordinatorRequest {
 
         let key_len = usize::try_from(cursor.read_u32_le()?)
             .map_err(|_| WriterEpochError::InvalidEncoding)?;
+        if key_len != ED25519_PUBKEY_LEN {
+            return Err(WriterEpochError::InvalidEncoding);
+        }
         let key_bytes = cursor.take(key_len)?;
         let signer_key =
             InstanceKey::new(key_bytes).map_err(|_| WriterEpochError::InvalidEncoding)?;
@@ -537,7 +545,8 @@ pub enum WriterEpochError {
         /// Specific verification failure encountered during recovery.
         reason: RecoveryFailureReason,
     },
-    /// [`rebind_for_fork`] was called with a [`WriterLease`] whose origin is not [`LeaseOrigin::Fork`].
+    /// [`rebind_for_fork`] was called with a [`WriterLease`] whose origin is neither
+    /// [`LeaseOrigin::Fork`] nor [`LeaseOrigin::ForkRootResume`].
     NotAForkLease,
     /// Attempted a fork rebind helper with a [`WriterLease`] lacking a head manifest/seq.
     MissingForkHead,
@@ -546,6 +555,12 @@ pub enum WriterEpochError {
     /// Supplied `root_bp` was a hole, disagreed with the base logical digest, or
     /// had `birth_txg > local_txg`.
     ForkRootBpMismatch,
+    /// [`rebind_for_fork`] refused to rewind a lineage whose batcher, streamer,
+    /// or base state had already advanced past `(lease.head(), lease.head_seq())`.
+    LineageAlreadyAdvanced,
+    /// [`rebind_for_fork`] detected partially bound state (only a subset of
+    /// `base_state`, `batcher`, and `streamer` already bound to the fork lease).
+    RebindStateConflict,
     /// `snapfs_core::AgentBaseState::set_from_pin` rejected the rebind.
     BaseRecord(BaseRecordError),
     /// `CheckpointStreamer` rejected the fork rebind.
@@ -587,7 +602,9 @@ impl fmt::Display for WriterEpochError {
             Self::RecoveryFailed { reason } => {
                 write!(f, "dropped-reply recovery failed closed: {reason}")
             }
-            Self::NotAForkLease => f.write_str("rebind_for_fork requires a LeaseOrigin::Fork lease"),
+            Self::NotAForkLease => f.write_str(
+                "rebind_for_fork requires a LeaseOrigin::Fork or LeaseOrigin::ForkRootResume lease",
+            ),
             Self::MissingForkHead => {
                 f.write_str("writer lease does not carry a forked head manifest and sequence")
             }
@@ -596,6 +613,12 @@ impl fmt::Display for WriterEpochError {
             }
             Self::ForkRootBpMismatch => f.write_str(
                 "fork root_bp must be non-hole with matching logical digest and birth_txg <= local_txg",
+            ),
+            Self::LineageAlreadyAdvanced => f.write_str(
+                "lineage already advanced past forked head; refusing to rewind rebind",
+            ),
+            Self::RebindStateConflict => f.write_str(
+                "partial fork rebind state detected across base_state, batcher, and streamer",
             ),
             Self::BaseRecord(err) => write!(f, "base record error: {err}"),
             Self::Streamer(err) => write!(f, "streamer error: {err}"),
@@ -743,6 +766,7 @@ pub struct PreparedAcquireWriter {
     /// Canonical signed `AcquireWriter` envelope ready for wire transmission.
     pub signed_request: SignedCoordinatorRequest,
     head_seq: Option<u64>,
+    origin: LeaseOrigin,
 }
 
 impl PreparedAcquireWriter {
@@ -752,6 +776,14 @@ impl PreparedAcquireWriter {
     #[must_use]
     pub const fn head_seq(&self) -> Option<u64> {
         self.head_seq
+    }
+
+    /// Returns whether this prepared acquire is a normal [`LeaseOrigin::Resume`]
+    /// or an un-advanced [`LeaseOrigin::ForkRootResume`].
+    #[inline]
+    #[must_use]
+    pub const fn origin(&self) -> LeaseOrigin {
+        self.origin
     }
 }
 
@@ -918,6 +950,7 @@ pub fn verify_signed_request(
 fn validate_manifest_and_id(
     manifest: &CheckpointManifest,
 ) -> Result<(ManifestId, u64), WriterEpochError> {
+    // Local pre-check reuses `CoordinatorError::InvalidEpoch` before any mutating RPC.
     if manifest.writer_epoch == 0 {
         return Err(WriterEpochError::Coordinator(
             CoordinatorError::InvalidEpoch,
@@ -947,11 +980,14 @@ fn verify_checkpoint_manifest(
 ///   and derives both `ManifestId` and `seq` from it **before** signing.
 /// - Enforces `manifest.lineage_id == lineage_id`, **except** for the exact
 ///   un-advanced fork-root state where the child lineage's coordinator snapshot
-///   has `head == Some(manifest_id)` and `pinned_history == [manifest_id]`.
+///   has `head == Some(manifest_id)` and `pinned_history == [manifest_id]`, in
+///   which case [`PreparedAcquireWriter::origin`] is set to
+///   [`LeaseOrigin::ForkRootResume`] (accepted by [`rebind_for_fork`]).
 ///   Every other cross-lineage manifest fails closed with
 ///   [`WriterEpochError::ManifestLineageMismatch`].
-/// - Signs a canonical `AcquireWriter` envelope bound to `challenge_nonce`
-///   (`SigningKeyHandle::sign` already performs verify-after-sign per §8.1).
+/// - Signs a canonical `AcquireWriter` envelope bound to the single-use
+///   `challenge_nonce` (replay protection is transport-enforced;
+///   `SigningKeyHandle::sign` already performs verify-after-sign per §8.1).
 ///
 /// Transmit [`PreparedAcquireWriter::signed_request`] to the coordinator
 /// transport, which must verify and execute it via [`execute_signed_acquire_writer`].
@@ -964,8 +1000,8 @@ pub fn prepare_acquire_writer(
 ) -> Result<PreparedAcquireWriter, WriterEpochError> {
     let prior_snapshot = coordinator.get_lineage(lineage_id);
 
-    let (expected_head_id, head_seq) = match expected_head {
-        None => (None, None),
+    let (expected_head_id, head_seq, origin) = match expected_head {
+        None => (None, None, LeaseOrigin::Resume),
         Some(manifest) => {
             let (id, seq) = validate_manifest_and_id(manifest)?;
             let is_unadvanced_fork_root = manifest.lineage_id != lineage_id
@@ -980,7 +1016,12 @@ pub fn prepare_acquire_writer(
                     actual: manifest.lineage_id,
                 });
             }
-            (Some(id), Some(seq))
+            let origin = if is_unadvanced_fork_root {
+                LeaseOrigin::ForkRootResume
+            } else {
+                LeaseOrigin::Resume
+            };
+            (Some(id), Some(seq), origin)
         }
     };
 
@@ -997,6 +1038,7 @@ pub fn prepare_acquire_writer(
     Ok(PreparedAcquireWriter {
         signed_request,
         head_seq,
+        origin,
     })
 }
 
@@ -1006,7 +1048,14 @@ pub fn prepare_acquire_writer(
 /// **Server-side / transport boundary:** [`Coordinator`] itself in
 /// `coordinator.rs` remains unauthenticated; `CK12`/`CK13` transports must run
 /// this verification boundary (against the session's authenticated
-/// `expected_signer` and fresh `expected_nonce`) **before** mutating state.
+/// `expected_signer` and fresh single-use `expected_nonce`; replay protection
+/// is transport-enforced) **before** any mutating RPC.
+///
+/// Note: because `Coordinator::get_lineage` does not expose `fork_origin`,
+/// `execute_signed_acquire_writer` tags leases as [`LeaseOrigin::Resume`];
+/// callers composing [`prepare_acquire_writer`] (such as
+/// [`acquire_writer_on_resume`]) propagate [`LeaseOrigin::ForkRootResume`] when
+/// `manifest.lineage_id != lineage_id` matched the un-advanced fork root.
 ///
 /// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., a
 ///   `Fork` envelope), stale/mismatched `challenge_nonce`, wrong signer key, or
@@ -1087,12 +1136,13 @@ pub fn execute_signed_acquire_writer(
 }
 
 /// Convenience helper composing [`prepare_acquire_writer`] and
-/// [`execute_signed_acquire_writer`] so the signed envelope is strictly verified
-/// **before** `coordinator.acquire_writer` is invoked (§6.5).
+/// [`execute_signed_acquire_writer`] (§6.5).
 ///
-/// Note that [`Coordinator`] itself in `coordinator.rs` remains unauthenticated;
-/// production `CK12`/`CK13` transports must split these steps across the wire
-/// and enforce [`execute_signed_acquire_writer`] server-side before mutating.
+/// The in-process verification check inside this composed helper only exercises
+/// the API contract; meaningful authentication and replay protection require
+/// `CK12`/`CK13` transports to split `prepare_*` and `execute_signed_*` across
+/// the wire and enforce [`execute_signed_acquire_writer`] server-side before
+/// any mutating RPC.
 pub fn acquire_writer_on_resume(
     coordinator: &mut dyn Coordinator,
     signing_key: &SigningKeyHandle,
@@ -1108,13 +1158,14 @@ pub fn acquire_writer_on_resume(
         challenge_nonce,
     )?;
     let expected_signer = prepared.signed_request.signer_key;
-    let lease = execute_signed_acquire_writer(
+    let mut lease = execute_signed_acquire_writer(
         coordinator,
         &prepared.signed_request,
         &expected_signer,
         &challenge_nonce,
         prepared.head_seq,
     )?;
+    lease.origin = prepared.origin;
     Ok(AcquiredLease {
         lease,
         signed_request: prepared.signed_request,
@@ -1273,13 +1324,13 @@ pub fn execute_signed_fork(
     })
 }
 
-/// Convenience helper composing [`prepare_fork`] and [`execute_signed_fork`] so
-/// the signed envelope is strictly verified **before** `coordinator.fork` is
-/// invoked (§6.5).
+/// Convenience helper composing [`prepare_fork`] and [`execute_signed_fork`] (§6.5).
 ///
-/// Note that [`Coordinator`] itself in `coordinator.rs` remains unauthenticated;
-/// production `CK12`/`CK13` transports must split these steps across the wire
-/// and enforce [`execute_signed_fork`] server-side before mutating.
+/// The in-process verification check inside this composed helper only exercises
+/// the API contract; meaningful authentication and replay protection require
+/// `CK12`/`CK13` transports to split `prepare_*` and `execute_signed_*` across
+/// the wire and enforce [`execute_signed_fork`] server-side before any mutating
+/// RPC.
 pub fn fork_from_checkpoint(
     coordinator: &mut dyn Coordinator,
     signing_key: &SigningKeyHandle,
@@ -1313,20 +1364,34 @@ pub fn fork_from_checkpoint(
 /// a forked [`WriterLease`] (§6.5, `CK05`, `CK07`, `CK09`).
 ///
 /// Validates **all** preconditions before mutating any argument:
-/// 1. `lease.origin() == LeaseOrigin::Fork` ([`WriterEpochError::NotAForkLease`]).
-/// 2. `lease.head()` and `lease.head_seq()` are both `Some` ([`WriterEpochError::MissingForkHead`]).
-/// 3. `base_state.current()` exists and has `manifest_id == forked_manifest`
-///    ([`WriterEpochError::ForkBaseMismatch`]); its recorded
-///    `base_logical_digest` and receiving-pool `local_txg` are reused directly
-///    so callers cannot supply inconsistent values.
+/// 1. `lease.origin()` is [`LeaseOrigin::Fork`] or [`LeaseOrigin::ForkRootResume`]
+///    ([`WriterEpochError::NotAForkLease`]).
+/// 2. `lease.head()` and `lease.head_seq()` are both `Some`
+///    ([`WriterEpochError::MissingForkHead`]), and `lease.writer_epoch() >= 1`
+///    ([`CoordinatorError::InvalidEpoch`]).
+/// 3. `base_state.current()` exists; if `base_state.active_lineage()` is already
+///    `Some(lease.lineage_id())` with a different manifest, returns
+///    [`WriterEpochError::LineageAlreadyAdvanced`]; otherwise requires
+///    `manifest_id == forked_manifest` ([`WriterEpochError::ForkBaseMismatch`]).
+///    Its recorded `base_logical_digest` and receiving-pool `local_txg` are
+///    reused directly so callers cannot supply inconsistent values.
 /// 4. `root_bp` is non-hole, has `root_bp.logical_blake3 == recorded_digest`,
 ///    and satisfies `root_bp.birth_txg <= local_txg`
 ///    ([`WriterEpochError::ForkRootBpMismatch`]).
 /// 5. `agent_id` is registered in `streamer` (read-only check).
+/// 6. Neither `batcher.lineage_head(lease.lineage_id())` nor `streamer`'s base
+///    has already moved past `(forked_manifest, forked_seq)`
+///    ([`WriterEpochError::LineageAlreadyAdvanced`]).
+/// 7. Idempotency / partial-state guard:
+///    - If **all three** (`base_state`, `batcher`, `streamer`) are already bound
+///      to `(lease.lineage_id(), forked_manifest, forked_seq, root_bp)`, returns
+///      `Ok(0)` without bumping `base_gen` in either `batcher` or `streamer`.
+///    - If **only a subset** are already bound (partial state), returns
+///      [`WriterEpochError::RebindStateConflict`] without mutating any state.
 ///
-/// Idempotent per lease: if all three components are already bound to
-/// `(lease.lineage_id(), forked_manifest, forked_seq, root_bp)`, returns `Ok(0)`
-/// without bumping `base_gen` in either `batcher` or `streamer`.
+/// Note: `PinBatcher` and `CheckpointStreamer` do not store coordinator
+/// `writer_epoch` per lineage head, so idempotency is keyed on
+/// `(lineage_id, manifest_id, seq, root_bp)`.
 ///
 /// Returns the number of stale pending pins purged from `batcher`.
 ///
@@ -1343,8 +1408,16 @@ pub fn rebind_for_fork(
     streamer: &mut CheckpointStreamer,
     root_bp: BlkPtr,
 ) -> Result<usize, WriterEpochError> {
-    if lease.origin != LeaseOrigin::Fork {
+    if !matches!(
+        lease.origin,
+        LeaseOrigin::Fork | LeaseOrigin::ForkRootResume
+    ) {
         return Err(WriterEpochError::NotAForkLease);
+    }
+    if lease.writer_epoch == 0 {
+        return Err(WriterEpochError::Coordinator(
+            CoordinatorError::InvalidEpoch,
+        ));
     }
     let (Some(forked_manifest), Some(forked_seq)) = (lease.head, lease.head_seq) else {
         return Err(WriterEpochError::MissingForkHead);
@@ -1352,6 +1425,11 @@ pub fn rebind_for_fork(
     let Some(existing_base) = base_state.current() else {
         return Err(WriterEpochError::ForkBaseMismatch);
     };
+    if base_state.active_lineage() == Some(lease.lineage_id)
+        && existing_base.manifest_id != forked_manifest
+    {
+        return Err(WriterEpochError::LineageAlreadyAdvanced);
+    }
     if existing_base.manifest_id != forked_manifest {
         return Err(WriterEpochError::ForkBaseMismatch);
     }
@@ -1365,19 +1443,34 @@ pub fn rebind_for_fork(
         return Err(WriterEpochError::ForkRootBpMismatch);
     }
 
-    // Read-only registration check before mutating any of the three components.
+    // Read-only registration and state inspection before mutating anything.
     let streamer_base_state = streamer.base_state(agent_id)?;
     let streamer_root_bp = streamer.base_root_bp(agent_id)?;
+    let batcher_head = batcher.lineage_head(lease.lineage_id);
 
-    let already_base = base_state.active_lineage() == Some(lease.lineage_id)
+    if let Some((head, seq)) = batcher_head {
+        if head != forked_manifest || seq != forked_seq {
+            return Err(WriterEpochError::LineageAlreadyAdvanced);
+        }
+    }
+    if streamer_base_state.active_lineage() == Some(lease.lineage_id)
+        && streamer_base_state.manifest_id() != Some(forked_manifest)
+    {
+        return Err(WriterEpochError::LineageAlreadyAdvanced);
+    }
+
+    let base_bound = base_state.active_lineage() == Some(lease.lineage_id)
         && base_state.manifest_id() == Some(forked_manifest);
-    let already_batcher =
-        batcher.lineage_head(lease.lineage_id) == Some((forked_manifest, forked_seq));
-    let already_streamer = streamer_base_state.active_lineage() == Some(lease.lineage_id)
+    let batcher_bound = batcher_head == Some((forked_manifest, forked_seq));
+    let streamer_bound = streamer_base_state.active_lineage() == Some(lease.lineage_id)
         && streamer_base_state.manifest_id() == Some(forked_manifest)
         && streamer_root_bp == Some(root_bp);
-    if already_base && already_batcher && already_streamer {
+
+    if base_bound && batcher_bound && streamer_bound {
         return Ok(0);
+    }
+    if base_bound || batcher_bound || streamer_bound {
+        return Err(WriterEpochError::RebindStateConflict);
     }
 
     base_state.clear_on_branch_switch(lease.lineage_id);
@@ -1918,6 +2011,15 @@ mod tests {
             SignedCoordinatorRequest::decode(&bad_domain_len),
             Err(WriterEpochError::InvalidEncoding)
         );
+        let mut bad_key_len = wire.clone();
+        let key_len_off = 4 + COORD_REQ_DOMAIN_LEN + 1 + COORD_REQ_NONCE_LEN;
+        bad_key_len[key_len_off..key_len_off + 4].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            SignedCoordinatorRequest::decode(&bad_key_len),
+            Err(WriterEpochError::InvalidEncoding)
+        );
+        assert!(!ct_eq(b"skyuos-prefix-key", b"skyuos-prefix"));
+        assert!(!ct_eq(b"skyuos-prefix", b"skyuos-prefix-key"));
         let mut bad_op_byte = wire.clone();
         bad_op_byte[4 + COORD_REQ_DOMAIN_LEN] = 99;
         assert_eq!(
@@ -2408,6 +2510,7 @@ mod tests {
         )
         .expect("recover un-advanced fork root");
         assert_eq!(resumed.lease.writer_epoch(), 2);
+        assert_eq!(resumed.lease.origin(), LeaseOrigin::ForkRootResume);
         assert_eq!(resumed.lease.head(), Some(m0.manifest_id));
         assert_eq!(resumed.lease.head_seq(), Some(0));
 
@@ -2643,6 +2746,210 @@ mod tests {
         assert_eq!(cancelled_again, 0);
         assert_eq!(batcher.agent_guard(AgentId(1)), (0, 1));
         assert_eq!(streamer.agent_base_gen(AgentId(1)).expect("base_gen"), 1);
+
+        // 8. Rewind-after-advance: once batcher pins child_m1, rebinding the same
+        //    lease fails closed with LineageAlreadyAdvanced and zero base_gen bump.
+        let session_c = session_from_identity(&id_c).expect("session c");
+        let child_m1 = make_published(1, lid(20), 1, 1, 6, Some(m0.manifest_id), 0x40, 1);
+        batcher.enqueue(&child_m1).expect("enqueue child_m1");
+        assert_eq!(batcher.tick(&mut coord, &session_c, 200).confirmed.len(), 1);
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut base_state,
+                &mut batcher,
+                &mut streamer,
+                good_bp,
+            ),
+            Err(WriterEpochError::LineageAlreadyAdvanced)
+        );
+        assert_eq!(batcher.agent_guard(AgentId(1)), (0, 1));
+        assert_eq!(streamer.agent_base_gen(AgentId(1)).expect("base_gen"), 1);
+
+        // Also reject when only streamer has advanced to child_m1.
+        let mut adv_batcher = PinBatcher::new();
+        adv_batcher.seed_lineage_head(lid(20), m0.manifest_id, 0);
+        let mut adv_streamer = CheckpointStreamer::new();
+        adv_streamer
+            .register_agent(
+                AgentStreamConfig::new(
+                    AgentId(1),
+                    TenantId::new("tenant-a").expect("tenant"),
+                    lid(20),
+                    layout,
+                    "tenant-a",
+                )
+                .expect("cfg"),
+            )
+            .expect("reg");
+        adv_streamer
+            .confirm_pin(
+                AgentId(1),
+                child_m1.manifest_id,
+                child_m1.root_logical_blake3,
+                Txg::new(6),
+                real_bp(6, child_m1.root_logical_blake3[0]),
+                lid(20),
+            )
+            .expect("confirm child_m1");
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut base_state,
+                &mut adv_batcher,
+                &mut adv_streamer,
+                good_bp,
+            ),
+            Err(WriterEpochError::LineageAlreadyAdvanced)
+        );
+        assert_eq!(adv_batcher.agent_guard(AgentId(1)), (0, 0));
+        assert_eq!(
+            adv_streamer.agent_base_gen(AgentId(1)).expect("base_gen"),
+            0
+        );
+
+        // 9. Partial-state rebind checks (kill all idempotency-term mutants).
+        let make_fresh_streamer = |lineage: LineageId| {
+            let mut s = CheckpointStreamer::new();
+            s.register_agent(
+                AgentStreamConfig::new(
+                    AgentId(1),
+                    TenantId::new("tenant-a").expect("tenant"),
+                    lineage,
+                    layout,
+                    "tenant-a",
+                )
+                .expect("cfg"),
+            )
+            .expect("reg");
+            s
+        };
+        let mut parent_base = AgentBaseState::with_lineage(lid(10));
+        parent_base
+            .set_from_pin(m0.manifest_id, m0.root_logical_blake3, local_txg, lid(10))
+            .expect("parent base");
+        let mut child_base = AgentBaseState::with_lineage(lid(20));
+        child_base
+            .set_from_pin(m0.manifest_id, m0.root_logical_blake3, local_txg, lid(20))
+            .expect("child base");
+
+        // (a) Only base_state bound to child.
+        let mut b_only_base = PinBatcher::new();
+        let mut s_only_base = make_fresh_streamer(lid(10));
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut child_base,
+                &mut b_only_base,
+                &mut s_only_base,
+                good_bp,
+            ),
+            Err(WriterEpochError::RebindStateConflict)
+        );
+        assert_eq!(b_only_base.agent_guard(AgentId(1)), (0, 0));
+        assert_eq!(s_only_base.agent_base_gen(AgentId(1)).expect("base_gen"), 0);
+
+        // (b) Only batcher bound to child.
+        let mut b_only_batcher = PinBatcher::new();
+        b_only_batcher.seed_lineage_head(lid(20), m0.manifest_id, 0);
+        let mut s_only_batcher = make_fresh_streamer(lid(10));
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut parent_base,
+                &mut b_only_batcher,
+                &mut s_only_batcher,
+                good_bp,
+            ),
+            Err(WriterEpochError::RebindStateConflict)
+        );
+        assert_eq!(b_only_batcher.agent_guard(AgentId(1)), (0, 0));
+        assert_eq!(
+            s_only_batcher.agent_base_gen(AgentId(1)).expect("base_gen"),
+            0
+        );
+
+        // (c) Only streamer bound to child.
+        let mut b_only_streamer = PinBatcher::new();
+        let mut s_only_streamer = make_fresh_streamer(lid(20));
+        s_only_streamer
+            .confirm_pin(
+                AgentId(1),
+                m0.manifest_id,
+                m0.root_logical_blake3,
+                local_txg,
+                good_bp,
+                lid(20),
+            )
+            .expect("confirm m0");
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut parent_base,
+                &mut b_only_streamer,
+                &mut s_only_streamer,
+                good_bp,
+            ),
+            Err(WriterEpochError::RebindStateConflict)
+        );
+        assert_eq!(b_only_streamer.agent_guard(AgentId(1)), (0, 0));
+        assert_eq!(
+            s_only_streamer
+                .agent_base_gen(AgentId(1))
+                .expect("base_gen"),
+            0
+        );
+
+        // (d) Matching head manifest with mismatched seq in batcher -> LineageAlreadyAdvanced.
+        let mut b_bad_seq = PinBatcher::new();
+        b_bad_seq.seed_lineage_head(lid(20), m0.manifest_id, 99);
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut child_base,
+                &mut b_bad_seq,
+                &mut s_only_streamer,
+                good_bp,
+            ),
+            Err(WriterEpochError::LineageAlreadyAdvanced)
+        );
+        assert_eq!(b_bad_seq.agent_guard(AgentId(1)), (0, 0));
+
+        // (e) All three bound with mismatched streamer root_bp -> RebindStateConflict.
+        let mut b_ok = PinBatcher::new();
+        b_ok.seed_lineage_head(lid(20), m0.manifest_id, 0);
+        let mut s_bad_bp = make_fresh_streamer(lid(20));
+        let mut alt_bp = good_bp;
+        alt_bp.offset_blocks = BlockId::new(200);
+        s_bad_bp
+            .confirm_pin(
+                AgentId(1),
+                m0.manifest_id,
+                m0.root_logical_blake3,
+                local_txg,
+                alt_bp,
+                lid(20),
+            )
+            .expect("confirm alt bp");
+        assert_eq!(
+            rebind_for_fork(
+                &fork_acq.lease,
+                AgentId(1),
+                &mut child_base,
+                &mut b_ok,
+                &mut s_bad_bp,
+                good_bp,
+            ),
+            Err(WriterEpochError::RebindStateConflict)
+        );
+        assert_eq!(b_ok.agent_guard(AgentId(1)), (0, 0));
+        assert_eq!(s_bad_bp.agent_base_gen(AgentId(1)).expect("base_gen"), 0);
     }
 
     #[test]
@@ -2985,6 +3292,56 @@ mod tests {
                 },
             })
         );
+
+        // Fork recovery where pinned_history == [pm0] but head != Some(pm0).
+        hf.fork_override = Some(Err(CoordinatorError::ReplyDropped));
+        hf.snapshot_override = Some(Some(LineageSnapshot {
+            lineage_id: lid(44),
+            head: Some(m1.manifest_id),
+            writer_epoch: 1,
+            bound_key: *session_a.instance_key(),
+            pinned_history: vec![pm0.manifest_id],
+        }));
+        assert_eq!(
+            fork_from_checkpoint(
+                &mut hf,
+                id_a.signing_key(),
+                lid(40),
+                &pm0.manifest,
+                lid(44),
+                n,
+            ),
+            Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::HeadChanged {
+                    expected: Some(pm0.manifest_id),
+                    actual: Some(m1.manifest_id),
+                },
+            })
+        );
+
+        // Real MockCoordinator EpochOverflow via seed_lineage at u64::MAX.
+        let mut overflow_coord = MockCoordinator::new();
+        let m_ov = make_published(1, lid(49), 0, 1, 1, None, 0x19, 0);
+        overflow_coord
+            .seed_lineage(
+                lid(49),
+                Some(m_ov.manifest_id),
+                u64::MAX,
+                *session_a.instance_key(),
+            )
+            .expect("seed u64::MAX");
+        assert_eq!(
+            acquire_writer_on_resume(
+                &mut overflow_coord,
+                id_b.signing_key(),
+                lid(49),
+                Some(&m_ov.manifest),
+                n,
+            ),
+            Err(WriterEpochError::Coordinator(
+                CoordinatorError::EpochOverflow
+            ))
+        );
     }
 
     #[test]
@@ -3180,7 +3537,9 @@ mod tests {
         let real_m0_bp = child_fs.pool().last_uberblock().expect("uberblock").root_bp;
         assert!(!real_m0_bp.is_hole());
 
-        // Fork child lineage from M0 and atomically rebind with the real restored root_bp.
+        // Fork child lineage from M0 (epoch 1), then simulate a crash before the
+        // first child checkpoint by resuming via acquire_writer_on_resume (epoch 2,
+        // LeaseOrigin::ForkRootResume) before calling rebind_for_fork.
         let fork_acq = fork_from_checkpoint(
             &mut coord,
             id_child.signing_key(),
@@ -3190,6 +3549,23 @@ mod tests {
             n,
         )
         .expect("fork from M0");
+        assert_eq!(fork_acq.lease.origin(), LeaseOrigin::Fork);
+        assert_eq!(fork_acq.lease.writer_epoch(), 1);
+
+        let id_child_recovered = identity(63);
+        let session_child_recovered =
+            session_from_identity(&id_child_recovered).expect("recovered session");
+        let resumed_fork_acq = acquire_writer_on_resume(
+            &mut coord,
+            id_child_recovered.signing_key(),
+            child_lineage,
+            Some(&m0.manifest),
+            nonce(0x78),
+        )
+        .expect("fork-root resume after crash");
+        assert_eq!(resumed_fork_acq.lease.origin(), LeaseOrigin::ForkRootResume);
+        assert_eq!(resumed_fork_acq.lease.writer_epoch(), 2);
+
         let mut child_batcher = PinBatcher::new();
         let mut child_streamer = CheckpointStreamer::new();
         child_streamer
@@ -3199,17 +3575,17 @@ mod tests {
             )
             .expect("register child");
         rebind_for_fork(
-            &fork_acq.lease,
+            &resumed_fork_acq.lease,
             AgentId(1),
             &mut restored_m0.base_state,
             &mut child_batcher,
             &mut child_streamer,
             real_m0_bp,
         )
-        .expect("rebind child for fork");
+        .expect("rebind child for fork-root resume");
 
         // Relabel child CheckpointStep to child_lineage (CK11 contract), write child.txt,
-        // and confirm the production sender emits Incremental { base = M0 }.
+        // and confirm the production sender emits Incremental { base = M0 } at epoch 2.
         let mut child_frame = MockP0Frame::with_arena_size(0, 2, 0x6000).expect("child frame");
         let mut child_step = CheckpointStep::for_pool(child_lineage, child_fs.pool(), false);
         write_file(&mut child_fs, "child.txt", b"diverged-on-child", 25);
@@ -3222,11 +3598,11 @@ mod tests {
             &mut publisher,
             &mut child_batcher,
             &mut coord,
-            &session_child,
+            &session_child_recovered,
             &mut store,
             &mut rng,
             1,
-            1,
+            2,
             30,
             200,
         );
@@ -3239,7 +3615,7 @@ mod tests {
         );
         assert_eq!(child_m1.base, Some(m0.manifest_id));
         assert_eq!(child_m1.seq, 1);
-        assert_eq!(child_m1.writer_epoch, 1);
+        assert_eq!(child_m1.writer_epoch, 2);
 
         // Restore the forked child checkpoint through CK09 and verify contents.
         let mut verify_io = MemIo::new(layout.total_blocks());
@@ -3269,6 +3645,7 @@ mod tests {
             Some(b"diverged-on-child".as_slice())
         );
         assert_eq!(read_file(&mut verify_fs, "parent_after.txt"), None);
+        let _ = session_child;
     }
 
     #[test]
@@ -3281,7 +3658,19 @@ mod tests {
             .contains("nonce"));
         assert!(WriterEpochError::NotAForkLease
             .to_string()
-            .contains("LeaseOrigin::Fork"));
+            .contains("ForkRootResume"));
+        assert!(WriterEpochError::SequenceMismatch {
+            expected: Some(0),
+            actual: Some(1),
+        }
+        .to_string()
+        .contains("sequence mismatch"));
+        assert!(WriterEpochError::LineageAlreadyAdvanced
+            .to_string()
+            .contains("already advanced"));
+        assert!(WriterEpochError::RebindStateConflict
+            .to_string()
+            .contains("partial fork rebind"));
         assert!(WriterEpochError::ForkBaseMismatch
             .to_string()
             .contains("base state"));
@@ -3372,7 +3761,10 @@ mod tests {
         let id_other = identity(92);
         let session_owner = session_from_identity(&id_owner).expect("owner session");
         let session_other = session_from_identity(&id_other).expect("other session");
-        let fresh_nonce = nonce(0xa5);
+        let init_nonce = nonce(0xa1);
+        let acq_nonce = nonce(0xa5);
+        let fork_nonce = nonce(0xb7);
+        let bad_fork_nonce = nonce(0xc9);
         let stale_nonce = nonce(0x5a);
 
         // Seed parent lineage with M0 via normal flow.
@@ -3383,7 +3775,7 @@ mod tests {
             id_owner.signing_key(),
             lid(90),
             None,
-            fresh_nonce,
+            init_nonce,
         )
         .expect("create lineage");
         let m0 = make_published(1, lid(90), 0, 1, 1, None, 0x10, 0);
@@ -3399,13 +3791,13 @@ mod tests {
 
         let mut coord = CountingCoordinator::new(inner);
 
-        // Prepare both requests without mutating the coordinator.
+        // Prepare both requests with distinct single-use nonces without mutating coordinator.
         let prep_acquire = prepare_acquire_writer(
             &coord,
             id_other.signing_key(),
             lid(90),
             Some(&m0.manifest),
-            fresh_nonce,
+            acq_nonce,
         )
         .expect("prepare acquire");
         let prep_fork = prepare_fork(
@@ -3413,12 +3805,13 @@ mod tests {
             lid(90),
             &m0.manifest,
             lid(91),
-            fresh_nonce,
+            fork_nonce,
         )
         .expect("prepare fork");
         assert_eq!(coord.acquire_calls, 0);
         assert_eq!(coord.fork_calls, 0);
         assert_eq!(prep_acquire.head_seq(), Some(0));
+        assert_eq!(prep_acquire.origin(), LeaseOrigin::Resume);
         assert_eq!(prep_fork.forked_seq(), 0);
 
         // --- AcquireWriter transport boundary rejections ---
@@ -3439,7 +3832,7 @@ mod tests {
                 &mut coord,
                 &prep_acquire.signed_request,
                 session_owner.instance_key(),
-                &fresh_nonce,
+                &acq_nonce,
                 prep_acquire.head_seq(),
             ),
             Err(WriterEpochError::SignerKeyMismatch)
@@ -3450,7 +3843,7 @@ mod tests {
                 &mut coord,
                 &prep_fork.signed_request,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &fork_nonce,
                 prep_acquire.head_seq(),
             ),
             Err(WriterEpochError::OpTagMismatch)
@@ -3466,7 +3859,7 @@ mod tests {
                 &mut coord,
                 &tampered_acq,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &acq_nonce,
                 prep_acquire.head_seq(),
             ),
             Err(WriterEpochError::InvalidSignature)
@@ -3477,7 +3870,7 @@ mod tests {
                 &mut coord,
                 &prep_acquire.signed_request,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &acq_nonce,
                 None,
             ),
             Err(WriterEpochError::SequenceMismatch {
@@ -3490,7 +3883,7 @@ mod tests {
                 &mut coord,
                 &prep_acquire.signed_request,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &acq_nonce,
                 Some(1),
             ),
             Err(WriterEpochError::SequenceMismatch {
@@ -3517,7 +3910,7 @@ mod tests {
                 &mut coord,
                 &prep_fork.signed_request,
                 session_owner.instance_key(),
-                &fresh_nonce,
+                &fork_nonce,
                 prep_fork.forked_seq(),
             ),
             Err(WriterEpochError::SignerKeyMismatch)
@@ -3528,7 +3921,7 @@ mod tests {
                 &mut coord,
                 &prep_acquire.signed_request,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &acq_nonce,
                 prep_fork.forked_seq(),
             ),
             Err(WriterEpochError::OpTagMismatch)
@@ -3544,7 +3937,7 @@ mod tests {
                 &mut coord,
                 &tampered_fork,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &fork_nonce,
                 prep_fork.forked_seq(),
             ),
             Err(WriterEpochError::InvalidSignature)
@@ -3555,13 +3948,35 @@ mod tests {
                 &mut coord,
                 &prep_fork.signed_request,
                 session_other.instance_key(),
-                &fresh_nonce,
+                &fork_nonce,
                 prep_fork.forked_seq() + 1,
             ),
             Err(WriterEpochError::SequenceMismatch {
                 expected: Some(0),
                 actual: Some(1),
             })
+        );
+        // 6. Hand-signed same-lineage Fork rejected by execute_signed_fork before RPC.
+        let same_lineage_fork = sign_coordinator_request(
+            id_other.signing_key(),
+            CoordinatorRequest::Fork {
+                parent_lineage: lid(90),
+                forked_manifest: m0.manifest_id,
+                forked_seq: 0,
+                new_lineage_id: lid(90),
+            },
+            bad_fork_nonce,
+        )
+        .expect("hand-sign same-lineage fork");
+        assert_eq!(
+            execute_signed_fork(
+                &mut coord,
+                &same_lineage_fork,
+                session_other.instance_key(),
+                &bad_fork_nonce,
+                0,
+            ),
+            Err(WriterEpochError::InvalidForkTarget)
         );
 
         // Zero mutation RPCs ran and coordinator state is untouched.
@@ -3577,7 +3992,7 @@ mod tests {
             &mut coord,
             &decoded_acq,
             session_other.instance_key(),
-            &fresh_nonce,
+            &acq_nonce,
             prep_acquire.head_seq(),
         )
         .expect("valid acquire executes");
@@ -3590,7 +4005,7 @@ mod tests {
             &mut coord,
             &decoded_fork,
             session_other.instance_key(),
-            &fresh_nonce,
+            &fork_nonce,
             prep_fork.forked_seq(),
         )
         .expect("valid fork executes");
