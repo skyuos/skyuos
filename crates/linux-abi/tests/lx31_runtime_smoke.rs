@@ -1,4 +1,4 @@
-//! Integration tests for `LX31-runtime-python-node`:
+//! Integration tests for `LX31a-runtime-prereqs`:
 //! - Lazy zero-frame 512 MiB `PROT_NONE | MAP_NORESERVE` reservations, `mprotect`, `MADV_DONTNEED`,
 //!   CoW `fork`, and O(1) `teardown_step`.
 //! - Full 5-domain `AgentKernel` smoke suite (files, processes, threads + futex + rseq, timers +
@@ -2452,5 +2452,543 @@ fn lx31a_map_denywrite_unfaulted_file_mmap_erange_and_madvise_enomem() {
         ..AgentKernelConfig::default()
     };
     let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(9)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_pseudo_cwd_no_leak_into_snapfs() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    assert_eq!(regs.rax, SCRATCH_VA);
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/pd\0").unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
+                }
+                2 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"f\0").unwrap();
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 16,
+                        (O_RDWR | O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    assert!(regs.rax >= 3);
+                    syscall_exit(SYS_CLOSE, regs.rax, 0, 0, 0, 0, 0, regs)
+                }
+                5 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 32, b"/proc\0").unwrap();
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA + 32, 0, 0, 0, 0, 0, regs)
+                }
+                6 => {
+                    assert_eq!(regs.rax, 0);
+                    // unlink("f") from /proc must fail with ENOENT and NOT delete /pd/f!
+                    syscall_exit(
+                        linux_abi::syscall::SYS_UNLINKAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 16,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, Errno::ENOENT.to_linux_ret());
+                    // openat("f", O_CREAT | O_RDWR) from /proc must fail with ENOENT.
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 16,
+                        (O_RDWR | O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                8 => {
+                    assert_eq!(regs.rax, Errno::ENOENT.to_linux_ret());
+                    // mkdirat("sub2") from /proc must fail with EROFS.
+                    mem.copy_to_user(asid, SCRATCH_VA + 48, b"sub2\0").unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 48, 0o755, 0, 0, 0, regs)
+                }
+                9 => {
+                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    // Relative "self/exe" via newfstatat works; "../pd/f" escapes /proc to /pd/f.
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"../pd/f\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_NEWFSTATAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        SCRATCH_VA + 128,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0, "/pd/f must still exist after /proc ops");
+                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"/\0").unwrap();
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA + 80, 0, 0, 0, 0, 0, regs)
+                }
+                11 => {
+                    assert_eq!(regs.rax, 0);
+                    // Confirm relative "proc/self/exe" from "/" works via classify_at_path.
+                    mem.copy_to_user(asid, SCRATCH_VA + 96, b"proc/self/exe\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_NEWFSTATAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 96,
+                        SCRATCH_VA + 128,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(50),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(21)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_relative_execve_uses_cwd_and_resets_altstack() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let sub_elf = make_elf64(
+        ET_EXEC,
+        0x40_2000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_2000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let root_elf = make_elf64(
+        ET_EXEC,
+        0x40_3000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_3000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+
+    let layout = PoolLayout::new(TOTAL_BLOCKS, 8).unwrap();
+    let blk = MemBlk {
+        disk: Rc::new(RefCell::new(vec![0u8; (TOTAL_BLOCKS as usize) * 4096])),
+        blocks: TOTAL_BLOCKS,
+    };
+    {
+        let mut fs = SnapFs::format(blk.clone(), layout, [0x42; 32], 16, 1000, false).unwrap();
+        let root = fs.root();
+        let ih = fs
+            .create(root, b"init", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        fs.write(ih, 0, &init_elf, 1000).unwrap();
+        let rh = fs
+            .create(root, b"run", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        fs.write(rh, 0, &root_elf, 1000).unwrap();
+        let sub = fs
+            .mkdir(root, b"sub", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        let sh = fs
+            .create(sub, b"run", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        fs.write(sh, 0, &sub_elf, 1000).unwrap();
+        fs.sync(1000).unwrap();
+    }
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    // Install alt_stack so we can verify execve resets it to SS_DISABLE.
+                    let mut ss = [0u8; SIGSTACK_SIZE];
+                    ss[0..8].copy_from_slice(&0x00A0_0000u64.to_le_bytes());
+                    ss[16..24].copy_from_slice(&0x4000u64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA, &ss).unwrap();
+                    syscall_exit(SYS_SIGALTSTACK, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                2 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"/sub\0").unwrap();
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA + 16, 0, 0, 0, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 32, b"./run\0").unwrap();
+                    syscall_exit(
+                        linux_abi::syscall::SYS_EXECVE,
+                        SCRATCH_VA + 32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    // Must have executed /sub/run (entry 0x40_2000), NOT /run (0x40_3000)!
+                    assert_eq!(regs.rip, 0x40_2000, "relative execve must run /sub/run");
+                    syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                5 => {
+                    assert_eq!(regs.rax, SCRATCH_VA);
+                    syscall_exit(SYS_SIGALTSTACK, 0, SCRATCH_VA, 0, 0, 0, 0, regs)
+                }
+                _ => {
+                    assert_eq!(regs.rax, 0);
+                    let mut old = [0u8; SIGSTACK_SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA, &mut old).unwrap();
+                    assert_eq!(
+                        i32::from_le_bytes(old[8..12].try_into().unwrap()),
+                        SS_DISABLE,
+                        "execve must reset sigaltstack to SS_DISABLE"
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(40),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(23)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_nested_altstack_overflow_sigsegv_preserves_canary() {
+    use linux_abi::signals::{SA_NODEFER, SA_ONSTACK, SA_RESTORER};
+    use linux_abi::syscall::SYS_RT_SIGACTION;
+
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let pstep = Arc::new(AtomicUsize::new(0));
+    let cstep = Arc::new(AtomicUsize::new(0));
+    let ps = pstep.clone();
+    let cs = cstep.clone();
+    let child_pid = Arc::new(AtomicU64::new(0));
+    let cp = child_pid.clone();
+    let canary_va = 0x00B0_0000u64;
+    let alt_base = 0x00B0_1000u64;
+    let alt_size = 0x1000u64;
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(move |asid, regs, mem| {
+            if asid == 1 {
+                match ps.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    1 => syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, 0, regs),
+                    2 => {
+                        cp.store(regs.rax, Ordering::SeqCst);
+                        syscall_exit(SYS_WAIT4, regs.rax, SCRATCH_VA + 64, 0, 0, 0, 0, regs)
+                    }
+                    _ => {
+                        let mut ws = [0u8; 4];
+                        mem.copy_from_user(asid, SCRATCH_VA + 64, &mut ws).unwrap();
+                        assert_eq!(i32::from_le_bytes(ws) & 0x7F, 11);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            } else {
+                match cs.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        canary_va,
+                        0x2000,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        // Fill canary page below alt_base with 0xCC.
+                        mem.copy_to_user(asid, canary_va, &[0xCCu8; 64]).unwrap();
+                        let mut ss = [0u8; SIGSTACK_SIZE];
+                        ss[0..8].copy_from_slice(&alt_base.to_le_bytes());
+                        ss[16..24].copy_from_slice(&alt_size.to_le_bytes());
+                        mem.copy_to_user(asid, alt_base, &ss).unwrap();
+                        syscall_exit(SYS_SIGALTSTACK, alt_base, 0, 0, 0, 0, 0, regs)
+                    }
+                    2 => {
+                        assert_eq!(regs.rax, 0);
+                        let mut sa = [0u8; 32];
+                        sa[0..8].copy_from_slice(&0x0040_1000u64.to_le_bytes());
+                        sa[8..16].copy_from_slice(
+                            &(SA_ONSTACK | SA_NODEFER | SA_RESTORER).to_le_bytes(),
+                        );
+                        sa[16..24].copy_from_slice(&0x0040_1000u64.to_le_bytes());
+                        mem.copy_to_user(asid, alt_base + 64, &sa).unwrap();
+                        syscall_exit(
+                            SYS_RT_SIGACTION,
+                            SIGUSR1 as u64,
+                            alt_base + 64,
+                            0,
+                            8,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    3 => {
+                        assert_eq!(regs.rax, 0);
+                        // Place rsp inside alt_stack right near `alt_base` so a nested frame overflows!
+                        regs.rsp = alt_base + 0x100;
+                        syscall_exit(
+                            SYS_KILL,
+                            cp.load(Ordering::SeqCst).max(2),
+                            SIGUSR1 as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => {
+                        // Canary below alt_base must NEVER be touched!
+                        let mut c = [0u8; 64];
+                        mem.copy_from_user(asid, canary_va, &mut c).unwrap();
+                        assert!(
+                            c.iter().all(|&b| b == 0xCC),
+                            "nested altstack overflow corrupted canary!"
+                        );
+                        syscall_exit(SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            }
+        }),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(60),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(29)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_ppoll_zero_timeout_pending_signal_eintr() {
+    use linux_abi::signals::{SA_RESTORER, SIG_SETMASK};
+    use linux_abi::syscall::{SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN};
+
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let sigusr1_bit = 1u64 << (SIGUSR1 - 1);
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    let mut sa = [0u8; 32];
+                    sa[0..8].copy_from_slice(&0x0040_1000u64.to_le_bytes());
+                    sa[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+                    sa[16..24].copy_from_slice(&0x0040_1000u64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA, &sa).unwrap();
+                    syscall_exit(
+                        SYS_RT_SIGACTION,
+                        SIGUSR1 as u64,
+                        SCRATCH_VA,
+                        0,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                2 => {
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, &sigusr1_bit.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RT_SIGPROCMASK,
+                        SIG_SETMASK as u64,
+                        SCRATCH_VA + 64,
+                        0,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                3 => syscall_exit(SYS_KILL, 1, SIGUSR1 as u64, 0, 0, 0, 0, regs),
+                4 => syscall_exit(SYS_PIPE2, SCRATCH_VA + 96, 0, 0, 0, 0, 0, regs),
+                5 => {
+                    let mut fds = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 96, &mut fds).unwrap();
+                    let rfd = i32::from_le_bytes(fds[0..4].try_into().unwrap());
+                    let pfd = PollFd {
+                        fd: rfd,
+                        events: POLLIN as i16,
+                        revents: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, &pfd.to_le_bytes())
+                        .unwrap();
+                    let zero_ts = TimeSpec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 144, &zero_ts.to_le_bytes())
+                        .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, &0u64.to_le_bytes())
+                        .unwrap();
+                    // Zero timeout ppoll with deliverable pending signal under temp mask -> EINTR + handler!
+                    syscall_exit(
+                        SYS_PPOLL,
+                        SCRATCH_VA + 128,
+                        1,
+                        SCRATCH_VA + 144,
+                        SCRATCH_VA + 160,
+                        8,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    assert_eq!(
+                        regs.rdi, SIGUSR1 as u64,
+                        "ppoll zero-timeout must invoke handler"
+                    );
+                    regs.rsp += 8;
+                    syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, 0, regs)
+                }
+                7 => {
+                    assert_eq!(regs.rax, Errno::EINTR.to_linux_ret());
+                    syscall_exit(
+                        SYS_RT_SIGPROCMASK,
+                        SIG_SETMASK as u64,
+                        0,
+                        SCRATCH_VA + 200,
+                        8,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => {
+                    let mut cur = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 200, &mut cur)
+                        .unwrap();
+                    assert_eq!(u64::from_le_bytes(cur), sigusr1_bit);
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(60),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(31)).unwrap();
     assert_eq!(kernel.run().unwrap(), 0);
 }

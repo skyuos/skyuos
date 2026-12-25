@@ -2693,20 +2693,22 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         }
 
         let saved_regs = procs.process(tid).ok_or(Errno::ESRCH)?.task.regs;
+        let already_on_alt = alt_stack.is_some_and(|ss| {
+            if (ss.ss_flags & SS_DISABLE) != 0 || ss.ss_sp == 0 || ss.ss_size == 0 {
+                return false;
+            }
+            ss.ss_sp
+                .checked_add(ss.ss_size)
+                .is_some_and(|ss_end| saved_regs.rsp >= ss.ss_sp && saved_regs.rsp < ss_end)
+        });
         let use_alt_stack = flags.contains(SigFlags::ONSTACK)
+            && !already_on_alt
             && alt_stack.is_some_and(|ss| {
-                if (ss.ss_flags & SS_DISABLE) != 0 || ss.ss_sp == 0 || ss.ss_size == 0 {
-                    return false;
-                }
-                let Some(ss_end) = ss.ss_sp.checked_add(ss.ss_size) else {
-                    return false;
-                };
-                !(saved_regs.rsp >= ss.ss_sp && saved_regs.rsp < ss_end)
+                (ss.ss_flags & SS_DISABLE) == 0 && ss.ss_sp != 0 && ss.ss_size != 0
             });
         let frame_va_opt = if use_alt_stack {
             let ss = alt_stack.unwrap();
-            let ss_end = ss.ss_sp.checked_add(ss.ss_size);
-            ss_end.and_then(|top| {
+            ss.ss_sp.checked_add(ss.ss_size).and_then(|top| {
                 // Place RtSigFrame at top of alt stack, 16-byte aligned with 8-byte return addr.
                 let aligned = top & !0xFu64;
                 let va = aligned.checked_sub(RT_SIGFRAME_SIZE as u64)?;
@@ -2717,6 +2719,21 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                     None
                 }
             })
+        } else if already_on_alt {
+            // Nested signal while already on alt stack: verify frame fits inside `[ss_sp, ss_end)`.
+            let ss = alt_stack.unwrap();
+            let ss_end = ss.ss_sp.checked_add(ss.ss_size);
+            match (compute_sigframe_va(saved_regs.rsp), ss_end) {
+                (Some(va), Some(top))
+                    if va >= ss.ss_sp
+                        && va
+                            .checked_add(RT_SIGFRAME_SIZE as u64)
+                            .is_some_and(|end| end <= top) =>
+                {
+                    Some(va)
+                }
+                _ => None,
+            }
         } else {
             compute_sigframe_va(saved_regs.rsp)
         };
@@ -2737,7 +2754,14 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         let frame_sigmask = saved_sigmask_override
             .map(SigSet::from_raw)
             .unwrap_or(old_mask);
-        let sigframe = RtSigFrame::new(action.sa_restorer, queued.info, &saved_regs, frame_sigmask);
+        let mut sigframe =
+            RtSigFrame::new(action.sa_restorer, queued.info, &saved_regs, frame_sigmask);
+        if let Some(mut ss) = alt_stack {
+            if use_alt_stack || already_on_alt {
+                ss.ss_flags |= 1; // SS_ONSTACK
+            }
+            sigframe.ucontext.uc_stack = ss;
+        }
         let bytes = sigframe.to_le_bytes();
         let copy_res = {
             let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;

@@ -154,9 +154,11 @@ typedef i64 ssize_t;
 #define RSEQ_SIG             0x53053053U
 
 #define EPERM               1
+#define ENOENT              2
 #define EINTR               4
 #define EINVAL              22
 #define ENOTTY              25
+#define EROFS               30
 #define ENOTDIR             20
 #define ENOMEM              12
 #define ERANGE              34
@@ -471,12 +473,16 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "access/faccessat check");
         return;
     }
-    if (sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != 0 ||
-        sys1(SYS_CHDIR, (u64)"/proc") != 0 ||
+    if (sys1(SYS_CHDIR, (u64)"/proc") != 0 ||
+        sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != -ENOENT ||
+        sys3(SYS_MKDIRAT, (u64)AT_FDCWD, (u64)"badsub", 0755) != -EROFS ||
         sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"self/exe", (u64)&st, 0) != 0 ||
+        sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"../lx31dir/hello.txt", (u64)&st, 0) != 0 ||
+        sys1(SYS_CHDIR, (u64)"/lx31dir") != 0 ||
+        sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != 0 ||
         sys1(SYS_CHDIR, (u64)"/lx31dir/..") != 0 ||
         sys1(SYS_RMDIR, (u64)"/lx31dir") != 0) {
-        report_case("fs_cwd_chdir_newfstatat_access", 0, "pseudo cwd/cleanup failed");
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "pseudo cwd no-leak/cleanup failed");
         return;
     }
     n = sys2(SYS_GETCWD, (u64)buf, sizeof(buf));

@@ -74,12 +74,13 @@ use crate::process::{
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
-    classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack, normalize_posix_path,
-    on_alt_stack, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl, sys_newfstatat,
-    sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoTable, PollFd,
-    TaskRuntimeState, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE,
-    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
-    PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
+    normalize_posix_path, on_alt_stack, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
+    sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoTable,
+    PollFd, ResolvedPathKind, TaskRuntimeState, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE,
+    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK,
+    TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_REALTIME,
@@ -651,6 +652,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     rseqs: RseqTable,
     misc: MiscProcessState,
     task_runtime: BTreeMap<TaskId, TaskRuntimeState>,
+    exited_threads_cpu_ns: BTreeMap<TaskId, u64>,
+    zombie_cpu_ns: BTreeMap<TaskId, u64>,
     fs_infos: FsInfoTable,
     entropy: E,
     console: ConsoleRingWriter,
@@ -830,6 +833,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             rseqs: RseqTable::new(),
             misc: MiscProcessState::with_config(config.uts, boot_id),
             task_runtime,
+            exited_threads_cpu_ns: BTreeMap::new(),
+            zombie_cpu_ns: BTreeMap::new(),
             fs_infos,
             entropy,
             console,
@@ -1863,7 +1868,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     rusage_ptr,
                 )?;
                 match outcome {
-                    SyscallOutcome::Return(ret) => Ok(Some(ret)),
+                    SyscallOutcome::Return(ret) => {
+                        if let Some(child_tid) = TaskId::new(ret as u32) {
+                            if let Some(z_ns) = self.zombie_cpu_ns.remove(&child_tid) {
+                                let tgid = self.procs.process(tid).map_or(tid, |r| r.task.tgid);
+                                if let Some(prt) = self.task_runtime.get_mut(&tgid) {
+                                    prt.children_cpu_ns = prt.children_cpu_ns.saturating_add(z_ns);
+                                }
+                            }
+                        }
+                        Ok(Some(ret))
+                    }
                     SyscallOutcome::Yield(_) => {
                         if has_signal {
                             return Err(Errno::EINTR);
@@ -2837,13 +2852,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.signals.release_task(*exited_tid);
         }
         if exited_cpu_ns > 0 {
-            if let Some(ptgid) = parent_tgid {
-                if let Some(prt) = self.task_runtime.get_mut(&ptgid) {
-                    prt.children_cpu_ns = prt.children_cpu_ns.saturating_add(exited_cpu_ns);
-                }
-            }
+            let entry = self.exited_threads_cpu_ns.entry(group_tgid).or_insert(0);
+            *entry = entry.saturating_add(exited_cpu_ns);
         }
         if outcome.group_became_zombie {
+            let total_group_ns = self.exited_threads_cpu_ns.remove(&group_tgid).unwrap_or(0);
+            if total_group_ns > 0 {
+                let _ = parent_tgid;
+                self.zombie_cpu_ns.insert(group_tgid, total_group_ns);
+            }
             self.misc.remove_thread_group(group_tgid);
             self.signals.release_group(group_tgid);
             if group_tgid == init_tid {
@@ -3178,6 +3195,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     rseqs: &mut self.rseqs,
                     misc: &mut self.misc,
                     task_runtime: &mut self.task_runtime,
+                    exited_threads_cpu_ns: &mut self.exited_threads_cpu_ns,
+                    zombie_cpu_ns: &mut self.zombie_cpu_ns,
                     fs_infos: &mut self.fs_infos,
                     entropy: &mut self.entropy,
                     console: &self.console,
@@ -3962,6 +3981,8 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     rseqs: &'a mut RseqTable,
     misc: &'a mut MiscProcessState,
     task_runtime: &'a mut BTreeMap<TaskId, TaskRuntimeState>,
+    exited_threads_cpu_ns: &'a mut BTreeMap<TaskId, u64>,
+    zombie_cpu_ns: &'a mut BTreeMap<TaskId, u64>,
     fs_infos: &'a mut FsInfoTable,
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
@@ -5165,55 +5186,55 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mode = args.args[3] as u32;
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_EXEC_PATH_LEN)?;
-                let pseudo_lookup_path =
-                    if !path.starts_with(b"/") && dirfd == AT_FDCWD && pseudo_cwd.is_some() {
-                        normalize_posix_path(&cwd_path, &path).unwrap_or_else(|_| path.clone())
-                    } else {
-                        path.clone()
-                    };
-                if matches!(
-                    resolve_pseudo_path(&pseudo_lookup_path)?,
-                    PseudoPathMatch::Node(_)
-                ) {
-                    let now = frame.monotonic_ns();
-                    let pgid = self
-                        .misc
-                        .effective_pgid(self.procs, task.tgid)
-                        .unwrap_or(task.tgid);
-                    let sid = self
-                        .misc
-                        .effective_sid(self.procs, task.tgid)
-                        .unwrap_or(task.tgid);
-                    let thread_count = self
-                        .procs
-                        .thread_group(task.tgid)
-                        .map_or(1, |g| g.threads.len());
-                    let snap = ProcSnapshot {
-                        pid: task.tgid,
-                        ppid,
-                        pgid,
-                        sid,
-                        creds,
-                        thread_count,
-                        comm: b"init",
-                        cmdline: self.init_cmdline,
-                        environ: b"",
-                        exe_path: self.init_cmdline,
-                        vmas: None,
-                        fds: None,
-                        fd_targets: None,
-                        total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                        free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                        monotonic_ns: now,
-                        uts: self.misc.uts(),
-                        boot_id: self.misc.boot_id(),
-                    };
-                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                    let fd = self
-                        .pseudo_fs
-                        .try_open_path(fds, &pseudo_lookup_path, flags, &snap)?
-                        .ok_or(Errno::ENOENT)?;
-                    return Ok(SyscallOutcome::Return(fd as u64));
+                match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &path)? {
+                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                    ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
+                        let now = frame.monotonic_ns();
+                        let pgid = self
+                            .misc
+                            .effective_pgid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let sid = self
+                            .misc
+                            .effective_sid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let thread_count = self
+                            .procs
+                            .thread_group(task.tgid)
+                            .map_or(1, |g| g.threads.len());
+                        let snap = ProcSnapshot {
+                            pid: task.tgid,
+                            ppid,
+                            pgid,
+                            sid,
+                            creds,
+                            thread_count,
+                            comm: b"init",
+                            cmdline: self.init_cmdline,
+                            environ: b"",
+                            exe_path: self.init_cmdline,
+                            vmas: None,
+                            fds: None,
+                            fd_targets: None,
+                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
+                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
+                            monotonic_ns: now,
+                            uts: self.misc.uts(),
+                            boot_id: self.misc.boot_id(),
+                        };
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        let fd = self
+                            .pseudo_fs
+                            .try_open_path(fds, &pseudo_lookup_path, flags, &snap)?
+                            .ok_or(Errno::ENOENT)?;
+                        return Ok(SyscallOutcome::Return(fd as u64));
+                    }
+                    ResolvedPathKind::SnapFs(_) => {
+                        if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/") {
+                            // Escaped `/proc`/`/dev` via `..`: never resolve against a stale cwd_handle.
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
                 }
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 if self.read_only
@@ -5340,6 +5361,41 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_STATX => {
+                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[1],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    if !raw.is_empty() && !raw.starts_with(b"/") {
+                        match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                            ResolvedPathKind::Pseudo(node, _) => {
+                                let statx = crate::misc_syscalls::statx_for_pseudo_node(node, None);
+                                validate_user_range(
+                                    args.args[4],
+                                    crate::file_syscalls::STATX_SIZE_BYTES,
+                                )?;
+                                self.ensure_writable(
+                                    frame,
+                                    as_id,
+                                    asid,
+                                    args.args[4],
+                                    crate::file_syscalls::STATX_SIZE_BYTES,
+                                )?;
+                                frame
+                                    .user_space_mut()
+                                    .copy_to_user(asid, args.args[4], &statx.to_le_bytes())
+                                    .map_err(Errno::from)?;
+                                return Ok(SyscallOutcome::Return(0));
+                            }
+                            ResolvedPathKind::SnapFs(_) => {
+                                self.fs_ctx.set_cwd(self.fs_ctx.root());
+                            }
+                        }
+                    }
+                }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_statx(
                     frame,
@@ -5439,6 +5495,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_TRUNCATE => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let maybe_handle =
@@ -5466,6 +5538,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_MKDIR => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::EROFS),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_mkdirat(
                     frame,
@@ -5480,6 +5568,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_MKDIRAT => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[1],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::EROFS),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_mkdirat(
                     frame,
@@ -5494,6 +5598,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_UNLINK => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5508,6 +5628,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RMDIR => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5522,6 +5658,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_UNLINKAT => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[1],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5536,6 +5688,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RENAME => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_renameat(
                     frame,
@@ -5551,6 +5719,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RENAMEAT => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[1],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_renameat(
                     frame,
@@ -5566,6 +5750,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RENAMEAT2 => {
                 self.check_rw()?;
+                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                    let raw = copy_cstr_from_user(
+                        frame.user_space(),
+                        asid,
+                        args.args[1],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(_) => {
+                            self.fs_ctx.set_cwd(self.fs_ctx.root());
+                        }
+                    }
+                }
+
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_renameat2(
                     frame,
@@ -6509,8 +6709,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
             SYS_EXECVE => {
-                let path =
+                let raw_path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
+                let path = normalize_posix_path(&cwd_path, &raw_path)?;
+                match resolve_pseudo_path(&path)? {
+                    PseudoPathMatch::Node(_) => return Err(Errno::EACCES),
+                    PseudoPathMatch::MissingInPseudo => return Err(Errno::ENOENT),
+                    PseudoPathMatch::NotPseudo => {}
+                }
                 let argv = Self::copy_str_vec(frame, asid, args.args[1], MAX_ARGS)?;
                 let envp = Self::copy_str_vec(frame, asid, args.args[2], MAX_ARGS)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
@@ -6582,6 +6788,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     options,
                     rusage_ptr,
                 )?;
+                if let SyscallOutcome::Return(reaped) = outcome {
+                    if let Some(child_tid) = TaskId::new(reaped as u32) {
+                        if let Some(z_ns) = self.zombie_cpu_ns.remove(&child_tid) {
+                            if let Some(prt) = self.task_runtime.get_mut(&task.tgid) {
+                                prt.children_cpu_ns = prt.children_cpu_ns.saturating_add(z_ns);
+                            }
+                        }
+                    }
+                }
                 if matches!(outcome, SyscallOutcome::Yield(_)) {
                     self.pending_syscall.insert(
                         tid,
@@ -6935,7 +7150,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     if !node.is_dir() {
                         return Err(Errno::ENOTDIR);
                     }
+                    let root_h = self.fs_ctx.root();
+                    self.fs_ctx.set_cwd(root_h);
                     if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+                        fi.cwd_handle = root_h;
                         fi.cwd_path = normalized;
                         fi.pseudo_cwd = Some(node);
                     }
@@ -7118,45 +7336,87 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .task_runtime
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
-                validate_user_range(buf_va, buf_len)?;
-                self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let snap = ProcSnapshot {
-                    pid: task.tgid,
-                    ppid,
-                    pgid,
-                    sid,
-                    creds,
-                    thread_count,
-                    comm: &comm_owned,
-                    cmdline: self.init_cmdline,
-                    environ: b"",
-                    exe_path: self.init_cmdline,
-                    vmas: None,
-                    fds: Some(fds),
-                    fd_targets: None,
-                    total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                    free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                    monotonic_ns: now,
-                    uts: self.misc.uts(),
-                    boot_id: self.misc.boot_id(),
+                let raw_rl_path =
+                    copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
+                let ret = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)? {
+                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                    ResolvedPathKind::Pseudo(node, _) => {
+                        let target = {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            let snap = ProcSnapshot {
+                                pid: task.tgid,
+                                ppid,
+                                pgid,
+                                sid,
+                                creds,
+                                thread_count,
+                                comm: &comm_owned,
+                                cmdline: self.init_cmdline,
+                                environ: b"",
+                                exe_path: self.init_cmdline,
+                                vmas: None,
+                                fds: Some(fds),
+                                fd_targets: None,
+                                total_mem_bytes: (self.frame_alloc.total_pages() as u64)
+                                    * PAGE_SIZE,
+                                free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
+                                monotonic_ns: now,
+                                uts: self.misc.uts(),
+                                boot_id: self.misc.boot_id(),
+                            };
+                            crate::misc_syscalls::readlink_pseudo_node(node, &snap)?
+                        };
+                        let take = target.len().min(buf_len);
+                        validate_user_range(buf_va, take)?;
+                        if take > 0 {
+                            self.ensure_writable(frame, as_id, asid, buf_va, take)?;
+                            frame
+                                .user_space_mut()
+                                .copy_to_user(asid, buf_va, &target[..take])
+                                .map_err(Errno::from)?;
+                        }
+                        take as u64
+                    }
+                    ResolvedPathKind::SnapFs(_) => {
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        let snap = ProcSnapshot {
+                            pid: task.tgid,
+                            ppid,
+                            pgid,
+                            sid,
+                            creds,
+                            thread_count,
+                            comm: &comm_owned,
+                            cmdline: self.init_cmdline,
+                            environ: b"",
+                            exe_path: self.init_cmdline,
+                            vmas: None,
+                            fds: Some(fds),
+                            fd_targets: None,
+                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
+                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
+                            monotonic_ns: now,
+                            uts: self.misc.uts(),
+                            boot_id: self.misc.boot_id(),
+                        };
+                        sys_readlinkat(
+                            frame,
+                            fds,
+                            self.fs,
+                            self.fs_ctx,
+                            &cwd_path,
+                            pseudo_cwd,
+                            self.pseudo_fs,
+                            &snap,
+                            asid,
+                            dirfd,
+                            path_va,
+                            buf_va,
+                            buf_len,
+                            |_, _, _| Ok(()),
+                        )?
+                    }
                 };
-                let ret = sys_readlinkat(
-                    frame,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    &cwd_path,
-                    pseudo_cwd,
-                    self.pseudo_fs,
-                    &snap,
-                    asid,
-                    dirfd,
-                    path_va,
-                    buf_va,
-                    buf_len,
-                    |_, _, _| Ok(()),
-                )?;
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_IOCTL => {
@@ -7366,17 +7626,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let who = args.args[0] as i32;
                 let usage_va = args.args[1];
                 let thread_ns = self.task_runtime.get(&tid).map_or(0, |rt| rt.user_cpu_ns);
+                let exited_ns = self
+                    .exited_threads_cpu_ns
+                    .get(&task.tgid)
+                    .copied()
+                    .unwrap_or(0);
                 let self_ns: u64 = self
                     .procs
                     .thread_group(task.tgid)
                     .map(|g| {
-                        g.threads.iter().fold(0u64, |acc, t| {
+                        g.threads.iter().fold(exited_ns, |acc, t| {
                             acc.saturating_add(
                                 self.task_runtime.get(t).map_or(0, |rt| rt.user_cpu_ns),
                             )
                         })
                     })
-                    .unwrap_or(thread_ns);
+                    .unwrap_or_else(|| exited_ns.saturating_add(thread_ns));
                 let children_ns = self
                     .task_runtime
                     .get(&task.tgid)
@@ -7482,6 +7747,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )
                 };
                 if ready > 0 || deadline_ns.is_some_and(|dl| dl <= now) {
+                    if ready == 0 {
+                        if let Some(new_mask) = temp_sigmask {
+                            let old = self.procs.process(tid).map(|r| r.sigmask).unwrap_or(0);
+                            let _ = self.procs.set_sigmask(tid, new_mask);
+                            if self.is_signal_deliverable(tid) {
+                                self.task_runtime
+                                    .entry(tid)
+                                    .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
+                                    .pending_sigmask_restore = Some(old);
+                                return Err(Errno::EINTR);
+                            }
+                            let _ = self.procs.set_sigmask(tid, old);
+                        }
+                    }
                     // Write ONLY the 2-byte `revents` field per entry (offset +6).
                     for (i, pfd) in pfds.iter().enumerate() {
                         let revents_va = fds_va
