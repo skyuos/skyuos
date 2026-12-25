@@ -1333,7 +1333,7 @@ mod tests {
         // Signed acquire_writer (initial lineage creation) via prepare_* -> execute_signed_*.
         let acq_nonce = [0xa1; COORD_REQ_NONCE_LEN];
         let prepared_acq = prepare_acquire_writer(
-            &coord,
+            &mut coord,
             fx.identity.signing_key(),
             parent_lineage,
             None,
@@ -1419,7 +1419,7 @@ mod tests {
         // Resume the un-advanced forked child lineage (propagating ForkRootResume).
         let resume_nonce = [0xc3; COORD_REQ_NONCE_LEN];
         let prepared_resume = prepare_acquire_writer(
-            &coord,
+            &mut coord,
             fx.identity.signing_key(),
             child_lineage,
             Some(&m1),

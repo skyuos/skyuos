@@ -375,6 +375,7 @@ enum ServerReplyFault {
     OverrideQueryHeadLineage(LineageId),
     TrailingByteAfterReply,
     OverrideRawResponse(CoordRpcResponse),
+    OverrideAcquireWriterEpoch(u64),
 }
 
 struct SharedServerState {
@@ -600,6 +601,18 @@ impl SharedServerState {
                     self.tx_plaintext.extend(bad);
                     return;
                 }
+                ServerReplyFault::OverrideAcquireWriterEpoch(epoch) if opcode == 0x03 => {
+                    self.reply_fault = ServerReplyFault::None;
+                    let bad = encode_response_frame(
+                        req_id,
+                        &CoordRpcResponse::AcquireWriter {
+                            writer_epoch: epoch,
+                        },
+                    )
+                    .unwrap();
+                    self.tx_plaintext.extend(bad);
+                    return;
+                }
                 ServerReplyFault::WrongRequestId(bad_id) => {
                     self.reply_fault = ServerReplyFault::None;
                     if let CoordDispatchOutcome::Reply(bytes) = outcome {
@@ -653,7 +666,8 @@ impl SharedServerState {
                 | ServerReplyFault::DropChallengeReply
                 | ServerReplyFault::MalformedChallengeHeader
                 | ServerReplyFault::DropAttestReply
-                | ServerReplyFault::OverrideQueryHeadLineage(_) => {}
+                | ServerReplyFault::OverrideQueryHeadLineage(_)
+                | ServerReplyFault::OverrideAcquireWriterEpoch(_) => {}
             }
         }
 
@@ -814,6 +828,21 @@ impl SharedServerState {
     }
 }
 
+fn is_ipv4_tcp_syn(frame: &[u8]) -> bool {
+    if frame.len() < 14 + 20 + 14 {
+        return false;
+    }
+    if frame[12..14] != [0x08, 0x00] || (frame[14] >> 4) != 4 || frame[14 + 9] != 6 {
+        return false;
+    }
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    if ihl < 20 || frame.len() < 14 + ihl + 14 {
+        return false;
+    }
+    let tcp_flags = frame[14 + ihl + 13];
+    (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0
+}
+
 struct SharedLoopbackTransport {
     server: Arc<Mutex<SharedServerState>>,
 }
@@ -821,6 +850,9 @@ struct SharedLoopbackTransport {
 impl P0NetTransport for SharedLoopbackTransport {
     fn send_frame(&mut self, frame: &[u8]) -> Result<bool, P0NetError> {
         let mut srv = self.server.lock().unwrap();
+        if is_ipv4_tcp_syn(frame) && srv.conn.is_failed_closed() {
+            srv.reset_connection();
+        }
         srv.device.rx.push_back(frame.to_vec());
         srv.poll();
         Ok(true)
@@ -2095,4 +2127,412 @@ fn pin_roots_chunks_over_256_and_reply_dropped_maps_for_ck08() {
         client.get_cached_lineage(child_lid).unwrap(),
         Some(child_snap)
     );
+}
+
+struct TestReconnectClient {
+    identity: BootIdentity,
+    signer: Arc<TestEvidenceSigner>,
+}
+
+impl partition0_io::CoordAttestationClient for TestReconnectClient {
+    fn signing_pubkey(&self) -> &[u8; 32] {
+        self.identity.signing_key().public_key()
+    }
+
+    fn attest_session(
+        &mut self,
+        nonce: [u8; 32],
+        tls_exporter: &[u8; TLS_EXPORTER_LEN],
+    ) -> Result<partition0_io::CoordAttestRequest, CoordAttestError> {
+        let rd = compute_report_data(
+            AttestationProtocolTag::P0CoordV1,
+            self.identity.hpke_recipient().public_key(),
+            self.identity.signing_key().public_key(),
+            &nonce,
+            tls_exporter,
+        )?;
+        let evidence = self.signer.sign_evidence(
+            AttestationProtocolTag::P0CoordV1,
+            LAUNCH_DIGEST,
+            MIN_TCB,
+            false,
+            false,
+            rd,
+        )?;
+        partition0_io::build_coord_attest_request(&self.identity, nonce, tls_exporter, evidence)
+    }
+}
+
+fn make_test_manifest(lineage_id: LineageId, seq: u64, tag: u8) -> ckpt_types::CheckpointManifest {
+    use ckpt_types::{CheckpointManifest, ObjectRef};
+    let obj = |b: u8| ObjectRef {
+        key: format!("tenants/t1/obj-{b}.bin"),
+        len: 4096,
+        blake3_256: [b; DIGEST_256_LEN],
+    };
+    CheckpointManifest {
+        lineage_id,
+        seq,
+        writer_epoch: 1,
+        sender_txg: seq + 1,
+        root_phys_blake3: [tag; 16],
+        root_logical_blake3: [tag.wrapping_add(1); 16],
+        base: None,
+        index: obj(tag),
+        packs: vec![obj(tag.wrapping_add(2))],
+    }
+}
+
+#[test]
+fn ck08_open_readonly_acquire_resume_and_fork_over_network_with_auto_reconnect() {
+    let mut rng = SeqRng(150);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(150);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 29)));
+    let mut client = make_client(&certs, server.clone(), 30);
+    let reconn_id = BootIdentity::generate(&mut SeqRng(155)).unwrap();
+    let mut provider = RecordingEvidenceProvider::new(ev_signer.clone());
+    client.set_reconnect_provider(Box::new(TestReconnectClient {
+        identity: BootIdentity::generate(&mut SeqRng(155)).unwrap(),
+        signer: ev_signer,
+    }));
+
+    // 1. Acquire initial lineage + pin manifest m0 on server.
+    let parent_lid = [0xa1; LINEAGE_ID_LEN];
+    let child_lid = [0xa2; LINEAGE_ID_LEN];
+    let m0 = make_test_manifest(parent_lid, 0, 1);
+    let m0_id = m0.manifest_id().unwrap();
+    let sess = client
+        .connect_and_attest(&reconn_id, &mut provider)
+        .expect("attest");
+    assert_eq!(client.acquire_writer(&sess, parent_lid, None), Ok(1));
+    assert_eq!(
+        client.pin_roots(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: parent_lid,
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: m0_id,
+            }],
+        ),
+        Ok(vec![PinRootOutcome::Pinned {
+            head: m0_id,
+            writer_epoch: 1,
+        }])
+    );
+
+    // 2. open_readonly on cold cache (after close!) succeeds via auto-reconnect + ContainsManifest.
+    client.close();
+    server.lock().unwrap().reset_connection();
+    let ro = partition0_io::open_readonly(&mut client, parent_lid, m0_id)
+        .expect("open_readonly on cold cache");
+    assert!(ro.is_head());
+    assert_eq!(ro.observed_epoch(), 1);
+
+    // 3. acquire_writer_on_resume with dropped reply auto-reconnects via fetch_lineage and recovers epoch 2.
+    server
+        .lock()
+        .unwrap()
+        .dispatcher
+        .coordinator_mut()
+        .inject_fault(CoordinatorFault::DropNextAcquireWriterReply);
+    let acquired = partition0_io::acquire_writer_on_resume(
+        &mut client,
+        reconn_id.signing_key(),
+        parent_lid,
+        Some(&m0),
+        [0x11; 32],
+    )
+    .expect("acquire_writer_on_resume recovers after dropped reply");
+    assert_eq!(acquired.lease.writer_epoch(), 2);
+
+    // 4. Stale-epoch reply on cold cache is caught via live fetch_lineage (EpochDidNotAdvance).
+    client.close();
+    server.lock().unwrap().reset_connection();
+    let _ = client
+        .reconnect_and_attest(&reconn_id, &mut provider)
+        .expect("reconnect for stale-epoch test");
+    assert_eq!(
+        client.get_cached_lineage(parent_lid),
+        Err(CoordClientError::LineageNotCached)
+    );
+    server.lock().unwrap().reply_fault = ServerReplyFault::OverrideAcquireWriterEpoch(2);
+    let err = partition0_io::acquire_writer_on_resume(
+        &mut client,
+        reconn_id.signing_key(),
+        parent_lid,
+        Some(&m0),
+        [0x22; 32],
+    )
+    .expect_err("stale epoch on cold cache must fail");
+    assert!(matches!(
+        err,
+        partition0_io::WriterEpochError::EpochDidNotAdvance {
+            prior_epoch: 2,
+            observed_epoch: 2,
+        }
+    ));
+
+    // 5. fork_from_checkpoint with dropped reply auto-reconnects and recovers epoch 1 on child_lid.
+    server
+        .lock()
+        .unwrap()
+        .dispatcher
+        .coordinator_mut()
+        .inject_fault(CoordinatorFault::DropNextForkReply);
+    let forked = partition0_io::fork_from_checkpoint(
+        &mut client,
+        reconn_id.signing_key(),
+        parent_lid,
+        &m0,
+        child_lid,
+        [0x33; 32],
+    )
+    .expect("fork_from_checkpoint recovers after dropped reply");
+    assert_eq!(forked.lease.writer_epoch(), 1);
+    assert_eq!(forked.lease.head(), Some(m0_id));
+
+    // 6. Pin 514 more manifests (total 515) on parent_lid; open_readonly of manifest #1 (m0_id)
+    // still succeeds via server-side ContainsManifest, while get_lineage hides truncated history.
+    let _ = id;
+    server.lock().unwrap().reset_connection();
+    let sess_now = client
+        .reconnect_and_attest(&reconn_id, &mut provider)
+        .expect("re-attest");
+    let current_epoch = client
+        .query_head(parent_lid)
+        .expect("query parent")
+        .expect("parent exists")
+        .writer_epoch;
+    assert!(current_epoch >= 2);
+    let mut prev = Some(m0_id);
+    for i in 1u32..=514 {
+        let mut raw = [0u8; DIGEST_256_LEN];
+        raw[..4].copy_from_slice(&(i + 1000).to_le_bytes());
+        let next = ManifestId::from_bytes(raw);
+        let res = client
+            .pin_roots(
+                &sess_now,
+                &[PinRootEntry {
+                    lineage_id: parent_lid,
+                    writer_epoch: current_epoch,
+                    expected_head: prev,
+                    new_head: next,
+                }],
+            )
+            .expect("pin");
+        assert!(matches!(res[0], PinRootOutcome::Pinned { .. }));
+        prev = Some(next);
+    }
+
+    let ro_old = partition0_io::open_readonly(&mut client, parent_lid, m0_id)
+        .expect("open_readonly of manifest #1 at 515 pins");
+    assert!(!ro_old.is_head());
+    assert_eq!(client.get_lineage(parent_lid), None);
+    assert_eq!(
+        client.get_cached_lineage(parent_lid),
+        Err(CoordClientError::HistoryTruncated {
+            total: 515,
+            start: 3,
+        })
+    );
+}
+
+#[test]
+fn pre_buffered_plaintext_and_internal_error_mutation_fail_closed() {
+    let mut rng = SeqRng(160);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(160);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 31)));
+    let mut client = make_client(&certs, server.clone(), 32);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    // 1. Server InternalError on mutating RPC closes session and maps to ReplyDropped.
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::Error {
+            code: CoordServerErrorCode::InternalError,
+            current_head: None,
+        });
+    assert_eq!(
+        client.acquire_writer(&sess, lid(1), None),
+        Err(CoordinatorError::ReplyDropped)
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+
+    // 2. Unsolicited plaintext already buffered in the endpoint before sending a request fails closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    {
+        let mut srv = server.lock().unwrap();
+        let forged =
+            encode_response_frame(3, &CoordRpcResponse::AcquireWriter { writer_epoch: 1 }).unwrap();
+        srv.tx_plaintext.extend(forged);
+        srv.poll();
+    }
+    // Pump client endpoint so forged bytes sit decrypted in plaintext_rx before acquire_writer_rpc.
+    let mut now = client.clock_mut().now_ns();
+    for _ in 0..30 {
+        now += 1_000_000;
+        client.endpoint_mut().poll(now, NOW_UNIX_VALID).unwrap();
+    }
+    assert_eq!(
+        client.acquire_writer_rpc(&sess, lid(2), None),
+        Err(CoordClientError::UnexpectedEarlyReply)
+    );
+    assert!(!client.is_attested());
+
+    // 3. FencedEpoch matching requested epoch and HeadMismatch matching expected_head fail closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::PinRoots {
+            outcomes: vec![PinRootOutcome::FencedEpoch { current_epoch: 1 }],
+        });
+    assert!(matches!(
+        client.pin_roots_rpc(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: lid(1),
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: mid(1),
+            }]
+        ),
+        Err(CoordClientError::InvalidResponse(_))
+    ));
+    assert!(!client.is_attested());
+
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::PinRoots {
+            outcomes: vec![PinRootOutcome::HeadMismatch {
+                current_head: Some(mid(1)),
+            }],
+        });
+    assert!(matches!(
+        client.pin_roots_rpc(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: lid(1),
+                writer_epoch: 1,
+                expected_head: Some(mid(1)),
+                new_head: mid(2),
+            }]
+        ),
+        Err(CoordClientError::InvalidResponse(_))
+    ));
+    assert!(!client.is_attested());
+}
+
+#[test]
+fn invalid_query_head_and_query_history_page_replies_fail_closed() {
+    let mut rng = SeqRng(170);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(170);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 33)));
+    let mut client = make_client(&certs, server.clone(), 34);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+    let key = InstanceKey::new(id.signing_key().public_key()).unwrap();
+
+    let bad_queries = vec![
+        // QueryHead with epoch 0.
+        CoordRpcResponse::QueryHead {
+            snapshot: Some(partition0_io::LineageSnapshot {
+                lineage_id: lid(1),
+                head: None,
+                writer_epoch: 0,
+                bound_key: key,
+                pinned_history: vec![],
+            }),
+            history_total: 0,
+            history_start: 0,
+        },
+        // QueryHead with history_total = u64::MAX.
+        CoordRpcResponse::QueryHead {
+            snapshot: Some(partition0_io::LineageSnapshot {
+                lineage_id: lid(1),
+                head: Some(mid(1)),
+                writer_epoch: 1,
+                bound_key: key,
+                pinned_history: vec![mid(1)],
+            }),
+            history_total: u64::MAX,
+            history_start: u64::MAX - 1,
+        },
+        // QueryHead where head != pinned_history.last().
+        CoordRpcResponse::QueryHead {
+            snapshot: Some(partition0_io::LineageSnapshot {
+                lineage_id: lid(1),
+                head: Some(mid(9)),
+                writer_epoch: 1,
+                bound_key: key,
+                pinned_history: vec![mid(1)],
+            }),
+            history_total: 1,
+            history_start: 0,
+        },
+    ];
+    for bad in bad_queries {
+        server.lock().unwrap().reset_connection();
+        let _ = client
+            .connect_and_attest(&id, &mut provider)
+            .expect("attest");
+        server.lock().unwrap().reply_fault = ServerReplyFault::OverrideRawResponse(bad);
+        assert!(matches!(
+            client.query_head(lid(1)),
+            Err(CoordClientError::InvalidResponse(_))
+        ));
+        assert!(!client.is_attested());
+    }
+
+    let bad_pages = vec![
+        // Mismatched offset.
+        CoordRpcResponse::QueryHistoryPage {
+            lineage_id: lid(1),
+            history_total: 10,
+            offset: 5,
+            manifests: vec![mid(1)],
+        },
+        // Empty page when offset < history_total && limit > 0.
+        CoordRpcResponse::QueryHistoryPage {
+            lineage_id: lid(1),
+            history_total: 10,
+            offset: 0,
+            manifests: vec![],
+        },
+        // Absurd history_total = u64::MAX.
+        CoordRpcResponse::QueryHistoryPage {
+            lineage_id: lid(1),
+            history_total: u64::MAX,
+            offset: 0,
+            manifests: vec![mid(1)],
+        },
+    ];
+    for bad in bad_pages {
+        server.lock().unwrap().reset_connection();
+        let _ = client
+            .connect_and_attest(&id, &mut provider)
+            .expect("attest");
+        server.lock().unwrap().reply_fault = ServerReplyFault::OverrideRawResponse(bad);
+        assert!(matches!(
+            client.query_history_page(lid(1), 0, 5),
+            Err(CoordClientError::InvalidResponse(_))
+        ));
+        assert!(!client.is_attested());
+    }
 }
