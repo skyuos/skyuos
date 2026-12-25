@@ -738,18 +738,32 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 continue;
             };
 
-            if task.state == TaskState::Blocked
-                && (self.pending_syscall.contains_key(&tid)
-                    || self
-                        .sched
-                        .task(tid)
-                        .is_some_and(|t| t.state == TaskState::Runnable))
-            {
-                // Scheduler selected this task because its timer, futex, wait queue,
-                // child exit, or signal woke it.
-                task.state = TaskState::Runnable;
-                if let Some(rec) = self.procs.process_mut(tid) {
-                    rec.task.state = TaskState::Runnable;
+            if task.state == TaskState::Blocked {
+                let has_pending_syscall = self.pending_syscall.contains_key(&tid);
+                let sched_wake_rax = self.sched.task(tid).and_then(|t| {
+                    if t.state == TaskState::Runnable {
+                        Some(t.regs.rax)
+                    } else {
+                        None
+                    }
+                });
+                if has_pending_syscall || sched_wake_rax.is_some() {
+                    // Scheduler selected this task because its timer, futex, wait queue,
+                    // child exit, or signal woke it.
+                    task.state = TaskState::Runnable;
+                    if !has_pending_syscall {
+                        if let Some(wake_rax) = sched_wake_rax {
+                            // Preserve completed FUTEX_WAIT (-ETIMEDOUT / 0) or nanosleep (0)
+                            // return value written directly onto Scheduler's task copy.
+                            task.regs.rax = wake_rax;
+                        }
+                    }
+                    if let Some(rec) = self.procs.process_mut(tid) {
+                        rec.task.state = TaskState::Runnable;
+                        if !has_pending_syscall {
+                            rec.task.regs.rax = task.regs.rax;
+                        }
+                    }
                 }
             }
 
@@ -1310,19 +1324,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     ExitStatus::Signaled { sig, .. } => 128 + (sig as i32),
                 };
                 self.publish_init_exit_once(code);
-            } else if let Some(ppid) = parent_tgid {
-                // Wake parent thread group if it was blocked in `wait4`.
-                if let Some(parent_rec) = self.procs.process_mut(ppid) {
-                    if parent_rec.task.state == TaskState::Blocked {
-                        parent_rec.task.state = TaskState::Runnable;
+            } else {
+                // Wake only the exact waiter TIDs matched by `ProcessTable::wake_matching_waiters`
+                // so a sibling thread blocked in e.g. a pipe read is not disturbed.
+                let _ = parent_tgid;
+                for waiter_tid in outcome.woken_waiters {
+                    if let Some(waiter_rec) = self.procs.process_mut(waiter_tid) {
+                        if waiter_rec.task.state == TaskState::Blocked {
+                            waiter_rec.task.state = TaskState::Runnable;
+                        }
                     }
-                }
-                if let Some(st) = self.sched.task_mut(ppid) {
-                    if st.state == TaskState::Blocked {
-                        st.state = TaskState::Runnable;
+                    if let Some(st) = self.sched.task_mut(waiter_tid) {
+                        if st.state == TaskState::Blocked {
+                            st.state = TaskState::Runnable;
+                        }
                     }
+                    let _ = self.sched.enqueue(waiter_tid);
                 }
-                let _ = self.sched.enqueue(ppid);
             }
         }
         let _ = self
@@ -6476,5 +6494,331 @@ mod tests {
         assert_eq!(kernel.init_exit_code(), Some(0));
         assert_eq!(i32::from_le_bytes(pair_got[0..4].try_into().unwrap()), 3);
         assert_eq!(i32::from_le_bytes(pair_got[4..8].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn futex_wait_timeout_and_explicit_wake_return_exact_values() {
+        // Part A: timed FUTEX_WAIT_PRIVATE expiry observes -ETIMEDOUT (-110).
+        {
+            let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"t", 0);
+            let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let scratch = TEST_SCRATCH_VA;
+            let step = Arc::new(AtomicUsize::new(0));
+            let step_cb = Arc::clone(&step);
+
+            frame
+                .user_space_mut()
+                .set_run_user_callback(Some(Box::new(move |_, regs| {
+                    match step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        // FUTEX_WAIT_PRIVATE on zero word with 1 ms timeout.
+                        1 => syscall_exit(
+                            SYS_FUTEX,
+                            scratch,
+                            0x80, /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+                            0,
+                            scratch + 64,
+                            0,
+                            regs,
+                        ),
+                        2 => {
+                            assert_eq!(
+                                regs.rax,
+                                Errno::ETIMEDOUT.to_linux_ret(),
+                                "expired FUTEX_WAIT_PRIVATE must observe -ETIMEDOUT (-110)"
+                            );
+                            syscall_exit(SYS_EXIT_GROUP, 11, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                })));
+
+            let mut kernel = AgentKernel::boot(
+                frame,
+                blk,
+                test_config(TEST_LOG_BLOCKS, false),
+                DeterministicEntropySource::from_u64(110),
+            )
+            .unwrap();
+            let mut staged = false;
+            let mut advanced = false;
+            for _ in 0..16 {
+                if !staged && step.load(Ordering::SeqCst) == 1 {
+                    let ts = TimeSpec {
+                        tv_sec: 0,
+                        tv_nsec: 1_000_000, // 1 ms
+                    };
+                    kernel
+                        .frame_mut()
+                        .user_space_mut()
+                        .copy_to_user(1, scratch + 64, &ts.to_le_bytes())
+                        .unwrap();
+                    staged = true;
+                }
+                if !advanced && step.load(Ordering::SeqCst) == 2 {
+                    assert_eq!(
+                        kernel.sched.task(init_pid()).map(|t| t.state),
+                        Some(TaskState::Blocked)
+                    );
+                    kernel.frame_mut().inner.advance_ns(2_000_000);
+                    advanced = true;
+                }
+                if kernel.init_exit_code().is_some() {
+                    break;
+                }
+                kernel.max_steps = Some(1);
+                match kernel.run() {
+                    Err(AgentKernelError::StepLimitExceeded { steps: 1 }) => {}
+                    Ok(code) => {
+                        assert_eq!(code, 11);
+                        break;
+                    }
+                    other => panic!("unexpected run result: {other:?}"),
+                }
+            }
+            assert!(advanced);
+            assert_eq!(kernel.init_exit_code(), Some(11));
+        }
+
+        // Part B: explicit FUTEX_WAKE_PRIVATE wakes waiter with rax == 0.
+        {
+            let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"w", 0);
+            let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let scratch = TEST_SCRATCH_VA;
+            let leader_step = Arc::new(AtomicUsize::new(0));
+            let leader_step_cb = Arc::clone(&leader_step);
+            let worker_started = Arc::new(AtomicUsize::new(0));
+            let worker_started_cb = Arc::clone(&worker_started);
+            let clone_flags = crate::process::CLONE_VM
+                | crate::process::CLONE_FS
+                | crate::process::CLONE_FILES
+                | crate::process::CLONE_SIGHAND
+                | crate::process::CLONE_THREAD;
+
+            frame
+                .user_space_mut()
+                .set_run_user_callback(Some(Box::new(move |_, regs| {
+                    if regs.r13 == 0xF075
+                        && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                    {
+                        if worker_started_cb.swap(2, Ordering::SeqCst) != 2 {
+                            syscall_exit(
+                                SYS_FUTEX, scratch,
+                                0x81, /* FUTEX_WAKE | FUTEX_PRIVATE_FLAG */
+                                1, 0, 0, regs,
+                            )
+                        } else {
+                            assert_eq!(regs.rax, 1, "FUTEX_WAKE must report 1 woken waiter");
+                            syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                        }
+                    } else {
+                        if regs.r13 == 0xF075 {
+                            regs.r13 = 0;
+                        }
+                        match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                            0 => syscall_exit(
+                                SYS_MMAP,
+                                scratch,
+                                PAGE_SIZE,
+                                3,
+                                MAP_PRIVATE_ANON_FIXED,
+                                0,
+                                regs,
+                            ),
+                            1 => {
+                                regs.r13 = 0xF075;
+                                syscall_exit(
+                                    SYS_CLONE,
+                                    clone_flags,
+                                    scratch + PAGE_SIZE,
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                )
+                            }
+                            2 => syscall_exit(
+                                SYS_FUTEX, scratch,
+                                0x80, /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+                                0, 0, 0, regs,
+                            ),
+                            3 => {
+                                assert_eq!(
+                                    regs.rax, 0,
+                                    "explicit FUTEX_WAKE must observe rax == 0"
+                                );
+                                syscall_exit(SYS_EXIT_GROUP, 22, 0, 0, 0, 0, regs)
+                            }
+                            _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                        }
+                    }
+                })));
+
+            let mut kernel = AgentKernel::boot(
+                frame,
+                blk,
+                test_config(TEST_LOG_BLOCKS, false),
+                DeterministicEntropySource::from_u64(111),
+            )
+            .unwrap();
+            assert_eq!(kernel.run().unwrap(), 22);
+        }
+    }
+
+    #[test]
+    fn clone_thread_worker_wait4_wakes_without_disturbing_leader_pipe_read() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"u", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_step = Arc::new(AtomicUsize::new(0));
+        let worker_step_cb = Arc::clone(&worker_step);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+        let child_pid = Arc::new(AtomicUsize::new(0));
+        let child_pid_cb = Arc::clone(&child_pid);
+        let worker_reaped = Arc::new(AtomicUsize::new(0));
+        let worker_reaped_cb = Arc::clone(&worker_reaped);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                // Forked grandchild (separate ASID) exits immediately with status 19.
+                if asid != 1 {
+                    return syscall_exit(SYS_EXIT_GROUP, 19, 0, 0, 0, 0, regs);
+                }
+                if regs.r13 == 0xB077
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    worker_started_cb.store(2, Ordering::SeqCst);
+                    match worker_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs),
+                        1 => {
+                            let cpid = regs.rax as usize;
+                            child_pid_cb.store(cpid, Ordering::SeqCst);
+                            syscall_exit(SYS_WAIT4, cpid as u64, scratch + 128, 0, 0, 0, regs)
+                        }
+                        2 => {
+                            assert_eq!(
+                                regs.rax as usize,
+                                child_pid_cb.load(Ordering::SeqCst),
+                                "worker must wake and receive exact child PID"
+                            );
+                            worker_reaped_cb.store(1, Ordering::SeqCst);
+                            // Now write "go" to pipe so leader finishes cleanly.
+                            let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(SYS_WRITE, w, scratch + 64, 2, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs),
+                    }
+                } else {
+                    if regs.r13 == 0xB077 {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_PIPE2, scratch, 0, 0, 0, 0, regs),
+                        2 => {
+                            regs.r13 = 0xB077;
+                            syscall_exit(SYS_CLONE, clone_flags, scratch + PAGE_SIZE, 0, 0, 0, regs)
+                        }
+                        3 => {
+                            // Blocks on empty pipe; must remain undisturbed when grandchild exits.
+                            let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(SYS_READ, r, scratch + 256, 2, 0, 0, regs)
+                        }
+                        4 => {
+                            assert_eq!(regs.rax, 2);
+                            assert_eq!(worker_reaped_cb.load(Ordering::SeqCst), 1);
+                            syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(112),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut wstatus_got = None;
+        for _ in 0..48 {
+            if !staged && leader_step.load(Ordering::SeqCst) == 2 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch + 64, b"go")
+                    .unwrap();
+                staged = true;
+            }
+            if wstatus_got.is_none() && worker_reaped.load(Ordering::SeqCst) == 1 {
+                let mut raw = [0u8; 4];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut raw)
+                    .unwrap();
+                wstatus_got = Some(i32::from_le_bytes(raw));
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        let ws = wstatus_got.expect("worker must reap grandchild");
+        assert!(wifexited(ws));
+        assert_eq!(wexitstatus(ws), 19);
     }
 }
