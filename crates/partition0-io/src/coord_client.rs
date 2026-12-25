@@ -2133,6 +2133,7 @@ pub struct CoordClientConfig {
     /// Fallback wait hint passed to [`CoordClock::wait_ns`] when the endpoint
     /// reports no poll delay, in nanoseconds.
     pub poll_step_ns: u64,
+    max_poll_steps_explicit: bool,
 }
 
 impl CoordClientConfig {
@@ -2149,6 +2150,7 @@ impl CoordClientConfig {
             rpc_timeout_ns: DEFAULT_COORD_RPC_TIMEOUT_NS,
             max_poll_steps: DEFAULT_COORD_MAX_POLL_STEPS,
             poll_step_ns: DEFAULT_COORD_POLL_STEP_NS,
+            max_poll_steps_explicit: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -2164,6 +2166,7 @@ impl CoordClientConfig {
     /// Overrides the maximum poll iterations per synchronous RPC.
     pub fn with_max_poll_steps(mut self, max_steps: usize) -> Result<Self, CoordClientError> {
         self.max_poll_steps = max_steps;
+        self.max_poll_steps_explicit = true;
         self.validate()?;
         Ok(self)
     }
@@ -2372,7 +2375,7 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
     }
 
     fn effective_max_poll_steps(&self) -> usize {
-        if self.config.max_poll_steps != DEFAULT_COORD_MAX_POLL_STEPS {
+        if self.config.max_poll_steps_explicit {
             return self.config.max_poll_steps;
         }
         let step_floor = self
@@ -3206,11 +3209,13 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                             "contains_manifest claimed membership with empty history",
                         ));
                     }
-                    if history_start == 0 && snap.pinned_history.contains(&manifest_id) != is_member
+                    let window_contains = snap.pinned_history.contains(&manifest_id);
+                    if (history_start == 0 && window_contains != is_member)
+                        || (window_contains && !is_member)
                     {
                         self.close();
                         return Err(CoordClientError::InvalidResponse(
-                            "contains_manifest disagreed with complete history window",
+                            "contains_manifest disagreed with returned history window",
                         ));
                     }
                 } else if is_member {
@@ -3375,8 +3380,18 @@ impl<T: P0NetTransport, C: CoordClock> Coordinator for CoordinatorClient<T, C> {
     ) -> Result<Option<LineageSnapshot>, CoordinatorError> {
         self.ensure_attested()
             .map_err(|_| CoordinatorError::TransportError)?;
-        self.query_head(lineage_id)
-            .map_err(|_| CoordinatorError::TransportError)
+        match self.query_head(lineage_id) {
+            Ok(res) => Ok(res),
+            Err(CoordClientError::ConnectionClosed | CoordClientError::Net(_))
+                if self.reconnect_provider.is_some() =>
+            {
+                self.ensure_attested()
+                    .map_err(|_| CoordinatorError::TransportError)?;
+                self.query_head(lineage_id)
+                    .map_err(|_| CoordinatorError::TransportError)
+            }
+            Err(_) => Err(CoordinatorError::TransportError),
+        }
     }
 
     fn query_manifest_membership(
@@ -3386,8 +3401,18 @@ impl<T: P0NetTransport, C: CoordClock> Coordinator for CoordinatorClient<T, C> {
     ) -> Result<Option<(LineageSnapshot, bool)>, CoordinatorError> {
         self.ensure_attested()
             .map_err(|_| CoordinatorError::TransportError)?;
-        self.contains_manifest_rpc(lineage_id, manifest_id)
-            .map_err(|_| CoordinatorError::TransportError)
+        match self.contains_manifest_rpc(lineage_id, manifest_id) {
+            Ok(res) => Ok(res),
+            Err(CoordClientError::ConnectionClosed | CoordClientError::Net(_))
+                if self.reconnect_provider.is_some() =>
+            {
+                self.ensure_attested()
+                    .map_err(|_| CoordinatorError::TransportError)?;
+                self.contains_manifest_rpc(lineage_id, manifest_id)
+                    .map_err(|_| CoordinatorError::TransportError)
+            }
+            Err(_) => Err(CoordinatorError::TransportError),
+        }
     }
 }
 

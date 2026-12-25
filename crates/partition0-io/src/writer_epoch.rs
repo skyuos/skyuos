@@ -451,6 +451,9 @@ pub enum RecoveryFailureReason {
         /// Actual epoch observed on the coordinator.
         actual: u64,
     },
+    /// `fetch_lineage` failed with a transport/protocol error after a dropped reply,
+    /// so commit status remains ambiguous.
+    StateUnreadable,
 }
 
 impl fmt::Display for RecoveryFailureReason {
@@ -479,6 +482,9 @@ impl fmt::Display for RecoveryFailureReason {
                 f,
                 "unexpected fork writer epoch (expected {expected}, got {actual})"
             ),
+            Self::StateUnreadable => {
+                f.write_str("coordinator state unreadable after dropped reply")
+            }
         }
     }
 }
@@ -995,8 +1001,8 @@ fn verify_checkpoint_manifest(
 ///
 /// Transmit [`PreparedAcquireWriter::signed_request`] to the coordinator
 /// transport, which may verify and execute it via [`execute_signed_acquire_writer`]
-/// (note: `CK13` wire v1 defers per-request signed envelopes with owner approval
-/// in favor of session-bound `P0CoordV1` TLS 1.3 attestation).
+/// (note: `CK13` wire v1 defers per-request signed envelopes, pending owner
+/// sign-off, because it runs over an attested TLS 1.3 channel).
 pub fn prepare_acquire_writer(
     coordinator: &mut dyn Coordinator,
     signing_key: &SigningKeyHandle,
@@ -1054,8 +1060,8 @@ pub fn prepare_acquire_writer(
 /// **Server-side / transport boundary:** [`Coordinator`] itself in
 /// `coordinator.rs` remains unauthenticated. Full per-request envelope
 /// verification is provided here for signed-envelope transports; `CK13` wire v1
-/// defers per-request signed envelopes with owner approval in favor of
-/// session-bound `P0CoordV1` TLS 1.3 attestation.
+/// defers per-request signed envelopes (pending owner sign-off) because it runs
+/// over an attested TLS 1.3 channel.
 ///
 /// Note: because `Coordinator::fetch_lineage` does not expose `fork_origin`,
 /// callers pass `origin` (typically [`PreparedAcquireWriter::origin`]).
@@ -1266,8 +1272,8 @@ pub fn prepare_fork(
 /// **Server-side / transport boundary:** [`Coordinator`] itself in
 /// `coordinator.rs` remains unauthenticated. Full per-request envelope
 /// verification is provided here for signed-envelope transports; `CK13` wire v1
-/// defers per-request signed envelopes with owner approval in favor of
-/// session-bound `P0CoordV1` TLS 1.3 attestation.
+/// defers per-request signed envelopes (pending owner sign-off) because it runs
+/// over an attested TLS 1.3 channel.
 ///
 /// - Rejects invalid signatures, wrong domain, mismatched operation tag (e.g., an
 ///   `AcquireWriter` envelope), stale/mismatched `challenge_nonce`, wrong signer
@@ -1524,10 +1530,18 @@ fn recover_acquire_writer_after_dropped_reply(
     instance_key: &InstanceKey,
     prior_epoch: Option<u64>,
 ) -> Result<u64, WriterEpochError> {
-    let Some(snapshot) = coordinator.fetch_lineage(lineage_id)? else {
-        return Err(WriterEpochError::RecoveryFailed {
-            reason: RecoveryFailureReason::LineageMissing,
-        });
+    let snapshot = match coordinator.fetch_lineage(lineage_id) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::LineageMissing,
+            });
+        }
+        Err(_) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::StateUnreadable,
+            });
+        }
     };
     if snapshot.lineage_id != lineage_id {
         return Err(WriterEpochError::RecoveryFailed {
@@ -1570,10 +1584,18 @@ fn recover_fork_after_dropped_reply(
     forked_manifest: ManifestId,
     instance_key: &InstanceKey,
 ) -> Result<u64, WriterEpochError> {
-    let Some(snapshot) = coordinator.fetch_lineage(new_lineage_id)? else {
-        return Err(WriterEpochError::RecoveryFailed {
-            reason: RecoveryFailureReason::LineageMissing,
-        });
+    let snapshot = match coordinator.fetch_lineage(new_lineage_id) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::LineageMissing,
+            });
+        }
+        Err(_) => {
+            return Err(WriterEpochError::RecoveryFailed {
+                reason: RecoveryFailureReason::StateUnreadable,
+            });
+        }
     };
     if snapshot.lineage_id != new_lineage_id {
         return Err(WriterEpochError::RecoveryFailed {

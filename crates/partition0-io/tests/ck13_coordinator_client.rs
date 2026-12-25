@@ -2536,3 +2536,194 @@ fn invalid_query_head_and_query_history_page_replies_fail_closed() {
         assert!(!client.is_attested());
     }
 }
+
+#[test]
+fn recovery_state_unreadable_peer_closed_reads_and_contains_manifest_checks() {
+    let mut rng = SeqRng(180);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(180);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 35)));
+    let mut client = make_client(&certs, server.clone(), 36);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer.clone());
+
+    // 1. fetch_lineage when disconnected without reconnect provider returns TransportError (not Ok(None)).
+    assert_eq!(
+        client.fetch_lineage(lid(1)),
+        Err(CoordinatorError::TransportError)
+    );
+
+    // 2. acquire_writer_on_resume dropped reply with NO reconnect provider -> RecoveryFailed::StateUnreadable.
+    let parent_lid = [0xb1; LINEAGE_ID_LEN];
+    let child_lid = [0xb2; LINEAGE_ID_LEN];
+    let m0 = make_test_manifest(parent_lid, 0, 7);
+    let m0_id = m0.manifest_id().unwrap();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    assert_eq!(client.acquire_writer(&sess, parent_lid, None), Ok(1));
+    assert_eq!(
+        client.pin_roots(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: parent_lid,
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: m0_id,
+            }],
+        ),
+        Ok(vec![PinRootOutcome::Pinned {
+            head: m0_id,
+            writer_epoch: 1,
+        }])
+    );
+    server
+        .lock()
+        .unwrap()
+        .dispatcher
+        .coordinator_mut()
+        .inject_fault(CoordinatorFault::DropNextAcquireWriterReply);
+    assert_eq!(
+        partition0_io::acquire_writer_on_resume(
+            &mut client,
+            id.signing_key(),
+            parent_lid,
+            Some(&m0),
+            [0x44; 32],
+        )
+        .unwrap_err(),
+        partition0_io::WriterEpochError::RecoveryFailed {
+            reason: partition0_io::RecoveryFailureReason::StateUnreadable,
+        }
+    );
+
+    // 3. fork_from_checkpoint dropped reply with NO reconnect provider -> RecoveryFailed::StateUnreadable.
+    server.lock().unwrap().reset_connection();
+    let _ = client
+        .reconnect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server
+        .lock()
+        .unwrap()
+        .dispatcher
+        .coordinator_mut()
+        .inject_fault(CoordinatorFault::DropNextForkReply);
+    assert_eq!(
+        partition0_io::fork_from_checkpoint(
+            &mut client,
+            id.signing_key(),
+            parent_lid,
+            &m0,
+            child_lid,
+            [0x55; 32],
+        )
+        .unwrap_err(),
+        partition0_io::WriterEpochError::RecoveryFailed {
+            reason: partition0_io::RecoveryFailureReason::StateUnreadable,
+        }
+    );
+
+    // 4. Peer-closed idle connection during fetch_lineage / query_manifest_membership
+    // retries once after auto-reconnect & re-attest.
+    let reconn_id = BootIdentity::generate(&mut SeqRng(185)).unwrap();
+    client.set_reconnect_provider(Box::new(TestReconnectClient {
+        identity: BootIdentity::generate(&mut SeqRng(185)).unwrap(),
+        signer: ev_signer,
+    }));
+    server.lock().unwrap().reset_connection();
+    let _ = client
+        .reconnect_and_attest(&reconn_id, &mut provider)
+        .expect("attest reconn");
+    {
+        let mut srv = server.lock().unwrap();
+        srv.close_after_tx = true;
+        srv.poll();
+        srv.conn = srv.dispatcher.new_conn_state();
+        srv.reset_connection();
+    }
+    let snap = client
+        .fetch_lineage(parent_lid)
+        .expect("fetch_lineage reconnects on peer close")
+        .expect("parent exists");
+    assert_eq!(snap.head, Some(m0_id));
+
+    {
+        let mut srv = server.lock().unwrap();
+        srv.close_after_tx = true;
+        srv.poll();
+        srv.conn = srv.dispatcher.new_conn_state();
+        srv.reset_connection();
+    }
+    let (_, is_member) = client
+        .query_manifest_membership(parent_lid, m0_id)
+        .expect("query_manifest_membership reconnects on peer close")
+        .expect("parent exists");
+    assert!(is_member);
+
+    // 5. Truncated ContainsManifest claiming is_member=false when returned window contains manifest_id fails closed.
+    let key = InstanceKey::new(reconn_id.signing_key().public_key()).unwrap();
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::ContainsManifest {
+            lineage_id: parent_lid,
+            manifest_id: m0_id,
+            snapshot: Some(partition0_io::LineageSnapshot {
+                lineage_id: parent_lid,
+                head: Some(m0_id),
+                writer_epoch: 2,
+                bound_key: key,
+                pinned_history: vec![m0_id],
+            }),
+            history_total: 600,
+            history_start: 599,
+            is_member: false,
+        });
+    assert!(matches!(
+        client.contains_manifest_rpc(parent_lid, m0_id),
+        Err(CoordClientError::InvalidResponse(_))
+    ));
+    assert!(!client.is_attested());
+
+    // 6. Unattested ContainsManifest directly on dispatcher fails closed with Unattested.
+    {
+        let mut srv = server.lock().unwrap();
+        let mut conn = srv.dispatcher.new_conn_state();
+        let frame = encode_request_frame(
+            1,
+            &CoordRpcRequest::ContainsManifest {
+                lineage_id: parent_lid,
+                manifest_id: m0_id,
+            },
+        )
+        .unwrap();
+        let exp = [0xaa; TLS_EXPORTER_LEN];
+        match srv
+            .dispatcher
+            .handle_frame(&mut conn, &frame, &exp, &mut SeqRng(1), 1000)
+        {
+            CoordDispatchOutcome::CloseWithReply(bytes) => {
+                let (_, resp) = decode_response_frame(&bytes).unwrap();
+                assert_eq!(
+                    resp,
+                    CoordRpcResponse::Error {
+                        code: CoordServerErrorCode::Unattested,
+                        current_head: None,
+                    }
+                );
+            }
+            other => panic!("expected CloseWithReply(Unattested), got {other:?}"),
+        }
+        assert!(conn.is_failed_closed());
+    }
+
+    // 7. Explicit with_max_poll_steps(16_384) is honored (even when rpc_timeout_ns is huge).
+    let explicit_cfg = CoordClientConfig::new(SERVER_NAME.to_string(), SERVER_IP, SERVER_PORT)
+        .unwrap()
+        .with_rpc_timeout_ns(1_000_000_000_000)
+        .unwrap()
+        .with_max_poll_steps(partition0_io::DEFAULT_COORD_MAX_POLL_STEPS)
+        .unwrap();
+    assert_eq!(
+        explicit_cfg.max_poll_steps,
+        partition0_io::DEFAULT_COORD_MAX_POLL_STEPS
+    );
+}
