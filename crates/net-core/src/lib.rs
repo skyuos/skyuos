@@ -19,6 +19,7 @@ pub mod checksum;
 pub mod config;
 pub mod device;
 pub mod iface;
+pub mod socket_ops;
 pub mod transport;
 
 pub use checksum::{
@@ -31,6 +32,20 @@ pub use checksum::{
 pub use config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
 pub use device::{NetDevice, NetRxToken, NetStats, NetTxToken, RxPacketMeta};
 pub use iface::{instant_from_nanos, L3Interface};
+pub use socket_ops::{
+    max_udp_payload_len, PollOutcome, RecvFlags, SendFlags, ShutdownHow, SmoltcpSocketTable,
+    SocketAddrV4, SocketError, SocketHandleId, SocketOps, SocketOption, SocketOptionValue,
+    SocketReadiness, SocketStack, SocketTableConfig, AF_INET, AF_INET6, AF_UNSPEC,
+    DEFAULT_EPHEMERAL_PORT_END, DEFAULT_EPHEMERAL_PORT_START, DEFAULT_MAX_LISTEN_BACKLOG,
+    DEFAULT_MAX_SOCKETS, DEFAULT_TCP_KEEPALIVE_SECS, DEFAULT_TCP_RX_BUF_BYTES,
+    DEFAULT_TCP_TX_BUF_BYTES, DEFAULT_UDP_RX_BUF_BYTES, DEFAULT_UDP_RX_PACKETS,
+    DEFAULT_UDP_TX_BUF_BYTES, DEFAULT_UDP_TX_PACKETS, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT,
+    EPOLLPRI, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP,
+    IPV4_UDP_BASE_HDR_LEN, IP_TTL, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST,
+    SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+};
 pub use transport::{
     NetTokenTransport, RxFillStatus, TransportError, TransportSlotCounts, VirtioNetAdapter,
 };
