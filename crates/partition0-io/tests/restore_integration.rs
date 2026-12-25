@@ -17,13 +17,14 @@ use partition0_io::{
     CheckpointStreamer, EntropySource, ExtentKey, IdentityError, MockObjectStore, ObjectStore,
     ObjectStoreError, P0FrameEventInjector, PackIndex, PackfileError, PackfileWriter,
     PublishMetadata, PublishedCheckpoint, PublisherConfig, RestoreConfig, RestoreError, SendMode,
-    StagedCheckpoint, TenantId, PACKFILE_DEK_LEN, PACKFILE_MAX_BYTES,
+    StagedCheckpoint, TenantId, MAX_MANIFEST_BYTES, MAX_PACK_INDEX_BYTES, PACKFILE_DEK_LEN,
+    PACKFILE_MAX_BYTES,
 };
 use snapfs_core::{
-    encode_stream, validate_block_range, BaseRecvError, BlockId, BlockIo, BlockIoError,
-    CheckpointAck, CheckpointStep, CreateAttrs, FsOps, ObjHandle, Pool, PoolLayout, RecvError,
+    encode_stream, validate_block_range, BlockCache, BlockId, BlockIo, BlockIoError, CheckpointAck,
+    CheckpointStep, CreateAttrs, EncodedStreamSink, FsOps, ObjHandle, Pool, PoolLayout, RecvError,
     SendSummary, SnapFs, StreamBase, StreamHeader, StreamRecord, Txg, BLOCK_SIZE,
-    DEFAULT_LOG_BLOCKS,
+    DEFAULT_LOG_BLOCKS, UBERBLOCK_RING_SLOTS,
 };
 
 struct TestRng(u64);
@@ -84,6 +85,66 @@ impl BlockIo for MemIo {
     }
 }
 
+/// Fault-injecting `BlockIo` for Phase 2 write/scrub atomicity tests.
+struct FaultIo {
+    inner: MemIo,
+    total_writes: usize,
+    fail_after_writes: Option<usize>,
+    fail_ub_writes: bool,
+    fail_flush: bool,
+    ub_end: u64,
+    mirror_start: u64,
+}
+
+impl FaultIo {
+    fn new(layout: PoolLayout) -> Self {
+        Self {
+            inner: MemIo::new(layout.total_blocks()),
+            total_writes: 0,
+            fail_after_writes: None,
+            fail_ub_writes: false,
+            fail_flush: false,
+            ub_end: UBERBLOCK_RING_SLOTS,
+            mirror_start: layout.mirror_ub_start().get(),
+        }
+    }
+
+    fn is_ub_block(&self, start: BlockId) -> bool {
+        let b = start.get();
+        b < self.ub_end || b >= self.mirror_start
+    }
+}
+
+impl BlockIo for FaultIo {
+    fn num_blocks(&self) -> u64 {
+        self.inner.num_blocks()
+    }
+
+    fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+        self.inner.read_blocks(start, buf)
+    }
+
+    fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError> {
+        if self.fail_ub_writes && self.is_ub_block(start) {
+            return Err(BlockIoError::IoError);
+        }
+        if let Some(limit) = self.fail_after_writes {
+            if self.total_writes >= limit {
+                return Err(BlockIoError::IoError);
+            }
+        }
+        self.total_writes += 1;
+        self.inner.write_blocks(start, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), BlockIoError> {
+        if self.fail_flush {
+            return Err(BlockIoError::IoError);
+        }
+        self.inner.flush()
+    }
+}
+
 fn test_layout(data_blocks: u64) -> PoolLayout {
     PoolLayout::new(
         32 + DEFAULT_LOG_BLOCKS + data_blocks + 32,
@@ -124,6 +185,61 @@ fn read_all_file(fs: &mut SnapFs<MemIo>, handle: ObjHandle) -> Vec<u8> {
         assert_eq!(n, out.len());
     }
     out
+}
+
+fn send_full_bytes(
+    fs: &mut SnapFs<MemIo>,
+    layout: PoolLayout,
+    lineage: [u8; 16],
+) -> (Vec<u8>, SendSummary) {
+    let root_bp = fs.pool().last_uberblock().unwrap().root_bp;
+    let mut cache = BlockCache::new(64).unwrap();
+    let mut bytes = Vec::new();
+    let mut sink = EncodedStreamSink::new(|chunk: &[u8]| {
+        bytes.extend_from_slice(chunk);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    let summary = snapfs_core::send_full(
+        fs.io_mut(),
+        &mut cache,
+        &layout,
+        &root_bp,
+        lineage,
+        &mut sink,
+    )
+    .unwrap();
+    (bytes, summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_inc_bytes(
+    fs: &mut SnapFs<MemIo>,
+    layout: PoolLayout,
+    base_bp: &snapfs_core::BlkPtr,
+    base_id: ManifestId,
+    base_txg: Txg,
+    lineage: [u8; 16],
+) -> (Vec<u8>, SendSummary) {
+    let target_bp = fs.pool().last_uberblock().unwrap().root_bp;
+    let mut cache = BlockCache::new(64).unwrap();
+    let mut bytes = Vec::new();
+    let mut sink = EncodedStreamSink::new(|chunk: &[u8]| {
+        bytes.extend_from_slice(chunk);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    let summary = snapfs_core::send_incremental(
+        fs.io_mut(),
+        &mut cache,
+        &layout,
+        base_bp,
+        base_id,
+        base_txg,
+        &target_bp,
+        lineage,
+        &mut sink,
+    )
+    .unwrap();
+    (bytes, summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,8 +362,6 @@ fn setup_env() -> (
     )
     .unwrap();
     let step = CheckpointStep::for_pool(lineage, fs.pool_mut(), false);
-
-    // Ensure root exists cleanly.
     let _ = fs.root();
     (
         layout, lineage, tenant, dek, rng, streamer, publisher, store, frame, fs, step,
@@ -269,10 +383,11 @@ fn pack_raw_stream_and_publish(
     root_logical: [u8; DIGEST_128_LEN],
     base: Option<ManifestId>,
     raw_stream: &[u8],
+    try_lz4: bool,
 ) -> (ManifestId, ObjectRef, CheckpointManifest) {
     let mut writer = PackfileWriter::new(tenant.clone(), dek, rng).unwrap();
     let written = writer
-        .append_extent_with_compression(raw_stream, false)
+        .append_extent_with_compression(raw_stream, try_lz4)
         .unwrap();
     let sealed = writer.finish().unwrap();
     let pack_key = pack_object_key(prefix, &sealed.pack_id).unwrap();
@@ -311,6 +426,133 @@ fn pack_raw_stream_and_publish(
     (m_id, m_ref, manifest)
 }
 
+#[allow(clippy::type_complexity)]
+fn publish_single_file_cp() -> (
+    PoolLayout,
+    [u8; 16],
+    TenantId,
+    [u8; PACKFILE_DEK_LEN],
+    TestRng,
+    MockObjectStore,
+    PublishedCheckpoint,
+    Vec<u8>,
+) {
+    let (
+        layout,
+        lineage,
+        tenant,
+        dek,
+        mut rng,
+        mut streamer,
+        mut publisher,
+        mut store,
+        mut frame,
+        mut fs,
+        mut step,
+    ) = setup_env();
+
+    let root = fs.root();
+    let f = fs.create(root, b"secret.bin", file_attrs(10)).unwrap();
+    let data = b"integrity protected data".to_vec();
+    fs.write(f, 0, &data, 11).unwrap();
+    let (_staged, pub_cp) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        0,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        0,
+        1,
+        "alpha/a1",
+        20,
+    );
+    (layout, lineage, tenant, dek, rng, store, pub_cp, data)
+}
+
+fn clone_store_mutating<F: FnOnce(&str, &mut Vec<u8>)>(
+    src: &mut MockObjectStore,
+    target_key: &str,
+    mutate: F,
+) -> MockObjectStore {
+    let mut mutate = Some(mutate);
+    let mut dst = MockObjectStore::new();
+    for key in src.keys() {
+        let mut bytes = src.get_object(&key).unwrap();
+        if key == target_key {
+            if let Some(m) = mutate.take() {
+                m(&key, &mut bytes);
+            }
+        }
+        dst.put_object(&key, &bytes).unwrap();
+    }
+    dst
+}
+
+fn build_four_manifest_chain(
+    store: &mut MockObjectStore,
+    tenant: &TenantId,
+    dek: &[u8; PACKFILE_DEK_LEN],
+    rng: &mut TestRng,
+    lineage: [u8; 16],
+) -> (ManifestId, ManifestId, ManifestId, ManifestId) {
+    let (m0, _, _) = pack_raw_stream_and_publish(
+        store, tenant, dek, rng, "c", lineage, 0, 1, 1, [1; 16], [1; 16], None, b"0", false,
+    );
+    let (m1, _, _) = pack_raw_stream_and_publish(
+        store,
+        tenant,
+        dek,
+        rng,
+        "c",
+        lineage,
+        1,
+        1,
+        2,
+        [2; 16],
+        [2; 16],
+        Some(m0),
+        b"1",
+        false,
+    );
+    let (m2, _, _) = pack_raw_stream_and_publish(
+        store,
+        tenant,
+        dek,
+        rng,
+        "c",
+        lineage,
+        2,
+        2,
+        3,
+        [3; 16],
+        [3; 16],
+        Some(m1),
+        b"2",
+        false,
+    );
+    let (m3, _, _) = pack_raw_stream_and_publish(
+        store,
+        tenant,
+        dek,
+        rng,
+        "c",
+        lineage,
+        3,
+        2,
+        4,
+        [4; 16],
+        [4; 16],
+        Some(m2),
+        b"3",
+        false,
+    );
+    (m0, m1, m2, m3)
+}
+
 #[test]
 fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
     let (
@@ -327,7 +569,6 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
         mut step,
     ) = setup_env();
 
-    // Advance sender TXG well past 1 so local_commit_txg (1) != sender_txg.
     let root = fs.root();
     let dir = fs.mkdir(root, b"sub", dir_attrs(10)).unwrap();
     let f1 = fs.create(root, b"hello.bin", file_attrs(11)).unwrap();
@@ -338,12 +579,10 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
     fs.fsync(f1, 13).unwrap();
     let f2 = fs.create(dir, b"note.txt", file_attrs(14)).unwrap();
     fs.write(f2, 0, b"nested file contents", 15).unwrap();
-    fs.pool_mut().mark_metadata_dirty();
-    fs.sync(16).unwrap();
-    fs.pool_mut().mark_metadata_dirty();
-    fs.sync(17).unwrap();
-    fs.pool_mut().mark_metadata_dirty();
-    fs.sync(18).unwrap();
+    for t in [16, 17, 18] {
+        fs.pool_mut().mark_metadata_dirty();
+        fs.sync(t).unwrap();
+    }
 
     let (staged, pub_cp) = stage_and_publish(
         &mut fs,
@@ -363,7 +602,7 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
     assert_eq!(staged.mode, SendMode::Full);
     assert!(pub_cp.manifest.sender_txg > 1);
 
-    let cfg = RestoreConfig::new(tenant.clone(), lineage, layout, [0x99; 32]);
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x99; 32]);
     let mut dst_io = MemIo::new(layout.total_blocks());
     let res = restore_checkpoint(
         &mut store,
@@ -391,7 +630,6 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
     assert!(res.metrics.extents_read >= 1);
     drop(res);
 
-    // Reopen restored volume with SnapFs and verify byte-exact file contents.
     let mut restored_fs = SnapFs::open(dst_io, layout, None, 64, false)
         .unwrap()
         .expect("reopen restored fs");
@@ -404,20 +642,70 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
         read_all_file(&mut restored_fs, r_f2),
         b"nested file contents"
     );
+}
 
-    // Also verify restore_checkpoint_from_ref succeeds into another fresh volume.
-    let mut dst_io2 = MemIo::new(layout.total_blocks());
-    let res2 = restore_checkpoint_from_ref(
+#[test]
+fn restore_from_ref_succeeds_and_rejects_bad_len_digest_and_wrong_key() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x99; 32]);
+
+    // Valid ref succeeds (and even works if stored under a custom target key).
+    let mut dst_io = MemIo::new(layout.total_blocks());
+    let res = restore_checkpoint_from_ref(
         &mut store,
         "alpha/a1",
         &pub_cp.manifest_ref,
         &dek,
         &cfg,
-        &mut dst_io2,
+        &mut dst_io,
     )
-    .expect("restore_checkpoint_from_ref succeeds");
-    assert_eq!(res2.local_commit_txg, Txg::new(1));
-    assert_eq!(res2.root_logical_blake3, pub_cp.root_logical_blake3);
+    .expect("valid ref restore");
+    assert_eq!(res.local_commit_txg, Txg::new(1));
+
+    // Wrong key on target_ref must actually be used (returns NotFound, not silently rewritten).
+    let mut wrong_key_ref = pub_cp.manifest_ref.clone();
+    wrong_key_ref.key = String::from("alpha/a1/nonexistent-manifest-key");
+    let err = restore_checkpoint_from_ref(
+        &mut store,
+        "alpha/a1",
+        &wrong_key_ref,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::ObjectStore(ObjectStoreError::NotFound)
+    ));
+
+    // Wrong len on target_ref rejected.
+    let mut wrong_len_ref = pub_cp.manifest_ref.clone();
+    wrong_len_ref.len += 1;
+    let err = restore_checkpoint_from_ref(
+        &mut store,
+        "alpha/a1",
+        &wrong_len_ref,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RestoreError::ManifestLengthMismatch { .. }));
+
+    // Wrong digest on target_ref rejected.
+    let mut wrong_digest_ref = pub_cp.manifest_ref.clone();
+    wrong_digest_ref.blake3_256[0] ^= 0xFF;
+    let err = restore_checkpoint_from_ref(
+        &mut store,
+        "alpha/a1",
+        &wrong_digest_ref,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RestoreError::ManifestDigestMismatch { .. }));
 }
 
 #[test]
@@ -442,11 +730,9 @@ fn multi_hop_incremental_chain_restore_base_to_inc3() {
     let initial: Vec<u8> = (0..(12 * 1024)).map(|i| ((i % 200) + 1) as u8).collect();
     fs.write(f_main, 0, &initial, 11).unwrap();
     fs.write(f_drop, 0, b"will be deleted", 11).unwrap();
-    // Bump sender TXG so it diverges from local restore TXG.
     fs.pool_mut().mark_metadata_dirty();
     fs.sync(12).unwrap();
 
-    // Base (seq 0, epoch 1).
     let (s0, p0) = stage_and_publish(
         &mut fs,
         &mut step,
@@ -464,7 +750,6 @@ fn multi_hop_incremental_chain_restore_base_to_inc3() {
     );
     assert_eq!(s0.mode, SendMode::Full);
 
-    // Hop 1: overwrite head + create new file (seq 1, epoch 1).
     fs.write(f_main, 0, b"HOP1-HEADER!", 110).unwrap();
     let f_new = fs.create(root, b"added.txt", file_attrs(111)).unwrap();
     fs.write(f_new, 0, b"added in hop 1", 112).unwrap();
@@ -491,7 +776,6 @@ fn multi_hop_incremental_chain_restore_base_to_inc3() {
         }
     );
 
-    // Hop 2: unlink ephemeral file + bump writer epoch to 2 (seq 2, epoch 2).
     fs.unlink(root, b"ephemeral.txt", 130).unwrap();
     let (s2, p2) = stage_and_publish(
         &mut fs,
@@ -516,7 +800,6 @@ fn multi_hop_incremental_chain_restore_base_to_inc3() {
         }
     );
 
-    // Hop 3: truncate data.bin + update added.txt (seq 3, epoch 2).
     fs.truncate(f_main, 5000, 150).unwrap();
     fs.write(f_new, 0, b"updated in hop 3!", 151).unwrap();
     let (s3, p3) = stage_and_publish(
@@ -592,6 +875,421 @@ fn multi_hop_incremental_chain_restore_base_to_inc3() {
 }
 
 #[test]
+fn phase1_failure_on_step2_leaves_target_unwritten_and_retry_succeeds() {
+    let (
+        layout,
+        lineage,
+        tenant,
+        dek,
+        mut rng,
+        mut streamer,
+        mut publisher,
+        mut store,
+        mut frame,
+        mut fs,
+        mut step,
+    ) = setup_env();
+
+    let root = fs.root();
+    let f = fs.create(root, b"f.txt", file_attrs(10)).unwrap();
+    fs.write(f, 0, b"v1", 11).unwrap();
+    let (_s0, _p0) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        0,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        0,
+        1,
+        "alpha/a1",
+        20,
+    );
+    fs.write(f, 0, b"v2-updated", 25).unwrap();
+    let (_s1, p1) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        1,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        1,
+        1,
+        "alpha/a1",
+        30,
+    );
+
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x55; 32]);
+    let mut target = FaultIo::new(layout);
+
+    // One-shot NotFound on step-2 packfile fails in Phase 1 with ZERO target writes.
+    store.inject_get_error(&p1.pack_refs[0].key, ObjectStoreError::NotFound);
+    let err = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::ObjectStore(ObjectStoreError::NotFound)
+    ));
+    assert_eq!(target.total_writes, 0);
+    assert!(Pool::open(&mut target, layout, None, 16).unwrap().is_none());
+
+    // Retry on the exact same target succeeds cleanly!
+    let res = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &cfg,
+        &mut target,
+    )
+    .expect("retry succeeds on untouched target");
+    assert_eq!(res.local_commit_txg, Txg::new(2));
+}
+
+#[test]
+fn phase2_io_failure_after_step1_scrubs_uberblock_rings_and_retry_succeeds() {
+    let (
+        layout,
+        lineage,
+        tenant,
+        dek,
+        mut rng,
+        mut streamer,
+        mut publisher,
+        mut store,
+        mut frame,
+        mut fs,
+        mut step,
+    ) = setup_env();
+
+    let root = fs.root();
+    let f = fs.create(root, b"f.txt", file_attrs(10)).unwrap();
+    fs.write(f, 0, &vec![0xAB; 8192], 11).unwrap();
+    let (_s0, _p0) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        0,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        0,
+        1,
+        "alpha/a1",
+        20,
+    );
+    fs.write(f, 0, &vec![0xCD; 8192], 25).unwrap();
+    let (_s1, p1) = stage_and_publish(
+        &mut fs,
+        &mut step,
+        &mut frame,
+        1,
+        &mut streamer,
+        &mut publisher,
+        &mut store,
+        &dek,
+        &mut rng,
+        1,
+        1,
+        "alpha/a1",
+        30,
+    );
+
+    // First learn how many writes step 0 alone takes on a clean volume.
+    let mut probe = FaultIo::new(layout);
+    let mut probe_cfg = RestoreConfig::new(tenant.clone(), lineage, layout, [0x55; 32]);
+    let _ = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &probe_cfg,
+        &mut probe,
+    )
+    .unwrap();
+    let full_writes = probe.total_writes;
+    assert!(full_writes > 2);
+
+    // Force failure midway through step 1 (after step 0 committed its uberblock).
+    let mut target = FaultIo::new(layout);
+    target.fail_after_writes = Some(full_writes - 1);
+    probe_cfg.max_stream_bytes = 64 * 1024;
+    let err = restore_checkpoint(
+        &mut store,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &probe_cfg,
+        &mut target,
+    );
+    // Step 0 committed, then step 1 failed -> scrub clears both uberblock rings!
+    assert!(matches!(
+        err,
+        Err(RestoreError::RollbackCleanupFailed { .. })
+    ));
+
+    // Now test the recoverable case: transient store error on Phase 2 reload
+    // (triggered by keeping per-step size <= cap < combined size).
+    let mut target2 = FaultIo::new(layout);
+    // Use a store wrapper that fails the 2nd fetch of p1's pack (Phase 2 reload).
+    let mut cfg2 = RestoreConfig::new(tenant, lineage, layout, [0x55; 32]);
+    // Set max_pack_cache_bytes = 0 and max_stream_bytes just enough for 1 step,
+    // forcing Phase 1 to drop buffers and Phase 2 to reload p1's pack.
+    cfg2.max_pack_cache_bytes = 0;
+    cfg2.max_stream_bytes = 16 * 1024;
+    struct FailNthGetStore {
+        inner: MockObjectStore,
+        target_key: String,
+        fail_on_hit: usize,
+        hits: usize,
+    }
+    impl ObjectStore for FailNthGetStore {
+        fn put_object(&mut self, key: &str, data: &[u8]) -> Result<ObjectRef, ObjectStoreError> {
+            self.inner.put_object(key, data)
+        }
+        fn get_object(&mut self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
+            if key == self.target_key {
+                self.hits += 1;
+                if self.hits == self.fail_on_hit {
+                    return Err(ObjectStoreError::IoError);
+                }
+            }
+            self.inner.get_object(key)
+        }
+        fn head_object(&mut self, key: &str) -> Result<ObjectRef, ObjectStoreError> {
+            self.inner.head_object(key)
+        }
+        fn delete_object(&mut self, key: &str) -> Result<(), ObjectStoreError> {
+            self.inner.delete_object(key)
+        }
+    }
+    let mut flaky = FailNthGetStore {
+        inner: store,
+        target_key: p1.pack_refs[0].key.clone(),
+        fail_on_hit: 2, // succeed in Phase 1, fail in Phase 2 after step 0 committed!
+        hits: 0,
+    };
+    let err = restore_checkpoint(
+        &mut flaky,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &cfg2,
+        &mut target2,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::ObjectStore(ObjectStoreError::IoError)
+    ));
+    // Both uberblock rings were scrubbed so target is unopenable AND retryable!
+    assert!(Pool::open(&mut target2, layout, None, 16)
+        .unwrap()
+        .is_none());
+    let res = restore_checkpoint(
+        &mut flaky,
+        "alpha/a1",
+        p1.manifest_id,
+        &dek,
+        &cfg2,
+        &mut target2,
+    )
+    .expect("retry after Phase 2 scrub succeeds");
+    assert_eq!(res.local_commit_txg, Txg::new(2));
+}
+
+#[test]
+fn fork_lineage_chain_restores_across_epoch_reset_and_sets_child_base() {
+    let layout = test_layout(256);
+    let l_parent = [0x10; 16];
+    let l_child = [0x20; 16];
+    let tenant = TenantId::new("fork-tenant").unwrap();
+    let dek = [0x44; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(0xF024_0001);
+    let mut store = MockObjectStore::new();
+
+    let mut fs = SnapFs::format(
+        MemIo::new(layout.total_blocks()),
+        layout,
+        [0x01; 32],
+        64,
+        1,
+        false,
+    )
+    .unwrap();
+    let root = fs.root();
+    let f = fs.create(root, b"doc.txt", file_attrs(10)).unwrap();
+    fs.write(f, 0, b"m0-base", 11).unwrap();
+    fs.sync(12).unwrap();
+    let bp0 = fs.pool().last_uberblock().unwrap().root_bp;
+    let txg0 = fs.pool().committed_txg();
+    let (b0, s0) = send_full_bytes(&mut fs, layout, l_parent);
+    let (m0, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "fork",
+        l_parent,
+        0,
+        1,
+        txg0.get(),
+        s0.header.target_root_phys,
+        s0.header.target_root_logical,
+        None,
+        &b0,
+        false,
+    );
+
+    fs.write(f, 0, b"m1-parent-ep5", 20).unwrap();
+    fs.sync(21).unwrap();
+    let bp1 = fs.pool().last_uberblock().unwrap().root_bp;
+    let txg1 = fs.pool().committed_txg();
+    let (b1, s1) = send_inc_bytes(&mut fs, layout, &bp0, m0, txg0, l_parent);
+    let (m1, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "fork",
+        l_parent,
+        1,
+        5, // high parent epoch
+        txg1.get(),
+        s1.header.target_root_phys,
+        s1.header.target_root_logical,
+        Some(m0),
+        &b1,
+        false,
+    );
+
+    // Fork into L_child at seq=2, writer_epoch=1 (epoch resets per §6.5!).
+    fs.write(f, 0, b"m2-child-ep1", 30).unwrap();
+    fs.sync(31).unwrap();
+    let bp2 = fs.pool().last_uberblock().unwrap().root_bp;
+    let txg2 = fs.pool().committed_txg();
+    let (b2, s2) = send_inc_bytes(&mut fs, layout, &bp1, m1, txg1, l_child);
+    let (m2, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "fork",
+        l_child,
+        2,
+        1,
+        txg2.get(),
+        s2.header.target_root_phys,
+        s2.header.target_root_logical,
+        Some(m1),
+        &b2,
+        false,
+    );
+
+    fs.write(f, 0, b"m3-child-ep2", 40).unwrap();
+    fs.sync(41).unwrap();
+    let txg3 = fs.pool().committed_txg();
+    let (b3, s3) = send_inc_bytes(&mut fs, layout, &bp2, m2, txg2, l_child);
+    let (m3, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "fork",
+        l_child,
+        3,
+        2,
+        txg3.get(),
+        s3.header.target_root_phys,
+        s3.header.target_root_logical,
+        Some(m2),
+        &b3,
+        false,
+    );
+
+    let cfg = RestoreConfig::new(tenant, l_child, layout, [0x77; 32]);
+    let mut dst_io = MemIo::new(layout.total_blocks());
+    let res = restore_checkpoint(&mut store, "fork", m3, &dek, &cfg, &mut dst_io)
+        .expect("§6.5 fork chain restore must succeed");
+    assert_eq!(res.chain_ids, vec![m0, m1, m2, m3]);
+    assert_eq!(res.base_record.lineage_id, l_child);
+    assert_eq!(res.base_record.manifest_id, m3);
+    assert_eq!(res.local_commit_txg, Txg::new(4));
+    assert_eq!(res.root_logical_blake3, s3.header.target_root_logical);
+    drop(res);
+
+    let mut restored_fs = SnapFs::open(dst_io, layout, None, 64, false)
+        .unwrap()
+        .expect("reopen forked volume");
+    let r_root = restored_fs.root();
+    let r_f = restored_fs.lookup_at(r_root, b"doc.txt").unwrap().handle;
+    assert_eq!(read_all_file(&mut restored_fs, r_f), b"m3-child-ep25");
+}
+
+#[test]
+fn fork_lineage_ping_pong_is_rejected() {
+    let l_a = [0xAA; 16];
+    let l_b = [0xBB; 16];
+    let tenant = TenantId::new("t").unwrap();
+    let dek = [0x55; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(0xDEAD_BEEF);
+    let mut store = MockObjectStore::new();
+
+    let (m0, _, _) = pack_raw_stream_and_publish(
+        &mut store, &tenant, &dek, &mut rng, "p", l_a, 0, 1, 1, [1; 16], [1; 16], None, b"0", false,
+    );
+    let (m1, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "p",
+        l_b,
+        1,
+        1,
+        2,
+        [2; 16],
+        [2; 16],
+        Some(m0),
+        b"1",
+        false,
+    );
+    let (m2, _, _) = pack_raw_stream_and_publish(
+        &mut store,
+        &tenant,
+        &dek,
+        &mut rng,
+        "p",
+        l_a,
+        2,
+        1,
+        3,
+        [3; 16],
+        [3; 16],
+        Some(m1),
+        b"2",
+        false,
+    );
+    let err = fetch_and_verify_chain(&mut store, "p", m2, None, l_a, 8).unwrap_err();
+    assert!(matches!(err, RestoreError::LineageMismatch { .. }));
+}
+
+#[test]
 fn shared_packfile_across_chain_hits_bounded_cache() {
     let layout = test_layout(128);
     let lineage = [0x55; 16];
@@ -600,7 +1298,6 @@ fn shared_packfile_across_chain_hits_bounded_cache() {
     let mut rng = TestRng(0x1122_3344);
     let mut store = MockObjectStore::new();
 
-    // Build a real full send stream from SnapFs.
     let mut src_fs = SnapFs::format(
         MemIo::new(layout.total_blocks()),
         layout,
@@ -614,27 +1311,8 @@ fn shared_packfile_across_chain_hits_bounded_cache() {
     let file = src_fs.create(r0, b"a.txt", file_attrs(2)).unwrap();
     src_fs.write(file, 0, b"v1", 3).unwrap();
     src_fs.sync(4).unwrap();
+    let (s0_bytes, sum0) = send_full_bytes(&mut src_fs, layout, lineage);
 
-    let mut s0_bytes = Vec::new();
-    let sum0: SendSummary = {
-        let root_bp = src_fs.pool().last_uberblock().unwrap().root_bp;
-        let mut cache = snapfs_core::BlockCache::new(64).unwrap();
-        let mut sink0 = snapfs_core::EncodedStreamSink::new(|chunk: &[u8]| {
-            s0_bytes.extend_from_slice(chunk);
-            Ok::<(), core::convert::Infallible>(())
-        });
-        snapfs_core::send_full(
-            src_fs.io_mut(),
-            &mut cache,
-            &layout,
-            &root_bp,
-            lineage,
-            &mut sink0,
-        )
-        .unwrap()
-    };
-
-    // Publish pack0 containing s0_bytes and manifest m0.
     let mut w0 = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
     let ext0 = w0.append_extent_with_compression(&s0_bytes, false).unwrap();
     let sealed0 = w0.finish().unwrap();
@@ -672,9 +1350,6 @@ fn shared_packfile_across_chain_hits_bounded_cache() {
         .put_object(&manifest_object_key("shared", &m0_id).unwrap(), &m0_b)
         .unwrap();
 
-    // Publish m1 referencing both a fresh delta pack AND the shared p0_ref
-    // (verifying cross-manifest pack caching avoids re-fetching p0_ref, and
-    // unreferenced packs still have every chunk authenticated).
     let s1_bytes = encode_stream(
         &StreamHeader {
             lineage_id: lineage,
@@ -737,50 +1412,70 @@ fn shared_packfile_across_chain_hits_bounded_cache() {
 }
 
 #[test]
-fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
-    let (
-        layout,
-        lineage,
-        tenant,
-        dek,
-        mut rng,
-        mut streamer,
-        mut publisher,
-        mut store,
-        mut frame,
-        mut fs,
-        mut step,
-    ) = setup_env();
+fn compressible_stream_round_trip_with_lz4_and_stream_too_large() {
+    let layout = test_layout(256);
+    let lineage = [0x88; 16];
+    let tenant = TenantId::new("lz4-tenant").unwrap();
+    let dek = [0x29; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(0x9988_7766);
+    let mut store = MockObjectStore::new();
 
-    let root = fs.root();
-    let f = fs.create(root, b"secret.bin", file_attrs(10)).unwrap();
-    fs.write(f, 0, b"integrity protected data", 11).unwrap();
-    let (_staged, pub_cp) = stage_and_publish(
-        &mut fs,
-        &mut step,
-        &mut frame,
-        0,
-        &mut streamer,
-        &mut publisher,
+    let mut src_fs = SnapFs::format(
+        MemIo::new(layout.total_blocks()),
+        layout,
+        [0x03; 32],
+        64,
+        1,
+        true,
+    )
+    .unwrap();
+    let root = src_fs.root();
+    let f = src_fs.create(root, b"zeros.bin", file_attrs(5)).unwrap();
+    let payload = vec![0x41u8; 64 * 1024]; // highly compressible under LZ4
+    src_fs.write(f, 0, &payload, 6).unwrap();
+    src_fs.sync(7).unwrap();
+    let (stream_bytes, sum) = send_full_bytes(&mut src_fs, layout, lineage);
+    let (m_id, _, _) = pack_raw_stream_and_publish(
         &mut store,
+        &tenant,
         &dek,
         &mut rng,
+        "lz4",
+        lineage,
         0,
         1,
-        "alpha/a1",
-        20,
+        7,
+        sum.header.target_root_phys,
+        sum.header.target_root_logical,
+        None,
+        &stream_bytes,
+        true,
     );
-    let cfg = RestoreConfig::new(tenant.clone(), lineage, layout, [0x11; 32]);
 
-    // 1. Corrupt/bit-flipped manifest bytes.
-    let mut bad_store = MockObjectStore::new();
-    for key in store.keys() {
-        let mut bytes = store.get_object(&key).unwrap();
-        if key == pub_cp.manifest_ref.key {
-            bytes[0] ^= 0xFF;
-        }
-        bad_store.put_object(&key, &bytes).unwrap();
-    }
+    let mut cfg = RestoreConfig::new(tenant, lineage, layout, [0x44; 32]);
+    cfg.try_lz4 = true;
+
+    // Raw stream cap below uncompressed length rejects cleanly before writing target.
+    cfg.max_stream_bytes = stream_bytes.len() - 1;
+    let mut dst_io = MemIo::new(layout.total_blocks());
+    let err = restore_checkpoint(&mut store, "lz4", m_id, &dek, &cfg, &mut dst_io).unwrap_err();
+    assert!(matches!(err, RestoreError::StreamTooLarge { .. }));
+    assert!(Pool::open(&mut dst_io, layout, None, 16).unwrap().is_none());
+
+    // Exact uncompressed length succeeds.
+    cfg.max_stream_bytes = stream_bytes.len();
+    let res = restore_checkpoint(&mut store, "lz4", m_id, &dek, &cfg, &mut dst_io)
+        .expect("lz4 restore succeeds");
+    assert_eq!(res.root_logical_blake3, sum.header.target_root_logical);
+}
+
+#[test]
+fn corrupt_bit_flipped_manifest_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let mut bad_store = clone_store_mutating(&mut store, &pub_cp.manifest_ref.key, |_, b| {
+        b[0] ^= 0xFF;
+    });
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
     let err = restore_checkpoint(
         &mut bad_store,
         "alpha/a1",
@@ -791,8 +1486,11 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
     )
     .unwrap_err();
     assert!(matches!(err, RestoreError::ManifestDigestMismatch { .. }));
+}
 
-    // 2. Corrupt manifest header (valid BLAKE3 ID pointing at bad magic).
+#[test]
+fn corrupt_manifest_magic_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, _pub_cp, _data) = publish_single_file_cp();
     let garbage = b"NOT-A-VALID-MANIFEST".to_vec();
     let garbage_id = ManifestId::from_bytes(*blake3::hash(&garbage).as_bytes());
     store
@@ -801,6 +1499,7 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
             &garbage,
         )
         .unwrap();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
     let err = restore_checkpoint(
         &mut store,
         "alpha/a1",
@@ -814,18 +1513,94 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         err,
         RestoreError::Manifest(ManifestError::InvalidMagic)
     ));
+}
 
-    // 3. Corrupt pack index ciphertext.
-    let mut bad_idx_store = MockObjectStore::new();
-    for key in store.keys() {
-        let mut bytes = store.get_object(&key).unwrap();
-        if key == pub_cp.index_ref.key {
-            bytes[10] ^= 0x01;
-        }
-        bad_idx_store.put_object(&key, &bytes).unwrap();
-    }
+#[test]
+fn manifest_exceeding_max_manifest_bytes_rejected() {
+    let lineage = [0x11; 16];
+    let mut store = MockObjectStore::new();
+    let oversized = vec![0u8; MAX_MANIFEST_BYTES + 1];
+    let id = ManifestId::from_bytes(*blake3::hash(&oversized).as_bytes());
+    store
+        .put_object(&manifest_object_key("big", &id).unwrap(), &oversized)
+        .unwrap();
+    let err = fetch_and_verify_chain(&mut store, "big", id, None, lineage, 4).unwrap_err();
+    assert!(matches!(err, RestoreError::ManifestTooLarge { .. }));
+}
+
+#[test]
+fn corrupt_pack_index_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let mut bad_store = clone_store_mutating(&mut store, &pub_cp.index_ref.key, |_, b| {
+        b[10] ^= 0x01;
+    });
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
     let err = restore_checkpoint(
-        &mut bad_idx_store,
+        &mut bad_store,
+        "alpha/a1",
+        pub_cp.manifest_id,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::Packfile(PackfileError::ChecksumMismatch)
+    ));
+}
+
+#[test]
+fn pack_index_exceeding_max_bytes_rejected() {
+    let layout = test_layout(128);
+    let lineage = [0x11; 16];
+    let tenant = TenantId::new("t").unwrap();
+    let dek = [0x11; PACKFILE_DEK_LEN];
+    let mut store = MockObjectStore::new();
+    let big_idx = vec![0u8; MAX_PACK_INDEX_BYTES + 1];
+    let idx_ref = store.put_object("bi/idx", &big_idx).unwrap();
+    let m = CheckpointManifest {
+        lineage_id: lineage,
+        seq: 0,
+        writer_epoch: 1,
+        sender_txg: 1,
+        root_phys_blake3: [1; 16],
+        root_logical_blake3: [2; 16],
+        base: None,
+        index: idx_ref,
+        packs: vec![],
+    };
+    let (mb, mid) = m.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("bi", &mid).unwrap(), &mb)
+        .unwrap();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+    let err = restore_checkpoint(
+        &mut store,
+        "bi",
+        mid,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::Packfile(PackfileError::IndexTooLarge)
+    ));
+}
+
+#[test]
+fn corrupt_and_truncated_packfile_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+
+    let mut bad_store = clone_store_mutating(&mut store, &pub_cp.pack_refs[0].key, |_, b| {
+        let last = b.len() - 1;
+        b[last] ^= 0x5A;
+    });
+    let err = restore_checkpoint(
+        &mut bad_store,
         "alpha/a1",
         pub_cp.manifest_id,
         &dek,
@@ -838,41 +1613,11 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         RestoreError::Packfile(PackfileError::ChecksumMismatch)
     ));
 
-    // 4. Corrupt packfile ciphertext.
-    let mut bad_pack_store = MockObjectStore::new();
-    for key in store.keys() {
-        let mut bytes = store.get_object(&key).unwrap();
-        if key == pub_cp.pack_refs[0].key {
-            let last = bytes.len() - 1;
-            bytes[last] ^= 0x5A;
-        }
-        bad_pack_store.put_object(&key, &bytes).unwrap();
-    }
+    let mut trunc_store = clone_store_mutating(&mut store, &pub_cp.pack_refs[0].key, |_, b| {
+        b.truncate(b.len() - 8);
+    });
     let err = restore_checkpoint(
-        &mut bad_pack_store,
-        "alpha/a1",
-        pub_cp.manifest_id,
-        &dek,
-        &cfg,
-        &mut MemIo::new(layout.total_blocks()),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        RestoreError::Packfile(PackfileError::ChecksumMismatch)
-    ));
-
-    // 5. Truncated packfile.
-    let mut trunc_pack_store = MockObjectStore::new();
-    for key in store.keys() {
-        let mut bytes = store.get_object(&key).unwrap();
-        if key == pub_cp.pack_refs[0].key {
-            bytes.truncate(bytes.len() - 8);
-        }
-        trunc_pack_store.put_object(&key, &bytes).unwrap();
-    }
-    let err = restore_checkpoint(
-        &mut trunc_pack_store,
+        &mut trunc_store,
         "alpha/a1",
         pub_cp.manifest_id,
         &dek,
@@ -884,9 +1629,17 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         err,
         RestoreError::Packfile(PackfileError::ObjectLengthMismatch { .. })
     ));
+}
 
-    // 6. Mismatched extent MAC inside a validly re-sealed PackIndex + Manifest.
-    let mut mac_store = MockObjectStore::new();
+#[test]
+fn mismatched_extent_mac_rejected() {
+    let layout = test_layout(128);
+    let lineage = [0x42; 16];
+    let tenant = TenantId::new("t").unwrap();
+    let dek = [0x7A; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(123);
+    let mut store = MockObjectStore::new();
+
     let mut writer = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
     let written = writer
         .append_extent_with_compression(b"fake stream payload", false)
@@ -894,7 +1647,7 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
     let sealed = writer.finish().unwrap();
     let p_key = pack_object_key("mac", &sealed.pack_id).unwrap();
     let idx_pack = sealed.index_pack(p_key.clone()).unwrap();
-    let p_ref = mac_store.put_object(&p_key, &sealed.bytes).unwrap();
+    let p_ref = store.put_object(&p_key, &sealed.bytes).unwrap();
     let mut bad_entry = written.to_index_entry();
     bad_entry.mac_blake3_256[0] ^= 0xFF;
     let mut bad_idx = PackIndex::new(tenant.clone());
@@ -903,13 +1656,13 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         .insert_entry(ExtentKey::new("mac/ext-0").unwrap(), bad_entry)
         .unwrap();
     let (bi_bytes, bi_id) = bad_idx.encode_sealed(&dek, &mut rng).unwrap();
-    let bi_ref = mac_store
+    let bi_ref = store
         .put_object(
             &format!("mac/index-{:032x}", u128::from_be_bytes(*bi_id.as_bytes())),
             &bi_bytes,
         )
         .unwrap();
-    let mac_manifest = CheckpointManifest {
+    let m = CheckpointManifest {
         lineage_id: lineage,
         seq: 0,
         writer_epoch: 1,
@@ -920,14 +1673,15 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         index: bi_ref,
         packs: vec![p_ref],
     };
-    let (mm_bytes, mm_id) = mac_manifest.encode_with_id().unwrap();
-    mac_store
-        .put_object(&manifest_object_key("mac", &mm_id).unwrap(), &mm_bytes)
+    let (mb, mid) = m.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("mac", &mid).unwrap(), &mb)
         .unwrap();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
     let err = restore_checkpoint(
-        &mut mac_store,
+        &mut store,
         "mac",
-        mm_id,
+        mid,
         &dek,
         &cfg,
         &mut MemIo::new(layout.total_blocks()),
@@ -937,23 +1691,122 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
         err,
         RestoreError::Packfile(PackfileError::ExtentMacMismatch)
     ));
+}
 
-    // 7. Wrong manifest pack list (extra pack ref missing from index).
-    let mut plist_manifest = pub_cp.manifest.clone();
-    let extra_pack_ref = ObjectRef {
+#[test]
+fn unreferenced_corrupt_pack_rejected_and_empty_stream_rejected() {
+    let layout = test_layout(128);
+    let lineage = [0x42; 16];
+    let tenant = TenantId::new("t").unwrap();
+    let dek = [0x7A; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(456);
+    let mut store = MockObjectStore::new();
+
+    // 1. Unreferenced pack whose PackIndexPack.stream_len disagrees with the
+    //    actual packfile (catches verify_against_index_pack even with zero extents).
+    let mut probe_writer = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
+    let _ = probe_writer
+        .append_extent_with_compression(b"corrupt me", false)
+        .unwrap();
+    let sealed = probe_writer.finish().unwrap();
+    let p_key = pack_object_key("unref", &sealed.pack_id).unwrap();
+    let mut bad_idx_pack = sealed.index_pack(p_key.clone()).unwrap();
+    bad_idx_pack.stream_len += 1;
+    let p_ref = store.put_object(&p_key, &sealed.bytes).unwrap();
+    let mut idx = PackIndex::new(tenant.clone());
+    idx.add_pack(bad_idx_pack).unwrap();
+    let (ib, iid) = idx.encode_sealed(&dek, &mut rng).unwrap();
+    let iref = store
+        .put_object(
+            &format!("unref/index-{:032x}", u128::from_be_bytes(*iid.as_bytes())),
+            &ib,
+        )
+        .unwrap();
+    let m = CheckpointManifest {
+        lineage_id: lineage,
+        seq: 0,
+        writer_epoch: 1,
+        sender_txg: 1,
+        root_phys_blake3: [0x11; 16],
+        root_logical_blake3: [0x22; 16],
+        base: None,
+        index: iref,
+        packs: vec![p_ref],
+    };
+    let (mb, mid) = m.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("unref", &mid).unwrap(), &mb)
+        .unwrap();
+    let cfg = RestoreConfig::new(tenant.clone(), lineage, layout, [0x11; 32]);
+    let err = restore_checkpoint(
+        &mut store,
+        "unref",
+        mid,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::Packfile(PackfileError::InvalidChunkLayout)
+    ));
+
+    // 2. Empty stream (valid empty index, zero extents, zero packs).
+    let empty_idx = PackIndex::new(tenant.clone());
+    let (eib, eiid) = empty_idx.encode_sealed(&dek, &mut rng).unwrap();
+    let eiref = store
+        .put_object(
+            &format!("empty/index-{:032x}", u128::from_be_bytes(*eiid.as_bytes())),
+            &eib,
+        )
+        .unwrap();
+    let em = CheckpointManifest {
+        lineage_id: lineage,
+        seq: 0,
+        writer_epoch: 1,
+        sender_txg: 1,
+        root_phys_blake3: [0x11; 16],
+        root_logical_blake3: [0x22; 16],
+        base: None,
+        index: eiref,
+        packs: vec![],
+    };
+    let (emb, emid) = em.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("empty", &emid).unwrap(), &emb)
+        .unwrap();
+    let err = restore_checkpoint(
+        &mut store,
+        "empty",
+        emid,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RestoreError::EmptyStream { .. }));
+}
+
+#[test]
+fn manifest_pack_list_mismatch_and_duplicate_pack_ref_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+
+    let mut plist = pub_cp.manifest.clone();
+    plist.packs.push(ObjectRef {
         key: String::from("alpha/a1/pack-extra"),
         len: 10,
         blake3_256: [0xEE; 32],
-    };
-    plist_manifest.packs.push(extra_pack_ref);
-    let (pl_bytes, pl_id) = plist_manifest.encode_with_id().unwrap();
+    });
+    let (plb, plid) = plist.encode_with_id().unwrap();
     store
-        .put_object(&manifest_object_key("alpha/a1", &pl_id).unwrap(), &pl_bytes)
+        .put_object(&manifest_object_key("alpha/a1", &plid).unwrap(), &plb)
         .unwrap();
     let err = restore_checkpoint(
         &mut store,
         "alpha/a1",
-        pl_id,
+        plid,
         &dek,
         &cfg,
         &mut MemIo::new(layout.total_blocks()),
@@ -961,17 +1814,16 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
     .unwrap_err();
     assert!(matches!(err, RestoreError::PackListMismatch { .. }));
 
-    // 8. Duplicate pack ref in manifest.
-    let mut dup_manifest = pub_cp.manifest.clone();
-    dup_manifest.packs.push(pub_cp.pack_refs[0].clone());
-    let (dm_bytes, dm_id) = dup_manifest.encode_with_id().unwrap();
+    let mut dup = pub_cp.manifest.clone();
+    dup.packs.push(pub_cp.pack_refs[0].clone());
+    let (db, did) = dup.encode_with_id().unwrap();
     store
-        .put_object(&manifest_object_key("alpha/a1", &dm_id).unwrap(), &dm_bytes)
+        .put_object(&manifest_object_key("alpha/a1", &did).unwrap(), &db)
         .unwrap();
     let err = restore_checkpoint(
         &mut store,
         "alpha/a1",
-        dm_id,
+        did,
         &dek,
         &cfg,
         &mut MemIo::new(layout.total_blocks()),
@@ -981,66 +1833,17 @@ fn negative_corrupt_manifest_index_packfile_and_extent_mac() {
 }
 
 #[test]
-fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
-    let layout = test_layout(128);
+fn chain_depth_missing_parent_cycle_lineage_seq_and_epoch_rejected() {
     let lineage_a = [0xAA; 16];
     let lineage_b = [0xBB; 16];
     let tenant = TenantId::new("t").unwrap();
     let dek = [0x55; PACKFILE_DEK_LEN];
     let mut rng = TestRng(0xDEAD_0001);
     let mut store = MockObjectStore::new();
+    let (m0, _m1, m2, m3) =
+        build_four_manifest_chain(&mut store, &tenant, &dek, &mut rng, lineage_a);
 
-    // Build a valid 4-manifest chain: m0 -> m1 -> m2 -> m3.
-    let (m0, _, _) = pack_raw_stream_and_publish(
-        &mut store, &tenant, &dek, &mut rng, "c", lineage_a, 0, 1, 1, [1; 16], [1; 16], None, b"0",
-    );
-    let (m1, _, _) = pack_raw_stream_and_publish(
-        &mut store,
-        &tenant,
-        &dek,
-        &mut rng,
-        "c",
-        lineage_a,
-        1,
-        1,
-        2,
-        [2; 16],
-        [2; 16],
-        Some(m0),
-        b"1",
-    );
-    let (m2, _, _) = pack_raw_stream_and_publish(
-        &mut store,
-        &tenant,
-        &dek,
-        &mut rng,
-        "c",
-        lineage_a,
-        2,
-        2,
-        3,
-        [3; 16],
-        [3; 16],
-        Some(m1),
-        b"2",
-    );
-    let (m3, _, _) = pack_raw_stream_and_publish(
-        &mut store,
-        &tenant,
-        &dek,
-        &mut rng,
-        "c",
-        lineage_a,
-        3,
-        2,
-        4,
-        [4; 16],
-        [4; 16],
-        Some(m2),
-        b"3",
-    );
-
-    // 1. Chain exceeding max_chain_len.
+    // Depth limit
     let err = fetch_and_verify_chain(&mut store, "c", m3, None, lineage_a, 3).unwrap_err();
     assert!(matches!(
         err,
@@ -1048,33 +1851,27 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
     ));
     let (chain, count) = fetch_and_verify_chain(&mut store, "c", m3, None, lineage_a, 4).unwrap();
     assert_eq!(count, 4);
-    assert_eq!(chain.len(), 4);
     assert_eq!(chain[0].manifest_id, m0);
     assert_eq!(chain[3].manifest_id, m3);
 
-    // 2. Missing parent manifest.
-    let mut missing_store = MockObjectStore::new();
+    // Missing parent
+    let mut missing = MockObjectStore::new();
+    let m0_key = manifest_object_key("c", &m0).unwrap();
     for k in store.keys() {
-        if k != manifest_object_key("c", &m0).unwrap() {
-            missing_store
+        if k != m0_key {
+            missing
                 .put_object(&k, &store.get_object(&k).unwrap())
                 .unwrap();
         }
     }
-    let err = fetch_and_verify_chain(&mut missing_store, "c", m3, None, lineage_a, 8).unwrap_err();
+    let err = fetch_and_verify_chain(&mut missing, "c", m3, None, lineage_a, 8).unwrap_err();
     assert!(matches!(
         err,
         RestoreError::ObjectStore(ObjectStoreError::NotFound)
     ));
 
-    // 3. Forged cyclic parent pointer fails closed without looping.
-    let mut cyc_store = MockObjectStore::new();
-    for k in store.keys() {
-        cyc_store
-            .put_object(&k, &store.get_object(&k).unwrap())
-            .unwrap();
-    }
-    let cyc_manifest = CheckpointManifest {
+    // Forged cyclic parent pointer fails closed on content-addressed digest mismatch.
+    let cyc = CheckpointManifest {
         lineage_id: lineage_a,
         seq: 1,
         writer_epoch: 1,
@@ -1089,45 +1886,17 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
         },
         packs: vec![],
     };
-    cyc_store
-        .put_object(
-            &manifest_object_key("c", &m0).unwrap(),
-            &cyc_manifest.encode().unwrap(),
-        )
-        .unwrap();
+    let mut cyc_store = clone_store_mutating(&mut store, &m0_key, |_, b| {
+        *b = cyc.encode().unwrap();
+    });
     let err = fetch_and_verify_chain(&mut cyc_store, "c", m3, None, lineage_a, 8).unwrap_err();
-    assert!(matches!(
-        err,
-        RestoreError::ManifestDigestMismatch { .. } | RestoreError::ManifestCycle { .. }
-    ));
+    assert!(matches!(err, RestoreError::ManifestDigestMismatch { .. }));
 
-    // 4. Wrong expected lineage_id.
+    // Wrong target lineage
     let err = fetch_and_verify_chain(&mut store, "c", m3, None, lineage_b, 8).unwrap_err();
     assert!(matches!(err, RestoreError::LineageMismatch { .. }));
 
-    // 5. Cross-lineage parent splice (child on lineage_a, parent on lineage_b).
-    let (pb, _, _) = pack_raw_stream_and_publish(
-        &mut store, &tenant, &dek, &mut rng, "c", lineage_b, 0, 1, 1, [1; 16], [1; 16], None, b"b",
-    );
-    let (ca, _, _) = pack_raw_stream_and_publish(
-        &mut store,
-        &tenant,
-        &dek,
-        &mut rng,
-        "c",
-        lineage_a,
-        1,
-        1,
-        2,
-        [2; 16],
-        [2; 16],
-        Some(pb),
-        b"a",
-    );
-    let err = fetch_and_verify_chain(&mut store, "c", ca, None, lineage_a, 8).unwrap_err();
-    assert!(matches!(err, RestoreError::LineageMismatch { .. }));
-
-    // 6. Non-monotonic sequence gap (0 -> 2).
+    // Sequence gap (0 -> 2)
     let (gap, _, _) = pack_raw_stream_and_publish(
         &mut store,
         &tenant,
@@ -1142,6 +1911,7 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
         [5; 16],
         Some(m0),
         b"g",
+        false,
     );
     let err = fetch_and_verify_chain(&mut store, "c", gap, None, lineage_a, 8).unwrap_err();
     assert!(matches!(
@@ -1153,7 +1923,7 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
         }
     ));
 
-    // 7. Writer epoch regression (2 -> 1).
+    // Same-lineage writer_epoch regression (2 -> 1)
     let (reg, _, _) = pack_raw_stream_and_publish(
         &mut store,
         &tenant,
@@ -1168,6 +1938,7 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
         [6; 16],
         Some(m2),
         b"r",
+        false,
     );
     let err = fetch_and_verify_chain(&mut store, "c", reg, None, lineage_a, 8).unwrap_err();
     assert!(matches!(
@@ -1179,45 +1950,19 @@ fn negative_chain_errors_missing_parent_cycle_depth_lineage_seq_and_epoch() {
         }
     ));
 
-    let _ = layout;
+    // Invalid writer_epoch == 0
+    let (zero_ep, _, _) = pack_raw_stream_and_publish(
+        &mut store, &tenant, &dek, &mut rng, "c", lineage_a, 0, 0, 1, [1; 16], [1; 16], None, b"z",
+        false,
+    );
+    let err = fetch_and_verify_chain(&mut store, "c", zero_ep, None, lineage_a, 8).unwrap_err();
+    assert!(matches!(err, RestoreError::InvalidWriterEpoch { .. }));
 }
 
 #[test]
-fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
-    let (
-        layout,
-        lineage,
-        tenant,
-        dek,
-        mut rng,
-        mut streamer,
-        mut publisher,
-        mut store,
-        mut frame,
-        mut fs,
-        mut step,
-    ) = setup_env();
+fn wrong_tenant_and_wrong_dek_return_exact_errors() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
 
-    let root = fs.root();
-    let f = fs.create(root, b"x.txt", file_attrs(10)).unwrap();
-    fs.write(f, 0, b"payload", 11).unwrap();
-    let (_staged, pub_cp) = stage_and_publish(
-        &mut fs,
-        &mut step,
-        &mut frame,
-        0,
-        &mut streamer,
-        &mut publisher,
-        &mut store,
-        &dek,
-        &mut rng,
-        0,
-        1,
-        "alpha/a1",
-        20,
-    );
-
-    // 1. Wrong TenantId.
     let wrong_tenant_cfg = RestoreConfig::new(
         TenantId::new("tenant-evil").unwrap(),
         lineage,
@@ -1238,7 +1983,6 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
         RestoreError::Packfile(PackfileError::TenantMismatch)
     ));
 
-    // 2. Wrong DEK.
     let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
     let wrong_dek = [0xEE; PACKFILE_DEK_LEN];
     let err = restore_checkpoint(
@@ -1250,9 +1994,18 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
         &mut MemIo::new(layout.total_blocks()),
     )
     .unwrap_err();
-    assert!(matches!(err, RestoreError::Packfile(_)));
+    assert!(matches!(
+        err,
+        RestoreError::Packfile(PackfileError::AuthFailed)
+    ));
+}
 
-    // 3. Formatted (non-empty) target volume rejected.
+#[test]
+fn non_empty_and_undersized_target_volume_rejected() {
+    let (layout, lineage, tenant, dek, _rng, mut store, pub_cp, _data) = publish_single_file_cp();
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+
+    // Formatted volume
     let mut existing_fs = SnapFs::format(
         MemIo::new(layout.total_blocks()),
         layout,
@@ -1273,7 +2026,7 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
     .unwrap_err();
     assert!(matches!(err, RestoreError::TargetVolumeNotEmpty));
 
-    // 4. Dirty byte in primary uberblock ring rejected.
+    // Dirty primary uberblock ring
     let mut dirty_primary = MemIo::new(layout.total_blocks());
     dirty_primary.blocks[5][100] = 1;
     let err = restore_checkpoint(
@@ -1287,7 +2040,7 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
     .unwrap_err();
     assert!(matches!(err, RestoreError::TargetVolumeNotEmpty));
 
-    // 5. Dirty byte in mirror uberblock ring rejected.
+    // Dirty mirror uberblock ring
     let mut dirty_mirror = MemIo::new(layout.total_blocks());
     let mirror_idx = layout.mirror_ub_start().get() as usize;
     dirty_mirror.blocks[mirror_idx][0] = 0x80;
@@ -1302,7 +2055,7 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
     .unwrap_err();
     assert!(matches!(err, RestoreError::TargetVolumeNotEmpty));
 
-    // 6. Undersized target volume rejected.
+    // Undersized volume
     let mut too_small = MemIo::new(layout.total_blocks() - 1);
     let err = restore_checkpoint(
         &mut store,
@@ -1317,7 +2070,7 @@ fn negative_wrong_tenant_wrong_dek_and_non_empty_target_volume() {
 }
 
 #[test]
-fn negative_stream_header_mismatch_and_final_logical_digest_mismatch() {
+fn stream_header_mismatch_and_final_logical_digest_mismatch() {
     let layout = test_layout(128);
     let lineage = [0x91; 16];
     let tenant = TenantId::new("digest-tenant").unwrap();
@@ -1337,13 +2090,19 @@ fn negative_stream_header_mismatch_and_final_logical_digest_mismatch() {
     )
     .unwrap();
     let (hm_id, _, _) = pack_raw_stream_and_publish(
-        &mut store, &tenant, &dek, &mut rng, "hdr", lineage, 0, 1, 1, [0x11; 16],
-        [0x33; 16], // disagrees with header's [0x22; 16]
-        None, &hdr_bytes,
+        &mut store, &tenant, &dek, &mut rng, "hdr", lineage, 0, 1, 1, [0x11; 16], [0x33; 16], None,
+        &hdr_bytes, false,
     );
     let cfg = RestoreConfig::new(tenant.clone(), lineage, layout, [0x22; 32]);
-    let mut dst_io = MemIo::new(layout.total_blocks());
-    let err = restore_checkpoint(&mut store, "hdr", hm_id, &dek, &cfg, &mut dst_io).unwrap_err();
+    let err = restore_checkpoint(
+        &mut store,
+        "hdr",
+        hm_id,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         RestoreError::StreamHeaderMismatch {
@@ -1352,8 +2111,7 @@ fn negative_stream_header_mismatch_and_final_logical_digest_mismatch() {
         }
     ));
 
-    // 2. Both manifest AND stream header claim a forged logical digest [0xFF; 16]
-    //    that does not match the actual dataset produced by recv.
+    // 2. Both manifest AND stream header claim a forged logical digest [0xFF; 16].
     let forged_logical = [0xFF; 16];
     let forged_records: Vec<StreamRecord> = vec![];
     let forged_stream = encode_stream(
@@ -1380,19 +2138,18 @@ fn negative_stream_header_mismatch_and_final_logical_digest_mismatch() {
         forged_logical,
         None,
         &forged_stream,
+        false,
     );
-    let mut forged_cfg = cfg.clone();
+    let mut forged_cfg = cfg;
     forged_cfg.root_dir_id = None;
     let mut dst_io2 = MemIo::new(layout.total_blocks());
     let err = restore_checkpoint(&mut store, "forged", fm_id, &dek, &forged_cfg, &mut dst_io2)
         .expect_err("digest mismatch must fail without returning a BaseRecord");
     assert!(matches!(
         err,
-        RestoreError::Recv(BaseRecvError::Recv(RecvError::TargetDigestMismatch { .. }))
-            | RestoreError::FinalLogicalDigestMismatch { .. }
+        RestoreError::Recv(RecvError::TargetDigestMismatch { .. })
     ));
-
-    // Target volume must remain uncommitted (no valid uberblock written).
-    let reopened = Pool::open(&mut dst_io2, layout, None, 16).unwrap();
-    assert!(reopened.is_none());
+    assert!(Pool::open(&mut dst_io2, layout, None, 16)
+        .unwrap()
+        .is_none());
 }
