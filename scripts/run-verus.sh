@@ -14,6 +14,7 @@ VERUS_FILES=(
     "verify/verus/hv_context_quantum.rs"
     "verify/verus/hv_entry_return.rs"
     "verify/verus/hv_swiotlb_confinement.rs"
+    "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/snapfs_block_conservation.rs"
     "verify/verus/snapfs_crash_atomicity.rs"
@@ -381,4 +382,152 @@ if errors:
         print(f"error: {e}", file=sys.stderr)
     sys.exit(1)
 print(f"HV45 constants drift check OK ({len(checked)} constants matched)")
+PY
+
+echo "Checking HV46 mirrored constants and enum discriminants against cvm-hv and hv-abi..."
+python3 - "${REPO_ROOT}" <<'PY'
+import ast, pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+sources = [
+    root / "crates/hv-abi/src/hypercall.rs",
+    root / "crates/hv-abi/src/p0.rs",
+    root / "crates/hv-abi/src/arena.rs",
+    root / "crates/hv-abi/src/shared.rs",
+    root / "crates/cvm-hv/src/p0_gate.rs",
+    root / "crates/cvm-hv/src/partition_lifecycle.rs",
+    root / "crates/cvm-hv/src/partition_map.rs",
+    root / "crates/cvm-hv/src/context_switch.rs",
+    root / "crates/cvm-hv/src/elf_loader.rs",
+    root / "crates/cvm-hv/src/syscall.rs",
+]
+verus_file = root / "verify/verus/hv_p0_gate_lifecycle.rs"
+
+const_re = re.compile(r"^\s*pub\s+(?:spec\s+)?const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
+int_suffix_re = re.compile(r"\b(0[xXbBoO][0-9a-fA-F_]+|[0-9][0-9_]*)(u8|u16|u32|u64|usize)\b")
+
+def parse_consts(path: pathlib.Path) -> dict[str, str]:
+    text = re.sub(r"//.*", "", path.read_text())
+    out = {}
+    for m in const_re.finditer(text):
+        name, expr = m.group(1), " ".join(m.group(2).split())
+        out.setdefault(name, expr)
+    return out
+
+def safe_eval(expr: str, env: dict[str, int]) -> int:
+    cleaned = int_suffix_re.sub(r"\1", expr)
+    tree = ast.parse(cleaned, mode="eval")
+    def ev(node):
+        if isinstance(node, ast.Expression): return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+        if isinstance(node, ast.Name) and node.id in env: return env[node.id]
+        if isinstance(node, ast.BinOp):
+            l, r = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.BitOr): return l | r
+            if isinstance(node.op, ast.BitAnd): return l & r
+            if isinstance(node.op, ast.LShift): return l << r
+            if isinstance(node.op, ast.RShift): return l >> r
+            if isinstance(node.op, ast.Add): return l + r
+            if isinstance(node.op, ast.Sub): return l - r
+            if isinstance(node.op, ast.Mult): return l * r
+            if isinstance(node.op, ast.Div): return l // r
+        raise ValueError(f"unsupported expression: {expr!r}")
+    return ev(tree)
+
+def resolve_all(raw: dict[str, str]) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for _ in range(8):
+        progressed = False
+        for k, v in raw.items():
+            if k in vals:
+                continue
+            try:
+                vals[k] = safe_eval(v, vals)
+                progressed = True
+            except (SyntaxError, ValueError, KeyError):
+                pass
+        if not progressed:
+            break
+    return vals
+
+def parse_enum_variants(path: pathlib.Path, enum_name: str, env: dict[str, int]) -> dict[str, int]:
+    text = re.sub(r"//.*", "", path.read_text())
+    m = re.search(rf"pub\s+enum\s+{enum_name}\s*\{{(.*?)\}}", text, re.S)
+    if not m:
+        raise ValueError(f"enum {enum_name} not found in {path}")
+    body = re.sub(r"#\[[^\]]*\]", "", m.group(1))
+    out: dict[str, int] = {}
+    for vm in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)\s*=\s*([^,]+),", body):
+        out[vm.group(1)] = safe_eval(" ".join(vm.group(2).split()), env)
+    return out
+
+src_raw: dict[str, str] = {}
+for p in sources:
+    for k, v in parse_consts(p).items():
+        src_raw.setdefault(k, v)
+src_vals = resolve_all(src_raw)
+verus_vals = resolve_all(parse_consts(verus_file))
+
+checked_consts = [
+    "MAX_HPA_END", "PAGE_SIZE", "LARGE_PAGE_SIZE", "USER_VA_LIMIT",
+    "KERNEL_ASID", "MAX_USER_ASIDS", "MAX_AGENTS", "MAX_P0_WORKERS",
+    "MAX_CORES", "AGENT_FIXED_KERNEL_MEM", "STATIC_DMA_ARENA_SIZE",
+    "PARTITION_ZERO_ID", "P0_CALL_BASE", "EV_ALL_VALID", "SNAP_CTRL_G2P_SLOTS",
+    "RFLAGS_ALWAYS_1", "RFLAGS_SYSRET_FORBIDDEN_MASK", "INITIAL_CPL3_RFLAGS",
+    "DEFAULT_FCW", "DEFAULT_MXCSR", "DEFAULT_MXCSR_MASK", "XCR0_SUPPORTED_MASK",
+]
+
+hv_status_map = {
+    "Ok": "HV_OK",
+    "Eperm": "HV_EPERM",
+    "Eio": "HV_EIO",
+    "Enomem": "HV_ENOMEM",
+    "Efault": "HV_EFAULT",
+    "Ebusy": "HV_EBUSY",
+    "Einval": "HV_EINVAL",
+    "Enosys": "HV_ENOSYS",
+}
+p0_call_map = {
+    "GetAttestationReport": "P0_CALL_GET_ATTESTATION_REPORT",
+    "InjectAgentEvent": "P0_CALL_INJECT_AGENT_EVENT",
+    "BounceIoSubmit": "P0_CALL_BOUNCE_IO_SUBMIT",
+    "BounceIoPoll": "P0_CALL_BOUNCE_IO_POLL",
+    "PollSnapCommitAcks": "P0_CALL_POLL_SNAP_COMMIT_ACKS",
+    "PartitionControl": "P0_CALL_PARTITION_CONTROL",
+    "ConsoleWrite": "P0_CALL_CONSOLE_WRITE",
+}
+
+errors = []
+for name in checked_consts:
+    if name not in src_vals:
+        errors.append(f"missing source constant: {name}")
+    elif name not in verus_vals:
+        errors.append(f"missing Verus constant: {name}")
+    elif src_vals[name] != verus_vals[name]:
+        errors.append(f"constant drift for {name}: source={src_vals[name]:#x}, verus={verus_vals[name]:#x}")
+
+hv_variants = parse_enum_variants(root / "crates/hv-abi/src/hypercall.rs", "HvStatus", src_vals)
+for variant, vname in hv_status_map.items():
+    if variant not in hv_variants:
+        errors.append(f"missing HvStatus::{variant}")
+    elif vname not in verus_vals:
+        errors.append(f"missing Verus spec const {vname}")
+    elif hv_variants[variant] != verus_vals[vname]:
+        errors.append(f"HvStatus::{variant} drift: source={hv_variants[variant]}, verus={verus_vals[vname]}")
+
+p0_variants = parse_enum_variants(root / "crates/hv-abi/src/p0.rs", "P0CallNumber", src_vals)
+for variant, vname in p0_call_map.items():
+    if variant not in p0_variants:
+        errors.append(f"missing P0CallNumber::{variant}")
+    elif vname not in verus_vals:
+        errors.append(f"missing Verus spec const {vname}")
+    elif p0_variants[variant] != verus_vals[vname]:
+        errors.append(f"P0CallNumber::{variant} drift: source={p0_variants[variant]:#x}, verus={verus_vals[vname]:#x}")
+
+total = len(checked_consts) + len(hv_status_map) + len(p0_call_map)
+if errors:
+    for e in errors:
+        print(f"error: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"HV46 constants & enum discriminants drift check OK ({total} matched)")
 PY
