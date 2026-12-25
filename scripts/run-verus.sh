@@ -10,6 +10,7 @@ VERUS_FILES=(
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
     "verify/verus/hv_pte_confinement.rs"
+    "verify/verus/hv_mmu_bounds.rs"
     "verify/verus/hv_context_quantum.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/snapfs_block_conservation.rs"
