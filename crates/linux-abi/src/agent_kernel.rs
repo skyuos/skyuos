@@ -1407,8 +1407,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
             if let Some(delivery) = self.try_deliver_pending_signal(tid) {
                 match delivery {
-                    SignalDelivery::Terminated { exit_outcome, .. }
-                    | SignalDelivery::Faulted { exit_outcome, .. } => {
+                    SignalDelivery::Terminated { exit_outcome, .. } => {
+                        self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
+                        steps += 1;
+                        continue;
+                    }
+                    SignalDelivery::Faulted { exit_outcome, .. } => {
+                        if tid == init_pid() {
+                            self.log_fatal_fault(
+                                0xfd,
+                                task.regs.rip,
+                                task.regs.rflags,
+                                None,
+                                task.regs.rsp,
+                            );
+                        }
                         self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
                         steps += 1;
                         continue;
@@ -1511,7 +1524,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
                 StepOutcome::Stopped(state) => match state {
                     TaskState::Exited(code) => self.handle_task_exit(tid, code, false),
-                    TaskState::Faulted { .. } => self.terminate_task_by_signal(tid, SIGSEGV),
+                    TaskState::Faulted {
+                        fault_addr,
+                        error_code,
+                    } => {
+                        if tid == init_pid() {
+                            self.log_fatal_fault(0xfe, fault_addr, error_code, None, task.regs.rip);
+                        }
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    }
                     TaskState::Blocked => {
                         if self.sched.current_id() == Some(tid) {
                             let _ = self.sched.block_current();
