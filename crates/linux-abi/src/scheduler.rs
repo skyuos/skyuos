@@ -532,7 +532,7 @@ impl Scheduler {
             let mut deadline = self
                 .earliest_sleep_deadline()
                 .map_or(quantum_deadline, |sleep_dl| sleep_dl.min(quantum_deadline));
-            if let Some(extra_dl) = self.extra_timer_deadline_ns {
+            if let Some(extra_dl) = self.extra_timer_deadline_ns.filter(|&e| e > now) {
                 deadline = deadline.min(extra_dl);
             }
             frame.arm_timer(deadline);
@@ -692,14 +692,14 @@ impl Scheduler {
         };
         if let Some(deadline) = next_idle_dl {
             if deadline <= now {
-                self.wake_expired(now);
-                return if self.runnable_count() > 0 {
-                    IdleResult::TaskRunnable
-                } else {
-                    IdleResult::Woken {
-                        events: EventMask::TIMER,
-                        woken_tasks: 0,
-                    }
+                let pending = frame.take_pending_events();
+                let woken_tasks = self.wake_expired(now);
+                if self.runnable_count() > 0 && pending.is_empty() {
+                    return IdleResult::TaskRunnable;
+                }
+                return IdleResult::Woken {
+                    events: EventMask::TIMER.union(pending),
+                    woken_tasks,
                 };
             }
             frame.arm_timer(deadline);

@@ -3314,7 +3314,7 @@ impl<T: NetTokenTransport> SocketStack<T> {
     /// Creates a [`SocketStack`] from an initialized interface, device, and socket table config.
     pub fn new(
         iface: L3Interface,
-        device: NetDevice<T>,
+        mut device: NetDevice<T>,
         config: SocketTableConfig,
     ) -> Result<Self, SocketError> {
         if device.ext_mtu() != config.ext_mtu
@@ -3324,6 +3324,8 @@ impl<T: NetTokenTransport> SocketStack<T> {
             return Err(SocketError::InvalidArgument);
         }
         let table = SmoltcpSocketTable::new(config)?;
+        // Pre-post free Rx buffers so incoming packets never drop with `NoBuffer` on bring-up.
+        let _ = device.fill_rx();
         Ok(Self {
             iface,
             device,
@@ -3339,7 +3341,26 @@ impl<T: NetTokenTransport> SocketStack<T> {
 
     /// Polls ingress/egress and reconciles socket readiness at `now_ns`.
     pub fn poll(&mut self, now_ns: u64) -> PollOutcome {
-        self.table.poll(&mut self.iface, &mut self.device, now_ns)
+        let _ = self.device.fill_rx();
+        let mut outcome = self.table.poll(&mut self.iface, &mut self.device, now_ns);
+        if self.device.take_rx_notify() {
+            outcome.rx_notify = true;
+        }
+        outcome
+    }
+
+    /// Pre-posts all free Rx buffers onto the underlying transport, returning `true` if a
+    /// `VIRTIO_NET` doorbell notify is required.
+    pub fn fill_rx(&mut self) -> bool {
+        let _ = self.device.fill_rx();
+        self.device.take_rx_notify()
+    }
+
+    /// Arms `avail.used_event` on both Rx and Tx rings and re-checks `used.idx` before halting.
+    ///
+    /// Returns `true` if work is already pending and the caller must poll again instead of halting.
+    pub fn recheck_before_halt(&self) -> bool {
+        self.device.recheck_before_halt().unwrap_or(false)
     }
 
     /// Borrows the underlying [`L3Interface`].

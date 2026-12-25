@@ -809,9 +809,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     /// Attaches a network socket stack (`SocketStack<T>` or mock) to this kernel.
     pub fn attach_net<S: SocketPollOps + 'static>(&mut self, stack: S) {
-        self.sockets = Some(SocketTable::new(BoxedSocketStack::new(stack)));
+        let mut table = SocketTable::new(BoxedSocketStack::new(stack));
+        let notify = table.fill_rx();
+        self.sockets = Some(table);
         self.net_poll_deadline_ns = None;
         self.sched.set_extra_timer_deadline(None);
+        if notify {
+            self.frame.dma_notify(EventMask::VIRTIO_NET.bits());
+        }
     }
 
     /// Borrows the attached [`SocketTable`], if guest networking is configured.
@@ -831,16 +836,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     /// Polls the attached network stack (if any), wakes blocked socket waiters and `epoll`
     /// watchers, updates the scheduler's external net timer deadline from
-    /// [`net_core::PollOutcome::next_poll_delay_ns`], and rings `EV_VIRTIO_NET` when RX/TX
-    /// descriptors need device notification.
+    /// [`net_core::PollOutcome::next_poll_delay_ns`] (floored at 1 ms to avoid busy-spins on a
+    /// full TX ring), and rings `EV_VIRTIO_NET` when RX/TX descriptors need device notification.
     pub fn poll_network(&mut self) -> Option<net_core::PollOutcome> {
+        const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
         let now_ns = self.frame.monotonic_ns();
         let outcome = {
             let sockets = self.sockets.as_mut()?;
             let outcome = sockets.poll_and_wake(now_ns, &mut self.sched, &mut self.epolls);
             let _ = self.epolls.flush_wakeups(&mut self.sched);
             let dl = if sockets.has_active_sockets() {
-                outcome.next_poll_delay_ns.map(|d| now_ns.saturating_add(d))
+                outcome
+                    .next_poll_delay_ns
+                    .map(|d| now_ns.saturating_add(d.max(MIN_NET_POLL_DELAY_NS)))
             } else {
                 None
             };
@@ -1364,6 +1372,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             let code = self.init_exit_code.unwrap_or(0);
                             self.publish_init_exit_once(code);
                             return Ok(code);
+                        }
+                        // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
+                        // `used.idx` after the SeqCst fence before halting so subsequent packets
+                        // always raise `EV_VIRTIO_NET`.
+                        if self
+                            .sockets
+                            .as_ref()
+                            .is_some_and(SocketTable::recheck_before_halt)
+                        {
+                            let _ = self.poll_network();
+                            steps += 1;
+                            continue;
                         }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
@@ -2380,6 +2400,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         total_cap = total_cap.saturating_add(l);
                     }
                 }
+                if total_cap == 0 {
+                    return Ok(Some(0));
+                }
                 let mut kbuf = vec![0u8; total_cap];
                 let res = {
                     let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
@@ -2465,6 +2488,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             |_, _| Ok(()),
                         )?;
                     }
+                }
+                if payload.is_empty() {
+                    return Ok(Some(0));
                 }
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
@@ -3729,12 +3755,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn poll_net<F: VerifiedFrame>(&mut self, frame: &mut F) {
+        const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
         let now_ns = frame.monotonic_ns();
         let outcome = if let Some(sockets) = self.sockets.as_deref_mut() {
             let outcome = sockets.poll_and_wake(now_ns, self.sched, self.epolls);
             let _ = self.epolls.flush_wakeups(self.sched);
             let dl = if sockets.has_active_sockets() {
-                outcome.next_poll_delay_ns.map(|d| now_ns.saturating_add(d))
+                outcome
+                    .next_poll_delay_ns
+                    .map(|d| now_ns.saturating_add(d.max(MIN_NET_POLL_DELAY_NS)))
             } else {
                 None
             };
@@ -4104,6 +4133,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                        if chunk == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
                         self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
                         let mut kbuf = vec![0u8; chunk];
                         let res = {
@@ -4434,6 +4466,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 total_cap = total_cap.saturating_add(l);
                             }
                         }
+                        if total_cap == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
                         let mut kbuf = vec![0u8; total_cap];
                         let res = {
                             let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
@@ -4593,6 +4628,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 &mut payload[start..],
                                 |_, _| Ok(()),
                             )?;
+                        }
+                        if payload.is_empty() {
+                            return Ok(SyscallOutcome::Return(0));
                         }
                         // P1-2: Poll BEFORE attempting/parking; never poll after parking.
                         self.poll_net(frame);

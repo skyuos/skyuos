@@ -2753,3 +2753,674 @@ fn p2_1_p2_2_p2_4_remove_waiter_shutdown_wake_and_accept_emfile() {
     assert_eq!(peer.ip, CLIENT_IP);
     server.close_fd(&mut s_fds, acc_fd).unwrap();
 }
+
+#[test]
+fn p1_1_p1_2_virtio_net_adapter_five_datagrams_across_idle_halts() {
+    use core::sync::atomic::{fence, Ordering};
+    use hv_abi::{
+        STATIC_DMA_ARENA_SIZE, VIRTIO_NET_RX_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET,
+        VRING_AVAIL_USED_EVENT_OFFSET, VRING_DESC_OFFSET, VRING_USED_IDX_OFFSET,
+        VRING_USED_RING_OFFSET,
+    };
+    use linux_abi::agent_socket_table_config;
+    use net_core::VirtioNetAdapter;
+    use std::sync::Mutex;
+    use virtio_guest::event_idx::need_event;
+    use virtio_guest::net::{VirtioNetDevice, REQUIRED_NET_FEATURES};
+
+    #[derive(Clone)]
+    struct SharedDma(Arc<Mutex<Vec<u8>>>);
+    impl UntypedSliceOps for SharedDma {
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), frame_api::FrameError> {
+            let g = self.0.lock().unwrap();
+            let end = off
+                .checked_add(dst.len())
+                .ok_or(frame_api::FrameError::OutOfBounds)?;
+            if end > g.len() {
+                return Err(frame_api::FrameError::OutOfBounds);
+            }
+            dst.copy_from_slice(&g[off..end]);
+            Ok(())
+        }
+        fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), frame_api::FrameError> {
+            let mut g = self.0.lock().unwrap();
+            let end = off
+                .checked_add(src.len())
+                .ok_or(frame_api::FrameError::OutOfBounds)?;
+            if end > g.len() {
+                return Err(frame_api::FrameError::OutOfBounds);
+            }
+            g[off..end].copy_from_slice(src);
+            Ok(())
+        }
+        fn load_u16_acquire(&self, off: usize) -> Result<u16, frame_api::FrameError> {
+            let mut b = [0u8; 2];
+            self.read_bytes(off, &mut b)?;
+            Ok(u16::from_le_bytes(b))
+        }
+        fn store_u16_release(&self, off: usize, val: u16) -> Result<(), frame_api::FrameError> {
+            self.write_bytes(off, &val.to_le_bytes())
+        }
+        fn load_u32_acquire(&self, off: usize) -> Result<u32, frame_api::FrameError> {
+            let mut b = [0u8; 4];
+            self.read_bytes(off, &mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn store_u32_release(&self, off: usize, val: u32) -> Result<(), frame_api::FrameError> {
+            self.write_bytes(off, &val.to_le_bytes())
+        }
+        fn fence_seq_cst(&self) {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Builds a valid Hop-1 IPv4 + UDP L3 frame (no Ethernet header).
+    fn build_ipv4_udp(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let ip_len = 20u16 + udp_len;
+        let mut pkt = vec![0u8; ip_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        // IPv4 header checksum
+        let mut sum = 0u32;
+        for chunk in pkt[0..20].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        pkt[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        // UDP header (checksum 0 = omitted per RFC 768)
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        pkt
+    }
+
+    /// Minimal faithful Partition-0 RX ring producer enforcing `EVENT_IDX` (`avail.used_event`).
+    struct EventIdxRxHost {
+        dma: SharedDma,
+        base: usize,
+        next_avail: u16,
+        used_idx: u16,
+        irqs_raised: usize,
+    }
+    impl EventIdxRxHost {
+        fn new(dma: SharedDma) -> Self {
+            Self {
+                dma,
+                base: VIRTIO_NET_RX_RING.offset,
+                next_avail: 0,
+                used_idx: 0,
+                irqs_raised: 0,
+            }
+        }
+        /// Pops one guest-posted RX descriptor, writes `hdr + l3_pkt`, publishes `used.idx`,
+        /// and returns `true` iff `avail.used_event` requests `EV_VIRTIO_NET`!
+        fn deliver_rx(&mut self, l3_pkt: &[u8]) -> bool {
+            let avail_idx = self
+                .dma
+                .load_u16_acquire(self.base + VRING_AVAIL_IDX_OFFSET)
+                .unwrap();
+            assert_ne!(
+                avail_idx, self.next_avail,
+                "RX ring empty (fill_rx was not called!)"
+            );
+            let ring_slot = (self.next_avail % 256) as usize;
+            let head = self
+                .dma
+                .load_u16_acquire(self.base + VRING_AVAIL_RING_OFFSET + ring_slot * 2)
+                .unwrap();
+            let desc_off = self.base + VRING_DESC_OFFSET + (head as usize) * 16;
+            let buf_addr = u64::from(self.dma.load_u32_acquire(desc_off).unwrap())
+                | (u64::from(self.dma.load_u32_acquire(desc_off + 4).unwrap()) << 32);
+            let buf_len = self.dma.load_u32_acquire(desc_off + 8).unwrap() as usize;
+            let hdr = VirtioNetHdr::plain().encode();
+            let total = hdr.len() + l3_pkt.len();
+            assert!(total <= buf_len);
+            self.dma.write_bytes(buf_addr as usize, &hdr).unwrap();
+            self.dma
+                .write_bytes((buf_addr as usize) + hdr.len(), l3_pkt)
+                .unwrap();
+            let used_slot = (self.used_idx % 256) as usize;
+            let used_elem_off = self.base + VRING_USED_RING_OFFSET + used_slot * 8;
+            self.dma
+                .store_u32_release(used_elem_off, u32::from(head))
+                .unwrap();
+            self.dma
+                .store_u32_release(used_elem_off + 4, total as u32)
+                .unwrap();
+            let old_used = self.used_idx;
+            let new_used = old_used.wrapping_add(1);
+            self.used_idx = new_used;
+            self.next_avail = self.next_avail.wrapping_add(1);
+            self.dma.fence_seq_cst();
+            self.dma
+                .store_u16_release(self.base + VRING_USED_IDX_OFFSET, new_used)
+                .unwrap();
+            self.dma.fence_seq_cst();
+            let used_event = self
+                .dma
+                .load_u16_acquire(self.base + VRING_AVAIL_USED_EVENT_OFFSET)
+                .unwrap();
+            let notify = need_event(used_event, new_used, old_used);
+            if notify {
+                self.irqs_raised += 1;
+            }
+            notify
+        }
+    }
+
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let shared_dma = SharedDma(Arc::new(Mutex::new(vec![0u8; STATIC_DMA_ARENA_SIZE])));
+    let net_dev = VirtioNetDevice::init_default(REQUIRED_NET_FEATURES, &shared_dma).unwrap();
+    let adapter = VirtioNetAdapter::new(net_dev, shared_dma.clone());
+    let l3_cfg = L3Config::new(CLIENT_IP, 30, SERVER_IP, EXT_MTU, EXT_MSS, 0x9999).unwrap();
+    let mut device = NetDevice::try_new(adapter, EXT_MTU, EXT_MSS).unwrap();
+    let iface = L3Interface::new(l3_cfg, &mut device, instant_from_nanos(0)).unwrap();
+    // Deliberately do NOT call fill_rx() manually: SocketStack::new + attach_net MUST do it!
+    let client_stack = SocketStack::new(iface, device, agent_socket_table_config(&l3_cfg)).unwrap();
+
+    let messages: [&[u8]; 5] = [b"dgram-1", b"dgram-2", b"dgram-3", b"dgram-4", b"dgram-5"];
+    let host = EventIdxRxHost::new(shared_dma);
+    let cli_addr = SocketAddrV4::new(CLIENT_IP, 48000);
+
+    struct VirtioHaltingFrame {
+        inner: TestFrame,
+        host: EventIdxRxHost,
+        next_msg: usize,
+        msgs: [&'static [u8]; 5],
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    }
+    impl VerifiedFrame for VirtioHaltingFrame {
+        type UserSpace = ScriptedUserSpace;
+        type DmaRegion = frame_mock::MockDmaRegion;
+        fn boot_info(&self) -> &BootInfo {
+            self.inner.boot_info()
+        }
+        fn user_space(&self) -> &Self::UserSpace {
+            self.inner.user_space()
+        }
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            self.inner.user_space_mut()
+        }
+        fn dma_region(&self) -> &Self::DmaRegion {
+            self.inner.dma_region()
+        }
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            self.inner.dma_region_mut()
+        }
+        fn take_pending_events(&mut self) -> EventMask {
+            self.inner.take_pending_events()
+        }
+        fn set_events_masked(&mut self, masked: bool) {
+            self.inner.set_events_masked(masked);
+        }
+        fn dma_notify(&mut self, mask: u32) {
+            self.inner.dma_notify(mask);
+        }
+        fn arm_timer(&mut self, dl: u64) {
+            self.inner.arm_timer(dl);
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+        fn wall_clock_ns(&self) -> u64 {
+            self.inner.wall_clock_ns()
+        }
+        fn halt_until_event(&mut self) {
+            self.inner.step += 1;
+            if self.next_msg < self.msgs.len() {
+                let pkt = build_ipv4_udp(
+                    SERVER_IP,
+                    5000,
+                    self.dst_ip,
+                    self.dst_port,
+                    self.msgs[self.next_msg],
+                );
+                self.next_msg += 1;
+                if self.host.deliver_rx(&pkt) {
+                    self.inner.pending_events.insert(EventMask::VIRTIO_NET);
+                }
+            }
+        }
+        fn ack_snapshot_commit(
+            &mut self,
+            ack: &hv_abi::SnapAck,
+        ) -> Result<(), frame_api::FrameError> {
+            self.inner.ack_snapshot_commit(ack)
+        }
+    }
+
+    let scratch = 0x50_0000u64;
+    let step_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let udp_fd = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let udp_fd_c = udp_fd.clone();
+    let step_c = step_ctr.clone();
+    let recv_c = received.clone();
+
+    let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
+        let step = step_c.fetch_add(1, Ordering::SeqCst);
+        match step {
+            0 => syscall_exit(9, scratch, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
+            1 => syscall_exit(
+                SYS_SOCKET,
+                AF_INET as u64,
+                SOCK_DGRAM as u64,
+                0,
+                0,
+                0,
+                0,
+                regs,
+            ),
+            2 => {
+                let fd = regs.rax as i32;
+                udp_fd_c.store(fd, Ordering::SeqCst);
+                let sa = SockAddrIn::from_v4(cli_addr).to_bytes();
+                mem.copy_to_user(asid, scratch, &sa).unwrap();
+                syscall_exit(
+                    SYS_BIND,
+                    fd as u64,
+                    scratch,
+                    SOCKADDR_IN_SIZE as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            3..=7 => {
+                if step >= 4 {
+                    let n = regs.rax as usize;
+                    let mut buf = vec![0u8; n];
+                    mem.copy_from_user(asid, scratch + 128, &mut buf).unwrap();
+                    recv_c.lock().unwrap().push(buf);
+                }
+                let fd = udp_fd_c.load(Ordering::SeqCst);
+                syscall_exit(SYS_RECVFROM, fd as u64, scratch + 128, 64, 0, 0, 0, regs)
+            }
+            8 => {
+                let n = regs.rax as usize;
+                let mut buf = vec![0u8; n];
+                mem.copy_from_user(asid, scratch + 128, &mut buf).unwrap();
+                recv_c.lock().unwrap().push(buf);
+                let fd = udp_fd_c.load(Ordering::SeqCst);
+                syscall_exit(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0, regs)
+            }
+            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+        }
+    });
+
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let frame = VirtioHaltingFrame {
+        inner: TestFrame {
+            us: ScriptedUserSpace { inner: mock_us, cb },
+            dma: mock_dma,
+            boot_info: bi,
+            step: 0,
+            pending_events: EventMask::EMPTY,
+            dma_notifies: Vec::new(),
+        },
+        host,
+        next_msg: 0,
+        msgs: messages,
+        dst_ip: cli_addr.ip,
+        dst_port: cli_addr.port,
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(200),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(21)).unwrap();
+    kernel.attach_net(client_stack);
+    assert_eq!(kernel.run().unwrap(), 0);
+    let got = received.lock().unwrap();
+    assert_eq!(
+        got.len(),
+        5,
+        "all 5 datagrams must arrive across idle halts"
+    );
+    for (i, m) in messages.iter().enumerate() {
+        assert_eq!(&got[i], m);
+    }
+    assert_eq!(
+        kernel.frame().host.irqs_raised,
+        5,
+        "avail.used_event must be re-armed before every halt so all 5 datagrams raise EV_VIRTIO_NET"
+    );
+}
+
+#[test]
+fn p2_1_zero_delay_net_poll_floors_deadline_and_idle_step_drains_events() {
+    use linux_abi::scheduler::IdleResult;
+    use net_core::{
+        PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketError, SocketHandleId, SocketOps,
+        SocketReadiness,
+    };
+
+    struct ZeroDelayOps;
+    impl SocketOps for ZeroDelayOps {
+        fn socket(&mut self, _: i32, _: i32, _: i32) -> Result<SocketHandleId, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn bind(&mut self, _: SocketHandleId, _: SocketAddrV4) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn listen(&mut self, _: SocketHandleId, _: usize) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn accept(
+            &mut self,
+            _: SocketHandleId,
+        ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn connect(&mut self, _: SocketHandleId, _: SocketAddrV4) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn send(
+            &mut self,
+            _: SocketHandleId,
+            _: &[u8],
+            _: SendFlags,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn sendto(
+            &mut self,
+            _: SocketHandleId,
+            _: &[u8],
+            _: SendFlags,
+            _: Option<SocketAddrV4>,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn recv(
+            &mut self,
+            _: SocketHandleId,
+            _: &mut [u8],
+            _: RecvFlags,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn recvfrom(
+            &mut self,
+            _: SocketHandleId,
+            _: &mut [u8],
+            _: RecvFlags,
+        ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn shutdown(&mut self, _: SocketHandleId, _: ShutdownHow) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn close(&mut self, _: SocketHandleId) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getsockname(&self, _: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getpeername(&self, _: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getsockopt(
+            &mut self,
+            _: SocketHandleId,
+            _: SocketOption,
+        ) -> Result<SocketOptionValue, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn setsockopt(
+            &mut self,
+            _: SocketHandleId,
+            _: SocketOption,
+            _: SocketOptionValue,
+        ) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn poll_readiness(&self, _: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn max_udp_payload_len(&self) -> usize {
+            1400
+        }
+    }
+    impl linux_abi::SocketPollOps for ZeroDelayOps {
+        fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+            PollOutcome {
+                next_poll_delay_ns: Some(0),
+                ..PollOutcome::default()
+            }
+        }
+        fn open_socket_count(&self) -> usize {
+            1
+        }
+        fn pending_close_count(&self) -> usize {
+            0
+        }
+    }
+
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let frame = TestFrame {
+        us: ScriptedUserSpace {
+            inner: mock_us,
+            cb: Box::new(|_, regs, _| syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)),
+        },
+        dma: mock_dma,
+        boot_info: bi,
+        step: 5,
+        pending_events: EventMask::EMPTY,
+        dma_notifies: Vec::new(),
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(200),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(22)).unwrap();
+    kernel.attach_net(ZeroDelayOps);
+    let now = kernel.frame().monotonic_ns();
+    let _ = kernel.poll_network();
+    assert_eq!(
+        kernel.net_poll_deadline_ns(),
+        Some(now + 1_000_000),
+        "delay 0 must be floored to >= 1 ms"
+    );
+
+    // idle_step with an already-expired extra deadline must drain pending events.
+    let mut sched = Scheduler::default();
+    sched.set_extra_timer_deadline(Some(0));
+    let mut mock = make_mock_frame();
+    mock.inject_events(EventMask::SNAP_DOORBELL);
+    match sched.idle_step(&mut mock) {
+        IdleResult::Woken { events, .. } => {
+            assert!(events.contains(EventMask::TIMER));
+            assert!(events.contains(EventMask::SNAP_DOORBELL));
+        }
+        other => panic!("expected Woken with TIMER|SNAP_DOORBELL, got {other:?}"),
+    }
+}
+
+#[test]
+fn p2_2_zero_length_read_readv_writev_preserve_queue_and_send_nothing() {
+    use linux_abi::syscall::{SYS_READ, SYS_READV, SYS_WRITEV};
+
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let (client_transport, server_transport) = FramePipe::new_pair();
+    let client_stack = build_stack(CLIENT_IP, SERVER_IP, 0x5151, client_transport);
+    let server_stack = build_stack(SERVER_IP, CLIENT_IP, 0x6161, server_transport);
+    let server_table = Rc::new(RefCell::new(SocketTable::new(server_stack)));
+    let mut s_fds = FDTable::default();
+    let s_udp = server_table
+        .borrow_mut()
+        .sys_socket(&mut s_fds, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)
+        .unwrap();
+    let srv_addr = SocketAddrV4::new(SERVER_IP, 6677);
+    let cli_addr = SocketAddrV4::new(CLIENT_IP, 46677);
+    server_table
+        .borrow_mut()
+        .sys_bind(&s_fds, s_udp, srv_addr)
+        .unwrap();
+
+    let server_c = server_table.clone();
+    let scratch = 0x50_0000u64;
+    let step_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let udp_fd = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let udp_fd_c = udp_fd.clone();
+    let step_c = step_ctr.clone();
+
+    let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
+        let step = step_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match step {
+            0 => syscall_exit(9, scratch, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
+            1 => syscall_exit(
+                SYS_SOCKET,
+                AF_INET as u64,
+                (SOCK_DGRAM | SOCK_NONBLOCK) as u64,
+                0,
+                0,
+                0,
+                0,
+                regs,
+            ),
+            2 => {
+                let fd = regs.rax as i32;
+                udp_fd_c.store(fd, std::sync::atomic::Ordering::SeqCst);
+                let sa = SockAddrIn::from_v4(cli_addr).to_bytes();
+                mem.copy_to_user(asid, scratch, &sa).unwrap();
+                syscall_exit(
+                    SYS_BIND,
+                    fd as u64,
+                    scratch,
+                    SOCKADDR_IN_SIZE as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            3 => {
+                assert_eq!(regs.rax, 0);
+                // Now that the client UDP socket is bound, queue "keep-me" for it.
+                {
+                    let mut srv = server_c.borrow_mut();
+                    let mut ps = Scheduler::default();
+                    let mut pep = EpollTable::new();
+                    srv.sys_sendto_for_task(&s_fds, s_udp, b"keep-me", 0, Some(cli_addr), None)
+                        .unwrap();
+                    for t in 1..=4u64 {
+                        let _ = srv.poll_and_wake(t * 1_000_000, &mut ps, &mut pep);
+                    }
+                }
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                let sa = SockAddrIn::from_v4(srv_addr).to_bytes();
+                mem.copy_to_user(asid, scratch + 32, &sa).unwrap();
+                syscall_exit(
+                    linux_abi::syscall::SYS_CONNECT,
+                    fd as u64,
+                    scratch + 32,
+                    SOCKADDR_IN_SIZE as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            // Zero-length read(fd, buf, 0) -> 0 without consuming "keep-me".
+            4 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_READ, fd as u64, scratch + 64, 0, 0, 0, 0, regs)
+            }
+            // Zero-length readv([0, 0]) -> 0 without consuming "keep-me".
+            5 => {
+                assert_eq!(regs.rax, 0);
+                let zero_iov = [0u8; 32];
+                mem.copy_to_user(asid, scratch + 128, &zero_iov).unwrap();
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_READV, fd as u64, scratch + 128, 2, 0, 0, 0, regs)
+            }
+            // Zero-length writev(iovcnt=0) -> 0 without sending an empty datagram.
+            6 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_WRITEV, fd as u64, scratch + 128, 0, 0, 0, 0, regs)
+            }
+            // Zero-length writev([0, 0]) -> 0 without sending an empty datagram.
+            7 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_WRITEV, fd as u64, scratch + 128, 2, 0, 0, 0, regs)
+            }
+            // Verify "keep-me" is still queued AND peer received zero datagrams.
+            8 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_RECVFROM, fd as u64, scratch + 256, 32, 0, 0, 0, regs)
+            }
+            9 => {
+                assert_eq!(regs.rax, 7);
+                let mut got = [0u8; 7];
+                mem.copy_from_user(asid, scratch + 256, &mut got).unwrap();
+                assert_eq!(&got, b"keep-me");
+                let mut srv = server_c.borrow_mut();
+                let mut ps = Scheduler::default();
+                let mut pep = EpollTable::new();
+                for t in 5..=8u64 {
+                    let _ = srv.poll_and_wake(t * 1_000_000, &mut ps, &mut pep);
+                }
+                let mut rx = [0u8; 16];
+                assert_eq!(
+                    srv.sys_recvfrom_for_task(&s_fds, s_udp, &mut rx, 0, None),
+                    Err(Errno::EAGAIN),
+                    "zero-length writev must NOT send empty datagram"
+                );
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0, regs)
+            }
+            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+        }
+    });
+
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let frame = TestFrame {
+        us: ScriptedUserSpace { inner: mock_us, cb },
+        dma: mock_dma,
+        boot_info: bi,
+        step: 0,
+        pending_events: EventMask::EMPTY,
+        dma_notifies: Vec::new(),
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(200),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(23)).unwrap();
+    kernel.attach_net(client_stack);
+    assert_eq!(kernel.run().unwrap(), 0);
+}

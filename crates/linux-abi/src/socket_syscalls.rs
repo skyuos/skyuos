@@ -111,6 +111,19 @@ pub trait SocketPollOps: SocketOps {
 
     /// Returns the number of sockets currently waiting in pending-close teardown.
     fn pending_close_count(&self) -> usize;
+
+    /// Pre-posts all free Rx buffers onto the transport, returning `true` if `EV_VIRTIO_NET`
+    /// notification is required.
+    fn fill_rx(&mut self) -> bool {
+        false
+    }
+
+    /// Arms `avail.used_event` on both Rx and Tx rings and re-checks `used.idx` before halting.
+    ///
+    /// Returns `true` if work is already pending and the caller must poll again instead of halting.
+    fn recheck_before_halt(&self) -> bool {
+        false
+    }
 }
 
 impl<T: NetTokenTransport> SocketPollOps for SocketStack<T> {
@@ -124,6 +137,14 @@ impl<T: NetTokenTransport> SocketPollOps for SocketStack<T> {
 
     fn pending_close_count(&self) -> usize {
         self.table().pending_close_count()
+    }
+
+    fn fill_rx(&mut self) -> bool {
+        SocketStack::fill_rx(self)
+    }
+
+    fn recheck_before_halt(&self) -> bool {
+        SocketStack::recheck_before_halt(self)
     }
 }
 
@@ -256,6 +277,14 @@ impl SocketPollOps for BoxedSocketStack {
 
     fn pending_close_count(&self) -> usize {
         self.0.pending_close_count()
+    }
+
+    fn fill_rx(&mut self) -> bool {
+        self.0.fill_rx()
+    }
+
+    fn recheck_before_halt(&self) -> bool {
+        self.0.recheck_before_halt()
     }
 }
 
@@ -1190,6 +1219,19 @@ impl<S: SocketPollOps> SocketTable<S> {
         !self.entries.is_empty()
             || self.ops.open_socket_count() > 0
             || self.ops.pending_close_count() > 0
+    }
+
+    /// Pre-posts all free Rx buffers on the underlying transport, returning `true` if an
+    /// `EV_VIRTIO_NET` doorbell notify should be rung.
+    pub fn fill_rx(&mut self) -> bool {
+        self.ops.fill_rx()
+    }
+
+    /// Arms `avail.used_event` on both Rx and Tx rings and re-checks `used.idx` before halting.
+    ///
+    /// Returns `true` if work is already pending and the caller must poll again instead of halting.
+    pub fn recheck_before_halt(&self) -> bool {
+        self.ops.recheck_before_halt()
     }
 }
 
