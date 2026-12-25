@@ -103,7 +103,28 @@ Shared implementation notes for Milestone M7 (*Verified and measured*). Each tas
 
 ## FS43
 
-_Pending._
+- Branch: `gemini/FS43-proof-send-recv` (mirrored from `snapfs-core` at commit `d696299`; merged with `origin/main` `359f2ea` before opening PR)
+- Scope:
+  - `verify/verus/snapfs_send_recv.rs`: Standalone model-level Verus proof (**111 verified, 0 errors**, 0 Z3 `WARNING:` lines, zero `assume`/`admit`/`external_body`/`external_fn`/`external_type`/`external_code`/`axiom`/`unsafe`). **Duplicates** (does not import or extend) shared constants (`BLKPTRS_PER_INDIRECT = 64`, `MAX_NLEVELS = 5`, `HOLE_BLOCK = 0`, `BlockId`/`Txg` aliases) from `verify/verus/snapfs_pool_model.rs`.
+    - Mirrors `crates/snapfs-core/src/{types.rs,blkptr.rs,dnode.rs,objset.rs,cow.rs,stream.rs,send.rs,send_inc.rs,recv.rs}` and `docs/skyuos-design.md` §6.1, §6.3, §9 at commit `d696299`: `BLOCK_SIZE = 4096`, `BLKPTRS_PER_INDIRECT = 64`, `DNODES_PER_BLOCK = 16`, `MAX_NLEVELS = 5`, `MAX_WRITE_BLOCK_COUNT = 16_777_216`, `MAX_OBJECT_COUNT = 268_435_456`, `META_DNODE_ID = 0`, `STREAM_VERSION = 1`, `RECORD_TAG_{OBJECT,FREE_OBJECTS,WRITE,FREE,END}`.
+    - **Canonical tree height (`cow.rs::canonical_nlevels`, `dnode.rs::max_blocks_for_nlevels`):** `canonical_nlevels_of(blocks)` from highest non-hole block index (plus `canonical_meta_nlevels` for the meta-dnode), proving bounds, minimality, uniqueness (no sparse-height divergence), exact boundary values (`∅/0 -> 1`, `1..=63 -> 2`, `64..=4095 -> 3`, `4096..=262143 -> 4`, `262144..=16777215 -> 5`), monotonicity, and `theorem_canonical_height_invariant` across every reachable state.
+    - **State machine & inductive closure:** Single `enum Step` (13 variants covering sender create/write/punch/truncate/setattr/delete/snapshot, `SendFull`, `SendIncremental`, `SendRejectNonAncestor`, `RecvAccept`, `RecvRejectHostile`, `RecvResetEmpty`), `next(s, step, s')`, `reachable_in`/`reachable`, `SystemState::wf()`, composed `lemma_next_preserves_wf`, and `theorem_reachable_wf`.
+    - **Ancestry & birth-TXG soundness (`A ⪯ B`):** `cow_lineage_sound` (reflexive and transitive via `lemma_cow_lineage_sound_trans`) and inductive `is_ancestor_in`/`is_ancestor` (`lemma_ancestor_implies_cow_sound`).
+    - **Full & incremental exactness:** `theorem_full_send_recv_exact` (`L(recv(R, send_full(B))) == L(B)`) and `theorem_incremental_send_recv_exact` (`L(recv(R, send_incremental(A, B))) == L(B)` whenever `L(R) == L(A)`, `recv_base == Some(A)`, and `A ⪯ B`), both preserving canonical height and independent of receiver-local `txg` and physical root placement (`phys_root_tag`). Handles `replace`, `FreeObjects`, `Write`, `Free`, `size` truncation, and §6.3 `nlevels`-span pruning (no `Free` needed for blocks collapsed beyond `64^(nlevels - 1)`).
+    - **Hostile / error rejections (`theorem_hostile_rejection_atomic`):** Bad header/version, base manifest/digest mismatch, non-ancestor base, corrupted chunk MAC, reordered/missing/duplicated sequence numbers, truncated stream (missing `End`), record-count mismatch, forged `target_root_logical`, and invalid/non-canonical `nlevels` are strictly rejected leaving `recv_live`, `recv_txg`, and `recv_base` untouched.
+    - **6 constructive `reachable(s)` non-vacuity witnesses** (returning concrete witness states/tuples from `init()`): `witness_full_send_recv`, `witness_inc_send_recv_overwrite_punch_truncate`, `witness_height_collapse_no_free_counterexample` (exact §6.3 `size = 262144`, block `10` punched with zero `Free`/`Write` records), `witness_ancestor_mismatch_and_non_ancestor_rejected` (incl. §6.3 `A@110` vs `B@120` fork counterexample `!cow_lineage_sound`), `witness_corrupted_reordered_truncated_noncanonical_rejected`, and `witness_canonical_height_transition` (`1 -> 2 -> 3 -> 4 -> 5 -> 1`).
+  - `scripts/run-verus.sh` (+1 line) and `docs/verification.md` (+1 line): registered `verify/verus/snapfs_send_recv.rs`. Zero `Cargo.toml`/`Cargo.lock`/crate edits.
+- **Explicit scope limits:**
+  - Model-level correspondence to `crates/snapfs-core` by inspection at commit `d696299` (no Rust `exec`-code extraction or Kani cross-check).
+  - Symbolic `LogicalDigest` (`Of(l)` vs `Forged(n)`) and `mac_ok` flag without axioms; real 128-bit `BLAKE3` collision resistance is assumed outside the proof.
+  - `StreamChunk { seq, record, mac_ok }` models a framed transport envelope *above* `snapfs-core/src/stream.rs` (whose wire records omit per-record checksums/sequence numbers and rely on `target_root_logical` plus external `CK05` packfile AEAD sealing).
+  - Coalesced multi-block `FREE`/`FREEOBJECTS` runs, byte-level LE encoding/decoding, and ascending `ObjectId` ordering are abstracted (`DeltaPlan` supplies explicit duplicate-free covering lists).
+  - `BlockData` is an opaque `nat` (`0` = all-zero hole sentinel); directory/symlink payload syntax, partial-block tail zeroing on truncate, on-disk `PoolAllocator` invariants (`FS40`/`FS41`), crash durability barriers (`FS42`), `ReleaseTracker`/send-hold revocation, and I/O-error volume poisoning (`VolumeState::Failed`) are outside scope.
+- **Verification (`Verus 0.2026.12.13.c2ee748`):**
+  - `python3 scripts/check-unsafe.py`: OK (11 safe crates checked, 4 allowlisted, 100 `.rs` files scanned)
+  - `cargo fmt --all -- --check`: OK
+  - `./scripts/run-verus.sh`: exit `0`, all 9 files passed (`smoke.rs` 1/0, `hv_disjointness.rs` 72/0, `hv_pte_confinement.rs` 172/0, `snapfs_pool_model.rs` 68/0, `snapfs_block_conservation.rs` 79/0 with 18 pre-existing Z3 warnings on `main`, **`snapfs_send_recv.rs` 111/0 with 0 Z3 warnings**, `virtio_ring_progress.rs` 100/0, `ostd_hv_frame.rs` 88/0, `io_dual_check_flush.rs` 60/0).
+
 
 ## VG40
 
