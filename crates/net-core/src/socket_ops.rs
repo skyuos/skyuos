@@ -914,6 +914,7 @@ enum SocketProtocolState {
         was_connected: bool,
         peer_closed: bool,
         reset_detected: bool,
+        timeout_armed: bool,
         last_activity_ns: u64,
         last_send_queue: usize,
         last_recv_queue: usize,
@@ -1071,7 +1072,7 @@ impl SmoltcpSocketTable {
         let now = instant_from_nanos(now_ns);
         let poll_res = iface.poll(now, device, &mut self.sockets);
         let socket_state_changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
-        let next_poll_delay_ns = iface
+        let mut next_poll_delay_ns = iface
             .poll_delay(now, &self.sockets)
             .map(|d| d.total_micros().saturating_mul(1_000));
         let rx_notify = device.take_rx_notify();
@@ -1079,6 +1080,36 @@ impl SmoltcpSocketTable {
 
         self.reclaim_pending_close(now_ns);
         let readiness_changes = self.sync_all_state();
+
+        // Fold table-managed progress, handshake, and pending_close deadlines into next_poll_delay_ns.
+        let mut fold_delay = |deadline_ns: u64| {
+            let rem = deadline_ns.saturating_sub(now_ns);
+            next_poll_delay_ns = Some(next_poll_delay_ns.map_or(rem, |cur| cur.min(rem)));
+        };
+        for p in &self.pending_close {
+            fold_delay(p.deadline_ns);
+        }
+        for entry in self.slots.iter().flatten() {
+            match &entry.proto {
+                SocketProtocolState::Tcp {
+                    role: TcpRole::Active { .. },
+                    timeout_armed: true,
+                    last_activity_ns,
+                    ..
+                } => fold_delay(last_activity_ns.saturating_add(entry.options.tcp_timeout_ns)),
+                SocketProtocolState::Tcp {
+                    role: TcpRole::Listening { slots, .. },
+                    ..
+                } => {
+                    for s in slots {
+                        if let Some(since) = s.syn_received_at_ns {
+                            fold_delay(since.saturating_add(self.config.tcp_handshake_timeout_ns));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         PollOutcome {
             socket_state_changed,
@@ -1186,6 +1217,7 @@ impl SmoltcpSocketTable {
                 was_connected: false,
                 peer_closed: false,
                 reset_detected: false,
+                timeout_armed: false,
                 last_activity_ns: self.last_now_ns,
                 last_send_queue: 0,
                 last_recv_queue: 0,
@@ -1445,6 +1477,7 @@ impl SmoltcpSocketTable {
                 was_connected: false,
                 peer_closed: false,
                 reset_detected: false,
+                timeout_armed: false,
                 last_activity_ns: self.last_now_ns,
                 last_send_queue: 0,
                 last_recv_queue: 0,
@@ -1555,6 +1588,7 @@ impl SmoltcpSocketTable {
                     was_connected: true,
                     peer_closed,
                     reset_detected: false,
+                    timeout_armed: false,
                     last_activity_ns: self.last_now_ns,
                     last_send_queue: 0,
                     last_recv_queue: 0,
@@ -1709,6 +1743,7 @@ impl SmoltcpSocketTable {
                 local_addr,
                 last_peer,
                 reset_detected,
+                timeout_armed,
                 last_activity_ns,
                 last_send_queue,
                 last_recv_queue,
@@ -1721,6 +1756,7 @@ impl SmoltcpSocketTable {
                 *local_addr = Some(local_ep);
                 *last_peer = Some(addr);
                 *reset_detected = false;
+                *timeout_armed = true;
                 *last_activity_ns = now_ns;
                 *last_send_queue = 0;
                 *last_recv_queue = 0;
@@ -1857,17 +1893,34 @@ impl SmoltcpSocketTable {
         if !sock.can_send() {
             return Err(SocketError::WouldBlock);
         }
-        match sock.send_slice(data) {
-            Ok(0) => Err(SocketError::WouldBlock),
-            Ok(n) => Ok(n),
+        let sent = match sock.send_slice(data) {
+            Ok(0) => return Err(SocketError::WouldBlock),
+            Ok(n) => n,
             Err(tcp::SendError::InvalidState) => {
-                if reset_detected {
+                return if reset_detected {
                     Err(SocketError::ConnectionReset)
                 } else {
                     Err(SocketError::BrokenPipe)
-                }
+                };
+            }
+        };
+        let now_ns = self.last_now_ns;
+        if let Some(SocketEntry {
+            proto:
+                SocketProtocolState::Tcp {
+                    timeout_armed,
+                    last_activity_ns,
+                    ..
+                },
+            ..
+        }) = self.slots[slot_idx].as_mut()
+        {
+            if !*timeout_armed {
+                *timeout_armed = true;
+                *last_activity_ns = now_ns;
             }
         }
+        Ok(sent)
     }
 
     fn send_udp(
@@ -2723,20 +2776,25 @@ impl SmoltcpSocketTable {
                     was_connected,
                     peer_closed,
                     reset_detected,
+                    timeout_armed,
                     last_activity_ns,
                     last_send_queue,
                     last_recv_queue,
                     last_peer,
                     ..
                 } => {
-                    let sock = self.sockets.get::<tcp::Socket<'_>>(*handle);
-                    let st = sock.state();
-                    let cur_send_q = sock.send_queue();
-                    let cur_recv_q = sock.recv_queue();
-                    if let Some(ep) = sock
-                        .remote_endpoint()
-                        .and_then(SocketAddrV4::from_ip_endpoint)
-                    {
+                    let (st, cur_send_q, cur_recv_q, remote_ep, tuple_cleared) = {
+                        let sock = self.sockets.get::<tcp::Socket<'_>>(*handle);
+                        let ep = sock.remote_endpoint();
+                        (
+                            sock.state(),
+                            sock.send_queue(),
+                            sock.recv_queue(),
+                            ep.and_then(SocketAddrV4::from_ip_endpoint),
+                            ep.is_none(),
+                        )
+                    };
+                    if let Some(ep) = remote_ep {
                         *last_peer = Some(ep);
                     }
                     if matches!(
@@ -2762,10 +2820,10 @@ impl SmoltcpSocketTable {
                     }
 
                     if st == tcp::State::Closed && *last_state != tcp::State::Closed {
-                        let tuple_cleared = sock.remote_endpoint().is_none();
                         let timed_out = !tuple_cleared
-                            || now_ns.saturating_sub(*last_activity_ns)
-                                >= entry.options.tcp_timeout_ns;
+                            || (*timeout_armed
+                                && now_ns.saturating_sub(*last_activity_ns)
+                                    >= entry.options.tcp_timeout_ns);
                         if !*was_connected && (*connecting || *last_state == tcp::State::SynSent) {
                             let err = if timed_out {
                                 SocketError::TimedOut
@@ -2791,15 +2849,46 @@ impl SmoltcpSocketTable {
                             *reset_detected = true;
                             entry.pending_error = Some(err);
                         }
-                    } else if (st != *last_state && st != tcp::State::Closed)
+                        *timeout_armed = false;
+                        *last_state = st;
+                    } else if st == tcp::State::Closed {
+                        *timeout_armed = false;
+                        *last_state = st;
+                    } else if !needs_tcp_progress_timeout(st, cur_send_q) {
+                        *timeout_armed = false;
+                        *last_activity_ns = now_ns;
+                        *last_send_queue = cur_send_q;
+                        *last_recv_queue = cur_recv_q;
+                        *last_state = st;
+                    } else if !*timeout_armed {
+                        *timeout_armed = true;
+                        *last_activity_ns = now_ns;
+                        *last_send_queue = cur_send_q;
+                        *last_recv_queue = cur_recv_q;
+                        *last_state = st;
+                    } else if st != *last_state
                         || cur_send_q < *last_send_queue
                         || cur_recv_q > *last_recv_queue
                     {
                         *last_activity_ns = now_ns;
+                        *last_send_queue = cur_send_q;
+                        *last_recv_queue = cur_recv_q;
+                        *last_state = st;
+                    } else if now_ns.saturating_sub(*last_activity_ns)
+                        >= entry.options.tcp_timeout_ns
+                    {
+                        self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
+                        *reset_detected = true;
+                        entry.pending_error = Some(SocketError::TimedOut);
+                        *timeout_armed = false;
+                        *last_send_queue = 0;
+                        *last_recv_queue = 0;
+                        *last_state = tcp::State::Closed;
+                    } else {
+                        *last_send_queue = cur_send_q;
+                        *last_recv_queue = cur_recv_q;
+                        *last_state = st;
                     }
-                    *last_send_queue = cur_send_q;
-                    *last_recv_queue = cur_recv_q;
-                    *last_state = st;
                 }
                 SocketProtocolState::Udp {
                     handle,
@@ -3339,10 +3428,24 @@ fn timeout_duration(timeout_ns: u64) -> Duration {
     Duration::from_micros((timeout_ns / 1_000).max(1))
 }
 
+fn needs_tcp_progress_timeout(st: tcp::State, send_queue: usize) -> bool {
+    matches!(
+        st,
+        tcp::State::SynSent
+            | tcp::State::SynReceived
+            | tcp::State::FinWait1
+            | tcp::State::Closing
+            | tcp::State::LastAck
+    ) || send_queue > 0
+}
+
 fn apply_tcp_options(sock: &mut tcp::Socket<'_>, opts: SocketOptions) {
     sock.set_nagle_enabled(!opts.nodelay);
     sock.set_hop_limit(opts.hop_limit);
-    sock.set_timeout(Some(timeout_duration(opts.tcp_timeout_ns)));
+    // Do not set smoltcp's receive-inactivity timeout on active sockets: it would kill
+    // healthy idle Established connections. Progress timeouts are enforced in sync_slot_state
+    // strictly for connecting, closing, and unacked-TX states.
+    sock.set_timeout(None);
     let keep_alive = if opts.keep_alive {
         Some(Duration::from_secs(u64::from(opts.keep_idle_secs.max(1))))
     } else {

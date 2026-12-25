@@ -1756,3 +1756,71 @@ fn poll_outcome_transitions_seed_shutdown_synsent_and_listener_abort() {
         Err(SocketError::InvalidArgument)
     ));
 }
+
+#[test]
+fn idle_established_tcp_survives_past_tcp_timeout() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9600))
+        .unwrap();
+    server.listen(srv, 2).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9600)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    // Idle cleanly for 2x tcp_timeout_ns (60 s) with zero packets exchanged.
+    now += DEFAULT_TCP_TIMEOUT_NS * 2;
+    let out_c = client.poll(now);
+    let out_s = server.poll(now);
+    assert!(out_c.readiness_changes.is_empty());
+    assert!(out_s.readiness_changes.is_empty());
+    for (stack, id) in [(&mut client, cli), (&mut server, conn)] {
+        let ready = stack.poll_readiness(id).unwrap();
+        assert!(ready.contains(SocketReadiness::OUT));
+        assert!(!ready.contains(SocketReadiness::ERR));
+        assert!(!ready.contains(SocketReadiness::HUP));
+        assert_eq!(
+            stack.getsockopt(id, SocketOption::Error),
+            Ok(SocketOptionValue::Int(0))
+        );
+    }
+
+    // Subsequent bidirectional send/recv must succeed cleanly (no stale remote_last_ts abort).
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        client.send(cli, b"after-idle", SendFlags::default()),
+        Ok(10)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert_eq!(server.recv(conn, &mut buf, RecvFlags::default()), Ok(10));
+    assert_eq!(&buf[..10], b"after-idle");
+
+    assert_eq!(server.send(conn, b"pong-idle", SendFlags::default()), Ok(9));
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert_eq!(client.recv(cli, &mut buf, RecvFlags::default()), Ok(9));
+    assert_eq!(&buf[..9], b"pong-idle");
+
+    // Once a post-idle send is unacked against a blackhole, it still gets a full timeout window.
+    let _ = client.poll(now);
+    wire.borrow_mut().drop_all = true;
+    assert_eq!(client.send(cli, b"blackhole", SendFlags::default()), Ok(9));
+    now += DEFAULT_TCP_TIMEOUT_NS - 1_000_000;
+    let _ = client.poll(now);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+    now += 2_000_000;
+    let _ = client.poll(now);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error),
+        Ok(SocketOptionValue::Int(SocketError::TimedOut.to_errno()))
+    );
+}
