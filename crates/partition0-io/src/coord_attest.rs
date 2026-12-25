@@ -58,6 +58,10 @@ use crate::identity::{
 /// signatures cannot be replayed across KMS and coordinator handshakes.
 pub const COORD_POP_TRANSCRIPT_DOMAIN: &[u8] = b"skyuos/p0-coord-pop/v1";
 
+/// Default hard upper bound on retained challenge nonces (both pending and
+/// unexpired consumed records) inside [`CoordAttestationVerifier`].
+pub const DEFAULT_MAX_PENDING_NONCES: usize = 1024;
+
 /// Errors returned by [`CoordAttestationVerifier`] and coordinator attestation
 /// handshake helpers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -65,10 +69,17 @@ pub enum CoordAttestError {
     /// The supplied [`TestEvidenceVerifier`] was not configured for
     /// [`AttestationProtocolTag::P0CoordV1`].
     InvalidEvidencePolicy,
+    /// Configured nonce table capacity must be strictly positive.
+    InvalidNonceCapacity,
     /// Nonce TTL must be strictly positive.
     InvalidNonceTtl,
     /// Computing an expiration timestamp overflowed `u64`.
     TimestampOverflow,
+    /// The nonce table reached its hard capacity after purging expired entries.
+    NonceTableFull {
+        /// Configured hard maximum number of retained nonce entries.
+        capacity: usize,
+    },
     /// The entropy source produced a nonce already present in the nonce table.
     DuplicateNonceGenerated,
     /// Cryptographic key, entropy, or signing helper error from `identity`.
@@ -100,8 +111,12 @@ impl fmt::Display for CoordAttestError {
             Self::InvalidEvidencePolicy => f.write_str(
                 "evidence verifier policy must require AttestationProtocolTag::P0CoordV1",
             ),
+            Self::InvalidNonceCapacity => f.write_str("nonce table capacity must be nonzero"),
             Self::InvalidNonceTtl => f.write_str("nonce TTL must be nonzero"),
             Self::TimestampOverflow => f.write_str("timestamp overflow"),
+            Self::NonceTableFull { capacity } => {
+                write!(f, "coordinator nonce table full (capacity {capacity})")
+            }
             Self::DuplicateNonceGenerated => f.write_str("duplicate nonce generated"),
             Self::Identity(err) => write!(f, "identity error: {err}"),
             Self::Coordinator(err) => write!(f, "coordinator error: {err}"),
@@ -251,22 +266,43 @@ struct NonceRecord {
 pub struct CoordAttestationVerifier {
     evidence_verifier: TestEvidenceVerifier,
     nonces: BTreeMap<[u8; NONCE_LEN], NonceRecord>,
+    max_pending_nonces: usize,
 }
 
 impl CoordAttestationVerifier {
     /// Creates a new coordinator attestation verifier trusting
-    /// `evidence_verifier`.
+    /// `evidence_verifier` with [`DEFAULT_MAX_PENDING_NONCES`].
     ///
     /// Rejects any verifier whose policy does not require
     /// [`AttestationProtocolTag::P0CoordV1`] with
     /// [`CoordAttestError::InvalidEvidencePolicy`].
     pub fn new(evidence_verifier: TestEvidenceVerifier) -> Result<Self, CoordAttestError> {
+        Self::with_max_nonces(evidence_verifier, DEFAULT_MAX_PENDING_NONCES)
+    }
+
+    /// Creates a new coordinator attestation verifier trusting
+    /// `evidence_verifier` with an explicit hard cap on retained challenge
+    /// nonces (`max_pending_nonces`).
+    ///
+    /// Rejects any verifier whose policy does not require
+    /// [`AttestationProtocolTag::P0CoordV1`] with
+    /// [`CoordAttestError::InvalidEvidencePolicy`], and rejects
+    /// `max_pending_nonces == 0` with
+    /// [`CoordAttestError::InvalidNonceCapacity`].
+    pub fn with_max_nonces(
+        evidence_verifier: TestEvidenceVerifier,
+        max_pending_nonces: usize,
+    ) -> Result<Self, CoordAttestError> {
         if evidence_verifier.policy().expected_domain_tag != AttestationProtocolTag::P0CoordV1 {
             return Err(CoordAttestError::InvalidEvidencePolicy);
+        }
+        if max_pending_nonces == 0 {
+            return Err(CoordAttestError::InvalidNonceCapacity);
         }
         Ok(Self {
             evidence_verifier,
             nonces: BTreeMap::new(),
+            max_pending_nonces,
         })
     }
 
@@ -277,7 +313,40 @@ impl CoordAttestationVerifier {
         self.evidence_verifier.policy()
     }
 
+    /// Returns the configured hard upper bound on retained challenge nonces.
+    #[inline]
+    #[must_use]
+    pub const fn max_pending_nonces(&self) -> usize {
+        self.max_pending_nonces
+    }
+
+    /// Returns the number of currently retained nonce records (pending plus
+    /// unexpired consumed entries).
+    #[inline]
+    #[must_use]
+    pub fn retained_nonce_count(&self) -> usize {
+        self.nonces.len()
+    }
+
+    /// Purges all expired nonce records (`now_ns >= expires_at_ns`), both
+    /// pending and consumed, returning the number of removed entries.
+    ///
+    /// Unexpired consumed records are retained until expiry so replaying them
+    /// continues to report [`CoordAttestError::ReplayedNonce`] rather than
+    /// [`CoordAttestError::UnknownNonce`].
+    pub fn purge_expired_nonces(&mut self, now_ns: u64) -> usize {
+        let before = self.nonces.len();
+        self.nonces
+            .retain(|_, record| now_ns < record.expires_at_ns);
+        before - self.nonces.len()
+    }
+
     /// Issues a unique challenge nonce expiring at `now_ns + ttl_ns`.
+    ///
+    /// Purges expired records first; if the table remains at
+    /// [`Self::max_pending_nonces`] live entries, returns
+    /// [`CoordAttestError::NonceTableFull`] without evicting any unexpired
+    /// nonce or drawing from `entropy`.
     pub fn issue_nonce<E: EntropySource + ?Sized>(
         &mut self,
         entropy: &mut E,
@@ -290,6 +359,13 @@ impl CoordAttestationVerifier {
         let expires_at_ns = now_ns
             .checked_add(ttl_ns)
             .ok_or(CoordAttestError::TimestampOverflow)?;
+
+        self.purge_expired_nonces(now_ns);
+        if self.nonces.len() >= self.max_pending_nonces {
+            return Err(CoordAttestError::NonceTableFull {
+                capacity: self.max_pending_nonces,
+            });
+        }
 
         let mut nonce = [0u8; NONCE_LEN];
         entropy.fill_bytes(&mut nonce)?;
@@ -323,7 +399,9 @@ impl CoordAttestationVerifier {
     ///    `POLICY[SMT] == 0`, debug disabled).
     /// 2. Nonce freshness (known, unconsumed, `now_ns < expires_at_ns`); marked
     ///    consumed **only** upon passing step 2 so bad evidence at step 1
-    ///    cannot burn a valid nonce.
+    ///    cannot burn a valid nonce. Expired entries (including the presented
+    ///    nonce if expired) are purged while unexpired consumed entries stay
+    ///    until expiry to keep returning [`CoordAttestError::ReplayedNonce`].
     /// 3. `REPORT_DATA` recomputation from `(P0CoordV1, req.hpke_pubkey,
     ///    req.signing_pubkey, req.nonce, session_tls_exporter)` using the
     ///    server's separately supplied `session_tls_exporter`, verified in
@@ -344,23 +422,28 @@ impl CoordAttestationVerifier {
             .verify(&req.evidence, &req.evidence.report_data)
             .map_err(CoordAttestError::EvidenceRejected)?;
 
-        // 2. Nonce freshness: reject unknown, replayed, or expired nonces; mark
+        // 2. Nonce freshness: reject unknown, expired, or replayed nonces; mark
         //    valid nonces consumed only after passing freshness so bad evidence
-        //    at step 1 cannot burn a valid nonce.
-        let record = self
-            .nonces
-            .get_mut(&req.nonce)
-            .ok_or(CoordAttestError::UnknownNonce)?;
-        if record.consumed {
-            return Err(CoordAttestError::ReplayedNonce);
-        }
-        if now_ns >= record.expires_at_ns {
+        //    at step 1 cannot burn a valid nonce. Purge expired entries (keeping
+        //    unexpired consumed entries until expiry for ReplayedNonce).
+        let (consumed, expires_at_ns) = match self.nonces.get(&req.nonce) {
+            Some(record) => (record.consumed, record.expires_at_ns),
+            None => return Err(CoordAttestError::UnknownNonce),
+        };
+        if now_ns >= expires_at_ns {
+            self.purge_expired_nonces(now_ns);
             return Err(CoordAttestError::ExpiredNonce {
-                expires_at_ns: record.expires_at_ns,
+                expires_at_ns,
                 now_ns,
             });
         }
-        record.consumed = true;
+        if consumed {
+            return Err(CoordAttestError::ReplayedNonce);
+        }
+        if let Some(record) = self.nonces.get_mut(&req.nonce) {
+            record.consumed = true;
+        }
+        self.purge_expired_nonces(now_ns);
 
         // 3. REPORT_DATA recomputation binding (P0CoordV1, hpke_pubkey,
         //    signing_pubkey, nonce, server's session_tls_exporter).
@@ -397,6 +480,7 @@ impl fmt::Debug for CoordAttestationVerifier {
         f.debug_struct("CoordAttestationVerifier")
             .field("evidence_policy", self.evidence_verifier.policy())
             .field("nonce_count", &self.nonces.len())
+            .field("max_pending_nonces", &self.max_pending_nonces)
             .finish()
     }
 }
@@ -1287,5 +1371,197 @@ mod tests {
                 writer_epoch: 2,
             }]
         );
+    }
+
+    #[test]
+    fn constructor_rejects_zero_nonce_capacity() {
+        let mut rng = SeqRng::new(9);
+        let signer = TestEvidenceSigner::generate(&mut rng).expect("signer");
+        let policy = EvidencePolicy {
+            expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+            expected_launch_digest: LAUNCH_DIGEST,
+            min_tcb_version: MIN_TCB,
+        };
+        let ev = TestEvidenceVerifier::new(*signer.public_key(), policy).expect("ev");
+        assert_eq!(
+            CoordAttestationVerifier::with_max_nonces(ev, 0).unwrap_err(),
+            CoordAttestError::InvalidNonceCapacity
+        );
+    }
+
+    #[test]
+    fn bounded_nonce_table_purges_expired_and_enforces_backpressure() {
+        const CAP: usize = 4;
+        let mut fx = Fixture::new();
+        let coord_policy = EvidencePolicy {
+            expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+            expected_launch_digest: LAUNCH_DIGEST,
+            min_tcb_version: MIN_TCB,
+        };
+        let ev = TestEvidenceVerifier::new(*fx.evidence_signer.public_key(), coord_policy)
+            .expect("coord evidence verifier");
+        let mut verifier =
+            CoordAttestationVerifier::with_max_nonces(ev, CAP).expect("bounded verifier");
+        assert_eq!(verifier.max_pending_nonces(), CAP);
+        assert_eq!(verifier.retained_nonce_count(), 0);
+        assert_eq!(
+            CoordAttestationVerifier::new(
+                TestEvidenceVerifier::new(
+                    *fx.evidence_signer.public_key(),
+                    EvidencePolicy {
+                        expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+                        expected_launch_digest: LAUNCH_DIGEST,
+                        min_tcb_version: MIN_TCB,
+                    },
+                )
+                .expect("ev"),
+            )
+            .expect("default verifier")
+            .max_pending_nonces(),
+            DEFAULT_MAX_PENDING_NONCES
+        );
+
+        let mut now = NOW_NS;
+        let ttl = 1_000u64;
+
+        // Sustained issuance across multiple waves exceeding CAP many times over.
+        for wave in 0..8u64 {
+            let n_ok = verifier
+                .issue_nonce(&mut fx.rng, now, ttl)
+                .expect("issue ok nonce");
+            let n_bad_then_ok = verifier
+                .issue_nonce(&mut fx.rng, now, ttl)
+                .expect("issue retry nonce");
+            let n_step3_fail = verifier
+                .issue_nonce(&mut fx.rng, now, ttl)
+                .expect("issue step3 nonce");
+            let n_expire = verifier
+                .issue_nonce(&mut fx.rng, now, ttl)
+                .expect("issue expiring nonce");
+            assert_eq!(verifier.retained_nonce_count(), CAP);
+
+            // Hard cap enforced: issuing another live nonce fails closed without
+            // evicting any unexpired entry.
+            assert_eq!(
+                verifier.issue_nonce(&mut fx.rng, now, ttl).unwrap_err(),
+                CoordAttestError::NonceTableFull { capacity: CAP }
+            );
+            assert_eq!(verifier.retained_nonce_count(), CAP);
+
+            // 1. Valid request succeeds and consumes n_ok; unexpired replay returns ReplayedNonce.
+            let req_ok = fx.make_valid_coord_request(n_ok.nonce);
+            let _ = verifier
+                .verify_and_open_session(&req_ok, &TLS_EXPORTER, now + 10)
+                .expect("valid session opens");
+            assert_eq!(
+                verifier
+                    .verify_and_open_session(&req_ok, &TLS_EXPORTER, now + 20)
+                    .unwrap_err(),
+                CoordAttestError::ReplayedNonce
+            );
+
+            // 2. Bad evidence fails at step 1 without burning n_bad_then_ok, then valid retry succeeds.
+            let bad_ev_req = fx.make_coord_request(
+                &fx.identity,
+                n_bad_then_ok.nonce,
+                &TLS_EXPORTER,
+                AttestationProtocolTag::P0CoordV1,
+                LAUNCH_DIGEST,
+                MIN_TCB - 1,
+                false,
+                false,
+            );
+            assert_eq!(
+                verifier
+                    .verify_and_open_session(&bad_ev_req, &TLS_EXPORTER, now + 30)
+                    .unwrap_err(),
+                CoordAttestError::EvidenceRejected(VerificationError::TcbVersionTooLow {
+                    min_required: MIN_TCB,
+                    actual: MIN_TCB - 1,
+                })
+            );
+            let retry_req = fx.make_valid_coord_request(n_bad_then_ok.nonce);
+            let _ = verifier
+                .verify_and_open_session(&retry_req, &TLS_EXPORTER, now + 40)
+                .expect("bad evidence did not burn nonce");
+
+            // 3. Step-3 failure consumes n_step3_fail; still retained until expiry.
+            let req_step3 = fx.make_valid_coord_request(n_step3_fail.nonce);
+            assert_eq!(
+                verifier
+                    .verify_and_open_session(&req_step3, &OTHER_TLS_EXPORTER, now + 50)
+                    .unwrap_err(),
+                CoordAttestError::ReportDataMismatch
+            );
+            assert_eq!(
+                verifier
+                    .verify_and_open_session(&req_step3, &TLS_EXPORTER, now + 60)
+                    .unwrap_err(),
+                CoordAttestError::ReplayedNonce
+            );
+
+            // All 4 unexpired entries (3 consumed, 1 pending) stay retained within CAP.
+            assert_eq!(verifier.retained_nonce_count(), CAP);
+            assert_eq!(
+                verifier
+                    .issue_nonce(&mut fx.rng, now + 100, ttl)
+                    .unwrap_err(),
+                CoordAttestError::NonceTableFull { capacity: CAP }
+            );
+
+            // Advance clock to expiry boundary: even waves hit ExpiredNonce on a
+            // pending nonce; odd waves hit ExpiredNonce on a consumed nonce. Both
+            // purge all expired records from the table.
+            now += ttl;
+            if wave % 2 == 0 {
+                let expired_req = fx.make_valid_coord_request(n_expire.nonce);
+                assert_eq!(
+                    verifier
+                        .verify_and_open_session(&expired_req, &TLS_EXPORTER, now)
+                        .unwrap_err(),
+                    CoordAttestError::ExpiredNonce {
+                        expires_at_ns: n_expire.expires_at_ns,
+                        now_ns: now,
+                    }
+                );
+                assert_eq!(verifier.retained_nonce_count(), 0);
+            } else {
+                // Expired consumed nonce also reports ExpiredNonce and purges table.
+                assert_eq!(
+                    verifier
+                        .verify_and_open_session(&req_ok, &TLS_EXPORTER, now)
+                        .unwrap_err(),
+                    CoordAttestError::ExpiredNonce {
+                        expires_at_ns: n_ok.expires_at_ns,
+                        now_ns: now,
+                    }
+                );
+                assert_eq!(verifier.retained_nonce_count(), 0);
+            }
+            assert!(verifier.retained_nonce_count() <= CAP);
+        }
+
+        // Verify issue_nonce itself purges expired entries without needing a verify call.
+        for _ in 0..CAP {
+            let _ = verifier
+                .issue_nonce(&mut fx.rng, now, ttl)
+                .expect("fill table");
+        }
+        assert_eq!(verifier.retained_nonce_count(), CAP);
+        assert_eq!(
+            verifier.issue_nonce(&mut fx.rng, now, ttl).unwrap_err(),
+            CoordAttestError::NonceTableFull { capacity: CAP }
+        );
+        let reclaimed = verifier
+            .issue_nonce(&mut fx.rng, now + ttl, ttl)
+            .expect("expired entries purged on issue_nonce");
+        assert_eq!(verifier.retained_nonce_count(), 1);
+        assert_eq!(reclaimed.expires_at_ns, now + 2 * ttl);
+        assert!(!CoordAttestError::InvalidNonceCapacity
+            .to_string()
+            .is_empty());
+        assert!(!CoordAttestError::NonceTableFull { capacity: CAP }
+            .to_string()
+            .is_empty());
     }
 }

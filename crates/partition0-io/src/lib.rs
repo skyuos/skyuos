@@ -47,7 +47,7 @@ pub use console_drain::{ConsoleSink, P0FrameConsoleSink, CONSOLE_DRAIN_BUF_SIZE}
 pub use coord_attest::{
     build_coord_attest_request, build_coord_pop_transcript, prepare_coord_attestation_req,
     CoordAttestError, CoordAttestRequest, CoordAttestationVerifier, CoordIssuedNonce,
-    COORD_POP_TRANSCRIPT_DOMAIN,
+    COORD_POP_TRANSCRIPT_DOMAIN, DEFAULT_MAX_PENDING_NONCES,
 };
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
