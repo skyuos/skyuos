@@ -130,9 +130,9 @@ _Pending._
 - Design choices & remaining boundaries:
   - `Coordinator` itself in `coordinator.rs` remains unauthenticated; the in-process check inside the composed `acquire_writer_on_resume` / `fork_from_checkpoint` helpers only exercises the API contract, and `CK12`/`CK13` transports must split `prepare_*` and `execute_signed_*` across the wire and enforce `execute_signed_*` server-side before any mutating RPC.
   - `PinBatcher` and `CheckpointStreamer` do not store coordinator `writer_epoch` per lineage head, so `rebind_for_fork` idempotency is keyed on `(lineage_id, manifest_id, seq, root_bp)`.
-  - `execute_signed_acquire_writer` returns `LeaseOrigin::Resume` because `Coordinator::get_lineage` does not expose `fork_origin`; callers composing `prepare_acquire_writer` propagate `LeaseOrigin::ForkRootResume`.
+  - `execute_signed_acquire_writer` accepts `origin: LeaseOrigin` (rejecting `LeaseOrigin::Fork` or `ForkRootResume` when `expected_head` is `None`); `ForkRootResume` reflects the pre-RPC unauthenticated `get_lineage` shape and widens only what `rebind_for_fork` accepts while minting no epoch.
   - Calling `acquire_writer_on_resume` repeatedly with the same key advances the epoch each time, leaving earlier non-`Clone` `WriterLease` values live in Rust but fenced/stale on the coordinator.
-  - Once a forked lineage pins its first child manifest (`pinned_history.len() > 1`), parent-lineage manifests are rejected again with `ManifestLineageMismatch` before any RPC.
+  - Once a forked lineage pins its first child manifest (`pinned_history.len() > 1`), parent-lineage manifests are rejected again with `ManifestLineageMismatch` before any mutating RPC.
   - `CK11` must relabel the guest's `CheckpointStep` lineage after `rebind_for_fork` (because `CheckpointStreamer` rejects `SnapAck`s still carrying the parent lineage) and supply matching publisher metadata (`seq = forked_seq + 1`, `writer_epoch = lease.writer_epoch()`).
   - Cross-reference for `CK11`: `CK09` documents that fork chains currently assume a single shared `manifest_prefix`.
   - `ct_eq` mirrors the crate's module-local constant-time comparison helper (`identity.rs`, `restore.rs`, `publisher.rs`, `mock_kms.rs`). Zero private keys or DEKs are stored in any `writer_epoch` struct.
