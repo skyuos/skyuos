@@ -874,16 +874,27 @@ fn cli_duplicate_flags_end_of_flags_and_broken_stdout() {
         String::from_utf8_lossy(&ok.stderr)
     );
 
-    // Broken stdout pipe returns exit code 1 cleanly (not panic exit 101).
-    let mut child = Command::new(bin_path())
-        .args(["--help"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Close the read end immediately so stdout writes get EPIPE.
-    drop(child.stdout.take());
-    let status = child.wait().unwrap();
+    // Unwritable stdout returns exit code 1 cleanly (not panic exit 101).
+    // Prefer /dev/full for a deterministic write failure (ENOSPC) without racing
+    // against closing a pipe's read end before the child writes `--help`.
+    let status = match fs::OpenOptions::new().write(true).open("/dev/full") {
+        Ok(dev_full) => Command::new(bin_path())
+            .args(["--help"])
+            .stdout(Stdio::from(dev_full))
+            .stderr(Stdio::piped())
+            .status()
+            .unwrap(),
+        Err(_) => {
+            let mut child = Command::new(bin_path())
+                .args(["--help"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stdout.take());
+            child.wait().unwrap()
+        }
+    };
     assert_eq!(status.code(), Some(1));
 }
 
