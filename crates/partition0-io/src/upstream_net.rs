@@ -1090,6 +1090,8 @@ pub fn validate_and_clamp_ipv6_packet(
 
     let next_hdr = payload[6];
 
+    let ext_mtu_v6 = usize::from(ext_mss).saturating_add(IPV6_HDR_LEN + TCP_MIN_HDR_LEN);
+
     let tcp_hdr_len = match hdr.gso_type {
         VIRTIO_NET_HDR_GSO_TCPV6 => {
             if next_hdr != IP_PROTO_TCP {
@@ -1108,7 +1110,10 @@ pub fn validate_and_clamp_ipv6_packet(
             if usize::from(hdr.hdr_len) != expected_hdr_len {
                 return Err(NetDropReason::BadHeaderLength);
             }
-            if hdr.gso_size == 0 || hdr.gso_size > ext_mss {
+            if hdr.gso_size == 0
+                || hdr.gso_size > ext_mss
+                || expected_hdr_len.saturating_add(usize::from(hdr.gso_size)) > ext_mtu_v6
+            {
                 return Err(NetDropReason::InvalidGsoSize);
             }
             if dir == NetDirection::Tx || needs_csum {
@@ -1119,6 +1124,9 @@ pub fn validate_and_clamp_ipv6_packet(
         VIRTIO_NET_HDR_GSO_NONE => {
             if hdr.gso_size != 0 {
                 return Err(NetDropReason::InvalidGsoSize);
+            }
+            if payload.len() > ext_mtu_v6 {
+                return Err(NetDropReason::FrameTooLarge);
             }
             let parsed_tcp_len = if next_hdr == IP_PROTO_TCP {
                 let tcp_len = parse_tcp_hdr_len(payload, IPV6_HDR_LEN)?;

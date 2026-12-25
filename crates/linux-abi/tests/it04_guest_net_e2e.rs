@@ -462,6 +462,10 @@ fn validate_and_sw_segment_hop1(hdr: VirtioNetHdr, l3: &[u8]) -> Vec<Vec<u8>> {
         let base_id = u16::from_be_bytes([l3[4], l3[5]]);
         let payload = &l4[tcp_hlen..];
         let gso = usize::from(hdr.gso_size);
+        assert!(
+            ihl + tcp_hlen + gso <= usize::from(EXT_MTU),
+            "guest GSO_TCPV4 segment with headers would exceed ext_mtu"
+        );
         let mut out = Vec::new();
         let mut off = 0usize;
         let mut idx = 0u16;
@@ -1334,58 +1338,145 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
     let iface = L3Interface::new(l3_cfg, &mut device, instant_from_nanos(0)).unwrap();
     let stack = SocketStack::new(iface, device, agent_socket_table_config(&l3_cfg)).unwrap();
 
+    // Target an ESTABLISHED TCP connection with exact 4-tuple and exact next `peer_seq`
+    // so disabling ANY RX validator (hdr_len, gso_size, csum_offset, partial seed,
+    // oversize non-GSO) lets POISON bytes land directly in SYS_RECVFROM.
+    let clean_msg = b"CLEAN_OK_AFTER_HOSTILE_GSO_RX".to_vec();
+    let clean_pump = clean_msg.clone();
+    let mut connected = false;
     let mut injected = false;
+    let mut client_port = 0u16;
+    let mut peer_seq = 50_000u32;
+    let mut client_ack = 0u32;
+
     let on_pump: Box<dyn FnMut(&mut Hop1RingPeer) -> bool> = Box::new(move |peer| {
         let (tx_frames, mut notify) = peer.drain_tx();
         for (_hdr, l3) in tx_frames {
-            if l3[9] != IP_PROTO_UDP || injected {
+            if l3[9] != IP_PROTO_TCP {
                 continue;
             }
-            injected = true;
-            let dst_port = u16::from_be_bytes([l3[20], l3[21]]);
-            let body = &l3[28..];
-            let tcp_l3 = build_ipv4(
-                REMOTE_IP,
-                CLIENT_IP,
-                IP_PROTO_TCP,
-                10,
-                &build_tcp_l4(
+            let ihl = usize::from(l3[0] & 0x0F) * 4;
+            let l4 = &l3[ihl..];
+            let sp = u16::from_be_bytes([l4[0], l4[1]]);
+            let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+            let flags = l4[13];
+
+            if (flags & TCP_FLAG_SYN) != 0 && !connected {
+                connected = true;
+                client_port = sp;
+                client_ack = seq.wrapping_add(1);
+                let opts = [2, 4, (EXT_MSS >> 8) as u8, EXT_MSS as u8];
+                let synack = build_ipv4(
                     REMOTE_IP,
                     CLIENT_IP,
-                    443,
-                    40_000,
+                    IP_PROTO_TCP,
                     1,
-                    1,
-                    TCP_FLAG_ACK,
-                    &[],
-                    &[0xAB; 2048],
-                    true,
-                ),
-            );
-            notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(39, EXT_MSS, 20, 16), &tcp_l3);
-            notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(41, EXT_MSS, 20, 16), &tcp_l3);
-            notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, 16), &tcp_l3);
-            notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 14), &tcp_l3);
-            let mut bad_seed = tcp_l3.clone();
-            bad_seed[36] ^= 0x55;
-            notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 16), &bad_seed);
-            let mut ipv6 = vec![0u8; 60];
-            ipv6[0] = 0x60;
-            notify |= peer.deliver_rx(VirtioNetHdr::plain(), &ipv6);
-            let reply = build_udp_l3(REMOTE_IP, REMOTE_PORT, CLIENT_IP, dst_port, body);
-            notify |= peer.deliver_rx(VirtioNetHdr::plain(), &reply);
+                    &build_tcp_l4(
+                        REMOTE_IP,
+                        CLIENT_IP,
+                        REMOTE_PORT,
+                        client_port,
+                        peer_seq,
+                        client_ack,
+                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                        &opts,
+                        &[],
+                        false,
+                    ),
+                );
+                peer_seq = peer_seq.wrapping_add(1);
+                notify |= peer.deliver_rx(VirtioNetHdr::plain(), &synack);
+            } else if connected && (flags & TCP_FLAG_ACK) != 0 && !injected {
+                injected = true;
+                // Build a 1,500+ byte GSO TCP poison segment on the EXACT established 4-tuple & seq.
+                let mut poison_payload = b"POISON_PAYLOAD_DO_NOT_DELIVER!!".repeat(66);
+                poison_payload.truncate(2048);
+                let poison_l3 = build_ipv4(
+                    REMOTE_IP,
+                    CLIENT_IP,
+                    IP_PROTO_TCP,
+                    10,
+                    &build_tcp_l4(
+                        REMOTE_IP,
+                        CLIENT_IP,
+                        REMOTE_PORT,
+                        client_port,
+                        peer_seq,
+                        client_ack,
+                        TCP_FLAG_ACK | TCP_FLAG_PSH,
+                        &[],
+                        &poison_payload,
+                        true,
+                    ),
+                );
+                // 1. bad hdr_len (39, 41)
+                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(39, EXT_MSS, 20, 16), &poison_l3);
+                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(41, EXT_MSS, 20, 16), &poison_l3);
+                // 2. gso_size > ext_mss (1461)
+                notify |=
+                    peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, 16), &poison_l3);
+                // 3. bad csum_offset (14)
+                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 14), &poison_l3);
+                // 4. corrupted partial pseudo-header seed (must NOT be laundered)
+                let mut bad_seed = poison_l3.clone();
+                bad_seed[36] ^= 0x55;
+                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 16), &bad_seed);
+                // 5. oversized non-GSO TCP (1501 B) carrying full valid checksum
+                let big_tcp = build_ipv4(
+                    REMOTE_IP,
+                    CLIENT_IP,
+                    IP_PROTO_TCP,
+                    11,
+                    &build_tcp_l4(
+                        REMOTE_IP,
+                        CLIENT_IP,
+                        REMOTE_PORT,
+                        client_port,
+                        peer_seq,
+                        client_ack,
+                        TCP_FLAG_ACK | TCP_FLAG_PSH,
+                        &[],
+                        &poison_payload[..1461], // 20 + 20 + 1461 = 1501 > ext_mtu
+                        false,
+                    ),
+                );
+                notify |= peer.deliver_rx(VirtioNetHdr::plain(), &big_tcp);
+                // 6. IPv6 packet
+                let mut ipv6 = vec![0u8; 60];
+                ipv6[0] = 0x60;
+                notify |= peer.deliver_rx(VirtioNetHdr::plain(), &ipv6);
+                // 7. Finally deliver the CLEAN segment at the exact same `peer_seq`.
+                let clean_l3 = build_ipv4(
+                    REMOTE_IP,
+                    CLIENT_IP,
+                    IP_PROTO_TCP,
+                    12,
+                    &build_tcp_l4(
+                        REMOTE_IP,
+                        CLIENT_IP,
+                        REMOTE_PORT,
+                        client_port,
+                        peer_seq,
+                        client_ack,
+                        TCP_FLAG_ACK | TCP_FLAG_PSH,
+                        &[],
+                        &clean_pump,
+                        false,
+                    ),
+                );
+                peer_seq = peer_seq.wrapping_add(clean_pump.len() as u32);
+                notify |= peer.deliver_rx(VirtioNetHdr::plain(), &clean_l3);
+            }
         }
         notify
     });
 
     let addr_va = 0x50_0000u64;
-    let tx_va = 0x51_0000u64;
     let rx_va = 0x52_0000u64;
     let mut mapped = false;
     let mut phase = 0u32;
     let mut fd = -1i64;
-    let expected = b"still-alive-after-hostile-rx".to_vec();
-    let expected_cb = expected.clone();
+    let expected = clean_msg;
 
     let cb: RunUserCb = Box::new(move |us, regs| {
         if !mapped {
@@ -1397,12 +1488,11 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
                 assert_eq!(regs.rax, addr_va, "SYS_MMAP failed");
                 let sa = SockAddrIn::from_v4(SocketAddrV4::new(REMOTE_IP, REMOTE_PORT)).to_bytes();
                 us.copy_to_user(1, addr_va, &sa).unwrap();
-                us.copy_to_user(1, tx_va, &expected_cb).unwrap();
                 phase = 1;
                 syscall_exit(
                     SYS_SOCKET,
                     AF_INET as u64,
-                    (SOCK_DGRAM | SOCK_NONBLOCK) as u64,
+                    SOCK_STREAM as u64,
                     0,
                     0,
                     0,
@@ -1412,32 +1502,28 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
             }
             1 => {
                 fd = regs.rax as i64;
+                assert!(fd >= 0);
                 phase = 2;
-                syscall_exit(
-                    SYS_SENDTO,
-                    fd as u64,
-                    tx_va,
-                    expected_cb.len() as u64,
-                    0,
-                    addr_va,
-                    16,
-                    regs,
-                )
+                syscall_exit(SYS_CONNECT, fd as u64, addr_va, 16, 0, 0, 0, regs)
             }
             2 => {
-                assert_eq!(regs.rax as i64, expected_cb.len() as i64);
+                assert_eq!(regs.rax as i64, 0, "blocking connect failed");
                 phase = 3;
                 syscall_exit(SYS_RECVFROM, fd as u64, rx_va, 4096, 0, 0, 0, regs)
             }
             3 => {
-                let ret = regs.rax as i64;
-                if ret == -(Errno::EAGAIN.as_i32() as i64) {
-                    return syscall_exit(SYS_RECVFROM, fd as u64, rx_va, 4096, 0, 0, 0, regs);
-                }
-                assert_eq!(ret, expected_cb.len() as i64);
-                let mut got = vec![0u8; expected_cb.len()];
+                let n = regs.rax as i64;
+                assert!(n > 0, "expected clean TCP payload, got {n}");
+                let mut got = vec![0u8; n as usize];
                 us.copy_from_user(1, rx_va, &mut got).unwrap();
-                assert_eq!(got, expected_cb);
+                assert!(
+                    !got.windows(6).any(|w| w == b"POISON"),
+                    "hostile RX frame bypassed validator into established TCP stream!"
+                );
+                assert_eq!(
+                    got, expected,
+                    "established TCP stream must receive only CLEAN bytes"
+                );
                 phase = 4;
                 syscall_exit(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0, regs)
             }

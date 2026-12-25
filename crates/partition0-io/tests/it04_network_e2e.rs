@@ -536,37 +536,118 @@ fn verify_and_parse_eth_tcp(eth_frame: &[u8]) -> (u32, u8, Vec<u8>, [u8; 4], [u8
     )
 }
 
-/// Simulates an external TSO-capable NIC segmenting an Ethernet-framed `GSO_TCPV4`
-/// frame into `<= 1500` B IPv4 / `<= 1514` B Ethernet segments using `IO11::segment_tcp_ipv4`.
-fn simulate_nic_tso(hdr: P0NetHdr, eth_frame: &[u8]) -> Vec<(P0NetHdr, Vec<u8>)> {
+/// Independent RFC 791/793/1071 NIC TSO segmenter oracle (does NOT call
+/// production `segment_tcp_ipv4` or `complete_needs_csum_in_place`).
+///
+/// Validates the Hop-2 `virtio_net_hdr` (`hdr_len`, `csum_start`, `csum_offset`,
+/// `gso_size`, `ext_mtu`), verifies the wire uncomplemented partial pseudo-header
+/// checksum seed, splits TCP payloads into `<= gso_size` segments, increments IPv4
+/// ID wrappingly per segment, clears `FIN`/`PSH` on non-final segments, clears
+/// `CWR` on non-first segments, and computes full RFC 1071 IPv4/L4 checksums.
+fn independent_nic_tso(hdr: P0NetHdr, eth_frame: &[u8]) -> Vec<(P0NetHdr, Vec<u8>)> {
+    assert!(eth_frame.len() >= ETH_HDR_LEN + IPV4_MIN_HDR_LEN);
+    let eth = &eth_frame[..ETH_HDR_LEN];
+    let l3 = &eth_frame[ETH_HDR_LEN..];
+    assert_eq!(u16::from_be_bytes([eth[12], eth[13]]), ETH_TYPE_IPV4);
+    let ihl = usize::from(l3[0] & 0x0F) * 4;
+    let total_len = usize::from(u16::from_be_bytes([l3[2], l3[3]]));
+    assert_eq!(total_len, l3.len());
+    let src: [u8; 4] = l3[12..16].try_into().unwrap();
+    let dst: [u8; 4] = l3[16..20].try_into().unwrap();
+
     if hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
-        let eth_arr: [u8; ETH_HDR_LEN] = eth_frame[..ETH_HDR_LEN].try_into().unwrap();
-        let eth = EthernetHdr::decode(&eth_arr).expect("decode eth");
-        let l3 = &eth_frame[ETH_HDR_LEN..];
-        let hop1_hdr = P0NetHdr {
-            hdr_len: hdr.hdr_len - ETH_HDR_LEN as u16,
-            csum_start: hdr.csum_start - ETH_HDR_LEN as u16,
-            ..hdr
-        };
-        segment_tcp_ipv4(eth, hop1_hdr, l3)
-            .expect("NIC TSO segmentation")
-            .into_iter()
-            .map(|f| (f.hdr, f.bytes[VIRTIO_NET_HDR_LEN..].to_vec()))
-            .collect()
+        assert_eq!(l3[9], IP_PROTO_TCP);
+        assert_ne!(hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM, 0);
+        let l4 = &l3[ihl..];
+        let tcp_hlen = usize::from(l4[12] >> 4) * 4;
+        assert_eq!(usize::from(hdr.hdr_len), ETH_HDR_LEN + ihl + tcp_hlen);
+        assert_eq!(usize::from(hdr.csum_start), ETH_HDR_LEN + ihl);
+        assert_eq!(hdr.csum_offset, 16);
+        assert!(hdr.gso_size > 0 && hdr.gso_size <= EXT_MSS);
+        assert!(
+            ihl + tcp_hlen + usize::from(hdr.gso_size) <= usize::from(EXT_MTU),
+            "TSO segment with headers would exceed ext_mtu"
+        );
+        // Verify uncomplemented partial pseudo-header checksum seed on wire.
+        let stored_seed = u16::from_be_bytes([l4[16], l4[17]]);
+        let expected_seed = uncomp_pseudo_sum(src, dst, IP_PROTO_TCP, l4.len());
+        assert_eq!(
+            stored_seed, expected_seed,
+            "Hop-2 TSO partial pseudo-header checksum seed mismatch"
+        );
+        let base_id = u16::from_be_bytes([l3[4], l3[5]]);
+        let base_seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+        let payload = &l4[tcp_hlen..];
+        let gso = usize::from(hdr.gso_size);
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        let mut seg_idx = 0u16;
+        while off < payload.len() {
+            let chunk = (payload.len() - off).min(gso);
+            let is_last = off + chunk == payload.len();
+            let mut seg_ip = l3[..ihl].to_vec();
+            let seg_total = ihl + tcp_hlen + chunk;
+            assert!(seg_total <= usize::from(EXT_MTU));
+            seg_ip[2..4].copy_from_slice(&(seg_total as u16).to_be_bytes());
+            seg_ip[4..6].copy_from_slice(&base_id.wrapping_add(seg_idx).to_be_bytes());
+            seg_ip[10..12].copy_from_slice(&[0, 0]);
+            let ip_csum = rfc1071_checksum(0, &seg_ip);
+            seg_ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+            let mut seg_l4 = Vec::with_capacity(tcp_hlen + chunk);
+            seg_l4.extend_from_slice(&l4[..tcp_hlen]);
+            seg_l4[4..8].copy_from_slice(&base_seq.wrapping_add(off as u32).to_be_bytes());
+            if !is_last {
+                seg_l4[13] &= !(TCP_FLAG_FIN | TCP_FLAG_PSH);
+            }
+            if seg_idx > 0 {
+                seg_l4[13] &= !TCP_FLAG_CWR;
+            }
+            seg_l4[16..18].copy_from_slice(&[0, 0]);
+            seg_l4.extend_from_slice(&payload[off..off + chunk]);
+            let tcp_csum =
+                rfc1071_checksum(pseudo_sum(src, dst, IP_PROTO_TCP, seg_l4.len()), &seg_l4);
+            seg_l4[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+            let mut seg_eth = Vec::with_capacity(ETH_HDR_LEN + seg_total);
+            seg_eth.extend_from_slice(eth);
+            seg_eth.extend_from_slice(&seg_ip);
+            seg_eth.extend_from_slice(&seg_l4);
+            out.push((plain_p0_hdr(), seg_eth));
+            off += chunk;
+            seg_idx = seg_idx.wrapping_add(1);
+        }
+        out
     } else if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
-        let mut l3 = eth_frame[ETH_HDR_LEN..].to_vec();
-        let hop1_hdr = P0NetHdr {
-            hdr_len: 0,
-            csum_start: hdr.csum_start - ETH_HDR_LEN as u16,
-            ..hdr
-        };
-        complete_needs_csum_in_place(&mut l3, hop1_hdr).expect("complete checksum");
-        let mut out = eth_frame[..ETH_HDR_LEN].to_vec();
-        out.extend_from_slice(&l3);
+        let mut out_l3 = l3.to_vec();
+        let csum_start = usize::from(hdr.csum_start) - ETH_HDR_LEN;
+        let csum_off = usize::from(hdr.csum_offset);
+        assert_eq!(csum_start, ihl);
+        let l4 = &mut out_l3[csum_start..];
+        let proto = l3[9];
+        // Verify uncomplemented partial pseudo-header checksum seed on wire.
+        let stored_seed = u16::from_be_bytes([l4[csum_off], l4[csum_off + 1]]);
+        let expected_seed = uncomp_pseudo_sum(src, dst, proto, l4.len());
+        assert_eq!(
+            stored_seed, expected_seed,
+            "Hop-2 non-GSO partial pseudo-header checksum seed mismatch"
+        );
+        l4[csum_off..csum_off + 2].copy_from_slice(&[0, 0]);
+        let mut csum = rfc1071_checksum(pseudo_sum(src, dst, proto, l4.len()), l4);
+        if proto == IP_PROTO_UDP && csum == 0 {
+            csum = 0xFFFF;
+        }
+        l4[csum_off..csum_off + 2].copy_from_slice(&csum.to_be_bytes());
+        let mut out = eth.to_vec();
+        out.extend_from_slice(&out_l3);
         vec![(plain_p0_hdr(), out)]
     } else {
         vec![(hdr, eth_frame.to_vec())]
     }
+}
+
+fn simulate_nic_tso(hdr: P0NetHdr, eth_frame: &[u8]) -> Vec<(P0NetHdr, Vec<u8>)> {
+    independent_nic_tso(hdr, eth_frame)
 }
 
 fn reassemble_tcp_stream(base_seq: u32, segs: &[(u32, u8, Vec<u8>)]) -> (Vec<u8>, bool) {
@@ -737,7 +818,9 @@ fn run_outbound_tcp_path(
         paths.push(summary.path);
 
         let raw_frames = drain_upstream_tx(&mut driver, &mut h.frame);
-        for (whdr, eth_frame) in raw_frames {
+        let expected_base_id = ip_id.wrapping_sub(1);
+        let expected_total_segs = raw_frames.len();
+        for (raw_idx, (whdr, eth_frame)) in raw_frames.into_iter().enumerate() {
             wire_lens.push(eth_frame.len());
             if features == FEATURES_TSO_OFF {
                 assert!(
@@ -747,10 +830,26 @@ fn run_outbound_tcp_path(
                 );
                 assert_eq!(whdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
                 assert_eq!(whdr.flags, 0);
+                let seg_id =
+                    u16::from_be_bytes([eth_frame[ETH_HDR_LEN + 4], eth_frame[ETH_HDR_LEN + 5]]);
+                assert_eq!(
+                    seg_id,
+                    expected_base_id.wrapping_add(raw_idx as u16),
+                    "TSO-off SW-GSO IPv4 ID must increment by +1 per segment"
+                );
             }
-            for (seg_idx, (shdr, seg_eth)) in
-                simulate_nic_tso(whdr, &eth_frame).into_iter().enumerate()
-            {
+            let nic_segs = simulate_nic_tso(whdr, &eth_frame);
+            let total_segs = if features == FEATURES_TSO_OFF {
+                expected_total_segs
+            } else {
+                nic_segs.len()
+            };
+            for (seg_idx, (shdr, seg_eth)) in nic_segs.into_iter().enumerate() {
+                let abs_idx = if features == FEATURES_TSO_OFF {
+                    raw_idx
+                } else {
+                    seg_idx
+                };
                 assert_eq!(shdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
                 assert!(
                     seg_eth.len() <= MAX_ETH_FRAME_LEN,
@@ -763,11 +862,25 @@ fn run_outbound_tcp_path(
                 assert_eq!(sp, translated_src_port);
                 assert_eq!(dp, 443);
                 assert!(data.len() <= usize::from(EXT_MSS));
-                if seg_idx > 0 {
+                if abs_idx > 0 {
                     assert_eq!(
                         flags & TCP_FLAG_CWR,
                         0,
                         "CWR must be cleared on non-first segment"
+                    );
+                }
+                let is_final_seg = abs_idx + 1 == total_segs;
+                if is_final_seg && is_last {
+                    assert_eq!(
+                        flags & (TCP_FLAG_FIN | TCP_FLAG_PSH),
+                        TCP_FLAG_FIN | TCP_FLAG_PSH,
+                        "final segment must retain FIN|PSH"
+                    );
+                } else {
+                    assert_eq!(
+                        flags & (TCP_FLAG_FIN | TCP_FLAG_PSH),
+                        0,
+                        "intermediate segment {abs_idx}/{total_segs} must clear FIN and PSH"
                     );
                 }
                 parsed_segs.push((seq, flags, data));
@@ -876,11 +989,17 @@ fn run_inbound_tcp_gro_path(
                 assert_eq!(rx_p0.csum_offset, 16);
                 assert_eq!(rx_p0.gso_size, EXT_MSS);
                 assert_eq!(rx_p0.num_buffers, 1);
-                for f in segment_tcp_ipv4(eth, rx_p0, &rx_l3)
-                    .expect("IO11 segment_tcp_ipv4 on GRO packet")
-                {
-                    let (seq, flags, data, sip, dip, _, dp) =
-                        verify_and_parse_eth_tcp(&f.bytes[VIRTIO_NET_HDR_LEN..]);
+                // Re-segment with our independent oracle (does NOT rely on production IO11).
+                let mut eth_gso = Vec::with_capacity(ETH_HDR_LEN + rx_l3.len());
+                eth_gso.extend_from_slice(&eth.encode());
+                eth_gso.extend_from_slice(&rx_l3);
+                let gso_h2 = P0NetHdr {
+                    hdr_len: rx_p0.hdr_len + ETH_HDR_LEN as u16,
+                    csum_start: rx_p0.csum_start + ETH_HDR_LEN as u16,
+                    ..rx_p0
+                };
+                for (_, seg_eth) in independent_nic_tso(gso_h2, &eth_gso) {
+                    let (seq, flags, data, sip, dip, _, dp) = verify_and_parse_eth_tcp(&seg_eth);
                     assert_eq!(sip, REMOTE_IP);
                     assert_eq!(dip, GUEST_IPV4_ADDR);
                     assert_eq!(dp, guest_port);
@@ -952,6 +1071,13 @@ fn run_inbound_tcp_gro_path(
     }
 
     deliver_gro_pkts(gro.flush_all());
+    // Kill PSH-lost-in-GRO mutant: the final inbound segment always carries TCP_FLAG_PSH.
+    assert!(
+        reassembled_segs
+            .iter()
+            .any(|(_, flags, _)| (*flags & TCP_FLAG_PSH) != 0),
+        "GroTable must preserve TCP_FLAG_PSH on final coalesced segment"
+    );
     let (reassembled, _) = reassemble_tcp_stream(base_seq, &reassembled_segs);
     (reassembled, hop1_pkts, gro_super_segs)
 }
@@ -1278,10 +1404,10 @@ fn it04_udp_and_quic_datagram_mtu_boundary_matrix() {
 
             // 2. Normal GSO_NONE UDP/QUIC datagram path.
             let (res, cap) = h.tx_submit_and_poll(ghdr, &l3);
-            assert!(matches!(res, TxPollResult::Forwarded(_)));
-            let (phdr, pl3) = cap.unwrap();
 
             if size <= max_udp_payload {
+                assert!(matches!(res, TxPollResult::Forwarded(_)));
+                let (phdr, pl3) = cap.unwrap();
                 let (nhdr, nl3, dmac, smac) =
                     match fwd.forward_outbound_with_arp(AGENT_1, phdr, &pl3, now_ns, &mut arp) {
                         OutboundArpOutcome::Send {
@@ -1363,11 +1489,122 @@ fn it04_udp_and_quic_datagram_mtu_boundary_matrix() {
                 assert!(guest_l3.len() <= usize::from(EXT_MTU));
                 assert_eq!(&guest_l3[28..], body.as_slice());
             } else {
-                // Honest observation: `partition0-io` (`IO10`/`IO11`/`IO12`) takes `ext_mss`
-                // rather than `ext_mtu` and does not currently drop oversized `GSO_NONE` UDP
-                // packets. Guest-side `net-core` enforces `max_transmission_unit = ext_mtu`
-                // (tested in `crates/linux-abi/tests/it04_guest_net_e2e.rs`).
-                assert!(pl3.len() > usize::from(EXT_MTU));
+                // P1-2: Partition 0 actively rejects oversized GSO_NONE UDP/QUIC frames.
+                assert_eq!(
+                    res,
+                    TxPollResult::Dropped(NetDropReason::FrameTooLarge),
+                    "size={size} UDP must be dropped by Partition 0 as FrameTooLarge"
+                );
+                assert!(cap.is_none(), "oversized UDP must never leak upstream");
+                let p0_udp_hdr = P0NetHdr {
+                    flags: ghdr.flags,
+                    gso_type: ghdr.gso_type,
+                    hdr_len: ghdr.hdr_len,
+                    gso_size: ghdr.gso_size,
+                    csum_start: ghdr.csum_start,
+                    csum_offset: ghdr.csum_offset,
+                    num_buffers: ghdr.num_buffers,
+                };
+                assert!(
+                    prepare_tx_frames(features, EXT_MSS, GW_MAC, P0_MAC, p0_udp_hdr, &l3).is_err(),
+                    "prepare_tx_frames must also reject oversized GSO_NONE UDP size={size}"
+                );
+            }
+        }
+
+        // Also reject oversized 60,000 B GSO_NONE UDP and oversized GSO_NONE TCP (1501 B, 4096 B).
+        let (_, jumbo_udp) = build_udp_l3(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            36_001,
+            443,
+            &vec![0x77; 60_000],
+            true,
+        );
+        let (jres, jcap) = h.tx_submit_and_poll(
+            GuestNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start: 20,
+                csum_offset: 6,
+                num_buffers: 0,
+            },
+            &jumbo_udp,
+        );
+        assert_eq!(jres, TxPollResult::Dropped(NetDropReason::FrameTooLarge));
+        assert!(jcap.is_none());
+
+        for tcp_data_len in [1461usize, 4056usize] {
+            let big_tcp = build_ipv4_pkt(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                IP_PROTO_TCP,
+                55,
+                0x4000,
+                &build_tcp_l4(
+                    GUEST_IPV4_ADDR,
+                    REMOTE_IP,
+                    36_002,
+                    443,
+                    1,
+                    1,
+                    TCP_FLAG_ACK | TCP_FLAG_PSH,
+                    &[],
+                    &vec![0x88; tcp_data_len],
+                    false,
+                ),
+            );
+            let (tres, tcap) = h.tx_submit_and_poll(GuestNetHdr::plain(), &big_tcp);
+            assert_eq!(tres, TxPollResult::Dropped(NetDropReason::FrameTooLarge));
+            assert!(tcap.is_none());
+        }
+
+        // P1-2: TCP GSO with 12-byte timestamp options (hdr_len = 52):
+        // gso_size = 1460 -> 52 + 1460 = 1512 > 1500 MUST be dropped as InvalidGsoSize;
+        // gso_size = 1448 -> 52 + 1448 = 1500 == ext_mtu MUST succeed with all segments <= 1500 B.
+        let ts_opts = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+        let ts_tcp = build_ipv4_pkt(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            IP_PROTO_TCP,
+            66,
+            0x4000,
+            &build_tcp_l4(
+                GUEST_IPV4_ADDR,
+                REMOTE_IP,
+                36_003,
+                443,
+                1000,
+                1,
+                TCP_FLAG_ACK | TCP_FLAG_PSH | TCP_FLAG_FIN,
+                &ts_opts,
+                &pattern_bytes(0xC3, 4096),
+                true,
+            ),
+        );
+        let (bad_ts_res, bad_ts_cap) =
+            h.tx_submit_and_poll(GuestNetHdr::tcpv4_gso(52, EXT_MSS, 20, 16), &ts_tcp);
+        assert_eq!(
+            bad_ts_res,
+            TxPollResult::Dropped(NetDropReason::InvalidGsoSize)
+        );
+        assert!(bad_ts_cap.is_none());
+
+        let (ok_ts_res, ok_ts_cap) =
+            h.tx_submit_and_poll(GuestNetHdr::tcpv4_gso(52, EXT_MSS - 12, 20, 16), &ts_tcp);
+        assert!(matches!(ok_ts_res, TxPollResult::Forwarded(_)));
+        let (ts_hdr, ts_l3) = ok_ts_cap.unwrap();
+        let ts_prep =
+            prepare_tx_frames(features, EXT_MSS, GW_MAC, P0_MAC, ts_hdr, &ts_l3).expect("ts GSO");
+        for ef in ts_prep.frames {
+            for (_, seg_eth) in independent_nic_tso(ef.hdr, &ef.bytes[VIRTIO_NET_HDR_LEN..]) {
+                assert!(
+                    seg_eth.len() <= MAX_ETH_FRAME_LEN,
+                    "TCP-with-options segment exceeded 1514 B: {}",
+                    seg_eth.len()
+                );
             }
         }
     }

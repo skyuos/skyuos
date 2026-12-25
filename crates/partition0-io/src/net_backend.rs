@@ -415,6 +415,8 @@ pub fn validate_and_clamp_packet(
     let is_fragmented = (flags_frag & IPV4_FRAG_MASK) != 0;
     let proto = payload[9];
 
+    let ext_mtu = usize::from(ext_mss).saturating_add(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN);
+
     let tcp_hdr_len = match hdr.gso_type {
         VIRTIO_NET_HDR_GSO_TCPV4 => {
             // Check 3 (§7.1): unfragmented IPv4 (total_len == payload.len() checked above).
@@ -442,8 +444,12 @@ pub fn validate_and_clamp_packet(
                 return Err(NetDropReason::BadHeaderLength);
             }
 
-            // Check 2 (§7.1): 0 < gso_size <= ext_mss.
-            if hdr.gso_size == 0 || hdr.gso_size > ext_mss {
+            // Check 2 (§7.1): 0 < gso_size <= ext_mss and hdr_len + gso_size <= ext_mtu
+            // so segments carrying IPv4/TCP options never exceed the external path MTU.
+            if hdr.gso_size == 0
+                || hdr.gso_size > ext_mss
+                || expected_hdr_len.saturating_add(usize::from(hdr.gso_size)) > ext_mtu
+            {
                 return Err(NetDropReason::InvalidGsoSize);
             }
 
@@ -458,6 +464,10 @@ pub fn validate_and_clamp_packet(
             // gso_size must be 0 when GSO_NONE.
             if hdr.gso_size != 0 {
                 return Err(NetDropReason::InvalidGsoSize);
+            }
+            // Non-GSO packets (UDP, QUIC, non-GSO TCP, ICMP) must fit within ext_mtu.
+            if payload.len() > ext_mtu {
+                return Err(NetDropReason::FrameTooLarge);
             }
 
             let parsed_tcp_len = if !is_fragmented && proto == IP_PROTO_TCP {
@@ -1348,7 +1358,12 @@ mod tests {
             &payload,
             true,
         );
-        let hdr = build_tso4_hdr(24, 32, EXT_MSS);
+        let oversize_hdr = build_tso4_hdr(24, 32, EXT_MSS);
+        assert_eq!(
+            validate_and_clamp_packet(NetDirection::Tx, EXT_MSS, oversize_hdr, &mut tso.clone()),
+            Err(NetDropReason::InvalidGsoSize)
+        );
+        let hdr = build_tso4_hdr(24, 32, EXT_MSS - 16); // 24 + 32 + 1444 == 1500 (ext_mtu)
         let res = validate_and_clamp_packet(NetDirection::Tx, EXT_MSS, hdr, &mut tso).unwrap();
         assert_eq!(res.ip_hdr_len, 24);
         assert_eq!(res.tcp_hdr_len, Some(32));
