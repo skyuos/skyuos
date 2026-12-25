@@ -1,11 +1,18 @@
-//! Bounded Kani proof harnesses for `net-core` frame parsers, checksum helpers,
+//! Bounded Kani proof harnesses for `net-core` 64 KiB frame parsers, checksum helpers,
 //! `GSO_TCPV4` offload validators/preparers, and L3 configuration guards (`NET40`, §4.3 & §7.1).
 //!
 //! Compiled strictly under `#[cfg(kani)]` so host and bare-metal builds are unaffected.
-//! Style mirrors `crates/partition0-io/src/net_backend_kani.rs`: small symbolic buffers keep
-//! CBMC runtime fast for CI `verify`, paired with `NET_MAX_PAYLOAD_LEN` (`65_523..=65_525` /
-//! `usize::MAX`) `VirtioNetHdr` and `u16::MAX` checksum-offset overflow boundary harnesses
-//! (full 65,524-byte heap-buffer fuzzing runs in `tests/net40_parser_props.rs`).
+//! Style mirrors `crates/partition0-io/src/net_backend_kani.rs`:
+//! - Full 64 KiB symbolic-length harnesses verify the read-only validators:
+//!   - `proof_validate_ipv4_l3_frame_64k` (`[u8; 65_535]`, exact bidirectional `Ok`/`Err`)
+//!   - `proof_validate_gso_tcpv4_hdr_64k` (`[u8; 65_525]`, §7.1 invariants + `PacketTooLarge`)
+//!   - `proof_tcp_payload_len_64k` (`[u8; 65_535]`)
+//!   (A 65,535-byte `&mut [u8]` Kani harness for `prepare_tx_gso_tcpv4` exceeded 8.5 GiB RAM in
+//!   CBMC; `65_525..=65_535`-byte consistent-`total_len` reject + buffer-untouched behavior is
+//!   verified deterministically in `tests/net40_parser_props.rs`, killing `gso.rs:367`.)
+//! - Small symbolic-array harnesses (`16..=80` bytes) verify bidirectional GSO errors for
+//!   symbolic `IHL = 5..=15`, looping checksum, RFC 1624, TCP option clamping (with independent
+//!   frame condition), and `Rx`/`Tx` GSO preparation without unwinding 32,762-iteration loops.
 
 use virtio_guest::net::{
     VirtioNetHdr, NET_MAX_PAYLOAD_LEN, VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_NEEDS_CSUM,
@@ -14,9 +21,9 @@ use virtio_guest::net::{
 
 use crate::checksum::{
     clamp_tcp_mss_ipv4, complete_partial_checksum, fill_tcp_checksum_ipv4, fold_checksum,
-    fold_ones_complement, ipv4_header_checksum, ipv4_pseudo_header_sum, ones_complement_sum,
-    tcp_payload_len, validate_ipv4_l3_frame, verify_l4_checksum, PacketError, IP_PROTO_TCP,
-    IP_PROTO_UDP, MAX_IPV4_HDR_LEN, MIN_IPV4_HDR_LEN, TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
+    fold_ones_complement, ipv4_header_checksum, ones_complement_sum, tcp_payload_len,
+    validate_ipv4_l3_frame, verify_l4_checksum, PacketError, IP_PROTO_TCP, IP_PROTO_UDP,
+    MAX_IPV4_HDR_LEN, MIN_IPV4_HDR_LEN, TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
 };
 use crate::config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
 use crate::device::NetDevice;
@@ -88,6 +95,249 @@ fn assert_bytes_eq(a: &[u8], b: &[u8]) {
     }
 }
 
+/// Independent RFC 791/1071 16-bit folded ones'-complement sum for a TCPv4 pseudo-header
+/// (avoids reusing `ipv4_pseudo_header_sum` so `proof_tcpv4_partial_csum_and_tcp_payload_len`
+/// is non-tautological).
+const fn spec_tcpv4_pseudo_sum(src: [u8; 4], dst: [u8; 4], l4_len: u16) -> u16 {
+    let mut sum: u32 = ((src[0] as u32) << 8) | (src[1] as u32);
+    sum += ((src[2] as u32) << 8) | (src[3] as u32);
+    sum += ((dst[0] as u32) << 8) | (dst[1] as u32);
+    sum += ((dst[2] as u32) << 8) | (dst[3] as u32);
+    sum += 6u32; // RFC 793 TCP protocol number
+    sum += l4_len as u32;
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum as u16
+}
+
+/// Shared bidirectional verifier for `validate_ipv4_l3_frame`: proves both
+/// "result implies condition" AND "first failing condition implies exact error variant".
+fn check_validate_ipv4_l3_frame(buf: &[u8], len: usize) {
+    let orig_ver = buf[0] >> 4;
+    let orig_ihl = buf[0] & 0x0F;
+    let orig_hdr_len = usize::from(orig_ihl) * 4;
+    let orig_total_len = u16::from_be_bytes([buf[2], buf[3]]);
+    let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
+    let orig_proto = buf[9];
+    let orig_src = [buf[12], buf[13], buf[14], buf[15]];
+    let orig_dst = [buf[16], buf[17], buf[18], buf[19]];
+
+    let res = validate_ipv4_l3_frame(&buf[..len]);
+    if len == 0 {
+        assert_eq!(res, Err(PacketError::EmptyPacket));
+        kani::cover!(true, "ipv4_err_empty");
+    } else if len < MIN_IPV4_HDR_LEN {
+        assert_eq!(res, Err(PacketError::TooShort { len }));
+        kani::cover!(true, "ipv4_err_too_short");
+    } else if orig_ver != 4 {
+        assert_eq!(res, Err(PacketError::NotIpv4 { version: orig_ver }));
+        kani::cover!(true, "ipv4_err_not_ipv4");
+    } else if orig_ihl < 5 || orig_hdr_len > len {
+        assert_eq!(res, Err(PacketError::InvalidIhl { ihl: orig_ihl, len }));
+        kani::cover!(true, "ipv4_err_invalid_ihl");
+    } else if usize::from(orig_total_len) < orig_hdr_len || usize::from(orig_total_len) != len {
+        assert_eq!(
+            res,
+            Err(PacketError::InvalidTotalLen {
+                total_len: orig_total_len,
+                hdr_len: orig_hdr_len,
+                frame_len: len,
+            })
+        );
+        kani::cover!(true, "ipv4_err_invalid_total_len");
+    } else {
+        let info = res.unwrap();
+        assert_eq!(info.hdr_len, orig_hdr_len);
+        assert_eq!(info.total_len, len);
+        assert_eq!(info.protocol, orig_proto);
+        assert_eq!(info.src, orig_src);
+        assert_eq!(info.dst, orig_dst);
+        assert_eq!(info.is_fragmented, orig_frag);
+        kani::cover!(!info.is_fragmented, "ipv4_ok_unfragmented");
+        kani::cover!(info.is_fragmented, "ipv4_ok_fragmented");
+    }
+}
+
+/// Shared bidirectional verifier for `validate_gso_tcpv4_hdr`: enforces every §7.1 invariant
+/// on `Ok` and exact first-match error classification on `Err` (including `PacketTooLarge`,
+/// `TruncatedTcpHeader`, `InvalidTcpDataOffset`, `InvalidGsoTcpFlags`, `EmptyTcpPayload`,
+/// `InvalidHeaderLen`, and `InvalidChecksumOffsets`).
+fn check_validate_gso_tcpv4_hdr(
+    hdr: &VirtioNetHdr,
+    buf: &[u8],
+    len: usize,
+    ext_mss: u16,
+    is_tx: bool,
+) -> bool {
+    let orig_ihl_bytes = usize::from(buf[0] & 0x0F) * 4;
+    let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
+    let orig_proto = buf[9];
+
+    let res = validate_gso_tcpv4_hdr(hdr, &buf[..len], ext_mss, is_tx);
+    if len > MAX_GSO_TCPV4_PAYLOAD_LEN {
+        assert_eq!(
+            res,
+            Err(GsoError::PacketTooLarge {
+                len,
+                max: MAX_GSO_TCPV4_PAYLOAD_LEN
+            })
+        );
+        return false;
+    }
+    if hdr.gso_type != VIRTIO_NET_HDR_GSO_TCPV4 {
+        assert_eq!(res, Err(GsoError::WrongGsoType(hdr.gso_type)));
+        kani::cover!(true, "gso_err_wrong_type");
+        return false;
+    }
+    let allowed_rx = VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID;
+    let bad_flags = if is_tx {
+        hdr.flags != VIRTIO_NET_HDR_F_NEEDS_CSUM
+    } else {
+        (hdr.flags & !allowed_rx) != 0 || (hdr.flags & allowed_rx) == allowed_rx
+    };
+    if bad_flags {
+        assert_eq!(res, Err(GsoError::InvalidFlags(hdr.flags)));
+        kani::cover!(true, "gso_err_flags");
+        return false;
+    }
+    let bad_nbufs = if is_tx {
+        hdr.num_buffers != 0
+    } else {
+        hdr.num_buffers > 1
+    };
+    if bad_nbufs {
+        assert_eq!(res, Err(GsoError::InvalidNumBuffers(hdr.num_buffers)));
+        kani::cover!(true, "gso_err_num_buffers");
+        return false;
+    }
+    let virtio_res = if is_tx {
+        hdr.validate_tx(len)
+    } else {
+        hdr.validate_rx(len)
+    };
+    if let Err(err) = virtio_res {
+        assert_eq!(res, Err(GsoError::InvalidVirtioHdr(err)));
+        kani::cover!(true, "gso_err_virtio_hdr");
+        return false;
+    }
+    if ext_mss == 0 || hdr.gso_size == 0 || hdr.gso_size > ext_mss {
+        assert_eq!(
+            res,
+            Err(GsoError::InvalidGsoSize {
+                gso_size: hdr.gso_size,
+                ext_mss
+            })
+        );
+        kani::cover!(true, "gso_err_gso_size");
+        return false;
+    }
+    if let Err(err) = validate_ipv4_l3_frame(&buf[..len]) {
+        assert_eq!(res, Err(GsoError::InvalidIpv4(err)));
+        kani::cover!(true, "gso_err_ipv4");
+        return false;
+    }
+    if orig_frag {
+        assert_eq!(res, Err(GsoError::FragmentedIpv4));
+        kani::cover!(true, "gso_err_frag");
+        return false;
+    }
+    if orig_proto != IP_PROTO_TCP {
+        assert_eq!(
+            res,
+            Err(GsoError::NotTcp {
+                protocol: orig_proto
+            })
+        );
+        kani::cover!(true, "gso_err_not_tcp");
+        return false;
+    }
+    let l4_len = len - orig_ihl_bytes;
+    if l4_len < MIN_TCP_HDR_LEN {
+        assert_eq!(res, Err(GsoError::TruncatedTcpHeader { len: l4_len }));
+        kani::cover!(true, "gso_err_trunc_tcp");
+        return false;
+    }
+    let data_offset = buf[orig_ihl_bytes + 12] >> 4;
+    let tcp_hdr_len = usize::from(data_offset) * 4;
+    if tcp_hdr_len < MIN_TCP_HDR_LEN || tcp_hdr_len > l4_len {
+        assert_eq!(
+            res,
+            Err(GsoError::InvalidTcpDataOffset {
+                data_offset,
+                l4_len
+            })
+        );
+        kani::cover!(true, "gso_err_data_offset");
+        return false;
+    }
+    let tcp_flags = buf[orig_ihl_bytes + 13];
+    if (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) != 0 {
+        assert_eq!(res, Err(GsoError::InvalidGsoTcpFlags { flags: tcp_flags }));
+        kani::cover!(true, "gso_err_tcp_flags");
+        return false;
+    }
+    if l4_len == tcp_hdr_len {
+        assert_eq!(res, Err(GsoError::EmptyTcpPayload));
+        kani::cover!(true, "gso_err_empty_payload");
+        return false;
+    }
+    let total_hdr_len = orig_ihl_bytes + tcp_hdr_len;
+    if usize::from(hdr.hdr_len) != total_hdr_len {
+        assert_eq!(
+            res,
+            Err(GsoError::InvalidHeaderLen {
+                hdr_len: hdr.hdr_len,
+                expected: total_hdr_len
+            })
+        );
+        kani::cover!(true, "gso_err_hdr_len");
+        return false;
+    }
+    let needs_csum = (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
+    let check_offsets = is_tx || needs_csum || hdr.csum_start != 0 || hdr.csum_offset != 0;
+    if check_offsets {
+        let start = usize::from(hdr.csum_start);
+        let offset = usize::from(hdr.csum_offset);
+        let end_ok = start
+            .checked_add(offset)
+            .and_then(|v| v.checked_add(2))
+            .is_some_and(|end| end <= total_hdr_len);
+        if start != orig_ihl_bytes || offset != TCP_CSUM_OFFSET || !end_ok {
+            assert_eq!(
+                res,
+                Err(GsoError::InvalidChecksumOffsets {
+                    csum_start: hdr.csum_start,
+                    csum_offset: hdr.csum_offset,
+                    expected_start: orig_ihl_bytes,
+                    expected_offset: TCP_CSUM_OFFSET,
+                })
+            );
+            kani::cover!(true, "gso_err_csum_offsets");
+            return false;
+        }
+    }
+
+    let info = res.unwrap();
+    assert_eq!(info.ip_hdr_len, orig_ihl_bytes);
+    assert!(info.ip_hdr_len >= MIN_IPV4_HDR_LEN && info.ip_hdr_len <= MAX_IPV4_HDR_LEN);
+    assert!(info.tcp_hdr_len >= MIN_TCP_HDR_LEN && info.tcp_hdr_len <= MAX_TCP_HDR_LEN);
+    assert_eq!(info.total_hdr_len, total_hdr_len);
+    assert_eq!(info.tcp_payload_len, l4_len - tcp_hdr_len);
+    assert_eq!(info.gso_size, hdr.gso_size);
+    assert_eq!(info.tcp_flags, tcp_flags);
+    kani::cover!(is_tx, "gso_ok_tx");
+    kani::cover!(!is_tx && hdr.flags == 0, "gso_ok_rx_plain");
+    kani::cover!(
+        !is_tx && hdr.flags == VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        "gso_ok_rx_needs_csum"
+    );
+    kani::cover!(
+        !is_tx && hdr.flags == VIRTIO_NET_HDR_F_DATA_VALID,
+        "gso_ok_rx_data_valid"
+    );
+    true
+}
+
 /// Dummy zero-sized transport for proving `NetDevice::try_new` bounds checks.
 struct DummyTransport;
 
@@ -142,81 +392,128 @@ impl NetTokenTransport for DummyTransport {
     }
 }
 
-/// Proves `validate_ipv4_l3_frame` is panic-free and exact for arbitrary header fields and
-/// slice lengths `0..=64` (covering all `Ok` and `Err` arms).
+// ---------------------------------------------------------------------------
+// Full 64 KiB symbolic-length harnesses (P1)
+// ---------------------------------------------------------------------------
+
+/// Proves `validate_ipv4_l3_frame` is panic-free with exact bidirectional `Ok`/`Err`
+/// classification for symbolic lengths `0..=65_535` (`u16::MAX`).
 #[kani::proof]
-fn proof_validate_ipv4_l3_frame_bounded() {
-    let mut buf = [0u8; 64];
+fn proof_validate_ipv4_l3_frame_64k() {
+    let mut buf = [0u8; u16::MAX as usize];
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
     seed_symbolic_ipv4_hdr(&mut buf);
 
-    let orig_ver = buf[0] >> 4;
-    let orig_ihl = buf[0] & 0x0F;
-    let orig_hdr_len = usize::from(orig_ihl) * 4;
-    let orig_total_len = u16::from_be_bytes([buf[2], buf[3]]);
+    check_validate_ipv4_l3_frame(&buf, len);
+    kani::cover!(len == NET_MAX_PAYLOAD_LEN, "ipv4_64k_exact_max_payload");
+    kani::cover!(len == u16::MAX as usize, "ipv4_64k_u16_max");
+}
+
+/// Proves `validate_gso_tcpv4_hdr` enforces §7.1 invariants and `PacketTooLarge` on full 64 KiB
+/// frames (`0..=65_525`) for both Tx and Rx (uses concrete `IHL = 5` write offset to keep CBMC
+/// fast; full bidirectional error classification for symbolic `IHL = 5..=15` runs in
+/// `proof_validate_gso_tcpv4_hdr_bounded`).
+#[kani::proof]
+fn proof_validate_gso_tcpv4_hdr_64k() {
+    let mut buf = [0u8; NET_MAX_PAYLOAD_LEN + 1];
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let is_tx: bool = kani::any();
+    let ext_mss: u16 = kani::any();
+    let hdr = any_virtio_net_hdr();
+
+    // Seed only the header bytes inspected by validate_gso_tcpv4_hdr (skip unused src/dst 12..20).
+    buf[0] = kani::any();
+    buf[2] = kani::any();
+    buf[3] = kani::any();
+    buf[6] = kani::any();
+    buf[7] = kani::any();
+    buf[9] = kani::any();
+    buf[20 + 12] = kani::any(); // data_offset (IHL=5)
+    buf[20 + 13] = kani::any(); // TCP flags (IHL=5)
+
     let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
     let orig_proto = buf[9];
-    let orig_src = [buf[12], buf[13], buf[14], buf[15]];
-    let orig_dst = [buf[16], buf[17], buf[18], buf[19]];
 
-    match validate_ipv4_l3_frame(&buf[..len]) {
+    match validate_gso_tcpv4_hdr(&hdr, &buf[..len], ext_mss, is_tx) {
         Ok(info) => {
-            assert_eq!(orig_ver, 4);
-            assert!(orig_ihl >= 5);
-            assert!(info.hdr_len >= MIN_IPV4_HDR_LEN && info.hdr_len <= MAX_IPV4_HDR_LEN);
-            assert_eq!(info.hdr_len, orig_hdr_len);
-            assert_eq!(info.hdr_len % 4, 0);
-            assert!(info.hdr_len <= len);
-            assert_eq!(info.total_len, usize::from(orig_total_len));
-            assert_eq!(info.total_len, len);
-            assert_eq!(info.protocol, orig_proto);
-            assert_eq!(info.src, orig_src);
-            assert_eq!(info.dst, orig_dst);
-            assert_eq!(info.is_fragmented, orig_frag);
-            kani::cover!(!info.is_fragmented, "ipv4_ok_unfragmented");
-            kani::cover!(info.is_fragmented, "ipv4_ok_fragmented");
+            assert!(len <= MAX_GSO_TCPV4_PAYLOAD_LEN);
+            assert!(ext_mss > 0 && info.gso_size > 0 && info.gso_size <= ext_mss);
+            assert!(!orig_frag && orig_proto == IP_PROTO_TCP);
+            assert_eq!(info.total_hdr_len, info.ip_hdr_len + info.tcp_hdr_len);
+            assert_eq!(usize::from(hdr.hdr_len), info.total_hdr_len);
+            assert_eq!(info.total_hdr_len + info.tcp_payload_len, len);
+            assert!(info.tcp_payload_len >= 1);
+            assert_eq!(info.tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_RST), 0);
+            kani::cover!(len == NET_MAX_PAYLOAD_LEN, "gso_64k_ok_exact_max");
+            kani::cover!(is_tx, "gso_64k_ok_tx");
+            kani::cover!(!is_tx, "gso_64k_ok_rx");
         }
-        Err(PacketError::EmptyPacket) => {
-            assert_eq!(len, 0);
-            kani::cover!(true, "ipv4_err_empty");
-        }
-        Err(PacketError::TooShort { len: got }) => {
-            assert!(len > 0 && len < MIN_IPV4_HDR_LEN);
-            assert_eq!(got, len);
-            kani::cover!(true, "ipv4_err_too_short");
-        }
-        Err(PacketError::NotIpv4 { version }) => {
-            assert_ne!(orig_ver, 4);
-            assert_eq!(version, orig_ver);
-            kani::cover!(true, "ipv4_err_not_ipv4");
-        }
-        Err(PacketError::InvalidIhl { ihl, len: got }) => {
-            assert!(orig_ihl < 5 || orig_hdr_len > len);
-            assert_eq!(ihl, orig_ihl);
-            assert_eq!(got, len);
-            kani::cover!(true, "ipv4_err_invalid_ihl");
-        }
-        Err(PacketError::InvalidTotalLen {
-            total_len,
-            hdr_len,
-            frame_len,
-        }) => {
-            assert!(
-                usize::from(orig_total_len) < orig_hdr_len || usize::from(orig_total_len) != len
+        Err(err) => {
+            if len > MAX_GSO_TCPV4_PAYLOAD_LEN {
+                assert_eq!(
+                    err,
+                    GsoError::PacketTooLarge {
+                        len,
+                        max: MAX_GSO_TCPV4_PAYLOAD_LEN
+                    }
+                );
+            }
+            kani::cover!(
+                matches!(err, GsoError::PacketTooLarge { .. }),
+                "gso_64k_err_too_large"
             );
-            assert_eq!(total_len, orig_total_len);
-            assert_eq!(hdr_len, orig_hdr_len);
-            assert_eq!(frame_len, len);
-            kani::cover!(true, "ipv4_err_invalid_total_len");
+            kani::cover!(
+                matches!(err, GsoError::TruncatedTcpHeader { .. }),
+                "gso_64k_err_trunc_tcp"
+            );
         }
-        Err(_) => unreachable!(),
     }
 }
 
+/// Proves `tcp_payload_len` is panic-free and exact across symbolic lengths `0..=65_535`.
+#[kani::proof]
+fn proof_tcp_payload_len_64k() {
+    let mut buf = [0u8; u16::MAX as usize];
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    seed_symbolic_ipv4_hdr(&mut buf);
+    buf[20 + 12] = kani::any(); // data_offset (IHL=5)
+
+    if let Some(plen) = tcp_payload_len(&buf[..len]) {
+        let info = validate_ipv4_l3_frame(&buf[..len]).unwrap();
+        assert!(!info.is_fragmented);
+        assert_eq!(info.protocol, IP_PROTO_TCP);
+        let d_off = usize::from(buf[info.hdr_len + 12] >> 4) * 4;
+        assert!(d_off >= MIN_TCP_HDR_LEN && info.hdr_len + d_off <= len);
+        assert_eq!(plen, len - info.hdr_len - d_off);
+        kani::cover!(plen == 0, "tcp_plen_64k_zero");
+        kani::cover!(len == u16::MAX as usize, "tcp_plen_64k_u16_max");
+    } else {
+        kani::cover!(true, "tcp_plen_64k_none");
+    }
+}
+
+/// Proves `validate_gso_tcpv4_hdr` enforces §7.1 invariants and exact bidirectional `Ok`/`Err`
+/// classification on `<= 80`-byte frames with symbolic `IHL = 5..=15` for both Tx and Rx.
+#[kani::proof]
+fn proof_validate_gso_tcpv4_hdr_bounded() {
+    let mut buf = [0u8; 80];
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let is_tx: bool = kani::any();
+    let ext_mss: u16 = kani::any();
+    let hdr = any_virtio_net_hdr();
+
+    seed_symbolic_ipv4_hdr(&mut buf);
+    seed_symbolic_tcp_at_ihl(&mut buf);
+
+    let _ = check_validate_gso_tcpv4_hdr(&hdr, &buf, len, ext_mss, is_tx);
+}
+
 /// Proves `VirtioNetHdr::validate_tx` and `validate_rx` are panic-free and fail closed across
-/// the exact 64 KiB token payload boundaries (`65_523`, `65_524`, `65_525`, and `usize::MAX`)
-/// for arbitrary header fields without allocating a 64 KiB CBMC byte array.
+/// the `65_523..=65_525` and `usize::MAX` boundaries.
 #[kani::proof]
 fn proof_64k_length_hdr_boundaries() {
     let hdr = any_virtio_net_hdr();
@@ -249,9 +546,14 @@ fn proof_64k_length_hdr_boundaries() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded checksum, RFC 1624, MSS clamping, and GSO preparation harnesses
+// ---------------------------------------------------------------------------
+
 /// Proves `complete_partial_checksum` is panic-free, overflow-free, leaves the buffer untouched
 /// on error or when `NEEDS_CSUM` is clear, rejects odd generic `csum_offset` and `gso_type != GSO_NONE`,
-/// and enforces RFC 768 non-zero UDP checksums.
+/// enforces RFC 768 non-zero UDP checksums, and produces valid TCP/UDP/generic checksum values
+/// (`verify_l4_checksum` on IPv4 TCP/UDP; seeded RFC 1071 sum on the generic path).
 #[kani::proof]
 #[kani::unwind(24)]
 fn proof_complete_partial_checksum_bounded() {
@@ -284,6 +586,7 @@ fn proof_complete_partial_checksum_bounded() {
                     .unwrap();
                 assert!(start < len && end <= len);
                 let field_pos = start + offset;
+                let written = u16::from_be_bytes([buf[field_pos], buf[field_pos + 1]]);
                 let info = validate_ipv4_l3_frame(&snap[..len]).ok();
                 let is_ipv4_tcp = matches!(
                     info,
@@ -302,7 +605,6 @@ fn proof_complete_partial_checksum_bounded() {
                             && offset == UDP_CSUM_OFFSET
                 );
                 if is_ipv4_udp {
-                    let written = u16::from_be_bytes([buf[field_pos], buf[field_pos + 1]]);
                     assert_ne!(written, 0);
                     kani::cover!(true, "csum_ok_ipv4_udp");
                 } else if is_ipv4_tcp {
@@ -337,9 +639,84 @@ fn proof_complete_partial_checksum_bounded() {
     }
 }
 
+/// Proves `complete_partial_checksum` computes exact RFC 1071 TCP, UDP (mapping `0x0000 -> 0xFFFF`),
+/// and generic seeded partial checksum values on compact concrete-length frames (kills C14/C15).
+#[kani::proof]
+#[kani::unwind(14)]
+fn proof_complete_partial_checksum_values() {
+    let mode: u8 = kani::any();
+    let s0: u8 = kani::any();
+    let s1: u8 = kani::any();
+    if mode == 0 {
+        let mut buf = [0u8; 40];
+        buf[0] = 0x45;
+        buf[2..4].copy_from_slice(&40u16.to_be_bytes());
+        buf[9] = IP_PROTO_TCP;
+        buf[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        buf[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        buf[32] = 0x50;
+        buf[33] = s0;
+        buf[36] = s1;
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: TCP_CSUM_OFFSET as u16,
+            num_buffers: 0,
+        };
+        complete_partial_checksum(&hdr, &mut buf).unwrap();
+        assert!(verify_l4_checksum(&buf));
+        kani::cover!(true, "csum_val_tcp_ok");
+    } else if mode == 1 {
+        let mut buf = [0u8; 28];
+        buf[0] = 0x45;
+        buf[2..4].copy_from_slice(&28u16.to_be_bytes());
+        buf[9] = IP_PROTO_UDP;
+        buf[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        buf[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        buf[20] = s0;
+        buf[21] = s1;
+        buf[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: UDP_CSUM_OFFSET as u16,
+            num_buffers: 0,
+        };
+        complete_partial_checksum(&hdr, &mut buf).unwrap();
+        let written = u16::from_be_bytes([buf[26], buf[27]]);
+        assert_ne!(written, 0);
+        assert!(verify_l4_checksum(&buf));
+        kani::cover!(true, "csum_val_udp_ok");
+    } else {
+        let seed = u16::from_be_bytes([s0, s1]);
+        let mut buf = [0x12u8, 0x34, s0, s1];
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 0,
+            csum_offset: 2,
+            num_buffers: 0,
+        };
+        complete_partial_checksum(&hdr, &mut buf).unwrap();
+        let mut sum = u32::from(seed) + 0x1234;
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        let expected = !(sum as u16);
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), expected);
+        kani::cover!(true, "csum_val_generic_ok");
+    }
+}
+
 /// Verifies `complete_partial_checksum` overflow and tail-boundary behavior across extreme
-/// `u16` offset combinations (`u16::MAX`, `u16::MAX - 1`, `len`, `len - 1`, `len - 2`, odd
-/// offsets) without allocating a 64 KiB CBMC byte array.
+/// `u16` offset combinations (`u16::MAX`, `u16::MAX - 1`, `len`, `len - 1`, `len - 2`, odd offsets).
 #[kani::proof]
 #[kani::unwind(12)]
 fn proof_complete_partial_checksum_overflow_boundaries() {
@@ -352,7 +729,7 @@ fn proof_complete_partial_checksum_overflow_boundaries() {
         1 => (len.saturating_sub(2) as u16, 0u16),
         2 => (len.saturating_sub(1) as u16, 0u16),
         3 => (len as u16, 0u16),
-        4 => (0u16, 1u16), // odd offset
+        4 => (0u16, 1u16),
         5 => (u16::MAX, 1u16),
         _ => (u16::MAX, u16::MAX),
     };
@@ -392,7 +769,9 @@ fn proof_complete_partial_checksum_overflow_boundaries() {
 
 /// Proves `clamp_tcp_mss_ipv4` terminates on malformed options (`opt_len` 0/1, overrunning
 /// `data_offset`, EOL, MSS len != 4, multiple MSS options, non-SYN, fragments), never panics,
-/// leaves the buffer untouched on `Err` / `Ok(false)`, and clamps every valid MSS option `<= max_mss`.
+/// matches an independent RFC 793 frame condition (only spec-visited MSS value bytes and the
+/// TCP checksum bytes may change, killing `opt_len < 2 -> < 1`), and clamps every valid MSS
+/// option `<= max_mss`.
 #[kani::proof]
 #[kani::unwind(16)]
 fn proof_clamp_tcp_mss_ipv4_bounded() {
@@ -415,44 +794,63 @@ fn proof_clamp_tcp_mss_ipv4_bounded() {
     match clamp_tcp_mss_ipv4(&mut buf[..len], max_mss) {
         Ok(clamped) => {
             let info = validate_ipv4_l3_frame(&snap[..len]).unwrap();
-            if !clamped {
-                assert_bytes_eq(&buf[..len], &snap[..len]);
-                kani::cover!(true, "clamp_ok_unchanged");
-            } else {
-                assert!(!info.is_fragmented);
-                assert_eq!(info.protocol, IP_PROTO_TCP);
-                let l4 = &buf[info.hdr_len..len];
-                assert!(l4.len() >= MIN_TCP_HDR_LEN);
-                assert_ne!(l4[13] & TCP_FLAG_SYN, 0);
-                let data_offset = usize::from(l4[12] >> 4) * 4;
-                assert!(data_offset >= MIN_TCP_HDR_LEN && data_offset <= l4.len());
+            let mut allowed = [false; 52];
+            let mut spec_clamped = false;
 
-                // Re-scan option list: every valid MSS option before EOL/malformed is <= max_mss.
-                let mut i = MIN_TCP_HDR_LEN;
-                while i < data_offset {
-                    let kind = l4[i];
-                    if kind == SPEC_TCP_OPT_EOL {
-                        break;
+            if !info.is_fragmented
+                && info.protocol == IP_PROTO_TCP
+                && len - info.hdr_len >= MIN_TCP_HDR_LEN
+                && (snap[info.hdr_len + 13] & TCP_FLAG_SYN) != 0
+            {
+                let data_offset = usize::from(snap[info.hdr_len + 12] >> 4) * 4;
+                if data_offset >= MIN_TCP_HDR_LEN && data_offset <= len - info.hdr_len {
+                    let mut i = MIN_TCP_HDR_LEN;
+                    while i < data_offset {
+                        let kind = snap[info.hdr_len + i];
+                        if kind == SPEC_TCP_OPT_EOL {
+                            break;
+                        }
+                        if kind == SPEC_TCP_OPT_NOP {
+                            i += 1;
+                            continue;
+                        }
+                        if i + 1 >= data_offset {
+                            break;
+                        }
+                        let opt_len = usize::from(snap[info.hdr_len + i + 1]);
+                        if opt_len < 2 || i + opt_len > data_offset {
+                            break;
+                        }
+                        if kind == SPEC_TCP_OPT_MSS && opt_len == SPEC_TCP_OPT_MSS_LEN {
+                            let off = info.hdr_len + i + 2;
+                            let orig_mss = u16::from_be_bytes([snap[off], snap[off + 1]]);
+                            let new_mss = u16::from_be_bytes([buf[off], buf[off + 1]]);
+                            assert!(new_mss <= max_mss);
+                            if orig_mss > max_mss {
+                                allowed[off] = true;
+                                allowed[off + 1] = true;
+                                spec_clamped = true;
+                            }
+                        }
+                        i += opt_len;
                     }
-                    if kind == SPEC_TCP_OPT_NOP {
-                        i += 1;
-                        continue;
+                    if spec_clamped {
+                        allowed[info.hdr_len + TCP_CSUM_OFFSET] = true;
+                        allowed[info.hdr_len + TCP_CSUM_OFFSET + 1] = true;
                     }
-                    if i + 1 >= data_offset {
-                        break;
-                    }
-                    let opt_len = usize::from(l4[i + 1]);
-                    if opt_len < 2 || i + opt_len > data_offset {
-                        break;
-                    }
-                    if kind == SPEC_TCP_OPT_MSS && opt_len == SPEC_TCP_OPT_MSS_LEN {
-                        let mss = u16::from_be_bytes([l4[i + 2], l4[i + 3]]);
-                        assert!(mss <= max_mss);
-                    }
-                    i += opt_len;
                 }
-                kani::cover!(true, "clamp_ok_modified");
             }
+
+            assert_eq!(clamped, spec_clamped);
+            if len > 0 {
+                let idx: usize = kani::any();
+                kani::assume(idx < len);
+                if !allowed[idx] {
+                    assert_eq!(buf[idx], snap[idx]);
+                }
+            }
+            kani::cover!(!clamped, "clamp_ok_unchanged");
+            kani::cover!(clamped, "clamp_ok_modified");
         }
         Err(_) => {
             assert_bytes_eq(&buf[..len], &snap[..len]);
@@ -461,118 +859,68 @@ fn proof_clamp_tcp_mss_ipv4_bounded() {
     }
 }
 
-/// Proves `validate_gso_tcpv4_hdr` enforces every §7.1 invariant for both Tx and Rx across
-/// untrusted `VirtioNetHdr`, `ext_mss`, IPv4/TCP headers, `SYN`/`RST`, empty payloads,
-/// non-TCP/fragmented packets, and truncated TCP headers (`IHL = 7, total_len = 40`).
-#[kani::proof]
-fn proof_validate_gso_tcpv4_hdr_bounded() {
-    let mut buf = [0u8; 80];
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
-    let is_tx: bool = kani::any();
-    let ext_mss: u16 = kani::any();
-    let hdr = any_virtio_net_hdr();
-
-    seed_symbolic_ipv4_hdr(&mut buf);
-    seed_symbolic_tcp_at_ihl(&mut buf);
-
-    let orig_ihl_bytes = usize::from(buf[0] & 0x0F) * 4;
-    let orig_frag = (u16::from_be_bytes([buf[6], buf[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
-    let orig_proto = buf[9];
-
-    match validate_gso_tcpv4_hdr(&hdr, &buf[..len], ext_mss, is_tx) {
-        Ok(info) => {
-            assert!(len <= MAX_GSO_TCPV4_PAYLOAD_LEN);
-            assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
-            assert!(ext_mss > 0 && hdr.gso_size > 0 && hdr.gso_size <= ext_mss);
-            assert_eq!(info.gso_size, hdr.gso_size);
-            if is_tx {
-                assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
-                assert_eq!(hdr.num_buffers, 0);
-            } else {
-                let allowed = VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID;
-                assert_eq!(hdr.flags & !allowed, 0);
-                assert_ne!(hdr.flags & allowed, allowed);
-                assert!(hdr.num_buffers <= 1);
-            }
-            assert!(!orig_frag);
-            assert_eq!(orig_proto, IP_PROTO_TCP);
-            assert_eq!(info.ip_hdr_len, orig_ihl_bytes);
-            assert!(info.ip_hdr_len >= MIN_IPV4_HDR_LEN && info.ip_hdr_len <= MAX_IPV4_HDR_LEN);
-            assert!(info.tcp_hdr_len >= MIN_TCP_HDR_LEN && info.tcp_hdr_len <= MAX_TCP_HDR_LEN);
-            assert_eq!(info.tcp_hdr_len % 4, 0);
-            assert_eq!(info.total_hdr_len, info.ip_hdr_len + info.tcp_hdr_len);
-            assert_eq!(usize::from(hdr.hdr_len), info.total_hdr_len);
-            assert!(info.tcp_payload_len >= 1);
-            assert_eq!(info.total_hdr_len + info.tcp_payload_len, len);
-            assert_eq!(info.tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_RST), 0);
-            let needs_csum = (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
-            if is_tx || needs_csum || hdr.csum_start != 0 || hdr.csum_offset != 0 {
-                assert_eq!(usize::from(hdr.csum_start), info.ip_hdr_len);
-                assert_eq!(usize::from(hdr.csum_offset), TCP_CSUM_OFFSET);
-                assert!(
-                    usize::from(hdr.csum_start) + usize::from(hdr.csum_offset) + 2
-                        <= info.total_hdr_len
-                );
-            }
-            kani::cover!(is_tx, "gso_ok_tx");
-            kani::cover!(!is_tx && hdr.flags == 0, "gso_ok_rx_plain");
-            kani::cover!(
-                !is_tx && hdr.flags == VIRTIO_NET_HDR_F_NEEDS_CSUM,
-                "gso_ok_rx_needs_csum"
-            );
-            kani::cover!(
-                !is_tx && hdr.flags == VIRTIO_NET_HDR_F_DATA_VALID,
-                "gso_ok_rx_data_valid"
-            );
-        }
-        Err(err) => {
-            kani::cover!(
-                matches!(err, GsoError::WrongGsoType(_)),
-                "gso_err_wrong_type"
-            );
-            kani::cover!(matches!(err, GsoError::InvalidFlags(_)), "gso_err_flags");
-            kani::cover!(
-                matches!(err, GsoError::InvalidNumBuffers(_)),
-                "gso_err_num_buffers"
-            );
-            kani::cover!(
-                matches!(err, GsoError::InvalidGsoSize { .. }),
-                "gso_err_gso_size"
-            );
-            kani::cover!(matches!(err, GsoError::FragmentedIpv4), "gso_err_frag");
-            kani::cover!(matches!(err, GsoError::NotTcp { .. }), "gso_err_not_tcp");
-            kani::cover!(
-                matches!(err, GsoError::TruncatedTcpHeader { .. }),
-                "gso_err_trunc_tcp"
-            );
-            kani::cover!(
-                matches!(err, GsoError::InvalidTcpDataOffset { .. }),
-                "gso_err_data_offset"
-            );
-            kani::cover!(
-                matches!(err, GsoError::InvalidGsoTcpFlags { .. }),
-                "gso_err_tcp_flags"
-            );
-            kani::cover!(
-                matches!(err, GsoError::EmptyTcpPayload),
-                "gso_err_empty_payload"
-            );
-            kani::cover!(
-                matches!(err, GsoError::InvalidHeaderLen { .. }),
-                "gso_err_hdr_len"
-            );
-            kani::cover!(
-                matches!(err, GsoError::InvalidChecksumOffsets { .. }),
-                "gso_err_csum_offsets"
-            );
-        }
-    }
+/// Independent loop-free RFC 1071 TCP checksum for our 48-byte `IHL=5` SYN segment (only
+/// nonzero words at `l4[12..14]` and `l4[20..28]` contribute).
+fn spec_tcp_csum_48(buf: &[u8; 48]) -> u16 {
+    let mut sum = u32::from(spec_tcpv4_pseudo_sum([10, 0, 0, 2], [10, 0, 0, 1], 28));
+    sum += u32::from(u16::from_be_bytes([buf[32], buf[33]])); // data_offset + flags
+    sum += u32::from(u16::from_be_bytes([buf[40], buf[41]])); // opts[0..2]
+    sum += u32::from(u16::from_be_bytes([buf[42], buf[43]])); // opts[2..4]
+    sum += u32::from(u16::from_be_bytes([buf[44], buf[45]])); // opts[4..6]
+    sum += u32::from(u16::from_be_bytes([buf[46], buf[47]])); // opts[6..8]
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    !(sum as u16)
 }
 
-/// Proves `validate_and_prepare_rx_gso_tcpv4` is panic-free, leaves the buffer untouched on
-/// error or when `NEEDS_CSUM` is clear, and completes the TCP checksum strictly from the wire
-/// seed when `NEEDS_CSUM` is set.
+/// Proves `clamp_tcp_mss_ipv4`'s RFC 1624 incremental checksum update preserves valid TCP
+/// checksums for both even- and odd-aligned MSS options on a compact 48-byte SYN segment.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_clamp_tcp_mss_ipv4_rfc1624() {
+    let mut buf = [0u8; 48]; // IPv4 (20) + TCP (20) + 8 option bytes
+    let max_mss: u16 = kani::any();
+    let odd_align: bool = kani::any();
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&48u16.to_be_bytes());
+    buf[9] = IP_PROTO_TCP;
+    buf[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    buf[16..20].copy_from_slice(&[10, 0, 0, 1]);
+    buf[20 + 12] = 0x70; // data_offset = 7 (28 bytes)
+    buf[20 + 13] = TCP_FLAG_SYN;
+    let cur_mss: u16 = kani::any();
+    if odd_align {
+        // NOP shifts MSS option to odd byte offset 21 (value at 23..25).
+        buf[40] = SPEC_TCP_OPT_NOP;
+        buf[41] = SPEC_TCP_OPT_MSS;
+        buf[42] = SPEC_TCP_OPT_MSS_LEN as u8;
+        buf[43..45].copy_from_slice(&cur_mss.to_be_bytes());
+    } else {
+        buf[40] = SPEC_TCP_OPT_MSS;
+        buf[41] = SPEC_TCP_OPT_MSS_LEN as u8;
+        buf[42..44].copy_from_slice(&cur_mss.to_be_bytes());
+    }
+    let init_csum = spec_tcp_csum_48(&buf);
+    buf[20 + TCP_CSUM_OFFSET..20 + TCP_CSUM_OFFSET + 2].copy_from_slice(&init_csum.to_be_bytes());
+
+    let clamped = clamp_tcp_mss_ipv4(&mut buf, max_mss).unwrap();
+    assert_eq!(clamped, cur_mss > max_mss);
+    let got_csum = u16::from_be_bytes([buf[20 + TCP_CSUM_OFFSET], buf[20 + TCP_CSUM_OFFSET + 1]]);
+    let expected_csum = spec_tcp_csum_48(&buf);
+    // Allow +0 (0x0000) / -0 (0xFFFF) ones'-complement equivalence.
+    assert!(
+        got_csum == expected_csum
+            || (got_csum == 0 && expected_csum == 0xFFFF)
+            || (got_csum == 0xFFFF && expected_csum == 0)
+    );
+    kani::cover!(clamped && !odd_align, "rfc1624_even_clamped");
+    kani::cover!(clamped && odd_align, "rfc1624_odd_clamped");
+    kani::cover!(!clamped, "rfc1624_unclamped");
+}
+
+/// Proves `validate_and_prepare_rx_gso_tcpv4` is panic-free on `<= 48`-byte frames, leaves the
+/// buffer untouched on error or when `NEEDS_CSUM` is clear, and completes the TCP checksum
+/// strictly from the wire seed when `NEEDS_CSUM` is set.
 #[kani::proof]
 #[kani::unwind(18)]
 fn proof_validate_and_prepare_rx_gso_tcpv4_bounded() {
@@ -615,9 +963,10 @@ fn proof_validate_and_prepare_rx_gso_tcpv4_bounded() {
     }
 }
 
-/// Proves `prepare_tx_gso_tcpv4` is panic-free, leaves the buffer untouched on error, clamps
-/// `requested_gso_size` to `ext_mss`, writes the exact uncomplemented IPv4 pseudo-header sum,
-/// and produces a header accepted by `validate_gso_tcpv4_hdr(..., is_tx = true)`.
+/// Proves `prepare_tx_gso_tcpv4` is panic-free on `<= 80`-byte frames, leaves the buffer
+/// untouched on error, clamps `requested_gso_size` to `ext_mss`, writes the exact
+/// uncomplemented IPv4 pseudo-header sum, and produces a header accepted by
+/// `validate_gso_tcpv4_hdr(..., is_tx = true)`.
 #[kani::proof]
 #[kani::unwind(4)]
 fn proof_prepare_tx_gso_tcpv4_bounded() {
@@ -644,7 +993,7 @@ fn proof_prepare_tx_gso_tcpv4_bounded() {
             assert_eq!(usize::from(hdr.csum_start), orig_ihl_bytes);
             assert_eq!(usize::from(hdr.csum_offset), TCP_CSUM_OFFSET);
             let l4_len = (len - orig_ihl_bytes) as u16;
-            let expected_partial = tcpv4_gso_partial_checksum(orig_src, orig_dst, l4_len);
+            let expected_partial = spec_tcpv4_pseudo_sum(orig_src, orig_dst, l4_len);
             let csum_pos = orig_ihl_bytes + TCP_CSUM_OFFSET;
             assert_eq!(
                 u16::from_be_bytes([buf[csum_pos], buf[csum_pos + 1]]),
@@ -753,38 +1102,19 @@ fn proof_l3_config_new_and_net_device_try_new() {
     }
 }
 
-/// Proves `tcpv4_gso_partial_checksum` idempotence and `tcp_payload_len` exact bounds.
+/// Proves `tcpv4_gso_partial_checksum` matches an independent RFC 791/1071 pseudo-header sum
+/// and is idempotent under ones'-complement folding (non-tautological).
 #[kani::proof]
 #[kani::unwind(4)]
-fn proof_tcpv4_partial_csum_and_tcp_payload_len() {
+fn proof_tcpv4_partial_csum_spec() {
     let src: [u8; 4] = kani::any();
     let dst: [u8; 4] = kani::any();
     let l4_len: u16 = kani::any();
     let partial = tcpv4_gso_partial_checksum(src, dst, l4_len);
-    assert_eq!(
-        partial,
-        fold_ones_complement(ipv4_pseudo_header_sum(src, dst, IP_PROTO_TCP, l4_len))
-    );
+    assert_eq!(partial, spec_tcpv4_pseudo_sum(src, dst, l4_len));
     assert_eq!(fold_ones_complement(u32::from(partial)), partial);
-
-    let mut pkt = [0u8; 64];
-    let pkt_len: usize = kani::any();
-    kani::assume(pkt_len <= pkt.len());
-    seed_symbolic_ipv4_hdr(&mut pkt);
-    seed_symbolic_tcp_at_ihl(&mut pkt);
-
-    if let Some(plen) = tcp_payload_len(&pkt[..pkt_len]) {
-        let info = validate_ipv4_l3_frame(&pkt[..pkt_len]).unwrap();
-        assert!(!info.is_fragmented);
-        assert_eq!(info.protocol, IP_PROTO_TCP);
-        let d_off = usize::from(pkt[info.hdr_len + 12] >> 4) * 4;
-        assert!(d_off >= MIN_TCP_HDR_LEN && info.hdr_len + d_off <= pkt_len);
-        assert_eq!(plen, pkt_len - info.hdr_len - d_off);
-        kani::cover!(plen == 0, "tcp_plen_zero");
-        kani::cover!(plen > 0, "tcp_plen_nonzero");
-    } else {
-        kani::cover!(true, "tcp_plen_none");
-    }
+    kani::cover!(partial == 0xFFFF, "partial_csum_all_ones");
+    kani::cover!(partial != 0 && partial != 0xFFFF, "partial_csum_mid");
 }
 
 /// Proves `ipv4_header_checksum` domain (`20..=60`, multiple of 4) and independence from
@@ -815,9 +1145,9 @@ fn proof_ipv4_header_checksum_bounded() {
     }
 }
 
-/// Proves `fill_tcp_checksum_ipv4` handles fragmented/non-TCP no-ops, rejects `l4.len() < 20`,
-/// leaves buffers untouched on error, and produces a valid RFC 1071 checksum at the exact
-/// 20-byte TCP header boundary.
+/// Proves `fill_tcp_checksum_ipv4` handles fragmented/non-TCP no-ops, rejects `l4.len() < 20`
+/// and short IPv4 frames, leaves buffers untouched on error, and produces a valid RFC 1071
+/// checksum at the exact 20-byte TCP header boundary.
 #[kani::proof]
 #[kani::unwind(16)]
 fn proof_fill_tcp_checksum_ipv4_bounded() {

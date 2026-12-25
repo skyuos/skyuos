@@ -1,14 +1,16 @@
 //! Deterministic property tests and `NET02` follow-up regression tests for `NET40-kani-net-parsers`.
 //!
-//! Uses a pure-Rust seeded PRNG (`SplitMix64`, zero external crates) to fuzz tens of thousands of
-//! untrusted 64 KiB `virtio_net_hdr` + IPv4/TCP/UDP/IPv6 frames across:
+//! Uses a pure-Rust seeded PRNG (`SplitMix64`, zero external crates) with optional `NET40_SEED`
+//! environment variable override (seed + case index printed on failure) to fuzz tens of
+//! thousands of untrusted 64 KiB `virtio_net_hdr` + IPv4/TCP/UDP/IPv6 frames across:
 //! - `validate_ipv4_l3_frame`
 //! - `complete_partial_checksum`
-//! - `clamp_tcp_mss_ipv4`
+//! - `clamp_tcp_mss_ipv4` (including independent frame-condition check)
 //! - `validate_gso_tcpv4_hdr`
 //! - `validate_and_prepare_rx_gso_tcpv4`
-//! - `prepare_tx_gso_tcpv4`
-//! - `NetDevice::receive` (single accounting event, zero slot leaks, no non-GSO > `ext_mtu`)
+//! - `prepare_tx_gso_tcpv4` (including `65_525..=65_535`-byte consistent-`total_len` rejections)
+//! - `NetDevice::receive` (non-vacuous GSO + non-GSO acceptance, drop coverage, single
+//!   accounting event, zero slot leaks, no non-GSO > `ext_mtu`)
 //!
 //! Also folds in the non-blocking `NET02` follow-up items from Fable review `8059067364`.
 
@@ -21,8 +23,9 @@ use net_core::{
     tcp_payload_len, tcpv4_gso_partial_checksum, validate_and_prepare_rx_gso_tcpv4,
     validate_gso_tcpv4_hdr, validate_ipv4_l3_frame, verify_l4_checksum, GsoError, NetDevice,
     NetTokenTransport, PacketError, RxFillStatus, TransportError, TransportSlotCounts,
-    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, MAX_GSO_TCPV4_PAYLOAD_LEN, TCP_CSUM_OFFSET,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, UDP_CSUM_OFFSET,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, MAX_GSO_TCPV4_PAYLOAD_LEN, MIN_IPV4_HDR_LEN,
+    TCP_CSUM_OFFSET, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    UDP_CSUM_OFFSET,
 };
 use smoltcp::phy::{Device, PacketMeta, TxToken};
 use smoltcp::time::Instant;
@@ -33,8 +36,16 @@ use virtio_guest::net::{
 };
 
 // ---------------------------------------------------------------------------
-// Pure-Rust deterministic PRNG (SplitMix64)
+// Pure-Rust deterministic PRNG (SplitMix64) with NET40_SEED override
 // ---------------------------------------------------------------------------
+
+fn test_seed(default_seed: u64) -> u64 {
+    std::env::var("NET40_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|base| base ^ default_seed)
+        .unwrap_or(default_seed)
+}
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -83,11 +94,12 @@ impl Rng {
 }
 
 // ---------------------------------------------------------------------------
-// Frame builders & helpers
+// Frame builders & independent spec helpers
 // ---------------------------------------------------------------------------
 
 const SRC_IP: [u8; 4] = [10, 0, 0, 2];
 const DST_IP: [u8; 4] = [10, 0, 0, 1];
+const SPEC_IPV4_FRAG_MASK: u16 = 0x3FFF;
 
 fn build_ipv4_tcp_frame(
     ip_opts: &[u8],
@@ -163,6 +175,62 @@ fn build_ipv4_udp_frame(payload: &[u8], force_zero_csum: bool) -> Vec<u8> {
         l4[UDP_CSUM_OFFSET..UDP_CSUM_OFFSET + 2].copy_from_slice(&csum.to_be_bytes());
     }
     frame
+}
+
+/// Independent RFC 793 TCP option spec model: computes whether any well-formed MSS option
+/// strictly before EOL or any invalid option (`opt_len < 2` or overrun) would be clamped,
+/// marks strictly the allowed-to-change byte positions (MSS value bytes + TCP checksum bytes),
+/// and returns the starting byte indices of all spec-visited valid MSS value fields.
+fn spec_clamp_frame(orig: &[u8], max_mss: u16) -> (bool, Vec<bool>, Vec<usize>) {
+    let mut allowed = vec![false; orig.len()];
+    let mut mss_positions = Vec::new();
+    let Ok(info) = validate_ipv4_l3_frame(orig) else {
+        return (false, allowed, mss_positions);
+    };
+    if info.is_fragmented || info.protocol != IP_PROTO_TCP {
+        return (false, allowed, mss_positions);
+    }
+    let l4 = &orig[info.hdr_len..];
+    if l4.len() < 20 || (l4[13] & TCP_FLAG_SYN) == 0 {
+        return (false, allowed, mss_positions);
+    }
+    let data_offset = usize::from(l4[12] >> 4) * 4;
+    if data_offset < 20 || data_offset > l4.len() {
+        return (false, allowed, mss_positions);
+    }
+    let mut clamped = false;
+    let mut i = 20usize;
+    while i < data_offset {
+        match l4[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                if i + 1 >= data_offset {
+                    break;
+                }
+                let opt_len = usize::from(l4[i + 1]);
+                // RFC 793: every non-EOL/NOP option must have opt_len >= 2 and fit in header.
+                if opt_len < 2 || i + opt_len > data_offset {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    mss_positions.push(info.hdr_len + i + 2);
+                    let mss = u16::from_be_bytes([l4[i + 2], l4[i + 3]]);
+                    if mss > max_mss {
+                        allowed[info.hdr_len + i + 2] = true;
+                        allowed[info.hdr_len + i + 3] = true;
+                        clamped = true;
+                    }
+                }
+                i += opt_len;
+            }
+        }
+    }
+    if clamped {
+        allowed[info.hdr_len + TCP_CSUM_OFFSET] = true;
+        allowed[info.hdr_len + TCP_CSUM_OFFSET + 1] = true;
+    }
+    (clamped, allowed, mss_positions)
 }
 
 fn random_hdr(rng: &mut Rng) -> VirtioNetHdr {
@@ -269,23 +337,24 @@ fn generate_untrusted_frame(rng: &mut Rng) -> (VirtioNetHdr, Vec<u8>) {
             let mut f =
                 build_ipv4_tcp_frame(&ip_opts, &tcp_opts, flags, &pay, frag, rng.next_bool());
             if rng.range(3) == 0 {
-                // Corrupt a random header byte.
                 let idx = rng.range(f.len());
                 f[idx] ^= rng.next_u8();
             }
             f
         }
         4 => {
-            // Large/64 KiB GSO-shaped TCPv4 frame (up to NET_MAX_PAYLOAD_LEN + 1)
+            // Large/64 KiB GSO-shaped TCPv4 frame (up to 65_535 with consistent total_len)
             let ip_opt_words = rng.range(4);
             let tcp_opt_words = rng.range(4);
             let ip_opts = vec![0u8; ip_opt_words * 4];
             let tcp_opts = vec![0u8; tcp_opt_words * 4];
-            let max_pay = NET_MAX_PAYLOAD_LEN - (20 + ip_opts.len()) - (20 + tcp_opts.len());
-            let pay_len = match rng.range(5) {
+            let hdr_total = (20 + ip_opts.len()) + (20 + tcp_opts.len());
+            let max_pay = NET_MAX_PAYLOAD_LEN - hdr_total;
+            let pay_len = match rng.range(6) {
                 0 => max_pay,
                 1 => max_pay.saturating_sub(1),
                 2 => 1 + rng.range(200),
+                3 => (u16::MAX as usize) - hdr_total - rng.range(11), // 65_525..=65_535
                 _ => 1500 + rng.range(max_pay.saturating_sub(1500)),
             };
             let mut pay = vec![0xA5u8; pay_len];
@@ -298,11 +367,7 @@ fn generate_untrusted_frame(rng: &mut Rng) -> (VirtioNetHdr, Vec<u8>) {
                 2 => TCP_FLAG_ACK | TCP_FLAG_FIN,
                 _ => TCP_FLAG_ACK | TCP_FLAG_PSH,
             };
-            let mut f = build_ipv4_tcp_frame(&ip_opts, &tcp_opts, flags, &pay, 0, rng.next_bool());
-            if rng.range(10) == 0 {
-                f.push(0xFF); // 1 byte trailing / over 65_524
-            }
-            f
+            build_ipv4_tcp_frame(&ip_opts, &tcp_opts, flags, &pay, 0, rng.next_bool())
         }
         5 => {
             // Valid or slightly mutated UDP frame
@@ -357,7 +422,6 @@ fn craft_tcp_options(rng: &mut Rng) -> Vec<u8> {
                 i += 1;
             }
             2 | 3 => {
-                // Valid MSS option (maybe > ext_mss)
                 if i + 4 <= opts.len() {
                     opts[i] = 2;
                     opts[i + 1] = 4;
@@ -370,7 +434,6 @@ fn craft_tcp_options(rng: &mut Rng) -> Vec<u8> {
                 }
             }
             4 => {
-                // MSS with bad opt_len != 4
                 opts[i] = 2;
                 if i + 1 < opts.len() {
                     opts[i + 1] = [0, 1, 2, 3, 5, 255][rng.range(6)];
@@ -378,7 +441,6 @@ fn craft_tcp_options(rng: &mut Rng) -> Vec<u8> {
                 break;
             }
             5 => {
-                // Unknown option with opt_len 0 or 1
                 opts[i] = 30;
                 if i + 1 < opts.len() {
                     opts[i + 1] = if rng.next_bool() { 0 } else { 1 };
@@ -386,7 +448,6 @@ fn craft_tcp_options(rng: &mut Rng) -> Vec<u8> {
                 break;
             }
             6 => {
-                // Option overrunning data_offset
                 opts[i] = 31;
                 if i + 1 < opts.len() {
                     opts[i + 1] = (opts.len() - i + 1 + rng.range(10)).min(255) as u8;
@@ -394,7 +455,6 @@ fn craft_tcp_options(rng: &mut Rng) -> Vec<u8> {
                 break;
             }
             _ => {
-                // Valid generic option (e.g., timestamp length 10 or window scale 3)
                 let len = if rng.next_bool() { 3 } else { 10 };
                 if i + len <= opts.len() {
                     opts[i] = if len == 3 { 3 } else { 8 };
@@ -540,80 +600,200 @@ impl NetTokenTransport for PropTransport {
 
 #[test]
 fn prop_validate_ipv4_l3_frame_50k() {
-    let mut rng = Rng::new(0x4E45_5434_3000_0001);
+    let seed = test_seed(0x4E45_5434_3000_0001);
+    let mut rng = Rng::new(seed);
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
 
-    for _ in 0..50_000 {
+    for case in 0..50_000usize {
         let (_hdr, frame) = generate_untrusted_frame(&mut rng);
         match validate_ipv4_l3_frame(&frame) {
             Ok(info) => {
                 ok_count += 1;
-                assert!(frame.len() >= 20);
-                assert_eq!(frame[0] >> 4, 4);
-                assert!(info.hdr_len >= 20 && info.hdr_len <= 60);
-                assert_eq!(info.hdr_len % 4, 0);
-                assert_eq!(info.total_len, frame.len());
-                assert!(info.hdr_len <= frame.len());
-                assert_eq!(info.protocol, frame[9]);
-                assert_eq!(info.src, frame[12..16]);
-                assert_eq!(info.dst, frame[16..20]);
+                assert!(
+                    frame.len() >= MIN_IPV4_HDR_LEN,
+                    "seed={seed:#x} case={case}: short Ok len={}",
+                    frame.len()
+                );
+                assert_eq!(frame[0] >> 4, 4, "seed={seed:#x} case={case}");
+                assert!(
+                    info.hdr_len >= 20 && info.hdr_len <= 60,
+                    "seed={seed:#x} case={case}"
+                );
+                assert_eq!(info.hdr_len % 4, 0, "seed={seed:#x} case={case}");
+                assert_eq!(info.total_len, frame.len(), "seed={seed:#x} case={case}");
+                assert!(info.hdr_len <= frame.len(), "seed={seed:#x} case={case}");
+                assert_eq!(info.protocol, frame[9], "seed={seed:#x} case={case}");
+                assert_eq!(info.src, frame[12..16], "seed={seed:#x} case={case}");
+                assert_eq!(info.dst, frame[16..20], "seed={seed:#x} case={case}");
+                let expected_frag =
+                    (u16::from_be_bytes([frame[6], frame[7]]) & SPEC_IPV4_FRAG_MASK) != 0;
+                assert_eq!(
+                    info.is_fragmented, expected_frag,
+                    "seed={seed:#x} case={case}: is_fragmented mismatch"
+                );
             }
-            Err(_) => {
+            Err(err) => {
                 err_count += 1;
+                if frame.is_empty() {
+                    assert_eq!(err, PacketError::EmptyPacket, "seed={seed:#x} case={case}");
+                } else if frame.len() < MIN_IPV4_HDR_LEN {
+                    assert_eq!(
+                        err,
+                        PacketError::TooShort { len: frame.len() },
+                        "seed={seed:#x} case={case}"
+                    );
+                } else if (frame[0] >> 4) != 4 {
+                    assert_eq!(
+                        err,
+                        PacketError::NotIpv4 {
+                            version: frame[0] >> 4
+                        },
+                        "seed={seed:#x} case={case}"
+                    );
+                } else {
+                    let ihl = frame[0] & 0x0F;
+                    let hdr_len = usize::from(ihl) * 4;
+                    if ihl < 5 || hdr_len > frame.len() {
+                        assert_eq!(
+                            err,
+                            PacketError::InvalidIhl {
+                                ihl,
+                                len: frame.len()
+                            },
+                            "seed={seed:#x} case={case}"
+                        );
+                    } else {
+                        let total_len = u16::from_be_bytes([frame[2], frame[3]]);
+                        assert!(
+                            usize::from(total_len) < hdr_len
+                                || usize::from(total_len) != frame.len(),
+                            "seed={seed:#x} case={case}: unexpected Err={err:?}"
+                        );
+                        assert_eq!(
+                            err,
+                            PacketError::InvalidTotalLen {
+                                total_len,
+                                hdr_len,
+                                frame_len: frame.len()
+                            },
+                            "seed={seed:#x} case={case}"
+                        );
+                    }
+                }
             }
         }
     }
-    assert!(ok_count > 1_000 && err_count > 1_000);
+    assert!(ok_count > 1_000 && err_count > 1_000, "seed={seed:#x}");
 }
 
 #[test]
 fn prop_complete_partial_checksum_30k() {
-    let mut rng = Rng::new(0x4E45_5434_3000_0002);
+    let seed = test_seed(0x4E45_5434_3000_0002);
+    let mut rng = Rng::new(seed);
     let mut ok_csum = 0usize;
+    let mut ok_tcp = 0usize;
+    let mut ok_udp = 0usize;
     let mut err_csum = 0usize;
 
-    for _ in 0..30_000 {
-        let (hdr, mut frame) = generate_untrusted_frame(&mut rng);
+    for case in 0..30_000usize {
+        let (mut hdr, mut frame) = generate_untrusted_frame(&mut rng);
+        // Ensure valid TCP/UDP NEEDS_CSUM frames are well represented.
+        if case % 5 == 0 {
+            if let Ok(info) = validate_ipv4_l3_frame(&frame) {
+                if !info.is_fragmented
+                    && frame.len() <= u16::MAX as usize
+                    && ((info.protocol == IP_PROTO_TCP && frame.len() - info.hdr_len >= 20)
+                        || (info.protocol == IP_PROTO_UDP && frame.len() - info.hdr_len >= 8))
+                {
+                    hdr = VirtioNetHdr {
+                        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                        hdr_len: 0,
+                        gso_size: 0,
+                        csum_start: info.hdr_len as u16,
+                        csum_offset: if info.protocol == IP_PROTO_TCP {
+                            TCP_CSUM_OFFSET as u16
+                        } else {
+                            UDP_CSUM_OFFSET as u16
+                        },
+                        num_buffers: 0,
+                    };
+                }
+            }
+        }
         let orig = frame.clone();
         match complete_partial_checksum(&hdr, &mut frame) {
             Ok(()) => {
                 if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0 {
-                    assert_eq!(frame, orig, "no-op NEEDS_CSUM==0 must not mutate buffer");
+                    assert_eq!(
+                        frame, orig,
+                        "seed={seed:#x} case={case}: no-op NEEDS_CSUM==0 mutated buffer"
+                    );
                 } else {
                     ok_csum += 1;
-                    assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+                    assert_eq!(
+                        hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE,
+                        "seed={seed:#x} case={case}"
+                    );
                     let pos = usize::from(hdr.csum_start) + usize::from(hdr.csum_offset);
-                    assert!(pos + 2 <= frame.len());
+                    assert!(pos + 2 <= frame.len(), "seed={seed:#x} case={case}");
                     if let Ok(info) = validate_ipv4_l3_frame(&orig) {
                         if !info.is_fragmented
+                            && frame.len() <= u16::MAX as usize
                             && info.protocol == IP_PROTO_UDP
                             && usize::from(hdr.csum_start) == info.hdr_len
                             && usize::from(hdr.csum_offset) == UDP_CSUM_OFFSET
                         {
+                            ok_udp += 1;
                             let written = u16::from_be_bytes([frame[pos], frame[pos + 1]]);
-                            assert_ne!(written, 0, "RFC 768 UDP checksum must not be 0x0000");
+                            assert_ne!(
+                                written, 0,
+                                "seed={seed:#x} case={case}: RFC 768 UDP checksum must not be 0"
+                            );
+                            assert!(
+                                verify_l4_checksum(&frame),
+                                "seed={seed:#x} case={case}: UDP checksum invalid"
+                            );
+                        } else if !info.is_fragmented
+                            && frame.len() <= u16::MAX as usize
+                            && info.protocol == IP_PROTO_TCP
+                            && usize::from(hdr.csum_start) == info.hdr_len
+                            && usize::from(hdr.csum_offset) == TCP_CSUM_OFFSET
+                        {
+                            ok_tcp += 1;
+                            assert!(
+                                verify_l4_checksum(&frame),
+                                "seed={seed:#x} case={case}: TCP checksum invalid"
+                            );
                         }
                     }
                 }
             }
             Err(_) => {
                 err_csum += 1;
-                assert_eq!(frame, orig, "buffer must be untouched on error");
+                assert_eq!(
+                    frame, orig,
+                    "seed={seed:#x} case={case}: buffer must be untouched on error"
+                );
             }
         }
     }
-    assert!(ok_csum > 100 && err_csum > 1_000);
+    assert!(
+        ok_csum > 500 && ok_tcp > 200 && ok_udp > 100 && err_csum > 1_000,
+        "seed={seed:#x}: ok_csum={ok_csum} ok_tcp={ok_tcp} ok_udp={ok_udp} err_csum={err_csum}"
+    );
 }
 
 #[test]
 fn prop_clamp_tcp_mss_ipv4_30k() {
-    let mut rng = Rng::new(0x4E45_5434_3000_0003);
+    let seed = test_seed(0x4E45_5434_3000_0003);
+    let mut rng = Rng::new(seed);
     let mut clamped_count = 0usize;
     let mut unchanged_count = 0usize;
     let mut err_count = 0usize;
 
-    for _ in 0..30_000 {
+    for case in 0..30_000usize {
         let (_hdr, mut frame) = generate_untrusted_frame(&mut rng);
         let orig = frame.clone();
         let was_valid_l4 = verify_l4_checksum(&orig);
@@ -624,70 +804,71 @@ fn prop_clamp_tcp_mss_ipv4_30k() {
             3 => 1,
             _ => rng.next_u16(),
         };
+        let (spec_clamped, allowed, mss_positions) = spec_clamp_frame(&orig, max_mss);
+
         match clamp_tcp_mss_ipv4(&mut frame, max_mss) {
-            Ok(true) => {
-                clamped_count += 1;
-                let info = validate_ipv4_l3_frame(&frame).unwrap();
-                assert!(!info.is_fragmented && info.protocol == IP_PROTO_TCP);
-                let l4 = &frame[info.hdr_len..];
-                let d_off = usize::from(l4[12] >> 4) * 4;
-                assert_ne!(l4[13] & TCP_FLAG_SYN, 0);
-
-                // Every well-formed MSS option before EOL/malformed must be <= max_mss.
-                let mut i = 20;
-                while i < d_off {
-                    let k = l4[i];
-                    if k == 0 {
-                        break;
+            Ok(clamped) => {
+                assert_eq!(
+                    clamped, spec_clamped,
+                    "seed={seed:#x} case={case}: clamped mismatch vs spec (max_mss={max_mss})"
+                );
+                // Frame condition: only spec-visited MSS value bytes and TCP checksum bytes may change.
+                for idx in 0..frame.len() {
+                    if !allowed[idx] {
+                        assert_eq!(
+                            frame[idx], orig[idx],
+                            "seed={seed:#x} case={case}: unauthorized byte mutation at idx={idx}"
+                        );
                     }
-                    if k == 1 {
-                        i += 1;
-                        continue;
-                    }
-                    if i + 1 >= d_off {
-                        break;
-                    }
-                    let olen = usize::from(l4[i + 1]);
-                    if olen < 2 || i + olen > d_off {
-                        break;
-                    }
-                    if k == 2 && olen == 4 {
-                        let mss = u16::from_be_bytes([l4[i + 2], l4[i + 3]]);
-                        assert!(mss <= max_mss);
-                    }
-                    i += olen;
                 }
-
-                // RFC 1624 incremental checksum must stay valid whenever original frame was valid.
-                if was_valid_l4 {
+                for pos in mss_positions {
+                    let mss = u16::from_be_bytes([frame[pos], frame[pos + 1]]);
                     assert!(
-                        verify_l4_checksum(&frame),
-                        "RFC 1624 update broke valid TCP checksum"
+                        mss <= max_mss,
+                        "seed={seed:#x} case={case}: MSS {mss} > {max_mss} at pos={pos}"
+                    );
+                }
+                if clamped {
+                    clamped_count += 1;
+                    if was_valid_l4 {
+                        assert!(
+                            verify_l4_checksum(&frame),
+                            "seed={seed:#x} case={case}: RFC 1624 update broke valid TCP checksum"
+                        );
+                    }
+                } else {
+                    unchanged_count += 1;
+                    assert_eq!(
+                        frame, orig,
+                        "seed={seed:#x} case={case}: Ok(false) mutated buffer"
                     );
                 }
             }
-            Ok(false) => {
-                unchanged_count += 1;
-                assert_eq!(frame, orig, "Ok(false) must not mutate buffer");
-            }
             Err(_) => {
                 err_count += 1;
-                assert_eq!(frame, orig, "Err must not mutate buffer");
+                assert_eq!(
+                    frame, orig,
+                    "seed={seed:#x} case={case}: Err mutated buffer"
+                );
             }
         }
     }
-    assert!(clamped_count > 500 && unchanged_count > 1_000 && err_count > 1_000);
+    assert!(
+        clamped_count > 500 && unchanged_count > 1_000 && err_count > 1_000,
+        "seed={seed:#x}"
+    );
 }
 
 #[test]
 fn prop_gso_validators_and_preparers_30k() {
-    let mut rng = Rng::new(0x4E45_5434_3000_0004);
+    let seed = test_seed(0x4E45_5434_3000_0004);
+    let mut rng = Rng::new(seed);
     let mut rx_ok = 0usize;
     let mut rx_err = 0usize;
     let mut tx_ok = 0usize;
     let mut tx_err = 0usize;
 
-    for _ in 0..30_000 {
+    for case in 0..30_000usize {
         let (mut hdr, mut frame) = generate_untrusted_frame(&mut rng);
         let ext_mss = match rng.range(5) {
             0 => 0,
@@ -696,7 +877,6 @@ fn prop_gso_validators_and_preparers_30k() {
             3 => 1460,
             _ => rng.next_u16(),
         };
-        // Periodically craft a header matching the frame so Ok paths are heavily exercised.
         if rng.range(3) == 0 {
             if let Ok(info) = validate_ipv4_l3_frame(&frame) {
                 if info.protocol == IP_PROTO_TCP && frame.len() - info.hdr_len >= 20 {
@@ -719,18 +899,38 @@ fn prop_gso_validators_and_preparers_30k() {
         }
 
         let is_tx = rng.next_bool();
-        let val_res = validate_gso_tcpv4_hdr(&hdr, &frame, ext_mss, is_tx);
-        if let Ok(info) = val_res {
-            assert!(frame.len() <= MAX_GSO_TCPV4_PAYLOAD_LEN);
-            assert!(ext_mss > 0 && info.gso_size > 0 && info.gso_size <= ext_mss);
-            assert_eq!(info.total_hdr_len, info.ip_hdr_len + info.tcp_hdr_len);
-            assert_eq!(usize::from(hdr.hdr_len), info.total_hdr_len);
-            assert_eq!(info.total_hdr_len + info.tcp_payload_len, frame.len());
-            assert!(info.tcp_payload_len >= 1);
-            assert_eq!(info.tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_RST), 0);
+        if let Ok(info) = validate_gso_tcpv4_hdr(&hdr, &frame, ext_mss, is_tx) {
+            assert!(
+                frame.len() <= MAX_GSO_TCPV4_PAYLOAD_LEN,
+                "seed={seed:#x} case={case}"
+            );
+            assert!(
+                ext_mss > 0 && info.gso_size > 0 && info.gso_size <= ext_mss,
+                "seed={seed:#x} case={case}"
+            );
+            assert_eq!(
+                info.total_hdr_len,
+                info.ip_hdr_len + info.tcp_hdr_len,
+                "seed={seed:#x} case={case}"
+            );
+            assert_eq!(
+                usize::from(hdr.hdr_len),
+                info.total_hdr_len,
+                "seed={seed:#x} case={case}"
+            );
+            assert_eq!(
+                info.total_hdr_len + info.tcp_payload_len,
+                frame.len(),
+                "seed={seed:#x} case={case}"
+            );
+            assert!(info.tcp_payload_len >= 1, "seed={seed:#x} case={case}");
+            assert_eq!(
+                info.tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_RST),
+                0,
+                "seed={seed:#x} case={case}"
+            );
         }
 
-        // validate_and_prepare_rx_gso_tcpv4
         let orig = frame.clone();
         match validate_and_prepare_rx_gso_tcpv4(&hdr, &mut frame, ext_mss) {
             Ok(info) => {
@@ -738,25 +938,31 @@ fn prop_gso_validators_and_preparers_30k() {
                 if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0 {
                     assert_eq!(
                         frame, orig,
-                        "wire checksum must stay untouched w/o NEEDS_CSUM"
+                        "seed={seed:#x} case={case}: wire checksum touched w/o NEEDS_CSUM"
                     );
                 } else {
                     let pos = info.ip_hdr_len + TCP_CSUM_OFFSET;
-                    let seed = u16::from_be_bytes([orig[pos], orig[pos + 1]]);
+                    let seed_val = u16::from_be_bytes([orig[pos], orig[pos + 1]]);
                     let mut z = orig[info.ip_hdr_len..].to_vec();
                     z[TCP_CSUM_OFFSET] = 0;
                     z[TCP_CSUM_OFFSET + 1] = 0;
-                    let expected = fold_checksum(ones_complement_sum(u32::from(seed), &z));
-                    assert_eq!(u16::from_be_bytes([frame[pos], frame[pos + 1]]), expected);
+                    let expected = fold_checksum(ones_complement_sum(u32::from(seed_val), &z));
+                    assert_eq!(
+                        u16::from_be_bytes([frame[pos], frame[pos + 1]]),
+                        expected,
+                        "seed={seed:#x} case={case}"
+                    );
                 }
             }
             Err(_) => {
                 rx_err += 1;
-                assert_eq!(frame, orig, "buffer must be untouched on Rx GSO error");
+                assert_eq!(
+                    frame, orig,
+                    "seed={seed:#x} case={case}: buffer mutated on Rx GSO error"
+                );
             }
         }
 
-        // prepare_tx_gso_tcpv4
         let mut tx_frame = orig.clone();
         let req_mss = match rng.range(4) {
             0 => 0,
@@ -767,21 +973,39 @@ fn prop_gso_validators_and_preparers_30k() {
         match prepare_tx_gso_tcpv4(&mut tx_frame, req_mss, ext_mss) {
             Ok(tx_hdr) => {
                 tx_ok += 1;
-                assert_eq!(tx_hdr.gso_size, req_mss.min(ext_mss));
-                assert!(validate_gso_tcpv4_hdr(&tx_hdr, &tx_frame, ext_mss, true).is_ok());
+                assert!(
+                    tx_frame.len() <= MAX_GSO_TCPV4_PAYLOAD_LEN,
+                    "seed={seed:#x} case={case}"
+                );
+                assert_eq!(
+                    tx_hdr.gso_size,
+                    req_mss.min(ext_mss),
+                    "seed={seed:#x} case={case}"
+                );
+                assert!(
+                    validate_gso_tcpv4_hdr(&tx_hdr, &tx_frame, ext_mss, true).is_ok(),
+                    "seed={seed:#x} case={case}"
+                );
             }
             Err(_) => {
                 tx_err += 1;
-                assert_eq!(tx_frame, orig, "buffer must be untouched on Tx GSO error");
+                assert_eq!(
+                    tx_frame, orig,
+                    "seed={seed:#x} case={case}: buffer mutated on Tx GSO error"
+                );
             }
         }
     }
-    assert!(rx_ok > 500 && rx_err > 1_000 && tx_ok > 500 && tx_err > 1_000);
+    assert!(
+        rx_ok > 500 && rx_err > 1_000 && tx_ok > 500 && tx_err > 1_000,
+        "seed={seed:#x}"
+    );
 }
 
 #[test]
 fn prop_net_device_receive_fuzz_20k() {
-    let mut rng = Rng::new(0x4E45_5434_3000_0005);
+    let seed = test_seed(0x4E45_5434_3000_0005);
+    let mut rng = Rng::new(seed);
     const EXT_MTU: u16 = 1500;
     const EXT_MSS: u16 = 1200;
     const CAP: usize = 64;
@@ -793,8 +1017,79 @@ fn prop_net_device_receive_fuzz_20k() {
     let mut accepted = 0usize;
     let mut accepted_gso = 0usize;
 
-    for _ in 0..total_frames {
-        let (hdr, frame) = generate_untrusted_frame(&mut rng);
+    for case in 0..total_frames {
+        // Craft matching valid GSO / non-GSO / drop-triggering headers so no branch is vacuous.
+        let (hdr, frame) = match case % 10 {
+            0 => {
+                // Valid Rx GSO super-segment (NEEDS_CSUM / DATA_VALID / plain)
+                let pay_len = 1 + rng.range(8000);
+                let pay = vec![0x55u8; pay_len];
+                let flags_mode = rng.range(3);
+                let seed_csum = flags_mode == 0;
+                let f =
+                    build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK | TCP_FLAG_PSH, &pay, 0, seed_csum);
+                let h = VirtioNetHdr {
+                    flags: match flags_mode {
+                        0 => VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                        1 => VIRTIO_NET_HDR_F_DATA_VALID,
+                        _ => 0,
+                    },
+                    gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                    hdr_len: 40,
+                    gso_size: EXT_MSS,
+                    csum_start: if flags_mode == 0 { 20 } else { 0 },
+                    csum_offset: if flags_mode == 0 {
+                        TCP_CSUM_OFFSET as u16
+                    } else {
+                        0
+                    },
+                    num_buffers: 1,
+                };
+                (h, f)
+            }
+            1 => {
+                // Valid non-GSO IPv4/TCP frame <= ext_mtu (mix of SYN clamping and normal data)
+                let opts: &[u8] = if rng.next_bool() {
+                    &[2, 4, 0x05, 0xB4]
+                } else {
+                    &[]
+                };
+                let tcp_flags = if opts.is_empty() {
+                    TCP_FLAG_ACK
+                } else {
+                    TCP_FLAG_SYN
+                };
+                let f = build_ipv4_tcp_frame(&[], opts, tcp_flags, &[0x11u8; 64], 0, false);
+                (VirtioNetHdr::plain(), f)
+            }
+            2 => {
+                // Non-GSO NEEDS_CSUM with odd csum_offset -> rx_dropped_bad_csum
+                let f = build_ipv4_udp_frame(&[0u8; 32], false);
+                let h = VirtioNetHdr {
+                    flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                    gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                    hdr_len: 0,
+                    gso_size: 0,
+                    csum_start: 20,
+                    csum_offset: 7, // odd
+                    num_buffers: 0,
+                };
+                (h, f)
+            }
+            3 => {
+                // Malformed non-GSO IPv6 frame -> rx_dropped_malformed
+                let mut f = vec![0u8; 60];
+                f[0] = 0x60;
+                (VirtioNetHdr::plain(), f)
+            }
+            4 => {
+                // Bad Rx GSO (gso_size = EXT_MSS + 1) -> rx_dropped_bad_gso
+                let f = build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK, &[0x22u8; 2000], 0, true);
+                let h = VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, TCP_CSUM_OFFSET as u16);
+                (h, f)
+            }
+            _ => generate_untrusted_frame(&mut rng),
+        };
         dev.transport_mut().rx_q.push_back((hdr, frame));
 
         if let Some((rx_tok, _tx_tok)) = dev.receive(Instant::from_millis(0)) {
@@ -802,13 +1097,22 @@ fn prop_net_device_receive_fuzz_20k() {
             let meta = rx_tok.rx_meta();
             if meta.header.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
                 accepted_gso += 1;
-                assert!(meta.payload_len <= NET_MAX_PAYLOAD_LEN);
-                assert!(meta.header.gso_size >= 1 && meta.header.gso_size <= EXT_MSS);
+                assert!(
+                    meta.payload_len <= NET_MAX_PAYLOAD_LEN,
+                    "seed={seed:#x} case={case}"
+                );
+                assert!(
+                    meta.header.gso_size >= 1 && meta.header.gso_size <= EXT_MSS,
+                    "seed={seed:#x} case={case}"
+                );
             } else {
-                assert_eq!(meta.header.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+                assert_eq!(
+                    meta.header.gso_type, VIRTIO_NET_HDR_GSO_NONE,
+                    "seed={seed:#x} case={case}"
+                );
                 assert!(
                     meta.payload_len <= usize::from(EXT_MTU),
-                    "non-GSO frame > ext_mtu accepted: len={}",
+                    "seed={seed:#x} case={case}: non-GSO > ext_mtu accepted: len={}",
                     meta.payload_len
                 );
             }
@@ -828,18 +1132,88 @@ fn prop_net_device_receive_fuzz_20k() {
         + s.rx_dropped_gso_unsupported;
     assert_eq!(
         accounted, total_frames as u64,
-        "every polled frame must produce exactly one accounting event"
+        "seed={seed:#x}: every polled frame must produce exactly one accounting event"
     );
-    assert_eq!(s.rx_packets, accepted as u64);
-    assert_eq!(s.rx_gso_segments, accepted_gso as u64);
-    assert_eq!(s.rx_transport_errors, 0);
-    assert_eq!(s.rx_repost_errors, 0);
+    assert_eq!(s.rx_packets, accepted as u64, "seed={seed:#x}");
+    assert_eq!(s.rx_gso_segments, accepted_gso as u64, "seed={seed:#x}");
+    assert!(accepted >= 3_500, "seed={seed:#x}: accepted={accepted}");
+    assert!(
+        accepted_gso >= 1_500,
+        "seed={seed:#x}: accepted_gso={accepted_gso}"
+    );
+    assert!(
+        s.rx_dropped_empty >= 100,
+        "seed={seed:#x}: empty={}",
+        s.rx_dropped_empty
+    );
+    assert!(
+        s.rx_dropped_oversized >= 50,
+        "seed={seed:#x}: oversized={}",
+        s.rx_dropped_oversized
+    );
+    assert!(
+        s.rx_dropped_bad_hdr >= 1_000,
+        "seed={seed:#x}: bad_hdr={}",
+        s.rx_dropped_bad_hdr
+    );
+    assert!(
+        s.rx_dropped_malformed >= 1_500,
+        "seed={seed:#x}: malformed={}",
+        s.rx_dropped_malformed
+    );
+    assert!(
+        s.rx_dropped_bad_csum >= 1_500,
+        "seed={seed:#x}: bad_csum={}",
+        s.rx_dropped_bad_csum
+    );
+    assert!(
+        s.rx_dropped_bad_gso >= 1_500,
+        "seed={seed:#x}: bad_gso={}",
+        s.rx_dropped_bad_gso
+    );
+    assert!(
+        s.rx_mss_clamped >= 500,
+        "seed={seed:#x}: mss_clamped={}",
+        s.rx_mss_clamped
+    );
+    assert_eq!(s.rx_transport_errors, 0, "seed={seed:#x}");
+    assert_eq!(s.rx_repost_errors, 0, "seed={seed:#x}");
     dev.transport().assert_no_leaks();
 }
 
 // ---------------------------------------------------------------------------
-// Fable 8059067364 non-blocking follow-up items from NET02
+// Regression tests for P1/P2 findings (64 KiB reject, opt_len==1) & NET02 follow-ups
 // ---------------------------------------------------------------------------
+
+#[test]
+fn prepare_tx_gso_tcpv4_rejects_oversize_consistent_total_len_without_mutating() {
+    for total_len in (NET_MAX_PAYLOAD_LEN + 1)..=(u16::MAX as usize) {
+        let pay_len = total_len - 40;
+        let pay = vec![0x33u8; pay_len];
+        let mut frame = build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK | TCP_FLAG_PSH, &pay, 0, false);
+        assert_eq!(frame.len(), total_len);
+        let orig = frame.clone();
+        assert_eq!(
+            prepare_tx_gso_tcpv4(&mut frame, 1200, 1200),
+            Err(GsoError::PacketTooLarge {
+                len: total_len,
+                max: MAX_GSO_TCPV4_PAYLOAD_LEN
+            })
+        );
+        assert_eq!(frame, orig, "oversize len={total_len} mutated buffer");
+    }
+}
+
+#[test]
+fn clamp_tcp_mss_opt_len_1_does_not_fall_through_to_mss() {
+    // Unknown option (kind=30, opt_len=1) immediately followed by MSS=2000 (kind=2, len=4).
+    // RFC 793 requires halting on opt_len < 2 rather than advancing by 1 into the MSS bytes.
+    let tcp_opts = [30, 1, 2, 4, 0x07, 0xD0, 0, 0];
+    let mut frame = build_ipv4_tcp_frame(&[], &tcp_opts, TCP_FLAG_SYN, &[], 0, false);
+    let orig = frame.clone();
+    assert_eq!(clamp_tcp_mss_ipv4(&mut frame, 1200), Ok(false));
+    assert_eq!(frame, orig);
+}
 
 #[test]
 fn net02_followup_gso_size_below_ext_mss_peer_536() {
@@ -854,10 +1228,9 @@ fn net02_followup_gso_size_below_ext_mss_peer_536() {
 
 #[test]
 fn net02_followup_gso_with_tcp_timestamps_options_hdr_len_52() {
-    // 12 bytes of TCP options (NOP, NOP, Timestamp len 10) -> tcp_hdr_len == 32, total == 52.
     let tcp_opts = [1, 1, 8, 10, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
     let ext_mss = 1200u16;
-    let eff_mss = ext_mss - 12; // 1188
+    let eff_mss = ext_mss - 12;
     let payload = vec![0x5Au8; 6000];
 
     let mut tx_frame = build_ipv4_tcp_frame(
@@ -877,7 +1250,6 @@ fn net02_followup_gso_with_tcp_timestamps_options_hdr_len_52() {
     assert_eq!(info.total_hdr_len, 52);
     assert_eq!(info.gso_size, eff_mss);
 
-    // Rx path with matching NEEDS_CSUM partial seed and hdr_len == 52 succeeds and verifies.
     let mut rx_frame = tx_frame.clone();
     let rx_info = validate_and_prepare_rx_gso_tcpv4(&tx_hdr, &mut rx_frame, ext_mss).unwrap();
     assert_eq!(rx_info.total_hdr_len, 52);
@@ -915,7 +1287,6 @@ fn net02_followup_device_ext_mss_wiring_rx_and_tx() {
     let mut dev = NetDevice::try_new(PropTransport::new(16, 16), EXT_MTU, EXT_MSS).unwrap();
     dev.fill_rx().unwrap();
 
-    // Rx GSO with gso_size = ext_mss + 1 -> dropped with rx_dropped_bad_gso == 1.
     let payload = vec![0xABu8; 4096];
     let rx_frame = build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK | TCP_FLAG_PSH, &payload, 0, true);
     let bad_rx_hdr = VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, TCP_CSUM_OFFSET as u16);
@@ -924,7 +1295,6 @@ fn net02_followup_device_ext_mss_wiring_rx_and_tx() {
     assert_eq!(dev.stats().rx_dropped_bad_gso, 1);
     assert_eq!(dev.stats().rx_packets, 0);
 
-    // TxToken set_meta(1460) on a 1200-MSS device -> emitted gso_size == 1200.
     let tx_frame = build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK | TCP_FLAG_PSH, &payload, 0, false);
     let mut tok = dev.transmit(Instant::from_millis(0)).unwrap();
     let mut meta = PacketMeta::default();
@@ -943,7 +1313,6 @@ fn net02_followup_device_ext_mss_wiring_rx_and_tx() {
 
 #[test]
 fn net02_followup_validate_gso_l4_len_lt_20_guard_ihl7_total40() {
-    // IPv4 IHL = 7 (28 bytes), total_len = 40 -> l4.len() == 12 < 20, hdr.hdr_len = 40.
     let mut frame = vec![0u8; 40];
     frame[0] = (4u8 << 4) | 7;
     frame[2..4].copy_from_slice(&40u16.to_be_bytes());
@@ -953,8 +1322,6 @@ fn net02_followup_validate_gso_l4_len_lt_20_guard_ihl7_total40() {
     let ip_csum = ipv4_header_checksum(&frame[..28]).unwrap();
     frame[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
-    // Use csum_start=20, csum_offset=16 (20 + 16 + 2 = 38 <= 40) so VirtioNetHdr::validate_*
-    // passes and validate_gso_tcpv4_hdr reaches the l4.len() < MIN_TCP_HDR_LEN guard.
     let hdr = VirtioNetHdr::tcpv4_gso(40, 1200, 20, TCP_CSUM_OFFSET as u16);
     for is_tx in [false, true] {
         assert_eq!(
@@ -979,7 +1346,6 @@ fn net02_followup_validate_gso_l4_len_lt_20_guard_ihl7_total40() {
 
 #[test]
 fn net02_followup_fill_tcp_checksum_fragmented_and_20b_boundary() {
-    // Fragmented IPv4/TCP with truncated L4 (< 20 bytes) is left untouched and returns Ok(()).
     let mut frag = vec![0u8; 32];
     frag[0] = 0x45;
     frag[2..4].copy_from_slice(&32u16.to_be_bytes());
@@ -991,7 +1357,6 @@ fn net02_followup_fill_tcp_checksum_fragmented_and_20b_boundary() {
     assert_eq!(fill_tcp_checksum_ipv4(&mut frag), Ok(()));
     assert_eq!(frag, frag_orig);
 
-    // Exact 20-byte TCP header boundary (total_len == 40, l4.len() == 20).
     let mut exact = build_ipv4_tcp_frame(&[], &[], TCP_FLAG_ACK, &[], 0, false);
     assert_eq!(exact.len(), 40);
     assert_eq!(tcp_payload_len(&exact), Some(0));
@@ -1000,7 +1365,6 @@ fn net02_followup_fill_tcp_checksum_fragmented_and_20b_boundary() {
     assert_eq!(fill_tcp_checksum_ipv4(&mut exact), Ok(()));
     assert!(verify_l4_checksum(&exact));
 
-    // One byte short (total_len == 39, l4.len() == 19) -> Err(TooShort) and buffer untouched.
     let mut short = vec![0u8; 39];
     short[0] = 0x45;
     short[2..4].copy_from_slice(&39u16.to_be_bytes());
@@ -1019,7 +1383,7 @@ fn net02_followup_fill_tcp_checksum_fragmented_and_20b_boundary() {
 #[test]
 fn net02_followup_tx_token_drops_malformed_truncated_tcp() {
     let mut dev = NetDevice::try_new(PropTransport::new(16, 16), 1500, 1200).unwrap();
-    let mut bad = vec![0u8; 32]; // valid IPv4 header, TCP protocol, only 12 L4 bytes
+    let mut bad = vec![0u8; 32];
     bad[0] = 0x45;
     bad[2..4].copy_from_slice(&32u16.to_be_bytes());
     bad[9] = IP_PROTO_TCP;
