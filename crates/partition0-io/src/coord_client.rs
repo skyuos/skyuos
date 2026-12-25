@@ -1,4 +1,4 @@
-//! Networked attested coordinator client, binary wire codec, and server dispatcher (`CK13`).
+//! Networked attested coordinator client, binary wire codec, and mock server dispatcher (`CK13`).
 //!
 //! Implements [`Coordinator`] over `IO14`'s [`P0NetEndpoint`] TLS 1.3 client and
 //! `CK12`'s attested session handshake (`coord_attest`, domain tag
@@ -6,33 +6,57 @@
 //! `export_keying_material` channel binding).
 //!
 //! See `docs/skyuos-design.md` §6.5 for the canonical wire protocol:
-//! - TLS 1.3 handshake completes with strict `WebPkiServerVerifier` validation.
+//! - TLS 1.3 handshake completes with strict `WebPkiServerVerifier` validation
+//!   (no session resumption). Coordinator server identity is authenticated by
+//!   WebPKI only in `CK13`.
 //! - Both endpoints independently export a 32-byte channel binding value using
 //!   [`COORD_TLS_EXPORTER_LABEL`] and [`COORD_TLS_EXPORTER_CONTEXT`]. The
 //!   exporter is **never** transmitted on the wire.
 //! - Client sends `GetChallenge`; server issues a fresh bounded-TTL nonce
-//!   (rate-limited per connection).
+//!   stored in the connection's [`CoordConnState`] (rate-limited per connection)
+//!   so another connection cannot consume it.
 //! - Client sends `AttestSession` carrying `P0CoordV1` evidence, ephemeral boot
 //!   public keys, echoed nonce, and coordinator PoP signature.
-//! - Server verifies via [`MockCoordAttestationVerifier::verify_and_open_session`]
+//! - Server verifies the nonce matches this connection's `pending_challenge`,
+//!   then verifies via [`MockCoordAttestationVerifier::verify_and_open_session`]
 //!   using its own TLS exporter, binds the connection to the attested
 //!   [`InstanceKey`], and replies with `Attested { session_key }`.
-//! - Client verifies `session_key` equals its boot signing key; any mismatch
-//!   fails closed and tears down the TLS session immediately.
-//! - Subsequent RPCs (`AcquireWriter`, `Fork`, `PinRoots`, `QueryHead`) carry
-//!   strictly monotonic non-zero `request_id`s inside bounded 20-byte-header
-//!   binary frames. Any framing, opcode, `request_id`, timeout, attestation, or
-//!   transport failure tears down the session immediately (fail-closed).
+//! - Client verifies `session_key` equals its boot signing key and zeroizes the
+//!   exporter immediately.
+//! - Subsequent RPCs (`AcquireWriter`, `Fork`, `PinRoots`, `QueryHead`,
+//!   `QueryHistoryPage`) carry strictly monotonic non-zero `request_id`s inside
+//!   bounded 20-byte-header binary frames.
+//! - Fail-closed teardown: any framing violation, leftover trailing bytes,
+//!   premature reply before request transmit completes, `SessionKeyMismatch`,
+//!   protocol/attestation error, response validation mismatch, `request_id`
+//!   mismatch, timeout, or EOF immediately aborts the TLS session and zeroizes
+//!   buffered plaintext and encoded frames.
 //!
 //! # Security boundaries & wiring status
 //!
-//! - Uses `CK12`'s [`MockCoordAttestationVerifier`] (test Ed25519 evidence
-//!   signatures only — no hardware SEV-SNP/TDX quote chain verification).
-//! - [`Coordinator::get_lineage(&self)`](Coordinator::get_lineage) cannot drive
-//!   network I/O without interior mutability, so it returns the snapshot cached
-//!   by the most recent [`CoordinatorClient::query_head`] RPC (invalidated on
-//!   any mutating RPC or teardown). Use [`CoordinatorClient::query_head`] for
-//!   live remote reads.
+//! - **Library-only until `CK11`:** no runtime loop in Partition 0 calls
+//!   [`CoordinatorClient`] yet.
+//! - **Mock server helper:** [`CoordServerDispatcher`] wraps `CK12`'s
+//!   [`MockCoordAttestationVerifier`] (test Ed25519 evidence signatures only)
+//!   and [`MockCoordinator`] for tests and harnesses; it is **not** a
+//!   production coordinator server.
+//! - **WebPKI-only server auth:** the coordinator endpoint itself is
+//!   authenticated via TLS 1.3 WebPKI certificates (not hardware-attested in
+//!   `CK13`).
+//! - **Signed request envelopes (`CK08`):** `prepare_*`/`execute_signed_*`
+//!   envelopes (carrying `head_seq` and per-RPC signatures) are not yet
+//!   transported on wire v1; v1 relies on session-bound `P0CoordV1` attestation.
+//! - **Reconnect & retry ownership:** [`CoordinatorClient`] fails closed on
+//!   ambiguous post-send errors (returning [`CoordinatorError::ReplyDropped`]
+//!   through the [`Coordinator`] trait); callers (`CK11`/`PinBatcher`) own
+//!   calling [`CoordinatorClient::reconnect_and_attest`], refreshing state with
+//!   [`CoordinatorClient::query_head`], and retrying `pin_roots` idempotently.
+//! - **`Coordinator::get_lineage(&self)`:** cannot perform network I/O without
+//!   interior mutability, so it returns the snapshot cached by the most recent
+//!   [`CoordinatorClient::query_head`] RPC (invalidated on mutating RPCs and
+//!   teardown). Use [`CoordinatorClient::get_cached_lineage`] to distinguish
+//!   "not cached" ([`CoordClientError::LineageNotCached`]) from "confirmed
+//!   absent" (`Ok(None)`), and [`CoordinatorClient::query_head`] for live reads.
 //! - Callers performing security-sensitive TLS **must** configure a trusted
 //!   build/image or persisted/attested timestamp floor via
 //!   [`crate::P0NetConfig::with_min_unix_secs`] (see `IO14` security notes).
@@ -82,10 +106,19 @@ pub const MAX_COORD_FRAME_PAYLOAD_LEN: usize = 65_536;
 /// Hard maximum total encoded frame length (header + payload).
 pub const MAX_COORD_FRAME_LEN: usize = COORD_FRAME_HEADER_LEN + MAX_COORD_FRAME_PAYLOAD_LEN;
 
-/// Maximum number of [`PinRootEntry`] / [`PinRootOutcome`] items in one `PinRoots` RPC.
+/// Maximum number of [`PinRootEntry`] / [`PinRootOutcome`] items in one `PinRoots` RPC frame.
+///
+/// [`CoordinatorClient::pin_roots_rpc`] chunks larger slices into sequential
+/// RPCs of at most this size so callers (including `PinBatcher`) never stall on
+/// oversized batches.
 pub const MAX_PIN_BATCH_ENTRIES: usize = 256;
 
-/// Maximum number of [`ManifestId`] entries serialized in a `QueryHead` snapshot.
+/// Maximum number of [`ManifestId`] entries serialized in a single `QueryHead`
+/// or `QueryHistoryPage` response frame.
+///
+/// Lineages with more than `MAX_LINEAGE_HISTORY_LEN` pinned manifests remain
+/// queryable: `QueryHead` always returns the authoritative metadata plus the
+/// newest window, and `QueryHistoryPage` pages older entries.
 pub const MAX_LINEAGE_HISTORY_LEN: usize = 512;
 
 /// RFC 8446 §7.5 exporter label for coordinator session channel binding.
@@ -109,18 +142,19 @@ pub const DEFAULT_COORD_NONCE_TTL_NS: u64 = 60_000_000_000;
 /// Default maximum poll iterations per synchronous RPC call.
 pub const DEFAULT_COORD_MAX_POLL_STEPS: usize = 16_384;
 
-/// Default synthetic clock advance per poll step when no external wait occurs (1 ms).
+/// Default fallback idle wait hint in nanoseconds when `next_poll_delay_ns` is `None` (1 ms).
 pub const DEFAULT_COORD_POLL_STEP_NS: u64 = 1_000_000;
 
-// Request opcodes (0x01..=0x06).
+// Request opcodes (0x01..=0x07).
 const OP_REQ_GET_CHALLENGE: u8 = 0x01;
 const OP_REQ_ATTEST_SESSION: u8 = 0x02;
 const OP_REQ_ACQUIRE_WRITER: u8 = 0x03;
 const OP_REQ_FORK: u8 = 0x04;
 const OP_REQ_PIN_ROOTS: u8 = 0x05;
 const OP_REQ_QUERY_HEAD: u8 = 0x06;
+const OP_REQ_QUERY_HISTORY_PAGE: u8 = 0x07;
 
-// Response opcodes (0x81..=0x87).
+// Response opcodes (0x81..=0x88).
 const OP_RESP_CHALLENGE: u8 = 0x81;
 const OP_RESP_ATTESTED: u8 = 0x82;
 const OP_RESP_ACQUIRE_WRITER: u8 = 0x83;
@@ -128,6 +162,7 @@ const OP_RESP_FORK: u8 = 0x84;
 const OP_RESP_PIN_ROOTS: u8 = 0x85;
 const OP_RESP_QUERY_HEAD: u8 = 0x86;
 const OP_RESP_ERROR: u8 = 0x87;
+const OP_RESP_QUERY_HISTORY_PAGE: u8 = 0x88;
 
 // `PinRootOutcome` wire discriminants.
 const PIN_OUTCOME_PINNED: u8 = 0;
@@ -167,7 +202,7 @@ pub enum CoordWireError {
     NonZeroFlags(u16),
     /// Opcode byte was unknown or invalid for this direction.
     UnknownOpcode(u8),
-    /// `request_id` was `0` (reserved).
+    /// `request_id` was `0` (reserved) or not strictly increasing on a connection.
     InvalidRequestId,
     /// Declared payload length exceeded [`MAX_COORD_FRAME_PAYLOAD_LEN`].
     PayloadTooLarge {
@@ -198,9 +233,9 @@ pub enum CoordWireError {
         /// Hard maximum allowed count.
         max: usize,
     },
-    /// `QueryHead` pinned history length exceeded [`MAX_LINEAGE_HISTORY_LEN`].
+    /// `QueryHead` or `QueryHistoryPage` manifest page exceeded [`MAX_LINEAGE_HISTORY_LEN`].
     HistoryTooLarge {
-        /// History entry count.
+        /// Page entry count.
         count: usize,
         /// Hard maximum allowed count.
         max: usize,
@@ -222,7 +257,9 @@ impl fmt::Display for CoordWireError {
                 write!(f, "non-zero reserved coordinator frame flags: {flags:#x}")
             }
             Self::UnknownOpcode(op) => write!(f, "unknown coordinator opcode: {op:#x}"),
-            Self::InvalidRequestId => f.write_str("coordinator request_id must be non-zero"),
+            Self::InvalidRequestId => {
+                f.write_str("coordinator request_id must be non-zero and strictly increasing")
+            }
             Self::PayloadTooLarge { len, max } => {
                 write!(f, "coordinator frame payload too large ({len} > {max})")
             }
@@ -239,7 +276,7 @@ impl fmt::Display for CoordWireError {
                 write!(f, "pin_roots batch too large ({count} > {max})")
             }
             Self::HistoryTooLarge { count, max } => {
-                write!(f, "lineage history too large ({count} > {max})")
+                write!(f, "lineage history page too large ({count} > {max})")
             }
         }
     }
@@ -261,11 +298,11 @@ pub enum CoordServerErrorCode {
     WireError = 4,
     /// Verifier nonce table full.
     NonceTableFull = 5,
-    /// Attestation evidence rejected (wrong domain tag, launch digest, TCB, SMT, debug, or signature).
+    /// Attestation evidence rejected (launch digest, TCB, SMT, debug, or signature).
     EvidenceRejected = 6,
     /// Wrong protocol domain tag in attestation evidence (e.g. `P0KmsV1` replayed to coordinator).
     WrongDomainTag = 7,
-    /// Challenge nonce unknown.
+    /// Challenge nonce unknown or not bound to this connection.
     UnknownNonce = 8,
     /// Challenge nonce already consumed (replay attempt).
     ReplayedNonce = 9,
@@ -336,6 +373,27 @@ impl TryFrom<u8> for CoordServerErrorCode {
 }
 
 impl CoordServerErrorCode {
+    /// Returns `true` for protocol/security error codes that require tearing down the TLS session.
+    #[must_use]
+    pub const fn requires_teardown(self) -> bool {
+        matches!(
+            self,
+            Self::Unattested
+                | Self::AlreadyAttested
+                | Self::RateLimited
+                | Self::WireError
+                | Self::NonceTableFull
+                | Self::EvidenceRejected
+                | Self::WrongDomainTag
+                | Self::UnknownNonce
+                | Self::ReplayedNonce
+                | Self::ExpiredNonce
+                | Self::ReportDataMismatch
+                | Self::ProofOfPossessionFailed
+                | Self::AttestationFailed
+        )
+    }
+
     fn from_attest_error(err: &CoordAttestError) -> Self {
         match err {
             CoordAttestError::NonceTableFull { .. } => Self::NonceTableFull,
@@ -396,7 +454,7 @@ pub enum CoordClientError {
     /// RPC attempted before completing `connect_and_attest`.
     UnattestedSession,
     /// Caller supplied a [`CoordinatorSession`] whose [`InstanceKey`] does not
-    /// match the key attested on this TLS session.
+    /// match the key attested on this TLS session (session torn down).
     SessionKeyMismatch,
     /// Server echoed an `Attested` key that differed from the client's boot signing key.
     ServerAttestedKeyMismatch,
@@ -422,7 +480,7 @@ pub enum CoordClientError {
         /// Actual request ID received on the wire.
         actual: u64,
     },
-    /// `QueryHead` response snapshot carried a different `lineage_id` than requested.
+    /// `QueryHead` or `QueryHistoryPage` snapshot carried a different `lineage_id` than requested.
     ResponseLineageMismatch {
         /// Requested lineage ID.
         expected: LineageId,
@@ -436,6 +494,10 @@ pub enum CoordClientError {
         /// Actual wire opcode received.
         actual: u8,
     },
+    /// Server returned a semantically invalid response for the issued request.
+    InvalidResponse(&'static str),
+    /// Server sent reply bytes before the client finished transmitting the request.
+    UnexpectedEarlyReply,
     /// Server returned a `PinRoots` outcome vector whose length did not match the request.
     BatchLengthMismatch {
         /// Number of entries submitted.
@@ -443,6 +505,8 @@ pub enum CoordClientError {
         /// Number of outcomes returned.
         actual: usize,
     },
+    /// Lineage was not present in the client's local cache (distinct from confirmed absent).
+    LineageNotCached,
     /// TLS connection closed before a valid response frame arrived.
     ConnectionClosed,
     /// RPC deadline elapsed before completion.
@@ -475,16 +539,21 @@ impl fmt::Display for CoordClientError {
             ),
             Self::ResponseLineageMismatch { expected, actual } => write!(
                 f,
-                "query_head response lineage_id mismatch (expected {expected:?}, got {actual:?})"
+                "coordinator response lineage_id mismatch (expected {expected:?}, got {actual:?})"
             ),
             Self::UnexpectedResponseKind { expected, actual } => write!(
                 f,
                 "unexpected coordinator response opcode {actual:#x} (expected {expected})"
             ),
+            Self::InvalidResponse(msg) => write!(f, "invalid coordinator response: {msg}"),
+            Self::UnexpectedEarlyReply => {
+                f.write_str("server sent reply bytes before request transmission completed")
+            }
             Self::BatchLengthMismatch { expected, actual } => write!(
                 f,
                 "pin_roots outcome count mismatch (expected {expected}, got {actual})"
             ),
+            Self::LineageNotCached => f.write_str("lineage snapshot not present in local cache"),
             Self::ConnectionClosed => f.write_str("coordinator connection closed"),
             Self::RpcTimeout => f.write_str("coordinator RPC timed out"),
             Self::PollLimitExceeded => f.write_str("coordinator poll step limit exceeded"),
@@ -520,12 +589,27 @@ impl From<CoordinatorError> for CoordClientError {
 }
 
 impl CoordClientError {
-    fn into_coordinator_error(self) -> CoordinatorError {
+    fn into_coordinator_error_for_mutation(self, may_have_sent: bool) -> CoordinatorError {
         match self {
             Self::Coordinator(err) => err,
             Self::ServerError { code, current_head } => code
                 .to_coordinator_error(current_head)
                 .unwrap_or(CoordinatorError::TransportError),
+            Self::ConnectionClosed | Self::RpcTimeout | Self::PollLimitExceeded | Self::Net(_)
+                if may_have_sent =>
+            {
+                CoordinatorError::ReplyDropped
+            }
+            Self::Wire(_)
+            | Self::ResponseIdMismatch { .. }
+            | Self::UnexpectedResponseKind { .. }
+            | Self::InvalidResponse(_)
+            | Self::UnexpectedEarlyReply
+            | Self::BatchLengthMismatch { .. }
+                if may_have_sent =>
+            {
+                CoordinatorError::ReplyDropped
+            }
             _ => CoordinatorError::TransportError,
         }
     }
@@ -538,7 +622,7 @@ impl CoordClientError {
 /// Decoded coordinator client RPC request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordRpcRequest {
-    /// Request a fresh challenge nonce bound to this TLS session.
+    /// Request a fresh challenge nonce bound to this TLS connection.
     GetChallenge,
     /// Submit `P0CoordV1` attestation evidence and PoP signature to open a session.
     AttestSession(Box<CoordAttestRequest>),
@@ -563,10 +647,19 @@ pub enum CoordRpcRequest {
         /// Pin entries (`<= MAX_PIN_BATCH_ENTRIES`).
         entries: Vec<PinRootEntry>,
     },
-    /// Query the current snapshot for `lineage_id`.
+    /// Query the current metadata and latest history window for `lineage_id`.
     QueryHead {
         /// Lineage identifier to query.
         lineage_id: LineageId,
+    },
+    /// Page through a lineage's pinned history starting at `offset`.
+    QueryHistoryPage {
+        /// Lineage identifier to query.
+        lineage_id: LineageId,
+        /// Zero-based starting offset into `pinned_history`.
+        offset: u64,
+        /// Maximum entries requested (`<= MAX_LINEAGE_HISTORY_LEN`).
+        limit: u32,
     },
 }
 
@@ -595,10 +688,25 @@ pub enum CoordRpcResponse {
         /// Independent per-agent outcomes.
         outcomes: Vec<PinRootOutcome>,
     },
-    /// Result of `QueryHead`.
+    /// Result of `QueryHead`, carrying the newest up-to-`MAX_LINEAGE_HISTORY_LEN` window.
     QueryHead {
-        /// Snapshot of the lineage if it exists.
+        /// Snapshot metadata and trailing history window, or `None` if unknown.
         snapshot: Option<LineageSnapshot>,
+        /// Total pinned history length on the server (`0` when `snapshot` is `None`).
+        history_total: u64,
+        /// Starting index into server history for `snapshot.pinned_history` (`0` when `None`).
+        history_start: u64,
+    },
+    /// Result of `QueryHistoryPage`.
+    QueryHistoryPage {
+        /// Lineage identifier corresponding to this page.
+        lineage_id: LineageId,
+        /// Total pinned history length on the server.
+        history_total: u64,
+        /// Zero-based starting offset returned.
+        offset: u64,
+        /// Manifest IDs in commit order starting at `offset` (`<= MAX_LINEAGE_HISTORY_LEN`).
+        manifests: Vec<ManifestId>,
     },
     /// Structured server-side error response.
     Error {
@@ -618,6 +726,7 @@ impl CoordRpcResponse {
             Self::Fork { .. } => OP_RESP_FORK,
             Self::PinRoots { .. } => OP_RESP_PIN_ROOTS,
             Self::QueryHead { .. } => OP_RESP_QUERY_HEAD,
+            Self::QueryHistoryPage { .. } => OP_RESP_QUERY_HISTORY_PAGE,
             Self::Error { .. } => OP_RESP_ERROR,
         }
     }
@@ -819,7 +928,7 @@ pub fn encode_request_frame(
     request_id: u64,
     req: &CoordRpcRequest,
 ) -> Result<Vec<u8>, CoordWireError> {
-    let mut payload = Vec::new();
+    let mut payload = Zeroizing::new(Vec::new());
     let opcode = match req {
         CoordRpcRequest::GetChallenge => OP_REQ_GET_CHALLENGE,
         CoordRpcRequest::AttestSession(attest) => {
@@ -878,6 +987,23 @@ pub fn encode_request_frame(
             payload.extend_from_slice(lineage_id);
             OP_REQ_QUERY_HEAD
         }
+        CoordRpcRequest::QueryHistoryPage {
+            lineage_id,
+            offset,
+            limit,
+        } => {
+            if (*limit as usize) > MAX_LINEAGE_HISTORY_LEN {
+                return Err(CoordWireError::HistoryTooLarge {
+                    count: *limit as usize,
+                    max: MAX_LINEAGE_HISTORY_LEN,
+                });
+            }
+            payload.reserve(LINEAGE_ID_LEN + 8 + 4);
+            payload.extend_from_slice(lineage_id);
+            payload.extend_from_slice(&offset.to_le_bytes());
+            payload.extend_from_slice(&limit.to_le_bytes());
+            OP_REQ_QUERY_HISTORY_PAGE
+        }
     };
     finalize_frame(opcode, request_id, &payload)
 }
@@ -885,8 +1011,8 @@ pub fn encode_request_frame(
 /// Decodes a canonical length-prefixed binary [`CoordRpcRequest`] frame.
 ///
 /// Rejects bad magic, unsupported version, non-zero flags, zero `request_id`,
-/// oversized payload, truncation, trailing bytes, unknown opcodes/tags, and
-/// invalid booleans or counts.
+/// oversized payload, truncation, trailing bytes (both outside and inside the
+/// declared payload), unknown opcodes/tags, and invalid booleans or counts.
 pub fn decode_request_frame(bytes: &[u8]) -> Result<(u64, CoordRpcRequest), CoordWireError> {
     let (opcode, request_id, payload) = split_complete_frame(bytes)?;
     let mut cur = ByteCursor::new(payload);
@@ -967,6 +1093,22 @@ pub fn decode_request_frame(bytes: &[u8]) -> Result<(u64, CoordRpcRequest), Coor
             let lineage_id = cur.read_exact::<LINEAGE_ID_LEN>()?;
             CoordRpcRequest::QueryHead { lineage_id }
         }
+        OP_REQ_QUERY_HISTORY_PAGE => {
+            let lineage_id = cur.read_exact::<LINEAGE_ID_LEN>()?;
+            let offset = cur.read_u64_le()?;
+            let limit = cur.read_u32_le()?;
+            if (limit as usize) > MAX_LINEAGE_HISTORY_LEN {
+                return Err(CoordWireError::HistoryTooLarge {
+                    count: limit as usize,
+                    max: MAX_LINEAGE_HISTORY_LEN,
+                });
+            }
+            CoordRpcRequest::QueryHistoryPage {
+                lineage_id,
+                offset,
+                limit,
+            }
+        }
         other => return Err(CoordWireError::UnknownOpcode(other)),
     };
     cur.finish()?;
@@ -978,7 +1120,7 @@ pub fn encode_response_frame(
     request_id: u64,
     resp: &CoordRpcResponse,
 ) -> Result<Vec<u8>, CoordWireError> {
-    let mut payload = Vec::new();
+    let mut payload = Zeroizing::new(Vec::new());
     match resp {
         CoordRpcResponse::Challenge(issued) => {
             payload.reserve(NONCE_LEN + 8);
@@ -1031,7 +1173,11 @@ pub fn encode_response_frame(
                 }
             }
         }
-        CoordRpcResponse::QueryHead { snapshot } => match snapshot {
+        CoordRpcResponse::QueryHead {
+            snapshot,
+            history_total,
+            history_start,
+        } => match snapshot {
             None => payload.push(0),
             Some(snap) => {
                 if snap.pinned_history.len() > MAX_LINEAGE_HISTORY_LEN {
@@ -1045,12 +1191,35 @@ pub fn encode_response_frame(
                 push_opt_manifest_id(&mut payload, snap.head);
                 payload.extend_from_slice(&snap.writer_epoch.to_le_bytes());
                 push_instance_key(&mut payload, &snap.bound_key);
+                payload.extend_from_slice(&history_total.to_le_bytes());
+                payload.extend_from_slice(&history_start.to_le_bytes());
                 payload.extend_from_slice(&(snap.pinned_history.len() as u32).to_le_bytes());
                 for id in &snap.pinned_history {
                     payload.extend_from_slice(id.as_bytes());
                 }
             }
         },
+        CoordRpcResponse::QueryHistoryPage {
+            lineage_id,
+            history_total,
+            offset,
+            manifests,
+        } => {
+            if manifests.len() > MAX_LINEAGE_HISTORY_LEN {
+                return Err(CoordWireError::HistoryTooLarge {
+                    count: manifests.len(),
+                    max: MAX_LINEAGE_HISTORY_LEN,
+                });
+            }
+            payload.reserve(LINEAGE_ID_LEN + 8 + 8 + 4 + manifests.len() * DIGEST_256_LEN);
+            payload.extend_from_slice(lineage_id);
+            payload.extend_from_slice(&history_total.to_le_bytes());
+            payload.extend_from_slice(&offset.to_le_bytes());
+            payload.extend_from_slice(&(manifests.len() as u32).to_le_bytes());
+            for id in manifests {
+                payload.extend_from_slice(id.as_bytes());
+            }
+        }
         CoordRpcResponse::Error { code, current_head } => {
             payload.push(*code as u8);
             push_opt_manifest_id(&mut payload, *current_head);
@@ -1125,12 +1294,18 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<(u64, CoordRpcResponse), Co
             CoordRpcResponse::PinRoots { outcomes }
         }
         OP_RESP_QUERY_HEAD => match cur.read_u8()? {
-            0 => CoordRpcResponse::QueryHead { snapshot: None },
+            0 => CoordRpcResponse::QueryHead {
+                snapshot: None,
+                history_total: 0,
+                history_start: 0,
+            },
             1 => {
                 let lineage_id = cur.read_exact::<LINEAGE_ID_LEN>()?;
                 let head = cur.read_opt_manifest_id()?;
                 let writer_epoch = cur.read_u64_le()?;
                 let bound_key = cur.read_instance_key()?;
+                let history_total = cur.read_u64_le()?;
+                let history_start = cur.read_u64_le()?;
                 let hist_len = cur.read_u32_le()? as usize;
                 if hist_len > MAX_LINEAGE_HISTORY_LEN {
                     return Err(CoordWireError::HistoryTooLarge {
@@ -1150,10 +1325,34 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<(u64, CoordRpcResponse), Co
                         bound_key,
                         pinned_history,
                     }),
+                    history_total,
+                    history_start,
                 }
             }
             tag => return Err(CoordWireError::InvalidOptionTag(tag)),
         },
+        OP_RESP_QUERY_HISTORY_PAGE => {
+            let lineage_id = cur.read_exact::<LINEAGE_ID_LEN>()?;
+            let history_total = cur.read_u64_le()?;
+            let offset = cur.read_u64_le()?;
+            let count = cur.read_u32_le()? as usize;
+            if count > MAX_LINEAGE_HISTORY_LEN {
+                return Err(CoordWireError::HistoryTooLarge {
+                    count,
+                    max: MAX_LINEAGE_HISTORY_LEN,
+                });
+            }
+            let mut manifests = Vec::with_capacity(count);
+            for _ in 0..count {
+                manifests.push(cur.read_manifest_id()?);
+            }
+            CoordRpcResponse::QueryHistoryPage {
+                lineage_id,
+                history_total,
+                offset,
+                manifests,
+            }
+        }
         OP_RESP_ERROR => {
             let code = CoordServerErrorCode::try_from(cur.read_u8()?)?;
             let current_head = cur.read_opt_manifest_id()?;
@@ -1211,7 +1410,6 @@ impl CoordFrameDecoder {
                     max: MAX_COORD_FRAME_PAYLOAD_LEN,
                 })?;
         if new_len > MAX_COORD_FRAME_LEN {
-            // Check whether the already-available header explains an exact violation.
             if self.buf.len() >= COORD_FRAME_HEADER_LEN {
                 let (_, _, _) = parse_header(&self.buf)?;
             }
@@ -1261,13 +1459,15 @@ impl Drop for CoordFrameDecoder {
 }
 
 // ============================================================================
-// Server-side adapter (`CoordConnState` + `CoordServerDispatcher`)
+// Mock server-side adapter (`CoordConnState` + `CoordServerDispatcher`)
 // ============================================================================
 
-/// Per-TLS-connection attestation and rate-limit state tracked by [`CoordServerDispatcher`].
+/// Per-TLS-connection attestation, challenge-nonce, and rate-limit state tracked
+/// by [`CoordServerDispatcher`].
 #[derive(Clone, Debug)]
 pub struct CoordConnState {
     session: Option<CoordinatorSession>,
+    pending_challenge: Option<CoordIssuedNonce>,
     challenges_issued: u32,
     max_challenges: u32,
     last_request_id: u64,
@@ -1280,6 +1480,7 @@ impl CoordConnState {
     pub const fn new(max_challenges: u32) -> Self {
         Self {
             session: None,
+            pending_challenge: None,
             challenges_issued: 0,
             max_challenges,
             last_request_id: 0,
@@ -1337,13 +1538,20 @@ pub enum CoordDispatchOutcome {
     CloseImmediately(CoordWireError),
 }
 
-/// Server-side adapter bridging raw binary frames to `CK12`'s
-/// [`MockCoordAttestationVerifier`] and [`MockCoordinator`].
+/// **Mock/test server-side dispatcher** bridging canonical binary frames to
+/// `CK12`'s [`MockCoordAttestationVerifier`] and [`MockCoordinator`].
 ///
-/// Enforces fail-closed attestation: `AcquireWriter`, `Fork`, `PinRoots`, and
-/// `QueryHead` are rejected with [`CoordServerErrorCode::Unattested`] and
-/// connection teardown unless `AttestSession` has succeeded on the same
-/// [`CoordConnState`].
+/// Kept accessible outside `#[cfg(test)]` so integration tests under `tests/`
+/// can exercise the full `CoordinatorClient` → TLS 1.3 → server stack without
+/// adding Cargo features. **Not** a production coordinator server.
+///
+/// Enforces fail-closed checks:
+/// - `request_id` must be strictly increasing per connection.
+/// - `pending_challenge` is bound per [`CoordConnState`], preventing cross-connection
+///   nonce reuse.
+/// - `AcquireWriter`, `Fork`, `PinRoots`, `QueryHead`, and `QueryHistoryPage`
+///   are rejected with [`CoordServerErrorCode::Unattested`] and connection
+///   teardown unless `AttestSession` succeeded on the same [`CoordConnState`].
 pub struct CoordServerDispatcher {
     verifier: MockCoordAttestationVerifier,
     coordinator: MockCoordinator,
@@ -1352,7 +1560,7 @@ pub struct CoordServerDispatcher {
 }
 
 impl CoordServerDispatcher {
-    /// Creates a new dispatcher wrapping `verifier` and `coordinator`.
+    /// Creates a new mock dispatcher wrapping `verifier` and `coordinator`.
     #[must_use]
     pub fn new(verifier: MockCoordAttestationVerifier, coordinator: MockCoordinator) -> Self {
         Self {
@@ -1412,6 +1620,7 @@ impl CoordServerDispatcher {
     ) -> CoordDispatchOutcome {
         conn.failed_closed = true;
         conn.session = None;
+        conn.pending_challenge = None;
         let resp = CoordRpcResponse::Error {
             code,
             current_head: None,
@@ -1462,12 +1671,14 @@ impl CoordServerDispatcher {
             Err(err) => {
                 conn.failed_closed = true;
                 conn.session = None;
+                conn.pending_challenge = None;
                 return CoordDispatchOutcome::CloseImmediately(err);
             }
         };
         if request_id <= conn.last_request_id {
             conn.failed_closed = true;
             conn.session = None;
+            conn.pending_challenge = None;
             return CoordDispatchOutcome::CloseImmediately(CoordWireError::InvalidRequestId);
         }
         conn.last_request_id = request_id;
@@ -1489,7 +1700,10 @@ impl CoordServerDispatcher {
                     .verifier
                     .issue_nonce(entropy, now_ns, self.nonce_ttl_ns)
                 {
-                    Ok(issued) => Self::ok_reply(request_id, &CoordRpcResponse::Challenge(issued)),
+                    Ok(issued) => {
+                        conn.pending_challenge = Some(issued);
+                        Self::ok_reply(request_id, &CoordRpcResponse::Challenge(issued))
+                    }
                     Err(err) => Self::fail_close(
                         conn,
                         request_id,
@@ -1504,6 +1718,17 @@ impl CoordServerDispatcher {
                         request_id,
                         CoordServerErrorCode::AlreadyAttested,
                     );
+                }
+                // Bind challenge nonce strictly to this connection so connection B
+                // cannot attest using a nonce issued to connection A.
+                let Some(expected) = conn.pending_challenge.take() else {
+                    return Self::fail_close(conn, request_id, CoordServerErrorCode::UnknownNonce);
+                };
+                if expected.nonce != attest_req.nonce {
+                    return Self::fail_close(conn, request_id, CoordServerErrorCode::UnknownNonce);
+                }
+                if now_ns >= expected.expires_at_ns {
+                    return Self::fail_close(conn, request_id, CoordServerErrorCode::ExpiredNonce);
                 }
                 match self.verifier.verify_and_open_session(
                     &attest_req,
@@ -1599,8 +1824,61 @@ impl CoordServerDispatcher {
                 if conn.session.is_none() {
                     return Self::fail_close(conn, request_id, CoordServerErrorCode::Unattested);
                 }
-                let snapshot = self.coordinator.get_lineage(lineage_id);
-                Self::ok_reply(request_id, &CoordRpcResponse::QueryHead { snapshot })
+                match self.coordinator.get_lineage(lineage_id) {
+                    None => Self::ok_reply(
+                        request_id,
+                        &CoordRpcResponse::QueryHead {
+                            snapshot: None,
+                            history_total: 0,
+                            history_start: 0,
+                        },
+                    ),
+                    Some(mut snap) => {
+                        let total = snap.pinned_history.len();
+                        let start = total.saturating_sub(MAX_LINEAGE_HISTORY_LEN);
+                        if start > 0 {
+                            snap.pinned_history.drain(..start);
+                        }
+                        Self::ok_reply(
+                            request_id,
+                            &CoordRpcResponse::QueryHead {
+                                snapshot: Some(snap),
+                                history_total: total as u64,
+                                history_start: start as u64,
+                            },
+                        )
+                    }
+                }
+            }
+            CoordRpcRequest::QueryHistoryPage {
+                lineage_id,
+                offset,
+                limit,
+            } => {
+                if conn.session.is_none() {
+                    return Self::fail_close(conn, request_id, CoordServerErrorCode::Unattested);
+                }
+                let Some(snap) = self.coordinator.get_lineage(lineage_id) else {
+                    return Self::error_reply(
+                        request_id,
+                        CoordServerErrorCode::UnknownLineage,
+                        None,
+                    );
+                };
+                let total = snap.pinned_history.len();
+                let start = usize::try_from(offset).unwrap_or(total).min(total);
+                let cap = (limit as usize).min(MAX_LINEAGE_HISTORY_LEN);
+                let end = start.saturating_add(cap).min(total);
+                let manifests = snap.pinned_history[start..end].to_vec();
+                Self::ok_reply(
+                    request_id,
+                    &CoordRpcResponse::QueryHistoryPage {
+                        lineage_id,
+                        history_total: total as u64,
+                        offset: start as u64,
+                        manifests,
+                    },
+                )
             }
         }
     }
@@ -1616,6 +1894,11 @@ pub trait CoordClock {
     fn now_ns(&mut self) -> u64;
     /// Current Unix wall-clock time in seconds (for X.509 validity checks).
     fn now_unix_secs(&mut self) -> u64;
+    /// Optional idle/wait hook invoked with the endpoint's suggested
+    /// `next_poll_delay_ns` (capped to remaining RPC deadline).
+    ///
+    /// Default is a no-op for deterministic synchronous/loopback drivers.
+    fn wait_ns(&mut self, _delay_ns: u64) {}
 }
 
 /// Hardware (or test-fixture) evidence provider producing `P0CoordV1` evidence
@@ -1634,11 +1917,12 @@ pub struct CoordClientConfig {
     pub remote_ipv4: [u8; 4],
     /// Coordinator TCP port.
     pub remote_port: u16,
-    /// Maximum wall-time per handshake or RPC operation, in nanoseconds.
+    /// Maximum monotonic time per handshake or RPC operation, in nanoseconds.
     pub rpc_timeout_ns: u64,
     /// Hard cap on `P0NetEndpoint::poll` iterations per synchronous step.
     pub max_poll_steps: usize,
-    /// Minimum monotonic clock increment per poll step, in nanoseconds.
+    /// Fallback wait hint passed to [`CoordClock::wait_ns`] when the endpoint
+    /// reports no poll delay, in nanoseconds.
     pub poll_step_ns: u64,
 }
 
@@ -1675,7 +1959,7 @@ impl CoordClientConfig {
         Ok(self)
     }
 
-    /// Overrides the minimum monotonic step per poll iteration in nanoseconds.
+    /// Overrides the fallback idle wait hint in nanoseconds.
     pub fn with_poll_step_ns(mut self, step_ns: u64) -> Result<Self, CoordClientError> {
         self.poll_step_ns = step_ns;
         self.validate()?;
@@ -1722,10 +2006,14 @@ struct ActiveCoordSession {
 /// stack and `CK12`'s `"skyuos/p0-coord/v1"` attested session protocol.
 ///
 /// Every RPC failure that indicates transport corruption, unexpected framing,
-/// `request_id` mismatch, attestation failure, or connection loss tears down
-/// the underlying TLS session immediately (fail-closed) and clears cached
-/// lineage snapshots. Call [`Self::reconnect_and_attest`] to establish a fresh
-/// TLS 1.3 connection with a new RFC 8446 §7.5 exporter and retry idempotently.
+/// trailing bytes, premature reply, `SessionKeyMismatch`, `request_id` or
+/// `lineage_id` mismatch, semantic response mismatch, attestation failure, or
+/// connection loss tears down the underlying TLS session immediately
+/// (fail-closed) and clears cached lineage snapshots.
+///
+/// Callers own calling [`Self::reconnect_and_attest`] and retrying `pin_roots`
+/// idempotently (or refreshing state via [`Self::query_head`] after an
+/// ambiguous [`CoordinatorError::ReplyDropped`]).
 pub struct CoordinatorClient<T: P0NetTransport, C: CoordClock> {
     config: CoordClientConfig,
     endpoint: P0NetEndpoint<T>,
@@ -1792,6 +2080,19 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         self.active.as_ref().map(|s| &s.attested_key)
     }
 
+    /// Returns the cached snapshot for `lineage_id`, distinguishing
+    /// "not cached" ([`CoordClientError::LineageNotCached`]) from "confirmed
+    /// absent" (`Ok(None)`).
+    pub fn get_cached_lineage(
+        &self,
+        lineage_id: LineageId,
+    ) -> Result<Option<LineageSnapshot>, CoordClientError> {
+        self.cached_lineages
+            .get(&lineage_id)
+            .cloned()
+            .ok_or(CoordClientError::LineageNotCached)
+    }
+
     /// Immediately aborts any active TLS session, zeroizes buffered plaintext,
     /// and clears cached lineage snapshots.
     pub fn close(&mut self) {
@@ -1802,34 +2103,73 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         self.cached_lineages.clear();
     }
 
-    fn poll_once(&mut self) -> Result<u64, CoordClientError> {
-        let wall_ns = self.clock.now_ns();
-        let now_ns = wall_ns.max(self.last_polled_ns.saturating_add(self.config.poll_step_ns));
-        self.last_polled_ns = now_ns;
-        let unix_secs = self.clock.now_unix_secs();
-        self.endpoint.poll(now_ns, unix_secs)?;
-        Ok(now_ns)
-    }
-
-    fn check_active_session_key(
-        &self,
-        session: &CoordinatorSession,
-    ) -> Result<(), CoordClientError> {
-        let active = self
-            .active
-            .as_ref()
-            .ok_or(CoordClientError::UnattestedSession)?;
-        if session.instance_key() != &active.attested_key {
-            return Err(CoordClientError::SessionKeyMismatch);
-        }
-        Ok(())
-    }
-
     fn close_session(&mut self, net_session_id: P0SessionId) {
         self.active = None;
         let _ = self.endpoint.remove_session(net_session_id);
         self.decoder.clear();
         self.cached_lineages.clear();
+    }
+
+    fn monotonic_now_ns(&mut self) -> u64 {
+        let wall_ns = self.clock.now_ns();
+        let now_ns = wall_ns.max(self.last_polled_ns);
+        self.last_polled_ns = now_ns;
+        now_ns
+    }
+
+    fn poll_once(&mut self) -> Result<(u64, bool, Option<u64>), CoordClientError> {
+        let now_ns = self.monotonic_now_ns();
+        let unix_secs = self.clock.now_unix_secs();
+        let outcome = self.endpoint.poll(now_ns, unix_secs)?;
+        let made_progress = outcome.frames_rx > 0 || outcome.frames_tx > 0;
+        Ok((now_ns, made_progress, outcome.next_poll_delay_ns))
+    }
+
+    fn idle_before_next_poll(
+        &mut self,
+        start_ns: u64,
+        now_ns: u64,
+        made_progress: bool,
+        suggested_ns: Option<u64>,
+    ) {
+        if made_progress {
+            return;
+        }
+        let elapsed = now_ns.saturating_sub(start_ns);
+        let rem = self.config.rpc_timeout_ns.saturating_sub(elapsed);
+        if rem == 0 {
+            return;
+        }
+        let hint = suggested_ns.unwrap_or(self.config.poll_step_ns);
+        if hint > 0 {
+            self.clock.wait_ns(hint.min(rem));
+        }
+    }
+
+    fn check_active_session_key(
+        &mut self,
+        session: &CoordinatorSession,
+    ) -> Result<(), CoordClientError> {
+        let mismatch = match self.active.as_ref() {
+            None => return Err(CoordClientError::UnattestedSession),
+            Some(active) => session.instance_key() != &active.attested_key,
+        };
+        if mismatch {
+            self.close();
+            return Err(CoordClientError::SessionKeyMismatch);
+        }
+        Ok(())
+    }
+
+    fn handle_server_error(
+        &mut self,
+        code: CoordServerErrorCode,
+        current_head: Option<ManifestId>,
+    ) -> CoordClientError {
+        if code.requires_teardown() {
+            self.close();
+        }
+        CoordClientError::ServerError { code, current_head }
     }
 
     fn send_all_and_recv_frame(
@@ -1838,7 +2178,16 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         request_id: u64,
         frame: &[u8],
         start_ns: u64,
+        may_have_sent: &mut bool,
     ) -> Result<(u64, CoordRpcResponse), CoordClientError> {
+        if self.decoder.buffered_len() != 0 {
+            let extra = self.decoder.buffered_len();
+            self.close_session(net_session_id);
+            return Err(CoordClientError::Wire(CoordWireError::TrailingBytes {
+                extra,
+            }));
+        }
+
         let mut written = 0usize;
         let mut steps = 0usize;
         let mut read_buf = Zeroizing::new(vec![0u8; 4096]);
@@ -1857,6 +2206,9 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                     .write_plaintext(net_session_id, &frame[written..])
                 {
                     Ok(n) => {
+                        if n > 0 {
+                            *may_have_sent = true;
+                        }
                         written += n;
                     }
                     Err(P0NetError::WouldBlock) => break,
@@ -1867,8 +2219,8 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                 }
             }
 
-            let now_ns = match self.poll_once() {
-                Ok(t) => t,
+            let (now_ns, made_progress, suggested_delay) = match self.poll_once() {
+                Ok(triple) => triple,
                 Err(err) => {
                     self.close_session(net_session_id);
                     return Err(err);
@@ -1888,6 +2240,11 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                         return Err(CoordClientError::ConnectionClosed);
                     }
                     Ok(n) => {
+                        if written < frame.len() {
+                            read_buf[..n].zeroize();
+                            self.close_session(net_session_id);
+                            return Err(CoordClientError::UnexpectedEarlyReply);
+                        }
                         if let Err(err) = self.decoder.push(&read_buf[..n]) {
                             read_buf[..n].zeroize();
                             self.close_session(net_session_id);
@@ -1896,6 +2253,15 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                         read_buf[..n].zeroize();
                         match self.decoder.next_frame() {
                             Ok(Some(resp_bytes)) => {
+                                let resp_bytes = Zeroizing::new(resp_bytes);
+                                // Reject any unexpected trailing/pipelined bytes after a response.
+                                if self.decoder.buffered_len() != 0 {
+                                    let extra = self.decoder.buffered_len();
+                                    self.close_session(net_session_id);
+                                    return Err(CoordClientError::Wire(
+                                        CoordWireError::TrailingBytes { extra },
+                                    ));
+                                }
                                 let (resp_id, resp) = match decode_response_frame(&resp_bytes) {
                                     Ok(pair) => pair,
                                     Err(err) => {
@@ -1930,6 +2296,13 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                     }
                 }
             }
+
+            let post_ns = self.monotonic_now_ns();
+            if post_ns.saturating_sub(start_ns) >= self.config.rpc_timeout_ns {
+                self.close_session(net_session_id);
+                return Err(CoordClientError::RpcTimeout);
+            }
+            self.idle_before_next_poll(start_ns, post_ns, made_progress, suggested_delay);
         }
     }
 
@@ -1946,8 +2319,7 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
     ) -> Result<CoordinatorSession, CoordClientError> {
         self.close();
 
-        let start_ns = self.clock.now_ns().max(self.last_polled_ns);
-        self.last_polled_ns = start_ns;
+        let start_ns = self.monotonic_now_ns();
         let unix_secs = self.clock.now_unix_secs();
 
         let net_session_id = self.endpoint.connect_tls(
@@ -1958,31 +2330,33 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
             unix_secs,
         )?;
 
-        // 1. Drive TCP + TLS 1.3 handshake to completion.
+        // 1. Drive TCP + TLS 1.3 handshake to completion using real clock deadlines.
         let mut steps = 0usize;
         loop {
             if steps >= self.config.max_poll_steps {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::PollLimitExceeded);
             }
             steps += 1;
 
-            let now_ns = match self.poll_once() {
-                Ok(t) => t,
+            let (now_ns, made_progress, suggested_delay) = match self.poll_once() {
+                Ok(triple) => triple,
                 Err(err) => {
-                    let _ = self.endpoint.remove_session(net_session_id);
+                    self.close_session(net_session_id);
                     return Err(err);
                 }
             };
             if now_ns.saturating_sub(start_ns) >= self.config.rpc_timeout_ns {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::RpcTimeout);
             }
             match self.endpoint.is_handshake_complete(net_session_id) {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => {
+                    self.idle_before_next_poll(start_ns, now_ns, made_progress, suggested_delay)
+                }
                 Err(err) => {
-                    let _ = self.endpoint.remove_session(net_session_id);
+                    self.close_session(net_session_id);
                     return Err(CoordClientError::Net(err));
                 }
             }
@@ -1996,32 +2370,43 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
             Some(COORD_TLS_EXPORTER_CONTEXT),
             &mut *tls_exporter,
         ) {
-            let _ = self.endpoint.remove_session(net_session_id);
+            self.close_session(net_session_id);
             return Err(CoordClientError::Net(err));
         }
 
         // 3. Request fresh challenge nonce from server.
         let challenge_req_id = 1u64;
-        let challenge_frame =
+        let challenge_frame = Zeroizing::new(
             encode_request_frame(challenge_req_id, &CoordRpcRequest::GetChallenge).inspect_err(
                 |_| {
-                    let _ = self.endpoint.remove_session(net_session_id);
+                    self.close_session(net_session_id);
                 },
-            )?;
+            )?,
+        );
+        let mut sent = false;
         let (_, challenge_resp) = self.send_all_and_recv_frame(
             net_session_id,
             challenge_req_id,
             &challenge_frame,
             start_ns,
+            &mut sent,
         )?;
         let issued = match challenge_resp {
-            CoordRpcResponse::Challenge(nonce) => nonce,
+            CoordRpcResponse::Challenge(nonce) => {
+                if nonce.expires_at_ns == 0 {
+                    self.close_session(net_session_id);
+                    return Err(CoordClientError::InvalidResponse(
+                        "challenge expires_at_ns must be non-zero",
+                    ));
+                }
+                nonce
+            }
             CoordRpcResponse::Error { code, current_head } => {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::ServerError { code, current_head });
             }
             other => {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::UnexpectedResponseKind {
                     expected: "Challenge",
                     actual: other.opcode(),
@@ -2030,17 +2415,21 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         };
 
         // 4. Obtain P0CoordV1 attestation evidence and sign PoP transcript.
-        let attest_req_abi = prepare_coord_attestation_req(identity, issued.nonce, *tls_exporter)
-            .inspect_err(|_| {
-            let _ = self.endpoint.remove_session(net_session_id);
-        })?;
-        let evidence = evidence_provider.attest(&attest_req_abi).inspect_err(|_| {
-            let _ = self.endpoint.remove_session(net_session_id);
+        let mut attest_req_abi =
+            prepare_coord_attestation_req(identity, issued.nonce, *tls_exporter).inspect_err(
+                |_| {
+                    self.close_session(net_session_id);
+                },
+            )?;
+        let evidence_res = evidence_provider.attest(&attest_req_abi);
+        attest_req_abi.tls_exporter.zeroize();
+        let evidence = evidence_res.inspect_err(|_| {
+            self.close_session(net_session_id);
         })?;
         let coord_attest_req =
             build_coord_attest_request(identity, issued.nonce, &tls_exporter, evidence)
                 .inspect_err(|_| {
-                    let _ = self.endpoint.remove_session(net_session_id);
+                    self.close_session(net_session_id);
                 })?;
 
         // Exporter is no longer needed once the PoP signature is computed.
@@ -2048,24 +2437,32 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
 
         // 5. Submit AttestSession and verify server echoes our exact boot signing key.
         let attest_req_id = 2u64;
-        let attest_frame = encode_request_frame(
+        let attest_frame = Zeroizing::new(
+            encode_request_frame(
+                attest_req_id,
+                &CoordRpcRequest::AttestSession(Box::new(coord_attest_req)),
+            )
+            .inspect_err(|_| {
+                self.close_session(net_session_id);
+            })?,
+        );
+        let mut sent = false;
+        let (_, attest_resp) = self.send_all_and_recv_frame(
+            net_session_id,
             attest_req_id,
-            &CoordRpcRequest::AttestSession(Box::new(coord_attest_req)),
-        )
-        .inspect_err(|_| {
-            let _ = self.endpoint.remove_session(net_session_id);
-        })?;
-        let (_, attest_resp) =
-            self.send_all_and_recv_frame(net_session_id, attest_req_id, &attest_frame, start_ns)?;
+            &attest_frame,
+            start_ns,
+            &mut sent,
+        )?;
 
         let server_key = match attest_resp {
             CoordRpcResponse::Attested { session_key } => session_key,
             CoordRpcResponse::Error { code, current_head } => {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::ServerError { code, current_head });
             }
             other => {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
                 return Err(CoordClientError::UnexpectedResponseKind {
                     expected: "Attested",
                     actual: other.opcode(),
@@ -2075,10 +2472,10 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
 
         let expected_key =
             InstanceKey::new(identity.signing_key().public_key()).inspect_err(|_| {
-                let _ = self.endpoint.remove_session(net_session_id);
+                self.close_session(net_session_id);
             })?;
         if server_key != expected_key {
-            let _ = self.endpoint.remove_session(net_session_id);
+            self.close_session(net_session_id);
             return Err(CoordClientError::ServerAttestedKeyMismatch);
         }
 
@@ -2100,7 +2497,11 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         self.connect_and_attest(identity, evidence_provider)
     }
 
-    fn execute_rpc(&mut self, req: &CoordRpcRequest) -> Result<CoordRpcResponse, CoordClientError> {
+    fn execute_rpc(
+        &mut self,
+        req: &CoordRpcRequest,
+        may_have_sent: &mut bool,
+    ) -> Result<CoordRpcResponse, CoordClientError> {
         let (net_session_id, req_id) = {
             let active = self
                 .active
@@ -2112,50 +2513,146 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                 .ok_or(CoordClientError::RequestIdExhausted)?;
             (active.net_session_id, id)
         };
-        let frame = encode_request_frame(req_id, req)?;
-        let start_ns = self.clock.now_ns().max(self.last_polled_ns);
-        self.last_polled_ns = start_ns;
-        let (_, resp) = self.send_all_and_recv_frame(net_session_id, req_id, &frame, start_ns)?;
+        let frame = Zeroizing::new(encode_request_frame(req_id, req)?);
+        let start_ns = self.monotonic_now_ns();
+        let (_, resp) =
+            self.send_all_and_recv_frame(net_session_id, req_id, &frame, start_ns, may_have_sent)?;
         Ok(resp)
     }
 
-    /// Executes an attested `PinRoots` RPC with typed error reporting.
+    fn validate_pin_outcome(
+        entry: &PinRootEntry,
+        outcome: &PinRootOutcome,
+    ) -> Result<(), CoordClientError> {
+        match outcome {
+            PinRootOutcome::Pinned { head, writer_epoch }
+            | PinRootOutcome::IdempotentRetry { head, writer_epoch } => {
+                if *head != entry.new_head || *writer_epoch != entry.writer_epoch {
+                    return Err(CoordClientError::InvalidResponse(
+                        "pin_roots outcome head or epoch did not match request",
+                    ));
+                }
+            }
+            PinRootOutcome::FencedEpoch { current_epoch } => {
+                if *current_epoch == 0 || *current_epoch == entry.writer_epoch {
+                    return Err(CoordClientError::InvalidResponse(
+                        "pin_roots FencedEpoch did not differ from requested epoch",
+                    ));
+                }
+            }
+            PinRootOutcome::HeadMismatch { current_head } => {
+                if *current_head == entry.expected_head {
+                    return Err(CoordClientError::InvalidResponse(
+                        "pin_roots HeadMismatch matched expected_head",
+                    ));
+                }
+            }
+            PinRootOutcome::AlreadyPinned { .. }
+            | PinRootOutcome::UnauthorizedKey
+            | PinRootOutcome::UnknownLineage => {}
+        }
+        Ok(())
+    }
+
+    fn pin_roots_rpc_inner(
+        &mut self,
+        session: &CoordinatorSession,
+        entries: &[PinRootEntry],
+        may_have_sent: &mut bool,
+    ) -> Result<Vec<PinRootOutcome>, CoordClientError> {
+        self.check_active_session_key(session)?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        for entry in entries {
+            self.cached_lineages.remove(&entry.lineage_id);
+        }
+
+        // Chunk large batches transparently to stay within MAX_PIN_BATCH_ENTRIES per frame.
+        let mut all_outcomes = Vec::with_capacity(entries.len());
+        for chunk in entries.chunks(MAX_PIN_BATCH_ENTRIES) {
+            let resp = self.execute_rpc(
+                &CoordRpcRequest::PinRoots {
+                    entries: chunk.to_vec(),
+                },
+                may_have_sent,
+            )?;
+            match resp {
+                CoordRpcResponse::PinRoots { outcomes } => {
+                    if outcomes.len() != chunk.len() {
+                        self.close();
+                        return Err(CoordClientError::BatchLengthMismatch {
+                            expected: chunk.len(),
+                            actual: outcomes.len(),
+                        });
+                    }
+                    for (entry, outcome) in chunk.iter().zip(&outcomes) {
+                        if let Err(err) = Self::validate_pin_outcome(entry, outcome) {
+                            self.close();
+                            return Err(err);
+                        }
+                    }
+                    all_outcomes.extend(outcomes);
+                }
+                CoordRpcResponse::Error { code, current_head } => {
+                    return Err(self.handle_server_error(code, current_head));
+                }
+                other => {
+                    self.close();
+                    return Err(CoordClientError::UnexpectedResponseKind {
+                        expected: "PinRoots",
+                        actual: other.opcode(),
+                    });
+                }
+            }
+        }
+        Ok(all_outcomes)
+    }
+
+    /// Executes an attested `PinRoots` RPC with typed error reporting,
+    /// chunking batches larger than [`MAX_PIN_BATCH_ENTRIES`].
     pub fn pin_roots_rpc(
         &mut self,
         session: &CoordinatorSession,
         entries: &[PinRootEntry],
     ) -> Result<Vec<PinRootOutcome>, CoordClientError> {
+        let mut may_have_sent = false;
+        self.pin_roots_rpc_inner(session, entries, &mut may_have_sent)
+    }
+
+    fn acquire_writer_rpc_inner(
+        &mut self,
+        session: &CoordinatorSession,
+        lineage_id: LineageId,
+        expected_head: Option<ManifestId>,
+        may_have_sent: &mut bool,
+    ) -> Result<u64, CoordClientError> {
         self.check_active_session_key(session)?;
-        if entries.len() > MAX_PIN_BATCH_ENTRIES {
-            return Err(CoordClientError::Wire(CoordWireError::BatchTooLarge {
-                count: entries.len(),
-                max: MAX_PIN_BATCH_ENTRIES,
-            }));
-        }
-        for entry in entries {
-            self.cached_lineages.remove(&entry.lineage_id);
-        }
-        let resp = self.execute_rpc(&CoordRpcRequest::PinRoots {
-            entries: entries.to_vec(),
-        })?;
+        self.cached_lineages.remove(&lineage_id);
+        let resp = self.execute_rpc(
+            &CoordRpcRequest::AcquireWriter {
+                lineage_id,
+                expected_head,
+            },
+            may_have_sent,
+        )?;
         match resp {
-            CoordRpcResponse::PinRoots { outcomes } => {
-                if outcomes.len() != entries.len() {
+            CoordRpcResponse::AcquireWriter { writer_epoch } => {
+                if writer_epoch == 0 {
                     self.close();
-                    return Err(CoordClientError::BatchLengthMismatch {
-                        expected: entries.len(),
-                        actual: outcomes.len(),
-                    });
+                    return Err(CoordClientError::InvalidResponse(
+                        "acquire_writer returned epoch 0",
+                    ));
                 }
-                Ok(outcomes)
+                Ok(writer_epoch)
             }
             CoordRpcResponse::Error { code, current_head } => {
-                Err(CoordClientError::ServerError { code, current_head })
+                Err(self.handle_server_error(code, current_head))
             }
             other => {
                 self.close();
                 Err(CoordClientError::UnexpectedResponseKind {
-                    expected: "PinRoots",
+                    expected: "AcquireWriter",
                     actual: other.opcode(),
                 })
             }
@@ -2169,21 +2666,45 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         lineage_id: LineageId,
         expected_head: Option<ManifestId>,
     ) -> Result<u64, CoordClientError> {
+        let mut may_have_sent = false;
+        self.acquire_writer_rpc_inner(session, lineage_id, expected_head, &mut may_have_sent)
+    }
+
+    fn fork_rpc_inner(
+        &mut self,
+        session: &CoordinatorSession,
+        parent_lineage: LineageId,
+        forked_manifest: ManifestId,
+        new_lineage_id: LineageId,
+        may_have_sent: &mut bool,
+    ) -> Result<u64, CoordClientError> {
         self.check_active_session_key(session)?;
-        self.cached_lineages.remove(&lineage_id);
-        let resp = self.execute_rpc(&CoordRpcRequest::AcquireWriter {
-            lineage_id,
-            expected_head,
-        })?;
+        self.cached_lineages.remove(&new_lineage_id);
+        let resp = self.execute_rpc(
+            &CoordRpcRequest::Fork {
+                parent_lineage,
+                forked_manifest,
+                new_lineage_id,
+            },
+            may_have_sent,
+        )?;
         match resp {
-            CoordRpcResponse::AcquireWriter { writer_epoch } => Ok(writer_epoch),
+            CoordRpcResponse::Fork { writer_epoch } => {
+                if writer_epoch != 1 {
+                    self.close();
+                    return Err(CoordClientError::InvalidResponse(
+                        "fork must return writer_epoch 1",
+                    ));
+                }
+                Ok(writer_epoch)
+            }
             CoordRpcResponse::Error { code, current_head } => {
-                Err(CoordClientError::ServerError { code, current_head })
+                Err(self.handle_server_error(code, current_head))
             }
             other => {
                 self.close();
                 Err(CoordClientError::UnexpectedResponseKind {
-                    expected: "AcquireWriter",
+                    expected: "Fork",
                     actual: other.opcode(),
                 })
             }
@@ -2198,37 +2719,33 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         forked_manifest: ManifestId,
         new_lineage_id: LineageId,
     ) -> Result<u64, CoordClientError> {
-        self.check_active_session_key(session)?;
-        self.cached_lineages.remove(&new_lineage_id);
-        let resp = self.execute_rpc(&CoordRpcRequest::Fork {
+        let mut may_have_sent = false;
+        self.fork_rpc_inner(
+            session,
             parent_lineage,
             forked_manifest,
             new_lineage_id,
-        })?;
-        match resp {
-            CoordRpcResponse::Fork { writer_epoch } => Ok(writer_epoch),
-            CoordRpcResponse::Error { code, current_head } => {
-                Err(CoordClientError::ServerError { code, current_head })
-            }
-            other => {
-                self.close();
-                Err(CoordClientError::UnexpectedResponseKind {
-                    expected: "Fork",
-                    actual: other.opcode(),
-                })
-            }
-        }
+            &mut may_have_sent,
+        )
     }
 
-    /// Executes a live attested `QueryHead` RPC and updates the local cache
-    /// returned by [`Coordinator::get_lineage`].
-    pub fn query_head(
+    /// Executes a live attested `QueryHead` RPC, returning the snapshot along
+    /// with `(history_total, history_start)` for paginated history access.
+    pub fn query_head_with_meta(
         &mut self,
         lineage_id: LineageId,
-    ) -> Result<Option<LineageSnapshot>, CoordClientError> {
-        let resp = self.execute_rpc(&CoordRpcRequest::QueryHead { lineage_id })?;
+    ) -> Result<Option<(LineageSnapshot, u64, u64)>, CoordClientError> {
+        let mut may_have_sent = false;
+        let resp = self.execute_rpc(
+            &CoordRpcRequest::QueryHead { lineage_id },
+            &mut may_have_sent,
+        )?;
         match resp {
-            CoordRpcResponse::QueryHead { snapshot } => {
+            CoordRpcResponse::QueryHead {
+                snapshot,
+                history_total,
+                history_start,
+            } => {
                 if let Some(ref snap) = snapshot {
                     if snap.lineage_id != lineage_id {
                         self.close();
@@ -2237,17 +2754,98 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                             actual: snap.lineage_id,
                         });
                     }
+                    let page_len = snap.pinned_history.len() as u64;
+                    let end_ok = history_start
+                        .checked_add(page_len)
+                        .is_some_and(|end| end <= history_total);
+                    if !end_ok || (snap.head.is_some() && history_total == 0) {
+                        self.close();
+                        return Err(CoordClientError::InvalidResponse(
+                            "query_head history window bounds inconsistent",
+                        ));
+                    }
                 }
                 self.cached_lineages.insert(lineage_id, snapshot.clone());
-                Ok(snapshot)
+                Ok(snapshot.map(|s| (s, history_total, history_start)))
             }
             CoordRpcResponse::Error { code, current_head } => {
-                Err(CoordClientError::ServerError { code, current_head })
+                Err(self.handle_server_error(code, current_head))
             }
             other => {
                 self.close();
                 Err(CoordClientError::UnexpectedResponseKind {
                     expected: "QueryHead",
+                    actual: other.opcode(),
+                })
+            }
+        }
+    }
+
+    /// Executes a live attested `QueryHead` RPC and updates the local cache
+    /// returned by [`Coordinator::get_lineage`] / [`Self::get_cached_lineage`].
+    pub fn query_head(
+        &mut self,
+        lineage_id: LineageId,
+    ) -> Result<Option<LineageSnapshot>, CoordClientError> {
+        Ok(self.query_head_with_meta(lineage_id)?.map(|(s, _, _)| s))
+    }
+
+    /// Fetches a bounded page of `pinned_history` for `lineage_id`, allowing
+    /// callers to inspect lineages with arbitrarily many (>512) pins.
+    pub fn query_history_page(
+        &mut self,
+        lineage_id: LineageId,
+        offset: u64,
+        limit: u32,
+    ) -> Result<(u64, u64, Vec<ManifestId>), CoordClientError> {
+        if (limit as usize) > MAX_LINEAGE_HISTORY_LEN {
+            return Err(CoordClientError::Wire(CoordWireError::HistoryTooLarge {
+                count: limit as usize,
+                max: MAX_LINEAGE_HISTORY_LEN,
+            }));
+        }
+        let mut may_have_sent = false;
+        let resp = self.execute_rpc(
+            &CoordRpcRequest::QueryHistoryPage {
+                lineage_id,
+                offset,
+                limit,
+            },
+            &mut may_have_sent,
+        )?;
+        match resp {
+            CoordRpcResponse::QueryHistoryPage {
+                lineage_id: resp_lineage,
+                history_total,
+                offset: resp_offset,
+                manifests,
+            } => {
+                if resp_lineage != lineage_id {
+                    self.close();
+                    return Err(CoordClientError::ResponseLineageMismatch {
+                        expected: lineage_id,
+                        actual: resp_lineage,
+                    });
+                }
+                if manifests.len() > (limit as usize)
+                    || resp_offset
+                        .checked_add(manifests.len() as u64)
+                        .is_none_or(|end| end > history_total)
+                {
+                    self.close();
+                    return Err(CoordClientError::InvalidResponse(
+                        "query_history_page bounds inconsistent",
+                    ));
+                }
+                Ok((history_total, resp_offset, manifests))
+            }
+            CoordRpcResponse::Error { code, current_head } => {
+                Err(self.handle_server_error(code, current_head))
+            }
+            other => {
+                self.close();
+                Err(CoordClientError::UnexpectedResponseKind {
+                    expected: "QueryHistoryPage",
                     actual: other.opcode(),
                 })
             }
@@ -2261,8 +2859,9 @@ impl<T: P0NetTransport, C: CoordClock> Coordinator for CoordinatorClient<T, C> {
         session: &CoordinatorSession,
         entries: &[PinRootEntry],
     ) -> Result<Vec<PinRootOutcome>, CoordinatorError> {
-        self.pin_roots_rpc(session, entries)
-            .map_err(CoordClientError::into_coordinator_error)
+        let mut may_have_sent = false;
+        self.pin_roots_rpc_inner(session, entries, &mut may_have_sent)
+            .map_err(|err| err.into_coordinator_error_for_mutation(may_have_sent))
     }
 
     fn acquire_writer(
@@ -2271,8 +2870,9 @@ impl<T: P0NetTransport, C: CoordClock> Coordinator for CoordinatorClient<T, C> {
         lineage_id: LineageId,
         expected_head: Option<ManifestId>,
     ) -> Result<u64, CoordinatorError> {
-        self.acquire_writer_rpc(session, lineage_id, expected_head)
-            .map_err(CoordClientError::into_coordinator_error)
+        let mut may_have_sent = false;
+        self.acquire_writer_rpc_inner(session, lineage_id, expected_head, &mut may_have_sent)
+            .map_err(|err| err.into_coordinator_error_for_mutation(may_have_sent))
     }
 
     fn fork(
@@ -2282,8 +2882,15 @@ impl<T: P0NetTransport, C: CoordClock> Coordinator for CoordinatorClient<T, C> {
         forked_manifest: ManifestId,
         new_lineage_id: LineageId,
     ) -> Result<u64, CoordinatorError> {
-        self.fork_rpc(session, parent_lineage, forked_manifest, new_lineage_id)
-            .map_err(CoordClientError::into_coordinator_error)
+        let mut may_have_sent = false;
+        self.fork_rpc_inner(
+            session,
+            parent_lineage,
+            forked_manifest,
+            new_lineage_id,
+            &mut may_have_sent,
+        )
+        .map_err(|err| err.into_coordinator_error_for_mutation(may_have_sent))
     }
 
     fn get_lineage(&self, lineage_id: LineageId) -> Option<LineageSnapshot> {
@@ -2383,6 +2990,99 @@ mod tests {
     }
 
     #[test]
+    fn golden_wire_frame_vectors() {
+        // GetChallenge, request_id = 1, empty payload.
+        let expected_get_challenge: [u8; 20] = [
+            b'P', b'0', b'C', b'D', // magic
+            0x01, // version
+            0x01, // OP_REQ_GET_CHALLENGE
+            0x00, 0x00, // flags
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // request_id = 1
+            0x00, 0x00, 0x00, 0x00, // payload_len = 0
+        ];
+        assert_eq!(
+            encode_request_frame(1, &CoordRpcRequest::GetChallenge).unwrap(),
+            expected_get_challenge
+        );
+        assert_eq!(
+            decode_request_frame(&expected_get_challenge).unwrap(),
+            (1, CoordRpcRequest::GetChallenge)
+        );
+
+        // AcquireWriter, request_id = 3, lineage_id = [0xaa; 16], expected_head = None.
+        let mut expected_acq = vec![
+            b'P', b'0', b'C', b'D', 0x01, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x11, 0x00, 0x00, 0x00, // payload_len = 17
+        ];
+        expected_acq.extend_from_slice(&[0xaa; 16]);
+        expected_acq.push(0x00); // None
+        assert_eq!(
+            encode_request_frame(
+                3,
+                &CoordRpcRequest::AcquireWriter {
+                    lineage_id: [0xaa; 16],
+                    expected_head: None,
+                }
+            )
+            .unwrap(),
+            expected_acq
+        );
+        assert_eq!(
+            decode_request_frame(&expected_acq).unwrap(),
+            (
+                3,
+                CoordRpcRequest::AcquireWriter {
+                    lineage_id: [0xaa; 16],
+                    expected_head: None,
+                }
+            )
+        );
+
+        // Error response, request_id = 5, code = Unattested (1), current_head = None.
+        let expected_err: [u8; 22] = [
+            b'P', b'0', b'C', b'D', 0x01, 0x87, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // payload_len = 2
+            0x01, 0x00, // Unattested, None
+        ];
+        assert_eq!(
+            encode_response_frame(
+                5,
+                &CoordRpcResponse::Error {
+                    code: CoordServerErrorCode::Unattested,
+                    current_head: None,
+                }
+            )
+            .unwrap(),
+            expected_err
+        );
+        assert_eq!(
+            decode_response_frame(&expected_err).unwrap(),
+            (
+                5,
+                CoordRpcResponse::Error {
+                    code: CoordServerErrorCode::Unattested,
+                    current_head: None,
+                }
+            )
+        );
+
+        // AcquireWriter response, request_id = 3, writer_epoch = 7.
+        let expected_acq_resp: [u8; 28] = [
+            b'P', b'0', b'C', b'D', 0x01, 0x83, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // payload_len = 8
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            encode_response_frame(3, &CoordRpcResponse::AcquireWriter { writer_epoch: 7 }).unwrap(),
+            expected_acq_resp
+        );
+        assert_eq!(
+            decode_response_frame(&expected_acq_resp).unwrap(),
+            (3, CoordRpcResponse::AcquireWriter { writer_epoch: 7 })
+        );
+    }
+
+    #[test]
     fn wire_request_and_response_round_trips() {
         let mut rng = SeqRng(1);
         let signer = TestEvidenceSigner::generate(&mut rng).expect("signer");
@@ -2420,6 +3120,11 @@ mod tests {
                 }],
             },
             CoordRpcRequest::QueryHead { lineage_id: lid(4) },
+            CoordRpcRequest::QueryHistoryPage {
+                lineage_id: lid(4),
+                offset: 10,
+                limit: 32,
+            },
         ];
         for (i, req) in requests.iter().enumerate() {
             let rid = (i as u64) + 1;
@@ -2460,7 +3165,11 @@ mod tests {
                     PinRootOutcome::UnknownLineage,
                 ],
             },
-            CoordRpcResponse::QueryHead { snapshot: None },
+            CoordRpcResponse::QueryHead {
+                snapshot: None,
+                history_total: 0,
+                history_start: 0,
+            },
             CoordRpcResponse::QueryHead {
                 snapshot: Some(LineageSnapshot {
                     lineage_id: lid(7),
@@ -2469,6 +3178,14 @@ mod tests {
                     bound_key: k,
                     pinned_history: vec![mid(6), mid(8)],
                 }),
+                history_total: 10,
+                history_start: 8,
+            },
+            CoordRpcResponse::QueryHistoryPage {
+                lineage_id: lid(7),
+                history_total: 10,
+                offset: 0,
+                manifests: vec![mid(1), mid(2)],
             },
             CoordRpcResponse::Error {
                 code: CoordServerErrorCode::HeadMismatch,
@@ -2485,7 +3202,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_rejects_malformed_truncated_trailing_and_oversized() {
+    fn wire_rejects_malformed_truncated_trailing_and_decode_caps() {
         let valid = encode_request_frame(1, &CoordRpcRequest::GetChallenge).expect("encode");
 
         // Truncated header & payload.
@@ -2500,12 +3217,73 @@ mod tests {
             Err(CoordWireError::TruncatedFrame)
         );
 
-        // Trailing byte.
+        // Trailing byte outside frame.
         let mut trailing = valid.clone();
         trailing.push(0xaa);
         assert_eq!(
             decode_request_frame(&trailing),
             Err(CoordWireError::TrailingBytes { extra: 1 })
+        );
+
+        // Trailing byte INSIDE declared payload_len (kills cur.finish() mutant!).
+        let mut inner_trailing = valid.clone();
+        inner_trailing[16..20].copy_from_slice(&1u32.to_le_bytes());
+        inner_trailing.push(0x00);
+        assert_eq!(
+            decode_request_frame(&inner_trailing),
+            Err(CoordWireError::TrailingBytes { extra: 1 })
+        );
+
+        // Decode caps: BatchTooLarge on PinRoots request & response.
+        let mut big_batch = finalize_frame(
+            OP_REQ_PIN_ROOTS,
+            1,
+            &((MAX_PIN_BATCH_ENTRIES + 1) as u32).to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_request_frame(&big_batch),
+            Err(CoordWireError::BatchTooLarge {
+                count: MAX_PIN_BATCH_ENTRIES + 1,
+                max: MAX_PIN_BATCH_ENTRIES,
+            })
+        );
+        big_batch[5] = OP_RESP_PIN_ROOTS;
+        assert_eq!(
+            decode_response_frame(&big_batch),
+            Err(CoordWireError::BatchTooLarge {
+                count: MAX_PIN_BATCH_ENTRIES + 1,
+                max: MAX_PIN_BATCH_ENTRIES,
+            })
+        );
+
+        // Decode caps: HistoryTooLarge on QueryHistoryPage request & response.
+        let mut req_page_payload = Vec::new();
+        req_page_payload.extend_from_slice(&lid(1));
+        req_page_payload.extend_from_slice(&0u64.to_le_bytes());
+        req_page_payload.extend_from_slice(&((MAX_LINEAGE_HISTORY_LEN + 1) as u32).to_le_bytes());
+        let bad_page_req = finalize_frame(OP_REQ_QUERY_HISTORY_PAGE, 1, &req_page_payload).unwrap();
+        assert_eq!(
+            decode_request_frame(&bad_page_req),
+            Err(CoordWireError::HistoryTooLarge {
+                count: MAX_LINEAGE_HISTORY_LEN + 1,
+                max: MAX_LINEAGE_HISTORY_LEN,
+            })
+        );
+
+        let mut resp_page_payload = Vec::new();
+        resp_page_payload.extend_from_slice(&lid(1));
+        resp_page_payload.extend_from_slice(&0u64.to_le_bytes());
+        resp_page_payload.extend_from_slice(&0u64.to_le_bytes());
+        resp_page_payload.extend_from_slice(&((MAX_LINEAGE_HISTORY_LEN + 1) as u32).to_le_bytes());
+        let bad_page_resp =
+            finalize_frame(OP_RESP_QUERY_HISTORY_PAGE, 1, &resp_page_payload).unwrap();
+        assert_eq!(
+            decode_response_frame(&bad_page_resp),
+            Err(CoordWireError::HistoryTooLarge {
+                count: MAX_LINEAGE_HISTORY_LEN + 1,
+                max: MAX_LINEAGE_HISTORY_LEN,
+            })
         );
 
         // Bad magic, version, flags, request_id == 0, unknown opcode.
@@ -2573,13 +3351,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_enforces_attestation_domain_ekm_rate_limit_and_drop() {
+    fn dispatcher_enforces_conn_nonce_binding_failed_closed_gate_and_pagination() {
         let mut rng = SeqRng(10);
         let (signer, disp) = make_dispatcher(&mut rng);
         let mut disp = disp.with_max_challenges_per_conn(2);
         let id = BootIdentity::generate(&mut rng).expect("id");
 
-        // 1. Unattested RPC fails closed with Unattested.
+        // 1. Unattested RPC fails closed and subsequent valid higher-ID RPC is rejected.
         let mut conn = disp.new_conn_state();
         let unatt = encode_request_frame(
             1,
@@ -2603,10 +3381,61 @@ mod tests {
             other => panic!("expected CloseWithReply(Unattested), got {other:?}"),
         }
         assert!(conn.is_failed_closed());
+        let after_close = encode_request_frame(2, &CoordRpcRequest::GetChallenge).unwrap();
+        assert_eq!(
+            disp.handle_frame(&mut conn, &after_close, &EXPORTER_A, &mut rng, NOW_NS),
+            CoordDispatchOutcome::CloseImmediately(CoordWireError::InvalidRequestId)
+        );
 
-        // 2. Wrong-domain KMS evidence rejected and closes connection.
-        let mut conn = disp.new_conn_state();
+        // 2. Cross-connection nonce stealing rejected (connection B cannot use A's nonce).
+        let mut conn_a = disp.new_conn_state();
+        let mut conn_b = disp.new_conn_state();
         let chall_req = encode_request_frame(1, &CoordRpcRequest::GetChallenge).expect("enc");
+        let nonce_a =
+            match disp.handle_frame(&mut conn_a, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
+                CoordDispatchOutcome::Reply(bytes) => {
+                    match decode_response_frame(&bytes).expect("dec") {
+                        (1, CoordRpcResponse::Challenge(c)) => c.nonce,
+                        other => panic!("unexpected challenge: {other:?}"),
+                    }
+                }
+                other => panic!("expected Reply, got {other:?}"),
+            };
+        let _nonce_b =
+            match disp.handle_frame(&mut conn_b, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
+                CoordDispatchOutcome::Reply(bytes) => {
+                    match decode_response_frame(&bytes).expect("dec") {
+                        (1, CoordRpcResponse::Challenge(c)) => c.nonce,
+                        other => panic!("unexpected challenge: {other:?}"),
+                    }
+                }
+                other => panic!("expected Reply, got {other:?}"),
+            };
+        let steal_req = make_attest_req(
+            &signer,
+            &id,
+            AttestationProtocolTag::P0CoordV1,
+            nonce_a,
+            &EXPORTER_A,
+        );
+        let steal_frame =
+            encode_request_frame(2, &CoordRpcRequest::AttestSession(Box::new(steal_req))).unwrap();
+        match disp.handle_frame(&mut conn_b, &steal_frame, &EXPORTER_A, &mut rng, NOW_NS) {
+            CoordDispatchOutcome::CloseWithReply(bytes) => {
+                let (_, resp) = decode_response_frame(&bytes).unwrap();
+                assert_eq!(
+                    resp,
+                    CoordRpcResponse::Error {
+                        code: CoordServerErrorCode::UnknownNonce,
+                        current_head: None,
+                    }
+                );
+            }
+            other => panic!("expected CloseWithReply(UnknownNonce), got {other:?}"),
+        }
+
+        // 3. Wrong-domain KMS evidence rejected and closes connection.
+        let mut conn = disp.new_conn_state();
         let nonce = match disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
             CoordDispatchOutcome::Reply(bytes) => match decode_response_frame(&bytes).expect("dec")
             {
@@ -2638,7 +3467,7 @@ mod tests {
             other => panic!("expected CloseWithReply(WrongDomainTag), got {other:?}"),
         }
 
-        // 3. EKM mismatch rejected and closes connection.
+        // 4. EKM mismatch rejected and closes connection.
         let mut conn = disp.new_conn_state();
         let nonce = match disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
             CoordDispatchOutcome::Reply(bytes) => match decode_response_frame(&bytes).expect("dec")
@@ -2672,7 +3501,7 @@ mod tests {
             other => panic!("expected CloseWithReply(ReportDataMismatch), got {other:?}"),
         }
 
-        // 4. Challenge rate limiting enforced per connection.
+        // 5. Challenge rate limiting enforced per connection.
         let mut conn = disp.new_conn_state();
         let chall_req_2 = encode_request_frame(2, &CoordRpcRequest::GetChallenge).expect("enc");
         let chall_req_3 = encode_request_frame(3, &CoordRpcRequest::GetChallenge).expect("enc");
@@ -2698,7 +3527,7 @@ mod tests {
             other => panic!("expected CloseWithReply(RateLimited), got {other:?}"),
         }
 
-        // 5. Valid attest -> AcquireWriter -> ReplyDropped PinRoots closes after commit.
+        // 6. Valid attest -> AcquireWriter -> QueryHead >512 pins -> ReplyDropped.
         let mut conn = disp.new_conn_state();
         let nonce = match disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
             CoordDispatchOutcome::Reply(bytes) => match decode_response_frame(&bytes).expect("dec")
@@ -2823,7 +3652,6 @@ mod tests {
             CoordDispatchOutcome::DropReplyAndClose
         );
         assert!(conn.is_failed_closed());
-        // Verify commit landed despite dropped reply.
         assert_eq!(
             disp.coordinator().get_lineage(lid(1)).expect("lin").head,
             Some(mid(1))

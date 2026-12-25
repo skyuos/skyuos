@@ -252,6 +252,10 @@ impl CoordClock for TestClock {
     fn now_unix_secs(&mut self) -> u64 {
         self.unix_secs
     }
+
+    fn wait_ns(&mut self, delay_ns: u64) {
+        self.now_ns = self.now_ns.saturating_add(delay_ns.min(1_000_000));
+    }
 }
 
 struct RecordingEvidenceProvider {
@@ -369,6 +373,8 @@ enum ServerReplyFault {
     MalformedChallengeHeader,
     DropAttestReply,
     OverrideQueryHeadLineage(LineageId),
+    TrailingByteAfterReply,
+    OverrideRawResponse(CoordRpcResponse),
 }
 
 struct SharedServerState {
@@ -561,6 +567,8 @@ impl SharedServerState {
                         let (rid, resp) = decode_response_frame(bytes).unwrap();
                         if let CoordRpcResponse::QueryHead {
                             snapshot: Some(mut snap),
+                            history_total,
+                            history_start,
                         } = resp
                         {
                             snap.lineage_id = spoofed_lineage;
@@ -568,6 +576,8 @@ impl SharedServerState {
                                 rid,
                                 &CoordRpcResponse::QueryHead {
                                     snapshot: Some(snap),
+                                    history_total,
+                                    history_start,
                                 },
                             )
                             .unwrap();
@@ -575,6 +585,20 @@ impl SharedServerState {
                             return;
                         }
                     }
+                }
+                ServerReplyFault::TrailingByteAfterReply => {
+                    self.reply_fault = ServerReplyFault::None;
+                    if let CoordDispatchOutcome::Reply(bytes) = outcome {
+                        self.tx_plaintext.extend(bytes);
+                        self.tx_plaintext.push_back(0xfe);
+                        return;
+                    }
+                }
+                ServerReplyFault::OverrideRawResponse(resp) => {
+                    self.reply_fault = ServerReplyFault::None;
+                    let bad = encode_response_frame(req_id, &resp).unwrap();
+                    self.tx_plaintext.extend(bad);
+                    return;
                 }
                 ServerReplyFault::WrongRequestId(bad_id) => {
                     self.reply_fault = ServerReplyFault::None;
@@ -1057,28 +1081,46 @@ fn mismatched_session_key_and_unattested_rpcs_rejected() {
     );
     assert_eq!(server.lock().unwrap().frames_received, 0);
 
-    // Attest as id_a, then try using id_b's CoordinatorSession -> SessionKeyMismatch without sending.
+    // Attest as id_a, then try using id_b's CoordinatorSession -> SessionKeyMismatch tears down without sending.
     let mut provider = RecordingEvidenceProvider::new(ev_signer);
-    let _sess_a = client
+    let sess_b =
+        CoordinatorSession::new(InstanceKey::new(id_b.signing_key().public_key()).unwrap());
+
+    let _ = client
         .connect_and_attest(&id_a, &mut provider)
         .expect("attest a");
     let before = server.lock().unwrap().frames_received;
-    let sess_b =
-        CoordinatorSession::new(InstanceKey::new(id_b.signing_key().public_key()).unwrap());
     assert_eq!(
         client.acquire_writer_rpc(&sess_b, lid(1), None),
         Err(CoordClientError::SessionKeyMismatch)
     );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+    assert_eq!(server.lock().unwrap().frames_received, before);
+
+    server.lock().unwrap().reset_connection();
+    let _ = client
+        .connect_and_attest(&id_a, &mut provider)
+        .expect("attest a2");
+    let before = server.lock().unwrap().frames_received;
     assert_eq!(
         client.pin_roots_rpc(&sess_b, &[]),
         Err(CoordClientError::SessionKeyMismatch)
     );
+    assert!(!client.is_attested());
+    assert_eq!(server.lock().unwrap().frames_received, before);
+
+    server.lock().unwrap().reset_connection();
+    let _ = client
+        .connect_and_attest(&id_a, &mut provider)
+        .expect("attest a3");
+    let before = server.lock().unwrap().frames_received;
     assert_eq!(
         client.fork_rpc(&sess_b, lid(1), mid(1), lid(2)),
         Err(CoordClientError::SessionKeyMismatch)
     );
+    assert!(!client.is_attested());
     assert_eq!(server.lock().unwrap().frames_received, before);
-    client.close();
 
     // Send an unattested RPC directly over a fresh real TLS 1.3 connection to server.
     server.lock().unwrap().reset_connection();
@@ -1660,4 +1702,397 @@ fn query_head_mismatched_lineage_rejected_without_cache_poisoning() {
     assert_eq!(client.endpoint().active_session_count(), 0);
     assert_eq!(client.get_lineage(lid(1)), None);
     assert_eq!(client.get_lineage(lid(2)), None);
+}
+
+struct LatencyClock {
+    now_ns: u64,
+    unix_secs: u64,
+    waited_ns: u64,
+    wait_calls: usize,
+}
+
+impl CoordClock for LatencyClock {
+    fn now_ns(&mut self) -> u64 {
+        self.now_ns
+    }
+
+    fn now_unix_secs(&mut self) -> u64 {
+        self.unix_secs
+    }
+
+    fn wait_ns(&mut self, delay_ns: u64) {
+        self.wait_calls += 1;
+        let step = delay_ns.min(1_000_000);
+        self.waited_ns = self.waited_ns.saturating_add(step);
+        self.now_ns = self.now_ns.saturating_add(step);
+    }
+}
+
+#[test]
+fn real_clock_latency_deadline_uses_wait_ns_not_poll_count() {
+    let mut rng = SeqRng(110);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(110);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 21)));
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    let mut seed = [0x91; 32];
+    seed[0] ^= 22;
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, seed)
+        .unwrap()
+        .with_min_unix_secs(MIN_UNIX_FLOOR);
+    let ep = P0NetEndpoint::new(
+        net_cfg,
+        SharedLoopbackTransport {
+            server: server.clone(),
+        },
+    )
+    .unwrap();
+    let cfg = CoordClientConfig::new(SERVER_NAME.to_string(), SERVER_IP, SERVER_PORT)
+        .unwrap()
+        .with_rpc_timeout_ns(2_000_000_000)
+        .unwrap()
+        .with_poll_step_ns(500_000)
+        .unwrap();
+    let clock = LatencyClock {
+        now_ns: 1_000_000_000,
+        unix_secs: NOW_UNIX_VALID,
+        waited_ns: 0,
+        wait_calls: 0,
+    };
+    let mut client =
+        CoordinatorClient::new(cfg, ep, make_client_tls_config(&certs.ca_cert), clock).unwrap();
+
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    assert_eq!(client.acquire_writer(&sess, lid(1), None), Ok(1));
+
+    // Confirm a silent server triggers RpcTimeout via wait_ns at the 2s deadline.
+    {
+        let mut srv = server.lock().unwrap();
+        srv.reset_connection();
+        srv.reply_fault = ServerReplyFault::DropChallengeReply;
+    }
+    let before = client.clock().now_ns;
+    assert_eq!(
+        client.reconnect_and_attest(&id, &mut provider),
+        Err(CoordClientError::RpcTimeout)
+    );
+    assert!(client.clock().wait_calls > 0);
+    let elapsed = client.clock().now_ns - before;
+    assert!(
+        elapsed >= 2_000_000_000,
+        "expected >= 2s elapsed, got {elapsed}"
+    );
+}
+
+#[test]
+fn query_head_and_history_page_succeed_past_512_pins() {
+    let mut rng = SeqRng(120);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(120);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 23)));
+    let mut client = make_client(&certs, server.clone(), 24);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    assert_eq!(client.acquire_writer(&sess, lid(1), None), Ok(1));
+
+    let make_mid = |idx: u32| {
+        let mut raw = [0u8; DIGEST_256_LEN];
+        raw[..4].copy_from_slice(&idx.to_le_bytes());
+        ManifestId::from_bytes(raw)
+    };
+
+    // Commit 515 manifests (> MAX_LINEAGE_HISTORY_LEN = 512).
+    let mut prev: Option<ManifestId> = None;
+    for i in 1u32..=515 {
+        let next = make_mid(i);
+        let outcome = client
+            .pin_roots(
+                &sess,
+                &[PinRootEntry {
+                    lineage_id: lid(1),
+                    writer_epoch: 1,
+                    expected_head: prev,
+                    new_head: next,
+                }],
+            )
+            .expect("pin");
+        assert_eq!(
+            outcome,
+            vec![PinRootOutcome::Pinned {
+                head: next,
+                writer_epoch: 1,
+            }]
+        );
+        prev = Some(next);
+    }
+
+    // QueryHead succeeds at 515 pins, returning authoritative metadata + newest 512 window.
+    let (snap, total, start) = client
+        .query_head_with_meta(lid(1))
+        .expect("query_head past 512")
+        .expect("lineage exists");
+    assert_eq!(total, 515);
+    assert_eq!(start, 3);
+    assert_eq!(snap.head, Some(make_mid(515)));
+    assert_eq!(snap.pinned_history.len(), 512);
+    assert_eq!(snap.pinned_history[0], make_mid(4));
+    assert_eq!(snap.pinned_history[511], make_mid(515));
+
+    // QueryHistoryPage fetches the earliest 5 entries cleanly.
+    let (ptotal, poffset, manifests) = client
+        .query_history_page(lid(1), 0, 5)
+        .expect("query_history_page");
+    assert_eq!(ptotal, 515);
+    assert_eq!(poffset, 0);
+    assert_eq!(
+        manifests,
+        vec![
+            make_mid(1),
+            make_mid(2),
+            make_mid(3),
+            make_mid(4),
+            make_mid(5)
+        ]
+    );
+}
+
+#[test]
+fn leftover_trailing_bytes_semantic_mismatches_and_wrong_opcode_tear_down() {
+    let mut rng = SeqRng(130);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(130);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 25)));
+    let mut client = make_client(&certs, server.clone(), 26);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    // 1. Trailing byte appended after a valid response tears down immediately.
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault = ServerReplyFault::TrailingByteAfterReply;
+    assert_eq!(
+        client.acquire_writer_rpc(&sess, lid(1), None),
+        Err(CoordClientError::Wire(CoordWireError::TrailingBytes {
+            extra: 1
+        }))
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+
+    // 2. AcquireWriter returning epoch 0 fails closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::AcquireWriter { writer_epoch: 0 });
+    assert_eq!(
+        client.acquire_writer_rpc(&sess, lid(2), None),
+        Err(CoordClientError::InvalidResponse(
+            "acquire_writer returned epoch 0"
+        ))
+    );
+    assert!(!client.is_attested());
+
+    // 3. Fork returning epoch != 1 fails closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::Fork { writer_epoch: 77 });
+    assert_eq!(
+        client.fork_rpc(&sess, lid(1), mid(1), lid(3)),
+        Err(CoordClientError::InvalidResponse(
+            "fork must return writer_epoch 1"
+        ))
+    );
+    assert!(!client.is_attested());
+
+    // 4. PinRoots outcome count mismatch fails closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::PinRoots { outcomes: vec![] });
+    assert_eq!(
+        client.pin_roots_rpc(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: lid(1),
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: mid(1),
+            }]
+        ),
+        Err(CoordClientError::BatchLengthMismatch {
+            expected: 1,
+            actual: 0,
+        })
+    );
+    assert!(!client.is_attested());
+
+    // 5. PinRoots Pinned outcome with wrong epoch fails closed.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::OverrideRawResponse(CoordRpcResponse::PinRoots {
+            outcomes: vec![PinRootOutcome::Pinned {
+                head: mid(1),
+                writer_epoch: 999,
+            }],
+        });
+    assert_eq!(
+        client.pin_roots_rpc(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: lid(1),
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: mid(1),
+            }]
+        ),
+        Err(CoordClientError::InvalidResponse(
+            "pin_roots outcome head or epoch did not match request"
+        ))
+    );
+    assert!(!client.is_attested());
+
+    // 6. Wrong opcode tears down session and reclaims slot.
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    server.lock().unwrap().reply_fault =
+        ServerReplyFault::WrongOpcode(CoordRpcResponse::Fork { writer_epoch: 1 });
+    assert_eq!(
+        client.acquire_writer_rpc(&sess, lid(1), None),
+        Err(CoordClientError::UnexpectedResponseKind {
+            expected: "AcquireWriter",
+            actual: 0x84,
+        })
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+}
+
+#[test]
+fn pin_roots_chunks_over_256_and_reply_dropped_maps_for_ck08() {
+    let mut rng = SeqRng(140);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(140);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 27)));
+    let mut client = make_client(&certs, server.clone(), 28);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+
+    // get_cached_lineage distinguishes uncached from confirmed absent.
+    assert_eq!(
+        client.get_cached_lineage(lid(42)),
+        Err(CoordClientError::LineageNotCached)
+    );
+    assert_eq!(client.query_head(lid(42)).unwrap(), None);
+    assert_eq!(client.get_cached_lineage(lid(42)).unwrap(), None);
+
+    // Build a 300-entry batch (> MAX_PIN_BATCH_ENTRIES = 256) and assert transparent chunking.
+    let mut entries = Vec::with_capacity(300);
+    for i in 0u32..300 {
+        let mut l = [0u8; LINEAGE_ID_LEN];
+        l[..4].copy_from_slice(&i.to_le_bytes());
+        if i == 0 {
+            assert_eq!(client.acquire_writer(&sess, l, None), Ok(1));
+        } else {
+            let key = *sess.instance_key();
+            server
+                .lock()
+                .unwrap()
+                .dispatcher
+                .coordinator_mut()
+                .seed_lineage(l, None, 1, key)
+                .unwrap();
+        }
+        let mut m = [0u8; DIGEST_256_LEN];
+        m[..4].copy_from_slice(&i.to_le_bytes());
+        entries.push(PinRootEntry {
+            lineage_id: l,
+            writer_epoch: 1,
+            expected_head: None,
+            new_head: ManifestId::from_bytes(m),
+        });
+    }
+    let outcomes = client
+        .pin_roots(&sess, &entries)
+        .expect("chunked 300-pin batch");
+    assert_eq!(outcomes.len(), 300);
+    for (entry, outcome) in entries.iter().zip(&outcomes) {
+        assert_eq!(
+            *outcome,
+            PinRootOutcome::Pinned {
+                head: entry.new_head,
+                writer_epoch: 1,
+            }
+        );
+    }
+
+    // Ambiguous post-send ReplyDropped on acquire_writer surfaces as CoordinatorError::ReplyDropped
+    // so CK08 recovery paths trigger cleanly after reconnect + query_head.
+    let target_lid = [0xfe; LINEAGE_ID_LEN];
+    server
+        .lock()
+        .unwrap()
+        .dispatcher
+        .coordinator_mut()
+        .inject_fault(CoordinatorFault::DropNextAcquireWriterReply);
+    assert_eq!(
+        client.acquire_writer(&sess, target_lid, None),
+        Err(CoordinatorError::ReplyDropped)
+    );
+    assert!(!client.is_attested());
+
+    // Reconnect and confirm server committed epoch 1 via query_head.
+    server.lock().unwrap().reset_connection();
+    let sess2 = client
+        .reconnect_and_attest(&id, &mut provider)
+        .expect("reconnect");
+    let snap = client
+        .query_head(target_lid)
+        .expect("query after drop")
+        .expect("committed lineage exists");
+    assert_eq!(snap.writer_epoch, 1);
+    assert_eq!(snap.bound_key, *sess2.instance_key());
+
+    // Fork and open_readonly-style check via cached query_head.
+    let child_lid = [0xfd; LINEAGE_ID_LEN];
+    let parent_lid = entries[0].lineage_id;
+    let parent_head = entries[0].new_head;
+    assert_eq!(
+        client.fork(&sess2, parent_lid, parent_head, child_lid),
+        Ok(1)
+    );
+    let child_snap = client
+        .query_head(child_lid)
+        .expect("query child")
+        .expect("child exists");
+    assert_eq!(child_snap.head, Some(parent_head));
+    assert_eq!(child_snap.writer_epoch, 1);
+    assert_eq!(
+        client.get_cached_lineage(child_lid).unwrap(),
+        Some(child_snap)
+    );
 }
