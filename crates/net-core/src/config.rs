@@ -50,6 +50,20 @@ pub enum L3ConfigError {
     AddressTableFull,
     /// `smoltcp` interface route table had insufficient capacity.
     RouteTableFull,
+    /// `NetDevice::ext_mtu()` does not match `L3Config::ext_mtu()`.
+    DeviceMtuMismatch {
+        /// Configured `ext_mtu` in [`L3Config`].
+        config_mtu: u16,
+        /// `ext_mtu` configured on [`NetDevice`](crate::NetDevice).
+        device_mtu: u16,
+    },
+    /// `NetDevice::ext_mss()` does not match `L3Config::ext_mss()`.
+    DeviceMssMismatch {
+        /// Configured `ext_mss` in [`L3Config`].
+        config_mss: u16,
+        /// `ext_mss` configured on [`NetDevice`](crate::NetDevice).
+        device_mss: u16,
+    },
 }
 
 impl fmt::Display for L3ConfigError {
@@ -74,6 +88,20 @@ impl fmt::Display for L3ConfigError {
             }
             Self::AddressTableFull => f.write_str("smoltcp IP address table is full"),
             Self::RouteTableFull => f.write_str("smoltcp route table is full"),
+            Self::DeviceMtuMismatch {
+                config_mtu,
+                device_mtu,
+            } => write!(
+                f,
+                "device ext_mtu={device_mtu} does not match config ext_mtu={config_mtu}"
+            ),
+            Self::DeviceMssMismatch {
+                config_mss,
+                device_mss,
+            } => write!(
+                f,
+                "device ext_mss={device_mss} does not match config ext_mss={config_mss}"
+            ),
         }
     }
 }
@@ -92,11 +120,20 @@ pub struct L3Config {
 }
 
 impl L3Config {
-    /// Validates and constructs an [`L3Config`] from a [`BootInfo`] page.
+    /// Validates and constructs an [`L3Config`] from a [`BootInfo`] page and a caller-supplied
+    /// `random_seed`.
     ///
-    /// Runs [`BootInfo::validate`] first, then enforces strict unicast address, gateway,
-    /// prefix, MTU, and MSS checks.
-    pub fn from_boot_info(boot_info: &BootInfo) -> Result<Self, L3ConfigError> {
+    /// Callers must supply unpredictable per-boot entropy (for example from a CSPRNG/hardware
+    /// entropy source) for `random_seed`, because `smoltcp` derives TCP initial sequence
+    /// numbers, IP IDs, and ephemeral identifiers from it.
+    ///
+    /// ```compile_fail
+    /// use hv_abi::BootInfo;
+    /// use net_core::L3Config;
+    /// let bi = BootInfo::zeroed();
+    /// let _ = L3Config::from_boot_info(&bi);
+    /// ```
+    pub fn from_boot_info(boot_info: &BootInfo, random_seed: u64) -> Result<Self, L3ConfigError> {
         boot_info
             .validate()
             .map_err(L3ConfigError::InvalidBootInfo)?;
@@ -106,10 +143,15 @@ impl L3Config {
             boot_info.ipv4_gateway,
             boot_info.ext_mtu,
             boot_info.ext_mss,
+            random_seed,
         )
     }
 
-    /// Validates and constructs an [`L3Config`] from explicit IPv4, MTU, and MSS fields.
+    /// Validates and constructs an [`L3Config`] from explicit IPv4, MTU, MSS, and PRNG seed
+    /// fields.
+    ///
+    /// Callers must supply unpredictable per-boot entropy for `random_seed` so TCP initial
+    /// sequence numbers and ephemeral IDs do not repeat across boots.
     ///
     /// Rejects:
     /// - `ipv4_addr` or `ipv4_gateway` in `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, or `240.0.0.0/4`
@@ -126,6 +168,7 @@ impl L3Config {
         ipv4_gateway: [u8; 4],
         ext_mtu: u16,
         ext_mss: u16,
+        random_seed: u64,
     ) -> Result<Self, L3ConfigError> {
         if ipv4_prefix_len == 0 || ipv4_prefix_len > 32 {
             return Err(L3ConfigError::InvalidPrefixLen(ipv4_prefix_len));
@@ -175,14 +218,8 @@ impl L3Config {
             ipv4_gateway,
             ext_mtu,
             ext_mss,
-            random_seed: 0,
+            random_seed,
         })
-    }
-
-    /// Sets the `smoltcp` PRNG seed used for TCP ISNs and ephemeral port/ID selection.
-    pub const fn with_random_seed(mut self, random_seed: u64) -> Self {
-        self.random_seed = random_seed;
-        self
     }
 
     /// Returns the guest IPv4 address octets.

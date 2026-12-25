@@ -321,3 +321,104 @@ pub fn complete_partial_checksum(hdr: &VirtioNetHdr, l3: &mut [u8]) -> Result<()
     l3[field_pos + 1] = bytes[1];
     Ok(())
 }
+
+/// Returns the TCP payload length for an unfragmented IPv4 TCP packet, or `None` for other
+/// protocols, fragmented packets, or malformed TCP headers.
+pub fn tcp_payload_len(l3: &[u8]) -> Option<usize> {
+    let info = validate_ipv4_l3_frame(l3).ok()?;
+    if info.is_fragmented || info.protocol != IP_PROTO_TCP {
+        return None;
+    }
+    let l4 = l3.get(info.hdr_len..)?;
+    if l4.len() < 20 {
+        return None;
+    }
+    let data_offset = ((l4[12] >> 4) as usize) * 4;
+    if data_offset < 20 || data_offset > l4.len() {
+        return None;
+    }
+    Some(l4.len() - data_offset)
+}
+
+/// Clamps TCP MSS option(s) (`kind = 2, len = 4`) on an unfragmented IPv4 TCP `SYN` or
+/// `SYN-ACK` segment down to at most `max_mss`, updating the TCP checksum incrementally per
+/// RFC 1624 (preserving any pre-existing checksum error rather than laundering corrupt frames).
+///
+/// Handles both even- and odd-aligned MSS options safely. Returns `Ok(true)` if at least one
+/// MSS option was clamped, or `Ok(false)` when no modification was needed.
+pub fn clamp_tcp_mss_ipv4(l3: &mut [u8], max_mss: u16) -> Result<bool, PacketError> {
+    let info = validate_ipv4_l3_frame(l3)?;
+    if info.is_fragmented || info.protocol != IP_PROTO_TCP {
+        return Ok(false);
+    }
+    let l4 = &mut l3[info.hdr_len..];
+    if l4.len() < 20 {
+        return Ok(false);
+    }
+    // Only clamp SYN / SYN-ACK packets (RFC 793 SYN flag = bit 1 of flags byte).
+    if (l4[13] & 0x02) == 0 {
+        return Ok(false);
+    }
+    let data_offset = ((l4[12] >> 4) as usize) * 4;
+    if data_offset < 20 || data_offset > l4.len() {
+        return Ok(false);
+    }
+
+    let mut clamped = false;
+    let mut i = 20usize;
+    while i < data_offset {
+        let kind = l4[i];
+        if kind == 0 {
+            // End of option list (EOL).
+            break;
+        }
+        if kind == 1 {
+            // No-operation (NOP).
+            i += 1;
+            continue;
+        }
+        if i + 1 >= data_offset {
+            break;
+        }
+        let opt_len = l4[i + 1] as usize;
+        if opt_len < 2 || i + opt_len > data_offset {
+            break;
+        }
+        if kind == 2 && opt_len == 4 {
+            let val_off = i + 2;
+            let cur_mss = u16::from_be_bytes([l4[val_off], l4[val_off + 1]]);
+            if cur_mss > max_mss {
+                let new_bytes = max_mss.to_be_bytes();
+                let old_csum = u16::from_be_bytes([l4[TCP_CSUM_OFFSET], l4[TCP_CSUM_OFFSET + 1]]);
+                let new_csum = if val_off.is_multiple_of(2) {
+                    // RFC 1624 Eq. 3: HC' = ~(~HC + ~m + m')
+                    let sum = u32::from(!old_csum) + u32::from(!cur_mss) + u32::from(max_mss);
+                    l4[val_off] = new_bytes[0];
+                    l4[val_off + 1] = new_bytes[1];
+                    fold_checksum(sum)
+                } else {
+                    // Odd-aligned option straddles two 16-bit checksum words.
+                    let prev_byte = l4[val_off - 1];
+                    let next_byte = l4.get(val_off + 2).copied().unwrap_or(0);
+                    let old_w1 = u16::from_be_bytes([prev_byte, l4[val_off]]);
+                    let old_w2 = u16::from_be_bytes([l4[val_off + 1], next_byte]);
+                    let new_w1 = u16::from_be_bytes([prev_byte, new_bytes[0]]);
+                    let new_w2 = u16::from_be_bytes([new_bytes[1], next_byte]);
+                    l4[val_off] = new_bytes[0];
+                    l4[val_off + 1] = new_bytes[1];
+                    let sum = u32::from(!old_csum)
+                        + u32::from(!old_w1)
+                        + u32::from(new_w1)
+                        + u32::from(!old_w2)
+                        + u32::from(new_w2);
+                    fold_checksum(sum)
+                };
+                l4[TCP_CSUM_OFFSET..TCP_CSUM_OFFSET + 2].copy_from_slice(&new_csum.to_be_bytes());
+                clamped = true;
+            }
+        }
+        i += opt_len;
+    }
+
+    Ok(clamped)
+}

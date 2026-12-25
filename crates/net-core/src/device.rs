@@ -20,7 +20,10 @@ use virtio_guest::net::{
     VirtioNetHdr, NET_MAX_PAYLOAD_LEN, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE,
 };
 
-use crate::checksum::{complete_partial_checksum, validate_ipv4_l3_frame};
+use crate::checksum::{
+    clamp_tcp_mss_ipv4, complete_partial_checksum, tcp_payload_len, validate_ipv4_l3_frame,
+};
+use crate::config::L3Config;
 use crate::transport::{NetTokenTransport, TransportError, TransportSlotCounts};
 
 /// Offload metadata captured from an inbound [`VirtioNetHdr`] (hook for `NET02`).
@@ -39,6 +42,8 @@ pub struct NetStats {
     pub rx_packets: u64,
     /// Total L3 payload bytes delivered to `smoltcp`.
     pub rx_bytes: u64,
+    /// Inbound TCP `SYN`/`SYN-ACK` packets whose MSS option was clamped to `ext_mss`.
+    pub rx_mss_clamped: u64,
     /// Inbound frames dropped for having `payload_len == 0`.
     pub rx_dropped_empty: u64,
     /// Inbound frames dropped for exceeding `ext_mtu` (non-GSO) or [`NET_MAX_PAYLOAD_LEN`].
@@ -59,9 +64,11 @@ pub struct NetStats {
     pub tx_packets: u64,
     /// Total L3 payload bytes submitted to the transport.
     pub tx_bytes: u64,
+    /// Outbound TCP `SYN`/`SYN-ACK` packets whose MSS option was clamped to `ext_mss`.
+    pub tx_mss_clamped: u64,
     /// Outbound packets dropped for having `len == 0`.
     pub tx_dropped_empty: u64,
-    /// Outbound packets dropped for exceeding `ext_mtu`.
+    /// Outbound packets dropped for exceeding `ext_mtu` or TCP payload exceeding `ext_mss`.
     pub tx_dropped_oversized: u64,
     /// Outbound attempts deferred because no Tx slot/descriptor was available.
     pub tx_busy: u64,
@@ -88,6 +95,7 @@ pub struct NetStats {
 pub struct NetDevice<T: NetTokenTransport> {
     transport: T,
     ext_mtu: u16,
+    ext_mss: u16,
     rx_buf: Box<[u8]>,
     tx_buf: Box<[u8]>,
     stats: NetStats,
@@ -97,17 +105,18 @@ pub struct NetDevice<T: NetTokenTransport> {
 }
 
 impl<T: NetTokenTransport> NetDevice<T> {
-    /// Creates a new [`NetDevice`] bounded by `ext_mtu` (the external path MTU from
-    /// [`BootInfo`](hv_abi::BootInfo)).
+    /// Creates a new [`NetDevice`] bounded by `ext_mtu` (interface MTU for IP/UDP/ICMP) and
+    /// `ext_mss` (maximum TCP segment payload and advertised/accepted SYN MSS).
     ///
-    /// Note: callers normally construct `ext_mtu` through [`crate::L3Config`], which enforces
-    /// `ext_mtu >= hv_abi::MIN_EXT_MTU` (`576`).
-    pub fn new(transport: T, ext_mtu: u16) -> Self {
+    /// Note: callers normally use [`Self::from_config`], which pairs this device directly with
+    /// a validated [`L3Config`].
+    pub fn new(transport: T, ext_mtu: u16, ext_mss: u16) -> Self {
         let rx_buf = vec![0u8; NET_MAX_PAYLOAD_LEN].into_boxed_slice();
         let tx_buf = vec![0u8; usize::from(ext_mtu)].into_boxed_slice();
         Self {
             transport,
             ext_mtu,
+            ext_mss,
             rx_buf,
             tx_buf,
             stats: NetStats::default(),
@@ -117,9 +126,19 @@ impl<T: NetTokenTransport> NetDevice<T> {
         }
     }
 
+    /// Creates a new [`NetDevice`] configured directly from a validated [`L3Config`].
+    pub fn from_config(transport: T, config: &L3Config) -> Self {
+        Self::new(transport, config.ext_mtu(), config.ext_mss())
+    }
+
     /// Returns the configured external path MTU (`ext_mtu`).
     pub const fn ext_mtu(&self) -> u16 {
         self.ext_mtu
+    }
+
+    /// Returns the configured external TCP MSS (`ext_mss`).
+    pub const fn ext_mss(&self) -> u16 {
+        self.ext_mss
     }
 
     /// Borrows the underlying [`NetTokenTransport`].
@@ -230,6 +249,7 @@ pub struct NetTxToken<'a, T: NetTokenTransport> {
     transport: &'a mut T,
     tx_buf: &'a mut [u8],
     ext_mtu: u16,
+    ext_mss: u16,
     stats: &'a mut NetStats,
     tx_notify_needed: &'a mut bool,
 }
@@ -251,6 +271,15 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
 
         let buf = &mut self.tx_buf[..len];
         let result = f(buf);
+        if matches!(clamp_tcp_mss_ipv4(buf, self.ext_mss), Ok(true)) {
+            self.stats.tx_mss_clamped += 1;
+        }
+        if let Some(payload_len) = tcp_payload_len(buf) {
+            if payload_len > usize::from(self.ext_mss) {
+                self.stats.tx_dropped_oversized += 1;
+                return result;
+            }
+        }
         let hdr = VirtioNetHdr::plain();
         match self.transport.submit_tx(&hdr, buf) {
             Ok(should_notify) => {
@@ -349,6 +378,11 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
                 self.stats.rx_dropped_malformed += 1;
                 continue;
             }
+            // Clamp inbound SYN/SYN-ACK MSS to ext_mss via RFC 1624 incremental checksum update
+            // so smoltcp's effective send MSS stays <= ext_mss while UDP/ICMP keep full ext_mtu.
+            if matches!(clamp_tcp_mss_ipv4(pkt, self.ext_mss), Ok(true)) {
+                self.stats.rx_mss_clamped += 1;
+            }
 
             break (hdr, payload_len);
         };
@@ -370,6 +404,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             transport: &mut self.transport,
             tx_buf: &mut self.tx_buf,
             ext_mtu: self.ext_mtu,
+            ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
         };
@@ -386,6 +421,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             transport: &mut self.transport,
             tx_buf: &mut self.tx_buf,
             ext_mtu: self.ext_mtu,
+            ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
         })

@@ -22,10 +22,11 @@ pub mod iface;
 pub mod transport;
 
 pub use checksum::{
-    complete_partial_checksum, fold_checksum, ipv4_header_checksum, ipv4_pseudo_header_sum,
-    ones_complement_sum, validate_ipv4_l3_frame, verify_ipv4_header_checksum, verify_l4_checksum,
-    Ipv4HeaderInfo, PacketError, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, MAX_IPV4_HDR_LEN,
-    MIN_IPV4_HDR_LEN, TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
+    clamp_tcp_mss_ipv4, complete_partial_checksum, fold_checksum, ipv4_header_checksum,
+    ipv4_pseudo_header_sum, ones_complement_sum, tcp_payload_len, validate_ipv4_l3_frame,
+    verify_ipv4_header_checksum, verify_l4_checksum, Ipv4HeaderInfo, PacketError, IP_PROTO_ICMP,
+    IP_PROTO_TCP, IP_PROTO_UDP, MAX_IPV4_HDR_LEN, MIN_IPV4_HDR_LEN, TCP_CSUM_OFFSET,
+    UDP_CSUM_OFFSET,
 };
 pub use config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN};
 pub use device::{NetDevice, NetRxToken, NetStats, NetTxToken, RxPacketMeta};

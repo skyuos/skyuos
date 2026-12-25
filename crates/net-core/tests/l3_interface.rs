@@ -12,11 +12,12 @@ use hv_abi::{
     VIRTIO_NET_TX_RING,
 };
 use net_core::{
-    complete_partial_checksum, fold_checksum, instant_from_nanos, ipv4_header_checksum,
-    ipv4_pseudo_header_sum, ones_complement_sum, validate_ipv4_l3_frame,
-    verify_ipv4_header_checksum, verify_l4_checksum, L3Config, L3ConfigError, L3Interface,
-    NetDevice, NetTokenTransport, PacketError, RxFillStatus, TransportError, TransportSlotCounts,
-    VirtioNetAdapter, IP_PROTO_TCP, IP_PROTO_UDP, TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
+    clamp_tcp_mss_ipv4, complete_partial_checksum, fold_checksum, instant_from_nanos,
+    ipv4_header_checksum, ipv4_pseudo_header_sum, ones_complement_sum, tcp_payload_len,
+    validate_ipv4_l3_frame, verify_ipv4_header_checksum, verify_l4_checksum, L3Config,
+    L3ConfigError, L3Interface, NetDevice, NetTokenTransport, PacketError, RxFillStatus,
+    TransportError, TransportSlotCounts, VirtioNetAdapter, IP_PROTO_TCP, IP_PROTO_UDP,
+    TCP_CSUM_OFFSET, UDP_CSUM_OFFSET,
 };
 use smoltcp::iface::{SocketSet, SocketStorage};
 use smoltcp::phy::{Checksum, Device, Medium, TxToken as _};
@@ -529,9 +530,7 @@ impl UntypedSliceOps for FaultDma {
 #[test]
 fn boot_info_config_valid_and_boundary_cases() {
     let bi = valid_boot_info();
-    let cfg = L3Config::from_boot_info(&bi)
-        .unwrap()
-        .with_random_seed(0xCAFE_BABE_1234_5678);
+    let cfg = L3Config::from_boot_info(&bi, 0xCAFE_BABE_1234_5678).unwrap();
     assert_eq!(cfg.ipv4_octets(), [10, 0, 2, 2]);
     assert_eq!(cfg.ipv4_addr(), Ipv4Address::new(10, 0, 2, 2));
     assert_eq!(cfg.ipv4_prefix_len(), 30);
@@ -544,22 +543,55 @@ fn boot_info_config_valid_and_boundary_cases() {
     assert_eq!(cfg.ipv4_cidr().prefix_len(), 30);
 
     // RFC 3021 /31 point-to-point allows both addresses.
-    assert!(L3Config::new([10, 0, 2, 0], 31, [10, 0, 2, 1], 1500, 1460).is_ok());
+    assert!(L3Config::new(
+        [10, 0, 2, 0],
+        31,
+        [10, 0, 2, 1],
+        1500,
+        1460,
+        0x1234_5678_9ABC_DEF0
+    )
+    .is_ok());
     // /32 host route with point-to-point gateway.
-    assert!(L3Config::new([10, 0, 2, 2], 32, [10, 0, 2, 1], 1500, 1460).is_ok());
+    assert!(L3Config::new(
+        [10, 0, 2, 2],
+        32,
+        [10, 0, 2, 1],
+        1500,
+        1460,
+        0x1234_5678_9ABC_DEF0
+    )
+    .is_ok());
     // Minimum RFC 791 MTU and matching max MSS.
     assert!(L3Config::new(
         [10, 0, 2, 2],
         30,
         [10, 0, 2, 1],
         MIN_EXT_MTU,
-        MIN_EXT_MTU - 40
+        MIN_EXT_MTU - 40,
+        0x1234_5678_9ABC_DEF0
     )
     .is_ok());
     // Jumbo MTU with conservative MSS.
-    assert!(L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 9000, 1460).is_ok());
+    assert!(L3Config::new(
+        [10, 0, 2, 2],
+        30,
+        [10, 0, 2, 1],
+        9000,
+        1460,
+        0x1234_5678_9ABC_DEF0
+    )
+    .is_ok());
     // Off-subnet gateway for /24 is permitted without misclassifying host bits.
-    assert!(L3Config::new([10, 0, 10, 2], 24, [10, 0, 20, 0], 1500, 1460).is_ok());
+    assert!(L3Config::new(
+        [10, 0, 10, 2],
+        24,
+        [10, 0, 20, 0],
+        1500,
+        1460,
+        0x1234_5678_9ABC_DEF0
+    )
+    .is_ok());
 }
 
 #[test]
@@ -567,7 +599,7 @@ fn boot_info_config_rejects_all_invalid_inputs() {
     let mut bad_magic = valid_boot_info();
     bad_magic.magic = 0;
     assert_eq!(
-        L3Config::from_boot_info(&bad_magic),
+        L3Config::from_boot_info(&bad_magic, 0x1111_2222_3333_4444),
         Err(L3ConfigError::InvalidBootInfo(BootInfoError::BadMagic))
     );
 
@@ -583,53 +615,102 @@ fn boot_info_config_rejects_all_invalid_inputs() {
     ];
     for ip in bad_ips {
         assert_eq!(
-            L3Config::new(ip, 30, [10, 0, 2, 1], 1500, 1460),
+            L3Config::new(ip, 30, [10, 0, 2, 1], 1500, 1460, 0x1234_5678_9ABC_DEF0),
             Err(L3ConfigError::InvalidGuestAddr(ip))
         );
         assert_eq!(
-            L3Config::new([10, 0, 2, 2], 30, ip, 1500, 1460),
+            L3Config::new([10, 0, 2, 2], 30, ip, 1500, 1460, 0x1234_5678_9ABC_DEF0),
             Err(L3ConfigError::InvalidGatewayAddr(ip))
         );
     }
 
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 2], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 2],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::GuestEqualsGateway([10, 0, 2, 2]))
     );
 
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 0, [10, 0, 2, 1], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 2],
+            0,
+            [10, 0, 2, 1],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidPrefixLen(0))
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 33, [10, 0, 2, 1], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 2],
+            33,
+            [10, 0, 2, 1],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidPrefixLen(33))
     );
 
     // Subnet network and directed broadcast for /30.
     assert_eq!(
-        L3Config::new([10, 0, 2, 0], 30, [10, 0, 2, 1], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 0],
+            30,
+            [10, 0, 2, 1],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::SubnetAddressNotUsable {
             addr: [10, 0, 2, 0],
             prefix_len: 30,
         })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 3], 30, [10, 0, 2, 1], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 3],
+            30,
+            [10, 0, 2, 1],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::SubnetAddressNotUsable {
             addr: [10, 0, 2, 3],
             prefix_len: 30,
         })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 0], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 0],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::SubnetAddressNotUsable {
             addr: [10, 0, 2, 0],
             prefix_len: 30,
         })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 3], 1500, 1460),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 3],
+            1500,
+            1460,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::SubnetAddressNotUsable {
             addr: [10, 0, 2, 3],
             prefix_len: 30,
@@ -638,25 +719,53 @@ fn boot_info_config_rejects_all_invalid_inputs() {
 
     // MTU & MSS bounds.
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 575, 535),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 1],
+            575,
+            535,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidMtu {
             mtu: 575,
             min: MIN_EXT_MTU,
         })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 0, 0),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 1],
+            0,
+            0,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidMtu {
             mtu: 0,
             min: MIN_EXT_MTU,
         })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 0),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 1],
+            1500,
+            0,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidMss { mss: 0, max: 1460 })
     );
     assert_eq!(
-        L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1461),
+        L3Config::new(
+            [10, 0, 2, 2],
+            30,
+            [10, 0, 2, 1],
+            1500,
+            1461,
+            0x1234_5678_9ABC_DEF0
+        ),
         Err(L3ConfigError::InvalidMss {
             mss: 1461,
             max: 1460,
@@ -792,7 +901,7 @@ fn checksum_and_ipv4_framing_helpers() {
 fn device_capabilities_enforce_ext_mtu_not_64k() {
     for mtu in [MIN_EXT_MTU, 1400, 1500, 9000] {
         let (tr, _peer) = MemTransport::pair(16, 16);
-        let mut dev = NetDevice::new(tr, mtu);
+        let mut dev = NetDevice::new(tr, mtu, mtu - 40);
         let caps = dev.capabilities();
         assert_eq!(caps.medium, Medium::Ip);
         assert_eq!(caps.max_transmission_unit, usize::from(mtu));
@@ -821,18 +930,14 @@ fn device_capabilities_enforce_ext_mtu_not_64k() {
 #[test]
 fn mem_loopback_icmp_udp_and_tcp_exchange() {
     let (tr_guest, tr_peer) = MemTransport::pair(32, 32);
-    let mut guest_dev = NetDevice::new(tr_guest, 1500);
-    let mut peer_dev = NetDevice::new(tr_peer, 1500);
+    let mut guest_dev = NetDevice::new(tr_guest, 1500, 1460);
+    let mut peer_dev = NetDevice::new(tr_peer, 1500, 1460);
     guest_dev.fill_rx().unwrap();
     peer_dev.fill_rx().unwrap();
 
     let now = Instant::from_millis(10);
-    let guest_cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460)
-        .unwrap()
-        .with_random_seed(1);
-    let peer_cfg = L3Config::new([10, 0, 2, 1], 30, [10, 0, 2, 2], 1500, 1460)
-        .unwrap()
-        .with_random_seed(2);
+    let guest_cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460, 1).unwrap();
+    let peer_cfg = L3Config::new([10, 0, 2, 1], 30, [10, 0, 2, 2], 1500, 1460, 2).unwrap();
     let mut guest_iface = L3Interface::new(guest_cfg, &mut guest_dev, now).unwrap();
     let mut peer_iface = L3Interface::new(peer_cfg, &mut peer_dev, now).unwrap();
 
@@ -1003,11 +1108,19 @@ fn mem_loopback_icmp_udp_and_tcp_exchange() {
 #[test]
 fn rx_needs_csum_completion_bad_checksum_drop_and_malformed_rejection() {
     let (tr_guest, tr_peer) = MemTransport::pair(8, 8);
-    let mut guest_dev = NetDevice::new(tr_guest, 1500);
+    let mut guest_dev = NetDevice::new(tr_guest, 1500, 1460);
     guest_dev.fill_rx().unwrap();
 
     let now = Instant::from_millis(0);
-    let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460).unwrap();
+    let cfg = L3Config::new(
+        [10, 0, 2, 2],
+        30,
+        [10, 0, 2, 1],
+        1500,
+        1460,
+        0x1234_5678_9ABC_DEF0,
+    )
+    .unwrap();
     let mut iface = L3Interface::new(cfg, &mut guest_dev, now).unwrap();
     let mut storage: [SocketStorage<'_>; 2] = Default::default();
     let mut socks = SocketSet::new(&mut storage[..]);
@@ -1109,7 +1222,7 @@ fn rx_needs_csum_completion_bad_checksum_drop_and_malformed_rejection() {
 #[test]
 fn slot_exhaustion_backpressure_and_drop_safety() {
     let (tr, _peer) = MemTransport::pair(2, 2);
-    let mut dev = NetDevice::new(tr, 1500);
+    let mut dev = NetDevice::new(tr, 1500, 1460);
     dev.fill_rx().unwrap();
 
     // Queue an inbound frame, then exhaust both TX slots.
@@ -1177,8 +1290,8 @@ fn virtio_net_adapter_icmp_tcp_and_ring_wrap_zero_leaks() {
         Err(TransportError::InvalidHeader(_))
     ));
 
-    let mut guest_dev = NetDevice::new(guest_adapter, 1500);
-    let mut peer_dev = NetDevice::new(peer_adapter, 1500);
+    let mut guest_dev = NetDevice::new(guest_adapter, 1500, 1460);
+    let mut peer_dev = NetDevice::new(peer_adapter, 1500, 1460);
     let mut guest_link = FakeNetPeer::new(guest_dma);
     let mut peer_link = FakeNetPeer::new(peer_dma);
 
@@ -1187,8 +1300,16 @@ fn virtio_net_adapter_icmp_tcp_and_ring_wrap_zero_leaks() {
     assert!(guest_dev.take_rx_notify());
 
     let now = Instant::from_millis(100);
-    let g_cfg = L3Config::from_boot_info(&valid_boot_info()).unwrap();
-    let p_cfg = L3Config::new([10, 0, 2, 1], 30, [10, 0, 2, 2], 1500, 1460).unwrap();
+    let g_cfg = L3Config::from_boot_info(&valid_boot_info(), 0xAAAA_BBBB_CCCC_DDDD).unwrap();
+    let p_cfg = L3Config::new(
+        [10, 0, 2, 1],
+        30,
+        [10, 0, 2, 2],
+        1500,
+        1460,
+        0x1234_5678_9ABC_DEF0,
+    )
+    .unwrap();
     let mut g_iface = L3Interface::new(g_cfg, &mut guest_dev, now).unwrap();
     let mut p_iface = L3Interface::new(p_cfg, &mut peer_dev, now).unwrap();
 
@@ -1353,4 +1474,330 @@ fn virtio_net_adapter_dma_fault_recovery_and_deferred_notify() {
     const {
         assert!(VIRTIO_NET_RX_RING.offset < VIRTIO_NET_TX_RING.offset);
     }
+}
+
+fn parse_tcp_syn_seq_and_mss(pkt: &[u8]) -> Option<(u32, Option<u16>)> {
+    let info = validate_ipv4_l3_frame(pkt).ok()?;
+    if info.protocol != IP_PROTO_TCP {
+        return None;
+    }
+    let l4 = &pkt[info.hdr_len..];
+    if l4.len() < 20 || (l4[13] & 0x02) == 0 {
+        return None;
+    }
+    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+    let data_offset = ((l4[12] >> 4) as usize) * 4;
+    if data_offset < 20 || data_offset > l4.len() {
+        return Some((seq, None));
+    }
+    let mut mss = None;
+    let mut i = 20usize;
+    while i < data_offset {
+        match l4[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                if i + 1 >= data_offset {
+                    break;
+                }
+                let opt_len = l4[i + 1] as usize;
+                if opt_len < 2 || i + opt_len > data_offset {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    mss = Some(u16::from_be_bytes([l4[i + 2], l4[i + 3]]));
+                }
+                i += opt_len;
+            }
+        }
+    }
+    Some((seq, mss))
+}
+
+fn build_tcp_syn_with_options(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    opts: &[u8],
+) -> Vec<u8> {
+    assert_eq!(opts.len() % 4, 0);
+    let tcp_len = 20 + opts.len();
+    let total_len = 20 + tcp_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = IP_PROTO_TCP;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    compute_ipv4_checksum(&mut pkt);
+
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+    pkt[32] = ((tcp_len / 4) as u8) << 4;
+    pkt[33] = 0x02; // SYN
+    pkt[34..36].copy_from_slice(&4096u16.to_be_bytes());
+    pkt[40..40 + opts.len()].copy_from_slice(opts);
+
+    let pseudo = ipv4_pseudo_header_sum(src, dst, IP_PROTO_TCP, tcp_len as u16);
+    let csum = fold_checksum(ones_complement_sum(pseudo, &pkt[20..]));
+    pkt[36..38].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+#[test]
+fn distinct_random_seeds_produce_distinct_syn_seq_numbers() {
+    let bi = valid_boot_info();
+    let now = Instant::from_millis(10);
+
+    let mut syn_seqs = [0u32; 2];
+    for (idx, seed) in [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64]
+        .into_iter()
+        .enumerate()
+    {
+        let (tr, _peer) = MemTransport::pair(8, 8);
+        let cfg = L3Config::from_boot_info(&bi, seed).unwrap();
+        let mut dev = NetDevice::from_config(tr, &cfg);
+        dev.fill_rx().unwrap();
+        let mut iface = L3Interface::from_boot_info(&bi, seed, &mut dev, now).unwrap();
+
+        let mut storage: [SocketStorage<'_>; 2] = Default::default();
+        let mut socks = SocketSet::new(&mut storage[..]);
+        let sock = socks.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        ));
+        socks
+            .get_mut::<tcp::Socket>(sock)
+            .connect(
+                iface.interface_mut().context(),
+                IpEndpoint::new(IpAddress::v4(10, 0, 2, 1), 443),
+                40000,
+            )
+            .unwrap();
+        iface.poll(now, &mut dev, &mut socks);
+
+        let log = dev.transport().tx_log();
+        let (seq, mss) = parse_tcp_syn_seq_and_mss(&log[0].1).expect("outbound TCP SYN");
+        assert_eq!(mss, Some(1460));
+        syn_seqs[idx] = seq;
+    }
+
+    assert_ne!(
+        syn_seqs[0], syn_seqs[1],
+        "distinct random_seed values must yield distinct initial TCP SYN sequence numbers"
+    );
+}
+
+#[test]
+fn interface_rejects_mismatched_device_mtu_and_mss() {
+    let now = Instant::from_millis(0);
+    let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1200, 0x99).unwrap();
+
+    let (tr_mtu, _p1) = MemTransport::pair(4, 4);
+    let mut wrong_mtu_dev = NetDevice::new(tr_mtu, 1400, 1200);
+    assert_eq!(
+        L3Interface::new(cfg, &mut wrong_mtu_dev, now).err(),
+        Some(L3ConfigError::DeviceMtuMismatch {
+            config_mtu: 1500,
+            device_mtu: 1400,
+        })
+    );
+
+    let (tr_mss, _p2) = MemTransport::pair(4, 4);
+    let mut wrong_mss_dev = NetDevice::new(tr_mss, 1500, 1460);
+    assert_eq!(
+        L3Interface::new(cfg, &mut wrong_mss_dev, now).err(),
+        Some(L3ConfigError::DeviceMssMismatch {
+            config_mss: 1200,
+            device_mss: 1460,
+        })
+    );
+}
+
+#[test]
+fn clamp_tcp_mss_even_odd_and_no_checksum_laundering() {
+    // Even-aligned MSS option (offset 20, value offset 22): 1460 -> 1200.
+    let mut even_syn = build_tcp_syn_with_options(
+        [10, 0, 2, 1],
+        [10, 0, 2, 2],
+        5000,
+        6000,
+        &[2, 4, 0x05, 0xB4],
+    );
+    assert!(verify_l4_checksum(&even_syn));
+    assert_eq!(clamp_tcp_mss_ipv4(&mut even_syn, 1200), Ok(true));
+    assert_eq!(parse_tcp_syn_seq_and_mss(&even_syn).unwrap().1, Some(1200));
+    assert!(verify_l4_checksum(&even_syn));
+    // Already <= 1200 -> no-op.
+    assert_eq!(clamp_tcp_mss_ipv4(&mut even_syn, 1200), Ok(false));
+
+    // Odd-aligned MSS option (NOP at 20, kind=2 at 21, value at 23..25): 1460 -> 1200.
+    let mut odd_syn = build_tcp_syn_with_options(
+        [10, 0, 2, 1],
+        [10, 0, 2, 2],
+        5000,
+        6000,
+        &[1, 2, 4, 0x05, 0xB4, 1, 1, 0],
+    );
+    assert!(verify_l4_checksum(&odd_syn));
+    assert_eq!(clamp_tcp_mss_ipv4(&mut odd_syn, 1200), Ok(true));
+    assert_eq!(parse_tcp_syn_seq_and_mss(&odd_syn).unwrap().1, Some(1200));
+    assert!(verify_l4_checksum(&odd_syn));
+
+    // Corrupted checksum MUST stay corrupted (RFC 1624 must never launder a bad checksum).
+    let mut corrupt_syn = build_tcp_syn_with_options(
+        [10, 0, 2, 1],
+        [10, 0, 2, 2],
+        5000,
+        6000,
+        &[2, 4, 0x05, 0xB4],
+    );
+    corrupt_syn[20] ^= 0x01; // flip sport bit
+    assert!(!verify_l4_checksum(&corrupt_syn));
+    assert_eq!(clamp_tcp_mss_ipv4(&mut corrupt_syn, 1200), Ok(true));
+    assert!(!verify_l4_checksum(&corrupt_syn));
+
+    // Non-SYN TCP packet with payload length helper.
+    let mut data_pkt = build_tcp_ipv4([10, 0, 2, 1], [10, 0, 2, 2], 5000, 6000, &[0xAB; 1234]);
+    assert_eq!(tcp_payload_len(&data_pkt), Some(1234));
+    assert_eq!(clamp_tcp_mss_ipv4(&mut data_pkt, 1200), Ok(false));
+}
+
+#[test]
+fn ext_mss_clamps_syn_and_caps_tcp_payload_without_limiting_udp() {
+    let mut bi = valid_boot_info();
+    bi.ext_mtu = 1500;
+    bi.ext_mss = 1200;
+
+    let (tr_guest, tr_peer) = MemTransport::pair(64, 64);
+    let g_cfg = L3Config::from_boot_info(&bi, 0x1020_3040_5060_7080).unwrap();
+    // Peer advertises full 1460 MSS while guest enforces ext_mtu=1500, ext_mss=1200.
+    let p_cfg = L3Config::new(
+        [10, 0, 2, 1],
+        30,
+        [10, 0, 2, 2],
+        1500,
+        1460,
+        0x8070_6050_4030_2010,
+    )
+    .unwrap();
+    let mut guest_dev = NetDevice::from_config(tr_guest, &g_cfg);
+    let mut peer_dev = NetDevice::from_config(tr_peer, &p_cfg);
+    guest_dev.fill_rx().unwrap();
+    peer_dev.fill_rx().unwrap();
+
+    let now = Instant::from_millis(50);
+    let mut guest_iface = L3Interface::new(g_cfg, &mut guest_dev, now).unwrap();
+    let mut peer_iface = L3Interface::new(p_cfg, &mut peer_dev, now).unwrap();
+
+    let mut g_storage: [SocketStorage<'_>; 4] = Default::default();
+    let mut p_storage: [SocketStorage<'_>; 4] = Default::default();
+    let mut g_socks = SocketSet::new(&mut g_storage[..]);
+    let mut p_socks = SocketSet::new(&mut p_storage[..]);
+
+    // 1. TCP transfer: guest SYN advertises MSS <= 1200, peer SYN-ACK MSS 1460 is clamped on RX,
+    //    and every outbound guest TCP data segment has payload <= 1200.
+    let g_tcp = g_socks.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+    ));
+    let p_tcp = p_socks.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+    ));
+    p_socks.get_mut::<tcp::Socket>(p_tcp).listen(7070).unwrap();
+    g_socks
+        .get_mut::<tcp::Socket>(g_tcp)
+        .connect(
+            guest_iface.interface_mut().context(),
+            IpEndpoint::new(IpAddress::v4(10, 0, 2, 1), 7070),
+            42000,
+        )
+        .unwrap();
+
+    let stream: Vec<u8> = (0..(16 * 1024)).map(|i| (i * 13 + 3) as u8).collect();
+    let mut sent = 0usize;
+    let mut received = Vec::new();
+    for step in 0..200 {
+        let t = now + smoltcp::time::Duration::from_millis(step);
+        guest_iface.poll(t, &mut guest_dev, &mut g_socks);
+        peer_iface.poll(t, &mut peer_dev, &mut p_socks);
+
+        let gs = g_socks.get_mut::<tcp::Socket>(g_tcp);
+        if gs.can_send() && sent < stream.len() {
+            sent += gs.send_slice(&stream[sent..]).unwrap();
+        }
+        let ps = p_socks.get_mut::<tcp::Socket>(p_tcp);
+        if ps.can_recv() {
+            let mut tmp = [0u8; 2048];
+            let n = ps.recv_slice(&mut tmp).unwrap();
+            received.extend_from_slice(&tmp[..n]);
+        }
+        if received.len() == stream.len() {
+            break;
+        }
+    }
+    assert_eq!(received, stream);
+
+    let mut saw_syn = false;
+    let mut max_tcp_payload = 0usize;
+    for (_hdr, pkt) in guest_dev.transport().tx_log() {
+        assert!(verify_ipv4_header_checksum(&pkt));
+        assert!(verify_l4_checksum(&pkt));
+        if let Some((_seq, mss)) = parse_tcp_syn_seq_and_mss(&pkt) {
+            saw_syn = true;
+            assert_eq!(mss, Some(1200));
+        }
+        if let Some(plen) = tcp_payload_len(&pkt) {
+            assert!(plen <= 1200, "TCP payload {plen} exceeded ext_mss=1200");
+            max_tcp_payload = max_tcp_payload.max(plen);
+        }
+    }
+    assert!(saw_syn);
+    assert!(max_tcp_payload > 0 && max_tcp_payload <= 1200);
+    assert!(guest_dev.stats().tx_mss_clamped >= 1);
+    assert!(guest_dev.stats().rx_mss_clamped >= 1);
+
+    // 2. UDP MUST still transmit full ext_mtu - 28 = 1472-byte datagrams (1500-byte IPv4 frame).
+    let g_udp = g_socks.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
+    ));
+    let p_udp = p_socks.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
+    ));
+    g_socks
+        .get_mut::<udp::Socket>(g_udp)
+        .bind(IpListenEndpoint::from(5100))
+        .unwrap();
+    p_socks
+        .get_mut::<udp::Socket>(p_udp)
+        .bind(IpListenEndpoint::from(6100))
+        .unwrap();
+
+    let full_udp = vec![0x3Cu8; 1472];
+    g_socks
+        .get_mut::<udp::Socket>(g_udp)
+        .send_slice(&full_udp, IpEndpoint::new(IpAddress::v4(10, 0, 2, 1), 6100))
+        .unwrap();
+    for step in 200..210 {
+        let t = now + smoltcp::time::Duration::from_millis(step);
+        guest_iface.poll(t, &mut guest_dev, &mut g_socks);
+        peer_iface.poll(t, &mut peer_dev, &mut p_socks);
+    }
+    let mut rx_buf = vec![0u8; 2048];
+    let (n, _) = p_socks
+        .get_mut::<udp::Socket>(p_udp)
+        .recv_slice(&mut rx_buf)
+        .unwrap();
+    assert_eq!(n, 1472);
+    assert_eq!(&rx_buf[..n], &full_udp[..]);
+    assert_eq!(guest_dev.transport().max_tx_len_seen(), 1500);
+    assert_eq!(guest_dev.stats().tx_dropped_oversized, 0);
+
+    guest_dev.transport().assert_no_leaks();
+    peer_dev.transport().assert_no_leaks();
 }

@@ -30,17 +30,29 @@ pub struct L3Interface {
 impl L3Interface {
     /// Validates `boot_info` and builds an [`L3Interface`] assigned `ipv4_addr/ipv4_prefix_len`
     /// with default IPv4 gateway `ipv4_gateway`.
+    ///
+    /// Callers must supply unpredictable per-boot entropy for `random_seed`.
+    ///
+    /// ```compile_fail
+    /// use hv_abi::BootInfo;
+    /// use net_core::{L3Interface, NetDevice};
+    /// fn missing_seed<T: net_core::NetTokenTransport>(bi: &BootInfo, dev: &mut NetDevice<T>) {
+    ///     let _ = L3Interface::from_boot_info(bi, dev, smoltcp::time::Instant::from_millis(0));
+    /// }
+    /// ```
     pub fn from_boot_info<T: NetTokenTransport>(
         boot_info: &BootInfo,
+        random_seed: u64,
         device: &mut NetDevice<T>,
         now: Instant,
     ) -> Result<Self, L3ConfigError> {
-        let config = L3Config::from_boot_info(boot_info)?;
+        let config = L3Config::from_boot_info(boot_info, random_seed)?;
         Self::new(config, device, now)
     }
 
     /// Builds an [`L3Interface`] from a validated [`L3Config`].
     ///
+    /// Rejects any mismatch between `device.ext_mtu()` / `device.ext_mss()` and `config`.
     /// Configures `HardwareAddress::Ip`, assigns `config.ipv4_cidr()`, and installs
     /// `config.gateway_addr()` as the default IPv4 gateway route without panicking on table
     /// limits.
@@ -49,6 +61,19 @@ impl L3Interface {
         device: &mut NetDevice<T>,
         now: Instant,
     ) -> Result<Self, L3ConfigError> {
+        if device.ext_mtu() != config.ext_mtu() {
+            return Err(L3ConfigError::DeviceMtuMismatch {
+                config_mtu: config.ext_mtu(),
+                device_mtu: device.ext_mtu(),
+            });
+        }
+        if device.ext_mss() != config.ext_mss() {
+            return Err(L3ConfigError::DeviceMssMismatch {
+                config_mss: config.ext_mss(),
+                device_mss: device.ext_mss(),
+            });
+        }
+
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = config.random_seed();
         let mut iface = Interface::new(cfg, device, now);
