@@ -981,6 +981,36 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .write_to_frame(&mut self.frame, &out.buf[..out.len]);
     }
 
+    fn log_fatal_regs(&mut self, regs: &UserRegs) {
+        struct StackBuf {
+            buf: [u8; 160],
+            len: usize,
+        }
+        impl fmt::Write for StackBuf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let avail = self.buf.len().saturating_sub(self.len);
+                let take = bytes.len().min(avail);
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+        use fmt::Write;
+        let mut out = StackBuf {
+            buf: [0u8; 160],
+            len: 0,
+        };
+        let _ = writeln!(
+            out,
+            "agent-kernel: regs rfl={:#x} rsp={:#x} rcx={:#x} rdx={:#x} fs={:#x} gs={:#x}",
+            regs.rflags, regs.rsp, regs.rcx, regs.rdx, regs.fs_base, regs.gs_base
+        );
+        let _ = self
+            .console
+            .write_to_frame(&mut self.frame, &out.buf[..out.len]);
+    }
+
     fn load_p2g_tail_shadow(&mut self) -> Result<u32, FrameError> {
         if let Some(tail) = self.p2g_tail_shadow {
             return Ok(tail);
@@ -1530,6 +1560,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     } => {
                         if tid == init_pid() {
                             self.log_fatal_fault(0xfe, fault_addr, error_code, None, task.regs.rip);
+                            self.log_fatal_regs(&task.regs);
                         }
                         self.terminate_task_by_signal(tid, SIGSEGV);
                     }
