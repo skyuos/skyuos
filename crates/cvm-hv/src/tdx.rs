@@ -86,6 +86,8 @@ pub const TDG_VP_VMCALL: u64 = 0;
 pub const TDG_VP_INFO: u64 = 1;
 /// `TDG.VP.VEINFO.GET` leaf ID: atomically reads and clears `#VE` info.
 pub const TDG_VP_VEINFO_GET: u64 = 3;
+/// `TDG.MR.REPORT` leaf ID: generates a local `TDREPORT_STRUCT` binding `REPORTDATA`.
+pub const TDG_MR_REPORT: u64 = 4;
 /// `TDG.MEM.PAGE.ACCEPT` leaf ID: accepts a pending private GPA page.
 pub const TDG_MEM_PAGE_ACCEPT: u64 = 6;
 
@@ -109,6 +111,8 @@ pub const TDX_HYPERCALL_STANDARD: u64 = 0;
 pub const TDVMCALL_GET_TD_VM_CALL_INFO: u64 = 0x10000;
 /// `TDG.VP.VMCALL` sub-function: `MapGPA` (`0x10001`).
 pub const TDVMCALL_MAP_GPA: u64 = 0x10001;
+/// `TDG.VP.VMCALL` sub-function: `GetQuote` (`0x10002`, GHCI v1.5 §3.3).
+pub const TDVMCALL_GET_QUOTE: u64 = 0x10002;
 
 /// `TDG.VP.VMCALL` status (returned in `R10`): success.
 pub const TDVMCALL_STATUS_SUCCESS: u64 = 0x0000_0000_0000_0000;
@@ -2099,7 +2103,10 @@ pub mod arch {
     impl TdcallBackend for HardwareTdcallBackend {
         fn tdcall(&mut self, leaf: u64, args: &mut TdcallArgs) -> u64 {
             match leaf {
-                super::TDG_VP_INFO | super::TDG_VP_VEINFO_GET | super::TDG_MEM_PAGE_ACCEPT => {}
+                super::TDG_VP_INFO
+                | super::TDG_VP_VEINFO_GET
+                | super::TDG_MR_REPORT
+                | super::TDG_MEM_PAGE_ACCEPT => {}
                 super::TDG_VP_VMCALL => match super::sanitize_vmcall_args(args.rcx, *args) {
                     Ok(sanitized) => *args = sanitized,
                     Err(_) => return super::TDX_OPERAND_INVALID,
