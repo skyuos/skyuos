@@ -18,6 +18,7 @@ pub mod mock_kms;
 pub mod net_backend;
 pub mod object_store;
 pub mod packfile;
+pub mod pin_batcher;
 pub mod poll_sleep;
 pub mod publisher;
 pub mod runtime;
@@ -115,6 +116,13 @@ pub use packfile::{
     PACKFILE_VERSION, PACK_CHUNK_AAD_DOMAIN, PACK_HKDF_DOMAIN, PACK_ID_LEN,
     PACK_INDEX_FOOTER_MAGIC, PACK_INDEX_MAGIC, PACK_INDEX_VERSION, PACK_KEY_LEN,
     PACK_META_AAD_DOMAIN,
+};
+pub use pin_batcher::{
+    ConfirmedPin, EnqueueOutcome, FailedPin, ManifestIdentity, PinBatcher, PinBatcherConfig,
+    PinBatcherError, PinBatcherMetrics, PinRetryReason, PinTerminalReason, PinTickReport,
+    RetriedPin, DEFAULT_INITIAL_RETRY_BACKOFF_MS, DEFAULT_MAX_BATCH_ENTRIES,
+    DEFAULT_MAX_PENDING_PINS, DEFAULT_MAX_PENDING_PINS_PER_AGENT, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_RETRY_BACKOFF_MS, DEFAULT_PIN_TICK_MS, MAX_PIN_TICK_MS, MIN_PIN_TICK_MS,
 };
 pub use poll_sleep::{
     hot_window_expired, notify_worker_if_sleeping, should_wake_worker, validate_assigned_rings,

@@ -94,7 +94,25 @@ _Pending._
 
 ## CK07
 
-_Pending._
+- Branch: `gemini/CK07-pin-batcher`
+- Scope:
+  - `crates/partition0-io/src/pin_batcher.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`, zero `unsafe`, zero `Cargo.toml`/`Cargo.lock` changes):
+    - **10–50 ms tick batcher:** `PinBatcherConfig` strictly validates `tick_interval_ms` within `MIN_PIN_TICK_MS..=MAX_PIN_TICK_MS` (`10..=50 ms`, default `25 ms`), nonzero bounded `max_pending_pins` (default `1024`), `max_pending_per_agent` (default `16`), `max_batch_entries` (default `64`), `max_retries` (default `5`), and exponential retry backoff bounds (`initial_retry_backoff_ms <= max_retry_backoff_ms`).
+    - **Wrapping monotonic tick gating:** Uses half-range serial-number arithmetic (`now_ms.wrapping_sub(target_ms) < (1u64 << 63)`) so `u64` millisecond wraparound advances cleanly while backward clock jumps fail closed without firing early RPCs. Coalesces eligible entries across agents into **at most one `Coordinator::pin_roots` RPC per tick** (0 RPCs when idle or when all queued entries are in backoff).
+    - **Causal per-lineage head-of-line ordering:** Sends at most one head-of-line entry per `LineageId` per tick. If `seq = N` is still in retry backoff, `seq = N + 1` stays blocked behind it so base records cannot be skipped and later manifests do not spuriously fail with `HeadMismatch`.
+    - **Per-agent independent outcomes & fail-closed validation:**
+      - `PinRootOutcome::Pinned` and `PinRootOutcome::IdempotentRetry` confirm the pin and update the internal `snapfs_core::BaseRecordTable` **only** when returned `(head, writer_epoch)` exactly matches the submitted `(new_head, writer_epoch)`.
+      - `PinRootOutcome::AlreadyPinned` is treated as a **terminal conflict** matching `CK03`'s exact `coordinator.rs` contract (rejects rollbacks, delayed duplicates, and non-idempotent self-pins — never updates base record).
+      - `HeadMismatch`, `FencedEpoch`, `UnauthorizedKey`, and `UnknownLineage` are removed and surfaced as `PinTerminalReason` without poisoning unrelated agents or updating the failed agent's base record.
+      - RPC errors (`ReplyDropped`, `TransportError`, other `CoordinatorError`), truncated/missing response entries (`PinRetryReason::MissingResponse`), and mismatched `Pinned`/`IdempotentRetry` replies (including out-of-order coordinator responses, `PinRetryReason::ResponseMismatch`) fail closed and retain the entry for idempotent retry by `ManifestIdentity` (`agent_id`, `lineage_id`, `manifest_id`, `manifest_key`, `seq`) without re-uploading any packfiles, indices, or manifests. Extra trailing outcomes are ignored and counted in `extra_outcomes_ignored`.
+    - **Duplicate enqueue dedupe & validation:** `enqueue` validates `agent_id != 0`, `writer_epoch != 0`, `seq >= 1` when `base` is `Some`, manifest key validity, and consistency with the embedded `CheckpointManifest` and `manifest_ref.blake3_256`. Identical pending manifests return `EnqueueOutcome::AlreadyQueued` even at queue capacity; conflicting metadata for a pending `(agent_id, manifest_id)` fails closed with `PinBatcherError::ConflictingDuplicate`.
+    - **Streamer sync helper:** `PinBatcher::apply_confirmed_to_streamer` verifies `confirmed.epoch == streamer.agent_epoch(agent_id)` before calling `CheckpointStreamer::confirm_pin` so a late pin cannot overwrite a restarted agent's base record.
+  - `crates/partition0-io/src/lib.rs`: Exports `pin_batcher` and re-exports its public types and constants.
+- Design choices & gotchas:
+  - In `CK03` (`coordinator.rs`), `PinRootOutcome::IdempotentRetry` is the idempotent-success confirmation variant, while `PinRootOutcome::AlreadyPinned` signals a conflict (rollback / delayed duplicate / self-pin). `PinBatcher` follows `CK03` strictly so conflicts never advance a `BaseRecord`.
+  - `PinBatcher` keeps no packfile, index, or manifest byte buffers — only `ManifestIdentity`, `PinRootEntry`, and `BaseRecord`-related metadata.
+  - `CK08` can reuse `ConfirmedPin` (`writer_epoch`, `expected_head`, `identity.manifest_id`) and `PinTerminalReason::FencedEpoch` / `HeadMismatch` directly to drive writer-epoch re-acquisition and lineage fork workflows.
+  - Note: `CheckpointStreamer` does not expose a `base_gen` getter yet, so `apply_confirmed_to_streamer` checks `agent_epoch` and relies on `AgentBaseState::set_from_pin`'s lineage/local-TXG checks; `ConfirmedPin` preserves `base_gen` so `CK08` or a follow-up can also enforce generation matching if needed.
 
 ## CK08
 
