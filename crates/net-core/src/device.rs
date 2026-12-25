@@ -223,6 +223,14 @@ impl<T: NetTokenTransport> NetDevice<T> {
         Ok(status.posted)
     }
 
+    /// Arms `EVENT_IDX` `avail.used_event` on both Rx and Tx rings and re-checks `used.idx`
+    /// before entering `PollOrHalt`.
+    ///
+    /// Returns `true` if work is already pending and the caller must poll again instead of halting.
+    pub fn recheck_before_halt(&self) -> Result<bool, TransportError> {
+        self.transport.recheck_before_halt()
+    }
+
     /// Reclaims completed Tx slots on the underlying transport.
     pub fn reclaim_tx(&mut self) -> Result<usize, TransportError> {
         let reclaimed = self.transport.reclaim_tx()?;

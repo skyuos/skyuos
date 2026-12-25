@@ -501,6 +501,7 @@ dependencies = [
  "frame-api",
  "frame-mock",
  "hv-abi",
+ "net-core",
  "snapfs-core",
  "virtio-guest",
 ]
@@ -551,6 +552,7 @@ dependencies = [
  "frame-mock",
  "hv-abi",
  "linux-abi",
+ "net-core",
  "snapfs-core",
  "virtio-guest",
 ]

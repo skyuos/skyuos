@@ -34,7 +34,7 @@
 use frame_api::{EventMask, FrameError, VerifiedFrame};
 use hv_abi::{BootInfo, SnapAck};
 
-use crate::dma::{OstdBlkDmaRegion, OstdDmaRegion, OstdUserDmaRegion};
+use crate::dma::{OstdBlkDmaRegion, OstdDmaRegion, OstdNetDmaRegion, OstdUserDmaRegion};
 use crate::events_time::{ack_snapshot_commit, halt_until_event, VcpuStateView};
 use crate::hypercalls::{hv_dma_notify, hv_set_timer};
 use crate::layout::{FrameBootError, GpaSplit};
@@ -113,6 +113,31 @@ impl OstdFrame {
             vcpu_state: blk_vcpu_state,
         };
         (user_frame, blk_dma, transport)
+    }
+
+    /// Consumes this [`OstdFrame`] and splits `[STATIC_DMA_ARENA]` into
+    /// byte-disjoint handles for user/control DMA, `virtio-blk`, and `virtio-net`.
+    pub fn into_blk_net_split(
+        self,
+    ) -> (
+        OstdUserFrame,
+        OstdBlkDmaRegion,
+        OstdBlkTransport,
+        OstdNetDmaRegion,
+    ) {
+        let (user_dma, blk_dma, net_dma) = self.dma_region.into_blk_net_split();
+        let blk_vcpu_state = self.vcpu_state.duplicate();
+        let user_frame = OstdUserFrame {
+            boot_info: self.boot_info,
+            gpa_split: self.gpa_split,
+            user_space: self.user_space,
+            dma_region: user_dma,
+            vcpu_state: self.vcpu_state,
+        };
+        let transport = OstdBlkTransport {
+            vcpu_state: blk_vcpu_state,
+        };
+        (user_frame, blk_dma, transport, net_dma)
     }
 }
 

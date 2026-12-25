@@ -4,6 +4,7 @@ use core::fmt;
 
 use frame_api::FrameError;
 use hv_abi::HvStatus;
+use net_core::SocketError;
 use snapfs_core::FsError;
 
 /// Linux x86-64 error numbers returned negated in `RAX` on syscall failure.
@@ -50,6 +51,8 @@ pub enum Errno {
     EISDIR = 21,
     /// Invalid argument.
     EINVAL = 22,
+    /// File table overflow.
+    ENFILE = 23,
     /// Too many open files.
     EMFILE = 24,
     /// No space left on device.
@@ -74,12 +77,26 @@ pub enum Errno {
     EOVERFLOW = 75,
     /// Socket operation on non-socket.
     ENOTSOCK = 88,
+    /// Destination address required.
+    EDESTADDRREQ = 89,
+    /// Message too long.
+    EMSGSIZE = 90,
+    /// Protocol not available.
+    ENOPROTOOPT = 92,
+    /// Protocol not supported.
+    EPROTONOSUPPORT = 93,
+    /// Operation not supported on transport endpoint.
+    EOPNOTSUPP = 95,
     /// Address family not supported by protocol.
     EAFNOSUPPORT = 97,
     /// Address already in use.
     EADDRINUSE = 98,
+    /// Cannot assign requested address.
+    EADDRNOTAVAIL = 99,
     /// Connection reset by peer.
     ECONNRESET = 104,
+    /// No buffer space available.
+    ENOBUFS = 105,
     /// Transport endpoint is already connected.
     EISCONN = 106,
     /// Transport endpoint is not connected.
@@ -88,6 +105,8 @@ pub enum Errno {
     ETIMEDOUT = 110,
     /// Connection refused.
     ECONNREFUSED = 111,
+    /// Operation already in progress.
+    EALREADY = 114,
     /// Operation now in progress.
     EINPROGRESS = 115,
 }
@@ -194,6 +213,37 @@ impl From<FsError> for Errno {
             | FsError::Cow(_)
             | FsError::IntentLog(_)
             | FsError::IntentOpCodec(_) => Self::EIO,
+        }
+    }
+}
+
+impl From<SocketError> for Errno {
+    /// Maps a [`SocketError`] from `net-core` to the matching Linux [`Errno`].
+    fn from(err: SocketError) -> Self {
+        match err {
+            SocketError::BadFileDescriptor => Self::EBADF,
+            SocketError::WouldBlock => Self::EAGAIN,
+            SocketError::AccessDenied => Self::EACCES,
+            SocketError::InvalidArgument => Self::EINVAL,
+            SocketError::TooManySystemFiles => Self::ENFILE,
+            SocketError::TooManyOpenFiles => Self::EMFILE,
+            SocketError::BrokenPipe => Self::EPIPE,
+            SocketError::DestinationAddressRequired => Self::EDESTADDRREQ,
+            SocketError::MessageTooLong => Self::EMSGSIZE,
+            SocketError::NoProtocolOption => Self::ENOPROTOOPT,
+            SocketError::ProtocolNotSupported => Self::EPROTONOSUPPORT,
+            SocketError::NotSupported => Self::EOPNOTSUPP,
+            SocketError::AddressFamilyNotSupported => Self::EAFNOSUPPORT,
+            SocketError::AddressInUse => Self::EADDRINUSE,
+            SocketError::AddressNotAvailable => Self::EADDRNOTAVAIL,
+            SocketError::ConnectionReset => Self::ECONNRESET,
+            SocketError::NoBufferSpace => Self::ENOBUFS,
+            SocketError::AlreadyConnected => Self::EISCONN,
+            SocketError::NotConnected => Self::ENOTCONN,
+            SocketError::TimedOut => Self::ETIMEDOUT,
+            SocketError::ConnectionRefused => Self::ECONNREFUSED,
+            SocketError::AlreadyInProgress => Self::EALREADY,
+            SocketError::InProgress => Self::EINPROGRESS,
         }
     }
 }

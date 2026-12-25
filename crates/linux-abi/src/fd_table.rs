@@ -373,6 +373,8 @@ pub enum OfdKind {
     EventFd(ObjectId),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
+    /// Network socket managed by [`crate::socket_syscalls::SocketTable`].
+    Socket(ObjectId),
     /// Regular file backed by a SnapFS [`snapfs_core::ObjHandle`].
     File(snapfs_core::ObjHandle),
     /// Directory backed by a SnapFS [`snapfs_core::ObjHandle`].
@@ -498,6 +500,11 @@ impl<H> FDTable<H> {
         );
         self.open_count += 1;
         i32::try_from(fd_idx).map_err(|_| Errno::EMFILE)
+    }
+
+    /// Returns `true` if at least one descriptor slot is free below `max_fds`.
+    pub const fn has_free_slot(&self) -> bool {
+        self.open_count < self.max_fds
     }
 
     /// Returns a shared reference to the open file description referenced by `fd`.

@@ -18,7 +18,8 @@ pub use boot::{
     OstdFrame, OstdUserFrame,
 };
 pub use dma::{
-    write_snap_ack, OstdBlkDmaRegion, OstdDmaRegion, OstdUserDmaRegion, G2P_HEAD_OFF, G2P_TAIL_OFF,
+    write_snap_ack, OstdBlkDmaRegion, OstdDmaRegion, OstdNetDmaRegion, OstdUserDmaRegion,
+    G2P_HEAD_OFF, G2P_TAIL_OFF,
 };
 pub use entropy::{fill_bytes_with_backend, HwRngBackend, RdseedRdrandEntropy, X86HwRngBackend};
 #[cfg(any(test, feature = "test-util"))]

@@ -270,7 +270,29 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 ## LX15
 
-_Pending._
+- Branch: `gemini/LX15-sockets`
+- Scope (`Cargo.lock`: **workspace edge only** — added `net-core` under `linux-abi` and optional `net-core` under `ostd-hv`'s `agent-kernel` feature; **zero** new external crates). `linux-abi` and `net-core` remain strictly `#![no_std]` and `#![forbid(unsafe_code)]`.
+- `crates/linux-abi/src/socket_syscalls.rs` (re-exported from `crates/linux-abi/src/lib.rs`):
+  - Generic `SocketTable<S: SocketOps>` managing `OfdKind::Socket(ObjectId)` entries, per-socket `WaitQueue`s (`WaitQueueKind::Socket`), refcounts across `dup`/`dup2`/`dup3`/`fork`, and `EpollSource` (`EPOLLIN`/`EPOLLOUT`/`EPOLLRDHUP`/`EPOLLHUP`/`EPOLLERR`, `EPOLLET`, `EPOLLONESHOT`).
+  - `SocketPollOps` trait combining `SocketOps` with `poll(now_ns)` / `open_socket_count()` / `pending_close_count()`, implemented for `net_core::SocketStack<T>` and wrapped in the local `BoxedSocketStack` newtype (orphan-rule safe) for `AgentKernel`.
+  - Safe codecs: `SockAddrIn` (16-byte Linux `sockaddr_in`, big-endian `sin_port`), `MsgHdr` (56-byte x86-64 `msghdr`), `encode_sockopt_value`/`decode_sockopt_value` (`SOL_SOCKET`: `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_ERROR`, `SO_TYPE`, `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_LINGER`; `IPPROTO_IP`: `IP_TTL`; `IPPROTO_TCP`: `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_MAXSEG`), `parse_socket_type_flags`, and `parse_accept4_flags`.
+  - Non-blocking (`-EAGAIN`/`-EINPROGRESS`) and blocking `WaitQueue` paths woken via `notify_readiness_changes` / `poll_and_wake` on `EV_VIRTIO_NET` and active-socket polls.
+- Wiring:
+  - `crates/linux-abi/src/fd_table.rs`: added `OfdKind::Socket(ObjectId)`.
+  - `crates/linux-abi/src/errno.rs`: added `ENFILE`, `EDESTADDRREQ`, `EMSGSIZE`, `ENOPROTOOPT`, `EPROTONOSUPPORT`, `EOPNOTSUPP`, `EADDRNOTAVAIL`, `ENOBUFS`, `EALREADY`, and `From<net_core::SocketError> for Errno`.
+  - `crates/linux-abi/src/syscall.rs`: added `SYS_SENDMSG`(46), `SYS_RECVMSG`(47), `SYS_SHUTDOWN`(48), `SYS_GETSOCKNAME`(51), `SYS_GETPEERNAME`(52), `SYS_SETSOCKOPT`(54), `SYS_GETSOCKOPT`(55).
+  - `crates/linux-abi/src/misc_syscalls.rs`: added `socket:[id]` target rendering for `/proc/self/fd`.
+  - `crates/linux-abi/src/agent_kernel.rs`: wired `sockets: Option<SocketTable<BoxedSocketStack>>`, `attach_net`, `poll_network`, `run_agent_kernel_with_net`, `CombinedEpollSource`, `KernelOfdHook`, `close_fd_dispatch`, `SYS_READ`/`SYS_WRITE`/`SYS_READV`/`SYS_WRITEV`, all 15 socket syscalls (`41..=52`, `54..=55`, `288`), blocking `PendingSyscall::Socket*` resume arms, and `EventMask::VIRTIO_NET` latching/polling (zero polling or `dma_notify(EV_VIRTIO_NET)` when no sockets are active).
+  - `crates/ostd-hv/src/dma.rs`, `crates/ostd-hv/src/boot.rs`, `crates/ostd-hv/src/lib.rs`: added byte-disjoint `OstdNetDmaRegion` and `into_blk_net_split`.
+  - `crates/ostd-hv/src/bin/agent-kernel.rs`: links `net-core` and `virtio_guest::net::VirtioNetDevice`, initializing `VirtioNetAdapter` + `NetDevice` + `L3Interface` + `SocketStack` when `BootInfo` configures usable networking and `RdseedRdrandEntropy` succeeds, degrading cleanly to disk-only boot otherwise.
+- Tests (`crates/linux-abi/tests/lx15_sockets.rs`, `#![forbid(unsafe_code)]`; plus `into_blk_net_split_enforces_strict_byte_disjointness` in `crates/ostd-hv/src/dma.rs`): codecs/flags, real TCP non-blocking connect + `epoll` + `MSG_PEEK` + `SHUT_WR`/`EPOLLRDHUP` + sockopts over `SocketStack` + in-memory L3 frame pipe, UDP `sendto`/`recvfrom`/`MSG_PEEK|MSG_TRUNC`/`MSG_DONTWAIT`, immediate & blocked/resumed `recvmsg` `MSG_TRUNC`, short-buffer `getsockopt` `*optlen`, lost-SYN `net_poll_deadline_ns` timer retransmission (`P1-1`), poll-before-park lost-wakeup elimination (`P1-2`), `agent_socket_table_config` heap budget (`P1-3`), UDP `writev`/`readv` datagram boundaries (`P1-4`), stale waiter cleanup on `EINTR` (`P2-1`), `shutdown(SHUT_RD)` waking blocked readers (`P2-2`), pre-consume `EFAULT` `sockaddr` preservation (`P2-3`), pre-`accept` `EMFILE` check (`P2-4`), `sendmsg` `msg_control` validation (`P2-7`), capped `iov` validation (`P2-9`), and `fstat` `S_IFSOCK`.
+- Semantics & known follow-ups:
+  - **Heap budget (`P1-3`):** `agent_socket_table_config` caps `agent-kernel` at `32` open sockets + `32` extra listener slots with `8 KiB` Rx/Tx rings (compile-time asserted `<= 1 MiB` total ring memory and `<= 25%` of `DEFAULT_AGENT_HEAP_SIZE = 4 MiB`).
+  - **NIC bring-up & idle wakeup (`fill_rx` + `recheck_before_halt`):** `SocketStack::new` / `SocketStack::poll` / `attach_net` / `try_init_net_stack` call `fill_rx()`, and `AgentKernel::run` invokes `recheck_before_halt()` (arming `avail.used_event` on both Rx/Tx rings and rechecking `used.idx` after `SeqCst`) before `idle_step`. Tested end-to-end with real `VirtioNetDevice` + `VirtioNetAdapter` and an `EVENT_IDX`-enforcing Rx ring host across 5 consecutive datagrams and idle halts (5/5 delivered, 5/5 IRQs raised).
+  - **Net poll delay floor (`P2-1`) & zero-length I/O (`P2-2`):** `next_poll_delay_ns` is floored to `>= 1 ms` (`1_000_000 ns`), `Scheduler::pick_next` ignores expired external deadlines, `Scheduler::idle_step` drains `take_pending_events()` before returning expired timer wakeups, and zero-length socket `read`/`readv`/`writev` return `0` immediately without consuming or emitting datagrams.
+  - **Blocking TCP partial writes (`P2-8`):** `send`/`sendto`/`write` return a partial byte count (`> 0`) if the transmit ring fills after accepting a prefix (matching `pipe` writes); callers loop on short writes.
+  - **Deferred `NET03` items:** (1) listener refill can still evict in-flight closes under default budgets; (2) `close()` on `EPOLLERR` before the next poll may skip emitting RST. Both live in `net-core` and are tracked as follow-ups outside `LX15`.
+  - **Deferred nits:** `connect(AF_UNSPEC)` (dissolving UDP association), diagnostic log on `socket()` without a NIC, and `SIGPIPE` generation on `EPIPE`.
 
 ## LX16
 

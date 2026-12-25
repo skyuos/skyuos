@@ -80,18 +80,25 @@ use crate::signals::{
     sys_rt_sigreturn_or_kill, tgkill_with_outcome, SignalDelivery, SignalSendOutcome, SignalTable,
     SIGBUS,
 };
+use crate::socket_syscalls::{
+    BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
+    MAX_SOCKET_IO_BYTES, MSGHDR_SIZE, MSG_TRUNC, MSG_VALID_RECV_MASK, MSG_VALID_SEND_MASK,
+    SOCKADDR_IN_SIZE,
+};
 use crate::syscall::{
-    SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ARCH_PRCTL, SYS_BRK, SYS_CLOCK_GETTIME,
-    SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE1,
-    SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT,
-    SYS_EXIT_GROUP, SYS_FCNTL, SYS_FDATASYNC, SYS_FORK, SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE,
-    SYS_FUTEX, SYS_GETCPU, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPGID,
-    SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID,
-    SYS_GETRLIMIT, SYS_GETSID, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_KILL, SYS_LSEEK,
-    SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_OPENAT,
-    SYS_PIPE2, SYS_PREAD64, SYS_PRLIMIT64, SYS_PWRITE64, SYS_READ, SYS_READV, SYS_RENAME,
-    SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,
-    SYS_RT_SIGRETURN, SYS_SETRLIMIT, SYS_SETSID, SYS_SET_TID_ADDRESS, SYS_STATX, SYS_SYSINFO,
+    SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND,
+    SYS_BRK, SYS_CLOCK_GETTIME, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2,
+    SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2,
+    SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP, SYS_FCNTL, SYS_FDATASYNC, SYS_FORK, SYS_FSTAT, SYS_FSYNC,
+    SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID,
+    SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT,
+    SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MKDIR,
+    SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_OPENAT, SYS_PIPE2,
+    SYS_PREAD64, SYS_PRLIMIT64, SYS_PWRITE64, SYS_READ, SYS_READV, SYS_RECVFROM, SYS_RECVMSG,
+    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
+    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SENDMSG, SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID,
+    SYS_SETSOCKOPT, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SOCKET, SYS_STATX, SYS_SYSINFO,
     SYS_TGKILL, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_WAIT4, SYS_WRITE,
     SYS_WRITEV,
 };
@@ -104,6 +111,10 @@ use crate::wait_queue::{IoResult, PollEvents, WaitQueueId, WatcherId};
 
 /// Default SnapFS block cache capacity (in 4 KiB blocks) for [`AgentKernel`].
 pub const DEFAULT_SNAPFS_CACHE_CAPACITY: usize = 64;
+
+/// Minimum delay floor (1 ms) applied to `PollOutcome::next_poll_delay_ns` so a full TX ring
+/// reporting delay `0` cannot busy-spin `idle_step` or preempt every user instruction.
+const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
 
 /// Maximum buffered `SnapRevoke` notices retained while `SNAP_CTRL_G2P_RING` is full.
 const MAX_PENDING_SNAP_REVOKES: usize = 128;
@@ -538,6 +549,50 @@ enum PendingSyscall {
         options: u32,
         rusage_ptr: u64,
     },
+    SocketAccept {
+        fd: i32,
+        addr_va: u64,
+        addrlen_va: u64,
+        flags: u32,
+    },
+    SocketConnect {
+        fd: i32,
+    },
+    SocketSend {
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+        msg_flags: u32,
+        dest: Option<net_core::SocketAddrV4>,
+    },
+    SocketRecv {
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+        msg_flags: u32,
+        src_va: u64,
+        srclen_va: u64,
+    },
+    SocketSendMsg {
+        fd: i32,
+        msg_va: u64,
+        msg_flags: u32,
+    },
+    SocketRecvMsg {
+        fd: i32,
+        msg_va: u64,
+        msg_flags: u32,
+    },
+    SocketReadV {
+        fd: i32,
+        iov_va: u64,
+        iovcnt: i32,
+    },
+    SocketWriteV {
+        fd: i32,
+        iov_va: u64,
+        iovcnt: i32,
+    },
 }
 
 /// Safe guest agent kernel managing the root `SnapFs` volume, processes,
@@ -559,6 +614,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     pipes: PipeTable,
     eventfds: EventFdTable,
     epolls: EpollTable,
+    sockets: Option<SocketTable<BoxedSocketStack>>,
+    net_poll_deadline_ns: Option<u64>,
     futexes: FutexTable,
     rseqs: RseqTable,
     misc: MiscProcessState,
@@ -730,6 +787,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: PipeTable::new(),
             eventfds: EventFdTable::new(),
             epolls: EpollTable::new(),
+            sockets: None,
+            net_poll_deadline_ns: None,
             futexes: FutexTable::new(),
             rseqs: RseqTable::new(),
             misc: MiscProcessState::with_config(config.uts, boot_id),
@@ -750,6 +809,60 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             init_exit_code: None,
             init_exit_published: false,
         })
+    }
+
+    /// Attaches a network socket stack (`SocketStack<T>` or mock) to this kernel.
+    pub fn attach_net<S: SocketPollOps + 'static>(&mut self, stack: S) {
+        let mut table = SocketTable::new(BoxedSocketStack::new(stack));
+        let notify = table.fill_rx();
+        self.sockets = Some(table);
+        self.net_poll_deadline_ns = None;
+        self.sched.set_extra_timer_deadline(None);
+        if notify {
+            self.frame.dma_notify(EventMask::VIRTIO_NET.bits());
+        }
+    }
+
+    /// Borrows the attached [`SocketTable`], if guest networking is configured.
+    pub const fn sockets(&self) -> Option<&SocketTable<BoxedSocketStack>> {
+        self.sockets.as_ref()
+    }
+
+    /// Mutably borrows the attached [`SocketTable`], if guest networking is configured.
+    pub fn sockets_mut(&mut self) -> Option<&mut SocketTable<BoxedSocketStack>> {
+        self.sockets.as_mut()
+    }
+
+    /// Returns the next absolute monotonic poll deadline reported by `net-core`, if any.
+    pub const fn net_poll_deadline_ns(&self) -> Option<u64> {
+        self.net_poll_deadline_ns
+    }
+
+    /// Polls the attached network stack (if any), wakes blocked socket waiters and `epoll`
+    /// watchers, updates the scheduler's external net timer deadline from
+    /// [`net_core::PollOutcome::next_poll_delay_ns`] (floored at 1 ms to avoid busy-spins on a
+    /// full TX ring), and rings `EV_VIRTIO_NET` when RX/TX descriptors need device notification.
+    pub fn poll_network(&mut self) -> Option<net_core::PollOutcome> {
+        let now_ns = self.frame.monotonic_ns();
+        let outcome = {
+            let sockets = self.sockets.as_mut()?;
+            let outcome = sockets.poll_and_wake(now_ns, &mut self.sched, &mut self.epolls);
+            let _ = self.epolls.flush_wakeups(&mut self.sched);
+            let dl = if sockets.has_active_sockets() {
+                outcome
+                    .next_poll_delay_ns
+                    .map(|d| now_ns.saturating_add(d.max(MIN_NET_POLL_DELAY_NS)))
+            } else {
+                None
+            };
+            self.net_poll_deadline_ns = dl;
+            self.sched.set_extra_timer_deadline(dl);
+            outcome
+        };
+        if outcome.rx_notify || outcome.tx_notify {
+            self.frame.dma_notify(EventMask::VIRTIO_NET.bits());
+        }
+        Some(outcome)
     }
 
     /// Borrows the underlying [`VerifiedFrame`].
@@ -1234,6 +1347,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let now_ns = self.frame.monotonic_ns();
             let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
             let _ = self.sched.wake_expired(now_ns);
+            let net_active = self
+                .sockets
+                .as_ref()
+                .is_some_and(SocketTable::has_active_sockets);
+            if net_active || self.deferred_events.contains(EventMask::VIRTIO_NET) {
+                self.deferred_events.remove(EventMask::VIRTIO_NET);
+                let _ = self.poll_network();
+            } else if self.net_poll_deadline_ns.is_some() {
+                self.net_poll_deadline_ns = None;
+                self.sched.set_extra_timer_deadline(None);
+            }
 
             let tid = if let Some(current) = self.sched.current_id() {
                 current
@@ -1252,11 +1376,62 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             self.publish_init_exit_once(code);
                             return Ok(code);
                         }
+                        // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
+                        // `used.idx` after the SeqCst fence before halting so subsequent packets
+                        // always raise `EV_VIRTIO_NET`. Drain pending events so snapshot doorbells
+                        // are serviced exactly once and never starved. Re-loop (up to a bounded
+                        // cap) so consuming a dropped frame (e.g., oversized non-GSO datagram)
+                        // re-arms `used_event` before `idle_step`, while a stuck/corrupt ring
+                        // still halts instead of busy-spinning.
+                        const MAX_IDLE_NET_RECHECK_ITERS: u32 = 128;
+                        let mut rechecks = 0u32;
+                        let mut woke_task = false;
+                        while rechecks < MAX_IDLE_NET_RECHECK_ITERS
+                            && self
+                                .sockets
+                                .as_ref()
+                                .is_some_and(SocketTable::recheck_before_halt)
+                        {
+                            let pending = self.frame.take_pending_events();
+                            if pending.contains(EventMask::SNAP_DOORBELL) {
+                                let _ = self.service_snap_doorbell();
+                            }
+                            if pending.contains(EventMask::TIMER) {
+                                let _ = self.sched.wake_expired(self.frame.monotonic_ns());
+                            }
+                            let _ = self.poll_network();
+                            if self.sched.runnable_count() > 0 {
+                                woke_task = true;
+                                break;
+                            }
+                            rechecks += 1;
+                        }
+                        if woke_task {
+                            steps += 1;
+                            continue;
+                        }
+                        if rechecks >= MAX_IDLE_NET_RECHECK_ITERS {
+                            let dl = self
+                                .frame
+                                .monotonic_ns()
+                                .saturating_add(MIN_NET_POLL_DELAY_NS);
+                            let dl = self.net_poll_deadline_ns.map_or(dl, |d| d.min(dl));
+                            self.net_poll_deadline_ns = Some(dl);
+                            self.sched.set_extra_timer_deadline(Some(dl));
+                        }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
                         {
                             if events.contains(EventMask::SNAP_DOORBELL) {
                                 let _ = self.service_snap_doorbell();
+                            }
+                            if events.contains(EventMask::VIRTIO_NET)
+                                || (events.contains(EventMask::TIMER)
+                                    && self
+                                        .net_poll_deadline_ns
+                                        .is_some_and(|d| self.frame.monotonic_ns() >= d))
+                            {
+                                let _ = self.poll_network();
                             }
                         }
                         steps += 1;
@@ -1347,6 +1522,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         self.pipes.remove_waiter(tid);
                         self.eventfds.remove_waiter(tid);
                         self.epolls.remove_waiter(tid);
+                        if let Some(sockets) = self.sockets.as_mut() {
+                            sockets.remove_waiter(tid);
+                        }
                         self.procs.cancel_waiter(tid);
                         task.regs.rax = errno.to_linux_ret();
                         task.state = TaskState::Runnable;
@@ -1664,6 +1842,720 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            PendingSyscall::SocketAccept {
+                fd,
+                addr_va,
+                addrlen_va,
+                flags,
+            } => {
+                // P2-3: Fault sockaddr/addrlen output pages BEFORE dequeuing a connection.
+                if addr_va != 0 {
+                    if addrlen_va == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut len_bytes = [0u8; 4];
+                    {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        copy_from_user_chunked(
+                            &mut latch,
+                            asid,
+                            addrlen_va,
+                            &mut len_bytes,
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                    let user_cap = i32::from_le_bytes(len_bytes);
+                    if user_cap < 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    ensure_user_writable_any(
+                        &mut self.frame,
+                        &mut self.procs,
+                        &mut self.frame_alloc,
+                        &mut self.file_cache,
+                        &mut self.fs,
+                        as_id,
+                        asid,
+                        addrlen_va,
+                        4,
+                    )?;
+                    let copy_len = (user_cap as usize).min(SOCKADDR_IN_SIZE);
+                    if copy_len > 0 {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            addr_va,
+                            copy_len,
+                        )?;
+                    }
+                }
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_accept4_for_task(fds, fd, flags, Some(&mut self.sched))?
+                };
+                match res {
+                    SocketOpOutcome::Ready((new_fd, peer)) => {
+                        if addr_va != 0 {
+                            let mut latch = EventLatchingFrame {
+                                inner: &mut self.frame,
+                                deferred_events: &mut self.deferred_events,
+                            };
+                            if let Err(e) =
+                                write_sockaddr_to_user(&mut latch, asid, addr_va, addrlen_va, peer)
+                            {
+                                if let (Some(sockets), Some((fds, _))) =
+                                    (self.sockets.as_mut(), self.procs.fd_table_mut(fd_id))
+                                {
+                                    let _ = sockets.close_fd_with_hook(
+                                        fds,
+                                        new_fd,
+                                        Some(&mut self.sched),
+                                        &mut self.epolls,
+                                    );
+                                    let _ = self.epolls.flush_wakeups(&mut self.sched);
+                                }
+                                return Err(e);
+                            }
+                        }
+                        Ok(Some(new_fd as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketAccept {
+                                fd,
+                                addr_va,
+                                addrlen_va,
+                                flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketConnect { fd } => {
+                // P1-2: Poll before probing/parking so wakeups are never overwritten by Blocked.
+                let _ = self.poll_network();
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.poll_connect_completion(fds, fd, Some(&mut self.sched))?
+                };
+                match res {
+                    SocketOpOutcome::Ready(()) => Ok(Some(0)),
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::SocketConnect { fd });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketSend {
+                fd,
+                buf_va,
+                len,
+                msg_flags,
+                dest,
+            } => {
+                let mut kbuf = vec![0u8; len];
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                }
+                // P1-2: Poll before attempting/parking; never poll AFTER parking.
+                let _ = self.poll_network();
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_sendto_for_task(
+                        fds,
+                        fd,
+                        &kbuf,
+                        msg_flags,
+                        dest,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(n) => {
+                        let _ = self.poll_network();
+                        Ok(Some(n as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketSend {
+                                fd,
+                                buf_va,
+                                len,
+                                msg_flags,
+                                dest,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketRecv {
+                fd,
+                buf_va,
+                len,
+                msg_flags,
+                src_va,
+                srclen_va,
+            } => {
+                // P2-3: Fault data buffer AND sockaddr/addrlen outputs BEFORE consuming datagram.
+                if len > 0 {
+                    ensure_user_writable_any(
+                        &mut self.frame,
+                        &mut self.procs,
+                        &mut self.frame_alloc,
+                        &mut self.file_cache,
+                        &mut self.fs,
+                        as_id,
+                        asid,
+                        buf_va,
+                        len,
+                    )?;
+                }
+                if src_va != 0 {
+                    if srclen_va == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut len_bytes = [0u8; 4];
+                    {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        copy_from_user_chunked(
+                            &mut latch,
+                            asid,
+                            srclen_va,
+                            &mut len_bytes,
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                    let user_cap = i32::from_le_bytes(len_bytes);
+                    if user_cap < 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    ensure_user_writable_any(
+                        &mut self.frame,
+                        &mut self.procs,
+                        &mut self.frame_alloc,
+                        &mut self.file_cache,
+                        &mut self.fs,
+                        as_id,
+                        asid,
+                        srclen_va,
+                        4,
+                    )?;
+                    let copy_len = (user_cap as usize).min(SOCKADDR_IN_SIZE);
+                    if copy_len > 0 {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            src_va,
+                            copy_len,
+                        )?;
+                    }
+                }
+                let mut kbuf = vec![0u8; len];
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_recvfrom_for_task(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        msg_flags,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready((got, peer)) => {
+                        let copy_len = got.min(len);
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        if copy_len > 0 {
+                            copy_to_user_chunked(
+                                &mut latch,
+                                asid,
+                                buf_va,
+                                &kbuf[..copy_len],
+                                |_, _| Ok(()),
+                            )?;
+                        }
+                        if let (true, Some(p)) = (src_va != 0, peer) {
+                            write_sockaddr_to_user(&mut latch, asid, src_va, srclen_va, p)?;
+                        }
+                        Ok(Some(got as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketRecv {
+                                fd,
+                                buf_va,
+                                len,
+                                msg_flags,
+                                src_va,
+                                srclen_va,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketSendMsg {
+                fd,
+                msg_va,
+                msg_flags,
+            } => {
+                let mut raw_msg = [0u8; MSGHDR_SIZE];
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    copy_from_user_chunked(&mut latch, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
+                }
+                let hdr = MsgHdr::from_le_bytes(raw_msg);
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    validate_msg_control(&mut latch, asid, hdr.msg_control, hdr.msg_controllen)?;
+                }
+                let dest = if hdr.msg_name != 0 {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    Some(read_sockaddr_from_user(
+                        &mut latch,
+                        asid,
+                        hdr.msg_name,
+                        hdr.msg_namelen,
+                    )?)
+                } else {
+                    None
+                };
+                let iovs = {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
+                };
+                let mut payload = Vec::new();
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    for iov in &iovs {
+                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
+                        if avail == 0 {
+                            break;
+                        }
+                        let l = usize::try_from(iov.iov_len)
+                            .map_err(|_| Errno::EINVAL)?
+                            .min(avail);
+                        if l == 0 {
+                            continue;
+                        }
+                        let start = payload.len();
+                        payload.resize(start + l, 0);
+                        copy_from_user_chunked(
+                            &mut latch,
+                            asid,
+                            iov.iov_base,
+                            &mut payload[start..],
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                }
+                // P1-2: Poll before attempting/parking; never poll AFTER parking.
+                let _ = self.poll_network();
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_sendto_for_task(
+                        fds,
+                        fd,
+                        &payload,
+                        msg_flags,
+                        dest,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(n) => {
+                        let _ = self.poll_network();
+                        Ok(Some(n as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketSendMsg {
+                                fd,
+                                msg_va,
+                                msg_flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketRecvMsg {
+                fd,
+                msg_va,
+                msg_flags,
+            } => {
+                // P2-3: Fault msghdr, msg_name, and capped iovec pages BEFORE consuming datagram.
+                ensure_user_writable_any(
+                    &mut self.frame,
+                    &mut self.procs,
+                    &mut self.frame_alloc,
+                    &mut self.file_cache,
+                    &mut self.fs,
+                    as_id,
+                    asid,
+                    msg_va,
+                    MSGHDR_SIZE,
+                )?;
+                let mut raw_msg = [0u8; MSGHDR_SIZE];
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    copy_from_user_chunked(&mut latch, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
+                }
+                let mut hdr = MsgHdr::from_le_bytes(raw_msg);
+                if hdr.msg_name != 0 {
+                    let name_cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
+                    if name_cap > 0 {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            hdr.msg_name,
+                            name_cap,
+                        )?;
+                    }
+                }
+                let iovs = {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
+                };
+                // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
+                let mut total_cap = 0usize;
+                for iov in &iovs {
+                    let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
+                    if avail == 0 {
+                        break;
+                    }
+                    let l = usize::try_from(iov.iov_len)
+                        .map_err(|_| Errno::EINVAL)?
+                        .min(avail);
+                    if l > 0 {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            iov.iov_base,
+                            l,
+                        )?;
+                        total_cap = total_cap.saturating_add(l);
+                    }
+                }
+                let mut kbuf = vec![0u8; total_cap];
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_recvfrom_detailed_for_task(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        msg_flags,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(r) => {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        let mut rem = &kbuf[..r.copy_len];
+                        for iov in &iovs {
+                            if rem.is_empty() {
+                                break;
+                            }
+                            let l = usize::try_from(iov.iov_len)
+                                .map_err(|_| Errno::EINVAL)?
+                                .min(rem.len());
+                            if l > 0 {
+                                copy_to_user_chunked(
+                                    &mut latch,
+                                    asid,
+                                    iov.iov_base,
+                                    &rem[..l],
+                                    |_, _| Ok(()),
+                                )?;
+                                rem = &rem[l..];
+                            }
+                        }
+                        if let (true, Some(p)) = (hdr.msg_name != 0, r.peer) {
+                            let encoded = SockAddrIn::from_v4(p).to_bytes();
+                            let cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
+                            if cap > 0 {
+                                copy_to_user_chunked(
+                                    &mut latch,
+                                    asid,
+                                    hdr.msg_name,
+                                    &encoded[..cap],
+                                    |_, _| Ok(()),
+                                )?;
+                            }
+                            hdr.msg_namelen = SOCKADDR_IN_SIZE as u32;
+                        }
+                        hdr.msg_controllen = 0;
+                        hdr.msg_flags = if r.truncated { MSG_TRUNC as i32 } else { 0 };
+                        copy_to_user_chunked(
+                            &mut latch,
+                            asid,
+                            msg_va,
+                            &hdr.to_le_bytes(),
+                            |_, _| Ok(()),
+                        )?;
+                        Ok(Some(r.ret_len as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketRecvMsg {
+                                fd,
+                                msg_va,
+                                msg_flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketReadV { fd, iov_va, iovcnt } => {
+                let iovs = {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
+                };
+                let mut total_cap = 0usize;
+                for iov in &iovs {
+                    let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
+                    if avail == 0 {
+                        break;
+                    }
+                    let l = usize::try_from(iov.iov_len)
+                        .map_err(|_| Errno::EINVAL)?
+                        .min(avail);
+                    if l > 0 {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            iov.iov_base,
+                            l,
+                        )?;
+                        total_cap = total_cap.saturating_add(l);
+                    }
+                }
+                if total_cap == 0 {
+                    return Ok(Some(0));
+                }
+                let mut kbuf = vec![0u8; total_cap];
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_recvfrom_detailed_for_task(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        0,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(r) => {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        let mut rem = &kbuf[..r.copy_len];
+                        for iov in &iovs {
+                            if rem.is_empty() {
+                                break;
+                            }
+                            let l = usize::try_from(iov.iov_len)
+                                .map_err(|_| Errno::EINVAL)?
+                                .min(rem.len());
+                            if l > 0 {
+                                copy_to_user_chunked(
+                                    &mut latch,
+                                    asid,
+                                    iov.iov_base,
+                                    &rem[..l],
+                                    |_, _| Ok(()),
+                                )?;
+                                rem = &rem[l..];
+                            }
+                        }
+                        Ok(Some(r.copy_len as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::SocketReadV { fd, iov_va, iovcnt });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::SocketWriteV { fd, iov_va, iovcnt } => {
+                let iovs = {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
+                };
+                let mut payload = Vec::new();
+                {
+                    let mut latch = EventLatchingFrame {
+                        inner: &mut self.frame,
+                        deferred_events: &mut self.deferred_events,
+                    };
+                    for iov in &iovs {
+                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
+                        if avail == 0 {
+                            break;
+                        }
+                        let l = usize::try_from(iov.iov_len)
+                            .map_err(|_| Errno::EINVAL)?
+                            .min(avail);
+                        if l == 0 {
+                            continue;
+                        }
+                        let start = payload.len();
+                        payload.resize(start + l, 0);
+                        copy_from_user_chunked(
+                            &mut latch,
+                            asid,
+                            iov.iov_base,
+                            &mut payload[start..],
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                }
+                if payload.is_empty() {
+                    return Ok(Some(0));
+                }
+                // P1-2: Poll before attempting/parking; never poll AFTER parking.
+                let _ = self.poll_network();
+                let res = {
+                    let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_sendto_for_task(
+                        fds,
+                        fd,
+                        &payload,
+                        0,
+                        None,
+                        Some(&mut self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(n) => {
+                        let _ = self.poll_network();
+                        Ok(Some(n as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::SocketWriteV { fd, iov_va, iovcnt });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
         }
     }
 
@@ -1686,6 +2578,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let mut src = CombinedEpollSource {
                 pipes: &mut self.pipes,
                 eventfds: &mut self.eventfds,
+                sockets: self.sockets.as_mut(),
             };
             self.epolls.epoll_pwait(
                 &mut self.frame,
@@ -1743,6 +2636,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let mut src = CombinedEpollSource {
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
+                    sockets: self.sockets.as_mut(),
                 };
                 let reblock = self.epolls.epoll_pwait(
                     &mut self.frame,
@@ -1845,6 +2739,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
             epolls: &mut self.epolls,
+            sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
         };
         let exit_outcome = if is_group {
@@ -1936,6 +2831,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
             epolls: &mut self.epolls,
+            sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
         };
         let outcome = self.procs.terminate_by_signal(
@@ -1965,6 +2861,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
             epolls: &mut self.epolls,
+            sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
         };
         deliver_pending_signal(
@@ -2002,6 +2899,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
                     epolls: &mut self.epolls,
+                    sockets: self.sockets.as_mut(),
+                    net_poll_deadline_ns: &mut self.net_poll_deadline_ns,
                     futexes: &mut self.futexes,
                     rseqs: &mut self.rseqs,
                     misc: &mut self.misc,
@@ -2064,6 +2963,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         } else if let Some(events) = captured_events.get() {
             if events.contains(EventMask::SNAP_DOORBELL) {
                 self.deferred_events.insert(EventMask::SNAP_DOORBELL);
+            }
+            if events.contains(EventMask::VIRTIO_NET) {
+                self.deferred_events.insert(EventMask::VIRTIO_NET);
             }
             let disposition = self.sched.handle_events(&mut self.frame, task, events);
             (
@@ -2333,6 +3235,7 @@ struct KernelOfdHook<'a> {
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
     epolls: &'a mut EpollTable,
+    sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     sched: &'a mut Scheduler,
 }
 
@@ -2342,6 +3245,10 @@ impl OfdRefHook for KernelOfdHook<'_> {
             OfdKind::Pipe(_) => self.pipes.retain_ofd(ofd),
             OfdKind::EventFd(_) => self.eventfds.retain_ofd(ofd),
             OfdKind::Epoll(_) => self.epolls.retain_ofd(ofd),
+            OfdKind::Socket(_) => {
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                sockets.retain_ofd(ofd)
+            }
             OfdKind::Custom(_) => self.pseudo_fs.retain_ofd(ofd),
             OfdKind::Stdin
             | OfdKind::Stdout
@@ -2366,8 +3273,15 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.release_ofd(ofd, &mut src);
+            }
+            OfdKind::Socket(_) => {
+                if let Some(sockets) = self.sockets.as_deref_mut() {
+                    sockets.release_ofd_with_hook(ofd, Some(self.sched), self.epolls);
+                    let _ = self.epolls.flush_wakeups(self.sched);
+                }
             }
             OfdKind::Custom(_) => self.pseudo_fs.release_ofd(ofd),
             OfdKind::Stdin
@@ -2384,17 +3298,25 @@ impl OfdRefHook for KernelOfdHook<'_> {
 struct CombinedEpollSource<'a> {
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
+    sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
 }
 
 impl EpollSource for CombinedEpollSource<'_> {
     fn owns_kind(&self, kind: OfdKind) -> bool {
         matches!(kind, OfdKind::Pipe(_) | OfdKind::EventFd(_))
+            || (matches!(kind, OfdKind::Socket(_))
+                && self.sockets.as_ref().is_some_and(|s| s.owns_kind(kind)))
     }
 
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.readiness_for_fd(fds, fd),
             OfdKind::EventFd(_) => self.eventfds.readiness_for_fd(fds, fd),
+            OfdKind::Socket(_) => self
+                .sockets
+                .as_ref()
+                .ok_or(Errno::ENODEV)?
+                .readiness_for_fd(fds, fd),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -2409,6 +3331,11 @@ impl EpollSource for CombinedEpollSource<'_> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.attach_watcher(fds, fd, watcher_id, interest),
             OfdKind::EventFd(_) => self.eventfds.attach_watcher(fds, fd, watcher_id, interest),
+            OfdKind::Socket(_) => self
+                .sockets
+                .as_deref_mut()
+                .ok_or(Errno::ENODEV)?
+                .attach_watcher(fds, fd, watcher_id, interest),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -2422,6 +3349,11 @@ impl EpollSource for CombinedEpollSource<'_> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.detach_watcher(fds, fd, watcher_id),
             OfdKind::EventFd(_) => self.eventfds.detach_watcher(fds, fd, watcher_id),
+            OfdKind::Socket(_) => self
+                .sockets
+                .as_deref_mut()
+                .ok_or(Errno::ENODEV)?
+                .detach_watcher(fds, fd, watcher_id),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -2429,7 +3361,112 @@ impl EpollSource for CombinedEpollSource<'_> {
     fn detach_watcher_by_queue(&mut self, queue_id: WaitQueueId, watcher_id: WatcherId) -> bool {
         self.pipes.detach_watcher_by_queue(queue_id, watcher_id)
             || self.eventfds.detach_watcher_by_queue(queue_id, watcher_id)
+            || self
+                .sockets
+                .as_deref_mut()
+                .is_some_and(|s| s.detach_watcher_by_queue(queue_id, watcher_id))
     }
+}
+
+/// Reads a validated Linux `struct sockaddr_in` from user memory.
+fn read_sockaddr_from_user<F: VerifiedFrame>(
+    frame: &mut F,
+    asid: u16,
+    addr_va: u64,
+    addrlen: u32,
+) -> Result<net_core::SocketAddrV4, Errno> {
+    if addr_va == 0 {
+        return Err(Errno::EFAULT);
+    }
+    if (addrlen as usize) < SOCKADDR_IN_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_IN_SIZE];
+    copy_from_user_chunked(frame, asid, addr_va, &mut raw, |_, _| Ok(()))?;
+    SockAddrIn::from_bytes(&raw)?.to_v4()
+}
+
+/// Writes a Linux `struct sockaddr_in` and its true length (`16`) to user memory.
+fn write_sockaddr_to_user<F: VerifiedFrame>(
+    frame: &mut F,
+    asid: u16,
+    addr_va: u64,
+    addrlen_va: u64,
+    addr: net_core::SocketAddrV4,
+) -> Result<(), Errno> {
+    if addr_va == 0 {
+        return Ok(());
+    }
+    if addrlen_va == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let mut len_bytes = [0u8; 4];
+    copy_from_user_chunked(frame, asid, addrlen_va, &mut len_bytes, |_, _| Ok(()))?;
+    let user_cap = i32::from_le_bytes(len_bytes);
+    if user_cap < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let encoded = SockAddrIn::from_v4(addr).to_bytes();
+    let copy_len = (user_cap as usize).min(SOCKADDR_IN_SIZE);
+    if copy_len > 0 {
+        copy_to_user_chunked(frame, asid, addr_va, &encoded[..copy_len], |_, _| Ok(()))?;
+    }
+    let full_len = (SOCKADDR_IN_SIZE as u32).to_le_bytes();
+    copy_to_user_chunked(frame, asid, addrlen_va, &full_len, |_, _| Ok(()))?;
+    Ok(())
+}
+
+/// Reads an array of `struct iovec` entries for `sendmsg`/`recvmsg`.
+fn read_msg_iovecs<F: VerifiedFrame>(
+    frame: &mut F,
+    asid: u16,
+    iov_va: u64,
+    iovcnt: u64,
+) -> Result<Vec<IoVec>, Errno> {
+    let count = usize::try_from(iovcnt).map_err(|_| Errno::EINVAL)?;
+    if count > MAX_MSG_IOV {
+        return Err(Errno::EINVAL);
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut raw = [0u8; 16];
+        let ptr = iov_va.checked_add((i as u64) * 16).ok_or(Errno::EFAULT)?;
+        copy_from_user_chunked(frame, asid, ptr, &mut raw, |_, _| Ok(()))?;
+        let iov_base = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let iov_len = u64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        out.push(IoVec { iov_base, iov_len });
+    }
+    Ok(out)
+}
+
+/// Validates `msghdr.msg_control` readability when `msg_controllen > 0` (`EFAULT` on bad
+/// pointer, `EINVAL` on oversized control buffer).
+fn validate_msg_control<F: VerifiedFrame>(
+    frame: &mut F,
+    asid: u16,
+    ctrl_va: u64,
+    ctrl_len: u64,
+) -> Result<(), Errno> {
+    if ctrl_len == 0 {
+        return Ok(());
+    }
+    let len = usize::try_from(ctrl_len).map_err(|_| Errno::EINVAL)?;
+    if len > MAX_SOCKET_IO_BYTES {
+        return Err(Errno::EINVAL);
+    }
+    if ctrl_va == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let mut scratch = vec![0u8; len];
+    copy_from_user_chunked(frame, asid, ctrl_va, &mut scratch, |_, _| Ok(()))?;
+    Ok(())
 }
 
 /// Faults in every page of `[user_va, user_va + len)` for writing (handling
@@ -2507,6 +3544,8 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
     epolls: &'a mut EpollTable,
+    sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
+    net_poll_deadline_ns: &'a mut Option<u64>,
     futexes: &'a mut FutexTable,
     rseqs: &'a mut RseqTable,
     misc: &'a mut MiscProcessState,
@@ -2656,6 +3695,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             pipes: self.pipes,
             eventfds: self.eventfds,
             epolls: self.epolls,
+            sockets: self.sockets.as_deref_mut(),
             sched: self.sched,
         };
         hook.release_ofd(ofd);
@@ -2748,6 +3788,62 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Err(Errno::E2BIG)
     }
 
+    fn poll_net<F: VerifiedFrame>(&mut self, frame: &mut F) {
+        let now_ns = frame.monotonic_ns();
+        let outcome = if let Some(sockets) = self.sockets.as_deref_mut() {
+            let outcome = sockets.poll_and_wake(now_ns, self.sched, self.epolls);
+            let _ = self.epolls.flush_wakeups(self.sched);
+            let dl = if sockets.has_active_sockets() {
+                outcome
+                    .next_poll_delay_ns
+                    .map(|d| now_ns.saturating_add(d.max(MIN_NET_POLL_DELAY_NS)))
+            } else {
+                None
+            };
+            *self.net_poll_deadline_ns = dl;
+            self.sched.set_extra_timer_deadline(dl);
+            Some(outcome)
+        } else {
+            None
+        };
+        if let Some(o) = outcome {
+            if o.rx_notify || o.tx_notify {
+                frame.dma_notify(EventMask::VIRTIO_NET.bits());
+            }
+        }
+    }
+
+    /// Validates and faults both `*addrlen_va` (4 B) and `addr_va` (`min(*addrlen_va, 16)` B)
+    /// for writing BEFORE accepting a connection or consuming a datagram (`P2-3`).
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_sockaddr_out<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        addr_va: u64,
+        addrlen_va: u64,
+    ) -> Result<(), Errno> {
+        if addr_va == 0 {
+            return Ok(());
+        }
+        if addrlen_va == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut len_bytes = [0u8; 4];
+        copy_from_user_chunked(frame, asid, addrlen_va, &mut len_bytes, |_, _| Ok(()))?;
+        let user_cap = i32::from_le_bytes(len_bytes);
+        if user_cap < 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.ensure_writable(frame, as_id, asid, addrlen_va, 4)?;
+        let copy_len = (user_cap as usize).min(SOCKADDR_IN_SIZE);
+        if copy_len > 0 {
+            self.ensure_writable(frame, as_id, asid, addr_va, copy_len)?;
+        }
+        Ok(())
+    }
+
     fn close_fd_dispatch(&mut self, fd_id: FdTableId, fd: i32) -> Result<u64, Errno> {
         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
         let kind = fds.get(fd)?.kind;
@@ -2768,8 +3864,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.close_fd(fds, fd, &mut src)?;
+            }
+            OfdKind::Socket(_) => {
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                sockets.close_fd_with_hook(fds, fd, Some(self.sched), self.epolls)?;
+                let _ = self.epolls.flush_wakeups(self.sched);
             }
             OfdKind::Custom(_) => {
                 let _ = self.pseudo_fs.try_close_fd(fds, fd)?;
@@ -3062,6 +4164,54 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             EntropyIoOutcome::WouldBlock => return Err(Errno::EAGAIN),
                         }
                     }
+                    OfdKind::Socket(_) => {
+                        let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                        if chunk == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
+                        self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
+                        let mut kbuf = vec![0u8; chunk];
+                        let res = {
+                            let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            sockets.sys_recvfrom_for_task(
+                                fds,
+                                fd,
+                                &mut kbuf,
+                                0,
+                                Some(self.sched),
+                            )?
+                        };
+                        match res {
+                            SocketOpOutcome::Ready((got, _)) => {
+                                if got > 0 {
+                                    copy_to_user_chunked(
+                                        frame,
+                                        asid,
+                                        buf_va,
+                                        &kbuf[..got.min(chunk)],
+                                        |_, _| Ok(()),
+                                    )?;
+                                }
+                                got as u64
+                            }
+                            SocketOpOutcome::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::SocketRecv {
+                                        fd,
+                                        buf_va,
+                                        len: chunk,
+                                        msg_flags: 0,
+                                        src_va: 0,
+                                        srclen_va: 0,
+                                    },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
+                    }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
                         return Err(Errno::EBADF)
@@ -3138,6 +4288,45 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         self.pseudo_fs
                             .try_write_fd(fds, fd, buf_va, len)?
                             .ok_or(Errno::EBADF)?
+                    }
+                    OfdKind::Socket(_) => {
+                        let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                        let mut kbuf = vec![0u8; chunk];
+                        copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                        // P1-2: Poll BEFORE attempting/parking; never poll after parking.
+                        self.poll_net(frame);
+                        let res = {
+                            let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            sockets.sys_sendto_for_task(
+                                fds,
+                                fd,
+                                &kbuf,
+                                0,
+                                None,
+                                Some(self.sched),
+                            )?
+                        };
+                        match res {
+                            SocketOpOutcome::Ready(written) => {
+                                self.poll_net(frame);
+                                written as u64
+                            }
+                            SocketOpOutcome::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::SocketSend {
+                                        fd,
+                                        buf_va,
+                                        len: chunk,
+                                        msg_flags: 0,
+                                        dest: None,
+                                    },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin | OfdKind::Epoll(_) => return Err(Errno::EBADF),
@@ -3293,6 +4482,71 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                         total
                     }
+                    OfdKind::Socket(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
+                        let mut total_cap = 0usize;
+                        for iov in &iovs {
+                            let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
+                            if avail == 0 {
+                                break;
+                            }
+                            let l = usize::try_from(iov.iov_len)
+                                .map_err(|_| Errno::EINVAL)?
+                                .min(avail);
+                            if l > 0 {
+                                self.ensure_writable(frame, as_id, asid, iov.iov_base, l)?;
+                                total_cap = total_cap.saturating_add(l);
+                            }
+                        }
+                        if total_cap == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
+                        let mut kbuf = vec![0u8; total_cap];
+                        let res = {
+                            let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            sockets.sys_recvfrom_detailed_for_task(
+                                fds,
+                                fd,
+                                &mut kbuf,
+                                0,
+                                Some(self.sched),
+                            )?
+                        };
+                        match res {
+                            SocketOpOutcome::Ready(r) => {
+                                let mut rem = &kbuf[..r.copy_len];
+                                for iov in &iovs {
+                                    if rem.is_empty() {
+                                        break;
+                                    }
+                                    let l = usize::try_from(iov.iov_len)
+                                        .map_err(|_| Errno::EINVAL)?
+                                        .min(rem.len());
+                                    if l > 0 {
+                                        copy_to_user_chunked(
+                                            frame,
+                                            asid,
+                                            iov.iov_base,
+                                            &rem[..l],
+                                            |_, _| Ok(()),
+                                        )?;
+                                        rem = &rem[l..];
+                                    }
+                                }
+                                r.copy_len as u64
+                            }
+                            SocketOpOutcome::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::SocketReadV { fd, iov_va, iovcnt },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
+                    }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
                         return Err(Errno::EBADF)
@@ -3383,6 +4637,62 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             total = total.saturating_add(written);
                         }
                         total
+                    }
+                    OfdKind::Socket(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let mut payload = Vec::new();
+                        for iov in &iovs {
+                            let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
+                            if avail == 0 {
+                                break;
+                            }
+                            let l = usize::try_from(iov.iov_len)
+                                .map_err(|_| Errno::EINVAL)?
+                                .min(avail);
+                            if l == 0 {
+                                continue;
+                            }
+                            let start = payload.len();
+                            payload.resize(start + l, 0);
+                            copy_from_user_chunked(
+                                frame,
+                                asid,
+                                iov.iov_base,
+                                &mut payload[start..],
+                                |_, _| Ok(()),
+                            )?;
+                        }
+                        if payload.is_empty() {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
+                        // P1-2: Poll BEFORE attempting/parking; never poll after parking.
+                        self.poll_net(frame);
+                        let res = {
+                            let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            sockets.sys_sendto_for_task(
+                                fds,
+                                fd,
+                                &payload,
+                                0,
+                                None,
+                                Some(self.sched),
+                            )?
+                        };
+                        match res {
+                            SocketOpOutcome::Ready(written) => {
+                                self.poll_net(frame);
+                                written as u64
+                            }
+                            SocketOpOutcome::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::SocketWriteV { fd, iov_va, iovcnt },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin | OfdKind::Epoll(_) => return Err(Errno::EBADF),
@@ -3570,6 +4880,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         self.pseudo_fs
                             .try_fstat_fd(frame, asid, fds, fd, stat_va, &snap)?
                             .ok_or(Errno::EBADF)?
+                    }
+                    OfdKind::Socket(obj_id) => {
+                        let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
+                        // st_ino at offset 8, st_nlink at offset 16, st_mode at offset 24.
+                        st[8..16].copy_from_slice(&obj_id.get().to_le_bytes());
+                        st[16..24].copy_from_slice(&1u64.to_le_bytes());
+                        st[24..28].copy_from_slice(&(0o140_777u32).to_le_bytes());
+                        self.ensure_writable(
+                            frame,
+                            as_id,
+                            asid,
+                            stat_va,
+                            crate::file_syscalls::STAT_SIZE_BYTES,
+                        )?;
+                        copy_to_user_chunked(frame, asid, stat_va, &st, |_, _| Ok(()))?;
+                        0
                     }
                     _ => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -3896,6 +5222,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    sockets: self.sockets.as_deref_mut(),
                 };
                 self.epolls.epoll_ctl(
                     fds,
@@ -3927,6 +5254,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let mut src = CombinedEpollSource {
                         pipes: self.pipes,
                         eventfds: self.eventfds,
+                        sockets: self.sockets.as_deref_mut(),
                     };
                     self.epolls.epoll_pwait(
                         frame,
@@ -4064,6 +5392,515 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(new_brk))
             }
 
+            // --- Networking: sockets (`LX15`) ---
+            SYS_SOCKET => {
+                let domain = args.args[0] as i32;
+                let sock_type = args.args[1] as i32;
+                let protocol = args.args[2] as i32;
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                let fd = sockets.sys_socket(fds, domain, sock_type, protocol)?;
+                Ok(SyscallOutcome::Return(fd as u64))
+            }
+            SYS_BIND => {
+                let fd = args.args[0] as i32;
+                let addr_va = args.args[1];
+                let addrlen = args.args[2] as u32;
+                let addr = read_sockaddr_from_user(frame, asid, addr_va, addrlen)?;
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                sockets.sys_bind(fds, fd, addr)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_LISTEN => {
+                let fd = args.args[0] as i32;
+                let backlog = args.args[1] as i32;
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                sockets.sys_listen(fds, fd, backlog)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_CONNECT => {
+                let fd = args.args[0] as i32;
+                let addr_va = args.args[1];
+                let addrlen = args.args[2] as u32;
+                let addr = read_sockaddr_from_user(frame, asid, addr_va, addrlen)?;
+                // P1-2: Poll BEFORE attempting/parking; never poll after parking so a wakeup
+                // from the trailing poll cannot be overwritten by the stale Blocked task clone.
+                self.poll_net(frame);
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_connect_for_task(fds, fd, addr, Some(self.sched))?
+                };
+                match res {
+                    SocketOpOutcome::Ready(()) => {
+                        self.poll_net(frame);
+                        Ok(SyscallOutcome::Return(0))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::SocketConnect { fd });
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_ACCEPT | SYS_ACCEPT4 => {
+                let fd = args.args[0] as i32;
+                let addr_va = args.args[1];
+                let addrlen_va = args.args[2];
+                let flags = if args.nr == SYS_ACCEPT4 {
+                    args.args[3] as u32
+                } else {
+                    0
+                };
+                // P2-3: Fault both *addrlen_va and addr_va BEFORE dequeuing a connection.
+                self.preflight_sockaddr_out(frame, as_id, asid, addr_va, addrlen_va)?;
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_accept4_for_task(fds, fd, flags, Some(self.sched))?
+                };
+                match res {
+                    SocketOpOutcome::Ready((new_fd, peer)) => {
+                        if addr_va != 0 {
+                            if let Err(e) =
+                                write_sockaddr_to_user(frame, asid, addr_va, addrlen_va, peer)
+                            {
+                                if let (Some(sockets), Some((fds, _))) =
+                                    (self.sockets.as_deref_mut(), self.procs.fd_table_mut(fd_id))
+                                {
+                                    let _ = sockets.close_fd_with_hook(
+                                        fds,
+                                        new_fd,
+                                        Some(self.sched),
+                                        self.epolls,
+                                    );
+                                    let _ = self.epolls.flush_wakeups(self.sched);
+                                }
+                                return Err(e);
+                            }
+                        }
+                        Ok(SyscallOutcome::Return(new_fd as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketAccept {
+                                fd,
+                                addr_va,
+                                addrlen_va,
+                                flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_SENDTO => {
+                let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let msg_flags = args.args[3] as u32;
+                if (msg_flags & !MSG_VALID_SEND_MASK) != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let dest_va = args.args[4];
+                let dest_len = args.args[5] as u32;
+                let dest = if dest_va != 0 {
+                    Some(read_sockaddr_from_user(frame, asid, dest_va, dest_len)?)
+                } else {
+                    None
+                };
+                let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                let mut kbuf = vec![0u8; chunk];
+                if chunk > 0 {
+                    copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
+                }
+                // P1-2: Poll BEFORE attempting/parking so an ACK already in the ring wakes space
+                // without risking a lost wakeup on a trailing poll.
+                self.poll_net(frame);
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_sendto_for_task(
+                        fds,
+                        fd,
+                        &kbuf,
+                        msg_flags,
+                        dest,
+                        Some(self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(n) => {
+                        self.poll_net(frame);
+                        Ok(SyscallOutcome::Return(n as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketSend {
+                                fd,
+                                buf_va,
+                                len: chunk,
+                                msg_flags,
+                                dest,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_RECVFROM => {
+                let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let msg_flags = args.args[3] as u32;
+                if (msg_flags & !MSG_VALID_RECV_MASK) != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let src_va = args.args[4];
+                let srclen_va = args.args[5];
+                let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                // P2-3: Fault data buffer AND sockaddr/addrlen outputs BEFORE consuming datagram.
+                if chunk > 0 {
+                    self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
+                }
+                self.preflight_sockaddr_out(frame, as_id, asid, src_va, srclen_va)?;
+                let mut kbuf = vec![0u8; chunk];
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_recvfrom_for_task(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        msg_flags,
+                        Some(self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready((got, peer)) => {
+                        let copy_len = got.min(chunk);
+                        if copy_len > 0 {
+                            copy_to_user_chunked(
+                                frame,
+                                asid,
+                                buf_va,
+                                &kbuf[..copy_len],
+                                |_, _| Ok(()),
+                            )?;
+                        }
+                        if let (true, Some(p)) = (src_va != 0, peer) {
+                            write_sockaddr_to_user(frame, asid, src_va, srclen_va, p)?;
+                        }
+                        Ok(SyscallOutcome::Return(got as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketRecv {
+                                fd,
+                                buf_va,
+                                len: chunk,
+                                msg_flags,
+                                src_va,
+                                srclen_va,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_SENDMSG => {
+                let fd = args.args[0] as i32;
+                let msg_va = args.args[1];
+                let msg_flags = args.args[2] as u32;
+                if (msg_flags & !MSG_VALID_SEND_MASK) != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if msg_va == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let mut raw_msg = [0u8; MSGHDR_SIZE];
+                copy_from_user_chunked(frame, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
+                let hdr = MsgHdr::from_le_bytes(raw_msg);
+                validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
+                let dest = if hdr.msg_name != 0 {
+                    Some(read_sockaddr_from_user(
+                        frame,
+                        asid,
+                        hdr.msg_name,
+                        hdr.msg_namelen,
+                    )?)
+                } else {
+                    None
+                };
+                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                let mut payload = Vec::new();
+                for iov in &iovs {
+                    let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
+                    if avail == 0 {
+                        break;
+                    }
+                    let l = usize::try_from(iov.iov_len)
+                        .map_err(|_| Errno::EINVAL)?
+                        .min(avail);
+                    if l == 0 {
+                        continue;
+                    }
+                    let start = payload.len();
+                    payload.resize(start + l, 0);
+                    copy_from_user_chunked(
+                        frame,
+                        asid,
+                        iov.iov_base,
+                        &mut payload[start..],
+                        |_, _| Ok(()),
+                    )?;
+                }
+                // P1-2: Poll BEFORE attempting/parking; never poll after parking.
+                self.poll_net(frame);
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_sendto_for_task(
+                        fds,
+                        fd,
+                        &payload,
+                        msg_flags,
+                        dest,
+                        Some(self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(n) => {
+                        self.poll_net(frame);
+                        Ok(SyscallOutcome::Return(n as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketSendMsg {
+                                fd,
+                                msg_va,
+                                msg_flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_RECVMSG => {
+                let fd = args.args[0] as i32;
+                let msg_va = args.args[1];
+                let msg_flags = args.args[2] as u32;
+                if (msg_flags & !MSG_VALID_RECV_MASK) != 0 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                if msg_va == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                // P2-3: Fault msghdr, msg_name, and capped iovec pages BEFORE consuming datagram.
+                self.ensure_writable(frame, as_id, asid, msg_va, MSGHDR_SIZE)?;
+                let mut raw_msg = [0u8; MSGHDR_SIZE];
+                copy_from_user_chunked(frame, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
+                let mut hdr = MsgHdr::from_le_bytes(raw_msg);
+                if hdr.msg_name != 0 {
+                    let name_cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
+                    if name_cap > 0 {
+                        self.ensure_writable(frame, as_id, asid, hdr.msg_name, name_cap)?;
+                    }
+                }
+                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
+                let mut total_cap = 0usize;
+                for iov in &iovs {
+                    let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
+                    if avail == 0 {
+                        break;
+                    }
+                    let l = usize::try_from(iov.iov_len)
+                        .map_err(|_| Errno::EINVAL)?
+                        .min(avail);
+                    if l > 0 {
+                        self.ensure_writable(frame, as_id, asid, iov.iov_base, l)?;
+                        total_cap = total_cap.saturating_add(l);
+                    }
+                }
+                let mut kbuf = vec![0u8; total_cap];
+                let res = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_recvfrom_detailed_for_task(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        msg_flags,
+                        Some(self.sched),
+                    )?
+                };
+                match res {
+                    SocketOpOutcome::Ready(r) => {
+                        let mut rem = &kbuf[..r.copy_len];
+                        for iov in &iovs {
+                            if rem.is_empty() {
+                                break;
+                            }
+                            let l = usize::try_from(iov.iov_len)
+                                .map_err(|_| Errno::EINVAL)?
+                                .min(rem.len());
+                            if l > 0 {
+                                copy_to_user_chunked(
+                                    frame,
+                                    asid,
+                                    iov.iov_base,
+                                    &rem[..l],
+                                    |_, _| Ok(()),
+                                )?;
+                                rem = &rem[l..];
+                            }
+                        }
+                        if let (true, Some(p)) = (hdr.msg_name != 0, r.peer) {
+                            let encoded = SockAddrIn::from_v4(p).to_bytes();
+                            let cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
+                            if cap > 0 {
+                                copy_to_user_chunked(
+                                    frame,
+                                    asid,
+                                    hdr.msg_name,
+                                    &encoded[..cap],
+                                    |_, _| Ok(()),
+                                )?;
+                            }
+                            hdr.msg_namelen = SOCKADDR_IN_SIZE as u32;
+                        }
+                        hdr.msg_controllen = 0;
+                        hdr.msg_flags = if r.truncated { MSG_TRUNC as i32 } else { 0 };
+                        copy_to_user_chunked(frame, asid, msg_va, &hdr.to_le_bytes(), |_, _| {
+                            Ok(())
+                        })?;
+                        Ok(SyscallOutcome::Return(r.ret_len as u64))
+                    }
+                    SocketOpOutcome::Blocked => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::SocketRecvMsg {
+                                fd,
+                                msg_va,
+                                msg_flags,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_SHUTDOWN => {
+                let fd = args.args[0] as i32;
+                let how = args.args[1] as i32;
+                {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    // P2-2: Wake blocked readers/writers and notify epoll watchers on shutdown.
+                    sockets.sys_shutdown_with_hook(fds, fd, how, Some(self.sched), self.epolls)?;
+                    let _ = self.epolls.flush_wakeups(self.sched);
+                }
+                self.poll_net(frame);
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_GETSOCKNAME => {
+                let fd = args.args[0] as i32;
+                let addr_va = args.args[1];
+                let addrlen_va = args.args[2];
+                if addr_va == 0 || addrlen_va == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                self.preflight_sockaddr_out(frame, as_id, asid, addr_va, addrlen_va)?;
+                let addr = {
+                    let sockets = self.sockets.as_deref().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_getsockname(fds, fd)?
+                };
+                write_sockaddr_to_user(frame, asid, addr_va, addrlen_va, addr)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_GETPEERNAME => {
+                let fd = args.args[0] as i32;
+                let addr_va = args.args[1];
+                let addrlen_va = args.args[2];
+                if addr_va == 0 || addrlen_va == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                self.preflight_sockaddr_out(frame, as_id, asid, addr_va, addrlen_va)?;
+                let addr = {
+                    let sockets = self.sockets.as_deref().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_getpeername(fds, fd)?
+                };
+                write_sockaddr_to_user(frame, asid, addr_va, addrlen_va, addr)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_SETSOCKOPT => {
+                let fd = args.args[0] as i32;
+                let level = args.args[1] as i32;
+                let optname = args.args[2] as i32;
+                let optval_va = args.args[3];
+                let optlen = args.args[4] as u32;
+                if optlen > 64 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut raw = vec![0u8; optlen as usize];
+                if optlen > 0 {
+                    if optval_va == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    copy_from_user_chunked(frame, asid, optval_va, &mut raw, |_, _| Ok(()))?;
+                }
+                let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                sockets.sys_setsockopt(fds, fd, level, optname, &raw)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_GETSOCKOPT => {
+                let fd = args.args[0] as i32;
+                let level = args.args[1] as i32;
+                let optname = args.args[2] as i32;
+                let optval_va = args.args[3];
+                let optlen_va = args.args[4];
+                if optval_va == 0 || optlen_va == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let mut len_bytes = [0u8; 4];
+                copy_from_user_chunked(frame, asid, optlen_va, &mut len_bytes, |_, _| Ok(()))?;
+                let user_cap = i32::from_le_bytes(len_bytes);
+                if user_cap < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let encoded = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_getsockopt(fds, fd, level, optname)?
+                };
+                let copy_len = (user_cap as usize).min(encoded.len());
+                if copy_len > 0 {
+                    self.ensure_writable(frame, as_id, asid, optval_va, copy_len)?;
+                    copy_to_user_chunked(frame, asid, optval_va, &encoded[..copy_len], |_, _| {
+                        Ok(())
+                    })?;
+                }
+                let out_len = (copy_len as u32).to_le_bytes();
+                self.ensure_writable(frame, as_id, asid, optlen_va, 4)?;
+                copy_to_user_chunked(frame, asid, optlen_va, &out_len, |_, _| Ok(()))?;
+                Ok(SyscallOutcome::Return(0))
+            }
+
             // --- Process lifecycle: fork / clone / clone3 / execve / wait4 ---
             SYS_FORK => {
                 let clone_args = CloneArgs::fork();
@@ -4073,6 +5910,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pipes: self.pipes,
                     eventfds: self.eventfds,
                     epolls: self.epolls,
+                    sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
@@ -4120,6 +5958,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pipes: self.pipes,
                     eventfds: self.eventfds,
                     epolls: self.epolls,
+                    sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
@@ -4154,6 +5993,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pipes: self.pipes,
                     eventfds: self.eventfds,
                     epolls: self.epolls,
+                    sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
@@ -4371,6 +6211,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pipes: self.pipes,
                     eventfds: self.eventfds,
                     epolls: self.epolls,
+                    sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
                 };
                 if let Some(exit_outcome) =
@@ -4579,6 +6420,26 @@ pub fn run_agent_kernel_with<F: VerifiedFrame, B: BlockIo, E: EntropySource>(
     entropy: E,
 ) -> Result<i32, AgentKernelError> {
     let mut kernel = AgentKernel::boot(frame, blk, config, entropy)?;
+    kernel.run()
+}
+
+/// Boots and runs an [`AgentKernel`] with an attached network socket stack.
+pub fn run_agent_kernel_with_net<
+    F: VerifiedFrame,
+    B: BlockIo,
+    E: EntropySource,
+    S: SocketPollOps + 'static,
+>(
+    frame: F,
+    blk: B,
+    config: AgentKernelConfig,
+    entropy: E,
+    net: Option<S>,
+) -> Result<i32, AgentKernelError> {
+    let mut kernel = AgentKernel::boot(frame, blk, config, entropy)?;
+    if let Some(stack) = net {
+        kernel.attach_net(stack);
+    }
     kernel.run()
 }
 

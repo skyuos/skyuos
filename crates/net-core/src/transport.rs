@@ -162,6 +162,14 @@ pub trait NetTokenTransport {
         Ok(false)
     }
 
+    /// Arms device notification events (e.g., `avail.used_event` on `virtio-net`) and re-checks
+    /// both Rx and Tx completion rings before entering `PollOrHalt`.
+    ///
+    /// Returns `true` if work is already pending and the caller must poll again instead of halting.
+    fn recheck_before_halt(&self) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
     /// Returns a snapshot of current Rx/Tx pool slot counts.
     fn slot_counts(&self) -> TransportSlotCounts;
 }
@@ -363,6 +371,15 @@ impl<D: UntypedSliceOps> NetTokenTransport for VirtioNetAdapter<D> {
         let should_notify = self.device.flush_tx_notify(&self.dma)?;
         self.pending_tx_notify = false;
         Ok(should_notify)
+    }
+
+    fn recheck_before_halt(&self) -> Result<bool, TransportError> {
+        let rx = self.recheck_rx_before_halt()?;
+        let tx = self.recheck_tx_before_halt()?;
+        Ok(
+            (self.can_transmit() && matches!(rx, HaltCheck::WorkPending { .. }))
+                || matches!(tx, HaltCheck::WorkPending { .. }),
+        )
     }
 
     fn slot_counts(&self) -> TransportSlotCounts {
