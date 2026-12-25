@@ -19,8 +19,9 @@
 //! - **Deviation status:** Using RustCrypto on `x86_64-unknown-none` and
 //!   `x25519-dalek` inside `HpkeRecipientHandle` on the host deviates from the
 //!   `KM03` plan row ("on `aws-lc-rs`") and design §4.3/§8. This split is
-//!   **pending owner sign-off**, with a follow-up task covering scalar blinding
-//!   and bare-metal crypto backend parity.
+//!   **pending owner sign-off**, tracked by follow-up task
+//!   `KM05-bare-metal-crypto-parity` covering scalar blinding and bare-metal
+//!   crypto backend parity.
 //! - Under `cfg(test)` on the host, both backends are compiled and tested
 //!   against the official RFC 9180 Appendix A.1.1 (`AES-128-GCM`) and CFRG
 //!   `AES-256-GCM` test vectors as well as cross-backend seal/open interop.

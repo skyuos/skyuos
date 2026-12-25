@@ -717,6 +717,8 @@ fn happy_path_tls_kms_release_and_io07_volume_crypto() {
         .unwrap();
     let req_abi = session.build_attestation_req().unwrap();
     assert_eq!(req_abi.protocol_tag, AttestationProtocolTag::P0KmsV1 as u32);
+    assert_eq!(KMS_TLS_EXPORTER_LABEL, b"EXPORTER-skyuos-kms-v1");
+    assert_eq!(KMS_TLS_EXPORTER_CONTEXT, b"skyuos/p0-kms/v1");
 
     let report_data = session.report_data().unwrap();
     let evidence = fx.sign_valid_evidence(report_data);
@@ -1405,6 +1407,90 @@ fn dek_lifecycle_strict_binding_single_use_and_mutant_killers() {
         fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
     assert_eq!(s_v3.unwrap_into_table(&envs_v3, &mut table), Ok(1));
     assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+    assert!(s_v3.is_nonce_used());
+
+    // Reusing the same KmsSession nonce after pending_release is consumed fails.
+    let ev_reuse = fx.sign_valid_evidence(s_v3.report_data().unwrap());
+    let g_reuse = fx.sign_grant(p0_a, vec!["tenant-a".to_string()], NOW_NS, NOW_NS + 60_000);
+    assert_eq!(
+        s_v3.build_release_request(ev_reuse, vec!["tenant-a".to_string()], Some(g_reuse)),
+        Err(KmsClientError::NonceAlreadyUsed)
+    );
+
+    // Cache eviction (evict_tenant_dek) does NOT retire key_id: same current v3 can return.
+    assert!(table.evict_tenant_dek("tenant-a"));
+    assert_eq!(table.key_id("tenant-a"), None);
+    let (mut s_reinstall_v3, envs_reinstall_v3) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(
+        s_reinstall_v3.unwrap_into_table(&envs_reinstall_v3, &mut table),
+        Ok(1)
+    );
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A_V3
+    );
+
+    // UnexpectedTenant: pending release expects tenant-a, receives envelope for tenant-b.
+    let (mut s_unexp, _) = fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    let (_, env_only_b) = fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-b".to_string()]);
+    assert_eq!(
+        s_unexp.unwrap_into_table(&env_only_b, &mut table),
+        Err(KmsClientError::UnexpectedTenant)
+    );
+
+    // Multi-tenant batch atomicity: tenant-a is valid and absent, while tenant-b
+    // fails pre-commit validation (DekKeyConflict and DekRotationRequired).
+    // Assert tenant-a is NOT committed in either case.
+    assert!(table.evict_tenant_dek("tenant-a"));
+    assert_eq!(table.tenant_count(), 1);
+    assert_eq!(table.key_id("tenant-b"), Some("dek-b-v2"));
+    fx.kms
+        .seed_dek("tenant-b", "dek-b-v2", [0xF1; DEK_LEN])
+        .unwrap();
+    let (mut s_atomic_conflict, envs_atomic_conflict) = fx.issue_and_release(
+        p0_a,
+        sid,
+        &exporter,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+    );
+    assert_eq!(
+        s_atomic_conflict.unwrap_into_table(&envs_atomic_conflict, &mut table),
+        Err(KmsClientError::DekKeyConflict)
+    );
+    assert_eq!(table.key_id("tenant-a"), None);
+    assert_eq!(table.tenant_count(), 1);
+    assert_eq!(
+        table.get_tenant_dek("tenant-b").unwrap().as_bytes(),
+        &DEK_TENANT_B
+    );
+    fx.kms
+        .seed_dek("tenant-b", "dek-b-v3", [0xF2; DEK_LEN])
+        .unwrap();
+    let (mut s_atomic_rot, envs_atomic_rot) = fx.issue_and_release(
+        p0_a,
+        sid,
+        &exporter,
+        vec!["tenant-a".to_string(), "tenant-b".to_string()],
+    );
+    assert_eq!(
+        s_atomic_rot.unwrap_into_table(&envs_atomic_rot, &mut table),
+        Err(KmsClientError::DekRotationRequired)
+    );
+    assert_eq!(table.key_id("tenant-a"), None);
+    assert_eq!(table.tenant_count(), 1);
+    assert_eq!(table.key_id("tenant-b"), Some("dek-b-v2"));
+    // Restore tenant-a and original tenant-b DEK for remaining assertions.
+    fx.kms
+        .seed_dek("tenant-b", "dek-b-v2", DEK_TENANT_B)
+        .unwrap();
+    let (mut s_restore_a, envs_restore_a) =
+        fx.issue_and_release(p0_a, sid, &exporter, vec!["tenant-a".to_string()]);
+    assert_eq!(
+        s_restore_a.unwrap_into_table(&envs_restore_a, &mut table),
+        Ok(1)
+    );
 
     // 7. Strict bind_volume: idempotent same-tenant, rejects cross-tenant until unbound.
     table.bind_volume(55, "tenant-a").unwrap();

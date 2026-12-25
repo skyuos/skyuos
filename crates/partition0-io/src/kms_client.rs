@@ -67,6 +67,8 @@ pub enum KmsClientError {
     ReportDataMismatch,
     /// A release request is already pending on this session.
     ReleaseAlreadyPending,
+    /// This session's challenge nonce was already used for a built release request.
+    NonceAlreadyUsed,
     /// No unconsumed pending release exists on this session.
     NoPendingRelease,
     /// A DEK was all-zero (degenerate key material).
@@ -85,11 +87,13 @@ pub enum KmsClientError {
     /// Same `(tenant_id, key_id)` presented different DEK bytes than installed.
     DekKeyConflict,
     /// A different `key_id` was supplied to [`KmsSession::unwrap_into_table`]
-    /// without calling [`KmsSession::rotate_into_table`] or
+    /// without calling [`KmsSession::rotate_into_table`],
+    /// [`TenantDekTable::evict_tenant_dek`], or
     /// [`TenantDekTable::remove_tenant_dek`].
     DekRotationRequired,
-    /// Attempted to install or rotate back to a retired (previously rotated out
-    /// or removed) `key_id` for the tenant.
+    /// Attempted to install or rotate back to a `key_id` retired in memory
+    /// (previously rotated out or destroyed via
+    /// [`TenantDekTable::remove_tenant_dek`]).
     DekRollbackRejected,
     /// `volume_id` is already bound to a different tenant; call
     /// [`TenantDekTable::unbind_volume`] first.
@@ -115,6 +119,9 @@ impl fmt::Display for KmsClientError {
             }
             Self::ReleaseAlreadyPending => {
                 f.write_str("KMS session already has an unconsumed pending release")
+            }
+            Self::NonceAlreadyUsed => {
+                f.write_str("KMS session nonce was already used for a release request")
             }
             Self::NoPendingRelease => f.write_str("KMS session has no pending release to unwrap"),
             Self::DegenerateKey => f.write_str("degenerate all-zero DEK rejected"),
@@ -190,10 +197,12 @@ impl fmt::Debug for StoredTenantDek {
 /// [`VolumeKeyTable`] trait.
 ///
 /// Stores unwrapped per-tenant DEKs alongside explicit `volume_id -> tenant_id`
-/// bindings and a per-tenant retired `key_id` set preventing key rollback.
-/// Calling [`Self::halt_and_zeroize`] (or dropping the table) wipes every
-/// stored DEK and latches a permanent halted state refusing all future lookups
-/// and mutations.
+/// bindings and an in-memory per-tenant retired `key_id` set. Rollback
+/// rejection covers only previously-held `key_id`s retired in memory and is
+/// lost on restart (a never-installed old envelope would still be accepted by
+/// [`KmsSession::rotate_into_table`]). Calling [`Self::halt_and_zeroize`] (or
+/// dropping the table) wipes every stored DEK and latches a permanent halted
+/// state refusing all future lookups and mutations.
 pub struct TenantDekTable {
     tenant_deks: BTreeMap<String, StoredTenantDek>,
     retired_key_ids: BTreeMap<String, BTreeSet<String>>,
@@ -272,8 +281,29 @@ impl TenantDekTable {
         self.volume_tenants.remove(&volume_id).is_some()
     }
 
-    /// Zeroizes and removes the DEK for `tenant_id`, retiring its `key_id` so
-    /// it cannot be silently reinstalled/rolled back later.
+    /// Zeroizes and evicts the cached DEK for `tenant_id` **without** retiring
+    /// its `key_id`, so a fresh valid KMS release with the tenant's current
+    /// `key_id` can reinstall it later.
+    ///
+    /// Use this for `CK11` cache eviction / idle tenant unload. For permanent
+    /// key destruction / crypto-shredding, use [`Self::remove_tenant_dek`].
+    ///
+    /// Returns `true` if a DEK was present and zeroized.
+    pub fn evict_tenant_dek(&mut self, tenant_id: &str) -> bool {
+        if let Some(mut entry) = self.tenant_deks.remove(tenant_id) {
+            entry.zeroize();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Zeroizes and destroys the DEK for `tenant_id`, retiring its `key_id` in
+    /// memory so this process rejects reinstalling that `key_id` until restart.
+    ///
+    /// Use this for `CK11` key destruction / crypto-shredding. For cache
+    /// eviction where the tenant may return with its current key, use
+    /// [`Self::evict_tenant_dek`] instead.
     ///
     /// Returns `true` if a DEK was present and zeroized.
     pub fn remove_tenant_dek(&mut self, tenant_id: &str) -> bool {
@@ -467,6 +497,7 @@ impl<'id> KmsClient<'id> {
             nonce,
             tls_exporter: Zeroizing::new(tls_exporter),
             pending_release: None,
+            nonce_used: false,
         }
     }
 
@@ -490,6 +521,7 @@ impl<'id> KmsClient<'id> {
             nonce,
             tls_exporter,
             pending_release: None,
+            nonce_used: false,
         })
     }
 }
@@ -509,6 +541,7 @@ pub struct KmsSession<'id> {
     nonce: [u8; NONCE_LEN],
     tls_exporter: Zeroizing<[u8; TLS_EXPORTER_LEN]>,
     pending_release: Option<Vec<String>>,
+    nonce_used: bool,
 }
 
 impl KmsSession<'_> {
@@ -526,6 +559,14 @@ impl KmsSession<'_> {
     #[must_use]
     pub const fn has_pending_release(&self) -> bool {
         self.pending_release.is_some()
+    }
+
+    /// Returns `true` if this session's nonce has already been used to build a
+    /// [`ReleaseDeksRequest`].
+    #[inline]
+    #[must_use]
+    pub const fn is_nonce_used(&self) -> bool {
+        self.nonce_used
     }
 
     /// Computes §8.1 `REPORT_DATA` under [`AttestationProtocolTag::P0KmsV1`].
@@ -553,7 +594,9 @@ impl KmsSession<'_> {
     ///
     /// Rejects empty/duplicate tenant lists and mismatched `evidence.report_data`
     /// locally **before** returning a request (so a bad request never spends
-    /// the KMS challenge nonce).
+    /// the KMS challenge nonce). Once a request is built, this session's nonce
+    /// is marked used and cannot be reused even after the pending release is
+    /// consumed.
     pub fn build_release_request(
         &mut self,
         evidence: AttestationEvidence,
@@ -562,6 +605,9 @@ impl KmsSession<'_> {
     ) -> Result<ReleaseDeksRequest, KmsClientError> {
         if self.pending_release.is_some() {
             return Err(KmsClientError::ReleaseAlreadyPending);
+        }
+        if self.nonce_used {
+            return Err(KmsClientError::NonceAlreadyUsed);
         }
         if requested_tenant_ids.is_empty() {
             return Err(KmsClientError::EmptyTenantRequest);
@@ -591,6 +637,7 @@ impl KmsSession<'_> {
             &requested_tenant_ids,
         );
         let pop_signature = self.identity.signing_key().sign(&transcript)?;
+        self.nonce_used = true;
         self.pending_release = Some(requested_tenant_ids.clone());
         Ok(ReleaseDeksRequest {
             evidence,
