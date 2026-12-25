@@ -34,7 +34,7 @@
 use frame_api::{EventMask, FrameError, VerifiedFrame};
 use hv_abi::{BootInfo, SnapAck};
 
-use crate::dma::OstdDmaRegion;
+use crate::dma::{OstdBlkDmaRegion, OstdDmaRegion, OstdUserDmaRegion};
 use crate::events_time::{ack_snapshot_commit, halt_until_event, VcpuStateView};
 use crate::hypercalls::{hv_dma_notify, hv_set_timer};
 use crate::layout::{FrameBootError, GpaSplit};
@@ -90,6 +90,146 @@ impl OstdFrame {
     /// Returns the validated three-way static [`GpaSplit`].
     pub const fn gpa_split(&self) -> &GpaSplit {
         &self.gpa_split
+    }
+
+    /// Consumes this [`OstdFrame`] and splits `[STATIC_DMA_ARENA]` into
+    /// byte-disjoint, non-`Copy`, non-`Clone` handles:
+    /// - [`OstdUserFrame`]: implements [`VerifiedFrame`] over
+    ///   [`OstdUserDmaRegion`] (rejecting `VIRTIO_BLK_RING`/`VIRTIO_BLK_DATA`).
+    /// - [`OstdBlkDmaRegion`]: permits ONLY `VIRTIO_BLK_RING` and `VIRTIO_BLK_DATA`.
+    /// - [`OstdBlkTransport`]: rings `hv_dma_notify` and waits via
+    ///   [`crate::events_time::halt_until_event`] (preserving `evt_masked`).
+    pub fn into_blk_split(self) -> (OstdUserFrame, OstdBlkDmaRegion, OstdBlkTransport) {
+        let (user_dma, blk_dma) = self.dma_region.into_blk_split();
+        let blk_vcpu_state = self.vcpu_state.duplicate();
+        let user_frame = OstdUserFrame {
+            boot_info: self.boot_info,
+            gpa_split: self.gpa_split,
+            user_space: self.user_space,
+            dma_region: user_dma,
+            vcpu_state: self.vcpu_state,
+        };
+        let transport = OstdBlkTransport {
+            vcpu_state: blk_vcpu_state,
+        };
+        (user_frame, blk_dma, transport)
+    }
+}
+
+/// Guest frame handle produced by [`OstdFrame::into_blk_split`] whose DMA
+/// region ([`OstdUserDmaRegion`]) is strictly byte-disjoint from
+/// `VIRTIO_BLK_RING` and `VIRTIO_BLK_DATA`.
+#[derive(Debug)]
+pub struct OstdUserFrame {
+    boot_info: BootInfo,
+    gpa_split: GpaSplit,
+    user_space: OstdUserSpace<'static>,
+    dma_region: OstdUserDmaRegion,
+    vcpu_state: VcpuStateView<'static>,
+}
+
+impl OstdUserFrame {
+    /// Returns the validated [`BootInfo`] page copied during initialization.
+    pub const fn boot_info(&self) -> &BootInfo {
+        &self.boot_info
+    }
+
+    /// Returns the validated three-way static [`GpaSplit`].
+    pub const fn gpa_split(&self) -> &GpaSplit {
+        &self.gpa_split
+    }
+}
+
+impl VerifiedFrame for OstdUserFrame {
+    type UserSpace = OstdUserSpace<'static>;
+    type DmaRegion = OstdUserDmaRegion;
+
+    fn boot_info(&self) -> &BootInfo {
+        &self.boot_info
+    }
+
+    fn user_space(&self) -> &Self::UserSpace {
+        &self.user_space
+    }
+
+    fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+        &mut self.user_space
+    }
+
+    fn dma_region(&self) -> &Self::DmaRegion {
+        &self.dma_region
+    }
+
+    fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+        &mut self.dma_region
+    }
+
+    fn take_pending_events(&mut self) -> EventMask {
+        self.vcpu_state.take_pending_events()
+    }
+
+    fn set_events_masked(&mut self, masked: bool) {
+        self.vcpu_state.set_evt_masked(masked);
+    }
+
+    fn dma_notify(&mut self, dev_queue_mask: u32) {
+        let _ = hv_dma_notify(dev_queue_mask);
+    }
+
+    fn arm_timer(&mut self, deadline_ns: u64) {
+        let _ = hv_set_timer(deadline_ns);
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        self.vcpu_state.monotonic_ns()
+    }
+
+    fn wall_clock_ns(&self) -> u64 {
+        self.vcpu_state.wall_clock_ns()
+    }
+
+    fn halt_until_event(&mut self) {
+        let _ = halt_until_event(&self.vcpu_state);
+    }
+
+    fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
+        ack_snapshot_commit(&self.dma_region, ack)
+            .map(|_| ())
+            .map_err(FrameError::from)
+    }
+}
+
+/// `virtio-blk` doorbell and lost-wakeup-free halt transport produced by
+/// [`OstdFrame::into_blk_split`].
+///
+/// Uses [`crate::events_time::halt_until_event`] rather than bare
+/// `hv_poll_or_halt` so `evt_masked` is cleared across the wait and restored
+/// on return (including on error).
+#[derive(Debug)]
+pub struct OstdBlkTransport {
+    vcpu_state: VcpuStateView<'static>,
+}
+
+impl OstdBlkTransport {
+    /// Rings the coalesced doorbell hypercall (`HvCall::DmaNotify`).
+    pub fn notify_queue(&mut self, dev_queue_mask: u32) {
+        let _ = hv_dma_notify(dev_queue_mask);
+    }
+
+    /// Waits for a completion event while clearing and restoring `evt_masked`.
+    pub fn wait_for_event(&mut self) {
+        let _ = halt_until_event(&self.vcpu_state);
+    }
+}
+
+#[cfg(feature = "agent-kernel")]
+impl virtio_guest::BlkTransport for OstdBlkTransport {
+    fn notify(&mut self, dev_queue_mask: u32) {
+        self.notify_queue(dev_queue_mask);
+    }
+
+    fn wait(&mut self) {
+        self.wait_for_event();
     }
 }
 

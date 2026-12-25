@@ -2,8 +2,10 @@
 
 #![no_std]
 
+pub mod allocator;
 pub mod boot;
 pub mod dma;
+pub mod entropy;
 pub mod events_time;
 pub mod hypercalls;
 pub mod layout;
@@ -11,8 +13,14 @@ pub mod userspace;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use boot::boot_with_entry;
-pub use boot::{boot_from_ref, init_from_boot_info, validate_boot_info, GuestEntryFn, OstdFrame};
-pub use dma::{write_snap_ack, OstdDmaRegion, G2P_HEAD_OFF, G2P_TAIL_OFF};
+pub use boot::{
+    boot_from_ref, init_from_boot_info, validate_boot_info, GuestEntryFn, OstdBlkTransport,
+    OstdFrame, OstdUserFrame,
+};
+pub use dma::{
+    write_snap_ack, OstdBlkDmaRegion, OstdDmaRegion, OstdUserDmaRegion, G2P_HEAD_OFF, G2P_TAIL_OFF,
+};
+pub use entropy::{fill_bytes_with_backend, HwRngBackend, RdseedRdrandEntropy, X86HwRngBackend};
 #[cfg(any(test, feature = "test-util"))]
 pub use events_time::VcpuStateBacking;
 pub use events_time::{

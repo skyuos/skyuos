@@ -261,7 +261,24 @@ _Pending._
 
 ## HV46
 
-_Pending._
+- Branch: `gemini/HV46-proof-p0-gate-lifecycle` (PR #132)
+- File: `verify/verus/hv_p0_gate_lifecycle.rs` (zero `Cargo.toml`/`Cargo.lock`/`crates/` edits; zero `assume`/`admit`/`external_body`/`axiom`/`#[verifier::rlimit]`).
+- Modelled production commit `a415925` (rebased onto `origin/main`):
+  - `crates/hv-abi/src/{hypercall,p0}.rs`: `HvStatus` discriminants, `P0CallNumber` discriminants, `MAX_HPA_END`, `PAGE_SIZE`, `LARGE_PAGE_SIZE`, `USER_VA_LIMIT`, `P0_CALL_BASE`, `EV_ALL_VALID`, `SNAP_CTRL_G2P_SLOTS`.
+  - `crates/cvm-hv/src/p0_gate.rs`: `check_caller_permission`/`check_p0_caller`, `dispatch_p0_call`/`dispatch_unified_hypercall`, `ActiveUserTracker::{try_enter_user_asid, exit_user_asid, mark_halted, clear_halted}`, `HaltedTrackingCpu::sti_hlt_cli` (`ClearHaltedGuard`), `WorkerDoorbellTable`, `SnapAckQueueTable`.
+  - `crates/cvm-hv/src/scheduler.rs`: lifecycle-unaware `CoreScheduler::{register, unregister, mark_runnable, mark_halted, on_lapic_timer_tick}` FIFO round-robin rotation & immediate start-on-idle selection.
+  - `crates/cvm-hv/src/elf_loader.rs`: `prot_for_kernel_page` W^X classes (`R--`/`R-X`/`RW-`).
+  - `crates/cvm-hv/src/partition_lifecycle.rs`: `handle_stop`, `handle_scrub`, `handle_load_elf`, `handle_start`, `handle_query_state`, `rollback_failed_load`, `destroy_partition_address_spaces`.
+- Key properties proved:
+  - Single-source `step_exec(s, st) -> (status, state)` coupling (`theorem_status_soundness`, `theorem_stop_bounce_busy_returns_ebusy`).
+  - Gate isolation (`0x0100..=0x0106` `HV_EPERM` for agents, non-probeable `test-console`, `HV_ENOSYS` for disabled `0x0106` and unknown `>= 0x0107`, `HV_EPERM` for P0 on agent-only calls `0..=4, 7`, direct handler rejections).
+  - Non-empty W^X supervisor-only kernel mappings on `LoadElf` confined to `slice.hpa` (`theorem_load_elf_kernel_leaves_confined_and_wx`), PCID-tagged hardware TLB shootdown (`invpcid_single_context_on_core` safe superset over same-core siblings sharing PCID), dynamic bounce-slot lifecycle (`BounceStart`/`BounceComplete`/`BounceQuarantine` with `bounce_in_flight` guard on quarantine), `HV19` kernel-ASID on-core guard, `Stop -> Start` wakeup preservation, failed-scrub `Scrubbing` fail-closed, clean rollback matching `partition_lifecycle.rs:1537-1570`, two-state scrub-before-reuse & `Running`-origin theorems, monotonic `reload_count`, boot `init_state` + `theorem_trace_preserves_wf`, and 6 witness groups (incl. start-on-idle, on-core Stop -> rotate -> Stop OK -> Scrub -> reload with non-empty executable kernel mapping, `MarkFaulted -> Stop -> Scrub`, bounce-busy Stop -> drain -> Stop OK, `Scrub` from `Loaded`, `AgentMapUserLeaf`, `InjectAgentEvent`, and clean/dirty rollback).
+- Explicit scope limits / notes for `HV19` / `IT03`:
+  - **Sole-runnable-partition Stop liveness:** Because `CoreScheduler` is lifecycle-unaware and `on_lapic_timer_tick` skips self-switch when the ready FIFO is empty (`scheduler.rs:791-801`), a sole runnable partition cannot be rotated off-core by `ScheduleRotate` alone; `Stop` moves it to `Quiescing` and returns `HV_EBUSY` until another runnable sibling runs or an out-of-band halt occurs.
+  - **PCID-tagged TLB:** `invpcid_single_context_on_core(core, asid)` flushes a safe superset on `core` including same-core siblings sharing that PCID (at most a harmless TLB miss; sibling architectural state is unchanged).
+  - **Caller identity input:** `caller_id` is a free `Step` input (hardware binding lives in `HV43`).
+  - **Unmodelled runtime details:** `validate_scheduler_core`, `ctx.validate`/`scheduler.register` failure paths in `Start`, exact invalidator error forwarding on shootdown failure (modelled as `HV_EIO`), `reload_count` `nat` vs `u64::saturating_add`, and `bin/cvm-hv.rs` wiring / volatile HPA zeroing / remote-core shootdown IPIs (deferred to `IT03`).
+- Drift check: `scripts/run-verus.sh` AST-verifies 22 used `pub const` values plus all 8 `HvStatus` and 7 `P0CallNumber` enum discriminants (37 total) against `crates/hv-abi` and `crates/cvm-hv`.
 
 ## IO08
 

@@ -24,7 +24,7 @@ use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, SnapAck, SnapCtrlRingHeader, SNAP_CTRL_G2P_RING,
-    SNAP_CTRL_G2P_SLOTS, STATIC_DMA_ARENA_SIZE,
+    SNAP_CTRL_G2P_SLOTS, STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
 };
 
 use crate::layout::GpaSplit;
@@ -151,6 +151,152 @@ impl OstdDmaRegion {
         }
         Ok(())
     }
+
+    /// Consumes this [`OstdDmaRegion`] and splits it into two non-`Copy`,
+    /// non-`Clone`, byte-disjoint arena handles:
+    /// - [`OstdUserDmaRegion`]: permits all arena ranges strictly disjoint from
+    ///   [`VIRTIO_BLK_RING`] and [`VIRTIO_BLK_DATA`] (`CONSOLE_RING`,
+    ///   `SNAP_CTRL_QUEUE`, `MMU_BATCH_STAGING`, etc.).
+    /// - [`OstdBlkDmaRegion`]: permits ONLY ranges fully contained inside
+    ///   [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`].
+    pub const fn into_blk_split(self) -> (OstdUserDmaRegion, OstdBlkDmaRegion) {
+        let base = self.base;
+        let len = self.len;
+        (
+            OstdUserDmaRegion { base, len },
+            OstdBlkDmaRegion { base, len },
+        )
+    }
+}
+
+/// Non-block subset of `[STATIC_DMA_ARENA]` produced by
+/// [`OstdDmaRegion::into_blk_split`].
+///
+/// Uses arena-absolute offsets and strictly rejects any access overlapping
+/// [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`] with [`FrameError::OutOfBounds`].
+#[derive(Debug)]
+pub struct OstdUserDmaRegion {
+    base: *mut u8,
+    len: usize,
+}
+
+impl OstdUserDmaRegion {
+    #[inline]
+    fn checked_range(&self, off: usize, len: usize) -> Result<(), FrameError> {
+        let end = off.checked_add(len).ok_or(FrameError::OutOfBounds)?;
+        if end > self.len {
+            return Err(FrameError::OutOfBounds);
+        }
+        if overlaps_blk_regions(off, end) {
+            return Err(FrameError::OutOfBounds);
+        }
+        Ok(())
+    }
+}
+
+/// `virtio-blk`-exclusive subset of `[STATIC_DMA_ARENA]` produced by
+/// [`OstdDmaRegion::into_blk_split`].
+///
+/// Uses arena-absolute offsets and strictly permits ONLY ranges fully contained
+/// within [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`].
+#[derive(Debug)]
+pub struct OstdBlkDmaRegion {
+    base: *mut u8,
+    len: usize,
+}
+
+impl OstdBlkDmaRegion {
+    #[inline]
+    fn checked_range(&self, off: usize, len: usize) -> Result<(), FrameError> {
+        let end = off.checked_add(len).ok_or(FrameError::OutOfBounds)?;
+        if end > self.len {
+            return Err(FrameError::OutOfBounds);
+        }
+        if !within_blk_regions(off, len) {
+            return Err(FrameError::OutOfBounds);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+const fn within_blk_regions(off: usize, len: usize) -> bool {
+    VIRTIO_BLK_RING.contains_range(off, len) || VIRTIO_BLK_DATA.contains_range(off, len)
+}
+
+#[inline]
+const fn overlaps_blk_regions(start: usize, end: usize) -> bool {
+    if start == end {
+        // Reject zero-length probes strictly inside either virtio-blk region.
+        let in_ring = start >= VIRTIO_BLK_RING.offset && start < VIRTIO_BLK_RING.end();
+        let in_data = start >= VIRTIO_BLK_DATA.offset && start < VIRTIO_BLK_DATA.end();
+        in_ring || in_data
+    } else {
+        let ring = start < VIRTIO_BLK_RING.end() && VIRTIO_BLK_RING.offset < end;
+        let data = start < VIRTIO_BLK_DATA.end() && VIRTIO_BLK_DATA.offset < end;
+        ring || data
+    }
+}
+
+/// Shared same-width atomic accessors for a validated `(base, off, len)`.
+///
+/// # Safety
+///
+/// Caller must ensure `base` is valid, 4-byte aligned, `[off, off + len)` is
+/// within the backing allocation, and concurrent accesses obey same-width
+/// atomic rules.
+#[inline]
+unsafe fn read_bytes_raw(base: *mut u8, off: usize, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        // SAFETY: Caller guarantees `base` is valid and `off + i < len`.
+        let ptr = unsafe { base.add(off + i) };
+        // SAFETY: Backing memory is valid for same-width relaxed atomic byte reads.
+        *slot = unsafe { AtomicU8::from_ptr(ptr) }.load(Ordering::Relaxed);
+    }
+}
+
+#[inline]
+unsafe fn write_bytes_raw(base: *mut u8, off: usize, src: &[u8]) {
+    for (i, &byte) in src.iter().enumerate() {
+        // SAFETY: Caller guarantees `base` is valid and `off + i < len`.
+        let ptr = unsafe { base.add(off + i) };
+        // SAFETY: Backing memory is valid for same-width relaxed atomic byte writes.
+        unsafe { AtomicU8::from_ptr(ptr) }.store(byte, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+unsafe fn load_u16_raw(base: *mut u8, off: usize) -> u16 {
+    // SAFETY: Caller guarantees `base` is 4-byte aligned, `off` is 2-byte aligned, and range is in bounds.
+    let ptr = unsafe { base.add(off) }.cast::<u16>();
+    // SAFETY: `ptr` is aligned and valid for same-width acquire atomic u16 loads.
+    let val = unsafe { AtomicU16::from_ptr(ptr) }.load(Ordering::Acquire);
+    u16::from_le(val)
+}
+
+#[inline]
+unsafe fn store_u16_raw(base: *mut u8, off: usize, val: u16) {
+    // SAFETY: Caller guarantees `base` is 4-byte aligned, `off` is 2-byte aligned, and range is in bounds.
+    let ptr = unsafe { base.add(off) }.cast::<u16>();
+    // SAFETY: `ptr` is aligned and valid for same-width release atomic u16 stores.
+    unsafe { AtomicU16::from_ptr(ptr) }.store(val.to_le(), Ordering::Release);
+}
+
+#[inline]
+unsafe fn load_u32_raw(base: *mut u8, off: usize) -> u32 {
+    // SAFETY: Caller guarantees `base` and `off` are 4-byte aligned and range is in bounds.
+    let ptr = unsafe { base.add(off) }.cast::<u32>();
+    // SAFETY: `ptr` is aligned and valid for same-width acquire atomic u32 loads.
+    let val = unsafe { AtomicU32::from_ptr(ptr) }.load(Ordering::Acquire);
+    u32::from_le(val)
+}
+
+#[inline]
+unsafe fn store_u32_raw(base: *mut u8, off: usize, val: u32) {
+    // SAFETY: Caller guarantees `base` and `off` are 4-byte aligned and range is in bounds.
+    let ptr = unsafe { base.add(off) }.cast::<u32>();
+    // SAFETY: `ptr` is aligned and valid for same-width release atomic u32 stores.
+    unsafe { AtomicU32::from_ptr(ptr) }.store(val.to_le(), Ordering::Release);
 }
 
 impl UntypedSliceOps for OstdDmaRegion {
@@ -160,25 +306,15 @@ impl UntypedSliceOps for OstdDmaRegion {
 
     fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
         self.checked_range(off, dst.len())?;
-        for (i, slot) in dst.iter_mut().enumerate() {
-            // SAFETY: `checked_range` guarantees `off + i < self.len`, and
-            // `from_raw_parts` guarantees backing memory is valid for atomic
-            // byte reads.
-            let ptr = unsafe { self.base.add(off + i) };
-            *slot = unsafe { AtomicU8::from_ptr(ptr) }.load(Ordering::Relaxed);
-        }
+        // SAFETY: `checked_range` guarantees `[off, off + dst.len())` is in bounds.
+        unsafe { read_bytes_raw(self.base, off, dst) };
         Ok(())
     }
 
     fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
         self.checked_range(off, src.len())?;
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: `checked_range` guarantees `off + i < self.len`, and
-            // `from_raw_parts` guarantees backing memory is valid for atomic
-            // byte writes.
-            let ptr = unsafe { self.base.add(off + i) };
-            unsafe { AtomicU8::from_ptr(ptr) }.store(byte, Ordering::Relaxed);
-        }
+        // SAFETY: `checked_range` guarantees `[off, off + src.len())` is in bounds.
+        unsafe { write_bytes_raw(self.base, off, src) };
         Ok(())
     }
 
@@ -187,11 +323,8 @@ impl UntypedSliceOps for OstdDmaRegion {
             return Err(FrameError::Unaligned);
         }
         self.checked_range(off, core::mem::size_of::<u16>())?;
-        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, and
-        // `checked_range` guarantees `[off, off + 2)` is within `self.len`.
-        let ptr = unsafe { self.base.add(off) }.cast::<u16>();
-        let val = unsafe { AtomicU16::from_ptr(ptr) }.load(Ordering::Acquire);
-        Ok(u16::from_le(val))
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, and range is in bounds.
+        Ok(unsafe { load_u16_raw(self.base, off) })
     }
 
     fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
@@ -199,10 +332,8 @@ impl UntypedSliceOps for OstdDmaRegion {
             return Err(FrameError::Unaligned);
         }
         self.checked_range(off, core::mem::size_of::<u16>())?;
-        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, and
-        // `checked_range` guarantees `[off, off + 2)` is within `self.len`.
-        let ptr = unsafe { self.base.add(off) }.cast::<u16>();
-        unsafe { AtomicU16::from_ptr(ptr) }.store(val.to_le(), Ordering::Release);
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, and range is in bounds.
+        unsafe { store_u16_raw(self.base, off, val) };
         Ok(())
     }
 
@@ -211,11 +342,8 @@ impl UntypedSliceOps for OstdDmaRegion {
             return Err(FrameError::Unaligned);
         }
         self.checked_range(off, core::mem::size_of::<u32>())?;
-        // SAFETY: `base` and `off` are both 4-byte aligned, and
-        // `checked_range` guarantees `[off, off + 4)` is within `self.len`.
-        let ptr = unsafe { self.base.add(off) }.cast::<u32>();
-        let val = unsafe { AtomicU32::from_ptr(ptr) }.load(Ordering::Acquire);
-        Ok(u32::from_le(val))
+        // SAFETY: `base` and `off` are 4-byte aligned, and range is in bounds.
+        Ok(unsafe { load_u32_raw(self.base, off) })
     }
 
     fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
@@ -223,10 +351,132 @@ impl UntypedSliceOps for OstdDmaRegion {
             return Err(FrameError::Unaligned);
         }
         self.checked_range(off, core::mem::size_of::<u32>())?;
-        // SAFETY: `base` and `off` are both 4-byte aligned, and
-        // `checked_range` guarantees `[off, off + 4)` is within `self.len`.
-        let ptr = unsafe { self.base.add(off) }.cast::<u32>();
-        unsafe { AtomicU32::from_ptr(ptr) }.store(val.to_le(), Ordering::Release);
+        // SAFETY: `base` and `off` are 4-byte aligned, and range is in bounds.
+        unsafe { store_u32_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn fence_seq_cst(&self) {
+        fence(Ordering::SeqCst);
+    }
+}
+
+impl UntypedSliceOps for OstdUserDmaRegion {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+        self.checked_range(off, dst.len())?;
+        // SAFETY: `checked_range` guarantees bounds and disjointness from virtio-blk.
+        unsafe { read_bytes_raw(self.base, off, dst) };
+        Ok(())
+    }
+
+    fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
+        self.checked_range(off, src.len())?;
+        // SAFETY: `checked_range` guarantees bounds and disjointness from virtio-blk.
+        unsafe { write_bytes_raw(self.base, off, src) };
+        Ok(())
+    }
+
+    fn load_u16_acquire(&self, off: usize) -> Result<u16, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, disjoint, in bounds.
+        Ok(unsafe { load_u16_raw(self.base, off) })
+    }
+
+    fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, disjoint, in bounds.
+        unsafe { store_u16_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn load_u32_acquire(&self, off: usize) -> Result<u32, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, disjoint, in bounds.
+        Ok(unsafe { load_u32_raw(self.base, off) })
+    }
+
+    fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, disjoint, in bounds.
+        unsafe { store_u32_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn fence_seq_cst(&self) {
+        fence(Ordering::SeqCst);
+    }
+}
+
+impl UntypedSliceOps for OstdBlkDmaRegion {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+        self.checked_range(off, dst.len())?;
+        // SAFETY: `checked_range` guarantees bounds strictly within virtio-blk regions.
+        unsafe { read_bytes_raw(self.base, off, dst) };
+        Ok(())
+    }
+
+    fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
+        self.checked_range(off, src.len())?;
+        // SAFETY: `checked_range` guarantees bounds strictly within virtio-blk regions.
+        unsafe { write_bytes_raw(self.base, off, src) };
+        Ok(())
+    }
+
+    fn load_u16_acquire(&self, off: usize) -> Result<u16, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, within virtio-blk.
+        Ok(unsafe { load_u16_raw(self.base, off) })
+    }
+
+    fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, within virtio-blk.
+        unsafe { store_u16_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn load_u32_acquire(&self, off: usize) -> Result<u32, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, within virtio-blk.
+        Ok(unsafe { load_u32_raw(self.base, off) })
+    }
+
+    fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, within virtio-blk.
+        unsafe { store_u32_raw(self.base, off, val) };
         Ok(())
     }
 
@@ -501,5 +751,170 @@ mod tests {
             OstdDmaRegion::with_atomic_slice(&mut empty, |dma| dma.len()),
             Err(FrameError::Unaligned)
         );
+    }
+
+    #[test]
+    fn into_blk_split_enforces_strict_byte_disjointness() {
+        use hv_abi::{CONSOLE_RING, MMU_BATCH_STAGING};
+
+        let mut buf = vec![0u32; STATIC_DMA_ARENA_SIZE / 4];
+        let full = unsafe {
+            OstdDmaRegion::from_raw_parts(buf.as_mut_ptr().cast::<u8>(), STATIC_DMA_ARENA_SIZE)
+        }
+        .unwrap();
+        let (user_dma, blk_dma) = full.into_blk_split();
+
+        // OstdBlkDmaRegion permits ONLY VIRTIO_BLK_RING and VIRTIO_BLK_DATA.
+        blk_dma
+            .write_bytes(VIRTIO_BLK_RING.offset, b"ring")
+            .unwrap();
+        blk_dma
+            .write_bytes(VIRTIO_BLK_DATA.offset, b"data")
+            .unwrap();
+        let mut r = [0u8; 4];
+        blk_dma.read_bytes(VIRTIO_BLK_RING.offset, &mut r).unwrap();
+        assert_eq!(&r, b"ring");
+        blk_dma.read_bytes(VIRTIO_BLK_DATA.offset, &mut r).unwrap();
+        assert_eq!(&r, b"data");
+
+        // Block region rejects CONSOLE_RING, SNAP_CTRL_QUEUE, MMU_BATCH_STAGING, and crossing edges.
+        assert_eq!(
+            blk_dma.write_bytes(CONSOLE_RING.offset, b"x"),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.load_u32_acquire(SNAP_CTRL_G2P_RING.offset),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.store_u32_release(MMU_BATCH_STAGING.offset, 1),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.read_bytes(VIRTIO_BLK_RING.offset - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.read_bytes(VIRTIO_BLK_RING.end() - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.read_bytes(VIRTIO_BLK_DATA.end() - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+
+        // OstdUserDmaRegion permits CONSOLE_RING, SNAP_CTRL_QUEUE, MMU_BATCH_STAGING.
+        user_dma.write_bytes(CONSOLE_RING.offset, b"cons").unwrap();
+        user_dma
+            .store_u32_release(SNAP_CTRL_G2P_RING.offset, 0x1234_5678)
+            .unwrap();
+        user_dma
+            .store_u16_release(MMU_BATCH_STAGING.offset, 0xABCD)
+            .unwrap();
+        user_dma.read_bytes(CONSOLE_RING.offset, &mut r).unwrap();
+        assert_eq!(&r, b"cons");
+        assert_eq!(
+            user_dma.load_u32_acquire(SNAP_CTRL_G2P_RING.offset),
+            Ok(0x1234_5678)
+        );
+        assert_eq!(
+            user_dma.load_u16_acquire(MMU_BATCH_STAGING.offset),
+            Ok(0xABCD)
+        );
+
+        // User region strictly rejects VIRTIO_BLK_RING, VIRTIO_BLK_DATA, and overlapping spans.
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_RING.offset, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.write_bytes(VIRTIO_BLK_DATA.offset, b"bad!"),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.load_u32_acquire(VIRTIO_BLK_RING.offset),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.store_u16_release(VIRTIO_BLK_DATA.offset, 7),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_RING.offset - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_DATA.offset - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_RING.end() - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_DATA.end() - 2, &mut r),
+            Err(FrameError::OutOfBounds)
+        );
+        // Zero-length probe inside virtio-blk region is also rejected.
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_RING.offset, &mut []),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_DATA.offset, &mut []),
+            Err(FrameError::OutOfBounds)
+        );
+        // Exact-edge single-byte probes: first byte of ring, last byte of data, arena upper bound.
+        let mut one = [0u8; 1];
+        blk_dma
+            .write_bytes(VIRTIO_BLK_RING.offset, &[0xA1])
+            .unwrap();
+        blk_dma
+            .read_bytes(VIRTIO_BLK_RING.offset, &mut one)
+            .unwrap();
+        assert_eq!(one, [0xA1]);
+        blk_dma
+            .write_bytes(VIRTIO_BLK_DATA.end() - 1, &[0xB2])
+            .unwrap();
+        blk_dma
+            .read_bytes(VIRTIO_BLK_DATA.end() - 1, &mut one)
+            .unwrap();
+        assert_eq!(one, [0xB2]);
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_RING.offset, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            user_dma.read_bytes(VIRTIO_BLK_DATA.end() - 1, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        // Byte immediately before ring and immediately after data belong to user_dma, not blk_dma.
+        user_dma
+            .write_bytes(VIRTIO_BLK_RING.offset - 1, &[0xC3])
+            .unwrap();
+        assert_eq!(
+            blk_dma.read_bytes(VIRTIO_BLK_RING.offset - 1, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        if VIRTIO_BLK_DATA.end() < STATIC_DMA_ARENA_SIZE {
+            user_dma
+                .write_bytes(VIRTIO_BLK_DATA.end(), &[0xD4])
+                .unwrap();
+            assert_eq!(
+                blk_dma.read_bytes(VIRTIO_BLK_DATA.end(), &mut one),
+                Err(FrameError::OutOfBounds)
+            );
+        }
+        // Arena upper bound rejected by both halves.
+        assert_eq!(
+            user_dma.read_bytes(STATIC_DMA_ARENA_SIZE, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        assert_eq!(
+            blk_dma.read_bytes(STATIC_DMA_ARENA_SIZE, &mut one),
+            Err(FrameError::OutOfBounds)
+        );
+        // Zero-length probe at exact exclusive end is allowed on user_dma.
+        assert_eq!(user_dma.read_bytes(VIRTIO_BLK_RING.end(), &mut []), Ok(()));
     }
 }

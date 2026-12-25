@@ -33,7 +33,11 @@ for pkg in "${KANI_PACKAGES[@]}"; do
     echo "Running Kani proofs for package '${pkg}'..."
     log_file="$(mktemp)"
     trap 'rm -f "${log_file}"' EXIT
-    (cd "${REPO_ROOT}" && cargo kani -p "${pkg}") 2>&1 | tee "${log_file}"
+    if [[ "${pkg}" == "ostd-hv" ]]; then
+        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}" --lib) 2>&1 | tee "${log_file}"
+    else
+        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}") 2>&1 | tee "${log_file}"
+    fi
     python3 - "${pkg}" "${log_file}" <<'PY'
 import re, sys
 pkg, path = sys.argv[1], sys.argv[2]

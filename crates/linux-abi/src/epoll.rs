@@ -1204,6 +1204,23 @@ impl EpollTable {
         false
     }
 
+    /// Removes `tid` from all epoll wait queues (e.g. on `EINTR`).
+    pub fn remove_waiter(&mut self, tid: crate::task::TaskId) -> bool {
+        let mut removed = false;
+        for inst in self.instances.values_mut() {
+            removed |= inst.wait_queue.remove_waiter(tid);
+        }
+        removed
+    }
+
+    /// Returns the total number of tasks currently parked on epoll wait queues.
+    pub fn total_waiters(&self) -> usize {
+        self.instances
+            .values()
+            .map(|i| i.wait_queue.waiter_count())
+            .sum()
+    }
+
     fn drain_ready<S: EpollSource + ?Sized>(
         &mut self,
         ep_id: ObjectId,

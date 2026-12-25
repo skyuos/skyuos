@@ -951,6 +951,11 @@ impl ProcessTable {
         self.waiters.len()
     }
 
+    /// Cancels any pending `wait4` registration for `tid` (e.g. on `EINTR`).
+    pub fn cancel_waiter(&mut self, tid: TaskId) -> bool {
+        self.waiters.remove(&tid).is_some()
+    }
+
     /// Borrows a [`ProcessRecord`] by thread ID.
     pub fn process(&self, tid: TaskId) -> Option<&ProcessRecord> {
         self.tasks.get(&tid)

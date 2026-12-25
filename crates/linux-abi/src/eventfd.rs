@@ -681,6 +681,23 @@ impl EventFdTable {
         false
     }
 
+    /// Removes `tid` from all eventfd wait queues (e.g. on `EINTR`).
+    pub fn remove_waiter(&mut self, tid: crate::task::TaskId) -> bool {
+        let mut removed = false;
+        for efd in self.eventfds.values_mut() {
+            removed |= efd.wait_queue_mut().remove_waiter(tid);
+        }
+        removed
+    }
+
+    /// Returns the total number of tasks currently parked on eventfd wait queues.
+    pub fn total_waiters(&self) -> usize {
+        self.eventfds
+            .values()
+            .map(|e| e.wait_queue().waiter_count())
+            .sum()
+    }
+
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
         let OfdKind::EventFd(id) = ofd.kind else {

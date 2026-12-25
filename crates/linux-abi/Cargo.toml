@@ -8,6 +8,7 @@ license.workspace = true
 hv-abi = { path = "../hv-abi" }
 frame-api = { path = "../frame-api" }
 snapfs-core = { path = "../snapfs-core" }
+virtio-guest = { path = "../virtio-guest" }
 
 [dev-dependencies]
 frame-mock = { path = "../frame-mock" }
