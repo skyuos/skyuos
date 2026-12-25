@@ -255,6 +255,7 @@ name = "ostd-hv"
 version = "0.1.0"
 dependencies = [
  "frame-api",
+ "frame-mock",
  "hv-abi",
  "linux-abi",
  "snapfs-core",

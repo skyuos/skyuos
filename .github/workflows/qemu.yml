@@ -25,3 +25,9 @@ jobs:
 
       - name: Boot cvm-hv under QEMU (PVH / TCG)
         run: ./scripts/run-qemu-hv.sh
+
+      - name: Clippy HV30 bare-metal targets
+        run: |
+          cargo clippy --locked -p ostd-hv --features hv30-guest --target x86_64-unknown-none -- -D warnings
+          HV30_GUEST_ELF="${PWD}/target/x86_64-unknown-none/debug/hv30-guest" \
+            cargo clippy --locked -p cvm-hv --features hv30-conformance --target x86_64-unknown-none -- -D warnings

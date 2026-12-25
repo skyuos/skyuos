@@ -2128,6 +2128,1053 @@ mod boot {
         assert_eq!(svc.arena().used_frames(), 0);
     }
 
+    #[cfg(feature = "hv30-conformance")]
+    mod hv30 {
+        use core::cell::UnsafeCell;
+        use core::mem::offset_of;
+        use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+        use cvm_hv::address_space::AddressSpaceSet;
+        use cvm_hv::context_switch::{
+            CoreEntryStacks, SavedGprs, SegmentBases, XsaveArea, XsaveConfig, XCR0_SSE, XCR0_X87,
+        };
+        use cvm_hv::dma_notify::{DmaNotifyError, DoorbellIpiSender, WorkerDoorbellTable};
+        use cvm_hv::elf_loader::{stage_elf_into_ram, validate_elf64, ElfError, PartitionRam};
+        use cvm_hv::events_timer::{
+            arch::{detect_tsc_khz, rdtsc},
+            AtomicVcpuSharedState, HaltCpuBackend, PvClockParams, SharedStateOps, TscScale,
+        };
+        use cvm_hv::gdt_idt;
+        use cvm_hv::lapic::LapicError;
+        use cvm_hv::mmu_batch::{decode_mmu_op_words, DmaOpReader};
+        use cvm_hv::mmu_map::{InvpcidDescriptor, InvpcidKind, TlbInvalidator};
+        use cvm_hv::p0_gate::{
+            dispatch_unified_hypercall, ActiveUserTracker, DmaArenaReader, EventIpiSender,
+            NoP0Extension, P0GateError, P0MemIo, SnapAckQueueTable, UnifiedDispatchCtx,
+        };
+        use cvm_hv::page_table::{FrameId, PageTableMemory, ENTRIES_PER_TABLE};
+        use cvm_hv::partition_map::{
+            HpaRange, PartitionKind, PartitionSlice, PtFramePool, StaticPartitionMap,
+            AGENT_DMA_ARENA_SIZE, MAX_P0_WORKERS, MAX_PARTITIONS,
+        };
+        use cvm_hv::run_user::{
+            arch::execute_user_asid_via_trampoline, UserExitTrap, UserRunBackend, USER_REGS_SIZE,
+        };
+        use cvm_hv::scheduler::{CoreScheduler, QuantumTimerBackend};
+        use cvm_hv::syscall::{
+            sanitize_sysret_rflags, HypercallRegs, HypercallResult, RFLAGS_ALWAYS_1, RFLAGS_IF,
+        };
+        use hv_abi::arena::{
+            ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
+        };
+        use hv_abi::{
+            snap_ctrl_g2p_slot_offset, BootInfo, HvCallNumber, HvStatus, MmuOp, P0CallNumber,
+            SnapAck, SnapCommitAckNotice, UserExitReason, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
+            LARGE_PAGE_SIZE, P0_EV_AGENT_DOORBELL, P0_EV_SNAP_ACK, PAGE_SIZE, SNAP_ACK_LEN,
+        };
+
+        #[cfg(not(hv30_has_guest_elf))]
+        compile_error!(
+            "feature `hv30-conformance` requires HV30_GUEST_ELF pointing to the built `hv30-guest` ELF; run ./scripts/run-qemu-hv.sh"
+        );
+        #[cfg(not(hv30_has_guest_elf))]
+        static HV30_GUEST_ELF: &[u8] = &[];
+        /// Embedded `hv30-guest` static `ET_EXEC` ELF64 (`ostd-hv` + `frame-mock::contract`).
+        #[cfg(hv30_has_guest_elf)]
+        static HV30_GUEST_ELF: &[u8] = include_bytes!(env!("HV30_GUEST_ELF"));
+
+        const HV30_AGENT_KERNEL_LEN: u64 = 4 * 1024 * 1024; // 4 MiB (BootInfo + VcpuSharedState + ELF + stack)
+        const HV30_AGENT_USER_UNTYPED_LEN: u64 = LARGE_PAGE_SIZE; // 2 MiB
+        const HV30_AGENT_RAM_LEN: usize =
+            (HV30_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + HV30_AGENT_USER_UNTYPED_LEN) as usize; // 22 MiB
+        const HV30_PT_POOL_FRAMES: usize = 512; // 2 MiB
+        const HV30_PT_POOL_BYTES: usize = HV30_PT_POOL_FRAMES * (PAGE_SIZE as usize);
+        const HV30_PT_QUOTA_FRAMES: u32 = 64;
+        const HV30_BOOT_INFO_GPA: u64 = PAGE_SIZE;
+        const HV30_VCPU_SHARED_GPA: u64 = 2 * PAGE_SIZE;
+        const HV30_INITIAL_RSP: u64 = HV30_AGENT_KERNEL_LEN - 0x1000;
+        const HV30_P0_RODATA_END: u64 = 0x1000;
+        const HV30_P0_MEM_LEN: usize = 16 * 1024;
+
+        /// Expected `SnapAck` published by `frame_mock::contract::check_events_clock_and_snap_ack`.
+        const CONTRACT_SNAP_TXG: u64 = 0x0102_0304_0506_0708;
+        const CONTRACT_SNAP_HOLD_ID: u64 = 0x1122_3344_5566_7788;
+
+        /// Expected second `SnapAck` published explicitly by `hv30-guest`.
+        const GUEST_SNAP_TXG: u64 = 0x0000_0000_0000_0042;
+        const GUEST_SNAP_HOLD_ID: u64 = 0x0000_0000_0000_0007;
+        const GUEST_SNAP_LINEAGE: [u8; 16] = [
+            0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
+            0x3E, 0x3F,
+        ];
+        const GUEST_SNAP_ROOT: [u8; 64] = [0xC3; 64];
+
+        const CONSOLE_HEAD_OFF: usize = CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, head);
+        const CONSOLE_TAIL_OFF: usize = CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, tail);
+        const CONSOLE_EXIT_VALID_OFF: usize =
+            CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status_valid);
+        const CONSOLE_EXIT_STATUS_OFF: usize =
+            CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status);
+
+        const FXSAVE_OFF_FCW: usize = 0x00;
+        const FXSAVE_OFF_MXCSR: usize = 0x18;
+        const FXSAVE_OFF_MXCSR_MASK: usize = 0x1C;
+        const XSAVE_OFF_XSTATE_BV: usize = 512;
+
+        #[repr(C, align(2097152))]
+        struct Aligned2M<const N: usize>(UnsafeCell<[u8; N]>);
+        // Safety: accessed exclusively by core 0 during HV30 conformance boot check.
+        unsafe impl<const N: usize> Sync for Aligned2M<N> {}
+
+        #[repr(C, align(4096))]
+        struct Aligned4K<const N: usize>(UnsafeCell<[u8; N]>);
+        // Safety: accessed exclusively by core 0 during HV30 conformance boot check.
+        unsafe impl<const N: usize> Sync for Aligned4K<N> {}
+
+        struct Hv30XsaveBuf(UnsafeCell<core::mem::MaybeUninit<XsaveArea>>);
+        // Safety: accessed exclusively by core 0 during HV30 conformance boot check.
+        unsafe impl Sync for Hv30XsaveBuf {}
+
+        static HV30_AGENT_RAM: Aligned2M<HV30_AGENT_RAM_LEN> =
+            Aligned2M(UnsafeCell::new([0u8; HV30_AGENT_RAM_LEN]));
+        static HV30_PT_POOL: Aligned2M<HV30_PT_POOL_BYTES> =
+            Aligned2M(UnsafeCell::new([0u8; HV30_PT_POOL_BYTES]));
+        static HV30_P0_MEM_BUF: Aligned4K<HV30_P0_MEM_LEN> =
+            Aligned4K(UnsafeCell::new([0u8; HV30_P0_MEM_LEN]));
+        static HV30_P0_SHARED: AtomicVcpuSharedState = AtomicVcpuSharedState::new();
+        static HV30_DOORBELLS: WorkerDoorbellTable = WorkerDoorbellTable::new();
+        static HV30_ACK_QUEUES: SnapAckQueueTable = SnapAckQueueTable::new();
+        static HV30_ACTIVE_USERS: ActiveUserTracker = ActiveUserTracker::new();
+        static HV30_AGENT_XSAVE: Hv30XsaveBuf =
+            Hv30XsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        static HV30_AGENT_OUT_XSAVE: Hv30XsaveBuf =
+            Hv30XsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        static HV30_USER_XSAVE: Hv30XsaveBuf =
+            Hv30XsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        static HV30_USER_OUT_XSAVE: Hv30XsaveBuf =
+            Hv30XsaveBuf(UnsafeCell::new(core::mem::MaybeUninit::zeroed()));
+        static HV30_SCRUB_BUF: Aligned4K<4096> = Aligned4K(UnsafeCell::new([0u8; 4096]));
+
+        struct StaticSpaceSetSlot(UnsafeCell<AddressSpaceSet>);
+        // Safety: accessed exclusively by core 0 during HV30 conformance boot check.
+        unsafe impl Sync for StaticSpaceSetSlot {}
+        static HV30_SPACE_SET: StaticSpaceSetSlot =
+            StaticSpaceSetSlot(UnsafeCell::new(AddressSpaceSet::new()));
+
+        struct StaticSlot<T>(UnsafeCell<T>);
+        // Safety: accessed exclusively by core 0 during HV30 conformance boot check.
+        unsafe impl<T> Sync for StaticSlot<T> {}
+
+        static HV30_MAP: StaticSlot<StaticPartitionMap> =
+            StaticSlot(UnsafeCell::new(StaticPartitionMap {
+                hv_reserved: HpaRange::new(0, 0),
+                swiotlb: HpaRange::new(0, 0),
+                pt_pool: PtFramePool::new(HpaRange::new(0, 0)),
+                p0_worker_cores: [0; MAX_P0_WORKERS],
+                p0_worker_count: 0,
+                total_cores: 0,
+                partitions: [None; MAX_PARTITIONS],
+                partition_count: 0,
+            }));
+        static HV30_BOOT_INFO: StaticSlot<BootInfo> =
+            StaticSlot(UnsafeCell::new(BootInfo::zeroed()));
+        static HV30_PT_MEM: StaticSlot<Hv30PtMem> = StaticSlot(UnsafeCell::new(Hv30PtMem {
+            pool_base: 0,
+            used: [false; HV30_PT_POOL_FRAMES],
+            live: [0; HV30_PT_POOL_FRAMES],
+        }));
+        static HV30_SCHEDULER: StaticSlot<CoreScheduler> =
+            StaticSlot(UnsafeCell::new(CoreScheduler::new(0)));
+
+        fn init_clean_xsave(slot: &Hv30XsaveBuf) -> &'static mut XsaveArea {
+            // Safety: core 0 owns the static XSAVE buffer exclusively.
+            let area = unsafe { (*slot.0.get()).assume_init_mut() };
+            let b = area.as_bytes_mut();
+            b.fill(0);
+            b[FXSAVE_OFF_FCW..FXSAVE_OFF_FCW + 2].copy_from_slice(&0x037Fu16.to_le_bytes());
+            b[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4].copy_from_slice(&0x1F80u32.to_le_bytes());
+            b[FXSAVE_OFF_MXCSR_MASK..FXSAVE_OFF_MXCSR_MASK + 4]
+                .copy_from_slice(&0xFFFFu32.to_le_bytes());
+            b[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+                .copy_from_slice(&(XCR0_X87 | XCR0_SSE).to_le_bytes());
+            area
+        }
+
+        struct Hv30PtMem {
+            pool_base: FrameId,
+            used: [bool; HV30_PT_POOL_FRAMES],
+            live: [u16; HV30_PT_POOL_FRAMES],
+        }
+
+        impl Hv30PtMem {
+            fn idx(&self, hpa: FrameId) -> usize {
+                let off = hpa
+                    .checked_sub(self.pool_base)
+                    .expect("Hv30PtMem: HPA below pool_base");
+                assert_eq!(off & (PAGE_SIZE - 1), 0, "Hv30PtMem: unaligned HPA");
+                let idx = (off / PAGE_SIZE) as usize;
+                assert!(idx < HV30_PT_POOL_FRAMES, "Hv30PtMem: HPA out of pool");
+                idx
+            }
+        }
+
+        impl PageTableMemory for Hv30PtMem {
+            fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+                let Some(idx) = self.used.iter().position(|&u| !u) else {
+                    return Err(HvStatus::Enomem);
+                };
+                self.used[idx] = true;
+                self.live[idx] = 0;
+                let hpa = self.pool_base + (idx as u64) * PAGE_SIZE;
+                // Safety: identity-mapped `.bss` pool owned exclusively by core 0.
+                unsafe {
+                    core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_SIZE as usize);
+                }
+                Ok(hpa)
+            }
+
+            fn free_frame(&mut self, frame_hpa: FrameId) {
+                let idx = self.idx(frame_hpa);
+                assert_eq!(self.live[idx], 0, "Hv30PtMem: freed non-empty table");
+                self.used[idx] = false;
+            }
+
+            fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
+                assert!(index < ENTRIES_PER_TABLE);
+                assert_eq!(table_hpa & (PAGE_SIZE - 1), 0);
+                assert!(table_hpa != 0 && table_hpa < 0x4000_0000);
+                // Safety: validated 4 KiB-aligned frame inside the 1 GiB boot identity map
+                // (HV30_PT_POOL or core 0's shared ENTRY_AREA_VA tables during isolation verification).
+                unsafe { *(table_hpa as *const u64).add(index) }
+            }
+
+            fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
+                assert!(index < ENTRIES_PER_TABLE);
+                let _ = self.idx(table_hpa);
+                // Safety: validated aligned HPA inside identity-mapped HV30_PT_POOL.
+                unsafe {
+                    *(table_hpa as *mut u64).add(index) = entry;
+                }
+            }
+
+            fn live_count(&self, table_hpa: FrameId) -> u16 {
+                self.live[self.idx(table_hpa)]
+            }
+
+            fn set_live_count(&mut self, table_hpa: FrameId, count: u16) {
+                let idx = self.idx(table_hpa);
+                self.live[idx] = count;
+            }
+        }
+
+        struct Hv30Ram {
+            base: *mut u8,
+            len: u64,
+        }
+
+        impl PartitionRam for Hv30Ram {
+            fn len(&self) -> u64 {
+                self.len
+            }
+
+            fn zero_range(&mut self, offset: u64, len: u64) -> Result<(), ElfError> {
+                let end = offset
+                    .checked_add(len)
+                    .ok_or(ElfError::RamWriteOutOfBounds)?;
+                if end > self.len {
+                    return Err(ElfError::RamWriteOutOfBounds);
+                }
+                // Safety: validated slice within HV30_AGENT_RAM owned by core 0.
+                unsafe {
+                    core::ptr::write_bytes(self.base.add(offset as usize), 0, len as usize);
+                }
+                Ok(())
+            }
+
+            fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), ElfError> {
+                let end = offset
+                    .checked_add(data.len() as u64)
+                    .ok_or(ElfError::RamWriteOutOfBounds)?;
+                if end > self.len {
+                    return Err(ElfError::RamWriteOutOfBounds);
+                }
+                // Safety: validated range within HV30_AGENT_RAM owned by core 0.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        self.base.add(offset as usize),
+                        data.len(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        struct Hv30DmaReader {
+            dma_base: *const u8,
+        }
+
+        impl DmaOpReader for Hv30DmaReader {
+            fn copy_mmu_ops(
+                &mut self,
+                batch_dma_off: u32,
+                dst: &mut [MmuOp],
+            ) -> Result<(), HvStatus> {
+                let byte_len = dst.len().checked_mul(24).ok_or(HvStatus::Einval)?;
+                let end = (batch_dma_off as usize)
+                    .checked_add(byte_len)
+                    .ok_or(HvStatus::Einval)?;
+                if end > AGENT_DMA_ARENA_SIZE as usize
+                    || !(batch_dma_off as usize).is_multiple_of(8)
+                {
+                    return Err(HvStatus::Einval);
+                }
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let off = (batch_dma_off as usize) + i * 24;
+                    let mut words = [0u32; 6];
+                    for (wi, word) in words.iter_mut().enumerate() {
+                        // Safety: `off + wi * 4` is 4-byte aligned and strictly inside `STATIC_DMA_ARENA`.
+                        let raw = unsafe {
+                            AtomicU32::from_ptr(self.dma_base.add(off + wi * 4) as *mut u32)
+                                .load(Ordering::Acquire)
+                        };
+                        *word = u32::from_le(raw);
+                    }
+                    *slot = decode_mmu_op_words(words);
+                }
+                Ok(())
+            }
+        }
+
+        impl DmaArenaReader for Hv30DmaReader {
+            fn copy_arena_bytes(
+                &self,
+                arena_offset: usize,
+                dst: &mut [u8],
+            ) -> Result<(), HvStatus> {
+                let end = arena_offset
+                    .checked_add(dst.len())
+                    .ok_or(HvStatus::Einval)?;
+                if end > AGENT_DMA_ARENA_SIZE as usize {
+                    return Err(HvStatus::Einval);
+                }
+                for (i, byte) in dst.iter_mut().enumerate() {
+                    // Safety: `arena_offset + i` is strictly inside `STATIC_DMA_ARENA`.
+                    *byte = unsafe {
+                        AtomicU8::from_ptr(self.dma_base.add(arena_offset + i) as *mut u8)
+                            .load(Ordering::Acquire)
+                    };
+                }
+                Ok(())
+            }
+        }
+
+        struct Hv30P0Mem {
+            base_gpa: u64,
+            buf: &'static mut [u8; HV30_P0_MEM_LEN],
+        }
+
+        impl P0MemIo for Hv30P0Mem {
+            fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+                let off = gpa.checked_sub(self.base_gpa).ok_or(HvStatus::Efault)? as usize;
+                let end = off.checked_add(dst.len()).ok_or(HvStatus::Efault)?;
+                if end > self.buf.len() {
+                    return Err(HvStatus::Efault);
+                }
+                dst.copy_from_slice(&self.buf[off..end]);
+                Ok(())
+            }
+
+            fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+                let off = gpa.checked_sub(self.base_gpa).ok_or(HvStatus::Efault)? as usize;
+                let end = off.checked_add(src.len()).ok_or(HvStatus::Efault)?;
+                if end > self.buf.len() {
+                    return Err(HvStatus::Efault);
+                }
+                self.buf[off..end].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        struct Hv30Tlb {
+            hv_cr3: u64,
+        }
+
+        impl TlbInvalidator for Hv30Tlb {
+            fn invpcid(&mut self, _kind: InvpcidKind, _desc: InvpcidDescriptor) {
+                // Reload CR3 to flush non-global TLB entries unconditionally on TCG
+                // without requiring CR4.PCIDE.
+                // Safety: reloading the already-active `hv_cr3` preserves all mappings.
+                unsafe {
+                    gdt_idt::write_cr3(self.hv_cr3);
+                }
+            }
+        }
+
+        struct Hv30UserRun<'a> {
+            agent_base: *mut u8,
+            agent_shared: &'a AtomicVcpuSharedState,
+            hv_cr3: u64,
+            user_out_xsave: &'a mut XsaveArea,
+            xsave_cfg: &'a XsaveConfig,
+            scrub_buf: &'a mut [u8; 4096],
+        }
+
+        impl UserRunBackend for Hv30UserRun<'_> {
+            fn read_user_regs(
+                &self,
+                regs_gpa: u64,
+                out: &mut [u8; USER_REGS_SIZE],
+            ) -> Result<(), HvStatus> {
+                let end = regs_gpa
+                    .checked_add(USER_REGS_SIZE as u64)
+                    .ok_or(HvStatus::Einval)?;
+                if end > HV30_AGENT_KERNEL_LEN {
+                    return Err(HvStatus::Einval);
+                }
+                // Safety: validated range inside HV30_AGENT_RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.agent_base.add(regs_gpa as usize),
+                        out.as_mut_ptr(),
+                        USER_REGS_SIZE,
+                    );
+                }
+                Ok(())
+            }
+
+            fn write_user_regs(
+                &mut self,
+                regs_gpa: u64,
+                data: &[u8; USER_REGS_SIZE],
+            ) -> Result<(), HvStatus> {
+                let end = regs_gpa
+                    .checked_add(USER_REGS_SIZE as u64)
+                    .ok_or(HvStatus::Einval)?;
+                if end > HV30_AGENT_KERNEL_LEN {
+                    return Err(HvStatus::Einval);
+                }
+                // Safety: validated range inside HV30_AGENT_RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        self.agent_base.add(regs_gpa as usize),
+                        USER_REGS_SIZE,
+                    );
+                }
+                Ok(())
+            }
+
+            fn read_event_state(&self) -> (u32, u32) {
+                (
+                    self.agent_shared.load_pending_events(Ordering::Acquire),
+                    u32::from(self.agent_shared.load_evt_masked()),
+                )
+            }
+
+            fn active_cr3(&self) -> u64 {
+                self.hv_cr3
+            }
+
+            fn entry_stacks_mut(&mut self) -> CoreEntryStacks<'_> {
+                let (s0, rest) = self.scrub_buf.split_at_mut(64);
+                let (s1, rest) = rest.split_at_mut(64);
+                let (s2, rest) = rest.split_at_mut(64);
+                let (s3, rest) = rest.split_at_mut(64);
+                let (s4, s5) = rest.split_at_mut(64);
+                CoreEntryStacks {
+                    entry_stack: s0,
+                    ist_nmi: s1,
+                    ist_db: s2,
+                    ist_df: s3,
+                    ist_mc: s4,
+                    ist_vc_ve: Some(&mut s5[..64]),
+                }
+            }
+
+            fn enter_user_asid(
+                &mut self,
+                user_root: cvm_hv::address_space::AsidRoot,
+                gprs: &SavedGprs,
+                segments: &SegmentBases,
+                xsave: &XsaveArea,
+            ) -> UserExitTrap {
+                // Safety: core 0 runs on hv_cr3[0] with IF=0 and HV04/HV06/HV07/HV14 installed.
+                let captured = unsafe {
+                    execute_user_asid_via_trampoline(
+                        user_root,
+                        gprs,
+                        segments,
+                        xsave,
+                        self.user_out_xsave,
+                        self.xsave_cfg,
+                    )
+                }
+                .expect("HV30 nested execute_user_asid_via_trampoline failed");
+                let out_xsave = *self.user_out_xsave;
+                match captured.reason {
+                    UserExitReason::Syscall => UserExitTrap::Syscall {
+                        gprs: captured.gprs,
+                        segments: captured.segments,
+                        xsave: out_xsave,
+                    },
+                    UserExitReason::PageFault => UserExitTrap::PageFault {
+                        gprs: captured.gprs,
+                        segments: captured.segments,
+                        xsave: out_xsave,
+                        cr2: captured.frame.cr2,
+                        error_code: captured.frame.error_code,
+                    },
+                    UserExitReason::Exception => UserExitTrap::Exception {
+                        gprs: captured.gprs,
+                        segments: captured.segments,
+                        xsave: out_xsave,
+                        frame: captured.frame,
+                    },
+                    UserExitReason::PendingEvent => UserExitTrap::PendingEvent {
+                        gprs: captured.gprs,
+                        segments: captured.segments,
+                        xsave: out_xsave,
+                    },
+                }
+            }
+        }
+
+        struct Hv30NoopIpi;
+        impl DoorbellIpiSender for Hv30NoopIpi {
+            fn send_doorbell_ipi(&mut self, _worker_core_id: u16) -> Result<(), DmaNotifyError> {
+                Ok(())
+            }
+        }
+        impl EventIpiSender for Hv30NoopIpi {
+            fn send_event_ipi(&mut self, _target_core_id: u16) -> Result<(), P0GateError> {
+                Ok(())
+            }
+        }
+
+        struct Hv30QuantumTimer;
+        impl QuantumTimerBackend for Hv30QuantumTimer {
+            fn arm_deadline_ns(
+                &mut self,
+                _now_ns: u64,
+                _deadline_ns: u64,
+            ) -> Result<(), LapicError> {
+                Ok(())
+            }
+            fn send_eoi(&mut self) {}
+        }
+
+        struct Hv30HaltCpu;
+        impl HaltCpuBackend for Hv30HaltCpu {
+            fn cli(&mut self) {}
+            fn sti_hlt_cli(&mut self) {}
+        }
+
+        fn read_console_exit(dma_base: *const u8) -> Option<u32> {
+            // Safety: `CONSOLE_RING` header lies strictly inside `STATIC_DMA_ARENA`.
+            unsafe {
+                let valid = AtomicU32::from_ptr(dma_base.add(CONSOLE_EXIT_VALID_OFF) as *mut u32)
+                    .load(Ordering::Acquire);
+                if valid == 0 {
+                    return None;
+                }
+                let code = AtomicU32::from_ptr(dma_base.add(CONSOLE_EXIT_STATUS_OFF) as *mut u32)
+                    .load(Ordering::Acquire);
+                Some(code)
+            }
+        }
+
+        fn dump_console_ring(dma_base: *const u8) {
+            // Safety: `CONSOLE_RING` header and data lie strictly inside `STATIC_DMA_ARENA`.
+            unsafe {
+                let head = AtomicU32::from_ptr(dma_base.add(CONSOLE_HEAD_OFF) as *mut u32)
+                    .load(Ordering::Acquire);
+                let tail = AtomicU32::from_ptr(dma_base.add(CONSOLE_TAIL_OFF) as *mut u32)
+                    .load(Ordering::Acquire);
+                let used = (head.wrapping_sub(tail) as usize).min(CONSOLE_RING_DATA_LEN);
+                let mut buf = [0u8; 256];
+                let mut idx = 0usize;
+                while idx < used {
+                    let chunk = (used - idx).min(buf.len());
+                    for (i, slot) in buf[..chunk].iter_mut().enumerate() {
+                        let ring_idx = (tail.wrapping_add((idx + i) as u32) as usize)
+                            & (CONSOLE_RING_DATA_LEN - 1);
+                        *slot = core::ptr::read_volatile(
+                            dma_base.add(CONSOLE_RING_DATA.offset + ring_idx),
+                        );
+                    }
+                    if let Ok(s) = core::str::from_utf8(&buf[..chunk]) {
+                        cvm_hv::serial::write_str(s);
+                    }
+                    idx += chunk;
+                }
+                AtomicU32::from_ptr(dma_base.add(CONSOLE_TAIL_OFF) as *mut u32)
+                    .store(head, Ordering::Release);
+            }
+        }
+
+        fn make_contract_pattern<const N: usize>(seed: u8) -> [u8; N] {
+            let mut buf = [0u8; N];
+            let mut i = 0usize;
+            while i < N {
+                let x = i as u8;
+                buf[i] = x.wrapping_mul(53).wrapping_add(seed) ^ x.rotate_left(3);
+                i += 1;
+            }
+            buf
+        }
+
+        fn read_notice_le(buf: &[u8]) -> SnapCommitAckNotice {
+            SnapCommitAckNotice {
+                partition_id: u16::from_le_bytes([buf[0], buf[1]]),
+                reserved: u16::from_le_bytes([buf[2], buf[3]]),
+                ack_dma_off: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            }
+        }
+
+        pub fn run_conformance(hv_cr3_0: u64, entry_area_pdpt_hpa: u64) {
+            let agent_hpa = HV30_AGENT_RAM.0.get() as u64;
+            let pt_pool_hpa = HV30_PT_POOL.0.get() as u64;
+            let dma_base_hpa = agent_hpa + HV30_AGENT_KERNEL_LEN;
+            let dma_base_ptr = dma_base_hpa as *const u8;
+
+            // Choose disjoint synthetic 2 MiB-aligned metadata ranges well above HV30 buffers.
+            let p0_hpa = 0x0500_0000u64;
+            // Safety: core 0 owns all HV30_* static slots exclusively during boot conformance check.
+            let (map, boot_info, pt_mem, scheduler) = unsafe {
+                (
+                    &mut *HV30_MAP.0.get(),
+                    &mut *HV30_BOOT_INFO.0.get(),
+                    &mut *HV30_PT_MEM.0.get(),
+                    &mut *HV30_SCHEDULER.0.get(),
+                )
+            };
+            map.hv_reserved = HpaRange::new(0x0400_0000, 0x0080_0000);
+            map.swiotlb = HpaRange::new(0x0480_0000, 0x0080_0000);
+            map.pt_pool = PtFramePool::new(HpaRange::new(pt_pool_hpa, HV30_PT_POOL_BYTES as u64));
+            map.p0_worker_cores = [0; MAX_P0_WORKERS];
+            map.p0_worker_count = 1;
+            map.total_cores = 2;
+            map.partitions = [None; MAX_PARTITIONS];
+            map.partition_count = 2;
+            map.partitions[0] = Some(PartitionSlice {
+                partition_id: 0,
+                kind: PartitionKind::Partition0,
+                hpa: HpaRange::new(p0_hpa, LARGE_PAGE_SIZE),
+                core_id: 0,
+                p0_worker_id: 0,
+                kernel_typed_len: 0,
+                dma_offset: 0,
+                pt_quota_frames: HV30_PT_QUOTA_FRAMES,
+            });
+            map.partitions[1] = Some(PartitionSlice {
+                partition_id: 1,
+                kind: PartitionKind::Agent,
+                hpa: HpaRange::new(agent_hpa, HV30_AGENT_RAM_LEN as u64),
+                core_id: 1,
+                p0_worker_id: 0,
+                kernel_typed_len: HV30_AGENT_KERNEL_LEN,
+                dma_offset: HV30_AGENT_KERNEL_LEN,
+                pt_quota_frames: HV30_PT_QUOTA_FRAMES,
+            });
+            map.validate().expect("HV30 StaticPartitionMap valid");
+
+            let tsc_khz = detect_tsc_khz();
+            let scale = TscScale::from_tsc_khz(tsc_khz).expect("HV30 valid TSC scale");
+            let elf = validate_elf64(HV30_GUEST_ELF).expect("HV30 hv30-guest ELF64 valid");
+            boot_info.magic = BOOT_INFO_MAGIC;
+            boot_info.version = BOOT_INFO_VERSION;
+            boot_info.partition_id = 1;
+            boot_info.ram_len = HV30_AGENT_RAM_LEN as u64;
+            boot_info.kernel_typed_base = 0;
+            boot_info.kernel_typed_len = HV30_AGENT_KERNEL_LEN;
+            boot_info.dma_arena_base = HV30_AGENT_KERNEL_LEN;
+            boot_info.dma_arena_len = AGENT_DMA_ARENA_SIZE;
+            boot_info.user_untyped_base = HV30_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE;
+            boot_info.user_untyped_len = HV30_AGENT_USER_UNTYPED_LEN;
+            boot_info.vcpu_shared_state_gpa = HV30_VCPU_SHARED_GPA;
+            boot_info.ext_mtu = 1500;
+            boot_info.ext_mss = 1460;
+            boot_info.tsc_mult = scale.mult;
+            boot_info.tsc_shift = scale.shift;
+            boot_info.validate().expect("HV30 BootInfo valid");
+
+            let mut ram = Hv30Ram {
+                base: agent_hpa as *mut u8,
+                len: HV30_AGENT_RAM_LEN as u64,
+            };
+            let loaded = stage_elf_into_ram(
+                &elf,
+                boot_info,
+                HV30_BOOT_INFO_GPA,
+                HV30_INITIAL_RSP,
+                &mut ram,
+            )
+            .expect("HV30 stage hv30-guest ELF");
+
+            pt_mem.pool_base = pt_pool_hpa;
+            pt_mem.used.fill(false);
+            pt_mem.live.fill(0);
+            // Safety: core 0 owns HV30_SPACE_SET exclusively during HV30 conformance boot check.
+            let space_set = unsafe { &mut *HV30_SPACE_SET.0.get() };
+            let agent_root = {
+                let agent_space = space_set
+                    .init_agent(pt_mem, map, 1, entry_area_pdpt_hpa, |gpa| {
+                        elf.prot_for_kernel_page(gpa, HV30_BOOT_INFO_GPA)
+                    })
+                    .expect("HV30 AddressSpaceSet::init_agent");
+                let _user_root = agent_space
+                    .create_user_asid(pt_mem, 1)
+                    .expect("HV30 create user ASID 1");
+                agent_space
+                    .agent_kernel_root()
+                    .expect("HV30 agent kernel root")
+            };
+
+            // Initialize agent VcpuSharedState directly inside the mapped guest page.
+            // Safety: HV30_AGENT_RAM is 2 MiB-aligned and zeroed in .bss; offset 0x1000 is
+            // 4 KiB-aligned and mapped RW-/NX into agent_root.
+            let agent_shared: &AtomicVcpuSharedState =
+                unsafe { &*((agent_hpa + HV30_VCPU_SHARED_GPA) as *const AtomicVcpuSharedState) };
+            agent_shared.reset_zeroed();
+            HV30_P0_SHARED.reset_zeroed();
+
+            let t0 = rdtsc();
+            let pv_params =
+                PvClockParams::new(scale, t0, 1_000_000, 0).expect("HV30 PvClockParams");
+            pv_params
+                .publish_to(agent_shared)
+                .expect("HV30 publish pv-clock to agent");
+
+            scheduler.register(1).expect("HV30 register agent 1");
+            let base_ns = 1_000_000u64;
+            let _ = scheduler.start(base_ns).expect("HV30 start scheduler");
+
+            let xsave_cfg = XsaveConfig::sse_default();
+            let agent_xsave = init_clean_xsave(&HV30_AGENT_XSAVE);
+            // Safety: exclusively owned static XSAVE scratch buffers.
+            let (agent_out_xsave, user_out_xsave, user_xsave_slot, p0_buf, scrub_buf) = unsafe {
+                (
+                    (*HV30_AGENT_OUT_XSAVE.0.get()).assume_init_mut(),
+                    (*HV30_USER_OUT_XSAVE.0.get()).assume_init_mut(),
+                    init_clean_xsave(&HV30_USER_XSAVE),
+                    &mut *HV30_P0_MEM_BUF.0.get(),
+                    &mut *HV30_SCRUB_BUF.0.get(),
+                )
+            };
+            p0_buf.fill(0);
+            scrub_buf.fill(0);
+
+            let mut tlb = Hv30Tlb { hv_cr3: hv_cr3_0 };
+            let mut dma_ops = Hv30DmaReader {
+                dma_base: dma_base_ptr,
+            };
+            let arena_reader = Hv30DmaReader {
+                dma_base: dma_base_ptr,
+            };
+            let mut p0_mem = Hv30P0Mem {
+                base_gpa: 0,
+                buf: p0_buf,
+            };
+            let mut doorbell_ipi = Hv30NoopIpi;
+            let mut event_ipi = Hv30NoopIpi;
+            let mut timer_backend = Hv30QuantumTimer;
+            let mut halt_cpu = Hv30HaltCpu;
+            let mut ext = NoP0Extension;
+            let mut user_run = Hv30UserRun {
+                agent_base: agent_hpa as *mut u8,
+                agent_shared,
+                hv_cr3: hv_cr3_0,
+                user_out_xsave,
+                xsave_cfg: &xsave_cfg,
+                scrub_buf,
+            };
+            let worker_shared: [&AtomicVcpuSharedState; 1] = [&HV30_P0_SHARED];
+            let agent_shared_slice: [Option<&AtomicVcpuSharedState>; 2] =
+                [None, Some(agent_shared)];
+            let mut now_ns = base_ns;
+            let mut now_fn = || -> u64 {
+                now_ns = now_ns.saturating_add(1_000);
+                now_ns
+            };
+
+            let mut gprs = SavedGprs::new_user_entry(
+                loaded.entry_point,
+                HV30_INITIAL_RSP,
+                RFLAGS_IF | RFLAGS_ALWAYS_1,
+            );
+            gprs.rdi = HV30_BOOT_INFO_GPA;
+            let mut segments = SegmentBases::zeroed();
+
+            // Telemetry asserted after hv30-guest finishes.
+            let mut agent_ok_mask = 0u8;
+            let mut p0_eperm_mask = 0u8;
+            let mut quota_enomem_count = 0u32;
+            let mut partial_unmap_count = 0u32;
+            let mut partial_batch_count = 0u32;
+            let mut snap_ack_err_count = 0u32;
+            let mut guest_exit_code: Option<u32> = None;
+
+            const MAX_HYPERCALLS: usize = 5000;
+            for _step in 0..MAX_HYPERCALLS {
+                // Safety: core 0 runs on hv_cr3[0] with HV04/HV06/HV07/HV14 installed and IF=0.
+                let exit = unsafe {
+                    execute_user_asid_via_trampoline(
+                        agent_root,
+                        &gprs,
+                        &segments,
+                        agent_xsave,
+                        agent_out_xsave,
+                        &xsave_cfg,
+                    )
+                }
+                .expect("HV30 execute hv30-guest failed");
+                core::mem::swap(agent_xsave, agent_out_xsave);
+                segments = exit.segments;
+
+                match exit.reason {
+                    UserExitReason::Syscall => {
+                        let regs = HypercallRegs {
+                            rax: exit.gprs.rax,
+                            rdi: exit.gprs.rdi,
+                            rsi: exit.gprs.rsi,
+                            rdx: exit.gprs.rdx,
+                            r10: exit.gprs.r10,
+                            rcx: exit.gprs.rcx,
+                            r11: exit.gprs.r11,
+                            r8: exit.gprs.r8,
+                            r9: exit.gprs.r9,
+                        };
+                        let res = {
+                            let mut ctx = UnifiedDispatchCtx {
+                                map,
+                                p0_rodata_end: HV30_P0_RODATA_END,
+                                space_set,
+                                pt_mem,
+                                tlb: &mut tlb,
+                                dma_ops: &mut dma_ops,
+                                arena_reader: &arena_reader,
+                                user_run: &mut user_run,
+                                user_xsave: user_xsave_slot,
+                                xsave_config: &xsave_cfg,
+                                scheduler,
+                                caller_shared: agent_shared,
+                                worker_shared: &worker_shared,
+                                agent_shared: &agent_shared_slice,
+                                doorbells: &HV30_DOORBELLS,
+                                ack_queues: &HV30_ACK_QUEUES,
+                                active_users: &HV30_ACTIVE_USERS,
+                                p0_mem: &mut p0_mem,
+                                doorbell_ipi: &mut doorbell_ipi,
+                                event_ipi: &mut event_ipi,
+                                timer_backend: &mut timer_backend,
+                                halt_cpu: &mut halt_cpu,
+                                now_fn: &mut now_fn,
+                                p0_ext: &mut ext,
+                                #[cfg(feature = "test-console")]
+                                console: &mut cvm_hv::p0_gate::SerialConsoleSink,
+                            };
+                            dispatch_unified_hypercall(1, 1, 0, &regs, &mut ctx)
+                        };
+
+                        if regs.rax < 8 {
+                            if res.rax == HvStatus::Ok.as_u64() {
+                                agent_ok_mask |= 1u8 << (regs.rax as u8);
+                            }
+                            if regs.rax == HvCallNumber::MmuMap.as_u64()
+                                && res.rax == HvStatus::Enomem.as_u64()
+                            {
+                                quota_enomem_count += 1;
+                            }
+                            if regs.rax == HvCallNumber::MmuUnmap.as_u64()
+                                && res.rax == HvStatus::Ok.as_u64()
+                                && regs.rdx > 0
+                            {
+                                if let Some(end) = regs.rsi.checked_add(regs.rdx) {
+                                    if res.rsi > regs.rsi && res.rsi < end {
+                                        partial_unmap_count += 1;
+                                    }
+                                }
+                            }
+                            if regs.rax == HvCallNumber::MmuBatch.as_u64()
+                                && res.rdx > 0
+                                && res.rdx < regs.rdx
+                            {
+                                partial_batch_count += 1;
+                            }
+                            if regs.rax == HvCallNumber::SnapCommitAck.as_u64()
+                                && res.rax != HvStatus::Ok.as_u64()
+                            {
+                                snap_ack_err_count += 1;
+                            }
+                        } else if (0x0100..=0x0106).contains(&regs.rax) {
+                            assert_eq!(
+                                res,
+                                HypercallResult::status(HvStatus::Eperm),
+                                "HV30: agent call {:#x} was not rejected with Eperm",
+                                regs.rax
+                            );
+                            p0_eperm_mask |= 1u8 << ((regs.rax - 0x0100) as u8);
+                        }
+
+                        if regs.rax == HvCallNumber::PollOrHalt.as_u64() {
+                            if let Some(code) = read_console_exit(dma_base_ptr) {
+                                guest_exit_code = Some(code);
+                                break;
+                            }
+                        }
+
+                        gprs = exit.gprs;
+                        gprs.rip = exit.gprs.rcx;
+                        gprs.rflags = sanitize_sysret_rflags(exit.gprs.r11);
+                        gprs.rax = res.rax;
+                        gprs.rdx = res.rdx;
+                        gprs.rsi = res.rsi;
+                        gprs.rdi = res.rdi;
+                        gprs.r8 = 0;
+                        gprs.r9 = 0;
+                        gprs.r10 = 0;
+                    }
+                    other => {
+                        dump_console_ring(dma_base_ptr);
+                        panic!(
+                            "HV30: unexpected hv30-guest exit {other:?} vec={} cr2={:#x} err={:#x} rip={:#x}",
+                            exit.frame.vector, exit.frame.cr2, exit.frame.error_code, exit.gprs.rip
+                        );
+                    }
+                }
+            }
+
+            dump_console_ring(dma_base_ptr);
+            assert_eq!(
+                guest_exit_code,
+                Some(0),
+                "HV30: hv30-guest failed or exceeded hypercall step budget (exit={guest_exit_code:?})"
+            );
+            assert_eq!(
+                agent_ok_mask, 0xFF,
+                "HV30: expected all 8 agent hypercalls to succeed (mask={agent_ok_mask:#x})"
+            );
+            assert_eq!(
+                p0_eperm_mask, 0x7F,
+                "HV30: expected all P0 calls 0x0100..=0x0106 rejected with Eperm (mask={p0_eperm_mask:#x})"
+            );
+            assert!(
+                quota_enomem_count >= 1,
+                "HV30: expected PT quota Enomem at least once"
+            );
+            assert!(
+                partial_unmap_count >= 1,
+                "HV30: expected partial MmuUnmap progress at least once"
+            );
+            assert!(
+                partial_batch_count >= 1,
+                "HV30: expected partial MmuBatch progress at least once"
+            );
+            assert!(
+                snap_ack_err_count >= 5,
+                "HV30: expected >= 5 invalid SnapCommitAck rejections, got {snap_ack_err_count}"
+            );
+
+            // Verify test Partition 0 observes P0_EV_SNAP_ACK & P0_EV_AGENT_DOORBELL and
+            // drains both delivered SnapCommitAck notices cleanly via dispatch_unified_hypercall.
+            let p0_events = HV30_P0_SHARED.load_pending_events(Ordering::Acquire);
+            assert_ne!(
+                p0_events & P0_EV_SNAP_ACK,
+                0,
+                "HV30: P0_EV_SNAP_ACK was not raised"
+            );
+            assert_ne!(
+                p0_events & P0_EV_AGENT_DOORBELL,
+                0,
+                "HV30: P0_EV_AGENT_DOORBELL was not raised"
+            );
+            let drained_db = HV30_DOORBELLS
+                .slot(0)
+                .expect("HV30 doorbell slot 0")
+                .drain_pending();
+            assert_eq!(drained_db.agents, 1);
+            assert_ne!(drained_db.queues & 1, 0);
+
+            let out_gpa = HV30_P0_RODATA_END;
+            let poll_regs = HypercallRegs {
+                rax: P0CallNumber::PollSnapCommitAcks.as_u64(),
+                rdi: out_gpa,
+                rsi: 4,
+                ..HypercallRegs::default()
+            };
+            let poll_res = {
+                let mut ctx = UnifiedDispatchCtx {
+                    map,
+                    p0_rodata_end: HV30_P0_RODATA_END,
+                    space_set,
+                    pt_mem,
+                    tlb: &mut tlb,
+                    dma_ops: &mut dma_ops,
+                    arena_reader: &arena_reader,
+                    user_run: &mut user_run,
+                    user_xsave: user_xsave_slot,
+                    xsave_config: &xsave_cfg,
+                    scheduler,
+                    caller_shared: &HV30_P0_SHARED,
+                    worker_shared: &worker_shared,
+                    agent_shared: &agent_shared_slice,
+                    doorbells: &HV30_DOORBELLS,
+                    ack_queues: &HV30_ACK_QUEUES,
+                    active_users: &HV30_ACTIVE_USERS,
+                    p0_mem: &mut p0_mem,
+                    doorbell_ipi: &mut doorbell_ipi,
+                    event_ipi: &mut event_ipi,
+                    timer_backend: &mut timer_backend,
+                    halt_cpu: &mut halt_cpu,
+                    now_fn: &mut now_fn,
+                    p0_ext: &mut ext,
+                    #[cfg(feature = "test-console")]
+                    console: &mut cvm_hv::p0_gate::SerialConsoleSink,
+                };
+                dispatch_unified_hypercall(0, 0, 0, &poll_regs, &mut ctx)
+            };
+            assert_eq!(poll_res.rax, HvStatus::Ok.as_u64());
+            assert_eq!(poll_res.rdx, 2, "HV30: expected 2 SnapCommitAck notices");
+
+            let notice0 = read_notice_le(&p0_mem.buf[HV30_P0_RODATA_END as usize..]);
+            let notice1 = read_notice_le(&p0_mem.buf[HV30_P0_RODATA_END as usize + 8..]);
+            assert_eq!(notice0.partition_id, 1);
+            assert_eq!(notice0.ack_dma_off, snap_ctrl_g2p_slot_offset(0) as u32);
+            assert_eq!(notice1.partition_id, 1);
+            assert_eq!(notice1.ack_dma_off, snap_ctrl_g2p_slot_offset(1) as u32);
+
+            let mut raw0 = [0u8; SNAP_ACK_LEN];
+            let mut raw1 = [0u8; SNAP_ACK_LEN];
+            arena_reader
+                .copy_arena_bytes(notice0.ack_dma_off as usize, &mut raw0)
+                .expect("read slot 0 SnapAck");
+            arena_reader
+                .copy_arena_bytes(notice1.ack_dma_off as usize, &mut raw1)
+                .expect("read slot 1 SnapAck");
+            let ack0 = SnapAck::decode(&raw0).expect("decode slot 0 SnapAck");
+            let ack1 = SnapAck::decode(&raw1).expect("decode slot 1 SnapAck");
+            assert_eq!(
+                ack0,
+                SnapAck::committed(
+                    make_contract_pattern::<16>(0x21),
+                    CONTRACT_SNAP_TXG,
+                    CONTRACT_SNAP_HOLD_ID,
+                    make_contract_pattern::<64>(0x9B),
+                )
+            );
+            assert_eq!(
+                ack1,
+                SnapAck::committed(
+                    GUEST_SNAP_LINEAGE,
+                    GUEST_SNAP_TXG,
+                    GUEST_SNAP_HOLD_ID,
+                    GUEST_SNAP_ROOT,
+                )
+            );
+        }
+    }
+
     #[no_mangle]
     extern "C" fn kmain64(start_info_phys: u64) -> ! {
         cvm_hv::serial::init_com1();
@@ -2153,6 +3200,8 @@ mod boot {
 
         test_core0_p0_gate_and_event_inject(hv_cr3_0, user_root, &lapic);
         test_core0_bounce_io();
+        #[cfg(feature = "hv30-conformance")]
+        hv30::run_conformance(hv_cr3_0, entry_area_pdpt_hpa);
         #[cfg(feature = "tee")]
         {
             // Plain QEMU TCG reports Inactive; full SNP launch bring-up (PSP-validated
@@ -2190,6 +3239,11 @@ mod boot {
         cvm_hv::serial::write_str("\n");
         cvm_hv::serial::write_str(cvm_hv::BOUNCE_IO_BANNER);
         cvm_hv::serial::write_str("\n");
+        #[cfg(feature = "hv30-conformance")]
+        {
+            cvm_hv::serial::write_str(cvm_hv::HV30_CONFORMANCE_BANNER);
+            cvm_hv::serial::write_str("\n");
+        }
         cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }
 

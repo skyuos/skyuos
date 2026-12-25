@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 test-util = []
 agent-kernel = ["dep:linux-abi", "dep:virtio-guest", "dep:snapfs-core"]
+hv30-guest = ["dep:frame-mock"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }
@@ -19,6 +20,8 @@ frame-api = { path = "../frame-api" }
 linux-abi = { path = "../linux-abi", optional = true }
 virtio-guest = { path = "../virtio-guest", optional = true }
 snapfs-core = { path = "../snapfs-core", optional = true }
+# Optional workspace-local crate linked only into the `hv30-guest` conformance binary.
+frame-mock = { path = "../frame-mock", default-features = false, optional = true }
 
 [[bin]]
 name = "agent-kernel"
@@ -26,6 +29,13 @@ path = "src/bin/agent-kernel.rs"
 test = false
 bench = false
 required-features = ["agent-kernel"]
+
+[[bin]]
+name = "hv30-guest"
+path = "src/bin/hv30-guest.rs"
+test = false
+bench = false
+required-features = ["hv30-guest"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
