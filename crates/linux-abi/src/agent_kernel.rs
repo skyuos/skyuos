@@ -13,16 +13,12 @@ use core::fmt;
 use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame};
 use hv_abi::{
     ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
-    USER_VA_LIMIT, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
 };
 use snapfs_core::{
     BlockId, BlockIo, BlockIoError, FsError, FsOps, ObjHandle, PoolLayout, ReadRequest, SnapFs,
     UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
 };
-use virtio_guest::{
-    BlkTransport, VirtioBlk, VirtioBlkError, DEFAULT_BLK_SLOT_DATA_LEN, REQUIRED_BLK_FEATURES,
-    VIRTIO_BLK_NOTIFY_MASK, VIRTIO_BLK_SECTORS_PER_BLOCK,
-};
+use virtio_guest::{BlkTransport, VirtioBlk, VirtioBlkError, VIRTIO_BLK_SECTORS_PER_BLOCK};
 
 use crate::console::{
     init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
@@ -50,7 +46,7 @@ use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
     read_user_timespec, read_user_u64, sys_arch_prctl_with_cow, sys_futex_with_resolver,
     sys_get_robust_list_with_cow, sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address,
-    FutexTable, RseqTable, SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
+    wake_cleared_child_tids, FutexTable, RseqTable, SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
 };
 use crate::misc_syscalls::{
     generate_boot_id, resolve_pseudo_path, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid,
@@ -62,17 +58,17 @@ use crate::misc_syscalls::{
 use crate::page_fault::{resolve_page_fault, PageFaultOutcome};
 use crate::pipe::PipeTable;
 use crate::process::{
-    copy_clone_args_from_user, init_pid, AddrSpaceId, CloneArgs, Credentials, ExitOutcome,
-    ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_VM, SIGSEGV,
+    copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
+    Credentials, ExitOutcome, ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_VM, SIGSEGV,
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::scheduler::{
     clock_gettime, Scheduler, SleepOutcome, TimeSpec, CLOCK_REALTIME, DEFAULT_QUANTUM_NS,
-    NSEC_PER_SEC,
 };
 use crate::signals::{
     deliver_pending_signal, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_rt_sigreturn_or_kill, tgkill_with_outcome, SignalDelivery, SignalTable, SIGBUS,
+    sys_rt_sigreturn_or_kill, tgkill_with_outcome, SignalDelivery, SignalSendOutcome, SignalTable,
+    SIGBUS,
 };
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ARCH_PRCTL, SYS_BRK, SYS_CLOCK_GETTIME,
@@ -94,7 +90,7 @@ use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
 use crate::vm_mappings::MmapFlags;
-use crate::wait_queue::{PollEvents, WaitQueueId, WatcherId};
+use crate::wait_queue::{IoResult, PollEvents, WaitQueueId, WatcherId};
 
 /// Default SnapFS block cache capacity (in 4 KiB blocks) for [`AgentKernel`].
 pub const DEFAULT_SNAPFS_CACHE_CAPACITY: usize = 64;
@@ -320,7 +316,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> fmt::Debug for VirtioBlkBlockIo<D, T> 
 
 impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlkBlockIo<D, T> {
     /// Initializes a [`VirtioBlkBlockIo`] using the standard `hv_abi` `virtio-blk`
-    /// ring/data DMA regions and [`DEFAULT_BLK_SLOT_DATA_LEN`].
+    /// ring/data DMA regions and [`virtio_guest::DEFAULT_BLK_SLOT_DATA_LEN`].
     pub fn new(
         dma: D,
         transport: T,
@@ -418,16 +414,6 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlkBlockIo<D, T> {
 /// Configuration controlling [`AgentKernel::boot`] and [`AgentKernel::run`].
 #[derive(Clone, Debug)]
 pub struct AgentKernelConfig {
-    /// Virtio feature bitmask advertised by the `virtio-blk` device.
-    pub offered_blk_features: u64,
-    /// DMA arena region for the `virtio-blk` split ring.
-    pub blk_ring_region: ArenaRegion,
-    /// DMA arena region for `virtio-blk` metadata and payload slots.
-    pub blk_data_region: ArenaRegion,
-    /// Per-slot payload capacity for `virtio-blk`.
-    pub blk_slot_data_len: usize,
-    /// `HvCall::DmaNotify` bitmask for `virtio-blk`.
-    pub blk_notify_mask: u32,
     /// SnapFS intent log length in 4 KiB blocks.
     pub log_blocks: u64,
     /// SnapFS internal block cache capacity in 4 KiB blocks.
@@ -437,13 +423,16 @@ pub struct AgentKernelConfig {
     /// Optional `HvCall::DmaNotify` bitmask for `CONSOLE_RING` writes and exit status.
     pub console_notify_mask: Option<u32>,
     /// Mount the root SnapFS volume read-only (refuses mutations with `EROFS`).
+    ///
+    /// Callers passing a [`VirtioBlkBlockIo`] must pass the same `read_only` flag
+    /// to both so raw block writes and VFS mutation checks agree.
     pub read_only: bool,
     /// Optional fresh session log key for `SnapFs::open_with_session_key`.
     pub session_log_key: Option<[u8; 32]>,
     /// Environment variables passed to `init`.
     pub envp: Vec<Vec<u8>>,
-    /// Maximum `KernelLoop` transitions before returning `StepLimitExceeded`.
-    pub max_steps: usize,
+    /// Optional cap on `KernelLoop` transitions (`None` = unbounded production loop).
+    pub max_steps: Option<usize>,
     /// `uname(2)` identity exposed to guest processes.
     pub uts: UtsName,
 }
@@ -451,11 +440,6 @@ pub struct AgentKernelConfig {
 impl Default for AgentKernelConfig {
     fn default() -> Self {
         Self {
-            offered_blk_features: REQUIRED_BLK_FEATURES,
-            blk_ring_region: VIRTIO_BLK_RING,
-            blk_data_region: VIRTIO_BLK_DATA,
-            blk_slot_data_len: DEFAULT_BLK_SLOT_DATA_LEN,
-            blk_notify_mask: VIRTIO_BLK_NOTIFY_MASK,
             log_blocks: DEFAULT_LOG_BLOCKS,
             snapfs_cache_capacity: DEFAULT_SNAPFS_CACHE_CAPACITY,
             file_page_cache_capacity: DEFAULT_FILE_PAGE_CACHE_CAPACITY,
@@ -463,18 +447,12 @@ impl Default for AgentKernelConfig {
             read_only: false,
             session_log_key: None,
             envp: Vec::new(),
-            max_steps: DEFAULT_MAX_STEPS,
+            max_steps: None,
             uts: UtsName::skyuos_default(),
         }
     }
 }
 
-/// Safe guest agent kernel managing the root `SnapFs` volume, processes,
-/// address spaces, IPC objects, signals, timers, and `init` lifecycle.
-///
-/// Owns disjoint `frame: F` (user address space + console/control DMA) and
-/// `fs: SnapFs<B>` (`virtio-blk` DMA + doorbell transport) with zero `RefCell`
-/// aliasing and zero `unsafe`.
 #[derive(Clone, Copy, Debug)]
 struct PendingEpollWait {
     epfd: i32,
@@ -484,6 +462,28 @@ struct PendingEpollWait {
     deadline_ns: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PendingSyscall {
+    EpollWait(PendingEpollWait),
+    PipeRead {
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+    },
+    Wait4 {
+        pid: i32,
+        wstatus_ptr: u64,
+        options: u32,
+        rusage_ptr: u64,
+    },
+}
+
+/// Safe guest agent kernel managing the root `SnapFs` volume, processes,
+/// address spaces, IPC objects, signals, timers, and `init` lifecycle.
+///
+/// Owns disjoint `frame: F` (user address space + console/control DMA) and
+/// `fs: SnapFs<B>` (`virtio-blk` DMA + doorbell transport) with zero `RefCell`
+/// aliasing and zero `unsafe`.
 pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = UnseededEntropy> {
     frame: F,
     fs: SnapFs<B>,
@@ -503,9 +503,9 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     entropy: E,
     console: ConsoleRingWriter,
     init_cmdline: ParsedCmdline,
-    pending_epoll: BTreeMap<TaskId, PendingEpollWait>,
+    pending_syscall: BTreeMap<TaskId, PendingSyscall>,
     read_only: bool,
-    max_steps: usize,
+    max_steps: Option<usize>,
     init_exit_code: Option<i32>,
     init_exit_published: bool,
 }
@@ -632,7 +632,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             entropy,
             console,
             init_cmdline: cmdline,
-            pending_epoll: BTreeMap::new(),
+            pending_syscall: BTreeMap::new(),
             read_only: config.read_only,
             max_steps: config.max_steps,
             init_exit_code: None,
@@ -682,8 +682,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut steps = 0usize;
 
         while self.init_exit_code.is_none() {
-            if steps >= self.max_steps {
-                return Err(AgentKernelError::StepLimitExceeded { steps });
+            if let Some(limit) = self.max_steps {
+                if steps >= limit {
+                    return Err(AgentKernelError::StepLimitExceeded { steps });
+                }
             }
 
             if self.procs.pending_teardown_count() > 0 {
@@ -741,13 +743,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
             let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
                 let _ = self.sched.remove_task(tid);
-                self.pending_epoll.remove(&tid);
+                self.pending_syscall.remove(&tid);
                 steps += 1;
                 continue;
             };
 
-            if self.pending_epoll.contains_key(&tid) && task.state == TaskState::Blocked {
-                // Scheduler selected this task because its epoll wait queue or timer woke it.
+            if self.pending_syscall.contains_key(&tid) && task.state == TaskState::Blocked {
+                // Scheduler selected this task because its wait queue, child exit, timer, or signal woke it.
                 task.state = TaskState::Runnable;
                 if let Some(rec) = self.procs.process_mut(tid) {
                     rec.task.state = TaskState::Runnable;
@@ -760,10 +762,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 continue;
             }
 
-            // Complete any pending blocked epoll_wait before re-entering user mode
-            // so ready epoll_events are copied to `events_va` and `rax = n` (never spurious 0).
-            if let Some(wait) = self.pending_epoll.remove(&tid) {
-                match self.resume_pending_epoll(&mut task, wait) {
+            // Complete any pending blocked syscall (`epoll_wait`, `read(pipe)`, `wait4`)
+            // before re-entering user mode so the caller receives the real return value.
+            if let Some(pending) = self.pending_syscall.remove(&tid) {
+                match self.resume_pending_syscall(&mut task, pending) {
                     Ok(Some(ret)) => {
                         task.regs.rax = ret;
                         if let Some(rec) = self.procs.process_mut(tid) {
@@ -774,10 +776,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                     }
                     Ok(None) => {
-                        // Still waiting; task was re-blocked with remaining timeout.
                         if let Some(rec) = self.procs.process_mut(tid) {
                             rec.task.state = TaskState::Blocked;
                         }
+                        let _ = self.sched.block_current();
                         steps += 1;
                         continue;
                     }
@@ -863,10 +865,117 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         Ok(code)
     }
 
+    fn resume_pending_syscall(
+        &mut self,
+        task: &mut Task,
+        pending: PendingSyscall,
+    ) -> Result<Option<u64>, Errno> {
+        let tid = task.tid;
+        let asid = task.asid();
+        let (as_id, fd_id) = {
+            let rec = self.procs.process(tid).ok_or(Errno::ESRCH)?;
+            (rec.addr_space, rec.fd_table)
+        };
+        let has_signal = !self.signals.pending_mask(tid, task.tgid).is_empty();
+        match pending {
+            PendingSyscall::EpollWait(wait) => {
+                self.resume_pending_epoll(task, as_id, wait, has_signal)
+            }
+            PendingSyscall::PipeRead { fd, buf_va, len } => {
+                if has_signal {
+                    return Err(Errno::EINTR);
+                }
+                let mut kbuf = vec![0u8; len];
+                let res = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.pipes.read_fd_for_task_with_hook(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        &mut self.sched,
+                        &mut self.epolls,
+                    )?
+                };
+                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                match res.0 {
+                    IoResult::Completed(got) => {
+                        ensure_user_writable_any(
+                            &mut self.frame,
+                            &mut self.procs,
+                            &mut self.frame_alloc,
+                            &mut self.file_cache,
+                            &mut self.fs,
+                            as_id,
+                            asid,
+                            buf_va,
+                            len,
+                        )?;
+                        copy_to_user_chunked(
+                            &mut self.frame,
+                            asid,
+                            buf_va,
+                            &kbuf[..got],
+                            |_, _| Ok(()),
+                        )?;
+                        Ok(Some(got as u64))
+                    }
+                    IoResult::Blocked => {
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::PipeRead { fd, buf_va, len });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::Wait4 {
+                pid,
+                wstatus_ptr,
+                options,
+                rusage_ptr,
+            } => {
+                let outcome = self.procs.sys_wait4(
+                    self.frame.user_space_mut(),
+                    &mut self.frame_alloc,
+                    &mut self.sched,
+                    tid,
+                    pid,
+                    wstatus_ptr,
+                    options,
+                    rusage_ptr,
+                )?;
+                match outcome {
+                    SyscallOutcome::Return(ret) => Ok(Some(ret)),
+                    SyscallOutcome::Yield(_) => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::Wait4 {
+                                pid,
+                                wstatus_ptr,
+                                options,
+                                rusage_ptr,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                    SyscallOutcome::Exit(c) | SyscallOutcome::ExitGroup(c) => {
+                        task.state = TaskState::Exited(c);
+                        Ok(Some(c as u64))
+                    }
+                }
+            }
+        }
+    }
+
     fn resume_pending_epoll(
         &mut self,
         task: &mut Task,
+        as_id: AddrSpaceId,
         wait: PendingEpollWait,
+        has_signal: bool,
     ) -> Result<Option<u64>, Errno> {
         let tid = task.tid;
         let asid = task.asid();
@@ -900,6 +1009,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     for ev in &ev_buf[..n] {
                         raw.extend_from_slice(&ev.to_le_bytes());
                     }
+                    ensure_user_writable_any(
+                        &mut self.frame,
+                        &mut self.procs,
+                        &mut self.frame_alloc,
+                        &mut self.file_cache,
+                        &mut self.fs,
+                        as_id,
+                        asid,
+                        wait.events_va,
+                        raw.len(),
+                    )?;
                     copy_to_user_chunked(&mut self.frame, asid, wait.events_va, &raw, |_, _| {
                         Ok(())
                     })?;
@@ -909,6 +1029,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             EpollWaitOutcome::Ready(_)
             | EpollWaitOutcome::Blocked
             | EpollWaitOutcome::BlockedUntil { .. } => {
+                if has_signal {
+                    return Err(Errno::EINTR);
+                }
                 let remaining_ms = match wait.deadline_ns {
                     None => -1,
                     Some(d) => {
@@ -940,6 +1063,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             for ev in &ev_buf[..n] {
                                 raw.extend_from_slice(&ev.to_le_bytes());
                             }
+                            ensure_user_writable_any(
+                                &mut self.frame,
+                                &mut self.procs,
+                                &mut self.frame_alloc,
+                                &mut self.file_cache,
+                                &mut self.fs,
+                                as_id,
+                                asid,
+                                wait.events_va,
+                                raw.len(),
+                            )?;
                             copy_to_user_chunked(
                                 &mut self.frame,
                                 asid,
@@ -951,17 +1085,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         Ok(Some(n as u64))
                     }
                     EpollWaitOutcome::Blocked => {
-                        self.pending_epoll.insert(tid, wait);
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::EpollWait(wait));
                         task.state = TaskState::Blocked;
                         Ok(None)
                     }
                     EpollWaitOutcome::BlockedUntil { deadline_ns } => {
-                        self.pending_epoll.insert(
+                        self.pending_syscall.insert(
                             tid,
-                            PendingEpollWait {
+                            PendingSyscall::EpollWait(PendingEpollWait {
                                 deadline_ns: Some(deadline_ns),
                                 ..wait
-                            },
+                            }),
                         );
                         task.state = TaskState::Blocked;
                         Ok(None)
@@ -1030,7 +1165,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.handle_exit_outcome(outcome, parent_tgid, group_tgid);
         } else {
             let _ = self.sched.remove_task(tid);
-            self.pending_epoll.remove(&tid);
+            self.pending_syscall.remove(&tid);
         }
     }
 
@@ -1041,9 +1176,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         group_tgid: TaskId,
     ) {
         let init_tid = init_pid();
+        if !outcome.cleared_child_tids.is_empty() {
+            let _ = wake_cleared_child_tids(
+                &mut self.futexes,
+                &outcome.cleared_child_tids,
+                &mut self.sched,
+            );
+        }
         for exited_tid in &outcome.terminated_tids {
             let _ = self.sched.remove_task(*exited_tid);
-            self.pending_epoll.remove(exited_tid);
+            self.pending_syscall.remove(exited_tid);
             self.rseqs.remove_task(*exited_tid);
             self.signals.release_task(*exited_tid);
         }
@@ -1105,7 +1247,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.publish_init_exit_once(128 + (sig as i32));
             }
             let _ = self.sched.remove_task(tid);
-            self.pending_epoll.remove(&tid);
+            self.pending_syscall.remove(&tid);
         }
     }
 
@@ -1159,7 +1301,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     entropy: &mut self.entropy,
                     console: &self.console,
                     init_cmdline: &self.init_cmdline.path,
-                    pending_epoll: &mut self.pending_epoll,
+                    pending_syscall: &mut self.pending_syscall,
                     pending_exit: &mut pending_exit,
                     read_only: self.read_only,
                     init_exit_published: &mut self.init_exit_published,
@@ -1504,6 +1646,69 @@ impl EpollSource for CombinedEpollSource<'_> {
     }
 }
 
+/// Faults in every page of `[user_va, user_va + len)` for writing (handling
+/// anonymous `DemandZero`/`CoW` pages AND file-backed `MAP_PRIVATE` CoW/demand
+/// pages) so subsequent `copy_to_user_chunked` writes never hit false `-EFAULT`
+/// or discard already-consumed IPC state.
+#[allow(clippy::too_many_arguments)]
+fn ensure_user_writable_any<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    as_id: AddrSpaceId,
+    asid: u16,
+    user_va: u64,
+    len: usize,
+) -> Result<(), Errno> {
+    if len == 0 {
+        return Ok(());
+    }
+    validate_user_range(user_va, len)?;
+    let last_byte = user_va + (len as u64 - 1);
+    let mut page_va = user_va & !(PAGE_SIZE - 1);
+    let last_page = last_byte & !(PAGE_SIZE - 1);
+    let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EFAULT)?;
+    while page_va <= last_page {
+        let (prot, has_file_backing) = {
+            let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
+            (vma.prot, vma.file_backing.is_some())
+        };
+        if !prot.contains(ProtFlags::WRITE) {
+            return Err(Errno::EFAULT);
+        }
+        if has_file_backing {
+            if let FileFaultOutcome::Sigbus { .. } = resolve_file_page_fault(
+                frame.user_space_mut(),
+                frame_alloc,
+                vmas,
+                file_cache,
+                fs,
+                asid,
+                page_va,
+                0x06, // write | user
+            )? {
+                return Err(Errno::EIO);
+            }
+        } else {
+            ensure_user_writable_with_cow(
+                frame.user_space_mut(),
+                frame_alloc,
+                vmas,
+                asid,
+                page_va,
+                1,
+            )?;
+        }
+        match page_va.checked_add(PAGE_SIZE) {
+            Some(next) => page_va = next,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     fs: &'a mut SnapFs<B>,
     fs_ctx: &'a mut FsContext,
@@ -1522,40 +1727,61 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
     init_cmdline: &'a [u8],
-    pending_epoll: &'a mut BTreeMap<TaskId, PendingEpollWait>,
+    pending_syscall: &'a mut BTreeMap<TaskId, PendingSyscall>,
     pending_exit: &'a mut Option<(ExitOutcome, Option<TaskId>, TaskId)>,
     read_only: bool,
     init_exit_published: &'a mut bool,
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
-    /// Checks every page of `[user_va, user_va + len)` is mapped with `ProtFlags::WRITE`
-    /// inside `as_id`'s VMAs before consuming non-seekable IPC bytes/counters.
-    fn validate_writable_vmas(
-        &self,
+    fn ensure_writable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
         as_id: AddrSpaceId,
+        asid: u16,
         user_va: u64,
         len: usize,
     ) -> Result<(), Errno> {
-        if len == 0 {
-            return Ok(());
-        }
-        validate_user_range(user_va, len)?;
-        let (_, vmas, _) = self.procs.addr_space(as_id).ok_or(Errno::EFAULT)?;
-        let last_byte = user_va + (len as u64 - 1);
-        let mut page_va = user_va & !(PAGE_SIZE - 1);
-        let last_page = last_byte & !(PAGE_SIZE - 1);
-        while page_va <= last_page {
-            let (prot, _, _) = vmas.page_slot(page_va).ok_or(Errno::EFAULT)?;
-            if !prot.contains(ProtFlags::WRITE) {
-                return Err(Errno::EFAULT);
+        ensure_user_writable_any(
+            frame,
+            self.procs,
+            self.frame_alloc,
+            self.file_cache,
+            self.fs,
+            as_id,
+            asid,
+            user_va,
+            len,
+        )
+    }
+
+    fn apply_signal_send_outcome(&mut self, outcome: SignalSendOutcome) {
+        for wtid in outcome.wake_tids {
+            if let Some(rec) = self.procs.process_mut(wtid) {
+                if rec.task.state == TaskState::Blocked {
+                    rec.task.state = TaskState::Runnable;
+                }
             }
-            match page_va.checked_add(PAGE_SIZE) {
-                Some(next) => page_va = next,
-                None => break,
+            if let Some(st) = self.sched.task_mut(wtid) {
+                if st.state == TaskState::Blocked {
+                    st.state = TaskState::Runnable;
+                }
             }
+            let _ = self.sched.enqueue(wtid);
         }
-        Ok(())
+        for (parent_tgid, _sig) in outcome.parent_notifications {
+            if let Some(rec) = self.procs.process_mut(parent_tgid) {
+                if rec.task.state == TaskState::Blocked {
+                    rec.task.state = TaskState::Runnable;
+                }
+            }
+            if let Some(st) = self.sched.task_mut(parent_tgid) {
+                if st.state == TaskState::Blocked {
+                    st.state = TaskState::Runnable;
+                }
+            }
+            let _ = self.sched.enqueue(parent_tgid);
+        }
     }
 
     /// Reads and validates a user `struct iovec[iovcnt]` array.
@@ -1868,17 +2094,45 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
-                        self.validate_writable_vmas(as_id, buf_va, chunk)?;
+                        self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
                         let mut kbuf = vec![0u8; chunk];
-                        let got = self.pipe_read_wake(fd_id, fd, &mut kbuf)?;
-                        copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| Ok(()))?;
-                        got as u64
+                        let res = {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            self.pipes.read_fd_for_task_with_hook(
+                                fds,
+                                fd,
+                                &mut kbuf,
+                                self.sched,
+                                self.epolls,
+                            )?
+                        };
+                        let _ = self.epolls.flush_wakeups(self.sched);
+                        match res.0 {
+                            IoResult::Completed(got) => {
+                                copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| {
+                                    Ok(())
+                                })?;
+                                got as u64
+                            }
+                            IoResult::Blocked => {
+                                self.pending_syscall.insert(
+                                    tid,
+                                    PendingSyscall::PipeRead {
+                                        fd,
+                                        buf_va,
+                                        len: chunk,
+                                    },
+                                );
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
                     }
                     OfdKind::EventFd(_) => {
                         if len < 8 {
                             return Err(Errno::EINVAL);
                         }
-                        self.validate_writable_vmas(as_id, buf_va, 8)?;
+                        self.ensure_writable(frame, as_id, asid, buf_va, 8)?;
                         let mut kbuf = [0u8; 8];
                         let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
                         copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| Ok(()))?;
@@ -2012,7 +2266,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
-                            self.validate_writable_vmas(as_id, iov.iov_base, l)?;
+                            self.ensure_writable(frame, as_id, asid, iov.iov_base, l)?;
                         }
                         let mut total = 0u64;
                         for iov in &iovs {
@@ -2052,7 +2306,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         if target.iov_len < 8 {
                             return Err(Errno::EINVAL);
                         }
-                        self.validate_writable_vmas(as_id, target.iov_base, 8)?;
+                        self.ensure_writable(frame, as_id, asid, target.iov_base, 8)?;
                         let mut kbuf = [0u8; 8];
                         let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
                         copy_to_user_chunked(
@@ -2266,11 +2520,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let path_va = args.args[1];
                 let flags = args.args[2] as u32;
                 let mode = args.args[3] as u32;
-                if self.read_only
-                    && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC)) != 0)
-                {
-                    return Err(Errno::EROFS);
-                }
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_EXEC_PATH_LEN)?;
                 if matches!(resolve_pseudo_path(&path)?, PseudoPathMatch::Node(_)) {
@@ -2315,6 +2564,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     return Ok(SyscallOutcome::Return(fd as u64));
                 }
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                if self.read_only
+                    && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC)) != 0)
+                {
+                    return Err(Errno::EROFS);
+                }
                 let fd = sys_openat(
                     frame,
                     task,
@@ -2648,6 +2902,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_PIPE2 => {
                 let pair_va = args.args[0];
                 let flags = args.args[1] as u32;
+                self.ensure_writable(frame, as_id, asid, pair_va, 8)?;
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 let pair = self.pipes.pipe2(fds, flags)?;
                 let mut raw = [0u8; 8];
@@ -2735,34 +2990,35 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             raw.extend_from_slice(&ev.to_le_bytes());
                         }
                         if !raw.is_empty() {
+                            self.ensure_writable(frame, as_id, asid, events_va, raw.len())?;
                             copy_to_user_chunked(frame, asid, events_va, &raw, |_, _| Ok(()))?;
                         }
                         Ok(SyscallOutcome::Return(n as u64))
                     }
                     EpollWaitOutcome::Blocked => {
-                        self.pending_epoll.insert(
+                        self.pending_syscall.insert(
                             tid,
-                            PendingEpollWait {
+                            PendingSyscall::EpollWait(PendingEpollWait {
                                 epfd,
                                 events_va,
                                 maxevents,
                                 sigmask,
                                 deadline_ns: None,
-                            },
+                            }),
                         );
                         task.state = TaskState::Blocked;
                         Ok(SyscallOutcome::Yield(0))
                     }
                     EpollWaitOutcome::BlockedUntil { deadline_ns } => {
-                        self.pending_epoll.insert(
+                        self.pending_syscall.insert(
                             tid,
-                            PendingEpollWait {
+                            PendingSyscall::EpollWait(PendingEpollWait {
                                 epfd,
                                 events_va,
                                 maxevents,
                                 sigmask,
                                 deadline_ns: Some(deadline_ns),
-                            },
+                            }),
                         );
                         task.state = TaskState::Blocked;
                         Ok(SyscallOutcome::Yield(0))
@@ -2875,7 +3131,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let child_task = child_rec.task.clone();
                     self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
                     self.signals.fork_sighand(sighand_id, child_sighand);
-                    let _ = self.sched.spawn(child_task);
+                    self.sched.spawn(child_task)?;
                 }
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
@@ -2926,7 +3182,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
                     }
-                    let _ = self.sched.spawn(child_task);
+                    self.sched.spawn(child_task)?;
                 }
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
@@ -2960,7 +3216,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
                     }
-                    let _ = self.sched.spawn(child_task);
+                    self.sched.spawn(child_task)?;
                 }
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
@@ -2976,47 +3232,78 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
                     .map_err(Errno::from)?;
                 let params = ExecveParams::new(&path, &argv_refs, &envp_refs, creds, random16);
-                let mut old_vmas = {
-                    let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                    core::mem::take(vmas)
-                };
                 let res = {
-                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                    execve_elf(
-                        frame.user_space_mut(),
-                        self.frame_alloc,
-                        self.file_cache,
-                        self.fs,
-                        task,
-                        &mut old_vmas,
-                        fds,
-                        asid,
-                        &path,
-                        &params,
-                    )
+                    let (_, _, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
+                    let _ = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    let mut old_vmas = {
+                        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
+                        core::mem::take(vmas)
+                    };
+                    let inner = {
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        execve_elf(
+                            frame.user_space_mut(),
+                            self.frame_alloc,
+                            self.file_cache,
+                            self.fs,
+                            task,
+                            &mut old_vmas,
+                            fds,
+                            asid,
+                            &path,
+                            &params,
+                        )
+                    };
+                    if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
+                        *vmas = old_vmas;
+                    }
+                    inner
                 };
-                if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
-                    *vmas = old_vmas;
-                }
                 let res = res.map_err(|e| e.errno())?;
+                if let Some((old_asid, mut pending_vmas)) = res.pending_teardown {
+                    let _ =
+                        pending_vmas.teardown(frame.user_space_mut(), self.frame_alloc, old_asid);
+                }
                 for closed_ofd in &res.cloexec_closed {
                     self.release_ofd(closed_ofd);
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.rseqs.remove_task(tid);
-                self.pending_epoll.remove(&tid);
+                self.pending_syscall.remove(&tid);
+                if let Some(_err) = res.teardown_error {
+                    return Err(Errno::EIO);
+                }
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_WAIT4 => self.procs.sys_wait4(
-                frame.user_space_mut(),
-                self.frame_alloc,
-                self.sched,
-                tid,
-                args.args[0] as i32,
-                args.args[1],
-                args.args[2] as u32,
-                args.args[3],
-            ),
+            SYS_WAIT4 => {
+                let pid = args.args[0] as i32;
+                let wstatus_ptr = args.args[1];
+                let options = args.args[2] as u32;
+                let rusage_ptr = args.args[3];
+                let outcome = self.procs.sys_wait4(
+                    frame.user_space_mut(),
+                    self.frame_alloc,
+                    self.sched,
+                    tid,
+                    pid,
+                    wstatus_ptr,
+                    options,
+                    rusage_ptr,
+                )?;
+                if matches!(outcome, SyscallOutcome::Yield(_)) {
+                    self.pending_syscall.insert(
+                        tid,
+                        PendingSyscall::Wait4 {
+                            pid,
+                            wstatus_ptr,
+                            options,
+                            rusage_ptr,
+                        },
+                    );
+                    task.state = TaskState::Blocked;
+                }
+                Ok(outcome)
+            }
 
             // --- Futex / TLS / rseq / robust list ---
             SYS_SET_TID_ADDRESS => Ok(SyscallOutcome::Return(sys_set_tid_address(
@@ -3142,17 +3429,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(task.regs.rax))
             }
             SYS_KILL => {
-                let _ = kill_with_outcome(
+                let outcome = kill_with_outcome(
                     self.procs,
                     self.signals,
                     tid,
                     args.args[0] as i32,
                     args.args[1] as i32,
                 )?;
+                self.apply_signal_send_outcome(outcome);
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_TGKILL => {
-                let _ = tgkill_with_outcome(
+                let outcome = tgkill_with_outcome(
                     self.procs,
                     self.signals,
                     tid,
@@ -3160,12 +3448,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[1] as i32,
                     args.args[2] as i32,
                 )?;
+                self.apply_signal_send_outcome(outcome);
                 Ok(SyscallOutcome::Return(0))
             }
 
             // --- Timers / Clocks ---
             SYS_CLOCK_GETTIME => {
                 let ts = clock_gettime(frame, args.args[0] as i32)?;
+                self.ensure_writable(frame, as_id, asid, args.args[1], 16)?;
                 copy_to_user_chunked(frame, asid, args.args[1], &ts.to_le_bytes(), |_, _| Ok(()))?;
                 Ok(SyscallOutcome::Return(0))
             }
@@ -3175,6 +3465,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let mut raw = [0u8; TIMEVAL_SIZE];
                     raw[0..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
                     raw[8..16].copy_from_slice(&(ts.tv_nsec / 1000).to_le_bytes());
+                    self.ensure_writable(frame, as_id, asid, args.args[0], TIMEVAL_SIZE)?;
                     copy_to_user_chunked(frame, asid, args.args[0], &raw, |_, _| Ok(()))?;
                 }
                 Ok(SyscallOutcome::Return(0))
@@ -3233,17 +3524,32 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 self.fs_ctx,
                 args.args[0] as u32,
             ))),
-            SYS_UNAME => Ok(SyscallOutcome::Return(sys_uname(
-                frame,
-                asid,
-                args.args[0],
-                self.misc.uts(),
-            )?)),
+            SYS_UNAME => {
+                self.ensure_writable(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[0],
+                    crate::misc_syscalls::UTSNAME_SIZE,
+                )?;
+                Ok(SyscallOutcome::Return(sys_uname(
+                    frame,
+                    asid,
+                    args.args[0],
+                    self.misc.uts(),
+                )?))
+            }
             SYS_SYSINFO => {
                 let total = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
                 let free = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
-                let _uptime_secs = frame.monotonic_ns() / NSEC_PER_SEC;
                 let proc_count = self.procs.thread_group_count();
+                self.ensure_writable(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[0],
+                    crate::misc_syscalls::SYSINFO_SIZE,
+                )?;
                 Ok(SyscallOutcome::Return(sys_sysinfo(
                     frame,
                     asid,
@@ -3287,11 +3593,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 args.args[2],
             )?)),
             SYS_GETRANDOM => {
+                let len = usize::try_from(args.args[1]).map_err(|_| Errno::EINVAL)?;
+                self.ensure_writable(frame, as_id, asid, args.args[0], len)?;
                 let outcome = sys_getrandom(
                     frame,
                     asid,
                     args.args[0],
-                    usize::try_from(args.args[1]).map_err(|_| Errno::EINVAL)?,
+                    len,
                     args.args[2] as u32,
                     self.entropy,
                 )?;
@@ -3300,10 +3608,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     EntropyIoOutcome::WouldBlock => Err(Errno::EAGAIN),
                 }
             }
-            _ => {
-                let _ = USER_VA_LIMIT;
-                Err(Errno::ENOSYS)
-            }
+            _ => Err(Errno::ENOSYS),
         }
     }
 }
@@ -3348,13 +3653,13 @@ mod tests {
     };
     use hv_abi::{
         BootInfo, UserExitInfo, UserExitReason, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
-        VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET, VRING_DESC_SIZE,
-        VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
+        VIRTIO_BLK_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET,
+        VRING_DESC_SIZE, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
     use snapfs_core::{CreateAttrs, FsOps, PoolLayout, SnapFs, BLOCK_SIZE};
     use virtio_guest::{
-        Desc, RING_MASK, VIRTIO_BLK_REQ_HDR_SIZE, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
-        VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+        Desc, REQUIRED_BLK_FEATURES, RING_MASK, VIRTIO_BLK_NOTIFY_MASK, VIRTIO_BLK_REQ_HDR_SIZE,
+        VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
     };
 
     use super::*;
@@ -3756,7 +4061,7 @@ mod tests {
         AgentKernelConfig {
             log_blocks,
             read_only,
-            max_steps: 200,
+            max_steps: Some(200),
             ..AgentKernelConfig::default()
         }
     }
@@ -4090,7 +4395,7 @@ mod tests {
                 pipe_w.store(w, Ordering::SeqCst);
             }
             let prev_max = kernel.max_steps;
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
             kernel.max_steps = prev_max;
             steps += 1;
@@ -4207,7 +4512,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(7));
@@ -4288,7 +4593,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(128 + SIGBUS as i32));
@@ -4368,7 +4673,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(0));
@@ -4693,7 +4998,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(0));
@@ -4716,16 +5021,24 @@ mod tests {
             | crate::process::CLONE_SIGHAND
             | crate::process::CLONE_THREAD;
 
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
         frame
             .user_space_mut()
             .set_run_user_callback(Some(Box::new(move |asid, regs| {
                 let _ = asid;
-                if regs.r13 == 0xDEAD_BEEF {
+                if regs.r13 == 0xDEAD_BEEF
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    worker_started_cb.store(2, Ordering::SeqCst);
                     match worker_step_cb.fetch_add(1, Ordering::SeqCst) {
                         0 => syscall_exit(SYS_GETTID, 0, 0, 0, 0, 0, regs),
                         _ => syscall_exit(SYS_EXIT, 33, 0, 0, 0, 0, regs),
                     }
                 } else {
+                    if regs.r13 == 0xDEAD_BEEF {
+                        regs.r13 = 0;
+                    }
                     match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
                         0 => syscall_exit(
                             SYS_MMAP,
@@ -4754,7 +5067,33 @@ mod tests {
             DeterministicEntropySource::from_u64(33),
         )
         .unwrap();
-        let exit_code = kernel.run().unwrap();
+        let mut leader_exited_checked = false;
+        for _ in 0..32 {
+            if !leader_exited_checked
+                && leader_step.load(Ordering::SeqCst) >= 3
+                && worker_step.load(Ordering::SeqCst) < 2
+            {
+                assert_eq!(
+                    kernel.init_exit_code(),
+                    None,
+                    "leader SYS_EXIT must not publish init exit while worker thread is alive"
+                );
+                assert_eq!(read_exit_status(kernel.frame()).0, 0);
+                leader_exited_checked = true;
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert!(
+            leader_exited_checked,
+            "leader must exit before worker finishes"
+        );
+        let exit_code = kernel
+            .init_exit_code()
+            .expect("worker exit must terminate init");
         // Worker exited last with status 33 (not leader's 5), and leader tgid (1) was released.
         assert_eq!(exit_code, 33);
         let init_tid = init_pid();
@@ -4898,7 +5237,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert_eq!(kernel.init_exit_code(), Some(0));
@@ -5028,7 +5367,7 @@ mod tests {
             if kernel.init_exit_code().is_some() {
                 break;
             }
-            kernel.max_steps = 1;
+            kernel.max_steps = Some(1);
             let _ = kernel.run();
         }
         assert!(
@@ -5039,5 +5378,446 @@ mod tests {
         let got_ev = EpollEvent::from_le_bytes(ev_raw);
         assert_eq!(got_ev.data, 0x1234_5678_9ABC_DEF0);
         assert!((got_ev.events & crate::epoll::EPOLLIN) != 0);
+    }
+
+    #[test]
+    fn cow_page_writes_via_clock_gettime_uname_and_pipe_read_succeed_after_fork() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"c", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid != 1 {
+                    return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+                }
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        3 * PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => syscall_exit(SYS_PIPE2, scratch, 0, 0, 0, 0, regs),
+                    2 => {
+                        let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_WRITE, w, scratch + 64, 5, 0, 0, regs)
+                    }
+                    // Fork marks all 3 pages of `scratch` CoW.
+                    3 => {
+                        assert_eq!(regs.rax, 5);
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                    }
+                    // Write into CoW page 0 via clock_gettime, page 1 via uname, page 2 via pipe read.
+                    4 => syscall_exit(
+                        SYS_CLOCK_GETTIME,
+                        CLOCK_MONOTONIC as u64,
+                        scratch + 128,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    ),
+                    5 => {
+                        assert_eq!(
+                            regs.rax, 0,
+                            "clock_gettime must fault CoW page without EFAULT"
+                        );
+                        syscall_exit(SYS_UNAME, scratch + PAGE_SIZE, 0, 0, 0, 0, regs)
+                    }
+                    6 => {
+                        assert_eq!(regs.rax, 0, "uname must fault CoW page without EFAULT");
+                        let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, r, scratch + 2 * PAGE_SIZE, 5, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(
+                            regs.rax, 5,
+                            "pipe read into CoW page must return all 5 bytes without losing data"
+                        );
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(66),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut got_pipe = [0u8; 5];
+        for _ in 0..32 {
+            let cur = step.load(Ordering::SeqCst);
+            if !staged && cur == 2 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch + 64, b"CoW!!")
+                    .unwrap();
+                staged = true;
+            }
+            if cur == 7 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 2 * PAGE_SIZE, &mut got_pipe)
+                    .unwrap();
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(&got_pipe, b"CoW!!");
+    }
+
+    #[test]
+    fn blocking_pipe_read_wakes_on_write_and_kill_wakes_blocked_task() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"b", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_done = Arc::new(AtomicUsize::new(0));
+        let worker_done_cb = Arc::clone(&worker_done);
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                if regs.r13 == 0xB10C
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    if worker_done_cb.swap(1, Ordering::SeqCst) == 0 {
+                        worker_started_cb.store(2, Ordering::SeqCst);
+                        let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_WRITE, w, scratch + 64, 4, 0, 0, regs)
+                    } else {
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                    }
+                } else {
+                    if regs.r13 == 0xB10C {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_PIPE2, scratch, 0, 0, 0, 0, regs),
+                        2 => {
+                            regs.r13 = 0xB10C;
+                            syscall_exit(SYS_CLONE, clone_flags, scratch + PAGE_SIZE, 0, 0, 0, regs)
+                        }
+                        3 => {
+                            // Blocks on empty pipe until worker writes "wake"; resumes returning 4.
+                            let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(SYS_READ, r, scratch + 128, 4, 0, 0, regs)
+                        }
+                        4 => {
+                            assert_eq!(regs.rax, 4, "blocking pipe read must return 4 after wake");
+                            syscall_exit(SYS_GETPID, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(77),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut got = [0u8; 4];
+        for _ in 0..32 {
+            let cur = leader_step.load(Ordering::SeqCst);
+            if !staged && cur == 2 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch + 64, b"wake")
+                    .unwrap();
+                staged = true;
+            }
+            if cur == 5 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut got)
+                    .unwrap();
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(&got, b"wake");
+    }
+
+    #[test]
+    fn erofs_matrix_and_dev_null_allowed_on_read_only_root() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"r", 0);
+        let (disk, _layout) =
+            build_root_snapfs_image(&[("/bin/init", &init_elf), ("/ro.txt", b"readonly")]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, true, false);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let ro_fd = Arc::new(AtomicUsize::new(0));
+        let ro_fd_cb = Arc::clone(&ro_fd);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    // /dev/null opened O_WRONLY MUST succeed even on a read-only root.
+                    1 => syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD as u64,
+                        scratch,
+                        1, /* O_WRONLY */
+                        0,
+                        0,
+                        regs,
+                    ),
+                    2 => {
+                        assert!(regs.rax >= 3, "/dev/null O_WRONLY must succeed on ro root");
+                        syscall_exit(SYS_WRITE, regs.rax, scratch + 64, 4, 0, 0, regs)
+                    }
+                    3 => {
+                        assert_eq!(regs.rax, 4);
+                        syscall_exit(
+                            SYS_OPENAT,
+                            AT_FDCWD as u64,
+                            scratch + 64,
+                            O_RDONLY as u64,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    4 => {
+                        ro_fd_cb.store(regs.rax as usize, Ordering::SeqCst);
+                        syscall_exit(SYS_PWRITE64, regs.rax, scratch + 64, 4, 0, 0, regs)
+                    }
+                    5 => {
+                        assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                        syscall_exit(
+                            SYS_FTRUNCATE,
+                            ro_fd_cb.load(Ordering::SeqCst) as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    6 => {
+                        assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                        syscall_exit(
+                            SYS_RENAMEAT2,
+                            AT_FDCWD as u64,
+                            scratch + 64,
+                            AT_FDCWD as u64,
+                            scratch + 128,
+                            0,
+                            regs,
+                        )
+                    }
+                    7 => {
+                        assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                        syscall_exit(SYS_UNLINK, scratch + 64, 0, 0, 0, 0, regs)
+                    }
+                    8 => {
+                        assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                        syscall_exit(
+                            SYS_OPENAT,
+                            AT_FDCWD as u64,
+                            scratch + 64,
+                            O_TRUNC as u64,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, true),
+            DeterministicEntropySource::from_u64(88),
+        )
+        .unwrap();
+        let mut staged = false;
+        for _ in 0..24 {
+            if !staged && step.load(Ordering::SeqCst) == 1 {
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch, b"/dev/null\0").unwrap();
+                vm.copy_to_user(1, scratch + 64, b"/ro.txt\0").unwrap();
+                vm.copy_to_user(1, scratch + 128, b"/ro2.txt\0").unwrap();
+                staged = true;
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+    }
+
+    #[test]
+    fn arg_validation_cmdline_dot_and_unknown_syscall() {
+        let mut bi = BootInfo::zeroed();
+        let dot_cmd = b"/bin/./init";
+        bi.init_cmdline_len = dot_cmd.len() as u32;
+        bi.init_cmdline[..dot_cmd.len()].copy_from_slice(dot_cmd);
+        assert_eq!(parse_init_cmdline(&bi), Err(CmdlineError::InvalidExecPath));
+
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"a", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let scratch = TEST_SCRATCH_VA;
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    // Unknown syscall returns ENOSYS.
+                    1 => syscall_exit(999, 0, 0, 0, 0, 0, regs),
+                    // epoll_wait with maxevents == 0 returns EINVAL.
+                    2 => {
+                        assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                        syscall_exit(SYS_EPOLL_WAIT, 99, scratch, 0, 0, 0, regs)
+                    }
+                    // eventfd read with len < 8 returns EINVAL.
+                    3 => {
+                        assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                        syscall_exit(SYS_EVENTFD2, 0, 0, 0, 0, 0, regs)
+                    }
+                    4 => syscall_exit(SYS_READ, regs.rax, scratch, 4, 0, 0, regs),
+                    // writev with iovcnt > UIO_MAXIOV returns EINVAL.
+                    5 => {
+                        assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                        syscall_exit(
+                            SYS_WRITEV,
+                            STDOUT_FD as u64,
+                            scratch,
+                            (UIO_MAXIOV + 1) as u64,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(91),
+        )
+        .unwrap();
+        assert_eq!(kernel.run().unwrap(), 0);
     }
 }

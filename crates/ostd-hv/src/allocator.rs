@@ -589,4 +589,29 @@ mod tests {
         assert_eq!(heap.bump_cursor(), None);
         assert_eq!(heap.free_list_len(), None);
     }
+
+    #[test]
+    fn exact_oom_and_invalid_dealloc_boundaries() {
+        let heap = BumpFreeListAllocator::<128>::new();
+        let l64 = Layout::from_size_align(64, 16).unwrap();
+        let l16 = Layout::from_size_align(16, 16).unwrap();
+        unsafe {
+            let a = heap.alloc(l64);
+            let b = heap.alloc(l64);
+            assert!(!a.is_null() && !b.is_null());
+            assert_eq!(heap.allocated_bytes(), Some(128));
+            assert!(heap.alloc(l16).is_null());
+            heap.dealloc(core::ptr::null_mut(), l16);
+            heap.dealloc(a, Layout::from_size_align(0, 1).unwrap());
+            let mut outside = 0u64;
+            heap.dealloc((&mut outside as *mut u64).cast::<u8>(), l16);
+            assert_eq!(heap.allocated_bytes(), Some(128));
+            heap.dealloc(a, l64);
+            heap.dealloc(b, l64);
+            assert_eq!(heap.allocated_bytes(), Some(0));
+            assert_eq!(heap.free_list_len(), Some(1));
+            let c = heap.alloc(Layout::from_size_align(128, 16).unwrap());
+            assert_eq!(c, a);
+        }
+    }
 }
