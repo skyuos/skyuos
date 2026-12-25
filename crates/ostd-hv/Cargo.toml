@@ -6,10 +6,26 @@ license.workspace = true
 
 [features]
 test-util = []
+agent-kernel = ["dep:linux-abi", "dep:virtio-guest", "dep:snapfs-core"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }
 frame-api = { path = "../frame-api" }
+# Optional workspace-local crates linked only into the `agent-kernel` binary.
+# The resulting static ET_EXEC ELF64 (`agent-kernel.ld`) matches `cvm-hv`'s HV09
+# `elf_loader.rs` validation rules: ET_EXEC, EM_X86_64, W^X PT_LOAD segments,
+# page-aligned non-overlapping canonical VAs inside [KERNEL_TYPED_MEM] and
+# < USER_VA_LIMIT, with `_start` inside the executable segment.
+linux-abi = { path = "../linux-abi", optional = true }
+virtio-guest = { path = "../virtio-guest", optional = true }
+snapfs-core = { path = "../snapfs-core", optional = true }
+
+[[bin]]
+name = "agent-kernel"
+path = "src/bin/agent-kernel.rs"
+test = false
+bench = false
+required-features = ["agent-kernel"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

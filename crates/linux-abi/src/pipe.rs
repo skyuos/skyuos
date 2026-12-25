@@ -1075,6 +1075,24 @@ impl PipeTable {
         false
     }
 
+    /// Removes `tid` from all pipe read/write wait queues (e.g. on `EINTR`).
+    pub fn remove_waiter(&mut self, tid: crate::task::TaskId) -> bool {
+        let mut removed = false;
+        for pipe in self.pipes.values_mut() {
+            removed |= pipe.read_queue_mut().remove_waiter(tid);
+            removed |= pipe.write_queue_mut().remove_waiter(tid);
+        }
+        removed
+    }
+
+    /// Returns the total number of tasks currently parked on pipe wait queues.
+    pub fn total_waiters(&self) -> usize {
+        self.pipes
+            .values()
+            .map(|p| p.read_queue().waiter_count() + p.write_queue().waiter_count())
+            .sum()
+    }
+
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
         let OfdKind::Pipe(id) = ofd.kind else {

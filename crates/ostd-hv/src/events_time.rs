@@ -203,6 +203,20 @@ pub struct VcpuStateView<'a> {
     _marker: PhantomData<&'a VcpuSharedState>,
 }
 
+impl<'a> VcpuStateView<'a> {
+    /// Returns a duplicate handle to the same same-width-atomic [`VcpuSharedState`].
+    ///
+    /// Safe because every accessor on [`VcpuStateView`] uses same-width atomic
+    /// operations over the shared page without creating `&`/`&mut` references
+    /// (matching `boot::init_from_boot_info`).
+    pub(crate) const fn duplicate(&self) -> Self {
+        Self {
+            base: self.base,
+            _marker: PhantomData,
+        }
+    }
+}
+
 impl VcpuStateView<'static> {
     /// Constructs a [`VcpuStateView<'static>`] from a raw pointer to
     /// [`VcpuSharedState`].

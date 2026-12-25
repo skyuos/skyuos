@@ -237,6 +237,7 @@ dependencies = [
  "frame-mock",
  "hv-abi",
  "snapfs-core",
+ "virtio-guest",
 ]
 
 [[package]]
@@ -255,6 +256,9 @@ version = "0.1.0"
 dependencies = [
  "frame-api",
  "hv-abi",
+ "linux-abi",
+ "snapfs-core",
+ "virtio-guest",
 ]
 
 [[package]]
