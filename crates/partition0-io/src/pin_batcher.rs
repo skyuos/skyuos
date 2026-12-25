@@ -1,49 +1,74 @@
 //! Tick-batched `PinRoots` RPC coordinator client helper (`CK07`).
 //!
-//! Implements the batched root-pinning contract in `docs/skyuos-design.md`
-//! §6.5 & §7.1:
+//! **Wiring status:** Library-only / currently unwired. No non-test caller or
+//! monotonic clock source exists in the workspace yet; `CK11` wires
+//! [`PinBatcher`] into the Partition 0 runtime loop and consumes
+//! [`PinTickReport::failed`] / [`PinTickReport::retried`].
+//!
+//! Implements the building blocks for `docs/skyuos-design.md` §6.5 & §7.1:
 //! - **10–50 ms tick coalescing:** Enforces a configurable tick interval
 //!   strictly validated within [`MIN_PIN_TICK_MS`]..=[`MAX_PIN_TICK_MS`]
 //!   (`10..=50 ms`), coalescing pending published checkpoints across agents
-//!   into **at most one `Coordinator::pin_roots` RPC per tick** using
-//!   wrapping monotonic half-range arithmetic.
-//! - **Bounded queues & causal per-lineage ordering:** Caps total pending
-//!   entries, per-agent pending entries, and per-RPC batch size so a
-//!   misbehaving tenant cannot exhaust Partition 0 memory. Within each
-//!   lineage, sends at most the head-of-line entry per tick so `seq = N + 1`
-//!   never overtakes or races an unconfirmed `seq = N`.
-//! - **Per-agent independent outcomes:** Processes each [`PinRootOutcome`]
-//!   independently without letting one agent's conflict poison unrelated
-//!   agents in the same batch:
+//!   into **at most one `Coordinator::pin_roots` RPC per tick**.
+//! - **Monotonic clock contract:** Tick and retry gating use half-range
+//!   wrapping serial-number arithmetic (`now_ms.wrapping_sub(target_ms) < 2^63`)
+//!   over a **monotonic** millisecond clock. `u64` wraparound advances cleanly,
+//!   while a backward clock jump stalls pins until the clock catches up to
+//!   `last_tick_ms + tick_interval_ms`. The very first tick after creation
+//!   (while `last_tick_ms` is `None`) fires immediately with whatever is queued
+//!   (matching §7.1 depth-1 pass-through).
+//! - **Bounded queues & §6.5 chain ordering:** Caps total pending entries,
+//!   per-agent pending entries, and per-RPC batch size so a misbehaving tenant
+//!   cannot exhaust Partition 0 memory. [`PinBatcher::enqueue`] enforces that
+//!   each entry's `(base, seq)` chains directly from the lineage's last pending
+//!   entry or confirmed/seeded head (requiring `(None, 0)` for a brand-new
+//!   lineage). Within each lineage, `select_due_batch` sends only the
+//!   lowest-`seq` entry per tick so `seq = N + 1` never overtakes an
+//!   unconfirmed `seq = N`.
+//! - **Per-agent independent outcomes & non-dropping ambiguous retries:**
 //!   - [`PinRootOutcome::Pinned`] and [`PinRootOutcome::IdempotentRetry`]
 //!     (strictly verified to match the submitted `new_head` and
 //!     `writer_epoch`) confirm the pin, remove it from the pending queue, and
-//!     update the agent's [`BaseRecord`] via [`BaseRecordTable`].
+//!     update the agent's [`BaseRecord`] only when both restart `epoch` and
+//!     `base_gen` still match the agent's live guard.
 //!   - [`PinRootOutcome::AlreadyPinned`] in `CK03` (`coordinator.rs`) rejects
 //!     rollbacks, delayed duplicates, and non-idempotent self-pins; it is
 //!     treated as a terminal conflict and **never** advances the base record.
 //!   - [`PinRootOutcome::HeadMismatch`], [`PinRootOutcome::FencedEpoch`],
 //!     [`PinRootOutcome::UnauthorizedKey`], and
-//!     [`PinRootOutcome::UnknownLineage`] are surfaced as terminal conflicts
-//!     without touching the agent's base record.
-//!   - RPC-level failures (`ReplyDropped`, `TransportError`, etc.), missing
-//!     response entries, and mismatched `Pinned` / `IdempotentRetry` replies
-//!     fail closed (never advancing the base record) and keep the entry queued
-//!     for idempotent retry by [`ManifestIdentity`] with capped exponential
-//!     backoff.
-//! - **Duplicate enqueue dedupe:** Re-enqueueing an identical pending manifest
-//!   succeeds idempotently with [`EnqueueOutcome::AlreadyQueued`] (even when
-//!   the queue is full); conflicting metadata for an already-pending
-//!   `(agent_id, manifest_id)` fails closed with
-//!   [`PinBatcherError::ConflictingDuplicate`].
+//!     [`PinRootOutcome::UnknownLineage`] fail terminally without poisoning
+//!     unrelated agents in the same batch; any queued successors on the **same**
+//!     lineage are immediately cascaded to [`PinTerminalReason::PredecessorFailed`]
+//!     locally in the same [`PinTickReport`] without burning extra RPCs.
+//!   - Ambiguous failures ([`PinRetryReason::ReplyDropped`],
+//!     [`PinRetryReason::TransportError`], [`PinRetryReason::MissingResponse`],
+//!     [`PinRetryReason::RpcError`]) are **never** dropped on `max_retries`:
+//!     they keep retrying at capped exponential backoff while queue limits
+//!     apply backpressure, because the coordinator may already have committed
+//!     them (§6.5 "a lost reply is therefore harmless"). Non-ambiguous
+//!     [`PinRetryReason::ResponseMismatch`] replies remain capped by
+//!     `max_retries` (and cascade on exhaustion).
+//! - **Duplicate & already-confirmed dedupe:** Identical pending manifests
+//!   return `Ok(`[`EnqueueOutcome::AlreadyQueued`]`)` even at queue capacity;
+//!   conflicting metadata for a pending `(agent_id, manifest_id)` fails closed
+//!   with [`PinBatcherError::ConflictingDuplicate`]. A bounded per-agent ring
+//!   ([`MAX_RECENT_CONFIRMED_PER_AGENT`]) remembers recently confirmed manifest
+//!   IDs so re-enqueueing an already-confirmed manifest after head advances
+//!   returns `Ok(`[`EnqueueOutcome::AlreadyConfirmed`]`)`.
+//! - **Validation scope honesty:** [`PinBatcher::enqueue`] recomputes
+//!   `manifest_id` from `manifest.encode_with_id()`, checks `manifest_ref`,
+//!   `index_ref`, `pack_refs`, summary fields, and `release_posted == true`.
+//!   Because `PublishedCheckpoint` fields are `pub` and `TenantId` carries no
+//!   object-store prefix, tenant-prefix authorization and unforgeable
+//!   publication tokens remain the responsibility of `CK06`/`CK11`.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use ckpt_types::{ManifestId, DIGEST_128_LEN, MAX_OBJECT_KEY_LEN};
+use ckpt_types::{ManifestError, ManifestId, DIGEST_128_LEN, MAX_OBJECT_KEY_LEN};
 use snapfs_core::{BaseRecord, BaseRecordError, BaseRecordTable, BlkPtr, Txg};
 
 use crate::coordinator::{
@@ -65,12 +90,19 @@ pub const DEFAULT_MAX_PENDING_PINS: usize = 1024;
 pub const DEFAULT_MAX_PENDING_PINS_PER_AGENT: usize = 16;
 /// Default maximum number of entries sent in a single `PinRoots` RPC.
 pub const DEFAULT_MAX_BATCH_ENTRIES: usize = 64;
-/// Default maximum retry attempts allowed after the initial RPC attempt.
+/// Default maximum retry attempts allowed for non-ambiguous
+/// [`PinRetryReason::ResponseMismatch`] replies after the initial attempt.
+///
+/// Ambiguous failures (`ReplyDropped`, `TransportError`, `MissingResponse`,
+/// `RpcError`) are never dropped by this cap.
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
 /// Default base exponential retry backoff in milliseconds.
 pub const DEFAULT_INITIAL_RETRY_BACKOFF_MS: u64 = 10;
 /// Default upper bound on exponential retry backoff in milliseconds.
 pub const DEFAULT_MAX_RETRY_BACKOFF_MS: u64 = 1_000;
+/// Maximum number of recently confirmed manifest IDs retained per agent for
+/// already-confirmed deduplication.
+pub const MAX_RECENT_CONFIRMED_PER_AGENT: usize = 16;
 
 /// Half the `u64` timestamp space, used for wrapping serial-number comparisons.
 const HALF_U64_RANGE: u64 = 1u64 << 63;
@@ -89,7 +121,12 @@ pub struct PinBatcherConfig {
     /// Maximum entries coalesced into a single `PinRoots` RPC
     /// (`1..=max_pending_pins`).
     pub max_batch_entries: usize,
-    /// Maximum retry attempts allowed after the initial RPC attempt.
+    /// Maximum retry attempts allowed after the initial attempt for
+    /// non-ambiguous [`PinRetryReason::ResponseMismatch`] failures.
+    ///
+    /// Ambiguous outcomes (`ReplyDropped`, `TransportError`, `MissingResponse`,
+    /// `RpcError`) are never dropped by this cap and instead continue retrying
+    /// at `max_retry_backoff_ms`.
     pub max_retries: u32,
     /// Initial retry backoff in milliseconds (`0` disables extra backoff beyond
     /// the tick interval).
@@ -137,6 +174,33 @@ impl PinBatcherConfig {
     }
 }
 
+/// Outcome of updating [`PinBatcher`]'s internal [`BaseRecordTable`] on a
+/// confirmed pin.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BaseRecordUpdate {
+    /// Internal [`BaseRecordTable`] advanced to the confirmed manifest.
+    Updated,
+    /// Skipped because the entry's restart `epoch` predates the agent's live
+    /// restart epoch.
+    StaleEpoch {
+        /// Restart epoch recorded when the checkpoint was staged.
+        staged_epoch: u64,
+        /// Agent's current restart epoch in the batcher.
+        current_epoch: u64,
+    },
+    /// Skipped because the entry's `base_gen` predates the agent's live base
+    /// generation (after rollback, branch switch, or base-invalidating restart).
+    StaleBaseGeneration {
+        /// Base generation recorded when the checkpoint was staged.
+        staged_base_gen: u64,
+        /// Agent's current base generation in the batcher.
+        current_base_gen: u64,
+    },
+    /// Rejected by [`BaseRecordTable::set_from_pin`] (for example, lineage
+    /// mismatch or local TXG regression).
+    Rejected(BaseRecordError),
+}
+
 /// Errors returned by [`PinBatcher`] configuration, enqueue, and streamer-sync
 /// operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -157,12 +221,30 @@ pub enum PinBatcherError {
     InvalidWriterEpoch,
     /// Incremental manifest (`base = Some(_)`) had sequence number `0`.
     InvalidSeq,
-    /// Manifest object key was empty, contained a NUL byte, or exceeded
-    /// [`MAX_OBJECT_KEY_LEN`].
+    /// Manifest, index, or pack object key/reference failed validation.
     InvalidManifestKey,
-    /// `PublishedCheckpoint` summary fields disagreed with its embedded
-    /// `CheckpointManifest` or `manifest_ref` digest.
+    /// `PublishedCheckpoint` summary fields, `manifest_id`, `manifest_ref`,
+    /// `index_ref`, or `pack_refs` disagreed with its embedded
+    /// `CheckpointManifest`.
     InconsistentManifest,
+    /// Canonical `CheckpointManifest` encoding failed.
+    Manifest(ManifestError),
+    /// `SnapRelease(Staged)` has not yet been posted for this checkpoint.
+    ReleaseNotPosted,
+    /// Enqueued entry did not chain directly from the lineage's last pending
+    /// entry or confirmed/seeded head (§6.5).
+    ChainMismatch {
+        /// Lineage identifier whose chain precondition failed.
+        lineage_id: LineageId,
+        /// Expected parent manifest ID (`None` only for a brand-new lineage).
+        expected_base: Option<ManifestId>,
+        /// Actual `published.base` supplied.
+        actual_base: Option<ManifestId>,
+        /// Expected sequence number (`None` on `u64` overflow).
+        expected_seq: Option<u64>,
+        /// Actual `published.seq` supplied.
+        actual_seq: u64,
+    },
     /// Same `(agent_id, manifest_id)` is already queued with different
     /// metadata.
     ConflictingDuplicate {
@@ -183,16 +265,30 @@ pub enum PinBatcherError {
         /// Configured per-agent queue capacity.
         limit: usize,
     },
-    /// Confirmed pin came from an older guest-restart epoch than the streamer
-    /// currently holds.
+    /// Checkpoint came from an older guest-restart epoch than the batcher or
+    /// streamer currently holds.
     StaleEpoch {
         /// Agent partition ID.
         agent_id: AgentId,
         /// Restart epoch recorded when the checkpoint was staged.
         staged_epoch: u64,
-        /// Current restart epoch in [`CheckpointStreamer`].
+        /// Current restart epoch.
         current_epoch: u64,
     },
+    /// Checkpoint came from an older base generation than the batcher or
+    /// streamer currently holds (after rollback, branch switch, or
+    /// base-invalidating restart).
+    StaleBaseGeneration {
+        /// Agent partition ID.
+        agent_id: AgentId,
+        /// Base generation recorded when the checkpoint was staged.
+        staged_base_gen: u64,
+        /// Current base generation.
+        current_base_gen: u64,
+    },
+    /// Refused to apply a [`ConfirmedPin`] to [`CheckpointStreamer`] because
+    /// its internal [`BaseRecordTable`] update did not succeed.
+    BaseRecordNotUpdated(BaseRecordUpdate),
     /// Propagated error while synchronizing a confirmed pin into
     /// [`CheckpointStreamer`].
     Streamer(StreamerError),
@@ -218,10 +314,22 @@ impl fmt::Display for PinBatcherError {
             Self::InvalidAgentId(id) => write!(f, "invalid agent partition id: {id}"),
             Self::InvalidWriterEpoch => f.write_str("writer_epoch must be nonzero"),
             Self::InvalidSeq => f.write_str("incremental manifest must have seq >= 1"),
-            Self::InvalidManifestKey => f.write_str("invalid manifest object key"),
+            Self::InvalidManifestKey => f.write_str("invalid manifest or artifact object key"),
             Self::InconsistentManifest => {
                 f.write_str("published checkpoint fields do not match embedded manifest")
             }
+            Self::Manifest(err) => write!(f, "manifest encoding error: {err}"),
+            Self::ReleaseNotPosted => {
+                f.write_str("cannot enqueue checkpoint before SnapRelease(Staged) is posted")
+            }
+            Self::ChainMismatch {
+                expected_seq,
+                actual_seq,
+                ..
+            } => write!(
+                f,
+                "manifest chain mismatch: expected seq {expected_seq:?}, got {actual_seq}"
+            ),
             Self::ConflictingDuplicate { agent_id, .. } => write!(
                 f,
                 "conflicting duplicate manifest already queued for agent {}",
@@ -244,6 +352,18 @@ impl fmt::Display for PinBatcherError {
                 "stale restart epoch for agent {}: staged={staged_epoch}, current={current_epoch}",
                 agent_id.0
             ),
+            Self::StaleBaseGeneration {
+                agent_id,
+                staged_base_gen,
+                current_base_gen,
+            } => write!(
+                f,
+                "stale base generation for agent {}: staged={staged_base_gen}, current={current_base_gen}",
+                agent_id.0
+            ),
+            Self::BaseRecordNotUpdated(update) => {
+                write!(f, "confirmed pin base record not updated: {update:?}")
+            }
             Self::Streamer(err) => write!(f, "streamer sync error: {err}"),
         }
     }
@@ -259,6 +379,9 @@ pub enum EnqueueOutcome {
     /// Identical manifest identity and metadata were already pending; no
     /// duplicate entry was added.
     AlreadyQueued,
+    /// Manifest was already confirmed for this agent; no duplicate RPC was
+    /// queued.
+    AlreadyConfirmed,
 }
 
 /// Stable manifest identity used for deduplication, per-entry reporting, and
@@ -314,6 +437,20 @@ pub enum PinRetryReason {
     },
 }
 
+impl PinRetryReason {
+    /// Returns `true` when the coordinator outcome is ambiguous (the pin may
+    /// already have committed server-side), so the entry must **never** be
+    /// dropped by `max_retries`.
+    #[inline]
+    #[must_use]
+    pub const fn is_ambiguous(self) -> bool {
+        matches!(
+            self,
+            Self::ReplyDropped | Self::TransportError | Self::RpcError(_) | Self::MissingResponse
+        )
+    }
+}
+
 /// Reason a pin entry failed terminally and was removed from the retry queue.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PinTerminalReason {
@@ -337,7 +474,16 @@ pub enum PinTerminalReason {
     UnauthorizedKey,
     /// Target lineage does not exist on the coordinator.
     UnknownLineage,
-    /// Entry exhausted [`PinBatcherConfig::max_retries`] retry attempts.
+    /// Queued successor was failed locally in the same tick because its
+    /// lineage's head entry failed terminally.
+    PredecessorFailed {
+        /// Manifest ID of the head entry that failed terminally.
+        head_manifest_id: ManifestId,
+        /// Sequence number of the head entry that failed terminally.
+        head_seq: u64,
+    },
+    /// Non-ambiguous [`PinRetryReason::ResponseMismatch`] exhausted
+    /// [`PinBatcherConfig::max_retries`] retry attempts.
     MaxRetriesExceeded {
         /// Total RPC attempts performed.
         attempts: u32,
@@ -357,7 +503,7 @@ pub struct ConfirmedPin {
     pub expected_head: Option<ManifestId>,
     /// Sender pool-local committed TXG used for [`BaseRecord`] updates.
     pub local_txg: Txg,
-    /// Pinned `ObjSetRoot` block pointer for [`CheckpointStreamer::confirm_pin`].
+    /// Pinned `ObjSetRoot` block pointer for [`CheckpointStreamer::confirm_pin_checked`].
     pub root_bp: BlkPtr,
     /// Placement-independent logical dataset digest (`BLAKE3-128`).
     pub root_logical_blake3: [u8; DIGEST_128_LEN],
@@ -371,9 +517,8 @@ pub struct ConfirmedPin {
     pub idempotent_retry: bool,
     /// `true` if the batcher's internal [`BaseRecordTable`] advanced cleanly.
     pub base_record_updated: bool,
-    /// Rejection error if the internal [`BaseRecordTable`] refused the update
-    /// (for example, lineage mismatch or local TXG regression).
-    pub base_record_error: Option<BaseRecordError>,
+    /// Detailed outcome of updating the batcher's internal [`BaseRecordTable`].
+    pub base_record_update: BaseRecordUpdate,
 }
 
 /// Pending entry kept in the queue for an idempotent retry.
@@ -389,12 +534,13 @@ pub struct RetriedPin {
     pub reason: PinRetryReason,
 }
 
-/// Entry dropped after a terminal conflict or retry exhaustion.
+/// Entry dropped after a terminal conflict, cascaded head failure, or
+/// non-ambiguous retry exhaustion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedPin {
     /// Identity of the failed manifest.
     pub identity: ManifestIdentity,
-    /// Total RPC attempts performed.
+    /// Total RPC attempts performed (`0` for locally cascaded successors).
     pub attempts: u32,
     /// Terminal failure reason.
     pub reason: PinTerminalReason,
@@ -413,7 +559,8 @@ pub struct PinTickReport {
     pub confirmed: Vec<ConfirmedPin>,
     /// Entries kept in the queue for retry by manifest identity.
     pub retried: Vec<RetriedPin>,
-    /// Entries dropped after terminal conflict or retry exhaustion.
+    /// Entries dropped after terminal conflict, cascaded predecessor failure,
+    /// or non-ambiguous retry exhaustion.
     pub failed: Vec<FailedPin>,
     /// RPC-level error if `pin_roots` returned `Err(_)`.
     pub rpc_error: Option<CoordinatorError>,
@@ -441,8 +588,10 @@ impl PinTickReport {
 pub struct PinBatcherMetrics {
     /// Newly queued checkpoints accepted by `enqueue`.
     pub enqueued: u64,
-    /// Duplicate enqueues deduplicated idempotently.
+    /// Duplicate pending enqueues deduplicated idempotently.
     pub duplicates_deduped: u64,
+    /// Already-confirmed manifest enqueues deduplicated idempotently.
+    pub already_confirmed_deduped: u64,
     /// `Coordinator::pin_roots` RPC calls issued.
     pub rpcs_issued: u64,
     /// Per-agent entries submitted across all `PinRoots` RPCs.
@@ -453,14 +602,26 @@ pub struct PinBatcherMetrics {
     pub pins_idempotent_retry: u64,
     /// Internal [`BaseRecord`] updates committed on confirmed pins.
     pub base_records_updated: u64,
-    /// Confirmed pins whose internal [`BaseRecord`] update was rejected.
+    /// Confirmed pins whose internal [`BaseRecord`] update was rejected by
+    /// `BaseRecordTable`.
     pub base_record_rejections: u64,
+    /// Confirmed pins whose internal [`BaseRecord`] update was skipped due to
+    /// stale `epoch` or `base_gen`.
+    pub stale_confirmations_skipped: u64,
     /// Per-entry retries scheduled (including RPC errors and missing replies).
     pub retries_scheduled: u64,
-    /// Terminal conflict/rejection outcomes (excluding `max_retries` exhaustion).
+    /// Terminal conflict/rejection outcomes (excluding `max_retries` and
+    /// cascaded successors).
     pub terminal_conflicts: u64,
-    /// Entries dropped after exceeding `max_retries`.
+    /// Queued successors failed locally after their lineage head failed
+    /// terminally.
+    pub cascaded_failures: u64,
+    /// Entries dropped after non-ambiguous `ResponseMismatch` exceeded
+    /// `max_retries`.
     pub max_retries_exceeded: u64,
+    /// Pending entries purged via `cancel_agent`, `cancel_stale`, rollback,
+    /// branch switch, or restart.
+    pub cancelled: u64,
     /// RPC-level errors returned by `pin_roots`.
     pub rpc_errors: u64,
     /// Missing per-entry outcomes in truncated coordinator responses.
@@ -472,6 +633,12 @@ pub struct PinBatcherMetrics {
     /// `tick` calls skipped because the tick interval had not elapsed or the
     /// clock moved backward.
     pub ticks_gated: u64,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct AgentGuard {
+    epoch: u64,
+    base_gen: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,14 +697,21 @@ impl PendingPin {
 
 /// Coalesces published checkpoints across agents into at most one
 /// [`Coordinator::pin_roots`] RPC per 10–50 ms tick, handles per-agent
-/// outcomes independently, retries idempotently by [`ManifestIdentity`], and
-/// updates per-agent [`BaseRecord`] state strictly on confirmed pins.
-#[derive(Clone, Debug)]
+/// outcomes independently, retries ambiguous failures idempotently by
+/// [`ManifestIdentity`] without dropping committed pins, and gates
+/// [`BaseRecord`] updates on confirmed pins plus `(epoch, base_gen)`.
+///
+/// Intentionally does not implement `Clone` so callers cannot duplicate the
+/// pending queue or base-record guard state.
+#[derive(Debug)]
 pub struct PinBatcher {
     config: PinBatcherConfig,
     metrics: PinBatcherMetrics,
     last_tick_ms: Option<u64>,
     pending: VecDeque<PendingPin>,
+    agent_guards: BTreeMap<AgentId, AgentGuard>,
+    confirmed_heads: BTreeMap<LineageId, (ManifestId, u64)>,
+    recent_confirmed: BTreeMap<AgentId, VecDeque<ManifestId>>,
     base_records: BaseRecordTable,
 }
 
@@ -564,15 +738,19 @@ impl PinBatcher {
             metrics: PinBatcherMetrics {
                 enqueued: 0,
                 duplicates_deduped: 0,
+                already_confirmed_deduped: 0,
                 rpcs_issued: 0,
                 entries_submitted: 0,
                 pins_confirmed: 0,
                 pins_idempotent_retry: 0,
                 base_records_updated: 0,
                 base_record_rejections: 0,
+                stale_confirmations_skipped: 0,
                 retries_scheduled: 0,
                 terminal_conflicts: 0,
+                cascaded_failures: 0,
                 max_retries_exceeded: 0,
+                cancelled: 0,
                 rpc_errors: 0,
                 missing_responses: 0,
                 response_mismatches: 0,
@@ -581,6 +759,9 @@ impl PinBatcher {
             },
             last_tick_ms: None,
             pending: VecDeque::new(),
+            agent_guards: BTreeMap::new(),
+            confirmed_heads: BTreeMap::new(),
+            recent_confirmed: BTreeMap::new(),
             base_records: BaseRecordTable::new(),
         }
     }
@@ -660,20 +841,121 @@ impl PinBatcher {
         &self.base_records
     }
 
-    /// Returns a mutable view of the [`BaseRecordTable`] (for example, to
-    /// clear on rollback/branch switch or initialize after restore).
-    #[inline]
-    pub fn base_records_mut(&mut self) -> &mut BaseRecordTable {
-        &mut self.base_records
+    /// Returns the live `(epoch, base_gen)` guard tracked for `agent_id`.
+    #[must_use]
+    pub fn agent_guard(&self, agent_id: AgentId) -> (u64, u64) {
+        let g = self.guard_for(agent_id);
+        (g.epoch, g.base_gen)
+    }
+
+    /// Returns the last confirmed or seeded `(manifest_id, seq)` for `lineage_id`.
+    #[must_use]
+    pub fn lineage_head(&self, lineage_id: LineageId) -> Option<(ManifestId, u64)> {
+        self.confirmed_heads.get(&lineage_id).copied()
+    }
+
+    /// Seeds the known coordinator head `(head, seq)` for `lineage_id` when
+    /// resuming an existing lineage after Partition 0 restart or following a
+    /// §6.5 `Fork`.
+    pub fn seed_lineage_head(&mut self, lineage_id: LineageId, head: ManifestId, seq: u64) {
+        self.confirmed_heads.insert(lineage_id, (head, seq));
+    }
+
+    /// Removes all pending pins for `agent_id` and returns the number purged.
+    pub fn cancel_agent(&mut self, agent_id: AgentId) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|entry| entry.identity.agent_id != agent_id);
+        let removed = before - self.pending.len();
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Updates `agent_id`'s live `(epoch, base_gen)` guard and purges any
+    /// pending entries for `agent_id` that do not match it.
+    pub fn cancel_stale(
+        &mut self,
+        agent_id: AgentId,
+        current_epoch: u64,
+        current_base_gen: u64,
+    ) -> usize {
+        self.agent_guards.insert(
+            agent_id,
+            AgentGuard {
+                epoch: current_epoch,
+                base_gen: current_base_gen,
+            },
+        );
+        let before = self.pending.len();
+        self.pending.retain(|entry| {
+            entry.identity.agent_id != agent_id
+                || (entry.epoch == current_epoch && entry.base_gen == current_base_gen)
+        });
+        let removed = before - self.pending.len();
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Clears `agent_id`'s local [`BaseRecord`], bumps its `base_gen`, and
+    /// purges pending pins for `agent_id` from the invalidated generation.
+    pub fn clear_base_on_rollback(&mut self, agent_id: AgentId) -> usize {
+        let guard = self.agent_guards.entry(agent_id).or_default();
+        guard.base_gen = guard.base_gen.wrapping_add(1);
+        let current_epoch = guard.epoch;
+        let current_base_gen = guard.base_gen;
+        self.base_records
+            .entry_or_insert(u64::from(agent_id.0))
+            .clear_on_rollback();
+        self.cancel_stale(agent_id, current_epoch, current_base_gen)
+    }
+
+    /// Clears `agent_id`'s local [`BaseRecord`], switches its active lineage to
+    /// `new_lineage`, bumps its `base_gen`, and purges pending pins for
+    /// `agent_id` from the invalidated generation.
+    pub fn clear_base_on_branch_switch(
+        &mut self,
+        agent_id: AgentId,
+        new_lineage: LineageId,
+    ) -> usize {
+        let guard = self.agent_guards.entry(agent_id).or_default();
+        guard.base_gen = guard.base_gen.wrapping_add(1);
+        let current_epoch = guard.epoch;
+        let current_base_gen = guard.base_gen;
+        self.base_records
+            .entry_or_insert(u64::from(agent_id.0))
+            .clear_on_branch_switch(new_lineage);
+        self.cancel_stale(agent_id, current_epoch, current_base_gen)
+    }
+
+    /// Records a guest restart for `agent_id`, bumping `epoch` (and `base_gen`
+    /// plus clearing the base record when `invalidate_base` is `true`), and
+    /// purges pending pins from the old epoch/generation.
+    pub fn handle_guest_restart(&mut self, agent_id: AgentId, invalidate_base: bool) -> usize {
+        let guard = self.agent_guards.entry(agent_id).or_default();
+        guard.epoch = guard.epoch.wrapping_add(1);
+        if invalidate_base {
+            guard.base_gen = guard.base_gen.wrapping_add(1);
+            self.base_records
+                .entry_or_insert(u64::from(agent_id.0))
+                .clear_on_rollback();
+        }
+        let current_epoch = guard.epoch;
+        let current_base_gen = guard.base_gen;
+        self.cancel_stale(agent_id, current_epoch, current_base_gen)
     }
 
     /// Validates and enqueues a [`PublishedCheckpoint`] for the next tick.
     ///
-    /// Duplicate enqueue of an identical pending manifest returns
-    /// `Ok(`[`EnqueueOutcome::AlreadyQueued`]`)` without consuming extra queue
-    /// capacity (even when the queue is full). Conflicting metadata for an
-    /// already-pending `(agent_id, manifest_id)` fails closed with
-    /// [`PinBatcherError::ConflictingDuplicate`].
+    /// - Identical pending manifests return
+    ///   `Ok(`[`EnqueueOutcome::AlreadyQueued`]`)` without consuming extra
+    ///   queue capacity (even when full).
+    /// - Already-confirmed manifests for the same agent return
+    ///   `Ok(`[`EnqueueOutcome::AlreadyConfirmed`]`)`.
+    /// - Conflicting metadata for a pending `(agent_id, manifest_id)` fails
+    ///   closed with [`PinBatcherError::ConflictingDuplicate`].
+    /// - Entries whose `(epoch, base_gen)` trail the agent's live guard or
+    ///   whose `(base, seq)` do not chain directly from the lineage's last
+    ///   pending entry / confirmed head fail closed.
     pub fn enqueue(
         &mut self,
         published: &PublishedCheckpoint,
@@ -681,8 +963,8 @@ impl PinBatcher {
         validate_published(published)?;
         let candidate = PendingPin::from_published(published);
 
-        // Dedupe before capacity checks so idempotent re-enqueues succeed even
-        // when the queue is at its configured ceiling.
+        // Dedupe against pending entries before capacity checks so idempotent
+        // re-enqueues succeed even when the queue is full.
         for existing in &self.pending {
             if existing.identity.agent_id == candidate.identity.agent_id
                 && existing.identity.manifest_id == candidate.identity.manifest_id
@@ -697,6 +979,59 @@ impl PinBatcher {
                     manifest_id: candidate.identity.manifest_id,
                 });
             }
+        }
+
+        // Dedupe against recently confirmed manifests for the same agent.
+        if self
+            .recent_confirmed
+            .get(&candidate.identity.agent_id)
+            .is_some_and(|ids| ids.contains(&candidate.identity.manifest_id))
+        {
+            self.metrics.already_confirmed_deduped =
+                self.metrics.already_confirmed_deduped.saturating_add(1);
+            return Ok(EnqueueOutcome::AlreadyConfirmed);
+        }
+
+        let guard = self.guard_for(candidate.identity.agent_id);
+        if candidate.epoch != guard.epoch {
+            return Err(PinBatcherError::StaleEpoch {
+                agent_id: candidate.identity.agent_id,
+                staged_epoch: candidate.epoch,
+                current_epoch: guard.epoch,
+            });
+        }
+        if candidate.base_gen != guard.base_gen {
+            return Err(PinBatcherError::StaleBaseGeneration {
+                agent_id: candidate.identity.agent_id,
+                staged_base_gen: candidate.base_gen,
+                current_base_gen: guard.base_gen,
+            });
+        }
+
+        // Enforce §6.5 chain precondition: each entry must chain from the
+        // lineage's latest pending entry, else its confirmed/seeded head, else
+        // start a brand-new lineage at (None, 0).
+        let (expected_base, expected_seq) = if let Some(prev) =
+            self.last_pending_for_lineage(candidate.identity.lineage_id)
+        {
+            (
+                Some(prev.identity.manifest_id),
+                prev.identity.seq.checked_add(1),
+            )
+        } else if let Some((head, seq)) = self.confirmed_heads.get(&candidate.identity.lineage_id) {
+            (Some(*head), seq.checked_add(1))
+        } else {
+            (None, Some(0))
+        };
+        if candidate.expected_head != expected_base || Some(candidate.identity.seq) != expected_seq
+        {
+            return Err(PinBatcherError::ChainMismatch {
+                lineage_id: candidate.identity.lineage_id,
+                expected_base,
+                actual_base: candidate.expected_head,
+                expected_seq,
+                actual_seq: candidate.identity.seq,
+            });
         }
 
         if self.pending.len() >= self.config.max_pending_pins {
@@ -719,10 +1054,10 @@ impl PinBatcher {
 
     /// Issues at most one [`Coordinator::pin_roots`] RPC if the tick interval
     /// has elapsed (using wrapping monotonic half-range arithmetic) and at
-    /// least one head-of-line lineage entry is eligible.
+    /// least one lowest-`seq` lineage entry is eligible.
     ///
-    /// Never re-uploads packfiles, indices, or manifests; retries reuse the
-    /// queued [`ManifestIdentity`] and [`PinRootEntry`] directly.
+    /// Never re-uploads packfiles, indices, or manifests; ambiguous failures
+    /// keep retrying by [`ManifestIdentity`] at capped exponential backoff.
     pub fn tick(
         &mut self,
         coordinator: &mut dyn Coordinator,
@@ -903,24 +1238,43 @@ impl PinBatcher {
     }
 
     /// Synchronizes a verified [`ConfirmedPin`] into a [`CheckpointStreamer`],
-    /// rejecting pins from an outdated guest-restart epoch.
+    /// rejecting pins from an outdated restart epoch, an outdated base
+    /// generation, or a confirmation whose internal base record was not updated.
     pub fn apply_confirmed_to_streamer(
         streamer: &mut CheckpointStreamer,
         confirmed: &ConfirmedPin,
     ) -> Result<(), PinBatcherError> {
+        let agent_id = confirmed.identity.agent_id;
         let current_epoch = streamer
-            .agent_epoch(confirmed.identity.agent_id)
+            .agent_epoch(agent_id)
             .map_err(PinBatcherError::Streamer)?;
         if confirmed.epoch != current_epoch {
             return Err(PinBatcherError::StaleEpoch {
-                agent_id: confirmed.identity.agent_id,
+                agent_id,
                 staged_epoch: confirmed.epoch,
                 current_epoch,
             });
         }
+        let current_base_gen = streamer
+            .agent_base_gen(agent_id)
+            .map_err(PinBatcherError::Streamer)?;
+        if confirmed.base_gen != current_base_gen {
+            return Err(PinBatcherError::StaleBaseGeneration {
+                agent_id,
+                staged_base_gen: confirmed.base_gen,
+                current_base_gen,
+            });
+        }
+        if !confirmed.base_record_updated {
+            return Err(PinBatcherError::BaseRecordNotUpdated(
+                confirmed.base_record_update,
+            ));
+        }
         streamer
-            .confirm_pin(
-                confirmed.identity.agent_id,
+            .confirm_pin_checked(
+                agent_id,
+                confirmed.epoch,
+                confirmed.base_gen,
                 confirmed.identity.manifest_id,
                 confirmed.root_logical_blake3,
                 confirmed.local_txg,
@@ -930,20 +1284,41 @@ impl PinBatcher {
             .map_err(PinBatcherError::Streamer)
     }
 
-    /// Selects at most one head-of-line entry per lineage in FIFO order, up to
-    /// `max_batch_entries`.
-    ///
-    /// If the head-of-line entry for a lineage is still in retry backoff, later
-    /// entries for that same lineage stay blocked behind it so causal `seq`
-    /// ordering is preserved.
+    fn guard_for(&self, agent_id: AgentId) -> AgentGuard {
+        self.agent_guards
+            .get(&agent_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn last_pending_for_lineage(&self, lineage_id: LineageId) -> Option<&PendingPin> {
+        self.pending
+            .iter()
+            .rev()
+            .find(|entry| entry.identity.lineage_id == lineage_id)
+    }
+
+    /// Selects the lowest-`seq` entry per lineage (preserving causal order even
+    /// if a lineage had multiple entries), up to `max_batch_entries`.
     fn select_due_batch(&self, now_ms: u64) -> Vec<usize> {
-        let mut seen_lineages = BTreeSet::new();
+        let mut head_by_lineage: BTreeMap<LineageId, (u64, usize)> = BTreeMap::new();
+        for (idx, entry) in self.pending.iter().enumerate() {
+            let seq = entry.identity.seq;
+            match head_by_lineage.get(&entry.identity.lineage_id) {
+                Some(&(best_seq, _)) if best_seq <= seq => {}
+                _ => {
+                    head_by_lineage.insert(entry.identity.lineage_id, (seq, idx));
+                }
+            }
+        }
+
         let mut selected = Vec::new();
+        let head_indices: BTreeSet<usize> = head_by_lineage.values().map(|&(_, idx)| idx).collect();
         for (idx, entry) in self.pending.iter().enumerate() {
             if selected.len() >= self.config.max_batch_entries {
                 break;
             }
-            if !seen_lineages.insert(entry.identity.lineage_id) {
+            if !head_indices.contains(&idx) {
                 continue;
             }
             if entry.attempts == 0 || is_time_reached(now_ms, entry.next_retry_at_ms) {
@@ -962,6 +1337,13 @@ impl PinBatcher {
     ) {
         remove[idx] = true;
         let entry = &self.pending[idx];
+        let agent_id = entry.identity.agent_id;
+        let lineage_id = entry.identity.lineage_id;
+        let manifest_id = entry.identity.manifest_id;
+        let seq = entry.identity.seq;
+        let epoch = entry.epoch;
+        let base_gen = entry.base_gen;
+
         if idempotent_retry {
             self.metrics.pins_idempotent_retry =
                 self.metrics.pins_idempotent_retry.saturating_add(1);
@@ -969,26 +1351,53 @@ impl PinBatcher {
             self.metrics.pins_confirmed = self.metrics.pins_confirmed.saturating_add(1);
         }
 
-        let base_res = self.base_records.set_from_pin(
-            u64::from(entry.identity.agent_id.0),
-            entry.identity.manifest_id,
-            entry.root_logical_blake3,
-            entry.local_txg,
-            entry.identity.lineage_id,
-        );
-        let (base_record_updated, base_record_error) = match base_res {
-            Ok(()) => {
-                self.metrics.base_records_updated =
-                    self.metrics.base_records_updated.saturating_add(1);
-                (true, None)
+        // Track confirmed coordinator head and bounded per-agent dedupe ring.
+        self.confirmed_heads.insert(lineage_id, (manifest_id, seq));
+        let recent = self.recent_confirmed.entry(agent_id).or_default();
+        if !recent.contains(&manifest_id) {
+            if recent.len() >= MAX_RECENT_CONFIRMED_PER_AGENT {
+                recent.pop_front();
             }
-            Err(err) => {
-                self.metrics.base_record_rejections =
-                    self.metrics.base_record_rejections.saturating_add(1);
-                (false, Some(err))
+            recent.push_back(manifest_id);
+        }
+
+        let guard = self.guard_for(agent_id);
+        let base_record_update = if epoch != guard.epoch {
+            self.metrics.stale_confirmations_skipped =
+                self.metrics.stale_confirmations_skipped.saturating_add(1);
+            BaseRecordUpdate::StaleEpoch {
+                staged_epoch: epoch,
+                current_epoch: guard.epoch,
+            }
+        } else if base_gen != guard.base_gen {
+            self.metrics.stale_confirmations_skipped =
+                self.metrics.stale_confirmations_skipped.saturating_add(1);
+            BaseRecordUpdate::StaleBaseGeneration {
+                staged_base_gen: base_gen,
+                current_base_gen: guard.base_gen,
+            }
+        } else {
+            match self.base_records.set_from_pin(
+                u64::from(agent_id.0),
+                manifest_id,
+                entry.root_logical_blake3,
+                entry.local_txg,
+                lineage_id,
+            ) {
+                Ok(()) => {
+                    self.metrics.base_records_updated =
+                        self.metrics.base_records_updated.saturating_add(1);
+                    BaseRecordUpdate::Updated
+                }
+                Err(err) => {
+                    self.metrics.base_record_rejections =
+                        self.metrics.base_record_rejections.saturating_add(1);
+                    BaseRecordUpdate::Rejected(err)
+                }
             }
         };
 
+        let base_record_updated = matches!(base_record_update, BaseRecordUpdate::Updated);
         report.confirmed.push(ConfirmedPin {
             identity: entry.identity.clone(),
             writer_epoch: entry.writer_epoch,
@@ -996,12 +1405,12 @@ impl PinBatcher {
             local_txg: entry.local_txg,
             root_bp: entry.root_bp,
             root_logical_blake3: entry.root_logical_blake3,
-            epoch: entry.epoch,
-            base_gen: entry.base_gen,
+            epoch,
+            base_gen,
             hold_id: entry.hold_id,
             idempotent_retry,
             base_record_updated,
-            base_record_error,
+            base_record_update,
         });
     }
 
@@ -1013,14 +1422,22 @@ impl PinBatcher {
         report: &mut PinTickReport,
     ) {
         remove[idx] = true;
-        let entry = &mut self.pending[idx];
-        entry.attempts = entry.attempts.saturating_add(1);
-        self.metrics.terminal_conflicts = self.metrics.terminal_conflicts.saturating_add(1);
-        report.failed.push(FailedPin {
-            identity: entry.identity.clone(),
-            attempts: entry.attempts,
-            reason,
-        });
+        let (lineage_id, head_manifest_id, head_seq) = {
+            let entry = &mut self.pending[idx];
+            entry.attempts = entry.attempts.saturating_add(1);
+            self.metrics.terminal_conflicts = self.metrics.terminal_conflicts.saturating_add(1);
+            report.failed.push(FailedPin {
+                identity: entry.identity.clone(),
+                attempts: entry.attempts,
+                reason,
+            });
+            (
+                entry.identity.lineage_id,
+                entry.identity.manifest_id,
+                entry.identity.seq,
+            )
+        };
+        self.cascade_lineage_failure(lineage_id, head_manifest_id, head_seq, remove, report);
     }
 
     fn record_retry_or_exhaust(
@@ -1031,10 +1448,10 @@ impl PinBatcher {
         remove: &mut [bool],
         report: &mut PinTickReport,
     ) {
-        let retry_index = {
+        let exhausted_head = {
             let entry = &mut self.pending[idx];
             entry.attempts = entry.attempts.saturating_add(1);
-            if entry.attempts > self.config.max_retries {
+            if !reason.is_ambiguous() && entry.attempts > self.config.max_retries {
                 remove[idx] = true;
                 self.metrics.max_retries_exceeded =
                     self.metrics.max_retries_exceeded.saturating_add(1);
@@ -1046,12 +1463,23 @@ impl PinBatcher {
                         last_reason: reason,
                     },
                 });
-                return;
+                Some((
+                    entry.identity.lineage_id,
+                    entry.identity.manifest_id,
+                    entry.identity.seq,
+                ))
+            } else {
+                None
             }
-            entry.attempts - 1
         };
-        let retry_backoff_ms = self.backoff_ms(retry_index);
 
+        if let Some((lineage_id, head_manifest_id, head_seq)) = exhausted_head {
+            self.cascade_lineage_failure(lineage_id, head_manifest_id, head_seq, remove, report);
+            return;
+        }
+
+        let retry_index = self.pending[idx].attempts - 1;
+        let retry_backoff_ms = self.backoff_ms(retry_index);
         let entry = &mut self.pending[idx];
         entry.next_retry_at_ms = now_ms.wrapping_add(retry_backoff_ms);
         self.metrics.retries_scheduled = self.metrics.retries_scheduled.saturating_add(1);
@@ -1061,6 +1489,31 @@ impl PinBatcher {
             next_retry_at_ms: entry.next_retry_at_ms,
             reason,
         });
+    }
+
+    fn cascade_lineage_failure(
+        &mut self,
+        lineage_id: LineageId,
+        head_manifest_id: ManifestId,
+        head_seq: u64,
+        remove: &mut [bool],
+        report: &mut PinTickReport,
+    ) {
+        for (succ_idx, succ) in self.pending.iter().enumerate() {
+            if remove[succ_idx] || succ.identity.lineage_id != lineage_id {
+                continue;
+            }
+            remove[succ_idx] = true;
+            self.metrics.cascaded_failures = self.metrics.cascaded_failures.saturating_add(1);
+            report.failed.push(FailedPin {
+                identity: succ.identity.clone(),
+                attempts: succ.attempts,
+                reason: PinTerminalReason::PredecessorFailed {
+                    head_manifest_id,
+                    head_seq,
+                },
+            });
+        }
     }
 
     fn backoff_ms(&self, retry_index: u32) -> u64 {
@@ -1095,6 +1548,14 @@ const fn classify_rpc_error(err: CoordinatorError) -> PinRetryReason {
     }
 }
 
+fn validate_object_key(key: &str) -> Result<(), PinBatcherError> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_OBJECT_KEY_LEN || bytes.contains(&0) {
+        return Err(PinBatcherError::InvalidManifestKey);
+    }
+    Ok(())
+}
+
 fn validate_published(published: &PublishedCheckpoint) -> Result<(), PinBatcherError> {
     if published.agent_id.0 == 0 {
         return Err(PinBatcherError::InvalidAgentId(0));
@@ -1105,18 +1566,31 @@ fn validate_published(published: &PublishedCheckpoint) -> Result<(), PinBatcherE
     if published.base.is_some() && published.seq == 0 {
         return Err(PinBatcherError::InvalidSeq);
     }
-    let key = published.manifest_ref.key.as_bytes();
-    if key.is_empty() || key.len() > MAX_OBJECT_KEY_LEN || key.contains(&0) {
-        return Err(PinBatcherError::InvalidManifestKey);
+    if !published.release_posted {
+        return Err(PinBatcherError::ReleaseNotPosted);
     }
-    if published.manifest.lineage_id != published.lineage_id
+    validate_object_key(&published.manifest_ref.key)?;
+    validate_object_key(&published.index_ref.key)?;
+    for pack_ref in &published.pack_refs {
+        validate_object_key(&pack_ref.key)?;
+    }
+
+    let (encoded, recomputed_id) = published
+        .manifest
+        .encode_with_id()
+        .map_err(PinBatcherError::Manifest)?;
+    if recomputed_id != published.manifest_id
+        || published.manifest_ref.len != encoded.len() as u64
+        || published.manifest_ref.blake3_256 != *recomputed_id.as_bytes()
+        || published.manifest.lineage_id != published.lineage_id
         || published.manifest.seq != published.seq
         || published.manifest.writer_epoch != published.writer_epoch
         || published.manifest.base != published.base
         || published.manifest.sender_txg != published.local_txg.get()
         || published.manifest.root_phys_blake3 != published.root_phys_blake3
         || published.manifest.root_logical_blake3 != published.root_logical_blake3
-        || published.manifest_ref.blake3_256 != *published.manifest_id.as_bytes()
+        || published.manifest.index != published.index_ref
+        || published.manifest.packs != published.pack_refs
     {
         return Err(PinBatcherError::InconsistentManifest);
     }
@@ -1213,6 +1687,27 @@ mod tests {
             hold_id: seq.saturating_add(1),
             release_posted: true,
         }
+    }
+
+    fn make_streamer(agents: &[(u16, u8)]) -> CheckpointStreamer {
+        let tenant = TenantId::new("tenant-a").expect("valid tenant");
+        let layout = PoolLayout::new(4096, DEFAULT_LOG_BLOCKS).expect("valid pool layout");
+        let mut streamer = CheckpointStreamer::new();
+        for &(agent, lineage) in agents {
+            streamer
+                .register_agent(
+                    AgentStreamConfig::new(
+                        AgentId(agent),
+                        tenant.clone(),
+                        lid(lineage),
+                        layout,
+                        format!("agent-{agent}"),
+                    )
+                    .expect("valid cfg"),
+                )
+                .expect("register agent");
+        }
+        streamer
     }
 
     struct CountingCoordinator {
@@ -1313,6 +1808,15 @@ mod tests {
             PinBatcherError::InvalidSeq,
             PinBatcherError::InvalidManifestKey,
             PinBatcherError::InconsistentManifest,
+            PinBatcherError::Manifest(ManifestError::InvalidSeq),
+            PinBatcherError::ReleaseNotPosted,
+            PinBatcherError::ChainMismatch {
+                lineage_id: lid(1),
+                expected_base: None,
+                actual_base: None,
+                expected_seq: Some(0),
+                actual_seq: 1,
+            },
             PinBatcherError::ConflictingDuplicate {
                 agent_id: AgentId(1),
                 manifest_id: ManifestId::from_bytes([1; DIGEST_256_LEN]),
@@ -1327,6 +1831,15 @@ mod tests {
                 staged_epoch: 0,
                 current_epoch: 1,
             },
+            PinBatcherError::StaleBaseGeneration {
+                agent_id: AgentId(3),
+                staged_base_gen: 0,
+                current_base_gen: 1,
+            },
+            PinBatcherError::BaseRecordNotUpdated(BaseRecordUpdate::StaleBaseGeneration {
+                staged_base_gen: 0,
+                current_base_gen: 1,
+            }),
             PinBatcherError::Streamer(StreamerError::UnknownAgent(AgentId(4))),
         ];
         for err in errs {
@@ -1451,26 +1964,17 @@ mod tests {
         let session_other = test_session(b"p0-instance-other");
         let mut coord = CountingCoordinator::new();
 
-        // Agent 1 (lineage 1): normal pin succeeds.
         assert_eq!(coord.acquire_writer(&session_a, lid(1), None), Ok(1));
-        // Agent 2 (lineage 2): missing outcome on tick 1 -> retried idempotently on tick 2.
         assert_eq!(coord.acquire_writer(&session_a, lid(2), None), Ok(1));
-        // Agent 3 (lineage 3): fenced at epoch 2.
         assert_eq!(coord.acquire_writer(&session_a, lid(3), None), Ok(1));
         assert_eq!(coord.acquire_writer(&session_other, lid(3), None), Ok(2));
-        // Agent 4 (lineage 4): already has head M0; self-pin / rollback returns AlreadyPinned.
         assert_eq!(coord.acquire_writer(&session_a, lid(4), None), Ok(1));
-        let m4_0 = make_published(4, 4, 0, 1, 5, None, 0x40);
-        let m4_1 = make_published(4, 4, 1, 1, 6, Some(m4_0.manifest_id), 0x41);
-        let _ = coord
-            .inner
-            .pin_roots(&session_a, &[m4_0.pin_root_entry(), m4_1.pin_root_entry()])
-            .expect("seed lineage 4");
+        let m4_1 = ManifestId::from_bytes([0x41; DIGEST_256_LEN]);
 
         let p1 = make_published(1, 1, 0, 1, 10, None, 0x10);
         let p2 = make_published(2, 2, 0, 1, 20, None, 0x20);
         let p3 = make_published(3, 3, 0, 1, 30, None, 0x30);
-        let p4_stale = make_published(4, 4, 0, 1, 5, None, 0x40);
+        let p4 = make_published(4, 4, 0, 1, 40, None, 0x40);
 
         let mut batcher = PinBatcher::with_config(PinBatcherConfig {
             tick_interval_ms: 10,
@@ -1481,7 +1985,7 @@ mod tests {
         .expect("valid config");
         batcher.enqueue(&p1).unwrap();
         batcher.enqueue(&p3).unwrap();
-        batcher.enqueue(&p4_stale).unwrap();
+        batcher.enqueue(&p4).unwrap();
         batcher.enqueue(&p2).unwrap();
 
         coord.scripted_responses.push_back(Ok(vec![
@@ -1490,9 +1994,7 @@ mod tests {
                 writer_epoch: 1,
             },
             PinRootOutcome::FencedEpoch { current_epoch: 2 },
-            PinRootOutcome::AlreadyPinned {
-                current_head: m4_1.manifest_id,
-            },
+            PinRootOutcome::AlreadyPinned { current_head: m4_1 },
             // p2 intentionally omitted!
         ]));
 
@@ -1508,9 +2010,7 @@ mod tests {
         );
         assert_eq!(
             r1.failed[1].reason,
-            PinTerminalReason::AlreadyPinned {
-                current_head: m4_1.manifest_id
-            }
+            PinTerminalReason::AlreadyPinned { current_head: m4_1 }
         );
         assert_eq!(r1.retried.len(), 1);
         assert_eq!(r1.retried[0].identity.agent_id, AgentId(2));
@@ -1547,6 +2047,8 @@ mod tests {
         assert_eq!(coord.acquire_writer(&session_a, lid(5), None), Ok(1));
         assert_eq!(coord.acquire_writer(&session_other, lid(6), None), Ok(1));
         let wrong_base = ManifestId::from_bytes([0xEE; DIGEST_256_LEN]);
+        // Seed lineage 5 so enqueue chains cleanly, while coordinator actually has head None.
+        batcher.seed_lineage_head(lid(5), wrong_base, 0);
         let p5 = make_published(5, 5, 1, 1, 1, Some(wrong_base), 0x50);
         let p6 = make_published(6, 6, 0, 1, 1, None, 0x60);
         let p7 = make_published(7, 7, 0, 1, 1, None, 0x70);
@@ -1591,7 +2093,6 @@ mod tests {
         .expect("valid config");
         batcher.enqueue(&p0).unwrap();
 
-        // First tick commits on coordinator, but reply is dropped.
         let r1 = batcher.tick(&mut coord, &session, 1_000);
         assert!(r1.rpc_issued);
         assert_eq!(r1.rpc_error, Some(CoordinatorError::ReplyDropped));
@@ -1600,18 +2101,20 @@ mod tests {
         assert_eq!(r1.retried[0].reason, PinRetryReason::ReplyDropped);
         assert!(batcher.base_record(AgentId(7)).is_none());
 
-        // Second tick retries same PinRootEntry -> IdempotentRetry confirms cleanly.
         let r2 = batcher.tick(&mut coord, &session, 1_015);
         assert!(r2.rpc_issued);
         assert_eq!(r2.confirmed.len(), 1);
         assert!(r2.confirmed[0].idempotent_retry);
         assert!(r2.confirmed[0].base_record_updated);
+        assert_eq!(
+            r2.confirmed[0].base_record_update,
+            BaseRecordUpdate::Updated
+        );
         assert_eq!(coord.pin_calls[0], coord.pin_calls[1]);
         assert_eq!(
             batcher.base_record(AgentId(7)).map(|b| b.manifest_id),
             Some(p0.manifest_id)
         );
-        // History on coordinator must contain the manifest exactly once.
         let snap = coord.get_lineage(lid(7)).expect("lineage exists");
         assert_eq!(snap.pinned_history, vec![p0.manifest_id]);
         assert_eq!(batcher.metrics().pins_idempotent_retry, 1);
@@ -1619,7 +2122,126 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_and_extra_outcomes_fail_closed() {
+    fn ambiguous_retries_never_drop_committed_pins_across_outage() {
+        let session = test_session(b"p0-instance-a");
+        let mut coord = CountingCoordinator::new();
+        assert_eq!(coord.acquire_writer(&session, lid(9), None), Ok(1));
+
+        let p0 = make_published(9, 9, 0, 1, 1, None, 0x99);
+        let p1 = make_published(9, 9, 1, 1, 2, Some(p0.manifest_id), 0x9A);
+        let mut batcher = PinBatcher::with_config(PinBatcherConfig {
+            tick_interval_ms: 10,
+            max_retries: 2, // intentionally tiny cap
+            initial_retry_backoff_ms: 10,
+            max_retry_backoff_ms: 20,
+            ..PinBatcherConfig::default()
+        })
+        .expect("valid config");
+        batcher.enqueue(&p0).unwrap();
+        batcher.enqueue(&p1).unwrap();
+
+        // 5 TransportErrors followed by DropReplyAfterCommit (6 ambiguous failures).
+        for _ in 0..5 {
+            coord.inner.inject_fault(CoordinatorFault::FailNextPin(
+                CoordinatorError::TransportError,
+            ));
+        }
+        coord
+            .inner
+            .inject_fault(CoordinatorFault::DropReplyAfterCommit { lineage_id: lid(9) });
+
+        let mut now = 100u64;
+        for attempt in 1..=6u32 {
+            let r = batcher.tick(&mut coord, &session, now);
+            assert!(r.rpc_issued, "attempt {attempt} should issue RPC");
+            assert!(r.confirmed.is_empty());
+            assert!(r.failed.is_empty(), "ambiguous error must never drop pin");
+            assert_eq!(r.retried.len(), 1);
+            assert_eq!(r.retried[0].attempts, attempt);
+            let expected_reason = if attempt <= 5 {
+                PinRetryReason::TransportError
+            } else {
+                PinRetryReason::ReplyDropped
+            };
+            assert_eq!(r.retried[0].reason, expected_reason);
+            let expected_backoff = if attempt == 1 { 10 } else { 20 };
+            assert_eq!(r.retried[0].next_retry_at_ms, now + expected_backoff);
+            now = r.retried[0].next_retry_at_ms;
+        }
+        assert!(batcher.base_record(AgentId(9)).is_none());
+
+        // Attempt 7 confirms via IdempotentRetry without losing p0 or p1!
+        let r7 = batcher.tick(&mut coord, &session, now);
+        assert_eq!(r7.confirmed.len(), 1);
+        assert!(r7.confirmed[0].idempotent_retry);
+        assert_eq!(r7.confirmed[0].identity.manifest_id, p0.manifest_id);
+        assert_eq!(
+            batcher.base_record(AgentId(9)).map(|b| b.manifest_id),
+            Some(p0.manifest_id)
+        );
+
+        // Next tick confirms successor p1 cleanly.
+        let r8 = batcher.tick(&mut coord, &session, now + 10);
+        assert_eq!(r8.confirmed.len(), 1);
+        assert_eq!(r8.confirmed[0].identity.manifest_id, p1.manifest_id);
+        assert!(batcher.is_empty());
+        assert_eq!(batcher.metrics().max_retries_exceeded, 0);
+    }
+
+    #[test]
+    fn terminal_head_failure_cascades_queued_successors_locally() {
+        let session_a = test_session(b"p0-instance-a");
+        let session_b = test_session(b"p0-instance-b");
+        let mut coord = CountingCoordinator::new();
+        assert_eq!(coord.acquire_writer(&session_a, lid(1), None), Ok(1));
+        assert_eq!(coord.acquire_writer(&session_b, lid(1), None), Ok(2));
+        assert_eq!(coord.acquire_writer(&session_a, lid(2), None), Ok(1));
+
+        let a0 = make_published(1, 1, 0, 1, 1, None, 0x10);
+        let a1 = make_published(1, 1, 1, 1, 2, Some(a0.manifest_id), 0x11);
+        let a2 = make_published(1, 1, 2, 1, 3, Some(a1.manifest_id), 0x12);
+        let b0 = make_published(2, 2, 0, 1, 1, None, 0x20);
+
+        let mut batcher = PinBatcher::with_config(PinBatcherConfig {
+            tick_interval_ms: 10,
+            ..PinBatcherConfig::default()
+        })
+        .expect("valid config");
+        batcher.enqueue(&a0).unwrap();
+        batcher.enqueue(&a1).unwrap();
+        batcher.enqueue(&a2).unwrap();
+        batcher.enqueue(&b0).unwrap();
+
+        let r1 = batcher.tick(&mut coord, &session_a, 100);
+        assert_eq!(r1.submitted_count, 2); // only a0 and b0 sent
+        assert_eq!(r1.confirmed.len(), 1);
+        assert_eq!(r1.confirmed[0].identity.agent_id, AgentId(2));
+        assert_eq!(r1.failed.len(), 3); // a0 + cascaded a1 & a2
+        assert_eq!(
+            r1.failed[0].reason,
+            PinTerminalReason::FencedEpoch { current_epoch: 2 }
+        );
+        for (succ, expected_id) in [
+            (&r1.failed[1], a1.manifest_id),
+            (&r1.failed[2], a2.manifest_id),
+        ] {
+            assert_eq!(succ.identity.manifest_id, expected_id);
+            assert_eq!(succ.attempts, 0);
+            assert_eq!(
+                succ.reason,
+                PinTerminalReason::PredecessorFailed {
+                    head_manifest_id: a0.manifest_id,
+                    head_seq: 0,
+                }
+            );
+        }
+        assert!(batcher.is_empty());
+        assert_eq!(batcher.metrics().cascaded_failures, 2);
+        assert_eq!(coord.pin_calls.len(), 1);
+    }
+
+    #[test]
+    fn out_of_order_wrong_epoch_and_extra_outcomes_fail_closed() {
         let session = test_session(b"p0-instance-a");
         let mut coord = CountingCoordinator::new();
         assert_eq!(coord.acquire_writer(&session, lid(1), None), Ok(1));
@@ -1639,15 +2261,15 @@ mod tests {
         batcher.enqueue(&p1).unwrap();
         batcher.enqueue(&p2).unwrap();
 
-        // Hostile/buggy coordinator swaps responses and appends an extra entry.
+        // Case 1: swapped heads + extra trailing outcome.
         coord.scripted_responses.push_back(Ok(vec![
             PinRootOutcome::Pinned {
                 head: p2.manifest_id,
-                writer_epoch: 1,
+                writer_epoch: 7,
             },
             PinRootOutcome::IdempotentRetry {
                 head: p1.manifest_id,
-                writer_epoch: 1,
+                writer_epoch: 8,
             },
             PinRootOutcome::Pinned {
                 head: ManifestId::from_bytes([0xFF; DIGEST_256_LEN]),
@@ -1659,44 +2281,100 @@ mod tests {
         assert!(r1.confirmed.is_empty());
         assert_eq!(r1.retried.len(), 2);
         assert_eq!(r1.extra_outcomes_ignored, 1);
-        assert!(matches!(
+        assert_eq!(
             r1.retried[0].reason,
             PinRetryReason::ResponseMismatch {
                 idempotent_retry: false,
-                ..
+                returned_head: p2.manifest_id,
+                returned_epoch: 7,
             }
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             r1.retried[1].reason,
             PinRetryReason::ResponseMismatch {
                 idempotent_retry: true,
-                ..
+                returned_head: p1.manifest_id,
+                returned_epoch: 8,
             }
-        ));
+        );
+
+        // Case 2: RIGHT head with WRONG writer_epoch on both Pinned and IdempotentRetry (kills M03/M05).
+        coord.scripted_responses.push_back(Ok(vec![
+            PinRootOutcome::Pinned {
+                head: p1.manifest_id,
+                writer_epoch: 2,
+            },
+            PinRootOutcome::IdempotentRetry {
+                head: p2.manifest_id,
+                writer_epoch: 3,
+            },
+        ]));
+        let r2 = batcher.tick(&mut coord, &session, 20);
+        assert!(r2.confirmed.is_empty());
+        assert_eq!(r2.retried.len(), 2);
+        assert_eq!(
+            r2.retried[0].reason,
+            PinRetryReason::ResponseMismatch {
+                idempotent_retry: false,
+                returned_head: p1.manifest_id,
+                returned_epoch: 2,
+            }
+        );
+        assert_eq!(
+            r2.retried[1].reason,
+            PinRetryReason::ResponseMismatch {
+                idempotent_retry: true,
+                returned_head: p2.manifest_id,
+                returned_epoch: 3,
+            }
+        );
         assert!(batcher.base_record(AgentId(1)).is_none());
         assert!(batcher.base_record(AgentId(2)).is_none());
-        assert_eq!(batcher.metrics().response_mismatches, 2);
+        assert_eq!(batcher.metrics().response_mismatches, 4);
         assert_eq!(batcher.metrics().extra_outcomes_ignored, 1);
 
-        // Next tick with real MockCoordinator succeeds cleanly.
-        let r2 = batcher.tick(&mut coord, &session, 20);
-        assert_eq!(r2.confirmed.len(), 2);
+        // Case 3: Attempt 3 still mismatched -> non-ambiguous ResponseMismatch hits max_retries = 2.
+        coord.scripted_responses.push_back(Ok(vec![
+            PinRootOutcome::Pinned {
+                head: p1.manifest_id,
+                writer_epoch: 9,
+            },
+            PinRootOutcome::IdempotentRetry {
+                head: p2.manifest_id,
+                writer_epoch: 9,
+            },
+        ]));
+        let r3 = batcher.tick(&mut coord, &session, 40);
+        assert!(r3.confirmed.is_empty());
+        assert!(r3.retried.is_empty());
+        assert_eq!(r3.failed.len(), 2);
         assert_eq!(
-            batcher.base_record(AgentId(1)).map(|b| b.manifest_id),
-            Some(p1.manifest_id)
+            r3.failed[0].reason,
+            PinTerminalReason::MaxRetriesExceeded {
+                attempts: 3,
+                last_reason: PinRetryReason::ResponseMismatch {
+                    idempotent_retry: false,
+                    returned_head: p1.manifest_id,
+                    returned_epoch: 9,
+                },
+            }
         );
-        assert_eq!(
-            batcher.base_record(AgentId(2)).map(|b| b.manifest_id),
-            Some(p2.manifest_id)
-        );
+        assert_eq!(batcher.metrics().max_retries_exceeded, 2);
+        assert!(batcher.base_record(AgentId(1)).is_none());
+        assert!(batcher.base_record(AgentId(2)).is_none());
     }
 
     #[test]
-    fn duplicate_enqueue_dedupes_and_rejects_conflicts() {
+    fn duplicate_enqueue_dedupes_per_agent_after_confirm_and_rejects_every_metadata_conflict() {
+        let session = test_session(b"p0-instance-a");
+        let mut coord = CountingCoordinator::new();
+        assert_eq!(coord.acquire_writer(&session, lid(1), None), Ok(1));
+
         let mut batcher = PinBatcher::with_config(PinBatcherConfig {
-            max_pending_pins: 1,
+            tick_interval_ms: 10,
+            max_pending_pins: 2,
             max_pending_per_agent: 1,
-            max_batch_entries: 1,
+            max_batch_entries: 2,
             ..PinBatcherConfig::default()
         })
         .expect("valid config");
@@ -1705,28 +2383,136 @@ mod tests {
         assert_eq!(batcher.enqueue(&p1), Ok(EnqueueOutcome::Queued));
         assert!(batcher.contains_pending(AgentId(1), p1.manifest_id));
 
-        // Identical duplicate succeeds even though queue is at capacity.
+        // Identical duplicate succeeds even though per-agent queue is full.
         assert_eq!(batcher.enqueue(&p1), Ok(EnqueueOutcome::AlreadyQueued));
         assert_eq!(batcher.pending_count(), 1);
         assert_eq!(batcher.metrics().duplicates_deduped, 1);
 
-        // Same (agent_id, manifest_id) with altered hold_id fails closed.
-        let mut tampered = p1.clone();
-        tampered.hold_id = 999;
+        // Same manifest_id under a distinct agent is NOT cross-agent deduped (kills M12):
+        // it bypasses dedupe and is rejected by the lineage chain check instead of AlreadyQueued.
+        let mut p1_agent2 = p1.clone();
+        p1_agent2.agent_id = AgentId(2);
         assert_eq!(
-            batcher.enqueue(&tampered),
-            Err(PinBatcherError::ConflictingDuplicate {
-                agent_id: AgentId(1),
-                manifest_id: p1.manifest_id,
+            batcher.enqueue(&p1_agent2),
+            Err(PinBatcherError::ChainMismatch {
+                lineage_id: lid(1),
+                expected_base: Some(p1.manifest_id),
+                actual_base: None,
+                expected_seq: Some(1),
+                actual_seq: 0,
+            })
+        );
+        assert_eq!(batcher.pending_count(), 1);
+
+        // Conflicting duplicate checked for every metadata field in matches_metadata.
+        let mut diff_epoch = p1.clone();
+        diff_epoch.epoch = 1;
+        let mut diff_base_gen = p1.clone();
+        diff_base_gen.base_gen = 1;
+        let mut diff_hold = p1.clone();
+        diff_hold.hold_id = 999;
+        let mut diff_root_bp = p1.clone();
+        diff_root_bp.root_bp = sample_bp(10, 0xEE);
+        let mut diff_key = p1.clone();
+        diff_key.manifest_ref.key = "tenant-a/agent-1/other-key".into();
+        for bad in [diff_epoch, diff_base_gen, diff_hold, diff_root_bp, diff_key] {
+            assert_eq!(
+                batcher.enqueue(&bad),
+                Err(PinBatcherError::ConflictingDuplicate {
+                    agent_id: AgentId(1),
+                    manifest_id: p1.manifest_id,
+                })
+            );
+        }
+        // Directly cover writer_epoch, expected_head, local_txg, root_logical_blake3, seq
+        // in PendingPin::matches_metadata (since validate_published recomputes manifest_id).
+        let base_pending = PendingPin::from_published(&p1);
+        let mut m = base_pending.clone();
+        m.writer_epoch += 1;
+        assert!(!base_pending.matches_metadata(&m));
+        let mut m = base_pending.clone();
+        m.expected_head = Some(ManifestId::from_bytes([0xAB; DIGEST_256_LEN]));
+        assert!(!base_pending.matches_metadata(&m));
+        let mut m = base_pending.clone();
+        m.local_txg = Txg::new(99);
+        assert!(!base_pending.matches_metadata(&m));
+        let mut m = base_pending.clone();
+        m.root_logical_blake3[0] ^= 1;
+        assert!(!base_pending.matches_metadata(&m));
+        let mut m = base_pending.clone();
+        m.identity.seq += 1;
+        assert!(!base_pending.matches_metadata(&m));
+
+        // Queue and cancel an unrelated agent/lineage to verify cancel_agent().
+        let p_other = make_published(2, 2, 0, 1, 10, None, 0x20);
+        assert_eq!(batcher.enqueue(&p_other), Ok(EnqueueOutcome::Queued));
+        assert_eq!(batcher.cancel_agent(AgentId(2)), 1);
+        let r1 = batcher.tick(&mut coord, &session, 10);
+        assert_eq!(r1.confirmed.len(), 1);
+        let p2 = make_published(1, 1, 1, 1, 11, Some(p1.manifest_id), 0x11);
+        assert_eq!(batcher.enqueue(&p2), Ok(EnqueueOutcome::Queued));
+        let r2 = batcher.tick(&mut coord, &session, 20);
+        assert_eq!(r2.confirmed.len(), 1);
+
+        // Re-enqueueing p1 after head advanced to p2 returns AlreadyConfirmed (not FailedPin!).
+        assert_eq!(batcher.enqueue(&p1), Ok(EnqueueOutcome::AlreadyConfirmed));
+        assert_eq!(batcher.metrics().already_confirmed_deduped, 1);
+        assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn enqueue_enforces_chain_order_and_rejects_out_of_order_seq() {
+        let mut batcher = PinBatcher::new();
+        let p0 = make_published(1, 1, 0, 1, 1, None, 0x01);
+        let p1 = make_published(1, 1, 1, 1, 2, Some(p0.manifest_id), 0x02);
+        let p2 = make_published(1, 1, 2, 1, 3, Some(p1.manifest_id), 0x03);
+        let p2_wrong_base = make_published(
+            1,
+            1,
+            2,
+            1,
+            3,
+            Some(ManifestId::from_bytes([0xCC; DIGEST_256_LEN])),
+            0x03,
+        );
+
+        // Out-of-order seq 1 before seq 0 fails closed at enqueue.
+        assert_eq!(
+            batcher.enqueue(&p1),
+            Err(PinBatcherError::ChainMismatch {
+                lineage_id: lid(1),
+                expected_base: None,
+                actual_base: Some(p0.manifest_id),
+                expected_seq: Some(0),
+                actual_seq: 1,
             })
         );
 
-        // Distinct manifest rejected by global/per-agent cap.
-        let p2 = make_published(2, 2, 0, 1, 10, None, 0x20);
+        assert_eq!(batcher.enqueue(&p0), Ok(EnqueueOutcome::Queued));
+        // Skipping seq 1 fails closed.
         assert_eq!(
             batcher.enqueue(&p2),
-            Err(PinBatcherError::QueueFull { limit: 1 })
+            Err(PinBatcherError::ChainMismatch {
+                lineage_id: lid(1),
+                expected_base: Some(p0.manifest_id),
+                actual_base: Some(p1.manifest_id),
+                expected_seq: Some(1),
+                actual_seq: 2,
+            })
         );
+        assert_eq!(batcher.enqueue(&p1), Ok(EnqueueOutcome::Queued));
+        // Wrong base at seq 2 fails closed.
+        assert_eq!(
+            batcher.enqueue(&p2_wrong_base),
+            Err(PinBatcherError::ChainMismatch {
+                lineage_id: lid(1),
+                expected_base: Some(p1.manifest_id),
+                actual_base: Some(ManifestId::from_bytes([0xCC; DIGEST_256_LEN])),
+                expected_seq: Some(2),
+                actual_seq: 2,
+            })
+        );
+        assert_eq!(batcher.enqueue(&p2), Ok(EnqueueOutcome::Queued));
     }
 
     #[test]
@@ -1764,7 +2550,6 @@ mod tests {
         batcher.enqueue(&b0).unwrap();
         batcher.enqueue(&c0).unwrap();
 
-        // Tick 1: capped at 2 entries; sends a0 (NOT a1!) and b0.
         let r1 = batcher.tick(&mut coord, &session, 100);
         assert_eq!(r1.submitted_count, 2);
         assert_eq!(
@@ -1772,7 +2557,6 @@ mod tests {
             vec![a0.pin_root_entry(), b0.pin_root_entry()]
         );
 
-        // Tick 2: sends a1 (now head-of-line after a0 confirmed) and c0.
         let r2 = batcher.tick(&mut coord, &session, 110);
         assert_eq!(r2.submitted_count, 2);
         assert_eq!(
@@ -1807,7 +2591,6 @@ mod tests {
         batcher.enqueue(&a0).unwrap();
         batcher.enqueue(&a1).unwrap();
 
-        // Tick 1: only a0 sent; transport failure puts a0 in 50 ms backoff (until 150).
         coord.inner.inject_fault(CoordinatorFault::FailNextPin(
             CoordinatorError::TransportError,
         ));
@@ -1816,14 +2599,12 @@ mod tests {
         assert_eq!(coord.pin_calls[0], vec![a0.pin_root_entry()]);
         assert_eq!(r1.retried[0].next_retry_at_ms, 150);
 
-        // Enqueue unrelated agent b0; tick at 120 must send b0 and MUST NOT let a1 overtake a0.
         batcher.enqueue(&b0).unwrap();
         let r2 = batcher.tick(&mut coord, &session, 120);
         assert_eq!(r2.submitted_count, 1);
         assert_eq!(coord.pin_calls[1], vec![b0.pin_root_entry()]);
         assert!(batcher.base_record(AgentId(1)).is_none());
 
-        // Tick at 150 retries a0 (still not a1).
         let r3 = batcher.tick(&mut coord, &session, 150);
         assert_eq!(r3.submitted_count, 1);
         assert_eq!(coord.pin_calls[2], vec![a0.pin_root_entry()]);
@@ -1832,7 +2613,6 @@ mod tests {
             Some(a0.manifest_id)
         );
 
-        // Tick at 160 advances cleanly to a1 with expected_head == a0.
         let r4 = batcher.tick(&mut coord, &session, 160);
         assert_eq!(r4.submitted_count, 1);
         assert_eq!(coord.pin_calls[3], vec![a1.pin_root_entry()]);
@@ -1843,59 +2623,98 @@ mod tests {
     }
 
     #[test]
-    fn retry_exhaustion_drops_entry_without_updating_base_record() {
+    fn rollback_and_branch_switch_reject_stale_base_gen_on_batcher_and_streamer() {
         let session = test_session(b"p0-instance-a");
         let mut coord = CountingCoordinator::new();
-        assert_eq!(coord.acquire_writer(&session, lid(9), None), Ok(1));
+        assert_eq!(coord.acquire_writer(&session, lid(1), None), Ok(1));
+        assert_eq!(coord.acquire_writer(&session, lid(2), None), Ok(1));
 
-        let p = make_published(9, 9, 0, 1, 1, None, 0x99);
-        let mut batcher = PinBatcher::with_config(PinBatcherConfig {
-            tick_interval_ms: 10,
-            max_retries: 2,
-            initial_retry_backoff_ms: 10,
-            max_retry_backoff_ms: 20,
-            ..PinBatcherConfig::default()
-        })
-        .expect("valid config");
-        batcher.enqueue(&p).unwrap();
+        let mut streamer = make_streamer(&[(1, 1)]);
+        let mut batcher = PinBatcher::new();
 
-        for _ in 0..3 {
-            coord.inner.inject_fault(CoordinatorFault::FailNextPin(
-                CoordinatorError::TransportError,
-            ));
-        }
-
-        // Attempt 1 (initial) -> backoff 10 (due at 110)
+        let p0 = make_published(1, 1, 0, 1, 10, None, 0x10);
+        batcher.enqueue(&p0).unwrap();
         let r1 = batcher.tick(&mut coord, &session, 100);
-        assert_eq!(r1.retried.len(), 1);
-        assert_eq!(r1.retried[0].attempts, 1);
-        assert_eq!(r1.retried[0].next_retry_at_ms, 110);
+        let c0 = &r1.confirmed[0];
+        assert!(c0.base_record_updated);
 
-        // Attempt 2 (retry 1) -> backoff 20 (due at 130)
-        let r2 = batcher.tick(&mut coord, &session, 110);
-        assert_eq!(r2.retried.len(), 1);
-        assert_eq!(r2.retried[0].attempts, 2);
-        assert_eq!(r2.retried[0].next_retry_at_ms, 130);
-
-        // Tick at 120 skipped due to backoff (no RPC issued).
-        let r_wait = batcher.tick(&mut coord, &session, 120);
-        assert!(!r_wait.rpc_issued);
-
-        // Attempt 3 (retry 2) -> exceeds max_retries = 2 -> terminal!
-        let r3 = batcher.tick(&mut coord, &session, 130);
-        assert!(r3.confirmed.is_empty());
-        assert!(r3.retried.is_empty());
-        assert_eq!(r3.failed.len(), 1);
+        // Simulate rollback on streamer only: apply_confirmed_to_streamer must reject StaleBaseGeneration!
+        streamer.clear_base_on_rollback(AgentId(1)).unwrap();
         assert_eq!(
-            r3.failed[0].reason,
-            PinTerminalReason::MaxRetriesExceeded {
-                attempts: 3,
-                last_reason: PinRetryReason::TransportError,
-            }
+            PinBatcher::apply_confirmed_to_streamer(&mut streamer, c0),
+            Err(PinBatcherError::StaleBaseGeneration {
+                agent_id: AgentId(1),
+                staged_base_gen: 0,
+                current_base_gen: 1,
+            })
         );
+        assert!(streamer.base_record(AgentId(1)).unwrap().is_none());
+        assert!(streamer.base_root_bp(AgentId(1)).unwrap().is_none());
+
+        // Rollback on batcher clears its base_record, bumps base_gen, and purges queued stale pins.
+        let p1 = make_published(1, 1, 1, 1, 11, Some(p0.manifest_id), 0x11);
+        batcher.enqueue(&p1).unwrap();
+        assert_eq!(batcher.clear_base_on_rollback(AgentId(1)), 1);
+        assert!(batcher.base_record(AgentId(1)).is_none());
+        assert_eq!(batcher.agent_guard(AgentId(1)), (0, 1));
         assert!(batcher.is_empty());
-        assert!(batcher.base_record(AgentId(9)).is_none());
-        assert_eq!(batcher.metrics().max_retries_exceeded, 1);
+
+        // Branch switch on streamer & batcher to lineage 2 rejects stale base_gen 1 and accepts base_gen 2.
+        streamer
+            .clear_base_on_branch_switch(AgentId(1), lid(2))
+            .unwrap();
+        batcher.clear_base_on_branch_switch(AgentId(1), lid(2));
+        assert_eq!(batcher.agent_guard(AgentId(1)), (0, 2));
+
+        let mut p_stale_branch = make_published(1, 2, 0, 1, 12, None, 0x20);
+        p_stale_branch.base_gen = 1;
+        assert_eq!(
+            batcher.enqueue(&p_stale_branch),
+            Err(PinBatcherError::StaleBaseGeneration {
+                agent_id: AgentId(1),
+                staged_base_gen: 1,
+                current_base_gen: 2,
+            })
+        );
+
+        let mut p_new_branch = make_published(1, 2, 0, 1, 12, None, 0x20);
+        p_new_branch.base_gen = 2;
+        batcher.enqueue(&p_new_branch).unwrap();
+        let r2 = batcher.tick(&mut coord, &session, 125);
+        assert!(r2.confirmed[0].base_record_updated);
+        assert_eq!(
+            batcher.base_record(AgentId(1)).map(|b| b.lineage_id),
+            Some(lid(2))
+        );
+        PinBatcher::apply_confirmed_to_streamer(&mut streamer, &r2.confirmed[0]).unwrap();
+        assert_eq!(
+            streamer.base_root_bp(AgentId(1)).unwrap(),
+            Some(p_new_branch.root_bp)
+        );
+    }
+
+    #[test]
+    fn cancel_stale_and_handle_guest_restart_purge_old_entries() {
+        let mut batcher = PinBatcher::new();
+        let p0 = make_published(1, 1, 0, 1, 1, None, 0x01);
+        batcher.enqueue(&p0).unwrap();
+        assert_eq!(batcher.cancel_stale(AgentId(1), 0, 0), 0);
+        assert_eq!(batcher.pending_count(), 1);
+        assert_eq!(batcher.handle_guest_restart(AgentId(1), true), 1);
+        assert_eq!(batcher.agent_guard(AgentId(1)), (1, 1));
+        assert!(batcher.is_empty());
+
+        let mut p_old_epoch = make_published(1, 1, 0, 1, 2, None, 0x02);
+        p_old_epoch.epoch = 0;
+        p_old_epoch.base_gen = 1;
+        assert_eq!(
+            batcher.enqueue(&p_old_epoch),
+            Err(PinBatcherError::StaleEpoch {
+                agent_id: AgentId(1),
+                staged_epoch: 0,
+                current_epoch: 1,
+            })
+        );
     }
 
     #[test]
@@ -1920,16 +2739,13 @@ mod tests {
         assert_eq!(batcher.last_tick_ms(), Some(start));
 
         batcher.enqueue(&p1).unwrap();
-        // Before wrap target (target = 4): gated.
         assert!(!batcher.tick(&mut coord, &session, u64::MAX).rpc_issued);
         assert!(!batcher.tick(&mut coord, &session, 3).rpc_issued);
         assert_eq!(batcher.metrics().ticks_gated, 2);
 
-        // Exact wrap target (4): fires!
         assert!(batcher.tick(&mut coord, &session, 4).rpc_issued);
         assert_eq!(batcher.last_tick_ms(), Some(4));
 
-        // Backward clock jump (2 < 4): gated fail-closed!
         batcher.enqueue(&p2).unwrap();
         assert!(!batcher.tick(&mut coord, &session, 2).rpc_issued);
         assert_eq!(batcher.metrics().ticks_gated, 3);
@@ -1938,10 +2754,11 @@ mod tests {
     }
 
     #[test]
-    fn base_record_rejection_does_not_overwrite_existing_record() {
+    fn base_record_rejection_blocks_streamer_apply_and_preserves_existing_record() {
         let session = test_session(b"p0-instance-a");
         let mut coord = CountingCoordinator::new();
         assert_eq!(coord.acquire_writer(&session, lid(1), None), Ok(1));
+        let mut streamer = make_streamer(&[(1, 1)]);
 
         let p0 = make_published(1, 1, 0, 1, 20, None, 0x10);
         let p_regress = make_published(1, 1, 1, 1, 10, Some(p0.manifest_id), 0x11);
@@ -1950,6 +2767,7 @@ mod tests {
         batcher.enqueue(&p0).unwrap();
         let r1 = batcher.tick(&mut coord, &session, 100);
         assert!(r1.confirmed[0].base_record_updated);
+        PinBatcher::apply_confirmed_to_streamer(&mut streamer, &r1.confirmed[0]).unwrap();
         assert_eq!(
             batcher.base_record(AgentId(1)).map(|b| b.local_txg),
             Some(Txg::new(20))
@@ -1960,9 +2778,15 @@ mod tests {
         assert_eq!(r2.confirmed.len(), 1);
         assert!(!r2.confirmed[0].base_record_updated);
         assert!(matches!(
-            r2.confirmed[0].base_record_error,
-            Some(BaseRecordError::LocalTxgRegression { .. })
+            r2.confirmed[0].base_record_update,
+            BaseRecordUpdate::Rejected(BaseRecordError::LocalTxgRegression { .. })
         ));
+        assert_eq!(
+            PinBatcher::apply_confirmed_to_streamer(&mut streamer, &r2.confirmed[0]),
+            Err(PinBatcherError::BaseRecordNotUpdated(
+                r2.confirmed[0].base_record_update
+            ))
+        );
         assert_eq!(batcher.metrics().base_record_rejections, 1);
         assert_eq!(
             batcher.base_record(AgentId(1)).map(|b| b.manifest_id),
@@ -1971,7 +2795,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_published_rejects_inconsistent_metadata() {
+    fn validate_published_rejects_every_inconsistent_or_forged_field() {
         let mut batcher = PinBatcher::new();
         let valid = make_published(1, 1, 0, 1, 1, None, 0x10);
 
@@ -1994,17 +2818,132 @@ mod tests {
         bad_seq.seq = 0;
         assert_eq!(batcher.enqueue(&bad_seq), Err(PinBatcherError::InvalidSeq));
 
-        let mut bad_key = valid.clone();
-        bad_key.manifest_ref.key = String::new();
+        let mut not_released = valid.clone();
+        not_released.release_posted = false;
         assert_eq!(
-            batcher.enqueue(&bad_key),
-            Err(PinBatcherError::InvalidManifestKey)
+            batcher.enqueue(&not_released),
+            Err(PinBatcherError::ReleaseNotPosted)
         );
 
-        let mut mismatch = valid.clone();
-        mismatch.manifest.seq = 99;
+        // Key empty, too long, and containing NUL.
+        for bad_key in [
+            String::new(),
+            "k".repeat(MAX_OBJECT_KEY_LEN + 1),
+            String::from("bad\0key"),
+        ] {
+            let mut m = valid.clone();
+            m.manifest_ref.key = bad_key;
+            assert_eq!(
+                batcher.enqueue(&m),
+                Err(PinBatcherError::InvalidManifestKey)
+            );
+        }
+
+        // Forged manifest_id matching manifest_ref.blake3_256 must be rejected by recomputation!
+        let mut forged = valid.clone();
+        let fake_id = ManifestId::from_bytes([0xDE; DIGEST_256_LEN]);
+        forged.manifest_id = fake_id;
+        forged.manifest_ref.blake3_256 = *fake_id.as_bytes();
         assert_eq!(
-            batcher.enqueue(&mismatch),
+            batcher.enqueue(&forged),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        // One InconsistentManifest test per compared field.
+        let mut bad = valid.clone();
+        bad.manifest.lineage_id = lid(99);
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.seq = 99;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.writer_epoch = 99;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.base = Some(ManifestId::from_bytes([0xAA; DIGEST_256_LEN]));
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::Manifest(ManifestError::InvalidSeq))
+        );
+
+        let valid_inc = make_published(
+            1,
+            1,
+            1,
+            1,
+            2,
+            Some(ManifestId::from_bytes([0xAA; DIGEST_256_LEN])),
+            0x11,
+        );
+        let mut bad = valid_inc;
+        bad.manifest.base = Some(ManifestId::from_bytes([0xBB; DIGEST_256_LEN]));
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.sender_txg = 99;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.root_phys_blake3[0] ^= 1;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest.root_logical_blake3[0] ^= 1;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest_ref.blake3_256[0] ^= 1;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.manifest_ref.len += 1;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.index_ref.blake3_256[0] ^= 1;
+        assert_eq!(
+            batcher.enqueue(&bad),
+            Err(PinBatcherError::InconsistentManifest)
+        );
+
+        let mut bad = valid.clone();
+        bad.pack_refs.push(ObjectRef {
+            key: "tenant-a/extra-pack".into(),
+            len: 12,
+            blake3_256: [0x11; DIGEST_256_LEN],
+        });
+        assert_eq!(
+            batcher.enqueue(&bad),
             Err(PinBatcherError::InconsistentManifest)
         );
     }
@@ -2129,7 +3068,7 @@ mod tests {
         assert_eq!(coord.pin_calls.len(), 1);
         assert_eq!(pin_report.confirmed.len(), 2);
 
-        // Apply agent 1's confirmed pin into streamer.
+        // Apply agent 1's confirmed pin into streamer and verify exact base_root_bp (kills M51).
         PinBatcher::apply_confirmed_to_streamer(&mut streamer, &pin_report.confirmed[0])
             .expect("sync agent 1");
         assert_eq!(
@@ -2139,6 +3078,7 @@ mod tests {
                 .map(|b| b.manifest_id),
             Some(pin_report.confirmed[0].identity.manifest_id)
         );
+        assert_eq!(streamer.base_root_bp(AgentId(1)).unwrap(), Some(bp1));
 
         // Simulate restart on agent 2 before applying its stale-epoch confirmed pin.
         streamer
@@ -2153,5 +3093,6 @@ mod tests {
             })
         );
         assert!(streamer.base_record(AgentId(2)).unwrap().is_none());
+        assert!(streamer.base_root_bp(AgentId(2)).unwrap().is_none());
     }
 }
