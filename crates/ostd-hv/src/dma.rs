@@ -25,6 +25,7 @@ use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, SnapAck, SnapCtrlRingHeader, SNAP_CTRL_G2P_RING,
     SNAP_CTRL_G2P_SLOTS, STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
+    VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
 };
 
 use crate::layout::GpaSplit;
@@ -163,21 +164,49 @@ impl OstdDmaRegion {
         let base = self.base;
         let len = self.len;
         (
-            OstdUserDmaRegion { base, len },
+            OstdUserDmaRegion {
+                base,
+                len,
+                forbid_net: false,
+            },
             OstdBlkDmaRegion { base, len },
+        )
+    }
+
+    /// Consumes this [`OstdDmaRegion`] and splits it into three non-`Copy`,
+    /// non-`Clone`, byte-disjoint arena handles:
+    /// - [`OstdUserDmaRegion`]: rejects ranges overlapping `VIRTIO_BLK_*` and `VIRTIO_NET_*`.
+    /// - [`OstdBlkDmaRegion`]: permits ONLY `VIRTIO_BLK_RING` and `VIRTIO_BLK_DATA`.
+    /// - [`OstdNetDmaRegion`]: permits ONLY `VIRTIO_NET_{RX,TX}_{RING,DATA}`.
+    pub const fn into_blk_net_split(
+        self,
+    ) -> (OstdUserDmaRegion, OstdBlkDmaRegion, OstdNetDmaRegion) {
+        let base = self.base;
+        let len = self.len;
+        (
+            OstdUserDmaRegion {
+                base,
+                len,
+                forbid_net: true,
+            },
+            OstdBlkDmaRegion { base, len },
+            OstdNetDmaRegion { base, len },
         )
     }
 }
 
 /// Non-block subset of `[STATIC_DMA_ARENA]` produced by
-/// [`OstdDmaRegion::into_blk_split`].
+/// [`OstdDmaRegion::into_blk_split`] or [`OstdDmaRegion::into_blk_net_split`].
 ///
 /// Uses arena-absolute offsets and strictly rejects any access overlapping
-/// [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`] with [`FrameError::OutOfBounds`].
+/// [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`] (and [`VIRTIO_NET_RX_RING`],
+/// [`VIRTIO_NET_TX_RING`], [`VIRTIO_NET_RX_DATA`], [`VIRTIO_NET_TX_DATA`] when
+/// split via `into_blk_net_split`) with [`FrameError::OutOfBounds`].
 #[derive(Debug)]
 pub struct OstdUserDmaRegion {
     base: *mut u8,
     len: usize,
+    forbid_net: bool,
 }
 
 impl OstdUserDmaRegion {
@@ -190,12 +219,15 @@ impl OstdUserDmaRegion {
         if overlaps_blk_regions(off, end) {
             return Err(FrameError::OutOfBounds);
         }
+        if self.forbid_net && overlaps_net_regions(off, end) {
+            return Err(FrameError::OutOfBounds);
+        }
         Ok(())
     }
 }
 
 /// `virtio-blk`-exclusive subset of `[STATIC_DMA_ARENA]` produced by
-/// [`OstdDmaRegion::into_blk_split`].
+/// [`OstdDmaRegion::into_blk_split`] or [`OstdDmaRegion::into_blk_net_split`].
 ///
 /// Uses arena-absolute offsets and strictly permits ONLY ranges fully contained
 /// within [`VIRTIO_BLK_RING`] or [`VIRTIO_BLK_DATA`].
@@ -219,9 +251,43 @@ impl OstdBlkDmaRegion {
     }
 }
 
+/// `virtio-net`-exclusive subset of `[STATIC_DMA_ARENA]` produced by
+/// [`OstdDmaRegion::into_blk_net_split`].
+///
+/// Uses arena-absolute offsets and strictly permits ONLY ranges fully contained
+/// within [`VIRTIO_NET_RX_RING`], [`VIRTIO_NET_TX_RING`], [`VIRTIO_NET_RX_DATA`],
+/// or [`VIRTIO_NET_TX_DATA`].
+#[derive(Debug)]
+pub struct OstdNetDmaRegion {
+    base: *mut u8,
+    len: usize,
+}
+
+impl OstdNetDmaRegion {
+    #[inline]
+    fn checked_range(&self, off: usize, len: usize) -> Result<(), FrameError> {
+        let end = off.checked_add(len).ok_or(FrameError::OutOfBounds)?;
+        if end > self.len {
+            return Err(FrameError::OutOfBounds);
+        }
+        if !within_net_regions(off, len) {
+            return Err(FrameError::OutOfBounds);
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 const fn within_blk_regions(off: usize, len: usize) -> bool {
     VIRTIO_BLK_RING.contains_range(off, len) || VIRTIO_BLK_DATA.contains_range(off, len)
+}
+
+#[inline]
+const fn within_net_regions(off: usize, len: usize) -> bool {
+    VIRTIO_NET_RX_RING.contains_range(off, len)
+        || VIRTIO_NET_TX_RING.contains_range(off, len)
+        || VIRTIO_NET_RX_DATA.contains_range(off, len)
+        || VIRTIO_NET_TX_DATA.contains_range(off, len)
 }
 
 #[inline]
@@ -235,6 +301,21 @@ const fn overlaps_blk_regions(start: usize, end: usize) -> bool {
         let ring = start < VIRTIO_BLK_RING.end() && VIRTIO_BLK_RING.offset < end;
         let data = start < VIRTIO_BLK_DATA.end() && VIRTIO_BLK_DATA.offset < end;
         ring || data
+    }
+}
+
+#[inline]
+const fn overlaps_net_regions(start: usize, end: usize) -> bool {
+    if start == end {
+        (start >= VIRTIO_NET_RX_RING.offset && start < VIRTIO_NET_RX_RING.end())
+            || (start >= VIRTIO_NET_TX_RING.offset && start < VIRTIO_NET_TX_RING.end())
+            || (start >= VIRTIO_NET_RX_DATA.offset && start < VIRTIO_NET_RX_DATA.end())
+            || (start >= VIRTIO_NET_TX_DATA.offset && start < VIRTIO_NET_TX_DATA.end())
+    } else {
+        (start < VIRTIO_NET_RX_RING.end() && VIRTIO_NET_RX_RING.offset < end)
+            || (start < VIRTIO_NET_TX_RING.end() && VIRTIO_NET_TX_RING.offset < end)
+            || (start < VIRTIO_NET_RX_DATA.end() && VIRTIO_NET_RX_DATA.offset < end)
+            || (start < VIRTIO_NET_TX_DATA.end() && VIRTIO_NET_TX_DATA.offset < end)
     }
 }
 
@@ -476,6 +557,68 @@ impl UntypedSliceOps for OstdBlkDmaRegion {
         }
         self.checked_range(off, core::mem::size_of::<u32>())?;
         // SAFETY: `base` and `off` are 4-byte aligned, within virtio-blk.
+        unsafe { store_u32_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn fence_seq_cst(&self) {
+        fence(Ordering::SeqCst);
+    }
+}
+
+impl UntypedSliceOps for OstdNetDmaRegion {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+        self.checked_range(off, dst.len())?;
+        // SAFETY: `checked_range` guarantees bounds strictly within virtio-net regions.
+        unsafe { read_bytes_raw(self.base, off, dst) };
+        Ok(())
+    }
+
+    fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
+        self.checked_range(off, src.len())?;
+        // SAFETY: `checked_range` guarantees bounds strictly within virtio-net regions.
+        unsafe { write_bytes_raw(self.base, off, src) };
+        Ok(())
+    }
+
+    fn load_u16_acquire(&self, off: usize) -> Result<u16, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, within virtio-net.
+        Ok(unsafe { load_u16_raw(self.base, off) })
+    }
+
+    fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u16>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u16>())?;
+        // SAFETY: `base` is 4-byte aligned, `off` is 2-byte aligned, within virtio-net.
+        unsafe { store_u16_raw(self.base, off, val) };
+        Ok(())
+    }
+
+    fn load_u32_acquire(&self, off: usize) -> Result<u32, FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, within virtio-net.
+        Ok(unsafe { load_u32_raw(self.base, off) })
+    }
+
+    fn store_u32_release(&self, off: usize, val: u32) -> Result<(), FrameError> {
+        if !off.is_multiple_of(core::mem::align_of::<u32>()) {
+            return Err(FrameError::Unaligned);
+        }
+        self.checked_range(off, core::mem::size_of::<u32>())?;
+        // SAFETY: `base` and `off` are 4-byte aligned, within virtio-net.
         unsafe { store_u32_raw(self.base, off, val) };
         Ok(())
     }

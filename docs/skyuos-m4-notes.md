@@ -270,7 +270,22 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 ## LX15
 
-_Pending._
+- Branch: `gemini/LX15-sockets`
+- Scope (`Cargo.lock`: **workspace edge only** — added `net-core` under `linux-abi` and optional `net-core` under `ostd-hv`'s `agent-kernel` feature; **zero** new external crates). `linux-abi` and `net-core` remain strictly `#![no_std]` and `#![forbid(unsafe_code)]`.
+- `crates/linux-abi/src/socket_syscalls.rs` (re-exported from `crates/linux-abi/src/lib.rs`):
+  - Generic `SocketTable<S: SocketOps>` managing `OfdKind::Socket(ObjectId)` entries, per-socket `WaitQueue`s (`WaitQueueKind::Socket`), refcounts across `dup`/`dup2`/`dup3`/`fork`, and `EpollSource` (`EPOLLIN`/`EPOLLOUT`/`EPOLLRDHUP`/`EPOLLHUP`/`EPOLLERR`, `EPOLLET`, `EPOLLONESHOT`).
+  - `SocketPollOps` trait combining `SocketOps` with `poll(now_ns)` / `open_socket_count()` / `pending_close_count()`, implemented for `net_core::SocketStack<T>` and wrapped in the local `BoxedSocketStack` newtype (orphan-rule safe) for `AgentKernel`.
+  - Safe codecs: `SockAddrIn` (16-byte Linux `sockaddr_in`, big-endian `sin_port`), `MsgHdr` (56-byte x86-64 `msghdr`), `encode_sockopt_value`/`decode_sockopt_value` (`SOL_SOCKET`: `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_ERROR`, `SO_TYPE`, `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_LINGER`; `IPPROTO_IP`: `IP_TTL`; `IPPROTO_TCP`: `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_MAXSEG`), `parse_socket_type_flags`, and `parse_accept4_flags`.
+  - Non-blocking (`-EAGAIN`/`-EINPROGRESS`) and blocking `WaitQueue` paths woken via `notify_readiness_changes` / `poll_and_wake` on `EV_VIRTIO_NET` and active-socket polls.
+- Wiring:
+  - `crates/linux-abi/src/fd_table.rs`: added `OfdKind::Socket(ObjectId)`.
+  - `crates/linux-abi/src/errno.rs`: added `ENFILE`, `EDESTADDRREQ`, `EMSGSIZE`, `ENOPROTOOPT`, `EPROTONOSUPPORT`, `EOPNOTSUPP`, `EADDRNOTAVAIL`, `ENOBUFS`, `EALREADY`, and `From<net_core::SocketError> for Errno`.
+  - `crates/linux-abi/src/syscall.rs`: added `SYS_SENDMSG`(46), `SYS_RECVMSG`(47), `SYS_SHUTDOWN`(48), `SYS_GETSOCKNAME`(51), `SYS_GETPEERNAME`(52), `SYS_SETSOCKOPT`(54), `SYS_GETSOCKOPT`(55).
+  - `crates/linux-abi/src/misc_syscalls.rs`: added `socket:[id]` target rendering for `/proc/self/fd`.
+  - `crates/linux-abi/src/agent_kernel.rs`: wired `sockets: Option<SocketTable<BoxedSocketStack>>`, `attach_net`, `poll_network`, `run_agent_kernel_with_net`, `CombinedEpollSource`, `KernelOfdHook`, `close_fd_dispatch`, `SYS_READ`/`SYS_WRITE`/`SYS_READV`/`SYS_WRITEV`, all 15 socket syscalls (`41..=52`, `54..=55`, `288`), blocking `PendingSyscall::Socket*` resume arms, and `EventMask::VIRTIO_NET` latching/polling (zero polling or `dma_notify(EV_VIRTIO_NET)` when no sockets are active).
+  - `crates/ostd-hv/src/dma.rs`, `crates/ostd-hv/src/boot.rs`, `crates/ostd-hv/src/lib.rs`: added byte-disjoint `OstdNetDmaRegion` and `into_blk_net_split`.
+  - `crates/ostd-hv/src/bin/agent-kernel.rs`: links `net-core` and `virtio_guest::net::VirtioNetDevice`, initializing `VirtioNetAdapter` + `NetDevice` + `L3Interface` + `SocketStack` when `BootInfo` configures usable networking and `RdseedRdrandEntropy` succeeds, degrading cleanly to disk-only boot otherwise.
+- Tests (`crates/linux-abi/tests/lx15_sockets.rs`, `#![forbid(unsafe_code)]`, 6/6 passing): codecs/flags, real TCP non-blocking connect + `epoll` + `MSG_PEEK` + `SHUT_WR`/`EPOLLRDHUP` + sockopts over `SocketStack` + in-memory L3 frame pipe, UDP `sendto`/`recvfrom`/`MSG_PEEK|MSG_TRUNC`/`MSG_DONTWAIT`, blocking `accept`/`recv` wakeups + `dup`/`O_NONBLOCK`/`fork` refcounting + `SOCK_CLOEXEC` across `close_on_exec`, negative errnos + `EPOLLET|EPOLLONESHOT`, and `AgentKernel` end-to-end syscall dispatch with live UDP echo.
 
 ## LX16
 

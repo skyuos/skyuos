@@ -1804,6 +1804,9 @@ fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
         }
         OfdKind::EventFd(_) => buf.push_bytes_trunc(b"anon_inode:[eventfd]"),
         OfdKind::Epoll(_) => buf.push_bytes_trunc(b"anon_inode:[eventpoll]"),
+        OfdKind::Socket(id) => {
+            let _ = write!(buf, "socket:[{}]", id.get());
+        }
         OfdKind::File(h) => {
             let _ = write!(buf, "snapfs:file:[{}]", h.id.get());
         }

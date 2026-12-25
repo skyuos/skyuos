@@ -23,6 +23,7 @@ pub mod process;
 pub mod run_loop;
 pub mod scheduler;
 pub mod signals;
+pub mod socket_syscalls;
 pub mod syscall;
 pub mod task;
 pub mod user_copy;
@@ -30,9 +31,9 @@ pub mod vm_mappings;
 pub mod wait_queue;
 
 pub use agent_kernel::{
-    parse_init_cmdline, run_agent_kernel, run_agent_kernel_with, AgentKernel, AgentKernelConfig,
-    AgentKernelError, CmdlineError, ParsedCmdline, UnseededEntropy, VirtioBlkBlockIo,
-    DEFAULT_SNAPFS_CACHE_CAPACITY,
+    parse_init_cmdline, run_agent_kernel, run_agent_kernel_with, run_agent_kernel_with_net,
+    AgentKernel, AgentKernelConfig, AgentKernelError, CmdlineError, ParsedCmdline, UnseededEntropy,
+    VirtioBlkBlockIo, DEFAULT_SNAPFS_CACHE_CAPACITY,
 };
 pub use console::{
     init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
@@ -174,6 +175,17 @@ pub use signals::{
     SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN,
     SIG_SETMASK, SIG_UNBLOCK, SI_KERNEL, SI_QUEUE, SI_TKILL, SI_USER, SS_DISABLE, UCONTEXT_SIZE,
     USER_CS,
+};
+pub use socket_syscalls::{
+    decode_sockopt_value, encode_sockopt_value, parse_accept4_flags, parse_socket_type_flags,
+    BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable,
+    ACCEPT4_VALID_FLAGS, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP,
+    IP_TTL, LINGER_SIZE, MAX_LISTEN_BACKLOG_ARG, MAX_MSG_IOV, MAX_SOCKET_IO_BYTES, MSGHDR_SIZE,
+    MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_VALID_RECV_MASK, MSG_VALID_SEND_MASK,
+    SHUT_RD, SHUT_RDWR, SHUT_WR, SOCKADDR_IN_SIZE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
+    SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST, SO_ERROR,
+    SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
 pub use syscall::*;
 pub use task::{is_valid_user_asid, Task, TaskId, TaskState};

@@ -12,12 +12,19 @@ mod kernel_entry {
     use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+    use frame_api::VerifiedFrame;
     use hv_abi::arena::{
         ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
     };
     use hv_abi::BootInfo;
+    use linux_abi::{EntropyMode, EntropySource};
+    use net_core::{
+        instant_from_nanos, L3Config, L3Interface, NetDevice, SocketStack, VirtioNetAdapter,
+    };
     use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
-    use ostd_hv::{boot_with_entry, hv_poll_or_halt, OstdFrame, RdseedRdrandEntropy};
+    use ostd_hv::{
+        boot_with_entry, hv_poll_or_halt, OstdFrame, OstdNetDmaRegion, RdseedRdrandEntropy,
+    };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../agent-kernel.ld");
@@ -85,12 +92,42 @@ mod kernel_entry {
         }
     }
 
+    type AgentNetStack = SocketStack<VirtioNetAdapter<OstdNetDmaRegion>>;
+
+    /// Best-effort initialization of `virtio-net` + `net-core` `SocketStack`.
+    ///
+    /// Returns `None` (degrading cleanly to disk-only boot) if `BootInfo` does
+    /// not specify valid usable guest networking, hardware entropy is unavailable
+    /// to seed TCP ISNs, or `virtio-net` ring initialization fails.
+    fn try_init_net_stack(
+        boot_info: &BootInfo,
+        net_dma: OstdNetDmaRegion,
+        monotonic_ns: u64,
+        entropy: &mut RdseedRdrandEntropy,
+    ) -> Option<AgentNetStack> {
+        let mut seed_bytes = [0u8; 8];
+        entropy
+            .fill_bytes(&mut seed_bytes, EntropyMode::NonBlock)
+            .ok()?;
+        let seed = u64::from_le_bytes(seed_bytes);
+        let l3_cfg = L3Config::from_boot_info(boot_info, seed).ok()?;
+        let net_dev = virtio_guest::net::VirtioNetDevice::init_default(
+            virtio_guest::net::REQUIRED_NET_FEATURES,
+            &net_dma,
+        )
+        .ok()?;
+        let adapter = VirtioNetAdapter::new(net_dev, net_dma);
+        let mut device = NetDevice::try_new(adapter, l3_cfg.ext_mtu(), l3_cfg.ext_mss()).ok()?;
+        let iface = L3Interface::new(l3_cfg, &mut device, instant_from_nanos(monotonic_ns)).ok()?;
+        SocketStack::from_interface(iface, device).ok()
+    }
+
     fn agent_kernel_main(frame: OstdFrame) -> ! {
         let dma_base = frame.boot_info().dma_arena_base as usize;
         DMA_BASE.store(dma_base, Ordering::Release);
 
         let capacity_sectors = frame.boot_info().blk_capacity_sectors;
-        let (user_frame, blk_dma, blk_transport) = frame.into_blk_split();
+        let (user_frame, blk_dma, blk_transport, net_dma) = frame.into_blk_net_split();
         // Note: `BootInfo` does not yet carry device-offered virtio-blk feature bits,
         // so pass `REQUIRED_BLK_FEATURES` until `BootInfo` exposes them.
         match linux_abi::agent_kernel::VirtioBlkBlockIo::new(
@@ -101,11 +138,17 @@ mod kernel_entry {
             false,
         ) {
             Ok(blk) => {
-                let entropy = RdseedRdrandEntropy::new();
+                let mut entropy = RdseedRdrandEntropy::new();
+                let net_stack = try_init_net_stack(
+                    user_frame.boot_info(),
+                    net_dma,
+                    user_frame.monotonic_ns(),
+                    &mut entropy,
+                );
                 let cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
-                if let Err(_err) =
-                    linux_abi::agent_kernel::run_agent_kernel_with(user_frame, blk, cfg, entropy)
-                {
+                if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
+                    user_frame, blk, cfg, entropy, net_stack,
+                ) {
                     write_diag(b"agent-kernel: fatal boot or run error\n", Some(127));
                 }
             }

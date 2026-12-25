@@ -373,6 +373,8 @@ pub enum OfdKind {
     EventFd(ObjectId),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
+    /// Network socket managed by [`crate::socket_syscalls::SocketTable`].
+    Socket(ObjectId),
     /// Regular file backed by a SnapFS [`snapfs_core::ObjHandle`].
     File(snapfs_core::ObjHandle),
     /// Directory backed by a SnapFS [`snapfs_core::ObjHandle`].

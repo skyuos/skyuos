@@ -9,6 +9,7 @@ hv-abi = { path = "../hv-abi" }
 frame-api = { path = "../frame-api" }
 snapfs-core = { path = "../snapfs-core" }
 virtio-guest = { path = "../virtio-guest" }
+net-core = { path = "../net-core" }
 
 [dev-dependencies]
 frame-mock = { path = "../frame-mock" }
