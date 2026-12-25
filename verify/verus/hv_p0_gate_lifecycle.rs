@@ -284,12 +284,24 @@ impl LeafEntry {
                 KernelProt::ReadWrite => self.writable && !self.executable,
             }
     }
+    pub open spec fn covers_va(self, va: u64) -> bool {
+        (self.vaddr as int) <= (va as int)
+            && (va as int) < (self.vaddr as int) + (self.hpa.len as int)
+    }
 }
 
-pub open spec fn kernel_leaves_valid(leaves: Set<LeafEntry>, slice_hpa: HpaRange) -> bool {
-    forall|l: LeafEntry| #[trigger] leaves.contains(l) ==> {
+pub open spec fn kernel_leaves_valid(
+    leaves: Set<LeafEntry>,
+    slice_hpa: HpaRange,
+    entry_point: u64,
+) -> bool {
+    (forall|l: LeafEntry| #[trigger] leaves.contains(l) ==> {
         exists|prot: KernelProt| l.is_kernel_leaf_for(slice_hpa, prot)
-    }
+    })
+    && (exists|l: LeafEntry|
+        #[trigger] leaves.contains(l)
+            && l.is_kernel_leaf_for(slice_hpa, KernelProt::ReadExec)
+            && l.covers_va(entry_point))
 }
 
 pub open spec fn make_kernel_leaf(vaddr: u64, hpa: HpaRange, prot: KernelProt) -> LeafEntry {
@@ -1885,7 +1897,10 @@ pub open spec fn step_exec(s: HvState, st: Step) -> (u64, HvState) {
                     (HV_EBUSY, s)
                 } else if slot.state != LifecycleSlotState::ReadyToLoad {
                     (HV_EINVAL, s)
-                } else if !pre_checks_ok || !meta.valid(slice) || !kernel_leaves_valid(kernel_leaves, slice.hpa) {
+                } else if !pre_checks_ok
+                    || !meta.valid(slice)
+                    || !kernel_leaves_valid(kernel_leaves, slice.hpa, entry_point)
+                {
                     (HV_EINVAL, s)
                 } else if !s.map.pt_pool.contains(HpaRange { base: root_frame, len: PAGE_SIZE })
                     || (root_frame as int) % (PAGE_SIZE as int) != 0
@@ -2395,6 +2410,12 @@ pub proof fn theorem_load_elf_kernel_leaves_confined_and_wx(
             && (forall|l: LeafEntry| #[trigger] s2.spaces[target].leaves[KERNEL_ASID].contains(l) ==> {
                 !l.user && l.confined_to(slice.hpa) && l.wx_valid()
             })
+            && (exists|l: LeafEntry|
+                #[trigger] s2.spaces[target].leaves[KERNEL_ASID].contains(l)
+                    && !l.user
+                    && !l.writable
+                    && l.executable
+                    && l.covers_va(entry_point))
     }),
 {
     let slice = s.map.partitions[target];
@@ -2405,7 +2426,56 @@ pub proof fn theorem_load_elf_kernel_leaves_confined_and_wx(
         let prot = choose|p: KernelProt| l.is_kernel_leaf_for(slice.hpa, p);
         assert(l.is_kernel_leaf_for(slice.hpa, prot));
     };
+    let s2 = apply_step(s, Step::LoadElf {
+        caller_id, target, root_frame, kernel_leaves, entry_point, initial_rsp,
+        pre_checks_ok, post_mutation_ok, rollback_tlb_ok, rollback_scrub_ok,
+    });
+    let entry_leaf = choose|l: LeafEntry|
+        #[trigger] kernel_leaves.contains(l)
+            && l.is_kernel_leaf_for(slice.hpa, KernelProt::ReadExec)
+            && l.covers_va(entry_point);
+    assert(s2.spaces[target].leaves[KERNEL_ASID].contains(entry_leaf));
 }
+
+/// Theorem 3b: `LoadElf` rejects an empty kernel leaf set OR any leaf set
+/// lacking an executable supervisor-only W^X leaf covering `entry_point`.
+pub proof fn theorem_load_elf_rejects_empty_or_non_exec_entry(
+    s: HvState,
+    caller_id: u16,
+    target: u16,
+    root_frame: u64,
+    kernel_leaves: Set<LeafEntry>,
+    entry_point: u64,
+    initial_rsp: u64,
+    pre_checks_ok: bool,
+    post_mutation_ok: bool,
+    rollback_tlb_ok: bool,
+    rollback_scrub_ok: bool,
+)
+    requires
+        s.wf(),
+        check_p0_caller(caller_id),
+        s.map.has_agent(target),
+        s.slots[target].state == LifecycleSlotState::ReadyToLoad,
+        !s.slots[target].scrub_required,
+        !s.is_partition_on_core(s.map.agent_core(target), target),
+        s.slots[target].bounce_quiesced(),
+        !s.spaces.contains_key(target),
+        kernel_leaves == Set::<LeafEntry>::empty()
+            || !exists|l: LeafEntry|
+                #[trigger] kernel_leaves.contains(l)
+                    && l.is_kernel_leaf_for(s.map.partitions[target].hpa, KernelProt::ReadExec)
+                    && l.covers_va(entry_point),
+    ensures
+        step_status(s, Step::LoadElf {
+            caller_id, target, root_frame, kernel_leaves, entry_point, initial_rsp,
+            pre_checks_ok, post_mutation_ok, rollback_tlb_ok, rollback_scrub_ok,
+        }) == HV_EINVAL,
+        apply_step(s, Step::LoadElf {
+            caller_id, target, root_frame, kernel_leaves, entry_point, initial_rsp,
+            pre_checks_ok, post_mutation_ok, rollback_tlb_ok, rollback_scrub_ok,
+        }) == s,
+{}
 
 /// Theorem 4 (two-state scrub-before-reuse): A successful `LoadElf` implies the
 /// pre-state slot was `ReadyToLoad`, `!scrub_required`, off-core, bounce-quiesced,
@@ -4403,8 +4473,8 @@ proof fn lemma_sample_map_valid()
 
 proof fn lemma_kernel_leaves_valid_witness()
     ensures
-        kernel_leaves_valid(agent1_kernel_leaves(), sample_map().partitions[1u16].hpa),
-        kernel_leaves_valid(agent2_kernel_leaves(), sample_map().partitions[2u16].hpa),
+        kernel_leaves_valid(agent1_kernel_leaves(), sample_map().partitions[1u16].hpa, 0x0010_0000),
+        kernel_leaves_valid(agent2_kernel_leaves(), sample_map().partitions[2u16].hpa, 0x0010_0000),
         agent1_kernel_leaves().contains(make_kernel_leaf(
             0x0010_0000, HpaRange { base: 0x03C0_1000, len: PAGE_SIZE }, KernelProt::ReadExec,
         )),
@@ -4416,10 +4486,14 @@ proof fn lemma_kernel_leaves_valid_witness()
     let ro1 = make_kernel_leaf(0x0010_2000, HpaRange { base: 0x03C0_2000, len: PAGE_SIZE }, KernelProt::ReadOnly);
     let rw1 = make_kernel_leaf(0x0010_3000, HpaRange { base: 0x03C0_3000, len: PAGE_SIZE }, KernelProt::ReadWrite);
     assert(rx1.is_kernel_leaf_for(h1, KernelProt::ReadExec));
+    assert(rx1.covers_va(0x0010_0000));
+    assert(agent1_kernel_leaves().contains(rx1));
     assert(ro1.is_kernel_leaf_for(h1, KernelProt::ReadOnly));
     assert(rw1.is_kernel_leaf_for(h1, KernelProt::ReadWrite));
     let rx2 = make_kernel_leaf(0x0010_0000, HpaRange { base: 0x05E0_1000, len: PAGE_SIZE }, KernelProt::ReadExec);
     assert(rx2.is_kernel_leaf_for(h2, KernelProt::ReadExec));
+    assert(rx2.covers_va(0x0010_0000));
+    assert(agent2_kernel_leaves().contains(rx2));
 }
 
 /// Witness 1: Gate isolation, `test-console` non-probeability & `ENOSYS`,
@@ -4441,6 +4515,26 @@ pub proof fn witness_gate_isolation_and_enosys()
     theorem_p0_rejected_on_agent_only_calls(s, 0, true);
     theorem_p0_rejected_on_agent_only_calls(s, 4, false);
     theorem_p0_rejected_on_agent_only_calls(s, 7, true);
+}
+
+/// Witness 1b: `LoadElf` rejects an empty kernel leaf set and a leaf set with
+/// only a read-only mapping covering `entry_point`.
+pub proof fn witness_load_elf_rejects_empty_and_ro_entry()
+{
+    lemma_sample_map_valid();
+    let s = init_state(sample_map());
+    lemma_init_state_wf(sample_map());
+    theorem_load_elf_rejects_empty_or_non_exec_entry(
+        s, 0, 1, 0x0140_0000, Set::empty(), 0x0010_0000, 0x0040_4000,
+        true, true, true, true,
+    );
+    let ro_only = Set::empty().insert(make_kernel_leaf(
+        0x0010_0000, HpaRange { base: 0x03C0_1000, len: PAGE_SIZE }, KernelProt::ReadOnly,
+    ));
+    theorem_load_elf_rejects_empty_or_non_exec_entry(
+        s, 0, 1, 0x0140_0000, ro_only, 0x0010_0000, 0x0040_4000,
+        true, true, true, true,
+    );
 }
 
 spec fn boot_agent1_loaded() -> HvState {
