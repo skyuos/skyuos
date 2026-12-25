@@ -1044,7 +1044,8 @@ fn phase2_io_failure_after_step1_scrubs_uberblock_rings_and_retry_succeeds() {
     let full_writes = probe.total_writes;
     assert!(full_writes > 2);
 
-    // Force failure midway through step 1 (after step 0 committed its uberblock).
+    // Force persistent write failure midway through step 1 (so step 1 fails AND
+    // the subsequent scrub write also fails -> RollbackCleanupFailed).
     let mut target = FaultIo::new(layout);
     target.fail_after_writes = Some(full_writes - 1);
     probe_cfg.max_stream_bytes = 64 * 1024;
@@ -1056,7 +1057,6 @@ fn phase2_io_failure_after_step1_scrubs_uberblock_rings_and_retry_succeeds() {
         &probe_cfg,
         &mut target,
     );
-    // Step 0 committed, then step 1 failed -> scrub clears both uberblock rings!
     assert!(matches!(
         err,
         Err(RestoreError::RollbackCleanupFailed { .. })
@@ -1116,6 +1116,13 @@ fn phase2_io_failure_after_step1_scrubs_uberblock_rings_and_retry_succeeds() {
         err,
         RestoreError::ObjectStore(ObjectStoreError::IoError)
     ));
+    // Verify scrub actually flushed the zeroed uberblock rings (step 0 commit uses 2 flushes;
+    // scrub adds a 3rd flush).
+    assert!(
+        target2.total_flushes >= 3,
+        "expected scrub flush, got {} flushes",
+        target2.total_flushes
+    );
     // Both uberblock rings were scrubbed so target is unopenable AND retryable!
     assert!(Pool::open(&mut target2, layout, None, 16)
         .unwrap()
@@ -2332,4 +2339,177 @@ fn multi_extent_single_pack_opens_reader_once_per_run() {
     );
     assert_eq!(res.metrics.packs_fetched, 1);
     assert_eq!(res.metrics.pack_readers_opened, 1);
+}
+
+#[test]
+fn interleaved_multi_pack_extents_restore_in_order_and_count_runs() {
+    let layout = test_layout(256);
+    let lineage = [0x66; 16];
+    let tenant = TenantId::new("interleave-tenant").unwrap();
+    let dek = [0x39; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(0x55AA_1234);
+    let mut store = MockObjectStore::new();
+
+    let mut src_fs = SnapFs::format(
+        MemIo::new(layout.total_blocks()),
+        layout,
+        [0x05; 32],
+        64,
+        1,
+        false,
+    )
+    .unwrap();
+    let root = src_fs.root();
+    let f = src_fs
+        .create(root, b"interleave.bin", file_attrs(5))
+        .unwrap();
+    let payload: Vec<u8> = (0..(12 * 1024))
+        .map(|i| ((i * 19 + 11) % 251) as u8)
+        .collect();
+    src_fs.write(f, 0, &payload, 6).unwrap();
+    src_fs.sync(7).unwrap();
+    let (stream_bytes, sum) = send_full_bytes(&mut src_fs, layout, lineage);
+    assert!(stream_bytes.len() >= 30);
+
+    // Split stream into 3 contiguous slices stored across 2 packs in A, B, A order.
+    let s1 = stream_bytes.len() / 3;
+    let s2 = (stream_bytes.len() * 2) / 3;
+    let mut w_a = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
+    let ea0 = w_a
+        .append_extent_with_compression(&stream_bytes[..s1], false)
+        .unwrap();
+    let ea2 = w_a
+        .append_extent_with_compression(&stream_bytes[s2..], false)
+        .unwrap();
+    let sealed_a = w_a.finish().unwrap();
+    let key_a = pack_object_key("ilv", &sealed_a.pack_id).unwrap();
+    let idx_a = sealed_a.index_pack(key_a.clone()).unwrap();
+    let ref_a = store.put_object(&key_a, &sealed_a.bytes).unwrap();
+
+    let mut w_b = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
+    let eb1 = w_b
+        .append_extent_with_compression(&stream_bytes[s1..s2], false)
+        .unwrap();
+    let sealed_b = w_b.finish().unwrap();
+    let key_b = pack_object_key("ilv", &sealed_b.pack_id).unwrap();
+    let idx_b = sealed_b.index_pack(key_b.clone()).unwrap();
+    let ref_b = store.put_object(&key_b, &sealed_b.bytes).unwrap();
+
+    let mut index = PackIndex::new(tenant.clone());
+    index.add_pack(idx_a).unwrap();
+    index.add_pack(idx_b).unwrap();
+    index
+        .add_written_extent(ExtentKey::new("ilv/ext-00000000").unwrap(), &ea0)
+        .unwrap();
+    index
+        .add_written_extent(ExtentKey::new("ilv/ext-00000001").unwrap(), &eb1)
+        .unwrap();
+    index
+        .add_written_extent(ExtentKey::new("ilv/ext-00000002").unwrap(), &ea2)
+        .unwrap();
+    let (ib, iid) = index.encode_sealed(&dek, &mut rng).unwrap();
+    let iref = store
+        .put_object(
+            &format!("ilv/index-{:032x}", u128::from_be_bytes(*iid.as_bytes())),
+            &ib,
+        )
+        .unwrap();
+    let m = CheckpointManifest {
+        lineage_id: lineage,
+        seq: 0,
+        writer_epoch: 1,
+        sender_txg: 7,
+        root_phys_blake3: sum.header.target_root_phys,
+        root_logical_blake3: sum.header.target_root_logical,
+        base: None,
+        index: iref,
+        packs: vec![ref_a, ref_b],
+    };
+    let (mb, mid) = m.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("ilv", &mid).unwrap(), &mb)
+        .unwrap();
+
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x44; 32]);
+    let mut dst_io = MemIo::new(layout.total_blocks());
+    let res = restore_checkpoint(&mut store, "ilv", mid, &dek, &cfg, &mut dst_io)
+        .expect("interleaved multi-pack restore succeeds");
+    assert_eq!(res.metrics.extents_read, 3);
+    assert_eq!(res.metrics.packs_fetched, 2);
+    assert_eq!(res.metrics.pack_cache_hits, 1);
+    assert_eq!(res.metrics.pack_readers_opened, 3);
+    assert_eq!(res.root_logical_blake3, sum.header.target_root_logical);
+    drop(res);
+
+    let mut reopened = SnapFs::open(dst_io, layout, None, 64, false)
+        .unwrap()
+        .expect("reopen interleaved volume");
+    let r_root = reopened.root();
+    let h = reopened
+        .lookup_at(r_root, b"interleave.bin")
+        .unwrap()
+        .handle;
+    assert_eq!(read_all_file(&mut reopened, h), payload);
+}
+
+#[test]
+fn referenced_pack_verify_against_index_pack_mismatch_rejected() {
+    let layout = test_layout(128);
+    let lineage = [0x42; 16];
+    let tenant = TenantId::new("t").unwrap();
+    let dek = [0x7A; PACKFILE_DEK_LEN];
+    let mut rng = TestRng(789);
+    let mut store = MockObjectStore::new();
+
+    let mut w = PackfileWriter::new(tenant.clone(), &dek, &mut rng).unwrap();
+    let written = w
+        .append_extent_with_compression(b"referenced pack payload", false)
+        .unwrap();
+    let sealed = w.finish().unwrap();
+    let p_key = pack_object_key("refmm", &sealed.pack_id).unwrap();
+    let mut bad_idx_pack = sealed.index_pack(p_key.clone()).unwrap();
+    bad_idx_pack.stream_len += 1;
+    let p_ref = store.put_object(&p_key, &sealed.bytes).unwrap();
+
+    let mut idx = PackIndex::new(tenant.clone());
+    idx.add_pack(bad_idx_pack).unwrap();
+    idx.add_written_extent(ExtentKey::new("refmm/ext-00000000").unwrap(), &written)
+        .unwrap();
+    let (ib, iid) = idx.encode_sealed(&dek, &mut rng).unwrap();
+    let iref = store
+        .put_object(
+            &format!("refmm/index-{:032x}", u128::from_be_bytes(*iid.as_bytes())),
+            &ib,
+        )
+        .unwrap();
+    let m = CheckpointManifest {
+        lineage_id: lineage,
+        seq: 0,
+        writer_epoch: 1,
+        sender_txg: 1,
+        root_phys_blake3: [0x11; 16],
+        root_logical_blake3: [0x22; 16],
+        base: None,
+        index: iref,
+        packs: vec![p_ref],
+    };
+    let (mb, mid) = m.encode_with_id().unwrap();
+    store
+        .put_object(&manifest_object_key("refmm", &mid).unwrap(), &mb)
+        .unwrap();
+
+    let cfg = RestoreConfig::new(tenant, lineage, layout, [0x11; 32]);
+    let err = restore_checkpoint(
+        &mut store,
+        "refmm",
+        mid,
+        &dek,
+        &cfg,
+        &mut MemIo::new(layout.total_blocks()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::Packfile(PackfileError::InvalidChunkLayout)
+    ));
 }

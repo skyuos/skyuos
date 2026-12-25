@@ -34,11 +34,13 @@
 //!      Phase 1 verification and reloaded per step in Phase 2.
 //!    - **Phase 2 (apply + scrub):** Replays chronologically
 //!      (`base -> ... -> target`) via [`snapfs_core::recv_bytes`] (allowing
-//!      §6.5 fork lineage transitions across a chain). If any step fails after
-//!      `steps_applied > 0`, both uberblock rings are zeroed and flushed so
-//!      `Pool::open` returns `Ok(None)` and retry succeeds; if the scrub itself
-//!      fails, [`RestoreError::RollbackCleanupFailed`] is returned and the
-//!      target must not be opened.
+//!      §6.5 fork lineage transitions across a chain). On **any** Phase 2 error
+//!      after `recv_bytes` is entered (including step 0, where a primary
+//!      uberblock may already be written before its mirror fails), both
+//!      uberblock rings are zeroed and flushed so `Pool::open` returns
+//!      `Ok(None)` and retry succeeds; if the scrub itself fails,
+//!      [`RestoreError::RollbackCleanupFailed`] is returned and the target
+//!      must not be opened.
 //! 5. **Local TXG base record:** Returns [`RestoreResult`] (with
 //!    [`BaseRecord`] pinned strictly to `RecvSummary::local_commit_txg`, never
 //!    `sender_txg`) only after the entire chain commits and both
@@ -48,6 +50,14 @@
 //!
 //! # Operational contracts & limits
 //!
+//! - **Power-loss contract:** Because each Phase 2 step commits its own durable
+//!   TXG, a sudden power loss mid-Phase-2 can leave an older checkpoint
+//!   openable on `target_io`. Callers (`CK11`) must never open a target volume
+//!   without a completed [`RestoreResult`], and must zero both uberblock rings
+//!   before retrying after power loss.
+//! - **Fork chain `manifest_prefix`:** Walking ancestor manifests currently
+//!   assumes a single shared `manifest_prefix` across the chain; cross-prefix
+//!   forks fail closed with [`ObjectStoreError::NotFound`] (noted for `CK08`).
 //! - **Freshness / rollback protection:** Any authentic manifest ID passing
 //!   these checks is accepted; this module takes no `expected_head` or minimum
 //!   `seq` / `writer_epoch`. Callers (`CK11`) are responsible for obtaining the
@@ -57,13 +67,15 @@
 //!   [`MAX_PACK_INDEX_BYTES`], and [`PACKFILE_MAX_BYTES`] are enforced after
 //!   fetch here. Real network stores (`CK10`) **must** enforce bounded /
 //!   size-capped reads inside `get_object`.
-//! - **Memory bound:** Packfiles are loaded lazily one at a time via
-//!   `PackfileCache` (bounded by `max_pack_cache_bytes`, default `32 MiB`)
-//!   with at most one active packfile (`<= 16 MiB`) held outside the cache for
-//!   consecutive extents, alongside at most one decoded `PackIndex`
-//!   (`<= 64 MiB`), buffered stream bytes (`<= max_stream_bytes`, default
-//!   `128 MiB`), and `snapfs-core`'s transient decoded records during
-//!   `recv_bytes`.
+//! - **Memory bound & alternating-pack cost:** Packfiles are loaded lazily one
+//!   at a time via `PackfileCache` (bounded by `max_pack_cache_bytes`, default
+//!   `32 MiB`), keeping one verified `PackfileReader` (`<= 16 MiB`) open per
+//!   contiguous run of extents sharing a `pack_id`, alongside at most one
+//!   decoded `PackIndex` (`<= 64 MiB`), buffered stream bytes
+//!   (`<= max_stream_bytes`, default `128 MiB`), and `snapfs-core`'s transient
+//!   decoded records during `recv_bytes`. Alternating extents across multiple
+//!   packs re-open and re-hash each run (tracked by
+//!   [`RestoreMetrics::pack_readers_opened`]).
 //! - **Publish vs. restore stream size units:** `CK05` caps staged *compressed*
 //!   ciphertext at `32 MiB` (with LZ4 enabled), whereas
 //!   [`DEFAULT_MAX_STREAM_BYTES`] caps the *uncompressed* raw stream at
@@ -422,13 +434,13 @@ pub enum RestoreError {
     TargetVolumeIo(BlockIoError),
     /// Pool creation failed.
     Pool(TxgError),
-    /// SnapFS `recv` failed (if prior steps had committed, uberblock rings were scrubbed).
+    /// SnapFS `recv` failed (uberblock rings were scrubbed after `recv_bytes` was entered).
     Recv(RecvError),
-    /// Phase 2 failed after committing `steps_applied` steps, and scrubbing
-    /// the primary/mirror uberblock rings also failed. The target volume **must
-    /// not** be opened.
+    /// Phase 2 failed after `recv_bytes` was entered (with `steps_applied`
+    /// committed steps), and scrubbing the primary/mirror uberblock rings also
+    /// failed. The target volume **must not** be opened.
     RollbackCleanupFailed {
-        /// Number of chain steps committed before the failure.
+        /// Number of chain steps committed before the failure (may be `0` if step 0 failed).
         steps_applied: usize,
         /// Storage error returned while zeroing or flushing the uberblock rings.
         cleanup_error: BlockIoError,
@@ -559,7 +571,7 @@ impl fmt::Display for RestoreError {
                 cleanup_error,
             } => write!(
                 f,
-                "restore failed after {steps_applied} step(s) and uberblock ring scrub failed: {cleanup_error}"
+                "restore failed after {steps_applied} committed step(s) and uberblock ring scrub failed: {cleanup_error}"
             ),
             Self::FinalLogicalDigestMismatch { expected, found } => write!(
                 f,
@@ -813,8 +825,8 @@ pub fn fetch_and_verify_chain(
 /// The target volume must have zeroed primary and mirror uberblock rings.
 /// Phase 1 verifies the entire chain (manifests, indices, pack lists, packfiles,
 /// unreferenced pack chunks, extent MACs, and stream headers) before Phase 2
-/// writes any block. If Phase 2 fails after `steps_applied > 0`, both
-/// uberblock rings are zeroed and flushed so retry succeeds (or
+/// writes any block. If Phase 2 fails after `recv_bytes` is entered (including
+/// step 0), both uberblock rings are zeroed and flushed so retry succeeds (or
 /// [`RestoreError::RollbackCleanupFailed`] is returned if scrubbing fails).
 pub fn restore_checkpoint(
     store: &mut dyn ObjectStore,
@@ -971,45 +983,63 @@ fn restore_checkpoint_inner(
         .last()
         .ok_or(RestoreError::InternalInvariant("empty manifest chain"))?;
 
-    // Populate AgentBaseState only after the entire chain and durable root digest succeed.
-    let mut local_base = AgentBaseState::new();
-    local_base.set_from_pin(
-        target.manifest_id,
-        final_summary.root_logical_blake3,
-        final_summary.local_commit_txg,
-        target.manifest.lineage_id,
-    )?;
+    // Populate AgentBaseState only after the entire chain and durable root digest succeed;
+    // scrub rings on any unexpected post-apply invariant error as well.
+    let base_res: Result<(AgentBaseState, BaseRecord), RestoreError> = (|| {
+        let mut local_base = AgentBaseState::new();
+        local_base.set_from_pin(
+            target.manifest_id,
+            final_summary.root_logical_blake3,
+            final_summary.local_commit_txg,
+            target.manifest.lineage_id,
+        )?;
+        let base_record = *local_base
+            .current()
+            .ok_or(RestoreError::BaseRecord(BaseRecordError::NoBase))?;
+        if base_record.manifest_id != target.manifest_id {
+            return Err(RestoreError::BaseRecordMismatch {
+                manifest_id: target.manifest_id,
+                field: "manifest_id",
+            });
+        }
+        if base_record.lineage_id != target.manifest.lineage_id {
+            return Err(RestoreError::BaseRecordMismatch {
+                manifest_id: target.manifest_id,
+                field: "lineage_id",
+            });
+        }
+        if base_record.local_txg != final_summary.local_commit_txg {
+            return Err(RestoreError::BaseRecordMismatch {
+                manifest_id: target.manifest_id,
+                field: "local_txg",
+            });
+        }
+        if !ct_eq(
+            &base_record.base_logical_digest,
+            &target.manifest.root_logical_blake3,
+        ) {
+            return Err(RestoreError::BaseRecordMismatch {
+                manifest_id: target.manifest_id,
+                field: "base_logical_digest",
+            });
+        }
+        Ok((local_base, base_record))
+    })();
 
-    let base_record = *local_base
-        .current()
-        .ok_or(RestoreError::BaseRecord(BaseRecordError::NoBase))?;
-    if base_record.manifest_id != target.manifest_id {
-        return Err(RestoreError::BaseRecordMismatch {
-            manifest_id: target.manifest_id,
-            field: "manifest_id",
-        });
-    }
-    if base_record.lineage_id != target.manifest.lineage_id {
-        return Err(RestoreError::BaseRecordMismatch {
-            manifest_id: target.manifest_id,
-            field: "lineage_id",
-        });
-    }
-    if base_record.local_txg != final_summary.local_commit_txg {
-        return Err(RestoreError::BaseRecordMismatch {
-            manifest_id: target.manifest_id,
-            field: "local_txg",
-        });
-    }
-    if !ct_eq(
-        &base_record.base_logical_digest,
-        &target.manifest.root_logical_blake3,
-    ) {
-        return Err(RestoreError::BaseRecordMismatch {
-            manifest_id: target.manifest_id,
-            field: "base_logical_digest",
-        });
-    }
+    let (local_base, base_record) = match base_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if target_touched {
+                if let Err(cleanup_error) = scrub_uberblock_rings(target_io, config.layout) {
+                    return Err(RestoreError::RollbackCleanupFailed {
+                        steps_applied,
+                        cleanup_error,
+                    });
+                }
+            }
+            return Err(err);
+        }
+    };
 
     Ok(RestoreResult {
         pool,
