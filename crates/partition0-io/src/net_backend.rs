@@ -771,12 +771,13 @@ impl VirtioNetBackend {
     }
 
     /// Overrides the external path `ext_mtu` independently from `ext_mss`
-    /// (must satisfy `ext_mtu >= ext_mss + 40`).
+    /// (must satisfy `ext_mtu >= MIN_EXT_MTU` and `ext_mtu >= ext_mss + 40`).
     pub fn with_ext_mtu(mut self, ext_mtu: u16) -> Result<Self, NetBackendError> {
-        if ext_mtu
-            < self
-                .ext_mss
-                .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+        if ext_mtu < hv_abi::MIN_EXT_MTU
+            || ext_mtu
+                < self
+                    .ext_mss
+                    .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
         {
             return Err(NetBackendError::InvalidExtMtu);
         }

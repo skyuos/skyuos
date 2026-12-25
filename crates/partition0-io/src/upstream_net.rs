@@ -344,13 +344,14 @@ impl UpstreamNetConfig {
         if self.ext_mss == 0 {
             return Err(UpstreamNetError::InvalidConfig("ext_mss must be nonzero"));
         }
-        if self.ext_mtu
-            < self
-                .ext_mss
-                .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+        if self.ext_mtu < hv_abi::MIN_EXT_MTU
+            || self.ext_mtu
+                < self
+                    .ext_mss
+                    .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
         {
             return Err(UpstreamNetError::InvalidConfig(
-                "ext_mtu must be at least ext_mss + 40",
+                "ext_mtu must be at least max(576, ext_mss + 40)",
             ));
         }
         if self.max_batch_descs == 0 {
@@ -1219,8 +1220,14 @@ pub fn validate_and_clamp_ipv6_packet_with_mtu(
         _ => return Err(NetDropReason::InvalidGsoType),
     };
 
+    let ipv6_mss_cap = ext_mss.min(ext_mtu.saturating_sub((IPV6_HDR_LEN + TCP_MIN_HDR_LEN) as u16));
     let (mss_clamped, old_mss, new_mss) = if let Some(tcp_len) = tcp_hdr_len {
-        clamp_tcp_mss_in_place(&mut payload[IPV6_HDR_LEN..], tcp_len, ext_mss, needs_csum)?
+        clamp_tcp_mss_in_place(
+            &mut payload[IPV6_HDR_LEN..],
+            tcp_len,
+            ipv6_mss_cap,
+            needs_csum,
+        )?
     } else {
         (false, None, None)
     };
@@ -3712,7 +3719,8 @@ mod tests {
             decoded.l3_payload[IPV6_HDR_LEN + 22],
             decoded.l3_payload[IPV6_HDR_LEN + 23],
         ]);
-        assert_eq!(clamped_mss, EXT_MSS);
+        // IPv6 headers are 60 B (40 B IPv6 + 20 B TCP), so MSS clamps to ext_mtu - 60 == 1440.
+        assert_eq!(clamped_mss, EXT_MSS - 20);
         verify_ipv6_tcp_csum(
             &decoded.l3_payload[..IPV6_HDR_LEN],
             &decoded.l3_payload[IPV6_HDR_LEN..],

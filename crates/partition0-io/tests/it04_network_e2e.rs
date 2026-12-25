@@ -2517,4 +2517,127 @@ fn it04_ext_mtu_independent_of_ext_mss_ipv6_and_gro_psh() {
         0,
         "GroTable must preserve TCP_FLAG_PSH on coalesced super-segment"
     );
+
+    // 5. Stage 1c: ext_mtu=1500 / ext_mss=1400 round trip through ALL 3 sites:
+    //    (a) VirtioNetBackend RX, (b) UpstreamNetDriver submit/RX, (c) GroTable::ingest_upstream_eth_frame.
+    let eth = EthernetHdr::new(P0_MAC, GW_MAC, ETH_TYPE_IPV4);
+    let mut raw_udp_1500 = Vec::with_capacity(VIRTIO_NET_HDR_LEN + ETH_HDR_LEN + udp_1500.len());
+    raw_udp_1500.extend_from_slice(&plain_p0_hdr().encode());
+    raw_udp_1500.extend_from_slice(&eth.encode());
+    raw_udp_1500.extend_from_slice(&udp_1500);
+    // (a) Backend RX
+    let (_, b_rx_1500) = h.rx_deliver_and_poll(plain_p0_hdr(), &udp_1500);
+    assert_eq!(b_rx_1500.len(), 1500);
+    // (b) UpstreamNetDriver TX & RX with ext_mtu = 1500, ext_mss = 1400
+    let drv_cfg =
+        UpstreamNetConfig::new(0, FEATURES_TSO_OFF, 1400, P0_MAC, GW_MAC).with_ext_mtu(1500);
+    let mut drv = UpstreamNetDriver::attach(drv_cfg).expect("driver ext_mtu=1500/ext_mss=1400");
+    drv.submit_tx_frame_with_macs(
+        &mut h.frame,
+        UPSTREAM_STAGING_OFF,
+        GW_MAC,
+        P0_MAC,
+        p0_udp_hdr,
+        &p0_udp_l3,
+    )
+    .expect("driver TX must accept 1500 B UDP at ext_mtu=1500, ext_mss=1400");
+    let _ = drain_upstream_tx(&mut drv, &mut h.frame);
+    let rx_req = drv
+        .submit_rx(&mut h.frame, 2048, raw_udp_1500.len() as u32)
+        .expect("submit_rx 1500 B UDP");
+    let staging = h.frame.clone_staging_view();
+    staging.write_bytes(2048, &raw_udp_1500).unwrap();
+    let submitted_rx = std::mem::take(&mut h.frame.submitted_bounce_io);
+    assert_eq!(submitted_rx.len(), 1);
+    h.frame.bounce_completions.push_back(BounceIoComp {
+        req_id: submitted_rx[0].req_id,
+        status: HvStatus::Ok as u32,
+        bytes_done: raw_udp_1500.len() as u32,
+    });
+    let polled_rx = drv.poll_completions(&mut h.frame, 4).unwrap();
+    assert_eq!(polled_rx.completed.len(), 1);
+    assert_eq!(polled_rx.completed[0].req_id, rx_req);
+    let mut out_l3 = vec![0u8; 2048];
+    let (_, _, out_len) = drv
+        .read_rx_completion_into(&h.frame, &polled_rx.completed[0], &mut out_l3)
+        .expect("driver RX must accept 1500 B UDP at ext_mtu=1500, ext_mss=1400");
+    assert_eq!(out_len, 1500);
+    // (c) GroTable::ingest_upstream_eth_frame with ext_mtu = 1500, ext_mss = 1400
+    let mut gro_1500 =
+        GroTable::new(GroConfig::new(1400).with_ext_mtu(1500)).expect("GroConfig 1500/1400");
+    let gro_udp = gro_1500
+        .ingest_upstream_eth_frame(AGENT_1.0, &raw_udp_1500, 50_000)
+        .expect("GRO upstream RX must accept 1500 B UDP at ext_mtu=1500, ext_mss=1400");
+    assert_eq!(gro_udp.len(), 1);
+    assert_eq!(gro_udp[0].payload.len(), 1500);
+
+    // 6. Stage 1c: exact hdr_len + gso_size == ext_mtu + 1 boundary (52 + 1449 == 1501) rejected.
+    let ts_opts = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+    let mut ts_tcp = build_ipv4_pkt(
+        GUEST_IPV4_ADDR,
+        REMOTE_IP,
+        IP_PROTO_TCP,
+        77,
+        0x4000,
+        &build_tcp_l4(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            38_002,
+            443,
+            1,
+            1,
+            TCP_FLAG_ACK,
+            &ts_opts,
+            &[0x66; 3000],
+            true,
+        ),
+    );
+    assert_eq!(
+        validate_and_clamp_packet_with_mtu(
+            NetDirection::Tx,
+            1500,
+            EXT_MSS,
+            P0NetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len: 52,
+                gso_size: 1449, // 52 + 1449 == 1501 == ext_mtu + 1
+                csum_start: 20,
+                csum_offset: 16,
+                num_buffers: 0,
+            },
+            &mut ts_tcp,
+        ),
+        Err(NetDropReason::InvalidGsoSize)
+    );
+
+    // 7. Stage 1c: MIN_EXT_MTU (576) enforced across GroConfig, VirtioNetBackend, and UpstreamNetConfig.
+    assert!(GroTable::new(GroConfig::new(500).with_ext_mtu(575)).is_err());
+    assert!(
+        UpstreamNetConfig::new(0, FEATURES_TSO_OFF, 500, P0_MAC, GW_MAC)
+            .with_ext_mtu(575)
+            .validate()
+            .is_err()
+    );
+    let h_min = AgentHarness::new(AGENT_1.0, 500);
+    assert!(h_min.backend.with_ext_mtu(575).is_err());
+
+    // 8. Stage 1c: IPv6 SYN MSS clamps to min(ext_mss, ext_mtu - 60) == 1440 at ext_mtu=1500, ext_mss=1460.
+    let mut v6_syn_l4 = vec![0u8; 24];
+    v6_syn_l4[12] = 0x60; // 24 B TCP header
+    v6_syn_l4[13] = TCP_FLAG_SYN;
+    v6_syn_l4[20..24].copy_from_slice(&[2, 4, (9000u16 >> 8) as u8, 9000u16 as u8]);
+    let mut v6_syn = build_ipv6(IP_PROTO_TCP, &v6_syn_l4);
+    let clamped = validate_and_clamp_ipv6_packet_with_mtu(
+        NetDirection::Tx,
+        1500,
+        EXT_MSS,
+        plain_p0_hdr(),
+        &mut v6_syn,
+    )
+    .expect("IPv6 SYN clamp");
+    assert!(clamped.mss_clamped);
+    assert_eq!(clamped.old_mss, Some(9000));
+    assert_eq!(clamped.new_mss, Some(1440));
+    assert_eq!(u16::from_be_bytes([v6_syn[62], v6_syn[63]]), 1440);
 }
