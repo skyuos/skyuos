@@ -2160,9 +2160,40 @@ fn drive_http_session<T: P0NetTransport, D: ClientDriver<T>>(
             .map_err(ClientError::Transport)?;
         driver.step(endpoint, now_ns, now_unix);
 
-        let hs_done = endpoint
-            .is_handshake_complete(sid)
-            .map_err(ClientError::Transport)?;
+        let hs_done = match endpoint.is_handshake_complete(sid) {
+            Ok(done) => done,
+            Err(P0NetError::PeerClosedWithoutCloseNotify) => {
+                // Drain any already-authenticated bytes (e.g., a complete 503 response
+                // sent before FIN without TLS close_notify) before failing.
+                loop {
+                    match endpoint.read_plaintext(sid, &mut read_buf) {
+                        Ok(0) => return parser.finish_eof(),
+                        Ok(n) => {
+                            let mut feed_res = parser.feed(&read_buf[..n])?;
+                            while let Some(resp) = feed_res {
+                                if (100..200).contains(&resp.status) {
+                                    let leftover = core::mem::take(&mut parser.buf);
+                                    parser = HttpResponseParser::new(limits, is_head);
+                                    feed_res = if leftover.is_empty() {
+                                        None
+                                    } else {
+                                        parser.feed(&leftover)?
+                                    };
+                                    continue;
+                                }
+                                return Ok(resp);
+                            }
+                        }
+                        Err(P0NetError::WouldBlock) => break,
+                        Err(e) => return Err(ClientError::Transport(e)),
+                    }
+                }
+                return Err(ClientError::Transport(
+                    P0NetError::PeerClosedWithoutCloseNotify,
+                ));
+            }
+            Err(e) => return Err(ClientError::Transport(e)),
+        };
 
         if hs_done && written < raw_req.len() {
             match endpoint.write_plaintext(sid, &raw_req[written..]) {
@@ -2590,6 +2621,14 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         )
     }
 
+    fn is_truncated_error(err: &ClientError) -> bool {
+        matches!(
+            err,
+            ClientError::Transport(P0NetError::PeerClosedWithoutCloseNotify)
+                | ClientError::InvalidHttpResponse("truncated HTTP response")
+        )
+    }
+
     fn put_single_part(
         &mut self,
         canonical_uri: &str,
@@ -2609,38 +2648,58 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             hdrs.push(("if-none-match", "*"));
         }
 
-        let resp = if self.config.create_only {
-            // Reconcile 503->412 if a conditional PUT committed on an earlier attempt.
-            let mut saw_retryable = false;
-            let mut final_resp = None;
-            for attempt in 0..=self.config.max_retries {
-                let r = self.signed_request_once("PUT", canonical_uri, &[], &hdrs, data)?;
-                if is_retryable_status(r.status) {
-                    saw_retryable = true;
-                    if attempt < self.config.max_retries {
-                        let delay = retry_delay_ms(&r, attempt + 1);
-                        self.driver
-                            .on_retry_with_delay(attempt + 1, r.status, delay);
-                        continue;
+        // Retry on 429/5xx AND truncated replies (idempotent PUT; for create_only,
+        // reconcile 503/truncated -> 412 via HEAD verifying length, BLAKE3, and SHA-256).
+        let mut saw_ambiguous = false;
+        let mut final_resp = None;
+        for attempt in 0..=self.config.max_retries {
+            match self.signed_request_once("PUT", canonical_uri, &[], &hdrs, data) {
+                Ok(r) => {
+                    if is_retryable_status(r.status) {
+                        saw_ambiguous = true;
+                        if attempt < self.config.max_retries {
+                            let delay = retry_delay_ms(&r, attempt + 1);
+                            self.driver
+                                .on_retry_with_delay(attempt + 1, r.status, delay);
+                            continue;
+                        }
+                        if self.config.create_only
+                            && self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64)
+                        {
+                            return Ok(obj_ref);
+                        }
+                        return Err(ClientError::RetryExhausted(r.status));
                     }
-                    if self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64) {
+                    if self.config.create_only
+                        && saw_ambiguous
+                        && r.status == 412
+                        && self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64)
+                    {
                         return Ok(obj_ref);
                     }
-                    return Err(ClientError::RetryExhausted(r.status));
+                    final_resp = Some(r);
+                    break;
                 }
-                if saw_retryable
-                    && r.status == 412
-                    && self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64)
-                {
-                    return Ok(obj_ref);
+                Err(e) => {
+                    if Self::is_truncated_error(&e) {
+                        saw_ambiguous = true;
+                        if self.config.create_only
+                            && self.reconcile_committed_head(canonical_uri, &obj_ref, &sha256_b64)
+                        {
+                            return Ok(obj_ref);
+                        }
+                        if attempt < self.config.max_retries {
+                            let delay = (100u64.saturating_mul(1u64 << attempt.min(8)))
+                                .min(MAX_RETRY_AFTER_MS);
+                            self.driver.on_retry_with_delay(attempt + 1, 0, delay);
+                            continue;
+                        }
+                    }
+                    return Err(e);
                 }
-                final_resp = Some(r);
-                break;
             }
-            final_resp.ok_or(ClientError::RetryExhausted(503))?
-        } else {
-            self.signed_request_with_retry("PUT", canonical_uri, &[], &hdrs, data)?
-        };
+        }
+        let resp = final_resp.ok_or(ClientError::RetryExhausted(503))?;
 
         if let Some(err) = detect_s3_xml_error(&resp.body) {
             return Err(err);
@@ -2706,7 +2765,8 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
         }
         let upload_id = parse_s3_upload_id(&init_resp.body)?;
 
-        // 2. UploadPart (`PUT ?partNumber=N&uploadId=...`) — idempotent PUT, retry on 429/5xx.
+        // 2. UploadPart (`PUT ?partNumber=N&uploadId=...`) — idempotent PUT, retry on 429/5xx
+        // and truncated transport replies.
         let mut parts: Vec<UploadedPart> = Vec::with_capacity(num_parts);
         for (idx, chunk) in data.chunks(self.config.multipart_part_size).enumerate() {
             let part_number = idx + 1;
@@ -2716,13 +2776,31 @@ impl<T: P0NetTransport, D: ClientDriver<T>> S3ObjectStore<T, D> {
             sha256_raw.copy_from_slice(&sha_digest);
             let sha256_b64 = base64_encode(&sha256_raw);
 
-            let part_res = self.signed_request_with_retry(
-                "PUT",
-                canonical_uri,
-                &[("partNumber", &part_num_str), ("uploadId", &upload_id)],
-                &[(S3_CHECKSUM_SHA256_HEADER, &sha256_b64)],
-                chunk,
-            );
+            let mut part_res = Err(ClientError::RetryExhausted(503));
+            for attempt in 0..=self.config.max_retries {
+                match self.signed_request_with_retry(
+                    "PUT",
+                    canonical_uri,
+                    &[("partNumber", &part_num_str), ("uploadId", &upload_id)],
+                    &[(S3_CHECKSUM_SHA256_HEADER, &sha256_b64)],
+                    chunk,
+                ) {
+                    Ok(r) => {
+                        part_res = Ok(r);
+                        break;
+                    }
+                    Err(e) => {
+                        if Self::is_truncated_error(&e) && attempt < self.config.max_retries {
+                            let delay = (100u64.saturating_mul(1u64 << attempt.min(8)))
+                                .min(MAX_RETRY_AFTER_MS);
+                            self.driver.on_retry_with_delay(attempt + 1, 0, delay);
+                            continue;
+                        }
+                        part_res = Err(e);
+                        break;
+                    }
+                }
+            }
 
             let part_resp = match part_res {
                 Ok(r) => r,
@@ -3314,7 +3392,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
     fn fetch_object_metadata(
         &mut self,
         key: &str,
-    ) -> Result<(ObjectRef, Option<u32>), ClientError> {
+    ) -> Result<(ObjectRef, Option<u32>, Option<String>), ClientError> {
         let enc_name = uri_encode_segment(&self.full_object_name(key));
         let target = format!("/storage/v1/b/{}/o/{enc_name}", self.config.bucket);
         let resp = self.request_with_retry("GET", &target, &[], &[])?;
@@ -3332,6 +3410,17 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         let len = size_str
             .parse::<u64>()
             .map_err(|_| ClientError::InvalidHttpResponse("GCS metadata invalid size"))?;
+        let generation = match extract_json_string_field(text, "generation") {
+            Some(g) => {
+                if g.is_empty() || !g.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ClientError::InvalidHttpResponse(
+                        "GCS metadata invalid generation",
+                    ));
+                }
+                Some(g)
+            }
+            None => None,
+        };
         let crc32c = extract_json_string_field(text, "crc32c")
             .map(|b64| {
                 let raw = base64_decode(&b64)?;
@@ -3352,7 +3441,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
             blake3_256,
         };
         obj_ref.validate().map_err(|_| ClientError::InvalidKey)?;
-        Ok((obj_ref, crc32c))
+        Ok((obj_ref, crc32c, generation))
     }
 
     fn reconcile_committed_gcs_metadata(
@@ -3361,7 +3450,7 @@ impl<T: P0NetTransport, D: ClientDriver<T>> GcsObjectStore<T, D> {
         expected: &ObjectRef,
         expected_crc32c: u32,
     ) -> bool {
-        let Ok((meta_ref, meta_crc)) = self.fetch_object_metadata(key) else {
+        let Ok((meta_ref, meta_crc, _gen)) = self.fetch_object_metadata(key) else {
             return false;
         };
         if meta_ref.len != expected.len || !ct_eq_bytes(&meta_ref.blake3_256, &expected.blake3_256)
@@ -3671,12 +3760,16 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
         );
         let res = (|| {
             // GCS `alt=media` responses do not carry `x-goog-meta-*` headers; read
-            // authoritative `size`, `crc32c`, and `metadata.skyuos-blake3` from the
-            // JSON object resource first.
-            let (meta_ref, meta_crc) = self.fetch_object_metadata(key)?;
+            // authoritative `size`, `generation`, `crc32c`, and `metadata.skyuos-blake3`
+            // from the JSON object resource first and pin the media GET to that generation.
+            let (meta_ref, meta_crc, generation) = self.fetch_object_metadata(key)?;
+            let media_target = match generation {
+                Some(ref g) => format!("{target}&generation={g}"),
+                None => target.clone(),
+            };
             let mut resp_opt = None;
             for attempt in 0..=self.config.max_retries {
-                match self.request_with_retry("GET", &target, &[], &[]) {
+                match self.request_with_retry("GET", &media_target, &[], &[]) {
                     Ok(r) => {
                         resp_opt = Some(r);
                         break;
@@ -3731,7 +3824,9 @@ impl<T: P0NetTransport, D: ClientDriver<T>> ObjectStore for GcsObjectStore<T, D>
         if let Err(e) = validate_object_key(key) {
             return self.record_err(Err(e));
         }
-        let res = self.fetch_object_metadata(key).map(|(obj_ref, _)| obj_ref);
+        let res = self
+            .fetch_object_metadata(key)
+            .map(|(obj_ref, _, _)| obj_ref);
         self.record_err(res)
     }
 

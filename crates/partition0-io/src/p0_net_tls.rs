@@ -1174,6 +1174,7 @@ struct TlsSession {
     tcp_established: bool,
     handshake_complete: bool,
     peer_close_notify: bool,
+    peer_rst: bool,
     sent_close_notify: bool,
     pending_close_notify: bool,
     close_requested: bool,
@@ -1561,6 +1562,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             tcp_established: false,
             handshake_complete: false,
             peer_close_notify: false,
+            peer_rst: false,
             sent_close_notify: false,
             pending_close_notify: false,
             close_requested: false,
@@ -1966,16 +1968,21 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         let sock_state_after = socket.state();
         let tcp_done_recv = !socket.may_recv() && socket.recv_queue() == 0;
-        let peer_rst = !session.tcp_close_issued && sock_state_after == tcp::State::Closed;
+        if !session.tcp_close_issued && sock_state_after == tcp::State::Closed {
+            session.peer_rst = true;
+            session.plaintext_tx.clear();
+            session.outgoing_tls.clear();
+        }
 
-        // Peer RST terminates both directions immediately (even if RX is backpressured
-        // for a write-only caller). Normal peer FIN enters CloseWait first, so keep
-        // draining already-received TLS records while backpressured or hitting the
-        // per-poll iteration cap.
+        // On TCP RST, writes fail immediately (`session.peer_rst`), while any
+        // already-received TLS records (including a queued `close_notify`) keep
+        // decrypting under RX backpressure or `hit_iter_cap` until drained.
         if session.terminal_error.is_none()
             && !session.tls_closed
             && !session.peer_close_notify
-            && (peer_rst || (tcp_done_recv && !rx_backpressured && !hit_iter_cap))
+            && (session.peer_rst || tcp_done_recv)
+            && !rx_backpressured
+            && !hit_iter_cap
         {
             socket.abort();
             session.fail_preserving_authenticated_rx(P0NetError::PeerClosedWithoutCloseNotify);
@@ -1986,6 +1993,19 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         if hit_iter_cap {
             io_dirty = true;
             next_delay_ns = Some(0);
+        }
+
+        // If peer RST after sending TLS close_notify and caller requested close, finish cleanly.
+        if session.terminal_error.is_none()
+            && session.peer_rst
+            && session.peer_close_notify
+            && session.close_requested
+            && !session.tls_closed
+        {
+            session.tls_closed = true;
+            session.tx_stall_since_ns = None;
+            session.close_started_ns = None;
+            return (io_dirty, None);
         }
 
         // Transition to `Closed` only once both TLS close_notify directions have
@@ -2109,6 +2129,9 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         if let Some(ref err) = session.terminal_error {
             return Err(err.clone());
+        }
+        if session.peer_rst {
+            return Err(P0NetError::PeerClosedWithoutCloseNotify);
         }
         if session.tls_closed || session.close_requested {
             return Err(P0NetError::SessionClosed);

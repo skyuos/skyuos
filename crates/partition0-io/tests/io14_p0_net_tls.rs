@@ -3077,7 +3077,160 @@ fn p1_6_write_only_caller_detects_rst_under_rx_backpressure() {
     );
 
     assert_eq!(
-        ep.session_state(sid).unwrap(),
-        P0SessionState::Failed(P0NetError::PeerClosedWithoutCloseNotify)
+        ep.write_plaintext(sid, b"ping"),
+        Err(P0NetError::PeerClosedWithoutCloseNotify)
     );
+}
+
+#[test]
+fn p2_1_slow_reader_drains_60k_body_with_close_notify_and_rst() {
+    // 60,000 B body into 16 KiB plaintext_rx with close_notify followed by TCP RST
+    // must deliver all 60,000 bytes cleanly (not fail with PeerClosedWithoutCloseNotify).
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(24)),
+        TestKey::ed25519(make_seed(25)),
+        "SkyuOS CA",
+        &["slow.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 24);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(24))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(128 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "slow.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    let expected: Vec<u8> = (0..60_000usize).map(|i| (i * 29 + 3) as u8).collect();
+    srv.tx_plaintext.extend(expected.iter().copied());
+    srv.queue_close_notify = true;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        40,
+        &mut fault,
+    );
+    // Simulate peer sending RST after close_notify while client plaintext_rx is backpressured.
+    srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle).abort();
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        5,
+        &mut fault,
+    );
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    for _ in 0..80 {
+        pump(
+            &mut ep,
+            &mut srv,
+            &mut now_ns,
+            NOW_UNIX_VALID,
+            2,
+            &mut fault,
+        );
+        loop {
+            match ep.read_plaintext(sid, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(P0NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected truncation: {e:?}"),
+            }
+        }
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn p2_1_close_with_queued_plaintext_tx_under_rx_backpressure_does_not_hang() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(26)),
+        TestKey::ed25519(make_seed(27)),
+        "SkyuOS CA",
+        &["hang.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 26);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(26))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(128 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "hang.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Fill client RX (backpressure) and queue TX, then stop peer and call close().
+    srv.tx_plaintext.extend(vec![0x33u8; 32 * 1024]);
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        15,
+        &mut fault,
+    );
+    let _ = ep.write_plaintext(sid, &vec![0x44u8; 4096]).unwrap();
+    ep.close(sid).unwrap();
+    // Advance clock past 30 s stall timeout without reading plaintext_rx.
+    for _ in 0..4 {
+        now_ns += 10_000_000_000;
+        let _ = ep.poll(now_ns, NOW_UNIX_VALID);
+    }
+    assert_ne!(ep.session_state(sid).unwrap(), P0SessionState::Established);
 }

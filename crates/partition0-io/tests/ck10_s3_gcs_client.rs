@@ -1115,6 +1115,7 @@ struct StoredGcsObj {
     data: Vec<u8>,
     crc32c_b64: String,
     blake3_hex: Option<String>,
+    generation: u64,
 }
 
 struct ResumableSession {
@@ -1129,6 +1130,7 @@ struct GcsServerState {
     objects: BTreeMap<String, StoredGcsObj>,
     sessions: BTreeMap<String, ResumableSession>,
     next_session: u64,
+    next_generation: u64,
     cancelled_sessions: Vec<String>,
     ssrf_location_override: Option<String>,
     fail_503_count: usize,
@@ -1144,6 +1146,7 @@ struct GcsServerState {
     media_posts_seen: usize,
     resumable_init_posts_seen: usize,
     create_only_seen: usize,
+    pinned_generation_gets_seen: usize,
     auth_ok: usize,
     requests_seen: usize,
 }
@@ -1192,10 +1195,20 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         let name = percent_decode(req.query_param("name").unwrap_or(""));
         if req.query_param("ifGenerationMatch") == Some("0") {
             st.create_only_seen += 1;
+            if st.objects.contains_key(&name) {
+                return build_http_resp(
+                    412,
+                    "Precondition Failed",
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":{\"code\":412,\"message\":\"exists\"}}",
+                );
+            }
         }
         if upload_type == "media" {
             st.media_posts_seen += 1;
             let crc_b64 = base64_encode(&crc32c_checksum(&req.body).to_be_bytes());
+            st.next_generation += 1;
+            let gen = st.next_generation;
             // Real GCS ignores x-goog-meta-* on uploadType=media (data-only).
             st.objects.insert(
                 name,
@@ -1203,10 +1216,11 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                     data: req.body,
                     crc32c_b64: crc_b64.clone(),
                     blake3_hex: None,
+                    generation: gen,
                 },
             );
             let hash_hdr = format!("crc32c={crc_b64}");
-            let body = format!("{{\"crc32c\":\"{crc_b64}\"}}");
+            let body = format!("{{\"crc32c\":\"{crc_b64}\",\"generation\":\"{gen}\"}}");
             return build_http_resp(
                 200,
                 "OK",
@@ -1265,12 +1279,15 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                 st.corrupt_crc32c = false;
                 crc_b64 = base64_encode(&[0xAA, 0xBB, 0xCC, 0xDD]);
             }
+            st.next_generation += 1;
+            let gen = st.next_generation;
             st.objects.insert(
                 name,
                 StoredGcsObj {
                     data: obj_bytes,
                     crc32c_b64: crc_b64.clone(),
                     blake3_hex: b3.clone(),
+                    generation: gen,
                 },
             );
             if st.commit_then_503_on_media_post {
@@ -1280,7 +1297,7 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
             let hash_hdr = format!("crc32c={crc_b64}");
             let b3_copy = b3.clone().unwrap_or_default();
             let body = format!(
-                "{{\"crc32c\":\"{crc_b64}\",\"metadata\":{{\"skyuos-blake3\":\"{b3_copy}\"}}}}"
+                "{{\"crc32c\":\"{crc_b64}\",\"generation\":\"{gen}\",\"metadata\":{{\"skyuos-blake3\":\"{b3_copy}\"}}}}"
             );
             let mut hdrs = vec![
                 ("x-goog-hash", hash_hdr.as_str()),
@@ -1358,6 +1375,8 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         }
         let finished = st.sessions.remove(&sid).unwrap();
         let mut crc_b64 = base64_encode(&crc32c_checksum(&finished.buf).to_be_bytes());
+        st.next_generation += 1;
+        let gen = st.next_generation;
         if corrupt_crc {
             st.corrupt_crc32c = false;
             crc_b64 = base64_encode(&[0x11, 0x22, 0x33, 0x44]);
@@ -1368,6 +1387,7 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                     data: finished.buf,
                     crc32c_b64: crc_b64.clone(),
                     blake3_hex: finished.blake3_hex.clone(),
+                    generation: gen,
                 },
             );
         }
@@ -1378,7 +1398,7 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
             hdrs.push(("x-goog-meta-skyuos-blake3", b.as_str()));
         }
         let json = format!(
-            "{{\"crc32c\":\"{crc_b64}\",\"metadata\":{{\"skyuos-blake3\":\"{b3_copy}\"}}}}"
+            "{{\"crc32c\":\"{crc_b64}\",\"generation\":\"{gen}\",\"metadata\":{{\"skyuos-blake3\":\"{b3_copy}\"}}}}"
         );
         return build_http_resp(200, "OK", &hdrs, json.as_bytes());
     }
@@ -1395,6 +1415,7 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         match req.method.as_str() {
             "GET" => {
                 let is_media = req.query_param("alt") == Some("media");
+                let req_gen = req.query_param("generation").map(String::from);
                 let omit_hdrs = st.omit_get_integrity_headers;
                 if omit_hdrs && !is_media {
                     st.omit_get_integrity_headers = false;
@@ -1403,17 +1424,25 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                 if corrupt_get && is_media {
                     st.corrupt_get_crc32c = false;
                 }
+                if is_media && req_gen.is_some() {
+                    st.pinned_generation_gets_seen += 1;
+                }
                 let Some(obj) = st.objects.get(&name) else {
                     return build_http_resp(404, "Not Found", &[], b"");
                 };
                 if !is_media {
                     let body = if omit_hdrs {
-                        format!("{{\"size\":\"{}\"}}", obj.data.len())
+                        format!(
+                            "{{\"size\":\"{}\",\"generation\":\"{}\"}}",
+                            obj.data.len(),
+                            obj.generation
+                        )
                     } else {
                         let b3 = obj.blake3_hex.as_deref().unwrap_or("");
                         format!(
-                            "{{\"size\":\"{}\",\"crc32c\":\"{}\",\"metadata\":{{\"skyuos-blake3\":\"{b3}\"}}}}",
+                            "{{\"size\":\"{}\",\"generation\":\"{}\",\"crc32c\":\"{}\",\"metadata\":{{\"skyuos-blake3\":\"{b3}\"}}}}",
                             obj.data.len(),
+                            obj.generation,
                             obj.crc32c_b64
                         )
                     };
@@ -1423,6 +1452,11 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                         &[("Content-Type", "application/json")],
                         body.as_bytes(),
                     );
+                }
+                if let Some(ref g) = req_gen {
+                    if *g != obj.generation.to_string() {
+                        return build_http_resp(404, "Not Found", &[], b"generation mismatch");
+                    }
                 }
                 // Real GCS `alt=media` responses do NOT carry `x-goog-meta-*` headers.
                 let crc = if corrupt_get {
@@ -2288,6 +2322,168 @@ fn create_only_enforced_for_s3_and_gcs() {
     };
     let mut gcs_store = GcsObjectStore::new(g_cfg, g_ep, g_tls_cfg, g_driver).unwrap();
     gcs_store.put_object("imm/g-small", b"abc").unwrap();
+    assert_eq!(
+        gcs_store.put_object("imm/g-small", b"xyz"),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(gcs_store.last_error(), Some(&ClientError::HttpStatus(412)));
     gcs_store.put_object("imm/g-big", &big).unwrap();
-    assert_eq!(gcs_state.lock().unwrap().create_only_seen, 2);
+    assert_eq!(gcs_store.get_object("imm/g-small").unwrap(), b"abc");
+    let gst = gcs_state.lock().unwrap();
+    assert_eq!(gst.create_only_seen, 3);
+    assert_eq!(gst.pinned_generation_gets_seen, 1);
+}
+
+#[test]
+fn p2_4_s3_reconcile_xml_503_and_forged_blake3_mismatch_abort() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(95)),
+        TestKey::ed25519(make_seed(96)),
+        &[S3_HOST],
+    );
+    let state = Arc::new(Mutex::new(S3ServerState::default()));
+    let mode = Arc::new(Mutex::new(0u8)); // 1=503-xml-commit, 2=408-commit, 3=nosuchupload-forged-b3, 4=invalidxml-commit
+    let handler = Arc::new(Mutex::new({
+        let state = state.clone();
+        let mode = mode.clone();
+        move |req: ParsedHttpReq| {
+            let m = *mode.lock().unwrap();
+            if req.method == "POST" && req.query_param("uploadId").is_some() && m != 0 {
+                let mut st = state.lock().unwrap();
+                st.requests_seen += 1;
+                let upload_id = req.query_param("uploadId").unwrap().to_string();
+                let key = req
+                    .path
+                    .strip_prefix(&format!("/{S3_BUCKET}/"))
+                    .unwrap()
+                    .to_string();
+                let mp = st.multiparts.remove(&upload_id).unwrap();
+                let mut combined = Vec::new();
+                let mut hasher = Sha256::new();
+                for (_etag, data, sha_raw, _b64) in mp.parts.values() {
+                    combined.extend_from_slice(data);
+                    hasher.update(sha_raw);
+                }
+                let composite = format!("{}-{}", base64_encode(&hasher.finalize()), mp.parts.len());
+                match m {
+                    1 => {
+                        st.objects.insert(
+                            key,
+                            StoredS3Obj {
+                                data: combined,
+                                blake3_hex: mp.blake3_hex,
+                                checksum_sha256: Some(composite),
+                            },
+                        );
+                        *mode.lock().unwrap() = 0;
+                        let xml =
+                            b"<Error><Code>InternalError</Code><Message>503 xml</Message></Error>";
+                        return build_http_resp(
+                            503,
+                            "Service Unavailable",
+                            &[("Content-Type", "application/xml")],
+                            xml,
+                        );
+                    }
+                    2 => {
+                        st.objects.insert(
+                            key,
+                            StoredS3Obj {
+                                data: combined,
+                                blake3_hex: mp.blake3_hex,
+                                checksum_sha256: Some(composite),
+                            },
+                        );
+                        *mode.lock().unwrap() = 0;
+                        return build_http_resp(408, "Request Timeout", &[], b"timeout");
+                    }
+                    3 => {
+                        // Matching BLAKE3 metadata but FORGED/mismatched SHA-256 checksum!
+                        st.objects.insert(
+                            key,
+                            StoredS3Obj {
+                                data: combined,
+                                blake3_hex: mp.blake3_hex,
+                                checksum_sha256: Some(format!("{}-2", base64_encode(&[0xEE; 32]))),
+                            },
+                        );
+                        *mode.lock().unwrap() = 0;
+                        let xml =
+                            b"<Error><Code>NoSuchUpload</Code><Message>gone</Message></Error>";
+                        return build_http_resp(
+                            404,
+                            "Not Found",
+                            &[("Content-Type", "application/xml")],
+                            xml,
+                        );
+                    }
+                    4 => {
+                        st.objects.insert(
+                            key,
+                            StoredS3Obj {
+                                data: combined,
+                                blake3_hex: mp.blake3_hex,
+                                checksum_sha256: Some(composite),
+                            },
+                        );
+                        *mode.lock().unwrap() = 0;
+                        return build_http_resp(
+                            200,
+                            "OK",
+                            &[("Content-Type", "application/xml")],
+                            b"<truncated",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            handle_s3_request(&state, req)
+        }
+    }));
+    let server = TlsHttpServer::new(&bundle, true, 196, handler);
+    let (ep, tls_cfg) = make_endpoint(&bundle, 96, MIN_UNIX_FLOOR);
+    let creds = AwsCredentials::new(S3_ACCESS_KEY, S3_SECRET_KEY).unwrap();
+    let mut cfg = S3Config::new(
+        S3_HOST,
+        SERVER_IP,
+        S3_BUCKET,
+        S3_REGION,
+        creds,
+        MIN_UNIX_FLOOR,
+    )
+    .unwrap();
+    cfg.multipart_threshold = 1024;
+    cfg.multipart_part_size = 512;
+    cfg.allow_non_standard_part_sizes = true;
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut store = S3ObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+    let big = vec![0x42u8; 1024];
+
+    // 1. 503 XML InternalError after commit -> reconciled via HEAD -> Ok, 0 aborts
+    *mode.lock().unwrap() = 1;
+    store.put_object("rec/xml503", &big).unwrap();
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), 0);
+
+    // 2. 408 Request Timeout after commit -> reconciled via HEAD -> Ok, 0 aborts
+    *mode.lock().unwrap() = 2;
+    store.put_object("rec/408", &big).unwrap();
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), 0);
+
+    // 3. NoSuchUpload with matching BLAKE3 but mismatched SHA-256 -> reconcile rejects & aborts!
+    *mode.lock().unwrap() = 3;
+    assert_eq!(
+        store.put_object("rec/forged", &big),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
+
+    // 4. InvalidXml (truncated 200 XML body) after commit -> reconciled via HEAD -> Ok
+    *mode.lock().unwrap() = 4;
+    store.put_object("rec/invalidxml", &big).unwrap();
+    assert_eq!(state.lock().unwrap().aborted_uploads.len(), 1);
 }
