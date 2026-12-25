@@ -1591,3 +1591,99 @@ fn dual_check_fault_halts_and_zeroizes_tenant_dek_table() {
         VolumeCryptoError::CryptoHalted
     );
 }
+
+#[test]
+fn evicted_dek_record_lifecycle_and_retirement() {
+    let mut fx = KmsTestFixture::new(7);
+    let (sid, exporter) = fx.tls.handshake_session();
+    let p0_owned = BootIdentity::generate(&mut fx.rng).unwrap();
+    let p0 = &p0_owned;
+    let tenant = vec!["tenant-a".to_string()];
+
+    // Install v1 initially.
+    let mut table = TenantDekTable::new();
+    let (mut s_init, envs_v1) = fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(s_init.unwrap_into_table(&envs_v1, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v1"));
+
+    // Case 1: evict -> re-release identical (v1, same bytes) succeeds.
+    assert!(table.evict_tenant_dek("tenant-a"));
+    assert!(!table.has_live_keys());
+    assert_eq!(table.key_id("tenant-a"), None);
+    let (mut s_repop, envs_v1_again) = fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(s_repop.unwrap_into_table(&envs_v1_again, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v1"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A
+    );
+
+    // Case 4: v1 -> evict -> same v1 with different bytes rejected (DekKeyConflict).
+    assert!(table.evict_tenant_dek("tenant-a"));
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v1", DEK_TENANT_A_V2)
+        .unwrap();
+    let (mut s_conflict, envs_conflict) = fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(
+        s_conflict.unwrap_into_table(&envs_conflict, &mut table),
+        Err(KmsClientError::DekKeyConflict)
+    );
+    assert!(!table.has_live_keys());
+
+    // Case 5: v1 -> evict -> plain unwrap_into_table with different key_id rejected (DekRotationRequired).
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v2", DEK_TENANT_A_V2)
+        .unwrap();
+    let (mut s_unrotated, envs_v2) = fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(
+        s_unrotated.unwrap_into_table(&envs_v2, &mut table),
+        Err(KmsClientError::DekRotationRequired)
+    );
+    assert!(!table.has_live_keys());
+
+    // Case 3: v1 -> evict -> rotate_into_table(v2) -> rotate_into_table(v1) rejected (DekRollbackRejected).
+    let (mut s_rot_v2, envs_rot_v2) = fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(s_rot_v2.rotate_into_table(&envs_rot_v2, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v2"));
+    assert_eq!(
+        table.get_tenant_dek("tenant-a").unwrap().as_bytes(),
+        &DEK_TENANT_A_V2
+    );
+    let n_rb = fx
+        .kms
+        .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+        .unwrap();
+    let mut s_rb = KmsClient::new(p0)
+        .start_session_from_endpoint(&fx.tls.client, sid, n_rb.nonce)
+        .unwrap();
+    let ev_rb = fx.sign_valid_evidence(s_rb.report_data().unwrap());
+    let g_rb = fx.sign_grant(p0, tenant.clone(), NOW_NS, NOW_NS + 60_000);
+    let _ = s_rb
+        .build_release_request(ev_rb, tenant.clone(), Some(g_rb))
+        .unwrap();
+    assert_eq!(
+        s_rb.rotate_into_table(&envs_v1, &mut table),
+        Err(KmsClientError::DekRollbackRejected)
+    );
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v2"));
+
+    // Case 2: evict v2 -> remove_tenant_dek returns true and retires v2, blocking later v2 reinstall.
+    assert!(table.evict_tenant_dek("tenant-a"));
+    assert!(table.remove_tenant_dek("tenant-a"));
+    // Calling remove_tenant_dek again returns false (already retired/removed).
+    assert!(!table.remove_tenant_dek("tenant-a"));
+    let (mut s_after_destroy, envs_v2_replay) =
+        fx.issue_and_release(p0, sid, &exporter, tenant.clone());
+    assert_eq!(
+        s_after_destroy.unwrap_into_table(&envs_v2_replay, &mut table),
+        Err(KmsClientError::DekRollbackRejected)
+    );
+    assert!(!table.has_live_keys());
+    // Brand-new key v3 still installs cleanly after v2 destruction.
+    fx.kms
+        .seed_dek("tenant-a", "dek-a-v3", DEK_TENANT_A_V3)
+        .unwrap();
+    let (mut s_v3, envs_v3) = fx.issue_and_release(p0, sid, &exporter, tenant);
+    assert_eq!(s_v3.unwrap_into_table(&envs_v3, &mut table), Ok(1));
+    assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+}

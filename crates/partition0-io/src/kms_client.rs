@@ -193,18 +193,40 @@ impl fmt::Debug for StoredTenantDek {
     }
 }
 
+/// Domain-separation prefix for the non-secret digest stored for evicted DEKs.
+const EVICTED_DEK_DIGEST_DOMAIN: &[u8] = b"skyuos/kms-evicted-dek-digest/v1";
+
+struct EvictedDekRecord {
+    key_id: String,
+    dek_digest: [u8; 32],
+}
+
+fn evicted_dek_digest(tenant_id: &str, key_id: &str, dek: &[u8; XTS_DEK_LEN]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(EVICTED_DEK_DIGEST_DOMAIN);
+    hasher.update(&(tenant_id.len() as u32).to_le_bytes());
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(&(key_id.len() as u32).to_le_bytes());
+    hasher.update(key_id.as_bytes());
+    hasher.update(dek);
+    *hasher.finalize().as_bytes()
+}
+
 /// Zeroizing, `Debug`-redacted tenant DEK table implementing `IO07`'s
 /// [`VolumeKeyTable`] trait.
 ///
 /// Stores unwrapped per-tenant DEKs alongside explicit `volume_id -> tenant_id`
-/// bindings and an in-memory per-tenant retired `key_id` set. Rollback
-/// rejection covers only previously-held `key_id`s retired in memory and is
-/// lost on restart (a never-installed old envelope would still be accepted by
-/// [`KmsSession::rotate_into_table`]). Calling [`Self::halt_and_zeroize`] (or
-/// dropping the table) wipes every stored DEK and latches a permanent halted
-/// state refusing all future lookups and mutations.
+/// bindings, non-secret evicted-key digests (retaining zero plaintext DEK
+/// material on eviction), and an in-memory per-tenant retired `key_id` set.
+/// Rollback rejection covers only previously-held `key_id`s tracked or retired
+/// in memory and is lost on restart (a never-installed old envelope would still
+/// be accepted by [`KmsSession::rotate_into_table`]). Calling
+/// [`Self::halt_and_zeroize`] (or dropping the table) wipes every stored DEK
+/// and latches a permanent halted state refusing all future lookups and
+/// mutations.
 pub struct TenantDekTable {
     tenant_deks: BTreeMap<String, StoredTenantDek>,
+    evicted_records: BTreeMap<String, EvictedDekRecord>,
     retired_key_ids: BTreeMap<String, BTreeSet<String>>,
     volume_tenants: BTreeMap<u64, String>,
     halted: bool,
@@ -216,6 +238,7 @@ impl TenantDekTable {
     pub const fn new() -> Self {
         Self {
             tenant_deks: BTreeMap::new(),
+            evicted_records: BTreeMap::new(),
             retired_key_ids: BTreeMap::new(),
             volume_tenants: BTreeMap::new(),
             halted: false,
@@ -282,38 +305,54 @@ impl TenantDekTable {
     }
 
     /// Zeroizes and evicts the cached DEK for `tenant_id` **without** retiring
-    /// its `key_id`, so a fresh valid KMS release with the tenant's current
-    /// `key_id` can reinstall it later.
+    /// its `key_id`, retaining only a non-secret domain-separated BLAKE3 digest
+    /// (`EvictedDekRecord`) so a fresh valid KMS release with the tenant's
+    /// current `(key_id, bytes)` can re-populate the cache while conflicts or
+    /// unrotated `key_id` changes are still rejected.
     ///
     /// Use this for `CK11` cache eviction / idle tenant unload. For permanent
     /// key destruction / crypto-shredding, use [`Self::remove_tenant_dek`].
     ///
-    /// Returns `true` if a DEK was present and zeroized.
+    /// Returns `true` if a live DEK was present and zeroized.
     pub fn evict_tenant_dek(&mut self, tenant_id: &str) -> bool {
         if let Some(mut entry) = self.tenant_deks.remove(tenant_id) {
+            let key_id = entry.key_id.clone();
+            let dek_digest = evicted_dek_digest(tenant_id, &key_id, entry.dek.as_bytes());
             entry.zeroize();
+            self.evicted_records.insert(
+                tenant_id.to_string(),
+                EvictedDekRecord { key_id, dek_digest },
+            );
             true
         } else {
             false
         }
     }
 
-    /// Zeroizes and destroys the DEK for `tenant_id`, retiring its `key_id` in
-    /// memory so this process rejects reinstalling that `key_id` until restart.
+    /// Zeroizes and destroys the DEK for `tenant_id` (checking both live and
+    /// evicted entries), retiring its `key_id` in memory so this process
+    /// rejects reinstalling that `key_id` until restart.
     ///
     /// Use this for `CK11` key destruction / crypto-shredding. For cache
     /// eviction where the tenant may return with its current key, use
     /// [`Self::evict_tenant_dek`] instead.
     ///
-    /// Returns `true` if a DEK was present and zeroized.
+    /// Returns `true` if a live or evicted record was present and retired.
     pub fn remove_tenant_dek(&mut self, tenant_id: &str) -> bool {
         if let Some(mut entry) = self.tenant_deks.remove(tenant_id) {
             let retired_key = entry.key_id.clone();
             entry.zeroize();
+            self.evicted_records.remove(tenant_id);
             self.retired_key_ids
                 .entry(tenant_id.to_string())
                 .or_default()
                 .insert(retired_key);
+            true
+        } else if let Some(evicted) = self.evicted_records.remove(tenant_id) {
+            self.retired_key_ids
+                .entry(tenant_id.to_string())
+                .or_default()
+                .insert(evicted.key_id);
             true
         } else {
             false
@@ -369,6 +408,17 @@ impl TenantDekTable {
             if !allow_rotation {
                 return Err(KmsClientError::DekRotationRequired);
             }
+        } else if let Some(evicted) = self.evicted_records.get(tenant_id) {
+            if evicted.key_id == key_id {
+                let candidate_digest = evicted_dek_digest(tenant_id, key_id, dek.as_bytes());
+                if ct_eq(&evicted.dek_digest, &candidate_digest) {
+                    return Ok(());
+                }
+                return Err(KmsClientError::DekKeyConflict);
+            }
+            if !allow_rotation {
+                return Err(KmsClientError::DekRotationRequired);
+            }
         }
         Ok(())
     }
@@ -385,6 +435,14 @@ impl TenantDekTable {
             if existing.key_id == key_id {
                 // Identical (key_id, bytes) already validated: idempotent no-op.
                 return Ok(());
+            }
+        }
+        if let Some(evicted) = self.evicted_records.remove(tenant_id) {
+            if evicted.key_id != key_id {
+                self.retired_key_ids
+                    .entry(tenant_id.to_string())
+                    .or_default()
+                    .insert(evicted.key_id);
             }
         }
         if let Some(mut old) = self.tenant_deks.insert(
@@ -436,6 +494,7 @@ impl VolumeKeyTable for TenantDekTable {
             entry.zeroize();
         }
         self.tenant_deks.clear();
+        self.evicted_records.clear();
         self.retired_key_ids.clear();
         self.volume_tenants.clear();
     }
@@ -457,6 +516,7 @@ impl fmt::Debug for TenantDekTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantDekTable")
             .field("tenant_count", &self.tenant_deks.len())
+            .field("evicted_count", &self.evicted_records.len())
             .field("retired_tenant_count", &self.retired_key_ids.len())
             .field("volume_binding_count", &self.volume_tenants.len())
             .field("halted", &self.halted)
@@ -654,11 +714,18 @@ impl KmsSession<'_> {
     /// the returned RFC 9180 HPKE [`HpkeDekEnvelope`]s, and installs them into
     /// `table`.
     ///
-    /// - Reinstalling the exact same `(tenant_id, key_id, bytes)` is idempotent.
-    /// - Same `key_id` with different bytes fails with [`KmsClientError::DekKeyConflict`].
-    /// - A different `key_id` fails with [`KmsClientError::DekRotationRequired`]
-    ///   (use [`Self::rotate_into_table`] or [`TenantDekTable::remove_tenant_dek`]).
-    /// - A retired `key_id` fails with [`KmsClientError::DekRollbackRejected`].
+    /// - Reinstalling the exact same `(tenant_id, key_id, bytes)` is idempotent;
+    ///   if that key was evicted via [`TenantDekTable::evict_tenant_dek`],
+    ///   matching `(key_id, bytes)` against its non-secret digest re-populates
+    ///   the live cache and clears the evicted record.
+    /// - Same `key_id` with different bytes (live or evicted) fails with
+    ///   [`KmsClientError::DekKeyConflict`].
+    /// - A different `key_id` (against a live or evicted entry) fails with
+    ///   [`KmsClientError::DekRotationRequired`] (use
+    ///   [`Self::rotate_into_table`] to rotate and retire the old `key_id`, or
+    ///   [`TenantDekTable::remove_tenant_dek`] to destroy it).
+    /// - A `key_id` retired in memory fails with
+    ///   [`KmsClientError::DekRollbackRejected`].
     pub fn unwrap_into_table(
         &mut self,
         envelopes: &[HpkeDekEnvelope],
