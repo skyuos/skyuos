@@ -222,13 +222,13 @@ const fn normalized_block_size(size: usize) -> Option<usize> {
     } else {
         size
     };
-    round_up(clamped, MIN_BLOCK_ALIGN)
+    round_up(clamped, MIN_BLOCK_SIZE)
 }
 
 #[inline]
 const fn normalized_align(align: usize) -> usize {
-    if align < MIN_BLOCK_ALIGN {
-        MIN_BLOCK_ALIGN
+    if align < MIN_BLOCK_SIZE {
+        MIN_BLOCK_SIZE
     } else {
         align
     }
@@ -542,23 +542,38 @@ mod tests {
     }
 
     #[test]
-    fn small_tail_slack_never_corrupts_free_list_or_allocated_bytes() {
-        // Test the exact case where `blk_size - needed < MIN_BLOCK_SIZE` (8 bytes on 64-bit).
+    fn sub_block_alignment_rounds_cleanly_without_leaking_slack() {
+        // Rounding both size and align to MIN_BLOCK_SIZE (16) ensures (24, 8)
+        // allocations round to 32 bytes with zero permanent 8-byte slack.
         let heap = BumpFreeListAllocator::<4096>::new();
         let l32 = Layout::from_size_align(32, 8).unwrap();
         let l24 = Layout::from_size_align(24, 8).unwrap();
         unsafe {
             let p = heap.alloc(l32);
             assert!(!p.is_null());
+            assert_eq!((p as usize) % MIN_BLOCK_SIZE, 0);
             heap.dealloc(p, l32);
             assert_eq!(heap.free_list_len(), Some(1));
 
             let q = heap.alloc(l24);
             assert_eq!(q, p);
             assert_eq!(heap.free_list_len(), Some(0));
-            // 32 - 24 = 8 bytes (< MIN_BLOCK_SIZE = 16) folded into allocated_bytes.
             assert_eq!(heap.allocated_bytes(), Some(32));
             heap.dealloc(q, l24);
+            assert_eq!(heap.allocated_bytes(), Some(0));
+            assert_eq!(heap.free_list_len(), Some(1));
+
+            // Repeated (24, 8) pair allocates contiguously, frees, and coalesces completely.
+            let r1 = heap.alloc(l24);
+            let r2 = heap.alloc(l24);
+            assert_eq!(r1, p);
+            assert_eq!(r2, r1.add(32));
+            assert_eq!(heap.allocated_bytes(), Some(64));
+            assert_eq!(heap.bump_cursor(), Some(64));
+            heap.dealloc(r1, l24);
+            heap.dealloc(r2, l24);
+            assert_eq!(heap.allocated_bytes(), Some(0));
+            assert_eq!(heap.free_list_len(), Some(1));
         }
     }
 

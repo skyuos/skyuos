@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -25,7 +26,8 @@ use virtio_guest::{
 
 use crate::console::{
     init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
-    sys_read_stdin, sys_write_stdio, sys_writev_stdio, ConsoleRingWriter,
+    sys_read_stdin, sys_write_stdio, sys_writev_stdio, ConsoleRingWriter, IoVec, IOVEC_SIZE,
+    UIO_MAXIOV,
 };
 use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
 use crate::errno::Errno;
@@ -61,7 +63,7 @@ use crate::page_fault::{resolve_page_fault, PageFaultOutcome};
 use crate::pipe::PipeTable;
 use crate::process::{
     copy_clone_args_from_user, init_pid, AddrSpaceId, CloneArgs, Credentials, ExitOutcome,
-    ExitStatus, FdTableId, NoopOfdRefHook, OfdRefHook, ProcessTable, CLONE_VM, SIGSEGV,
+    ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_VM, SIGSEGV,
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::scheduler::{
@@ -88,7 +90,9 @@ use crate::syscall::{
     SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
-use crate::user_copy::{copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked};
+use crate::user_copy::{
+    copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
+};
 use crate::vm_mappings::MmapFlags;
 use crate::wait_queue::{PollEvents, WaitQueueId, WatcherId};
 
@@ -471,6 +475,15 @@ impl Default for AgentKernelConfig {
 /// Owns disjoint `frame: F` (user address space + console/control DMA) and
 /// `fs: SnapFs<B>` (`virtio-blk` DMA + doorbell transport) with zero `RefCell`
 /// aliasing and zero `unsafe`.
+#[derive(Clone, Copy, Debug)]
+struct PendingEpollWait {
+    epfd: i32,
+    events_va: u64,
+    maxevents: i32,
+    sigmask: Option<u64>,
+    deadline_ns: Option<u64>,
+}
+
 pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = UnseededEntropy> {
     frame: F,
     fs: SnapFs<B>,
@@ -490,6 +503,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     entropy: E,
     console: ConsoleRingWriter,
     init_cmdline: ParsedCmdline,
+    pending_epoll: BTreeMap<TaskId, PendingEpollWait>,
     read_only: bool,
     max_steps: usize,
     init_exit_code: Option<i32>,
@@ -618,6 +632,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             entropy,
             console,
             init_cmdline: cmdline,
+            pending_epoll: BTreeMap::new(),
             read_only: config.read_only,
             max_steps: config.max_steps,
             init_exit_code: None,
@@ -705,12 +720,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             };
 
-            let parent_tgid = self.procs.process(tid).map(|r| r.ppid);
+            let (parent_tgid, group_tgid) = match self.procs.process(tid) {
+                Some(r) => (Some(r.ppid), r.task.tgid),
+                None => (None, tid),
+            };
             if let Some(delivery) = self.try_deliver_pending_signal(tid) {
                 match delivery {
                     SignalDelivery::Terminated { exit_outcome, .. }
                     | SignalDelivery::Faulted { exit_outcome, .. } => {
-                        self.handle_exit_outcome(exit_outcome, parent_tgid);
+                        self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
                         steps += 1;
                         continue;
                     }
@@ -723,9 +741,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
             let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
                 let _ = self.sched.remove_task(tid);
+                self.pending_epoll.remove(&tid);
                 steps += 1;
                 continue;
             };
+
+            if self.pending_epoll.contains_key(&tid) && task.state == TaskState::Blocked {
+                // Scheduler selected this task because its epoll wait queue or timer woke it.
+                task.state = TaskState::Runnable;
+                if let Some(rec) = self.procs.process_mut(tid) {
+                    rec.task.state = TaskState::Runnable;
+                }
+            }
 
             if !task.is_runnable() {
                 let _ = self.sched.block_current();
@@ -733,8 +760,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 continue;
             }
 
-            let step_outcome = self.step_task(&mut task)?;
+            // Complete any pending blocked epoll_wait before re-entering user mode
+            // so ready epoll_events are copied to `events_va` and `rax = n` (never spurious 0).
+            if let Some(wait) = self.pending_epoll.remove(&tid) {
+                match self.resume_pending_epoll(&mut task, wait) {
+                    Ok(Some(ret)) => {
+                        task.regs.rax = ret;
+                        if let Some(rec) = self.procs.process_mut(tid) {
+                            rec.task = task.clone();
+                        }
+                        if let Some(st) = self.sched.task_mut(tid) {
+                            *st = task.clone();
+                        }
+                    }
+                    Ok(None) => {
+                        // Still waiting; task was re-blocked with remaining timeout.
+                        if let Some(rec) = self.procs.process_mut(tid) {
+                            rec.task.state = TaskState::Blocked;
+                        }
+                        steps += 1;
+                        continue;
+                    }
+                    Err(errno) => {
+                        task.regs.rax = errno.to_linux_ret();
+                        if let Some(rec) = self.procs.process_mut(tid) {
+                            rec.task = task.clone();
+                        }
+                        if let Some(st) = self.sched.task_mut(tid) {
+                            *st = task.clone();
+                        }
+                    }
+                }
+            }
+
+            let (step_outcome, rt_sigreturn_exit) = self.step_task(&mut task)?;
             steps += 1;
+
+            if let Some((exit_outcome, exit_ppid, exit_tgid)) = rt_sigreturn_exit {
+                self.handle_exit_outcome(exit_outcome, exit_ppid, exit_tgid);
+                continue;
+            }
 
             let proc_blocked = self
                 .procs
@@ -798,6 +863,114 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         Ok(code)
     }
 
+    fn resume_pending_epoll(
+        &mut self,
+        task: &mut Task,
+        wait: PendingEpollWait,
+    ) -> Result<Option<u64>, Errno> {
+        let tid = task.tid;
+        let asid = task.asid();
+        let fd_id = self.procs.process(tid).ok_or(Errno::ESRCH)?.fd_table;
+        let now_ns = self.frame.monotonic_ns();
+        let timed_out = wait.deadline_ns.is_some_and(|d| now_ns >= d);
+        let cap = (wait.maxevents as usize).min(crate::epoll::MAX_EPOLL_EVENTS as usize);
+        let mut ev_buf = vec![EpollEvent::new(0, 0); cap];
+        let outcome = {
+            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+            let mut src = CombinedEpollSource {
+                pipes: &mut self.pipes,
+                eventfds: &mut self.eventfds,
+            };
+            self.epolls.epoll_pwait(
+                &mut self.frame,
+                fds,
+                &mut self.sched,
+                wait.epfd,
+                &mut ev_buf,
+                wait.maxevents,
+                0,
+                wait.sigmask,
+                &mut src,
+            )?
+        };
+        match outcome {
+            EpollWaitOutcome::Ready(n) if n > 0 || timed_out => {
+                if n > 0 {
+                    let mut raw = Vec::with_capacity(n * EPOLL_EVENT_SIZE);
+                    for ev in &ev_buf[..n] {
+                        raw.extend_from_slice(&ev.to_le_bytes());
+                    }
+                    copy_to_user_chunked(&mut self.frame, asid, wait.events_va, &raw, |_, _| {
+                        Ok(())
+                    })?;
+                }
+                Ok(Some(n as u64))
+            }
+            EpollWaitOutcome::Ready(_)
+            | EpollWaitOutcome::Blocked
+            | EpollWaitOutcome::BlockedUntil { .. } => {
+                let remaining_ms = match wait.deadline_ns {
+                    None => -1,
+                    Some(d) => {
+                        let rem_ns = d.saturating_sub(now_ns);
+                        let ms = rem_ns.div_ceil(1_000_000);
+                        ms.clamp(1, i32::MAX as u64) as i32
+                    }
+                };
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let mut src = CombinedEpollSource {
+                    pipes: &mut self.pipes,
+                    eventfds: &mut self.eventfds,
+                };
+                let reblock = self.epolls.epoll_pwait(
+                    &mut self.frame,
+                    fds,
+                    &mut self.sched,
+                    wait.epfd,
+                    &mut ev_buf,
+                    wait.maxevents,
+                    remaining_ms,
+                    wait.sigmask,
+                    &mut src,
+                )?;
+                match reblock {
+                    EpollWaitOutcome::Ready(n) => {
+                        if n > 0 {
+                            let mut raw = Vec::with_capacity(n * EPOLL_EVENT_SIZE);
+                            for ev in &ev_buf[..n] {
+                                raw.extend_from_slice(&ev.to_le_bytes());
+                            }
+                            copy_to_user_chunked(
+                                &mut self.frame,
+                                asid,
+                                wait.events_va,
+                                &raw,
+                                |_, _| Ok(()),
+                            )?;
+                        }
+                        Ok(Some(n as u64))
+                    }
+                    EpollWaitOutcome::Blocked => {
+                        self.pending_epoll.insert(tid, wait);
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                    EpollWaitOutcome::BlockedUntil { deadline_ns } => {
+                        self.pending_epoll.insert(
+                            tid,
+                            PendingEpollWait {
+                                deadline_ns: Some(deadline_ns),
+                                ..wait
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
     fn publish_init_exit_once(&mut self, status: i32) {
         let masked = mask_exit_status(status);
         if self.init_exit_code.is_none() {
@@ -813,9 +986,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     fn handle_task_exit(&mut self, tid: TaskId, code: i32, is_group: bool) {
         let masked = mask_exit_status(code);
-        let (is_init, parent_tgid) = match self.procs.process(tid) {
-            Some(r) => (r.task.tgid == init_pid(), Some(r.ppid)),
-            None => (false, None),
+        let (is_init, parent_tgid, group_tgid) = match self.procs.process(tid) {
+            Some(r) => (r.task.tgid == init_pid(), Some(r.ppid), r.task.tgid),
+            None => (false, None, tid),
         };
 
         if is_init
@@ -854,29 +1027,30 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             )
         };
         if let Ok(outcome) = exit_outcome {
-            self.handle_exit_outcome(outcome, parent_tgid);
+            self.handle_exit_outcome(outcome, parent_tgid, group_tgid);
         } else {
             let _ = self.sched.remove_task(tid);
+            self.pending_epoll.remove(&tid);
         }
     }
 
-    fn handle_exit_outcome(&mut self, outcome: ExitOutcome, parent_tgid: Option<TaskId>) {
+    fn handle_exit_outcome(
+        &mut self,
+        outcome: ExitOutcome,
+        parent_tgid: Option<TaskId>,
+        group_tgid: TaskId,
+    ) {
         let init_tid = init_pid();
-        let mut init_exited = false;
         for exited_tid in &outcome.terminated_tids {
-            if *exited_tid == init_tid && outcome.group_became_zombie {
-                init_exited = true;
-            }
             let _ = self.sched.remove_task(*exited_tid);
+            self.pending_epoll.remove(exited_tid);
             self.rseqs.remove_task(*exited_tid);
             self.signals.release_task(*exited_tid);
         }
         if outcome.group_became_zombie {
-            if let Some(first) = outcome.terminated_tids.first().copied() {
-                self.misc.remove_thread_group(first);
-                self.signals.release_group(first);
-            }
-            if init_exited {
+            self.misc.remove_thread_group(group_tgid);
+            self.signals.release_group(group_tgid);
+            if group_tgid == init_tid {
                 let code = match outcome.status {
                     ExitStatus::Exited(c) => c,
                     ExitStatus::Signaled { sig, .. } => 128 + (sig as i32),
@@ -903,8 +1077,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     }
 
     fn terminate_task_by_signal(&mut self, tid: TaskId, sig: u32) {
-        let parent_tgid = self.procs.process(tid).map(|r| r.ppid);
-        let mut hook = NoopOfdRefHook;
+        let (parent_tgid, group_tgid) = match self.procs.process(tid) {
+            Some(r) => (Some(r.ppid), r.task.tgid),
+            None => (None, tid),
+        };
+        let mut hook = KernelOfdHook {
+            fs_ctx: &mut self.fs_ctx,
+            pseudo_fs: &mut self.pseudo_fs,
+            pipes: &mut self.pipes,
+            eventfds: &mut self.eventfds,
+            epolls: &mut self.epolls,
+            sched: &mut self.sched,
+        };
         let outcome = self.procs.terminate_by_signal(
             self.frame.user_space_mut(),
             &mut self.frame_alloc,
@@ -914,21 +1098,26 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &mut hook,
         );
         if let Ok(exit_outcome) = outcome {
-            self.handle_exit_outcome(exit_outcome, parent_tgid);
+            self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid);
         } else {
-            let is_init = self
-                .procs
-                .process(tid)
-                .is_some_and(|r| r.task.tgid == init_pid());
+            let is_init = group_tgid == init_pid();
             if is_init {
                 self.publish_init_exit_once(128 + (sig as i32));
             }
             let _ = self.sched.remove_task(tid);
+            self.pending_epoll.remove(&tid);
         }
     }
 
     fn try_deliver_pending_signal(&mut self, tid: TaskId) -> Option<SignalDelivery> {
-        let mut hook = NoopOfdRefHook;
+        let mut hook = KernelOfdHook {
+            fs_ctx: &mut self.fs_ctx,
+            pseudo_fs: &mut self.pseudo_fs,
+            pipes: &mut self.pipes,
+            eventfds: &mut self.eventfds,
+            epolls: &mut self.epolls,
+            sched: &mut self.sched,
+        };
         deliver_pending_signal(
             &mut self.frame,
             &mut self.procs,
@@ -940,9 +1129,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         .ok()
     }
 
-    fn step_task(&mut self, task: &mut Task) -> Result<StepOutcome, AgentKernelError> {
+    #[allow(clippy::type_complexity)]
+    fn step_task(
+        &mut self,
+        task: &mut Task,
+    ) -> Result<(StepOutcome, Option<(ExitOutcome, Option<TaskId>, TaskId)>), AgentKernelError>
+    {
         let captured_fault: Cell<Option<(u64, u64)>> = Cell::new(None);
         let captured_events: Cell<Option<EventMask>> = Cell::new(None);
+        let mut pending_exit: Option<(ExitOutcome, Option<TaskId>, TaskId)> = None;
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -964,6 +1159,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     entropy: &mut self.entropy,
                     console: &self.console,
                     init_cmdline: &self.init_cmdline.path,
+                    pending_epoll: &mut self.pending_epoll,
+                    pending_exit: &mut pending_exit,
                     read_only: self.read_only,
                     init_exit_published: &mut self.init_exit_published,
                 },
@@ -974,6 +1171,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .step_once(&mut self.frame, task)
                 .map_err(AgentKernelError::Frame)?
         };
+
+        if pending_exit.is_some() {
+            return Ok((raw_outcome, pending_exit));
+        }
 
         if let Some((fault_addr, error_code)) = captured_fault.get() {
             let res = resolve_fault_with_state(
@@ -987,30 +1188,39 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 error_code,
             );
             match res {
-                Ok(()) => Ok(StepOutcome::PageFaultHandled {
-                    fault_addr,
-                    error_code,
-                }),
+                Ok(()) => Ok((
+                    StepOutcome::PageFaultHandled {
+                        fault_addr,
+                        error_code,
+                    },
+                    None,
+                )),
                 Err(errno) => {
                     task.state = TaskState::Faulted {
                         fault_addr,
                         error_code,
                     };
-                    Ok(StepOutcome::PageFaultFatal {
-                        fault_addr,
-                        error_code,
-                        errno,
-                    })
+                    Ok((
+                        StepOutcome::PageFaultFatal {
+                            fault_addr,
+                            error_code,
+                            errno,
+                        },
+                        None,
+                    ))
                 }
             }
         } else if let Some(events) = captured_events.get() {
             let disposition = self.sched.handle_events(&mut self.frame, task, events);
-            Ok(StepOutcome::EventsHandled {
-                events,
-                disposition,
-            })
+            Ok((
+                StepOutcome::EventsHandled {
+                    events,
+                    disposition,
+                },
+                None,
+            ))
         } else {
-            Ok(raw_outcome)
+            Ok((raw_outcome, None))
         }
     }
 }
@@ -1216,7 +1426,10 @@ impl OfdRefHook for KernelOfdHook<'_> {
     fn release_ofd(&mut self, ofd: &OpenFileDesc) {
         match ofd.kind {
             OfdKind::Pipe(_) => {
-                let _ = self.pipes.release_ofd(ofd, self.sched);
+                let _ = self
+                    .pipes
+                    .release_ofd_with_hook(ofd, self.sched, self.epolls);
+                let _ = self.epolls.flush_wakeups(self.sched);
             }
             OfdKind::EventFd(_) => {
                 let _ = self.eventfds.release_ofd(ofd);
@@ -1309,11 +1522,143 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
     init_cmdline: &'a [u8],
+    pending_epoll: &'a mut BTreeMap<TaskId, PendingEpollWait>,
+    pending_exit: &'a mut Option<(ExitOutcome, Option<TaskId>, TaskId)>,
     read_only: bool,
     init_exit_published: &'a mut bool,
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
+    /// Checks every page of `[user_va, user_va + len)` is mapped with `ProtFlags::WRITE`
+    /// inside `as_id`'s VMAs before consuming non-seekable IPC bytes/counters.
+    fn validate_writable_vmas(
+        &self,
+        as_id: AddrSpaceId,
+        user_va: u64,
+        len: usize,
+    ) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        validate_user_range(user_va, len)?;
+        let (_, vmas, _) = self.procs.addr_space(as_id).ok_or(Errno::EFAULT)?;
+        let last_byte = user_va + (len as u64 - 1);
+        let mut page_va = user_va & !(PAGE_SIZE - 1);
+        let last_page = last_byte & !(PAGE_SIZE - 1);
+        while page_va <= last_page {
+            let (prot, _, _) = vmas.page_slot(page_va).ok_or(Errno::EFAULT)?;
+            if !prot.contains(ProtFlags::WRITE) {
+                return Err(Errno::EFAULT);
+            }
+            match page_va.checked_add(PAGE_SIZE) {
+                Some(next) => page_va = next,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads and validates a user `struct iovec[iovcnt]` array.
+    fn read_iovecs<F: VerifiedFrame>(
+        frame: &mut F,
+        asid: u16,
+        iov_va: u64,
+        iovcnt: i32,
+    ) -> Result<Vec<IoVec>, Errno> {
+        if iovcnt < 0 || iovcnt > UIO_MAXIOV as i32 {
+            return Err(Errno::EINVAL);
+        }
+        let count = iovcnt as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let total_bytes = count.checked_mul(IOVEC_SIZE).ok_or(Errno::EINVAL)?;
+        let mut raw = vec![0u8; total_bytes];
+        copy_from_user_chunked(frame, asid, iov_va, &mut raw, |_, _| Ok(()))?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<IOVEC_SIZE>().0 {
+            let base = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let len = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            out.push(IoVec {
+                iov_base: base,
+                iov_len: len,
+            });
+        }
+        Ok(out)
+    }
+
+    fn release_ofd(&mut self, ofd: &OpenFileDesc) {
+        let mut hook = KernelOfdHook {
+            fs_ctx: self.fs_ctx,
+            pseudo_fs: self.pseudo_fs,
+            pipes: self.pipes,
+            eventfds: self.eventfds,
+            epolls: self.epolls,
+            sched: self.sched,
+        };
+        hook.release_ofd(ofd);
+    }
+
+    fn pipe_read_wake(
+        &mut self,
+        fd_id: FdTableId,
+        fd: i32,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let (got, _) = {
+            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+            self.pipes
+                .read_fd_and_wake_with_hook(fds, fd, dst, self.sched, self.epolls)?
+        };
+        let _ = self.epolls.flush_wakeups(self.sched);
+        Ok(got)
+    }
+
+    fn pipe_write_wake(&mut self, fd_id: FdTableId, fd: i32, src: &[u8]) -> Result<usize, Errno> {
+        let (written, _) = {
+            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+            self.pipes
+                .write_fd_and_wake_with_hook(fds, fd, src, self.sched, self.epolls)
+                .map_err(|e| e.errno)?
+        };
+        let _ = self.epolls.flush_wakeups(self.sched);
+        Ok(written)
+    }
+
+    fn eventfd_read_wake(
+        &mut self,
+        fd_id: FdTableId,
+        fd: i32,
+        dst: &mut [u8; 8],
+    ) -> Result<usize, Errno> {
+        let (got, _) = {
+            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+            self.eventfds
+                .read_fd_and_wake_with_hook(fds, fd, dst, self.sched, self.epolls)?
+        };
+        let _ = self.epolls.flush_wakeups(self.sched);
+        Ok(got)
+    }
+
+    fn eventfd_write_wake(
+        &mut self,
+        fd_id: FdTableId,
+        fd: i32,
+        src: &[u8; 8],
+    ) -> Result<usize, Errno> {
+        let (written, _) = {
+            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+            self.eventfds
+                .write_fd_and_wake_with_hook(fds, fd, src, self.sched, self.epolls)?
+        };
+        let _ = self.epolls.flush_wakeups(self.sched);
+        Ok(written)
+    }
     fn check_rw(&self) -> Result<(), Errno> {
         if self.read_only {
             Err(Errno::EROFS)
@@ -1354,7 +1699,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let _ = sys_close_file(fds, self.fs_ctx, fd)?;
             }
             OfdKind::Pipe(_) => {
-                let _ = self.pipes.close_fd(fds, fd, self.sched)?;
+                let _ = self
+                    .pipes
+                    .close_fd_with_hook(fds, fd, self.sched, self.epolls)?;
+                let _ = self.epolls.flush_wakeups(self.sched);
             }
             OfdKind::EventFd(_) => {
                 let _ = self.eventfds.close_fd(fds, fd)?;
@@ -1452,19 +1800,33 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
         args: &SyscallArgs,
     ) -> Result<SyscallOutcome, Errno> {
         let tid = task.tid;
-        let rec = self.procs.process(tid).ok_or(Errno::ESRCH)?;
-        let as_id = rec.addr_space;
-        let fd_id = rec.fd_table;
-        let sighand_id = rec.sighand;
-        let creds = rec.creds;
-        let ppid = rec.ppid;
+        // Sync live register frame and task pointers into ProcessTable before any
+        // ProcessTable-backed syscall (`fork`, `clone`, `clone3`, `rt_sigreturn`, etc.).
+        let (as_id, fd_id, sighand_id, creds, ppid) = {
+            let rec = self.procs.process_mut(tid).ok_or(Errno::ESRCH)?;
+            rec.task.regs = task.regs;
+            rec.task.clear_child_tid = task.clear_child_tid;
+            rec.task.robust_list_head = task.robust_list_head;
+            (
+                rec.addr_space,
+                rec.fd_table,
+                rec.sighand,
+                rec.creds,
+                rec.ppid,
+            )
+        };
         let asid = task.asid();
 
         match args.nr {
             // --- Exit / Process termination ---
             SYS_EXIT => {
                 let status = args.args[0] as i32;
-                if task.tgid == init_pid() && !*self.init_exit_published {
+                let last_init_thread = task.tgid == init_pid()
+                    && self
+                        .procs
+                        .thread_group(init_pid())
+                        .is_none_or(|g| g.threads.len() <= 1);
+                if last_init_thread && !*self.init_exit_published {
                     let outcome =
                         sys_exit_init(frame, task, self.console, status).map_err(Errno::from)?;
                     *self.init_exit_published = true;
@@ -1505,12 +1867,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         sys_read_file(frame, task, fds, self.fs, fd, buf_va, len)?
                     }
                     OfdKind::Pipe(_) => {
-                        let mut kbuf = vec![0u8; len.min(64 * 1024)];
-                        let (got, _) = {
-                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            self.pipes
-                                .read_fd_and_wake(fds, fd, &mut kbuf, self.sched)?
-                        };
+                        let chunk = len.min(64 * 1024);
+                        self.validate_writable_vmas(as_id, buf_va, chunk)?;
+                        let mut kbuf = vec![0u8; chunk];
+                        let got = self.pipe_read_wake(fd_id, fd, &mut kbuf)?;
                         copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| Ok(()))?;
                         got as u64
                     }
@@ -1518,12 +1878,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         if len < 8 {
                             return Err(Errno::EINVAL);
                         }
+                        self.validate_writable_vmas(as_id, buf_va, 8)?;
                         let mut kbuf = [0u8; 8];
-                        let (got, _) = {
-                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            self.eventfds
-                                .read_fd_and_wake(fds, fd, &mut kbuf, self.sched)?
-                        };
+                        let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
                         copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| Ok(()))?;
                         got as u64
                     }
@@ -1605,12 +1962,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let chunk = len.min(64 * 1024);
                         let mut kbuf = vec![0u8; chunk];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let (written, _) = self
-                            .pipes
-                            .write_fd_and_wake(fds, fd, &kbuf, self.sched)
-                            .map_err(|e| e.errno)?;
-                        written as u64
+                        self.pipe_write_wake(fd_id, fd, &kbuf)? as u64
                     }
                     OfdKind::EventFd(_) => {
                         if len < 8 {
@@ -1618,11 +1970,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                         let mut kbuf = [0u8; 8];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let (written, _) = self
-                            .eventfds
-                            .write_fd_and_wake(fds, fd, &kbuf, self.sched)?;
-                        written as u64
+                        self.eventfd_write_wake(fd_id, fd, &kbuf)? as u64
                     }
                     OfdKind::Custom(_) => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -1637,20 +1985,164 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_READV => {
                 let fd = args.args[0] as i32;
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_readv_file(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    fd,
-                    args.args[1],
-                    args.args[2] as i32,
-                )?;
+                let iov_va = args.args[1];
+                let iovcnt = args.args[2] as i32;
+                let kind = self
+                    .procs
+                    .fd_table(fd_id)
+                    .ok_or(Errno::EBADF)?
+                    .0
+                    .get(fd)?
+                    .kind;
+                let n = match kind {
+                    OfdKind::Stdin => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            let _ = sys_read_stdin(fds, fd, iov.iov_base, l)?;
+                        }
+                        0
+                    }
+                    OfdKind::File(_) => {
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
+                    }
+                    OfdKind::Pipe(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            self.validate_writable_vmas(as_id, iov.iov_base, l)?;
+                        }
+                        let mut total = 0u64;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            if l == 0 {
+                                continue;
+                            }
+                            let chunk = l.min(64 * 1024);
+                            let mut kbuf = vec![0u8; chunk];
+                            let read_res = self.pipe_read_wake(fd_id, fd, &mut kbuf);
+                            match read_res {
+                                Ok(got) => {
+                                    if got == 0 {
+                                        break;
+                                    }
+                                    copy_to_user_chunked(
+                                        frame,
+                                        asid,
+                                        iov.iov_base,
+                                        &kbuf[..got],
+                                        |_, _| Ok(()),
+                                    )?;
+                                    total = total.saturating_add(got as u64);
+                                    if got < chunk {
+                                        break;
+                                    }
+                                }
+                                Err(Errno::EAGAIN) if total > 0 => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        total
+                    }
+                    OfdKind::EventFd(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let target = iovs.iter().find(|v| v.iov_len > 0).ok_or(Errno::EINVAL)?;
+                        if target.iov_len < 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.validate_writable_vmas(as_id, target.iov_base, 8)?;
+                        let mut kbuf = [0u8; 8];
+                        let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
+                        copy_to_user_chunked(
+                            frame,
+                            asid,
+                            target.iov_base,
+                            &kbuf[..got],
+                            |_, _| Ok(()),
+                        )?;
+                        got as u64
+                    }
+                    OfdKind::Custom(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let now = frame.monotonic_ns();
+                        let pgid = self
+                            .misc
+                            .effective_pgid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let sid = self
+                            .misc
+                            .effective_sid(self.procs, task.tgid)
+                            .unwrap_or(task.tgid);
+                        let thread_count = self
+                            .procs
+                            .thread_group(task.tgid)
+                            .map_or(1, |g| g.threads.len());
+                        let snap = ProcSnapshot {
+                            pid: task.tgid,
+                            ppid,
+                            pgid,
+                            sid,
+                            creds,
+                            thread_count,
+                            comm: b"init",
+                            cmdline: self.init_cmdline,
+                            environ: b"",
+                            exe_path: self.init_cmdline,
+                            vmas: None,
+                            fds: None,
+                            fd_targets: None,
+                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
+                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
+                            monotonic_ns: now,
+                            uts: self.misc.uts(),
+                            boot_id: self.misc.boot_id(),
+                        };
+                        let mut total = 0u64;
+                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            if l == 0 {
+                                continue;
+                            }
+                            let outcome = self
+                                .pseudo_fs
+                                .try_read_fd(
+                                    frame,
+                                    asid,
+                                    fds,
+                                    fd,
+                                    iov.iov_base,
+                                    l,
+                                    &snap,
+                                    self.entropy,
+                                )?
+                                .ok_or(Errno::EBADF)?;
+                            match outcome {
+                                EntropyIoOutcome::Copied(got) => {
+                                    total = total.saturating_add(got);
+                                    if got < l as u64 {
+                                        break;
+                                    }
+                                }
+                                EntropyIoOutcome::WouldBlock if total > 0 => break,
+                                EntropyIoOutcome::WouldBlock => return Err(Errno::EAGAIN),
+                            }
+                        }
+                        total
+                    }
+                    OfdKind::Dir(_) => return Err(Errno::EISDIR),
+                    OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
+                        return Err(Errno::EBADF)
+                    }
+                };
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_WRITEV => {
                 let fd = args.args[0] as i32;
+                let iov_va = args.args[1];
+                let iovcnt = args.args[2] as i32;
                 let kind = self
                     .procs
                     .fd_table(fd_id)
@@ -1661,32 +2153,78 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        sys_writev_stdio(
-                            frame,
-                            task,
-                            fds,
-                            self.console,
-                            fd,
-                            args.args[1],
-                            args.args[2] as i32,
-                        )?
+                        sys_writev_stdio(frame, task, fds, self.console, fd, iov_va, iovcnt)?
                     }
                     OfdKind::File(handle) => {
                         self.check_rw()?;
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let written = sys_writev_file(
-                            frame,
-                            task,
-                            fds,
-                            self.fs,
-                            fd,
-                            args.args[1],
-                            args.args[2] as i32,
-                        )?;
+                        let written =
+                            sys_writev_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?;
                         self.invalidate_file_cache_for_handle(frame, handle);
                         written
                     }
-                    _ => return Err(Errno::EBADF),
+                    OfdKind::Pipe(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let mut total = 0u64;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            if l == 0 {
+                                continue;
+                            }
+                            let chunk = l.min(64 * 1024);
+                            let mut kbuf = vec![0u8; chunk];
+                            copy_from_user_chunked(
+                                frame,
+                                asid,
+                                iov.iov_base,
+                                &mut kbuf,
+                                |_, _| Ok(()),
+                            )?;
+                            let write_res = self.pipe_write_wake(fd_id, fd, &kbuf);
+                            match write_res {
+                                Ok(written) => {
+                                    total = total.saturating_add(written as u64);
+                                    if written < chunk {
+                                        break;
+                                    }
+                                }
+                                Err(Errno::EAGAIN) if total > 0 => break,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        total
+                    }
+                    OfdKind::EventFd(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let target = iovs.iter().find(|v| v.iov_len > 0).ok_or(Errno::EINVAL)?;
+                        if target.iov_len < 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        let mut kbuf = [0u8; 8];
+                        copy_from_user_chunked(frame, asid, target.iov_base, &mut kbuf, |_, _| {
+                            Ok(())
+                        })?;
+                        self.eventfd_write_wake(fd_id, fd, &kbuf)? as u64
+                    }
+                    OfdKind::Custom(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let mut total = 0u64;
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        for iov in &iovs {
+                            let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            if l == 0 {
+                                continue;
+                            }
+                            let written = self
+                                .pseudo_fs
+                                .try_write_fd(fds, fd, iov.iov_base, l)?
+                                .ok_or(Errno::EBADF)?;
+                            total = total.saturating_add(written);
+                        }
+                        total
+                    }
+                    OfdKind::Dir(_) => return Err(Errno::EISDIR),
+                    OfdKind::Stdin | OfdKind::Epoll(_) => return Err(Errno::EBADF),
                 };
                 Ok(SyscallOutcome::Return(n))
             }
@@ -2077,18 +2615,28 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(fds.dup(args.args[0] as i32)? as u64))
             }
             SYS_DUP2 => {
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(
-                    fds.dup2(args.args[0] as i32, args.args[1] as i32)? as u64,
-                ))
+                let (new_fd, replaced) = {
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    fds.dup2_replacing(args.args[0] as i32, args.args[1] as i32)?
+                };
+                if let Some(ofd) = replaced {
+                    self.release_ofd(&ofd);
+                }
+                Ok(SyscallOutcome::Return(new_fd as u64))
             }
             SYS_DUP3 => {
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(fds.dup3(
-                    args.args[0] as i32,
-                    args.args[1] as i32,
-                    args.args[2] as u32,
-                )? as u64))
+                let (new_fd, replaced) = {
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    fds.dup3_replacing(
+                        args.args[0] as i32,
+                        args.args[1] as i32,
+                        args.args[2] as u32,
+                    )?
+                };
+                if let Some(ofd) = replaced {
+                    self.release_ofd(&ofd);
+                }
+                Ok(SyscallOutcome::Return(new_fd as u64))
             }
             SYS_FCNTL => {
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
@@ -2191,7 +2739,32 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                         Ok(SyscallOutcome::Return(n as u64))
                     }
-                    EpollWaitOutcome::Blocked | EpollWaitOutcome::BlockedUntil { .. } => {
+                    EpollWaitOutcome::Blocked => {
+                        self.pending_epoll.insert(
+                            tid,
+                            PendingEpollWait {
+                                epfd,
+                                events_va,
+                                maxevents,
+                                sigmask,
+                                deadline_ns: None,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                    EpollWaitOutcome::BlockedUntil { deadline_ns } => {
+                        self.pending_epoll.insert(
+                            tid,
+                            PendingEpollWait {
+                                epfd,
+                                events_va,
+                                maxevents,
+                                sigmask,
+                                deadline_ns: Some(deadline_ns),
+                            },
+                        );
+                        task.state = TaskState::Blocked;
                         Ok(SyscallOutcome::Yield(0))
                     }
                 }
@@ -2426,9 +2999,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     *vmas = old_vmas;
                 }
                 let res = res.map_err(|e| e.errno())?;
+                for closed_ofd in &res.cloexec_closed {
+                    self.release_ofd(closed_ofd);
+                }
                 self.signals.reset_on_exec(sighand_id);
                 self.rseqs.remove_task(tid);
-                Ok(SyscallOutcome::Return(res.image.entry_rip))
+                self.pending_epoll.remove(&tid);
+                Ok(SyscallOutcome::Return(0))
             }
             SYS_WAIT4 => self.procs.sys_wait4(
                 frame.user_space_mut(),
@@ -2543,9 +3120,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_RT_SIGRETURN => {
-                let mut hook = NoopOfdRefHook;
-                let _ =
-                    sys_rt_sigreturn_or_kill(frame, self.procs, tid, self.frame_alloc, &mut hook)?;
+                let group_tgid = task.tgid;
+                let mut hook = KernelOfdHook {
+                    fs_ctx: self.fs_ctx,
+                    pseudo_fs: self.pseudo_fs,
+                    pipes: self.pipes,
+                    eventfds: self.eventfds,
+                    epolls: self.epolls,
+                    sched: self.sched,
+                };
+                if let Some(exit_outcome) =
+                    sys_rt_sigreturn_or_kill(frame, self.procs, tid, self.frame_alloc, &mut hook)?
+                {
+                    *self.pending_exit = Some((exit_outcome, Some(ppid), group_tgid));
+                    return Ok(SyscallOutcome::Return(0));
+                }
                 if let Some(updated) = self.procs.process(tid) {
                     task.regs = updated.task.regs;
                     task.state = updated.task.state;
@@ -3908,5 +4497,547 @@ mod tests {
             ),
             Err(AgentKernelError::Entropy(EntropyError::WouldBlock))
         );
+    }
+
+    #[test]
+    fn fork_syncs_live_regs_and_bad_rt_sigreturn_terminates_init() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"s", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let parent_step = Arc::new(AtomicUsize::new(0));
+        let parent_step_cb = Arc::clone(&parent_step);
+        let child_saw_r12 = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let child_saw_r12_cb = Arc::clone(&child_saw_r12);
+
+        let child_ran = Arc::new(AtomicUsize::new(0));
+        let child_ran_cb = Arc::clone(&child_ran);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid != 1 {
+                    child_saw_r12_cb.store(regs.r12, Ordering::SeqCst);
+                    child_ran_cb.store(1, Ordering::SeqCst);
+                    return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+                }
+                match parent_step_cb.load(Ordering::SeqCst) {
+                    0 => {
+                        parent_step_cb.store(1, Ordering::SeqCst);
+                        // Mutate r12 live before fork; child must inherit this value.
+                        regs.r12 = 0xCAFE_BABE_1122_3344;
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                    }
+                    1 => {
+                        if child_ran_cb.load(Ordering::SeqCst) == 0 {
+                            syscall_exit(SYS_WAIT4, u64::MAX, 0, 0, 0, 0, regs)
+                        } else {
+                            parent_step_cb.store(2, Ordering::SeqCst);
+                            // Invalid rt_sigreturn frame must kill init with SIGSEGV (139).
+                            syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs)
+                        }
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(11),
+        )
+        .unwrap();
+        let exit_code = kernel.run().unwrap();
+        assert_eq!(child_saw_r12.load(Ordering::SeqCst), 0xCAFE_BABE_1122_3344);
+        assert_eq!(exit_code, 128 + SIGSEGV as i32);
+        let frame = kernel.into_frame();
+        assert_eq!(read_exit_status(&frame), (1, 128 + SIGSEGV as i32));
+    }
+
+    #[test]
+    fn execve_returns_zero_and_cloexec_and_dup2_release_pipe_ofds() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"e", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let scratch = TEST_SCRATCH_VA;
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+        let pipe2_r = Arc::new(AtomicUsize::new(0));
+        let pipe2_r_cb = Arc::clone(&pipe2_r);
+        let pipe2_w = Arc::new(AtomicUsize::new(0));
+        let pipe2_w_cb = Arc::clone(&pipe2_w);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    // Create pipe 1 (read end normal, write end will be dup'd with O_CLOEXEC onto fd 10).
+                    1 => syscall_exit(SYS_PIPE2, scratch + 64, 0, 0, 0, 0, regs),
+                    2 => {
+                        let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_DUP3, w, 10, 0x80000 /* O_CLOEXEC */, 0, 0, regs)
+                    }
+                    // Close original write end; only cloexec fd 10 keeps write end alive.
+                    3 => {
+                        let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_CLOSE, w, 0, 0, 0, 0, regs)
+                    }
+                    // Create pipe 2 and overwrite fd 11 (dup2) after dup3-ing pipe2 write end onto fd 11.
+                    4 => syscall_exit(SYS_PIPE2, scratch + 128, 0, 0, 0, 0, regs),
+                    5 => {
+                        let w2 = pipe2_w_cb.load(Ordering::SeqCst) as u64;
+                        // dup2(STDOUT_FD, w2) replaces pipe2's only write end with stdout -> pipe2 read end hits EOF!
+                        syscall_exit(SYS_DUP2, STDOUT_FD as u64, w2, 0, 0, 0, regs)
+                    }
+                    // Verify reading pipe2 read end returns EOF (0) because dup2 released evicted write OFD.
+                    6 => {
+                        let r2 = pipe2_r_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, r2, scratch + 256, 8, 0, 0, regs)
+                    }
+                    // Execve /bin/init (argv/envp NULL) — must leave rax == 0 and close O_CLOEXEC fd 10.
+                    7 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_EXECVE, scratch, 0, 0, 0, 0, regs)
+                    }
+                    // After execve, rax MUST be 0 (not entry_rip) and pipe 1 read end must observe EOF (0).
+                    8 => {
+                        assert_eq!(regs.rax, 0, "execve must not overwrite rax with entry_rip");
+                        syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        )
+                    }
+                    9 => {
+                        let r1 = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, r1, scratch + 256, 8, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(
+                            regs.rax, 0,
+                            "O_CLOEXEC pipe write end must be released on execve"
+                        );
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(22),
+        )
+        .unwrap();
+        let mut path_staged = false;
+        for _ in 0..32 {
+            let cur = step.load(Ordering::SeqCst);
+            if !path_staged && cur == 1 {
+                kernel
+                    .frame_mut()
+                    .user_space_mut()
+                    .copy_to_user(1, scratch, b"/bin/init\0")
+                    .unwrap();
+                path_staged = true;
+            }
+            if cur == 2 && pipe_r.load(Ordering::SeqCst) == 0 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 64, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+            }
+            if cur == 5 && pipe2_r.load(Ordering::SeqCst) == 0 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut pair)
+                    .unwrap();
+                pipe2_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe2_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = 1;
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+    }
+
+    #[test]
+    fn mt_init_exit_waits_for_last_thread_and_releases_leader_tgid() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"m", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_step = Arc::new(AtomicUsize::new(0));
+        let worker_step_cb = Arc::clone(&worker_step);
+        let scratch = TEST_SCRATCH_VA;
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                let _ = asid;
+                if regs.r13 == 0xDEAD_BEEF {
+                    match worker_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(SYS_GETTID, 0, 0, 0, 0, 0, regs),
+                        _ => syscall_exit(SYS_EXIT, 33, 0, 0, 0, 0, regs),
+                    }
+                } else {
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => {
+                            regs.r13 = 0xDEAD_BEEF;
+                            syscall_exit(SYS_CLONE, clone_flags, scratch + PAGE_SIZE, 0, 0, 0, regs)
+                        }
+                        // Leader calls SYS_EXIT(5) while worker thread is still alive:
+                        // must NOT publish init exit status yet!
+                        _ => syscall_exit(SYS_EXIT, 5, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(33),
+        )
+        .unwrap();
+        let exit_code = kernel.run().unwrap();
+        // Worker exited last with status 33 (not leader's 5), and leader tgid (1) was released.
+        assert_eq!(exit_code, 33);
+        let init_tid = init_pid();
+        assert!(kernel
+            .procs
+            .thread_group(init_tid)
+            .is_none_or(|g| g.zombie && g.threads.is_empty()));
+        assert!(kernel.signals.group_pending(init_tid).is_none());
+        let frame = kernel.into_frame();
+        assert_eq!(read_exit_status(&frame), (1, 33));
+    }
+
+    #[test]
+    fn pipe_eventfd_efault_preserves_data_and_readv_writev_route_pipe() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"p", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_cb = Arc::clone(&step);
+        let scratch = TEST_SCRATCH_VA;
+        let pipe_r = Arc::new(AtomicUsize::new(0));
+        let pipe_r_cb = Arc::clone(&pipe_r);
+        let pipe_w = Arc::new(AtomicUsize::new(0));
+        let pipe_w_cb = Arc::clone(&pipe_w);
+        let efd = Arc::new(AtomicUsize::new(0));
+        let efd_cb = Arc::clone(&efd);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                match step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => syscall_exit(SYS_PIPE2, scratch, 0, 0, 0, 0, regs),
+                    2 => syscall_exit(SYS_EVENTFD2, 7, 0, 0, 0, 0, regs),
+                    // writev 2 iovecs ("hel" + "lo") into pipe write end
+                    3 => {
+                        efd_cb.store(regs.rax as usize, Ordering::SeqCst);
+                        let w = pipe_w_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_WRITEV, w, scratch + 64, 2, 0, 0, regs)
+                    }
+                    // SYS_READ with unmapped buf_va on pipe must return EFAULT without consuming bytes.
+                    4 => {
+                        assert_eq!(regs.rax, 5);
+                        let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, r, 0x9000_0000, 5, 0, 0, regs)
+                    }
+                    // SYS_READV with valid iovecs must still read all 5 bytes ("hello").
+                    5 => {
+                        assert_eq!(regs.rax, Errno::EFAULT.to_linux_ret());
+                        let r = pipe_r_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READV, r, scratch + 128, 2, 0, 0, regs)
+                    }
+                    // SYS_READ with unmapped buf_va on eventfd must return EFAULT without consuming counter 7.
+                    6 => {
+                        assert_eq!(regs.rax, 5);
+                        let e = efd_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, e, 0x9000_0000, 8, 0, 0, regs)
+                    }
+                    // Valid read on eventfd must still read 7.
+                    7 => {
+                        assert_eq!(regs.rax, Errno::EFAULT.to_linux_ret());
+                        let e = efd_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_READ, e, scratch + 256, 8, 0, 0, regs)
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, 8);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(44),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut read_out = [0u8; 5];
+        let mut efd_out = [0u8; 8];
+        for _ in 0..24 {
+            let cur = step.load(Ordering::SeqCst);
+            if cur == 2 && pipe_r.load(Ordering::SeqCst) == 0 {
+                let mut pair = [0u8; 8];
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch, &mut pair)
+                    .unwrap();
+                pipe_r.store(
+                    i32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+                pipe_w.store(
+                    i32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize,
+                    Ordering::SeqCst,
+                );
+            }
+            if !staged && cur == 3 {
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch + 300, b"hello").unwrap();
+                let mut iovs = [0u8; 32];
+                iovs[0..8].copy_from_slice(&(scratch + 300).to_le_bytes());
+                iovs[8..16].copy_from_slice(&3u64.to_le_bytes());
+                iovs[16..24].copy_from_slice(&(scratch + 303).to_le_bytes());
+                iovs[24..32].copy_from_slice(&2u64.to_le_bytes());
+                vm.copy_to_user(1, scratch + 64, &iovs).unwrap();
+
+                let mut riovs = [0u8; 32];
+                riovs[0..8].copy_from_slice(&(scratch + 400).to_le_bytes());
+                riovs[8..16].copy_from_slice(&2u64.to_le_bytes());
+                riovs[16..24].copy_from_slice(&(scratch + 402).to_le_bytes());
+                riovs[24..32].copy_from_slice(&3u64.to_le_bytes());
+                vm.copy_to_user(1, scratch + 128, &riovs).unwrap();
+                staged = true;
+            }
+            if cur == 6 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 400, &mut read_out)
+                    .unwrap();
+            }
+            if cur == 8 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 256, &mut efd_out)
+                    .unwrap();
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = 1;
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(&read_out, b"hello");
+        assert_eq!(u64::from_le_bytes(efd_out), 7);
+    }
+
+    #[test]
+    fn blocked_epoll_wait_resumes_and_delivers_ready_event() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"w", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let leader_step = Arc::new(AtomicUsize::new(0));
+        let leader_step_cb = Arc::clone(&leader_step);
+        let worker_done = Arc::new(AtomicUsize::new(0));
+        let worker_done_cb = Arc::clone(&worker_done);
+        let scratch = TEST_SCRATCH_VA;
+        let efd = Arc::new(AtomicUsize::new(0));
+        let efd_cb = Arc::clone(&efd);
+        let epfd = Arc::new(AtomicUsize::new(0));
+        let epfd_cb = Arc::clone(&epfd);
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_FS
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_THREAD;
+
+        let worker_started = Arc::new(AtomicUsize::new(0));
+        let worker_started_cb = Arc::clone(&worker_started);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_, regs| {
+                // Cloned worker enters with `regs.r13 == 0xE011` and `regs.rax == 0`.
+                // The leader returns from `SYS_CLONE` with `regs.rax == child_tid > 0` and clears `r13`.
+                if regs.r13 == 0xE011
+                    && (regs.rax == 0 || worker_started_cb.load(Ordering::SeqCst) == 2)
+                {
+                    if worker_done_cb.swap(1, Ordering::SeqCst) == 0 {
+                        worker_started_cb.store(2, Ordering::SeqCst);
+                        let e = efd_cb.load(Ordering::SeqCst) as u64;
+                        syscall_exit(SYS_WRITE, e, scratch + 64, 8, 0, 0, regs)
+                    } else {
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs)
+                    }
+                } else {
+                    if regs.r13 == 0xE011 {
+                        regs.r13 = 0;
+                    }
+                    match leader_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_EVENTFD2, 0, 0, 0, 0, 0, regs),
+                        2 => {
+                            efd_cb.store(regs.rax as usize, Ordering::SeqCst);
+                            syscall_exit(SYS_EPOLL_CREATE1, 0, 0, 0, 0, 0, regs)
+                        }
+                        3 => {
+                            let ep = regs.rax as usize;
+                            epfd_cb.store(ep, Ordering::SeqCst);
+                            let e = efd_cb.load(Ordering::SeqCst) as u64;
+                            syscall_exit(
+                                SYS_EPOLL_CTL,
+                                ep as u64,
+                                crate::epoll::EPOLL_CTL_ADD as u64,
+                                e,
+                                scratch + 128,
+                                0,
+                                regs,
+                            )
+                        }
+                        4 => {
+                            assert_eq!(regs.rax, 0);
+                            regs.r13 = 0xE011;
+                            syscall_exit(SYS_CLONE, clone_flags, scratch + PAGE_SIZE, 0, 0, 0, regs)
+                        }
+                        5 => {
+                            let ep = epfd_cb.load(Ordering::SeqCst) as u64;
+                            // Blocks until worker writes 1 to eventfd, then MUST return rax == 1 with event data!
+                            syscall_exit(SYS_EPOLL_WAIT, ep, scratch + 256, 4, u64::MAX, 0, regs)
+                        }
+                        6 => {
+                            assert_eq!(regs.rax, 1, "resumed epoll_wait must return 1 ready event");
+                            syscall_exit(SYS_GETPID, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(55),
+        )
+        .unwrap();
+        let mut staged = false;
+        let mut ev_raw = [0u8; EPOLL_EVENT_SIZE];
+        let mut captured = false;
+        for _ in 0..32 {
+            let cur = leader_step.load(Ordering::SeqCst);
+            if !staged && cur == 3 {
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch + 64, &1u64.to_le_bytes())
+                    .unwrap();
+                let ev = EpollEvent::new(crate::epoll::EPOLLIN, 0x1234_5678_9ABC_DEF0);
+                vm.copy_to_user(1, scratch + 128, &ev.to_le_bytes())
+                    .unwrap();
+                staged = true;
+            }
+            if !captured && cur == 7 {
+                kernel
+                    .frame()
+                    .user_space()
+                    .copy_from_user(1, scratch + 256, &mut ev_raw)
+                    .unwrap();
+                captured = true;
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = 1;
+            let _ = kernel.run();
+        }
+        assert!(
+            captured,
+            "epoll_event must be copied to events_va on resume"
+        );
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        let got_ev = EpollEvent::from_le_bytes(ev_raw);
+        assert_eq!(got_ev.data, 0x1234_5678_9ABC_DEF0);
+        assert!((got_ev.events & crate::epoll::EPOLLIN) != 0);
     }
 }
