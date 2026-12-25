@@ -41,6 +41,7 @@ Shared implementation notes for Milestone M5 (*Checkpoint, restore, fork*). Each
   - `tcp_stall_timeout_ns` is progress-based and only armed while TCP/TLS outbound data is pending; healthy idle established TLS sessions stay alive indefinitely (`socket.set_timeout(None)`).
   - Terminal failures (`TlsError`, `TcpTimeout`, `HandshakeTimeout`, `PeerReset`, `PeerClosedWithoutCloseNotify`) zeroize session buffers and `ExporterSecretSlot`; calling `close(sid)` or `remove_session(sid)` immediately reclaims the slot.
 - Existing `upstream_net.rs` and `l3_forwarder.rs` APIs are untouched.
+- **Bare-metal `p0-kernel` `RUSTFLAGS`:** `polyval 0.7.3` (transitive dep of `aes-gcm 0.11`) compiles SSE/PCLMULQDQ intrinsics on `x86_64-unknown-none` unless `--cfg polyval_backend="soft"` is passed alongside `--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft"` (updated in `scripts/run-qemu-it02.sh`, `.github/workflows/qemu.yml`, and `docs/skyuos-m3-notes.md`).
 
 ## CK03
 
