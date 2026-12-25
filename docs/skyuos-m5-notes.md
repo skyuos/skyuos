@@ -4,7 +4,43 @@ Shared implementation notes for Milestone M5 (*Checkpoint, restore, fork*). Each
 
 ## IO14
 
-_Pending._
+- Branch: `gemini/IO14-p0-net-tls`
+- Scope:
+  - `crates/partition0-io/Cargo.toml` (+ sole `Cargo.lock` slot): added pure-Rust `#![no_std]` deps (`smoltcp 0.14`, `rustls 0.23` TLS 1.3 only, `rustls-pki-types 1`, `rustls-webpki 0.103`, `aes-gcm 0.11`, `hkdf 0.13`, `hmac 0.13`, `p256 0.14`), sharing locked `aes 0.9.4`, `sha2 0.11.3`, `signature 3.0.0`, and `zeroize 1.9.2`. No `std`, `getrandom`, `ring`, or `aws-lc-rs` linked on `x86_64-unknown-none`. (Note: Cargo records optional/unused target-gated entries for `ring` and `getrandom` in `Cargo.lock`, but `cargo tree -p partition0-io --target x86_64-unknown-none -e normal` and `cargo tree -i ring/getrandom` confirm neither is selected or compiled.)
+  - `crates/partition0-io/src/p0_tls_crypto.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`):
+    - Pure-Rust TLS 1.3 `rustls::crypto::CryptoProvider` (`p0_crypto_provider()`, `crypto_provider_from_entropy(&mut dyn EntropySource)`, `seeded_crypto_provider(&[u8; 32])`).
+    - Cipher suites: `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256` (`aes-gcm` + `sha2` + `hmac` + `hkdf`; keys/IVs/intermediates zeroized on drop).
+    - Key exchange: `KX_X25519` (`x25519-dalek`) and `KX_SECP256R1` (`p256::ecdh`, uncompressed 65-byte SEC1, constant-time all-zero shared-secret rejection).
+    - Signature verification (`SUPPORTED_SIG_ALGS`): `VERIFY_ED25519` (`ed25519-dalek` `verify_strict`) and `VERIFY_ECDSA_P256_SHA256` (`p256::ecdsa` strict DER).
+    - `P0SecureRandom` / `P0_SECURE_RANDOM`: fail-closed SHA-256 ratcheting DRBG backed by caller-injected `EntropySource` (returns `GetRandomFailed` when unseeded; rejects all-zero seeds with `IdentityError::DegenerateKey`).
+    - `P0TimeProvider`: caller-injected Unix epoch clock (returns `None` when unset so cert validity checks fail closed).
+    - `P0KeyProvider` / `P0_KEY_PROVIDER`, `Ed25519SigningKey`, `P256SigningKey`: PKCS#8 Ed25519 and PKCS#8/SEC1 P-256 signing keys (used for mTLS client auth and `UnbufferedServerConnection` tests; secrets redacted in `Debug` and zeroized on drop).
+    - `Tls13HashSuite`, `hkdf_expand_label_rfc8446`, `derive_tls13_exporter`.
+  - `crates/partition0-io/src/p0_net_tls.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`):
+    - `P0NetConfig`: MAC, IPv4/prefix, gateway, MTU, bounded `max_sessions`, TCP/TLS/plaintext buffer sizes, connect/handshake/TX-stall timeouts, ephemeral port range, frame queue caps, and mandatory non-zero `random_seed` (redacted in `Debug`, zeroized on `Drop`).
+    - `P0NetTransport`: L2 Ethernet II frame send/recv trait.
+    - `UpstreamNetDemux` (`DemuxDestination`, `DemuxDropReason`): separates Partition 0's local IPv4/ARP frames from `L3Forwarder` agent NAPT/static-IP frames (supports both recommended disjoint-IP mode and shared-IP mode via `with_agent_napt_ports`).
+    - `P0TlsConfig`: strict TLS 1.3 client config anchored to `WebPkiServerVerifier` with `Resumption::disabled()` and no skip-verify bypass (`new`, `with_time_provider`, `with_client_auth`, `with_alpn`).
+    - `P0NetEndpoint<T: P0NetTransport>`: owns `smoltcp::iface::Interface` (`Medium::Ethernet`, ARP/IPv4/TCP), bounded `SocketSet`, and bounded `rustls::client::UnbufferedClientConnection` session table.
+  - `crates/partition0-io/src/lib.rs`: declares `pub mod p0_net_tls; pub mod p0_tls_crypto;` and re-exports all public items explicitly.
+  - `crates/partition0-io/tests/io14_p0_net_tls.rs`: 15 integration tests with pure-Rust X.509 v3 CA/leaf builder (Ed25519 & P-256), real `UnbufferedServerConnection` over L2 Ethernet loopback, 64 KiB round-trip matrix across both suites/KX/cert types, independent RFC 8446 §7.5 exporter parity, and fail-closed negatives.
+- API pointers for downstream tasks:
+  - **`CK10` (S3/GCS `ObjectStore` over TLS):**
+    - Construct `P0NetEndpoint::new(P0NetConfig::new(mac, ip, prefix, gw, seed)?, transport)?` and `P0TlsConfig::new(roots, crypto_provider_from_entropy(&mut rng)?)?`.
+    - Open connections with `connect_tls(server_name, remote_ipv4, remote_port, &tls_config, now_unix_secs) -> Result<P0SessionId, P0NetError>`.
+    - Drive I/O in the poll loop with `poll(now_ns, now_unix_secs) -> Result<P0NetPollOutcome, P0NetError>`, using `write_plaintext` / `read_plaintext` (`Ok(0)` only after peer `close_notify`; `Err(WouldBlock)` when open and empty; `Err(PeerClosedWithoutCloseNotify)` on TCP truncation) and `close` / `remove_session`.
+    - Use `UpstreamNetDemux::demux_frame` before handing frames to `L3Forwarder`.
+  - **`CK13` (Coordinator client over attested session):**
+    - Same `P0NetEndpoint` API (or `P0TlsConfig::with_client_auth` if mTLS is used).
+    - Check `is_handshake_complete(sid)` / `session_state(sid)` before calling `export_keying_material(sid, label, context, &mut out)` to bind the coordinator attestation transcript (`"skyuos/p0-coord/v1"`).
+  - **`KM04` (KMS session over Partition 0 TLS with live exporter binding):**
+    - Call `ep.export_keying_material(sid, label, context, &mut exporter_buf)` strictly after `is_handshake_complete(sid) == Ok(true)`; it fails closed with `P0NetError::HandshakeNotComplete` beforehand and on failed/closed/unknown sessions.
+    - Note on `#![no_std]` `rustls 0.23`: `UnbufferedClientConnection` / `UnbufferedConnectionCommon` does not expose `export_keying_material()` directly, so `P0NetEndpoint` clones `ClientConfig` per session with `ExporterKeyLog`, capturing **only** `"EXPORTER_SECRET"` into a zeroizing `ExporterSecretSlot` (no traffic or handshake keys are logged) and computing RFC 8446 §7.5 `TLS-Exporter` via `derive_tls13_exporter`.
+- Timeouts & lifecycle notes:
+  - `connect_started_ns` is lazy-stamped on the first `poll(now_ns, _)` so unpolled setup intervals never trip false timeouts.
+  - `tcp_stall_timeout_ns` is progress-based and only armed while TCP/TLS outbound data is pending; healthy idle established TLS sessions stay alive indefinitely (`socket.set_timeout(None)`).
+  - Terminal failures (`TlsError`, `TcpTimeout`, `HandshakeTimeout`, `PeerReset`, `PeerClosedWithoutCloseNotify`) zeroize session buffers and `ExporterSecretSlot`; calling `close(sid)` or `remove_session(sid)` immediately reclaims the slot.
+- Existing `upstream_net.rs` and `l3_forwarder.rs` APIs are untouched.
 
 ## CK03
 
