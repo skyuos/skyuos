@@ -3424,3 +3424,354 @@ fn p2_2_zero_length_read_readv_writev_preserve_queue_and_send_nothing() {
     kernel.attach_net(client_stack);
     assert_eq!(kernel.run().unwrap(), 0);
 }
+
+#[test]
+fn p2_tx_full_rx_pending_recheck_halts_and_tx_used_event_armed() {
+    use core::sync::atomic::{fence, Ordering};
+    use hv_abi::{
+        STATIC_DMA_ARENA_SIZE, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_RING, VRING_AVAIL_IDX_OFFSET,
+        VRING_AVAIL_RING_OFFSET, VRING_AVAIL_USED_EVENT_OFFSET, VRING_DESC_OFFSET,
+        VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
+    };
+    use net_core::VirtioNetAdapter;
+    use std::sync::Mutex;
+    use virtio_guest::event_idx::need_event;
+    use virtio_guest::net::{VirtioNetDevice, REQUIRED_NET_FEATURES};
+
+    #[derive(Clone)]
+    struct SharedDma(Arc<Mutex<Vec<u8>>>);
+    impl UntypedSliceOps for SharedDma {
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), frame_api::FrameError> {
+            let g = self.0.lock().unwrap();
+            let end = off
+                .checked_add(dst.len())
+                .ok_or(frame_api::FrameError::OutOfBounds)?;
+            if end > g.len() {
+                return Err(frame_api::FrameError::OutOfBounds);
+            }
+            dst.copy_from_slice(&g[off..end]);
+            Ok(())
+        }
+        fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), frame_api::FrameError> {
+            let mut g = self.0.lock().unwrap();
+            let end = off
+                .checked_add(src.len())
+                .ok_or(frame_api::FrameError::OutOfBounds)?;
+            if end > g.len() {
+                return Err(frame_api::FrameError::OutOfBounds);
+            }
+            g[off..end].copy_from_slice(src);
+            Ok(())
+        }
+        fn load_u16_acquire(&self, off: usize) -> Result<u16, frame_api::FrameError> {
+            let mut b = [0u8; 2];
+            self.read_bytes(off, &mut b)?;
+            Ok(u16::from_le_bytes(b))
+        }
+        fn store_u16_release(&self, off: usize, val: u16) -> Result<(), frame_api::FrameError> {
+            self.write_bytes(off, &val.to_le_bytes())
+        }
+        fn load_u32_acquire(&self, off: usize) -> Result<u32, frame_api::FrameError> {
+            let mut b = [0u8; 4];
+            self.read_bytes(off, &mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn store_u32_release(&self, off: usize, val: u32) -> Result<(), frame_api::FrameError> {
+            self.write_bytes(off, &val.to_le_bytes())
+        }
+        fn fence_seq_cst(&self) {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    let dma = SharedDma(Arc::new(Mutex::new(vec![0u8; STATIC_DMA_ARENA_SIZE])));
+    let net_dev = VirtioNetDevice::init_default(REQUIRED_NET_FEATURES, &dma).unwrap();
+    let mut adapter = VirtioNetAdapter::new(net_dev, dma.clone());
+    let _ = adapter.fill_rx().unwrap();
+
+    // Fill the entire TX pool so can_transmit() becomes false.
+    let hdr = VirtioNetHdr::plain();
+    let pkt = [0x45u8; 28];
+    let mut tx_sent = 0usize;
+    while adapter.can_transmit() {
+        let _ = adapter.submit_tx(&hdr, &pkt).unwrap();
+        tx_sent += 1;
+    }
+    assert!(tx_sent > 0);
+    assert!(!adapter.can_transmit());
+    let tx_avail_idx = dma
+        .load_u16_acquire(VIRTIO_NET_TX_RING.offset + VRING_AVAIL_IDX_OFFSET)
+        .unwrap();
+    assert_eq!(tx_avail_idx as usize, tx_sent);
+
+    // Publish one completed RX descriptor while TX is completely full.
+    let rx_base = VIRTIO_NET_RX_RING.offset;
+    let rx_head = dma
+        .load_u16_acquire(rx_base + VRING_AVAIL_RING_OFFSET)
+        .unwrap();
+    dma.store_u32_release(rx_base + VRING_USED_RING_OFFSET, u32::from(rx_head))
+        .unwrap();
+    dma.store_u32_release(rx_base + VRING_USED_RING_OFFSET + 4, 40)
+        .unwrap();
+    dma.fence_seq_cst();
+    dma.store_u16_release(rx_base + VRING_USED_IDX_OFFSET, 1)
+        .unwrap();
+
+    // With TX full and NO TX completion, recheck_before_halt MUST return Ok(false) (safe to halt)
+    // instead of spinning on RX work that NetDevice::receive() cannot dequeue without a TX slot.
+    assert!(!adapter.recheck_before_halt().unwrap());
+    // Both RX and TX avail.used_event must be armed to 0.
+    let tx_base = VIRTIO_NET_TX_RING.offset;
+    let tx_used_event = dma
+        .load_u16_acquire(tx_base + VRING_AVAIL_USED_EVENT_OFFSET)
+        .unwrap();
+    let rx_used_event = dma
+        .load_u16_acquire(rx_base + VRING_AVAIL_USED_EVENT_OFFSET)
+        .unwrap();
+    assert_eq!(tx_used_event, 0);
+    assert_eq!(rx_used_event, 0);
+
+    // Completing one TX descriptor satisfies need_event(tx_used_event, 1, 0) AND makes
+    // recheck_before_halt() report true immediately!
+    let tx_head = dma
+        .load_u16_acquire(tx_base + VRING_AVAIL_RING_OFFSET)
+        .unwrap();
+    let desc_off = tx_base + VRING_DESC_OFFSET + (tx_head as usize) * 16;
+    assert_eq!(
+        dma.load_u32_acquire(desc_off + 8).unwrap() as usize,
+        12 + pkt.len()
+    );
+    dma.store_u32_release(tx_base + VRING_USED_RING_OFFSET, u32::from(tx_head))
+        .unwrap();
+    dma.store_u32_release(tx_base + VRING_USED_RING_OFFSET + 4, 0)
+        .unwrap();
+    dma.fence_seq_cst();
+    dma.store_u16_release(tx_base + VRING_USED_IDX_OFFSET, 1)
+        .unwrap();
+    assert!(need_event(tx_used_event, 1, 0));
+    assert!(adapter.recheck_before_halt().unwrap());
+    assert_eq!(adapter.reclaim_tx().unwrap(), 1);
+    assert!(adapter.can_transmit());
+}
+
+#[test]
+fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
+    use net_core::{
+        PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketError, SocketHandleId, SocketOps,
+        SocketReadiness,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StuckRecheckOps;
+    impl SocketOps for StuckRecheckOps {
+        fn socket(&mut self, _: i32, _: i32, _: i32) -> Result<SocketHandleId, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn bind(&mut self, _: SocketHandleId, _: SocketAddrV4) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn listen(&mut self, _: SocketHandleId, _: usize) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn accept(
+            &mut self,
+            _: SocketHandleId,
+        ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn connect(&mut self, _: SocketHandleId, _: SocketAddrV4) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn send(
+            &mut self,
+            _: SocketHandleId,
+            _: &[u8],
+            _: SendFlags,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn sendto(
+            &mut self,
+            _: SocketHandleId,
+            _: &[u8],
+            _: SendFlags,
+            _: Option<SocketAddrV4>,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn recv(
+            &mut self,
+            _: SocketHandleId,
+            _: &mut [u8],
+            _: RecvFlags,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn recvfrom(
+            &mut self,
+            _: SocketHandleId,
+            _: &mut [u8],
+            _: RecvFlags,
+        ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn shutdown(&mut self, _: SocketHandleId, _: ShutdownHow) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn close(&mut self, _: SocketHandleId) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getsockname(&self, _: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getpeername(&self, _: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn getsockopt(
+            &mut self,
+            _: SocketHandleId,
+            _: SocketOption,
+        ) -> Result<SocketOptionValue, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn setsockopt(
+            &mut self,
+            _: SocketHandleId,
+            _: SocketOption,
+            _: SocketOptionValue,
+        ) -> Result<(), SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn poll_readiness(&self, _: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+            Err(SocketError::InvalidArgument)
+        }
+        fn max_udp_payload_len(&self) -> usize {
+            1400
+        }
+    }
+    impl linux_abi::SocketPollOps for StuckRecheckOps {
+        fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+            PollOutcome::default() // zero progress!
+        }
+        fn open_socket_count(&self) -> usize {
+            1
+        }
+        fn pending_close_count(&self) -> usize {
+            0
+        }
+        fn recheck_before_halt(&self) -> bool {
+            true // always claims work pending!
+        }
+    }
+
+    struct HaltCountingFrame {
+        inner: TestFrame,
+        halts: Arc<AtomicUsize>,
+        saw_doorbell: Arc<AtomicBool>,
+    }
+    impl VerifiedFrame for HaltCountingFrame {
+        type UserSpace = ScriptedUserSpace;
+        type DmaRegion = frame_mock::MockDmaRegion;
+        fn boot_info(&self) -> &BootInfo {
+            self.inner.boot_info()
+        }
+        fn user_space(&self) -> &Self::UserSpace {
+            self.inner.user_space()
+        }
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            self.inner.user_space_mut()
+        }
+        fn dma_region(&self) -> &Self::DmaRegion {
+            self.inner.dma_region()
+        }
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            self.inner.dma_region_mut()
+        }
+        fn take_pending_events(&mut self) -> EventMask {
+            let e = self.inner.take_pending_events();
+            if e.contains(EventMask::SNAP_DOORBELL) {
+                self.saw_doorbell.store(true, Ordering::SeqCst);
+            }
+            e
+        }
+        fn set_events_masked(&mut self, masked: bool) {
+            self.inner.set_events_masked(masked);
+        }
+        fn dma_notify(&mut self, mask: u32) {
+            self.inner.dma_notify(mask);
+        }
+        fn arm_timer(&mut self, dl: u64) {
+            self.inner.arm_timer(dl);
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+        fn wall_clock_ns(&self) -> u64 {
+            self.inner.wall_clock_ns()
+        }
+        fn halt_until_event(&mut self) {
+            self.halts.fetch_add(1, Ordering::SeqCst);
+            self.inner.step += 1;
+        }
+        fn ack_snapshot_commit(
+            &mut self,
+            ack: &hv_abi::SnapAck,
+        ) -> Result<(), frame_api::FrameError> {
+            self.inner.ack_snapshot_commit(ack)
+        }
+    }
+
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let step_ctr = Arc::new(AtomicUsize::new(0));
+    let step_c = step_ctr.clone();
+    // Sleep on nanosleep(10s) so kernel enters idle loop immediately.
+    let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
+        match step_c.fetch_add(1, Ordering::SeqCst) {
+            0 => syscall_exit(9, 0x50_0000, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
+            1 => {
+                let mut ts = [0u8; 16];
+                ts[0..8].copy_from_slice(&10i64.to_le_bytes());
+                mem.copy_to_user(asid, 0x50_0000, &ts).unwrap();
+                syscall_exit(35 /* SYS_NANOSLEEP */, 0x50_0000, 0, 0, 0, 0, 0, regs)
+            }
+            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+        }
+    });
+    let halts = Arc::new(AtomicUsize::new(0));
+    let saw_doorbell = Arc::new(AtomicBool::new(false));
+    let frame = HaltCountingFrame {
+        inner: TestFrame {
+            us: ScriptedUserSpace { inner: mock_us, cb },
+            dma: mock_dma,
+            boot_info: bi,
+            step: 0,
+            pending_events: EventMask::SNAP_DOORBELL,
+            dma_notifies: Vec::new(),
+        },
+        halts: halts.clone(),
+        saw_doorbell: saw_doorbell.clone(),
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(12),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(25)).unwrap();
+    kernel.attach_net(StuckRecheckOps);
+    let _ = kernel.run(); // hits StepLimit after halting repeatedly
+    assert!(
+        halts.load(Ordering::SeqCst) >= 5,
+        "AgentKernel must halt rather than busy-spin when recheck poll makes no progress (halts={})",
+        halts.load(Ordering::SeqCst)
+    );
+    assert!(
+        saw_doorbell.load(Ordering::SeqCst),
+        "pending SNAP_DOORBELL must be drained even when recheck_before_halt returns true"
+    );
+}

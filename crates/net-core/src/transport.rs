@@ -376,8 +376,10 @@ impl<D: UntypedSliceOps> NetTokenTransport for VirtioNetAdapter<D> {
     fn recheck_before_halt(&self) -> Result<bool, TransportError> {
         let rx = self.recheck_rx_before_halt()?;
         let tx = self.recheck_tx_before_halt()?;
-        Ok(matches!(rx, HaltCheck::WorkPending { .. })
-            || matches!(tx, HaltCheck::WorkPending { .. }))
+        Ok(
+            (self.can_transmit() && matches!(rx, HaltCheck::WorkPending { .. }))
+                || matches!(tx, HaltCheck::WorkPending { .. }),
+        )
     }
 
     fn slot_counts(&self) -> TransportSlotCounts {

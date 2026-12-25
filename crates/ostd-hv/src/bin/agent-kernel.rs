@@ -123,7 +123,6 @@ mod kernel_entry {
         .ok()?;
         let adapter = VirtioNetAdapter::new(net_dev, net_dma);
         let mut device = NetDevice::try_new(adapter, l3_cfg.ext_mtu(), l3_cfg.ext_mss()).ok()?;
-        let _ = device.fill_rx();
         let iface = L3Interface::new(l3_cfg, &mut device, instant_from_nanos(monotonic_ns)).ok()?;
         let table_cfg = linux_abi::agent_socket_table_config(&l3_cfg);
         let stack = SocketStack::new(iface, device, table_cfg).ok()?;

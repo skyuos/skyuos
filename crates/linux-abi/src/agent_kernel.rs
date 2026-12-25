@@ -112,6 +112,10 @@ use crate::wait_queue::{IoResult, PollEvents, WaitQueueId, WatcherId};
 /// Default SnapFS block cache capacity (in 4 KiB blocks) for [`AgentKernel`].
 pub const DEFAULT_SNAPFS_CACHE_CAPACITY: usize = 64;
 
+/// Minimum delay floor (1 ms) applied to `PollOutcome::next_poll_delay_ns` so a full TX ring
+/// reporting delay `0` cannot busy-spin `idle_step` or preempt every user instruction.
+const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
+
 /// Maximum buffered `SnapRevoke` notices retained while `SNAP_CTRL_G2P_RING` is full.
 const MAX_PENDING_SNAP_REVOKES: usize = 128;
 
@@ -839,7 +843,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     /// [`net_core::PollOutcome::next_poll_delay_ns`] (floored at 1 ms to avoid busy-spins on a
     /// full TX ring), and rings `EV_VIRTIO_NET` when RX/TX descriptors need device notification.
     pub fn poll_network(&mut self) -> Option<net_core::PollOutcome> {
-        const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
         let now_ns = self.frame.monotonic_ns();
         let outcome = {
             let sockets = self.sockets.as_mut()?;
@@ -1375,15 +1378,29 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                         // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
                         // `used.idx` after the SeqCst fence before halting so subsequent packets
-                        // always raise `EV_VIRTIO_NET`.
+                        // always raise `EV_VIRTIO_NET`. Drain pending events so snapshot doorbells
+                        // are never starved, and only skip `idle_step` when the poll actually
+                        // made progress (preventing busy-spins when TX is full).
                         if self
                             .sockets
                             .as_ref()
                             .is_some_and(SocketTable::recheck_before_halt)
                         {
-                            let _ = self.poll_network();
-                            steps += 1;
-                            continue;
+                            let pending = self.frame.take_pending_events();
+                            if pending.contains(EventMask::SNAP_DOORBELL) {
+                                self.deferred_events.insert(EventMask::SNAP_DOORBELL);
+                                let _ = self.service_snap_doorbell();
+                            }
+                            if let Some(outcome) = self.poll_network() {
+                                let progressed = outcome.socket_state_changed
+                                    || outcome.rx_notify
+                                    || outcome.tx_notify
+                                    || !outcome.readiness_changes.is_empty();
+                                if progressed {
+                                    steps += 1;
+                                    continue;
+                                }
+                            }
                         }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
@@ -3755,7 +3772,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn poll_net<F: VerifiedFrame>(&mut self, frame: &mut F) {
-        const MIN_NET_POLL_DELAY_NS: u64 = 1_000_000;
         let now_ns = frame.monotonic_ns();
         let outcome = if let Some(sockets) = self.sockets.as_deref_mut() {
             let outcome = sockets.poll_and_wake(now_ns, self.sched, self.epolls);
