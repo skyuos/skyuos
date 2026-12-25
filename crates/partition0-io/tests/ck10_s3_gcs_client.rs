@@ -961,9 +961,22 @@ fn handle_s3_request(state: &Arc<Mutex<S3ServerState>>, req: ParsedHttpReq) -> V
             let Some(mp) = st.multiparts.remove(&upload_id) else {
                 return build_http_resp(404, "Not Found", &[], b"no upload");
             };
+            let body_str = std::str::from_utf8(&req.body).unwrap_or("");
             let mut combined = Vec::new();
             let mut hasher = Sha256::new();
-            for (_etag, data, sha_raw, _b64) in mp.parts.values() {
+            for (part_num, (etag, data, sha_raw, _b64)) in &mp.parts {
+                let escaped_etag = etag.replace('"', "&quot;");
+                let needle =
+                    format!("<PartNumber>{part_num}</PartNumber><ETag>{escaped_etag}</ETag>");
+                if !body_str.contains(&needle) {
+                    let xml = b"<Error><Code>InvalidPart</Code><Message>part/etag mismatch</Message></Error>";
+                    return build_http_resp(
+                        400,
+                        "Bad Request",
+                        &[("Content-Type", "application/xml")],
+                        xml,
+                    );
+                }
                 combined.extend_from_slice(data);
                 hasher.update(sha_raw);
             }
@@ -1099,8 +1112,10 @@ struct GcsServerState {
     corrupt_crc32c: bool,
     corrupt_get_crc32c: bool,
     corrupt_resume_range: bool,
+    corrupt_resume_tiny_ack: bool,
     media_posts_seen: usize,
     resumable_init_posts_seen: usize,
+    create_only_seen: usize,
     auth_ok: usize,
     requests_seen: usize,
 }
@@ -1147,18 +1162,85 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
     if req.method == "POST" && req.path == upload_prefix {
         let upload_type = req.query_param("uploadType").unwrap_or("");
         let name = percent_decode(req.query_param("name").unwrap_or(""));
+        if req.query_param("ifGenerationMatch") == Some("0") {
+            st.create_only_seen += 1;
+        }
         if upload_type == "media" {
             st.media_posts_seen += 1;
-            let mut crc_b64 = base64_encode(&crc32c_checksum(&req.body).to_be_bytes());
-            if st.corrupt_crc32c {
-                st.corrupt_crc32c = false;
-                crc_b64 = base64_encode(&[0xAA, 0xBB, 0xCC, 0xDD]);
-            }
-            let b3 = req.header("x-goog-meta-skyuos-blake3").map(String::from);
+            let crc_b64 = base64_encode(&crc32c_checksum(&req.body).to_be_bytes());
+            // Real GCS ignores x-goog-meta-* on uploadType=media (data-only).
             st.objects.insert(
                 name,
                 StoredGcsObj {
                     data: req.body,
+                    crc32c_b64: crc_b64.clone(),
+                    blake3_hex: None,
+                },
+            );
+            let hash_hdr = format!("crc32c={crc_b64}");
+            let body = format!("{{\"crc32c\":\"{crc_b64}\"}}");
+            return build_http_resp(
+                200,
+                "OK",
+                &[
+                    ("x-goog-hash", hash_hdr.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                body.as_bytes(),
+            );
+        }
+        if upload_type == "multipart" {
+            st.media_posts_seen += 1;
+            let ct = req.header("content-type").unwrap_or("");
+            let boundary = ct
+                .split("boundary=")
+                .nth(1)
+                .expect("multipart/related boundary");
+            let delim = format!("--{boundary}\r\n");
+            let end_delim = format!("\r\n--{boundary}--");
+            let body_no_end = req
+                .body
+                .windows(end_delim.len())
+                .rposition(|w| w == end_delim.as_bytes())
+                .map(|idx| &req.body[..idx])
+                .expect("closing multipart boundary");
+            let mut cursor = body_no_end
+                .strip_prefix(delim.as_bytes())
+                .expect("opening boundary");
+            let mid = format!("\r\n--{boundary}\r\n");
+            let mid_pos = cursor
+                .windows(mid.len())
+                .position(|w| w == mid.as_bytes())
+                .expect("second part boundary");
+            let json_part = &cursor[..mid_pos];
+            cursor = &cursor[mid_pos + mid.len()..];
+            let json_body_off = json_part
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("json part header end")
+                + 4;
+            let json_str = std::str::from_utf8(&json_part[json_body_off..]).unwrap();
+            let b3 = json_str
+                .split("\"skyuos-blake3\":\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(String::from);
+            let data_off = cursor
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("media part header end")
+                + 4;
+            let obj_bytes = cursor[data_off..].to_vec();
+
+            let mut crc_b64 = base64_encode(&crc32c_checksum(&obj_bytes).to_be_bytes());
+            if st.corrupt_crc32c {
+                st.corrupt_crc32c = false;
+                crc_b64 = base64_encode(&[0xAA, 0xBB, 0xCC, 0xDD]);
+            }
+            st.objects.insert(
+                name,
+                StoredGcsObj {
+                    data: obj_bytes,
                     crc32c_b64: crc_b64.clone(),
                     blake3_hex: b3.clone(),
                 },
@@ -1168,7 +1250,10 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
                 return build_http_resp(503, "Service Unavailable", &[], b"committed then failed");
             }
             let hash_hdr = format!("crc32c={crc_b64}");
-            let body = format!("{{\"crc32c\":\"{crc_b64}\"}}");
+            let b3_copy = b3.clone().unwrap_or_default();
+            let body = format!(
+                "{{\"crc32c\":\"{crc_b64}\",\"metadata\":{{\"skyuos-blake3\":\"{b3_copy}\"}}}}"
+            );
             let mut hdrs = vec![
                 ("x-goog-hash", hash_hdr.as_str()),
                 ("Content-Type", "application/json"),
@@ -1217,10 +1302,20 @@ fn handle_gcs_request(state: &Arc<Mutex<GcsServerState>>, req: ParsedHttpReq) ->
         }
         let sid = req.query_param("upload_id").unwrap().to_string();
         let corrupt_range = st.corrupt_resume_range;
+        let tiny_ack = st.corrupt_resume_tiny_ack;
         let corrupt_crc = st.corrupt_crc32c;
         let Some(sess) = st.sessions.get_mut(&sid) else {
             return build_http_resp(404, "Not Found", &[], b"no session");
         };
+        if tiny_ack {
+            // Acknowledge only 1 new byte per chunk PUT to exercise low-progress cap.
+            let prev = sess.buf.len();
+            if !req.body.is_empty() {
+                sess.buf.push(req.body[0]);
+            }
+            let range = format!("bytes=0-{prev}");
+            return build_http_resp(308, "Resume Incomplete", &[("Range", &range)], b"");
+        }
         sess.buf.extend_from_slice(&req.body);
         if sess.buf.len() < sess.total_len {
             let total_len = sess.total_len;
@@ -1344,6 +1439,7 @@ fn make_s3_client(
     .unwrap();
     cfg.multipart_threshold = multipart_threshold;
     cfg.multipart_part_size = multipart_part_size;
+    cfg.allow_non_standard_part_sizes = true;
     cfg.max_retries = 3;
     let driver = LoopbackDriver {
         server,
@@ -1369,6 +1465,7 @@ fn make_gcs_client(
     let mut cfg = GcsConfig::new(GCS_HOST, SERVER_IP, GCS_BUCKET, creds, MIN_UNIX_FLOOR).unwrap();
     cfg.resumable_threshold = resumable_threshold;
     cfg.resumable_chunk_size = resumable_chunk_size;
+    cfg.allow_non_standard_part_sizes = true;
     cfg.max_retries = 3;
     let driver = LoopbackDriver {
         server,
@@ -1965,4 +2062,85 @@ fn checkpoint_publisher_and_restore_round_trip_over_s3_and_gcs_tls13() {
     let gcs_state = Arc::new(Mutex::new(GcsServerState::default()));
     let mut gcs_store = make_gcs_client(&gcs_bundle, gcs_state, false, 62, 2048, 2048);
     round_trip_checkpoint_via_store(&mut gcs_store, "ck10-gcs");
+}
+
+#[test]
+fn io14_large_1mib_get_with_small_plaintext_rx_and_close_notify() {
+    // P1-3: 16 KiB plaintext_rx < 256 KiB tcp_rx must complete a 1 MiB GET with
+    // clean TLS close_notify without tripping false PeerClosedWithoutCloseNotify.
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(70)),
+        TestKey::ed25519(make_seed(71)),
+        &[S3_HOST],
+    );
+    let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i * 31 + 17) as u8).collect();
+    let b3_hex = hex_encode(blake3::hash(&payload).as_bytes());
+    let state = Arc::new(Mutex::new(S3ServerState::default()));
+    state.lock().unwrap().objects.insert(
+        "big/1mib".to_string(),
+        StoredS3Obj {
+            data: payload.clone(),
+            blake3_hex: Some(b3_hex),
+            checksum_sha256: None,
+        },
+    );
+    let handler = Arc::new(Mutex::new(move |req| handle_s3_request(&state, req)));
+    let server = TlsHttpServer::new(&bundle, true, 172, handler);
+
+    let seed = make_seed(72);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, seed)
+        .unwrap()
+        .with_min_unix_secs(MIN_UNIX_FLOOR)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(256 * 1024, 64 * 1024)
+        .unwrap();
+    let ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = P0TlsConfig::new(
+        root_store_with(&bundle.ca_cert),
+        seeded_crypto_provider(&seed).unwrap(),
+    )
+    .unwrap();
+    let creds = AwsCredentials::new(S3_ACCESS_KEY, S3_SECRET_KEY).unwrap();
+    let cfg = S3Config::new(
+        S3_HOST,
+        SERVER_IP,
+        S3_BUCKET,
+        S3_REGION,
+        creds,
+        MIN_UNIX_FLOOR,
+    )
+    .unwrap();
+    let driver = LoopbackDriver {
+        server,
+        now_ns: 0,
+        now_unix: NOW_UNIX_VALID,
+        retries: 0,
+    };
+    let mut store = S3ObjectStore::new(cfg, ep, tls_cfg, driver).unwrap();
+    let got = store.get_object("big/1mib").expect("1 MiB GET succeeds");
+    assert_eq!(got.len(), payload.len());
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn gcs_low_progress_308_cancels_session() {
+    // P2-10: 1-byte acks on 308 Resume Incomplete must abort after bounded rounds.
+    let bundle = make_cert_bundle(
+        TestKey::p256([0x55; 32]),
+        TestKey::p256([0x66; 32]),
+        &[GCS_HOST],
+    );
+    let state = Arc::new(Mutex::new(GcsServerState::default()));
+    state.lock().unwrap().corrupt_resume_tiny_ack = true;
+    let mut store = make_gcs_client(&bundle, state.clone(), false, 82, 512, 512);
+    let data = vec![0xABu8; 1024];
+    assert_eq!(
+        store.put_object("t1/slow-308", &data),
+        Err(ObjectStoreError::IoError)
+    );
+    assert_eq!(store.last_error(), Some(&ClientError::InvalidResumeRange));
+    let st = state.lock().unwrap();
+    assert_eq!(st.cancelled_sessions.len(), 1);
+    assert!(st.requests_seen <= 16);
 }

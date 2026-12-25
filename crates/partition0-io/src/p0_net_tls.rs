@@ -1774,6 +1774,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         // Drive rustls UnbufferedClientConnection state machine.
         let mut newly_completed = false;
         let mut should_abort = false;
+        let mut rx_backpressured = false;
         let mut pt_chunk = Zeroizing::new(Vec::new());
 
         for _ in 0..MAX_PROCESS_ITERS_PER_POLL {
@@ -1790,6 +1791,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                     while let Some(next_len) = read_traffic.peek_len() {
                         if session.plaintext_rx.len().saturating_add(next_len.get()) > cfg_pt_rx {
                             // Apply backpressure: leave remaining records queued inside rustls.
+                            rx_backpressured = true;
                             break;
                         }
                         match read_traffic.next_record() {
@@ -1964,11 +1966,14 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         // Check for abrupt TCP close / RST without TLS close_notify — regardless of
         // whether partial TLS record bytes remain in `incoming_tls` or authenticated
         // bytes remain unread in `plaintext_rx` (which `read_plaintext` drains first
-        // before returning `PeerClosedWithoutCloseNotify`).
+        // before returning `PeerClosedWithoutCloseNotify`). Do not fail prematurely
+        // while `plaintext_rx` backpressure paused draining already-received records
+        // (including a queued `close_notify`).
         if session.terminal_error.is_none()
             && !session.tls_closed
             && !session.peer_close_notify
             && tcp_done_recv
+            && !rx_backpressured
         {
             socket.abort();
             session.fail_preserving_authenticated_rx(P0NetError::PeerClosedWithoutCloseNotify);
