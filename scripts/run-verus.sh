@@ -11,6 +11,7 @@ VERUS_FILES=(
     "verify/verus/hv_disjointness.rs"
     "verify/verus/hv_pte_confinement.rs"
     "verify/verus/hv_context_quantum.rs"
+    "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/snapfs_block_conservation.rs"
     "verify/verus/virtio_ring_progress.rs"
@@ -168,4 +169,114 @@ if errors:
         print(f"error: {e}", file=sys.stderr)
     sys.exit(1)
 print(f"HV44 constants drift check OK ({len(checked)} constants matched)")
+PY
+
+echo "Checking HV46 mirrored constants against cvm-hv and hv-abi..."
+python3 - "${REPO_ROOT}" <<'PY'
+import ast, pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+sources = [
+    root / "crates/hv-abi/src/hypercall.rs",
+    root / "crates/hv-abi/src/p0.rs",
+    root / "crates/hv-abi/src/arena.rs",
+    root / "crates/hv-abi/src/shared.rs",
+    root / "crates/cvm-hv/src/p0_gate.rs",
+    root / "crates/cvm-hv/src/partition_lifecycle.rs",
+    root / "crates/cvm-hv/src/partition_map.rs",
+    root / "crates/cvm-hv/src/context_switch.rs",
+    root / "crates/cvm-hv/src/dma_notify.rs",
+    root / "crates/cvm-hv/src/lapic.rs",
+    root / "crates/cvm-hv/src/elf_loader.rs",
+    root / "crates/cvm-hv/src/syscall.rs",
+]
+verus_file = root / "verify/verus/hv_p0_gate_lifecycle.rs"
+
+const_re = re.compile(r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
+int_suffix_re = re.compile(r"\b(0[xXbBoO][0-9a-fA-F_]+|[0-9][0-9_]*)(u8|u16|u32|u64|usize)\b")
+
+def parse_consts(path: pathlib.Path) -> dict[str, str]:
+    text = re.sub(r"//.*", "", path.read_text())
+    out = {}
+    for m in const_re.finditer(text):
+        name, expr = m.group(1), " ".join(m.group(2).split())
+        out.setdefault(name, expr)
+    return out
+
+def safe_eval(expr: str, env: dict[str, int]) -> int:
+    cleaned = int_suffix_re.sub(r"\1", expr)
+    tree = ast.parse(cleaned, mode="eval")
+    def ev(node):
+        if isinstance(node, ast.Expression): return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int): return node.value
+        if isinstance(node, ast.Name) and node.id in env: return env[node.id]
+        if isinstance(node, ast.BinOp):
+            l, r = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.BitOr): return l | r
+            if isinstance(node.op, ast.BitAnd): return l & r
+            if isinstance(node.op, ast.LShift): return l << r
+            if isinstance(node.op, ast.RShift): return l >> r
+            if isinstance(node.op, ast.Add): return l + r
+            if isinstance(node.op, ast.Sub): return l - r
+            if isinstance(node.op, ast.Mult): return l * r
+            if isinstance(node.op, ast.Div): return l // r
+        raise ValueError(f"unsupported expression: {expr!r}")
+    return ev(tree)
+
+def resolve_all(raw: dict[str, str]) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for _ in range(8):
+        progressed = False
+        for k, v in raw.items():
+            if k in vals:
+                continue
+            try:
+                vals[k] = safe_eval(v, vals)
+                progressed = True
+            except (SyntaxError, ValueError, KeyError):
+                pass
+        if not progressed:
+            break
+    return vals
+
+src_raw: dict[str, str] = {}
+for p in sources:
+    for k, v in parse_consts(p).items():
+        src_raw.setdefault(k, v)
+src_vals = resolve_all(src_raw)
+verus_vals = resolve_all(parse_consts(verus_file))
+
+checked = [
+    "MAX_HPA_END", "PAGE_SIZE", "LARGE_PAGE_SIZE", "USER_VA_LIMIT",
+    "KERNEL_ASID", "MAX_USER_ASIDS", "MAX_AGENTS", "MAX_P0_WORKERS",
+    "MAX_CORES", "MAX_PARTITIONS", "AGENT_FIXED_KERNEL_MEM", "STATIC_DMA_ARENA_SIZE",
+    "PARTITION_ZERO_ID", "P0_CALL_BASE",
+    "P0_EV_TIMER", "P0_EV_AGENT_DOORBELL", "P0_EV_BOUNCE_COMP", "P0_EV_SNAP_ACK", "P0_EV_ALL_VALID",
+    "EV_TIMER", "EV_VIRTIO_BLK", "EV_VIRTIO_NET", "EV_SNAP_DOORBELL", "EV_ALL_VALID",
+    "SNAP_CTRL_G2P_DATA_OFFSET", "SNAP_CTRL_G2P_DATA_LEN", "SNAP_CTRL_G2P_SLOT_SIZE", "SNAP_CTRL_G2P_SLOTS",
+    "LAPIC_TIMER_VECTOR", "DOORBELL_IPI_VECTOR", "EVENT_INJECT_IPI_VECTOR", "SVR_SPURIOUS_VECTOR",
+    "EVENT_IRQ_STUB_OFFSET", "EVENT_IRQ_STUB_MAX_LEN", "EVENT_IRQ_STUB_STRIDE",
+    "RFLAGS_ALWAYS_1", "RFLAGS_TF", "RFLAGS_IF", "RFLAGS_IOPL_MASK",
+    "RFLAGS_NT", "RFLAGS_RF", "RFLAGS_AC", "RFLAGS_SYSRET_FORBIDDEN_MASK",
+    "INITIAL_CPL3_RFLAGS",
+    "XSAVE_AREA_ALIGN", "XSAVE_MIN_SIZE", "XSAVE_MAX_AREA_SIZE",
+    "DEFAULT_FCW", "DEFAULT_MXCSR", "DEFAULT_MXCSR_MASK",
+    "XCR0_X87", "XCR0_SSE", "XCR0_AVX", "XCR0_OPMASK",
+    "XCR0_ZMM_HI256", "XCR0_HI16_ZMM", "XCR0_AVX512_MASK", "XCR0_SUPPORTED_MASK",
+]
+
+errors = []
+for name in checked:
+    if name not in src_vals:
+        errors.append(f"missing source constant: {name}")
+    elif name not in verus_vals:
+        errors.append(f"missing Verus constant: {name}")
+    elif src_vals[name] != verus_vals[name]:
+        errors.append(f"constant drift for {name}: source={src_vals[name]:#x}, verus={verus_vals[name]:#x}")
+
+if errors:
+    for e in errors:
+        print(f"error: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"HV46 constants drift check OK ({len(checked)} constants matched)")
 PY
