@@ -27,6 +27,7 @@ use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Duration;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
+use virtio_guest::net::NET_MAX_PAYLOAD_LEN;
 
 use crate::checksum::{IP_PROTO_TCP, IP_PROTO_UDP};
 use crate::config::{L3Config, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
@@ -38,9 +39,18 @@ use crate::transport::NetTokenTransport;
 /// datagram payloads (design §7.1).
 pub const IPV4_UDP_BASE_HDR_LEN: usize = 28;
 
-/// Returns the maximum UDP payload length permitted by `ext_mtu` (`ext_mtu - 28`).
+/// Returns the maximum UDP payload length permitted by `ext_mtu`
+/// (`min(ext_mtu, NET_MAX_PAYLOAD_LEN) - 28`).
+///
+/// Clamping against [`NET_MAX_PAYLOAD_LEN`] (`65_524`) ensures callers cannot reach the
+/// 64 KiB transport buffer ceiling even if an unvalidated `ext_mtu > 65_524` is passed.
 pub const fn max_udp_payload_len(ext_mtu: u16) -> usize {
-    (ext_mtu as usize).saturating_sub(IPV4_UDP_BASE_HDR_LEN)
+    let capped = if (ext_mtu as usize) < NET_MAX_PAYLOAD_LEN {
+        ext_mtu as usize
+    } else {
+        NET_MAX_PAYLOAD_LEN
+    };
+    capped.saturating_sub(IPV4_UDP_BASE_HDR_LEN)
 }
 
 // Linux x86-64 socket domain, type, flag, level, option, and shutdown constants.
@@ -135,6 +145,8 @@ pub const EPOLLRDHUP: u32 = 0x2000;
 pub const DEFAULT_MAX_SOCKETS: usize = 64;
 /// Default hard cap on per-listener TCP backlog slots.
 pub const DEFAULT_MAX_LISTEN_BACKLOG: usize = 16;
+/// Default global budget for extra listener backlog sockets (beyond 1 reserved slot per handle).
+pub const DEFAULT_MAX_EXTRA_LISTENER_SLOTS: usize = 128;
 /// Default per-socket TCP RX ring buffer size in bytes.
 pub const DEFAULT_TCP_RX_BUF_BYTES: usize = 16_384;
 /// Default per-socket TCP TX ring buffer size in bytes.
@@ -153,6 +165,23 @@ pub const DEFAULT_EPHEMERAL_PORT_START: u16 = 32_768;
 pub const DEFAULT_EPHEMERAL_PORT_END: u16 = 39_999;
 /// Default TCP keepalive interval in seconds when `SO_KEEPALIVE` is enabled.
 pub const DEFAULT_TCP_KEEPALIVE_SECS: u32 = 7_200;
+/// Default TCP connection/retransmit timeout in nanoseconds (30 s).
+pub const DEFAULT_TCP_TIMEOUT_NS: u64 = 30_000_000_000;
+/// Default TCP listener `SynReceived` handshake timeout in nanoseconds (10 s).
+pub const DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Default deadline for `pending_close` sockets waiting to flush FIN/RST (10 s).
+pub const DEFAULT_PENDING_CLOSE_TIMEOUT_NS: u64 = 10_000_000_000;
+
+/// Maximum permitted `SocketTableConfig::max_sockets` (bounds `slot as u32` casts).
+pub const MAX_CONFIG_SOCKETS: usize = 65_536;
+/// Maximum permitted `SocketTableConfig::max_listen_backlog`.
+pub const MAX_CONFIG_LISTEN_BACKLOG: usize = 1_024;
+/// Maximum permitted `SocketTableConfig::max_extra_listener_slots`.
+pub const MAX_CONFIG_EXTRA_LISTENER_SLOTS: usize = 4_096;
+/// Maximum permitted per-socket ring buffer capacity in bytes (fits safely in `i32`).
+pub const MAX_CONFIG_RING_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum permitted UDP packet metadata queue depth.
+pub const MAX_CONFIG_UDP_PACKETS: usize = 4_096;
 
 /// Bitmask of Linux `poll` / `epoll` readiness events for a socket.
 ///
@@ -675,7 +704,7 @@ pub trait SocketOps {
 /// Bounded resource and ring-buffer configuration for [`SmoltcpSocketTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketTableConfig {
-    /// External path MTU in bytes (must be `>= MIN_EXT_MTU`).
+    /// External path MTU in bytes (must be in `MIN_EXT_MTU..=NET_MAX_PAYLOAD_LEN`).
     pub ext_mtu: u16,
     /// External TCP MSS in bytes (must be in `MIN_TCP_MSS..=ext_mtu - 40`).
     pub ext_mss: u16,
@@ -683,8 +712,11 @@ pub struct SocketTableConfig {
     pub local_ip: [u8; 4],
     /// Hard cap on simultaneously open user [`SocketHandleId`] descriptors.
     pub max_sockets: usize,
-    /// Hard cap on per-listener TCP backlog slots (`listener_slots + accept_queue`).
+    /// Hard cap on per-listener TCP backlog slots (`slots + accept_queue`).
     pub max_listen_backlog: usize,
+    /// Global budget for extra listener backlog sockets beyond 1 reserved backing slot per open
+    /// user handle, preventing listener pools from starving `socket()`.
+    pub max_extra_listener_slots: usize,
     /// Per-socket TCP receive ring buffer capacity in bytes.
     pub tcp_rx_buf_bytes: usize,
     /// Per-socket TCP transmit ring buffer capacity in bytes.
@@ -700,6 +732,17 @@ pub struct SocketTableConfig {
     /// Inclusive ephemeral port range `(start, end)` (defaults to `32_768..=39_999`, disjoint
     /// from `IO12`'s `40_000..=60_000` NAPT range).
     pub ephemeral_port_range: (u16, u16),
+    /// Seed used to pick the initial ephemeral port offset within `ephemeral_port_range`
+    /// (populated from [`L3Config::random_seed`] by [`Self::from_l3_config`]; subsequent ports
+    /// walk linearly from that offset).
+    pub ephemeral_port_seed: u64,
+    /// Default timeout for active TCP connections/connects in nanoseconds.
+    pub tcp_timeout_ns: u64,
+    /// Timeout for half-open `SynReceived` listener backing slots in nanoseconds.
+    pub tcp_handshake_timeout_ns: u64,
+    /// Maximum time a closed/aborted TCP socket may stay in `pending_close` awaiting FIN/RST
+    /// completion in nanoseconds.
+    pub pending_close_timeout_ns: u64,
 }
 
 impl SocketTableConfig {
@@ -711,6 +754,7 @@ impl SocketTableConfig {
             local_ip: cfg.ipv4_addr().octets(),
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_listen_backlog: DEFAULT_MAX_LISTEN_BACKLOG,
+            max_extra_listener_slots: DEFAULT_MAX_EXTRA_LISTENER_SLOTS,
             tcp_rx_buf_bytes: DEFAULT_TCP_RX_BUF_BYTES,
             tcp_tx_buf_bytes: DEFAULT_TCP_TX_BUF_BYTES,
             udp_rx_buf_bytes: DEFAULT_UDP_RX_BUF_BYTES,
@@ -718,17 +762,26 @@ impl SocketTableConfig {
             udp_rx_packets: DEFAULT_UDP_RX_PACKETS,
             udp_tx_packets: DEFAULT_UDP_TX_PACKETS,
             ephemeral_port_range: (DEFAULT_EPHEMERAL_PORT_START, DEFAULT_EPHEMERAL_PORT_END),
+            ephemeral_port_seed: cfg.random_seed(),
+            tcp_timeout_ns: DEFAULT_TCP_TIMEOUT_NS,
+            tcp_handshake_timeout_ns: DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS,
+            pending_close_timeout_ns: DEFAULT_PENDING_CLOSE_TIMEOUT_NS,
         }
     }
 
-    /// Returns the total cap on backing `smoltcp` sockets (`max_sockets + max_listen_backlog`).
+    /// Returns the total cap on backing `smoltcp` sockets
+    /// (`max_sockets + max_extra_listener_slots`).
+    ///
+    /// One backing slot is always reserved per unused user handle slot so listener pools
+    /// cannot starve [`SmoltcpSocketTable::socket`].
     pub const fn max_backing_sockets(&self) -> usize {
-        self.max_sockets.saturating_add(self.max_listen_backlog)
+        self.max_sockets
+            .saturating_add(self.max_extra_listener_slots)
     }
 
-    /// Validates all MTU, MSS, cap, ring-size, and ephemeral-port invariants fail-closed.
+    /// Validates all MTU, MSS, cap, ring-size, timeout, and ephemeral-port invariants fail-closed.
     pub fn validate(&self) -> Result<(), SocketError> {
-        if self.ext_mtu < MIN_EXT_MTU {
+        if self.ext_mtu < MIN_EXT_MTU || (self.ext_mtu as usize) > NET_MAX_PAYLOAD_LEN {
             return Err(SocketError::InvalidArgument);
         }
         let max_mss = self.ext_mtu.saturating_sub(IPV4_TCP_BASE_HDR_LEN);
@@ -736,20 +789,35 @@ impl SocketTableConfig {
             return Err(SocketError::InvalidArgument);
         }
         if self.max_sockets == 0
+            || self.max_sockets > MAX_CONFIG_SOCKETS
             || self.max_listen_backlog == 0
+            || self.max_listen_backlog > MAX_CONFIG_LISTEN_BACKLOG
+            || self.max_extra_listener_slots > MAX_CONFIG_EXTRA_LISTENER_SLOTS
             || self.tcp_rx_buf_bytes == 0
+            || self.tcp_rx_buf_bytes > MAX_CONFIG_RING_BYTES
             || self.tcp_tx_buf_bytes == 0
+            || self.tcp_tx_buf_bytes > MAX_CONFIG_RING_BYTES
             || self.udp_rx_buf_bytes == 0
+            || self.udp_rx_buf_bytes > MAX_CONFIG_RING_BYTES
             || self.udp_tx_buf_bytes == 0
+            || self.udp_tx_buf_bytes > MAX_CONFIG_RING_BYTES
             || self.udp_rx_packets == 0
+            || self.udp_rx_packets > MAX_CONFIG_UDP_PACKETS
             || self.udp_tx_packets == 0
+            || self.udp_tx_packets > MAX_CONFIG_UDP_PACKETS
         {
             return Err(SocketError::InvalidArgument);
         }
         if self
             .max_sockets
-            .checked_add(self.max_listen_backlog)
+            .checked_add(self.max_extra_listener_slots)
             .is_none()
+        {
+            return Err(SocketError::InvalidArgument);
+        }
+        if self.tcp_timeout_ns == 0
+            || self.tcp_handshake_timeout_ns == 0
+            || self.pending_close_timeout_ns == 0
         {
             return Err(SocketError::InvalidArgument);
         }
@@ -772,7 +840,12 @@ pub struct PollOutcome {
     pub rx_notify: bool,
     /// Whether the guest should notify the hypervisor of newly queued TX frames.
     pub tx_notify: bool,
-    /// Live sockets whose [`SocketReadiness`] changed during this poll pass.
+    /// Live sockets whose [`SocketReadiness`] bitmask changed during this poll pass.
+    ///
+    /// **Edge-triggered (`EPOLLET`) caveat:** entries fire only on bit transitions
+    /// (`old_readiness != new_readiness`). Newly arriving data on an already-`EPOLLIN` socket
+    /// produces no additional entry, so `LX15` must drain `EPOLLET` sockets until `EAGAIN` (or
+    /// track per-socket RX/TX activity separately).
     pub readiness_changes: Vec<(SocketHandleId, SocketReadiness)>,
 }
 
@@ -787,10 +860,11 @@ struct SocketOptions {
     linger_secs: u32,
     hop_limit: Option<u8>,
     nodelay: bool,
+    tcp_timeout_ns: u64,
 }
 
-impl Default for SocketOptions {
-    fn default() -> Self {
+impl SocketOptions {
+    const fn from_config(config: &SocketTableConfig) -> Self {
         Self {
             reuse_addr: false,
             reuse_port: false,
@@ -801,6 +875,7 @@ impl Default for SocketOptions {
             linger_secs: 0,
             hop_limit: None,
             nodelay: false,
+            tcp_timeout_ns: config.tcp_timeout_ns,
         }
     }
 }
@@ -812,6 +887,12 @@ struct PendingAccepted {
     peer: SocketAddrV4,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListenerSlot {
+    handle: SocketHandle,
+    syn_received_at_ns: Option<u64>,
+}
+
 enum TcpRole {
     Active {
         handle: SocketHandle,
@@ -819,7 +900,7 @@ enum TcpRole {
     Listening {
         backlog: usize,
         endpoint: SocketAddrV4,
-        slots: Vec<SocketHandle>,
+        slots: Vec<ListenerSlot>,
         accept_queue: VecDeque<PendingAccepted>,
     },
 }
@@ -833,7 +914,9 @@ enum SocketProtocolState {
         was_connected: bool,
         peer_closed: bool,
         reset_detected: bool,
-        local_aborted: bool,
+        last_activity_ns: u64,
+        last_send_queue: usize,
+        last_recv_queue: usize,
         local_addr: Option<SocketAddrV4>,
         last_peer: Option<SocketAddrV4>,
     },
@@ -885,6 +968,9 @@ impl SocketEntry {
 struct PendingClose {
     handle: SocketHandle,
     abort: bool,
+    deadline_ns: u64,
+    local: Option<SocketAddrV4>,
+    remote: Option<SocketAddrV4>,
 }
 
 /// Bounded `smoltcp` socket table managing TCP and UDP sockets behind generation-checked handles.
@@ -897,6 +983,7 @@ pub struct SmoltcpSocketTable {
     open_count: usize,
     backing_socket_count: usize,
     next_ephemeral_port: u16,
+    last_now_ns: u64,
 }
 
 impl SmoltcpSocketTable {
@@ -908,7 +995,9 @@ impl SmoltcpSocketTable {
         let mut slots = Vec::with_capacity(config.max_sockets);
         slots.resize_with(config.max_sockets, || None);
         let generations = vec![1u32; config.max_sockets];
-        let next_ephemeral_port = config.ephemeral_port_range.0;
+        let (start, end) = config.ephemeral_port_range;
+        let span = u64::from(end) - u64::from(start) + 1;
+        let next_ephemeral_port = start + (config.ephemeral_port_seed % span) as u16;
         Ok(Self {
             config,
             sockets: SocketSet::new(storage),
@@ -918,6 +1007,7 @@ impl SmoltcpSocketTable {
             open_count: 0,
             backing_socket_count: 0,
             next_ephemeral_port,
+            last_now_ns: 0,
         })
     }
 
@@ -941,7 +1031,12 @@ impl SmoltcpSocketTable {
         self.backing_socket_count
     }
 
-    /// Returns the maximum UDP payload size (`ext_mtu - 28`).
+    /// Returns the number of closed/aborted TCP sockets still awaiting FIN/RST completion.
+    pub fn pending_close_count(&self) -> usize {
+        self.pending_close.len()
+    }
+
+    /// Returns the maximum UDP payload size (`min(ext_mtu, NET_MAX_PAYLOAD_LEN) - 28`).
     pub const fn max_udp_payload_len(&self) -> usize {
         max_udp_payload_len(self.config.ext_mtu)
     }
@@ -961,13 +1056,18 @@ impl SmoltcpSocketTable {
     }
 
     /// Polls `iface` + `device` at `now_ns`, reconciles TCP state transitions and listener pools,
-    /// and collects any readiness transitions for `LX15` wakeup/epoll integration.
+    /// and collects readiness bit-transition deltas for `LX15` wakeup/epoll integration.
+    ///
+    /// Note: [`PollOutcome::readiness_changes`] fires only on bit transitions
+    /// (`old_readiness != new_readiness`). See [`PollOutcome::readiness_changes`] for `EPOLLET`
+    /// guidance.
     pub fn poll<T: NetTokenTransport>(
         &mut self,
         iface: &mut L3Interface,
         device: &mut NetDevice<T>,
         now_ns: u64,
     ) -> PollOutcome {
+        self.last_now_ns = now_ns;
         let now = instant_from_nanos(now_ns);
         let poll_res = iface.poll(now, device, &mut self.sockets);
         let socket_state_changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
@@ -977,7 +1077,7 @@ impl SmoltcpSocketTable {
         let rx_notify = device.take_rx_notify();
         let tx_notify = device.take_tx_notify();
 
-        self.reclaim_pending_close();
+        self.reclaim_pending_close(now_ns);
         let readiness_changes = self.sync_all_state();
 
         PollOutcome {
@@ -989,14 +1089,20 @@ impl SmoltcpSocketTable {
         }
     }
 
-    fn reclaim_pending_close(&mut self) {
+    fn reclaim_pending_close(&mut self, now_ns: u64) {
         let count = self.pending_close.len();
         for _ in 0..count {
             let Some(pending) = self.pending_close.pop_front() else {
                 break;
             };
-            let st = self.sockets.get::<tcp::Socket<'_>>(pending.handle).state();
-            if pending.abort || matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
+            let (st, tuple_cleared) = {
+                let sock = self.sockets.get::<tcp::Socket<'_>>(pending.handle);
+                (sock.state(), sock.remote_endpoint().is_none())
+            };
+            let rst_sent = pending.abort && st == tcp::State::Closed && tuple_cleared;
+            let finished =
+                !pending.abort && matches!(st, tcp::State::Closed | tcp::State::TimeWait);
+            if rst_sent || finished || now_ns >= pending.deadline_ns {
                 self.remove_socket_handle(pending.handle);
             } else {
                 self.pending_close.push_back(pending);
@@ -1063,10 +1169,11 @@ impl SmoltcpSocketTable {
         }
         let slot_idx = self.find_free_slot().ok_or(SocketError::TooManyOpenFiles)?;
 
+        let default_opts = SocketOptions::from_config(&self.config);
         let handle = if is_tcp {
-            self.add_tcp_socket(SocketOptions::default())?
+            self.add_tcp_socket(default_opts)?
         } else {
-            self.add_udp_socket(SocketOptions::default())?
+            self.add_udp_socket(default_opts)?
         };
 
         let generation = self.generations[slot_idx];
@@ -1079,7 +1186,9 @@ impl SmoltcpSocketTable {
                 was_connected: false,
                 peer_closed: false,
                 reset_detected: false,
-                local_aborted: false,
+                last_activity_ns: self.last_now_ns,
+                last_send_queue: 0,
+                last_recv_queue: 0,
                 local_addr: None,
                 last_peer: None,
             }
@@ -1094,7 +1203,7 @@ impl SmoltcpSocketTable {
         let entry = SocketEntry {
             generation,
             nonblock,
-            options: SocketOptions::default(),
+            options: default_opts,
             shutdown_rd: false,
             shutdown_wr: false,
             pending_error: None,
@@ -1225,16 +1334,38 @@ impl SmoltcpSocketTable {
         };
 
         if already_listening {
+            let mut to_remove = Vec::new();
             if let Some(SocketEntry {
                 proto:
                     SocketProtocolState::Tcp {
-                        role: TcpRole::Listening { backlog: b, .. },
+                        role:
+                            TcpRole::Listening {
+                                backlog: b,
+                                slots,
+                                accept_queue,
+                                ..
+                            },
                         ..
                     },
                 ..
             }) = self.slots[slot_idx].as_mut()
             {
                 *b = effective_backlog;
+                // Shrink idle `Listen` slots when backlog decreases; already-established
+                // unaccepted children in `accept_queue` and in-flight `SynReceived` slots are
+                // left intact until accepted, closed, or timed out.
+                while slots.len() + accept_queue.len() > effective_backlog {
+                    let Some(pos) = slots.iter().position(|s| {
+                        self.sockets.get::<tcp::Socket<'_>>(s.handle).state() == tcp::State::Listen
+                    }) else {
+                        break;
+                    };
+                    let removed = slots.swap_remove(pos);
+                    to_remove.push(removed.handle);
+                }
+            }
+            for h in to_remove {
+                self.remove_socket_handle(h);
             }
             self.sync_slot_state(slot_idx);
             self.refresh_cached_readiness(slot_idx);
@@ -1267,7 +1398,7 @@ impl SmoltcpSocketTable {
         };
         {
             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(first_handle);
-            apply_tcp_options(sock, current_options);
+            apply_tcp_listener_options(sock, current_options, self.config.tcp_handshake_timeout_ns);
             sock.listen(listen_ep).map_err(|err| match err {
                 tcp::ListenError::InvalidState => SocketError::InvalidArgument,
                 tcp::ListenError::Unaddressable => SocketError::AddressNotAvailable,
@@ -1275,14 +1406,17 @@ impl SmoltcpSocketTable {
         }
 
         let mut slots_vec = Vec::with_capacity(effective_backlog);
-        slots_vec.push(first_handle);
-        // Pre-populate remaining backlog slots up to the global backing cap so concurrent SYNs
-        // are accepted cleanly up to `effective_backlog` and rejected once full.
+        slots_vec.push(ListenerSlot {
+            handle: first_handle,
+            syn_received_at_ns: None,
+        });
+        // Pre-populate remaining backlog slots using only the extra listener budget so we never
+        // steal the 1-per-handle slots reserved for future `socket()` calls.
         while slots_vec.len() < effective_backlog {
-            if self.backing_socket_count >= self.config.max_backing_sockets() {
+            if !self.can_alloc_extra_listener_slot() {
                 break;
             }
-            let h = match self.add_tcp_socket(current_options) {
+            let h = match self.add_tcp_listener_extra_socket(current_options) {
                 Ok(h) => h,
                 Err(_) => break,
             };
@@ -1291,7 +1425,10 @@ impl SmoltcpSocketTable {
                 self.remove_socket_handle(h);
                 break;
             }
-            slots_vec.push(h);
+            slots_vec.push(ListenerSlot {
+                handle: h,
+                syn_received_at_ns: None,
+            });
         }
 
         if let Some(entry) = self.slots[slot_idx].as_mut() {
@@ -1308,7 +1445,9 @@ impl SmoltcpSocketTable {
                 was_connected: false,
                 peer_closed: false,
                 reset_detected: false,
-                local_aborted: false,
+                last_activity_ns: self.last_now_ns,
+                last_send_queue: 0,
+                last_recv_queue: 0,
                 local_addr: Some(endpoint),
                 last_peer: None,
             };
@@ -1416,7 +1555,9 @@ impl SmoltcpSocketTable {
                     was_connected: true,
                     peer_closed,
                     reset_detected: false,
-                    local_aborted: false,
+                    last_activity_ns: self.last_now_ns,
+                    last_send_queue: 0,
+                    last_recv_queue: 0,
                     local_addr: Some(pending.local),
                     last_peer: Some(pending.peer),
                 },
@@ -1540,6 +1681,10 @@ impl SmoltcpSocketTable {
         };
         let local_ep = SocketAddrV4::new(local_ip, local_port);
 
+        if self.has_tcp_tuple_conflict(local_ep, addr, Some(slot_idx)) {
+            return Err(SocketError::AddressNotAvailable);
+        }
+
         {
             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(handle);
             apply_tcp_options(sock, opts);
@@ -1554,6 +1699,7 @@ impl SmoltcpSocketTable {
             })?;
         }
 
+        let now_ns = self.last_now_ns;
         if let Some(entry) = self.slots[slot_idx].as_mut() {
             entry.pending_error = None;
             if let SocketProtocolState::Tcp {
@@ -1563,7 +1709,9 @@ impl SmoltcpSocketTable {
                 local_addr,
                 last_peer,
                 reset_detected,
-                local_aborted,
+                last_activity_ns,
+                last_send_queue,
+                last_recv_queue,
                 ..
             } = &mut entry.proto
             {
@@ -1573,7 +1721,9 @@ impl SmoltcpSocketTable {
                 *local_addr = Some(local_ep);
                 *last_peer = Some(addr);
                 *reset_detected = false;
-                *local_aborted = false;
+                *last_activity_ns = now_ns;
+                *last_send_queue = 0;
+                *last_recv_queue = 0;
             }
         }
         self.refresh_cached_readiness(slot_idx);
@@ -1989,7 +2139,12 @@ impl SmoltcpSocketTable {
                     ..
                 } => {
                     let st = self.sockets.get::<tcp::Socket<'_>>(*handle).state();
-                    if !*was_connected && st == tcp::State::Closed {
+                    if !*was_connected
+                        && matches!(
+                            st,
+                            tcp::State::Closed | tcp::State::SynSent | tcp::State::SynReceived
+                        )
+                    {
                         return Err(SocketError::NotConnected);
                     }
                     if shut_wr {
@@ -2023,8 +2178,9 @@ impl SmoltcpSocketTable {
         Ok(())
     }
 
-    /// Closes a socket, removes all backing `smoltcp` handles, and bumps the slot generation so
-    /// stale handles are permanently rejected with [`SocketError::BadFileDescriptor`].
+    /// Closes a socket, releases or queues its backing `smoltcp` handles, and bumps the slot
+    /// generation (wrapping past `0`) so stale handles are rejected with
+    /// [`SocketError::BadFileDescriptor`] until the `u32` generation wraps after `2^32 - 1` closes.
     pub fn close(&mut self, id: SocketHandleId) -> Result<(), SocketError> {
         let slot_idx = self.validate_handle(id)?;
         let entry = self.slots[slot_idx]
@@ -2032,28 +2188,47 @@ impl SmoltcpSocketTable {
             .ok_or(SocketError::BadFileDescriptor)?;
         self.open_count = self.open_count.saturating_sub(1);
 
-        // Advance generation strictly (skipping 0) so reused slots never alias stale handles.
+        // Advance generation strictly (skipping 0) so reused slots do not alias stale handles.
         let next_gen = self.generations[slot_idx].wrapping_add(1);
         self.generations[slot_idx] = if next_gen == 0 { 1 } else { next_gen };
 
         let abort_on_close = entry.options.linger_on && entry.options.linger_secs == 0;
+        let deadline_ns = self
+            .last_now_ns
+            .saturating_add(self.config.pending_close_timeout_ns);
         match entry.proto {
-            SocketProtocolState::Tcp { role, .. } => match role {
+            SocketProtocolState::Tcp {
+                role,
+                local_addr,
+                last_peer,
+                ..
+            } => match role {
                 TcpRole::Active { handle } => {
-                    let st = {
+                    let (st, local, remote) = {
                         let sock = self.sockets.get_mut::<tcp::Socket<'_>>(handle);
                         let prev = sock.state();
+                        let l = sock
+                            .local_endpoint()
+                            .and_then(SocketAddrV4::from_ip_endpoint)
+                            .or(local_addr);
+                        let r = sock
+                            .remote_endpoint()
+                            .and_then(SocketAddrV4::from_ip_endpoint)
+                            .or(last_peer);
                         if abort_on_close {
                             sock.abort();
                         } else {
                             sock.close();
                         }
-                        prev
+                        (prev, l, r)
                     };
                     if abort_on_close && !matches!(st, tcp::State::Closed | tcp::State::Listen) {
                         self.pending_close.push_back(PendingClose {
                             handle,
                             abort: true,
+                            deadline_ns,
+                            local,
+                            remote,
                         });
                     } else if !abort_on_close
                         && matches!(
@@ -2070,6 +2245,9 @@ impl SmoltcpSocketTable {
                         self.pending_close.push_back(PendingClose {
                             handle,
                             abort: false,
+                            deadline_ns,
+                            local,
+                            remote,
                         });
                     } else {
                         self.remove_socket_handle(handle);
@@ -2080,12 +2258,19 @@ impl SmoltcpSocketTable {
                     accept_queue,
                     ..
                 } => {
-                    for h in slots {
-                        let st = {
+                    for s in slots {
+                        let h = s.handle;
+                        let (st, local, remote) = {
                             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(h);
                             let prev = sock.state();
+                            let l = sock
+                                .local_endpoint()
+                                .and_then(SocketAddrV4::from_ip_endpoint);
+                            let r = sock
+                                .remote_endpoint()
+                                .and_then(SocketAddrV4::from_ip_endpoint);
                             sock.abort();
-                            prev
+                            (prev, l, r)
                         };
                         if matches!(st, tcp::State::Closed | tcp::State::Listen) {
                             self.remove_socket_handle(h);
@@ -2093,6 +2278,9 @@ impl SmoltcpSocketTable {
                             self.pending_close.push_back(PendingClose {
                                 handle: h,
                                 abort: true,
+                                deadline_ns,
+                                local,
+                                remote,
                             });
                         }
                     }
@@ -2109,6 +2297,9 @@ impl SmoltcpSocketTable {
                             self.pending_close.push_back(PendingClose {
                                 handle: p.handle,
                                 abort: true,
+                                deadline_ns,
+                                local: Some(p.local),
+                                remote: Some(p.peer),
                             });
                         }
                     }
@@ -2307,9 +2498,13 @@ impl SmoltcpSocketTable {
                 role: TcpRole::Listening { slots, .. },
                 ..
             }) => {
-                for h in slots {
-                    let sock = self.sockets.get_mut::<tcp::Socket<'_>>(*h);
-                    apply_tcp_options(sock, new_opts);
+                for s in slots {
+                    let sock = self.sockets.get_mut::<tcp::Socket<'_>>(s.handle);
+                    apply_tcp_listener_options(
+                        sock,
+                        new_opts,
+                        self.config.tcp_handshake_timeout_ns,
+                    );
                 }
             }
             Some(SocketProtocolState::Udp { handle, .. }) => {
@@ -2346,8 +2541,8 @@ impl SmoltcpSocketTable {
                 ..
             } => {
                 let has_ready = !accept_queue.is_empty()
-                    || slots.iter().any(|h| {
-                        is_acceptable_state(self.sockets.get::<tcp::Socket<'_>>(*h).state())
+                    || slots.iter().any(|s| {
+                        is_acceptable_state(self.sockets.get::<tcp::Socket<'_>>(s.handle).state())
                     });
                 if has_ready {
                     ev |= SocketReadiness::READABLE;
@@ -2410,7 +2605,6 @@ impl SmoltcpSocketTable {
                         if *reset_detected || entry.pending_error.is_some() {
                             ev |= SocketReadiness::READABLE
                                 | SocketReadiness::WRITABLE
-                                | SocketReadiness::ERR
                                 | SocketReadiness::HUP
                                 | SocketReadiness::RDHUP;
                         } else if *was_connected || *peer_closed || *connecting {
@@ -2455,6 +2649,8 @@ impl SmoltcpSocketTable {
             },
         }
 
+        let now_ns = self.last_now_ns;
+        let handshake_timeout_ns = self.config.tcp_handshake_timeout_ns;
         let mut listener_action = ListenerAction::None;
         if let Some(entry) = self.slots[slot_idx].as_mut() {
             match &mut entry.proto {
@@ -2471,7 +2667,7 @@ impl SmoltcpSocketTable {
                     let listen_ep = endpoint.to_listen_endpoint();
                     let mut idx = 0;
                     while idx < slots.len() {
-                        let h = slots[idx];
+                        let h = slots[idx].handle;
                         let sock = self.sockets.get_mut::<tcp::Socket<'_>>(h);
                         let st = sock.state();
                         if is_acceptable_state(st) {
@@ -2491,9 +2687,24 @@ impl SmoltcpSocketTable {
                             });
                             continue;
                         }
-                        if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
+                        if st == tcp::State::SynReceived {
+                            match slots[idx].syn_received_at_ns {
+                                None => slots[idx].syn_received_at_ns = Some(now_ns),
+                                Some(since)
+                                    if now_ns.saturating_sub(since) >= handshake_timeout_ns =>
+                                {
+                                    sock.abort();
+                                    let _ = sock.listen(listen_ep);
+                                    slots[idx].syn_received_at_ns = None;
+                                }
+                                Some(_) => {}
+                            }
+                        } else if st == tcp::State::Listen {
+                            slots[idx].syn_received_at_ns = None;
+                        } else if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
                             sock.abort();
                             let _ = sock.listen(listen_ep);
+                            slots[idx].syn_received_at_ns = None;
                         }
                         idx += 1;
                     }
@@ -2512,12 +2723,16 @@ impl SmoltcpSocketTable {
                     was_connected,
                     peer_closed,
                     reset_detected,
-                    local_aborted,
+                    last_activity_ns,
+                    last_send_queue,
+                    last_recv_queue,
                     last_peer,
                     ..
                 } => {
                     let sock = self.sockets.get::<tcp::Socket<'_>>(*handle);
                     let st = sock.state();
+                    let cur_send_q = sock.send_queue();
+                    let cur_recv_q = sock.recv_queue();
                     if let Some(ep) = sock
                         .remote_endpoint()
                         .and_then(SocketAddrV4::from_ip_endpoint)
@@ -2548,36 +2763,42 @@ impl SmoltcpSocketTable {
 
                     if st == tcp::State::Closed && *last_state != tcp::State::Closed {
                         let tuple_cleared = sock.remote_endpoint().is_none();
-                        if !*local_aborted {
-                            if !*was_connected
-                                && (*connecting || *last_state == tcp::State::SynSent)
-                            {
-                                let err = if tuple_cleared {
-                                    SocketError::ConnectionRefused
-                                } else {
-                                    SocketError::TimedOut
-                                };
-                                *reset_detected = true;
-                                entry.pending_error = Some(err);
-                            } else if matches!(
-                                *last_state,
-                                tcp::State::Established
-                                    | tcp::State::SynReceived
-                                    | tcp::State::FinWait1
-                                    | tcp::State::FinWait2
-                                    | tcp::State::CloseWait
-                                    | tcp::State::Closing
-                            ) {
-                                let err = if tuple_cleared {
-                                    SocketError::ConnectionReset
-                                } else {
-                                    SocketError::TimedOut
-                                };
-                                *reset_detected = true;
-                                entry.pending_error = Some(err);
-                            }
+                        let timed_out = !tuple_cleared
+                            || now_ns.saturating_sub(*last_activity_ns)
+                                >= entry.options.tcp_timeout_ns;
+                        if !*was_connected && (*connecting || *last_state == tcp::State::SynSent) {
+                            let err = if timed_out {
+                                SocketError::TimedOut
+                            } else {
+                                SocketError::ConnectionRefused
+                            };
+                            *reset_detected = true;
+                            entry.pending_error = Some(err);
+                        } else if matches!(
+                            *last_state,
+                            tcp::State::Established
+                                | tcp::State::SynReceived
+                                | tcp::State::FinWait1
+                                | tcp::State::FinWait2
+                                | tcp::State::CloseWait
+                                | tcp::State::Closing
+                        ) {
+                            let err = if timed_out {
+                                SocketError::TimedOut
+                            } else {
+                                SocketError::ConnectionReset
+                            };
+                            *reset_detected = true;
+                            entry.pending_error = Some(err);
                         }
+                    } else if (st != *last_state && st != tcp::State::Closed)
+                        || cur_send_q < *last_send_queue
+                        || cur_recv_q > *last_recv_queue
+                    {
+                        *last_activity_ns = now_ns;
                     }
+                    *last_send_queue = cur_send_q;
+                    *last_recv_queue = cur_recv_q;
                     *last_state = st;
                 }
                 SocketProtocolState::Udp {
@@ -2617,13 +2838,10 @@ impl SmoltcpSocketTable {
             }) = self.slots[slot_idx].as_ref()
             {
                 let current_total = slots.len() + accept_queue.len();
-                if current_total >= backlog
-                    || (self.backing_socket_count >= self.config.max_backing_sockets()
-                        && self.pending_close.is_empty())
-                {
+                if current_total >= backlog || !self.can_alloc_extra_listener_slot() {
                     break;
                 }
-                let Ok(h) = self.add_tcp_socket(opts) else {
+                let Ok(h) = self.add_tcp_listener_extra_socket(opts) else {
                     break;
                 };
                 let sock = self.sockets.get_mut::<tcp::Socket<'_>>(h);
@@ -2640,7 +2858,10 @@ impl SmoltcpSocketTable {
                     ..
                 }) = self.slots[slot_idx].as_mut()
                 {
-                    slots.push(h);
+                    slots.push(ListenerSlot {
+                        handle: h,
+                        syn_received_at_ns: None,
+                    });
                 } else {
                     self.remove_socket_handle(h);
                     break;
@@ -2686,7 +2907,42 @@ impl SmoltcpSocketTable {
         Ok(())
     }
 
-    fn ensure_backing_slot(&mut self) -> Result<(), SocketError> {
+    fn can_alloc_extra_listener_slot(&self) -> bool {
+        let reserved_for_future_handles = self.config.max_sockets.saturating_sub(self.open_count);
+        self.backing_socket_count
+            .saturating_add(1)
+            .saturating_add(reserved_for_future_handles)
+            <= self.config.max_backing_sockets()
+    }
+
+    fn reclaim_idle_listener_slot(&mut self) -> bool {
+        for slot in &mut self.slots {
+            let Some(entry) = slot.as_mut() else {
+                continue;
+            };
+            let SocketProtocolState::Tcp {
+                role: TcpRole::Listening { slots, .. },
+                ..
+            } = &mut entry.proto
+            else {
+                continue;
+            };
+            if slots.len() <= 1 {
+                continue;
+            }
+            if let Some(pos) = slots.iter().position(|s| {
+                self.sockets.get::<tcp::Socket<'_>>(s.handle).state() == tcp::State::Listen
+            }) {
+                let removed = slots.swap_remove(pos);
+                let _ = self.sockets.remove(removed.handle);
+                self.backing_socket_count = self.backing_socket_count.saturating_sub(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ensure_backing_slot_for_handle(&mut self) -> Result<(), SocketError> {
         if self.backing_socket_count < self.config.max_backing_sockets() {
             return Ok(());
         }
@@ -2694,11 +2950,21 @@ impl SmoltcpSocketTable {
             self.remove_socket_handle(old.handle);
             return Ok(());
         }
+        if self.reclaim_idle_listener_slot() {
+            return Ok(());
+        }
+        Err(SocketError::NoBufferSpace)
+    }
+
+    fn ensure_backing_slot_for_listener_extra(&mut self) -> Result<(), SocketError> {
+        if self.can_alloc_extra_listener_slot() {
+            return Ok(());
+        }
         Err(SocketError::NoBufferSpace)
     }
 
     fn add_tcp_socket(&mut self, opts: SocketOptions) -> Result<SocketHandle, SocketError> {
-        self.ensure_backing_slot()?;
+        self.ensure_backing_slot_for_handle()?;
         let rx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_rx_buf_bytes]);
         let tx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_tx_buf_bytes]);
         let mut sock = tcp::Socket::new(rx, tx);
@@ -2708,8 +2974,22 @@ impl SmoltcpSocketTable {
         Ok(handle)
     }
 
+    fn add_tcp_listener_extra_socket(
+        &mut self,
+        opts: SocketOptions,
+    ) -> Result<SocketHandle, SocketError> {
+        self.ensure_backing_slot_for_listener_extra()?;
+        let rx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_rx_buf_bytes]);
+        let tx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_tx_buf_bytes]);
+        let mut sock = tcp::Socket::new(rx, tx);
+        apply_tcp_listener_options(&mut sock, opts, self.config.tcp_handshake_timeout_ns);
+        let handle = self.sockets.add(sock);
+        self.backing_socket_count += 1;
+        Ok(handle)
+    }
+
     fn add_udp_socket(&mut self, opts: SocketOptions) -> Result<SocketHandle, SocketError> {
-        self.ensure_backing_slot()?;
+        self.ensure_backing_slot_for_handle()?;
         let rx = udp::PacketBuffer::new(
             vec![udp::PacketMetadata::EMPTY; self.config.udp_rx_packets],
             vec![0u8; self.config.udp_rx_buf_bytes],
@@ -2769,6 +3049,49 @@ impl SmoltcpSocketTable {
             }
         }
         Err(SocketError::AddressNotAvailable)
+    }
+
+    fn has_tcp_tuple_conflict(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        exclude_slot: Option<usize>,
+    ) -> bool {
+        let in_live = self.slots.iter().enumerate().any(|(idx, slot)| {
+            if Some(idx) == exclude_slot {
+                return false;
+            }
+            let Some(entry) = slot.as_ref() else {
+                return false;
+            };
+            match &entry.proto {
+                SocketProtocolState::Tcp {
+                    role: TcpRole::Active { handle },
+                    local_addr,
+                    last_peer,
+                    ..
+                } => {
+                    let st = self.sockets.get::<tcp::Socket<'_>>(*handle).state();
+                    if st == tcp::State::Closed {
+                        return false;
+                    }
+                    *local_addr == Some(local) && *last_peer == Some(remote)
+                }
+                SocketProtocolState::Tcp {
+                    role: TcpRole::Listening { accept_queue, .. },
+                    ..
+                } => accept_queue
+                    .iter()
+                    .any(|p| p.local == local && p.peer == remote),
+                SocketProtocolState::Udp { .. } => false,
+            }
+        });
+        if in_live {
+            return true;
+        }
+        self.pending_close
+            .iter()
+            .any(|p| p.local == Some(local) && p.remote == Some(remote))
     }
 
     fn has_port_conflict(
@@ -3012,9 +3335,30 @@ fn is_acceptable_state(st: tcp::State) -> bool {
     )
 }
 
+fn timeout_duration(timeout_ns: u64) -> Duration {
+    Duration::from_micros((timeout_ns / 1_000).max(1))
+}
+
 fn apply_tcp_options(sock: &mut tcp::Socket<'_>, opts: SocketOptions) {
     sock.set_nagle_enabled(!opts.nodelay);
     sock.set_hop_limit(opts.hop_limit);
+    sock.set_timeout(Some(timeout_duration(opts.tcp_timeout_ns)));
+    let keep_alive = if opts.keep_alive {
+        Some(Duration::from_secs(u64::from(opts.keep_idle_secs.max(1))))
+    } else {
+        None
+    };
+    sock.set_keep_alive(keep_alive);
+}
+
+fn apply_tcp_listener_options(
+    sock: &mut tcp::Socket<'_>,
+    opts: SocketOptions,
+    handshake_timeout_ns: u64,
+) {
+    sock.set_nagle_enabled(!opts.nodelay);
+    sock.set_hop_limit(opts.hop_limit);
+    sock.set_timeout(Some(timeout_duration(handshake_timeout_ns)));
     let keep_alive = if opts.keep_alive {
         Some(Duration::from_secs(u64::from(opts.keep_idle_secs.max(1))))
     } else {

@@ -9,23 +9,27 @@ use hv_abi::{
     STATIC_DMA_ARENA_SIZE,
 };
 use net_core::{
-    max_udp_payload_len, L3Config, L3Interface, NetDevice, NetTokenTransport, RecvFlags,
+    fold_checksum, ipv4_header_checksum, ipv4_pseudo_header_sum, max_udp_payload_len,
+    ones_complement_sum, L3Config, L3Interface, NetDevice, NetTokenTransport, RecvFlags,
     RxFillStatus, SendFlags, ShutdownHow, SocketAddrV4, SocketError, SocketHandleId, SocketOps,
     SocketOption, SocketOptionValue, SocketReadiness, SocketStack, SocketTableConfig,
     TransportError, TransportSlotCounts, AF_INET, AF_INET6, AF_UNSPEC, DEFAULT_EPHEMERAL_PORT_END,
-    DEFAULT_EPHEMERAL_PORT_START, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, IPPROTO_IP,
-    IPPROTO_TCP, IPPROTO_UDP, IPV4_UDP_BASE_HDR_LEN, IP_TTL, SHUT_RD, SHUT_RDWR, SHUT_WR,
-    SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET,
-    SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT,
-    SO_SNDBUF, SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+    DEFAULT_EPHEMERAL_PORT_START, DEFAULT_PENDING_CLOSE_TIMEOUT_NS,
+    DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS, DEFAULT_TCP_TIMEOUT_NS, EPOLLERR, EPOLLHUP, EPOLLIN,
+    EPOLLOUT, EPOLLRDHUP, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPV4_UDP_BASE_HDR_LEN,
+    IP_PROTO_TCP, IP_TTL, MAX_CONFIG_LISTEN_BACKLOG, MAX_CONFIG_SOCKETS, MIN_TCP_MSS, SHUT_RD,
+    SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET,
+    SOCK_STREAM, SOL_SOCKET, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
-use virtio_guest::net::{VirtioNetHdr, NET_RX_SLOTS, NET_TX_SLOTS};
+use virtio_guest::net::{VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, NET_TX_SLOTS};
 
 #[derive(Default)]
 struct WireState {
     a_to_b: VecDeque<(VirtioNetHdr, Vec<u8>)>,
     b_to_a: VecDeque<(VirtioNetHdr, Vec<u8>)>,
     drop_a_tx: bool,
+    drop_all: bool,
 }
 
 struct LoopbackTransport {
@@ -103,6 +107,10 @@ impl NetTokenTransport for LoopbackTransport {
 
     fn submit_tx(&mut self, header: &VirtioNetHdr, payload: &[u8]) -> Result<bool, TransportError> {
         let mut wire = self.wire.borrow_mut();
+        if wire.drop_all {
+            // Silently swallow packet like a blackhole peer.
+            return Ok(true);
+        }
         if self.is_a && wire.drop_a_tx {
             return Err(TransportError::TxBusy);
         }
@@ -123,7 +131,7 @@ impl NetTokenTransport for LoopbackTransport {
     }
 
     fn can_transmit(&self) -> bool {
-        true
+        !(self.is_a && self.wire.borrow().drop_a_tx)
     }
 
     fn slot_counts(&self) -> TransportSlotCounts {
@@ -1233,4 +1241,518 @@ fn connected_udp_msg_peek_skips_wrong_peer_and_clears_readiness() {
         .poll_readiness(srv)
         .unwrap()
         .contains(SocketReadiness::IN));
+}
+
+fn build_tcp_syn_ipv4(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32) -> Vec<u8> {
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = IP_PROTO_TCP;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    let ip_csum = ipv4_header_checksum(&pkt[..20]).unwrap();
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[32] = 0x50; // data offset = 5 (20 B)
+    pkt[33] = 0x02; // SYN
+    pkt[34..36].copy_from_slice(&4096u16.to_be_bytes());
+
+    let pseudo = ipv4_pseudo_header_sum(src, dst, IP_PROTO_TCP, 20);
+    let tcp_csum = fold_checksum(ones_complement_sum(pseudo, &pkt[20..]));
+    pkt[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+    pkt
+}
+
+#[test]
+fn syn_flood_times_out_and_recovers_listener() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 8080))
+        .unwrap();
+    server.listen(srv, 16).unwrap();
+    assert_eq!(server.table().backing_socket_count(), 16);
+
+    // Inject 16 spoofed SYNs from unreplying peers to fill every listener slot with SynReceived.
+    for i in 0..16u16 {
+        let pkt = build_tcp_syn_ipv4(
+            [10, 0, 2, 100 + i as u8],
+            SERVER_IP,
+            20_000 + i,
+            8080,
+            1000 + u32::from(i),
+        );
+        wire.borrow_mut()
+            .a_to_b
+            .push_back((VirtioNetHdr::plain(), pkt));
+    }
+    let mut now = 0u64;
+    let _ = server.poll(now);
+    // Drop the spoofed SYN-ACKs so none completes a handshake.
+    wire.borrow_mut().b_to_a.clear();
+
+    // While all 16 slots are stuck in SynReceived, a genuine client is refused.
+    let c1 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(c1, SocketAddrV4::new(SERVER_IP, 8080)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert_eq!(
+        client.connect(c1, SocketAddrV4::new(SERVER_IP, 8080)),
+        Err(SocketError::ConnectionRefused)
+    );
+
+    // Advance past tcp_handshake_timeout_ns so all 16 SynReceived slots abort and re-listen.
+    now += DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS + 1_000_000;
+    let _ = server.poll(now);
+
+    let c2 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8080)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8080)),
+        Ok(())
+    );
+    let (accepted, peer) = server.accept(srv).unwrap();
+    assert_eq!(peer.ip, CLIENT_IP);
+    assert!(server
+        .poll_readiness(accepted)
+        .unwrap()
+        .contains(SocketReadiness::OUT));
+}
+
+#[test]
+fn tcp_connect_established_and_pending_close_timeouts() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let mut now = 0u64;
+
+    // 1. connect() to a blackhole times out with ETIMEDOUT + EPOLLERR | EPOLLHUP.
+    wire.borrow_mut().drop_all = true;
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9999)),
+        Err(SocketError::InProgress)
+    );
+    let out1 = client.poll(now);
+    assert!(out1.next_poll_delay_ns.is_some());
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9999)),
+        Err(SocketError::AlreadyInProgress)
+    );
+    now += DEFAULT_TCP_TIMEOUT_NS + 1_000_000;
+    let out2 = client.poll(now);
+    assert!(out2
+        .readiness_changes
+        .iter()
+        .any(|(id, r)| { *id == cli && r.contains(SocketReadiness::ERR | SocketReadiness::HUP) }));
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9999)),
+        Err(SocketError::TimedOut)
+    );
+    assert_eq!(SocketError::TimedOut.to_errno(), 110);
+    assert_eq!(SocketError::TimedOut.to_linux_ret(), (-110i64) as u64);
+    assert_eq!(SocketError::NoBufferSpace.to_errno(), 105);
+
+    // 2. Established connection with vanished peer & unacked data times out with ETIMEDOUT.
+    wire.borrow_mut().drop_all = false;
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9998))
+        .unwrap();
+    server.listen(srv, 2).unwrap();
+    let cli2 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli2, SocketAddrV4::new(SERVER_IP, 9998)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    wire.borrow_mut().drop_all = true;
+    assert_eq!(client.send(cli2, b"vanished", SendFlags::default()), Ok(8));
+    let _ = client.poll(now);
+    now += DEFAULT_TCP_TIMEOUT_NS + 1_000_000;
+    let _ = client.poll(now);
+    assert_eq!(
+        client.getsockopt(cli2, SocketOption::Error),
+        Ok(SocketOptionValue::Int(SocketError::TimedOut.to_errno()))
+    );
+    // Reading SO_ERROR clears EPOLLERR.
+    assert!(!client
+        .poll_readiness(cli2)
+        .unwrap()
+        .contains(SocketReadiness::ERR));
+
+    // 3. pending_close with silent peer is reclaimed automatically after deadline.
+    wire.borrow_mut().drop_all = false;
+    let _ = server.poll(now);
+    let _ = client.poll(now);
+    let cli_pc = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli_pc, SocketAddrV4::new(SERVER_IP, 9998)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn_pc, _) = server.accept(srv).unwrap();
+    wire.borrow_mut().drop_all = true;
+    server.close(conn_pc).unwrap();
+    assert_eq!(server.table().pending_close_count(), 1);
+    let _ = server.poll(now);
+    assert_eq!(server.table().pending_close_count(), 1);
+    now += DEFAULT_PENDING_CLOSE_TIMEOUT_NS + 1_000_000;
+    let _ = server.poll(now);
+    assert_eq!(server.table().pending_close_count(), 0);
+    server.close(conn).unwrap();
+    server.close(srv).unwrap();
+    assert_eq!(server.table().backing_socket_count(), 0);
+
+    // 4. Abort with TX busy stays in pending_close until RST can actually be sent.
+    wire.borrow_mut().drop_all = false;
+    let srv2 = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv2, SocketAddrV4::new(SERVER_IP, 9997))
+        .unwrap();
+    server.listen(srv2, 1).unwrap();
+    let cli3 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli3, SocketAddrV4::new(SERVER_IP, 9997)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (_conn2, _) = server.accept(srv2).unwrap();
+    client
+        .setsockopt(
+            cli3,
+            SocketOption::Linger,
+            SocketOptionValue::Linger {
+                onoff: true,
+                linger_secs: 0,
+            },
+        )
+        .unwrap();
+    wire.borrow_mut().drop_a_tx = true;
+    client.close(cli3).unwrap();
+    assert_eq!(client.table().pending_close_count(), 1);
+    let _ = client.poll(now);
+    // Still queued because TX was busy and RST could not be transmitted.
+    assert_eq!(client.table().pending_close_count(), 1);
+    wire.borrow_mut().drop_a_tx = false;
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 0);
+}
+
+#[test]
+fn listener_pools_never_starve_socket_calls_both_orders() {
+    // Order 1: 5 listeners with backlog=16 first, then fill all 64 user handle slots.
+    let (mut a, _, _) = make_pair(1500, 1460, |_| {});
+    for port in 0..5u16 {
+        let l = a.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        a.bind(l, SocketAddrV4::new([0, 0, 0, 0], 10_000 + port))
+            .unwrap();
+        a.listen(l, 16).unwrap();
+    }
+    for i in 5..64 {
+        let ty = if i % 2 == 0 { SOCK_STREAM } else { SOCK_DGRAM };
+        a.socket(AF_INET, ty, 0).unwrap();
+    }
+    assert_eq!(a.table().open_socket_count(), 64);
+    assert_eq!(
+        a.socket(AF_INET, SOCK_STREAM, 0),
+        Err(SocketError::TooManyOpenFiles)
+    );
+
+    // Order 2: 59 regular sockets first, then 5 listeners with backlog=16.
+    let (mut b, _, _) = make_pair(1500, 1460, |_| {});
+    for _ in 0..59 {
+        b.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    }
+    for port in 0..5u16 {
+        let l = b.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        b.bind(l, SocketAddrV4::new([0, 0, 0, 0], 11_000 + port))
+            .unwrap();
+        b.listen(l, 16).unwrap();
+    }
+    assert_eq!(b.table().open_socket_count(), 64);
+    // 59 UDP + 5*16 listener slots = 139 <= max_backing (64 + 128 = 192).
+    assert_eq!(b.table().backing_socket_count(), 59 + 5 * 16);
+}
+
+#[test]
+fn duplicate_tcp_4tuple_rejected_across_live_and_pending_close() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 8888))
+        .unwrap();
+    server.listen(srv, 4).unwrap();
+
+    let c1 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    client
+        .setsockopt(c1, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .bind(c1, SocketAddrV4::new(CLIENT_IP, 33_333))
+        .unwrap();
+    assert_eq!(
+        client.connect(c1, SocketAddrV4::new(SERVER_IP, 8888)),
+        Err(SocketError::InProgress)
+    );
+
+    // Live duplicate 4-tuple rejected even with SO_REUSEADDR on both sockets.
+    let c2 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    client
+        .setsockopt(c2, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .bind(c2, SocketAddrV4::new(CLIENT_IP, 33_333))
+        .unwrap();
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8888)),
+        Err(SocketError::AddressNotAvailable)
+    );
+
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (_accepted, _) = server.accept(srv).unwrap();
+
+    // Freeze packets so close leaves c1 in pending_close holding the 4-tuple.
+    wire.borrow_mut().drop_all = true;
+    client.close(c1).unwrap();
+    assert_eq!(client.table().pending_close_count(), 1);
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8888)),
+        Err(SocketError::AddressNotAvailable)
+    );
+
+    // Once pending_close expires, the 4-tuple is free again.
+    now += DEFAULT_PENDING_CLOSE_TIMEOUT_NS + 1_000_000;
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 0);
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8888)),
+        Err(SocketError::InProgress)
+    );
+}
+
+#[test]
+fn relisten_smaller_backlog_shrinks_listener_pool() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 8765))
+        .unwrap();
+    server.listen(srv, 16).unwrap();
+    assert_eq!(server.table().backing_socket_count(), 16);
+
+    server.listen(srv, 1).unwrap();
+    assert_eq!(server.table().backing_socket_count(), 1);
+
+    let c1 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(c1, SocketAddrV4::new(SERVER_IP, 8765)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+
+    let c2 = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8765)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.connect(c2, SocketAddrV4::new(SERVER_IP, 8765)),
+        Err(SocketError::ConnectionRefused)
+    );
+    let (_accepted, _) = server.accept(srv).unwrap();
+    assert_eq!(server.accept(srv), Err(SocketError::WouldBlock));
+}
+
+#[test]
+fn ext_mtu_above_net_max_payload_len_rejected_and_clamped() {
+    assert_eq!(
+        max_udp_payload_len(65_535),
+        NET_MAX_PAYLOAD_LEN - IPV4_UDP_BASE_HDR_LEN
+    );
+    assert_eq!(
+        max_udp_payload_len(NET_MAX_PAYLOAD_LEN as u16),
+        NET_MAX_PAYLOAD_LEN - IPV4_UDP_BASE_HDR_LEN
+    );
+
+    let (a, _, _) = make_pair(1500, 1460, |_| {});
+    let mut bad = *a.table().config();
+    bad.ext_mtu = (NET_MAX_PAYLOAD_LEN + 1) as u16;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad.ext_mtu = 65_535;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+
+    bad = *a.table().config();
+    bad.ext_mss = MIN_TCP_MSS - 1;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.ext_mss = bad.ext_mtu - 39;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.max_sockets = MAX_CONFIG_SOCKETS + 1;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.max_listen_backlog = MAX_CONFIG_LISTEN_BACKLOG + 1;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.tcp_timeout_ns = 0;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.tcp_handshake_timeout_ns = 0;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+    bad = *a.table().config();
+    bad.pending_close_timeout_ns = 0;
+    assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
+}
+
+#[test]
+fn poll_outcome_transitions_seed_shutdown_synsent_and_listener_abort() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+
+    // Ephemeral port starting offset differs across seeds.
+    let cfg1 = L3Config::from_boot_info(
+        &boot_info_for(CLIENT_IP, GATEWAY_IP, 1500, 1460),
+        0x0102_0304_0506_0708,
+    )
+    .unwrap();
+    let cfg2 = L3Config::from_boot_info(
+        &boot_info_for(CLIENT_IP, GATEWAY_IP, 1500, 1460),
+        0x9999_AAAA_BBBB_CCCC,
+    )
+    .unwrap();
+    let mut t1 = net_core::SmoltcpSocketTable::from_l3_config(&cfg1).unwrap();
+    let mut t2 = net_core::SmoltcpSocketTable::from_l3_config(&cfg2).unwrap();
+    let u1 = t1.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    let u2 = t2.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    t1.bind(u1, SocketAddrV4::UNSPECIFIED).unwrap();
+    t2.bind(u2, SocketAddrV4::UNSPECIFIED).unwrap();
+    assert_ne!(
+        t1.getsockname(u1).unwrap().port,
+        t2.getsockname(u2).unwrap().port
+    );
+
+    // shutdown(SHUT_WR) during SynSent returns ENOTCONN (no spurious ECONNREFUSED/EPOLLERR).
+    let syn_cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(syn_cli, SocketAddrV4::new(SERVER_IP, 9500)),
+        Err(SocketError::InProgress)
+    );
+    assert_eq!(
+        client.shutdown(syn_cli, ShutdownHow::Write),
+        Err(SocketError::NotConnected)
+    );
+    assert_eq!(
+        client.getsockopt(syn_cli, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+    assert!(!client
+        .poll_readiness(syn_cli)
+        .unwrap()
+        .contains(SocketReadiness::ERR));
+    client.close(syn_cli).unwrap();
+
+    // PollOutcome.readiness_changes fires on bit transitions, not repeat data while readable.
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9501))
+        .unwrap();
+    server.listen(srv, 2).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9501)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    let mut saw_srv_readable = false;
+    for _ in 0..10 {
+        let _ = client.poll(now);
+        let out = server.poll(now);
+        if out
+            .readiness_changes
+            .iter()
+            .any(|(id, r)| *id == srv && r.contains(SocketReadiness::READABLE))
+        {
+            saw_srv_readable = true;
+        }
+        now += 1_000_000;
+    }
+    assert!(saw_srv_readable);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    // First payload transitions conn to READABLE; second while already READABLE emits no dup.
+    assert_eq!(client.send(cli, b"one", SendFlags::default()), Ok(3));
+    let mut saw_conn_in = 0usize;
+    for _ in 0..6 {
+        let _ = client.poll(now);
+        let out = server.poll(now);
+        if out
+            .readiness_changes
+            .iter()
+            .any(|(id, r)| *id == conn && r.contains(SocketReadiness::READABLE))
+        {
+            saw_conn_in += 1;
+        }
+        now += 1_000_000;
+    }
+    assert_eq!(saw_conn_in, 1);
+    assert_eq!(client.send(cli, b"two", SendFlags::default()), Ok(3));
+    for _ in 0..6 {
+        let _ = client.poll(now);
+        let out = server.poll(now);
+        assert!(
+            !out.readiness_changes.iter().any(|(id, _)| *id == conn),
+            "already-READABLE socket should not emit duplicate transition"
+        );
+        now += 1_000_000;
+    }
+
+    // Graceful close defers removal until FIN completes, then drains backing to 0.
+    client.close(cli).unwrap();
+    server.close(conn).unwrap();
+    assert!(client.table().pending_close_count() > 0 || server.table().pending_close_count() > 0);
+    pump_pair(&mut client, &mut server, &mut now, 12);
+    assert_eq!(client.table().pending_close_count(), 0);
+    assert_eq!(server.table().pending_close_count(), 0);
+
+    // Closing a listener with an unaccepted established child aborts it (peer sees ECONNRESET).
+    let cli_q = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli_q, SocketAddrV4::new(SERVER_IP, 9501)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    server.close(srv).unwrap();
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        client.recv(cli_q, &mut buf, RecvFlags::default()),
+        Err(SocketError::ConnectionReset)
+    );
+
+    // SocketStack::new rejects mismatched config.
+    let (ta, _, _) = LoopbackTransport::pair();
+    let cfg =
+        L3Config::from_boot_info(&boot_info_for(CLIENT_IP, GATEWAY_IP, 1500, 1460), 0x42).unwrap();
+    let mut dev = NetDevice::from_config(ta, &cfg);
+    let iface = L3Interface::new(cfg, &mut dev, net_core::instant_from_nanos(0)).unwrap();
+    let mut mismatch = SocketTableConfig::from_l3_config(iface.config());
+    mismatch.local_ip = [10, 0, 2, 99];
+    assert!(matches!(
+        SocketStack::new(iface, dev, mismatch),
+        Err(SocketError::InvalidArgument)
+    ));
 }
