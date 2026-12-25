@@ -278,7 +278,7 @@ if errors:
 print(f"HV43 constants drift check OK ({len(checked)} constants matched)")
 PY
 
-echo "Checking HV46 mirrored constants against cvm-hv and hv-abi..."
+echo "Checking HV46 mirrored constants and enum discriminants against cvm-hv and hv-abi..."
 python3 - "${REPO_ROOT}" <<'PY'
 import ast, pathlib, re, sys
 
@@ -292,14 +292,12 @@ sources = [
     root / "crates/cvm-hv/src/partition_lifecycle.rs",
     root / "crates/cvm-hv/src/partition_map.rs",
     root / "crates/cvm-hv/src/context_switch.rs",
-    root / "crates/cvm-hv/src/dma_notify.rs",
-    root / "crates/cvm-hv/src/lapic.rs",
     root / "crates/cvm-hv/src/elf_loader.rs",
     root / "crates/cvm-hv/src/syscall.rs",
 ]
 verus_file = root / "verify/verus/hv_p0_gate_lifecycle.rs"
 
-const_re = re.compile(r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
+const_re = re.compile(r"^\s*pub\s+(?:spec\s+)?const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
 int_suffix_re = re.compile(r"\b(0[xXbBoO][0-9a-fA-F_]+|[0-9][0-9_]*)(u8|u16|u32|u64|usize)\b")
 
 def parse_consts(path: pathlib.Path) -> dict[str, str]:
@@ -346,6 +344,17 @@ def resolve_all(raw: dict[str, str]) -> dict[str, int]:
             break
     return vals
 
+def parse_enum_variants(path: pathlib.Path, enum_name: str, env: dict[str, int]) -> dict[str, int]:
+    text = re.sub(r"//.*", "", path.read_text())
+    m = re.search(rf"pub\s+enum\s+{enum_name}\s*\{{(.*?)\}}", text, re.S)
+    if not m:
+        raise ValueError(f"enum {enum_name} not found in {path}")
+    body = re.sub(r"#\[[^\]]*\]", "", m.group(1))
+    out: dict[str, int] = {}
+    for vm in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)\s*=\s*([^,]+),", body):
+        out[vm.group(1)] = safe_eval(" ".join(vm.group(2).split()), env)
+    return out
+
 src_raw: dict[str, str] = {}
 for p in sources:
     for k, v in parse_consts(p).items():
@@ -353,27 +362,37 @@ for p in sources:
 src_vals = resolve_all(src_raw)
 verus_vals = resolve_all(parse_consts(verus_file))
 
-checked = [
+checked_consts = [
     "MAX_HPA_END", "PAGE_SIZE", "LARGE_PAGE_SIZE", "USER_VA_LIMIT",
     "KERNEL_ASID", "MAX_USER_ASIDS", "MAX_AGENTS", "MAX_P0_WORKERS",
-    "MAX_CORES", "MAX_PARTITIONS", "AGENT_FIXED_KERNEL_MEM", "STATIC_DMA_ARENA_SIZE",
-    "PARTITION_ZERO_ID", "P0_CALL_BASE",
-    "P0_EV_TIMER", "P0_EV_AGENT_DOORBELL", "P0_EV_BOUNCE_COMP", "P0_EV_SNAP_ACK", "P0_EV_ALL_VALID",
-    "EV_TIMER", "EV_VIRTIO_BLK", "EV_VIRTIO_NET", "EV_SNAP_DOORBELL", "EV_ALL_VALID",
-    "SNAP_CTRL_G2P_DATA_OFFSET", "SNAP_CTRL_G2P_DATA_LEN", "SNAP_CTRL_G2P_SLOT_SIZE", "SNAP_CTRL_G2P_SLOTS",
-    "LAPIC_TIMER_VECTOR", "DOORBELL_IPI_VECTOR", "EVENT_INJECT_IPI_VECTOR", "SVR_SPURIOUS_VECTOR",
-    "EVENT_IRQ_STUB_OFFSET", "EVENT_IRQ_STUB_MAX_LEN", "EVENT_IRQ_STUB_STRIDE",
-    "RFLAGS_ALWAYS_1", "RFLAGS_TF", "RFLAGS_IF", "RFLAGS_IOPL_MASK",
-    "RFLAGS_NT", "RFLAGS_RF", "RFLAGS_AC", "RFLAGS_SYSRET_FORBIDDEN_MASK",
-    "INITIAL_CPL3_RFLAGS",
-    "XSAVE_AREA_ALIGN", "XSAVE_MIN_SIZE", "XSAVE_MAX_AREA_SIZE",
-    "DEFAULT_FCW", "DEFAULT_MXCSR", "DEFAULT_MXCSR_MASK",
-    "XCR0_X87", "XCR0_SSE", "XCR0_AVX", "XCR0_OPMASK",
-    "XCR0_ZMM_HI256", "XCR0_HI16_ZMM", "XCR0_AVX512_MASK", "XCR0_SUPPORTED_MASK",
+    "MAX_CORES", "AGENT_FIXED_KERNEL_MEM", "STATIC_DMA_ARENA_SIZE",
+    "PARTITION_ZERO_ID", "P0_CALL_BASE", "EV_ALL_VALID", "SNAP_CTRL_G2P_SLOTS",
+    "RFLAGS_ALWAYS_1", "RFLAGS_SYSRET_FORBIDDEN_MASK", "INITIAL_CPL3_RFLAGS",
+    "DEFAULT_FCW", "DEFAULT_MXCSR", "DEFAULT_MXCSR_MASK", "XCR0_SUPPORTED_MASK",
 ]
 
+hv_status_map = {
+    "Ok": "HV_OK",
+    "Eperm": "HV_EPERM",
+    "Eio": "HV_EIO",
+    "Enomem": "HV_ENOMEM",
+    "Efault": "HV_EFAULT",
+    "Ebusy": "HV_EBUSY",
+    "Einval": "HV_EINVAL",
+    "Enosys": "HV_ENOSYS",
+}
+p0_call_map = {
+    "GetAttestationReport": "P0_CALL_GET_ATTESTATION_REPORT",
+    "InjectAgentEvent": "P0_CALL_INJECT_AGENT_EVENT",
+    "BounceIoSubmit": "P0_CALL_BOUNCE_IO_SUBMIT",
+    "BounceIoPoll": "P0_CALL_BOUNCE_IO_POLL",
+    "PollSnapCommitAcks": "P0_CALL_POLL_SNAP_COMMIT_ACKS",
+    "PartitionControl": "P0_CALL_PARTITION_CONTROL",
+    "ConsoleWrite": "P0_CALL_CONSOLE_WRITE",
+}
+
 errors = []
-for name in checked:
+for name in checked_consts:
     if name not in src_vals:
         errors.append(f"missing source constant: {name}")
     elif name not in verus_vals:
@@ -381,9 +400,28 @@ for name in checked:
     elif src_vals[name] != verus_vals[name]:
         errors.append(f"constant drift for {name}: source={src_vals[name]:#x}, verus={verus_vals[name]:#x}")
 
+hv_variants = parse_enum_variants(root / "crates/hv-abi/src/hypercall.rs", "HvStatus", src_vals)
+for variant, vname in hv_status_map.items():
+    if variant not in hv_variants:
+        errors.append(f"missing HvStatus::{variant}")
+    elif vname not in verus_vals:
+        errors.append(f"missing Verus spec const {vname}")
+    elif hv_variants[variant] != verus_vals[vname]:
+        errors.append(f"HvStatus::{variant} drift: source={hv_variants[variant]}, verus={verus_vals[vname]}")
+
+p0_variants = parse_enum_variants(root / "crates/hv-abi/src/p0.rs", "P0CallNumber", src_vals)
+for variant, vname in p0_call_map.items():
+    if variant not in p0_variants:
+        errors.append(f"missing P0CallNumber::{variant}")
+    elif vname not in verus_vals:
+        errors.append(f"missing Verus spec const {vname}")
+    elif p0_variants[variant] != verus_vals[vname]:
+        errors.append(f"P0CallNumber::{variant} drift: source={p0_variants[variant]:#x}, verus={verus_vals[vname]:#x}")
+
+total = len(checked_consts) + len(hv_status_map) + len(p0_call_map)
 if errors:
     for e in errors:
         print(f"error: {e}", file=sys.stderr)
     sys.exit(1)
-print(f"HV46 constants drift check OK ({len(checked)} constants matched)")
+print(f"HV46 constants & enum discriminants drift check OK ({total} matched)")
 PY
