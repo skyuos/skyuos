@@ -2280,3 +2280,241 @@ fn it04_untrusted_virtio_net_hdr_negative_and_fuzz() {
     );
     assert_eq!(h.guest.tx_pool().in_flight_count(), in_flight_before);
 }
+
+#[test]
+fn it04_ext_mtu_independent_of_ext_mss_ipv6_and_gro_psh() {
+    use partition0_io::{
+        prepare_tx_frames_with_mtu, validate_and_clamp_ipv6_packet,
+        validate_and_clamp_ipv6_packet_with_mtu, validate_and_clamp_packet_with_mtu, IPV6_HDR_LEN,
+        VIRTIO_NET_F_HOST_TSO6,
+    };
+
+    // 1. Explicit ext_mtu = 1500, ext_mss = 1400:
+    //    - A legal 1500 B UDP packet (1472 B payload) MUST PASS both VirtioNetBackend and UpstreamNetDriver.
+    //    - A 1501 B UDP packet MUST DROP as FrameTooLarge.
+    //    - GSO_TCPV4 with gso_size = 1400 MUST PASS, gso_size = 1401 MUST DROP as InvalidGsoSize.
+    let mut h = AgentHarness::new(AGENT_1.0, 1400);
+    h.backend = h.backend.with_ext_mtu(1500).expect("with_ext_mtu(1500)");
+    assert_eq!(h.backend.ext_mtu(), 1500);
+    assert_eq!(h.backend.ext_mss(), 1400);
+
+    // Invalid ext_mtu < ext_mss + 40 must be rejected.
+    let bad_cfg =
+        UpstreamNetConfig::new(0, FEATURES_TSO_OFF, 1400, P0_MAC, GW_MAC).with_ext_mtu(1439);
+    assert!(bad_cfg.validate().is_err());
+
+    let (udp_hdr, udp_1500) =
+        build_udp_l3(GUEST_IPV4_ADDR, REMOTE_IP, 38_000, 443, &[0x42; 1472], true);
+    assert_eq!(udp_1500.len(), 1500);
+    let (res_ok, cap_ok) = h.tx_submit_and_poll(udp_hdr, &udp_1500);
+    assert!(matches!(res_ok, TxPollResult::Forwarded(_)));
+    let (p0_udp_hdr, p0_udp_l3) = cap_ok.unwrap();
+    assert!(
+        prepare_tx_frames_with_mtu(
+            FEATURES_TSO_OFF,
+            1500,
+            1400,
+            GW_MAC,
+            P0_MAC,
+            p0_udp_hdr,
+            &p0_udp_l3
+        )
+        .is_ok(),
+        "legal 1500 B UDP packet must pass under ext_mtu=1500, ext_mss=1400"
+    );
+
+    let (udp_hdr_big, udp_1501) =
+        build_udp_l3(GUEST_IPV4_ADDR, REMOTE_IP, 38_000, 443, &[0x43; 1473], true);
+    assert_eq!(udp_1501.len(), 1501);
+    let (res_drop, cap_drop) = h.tx_submit_and_poll(udp_hdr_big, &udp_1501);
+    assert_eq!(
+        res_drop,
+        TxPollResult::Dropped(NetDropReason::FrameTooLarge)
+    );
+    assert!(cap_drop.is_none());
+
+    let gso_tcp = build_ipv4_pkt(
+        GUEST_IPV4_ADDR,
+        REMOTE_IP,
+        IP_PROTO_TCP,
+        10,
+        0x4000,
+        &build_tcp_l4(
+            GUEST_IPV4_ADDR,
+            REMOTE_IP,
+            38_001,
+            443,
+            1,
+            1,
+            TCP_FLAG_ACK,
+            &[],
+            &[0x55; 3000],
+            true,
+        ),
+    );
+    let (gso_ok, _) = h.tx_submit_and_poll(GuestNetHdr::tcpv4_gso(40, 1400, 20, 16), &gso_tcp);
+    assert!(matches!(gso_ok, TxPollResult::Forwarded(_)));
+    let (gso_p1, gso_p1_cap) =
+        h.raw_tx_submit_and_poll(GuestNetHdr::tcpv4_gso(40, 1401, 20, 16), &gso_tcp);
+    assert_eq!(gso_p1, TxPollResult::Dropped(NetDropReason::InvalidGsoSize));
+    assert!(gso_p1_cap.is_none());
+
+    // 2. Direct IPv6 ext_mtu enforcement (NOT ext_mss + 60!):
+    //    1500 B passes, 1501 B drops, GSO_TCPV6 60+1440==1500 passes, 60+1441==1501 drops.
+    let build_ipv6 = |next_hdr: u8, l4: &[u8]| -> Vec<u8> {
+        let mut p = vec![0u8; IPV6_HDR_LEN + l4.len()];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(l4.len() as u16).to_be_bytes());
+        p[6] = next_hdr;
+        p[7] = 64;
+        p[40..].copy_from_slice(l4);
+        p
+    };
+    let mut v6_udp_1500 = build_ipv6(IP_PROTO_UDP, &[0u8; 1500 - IPV6_HDR_LEN]);
+    v6_udp_1500[44..46].copy_from_slice(&((1500 - IPV6_HDR_LEN) as u16).to_be_bytes());
+    assert!(
+        validate_and_clamp_ipv6_packet(NetDirection::Tx, EXT_MSS, plain_p0_hdr(), &mut v6_udp_1500)
+            .is_ok(),
+        "1500 B plain IPv6 packet must pass on a 1500 B path"
+    );
+    let mut v6_udp_1501 = build_ipv6(IP_PROTO_UDP, &[0u8; 1501 - IPV6_HDR_LEN]);
+    v6_udp_1501[44..46].copy_from_slice(&((1501 - IPV6_HDR_LEN) as u16).to_be_bytes());
+    assert_eq!(
+        validate_and_clamp_ipv6_packet(NetDirection::Tx, EXT_MSS, plain_p0_hdr(), &mut v6_udp_1501),
+        Err(NetDropReason::FrameTooLarge),
+        "1501 B plain IPv6 packet must drop on a 1500 B path"
+    );
+    let mut v6_tcp_l4 = vec![0u8; 3000];
+    v6_tcp_l4[12] = 0x50; // 20 B TCP header -> hdr_len = 60
+    v6_tcp_l4[13] = TCP_FLAG_ACK;
+    let mut v6_gso = build_ipv6(IP_PROTO_TCP, &v6_tcp_l4);
+    let v6_gso_ok_hdr = P0NetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type: partition0_io::VIRTIO_NET_HDR_GSO_TCPV6,
+        hdr_len: 60,
+        gso_size: 1440, // 60 + 1440 == 1500
+        csum_start: 40,
+        csum_offset: 16,
+        num_buffers: 0,
+    };
+    assert!(validate_and_clamp_ipv6_packet_with_mtu(
+        NetDirection::Tx,
+        1500,
+        EXT_MSS,
+        v6_gso_ok_hdr,
+        &mut v6_gso.clone(),
+    )
+    .is_ok());
+    let v6_gso_big_hdr = P0NetHdr {
+        gso_size: 1441, // 60 + 1441 == 1501 > 1500
+        ..v6_gso_ok_hdr
+    };
+    assert_eq!(
+        validate_and_clamp_ipv6_packet_with_mtu(
+            NetDirection::Tx,
+            1500,
+            EXT_MSS,
+            v6_gso_big_hdr,
+            &mut v6_gso,
+        ),
+        Err(NetDropReason::InvalidGsoSize)
+    );
+    let _ = VIRTIO_NET_F_HOST_TSO6;
+
+    // 3. Direct IHL > 5 rejection in L3Forwarder (and GSO+1 in validate_and_clamp_packet_with_mtu).
+    let (mut fwd, _) = new_forwarder_and_arp(napt_mode(), EgressPolicy::public_internet_only());
+    let mut ihl6_pkt = vec![0u8; 44];
+    ihl6_pkt[0] = 0x46; // IHL = 6 (24 B IPv4 header)
+    ihl6_pkt[2..4].copy_from_slice(&44u16.to_be_bytes());
+    ihl6_pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    ihl6_pkt[8] = 64;
+    ihl6_pkt[9] = IP_PROTO_TCP;
+    ihl6_pkt[12..16].copy_from_slice(&GUEST_IPV4_ADDR);
+    ihl6_pkt[16..20].copy_from_slice(&REMOTE_IP);
+    update_ipv4_header_checksum(&mut ihl6_pkt[..24]).unwrap();
+    ihl6_pkt[36] = 0x50;
+    assert!(matches!(
+        fwd.forward_outbound(AGENT_1, plain_p0_hdr(), &ihl6_pkt, 1_000),
+        OutboundOutcome::Dropped {
+            reason: DropReason::Ipv4OptionsUnsupported,
+            ..
+        }
+    ));
+    let mut gso_p1_pkt = gso_tcp.clone();
+    assert_eq!(
+        validate_and_clamp_packet_with_mtu(
+            NetDirection::Tx,
+            1500,
+            EXT_MSS,
+            P0NetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len: 40,
+                gso_size: EXT_MSS + 1,
+                csum_start: 20,
+                csum_offset: 16,
+                num_buffers: 0,
+            },
+            &mut gso_p1_pkt,
+        ),
+        Err(NetDropReason::InvalidGsoSize)
+    );
+
+    // 4. Direct GroTable PSH preservation test: 2 in-order segments where segment #2 carries PSH
+    //    MUST coalesce into 1 super-segment whose TCP flags byte preserves TCP_FLAG_PSH.
+    let mut gro = GroTable::new(GroConfig::new(EXT_MSS)).expect("GroTable");
+    let s1 = build_ipv4_pkt(
+        REMOTE_IP,
+        GUEST_IPV4_ADDR,
+        IP_PROTO_TCP,
+        1,
+        0x4000,
+        &build_tcp_l4(
+            REMOTE_IP,
+            GUEST_IPV4_ADDR,
+            443,
+            39_000,
+            1000,
+            1,
+            TCP_FLAG_ACK,
+            &[],
+            &[0x11; 1460],
+            false,
+        ),
+    );
+    let s2 = build_ipv4_pkt(
+        REMOTE_IP,
+        GUEST_IPV4_ADDR,
+        IP_PROTO_TCP,
+        2,
+        0x4000,
+        &build_tcp_l4(
+            REMOTE_IP,
+            GUEST_IPV4_ADDR,
+            443,
+            39_000,
+            2460,
+            1,
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            &[],
+            &[0x22; 1460],
+            false,
+        ),
+    );
+    assert!(gro
+        .ingest(AGENT_1.0, plain_p0_hdr(), &s1, 10_000)
+        .is_empty());
+    let coalesced = gro.ingest(AGENT_1.0, plain_p0_hdr(), &s2, 20_000);
+    assert_eq!(
+        coalesced.len(),
+        1,
+        "PSH must flush the coalesced 2-segment super-frame"
+    );
+    assert_eq!(coalesced[0].hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+    assert_eq!(coalesced[0].segment_count, 2);
+    assert_ne!(
+        coalesced[0].payload[33] & TCP_FLAG_PSH,
+        0,
+        "GroTable must preserve TCP_FLAG_PSH on coalesced super-segment"
+    );
+}

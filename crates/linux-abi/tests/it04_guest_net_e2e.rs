@@ -1389,9 +1389,32 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
             } else if connected && (flags & TCP_FLAG_ACK) != 0 && !injected {
                 injected = true;
                 // Build a 1,500+ byte GSO TCP poison segment on the EXACT established 4-tuple & seq.
+                // Cases 1-2 use flags=0 with a VALID full RFC 1071 TCP checksum so disabling
+                // hdr_len or gso_size validation lets POISON bytes land in SYS_RECVFROM.
+                // Case 3 uses NEEDS_CSUM with a valid partial seed so disabling csum_offset
+                // validation fails checksum check rather than silently dropping; case 4 flips
+                // the partial seed to prove bad seeds are never laundered.
                 let mut poison_payload = b"POISON_PAYLOAD_DO_NOT_DELIVER!!".repeat(66);
                 poison_payload.truncate(2048);
-                let poison_l3 = build_ipv4(
+                let poison_full_l3 = build_ipv4(
+                    REMOTE_IP,
+                    CLIENT_IP,
+                    IP_PROTO_TCP,
+                    10,
+                    &build_tcp_l4(
+                        REMOTE_IP,
+                        CLIENT_IP,
+                        REMOTE_PORT,
+                        client_port,
+                        peer_seq,
+                        client_ack,
+                        TCP_FLAG_ACK | TCP_FLAG_PSH,
+                        &[],
+                        &poison_payload,
+                        false,
+                    ),
+                );
+                let poison_partial_l3 = build_ipv4(
                     REMOTE_IP,
                     CLIENT_IP,
                     IP_PROTO_TCP,
@@ -1409,16 +1432,36 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
                         true,
                     ),
                 );
-                // 1. bad hdr_len (39, 41)
-                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(39, EXT_MSS, 20, 16), &poison_l3);
-                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(41, EXT_MSS, 20, 16), &poison_l3);
-                // 2. gso_size > ext_mss (1461)
-                notify |=
-                    peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, 16), &poison_l3);
-                // 3. bad csum_offset (14)
-                notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 14), &poison_l3);
+                // 1. bad hdr_len (39, 41) with flags=0 and valid full checksum
+                notify |= peer.deliver_rx(
+                    VirtioNetHdr {
+                        flags: 0,
+                        ..VirtioNetHdr::tcpv4_gso(39, EXT_MSS, 20, 16)
+                    },
+                    &poison_full_l3,
+                );
+                notify |= peer.deliver_rx(
+                    VirtioNetHdr {
+                        flags: 0,
+                        ..VirtioNetHdr::tcpv4_gso(41, EXT_MSS, 20, 16)
+                    },
+                    &poison_full_l3,
+                );
+                // 2. gso_size > ext_mss (1461) with flags=0 and valid full checksum
+                notify |= peer.deliver_rx(
+                    VirtioNetHdr {
+                        flags: 0,
+                        ..VirtioNetHdr::tcpv4_gso(40, EXT_MSS + 1, 20, 16)
+                    },
+                    &poison_full_l3,
+                );
+                // 3. bad csum_offset (14) with NEEDS_CSUM and valid partial seed
+                notify |= peer.deliver_rx(
+                    VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 14),
+                    &poison_partial_l3,
+                );
                 // 4. corrupted partial pseudo-header seed (must NOT be laundered)
-                let mut bad_seed = poison_l3.clone();
+                let mut bad_seed = poison_partial_l3;
                 bad_seed[36] ^= 0x55;
                 notify |= peer.deliver_rx(VirtioNetHdr::tcpv4_gso(40, EXT_MSS, 20, 16), &bad_seed);
                 // 5. oversized non-GSO TCP (1501 B) carrying full valid checksum
@@ -1441,7 +1484,7 @@ fn it04_agent_kernel_rejects_corrupt_hop1_gso_and_ipv6_frames() {
                     ),
                 );
                 notify |= peer.deliver_rx(VirtioNetHdr::plain(), &big_tcp);
-                // 6. IPv6 packet
+                // 6. IPv6 packet (must be ignored safely without disrupting TCP state)
                 let mut ipv6 = vec![0u8; 60];
                 ipv6[0] = 0x60;
                 notify |= peer.deliver_rx(VirtioNetHdr::plain(), &ipv6);
