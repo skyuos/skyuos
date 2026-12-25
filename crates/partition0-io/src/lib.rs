@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod blk_backend;
 pub mod console_drain;
+pub mod coord_attest;
 pub mod coordinator;
 pub mod device_ring;
 pub mod flush_group;
@@ -43,6 +44,11 @@ pub use console_drain::{
 };
 #[cfg(feature = "test-console")]
 pub use console_drain::{ConsoleSink, P0FrameConsoleSink, CONSOLE_DRAIN_BUF_SIZE};
+pub use coord_attest::{
+    build_coord_attest_request, build_coord_pop_transcript, prepare_coord_attestation_req,
+    CoordAttestError, CoordAttestRequest, CoordAttestationVerifier, CoordIssuedNonce,
+    COORD_POP_TRANSCRIPT_DOMAIN,
+};
 pub use coordinator::{
     Coordinator, CoordinatorError, CoordinatorFault, CoordinatorSession, InstanceKey, LineageId,
     LineageSnapshot, MockCoordinator, PinRootEntry, PinRootOutcome, MAX_INSTANCE_KEY_LEN,

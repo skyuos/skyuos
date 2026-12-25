@@ -175,7 +175,23 @@ _Pending._
 
 ## CK12
 
-_Pending._
+- Branch: `gemini/CK12-coordinator-attestation`
+- Status: **Library-only / currently unwired** (`CK13` wires this handshake into the networked coordinator transport once `IO14` lands).
+- Scope (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`, zero `Cargo.toml`/`Cargo.lock`/`identity.rs`/`mock_kms.rs`/`coordinator.rs`/`writer_epoch.rs` edits):
+  - `crates/partition0-io/src/coord_attest.rs`:
+    - Reuses `identity.rs` (`BootIdentity`, `AttestationProtocolTag::P0CoordV1`, `build_attestation_req`, `compute_report_data`, `AttestationEvidence`, `TestEvidenceVerifier`, `verify_ed25519_signature`) and `coordinator.rs` (`CoordinatorSession`, `InstanceKey`).
+    - `CoordAttestationVerifier::new` rejects any `TestEvidenceVerifier` not configured for `AttestationProtocolTag::P0CoordV1` (`CoordAttestError::InvalidEvidencePolicy`), mirroring `MockKms::new`.
+    - `CoordAttestationVerifier::verify_and_open_session` enforces strict §8.1 step-4 verification order before issuing a `CoordinatorSession` bound to `InstanceKey::new(&req.signing_pubkey)`:
+      1. Evidence verification via `TestEvidenceVerifier` (Ed25519 signature first, exact `P0CoordV1` domain tag, allowed launch digest, `tcb_version >= min_tcb_version`, `!smt_enabled`, `!debug_enabled`).
+      2. Nonce freshness (`UnknownNonce`, `ReplayedNonce`, `ExpiredNonce` when `now_ns >= expires_at_ns`); valid nonces are marked consumed **only** after passing step 2 so bad evidence at step 1 cannot burn a valid nonce.
+      3. `REPORT_DATA` recomputation from `(P0CoordV1, req.hpke_pubkey, req.signing_pubkey, req.nonce, session_tls_exporter)` using the server's separately supplied `session_tls_exporter` (never carried in `CoordAttestRequest`), compared in constant time (`ct_eq`).
+      4. Strict Ed25519 proof-of-possession signature verification (`verify_ed25519_signature`) over `build_coord_pop_transcript` using the distinct domain tag `COORD_POP_TRANSCRIPT_DOMAIN = b"skyuos/p0-coord-pop/v1"` (explicitly distinct from KMS `b"skyuos/p0-kms-pop/v1"`).
+    - Client helpers `prepare_coord_attestation_req` (wraps `build_attestation_req` under `P0CoordV1`) and `build_coord_attest_request` (signs the coordinator PoP transcript via `SigningKeyHandle::sign` with verify-after-sign).
+    - Unit tests covering `Send + Sync`, constructor rejecting `P0KmsV1`, nonce issuance edge cases, bidirectional cross-protocol evidence replay rejection (`P0KmsV1` ↔ `P0CoordV1` against `MockKms::release_deks`), bidirectional cross-protocol PoP transcript rejection, every §8.1 negative check (tampered evidence, wrong launch digest, old TCB, SMT enabled, debug enabled, unknown/replayed/expired nonce, bad-evidence-does-not-burn-nonce, mismatched `session_tls_exporter`, substituted `hpke_pubkey`, tampered/wrong-key PoP, step-3/4 nonce consumption), and an end-to-end happy path executing `prepare_acquire_writer` → `execute_signed_acquire_writer` (propagating `prepared.origin()` including `ForkRootResume`), `PinRoots`, rogue-key `UnauthorizedKey` rejection, and `prepare_fork` → `execute_signed_fork` against `MockCoordinator`.
+  - `crates/partition0-io/src/lib.rs`: Exports `coord_attest` and re-exports its public items.
+- Design choices & notes:
+  - `coordinator.rs` exposes `InstanceKey::new(&[u8])` rather than a dedicated `InstanceKey::ed25519` constructor; `verify_and_open_session` validates `req.signing_pubkey` via `verify_ed25519_signature` in step 4 before wrapping it with `InstanceKey::new`.
+  - `CoordIssuedNonce` is defined locally rather than reusing `mock_kms::IssuedNonce` so coordinator attestation stays decoupled from `mock_kms`.
 
 ## CK13
 
