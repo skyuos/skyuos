@@ -64,7 +64,7 @@ cargo run --locked \
 # 2. Build bare-metal Partition 0 kernel (`p0-kernel`) using software crypto backends
 #    for `x86_64-unknown-none` (no SSE/AVX assumed).
 echo "==> Building p0-kernel (${PROFILE}, x86_64-unknown-none)"
-RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft"' \
+RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft" --cfg polyval_backend="soft"' \
   cargo rustc --locked \
     --manifest-path "${MANIFEST_PATH}" \
     -p p0-frame \
