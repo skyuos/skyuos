@@ -225,6 +225,8 @@ fi
 
 if [[ "${QEMU_EXIT}" -ne "${EXPECTED_EXIT}" ]]; then
   echo "error: expected QEMU exit code ${EXPECTED_EXIT}, got ${QEMU_EXIT}" >&2
+  echo "--- objdump init (case_mm_mmap_file_private) ---" >&2
+  objdump -d "${WORK_DIR}/init" | awk '/<case_mm_mmap_file_private>:/{f=1} f{print} f && /^$/{exit}' >&2 || true
   exit 1
 fi
 
