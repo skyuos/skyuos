@@ -3710,6 +3710,7 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
         pending_events: EventMask,
         halts: Arc<AtomicUsize>,
         saw_doorbell: Arc<AtomicBool>,
+        armed_timers: Arc<std::sync::Mutex<Vec<u64>>>,
     }
     impl VerifiedFrame for HaltCountingFrame {
         type UserSpace = ScriptedUserSpace;
@@ -3739,7 +3740,9 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
         }
         fn set_events_masked(&mut self, _masked: bool) {}
         fn dma_notify(&mut self, _mask: u32) {}
-        fn arm_timer(&mut self, _dl: u64) {}
+        fn arm_timer(&mut self, dl: u64) {
+            self.armed_timers.lock().unwrap().push(dl);
+        }
         fn monotonic_ns(&self) -> u64 {
             (self.step as u64) * 1_000_000
         }
@@ -3749,6 +3752,7 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
         fn halt_until_event(&mut self) {
             self.halts.fetch_add(1, Ordering::SeqCst);
             self.step += 1;
+            self.pending_events.insert(EventMask::TIMER);
         }
         fn ack_snapshot_commit(
             &mut self,
@@ -3764,13 +3768,14 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
     let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
     let step_ctr = Arc::new(AtomicUsize::new(0));
     let step_c = step_ctr.clone();
-    // Sleep on nanosleep(10s) so kernel enters idle loop immediately.
+    // Sleep 2ms so the task wakes back into the run loop (exposing any double deferred doorbell)
+    // and then exits cleanly.
     let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
         match step_c.fetch_add(1, Ordering::SeqCst) {
             0 => syscall_exit(9, 0x50_0000, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
             1 => {
                 let mut ts = [0u8; 16];
-                ts[0..8].copy_from_slice(&10i64.to_le_bytes());
+                ts[8..16].copy_from_slice(&2_000_000i64.to_le_bytes());
                 mem.copy_to_user(asid, 0x50_0000, &ts).unwrap();
                 syscall_exit(35 /* SYS_NANOSLEEP */, 0x50_0000, 0, 0, 0, 0, 0, regs)
             }
@@ -3780,6 +3785,7 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
     let halts = Arc::new(AtomicUsize::new(0));
     let saw_doorbell = Arc::new(AtomicBool::new(false));
     let p2g_head_reads = Arc::new(AtomicUsize::new(0));
+    let armed_timers = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
     let frame = HaltCountingFrame {
         us: ScriptedUserSpace { inner: mock_us, cb },
         dma: CountingDma {
@@ -3791,19 +3797,19 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
         pending_events: EventMask::SNAP_DOORBELL,
         halts: halts.clone(),
         saw_doorbell: saw_doorbell.clone(),
+        armed_timers: armed_timers.clone(),
     };
     let cfg = AgentKernelConfig {
         log_blocks: 8,
-        max_steps: Some(12),
+        max_steps: Some(20),
         ..AgentKernelConfig::default()
     };
     let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(25)).unwrap();
     kernel.attach_net(StuckRecheckOps);
-    let _ = kernel.run(); // hits StepLimit after halting repeatedly
+    assert_eq!(kernel.run().unwrap(), 0);
     assert!(
-        halts.load(Ordering::SeqCst) >= 5,
-        "AgentKernel must halt rather than busy-spin when recheck poll makes no progress (halts={})",
-        halts.load(Ordering::SeqCst)
+        halts.load(Ordering::SeqCst) >= 1,
+        "AgentKernel must halt rather than busy-spin when recheck poll makes no progress"
     );
     assert!(
         saw_doorbell.load(Ordering::SeqCst),
@@ -3813,6 +3819,11 @@ fn p2_agent_kernel_recheck_no_progress_halts_instead_of_spinning() {
         p2g_head_reads.load(Ordering::SeqCst),
         1,
         "SNAP_DOORBELL must be serviced exactly once (not re-deferred and serviced twice)"
+    );
+    assert!(
+        armed_timers.lock().unwrap().contains(&1_000_000),
+        "hitting MAX_IDLE_NET_RECHECK_ITERS must arm a 1 ms fallback timer before idle_step (armed={:?})",
+        *armed_timers.lock().unwrap()
     );
 }
 
@@ -3830,14 +3841,19 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
     use virtio_guest::event_idx::need_event;
     use virtio_guest::net::{VirtioNetDevice, REQUIRED_NET_FEATURES};
 
+    type PreRecheckHook = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
     #[derive(Clone)]
-    struct SharedDma(Arc<Mutex<Vec<u8>>>);
+    struct SharedDma {
+        buf: Arc<Mutex<Vec<u8>>>,
+        on_recheck_fence: PreRecheckHook,
+    }
     impl UntypedSliceOps for SharedDma {
         fn len(&self) -> usize {
-            self.0.lock().unwrap().len()
+            self.buf.lock().unwrap().len()
         }
         fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), frame_api::FrameError> {
-            let g = self.0.lock().unwrap();
+            let g = self.buf.lock().unwrap();
             let end = off
                 .checked_add(dst.len())
                 .ok_or(frame_api::FrameError::OutOfBounds)?;
@@ -3848,7 +3864,7 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
             Ok(())
         }
         fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), frame_api::FrameError> {
-            let mut g = self.0.lock().unwrap();
+            let mut g = self.buf.lock().unwrap();
             let end = off
                 .checked_add(src.len())
                 .ok_or(frame_api::FrameError::OutOfBounds)?;
@@ -3864,7 +3880,15 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
             Ok(u16::from_le_bytes(b))
         }
         fn store_u16_release(&self, off: usize, val: u16) -> Result<(), frame_api::FrameError> {
-            self.write_bytes(off, &val.to_le_bytes())
+            self.write_bytes(off, &val.to_le_bytes())?;
+            // On the first avail.used_event write, inject the oversized frame right before
+            // recheck_before_halt re-reads used.idx (simulating arrival between poll & recheck).
+            if off == VIRTIO_NET_RX_RING.offset + VRING_AVAIL_USED_EVENT_OFFSET {
+                if let Some(mut hook) = self.on_recheck_fence.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            Ok(())
         }
         fn load_u32_acquire(&self, off: usize) -> Result<u32, frame_api::FrameError> {
             let mut b = [0u8; 4];
@@ -3910,20 +3934,23 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
         pkt
     }
 
+    #[derive(Clone)]
     struct RxHost {
         dma: SharedDma,
         base: usize,
-        next_avail: u16,
-        used_idx: u16,
+        next_avail: Arc<Mutex<u16>>,
+        used_idx: Arc<Mutex<u16>>,
     }
     impl RxHost {
-        fn deliver_rx(&mut self, l3_pkt: &[u8]) -> bool {
+        fn deliver_rx(&self, l3_pkt: &[u8]) -> bool {
+            let mut next_avail = self.next_avail.lock().unwrap();
+            let mut used_idx = self.used_idx.lock().unwrap();
             let avail_idx = self
                 .dma
                 .load_u16_acquire(self.base + VRING_AVAIL_IDX_OFFSET)
                 .unwrap();
-            assert_ne!(avail_idx, self.next_avail);
-            let ring_slot = (self.next_avail % 256) as usize;
+            assert_ne!(avail_idx, *next_avail);
+            let ring_slot = (*next_avail % 256) as usize;
             let head = self
                 .dma
                 .load_u16_acquire(self.base + VRING_AVAIL_RING_OFFSET + ring_slot * 2)
@@ -3937,7 +3964,7 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
             self.dma
                 .write_bytes((buf_addr as usize) + hdr.len(), l3_pkt)
                 .unwrap();
-            let used_slot = (self.used_idx % 256) as usize;
+            let used_slot = (*used_idx % 256) as usize;
             let used_elem_off = self.base + VRING_USED_RING_OFFSET + used_slot * 8;
             self.dma
                 .store_u32_release(used_elem_off, u32::from(head))
@@ -3945,10 +3972,10 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
             self.dma
                 .store_u32_release(used_elem_off + 4, total as u32)
                 .unwrap();
-            let old_used = self.used_idx;
+            let old_used = *used_idx;
             let new_used = old_used.wrapping_add(1);
-            self.used_idx = new_used;
-            self.next_avail = self.next_avail.wrapping_add(1);
+            *used_idx = new_used;
+            *next_avail = next_avail.wrapping_add(1);
             self.dma.fence_seq_cst();
             self.dma
                 .store_u16_release(self.base + VRING_USED_IDX_OFFSET, new_used)
@@ -3963,7 +3990,11 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
     }
 
     let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
-    let shared_dma = SharedDma(Arc::new(Mutex::new(vec![0u8; STATIC_DMA_ARENA_SIZE])));
+    let on_recheck_fence: PreRecheckHook = Arc::new(Mutex::new(None));
+    let shared_dma = SharedDma {
+        buf: Arc::new(Mutex::new(vec![0u8; STATIC_DMA_ARENA_SIZE])),
+        on_recheck_fence: on_recheck_fence.clone(),
+    };
     let net_dev = VirtioNetDevice::init_default(REQUIRED_NET_FEATURES, &shared_dma).unwrap();
     let adapter = VirtioNetAdapter::new(net_dev, shared_dma.clone());
     let l3_cfg = L3Config::new(CLIENT_IP, 30, SERVER_IP, EXT_MTU, EXT_MSS, 0x7777).unwrap();
@@ -3974,10 +4005,20 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
     let host = RxHost {
         dma: shared_dma,
         base: VIRTIO_NET_RX_RING.offset,
-        next_avail: 0,
-        used_idx: 0,
+        next_avail: Arc::new(Mutex::new(0)),
+        used_idx: Arc::new(Mutex::new(0)),
     };
     let cli_addr = SocketAddrV4::new(CLIENT_IP, 48123);
+    // Inject oversized 1628-byte non-GSO UDP frame strictly between poll_network() and
+    // recheck_before_halt() so the idle recheck loop MUST consume it and re-arm used_event.
+    let host_for_hook = host.clone();
+    let dst_ip = cli_addr.ip;
+    let dst_port = cli_addr.port;
+    *on_recheck_fence.lock().unwrap() = Some(Box::new(move || {
+        let big = build_ipv4_udp(SERVER_IP, 5000, dst_ip, dst_port, &vec![0xAB; 1600]);
+        assert_eq!(big.len(), 1628);
+        let _ = host_for_hook.deliver_rx(&big);
+    }));
 
     struct DropThenGoodFrame {
         inner: TestFrame,
@@ -4025,33 +4066,16 @@ fn p2_dropped_oversized_rx_frame_rearms_used_event_for_next_good_datagram() {
         }
         fn halt_until_event(&mut self) {
             self.inner.step += 1;
-            match self.halt_phase {
-                0 => {
-                    // Inject oversized 1628-byte non-GSO UDP frame (1600 B payload + 28 B IP+UDP).
-                    // It will be dropped during poll_network() with no readiness change.
-                    let big = build_ipv4_udp(
-                        SERVER_IP,
-                        5000,
-                        self.dst_ip,
-                        self.dst_port,
-                        &vec![0xAB; 1600],
-                    );
-                    assert_eq!(big.len(), 1628);
-                    if self.host.deliver_rx(&big) {
-                        self.inner.pending_events.insert(EventMask::VIRTIO_NET);
-                    }
+            if self.halt_phase == 0 {
+                // Deliver a good datagram! If used_event was NOT re-armed after the dropped
+                // frame consumed in the recheck loop, need_event() returns false and the guest
+                // sleeps forever.
+                let good =
+                    build_ipv4_udp(SERVER_IP, 5000, self.dst_ip, self.dst_port, b"after-drop!");
+                if self.host.deliver_rx(&good) {
+                    self.good_irq_raised = true;
+                    self.inner.pending_events.insert(EventMask::VIRTIO_NET);
                 }
-                1 => {
-                    // Now deliver a good datagram! If used_event was NOT re-armed after the
-                    // dropped frame, need_event() returns false and the guest sleeps forever.
-                    let good =
-                        build_ipv4_udp(SERVER_IP, 5000, self.dst_ip, self.dst_port, b"after-drop!");
-                    if self.host.deliver_rx(&good) {
-                        self.good_irq_raised = true;
-                        self.inner.pending_events.insert(EventMask::VIRTIO_NET);
-                    }
-                }
-                _ => {}
             }
             self.halt_phase += 1;
         }

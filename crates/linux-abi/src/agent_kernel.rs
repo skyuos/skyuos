@@ -1410,6 +1410,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             steps += 1;
                             continue;
                         }
+                        if rechecks >= MAX_IDLE_NET_RECHECK_ITERS {
+                            let dl = self
+                                .frame
+                                .monotonic_ns()
+                                .saturating_add(MIN_NET_POLL_DELAY_NS);
+                            let dl = self.net_poll_deadline_ns.map_or(dl, |d| d.min(dl));
+                            self.net_poll_deadline_ns = Some(dl);
+                            self.sched.set_extra_timer_deadline(Some(dl));
+                        }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
                         {
