@@ -1379,28 +1379,36 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
                         // `used.idx` after the SeqCst fence before halting so subsequent packets
                         // always raise `EV_VIRTIO_NET`. Drain pending events so snapshot doorbells
-                        // are never starved, and only skip `idle_step` when the poll actually
-                        // made progress (preventing busy-spins when TX is full).
-                        if self
-                            .sockets
-                            .as_ref()
-                            .is_some_and(SocketTable::recheck_before_halt)
+                        // are serviced exactly once and never starved. Re-loop (up to a bounded
+                        // cap) so consuming a dropped frame (e.g., oversized non-GSO datagram)
+                        // re-arms `used_event` before `idle_step`, while a stuck/corrupt ring
+                        // still halts instead of busy-spinning.
+                        const MAX_IDLE_NET_RECHECK_ITERS: u32 = 128;
+                        let mut rechecks = 0u32;
+                        let mut woke_task = false;
+                        while rechecks < MAX_IDLE_NET_RECHECK_ITERS
+                            && self
+                                .sockets
+                                .as_ref()
+                                .is_some_and(SocketTable::recheck_before_halt)
                         {
                             let pending = self.frame.take_pending_events();
                             if pending.contains(EventMask::SNAP_DOORBELL) {
-                                self.deferred_events.insert(EventMask::SNAP_DOORBELL);
                                 let _ = self.service_snap_doorbell();
                             }
-                            if let Some(outcome) = self.poll_network() {
-                                let progressed = outcome.socket_state_changed
-                                    || outcome.rx_notify
-                                    || outcome.tx_notify
-                                    || !outcome.readiness_changes.is_empty();
-                                if progressed {
-                                    steps += 1;
-                                    continue;
-                                }
+                            if pending.contains(EventMask::TIMER) {
+                                let _ = self.sched.wake_expired(self.frame.monotonic_ns());
                             }
+                            let _ = self.poll_network();
+                            if self.sched.runnable_count() > 0 {
+                                woke_task = true;
+                                break;
+                            }
+                            rechecks += 1;
+                        }
+                        if woke_task {
+                            steps += 1;
+                            continue;
                         }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
