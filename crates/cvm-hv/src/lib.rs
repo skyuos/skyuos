@@ -295,6 +295,12 @@ pub const P0_GATE_BANNER: &str = "cvm-hv: p0 gate/event inject ok";
 /// pass on core 0.
 pub const BOUNCE_IO_BANNER: &str = "cvm-hv: L0_SWIOTLB bounce io ok";
 
+/// Serial banner printed once the `HV30` conformance guest completes the `FR02`
+/// contract suite, all 8 agent hypercalls and error paths (including partial
+/// progress, quota exhaustion, `RunUserAsid`, and `SnapCommitAck` delivery to
+/// test Partition 0), and Partition 0 `Eperm` rejection on `0x0100..=0x0106`.
+pub const HV30_CONFORMANCE_BANNER: &str = "cvm-hv: hv30 hypercall conformance ok";
+
 /// Computes the host process exit code returned by QEMU's `isa-debug-exit`
 /// device when the guest writes `status` to [`DEBUG_EXIT_PORT`].
 #[must_use]

@@ -14,6 +14,7 @@ bench = false
 default = ["tee"]
 tee = []
 test-console = ["hv-abi/test-console"]
+hv30-conformance = []
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }

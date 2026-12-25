@@ -10,6 +10,7 @@ EXPECTED_SYSCALL_BANNER="cvm-hv: syscall trampoline ok"
 EXPECTED_EVENTS_TIMER_BANNER="cvm-hv: events/timer/pv-clock ok"
 EXPECTED_P0_GATE_BANNER="cvm-hv: p0 gate/event inject ok"
 EXPECTED_BOUNCE_IO_BANNER="cvm-hv: L0_SWIOTLB bounce io ok"
+EXPECTED_HV30_BANNER="cvm-hv: hv30 hypercall conformance ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
 
 PROFILE="debug"
@@ -50,10 +51,31 @@ print(meta["target_directory"])
 PY
 )"
 
+# Build HV30 conformance test guest ELF (`ostd-hv` + `frame-mock::contract`).
+HV30_GUEST_LINKER_SCRIPT="${REPO_ROOT}/crates/ostd-hv/agent-kernel.ld"
+cargo rustc \
+  --manifest-path "${MANIFEST_PATH}" \
+  -p ostd-hv \
+  --target x86_64-unknown-none \
+  --features hv30-guest \
+  --bin hv30-guest \
+  "${CARGO_PROFILE_ARGS[@]}" \
+  -- \
+  -C relocation-model=static \
+  -C link-arg=-T"${HV30_GUEST_LINKER_SCRIPT}" \
+  -C link-arg=-no-pie
+
+export HV30_GUEST_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/hv30-guest"
+if [[ ! -f "${HV30_GUEST_ELF}" ]]; then
+  echo "error: built HV30 guest ELF not found at ${HV30_GUEST_ELF}" >&2
+  exit 1
+fi
+
 cargo rustc \
   --manifest-path "${MANIFEST_PATH}" \
   -p cvm-hv \
   --target x86_64-unknown-none \
+  --features hv30-conformance \
   --bin cvm-hv \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -193,4 +215,9 @@ if ! grep -qF "${EXPECTED_BOUNCE_IO_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04/HV06/HV14/HV15/HV17/HV18 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject + L0_SWIOTLB bounce io check passed (${PROFILE}, exit=${QEMU_EXIT})."
+if ! grep -qF "${EXPECTED_HV30_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_HV30_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06/HV14/HV15/HV17/HV18/HV30 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject + L0_SWIOTLB bounce io + hv30 hypercall conformance check passed (${PROFILE}, exit=${QEMU_EXIT})."
