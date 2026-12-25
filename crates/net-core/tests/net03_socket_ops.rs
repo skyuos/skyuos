@@ -1097,3 +1097,140 @@ fn sockopts_config_validation_and_ephemeral_port_range() {
     bad.ephemeral_port_range = (500, 1000);
     assert_eq!(bad.validate(), Err(SocketError::InvalidArgument));
 }
+
+#[test]
+fn connected_udp_msg_peek_skips_wrong_peer_and_clears_readiness() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+
+    let srv = server.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 7100))
+        .unwrap();
+
+    let good_peer = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(good_peer, SocketAddrV4::new(CLIENT_IP, 12001))
+        .unwrap();
+    let bad_peer = client.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+    client
+        .bind(bad_peer, SocketAddrV4::new(CLIENT_IP, 12002))
+        .unwrap();
+
+    // Connect server socket strictly to good_peer.
+    server
+        .connect(srv, SocketAddrV4::new(CLIENT_IP, 12001))
+        .unwrap();
+
+    let srv_addr = SocketAddrV4::new(SERVER_IP, 7100);
+    let mut now = 0;
+    let mut buf = [0u8; 64];
+    let peek_flags = RecvFlags {
+        peek: true,
+        ..RecvFlags::default()
+    };
+
+    // 1. Wrong-peer datagram alone must not leave spurious EPOLLIN readability.
+    assert_eq!(
+        client.sendto(
+            bad_peer,
+            b"wrong-only",
+            SendFlags::default(),
+            Some(srv_addr)
+        ),
+        Ok(10)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert!(!server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::IN));
+    assert_eq!(
+        server.recvfrom(srv, &mut buf, peek_flags),
+        Err(SocketError::WouldBlock)
+    );
+
+    // 2. Wrong-peer datagram followed by connected-peer datagram:
+    //    MSG_PEEK must skip wrong-peer, return connected-peer without consuming it,
+    //    repeat identically on a second MSG_PEEK, and normal recv must consume it.
+    assert_eq!(
+        client.sendto(
+            bad_peer,
+            b"wrong-head",
+            SendFlags::default(),
+            Some(srv_addr)
+        ),
+        Ok(10)
+    );
+    assert_eq!(
+        client.sendto(
+            good_peer,
+            b"good-behind",
+            SendFlags::default(),
+            Some(srv_addr)
+        ),
+        Ok(11)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    assert!(server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::IN));
+
+    let (n1, peer1) = server.recvfrom(srv, &mut buf, peek_flags).unwrap();
+    assert_eq!(&buf[..n1], b"good-behind");
+    assert_eq!(peer1, Some(SocketAddrV4::new(CLIENT_IP, 12001)));
+
+    // Repeated MSG_PEEK still returns the exact same connected-peer datagram.
+    buf.fill(0);
+    let (n2, peer2) = server.recvfrom(srv, &mut buf, peek_flags).unwrap();
+    assert_eq!(&buf[..n2], b"good-behind");
+    assert_eq!(peer2, Some(SocketAddrV4::new(CLIENT_IP, 12001)));
+
+    // Normal recv consumes it and clears EPOLLIN.
+    buf.fill(0);
+    let (n3, peer3) = server
+        .recvfrom(srv, &mut buf, RecvFlags::default())
+        .unwrap();
+    assert_eq!(&buf[..n3], b"good-behind");
+    assert_eq!(peer3, Some(SocketAddrV4::new(CLIENT_IP, 12001)));
+    assert!(!server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::IN));
+    assert_eq!(
+        server.recvfrom(srv, &mut buf, RecvFlags::default()),
+        Err(SocketError::WouldBlock)
+    );
+
+    // 3. Valid-peer datagram followed by wrong-peer datagram:
+    //    recv consumes valid-peer and immediately discards trailing wrong-peer.
+    assert_eq!(
+        client.sendto(
+            good_peer,
+            b"good-first",
+            SendFlags::default(),
+            Some(srv_addr)
+        ),
+        Ok(10)
+    );
+    assert_eq!(
+        client.sendto(
+            bad_peer,
+            b"wrong-tail",
+            SendFlags::default(),
+            Some(srv_addr)
+        ),
+        Ok(10)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 6);
+    buf.fill(0);
+    let (n4, peer4) = server
+        .recvfrom(srv, &mut buf, RecvFlags::default())
+        .unwrap();
+    assert_eq!(&buf[..n4], b"good-first");
+    assert_eq!(peer4, Some(SocketAddrV4::new(CLIENT_IP, 12001)));
+    assert!(!server
+        .poll_readiness(srv)
+        .unwrap()
+        .contains(SocketReadiness::IN));
+}

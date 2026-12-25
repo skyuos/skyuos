@@ -1603,6 +1603,7 @@ impl SmoltcpSocketTable {
         {
             *connected_peer = Some(addr);
         }
+        self.sync_slot_state(slot_idx);
         self.refresh_cached_readiness(slot_idx);
         Ok(())
     }
@@ -1941,33 +1942,31 @@ impl SmoltcpSocketTable {
         }
 
         let sock = self.sockets.get_mut::<udp::Socket<'_>>(handle);
+        if let Some(expected) = connected_peer {
+            discard_mismatched_udp_head(sock, expected);
+        }
+
         if flags.peek {
             let (payload, meta) = sock.peek().map_err(|_| SocketError::WouldBlock)?;
             let peer = SocketAddrV4::from_ip_endpoint(meta.endpoint);
-            if let Some(expected) = connected_peer {
-                if peer != Some(expected) {
-                    return Err(SocketError::WouldBlock);
-                }
-            }
             let copy_len = payload.len().min(buf.len());
             buf[..copy_len].copy_from_slice(&payload[..copy_len]);
             let ret_len = if flags.trunc { payload.len() } else { copy_len };
             return Ok((ret_len, peer));
         }
 
-        loop {
+        let (ret_len, peer) = {
             let (payload, meta) = sock.recv().map_err(|_| SocketError::WouldBlock)?;
             let peer = SocketAddrV4::from_ip_endpoint(meta.endpoint);
-            if let Some(expected) = connected_peer {
-                if peer != Some(expected) {
-                    continue;
-                }
-            }
             let copy_len = payload.len().min(buf.len());
             buf[..copy_len].copy_from_slice(&payload[..copy_len]);
             let ret_len = if flags.trunc { payload.len() } else { copy_len };
-            return Ok((ret_len, peer));
+            (ret_len, peer)
+        };
+        if let Some(expected) = connected_peer {
+            discard_mismatched_udp_head(sock, expected);
         }
+        Ok((ret_len, peer))
     }
 
     /// Shuts down part or all of a full-duplex connection.
@@ -2581,7 +2580,18 @@ impl SmoltcpSocketTable {
                     }
                     *last_state = st;
                 }
-                SocketProtocolState::Udp { .. } => {}
+                SocketProtocolState::Udp {
+                    handle,
+                    connected_peer: Some(expected),
+                    ..
+                } => {
+                    let sock = self.sockets.get_mut::<udp::Socket<'_>>(*handle);
+                    discard_mismatched_udp_head(sock, *expected);
+                }
+                SocketProtocolState::Udp {
+                    connected_peer: None,
+                    ..
+                } => {}
             }
         }
 
@@ -3011,4 +3021,13 @@ fn apply_tcp_options(sock: &mut tcp::Socket<'_>, opts: SocketOptions) {
         None
     };
     sock.set_keep_alive(keep_alive);
+}
+
+fn discard_mismatched_udp_head(sock: &mut udp::Socket<'_>, expected: SocketAddrV4) {
+    while let Ok((_, meta)) = sock.peek() {
+        if SocketAddrV4::from_ip_endpoint(meta.endpoint) == Some(expected) {
+            break;
+        }
+        let _ = sock.recv();
+    }
 }
