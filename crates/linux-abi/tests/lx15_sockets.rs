@@ -1586,3 +1586,539 @@ fn agent_kernel_dispatches_socket_syscalls_and_udp_echo_over_net_stack() {
     assert_eq!(&*got_echo.lock().unwrap(), b"ping-kernel");
     assert!(kernel.sockets().unwrap().is_empty());
 }
+
+struct SeededTestEntropy(u8);
+
+impl linux_abi::EntropySource for SeededTestEntropy {
+    fn fill_bytes(
+        &mut self,
+        dst: &mut [u8],
+        _mode: linux_abi::EntropyMode,
+    ) -> Result<(), linux_abi::EntropyError> {
+        for b in dst.iter_mut() {
+            self.0 = self.0.wrapping_add(17);
+            *b = self.0;
+        }
+        Ok(())
+    }
+    fn reseed(&mut self, seed: [u8; 32]) -> Result<(), Errno> {
+        self.0 = seed[0];
+        Ok(())
+    }
+}
+
+fn setup_kernel_fs_and_boot_info(total_blocks: u64, log_blocks: u64) -> (MemBlk, BootInfo) {
+    let layout = PoolLayout::new(total_blocks, log_blocks).unwrap();
+    let blk = MemBlk::new(total_blocks);
+    let blk_handle = blk.clone_handle();
+    let mut fs = SnapFs::format(blk, layout, [0x33; 32], 16, 1000, false).unwrap();
+    let root = fs.root();
+    let init_h = fs
+        .create(root, b"init", CreateAttrs::new(0o755, 0, 0, 1000))
+        .unwrap();
+    let elf = minimal_elf(0x40_0000);
+    fs.write(init_h, 0, &elf, 1000).unwrap();
+    fs.sync(1000).unwrap();
+    drop(fs);
+
+    let inner = make_mock_frame();
+    let mut bi = *inner.boot_info();
+    bi.blk_capacity_sectors = total_blocks * 8;
+    bi.ipv4_addr = CLIENT_IP;
+    bi.ipv4_prefix_len = 30;
+    bi.ipv4_gateway = SERVER_IP;
+    bi.ext_mtu = EXT_MTU;
+    bi.ext_mss = EXT_MSS;
+    bi.init_cmdline = [0u8; INIT_CMDLINE_MAX];
+    let cmd = b"/init\0";
+    bi.init_cmdline_len = cmd.len() as u32;
+    bi.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+    bi.validate().unwrap();
+    (blk_handle, bi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_iov_and_msghdr(
+    mem: &mut frame_mock::MockUserSpace,
+    asid: u16,
+    msg_va: u64,
+    iov_va: u64,
+    buf_va: u64,
+    buf_len: u64,
+    name_va: u64,
+    name_len: u32,
+) {
+    let mut iov = [0u8; 16];
+    iov[0..8].copy_from_slice(&buf_va.to_le_bytes());
+    iov[8..16].copy_from_slice(&buf_len.to_le_bytes());
+    mem.copy_to_user(asid, iov_va, &iov).unwrap();
+    let hdr = MsgHdr {
+        msg_name: name_va,
+        msg_namelen: name_len,
+        msg_iov: iov_va,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    mem.copy_to_user(asid, msg_va, &hdr.to_le_bytes()).unwrap();
+}
+
+#[test]
+fn recvmsg_trunc_immediate_and_getsockopt_short_optlen() {
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let (client_transport, server_transport) = FramePipe::new_pair();
+    let client_stack = build_stack(CLIENT_IP, SERVER_IP, 0xcccc, client_transport);
+    let server_stack = build_stack(SERVER_IP, CLIENT_IP, 0xdddd, server_transport);
+    let server_table = Rc::new(RefCell::new(SocketTable::new(server_stack)));
+    let mut peer_fds = FDTable::default();
+    let peer_udp = server_table
+        .borrow_mut()
+        .sys_socket(&mut peer_fds, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)
+        .unwrap();
+    let peer_addr = SocketAddrV4::new(SERVER_IP, 5555);
+    let cli_addr = SocketAddrV4::new(CLIENT_IP, 45555);
+    server_table
+        .borrow_mut()
+        .sys_bind(&peer_fds, peer_udp, peer_addr)
+        .unwrap();
+
+    let payload = b"0123456789abcdef"; // 16 bytes
+    let server_c = server_table.clone();
+    let scratch = 0x50_0000u64;
+    let step_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let udp_fd = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let udp_fd_c = udp_fd.clone();
+    let step_c = step_ctr.clone();
+
+    let send_one_dgram = move |t_base: u64| {
+        let mut srv = server_c.borrow_mut();
+        let mut ps = Scheduler::default();
+        let mut pep = EpollTable::new();
+        srv.sys_sendto_for_task(&peer_fds, peer_udp, payload, 0, Some(cli_addr), None)
+            .unwrap();
+        for t in t_base..t_base + 4 {
+            let _ = srv.poll_and_wake(t * 1_000_000, &mut ps, &mut pep);
+        }
+    };
+
+    let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
+        let step = step_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match step {
+            0 => syscall_exit(9, scratch, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
+            1 => syscall_exit(
+                SYS_SOCKET,
+                AF_INET as u64,
+                (SOCK_DGRAM | SOCK_NONBLOCK) as u64,
+                0,
+                0,
+                0,
+                0,
+                regs,
+            ),
+            2 => {
+                let fd = regs.rax as i32;
+                udp_fd_c.store(fd, std::sync::atomic::Ordering::SeqCst);
+                let sa = SockAddrIn::from_v4(cli_addr).to_bytes();
+                mem.copy_to_user(asid, scratch, &sa).unwrap();
+                syscall_exit(
+                    SYS_BIND,
+                    fd as u64,
+                    scratch,
+                    SOCKADDR_IN_SIZE as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            // Blocker 2 regression: getsockopt(SO_TYPE) with 1-byte buffer updates *optlen to 1 (not 4).
+            3 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                mem.copy_to_user(asid, scratch + 32, &1u32.to_le_bytes())
+                    .unwrap();
+                mem.copy_to_user(asid, scratch + 36, &[0xAAu8; 4]).unwrap();
+                syscall_exit(
+                    SYS_GETSOCKOPT,
+                    fd as u64,
+                    SOL_SOCKET as u64,
+                    SO_TYPE as u64,
+                    scratch + 36,
+                    scratch + 32,
+                    0,
+                    regs,
+                )
+            }
+            // Verify *optlen == 1 and only 1 byte copied; then queue a 16-byte datagram.
+            4 => {
+                assert_eq!(regs.rax, 0);
+                let mut len_raw = [0u8; 4];
+                mem.copy_from_user(asid, scratch + 32, &mut len_raw)
+                    .unwrap();
+                assert_eq!(u32::from_le_bytes(len_raw), 1);
+                let mut val_raw = [0u8; 4];
+                mem.copy_from_user(asid, scratch + 36, &mut val_raw)
+                    .unwrap();
+                assert_eq!(val_raw[0], SOCK_DGRAM as u8);
+                assert_eq!(&val_raw[1..4], &[0xAA, 0xAA, 0xAA]);
+
+                send_one_dgram(1);
+                // Let kernel run loop poll RX via getsockname before immediate recvmsg.
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                let cap = (SOCKADDR_IN_SIZE as u32).to_le_bytes();
+                mem.copy_to_user(asid, scratch + 64, &cap).unwrap();
+                syscall_exit(
+                    SYS_GETSOCKNAME,
+                    fd as u64,
+                    scratch + 68,
+                    scratch + 64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            // Blocker 1a: immediate recvmsg WITHOUT input MSG_TRUNC, short 6-byte iovec.
+            // Expect return == 6 AND output msghdr.msg_flags & MSG_TRUNC != 0.
+            5 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                write_iov_and_msghdr(
+                    mem,
+                    asid,
+                    scratch + 128,
+                    scratch + 256,
+                    scratch + 300,
+                    6,
+                    scratch + 360,
+                    SOCKADDR_IN_SIZE as u32,
+                );
+                syscall_exit(SYS_RECVMSG, fd as u64, scratch + 128, 0, 0, 0, 0, regs)
+            }
+            // Verify immediate recvmsg without input MSG_TRUNC, then test WITH input MSG_TRUNC.
+            6 => {
+                assert_eq!(regs.rax, 6);
+                let mut got = [0u8; 6];
+                mem.copy_from_user(asid, scratch + 300, &mut got).unwrap();
+                assert_eq!(&got, &payload[..6]);
+                let mut hraw = [0u8; MSGHDR_SIZE];
+                mem.copy_from_user(asid, scratch + 128, &mut hraw).unwrap();
+                let hdr = MsgHdr::from_le_bytes(hraw);
+                assert_ne!(hdr.msg_flags & (MSG_TRUNC as i32), 0);
+
+                send_one_dgram(10);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                let cap = (SOCKADDR_IN_SIZE as u32).to_le_bytes();
+                mem.copy_to_user(asid, scratch + 64, &cap).unwrap();
+                syscall_exit(
+                    SYS_GETSOCKNAME,
+                    fd as u64,
+                    scratch + 68,
+                    scratch + 64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            // Blocker 1b: immediate recvmsg WITH input MSG_TRUNC, short 6-byte iovec.
+            // Expect return == 16 (real untruncated length) AND output msg_flags & MSG_TRUNC != 0.
+            7 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                mem.copy_to_user(asid, scratch + 300, &[0xBBu8; 16])
+                    .unwrap();
+                write_iov_and_msghdr(
+                    mem,
+                    asid,
+                    scratch + 128,
+                    scratch + 256,
+                    scratch + 300,
+                    6,
+                    scratch + 360,
+                    SOCKADDR_IN_SIZE as u32,
+                );
+                syscall_exit(
+                    SYS_RECVMSG,
+                    fd as u64,
+                    scratch + 128,
+                    MSG_TRUNC as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            8 => {
+                assert_eq!(regs.rax, payload.len() as u64);
+                let mut got = [0u8; 16];
+                mem.copy_from_user(asid, scratch + 300, &mut got).unwrap();
+                assert_eq!(&got[..6], &payload[..6]);
+                assert_eq!(&got[6..16], &[0xBB; 10]);
+                let mut hraw = [0u8; MSGHDR_SIZE];
+                mem.copy_from_user(asid, scratch + 128, &mut hraw).unwrap();
+                let hdr = MsgHdr::from_le_bytes(hraw);
+                assert_ne!(hdr.msg_flags & (MSG_TRUNC as i32), 0);
+
+                // Also verify recvfrom WITH input MSG_TRUNC returns real length (16) and copies 6 bytes.
+                send_one_dgram(20);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                let cap = (SOCKADDR_IN_SIZE as u32).to_le_bytes();
+                mem.copy_to_user(asid, scratch + 64, &cap).unwrap();
+                syscall_exit(
+                    SYS_GETSOCKNAME,
+                    fd as u64,
+                    scratch + 68,
+                    scratch + 64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            9 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(
+                    SYS_RECVFROM,
+                    fd as u64,
+                    scratch + 400,
+                    6,
+                    MSG_TRUNC as u64,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            10 => {
+                assert_eq!(regs.rax, payload.len() as u64);
+                let mut got = [0u8; 6];
+                mem.copy_from_user(asid, scratch + 400, &mut got).unwrap();
+                assert_eq!(&got, &payload[..6]);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0, regs)
+            }
+            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+        }
+    });
+
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let frame = TestFrame {
+        us: ScriptedUserSpace { inner: mock_us, cb },
+        dma: mock_dma,
+        boot_info: bi,
+        step: 0,
+        pending_events: EventMask::EMPTY,
+        dma_notifies: Vec::new(),
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(200),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(7)).unwrap();
+    kernel.attach_net(client_stack);
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn recvmsg_trunc_blocked_resume_sets_msg_trunc_flag() {
+    let (blk_handle, bi) = setup_kernel_fs_and_boot_info(256, 8);
+    let (client_transport, server_transport) = FramePipe::new_pair();
+    let client_stack = build_stack(CLIENT_IP, SERVER_IP, 0xeeee, client_transport);
+    let server_stack = build_stack(SERVER_IP, CLIENT_IP, 0xffff, server_transport);
+    let server_table = Rc::new(RefCell::new(SocketTable::new(server_stack)));
+    let mut peer_fds = FDTable::default();
+    let peer_udp = server_table
+        .borrow_mut()
+        .sys_socket(&mut peer_fds, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)
+        .unwrap();
+    let peer_addr = SocketAddrV4::new(SERVER_IP, 5556);
+    let cli_addr = SocketAddrV4::new(CLIENT_IP, 45556);
+    server_table
+        .borrow_mut()
+        .sys_bind(&peer_fds, peer_udp, peer_addr)
+        .unwrap();
+
+    let payload = b"blocked-trunc-msg!"; // 18 bytes
+    let scratch = 0x50_0000u64;
+    let step_ctr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let udp_fd = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+    let udp_fd_c = udp_fd.clone();
+    let step_c = step_ctr.clone();
+    let sent_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent_flag_c = sent_flag.clone();
+
+    struct SenderFrame {
+        inner: TestFrame,
+        sent: Arc<std::sync::atomic::AtomicBool>,
+        server: Rc<RefCell<SocketTable<SocketStack<PipeTransport>>>>,
+        peer_fds: FDTable,
+        peer_udp: i32,
+        cli_addr: SocketAddrV4,
+        payload: &'static [u8],
+    }
+
+    impl VerifiedFrame for SenderFrame {
+        type UserSpace = ScriptedUserSpace;
+        type DmaRegion = frame_mock::MockDmaRegion;
+        fn boot_info(&self) -> &BootInfo {
+            self.inner.boot_info()
+        }
+        fn user_space(&self) -> &Self::UserSpace {
+            self.inner.user_space()
+        }
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            self.inner.user_space_mut()
+        }
+        fn dma_region(&self) -> &Self::DmaRegion {
+            self.inner.dma_region()
+        }
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            self.inner.dma_region_mut()
+        }
+        fn take_pending_events(&mut self) -> EventMask {
+            self.inner.take_pending_events()
+        }
+        fn set_events_masked(&mut self, masked: bool) {
+            self.inner.set_events_masked(masked);
+        }
+        fn dma_notify(&mut self, dev_queue_mask: u32) {
+            self.inner.dma_notify(dev_queue_mask);
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns);
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+        fn wall_clock_ns(&self) -> u64 {
+            self.inner.wall_clock_ns()
+        }
+        fn halt_until_event(&mut self) {
+            self.inner.step += 1;
+            if !self.sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let mut srv = self.server.borrow_mut();
+                let mut ps = Scheduler::default();
+                let mut pep = EpollTable::new();
+                srv.sys_sendto_for_task(
+                    &self.peer_fds,
+                    self.peer_udp,
+                    self.payload,
+                    0,
+                    Some(self.cli_addr),
+                    None,
+                )
+                .unwrap();
+                for t in 1..=4u64 {
+                    let _ = srv.poll_and_wake(t * 1_000_000, &mut ps, &mut pep);
+                }
+                self.inner.pending_events.insert(EventMask::VIRTIO_NET);
+            }
+        }
+        fn ack_snapshot_commit(
+            &mut self,
+            ack: &hv_abi::SnapAck,
+        ) -> Result<(), frame_api::FrameError> {
+            self.inner.ack_snapshot_commit(ack)
+        }
+    }
+
+    let cb: RunCb = Box::new(move |asid, regs, mem| -> UserExitInfo {
+        let step = step_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match step {
+            0 => syscall_exit(9, scratch, PAGE_SIZE, 3, 0x32, u64::MAX, 0, regs),
+            // Blocking UDP socket (no SOCK_NONBLOCK).
+            1 => syscall_exit(
+                SYS_SOCKET,
+                AF_INET as u64,
+                SOCK_DGRAM as u64,
+                0,
+                0,
+                0,
+                0,
+                regs,
+            ),
+            2 => {
+                let fd = regs.rax as i32;
+                udp_fd_c.store(fd, std::sync::atomic::Ordering::SeqCst);
+                let sa = SockAddrIn::from_v4(cli_addr).to_bytes();
+                mem.copy_to_user(asid, scratch, &sa).unwrap();
+                syscall_exit(
+                    SYS_BIND,
+                    fd as u64,
+                    scratch,
+                    SOCKADDR_IN_SIZE as u64,
+                    0,
+                    0,
+                    0,
+                    regs,
+                )
+            }
+            // Blocking recvmsg WITHOUT input MSG_TRUNC and short 5-byte iovec.
+            // Parks in PendingSyscall::SocketRecvMsg until halt_until_event delivers datagram!
+            3 => {
+                assert_eq!(regs.rax, 0);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                write_iov_and_msghdr(
+                    mem,
+                    asid,
+                    scratch + 128,
+                    scratch + 256,
+                    scratch + 300,
+                    5,
+                    scratch + 360,
+                    SOCKADDR_IN_SIZE as u32,
+                );
+                syscall_exit(SYS_RECVMSG, fd as u64, scratch + 128, 0, 0, 0, 0, regs)
+            }
+            // Verify resumed recvmsg copied 5 bytes, returned 5, and set msghdr.msg_flags |= MSG_TRUNC!
+            4 => {
+                assert_eq!(regs.rax, 5);
+                let mut got = [0u8; 5];
+                mem.copy_from_user(asid, scratch + 300, &mut got).unwrap();
+                assert_eq!(&got, &payload[..5]);
+                let mut hraw = [0u8; MSGHDR_SIZE];
+                mem.copy_from_user(asid, scratch + 128, &mut hraw).unwrap();
+                let hdr = MsgHdr::from_le_bytes(hraw);
+                assert_ne!(hdr.msg_flags & (MSG_TRUNC as i32), 0);
+                assert_eq!(hdr.msg_namelen, SOCKADDR_IN_SIZE as u32);
+                let fd = udp_fd_c.load(std::sync::atomic::Ordering::SeqCst);
+                syscall_exit(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0, regs)
+            }
+            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+        }
+    });
+
+    let mock_us =
+        frame_mock::MockUserSpace::new(bi.user_untyped_base, bi.user_untyped_len as usize, 2048);
+    let mock_dma = frame_mock::MockDmaRegion::new(bi.dma_arena_len as usize);
+    let frame = SenderFrame {
+        inner: TestFrame {
+            us: ScriptedUserSpace { inner: mock_us, cb },
+            dma: mock_dma,
+            boot_info: bi,
+            step: 0,
+            pending_events: EventMask::EMPTY,
+            dma_notifies: Vec::new(),
+        },
+        sent: sent_flag_c,
+        server: server_table,
+        peer_fds,
+        peer_udp,
+        cli_addr,
+        payload,
+    };
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(200),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk_handle, cfg, SeededTestEntropy(9)).unwrap();
+    kernel.attach_net(client_stack);
+    assert_eq!(kernel.run().unwrap(), 0);
+    assert!(sent_flag.load(std::sync::atomic::Ordering::SeqCst));
+}

@@ -459,6 +459,19 @@ pub enum SocketOpOutcome<T> {
     Blocked,
 }
 
+/// Detailed receive result preserving datagram truncation state for `recvmsg(2)` / `recvfrom(2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketRecvResult {
+    /// Value returned to user space (`real_len` when UDP and input `MSG_TRUNC` is set, else `copy_len`).
+    pub ret_len: usize,
+    /// Number of bytes written into the caller's buffer (`<= buf.len()`).
+    pub copy_len: usize,
+    /// Peer address when available (UDP / connected sockets).
+    pub peer: Option<SocketAddrV4>,
+    /// `true` if a UDP datagram exceeded the caller's buffer capacity (regardless of input `MSG_TRUNC`).
+    pub truncated: bool,
+}
+
 /// Per-socket kernel record wrapping a `net-core` [`SocketHandleId`] and its [`WaitQueue`].
 #[derive(Debug)]
 struct SocketEntry {
@@ -931,25 +944,46 @@ impl<S: SocketOps> SocketTable<S> {
         }
     }
 
-    /// Implements Linux `recvfrom(fd, buf, msg_flags)` with optional blocking wait.
-    pub fn sys_recvfrom_for_task(
+    /// Implements Linux `recvfrom(fd, buf, msg_flags)` with optional blocking wait, returning
+    /// exact truncation metadata so `recvmsg(2)` can populate `msghdr.msg_flags |= MSG_TRUNC`.
+    pub fn sys_recvfrom_detailed_for_task(
         &mut self,
         fds: &FDTable,
         fd: i32,
         buf: &mut [u8],
         msg_flags: u32,
         sched: Option<&mut Scheduler>,
-    ) -> Result<SocketOpOutcome<(usize, Option<SocketAddrV4>)>, Errno> {
+    ) -> Result<SocketOpOutcome<SocketRecvResult>, Errno> {
         let (obj_id, ofd_flags) = self.lookup_fd(fds, fd)?;
         let nonblock = ofd_flags.contains(OpenFlags::NONBLOCK) || (msg_flags & MSG_DONTWAIT) != 0;
+        let caller_trunc = (msg_flags & MSG_TRUNC) != 0;
+        let (handle, is_dgram) = {
+            let entry = self.entries.get(&obj_id).ok_or(Errno::EBADF)?;
+            (entry.handle, entry.sock_type == SOCK_DGRAM)
+        };
         let recv_flags = RecvFlags {
             dont_wait: nonblock,
             peek: (msg_flags & MSG_PEEK) != 0,
-            trunc: (msg_flags & MSG_TRUNC) != 0,
+            // Always request real datagram length for UDP so `recvmsg` can report `MSG_TRUNC`
+            // even when the caller did not pass `MSG_TRUNC` as an input flag.
+            trunc: is_dgram || caller_trunc,
         };
-        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         match self.ops.recvfrom(handle, buf, recv_flags) {
-            Ok(res) => Ok(SocketOpOutcome::Ready(res)),
+            Ok((real_len, peer)) => {
+                let copy_len = real_len.min(buf.len());
+                let truncated = is_dgram && real_len > buf.len();
+                let ret_len = if is_dgram && caller_trunc {
+                    real_len
+                } else {
+                    copy_len
+                };
+                Ok(SocketOpOutcome::Ready(SocketRecvResult {
+                    ret_len,
+                    copy_len,
+                    peer,
+                    truncated,
+                }))
+            }
             Err(SocketError::WouldBlock) if !nonblock => {
                 if let Some(sched) = sched {
                     let entry = self.entries.get_mut(&obj_id).ok_or(Errno::EBADF)?;
@@ -966,6 +1000,21 @@ impl<S: SocketOps> SocketTable<S> {
                 }
             }
             Err(err) => Err(Errno::from(err)),
+        }
+    }
+
+    /// Implements Linux `recvfrom(fd, buf, msg_flags)` with optional blocking wait.
+    pub fn sys_recvfrom_for_task(
+        &mut self,
+        fds: &FDTable,
+        fd: i32,
+        buf: &mut [u8],
+        msg_flags: u32,
+        sched: Option<&mut Scheduler>,
+    ) -> Result<SocketOpOutcome<(usize, Option<SocketAddrV4>)>, Errno> {
+        match self.sys_recvfrom_detailed_for_task(fds, fd, buf, msg_flags, sched)? {
+            SocketOpOutcome::Ready(r) => Ok(SocketOpOutcome::Ready((r.ret_len, r.peer))),
+            SocketOpOutcome::Blocked => Ok(SocketOpOutcome::Blocked),
         }
     }
 

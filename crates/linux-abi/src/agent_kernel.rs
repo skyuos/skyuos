@@ -82,7 +82,8 @@ use crate::signals::{
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
-    MAX_SOCKET_IO_BYTES, MSGHDR_SIZE, MSG_VALID_RECV_MASK, MSG_VALID_SEND_MASK, SOCKADDR_IN_SIZE,
+    MAX_SOCKET_IO_BYTES, MSGHDR_SIZE, MSG_TRUNC, MSG_VALID_RECV_MASK, MSG_VALID_SEND_MASK,
+    SOCKADDR_IN_SIZE,
 };
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND,
@@ -2097,7 +2098,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let res = {
                     let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    sockets.sys_recvfrom_for_task(
+                    sockets.sys_recvfrom_detailed_for_task(
                         fds,
                         fd,
                         &mut kbuf,
@@ -2106,12 +2107,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     )?
                 };
                 match res {
-                    SocketOpOutcome::Ready((got, peer)) => {
+                    SocketOpOutcome::Ready(r) => {
                         let mut latch = EventLatchingFrame {
                             inner: &mut self.frame,
                             deferred_events: &mut self.deferred_events,
                         };
-                        let mut rem = &kbuf[..got.min(kbuf.len())];
+                        let mut rem = &kbuf[..r.copy_len];
                         for iov in &iovs {
                             if rem.is_empty() {
                                 break;
@@ -2130,7 +2131,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 rem = &rem[l..];
                             }
                         }
-                        if let (true, Some(p)) = (hdr.msg_name != 0, peer) {
+                        if let (true, Some(p)) = (hdr.msg_name != 0, r.peer) {
                             let encoded = SockAddrIn::from_v4(p).to_bytes();
                             let cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
                             if cap > 0 {
@@ -2145,7 +2146,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             hdr.msg_namelen = SOCKADDR_IN_SIZE as u32;
                         }
                         hdr.msg_controllen = 0;
-                        hdr.msg_flags = 0;
+                        hdr.msg_flags = if r.truncated { MSG_TRUNC as i32 } else { 0 };
                         copy_to_user_chunked(
                             &mut latch,
                             asid,
@@ -2153,7 +2154,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             &hdr.to_le_bytes(),
                             |_, _| Ok(()),
                         )?;
-                        Ok(Some(got as u64))
+                        Ok(Some(r.ret_len as u64))
                     }
                     SocketOpOutcome::Blocked => {
                         if has_signal {
@@ -5240,7 +5241,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let res = {
                     let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    sockets.sys_recvfrom_for_task(
+                    sockets.sys_recvfrom_detailed_for_task(
                         fds,
                         fd,
                         &mut kbuf,
@@ -5249,8 +5250,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )?
                 };
                 match res {
-                    SocketOpOutcome::Ready((got, peer)) => {
-                        let mut rem = &kbuf[..got.min(kbuf.len())];
+                    SocketOpOutcome::Ready(r) => {
+                        let mut rem = &kbuf[..r.copy_len];
                         for iov in &iovs {
                             if rem.is_empty() {
                                 break;
@@ -5269,7 +5270,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 rem = &rem[l..];
                             }
                         }
-                        if let (true, Some(p)) = (hdr.msg_name != 0, peer) {
+                        if let (true, Some(p)) = (hdr.msg_name != 0, r.peer) {
                             let encoded = SockAddrIn::from_v4(p).to_bytes();
                             let cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
                             if cap > 0 {
@@ -5284,12 +5285,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             hdr.msg_namelen = SOCKADDR_IN_SIZE as u32;
                         }
                         hdr.msg_controllen = 0;
-                        hdr.msg_flags = 0;
+                        hdr.msg_flags = if r.truncated { MSG_TRUNC as i32 } else { 0 };
                         self.ensure_writable(frame, as_id, asid, msg_va, MSGHDR_SIZE)?;
                         copy_to_user_chunked(frame, asid, msg_va, &hdr.to_le_bytes(), |_, _| {
                             Ok(())
                         })?;
-                        Ok(SyscallOutcome::Return(got as u64))
+                        Ok(SyscallOutcome::Return(r.ret_len as u64))
                     }
                     SocketOpOutcome::Blocked => {
                         self.pending_syscall.insert(
@@ -5396,7 +5397,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         Ok(())
                     })?;
                 }
-                let out_len = (encoded.len() as u32).to_le_bytes();
+                let out_len = (copy_len as u32).to_le_bytes();
                 self.ensure_writable(frame, as_id, asid, optlen_va, 4)?;
                 copy_to_user_chunked(frame, asid, optlen_va, &out_len, |_, _| Ok(()))?;
                 Ok(SyscallOutcome::Return(0))
