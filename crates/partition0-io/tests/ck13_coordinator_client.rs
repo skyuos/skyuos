@@ -365,6 +365,10 @@ enum ServerReplyFault {
     WrongOpcode(CoordRpcResponse),
     MismatchedAttestedKey(InstanceKey),
     OverrideServerExporter([u8; TLS_EXPORTER_LEN]),
+    DropChallengeReply,
+    MalformedChallengeHeader,
+    DropAttestReply,
+    OverrideQueryHeadLineage(LineageId),
 }
 
 struct SharedServerState {
@@ -521,9 +525,57 @@ impl SharedServerState {
         let req_id = u64::from_le_bytes(frame[8..16].try_into().unwrap());
         let opcode = frame[5];
 
+        // Challenge-stage faults (opcode == 0x01).
+        if opcode == 0x01 {
+            match self.reply_fault.clone() {
+                ServerReplyFault::DropChallengeReply => {
+                    self.reply_fault = ServerReplyFault::None;
+                    return;
+                }
+                ServerReplyFault::MalformedChallengeHeader => {
+                    self.reply_fault = ServerReplyFault::None;
+                    let mut hdr = [0u8; COORD_FRAME_HEADER_LEN];
+                    hdr[..4].copy_from_slice(&COORD_WIRE_MAGIC);
+                    hdr[4] = COORD_WIRE_VERSION;
+                    hdr[5] = 0x81;
+                    hdr[8..16].copy_from_slice(&req_id.to_le_bytes());
+                    hdr[16..20]
+                        .copy_from_slice(&((MAX_COORD_FRAME_PAYLOAD_LEN + 1) as u32).to_le_bytes());
+                    self.tx_plaintext.extend(hdr);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Optional response-tamper fault applied to non-challenge RPC responses (opcode != 0x01).
         if opcode != 0x01 {
             match self.reply_fault.clone() {
+                ServerReplyFault::DropAttestReply if opcode == 0x02 => {
+                    self.reply_fault = ServerReplyFault::None;
+                    return;
+                }
+                ServerReplyFault::OverrideQueryHeadLineage(spoofed_lineage) if opcode == 0x06 => {
+                    self.reply_fault = ServerReplyFault::None;
+                    if let CoordDispatchOutcome::Reply(ref bytes) = outcome {
+                        let (rid, resp) = decode_response_frame(bytes).unwrap();
+                        if let CoordRpcResponse::QueryHead {
+                            snapshot: Some(mut snap),
+                        } = resp
+                        {
+                            snap.lineage_id = spoofed_lineage;
+                            let bad = encode_response_frame(
+                                rid,
+                                &CoordRpcResponse::QueryHead {
+                                    snapshot: Some(snap),
+                                },
+                            )
+                            .unwrap();
+                            self.tx_plaintext.extend(bad);
+                            return;
+                        }
+                    }
+                }
                 ServerReplyFault::WrongRequestId(bad_id) => {
                     self.reply_fault = ServerReplyFault::None;
                     if let CoordDispatchOutcome::Reply(bytes) = outcome {
@@ -572,7 +624,12 @@ impl SharedServerState {
                     self.tx_plaintext.extend(bad);
                     return;
                 }
-                ServerReplyFault::None | ServerReplyFault::OverrideServerExporter(_) => {}
+                ServerReplyFault::None
+                | ServerReplyFault::OverrideServerExporter(_)
+                | ServerReplyFault::DropChallengeReply
+                | ServerReplyFault::MalformedChallengeHeader
+                | ServerReplyFault::DropAttestReply
+                | ServerReplyFault::OverrideQueryHeadLineage(_) => {}
             }
         }
 
@@ -1355,4 +1412,252 @@ fn fenced_epoch_and_batch_partial_failure_isolation() {
             current_head: mid(2),
         }]
     );
+}
+
+#[test]
+fn pre_attestation_handshake_failures_reclaim_session_and_reconnect() {
+    let mut rng = SeqRng(80);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(80);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 15)));
+    let mut seed = [0x91; 32];
+    seed[0] ^= 16;
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, seed)
+        .unwrap()
+        .with_max_sessions(1)
+        .unwrap()
+        .with_min_unix_secs(MIN_UNIX_FLOOR);
+    let ep = P0NetEndpoint::new(
+        net_cfg,
+        SharedLoopbackTransport {
+            server: server.clone(),
+        },
+    )
+    .unwrap();
+    let cfg = CoordClientConfig::new(SERVER_NAME.to_string(), SERVER_IP, SERVER_PORT)
+        .unwrap()
+        .with_rpc_timeout_ns(250_000_000)
+        .unwrap();
+    let mut client = CoordinatorClient::new(
+        cfg,
+        ep,
+        make_client_tls_config(&certs.ca_cert),
+        TestClock::new(),
+    )
+    .unwrap();
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    // 1. GetChallenge receives no reply -> RpcTimeout, slot reclaimed (max_sessions == 1).
+    server.lock().unwrap().reply_fault = ServerReplyFault::DropChallengeReply;
+    assert_eq!(
+        client.connect_and_attest(&id, &mut provider),
+        Err(CoordClientError::RpcTimeout)
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+
+    // 2. GetChallenge receives oversized malformed header -> Wire(PayloadTooLarge), slot reclaimed.
+    {
+        let mut srv = server.lock().unwrap();
+        srv.reset_connection();
+        srv.reply_fault = ServerReplyFault::MalformedChallengeHeader;
+    }
+    assert_eq!(
+        client.connect_and_attest(&id, &mut provider),
+        Err(CoordClientError::Wire(CoordWireError::PayloadTooLarge {
+            len: MAX_COORD_FRAME_PAYLOAD_LEN + 1,
+            max: MAX_COORD_FRAME_PAYLOAD_LEN,
+        }))
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+
+    // 3. AttestSession receives no reply -> RpcTimeout, slot reclaimed.
+    {
+        let mut srv = server.lock().unwrap();
+        srv.reset_connection();
+        srv.reply_fault = ServerReplyFault::DropAttestReply;
+    }
+    assert_eq!(
+        client.connect_and_attest(&id, &mut provider),
+        Err(CoordClientError::RpcTimeout)
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+
+    // 4. With max_sessions == 1, clean reconnect succeeds immediately (proving no leak).
+    server.lock().unwrap().reset_connection();
+    let sess = client
+        .reconnect_and_attest(&id, &mut provider)
+        .expect("clean reconnect after handshake failures");
+    assert_eq!(client.acquire_writer(&sess, lid(1), None), Ok(1));
+    assert_eq!(client.endpoint().active_session_count(), 1);
+    client.close();
+    assert_eq!(client.endpoint().active_session_count(), 0);
+}
+
+#[test]
+fn duplicate_and_decreasing_request_ids_fail_closed_over_tls() {
+    let mut rng = SeqRng(90);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(90);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 17)));
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, [0x78; 32])
+        .unwrap()
+        .with_min_unix_secs(MIN_UNIX_FLOOR);
+    let mut ep = P0NetEndpoint::new(
+        net_cfg,
+        SharedLoopbackTransport {
+            server: server.clone(),
+        },
+    )
+    .unwrap();
+    let tls_cfg = make_client_tls_config(&certs.ca_cert);
+    let sid = ep
+        .connect_tls(
+            SERVER_NAME,
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut t = 1_000_000_000u64;
+    for _ in 0..200 {
+        t += 1_000_000;
+        ep.poll(t, NOW_UNIX_VALID).unwrap();
+        if ep.is_handshake_complete(sid).unwrap() {
+            break;
+        }
+    }
+
+    let send_and_recv = |ep: &mut P0NetEndpoint<SharedLoopbackTransport>,
+                         t: &mut u64,
+                         frame: &[u8]|
+     -> Result<CoordRpcResponse, P0NetError> {
+        ep.write_plaintext(sid, frame).unwrap();
+        let mut dec = CoordFrameDecoder::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..200 {
+            *t += 1_000_000;
+            ep.poll(*t, NOW_UNIX_VALID).unwrap();
+            match ep.read_plaintext(sid, &mut buf) {
+                Ok(0) => return Err(P0NetError::PeerClosedWithoutCloseNotify),
+                Ok(n) => {
+                    dec.push(&buf[..n]).unwrap();
+                    if let Some(f) = dec.next_frame().unwrap() {
+                        return Ok(decode_response_frame(&f).unwrap().1);
+                    }
+                }
+                Err(P0NetError::WouldBlock) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(P0NetError::TcpTimeout)
+    };
+
+    // Complete legitimate attestation with request_ids 1 and 2.
+    let mut ekm = [0u8; TLS_EXPORTER_LEN];
+    ep.export_keying_material(
+        sid,
+        COORD_TLS_EXPORTER_LABEL,
+        Some(COORD_TLS_EXPORTER_CONTEXT),
+        &mut ekm,
+    )
+    .unwrap();
+    let c_frame = encode_request_frame(1, &CoordRpcRequest::GetChallenge).unwrap();
+    let issued = match send_and_recv(&mut ep, &mut t, &c_frame).unwrap() {
+        CoordRpcResponse::Challenge(c) => c,
+        other => panic!("unexpected challenge resp: {other:?}"),
+    };
+    let req_abi = partition0_io::prepare_coord_attestation_req(&id, issued.nonce, ekm).unwrap();
+    let evidence = provider.attest(&req_abi).unwrap();
+    let attest_req =
+        partition0_io::build_coord_attest_request(&id, issued.nonce, &ekm, evidence).unwrap();
+    let a_frame =
+        encode_request_frame(2, &CoordRpcRequest::AttestSession(Box::new(attest_req))).unwrap();
+    assert!(matches!(
+        send_and_recv(&mut ep, &mut t, &a_frame).unwrap(),
+        CoordRpcResponse::Attested { .. }
+    ));
+
+    // Legitimate AcquireWriter at request_id = 3 -> epoch 1.
+    let acq_3 = encode_request_frame(
+        3,
+        &CoordRpcRequest::AcquireWriter {
+            lineage_id: lid(1),
+            expected_head: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        send_and_recv(&mut ep, &mut t, &acq_3).unwrap(),
+        CoordRpcResponse::AcquireWriter { writer_epoch: 1 }
+    );
+
+    // Duplicate request_id = 3 trying to mutate L2 fails closed without creating L2.
+    let dup_3 = encode_request_frame(
+        3,
+        &CoordRpcRequest::AcquireWriter {
+            lineage_id: lid(2),
+            expected_head: None,
+        },
+    )
+    .unwrap();
+    assert!(send_and_recv(&mut ep, &mut t, &dup_3).is_err());
+    {
+        let srv = server.lock().unwrap();
+        assert!(srv.conn.is_failed_closed());
+        assert_eq!(srv.dispatcher.coordinator().get_lineage(lid(2)), None);
+        assert_eq!(srv.conn.last_request_id(), 3);
+    }
+}
+
+#[test]
+fn query_head_mismatched_lineage_rejected_without_cache_poisoning() {
+    let mut rng = SeqRng(100);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let certs = make_certs(100);
+    let server = Arc::new(Mutex::new(SharedServerState::new(&certs, &ev_signer, 19)));
+    let mut client = make_client(&certs, server.clone(), 20);
+    let mut provider = RecordingEvidenceProvider::new(ev_signer);
+
+    let sess = client
+        .connect_and_attest(&id, &mut provider)
+        .expect("attest");
+    assert_eq!(client.acquire_writer(&sess, lid(1), None), Ok(1));
+    assert_eq!(
+        client.pin_roots(
+            &sess,
+            &[PinRootEntry {
+                lineage_id: lid(1),
+                writer_epoch: 1,
+                expected_head: None,
+                new_head: mid(5),
+            }],
+        ),
+        Ok(vec![PinRootOutcome::Pinned {
+            head: mid(5),
+            writer_epoch: 1,
+        }])
+    );
+
+    // Spoof QueryHead(L1) response with lineage_id == L2.
+    server.lock().unwrap().reply_fault = ServerReplyFault::OverrideQueryHeadLineage(lid(2));
+    assert_eq!(
+        client.query_head(lid(1)),
+        Err(CoordClientError::ResponseLineageMismatch {
+            expected: lid(1),
+            actual: lid(2),
+        })
+    );
+    assert!(!client.is_attested());
+    assert_eq!(client.endpoint().active_session_count(), 0);
+    assert_eq!(client.get_lineage(lid(1)), None);
+    assert_eq!(client.get_lineage(lid(2)), None);
 }

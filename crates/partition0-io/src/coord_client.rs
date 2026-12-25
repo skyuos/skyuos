@@ -422,6 +422,13 @@ pub enum CoordClientError {
         /// Actual request ID received on the wire.
         actual: u64,
     },
+    /// `QueryHead` response snapshot carried a different `lineage_id` than requested.
+    ResponseLineageMismatch {
+        /// Requested lineage ID.
+        expected: LineageId,
+        /// Lineage ID returned in the server snapshot.
+        actual: LineageId,
+    },
     /// Response opcode did not match the expected reply variant.
     UnexpectedResponseKind {
         /// Human-readable expected response variant name.
@@ -465,6 +472,10 @@ impl fmt::Display for CoordClientError {
             Self::ResponseIdMismatch { expected, actual } => write!(
                 f,
                 "coordinator response request_id mismatch (expected {expected}, got {actual})"
+            ),
+            Self::ResponseLineageMismatch { expected, actual } => write!(
+                f,
+                "query_head response lineage_id mismatch (expected {expected:?}, got {actual:?})"
             ),
             Self::UnexpectedResponseKind { expected, actual } => write!(
                 f,
@@ -1259,6 +1270,7 @@ pub struct CoordConnState {
     session: Option<CoordinatorSession>,
     challenges_issued: u32,
     max_challenges: u32,
+    last_request_id: u64,
     failed_closed: bool,
 }
 
@@ -1270,6 +1282,7 @@ impl CoordConnState {
             session: None,
             challenges_issued: 0,
             max_challenges,
+            last_request_id: 0,
             failed_closed: false,
         }
     }
@@ -1300,6 +1313,12 @@ impl CoordConnState {
     #[must_use]
     pub const fn challenges_issued(&self) -> u32 {
         self.challenges_issued
+    }
+
+    /// Returns the highest strictly-increasing `request_id` accepted on this connection.
+    #[must_use]
+    pub const fn last_request_id(&self) -> u64 {
+        self.last_request_id
     }
 }
 
@@ -1446,6 +1465,12 @@ impl CoordServerDispatcher {
                 return CoordDispatchOutcome::CloseImmediately(err);
             }
         };
+        if request_id <= conn.last_request_id {
+            conn.failed_closed = true;
+            conn.session = None;
+            return CoordDispatchOutcome::CloseImmediately(CoordWireError::InvalidRequestId);
+        }
+        conn.last_request_id = request_id;
 
         match req {
             CoordRpcRequest::GetChallenge => {
@@ -1800,6 +1825,13 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         Ok(())
     }
 
+    fn close_session(&mut self, net_session_id: P0SessionId) {
+        self.active = None;
+        let _ = self.endpoint.remove_session(net_session_id);
+        self.decoder.clear();
+        self.cached_lineages.clear();
+    }
+
     fn send_all_and_recv_frame(
         &mut self,
         net_session_id: P0SessionId,
@@ -1813,7 +1845,7 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
 
         loop {
             if steps >= self.config.max_poll_steps {
-                self.close();
+                self.close_session(net_session_id);
                 return Err(CoordClientError::PollLimitExceeded);
             }
             steps += 1;
@@ -1829,7 +1861,7 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                     }
                     Err(P0NetError::WouldBlock) => break,
                     Err(err) => {
-                        self.close();
+                        self.close_session(net_session_id);
                         return Err(CoordClientError::Net(err));
                     }
                 }
@@ -1838,13 +1870,13 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
             let now_ns = match self.poll_once() {
                 Ok(t) => t,
                 Err(err) => {
-                    self.close();
+                    self.close_session(net_session_id);
                     return Err(err);
                 }
             };
 
             if now_ns.saturating_sub(start_ns) >= self.config.rpc_timeout_ns {
-                self.close();
+                self.close_session(net_session_id);
                 return Err(CoordClientError::RpcTimeout);
             }
 
@@ -1852,13 +1884,13 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
             loop {
                 match self.endpoint.read_plaintext(net_session_id, &mut read_buf) {
                     Ok(0) => {
-                        self.close();
+                        self.close_session(net_session_id);
                         return Err(CoordClientError::ConnectionClosed);
                     }
                     Ok(n) => {
                         if let Err(err) = self.decoder.push(&read_buf[..n]) {
                             read_buf[..n].zeroize();
-                            self.close();
+                            self.close_session(net_session_id);
                             return Err(CoordClientError::Wire(err));
                         }
                         read_buf[..n].zeroize();
@@ -1867,12 +1899,12 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                                 let (resp_id, resp) = match decode_response_frame(&resp_bytes) {
                                     Ok(pair) => pair,
                                     Err(err) => {
-                                        self.close();
+                                        self.close_session(net_session_id);
                                         return Err(CoordClientError::Wire(err));
                                     }
                                 };
                                 if resp_id != request_id {
-                                    self.close();
+                                    self.close_session(net_session_id);
                                     return Err(CoordClientError::ResponseIdMismatch {
                                         expected: request_id,
                                         actual: resp_id,
@@ -1882,18 +1914,18 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
                             }
                             Ok(None) => {}
                             Err(err) => {
-                                self.close();
+                                self.close_session(net_session_id);
                                 return Err(CoordClientError::Wire(err));
                             }
                         }
                     }
                     Err(P0NetError::WouldBlock) => break,
                     Err(P0NetError::PeerClosedWithoutCloseNotify) => {
-                        self.close();
+                        self.close_session(net_session_id);
                         return Err(CoordClientError::ConnectionClosed);
                     }
                     Err(err) => {
-                        self.close();
+                        self.close_session(net_session_id);
                         return Err(CoordClientError::Net(err));
                     }
                 }
@@ -1914,8 +1946,8 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
     ) -> Result<CoordinatorSession, CoordClientError> {
         self.close();
 
-        let start_ns = self.clock.now_ns();
-        self.last_polled_ns = self.last_polled_ns.max(start_ns);
+        let start_ns = self.clock.now_ns().max(self.last_polled_ns);
+        self.last_polled_ns = start_ns;
         let unix_secs = self.clock.now_unix_secs();
 
         let net_session_id = self.endpoint.connect_tls(
@@ -2081,8 +2113,8 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
             (active.net_session_id, id)
         };
         let frame = encode_request_frame(req_id, req)?;
-        let start_ns = self.clock.now_ns();
-        self.last_polled_ns = self.last_polled_ns.max(start_ns);
+        let start_ns = self.clock.now_ns().max(self.last_polled_ns);
+        self.last_polled_ns = start_ns;
         let (_, resp) = self.send_all_and_recv_frame(net_session_id, req_id, &frame, start_ns)?;
         Ok(resp)
     }
@@ -2197,6 +2229,15 @@ impl<T: P0NetTransport, C: CoordClock> CoordinatorClient<T, C> {
         let resp = self.execute_rpc(&CoordRpcRequest::QueryHead { lineage_id })?;
         match resp {
             CoordRpcResponse::QueryHead { snapshot } => {
+                if let Some(ref snap) = snapshot {
+                    if snap.lineage_id != lineage_id {
+                        self.close();
+                        return Err(CoordClientError::ResponseLineageMismatch {
+                            expected: lineage_id,
+                            actual: snap.lineage_id,
+                        });
+                    }
+                }
                 self.cached_lineages.insert(lineage_id, snapshot.clone());
                 Ok(snapshot)
             }
@@ -2633,15 +2674,17 @@ mod tests {
 
         // 4. Challenge rate limiting enforced per connection.
         let mut conn = disp.new_conn_state();
+        let chall_req_2 = encode_request_frame(2, &CoordRpcRequest::GetChallenge).expect("enc");
+        let chall_req_3 = encode_request_frame(3, &CoordRpcRequest::GetChallenge).expect("enc");
         assert!(matches!(
             disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS),
             CoordDispatchOutcome::Reply(_)
         ));
         assert!(matches!(
-            disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS),
+            disp.handle_frame(&mut conn, &chall_req_2, &EXPORTER_A, &mut rng, NOW_NS),
             CoordDispatchOutcome::Reply(_)
         ));
-        match disp.handle_frame(&mut conn, &chall_req, &EXPORTER_A, &mut rng, NOW_NS) {
+        match disp.handle_frame(&mut conn, &chall_req_3, &EXPORTER_A, &mut rng, NOW_NS) {
             CoordDispatchOutcome::CloseWithReply(bytes) => {
                 let (_, resp) = decode_response_frame(&bytes).expect("dec");
                 assert_eq!(
@@ -2681,12 +2724,72 @@ mod tests {
         ));
         assert!(conn.is_attested());
 
-        // Double attest rejected.
+        // Double attest with strictly increasing request_id rejected as AlreadyAttested.
         let mut dup_conn = conn.clone();
-        assert!(matches!(
-            disp.handle_frame(&mut dup_conn, &att_frame, &EXPORTER_A, &mut rng, NOW_NS),
-            CoordDispatchOutcome::CloseWithReply(_)
-        ));
+        let dup_attest_frame = encode_request_frame(
+            3,
+            &CoordRpcRequest::AttestSession(Box::new(make_attest_req(
+                &signer,
+                &id,
+                AttestationProtocolTag::P0CoordV1,
+                nonce,
+                &EXPORTER_A,
+            ))),
+        )
+        .expect("enc dup attest");
+        match disp.handle_frame(
+            &mut dup_conn,
+            &dup_attest_frame,
+            &EXPORTER_A,
+            &mut rng,
+            NOW_NS,
+        ) {
+            CoordDispatchOutcome::CloseWithReply(bytes) => {
+                let (_, resp) = decode_response_frame(&bytes).expect("dec");
+                assert_eq!(
+                    resp,
+                    CoordRpcResponse::Error {
+                        code: CoordServerErrorCode::AlreadyAttested,
+                        current_head: None,
+                    }
+                );
+            }
+            other => panic!("expected CloseWithReply(AlreadyAttested), got {other:?}"),
+        }
+
+        // Duplicate (request_id == 2) and decreasing (request_id == 1) IDs fail closed
+        // without executing the requested mutation.
+        let mut replay_conn = conn.clone();
+        let dup_id_acq = encode_request_frame(
+            2,
+            &CoordRpcRequest::AcquireWriter {
+                lineage_id: lid(9),
+                expected_head: None,
+            },
+        )
+        .expect("enc dup id");
+        assert_eq!(
+            disp.handle_frame(&mut replay_conn, &dup_id_acq, &EXPORTER_A, &mut rng, NOW_NS),
+            CoordDispatchOutcome::CloseImmediately(CoordWireError::InvalidRequestId)
+        );
+        assert!(replay_conn.is_failed_closed());
+        assert_eq!(disp.coordinator().get_lineage(lid(9)), None);
+
+        let mut dec_conn = conn.clone();
+        let dec_id_acq = encode_request_frame(
+            1,
+            &CoordRpcRequest::AcquireWriter {
+                lineage_id: lid(10),
+                expected_head: None,
+            },
+        )
+        .expect("enc dec id");
+        assert_eq!(
+            disp.handle_frame(&mut dec_conn, &dec_id_acq, &EXPORTER_A, &mut rng, NOW_NS),
+            CoordDispatchOutcome::CloseImmediately(CoordWireError::InvalidRequestId)
+        );
+        assert!(dec_conn.is_failed_closed());
+        assert_eq!(disp.coordinator().get_lineage(lid(10)), None);
 
         let acq = encode_request_frame(
             3,
