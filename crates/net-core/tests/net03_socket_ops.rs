@@ -2059,3 +2059,118 @@ fn connected_udp_msg_peek_skips_multiple_wrong_peer_datagrams() {
         .unwrap()
         .contains(SocketReadiness::IN));
 }
+
+#[test]
+fn op_triggered_sync_never_stamps_stale_deadlines() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9800))
+        .unwrap();
+    server.listen(srv, 4).unwrap();
+
+    // (a) Established idle 35 s -> send; send; poll must succeed (no ETIMEDOUT).
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9800)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    now += DEFAULT_TCP_TIMEOUT_NS + 5_000_000_000;
+    assert_eq!(client.send(cli, b"first", SendFlags::default()), Ok(5));
+    assert_eq!(client.send(cli, b"second", SendFlags::default()), Ok(6));
+    pump_pair(&mut client, &mut server, &mut now, 8);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+    let mut buf = [0u8; 32];
+    assert_eq!(server.recv(conn, &mut buf, RecvFlags::default()), Ok(11));
+    assert_eq!(&buf[..11], b"firstsecond");
+
+    // (b) Idle 60 s -> connect to open port -> getsockopt(SO_ERROR) -> poll succeeds.
+    now += DEFAULT_TCP_TIMEOUT_NS * 2;
+    let cli_open = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli_open, SocketAddrV4::new(SERVER_IP, 9800)),
+        Err(SocketError::InProgress)
+    );
+    assert_eq!(
+        client.getsockopt(cli_open, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.connect(cli_open, SocketAddrV4::new(SERVER_IP, 9800)),
+        Ok(())
+    );
+
+    // (c) Idle 60 s -> connect to closed port -> getsockopt(SO_ERROR) -> poll gives ECONNREFUSED.
+    now += DEFAULT_TCP_TIMEOUT_NS * 2;
+    let cli_closed = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli_closed, SocketAddrV4::new(SERVER_IP, 9899)),
+        Err(SocketError::InProgress)
+    );
+    assert_eq!(
+        client.getsockopt(cli_closed, SocketOption::Error),
+        Ok(SocketOptionValue::Int(0))
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    assert_eq!(
+        client.connect(cli_closed, SocketAddrV4::new(SERVER_IP, 9899)),
+        Err(SocketError::ConnectionRefused)
+    );
+}
+
+#[test]
+fn pending_close_absolute_lifetime_caps_trickling_peer() {
+    let (mut client, mut server, _) = make_pair(1500, 1460, |cfg| {
+        cfg.tcp_tx_buf_bytes = 8192;
+        cfg.tcp_rx_buf_bytes = 1024;
+    });
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server
+        .bind(srv, SocketAddrV4::new(SERVER_IP, 9810))
+        .unwrap();
+    server.listen(srv, 1).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9810)),
+        Err(SocketError::InProgress)
+    );
+    let mut now = 0u64;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let (conn, _) = server.accept(srv).unwrap();
+
+    let payload = vec![0x77u8; 6000];
+    assert_eq!(client.send(cli, &payload, SendFlags::default()), Ok(6000));
+    pump_pair(&mut client, &mut server, &mut now, 20);
+    client.close(cli).unwrap();
+    assert_eq!(client.table().pending_close_count(), 1);
+    let _ = client.poll(now);
+
+    // Peer trickles 512 B (half of its 1024 B RX window, bypassing SWS avoidance) every 5 s so
+    // send_queue() keeps shrinking and resetting the 10 s idle-progress timer.
+    // The 3 * pending_close_timeout_ns (30 s) absolute ceiling must still reclaim it.
+    let mut chunk = [0u8; 512];
+    for step in 0..5 {
+        now += 5_000_000_000;
+        let got = server.recv(conn, &mut chunk, RecvFlags::default()).unwrap();
+        assert!(got > 0, "expected trickle read at step {step}");
+        pump_pair(&mut client, &mut server, &mut now, 20);
+        assert_eq!(
+            client.table().pending_close_count(),
+            1,
+            "should stay alive at step {step} (< 30 s cap)"
+        );
+    }
+
+    now += 6_000_000_000; // > 30 s total since first poll
+    let _ = client.poll(now);
+    assert_eq!(client.table().pending_close_count(), 0);
+}
