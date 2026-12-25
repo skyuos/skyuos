@@ -5,7 +5,10 @@
 //!
 //! # Mirrored Source Commit & Files
 //!
-//! - Mirrored commit SHA: `a415925` (`main`, after `#121` `HV22` and `#122` `HV20`)
+//! - Mirrored commit SHA: `8ff109e` (`main`) plus PR #133's pure-helper
+//!   extractions (`verify_shared_range_against_validated_map`,
+//!   `validate_map_gpa_against_validated_map`, `bounce_extent_frames_needed`,
+//!   `bounce_extent_byte_bounds`).
 //! - `crates/hv-abi/src/hypercall.rs` (`PAGE_SIZE`, `LARGE_PAGE_SIZE`)
 //! - `crates/cvm-hv/src/partition_map.rs` (`HpaRange`, `StaticPartitionMap`,
 //!   `MAX_PARTITIONS`, `HV_CODE_DATA_SIZE`, `SWIOTLB_DEFAULT_SIZE`, `MAX_HPA_END`)
@@ -22,8 +25,11 @@
 //! - `docs/skyuos-design.md` §3.3 (Invariant 4: `L0_SWIOTLB` RMP/shared-GPA
 //!   confinement) and §4.3 (verification matrix)
 //!
-//! Architectural constants below are checked against `crates/cvm-hv` and
-//! `crates/hv-abi` by the AST constant drift check in `scripts/run-verus.sh`.
+//! The 32 architectural constants below are AST drift-checked against
+//! `crates/cvm-hv` and `crates/hv-abi` by `scripts/run-verus.sh`; correspondence
+//! of the hand-mirrored guard logic (`check_snp_shared_range`,
+//! `check_tdx_map_gpa`, `check_pte_shared_bit_policy`, `check_psc_batch`) is by
+//! manual inspection only.
 //!
 //! # Explicit Scope Limits
 //!
@@ -567,6 +573,8 @@ pub enum TeeAction {
     QuarantineSwiotlb { base: u64, len: u64 },
     /// Release a quarantined `L0_SWIOTLB` range once upstream DMA quiesced and zeroized.
     ReleaseQuarantined { base: u64, len: u64, zeroize_ok: bool },
+    /// SNP `submit_psc_batch` pre-flight check (enforces `check_psc_batch`).
+    ValidatePscBatch { ghcb_gpa: u64, entries: Seq<PscEntrySpec> },
 }
 
 pub open spec fn all_private_pfns(m: StaticMapSpec) -> spec_fn(nat) -> bool {
@@ -719,6 +727,18 @@ pub open spec fn step_release_quarantined(
     }
 }
 
+pub open spec fn step_validate_psc_batch(
+    s: TeeMemState,
+    ghcb_gpa: u64,
+    entries: Seq<PscEntrySpec>,
+) -> Option<TeeMemState> {
+    if s.backend != TeeBackend::Snp || !check_psc_batch(s.map, ghcb_gpa, entries) {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub open spec fn step(s: TeeMemState, act: TeeAction) -> Option<TeeMemState> {
     match act {
         TeeAction::BootValidatePrivate => step_boot_validate(s),
@@ -731,6 +751,8 @@ pub open spec fn step(s: TeeMemState, act: TeeAction) -> Option<TeeMemState> {
             step_quarantine_swiotlb(s, base, len),
         TeeAction::ReleaseQuarantined { base, len, zeroize_ok } =>
             step_release_quarantined(s, base, len, zeroize_ok),
+        TeeAction::ValidatePscBatch { ghcb_gpa, entries } =>
+            step_validate_psc_batch(s, ghcb_gpa, entries),
     }
 }
 
@@ -953,6 +975,9 @@ pub proof fn lemma_step_preserves_inv(s: TeeMemState, act: TeeAction)
                 };
             }
         }
+        TeeAction::ValidatePscBatch { ghcb_gpa, entries } => {
+            let _ = step_validate_psc_batch(s, ghcb_gpa, entries);
+        }
     }
 }
 
@@ -1124,6 +1149,38 @@ pub proof fn lemma_witness_snp_lifecycle()
     });
     assert(!is_shared(s4, share_pfn));
     assert(is_accepted(s4, share_pfn));
+
+    // Positive & Negative quarantine lifecycle witnesses:
+    let sq = step_quarantine_swiotlb(s4, share_gpa, share_len).unwrap();
+    assert(is_quarantined(sq, share_pfn));
+    // Negative: sharing a quarantined range is strictly rejected.
+    let target_q = HpaRangeSpec { base: share_gpa as nat, len: share_len as nat };
+    assert(pfn_in_range(target_q, share_pfn) && is_quarantined(sq, share_pfn));
+    assert(step_share_range(sq, share_gpa, share_len, true).is_none());
+    // Negative: releasing a quarantined range without zeroization is strictly rejected.
+    assert(step_release_quarantined(sq, share_gpa, share_len, false).is_none());
+    // Positive: releasing after zeroization succeeds and clears quarantine.
+    let sr = step_release_quarantined(sq, share_gpa, share_len, true).unwrap();
+    assert(!is_quarantined(sr, share_pfn));
+
+    // Positive & negative ValidatePscBatch step witnesses.
+    let good_e = PscEntrySpec {
+        cur_page: 0,
+        gfn: 0x00A0_0000u64 / 4096u64,
+        op_valid: true,
+        is_2m: false,
+        upper_reserved_zero: true,
+    };
+    assert(step_validate_psc_batch(s2, ghcb_gpa, seq![good_e]).is_some());
+    let bad_e = PscEntrySpec {
+        cur_page: 0,
+        gfn: 0x0520_0000u64 / 4096u64,
+        op_valid: true,
+        is_2m: false,
+        upper_reserved_zero: true,
+    };
+    assert(!check_psc_entry(m, seq![bad_e][0]));
+    assert(step_validate_psc_batch(s2, ghcb_gpa, seq![bad_e]).is_none());
 }
 
 /// Positive & negative witnesses for TDX (GPAW=48 and GPAW=52) + PTE policy + PSC batch.
@@ -1163,6 +1220,19 @@ pub proof fn lemma_witness_tdx_and_pte_and_psc()
     assert(step_share_range(s1, 0x04A0_0000u64 | sb48, 0x1000, true).is_none());
     assert(step_share_range(s1, 0x0520_0000u64 | sb48, 0x1000, true).is_none());
     assert(step_share_range(s1, 0x0620_0000u64 | sb48, 0x1000, true).is_none());
+
+    // Negative: GPAW-48 range ending strictly above bit 47 is rejected even if swiotlb straddles bit 47.
+    let gpaw_edge: u64 = 0x0000_7FFF_FFFF_F000u64;
+    assert((gpaw_edge | sb48) & !sb48 == gpaw_edge) by (bit_vector)
+        requires sb48 == 0x0000_8000_0000_0000u64, gpaw_edge == 0x0000_7FFF_FFFF_F000u64;
+    assert(step_share_range(s1, gpaw_edge | sb48, 0x2000, true).is_none());
+    let high_swiotlb_map = StaticMapSpec {
+        hv_reserved: HpaRangeSpec { base: 0x0020_0000, len: 0x0080_0000 },
+        swiotlb: HpaRangeSpec { base: 0x0000_7FFF_FFE0_0000, len: 0x0040_0000 },
+        pt_pool: HpaRangeSpec { base: 0x04A0_0000, len: 0x0080_0000 },
+        partitions: seq![HpaRangeSpec { base: 0x0520_0000, len: 0x0100_0000 }],
+    };
+    assert(check_tdx_map_gpa(high_swiotlb_map, sb48, gpaw_edge | sb48, 0x2000, true).is_none());
 
     // Positive: reclaim with shared_bit clear & strict accept.
     assert((gpa & !sb48) == gpa) by (bit_vector) requires gpa == 0x00A0_0000u64, sb48 == 0x0000_8000_0000_0000u64;

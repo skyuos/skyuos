@@ -1335,6 +1335,8 @@ pub fn verify_shared_range_in_swiotlb(
     range: HpaRange,
     map: &StaticPartitionMap,
 ) -> Result<(), SnpError> {
+    // Deliberate fail-fast check before scanning the partition map; also
+    // re-checked in verify_shared_range_against_validated_map for direct callers.
     verify_shared_range_bounds(range)?;
     map.validate()?;
     let swiotlb =
@@ -1364,6 +1366,13 @@ pub fn register_ghcb_gpa<O: SnpHardwareOps>(
     }
     let req = ghcb_gpa | GHCB_MSR_SNP_GPA_REGISTER_REQ;
     let resp = ops.vmgexit_msr(req)?;
+    check_register_ghcb_response(ghcb_gpa, resp)?;
+    ops.wrmsr(MSR_AMD64_SEV_ES_GHCB, ghcb_gpa)?;
+    Ok(())
+}
+
+/// Validates a `SNP_GPA_REGISTER_RESP` (`0x013`) MSR response against `ghcb_gpa`.
+pub(crate) const fn check_register_ghcb_response(ghcb_gpa: u64, resp: u64) -> Result<(), SnpError> {
     if resp == GHCB_MSR_GPA_REGISTER_ERROR
         || (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_SNP_GPA_REGISTER_RESP
         || (resp & !GHCB_MSR_INFO_MASK) != ghcb_gpa
@@ -1373,7 +1382,17 @@ pub fn register_ghcb_gpa<O: SnpHardwareOps>(
             resp,
         });
     }
-    ops.wrmsr(MSR_AMD64_SEV_ES_GHCB, ghcb_gpa)?;
+    Ok(())
+}
+
+/// Validates a GHCB MSR `PAGE_STATE_CHANGE_RESP` (`0x015`) response.
+pub(crate) const fn check_psc_msr_response(resp: u64) -> Result<(), SnpError> {
+    if (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_PAGE_STATE_CHANGE_RESP
+        || (resp >> 32) != 0
+        || ((resp >> 12) & 0xF_FFFF) != 0
+    {
+        return Err(SnpError::GhcbPscMsrFailed { resp });
+    }
     Ok(())
 }
 
@@ -1394,13 +1413,7 @@ pub fn msr_page_state_change<O: SnpHardwareOps>(
         | (gfn << GHCB_MSR_PSC_GFN_SHIFT)
         | ((op as u64) << GHCB_MSR_PSC_OP_SHIFT);
     let resp = ops.vmgexit_msr(req)?;
-    if (resp & GHCB_MSR_INFO_MASK) != GHCB_MSR_PAGE_STATE_CHANGE_RESP
-        || (resp >> 32) != 0
-        || ((resp >> 12) & 0xF_FFFF) != 0
-    {
-        return Err(SnpError::GhcbPscMsrFailed { resp });
-    }
-    Ok(())
+    check_psc_msr_response(resp)
 }
 
 fn pvalidate_single_4k<O: SnpHardwareOps>(
@@ -1731,8 +1744,17 @@ pub fn submit_psc_batch<O: SnpHardwareOps>(
     exit_res?;
     zero_res?;
 
+    check_psc_batch_response(&snap, entries.len(), end_entry)
+}
+
+/// Validates a snapshotted `SVM_VMGEXIT_PSC` response against the submitted batch.
+pub(crate) const fn check_psc_batch_response(
+    snap: &GhcbResponseSnapshot,
+    entry_count: usize,
+    end_entry: u16,
+) -> Result<(), SnpError> {
+    let resp_hdr = SnpPageStateHeader::from_le_bytes(snap.shared_head);
     if snap.sw_exit_info_1 != 0 || snap.sw_exit_info_2 != 0 {
-        let resp_hdr = SnpPageStateHeader::from_le_bytes(snap.shared_head);
         return Err(SnpError::PscPageError {
             cur_entry: resp_hdr.cur_entry,
             end_entry,
@@ -1740,8 +1762,7 @@ pub fn submit_psc_batch<O: SnpHardwareOps>(
             info2: snap.sw_exit_info_2,
         });
     }
-    let resp_hdr = SnpPageStateHeader::from_le_bytes(snap.shared_head);
-    if resp_hdr.cur_entry != (entries.len() as u16) || resp_hdr.end_entry != end_entry {
+    if resp_hdr.cur_entry != (entry_count as u16) || resp_hdr.end_entry != end_entry {
         return Err(SnpError::PscPageError {
             cur_entry: resp_hdr.cur_entry,
             end_entry,
@@ -2080,7 +2101,7 @@ pub fn handle_mmio_vmgexit<O: SnpHardwareOps>(
     }
 }
 
-fn handle_vc_cpuid<O: SnpHardwareOps>(
+pub(crate) fn handle_vc_cpuid<O: SnpHardwareOps>(
     insn_bytes: &[u8],
     gprs: &mut SavedExceptionGprs,
     core_state: &VcCoreState,
@@ -2146,7 +2167,7 @@ fn handle_vc_cpuid<O: SnpHardwareOps>(
     Ok(2)
 }
 
-fn handle_vc_ioio<O: SnpHardwareOps>(
+pub(crate) fn handle_vc_ioio<O: SnpHardwareOps>(
     insn_bytes: &[u8],
     is_user: bool,
     gprs: &mut SavedExceptionGprs,
@@ -2220,7 +2241,7 @@ fn handle_vc_ioio<O: SnpHardwareOps>(
     Ok(insn_len)
 }
 
-fn handle_vc_msr<O: SnpHardwareOps>(
+pub(crate) fn handle_vc_msr<O: SnpHardwareOps>(
     insn_bytes: &[u8],
     is_user: bool,
     gprs: &mut SavedExceptionGprs,

@@ -1117,6 +1117,8 @@ pub fn validate_map_gpa_request(
     len: u64,
     to_shared: bool,
 ) -> Result<u64, TdxError> {
+    // Deliberate fail-fast check before verify_swiotlb_disjoint; also
+    // re-checked in validate_map_gpa_against_validated_map for direct callers.
     if !is_valid_shared_gpa_bit(shared_bit) {
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
