@@ -315,7 +315,25 @@ _Pending._
 
 ## KM03
 
-_Pending._
+- Branch: `gemini/KM03-kms-client-dek-table`
+- Status: **Library-only / currently unwired** (no live KMS wire transport until `KM04` connects `KmsSession` over `P0NetEndpoint` in production; `CK11` wires `TenantDekTable` into Partition 0 workers).
+- Scope:
+  - `crates/partition0-io/Cargo.toml` (+ sole/final `Cargo.lock` slot): added `aws-lc-rs = "1"` (`v1.20.0`) **exclusively** under `[target.'cfg(not(target_os = "none"))'.dependencies]`. `partition0-io` remains `#![no_std]` and `#![forbid(unsafe_code)]`; `cargo tree -p partition0-io --target x86_64-unknown-none -e normal` and the bare-metal `p0-kernel` build link zero `aws-lc-rs`, `aws-lc-sys`, `getrandom`, or `ring`. `Cargo.lock` diff is strictly scoped to `aws-lc-rs` and its transitive dependencies (`aws-lc-sys`, `cmake`, `dunce`, `getrandom 0.4.4`, `jobserver`, `pkg-config`, `r-efi`, `untrusted 0.7.1`).
+  - `crates/partition0-io/src/hpke.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`):
+    - Real **RFC 9180 HPKE Base mode** (`mode = 0x00`, `DHKEM(X25519, HKDF-SHA256)` `0x0020`, `HKDF-SHA256` `0x0001`, `AES-256-GCM` `0x0002`, plus internal `AES-128-GCM` `0x0001` for Appendix A.1.1 KATs).
+    - Host backend (`cfg(not(target_os = "none"))`) uses `aws-lc-rs` (`agreement::X25519`, `hmac::HMAC_SHA256` for RFC 5869 `HKDF-Extract`, `hkdf::HKDF_SHA256` for `HKDF-Expand`, `aead::AES_256_GCM`/`AES_128_GCM`).
+    - Bare-metal backend (`cfg(any(target_os = "none", test))`) uses existing pure-Rust `#![no_std]` crates (`x25519-dalek`, `hkdf`, `sha2`, `aes-gcm`).
+    - Verified against official RFC 9180 Appendix A.1.1 (`AES-128-GCM`) and CFRG `AES-256-GCM` test vectors on **both** backends, cross-backend seal/open interop (`aws-lc-rs` <-> pure-Rust), `HpkeRecipientHandle` unwrap (keeping private keys inside the handle), AAD/info/enc/ciphertext/tag tamper rejection, and RFC 7748 all-zero / order-8 low-order point rejection.
+  - `crates/partition0-io/src/mock_kms.rs`: preserved existing `KM02` `release_deks` / `ReleasedDekEnvelope` API and unit tests intact; factored §8.1 step 4 verification into private `verify_release_request` and added `HpkeDekEnvelope`, `build_hpke_dek_aad` (`(tenant_id, key_id)` binding per §8.1 step 5), `seal_dek_hpke_for_recipient`, `unwrap_dek_hpke_with_handle`, and `MockKms::release_deks_hpke`.
+  - `crates/partition0-io/src/kms_client.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`, `Send + Sync`):
+    - `KmsClient` / `KmsSession` anchored to `KM01` `BootIdentity` (`AttestationProtocolTag::P0KmsV1`, `build_pop_transcript`, `REPORT_DATA` bound to `(P0KmsV1, hpke_pubkey, signing_pubkey, nonce, tls_exporter)`). `start_session_from_endpoint` extracts `tls_exporter` directly from a live `rustls` TLS 1.3 session via `P0NetEndpoint::export_keying_material` (`"EXPORTER-skyuos-kms-v1"`, context `"skyuos/p0-kms/v1"`). `KmsSession` zeroizes `tls_exporter` on drop and redacts `nonce` and `tls_exporter` in `Debug`.
+    - `TenantDekTable`: implements `IO07`'s `VolumeKeyTable` (`get_volume_dek`, `halt_and_zeroize`, `is_halted`), derives `ZeroizeOnDrop` with `Drop` invoking `halt_and_zeroize`, redacts all key material in `Debug` and errors, supports `remove_tenant_dek` (per-tenant crypto-shredding) and `get_tenant_dek` (for `CK06`/`CK09`/`CK11`). `KmsSession::unwrap_into_table` unwraps and validates all envelopes atomically before committing any DEK.
+  - `crates/partition0-io/src/lib.rs`: minimal exports for `hpke`, `kms_client`, and new `mock_kms` HPKE items.
+  - `crates/partition0-io/tests/km03_kms_client.rs`: end-to-end tests over a real in-memory `rustls` TLS 1.3 session (`P0NetEndpoint` + `UnbufferedServerConnection` over L2 Ethernet loopback, asserting matching client/server RFC 8446 §7.5 exporters):
+    - `IO07` `VolumeCrypto<TenantDekTable>` encrypts/decrypts 4 KiB blocks under KMS-released DEKs, isolates tenants, handles per-tenant removal (`KeyUnavailable`), halts/zeroizes cleanly (`CryptoHalted`), and propagates `dual-check-crypto` DFA fault-hook mismatches to `TenantDekTable`.
+    - §8.1 acceptance criteria 1 (allowed image with different recipient HPKE/signing key rejected), 2 (replayed nonce on same/new session, report bound to another TLS 1.3 exporter, expired nonce, and `P0CoordV1` cross-protocol replay rejected), and 3 (valid Partition 0 without grant, with partial grant, with grant for another P0, with expired grant, or with tampered PoP receives nothing).
+    - HPKE `(tenant_id, key_id)` AAD tamper, duplicate/unexpected tenant, and wrong-identity rejection leaving `TenantDekTable` empty.
+- Note on naming: `IO07` exposes `VolumeCrypto<K: VolumeKeyTable>` (referred to as `VolumeCodec` in the task brief); `TenantDekTable` implements `VolumeKeyTable` directly without renaming `VolumeCrypto`.
 
 ## LX17
 

@@ -31,6 +31,9 @@ snapfs-core = { path = "../snapfs-core" }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
 
+[target.'cfg(not(target_os = "none"))'.dependencies]
+aws-lc-rs = "1"
+
 [dev-dependencies]
 frame-mock = { path = "../frame-mock" }
 virtio-guest = { path = "../virtio-guest" }

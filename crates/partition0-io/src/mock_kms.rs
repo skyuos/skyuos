@@ -42,6 +42,7 @@ use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::hpke::{hpke_open_base_with_handle, hpke_seal_base, HpkeError, HPKE_TAG_LEN};
 use crate::identity::{
     compute_report_data, verify_ed25519_signature, AttestationEvidence, AttestationProtocolTag,
     EntropySource, HpkeRecipientHandle, IdentityError, TestEvidenceVerifier, VerificationError,
@@ -56,6 +57,12 @@ pub const DEK_TAG_LEN: usize = 32;
 
 /// Byte length of a [`PlacementGrant`] identifier.
 pub const GRANT_ID_LEN: usize = 16;
+
+/// Domain-separated `info` string for RFC 9180 HPKE DEK release (§8.1 step 5).
+pub const KMS_HPKE_INFO: &[u8] = b"skyuos/p0-kms-hpke/v1";
+
+/// Domain-separation prefix for RFC 9180 HPKE DEK associated data binding `(tenant_id, key_id)`.
+pub const KMS_HPKE_AAD_DOMAIN: &[u8] = b"skyuos/p0-kms-hpke-aad/v1";
 
 /// SHA-512 internal block size in bytes (RFC 2104 / FIPS 180-4).
 const SHA512_BLOCK_LEN: usize = 128;
@@ -157,6 +164,8 @@ pub enum KmsError {
     UnknownTenantDek,
     /// Envelope HMAC tag verification failed (tampered ciphertext, tag, or AAD).
     EnvelopeAuthenticationFailed,
+    /// RFC 9180 HPKE DEK sealing or opening failed.
+    Hpke(HpkeError),
 }
 
 impl fmt::Display for KmsError {
@@ -220,6 +229,7 @@ impl fmt::Display for KmsError {
             Self::EnvelopeAuthenticationFailed => {
                 f.write_str("DEK envelope authentication tag verification failed")
             }
+            Self::Hpke(err) => write!(f, "HPKE error: {err}"),
         }
     }
 }
@@ -229,6 +239,12 @@ impl core::error::Error for KmsError {}
 impl From<IdentityError> for KmsError {
     fn from(err: IdentityError) -> Self {
         Self::Identity(err)
+    }
+}
+
+impl From<HpkeError> for KmsError {
+    fn from(err: HpkeError) -> Self {
+        Self::Hpke(err)
     }
 }
 
@@ -401,6 +417,20 @@ pub struct ReleasedDekEnvelope {
     pub tag: [u8; DEK_TAG_LEN],
 }
 
+/// RFC 9180 HPKE Base mode encapsulated DEK (`DHKEM(X25519, HKDF-SHA256)`,
+/// `HKDF-SHA256`, `AES-256-GCM`) released by [`MockKms::release_deks_hpke`] (§8.1 step 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HpkeDekEnvelope {
+    /// Encapsulated ephemeral X25519 sender public key (`enc`).
+    pub enc: [u8; X25519_KEY_LEN],
+    /// Tenant identifier bound into the HPKE associated data.
+    pub tenant_id: String,
+    /// DEK version/key identifier bound into the HPKE associated data.
+    pub key_id: String,
+    /// `AES-256-GCM` ciphertext of the 32-byte DEK concatenated with its 16-byte tag.
+    pub ciphertext: [u8; DEK_LEN + HPKE_TAG_LEN],
+}
+
 /// Zeroizing, `Debug`-redacted wrapper around a 32-byte plaintext tenant DEK.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PlaintextDek([u8; DEK_LEN]);
@@ -539,6 +569,78 @@ pub fn unwrap_dek_with_handle(
     Ok(PlaintextDek(plaintext))
 }
 
+/// Builds the canonical length-prefixed, domain-separated HPKE associated data
+/// binding `(tenant_id, key_id)` (§8.1 step 5).
+#[must_use]
+pub fn build_hpke_dek_aad(tenant_id: &str, key_id: &str) -> Vec<u8> {
+    let mut aad =
+        Vec::with_capacity(KMS_HPKE_AAD_DOMAIN.len() + 8 + tenant_id.len() + key_id.len());
+    aad.extend_from_slice(KMS_HPKE_AAD_DOMAIN);
+    push_len_prefixed_bytes(&mut aad, tenant_id.as_bytes());
+    push_len_prefixed_bytes(&mut aad, key_id.as_bytes());
+    aad
+}
+
+/// Seals a 32-byte DEK to `recipient_hpke_pubkey` using RFC 9180 HPKE Base mode
+/// (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`) with
+/// `(tenant_id, key_id)` bound as associated data (§8.1 step 5).
+pub fn seal_dek_hpke_for_recipient<E: EntropySource + ?Sized>(
+    entropy: &mut E,
+    recipient_hpke_pubkey: &[u8; X25519_KEY_LEN],
+    tenant_id: &str,
+    key_id: &str,
+    dek: &[u8; DEK_LEN],
+) -> Result<HpkeDekEnvelope, KmsError> {
+    if tenant_id.is_empty() || key_id.is_empty() {
+        return Err(KmsError::InvalidIdentifier);
+    }
+    if is_all_zero(dek) {
+        return Err(KmsError::Identity(IdentityError::DegenerateKey));
+    }
+    let aad = build_hpke_dek_aad(tenant_id, key_id);
+    let sealed = hpke_seal_base(entropy, recipient_hpke_pubkey, KMS_HPKE_INFO, &aad, dek)?;
+    let ciphertext: [u8; DEK_LEN + HPKE_TAG_LEN] = sealed
+        .ciphertext
+        .try_into()
+        .map_err(|_| KmsError::Hpke(HpkeError::InvalidLength))?;
+    Ok(HpkeDekEnvelope {
+        enc: sealed.enc,
+        tenant_id: tenant_id.to_string(),
+        key_id: key_id.to_string(),
+        ciphertext,
+    })
+}
+
+/// Unwraps an [`HpkeDekEnvelope`] using Partition 0's opaque
+/// [`HpkeRecipientHandle`] via RFC 9180 HPKE Base mode, authenticating
+/// `(tenant_id, key_id)` as associated data before returning the DEK.
+pub fn unwrap_dek_hpke_with_handle(
+    recipient: &HpkeRecipientHandle,
+    envelope: &HpkeDekEnvelope,
+) -> Result<PlaintextDek, KmsError> {
+    if envelope.tenant_id.is_empty() || envelope.key_id.is_empty() {
+        return Err(KmsError::InvalidIdentifier);
+    }
+    let aad = build_hpke_dek_aad(&envelope.tenant_id, &envelope.key_id);
+    let plain = hpke_open_base_with_handle(
+        recipient,
+        &envelope.enc,
+        KMS_HPKE_INFO,
+        &aad,
+        &envelope.ciphertext,
+    )?;
+    if plain.len() != DEK_LEN {
+        return Err(KmsError::Hpke(HpkeError::InvalidLength));
+    }
+    let mut dek = [0u8; DEK_LEN];
+    dek.copy_from_slice(&plain);
+    if is_all_zero(&dek) {
+        dek.zeroize();
+        return Err(KmsError::Identity(IdentityError::DegenerateKey));
+    }
+    Ok(PlaintextDek(dek))
+}
+
 #[derive(Copy, Clone, Debug)]
 struct NonceRecord {
     expires_at_ns: u64,
@@ -671,6 +773,58 @@ impl MockKms {
         now_ns: u64,
         entropy: &mut E,
     ) -> Result<Vec<ReleasedDekEnvelope>, KmsError> {
+        self.verify_release_request(req, session_tls_exporter, now_ns)?;
+
+        // §8.1 step 5: Seal each requested DEK under a fresh ephemeral X25519 key pair.
+        let mut envelopes = Vec::with_capacity(req.requested_tenant_ids.len());
+        for tenant_id in &req.requested_tenant_ids {
+            let stored = &self.tenant_deks[tenant_id];
+            let envelope = seal_dek_for_recipient(
+                entropy,
+                &req.hpke_pubkey,
+                tenant_id,
+                &stored.key_id,
+                &stored.material,
+            )?;
+            envelopes.push(envelope);
+        }
+        Ok(envelopes)
+    }
+
+    /// Performs all §8.1 step 4 checks in strict order and returns one real
+    /// RFC 9180 HPKE Base mode [`HpkeDekEnvelope`] per requested tenant
+    /// (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`), binding
+    /// `(tenant_id, key_id)` as associated data (§8.1 step 5).
+    pub fn release_deks_hpke<E: EntropySource + ?Sized>(
+        &mut self,
+        req: &ReleaseDeksRequest,
+        session_tls_exporter: &[u8; TLS_EXPORTER_LEN],
+        now_ns: u64,
+        entropy: &mut E,
+    ) -> Result<Vec<HpkeDekEnvelope>, KmsError> {
+        self.verify_release_request(req, session_tls_exporter, now_ns)?;
+
+        let mut envelopes = Vec::with_capacity(req.requested_tenant_ids.len());
+        for tenant_id in &req.requested_tenant_ids {
+            let stored = &self.tenant_deks[tenant_id];
+            let envelope = seal_dek_hpke_for_recipient(
+                entropy,
+                &req.hpke_pubkey,
+                tenant_id,
+                &stored.key_id,
+                &stored.material,
+            )?;
+            envelopes.push(envelope);
+        }
+        Ok(envelopes)
+    }
+
+    fn verify_release_request(
+        &mut self,
+        req: &ReleaseDeksRequest,
+        session_tls_exporter: &[u8; TLS_EXPORTER_LEN],
+        now_ns: u64,
+    ) -> Result<(), KmsError> {
         // 1. Evidence verification (signature, P0KmsV1 domain tag, launch digest,
         //    TCB version, SMT disabled, debug disabled). Step 3 independently
         //    recomputes and verifies REPORT_DATA against the session binding.
@@ -779,21 +933,7 @@ impl MockKms {
                 return Err(KmsError::UnknownTenantDek);
             }
         }
-
-        // §8.1 step 5: Seal each requested DEK under a fresh ephemeral X25519 key pair.
-        let mut envelopes = Vec::with_capacity(req.requested_tenant_ids.len());
-        for tenant_id in &req.requested_tenant_ids {
-            let stored = &self.tenant_deks[tenant_id];
-            let envelope = seal_dek_for_recipient(
-                entropy,
-                &req.hpke_pubkey,
-                tenant_id,
-                &stored.key_id,
-                &stored.material,
-            )?;
-            envelopes.push(envelope);
-        }
-        Ok(envelopes)
+        Ok(())
     }
 }
 
