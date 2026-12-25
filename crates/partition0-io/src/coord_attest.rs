@@ -1,4 +1,4 @@
-//! Attested coordinator session handshake and server-side verifier (`CK12`).
+//! Attested coordinator session handshake and mock server-side verifier (`CK12`).
 //!
 //! Implements the Partition 0 → coordinator attestation handshake per
 //! `docs/skyuos-design.md` §6.5 and §8.1:
@@ -7,23 +7,25 @@
 //!   `compute_report_data`, `AttestationEvidence`, `TestEvidenceVerifier`,
 //!   `verify_ed25519_signature`) and [`coordinator`](crate::coordinator)
 //!   (`CoordinatorSession`, `InstanceKey`).
-//! - [`CoordAttestationVerifier::new`] rejects any [`TestEvidenceVerifier`] not
-//!   configured for [`AttestationProtocolTag::P0CoordV1`], mirroring
+//! - [`MockCoordAttestationVerifier::new`] rejects any [`TestEvidenceVerifier`]
+//!   not configured for [`AttestationProtocolTag::P0CoordV1`], mirroring
 //!   [`MockKms::new`](crate::MockKms::new) rejecting non-`P0KmsV1` policies.
-//! - [`CoordAttestationVerifier::verify_and_open_session`] enforces every §8.1
-//!   step 4 check in strict order before returning a [`CoordinatorSession`]:
+//! - [`MockCoordAttestationVerifier::verify_and_open_session`] enforces every
+//!   §8.1 step 4 check in strict order before returning a [`CoordinatorSession`]:
 //!   1. Evidence verification via [`TestEvidenceVerifier`] (Ed25519 signature
 //!      authenticity first, exact [`AttestationProtocolTag::P0CoordV1`]
 //!      domain tag rejecting `"skyuos/p0-kms/v1"` replays, allowed launch
 //!      digest, `tcb_version >= min_tcb_version`, `POLICY[SMT] == 0`, and
 //!      debugging disabled).
-//!   2. Nonce freshness (known, unconsumed, `now_ns < expires_at_ns`); the nonce
-//!      is marked consumed **only** after passing step 2 so invalid evidence at
-//!      step 1 cannot burn a valid nonce.
-//!   3. `REPORT_DATA` recomputation from `(P0CoordV1, hpke_pubkey,
-//!      signing_pubkey, nonce, session_tls_exporter)` using the server's
-//!      separately supplied `session_tls_exporter` (never taken from the client
-//!      request), compared in constant time against `evidence.report_data`.
+//!   2. Nonce freshness check (known, unexpired, unconsumed); **not** yet
+//!      marked consumed so bad evidence at step 1 or stale/mismatched
+//!      `REPORT_DATA` at step 3 cannot burn another session's valid nonce.
+//!   3. Rejects degenerate all-zero `hpke_pubkey`, recomputes `REPORT_DATA` from
+//!      `(P0CoordV1, hpke_pubkey, signing_pubkey, nonce, session_tls_exporter)`
+//!      using the server's separately supplied `session_tls_exporter` (never
+//!      taken from the client request), verifies in constant time against
+//!      `evidence.report_data`, and **then** marks the nonce consumed and
+//!      purges expired entries.
 //!   4. Strict Ed25519 proof-of-possession verification from the attested
 //!      `signing_pubkey` over [`build_coord_pop_transcript`], using the
 //!      distinct domain tag [`COORD_POP_TRANSCRIPT_DOMAIN`]
@@ -34,10 +36,21 @@
 //!   [`MockCoordinator`](crate::MockCoordinator) and `CK08`'s signed
 //!   `prepare_*` / `execute_signed_*` / `pin_roots` flows.
 //!
-//! # Wiring status
+//! # Security boundaries & wiring status
 //!
-//! Library-only / test-verifier backed. `CK13` wires this handshake into the
-//! networked coordinator client/transport once `IO14` lands.
+//! - **Test verifier only:** [`MockCoordAttestationVerifier`] verifies test
+//!   Ed25519 evidence signatures via [`TestEvidenceVerifier`] — it does **not**
+//!   verify hardware SEV-SNP VCEK/ARK or TDX Quoting Enclave quote chains.
+//! - **Session boundary:** [`CoordinatorSession::new`] remains public in
+//!   [`coordinator`](crate::coordinator); `CK13` must enforce attestation at
+//!   the session-open boundary rather than relying on the `CoordinatorSession`
+//!   type alone.
+//! - **Rate limiting:** Per-session / per-peer challenge issuance rate limiting
+//!   is `CK13`'s transport responsibility. This verifier enforces only a bounded
+//!   table cap (covering both pending and unexpired consumed records) and
+//!   [`MAX_NONCE_TTL_NS`].
+//! - **Wiring status:** Library-only / test-verifier backed. `CK13` wires this
+//!   handshake into the networked coordinator client/transport once `IO14` lands.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -59,11 +72,17 @@ use crate::identity::{
 pub const COORD_POP_TRANSCRIPT_DOMAIN: &[u8] = b"skyuos/p0-coord-pop/v1";
 
 /// Default hard upper bound on retained challenge nonces (both pending and
-/// unexpired consumed records) inside [`CoordAttestationVerifier`].
+/// unexpired consumed records) inside [`MockCoordAttestationVerifier`].
 pub const DEFAULT_MAX_PENDING_NONCES: usize = 1024;
 
-/// Errors returned by [`CoordAttestationVerifier`] and coordinator attestation
-/// handshake helpers.
+/// Maximum permitted challenge nonce TTL in nanoseconds (5 minutes).
+///
+/// Bounds how long an issued or consumed nonce can pin a slot inside
+/// [`MockCoordAttestationVerifier`].
+pub const MAX_NONCE_TTL_NS: u64 = 5 * 60 * 1_000_000_000;
+
+/// Errors returned by [`MockCoordAttestationVerifier`] and coordinator
+/// attestation handshake helpers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CoordAttestError {
     /// The supplied [`TestEvidenceVerifier`] was not configured for
@@ -71,7 +90,7 @@ pub enum CoordAttestError {
     InvalidEvidencePolicy,
     /// Configured nonce table capacity must be strictly positive.
     InvalidNonceCapacity,
-    /// Nonce TTL must be strictly positive.
+    /// Nonce TTL must be within `1..=MAX_NONCE_TTL_NS`.
     InvalidNonceTtl,
     /// Computing an expiration timestamp overflowed `u64`.
     TimestampOverflow,
@@ -112,7 +131,9 @@ impl fmt::Display for CoordAttestError {
                 "evidence verifier policy must require AttestationProtocolTag::P0CoordV1",
             ),
             Self::InvalidNonceCapacity => f.write_str("nonce table capacity must be nonzero"),
-            Self::InvalidNonceTtl => f.write_str("nonce TTL must be nonzero"),
+            Self::InvalidNonceTtl => {
+                write!(f, "nonce TTL must be within 1..={MAX_NONCE_TTL_NS} ns")
+            }
             Self::TimestampOverflow => f.write_str("timestamp overflow"),
             Self::NonceTableFull { capacity } => {
                 write!(f, "coordinator nonce table full (capacity {capacity})")
@@ -152,7 +173,7 @@ impl From<CoordinatorError> for CoordAttestError {
     }
 }
 
-/// Challenge nonce issued by [`CoordAttestationVerifier::issue_nonce`].
+/// Challenge nonce issued by [`MockCoordAttestationVerifier::issue_nonce`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoordIssuedNonce {
     /// Random 32-byte challenge nonce.
@@ -162,7 +183,7 @@ pub struct CoordIssuedNonce {
 }
 
 /// Client handshake request submitted to
-/// [`CoordAttestationVerifier::verify_and_open_session`].
+/// [`MockCoordAttestationVerifier::verify_and_open_session`].
 ///
 /// The session's TLS exporter value is deliberately **not** carried in this
 /// request: the coordinator server supplies its own side's exporter separately
@@ -176,7 +197,7 @@ pub struct CoordAttestRequest {
     /// Partition 0 boot Ed25519 signing public key bound into `REPORT_DATA` and
     /// used to authenticate the resulting [`CoordinatorSession`].
     pub signing_pubkey: [u8; ED25519_PUBKEY_LEN],
-    /// Challenge nonce previously issued by [`CoordAttestationVerifier::issue_nonce`].
+    /// Challenge nonce previously issued by [`MockCoordAttestationVerifier::issue_nonce`].
     pub nonce: [u8; NONCE_LEN],
     /// Ed25519 proof-of-possession signature by `signing_pubkey` over
     /// [`build_coord_pop_transcript`].
@@ -258,19 +279,29 @@ struct NonceRecord {
     consumed: bool,
 }
 
-/// Server-side coordinator attestation verifier enforcing every §6.5 / §8.1
+/// Mock server-side coordinator attestation verifier enforcing every §6.5 / §8.1
 /// step 4 check in strict order before opening a [`CoordinatorSession`].
 ///
+/// # Security boundaries
+/// - Verifies **test Ed25519 evidence signatures** via [`TestEvidenceVerifier`]
+///   only (no hardware SEV-SNP / TDX quote chain verification).
+/// - [`CoordinatorSession::new`] remains `pub` in [`coordinator`](crate::coordinator),
+///   so `CK13` must enforce attestation at the session-open boundary.
+/// - Per-session / per-peer challenge issuance rate limiting is `CK13`'s
+///   transport responsibility. This type enforces a hard retention cap
+///   (`max_pending_nonces`, covering both pending and unexpired consumed records)
+///   and [`MAX_NONCE_TTL_NS`].
+///
 /// Uses plain owned collections (`BTreeMap`) with no interior mutability or
-/// `unsafe`, so `CoordAttestationVerifier` is `Send + Sync`.
-pub struct CoordAttestationVerifier {
+/// `unsafe`, so `MockCoordAttestationVerifier` is `Send + Sync`.
+pub struct MockCoordAttestationVerifier {
     evidence_verifier: TestEvidenceVerifier,
     nonces: BTreeMap<[u8; NONCE_LEN], NonceRecord>,
     max_pending_nonces: usize,
 }
 
-impl CoordAttestationVerifier {
-    /// Creates a new coordinator attestation verifier trusting
+impl MockCoordAttestationVerifier {
+    /// Creates a new mock coordinator attestation verifier trusting
     /// `evidence_verifier` with [`DEFAULT_MAX_PENDING_NONCES`].
     ///
     /// Rejects any verifier whose policy does not require
@@ -280,9 +311,10 @@ impl CoordAttestationVerifier {
         Self::with_max_nonces(evidence_verifier, DEFAULT_MAX_PENDING_NONCES)
     }
 
-    /// Creates a new coordinator attestation verifier trusting
+    /// Creates a new mock coordinator attestation verifier trusting
     /// `evidence_verifier` with an explicit hard cap on retained challenge
-    /// nonces (`max_pending_nonces`).
+    /// nonces (`max_pending_nonces`, covering both pending and unexpired
+    /// consumed entries until expiry).
     ///
     /// Rejects any verifier whose policy does not require
     /// [`AttestationProtocolTag::P0CoordV1`] with
@@ -313,7 +345,8 @@ impl CoordAttestationVerifier {
         self.evidence_verifier.policy()
     }
 
-    /// Returns the configured hard upper bound on retained challenge nonces.
+    /// Returns the configured hard upper bound on retained challenge nonces
+    /// (both pending and unexpired consumed records).
     #[inline]
     #[must_use]
     pub const fn max_pending_nonces(&self) -> usize {
@@ -343,8 +376,9 @@ impl CoordAttestationVerifier {
 
     /// Issues a unique challenge nonce expiring at `now_ns + ttl_ns`.
     ///
-    /// Purges expired records first; if the table remains at
-    /// [`Self::max_pending_nonces`] live entries, returns
+    /// Requires `1 <= ttl_ns <= MAX_NONCE_TTL_NS`. Purges expired records
+    /// first; if the table remains at [`Self::max_pending_nonces`] retained
+    /// entries (pending + unexpired consumed), returns
     /// [`CoordAttestError::NonceTableFull`] without evicting any unexpired
     /// nonce or drawing from `entropy`.
     pub fn issue_nonce<E: EntropySource + ?Sized>(
@@ -353,7 +387,7 @@ impl CoordAttestationVerifier {
         now_ns: u64,
         ttl_ns: u64,
     ) -> Result<CoordIssuedNonce, CoordAttestError> {
-        if ttl_ns == 0 {
+        if ttl_ns == 0 || ttl_ns > MAX_NONCE_TTL_NS {
             return Err(CoordAttestError::InvalidNonceTtl);
         }
         let expires_at_ns = now_ns
@@ -397,15 +431,18 @@ impl CoordAttestationVerifier {
     ///    first, exact [`AttestationProtocolTag::P0CoordV1`] domain tag,
     ///    allowed launch digest, `tcb_version >= min_tcb_version`,
     ///    `POLICY[SMT] == 0`, debug disabled).
-    /// 2. Nonce freshness (known, unconsumed, `now_ns < expires_at_ns`); marked
-    ///    consumed **only** upon passing step 2 so bad evidence at step 1
-    ///    cannot burn a valid nonce. Expired entries (including the presented
-    ///    nonce if expired) are purged while unexpired consumed entries stay
-    ///    until expiry to keep returning [`CoordAttestError::ReplayedNonce`].
-    /// 3. `REPORT_DATA` recomputation from `(P0CoordV1, req.hpke_pubkey,
-    ///    req.signing_pubkey, req.nonce, session_tls_exporter)` using the
-    ///    server's separately supplied `session_tls_exporter`, verified in
-    ///    constant time against `req.evidence.report_data`.
+    /// 2. Nonce freshness check (known, unexpired, unconsumed); expired entries
+    ///    (including the presented nonce if expired) are purged on expiry hits.
+    ///    The nonce is **not** marked consumed yet so neither bad evidence
+    ///    (step 1) nor stale/mismatched `REPORT_DATA` (step 3) can burn another
+    ///    session's valid nonce.
+    /// 3. Degenerate all-zero `hpke_pubkey` check and `REPORT_DATA`
+    ///    recomputation from `(P0CoordV1, req.hpke_pubkey, req.signing_pubkey,
+    ///    req.nonce, session_tls_exporter)` using the server's separately
+    ///    supplied `session_tls_exporter`, verified in constant time against
+    ///    `req.evidence.report_data`. Once step 3 passes, the nonce is marked
+    ///    consumed (retained until expiry for
+    ///    [`CoordAttestError::ReplayedNonce`]) and expired entries are purged.
     /// 4. Strict Ed25519 proof-of-possession signature verification from
     ///    `req.signing_pubkey` over [`build_coord_pop_transcript`].
     pub fn verify_and_open_session(
@@ -422,10 +459,8 @@ impl CoordAttestationVerifier {
             .verify(&req.evidence, &req.evidence.report_data)
             .map_err(CoordAttestError::EvidenceRejected)?;
 
-        // 2. Nonce freshness: reject unknown, expired, or replayed nonces; mark
-        //    valid nonces consumed only after passing freshness so bad evidence
-        //    at step 1 cannot burn a valid nonce. Purge expired entries (keeping
-        //    unexpired consumed entries until expiry for ReplayedNonce).
+        // 2. Nonce freshness check: reject unknown, expired, or replayed nonces
+        //    without burning a valid nonce before REPORT_DATA matches this session.
         let (consumed, expires_at_ns) = match self.nonces.get(&req.nonce) {
             Some(record) => (record.consumed, record.expires_at_ns),
             None => return Err(CoordAttestError::UnknownNonce),
@@ -440,13 +475,15 @@ impl CoordAttestationVerifier {
         if consumed {
             return Err(CoordAttestError::ReplayedNonce);
         }
-        if let Some(record) = self.nonces.get_mut(&req.nonce) {
-            record.consumed = true;
-        }
-        self.purge_expired_nonces(now_ns);
 
-        // 3. REPORT_DATA recomputation binding (P0CoordV1, hpke_pubkey,
-        //    signing_pubkey, nonce, server's session_tls_exporter).
+        // 3. Reject degenerate all-zero HPKE public key and recompute REPORT_DATA
+        //    binding (P0CoordV1, hpke_pubkey, signing_pubkey, nonce, server's
+        //    session_tls_exporter). Mark nonce consumed ONLY after REPORT_DATA
+        //    matches so stale valid P0CoordV1 evidence cannot burn another
+        //    session's fresh nonce.
+        if is_all_zero(&req.hpke_pubkey) {
+            return Err(CoordAttestError::Identity(IdentityError::DegenerateKey));
+        }
         let expected_report_data = compute_report_data(
             AttestationProtocolTag::P0CoordV1,
             &req.hpke_pubkey,
@@ -457,6 +494,10 @@ impl CoordAttestationVerifier {
         if !ct_eq(&req.evidence.report_data, &expected_report_data) {
             return Err(CoordAttestError::ReportDataMismatch);
         }
+        if let Some(record) = self.nonces.get_mut(&req.nonce) {
+            record.consumed = true;
+        }
+        self.purge_expired_nonces(now_ns);
 
         // 4. Proof of possession from the attested signing_pubkey over the
         //    distinct canonical coordinator PoP transcript.
@@ -475,9 +516,9 @@ impl CoordAttestationVerifier {
     }
 }
 
-impl fmt::Debug for CoordAttestationVerifier {
+impl fmt::Debug for MockCoordAttestationVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CoordAttestationVerifier")
+        f.debug_struct("MockCoordAttestationVerifier")
             .field("evidence_policy", self.evidence_verifier.policy())
             .field("nonce_count", &self.nonces.len())
             .field("max_pending_nonces", &self.max_pending_nonces)
@@ -486,8 +527,8 @@ impl fmt::Debug for CoordAttestationVerifier {
 }
 
 fn push_len_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u32::try_from(bytes.len()).expect("length fits in u32");
-    buf.extend_from_slice(&len.to_le_bytes());
+    debug_assert!(u32::try_from(bytes.len()).is_ok());
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
@@ -592,7 +633,7 @@ mod tests {
 
     struct Fixture {
         evidence_signer: TestEvidenceSigner,
-        coord_verifier: CoordAttestationVerifier,
+        coord_verifier: MockCoordAttestationVerifier,
         kms: MockKms,
         grant_signer: CoordinatorGrantSigner,
         identity: BootIdentity,
@@ -616,7 +657,7 @@ mod tests {
             let coord_ev = TestEvidenceVerifier::new(*evidence_signer.public_key(), coord_policy)
                 .expect("coord evidence verifier");
             let coord_verifier =
-                CoordAttestationVerifier::new(coord_ev).expect("coord attestation verifier");
+                MockCoordAttestationVerifier::new(coord_ev).expect("coord attestation verifier");
 
             let kms_policy = EvidencePolicy {
                 expected_domain_tag: AttestationProtocolTag::P0KmsV1,
@@ -773,14 +814,14 @@ mod tests {
     #[test]
     fn send_sync_and_debug() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<CoordAttestationVerifier>();
+        assert_send_sync::<MockCoordAttestationVerifier>();
         assert_send_sync::<CoordAttestRequest>();
         assert_send_sync::<CoordIssuedNonce>();
         assert_send_sync::<CoordAttestError>();
 
         let fx = Fixture::new();
         let dbg = format!("{:?}", fx.coord_verifier);
-        assert!(dbg.contains("CoordAttestationVerifier"));
+        assert!(dbg.contains("MockCoordAttestationVerifier"));
         assert!(dbg.contains("P0CoordV1"));
         assert!(!CoordAttestError::UnknownNonce.to_string().is_empty());
         assert!(!CoordAttestError::InvalidEvidencePolicy
@@ -799,7 +840,7 @@ mod tests {
         };
         let ev = TestEvidenceVerifier::new(*signer.public_key(), kms_policy).expect("ev");
         assert_eq!(
-            CoordAttestationVerifier::new(ev).unwrap_err(),
+            MockCoordAttestationVerifier::new(ev).unwrap_err(),
             CoordAttestError::InvalidEvidencePolicy
         );
     }
@@ -1133,10 +1174,10 @@ mod tests {
     }
 
     #[test]
-    fn report_data_and_pop_failures_consume_nonce() {
+    fn report_data_preserves_nonce_and_pop_failure_consumes_nonce() {
         let mut fx = Fixture::new();
 
-        // Step 3: Mismatched server session_tls_exporter fails and consumes nonce.
+        // Step 3: Mismatched server session_tls_exporter fails and MUST NOT burn the nonce.
         let n1 = fx
             .coord_verifier
             .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
@@ -1148,14 +1189,56 @@ mod tests {
                 .unwrap_err(),
             CoordAttestError::ReportDataMismatch
         );
+        // Legitimate session presenting matching REPORT_DATA for n1 still succeeds!
+        let _ = fx
+            .coord_verifier
+            .verify_and_open_session(&req1, &TLS_EXPORTER, NOW_NS)
+            .expect("stale REPORT_DATA did not burn legitimate nonce");
+
+        // Step 3: Degenerate all-zero hpke_pubkey rejected without burning nonce.
+        let n_zero = fx
+            .coord_verifier
+            .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+            .expect("n_zero");
+        let zero_hpke_rd = compute_report_data(
+            AttestationProtocolTag::P0CoordV1,
+            &[0u8; X25519_KEY_LEN],
+            fx.identity.signing_key().public_key(),
+            &n_zero.nonce,
+            &TLS_EXPORTER,
+        )
+        .expect("zero hpke report data");
+        let zero_hpke_ev = fx
+            .evidence_signer
+            .sign_evidence(
+                AttestationProtocolTag::P0CoordV1,
+                LAUNCH_DIGEST,
+                MIN_TCB,
+                false,
+                false,
+                zero_hpke_rd,
+            )
+            .expect("sign zero hpke evidence");
+        let zero_hpke_req = CoordAttestRequest {
+            evidence: zero_hpke_ev,
+            hpke_pubkey: [0u8; X25519_KEY_LEN],
+            signing_pubkey: *fx.identity.signing_key().public_key(),
+            nonce: n_zero.nonce,
+            pop_signature: [0u8; ED25519_SIGNATURE_LEN],
+        };
         assert_eq!(
             fx.coord_verifier
-                .verify_and_open_session(&req1, &TLS_EXPORTER, NOW_NS)
+                .verify_and_open_session(&zero_hpke_req, &TLS_EXPORTER, NOW_NS)
                 .unwrap_err(),
-            CoordAttestError::ReplayedNonce
+            CoordAttestError::Identity(IdentityError::DegenerateKey)
         );
+        let valid_zero = fx.make_valid_coord_request(n_zero.nonce);
+        let _ = fx
+            .coord_verifier
+            .verify_and_open_session(&valid_zero, &TLS_EXPORTER, NOW_NS)
+            .expect("degenerate hpke_pubkey did not burn valid nonce");
 
-        // Step 3: Substituted hpke_pubkey fails REPORT_DATA check.
+        // Step 3: Substituted hpke_pubkey fails REPORT_DATA check without burning nonce.
         let n2 = fx
             .coord_verifier
             .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
@@ -1168,6 +1251,11 @@ mod tests {
                 .unwrap_err(),
             CoordAttestError::ReportDataMismatch
         );
+        let valid2 = fx.make_valid_coord_request(n2.nonce);
+        let _ = fx
+            .coord_verifier
+            .verify_and_open_session(&valid2, &TLS_EXPORTER, NOW_NS)
+            .expect("substituted hpke_pubkey did not burn valid nonce");
 
         // Step 4: Tampered PoP signature fails and consumes nonce.
         let n3 = fx
@@ -1190,7 +1278,7 @@ mod tests {
             CoordAttestError::ReplayedNonce
         );
 
-        // Step 4: PoP signed by a different BootIdentity key fails.
+        // Step 4: PoP signed by a different BootIdentity key fails and consumes nonce.
         let n4 = fx
             .coord_verifier
             .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
@@ -1213,6 +1301,13 @@ mod tests {
                 .verify_and_open_session(&req4, &TLS_EXPORTER, NOW_NS)
                 .unwrap_err(),
             CoordAttestError::ProofOfPossessionFailed
+        );
+        let valid4 = fx.make_valid_coord_request(n4.nonce);
+        assert_eq!(
+            fx.coord_verifier
+                .verify_and_open_session(&valid4, &TLS_EXPORTER, NOW_NS)
+                .unwrap_err(),
+            CoordAttestError::ReplayedNonce
         );
     }
 
@@ -1384,7 +1479,7 @@ mod tests {
         };
         let ev = TestEvidenceVerifier::new(*signer.public_key(), policy).expect("ev");
         assert_eq!(
-            CoordAttestationVerifier::with_max_nonces(ev, 0).unwrap_err(),
+            MockCoordAttestationVerifier::with_max_nonces(ev, 0).unwrap_err(),
             CoordAttestError::InvalidNonceCapacity
         );
     }
@@ -1401,11 +1496,11 @@ mod tests {
         let ev = TestEvidenceVerifier::new(*fx.evidence_signer.public_key(), coord_policy)
             .expect("coord evidence verifier");
         let mut verifier =
-            CoordAttestationVerifier::with_max_nonces(ev, CAP).expect("bounded verifier");
+            MockCoordAttestationVerifier::with_max_nonces(ev, CAP).expect("bounded verifier");
         assert_eq!(verifier.max_pending_nonces(), CAP);
         assert_eq!(verifier.retained_nonce_count(), 0);
         assert_eq!(
-            CoordAttestationVerifier::new(
+            MockCoordAttestationVerifier::new(
                 TestEvidenceVerifier::new(
                     *fx.evidence_signer.public_key(),
                     EvidencePolicy {
@@ -1485,14 +1580,23 @@ mod tests {
                 .verify_and_open_session(&retry_req, &TLS_EXPORTER, now + 40)
                 .expect("bad evidence did not burn nonce");
 
-            // 3. Step-3 failure consumes n_step3_fail; still retained until expiry.
-            let req_step3 = fx.make_valid_coord_request(n_step3_fail.nonce);
+            // 3. Stale REPORT_DATA does NOT burn n_step3_fail; PoP failure consumes it
+            //    and keeps it retained until expiry.
+            let mut req_step3 = fx.make_valid_coord_request(n_step3_fail.nonce);
             assert_eq!(
                 verifier
                     .verify_and_open_session(&req_step3, &OTHER_TLS_EXPORTER, now + 50)
                     .unwrap_err(),
                 CoordAttestError::ReportDataMismatch
             );
+            req_step3.pop_signature[0] ^= 0x01;
+            assert_eq!(
+                verifier
+                    .verify_and_open_session(&req_step3, &TLS_EXPORTER, now + 55)
+                    .unwrap_err(),
+                CoordAttestError::ProofOfPossessionFailed
+            );
+            req_step3.pop_signature[0] ^= 0x01;
             assert_eq!(
                 verifier
                     .verify_and_open_session(&req_step3, &TLS_EXPORTER, now + 60)
@@ -1557,11 +1661,213 @@ mod tests {
             .expect("expired entries purged on issue_nonce");
         assert_eq!(verifier.retained_nonce_count(), 1);
         assert_eq!(reclaimed.expires_at_ns, now + 2 * ttl);
-        assert!(!CoordAttestError::InvalidNonceCapacity
-            .to_string()
-            .is_empty());
-        assert!(!CoordAttestError::NonceTableFull { capacity: CAP }
-            .to_string()
-            .is_empty());
+    }
+
+    #[test]
+    fn coord_pop_transcript_known_answer_and_domain_swap_rejected() {
+        assert_eq!(COORD_POP_TRANSCRIPT_DOMAIN, b"skyuos/p0-coord-pop/v1");
+        assert_ne!(COORD_POP_TRANSCRIPT_DOMAIN, b"skyuos/p0-kms-pop/v1");
+
+        let nonce = [0x11u8; NONCE_LEN];
+        let exporter = [0x22u8; TLS_EXPORTER_LEN];
+        let hpke_pk = [0x33u8; X25519_KEY_LEN];
+        let sign_pk = [0x44u8; ED25519_PUBKEY_LEN];
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"skyuos/p0-coord-pop/v1");
+        expected.extend_from_slice(&18u32.to_le_bytes());
+        expected.extend_from_slice(b"skyuos/p0-coord/v1");
+        expected.extend_from_slice(&nonce);
+        expected.extend_from_slice(&exporter);
+        expected.extend_from_slice(&32u32.to_le_bytes());
+        expected.extend_from_slice(&hpke_pk);
+        expected.extend_from_slice(&32u32.to_le_bytes());
+        expected.extend_from_slice(&sign_pk);
+
+        let actual = build_coord_pop_transcript(
+            AttestationProtocolTag::P0CoordV1,
+            &nonce,
+            &exporter,
+            &hpke_pk,
+            &sign_pk,
+        );
+        assert_eq!(actual, expected);
+
+        // Domain-only swap against coordinator verifier: identical bytes except
+        // replacing "skyuos/p0-coord-pop/v1" with "skyuos/p0-kms-pop/v1".
+        let mut fx = Fixture::new();
+        let coord_nonce = fx
+            .coord_verifier
+            .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+            .expect("coord nonce");
+        let mut coord_req = fx.make_valid_coord_request(coord_nonce.nonce);
+        let coord_transcript = build_coord_pop_transcript(
+            AttestationProtocolTag::P0CoordV1,
+            &coord_nonce.nonce,
+            &TLS_EXPORTER,
+            &coord_req.hpke_pubkey,
+            &coord_req.signing_pubkey,
+        );
+        let dom_len = COORD_POP_TRANSCRIPT_DOMAIN.len();
+        assert_eq!(&coord_transcript[..dom_len], b"skyuos/p0-coord-pop/v1");
+        let mut swapped_for_coord = Vec::with_capacity(coord_transcript.len() - 2);
+        swapped_for_coord.extend_from_slice(b"skyuos/p0-kms-pop/v1");
+        swapped_for_coord.extend_from_slice(&coord_transcript[dom_len..]);
+        coord_req.pop_signature = fx
+            .identity
+            .signing_key()
+            .sign(&swapped_for_coord)
+            .expect("sign swapped coord transcript");
+        assert_eq!(
+            fx.coord_verifier
+                .verify_and_open_session(&coord_req, &TLS_EXPORTER, NOW_NS)
+                .unwrap_err(),
+            CoordAttestError::ProofOfPossessionFailed
+        );
+
+        // Domain-only swap (exact prefix length match) against MockKms::release_deks:
+        // identical bytes except replacing "skyuos/p0-kms-pop/v1" with "skyuos/p0-coord-pop/v1".
+        let kms_nonce = fx
+            .kms
+            .issue_nonce(&mut fx.rng, NOW_NS, NONCE_TTL_NS)
+            .expect("kms nonce");
+        let mut kms_req =
+            fx.make_valid_kms_request(kms_nonce.nonce, AttestationProtocolTag::P0KmsV1);
+        let kms_transcript = build_pop_transcript(
+            AttestationProtocolTag::P0KmsV1,
+            &kms_nonce.nonce,
+            &TLS_EXPORTER,
+            &kms_req.hpke_pubkey,
+            &kms_req.signing_pubkey,
+            &kms_req.requested_tenant_ids,
+        );
+        assert_eq!(&kms_transcript[..20], b"skyuos/p0-kms-pop/v1");
+        let mut swapped_for_kms = Vec::with_capacity(kms_transcript.len() + 2);
+        swapped_for_kms.extend_from_slice(b"skyuos/p0-coord-pop/v1");
+        swapped_for_kms.extend_from_slice(&kms_transcript[20..]);
+        kms_req.pop_signature = fx
+            .identity
+            .signing_key()
+            .sign(&swapped_for_kms)
+            .expect("sign swapped kms transcript");
+        assert_eq!(
+            fx.kms
+                .release_deks(&kms_req, &TLS_EXPORTER, NOW_NS, &mut fx.rng)
+                .unwrap_err(),
+            KmsError::ProofOfPossessionFailed
+        );
+    }
+
+    struct CountingRng {
+        next: u8,
+        calls: usize,
+    }
+
+    impl EntropySource for CountingRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), IdentityError> {
+            self.calls += 1;
+            for b in dest.iter_mut() {
+                *b = self.next;
+                self.next = self.next.wrapping_add(1).max(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ttl_cap_zero_entropy_when_full_purge_count_and_verify_purge() {
+        let mut fx = Fixture::new();
+        let ev = TestEvidenceVerifier::new(
+            *fx.evidence_signer.public_key(),
+            EvidencePolicy {
+                expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+                expected_launch_digest: LAUNCH_DIGEST,
+                min_tcb_version: MIN_TCB,
+            },
+        )
+        .expect("ev");
+        let mut verifier =
+            MockCoordAttestationVerifier::with_max_nonces(ev, 2).expect("verifier cap 2");
+
+        // MAX_NONCE_TTL_NS boundary: +1 rejected, exact MAX accepted.
+        assert_eq!(
+            verifier
+                .issue_nonce(&mut fx.rng, NOW_NS, MAX_NONCE_TTL_NS + 1)
+                .unwrap_err(),
+            CoordAttestError::InvalidNonceTtl
+        );
+        let long_n = verifier
+            .issue_nonce(&mut fx.rng, NOW_NS, MAX_NONCE_TTL_NS)
+            .expect("exact MAX_NONCE_TTL_NS allowed");
+        let short_n = verifier
+            .issue_nonce(&mut fx.rng, NOW_NS, 50)
+            .expect("short ttl nonce");
+        assert_eq!(verifier.retained_nonce_count(), 2);
+
+        // Full table draws ZERO entropy on NonceTableFull.
+        let mut counting = CountingRng { next: 1, calls: 0 };
+        assert_eq!(
+            verifier
+                .issue_nonce(&mut counting, NOW_NS + 10, 50)
+                .unwrap_err(),
+            CoordAttestError::NonceTableFull { capacity: 2 }
+        );
+        assert_eq!(counting.calls, 0);
+
+        // verify_and_open_session on valid unexpired long_n purges expired short_n.
+        let long_req = fx.make_valid_coord_request(long_n.nonce);
+        let _ = verifier
+            .verify_and_open_session(&long_req, &TLS_EXPORTER, NOW_NS + 50)
+            .expect("valid long nonce opens and purges expired short nonce");
+        assert_eq!(verifier.retained_nonce_count(), 1);
+        let short_req = fx.make_valid_coord_request(short_n.nonce);
+        assert_eq!(
+            verifier
+                .verify_and_open_session(&short_req, &TLS_EXPORTER, NOW_NS + 50)
+                .unwrap_err(),
+            CoordAttestError::UnknownNonce
+        );
+
+        // purge_expired_nonces returns exact removed count.
+        assert_eq!(verifier.purge_expired_nonces(NOW_NS + 50), 0);
+        assert_eq!(verifier.purge_expired_nonces(NOW_NS + MAX_NONCE_TTL_NS), 1);
+        assert_eq!(verifier.retained_nonce_count(), 0);
+        assert_eq!(verifier.purge_expired_nonces(NOW_NS + MAX_NONCE_TTL_NS), 0);
+    }
+
+    #[test]
+    fn ct_eq_mismatches_and_all_error_display_variants() {
+        let a = [0xaa; 32];
+        let mut first = a;
+        first[0] ^= 0x01;
+        let mut last = a;
+        last[31] ^= 0x80;
+        assert!(ct_eq(&a, &a));
+        assert!(!ct_eq(&a, &a[..31]));
+        assert!(!ct_eq(&a, &first));
+        assert!(!ct_eq(&a, &last));
+
+        let errors = [
+            CoordAttestError::InvalidEvidencePolicy,
+            CoordAttestError::InvalidNonceCapacity,
+            CoordAttestError::InvalidNonceTtl,
+            CoordAttestError::TimestampOverflow,
+            CoordAttestError::NonceTableFull { capacity: 4 },
+            CoordAttestError::DuplicateNonceGenerated,
+            CoordAttestError::Identity(IdentityError::DegenerateKey),
+            CoordAttestError::Coordinator(CoordinatorError::InvalidInstanceKey),
+            CoordAttestError::EvidenceRejected(VerificationError::SmtEnabled),
+            CoordAttestError::UnknownNonce,
+            CoordAttestError::ReplayedNonce,
+            CoordAttestError::ExpiredNonce {
+                expires_at_ns: 100,
+                now_ns: 101,
+            },
+            CoordAttestError::ReportDataMismatch,
+            CoordAttestError::ProofOfPossessionFailed,
+        ];
+        for err in errors {
+            assert!(!err.to_string().is_empty(), "empty Display for {err:?}");
+        }
     }
 }
