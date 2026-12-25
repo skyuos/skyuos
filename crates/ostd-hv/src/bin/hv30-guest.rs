@@ -249,6 +249,67 @@ mod guest {
             [HvCallNumber::MmuMap as u64, 1, va, ram_base + 8, 1],
             HvStatus::Einval,
         );
+        // Additional hostile GPA, W+X, and width-truncation probes (P2-1).
+        let dma_base = frame.boot_info().dma_arena_base;
+        assert_raw_err(
+            101,
+            "MmuMap gpa=0 (kernel-typed)",
+            [HvCallNumber::MmuMap as u64, 1, va, 0, 1],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            102,
+            "MmuMap gpa=dma_arena_base",
+            [HvCallNumber::MmuMap as u64, 1, va, dma_base, 1],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            103,
+            "MmuMap gpa=ram_base-PAGE_SIZE",
+            [HvCallNumber::MmuMap as u64, 1, va, ram_base - PAGE_SIZE, 1],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            104,
+            "MmuMap gpa=u64::MAX aligned",
+            [HvCallNumber::MmuMap as u64, 1, va, !0xFFFu64, 1],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            105,
+            "MmuMap W+X (WRITE|EXEC)",
+            [
+                HvCallNumber::MmuMap as u64,
+                1,
+                va,
+                ram_base,
+                u64::from(ProtFlags::WRITE.union(ProtFlags::EXEC).bits()),
+            ],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            106,
+            "MmuMap R+W+X",
+            [
+                HvCallNumber::MmuMap as u64,
+                1,
+                va,
+                ram_base,
+                u64::from(
+                    ProtFlags::READ
+                        .union(ProtFlags::WRITE)
+                        .union(ProtFlags::EXEC)
+                        .bits(),
+                ),
+            ],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            107,
+            "MmuMap asid width truncation (0x1_0001)",
+            [HvCallNumber::MmuMap as u64, 0x1_0001, va, ram_base, 1],
+            HvStatus::Einval,
+        );
         // Valid direct typed wrapper round-trip + cleanup.
         // SAFETY: `asid=1`, aligned user VA below USER_VA_LIMIT, `ram_base` in untyped RAM.
         let p = match unsafe { hv_mmu_map(1, va, ram_base, ProtFlags::READ) } {
@@ -293,6 +354,30 @@ mod guest {
             HvStatus::Einval,
         );
         assert_raw_err(
+            108,
+            "MmuUnmap straddling USER_VA_LIMIT",
+            [
+                HvCallNumber::MmuUnmap as u64,
+                1,
+                USER_VA_LIMIT - PAGE_SIZE,
+                2 * PAGE_SIZE,
+                0,
+            ],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            109,
+            "MmuUnmap len wrapping u64",
+            [
+                HvCallNumber::MmuUnmap as u64,
+                1,
+                va,
+                0xFFFF_FFFF_FFFF_F000,
+                0,
+            ],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
             25,
             "MmuUnmap nonzero r10",
             [HvCallNumber::MmuUnmap as u64, 1, va, PAGE_SIZE, 1],
@@ -309,6 +394,24 @@ mod guest {
                 1,
                 staging_off,
                 u64::from(MMU_WORK_BUDGET) + 1,
+                0,
+            ],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            110,
+            "MmuBatch count width truncation (0x1_0001)",
+            [HvCallNumber::MmuBatch as u64, 1, staging_off, 0x1_0001, 0],
+            HvStatus::Einval,
+        );
+        assert_raw_err(
+            111,
+            "MmuBatch offset width truncation",
+            [
+                HvCallNumber::MmuBatch as u64,
+                1,
+                (1u64 << 32) | staging_off,
+                1,
                 0,
             ],
             HvStatus::Einval,
@@ -378,6 +481,73 @@ mod guest {
             fail_msg(41, "hv_mmu_batch protect none not Einval/0");
         }
 
+        // W+X rejection for both MmuBatch Map and Protect.
+        let wx_bits = ProtFlags::WRITE.union(ProtFlags::EXEC).bits();
+        let map_wx_flags = ((MmuOpKind::Map as u32) << hv_abi::MMU_OP_KIND_SHIFT) | wx_bits;
+        stage_raw_mmu_op(frame, va, ram_base, map_wx_flags, 0);
+        // SAFETY: staging holds one MmuOp record inside MMU_BATCH_STAGING.
+        let bp = match unsafe { hv_mmu_batch(1, MMU_BATCH_STAGING.offset as u32, 1) } {
+            Ok(p) => p,
+            Err(_) => fail_msg(112, "hv_mmu_batch map W+X transport err"),
+        };
+        if bp.status != HvStatus::Einval.as_u32() || bp.done != 0 {
+            fail_msg(113, "hv_mmu_batch map W+X not Einval/0");
+        }
+
+        let prot_wx_flags = ((MmuOpKind::Protect as u32) << hv_abi::MMU_OP_KIND_SHIFT) | wx_bits;
+        stage_raw_mmu_op(frame, va, ram_base, prot_wx_flags, 0);
+        // SAFETY: staging holds one MmuOp record inside MMU_BATCH_STAGING.
+        let bp = match unsafe { hv_mmu_batch(1, MMU_BATCH_STAGING.offset as u32, 1) } {
+            Ok(p) => p,
+            Err(_) => fail_msg(114, "hv_mmu_batch protect W+X transport err"),
+        };
+        if bp.status != HvStatus::Einval.as_u32() || bp.done != 0 {
+            fail_msg(115, "hv_mmu_batch protect W+X not Einval/0");
+        }
+
+        // Direct max-size raw MmuBatch (count == 64) success + cleanup.
+        for idx in 0..MMU_WORK_BUDGET as usize {
+            let op = MmuOp::map(va + (idx as u64) * PAGE_SIZE, ram_base, ProtFlags::READ);
+            let off = MMU_BATCH_STAGING.offset + idx * 24;
+            let dma = frame.dma_region();
+            let words = [
+                op.vaddr as u32,
+                (op.vaddr >> 32) as u32,
+                op.gpa as u32,
+                (op.gpa >> 32) as u32,
+                op.flags,
+                op.pad,
+            ];
+            for (wi, w) in words.iter().enumerate() {
+                if dma.store_u32_release(off + wi * 4, *w).is_err() {
+                    fail_msg(116, "stage count=64 batch store failed");
+                }
+            }
+        }
+        frame.dma_region().fence_seq_cst();
+        // SAFETY: staging holds 64 valid MmuOp entries inside MMU_BATCH_STAGING.
+        let full_bp = match unsafe {
+            hv_mmu_batch(1, MMU_BATCH_STAGING.offset as u32, MMU_WORK_BUDGET as u16)
+        } {
+            Ok(p) => p,
+            Err(_) => fail_msg(117, "hv_mmu_batch count=64 transport err"),
+        };
+        if full_bp.status != HvStatus::Ok.as_u32()
+            || full_bp.done != MMU_WORK_BUDGET
+            || full_bp.resume_vaddr != 0
+        {
+            fail_msg(118, "hv_mmu_batch count=64 expected Ok/64/0");
+        }
+        let full_span = u64::from(MMU_WORK_BUDGET) * PAGE_SIZE;
+        // SAFETY: unmapping the 64 pages committed by the raw batch above.
+        let full_clean = match unsafe { hv_mmu_unmap(1, va, full_span) } {
+            Ok(p) => p,
+            Err(_) => fail_msg(119, "hv_mmu_unmap count=64 cleanup err"),
+        };
+        if full_clean.status != HvStatus::Ok.as_u32() || full_clean.resume_vaddr != va + full_span {
+            fail_msg(120, "hv_mmu_unmap count=64 cleanup bad progress");
+        }
+
         // Direct mid-batch partial progress test bypassing OstdUserSpace local filtering:
         // ops 0 and 1 valid, op 2 invalid (USER_VA_LIMIT), op 3 valid -> cvm-hv must commit
         // [0, 2) and stop with done=2, status=Einval, leaving op 3 untouched.
@@ -424,13 +594,18 @@ mod guest {
     }
 
     fn check_run_user_asid(frame: &mut OstdFrame) {
+        const USER_WRITE_VA: u64 = 0x0040_0200;
+        const USER_DATA_VA: u64 = 0x0040_2000;
+
         let (ram_base, _) = frame.user_space().untyped_ram_range();
         let code_gpa = ram_base;
         let stack_gpa = ram_base + PAGE_SIZE;
+        let data_gpa = ram_base + 2 * PAGE_SIZE;
 
         // Tiny CPL3 snippets:
         //   +0x000: mov eax, 0x55; syscall; int3
         //   +0x100: mov eax, USER_FAULT_TARGET_VA; mov rax, [rax]
+        //   +0x200: mov eax, USER_DATA_VA; mov dword [rax], 0x1234_5678; int3
         let syscall_code: [u8; 8] = [
             0xB8, 0x55, 0x00, 0x00, 0x00, // mov eax, 0x55
             0x0F, 0x05, // syscall
@@ -441,13 +616,32 @@ mod guest {
             0xB8, pf_addr[0], pf_addr[1], pf_addr[2], pf_addr[3], // mov eax, target
             0x48, 0x8B, 0x00, // mov rax, [rax]
         ];
+        let data_addr = (USER_DATA_VA as u32).to_le_bytes();
+        let write_code: [u8; 12] = [
+            0xB8,
+            data_addr[0],
+            data_addr[1],
+            data_addr[2],
+            data_addr[3], // mov eax, USER_DATA_VA
+            0xC7,
+            0x00,
+            0x78,
+            0x56,
+            0x34,
+            0x12, // mov dword [rax], 0x1234_5678
+            0xCC, // int3
+        ];
 
         let vm = frame.user_space_mut();
-        if vm.zero_untyped_page(code_gpa).is_err() || vm.zero_untyped_page(stack_gpa).is_err() {
+        if vm.zero_untyped_page(code_gpa).is_err()
+            || vm.zero_untyped_page(stack_gpa).is_err()
+            || vm.zero_untyped_page(data_gpa).is_err()
+        {
             fail_msg(50, "zero user pages failed");
         }
         if vm.write_untyped(code_gpa, &syscall_code).is_err()
             || vm.write_untyped(code_gpa + 0x100, &pf_code).is_err()
+            || vm.write_untyped(code_gpa + 0x200, &write_code).is_err()
         {
             fail_msg(51, "write user code failed");
         }
@@ -470,6 +664,15 @@ mod guest {
         if !matches!(p_stack, Ok(p) if p.status == HvStatus::Ok.as_u32() && p.done == 1) {
             fail_msg(53, "map user stack page failed");
         }
+        let p_data = vm.map_untyped(
+            1,
+            USER_DATA_VA,
+            data_gpa,
+            ProtFlags::READ.union(ProtFlags::WRITE),
+        );
+        if !matches!(p_data, Ok(p) if p.status == HvStatus::Ok.as_u32() && p.done == 1) {
+            fail_msg(121, "map user data page failed");
+        }
 
         // 1. Live CPL3 SYSCALL exit.
         let mut regs = UserRegs {
@@ -491,7 +694,7 @@ mod guest {
             fail_msg(55, "run_user syscall unexpected exit/regs");
         }
 
-        // 2. Live CPL3 #PF exit.
+        // 2. Live CPL3 #PF exit on unmapped target.
         let mut pf_regs = UserRegs {
             rip: USER_PF_VA,
             rsp: USER_STACK_RSP,
@@ -509,7 +712,83 @@ mod guest {
             fail_msg(57, "run_user #PF unexpected exit metadata");
         }
 
-        // 3. Error paths via raw_hypercall and typed wrapper.
+        // 3. P2-2: Observe real HV page-table permissions in CPL3:
+        //    (a) Protect USER_DATA_VA to READ-only, write from CPL3 -> #PF (P=1, W=1).
+        let prot_ro = vm.protect(1, USER_DATA_VA, data_gpa, ProtFlags::READ);
+        if !matches!(prot_ro, Ok(p) if p.status == HvStatus::Ok.as_u32() && p.done == 1) {
+            fail_msg(122, "protect USER_DATA_VA RO failed");
+        }
+        let mut ro_regs = UserRegs {
+            rip: USER_WRITE_VA,
+            rsp: USER_STACK_RSP,
+            rflags: USER_RFLAGS_INIT,
+            ..UserRegs::default()
+        };
+        let ro_exit = match vm.run_user(1, &mut ro_regs) {
+            Ok(info) => info,
+            Err(_) => fail_msg(123, "run_user RO write failed"),
+        };
+        if ro_exit.exit_reason() != Ok(UserExitReason::PageFault)
+            || ro_exit.vector != 14
+            || ro_exit.fault_addr != USER_DATA_VA
+            || (ro_exit.error_code & 0x3) != 0x3
+        {
+            fail_msg(124, "run_user RO write expected P=1 W=1 #PF");
+        }
+
+        //    (b) Unmap USER_DATA_VA, write from CPL3 -> #PF (P=0).
+        let unmap_data = vm.unmap(1, USER_DATA_VA, PAGE_SIZE);
+        if !matches!(unmap_data, Ok(p) if p.status == HvStatus::Ok.as_u32() && p.resume_vaddr == USER_DATA_VA + PAGE_SIZE)
+        {
+            fail_msg(125, "unmap USER_DATA_VA failed");
+        }
+        let mut np_regs = UserRegs {
+            rip: USER_WRITE_VA,
+            rsp: USER_STACK_RSP,
+            rflags: USER_RFLAGS_INIT,
+            ..UserRegs::default()
+        };
+        let np_exit = match vm.run_user(1, &mut np_regs) {
+            Ok(info) => info,
+            Err(_) => fail_msg(126, "run_user unmapped write failed"),
+        };
+        if np_exit.exit_reason() != Ok(UserExitReason::PageFault)
+            || np_exit.vector != 14
+            || np_exit.fault_addr != USER_DATA_VA
+            || (np_exit.error_code & 0x1) != 0
+        {
+            fail_msg(127, "run_user unmapped write expected P=0 #PF");
+        }
+
+        // 4. P2-3: Real PendingEvent preemption (past SetTimer -> EV_TIMER latched ->
+        //    run_user returns PendingEvent without entering CPL3 and leaves regs untouched).
+        if hv_set_timer(1) != Ok(()) {
+            fail_msg(128, "hv_set_timer(1) for PendingEvent probe failed");
+        }
+        let mut pending_regs = UserRegs {
+            rax: 0xCAFE_BABE_1234_5678,
+            rbx: 0xDEAD_BEEF_0000_0001,
+            rip: USER_CODE_VA,
+            rsp: USER_STACK_RSP,
+            rflags: USER_RFLAGS_INIT,
+            ..UserRegs::default()
+        };
+        let saved_pending_regs = pending_regs;
+        let pending_exit = match frame.user_space_mut().run_user(1, &mut pending_regs) {
+            Ok(info) => info,
+            Err(_) => fail_msg(129, "run_user PendingEvent probe failed"),
+        };
+        if pending_exit.exit_reason() != Ok(UserExitReason::PendingEvent)
+            || pending_regs != saved_pending_regs
+        {
+            fail_msg(130, "run_user PendingEvent unexpected exit or mutated regs");
+        }
+        let ev = frame.take_pending_events();
+        if !ev.contains(EventMask::TIMER) {
+            fail_msg(131, "EV_TIMER missing after PendingEvent probe");
+        }
+
+        // 5. Error paths via raw_hypercall and typed wrapper.
         let valid_frame = UserRegs {
             rip: USER_CODE_VA,
             rsp: USER_STACK_RSP,
@@ -539,16 +818,29 @@ mod guest {
             [HvCallNumber::RunUserAsid as u64, 1, regs_gpa | 1, 0, 0],
             HvStatus::Einval,
         );
+        let kernel_len = frame.boot_info().kernel_typed_len;
         assert_raw_err(
             61,
             "RunUserAsid regs_gpa past kernel_typed_len",
-            [
-                HvCallNumber::RunUserAsid as u64,
-                1,
-                frame.boot_info().kernel_typed_len,
-                0,
-                0,
-            ],
+            [HvCallNumber::RunUserAsid as u64, 1, kernel_len, 0, 0],
+            HvStatus::Efault,
+        );
+        assert_raw_err(
+            132,
+            "RunUserAsid regs_gpa straddling kernel_typed_len",
+            [HvCallNumber::RunUserAsid as u64, 1, kernel_len - 80, 0, 0],
+            HvStatus::Efault,
+        );
+        assert_raw_err(
+            133,
+            "RunUserAsid regs_gpa == 0",
+            [HvCallNumber::RunUserAsid as u64, 1, 0, 0, 0],
+            HvStatus::Efault,
+        );
+        assert_raw_err(
+            134,
+            "RunUserAsid regs_gpa overflow (u64::MAX aligned)",
+            [HvCallNumber::RunUserAsid as u64, 1, !0xFu64, 0, 0],
             HvStatus::Efault,
         );
         assert_raw_err(
@@ -573,6 +865,9 @@ mod guest {
         }
         if hv_dma_notify(0) != Err(HvStatus::Einval) {
             fail_msg(71, "hv_dma_notify(0) not Einval");
+        }
+        if hv_dma_notify(1 << 5) != Err(HvStatus::Einval) {
+            fail_msg(135, "hv_dma_notify(1<<5) not Einval");
         }
         if hv_dma_notify(1 << 31) != Err(HvStatus::Einval) {
             fail_msg(72, "hv_dma_notify(1<<31) not Einval");

@@ -2173,7 +2173,14 @@ mod boot {
             LARGE_PAGE_SIZE, P0_EV_AGENT_DOORBELL, P0_EV_SNAP_ACK, PAGE_SIZE, SNAP_ACK_LEN,
         };
 
+        #[cfg(not(hv30_has_guest_elf))]
+        compile_error!(
+            "feature `hv30-conformance` requires HV30_GUEST_ELF pointing to the built `hv30-guest` ELF; run ./scripts/run-qemu-hv.sh"
+        );
+        #[cfg(not(hv30_has_guest_elf))]
+        static HV30_GUEST_ELF: &[u8] = &[];
         /// Embedded `hv30-guest` static `ET_EXEC` ELF64 (`ostd-hv` + `frame-mock::contract`).
+        #[cfg(hv30_has_guest_elf)]
         static HV30_GUEST_ELF: &[u8] = include_bytes!(env!("HV30_GUEST_ELF"));
 
         const HV30_AGENT_KERNEL_LEN: u64 = 4 * 1024 * 1024; // 4 MiB (BootInfo + VcpuSharedState + ELF + stack)
