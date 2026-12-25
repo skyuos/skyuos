@@ -7,9 +7,24 @@ license.workspace = true
 [features]
 default = []
 std = []
-mock = ["std"]
-test-console = ["hv-abi/test-console"]
+mock = ["std", "dep:frame-mock"]
+test-console = [
+    "frame-api/test-console",
+    "hv-abi/test-console",
+    "frame-mock?/test-console",
+    "partition0-io?/test-console",
+]
+p0-kernel = ["dep:partition0-io"]
 
 [dependencies]
 frame-api = { path = "../frame-api" }
+frame-mock = { path = "../frame-mock", optional = true }
 hv-abi = { path = "../hv-abi" }
+partition0-io = { path = "../partition0-io", optional = true }
+
+[[bin]]
+name = "p0-kernel"
+path = "src/bin/p0-kernel.rs"
+test = false
+bench = false
+required-features = ["p0-kernel"]

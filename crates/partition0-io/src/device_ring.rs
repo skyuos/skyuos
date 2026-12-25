@@ -22,6 +22,7 @@
 use core::fmt;
 use core::sync::atomic::{fence, Ordering};
 
+use frame_api::P0Frame;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     ArenaRegion, EV_ALL_VALID, STATIC_DMA_ARENA_SIZE, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_OFFSET,
@@ -30,7 +31,6 @@ use hv_abi::{
     VRING_RING_MASK, VRING_USED_AVAIL_EVENT_OFFSET, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET,
     VRING_USED_OFFSET, VRING_USED_RING_OFFSET, VRING_USED_SIZE,
 };
-use p0_frame::P0Frame;
 
 use crate::runtime::copy_then_validate;
 
@@ -1092,11 +1092,11 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::Cell;
 
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         EV_VIRTIO_BLK, EV_VIRTIO_NET, VIRTIO_BLK_DATA, VIRTIO_BLK_RING, VIRTIO_NET_RX_DATA,
         VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
 
     use super::*;
 

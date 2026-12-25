@@ -1153,13 +1153,13 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use frame_api::P0Frame;
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING, VRING_AVAIL_IDX_OFFSET,
         VRING_AVAIL_RING_OFFSET, VRING_AVAIL_USED_EVENT_OFFSET, VRING_DESC_OFFSET, VRING_DESC_SIZE,
         VRING_RING_MASK, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
-    use p0_frame::P0Frame;
 
     use super::*;
     use crate::device_ring::{P0FrameEventInjector, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};

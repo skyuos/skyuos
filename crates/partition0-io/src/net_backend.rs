@@ -28,9 +28,9 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use frame_api::P0Frame;
 use frame_api::UntypedSliceOps;
 use hv_abi::{ArenaRegion, ARENA_NET_SLOT_SIZE, EV_VIRTIO_NET};
-use p0_frame::P0Frame;
 
 use crate::device_ring::{
     DescriptorChain, DeviceRingError, DeviceSplitRing, EventInjector, P0FrameEventInjector,
@@ -1033,14 +1033,14 @@ mod tests {
     use alloc::vec;
     use core::cell::Cell;
 
+    use frame_api::P0Frame;
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
         VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_AVAIL_USED_EVENT_OFFSET,
         VRING_DESC_OFFSET, VRING_DESC_SIZE, VRING_RING_MASK, VRING_USED_ELEM_SIZE,
         VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
-    use p0_frame::P0Frame;
 
     use crate::device_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 

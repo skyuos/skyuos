@@ -9,15 +9,15 @@
 use std::collections::BTreeMap;
 
 use ckpt_types::ManifestId;
+use frame_api::P0Frame;
 use frame_api::UntypedSliceOps;
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, snap_ctrl_p2g_slot_offset, SnapAck, SnapCommitAckNotice,
     SnapRelease, SnapReleaseOutcome, SnapRevoke, SnapRevokeReason, EV_SNAP_DOORBELL,
     SNAP_CTRL_G2P_RING, SNAP_CTRL_G2P_SLOT_SIZE, SNAP_CTRL_P2G_DATA, SNAP_CTRL_P2G_RING,
     SNAP_RELEASE_LEN,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
-use p0_frame::P0Frame;
 use partition0_io::{
     AgentId, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer, EntropySource,
     FallbackReason, IdentityError, P0FrameEventInjector, PackIndex, PackfileReader, SendMode,

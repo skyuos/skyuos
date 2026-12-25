@@ -8,6 +8,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod p0;
+pub use p0::{
+    find_agent_arena, find_agent_arena_index, validate_agent_arena_slots, AgentArenaSlot,
+    BounceStagingRange, P0Frame,
+};
+
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 

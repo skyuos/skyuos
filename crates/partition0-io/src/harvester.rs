@@ -39,9 +39,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use frame_api::BounceStagingRange;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::BounceIoComp;
-use p0_frame::BounceStagingRange;
 use zeroize::Zeroize;
 
 use crate::blk_backend::{
@@ -3483,13 +3483,13 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
 
 #[cfg(test)]
 mod tests {
+    use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
     use hv_abi::{
         AttestationReq, BounceIoDesc, BounceIoOp, HvStatus, PartitionLoadSpec, PartitionOp,
         SnapCommitAckNotice, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
         VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET, VRING_DESC_SIZE,
         VRING_RING_MASK, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
-    use p0_frame::mock::{MockArenaView, MockP0Frame};
 
     use super::*;
     use crate::blk_backend::{
@@ -4267,7 +4267,7 @@ mod tests {
             self.inner.arm_timer(deadline_ns);
         }
         #[cfg(feature = "test-console")]
-        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<usize, FrameError> {
+        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<(), FrameError> {
             self.inner.console_write(agent_id, bytes)
         }
     }
@@ -5980,7 +5980,7 @@ mod tests {
             self.inner.arm_timer(deadline_ns);
         }
         #[cfg(feature = "test-console")]
-        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<usize, FrameError> {
+        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<(), FrameError> {
             self.inner.console_write(agent_id, bytes)
         }
     }

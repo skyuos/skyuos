@@ -342,7 +342,9 @@ name = "p0-frame"
 version = "0.1.0"
 dependencies = [
  "frame-api",
+ "frame-mock",
  "hv-abi",
+ "partition0-io",
 ]
 
 [[package]]
@@ -358,9 +360,9 @@ dependencies = [
  "ckpt-types",
  "ed25519-dalek",
  "frame-api",
+ "frame-mock",
  "hv-abi",
  "lz4_flex",
- "p0-frame",
  "sha2",
  "snapfs-core",
  "virtio-guest",
@@ -471,6 +473,7 @@ dependencies = [
 name = "snapfs-tools"
 version = "0.1.0"
 dependencies = [
+ "partition0-io",
  "snapfs-core",
 ]
 

@@ -39,7 +39,8 @@ pub use blk_backend::{
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 pub use console_drain::{
-    ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer, CONSOLE_RING_HEAD_OFFSET,
+    read_agent_exit_status, ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer,
+    CONSOLE_RING_EXIT_STATUS_OFFSET, CONSOLE_RING_EXIT_VALID_OFFSET, CONSOLE_RING_HEAD_OFFSET,
     CONSOLE_RING_MASK, CONSOLE_RING_TAIL_OFFSET, DEFAULT_CONSOLE_DRAIN_BUDGET,
 };
 #[cfg(feature = "test-console")]

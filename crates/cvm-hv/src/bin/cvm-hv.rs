@@ -3,7 +3,16 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_main)]
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "none",
+    feature = "it02-first-boot"
+))]
+#[path = "../it02_runner.rs"]
+mod it02;
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg_attr(feature = "it02-first-boot", allow(dead_code))]
 mod boot {
     use core::arch::global_asm;
     use core::panic::PanicInfo;
@@ -3200,51 +3209,65 @@ mod boot {
 
         test_core0_p0_gate_and_event_inject(hv_cr3_0, user_root, &lapic);
         test_core0_bounce_io();
-        #[cfg(feature = "hv30-conformance")]
-        hv30::run_conformance(hv_cr3_0, entry_area_pdpt_hpa);
-        #[cfg(feature = "tee")]
+        #[cfg(feature = "it02-first-boot")]
         {
-            // Plain QEMU TCG reports Inactive; full SNP launch bring-up (PSP-validated
-            // CPUID page, GHCB allocation in L0_SWIOTLB, install_vc_exception_hook,
-            // and validate_boot_private_ram) is wired in IT07.
-            let mut snp_ops = cvm_hv::snp::BareMetalSnpOps::uninitialized();
-            match cvm_hv::snp::detect_sev_snp(&mut snp_ops)
-                .expect("HV20: SEV-SNP detection must not fail")
+            let _ = (start_info_phys, bsp_apic_id, topo);
+            crate::it02::run_first_boot(
+                hv_cr3_0,
+                entry_area_pdpt_hpa,
+                core::ptr::addr_of!(__boot_pdpt) as u64,
+                cvm_hv::events_timer::arch::detect_tsc_khz(),
+            );
+            cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
+        }
+        #[cfg(not(feature = "it02-first-boot"))]
+        {
+            #[cfg(feature = "hv30-conformance")]
+            hv30::run_conformance(hv_cr3_0, entry_area_pdpt_hpa);
+            #[cfg(feature = "tee")]
             {
-                cvm_hv::snp::SnpDetection::Inactive => {}
-                cvm_hv::snp::SnpDetection::Active { c_bit_pos, .. } => {
-                    cvm_hv::serial::write_fmt(format_args!(
-                        "cvm-hv: SEV-SNP active (c_bit={c_bit_pos}; IT07 completes full GHCB/PVALIDATE bring-up)\n"
-                    ));
+                // Plain QEMU TCG reports Inactive; full SNP launch bring-up (PSP-validated
+                // CPUID page, GHCB allocation in L0_SWIOTLB, install_vc_exception_hook,
+                // and validate_boot_private_ram) is wired in IT07.
+                let mut snp_ops = cvm_hv::snp::BareMetalSnpOps::uninitialized();
+                match cvm_hv::snp::detect_sev_snp(&mut snp_ops)
+                    .expect("HV20: SEV-SNP detection must not fail")
+                {
+                    cvm_hv::snp::SnpDetection::Inactive => {}
+                    cvm_hv::snp::SnpDetection::Active { c_bit_pos, .. } => {
+                        cvm_hv::serial::write_fmt(format_args!(
+                            "cvm-hv: SEV-SNP active (c_bit={c_bit_pos}; IT07 completes full GHCB/PVALIDATE bring-up)\n"
+                        ));
+                    }
                 }
             }
-        }
 
-        if topo.logical_cpus >= 2 {
-            let target_apic_id =
-                discover_secondary_apic_id(start_info_phys, bsp_apic_id, topo.smt_shift)
-                    .expect("HV05: no usable secondary APIC ID discovered in ACPI MADT");
-            let ap1_apic_id = bring_up_ap1(&lapic, bsp_apic_id, target_apic_id, topo);
-            cvm_hv::serial::write_fmt(format_args!(
-                "{} (apic_id={ap1_apic_id}, bsp_apic_id={bsp_apic_id})\n",
-                cvm_hv::AP1_ONLINE_BANNER
-            ));
-        }
+            if topo.logical_cpus >= 2 {
+                let target_apic_id =
+                    discover_secondary_apic_id(start_info_phys, bsp_apic_id, topo.smt_shift)
+                        .expect("HV05: no usable secondary APIC ID discovered in ACPI MADT");
+                let ap1_apic_id = bring_up_ap1(&lapic, bsp_apic_id, target_apic_id, topo);
+                cvm_hv::serial::write_fmt(format_args!(
+                    "{} (apic_id={ap1_apic_id}, bsp_apic_id={bsp_apic_id})\n",
+                    cvm_hv::AP1_ONLINE_BANNER
+                ));
+            }
 
-        cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
-        cvm_hv::serial::write_str("\n");
-        cvm_hv::serial::write_str(cvm_hv::EVENTS_TIMER_BANNER);
-        cvm_hv::serial::write_str("\n");
-        cvm_hv::serial::write_str(cvm_hv::P0_GATE_BANNER);
-        cvm_hv::serial::write_str("\n");
-        cvm_hv::serial::write_str(cvm_hv::BOUNCE_IO_BANNER);
-        cvm_hv::serial::write_str("\n");
-        #[cfg(feature = "hv30-conformance")]
-        {
-            cvm_hv::serial::write_str(cvm_hv::HV30_CONFORMANCE_BANNER);
+            cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
             cvm_hv::serial::write_str("\n");
+            cvm_hv::serial::write_str(cvm_hv::EVENTS_TIMER_BANNER);
+            cvm_hv::serial::write_str("\n");
+            cvm_hv::serial::write_str(cvm_hv::P0_GATE_BANNER);
+            cvm_hv::serial::write_str("\n");
+            cvm_hv::serial::write_str(cvm_hv::BOUNCE_IO_BANNER);
+            cvm_hv::serial::write_str("\n");
+            #[cfg(feature = "hv30-conformance")]
+            {
+                cvm_hv::serial::write_str(cvm_hv::HV30_CONFORMANCE_BANNER);
+                cvm_hv::serial::write_str("\n");
+            }
+            cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
         }
-        cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
     }
 
     #[panic_handler]

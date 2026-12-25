@@ -1224,7 +1224,7 @@ impl UpstreamBlkDriver {
     fn validate_req(
         &self,
         req: UpstreamBlkReq<'_>,
-        staging_range: p0_frame::BounceStagingRange,
+        staging_range: frame_api::BounceStagingRange,
         effective_staging_len: u64,
         planned_intervals: &mut Vec<StagingInterval>,
     ) -> Result<usize, UpstreamBlkError> {
@@ -1335,7 +1335,7 @@ impl UpstreamBlkDriver {
         op: BounceIoOp,
         start_sector: u64,
         segments: &[SgSegment],
-        staging_range: p0_frame::BounceStagingRange,
+        staging_range: frame_api::BounceStagingRange,
         out: &mut Vec<PendingDesc>,
     ) -> Result<u64, UpstreamBlkError> {
         let mut cursor_sector = start_sector;
@@ -1455,8 +1455,10 @@ fn check_no_staging_overlaps(
 mod tests {
     use alloc::vec;
 
-    use p0_frame::mock::{MockP0Frame, DEFAULT_BOUNCE_STAGING_BASE, DEFAULT_BOUNCE_STAGING_LEN};
-    use p0_frame::BounceStagingRange;
+    use frame_api::BounceStagingRange;
+    use frame_mock::p0_mock::{
+        MockP0Frame, DEFAULT_BOUNCE_STAGING_BASE, DEFAULT_BOUNCE_STAGING_LEN,
+    };
 
     use super::*;
 

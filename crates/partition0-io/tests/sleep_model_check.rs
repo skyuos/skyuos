@@ -51,13 +51,13 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use frame_api::{FrameError, UntypedSliceOps};
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     ArenaRegion, EV_VIRTIO_BLK, EV_VIRTIO_NET, P0_EV_AGENT_DOORBELL, STATIC_DMA_ARENA_SIZE,
     VIRTIO_BLK_DATA, VIRTIO_BLK_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_USED_EVENT_OFFSET, VRING_USED_AVAIL_EVENT_OFFSET,
     VRING_USED_IDX_OFFSET,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
 use partition0_io::{
     need_event as p0_need_event, notify_worker_if_sleeping, should_wake_worker, DeviceSplitRing,
     P0FrameEventInjector, PollSleepError, PollSleepOps, PollStepOutcome, WorkerContext,

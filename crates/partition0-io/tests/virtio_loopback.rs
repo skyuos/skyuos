@@ -1,6 +1,6 @@
 //! IT01 host loopback integration tests joining `virtio-guest` drivers to
 //! Partition 0 `virtio-blk` and `virtio-net` backends over one shared
-//! `[STATIC_DMA_ARENA]` buffer (`p0_frame::mock::MockArenaView`).
+//! `[STATIC_DMA_ARENA]` buffer (`frame_mock::p0_mock::MockArenaView`).
 
 #![forbid(unsafe_code)]
 
@@ -9,12 +9,12 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use frame_api::UntypedSliceOps;
+use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     ArenaRegion, EV_VIRTIO_BLK, EV_VIRTIO_NET, STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA,
     VIRTIO_BLK_RING, VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA,
     VIRTIO_NET_TX_RING, VRING_AVAIL_IDX_OFFSET, VRING_USED_IDX_OFFSET,
 };
-use p0_frame::mock::{MockArenaView, MockP0Frame};
 use partition0_io::{
     BlkBackend, BlkReqKind, BlkUpstreamOp, DeviceSplitRing, NetDropReason, P0FrameEventInjector,
     PollOutcome, RxDeliverResult, SyncRejectReason, TxPollResult, UpstreamBlkTarget,

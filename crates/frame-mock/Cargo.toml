@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["std"]
 std = []
+test-console = ["frame-api/test-console"]
 
 [dependencies]
 frame-api = { path = "../frame-api" }
