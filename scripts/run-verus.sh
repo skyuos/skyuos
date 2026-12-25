@@ -18,6 +18,7 @@ VERUS_FILES=(
     "verify/verus/virtio_ring_progress.rs"
     "verify/verus/ostd_hv_frame.rs"
     "verify/verus/io_dual_check_flush.rs"
+    "verify/verus/linux_abi_fd_task.rs"
 )
 
 resolve_abs_path() {
