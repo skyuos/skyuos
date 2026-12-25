@@ -3,3 +3,23 @@ name = "net-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+frame-api = { path = "../frame-api" }
+hv-abi = { path = "../hv-abi" }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "auto-icmp-echo-reply",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-icmp",
+    "socket-tcp",
+    "socket-udp",
+] }
+virtio-guest = { path = "../virtio-guest" }
+
+[dev-dependencies]
+frame-mock = { path = "../frame-mock" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
