@@ -255,7 +255,9 @@ _Pending._
 
 ## HV45
 
-_Pending._
+- Verus model (`verify/verus/hv_swiotlb_confinement.rs`, mirrored against `8ff109e` + PR #133 pure-helper extractions; 32 constants AST drift-checked in `scripts/run-verus.sh`, guard-logic correspondence by inspection): proves §3.3 Invariant 4 (`L0_SWIOTLB`-only shared RMP / TDX shared-GPA bit across boot validation, SNP `register_ghcb_gpa` / `PSC` batch validation, TDX `MapGPA`, strict reclaim rejecting already-accepted claims, zeroize-gated quarantine/release, and `check_pte_shared_bit_policy`). Includes positive and negative witnesses covering `release` with `zeroize_ok == false`, sharing a quarantined range, and a `GPAW=48` range ending above bit 47. Zero `assume`/`admit`/`external_body`/`axiom`, zero Z3 warnings/trigger notes, default rlimit.
+- Kani harnesses (`crates/cvm-hv/src/tee_kani.rs`, registered in `scripts/run-kani.sh`; `crates/cvm-hv/Cargo.toml` adds only `check-cfg = ['cfg(kani)']`, zero `Cargo.lock` changes): real-function harnesses with `kani::cover!` reachability checks and `Err`-branch completeness covering SEV-SNP `#VC`/GHCB decoders & handlers (`handle_vc_cpuid`, `handle_vc_ioio`, `handle_vc_msr`, `handle_vc_exception` pre-map guards, `check_register_ghcb_response`, `check_psc_msr_response`, `check_psc_batch_response`, exact `is_allowed_cpuid_leaf`, symbolic partition-overlap rejection), shared `validate_advance_rip`, TDX `#VE`/`TDCALL`/`MapGPA`/PTE/PT-scan bounds, `MMU_WORK_BUDGET` (`<= 64`) staging bounds, and `BounceArena` arithmetic helpers (`bounce_extent_frames_needed`/`bounce_extent_byte_bounds` — no `BounceArena` struct/bitmap/TOCTOU unwinding).
+- `scripts/run-kani.sh` fails CI if any `kani::cover!` property reports `UNSATISFIABLE` or `UNDETERMINED`.
 
 ## HV46
 

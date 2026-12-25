@@ -8,6 +8,7 @@ source "${SCRIPT_DIR}/verify-versions.env"
 
 KANI_PACKAGES=(
     "hv-abi"
+    "cvm-hv"
     "virtio-guest"
     "ostd-hv"
     "partition0-io"
@@ -30,5 +31,23 @@ printf '%s\n' "${version_output}"
 
 for pkg in "${KANI_PACKAGES[@]}"; do
     echo "Running Kani proofs for package '${pkg}'..."
-    (cd "${REPO_ROOT}" && cargo kani -p "${pkg}")
+    log_file="$(mktemp)"
+    trap 'rm -f "${log_file}"' EXIT
+    (cd "${REPO_ROOT}" && cargo kani -p "${pkg}") 2>&1 | tee "${log_file}"
+    python3 - "${pkg}" "${log_file}" <<'PY'
+import re, sys
+pkg, path = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8", errors="replace").read()
+bad = []
+for m in re.finditer(r"\*\*\s+([0-9]+)\s+of\s+([0-9]+)\s+cover properties satisfied", text):
+    got, total = int(m.group(1)), int(m.group(2))
+    if got != total:
+        bad.append(m.group(0))
+if bad:
+    for line in bad:
+        print(f"error: unsatisfied kani::cover! in '{pkg}': {line}", file=sys.stderr)
+    sys.exit(1)
+PY
+    rm -f "${log_file}"
+    trap - EXIT
 done

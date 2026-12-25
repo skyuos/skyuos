@@ -612,10 +612,14 @@ pub fn is_range_disjoint_from_private_regions(map: &StaticPartitionMap, range: H
         return false;
     }
     let limit = map.partition_count.min(map.partitions.len());
-    for part in map.partitions[..limit].iter().flatten() {
-        if range.overlaps(&part.hpa) {
-            return false;
+    let mut i = 0usize;
+    while i < limit {
+        if let Some(ref part) = map.partitions[i] {
+            if range.overlaps(&part.hpa) {
+                return false;
+            }
         }
+        i += 1;
     }
     true
 }
@@ -647,6 +651,52 @@ pub fn verify_swiotlb_disjoint(map: &StaticPartitionMap) -> Result<HpaRange, Bou
         return Err(BounceIoError::SwiotlbOverlap);
     }
     Ok(map.swiotlb)
+}
+
+/// Computes the page-aligned frame count required for `byte_len`, rejecting
+/// zero, overflow, and requests exceeding `total_frames`.
+pub(crate) const fn bounce_extent_frames_needed(
+    byte_len: usize,
+    total_frames: usize,
+) -> Result<usize, BounceIoError> {
+    if byte_len == 0 {
+        return Err(BounceIoError::InvalidAllocationLength { len: 0 });
+    }
+    let frame_size = SWIOTLB_FRAME_SIZE as usize;
+    let Some(rounded) = byte_len.checked_add(frame_size - 1) else {
+        return Err(BounceIoError::InvalidAllocationLength { len: byte_len });
+    };
+    let frames_needed = rounded / frame_size;
+    if frames_needed == 0 || frames_needed > total_frames {
+        return Err(BounceIoError::InvalidAllocationLength { len: byte_len });
+    }
+    Ok(frames_needed)
+}
+
+/// Computes `(offset, reserved_bytes, hpa)` for an extent inside `swiotlb`,
+/// failing closed on integer overflow or out-of-SWIOTLB bounds.
+pub(crate) const fn bounce_extent_byte_bounds(
+    swiotlb: HpaRange,
+    start_frame: usize,
+    frames_needed: usize,
+) -> Result<(usize, usize, u64), BounceIoError> {
+    let frame_size = SWIOTLB_FRAME_SIZE as usize;
+    let Some(offset) = start_frame.checked_mul(frame_size) else {
+        return Err(BounceIoError::InvalidRange);
+    };
+    let Some(reserved_bytes) = frames_needed.checked_mul(frame_size) else {
+        return Err(BounceIoError::InvalidRange);
+    };
+    let Some(hpa) = swiotlb.base.checked_add(offset as u64) else {
+        return Err(BounceIoError::InvalidRange);
+    };
+    if !is_hpa_range_in_swiotlb(swiotlb, hpa, reserved_bytes as u64) {
+        return Err(BounceIoError::AddressOutsideSwiotlb {
+            addr: hpa,
+            len: reserved_bytes as u64,
+        });
+    }
+    Ok((offset, reserved_bytes, hpa))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -828,17 +878,7 @@ impl BounceArena {
         byte_len: usize,
         mem: &mut B,
     ) -> Result<BounceExtent, BounceIoError> {
-        if byte_len == 0 {
-            return Err(BounceIoError::InvalidAllocationLength { len: 0 });
-        }
-        let frame_size = SWIOTLB_FRAME_SIZE as usize;
-        let frames_needed = byte_len
-            .checked_add(frame_size - 1)
-            .map(|v| v / frame_size)
-            .ok_or(BounceIoError::InvalidAllocationLength { len: byte_len })?;
-        if frames_needed == 0 || frames_needed > self.total_frames {
-            return Err(BounceIoError::InvalidAllocationLength { len: byte_len });
-        }
+        let frames_needed = bounce_extent_frames_needed(byte_len, self.total_frames)?;
         let slot_idx = self
             .extents
             .iter()
@@ -848,21 +888,8 @@ impl BounceArena {
         let start_frame = self
             .find_contiguous_free(frames_needed)
             .ok_or(BounceIoError::OutOfBounceSpace)?;
-        let offset = start_frame * frame_size;
-        let reserved_bytes = frames_needed * frame_size;
-
-        // Compute and verify HPA bounds strictly BEFORE mutating bitmap or zeroizing.
-        let hpa = self
-            .swiotlb
-            .base
-            .checked_add(offset as u64)
-            .ok_or(BounceIoError::InvalidRange)?;
-        if !self.is_swiotlb_range(hpa, reserved_bytes as u64) {
-            return Err(BounceIoError::AddressOutsideSwiotlb {
-                addr: hpa,
-                len: reserved_bytes as u64,
-            });
-        }
+        let (offset, reserved_bytes, hpa) =
+            bounce_extent_byte_bounds(self.swiotlb, start_frame, frames_needed)?;
 
         // Zeroize before handing out so stale boot RAM never leaks to L0.
         mem.zero_swiotlb(offset, reserved_bytes)?;
