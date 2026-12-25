@@ -1466,4 +1466,50 @@ mod tests {
             assert_eq!(P0Call::from_raw_regs(regs), Ok(call));
         }
     }
+
+    #[test]
+    fn p0_boot_info_layout_and_validation() {
+        assert_eq!(size_of::<P0BootInfo>(), 104);
+        assert_eq!(align_of::<P0BootInfo>(), 8);
+        assert_eq!(offset_of!(P0BootInfo, magic), 0);
+        assert_eq!(offset_of!(P0BootInfo, version), 8);
+        assert_eq!(offset_of!(P0BootInfo, worker_id), 12);
+        assert_eq!(offset_of!(P0BootInfo, agent_count), 14);
+        assert_eq!(offset_of!(P0BootInfo, shared_state_gpa), 16);
+        assert_eq!(offset_of!(P0BootInfo, staging_base_gpa), 24);
+        assert_eq!(offset_of!(P0BootInfo, staging_len), 32);
+        assert_eq!(offset_of!(P0BootInfo, agent1_arena_va), 40);
+        assert_eq!(offset_of!(P0BootInfo, agent1_arena_len), 48);
+        assert_eq!(offset_of!(P0BootInfo, blk_capacity_sectors), 56);
+        assert_eq!(offset_of!(P0BootInfo, blk_volume_id), 64);
+        assert_eq!(offset_of!(P0BootInfo, fixture_dek), 72);
+
+        let valid = P0BootInfo {
+            magic: P0_BOOT_INFO_MAGIC,
+            version: P0_BOOT_INFO_VERSION,
+            worker_id: 0,
+            agent_count: 1,
+            shared_state_gpa: 0x0118_1000,
+            staging_base_gpa: 0x0100_0000,
+            staging_len: 0x0010_0000,
+            agent1_arena_va: 0x0200_0000,
+            agent1_arena_len: 0x0100_0000,
+            blk_capacity_sectors: 32768,
+            blk_volume_id: 1,
+            fixture_dek: [0; 32],
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        assert_eq!(P0BootInfo::zeroed().validate(), Err(HvStatus::Einval));
+        let mut bad = valid;
+        bad.version = P0_BOOT_INFO_VERSION + 1;
+        assert_eq!(bad.validate(), Err(HvStatus::Einval));
+        let mut overflow = valid;
+        overflow.staging_base_gpa = u64::MAX - 8;
+        overflow.staging_len = 16;
+        assert_eq!(overflow.validate(), Err(HvStatus::Einval));
+        let mut zero_vol = valid;
+        zero_vol.blk_volume_id = 0;
+        assert_eq!(zero_vol.validate(), Err(HvStatus::Einval));
+    }
 }

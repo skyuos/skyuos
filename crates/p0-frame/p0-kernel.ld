@@ -8,8 +8,9 @@
  *     data   : PF_R | PF_W (6)
  * - Every `PT_LOAD` segment is 4 KiB page-aligned in both VA and file offset
  *   (`(p_vaddr ^ p_offset) & 0xFFF == 0`), pairwise non-overlapping, canonical.
- * - Starts at `0x0020_0000` (2 MiB) so `[0, 2 MiB)` remains clear for
- *   `P0BootInfo` (`0x1000`) and `VcpuSharedState` (`0x2000`).
+ * - Starts at `0x0020_0000` (2 MiB). `P0BootInfo` (`0x0118_0000`) and
+ *   `VcpuSharedState` (`0x0118_1000`) sit in the 2 MiB `RW-` tail above the
+ *   512 KiB stack (`0x0110_0000..0x0118_0000`).
  * - `__rodata_end` marks the `p0_rodata_end` boundary passed to `cvm-hv` so
  *   all `.data`/`.bss`, bounce staging (`0x0100_0000`), and stack (`0x0110_0000`)
  *   reside strictly at `>= p0_rodata_end`.

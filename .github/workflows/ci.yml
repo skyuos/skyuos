@@ -43,12 +43,15 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p snapfs-tools --features fixture --all-targets -- -D warnings
 
       - name: Run tests
         run: |
           cargo test --workspace
           cargo test -p ostd-hv --features test-util
+          cargo test --locked -p snapfs-tools --features fixture
 
       - name: Check unsafe boundary
         run: python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py

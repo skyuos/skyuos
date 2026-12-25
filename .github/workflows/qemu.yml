@@ -9,7 +9,7 @@ on:
 jobs:
   qemu-hv-boot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +35,11 @@ jobs:
       - name: IT02 first boot under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-it02.sh
 
-      - name: Clippy IT02 p0-kernel bare-metal target
+      - name: Clippy IT02 bare-metal targets
         run: |
           RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft"' \
             cargo clippy --locked -p p0-frame --features p0-kernel,test-console --target x86_64-unknown-none -- -D warnings
+          IT02_P0_ELF="${PWD}/target/x86_64-unknown-none/debug/p0-kernel" \
+            IT02_AGENT_ELF="${PWD}/target/x86_64-unknown-none/debug/agent-kernel" \
+            IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e" \
+            cargo clippy --locked -p cvm-hv --features it02-first-boot --target x86_64-unknown-none -- -D warnings

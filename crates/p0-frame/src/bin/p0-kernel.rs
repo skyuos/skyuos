@@ -220,6 +220,35 @@ mod p0_entry {
     fn emit_p0_msg(_frame: &mut BareMetalP0Frame<'_>, _msg: &[u8]) {}
 
     #[cfg(feature = "test-console")]
+    fn emit_p0_fmt(frame: &mut BareMetalP0Frame<'_>, args: core::fmt::Arguments<'_>) {
+        use core::fmt::Write;
+        struct FixedBuf {
+            buf: [u8; 256],
+            len: usize,
+        }
+        impl Write for FixedBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+        let mut out = FixedBuf {
+            buf: [0u8; 256],
+            len: 0,
+        };
+        let _ = out.write_fmt(args);
+        if out.len > 0 {
+            let _ = frame.console_write(1, &out.buf[..out.len]);
+        }
+    }
+
+    #[cfg(not(feature = "test-console"))]
+    fn emit_p0_fmt(_frame: &mut BareMetalP0Frame<'_>, _args: core::fmt::Arguments<'_>) {}
+
+    #[cfg(feature = "test-console")]
     fn format_exit_line(code: i32, out: &mut [u8; 64]) -> usize {
         const PREFIX: &[u8] = b"p0-kernel: agent 1 exited with status ";
         let mut pos = PREFIX.len();
@@ -302,7 +331,13 @@ mod p0_entry {
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
         // Configure IO07 VolumeCrypto<FixedKeyTestProvider> from P0BootInfo.
+        // Non-`test-console` builds MUST receive volume DEKs via KMS attestation (`IT07`/`IT08`).
+        #[cfg(not(feature = "test-console"))]
+        compile_error!(
+            "p0-kernel without `test-console` requires KMS DEK release (wired in IT07/IT08); fixture_dek is test-only"
+        );
         let mut key_table = FixedKeyTestProvider::empty();
+        #[cfg(feature = "test-console")]
         if key_table
             .insert_volume(info.blk_volume_id, info.fixture_dek)
             .is_err()
@@ -342,10 +377,24 @@ mod p0_entry {
 
         let mut reported_exit = false;
         loop {
-            if let Err(_err) = harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends) {
-                emit_p0_msg(&mut frame, b"p0-kernel: harvest_sweep error\n");
+            if let Err(err) = harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends) {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: harvest_sweep error: {err}\n"),
+                );
+                halt_with_frame(&mut frame);
             }
-            let _ = drainer.drain_all(&mut frame);
+            let summary = drainer.drain_all(&mut frame);
+            if summary.errors > 0 {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!(
+                        "p0-kernel: console drain failed (errors={}, corrupt={})\n",
+                        summary.errors, summary.corrupt_cursors_reset
+                    ),
+                );
+                halt_with_frame(&mut frame);
+            }
 
             if !reported_exit {
                 let exit_status = frame
@@ -355,8 +404,18 @@ mod p0_entry {
                 if let Some(code) = exit_status {
                     // Drain any trailing bytes published before exit_status_valid = 1.
                     for _ in 0..16 {
-                        let summary = drainer.drain_all(&mut frame);
-                        if summary.bytes_drained == 0 {
+                        let tail = drainer.drain_all(&mut frame);
+                        if tail.errors > 0 {
+                            emit_p0_fmt(
+                                &mut frame,
+                                format_args!(
+                                    "p0-kernel: trailing console drain failed (errors={})\n",
+                                    tail.errors
+                                ),
+                            );
+                            halt_with_frame(&mut frame);
+                        }
+                        if tail.bytes_drained == 0 {
                             break;
                         }
                     }

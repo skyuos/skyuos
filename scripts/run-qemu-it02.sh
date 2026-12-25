@@ -166,7 +166,11 @@ if [[ "${QEMU_EXIT}" -ne "${EXPECTED_EXIT}" ]]; then
   exit 1
 fi
 
-for needle in "${EXPECTED_MARKER}" "${EXPECTED_EXIT_LINE}" "${EXPECTED_BANNER}"; do
+if ! tr -d '\r' < "${OUT_FILE}" | grep -qE 'exited with status 42$'; then
+  echo "error: COM1 output missing anchored exit status line: ${EXPECTED_EXIT_LINE}" >&2
+  exit 1
+fi
+for needle in "${EXPECTED_MARKER}" "${EXPECTED_BANNER}"; do
   if ! grep -qF "${needle}" "${OUT_FILE}"; then
     echo "error: COM1 output missing expected text: ${needle}" >&2
     exit 1

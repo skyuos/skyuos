@@ -716,7 +716,7 @@ impl It02SerialConsoleSink {
 
     fn push_and_scan(&mut self, bytes: &[u8]) {
         const MARKER: &[u8] = b"IT02_FIRST_BOOT_MARKER";
-        const EXIT42: &[u8] = b"exited with status 42";
+        const EXIT42: &[u8] = b"exited with status 42\n";
         for &b in bytes {
             if self.tail_len < self.tail.len() {
                 self.tail[self.tail_len] = b;
@@ -1111,7 +1111,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
 
         // SAFETY: core 0 runs on `hv_cr3_0` with IF=0 and HV04/HV06/HV07/HV14 installed.
         let exit = unsafe {
-            execute_user_asid_via_trampoline(root, gprs, segs, *xsave, *out_xsave, &xsave_cfg)
+            execute_user_asid_via_trampoline(root, gprs, segs, xsave, out_xsave, &xsave_cfg)
         }
         .expect("IT02: execute_user_asid_via_trampoline failed");
         core::mem::swap(xsave, out_xsave);
