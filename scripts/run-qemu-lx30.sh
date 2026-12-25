@@ -31,7 +31,8 @@ EXPECTED_CASES=(
   misc_clock_getrandom
   misc_pseudofs
 )
-EXPECTED_SUMMARY="LX30_LTP_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} PASS"
+EXPECTED_SUITE_OK="LX30_SUITE_OK"
+EXPECTED_SUMMARY="LX30_LTP_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS"
 
 # Fixed public test-only DEK matching snapfs-tools::fixture::IT02_FIXTURE_DEK.
 IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
@@ -77,37 +78,54 @@ PY
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# 1. Compile static freestanding x86-64 C LTP-subset /init and /bin/echo_exit helper.
-echo "==> Compiling LX30 LTP subset C binaries"
+# 1. Compile static freestanding x86-64 C LTP-derived suite and /bin/echo_exit helper.
+echo "==> Compiling LX30 LTP-derived C binaries"
 CC="${CC:-gcc}"
 "${CC}" --version | head -n 1
 CFLAGS=(
   -march=x86-64 -mtune=generic
-  -static -nostdlib -ffreestanding -fno-pic -fno-pie -no-pie
+  -static -nostdlib -ffreestanding -fno-pic -fno-pie
   -fno-stack-protector -fno-asynchronous-unwind-tables -fcf-protection=none
-  -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-tree-loop-distribute-patterns
+  -mno-red-zone -mno-mmx -mno-sse -mno-sse2
   -O2 -Wall -Wextra -Werror
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
+# Only pass GCC's loop-distribution flag when supported so CC=clang also works.
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+  CFLAGS+=(-fno-tree-loop-distribute-patterns)
+fi
+# Clang rejects -no-pie as unused with -static + -Werror.
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+  CFLAGS+=(-no-pie)
+fi
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/echo_exit.c" -o "${WORK_DIR}/echo_exit"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/ltp_subset.c" -o "${WORK_DIR}/init"
 
 for bin in "${WORK_DIR}/init" "${WORK_DIR}/echo_exit"; do
-  echo "==> ELF layout for $(basename "${bin}")"
+  name="$(basename "${bin}")"
+  phdrs_file="${WORK_DIR}/${name}.phdrs"
+  relocs_file="${WORK_DIR}/${name}.relocs"
+  disasm_file="${WORK_DIR}/${name}.disasm"
+  echo "==> ELF layout for ${name}"
   readelf -h -l "${bin}"
-  if readelf -l "${bin}" | grep -qE 'INTERP|RWE'; then
+  # Write tool outputs to files before grepping so `grep -q` cannot trigger SIGPIPE
+  # under `set -o pipefail`.
+  readelf -l "${bin}" > "${phdrs_file}"
+  readelf -r "${bin}" > "${relocs_file}"
+  objdump -d "${bin}" > "${disasm_file}"
+  if grep -qE 'INTERP|RWE' "${phdrs_file}"; then
     echo "error: forbidden INTERP or RWE segment in ${bin}" >&2
     exit 1
   fi
-  if ! readelf -r "${bin}" | grep -qF 'There are no relocations in this file.'; then
+  if ! grep -qF 'There are no relocations in this file.' "${relocs_file}"; then
     echo "error: unexpected relocations in ${bin}" >&2
-    readelf -r "${bin}" >&2
+    cat "${relocs_file}" >&2
     exit 1
   fi
-  if objdump -d "${bin}" | grep -qE 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu'; then
+  if grep -qE 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' "${disasm_file}"; then
     echo "error: unexpected SSE/AVX/CET instruction in ${bin}" >&2
-    objdump -d "${bin}" | grep -E 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' | head -n 20 >&2
+    grep -E 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' "${disasm_file}" | head -n 20 >&2
     exit 1
   fi
 done
@@ -166,7 +184,7 @@ for f in "${IT02_P0_ELF}" "${IT02_AGENT_ELF}"; do
   fi
 done
 
-# 5. Build `cvm-hv` with `it02-first-boot` (reused directly with zero cvm-hv edits).
+# 5. Build `cvm-hv` with `it02-first-boot` (with RFLAGS.RF exit-capture fix in run_user.rs).
 echo "==> Building cvm-hv with it02-first-boot (${PROFILE}, x86_64-unknown-none)"
 cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
@@ -199,7 +217,7 @@ fi
 
 OUT_FILE="${WORK_DIR}/qemu-com1.log"
 set +e
-timeout 120 qemu-system-x86_64 \
+timeout 240 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
@@ -218,8 +236,21 @@ echo "--- QEMU COM1 output (exit=${QEMU_EXIT}) ---"
 cat "${OUT_FILE}"
 echo "--- end QEMU COM1 output ---"
 
+CLEAN_OUT="${WORK_DIR}/qemu-com1-clean.log"
+tr -d '\r' < "${OUT_FILE}" > "${CLEAN_OUT}"
+
+# Check test failures and agent exit status BEFORE reporting a generic timeout.
+if grep -qF ': TFAIL' "${CLEAN_OUT}"; then
+  echo "error: one or more LX30_CASE entries reported TFAIL" >&2
+  exit 1
+fi
+
 if [[ "${QEMU_EXIT}" -eq 124 ]]; then
-  echo "error: QEMU timed out after 120s" >&2
+  if grep -qE 'exited with status [0-9]+' "${CLEAN_OUT}"; then
+    echo "error: agent exited before completing suite (QEMU subsequently timed out at 240s)" >&2
+  else
+    echo "error: QEMU timed out after 240s" >&2
+  fi
   exit 1
 fi
 
@@ -228,16 +259,8 @@ if [[ "${QEMU_EXIT}" -ne "${EXPECTED_EXIT}" ]]; then
   exit 1
 fi
 
-CLEAN_OUT="${WORK_DIR}/qemu-com1-clean.log"
-tr -d '\r' < "${OUT_FILE}" > "${CLEAN_OUT}"
-
-if grep -qF ': FAIL' "${CLEAN_OUT}"; then
-  echo "error: one or more LTP_CASE entries failed" >&2
-  exit 1
-fi
-
 for case_name in "${EXPECTED_CASES[@]}"; do
-  expected_line="LTP_CASE ${case_name}: PASS"
+  expected_line="LX30_CASE ${case_name}: TPASS"
   if ! grep -qxF "${expected_line}" "${CLEAN_OUT}"; then
     echo "error: COM1 output missing expected line: ${expected_line}" >&2
     exit 1
@@ -254,11 +277,11 @@ if ! grep -qE 'exited with status 42$' "${CLEAN_OUT}"; then
   exit 1
 fi
 
-for needle in "${EXPECTED_MARKER}" "${EXPECTED_BANNER}"; do
+for needle in "${EXPECTED_SUITE_OK}" "${EXPECTED_MARKER}" "${EXPECTED_BANNER}"; do
   if ! grep -qF "${needle}" "${CLEAN_OUT}"; then
     echo "error: COM1 output missing expected text: ${needle}" >&2
     exit 1
   fi
 done
 
-echo "LX30-ltp-subset passed (${PROFILE}, ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} cases, exit=${QEMU_EXIT})."
+echo "LX30-ltp-subset passed (${PROFILE}, ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS, exit=${QEMU_EXIT})."

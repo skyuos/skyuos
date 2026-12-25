@@ -632,9 +632,15 @@ pub fn run_user_asid<B: UserRunBackend>(
     // Copy-on-success: write back updated UserRegs (and XSAVE) only after the
     // exit has been validated as deliverable.
     // x86-64 hardware (and QEMU >= 9 TCG) sets RFLAGS.RF (bit 16) in the saved
-    // interrupt frame on fault-class exceptions (e.g., #PF). Clear RF on exit
-    // capture so resuming the returned UserRegs passes validate_user_regs_frame
-    // (§3.3) without relaxing entry validation of TF/IOPL/NT/RF/AC.
+    // interrupt frame on fault-class exceptions (e.g., #PF) and on interrupts
+    // delivered during `rep` string instructions. Clear RF on exit capture so
+    // resuming the returned UserRegs passes validate_user_regs_frame (§3.3)
+    // without relaxing entry validation. This is inert because SkyuOS does not
+    // expose guest debug registers (DR0–DR3/DR7); if guest hardware breakpoints
+    // were ever exposed, clearing RF here would risk double-firing an
+    // instruction breakpoint on resume. Policy: only hardware-pushed RF is
+    // cleared on exit; TF/AC (e.g., set via CPL3 `popf`), IOPL, NT, and IF=0
+    // remain strictly enforced and rejected on direct entry.
     let mut exit_gprs = exit_gprs;
     exit_gprs.rflags &= !crate::syscall::RFLAGS_RF;
     let exit_regs = exit_gprs.to_user_regs(exit_segments.fs_base, exit_segments.gs_base);
@@ -2243,8 +2249,9 @@ mod tests {
         );
         assert!(rf_backend.entered_user_roots.is_empty());
 
-        // Both PageFault and Exception exits clear RF on write-back while preserving
-        // all other user flags, and resuming with the written-back UserRegs succeeds.
+        // All exit trap variants (PageFault, Exception, PendingEvent, Syscall)
+        // clear RF on write-back while preserving all other user flags, and
+        // resuming with the written-back UserRegs succeeds.
         for trap in [
             {
                 let mut gprs = SavedGprs::from_user_regs(&entry_regs);
@@ -2276,6 +2283,24 @@ mod tests {
                         saved_cr3: user_root.cr3_value(),
                         from_user: 1,
                     },
+                }
+            },
+            {
+                let mut gprs = SavedGprs::from_user_regs(&entry_regs);
+                gprs.rflags = fault_rflags;
+                UserExitTrap::PendingEvent {
+                    gprs,
+                    segments: SegmentBases::from_user_regs(&entry_regs),
+                    xsave,
+                }
+            },
+            {
+                let mut gprs = SavedGprs::from_user_regs(&entry_regs);
+                gprs.rflags = fault_rflags;
+                UserExitTrap::Syscall {
+                    gprs,
+                    segments: SegmentBases::from_user_regs(&entry_regs),
+                    xsave,
                 }
             },
         ] {

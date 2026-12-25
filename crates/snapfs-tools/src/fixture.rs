@@ -365,6 +365,46 @@ fn commit_fixture_file(
     }
 }
 
+fn validate_custom_init_elf(elf: &[u8]) -> Result<(), ToolsError> {
+    if elf.len() < 64 {
+        return Err(ToolsError::Cli(format!(
+            "custom /init ELF too small: {} bytes (minimum 64)",
+            elf.len()
+        )));
+    }
+    if &elf[0..4] != b"\x7fELF" {
+        return Err(ToolsError::Cli(
+            "custom /init is not an ELF binary (bad magic)".to_string(),
+        ));
+    }
+    if elf[4] != 2 || elf[5] != 1 || elf[6] != 1 {
+        return Err(ToolsError::Cli(
+            "custom /init must be ELF64 little-endian EV_CURRENT".to_string(),
+        ));
+    }
+    let e_type = u16::from_le_bytes([elf[16], elf[17]]);
+    let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
+    let e_ehsize = u16::from_le_bytes([elf[52], elf[53]]);
+    let e_phentsize = u16::from_le_bytes([elf[54], elf[55]]);
+    let e_phnum = u16::from_le_bytes([elf[56], elf[57]]);
+    if e_type != 2 && e_type != 3 {
+        return Err(ToolsError::Cli(format!(
+            "custom /init must be ET_EXEC or ET_DYN (got e_type={e_type})"
+        )));
+    }
+    if e_machine != 62 {
+        return Err(ToolsError::Cli(format!(
+            "custom /init must be EM_X86_64 (62), got {e_machine}"
+        )));
+    }
+    if e_ehsize != 64 || e_phentsize != 56 || e_phnum == 0 {
+        return Err(ToolsError::Cli(
+            "custom /init has invalid ELF64 header/phdr dimensions".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_guest_extra_path(guest_path: &str) -> Result<PathBuf, ToolsError> {
     let trimmed = guest_path.strip_prefix('/').unwrap_or(guest_path);
     if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.contains('\0') {
@@ -436,11 +476,7 @@ pub fn build_encrypted_fixture_image(
     let generated_init;
     let init_bytes: &[u8] = match options.custom_init_elf.as_deref() {
         Some(custom) => {
-            if custom.is_empty() {
-                return Err(ToolsError::Cli(
-                    "custom /init ELF must not be empty".to_string(),
-                ));
-            }
+            validate_custom_init_elf(custom)?;
             custom
         }
         None => {
@@ -451,8 +487,15 @@ pub fn build_encrypted_fixture_image(
     let init_path = tmp_dir.join("init");
     write_fixture_file(&init_path, init_bytes, 0o755)?;
 
+    let mut seen_extra = std::collections::BTreeSet::new();
     for extra in &options.extra_files {
         let rel = validate_guest_extra_path(&extra.guest_path)?;
+        if !seen_extra.insert(rel.clone()) {
+            return Err(ToolsError::Cli(format!(
+                "duplicate extra fixture guest path: '{}'",
+                extra.guest_path
+            )));
+        }
         let dst = tmp_dir.join(rel);
         write_fixture_file(&dst, &extra.contents, extra.mode)?;
     }
@@ -717,5 +760,47 @@ mod tests {
                 "expected invalid guest path rejection for '{bad}'"
             );
         }
+
+        // Duplicate normalized extra-file paths must be rejected.
+        let dup_opts = FixtureOptions {
+            custom_init_elf: Some(custom_init.clone()),
+            extra_files: vec![
+                ExtraFixtureFile {
+                    guest_path: "/bin/echo_exit".to_string(),
+                    contents: helper.clone(),
+                    mode: 0o755,
+                },
+                ExtraFixtureFile {
+                    guest_path: "bin/echo_exit".to_string(),
+                    contents: helper.clone(),
+                    mode: 0o755,
+                },
+            ],
+            force: true,
+            ..FixtureOptions::default()
+        };
+        assert!(build_encrypted_fixture_image(&dir.join("dup.img"), &dup_opts).is_err());
+
+        // /init collision in extra_files must be rejected.
+        let init_col_opts = FixtureOptions {
+            extra_files: vec![ExtraFixtureFile {
+                guest_path: "/init".to_string(),
+                contents: helper,
+                mode: 0o755,
+            }],
+            force: true,
+            ..FixtureOptions::default()
+        };
+        assert!(build_encrypted_fixture_image(&dir.join("initcol.img"), &init_col_opts).is_err());
+
+        // Invalid custom_init_elf binaries (empty, non-ELF, wrong machine, wrong class) must fail.
+        assert!(validate_custom_init_elf(&[]).is_err());
+        assert!(validate_custom_init_elf(b"not-an-elf-at-all").is_err());
+        let mut wrong_arch = custom_init.clone();
+        wrong_arch[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        assert!(validate_custom_init_elf(&wrong_arch).is_err());
+        let mut wrong_class = custom_init;
+        wrong_class[4] = 1; // ELFCLASS32
+        assert!(validate_custom_init_elf(&wrong_class).is_err());
     }
 }
