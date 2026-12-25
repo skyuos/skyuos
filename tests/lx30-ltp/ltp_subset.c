@@ -1,0 +1,1604 @@
+/*
+ * LX30-ltp-subset: freestanding static x86-64 LTP syscall conformance subset for SkyuOS.
+ *
+ * Compiled with:
+ *   gcc -static -nostdlib -fno-stack-protector -ffreestanding -fno-pie -no-pie \
+ *       -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack -Wl,-z,separate-code \
+ *       -Wl,-z,max-page-size=4096 -Wl,--build-id=none
+ *
+ * Prints `LTP_CASE <name>: PASS` (or `FAIL (<detail>)`) for every case, prints
+ * `LX30_LTP_SUMMARY: <passed>/<total> PASS`, and ONLY when 100% pass prints
+ * `IT02_FIRST_BOOT_MARKER\n` and calls `exit_group(42)` (otherwise `exit_group(1)`).
+ */
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long u64;
+typedef long i64;
+typedef int i32;
+typedef u64 size_t;
+typedef i64 ssize_t;
+
+#define NULL ((void *)0)
+
+/* ---- Linux x86-64 syscall numbers ---- */
+#define SYS_READ           0
+#define SYS_WRITE          1
+#define SYS_CLOSE          3
+#define SYS_FSTAT          5
+#define SYS_LSEEK          8
+#define SYS_MMAP           9
+#define SYS_MPROTECT       10
+#define SYS_MUNMAP         11
+#define SYS_BRK            12
+#define SYS_RT_SIGACTION   13
+#define SYS_RT_SIGPROCMASK 14
+#define SYS_RT_SIGRETURN   15
+#define SYS_PREAD64        17
+#define SYS_PWRITE64       18
+#define SYS_READV          19
+#define SYS_WRITEV         20
+#define SYS_DUP            32
+#define SYS_DUP2           33
+#define SYS_GETPID         39
+#define SYS_FORK           57
+#define SYS_EXECVE         59
+#define SYS_EXIT           60
+#define SYS_WAIT4          61
+#define SYS_KILL           62
+#define SYS_UNAME          63
+#define SYS_FCNTL          72
+#define SYS_FSYNC          74
+#define SYS_FDATASYNC      75
+#define SYS_TRUNCATE       76
+#define SYS_FTRUNCATE      77
+#define SYS_RMDIR          84
+#define SYS_UMASK          95
+#define SYS_SYSINFO        99
+#define SYS_GETUID         102
+#define SYS_GETGID         104
+#define SYS_GETEUID        107
+#define SYS_GETEGID        108
+#define SYS_GETPPID        110
+#define SYS_SETSID         112
+#define SYS_GETTID         186
+#define SYS_FUTEX          202
+#define SYS_GETDENTS64     217
+#define SYS_CLOCK_GETTIME  228
+#define SYS_EXIT_GROUP     231
+#define SYS_EPOLL_WAIT     232
+#define SYS_EPOLL_CTL      233
+#define SYS_TGKILL         234
+#define SYS_OPENAT         257
+#define SYS_MKDIRAT        258
+#define SYS_UNLINKAT       263
+#define SYS_EPOLL_PWAIT    281
+#define SYS_EVENTFD2       290
+#define SYS_EPOLL_CREATE1  291
+#define SYS_DUP3           292
+#define SYS_PIPE2          293
+#define SYS_PRLIMIT64      302
+#define SYS_RENAMEAT2      316
+#define SYS_GETRANDOM      318
+#define SYS_STATX          332
+#define SYS_CLONE3         435
+
+/* ---- Linux errnos ---- */
+#define EPERM   1
+#define ENOENT  2
+#define EBADF   9
+#define ECHILD  10
+#define EAGAIN  11
+#define EFAULT  14
+#define EEXIST  17
+#define ENOTDIR 20
+#define EISDIR  21
+#define EINVAL  22
+
+/* ---- Open / fcntl / seek flags ---- */
+#define AT_FDCWD     (-100)
+#define AT_REMOVEDIR 0x200
+
+#define O_RDONLY    0
+#define O_WRONLY    1
+#define O_RDWR      2
+#define O_CREAT     0100
+#define O_EXCL      0200
+#define O_TRUNC     01000
+#define O_APPEND    02000
+#define O_NONBLOCK  04000
+#define O_DIRECTORY 0200000
+#define O_CLOEXEC   02000000
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+#define F_GETFD         1
+#define F_SETFD         2
+#define F_GETFL         3
+#define F_SETFL         4
+#define F_DUPFD_CLOEXEC 1030
+#define FD_CLOEXEC      1
+
+/* ---- Memory flags ---- */
+#define PROT_NONE     0
+#define PROT_READ     1
+#define PROT_WRITE    2
+#define MAP_PRIVATE   0x02
+#define MAP_ANONYMOUS 0x20
+
+/* ---- eventfd / epoll flags ---- */
+#define EFD_SEMAPHORE 1
+#define EFD_NONBLOCK  O_NONBLOCK
+#define EFD_CLOEXEC   O_CLOEXEC
+
+#define EPOLL_CLOEXEC 02000000
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#define EPOLLIN       0x001u
+#define EPOLLOUT      0x004u
+#define EPOLLERR      0x008u
+#define EPOLLHUP      0x010u
+
+/* ---- Process / clone3 / futex / signals ---- */
+#define WNOHANG 1
+#define WIFEXITED(s)   (((s) & 0x7f) == 0)
+#define WEXITSTATUS(s) (((s) >> 8) & 0xff)
+#define WTERMSIG(s)    ((s) & 0x7f)
+#define WIFSIGNALED(s) ((((s) & 0x7f) != 0) && (((s) & 0x7f) != 0x7f))
+
+#define CLONE_VM             0x00000100ULL
+#define CLONE_FILES          0x00000400ULL
+#define CLONE_SIGHAND        0x00000800ULL
+#define CLONE_THREAD         0x00010000ULL
+#define CLONE_SETTLS         0x00080000ULL
+#define CLONE_CHILD_CLEARTID 0x00200000ULL
+#define CLONE_CHILD_SETTID   0x01000000ULL
+
+#define FUTEX_WAIT         0
+#define FUTEX_WAKE         1
+#define FUTEX_PRIVATE_FLAG 128
+
+#define SIGUSR1    10
+#define SIGSEGV    11
+#define SIGUSR2    12
+#define SIG_BLOCK  0
+#define SIG_UNBLOCK 1
+#define SA_SIGINFO  0x00000004UL
+#define SA_RESTORER 0x04000000UL
+
+#define CLOCK_REALTIME  0
+#define CLOCK_MONOTONIC 1
+#define RLIMIT_NOFILE   7
+#define STATX_BASIC_STATS 0x7ffu
+
+#define S_IFMT  0170000u
+#define S_IFREG 0100000u
+
+/* ---- ABI structs ---- */
+struct iovec {
+    void *iov_base;
+    size_t iov_len;
+};
+
+struct linux_stat {
+    u64 st_dev;
+    u64 st_ino;
+    u64 st_nlink;
+    u32 st_mode;
+    u32 st_uid;
+    u32 st_gid;
+    u32 __pad0;
+    u64 st_rdev;
+    i64 st_size;
+    i64 st_blksize;
+    i64 st_blocks;
+    i64 st_atime;
+    i64 st_atime_nsec;
+    i64 st_mtime;
+    i64 st_mtime_nsec;
+    i64 st_ctime;
+    i64 st_ctime_nsec;
+    i64 __unused[3];
+};
+
+struct statx_timestamp {
+    i64 tv_sec;
+    u32 tv_nsec;
+    i32 __reserved;
+};
+
+struct linux_statx {
+    u32 stx_mask;
+    u32 stx_blksize;
+    u64 stx_attributes;
+    u32 stx_nlink;
+    u32 stx_uid;
+    u32 stx_gid;
+    u16 stx_mode;
+    u16 __spare0[1];
+    u64 stx_ino;
+    u64 stx_size;
+    u64 stx_blocks;
+    u64 stx_attributes_mask;
+    struct statx_timestamp stx_atime;
+    struct statx_timestamp stx_btime;
+    struct statx_timestamp stx_ctime;
+    struct statx_timestamp stx_mtime;
+    u32 stx_rdev_major;
+    u32 stx_rdev_minor;
+    u32 stx_dev_major;
+    u32 stx_dev_minor;
+    u64 stx_mnt_id;
+    u32 stx_dio_mem_align;
+    u32 stx_dio_offset_align;
+    u64 __spare3[12];
+};
+
+struct linux_dirent64_hdr {
+    u64 d_ino;
+    i64 d_off;
+    u16 d_reclen;
+    u8 d_type;
+} __attribute__((packed));
+
+#define DIRENT64_NAME_OFF 19u
+_Static_assert(sizeof(struct linux_dirent64_hdr) == DIRENT64_NAME_OFF, "dirent64 header size");
+
+struct epoll_event {
+    u32 events;
+    u64 data;
+} __attribute__((packed));
+
+struct kernel_clone_args {
+    u64 flags;
+    u64 pidfd;
+    u64 child_tid;
+    u64 parent_tid;
+    u64 exit_signal;
+    u64 stack;
+    u64 stack_size;
+    u64 tls;
+    u64 set_tid;
+    u64 set_tid_size;
+    u64 cgroup;
+};
+
+struct kernel_sigaction {
+    u64 sa_handler;
+    u64 sa_flags;
+    u64 sa_restorer;
+    u64 sa_mask;
+};
+
+struct timespec {
+    i64 tv_sec;
+    i64 tv_nsec;
+};
+
+struct utsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char domainname[65];
+};
+
+struct rlimit64 {
+    u64 rlim_cur;
+    u64 rlim_max;
+};
+
+struct linux_sysinfo {
+    i64 uptime;
+    u64 loads[3];
+    u64 totalram;
+    u64 freeram;
+    u64 sharedram;
+    u64 bufferram;
+    u64 totalswap;
+    u64 freeswap;
+    u16 procs;
+    u16 pad;
+    u32 pad2;
+    u64 totalhigh;
+    u64 freehigh;
+    u32 mem_unit;
+    u8 _f[20 - 2 * sizeof(u64) - sizeof(u32)];
+};
+
+/* Compile-time ABI size assertions matching Linux x86-64 / crates/linux-abi. */
+_Static_assert(sizeof(struct linux_stat) == 144, "stat size");
+_Static_assert(sizeof(struct linux_statx) == 256, "statx size");
+_Static_assert(sizeof(struct epoll_event) == 12, "epoll_event size");
+_Static_assert(sizeof(struct kernel_clone_args) == 88, "clone_args size");
+_Static_assert(sizeof(struct kernel_sigaction) == 32, "kernel_sigaction size");
+_Static_assert(sizeof(struct utsname) == 390, "utsname size");
+_Static_assert(sizeof(struct rlimit64) == 16, "rlimit64 size");
+_Static_assert(sizeof(struct linux_sysinfo) == 112, "sysinfo size");
+
+/* ---- Raw syscall wrappers ---- */
+static inline long sc0(long nr) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc1(long nr, long a1) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a1) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc2(long nr, long a1, long a2) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a1), "S"(a2) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc3(long nr, long a1, long a2, long a3) {
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc4(long nr, long a1, long a2, long a3, long a4) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc5(long nr, long a1, long a2, long a3, long a4, long a5) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sc6(long nr, long a1, long a2, long a3, long a4, long a5, long a6) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    register long r9 __asm__("r9") = a6;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+/* ---- Minimal freestanding string/memory helpers ---- */
+static size_t c_strlen(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static int c_streq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static int c_memcmp(const void *a, const void *b, size_t n) {
+    const u8 *pa = (const u8 *)a;
+    const u8 *pb = (const u8 *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) {
+            return (int)pa[i] - (int)pb[i];
+        }
+    }
+    return 0;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    u8 *p = (u8 *)dst;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = (u8)c;
+    }
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+static void write_all(const char *s, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        long r = sc3(SYS_WRITE, 1, (long)(s + off), (long)(n - off));
+        if (r <= 0) {
+            break;
+        }
+        off += (size_t)r;
+    }
+}
+
+static void print_str(const char *s) {
+    write_all(s, c_strlen(s));
+}
+
+static void print_u64(u64 v) {
+    char buf[24];
+    size_t i = 0;
+    if (v == 0) {
+        print_str("0");
+        return;
+    }
+    while (v > 0) {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    char out[24];
+    for (size_t j = 0; j < i; j++) {
+        out[j] = buf[i - 1 - j];
+    }
+    write_all(out, i);
+}
+
+static void print_i64(i64 v) {
+    if (v < 0) {
+        print_str("-");
+        print_u64((u64)(-(v + 1)) + 1ULL);
+    } else {
+        print_u64((u64)v);
+    }
+}
+
+/* ---- Test harness ---- */
+static u64 g_passed = 0;
+static u64 g_total = 0;
+static const char *g_fail_reason = NULL;
+static long g_fail_val = 0;
+static int g_has_fail_val = 0;
+
+static int fail(const char *reason) {
+    g_fail_reason = reason;
+    g_has_fail_val = 0;
+    return -1;
+}
+
+static int fail_val(const char *reason, long val) {
+    g_fail_reason = reason;
+    g_fail_val = val;
+    g_has_fail_val = 1;
+    return -1;
+}
+
+static void run_case(const char *name, int (*fn)(void)) {
+    g_total++;
+    g_fail_reason = NULL;
+    g_has_fail_val = 0;
+    int rc = fn();
+    print_str("LX30_CASE ");
+    print_str(name);
+    if (rc == 0) {
+        g_passed++;
+        print_str(": TPASS\n");
+    } else {
+        print_str(": TFAIL (");
+        print_str(g_fail_reason ? g_fail_reason : "unknown");
+        if (g_has_fail_val) {
+            print_str(" val=");
+            print_i64(g_fail_val);
+        }
+        print_str(")\n");
+    }
+}
+
+/* ============================================================================
+ * 1. Filesystem & SnapFS tests
+ * ============================================================================ */
+
+static int case_fs_open_rw_lseek(void) {
+    const char *path = "/ltp_open_rw.txt";
+    const char msg[] = "skyuos-ltp-fs-payload";
+    const size_t msg_len = sizeof(msg) - 1;
+
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) return fail_val("openat O_CREAT|O_EXCL failed", fd);
+
+    long fd_dup = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (fd_dup != -EEXIST) {
+        if (fd_dup >= 0) sc1(SYS_CLOSE, fd_dup);
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("expected -EEXIST on duplicate O_EXCL", fd_dup);
+    }
+
+    long w = sc3(SYS_WRITE, fd, (long)msg, (long)msg_len);
+    if (w != (long)msg_len) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("write short/err", w);
+    }
+
+    long pos = sc3(SYS_LSEEK, fd, 0, SEEK_SET);
+    if (pos != 0) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("lseek SEEK_SET", pos);
+    }
+
+    char buf[64];
+    memset(buf, 0, sizeof(buf));
+    long r = sc3(SYS_READ, fd, (long)buf, (long)sizeof(buf));
+    int close_rc = (int)sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (r != (long)msg_len || c_memcmp(buf, msg, msg_len) != 0) {
+        return fail_val("read mismatch", r);
+    }
+    if (close_rc != 0) return fail("close failed");
+    return 0;
+}
+
+static int case_fs_trunc_append_pread_pwrite(void) {
+    const char *path = "/ltp_trunc_rw.txt";
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return fail_val("openat O_TRUNC", fd);
+
+    long w = sc3(SYS_WRITE, fd, (long)"0123456789", 10);
+    if (w != 10) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("initial write", w);
+    }
+
+    long pw = sc4(SYS_PWRITE64, fd, (long)"ABCD", 4, 2);
+    if (pw != 4) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("pwrite64", pw);
+    }
+
+    long cur = sc3(SYS_LSEEK, fd, 0, SEEK_CUR);
+    if (cur != 10) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("pwrite64 changed fd offset", cur);
+    }
+
+    char pbuf[8];
+    memset(pbuf, 0, sizeof(pbuf));
+    long pr = sc4(SYS_PREAD64, fd, (long)pbuf, 6, 1);
+    if (pr != 6 || c_memcmp(pbuf, "1ABCD6", 6) != 0) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("pread64 mismatch", pr);
+    }
+
+    long ft = sc2(SYS_FTRUNCATE, fd, 6);
+    if (ft != 0) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("ftruncate", ft);
+    }
+    long end = sc3(SYS_LSEEK, fd, 0, SEEK_END);
+    sc1(SYS_CLOSE, fd);
+    if (end != 6) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("lseek SEEK_END after ftruncate", end);
+    }
+
+    long tr = sc2(SYS_TRUNCATE, (long)path, 4);
+    if (tr != 0) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("truncate", tr);
+    }
+
+    long afd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDWR | O_APPEND, 0644);
+    if (afd < 0) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("openat O_APPEND", afd);
+    }
+    if (sc3(SYS_WRITE, afd, (long)"XY", 2) != 2) {
+        sc1(SYS_CLOSE, afd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail("O_APPEND write");
+    }
+    char out[8];
+    memset(out, 0, sizeof(out));
+    long rr = sc4(SYS_PREAD64, afd, (long)out, 8, 0);
+    sc1(SYS_CLOSE, afd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (rr != 6 || c_memcmp(out, "01ABXY", 6) != 0) return fail_val("append result mismatch", rr);
+    return 0;
+}
+
+static int case_fs_readv_writev(void) {
+    const char *path = "/ltp_iov.txt";
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return fail_val("openat", fd);
+
+    struct iovec wiov[3] = {
+        { (void *)"AA", 2 },
+        { (void *)"BBBB", 4 },
+        { (void *)"CC", 2 },
+    };
+    long wn = sc3(SYS_WRITEV, fd, (long)wiov, 3);
+    if (wn != 8) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("writev", wn);
+    }
+    if (sc3(SYS_LSEEK, fd, 0, SEEK_SET) != 0) {
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail("lseek");
+    }
+
+    char b1[3], b2[3], b3[4];
+    memset(b1, 0, sizeof(b1));
+    memset(b2, 0, sizeof(b2));
+    memset(b3, 0, sizeof(b3));
+    struct iovec riov[3] = {
+        { b1, 2 },
+        { b2, 2 },
+        { b3, 4 },
+    };
+    long rn = sc3(SYS_READV, fd, (long)riov, 3);
+    sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (rn != 8) return fail_val("readv", rn);
+    if (c_memcmp(b1, "AA", 2) != 0 || c_memcmp(b2, "BB", 2) != 0 || c_memcmp(b3, "BBCC", 4) != 0) {
+        return fail("readv data mismatch");
+    }
+    return 0;
+}
+
+static int case_fs_fstat_statx_getdents64(void) {
+    const char *path = "/ltp_stat.txt";
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    long wfd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (wfd < 0) return fail_val("openat create", wfd);
+    if (sc3(SYS_WRITE, wfd, (long)"012345", 6) != 6) {
+        sc1(SYS_CLOSE, wfd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail("write");
+    }
+
+    struct linux_stat st;
+    memset(&st, 0, sizeof(st));
+    long r = sc2(SYS_FSTAT, wfd, (long)&st);
+    sc1(SYS_CLOSE, wfd);
+    if (r != 0) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("fstat", r);
+    }
+    if (st.st_size != 6 || (st.st_mode & S_IFMT) != S_IFREG) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("fstat size/mode", st.st_size);
+    }
+
+    struct linux_statx stx;
+    memset(&stx, 0, sizeof(stx));
+    long sr = sc5(SYS_STATX, AT_FDCWD, (long)path, 0, STATX_BASIC_STATS, (long)&stx);
+    if (sr != 0 || stx.stx_size != 6 || (stx.stx_mode & S_IFMT) != S_IFREG) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("statx size/mode", sr != 0 ? sr : (long)stx.stx_size);
+    }
+
+    long dfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/", O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail_val("openat /", dfd);
+    }
+    u8 dbuf[1024];
+    int saw_init = 0, saw_bin = 0, saw_stat = 0;
+    for (;;) {
+        long n = sc3(SYS_GETDENTS64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        if (n < 0) {
+            sc1(SYS_CLOSE, dfd);
+            (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+            return fail_val("getdents64", n);
+        }
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            if (n - off < (long)DIRENT64_NAME_OFF) {
+                sc1(SYS_CLOSE, dfd);
+                (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+                return fail("getdents64 truncated header");
+            }
+            struct linux_dirent64_hdr hdr;
+            memcpy(&hdr, dbuf + off, sizeof(hdr));
+            if (hdr.d_reclen < DIRENT64_NAME_OFF + 1 || hdr.d_reclen > (u16)(n - off)) {
+                sc1(SYS_CLOSE, dfd);
+                (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+                return fail_val("getdents64 bad reclen", hdr.d_reclen);
+            }
+            const char *name = (const char *)(dbuf + off + DIRENT64_NAME_OFF);
+            if (c_streq(name, "init")) saw_init = 1;
+            if (c_streq(name, "bin")) saw_bin = 1;
+            if (c_streq(name, "ltp_stat.txt")) saw_stat = 1;
+            off += hdr.d_reclen;
+        }
+    }
+    sc1(SYS_CLOSE, dfd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (!saw_init || !saw_bin || !saw_stat) return fail("getdents64 missing expected entry");
+    return 0;
+}
+
+static int case_fs_dir_rename_unlink_rmdir(void) {
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/a", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/b", 0);
+    (void)sc1(SYS_RMDIR, (long)"/ltp_dir");
+
+    long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_dir", 0755);
+    if (r != 0) return fail_val("mkdirat", r);
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_dir/a", O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        (void)sc1(SYS_RMDIR, (long)"/ltp_dir");
+        return fail_val("openat /ltp_dir/a", fd);
+    }
+    long wn = sc3(SYS_WRITE, fd, (long)"ok", 2);
+    sc1(SYS_CLOSE, fd);
+    if (wn != 2) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/a", 0);
+        (void)sc1(SYS_RMDIR, (long)"/ltp_dir");
+        return fail_val("write /ltp_dir/a", wn);
+    }
+
+    r = sc5(SYS_RENAMEAT2, AT_FDCWD, (long)"/ltp_dir/a", AT_FDCWD, (long)"/ltp_dir/b", 0);
+    if (r != 0) {
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/a", 0);
+        (void)sc1(SYS_RMDIR, (long)"/ltp_dir");
+        return fail_val("renameat2", r);
+    }
+
+    long eno = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_dir/a", O_RDONLY, 0);
+    if (eno != -ENOENT) {
+        if (eno >= 0) sc1(SYS_CLOSE, eno);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/b", 0);
+        (void)sc1(SYS_RMDIR, (long)"/ltp_dir");
+        return fail_val("expected -ENOENT after rename", eno);
+    }
+
+    long r2 = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dir/b", 0);
+    long r3 = sc1(SYS_RMDIR, (long)"/ltp_dir");
+    if (r2 != 0) return fail_val("unlinkat file", r2);
+    if (r3 != 0) return fail_val("rmdir", r3);
+    return 0;
+}
+
+static int case_fs_fsync_fdatasync(void) {
+    const char *path = "/ltp_sync.txt";
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return fail_val("openat", fd);
+    if (sc3(SYS_WRITE, fd, (long)"syncdata", 8) != 8) {
+        sc1(SYS_CLOSE, fd);
+        return fail("write");
+    }
+    long r1 = sc1(SYS_FSYNC, fd);
+    long r2 = sc1(SYS_FDATASYNC, fd);
+    sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (r1 != 0) return fail_val("fsync", r1);
+    if (r2 != 0) return fail_val("fdatasync", r2);
+    return 0;
+}
+
+static int case_fs_negative_errnos(void) {
+    long r;
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/does_not_exist_lx30", O_RDONLY, 0);
+    if (r != -ENOENT) return fail_val("expected ENOENT", r);
+
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/init", O_CREAT | O_EXCL | O_RDONLY, 0644);
+    if (r != -EEXIST) return fail_val("expected EEXIST", r);
+
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/bin", O_WRONLY, 0);
+    if (r != -EISDIR) return fail_val("expected EISDIR", r);
+
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/init/child", O_RDONLY, 0);
+    if (r != -ENOTDIR) return fail_val("expected ENOTDIR", r);
+
+    char b[8];
+    r = sc3(SYS_READ, 999, (long)b, 8);
+    if (r != -EBADF) return fail_val("expected EBADF", r);
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/init", O_RDONLY, 0);
+    if (fd < 0) return fail_val("openat /init", fd);
+    r = sc3(SYS_READ, fd, 0x0000000000000000L, 16);
+    sc1(SYS_CLOSE, fd);
+    if (r != -EFAULT) return fail_val("expected EFAULT", r);
+    return 0;
+}
+
+/* ============================================================================
+ * 2. Memory tests
+ * ============================================================================ */
+
+static int case_mm_mmap_anon_demand(void) {
+    const size_t len = 4 * 4096;
+    long addr = sc6(SYS_MMAP, 0, (long)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (addr < 0 && addr > -4096) return fail_val("mmap anon", addr);
+
+    u8 *p = (u8 *)addr;
+    /* Demand-page check: zero-filled then writable across all 4 pages. */
+    for (size_t i = 0; i < len; i += 4096) {
+        if (p[i] != 0) {
+            sc2(SYS_MUNMAP, addr, (long)len);
+            return fail("anon page not zero");
+        }
+        p[i] = (u8)(0xA0 + (i / 4096));
+        p[i + 4095] = (u8)(0x50 + (i / 4096));
+    }
+    for (size_t i = 0; i < len; i += 4096) {
+        if (p[i] != (u8)(0xA0 + (i / 4096)) || p[i + 4095] != (u8)(0x50 + (i / 4096))) {
+            sc2(SYS_MUNMAP, addr, (long)len);
+            return fail("anon page data mismatch");
+        }
+    }
+    long u = sc2(SYS_MUNMAP, addr, (long)len);
+    if (u != 0) return fail_val("munmap", u);
+    return 0;
+}
+
+static int case_mm_mmap_file_private(void) {
+    const char *path = "/ltp_mmap.txt";
+    const char payload[] = "FILE_MMAP_PRIVATE_COW_CHECK";
+    const size_t plen = sizeof(payload) - 1;
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return fail_val("openat", fd);
+    if (sc3(SYS_WRITE, fd, (long)payload, (long)plen) != (long)plen) {
+        sc1(SYS_CLOSE, fd);
+        return fail("write");
+    }
+
+    long addr = sc6(SYS_MMAP, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (addr < 0 && addr > -4096) {
+        sc1(SYS_CLOSE, fd);
+        return fail_val("mmap file private", addr);
+    }
+
+    char *p = (char *)addr;
+    if (c_memcmp(p, payload, plen) != 0) {
+        sc2(SYS_MUNMAP, addr, 4096);
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail("mmap file initial content mismatch");
+    }
+    volatile char *vp = (volatile char *)addr;
+    vp[0] = 'X';
+    if (vp[0] != 'X') {
+        sc2(SYS_MUNMAP, addr, 4096);
+        sc1(SYS_CLOSE, fd);
+        (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+        return fail("mmap private write failed");
+    }
+
+    char disk[64];
+    memset(disk, 0, sizeof(disk));
+    long rr = sc4(SYS_PREAD64, fd, (long)disk, (long)plen, 0);
+    sc2(SYS_MUNMAP, addr, 4096);
+    sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (rr != (long)plen || c_memcmp(disk, payload, plen) != 0) {
+        return fail("MAP_PRIVATE mutation leaked to file");
+    }
+    return 0;
+}
+
+static int case_mm_mprotect_munmap(void) {
+    long addr = sc6(SYS_MMAP, 0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (addr < 0 && addr > -4096) return fail_val("mmap", addr);
+    volatile u32 *p = (volatile u32 *)addr;
+    *p = 0x12345678u;
+
+    long r1 = sc3(SYS_MPROTECT, addr, 4096, PROT_READ);
+    if (r1 != 0) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail_val("mprotect PROT_READ", r1);
+    }
+    if (*p != 0x12345678u) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail("read after mprotect PROT_READ");
+    }
+
+    /* Verify PROT_READ actually rejects writes with SIGSEGV. */
+    long wpid = sc0(SYS_FORK);
+    if (wpid < 0) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail_val("fork for PROT_READ write check", wpid);
+    }
+    if (wpid == 0) {
+        *p = 0xDEADBEEFu;
+        sc1(SYS_EXIT_GROUP, 0);
+        __builtin_unreachable();
+    }
+    int wstatus = 0;
+    if (sc4(SYS_WAIT4, wpid, (long)&wstatus, 0, 0) != wpid
+        || !WIFSIGNALED(wstatus) || WTERMSIG(wstatus) != SIGSEGV) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail_val("PROT_READ write did not trap SIGSEGV", wstatus);
+    }
+
+    long r2 = sc3(SYS_MPROTECT, addr, 4096, PROT_READ | PROT_WRITE);
+    if (r2 != 0) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail_val("mprotect PROT_RW", r2);
+    }
+    *p = 0xCAFEBABEu;
+    if (*p != 0xCAFEBABEu) {
+        sc2(SYS_MUNMAP, addr, 8192);
+        return fail("write after restore RW");
+    }
+
+    long u = sc2(SYS_MUNMAP, addr, 8192);
+    if (u != 0) return fail_val("munmap", u);
+
+    /* Verify munmap actually unmapped the region (read traps SIGSEGV). */
+    long rpid = sc0(SYS_FORK);
+    if (rpid < 0) return fail_val("fork for munmap read check", rpid);
+    if (rpid == 0) {
+        volatile u32 v = *p;
+        (void)v;
+        sc1(SYS_EXIT_GROUP, 0);
+        __builtin_unreachable();
+    }
+    int rstatus = 0;
+    if (sc4(SYS_WAIT4, rpid, (long)&rstatus, 0, 0) != rpid
+        || !WIFSIGNALED(rstatus) || WTERMSIG(rstatus) != SIGSEGV) {
+        return fail_val("munmap read did not trap SIGSEGV", rstatus);
+    }
+    return 0;
+}
+
+static int case_mm_brk(void) {
+    long cur = sc1(SYS_BRK, 0);
+    if (cur <= 0) return fail_val("brk(0)", cur);
+    long grown = sc1(SYS_BRK, cur + 8192);
+    if (grown < cur + 8192) return fail_val("brk grow", grown);
+    volatile u8 *p = (volatile u8 *)cur;
+    if (p[0] != 0 || p[4095] != 0 || p[4096] != 0 || p[8191] != 0) {
+        (void)sc1(SYS_BRK, cur);
+        return fail("brk extended pages not demand-zeroed");
+    }
+    p[0] = 0x33;
+    p[4096] = 0x77;
+    if (p[0] != 0x33 || p[4096] != 0x77) {
+        (void)sc1(SYS_BRK, cur);
+        return fail("brk memory mismatch");
+    }
+    long shrunk = sc1(SYS_BRK, cur);
+    if (shrunk != cur) return fail_val("brk shrink", shrunk);
+    return 0;
+}
+
+/* ============================================================================
+ * 3. Descriptors, pipes, eventfd & epoll tests
+ * ============================================================================ */
+
+static int case_ipc_dup_and_fcntl(void) {
+    int pfd[2] = { -1, -1 };
+    long d1 = -1, d2 = -1, d3 = -1, d4 = -1;
+    int rc = -1;
+    if (sc2(SYS_PIPE2, (long)pfd, 0) != 0) return fail("pipe2");
+
+    d1 = sc1(SYS_DUP, pfd[0]);
+    if (d1 < 0) { fail_val("dup", d1); goto out; }
+    d2 = sc2(SYS_DUP2, d1, d1 + 10);
+    if (d2 != d1 + 10) { fail_val("dup2", d2); goto out; }
+    d3 = sc3(SYS_DUP3, d2, d2 + 1, O_CLOEXEC);
+    if (d3 != d2 + 1) { fail_val("dup3", d3); goto out; }
+    long same = sc3(SYS_DUP3, d3, d3, O_CLOEXEC);
+    if (same != -EINVAL) { fail_val("dup3 same fd expected -EINVAL", same); goto out; }
+
+    if (sc3(SYS_FCNTL, d3, F_GETFD, 0) != FD_CLOEXEC) { fail("dup3 FD_CLOEXEC not set"); goto out; }
+    if (sc3(SYS_FCNTL, d2, F_SETFD, FD_CLOEXEC) != 0) { fail("fcntl F_SETFD"); goto out; }
+    if (sc3(SYS_FCNTL, d2, F_GETFD, 0) != FD_CLOEXEC) { fail("fcntl F_GETFD mismatch"); goto out; }
+
+    long fl = sc3(SYS_FCNTL, d2, F_GETFL, 0);
+    if (fl < 0) { fail_val("fcntl F_GETFL", fl); goto out; }
+    if (sc3(SYS_FCNTL, d2, F_SETFL, fl | O_NONBLOCK) != 0) { fail("fcntl F_SETFL"); goto out; }
+    if ((sc3(SYS_FCNTL, d2, F_GETFL, 0) & O_NONBLOCK) == 0) { fail("O_NONBLOCK missing"); goto out; }
+
+    d4 = sc3(SYS_FCNTL, pfd[0], F_DUPFD_CLOEXEC, 20);
+    if (d4 < 20 || sc3(SYS_FCNTL, d4, F_GETFD, 0) != FD_CLOEXEC) {
+        fail_val("F_DUPFD_CLOEXEC", d4);
+        goto out;
+    }
+    rc = 0;
+out:
+    if (d4 >= 0) sc1(SYS_CLOSE, d4);
+    if (d3 >= 0) sc1(SYS_CLOSE, d3);
+    if (d2 >= 0) sc1(SYS_CLOSE, d2);
+    if (d1 >= 0) sc1(SYS_CLOSE, d1);
+    if (pfd[0] >= 0) sc1(SYS_CLOSE, pfd[0]);
+    if (pfd[1] >= 0) sc1(SYS_CLOSE, pfd[1]);
+    return rc;
+}
+
+static int case_ipc_pipe2(void) {
+    int pfd[2];
+    long r = sc2(SYS_PIPE2, (long)pfd, O_NONBLOCK | O_CLOEXEC);
+    if (r != 0) return fail_val("pipe2", r);
+
+    char buf[16];
+    long e1 = sc3(SYS_READ, pfd[0], (long)buf, sizeof(buf));
+    if (e1 != -EAGAIN) {
+        sc1(SYS_CLOSE, pfd[0]);
+        sc1(SYS_CLOSE, pfd[1]);
+        return fail_val("expected -EAGAIN on empty O_NONBLOCK pipe", e1);
+    }
+
+    if (sc3(SYS_WRITE, pfd[1], (long)"pipe-ok", 7) != 7) {
+        sc1(SYS_CLOSE, pfd[0]);
+        sc1(SYS_CLOSE, pfd[1]);
+        return fail("pipe write");
+    }
+    memset(buf, 0, sizeof(buf));
+    long n = sc3(SYS_READ, pfd[0], (long)buf, sizeof(buf));
+    if (n != 7 || c_memcmp(buf, "pipe-ok", 7) != 0) {
+        sc1(SYS_CLOSE, pfd[0]);
+        sc1(SYS_CLOSE, pfd[1]);
+        return fail_val("pipe read mismatch", n);
+    }
+
+    sc1(SYS_CLOSE, pfd[1]);
+    long eof = sc3(SYS_READ, pfd[0], (long)buf, sizeof(buf));
+    sc1(SYS_CLOSE, pfd[0]);
+    if (eof != 0) return fail_val("expected EOF (0) on closed write end", eof);
+    return 0;
+}
+
+static int case_ipc_eventfd2(void) {
+    long efd = sc2(SYS_EVENTFD2, 0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return fail_val("eventfd2", efd);
+
+    u64 v = 0;
+    if (sc3(SYS_READ, efd, (long)&v, 8) != -EAGAIN) {
+        sc1(SYS_CLOSE, efd);
+        return fail("expected -EAGAIN on zero eventfd");
+    }
+    u64 add = 5;
+    if (sc3(SYS_WRITE, efd, (long)&add, 8) != 8) {
+        sc1(SYS_CLOSE, efd);
+        return fail("eventfd write");
+    }
+    if (sc3(SYS_READ, efd, (long)&v, 8) != 8 || v != 5) {
+        sc1(SYS_CLOSE, efd);
+        return fail_val("eventfd read mismatch", (long)v);
+    }
+    if (sc3(SYS_READ, efd, (long)&v, 8) != -EAGAIN) {
+        sc1(SYS_CLOSE, efd);
+        return fail("expected -EAGAIN after drain");
+    }
+    sc1(SYS_CLOSE, efd);
+
+    long sfd = sc2(SYS_EVENTFD2, 2, EFD_NONBLOCK | EFD_SEMAPHORE);
+    if (sfd < 0) return fail_val("eventfd2 semaphore", sfd);
+    u64 s1 = 0, s2 = 0;
+    int rc = -1;
+    if (sc3(SYS_READ, sfd, (long)&s1, 8) != 8 || s1 != 1) { fail("semaphore read 1"); goto out; }
+    if (sc3(SYS_READ, sfd, (long)&s2, 8) != 8 || s2 != 1) { fail("semaphore read 2"); goto out; }
+    if (sc3(SYS_READ, sfd, (long)&s2, 8) != -EAGAIN) { fail("semaphore expected -EAGAIN"); goto out; }
+    rc = 0;
+out:
+    sc1(SYS_CLOSE, sfd);
+    return rc;
+}
+
+static int case_ipc_epoll(void) {
+    long epfd = -1, efd = -1;
+    int pfd[2] = { -1, -1 };
+    int rc = -1;
+
+    epfd = sc1(SYS_EPOLL_CREATE1, EPOLL_CLOEXEC);
+    if (epfd < 0) return fail_val("epoll_create1", epfd);
+
+    if (sc2(SYS_PIPE2, (long)pfd, O_NONBLOCK | O_CLOEXEC) != 0) {
+        fail("pipe2");
+        goto out;
+    }
+    efd = sc2(SYS_EVENTFD2, 0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) { fail_val("eventfd2", efd); goto out; }
+
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data = 0x1111ULL;
+    if (sc4(SYS_EPOLL_CTL, epfd, EPOLL_CTL_ADD, pfd[0], (long)&ev) != 0) {
+        fail("epoll_ctl ADD pipe read");
+        goto out;
+    }
+    ev.events = EPOLLOUT;
+    ev.data = 0x2222ULL;
+    if (sc4(SYS_EPOLL_CTL, epfd, EPOLL_CTL_ADD, pfd[1], (long)&ev) != 0) {
+        fail("epoll_ctl ADD pipe write");
+        goto out;
+    }
+    ev.events = EPOLLIN;
+    ev.data = 0x3333ULL;
+    if (sc4(SYS_EPOLL_CTL, epfd, EPOLL_CTL_ADD, efd, (long)&ev) != 0) {
+        fail("epoll_ctl ADD eventfd");
+        goto out;
+    }
+
+    /* Pipe write end should be EPOLLOUT immediately. */
+    struct epoll_event out[4];
+    long n = sc4(SYS_EPOLL_WAIT, epfd, (long)out, 4, 0);
+    if (n != 1 || out[0].data != 0x2222ULL || (out[0].events & EPOLLOUT) == 0) {
+        fail_val("expected pipe write EPOLLOUT", n);
+        goto out;
+    }
+
+    /* Trigger pipe read + eventfd read and verify via epoll_pwait. */
+    if (sc3(SYS_WRITE, pfd[1], (long)"Z", 1) != 1) { fail("pipe write"); goto out; }
+    u64 one = 1;
+    if (sc3(SYS_WRITE, efd, (long)&one, 8) != 8) { fail("eventfd write"); goto out; }
+    u64 sigmask = 0;
+    n = sc6(SYS_EPOLL_PWAIT, epfd, (long)out, 4, 0, (long)&sigmask, 8);
+    int saw_pw = 0, saw_pr = 0, saw_ef = 0;
+    for (long i = 0; i < n; i++) {
+        if (out[i].data == 0x1111ULL && (out[i].events & EPOLLIN)) saw_pr = 1;
+        if (out[i].data == 0x2222ULL && (out[i].events & EPOLLOUT)) saw_pw = 1;
+        if (out[i].data == 0x3333ULL && (out[i].events & EPOLLIN)) saw_ef = 1;
+    }
+    if (!saw_pr || !saw_pw || !saw_ef) { fail_val("epoll_pwait missing events", n); goto out; }
+
+    /* Remove write end, drain read end, close write end -> expect EPOLLHUP. */
+    if (sc4(SYS_EPOLL_CTL, epfd, EPOLL_CTL_DEL, pfd[1], 0) != 0) {
+        fail("epoll_ctl DEL");
+        goto out;
+    }
+    u64 tmp = 0;
+    if (sc3(SYS_READ, efd, (long)&tmp, 8) != 8) { fail("eventfd drain"); goto out; }
+    char ch = 0;
+    if (sc3(SYS_READ, pfd[0], (long)&ch, 1) != 1) { fail("pipe drain"); goto out; }
+    sc1(SYS_CLOSE, pfd[1]);
+    pfd[1] = -1;
+
+    n = sc4(SYS_EPOLL_WAIT, epfd, (long)out, 4, 0);
+    if (n != 1 || out[0].data != 0x1111ULL || (out[0].events & EPOLLHUP) == 0) {
+        fail_val("expected EPOLLHUP on closed pipe", n);
+        goto out;
+    }
+    rc = 0;
+out:
+    if (efd >= 0) sc1(SYS_CLOSE, efd);
+    if (pfd[0] >= 0) sc1(SYS_CLOSE, pfd[0]);
+    if (pfd[1] >= 0) sc1(SYS_CLOSE, pfd[1]);
+    if (epfd >= 0) sc1(SYS_CLOSE, epfd);
+    return rc;
+}
+
+/* ============================================================================
+ * 4. Processes, threads (clone3 + futex), execve & signals tests
+ * ============================================================================ */
+
+static int case_proc_fork_cow_wait4(void) {
+    /* Verify ECHILD when no children exist. */
+    int st0 = 0;
+    long no = sc4(SYS_WAIT4, -1, (long)&st0, WNOHANG, 0);
+    if (no != -ECHILD) return fail_val("expected -ECHILD before fork", no);
+
+    volatile u32 cow_val = 0x11223344u;
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork failed", pid);
+    if (pid == 0) {
+        cow_val = 0x99887766u;
+        sc1(SYS_EXIT_GROUP, cow_val == 0x99887766u ? 55 : 1);
+        __builtin_unreachable();
+    }
+
+    int status = 0;
+    long waited = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (waited != pid) return fail_val("wait4 returned wrong pid", waited);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 55) {
+        return fail_val("unexpected child exit status", status);
+    }
+    if (cow_val != 0x11223344u) return fail("fork CoW isolation broken");
+    return 0;
+}
+
+struct thread_state {
+    volatile u32 ready;
+    volatile u32 child_tid;
+    volatile u32 work_done;
+};
+
+static u8 g_thread_stack[16384] __attribute__((aligned(16)));
+static u8 g_thread_tls[64] __attribute__((aligned(16)));
+
+static void thread_entry(void *arg) {
+    struct thread_state *ts = (struct thread_state *)arg;
+    ts->work_done = 0xDEADBEEFu;
+    __atomic_store_n(&ts->ready, 1, __ATOMIC_RELEASE);
+    (void)sc6(SYS_FUTEX, (long)&ts->ready, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0);
+    sc1(SYS_EXIT, 0);
+    __builtin_unreachable();
+}
+
+static long raw_clone3_spawn(struct kernel_clone_args *args, void (*fn)(void *), void *arg) {
+    long ret;
+    register void (*r12_fn)(void *) __asm__("r12") = fn;
+    register void *r13_arg __asm__("r13") = arg;
+    __asm__ volatile(
+        "mov %1, %%rdi\n"
+        "mov %2, %%rsi\n"
+        "mov %3, %%rax\n"
+        "syscall\n"
+        "test %%rax, %%rax\n"
+        "jnz 1f\n"
+        "mov %%r13, %%rdi\n"
+        "call *%%r12\n"
+        "mov $60, %%eax\n"
+        "xor %%edi, %%edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1:\n"
+        : "=a"(ret)
+        : "r"(args), "r"((u64)sizeof(*args)), "i"(SYS_CLONE3), "r"(r12_fn), "r"(r13_arg)
+        : "rcx", "r11", "rdi", "rsi", "memory");
+    return ret;
+}
+
+static int case_proc_clone3_futex(void) {
+    struct thread_state ts;
+    ts.ready = 0;
+    ts.child_tid = 0;
+    ts.work_done = 0;
+
+    /* Sanity-check FUTEX_WAIT mismatch returns -EAGAIN immediately. */
+    long mis = sc6(SYS_FUTEX, (long)&ts.ready, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 99, 0, 0, 0);
+    if (mis != -EAGAIN) return fail_val("expected -EAGAIN on futex mismatch", mis);
+
+    struct kernel_clone_args args;
+    memset(&args, 0, sizeof(args));
+    args.flags = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS
+                 | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    args.child_tid = (u64)&ts.child_tid;
+    args.stack = (u64)g_thread_stack;
+    args.stack_size = sizeof(g_thread_stack);
+    args.tls = (u64)g_thread_tls;
+
+    long tid = raw_clone3_spawn(&args, thread_entry, &ts);
+    if (tid <= 0) return fail_val("clone3 failed", tid);
+
+    /* Wait until child marks ready=1 and wakes us via FUTEX_WAKE. */
+    for (int spins = 0; spins < 1000 && __atomic_load_n(&ts.ready, __ATOMIC_ACQUIRE) == 0; spins++) {
+        (void)sc6(SYS_FUTEX, (long)&ts.ready, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0);
+    }
+    if (ts.ready != 1 || ts.work_done != 0xDEADBEEFu) {
+        return fail("clone3 thread did not run or futex wake failed");
+    }
+
+    /* CLONE_CHILD_SETTID must have written the child's nonzero TID (may already be
+     * cleared to 0 if the child exited before we checked, so capture tid from clone3). */
+    u32 settled_tid = __atomic_load_n(&ts.child_tid, __ATOMIC_ACQUIRE);
+    if (settled_tid != 0 && settled_tid != (u32)tid) {
+        return fail_val("CLONE_CHILD_SETTID wrote unexpected tid", (long)settled_tid);
+    }
+
+    /* Bounded wait for CLONE_CHILD_CLEARTID to clear child_tid to 0 on thread exit. */
+    for (int spins = 0; spins < 1000 && __atomic_load_n(&ts.child_tid, __ATOMIC_ACQUIRE) != 0; spins++) {
+        u32 cur = __atomic_load_n(&ts.child_tid, __ATOMIC_ACQUIRE);
+        if (cur == 0) break;
+        (void)sc6(SYS_FUTEX, (long)&ts.child_tid, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, cur, 0, 0, 0);
+    }
+    u32 final_tid = __atomic_load_n(&ts.child_tid, __ATOMIC_ACQUIRE);
+    if (final_tid != 0) {
+        return fail_val("CLONE_CHILD_CLEARTID did not clear child_tid", (long)final_tid);
+    }
+    return 0;
+}
+
+static int case_proc_execve_helper(void) {
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork before execve", pid);
+    if (pid == 0) {
+        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+        const char *envp[] = { "LX30_ENV=ok", NULL };
+        (void)sc3(SYS_EXECVE, (long)"/bin/echo_exit", (long)argv, (long)envp);
+        sc1(SYS_EXIT_GROUP, 99);
+        __builtin_unreachable();
+    }
+
+    int status = 0;
+    long w = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (w != pid) return fail_val("wait4 execve child", w);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
+        return fail_val("execve helper exit status", status);
+    }
+    return 0;
+}
+
+static volatile int g_sigusr1_count = 0;
+static volatile int g_sigusr2_count = 0;
+
+extern void sig_restorer(void);
+__asm__(
+    ".text\n"
+    ".globl sig_restorer\n"
+    ".type sig_restorer, @function\n"
+    "sig_restorer:\n"
+    "  mov $15, %eax\n"
+    "  syscall\n"
+    "  ud2\n");
+
+static void sig_handler(int sig, void *info, void *ucontext) {
+    (void)info;
+    (void)ucontext;
+    if (sig == SIGUSR1) g_sigusr1_count++;
+    if (sig == SIGUSR2) g_sigusr2_count++;
+}
+
+static int case_proc_signals(void) {
+    g_sigusr1_count = 0;
+    g_sigusr2_count = 0;
+
+    struct kernel_sigaction act, old;
+    memset(&act, 0, sizeof(act));
+    memset(&old, 0, sizeof(old));
+    act.sa_handler = (u64)sig_handler;
+    act.sa_flags = SA_RESTORER | SA_SIGINFO;
+    act.sa_restorer = (u64)sig_restorer;
+
+    long r = sc4(SYS_RT_SIGACTION, SIGUSR1, (long)&act, (long)&old, 8);
+    if (r != 0) return fail_val("rt_sigaction SIGUSR1", r);
+    r = sc4(SYS_RT_SIGACTION, SIGUSR2, (long)&act, 0, 8);
+    if (r != 0) return fail_val("rt_sigaction SIGUSR2", r);
+
+    u64 mask = 1ULL << (SIGUSR1 - 1);
+    u64 oldmask = 0;
+    if (sc4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (long)&mask, (long)&oldmask, 8) != 0) {
+        return fail("rt_sigprocmask SIG_BLOCK");
+    }
+
+    long pid = sc0(SYS_GETPID);
+    long tid = sc0(SYS_GETTID);
+    if (sc2(SYS_KILL, pid, SIGUSR1) != 0) return fail("kill SIGUSR1");
+    if (g_sigusr1_count != 0) return fail("SIGUSR1 delivered while blocked");
+
+    if (sc4(SYS_RT_SIGPROCMASK, SIG_UNBLOCK, (long)&mask, 0, 8) != 0) {
+        return fail("rt_sigprocmask SIG_UNBLOCK");
+    }
+    if (g_sigusr1_count != 1) return fail_val("SIGUSR1 handler count after unblock", g_sigusr1_count);
+
+    if (sc3(SYS_TGKILL, pid, tid, SIGUSR2) != 0) return fail("tgkill SIGUSR2");
+    if (g_sigusr2_count != 1) return fail_val("SIGUSR2 handler count after tgkill", g_sigusr2_count);
+    return 0;
+}
+
+/* ============================================================================
+ * 5. Misc & pseudo-fs tests
+ * ============================================================================ */
+
+static int case_misc_ids_session_umask(void) {
+    long pid = sc0(SYS_GETPID);
+    long ppid = sc0(SYS_GETPPID);
+    long tid = sc0(SYS_GETTID);
+    /* SkyuOS LX16 uses NonZeroU32 TaskId so PID 1 records ppid == 1 (see misc_syscalls.rs). */
+    if (pid != 1 || ppid != 1 || tid != 1) return fail_val("pid/ppid/tid unexpected", ppid);
+
+    if (sc0(SYS_GETUID) != 0 || sc0(SYS_GETEUID) != 0
+        || sc0(SYS_GETGID) != 0 || sc0(SYS_GETEGID) != 0) {
+        return fail("uid/gid unexpected");
+    }
+
+    long prev = sc1(SYS_UMASK, 0077);
+    long cur = sc1(SYS_UMASK, prev);
+    if (cur != 0077) return fail_val("umask roundtrip", cur);
+
+    /* Forked child observes getppid() == 1 and can call setsid() cleanly. */
+    long cpid = sc0(SYS_FORK);
+    if (cpid < 0) return fail_val("fork for setsid", cpid);
+    if (cpid == 0) {
+        long cppid = sc0(SYS_GETPPID);
+        long sid = sc0(SYS_SETSID);
+        sc1(SYS_EXIT_GROUP, (cppid == 1 && sid > 0) ? 0 : 1);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    if (sc4(SYS_WAIT4, cpid, (long)&status, 0, 0) != cpid
+        || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail_val("child setsid failed", status);
+    }
+    return 0;
+}
+
+static int case_misc_uname_prlimit_sysinfo(void) {
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    if (sc1(SYS_UNAME, (long)&uts) != 0) return fail("uname failed");
+    if (uts.sysname[0] == '\0' || uts.machine[0] == '\0') return fail("uname empty fields");
+
+    struct rlimit64 rl;
+    memset(&rl, 0, sizeof(rl));
+    if (sc4(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, (long)&rl) != 0) return fail("prlimit64 failed");
+    if (rl.rlim_cur == 0 || rl.rlim_cur > rl.rlim_max) return fail("prlimit64 invalid bounds");
+
+    struct linux_sysinfo si;
+    memset(&si, 0, sizeof(si));
+    if (sc1(SYS_SYSINFO, (long)&si) != 0) return fail("sysinfo failed");
+    if (si.totalram == 0 || si.freeram > si.totalram || si.procs < 1) {
+        return fail("sysinfo invalid values");
+    }
+    return 0;
+}
+
+static int case_misc_clock_getrandom(void) {
+    struct timespec m1, m2, rt;
+    memset(&m1, 0, sizeof(m1));
+    memset(&m2, 0, sizeof(m2));
+    memset(&rt, 0, sizeof(rt));
+    if (sc2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&m1) != 0) return fail("CLOCK_MONOTONIC 1");
+    if (m1.tv_nsec < 0 || m1.tv_nsec >= 1000000000L) return fail_val("CLOCK_MONOTONIC 1 tv_nsec", m1.tv_nsec);
+    if (sc2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&m2) != 0) return fail("CLOCK_MONOTONIC 2");
+    if (m2.tv_nsec < 0 || m2.tv_nsec >= 1000000000L) return fail_val("CLOCK_MONOTONIC 2 tv_nsec", m2.tv_nsec);
+    if (m2.tv_sec < m1.tv_sec || (m2.tv_sec == m1.tv_sec && m2.tv_nsec < m1.tv_nsec)) {
+        return fail("CLOCK_MONOTONIC went backwards");
+    }
+    if (sc2(SYS_CLOCK_GETTIME, CLOCK_REALTIME, (long)&rt) != 0) return fail("CLOCK_REALTIME");
+    if (rt.tv_nsec < 0 || rt.tv_nsec >= 1000000000L) return fail_val("CLOCK_REALTIME tv_nsec", rt.tv_nsec);
+
+    u8 rbuf[32];
+    memset(rbuf, 0, sizeof(rbuf));
+    long gr = sc3(SYS_GETRANDOM, (long)rbuf, sizeof(rbuf), 0);
+    if (gr != (long)sizeof(rbuf)) return fail_val("getrandom", gr);
+    int nonzero = 0;
+    for (size_t i = 0; i < sizeof(rbuf); i++) {
+        if (rbuf[i] != 0) nonzero = 1;
+    }
+    if (!nonzero) return fail("getrandom returned all zeros");
+    return 0;
+}
+
+static int case_misc_pseudofs(void) {
+    long nfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/null", O_RDWR, 0);
+    if (nfd < 0) return fail_val("open /dev/null", nfd);
+    char b[16];
+    long nw = sc3(SYS_WRITE, nfd, (long)"discard", 7);
+    long nr = sc3(SYS_READ, nfd, (long)b, sizeof(b));
+    sc1(SYS_CLOSE, nfd);
+    if (nw != 7) return fail("/dev/null write");
+    if (nr != 0) return fail("/dev/null read not EOF");
+
+    long zfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/zero", O_RDONLY, 0);
+    if (zfd < 0) return fail_val("open /dev/zero", zfd);
+    memset(b, 0xAA, sizeof(b));
+    long zr = sc3(SYS_READ, zfd, (long)b, sizeof(b));
+    sc1(SYS_CLOSE, zfd);
+    if (zr != (long)sizeof(b)) return fail("/dev/zero read");
+    for (size_t i = 0; i < sizeof(b); i++) {
+        if (b[i] != 0) return fail("/dev/zero nonzero byte");
+    }
+
+    long ufd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/urandom", O_RDONLY, 0);
+    if (ufd < 0) return fail_val("open /dev/urandom", ufd);
+    memset(b, 0, sizeof(b));
+    long ur = sc3(SYS_READ, ufd, (long)b, sizeof(b));
+    sc1(SYS_CLOSE, ufd);
+    if (ur != (long)sizeof(b)) return fail("/dev/urandom read");
+    int nonzero = 0;
+    for (size_t i = 0; i < sizeof(b); i++) {
+        if (b[i] != 0) nonzero = 1;
+    }
+    if (!nonzero) return fail("/dev/urandom all zeros");
+
+    long sfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/proc/self/stat", O_RDONLY, 0);
+    if (sfd < 0) return fail_val("open /proc/self/stat", sfd);
+    char sbuf[128];
+    memset(sbuf, 0, sizeof(sbuf));
+    long sn = sc3(SYS_READ, sfd, (long)sbuf, sizeof(sbuf) - 1);
+    sc1(SYS_CLOSE, sfd);
+    if (sn < 4 || sbuf[0] != '1' || sbuf[1] != ' ' || sbuf[2] != '(') {
+        return fail("/proc/self/stat format unexpected");
+    }
+
+    long pfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY, 0);
+    if (pfd < 0) return fail_val("open /proc/self/fd", pfd);
+    u8 dbuf[512];
+    long dn = sc3(SYS_GETDENTS64, pfd, (long)dbuf, (long)sizeof(dbuf));
+    sc1(SYS_CLOSE, pfd);
+    if (dn <= 0) return fail_val("/proc/self/fd getdents64", dn);
+    int saw0 = 0, saw1 = 0, saw2 = 0;
+    long off = 0;
+    while (off < dn) {
+        if (dn - off < (long)DIRENT64_NAME_OFF) return fail("/proc/self/fd truncated header");
+        struct linux_dirent64_hdr hdr;
+        memcpy(&hdr, dbuf + off, sizeof(hdr));
+        if (hdr.d_reclen < DIRENT64_NAME_OFF + 1 || hdr.d_reclen > (u16)(dn - off)) {
+            return fail_val("/proc/self/fd bad reclen", hdr.d_reclen);
+        }
+        const char *name = (const char *)(dbuf + off + DIRENT64_NAME_OFF);
+        if (c_streq(name, "0")) saw0 = 1;
+        if (c_streq(name, "1")) saw1 = 1;
+        if (c_streq(name, "2")) saw2 = 1;
+        off += hdr.d_reclen;
+    }
+    if (!saw0 || !saw1 || !saw2) return fail("/proc/self/fd missing stdio fds");
+    return 0;
+}
+
+void __attribute__((noreturn)) ltp_main(void) {
+    print_str("LX30_BOOT_OK\n");
+
+    /* 1. Filesystem & SnapFS */
+    run_case("fs_open_rw_lseek", case_fs_open_rw_lseek);
+    run_case("fs_trunc_append_pread_pwrite", case_fs_trunc_append_pread_pwrite);
+    run_case("fs_readv_writev", case_fs_readv_writev);
+    run_case("fs_fstat_statx_getdents64", case_fs_fstat_statx_getdents64);
+    run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
+    run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
+    run_case("fs_negative_errnos", case_fs_negative_errnos);
+
+    /* 2. Memory */
+    run_case("mm_mmap_anon_demand", case_mm_mmap_anon_demand);
+    run_case("mm_mmap_file_private", case_mm_mmap_file_private);
+    run_case("mm_mprotect_munmap", case_mm_mprotect_munmap);
+    run_case("mm_brk", case_mm_brk);
+
+    /* 3. Descriptors, pipes & event loop */
+    run_case("ipc_dup_and_fcntl", case_ipc_dup_and_fcntl);
+    run_case("ipc_pipe2", case_ipc_pipe2);
+    run_case("ipc_eventfd2", case_ipc_eventfd2);
+    run_case("ipc_epoll", case_ipc_epoll);
+
+    /* 4. Processes, threads, futex & signals */
+    run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);
+    run_case("proc_clone3_futex", case_proc_clone3_futex);
+    run_case("proc_execve_helper", case_proc_execve_helper);
+    run_case("proc_signals", case_proc_signals);
+
+    /* 5. Misc & pseudo-fs */
+    run_case("misc_ids_session_umask", case_misc_ids_session_umask);
+    run_case("misc_uname_prlimit_sysinfo", case_misc_uname_prlimit_sysinfo);
+    run_case("misc_clock_getrandom", case_misc_clock_getrandom);
+    run_case("misc_pseudofs", case_misc_pseudofs);
+
+    print_str("LX30_LTP_SUMMARY: ");
+    print_u64(g_passed);
+    print_str("/");
+    print_u64(g_total);
+    print_str(" TPASS\n");
+
+    if (g_passed == g_total) {
+        print_str("LX30_SUITE_OK\n");
+        /* Retained solely so cvm-hv's existing It02SerialConsoleSink detects completion. */
+        print_str("IT02_FIRST_BOOT_MARKER\n");
+        sc1(SYS_EXIT_GROUP, 42);
+    } else {
+        sc1(SYS_EXIT_GROUP, 1);
+    }
+    __builtin_unreachable();
+}
+
+__asm__(
+    ".section .text._start,\"ax\",@progbits\n"
+    ".globl _start\n"
+    "_start:\n"
+    "  and $-16, %rsp\n"
+    "  call ltp_main\n"
+    "  ud2\n"
+    ".text\n");

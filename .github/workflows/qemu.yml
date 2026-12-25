@@ -9,7 +9,7 @@ on:
 jobs:
   qemu-hv-boot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +34,9 @@ jobs:
 
       - name: IT02 first boot under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-it02.sh
+
+      - name: LX30 LTP syscall conformance subset under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
+        run: ./scripts/run-qemu-lx30.sh
 
       - name: Clippy IT02 bare-metal targets
         run: |
