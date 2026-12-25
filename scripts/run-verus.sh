@@ -10,13 +10,17 @@ VERUS_FILES=(
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
     "verify/verus/hv_pte_confinement.rs"
+    "verify/verus/hv_mmu_bounds.rs"
     "verify/verus/hv_context_quantum.rs"
+    "verify/verus/hv_entry_return.rs"
     "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"
     "verify/verus/snapfs_block_conservation.rs"
+    "verify/verus/snapfs_crash_atomicity.rs"
     "verify/verus/virtio_ring_progress.rs"
     "verify/verus/ostd_hv_frame.rs"
     "verify/verus/io_dual_check_flush.rs"
+    "verify/verus/linux_abi_fd_task.rs"
 )
 
 resolve_abs_path() {
@@ -169,6 +173,109 @@ if errors:
         print(f"error: {e}", file=sys.stderr)
     sys.exit(1)
 print(f"HV44 constants drift check OK ({len(checked)} constants matched)")
+PY
+
+echo "Checking HV43 mirrored constants against cvm-hv and hv-abi..."
+python3 - "${REPO_ROOT}" <<'PY'
+import ast, pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+sources = [
+    root / "crates/hv-abi/src/hypercall.rs",
+    root / "crates/cvm-hv/src/entry_area.rs",
+    root / "crates/cvm-hv/src/exceptions.rs",
+    root / "crates/cvm-hv/src/syscall.rs",
+    root / "crates/cvm-hv/src/snp.rs",
+    root / "crates/cvm-hv/src/tdx.rs",
+]
+verus_file = root / "verify/verus/hv_entry_return.rs"
+
+const_re = re.compile(r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(.+?);\s*$", re.M | re.S)
+int_suffix_re = re.compile(r"\b(0[xXbBoO][0-9a-fA-F_]+|[0-9][0-9_]*)(u8|u16|u32|u64|usize)\b")
+as_cast_re = re.compile(r"\s+as\s+(u8|u16|u32|u64|usize)\b")
+
+def parse_consts(path: pathlib.Path) -> dict[str, str]:
+    text = re.sub(r"//.*", "", path.read_text())
+    out = {}
+    for m in const_re.finditer(text):
+        name, expr = m.group(1), " ".join(m.group(2).split())
+        out.setdefault(name, expr)
+    return out
+
+def safe_eval(expr: str, env: dict[str, int]) -> int:
+    cleaned = as_cast_re.sub("", int_suffix_re.sub(r"\1", expr))
+    tree = ast.parse(cleaned, mode="eval")
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in env:
+            return env[node.id]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1:
+            a = ev(node.args[0])
+            if node.func.id == "pml4_index": return (a >> 39) & 0x1FF
+            if node.func.id == "pdpt_index": return (a >> 30) & 0x1FF
+            if node.func.id == "pd_index": return (a >> 21) & 0x1FF
+        if isinstance(node, ast.BinOp):
+            l, r = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.BitOr): return l | r
+            if isinstance(node.op, ast.BitAnd): return l & r
+            if isinstance(node.op, ast.LShift): return l << r
+            if isinstance(node.op, ast.RShift): return l >> r
+            if isinstance(node.op, ast.Add): return l + r
+            if isinstance(node.op, ast.Sub): return l - r
+            if isinstance(node.op, ast.Mult): return l * r
+        raise ValueError(f"unsupported expression: {expr!r}")
+    return ev(tree)
+
+def resolve_all(raw: dict[str, str]) -> dict[str, int]:
+    vals: dict[str, int] = {}
+    for _ in range(10):
+        progressed = False
+        for k, v in raw.items():
+            if k in vals:
+                continue
+            try:
+                vals[k] = safe_eval(v, vals)
+                progressed = True
+            except (SyntaxError, ValueError, KeyError):
+                pass
+        if not progressed:
+            break
+    return vals
+
+src_raw: dict[str, str] = {}
+for p in sources:
+    for k, v in parse_consts(p).items():
+        src_raw.setdefault(k, v)
+src_vals = resolve_all(src_raw)
+verus_raw = parse_consts(verus_file)
+verus_vals = resolve_all(verus_raw)
+
+unresolved = sorted(set(verus_raw.keys()) - set(verus_vals.keys()))
+if unresolved:
+    for name in unresolved:
+        print(f"error: unresolved HV43 Verus constant initializer: {name} = {verus_raw[name]!r}", file=sys.stderr)
+    sys.exit(1)
+
+checked = sorted(verus_vals.keys())
+if not checked:
+    print("error: no HV43 constants parsed from verus file", file=sys.stderr)
+    sys.exit(1)
+
+errors = []
+for name in checked:
+    if name not in src_vals:
+        errors.append(f"missing source constant: {name}")
+    elif src_vals[name] != verus_vals[name]:
+        errors.append(f"constant drift for {name}: source={src_vals[name]:#x}, verus={verus_vals[name]:#x}")
+
+if errors:
+    for e in errors:
+        print(f"error: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"HV43 constants drift check OK ({len(checked)} constants matched)")
 PY
 
 echo "Checking HV46 mirrored constants against cvm-hv and hv-abi..."
