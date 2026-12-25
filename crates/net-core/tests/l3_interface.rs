@@ -531,6 +531,15 @@ impl UntypedSliceOps for FaultDma {
 fn boot_info_config_valid_and_boundary_cases() {
     let bi = valid_boot_info();
     let cfg = L3Config::from_boot_info(&bi, 0xCAFE_BABE_1234_5678).unwrap();
+    let dbg = format!("{cfg:?}");
+    assert!(
+        dbg.contains("[redacted]"),
+        "Debug must redact random_seed: {dbg}"
+    );
+    assert!(
+        !dbg.contains("14627332234625209976") && !dbg.contains("cafebabe"),
+        "Debug leaked random_seed: {dbg}"
+    );
     assert_eq!(cfg.ipv4_octets(), [10, 0, 2, 2]);
     assert_eq!(cfg.ipv4_addr(), Ipv4Address::new(10, 0, 2, 2));
     assert_eq!(cfg.ipv4_prefix_len(), 30);
@@ -756,6 +765,39 @@ fn boot_info_config_rejects_all_invalid_inputs() {
             0x1234_5678_9ABC_DEF0
         ),
         Err(L3ConfigError::InvalidMss { mss: 0, max: 1460 })
+    );
+    for small_mss in [400u16, 535u16] {
+        assert_eq!(
+            L3Config::new(
+                [10, 0, 2, 2],
+                30,
+                [10, 0, 2, 1],
+                1500,
+                small_mss,
+                0x1234_5678_9ABC_DEF0
+            ),
+            Err(L3ConfigError::InvalidMss {
+                mss: small_mss,
+                max: 1460
+            })
+        );
+    }
+    assert!(L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 536, 0x1234).is_ok());
+    let (tr_bad_mtu, _p) = MemTransport::pair(2, 2);
+    assert_eq!(
+        NetDevice::try_new(tr_bad_mtu, 0, 0).err(),
+        Some(L3ConfigError::InvalidMtu {
+            mtu: 0,
+            min: MIN_EXT_MTU
+        })
+    );
+    let (tr_bad_mss, _p2) = MemTransport::pair(2, 2);
+    assert_eq!(
+        NetDevice::try_new(tr_bad_mss, 1500, 400).err(),
+        Some(L3ConfigError::InvalidMss {
+            mss: 400,
+            max: 1460
+        })
     );
     assert_eq!(
         L3Config::new(
@@ -1899,6 +1941,9 @@ fn checksum_known_answer_vectors_and_framing_boundaries() {
         !(ref_sum as u16)
     );
 
+    // Multi-pass carry fold: 0x0001_FFFF -> 0x0001_0000 -> 0x0001 -> !0x0001 = 0xFFFE.
+    assert_eq!(fold_checksum(0x0001_FFFF), 0xFFFE);
+
     // Standard IPv4 header checksum known-answer vectors (0xb861 and 0xb1e6).
     let ipv4_vec1 = [
         0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8, 0x00,
@@ -1910,6 +1955,9 @@ fn checksum_known_answer_vectors_and_framing_boundaries() {
     ipv4_vec1_ok[10..12].copy_from_slice(&0xb861u16.to_be_bytes());
     assert!(verify_ipv4_header_checksum(&ipv4_vec1_ok));
     ipv4_vec1_ok[8] ^= 0x01;
+    assert!(!verify_ipv4_header_checksum(&ipv4_vec1_ok));
+    ipv4_vec1_ok[8] ^= 0x01;
+    ipv4_vec1_ok[12] ^= 0x01; // src IP byte 12 must affect header checksum (pins hdr[12..])
     assert!(!verify_ipv4_header_checksum(&ipv4_vec1_ok));
 
     let ipv4_vec2 = [
@@ -1971,19 +2019,27 @@ fn checksum_known_answer_vectors_and_framing_boundaries() {
     );
     assert_eq!(pkt, before);
 
-    // Generic seed path (ICMPv4 with csum_start=20, csum_offset=2, zero seed).
+    // Generic seed path with a non-zero partial seed (pre-sum ICMP payload words into the
+    // checksum field and cover the ICMP header via csum_start=20, csum_offset=2).
     let orig_icmp_csum = [pkt[22], pkt[23]];
-    pkt[22..24].copy_from_slice(&[0, 0]);
-    let hdr_icmp = VirtioNetHdr {
+    let split_off = 28usize; // payload starts here
+    let partial_seed = ones_complement_sum(0, &pkt[split_off..]) as u16;
+    assert_ne!(partial_seed, 0);
+    pkt[22..24].copy_from_slice(&partial_seed.to_be_bytes());
+    let mut split_pkt = pkt.clone();
+    let hdr_generic = VirtioNetHdr {
         flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
         gso_type: VIRTIO_NET_HDR_GSO_NONE,
         csum_start: 20,
         csum_offset: 2,
         ..VirtioNetHdr::plain()
     };
-    complete_partial_checksum(&hdr_icmp, &mut pkt).unwrap();
-    assert_eq!(&pkt[22..24], &orig_icmp_csum);
-    assert!(verify_l4_checksum(&pkt));
+    // Zero the pre-summed payload bytes in a copy so complete_partial_checksum must include
+    // `partial_seed` from the target field to reproduce `orig_icmp_csum` exactly.
+    split_pkt[split_off..].fill(0);
+    complete_partial_checksum(&hdr_generic, &mut split_pkt).unwrap();
+    assert_eq!(&split_pkt[22..24], &orig_icmp_csum);
+    pkt[22..24].copy_from_slice(&orig_icmp_csum);
 
     // Odd csum_offset in generic path must be rejected without mutating buffer.
     let before_odd = pkt.clone();
@@ -2075,7 +2131,7 @@ fn rx_needs_csum_tcp_and_odd_csum_offset_rejected() {
 }
 
 #[test]
-fn gateway_route_forwards_off_subnet_and_no_route_drops() {
+fn gateway_route_installed_and_off_subnet_egress() {
     let (tr, _peer) = MemTransport::pair(8, 8);
     let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1460, 0x7777).unwrap();
     let mut dev = NetDevice::from_config(tr, &cfg);
@@ -2177,4 +2233,222 @@ fn virtio_net_adapter_full_rx_drain_auto_refills_and_delivers_good_frame() {
     assert_eq!(reply.data(), b"still-alive");
     assert!(guest_dev.take_tx_notify());
     assert!(!guest_dev.take_tx_notify());
+}
+
+#[test]
+fn tcp_option_parser_table_and_payload_len() {
+    type OptCase<'a> = (&'a str, &'a [u8], u8, bool, u8, bool, Option<u16>);
+    let cases: &[OptCase<'_>] = &[
+        // (name, opts, tcp_flags, fragmented, raw_data_offset_nibble, expect_clamped, expect_mss)
+        (
+            "opt_len_0_stops",
+            &[2, 0, 2, 4, 0x05, 0xB4, 0, 0],
+            0x02,
+            false,
+            7,
+            false,
+            None,
+        ),
+        (
+            "opt_len_1_stops",
+            &[2, 1, 2, 4, 0x05, 0xB4, 0, 0],
+            0x02,
+            false,
+            7,
+            false,
+            None,
+        ),
+        (
+            "opt_overrun_stops",
+            &[2, 8, 0x05, 0xB4],
+            0x02,
+            false,
+            6,
+            false,
+            None,
+        ),
+        (
+            "kind_as_last_byte",
+            &[1, 1, 1, 2],
+            0x02,
+            false,
+            6,
+            false,
+            None,
+        ),
+        (
+            "eol_before_mss",
+            &[0, 1, 2, 4, 0x05, 0xB4, 0, 0],
+            0x02,
+            false,
+            7,
+            false,
+            None,
+        ),
+        (
+            "non_syn_untouched",
+            &[2, 4, 0x05, 0xB4],
+            0x10, // ACK only
+            false,
+            6,
+            false,
+            Some(1460),
+        ),
+        (
+            "fragmented_syn_untouched",
+            &[2, 4, 0x05, 0xB4],
+            0x02,
+            true,
+            6,
+            false,
+            Some(1460),
+        ),
+        (
+            "mss_len_2_ignored",
+            &[2, 2, 1, 1],
+            0x02,
+            false,
+            6,
+            false,
+            None,
+        ),
+        (
+            "mss_len_6_ignored",
+            &[2, 6, 0x05, 0xB4, 0, 0, 0, 0],
+            0x02,
+            false,
+            7,
+            false,
+            None,
+        ),
+        (
+            "two_mss_options_both_clamped",
+            &[2, 4, 0x05, 0xB4, 2, 4, 0x05, 0xDC],
+            0x02,
+            false,
+            7,
+            true,
+            Some(1200),
+        ),
+    ];
+
+    for &(name, opts, flags, fragmented, doff_nibble, expect_clamped, expect_mss) in cases {
+        let mut pkt = build_tcp_syn_with_options([10, 0, 2, 1], [10, 0, 2, 2], 5000, 6000, opts);
+        pkt[32] = doff_nibble << 4;
+        pkt[33] = flags;
+        if fragmented {
+            pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF flag
+            compute_ipv4_checksum(&mut pkt);
+        }
+        let l4_len = (pkt.len() - 20) as u16;
+        pkt[36..38].copy_from_slice(&[0, 0]);
+        let pseudo = ipv4_pseudo_header_sum([10, 0, 2, 1], [10, 0, 2, 2], IP_PROTO_TCP, l4_len);
+        let csum = fold_checksum(ones_complement_sum(pseudo, &pkt[20..]));
+        pkt[36..38].copy_from_slice(&csum.to_be_bytes());
+
+        assert_eq!(
+            clamp_tcp_mss_ipv4(&mut pkt, 1200),
+            Ok(expect_clamped),
+            "case {name}"
+        );
+        if !fragmented {
+            assert!(verify_l4_checksum(&pkt), "case {name} broke TCP checksum");
+        }
+        if name == "two_mss_options_both_clamped" {
+            let m1 = u16::from_be_bytes([pkt[42], pkt[43]]);
+            let m2 = u16::from_be_bytes([pkt[46], pkt[47]]);
+            assert_eq!((m1, m2), (1200, 1200));
+        } else if name == "non_syn_untouched" {
+            assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 1460);
+        } else if let Some(want) = expect_mss {
+            assert_eq!(
+                parse_tcp_syn_seq_and_mss(&pkt).unwrap().1,
+                Some(want),
+                "case {name}"
+            );
+        }
+    }
+
+    // data_offset < 20 and data_offset > l4.len() must return Ok(false) / None without panicking.
+    let mut short_doff = build_tcp_ipv4([10, 0, 2, 1], [10, 0, 2, 2], 5000, 6000, b"hi");
+    short_doff[32] = 0x40; // 16 bytes < 20
+    assert_eq!(clamp_tcp_mss_ipv4(&mut short_doff, 1200), Ok(false));
+    assert_eq!(tcp_payload_len(&short_doff), None);
+
+    let mut huge_doff = build_tcp_ipv4([10, 0, 2, 1], [10, 0, 2, 2], 5000, 6000, b"hi");
+    huge_doff[32] = 0xF0; // 60 bytes > l4.len() (22)
+    huge_doff[33] = 0x02;
+    assert_eq!(clamp_tcp_mss_ipv4(&mut huge_doff, 1200), Ok(false));
+    assert_eq!(tcp_payload_len(&huge_doff), None);
+
+    // tcp_payload_len with TCP options (data_offset = 28 bytes).
+    let mut with_opts = build_tcp_syn_with_options(
+        [10, 0, 2, 1],
+        [10, 0, 2, 2],
+        5000,
+        6000,
+        &[2, 4, 0x05, 0xB4, 1, 1, 1, 1],
+    );
+    with_opts.extend_from_slice(b"payload-5");
+    let new_total = with_opts.len() as u16;
+    with_opts[2..4].copy_from_slice(&new_total.to_be_bytes());
+    compute_ipv4_checksum(&mut with_opts);
+    assert_eq!(tcp_payload_len(&with_opts), Some(9));
+}
+
+#[test]
+fn tx_tcp_payload_over_ext_mss_dropped_and_adapter_rx_notify_and_loop_bound() {
+    // 1. Direct NetDevice::transmit drop guard: TCP payload > ext_mss must be dropped without emit.
+    let (tr, _peer) = MemTransport::pair(8, 8);
+    let cfg = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], 1500, 1200, 0x3333).unwrap();
+    let mut dev = NetDevice::from_config(tr, &cfg);
+    let oversized_tcp = build_tcp_ipv4([10, 0, 2, 2], [10, 0, 2, 1], 40000, 80, &[0xAA; 1201]);
+    assert_eq!(oversized_tcp.len(), 1241);
+    assert!(oversized_tcp.len() <= 1500);
+    let tok = dev.transmit(Instant::from_millis(0)).unwrap();
+    tok.consume(oversized_tcp.len(), |buf| {
+        buf.copy_from_slice(&oversized_tcp)
+    });
+    assert_eq!(dev.stats().tx_dropped_oversized, 1);
+    assert_eq!(dev.stats().tx_packets, 0);
+    assert!(dev.transport().tx_log().is_empty());
+
+    // 2. Bounded malformed Rx loop: 97 bad frames -> single receive() stops at NET_RX_SLOTS (96).
+    dev.fill_rx().unwrap();
+    for _ in 0..(NET_RX_SLOTS + 1) {
+        dev.transport().inject_raw_rx(VirtioNetHdr::plain(), vec![]);
+    }
+    assert!(dev.receive(Instant::from_millis(1)).is_none());
+    assert_eq!(dev.stats().rx_dropped_empty, NET_RX_SLOTS as u64);
+    assert!(dev.receive(Instant::from_millis(2)).is_none());
+    assert_eq!(dev.stats().rx_dropped_empty, (NET_RX_SLOTS + 1) as u64);
+    dev.transport().assert_no_leaks();
+
+    // 3. VirtioNetAdapter::repost_rx_token latches pending_rx_notify on avail_event load error,
+    //    and reset() clears pending_rx_notify cleanly.
+    let raw_dma = MockDmaRegion::new(STATIC_DMA_ARENA_SIZE);
+    let fault_dma = FaultDma::new(raw_dma.clone());
+    let virtio = VirtioNetDevice::init_default(REQUIRED_NET_FEATURES, &fault_dma).unwrap();
+    let mut adapter = VirtioNetAdapter::new(virtio, fault_dma.clone());
+    let mut link = FakeNetPeer::new(raw_dma);
+
+    assert_eq!(adapter.fill_rx().unwrap().posted, NET_RX_SLOTS);
+    let icmp = build_icmp_echo_req([10, 0, 2, 1], [10, 0, 2, 2], 1, 1, b"repost");
+    assert!(link.deliver_rx(VirtioNetHdr::plain(), &icmp));
+    let (tok, _hdr, _len) = adapter.poll_rx_token().unwrap().unwrap();
+
+    let rx_avail_event_off = VIRTIO_NET_RX_RING.offset + USED_AVAIL_EVENT_OFFSET;
+    *fault_dma.fail_load_u16_at.borrow_mut() = Some(rx_avail_event_off);
+    assert_eq!(
+        adapter.repost_rx_token(tok),
+        Err(TransportError::Virtio(NetError::Virtio(
+            VirtioError::Frame(FrameError::OutOfBounds)
+        )))
+    );
+    assert!(adapter.has_pending_rx_notify());
+    *fault_dma.fail_load_u16_at.borrow_mut() = None;
+    adapter.reset().unwrap();
+    assert!(!adapter.has_pending_rx_notify());
+    assert_eq!(adapter.slot_counts().rx_free, NET_RX_SLOTS);
+    assert_eq!(adapter.slot_counts().rx_in_flight, 0);
 }

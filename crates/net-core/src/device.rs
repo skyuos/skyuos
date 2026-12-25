@@ -24,8 +24,9 @@ use virtio_guest::net::{
 use crate::checksum::{
     clamp_tcp_mss_ipv4, complete_partial_checksum, tcp_payload_len, validate_ipv4_l3_frame,
 };
-use crate::config::L3Config;
+use crate::config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
 use crate::transport::{NetTokenTransport, TransportError, TransportSlotCounts};
+use hv_abi::MIN_EXT_MTU;
 
 /// Offload metadata captured from an inbound [`VirtioNetHdr`] (hook for `NET02`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +110,8 @@ impl<T: NetTokenTransport> NetDevice<T> {
     /// Creates a new [`NetDevice`] bounded by `ext_mtu` (interface MTU for IP/UDP/ICMP) and
     /// `ext_mss` (maximum TCP segment payload and advertised/accepted SYN MSS).
     ///
-    /// Note: callers normally use [`Self::from_config`], which pairs this device directly with
-    /// a validated [`L3Config`].
+    /// Prefer [`Self::from_config`] or [`Self::try_new`] so invalid MTU/MSS bounds are
+    /// rejected fail-closed.
     pub fn new(transport: T, ext_mtu: u16, ext_mss: u16) -> Self {
         let rx_buf = vec![0u8; NET_MAX_PAYLOAD_LEN].into_boxed_slice();
         let tx_buf = vec![0u8; usize::from(ext_mtu)].into_boxed_slice();
@@ -125,6 +126,25 @@ impl<T: NetTokenTransport> NetDevice<T> {
             rx_notify_needed: false,
             tx_notify_needed: false,
         }
+    }
+
+    /// Validates `ext_mtu >= MIN_EXT_MTU` and `MIN_TCP_MSS <= ext_mss <= ext_mtu - 40` before
+    /// constructing a [`NetDevice`].
+    pub fn try_new(transport: T, ext_mtu: u16, ext_mss: u16) -> Result<Self, L3ConfigError> {
+        if ext_mtu < MIN_EXT_MTU {
+            return Err(L3ConfigError::InvalidMtu {
+                mtu: ext_mtu,
+                min: MIN_EXT_MTU,
+            });
+        }
+        let max_mss = ext_mtu.saturating_sub(IPV4_TCP_BASE_HDR_LEN);
+        if !(MIN_TCP_MSS..=max_mss).contains(&ext_mss) {
+            return Err(L3ConfigError::InvalidMss {
+                mss: ext_mss,
+                max: max_mss,
+            });
+        }
+        Ok(Self::new(transport, ext_mtu, ext_mss))
     }
 
     /// Creates a new [`NetDevice`] configured directly from a validated [`L3Config`].
@@ -303,8 +323,9 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
     }
 }
 
-/// Upper bound on Rx completions inspected in a single [`Device::receive`] call so a peer
-/// completing reposted buffers continuously cannot starve the guest polling loop.
+/// Upper bound on malformed/dropped Rx completions skipped in a single [`Device::receive`]
+/// call so invalid frames cannot spin indefinitely (valid ingress frames remain drained by
+/// `smoltcp`'s own ingress loop).
 const MAX_RX_LOOP_ITERS: usize = NET_RX_SLOTS;
 
 impl<T: NetTokenTransport> Device for NetDevice<T> {

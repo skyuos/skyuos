@@ -28,7 +28,7 @@ pub use checksum::{
     IP_PROTO_TCP, IP_PROTO_UDP, MAX_IPV4_HDR_LEN, MIN_IPV4_HDR_LEN, TCP_CSUM_OFFSET,
     UDP_CSUM_OFFSET,
 };
-pub use config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN};
+pub use config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
 pub use device::{NetDevice, NetRxToken, NetStats, NetTxToken, RxPacketMeta};
 pub use iface::{instant_from_nanos, L3Interface};
 pub use transport::{

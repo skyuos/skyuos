@@ -9,6 +9,13 @@ use smoltcp::wire::{Ipv4Address, Ipv4Cidr};
 /// `ext_mss` (design §7.1).
 pub const IPV4_TCP_BASE_HDR_LEN: u16 = 40;
 
+/// Minimum accepted TCP MSS in bytes (`smoltcp`'s RFC 879 default MSS when a peer omits the
+/// MSS option, matching `hv_abi::MIN_EXT_MTU - 40 = 536`).
+///
+/// Rejecting `ext_mss < MIN_TCP_MSS` guarantees a peer omitting the MSS option cannot cause
+/// `smoltcp` to emit segments larger than `ext_mss` that the Tx safety cap would drop.
+pub const MIN_TCP_MSS: u16 = 536;
+
 /// Errors returned when constructing or validating an [`L3Config`] or initializing an
 /// [`L3Interface`](crate::L3Interface).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +46,7 @@ pub enum L3ConfigError {
         /// Minimum allowed MTU ([`MIN_EXT_MTU`]).
         min: u16,
     },
-    /// External TCP MSS is `0` or exceeds `ext_mtu - 40`.
+    /// External TCP MSS is below [`MIN_TCP_MSS`] (`536`) or exceeds `ext_mtu - 40`.
     InvalidMss {
         /// Observed `ext_mss`.
         mss: u16,
@@ -84,7 +91,7 @@ impl fmt::Display for L3ConfigError {
                 write!(f, "invalid ext_mtu={mtu}, must be >= {min}")
             }
             Self::InvalidMss { mss, max } => {
-                write!(f, "invalid ext_mss={mss}, must be in 1..={max}")
+                write!(f, "invalid ext_mss={mss}, must be in {MIN_TCP_MSS}..={max}")
             }
             Self::AddressTableFull => f.write_str("smoltcp IP address table is full"),
             Self::RouteTableFull => f.write_str("smoltcp route table is full"),
@@ -109,7 +116,10 @@ impl fmt::Display for L3ConfigError {
 impl core::error::Error for L3ConfigError {}
 
 /// Validated point-to-point L3 IPv4 interface configuration derived from [`BootInfo`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Implements a custom [`fmt::Debug`] that redacts `random_seed` so logs do not expose the
+/// TCP ISN PRNG seed.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct L3Config {
     ipv4_addr: [u8; 4],
     ipv4_prefix_len: u8,
@@ -117,6 +127,19 @@ pub struct L3Config {
     ext_mtu: u16,
     ext_mss: u16,
     random_seed: u64,
+}
+
+impl fmt::Debug for L3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("L3Config")
+            .field("ipv4_addr", &self.ipv4_addr)
+            .field("ipv4_prefix_len", &self.ipv4_prefix_len)
+            .field("ipv4_gateway", &self.ipv4_gateway)
+            .field("ext_mtu", &self.ext_mtu)
+            .field("ext_mss", &self.ext_mss)
+            .field("random_seed", &"[redacted]")
+            .finish()
+    }
 }
 
 impl L3Config {
@@ -161,7 +184,7 @@ impl L3Config {
     /// - Subnet network or directed broadcast addresses for prefixes `<= 30` (checking the
     ///   gateway only when it lies inside the guest's subnet)
     /// - `ext_mtu < hv_abi::MIN_EXT_MTU` (`576`)
-    /// - `ext_mss == 0 || ext_mss > ext_mtu - 40`
+    /// - `ext_mss < MIN_TCP_MSS` (`536`) or `ext_mss > ext_mtu - 40`
     pub const fn new(
         ipv4_addr: [u8; 4],
         ipv4_prefix_len: u8,
@@ -205,7 +228,7 @@ impl L3Config {
             });
         }
         let max_mss = ext_mtu.saturating_sub(IPV4_TCP_BASE_HDR_LEN);
-        if ext_mss == 0 || ext_mss > max_mss {
+        if ext_mss < MIN_TCP_MSS || ext_mss > max_mss {
             return Err(L3ConfigError::InvalidMss {
                 mss: ext_mss,
                 max: max_mss,
