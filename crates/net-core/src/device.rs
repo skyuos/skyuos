@@ -4,31 +4,46 @@
 //! `usize::from(ext_mtu)` (never `65_536`), so UDP, QUIC, and ICMP stacks never emit datagrams
 //! larger than the external path MTU.
 //!
-//! In `NET01`, checksum capabilities are honestly configured as software
-//! ([`ChecksumCapabilities::default`], i.e. `Checksum::Both` for IPv4, TCP, UDP, and ICMPv4),
-//! matching [`VirtioNetHdr::plain`] on Tx. Inbound `GSO_NONE` frames carrying
-//! `VIRTIO_NET_HDR_F_NEEDS_CSUM` have their partial checksum completed in software before
-//! entering `smoltcp`; inbound `GSO_TCPV4` super-frames are validated and safely counted as
-//! `rx_dropped_gso_unsupported` until `NET02` adds TCP GSO/GRO handling.
+//! In `NET02`, `smoltcp 0.14.0`'s `segmentation-offload` capability is advertised for TCPv4 up
+//! to [`NET_MAX_PAYLOAD_LEN`] (`65_524` bytes), with `caps.checksum.tcp = Checksum::Rx` (as
+//! asserted by `smoltcp::iface::Interface::new`) and `Checksum::Both` kept for IPv4, UDP, and
+//! ICMPv4:
+//! - Outbound TCP super-segments (`segmentation_offload_size.is_some()`) are prepared via
+//!   [`prepare_tx_gso_tcpv4`] with `NEEDS_CSUM | GSO_TCPV4`, `gso_size <= ext_mss`, and the
+//!   uncomplemented IPv4 pseudo-header sum (Virtio 1.2 §5.1.6.2).
+//! - Outbound non-GSO TCP segments have their RFC 1071 checksum finalized in software via
+//!   [`fill_tcp_checksum_ipv4`] (after MSS clamping) and emit [`VirtioNetHdr::plain`].
+//! - Inbound `GSO_NONE` frames carrying `NEEDS_CSUM` have their partial checksum completed in
+//!   software before entering `smoltcp`.
+//! - Inbound `GSO_TCPV4` super-frames are validated against all §7.1 checks via
+//!   [`validate_and_prepare_rx_gso_tcpv4`]; when `NEEDS_CSUM` is set, the TCP checksum is
+//!   completed in software so `smoltcp`'s `Checksum::Rx` verifies it honestly, whereas
+//!   `flags == 0` / `DATA_VALID` retain their wire checksum so corrupt frames are dropped.
 
 use alloc::boxed::Box;
 use alloc::vec;
+use core::num::{NonZeroU16, NonZeroUsize};
 
-use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
+use smoltcp::phy::{
+    self, Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta,
+    SegmentationCapabilities,
+};
 use smoltcp::time::Instant;
 use virtio_guest::net::{
     VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, VIRTIO_NET_HDR_F_NEEDS_CSUM,
-    VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
 };
 
 use crate::checksum::{
-    clamp_tcp_mss_ipv4, complete_partial_checksum, tcp_payload_len, validate_ipv4_l3_frame,
+    clamp_tcp_mss_ipv4, complete_partial_checksum, fill_tcp_checksum_ipv4, tcp_payload_len,
+    validate_ipv4_l3_frame,
 };
 use crate::config::{L3Config, L3ConfigError, IPV4_TCP_BASE_HDR_LEN, MIN_TCP_MSS};
+use crate::gso::{prepare_tx_gso_tcpv4, validate_and_prepare_rx_gso_tcpv4};
 use crate::transport::{NetTokenTransport, TransportError, TransportSlotCounts};
 use hv_abi::MIN_EXT_MTU;
 
-/// Offload metadata captured from an inbound [`VirtioNetHdr`] (hook for `NET02`).
+/// Offload metadata captured from an inbound [`VirtioNetHdr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxPacketMeta {
     /// Validated 12-byte Virtio header from the transport token.
@@ -42,6 +57,8 @@ pub struct RxPacketMeta {
 pub struct NetStats {
     /// Valid inbound packets delivered to `smoltcp`.
     pub rx_packets: u64,
+    /// Valid inbound `GSO_TCPV4` super-segments delivered to `smoltcp`.
+    pub rx_gso_segments: u64,
     /// Total L3 payload bytes delivered to `smoltcp`.
     pub rx_bytes: u64,
     /// Inbound TCP `SYN`/`SYN-ACK` packets whose MSS option was clamped to `ext_mss`.
@@ -56,7 +73,10 @@ pub struct NetStats {
     pub rx_dropped_malformed: u64,
     /// Inbound frames dropped for invalid `NEEDS_CSUM` partial checksum completion.
     pub rx_dropped_bad_csum: u64,
-    /// Inbound `GSO_TCPV4` super-frames dropped in `NET01` (pending `NET02`).
+    /// Inbound `GSO_TCPV4` super-frames dropped for failing §7.1 validation checks.
+    pub rx_dropped_bad_gso: u64,
+    /// Legacy counter retained for compatibility (always `0` in `NET02`; non-TCPv4 GSO types
+    /// are rejected earlier as `rx_dropped_bad_hdr` by `VirtioNetHdr::validate_rx`).
     pub rx_dropped_gso_unsupported: u64,
     /// Transport-level errors during Rx polling or payload copy.
     pub rx_transport_errors: u64,
@@ -64,14 +84,21 @@ pub struct NetStats {
     pub rx_repost_errors: u64,
     /// Outbound packets submitted to the transport.
     pub tx_packets: u64,
+    /// Outbound `GSO_TCPV4` super-segments submitted to the transport.
+    pub tx_gso_segments: u64,
     /// Total L3 payload bytes submitted to the transport.
     pub tx_bytes: u64,
     /// Outbound TCP `SYN`/`SYN-ACK` packets whose MSS option was clamped to `ext_mss`.
     pub tx_mss_clamped: u64,
     /// Outbound packets dropped for having `len == 0`.
     pub tx_dropped_empty: u64,
-    /// Outbound packets dropped for exceeding `ext_mtu` or TCP payload exceeding `ext_mss`.
+    /// Outbound packets dropped for exceeding `ext_mtu` (non-GSO), [`NET_MAX_PAYLOAD_LEN`]
+    /// (GSO), or non-GSO TCP payload exceeding `ext_mss`.
     pub tx_dropped_oversized: u64,
+    /// Outbound `GSO_TCPV4` super-segments dropped for failing §7.1 validation checks.
+    pub tx_dropped_bad_gso: u64,
+    /// Outbound non-GSO frames dropped for failing IPv4 L3 framing validation (incl. IPv6).
+    pub tx_dropped_malformed: u64,
     /// Outbound attempts deferred because no Tx slot/descriptor was available.
     pub tx_busy: u64,
     /// Transport-level errors during Tx submission or reclaim.
@@ -82,9 +109,9 @@ pub struct NetStats {
 
 /// `smoltcp` `Medium::Ip` device backed by a 64 KiB [`NetTokenTransport`].
 ///
-/// The Rx scratch buffer (`65_524` bytes) and Tx scratch buffer (`ext_mtu` bytes) are
-/// heap-allocated once at construction so guest kernel stacks never carry 64 KiB locals and
-/// the steady-state datapath performs zero heap allocations.
+/// Both scratch buffers (`65_524` bytes each for Rx and Tx) are heap-allocated once at
+/// construction so guest kernel stacks never carry 64 KiB locals and the steady-state datapath
+/// performs zero heap allocations.
 ///
 /// Drop-safety invariant:
 /// - [`NetDevice::receive`] copies the inbound payload into `rx_buf` and immediately
@@ -114,7 +141,7 @@ impl<T: NetTokenTransport> NetDevice<T> {
     /// rejected fail-closed.
     pub fn new(transport: T, ext_mtu: u16, ext_mss: u16) -> Self {
         let rx_buf = vec![0u8; NET_MAX_PAYLOAD_LEN].into_boxed_slice();
-        let tx_buf = vec![0u8; usize::from(ext_mtu)].into_boxed_slice();
+        let tx_buf = vec![0u8; NET_MAX_PAYLOAD_LEN].into_boxed_slice();
         Self {
             transport,
             ext_mtu,
@@ -259,15 +286,23 @@ impl<'a> phy::RxToken for NetRxToken<'a> {
     {
         f(self.buf)
     }
+
+    fn meta(&self) -> PacketMeta {
+        let mut meta = PacketMeta::default();
+        if self.meta.header.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
+            meta.segmentation_offload_size = NonZeroU16::new(self.meta.header.gso_size);
+        }
+        meta
+    }
 }
 
-/// Drop-safe `smoltcp::phy::TxToken` that validates bounds and submits a plain L3 frame.
+/// Drop-safe `smoltcp::phy::TxToken` that validates bounds and submits either a plain L3 frame
+/// (bounded by `ext_mtu`) or a `GSO_TCPV4` super-segment (bounded by [`NET_MAX_PAYLOAD_LEN`]).
 ///
-/// If [`phy::TxToken::consume`] is called with `len == 0` or `len > ext_mtu`, it invokes
-/// `f(&mut [])`, increments the corresponding drop counter, and does **not** emit an
-/// oversized or empty packet to the transport. (`smoltcp` never requests `len > ext_mtu`
-/// without fragmentation enabled; direct callers passing an oversized `len` must check
-/// `buf.len()` before indexing.)
+/// If [`phy::TxToken::consume`] is called with `len == 0` or `len` above the active limit
+/// (`ext_mtu` when `segmentation_offload_size` is `None`, or `NET_MAX_PAYLOAD_LEN` when `Some`),
+/// it invokes `f(&mut [])`, increments the corresponding drop counter, and does **not** emit an
+/// oversized or empty packet to the transport.
 pub struct NetTxToken<'a, T: NetTokenTransport> {
     transport: &'a mut T,
     tx_buf: &'a mut [u8],
@@ -275,6 +310,7 @@ pub struct NetTxToken<'a, T: NetTokenTransport> {
     ext_mss: u16,
     stats: &'a mut NetStats,
     tx_notify_needed: &'a mut bool,
+    meta: PacketMeta,
 }
 
 impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
@@ -283,30 +319,58 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
         F: FnOnce(&mut [u8]) -> R,
     {
         let mtu = usize::from(self.ext_mtu);
+        let requested_gso = self.meta.segmentation_offload_size;
+        let max_len = if requested_gso.is_some() {
+            NET_MAX_PAYLOAD_LEN.min(self.tx_buf.len())
+        } else {
+            mtu.min(self.tx_buf.len()).min(NET_MAX_PAYLOAD_LEN)
+        };
         if len == 0 {
             self.stats.tx_dropped_empty += 1;
             return f(&mut []);
         }
-        if len > mtu || len > self.tx_buf.len() || len > NET_MAX_PAYLOAD_LEN {
+        if len > max_len {
             self.stats.tx_dropped_oversized += 1;
             return f(&mut []);
         }
 
         let buf = &mut self.tx_buf[..len];
         let result = f(buf);
-        if matches!(clamp_tcp_mss_ipv4(buf, self.ext_mss), Ok(true)) {
-            self.stats.tx_mss_clamped += 1;
-        }
-        if let Some(payload_len) = tcp_payload_len(buf) {
-            if payload_len > usize::from(self.ext_mss) {
-                self.stats.tx_dropped_oversized += 1;
+
+        let (hdr, is_gso) = if let Some(gso_size) = requested_gso {
+            match prepare_tx_gso_tcpv4(buf, gso_size.get(), self.ext_mss) {
+                Ok(hdr) => (hdr, true),
+                Err(_) => {
+                    self.stats.tx_dropped_bad_gso += 1;
+                    return result;
+                }
+            }
+        } else {
+            if validate_ipv4_l3_frame(buf).is_err() {
+                self.stats.tx_dropped_malformed += 1;
                 return result;
             }
-        }
-        let hdr = VirtioNetHdr::plain();
+            if matches!(clamp_tcp_mss_ipv4(buf, self.ext_mss), Ok(true)) {
+                self.stats.tx_mss_clamped += 1;
+            }
+            if let Some(payload_len) = tcp_payload_len(buf) {
+                if payload_len > usize::from(self.ext_mss) {
+                    self.stats.tx_dropped_oversized += 1;
+                    return result;
+                }
+            }
+            // smoltcp leaves the TCP checksum zeroed when caps.checksum.tcp == Checksum::Rx;
+            // finalize non-GSO TCP frames honestly before emitting VirtioNetHdr::plain().
+            let _ = fill_tcp_checksum_ipv4(buf);
+            (VirtioNetHdr::plain(), false)
+        };
+
         match self.transport.submit_tx(&hdr, buf) {
             Ok(should_notify) => {
                 self.stats.tx_packets += 1;
+                if is_gso {
+                    self.stats.tx_gso_segments += 1;
+                }
                 self.stats.tx_bytes += len as u64;
                 if should_notify {
                     *self.tx_notify_needed = true;
@@ -320,6 +384,10 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
             }
         }
         result
+    }
+
+    fn set_meta(&mut self, meta: PacketMeta) {
+        self.meta = meta;
     }
 }
 
@@ -387,13 +455,13 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
                 self.repost_token(token);
                 continue;
             }
-            if hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE {
-                // Safe bounds check only; NET02 handles GSO_TCPV4 super-segments.
+            let is_gso = hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4;
+            if !is_gso && hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE {
                 self.stats.rx_dropped_gso_unsupported += 1;
                 self.repost_token(token);
                 continue;
             }
-            if payload_len > max_non_gso {
+            if !is_gso && payload_len > max_non_gso {
                 self.stats.rx_dropped_oversized += 1;
                 self.repost_token(token);
                 continue;
@@ -411,33 +479,43 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             }
 
             let pkt = &mut self.rx_buf[..payload_len];
-            // Reachable for custom transports or odd csum_offset values even after validate_rx.
-            if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
-                && complete_partial_checksum(&hdr, pkt).is_err()
-            {
-                self.stats.rx_dropped_bad_csum += 1;
-                continue;
-            }
-            if validate_ipv4_l3_frame(pkt).is_err() {
-                self.stats.rx_dropped_malformed += 1;
-                continue;
-            }
-            // Clamp inbound SYN/SYN-ACK MSS to ext_mss via RFC 1624 incremental checksum update
-            // so smoltcp's effective send MSS stays <= ext_mss while UDP/ICMP keep full ext_mtu.
-            if matches!(clamp_tcp_mss_ipv4(pkt, self.ext_mss), Ok(true)) {
-                self.stats.rx_mss_clamped += 1;
+            if is_gso {
+                if validate_and_prepare_rx_gso_tcpv4(&hdr, pkt, self.ext_mss).is_err() {
+                    self.stats.rx_dropped_bad_gso += 1;
+                    continue;
+                }
+            } else {
+                // Reachable for custom transports or odd csum_offset values even after validate_rx.
+                if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
+                    && complete_partial_checksum(&hdr, pkt).is_err()
+                {
+                    self.stats.rx_dropped_bad_csum += 1;
+                    continue;
+                }
+                if validate_ipv4_l3_frame(pkt).is_err() {
+                    self.stats.rx_dropped_malformed += 1;
+                    continue;
+                }
+                // Clamp inbound SYN/SYN-ACK MSS to ext_mss via RFC 1624 incremental checksum update
+                // so smoltcp's effective send MSS stays <= ext_mss while UDP/ICMP keep full ext_mtu.
+                if matches!(clamp_tcp_mss_ipv4(pkt, self.ext_mss), Ok(true)) {
+                    self.stats.rx_mss_clamped += 1;
+                }
             }
 
-            accepted = Some((hdr, payload_len));
+            accepted = Some((hdr, payload_len, is_gso));
             break;
         }
 
-        let (hdr, payload_len) = accepted?;
+        let (hdr, payload_len, is_gso) = accepted?;
         let meta = RxPacketMeta {
             header: hdr,
             payload_len,
         };
         self.stats.rx_packets += 1;
+        if is_gso {
+            self.stats.rx_gso_segments += 1;
+        }
         self.stats.rx_bytes += payload_len as u64;
         self.last_rx_meta = Some(meta);
 
@@ -452,6 +530,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
+            meta: PacketMeta::default(),
         };
         Some((rx, tx))
     }
@@ -469,6 +548,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
+            meta: PacketMeta::default(),
         })
     }
 
@@ -478,9 +558,18 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
         // CRITICAL §7.1 invariant: interface MTU is the external path MTU, NEVER 65_536.
         caps.max_transmission_unit = usize::from(self.ext_mtu);
         caps.max_burst_size = None;
-        // Honest software checksums: NET01 sends VirtioNetHdr::plain() on Tx and verifies
-        // checksums in software on Rx (completing NEEDS_CSUM on GSO_NONE frames first).
-        caps.checksum = ChecksumCapabilities::default();
+        // smoltcp segmentation-offload requires !caps.checksum.tcp.tx(). IPv4, UDP, and ICMPv4
+        // remain Checksum::Both; TCP verifies honestly in software on Rx and offloads/finalizes
+        // in NetTxToken on Tx.
+        let mut checksum = ChecksumCapabilities::default();
+        checksum.tcp = Checksum::Rx;
+        caps.checksum = checksum;
+        let mut seg = SegmentationCapabilities::default();
+        seg.tcpv4 = NonZeroUsize::new(NET_MAX_PAYLOAD_LEN);
+        // proto-ipv6 is enabled only to work around an upstream smoltcp 0.14.0 cfg oversight
+        // at src/iface/interface/mod.rs:217; SkyuOS M4 is strictly IPv4-only.
+        seg.tcpv6 = None;
+        caps.segmentation = seg;
         caps
     }
 }
