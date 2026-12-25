@@ -17,3 +17,6 @@ test-console = ["hv-abi/test-console"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

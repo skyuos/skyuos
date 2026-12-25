@@ -1261,16 +1261,43 @@ pub fn request_terminate<O: SnpHardwareOps>(
     Ok(())
 }
 
-/// Verifies that `range` is non-empty, 4 KiB-aligned, non-overflowing, below
-/// [`MAX_HPA_END`], strictly inside [`StaticPartitionMap::swiotlb`], and
-/// disjoint from `hv_reserved`, `pt_pool`, and every partition slice.
-///
-/// This is the core §3.3 Invariant 4 confinement gate enforced on every
-/// `Private -> Shared` transition, GHCB registration, and shared-page revocation.
-pub fn verify_shared_range_in_swiotlb(
+/// Core confinement checks for [`verify_shared_range_in_swiotlb`] given an
+/// already-validated `map` and `swiotlb`.
+pub(crate) fn verify_shared_range_against_validated_map(
     range: HpaRange,
     map: &StaticPartitionMap,
+    swiotlb: HpaRange,
 ) -> Result<(), SnpError> {
+    verify_shared_range_bounds(range)?;
+    if !is_hpa_range_in_swiotlb(swiotlb, range.base, range.len) {
+        return Err(SnpError::SharedRangeOutsideSwiotlb {
+            base: range.base,
+            len: range.len,
+        });
+    }
+    if range.overlaps(&map.hv_reserved) || range.overlaps(&map.pt_pool.hpa) {
+        return Err(SnpError::SharedRangeOutsideSwiotlb {
+            base: range.base,
+            len: range.len,
+        });
+    }
+    let limit = map.partition_count.min(map.partitions.len());
+    let mut i = 0usize;
+    while i < limit {
+        if let Some(ref slice) = map.partitions[i] {
+            if range.overlaps(&slice.hpa) {
+                return Err(SnpError::SharedRangeOutsideSwiotlb {
+                    base: range.base,
+                    len: range.len,
+                });
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn verify_shared_range_bounds(range: HpaRange) -> Result<(), SnpError> {
     if range.is_empty() {
         return Err(SnpError::SharedRangeEmptyOrOverflow {
             base: range.base,
@@ -1295,33 +1322,27 @@ pub fn verify_shared_range_in_swiotlb(
             len: range.len,
         });
     }
+    Ok(())
+}
+
+/// Verifies that `range` is non-empty, 4 KiB-aligned, non-overflowing, below
+/// [`MAX_HPA_END`], strictly inside [`StaticPartitionMap::swiotlb`], and
+/// disjoint from `hv_reserved`, `pt_pool`, and every partition slice.
+///
+/// This is the core §3.3 Invariant 4 confinement gate enforced on every
+/// `Private -> Shared` transition, GHCB registration, and shared-page revocation.
+pub fn verify_shared_range_in_swiotlb(
+    range: HpaRange,
+    map: &StaticPartitionMap,
+) -> Result<(), SnpError> {
+    verify_shared_range_bounds(range)?;
     map.validate()?;
     let swiotlb =
         verify_swiotlb_disjoint(map).map_err(|_| SnpError::SharedRangeOutsideSwiotlb {
             base: range.base,
             len: range.len,
         })?;
-    if !is_hpa_range_in_swiotlb(swiotlb, range.base, range.len) {
-        return Err(SnpError::SharedRangeOutsideSwiotlb {
-            base: range.base,
-            len: range.len,
-        });
-    }
-    if range.overlaps(&map.hv_reserved) || range.overlaps(&map.pt_pool.hpa) {
-        return Err(SnpError::SharedRangeOutsideSwiotlb {
-            base: range.base,
-            len: range.len,
-        });
-    }
-    for slice in map.partitions[..map.partition_count].iter().flatten() {
-        if range.overlaps(&slice.hpa) {
-            return Err(SnpError::SharedRangeOutsideSwiotlb {
-                base: range.base,
-                len: range.len,
-            });
-        }
-    }
-    Ok(())
+    verify_shared_range_against_validated_map(range, map, swiotlb)
 }
 
 /// Registers a single 4 KiB GHCB page GPA via the GHCB MSR protocol

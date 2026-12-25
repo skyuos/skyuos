@@ -1057,6 +1057,45 @@ pub fn tdx_boot_init(
     Ok((info, total))
 }
 
+/// Core confinement checks for [`validate_map_gpa_request`] given an
+/// already-validated `map` and `swiotlb`.
+pub(crate) fn validate_map_gpa_against_validated_map(
+    map: &StaticPartitionMap,
+    swiotlb: HpaRange,
+    shared_bit: u64,
+    raw_gpa: u64,
+    len: u64,
+    to_shared: bool,
+) -> Result<u64, TdxError> {
+    if !is_valid_shared_gpa_bit(shared_bit) {
+        return Err(TdxError::UnsupportedGpaw(shared_bit));
+    }
+    let has_shared = has_shared_gpa_bit(raw_gpa, shared_bit);
+    if has_shared != to_shared {
+        return Err(TdxError::UnexpectedSharedBitPolarity {
+            gpa: raw_gpa,
+            expected_shared: to_shared,
+        });
+    }
+    let base = strip_shared_gpa_bit(raw_gpa, shared_bit);
+    if len == 0 || (base & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
+        return Err(TdxError::InvalidGpaRange { gpa: base, len });
+    }
+    let end = base
+        .checked_add(len)
+        .ok_or(TdxError::InvalidGpaRange { gpa: base, len })?;
+    if end > shared_bit {
+        return Err(TdxError::InvalidGpaRange { gpa: base, len });
+    }
+    if !is_hpa_range_in_swiotlb(swiotlb, base, len) {
+        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
+    }
+    if !is_range_disjoint_from_private_regions(map, HpaRange::new(base, len)) {
+        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
+    }
+    Ok(base)
+}
+
 /// Strict `L0_SWIOTLB` confinement guard for `TDG.VP.VMCALL<MapGPA>` (`HV45`).
 ///
 /// Validates:
@@ -1082,30 +1121,7 @@ pub fn validate_map_gpa_request(
         return Err(TdxError::UnsupportedGpaw(shared_bit));
     }
     let swiotlb = verify_swiotlb_disjoint(map).map_err(|_| TdxError::SwiotlbOverlap)?;
-    let has_shared = has_shared_gpa_bit(raw_gpa, shared_bit);
-    if has_shared != to_shared {
-        return Err(TdxError::UnexpectedSharedBitPolarity {
-            gpa: raw_gpa,
-            expected_shared: to_shared,
-        });
-    }
-    let base = strip_shared_gpa_bit(raw_gpa, shared_bit);
-    if len == 0 || (base & (PAGE_SIZE - 1)) != 0 || (len & (PAGE_SIZE - 1)) != 0 {
-        return Err(TdxError::InvalidGpaRange { gpa: base, len });
-    }
-    let end = base
-        .checked_add(len)
-        .ok_or(TdxError::InvalidGpaRange { gpa: base, len })?;
-    if end > shared_bit {
-        return Err(TdxError::InvalidGpaRange { gpa: base, len });
-    }
-    if !is_hpa_range_in_swiotlb(swiotlb, base, len) {
-        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
-    }
-    if !is_range_disjoint_from_private_regions(map, HpaRange::new(base, len)) {
-        return Err(TdxError::SharedRangeOutsideSwiotlb { gpa: base, len });
-    }
-    Ok(base)
+    validate_map_gpa_against_validated_map(map, swiotlb, shared_bit, raw_gpa, len, to_shared)
 }
 
 /// Converts a range strictly inside `L0_SWIOTLB` to shared (`to_shared = true`)

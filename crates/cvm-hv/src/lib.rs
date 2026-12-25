@@ -32,6 +32,8 @@ pub mod snp_attestation;
 pub mod syscall;
 pub mod tdx;
 pub mod tdx_report;
+#[cfg(any(kani, test))]
+mod tee_kani;
 pub mod uefi_acpi;
 
 pub use address_space::{

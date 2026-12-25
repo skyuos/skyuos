@@ -8,6 +8,7 @@ source "${SCRIPT_DIR}/verify-versions.env"
 
 KANI_PACKAGES=(
     "hv-abi"
+    "cvm-hv"
     "virtio-guest"
     "ostd-hv"
     "partition0-io"
