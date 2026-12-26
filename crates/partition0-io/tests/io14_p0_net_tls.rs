@@ -2928,3 +2928,407 @@ fn alpn_eof_vs_wouldblock_and_drbg_multiblock_distinctness() {
     assert_eq!(ep.read_plaintext(sid, &mut buf), Ok(0));
     assert_eq!(ep.session_state(sid).unwrap(), P0SessionState::Closed);
 }
+
+#[test]
+fn p1_5_more_than_64_small_tls_records_at_fin_do_not_truncate() {
+    // 100 x 100-byte TLS records (10,000 bytes total) followed by clean close_notify + FIN
+    // exceed MAX_PROCESS_ITERS_PER_POLL (64) in one burst and must not falsely truncate.
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(20)),
+        TestKey::ed25519(make_seed(21)),
+        "SkyuOS CA",
+        &["obj.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 20);
+    let mut ep = new_endpoint(20, None);
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "obj.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Encrypt 100 separate 100-byte TLS records and append close_notify before delivering.
+    let expected: Vec<u8> = (0..10_000usize).map(|i| (i * 13 + 7) as u8).collect();
+    let mut wire = Vec::new();
+    let mut scratch = vec![0u8; 512];
+    let conn = srv.conn.as_mut().unwrap();
+    for chunk in expected.chunks(100) {
+        let status = conn.process_tls_records(&mut []);
+        if let Ok(ConnectionState::WriteTraffic(mut wt)) = status.state {
+            let n = wt.encrypt(chunk, &mut scratch).unwrap();
+            wire.extend_from_slice(&scratch[..n]);
+        } else {
+            panic!("expected WriteTraffic");
+        }
+    }
+    let status = conn.process_tls_records(&mut []);
+    if let Ok(ConnectionState::WriteTraffic(mut wt)) = status.state {
+        let n = wt.queue_close_notify(&mut scratch).unwrap();
+        wire.extend_from_slice(&scratch[..n]);
+        srv.sent_close_notify = true;
+    } else {
+        panic!("expected WriteTraffic for close_notify");
+    }
+    srv.outgoing_tls.extend_from_slice(&wire);
+
+    let mut received = Vec::new();
+    let mut tmp = [0u8; 4096];
+    for _ in 0..80 {
+        pump(
+            &mut ep,
+            &mut srv,
+            &mut now_ns,
+            NOW_UNIX_VALID,
+            2,
+            &mut fault,
+        );
+        loop {
+            match ep.read_plaintext(sid, &mut tmp) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                Err(P0NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected truncation/error: {e:?}"),
+            }
+        }
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn p1_6_write_only_caller_detects_rst_under_rx_backpressure() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(22)),
+        TestKey::ed25519(make_seed(23)),
+        "SkyuOS CA",
+        &["rst.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 22);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(22))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(128 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "rst.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Fill client plaintext_rx (> 16 KiB) without reading, then send TCP RST.
+    srv.tx_plaintext.extend(vec![0x5Au8; 40 * 1024]);
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        15,
+        &mut fault,
+    );
+    srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle).abort();
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        10,
+        &mut fault,
+    );
+
+    assert_eq!(
+        ep.write_plaintext(sid, b"ping"),
+        Err(P0NetError::PeerClosedWithoutCloseNotify)
+    );
+}
+
+#[test]
+fn p2_1_slow_reader_drains_60k_body_with_close_notify_and_rst() {
+    // 60,000 B body into 16 KiB plaintext_rx with close_notify followed by TCP RST
+    // must deliver all 60,000 bytes cleanly (not fail with PeerClosedWithoutCloseNotify).
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(24)),
+        TestKey::ed25519(make_seed(25)),
+        "SkyuOS CA",
+        &["slow.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 24);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(24))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(128 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "slow.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    let expected: Vec<u8> = (0..60_000usize).map(|i| (i * 29 + 3) as u8).collect();
+    srv.tx_plaintext.extend(expected.iter().copied());
+    srv.queue_close_notify = true;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        40,
+        &mut fault,
+    );
+    // Simulate peer sending RST after close_notify while client plaintext_rx is backpressured.
+    srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle).abort();
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        5,
+        &mut fault,
+    );
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    for _ in 0..80 {
+        pump(
+            &mut ep,
+            &mut srv,
+            &mut now_ns,
+            NOW_UNIX_VALID,
+            2,
+            &mut fault,
+        );
+        loop {
+            match ep.read_plaintext(sid, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(P0NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected truncation: {e:?}"),
+            }
+        }
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn p2_1_close_with_queued_plaintext_tx_under_rx_backpressure_does_not_hang() {
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(26)),
+        TestKey::ed25519(make_seed(27)),
+        "SkyuOS CA",
+        &["hang.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 26);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(26))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(16 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(128 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "hang.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    // Fill client RX (backpressure) and queue TX, then stop peer and call close().
+    srv.tx_plaintext.extend(vec![0x33u8; 32 * 1024]);
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        15,
+        &mut fault,
+    );
+    let _ = ep.write_plaintext(sid, &vec![0x44u8; 4096]).unwrap();
+    ep.close(sid).unwrap();
+    // Advance clock past 30 s stall timeout without reading plaintext_rx.
+    for _ in 0..4 {
+        now_ns += 10_000_000_000;
+        let _ = ep.poll(now_ns, NOW_UNIX_VALID);
+    }
+    assert_ne!(ep.session_state(sid).unwrap(), P0SessionState::Established);
+}
+
+#[test]
+fn p2_2_large_256k_rx_buffer_drains_500k_body_with_close_notify_and_rst() {
+    // 500,000 B body with 256 KiB plaintext_rx and 256 KiB tcp_rx + close_notify + RST
+    // must deliver all 500,000 bytes (no RST drop of bytes left in TCP RX buffer).
+    let bundle = make_cert_bundle(
+        TestKey::ed25519(make_seed(28)),
+        TestKey::ed25519(make_seed(29)),
+        "SkyuOS CA",
+        &["bulk.skyuos.internal"],
+        CERT_NOT_BEFORE,
+        CERT_NOT_AFTER,
+    );
+    let mut srv = TlsTestServer::new(&bundle, TLS13_AES_128_GCM_SHA256, KX_X25519, 28);
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, make_seed(28))
+        .unwrap()
+        .with_min_unix_secs(NOW_UNIX_VALID)
+        .with_plaintext_buffers(256 * 1024, 64 * 1024)
+        .unwrap()
+        .with_tcp_buffers(256 * 1024, 64 * 1024)
+        .unwrap();
+    let mut ep = P0NetEndpoint::new(net_cfg, LoopbackTransport::new()).unwrap();
+    let tls_cfg = client_tls_cfg(&bundle.ca_cert, TLS13_AES_128_GCM_SHA256, KX_X25519);
+    let sid = ep
+        .connect_tls(
+            "bulk.skyuos.internal",
+            SERVER_IP,
+            SERVER_PORT,
+            &tls_cfg,
+            NOW_UNIX_VALID,
+        )
+        .unwrap();
+    let mut now_ns = 0u64;
+    let mut fault = WireFault::None;
+    pump(
+        &mut ep,
+        &mut srv,
+        &mut now_ns,
+        NOW_UNIX_VALID,
+        30,
+        &mut fault,
+    );
+    assert!(ep.is_handshake_complete(sid).unwrap());
+
+    let expected: Vec<u8> = (0..500_000usize).map(|i| (i * 37 + 11) as u8).collect();
+    srv.tx_plaintext.extend(expected.iter().copied());
+    srv.queue_close_notify = true;
+
+    let mut received = Vec::with_capacity(expected.len());
+    let mut buf = [0u8; 16 * 1024];
+    let mut sent_rst = false;
+    for _ in 0..400 {
+        pump(
+            &mut ep,
+            &mut srv,
+            &mut now_ns,
+            NOW_UNIX_VALID,
+            2,
+            &mut fault,
+        );
+        if !sent_rst
+            && srv.tx_plaintext.is_empty()
+            && srv.sent_close_notify
+            && srv.outgoing_tls.is_empty()
+            && srv
+                .sockets
+                .get_mut::<TcpSocket>(srv.tcp_handle)
+                .send_queue()
+                == 0
+        {
+            // Peer sends TCP RST only after all 500,000 bytes + close_notify have
+            // arrived on the wire at the client (buffered across tcp_rx/incoming_tls/plaintext_rx).
+            srv.sockets.get_mut::<TcpSocket>(srv.tcp_handle).abort();
+            sent_rst = true;
+            pump(
+                &mut ep,
+                &mut srv,
+                &mut now_ns,
+                NOW_UNIX_VALID,
+                2,
+                &mut fault,
+            );
+        }
+        loop {
+            match ep.read_plaintext(sid, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(P0NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected truncation at {}: {e:?}", received.len()),
+            }
+        }
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}

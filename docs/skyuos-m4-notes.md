@@ -365,6 +365,7 @@ _Pending (unmodified `glibc` / `musl` Python 3.12 and Node.js 22 execution in QE
 4. **Per-task FP/XSAVE & signal `fpstate`:** `crates/linux-abi/src/signals.rs` keeps `SigContext.fpstate = 0` (`LX11` hard prerequisite) and `cvm-hv/src/it02_runner.rs` holds a single shared `IT02_USER_XSAVE` buffer across user ASIDs.
 5. **Additional ABI items as needed by real interpreters:** `MAP_SHARED` (currently `ENOSYS`/`EINVAL`; used by `ld.so` for `/etc/ld.so.cache`), `AF_UNIX`/`socketpair`, `timerfd_*`, `select`/`pselect6`, and SnapFS symlink payload reading.
 6. **Minor follow-ups deferred from `LX31a`:** delivering multiple pending signals in sequence after a single `ppoll` wakeup (currently 1 handler per wakeup carries `uc_sigmask`), and faulting input pointers that reside in unfaulted `MAP_PRIVATE` file-backed mappings.
+7. **Shared parent-aware `..` resolution (`LX31b` follow-up):** unifying `..` traversal across `open`/`stat`/`rename`/`execve` (e.g. `execve("../prog")` from renamed directories) while continuing to route `execve` through `lookup_path_at(cwd_handle, raw)` so non-existent intermediate components (`nodir/..`) and trailing slashes on regular executables remain rejected.
 
 
 ## LX32

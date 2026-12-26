@@ -47,9 +47,8 @@ use crate::file_mmap::{
 };
 use crate::file_syscalls::{
     sys_close_file, sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek,
-    sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file,
-    sys_renameat2, sys_statx, sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file,
-    FsContext, AT_FDCWD, AT_REMOVEDIR,
+    sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx,
+    sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -3506,6 +3505,38 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
 }
 
 /// Parses Linux `MAP_*` bits into `MmapFlags` and `is_anon`.
+/// Guards mutating path-based syscalls against modifying virtual `/proc` or `/dev` pseudo nodes
+/// (including from `/`, not only when `pseudo_cwd.is_some()`), prevents relative `/dev/...` misses
+/// from leaking into `/`, and resets `fs_ctx.cwd` to root only when escaping a pseudo-cwd via `..`.
+fn guard_pseudo_mut_path(
+    fs_ctx: &mut FsContext,
+    dirfd: i32,
+    cwd_path: &[u8],
+    pseudo_cwd: Option<crate::misc_syscalls::PseudoNode>,
+    raw: &[u8],
+    pseudo_err: Errno,
+    missing_err: Errno,
+) -> Result<(), Errno> {
+    if dirfd != AT_FDCWD {
+        return Ok(());
+    }
+    match classify_at_path(AT_FDCWD, cwd_path, pseudo_cwd, raw)? {
+        ResolvedPathKind::Pseudo(_, _) => Err(pseudo_err),
+        ResolvedPathKind::MissingInPseudo => Err(missing_err),
+        ResolvedPathKind::SnapFs(norm) => {
+            if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
+                if norm.starts_with(b"/dev/") && fs_ctx.cwd() == fs_ctx.root() {
+                    return Err(Errno::ENOENT);
+                }
+                if !norm.starts_with(b"/dev/") {
+                    fs_ctx.set_cwd(fs_ctx.root());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn parse_mmap_flags(raw: u32) -> Result<(MmapFlags, bool), Errno> {
     let is_shared = (raw & MAP_SHARED) != 0;
     let is_private = (raw & MAP_PRIVATE) != 0;
@@ -5388,9 +5419,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
                             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                             ResolvedPathKind::Pseudo(node, _) => Some(node),
-                            ResolvedPathKind::SnapFs(_) => {
-                                if pseudo_cwd.is_some() {
-                                    self.fs_ctx.set_cwd(self.fs_ctx.root());
+                            ResolvedPathKind::SnapFs(norm) => {
+                                if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
+                                    if norm.starts_with(b"/dev/")
+                                        && self.fs_ctx.cwd() == self.fs_ctx.root()
+                                    {
+                                        return Err(Errno::ENOENT);
+                                    }
+                                    if !norm.starts_with(b"/dev/") {
+                                        self.fs_ctx.set_cwd(self.fs_ctx.root());
+                                    }
                                 }
                                 None
                             }
@@ -5514,30 +5552,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_TRUNCATE => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        AT_FDCWD,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                    )?;
                 }
-
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let maybe_handle =
@@ -5565,30 +5596,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_MKDIR => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::EROFS),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        AT_FDCWD,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EEXIST,
+                        Errno::EROFS,
+                    )?;
                 }
-
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_mkdirat(
                     frame,
@@ -5603,30 +5627,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_MKDIRAT => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::EROFS),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        args.args[0] as i32,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EEXIST,
+                        Errno::EROFS,
+                    )?;
                 }
-
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_mkdirat(
                     frame,
@@ -5641,30 +5658,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_UNLINK => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        AT_FDCWD,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                    )?;
                 }
-
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5679,30 +5689,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RMDIR => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        AT_FDCWD,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                    )?;
                 }
-
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5717,30 +5720,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_UNLINKAT => {
                 self.check_rw()?;
-                if pseudo_cwd.is_some() && (args.args[0] as i32) == AT_FDCWD {
+                {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if !raw.starts_with(b"/")
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
+                    guard_pseudo_mut_path(
+                        self.fs_ctx,
+                        args.args[0] as i32,
+                        &cwd_path,
+                        pseudo_cwd,
+                        &raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                    )?;
                 }
-
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 Ok(SyscallOutcome::Return(sys_unlinkat(
                     frame,
@@ -5771,40 +5767,44 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         },
                     )
                 };
-                for (dfd, pva) in [(olddirfd, oldpath_va), (newdirfd, newpath_va)] {
-                    let raw =
-                        copy_cstr_from_user(frame.user_space(), asid, pva, MAX_EXEC_PATH_LEN)?;
-                    match classify_at_path(dfd, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => {
-                            if pseudo_cwd.is_some() && dfd == AT_FDCWD {
-                                if !raw.starts_with(b"/")
-                                    && norm.starts_with(b"/dev/")
-                                    && self.fs_ctx.cwd() == self.fs_ctx.root()
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let root_h = self.fs_ctx.root();
+                let cwd_h = self.fs_ctx.cwd();
+                let resolve_operand =
+                    |dfd: i32, pva: u64| -> Result<(snapfs_core::ObjHandle, Vec<u8>), Errno> {
+                        let raw =
+                            copy_cstr_from_user(frame.user_space(), asid, pva, MAX_EXEC_PATH_LEN)?;
+                        match classify_at_path(dfd, &cwd_path, pseudo_cwd, &raw)? {
+                            ResolvedPathKind::Pseudo(_, _) => Err(Errno::EROFS),
+                            ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
+                            ResolvedPathKind::SnapFs(norm) => {
+                                if pseudo_cwd.is_some() && dfd == AT_FDCWD && !raw.starts_with(b"/")
                                 {
-                                    return Err(Errno::ENOENT);
-                                }
-                                if !norm.starts_with(b"/dev/") {
-                                    self.fs_ctx.set_cwd(self.fs_ctx.root());
+                                    if norm.starts_with(b"/dev/") && cwd_h == root_h {
+                                        return Err(Errno::ENOENT);
+                                    }
+                                    Ok((root_h, norm))
+                                } else {
+                                    let base = crate::file_syscalls::resolve_base_dir(
+                                        self.fs,
+                                        fds,
+                                        self.fs_ctx,
+                                        dfd,
+                                        &raw,
+                                    )?;
+                                    Ok((base, raw))
                                 }
                             }
                         }
-                    }
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_renameat2(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    olddirfd,
-                    oldpath_va,
-                    newdirfd,
-                    newpath_va,
-                    rflags,
-                )?))
+                    };
+                let (old_base, old_path) = resolve_operand(olddirfd, oldpath_va)?;
+                let (new_base, new_path) = resolve_operand(newdirfd, newpath_va)?;
+                let now_wall = frame.wall_clock_ns();
+                Ok(SyscallOutcome::Return(
+                    crate::file_syscalls::renameat2_with_bases(
+                        self.fs, old_base, &old_path, new_base, &new_path, rflags, now_wall,
+                    )?,
+                ))
             }
             // --- dup / fcntl ---
             SYS_DUP => {

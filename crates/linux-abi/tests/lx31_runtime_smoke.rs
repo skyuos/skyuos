@@ -434,6 +434,7 @@ type RunCb = Box<dyn FnMut(u16, &mut UserRegs, &mut MockUserSpace) -> UserExitIn
 struct ScriptedUserSpace {
     inner: MockUserSpace,
     cb: RunCb,
+    clock_ns: Arc<AtomicU64>,
 }
 
 impl VmSpaceOps for ScriptedUserSpace {
@@ -456,6 +457,7 @@ impl VmSpaceOps for ScriptedUserSpace {
         self.inner.unmap(a, v, l)
     }
     fn run_user(&mut self, a: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+        self.clock_ns.fetch_add(1_000_000, Ordering::SeqCst);
         Ok((self.cb)(a, regs, &mut self.inner))
     }
     fn copy_from_user(&self, a: u16, v: u64, d: &mut [u8]) -> Result<(), FrameError> {
@@ -514,7 +516,7 @@ impl VerifiedFrame for TestFrame {
     fn dma_notify(&mut self, _dev_queue_mask: u32) {}
     fn arm_timer(&mut self, _deadline_ns: u64) {}
     fn monotonic_ns(&self) -> u64 {
-        (self.step as u64) * 1_000_000 + 1_000_000
+        (self.step as u64) * 1_000_000 + self.us.clock_ns.load(Ordering::SeqCst) + 1_000_000
     }
     fn wall_clock_ns(&self) -> u64 {
         1_700_000_000_000_000_000
@@ -632,7 +634,11 @@ fn make_test_frame(cmdline: &[u8], cb: RunCb) -> TestFrame {
     let mock_us = MockUserSpace::new(base, len as usize, 2048);
     let dma = mock.dma_region().clone();
     TestFrame {
-        us: ScriptedUserSpace { inner: mock_us, cb },
+        us: ScriptedUserSpace {
+            inner: mock_us,
+            cb,
+            clock_ns: Arc::new(AtomicU64::new(0)),
+        },
         dma,
         boot_info: bi,
         step: 0,
@@ -3155,7 +3161,7 @@ fn lx31a_rename_dest_dev_shm_trailing_slash_and_statx() {
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 64, 0o755, 0, 0, 0, regs)
                 }
                 15 => {
-                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 80, 0o755, 0, 0, 0, regs)
                 }
                 16 => {
@@ -3531,4 +3537,493 @@ fn lx31a_getrusage_surviving_thread_reap_and_grandchild() {
     assert_eq!(kernel.run().unwrap(), 0);
     assert!(child_done.load(Ordering::SeqCst));
     assert!(t_done.load(Ordering::SeqCst));
+}
+
+#[test]
+fn lx31a_getrusage_nonzero_monotonic_and_post_reap_only() {
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let pstep = Arc::new(AtomicUsize::new(0));
+    let ps = pstep.clone();
+    let child_pid = Arc::new(AtomicU64::new(0));
+    let cp = child_pid.clone();
+    let child_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cd = child_done.clone();
+    let self_before = Arc::new(AtomicU64::new(0));
+    let sb = self_before.clone();
+
+    let read_ru_us = |asid: u16, va: u64, mem: &dyn VmSpaceOps| -> u64 {
+        let mut ru = [0u8; RUSAGE_SIZE];
+        mem.copy_from_user(asid, va, &mut ru).unwrap();
+        let sec = i64::from_le_bytes(ru[0..8].try_into().unwrap()) as u64;
+        let usec = i64::from_le_bytes(ru[8..16].try_into().unwrap()) as u64;
+        sec * 1_000_000 + usec
+    };
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                if !cd.swap(true, Ordering::SeqCst) {
+                    return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0, regs);
+                }
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs);
+            }
+            match ps.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, 0, regs),
+                2 => {
+                    cp.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0, regs)
+                }
+                3 => syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0, regs),
+                4 => syscall_exit(
+                    SYS_GETRUSAGE,
+                    RUSAGE_SELF as u64,
+                    SCRATCH_VA,
+                    0,
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                5 => {
+                    let s_us = read_ru_us(asid, SCRATCH_VA, mem);
+                    assert!(s_us > 0, "RUSAGE_SELF must be > 0, got {s_us}");
+                    sb.store(s_us, Ordering::SeqCst);
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_CHILDREN as u64,
+                        SCRATCH_VA,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    let c_pre = read_ru_us(asid, SCRATCH_VA, mem);
+                    assert_eq!(
+                        c_pre, 0,
+                        "RUSAGE_CHILDREN must be 0 before wait4 reaps child"
+                    );
+                    syscall_exit(
+                        SYS_WAIT4,
+                        cp.load(Ordering::SeqCst),
+                        SCRATCH_VA + 64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, cp.load(Ordering::SeqCst));
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_CHILDREN as u64,
+                        SCRATCH_VA,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                8 => {
+                    let c_post = read_ru_us(asid, SCRATCH_VA, mem);
+                    assert!(
+                        c_post > 0,
+                        "RUSAGE_CHILDREN must be > 0 after wait4 reaps child, got {c_post}"
+                    );
+                    syscall_exit(
+                        SYS_GETRUSAGE,
+                        RUSAGE_SELF as u64,
+                        SCRATCH_VA,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => {
+                    let s_after = read_ru_us(asid, SCRATCH_VA, mem);
+                    assert!(
+                        s_after >= sb.load(Ordering::SeqCst),
+                        "RUSAGE_SELF must remain monotonic: {s_after} < {}",
+                        sb.load(Ordering::SeqCst)
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            }
+        }),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(80),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(53)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
+
+#[test]
+fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
+    use linux_abi::syscall::{SYS_READ, SYS_RENAME, SYS_STATX};
+
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    let layout = PoolLayout::new(TOTAL_BLOCKS, 8).unwrap();
+    let blk = MemBlk {
+        disk: Rc::new(RefCell::new(vec![0u8; (TOTAL_BLOCKS as usize) * 4096])),
+        blocks: TOTAL_BLOCKS,
+    };
+    {
+        let mut fs = SnapFs::format(blk.clone(), layout, [0x42; 32], 16, 1000, false).unwrap();
+        let root = fs.root();
+        let ih = fs
+            .create(root, b"init", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        fs.write(ih, 0, &init_elf, 1000).unwrap();
+        // Real /dev/shm/x
+        let dev = fs
+            .mkdir(root, b"dev", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        let dshm = fs
+            .mkdir(dev, b"shm", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        let dx = fs
+            .create(dshm, b"x", CreateAttrs::new(0o644, 0, 0, 1000))
+            .unwrap();
+        fs.write(dx, 0, b"real-dev", 1000).unwrap();
+        // Decoy /shm/x
+        let shm = fs
+            .mkdir(root, b"shm", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        let sx = fs
+            .create(shm, b"x", CreateAttrs::new(0o644, 0, 0, 1000))
+            .unwrap();
+        fs.write(sx, 0, b"decoy-ok", 1000).unwrap();
+        // /q/a for cross-tree absolute -> relative rename
+        let q = fs
+            .mkdir(root, b"q", CreateAttrs::new(0o755, 0, 0, 1000))
+            .unwrap();
+        let qa = fs
+            .create(q, b"a", CreateAttrs::new(0o644, 0, 0, 1000))
+            .unwrap();
+        fs.write(qa, 0, b"from-q-a", 1000).unwrap();
+        fs.sync(1000).unwrap();
+    }
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let rfd = Arc::new(AtomicI32::new(-1));
+    let rf = rfd.clone();
+    let dev_x_ino = Arc::new(AtomicU64::new(0));
+    let dxi = dev_x_ino.clone();
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    // mkdir("/dev/null") from `/` must fail closed with EEXIST!
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, b"/dev/null\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_MKDIRAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 160,
+                        0o755,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                2 => {
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
+                    // mkdir("/proc/zz") from `/` must fail closed with EROFS!
+                    mem.copy_to_user(asid, SCRATCH_VA + 176, b"/proc/zz\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_MKDIRAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 176,
+                        0o755,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                3 => {
+                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    // Record exact inode of /dev/shm/x via absolute statx.
+                    mem.copy_to_user(asid, SCRATCH_VA + 192, b"/dev/shm/x\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_STATX,
+                        AT_FDCWD,
+                        SCRATCH_VA + 192,
+                        0,
+                        0x07ff,
+                        SCRATCH_VA + 512,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    dxi.store(
+                        u64::from_le_bytes(stx[32..40].try_into().unwrap()),
+                        Ordering::SeqCst,
+                    );
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/dev\0").unwrap();
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                5 => {
+                    assert_eq!(regs.rax, 0);
+                    // Verify statx("shm/x") from /dev returns /dev/shm/x's inode (NOT decoy /shm/x!).
+                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"shm/x\0").unwrap();
+                    syscall_exit(
+                        SYS_STATX,
+                        AT_FDCWD,
+                        SCRATCH_VA + 16,
+                        0,
+                        0x07ff,
+                        SCRATCH_VA + 512,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    let rel_ino = u64::from_le_bytes(stx[32..40].try_into().unwrap());
+                    assert_eq!(
+                        rel_ino,
+                        dxi.load(Ordering::SeqCst),
+                        "statx(shm/x) from /dev must return /dev/shm/x inode, not decoy /shm/x"
+                    );
+                    // Direction 1: rename("shm/x", "../moved") moves /dev/shm/x -> /moved.
+                    mem.copy_to_user(asid, SCRATCH_VA + 32, b"../moved\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 16,
+                        SCRATCH_VA + 32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 48, b"/moved\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 48, 0, 0, 0, 0, regs)
+                }
+                8 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    rf.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_READ, fd as u64, SCRATCH_VA + 256, 8, 0, 0, 0, regs)
+                }
+                9 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
+                    assert_eq!(
+                        &b, b"real-dev",
+                        "rename(shm/x, ../moved) must move /dev/shm/x"
+                    );
+                    syscall_exit(
+                        SYS_CLOSE,
+                        rf.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                10 => {
+                    // Verify decoy /shm/x is untouched.
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/shm/x\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 64, 0, 0, 0, 0, regs)
+                }
+                11 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    rf.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_READ, fd as u64, SCRATCH_VA + 256, 8, 0, 0, 0, regs)
+                }
+                12 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
+                    assert_eq!(&b, b"decoy-ok", "decoy /shm/x must remain untouched");
+                    syscall_exit(
+                        SYS_CLOSE,
+                        rf.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                13 => {
+                    // Direction 2: rename("../moved", "shm/back") moves /moved -> /dev/shm/back.
+                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"shm/back\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 32,
+                        SCRATCH_VA + 80,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                14 => {
+                    assert_eq!(regs.rax, 0);
+                    // Direction 3: rename("shm/back", "/q/z") (relative /dev -> absolute /q/z).
+                    mem.copy_to_user(asid, SCRATCH_VA + 112, b"/q/z\0").unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 80,
+                        SCRATCH_VA + 112,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                15 => {
+                    assert_eq!(regs.rax, 0);
+                    // Direction 4: rename("/q/a", "shm/n") (absolute /q/a -> relative /dev/shm/n).
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, b"/q/a\0").unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 144, b"shm/n\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 128,
+                        SCRATCH_VA + 144,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                16 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 208, b"/dev/shm/n\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 208, 0, 0, 0, 0, regs)
+                }
+                17 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    rf.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_READ, fd as u64, SCRATCH_VA + 256, 8, 0, 0, 0, regs)
+                }
+                18 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
+                    assert_eq!(&b, b"from-q-a");
+                    syscall_exit(
+                        SYS_CLOSE,
+                        rf.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                19 => {
+                    mem.copy_to_user(asid, SCRATCH_VA + 112, b"/q/z\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 112, 0, 0, 0, 0, regs)
+                }
+                20 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    rf.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_READ, fd as u64, SCRATCH_VA + 256, 8, 0, 0, 0, regs)
+                }
+                21 => {
+                    assert_eq!(regs.rax, 8);
+                    let mut b = [0u8; 8];
+                    mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
+                    assert_eq!(&b, b"real-dev");
+                    syscall_exit(
+                        SYS_CLOSE,
+                        rf.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs),
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(80),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(47)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
 }

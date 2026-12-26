@@ -1926,16 +1926,40 @@ pub fn sys_renameat2<F: VerifiedFrame, S: FsOps>(
     }
     let oldpath = copy_path_from_user(frame, task, oldpath_va)?;
     let newpath = copy_path_from_user(frame, task, newpath_va)?;
-    let old_split = split_parent_and_leaf(&oldpath)?;
-    let new_split = split_parent_and_leaf(&newpath)?;
+    let old_base = resolve_base_dir(fs, fds, ctx, olddirfd, &oldpath)?;
+    let new_base = resolve_base_dir(fs, fds, ctx, newdirfd, &newpath)?;
+    renameat2_with_bases(
+        fs,
+        old_base,
+        &oldpath,
+        new_base,
+        &newpath,
+        flags,
+        frame.wall_clock_ns(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn renameat2_with_bases<S: FsOps>(
+    fs: &mut S,
+    old_base: ObjHandle,
+    oldpath: &[u8],
+    new_base: ObjHandle,
+    newpath: &[u8],
+    flags: u32,
+    wall_clock_ns: u64,
+) -> Result<u64, Errno> {
+    if (flags & !RENAMEAT2_VALID_FLAGS) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let old_split = split_parent_and_leaf(oldpath)?;
+    let new_split = split_parent_and_leaf(newpath)?;
     let old_leaf = old_split.leaf.ok_or(Errno::EINVAL)?;
     let new_leaf = new_split.leaf.ok_or(Errno::EINVAL)?;
     if old_leaf == b"." || old_leaf == b".." || new_leaf == b"." || new_leaf == b".." {
         return Err(Errno::EINVAL);
     }
 
-    let old_base = resolve_base_dir(fs, fds, ctx, olddirfd, &oldpath)?;
-    let new_base = resolve_base_dir(fs, fds, ctx, newdirfd, &newpath)?;
     let old_parent = fs
         .lookup_path_at(old_base, old_split.parent_path)
         .map_err(Errno::from)?;
@@ -1969,7 +1993,7 @@ pub fn sys_renameat2<F: VerifiedFrame, S: FsOps>(
         old_leaf,
         new_parent.handle,
         new_leaf,
-        frame.wall_clock_ns(),
+        wall_clock_ns,
     )
     .map_err(Errno::from)?;
     Ok(0)
