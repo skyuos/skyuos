@@ -758,8 +758,15 @@ fn happy_path_tls_kms_release_and_io07_volume_crypto() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert!(session_dbg.contains("[REDACTED]"));
+    assert!(session_dbg.contains("tls_exporter: \"[REDACTED]\""));
+    assert!(session_dbg.contains("nonce: \"[REDACTED]\""));
     assert!(!session_dbg.contains(&exp_hex));
-    assert!(!session_dbg.contains(&format!("{}, {}", server_exporter[0], server_exporter[1])));
+    let exp_dec = server_exporter[..6]
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!session_dbg.contains(&exp_dec));
     assert!(!table_dbg.contains("a1a1"));
     assert!(!table_dbg.contains("161, 161"));
 

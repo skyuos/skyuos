@@ -6,10 +6,17 @@
 //!   signing key pair generated once at boot from an injected
 //!   [`EntropySource`]. Private keys never leave the opaque
 //!   [`HpkeRecipientHandle`] / [`SigningKeyHandle`] types, are redacted from
-//!   `Debug`, and are zeroized on drop.
+//!   `Debug`, and are zeroized on drop (`aws-lc-rs` backs host
+//!   [`HpkeRecipientHandle`] via `EVP_PKEY` freed with `OPENSSL_free`; bare
+//!   metal backs it with constant-time blinded dual-checked X25519 from
+//!   [`crate::x25519_blinded`]).
 //! - [`SigningKeyHandle::sign`] enforces verify-after-sign (§8.1 DFA
-//!   mitigation) using strict Ed25519 verification before returning any
-//!   signature.
+//!   mitigation) using strict Ed25519 verification (`ed25519-dalek`) before
+//!   returning any signature. Host `SigningKeyHandle` intentionally remains on
+//!   `ed25519-dalek` because `aws-lc-sys` 0.48.0 `ed25519_verify_internal`
+//!   implements RFC 8032 §5.1.7 canonical-`S` verification without rejecting
+//!   small-order `A`/`R` points, so it cannot guarantee `verify_strict` parity;
+//!   `KM05` scopes the host `aws-lc-rs` migration to HPKE / X25519.
 //! - [`compute_report_data`] implements the exact §8.1 SHA-512 formula over
 //!   `hv_abi::p0::AttestationProtocolTag` (`"skyuos/p0-kms/v1"` and
 //!   `"skyuos/p0-coord/v1"`), reusing [`hv_abi::p0::AttestationReq`] and
@@ -20,6 +27,8 @@
 //!   tests.
 
 use core::fmt;
+#[cfg(target_os = "none")]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hv_abi::hypercall::HvStatus;
@@ -27,8 +36,13 @@ pub use hv_abi::p0::{
     AttestationProtocolTag, AttestationReq, AttestationRespHeader, ATTESTATION_MAX_PUBKEY_LEN,
 };
 use sha2::{Digest, Sha512};
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::x25519_blinded::X25519_BLINDING_MASK_LEN;
+#[cfg(target_os = "none")]
+use crate::x25519_blinded::{
+    x25519_basepoint_blinded_dual_check, x25519_blinded_dual_check, X25519BlindedError,
+};
 
 /// Byte length of SHA-512 `REPORT_DATA`, matching [`AttestationRespHeader::report_data`].
 ///
@@ -61,6 +75,15 @@ pub type LaunchDigest = [u8; LAUNCH_DIGEST_LEN];
 /// Domain-separation prefix for deriving the X25519 and Ed25519 boot seeds from
 /// a 32-byte master seed.
 const BOOT_SEED_DOMAIN: &[u8] = b"skyuos/p0-boot-identity/v1";
+
+/// Sub-domain label for deriving the bare-metal HPKE blinding key from the
+/// boot master seed without altering the `hpke`/`signing` key pair outputs.
+#[cfg(target_os = "none")]
+const BOOT_BLINDING_LABEL: &[u8] = b"hpke-blinding";
+
+/// Domain-separation prefix for ratcheting per-call bare-metal X25519 blinding masks.
+#[cfg(target_os = "none")]
+const BLINDING_RATCHET_DOMAIN: &[u8] = b"skyuos/p0-hpke-blinding/v1";
 
 /// Domain-separation prefix for the canonical [`AttestationEvidence`] signing payload.
 const EVIDENCE_SIGNING_DOMAIN: &[u8] = b"skyuos/test-evidence/v1";
@@ -99,6 +122,8 @@ pub enum IdentityError {
     EntropyFailed,
     /// Entropy or key-agreement output was degenerate (all-zero or non-contributory).
     DegenerateKey,
+    /// Dual-execution DFA verification detected mismatched outputs.
+    FaultDetected,
     /// Verify-after-sign detected that the produced signature failed verification.
     SigningVerificationFailed,
     /// A public key slice was empty or longer than [`ATTESTATION_MAX_PUBKEY_LEN`].
@@ -114,6 +139,9 @@ impl fmt::Display for IdentityError {
         match self {
             Self::EntropyFailed => f.write_str("entropy source failed"),
             Self::DegenerateKey => f.write_str("degenerate cryptographic key or shared secret"),
+            Self::FaultDetected => {
+                f.write_str("fault detected during dual-execution cryptographic check")
+            }
             Self::SigningVerificationFailed => {
                 f.write_str("verify-after-sign check failed for generated signature")
             }
@@ -222,56 +250,247 @@ impl fmt::Debug for SharedSecretBytes {
     }
 }
 
+/// Returns the active cryptographic backend powering [`HpkeRecipientHandle`].
+#[inline]
+#[must_use]
+pub const fn hpke_handle_backend_name() -> &'static str {
+    #[cfg(not(target_os = "none"))]
+    {
+        "aws-lc-rs"
+    }
+    #[cfg(target_os = "none")]
+    {
+        "blinded-x25519-no-std"
+    }
+}
+
 /// Opaque handle to Partition 0's boot-time X25519 HPKE recipient key pair.
 ///
-/// The private scalar never leaves this handle, is redacted from `Debug`, and
-/// is zeroized on drop by `x25519_dalek::StaticSecret` (compiled with `zeroize`).
+/// The private scalar never leaves this handle and is redacted from `Debug`.
+/// - On host (`cfg(not(target_os = "none"))`), backed by
+///   `aws_lc_rs::agreement::PrivateKey` (`EVP_PKEY` freed via `OPENSSL_free`).
+/// - On bare metal (`cfg(target_os = "none")`), backed by
+///   [`crate::x25519_blinded`] with a zeroizing scalar, a per-handle blinding
+///   key, and dual-execution DFA verification on every Diffie-Hellman call.
 pub struct HpkeRecipientHandle {
-    secret: X25519StaticSecret,
-    public: X25519PublicKey,
+    #[cfg(not(target_os = "none"))]
+    private_key: aws_lc_rs::agreement::PrivateKey,
+    #[cfg(target_os = "none")]
+    secret: Zeroizing<[u8; X25519_KEY_LEN]>,
+    #[cfg(target_os = "none")]
+    blinding_key: Zeroizing<[u8; 32]>,
+    #[cfg(target_os = "none")]
+    blinding_counter: AtomicU64,
+    public: [u8; X25519_KEY_LEN],
 }
 
 impl HpkeRecipientHandle {
-    fn from_seed(seed: &[u8; X25519_KEY_LEN]) -> Result<Self, IdentityError> {
+    #[cfg(not(target_os = "none"))]
+    fn from_seed_with_blinding(
+        seed: &[u8; X25519_KEY_LEN],
+        _blinding_key: &[u8; 32],
+    ) -> Result<Self, IdentityError> {
         if is_all_zero(seed) {
             return Err(IdentityError::DegenerateKey);
         }
-        let secret = X25519StaticSecret::from(*seed);
-        let public = X25519PublicKey::from(&secret);
-        if is_all_zero(public.as_bytes()) {
+        let private_key =
+            aws_lc_rs::agreement::PrivateKey::from_private_key(&aws_lc_rs::agreement::X25519, seed)
+                .map_err(|_| IdentityError::DegenerateKey)?;
+        let pub_key = private_key
+            .compute_public_key()
+            .map_err(|_| IdentityError::DegenerateKey)?;
+        let pub_bytes = pub_key.as_ref();
+        if pub_bytes.len() != X25519_KEY_LEN {
             return Err(IdentityError::DegenerateKey);
         }
-        Ok(Self { secret, public })
+        let mut public = [0u8; X25519_KEY_LEN];
+        public.copy_from_slice(pub_bytes);
+        if is_all_zero(&public) {
+            return Err(IdentityError::DegenerateKey);
+        }
+        Ok(Self {
+            private_key,
+            public,
+        })
+    }
+
+    #[cfg(target_os = "none")]
+    fn from_seed_with_blinding(
+        seed: &[u8; X25519_KEY_LEN],
+        blinding_key: &[u8; 32],
+    ) -> Result<Self, IdentityError> {
+        if is_all_zero(seed) {
+            return Err(IdentityError::DegenerateKey);
+        }
+        let (mask_a, mask_b) = derive_blinding_pair(blinding_key, 0);
+        let public =
+            x25519_basepoint_blinded_dual_check(seed, &mask_a, &mask_b).map_err(map_blinded_err)?;
+        if is_all_zero(&public) {
+            return Err(IdentityError::DegenerateKey);
+        }
+        Ok(Self {
+            secret: Zeroizing::new(*seed),
+            blinding_key: Zeroizing::new(*blinding_key),
+            blinding_counter: AtomicU64::new(1),
+            public,
+        })
+    }
+
+    #[cfg(target_os = "none")]
+    fn next_blinding_masks(
+        &self,
+    ) -> (
+        Zeroizing<[u8; X25519_BLINDING_MASK_LEN]>,
+        Zeroizing<[u8; X25519_BLINDING_MASK_LEN]>,
+    ) {
+        let ctr = self.blinding_counter.fetch_add(1, Ordering::Relaxed);
+        derive_blinding_pair(&self.blinding_key, ctr)
     }
 
     /// Returns the 32-byte X25519 recipient public key.
     #[inline]
     #[must_use]
     pub fn public_key(&self) -> &[u8; X25519_KEY_LEN] {
-        self.public.as_bytes()
+        &self.public
     }
 
     /// Performs X25519 Diffie-Hellman with a peer's ephemeral public key.
     ///
     /// Rejects non-contributory (low-order) peer keys per RFC 7748 with
-    /// [`IdentityError::DegenerateKey`].
+    /// [`IdentityError::DegenerateKey`]. On bare metal, executes dual-checked
+    /// randomized projective-coordinate blinding and returns
+    /// [`IdentityError::FaultDetected`] if the two ladders disagree.
     pub fn diffie_hellman(
         &self,
         ephemeral_pub: &[u8; X25519_KEY_LEN],
     ) -> Result<SharedSecretBytes, IdentityError> {
-        let peer = X25519PublicKey::from(*ephemeral_pub);
-        let shared = self.secret.diffie_hellman(&peer);
-        if !shared.was_contributory() {
+        if is_all_zero(ephemeral_pub) {
             return Err(IdentityError::DegenerateKey);
         }
-        Ok(SharedSecretBytes(shared.to_bytes()))
+        #[cfg(not(target_os = "none"))]
+        {
+            let peer = aws_lc_rs::agreement::UnparsedPublicKey::new(
+                &aws_lc_rs::agreement::X25519,
+                ephemeral_pub,
+            );
+            aws_lc_rs::agreement::agree(
+                &self.private_key,
+                peer,
+                IdentityError::DegenerateKey,
+                |shared| {
+                    if shared.len() != X25519_KEY_LEN || is_all_zero(shared) {
+                        return Err(IdentityError::DegenerateKey);
+                    }
+                    let mut out = [0u8; X25519_KEY_LEN];
+                    out.copy_from_slice(shared);
+                    Ok(SharedSecretBytes(out))
+                },
+            )
+        }
+        #[cfg(target_os = "none")]
+        {
+            let (mask_a, mask_b) = self.next_blinding_masks();
+            let shared = x25519_blinded_dual_check(&self.secret, ephemeral_pub, &mask_a, &mask_b)
+                .map_err(map_blinded_err)?;
+            Ok(SharedSecretBytes(*shared))
+        }
     }
+
+    /// Performs X25519 Diffie-Hellman with caller-supplied fresh blinding entropy.
+    ///
+    /// Pulls two 64-byte blinding masks from `entropy` (propagating
+    /// [`IdentityError::EntropyFailed`] and zeroizing them on drop). On bare
+    /// metal, mixes the caller masks with the handle's ratcheting blinding key
+    /// and executes dual-checked blinded X25519; on host, validates entropy
+    /// availability and delegates to `aws-lc-rs`.
+    pub fn diffie_hellman_blinded<E: EntropySource + ?Sized>(
+        &self,
+        ephemeral_pub: &[u8; X25519_KEY_LEN],
+        entropy: &mut E,
+    ) -> Result<SharedSecretBytes, IdentityError> {
+        let mut caller_masks = Zeroizing::new([0u8; 2 * X25519_BLINDING_MASK_LEN]);
+        entropy.fill_bytes(&mut *caller_masks)?;
+
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = &caller_masks;
+            self.diffie_hellman(ephemeral_pub)
+        }
+        #[cfg(target_os = "none")]
+        {
+            if is_all_zero(ephemeral_pub) {
+                return Err(IdentityError::DegenerateKey);
+            }
+            let (ratchet_a, ratchet_b) = self.next_blinding_masks();
+            let mask_a = mix_blinding_mask(&ratchet_a, &caller_masks[..X25519_BLINDING_MASK_LEN]);
+            let mask_b = mix_blinding_mask(&ratchet_b, &caller_masks[X25519_BLINDING_MASK_LEN..]);
+            let shared = x25519_blinded_dual_check(&self.secret, ephemeral_pub, &mask_a, &mask_b)
+                .map_err(map_blinded_err)?;
+            Ok(SharedSecretBytes(*shared))
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+fn map_blinded_err(err: X25519BlindedError) -> IdentityError {
+    match err {
+        X25519BlindedError::FaultDetected => IdentityError::FaultDetected,
+        X25519BlindedError::DegenerateKey => IdentityError::DegenerateKey,
+    }
+}
+
+#[cfg(target_os = "none")]
+fn derive_blinding_pair(
+    blinding_key: &[u8; 32],
+    counter: u64,
+) -> (
+    Zeroizing<[u8; X25519_BLINDING_MASK_LEN]>,
+    Zeroizing<[u8; X25519_BLINDING_MASK_LEN]>,
+) {
+    let ctr_bytes = counter.to_le_bytes();
+    let mut a = Zeroizing::new([0u8; X25519_BLINDING_MASK_LEN]);
+    let mut da = Sha512::new()
+        .chain_update(BLINDING_RATCHET_DOMAIN)
+        .chain_update(blinding_key.as_slice())
+        .chain_update(ctr_bytes)
+        .chain_update(b"a")
+        .finalize();
+    a.copy_from_slice(&da);
+    da.zeroize();
+
+    let mut b = Zeroizing::new([0u8; X25519_BLINDING_MASK_LEN]);
+    let mut db = Sha512::new()
+        .chain_update(BLINDING_RATCHET_DOMAIN)
+        .chain_update(blinding_key.as_slice())
+        .chain_update(ctr_bytes)
+        .chain_update(b"b")
+        .finalize();
+    b.copy_from_slice(&db);
+    db.zeroize();
+
+    (a, b)
+}
+
+#[cfg(target_os = "none")]
+fn mix_blinding_mask(
+    ratchet: &[u8; X25519_BLINDING_MASK_LEN],
+    caller: &[u8],
+) -> Zeroizing<[u8; X25519_BLINDING_MASK_LEN]> {
+    let mut out = Zeroizing::new([0u8; X25519_BLINDING_MASK_LEN]);
+    let mut digest = Sha512::new()
+        .chain_update(BLINDING_RATCHET_DOMAIN)
+        .chain_update(ratchet.as_slice())
+        .chain_update(caller)
+        .finalize();
+    out.copy_from_slice(&digest);
+    digest.zeroize();
+    out
 }
 
 impl fmt::Debug for HpkeRecipientHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HpkeRecipientHandle")
-            .field("public_key", self.public.as_bytes())
+            .field("public_key", &self.public)
             .field("secret", &"[REDACTED]")
             .finish()
     }
@@ -281,6 +500,9 @@ impl fmt::Debug for HpkeRecipientHandle {
 ///
 /// The private seed never leaves this handle, is redacted from `Debug`, and is
 /// zeroized on drop by `ed25519_dalek::SigningKey` (compiled with `zeroize`).
+/// Host builds intentionally keep `ed25519-dalek` here because `aws-lc-sys`
+/// 0.48.0 `ed25519_verify_internal` implements RFC 8032 §5.1.7 canonical-`S`
+/// verification without rejecting small-order `A`/`R` points.
 pub struct SigningKeyHandle {
     signing_key: SigningKey,
     verifying_key: VerifyingKey,
@@ -381,7 +603,24 @@ impl BootIdentity {
             return Err(IdentityError::DegenerateKey);
         }
 
-        let hpke = HpkeRecipientHandle::from_seed(&hpke_seed)?;
+        #[cfg(target_os = "none")]
+        let blinding_key = {
+            let mut bk_digest = Zeroizing::new([0u8; 64]);
+            let mut d = Sha512::new()
+                .chain_update(BOOT_SEED_DOMAIN)
+                .chain_update(BOOT_BLINDING_LABEL)
+                .chain_update(master_seed.as_slice())
+                .finalize();
+            bk_digest.copy_from_slice(&d);
+            d.zeroize();
+            let mut bk = Zeroizing::new([0u8; 32]);
+            bk.copy_from_slice(&bk_digest[..32]);
+            bk
+        };
+        #[cfg(not(target_os = "none"))]
+        let blinding_key = Zeroizing::new([0u8; 32]);
+
+        let hpke = HpkeRecipientHandle::from_seed_with_blinding(&hpke_seed, &blinding_key)?;
         let signing = SigningKeyHandle::from_seed(&sign_seed)?;
         Ok(Self { hpke, signing })
     }
@@ -807,6 +1046,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use alloc::format;
 
+    use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+
     use super::*;
 
     struct DeterministicEntropy {
@@ -899,10 +1140,15 @@ mod tests {
 
     #[test]
     fn debug_output_redacts_all_secret_bytes() {
-        let mut entropy = DeterministicEntropy::new([0x7Au8; 32]);
+        let master = [0x7Au8; 32];
+        let mut entropy = DeterministicEntropy::new(master);
         let id = BootIdentity::generate(&mut entropy).unwrap();
 
-        let hpke_secret_dbg = format!("{:?}", id.hpke_recipient().secret.as_bytes());
+        let derived = Sha512::new()
+            .chain_update(BOOT_SEED_DOMAIN)
+            .chain_update(master)
+            .finalize();
+        let hpke_secret_dbg = format!("{:?}", &derived[..32]);
         let sign_secret_dbg = format!("{:?}", id.signing_key().signing_key.as_bytes());
 
         let id_dbg = format!("{id:?}");
@@ -927,10 +1173,29 @@ mod tests {
         assert_eq!(shared_dbg, "SharedSecretBytes(\"[REDACTED]\")");
         assert!(!shared_dbg.contains(&format!("{:?}", shared.as_bytes())));
 
+        // Verify blinded DH helper matches standard DH and propagates entropy failure.
+        let blinded_shared = id
+            .hpke_recipient()
+            .diffie_hellman_blinded(peer_pub.as_bytes(), &mut entropy)
+            .unwrap();
+        assert_eq!(blinded_shared.as_bytes(), shared.as_bytes());
+        assert_eq!(
+            id.hpke_recipient()
+                .diffie_hellman_blinded(peer_pub.as_bytes(), &mut DeterministicEntropy::failing())
+                .unwrap_err(),
+            IdentityError::EntropyFailed
+        );
+
         let signer = TestEvidenceSigner::from_seed([0x5Cu8; 32]).unwrap();
         let signer_dbg = format!("{signer:?}");
         assert!(signer_dbg.contains("[REDACTED]"));
         assert!(!signer_dbg.contains(&format!("{:?}", signer.signing_key.as_bytes())));
+    }
+
+    #[test]
+    fn handle_backend_name_and_fault_error_display() {
+        assert_eq!(hpke_handle_backend_name(), "aws-lc-rs");
+        assert!(format!("{}", IdentityError::FaultDetected).contains("fault detected"));
     }
 
     #[test]

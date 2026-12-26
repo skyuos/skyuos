@@ -114,3 +114,25 @@ _Pending._
 ## IT08
 
 _Pending._
+
+## KM05
+
+- Branch: `gemini/KM05-bare-metal-crypto-parity`
+- Scope (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `Cargo.toml` / `Cargo.lock` changes, bare-metal `x86_64-unknown-none` tree remains free of `aws-lc`/`getrandom`/`ring`):
+  - `crates/partition0-io/src/x25519_blinded.rs` (exported via `pub mod x25519_blinded;` in `lib.rs`):
+    - Constant-time `GF(2^255 - 19)` 5x51-bit limb arithmetic (`u64`/`u128` overflow-free, Fermat `p - 2` inversion, canonical RFC 7748 reduction clearing bit 255 on decode, arithmetic-mask `cswap`, zero secret-dependent branches or indexing).
+    - Randomized projective-coordinate blinding in the RFC 7748 Montgomery ladder: `(X_2, Z_2) = (r_2, 0)` and `(X_3, Z_3) = (r_3 * u, r_3)` with constant-time `0 -> 1` fallback, plus bit-128 re-randomization `(X_2, Z_2, X_3, Z_3)` derived via domain-separated SHA-512. Projective blinding is an exact identity on both Curve25519 and its quadratic twist (preserving full RFC 7748 compliance unlike `k + r * l`).
+    - Dual-execution DFA verification (`x25519_blinded_dual_check`, `x25519_basepoint_blinded_dual_check`): executes twice with independent masks, compares in constant time (zeroizing both and returning `X25519BlindedError::FaultDetected` on mismatch), rejects non-contributory all-zero shared secrets (`X25519BlindedError::DegenerateKey`), and zeroizes scalars/limbs/masks via `Zeroize`/`Zeroizing`.
+    - Unit tests cover RFC 7748 §5.2 (TV1, TV2, 1-iter, 1000-iter), bit-255 set, non-canonical `u >= p`, all 12 RFC 7748 small-order points, twist points, blinding invariance + zero/`p` mask fallback, single-bit fault injection, and differential parity against `x25519-dalek` and `aws-lc-rs` across 256 deterministic `(sk, pk)` pairs.
+  - `crates/partition0-io/src/identity.rs`:
+    - Added `IdentityError::FaultDetected` (with `Display`; mapped to `HpkeError::CryptoError` in `hpke.rs`) and `hpke_handle_backend_name()` (`"aws-lc-rs"` on host, `"blinded-x25519-no-std"` on bare metal; re-exported in `lib.rs`).
+    - Migrated host `HpkeRecipientHandle` off `x25519-dalek` onto `aws_lc_rs::agreement::PrivateKey` (`&aws_lc_rs::agreement::X25519`) + cached `[u8; 32]` public key, executing `aws_lc_rs::agreement::agree` with non-contributory rejection while preserving `Send + Sync`, `OPENSSL_free` cleanup on drop, and redacted `Debug`.
+    - Wired bare-metal `HpkeRecipientHandle` to `x25519_blinded` with per-handle `blinding_key: Zeroizing<[u8; 32]>` + `blinding_counter: AtomicU64` derived under `b"hpke-blinding"` (keeping `BootIdentity::generate` entropy calls and public keys identical). Added `HpkeRecipientHandle::diffie_hellman_blinded`.
+    - Documented why host `SigningKeyHandle` intentionally remains on `ed25519-dalek`: `aws-lc-sys` 0.48.0 `ed25519_verify_internal` performs RFC 8032 §5.1.7 canonical-`S` verification without rejecting small-order `A`/`R` points, so it cannot guarantee `ed25519-dalek::verify_strict` parity; `KM05` targets HPKE / X25519.
+  - `crates/partition0-io/src/hpke.rs` & `crates/partition0-io/src/p0_tls_crypto.rs`:
+    - Wired `BareCrypto` X25519 operations in `hpke.rs` to `x25519_blinded` with domain-separated SHA-512 masks and dual-check; updated module docs to note host HPKE + `HpkeRecipientHandle` run 100% on `aws-lc-rs`, while bare-metal runs blinded dual-checked X25519 + pure-Rust HKDF/AES-GCM because `aws-lc-sys` requires libc/`std`.
+    - Upgraded `X25519KxGroup` in `p0_tls_crypto.rs` to use `aws-lc-rs` on host and `x25519_blinded` (with masks from `P0_SECURE_RANDOM`) on bare metal.
+  - `crates/partition0-io/tests/km03_kms_client.rs` & `crates/partition0-io/tests/km05_crypto_parity.rs`:
+    - Fixed the 2-byte decimal collision flake in `km03_kms_client.rs:762` with a 6-byte decimal check plus explicit `tls_exporter: "[REDACTED]"` and `nonce: "[REDACTED]"` assertions.
+    - Added `km05_crypto_parity.rs` integration tests covering host backend names, fault-error mapping, curve/twist/non-canonical parity, blinded DH, HPKE seal/open interop, and full `KmsClient`/`MockKms` DEK release.
+

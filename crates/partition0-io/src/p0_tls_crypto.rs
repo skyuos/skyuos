@@ -3,7 +3,8 @@
 //! Supported algorithms (TLS 1.3 only; zero C/asm, zero `std`, zero `getrandom`):
 //! - **Cipher suites:** `TLS13_AES_256_GCM_SHA384`, `TLS13_AES_128_GCM_SHA256`
 //!   (backed by `aes-gcm` + `sha2` + `hmac` + `hkdf`).
-//! - **Key exchange:** `X25519` (`x25519-dalek`) and `secp256r1` (`p256::ecdh`),
+//! - **Key exchange:** `X25519` (`aws-lc-rs` on host, blinded dual-checked
+//!   [`crate::x25519_blinded`] on bare metal) and `secp256r1` (`p256::ecdh`),
 //!   with constant-time all-zero shared-secret rejection.
 //! - **Signature verification:** `ED25519` (`ed25519-dalek` strict verification) and
 //!   `ECDSA_P256_SHA256` (`p256::ecdsa` ASN.1 DER verification, uncompressed SEC1 only).
@@ -80,7 +81,6 @@ use rustls::{
     ProtocolVersion, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
 };
 use sha2::{Digest, Sha256, Sha384};
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{EntropySource, IdentityError};
@@ -731,7 +731,10 @@ pub static SUPPORTED_CIPHER_SUITES: &[SupportedCipherSuite] =
 struct X25519KxGroup;
 
 struct X25519ActiveKx {
-    secret: X25519StaticSecret,
+    #[cfg(not(target_os = "none"))]
+    private_key: aws_lc_rs::agreement::PrivateKey,
+    #[cfg(target_os = "none")]
+    secret: Zeroizing<[u8; X25519_KEY_LEN]>,
     public: [u8; X25519_KEY_LEN],
 }
 
@@ -739,9 +742,47 @@ impl SupportedKxGroup for X25519KxGroup {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
         let mut raw = Zeroizing::new([0u8; X25519_KEY_LEN]);
         P0_SECURE_RANDOM.fill(&mut *raw)?;
-        let secret = X25519StaticSecret::from(*raw);
-        let public = X25519PublicKey::from(&secret).to_bytes();
-        Ok(Box::new(X25519ActiveKx { secret, public }))
+
+        #[cfg(not(target_os = "none"))]
+        {
+            let private_key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+                &aws_lc_rs::agreement::X25519,
+                &*raw,
+            )
+            .map_err(|_| RustlsError::General("invalid X25519 private key".into()))?;
+            let pub_key = private_key
+                .compute_public_key()
+                .map_err(|_| RustlsError::General("failed to compute X25519 public key".into()))?;
+            let mut public = [0u8; X25519_KEY_LEN];
+            let pub_bytes = pub_key.as_ref();
+            if pub_bytes.len() != X25519_KEY_LEN {
+                return Err(RustlsError::General(
+                    "unexpected X25519 public key length".into(),
+                ));
+            }
+            public.copy_from_slice(pub_bytes);
+            if bool::from(public.ct_eq(&[0u8; X25519_KEY_LEN])) {
+                return Err(RustlsError::General("degenerate X25519 public key".into()));
+            }
+            Ok(Box::new(X25519ActiveKx {
+                private_key,
+                public,
+            }))
+        }
+        #[cfg(target_os = "none")]
+        {
+            let mut mask_a = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+            let mut mask_b = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+            P0_SECURE_RANDOM.fill(&mut *mask_a)?;
+            P0_SECURE_RANDOM.fill(&mut *mask_b)?;
+            let public =
+                crate::x25519_blinded::x25519_basepoint_blinded_dual_check(&raw, &mask_a, &mask_b)
+                    .map_err(|_| RustlsError::General("blinded X25519 keygen failed".into()))?;
+            Ok(Box::new(X25519ActiveKx {
+                secret: raw,
+                public,
+            }))
+        }
     }
 
     fn name(&self) -> NamedGroup {
@@ -754,16 +795,63 @@ impl ActiveKeyExchange for X25519ActiveKx {
         let peer_bytes: [u8; X25519_KEY_LEN] = peer_pub_key
             .try_into()
             .map_err(|_| RustlsError::General("invalid X25519 peer public key length".into()))?;
-        let peer = X25519PublicKey::from(peer_bytes);
-        let shared = self.secret.diffie_hellman(&peer);
-        let shared_bytes = Zeroizing::new(*shared.as_bytes());
-        // RFC 7748 §6.1 / RFC 8446 §7.4.1: reject low-order / all-zero shared secrets.
-        if bool::from(shared_bytes.ct_eq(&[0u8; X25519_KEY_LEN])) {
+        if bool::from(peer_bytes.ct_eq(&[0u8; X25519_KEY_LEN])) {
             return Err(RustlsError::General(
                 "non-contributory X25519 shared secret".into(),
             ));
         }
-        Ok(SharedSecret::from(&shared_bytes[..]))
+
+        #[cfg(not(target_os = "none"))]
+        {
+            let peer = aws_lc_rs::agreement::UnparsedPublicKey::new(
+                &aws_lc_rs::agreement::X25519,
+                &peer_bytes,
+            );
+            let shared_bytes: Zeroizing<[u8; X25519_KEY_LEN]> = aws_lc_rs::agreement::agree(
+                &self.private_key,
+                peer,
+                RustlsError::General("non-contributory X25519 shared secret".into()),
+                |shared| {
+                    if shared.len() != X25519_KEY_LEN {
+                        return Err(RustlsError::General(
+                            "unexpected X25519 shared secret length".into(),
+                        ));
+                    }
+                    let mut out = Zeroizing::new([0u8; X25519_KEY_LEN]);
+                    out.copy_from_slice(shared);
+                    Ok(out)
+                },
+            )?;
+            // RFC 7748 §6.1 / RFC 8446 §7.4.1: reject low-order / all-zero shared secrets.
+            if bool::from(shared_bytes.ct_eq(&[0u8; X25519_KEY_LEN])) {
+                return Err(RustlsError::General(
+                    "non-contributory X25519 shared secret".into(),
+                ));
+            }
+            Ok(SharedSecret::from(&shared_bytes[..]))
+        }
+        #[cfg(target_os = "none")]
+        {
+            let mut mask_a = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+            let mut mask_b = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+            P0_SECURE_RANDOM.fill(&mut *mask_a)?;
+            P0_SECURE_RANDOM.fill(&mut *mask_b)?;
+            let shared_bytes = crate::x25519_blinded::x25519_blinded_dual_check(
+                &self.secret,
+                &peer_bytes,
+                &mask_a,
+                &mask_b,
+            )
+            .map_err(|err| match err {
+                crate::x25519_blinded::X25519BlindedError::DegenerateKey => {
+                    RustlsError::General("non-contributory X25519 shared secret".into())
+                }
+                crate::x25519_blinded::X25519BlindedError::FaultDetected => {
+                    RustlsError::General("X25519 dual-execution fault detected".into())
+                }
+            })?;
+            Ok(SharedSecret::from(&shared_bytes[..]))
+        }
     }
 
     fn pub_key(&self) -> &[u8] {

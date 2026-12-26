@@ -35,6 +35,7 @@ pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
 pub mod writer_epoch;
+pub mod x25519_blinded;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -97,13 +98,13 @@ pub use hpke::{
     HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE, HPKE_NONCE_LEN, HPKE_TAG_LEN,
 };
 pub use identity::{
-    build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
-    AttestationEvidence, AttestationProtocolTag, AttestationReq, AttestationRespHeader,
-    BootIdentity, EntropySource, EvidencePolicy, HpkeRecipientHandle, IdentityError, LaunchDigest,
-    SharedSecretBytes, SigningKeyHandle, TestEvidenceSigner, TestEvidenceVerifier,
-    VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
-    EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
-    X25519_KEY_LEN,
+    build_attestation_req, compute_report_data, hpke_handle_backend_name, report_data_for_req,
+    verify_ed25519_signature, AttestationEvidence, AttestationProtocolTag, AttestationReq,
+    AttestationRespHeader, BootIdentity, EntropySource, EvidencePolicy, HpkeRecipientHandle,
+    IdentityError, LaunchDigest, SharedSecretBytes, SigningKeyHandle, TestEvidenceSigner,
+    TestEvidenceVerifier, VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN,
+    ED25519_SIGNATURE_LEN, EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN,
+    REPORT_DATA_LEN, TLS_EXPORTER_LEN, X25519_KEY_LEN,
 };
 pub use kms_client::{
     KmsClient, KmsClientError, KmsSession, TenantDekTable, KMS_TLS_EXPORTER_CONTEXT,
