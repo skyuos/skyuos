@@ -4238,8 +4238,62 @@ fn lx31a_fable_round4_regressions() {
                 }
                 18 => {
                     assert_eq!(regs.rax, 0);
+                    // Pre-fill statx output buffer with sentinel pattern and verify invalid flag
+                    // on escaped `../dev/shm/x` from `/proc` returns -EINVAL without touching it.
                     mem.copy_to_user(asid, SCRATCH_VA + 192, b"../dev/shm/x\0")
                         .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 512, &[0xA5u8; 256])
+                        .unwrap();
+                    syscall_exit(
+                        SYS_STATX,
+                        AT_FDCWD,
+                        SCRATCH_VA + 192,
+                        0x8000_0000,
+                        0x07ff,
+                        SCRATCH_VA + 512,
+                        0,
+                        regs,
+                    )
+                }
+                19 => {
+                    assert_eq!(
+                        regs.rax,
+                        Errno::EINVAL.to_linux_ret(),
+                        "statx(../dev/shm/x, 0x80000000) from /proc must return -EINVAL"
+                    );
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    assert!(
+                        stx.iter().all(|&b| b == 0xA5),
+                        "statx invalid flag must leave output buffer untouched"
+                    );
+                    // Also verify invalid flag on a pseudo node (`/proc`) returns -EINVAL untouched.
+                    syscall_exit(
+                        SYS_STATX,
+                        AT_FDCWD,
+                        SCRATCH_VA + 64,
+                        0x8000_0000,
+                        0x07ff,
+                        SCRATCH_VA + 512,
+                        0,
+                        regs,
+                    )
+                }
+                20 => {
+                    assert_eq!(
+                        regs.rax,
+                        Errno::EINVAL.to_linux_ret(),
+                        "statx(/proc, 0x80000000) must return -EINVAL"
+                    );
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    assert!(
+                        stx.iter().all(|&b| b == 0xA5),
+                        "statx invalid flag on /proc must leave output buffer untouched"
+                    );
+                    // Now the valid call must succeed and return /dev/shm/x's exact inode.
                     syscall_exit(
                         SYS_STATX,
                         AT_FDCWD,

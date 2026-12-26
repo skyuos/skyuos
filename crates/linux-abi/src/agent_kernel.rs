@@ -5427,6 +5427,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_STATX => {
                 let stx_dirfd = args.args[0] as i32;
                 let stx_flags = args.args[2] as u32;
+                crate::file_syscalls::validate_statx_flags(stx_flags)?;
                 if stx_dirfd == AT_FDCWD {
                     let raw = copy_cstr_from_user(
                         frame.user_space(),

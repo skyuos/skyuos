@@ -111,6 +111,15 @@ const ROOT_DEV_MINOR: u32 = 1;
 
 /// Supported `statx` flags.
 const STATX_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
+
+/// Validates Linux `statx` flags against [`STATX_VALID_FLAGS`].
+pub(crate) const fn validate_statx_flags(flags: u32) -> Result<(), Errno> {
+    if (flags & !STATX_VALID_FLAGS) != 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(())
+    }
+}
 /// Supported `unlinkat` flags.
 const UNLINKAT_VALID_FLAGS: u32 = AT_REMOVEDIR;
 /// Supported `renameat2` flags.
@@ -1616,9 +1625,7 @@ pub fn sys_statx<F: VerifiedFrame, S: FsOps>(
     mask: u32,
     statx_va: u64,
 ) -> Result<u64, Errno> {
-    if (flags & !STATX_VALID_FLAGS) != 0 {
-        return Err(Errno::EINVAL);
-    }
+    validate_statx_flags(flags)?;
     validate_user_range(statx_va, STATX_SIZE_BYTES)?;
     let path = copy_path_from_user(frame, task, path_va)?;
     if path.contains(&0) {
