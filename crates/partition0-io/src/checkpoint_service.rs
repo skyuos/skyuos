@@ -910,12 +910,13 @@ impl CheckpointService {
             return Err(CheckpointServiceError::InstanceKeyMismatch);
         }
 
-        // Snapshot prior key_ids for registered tenants to detect rotations.
+        // Snapshot prior live or evicted key_ids for registered tenants to
+        // detect rotations even when the prior key was evicted before rotate.
         let mut prior_key_ids: BTreeMap<String, Option<String>> = BTreeMap::new();
         for state in self.agents.values() {
             let tid = state.tenant_id.as_str();
             if !prior_key_ids.contains_key(tid) {
-                let prev = crypto.key_table().key_id(tid).map(String::from);
+                let prev = crypto.key_table().last_key_id(tid).map(String::from);
                 prior_key_ids.insert(String::from(tid), prev);
             }
         }
@@ -927,8 +928,9 @@ impl CheckpointService {
             kms_session.unwrap_into_table(envelopes, table)?
         };
 
-        // Any tenant whose active key_id changed must start a fresh full send
-        // under the new DEK and drop pre-rotation pending publishes/enqueues.
+        // Any tenant whose active key_id changed (including across eviction)
+        // must start a fresh full send under the new DEK and drop pre-rotation
+        // pending publishes/enqueues.
         let mut rotated_tenants = BTreeSet::new();
         for (tid, old_key_id) in prior_key_ids {
             let new_key_id = crypto.key_table().key_id(&tid);

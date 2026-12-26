@@ -2444,7 +2444,28 @@ fn dek_rotation_clears_base_and_pending_so_v2_is_full_and_restorable() {
         step.apply_snap_release(r, fs.pool_mut()).unwrap();
     }
 
-    // Rotate KMS key v1 -> v2!
+    // Evict v1 and RELOAD v1 (rotate = false): MUST preserve pending_publish and base_record!
+    assert!(service.evict_tenant_dek(&mut crypto, "tenant-a"));
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xA4u8; 32],
+        1_500,
+    );
+    assert!(service.has_pending_publish(AgentId(1)));
+    assert!(service
+        .streamer()
+        .base_record(AgentId(1))
+        .unwrap()
+        .is_some());
+
+    // Evict v1 AGAIN, then seed & ROTATE to v2 (rotate = true): MUST detect
+    // rotation against evicted_records, clearing pending_publish and base_record!
+    assert!(service.evict_tenant_dek(&mut crypto, "tenant-a"));
     env.kms.seed_dek("tenant-a", "dek-v2", dek_v2).unwrap();
     env.release_deks_into(
         &identity,

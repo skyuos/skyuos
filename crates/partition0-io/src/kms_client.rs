@@ -273,6 +273,26 @@ impl TenantDekTable {
         self.tenant_deks.get(tenant_id).map(|s| s.key_id.as_str())
     }
 
+    /// Returns the live or evicted (non-retired) key identifier for `tenant_id`
+    /// without exposing key material.
+    ///
+    /// Used by `CK11` to detect a key rotation even if the previous key was
+    /// evicted via [`Self::evict_tenant_dek`] before the new key was installed.
+    #[must_use]
+    pub fn last_key_id(&self, tenant_id: &str) -> Option<&str> {
+        if self.halted {
+            return None;
+        }
+        self.tenant_deks
+            .get(tenant_id)
+            .map(|s| s.key_id.as_str())
+            .or_else(|| {
+                self.evicted_records
+                    .get(tenant_id)
+                    .map(|e| e.key_id.as_str())
+            })
+    }
+
     /// Binds `volume_id` to `tenant_id` for `IO07` [`VolumeKeyTable`] lookups.
     ///
     /// Re-binding to the **same** tenant is idempotent (`Ok(())`). Re-binding
