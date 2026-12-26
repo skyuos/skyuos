@@ -3504,11 +3504,14 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
     Ok(out)
 }
 
-/// Parses Linux `MAP_*` bits into `MmapFlags` and `is_anon`.
 /// Guards mutating path-based syscalls against modifying virtual `/proc` or `/dev` pseudo nodes
-/// (including from `/`, not only when `pseudo_cwd.is_some()`), prevents relative `/dev/...` misses
-/// from leaking into `/`, and resets `fs_ctx.cwd` to root only when escaping a pseudo-cwd via `..`.
-fn guard_pseudo_mut_path(
+/// (including absolute paths passed with `dirfd != AT_FDCWD` and calls from `/`), prevents
+/// relative misses under virtual `/dev` from leaking into `/`, allows `mkdir("/dev")` when no
+/// real SnapFS `/dev` directory exists yet, and resets `fs_ctx.cwd` to root only when escaping
+/// a pseudo-cwd via `..`.
+#[allow(clippy::too_many_arguments)]
+fn guard_pseudo_mut_path<S: FsOps>(
+    fs: &mut S,
     fs_ctx: &mut FsContext,
     dirfd: i32,
     cwd_path: &[u8],
@@ -3516,16 +3519,33 @@ fn guard_pseudo_mut_path(
     raw: &[u8],
     pseudo_err: Errno,
     missing_err: Errno,
+    allow_mkdir_missing_dev: bool,
 ) -> Result<(), Errno> {
-    if dirfd != AT_FDCWD {
+    if dirfd != AT_FDCWD && !raw.starts_with(b"/") {
         return Ok(());
     }
-    match classify_at_path(AT_FDCWD, cwd_path, pseudo_cwd, raw)? {
-        ResolvedPathKind::Pseudo(_, _) => Err(pseudo_err),
+    let eff_dirfd = if raw.starts_with(b"/") {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    match classify_at_path(eff_dirfd, cwd_path, pseudo_cwd, raw)? {
+        ResolvedPathKind::Pseudo(node, _) => {
+            if allow_mkdir_missing_dev
+                && node == crate::misc_syscalls::PseudoNode::DevDir
+                && fs.lookup_path_at(fs_ctx.root(), b"/dev").is_err()
+            {
+                return Ok(());
+            }
+            Err(pseudo_err)
+        }
         ResolvedPathKind::MissingInPseudo => Err(missing_err),
         ResolvedPathKind::SnapFs(norm) => {
             if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
-                if norm.starts_with(b"/dev/") && fs_ctx.cwd() == fs_ctx.root() {
+                if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                    && norm.starts_with(b"/dev/")
+                    && fs_ctx.cwd() == fs_ctx.root()
+                {
                     return Err(Errno::ENOENT);
                 }
                 if !norm.starts_with(b"/dev/") {
@@ -3537,6 +3557,7 @@ fn guard_pseudo_mut_path(
     }
 }
 
+/// Parses Linux `MAP_*` bits into `MmapFlags` and `is_anon`.
 fn parse_mmap_flags(raw: u32) -> Result<(MmapFlags, bool), Errno> {
     let is_shared = (raw & MAP_SHARED) != 0;
     let is_private = (raw & MAP_PRIVATE) != 0;
@@ -5266,7 +5287,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     ResolvedPathKind::SnapFs(norm) => {
                         if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/") {
-                            if norm.starts_with(b"/dev/") && self.fs_ctx.cwd() == self.fs_ctx.root()
+                            if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                && norm.starts_with(b"/dev/")
+                                && self.fs_ctx.cwd() == self.fs_ctx.root()
                             {
                                 return Err(Errno::ENOENT);
                             }
@@ -5421,10 +5444,42 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             ResolvedPathKind::Pseudo(node, _) => Some(node),
                             ResolvedPathKind::SnapFs(norm) => {
                                 if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
-                                    if norm.starts_with(b"/dev/")
+                                    if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                        && norm.starts_with(b"/dev/")
                                         && self.fs_ctx.cwd() == self.fs_ctx.root()
                                     {
                                         return Err(Errno::ENOENT);
+                                    }
+                                    if pseudo_cwd != Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                    {
+                                        // Escaped `/proc` via `..` (e.g. `../dev/shm/x`): look up
+                                        // the normalized absolute path directly from root!
+                                        let entry = self
+                                            .fs
+                                            .lookup_path_at(self.fs_ctx.root(), &norm)
+                                            .map_err(Errno::from)?;
+                                        let attr =
+                                            self.fs.getattr(entry.handle).map_err(Errno::from)?;
+                                        let statx = crate::file_syscalls::Statx::from_file_attr(
+                                            &attr,
+                                            args.args[3] as u32,
+                                        );
+                                        validate_user_range(
+                                            args.args[4],
+                                            crate::file_syscalls::STATX_SIZE_BYTES,
+                                        )?;
+                                        self.ensure_writable(
+                                            frame,
+                                            as_id,
+                                            asid,
+                                            args.args[4],
+                                            crate::file_syscalls::STATX_SIZE_BYTES,
+                                        )?;
+                                        frame
+                                            .user_space_mut()
+                                            .copy_to_user(asid, args.args[4], &statx.to_le_bytes())
+                                            .map_err(Errno::from)?;
+                                        return Ok(SyscallOutcome::Return(0));
                                     }
                                     if !norm.starts_with(b"/dev/") {
                                         self.fs_ctx.set_cwd(self.fs_ctx.root());
@@ -5560,6 +5615,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         AT_FDCWD,
                         &cwd_path,
@@ -5567,6 +5623,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EROFS,
                         Errno::ENOENT,
+                        false,
                     )?;
                 }
                 let path =
@@ -5604,6 +5661,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         AT_FDCWD,
                         &cwd_path,
@@ -5611,6 +5669,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EEXIST,
                         Errno::EROFS,
+                        true,
                     )?;
                 }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5635,6 +5694,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         args.args[0] as i32,
                         &cwd_path,
@@ -5642,6 +5702,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EEXIST,
                         Errno::EROFS,
+                        true,
                     )?;
                 }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5666,6 +5727,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         AT_FDCWD,
                         &cwd_path,
@@ -5673,6 +5735,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EROFS,
                         Errno::ENOENT,
+                        false,
                     )?;
                 }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5697,6 +5760,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         AT_FDCWD,
                         &cwd_path,
@@ -5704,6 +5768,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EROFS,
                         Errno::ENOENT,
+                        false,
                     )?;
                 }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5728,6 +5793,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         MAX_EXEC_PATH_LEN,
                     )?;
                     guard_pseudo_mut_path(
+                        self.fs,
                         self.fs_ctx,
                         args.args[0] as i32,
                         &cwd_path,
@@ -5735,6 +5801,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         &raw,
                         Errno::EROFS,
                         Errno::ENOENT,
+                        false,
                     )?;
                 }
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5778,12 +5845,29 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             ResolvedPathKind::Pseudo(_, _) => Err(Errno::EROFS),
                             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
                             ResolvedPathKind::SnapFs(norm) => {
+                                // Reject trailing `.` or `..` leaf components before normalization.
+                                let mut trimmed = raw.as_slice();
+                                while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+                                    trimmed = &trimmed[..trimmed.len() - 1];
+                                }
+                                let leaf = trimmed.rsplit(|&b| b == b'/').next().unwrap_or(trimmed);
+                                if leaf == b"." || leaf == b".." {
+                                    return Err(Errno::EINVAL);
+                                }
                                 if pseudo_cwd.is_some() && dfd == AT_FDCWD && !raw.starts_with(b"/")
                                 {
-                                    if norm.starts_with(b"/dev/") && cwd_h == root_h {
-                                        return Err(Errno::ENOENT);
+                                    if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                        && norm.starts_with(b"/dev/")
+                                    {
+                                        if cwd_h == root_h {
+                                            return Err(Errno::ENOENT);
+                                        }
+                                        // Keep raw relative path anchored at real SnapFS `/dev`
+                                        // so invalid intermediate `nodir/..` fails with ENOENT.
+                                        Ok((cwd_h, raw))
+                                    } else {
+                                        Ok((root_h, norm))
                                     }
-                                    Ok((root_h, norm))
                                 } else {
                                     let base = crate::file_syscalls::resolve_base_dir(
                                         self.fs,

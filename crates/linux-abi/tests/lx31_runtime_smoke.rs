@@ -4027,3 +4027,249 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
     let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(47)).unwrap();
     assert_eq!(kernel.run().unwrap(), 0);
 }
+
+#[test]
+fn lx31a_fable_round4_regressions() {
+    use linux_abi::syscall::{SYS_RENAME, SYS_RMDIR, SYS_STATX, SYS_TRUNCATE, SYS_UNLINKAT};
+
+    let init_elf = make_elf64(
+        ET_EXEC,
+        0x40_1000,
+        &[(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 4, 4, 0x1000)],
+        b"\x0f\x05\xc3\x00",
+    );
+    // Bare disk with NO `/dev` directory initially.
+    let blk = build_snapfs(&[("/init", &init_elf)]);
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let real_dfd = Arc::new(AtomicI32::new(-1));
+    let rd = real_dfd.clone();
+    let dev_x_ino = Arc::new(AtomicU64::new(0));
+    let dxi = dev_x_ino.clone();
+
+    let frame = make_test_frame(
+        b"/init\0",
+        Box::new(
+            move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    // mkdir("/dev") on bare disk without `/dev` succeeds (`mkdir -p /dev/shm`).
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/dev\0").unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
+                }
+                2 => {
+                    assert_eq!(
+                        regs.rax, 0,
+                        "mkdir(/dev) must succeed when no real /dev exists"
+                    );
+                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"/dev/shm\0")
+                        .unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 16, 0o755, 0, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    // Second mkdir("/dev") now returns EEXIST.
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
+                }
+                4 => {
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
+                    // Open /dev/shm as a real dirfd and test mkdirat(real_dfd, "/proc/zz") -> EROFS.
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 16,
+                        0o20_0000u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                5 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 3);
+                    rd.store(fd, Ordering::SeqCst);
+                    mem.copy_to_user(asid, SCRATCH_VA + 32, b"/proc/zz\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_MKDIRAT,
+                        fd as u64,
+                        SCRATCH_VA + 32,
+                        0o755,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    assert_eq!(
+                        regs.rax,
+                        Errno::EROFS.to_linux_ret(),
+                        "mkdirat(real_dfd, /proc/zz) must fail closed with EROFS"
+                    );
+                    // Mutating guards on /proc from `/`.
+                    mem.copy_to_user(asid, SCRATCH_VA + 48, b"/proc/self/stat\0")
+                        .unwrap();
+                    syscall_exit(SYS_TRUNCATE, SCRATCH_VA + 48, 0, 0, 0, 0, 0, regs)
+                }
+                7 => {
+                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    syscall_exit(SYS_UNLINKAT, AT_FDCWD, SCRATCH_VA + 48, 0, 0, 0, 0, regs)
+                }
+                8 => {
+                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/proc\0").unwrap();
+                    syscall_exit(SYS_RMDIR, SCRATCH_VA + 64, 0, 0, 0, 0, 0, regs)
+                }
+                9 => {
+                    assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
+                    // Create /dev/shm/d, /dev/shm/x, and /w.
+                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"/dev/shm/d\0")
+                        .unwrap();
+                    syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 80, 0o755, 0, 0, 0, regs)
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 96, b"/dev/shm/x\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_OPENAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 96,
+                        (O_RDWR | O_CREAT) as u64,
+                        0o644,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                11 => syscall_exit(SYS_CLOSE, regs.rax, 0, 0, 0, 0, 0, regs),
+                12 => {
+                    mem.copy_to_user(asid, SCRATCH_VA + 112, b"/w\0").unwrap();
+                    syscall_exit(
+                        SYS_MKDIRAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 112,
+                        0o755,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                13 => syscall_exit(
+                    SYS_STATX,
+                    AT_FDCWD,
+                    SCRATCH_VA + 96,
+                    0,
+                    0x07ff,
+                    SCRATCH_VA + 512,
+                    0,
+                    regs,
+                ),
+                14 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    dxi.store(
+                        u64::from_le_bytes(stx[32..40].try_into().unwrap()),
+                        Ordering::SeqCst,
+                    );
+                    // chdir("/dev"): invalid rename paths must fail cleanly.
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, 0, regs)
+                }
+                15 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, b"shm/d/.\0")
+                        .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 144, b"/w/d1\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 128,
+                        SCRATCH_VA + 144,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                16 => {
+                    assert_eq!(
+                        regs.rax,
+                        Errno::EINVAL.to_linux_ret(),
+                        "rename(shm/d/., /w/d1) must fail with EINVAL"
+                    );
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, b"shm/nodir/../x\0")
+                        .unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 176, b"/w/x1\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_RENAME,
+                        SCRATCH_VA + 160,
+                        SCRATCH_VA + 176,
+                        0,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                17 => {
+                    assert_eq!(
+                        regs.rax,
+                        Errno::ENOENT.to_linux_ret(),
+                        "rename(shm/nodir/../x, /w/x1) must fail with ENOENT"
+                    );
+                    // chdir("/proc"); statx("../dev/shm/x") must resolve /dev/shm/x from root!
+                    syscall_exit(SYS_CHDIR, SCRATCH_VA + 64, 0, 0, 0, 0, 0, regs)
+                }
+                18 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 192, b"../dev/shm/x\0")
+                        .unwrap();
+                    syscall_exit(
+                        SYS_STATX,
+                        AT_FDCWD,
+                        SCRATCH_VA + 192,
+                        0,
+                        0x07ff,
+                        SCRATCH_VA + 512,
+                        0,
+                        regs,
+                    )
+                }
+                _ => {
+                    assert_eq!(regs.rax, 0, "statx(../dev/shm/x) from /proc must succeed");
+                    let mut stx = [0u8; 256];
+                    mem.copy_from_user(asid, SCRATCH_VA + 512, &mut stx)
+                        .unwrap();
+                    assert_eq!(
+                        u64::from_le_bytes(stx[32..40].try_into().unwrap()),
+                        dxi.load(Ordering::SeqCst)
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0, regs)
+                }
+            },
+        ),
+    );
+    let cfg = AgentKernelConfig {
+        log_blocks: 8,
+        max_steps: Some(80),
+        ..AgentKernelConfig::default()
+    };
+    let mut kernel = AgentKernel::boot(frame, blk, cfg, TestEntropy(59)).unwrap();
+    assert_eq!(kernel.run().unwrap(), 0);
+}
