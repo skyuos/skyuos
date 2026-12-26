@@ -6,7 +6,7 @@
 
 **Source:** [skyuos design document](skyuos-design.md), Draft v6
 
-This plan breaks the Draft v6 design into 162 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
+This plan breaks the Draft v6 design into 163 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
 
 The design document remains the specification. This plan decides only the order of the work and where each pull request begins and ends.
 
@@ -60,7 +60,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | HV | Micro-hypervisor | `cvm-hv` | 2 | 34 |
 | IO | Partition 0 data plane | `p0-frame`, `p0-vaes`, `partition0-io` | 3 | 18 |
 | CK | Checkpoint publication | `ckpt-types`, `partition0-io` | 3 | 14 |
-| KM | Attestation and keys | `partition0-io` | 3 | 4 |
+| KM | Attestation and keys | `partition0-io` | 3 | 5 |
 | NET | Guest networking | `net-core` | 3 | 4 |
 | LX | Linux ABI and agent kernel | `linux-abi` | 3 | 23 |
 | IT | Integration and benchmarks | all | 2–3 | 9 |
@@ -623,10 +623,12 @@ flowchart TD
     KM02["KM02<br/>Mock KMS"]
     KM03["KM03<br/>KMS client, DEK table"]
     KM04["KM04<br/>KMS network transport"]
+    KM05["KM05<br/>Bare-metal crypto parity"]
     WS06 --> KM01
     KM01 --> KM02
     KM02 & IO07 --> KM03
     KM03 & IO14 --> KM04
+    KM03 --> KM05
     classDef ext stroke-dasharray: 4 3
 ```
 
@@ -636,6 +638,7 @@ flowchart TD
 | `KM02-mock-kms` | A mock KMS that performs every check in §8.1 step 4, including nonce freshness, exporter binding, proof of possession, and the placement grant, and releases DEKs under HPKE. | KM01 | M | M5 | §8.1 |
 | `KM03-kms-client-dek-table` | The KMS session under the boot identity, and DEK unwrap into the tenant DEK table, on `aws-lc-rs`. The table implements IO07's key-table trait, and a test checks that the volume codec encrypts under the released key. Meets the three §8.1 acceptance criteria against the mock over an in-memory TLS session. | KM02, IO07 | M | M5 | §7.1, §8.1 |
 | `KM04-kms-transport` | The KMS session over Partition 0's TLS endpoint, with the exporter value taken from the live session. | KM03, IO14 | S | M6 | §8.1 |
+| `KM05-bare-metal-crypto-parity` | Scalar blinding and bare-metal crypto backend parity for HPKE / `HpkeRecipientHandle` (migrating host handle X25519 off `x25519-dalek` and resolving the `x86_64-unknown-none` RustCrypto deviation from §4.3/§8). *(Owner-approved (2026-12-25) backend split tracked here.)* | KM03 | S | M6 | §4.3, §8, §8.1 |
 
 ### 3.9 NET: Guest networking
 
