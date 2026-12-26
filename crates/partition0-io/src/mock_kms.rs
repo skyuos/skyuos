@@ -30,11 +30,11 @@
 //! mock envelope uses real X25519 Diffie-Hellman (compatible with
 //! [`HpkeRecipientHandle::diffie_hellman`]) paired with HKDF-SHA512 and an
 //! Encrypt-then-MAC HMAC-SHA512 stream construction under a mock-specific suite
-//! domain tag. `KM03` adds real RFC 9180 HPKE Base mode (`hpke.rs`): the host
-//! uses `aws-lc-rs` for HKDF-SHA256/AES-GCM (with `x25519-dalek` inside
-//! `HpkeRecipientHandle::diffie_hellman`), while `x86_64-unknown-none` runs
-//! pure-Rust RustCrypto (owner-approved (2026-12-25); tracked in
-//! `KM05-bare-metal-crypto-parity`).
+//! domain tag. `KM03` + `KM05` provide real RFC 9180 HPKE Base mode (`hpke.rs`):
+//! the host executes the full HPKE pipeline (including
+//! [`HpkeRecipientHandle::diffie_hellman`]) on `aws-lc-rs`, while
+//! `x86_64-unknown-none` runs 128-bit scalar- and projective-blinded
+//! dual-checked X25519 (`x25519_blinded.rs`) with pure-Rust `hkdf`/`sha2`/`aes-gcm`.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};

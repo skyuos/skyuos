@@ -682,6 +682,14 @@ impl HpkeCryptoBackend for HostCrypto {
 
 struct BareCrypto;
 
+/// Derives a pair of 64-byte blinding masks for `BareCrypto` X25519 operations.
+///
+/// **Note:** Because the internal `HpkeCryptoBackend` trait methods do not take
+/// an `EntropySource` (so RFC 9180 KAT vectors stay deterministic), these masks
+/// are deterministic per `(domain, sk, peer)` input. By contrast,
+/// [`BlindedHpkeRecipientHandle`] (and bare-metal [`HpkeRecipientHandle`])
+/// ratchet fresh counter-keyed masks on every call and mix caller entropy in
+/// `diffie_hellman_blinded`.
 #[cfg_attr(not(any(target_os = "none", test)), allow(dead_code))]
 fn derive_bare_x25519_masks(
     domain: &[u8],

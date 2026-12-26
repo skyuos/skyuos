@@ -1276,6 +1276,27 @@ mod tests {
     }
 
     #[test]
+    fn blinded_handle_counter_advances_on_every_call() {
+        let master = [0x99u8; 32];
+        let mut entropy = DeterministicEntropy::new([0x31u8; 32]);
+        let handle = BlindedHpkeRecipientHandle::from_boot_master_seed(&master).unwrap();
+        assert_eq!(handle.blinding_counter.load(Ordering::Relaxed), 1);
+
+        let peer = [9u8; X25519_KEY_LEN];
+        let _ = handle.diffie_hellman(&peer).unwrap();
+        assert_eq!(handle.blinding_counter.load(Ordering::Relaxed), 2);
+
+        let _ = handle.diffie_hellman_blinded(&peer, &mut entropy).unwrap();
+        assert_eq!(handle.blinding_counter.load(Ordering::Relaxed), 3);
+
+        // Low-order peer must still fail closed after ratcheting.
+        assert_eq!(
+            handle.diffie_hellman(&[0u8; X25519_KEY_LEN]).unwrap_err(),
+            IdentityError::DegenerateKey
+        );
+    }
+
+    #[test]
     fn signing_verify_after_sign_and_fault_detection() {
         let mut entropy = DeterministicEntropy::new([0xA5u8; 32]);
         let id = BootIdentity::generate(&mut entropy).unwrap();

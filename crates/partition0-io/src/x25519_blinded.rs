@@ -26,10 +26,15 @@
 //! - **Dual-execution DFA verification:** [`x25519_blinded_dual_check`] and
 //!   [`x25519_basepoint_blinded_dual_check`] execute the blinded 384-bit ladder
 //!   twice with independent scalar and projective masks, compare outputs in
-//!   constant time (zeroizing both and returning
+//!   constant time (zeroizing explicit output buffers and returning
 //!   [`X25519BlindedError::FaultDetected`] on mismatch), and reject
 //!   non-contributory (all-zero) shared secrets in constant time with
-//!   [`X25519BlindedError::DegenerateKey`].
+//!   [`X25519BlindedError::DegenerateKey`]. **Limit:** dual execution compares
+//!   two passes over the same input scalar, so it cannot detect a scalar
+//!   corrupted in memory before both passes begin.
+//! - **Memory hygiene:** explicit scalar, limb, mask, and output buffers are
+//!   wiped via `Zeroize`/`Zeroizing` (software zeroization does not guarantee
+//!   erasure of compiler-spilled registers or copied stack temporaries).
 
 use core::fmt;
 use core::hint::black_box;
@@ -648,21 +653,52 @@ fn expand_blinding_masks(mask: &[u8; X25519_BLINDING_MASK_LEN]) -> (Fe, Fe, Fe, 
     (r2_init, r3_init, r2_mid, r3_mid)
 }
 
+/// Test-only trace verifying that both ladder passes, non-trivial initial
+/// projective blinding, and bit-192 mid-ladder re-randomization executed.
+#[cfg(test)]
+#[derive(Default)]
+struct LadderTrace {
+    passes: usize,
+    init_blinded: bool,
+    rerand_at_192: bool,
+    distinct_k_blind: bool,
+}
+
 /// Executes one 384-bit RFC 7748 Montgomery ladder with **both**:
 /// 1. 128-bit additive group-order scalar blinding (`k_blind = clamp(k) + r * order`),
 ///    selecting `8 * l` on `E(F_p)` or `4 * l'` on `E'(F_p)` in constant time.
 /// 2. Randomized projective-coordinate blinding at initialization and bit 192.
+#[cfg(test)]
 fn x25519_ladder_blinded(
     scalar: &[u8; X25519_FIELD_LEN],
     u_coord: &[u8; X25519_FIELD_LEN],
     scalar_r: u128,
     proj_mask: &[u8; X25519_BLINDING_MASK_LEN],
 ) -> [u8; X25519_FIELD_LEN] {
+    x25519_ladder_blinded_traced(
+        scalar,
+        u_coord,
+        scalar_r,
+        proj_mask,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn x25519_ladder_blinded_traced(
+    scalar: &[u8; X25519_FIELD_LEN],
+    u_coord: &[u8; X25519_FIELD_LEN],
+    scalar_r: u128,
+    proj_mask: &[u8; X25519_BLINDING_MASK_LEN],
+    #[cfg(test)] fault_flip_mid: Option<u8>,
+    #[cfg(test)] mut obs: Option<&mut ([u64; 6], bool, bool)>,
+) -> [u8; X25519_FIELD_LEN] {
     let k_clamped = clamp_scalar(scalar);
     let x_1 = Fe::from_bytes(u_coord);
-    let mut order = select_group_order(&x_1);
+    let order = Zeroizing::new(select_group_order(&x_1));
     let k_blind = blind_scalar_384(&k_clamped, &order, scalar_r);
-    order.zeroize();
 
     let (mut r2_init, mut r3_init, mut r2_mid, mut r3_mid) = expand_blinding_masks(proj_mask);
 
@@ -675,6 +711,11 @@ fn x25519_ladder_blinded(
     let mut z_3 = r3_init;
     let mut swap: u64 = 0;
 
+    #[cfg(test)]
+    let init_blinded = r2_init.0 != Fe::ONE.0 || r3_init.0 != Fe::ONE.0;
+    #[cfg(test)]
+    let mut rerand_at_192 = false;
+
     for t in (0..384).rev() {
         let k_t = (k_blind[t >> 6] >> (t & 63)) & 1;
         swap ^= k_t;
@@ -684,10 +725,19 @@ fn x25519_ladder_blinded(
 
         // Mid-ladder projective coordinate re-randomization at bit 192.
         if t == 192 {
+            #[cfg(test)]
+            let (before_x2, before_z3) = (x_2.0, z_3.0);
             x_2 = x_2.mul(&r2_mid);
             z_2 = z_2.mul(&r2_mid);
             x_3 = x_3.mul(&r3_mid);
             z_3 = z_3.mul(&r3_mid);
+            #[cfg(test)]
+            {
+                rerand_at_192 = x_2.0 != before_x2 || z_3.0 != before_z3;
+                if let Some(bit) = fault_flip_mid {
+                    x_2.0[0] ^= 1u64 << (bit & 7);
+                }
+            }
         }
 
         let a = x_2.add(&z_2);
@@ -717,6 +767,11 @@ fn x25519_ladder_blinded(
     let mut res = x_2.mul(&inv);
     let out = res.to_bytes();
 
+    #[cfg(test)]
+    if let Some(o) = obs.as_mut() {
+        **o = (*k_blind, init_blinded, rerand_at_192);
+    }
+
     r2_init.zeroize();
     r3_init.zeroize();
     r2_mid.zeroize();
@@ -731,8 +786,8 @@ fn x25519_ladder_blinded(
     out
 }
 
-/// Shared dual-execution comparator that zeroizes outputs on fault or
-/// non-contributory (all-zero) result.
+/// Shared dual-execution comparator that wipes explicit output buffers on fault
+/// or non-contributory (all-zero) result.
 fn verify_dual_outputs(
     mut out_a: [u8; X25519_FIELD_LEN],
     mut out_b: [u8; X25519_FIELD_LEN],
@@ -750,6 +805,57 @@ fn verify_dual_outputs(
     Ok(Zeroizing::new(out_a))
 }
 
+fn x25519_blinded_dual_check_impl(
+    scalar: &[u8; X25519_FIELD_LEN],
+    peer_u: &[u8; X25519_FIELD_LEN],
+    mask_a: &[u8; X25519_BLINDING_MASK_LEN],
+    mask_b: &[u8; X25519_BLINDING_MASK_LEN],
+    #[cfg(test)] fault_at_pass2_mid: Option<u8>,
+    #[cfg(test)] fault_at_out_b: Option<(usize, u8)>,
+    #[cfg(test)] trace: Option<&mut LadderTrace>,
+) -> Result<Zeroizing<[u8; X25519_FIELD_LEN]>, X25519BlindedError> {
+    let (r_a, r_b) = derive_distinct_scalar_mask_pair(mask_a, mask_b);
+    #[cfg(test)]
+    let (mut obs_a, mut obs_b) = (([0u64; 6], false, false), ([0u64; 6], false, false));
+
+    let out_a = x25519_ladder_blinded_traced(
+        scalar,
+        peer_u,
+        *r_a,
+        mask_a,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        Some(&mut obs_a),
+    );
+    #[cfg(test)]
+    let mut out_b = x25519_ladder_blinded_traced(
+        scalar,
+        peer_u,
+        *r_b,
+        mask_b,
+        fault_at_pass2_mid,
+        Some(&mut obs_b),
+    );
+    #[cfg(not(test))]
+    let out_b = x25519_ladder_blinded_traced(scalar, peer_u, *r_b, mask_b);
+
+    #[cfg(test)]
+    {
+        if let Some((byte, bit)) = fault_at_out_b {
+            out_b[byte % X25519_FIELD_LEN] ^= 1u8 << (bit & 7);
+        }
+        if let Some(t) = trace {
+            t.passes = 2;
+            t.init_blinded = obs_a.1 && obs_b.1;
+            t.rerand_at_192 = obs_a.2 && obs_b.2;
+            t.distinct_k_blind = obs_a.0 != obs_b.0;
+        }
+    }
+
+    verify_dual_outputs(out_a, out_b)
+}
+
 /// Computes X25519 scalar multiplication twice with independent 128-bit
 /// group-order scalar blinding multipliers (`r_a != r_b`) and projective
 /// coordinate blinding masks, verifies equality in constant time, and rejects
@@ -760,10 +866,18 @@ pub fn x25519_blinded_dual_check(
     mask_a: &[u8; X25519_BLINDING_MASK_LEN],
     mask_b: &[u8; X25519_BLINDING_MASK_LEN],
 ) -> Result<Zeroizing<[u8; X25519_FIELD_LEN]>, X25519BlindedError> {
-    let (r_a, r_b) = derive_distinct_scalar_mask_pair(mask_a, mask_b);
-    let out_a = x25519_ladder_blinded(scalar, peer_u, *r_a, mask_a);
-    let out_b = x25519_ladder_blinded(scalar, peer_u, *r_b, mask_b);
-    verify_dual_outputs(out_a, out_b)
+    x25519_blinded_dual_check_impl(
+        scalar,
+        peer_u,
+        mask_a,
+        mask_b,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
 }
 
 /// Computes the X25519 public key from `scalar` against [`X25519_BASEPOINT`]
@@ -776,24 +890,6 @@ pub fn x25519_basepoint_blinded_dual_check(
 ) -> Result<[u8; X25519_FIELD_LEN], X25519BlindedError> {
     let pk = x25519_blinded_dual_check(scalar, &X25519_BASEPOINT, mask_a, mask_b)?;
     Ok(*pk)
-}
-
-/// Test-only helper that injects a single-bit fault into the second ladder
-/// output to prove [`X25519BlindedError::FaultDetected`] is triggered.
-#[cfg(test)]
-pub(crate) fn x25519_blinded_dual_check_with_fault(
-    scalar: &[u8; X25519_FIELD_LEN],
-    peer_u: &[u8; X25519_FIELD_LEN],
-    mask_a: &[u8; X25519_BLINDING_MASK_LEN],
-    mask_b: &[u8; X25519_BLINDING_MASK_LEN],
-    flip_byte: usize,
-    flip_bit: u8,
-) -> Result<Zeroizing<[u8; X25519_FIELD_LEN]>, X25519BlindedError> {
-    let (r_a, r_b) = derive_distinct_scalar_mask_pair(mask_a, mask_b);
-    let out_a = x25519_ladder_blinded(scalar, peer_u, *r_a, mask_a);
-    let mut out_b = x25519_ladder_blinded(scalar, peer_u, *r_b, mask_b);
-    out_b[flip_byte % X25519_FIELD_LEN] ^= 1u8 << (flip_bit & 7);
-    verify_dual_outputs(out_a, out_b)
 }
 
 #[cfg(test)]
@@ -998,7 +1094,7 @@ mod tests {
             hex_32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
             // order 8 (point 2) with bit 255
             hex_32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7"),
-            // p - 1 (order 2 on twist)
+            // p - 1 (order 4 on twist: [2](p - 1) = 0, [4](p - 1) = O)
             hex_32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
             // p (0 mod p)
             hex_32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
@@ -1057,16 +1153,43 @@ mod tests {
     }
 
     #[test]
-    fn fault_injection_triggers_fault_detected() {
+    fn fault_injection_and_countermeasure_trace_on_real_dual_check() {
         let sk = hex_32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let u = hex_32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
         let mask_a = [0xAAu8; X25519_BLINDING_MASK_LEN];
         let mask_b = [0xBBu8; X25519_BLINDING_MASK_LEN];
 
+        // Clean run exercises both passes, distinct blinded scalars, non-trivial init blinding, and bit-192 re-rand.
+        let mut trace = LadderTrace::default();
+        let ok =
+            x25519_blinded_dual_check_impl(&sk, &u, &mask_a, &mask_b, None, None, Some(&mut trace));
+        assert!(ok.is_ok());
+        assert_eq!(trace.passes, 2);
+        assert!(trace.distinct_k_blind);
+        assert!(trace.init_blinded);
+        assert!(trace.rerand_at_192);
+
+        // Single-bit fault injected inside the second ladder at bit 192 triggers FaultDetected.
+        for bit in [0u8, 3, 7] {
+            assert_eq!(
+                x25519_blinded_dual_check_impl(&sk, &u, &mask_a, &mask_b, Some(bit), None, None),
+                Err(X25519BlindedError::FaultDetected)
+            );
+        }
+
+        // Single-bit fault injected into the second pass output triggers FaultDetected.
         for byte in [0, 1, 15, 31] {
             for bit in [0, 3, 7] {
                 assert_eq!(
-                    x25519_blinded_dual_check_with_fault(&sk, &u, &mask_a, &mask_b, byte, bit),
+                    x25519_blinded_dual_check_impl(
+                        &sk,
+                        &u,
+                        &mask_a,
+                        &mask_b,
+                        None,
+                        Some((byte, bit)),
+                        None,
+                    ),
                     Err(X25519BlindedError::FaultDetected)
                 );
             }
