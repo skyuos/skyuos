@@ -10,10 +10,11 @@
 //!   (`aead::AES_256_GCM` / `AES_128_GCM`) — 100% through `aws-lc-rs`.
 //! - **Bare-metal targets (`cfg(target_os = "none")`, `x86_64-unknown-none`):**
 //!   Because `aws-lc-sys` requires C libc/`std` and cannot target
-//!   `x86_64-unknown-none`, bare-metal builds execute constant-time,
-//!   projective-blinded, dual-execution DFA-checked X25519
-//!   ([`crate::x25519_blinded`]) paired with pure-Rust `#![no_std]` `hkdf`,
-//!   `sha2`, and `aes-gcm` without a C toolchain.
+//!   `x86_64-unknown-none`, bare-metal builds execute constant-time X25519 with
+//!   128-bit additive group-order scalar blinding (`8 * l` on `E(F_p)`,
+//!   `4 * l'` on `E'(F_p)`), randomized projective coordinates, and
+//!   dual-execution DFA checking ([`crate::x25519_blinded`]) paired with
+//!   pure-Rust `#![no_std]` `hkdf`, `sha2`, and `aes-gcm` without a C toolchain.
 //! - Under `cfg(test)` on the host, both backends are compiled and tested
 //!   against the official RFC 9180 Appendix A.1.1 (`AES-128-GCM`) and CFRG
 //!   `AES-256-GCM` test vectors as well as cross-backend seal/open interop.
@@ -23,7 +24,9 @@ use core::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::identity::{EntropySource, HpkeRecipientHandle, IdentityError, X25519_KEY_LEN};
+use crate::identity::{
+    BlindedHpkeRecipientHandle, EntropySource, HpkeRecipientHandle, IdentityError, X25519_KEY_LEN,
+};
 
 /// RFC 9180 mode byte for Base mode (no PSK, no sender auth).
 pub const HPKE_MODE_BASE: u8 = 0x00;
@@ -272,6 +275,36 @@ pub fn hpke_open_base_with_handle(
             ciphertext,
         )
     }
+}
+
+/// Opens an RFC 9180 HPKE Base mode ciphertext using the always-compiled
+/// bare-metal [`BlindedHpkeRecipientHandle`] and [`BareCrypto`] pipeline.
+///
+/// Allows host integration tests to verify end-to-end interoperability between
+/// host `aws-lc-rs` sealing and the exact bare-metal handle + crypto path.
+pub fn hpke_open_base_with_blinded_handle(
+    recipient: &BlindedHpkeRecipientHandle,
+    enc: &[u8; HPKE_ENC_LEN],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+    if is_all_zero(enc) || is_all_zero(recipient.public_key()) {
+        return Err(HpkeError::DegenerateKey);
+    }
+    if ciphertext.len() < HPKE_TAG_LEN {
+        return Err(HpkeError::InvalidLength);
+    }
+    let dh = recipient.diffie_hellman(enc)?;
+    open_base_with_dh_backend::<BareCrypto>(
+        AeadAlg::Aes256Gcm,
+        dh.as_bytes(),
+        enc,
+        recipient.public_key(),
+        info,
+        aad,
+        ciphertext,
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -647,10 +680,9 @@ impl HpkeCryptoBackend for HostCrypto {
 // Bare-metal no_std backend: blinded dual-checked X25519 + hkdf + sha2 + aes-gcm
 // -----------------------------------------------------------------------------
 
-#[cfg(any(target_os = "none", test))]
 struct BareCrypto;
 
-#[cfg(any(target_os = "none", test))]
+#[cfg_attr(not(any(target_os = "none", test)), allow(dead_code))]
 fn derive_bare_x25519_masks(
     domain: &[u8],
     sk: &[u8; X25519_KEY_LEN],
@@ -685,7 +717,6 @@ fn derive_bare_x25519_masks(
     (mask_a, mask_b)
 }
 
-#[cfg(any(target_os = "none", test))]
 impl HpkeCryptoBackend for BareCrypto {
     fn hkdf_extract(
         salt: &[u8],

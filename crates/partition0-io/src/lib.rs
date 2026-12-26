@@ -93,18 +93,19 @@ pub use harvester::{
     SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
 };
 pub use hpke::{
-    hpke_backend_name, hpke_open_base_with_handle, hpke_seal_base, HpkeBaseSealed, HpkeError,
-    HPKE_AEAD_ID_AES_256_GCM, HPKE_ENC_LEN, HPKE_KDF_ID_HKDF_SHA256,
-    HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE, HPKE_NONCE_LEN, HPKE_TAG_LEN,
+    hpke_backend_name, hpke_open_base_with_blinded_handle, hpke_open_base_with_handle,
+    hpke_seal_base, HpkeBaseSealed, HpkeError, HPKE_AEAD_ID_AES_256_GCM, HPKE_ENC_LEN,
+    HPKE_KDF_ID_HKDF_SHA256, HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE,
+    HPKE_NONCE_LEN, HPKE_TAG_LEN,
 };
 pub use identity::{
     build_attestation_req, compute_report_data, hpke_handle_backend_name, report_data_for_req,
     verify_ed25519_signature, AttestationEvidence, AttestationProtocolTag, AttestationReq,
-    AttestationRespHeader, BootIdentity, EntropySource, EvidencePolicy, HpkeRecipientHandle,
-    IdentityError, LaunchDigest, SharedSecretBytes, SigningKeyHandle, TestEvidenceSigner,
-    TestEvidenceVerifier, VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN,
-    ED25519_SIGNATURE_LEN, EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN,
-    REPORT_DATA_LEN, TLS_EXPORTER_LEN, X25519_KEY_LEN,
+    AttestationRespHeader, BlindedHpkeRecipientHandle, BootIdentity, EntropySource, EvidencePolicy,
+    HpkeRecipientHandle, IdentityError, LaunchDigest, SharedSecretBytes, SigningKeyHandle,
+    TestEvidenceSigner, TestEvidenceVerifier, VerificationError, ATTESTATION_MAX_PUBKEY_LEN,
+    ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN, EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN,
+    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN, X25519_KEY_LEN,
 };
 pub use kms_client::{
     KmsClient, KmsClientError, KmsSession, TenantDekTable, KMS_TLS_EXPORTER_CONTEXT,

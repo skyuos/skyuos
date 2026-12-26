@@ -3,13 +3,16 @@
 //! Verifies:
 //! - Host `hpke_backend_name()` and `hpke_handle_backend_name()` both report
 //!   `"aws-lc-rs"`.
-//! - `HpkeRecipientHandle::diffie_hellman` and `diffie_hellman_blinded` match
-//!   the constant-time `#![no_std]` `x25519_blinded` implementation on standard
-//!   keys, quadratic twist points, high-bit (`255`) encodings, and
-//!   non-canonical `u >= p` inputs while rejecting all-zero / low-order points.
-//! - End-to-end `hpke_seal_base` / `hpke_open_base_with_handle` interoperability
-//!   with blinded X25519 Diffie-Hellman and the full `KmsClient` / `MockKms`
-//!   release flow.
+//! - Host `BootIdentity` (`aws-lc-rs` `HpkeRecipientHandle`) and bare-metal
+//!   `BlindedHpkeRecipientHandle` constructed from the exact same boot master
+//!   seed produce identical public keys and identical `diffie_hellman` /
+//!   `diffie_hellman_blinded` outputs on standard curve points, quadratic twist
+//!   points, high-bit (`255`) encodings, and non-canonical `u >= p` inputs,
+//!   while rejecting all-zero / low-order points and propagating entropy errors
+//!   identically.
+//! - End-to-end interoperability: host `hpke_seal_base` and `MockKms` HPKE DEK
+//!   envelopes unwrap directly through `hpke_open_base_with_blinded_handle`
+//!   (exercising `BlindedHpkeRecipientHandle` + `BareCrypto` end-to-end).
 //! - `IdentityError::FaultDetected` maps cleanly to `HpkeError::CryptoError`
 //!   and `Display` output.
 
@@ -18,10 +21,12 @@ use partition0_io::x25519_blinded::{
     X25519_BASEPOINT, X25519_BLINDING_MASK_LEN,
 };
 use partition0_io::{
-    hpke_backend_name, hpke_handle_backend_name, hpke_open_base_with_handle, hpke_seal_base,
-    AttestationProtocolTag, BootIdentity, CoordinatorGrantSigner, EntropySource, EvidencePolicy,
-    HpkeError, IdentityError, KmsClient, MockKms, TenantDekTable, TestEvidenceSigner,
-    TestEvidenceVerifier, DEK_LEN, LAUNCH_DIGEST_LEN, TLS_EXPORTER_LEN, X25519_KEY_LEN,
+    build_hpke_dek_aad, hpke_backend_name, hpke_handle_backend_name,
+    hpke_open_base_with_blinded_handle, hpke_open_base_with_handle, hpke_seal_base,
+    AttestationProtocolTag, BlindedHpkeRecipientHandle, BootIdentity, CoordinatorGrantSigner,
+    EntropySource, EvidencePolicy, HpkeError, IdentityError, KmsClient, MockKms, TenantDekTable,
+    TestEvidenceSigner, TestEvidenceVerifier, DEK_LEN, KMS_HPKE_INFO, LAUNCH_DIGEST_LEN,
+    TLS_EXPORTER_LEN, X25519_KEY_LEN,
 };
 
 struct SplitMixEntropy(u64);
@@ -80,9 +85,36 @@ fn fault_detected_error_mapping_and_display() {
 }
 
 #[test]
-fn handle_matches_blinded_x25519_on_curve_twist_and_non_canonical_inputs() {
+fn host_and_blinded_handles_match_across_curve_twist_non_canonical_and_errors() {
     let mut rng = SplitMixEntropy(0xCAFE_BABE_0005_2551);
-    let p0 = BootIdentity::generate(&mut rng).unwrap();
+    let fixed_seed = [0x42u8; 32];
+
+    // Construct both host `aws-lc-rs` BootIdentity and bare-metal
+    // `BlindedHpkeRecipientHandle` from the exact same boot master seed.
+    let p0 = BootIdentity::generate(&mut FixedSeedEntropy(fixed_seed)).unwrap();
+    let p0_repeat = BootIdentity::generate(&mut FixedSeedEntropy(fixed_seed)).unwrap();
+    let blinded = BlindedHpkeRecipientHandle::from_boot_master_seed(&fixed_seed).unwrap();
+
+    assert_eq!(
+        p0.hpke_recipient().public_key(),
+        p0_repeat.hpke_recipient().public_key()
+    );
+    assert_eq!(
+        p0.signing_key().public_key(),
+        p0_repeat.signing_key().public_key()
+    );
+    assert_eq!(p0.hpke_recipient().public_key(), blinded.public_key());
+
+    // Debug output redacts both scalar and blinding key.
+    let blinded_dbg = format!("{blinded:?}");
+    assert!(blinded_dbg.contains("secret: \"[REDACTED]\""));
+    assert!(blinded_dbg.contains("blinding_key: \"[REDACTED]\""));
+
+    // All-zero master seed rejected identically.
+    assert_eq!(
+        BlindedHpkeRecipientHandle::from_boot_master_seed(&[0u8; 32]).unwrap_err(),
+        IdentityError::DegenerateKey
+    );
 
     // Known quadratic twist point u = 2, bit-255 set twist point, and non-canonical u = 9 + p.
     let mut twist_u2 = [0u8; X25519_KEY_LEN];
@@ -98,55 +130,56 @@ fn handle_matches_blinded_x25519_on_curve_twist_and_non_canonical_inputs() {
     let mask_a = [0x13u8; X25519_BLINDING_MASK_LEN];
     let mask_b = [0x37u8; X25519_BLINDING_MASK_LEN];
 
-    // Check basepoint determinism matches BootIdentity::generate for identical seed.
-    let fixed_seed = [0x42u8; 32];
-    let id_a = BootIdentity::generate(&mut FixedSeedEntropy(fixed_seed)).unwrap();
-    let id_b = BootIdentity::generate(&mut FixedSeedEntropy(fixed_seed)).unwrap();
-    assert_eq!(
-        id_a.hpke_recipient().public_key(),
-        id_b.hpke_recipient().public_key()
-    );
-    assert_eq!(
-        id_a.signing_key().public_key(),
-        id_b.signing_key().public_key()
-    );
-
-    // Cross-check DH parity with blinded scalar multiplication against handle public key.
     for peer_u in [X25519_BASEPOINT, twist_u2, twist_high_bit, non_canon_base] {
-        let dh = p0.hpke_recipient().diffie_hellman(&peer_u).unwrap();
-        let dh_blinded = p0
+        let host_dh = p0.hpke_recipient().diffie_hellman(&peer_u).unwrap();
+        let host_dh_blinded = p0
             .hpke_recipient()
             .diffie_hellman_blinded(&peer_u, &mut rng)
             .unwrap();
-        assert_eq!(dh.as_bytes(), dh_blinded.as_bytes());
+        let bare_dh = blinded.diffie_hellman(&peer_u).unwrap();
+        let bare_dh_blinded = blinded.diffie_hellman_blinded(&peer_u, &mut rng).unwrap();
+
+        assert_eq!(host_dh.as_bytes(), host_dh_blinded.as_bytes());
+        assert_eq!(host_dh.as_bytes(), bare_dh.as_bytes());
+        assert_eq!(host_dh.as_bytes(), bare_dh_blinded.as_bytes());
     }
 
-    // Check a random ephemeral scalar produces identical shared secret on both sides.
+    // Random ephemeral scalar produces identical shared secret across sender, host handle, and blinded handle.
     let mut eph_sk = [0u8; X25519_KEY_LEN];
     rng.fill_bytes(&mut eph_sk).unwrap();
     let eph_pk = x25519_basepoint_blinded_dual_check(&eph_sk, &mask_a, &mask_b).unwrap();
     let sender_ss =
         x25519_blinded_dual_check(&eph_sk, p0.hpke_recipient().public_key(), &mask_a, &mask_b)
             .unwrap();
-    let recv_ss = p0.hpke_recipient().diffie_hellman(&eph_pk).unwrap();
-    assert_eq!(sender_ss.as_slice(), recv_ss.as_bytes());
+    let host_recv_ss = p0.hpke_recipient().diffie_hellman(&eph_pk).unwrap();
+    let bare_recv_ss = blinded.diffie_hellman(&eph_pk).unwrap();
+    assert_eq!(sender_ss.as_slice(), host_recv_ss.as_bytes());
+    assert_eq!(sender_ss.as_slice(), bare_recv_ss.as_bytes());
 
-    // Low-order / all-zero points rejected by both handle and blinded module.
+    // Low-order / all-zero points and failing entropy rejected identically by both handles.
     let order8: [u8; 32] = [
         0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
         0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
         0xb8, 0x00,
     ];
-    assert_eq!(
-        p0.hpke_recipient().diffie_hellman(&[0u8; 32]).unwrap_err(),
-        IdentityError::DegenerateKey
-    );
-    assert_eq!(
-        p0.hpke_recipient().diffie_hellman(&order8).unwrap_err(),
-        IdentityError::DegenerateKey
-    );
+    for low_order in [[0u8; 32], order8] {
+        assert_eq!(
+            p0.hpke_recipient().diffie_hellman(&low_order).unwrap_err(),
+            IdentityError::DegenerateKey
+        );
+        assert_eq!(
+            blinded.diffie_hellman(&low_order).unwrap_err(),
+            IdentityError::DegenerateKey
+        );
+    }
     assert_eq!(
         p0.hpke_recipient()
+            .diffie_hellman_blinded(&eph_pk, &mut FailingEntropy)
+            .unwrap_err(),
+        IdentityError::EntropyFailed
+    );
+    assert_eq!(
+        blinded
             .diffie_hellman_blinded(&eph_pk, &mut FailingEntropy)
             .unwrap_err(),
         IdentityError::EntropyFailed
@@ -154,16 +187,23 @@ fn handle_matches_blinded_x25519_on_curve_twist_and_non_canonical_inputs() {
 }
 
 #[test]
-fn hpke_seal_open_and_kms_release_end_to_end() {
+fn hpke_seal_open_and_kms_release_interop_with_blinded_handle() {
     let mut rng = SplitMixEntropy(0x0005_9180_D3EA_F00D);
-    let p0 = BootIdentity::generate(&mut rng).unwrap();
+    let mut master_seed = [0u8; 32];
+    rng.fill_bytes(&mut master_seed).unwrap();
+
+    let p0 = BootIdentity::generate(&mut FixedSeedEntropy(master_seed)).unwrap();
+    let blinded = BlindedHpkeRecipientHandle::from_boot_master_seed(&master_seed).unwrap();
+    assert_eq!(p0.hpke_recipient().public_key(), blinded.public_key());
+
     let info = b"skyuos/km05-parity/v1";
     let aad = b"tenant-km05|dek-v1";
     let dek = [0x7Eu8; DEK_LEN];
 
+    // Host `aws-lc-rs` seal -> host handle open AND bare-metal blinded handle open.
     let sealed =
         hpke_seal_base(&mut rng, p0.hpke_recipient().public_key(), info, aad, &dek).unwrap();
-    let opened = hpke_open_base_with_handle(
+    let opened_host = hpke_open_base_with_handle(
         p0.hpke_recipient(),
         &sealed.enc,
         info,
@@ -171,9 +211,13 @@ fn hpke_seal_open_and_kms_release_end_to_end() {
         &sealed.ciphertext,
     )
     .unwrap();
-    assert_eq!(opened.as_slice(), &dek);
+    let opened_blinded =
+        hpke_open_base_with_blinded_handle(&blinded, &sealed.enc, info, aad, &sealed.ciphertext)
+            .unwrap();
+    assert_eq!(opened_host.as_slice(), &dek);
+    assert_eq!(opened_blinded.as_slice(), &dek);
 
-    // Full MockKms + KmsClient HPKE DEK release using aws-lc-rs handle end-to-end.
+    // Full MockKms + KmsClient HPKE DEK release unwrapped on BOTH host and blinded handle.
     let launch_digest = [0xABu8; LAUNCH_DIGEST_LEN];
     let min_tcb = 1;
     let evidence_signer = TestEvidenceSigner::generate(&mut rng).unwrap();
@@ -224,6 +268,20 @@ fn hpke_seal_open_and_kms_release_end_to_end() {
     let envelopes = kms
         .release_deks_hpke(&req, &server_exporter, now_ns, &mut rng)
         .unwrap();
+    assert_eq!(envelopes.len(), 1);
+
+    // Unwrap the KMS-sealed HPKE envelope directly via the bare-metal blinded handle + BareCrypto.
+    let env = &envelopes[0];
+    let env_aad = build_hpke_dek_aad(&env.tenant_id, &env.key_id);
+    let blinded_dek = hpke_open_base_with_blinded_handle(
+        &blinded,
+        &env.enc,
+        KMS_HPKE_INFO,
+        &env_aad,
+        &env.ciphertext,
+    )
+    .unwrap();
+    assert_eq!(blinded_dek.as_slice(), &dek);
 
     let mut table = TenantDekTable::new();
     let count = session.unwrap_into_table(&envelopes, &mut table).unwrap();

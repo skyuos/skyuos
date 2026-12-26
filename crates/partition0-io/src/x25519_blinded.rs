@@ -1,5 +1,6 @@
-//! Constant-time, `#![no_std]` X25519 with randomized projective-coordinate
-//! blinding and dual-execution differential fault attack (DFA) verification.
+//! Constant-time, `#![no_std]` X25519 with 128-bit additive group-order scalar
+//! blinding, randomized projective-coordinate blinding, and dual-execution
+//! differential fault attack (DFA) verification.
 //!
 //! Designed for bare-metal (`x86_64-unknown-none`) Partition 0 targets where
 //! `aws-lc-sys` cannot be built because it requires C libc / `std`.
@@ -9,19 +10,25 @@
 //!   `u64`/`u128` field operations, Fermat `p - 2` inversion, canonical RFC 7748
 //!   reduction (bit 255 cleared on decode), arithmetic-mask `cswap`, and zero
 //!   secret-dependent branches or table indexing.
-//! - **Randomized projective-coordinate blinding:** initializes the RFC 7748
-//!   Montgomery ladder with `(X_2, Z_2) = (r_2, 0)` and
+//! - **128-bit additive group-order scalar blinding:** computes the Legendre
+//!   symbol of `u^3 + 486662 u^2 + u (mod p)` in constant time to select the
+//!   exact group order — `8 * l` on Curve25519 (`E(F_p)`) or `4 * l'` on its
+//!   quadratic twist (`E'(F_p)`) — then forms `k_blind = clamp(k) + r * order`
+//!   in 384-bit (`[u64; 6]`) arithmetic using a fresh non-zero 128-bit mask
+//!   `r` (independent `r_a != r_b` across the two dual-execution passes, without
+//!   forcing the LSB of `r` so bits `3..=254` are all randomized). Preserves
+//!   exact RFC 7748 parity on **both** Curve25519 and its quadratic twist.
+//! - **Randomized projective-coordinate blinding:** initializes the 384-bit
+//!   RFC 7748 Montgomery ladder with `(X_2, Z_2) = (r_2, 0)` and
 //!   `(X_3, Z_3) = (r_3 * u, r_3)` using non-zero `F_p^*` masks (constant-time
-//!   `0 -> 1` fallback), and re-randomizes `(X_2, Z_2, X_3, Z_3)` at bit 128
-//!   with independent non-zero masks derived from the caller's blinding seed.
-//!   Projective blinding is an exact algebraic identity on **both** Curve25519
-//!   and its quadratic twist, preserving 100% RFC 7748 parity on every input
-//!   (unlike scalar blinding `k + r * l`, which fails on twist points).
+//!   `0 -> 1` fallback), and re-randomizes `(X_2, Z_2, X_3, Z_3)` at bit 192
+//!   with independent non-zero masks derived via domain-separated SHA-512.
 //! - **Dual-execution DFA verification:** [`x25519_blinded_dual_check`] and
-//!   [`x25519_basepoint_blinded_dual_check`] execute the blinded ladder twice
-//!   with independent masks, compare outputs in constant time (zeroizing both
-//!   and returning [`X25519BlindedError::FaultDetected`] on mismatch), and
-//!   reject non-contributory (all-zero) shared secrets in constant time with
+//!   [`x25519_basepoint_blinded_dual_check`] execute the blinded 384-bit ladder
+//!   twice with independent scalar and projective masks, compare outputs in
+//!   constant time (zeroizing both and returning
+//!   [`X25519BlindedError::FaultDetected`] on mismatch), and reject
+//!   non-contributory (all-zero) shared secrets in constant time with
 //!   [`X25519BlindedError::DegenerateKey`].
 
 use core::fmt;
@@ -44,8 +51,43 @@ pub const X25519_BASEPOINT: [u8; X25519_FIELD_LEN] = {
 };
 
 /// Domain separator for expanding a 64-byte blinding mask into independent
-/// bit-128 re-randomization factors.
+/// bit-192 projective re-randomization factors.
 const MID_MASK_DOMAIN: &[u8] = b"skyuos/x25519-mid-mask/v1";
+
+/// Domain separator for deriving an independent 128-bit additive scalar
+/// blinding multiplier `r` from a 64-byte blinding mask.
+const SCALAR_MASK_DOMAIN: &[u8] = b"skyuos/x25519-scalar-mask/v1";
+
+/// Full order of Curve25519 `E(F_p)`:
+/// `8 * l = 0x80000000000000000000000000000000a6f7cef517bce6b2c09318d2e7ae9f68`
+/// in little-endian `u64` limbs.
+const ORDER_CURVE: [u64; 4] = [
+    0xc093_18d2_e7ae_9f68,
+    0xa6f7_cef5_17bc_e6b2,
+    0x0000_0000_0000_0000,
+    0x8000_0000_0000_0000,
+];
+
+/// Full order of the quadratic twist `E'(F_p)`:
+/// `4 * l' = 0x7fffffffffffffffffffffffffffffff5908310ae843194d3f6ce72d18516074`
+/// in little-endian `u64` limbs.
+const ORDER_TWIST: [u64; 4] = [
+    0x3f6c_e72d_1851_6074,
+    0x5908_310a_e843_194d,
+    0xffff_ffff_ffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+];
+
+/// Canonical little-endian encoding of `p - 1 = 2^255 - 20` (Legendre symbol `-1`).
+const P_MINUS_1_BYTES: [u8; X25519_FIELD_LEN] = {
+    let mut b = [0xffu8; X25519_FIELD_LEN];
+    b[0] = 0xec;
+    b[31] = 0x7f;
+    b
+};
+
+/// Montgomery curve constant `A = 486662` in 5x51-bit limbs.
+const MONTGOMERY_A: Fe = Fe([486_662, 0, 0, 0, 0]);
 
 /// Errors returned by blinded, dual-checked X25519 operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -327,6 +369,23 @@ impl Fe {
         x250.sq_n(5).mul(&x11) // 2^255 - 32 + 11 = 2^255 - 21
     }
 
+    /// Computes the Legendre symbol `self^((p - 1) / 2) = self^(2^254 - 10) mod p`
+    /// in constant time (`0`, `1`, or `p - 1`).
+    fn legendre(&self) -> Self {
+        let x2 = self.square().mul(self); // 2^2 - 1 = 3
+        let x3 = x2.square().mul(self); // 2^3 - 1 = 7
+        let x5 = x3.sq_n(2).mul(&x2); // 2^5 - 1 = 31
+        let x10 = x5.sq_n(5).mul(&x5); // 2^10 - 1
+        let x20 = x10.sq_n(10).mul(&x10); // 2^20 - 1
+        let x40 = x20.sq_n(20).mul(&x20); // 2^40 - 1
+        let x50 = x40.sq_n(10).mul(&x10); // 2^50 - 1
+        let x100 = x50.sq_n(50).mul(&x50); // 2^100 - 1
+        let x200 = x100.sq_n(100).mul(&x100); // 2^200 - 1
+        let x250 = x200.sq_n(50).mul(&x50); // 2^250 - 1
+        let x6 = x2.square(); // 6
+        x250.sq_n(4).mul(&x6) // (2^250 - 1) * 2^4 + 6 = 2^254 - 10
+    }
+
     /// Canonically reduces mod `p = 2^255 - 19` and encodes as 32 LE bytes.
     fn to_bytes(self) -> [u8; X25519_FIELD_LEN] {
         let mut h = self.0;
@@ -422,6 +481,32 @@ fn ct_eq_32(a: &[u8; X25519_FIELD_LEN], b: &[u8; X25519_FIELD_LEN]) -> bool {
     black_box(diff) == 0
 }
 
+/// Returns `u64::MAX` iff `a == b`, else `0`, without secret-dependent branches.
+#[inline]
+fn ct_eq_mask_32(a: &[u8; X25519_FIELD_LEN], b: &[u8; X25519_FIELD_LEN]) -> u64 {
+    let mut diff = 0u8;
+    for i in 0..X25519_FIELD_LEN {
+        diff |= a[i] ^ b[i];
+    }
+    let diff = black_box(diff) as u16;
+    let is_eq = ((diff.wrapping_sub(1)) >> 15) as u64;
+    0u64.wrapping_sub(is_eq)
+}
+
+/// Returns `1` iff `x == 0`, else `0`, in constant time.
+#[inline]
+fn is_zero_u128(x: u128) -> u128 {
+    let nz = black_box(x) | black_box(x).wrapping_neg();
+    (nz >> 127) ^ 1
+}
+
+/// Maps `0 -> 1` in constant time without forcing bit 0 (so all bits of `r`
+/// remain uniformly distributed over non-zero 128-bit integers).
+#[inline]
+fn nonzero_u128(x: u128) -> u128 {
+    black_box(x) | black_box(is_zero_u128(x))
+}
+
 /// Clamps a 32-byte X25519 scalar per RFC 7748 §5.
 #[inline]
 fn clamp_scalar(sk: &[u8; X25519_FIELD_LEN]) -> Zeroizing<[u8; X25519_FIELD_LEN]> {
@@ -432,8 +517,112 @@ fn clamp_scalar(sk: &[u8; X25519_FIELD_LEN]) -> Zeroizing<[u8; X25519_FIELD_LEN]
     k
 }
 
-/// Expands a 64-byte mask seed into 4 non-zero `F_p^*` blinding factors:
-/// `(r2_init, r3_init, r2_mid, r3_mid)`.
+/// Selects the exact group order (`8 * l` for `E(F_p)`, `4 * l'` for its
+/// quadratic twist `E'(F_p)`) in constant time from the Legendre symbol of
+/// `u^3 + 486662 u^2 + u (mod p)`.
+fn select_group_order(x_1: &Fe) -> [u64; 4] {
+    let rhs = x_1.mul(&x_1.mul(&x_1.add(&MONTGOMERY_A))).add(x_1);
+    let leg = rhs.legendre().to_bytes();
+    let is_twist = ct_eq_mask_32(&leg, &P_MINUS_1_BYTES);
+
+    let mut order = [0u64; 4];
+    for i in 0..4 {
+        order[i] = (ORDER_CURVE[i] & !is_twist) | (ORDER_TWIST[i] & is_twist);
+    }
+    order
+}
+
+/// Derives an independent, non-zero 128-bit additive scalar blinding multiplier
+/// `r` from a 64-byte blinding mask seed.
+fn derive_scalar_mask(mask: &[u8; X25519_BLINDING_MASK_LEN]) -> Zeroizing<u128> {
+    let mut digest = Zeroizing::new([0u8; X25519_BLINDING_MASK_LEN]);
+    let mut hash = Sha512::new()
+        .chain_update(SCALAR_MASK_DOMAIN)
+        .chain_update(mask.as_slice())
+        .finalize();
+    digest.copy_from_slice(&hash);
+    hash.zeroize();
+
+    let mut r_bytes = Zeroizing::new([0u8; 16]);
+    r_bytes.copy_from_slice(&digest[..16]);
+    Zeroizing::new(nonzero_u128(u128::from_le_bytes(*r_bytes)))
+}
+
+/// Derives an independent pair `(r_a, r_b)` of non-zero, distinct 128-bit
+/// scalar blinding multipliers for dual-execution DFA verification.
+fn derive_distinct_scalar_mask_pair(
+    mask_a: &[u8; X25519_BLINDING_MASK_LEN],
+    mask_b: &[u8; X25519_BLINDING_MASK_LEN],
+) -> (Zeroizing<u128>, Zeroizing<u128>) {
+    let r_a = derive_scalar_mask(mask_a);
+    let mut r_b = *derive_scalar_mask(mask_b);
+
+    // Ensure `r_a != r_b` in constant time; if `r_a == r_b == 1`, XOR 1 gives
+    // `0`, which is lifted to `2` (non-zero and distinct from `1`).
+    let eq_zero = is_zero_u128(*r_a ^ r_b);
+    r_b ^= black_box(eq_zero);
+    let b_zero = is_zero_u128(r_b);
+    r_b |= black_box(b_zero) << 1;
+
+    (r_a, Zeroizing::new(r_b))
+}
+
+/// Computes `k_blind = clamp(k) + r * order` in 384-bit (`[u64; 6]`) arithmetic.
+///
+/// Overflow-free since `clamp(k) < 2^255`, `r < 2^128`, and
+/// `max(ORDER_CURVE, ORDER_TWIST) < 2^255 + 2^128`, giving
+/// `k_blind < 2^383 + 2^256 + 2^255 < 2^384`.
+fn blind_scalar_384(
+    k_clamped: &[u8; X25519_FIELD_LEN],
+    order: &[u64; 4],
+    r: u128,
+) -> Zeroizing<[u64; 6]> {
+    let mut r0 = r as u64;
+    let mut r1 = (r >> 64) as u64;
+    let mut prod = Zeroizing::new([0u64; 6]);
+
+    // 4x2 -> 6 limb schoolbook multiplication: prod = r * order.
+    let mut carry: u128 = 0;
+    for (i, &ord_i) in order.iter().enumerate() {
+        let p = (ord_i as u128) * (r0 as u128) + carry;
+        prod[i] = p as u64;
+        carry = p >> 64;
+    }
+    prod[4] = carry as u64;
+
+    carry = 0;
+    for (i, &ord_i) in order.iter().enumerate() {
+        let p = (ord_i as u128) * (r1 as u128) + (prod[i + 1] as u128) + carry;
+        prod[i + 1] = p as u64;
+        carry = p >> 64;
+    }
+    prod[5] = carry as u64;
+
+    // Add clamped scalar (4 LE u64 limbs) into prod.
+    let mut k_limbs = Zeroizing::new([0u64; 4]);
+    let mut w = [0u8; 8];
+    for i in 0..4 {
+        w.copy_from_slice(&k_clamped[i * 8..(i + 1) * 8]);
+        k_limbs[i] = u64::from_le_bytes(w);
+    }
+    w.zeroize();
+
+    carry = 0;
+    for i in 0..6 {
+        let kl = if i < 4 { k_limbs[i] as u128 } else { 0 };
+        let s = (prod[i] as u128) + kl + carry;
+        prod[i] = s as u64;
+        carry = s >> 64;
+    }
+    debug_assert_eq!(carry, 0);
+
+    r0.zeroize();
+    r1.zeroize();
+    prod
+}
+
+/// Expands a 64-byte mask seed into 4 non-zero `F_p^*` projective blinding
+/// factors: `(r2_init, r3_init, r2_mid, r3_mid)`.
 fn expand_blinding_masks(mask: &[u8; X25519_BLINDING_MASK_LEN]) -> (Fe, Fe, Fe, Fe) {
     let mut r2_bytes = Zeroizing::new([0u8; X25519_FIELD_LEN]);
     let mut r3_bytes = Zeroizing::new([0u8; X25519_FIELD_LEN]);
@@ -459,19 +648,23 @@ fn expand_blinding_masks(mask: &[u8; X25519_BLINDING_MASK_LEN]) -> (Fe, Fe, Fe, 
     (r2_init, r3_init, r2_mid, r3_mid)
 }
 
-/// Executes one RFC 7748 Montgomery ladder with randomized projective-coordinate
-/// blinding at initialization and bit 128.
-///
-/// Projective blinding `(X, Z) -> (r * X, r * Z)` with `r in F_p^*` is an exact
-/// algebraic identity on both Curve25519 and its quadratic twist.
+/// Executes one 384-bit RFC 7748 Montgomery ladder with **both**:
+/// 1. 128-bit additive group-order scalar blinding (`k_blind = clamp(k) + r * order`),
+///    selecting `8 * l` on `E(F_p)` or `4 * l'` on `E'(F_p)` in constant time.
+/// 2. Randomized projective-coordinate blinding at initialization and bit 192.
 fn x25519_ladder_blinded(
     scalar: &[u8; X25519_FIELD_LEN],
     u_coord: &[u8; X25519_FIELD_LEN],
-    mask: &[u8; X25519_BLINDING_MASK_LEN],
+    scalar_r: u128,
+    proj_mask: &[u8; X25519_BLINDING_MASK_LEN],
 ) -> [u8; X25519_FIELD_LEN] {
-    let k = clamp_scalar(scalar);
+    let k_clamped = clamp_scalar(scalar);
     let x_1 = Fe::from_bytes(u_coord);
-    let (mut r2_init, mut r3_init, mut r2_mid, mut r3_mid) = expand_blinding_masks(mask);
+    let mut order = select_group_order(&x_1);
+    let k_blind = blind_scalar_384(&k_clamped, &order, scalar_r);
+    order.zeroize();
+
+    let (mut r2_init, mut r3_init, mut r2_mid, mut r3_mid) = expand_blinding_masks(proj_mask);
 
     // Randomized projective initialization:
     //   P_2 = O = (r2_init : 0)
@@ -482,15 +675,15 @@ fn x25519_ladder_blinded(
     let mut z_3 = r3_init;
     let mut swap: u64 = 0;
 
-    for t in (0..255).rev() {
-        let k_t = ((k[t >> 3] >> (t & 7)) & 1) as u64;
+    for t in (0..384).rev() {
+        let k_t = (k_blind[t >> 6] >> (t & 63)) & 1;
         swap ^= k_t;
         Fe::cswap(swap, &mut x_2, &mut x_3);
         Fe::cswap(swap, &mut z_2, &mut z_3);
         swap = k_t;
 
-        // Mid-ladder projective coordinate re-randomization at bit 128.
-        if t == 128 {
+        // Mid-ladder projective coordinate re-randomization at bit 192.
+        if t == 192 {
             x_2 = x_2.mul(&r2_mid);
             z_2 = z_2.mul(&r2_mid);
             x_3 = x_3.mul(&r3_mid);
@@ -557,23 +750,25 @@ fn verify_dual_outputs(
     Ok(Zeroizing::new(out_a))
 }
 
-/// Computes X25519 scalar multiplication twice with independent projective
-/// blinding masks `(mask_a, mask_b)`, verifies equality in constant time, and
-/// rejects non-contributory (all-zero) shared secrets.
+/// Computes X25519 scalar multiplication twice with independent 128-bit
+/// group-order scalar blinding multipliers (`r_a != r_b`) and projective
+/// coordinate blinding masks, verifies equality in constant time, and rejects
+/// non-contributory (all-zero) shared secrets.
 pub fn x25519_blinded_dual_check(
     scalar: &[u8; X25519_FIELD_LEN],
     peer_u: &[u8; X25519_FIELD_LEN],
     mask_a: &[u8; X25519_BLINDING_MASK_LEN],
     mask_b: &[u8; X25519_BLINDING_MASK_LEN],
 ) -> Result<Zeroizing<[u8; X25519_FIELD_LEN]>, X25519BlindedError> {
-    let out_a = x25519_ladder_blinded(scalar, peer_u, mask_a);
-    let out_b = x25519_ladder_blinded(scalar, peer_u, mask_b);
+    let (r_a, r_b) = derive_distinct_scalar_mask_pair(mask_a, mask_b);
+    let out_a = x25519_ladder_blinded(scalar, peer_u, *r_a, mask_a);
+    let out_b = x25519_ladder_blinded(scalar, peer_u, *r_b, mask_b);
     verify_dual_outputs(out_a, out_b)
 }
 
 /// Computes the X25519 public key from `scalar` against [`X25519_BASEPOINT`]
-/// twice with independent blinding masks, verifying equality in constant time
-/// and rejecting all-zero output.
+/// twice with independent scalar and projective blinding masks, verifying
+/// equality in constant time and rejecting all-zero output.
 pub fn x25519_basepoint_blinded_dual_check(
     scalar: &[u8; X25519_FIELD_LEN],
     mask_a: &[u8; X25519_BLINDING_MASK_LEN],
@@ -594,8 +789,9 @@ pub(crate) fn x25519_blinded_dual_check_with_fault(
     flip_byte: usize,
     flip_bit: u8,
 ) -> Result<Zeroizing<[u8; X25519_FIELD_LEN]>, X25519BlindedError> {
-    let out_a = x25519_ladder_blinded(scalar, peer_u, mask_a);
-    let mut out_b = x25519_ladder_blinded(scalar, peer_u, mask_b);
+    let (r_a, r_b) = derive_distinct_scalar_mask_pair(mask_a, mask_b);
+    let out_a = x25519_ladder_blinded(scalar, peer_u, *r_a, mask_a);
+    let mut out_b = x25519_ladder_blinded(scalar, peer_u, *r_b, mask_b);
     out_b[flip_byte % X25519_FIELD_LEN] ^= 1u8 << (flip_bit & 7);
     verify_dual_outputs(out_a, out_b)
 }
@@ -633,6 +829,74 @@ mod tests {
     }
 
     #[test]
+    fn scalar_blinding_randomizes_every_bit_3_through_254_on_curve_and_twist() {
+        let sk = hex_32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        let k_clamped = clamp_scalar(&sk);
+        let mut k_limbs = [0u64; 4];
+        for i in 0..4 {
+            k_limbs[i] = u64::from_le_bytes(k_clamped[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+
+        // Verify constant-time `0 -> 1` fallback and distinctness on identical masks.
+        assert_eq!(nonzero_u128(0), 1);
+        assert_eq!(nonzero_u128(42), 42);
+        let identical = [0x00u8; X25519_BLINDING_MASK_LEN];
+        let (ra, rb) = derive_distinct_scalar_mask_pair(&identical, &identical);
+        assert_ne!(*ra, 0);
+        assert_ne!(*rb, 0);
+        assert_ne!(*ra, *rb);
+
+        let mut twist_u2 = [0u8; 32];
+        twist_u2[0] = 2;
+
+        // Verify constant-time group order selector picks ORDER_CURVE for u=9 and ORDER_TWIST for u=2.
+        assert_eq!(
+            select_group_order(&Fe::from_bytes(&X25519_BASEPOINT)),
+            ORDER_CURVE
+        );
+        assert_eq!(select_group_order(&Fe::from_bytes(&twist_u2)), ORDER_TWIST);
+
+        for (label, peer_u, expected_order) in [
+            ("curve", X25519_BASEPOINT, ORDER_CURVE),
+            ("twist", twist_u2, ORDER_TWIST),
+        ] {
+            let order = select_group_order(&Fe::from_bytes(&peer_u));
+            assert_eq!(order, expected_order, "{label} order mismatch");
+
+            let mut rng = 0x5CA1_A4B1_1AD1_0000_u64;
+            let mut seen_zero = [false; 255];
+            let mut seen_one = [false; 255];
+
+            for _ in 0..200 {
+                let mut mask = [0u8; X25519_BLINDING_MASK_LEN];
+                fill_det(&mut rng, &mut mask);
+                let r = derive_scalar_mask(&mask);
+                let k_blind = blind_scalar_384(&k_clamped, &order, *r);
+                assert_ne!(
+                    &k_blind[..4],
+                    &k_limbs[..],
+                    "{label}: k_blind must differ from clamp(k)"
+                );
+                for bit in 3..=254 {
+                    let b = (k_blind[bit >> 6] >> (bit & 63)) & 1;
+                    if b == 0 {
+                        seen_zero[bit] = true;
+                    } else {
+                        seen_one[bit] = true;
+                    }
+                }
+            }
+
+            for bit in 3..=254 {
+                assert!(
+                    seen_zero[bit] && seen_one[bit],
+                    "{label}: bit {bit} did not vary across 200 scalar masks"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rfc7748_section_5_2_test_vectors() {
         let mask_a = [0x11u8; X25519_BLINDING_MASK_LEN];
         let mask_b = [0x22u8; X25519_BLINDING_MASK_LEN];
@@ -664,8 +928,9 @@ mod tests {
         let expected_iter1000 =
             hex_32("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
 
+        let r_iter = *derive_scalar_mask(&mask_a);
         for iter in 1..=1000 {
-            let next = x25519_ladder_blinded(&k, &u, &mask_a);
+            let next = x25519_ladder_blinded(&k, &u, r_iter, &mask_a);
             u = k;
             k = next;
             if iter == 1 {
@@ -714,7 +979,7 @@ mod tests {
 
     #[test]
     fn all_12_rfc7748_small_order_points_rejected() {
-        // From RFC 7748 / Wycheproof: all 12 encodings of low-order points (including
+        // Canonical RFC 7748 / Wycheproof low-order encodings (including
         // non-canonical u >= p and high-bit variants).
         let small_order: [[u8; 32]; 14] = [
             // 0
@@ -750,9 +1015,10 @@ mod tests {
         let sk = hex_32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let mask_a = [0x55u8; X25519_BLINDING_MASK_LEN];
         let mask_b = [0x66u8; X25519_BLINDING_MASK_LEN];
+        let r_a = *derive_scalar_mask(&mask_a);
 
         for (idx, pt) in small_order.iter().enumerate() {
-            let raw = x25519_ladder_blinded(&sk, pt, &mask_a);
+            let raw = x25519_ladder_blinded(&sk, pt, r_a, &mask_a);
             assert_eq!(raw, [0u8; 32], "small-order point #{idx} must yield 0");
             assert_eq!(
                 x25519_blinded_dual_check(&sk, pt, &mask_a, &mask_b),
@@ -771,15 +1037,14 @@ mod tests {
         fill_det(&mut rng, &mut u);
 
         let zero_mask = [0u8; X25519_BLINDING_MASK_LEN];
-        // Mask equal to p in both halves reduces to 0 -> must fall back to 1.
         let mut p_mask = [0u8; X25519_BLINDING_MASK_LEN];
         for half in p_mask.chunks_mut(32) {
             half.fill(0xff);
             half[0] = 0xed;
             half[31] = 0x7f;
         }
-        let baseline = x25519_ladder_blinded(&sk, &u, &zero_mask);
-        assert_eq!(x25519_ladder_blinded(&sk, &u, &p_mask), baseline);
+        let baseline = x25519_ladder_blinded(&sk, &u, 1, &zero_mask);
+        assert_eq!(x25519_ladder_blinded(&sk, &u, 1, &p_mask), baseline);
 
         for _ in 0..32 {
             let mut m1 = [0u8; X25519_BLINDING_MASK_LEN];
@@ -823,8 +1088,6 @@ mod tests {
             fill_det(&mut rng, &mut mask_a);
             fill_det(&mut rng, &mut mask_b);
 
-            // Half of random 32-byte u-coordinates lie on the quadratic twist;
-            // explicitly also exercise high-bit set and known twist point u=2.
             if i == 0 {
                 pk = [0u8; 32];
                 pk[0] = 2; // u = 2 is on the quadratic twist of Curve25519
@@ -832,35 +1095,8 @@ mod tests {
                 pk = hex_32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
             }
 
-            // Detect whether `u` is on the twist by checking if u^3 + 486662 u^2 + u is a non-square.
             let u_fe = Fe::from_bytes(&pk);
-            let u2 = u_fe.square();
-            let a_fe = Fe::from_bytes(&{
-                let mut a = [0u8; 32];
-                a[..4].copy_from_slice(&486_662u32.to_le_bytes());
-                a
-            });
-            let rhs = u2.mul(&u_fe.add(&a_fe)).add(&u_fe);
-            // Legendre symbol via rhs^((p-1)/2): p - 1 = 2^255 - 20, (p-1)/2 = 2^254 - 10
-            let is_twist = {
-                let s2 = rhs.square();
-                let x2 = s2.mul(&rhs);
-                let x3 = x2.square().mul(&rhs);
-                let x5 = x3.sq_n(2).mul(&x2);
-                let x10 = x5.sq_n(5).mul(&x5);
-                let x20 = x10.sq_n(10).mul(&x10);
-                let x40 = x20.sq_n(20).mul(&x20);
-                let x50 = x40.sq_n(10).mul(&x10);
-                let x100 = x50.sq_n(50).mul(&x50);
-                let x200 = x100.sq_n(100).mul(&x100);
-                let x250 = x200.sq_n(50).mul(&x50); // 2^250 - 1
-                                                    // (2^250 - 1) * 2^4 + 6 = 2^254 - 16 + 6 = 2^254 - 10
-                let x6 = x2.square(); // (2^2 - 1) * 2 = 6
-                let leg = x250.sq_n(4).mul(&x6).to_bytes();
-                // -1 mod p = p - 1 = 0xecff...ff7f
-                leg[0] == 0xec && leg[31] == 0x7f
-            };
-            if is_twist {
+            if select_group_order(&u_fe) == ORDER_TWIST {
                 twist_count += 1;
             }
 
