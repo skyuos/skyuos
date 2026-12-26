@@ -164,6 +164,7 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
             if ec.is_present() {
                 return Err(Errno::EFAULT);
             }
+            vmas.ensure_dense_slot(page_va)?;
             let new_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
             let pte_prot = effective_pte_prot(vma_prot, false);
             if let Err(err) = check_single_mmu_progress(space.map_untyped(

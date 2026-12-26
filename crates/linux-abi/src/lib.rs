@@ -21,6 +21,7 @@ pub mod page_fault;
 pub mod pipe;
 pub mod process;
 pub mod run_loop;
+pub mod runtime_syscalls;
 pub mod scheduler;
 pub mod signals;
 pub mod socket_syscalls;
@@ -153,28 +154,41 @@ pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
     PageFaultHandler, RunStopReason, StepOutcome,
 };
+pub use runtime_syscalls::{
+    check_mode_access, classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack,
+    encode_sigstack, normalize_posix_path, on_alt_stack, sys_capget, sys_faccessat, sys_getrusage,
+    sys_ioctl, sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack,
+    FsInfo, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage,
+    _LINUX_CAPABILITY_VERSION_1, _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3,
+    AT_EACCESS, CAP_DATA_SIZE, CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED,
+    MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS,
+    MAX_RUNTIME_PATH_LEN, MINSIGSTKSZ, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, R_OK, SIGSTACK_SIZE,
+    SS_ONSTACK, TASK_COMM_LEN, TCGETS, TIOCGWINSZ, W_OK, X_OK,
+};
 pub use scheduler::{
     clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,
     TimerPreemptHandler, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, DEFAULT_QUANTUM_NS,
     NSEC_PER_SEC,
 };
 pub use signals::{
-    default_action, deliver_pending_signal, force_signal, is_rt_signal, is_uncatchable_signal,
-    is_valid_signal, kill, kill_with_outcome, rt_sigaction, rt_sigprocmask, sanitize_user_rflags,
-    send_signal_group, send_signal_task, should_auto_reap_child, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigreturn_or_kill, tgkill, tgkill_with_outcome,
-    DefaultAction, PendingSignals, QueuedSignal, RtSigFrame, SigAction, SigContext, SigFlags,
-    SigInfo, SigSet, SigStack, SignalDelivery, SignalDispositions, SignalFaultReason,
-    SignalSendOutcome, SignalTable, SigreturnError, UContext, CLD_CONTINUED, CLD_DUMPED,
-    CLD_EXITED, CLD_KILLED, CLD_STOPPED, MAX_RT_SIGNALS_PER_TASK, RED_ZONE_SIZE, RT_SIGFRAME_MAGIC,
-    RT_SIGFRAME_SIGINFO_OFFSET, RT_SIGFRAME_SIZE, RT_SIGFRAME_UCONTEXT_OFFSET, SA_NOCLDSTOP,
-    SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO,
-    SIGABRT, SIGACTION_SIZE, SIGALRM, SIGCONT, SIGCONTEXT_SIZE, SIGFPE, SIGHUP, SIGILL,
-    SIGINFO_SIZE, SIGINT, SIGIO, SIGIOT, SIGPIPE, SIGPOLL, SIGPROF, SIGPWR, SIGQUIT, SIGRTMAX,
-    SIGRTMIN, SIGSET_SIZE, SIGSTKFLT, SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
-    SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN,
-    SIG_SETMASK, SIG_UNBLOCK, SI_KERNEL, SI_QUEUE, SI_TKILL, SI_USER, SS_DISABLE, UCONTEXT_SIZE,
-    USER_CS,
+    default_action, deliver_pending_signal, deliver_pending_signal_with_options, force_signal,
+    is_rt_signal, is_uncatchable_signal, is_valid_signal, kill, kill_with_outcome, rt_sigaction,
+    rt_sigprocmask, sanitize_user_rflags, send_signal_group, send_signal_task,
+    should_auto_reap_child, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn,
+    sys_rt_sigreturn_or_kill, tgkill, tgkill_with_outcome, DefaultAction, PendingSignals,
+    QueuedSignal, RtSigFrame, SigAction, SigContext, SigFlags, SigInfo, SigSet, SigStack,
+    SignalDelivery, SignalDispositions, SignalFaultReason, SignalSendOutcome, SignalTable,
+    SigreturnError, UContext, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED,
+    MAX_RT_SIGNALS_PER_TASK, RED_ZONE_SIZE, RT_SIGFRAME_MAGIC, RT_SIGFRAME_SIGINFO_OFFSET,
+    RT_SIGFRAME_SIZE, RT_SIGFRAME_UCONTEXT_OFFSET, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
+    SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIGABRT, SIGACTION_SIZE,
+    SIGALRM, SIGCONT, SIGCONTEXT_SIZE, SIGFPE, SIGHUP, SIGILL, SIGINFO_SIZE, SIGINT, SIGIO, SIGIOT,
+    SIGPIPE, SIGPOLL, SIGPROF, SIGPWR, SIGQUIT, SIGRTMAX, SIGRTMIN, SIGSET_SIZE, SIGSTKFLT,
+    SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM,
+    SIGWINCH, SIGXCPU, SIGXFSZ, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK,
+    SI_KERNEL, SI_QUEUE, SI_TKILL, SI_USER, SS_DISABLE, UCONTEXT_SIZE, USER_CS,
 };
 pub use socket_syscalls::{
     agent_socket_table_config, decode_sockopt_value, encode_sockopt_value, parse_accept4_flags,
