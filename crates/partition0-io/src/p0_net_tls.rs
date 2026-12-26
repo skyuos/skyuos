@@ -1174,6 +1174,7 @@ struct TlsSession {
     tcp_established: bool,
     handshake_complete: bool,
     peer_close_notify: bool,
+    peer_rst: bool,
     sent_close_notify: bool,
     pending_close_notify: bool,
     close_requested: bool,
@@ -1561,6 +1562,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             tcp_established: false,
             handshake_complete: false,
             peer_close_notify: false,
+            peer_rst: false,
             sent_close_notify: false,
             pending_close_notify: false,
             close_requested: false,
@@ -1774,9 +1776,11 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
         // Drive rustls UnbufferedClientConnection state machine.
         let mut newly_completed = false;
         let mut should_abort = false;
+        let mut rx_backpressured = false;
+        let mut hit_iter_cap = false;
         let mut pt_chunk = Zeroizing::new(Vec::new());
 
-        for _ in 0..MAX_PROCESS_ITERS_PER_POLL {
+        for iter in 0..MAX_PROCESS_ITERS_PER_POLL {
             let mut total_discard = 0usize;
             let mut keep_going = false;
 
@@ -1790,6 +1794,7 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
                     while let Some(next_len) = read_traffic.peek_len() {
                         if session.plaintext_rx.len().saturating_add(next_len.get()) > cfg_pt_rx {
                             // Apply backpressure: leave remaining records queued inside rustls.
+                            rx_backpressured = true;
                             break;
                         }
                         match read_traffic.next_record() {
@@ -1929,6 +1934,9 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             if should_abort || !keep_going {
                 break;
             }
+            if iter + 1 == MAX_PROCESS_ITERS_PER_POLL {
+                hit_iter_cap = true;
+            }
         }
 
         if newly_completed {
@@ -1960,20 +1968,44 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         let sock_state_after = socket.state();
         let tcp_done_recv = !socket.may_recv() && socket.recv_queue() == 0;
+        if !session.tcp_close_issued && sock_state_after == tcp::State::Closed {
+            session.peer_rst = true;
+            session.plaintext_tx.clear();
+            session.outgoing_tls.clear();
+        }
 
-        // Check for abrupt TCP close / RST without TLS close_notify — regardless of
-        // whether partial TLS record bytes remain in `incoming_tls` or authenticated
-        // bytes remain unread in `plaintext_rx` (which `read_plaintext` drains first
-        // before returning `PeerClosedWithoutCloseNotify`).
+        // On TCP RST, writes fail immediately (`session.peer_rst`), while any
+        // already-received TCP/TLS bytes (including a queued `close_notify`) keep
+        // decrypting until `tcp_done_recv`, `rx_backpressured`, and `hit_iter_cap` clear.
         if session.terminal_error.is_none()
             && !session.tls_closed
             && !session.peer_close_notify
             && tcp_done_recv
+            && !rx_backpressured
+            && !hit_iter_cap
         {
             socket.abort();
             session.fail_preserving_authenticated_rx(P0NetError::PeerClosedWithoutCloseNotify);
             self.stats.sessions_failed = self.stats.sessions_failed.saturating_add(1);
             return (true, None);
+        }
+
+        if hit_iter_cap {
+            io_dirty = true;
+            next_delay_ns = Some(0);
+        }
+
+        // If peer RST after sending TLS close_notify and caller requested close, finish cleanly.
+        if session.terminal_error.is_none()
+            && session.peer_rst
+            && session.peer_close_notify
+            && session.close_requested
+            && !session.tls_closed
+        {
+            session.tls_closed = true;
+            session.tx_stall_since_ns = None;
+            session.close_started_ns = None;
+            return (io_dirty, None);
         }
 
         // Transition to `Closed` only once both TLS close_notify directions have
@@ -1996,12 +2028,12 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         // Progress-based TX stall timeout keyed off cumulative ACKed bytes so
         // continuous full-pipeline uploads never falsely time out while stalled
-        // peers deterministically fail at `stall_timeout`.
+        // peers deterministically fail at `stall_timeout`. Skip once `peer_rst` is set.
         let tx_bytes_acked = session
             .tx_bytes_queued_to_tcp
             .saturating_sub(socket.send_queue() as u64);
         let has_pending_tx = socket.send_queue() > 0 || !session.outgoing_tls.is_empty();
-        if has_pending_tx && !session.tls_closed {
+        if has_pending_tx && !session.tls_closed && !session.peer_rst {
             match session.tx_stall_since_ns {
                 None => {
                     session.tx_stall_since_ns = Some(now_ns);
@@ -2035,9 +2067,10 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
             session.last_tx_bytes_acked = tx_bytes_acked;
         }
 
-        // Bounded close timeout so a silent peer during close_notify/FIN wait
-        // cannot pin a session slot indefinitely.
-        if session.close_requested && session.plaintext_tx.is_empty() && !session.tls_closed {
+        // Bounded close timeout so a silent peer during close_notify/FIN wait (or
+        // while draining queued plaintext_tx under RX backpressure) cannot pin a
+        // session slot indefinitely.
+        if session.close_requested && !session.tls_closed {
             let close_start = *session.close_started_ns.get_or_insert(now_ns);
             let elapsed = now_ns.saturating_sub(close_start);
             if elapsed >= stall_timeout {
@@ -2096,6 +2129,9 @@ impl<T: P0NetTransport> P0NetEndpoint<T> {
 
         if let Some(ref err) = session.terminal_error {
             return Err(err.clone());
+        }
+        if session.peer_rst {
+            return Err(P0NetError::PeerClosedWithoutCloseNotify);
         }
         if session.tls_closed || session.close_requested {
             return Err(P0NetError::SessionClosed);

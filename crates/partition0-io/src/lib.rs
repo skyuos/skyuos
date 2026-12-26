@@ -14,7 +14,9 @@ pub mod device_ring;
 pub mod flush_group;
 pub mod gro_receive;
 pub mod harvester;
+pub mod hpke;
 pub mod identity;
+pub mod kms_client;
 pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
@@ -27,6 +29,7 @@ pub mod poll_sleep;
 pub mod publisher;
 pub mod restore;
 pub mod runtime;
+pub mod s3_gcs_client;
 pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
@@ -88,6 +91,11 @@ pub use harvester::{
     BlkBackendPollOps, BlockHarvester, HarvesterConfig, HarvesterError, HarvesterStats,
     SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
 };
+pub use hpke::{
+    hpke_backend_name, hpke_open_base_with_handle, hpke_seal_base, HpkeBaseSealed, HpkeError,
+    HPKE_AEAD_ID_AES_256_GCM, HPKE_ENC_LEN, HPKE_KDF_ID_HKDF_SHA256,
+    HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE, HPKE_NONCE_LEN, HPKE_TAG_LEN,
+};
 pub use identity::{
     build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
     AttestationEvidence, AttestationProtocolTag, AttestationReq, AttestationRespHeader,
@@ -96,6 +104,10 @@ pub use identity::{
     VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
     EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
     X25519_KEY_LEN,
+};
+pub use kms_client::{
+    KmsClient, KmsClientError, KmsSession, TenantDekTable, KMS_TLS_EXPORTER_CONTEXT,
+    KMS_TLS_EXPORTER_LABEL,
 };
 pub use l3_forwarder::{
     build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
@@ -115,9 +127,10 @@ pub use l3_forwarder::{
     IPV4_RF_AND_FRAG_MASK, IP_PROTO_ICMP,
 };
 pub use mock_kms::{
-    build_pop_transcript, seal_dek_for_recipient, unwrap_dek_with_handle, CoordinatorGrantSigner,
+    build_hpke_dek_aad, build_pop_transcript, seal_dek_for_recipient, seal_dek_hpke_for_recipient,
+    unwrap_dek_hpke_with_handle, unwrap_dek_with_handle, CoordinatorGrantSigner, HpkeDekEnvelope,
     IssuedNonce, KmsError, MockKms, PlacementGrant, PlaintextDek, ReleaseDeksRequest,
-    ReleasedDekEnvelope, DEK_LEN, DEK_TAG_LEN, GRANT_ID_LEN,
+    ReleasedDekEnvelope, DEK_LEN, DEK_TAG_LEN, GRANT_ID_LEN, KMS_HPKE_AAD_DOMAIN, KMS_HPKE_INFO,
 };
 pub use net_backend::{
     rfc1624_update_u16, validate_and_clamp_frame, validate_and_clamp_frame_with_mtu,
@@ -190,6 +203,18 @@ pub use restore::{
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
     CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+};
+pub use s3_gcs_client::{
+    base64_decode, base64_encode, crc32c_checksum, crc32c_update, format_amz_date, hex_encode,
+    parse_http_response, sign_aws_sigv4, uri_encode_path, uri_encode_segment,
+    validate_same_origin_location, AwsCredentials, ClientDriver, ClientError, GcsConfig,
+    GcsCredentials, GcsObjectStore, HttpLimits, HttpResponse, HttpResponseParser, S3Config,
+    S3ObjectStore, SigV4Request, SigV4Signature, DEFAULT_GCS_RESUMABLE_CHUNK_SIZE,
+    DEFAULT_GCS_RESUMABLE_THRESHOLD, DEFAULT_HTTPS_PORT, DEFAULT_MAX_CHUNKS,
+    DEFAULT_MAX_CHUNK_LINE_BYTES, DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_HTTP_HEADERS,
+    DEFAULT_MAX_HTTP_HEADER_BYTES, DEFAULT_MAX_POLLS_PER_REQUEST, DEFAULT_OBJECT_STORE_MAX_RETRIES,
+    DEFAULT_REQUEST_TIMEOUT_NS, DEFAULT_S3_MULTIPART_THRESHOLD, DEFAULT_S3_PART_SIZE,
+    EMPTY_SHA256_HEX, MAX_S3_MULTIPART_PARTS,
 };
 pub use streamer::{
     is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
