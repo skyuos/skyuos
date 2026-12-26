@@ -2444,8 +2444,29 @@ fn dek_rotation_clears_base_and_pending_so_v2_is_full_and_restorable() {
         step.apply_snap_release(r, fs.pool_mut()).unwrap();
     }
 
-    // Evict v1 and RELOAD v1 (rotate = false): MUST preserve pending_publish and base_record!
+    // Evict v1, perform an unrelated tenant-B-only non-rotating release, and
+    // verify A retains pending_publish and base_record before AND after reloading v1!
     assert!(service.evict_tenant_dek(&mut crypto, "tenant-a"));
+    env.kms
+        .seed_dek("tenant-b", "dek-b-v1", [0xB1u8; PACKFILE_DEK_LEN])
+        .unwrap();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-b"],
+        false,
+        &mut rng,
+        [0xA5u8; 32],
+        1_250,
+    );
+    assert!(service.has_pending_publish(AgentId(1)));
+    assert!(service
+        .streamer()
+        .base_record(AgentId(1))
+        .unwrap()
+        .is_some());
+
     env.release_deks_into(
         &identity,
         &mut service,

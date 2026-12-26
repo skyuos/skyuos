@@ -933,7 +933,7 @@ impl CheckpointService {
         // pending publishes/enqueues.
         let mut rotated_tenants = BTreeSet::new();
         for (tid, old_key_id) in prior_key_ids {
-            let new_key_id = crypto.key_table().key_id(&tid);
+            let new_key_id = crypto.key_table().last_key_id(&tid);
             if old_key_id.as_deref() != new_key_id && old_key_id.is_some() {
                 rotated_tenants.insert(tid);
             }
