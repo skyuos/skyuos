@@ -29,9 +29,9 @@ use partition0_io::{
     P0NetEndpoint, P0NetError, P0NetTransport, P0TimeProvider, P0TlsConfig, PlacementGrant,
     TenantDekTable, TestEvidenceSigner, TestEvidenceVerifier, Tls13HashSuite, VolumeCrypto,
     VolumeCryptoError, DEK_LEN, ETH_HDR_LEN, GRANT_ID_LEN, KMS_FRAME_HEADER_LEN, KMS_WIRE_MAGIC,
-    KMS_WIRE_VERSION, LAUNCH_DIGEST_LEN, MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_WAIT_SLICE_NS,
-    P0_KEY_PROVIDER, P0_SECURE_RANDOM, SUPPORTED_SIG_ALGS, TLS13_AES_256_GCM_SHA384,
-    TLS_EXPORTER_LEN, XTS_DATA_UNIT_SIZE,
+    KMS_WIRE_VERSION, LAUNCH_DIGEST_LEN, MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN,
+    MAX_KMS_LIST_LEN, MAX_KMS_WAIT_SLICE_NS, P0_KEY_PROVIDER, P0_SECURE_RANDOM, SUPPORTED_SIG_ALGS,
+    TLS13_AES_256_GCM_SHA384, TLS_EXPORTER_LEN, XTS_DATA_UNIT_SIZE,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
@@ -41,7 +41,9 @@ use rustls::unbuffered::{ConnectionState, EncodeError};
 use rustls::{RootCertStore, ServerConfig};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
+use smoltcp::socket::tcp::{
+    Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
+};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr as SmolIpv4Cidr,
@@ -417,7 +419,11 @@ struct SharedServerState {
     decoder: KmsFrameDecoder,
     close_after_tx: bool,
     sent_close_notify: bool,
+    saw_peer_close: bool,
     pre_buffered_sent: bool,
+    drop_all_rx: bool,
+    frames_received: usize,
+    release_deks_received: usize,
     last_live_exporter: Option<[u8; TLS_EXPORTER_LEN]>,
     fault: ServerFault,
 }
@@ -506,10 +512,18 @@ impl SharedServerState {
             decoder: KmsFrameDecoder::new(),
             close_after_tx: false,
             sent_close_notify: false,
+            saw_peer_close: false,
             pre_buffered_sent: false,
+            drop_all_rx: false,
+            frames_received: 0,
+            release_deks_received: 0,
             last_live_exporter: None,
             fault: ServerFault::None,
         }
+    }
+
+    fn tcp_state(&self) -> TcpState {
+        self.sockets.get::<TcpSocket>(self.tcp_handle).state()
     }
 
     fn reset_listener(&mut self) {
@@ -520,7 +534,9 @@ impl SharedServerState {
         self.decoder.clear();
         self.close_after_tx = false;
         self.sent_close_notify = false;
+        self.saw_peer_close = false;
         self.pre_buffered_sent = false;
+        self.drop_all_rx = false;
         self.conn = self.dispatcher.new_conn_state();
         let sock = self.sockets.get_mut::<TcpSocket>(self.tcp_handle);
         sock.abort();
@@ -539,6 +555,10 @@ impl SharedServerState {
     fn handle_plaintext_frame(&mut self, frame: &[u8]) {
         let req_id = u64::from_le_bytes(frame[8..16].try_into().unwrap());
         let opcode = frame[5];
+        self.frames_received += 1;
+        if opcode == 0x02 {
+            self.release_deks_received += 1;
+        }
 
         if let ServerFault::AdvanceServerClockNs(delta) = self.fault {
             if opcode == 0x02 {
@@ -717,7 +737,8 @@ impl SharedServerState {
                             }
                         }
                     }
-                    Ok(ConnectionState::Closed) => {
+                    Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                        self.saw_peer_close = true;
                         self.close_after_tx = true;
                     }
                     Ok(_) | Err(_) => {}
@@ -746,7 +767,7 @@ impl SharedServerState {
         if self.close_after_tx
             && self.outgoing_tls.is_empty()
             && self.tx_plaintext.is_empty()
-            && self.sent_close_notify
+            && (self.sent_close_notify || self.saw_peer_close)
         {
             sock.close();
         }
@@ -763,7 +784,9 @@ struct LoopbackTransport {
 impl P0NetTransport for LoopbackTransport {
     fn send_frame(&mut self, frame: &[u8]) -> Result<bool, P0NetError> {
         let mut srv = self.server.lock().unwrap();
-        srv.device.rx.push_back(frame.to_vec());
+        if !srv.drop_all_rx {
+            srv.device.rx.push_back(frame.to_vec());
+        }
         srv.poll();
         Ok(true)
     }
@@ -889,13 +912,22 @@ fn live_tls_dek_release_rotation_and_volume_crypto_roundtrip() {
     assert_eq!(table.key_id("tenant-a"), Some("dek-a-v1"));
     assert_eq!(table.key_id("tenant-b"), Some("dek-b-v1"));
 
-    // Confirm client extracted the exact same live TLS 1.3 exporter as the server.
-    let server_exp = rig
-        .server
-        .lock()
-        .unwrap()
-        .last_live_exporter
-        .expect("server recorded live exporter");
+    // Confirm client extracted the exact same non-zero live TLS 1.3 exporter
+    // as the server, and server observed a clean TLS close_notify / FIN without
+    // relying on reset_listener().
+    let server_exp = {
+        let srv = rig.server.lock().unwrap();
+        assert!(
+            srv.saw_peer_close,
+            "server must observe TLS close_notify on client teardown"
+        );
+        assert_ne!(srv.tcp_state(), TcpState::Established);
+        let exp = srv
+            .last_live_exporter
+            .expect("server recorded live exporter");
+        assert_ne!(exp, [0u8; TLS_EXPORTER_LEN]);
+        exp
+    };
     assert_eq!(ev.recorded_exporters, vec![server_exp]);
 
     // Verify secret hygiene in Debug output.
@@ -1056,7 +1088,7 @@ fn stolen_replayed_and_expired_nonces_rejected() {
     assert!(!rig.client.is_connected());
 
     // 2. Stolen nonce across connections rejected without burning the victim's nonce.
-    let (kms, _, _) = {
+    let (kms, ev_s, gr_s) = {
         let mut rng = SplitMixRng::new(0x5555);
         let ev_s = TestEvidenceSigner::generate(&mut rng).unwrap();
         let gr_s = CoordinatorGrantSigner::generate(&mut rng).unwrap();
@@ -1066,11 +1098,9 @@ fn stolen_replayed_and_expired_nonces_rejected() {
             min_tcb_version: MIN_TCB,
         };
         let verifier = TestEvidenceVerifier::new(*ev_s.public_key(), policy).unwrap();
-        (
-            MockKms::new(verifier, *gr_s.public_key()).unwrap(),
-            ev_s,
-            gr_s,
-        )
+        let mut kms = MockKms::new(verifier, *gr_s.public_key()).unwrap();
+        kms.seed_dek("tenant-a", "dek-a-v1", DEK_A_V1).unwrap();
+        (kms, ev_s, gr_s)
     };
     let mut dispatcher = KmsServerDispatcher::new(kms);
     let mut conn_a = dispatcher.new_conn_state();
@@ -1110,6 +1140,46 @@ fn stolen_replayed_and_expired_nonces_rejected() {
     }
     assert!(conn_b.is_failed_closed());
     assert!(!conn_a.is_failed_closed());
+
+    // Victim conn A can still redeem its unburned nonce cleanly.
+    let victim_id = BootIdentity::generate(&mut rng).unwrap();
+    let mut victim_sess = KmsClient::new(&victim_id).start_session(nonce_a.nonce, exp_a);
+    let victim_rd = victim_sess.report_data().unwrap();
+    let victim_ev = ev_s
+        .sign_evidence(
+            AttestationProtocolTag::P0KmsV1,
+            LAUNCH_DIGEST,
+            MIN_TCB,
+            false,
+            false,
+            victim_rd,
+        )
+        .unwrap();
+    let victim_grant = gr_s
+        .sign_grant(
+            [0x6B; GRANT_ID_LEN],
+            vec!["tenant-a".to_string()],
+            vec!["agent-1".to_string()],
+            *victim_id.hpke_recipient().public_key(),
+            *victim_id.signing_key().public_key(),
+            50,
+            5000,
+        )
+        .unwrap();
+    let victim_req = victim_sess
+        .build_release_request(victim_ev, vec!["tenant-a".to_string()], Some(victim_grant))
+        .unwrap();
+    let victim_frame =
+        encode_kms_request_frame(2, &KmsRpcRequest::ReleaseDeks(Box::new(victim_req))).unwrap();
+    match dispatcher.handle_frame(&mut conn_a, &victim_frame, &exp_a, &mut rng, 102) {
+        KmsDispatchOutcome::Reply(bytes) => {
+            let (_, resp) = decode_kms_response_frame(&bytes).unwrap();
+            assert!(
+                matches!(resp, KmsRpcResponse::DeksReleased { envelopes } if envelopes.len() == 1)
+            );
+        }
+        other => panic!("victim conn A should still succeed with unburned nonce, got {other:?}"),
+    }
 
     // 3. Expired nonce rejected over live TLS 1.3.
     rig.server.lock().unwrap().reset_listener();
@@ -1427,5 +1497,180 @@ fn frame_decoder_and_exporter_zeroize_hygiene() {
         err,
         KmsTransportError::InvalidResponse("nonce must not be all-zero")
     );
+    assert!(!rig.client.is_connected());
+}
+
+struct SharedClock(Arc<Mutex<u64>>);
+
+impl KmsClock for SharedClock {
+    fn now_ns(&mut self) -> u64 {
+        *self.0.lock().unwrap()
+    }
+
+    fn now_unix_secs(&mut self) -> u64 {
+        NOW_UNIX_VALID
+    }
+
+    fn wait_ns(&mut self, delay_ns: u64) {
+        let mut t = self.0.lock().unwrap();
+        *t = t.saturating_add(delay_ns.min(1_000_000));
+    }
+}
+
+struct SlowAttestProvider {
+    inner: RecordingEvidenceProvider,
+    shared_clock: Arc<Mutex<u64>>,
+    bump_ns: u64,
+}
+
+impl KmsEvidenceProvider for SlowAttestProvider {
+    fn attest(&mut self, req: &AttestationReq) -> Result<AttestationEvidence, KmsClientError> {
+        let ev = self.inner.attest(req)?;
+        let mut t = self.shared_clock.lock().unwrap();
+        *t = t.saturating_add(self.bump_ns);
+        Ok(ev)
+    }
+}
+
+#[test]
+fn slow_attest_past_deadline_sends_no_release_deks() {
+    let seed_tag = 9u8;
+    let certs = make_certs(seed_tag);
+    let mut rng = SplitMixRng::new(0xCAFE_0009);
+    let ev_signer = Arc::new(TestEvidenceSigner::generate(&mut rng).unwrap());
+    let grant_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap();
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+
+    let server = Arc::new(Mutex::new(SharedServerState::new(
+        &certs,
+        &ev_signer,
+        &grant_signer,
+        seed_tag,
+    )));
+    let mut client_seed = [0x99; 32];
+    client_seed[0] ^= seed_tag;
+    let net_cfg = P0NetConfig::new(CLIENT_MAC, CLIENT_IP, 24, SERVER_IP, client_seed)
+        .unwrap()
+        .with_min_unix_secs(MIN_UNIX_FLOOR);
+    let endpoint = P0NetEndpoint::new(
+        net_cfg,
+        LoopbackTransport {
+            server: server.clone(),
+        },
+    )
+    .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certs.ca_cert).unwrap();
+    let provider = Arc::new(CryptoProvider {
+        cipher_suites: vec![TLS13_AES_256_GCM_SHA384],
+        kx_groups: p0_crypto_provider().kx_groups.clone(),
+        signature_verification_algorithms: SUPPORTED_SIG_ALGS,
+        secure_random: &P0_SECURE_RANDOM,
+        key_provider: P0_KEY_PROVIDER,
+    });
+    let tls_cfg = P0TlsConfig::with_time_provider(
+        roots,
+        provider,
+        Arc::new(P0TimeProvider::from_unix_secs(NOW_UNIX_VALID)),
+    )
+    .unwrap();
+    let shared_clock = Arc::new(Mutex::new(1_000_000_000u64));
+    let timeout_ns = 100_000_000u64;
+    let cfg = KmsTransportConfig::new(SERVER_NAME.to_string(), SERVER_IP, SERVER_PORT)
+        .unwrap()
+        .with_rpc_timeout_ns(timeout_ns)
+        .unwrap();
+    let mut client =
+        KmsTransportClient::new(cfg, endpoint, tls_cfg, SharedClock(shared_clock.clone())).unwrap();
+    let grant = grant_signer
+        .sign_grant(
+            [0x5A; GRANT_ID_LEN],
+            vec!["tenant-a".to_string()],
+            vec!["agent-1".to_string()],
+            *identity.hpke_recipient().public_key(),
+            *identity.signing_key().public_key(),
+            500_000_000,
+            50_000_000_000,
+        )
+        .unwrap();
+    let mut slow_ev = SlowAttestProvider {
+        inner: RecordingEvidenceProvider::new(ev_signer),
+        shared_clock,
+        bump_ns: timeout_ns + 1,
+    };
+    let mut table = TenantDekTable::new();
+    let err = client
+        .fetch_and_install_deks(
+            &identity,
+            &mut slow_ev,
+            vec!["tenant-a".to_string()],
+            Some(grant),
+            &mut table,
+        )
+        .unwrap_err();
+    assert_eq!(err, KmsTransportError::RpcTimeout);
+    assert!(!client.is_connected());
+    assert!(!table.has_live_keys());
+    let srv = server.lock().unwrap();
+    assert_eq!(
+        srv.release_deks_received, 0,
+        "expired attest() must not transmit ReleaseDeks"
+    );
+}
+
+#[test]
+fn oversized_request_rejected_before_connecting_or_burning_nonce() {
+    let mut rig = TestRig::new(10);
+    let mut ev = RecordingEvidenceProvider::new(rig.ev_signer.clone());
+    let mut table = TenantDekTable::new();
+
+    // 256 unique tenants of 256 bytes each exceeds the 64 KiB frame payload cap.
+    let big_tenants: Vec<String> = (0..MAX_KMS_LIST_LEN)
+        .map(|i| format!("{i:04}{}", "t".repeat(MAX_KMS_ID_LEN - 4)))
+        .collect();
+    let err = rig
+        .client
+        .fetch_and_install_deks(&rig.identity, &mut ev, big_tenants, None, &mut table)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        KmsTransportError::Wire(KmsWireError::PayloadTooLarge { .. })
+    ));
+    assert!(!rig.client.is_connected());
+    let srv = rig.server.lock().unwrap();
+    assert_eq!(srv.frames_received, 0, "must fail before connecting");
+    assert_eq!(
+        srv.conn.nonces_issued(),
+        0,
+        "must fail before burning a nonce"
+    );
+}
+
+#[test]
+fn drop_closes_session_gracefully_and_server_observes_close() {
+    let mut rig = TestRig::new(11);
+    let server = rig.server.clone();
+    let (_sid, _issued) = rig.client.connect_and_get_nonce().unwrap();
+    assert!(rig.client.is_connected());
+    assert_eq!(server.lock().unwrap().tcp_state(), TcpState::Established);
+
+    drop(rig.client);
+    let mut srv = server.lock().unwrap();
+    for _ in 0..8 {
+        srv.poll();
+    }
+    assert!(
+        srv.saw_peer_close,
+        "Drop must emit TLS close_notify to the peer"
+    );
+    assert_ne!(srv.tcp_state(), TcpState::Established);
+}
+
+#[test]
+fn handshake_timeout_fails_closed() {
+    let mut rig = TestRig::new_with_timeout(12, 20_000_000);
+    rig.server.lock().unwrap().drop_all_rx = true;
+    let err = rig.client.connect_and_get_nonce().unwrap_err();
+    assert_eq!(err, KmsTransportError::RpcTimeout);
     assert!(!rig.client.is_connected());
 }
