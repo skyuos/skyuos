@@ -332,6 +332,17 @@ pub fn validate_new_sigstack(new_ss: SigStack) -> Result<SigStack, Errno> {
     })
 }
 
+/// Thread-group-scoped resource usage accounting (`RUSAGE_SELF` exited threads and
+/// `RUSAGE_CHILDREN` reaped children), freed only when the entire thread group is reaped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadGroupRusage {
+    /// Accumulated user-mode CPU time of non-leader threads that have exited in this group.
+    pub exited_threads_cpu_ns: u64,
+    /// Accumulated user-mode CPU time of child processes reaped via `wait4` by any thread in this
+    /// group (including those children's own reaped descendants).
+    pub reaped_children_cpu_ns: u64,
+}
+
 /// Per-task runtime metadata tracked by `AgentKernel` for `LX31a` syscalls (`prctl`,
 /// `sigaltstack`, per-process `FsInfo`, `ppoll` pending sigmask restore, and `getrusage` CPU time).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,8 +361,6 @@ pub struct TaskRuntimeState {
     pub pending_sigmask_restore: Option<u64>,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
-    /// Accumulated user-mode execution time of waited-for children (`RUSAGE_CHILDREN`).
-    pub children_cpu_ns: u64,
 }
 
 impl Default for TaskRuntimeState {
@@ -374,7 +383,6 @@ impl TaskRuntimeState {
             fs_info,
             pending_sigmask_restore: None,
             user_cpu_ns: 0,
-            children_cpu_ns: 0,
         }
     }
 
@@ -653,36 +661,49 @@ pub enum ResolvedPathKind {
 }
 
 /// Classifies `path` against `dirfd`, `cwd_path`, and `pseudo_cwd`, preventing relative paths
-/// under `/proc` or `/dev` from leaking into a stale SnapFS `cwd_handle` and honoring relative
-/// `proc/...` or `dev/...` from `/`.
+/// under `/proc` from leaking into a stale SnapFS `cwd_handle`, allowing real SnapFS paths under
+/// `/dev/...` (e.g. `/dev/shm/x`) to resolve from root, preserving trailing-slash `ENOTDIR` on
+/// non-directory pseudo nodes, and honoring relative `proc/...` or `dev/...` from `/`.
 pub fn classify_at_path(
     dirfd: i32,
     cwd_path: &[u8],
     pseudo_cwd: Option<PseudoNode>,
     path: &[u8],
 ) -> Result<ResolvedPathKind, Errno> {
-    if path.starts_with(b"/") {
-        let norm = normalize_posix_path(b"/", path)?;
-        return match resolve_pseudo_path(&norm)? {
-            PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, norm)),
-            PseudoPathMatch::MissingInPseudo => Ok(ResolvedPathKind::MissingInPseudo),
-            PseudoPathMatch::NotPseudo => Ok(ResolvedPathKind::SnapFs(path.to_vec())),
-        };
-    }
-    if dirfd == AT_FDCWD {
-        let norm = normalize_posix_path(cwd_path, path)?;
-        return match resolve_pseudo_path(&norm)? {
-            PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, norm)),
-            PseudoPathMatch::MissingInPseudo => Ok(ResolvedPathKind::MissingInPseudo),
-            PseudoPathMatch::NotPseudo => {
-                if pseudo_cwd.is_some() {
-                    // Escaped `/proc` or `/dev` via `..`: return absolute path so SnapFS resolves from root.
-                    Ok(ResolvedPathKind::SnapFs(norm))
-                } else {
-                    Ok(ResolvedPathKind::SnapFs(path.to_vec()))
+    let trailing_slash = path.len() > 1 && path.ends_with(b"/");
+    let check_norm =
+        |norm: Vec<u8>, is_abs_input: bool, orig: &[u8]| -> Result<ResolvedPathKind, Errno> {
+            let mut with_slash = norm.clone();
+            if trailing_slash && !with_slash.ends_with(b"/") {
+                with_slash.push(b'/');
+            }
+            match resolve_pseudo_path(&with_slash)? {
+                PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, norm)),
+                PseudoPathMatch::MissingInPseudo => {
+                    // `/proc` is pure virtual read-only; unknown paths under `/dev/...` (e.g.
+                    // `/dev/shm/x`) fall through to SnapFS resolved from root using `norm`.
+                    if norm == b"/dev" || norm.starts_with(b"/dev/") {
+                        Ok(ResolvedPathKind::SnapFs(with_slash))
+                    } else {
+                        Ok(ResolvedPathKind::MissingInPseudo)
+                    }
+                }
+                PseudoPathMatch::NotPseudo => {
+                    if !is_abs_input && pseudo_cwd.is_some() {
+                        Ok(ResolvedPathKind::SnapFs(with_slash))
+                    } else {
+                        Ok(ResolvedPathKind::SnapFs(orig.to_vec()))
+                    }
                 }
             }
         };
+    if path.starts_with(b"/") {
+        let norm = normalize_posix_path(b"/", path)?;
+        return check_norm(norm, true, path);
+    }
+    if dirfd == AT_FDCWD {
+        let norm = normalize_posix_path(cwd_path, path)?;
+        return check_norm(norm, false, path);
     }
     Ok(ResolvedPathKind::SnapFs(path.to_vec()))
 }

@@ -158,7 +158,7 @@ pub use runtime_syscalls::{
     check_mode_access, classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack,
     encode_sigstack, normalize_posix_path, on_alt_stack, sys_capget, sys_faccessat, sys_getrusage,
     sys_ioctl, sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack,
-    FsInfo, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
+    FsInfo, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage,
     _LINUX_CAPABILITY_VERSION_1, _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3,
     AT_EACCESS, CAP_DATA_SIZE, CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED,
     MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS,

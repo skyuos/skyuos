@@ -1,6 +1,6 @@
 # LX31a Runtime ABI Prerequisites Catalog (`LX31a-runtime-prereqs`)
 
-> **Honest scope statement (split per §1.1, pending owner sign-off):** Unmodified `glibc` and
+> **Honest scope statement (split per §1.1, owner-approved (2026-12-25)):** Unmodified `glibc` and
 > `musl` Python 3.12 and Node.js 22 binaries are **not** executed inside QEMU yet (tracked as
 > `LX31b-runtime-python-node`). This PR delivers the `linux-abi` runtime syscalls, lazy zero-frame
 > `PROT_NONE` reservations, per-process `cwd` (`CLONE_FS`), `SA_ONSTACK`/`sigaltstack`, `ppoll`

@@ -333,7 +333,7 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 ## LX31a
 
 - Branch: `gemini/LX31-runtime-python-node` (PR `#157`)
-- **Honest scope statement (split per §1.1, pending owner sign-off):** Unmodified `glibc` and `musl` Python 3.12 and Node.js 22 binaries are **not** executed inside QEMU yet (tracked as `LX31b-runtime-python-node`). Zero `Cargo.toml`/`Cargo.lock` edits; preserves `#![no_std]`, `#![forbid(unsafe_code)]`, and `HV09 <= 16.00 MiB`.
+- **Honest scope statement (split per §1.1, owner-approved (2026-12-25)):** Unmodified `glibc` and `musl` Python 3.12 and Node.js 22 binaries are **not** executed inside QEMU yet (tracked as `LX31b-runtime-python-node`). Zero `Cargo.toml`/`Cargo.lock` edits; preserves `#![no_std]`, `#![forbid(unsafe_code)]`, and `HV09 <= 16.00 MiB`.
 - Changes delivered:
   - **Lazy zero-frame `PROT_NONE` reservations & `mmap` flags (`crates/linux-abi/src/vm_mappings.rs`, `page_fault.rs`, `agent_kernel.rs`):**
     - Anonymous `PROT_NONE` reservations store `pages: Vec::new()` (**0 physical frames**, **0 PT frames**, **0 bytes of `PageSlot` heap**), allowing V8-style `512 MiB+` `PROT_NONE | MAP_NORESERVE` arenas inside `IT02`'s `16 MiB` guest RAM and `4 MiB` agent heap.

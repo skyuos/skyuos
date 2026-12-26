@@ -473,9 +473,16 @@ static void case_fs_cwd_chdir_newfstatat_access(void) {
         report_case("fs_cwd_chdir_newfstatat_access", 0, "access/faccessat check");
         return;
     }
-    if (sys1(SYS_CHDIR, (u64)"/proc") != 0 ||
+    if (sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"/dev/null/", (u64)&st, 0) != -ENOTDIR) {
+        report_case("fs_cwd_chdir_newfstatat_access", 0, "/dev/null/ != ENOTDIR");
+        return;
+    }
+    if (sys1(SYS_CHDIR, (u64)"/dev") != 0 ||
+        sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != -ENOENT ||
+        sys1(SYS_CHDIR, (u64)"/proc") != 0 ||
         sys3(SYS_UNLINKAT, (u64)AT_FDCWD, (u64)"hello.txt", 0) != -ENOENT ||
         sys3(SYS_MKDIRAT, (u64)AT_FDCWD, (u64)"badsub", 0755) != -EROFS ||
+        sys2(82, (u64)"/lx31dir/hello.txt", (u64)"g") != -ENOENT ||
         sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"self/exe", (u64)&st, 0) != 0 ||
         sys4(SYS_NEWFSTATAT, (u64)AT_FDCWD, (u64)"../lx31dir/hello.txt", (u64)&st, 0) != 0 ||
         sys1(SYS_CHDIR, (u64)"/lx31dir") != 0 ||
