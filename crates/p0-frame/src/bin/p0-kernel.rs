@@ -22,10 +22,14 @@ mod p0_entry {
     use frame_api::{AgentArenaSlot, BounceStagingRange, P0Frame};
     use hv_abi::{P0BootInfo, VcpuSharedState, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING};
     use p0_frame::{BareMetalP0Frame, RawArenaView, RawBounceStagingView};
+    #[cfg(feature = "test-console")]
+    use partition0_io::FixedKeyTestProvider;
+    #[cfg(not(feature = "test-console"))]
+    use partition0_io::TenantDekTable;
     use partition0_io::{
         read_agent_exit_status, BlkBackend, BlockHarvester, ConsoleDrainer, DeviceSplitRing,
-        FixedKeyTestProvider, HarvesterConfig, UpstreamBlkConfig, UpstreamBlkDriver, VolumeCrypto,
-        VolumeExtent, VolumeTable, WorkerContext, REQUIRED_UPSTREAM_BLK_FEATURES,
+        HarvesterConfig, UpstreamBlkConfig, UpstreamBlkDriver, VolumeCrypto, VolumeExtent,
+        VolumeTable, WorkerContext, REQUIRED_UPSTREAM_BLK_FEATURES,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
@@ -330,22 +334,27 @@ mod p0_entry {
 
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
-        // Configure IO07 VolumeCrypto<FixedKeyTestProvider> from P0BootInfo.
-        // Non-`test-console` builds MUST receive volume DEKs via KMS attestation (`IT07`/`IT08`).
-        #[cfg(not(feature = "test-console"))]
-        compile_error!(
-            "p0-kernel without `test-console` requires KMS DEK release (wired in IT07/IT08); fixture_dek is test-only"
-        );
-        let mut key_table = FixedKeyTestProvider::empty();
+        // Configure IO07 VolumeCrypto:
+        // - `test-console` builds load `info.fixture_dek` into `FixedKeyTestProvider` (`IT02`/`LX30`/`LX31`).
+        // - Confidential builds NEVER load `info.fixture_dek` and start fail-closed with an empty
+        //   `TenantDekTable` until attested KMS DEK release completes (`IT07b`/`IT08b`).
         #[cfg(feature = "test-console")]
-        if key_table
-            .insert_volume(info.blk_volume_id, info.fixture_dek)
-            .is_err()
-        {
-            emit_p0_msg(&mut frame, b"p0-kernel: invalid fixture DEK\n");
-            halt_with_frame(&mut frame);
-        }
-        let crypto = VolumeCrypto::new(key_table);
+        let crypto = {
+            let mut key_table = FixedKeyTestProvider::empty();
+            if key_table
+                .insert_volume(info.blk_volume_id, info.fixture_dek)
+                .is_err()
+            {
+                emit_p0_msg(&mut frame, b"p0-kernel: invalid fixture DEK\n");
+                halt_with_frame(&mut frame);
+            }
+            VolumeCrypto::new(key_table)
+        };
+        #[cfg(not(feature = "test-console"))]
+        let crypto = {
+            let _ = info.fixture_dek;
+            VolumeCrypto::new(TenantDekTable::new())
+        };
 
         let extent = VolumeExtent::new(0, 0, info.blk_capacity_sectors)
             .unwrap_or_else(|_| halt_with_frame(&mut frame));

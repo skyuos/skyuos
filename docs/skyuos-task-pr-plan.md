@@ -6,7 +6,7 @@
 
 **Source:** [skyuos design document](skyuos-design.md), Draft v6
 
-This plan breaks the Draft v6 design into 163 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
+This plan breaks the Draft v6 design into 166 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
 
 The design document remains the specification. This plan decides only the order of the work and where each pull request begins and ends.
 
@@ -63,7 +63,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | KM | Attestation and keys | `partition0-io` | 3 | 5 |
 | NET | Guest networking | `net-core` | 3 | 4 |
 | LX | Linux ABI and agent kernel | `linux-abi` | 3 | 23 |
-| IT | Integration and benchmarks | all | 2–3 | 9 |
+| IT | Integration and benchmarks | all | 2–3 | 12 |
 
 The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49): FS40 and HV40 feed M1 and M2, and the rest feed M7. §3 has every dependency.
 
@@ -794,18 +794,24 @@ flowchart TD
     IT04["IT04<br/>Network end to end"]
     IT05["IT05<br/>Durability end to end"]
     IT06["IT06<br/>Checkpoint end to end"]
-    IT07["IT07<br/>SEV-SNP bring-up"]
-    IT08["IT08<br/>TDX bring-up"]
-    IT09["IT09<br/>Benchmarks"]
+    IT07a["IT07a<br/>SEV-SNP bring-up (sim)"]
+    IT07b["IT07b<br/>SEV-SNP bring-up (hw)"]
+    IT08a["IT08a<br/>TDX bring-up (sim)"]
+    IT08b["IT08b<br/>TDX bring-up (hw)"]
+    IT09a["IT09a<br/>Benchmarks (plain VM)"]
+    IT09b["IT09b<br/>Benchmarks (SEV-SNP)"]
     VG03 & VG04 & IO04 & IO10 --> IT01
     HV18 & HV30 & LX18 & IO09 & IO15 & FS28 --> IT02
     IT02 & HV19 --> IT03
     IT02 & LX15 & NET02 & IO12 & IO13 --> IT04
     IT02 & FS19 --> IT05
     IT02 & HV19 & LX17 & CK11 --> IT06
-    IT04 & HV21 & HV24 & KM04 --> IT07
-    IT04 & HV23 & HV24 & KM04 --> IT08
-    IT03 & IT05 & IT06 & IT07 & LX32 & IO08 & CK10 --> IT09
+    IT04 & HV21 & HV24 & KM04 --> IT07a
+    IT07a --> IT07b
+    IT04 & HV23 & HV24 & KM04 --> IT08a
+    IT08a --> IT08b
+    IT03 & IT05 & IT06 & IT07a & LX32 & IO08 & CK10 --> IT09a
+    IT07b & IT09a --> IT09b
     classDef ext stroke-dasharray: 4 3
 ```
 
@@ -817,9 +823,12 @@ flowchart TD
 | `IT04-network-e2e` | Identical TCP payloads arrive over a 1,500-byte path with upstream TSO on and off. UDP and QUIC datagrams never exceed `ext_mtu`. | IT02, LX15, NET02, IO12, IO13 | M | M4 | §7.1, §9 |
 | `IT05-durability-e2e` | Injected upstream write and flush errors, and a crash between write and flush completion. Every `fsync` acknowledged through the intent log survives. | IT02, FS19 | M | M4 | §7.1, §9 |
 | `IT06-checkpoint-e2e` | Checkpoint, restore, resume with `AcquireWriter`, and `Fork` across two instances, against the mock store and coordinator. | IT02, HV19, LX17, CK11 | L | M5 | §6.5, §9 |
-| `IT07-snp-bringup` | Boot on SEV-SNP hardware without `test-console`. A test KMS that verifies the hardware evidence releases a DEK over the network; the root volume mounts under that key, which differs from the IT02 fixture key, and stays unavailable when release is denied. The agent reports over the network, and its stdout marker must not appear on the host console. | IT04, HV21, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
-| `IT08-tdx-bringup` | Boot on TDX hardware without `test-console`. A test KMS that verifies the hardware evidence releases a DEK over the network; the root volume mounts under that key, which differs from the IT02 fixture key, and stays unavailable when release is denied. The agent reports over the network, and its stdout marker must not appear on the host console. | IT04, HV23, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
-| `IT09-benchmarks` | The §7.2 workload matrix on the 64-agent layout, measured on a plain VM and on SEV-SNP, with the TSO and no-TSO paths reported separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion as three separate numbers. The pin number is labeled as a mock-coordinator measurement, not a replicated Raft commit. | IT03, IT05, IT06, IT07, LX32, IO08, CK10 | M | M7 | §7.2 |
+| `IT07a-snp-bringup-sim` | Software/QEMU-verifiable SEV-SNP bring-up without `test-console` (per owner approval A3, 2026-12-25): SEV-SNP Table 22 report parser/verifier + `TestVcekSigner`, wire v1 `EVIDENCE_KIND_SEV_SNP` KMS transport, confidential bare-metal build gate (`p0-kernel` + `cvm-hv` without `test-console`), and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV21, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
+| `IT07b-snp-bringup-hw` | Silicon follow-up on real AMD EPYC SEV-SNP hardware without `test-console`: live `PVALIDATE`/`VMGEXIT`/`#VC`, hardware `VMPCK0` secrets page, AMD ARK/ASK/VCEK certificate-chain verification, embedded `p0-kernel` attested KMS DEK release, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT07a | M | M6 | §2.2, §8, §8.1 |
+| `IT08a-tdx-bringup-sim` | Software/QEMU-verifiable TDX bring-up without `test-console` (per owner approval A3, 2026-12-25): TDX quote parser/verifier + test signer, wire v1 `EVIDENCE_KIND_TDX` KMS transport, confidential build checks, and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV23, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
+| `IT08b-tdx-bringup-hw` | Silicon follow-up on real Intel TDX hardware without `test-console`: live `TDG.MR.REPORT`/`GetQuote`, Intel DCAP collateral verification, embedded `p0-kernel` attested KMS DEK release, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT08a | M | M6 | §2.2, §8, §8.1 |
+| `IT09a-benchmarks-plain-vm` | Plain-VM portion of the §7.2 workload matrix on the 64-agent layout (per owner approval A3, 2026-12-25), reporting TSO and no-TSO paths separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion separately (pin labeled as mock-coordinator measurement). | IT03, IT05, IT06, IT07a, LX32, IO08, CK10 | M | M7 | §7.2 |
+| `IT09b-benchmarks-snp` | Silicon follow-up measuring the §7.2 workload matrix on real AMD EPYC SEV-SNP hardware alongside plain-VM baselines from `IT09a`, with TSO and no-TSO paths reported separately. | IT07b, IT09a | M | M7 | §7.2 |
 
 ## 4. Points the design leaves open
 

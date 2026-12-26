@@ -669,7 +669,7 @@ impl fmt::Debug for StoredDek {
 /// Mock KMS implementing every §8.1 step 4 check and releasing tenant DEKs under
 /// an HPKE-style DHKEM(X25519) + HKDF-SHA512 + HMAC-SHA512 envelope.
 pub struct MockKms {
-    evidence_verifier: TestEvidenceVerifier,
+    evidence_verifier: Option<TestEvidenceVerifier>,
     coordinator_key: VerifyingKey,
     nonces: BTreeMap<[u8; NONCE_LEN], NonceRecord>,
     tenant_deks: BTreeMap<String, StoredDek>,
@@ -689,7 +689,26 @@ impl MockKms {
         let coordinator_key = VerifyingKey::from_bytes(&coordinator_public_key)
             .map_err(|_| KmsError::InvalidCoordinatorKey)?;
         Ok(Self {
-            evidence_verifier,
+            evidence_verifier: Some(evidence_verifier),
+            coordinator_key,
+            nonces: BTreeMap::new(),
+            tenant_deks: BTreeMap::new(),
+        })
+    }
+
+    /// Creates a [`MockKms`] without any [`TestEvidenceVerifier`] trust anchor,
+    /// intended to be paired exclusively with a wire-level hardware evidence
+    /// verifier via `KmsServerDispatcher::new_with_wire_verifier`.
+    ///
+    /// Direct calls to [`Self::release_deks`] or [`Self::release_deks_hpke`]
+    /// fail closed with [`KmsError::InvalidEvidencePolicy`].
+    pub fn new_for_wire_verifier(
+        coordinator_public_key: [u8; ED25519_PUBKEY_LEN],
+    ) -> Result<Self, KmsError> {
+        let coordinator_key = VerifyingKey::from_bytes(&coordinator_public_key)
+            .map_err(|_| KmsError::InvalidCoordinatorKey)?;
+        Ok(Self {
+            evidence_verifier: None,
             coordinator_key,
             nonces: BTreeMap::new(),
             tenant_deks: BTreeMap::new(),
@@ -828,6 +847,50 @@ impl MockKms {
         Ok(envelopes)
     }
 
+    /// Performs §8.1 step 4.2–4.5 checks and RFC 9180 HPKE DEK sealing for a
+    /// request whose attestation evidence has already been cryptographically
+    /// verified and policy-checked by a wire-level verifier (e.g. SEV-SNP
+    /// `SnpEvidenceVerifier`), yielding `attested_report_data`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_deks_hpke_with_verified_report_data<E: EntropySource + ?Sized>(
+        &mut self,
+        attested_report_data: &[u8; crate::identity::REPORT_DATA_LEN],
+        hpke_pubkey: &[u8; X25519_KEY_LEN],
+        signing_pubkey: &[u8; ED25519_PUBKEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        requested_tenant_ids: &[String],
+        pop_signature: &[u8; ED25519_SIGNATURE_LEN],
+        placement_grant: Option<&PlacementGrant>,
+        session_tls_exporter: &[u8; TLS_EXPORTER_LEN],
+        now_ns: u64,
+        entropy: &mut E,
+    ) -> Result<Vec<HpkeDekEnvelope>, KmsError> {
+        self.verify_post_evidence_checks(
+            attested_report_data,
+            hpke_pubkey,
+            signing_pubkey,
+            nonce,
+            requested_tenant_ids,
+            pop_signature,
+            placement_grant,
+            session_tls_exporter,
+            now_ns,
+        )?;
+        let mut envelopes = Vec::with_capacity(requested_tenant_ids.len());
+        for tenant_id in requested_tenant_ids {
+            let stored = &self.tenant_deks[tenant_id];
+            let envelope = seal_dek_hpke_for_recipient(
+                entropy,
+                hpke_pubkey,
+                tenant_id,
+                &stored.key_id,
+                &stored.material,
+            )?;
+            envelopes.push(envelope);
+        }
+        Ok(envelopes)
+    }
+
     fn verify_release_request(
         &mut self,
         req: &ReleaseDeksRequest,
@@ -837,16 +900,43 @@ impl MockKms {
         // 1. Evidence verification (signature, P0KmsV1 domain tag, launch digest,
         //    TCB version, SMT disabled, debug disabled). Step 3 independently
         //    recomputes and verifies REPORT_DATA against the session binding.
-        self.evidence_verifier
+        let verifier = self
+            .evidence_verifier
+            .as_ref()
+            .ok_or(KmsError::InvalidEvidencePolicy)?;
+        verifier
             .verify(&req.evidence, &req.evidence.report_data)
             .map_err(KmsError::EvidenceRejected)?;
 
+        self.verify_post_evidence_checks(
+            &req.evidence.report_data,
+            &req.hpke_pubkey,
+            &req.signing_pubkey,
+            &req.nonce,
+            &req.requested_tenant_ids,
+            &req.pop_signature,
+            req.placement_grant.as_ref(),
+            session_tls_exporter,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_post_evidence_checks(
+        &mut self,
+        attested_report_data: &[u8; crate::identity::REPORT_DATA_LEN],
+        hpke_pubkey: &[u8; X25519_KEY_LEN],
+        signing_pubkey: &[u8; ED25519_PUBKEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        requested_tenant_ids: &[String],
+        pop_signature: &[u8; ED25519_SIGNATURE_LEN],
+        placement_grant: Option<&PlacementGrant>,
+        session_tls_exporter: &[u8; TLS_EXPORTER_LEN],
+        now_ns: u64,
+    ) -> Result<(), KmsError> {
         // 2. Nonce freshness: reject unknown, replayed, or expired nonces; mark
         //    valid nonces consumed immediately to prevent replay/oracle reuse.
-        let record = self
-            .nonces
-            .get_mut(&req.nonce)
-            .ok_or(KmsError::UnknownNonce)?;
+        let record = self.nonces.get_mut(nonce).ok_or(KmsError::UnknownNonce)?;
         if record.consumed {
             return Err(KmsError::ReplayedNonce);
         }
@@ -862,12 +952,12 @@ impl MockKms {
         //    signing_pubkey, nonce, session_tls_exporter).
         let expected_report_data = compute_report_data(
             AttestationProtocolTag::P0KmsV1,
-            &req.hpke_pubkey,
-            &req.signing_pubkey,
-            &req.nonce,
+            hpke_pubkey,
+            signing_pubkey,
+            nonce,
             session_tls_exporter,
         )?;
-        if !ct_eq(&req.evidence.report_data, &expected_report_data) {
+        if !ct_eq(attested_report_data, &expected_report_data) {
             return Err(KmsError::ReportDataMismatch);
         }
 
@@ -875,20 +965,17 @@ impl MockKms {
         //    domain-separated session transcript.
         let transcript = build_pop_transcript(
             AttestationProtocolTag::P0KmsV1,
-            &req.nonce,
+            nonce,
             session_tls_exporter,
-            &req.hpke_pubkey,
-            &req.signing_pubkey,
-            &req.requested_tenant_ids,
+            hpke_pubkey,
+            signing_pubkey,
+            requested_tenant_ids,
         );
-        verify_ed25519_signature(&req.signing_pubkey, &transcript, &req.pop_signature)
+        verify_ed25519_signature(signing_pubkey, &transcript, pop_signature)
             .map_err(|_| KmsError::ProofOfPossessionFailed)?;
 
         // 5. Placement grant authorization (signature checked before fields).
-        let grant = req
-            .placement_grant
-            .as_ref()
-            .ok_or(KmsError::MissingPlacementGrant)?;
+        let grant = placement_grant.ok_or(KmsError::MissingPlacementGrant)?;
         let grant_payload = grant.signing_payload();
         verify_ed25519_signature(
             self.coordinator_key.as_bytes(),
@@ -912,20 +999,20 @@ impl MockKms {
                 now_ns,
             });
         }
-        if !ct_eq(&grant.target_hpke_pubkey, &req.hpke_pubkey)
-            || !ct_eq(&grant.target_signing_pubkey, &req.signing_pubkey)
+        if !ct_eq(&grant.target_hpke_pubkey, hpke_pubkey)
+            || !ct_eq(&grant.target_signing_pubkey, signing_pubkey)
         {
             return Err(KmsError::PlacementGrantKeyMismatch);
         }
 
-        if req.requested_tenant_ids.is_empty() {
+        if requested_tenant_ids.is_empty() {
             return Err(KmsError::EmptyTenantRequest);
         }
-        for (idx, tenant_id) in req.requested_tenant_ids.iter().enumerate() {
+        for (idx, tenant_id) in requested_tenant_ids.iter().enumerate() {
             if tenant_id.is_empty() {
                 return Err(KmsError::InvalidIdentifier);
             }
-            if req.requested_tenant_ids[..idx]
+            if requested_tenant_ids[..idx]
                 .iter()
                 .any(|prev| prev == tenant_id)
             {
@@ -937,7 +1024,7 @@ impl MockKms {
         }
 
         // Verify all requested DEKs exist before encapsulating any of them.
-        for tenant_id in &req.requested_tenant_ids {
+        for tenant_id in requested_tenant_ids {
             if !self.tenant_deks.contains_key(tenant_id) {
                 return Err(KmsError::UnknownTenantDek);
             }
@@ -949,7 +1036,10 @@ impl MockKms {
 impl fmt::Debug for MockKms {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MockKms")
-            .field("evidence_policy", self.evidence_verifier.policy())
+            .field(
+                "evidence_policy",
+                &self.evidence_verifier.as_ref().map(|v| v.policy()),
+            )
             .field("coordinator_key", self.coordinator_key.as_bytes())
             .field("nonce_count", &self.nonces.len())
             .field("seeded_tenants", &self.tenant_deks.len())

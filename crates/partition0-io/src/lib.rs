@@ -31,6 +31,7 @@ pub mod publisher;
 pub mod restore;
 pub mod runtime;
 pub mod s3_gcs_client;
+pub mod snp_evidence;
 pub mod streamer;
 pub mod upstream_blk;
 pub mod upstream_net;
@@ -115,12 +116,13 @@ pub use kms_transport::{
     encode_kms_request_frame, encode_kms_response_frame, KmsClock, KmsConnState,
     KmsDispatchOutcome, KmsEvidenceProvider, KmsFrameDecoder, KmsRpcRequest, KmsRpcResponse,
     KmsServerDispatcher, KmsServerErrorCode, KmsTransportClient, KmsTransportConfig,
-    KmsTransportError, KmsWireError, DEFAULT_KMS_MAX_POLL_STEPS, DEFAULT_KMS_NONCE_TTL_NS,
-    DEFAULT_KMS_POLL_STEP_NS, DEFAULT_KMS_RPC_TIMEOUT_NS, DEFAULT_MAX_KMS_NONCES_PER_CONN,
-    EVIDENCE_KIND_SEV_SNP, EVIDENCE_KIND_TDX, EVIDENCE_KIND_TEST_ED25519, KMS_FRAME_HEADER_LEN,
-    KMS_WIRE_MAGIC, KMS_WIRE_VERSION, MAX_KMS_CLOSE_POLL_STEPS, MAX_KMS_CLOSE_TIMEOUT_NS,
-    MAX_KMS_FRAME_LEN, MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN, MAX_KMS_LIST_LEN,
-    MAX_KMS_WAIT_SLICE_NS,
+    KmsTransportError, KmsWireError, KmsWireEvidence, KmsWireEvidenceProvider,
+    KmsWireEvidenceVerifier, WireReleaseDeksRequest, DEFAULT_KMS_MAX_POLL_STEPS,
+    DEFAULT_KMS_NONCE_TTL_NS, DEFAULT_KMS_POLL_STEP_NS, DEFAULT_KMS_RPC_TIMEOUT_NS,
+    DEFAULT_MAX_KMS_NONCES_PER_CONN, EVIDENCE_KIND_SEV_SNP, EVIDENCE_KIND_TDX,
+    EVIDENCE_KIND_TEST_ED25519, KMS_FRAME_HEADER_LEN, KMS_WIRE_MAGIC, KMS_WIRE_VERSION,
+    MAX_KMS_CLOSE_POLL_STEPS, MAX_KMS_CLOSE_TIMEOUT_NS, MAX_KMS_FRAME_LEN,
+    MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN, MAX_KMS_LIST_LEN, MAX_KMS_WAIT_SLICE_NS,
 };
 pub use l3_forwarder::{
     build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
@@ -228,6 +230,19 @@ pub use s3_gcs_client::{
     DEFAULT_MAX_HTTP_HEADER_BYTES, DEFAULT_MAX_POLLS_PER_REQUEST, DEFAULT_OBJECT_STORE_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT_NS, DEFAULT_S3_MULTIPART_THRESHOLD, DEFAULT_S3_PART_SIZE,
     EMPTY_SHA256_HEX, MAX_S3_MULTIPART_PARTS,
+};
+pub use snp_evidence::{
+    SnpAttestationReport, SnpEvidenceError, SNP_OFF_CURRENT_TCB, SNP_OFF_GUEST_SVN,
+    SNP_OFF_MEASUREMENT, SNP_OFF_POLICY, SNP_OFF_REPORTED_TCB, SNP_OFF_REPORT_DATA,
+    SNP_OFF_RESERVED_TAIL, SNP_OFF_SIG_ALGO, SNP_OFF_SIG_R, SNP_OFF_SIG_S, SNP_OFF_VERSION,
+    SNP_OFF_VMPL, SNP_P384_FIXED_SIG_LEN, SNP_P384_SEC1_UNCOMPRESSED_LEN, SNP_POLICY_DEBUG_BIT,
+    SNP_POLICY_SMT_BIT, SNP_REPORT_LEN, SNP_REPORT_VERSION_MAX, SNP_REPORT_VERSION_MIN,
+    SNP_SIGNED_BODY_LEN, SNP_SIG_ALGO_ECDSA_P384_SHA384, SNP_SIG_COMPONENT_LEN, SNP_SIG_FIELD_LEN,
+};
+#[cfg(not(target_os = "none"))]
+pub use snp_evidence::{
+    SnpEvidencePolicy, SnpEvidenceVerifier, SnpKmsLoopback, SnpLoopbackTransport, SnpReportParams,
+    TestVcekSigner,
 };
 pub use streamer::{
     is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
