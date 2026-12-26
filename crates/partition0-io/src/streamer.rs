@@ -1581,6 +1581,39 @@ impl CheckpointStreamer {
         })
     }
 
+    /// Cancels a validated committed [`ValidatedSnapAck`] without reading the
+    /// volume or touching any DEK/packfile, enqueuing and flushing
+    /// `SnapRelease(Error, hold_id)` so the guest does not stall at the
+    /// two-hold cap (e.g., when the tenant's DEK was evicted or destroyed).
+    pub fn release_ack_with_error<I: EventInjector>(
+        &mut self,
+        agent_id: AgentId,
+        ack: &ValidatedSnapAck,
+        arena: &impl UntypedSliceOps,
+        injector: &mut I,
+    ) -> Result<FlushReleasesReport, StreamerError> {
+        if ack.agent_id() != agent_id {
+            return Err(StreamerError::NoticeAgentMismatch {
+                expected: agent_id,
+                actual: ack.agent_id(),
+            });
+        }
+        let hold_id = match ack.0 {
+            ValidatedSnapAckKind::Committed { hold_id, .. } => hold_id,
+            ValidatedSnapAckKind::Skipped { .. } => {
+                return Err(StreamerError::InvalidCommittedAck);
+            }
+        };
+        let state = self.agent_mut(agent_id)?;
+        state.enqueue_release(SnapRelease {
+            outcome: SnapReleaseOutcome::Error,
+            hold_id,
+        })?;
+        self.metrics.releases_enqueued = self.metrics.releases_enqueued.saturating_add(1);
+        self.metrics.sends_failed_error = self.metrics.sends_failed_error.saturating_add(1);
+        self.flush_pending_releases(agent_id, arena, injector)
+    }
+
     /// Publishes queued `SnapRelease` records into the agent's
     /// `SNAP_CTRL_P2G_RING` and injects `EV_SNAP_DOORBELL`.
     ///

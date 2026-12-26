@@ -31,7 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{
     AttestationEvidence, AttestationProtocolTag, AttestationReq, BootIdentity, IdentityError,
-    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
+    ED25519_PUBKEY_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
 };
 use crate::mock_kms::{
     build_pop_transcript, unwrap_dek_hpke_with_handle, HpkeDekEnvelope, KmsError, PlacementGrant,
@@ -611,6 +611,14 @@ impl KmsSession<'_> {
     #[must_use]
     pub const fn nonce(&self) -> &[u8; NONCE_LEN] {
         &self.nonce
+    }
+
+    /// Returns the Ed25519 signing public key bound to this session's
+    /// [`BootIdentity`] (public key only; zero secret material).
+    #[inline]
+    #[must_use]
+    pub fn signing_pubkey(&self) -> &[u8; ED25519_PUBKEY_LEN] {
+        self.identity.signing_key().public_key()
     }
 
     /// Returns `true` if a single-use pending release is currently recorded on
