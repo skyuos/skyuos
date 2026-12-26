@@ -1961,10 +1961,40 @@ fn pin_queue_saturation_retains_published_checkpoint_worker_and_direct_arena() {
     }
     assert!(service.has_pending_enqueue(AgentId(1)));
 
-    // Tick pins a1 first (t=1050), then next tick retries enqueue of a3 (seq=2) and pins it!
+    // Tick pins a1 first (t=1050).
     let _ = service
         .tick_pins(&mut ctx, &mut coordinator, &coord_session, 1_050)
         .unwrap();
+
+    // Reversible DEK eviction must PAUSE (not drop!) pending_enqueue; re-install resumes it.
+    assert!(service.evict_tenant_dek(&mut crypto, "tenant-a"));
+    let rep_paused = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| -> Result<MemIo, BlockIoError> { panic!("must not re-read volume") },
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_060,
+        )
+        .unwrap();
+    assert!(rep_paused.confirmed_pins.is_empty());
+    assert!(service.has_pending_enqueue(AgentId(1)));
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0x73u8; 32],
+        2_000,
+    );
+
+    // Next tick retries enqueue of a3 (seq=2) and pins it!
     let rep_a2 = service
         .worker_tick(
             &mut ctx,

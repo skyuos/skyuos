@@ -2296,23 +2296,28 @@ impl CheckpointService {
         }
 
         // 3. Retry any already-published checkpoint awaiting PinBatcher::enqueue (Astra blocker).
-        let pending_enqueue = self
-            .agents
-            .get_mut(&agent_id)
-            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
-            .pending_enqueue
-            .take();
-        if let Some(published) = pending_enqueue {
-            let tenant_id = self.agents[&agent_id].tenant_id.clone();
+        //    Check key availability BEFORE taking so a reversible `evict_tenant_dek`
+        //    pauses cleanly without dropping `pending_enqueue` (`remove_tenant_dek`,
+        //    `halt_and_zeroize`, and key rotation explicitly clear it).
+        let (has_pending_enqueue, pending_enqueue_tenant) = match self.agents.get(&agent_id) {
+            Some(s) => (s.pending_enqueue.is_some(), s.tenant_id.clone()),
+            None => return Err(CheckpointServiceError::UnknownAgent(agent_id)),
+        };
+        if has_pending_enqueue {
             if crypto
                 .key_table()
-                .get_tenant_dek(tenant_id.as_str())
+                .get_tenant_dek(pending_enqueue_tenant.as_str())
                 .is_err()
             {
-                // Evicted/destroyed DEK: pause or drop cleanly rather than pinning.
                 return Ok(None);
             }
-            return self.try_enqueue_published(agent_id, published);
+            if let Some(published) = self
+                .agents
+                .get_mut(&agent_id)
+                .and_then(|s| s.pending_enqueue.take())
+            {
+                return self.try_enqueue_published(agent_id, published);
+            }
         }
 
         // 4. Retry pending publish if release is posted, backoff elapsed, DEK live, and within cap.
