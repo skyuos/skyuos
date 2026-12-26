@@ -333,7 +333,8 @@ impl UpstreamNetConfig {
         }
     }
 
-    /// Overrides `ext_mtu` independently from `ext_mss` (must satisfy `ext_mtu >= ext_mss + 40`).
+    /// Overrides `ext_mtu` independently from `ext_mss` (must satisfy
+    /// `ext_mtu >= MIN_EXT_MTU` (`576`) and `ext_mtu >= ext_mss + 40`).
     pub const fn with_ext_mtu(mut self, ext_mtu: u16) -> Self {
         self.ext_mtu = ext_mtu;
         self

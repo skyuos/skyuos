@@ -567,6 +567,7 @@ dependencies = [
  "frame-mock",
  "hv-abi",
  "net-core",
+ "partition0-io",
  "snapfs-core",
  "virtio-guest",
 ]

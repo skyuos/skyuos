@@ -284,7 +284,7 @@ impl fmt::Display for NetBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidExtMss => f.write_str("ext_mss must be non-zero"),
-            Self::InvalidExtMtu => f.write_str("ext_mtu must be at least ext_mss + 40"),
+            Self::InvalidExtMtu => f.write_str("ext_mtu must be at least max(576, ext_mss + 40)"),
             Self::Ring(err) => write!(f, "virtio-net ring error: {err}"),
         }
     }
@@ -761,7 +761,9 @@ impl VirtioNetBackend {
         Ok(Self {
             tx_ring,
             rx_ring,
-            ext_mtu: ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+            ext_mtu: ext_mss
+                .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+                .max(hv_abi::MIN_EXT_MTU),
             ext_mss,
             stats: NetBackendStats::default(),
             chain_scratch: DescriptorChain::new(),
