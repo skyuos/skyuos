@@ -1415,6 +1415,9 @@ pub struct BlockHarvester<K: VolumeKeyTable> {
     deferred_completions: Vec<DeferredCompletion>,
     /// Deduplicated per-partition `EVENT_IDX` notification bitmasks.
     pending_notifications: BTreeMap<u16, u32>,
+    /// Upstream bounce completions observed while waiting on a synchronous
+    /// `CK11` checkpoint read, drained on the next `harvest_sweep`.
+    stashed_bounce_comps: VecDeque<BounceIoComp>,
     poll_cursor: usize,
     scratch: ZeroizingBytes,
     halted: Option<VolumeCryptoError>,
@@ -1450,6 +1453,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             flush_waiter_gens: BTreeMap::new(),
             deferred_completions: Vec::new(),
             pending_notifications: BTreeMap::new(),
+            stashed_bounce_comps: VecDeque::new(),
             poll_cursor: 0,
             scratch: ZeroizingBytes::new(VIRTIO_BLK_BLOCK_SIZE),
             halted: None,
@@ -1706,6 +1710,237 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     /// Borrows the underlying [`VolumeCrypto`] engine.
     pub const fn crypto(&self) -> &VolumeCrypto<K> {
         &self.crypto
+    }
+
+    /// Mutably borrows the underlying [`VolumeCrypto`] engine so `CK11`
+    /// shares the exact same key table (e.g., `TenantDekTable`) as guest I/O.
+    pub const fn crypto_mut(&mut self) -> &mut VolumeCrypto<K> {
+        &mut self.crypto
+    }
+
+    /// Permanently latches this harvester halted and zeroizes all key material
+    /// in the underlying [`VolumeCrypto`] / [`VolumeKeyTable`].
+    pub fn halt_and_zeroize(&mut self) {
+        self.halted = Some(VolumeCryptoError::CryptoHalted);
+        self.crypto.halt_and_zeroize();
+        self.scratch.zeroize_bytes();
+    }
+
+    /// Synchronously reads and XTS-decrypts contiguous 4 KiB blocks for
+    /// `partition_id` through this harvester's [`VolumeTable`],
+    /// [`UpstreamBlkDriver`], `P0Frame` bounce-I/O path, and shared
+    /// [`VolumeCrypto`].
+    ///
+    /// Any unrelated bounce completions encountered while polling are stashed
+    /// in `stashed_bounce_comps` and drained on the next [`Self::harvest_sweep`].
+    /// On any error, `buf` and staging bytes are zeroized before returning.
+    pub fn read_volume_blocks<F: P0Frame, D: FnMut(&mut F)>(
+        &mut self,
+        frame: &mut F,
+        partition_id: u16,
+        start_block: u64,
+        buf: &mut [u8],
+        max_polls: usize,
+        drive: &mut D,
+    ) -> Result<(), HarvesterError> {
+        if self.is_halted() {
+            buf.zeroize();
+            return Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
+        }
+        if !buf.len().is_multiple_of(VIRTIO_BLK_BLOCK_SIZE) {
+            buf.zeroize();
+            return Err(HarvesterError::InvalidConfig(
+                "read_volume_blocks buffer must be a multiple of 4096 bytes",
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let block_count = (buf.len() / VIRTIO_BLK_BLOCK_SIZE) as u64;
+        let extent = self
+            .volume_table
+            .extent(partition_id)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let sector_off = start_block
+            .checked_mul(VIRTIO_BLK_SECTORS_PER_BLOCK)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let sector_len = block_count
+            .checked_mul(VIRTIO_BLK_SECTORS_PER_BLOCK)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let rel_end = sector_off
+            .checked_add(sector_len)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        if rel_end > extent.num_sectors {
+            buf.zeroize();
+            return Err(HarvesterError::VolumeMismatch { partition_id });
+        }
+        let upstream_start = extent
+            .start_sector
+            .checked_add(sector_off)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let device_id = extent.device_id;
+        let volume_id = self.volume_id_for(partition_id);
+
+        // Verify the tenant DEK is present before issuing upstream bounce I/O.
+        if let Err(err) = self.crypto.key_table().get_volume_dek(volume_id) {
+            buf.zeroize();
+            if matches!(err, VolumeCryptoError::CryptoHalted) {
+                self.halt_and_zeroize();
+            }
+            return Err(HarvesterError::Crypto(err));
+        }
+
+        let staging_range = frame.bounce_staging_range();
+        let staging_len = frame.bounce_staging_view().len();
+        let has_live_staging = !self.in_flight_ops.is_empty()
+            || !self.quarantined_staging.is_empty()
+            || !self.pending_device_ops.is_empty();
+        if let Err(err) =
+            self.staging_alloc
+                .ensure_synced(staging_range, staging_len, has_live_staging)
+        {
+            buf.zeroize();
+            return Err(err);
+        }
+
+        let mut done_bytes = 0usize;
+        while done_bytes < buf.len() {
+            let max_chunk = self
+                .staging_alloc
+                .largest_free_block()
+                .min(buf.len() - done_bytes);
+            let chunk_len = (max_chunk / VIRTIO_BLK_BLOCK_SIZE) * VIRTIO_BLK_BLOCK_SIZE;
+            if chunk_len == 0 {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "insufficient bounce staging capacity for 4 KiB read",
+                ));
+            }
+            let Some(staging_off) = self.staging_alloc.alloc(chunk_len) else {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "failed to allocate bounce staging for read",
+                ));
+            };
+            let chunk_start_sector = upstream_start + (done_bytes / VIRTIO_BLK_SECTOR_SIZE) as u64;
+            let seg = [SgSegment {
+                buf_offset: staging_off,
+                len: chunk_len as u32,
+            }];
+            let req = UpstreamBlkReq::Read {
+                start_sector: chunk_start_sector,
+                segments: &seg,
+            };
+            let req_id = {
+                let Some(slot) = self.devices.get_mut(&device_id) else {
+                    let _ = self.staging_alloc.free(staging_off, chunk_len);
+                    buf.zeroize();
+                    return Err(HarvesterError::UnknownDevice { device_id });
+                };
+                match slot.driver.submit_batch(frame, &[req]) {
+                    Ok(ids) => ids[0],
+                    Err(err) => {
+                        let _ = self.staging_alloc.free(staging_off, chunk_len);
+                        buf.zeroize();
+                        return Err(HarvesterError::InvalidConfig(match err {
+                            UpstreamBlkError::DeviceFailed(_) => "upstream block device failed",
+                            _ => "upstream bounce read submit failed",
+                        }));
+                    }
+                }
+            };
+
+            let mut completed: Option<UpstreamBlkCompletion> = None;
+            let mut comps = vec![BounceIoComp::default(); 32];
+            let mut polls = 0usize;
+            while completed.is_none() {
+                if polls >= max_polls {
+                    let _ = self.staging_alloc.free(staging_off, chunk_len);
+                    buf.zeroize();
+                    return Err(HarvesterError::InvalidConfig(
+                        "upstream bounce read timed out",
+                    ));
+                }
+                if let Some(slot) = self.devices.get_mut(&device_id) {
+                    if slot.driver.pending_submit_count() > 0 {
+                        let _ = slot.driver.drain_pending(frame);
+                    }
+                }
+                drive(frame);
+                let n = match frame.poll_bounce_io(&mut comps) {
+                    Ok(c) => usize::from(c).min(comps.len()),
+                    Err(err) => {
+                        let _ =
+                            zeroize_staging(frame.bounce_staging_view(), staging_off, chunk_len);
+                        let _ = self.staging_alloc.free(staging_off, chunk_len);
+                        buf.zeroize();
+                        return Err(HarvesterError::Frame(err));
+                    }
+                };
+                for &comp in &comps[..n] {
+                    let comp_dev = desc_id_device(comp.req_id);
+                    if comp_dev != device_id {
+                        self.stashed_bounce_comps.push_back(comp);
+                        continue;
+                    }
+                    let matched = {
+                        let Some(slot) = self.devices.get_mut(&device_id) else {
+                            self.stashed_bounce_comps.push_back(comp);
+                            continue;
+                        };
+                        if !slot.driver.desc_belongs_to_req(comp.req_id, req_id) {
+                            self.stashed_bounce_comps.push_back(comp);
+                            continue;
+                        }
+                        slot.driver.handle_completion(comp)
+                    };
+                    match matched {
+                        CompletionMatch::PendingSegments { .. } => {}
+                        CompletionMatch::Completed(done) if done.req_id == req_id => {
+                            completed = Some(done);
+                        }
+                        CompletionMatch::Completed(_other) => {
+                            self.stashed_bounce_comps.push_back(comp);
+                        }
+                        CompletionMatch::Unmatched(_) => {
+                            self.stashed_bounce_comps.push_back(comp);
+                        }
+                    }
+                }
+                polls += 1;
+            }
+
+            let done = completed.expect("loop exits only on completion");
+            let copy_ok =
+                if done.result == UpstreamResult::Ok && done.bytes_done == chunk_len as u64 {
+                    frame
+                        .bounce_staging_view()
+                        .read_bytes(staging_off, &mut buf[done_bytes..done_bytes + chunk_len])
+                        .is_ok()
+                } else {
+                    false
+                };
+            if zeroize_staging(frame.bounce_staging_view(), staging_off, chunk_len).is_err() {
+                self.stats.staging_wipe_errors = self.stats.staging_wipe_errors.saturating_add(1);
+            }
+            let _ = self.staging_alloc.free(staging_off, chunk_len);
+            if !copy_ok {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "upstream bounce read returned error or short read",
+                ));
+            }
+            done_bytes += chunk_len;
+        }
+
+        if let Err(err) = self.crypto.decrypt_blocks(volume_id, start_block, buf) {
+            buf.zeroize();
+            if matches!(err, VolumeCryptoError::CryptoHalted) {
+                self.halt_and_zeroize();
+            }
+            return Err(HarvesterError::Crypto(err));
+        }
+        Ok(())
     }
 
     /// Borrows the registered [`UpstreamBlkDriver`] for `device_id`.
@@ -2206,15 +2441,18 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             }
         }
 
-        // Step 3c: Poll upstream bounce completions once and route by device_id.
-        let mut comps = vec![BounceIoComp::default(); self.config.max_completions_per_sweep];
+        // Step 3c: Drain any completions stashed during synchronous CK11 reads,
+        // then poll upstream bounce completions once and route by device_id.
+        let mut comps: Vec<BounceIoComp> = self.stashed_bounce_comps.drain(..).collect();
+        let mut polled = vec![BounceIoComp::default(); self.config.max_completions_per_sweep];
         let count = frame
-            .poll_bounce_io(&mut comps)
+            .poll_bounce_io(&mut polled)
             .map_err(HarvesterError::Frame)?;
-        let count = usize::from(count).min(comps.len());
+        let count = usize::from(count).min(polled.len());
+        comps.extend_from_slice(&polled[..count]);
 
         let mut finished_ops = Vec::new();
-        for &comp in &comps[..count] {
+        for &comp in &comps {
             let dev_id = desc_id_device(comp.req_id);
             let Some(slot) = self.devices.get_mut(&dev_id) else {
                 report.stale_completions += 1;

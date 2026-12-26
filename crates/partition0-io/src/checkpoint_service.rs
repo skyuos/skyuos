@@ -1,37 +1,60 @@
-//! Partition 0 checkpoint service orchestrating `CK05`–`CK07`, `IO07`, and `KM03`.
+//! Partition 0 checkpoint service orchestrating `CK05`–`CK07`, `IO07`/`IO09`, and `KM03`.
 //!
 //! Implements `CK11-checkpoint-service` per `docs/skyuos-design.md` §6.3, §6.5,
 //! and §8.1:
-//! - Periodic checkpoint tick (`10–50 ms`, matching [`MIN_PIN_TICK_MS`]..=[`MAX_PIN_TICK_MS`])
-//!   injecting `EV_SNAP_DOORBELL` through [`P0Frame`].
-//! - Single-pass `SnapCommitAckNotice` (`P0Frame::poll_snap_commit_acks`) and
-//!   `SNAP_CTRL_G2P_RING` (`CheckpointStreamer::poll_g2p_ring`) ingestion.
-//! - Deferred doorbell flushing (`BufferedEventInjector`) matching `IO09`
-//!   [`crate::harvester`]'s pattern so `P0Frame::agent_arena(&self)` and
-//!   `P0Frame::inject_agent_event(&mut self)` never alias across any `P0Frame`.
-//! - Encrypted volume reads through [`VolumeCrypto<TenantDekTable>`] via
-//!   [`EncryptedVolumeReader`], wrapped by `CheckpointStreamer`'s strictly
-//!   read-only `ReadOnlyBlockIo`.
-//! - Clean `SnapRelease(Error)` hold release when a tenant DEK is evicted or
-//!   destroyed so unrelated tenants stay isolated and the guest never stalls at
-//!   the two-hold cap.
-//! - Safe cache eviction ([`CheckpointService::evict_tenant_dek`]) distinct from
-//!   in-memory key destruction/retirement ([`CheckpointService::remove_tenant_dek`]),
-//!   plus fail-closed global halt/zeroize ([`CheckpointService::halt_and_zeroize`]).
-//! - [`BootIdentity`]-anchored key binding ensuring the attested
-//!   `CoordinatorSession` (`P0CoordV1`) binds the exact same Ed25519 signing
-//!   public key (`instance_key`) that KMS attested (`P0KmsV1`).
-//! - Safe publication retry (`CK06` preserves exact sealed ciphertext bytes in
-//!   `pending_publish` if `release_posted == false`, doorbell injection fails, or
-//!   `publish_staged` fails), batched `PinRoots` submission (`CK07`), and
-//!   `BaseRecord` synchronization back into `CheckpointStreamer`.
+//! - **Shared key table with `BlockHarvester` (`IO09`):** `CheckpointService`
+//!   holds **no** duplicate `TenantDekTable`. Every DEK lookup, KMS install,
+//!   eviction, destruction, and `halt_and_zeroize` operates directly on the
+//!   caller's / [`BlockHarvester`]'s `&mut VolumeCrypto<TenantDekTable>`, so
+//!   halting or crypto-shredding propagates immediately across both guest block
+//!   I/O and checkpoint streaming.
+//! - **Real bounce-I/O block path:** [`HarvesterVolumeReader`] reads and
+//!   XTS-decrypts 4 KiB blocks directly through [`BlockHarvester`]'s
+//!   `VolumeTable`, `UpstreamBlkDriver`, `P0Frame` bounce-I/O ring, and shared
+//!   `VolumeCrypto<TenantDekTable>`, stashing unrelated guest completions so
+//!   none are lost. [`BlockHarvester::harvest_sweep_with_checkpoints`] joins a
+//!   harvester sweep and checkpoint tick through [`WorkerContext`].
+//! - **Periodic tick & FIFO hold handling:** `10–50 ms` doorbell pacing
+//!   (`MIN_PIN_TICK_MS..=MAX_PIN_TICK_MS`). Hypervisor `SnapCommitAckNotice`s
+//!   from `P0Frame::poll_snap_commit_acks` are treated strictly as wake hints;
+//!   `SNAP_CTRL_G2P_RING` is drained strictly once in FIFO order via
+//!   `poll_g2p_ring_releasing_rejected`, preventing out-of-order notice hold
+//!   leaks and eliminating duplicate `DuplicateOrRevokedHoldId` errors.
+//! - **Lossless publish & pin queueing:** Deferred releases, latched doorbells,
+//!   retryable `ObjectStore` uploads (with exponential backoff, max retry cap,
+//!   terminal error classification, and per-tick publish fairness cap), and
+//!   failed `PinBatcher::enqueue` calls (`QueueFull`, `AgentQueueFull`, etc.)
+//!   retain exact sealed/published state without dropping checkpoints,
+//!   re-encrypting, or reusing `seq` numbers.
+//! - **Automatic recovery & fencing:** Incremental send failures reading an
+//!   evicted/unheld base clear stale bases in both `CheckpointStreamer` and
+//!   `PinBatcher` (falling back to full send). DEK `key_id` rotation and
+//!   `remove_tenant_dek` immediately clear bases and drop pending
+//!   publishes/enqueues for the affected tenant so v2 never chains onto v1.
+//!   Guest restarts preserve ambiguous already-submitted pins via
+//!   `handle_guest_restart_keeping_ambiguous` (and [`CheckpointService::reconcile_lineage`]
+//!   supports explicit coordinator reconciliation). `FencedEpoch` /
+//!   `UnauthorizedKey` fences the agent until `set_writer_epoch` installs a
+//!   strictly higher epoch.
+//! - **Bounded publisher state:** Prunes oldest confirmed keys in
+//!   [`CheckpointPublisher`] after pin confirmations (unconfirmed retry keys
+//!   are never evicted).
+//! - **`BootIdentity` key binding:** Verifies in constant time that KMS
+//!   (`P0KmsV1`) and Coordinator (`P0CoordV1`) sessions bind the exact same
+//!   Ed25519 signing public key (`instance_key`).
 //!
-//! Scope note: this module is `#![no_std]` and `#![forbid(unsafe_code)]` with
-//! `Send + Sync`. Wiring [`CheckpointServiceHook`] into the bare-metal
-//! `p0-kernel` main loop and multi-instance restart/fork lifecycle remains a
-//! follow-up for `IT06`.
+//! Scope & honesty notes:
+//! - This module is `#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`,
+//!   zero `unsafe`, and `Send + Sync`.
+//! - `ObjectStore::put_object` in `CK02`/`CK06` is synchronous, so
+//!   `max_publishes_per_tick` bounds upload *count* per tick rather than
+//!   wall-clock latency; non-blocking/async upload streaming remains a follow-up.
+//! - `crates/p0-frame/src/bin/p0-kernel.rs` depends on `partition0-io` (sits
+//!   above it in the crate graph); wiring this service into the bare-metal
+//!   `p0-kernel` main loop with live `CK10`/`CK13`/`KM04` transports and
+//!   multi-instance restart/`Fork` orchestration belongs to `IT06-checkpoint-e2e`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -40,7 +63,7 @@ use core::fmt;
 use ckpt_types::ManifestId;
 use frame_api::{FrameError, P0Frame, UntypedSliceOps};
 use hv_abi::{SnapCommitAckNotice, EV_SNAP_DOORBELL};
-use snapfs_core::{validate_block_range, BlockId, BlockIoError, PoolLayout};
+use snapfs_core::{BlockId, BlockIoError, PoolLayout};
 use zeroize::Zeroize;
 
 use crate::coord_attest::CoordAttestError;
@@ -48,22 +71,24 @@ use crate::coordinator::{
     Coordinator, CoordinatorError, CoordinatorSession, InstanceKey, LineageId,
 };
 use crate::device_ring::{EventInjector, P0FrameEventInjector};
+use crate::harvester::{BlockHarvester, HarvesterError, SweepReport};
 use crate::identity::{BootIdentity, EntropySource};
 use crate::kms_client::{KmsClientError, KmsSession, TenantDekTable};
 use crate::l3_forwarder::AgentId;
 use crate::mock_kms::HpkeDekEnvelope;
-use crate::object_store::ObjectStore;
+use crate::object_store::{ObjectStore, ObjectStoreError};
 use crate::packfile::{PackfileError, TenantId};
 use crate::pin_batcher::{
     ConfirmedPin, EnqueueOutcome, FailedPin, PinBatcher, PinBatcherConfig, PinBatcherError,
-    PinTickReport, RetriedPin, DEFAULT_PIN_TICK_MS, MAX_PIN_TICK_MS, MIN_PIN_TICK_MS,
+    PinTerminalReason, PinTickReport, RetriedPin, DEFAULT_PIN_TICK_MS, MAX_PIN_TICK_MS,
+    MIN_PIN_TICK_MS,
 };
 use crate::publisher::{
     CheckpointPublisher, PublishMetadata, PublishedCheckpoint, PublisherConfig, PublisherError,
 };
 use crate::runtime::{WorkerContext, WorkerTickHook};
 use crate::streamer::{
-    AgentStreamConfig, CheckpointStreamer, FlushReleasesReport, G2pEvent, RestartReport,
+    AgentStreamConfig, CheckpointStreamer, FlushReleasesReport, G2pEvent, RestartReport, SendMode,
     StagedCheckpoint, StreamerError, ValidatedSnapAck, VolumeBlockReader,
 };
 use crate::volume_crypto::{VolumeCrypto, VolumeCryptoError, VolumeKeyTable};
@@ -72,6 +97,24 @@ use crate::writer_epoch::WriterEpochError;
 /// Default maximum `SnapCommitAckNotice` entries drained per worker tick.
 pub const DEFAULT_MAX_ACK_NOTICES_PER_TICK: usize = 64;
 
+/// Default initial backoff in milliseconds before retrying a failed `publish_staged`.
+pub const DEFAULT_PUBLISH_INITIAL_BACKOFF_MS: u64 = 10;
+
+/// Default maximum backoff in milliseconds between `publish_staged` retries.
+pub const DEFAULT_PUBLISH_MAX_BACKOFF_MS: u64 = 1_000;
+
+/// Default maximum consecutive retryable `publish_staged` failures before dropping.
+pub const DEFAULT_MAX_PUBLISH_RETRIES: u32 = 5;
+
+/// Default per-tick cap on synchronous `publish_staged` calls (fairness bound).
+pub const DEFAULT_MAX_PUBLISHES_PER_TICK: usize = 8;
+
+/// Default maximum confirmed keys retained in [`CheckpointPublisher`] tracking sets.
+pub const DEFAULT_MAX_TRACKED_PUBLISHER_KEYS: usize = 4_096;
+
+/// Default maximum poll iterations for a synchronous [`HarvesterVolumeReader`] read.
+pub const DEFAULT_HARVESTER_READ_MAX_POLLS: usize = 1_024;
+
 /// Configuration for [`CheckpointService`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointServiceConfig {
@@ -79,6 +122,16 @@ pub struct CheckpointServiceConfig {
     pub tick_interval_ms: u64,
     /// Maximum `SnapCommitAckNotice` entries drained per worker tick.
     pub max_ack_notices_per_tick: usize,
+    /// Initial exponential backoff (ms) for retryable `publish_staged` errors.
+    pub publish_initial_backoff_ms: u64,
+    /// Maximum exponential backoff (ms) for retryable `publish_staged` errors.
+    pub publish_max_backoff_ms: u64,
+    /// Maximum consecutive retryable `publish_staged` failures before dropping.
+    pub max_publish_retries: u32,
+    /// Per-tick cap on synchronous `publish_staged` calls across agents.
+    pub max_publishes_per_tick: usize,
+    /// Maximum confirmed object keys retained inside [`CheckpointPublisher`].
+    pub max_tracked_publisher_keys: usize,
     /// `CK06` object-store publisher configuration.
     pub publisher: PublisherConfig,
     /// `CK07` coordinator pin-batcher configuration (tick interval must match
@@ -94,6 +147,11 @@ impl Default for CheckpointServiceConfig {
         Self {
             tick_interval_ms: DEFAULT_PIN_TICK_MS,
             max_ack_notices_per_tick: DEFAULT_MAX_ACK_NOTICES_PER_TICK,
+            publish_initial_backoff_ms: DEFAULT_PUBLISH_INITIAL_BACKOFF_MS,
+            publish_max_backoff_ms: DEFAULT_PUBLISH_MAX_BACKOFF_MS,
+            max_publish_retries: DEFAULT_MAX_PUBLISH_RETRIES,
+            max_publishes_per_tick: DEFAULT_MAX_PUBLISHES_PER_TICK,
+            max_tracked_publisher_keys: DEFAULT_MAX_TRACKED_PUBLISHER_KEYS,
             publisher: PublisherConfig::default(),
             pin_batcher: PinBatcherConfig::default(),
             verify_bound_key_on_tick: true,
@@ -114,7 +172,7 @@ impl CheckpointServiceConfig {
         Ok(cfg)
     }
 
-    /// Validates tick bounds and sub-component configurations.
+    /// Validates tick bounds, retry/fairness limits, and sub-component configs.
     pub fn validate(&self) -> Result<(), CheckpointServiceError> {
         if !(MIN_PIN_TICK_MS..=MAX_PIN_TICK_MS).contains(&self.tick_interval_ms) {
             return Err(CheckpointServiceError::InvalidConfig(
@@ -124,6 +182,16 @@ impl CheckpointServiceConfig {
         if self.max_ack_notices_per_tick == 0 {
             return Err(CheckpointServiceError::InvalidConfig(
                 "max_ack_notices_per_tick must be nonzero",
+            ));
+        }
+        if self.publish_initial_backoff_ms > self.publish_max_backoff_ms {
+            return Err(CheckpointServiceError::InvalidConfig(
+                "publish_initial_backoff_ms must be <= publish_max_backoff_ms",
+            ));
+        }
+        if self.max_publishes_per_tick == 0 {
+            return Err(CheckpointServiceError::InvalidConfig(
+                "max_publishes_per_tick must be nonzero",
             ));
         }
         if self.pin_batcher.tick_interval_ms != self.tick_interval_ms {
@@ -241,6 +309,8 @@ pub enum CheckpointServiceError {
     Kms(KmsClientError),
     /// Underlying `IO07` volume crypto error.
     Crypto(VolumeCryptoError),
+    /// Underlying `IO09` harvester error.
+    Harvester(HarvesterError),
     /// Underlying `P0Frame` hypercall or arena error.
     Frame(FrameError),
     /// Underlying `CK12` coordinator attestation error.
@@ -258,6 +328,26 @@ pub enum CheckpointServiceError {
     TableHalted,
     /// Agent tried to publish a checkpoint without an active writer epoch (`>= 1`).
     NoWriterEpoch(AgentId),
+    /// `set_writer_epoch` rejected a non-advancing writer epoch.
+    StaleWriterEpoch {
+        /// Agent partition identifier.
+        agent_id: AgentId,
+        /// Current writer epoch stored for the agent.
+        current: u64,
+        /// Rejected requested epoch.
+        requested: u64,
+    },
+    /// Agent lineage is fenced after `FencedEpoch` / `UnauthorizedKey`.
+    Fenced(AgentId),
+    /// `publish_staged` exhausted `max_publish_retries` and dropped `pending_publish`.
+    PublishRetryExhausted {
+        /// Agent partition identifier.
+        agent_id: AgentId,
+        /// Attempts performed before giving up.
+        attempts: u32,
+        /// Last retryable publisher error observed.
+        last_error: PublisherError,
+    },
     /// Manifest sequence number overflowed `u64`.
     SeqOverflow(AgentId),
     /// Underlying backing block reader failed.
@@ -279,6 +369,7 @@ impl fmt::Display for CheckpointServiceError {
             Self::PinBatcher(err) => write!(f, "pin batcher error: {err}"),
             Self::Kms(err) => write!(f, "KMS client error: {err}"),
             Self::Crypto(err) => write!(f, "volume crypto error: {err}"),
+            Self::Harvester(err) => write!(f, "harvester error: {err}"),
             Self::Frame(err) => write!(f, "frame error: {err}"),
             Self::CoordAttest(err) => write!(f, "coordinator attestation error: {err}"),
             Self::Coordinator(err) => write!(f, "coordinator error: {err}"),
@@ -289,6 +380,23 @@ impl fmt::Display for CheckpointServiceError {
             }
             Self::TableHalted => f.write_str("volume crypto / tenant DEK table is halted"),
             Self::NoWriterEpoch(id) => write!(f, "agent {id:?} has no active writer epoch"),
+            Self::StaleWriterEpoch {
+                agent_id,
+                current,
+                requested,
+            } => write!(
+                f,
+                "stale writer epoch for agent {agent_id:?}: requested {requested} <= current {current}"
+            ),
+            Self::Fenced(id) => write!(f, "agent {id:?} lineage is fenced pending new epoch"),
+            Self::PublishRetryExhausted {
+                agent_id,
+                attempts,
+                last_error,
+            } => write!(
+                f,
+                "publish retries exhausted for agent {agent_id:?} after {attempts} attempts: {last_error}"
+            ),
             Self::SeqOverflow(id) => write!(f, "manifest sequence overflow for agent {id:?}"),
             Self::BackingRead(err) => write!(f, "encrypted volume backing read failed: {err}"),
         }
@@ -302,55 +410,51 @@ impl From<StreamerError> for CheckpointServiceError {
         Self::Streamer(err)
     }
 }
-
 impl From<PublisherError> for CheckpointServiceError {
     fn from(err: PublisherError) -> Self {
         Self::Publisher(err)
     }
 }
-
 impl From<PinBatcherError> for CheckpointServiceError {
     fn from(err: PinBatcherError) -> Self {
         Self::PinBatcher(err)
     }
 }
-
 impl From<KmsClientError> for CheckpointServiceError {
     fn from(err: KmsClientError) -> Self {
         Self::Kms(err)
     }
 }
-
 impl From<VolumeCryptoError> for CheckpointServiceError {
     fn from(err: VolumeCryptoError) -> Self {
         Self::Crypto(err)
     }
 }
-
+impl From<HarvesterError> for CheckpointServiceError {
+    fn from(err: HarvesterError) -> Self {
+        Self::Harvester(err)
+    }
+}
 impl From<FrameError> for CheckpointServiceError {
     fn from(err: FrameError) -> Self {
         Self::Frame(err)
     }
 }
-
 impl From<CoordAttestError> for CheckpointServiceError {
     fn from(err: CoordAttestError) -> Self {
         Self::CoordAttest(err)
     }
 }
-
 impl From<CoordinatorError> for CheckpointServiceError {
     fn from(err: CoordinatorError) -> Self {
         Self::Coordinator(err)
     }
 }
-
 impl From<WriterEpochError> for CheckpointServiceError {
     fn from(err: WriterEpochError) -> Self {
         Self::WriterEpoch(err)
     }
 }
-
 impl From<PackfileError> for CheckpointServiceError {
     fn from(err: PackfileError) -> Self {
         Self::Packfile(err)
@@ -402,7 +506,8 @@ impl<R: VolumeBlockReader, K: VolumeKeyTable> VolumeBlockReader
     }
 
     fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
-        let _count = validate_block_range(self.backing.num_blocks(), start, buf.len())?;
+        let _count =
+            snapfs_core::validate_block_range(self.backing.num_blocks(), start, buf.len())?;
         if self.crypto.is_halted() {
             buf.zeroize();
             self.last_error = Some(VolumeCryptoError::CryptoHalted);
@@ -410,6 +515,74 @@ impl<R: VolumeBlockReader, K: VolumeKeyTable> VolumeBlockReader
         }
         self.backing.read_blocks(start, buf)?;
         if let Err(err) = self.crypto.decrypt_blocks(self.volume_id, start.get(), buf) {
+            buf.zeroize();
+            self.last_error = Some(err);
+            return Err(BlockIoError::IoError);
+        }
+        Ok(())
+    }
+}
+
+/// Read-only [`VolumeBlockReader`] reading encrypted 4 KiB blocks directly
+/// through [`BlockHarvester<TenantDekTable>`]'s `VolumeTable`,
+/// `UpstreamBlkDriver`, `P0Frame` bounce-I/O ring, and shared
+/// `VolumeCrypto<TenantDekTable>`.
+pub struct HarvesterVolumeReader<'a, 'b, 'c, F: P0Frame, D: FnMut(&mut F)> {
+    harvester: &'a mut BlockHarvester<TenantDekTable>,
+    frame: &'b mut F,
+    partition_id: u16,
+    num_blocks: u64,
+    max_polls: usize,
+    drive: &'c mut D,
+    last_error: Option<HarvesterError>,
+}
+
+impl<'a, 'b, 'c, F: P0Frame, D: FnMut(&mut F)> HarvesterVolumeReader<'a, 'b, 'c, F, D> {
+    /// Constructs a reader over `partition_id`'s extent inside `harvester`.
+    pub fn new(
+        harvester: &'a mut BlockHarvester<TenantDekTable>,
+        frame: &'b mut F,
+        partition_id: u16,
+        max_polls: usize,
+        drive: &'c mut D,
+    ) -> Result<Self, HarvesterError> {
+        let extent = harvester
+            .volume_table()
+            .extent(partition_id)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let num_blocks = extent.num_sectors / crate::blk_backend::VIRTIO_BLK_SECTORS_PER_BLOCK;
+        Ok(Self {
+            harvester,
+            frame,
+            partition_id,
+            num_blocks,
+            max_polls,
+            drive,
+            last_error: None,
+        })
+    }
+
+    /// Returns the most recent [`HarvesterError`] observed during reads.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&HarvesterError> {
+        self.last_error.as_ref()
+    }
+}
+
+impl<F: P0Frame, D: FnMut(&mut F)> VolumeBlockReader for HarvesterVolumeReader<'_, '_, '_, F, D> {
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+
+    fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
+        if let Err(err) = self.harvester.read_volume_blocks(
+            self.frame,
+            self.partition_id,
+            start.get(),
+            buf,
+            self.max_polls,
+            self.drive,
+        ) {
             buf.zeroize();
             self.last_error = Some(err);
             return Err(BlockIoError::IoError);
@@ -445,9 +618,20 @@ pub struct CheckpointServiceMetrics {
     pub agent_errors: u64,
     /// Total per-agent publish/release retries deferred to a subsequent tick.
     pub publish_retries_deferred: u64,
+    /// Total publish retries exhausted and dropped after `max_publish_retries`.
+    pub publish_retries_exhausted: u64,
+    /// Total times a failed `PinBatcher::enqueue` retained a `PublishedCheckpoint`.
+    pub enqueue_retries_deferred: u64,
+    /// Total times an incremental failure cleared a stale base for full fallback.
+    pub base_fallbacks_cleared: u64,
+    /// Total confirmed keys pruned from [`CheckpointPublisher`].
+    pub publisher_keys_pruned: u64,
+    /// Total times `FencedEpoch` / `UnauthorizedKey` fenced an agent lineage.
+    pub lineages_fenced: u64,
 }
 
-/// Outcome returned by a single [`CheckpointService::worker_tick`].
+/// Outcome returned by a single [`CheckpointService::worker_tick`] or
+/// [`CheckpointService::worker_tick_with_harvester`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointTickReport {
     /// Monotonic tick timestamp in milliseconds.
@@ -460,7 +644,7 @@ pub struct CheckpointTickReport {
     pub skipped_acks: Vec<AgentId>,
     /// `(agent_id, hold_id)` pairs revoked during this tick.
     pub revokes_handled: Vec<(AgentId, u64)>,
-    /// Checkpoints published to the object store and enqueued for pinning.
+    /// Checkpoints published to the object store (and enqueued or queued for enqueue retry).
     pub published: Vec<PublishedCheckpoint>,
     /// Checkpoints whose `PinRoots` confirmation succeeded (and base updated).
     pub confirmed_pins: Vec<ConfirmedPin>,
@@ -474,9 +658,19 @@ pub struct CheckpointTickReport {
     pub pin_report: Option<PinTickReport>,
 }
 
+struct PreflightAck {
+    volume_id: u64,
+    manifest_prefix: String,
+    writer_epoch: u64,
+    next_seq: u64,
+    tenant_dek: crate::volume_crypto::VolumeDek,
+}
+
 struct PendingPublish {
     staged: StagedCheckpoint,
     meta: PublishMetadata,
+    attempts: u32,
+    next_retry_ms: u64,
 }
 
 struct ServiceAgentState {
@@ -486,8 +680,12 @@ struct ServiceAgentState {
     manifest_prefix: String,
     writer_epoch: u64,
     last_enqueued_seq: Option<u64>,
+    fenced: bool,
     doorbell_pending: bool,
     pending_publish: Option<PendingPublish>,
+    /// Published checkpoint retained when `PinBatcher::enqueue` fails transiently
+    /// so it is never dropped or re-uploaded and `last_enqueued_seq` stays exact.
+    pending_enqueue: Option<PublishedCheckpoint>,
 }
 
 /// Buffers `EventInjector` calls while an immutable `P0Frame::agent_arena`
@@ -538,9 +736,21 @@ pub fn verify_coordinator_session_binding(
     Ok(())
 }
 
+/// Returns `true` if `err` represents a transient `ObjectStore` failure safe to
+/// retry with the exact same sealed ciphertext bytes.
+const fn is_retryable_publisher_error(err: &PublisherError) -> bool {
+    matches!(
+        err,
+        PublisherError::ObjectStore {
+            err: ObjectStoreError::IoError | ObjectStoreError::PartialUpload,
+            ..
+        }
+    )
+}
+
 /// Partition 0 checkpoint service joining `CK05` [`CheckpointStreamer`], `CK06`
-/// [`CheckpointPublisher`], `CK07` [`PinBatcher`], and `IO07`/`KM03`
-/// [`VolumeCrypto<TenantDekTable>`] under one attested [`InstanceKey`].
+/// [`CheckpointPublisher`], and `CK07` [`PinBatcher`] against a **shared**
+/// `VolumeCrypto<TenantDekTable>` (typically owned by [`BlockHarvester<TenantDekTable>`]).
 pub struct CheckpointService {
     config: CheckpointServiceConfig,
     expected_instance_key: InstanceKey,
@@ -548,8 +758,8 @@ pub struct CheckpointService {
     streamer: CheckpointStreamer,
     publisher: CheckpointPublisher,
     pin_batcher: PinBatcher,
-    volume_crypto: VolumeCrypto<TenantDekTable>,
     last_doorbell_ms: Option<u64>,
+    publish_cursor: usize,
     metrics: CheckpointServiceMetrics,
 }
 
@@ -569,8 +779,8 @@ impl CheckpointService {
             streamer: CheckpointStreamer::new(),
             publisher,
             pin_batcher,
-            volume_crypto: VolumeCrypto::new(TenantDekTable::new()),
             last_doorbell_ms: None,
+            publish_cursor: 0,
             metrics: CheckpointServiceMetrics::default(),
         })
     }
@@ -636,22 +846,26 @@ impl CheckpointService {
         &mut self.pin_batcher
     }
 
-    /// Borrows the underlying [`VolumeCrypto<TenantDekTable>`].
+    /// Returns `true` if `agent_id` is fenced after `FencedEpoch` / `UnauthorizedKey`.
     #[must_use]
-    pub const fn volume_crypto(&self) -> &VolumeCrypto<TenantDekTable> {
-        &self.volume_crypto
+    pub fn is_fenced(&self, agent_id: AgentId) -> bool {
+        self.agents.get(&agent_id).is_some_and(|s| s.fenced)
     }
 
-    /// Mutably borrows the underlying [`VolumeCrypto<TenantDekTable>`].
-    pub fn volume_crypto_mut(&mut self) -> &mut VolumeCrypto<TenantDekTable> {
-        &mut self.volume_crypto
+    /// Returns whether `agent_id` currently has a deferred publish/release retry.
+    #[must_use]
+    pub fn has_pending_publish(&self, agent_id: AgentId) -> bool {
+        self.agents
+            .get(&agent_id)
+            .is_some_and(|s| s.pending_publish.is_some())
     }
 
-    /// Returns `true` if [`Self::halt_and_zeroize`] or a DFA fault check has
-    /// permanently halted volume crypto and DEK access.
+    /// Returns whether `agent_id` retains a published checkpoint awaiting `PinBatcher::enqueue`.
     #[must_use]
-    pub fn is_halted(&self) -> bool {
-        self.volume_crypto.is_halted()
+    pub fn has_pending_enqueue(&self, agent_id: AgentId) -> bool {
+        self.agents
+            .get(&agent_id)
+            .is_some_and(|s| s.pending_enqueue.is_some())
     }
 
     /// Verifies that both the KMS session (`P0KmsV1`) and the Coordinator
@@ -672,15 +886,21 @@ impl CheckpointService {
     }
 
     /// Verifies `kms_session` matches this service's attested `instance_key`,
-    /// then atomically unwraps (or rotates) `envelopes` into the service's
-    /// [`TenantDekTable`].
+    /// then atomically unwraps (or rotates) `envelopes` into the shared
+    /// `crypto` [`TenantDekTable`].
+    ///
+    /// On any tenant `key_id` change (rotation), immediately clears fast-path
+    /// bases in both `CheckpointStreamer` and `PinBatcher` and drops any
+    /// `pending_publish` / `pending_enqueue` for that tenant's agents so v2
+    /// checkpoints never chain incrementally onto v1.
     pub fn install_kms_deks(
         &mut self,
+        crypto: &mut VolumeCrypto<TenantDekTable>,
         kms_session: &mut KmsSession<'_>,
         envelopes: &[HpkeDekEnvelope],
         rotate: bool,
     ) -> Result<usize, CheckpointServiceError> {
-        if self.volume_crypto.is_halted() {
+        if crypto.is_halted() {
             return Err(CheckpointServiceError::TableHalted);
         }
         if !ct_eq(
@@ -689,53 +909,140 @@ impl CheckpointService {
         ) {
             return Err(CheckpointServiceError::InstanceKeyMismatch);
         }
-        let table = self.volume_crypto.key_table_mut();
+
+        // Snapshot prior key_ids for registered tenants to detect rotations.
+        let mut prior_key_ids: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for state in self.agents.values() {
+            let tid = state.tenant_id.as_str();
+            if !prior_key_ids.contains_key(tid) {
+                let prev = crypto.key_table().key_id(tid).map(String::from);
+                prior_key_ids.insert(String::from(tid), prev);
+            }
+        }
+
+        let table = crypto.key_table_mut();
         let count = if rotate {
             kms_session.rotate_into_table(envelopes, table)?
         } else {
             kms_session.unwrap_into_table(envelopes, table)?
         };
+
+        // Any tenant whose active key_id changed must start a fresh full send
+        // under the new DEK and drop pre-rotation pending publishes/enqueues.
+        let mut rotated_tenants = BTreeSet::new();
+        for (tid, old_key_id) in prior_key_ids {
+            let new_key_id = crypto.key_table().key_id(&tid);
+            if old_key_id.as_deref() != new_key_id && old_key_id.is_some() {
+                rotated_tenants.insert(tid);
+            }
+        }
+        if !rotated_tenants.is_empty() {
+            let agent_ids: Vec<AgentId> = self
+                .agents
+                .iter()
+                .filter(|(_, s)| rotated_tenants.contains(s.tenant_id.as_str()))
+                .map(|(&id, _)| id)
+                .collect();
+            for agent_id in agent_ids {
+                self.reset_agent_base_and_pending(agent_id);
+            }
+        }
+
         Ok(count)
     }
 
-    /// Evicts and zeroizes the cached DEK for `tenant_id` **without** retiring
-    /// its `key_id` (idle tenant unload; a fresh valid KMS release with the
-    /// current key can re-populate it).
-    ///
-    /// Delegates to [`TenantDekTable::evict_tenant_dek`].
-    pub fn evict_tenant_dek(&mut self, tenant_id: &str) -> bool {
-        self.volume_crypto
-            .key_table_mut()
-            .evict_tenant_dek(tenant_id)
+    /// Evicts and zeroizes the cached DEK for `tenant_id` in the shared
+    /// `crypto` table **without** retiring its `key_id` (idle tenant unload;
+    /// a fresh valid KMS release with the current key can re-populate it).
+    pub fn evict_tenant_dek(
+        &mut self,
+        crypto: &mut VolumeCrypto<TenantDekTable>,
+        tenant_id: &str,
+    ) -> bool {
+        crypto.key_table_mut().evict_tenant_dek(tenant_id)
     }
 
-    /// Destroys and zeroizes the DEK for `tenant_id` and permanently retires
-    /// its `key_id` in memory (crypto-shredding).
-    ///
-    /// Delegates to [`TenantDekTable::remove_tenant_dek`].
-    pub fn remove_tenant_dek(&mut self, tenant_id: &str) -> bool {
-        self.volume_crypto
-            .key_table_mut()
-            .remove_tenant_dek(tenant_id)
+    /// Destroys and zeroizes the DEK for `tenant_id` in the shared `crypto`
+    /// table, permanently retires its `key_id` in memory, clears affected
+    /// agents' bases in both `CheckpointStreamer` and `PinBatcher`, and drops
+    /// any `pending_publish` / `pending_enqueue` so destroyed tenants never
+    /// upload or pin stale checkpoints.
+    pub fn remove_tenant_dek(
+        &mut self,
+        crypto: &mut VolumeCrypto<TenantDekTable>,
+        tenant_id: &str,
+    ) -> bool {
+        let affected: Vec<AgentId> = self
+            .agents
+            .iter()
+            .filter(|(_, s)| s.tenant_id.as_str() == tenant_id)
+            .map(|(&id, _)| id)
+            .collect();
+        for agent_id in affected {
+            self.reset_agent_base_and_pending(agent_id);
+        }
+        crypto.key_table_mut().remove_tenant_dek(tenant_id)
     }
 
-    /// Permanently halts volume crypto and zeroizes every cached DEK.
-    pub fn halt_and_zeroize(&mut self) {
-        self.volume_crypto.halt_and_zeroize();
+    /// Permanently halts the shared `crypto` table, zeroizes every cached DEK,
+    /// and clears all pending publishes/enqueues/doorbells in this service.
+    pub fn halt_and_zeroize(&mut self, crypto: &mut VolumeCrypto<TenantDekTable>) {
+        crypto.halt_and_zeroize();
         for state in self.agents.values_mut() {
             state.pending_publish = None;
+            state.pending_enqueue = None;
             state.doorbell_pending = false;
         }
     }
 
+    /// Halts a shared [`BlockHarvester<TenantDekTable>`] and clears all
+    /// pending checkpoint service state atomically.
+    pub fn halt_harvester_and_zeroize(&mut self, harvester: &mut BlockHarvester<TenantDekTable>) {
+        harvester.halt_and_zeroize();
+        for state in self.agents.values_mut() {
+            state.pending_publish = None;
+            state.pending_enqueue = None;
+            state.doorbell_pending = false;
+        }
+    }
+
+    fn clear_stale_incremental_base(&mut self, agent_id: AgentId) {
+        if self.pin_batcher.pending_for_agent(agent_id) > 0 {
+            // Preserve already-queued pins' base_gen so they can still confirm;
+            // only clear the local base record so the next send falls back to full.
+            let _ = self.streamer.clear_base_keep_gen(agent_id);
+        } else {
+            let _ = self.streamer.clear_base_on_rollback(agent_id);
+            let _ = self.pin_batcher.clear_base_on_rollback(agent_id);
+        }
+        self.metrics.base_fallbacks_cleared = self.metrics.base_fallbacks_cleared.saturating_add(1);
+    }
+
+    fn reset_agent_base_and_pending(&mut self, agent_id: AgentId) {
+        let lineage_id = if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.pending_publish = None;
+            state.pending_enqueue = None;
+            state.lineage_id
+        } else {
+            return;
+        };
+        let _ = self.streamer.clear_base_on_rollback(agent_id);
+        let _ = self.pin_batcher.clear_base_on_rollback(agent_id);
+        self.metrics.base_fallbacks_cleared = self.metrics.base_fallbacks_cleared.saturating_add(1);
+        if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
+        }
+    }
+
     /// Registers an assigned agent partition with this service and binds its
-    /// `volume_id -> tenant_id` inside [`TenantDekTable`].
+    /// `volume_id -> tenant_id` inside the shared `crypto` [`TenantDekTable`].
     pub fn register_agent(
         &mut self,
         ctx: &WorkerContext,
+        crypto: &mut VolumeCrypto<TenantDekTable>,
         cfg: ServiceAgentConfig,
     ) -> Result<(), CheckpointServiceError> {
-        if self.volume_crypto.is_halted() {
+        if crypto.is_halted() {
             return Err(CheckpointServiceError::TableHalted);
         }
         cfg.validate()?;
@@ -747,27 +1054,21 @@ impl CheckpointService {
         }
 
         let bind_existed_before = !matches!(
-            self.volume_crypto.key_table().get_volume_dek(cfg.volume_id),
+            crypto.key_table().get_volume_dek(cfg.volume_id),
             Err(VolumeCryptoError::UnknownVolume { .. })
         );
-        self.volume_crypto
+        crypto
             .key_table_mut()
             .bind_volume(cfg.volume_id, cfg.tenant_id.as_str())?;
 
         if let Err(err) = self.streamer.register_agent(cfg.stream_config) {
             if !bind_existed_before {
-                let _ = self
-                    .volume_crypto
-                    .key_table_mut()
-                    .unbind_volume(cfg.volume_id);
+                let _ = crypto.key_table_mut().unbind_volume(cfg.volume_id);
             }
             return Err(CheckpointServiceError::Streamer(err));
         }
 
-        let last_enqueued_seq = self
-            .pin_batcher
-            .lineage_head(cfg.lineage_id)
-            .map(|(_, seq)| seq);
+        let last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(cfg.lineage_id);
 
         self.agents.insert(
             cfg.agent_id,
@@ -778,15 +1079,21 @@ impl CheckpointService {
                 manifest_prefix: cfg.manifest_prefix,
                 writer_epoch: cfg.writer_epoch,
                 last_enqueued_seq,
+                fenced: false,
                 doorbell_pending: false,
                 pending_publish: None,
+                pending_enqueue: None,
             },
         );
         Ok(())
     }
 
-    /// Updates the coordinator writer epoch for `agent_id` (e.g., after
-    /// `CK08` `acquire_writer_on_resume` or `fork_from_checkpoint`).
+    /// Updates the coordinator writer epoch for `agent_id` (e.g., after `CK08`
+    /// `acquire_writer_on_resume` or `fork_from_checkpoint`).
+    ///
+    /// Rejects `0` (`NoWriterEpoch`) and any non-advancing epoch
+    /// (`writer_epoch <= current`, returning `StaleWriterEpoch`). Installing a
+    /// strictly higher epoch clears `fenced`.
     pub fn set_writer_epoch(
         &mut self,
         agent_id: AgentId,
@@ -799,7 +1106,15 @@ impl CheckpointService {
         if writer_epoch == 0 {
             return Err(CheckpointServiceError::NoWriterEpoch(agent_id));
         }
+        if writer_epoch <= state.writer_epoch {
+            return Err(CheckpointServiceError::StaleWriterEpoch {
+                agent_id,
+                current: state.writer_epoch,
+                requested: writer_epoch,
+            });
+        }
         state.writer_epoch = writer_epoch;
+        state.fenced = false;
         Ok(())
     }
 
@@ -809,54 +1124,86 @@ impl CheckpointService {
         self.pin_batcher.seed_lineage_head(lineage_id, head, seq);
         for state in self.agents.values_mut() {
             if state.lineage_id == lineage_id {
-                state.last_enqueued_seq = Some(seq);
+                state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
             }
         }
     }
 
-    /// Returns whether `agent_id` currently has a deferred publish/release retry.
-    #[must_use]
-    pub fn has_pending_publish(&self, agent_id: AgentId) -> bool {
-        self.agents
+    /// Reconciles `agent_id`'s lineage head from the coordinator (e.g., after
+    /// restart or crash), aligning `PinBatcher` and `last_enqueued_seq`.
+    pub fn reconcile_lineage(
+        &mut self,
+        agent_id: AgentId,
+        coordinator: &mut dyn Coordinator,
+    ) -> Result<Option<(ManifestId, u64)>, CheckpointServiceError> {
+        let lineage_id = self
+            .agents
             .get(&agent_id)
-            .is_some_and(|s| s.pending_publish.is_some())
+            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
+            .lineage_id;
+        let Some(snapshot) = coordinator.fetch_lineage(lineage_id)? else {
+            return Ok(None);
+        };
+        let Some(head) = snapshot.head else {
+            return Ok(None);
+        };
+        let seq = if snapshot.pinned_history.is_empty() {
+            self.pin_batcher
+                .lineage_head(lineage_id)
+                .map(|(_, s)| s)
+                .unwrap_or(0)
+        } else {
+            (snapshot.pinned_history.len() - 1) as u64
+        };
+        self.pin_batcher.seed_lineage_head(lineage_id, head, seq);
+        if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
+        }
+        Ok(Some((head, seq)))
     }
 
     /// Handles a guest restart for `agent_id`, cancelling any in-flight send,
-    /// discarding pre-restart pending publishes/releases, and synchronizing
-    /// both `CheckpointStreamer` and `PinBatcher`.
+    /// discarding pre-restart pending publishes/enqueues, and calling
+    /// [`PinBatcher::handle_guest_restart_keeping_ambiguous`] so ambiguous
+    /// already-submitted pins retry by manifest ID instead of blocking the
+    /// lineage on `HeadMismatch`.
     pub fn handle_guest_restart(
         &mut self,
         agent_id: AgentId,
         invalidate_base: bool,
     ) -> Result<RestartReport, CheckpointServiceError> {
-        let state = self
-            .agents
-            .get_mut(&agent_id)
-            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
-        state.pending_publish = None;
-        state.doorbell_pending = false;
+        let lineage_id = {
+            let state = self
+                .agents
+                .get_mut(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            state.pending_publish = None;
+            state.pending_enqueue = None;
+            state.doorbell_pending = false;
+            state.lineage_id
+        };
         let report = self
             .streamer
             .handle_guest_restart(agent_id, invalidate_base)?;
         let _ = self
             .pin_batcher
-            .handle_guest_restart(agent_id, invalidate_base);
-        state.last_enqueued_seq = self
-            .pin_batcher
-            .lineage_head(state.lineage_id)
-            .map(|(_, seq)| seq);
+            .handle_guest_restart_keeping_ambiguous(agent_id, invalidate_base);
+        if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
+        }
         Ok(report)
     }
 
-    /// Injects `EV_SNAP_DOORBELL` for all assigned, registered agents whose
-    /// tenant DEK is currently live and that have no deferred publish/release.
+    /// Injects `EV_SNAP_DOORBELL` for all assigned, registered, unfenced agents
+    /// whose tenant DEK is currently live and that have no deferred publish or
+    /// enqueue retry.
     pub fn inject_doorbells<F: P0Frame>(
         &mut self,
         ctx: &mut WorkerContext,
         frame: &mut F,
+        crypto: &VolumeCrypto<TenantDekTable>,
     ) -> Result<Vec<AgentId>, CheckpointServiceError> {
-        if self.volume_crypto.is_halted() {
+        if crypto.is_halted() {
             return Err(CheckpointServiceError::Crypto(
                 VolumeCryptoError::CryptoHalted,
             ));
@@ -869,14 +1216,17 @@ impl CheckpointService {
             .collect();
         let mut injected = Vec::new();
         for agent_id in ids {
-            let (volume_id, has_pending_publish) = {
+            let (volume_id, blocked) = {
                 let s = &self.agents[&agent_id];
-                (s.volume_id, s.pending_publish.is_some())
+                (
+                    s.volume_id,
+                    s.fenced || s.pending_publish.is_some() || s.pending_enqueue.is_some(),
+                )
             };
-            if has_pending_publish {
+            if blocked {
                 continue;
             }
-            match self.volume_crypto.key_table().get_volume_dek(volume_id) {
+            match crypto.key_table().get_volume_dek(volume_id) {
                 Ok(_) => {}
                 Err(VolumeCryptoError::CryptoHalted) => {
                     return Err(CheckpointServiceError::Crypto(
@@ -907,29 +1257,14 @@ impl CheckpointService {
         Ok(injected)
     }
 
-    /// Runs one complete Partition 0 checkpoint service tick at monotonic
-    /// timestamp `now_ms`:
-    ///
-    /// 1. Fails closed immediately if [`VolumeCrypto<TenantDekTable>`] is halted.
-    /// 2. Optionally verifies `coord_session.instance_key()` matches this
-    ///    service's attested `BootIdentity` signing public key.
-    /// 3. Retries any deferred `SnapRelease` drains, latched doorbells, and
-    ///    pending `CK06` uploads (exact same sealed ciphertext bytes).
-    /// 4. If `tick_interval_ms` has elapsed (or on first tick), injects
-    ///    `EV_SNAP_DOORBELL` into assigned agents with live DEKs.
-    /// 5. Drains `P0Frame::poll_snap_commit_acks` notices and each assigned
-    ///    agent's `SNAP_CTRL_G2P_RING` (`SnapRevoke` + any ring-delivered `SnapAck`),
-    ///    streaming committed checkpoints through [`EncryptedVolumeReader`],
-    ///    flushing `SnapRelease` + `EV_SNAP_DOORBELL` via [`BufferedEventInjector`],
-    ///    and publishing `pack* -> index -> manifest` to `store`.
-    /// 6. Runs `PinBatcher::tick` against `coordinator` using `coord_session`,
-    ///    synchronizes every `ConfirmedPin` back into `CheckpointStreamer`, and
-    ///    resets local `last_enqueued_seq` on any failed lineage cascade.
+    /// Runs one complete Partition 0 checkpoint service tick using a caller-supplied
+    /// `crypto` table and `open_backing` reader opener.
     #[allow(clippy::too_many_arguments)]
     pub fn worker_tick<F, R, Open, E>(
         &mut self,
         ctx: &mut WorkerContext,
         frame: &mut F,
+        crypto: &mut VolumeCrypto<TenantDekTable>,
         mut open_backing: Open,
         store: &mut dyn ObjectStore,
         coordinator: &mut dyn Coordinator,
@@ -943,116 +1278,48 @@ impl CheckpointService {
         Open: FnMut(AgentId) -> Result<R, BlockIoError>,
         E: EntropySource + ?Sized,
     {
-        if self.volume_crypto.is_halted() {
+        if crypto.is_halted() {
             return Err(CheckpointServiceError::Crypto(
                 VolumeCryptoError::CryptoHalted,
             ));
         }
-        if self.config.verify_bound_key_on_tick
-            && !ct_eq(
-                coord_session.instance_key().as_bytes(),
-                self.expected_instance_key.as_bytes(),
-            )
-        {
-            return Err(CheckpointServiceError::InstanceKeyMismatch);
-        }
+        self.check_tick_key_binding(coord_session)?;
 
         let mut report = CheckpointTickReport {
             tick_ms: now_ms,
             ..CheckpointTickReport::default()
         };
-
-        // 1. Retry any deferred releases, latched doorbells, or pending uploads.
         let agent_ids: Vec<AgentId> = self
             .agents
             .keys()
             .copied()
             .filter(|id| ctx.is_assigned(id.0))
             .collect();
-        for &agent_id in &agent_ids {
-            let needs_retry = self
-                .agents
-                .get(&agent_id)
-                .is_some_and(|s| s.pending_publish.is_some() || s.doorbell_pending);
-            if !needs_retry {
-                continue;
-            }
-            match self.retry_pending_with_frame(agent_id, frame, store) {
-                Ok(Some(published)) => report.published.push(published),
-                Ok(None) => {}
-                Err(err) => {
-                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                    report.agent_errors.push((agent_id, err));
-                }
-            }
-        }
 
-        // 2. Periodic doorbell injection (wrapping monotonic comparison).
-        let doorbell_due = match self.last_doorbell_ms {
-            None => true,
-            Some(last_ms) => {
-                is_time_reached(now_ms, last_ms.wrapping_add(self.config.tick_interval_ms))
-            }
-        };
-        if doorbell_due {
+        // 1. Retry deferred releases, latched doorbells, pending enqueues, and
+        //    fair-scheduled pending publishes.
+        let mut publishes_this_tick = 0usize;
+        self.retry_all_pending(
+            &agent_ids,
+            frame,
+            crypto,
+            store,
+            now_ms,
+            &mut publishes_this_tick,
+            &mut report,
+        );
+
+        // 2. Periodic doorbell injection.
+        if self.is_doorbell_due(now_ms) {
             report.doorbell_tick_fired = true;
             self.last_doorbell_ms = Some(now_ms);
-            report.doorbells_sent = self.inject_doorbells(ctx, frame)?;
+            report.doorbells_sent = self.inject_doorbells(ctx, frame, crypto)?;
         }
 
-        // 3. Drain P0_EV_SNAP_ACK notices.
-        let mut notices = vec![
-            SnapCommitAckNotice {
-                partition_id: 0,
-                reserved: 0,
-                ack_dma_off: 0,
-            };
-            self.config.max_ack_notices_per_tick
-        ];
-        let notice_count = frame.poll_snap_commit_acks(&mut notices)? as usize;
-        for notice in notices.iter().take(notice_count) {
-            let agent_id = AgentId(notice.partition_id);
-            if !ctx.is_assigned(agent_id.0) || !self.agents.contains_key(&agent_id) {
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report.agent_errors.push((
-                    agent_id,
-                    CheckpointServiceError::AgentNotAssigned(agent_id.0),
-                ));
-                continue;
-            }
-            let ack_res = {
-                let Some(arena) = frame.agent_arena(agent_id.0) else {
-                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                    report
-                        .agent_errors
-                        .push((agent_id, CheckpointServiceError::MissingArena(agent_id)));
-                    continue;
-                };
-                self.streamer
-                    .consume_snap_ack_notice(agent_id, notice, arena)
-            };
-            match ack_res {
-                Ok(ack) => {
-                    self.handle_ack_with_frame(
-                        agent_id,
-                        &ack,
-                        frame,
-                        &mut open_backing,
-                        store,
-                        rng,
-                        &mut report,
-                    )?;
-                }
-                Err(err) => {
-                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                    report
-                        .agent_errors
-                        .push((agent_id, CheckpointServiceError::Streamer(err)));
-                }
-            }
-        }
+        // 3. Drain P0_EV_SNAP_ACK notices strictly as wake hints (never out-of-order consume).
+        let _woken = self.drain_notice_hints(ctx, frame, &mut report)?;
 
-        // 4. Drain SNAP_CTRL_G2P_RING per assigned agent (revokes + ring-queued acks).
+        // 4. Drain SNAP_CTRL_G2P_RING strictly once in FIFO order per assigned agent.
         for agent_id in agent_ids {
             let (events_res, mut deferred) = {
                 let Some(arena) = frame.agent_arena(agent_id.0) else {
@@ -1062,30 +1329,13 @@ impl CheckpointService {
                         .push((agent_id, CheckpointServiceError::MissingArena(agent_id)));
                     continue;
                 };
-                let ev = self.streamer.poll_g2p_ring(agent_id, arena);
-                let mut deferred = BufferedEventInjector::default();
-                if matches!(ev, Ok(ref list) if list.iter().any(|e| matches!(e, G2pEvent::Revoke { .. })))
-                {
-                    let _ = self
-                        .streamer
-                        .flush_pending_releases(agent_id, arena, &mut deferred);
-                }
-                (ev, deferred)
+                let mut inj = BufferedEventInjector::default();
+                let ev = self
+                    .streamer
+                    .poll_g2p_ring_releasing_rejected(agent_id, arena, &mut inj);
+                (ev, inj)
             };
-            let inj_errors = deferred.drain_into(frame);
-            if !inj_errors.is_empty() {
-                if let Some(s) = self.agents.get_mut(&agent_id) {
-                    s.doorbell_pending = true;
-                }
-                for (_, err) in inj_errors {
-                    self.metrics.doorbell_failures =
-                        self.metrics.doorbell_failures.saturating_add(1);
-                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                    report
-                        .agent_errors
-                        .push((agent_id, CheckpointServiceError::Frame(err)));
-                }
-            }
+            self.drain_deferred_events(agent_id, &mut deferred, frame, &mut report);
 
             let events = match events_res {
                 Ok(ev) => ev,
@@ -1104,9 +1354,12 @@ impl CheckpointService {
                             agent_id,
                             &ack,
                             frame,
+                            crypto,
                             &mut open_backing,
                             store,
                             rng,
+                            now_ms,
+                            &mut publishes_this_tick,
                             &mut report,
                         )?;
                     }
@@ -1125,7 +1378,280 @@ impl CheckpointService {
             }
         }
 
-        // 5. Batched coordinator pinning (`PinBatcher::tick`).
+        // 5. Batched coordinator pinning + base sync + publisher pruning.
+        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut report);
+        Ok(report)
+    }
+
+    /// Runs one complete Partition 0 checkpoint service tick reading 4 KiB
+    /// encrypted volume blocks directly through `harvester`'s `VolumeTable`,
+    /// `UpstreamBlkDriver`, `P0Frame` bounce-I/O ring, and **shared**
+    /// `VolumeCrypto<TenantDekTable>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn worker_tick_with_harvester<F, A, CloneArena, Drive, E>(
+        &mut self,
+        ctx: &mut WorkerContext,
+        frame: &mut F,
+        harvester: &mut BlockHarvester<TenantDekTable>,
+        clone_arena: CloneArena,
+        mut drive_bounce: Drive,
+        max_read_polls: usize,
+        store: &mut dyn ObjectStore,
+        coordinator: &mut dyn Coordinator,
+        coord_session: &CoordinatorSession,
+        rng: &mut E,
+        now_ms: u64,
+    ) -> Result<CheckpointTickReport, CheckpointServiceError>
+    where
+        F: P0Frame,
+        A: UntypedSliceOps,
+        CloneArena: Fn(&F, u16) -> Option<A>,
+        Drive: FnMut(&mut F),
+        E: EntropySource + ?Sized,
+    {
+        if harvester.is_halted() {
+            return Err(CheckpointServiceError::Crypto(
+                VolumeCryptoError::CryptoHalted,
+            ));
+        }
+        self.check_tick_key_binding(coord_session)?;
+
+        let mut report = CheckpointTickReport {
+            tick_ms: now_ms,
+            ..CheckpointTickReport::default()
+        };
+        let agent_ids: Vec<AgentId> = self
+            .agents
+            .keys()
+            .copied()
+            .filter(|id| ctx.is_assigned(id.0))
+            .collect();
+
+        // 1. Retry pending releases, doorbells, enqueues, and publishes.
+        let mut publishes_this_tick = 0usize;
+        self.retry_all_pending(
+            &agent_ids,
+            frame,
+            harvester.crypto(),
+            store,
+            now_ms,
+            &mut publishes_this_tick,
+            &mut report,
+        );
+
+        // 2. Periodic doorbell injection.
+        if self.is_doorbell_due(now_ms) {
+            report.doorbell_tick_fired = true;
+            self.last_doorbell_ms = Some(now_ms);
+            report.doorbells_sent = self.inject_doorbells(ctx, frame, harvester.crypto())?;
+        }
+
+        // 3. Drain wake hints only.
+        let _woken = self.drain_notice_hints(ctx, frame, &mut report)?;
+
+        // 4. Drain G2P ring strictly FIFO per assigned agent using cloned arena handles
+        //    so HarvesterVolumeReader can mutably borrow `frame` for bounce I/O.
+        for agent_id in agent_ids {
+            let Some(arena) = clone_arena(frame, agent_id.0) else {
+                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                report
+                    .agent_errors
+                    .push((agent_id, CheckpointServiceError::MissingArena(agent_id)));
+                continue;
+            };
+            let mut deferred = BufferedEventInjector::default();
+            let events_res =
+                self.streamer
+                    .poll_g2p_ring_releasing_rejected(agent_id, &arena, &mut deferred);
+            self.drain_deferred_events(agent_id, &mut deferred, frame, &mut report);
+
+            let events = match events_res {
+                Ok(ev) => ev,
+                Err(err) => {
+                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                    report
+                        .agent_errors
+                        .push((agent_id, CheckpointServiceError::Streamer(err)));
+                    continue;
+                }
+            };
+            for event in events {
+                match event {
+                    G2pEvent::Ack(ack) => {
+                        self.handle_ack_with_harvester(
+                            agent_id,
+                            &ack,
+                            &arena,
+                            frame,
+                            harvester,
+                            &mut drive_bounce,
+                            max_read_polls,
+                            store,
+                            rng,
+                            now_ms,
+                            &mut publishes_this_tick,
+                            &mut report,
+                        )?;
+                    }
+                    G2pEvent::Revoke { hold_id, .. } => {
+                        self.metrics.revokes_handled =
+                            self.metrics.revokes_handled.saturating_add(1);
+                        report.revokes_handled.push((agent_id, hold_id));
+                    }
+                    G2pEvent::RejectedSlot(err) => {
+                        self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                        report
+                            .agent_errors
+                            .push((agent_id, CheckpointServiceError::Streamer(err)));
+                    }
+                }
+            }
+        }
+
+        // 5. Batched coordinator pinning + base sync + publisher pruning.
+        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut report);
+        Ok(report)
+    }
+
+    fn check_tick_key_binding(
+        &self,
+        coord_session: &CoordinatorSession,
+    ) -> Result<(), CheckpointServiceError> {
+        if self.config.verify_bound_key_on_tick
+            && !ct_eq(
+                coord_session.instance_key().as_bytes(),
+                self.expected_instance_key.as_bytes(),
+            )
+        {
+            return Err(CheckpointServiceError::InstanceKeyMismatch);
+        }
+        Ok(())
+    }
+
+    fn is_doorbell_due(&self, now_ms: u64) -> bool {
+        match self.last_doorbell_ms {
+            None => true,
+            Some(last_ms) => {
+                is_time_reached(now_ms, last_ms.wrapping_add(self.config.tick_interval_ms))
+            }
+        }
+    }
+
+    fn drain_notice_hints<F: P0Frame>(
+        &mut self,
+        ctx: &WorkerContext,
+        frame: &mut F,
+        report: &mut CheckpointTickReport,
+    ) -> Result<BTreeSet<AgentId>, CheckpointServiceError> {
+        let mut notices = vec![
+            SnapCommitAckNotice {
+                partition_id: 0,
+                reserved: 0,
+                ack_dma_off: 0,
+            };
+            self.config.max_ack_notices_per_tick
+        ];
+        let notice_count = frame.poll_snap_commit_acks(&mut notices)? as usize;
+        let mut woken = BTreeSet::new();
+        for notice in notices.iter().take(notice_count) {
+            let agent_id = AgentId(notice.partition_id);
+            if !ctx.is_assigned(agent_id.0) || !self.agents.contains_key(&agent_id) {
+                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                report.agent_errors.push((
+                    agent_id,
+                    CheckpointServiceError::AgentNotAssigned(agent_id.0),
+                ));
+                continue;
+            }
+            woken.insert(agent_id);
+        }
+        Ok(woken)
+    }
+
+    fn drain_deferred_events<F: P0Frame>(
+        &mut self,
+        agent_id: AgentId,
+        deferred: &mut BufferedEventInjector,
+        frame: &mut F,
+        report: &mut CheckpointTickReport,
+    ) -> bool {
+        let inj_errors = deferred.drain_into(frame);
+        let ok = inj_errors.is_empty();
+        if !ok {
+            if let Some(s) = self.agents.get_mut(&agent_id) {
+                s.doorbell_pending = true;
+            }
+            for (_, err) in inj_errors {
+                self.metrics.doorbell_failures = self.metrics.doorbell_failures.saturating_add(1);
+                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                report
+                    .agent_errors
+                    .push((agent_id, CheckpointServiceError::Frame(err)));
+            }
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retry_all_pending<F: P0Frame>(
+        &mut self,
+        agent_ids: &[AgentId],
+        frame: &mut F,
+        crypto: &VolumeCrypto<TenantDekTable>,
+        store: &mut dyn ObjectStore,
+        now_ms: u64,
+        publishes_this_tick: &mut usize,
+        report: &mut CheckpointTickReport,
+    ) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let start = self.publish_cursor % agent_ids.len();
+        let mut next_cursor = start;
+        for offset in 0..agent_ids.len() {
+            let idx = (start + offset) % agent_ids.len();
+            let agent_id = agent_ids[idx];
+            let has_pending_releases = self
+                .streamer
+                .pending_release_count(agent_id)
+                .is_ok_and(|c| c > 0);
+            let needs_retry = has_pending_releases
+                || self.agents.get(&agent_id).is_some_and(|s| {
+                    s.pending_publish.is_some() || s.pending_enqueue.is_some() || s.doorbell_pending
+                });
+            if !needs_retry {
+                continue;
+            }
+            match self.retry_pending_with_frame(
+                agent_id,
+                frame,
+                crypto,
+                store,
+                now_ms,
+                publishes_this_tick,
+            ) {
+                Ok(Some(published)) => {
+                    report.published.push(published);
+                    next_cursor = (idx + 1) % agent_ids.len();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                    report.agent_errors.push((agent_id, err));
+                }
+            }
+        }
+        self.publish_cursor = next_cursor;
+    }
+
+    fn run_pin_phase(
+        &mut self,
+        ctx: &mut WorkerContext,
+        coordinator: &mut dyn Coordinator,
+        coord_session: &CoordinatorSession,
+        now_ms: u64,
+        report: &mut CheckpointTickReport,
+    ) {
         let pin_report = self.pin_batcher.tick(coordinator, coord_session, now_ms);
         for confirmed in &pin_report.confirmed {
             if let Err(err) = PinBatcher::apply_confirmed_to_streamer(&mut self.streamer, confirmed)
@@ -1139,17 +1665,40 @@ impl CheckpointService {
             self.metrics.pins_confirmed = self.metrics.pins_confirmed.saturating_add(1);
             report.confirmed_pins.push(confirmed.clone());
         }
+        if !pin_report.confirmed.is_empty() {
+            let pruned = self
+                .publisher
+                .prune_confirmed_keys(self.config.max_tracked_publisher_keys);
+            self.metrics.publisher_keys_pruned = self
+                .metrics
+                .publisher_keys_pruned
+                .saturating_add(pruned as u64);
+        }
         for retried in &pin_report.retried {
             self.metrics.pins_retried = self.metrics.pins_retried.saturating_add(1);
             report.retried_pins.push(retried.clone());
         }
         for failed in &pin_report.failed {
             self.metrics.pins_failed = self.metrics.pins_failed.saturating_add(1);
-            if let Some(state) = self.agents.get_mut(&failed.identity.agent_id) {
+            let agent_id = failed.identity.agent_id;
+            if matches!(
+                failed.reason,
+                PinTerminalReason::FencedEpoch { .. } | PinTerminalReason::UnauthorizedKey
+            ) {
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    if !state.fenced {
+                        state.fenced = true;
+                        self.metrics.lineages_fenced =
+                            self.metrics.lineages_fenced.saturating_add(1);
+                    }
+                    state.pending_publish = None;
+                    state.pending_enqueue = None;
+                }
+            }
+            if let Some(state) = self.agents.get_mut(&agent_id) {
                 state.last_enqueued_seq = self
                     .pin_batcher
-                    .lineage_head(state.lineage_id)
-                    .map(|(_, seq)| seq);
+                    .last_known_seq_for_lineage(state.lineage_id);
             }
             report.failed_pins.push(failed.clone());
         }
@@ -1157,7 +1706,165 @@ impl CheckpointService {
 
         ctx.record_checkpoint_tick();
         self.metrics.ticks = self.metrics.ticks.saturating_add(1);
-        Ok(report)
+    }
+
+    fn try_enqueue_published(
+        &mut self,
+        agent_id: AgentId,
+        published: PublishedCheckpoint,
+    ) -> Result<Option<PublishedCheckpoint>, CheckpointServiceError> {
+        let seq = published.manifest.seq;
+        match self.pin_batcher.enqueue(&published) {
+            Ok(
+                EnqueueOutcome::Queued
+                | EnqueueOutcome::AlreadyQueued
+                | EnqueueOutcome::AlreadyConfirmed,
+            ) => {
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.last_enqueued_seq = Some(seq);
+                    state.pending_enqueue = None;
+                }
+                Ok(Some(published))
+            }
+            Err(err) => {
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.pending_enqueue = Some(published);
+                }
+                self.metrics.enqueue_retries_deferred =
+                    self.metrics.enqueue_retries_deferred.saturating_add(1);
+                Err(CheckpointServiceError::PinBatcher(err))
+            }
+        }
+    }
+
+    fn next_publish_backoff_ms(&self, attempts: u32) -> u64 {
+        let shift = attempts.saturating_sub(1).min(63);
+        self.config
+            .publish_initial_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.config.publish_max_backoff_ms)
+    }
+
+    fn forget_pending_publish_keys(&mut self, pending: &PendingPublish) {
+        let mut keys: Vec<String> = pending
+            .staged
+            .packs
+            .iter()
+            .map(|p| p.object_ref.key.clone())
+            .collect();
+        keys.push(pending.staged.index_ref.key.clone());
+        let pruned = self.publisher.forget_abandoned_keys(&keys);
+        self.metrics.publisher_keys_pruned = self
+            .metrics
+            .publisher_keys_pruned
+            .saturating_add(pruned as u64);
+    }
+
+    fn record_publish_failure(
+        &mut self,
+        agent_id: AgentId,
+        mut pending: PendingPublish,
+        err: PublisherError,
+        now_ms: u64,
+    ) -> CheckpointServiceError {
+        if !is_retryable_publisher_error(&err) {
+            self.forget_pending_publish_keys(&pending);
+            return CheckpointServiceError::Publisher(err);
+        }
+        pending.attempts = pending.attempts.saturating_add(1);
+        if pending.attempts >= self.config.max_publish_retries {
+            self.forget_pending_publish_keys(&pending);
+            self.metrics.publish_retries_exhausted =
+                self.metrics.publish_retries_exhausted.saturating_add(1);
+            return CheckpointServiceError::PublishRetryExhausted {
+                agent_id,
+                attempts: pending.attempts,
+                last_error: err,
+            };
+        }
+        let backoff = self.next_publish_backoff_ms(pending.attempts);
+        pending.next_retry_ms = now_ms.wrapping_add(backoff);
+        if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.pending_publish = Some(pending);
+        }
+        self.metrics.publish_retries_deferred =
+            self.metrics.publish_retries_deferred.saturating_add(1);
+        CheckpointServiceError::Publisher(err)
+    }
+
+    fn preflight_ack(
+        &mut self,
+        agent_id: AgentId,
+        ack: &ValidatedSnapAck,
+        crypto: &VolumeCrypto<TenantDekTable>,
+    ) -> Result<Option<PreflightAck>, (Option<CheckpointServiceError>, bool)> {
+        if crypto.is_halted() {
+            return Err((
+                Some(CheckpointServiceError::Crypto(
+                    VolumeCryptoError::CryptoHalted,
+                )),
+                false,
+            ));
+        }
+        if ack.is_skipped() {
+            self.metrics.acks_skipped = self.metrics.acks_skipped.saturating_add(1);
+            return Ok(None);
+        }
+        let (tenant_id, volume_id, manifest_prefix, writer_epoch, next_seq, blocked) = {
+            let Some(state) = self.agents.get(&agent_id) else {
+                return Err((Some(CheckpointServiceError::UnknownAgent(agent_id)), false));
+            };
+            if state.fenced {
+                return Err((Some(CheckpointServiceError::Fenced(agent_id)), true));
+            }
+            if state.writer_epoch == 0 {
+                return Err((Some(CheckpointServiceError::NoWriterEpoch(agent_id)), true));
+            }
+            let Some(next_seq) = state
+                .last_enqueued_seq
+                .map_or(Some(0), |s| s.checked_add(1))
+            else {
+                return Err((Some(CheckpointServiceError::SeqOverflow(agent_id)), true));
+            };
+            (
+                state.tenant_id.clone(),
+                state.volume_id,
+                state.manifest_prefix.clone(),
+                state.writer_epoch,
+                next_seq,
+                state.pending_publish.is_some() || state.pending_enqueue.is_some(),
+            )
+        };
+        if blocked {
+            return Err((
+                Some(CheckpointServiceError::InvalidConfig(
+                    "agent has pending publish or enqueue retry",
+                )),
+                true,
+            ));
+        }
+
+        let tenant_dek = match crypto.key_table().get_tenant_dek(tenant_id.as_str()) {
+            Ok(dek) => dek,
+            Err(KmsClientError::TableHalted) => {
+                return Err((
+                    Some(CheckpointServiceError::Crypto(
+                        VolumeCryptoError::CryptoHalted,
+                    )),
+                    false,
+                ));
+            }
+            Err(err) => {
+                return Err((Some(CheckpointServiceError::Kms(err)), true));
+            }
+        };
+        Ok(Some(PreflightAck {
+            volume_id,
+            manifest_prefix,
+            writer_epoch,
+            next_seq,
+            tenant_dek,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1166,9 +1873,12 @@ impl CheckpointService {
         agent_id: AgentId,
         ack: &ValidatedSnapAck,
         frame: &mut F,
+        crypto: &VolumeCrypto<TenantDekTable>,
         open_backing: &mut Open,
         store: &mut dyn ObjectStore,
         rng: &mut E,
+        now_ms: u64,
+        publishes_this_tick: &mut usize,
         report: &mut CheckpointTickReport,
     ) -> Result<(), CheckpointServiceError>
     where
@@ -1177,72 +1887,31 @@ impl CheckpointService {
         Open: FnMut(AgentId) -> Result<R, BlockIoError>,
         E: EntropySource + ?Sized,
     {
-        if self.volume_crypto.is_halted() {
-            return Err(CheckpointServiceError::Crypto(
-                VolumeCryptoError::CryptoHalted,
-            ));
-        }
-        if ack.is_skipped() {
-            self.metrics.acks_skipped = self.metrics.acks_skipped.saturating_add(1);
-            report.skipped_acks.push(agent_id);
-            return Ok(());
-        }
-
-        let (tenant_id, volume_id, manifest_prefix, writer_epoch, next_seq) = {
-            let Some(state) = self.agents.get(&agent_id) else {
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::UnknownAgent(agent_id)));
-                return Ok(());
-            };
-            if state.writer_epoch == 0 {
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::NoWriterEpoch(agent_id)));
-                self.cancel_ack_with_frame(agent_id, ack, frame, report);
+        let PreflightAck {
+            volume_id,
+            manifest_prefix,
+            writer_epoch,
+            next_seq,
+            tenant_dek,
+        } = match self.preflight_ack(agent_id, ack, crypto) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                report.skipped_acks.push(agent_id);
                 return Ok(());
             }
-            let Some(next_seq) = state
-                .last_enqueued_seq
-                .map_or(Some(0), |s| s.checked_add(1))
-            else {
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::SeqOverflow(agent_id)));
-                self.cancel_ack_with_frame(agent_id, ack, frame, report);
-                return Ok(());
-            };
-            (
-                state.tenant_id.clone(),
-                state.volume_id,
-                state.manifest_prefix.clone(),
-                state.writer_epoch,
-                next_seq,
-            )
-        };
-
-        let tenant_dek = match self
-            .volume_crypto
-            .key_table()
-            .get_tenant_dek(tenant_id.as_str())
-        {
-            Ok(dek) => dek,
-            Err(KmsClientError::TableHalted) => {
+            Err((Some(CheckpointServiceError::Crypto(VolumeCryptoError::CryptoHalted)), false)) => {
                 return Err(CheckpointServiceError::Crypto(
                     VolumeCryptoError::CryptoHalted,
                 ));
             }
-            Err(err) => {
-                // Evicted or destroyed DEK: release guest hold with Error and
-                // keep other tenants running unaffected.
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::Kms(err)));
-                self.cancel_ack_with_frame(agent_id, ack, frame, report);
+            Err((err_opt, release_hold)) => {
+                if let Some(err) = err_opt {
+                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                    report.agent_errors.push((agent_id, err));
+                }
+                if release_hold {
+                    self.cancel_ack_with_frame(agent_id, ack, frame, report);
+                }
                 return Ok(());
             }
         };
@@ -1259,6 +1928,15 @@ impl CheckpointService {
             }
         };
 
+        let was_incremental = ack
+            .root_bp()
+            .and_then(|bp| {
+                self.streamer
+                    .choose_send_mode(agent_id, ack.lineage_id(), bp)
+                    .ok()
+            })
+            .is_some_and(|(m, _)| matches!(m, SendMode::Incremental { .. }));
+
         let mut deferred = BufferedEventInjector::default();
         let stage_res = {
             let Some(arena) = frame.agent_arena(agent_id.0) else {
@@ -1268,8 +1946,8 @@ impl CheckpointService {
                     .push((agent_id, CheckpointServiceError::MissingArena(agent_id)));
                 return Ok(());
             };
-            let reader = EncryptedVolumeReader::new(backing, &self.volume_crypto, volume_id);
-            let res = self.streamer.stream_committed_ack(
+            let reader = EncryptedVolumeReader::new(backing, crypto, volume_id);
+            self.streamer.stream_committed_ack(
                 agent_id,
                 ack,
                 arena,
@@ -1278,25 +1956,10 @@ impl CheckpointService {
                 rng,
                 &mut deferred,
                 || None,
-            );
-            res
+            )
         };
-        let inj_errors = deferred.drain_into(frame);
-        let doorbell_ok = inj_errors.is_empty();
-        if !doorbell_ok {
-            if let Some(s) = self.agents.get_mut(&agent_id) {
-                s.doorbell_pending = true;
-            }
-            for (_, err) in inj_errors {
-                self.metrics.doorbell_failures = self.metrics.doorbell_failures.saturating_add(1);
-                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::Frame(err)));
-            }
-        }
-
-        if self.volume_crypto.is_halted() {
+        let doorbell_ok = self.drain_deferred_events(agent_id, &mut deferred, frame, report);
+        if crypto.is_halted() {
             return Err(CheckpointServiceError::Crypto(
                 VolumeCryptoError::CryptoHalted,
             ));
@@ -1308,6 +1971,11 @@ impl CheckpointService {
                 s
             }
             Err(err) => {
+                if was_incremental && matches!(err, StreamerError::SendFailed) {
+                    // Evicted/corrupted unheld base: clear stale base in both
+                    // streamer and PinBatcher so next checkpoint falls back to full.
+                    self.clear_stale_incremental_base(agent_id);
+                }
                 self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
                 report
                     .agent_errors
@@ -1319,50 +1987,210 @@ impl CheckpointService {
         if !doorbell_ok {
             staged.release_posted = false;
         }
+        self.finish_staged_publish(
+            agent_id,
+            staged,
+            next_seq,
+            writer_epoch,
+            manifest_prefix,
+            store,
+            now_ms,
+            publishes_this_tick,
+            report,
+        )?;
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ack_with_harvester<F, A, Drive, E>(
+        &mut self,
+        agent_id: AgentId,
+        ack: &ValidatedSnapAck,
+        arena: &A,
+        frame: &mut F,
+        harvester: &mut BlockHarvester<TenantDekTable>,
+        drive_bounce: &mut Drive,
+        max_read_polls: usize,
+        store: &mut dyn ObjectStore,
+        rng: &mut E,
+        now_ms: u64,
+        publishes_this_tick: &mut usize,
+        report: &mut CheckpointTickReport,
+    ) -> Result<(), CheckpointServiceError>
+    where
+        F: P0Frame,
+        A: UntypedSliceOps,
+        Drive: FnMut(&mut F),
+        E: EntropySource + ?Sized,
+    {
+        let PreflightAck {
+            volume_id: _,
+            manifest_prefix,
+            writer_epoch,
+            next_seq,
+            tenant_dek,
+        } = match self.preflight_ack(agent_id, ack, harvester.crypto()) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                report.skipped_acks.push(agent_id);
+                return Ok(());
+            }
+            Err((Some(CheckpointServiceError::Crypto(VolumeCryptoError::CryptoHalted)), false)) => {
+                return Err(CheckpointServiceError::Crypto(
+                    VolumeCryptoError::CryptoHalted,
+                ));
+            }
+            Err((err_opt, release_hold)) => {
+                if let Some(err) = err_opt {
+                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                    report.agent_errors.push((agent_id, err));
+                }
+                if release_hold {
+                    let mut deferred = BufferedEventInjector::default();
+                    let _ =
+                        self.streamer
+                            .release_ack_with_error(agent_id, ack, arena, &mut deferred);
+                    self.drain_deferred_events(agent_id, &mut deferred, frame, report);
+                }
+                return Ok(());
+            }
+        };
+
+        let was_incremental = ack
+            .root_bp()
+            .and_then(|bp| {
+                self.streamer
+                    .choose_send_mode(agent_id, ack.lineage_id(), bp)
+                    .ok()
+            })
+            .is_some_and(|(m, _)| matches!(m, SendMode::Incremental { .. }));
+
+        let reader = match HarvesterVolumeReader::new(
+            harvester,
+            frame,
+            agent_id.0,
+            max_read_polls,
+            drive_bounce,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                report
+                    .agent_errors
+                    .push((agent_id, CheckpointServiceError::Harvester(err)));
+                let mut deferred = BufferedEventInjector::default();
+                let _ = self
+                    .streamer
+                    .release_ack_with_error(agent_id, ack, arena, &mut deferred);
+                self.drain_deferred_events(agent_id, &mut deferred, frame, report);
+                return Ok(());
+            }
+        };
+
+        let mut deferred = BufferedEventInjector::default();
+        let stage_res = self.streamer.stream_committed_ack(
+            agent_id,
+            ack,
+            arena,
+            reader,
+            tenant_dek.as_bytes(),
+            rng,
+            &mut deferred,
+            || None,
+        );
+        let doorbell_ok = self.drain_deferred_events(agent_id, &mut deferred, frame, report);
+        if harvester.is_halted() {
+            return Err(CheckpointServiceError::Crypto(
+                VolumeCryptoError::CryptoHalted,
+            ));
+        }
+
+        let mut staged = match stage_res {
+            Ok(s) => {
+                self.metrics.checkpoints_staged = self.metrics.checkpoints_staged.saturating_add(1);
+                s
+            }
+            Err(err) => {
+                if was_incremental && matches!(err, StreamerError::SendFailed) {
+                    self.clear_stale_incremental_base(agent_id);
+                }
+                self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                report
+                    .agent_errors
+                    .push((agent_id, CheckpointServiceError::Streamer(err)));
+                return Ok(());
+            }
+        };
+
+        if !doorbell_ok {
+            staged.release_posted = false;
+        }
+        self.finish_staged_publish(
+            agent_id,
+            staged,
+            next_seq,
+            writer_epoch,
+            manifest_prefix,
+            store,
+            now_ms,
+            publishes_this_tick,
+            report,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_staged_publish(
+        &mut self,
+        agent_id: AgentId,
+        staged: StagedCheckpoint,
+        next_seq: u64,
+        writer_epoch: u64,
+        manifest_prefix: String,
+        store: &mut dyn ObjectStore,
+        now_ms: u64,
+        publishes_this_tick: &mut usize,
+        report: &mut CheckpointTickReport,
+    ) -> Result<(), CheckpointServiceError> {
         let meta = PublishMetadata::new(next_seq, writer_epoch, manifest_prefix)?;
-        if !staged.release_posted {
+        let pending = PendingPublish {
+            staged,
+            meta,
+            attempts: 0,
+            next_retry_ms: now_ms,
+        };
+        if !pending.staged.release_posted
+            || *publishes_this_tick >= self.config.max_publishes_per_tick
+        {
             if let Some(state) = self.agents.get_mut(&agent_id) {
-                state.pending_publish = Some(PendingPublish { staged, meta });
+                state.pending_publish = Some(pending);
             }
             self.metrics.publish_retries_deferred =
                 self.metrics.publish_retries_deferred.saturating_add(1);
             return Ok(());
         }
 
-        match self.publisher.publish_staged(store, &staged, &meta) {
+        *publishes_this_tick += 1;
+        match self
+            .publisher
+            .publish_staged(store, &pending.staged, &pending.meta)
+        {
             Ok(published) => {
                 self.metrics.checkpoints_published =
                     self.metrics.checkpoints_published.saturating_add(1);
-                match self.pin_batcher.enqueue(&published) {
-                    Ok(
-                        EnqueueOutcome::Queued
-                        | EnqueueOutcome::AlreadyQueued
-                        | EnqueueOutcome::AlreadyConfirmed,
-                    ) => {
-                        if let Some(state) = self.agents.get_mut(&agent_id) {
-                            state.last_enqueued_seq = Some(next_seq);
-                        }
-                        report.published.push(published);
-                    }
+                match self.try_enqueue_published(agent_id, published) {
+                    Ok(Some(p)) => report.published.push(p),
+                    Ok(None) => {}
                     Err(err) => {
                         self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                        report
-                            .agent_errors
-                            .push((agent_id, CheckpointServiceError::PinBatcher(err)));
+                        report.agent_errors.push((agent_id, err));
                     }
                 }
             }
             Err(err) => {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.pending_publish = Some(PendingPublish { staged, meta });
-                }
-                self.metrics.publish_retries_deferred =
-                    self.metrics.publish_retries_deferred.saturating_add(1);
+                let recorded = self.record_publish_failure(agent_id, pending, err, now_ms);
                 self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::Publisher(err)));
+                report.agent_errors.push((agent_id, recorded));
             }
         }
         Ok(())
@@ -1383,18 +2211,7 @@ impl CheckpointService {
             self.streamer
                 .release_ack_with_error(agent_id, ack, arena, &mut deferred)
         };
-        let inj_errors = deferred.drain_into(frame);
-        if !inj_errors.is_empty() {
-            if let Some(s) = self.agents.get_mut(&agent_id) {
-                s.doorbell_pending = true;
-            }
-            for (_, err) in inj_errors {
-                self.metrics.doorbell_failures = self.metrics.doorbell_failures.saturating_add(1);
-                report
-                    .agent_errors
-                    .push((agent_id, CheckpointServiceError::Frame(err)));
-            }
-        }
+        let _ = self.drain_deferred_events(agent_id, &mut deferred, frame, report);
         if let Err(err) = res {
             report
                 .agent_errors
@@ -1406,9 +2223,48 @@ impl CheckpointService {
         &mut self,
         agent_id: AgentId,
         frame: &mut F,
+        crypto: &VolumeCrypto<TenantDekTable>,
         store: &mut dyn ObjectStore,
+        now_ms: u64,
+        publishes_this_tick: &mut usize,
     ) -> Result<Option<PublishedCheckpoint>, CheckpointServiceError> {
-        // First retry any latched EV_SNAP_DOORBELL without re-writing P2G slots.
+        // 1. Always retry queued P2G releases even when no publish is pending (Fable P2-1).
+        if self
+            .streamer
+            .pending_release_count(agent_id)
+            .is_ok_and(|c| c > 0)
+        {
+            let mut deferred = BufferedEventInjector::default();
+            let flush_res = {
+                let Some(arena) = frame.agent_arena(agent_id.0) else {
+                    return Err(CheckpointServiceError::MissingArena(agent_id));
+                };
+                self.streamer
+                    .flush_pending_releases(agent_id, arena, &mut deferred)
+            };
+            let inj_errors = deferred.drain_into(frame);
+            if !inj_errors.is_empty() {
+                if let Some(s) = self.agents.get_mut(&agent_id) {
+                    s.doorbell_pending = true;
+                }
+                self.metrics.doorbell_failures = self.metrics.doorbell_failures.saturating_add(1);
+                return Err(CheckpointServiceError::Frame(inj_errors[0].1));
+            }
+            match flush_res {
+                Ok(flush) => {
+                    if let Some(s) = self.agents.get_mut(&agent_id) {
+                        if let Some(p) = s.pending_publish.as_mut() {
+                            if flush.remaining == 0 {
+                                p.staged.release_posted = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) => return Err(CheckpointServiceError::Streamer(err)),
+            }
+        }
+
+        // 2. Retry any latched EV_SNAP_DOORBELL without re-writing P2G slots.
         let need_doorbell = self
             .agents
             .get(&agent_id)
@@ -1439,159 +2295,124 @@ impl CheckpointService {
             }
         }
 
-        let Some(mut pending) = self
+        // 3. Retry any already-published checkpoint awaiting PinBatcher::enqueue (Astra blocker).
+        let pending_enqueue = self
             .agents
             .get_mut(&agent_id)
             .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
-            .pending_publish
-            .take()
-        else {
-            return Ok(None);
-        };
-
-        if !pending.staged.release_posted {
-            let mut deferred = BufferedEventInjector::default();
-            let flush_res = {
-                let Some(arena) = frame.agent_arena(agent_id.0) else {
-                    if let Some(state) = self.agents.get_mut(&agent_id) {
-                        state.pending_publish = Some(pending);
-                    }
-                    return Err(CheckpointServiceError::MissingArena(agent_id));
-                };
-                self.streamer
-                    .flush_pending_releases(agent_id, arena, &mut deferred)
-            };
-            let inj_errors = deferred.drain_into(frame);
-            if !inj_errors.is_empty() {
-                if let Some(s) = self.agents.get_mut(&agent_id) {
-                    s.doorbell_pending = true;
-                    s.pending_publish = Some(pending);
-                }
-                self.metrics.doorbell_failures = self.metrics.doorbell_failures.saturating_add(1);
-                return Err(CheckpointServiceError::Frame(inj_errors[0].1));
-            }
-            match flush_res {
-                Ok(flush) => {
-                    pending.staged.release_posted = flush.remaining == 0;
-                }
-                Err(err) => {
-                    if let Some(state) = self.agents.get_mut(&agent_id) {
-                        state.pending_publish = Some(pending);
-                    }
-                    return Err(CheckpointServiceError::Streamer(err));
-                }
-            }
-            if !pending.staged.release_posted {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.pending_publish = Some(pending);
-                }
-                self.metrics.publish_retries_deferred =
-                    self.metrics.publish_retries_deferred.saturating_add(1);
+            .pending_enqueue
+            .take();
+        if let Some(published) = pending_enqueue {
+            let tenant_id = self.agents[&agent_id].tenant_id.clone();
+            if crypto
+                .key_table()
+                .get_tenant_dek(tenant_id.as_str())
+                .is_err()
+            {
+                // Evicted/destroyed DEK: pause or drop cleanly rather than pinning.
                 return Ok(None);
             }
+            return self.try_enqueue_published(agent_id, published);
         }
 
-        let published = match self
+        // 4. Retry pending publish if release is posted, backoff elapsed, DEK live, and within cap.
+        let (has_pending, ready, tenant_id, fenced) = match self.agents.get(&agent_id) {
+            Some(s) => match s.pending_publish.as_ref() {
+                Some(p) => (
+                    true,
+                    p.staged.release_posted && is_time_reached(now_ms, p.next_retry_ms),
+                    s.tenant_id.clone(),
+                    s.fenced,
+                ),
+                None => (false, false, s.tenant_id.clone(), s.fenced),
+            },
+            None => return Err(CheckpointServiceError::UnknownAgent(agent_id)),
+        };
+        if !has_pending || fenced || !ready {
+            return Ok(None);
+        }
+        if crypto
+            .key_table()
+            .get_tenant_dek(tenant_id.as_str())
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if *publishes_this_tick >= self.config.max_publishes_per_tick {
+            return Ok(None);
+        }
+
+        let pending = self
+            .agents
+            .get_mut(&agent_id)
+            .and_then(|s| s.pending_publish.take())
+            .expect("checked Some above");
+        *publishes_this_tick += 1;
+        match self
             .publisher
             .publish_staged(store, &pending.staged, &pending.meta)
         {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.pending_publish = Some(pending);
-                }
-                self.metrics.publish_retries_deferred =
-                    self.metrics.publish_retries_deferred.saturating_add(1);
-                return Err(CheckpointServiceError::Publisher(err));
+            Ok(published) => {
+                self.metrics.checkpoints_published =
+                    self.metrics.checkpoints_published.saturating_add(1);
+                self.try_enqueue_published(agent_id, published)
             }
-        };
-        self.metrics.checkpoints_published = self.metrics.checkpoints_published.saturating_add(1);
-
-        let enqueued_seq = pending.meta.seq;
-        match self.pin_batcher.enqueue(&published)? {
-            EnqueueOutcome::Queued
-            | EnqueueOutcome::AlreadyQueued
-            | EnqueueOutcome::AlreadyConfirmed => {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.last_enqueued_seq = Some(enqueued_seq);
-                }
-            }
+            Err(err) => Err(self.record_publish_failure(agent_id, pending, err, now_ms)),
         }
-        Ok(Some(published))
     }
 
     /// Streams, releases hold, publishes, and enqueues pinning for a single
     /// validated `SnapAck` using a separately borrowed `arena` view and
-    /// `injector`.
+    /// `injector`. Preserves `pending_enqueue` on any `PinBatcher::enqueue` error.
     #[allow(clippy::too_many_arguments)]
     pub fn process_ack_with_arena<R, E, I>(
         &mut self,
         agent_id: AgentId,
         ack: &ValidatedSnapAck,
         arena: &impl UntypedSliceOps,
+        crypto: &VolumeCrypto<TenantDekTable>,
         backing: R,
         store: &mut dyn ObjectStore,
         rng: &mut E,
         injector: &mut I,
+        now_ms: u64,
     ) -> Result<Option<PublishedCheckpoint>, CheckpointServiceError>
     where
         R: VolumeBlockReader,
         E: EntropySource + ?Sized,
         I: EventInjector,
     {
-        if self.volume_crypto.is_halted() {
-            return Err(CheckpointServiceError::Crypto(
-                VolumeCryptoError::CryptoHalted,
-            ));
-        }
-        if ack.is_skipped() {
-            self.metrics.acks_skipped = self.metrics.acks_skipped.saturating_add(1);
-            return Ok(None);
-        }
-        let (tenant_id, volume_id, manifest_prefix, writer_epoch, next_seq) = {
-            let state = self
-                .agents
-                .get(&agent_id)
-                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
-            if state.writer_epoch == 0 {
-                return Err(CheckpointServiceError::NoWriterEpoch(agent_id));
+        let PreflightAck {
+            volume_id,
+            manifest_prefix,
+            writer_epoch,
+            next_seq,
+            tenant_dek,
+        } = match self.preflight_ack(agent_id, ack, crypto) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err((Some(err), release_hold)) => {
+                if release_hold {
+                    let _ = self
+                        .streamer
+                        .release_ack_with_error(agent_id, ack, arena, injector);
+                }
+                return Err(err);
             }
-            let next_seq = match state.last_enqueued_seq {
-                Some(seq) => seq
-                    .checked_add(1)
-                    .ok_or(CheckpointServiceError::SeqOverflow(agent_id))?,
-                None => 0,
-            };
-            (
-                state.tenant_id.clone(),
-                state.volume_id,
-                state.manifest_prefix.clone(),
-                state.writer_epoch,
-                next_seq,
-            )
+            Err((None, _)) => return Ok(None),
         };
 
-        let tenant_dek = match self
-            .volume_crypto
-            .key_table()
-            .get_tenant_dek(tenant_id.as_str())
-        {
-            Ok(dek) => dek,
-            Err(KmsClientError::TableHalted) => {
-                return Err(CheckpointServiceError::Crypto(
-                    VolumeCryptoError::CryptoHalted,
-                ));
-            }
-            Err(err) => {
-                let _ = self
-                    .streamer
-                    .release_ack_with_error(agent_id, ack, arena, injector);
-                return Err(CheckpointServiceError::Kms(err));
-            }
-        };
+        let was_incremental = ack
+            .root_bp()
+            .and_then(|bp| {
+                self.streamer
+                    .choose_send_mode(agent_id, ack.lineage_id(), bp)
+                    .ok()
+            })
+            .is_some_and(|(m, _)| matches!(m, SendMode::Incremental { .. }));
 
-        let reader = EncryptedVolumeReader::new(backing, &self.volume_crypto, volume_id);
-        let mut staged = self.streamer.stream_committed_ack(
+        let reader = EncryptedVolumeReader::new(backing, crypto, volume_id);
+        let mut staged = match self.streamer.stream_committed_ack(
             agent_id,
             ack,
             arena,
@@ -1600,7 +2421,15 @@ impl CheckpointService {
             rng,
             injector,
             || None,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if was_incremental && matches!(err, StreamerError::SendFailed) {
+                    self.clear_stale_incremental_base(agent_id);
+                }
+                return Err(CheckpointServiceError::Streamer(err));
+            }
+        };
         self.metrics.checkpoints_staged = self.metrics.checkpoints_staged.saturating_add(1);
 
         if !staged.release_posted {
@@ -1612,42 +2441,37 @@ impl CheckpointService {
         }
 
         let meta = PublishMetadata::new(next_seq, writer_epoch, manifest_prefix)?;
-        if !staged.release_posted {
+        let pending = PendingPublish {
+            staged,
+            meta,
+            attempts: 0,
+            next_retry_ms: now_ms,
+        };
+        if !pending.staged.release_posted {
             if let Some(state) = self.agents.get_mut(&agent_id) {
-                state.pending_publish = Some(PendingPublish { staged, meta });
+                state.pending_publish = Some(pending);
             }
             self.metrics.publish_retries_deferred =
                 self.metrics.publish_retries_deferred.saturating_add(1);
             return Ok(None);
         }
 
-        let published = match self.publisher.publish_staged(store, &staged, &meta) {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.pending_publish = Some(PendingPublish { staged, meta });
-                }
-                self.metrics.publish_retries_deferred =
-                    self.metrics.publish_retries_deferred.saturating_add(1);
-                return Err(CheckpointServiceError::Publisher(err));
+        match self
+            .publisher
+            .publish_staged(store, &pending.staged, &pending.meta)
+        {
+            Ok(published) => {
+                self.metrics.checkpoints_published =
+                    self.metrics.checkpoints_published.saturating_add(1);
+                self.try_enqueue_published(agent_id, published)
             }
-        };
-        self.metrics.checkpoints_published = self.metrics.checkpoints_published.saturating_add(1);
-
-        match self.pin_batcher.enqueue(&published)? {
-            EnqueueOutcome::Queued
-            | EnqueueOutcome::AlreadyQueued
-            | EnqueueOutcome::AlreadyConfirmed => {
-                if let Some(state) = self.agents.get_mut(&agent_id) {
-                    state.last_enqueued_seq = Some(next_seq);
-                }
-            }
+            Err(err) => Err(self.record_publish_failure(agent_id, pending, err, now_ms)),
         }
-        Ok(Some(published))
     }
 
     /// Runs `PinBatcher::tick` after verifying the coordinator session key
-    /// binding, and applies every `ConfirmedPin` back into `CheckpointStreamer`.
+    /// binding, applies every `ConfirmedPin` back into `CheckpointStreamer`,
+    /// handles `FencedEpoch` fencing, and prunes confirmed publisher keys.
     pub fn tick_pins(
         &mut self,
         ctx: &mut WorkerContext,
@@ -1655,34 +2479,13 @@ impl CheckpointService {
         coord_session: &CoordinatorSession,
         now_ms: u64,
     ) -> Result<PinTickReport, CheckpointServiceError> {
-        if self.config.verify_bound_key_on_tick
-            && !ct_eq(
-                coord_session.instance_key().as_bytes(),
-                self.expected_instance_key.as_bytes(),
-            )
-        {
-            return Err(CheckpointServiceError::InstanceKeyMismatch);
-        }
-        let pin_report = self.pin_batcher.tick(coordinator, coord_session, now_ms);
-        for confirmed in &pin_report.confirmed {
-            PinBatcher::apply_confirmed_to_streamer(&mut self.streamer, confirmed)?;
-            self.metrics.pins_confirmed = self.metrics.pins_confirmed.saturating_add(1);
-        }
-        for _ in &pin_report.retried {
-            self.metrics.pins_retried = self.metrics.pins_retried.saturating_add(1);
-        }
-        for failed in &pin_report.failed {
-            self.metrics.pins_failed = self.metrics.pins_failed.saturating_add(1);
-            if let Some(state) = self.agents.get_mut(&failed.identity.agent_id) {
-                state.last_enqueued_seq = self
-                    .pin_batcher
-                    .lineage_head(state.lineage_id)
-                    .map(|(_, seq)| seq);
-            }
-        }
-        ctx.record_checkpoint_tick();
-        self.metrics.ticks = self.metrics.ticks.saturating_add(1);
-        Ok(pin_report)
+        self.check_tick_key_binding(coord_session)?;
+        let mut dummy = CheckpointTickReport {
+            tick_ms: now_ms,
+            ..CheckpointTickReport::default()
+        };
+        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut dummy);
+        Ok(dummy.pin_report.expect("pin phase always populates report"))
     }
 
     /// Helper wrapping `P0FrameEventInjector` to flush queued `SnapRelease`s
@@ -1700,6 +2503,51 @@ impl CheckpointService {
     }
 }
 
+impl BlockHarvester<TenantDekTable> {
+    /// Runs one multi-agent block harvester sweep followed by a checkpoint
+    /// service tick sharing this harvester's exact [`VolumeCrypto<TenantDekTable>`]
+    /// and real bounce-I/O read path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn harvest_sweep_with_checkpoints<F, A, CloneArena, Drive, E>(
+        &mut self,
+        ctx: &mut WorkerContext,
+        frame: &mut F,
+        backends: &mut [crate::blk_backend::BlkBackend],
+        service: &mut CheckpointService,
+        clone_arena: CloneArena,
+        drive_bounce: Drive,
+        max_read_polls: usize,
+        store: &mut dyn ObjectStore,
+        coordinator: &mut dyn Coordinator,
+        coord_session: &CoordinatorSession,
+        rng: &mut E,
+        now_ms: u64,
+    ) -> Result<(SweepReport, CheckpointTickReport), CheckpointServiceError>
+    where
+        F: P0Frame,
+        A: UntypedSliceOps,
+        CloneArena: Fn(&F, u16) -> Option<A>,
+        Drive: FnMut(&mut F),
+        E: EntropySource + ?Sized,
+    {
+        let sweep_report = self.harvest_sweep(ctx, frame, backends)?;
+        let ckpt_report = service.worker_tick_with_harvester(
+            ctx,
+            frame,
+            self,
+            clone_arena,
+            drive_bounce,
+            max_read_polls,
+            store,
+            coordinator,
+            coord_session,
+            rng,
+            now_ms,
+        )?;
+        Ok((sweep_report, ckpt_report))
+    }
+}
+
 /// Adapter implementing [`WorkerTickHook`] so Partition 0 worker loops can
 /// drive [`CheckpointService::worker_tick`] via [`WorkerContext::run_tick_hook`].
 pub struct CheckpointServiceHook<'a, F, R, Open, E>
@@ -1713,6 +2561,8 @@ where
     pub service: &'a mut CheckpointService,
     /// Partition 0 frame providing arena access, doorbell injection, and ack notices.
     pub frame: &'a mut F,
+    /// Shared `VolumeCrypto<TenantDekTable>` (same instance used by `BlockHarvester`).
+    pub crypto: &'a mut VolumeCrypto<TenantDekTable>,
     /// Backing encrypted block reader opener for each agent.
     pub open_backing: Open,
     /// Object store receiving packfiles, indices, and manifests.
@@ -1738,6 +2588,7 @@ where
         let res = self.service.worker_tick(
             ctx,
             self.frame,
+            self.crypto,
             &mut self.open_backing,
             self.store,
             self.coordinator,

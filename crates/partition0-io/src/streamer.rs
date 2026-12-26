@@ -1104,6 +1104,17 @@ impl CheckpointStreamer {
         Ok(())
     }
 
+    /// Clears an agent's fast-path [`BaseRecord`] without bumping `base_gen`,
+    /// so already-published pins queued in `PinBatcher` can still confirm while
+    /// the next checkpoint immediately falls back to [`SendMode::Full`].
+    pub fn clear_base_keep_gen(&mut self, agent_id: AgentId) -> Result<(), StreamerError> {
+        let state = self.agent_mut(agent_id)?;
+        state.base_state.clear_on_rollback();
+        state.base_root_bp = None;
+        state.base_invalidated_by_restart = false;
+        Ok(())
+    }
+
     /// Clears an agent's fast-path [`BaseRecord`] and switches its active lineage.
     pub fn clear_base_on_branch_switch(
         &mut self,
@@ -1234,6 +1245,103 @@ impl CheckpointStreamer {
             arena
                 .store_u32_release(SNAP_CTRL_G2P_RING.offset + RING_HEADER_TAIL_OFFSET, tail)
                 .map_err(StreamerError::Arena)?;
+        }
+        Ok(events)
+    }
+
+    /// FIFO variant of [`Self::poll_g2p_ring`] that also enqueues and flushes
+    /// `SnapRelease(Error, hold_id)` for any rejected `SnapAckStatus::Committed`
+    /// slot whose `hold_id` is not already active in flight or revoked, so a
+    /// stale/invalid committed ack never leaks its send hold.
+    pub fn poll_g2p_ring_releasing_rejected<I: EventInjector>(
+        &mut self,
+        agent_id: AgentId,
+        arena: &impl UntypedSliceOps,
+        injector: &mut I,
+    ) -> Result<Vec<G2pEvent>, StreamerError> {
+        let head = arena
+            .load_u32_acquire(SNAP_CTRL_G2P_RING.offset + RING_HEADER_HEAD_OFFSET)
+            .map_err(StreamerError::Arena)?;
+        let initial_tail = self.agent(agent_id)?.g2p_tail;
+        let used = head.wrapping_sub(initial_tail);
+        if used > SNAP_CTRL_G2P_SLOTS as u32 {
+            return Err(StreamerError::RingCorrupt);
+        }
+
+        let mut tail = initial_tail;
+        let mut events = Vec::new();
+        let mut need_flush = false;
+        while tail != head {
+            let slot_off = snap_ctrl_g2p_slot_offset(tail);
+            if !SNAP_CTRL_G2P_DATA.contains_range(slot_off, SNAP_CTRL_G2P_SLOT_SIZE) {
+                return Err(StreamerError::RingCorrupt);
+            }
+            let decoded =
+                copy_then_validate::<SNAP_CTRL_G2P_SLOT_SIZE, _, _>(arena, slot_off, |raw| {
+                    decode_g2p_slot(raw)
+                });
+            tail = tail.wrapping_add(1);
+
+            match decoded {
+                Ok(G2pRecord::Ack(ack)) => match self.validate_and_accept_ack(agent_id, ack) {
+                    Ok(valid) => events.push(G2pEvent::Ack(valid)),
+                    Err(err) => {
+                        if ack.status == SnapAckStatus::Committed && ack.hold_id != 0 {
+                            let should_release = {
+                                let state = self.agent(agent_id)?;
+                                let is_active =
+                                    state.in_flight.is_some_and(|f| f.hold_id == ack.hold_id);
+                                let is_revoked = state.revoked_holds_set.contains(&ack.hold_id);
+                                let is_last_accepted =
+                                    state.last_acked_hold_id == Some(ack.hold_id);
+                                !is_active && !is_revoked && !is_last_accepted
+                            };
+                            if should_release {
+                                if let Ok(state) = self.agent_mut(agent_id) {
+                                    if state
+                                        .enqueue_release(SnapRelease {
+                                            outcome: SnapReleaseOutcome::Error,
+                                            hold_id: ack.hold_id,
+                                        })
+                                        .is_ok()
+                                    {
+                                        self.metrics.releases_enqueued =
+                                            self.metrics.releases_enqueued.saturating_add(1);
+                                        need_flush = true;
+                                    }
+                                }
+                            }
+                        }
+                        events.push(G2pEvent::RejectedSlot(err));
+                    }
+                },
+                Ok(G2pRecord::Revoke(revoke)) => match self.apply_snap_revoke(agent_id, revoke) {
+                    Ok((rev, aborted)) => {
+                        need_flush = true;
+                        events.push(G2pEvent::Revoke {
+                            hold_id: rev.hold_id,
+                            reason: rev.reason,
+                            aborted_in_flight: aborted,
+                        });
+                    }
+                    Err(err) => events.push(G2pEvent::RejectedSlot(err)),
+                },
+                Err(err) => {
+                    self.metrics.acks_rejected = self.metrics.acks_rejected.saturating_add(1);
+                    events.push(G2pEvent::RejectedSlot(StreamerError::CopyValidate(err)));
+                }
+            }
+        }
+
+        if tail != initial_tail {
+            let state = self.agent_mut(agent_id)?;
+            state.g2p_tail = tail;
+            arena
+                .store_u32_release(SNAP_CTRL_G2P_RING.offset + RING_HEADER_TAIL_OFFSET, tail)
+                .map_err(StreamerError::Arena)?;
+        }
+        if need_flush {
+            let _ = self.flush_pending_releases(agent_id, arena, injector);
         }
         Ok(events)
     }

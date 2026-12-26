@@ -48,8 +48,11 @@ pub use blk_backend::{
 pub use checkpoint_service::{
     attested_instance_key, verify_coordinator_session_binding, CheckpointService,
     CheckpointServiceConfig, CheckpointServiceError, CheckpointServiceHook,
-    CheckpointServiceMetrics, CheckpointTickReport, EncryptedVolumeReader, ServiceAgentConfig,
-    DEFAULT_MAX_ACK_NOTICES_PER_TICK,
+    CheckpointServiceMetrics, CheckpointTickReport, EncryptedVolumeReader, HarvesterVolumeReader,
+    ServiceAgentConfig, DEFAULT_HARVESTER_READ_MAX_POLLS, DEFAULT_MAX_ACK_NOTICES_PER_TICK,
+    DEFAULT_MAX_PUBLISHES_PER_TICK, DEFAULT_MAX_PUBLISH_RETRIES,
+    DEFAULT_MAX_TRACKED_PUBLISHER_KEYS, DEFAULT_PUBLISH_INITIAL_BACKOFF_MS,
+    DEFAULT_PUBLISH_MAX_BACKOFF_MS,
 };
 pub use console_drain::{
     read_agent_exit_status, ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer,
