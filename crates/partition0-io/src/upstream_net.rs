@@ -34,9 +34,9 @@ use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus};
 
 use crate::net_backend::{
-    rfc1624_update_u16, validate_and_clamp_packet, NetDirection, NetDropReason, VirtioNetHdr,
-    IPV4_FRAG_MASK, IPV4_MIN_HDR_LEN, IP_PROTO_TCP, NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET,
-    TCP_FLAG_SYN, TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN, TCP_OPT_NOP,
+    rfc1624_update_u16, NetDirection, NetDropReason, VirtioNetHdr, IPV4_FRAG_MASK,
+    IPV4_MIN_HDR_LEN, IP_PROTO_TCP, NET_MAX_PACKET_SIZE, TCP_CSUM_OFFSET, TCP_FLAG_SYN,
+    TCP_MIN_HDR_LEN, TCP_OPT_EOL, TCP_OPT_MSS, TCP_OPT_MSS_LEN, TCP_OPT_NOP,
     VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_KNOWN_MASK, VIRTIO_NET_HDR_F_NEEDS_CSUM,
     VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
@@ -297,6 +297,8 @@ pub struct UpstreamNetConfig {
     pub device_id: u16,
     /// Virtio feature bitmask offered by the upstream device.
     pub offered_features: u64,
+    /// External path L3 MTU cap enforced on non-GSO and segmented frames.
+    pub ext_mtu: u16,
     /// External path TCP MSS cap used for validation and MSS clamping.
     pub ext_mss: u16,
     /// Default source MAC address prepended on Tx.
@@ -310,7 +312,8 @@ pub struct UpstreamNetConfig {
 }
 
 impl UpstreamNetConfig {
-    /// Constructs a config using default batch/queue limits.
+    /// Constructs a config using default `ext_mtu = ext_mss + 40` and default
+    /// batch/queue limits.
     pub const fn new(
         device_id: u16,
         offered_features: u64,
@@ -321,6 +324,7 @@ impl UpstreamNetConfig {
         Self {
             device_id,
             offered_features,
+            ext_mtu: ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
             ext_mss,
             src_mac,
             dst_mac,
@@ -329,10 +333,27 @@ impl UpstreamNetConfig {
         }
     }
 
+    /// Overrides `ext_mtu` independently from `ext_mss` (must satisfy
+    /// `ext_mtu >= MIN_EXT_MTU` (`576`) and `ext_mtu >= ext_mss + 40`).
+    pub const fn with_ext_mtu(mut self, ext_mtu: u16) -> Self {
+        self.ext_mtu = ext_mtu;
+        self
+    }
+
     /// Validates configuration invariants.
     pub const fn validate(&self) -> Result<(), UpstreamNetError> {
         if self.ext_mss == 0 {
             return Err(UpstreamNetError::InvalidConfig("ext_mss must be nonzero"));
+        }
+        if self.ext_mtu < hv_abi::MIN_EXT_MTU
+            || self.ext_mtu
+                < self
+                    .ext_mss
+                    .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+        {
+            return Err(UpstreamNetError::InvalidConfig(
+                "ext_mtu must be at least max(576, ext_mss + 40)",
+            ));
         }
         if self.max_batch_descs == 0 {
             return Err(UpstreamNetError::InvalidConfig(
@@ -1037,15 +1058,34 @@ pub const fn lower_rx_hdr_offsets(hdr: VirtioNetHdr) -> Result<VirtioNetHdr, Ups
     })
 }
 
-/// Validates a Hop 1 IPv6 packet (fixed 40-byte base header) and clamps TCP
-/// MSS on `SYN` / `SYN-ACK` in `dir`, mirroring `IO10`'s IPv4 validator.
+/// Validates a Hop 1 IPv6 packet (fixed 40-byte base header) using the default
+/// path MTU `ext_mss + 40` and clamps TCP MSS on `SYN` / `SYN-ACK` in `dir`.
 pub fn validate_and_clamp_ipv6_packet(
     dir: NetDirection,
     ext_mss: u16,
     hdr: VirtioNetHdr,
     payload: &mut [u8],
 ) -> Result<ValidatedIpv6Frame, NetDropReason> {
-    if ext_mss == 0 {
+    validate_and_clamp_ipv6_packet_with_mtu(
+        dir,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+        hdr,
+        payload,
+    )
+}
+
+/// Validates a Hop 1 IPv6 packet (fixed 40-byte base header) against an explicit
+/// external path `ext_mtu` and TCP `ext_mss`, clamping TCP MSS on `SYN` / `SYN-ACK`.
+pub fn validate_and_clamp_ipv6_packet_with_mtu(
+    dir: NetDirection,
+    ext_mtu: u16,
+    ext_mss: u16,
+    hdr: VirtioNetHdr,
+    payload: &mut [u8],
+) -> Result<ValidatedIpv6Frame, NetDropReason> {
+    if ext_mss == 0 || ext_mtu < ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+    {
         return Err(NetDropReason::InvalidGsoSize);
     }
     if payload.len() > NET_MAX_PACKET_SIZE {
@@ -1089,6 +1129,7 @@ pub fn validate_and_clamp_ipv6_packet(
     }
 
     let next_hdr = payload[6];
+    let ext_mtu_usize = usize::from(ext_mtu);
 
     let tcp_hdr_len = match hdr.gso_type {
         VIRTIO_NET_HDR_GSO_TCPV6 => {
@@ -1108,7 +1149,10 @@ pub fn validate_and_clamp_ipv6_packet(
             if usize::from(hdr.hdr_len) != expected_hdr_len {
                 return Err(NetDropReason::BadHeaderLength);
             }
-            if hdr.gso_size == 0 || hdr.gso_size > ext_mss {
+            if hdr.gso_size == 0
+                || hdr.gso_size > ext_mss
+                || expected_hdr_len.saturating_add(usize::from(hdr.gso_size)) > ext_mtu_usize
+            {
                 return Err(NetDropReason::InvalidGsoSize);
             }
             if dir == NetDirection::Tx || needs_csum {
@@ -1119,6 +1163,9 @@ pub fn validate_and_clamp_ipv6_packet(
         VIRTIO_NET_HDR_GSO_NONE => {
             if hdr.gso_size != 0 {
                 return Err(NetDropReason::InvalidGsoSize);
+            }
+            if payload.len() > ext_mtu_usize {
+                return Err(NetDropReason::FrameTooLarge);
             }
             let parsed_tcp_len = if next_hdr == IP_PROTO_TCP {
                 let tcp_len = parse_tcp_hdr_len(payload, IPV6_HDR_LEN)?;
@@ -1174,8 +1221,14 @@ pub fn validate_and_clamp_ipv6_packet(
         _ => return Err(NetDropReason::InvalidGsoType),
     };
 
+    let ipv6_mss_cap = ext_mss.min(ext_mtu.saturating_sub((IPV6_HDR_LEN + TCP_MIN_HDR_LEN) as u16));
     let (mss_clamped, old_mss, new_mss) = if let Some(tcp_len) = tcp_hdr_len {
-        clamp_tcp_mss_in_place(&mut payload[IPV6_HDR_LEN..], tcp_len, ext_mss, needs_csum)?
+        clamp_tcp_mss_in_place(
+            &mut payload[IPV6_HDR_LEN..],
+            tcp_len,
+            ipv6_mss_cap,
+            needs_csum,
+        )?
     } else {
         (false, None, None)
     };
@@ -1375,6 +1428,28 @@ pub fn prepare_tx_frames(
     hdr: VirtioNetHdr,
     l3_payload: &[u8],
 ) -> Result<PreparedTx, UpstreamNetError> {
+    prepare_tx_frames_with_mtu(
+        negotiated_features,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+        eth_dst,
+        eth_src,
+        hdr,
+        l3_payload,
+    )
+}
+
+/// Explicit-`ext_mtu` variant of [`prepare_tx_frames`] enforcing `ext_mtu`
+/// independently from `ext_mss` (e.g., `ext_mtu = 1500, ext_mss = 1400`).
+pub fn prepare_tx_frames_with_mtu(
+    negotiated_features: u64,
+    ext_mtu: u16,
+    ext_mss: u16,
+    eth_dst: [u8; ETH_ADDR_LEN],
+    eth_src: [u8; ETH_ADDR_LEN],
+    hdr: VirtioNetHdr,
+    l3_payload: &[u8],
+) -> Result<PreparedTx, UpstreamNetError> {
     if l3_payload.is_empty() {
         return Err(UpstreamNetError::InvalidPacket(
             NetDropReason::TruncatedHeader,
@@ -1393,11 +1468,23 @@ pub fn prepare_tx_frames(
     let version = l3_buf[0] >> 4;
     let ethertype = match version {
         4 => {
-            validate_and_clamp_packet(NetDirection::Tx, ext_mss, hdr, &mut l3_buf)?;
+            crate::net_backend::validate_and_clamp_packet_with_mtu(
+                NetDirection::Tx,
+                ext_mtu,
+                ext_mss,
+                hdr,
+                &mut l3_buf,
+            )?;
             ETH_TYPE_IPV4
         }
         6 => {
-            validate_and_clamp_ipv6_packet(NetDirection::Tx, ext_mss, hdr, &mut l3_buf)?;
+            validate_and_clamp_ipv6_packet_with_mtu(
+                NetDirection::Tx,
+                ext_mtu,
+                ext_mss,
+                hdr,
+                &mut l3_buf,
+            )?;
             ETH_TYPE_IPV6
         }
         other => return Err(UpstreamNetError::UnsupportedIpVersion(other)),
@@ -1752,6 +1839,19 @@ pub fn decode_rx_frame(
     raw_frame: &[u8],
     ext_mss: u16,
 ) -> Result<DecodedRxPacket, UpstreamNetError> {
+    decode_rx_frame_with_mtu(
+        raw_frame,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+    )
+}
+
+/// Explicit-`ext_mtu` variant of [`decode_rx_frame`].
+pub fn decode_rx_frame_with_mtu(
+    raw_frame: &[u8],
+    ext_mtu: u16,
+    ext_mss: u16,
+) -> Result<DecodedRxPacket, UpstreamNetError> {
     if raw_frame.len() < MIN_UPSTREAM_NET_FRAME_LEN {
         return Err(UpstreamNetError::TruncatedFrame {
             len: raw_frame.len(),
@@ -1759,7 +1859,8 @@ pub fn decode_rx_frame(
     }
     let l3_len = raw_frame.len() - MIN_UPSTREAM_NET_FRAME_LEN;
     let mut l3_payload = alloc::vec![0u8; l3_len];
-    let (hdr, eth, _) = decode_rx_frame_into(raw_frame, ext_mss, &mut l3_payload)?;
+    let (hdr, eth, _) =
+        decode_rx_frame_into_with_mtu(raw_frame, ext_mtu, ext_mss, &mut l3_payload)?;
     Ok(DecodedRxPacket {
         hdr,
         eth,
@@ -1771,6 +1872,21 @@ pub fn decode_rx_frame(
 /// L3 packet into `out_l3` and returning `(hop1_hdr, eth_hdr, l3_len)`.
 pub fn decode_rx_frame_into(
     raw_frame: &[u8],
+    ext_mss: u16,
+    out_l3: &mut [u8],
+) -> Result<(VirtioNetHdr, EthernetHdr, usize), UpstreamNetError> {
+    decode_rx_frame_into_with_mtu(
+        raw_frame,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+        out_l3,
+    )
+}
+
+/// Explicit-`ext_mtu` zero-allocation variant of [`decode_rx_frame_into`].
+pub fn decode_rx_frame_into_with_mtu(
+    raw_frame: &[u8],
+    ext_mtu: u16,
     ext_mss: u16,
     out_l3: &mut [u8],
 ) -> Result<(VirtioNetHdr, EthernetHdr, usize), UpstreamNetError> {
@@ -1810,10 +1926,22 @@ pub fn decode_rx_frame_into(
 
     match eth.ethertype {
         ETH_TYPE_IPV4 => {
-            validate_and_clamp_packet(NetDirection::Rx, ext_mss, hop1_hdr, l3_dst)?;
+            crate::net_backend::validate_and_clamp_packet_with_mtu(
+                NetDirection::Rx,
+                ext_mtu,
+                ext_mss,
+                hop1_hdr,
+                l3_dst,
+            )?;
         }
         ETH_TYPE_IPV6 => {
-            validate_and_clamp_ipv6_packet(NetDirection::Rx, ext_mss, hop1_hdr, l3_dst)?;
+            validate_and_clamp_ipv6_packet_with_mtu(
+                NetDirection::Rx,
+                ext_mtu,
+                ext_mss,
+                hop1_hdr,
+                l3_dst,
+            )?;
         }
         other => return Err(UpstreamNetError::UnsupportedEtherType(other)),
     }
@@ -2162,8 +2290,9 @@ impl UpstreamNetDriver {
         hdr: VirtioNetHdr,
         l3_payload: &[u8],
     ) -> Result<PreparedTx, UpstreamNetError> {
-        prepare_tx_frames(
+        prepare_tx_frames_with_mtu(
             self.negotiated_features,
+            self.config.ext_mtu,
             self.config.ext_mss,
             self.config.dst_mac,
             self.config.src_mac,
@@ -2243,8 +2372,9 @@ impl UpstreamNetDriver {
             return Err(err);
         }
 
-        let prepared = match prepare_tx_frames(
+        let prepared = match prepare_tx_frames_with_mtu(
             self.negotiated_features,
+            self.config.ext_mtu,
             self.config.ext_mss,
             eth_dst,
             eth_src,
@@ -2554,7 +2684,8 @@ impl UpstreamNetDriver {
                 self.stats.rx_dropped = self.stats.rx_dropped.saturating_add(1);
                 UpstreamNetError::Frame(err)
             })?;
-        match decode_rx_frame_into(&raw, self.config.ext_mss, out_l3) {
+        match decode_rx_frame_into_with_mtu(&raw, self.config.ext_mtu, self.config.ext_mss, out_l3)
+        {
             Ok(decoded) => {
                 self.stats.rx_packets_out = self.stats.rx_packets_out.saturating_add(1);
                 Ok(decoded)
@@ -3589,7 +3720,8 @@ mod tests {
             decoded.l3_payload[IPV6_HDR_LEN + 22],
             decoded.l3_payload[IPV6_HDR_LEN + 23],
         ]);
-        assert_eq!(clamped_mss, EXT_MSS);
+        // IPv6 headers are 60 B (40 B IPv6 + 20 B TCP), so MSS clamps to ext_mtu - 60 == 1440.
+        assert_eq!(clamped_mss, EXT_MSS - 20);
         verify_ipv6_tcp_csum(
             &decoded.l3_payload[..IPV6_HDR_LEN],
             &decoded.l3_payload[IPV6_HDR_LEN..],

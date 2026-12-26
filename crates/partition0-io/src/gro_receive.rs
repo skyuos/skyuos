@@ -47,7 +47,7 @@ use crate::net_backend::{
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
 use crate::upstream_net::{
-    decode_rx_frame, ipv4_header_checksum, pseudo_header_sum_ipv4, tcp_checksum_ipv4,
+    decode_rx_frame_with_mtu, ipv4_header_checksum, pseudo_header_sum_ipv4, tcp_checksum_ipv4,
     update_ipv4_header_checksum, UpstreamNetError, TCP_FLAG_PSH,
 };
 
@@ -113,6 +113,9 @@ pub struct GroConfig {
     /// (`>= 1`), ensuring trickled traffic is bounded even if inter-packet gaps
     /// stay below `idle_timeout_ns`.
     pub max_age_ns: u64,
+    /// External path L3 MTU cap enforced when decoding upstream Ethernet frames
+    /// (`>= MIN_EXT_MTU` and `>= ext_mss + 40`; defaults to `ext_mss + 40`).
+    pub ext_mtu: u16,
     /// External path TCP MSS cap; segments with payload exceeding `ext_mss`
     /// bypass coalescing so emitted `gso_size` always satisfies `IO10`
     /// (`0 < gso_size <= ext_mss`).
@@ -120,7 +123,8 @@ pub struct GroConfig {
 }
 
 impl GroConfig {
-    /// Constructs a configuration using repository defaults for the given `ext_mss`.
+    /// Constructs a configuration using repository defaults for the given `ext_mss`
+    /// (`ext_mtu` defaults to `ext_mss + 40`).
     pub const fn new(ext_mss: u16) -> Self {
         Self {
             max_flows: DEFAULT_GRO_MAX_FLOWS,
@@ -129,8 +133,16 @@ impl GroConfig {
             max_segments: DEFAULT_GRO_MAX_SEGMENTS,
             idle_timeout_ns: DEFAULT_GRO_IDLE_TIMEOUT_NS,
             max_age_ns: DEFAULT_GRO_MAX_AGE_NS,
+            ext_mtu: ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
             ext_mss,
         }
+    }
+
+    /// Overrides `ext_mtu` independently from `ext_mss` (must satisfy
+    /// `ext_mtu >= MIN_EXT_MTU` and `ext_mtu >= ext_mss + 40`).
+    pub const fn with_ext_mtu(mut self, ext_mtu: u16) -> Self {
+        self.ext_mtu = ext_mtu;
+        self
     }
 
     /// Validates all configuration invariants.
@@ -158,6 +170,14 @@ impl GroConfig {
         if self.ext_mss == 0 {
             return Err(GroError::InvalidExtMss);
         }
+        if self.ext_mtu < hv_abi::MIN_EXT_MTU
+            || self.ext_mtu
+                < self
+                    .ext_mss
+                    .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+        {
+            return Err(GroError::InvalidExtMtu);
+        }
         Ok(())
     }
 }
@@ -179,6 +199,8 @@ pub enum GroError {
     InvalidMaxAge,
     /// `ext_mss` was `0`.
     InvalidExtMss,
+    /// `ext_mtu` was below `MIN_EXT_MTU` (`576`) or smaller than `ext_mss + 40`.
+    InvalidExtMtu,
 }
 
 impl fmt::Display for GroError {
@@ -193,6 +215,7 @@ impl fmt::Display for GroError {
             Self::InvalidIdleTimeout => "GRO idle_timeout_ns must be at least 1",
             Self::InvalidMaxAge => "GRO max_age_ns must be at least 1",
             Self::InvalidExtMss => "GRO ext_mss must be at least 1",
+            Self::InvalidExtMtu => "GRO ext_mtu must be at least max(576, ext_mss + 40)",
         };
         f.write_str(msg)
     }
@@ -720,15 +743,17 @@ impl GroTable {
     }
 
     /// Decodes a Hop 2 upstream Ethernet Rx frame (`[12-byte virtio_net_hdr][14-byte Eth][L3...]`)
-    /// using `IO11`'s [`decode_rx_frame`] (stripping `ETH_HDR_LEN`, lowering offsets by 14,
-    /// validating and clamping MSS) and feeds the resulting Hop 1 L3 packet into [`Self::ingest`].
+    /// using `IO11`'s [`decode_rx_frame_with_mtu`] (stripping `ETH_HDR_LEN`, lowering offsets by
+    /// 14, validating against `config.ext_mtu`/`config.ext_mss`, and clamping MSS) and feeds the
+    /// resulting Hop 1 L3 packet into [`Self::ingest`].
     pub fn ingest_upstream_eth_frame(
         &mut self,
         agent_id: u16,
         raw_eth_frame: &[u8],
         now_ns: u64,
     ) -> Result<Vec<GroPacket>, UpstreamNetError> {
-        let decoded = decode_rx_frame(raw_eth_frame, self.config.ext_mss)?;
+        let decoded =
+            decode_rx_frame_with_mtu(raw_eth_frame, self.config.ext_mtu, self.config.ext_mss)?;
         Ok(self.ingest(agent_id, decoded.hdr, &decoded.l3_payload, now_ns))
     }
 
