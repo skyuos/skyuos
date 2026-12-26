@@ -105,7 +105,28 @@ Shared implementation notes for Milestone M6 (*Confidential VMs*). Each task own
 
 ## KM04
 
-_Pending._
+- Branch: `gemini/KM04-kms-transport`
+- Status: **Library-only / mock server & test evidence verifier** (no Partition 0 runtime loop invokes `KmsTransportClient` until `IT07`/`IT08` bring up real hardware SEV-SNP/TDX attestation; zero `Cargo.toml`/`Cargo.lock`/`runtime.rs`/`docs/skyuos-m5-notes.md` edits).
+- Scope (`#![no_std]` + `extern crate alloc`, `#![forbid(unsafe_code)]`, zero `unsafe`, `Send + Sync`):
+  - `crates/partition0-io/src/kms_transport.rs` (re-exported from `crates/partition0-io/src/lib.rs`, matching `CK13`'s `P0NetEndpoint` framing and fail-closed lifecycle):
+    - **Bounded binary wire framing (`"P0KM"`, version `1`, 20-byte LE header):** `magic(4) || version(1) || opcode(1) || flags(2) || request_id(8) || payload_len(4)` with `flags == 0`, strictly monotonic non-zero `request_id`, `payload_len <= 64 KiB` (`MAX_KMS_FRAME_PAYLOAD_LEN = 65_536`), bounded list/string lengths (`MAX_KMS_LIST_LEN = 256`, `MAX_KMS_ID_LEN = 256`), valid UTF-8/bool/`Option`/`AttestationProtocolTag`/`KmsServerErrorCode` checks, and zero trailing bytes (both inside and outside declared `payload_len`). Opcodes: `GetNonce` (`0x01`) / `NonceIssued` (`0x81`), `ReleaseDeks` (`0x02`) / `DeksReleased` (`0x82`), and structured `Error` (`0x83`).
+    - **Streaming zeroizing `KmsFrameDecoder`:** validates the 20-byte header as soon as it arrives (rejecting oversized payloads before buffering/allocating) and zeroizes consumed/cleared bytes and on `Drop`.
+    - **Mock/test server dispatcher (`KmsConnState` + `KmsServerDispatcher`):** bridges `"P0KM"` frames to `MockKms::release_deks_hpke` over `UnbufferedServerConnection`, deriving `server_tls_exporter` directly from the live TLS 1.3 session (`derive_kms_server_exporter_from_slot`, RFC 8446 §7.5, `"EXPORTER-skyuos-kms-v1"` / `"skyuos/p0-kms/v1"`, zeroizing the master exporter secret copy). Enforces per-connection challenge nonce binding (preventing cross-connection nonce theft without burning the victim's nonce), per-connection `GetNonce` rate limiting (`DEFAULT_MAX_KMS_NONCES_PER_CONN = 4`), strictly monotonic `request_id`, same-connection replay detection (`ReplayedNonce`), expiry checking (`ExpiredNonce`), and fail-closed teardown on every error.
+    - **Client transport (`KmsTransportClient<T: P0NetTransport, C: KmsClock>`):** runs over `IO14`'s `P0NetEndpoint` (`WebPkiServerVerifier`, session resumption disabled), extracts `tls_exporter` from the **live** TLS 1.3 session via `KmsClient::start_session_from_endpoint`, zeroes the transient `AttestationReq::tls_exporter` copy immediately after `evidence_provider.attest(...)` returns, drives `GetNonce` -> `build_release_request` -> `ReleaseDeks` -> atomic `unwrap_into_table` / `rotate_into_table` into `TenantDekTable`, enforces real-clock deadlines (`<= 10 ms` `wait_ns` cap via `MAX_KMS_WAIT_SLICE_NS`), rejects pre-buffered/premature/trailing-byte/mismatched-ID/unexpected-opcode/oversized frames, and tears down/zeroizes the TLS session on every exit path and on `Drop`.
+  - `crates/partition0-io/tests/km04_kms_transport.rs` (`#![forbid(unsafe_code)]`, 8 end-to-end integration tests over live `P0NetEndpoint` TLS 1.3 <-> L2 Ethernet loopback <-> `UnbufferedServerConnection` <-> `KmsServerDispatcher` <-> `MockKms`):
+    - Live TLS 1.3 DEK release, rotation, rollback rejection, secret redaction, and `VolumeCrypto<TenantDekTable>` encrypt/decrypt roundtrip (confirming distinct per-session exporters matching the server byte-for-byte).
+    - Live exporter mismatch / MITM (`OverrideServerExporter` and mismatched evidence exporter).
+    - Stolen cross-connection nonce (without burning victim's nonce), same-connection replayed nonce, and expired nonce rejection.
+    - `P0CoordV1` cross-protocol evidence replay (`WrongDomainTag`).
+    - Missing, partial, tampered-signature, and wrong-key placement grants (zero DEKs installed atomically).
+    - Malformed, oversized header, trailing byte, garbage/bad-magic, pre-buffered unsolicited plaintext, mismatched `request_id`, unexpected opcode, and truncated-reply-plus-close frames failing closed.
+    - Real-clock timeout verifying `wait_ns` slice capping (`0 < max_wait_seen <= 10 ms`).
+    - `KmsFrameDecoder` clear/zeroize and zero-nonce rejection hygiene.
+- Security boundaries & honest scope:
+  - **Mock server & test evidence verifier only:** `KmsServerDispatcher` wraps `MockKms` and verifies test Ed25519 evidence signatures (`TestEvidenceVerifier`), not hardware SEV-SNP/TDX quote chains (`IT07`/`IT08`).
+  - **WebPKI-only server auth:** the KMS endpoint is authenticated by TLS 1.3 WebPKI certificates only (Ed25519 / ECDSA-P256-SHA256 in `IO14`).
+  - **Trusted timestamp floor:** security-sensitive callers must supply a trusted build/image or persisted/attested floor via `P0NetConfig::with_min_unix_secs`.
+  - **Backend split reference:** `hpke.rs` / `identity.rs` follow the existing `KM03` target backend split tracked in `KM05-bare-metal-crypto-parity`.
 
 ## IT07
 

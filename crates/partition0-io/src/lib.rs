@@ -17,6 +17,7 @@ pub mod harvester;
 pub mod hpke;
 pub mod identity;
 pub mod kms_client;
+pub mod kms_transport;
 pub mod l3_forwarder;
 pub mod mock_kms;
 pub mod net_backend;
@@ -108,6 +109,16 @@ pub use identity::{
 pub use kms_client::{
     KmsClient, KmsClientError, KmsSession, TenantDekTable, KMS_TLS_EXPORTER_CONTEXT,
     KMS_TLS_EXPORTER_LABEL,
+};
+pub use kms_transport::{
+    decode_kms_request_frame, decode_kms_response_frame, derive_kms_server_exporter_from_slot,
+    encode_kms_request_frame, encode_kms_response_frame, KmsClock, KmsConnState,
+    KmsDispatchOutcome, KmsEvidenceProvider, KmsFrameDecoder, KmsRpcRequest, KmsRpcResponse,
+    KmsServerDispatcher, KmsServerErrorCode, KmsTransportClient, KmsTransportConfig,
+    KmsTransportError, KmsWireError, DEFAULT_KMS_MAX_POLL_STEPS, DEFAULT_KMS_NONCE_TTL_NS,
+    DEFAULT_KMS_POLL_STEP_NS, DEFAULT_KMS_RPC_TIMEOUT_NS, DEFAULT_MAX_KMS_NONCES_PER_CONN,
+    KMS_FRAME_HEADER_LEN, KMS_WIRE_MAGIC, KMS_WIRE_VERSION, MAX_KMS_FRAME_LEN,
+    MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN, MAX_KMS_LIST_LEN, MAX_KMS_WAIT_SLICE_NS,
 };
 pub use l3_forwarder::{
     build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
