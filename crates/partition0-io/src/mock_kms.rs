@@ -718,6 +718,12 @@ impl MockKms {
         Ok(())
     }
 
+    /// Returns the seeded `key_id` for `tenant_id` without exposing key material.
+    #[must_use]
+    pub fn tenant_key_id(&self, tenant_id: &str) -> Option<&str> {
+        self.tenant_deks.get(tenant_id).map(|s| s.key_id.as_str())
+    }
+
     /// Issues a unique challenge nonce expiring at `now_ns + ttl_ns`.
     pub fn issue_nonce<E: EntropySource + ?Sized>(
         &mut self,
