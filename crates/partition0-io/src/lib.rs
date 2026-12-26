@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod blk_backend;
+pub mod checkpoint_service;
 pub mod console_drain;
 pub mod coord_attest;
 pub mod coord_client;
@@ -43,6 +44,12 @@ pub use blk_backend::{
     VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_HDR_LEN, VIRTIO_BLK_SECTORS_PER_BLOCK, VIRTIO_BLK_SECTOR_SIZE,
     VIRTIO_BLK_STATUS_LEN, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
+pub use checkpoint_service::{
+    attested_instance_key, verify_coordinator_session_binding, CheckpointService,
+    CheckpointServiceConfig, CheckpointServiceError, CheckpointServiceHook,
+    CheckpointServiceMetrics, CheckpointTickReport, EncryptedVolumeReader, ServiceAgentConfig,
+    DEFAULT_MAX_ACK_NOTICES_PER_TICK,
 };
 pub use console_drain::{
     read_agent_exit_status, ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer,
@@ -201,7 +208,7 @@ pub use restore::{
 };
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
-    CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+    CopyValidateError, P0Frame, RuntimeError, WorkerContext, WorkerTickHook,
 };
 pub use s3_gcs_client::{
     base64_decode, base64_encode, crc32c_checksum, crc32c_update, format_amz_date, hex_encode,
