@@ -87,8 +87,7 @@ pub enum KmsClientError {
     /// Same `(tenant_id, key_id)` presented different DEK bytes than installed.
     DekKeyConflict,
     /// A different `key_id` was supplied to [`KmsSession::unwrap_into_table`]
-    /// without calling [`KmsSession::rotate_into_table`],
-    /// [`TenantDekTable::evict_tenant_dek`], or
+    /// without calling [`KmsSession::rotate_into_table`] or
     /// [`TenantDekTable::remove_tenant_dek`].
     DekRotationRequired,
     /// Attempted to install or rotate back to a `key_id` retired in memory
@@ -209,7 +208,9 @@ fn evicted_dek_digest(tenant_id: &str, key_id: &str, dek: &[u8; XTS_DEK_LEN]) ->
     hasher.update(&(key_id.len() as u32).to_le_bytes());
     hasher.update(key_id.as_bytes());
     hasher.update(dek);
-    *hasher.finalize().as_bytes()
+    let digest = *hasher.finalize().as_bytes();
+    hasher.zeroize();
+    digest
 }
 
 /// Zeroizing, `Debug`-redacted tenant DEK table implementing `IO07`'s
@@ -929,9 +930,17 @@ mod tests {
             VolumeCryptoError::KeyUnavailable { volume_id: 7 }
         );
 
+        assert_ne!(
+            evicted_dek_digest("tenant-a", "dek-v1", &secret),
+            evicted_dek_digest("tenant-b", "dek-v1", &secret)
+        );
+        assert!(table.evict_tenant_dek("tenant-a"));
+        assert!(!table.evicted_records.is_empty());
+
         table.halt_and_zeroize();
         assert!(table.is_halted());
         assert!(!table.has_live_keys());
+        assert!(table.evicted_records.is_empty());
         assert_eq!(table.key_id("tenant-a"), None);
         assert_eq!(
             table.get_volume_dek(7).unwrap_err(),

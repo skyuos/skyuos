@@ -33,7 +33,7 @@
 //! domain tag. `KM03` adds real RFC 9180 HPKE Base mode (`hpke.rs`): the host
 //! uses `aws-lc-rs` for HKDF-SHA256/AES-GCM (with `x25519-dalek` inside
 //! `HpkeRecipientHandle::diffie_hellman`), while `x86_64-unknown-none` runs
-//! pure-Rust RustCrypto (deviation pending owner sign-off; follow-up
+//! pure-Rust RustCrypto (owner-approved (2026-12-25); tracked in
 //! `KM05-bare-metal-crypto-parity`).
 
 use alloc::collections::BTreeMap;

@@ -638,7 +638,7 @@ flowchart TD
 | `KM02-mock-kms` | A mock KMS that performs every check in §8.1 step 4, including nonce freshness, exporter binding, proof of possession, and the placement grant, and releases DEKs under HPKE. | KM01 | M | M5 | §8.1 |
 | `KM03-kms-client-dek-table` | The KMS session under the boot identity, and DEK unwrap into the tenant DEK table, on `aws-lc-rs`. The table implements IO07's key-table trait, and a test checks that the volume codec encrypts under the released key. Meets the three §8.1 acceptance criteria against the mock over an in-memory TLS session. | KM02, IO07 | M | M5 | §7.1, §8.1 |
 | `KM04-kms-transport` | The KMS session over Partition 0's TLS endpoint, with the exporter value taken from the live session. | KM03, IO14 | S | M6 | §8.1 |
-| `KM05-bare-metal-crypto-parity` | Scalar blinding and bare-metal crypto backend parity for HPKE / `HpkeRecipientHandle` (migrating host handle X25519 off `x25519-dalek` and resolving the `x86_64-unknown-none` RustCrypto deviation from §4.3/§8). *(Follow-up pending owner sign-off.)* | KM03 | S | M6 | §4.3, §8, §8.1 |
+| `KM05-bare-metal-crypto-parity` | Scalar blinding and bare-metal crypto backend parity for HPKE / `HpkeRecipientHandle` (migrating host handle X25519 off `x25519-dalek` and resolving the `x86_64-unknown-none` RustCrypto deviation from §4.3/§8). *(Owner-approved (2026-12-25) backend split tracked here.)* | KM03 | S | M6 | §4.3, §8, §8.1 |
 
 ### 3.9 NET: Guest networking
 

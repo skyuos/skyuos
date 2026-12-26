@@ -1686,4 +1686,10 @@ fn evicted_dek_record_lifecycle_and_retirement() {
     let (mut s_v3, envs_v3) = fx.issue_and_release(p0, sid, &exporter, tenant);
     assert_eq!(s_v3.unwrap_into_table(&envs_v3, &mut table), Ok(1));
     assert_eq!(table.key_id("tenant-a"), Some("dek-a-v3"));
+
+    // Confirm halt_and_zeroize clears evicted_records.
+    assert!(table.evict_tenant_dek("tenant-a"));
+    assert!(format!("{table:?}").contains("evicted_count: 1"));
+    table.halt_and_zeroize();
+    assert!(format!("{table:?}").contains("evicted_count: 0"));
 }
