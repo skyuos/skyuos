@@ -175,9 +175,13 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
             assert_eq!(usize::from(hdr.hdr_len), info.ip_hdr_len + tcp_len);
             assert!(info.ip_hdr_len + tcp_len <= len);
 
-            // Check 2 (§7.1): 0 < gso_size <= ext_mss.
+            // Check 2 (§7.1): 0 < gso_size <= ext_mss and hdr_len + gso_size <= ext_mtu.
             assert!(hdr.gso_size > 0);
             assert!(hdr.gso_size <= ext_mss);
+            assert!(
+                info.ip_hdr_len + tcp_len + usize::from(hdr.gso_size)
+                    <= usize::from(ext_mss).saturating_add(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN)
+            );
 
             // Check 4 (§7.1): NEEDS_CSUM on TX; csum_start == IHL*4 && csum_offset == 16.
             if dir == NetDirection::Tx {
@@ -191,6 +195,10 @@ fn proof_validate_and_clamp_gso_tcpv4_invariants() {
         } else {
             // GSO_NONE invariants.
             assert_eq!(hdr.gso_size, 0);
+            assert!(
+                info.payload_len
+                    <= usize::from(ext_mss).saturating_add(IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN)
+            );
             if needs_csum {
                 assert!(!is_frag);
                 let end = usize::from(hdr.csum_start) + usize::from(hdr.csum_offset) + 2;

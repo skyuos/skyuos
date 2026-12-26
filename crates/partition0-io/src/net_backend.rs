@@ -274,6 +274,8 @@ pub struct NetBackendStats {
 pub enum NetBackendError {
     /// Configured `ext_mss` was `0`.
     InvalidExtMss,
+    /// Configured `ext_mtu` was smaller than `ext_mss + 40`.
+    InvalidExtMtu,
     /// Underlying [`DeviceSplitRing`] operation failed.
     Ring(DeviceRingError),
 }
@@ -282,6 +284,7 @@ impl fmt::Display for NetBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidExtMss => f.write_str("ext_mss must be non-zero"),
+            Self::InvalidExtMtu => f.write_str("ext_mtu must be at least max(576, ext_mss + 40)"),
             Self::Ring(err) => write!(f, "virtio-net ring error: {err}"),
         }
     }
@@ -291,7 +294,7 @@ impl core::error::Error for NetBackendError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Ring(err) => Some(err),
-            Self::InvalidExtMss => None,
+            Self::InvalidExtMss | Self::InvalidExtMtu => None,
         }
     }
 }
@@ -336,9 +339,27 @@ pub const fn rfc1624_update_u16(old_csum: u16, old_word: u16, new_word: u16) -> 
 }
 
 /// Validates a complete Hop 1 frame (`[12-byte virtio_net_hdr][IPv4 packet]`)
-/// in a private mutable buffer and clamps TCP MSS on SYN/SYN-ACK in `dir`.
+/// using the default external path MTU `ext_mss + 40` and clamps TCP MSS on
+/// SYN/SYN-ACK in `dir`.
 pub fn validate_and_clamp_frame(
     dir: NetDirection,
+    ext_mss: u16,
+    frame: &mut [u8],
+) -> Result<ValidatedNetFrame, NetDropReason> {
+    validate_and_clamp_frame_with_mtu(
+        dir,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+        frame,
+    )
+}
+
+/// Validates a complete Hop 1 frame (`[12-byte virtio_net_hdr][IPv4 packet]`)
+/// against an explicit external path `ext_mtu` and TCP `ext_mss`, clamping TCP
+/// MSS on SYN/SYN-ACK in `dir`.
+pub fn validate_and_clamp_frame_with_mtu(
+    dir: NetDirection,
+    ext_mtu: u16,
     ext_mss: u16,
     frame: &mut [u8],
 ) -> Result<ValidatedNetFrame, NetDropReason> {
@@ -349,18 +370,38 @@ pub fn validate_and_clamp_frame(
         .try_into()
         .map_err(|_| NetDropReason::FrameTooShort)?;
     let hdr = VirtioNetHdr::decode(&raw_hdr);
-    validate_and_clamp_packet(dir, ext_mss, hdr, &mut frame[VIRTIO_NET_HDR_LEN..])
+    validate_and_clamp_packet_with_mtu(dir, ext_mtu, ext_mss, hdr, &mut frame[VIRTIO_NET_HDR_LEN..])
 }
 
 /// Validates a decoded [`VirtioNetHdr`] and its private mutable IPv4 `payload`
-/// buffer according to design §7.1, and clamps TCP MSS on SYN/SYN-ACK in `dir`.
+/// buffer using the default external path MTU `ext_mss + 40`.
 pub fn validate_and_clamp_packet(
     dir: NetDirection,
     ext_mss: u16,
     hdr: VirtioNetHdr,
     payload: &mut [u8],
 ) -> Result<ValidatedNetFrame, NetDropReason> {
-    if ext_mss == 0 {
+    validate_and_clamp_packet_with_mtu(
+        dir,
+        ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16),
+        ext_mss,
+        hdr,
+        payload,
+    )
+}
+
+/// Validates a decoded [`VirtioNetHdr`] and its private mutable IPv4 `payload`
+/// buffer against an explicit external path `ext_mtu` and TCP `ext_mss`
+/// according to design §7.1, and clamps TCP MSS on SYN/SYN-ACK in `dir`.
+pub fn validate_and_clamp_packet_with_mtu(
+    dir: NetDirection,
+    ext_mtu: u16,
+    ext_mss: u16,
+    hdr: VirtioNetHdr,
+    payload: &mut [u8],
+) -> Result<ValidatedNetFrame, NetDropReason> {
+    if ext_mss == 0 || ext_mtu < ext_mss.saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+    {
         return Err(NetDropReason::InvalidGsoSize);
     }
     if payload.len() > NET_MAX_PACKET_SIZE {
@@ -415,6 +456,8 @@ pub fn validate_and_clamp_packet(
     let is_fragmented = (flags_frag & IPV4_FRAG_MASK) != 0;
     let proto = payload[9];
 
+    let ext_mtu_usize = usize::from(ext_mtu);
+
     let tcp_hdr_len = match hdr.gso_type {
         VIRTIO_NET_HDR_GSO_TCPV4 => {
             // Check 3 (§7.1): unfragmented IPv4 (total_len == payload.len() checked above).
@@ -442,8 +485,12 @@ pub fn validate_and_clamp_packet(
                 return Err(NetDropReason::BadHeaderLength);
             }
 
-            // Check 2 (§7.1): 0 < gso_size <= ext_mss.
-            if hdr.gso_size == 0 || hdr.gso_size > ext_mss {
+            // Check 2 (§7.1): 0 < gso_size <= ext_mss and hdr_len + gso_size <= ext_mtu
+            // so segments carrying IPv4/TCP options never exceed the external path MTU.
+            if hdr.gso_size == 0
+                || hdr.gso_size > ext_mss
+                || expected_hdr_len.saturating_add(usize::from(hdr.gso_size)) > ext_mtu_usize
+            {
                 return Err(NetDropReason::InvalidGsoSize);
             }
 
@@ -458,6 +505,10 @@ pub fn validate_and_clamp_packet(
             // gso_size must be 0 when GSO_NONE.
             if hdr.gso_size != 0 {
                 return Err(NetDropReason::InvalidGsoSize);
+            }
+            // Non-GSO packets (UDP, QUIC, non-GSO TCP, ICMP) must fit within ext_mtu.
+            if payload.len() > ext_mtu_usize {
+                return Err(NetDropReason::FrameTooLarge);
             }
 
             let parsed_tcp_len = if !is_fragmented && proto == IP_PROTO_TCP {
@@ -687,6 +738,7 @@ fn clamp_tcp_mss_in_place(
 pub struct VirtioNetBackend {
     tx_ring: DeviceSplitRing,
     rx_ring: DeviceSplitRing,
+    ext_mtu: u16,
     ext_mss: u16,
     stats: NetBackendStats,
     chain_scratch: DescriptorChain,
@@ -696,7 +748,8 @@ pub struct VirtioNetBackend {
 
 impl VirtioNetBackend {
     /// Creates a new [`VirtioNetBackend`] wrapping pre-constructed TX and RX
-    /// device split rings. Rejects `ext_mss == 0`.
+    /// device split rings. Uses default `ext_mtu = ext_mss + 40`. Rejects
+    /// `ext_mss == 0`.
     pub fn new(
         tx_ring: DeviceSplitRing,
         rx_ring: DeviceSplitRing,
@@ -708,12 +761,30 @@ impl VirtioNetBackend {
         Ok(Self {
             tx_ring,
             rx_ring,
+            ext_mtu: ext_mss
+                .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+                .max(hv_abi::MIN_EXT_MTU),
             ext_mss,
             stats: NetBackendStats::default(),
             chain_scratch: DescriptorChain::new(),
             tx_buf: Vec::new(),
             rx_buf: Vec::new(),
         })
+    }
+
+    /// Overrides the external path `ext_mtu` independently from `ext_mss`
+    /// (must satisfy `ext_mtu >= MIN_EXT_MTU` and `ext_mtu >= ext_mss + 40`).
+    pub fn with_ext_mtu(mut self, ext_mtu: u16) -> Result<Self, NetBackendError> {
+        if ext_mtu < hv_abi::MIN_EXT_MTU
+            || ext_mtu
+                < self
+                    .ext_mss
+                    .saturating_add((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
+        {
+            return Err(NetBackendError::InvalidExtMtu);
+        }
+        self.ext_mtu = ext_mtu;
+        Ok(self)
     }
 
     /// Creates a new [`VirtioNetBackend`] directly from `hv_abi` ring and data
@@ -739,6 +810,11 @@ impl VirtioNetBackend {
             rx_data_region,
         )?;
         Self::new(tx_ring, rx_ring, ext_mss)
+    }
+
+    /// Returns the configured external path MTU (`ext_mtu`).
+    pub const fn ext_mtu(&self) -> u16 {
+        self.ext_mtu
     }
 
     /// Returns the configured external TCP MSS clamp threshold.
@@ -838,11 +914,15 @@ impl VirtioNetBackend {
             cursor += chunk_len;
         }
 
-        let validated =
-            match validate_and_clamp_frame(NetDirection::Tx, self.ext_mss, &mut self.tx_buf) {
-                Ok(info) => info,
-                Err(reason) => return self.drop_tx_chain(arena, injector, head, reason),
-            };
+        let validated = match validate_and_clamp_frame_with_mtu(
+            NetDirection::Tx,
+            self.ext_mtu,
+            self.ext_mss,
+            &mut self.tx_buf,
+        ) {
+            Ok(info) => info,
+            Err(reason) => return self.drop_tx_chain(arena, injector, head, reason),
+        };
 
         if validated.mss_clamped {
             self.stats.tx_mss_clamped = self.stats.tx_mss_clamped.saturating_add(1);
@@ -888,14 +968,18 @@ impl VirtioNetBackend {
         self.rx_buf.extend_from_slice(&hdr.encode());
         self.rx_buf.extend_from_slice(payload);
 
-        let validated =
-            match validate_and_clamp_frame(NetDirection::Rx, self.ext_mss, &mut self.rx_buf) {
-                Ok(info) => info,
-                Err(reason) => {
-                    self.stats.rx_dropped = self.stats.rx_dropped.saturating_add(1);
-                    return Ok(RxDeliverResult::Dropped(reason));
-                }
-            };
+        let validated = match validate_and_clamp_frame_with_mtu(
+            NetDirection::Rx,
+            self.ext_mtu,
+            self.ext_mss,
+            &mut self.rx_buf,
+        ) {
+            Ok(info) => info,
+            Err(reason) => {
+                self.stats.rx_dropped = self.stats.rx_dropped.saturating_add(1);
+                return Ok(RxDeliverResult::Dropped(reason));
+            }
+        };
 
         self.write_validated_rx(arena, injector, validated)
     }
@@ -920,14 +1004,18 @@ impl VirtioNetBackend {
         self.rx_buf.clear();
         self.rx_buf.extend_from_slice(raw_frame);
 
-        let validated =
-            match validate_and_clamp_frame(NetDirection::Rx, self.ext_mss, &mut self.rx_buf) {
-                Ok(info) => info,
-                Err(reason) => {
-                    self.stats.rx_dropped = self.stats.rx_dropped.saturating_add(1);
-                    return Ok(RxDeliverResult::Dropped(reason));
-                }
-            };
+        let validated = match validate_and_clamp_frame_with_mtu(
+            NetDirection::Rx,
+            self.ext_mtu,
+            self.ext_mss,
+            &mut self.rx_buf,
+        ) {
+            Ok(info) => info,
+            Err(reason) => {
+                self.stats.rx_dropped = self.stats.rx_dropped.saturating_add(1);
+                return Ok(RxDeliverResult::Dropped(reason));
+            }
+        };
 
         self.write_validated_rx(arena, injector, validated)
     }
@@ -1348,7 +1436,12 @@ mod tests {
             &payload,
             true,
         );
-        let hdr = build_tso4_hdr(24, 32, EXT_MSS);
+        let oversize_hdr = build_tso4_hdr(24, 32, EXT_MSS);
+        assert_eq!(
+            validate_and_clamp_packet(NetDirection::Tx, EXT_MSS, oversize_hdr, &mut tso.clone()),
+            Err(NetDropReason::InvalidGsoSize)
+        );
+        let hdr = build_tso4_hdr(24, 32, EXT_MSS - 16); // 24 + 32 + 1444 == 1500 (ext_mtu)
         let res = validate_and_clamp_packet(NetDirection::Tx, EXT_MSS, hdr, &mut tso).unwrap();
         assert_eq!(res.ip_hdr_len, 24);
         assert_eq!(res.tcp_hdr_len, Some(32));

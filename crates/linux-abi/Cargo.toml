@@ -13,3 +13,4 @@ net-core = { path = "../net-core" }
 
 [dev-dependencies]
 frame-mock = { path = "../frame-mock" }
+partition0-io = { path = "../partition0-io" }
