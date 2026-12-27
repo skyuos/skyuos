@@ -460,4 +460,24 @@ _Pending._
 
 ## IT09
 
-_Pending._
+### IT09a (`gemini/IT09a-benchmarks-plain-vm`)
+
+- Scope (zero `Cargo.toml` / `Cargo.lock` edits; zero edits to existing `src/` files; `#![forbid(unsafe_code)]` on both new test binaries):
+  - `crates/linux-abi/tests/it09a_workload_benchmarks.rs`: §7.3 64-agent layout verification + §7.2 rows 1, 2, 3, and 6 (TSO ON vs TSO OFF reported separately).
+  - `crates/partition0-io/tests/it09a_benchmarks.rs`: §7.2 rows 4 (64-agent `fsync` group-commit), 5 (`VolumeCrypto` 1 vs 2 P0 workers), and 7 (real `SnapFs` TXG + `CK10` `S3ObjectStore` SigV4 over live `rustls` TLS 1.3 loopback + `MockCoordinator` `PinRoots`, reporting guest pause / S3 upload / mock-coordinator pin separately).
+  - `scripts/run-benchmarks-it09a.sh`: executable `--release` runner (`SKYUOS_BENCH_FULL=1`), also compiling and running a direct `p0-vaes::XtsDualCheck` 1-vs-2 worker harness against `target/release/libp0_vaes.rlib` with zero manifest edits.
+  - Full report with methodology, raw numbers, and caveats: [`docs/benchmarks-it09a.md`](benchmarks-it09a.md).
+- Host environment caveats: `Intel(R) Xeon(R) CPU @ 2.30GHz` (`4` vCPUs, `aes avx avx2 pclmulqdq sse4_2`, no `avx512f`/`vaes` -> `p0_vaes::has_avx512_vaes() == false`, `backend() == ScalarFallback`), no `/dev/kvm` (QEMU runs in TCG), `frame-mock` in-process arenas, and `MockCoordinator` for Row 7 pin timing. Hardware AVX-512 `VAES`, SEV-SNP memory-encryption overhead, physical `INVPCID`, hardware NIC TSO, and live Raft coordinator RPC latency are deferred to `IT09b-benchmarks-snp`.
+- Key measured results (`./scripts/run-benchmarks-it09a.sh`, `--release`, `SKYUOS_BENCH_FULL=1`, `2026-12-27T17:20:41Z`, base `045da40`):
+  - **§7.3 layout:** `16` cores (`2` P0 + `14` agent, `32` agents/worker), `592 MiB` HV+SWIOTLB+PT (`0.90%`), `512 MiB` P0 (`0.78%`), `2.00 GiB` fixed agent kernel+DMA (`3.13%`), `60.88 GiB` usable payload (`95.19%`, `974 MiB/agent`), `2,048` PT frames/agent (`8 MiB`), `48 MiB` 2 MiB-align slack under `64 GiB`.
+  - **Row 1 (compute + JSON scan, `64 × 64 KiB`):** native `8.686 ms` (`460.5 MiB/s`) vs `frame-mock` copy boundary `11.618 ms` (`344.3 MiB/s`, `1.34×`).
+  - **Row 2 (LLM/tool loop, `20` turns):** `30.58 µs/turn`, `SnapFs` edit+`fsync` `21.57 µs`, `L3Forwarder` `0.70 µs/pkt` (`0.0070%` / `0.0014%` / `0.0003%` vs `10` / `50` / `200 ms` WAN RTT).
+  - **Row 3 (`fork`/`exec` + `MmuBatch` + 16p fault-around, `16` bursts):** `144` batched vs `7,168` unbatched hypercalls (**`49.78×` reduction**). Recorded `LX32` QEMU TCG reference: `gcc` pass, `pip` pass, `npm` `53s`, `cargo` `6m 40s` (`exit=33`).
+  - **Row 4 (64-agent `fsync` group-commit, `8` rounds):** `2,048` writes, `512` guest flushes → `8` upstream flushes (**`64.00×` coalescing**), `114.947 ms` CPU (`69.60 MiB/s`); simulated RTT speedup `2.15×` (`0.5 ms`), `4.16×` (`1.0 ms`), `7.82×` (`2.0 ms`).
+  - **Row 5 (1 vs 2 P0 workers):** `p0-vaes::XtsDualCheck` `ScalarFallback` `0.30` / `0.60 MiB/s` (`1.99×`); `VolumeCrypto` plain `419.90` / `491.36 MiB/s` (`1.17×`); `VolumeCrypto` `dual-check-crypto` `238.81` / `462.36 MiB/s` (`1.94×`).
+  - **Row 6 (4.00 MiB TCP, MTU `1,500`, MSS `1,460`, byte-identical):** TSO ON `37.649 ms` (`106.24 MiB/s`, `0.891 Gbps`, `131` upstream frames) vs TSO OFF `35.504 ms` (`112.66 MiB/s`, `0.945 Gbps`, `2,947` upstream frames); **`22.50×` upstream frame reduction** with TSO ON (in-process mock NIC segments TSO-ON frames in software inside the timed loop).
+  - **Row 7 (`SnapFS` + `CK10` S3 TLS 1.3 SigV4 + `MockCoordinator`):** `puts=5`, `multipart_init=1`, `multipart_parts=33`, `multipart_complete=1`, `gets=1`, `heads=7`, `sigv4_verified=48`, `bytes_uploaded=70,433`.
+    - Full (`65,536 B`): guest pause `0.107 ms`, S3 upload `40.242 ms`, pin `0.014 ms` *(mock-coordinator)*.
+    - Incremental (`8,192 B`): guest pause `0.141 ms`, S3 upload `4.942 ms`, pin `0.012 ms` *(mock-coordinator)*.
+    - 64-agent batched `PinRoots`: `0.067 ms` *(mock-coordinator)*.
+- Verification: `CARGO_BUILD_JOBS=2`, `git diff origin/main -- Cargo.toml Cargo.lock` empty, `python3 scripts/check-unsafe.py`, `cargo fmt --all -- --check`, `clippy -D warnings` on `partition0-io` & `linux-abi`, debug tests (`partition0-io::it09a_benchmarks`, `linux-abi::it09a_workload_benchmarks`), and `./scripts/run-benchmarks-it09a.sh` (exit `0`).
