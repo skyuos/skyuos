@@ -340,7 +340,39 @@ impl LocalSocketState {
         SocketHandleId::new(slot | LOCAL_SLOT_BIT, 1)
     }
 
-    fn alloc_ephemeral_port(&mut self, is_tcp: bool) -> Result<u16, SocketError> {
+    fn is_port_in_use(
+        &self,
+        is_tcp: bool,
+        port: u16,
+        addr_ip: [u8; 4],
+        exclude_key: u64,
+        reuse_addr: bool,
+    ) -> bool {
+        if is_tcp {
+            self.tcp_listeners.contains_key(&port)
+                || self.sockets.iter().any(|(&k, other)| {
+                    k != exclude_key
+                        && other.domain == AF_INET
+                        && other.sock_type == SOCK_STREAM
+                        && other.local_addr.is_some_and(|la| {
+                            la.port == port
+                                && (la.ip == addr_ip
+                                    || la.ip == [0, 0, 0, 0]
+                                    || addr_ip == [0, 0, 0, 0])
+                                && !(reuse_addr && other.reuse_addr && !other.listening)
+                        })
+                })
+        } else {
+            self.udp_bindings.contains_key(&port)
+        }
+    }
+
+    fn alloc_ephemeral_port(
+        &mut self,
+        is_tcp: bool,
+        addr_ip: [u8; 4],
+        exclude_key: u64,
+    ) -> Result<u16, SocketError> {
         let span = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START) as usize + 1;
         for _ in 0..span {
             let port = self.next_ephemeral_port;
@@ -349,12 +381,7 @@ impl LocalSocketState {
             } else {
                 port + 1
             };
-            let used = if is_tcp {
-                self.tcp_listeners.contains_key(&port)
-            } else {
-                self.udp_bindings.contains_key(&port)
-            };
-            if !used {
+            if !self.is_port_in_use(is_tcp, port, addr_ip, exclude_key, false) {
                 return Ok(port);
             }
         }
@@ -463,26 +490,15 @@ impl LocalSocketState {
             return Err(SocketError::InvalidArgument);
         }
         let port = if addr.port == 0 {
-            self.alloc_ephemeral_port(sock_type == SOCK_STREAM)?
+            self.alloc_ephemeral_port(sock_type == SOCK_STREAM, addr.ip, key)?
         } else {
-            let used = if sock_type == SOCK_STREAM {
-                self.tcp_listeners.contains_key(&addr.port)
-                    || self.sockets.iter().any(|(&k, other)| {
-                        k != key
-                            && other.domain == AF_INET
-                            && other.sock_type == SOCK_STREAM
-                            && other.local_addr.is_some_and(|la| {
-                                la.port == addr.port
-                                    && (la.ip == addr.ip
-                                        || la.ip == [0, 0, 0, 0]
-                                        || addr.ip == [0, 0, 0, 0])
-                                    && !(reuse_addr && other.reuse_addr && !other.listening)
-                            })
-                    })
-            } else {
-                self.udp_bindings.contains_key(&addr.port)
-            };
-            if used {
+            if self.is_port_in_use(
+                sock_type == SOCK_STREAM,
+                addr.port,
+                addr.ip,
+                key,
+                reuse_addr,
+            ) {
                 return Err(SocketError::AddressInUse);
             }
             addr.port
@@ -523,7 +539,7 @@ impl LocalSocketState {
         let bound = match cur_addr {
             Some(a) => a,
             None => {
-                let port = self.alloc_ephemeral_port(true)?;
+                let port = self.alloc_ephemeral_port(true, LOOPBACK_IP, key)?;
                 SocketAddrV4::new(LOOPBACK_IP, port)
             }
         };
@@ -606,7 +622,7 @@ impl LocalSocketState {
             let local = match cur_local {
                 Some(a) => a,
                 None => {
-                    let port = self.alloc_ephemeral_port(false)?;
+                    let port = self.alloc_ephemeral_port(false, LOOPBACK_IP, key)?;
                     let a = SocketAddrV4::new(LOOPBACK_IP, port);
                     self.udp_bindings.insert(port, handle);
                     a
@@ -638,7 +654,7 @@ impl LocalSocketState {
         let client_local = match cur_local {
             Some(a) => a,
             None => {
-                let port = self.alloc_ephemeral_port(true)?;
+                let port = self.alloc_ephemeral_port(true, LOOPBACK_IP, key)?;
                 SocketAddrV4::new(LOOPBACK_IP, port)
             }
         };
@@ -736,7 +752,7 @@ impl LocalSocketState {
                 let src = match local_addr {
                     Some(a) => a,
                     None => {
-                        let port = self.alloc_ephemeral_port(false)?;
+                        let port = self.alloc_ephemeral_port(false, LOOPBACK_IP, key)?;
                         let a = SocketAddrV4::new(LOOPBACK_IP, port);
                         self.udp_bindings.insert(port, handle);
                         if let Some(s) = self.sockets.get_mut(&key) {

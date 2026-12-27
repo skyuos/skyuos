@@ -1360,10 +1360,14 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
-        } else if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-            match self.local.recvfrom(mirror_h, buf, recv_flags) {
-                Err(SocketError::WouldBlock) => self.ops.recvfrom(handle, buf, recv_flags),
-                other => other,
+        } else if is_dgram {
+            if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                match self.local.recvfrom(mirror_h, buf, recv_flags) {
+                    Err(SocketError::WouldBlock) => self.ops.recvfrom(handle, buf, recv_flags),
+                    other => other,
+                }
+            } else {
+                self.ops.recvfrom(handle, buf, recv_flags)
             }
         } else {
             self.ops.recvfrom(handle, buf, recv_flags)

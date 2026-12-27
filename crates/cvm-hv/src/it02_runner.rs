@@ -1154,11 +1154,9 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                 };
                 let user_xsave_slot = if regs.rax == HvCallNumber::RunUserAsid.as_u64() {
                     const XSAVE_CTX_RESET_BIT: u64 = 1u64 << 63;
-                    if regs.r8 != 0 {
-                        let _ = user_xsave_table.release(regs.r8);
-                    }
+                    let free_ctx_id = regs.r8;
                     let raw_ctx = regs.r10;
-                    let clone_from = regs.r9;
+                    let clone_pair = regs.r9;
                     regs.r10 = 0;
                     regs.r8 = 0;
                     regs.r9 = 0;
@@ -1168,14 +1166,22 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                         // Legacy caller without per-task ctx_id: dedicated slot 0.
                         init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0])
                     } else {
-                        let parent_slot = if !reset && clone_from != 0 {
-                            user_xsave_table.slot_of(clone_from)
-                        } else {
-                            None
-                        };
-                        let Some((idx, needs_init)) =
-                            user_xsave_table.select_or_alloc(ctx_id, reset)
-                        else {
+                        let Some((idx, needs_init)) = user_xsave_table.apply_run_user_tags(
+                            ctx_id,
+                            reset,
+                            free_ctx_id,
+                            clone_pair,
+                            |pidx, cidx| {
+                                // SAFETY: single-core IT02 runner; `pidx != cidx`, both are
+                                // distinct 64-byte-aligned `XsaveArea`s inside static BSS, and
+                                // `pidx` was initialized when allocated or reset.
+                                unsafe {
+                                    let src = (*IT02_USER_XSAVE_SLOTS[pidx].0.get()).as_ptr();
+                                    let dst = (*IT02_USER_XSAVE_SLOTS[cidx].0.get()).as_mut_ptr();
+                                    core::ptr::copy_nonoverlapping(src, dst, 1);
+                                }
+                            },
+                        ) else {
                             gprs.rax = HvStatus::Enomem.as_u64();
                             gprs.rdi = 0;
                             gprs.rsi = 0;
@@ -1183,21 +1189,9 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                             continue;
                         };
                         if needs_init {
-                            if let Some(pidx) = parent_slot.filter(|&p| p != idx) {
-                                // SAFETY: single-core IT02 runner; `pidx != idx`, both slots are
-                                // distinct 64-byte-aligned `XsaveArea`s inside static BSS, and
-                                // `pidx` was initialized when allocated or reset.
-                                unsafe {
-                                    let src = (*IT02_USER_XSAVE_SLOTS[pidx].0.get()).as_ptr();
-                                    let dst = (*IT02_USER_XSAVE_SLOTS[idx].0.get()).as_mut_ptr();
-                                    core::ptr::copy_nonoverlapping(src, dst, 1);
-                                    (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut()
-                                }
-                            } else {
-                                init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
-                            }
+                            init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
                         } else {
-                            // SAFETY: single-core IT02 runner; slot initialized on alloc/reset.
+                            // SAFETY: single-core IT02 runner; slot initialized on alloc/reset/clone.
                             unsafe { (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut() }
                         }
                     }

@@ -150,7 +150,7 @@ mod kernel_entry {
         shadow: BTreeMap<(u16, u64), (u64, ProtFlags)>,
         current_ctx_id: u64,
         pending_resets: Vec<u64>,
-        pending_clones: BTreeMap<u64, u64>,
+        pending_eager_clones: VecDeque<(u64, u64)>,
         pending_frees: VecDeque<u64>,
     }
 
@@ -161,7 +161,7 @@ mod kernel_entry {
                 shadow: BTreeMap::new(),
                 current_ctx_id: 0,
                 pending_resets: Vec::new(),
-                pending_clones: BTreeMap::new(),
+                pending_eager_clones: VecDeque::new(),
                 pending_frees: VecDeque::new(),
             }
         }
@@ -272,33 +272,34 @@ mod kernel_entry {
             let ctx_id = self.current_ctx_id & XSAVE_CTX_ID_MASK;
             let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
                 self.pending_resets.swap_remove(pos);
-                self.pending_clones.remove(&ctx_id);
+                self.pending_eager_clones.retain(|&(_, c)| c != ctx_id);
                 true
             } else {
                 false
             };
-            let clone_from = if reset {
-                0
+            // Always flush eager clone snapshot FIRST (even if parent resumed or exited before child).
+            let clone_pair = if let Some((parent, child)) = self.pending_eager_clones.pop_front() {
+                ((parent & 0xFFFF_FFFF) << 32) | (child & 0xFFFF_FFFF)
             } else {
-                self.pending_clones.remove(&ctx_id).unwrap_or(0)
+                0
             };
             let ctx_tag = if reset {
                 ctx_id | XSAVE_CTX_RESET_BIT
             } else {
                 ctx_id
             };
-            // Defer releasing any parent ID still needed by a not-yet-entered child clone.
+            // Never release a parent slot while ANY remaining eager clone still references it.
             let mut free_id = 0u64;
             if let Some(pos) = self
                 .pending_frees
                 .iter()
-                .position(|&id| !self.pending_clones.values().any(|&p| p == id))
+                .position(|&id| !self.pending_eager_clones.iter().any(|&(p, _)| p == id))
             {
                 if let Some(id) = self.pending_frees.remove(pos) {
                     free_id = id;
                 }
             }
-            ostd_hv::set_next_run_user_ctx_with_clone(ctx_tag, free_id, clone_from);
+            ostd_hv::set_next_run_user_ctx_with_clone(ctx_tag, free_id, clone_pair);
             self.inner.run_user(asid, regs)
         }
 
@@ -309,7 +310,7 @@ mod kernel_entry {
         fn reset_task_xsave(&mut self, ctx_id: u64) {
             let id = ctx_id & XSAVE_CTX_ID_MASK;
             if id != 0 {
-                self.pending_clones.remove(&id);
+                self.pending_eager_clones.retain(|&(_, c)| c != id);
                 if !self.pending_resets.contains(&id) {
                     self.pending_resets.push(id);
                 }
@@ -317,11 +318,10 @@ mod kernel_entry {
         }
 
         fn clone_task_xsave(&mut self, parent_ctx_id: u64, child_ctx_id: u64) {
-            let parent = parent_ctx_id & XSAVE_CTX_ID_MASK;
-            let child = child_ctx_id & XSAVE_CTX_ID_MASK;
+            let parent = parent_ctx_id & 0xFFFF_FFFF;
+            let child = child_ctx_id & 0xFFFF_FFFF;
             if parent != 0 && child != 0 && parent != child {
-                let effective_parent = self.pending_clones.get(&parent).copied().unwrap_or(parent);
-                self.pending_clones.insert(child, effective_parent);
+                self.pending_eager_clones.push_back((parent, child));
             }
         }
 
@@ -329,7 +329,7 @@ mod kernel_entry {
             let id = ctx_id & XSAVE_CTX_ID_MASK;
             if id != 0 {
                 self.pending_resets.retain(|&x| x != id);
-                self.pending_clones.remove(&id);
+                self.pending_eager_clones.retain(|&(_, c)| c != id);
                 self.pending_frees.push_back(id);
             }
         }

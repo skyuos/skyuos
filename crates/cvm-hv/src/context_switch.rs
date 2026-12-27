@@ -1468,6 +1468,42 @@ impl<const N: usize> UserXsaveSlotTable<N> {
             .position(|(&u, &k)| u && k == ctx_id)
     }
 
+    /// Applies packed hypercall XSAVE tags in strict order:
+    /// 1. Eager clone snapshot (`clone_pair = (parent << 32) | child`) **before** any release
+    ///    or resuming the parent/caller.
+    /// 2. Reclaim dead slot (`free_ctx_id`).
+    /// 3. Select/allocate caller's slot (`ctx_id`, `reset`).
+    ///
+    /// Returns `(caller_slot_idx, needs_clean_init)` or `None` if all `N` slots are occupied.
+    pub fn apply_run_user_tags(
+        &mut self,
+        ctx_id: u64,
+        reset: bool,
+        free_ctx_id: u64,
+        clone_pair: u64,
+        mut copy_slot: impl FnMut(usize, usize),
+    ) -> Option<(usize, bool)> {
+        if clone_pair != 0 {
+            let parent_id = clone_pair >> 32;
+            let child_id = clone_pair & 0xFFFF_FFFF;
+            if parent_id != 0 && child_id != 0 && parent_id != child_id {
+                if let Some(pidx) = self.slot_of(parent_id) {
+                    if self.slot_of(child_id).is_none() {
+                        if let Some((cidx, _)) = self.select_or_alloc(child_id, false) {
+                            if cidx != pidx {
+                                copy_slot(pidx, cidx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if free_ctx_id != 0 {
+            let _ = self.release(free_ctx_id);
+        }
+        self.select_or_alloc(ctx_id, reset)
+    }
+
     /// Looks up or allocates a slot for `ctx_id`, returning `(slot_index, needs_clean_init)`.
     ///
     /// Returns `None` if all `N` slots are currently occupied by live tasks.
@@ -2364,40 +2400,52 @@ mod tests {
         }
         assert_eq!(tbl.live_count(), 0);
 
-        // Fork inheritance: non-default MXCSR (bytes 24..28) copied from parent to child,
-        // then parent and child evolve independently.
+        // Ordering A: parent resumes and mutates MXCSR (0x5f80 -> 0x3f80) BEFORE child runs.
+        // Because apply_run_user_tags executes clone_pair = (parent << 32) | child FIRST,
+        // child retains the fork-time 0x5f80 snapshot.
         let mut areas = [[0u8; 64]; 64];
         let mut f_tbl = UserXsaveSlotTable::<64>::new();
-        let (p_idx, p_init) = f_tbl.select_or_alloc(10, false).unwrap();
+        let (p_idx, p_init) = f_tbl
+            .apply_run_user_tags(10, false, 0, 0, |_, _| {})
+            .unwrap();
         assert!(p_init);
-        areas[p_idx][24..28].copy_from_slice(&0x5f80u32.to_le_bytes()); // non-default rounding mode
-        let (c_idx, c_init) = f_tbl.select_or_alloc(11, false).unwrap();
-        assert!(c_init);
-        let parent_src = f_tbl.slot_of(10).unwrap();
-        assert_eq!(parent_src, p_idx);
-        areas[c_idx] = areas[parent_src];
+        areas[p_idx][24..28].copy_from_slice(&0x5f80u32.to_le_bytes());
+        let pair_a = (10u64 << 32) | 11u64;
+        let (p_resume, p_resume_init) = f_tbl
+            .apply_run_user_tags(10, false, 0, pair_a, |src, dst| {
+                areas[dst] = areas[src];
+            })
+            .unwrap();
+        assert!(!p_resume_init && p_resume == p_idx);
+        areas[p_resume][24..28].copy_from_slice(&0x3f80u32.to_le_bytes());
+        let (c_idx, c_init) = f_tbl
+            .apply_run_user_tags(11, false, 0, 0, |_, _| {})
+            .unwrap();
+        assert!(!c_init);
         assert_eq!(
             u32::from_le_bytes(areas[c_idx][24..28].try_into().unwrap()),
             0x5f80
         );
-        // Independent updates after fork.
-        areas[p_idx][24..28].copy_from_slice(&0x3f80u32.to_le_bytes());
-        areas[c_idx][24..28].copy_from_slice(&0x7f80u32.to_le_bytes());
+
+        // Ordering B: parent exits BEFORE child runs, with R8=parent and R9=(parent<<32)|child.
+        // Snapshot runs BEFORE R8 releases parent so child gets 0x3f80 (never clean 0x1f80),
+        // and parent's slot is reclaimed afterward.
+        let pair_b = (10u64 << 32) | 12u64;
+        let (c2_idx, c2_init) = f_tbl
+            .apply_run_user_tags(12, false, 10, pair_b, |src, dst| {
+                areas[dst] = areas[src];
+            })
+            .unwrap();
+        assert!(!c2_init);
+        assert_eq!(f_tbl.slot_of(10), None);
         assert_eq!(
-            u32::from_le_bytes(
-                areas[f_tbl.slot_of(10).unwrap()][24..28]
-                    .try_into()
-                    .unwrap()
-            ),
+            u32::from_le_bytes(areas[c2_idx][24..28].try_into().unwrap()),
             0x3f80
         );
+        areas[c2_idx][24..28].copy_from_slice(&0x7f80u32.to_le_bytes());
         assert_eq!(
-            u32::from_le_bytes(
-                areas[f_tbl.slot_of(11).unwrap()][24..28]
-                    .try_into()
-                    .unwrap()
-            ),
-            0x7f80
+            u32::from_le_bytes(areas[c_idx][24..28].try_into().unwrap()),
+            0x5f80
         );
 
         // Exhaustion refuses to clobber live slots (returns None instead of round-robin evict).

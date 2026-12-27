@@ -1617,6 +1617,166 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
         .unwrap();
     assert!(ls.bind(t2, SocketAddrV4::new([127, 0, 0, 1], 8123)).is_ok());
 
+    // 2a. Ephemeral port allocator skips already-bound non-listening TCP port (kills PRRT_kwDOWXqvDs7JO-8B).
+    let mut ls_eph = LocalSocketState::new();
+    let ta = ls_eph.create_inet(SOCK_STREAM).unwrap();
+    ls_eph
+        .bind(ta, SocketAddrV4::new([127, 0, 0, 1], 49152))
+        .unwrap();
+    let tb = ls_eph.create_inet(SOCK_STREAM).unwrap();
+    ls_eph
+        .bind(tb, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    let port_b = ls_eph.getsockname(tb).unwrap().port;
+    assert_ne!(
+        port_b, 49152,
+        "ephemeral allocator must skip already-bound TCP port 49152"
+    );
+    assert!(ls_eph.listen(ta, 4).is_ok());
+    assert!(ls_eph.listen(tb, 4).is_ok());
+
+    // 2c. Wildcard TCP outbound bind(0.0.0.0:8100)->connect(10.0.0.2:8000)->recvfrom reads NIC, not mirror (kills PRRT_kwDOWXqvDs7JO-7_).
+    {
+        use linux_abi::fd_table::FDTable;
+        use linux_abi::socket_syscalls::{
+            BoxedSocketStack, SocketOpOutcome, SocketPollOps, SocketTable,
+        };
+        use net_core::{
+            PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketHandleId, SocketOps,
+            SocketReadiness,
+        };
+        struct OutboundTcpNic;
+        impl SocketOps for OutboundTcpNic {
+            fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+                Ok(SocketHandleId::new(1, 1))
+            }
+            fn bind(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn listen(&mut self, _id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn accept(
+                &mut self,
+                _id: SocketHandleId,
+            ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn connect(
+                &mut self,
+                _id: SocketHandleId,
+                _a: SocketAddrV4,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn send(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recv(
+                &mut self,
+                _id: SocketHandleId,
+                b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<usize, SocketError> {
+                b[0] = b'Z';
+                Ok(1)
+            }
+            fn sendto(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+                _d: Option<SocketAddrV4>,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recvfrom(
+                &mut self,
+                _id: SocketHandleId,
+                b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+                b[0] = b'Z';
+                Ok((1, Some(SocketAddrV4::new([10, 0, 0, 2], 8000))))
+            }
+            fn shutdown(
+                &mut self,
+                _id: SocketHandleId,
+                _h: ShutdownHow,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([0, 0, 0, 0], 8100))
+            }
+            fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([10, 0, 0, 2], 8000))
+            }
+            fn setsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+                _v: SocketOptionValue,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+            ) -> Result<SocketOptionValue, SocketError> {
+                Err(SocketError::NoProtocolOption)
+            }
+            fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+                Ok(SocketReadiness::EMPTY)
+            }
+            fn max_udp_payload_len(&self) -> usize {
+                1472
+            }
+        }
+        impl SocketPollOps for OutboundTcpNic {
+            fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+                PollOutcome::default()
+            }
+            fn open_socket_count(&self) -> usize {
+                1
+            }
+            fn pending_close_count(&self) -> usize {
+                0
+            }
+        }
+        let mut fds_t = FDTable::new(16);
+        let mut tbl_t = SocketTable::new(BoxedSocketStack::new(OutboundTcpNic));
+        let s_t = tbl_t
+            .sys_socket(&mut fds_t, AF_INET, SOCK_STREAM, 0)
+            .unwrap();
+        tbl_t
+            .sys_bind(&fds_t, s_t, SocketAddrV4::new([0, 0, 0, 0], 8100))
+            .unwrap();
+        assert!(matches!(
+            tbl_t
+                .sys_connect_for_task(&fds_t, s_t, SocketAddrV4::new([10, 0, 0, 2], 8000), None)
+                .unwrap(),
+            SocketOpOutcome::Ready(())
+        ));
+        let mut rx_t = [0u8; 4];
+        match tbl_t
+            .sys_recvfrom_for_task(&fds_t, s_t, &mut rx_t, 0x40, None)
+            .unwrap()
+        {
+            SocketOpOutcome::Ready((n, _)) => assert_eq!(&rx_t[..n], b"Z"),
+            _ => panic!("expected NIC recvfrom byte on outbound wildcard TCP socket"),
+        }
+    }
+
     // 2b. O_NOFOLLOW on a symlink returns ELOOP via sys_openat.
     {
         use linux_abi::fd_table::FDTable;
