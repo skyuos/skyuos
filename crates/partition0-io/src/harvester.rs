@@ -1867,6 +1867,22 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 };
                 match slot.driver.submit_batch(frame, &[req]) {
                     Ok(ids) => ids[0],
+                    Err(UpstreamBlkError::PartialSubmit {
+                        admitted_req_ids, ..
+                    }) => {
+                        // At least one descriptor was accepted by the host: retain
+                        // staging ownership until late completion or reset_device.
+                        if let Some(&req_id) = admitted_req_ids.first() {
+                            self.orphaned_read_staging
+                                .insert((device_id, req_id), (staging_off, chunk_len));
+                        } else {
+                            let _ = self.staging_alloc.free(staging_off, chunk_len);
+                        }
+                        buf.zeroize();
+                        return Err(HarvesterError::InvalidConfig(
+                            "upstream bounce read partially submitted",
+                        ));
+                    }
                     Err(err) => {
                         let _ = self.staging_alloc.free(staging_off, chunk_len);
                         buf.zeroize();

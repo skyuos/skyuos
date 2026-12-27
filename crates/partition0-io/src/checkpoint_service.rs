@@ -1029,7 +1029,7 @@ impl CheckpointService {
             return;
         };
         let _ = self.streamer.clear_base_on_rollback(agent_id);
-        let _ = self.pin_batcher.clear_base_on_rollback(agent_id);
+        let _ = self.pin_batcher.clear_base_keeping_ambiguous(agent_id);
         self.metrics.base_fallbacks_cleared = self.metrics.base_fallbacks_cleared.saturating_add(1);
         if let Some(state) = self.agents.get_mut(&agent_id) {
             state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
@@ -1101,22 +1101,45 @@ impl CheckpointService {
         agent_id: AgentId,
         writer_epoch: u64,
     ) -> Result<(), CheckpointServiceError> {
-        let state = self
-            .agents
-            .get_mut(&agent_id)
-            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
-        if writer_epoch == 0 {
-            return Err(CheckpointServiceError::NoWriterEpoch(agent_id));
+        let lineage_id = {
+            let state = self
+                .agents
+                .get_mut(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            if writer_epoch == 0 {
+                return Err(CheckpointServiceError::NoWriterEpoch(agent_id));
+            }
+            if writer_epoch <= state.writer_epoch {
+                return Err(CheckpointServiceError::StaleWriterEpoch {
+                    agent_id,
+                    current: state.writer_epoch,
+                    requested: writer_epoch,
+                });
+            }
+            state.writer_epoch = writer_epoch;
+            state.fenced = false;
+            if state
+                .pending_publish
+                .as_ref()
+                .is_some_and(|p| p.meta.writer_epoch < writer_epoch)
+            {
+                state.pending_publish = None;
+            }
+            if state
+                .pending_enqueue
+                .as_ref()
+                .is_some_and(|p| p.manifest.writer_epoch < writer_epoch)
+            {
+                state.pending_enqueue = None;
+            }
+            state.lineage_id
+        };
+        let _ = self
+            .pin_batcher
+            .cancel_stale_writer_epoch(agent_id, writer_epoch);
+        if let Some(state) = self.agents.get_mut(&agent_id) {
+            state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
         }
-        if writer_epoch <= state.writer_epoch {
-            return Err(CheckpointServiceError::StaleWriterEpoch {
-                agent_id,
-                current: state.writer_epoch,
-                requested: writer_epoch,
-            });
-        }
-        state.writer_epoch = writer_epoch;
-        state.fenced = false;
         Ok(())
     }
 
@@ -1131,32 +1154,38 @@ impl CheckpointService {
         }
     }
 
-    /// Reconciles `agent_id`'s lineage head from the coordinator (e.g., after
-    /// restart or crash), aligning `PinBatcher` and `last_enqueued_seq`.
+    /// Reconciles `agent_id`'s lineage head from the coordinator and reads the
+    /// canonical `head` manifest from `store` so `seq` is exact even for forked
+    /// lineages (where `pinned_history.len() - 1` does not match `manifest.seq`).
     pub fn reconcile_lineage(
         &mut self,
         agent_id: AgentId,
         coordinator: &mut dyn Coordinator,
+        store: &mut dyn ObjectStore,
     ) -> Result<Option<(ManifestId, u64)>, CheckpointServiceError> {
-        let lineage_id = self
-            .agents
-            .get(&agent_id)
-            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
-            .lineage_id;
+        let (lineage_id, manifest_prefix) = {
+            let state = self
+                .agents
+                .get(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            (state.lineage_id, state.manifest_prefix.clone())
+        };
         let Some(snapshot) = coordinator.fetch_lineage(lineage_id)? else {
             return Ok(None);
         };
         let Some(head) = snapshot.head else {
             return Ok(None);
         };
-        let seq = if snapshot.pinned_history.is_empty() {
-            self.pin_batcher
-                .lineage_head(lineage_id)
-                .map(|(_, s)| s)
-                .unwrap_or(0)
-        } else {
-            (snapshot.pinned_history.len() - 1) as u64
-        };
+        let key = crate::publisher::manifest_object_key(&manifest_prefix, &head)?;
+        let bytes = store.get_object(&key).map_err(|err| {
+            CheckpointServiceError::Publisher(PublisherError::ObjectStore {
+                phase: crate::publisher::PublishPhase::Manifest,
+                err,
+            })
+        })?;
+        let manifest = ckpt_types::CheckpointManifest::decode(&bytes)
+            .map_err(|err| CheckpointServiceError::Publisher(PublisherError::Manifest(err)))?;
+        let seq = manifest.seq;
         self.pin_batcher.seed_lineage_head(lineage_id, head, seq);
         if let Some(state) = self.agents.get_mut(&agent_id) {
             state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
@@ -1683,10 +1712,18 @@ impl CheckpointService {
         for failed in &pin_report.failed {
             self.metrics.pins_failed = self.metrics.pins_failed.saturating_add(1);
             let agent_id = failed.identity.agent_id;
-            if matches!(
-                failed.reason,
-                PinTerminalReason::FencedEpoch { .. } | PinTerminalReason::UnauthorizedKey
-            ) {
+            let should_fence = match failed.reason {
+                PinTerminalReason::FencedEpoch { current_epoch } => self
+                    .agents
+                    .get(&agent_id)
+                    .is_some_and(|s| current_epoch > s.writer_epoch),
+                PinTerminalReason::UnauthorizedKey => self
+                    .agents
+                    .get(&agent_id)
+                    .is_some_and(|s| failed.writer_epoch >= s.writer_epoch),
+                _ => false,
+            };
+            if should_fence {
                 if let Some(state) = self.agents.get_mut(&agent_id) {
                     if !state.fenced {
                         state.fenced = true;
@@ -1728,12 +1765,31 @@ impl CheckpointService {
                 }
                 Ok(Some(published))
             }
-            Err(err) => {
+            Err(
+                err @ (PinBatcherError::QueueFull { .. } | PinBatcherError::AgentQueueFull { .. }),
+            ) => {
+                // Transient queue saturation: keep exact PublishedCheckpoint so
+                // subsequent ticks retry without re-uploading or reusing seq.
                 if let Some(state) = self.agents.get_mut(&agent_id) {
                     state.pending_enqueue = Some(published);
                 }
                 self.metrics.enqueue_retries_deferred =
                     self.metrics.enqueue_retries_deferred.saturating_add(1);
+                Err(CheckpointServiceError::PinBatcher(err))
+            }
+            Err(err) => {
+                // Permanent enqueue rejection (e.g., ChainMismatch): drop
+                // pending_enqueue, clear the stale incremental base, and sync
+                // seq so the next checkpoint falls back cleanly to a full send.
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.pending_enqueue = None;
+                }
+                self.clear_stale_incremental_base(agent_id);
+                if let Some(state) = self.agents.get_mut(&agent_id) {
+                    state.last_enqueued_seq = self
+                        .pin_batcher
+                        .last_known_seq_for_lineage(state.lineage_id);
+                }
                 Err(CheckpointServiceError::PinBatcher(err))
             }
         }
@@ -2263,6 +2319,23 @@ impl CheckpointService {
                     }
                 }
                 Err(err) => return Err(CheckpointServiceError::Streamer(err)),
+            }
+        }
+
+        // 1b. If queued releases already drained elsewhere and no doorbell is
+        //     pending, clear a stale `release_posted == false` latch so the
+        //     agent cannot stick forever on `pending_publish`.
+        if self
+            .streamer
+            .pending_release_count(agent_id)
+            .is_ok_and(|c| c == 0)
+        {
+            if let Some(s) = self.agents.get_mut(&agent_id) {
+                if !s.doorbell_pending {
+                    if let Some(p) = s.pending_publish.as_mut() {
+                        p.staged.release_posted = true;
+                    }
+                }
             }
         }
 

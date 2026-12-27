@@ -3340,3 +3340,649 @@ fn shared_harvester_bounce_io_end_to_end_and_halt_propagation() {
     ));
     let _ = VecDeque::<()>::new();
 }
+
+/// Fable P1-A: permanent `PinBatcher::enqueue` errors (e.g., `ChainMismatch`)
+/// MUST drop `pending_enqueue`, clear the stale incremental base, and unblock
+/// doorbells so the next checkpoint recovers cleanly instead of wedging forever.
+#[test]
+fn permanent_enqueue_error_drops_pending_enqueue_and_falls_back_to_full() {
+    let mut rng = TestRng(0xC110_000F);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0xF1u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xF2u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xF3u8; 32], 1_000);
+    let lin = [0xF0u8; 16];
+    let ep = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x41u8; 32]);
+    write_file(&mut fs, b"m", b"seq0", 10);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Externally advance PinBatcher's confirmed head to a different manifest ID
+    // (simulating a desync where next incremental enqueue fails with ChainMismatch).
+    let fake_head = ManifestId::from_bytes([0x99u8; 32]);
+    service
+        .pin_batcher_mut()
+        .seed_lineage_head(lin, fake_head, 0);
+
+    write_file(&mut fs, b"m", b"bad-chain", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_025,
+        )
+        .unwrap();
+    // MUST NOT wedge on pending_enqueue!
+    assert!(!service.has_pending_enqueue(AgentId(1)));
+    assert!(rep1
+        .agent_errors
+        .iter()
+        .any(|(_, e)| matches!(e, CheckpointServiceError::PinBatcher(_))));
+    assert!(service
+        .streamer()
+        .base_record(AgentId(1))
+        .unwrap()
+        .is_none());
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Align PinBatcher head back to real coordinator head (m0, 0); doorbells
+    // flow again and the next checkpoint recovers via SendMode::Full!
+    service.seed_lineage_head(lin, m0, 0);
+    assert_eq!(
+        service
+            .inject_doorbells(&mut ctx, &mut frame, &crypto)
+            .unwrap(),
+        vec![AgentId(1)]
+    );
+    write_file(&mut fs, b"m", b"recovered-full", 50);
+    let CheckpointAck::Committed { ack: a2, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 60, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc2 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 2, &a2);
+    let rep2 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc2.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(rep2.agent_errors.is_empty(), "{:?}", rep2.agent_errors);
+    assert_eq!(rep2.published[0].manifest.base, None);
+    assert_eq!(rep2.published[0].manifest.seq, 1);
+    assert_eq!(
+        restore_and_read(
+            &mut store,
+            "tenants/a/manifests",
+            rep2.published[0].manifest_id,
+            "tenant-a",
+            &dek,
+            lin,
+            layout,
+            b"m",
+        ),
+        b"recovered-full"
+    );
+}
+
+/// Fable P1-D: DEK rotation while an earlier pin outcome is ambiguous MUST
+/// preserve the ambiguous pin so it retries idempotently and the subsequent
+/// full v2 checkpoint pins cleanly without `HeadMismatch`.
+#[test]
+fn dek_rotation_during_ambiguous_pin_preserves_pin_and_continues_v2() {
+    let mut rng = TestRng(0xC110_0010);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek_v1 = [0x11u8; PACKFILE_DEK_LEN];
+    let dek_v2 = [0x22u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek_v1).unwrap();
+
+    let mut cfg = CheckpointServiceConfig::with_tick_interval_ms(25).unwrap();
+    cfg.pin_batcher.initial_retry_backoff_ms = 20;
+    let mut service = CheckpointService::from_identity(cfg, &identity).unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0x21u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0x22u8; 32], 1_000);
+    let lin = [0x23u8; 16];
+    let ep = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x33u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    write_file(&mut fs, b"x", b"v1-ambig", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    coordinator.inject_fault(CoordinatorFault::DropReplyAfterCommit { lineage_id: lin });
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    assert!(service.pin_batcher().has_ambiguous_pending(AgentId(1)));
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Rotate v1 -> v2 RIGHT while m0's pin is ambiguous!
+    env.kms.seed_dek("tenant-a", "dek-v2", dek_v2).unwrap();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        true,
+        &mut rng,
+        [0x24u8; 32],
+        1_500,
+    );
+    assert!(service.pin_batcher().has_ambiguous_pending(AgentId(1)));
+    assert!(service
+        .streamer()
+        .base_record(AgentId(1))
+        .unwrap()
+        .is_none());
+
+    // Retry confirms m0 idempotently and advances confirmed_heads without populating base_record!
+    let rep_retry = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| -> Result<MemIo, BlockIoError> { panic!("must not read") },
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_025,
+        )
+        .unwrap();
+    assert_eq!(rep_retry.confirmed_pins.len(), 1);
+    assert!(rep_retry.confirmed_pins[0].idempotent_retry);
+    assert_eq!(service.pin_batcher().lineage_head(lin), Some((m0, 0)));
+    assert!(service
+        .streamer()
+        .base_record(AgentId(1))
+        .unwrap()
+        .is_none());
+
+    // Post-rotation v2 checkpoint sends FULL (base=None, seq=1) and pins cleanly!
+    write_file(&mut fs, b"x", b"v2-after-ambig", 40);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 50, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(rep1.agent_errors.is_empty(), "{:?}", rep1.agent_errors);
+    assert_eq!(rep1.published[0].manifest.base, None);
+    assert_eq!(rep1.published[0].manifest.seq, 1);
+    assert_eq!(rep1.confirmed_pins[0].expected_head, Some(m0));
+    assert_eq!(
+        restore_and_read(
+            &mut store,
+            "tenants/a/manifests",
+            rep1.published[0].manifest_id,
+            "tenant-a",
+            &dek_v2,
+            lin,
+            layout,
+            b"x",
+        ),
+        b"v2-after-ambig"
+    );
+}
+
+/// Fable P1-E: a leftover old-epoch pin returning `FencedEpoch { current_epoch: 2 }`
+/// MUST NOT re-fence the agent after `set_writer_epoch(agent, 2)` already moved on.
+#[test]
+fn old_epoch_fenced_pin_does_not_refence_after_set_writer_epoch() {
+    let mut rng = TestRng(0xC110_0011);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x61u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut cfg = CheckpointServiceConfig::with_tick_interval_ms(25).unwrap();
+    cfg.pin_batcher.initial_retry_backoff_ms = 20;
+    let mut service = CheckpointService::from_identity(cfg, &identity).unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0x62u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0x63u8; 32], 1_000);
+    let lin = [0x64u8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x77u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    write_file(&mut fs, b"e", b"old-epoch", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    coordinator.inject_fault(CoordinatorFault::DropNextPinReply);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(rep0.retried_pins.len(), 1);
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Advance coordinator to ep2 AND advance service to ep2 while ep1 pin is still queued!
+    let mut nonce2 = [0u8; 32];
+    rng.fill_bytes(&mut nonce2).unwrap();
+    let prep2 = partition0_io::prepare_acquire_writer(
+        &mut coordinator,
+        identity.signing_key(),
+        lin,
+        Some(&rep0.published[0].manifest),
+        nonce2,
+    )
+    .unwrap();
+    let ep2 = execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep2.signed_request,
+        coord_session.instance_key(),
+        &nonce2,
+        prep2.head_seq(),
+        prep2.origin(),
+    )
+    .unwrap()
+    .writer_epoch();
+    assert_eq!(ep2, ep1 + 1);
+    service.set_writer_epoch(AgentId(1), ep2).unwrap();
+
+    // Tick retries leftover ep1 pin -> gets FencedEpoch { current_epoch: 2 } -> MUST NOT re-fence!
+    let rep_old = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| -> Result<MemIo, BlockIoError> { panic!("must not read") },
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_025,
+        )
+        .unwrap();
+    assert_eq!(rep_old.failed_pins.len(), 1);
+    assert!(!service.is_fenced(AgentId(1)));
+    assert_eq!(
+        service
+            .inject_doorbells(&mut ctx, &mut frame, &crypto)
+            .unwrap(),
+        vec![AgentId(1)]
+    );
+    let _ = service
+        .reconcile_lineage(AgentId(1), &mut coordinator, &mut store)
+        .unwrap();
+
+    // Fresh ep2 checkpoint pins cleanly!
+    write_file(&mut fs, b"e", b"new-epoch", 40);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 50, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(rep1.agent_errors.is_empty(), "{:?}", rep1.agent_errors);
+    assert_eq!(rep1.confirmed_pins.len(), 1);
+    assert_eq!(rep1.confirmed_pins[0].writer_epoch, ep2);
+}
+
+/// Fable P2-2: `reconcile_lineage` decodes the head manifest from `ObjectStore`
+/// so forked lineages get exact `manifest.seq` rather than `pinned_history.len() - 1`.
+#[test]
+fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
+    let mut rng = TestRng(0xC110_0012);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x71u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0x72u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0x73u8; 32], 1_000);
+    let parent_lin = [0x74u8; 16];
+    let child_lin = [0x75u8; 16];
+    let ep_p = acquire_epoch_for(
+        &mut coordinator,
+        &identity,
+        &coord_session,
+        parent_lin,
+        &mut rng,
+    );
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                parent_lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep_p,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x76u8; 32]);
+    let mut step = new_step(parent_lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+    let mut last_head = None;
+    for i in 0..3u32 {
+        write_file(&mut fs, b"f", format!("v{i}").as_bytes(), 10 + i as u64);
+        let CheckpointAck::Committed { ack, .. } = fs
+            .checkpoint_for_send_with_step(&mut step, 20 + i as u64, true)
+            .unwrap()
+        else {
+            panic!();
+        };
+        let enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+        push_g2p_ack(&arena, i, &ack);
+        let rep = service
+            .worker_tick(
+                &mut ctx,
+                &mut frame,
+                &mut crypto,
+                |_| Ok(enc.clone()),
+                &mut store,
+                &mut coordinator,
+                &coord_session,
+                &mut rng,
+                1_000 + (i as u64) * 25,
+            )
+            .unwrap();
+        assert!(rep.agent_errors.is_empty());
+        last_head = Some(rep.published[0].manifest_id);
+        for r in drain_p2g_releases(&arena, &mut tail) {
+            step.apply_snap_release(r, fs.pool_mut()).unwrap();
+        }
+    }
+    let m2 = last_head.unwrap();
+
+    // Fork parent at m2 (seq = 2) -> child has pinned_history.len() == 1!
+    coordinator
+        .fork(&coord_session, parent_lin, m2, child_lin)
+        .unwrap();
+    assert_eq!(
+        coordinator
+            .get_lineage(child_lin)
+            .unwrap()
+            .pinned_history
+            .len(),
+        1
+    );
+
+    // Register a fresh service on child_lin and reconcile: MUST return seq = 2 (NOT 0)!
+    let mut child_service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    child_service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                child_lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let reconciled = child_service
+        .reconcile_lineage(AgentId(1), &mut coordinator, &mut store)
+        .unwrap();
+    assert_eq!(reconciled, Some((m2, 2)));
+}
