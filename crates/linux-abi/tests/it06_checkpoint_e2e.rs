@@ -1059,6 +1059,32 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         .service
         .set_writer_epoch(AgentId(2), lease2.writer_epoch())
         .expect("set resumed writer epoch 2");
+    let unreconciled_err = inst2
+        .service
+        .seed_base_from_restore(AgentId(2), &res)
+        .expect_err("seed_base_from_restore must fail when lineage head is unknown");
+    assert!(
+        matches!(
+            unreconciled_err,
+            partition0_io::CheckpointServiceError::PinBatcher(
+                partition0_io::PinBatcherError::ChainMismatch {
+                    expected_base: None,
+                    expected_seq: None,
+                    ..
+                }
+            )
+        ),
+        "expected ChainMismatch with unknown head, got {unreconciled_err:?}"
+    );
+    assert!(
+        inst2
+            .service
+            .streamer()
+            .base_record(AgentId(2))
+            .unwrap()
+            .is_none(),
+        "rejected seed_base_from_restore must leave base unchanged"
+    );
     assert_eq!(
         inst2
             .service
@@ -1531,15 +1557,52 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     write_guest_file(&mut kernel_b, b"shared.txt", &shared_b, 3_000);
     write_guest_file(&mut kernel_b, b"only_b.txt", &only_b, 3_100);
     kernel_b.service_snap_doorbell();
-    let rep_b = inst_b.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_125);
+    store.fail_next_put(partition0_io::ObjectStoreError::IoError);
+    let rep_b_fail = inst_b.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_125);
+    assert!(rep_b_fail.published.is_empty());
+    assert!(inst_b.service.has_pending_publish(AgentId(3)));
+    let mut nonce_b2 = [0u8; 32];
+    rng.fill_bytes(&mut nonce_b2).unwrap();
+    let resume_b2 = partition0_io::acquire_writer_on_resume(
+        &mut coordinator,
+        inst_b.identity.signing_key(),
+        l_fork_b,
+        Some(&m1_manifest),
+        nonce_b2,
+    )
+    .expect("ForkRootResume epoch 2 on fork B");
+    assert_eq!(resume_b2.lease.writer_epoch(), 2);
+    assert_eq!(
+        inst_b
+            .service
+            .rebind_for_fork(&resume_b2.lease, AgentId(3), &mut base_b, real_bp_b)
+            .expect("rebind_for_fork at higher epoch 2"),
+        0
+    );
+    assert!(
+        !inst_b.service.has_pending_publish(AgentId(3)),
+        "higher-epoch rebind_for_fork MUST clear stale epoch-1 pending_publish"
+    );
+    let rep_b_noop = inst_b.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_300);
+    assert!(rep_b_noop.published.is_empty());
+    assert!(rep_b_noop.failed_pins.is_empty());
+    assert_eq!(coordinator.get_lineage(l_fork_b).unwrap().head, Some(m1_id));
+
+    // Next committed checkpoint on fork B publishes and pins cleanly at epoch 2.
+    kernel_b.service_snap_doorbell();
+    write_guest_file(&mut kernel_b, b"only_b.txt", &only_b, 3_200);
+    kernel_b.service_snap_doorbell();
+    let rep_b = inst_b.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_325);
     assert!(rep_b.agent_errors.is_empty(), "{:?}", rep_b.agent_errors);
     assert_eq!(rep_b.published.len(), 1);
     assert_eq!(rep_b.confirmed_pins.len(), 1);
     let m_b_id = rep_b.published[0].manifest_id;
     assert_eq!(rep_b.published[0].manifest.lineage_id, l_fork_b);
-    assert_eq!(rep_b.published[0].manifest.base, Some(m1_id));
+    // `rep_b_fail` released its hold and the subsequent write reclaimed `m1`'s unheld
+    // root block, so P2-1 cleanly falls back to a full send at `(seq = 2, epoch = 2)`.
+    assert!(rep_b.published[0].manifest.base.is_none());
     assert_eq!(rep_b.published[0].manifest.seq, m1_manifest.seq + 1);
-    assert_eq!(rep_b.published[0].manifest.writer_epoch, 1);
+    assert_eq!(rep_b.published[0].manifest.writer_epoch, 2);
     let (chain_b, _) = fetch_and_verify_chain(
         &mut store,
         manifest_prefix,
@@ -1551,7 +1614,7 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     .expect("verify fork B chain");
     assert_eq!(
         chain_b.iter().map(|m| m.manifest_id).collect::<Vec<_>>(),
-        vec![m0_id, m1_id, m_b_id]
+        vec![m_b_id]
     );
 
     // Restore parent, fork A, and fork B independently and assert zero cross-contamination.

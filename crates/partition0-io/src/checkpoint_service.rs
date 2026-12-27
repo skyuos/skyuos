@@ -1220,16 +1220,17 @@ impl CheckpointService {
         )
         .map_err(CheckpointServiceError::WriterEpoch)?;
         let last_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
-        if let Some(state) = self.agents.get_mut(&agent_id) {
-            if same_lineage && already_bound {
-                if lease_epoch > old_epoch {
-                    state.writer_epoch = lease_epoch;
-                    state.fenced = false;
-                } else {
-                    state.fenced = old_fenced;
-                }
-            } else if same_lineage {
-                state.writer_epoch = lease_epoch;
+        if same_lineage && already_bound {
+            if lease_epoch > old_epoch {
+                self.set_writer_epoch(agent_id, lease_epoch)?;
+            } else if let Some(state) = self.agents.get_mut(&agent_id) {
+                state.fenced = old_fenced;
+            }
+        } else if same_lineage {
+            if lease_epoch > old_epoch {
+                self.set_writer_epoch(agent_id, lease_epoch)?;
+            }
+            if let Some(state) = self.agents.get_mut(&agent_id) {
                 state.fenced = if lease_epoch > old_epoch {
                     false
                 } else {
@@ -1237,16 +1238,16 @@ impl CheckpointService {
                 };
                 state.pending_publish = None;
                 state.pending_enqueue = None;
-                state.last_enqueued_seq = last_seq;
-            } else {
-                // Genuinely new fork lineage: allowed to start at epoch 1.
-                state.lineage_id = lineage_id;
-                state.writer_epoch = lease_epoch;
-                state.fenced = false;
-                state.pending_publish = None;
-                state.pending_enqueue = None;
-                state.last_enqueued_seq = last_seq;
+                state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
             }
+        } else if let Some(state) = self.agents.get_mut(&agent_id) {
+            // Genuinely new fork lineage: allowed to start at epoch 1.
+            state.lineage_id = lineage_id;
+            state.writer_epoch = lease_epoch;
+            state.fenced = false;
+            state.pending_publish = None;
+            state.pending_enqueue = None;
+            state.last_enqueued_seq = last_seq;
         }
         Ok(purged)
     }
@@ -1255,9 +1256,10 @@ impl CheckpointService {
     /// root [`BlkPtr`] from a verified `CK09` [`RestoreResult`] so the resumed
     /// writer immediately chains incremental checkpoints off the restored head.
     ///
-    /// Fails closed without mutating state if the restore target does not match
-    /// the lineage's reconciled head in [`PinBatcher`] or if `agent_id` has
-    /// pending publish/enqueue/pin work.
+    /// Fails closed without mutating state unless [`PinBatcher`] already knows
+    /// a lineage head matching both `restore.target_manifest_id` and
+    /// `restore.target_manifest.seq`, and `agent_id` has no pending
+    /// publish/enqueue/pin work.
     pub fn seed_base_from_restore(
         &mut self,
         agent_id: AgentId,
@@ -1281,18 +1283,27 @@ impl CheckpointService {
                 },
             ));
         }
-        if let Some((head, head_seq)) = self.pin_batcher.lineage_head(lineage_id) {
-            if head != restore.target_manifest_id {
-                return Err(CheckpointServiceError::PinBatcher(
-                    PinBatcherError::ChainMismatch {
-                        lineage_id,
-                        expected_base: Some(head),
-                        actual_base: Some(restore.target_manifest_id),
-                        expected_seq: Some(head_seq),
-                        actual_seq: restore.target_manifest.seq,
-                    },
-                ));
-            }
+        let Some((head, head_seq)) = self.pin_batcher.lineage_head(lineage_id) else {
+            return Err(CheckpointServiceError::PinBatcher(
+                PinBatcherError::ChainMismatch {
+                    lineage_id,
+                    expected_base: None,
+                    actual_base: Some(restore.target_manifest_id),
+                    expected_seq: None,
+                    actual_seq: restore.target_manifest.seq,
+                },
+            ));
+        };
+        if head != restore.target_manifest_id || head_seq != restore.target_manifest.seq {
+            return Err(CheckpointServiceError::PinBatcher(
+                PinBatcherError::ChainMismatch {
+                    lineage_id,
+                    expected_base: Some(head),
+                    actual_base: Some(restore.target_manifest_id),
+                    expected_seq: Some(head_seq),
+                    actual_seq: restore.target_manifest.seq,
+                },
+            ));
         }
         if has_pending_local || self.pin_batcher.pending_for_agent(agent_id) > 0 {
             return Err(CheckpointServiceError::InvalidConfig(
