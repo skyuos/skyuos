@@ -508,7 +508,10 @@ pub fn decode_sockopt_value(opt: SocketOption, raw: &[u8]) -> Result<SocketOptio
             let v = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             Ok(SocketOptionValue::Int(v))
         }
-        SocketOption::IpTtl | SocketOption::TcpKeepIdle => {
+        SocketOption::IpTtl
+        | SocketOption::TcpKeepIdle
+        | SocketOption::TcpKeepIntvl
+        | SocketOption::TcpKeepCnt => {
             if raw.len() < 4 {
                 return Err(Errno::EINVAL);
             }
@@ -553,8 +556,6 @@ struct SocketEntry {
     last_readiness: PollEvents,
     sock_type: i32,
     connecting: bool,
-    tcp_keepintvl: i32,
-    tcp_keepcnt: i32,
 }
 
 /// Table owning socket descriptors' [`WaitQueue`]s, refcounts, and underlying `S: SocketOps`.
@@ -837,8 +838,6 @@ impl<S: SocketOps> SocketTable<S> {
             last_readiness,
             sock_type,
             connecting: false,
-            tcp_keepintvl: 75,
-            tcp_keepcnt: 9,
         };
         self.handle_to_obj.insert(handle.to_u64(), obj_id);
         self.queue_to_obj.insert(queue_id, obj_id);
@@ -1409,16 +1408,20 @@ impl<S: SocketOps> SocketTable<S> {
         let (obj_id, ofd_flags) = self.lookup_fd(fds, fd)?;
         let nonblock = ofd_flags.contains(OpenFlags::NONBLOCK) || (msg_flags & MSG_DONTWAIT) != 0;
         let caller_trunc = (msg_flags & MSG_TRUNC) != 0;
-        let (handle, is_dgram) = {
+        let (handle, is_dgram, is_record) = {
             let entry = self.entries.get(&obj_id).ok_or(Errno::EBADF)?;
-            (entry.handle, entry.sock_type == SOCK_DGRAM)
+            (
+                entry.handle,
+                entry.sock_type == SOCK_DGRAM,
+                entry.sock_type == SOCK_DGRAM || entry.sock_type == 5,
+            )
         };
         let recv_flags = RecvFlags {
             dont_wait: nonblock,
             peek: (msg_flags & MSG_PEEK) != 0,
-            // Always request real datagram length for UDP so `recvmsg` can report `MSG_TRUNC`
+            // Always request real record length for UDP/SEQPACKET so `recvmsg` reports `MSG_TRUNC`
             // even when the caller did not pass `MSG_TRUNC` as an input flag.
-            trunc: is_dgram || caller_trunc,
+            trunc: is_record || caller_trunc,
         };
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
@@ -1445,8 +1448,8 @@ impl<S: SocketOps> SocketTable<S> {
         match res {
             Ok((real_len, peer)) => {
                 let copy_len = real_len.min(buf.len());
-                let truncated = is_dgram && real_len > buf.len();
-                let ret_len = if is_dgram && caller_trunc {
+                let truncated = is_record && real_len > buf.len();
+                let ret_len = if is_record && caller_trunc {
                     real_len
                 } else {
                     copy_len
@@ -1571,30 +1574,7 @@ impl<S: SocketOps> SocketTable<S> {
         optname: i32,
         raw_val: &[u8],
     ) -> Result<(), Errno> {
-        let (id, _) = self.lookup_fd(fds, fd)?;
-        if level == 6 && (optname == 5 || optname == 6) {
-            let entry = self.entries.get_mut(&id).ok_or(Errno::EBADF)?;
-            if entry.sock_type != SOCK_STREAM {
-                return Err(Errno::ENOPROTOOPT);
-            }
-            if is_local_handle(entry.handle) && self.local.is_unix(entry.handle) {
-                return Err(Errno::ENOPROTOOPT);
-            }
-            if raw_val.len() < 4 {
-                return Err(Errno::EINVAL);
-            }
-            let v = i32::from_ne_bytes([raw_val[0], raw_val[1], raw_val[2], raw_val[3]]);
-            if v < 1 || (optname == 5 && v > 32767) || (optname == 6 && v > 127) {
-                return Err(Errno::EINVAL);
-            }
-            if optname == 5 {
-                entry.tcp_keepintvl = v;
-            } else {
-                entry.tcp_keepcnt = v;
-            }
-            return Ok(());
-        }
-        let handle = self.entries.get(&id).ok_or(Errno::EBADF)?.handle;
+        let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
         if is_local_handle(handle) {
@@ -1612,23 +1592,7 @@ impl<S: SocketOps> SocketTable<S> {
         level: i32,
         optname: i32,
     ) -> Result<Vec<u8>, Errno> {
-        let (id, _) = self.lookup_fd(fds, fd)?;
-        if level == 6 && (optname == 5 || optname == 6) {
-            let entry = self.entries.get(&id).ok_or(Errno::EBADF)?;
-            if entry.sock_type != SOCK_STREAM {
-                return Err(Errno::ENOPROTOOPT);
-            }
-            if is_local_handle(entry.handle) && self.local.is_unix(entry.handle) {
-                return Err(Errno::ENOPROTOOPT);
-            }
-            let val: i32 = if optname == 5 {
-                entry.tcp_keepintvl
-            } else {
-                entry.tcp_keepcnt
-            };
-            return Ok(val.to_ne_bytes().to_vec());
-        }
-        let handle = self.entries.get(&id).ok_or(Errno::EBADF)?.handle;
+        let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = if is_local_handle(handle) {
             self.local.getsockopt(handle, opt)

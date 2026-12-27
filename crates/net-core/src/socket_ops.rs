@@ -114,6 +114,10 @@ pub const TCP_NODELAY: i32 = 1;
 pub const TCP_MAXSEG: i32 = 2;
 /// `TCP_KEEPIDLE`.
 pub const TCP_KEEPIDLE: i32 = 4;
+/// `TCP_KEEPINTVL`.
+pub const TCP_KEEPINTVL: i32 = 5;
+/// `TCP_KEEPCNT`.
+pub const TCP_KEEPCNT: i32 = 6;
 
 /// `SHUT_RD`.
 pub const SHUT_RD: i32 = 0;
@@ -165,6 +169,10 @@ pub const DEFAULT_EPHEMERAL_PORT_START: u16 = 32_768;
 pub const DEFAULT_EPHEMERAL_PORT_END: u16 = 39_999;
 /// Default TCP keepalive interval in seconds when `SO_KEEPALIVE` is enabled.
 pub const DEFAULT_TCP_KEEPALIVE_SECS: u32 = 7_200;
+/// Default interval between TCP keepalive probes in seconds (`TCP_KEEPINTVL`).
+pub const DEFAULT_TCP_KEEPINTVL_SECS: u32 = 75;
+/// Default number of unacknowledged TCP keepalive probes before timeout (`TCP_KEEPCNT`).
+pub const DEFAULT_TCP_KEEPCNT: u32 = 9;
 /// Default TCP connection/retransmit timeout in nanoseconds (30 s).
 pub const DEFAULT_TCP_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Default TCP listener `SynReceived` handshake timeout in nanoseconds (10 s).
@@ -447,6 +455,10 @@ pub enum SocketOption {
     TcpNoDelay,
     /// `IPPROTO_TCP` / `TCP_KEEPIDLE` (seconds).
     TcpKeepIdle,
+    /// `IPPROTO_TCP` / `TCP_KEEPINTVL` (seconds).
+    TcpKeepIntvl,
+    /// `IPPROTO_TCP` / `TCP_KEEPCNT` (probe count).
+    TcpKeepCnt,
     /// `IPPROTO_TCP` / `TCP_MAXSEG` (read-only; returns `ext_mss`).
     TcpMaxSeg,
 }
@@ -467,6 +479,8 @@ impl SocketOption {
             (IPPROTO_IP, IP_TTL) => Some(Self::IpTtl),
             (IPPROTO_TCP, TCP_NODELAY) => Some(Self::TcpNoDelay),
             (IPPROTO_TCP, TCP_KEEPIDLE) => Some(Self::TcpKeepIdle),
+            (IPPROTO_TCP, TCP_KEEPINTVL) => Some(Self::TcpKeepIntvl),
+            (IPPROTO_TCP, TCP_KEEPCNT) => Some(Self::TcpKeepCnt),
             (IPPROTO_TCP, TCP_MAXSEG) => Some(Self::TcpMaxSeg),
             _ => None,
         }
@@ -860,6 +874,8 @@ struct SocketOptions {
     reuse_port: bool,
     keep_alive: bool,
     keep_idle_secs: u32,
+    keep_intvl_secs: u32,
+    keep_cnt: u32,
     broadcast: bool,
     linger_on: bool,
     linger_secs: u32,
@@ -875,6 +891,8 @@ impl SocketOptions {
             reuse_port: false,
             keep_alive: false,
             keep_idle_secs: DEFAULT_TCP_KEEPALIVE_SECS,
+            keep_intvl_secs: DEFAULT_TCP_KEEPINTVL_SECS,
+            keep_cnt: DEFAULT_TCP_KEEPCNT,
             broadcast: false,
             linger_on: false,
             linger_secs: 0,
@@ -923,6 +941,8 @@ enum SocketProtocolState {
         timeout_started_ns: Option<u64>,
         last_send_queue: usize,
         last_recv_queue: usize,
+        keepalive_idle_since_ns: Option<u64>,
+        keepalive_probes_sent: u32,
         local_addr: Option<SocketAddrV4>,
         last_peer: Option<SocketAddrV4>,
     },
@@ -1256,6 +1276,8 @@ impl SmoltcpSocketTable {
                 timeout_started_ns: None,
                 last_send_queue: 0,
                 last_recv_queue: 0,
+                keepalive_idle_since_ns: None,
+                keepalive_probes_sent: 0,
                 local_addr: None,
                 last_peer: None,
             }
@@ -1516,6 +1538,8 @@ impl SmoltcpSocketTable {
                 timeout_started_ns: None,
                 last_send_queue: 0,
                 last_recv_queue: 0,
+                keepalive_idle_since_ns: None,
+                keepalive_probes_sent: 0,
                 local_addr: Some(endpoint),
                 last_peer: None,
             };
@@ -1627,6 +1651,8 @@ impl SmoltcpSocketTable {
                     timeout_started_ns: None,
                     last_send_queue: 0,
                     last_recv_queue: 0,
+                    keepalive_idle_since_ns: None,
+                    keepalive_probes_sent: 0,
                     local_addr: Some(pending.local),
                     last_peer: Some(pending.peer),
                 },
@@ -2502,6 +2528,18 @@ impl SmoltcpSocketTable {
                 }
                 SocketOptionValue::U32(entry.options.keep_idle_secs)
             }
+            SocketOption::TcpKeepIntvl => {
+                if !is_tcp {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                SocketOptionValue::U32(entry.options.keep_intvl_secs)
+            }
+            SocketOption::TcpKeepCnt => {
+                if !is_tcp {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                SocketOptionValue::U32(entry.options.keep_cnt)
+            }
             SocketOption::TcpMaxSeg => {
                 if !is_tcp {
                     return Err(SocketError::NoProtocolOption);
@@ -2562,10 +2600,30 @@ impl SmoltcpSocketTable {
                         return Err(SocketError::NoProtocolOption);
                     }
                     let secs = value.as_u32()?;
-                    if secs == 0 {
+                    if secs == 0 || secs > 32_767 {
                         return Err(SocketError::InvalidArgument);
                     }
                     entry.options.keep_idle_secs = secs;
+                }
+                SocketOption::TcpKeepIntvl => {
+                    if !is_tcp {
+                        return Err(SocketError::NoProtocolOption);
+                    }
+                    let secs = value.as_u32()?;
+                    if secs == 0 || secs > 32_767 {
+                        return Err(SocketError::InvalidArgument);
+                    }
+                    entry.options.keep_intvl_secs = secs;
+                }
+                SocketOption::TcpKeepCnt => {
+                    if !is_tcp {
+                        return Err(SocketError::NoProtocolOption);
+                    }
+                    let cnt = value.as_u32()?;
+                    if cnt == 0 || cnt > 127 {
+                        return Err(SocketError::InvalidArgument);
+                    }
+                    entry.options.keep_cnt = cnt;
                 }
                 SocketOption::SendBuf | SocketOption::RecvBuf => {
                     // Ring capacities are strictly bounded by SocketTableConfig; accept non-negative
@@ -2825,6 +2883,8 @@ impl SmoltcpSocketTable {
                     timeout_started_ns,
                     last_send_queue,
                     last_recv_queue,
+                    keepalive_idle_since_ns,
+                    keepalive_probes_sent,
                     last_peer,
                     ..
                 } => {
@@ -2864,7 +2924,62 @@ impl SmoltcpSocketTable {
                         *peer_closed = true;
                     }
 
-                    if st == tcp::State::Closed && *last_state != tcp::State::Closed {
+                    // Track and enforce TCP keepalive probes (KEEPIDLE -> KEEPINTVL * KEEPCNT).
+                    let mut keepalive_aborted = false;
+                    if let Some(now_ns) = poll_now_ns {
+                        if entry.options.keep_alive && st == tcp::State::Established {
+                            let activity = *last_state != tcp::State::Established
+                                || cur_recv_q != *last_recv_queue
+                                || cur_send_q < *last_send_queue;
+                            if activity || keepalive_idle_since_ns.is_none() {
+                                *keepalive_idle_since_ns = Some(now_ns);
+                                *keepalive_probes_sent = 0;
+                                self.sockets
+                                    .get_mut::<tcp::Socket<'_>>(*handle)
+                                    .set_keep_alive(Some(Duration::from_secs(u64::from(
+                                        entry.options.keep_idle_secs.max(1),
+                                    ))));
+                            } else if let Some(since) = *keepalive_idle_since_ns {
+                                let idle_ns = u64::from(entry.options.keep_idle_secs.max(1))
+                                    .saturating_mul(1_000_000_000);
+                                let intvl_ns = u64::from(entry.options.keep_intvl_secs.max(1))
+                                    .saturating_mul(1_000_000_000);
+                                let next_probe_ns = since.saturating_add(idle_ns).saturating_add(
+                                    u64::from(*keepalive_probes_sent).saturating_mul(intvl_ns),
+                                );
+                                if now_ns >= next_probe_ns {
+                                    if *keepalive_probes_sent >= entry.options.keep_cnt {
+                                        self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
+                                        *reset_detected = true;
+                                        entry.pending_error = Some(SocketError::TimedOut);
+                                        *timeout_armed = false;
+                                        *timeout_started_ns = None;
+                                        *keepalive_idle_since_ns = None;
+                                        *keepalive_probes_sent = 0;
+                                        *last_send_queue = 0;
+                                        *last_recv_queue = 0;
+                                        *last_state = tcp::State::Closed;
+                                        keepalive_aborted = true;
+                                    } else {
+                                        *keepalive_probes_sent =
+                                            keepalive_probes_sent.saturating_add(1);
+                                        self.sockets
+                                            .get_mut::<tcp::Socket<'_>>(*handle)
+                                            .set_keep_alive(Some(Duration::from_secs(u64::from(
+                                                entry.options.keep_intvl_secs.max(1),
+                                            ))));
+                                    }
+                                }
+                            }
+                        } else {
+                            *keepalive_idle_since_ns = None;
+                            *keepalive_probes_sent = 0;
+                        }
+                    }
+
+                    if keepalive_aborted {
+                        // Fall through to refresh_cached_readiness so waiters wake with ETIMEDOUT.
+                    } else if st == tcp::State::Closed && *last_state != tcp::State::Closed {
                         let timed_out = !tuple_cleared
                             || (*timeout_armed
                                 && poll_now_ns.is_some_and(|now_ns| {

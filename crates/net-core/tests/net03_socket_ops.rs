@@ -2174,3 +2174,66 @@ fn pending_close_absolute_lifetime_caps_trickling_peer() {
     let _ = client.poll(now);
     assert_eq!(client.table().pending_close_count(), 0);
 }
+
+#[test]
+fn tcp_keepintvl_and_keepcnt_enforce_timeout_on_silent_peer() {
+    let (mut client, mut server, _wire) = make_pair(1500, 1460, |_| {});
+    let mut now = 0u64;
+
+    let listener = server.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    server
+        .bind(listener, SocketAddrV4::new(SERVER_IP, 9100))
+        .unwrap();
+    server.listen(listener, 4).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9100)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 20);
+    let (_conn, _peer) = server.accept(listener).unwrap();
+
+    // Enable keepalive with idle=2s, intvl=1s, cnt=3 -> silent timeout after 2 + 3*1 = 5s.
+    client
+        .setsockopt(cli, SocketOption::KeepAlive, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(2))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIntvl, SocketOptionValue::U32(1))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepCnt, SocketOptionValue::U32(3))
+        .unwrap();
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::TcpKeepIntvl).unwrap(),
+        SocketOptionValue::U32(1)
+    );
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::TcpKeepCnt).unwrap(),
+        SocketOptionValue::U32(3)
+    );
+
+    // First poll stamps keepalive_idle_since_ns = now.
+    let _ = client.poll(now);
+    // Advance through idle (2s) and 3 silent probe intervals without pumping server.
+    for delta_s in [2u64, 1, 1] {
+        now += delta_s * 1_000_000_000;
+        let _ = client.poll(now);
+        assert_eq!(
+            client.getsockopt(cli, SocketOption::Error).unwrap(),
+            SocketOptionValue::Int(0),
+            "should not time out before cnt probes expire (now={}s)",
+            now / 1_000_000_000
+        );
+    }
+    // At exact idle (2s) + cnt (3) * intvl (1s) = 5s, keepalive aborts with ETIMEDOUT.
+    now += 1_000_000_000;
+    let _ = client.poll(now);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error).unwrap(),
+        SocketOptionValue::Int(SocketError::TimedOut.to_errno())
+    );
+}

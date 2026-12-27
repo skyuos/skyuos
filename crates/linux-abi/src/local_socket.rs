@@ -1532,6 +1532,24 @@ impl LocalSocketState {
                 }
                 s.tcp_keep_idle = n as u32;
             }
+            SocketOption::TcpKeepIntvl => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                let n = as_int(value)?;
+                if !(1..=32_767).contains(&n) {
+                    return Err(SocketError::InvalidArgument);
+                }
+            }
+            SocketOption::TcpKeepCnt => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                let n = as_int(value)?;
+                if !(1..=127).contains(&n) {
+                    return Err(SocketError::InvalidArgument);
+                }
+            }
             SocketOption::Linger => match value {
                 SocketOptionValue::Linger { onoff, linger_secs } => {
                     s.linger_onoff = onoff;
@@ -1571,8 +1589,28 @@ impl LocalSocketState {
             SocketOption::RecvBuf => SocketOptionValue::Int(s.rcvbuf),
             SocketOption::IpTtl => SocketOptionValue::U32(s.ip_ttl),
             SocketOption::TcpKeepIdle => SocketOptionValue::U32(s.tcp_keep_idle),
+            SocketOption::TcpKeepIntvl => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                s.set_options
+                    .iter()
+                    .find(|(o, _)| *o == SocketOption::TcpKeepIntvl)
+                    .map_or(SocketOptionValue::U32(75), |(_, v)| *v)
+            }
+            SocketOption::TcpKeepCnt => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                s.set_options
+                    .iter()
+                    .find(|(o, _)| *o == SocketOption::TcpKeepCnt)
+                    .map_or(SocketOptionValue::U32(9), |(_, v)| *v)
+            }
             SocketOption::TcpMaxSeg => SocketOptionValue::U32(1460),
-            SocketOption::Type => SocketOptionValue::Int(s.sock_type),
+            SocketOption::Type => {
+                SocketOptionValue::Int(if s.is_seqpacket { 5 } else { s.sock_type })
+            }
             SocketOption::Error => {
                 let e = s.so_error;
                 s.so_error = 0;

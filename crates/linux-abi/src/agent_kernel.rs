@@ -1958,6 +1958,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         Ok(Some(0))
                     }
                     Err(_) => {
+                        if has_signal {
+                            self.file_locks.remove_waiter(tid);
+                            return Err(Errno::EINTR);
+                        }
                         self.file_locks.add_waiter(tid, handle);
                         self.pending_syscall.insert(
                             tid,
@@ -4252,11 +4256,11 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 sockets.retain_ofd(ofd)
             }
             OfdKind::Custom(_) => self.pseudo_fs.retain_ofd(ofd),
-            OfdKind::Stdin
-            | OfdKind::Stdout
-            | OfdKind::Stderr
-            | OfdKind::File(_)
-            | OfdKind::Dir(_) => Ok(()),
+            OfdKind::File(_) => {
+                self.file_locks.retain_ofd(ofd.lock_id);
+                Ok(())
+            }
+            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Dir(_) => Ok(()),
         }
     }
 
@@ -5257,13 +5261,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         sys_read_stdin(fds, fd, buf_va, len)?
                     }
                     OfdKind::File(handle) => {
-                        let mut total = 0u64;
-                        let mut rem_len = len;
-                        if rem_len == 0 {
-                            let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                            sys_read_file(frame, task, fds, self.fs, fd, buf_va, 0)?
+                        let readable = self
+                            .procs
+                            .fd_table(fd_id)
+                            .ok_or(Errno::EBADF)?
+                            .0
+                            .get(fd)?
+                            .flags
+                            .is_readable();
+                        if !readable {
+                            return Err(Errno::EBADF);
+                        }
+                        if len == 0 {
+                            0
                         } else {
-                            let file_size = self.fs.getattr(handle).map_or(0, |a| a.size);
+                            let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
+                            let mut total = 0u64;
+                            let mut rem_len = len;
                             let mut cur_va = buf_va;
                             while rem_len > 0 {
                                 let off = self
@@ -5290,8 +5304,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 }
                                 let (fds, _) =
                                     self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                                let got =
-                                    sys_read_file(frame, task, fds, self.fs, fd, cur_va, chunk)?;
+                                let got = match sys_read_file(
+                                    frame, task, fds, self.fs, fd, cur_va, chunk,
+                                ) {
+                                    Ok(g) => g,
+                                    Err(err) => {
+                                        if total > 0 {
+                                            break;
+                                        }
+                                        return Err(err);
+                                    }
+                                };
                                 if got == 0 {
                                     break;
                                 }
@@ -5546,8 +5569,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 }
                                 let (fds, _) =
                                     self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                                let w =
-                                    sys_write_file(frame, task, fds, self.fs, fd, cur_va, chunk)?;
+                                let w = match sys_write_file(
+                                    frame, task, fds, self.fs, fd, cur_va, chunk,
+                                ) {
+                                    Ok(w) => w,
+                                    Err(err) => {
+                                        if total > 0 {
+                                            break;
+                                        }
+                                        return Err(err);
+                                    }
+                                };
                                 total = total.saturating_add(w);
                                 cur_va = cur_va.saturating_add(w);
                                 rem = rem.saturating_sub(w as usize);
@@ -6044,22 +6076,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if offset < 0 {
                     return Err(Errno::EINVAL);
                 }
-                let kind = self
-                    .procs
-                    .fd_table(fd_id)
-                    .ok_or(Errno::EBADF)?
-                    .0
-                    .get(fd)?
-                    .kind;
-                let OfdKind::File(handle) = kind else {
-                    return Err(Errno::ESPIPE);
+                let (handle, readable) = {
+                    let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                    let OfdKind::File(h) = ofd.kind else {
+                        return Err(Errno::ESPIPE);
+                    };
+                    (h, ofd.flags.is_readable())
                 };
-                if len == 0 {
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let n = sys_pread64(frame, task, fds, self.fs, fd, buf_va, 0, offset)?;
-                    return Ok(SyscallOutcome::Return(n));
+                if !readable {
+                    return Err(Errno::EBADF);
                 }
-                let file_size = self.fs.getattr(handle).map_or(0, |a| a.size);
+                if len == 0 {
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
                 let mut total = 0u64;
                 let mut rem_len = len;
                 let mut cur_va = buf_va;
@@ -6078,8 +6108,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         return Err(err);
                     }
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let got =
-                        sys_pread64(frame, task, fds, self.fs, fd, cur_va, chunk, cur_off as i64)?;
+                    let got = match sys_pread64(
+                        frame,
+                        task,
+                        fds,
+                        self.fs,
+                        fd,
+                        cur_va,
+                        chunk,
+                        cur_off as i64,
+                    ) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
                     if got == 0 {
                         break;
                     }
@@ -6128,8 +6174,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         return Err(err);
                     }
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let w =
-                        sys_pwrite64(frame, task, fds, self.fs, fd, cur_va, chunk, cur_off as i64)?;
+                    let w = match sys_pwrite64(
+                        frame,
+                        task,
+                        fds,
+                        self.fs,
+                        fd,
+                        cur_va,
+                        chunk,
+                        cur_off as i64,
+                    ) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
                     total = total.saturating_add(w);
                     cur_va = cur_va.saturating_add(w);
                     cur_off = cur_off.saturating_add(w);
@@ -6227,6 +6289,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     flags,
                     mode,
                 )?;
+                if let Ok(ofd) = fds.get_mut(fd as i32) {
+                    if matches!(ofd.kind, OfdKind::File(_)) && ofd.lock_id == 0 {
+                        ofd.lock_id = self.file_locks.alloc_ofd_id();
+                    }
+                }
                 Ok(SyscallOutcome::Return(fd))
             }
             SYS_CLOSE => {
@@ -6852,24 +6919,53 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(fds.dup(args.args[0] as i32)? as u64))
             }
             SYS_DUP2 => {
-                let (new_fd, replaced) = {
+                let oldfd = args.args[0] as i32;
+                let newfd = args.args[1] as i32;
+                let (new_fd, replaced, replaced_file) = {
                     let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                    fds.dup2_replacing(args.args[0] as i32, args.args[1] as i32)?
+                    let prev_file = if oldfd != newfd {
+                        fds.get(newfd).ok().and_then(|o| match o.kind {
+                            OfdKind::File(h) => Some(h),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    let (nf, rep) = fds.dup2_replacing(oldfd, newfd)?;
+                    (nf, rep, prev_file)
                 };
+                if let Some(h) = replaced_file {
+                    for wtid in self.file_locks.release_pid(h, task.tgid) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
+                }
                 if let Some(ofd) = replaced {
                     self.release_ofd(&ofd);
                 }
                 Ok(SyscallOutcome::Return(new_fd as u64))
             }
             SYS_DUP3 => {
-                let (new_fd, replaced) = {
+                let oldfd = args.args[0] as i32;
+                let newfd = args.args[1] as i32;
+                let flags = args.args[2] as u32;
+                let (new_fd, replaced, replaced_file) = {
                     let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                    fds.dup3_replacing(
-                        args.args[0] as i32,
-                        args.args[1] as i32,
-                        args.args[2] as u32,
-                    )?
+                    let prev_file = if oldfd != newfd {
+                        fds.get(newfd).ok().and_then(|o| match o.kind {
+                            OfdKind::File(h) => Some(h),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    let (nf, rep) = fds.dup3_replacing(oldfd, newfd, flags)?;
+                    (nf, rep, prev_file)
                 };
+                if let Some(h) = replaced_file {
+                    for wtid in self.file_locks.release_pid(h, task.tgid) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
+                }
                 if let Some(ofd) = replaced {
                     self.release_ofd(&ofd);
                 }
@@ -8092,9 +8188,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             self.procs.addr_space_mut(exec_as_id).ok_or(Errno::EINVAL)?;
                         core::mem::take(vmas)
                     };
-                    let inner = {
+                    let (inner, cloexec_files) = {
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        execve_elf_at(
+                        let mut cloexec_files = Vec::new();
+                        for fd in 0..(fds.max_fds() as i32) {
+                            if fds.get_fd_flags(fd).is_ok_and(|f| f.is_cloexec()) {
+                                if let Ok(ofd) = fds.get(fd) {
+                                    if let OfdKind::File(h) = ofd.kind {
+                                        cloexec_files.push(h);
+                                    }
+                                }
+                            }
+                        }
+                        let inner = execve_elf_at(
                             frame.user_space_mut(),
                             self.frame_alloc,
                             self.file_cache,
@@ -8106,14 +8212,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             base_dir,
                             &path,
                             &params,
-                        )
+                        );
+                        (inner, cloexec_files)
                     };
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
                     }
-                    inner
+                    inner.map(|ok| (ok, cloexec_files))
                 };
-                let res = match res {
+                let (res, cloexec_files) = match res {
                     Ok(ok) => ok,
                     Err(e) => {
                         if let Some((old_as_id, old_asid, new_as_id, new_asid)) = detached {
@@ -8128,6 +8235,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if let Some((old_asid, mut pending_vmas)) = res.pending_teardown {
                     let _ =
                         pending_vmas.teardown(frame.user_space_mut(), self.frame_alloc, old_asid);
+                }
+                for h in cloexec_files {
+                    for wtid in self.file_locks.release_pid(h, task.tgid) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
                 }
                 for closed_ofd in &res.cloexec_closed {
                     self.release_ofd(closed_ofd);

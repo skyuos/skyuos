@@ -167,6 +167,7 @@ struct LockWaiter {
 #[derive(Clone, Debug)]
 pub struct FileLockTable {
     next_ofd_id: u64,
+    ofd_refs: BTreeMap<u64, usize>,
     locks: BTreeMap<ObjHandle, Vec<FileLockEntry>>,
     waiters: Vec<LockWaiter>,
 }
@@ -182,16 +183,29 @@ impl FileLockTable {
     pub const fn new() -> Self {
         Self {
             next_ofd_id: 1,
+            ofd_refs: BTreeMap::new(),
             locks: BTreeMap::new(),
             waiters: Vec::new(),
         }
     }
 
-    /// Allocates a globally unique non-zero OFD lock owner ID.
+    /// Allocates a globally unique non-zero OFD lock owner ID with refcount `1`.
     pub fn alloc_ofd_id(&mut self) -> u64 {
         let id = self.next_ofd_id;
         self.next_ofd_id = self.next_ofd_id.saturating_add(1).max(1);
+        self.ofd_refs.insert(id, 1);
         id
+    }
+
+    /// Increments the global refcount for an inherited OFD lock owner ID (e.g. across `fork`).
+    pub fn retain_ofd(&mut self, lock_id: u64) {
+        if lock_id == 0 {
+            return;
+        }
+        self.ofd_refs
+            .entry(lock_id)
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
     }
 
     /// Probes whether `probe` conflicts with any active lock on `handle`.
@@ -301,10 +315,18 @@ impl FileLockTable {
         }
     }
 
-    /// Releases all OFD-scoped locks (`flock` and `F_OFD_*`) held by `lock_id` on `handle`.
+    /// Decrements the global refcount for `lock_id` and releases all OFD-scoped locks (`flock`
+    /// and `F_OFD_*`) held by it on `handle` only when the last reference closes.
     pub fn release_ofd(&mut self, handle: ObjHandle, lock_id: u64) -> Vec<TaskId> {
         if lock_id == 0 {
             return Vec::new();
+        }
+        if let Some(count) = self.ofd_refs.get_mut(&lock_id) {
+            if *count > 1 {
+                *count -= 1;
+                return Vec::new();
+            }
+            self.ofd_refs.remove(&lock_id);
         }
         let owner = LockOwner::Ofd(lock_id);
         let mut woken = self.unlock(handle, owner, true, 0, u64::MAX);

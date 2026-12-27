@@ -1047,3 +1047,353 @@ fn agent_kernel_short_write_and_short_read_on_second_chunk_fault() {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn file_lock_table_refcounts_ofd_across_fork() {
+    let mut table = FileLockTable::new();
+    let h = ObjHandle::new(snapfs_core::ObjectId(42), 1);
+    let ofd1_id = table.alloc_ofd_id();
+    let ofd2_id = table.alloc_ofd_id();
+    let ofd1 = LockOwner::Ofd(ofd1_id);
+    let ofd2 = LockOwner::Ofd(ofd2_id);
+    let waiter = TaskId::new(9).unwrap();
+
+    // Parent locks before fork; child inherits and retains refcount -> refcount = 2.
+    let ex = FileLockEntry {
+        owner: ofd1,
+        exclusive: true,
+        start: 0,
+        end: u64::MAX,
+        is_flock: true,
+    };
+    assert_eq!(table.try_set_lock(h, ex), Ok(vec![]));
+    table.retain_ofd(ofd1_id);
+    table.add_waiter(waiter, h);
+
+    // Child exiting drops refcount 2 -> 1; lock MUST still be held and waiter NOT woken.
+    assert!(table.release_ofd(h, ofd1_id).is_empty());
+    assert!(table
+        .try_set_lock(h, FileLockEntry { owner: ofd2, ..ex })
+        .is_err());
+
+    // Parent exiting drops refcount 1 -> 0; lock releases and waiter wakes.
+    assert_eq!(table.release_ofd(h, ofd1_id), vec![waiter]);
+    assert!(table
+        .try_set_lock(h, FileLockEntry { owner: ofd2, ..ex })
+        .is_ok());
+}
+
+#[test]
+fn agent_kernel_fork_preserves_flock_and_dup2_releases_posix_lock() {
+    use linux_abi::syscall::{SYS_DUP2, SYS_FORK};
+    let step = Arc::new(AtomicUsize::new(0));
+    let child_done = Arc::new(AtomicBool::new(false));
+    let fd1 = Arc::new(AtomicUsize::new(0));
+    let fd2 = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let cd = child_done.clone();
+    let f1 = fd1.clone();
+    let f2 = fd2.clone();
+
+    let code = run_kernel(
+        &[("/f", b"data")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                // Forked child closes inherited fd1 and exits immediately.
+                if !cd.swap(true, Ordering::SeqCst) {
+                    return syscall_exit(
+                        SYS_CLOSE,
+                        f1.load(Ordering::SeqCst) as u64,
+                        0,
+                        0,
+                        0,
+                        regs,
+                    );
+                }
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs);
+            }
+            let k = s.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                1 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/f\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                2 => {
+                    f1.store(regs.rax as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                3 => {
+                    f2.store(regs.rax as usize, Ordering::SeqCst);
+                    // Acquire flock on fd1 BEFORE fork.
+                    syscall_exit(
+                        SYS_FLOCK,
+                        f1.load(Ordering::SeqCst) as u64,
+                        LOCK_EX | LOCK_NB,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, regs)
+                }
+                5 => {
+                    let child = regs.rax;
+                    assert!(child >= 2);
+                    syscall_exit(SYS_WAIT4, child, SCRATCH_VA + 128, 0, 0, regs)
+                }
+                6 => {
+                    // After child exited, parent MUST still hold flock on fd1 (fd2 gets EAGAIN).
+                    syscall_exit(
+                        SYS_FLOCK,
+                        f2.load(Ordering::SeqCst) as u64,
+                        LOCK_EX | LOCK_NB,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, Errno::EAGAIN.to_linux_ret());
+                    // Set POSIX F_SETLK write lock on fd1.
+                    let fl = FlockArg {
+                        l_type: 1,
+                        l_whence: 0,
+                        l_start: 0,
+                        l_len: 4,
+                        l_pid: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, &fl.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_FCNTL,
+                        f1.load(Ordering::SeqCst) as u64,
+                        6,
+                        SCRATCH_VA + 64,
+                        0,
+                        regs,
+                    )
+                }
+                8 => {
+                    assert_eq!(regs.rax, 0);
+                    // dup2(fd1, fd1) MUST be a no-op preserving the POSIX lock.
+                    let fd = f1.load(Ordering::SeqCst) as u64;
+                    syscall_exit(SYS_DUP2, fd, fd, 0, 0, regs)
+                }
+                9 => {
+                    assert_eq!(regs.rax, f1.load(Ordering::SeqCst) as u64);
+                    // F_OFD_GETLK on fd2 must still see conflict from PID 1's POSIX lock.
+                    let probe = FlockArg {
+                        l_type: 1,
+                        l_whence: 0,
+                        l_start: 0,
+                        l_len: 4,
+                        l_pid: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, &probe.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_FCNTL,
+                        f2.load(Ordering::SeqCst) as u64,
+                        36,
+                        SCRATCH_VA + 160,
+                        0,
+                        regs,
+                    )
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut raw = [0u8; FlockArg::SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 160, &mut raw)
+                        .unwrap();
+                    assert_eq!(FlockArg::from_le_bytes(&raw).unwrap().l_type, 1);
+                    // dup2(1, fd1) replaces fd1 and MUST drop PID 1's POSIX lock!
+                    syscall_exit(SYS_DUP2, 1, f1.load(Ordering::SeqCst) as u64, 0, 0, regs)
+                }
+                11 => {
+                    assert_eq!(regs.rax, f1.load(Ordering::SeqCst) as u64);
+                    let probe = FlockArg {
+                        l_type: 1,
+                        l_whence: 0,
+                        l_start: 0,
+                        l_len: 4,
+                        l_pid: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, &probe.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_FCNTL,
+                        f2.load(Ordering::SeqCst) as u64,
+                        36,
+                        SCRATCH_VA + 160,
+                        0,
+                        regs,
+                    )
+                }
+                12 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut raw = [0u8; FlockArg::SIZE];
+                    mem.copy_from_user(asid, SCRATCH_VA + 160, &mut raw)
+                        .unwrap();
+                    assert_eq!(FlockArg::from_le_bytes(&raw).unwrap().l_type, 2); // F_UNLCK
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, regs),
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn agent_kernel_eof_read_checks_access_and_pwrite64_preserves_partial_at_max_size() {
+    use linux_abi::syscall::{SYS_PREAD64, SYS_PWRITE64};
+    const O_WRONLY: u64 = 1;
+    let step = Arc::new(AtomicUsize::new(0));
+    let fd_wo = Arc::new(AtomicUsize::new(0));
+    let fd_rw = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let fwo = fd_wo.clone();
+    let frw = fd_rw.clone();
+    let buf_va = SCRATCH_VA + 0x10_0000;
+    let max_off = snapfs_core::MAX_FILE_SIZE - 65_536;
+
+    let code = run_kernel(
+        &[("/e", b"")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            let k = s.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                1 => syscall_exit(SYS_MMAP, buf_va, 68 * 1024, 3, MAP_PRIV_ANON_FIXED, regs),
+                2 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/e\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_WRONLY, 0, regs)
+                }
+                3 => {
+                    let fd = regs.rax;
+                    fwo.store(fd as usize, Ordering::SeqCst);
+                    // EOF read on O_WRONLY must return EBADF, not 0.
+                    syscall_exit(SYS_READ, fd, buf_va, 16, 0, regs)
+                }
+                4 => {
+                    assert_eq!(regs.rax, Errno::EBADF.to_linux_ret());
+                    syscall_exit(
+                        SYS_PREAD64,
+                        fwo.load(Ordering::SeqCst) as u64,
+                        buf_va,
+                        16,
+                        0,
+                        regs,
+                    )
+                }
+                5 => {
+                    assert_eq!(regs.rax, Errno::EBADF.to_linux_ret());
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                6 => {
+                    let fd = regs.rax;
+                    frw.store(fd as usize, Ordering::SeqCst);
+                    // EOF read on readable empty file returns 0.
+                    syscall_exit(SYS_READ, fd, buf_va, 16, 0, regs)
+                }
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    // 68 KiB pwrite64 at MAX_FILE_SIZE - 65536 commits 65536 instead of hiding behind EINVAL.
+                    syscall_exit(
+                        SYS_PWRITE64,
+                        frw.load(Ordering::SeqCst) as u64,
+                        buf_va,
+                        68 * 1024,
+                        max_off,
+                        regs,
+                    )
+                }
+                8 => {
+                    assert_eq!(regs.rax, 65_536);
+                    // First-chunk write past MAX_FILE_SIZE fails cleanly.
+                    syscall_exit(
+                        SYS_PWRITE64,
+                        frw.load(Ordering::SeqCst) as u64,
+                        buf_va,
+                        64,
+                        snapfs_core::MAX_FILE_SIZE,
+                        regs,
+                    )
+                }
+                9 => {
+                    assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, regs),
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn unix_seqpacket_so_type_and_msg_trunc_via_socket_table() {
+    use linux_abi::socket_syscalls::{SocketOpOutcome, MSG_TRUNC, SOL_SOCKET, SO_TYPE};
+    let mut fds = FDTable::new(16);
+    let mut table = SocketTable::new(minimal_stack());
+    let (s0, s1) = table
+        .sys_socketpair(&mut fds, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)
+        .unwrap();
+
+    // SO_TYPE must report SOCK_SEQPACKET (5), not SOCK_DGRAM (2).
+    assert_eq!(
+        table.sys_getsockopt(&fds, s0, SOL_SOCKET, SO_TYPE).unwrap(),
+        5i32.to_ne_bytes()
+    );
+
+    // Send two 6-byte records and read into a 2-byte buffer without and with input MSG_TRUNC.
+    assert!(matches!(
+        table
+            .sys_sendto_for_task(&fds, s1, b"abcdef", 0, None, None)
+            .unwrap(),
+        SocketOpOutcome::Ready(6)
+    ));
+    assert!(matches!(
+        table
+            .sys_sendto_for_task(&fds, s1, b"123456", 0, None, None)
+            .unwrap(),
+        SocketOpOutcome::Ready(6)
+    ));
+
+    let mut small = [0u8; 2];
+    let SocketOpOutcome::Ready(r1) = table
+        .sys_recvfrom_detailed_for_task(&fds, s0, &mut small, 0, None)
+        .unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    assert_eq!((r1.ret_len, r1.copy_len, r1.truncated), (2, 2, true));
+    assert_eq!(&small, b"ab");
+
+    let SocketOpOutcome::Ready(r2) = table
+        .sys_recvfrom_detailed_for_task(&fds, s0, &mut small, MSG_TRUNC, None)
+        .unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    assert_eq!((r2.ret_len, r2.copy_len, r2.truncated), (6, 2, true));
+    assert_eq!(&small, b"12");
+}
