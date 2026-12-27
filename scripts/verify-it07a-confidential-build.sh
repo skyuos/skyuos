@@ -35,6 +35,12 @@ check_elf_symbols() {
     exit 1
   fi
 
+  # Guard against stripped ELFs falsely passing negative symbol checks.
+  if ! grep -qE '(^|[[:space:]])_start$' "${SYM_FILE}"; then
+    echo "error: expected known symbol '_start' not found in ${elf_path} (is the ELF stripped?)" >&2
+    exit 1
+  fi
+
   local found_any=0
   local forbidden
   for forbidden in "console_write" "FixedKeyTestProvider"; do
