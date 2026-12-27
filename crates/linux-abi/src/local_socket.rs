@@ -359,7 +359,9 @@ impl LocalSocketState {
                                 && (la.ip == addr_ip
                                     || la.ip == [0, 0, 0, 0]
                                     || addr_ip == [0, 0, 0, 0])
-                                && !(reuse_addr && other.reuse_addr && !other.listening)
+                                && !(reuse_addr
+                                    && !other.listening
+                                    && (other.reuse_addr || other.peer_handle.is_some()))
                         })
                 })
         } else {
@@ -437,6 +439,22 @@ impl LocalSocketState {
     ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
         let s = self.sockets.get(&LocalSock::key_of(handle))?;
         Some((s.domain, s.sock_type, s.local_addr))
+    }
+
+    /// Returns `true` if `handle` is currently a listening `SOCK_STREAM` socket.
+    pub fn is_listening(&self, handle: SocketHandleId) -> bool {
+        self.sockets
+            .get(&LocalSock::key_of(handle))
+            .is_some_and(|s| s.listening)
+    }
+
+    /// Updates the connected peer address filter on a local `SOCK_DGRAM` socket (used to sync
+    /// connected wildcard UDP sockets with their loopback mirror).
+    pub fn set_connected_peer(&mut self, handle: SocketHandleId, peer: Option<SocketAddrV4>) {
+        if let Some(s) = self.sockets.get_mut(&LocalSock::key_of(handle)) {
+            s.peer_addr = peer;
+            self.mark_dirty(handle);
+        }
     }
 
     /// Returns socket options explicitly configured on `handle` (in insertion/update order)
@@ -685,7 +703,7 @@ impl LocalSocketState {
         &mut self,
         handle: SocketHandleId,
         data: &[u8],
-        _flags: SendFlags,
+        flags: SendFlags,
         dest: Option<SocketAddrV4>,
     ) -> Result<usize, SocketError> {
         let key = LocalSock::key_of(handle);
@@ -720,11 +738,14 @@ impl LocalSocketState {
                 return Err(SocketError::BrokenPipe);
             }
             let avail = LOCAL_BUF_CAP.saturating_sub(target.rx_stream.len());
-            if avail == 0 {
+            let global_avail = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
+            let max_send = avail.min(global_avail);
+            if max_send == 0 {
                 return Err(SocketError::WouldBlock);
             }
-            let n = data.len().min(avail);
+            let n = data.len().min(max_send);
             target.rx_stream.extend(&data[..n]);
+            self.total_dgram_mem = self.total_dgram_mem.saturating_add(n);
             self.mark_dirty(target_h);
             self.mark_dirty(handle);
             Ok(n)
@@ -772,10 +793,24 @@ impl LocalSocketState {
                 .sockets
                 .get_mut(&LocalSock::key_of(target_h))
                 .ok_or(SocketError::ConnectionRefused)?;
+            // Connected AF_INET UDP filters out datagrams from unrelated senders before queueing
+            // or marking readiness (matching net-core recv_udp semantics).
+            if domain == AF_INET {
+                if let Some(expected_peer) = target.peer_addr {
+                    if expected_peer != src_addr {
+                        return Ok(data.len());
+                    }
+                }
+            }
             if target.rx_dgram.len() >= LOCAL_MAX_DGRAMS
                 || target.rx_bytes.saturating_add(data.len()) > LOCAL_BUF_CAP
                 || self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP
             {
+                // Linux SOCK_DGRAM semantics: blocking AF_INET UDP drops on full receive buffer
+                // rather than hanging forever; nonblocking returns WouldBlock.
+                if domain == AF_INET && !flags.dont_wait {
+                    return Ok(data.len());
+                }
                 return Err(SocketError::WouldBlock);
             }
             target.rx_bytes = target.rx_bytes.saturating_add(data.len());
@@ -818,6 +853,7 @@ impl LocalSocketState {
                     for slot in &mut buf[..n] {
                         *slot = s.rx_stream.pop_front().unwrap_or(0);
                     }
+                    self.total_dgram_mem = self.total_dgram_mem.saturating_sub(n);
                 }
                 let peer = s.peer_handle;
                 let peer_addr = s.peer_addr;
@@ -831,6 +867,24 @@ impl LocalSocketState {
             } else {
                 if s.shut_rd && s.rx_dgram.is_empty() {
                     return Ok((0, None));
+                }
+                // Drop any already-queued datagrams from unrelated senders when AF_INET UDP is
+                // connected (handles packets arriving before connect/reconnect on both MSG_PEEK
+                // and ordinary recvfrom).
+                if s.domain == AF_INET {
+                    if let Some(expected_peer) = s.peer_addr {
+                        while let Some((src, _)) = s.rx_dgram.front() {
+                            if *src == expected_peer {
+                                break;
+                            }
+                            if let Some((_, p)) = s.rx_dgram.pop_front() {
+                                s.rx_bytes = s.rx_bytes.saturating_sub(p.len());
+                                self.total_dgram_mem = self
+                                    .total_dgram_mem
+                                    .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
+                            }
+                        }
+                    }
                 }
                 let Some((src, payload)) = (if flags.peek {
                     s.rx_dgram.front().map(|(a, p)| (*a, p.clone()))
@@ -904,6 +958,7 @@ impl LocalSocketState {
     /// Closes a local socket, unregisters any port binding, and notifies its peer with EOF/HUP.
     pub fn close(&mut self, handle: SocketHandleId) -> Option<SocketHandleId> {
         let s = self.sockets.remove(&LocalSock::key_of(handle))?;
+        self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
         for (_, p) in &s.rx_dgram {
             self.total_dgram_mem = self
                 .total_dgram_mem
@@ -966,7 +1021,16 @@ impl LocalSocketState {
                 }
             }
         } else {
-            if !s.rx_dgram.is_empty() || s.shut_rd {
+            let has_readable_dgram = if s.domain == AF_INET {
+                if let Some(expected_peer) = s.peer_addr {
+                    s.rx_dgram.iter().any(|(src, _)| *src == expected_peer)
+                } else {
+                    !s.rx_dgram.is_empty()
+                }
+            } else {
+                !s.rx_dgram.is_empty()
+            };
+            if has_readable_dgram || s.shut_rd {
                 r |= SocketReadiness::READABLE;
             }
             if !s.shut_wr && !s.peer_closed {

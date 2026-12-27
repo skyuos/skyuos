@@ -1537,10 +1537,82 @@ impl VmMapSet {
         // Pre-validate flags, refcount headroom (including duplicate GPAs), and pre-build all
         // child mappings and MMU op buffers before touching hardware page tables or refcounts.
         let mut pending_incs: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut materialized: Vec<(u64, usize, PageFrame)> = Vec::new();
         let mut src_ops = Vec::new();
         let mut src_rollback = Vec::new();
         let mut dst_ops = Vec::new();
         let mut child_mappings: BTreeMap<u64, VmMapping> = BTreeMap::new();
+
+        // Pre-materialize DemandZero slots for anonymous MAP_SHARED VMAs so untouched pages
+        // share the exact same backing frame across fork (mixed or fully untouched).
+        // Roll back every newly allocated frame on any error before mutating state.
+        let shared_anon_keys: Vec<u64> = self
+            .mappings
+            .iter()
+            .filter_map(|(&k, v)| {
+                if v.flags.contains(MmapFlags::SHARED)
+                    && v.file_backing.is_none()
+                    && !v.is_sparse()
+                    && v.pages.iter().any(|s| matches!(s, PageSlot::DemandZero))
+                {
+                    Some(k)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let rollback_materialized =
+            |mappings: &mut BTreeMap<u64, VmMapping>,
+             space: &mut S,
+             alloc: &mut FrameAllocator,
+             mats: Vec<(u64, usize, PageFrame)>| {
+                for (k, i, mf) in mats {
+                    if let Some(v) = mappings.get_mut(&k) {
+                        if v.is_mapped() {
+                            let va = v.start + (i as u64) * PAGE_SIZE;
+                            let _ = space.unmap(src_asid, va, PAGE_SIZE);
+                        }
+                        v.pages[i] = PageSlot::DemandZero;
+                    }
+                    let _ = alloc.dec_ref(mf.gpa());
+                }
+            };
+
+        for key in shared_anon_keys {
+            let (page_count, vma_start, vma_prot, vma_is_mapped) = match self.mappings.get(&key) {
+                Some(v) => (v.pages.len(), v.start, v.prot, v.is_mapped()),
+                None => continue,
+            };
+            let src_eff = effective_pte_prot(vma_prot, false);
+            for i in 0..page_count {
+                let is_dz = matches!(
+                    self.mappings.get(&key).and_then(|v| v.pages.get(i)),
+                    Some(PageSlot::DemandZero)
+                );
+                if !is_dz {
+                    continue;
+                }
+                let frame = match alloc.alloc_zeroed(space) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                        return Err(Errno::from(err));
+                    }
+                };
+                if vma_is_mapped {
+                    let va = vma_start + (i as u64) * PAGE_SIZE;
+                    if let Err(err) = space.map_untyped(src_asid, va, frame.gpa(), src_eff) {
+                        let _ = alloc.dec_ref(frame.gpa());
+                        rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                        return Err(Errno::from(err));
+                    }
+                }
+                materialized.push((key, i, frame));
+                if let Some(v) = self.mappings.get_mut(&key) {
+                    v.pages[i] = PageSlot::Present { frame, cow: false };
+                }
+            }
+        }
 
         for (&start, vma) in &self.mappings {
             let is_shared = vma.flags.contains(MmapFlags::SHARED);
@@ -1563,9 +1635,10 @@ impl VmMapSet {
                 continue;
             }
             let mut child_pages = Vec::new();
-            child_pages
-                .try_reserve_exact(vma.pages.len())
-                .map_err(|_| Errno::ENOMEM)?;
+            if child_pages.try_reserve_exact(vma.pages.len()).is_err() {
+                rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                return Err(Errno::ENOMEM);
+            }
 
             let shared_eff = effective_pte_prot(vma.prot, !is_shared);
             for (i, &slot) in vma.pages.iter().enumerate() {
@@ -1573,25 +1646,60 @@ impl VmMapSet {
                     PageSlot::DemandZero => child_pages.push(PageSlot::DemandZero),
                     PageSlot::Present { frame, cow } => {
                         let gpa = frame.gpa();
-                        let rc = alloc.ref_count(gpa).map_err(Errno::from)?;
+                        let rc = match alloc.ref_count(gpa) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                rollback_materialized(
+                                    &mut self.mappings,
+                                    space,
+                                    alloc,
+                                    materialized,
+                                );
+                                return Err(Errno::from(err));
+                            }
+                        };
                         if rc == 0 {
+                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
                             return Err(Errno::EAGAIN);
                         }
                         let pending = pending_incs.get(&gpa).copied().unwrap_or(0);
-                        let next_pending = pending.checked_add(1).ok_or(Errno::EAGAIN)?;
-                        rc.checked_add(next_pending).ok_or(Errno::EAGAIN)?;
+                        let Some(next_pending) = pending.checked_add(1) else {
+                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                            return Err(Errno::EAGAIN);
+                        };
+                        if rc.checked_add(next_pending).is_none() {
+                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                            return Err(Errno::EAGAIN);
+                        }
                         pending_incs.insert(gpa, next_pending);
 
                         if vma.is_mapped() {
                             let va = vma.start + (i as u64) * PAGE_SIZE;
                             let old_eff = effective_pte_prot(vma.prot, cow);
                             if !is_shared && old_eff != shared_eff {
-                                src_ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-                                src_rollback.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                                if src_ops.try_reserve(1).is_err()
+                                    || src_rollback.try_reserve(1).is_err()
+                                {
+                                    rollback_materialized(
+                                        &mut self.mappings,
+                                        space,
+                                        alloc,
+                                        materialized,
+                                    );
+                                    return Err(Errno::ENOMEM);
+                                }
                                 src_ops.push(MmuOp::protect(va, gpa, shared_eff));
                                 src_rollback.push(MmuOp::protect(va, gpa, old_eff));
                             }
-                            dst_ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                            if dst_ops.try_reserve(1).is_err() {
+                                rollback_materialized(
+                                    &mut self.mappings,
+                                    space,
+                                    alloc,
+                                    materialized,
+                                );
+                                return Err(Errno::ENOMEM);
+                            }
                             dst_ops.push(MmuOp::map(va, gpa, shared_eff));
                         }
 

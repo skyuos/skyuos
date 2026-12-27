@@ -2075,3 +2075,565 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
         }),
     );
 }
+
+#[test]
+fn lx31b_round6_astra_and_fable_regressions() {
+    use linux_abi::fd_table::FDTable;
+    use linux_abi::local_socket::{LocalSocketState, LOCAL_MAX_DGRAMS, LOCAL_TOTAL_MEM_CAP};
+    use linux_abi::socket_syscalls::{
+        BoxedSocketStack, SocketOpOutcome, SocketPollOps, SocketTable,
+    };
+    use linux_abi::syscall::{SYS_MKDIR, SYS_MPROTECT, SYS_PWRITE64};
+    use linux_abi::wait_queue::PollEvents;
+    use linux_abi::EpollSource;
+    use net_core::{
+        PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketError, SocketHandleId, SocketOps,
+        SocketOption, SocketOptionValue, SocketReadiness,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Fable P1-2: AF_UNIX stream bytes charged against LOCAL_TOTAL_MEM_CAP and reclaimed on close.
+    {
+        let mut ls = LocalSocketState::new();
+        let mut pairs = Vec::new();
+        let chunk = vec![0xAAu8; 64 * 1024];
+        let no_send = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let mut hit_cap = false;
+        for _ in 0..40 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            pairs.push((a, b));
+            match ls.sendto(a, &chunk, no_send, None) {
+                Ok(n) if n == chunk.len() => {}
+                Ok(_) | Err(SocketError::WouldBlock) => {
+                    hit_cap = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected stream cap error: {e:?}"),
+            }
+        }
+        assert!(
+            hit_cap,
+            "expected stream bytes to hit LOCAL_TOTAL_MEM_CAP ({LOCAL_TOTAL_MEM_CAP})"
+        );
+        for (a, b) in pairs {
+            let _ = ls.close(a);
+            let _ = ls.close(b);
+        }
+        let (a2, b2) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        assert_eq!(ls.sendto(a2, b"ok", no_send, None), Ok(2));
+        let _ = ls.close(a2);
+        let _ = ls.close(b2);
+    }
+
+    // 2. Fable P2-1: blocking AF_INET UDP sendto drops cleanly (Ok(len)) instead of hanging at >64 datagrams.
+    {
+        let mut ls = LocalSocketState::new();
+        let rx = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(rx, SocketAddrV4::new([127, 0, 0, 1], 9200))
+            .unwrap();
+        let tx = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(tx, SocketAddrV4::new([127, 0, 0, 1], 0)).unwrap();
+        let blocking_send = SendFlags {
+            dont_wait: false,
+            no_signal: false,
+        };
+        for _ in 0..(LOCAL_MAX_DGRAMS + 10) {
+            assert_eq!(
+                ls.sendto(
+                    tx,
+                    b"x",
+                    blocking_send,
+                    Some(SocketAddrV4::new([127, 0, 0, 1], 9200))
+                ),
+                Ok(1)
+            );
+        }
+    }
+
+    // 3. Fable P2-2: SO_REUSEADDR bind succeeds over an accepted/connected non-listening TCP socket.
+    {
+        let mut ls = LocalSocketState::new();
+        let srv = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.setsockopt(srv, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+            .unwrap();
+        ls.bind(srv, SocketAddrV4::new([127, 0, 0, 1], 9210))
+            .unwrap();
+        ls.listen(srv, 4).unwrap();
+        let cli = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.connect(cli, SocketAddrV4::new([127, 0, 0, 1], 9210))
+            .unwrap();
+        let (acc, _) = ls.accept(srv).unwrap();
+        let _ = ls.close(srv);
+        let srv2 = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.setsockopt(srv2, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+            .unwrap();
+        assert!(ls
+            .bind(srv2, SocketAddrV4::new([127, 0, 0, 1], 9210))
+            .is_ok());
+        assert!(ls.listen(srv2, 4).is_ok());
+        let _ = ls.close(acc);
+        let _ = ls.close(cli);
+        let _ = ls.close(srv2);
+    }
+
+    // 4. Astra PRRT_kwDOWXqvDs7JPTWC: nonblocking wildcard TCP connect InProgress must NOT report WRITABLE
+    //    until NIC becomes writable.
+    {
+        let nic_writable = Rc::new(Cell::new(false));
+        struct HandshakeNic {
+            writable: Rc<Cell<bool>>,
+            next: u32,
+        }
+        impl SocketOps for HandshakeNic {
+            fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+                let h = SocketHandleId::new(self.next, 1);
+                self.next += 1;
+                Ok(h)
+            }
+            fn bind(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn listen(&mut self, _id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn accept(
+                &mut self,
+                _id: SocketHandleId,
+            ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn connect(
+                &mut self,
+                _id: SocketHandleId,
+                _a: SocketAddrV4,
+            ) -> Result<(), SocketError> {
+                Err(SocketError::InProgress)
+            }
+            fn send(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recv(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<usize, SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn sendto(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+                _d: Option<SocketAddrV4>,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recvfrom(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn shutdown(
+                &mut self,
+                _id: SocketHandleId,
+                _h: ShutdownHow,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([0, 0, 0, 0], 8100))
+            }
+            fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Err(SocketError::NotConnected)
+            }
+            fn setsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+                _v: SocketOptionValue,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+            ) -> Result<SocketOptionValue, SocketError> {
+                Err(SocketError::NoProtocolOption)
+            }
+            fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+                if self.writable.get() {
+                    Ok(SocketReadiness::WRITABLE)
+                } else {
+                    Ok(SocketReadiness::EMPTY)
+                }
+            }
+            fn max_udp_payload_len(&self) -> usize {
+                1472
+            }
+        }
+        impl SocketPollOps for HandshakeNic {
+            fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+                PollOutcome::default()
+            }
+            fn open_socket_count(&self) -> usize {
+                1
+            }
+            fn pending_close_count(&self) -> usize {
+                0
+            }
+        }
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(HandshakeNic {
+            writable: nic_writable.clone(),
+            next: 1,
+        }));
+        let fd = tbl
+            .sys_socket(&mut fds, AF_INET, SOCK_STREAM | 0x800, 0)
+            .unwrap();
+        tbl.sys_bind(&fds, fd, SocketAddrV4::new([0, 0, 0, 0], 8100))
+            .unwrap();
+        assert_eq!(
+            tbl.sys_connect_for_task(&fds, fd, SocketAddrV4::new([10, 0, 0, 2], 8000), None),
+            Err(Errno::EINPROGRESS)
+        );
+        assert!(
+            !tbl.readiness_for_fd(&fds, fd)
+                .unwrap()
+                .contains(PollEvents::WRITABLE),
+            "mirror WRITABLE must NOT fire during nonblocking TCP handshake"
+        );
+        nic_writable.set(true);
+        assert!(tbl
+            .readiness_for_fd(&fds, fd)
+            .unwrap()
+            .contains(PollEvents::WRITABLE));
+    }
+
+    // 5. Astra PRRT_kwDOWXqvDs7JPTWE: connected UDP peer filtering on wildcard-external and local-only sockets.
+    {
+        struct QuietUdpNic;
+        impl SocketOps for QuietUdpNic {
+            fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+                Ok(SocketHandleId::new(1, 1))
+            }
+            fn bind(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn listen(&mut self, _id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn accept(
+                &mut self,
+                _id: SocketHandleId,
+            ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn connect(
+                &mut self,
+                _id: SocketHandleId,
+                _a: SocketAddrV4,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn send(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recv(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<usize, SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn sendto(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+                _d: Option<SocketAddrV4>,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recvfrom(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn shutdown(
+                &mut self,
+                _id: SocketHandleId,
+                _h: ShutdownHow,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([0, 0, 0, 0], 8880))
+            }
+            fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([10, 0, 0, 2], 8000))
+            }
+            fn setsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+                _v: SocketOptionValue,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+            ) -> Result<SocketOptionValue, SocketError> {
+                Err(SocketError::NoProtocolOption)
+            }
+            fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+                Ok(SocketReadiness::EMPTY)
+            }
+            fn max_udp_payload_len(&self) -> usize {
+                1472
+            }
+        }
+        impl SocketPollOps for QuietUdpNic {
+            fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+                PollOutcome::default()
+            }
+            fn open_socket_count(&self) -> usize {
+                1
+            }
+            fn pending_close_count(&self) -> usize {
+                0
+            }
+        }
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(QuietUdpNic));
+        let u = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, u, SocketAddrV4::new([0, 0, 0, 0], 8880))
+            .unwrap();
+        assert!(matches!(
+            tbl.sys_connect_for_task(&fds, u, SocketAddrV4::new([10, 0, 0, 2], 8000), None)
+                .unwrap(),
+            SocketOpOutcome::Ready(())
+        ));
+        let rogue = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, rogue, SocketAddrV4::new([127, 0, 0, 1], 8882))
+            .unwrap();
+        let _ = tbl
+            .sys_sendto_for_task(
+                &fds,
+                rogue,
+                b"rogue",
+                0x40,
+                Some(SocketAddrV4::new([127, 0, 0, 1], 8880)),
+                None,
+            )
+            .unwrap();
+        assert!(!tbl
+            .readiness_for_fd(&fds, u)
+            .unwrap()
+            .contains(PollEvents::READABLE));
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            tbl.sys_recvfrom_for_task(&fds, u, &mut buf, 0x40, None),
+            Err(Errno::EAGAIN)
+        );
+
+        let mut ls = LocalSocketState::new();
+        let rx = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(rx, SocketAddrV4::new([127, 0, 0, 1], 8890))
+            .unwrap();
+        let s_bad = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(s_bad, SocketAddrV4::new([127, 0, 0, 1], 8882))
+            .unwrap();
+        let s_ok = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(s_ok, SocketAddrV4::new([127, 0, 0, 1], 8881))
+            .unwrap();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        ls.sendto(
+            s_bad,
+            b"bad",
+            sf,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 8890)),
+        )
+        .unwrap();
+        ls.sendto(
+            s_ok,
+            b"good",
+            sf,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 8890)),
+        )
+        .unwrap();
+        ls.connect(rx, SocketAddrV4::new([127, 0, 0, 1], 8881))
+            .unwrap();
+        let rf_peek = RecvFlags {
+            dont_wait: true,
+            peek: true,
+            trunc: false,
+        };
+        let (pn, pfrom) = ls.recvfrom(rx, &mut buf, rf_peek).unwrap();
+        assert_eq!(&buf[..pn], b"good");
+        assert_eq!(pfrom, Some(SocketAddrV4::new([127, 0, 0, 1], 8881)));
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        let (n, from) = ls.recvfrom(rx, &mut buf, rf).unwrap();
+        assert_eq!(&buf[..n], b"good");
+        assert_eq!(from, Some(SocketAddrV4::new([127, 0, 0, 1], 8881)));
+    }
+
+    // 6. Astra PRRT_kwDOWXqvDs7JPTWB + Fable P2-3: mixed & untouched MAP_SHARED|MAP_ANON fork + mkdir/pwrite64 faulting ptrs.
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let va_mixed = Arc::new(AtomicU64::new(0));
+    let va_untouched = Arc::new(AtomicU64::new(0));
+    let ro_va = Arc::new(AtomicU64::new(0));
+    let vm = va_mixed.clone();
+    let vu = va_untouched.clone();
+    let rv = ro_va.clone();
+
+    run_kernel(
+        &[("/dir_name.txt", b"/p23dir\0"), ("/out.txt", b"")],
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                let m = vm.load(Ordering::SeqCst);
+                let u = vu.load(Ordering::SeqCst);
+                mem.copy_to_user(asid, m, &42u32.to_le_bytes()).unwrap();
+                mem.copy_to_user(asid, m + PAGE_SIZE, &43u32.to_le_bytes())
+                    .unwrap();
+                mem.copy_to_user(asid, u, &77u32.to_le_bytes()).unwrap();
+                mem.copy_to_user(asid, u + PAGE_SIZE, &88u32.to_le_bytes())
+                    .unwrap();
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+            }
+            match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    PROT_RW,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/dir_name.txt\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, 0, 0, 0, regs)
+                }
+                2 => {
+                    let fd = regs.rax as i32;
+                    syscall_exit(SYS_MMAP, 0, PAGE_SIZE, PROT_READ, 0x02, fd as u64, regs)
+                }
+                3 => {
+                    rv.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_MKDIR, regs.rax, 0o755, 0, 0, 0, regs)
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 32, b"/out.txt\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 32, 2, 0, 0, regs)
+                }
+                5 => {
+                    let fd = regs.rax as i32;
+                    syscall_exit(
+                        SYS_PWRITE64,
+                        fd as u64,
+                        rv.load(Ordering::SeqCst),
+                        7,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                6 => {
+                    assert_eq!(regs.rax, 7);
+                    syscall_exit(
+                        SYS_MMAP,
+                        0,
+                        PAGE_SIZE * 2,
+                        0,
+                        MAP_SHARED_ANON,
+                        u64::MAX,
+                        regs,
+                    )
+                }
+                7 => {
+                    vm.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_MPROTECT, regs.rax, PAGE_SIZE * 2, PROT_RW, 0, 0, regs)
+                }
+                8 => {
+                    assert_eq!(regs.rax, 0);
+                    UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        fault_addr: vm.load(Ordering::SeqCst),
+                        error_code: 0x6,
+                        vector: 14,
+                    }
+                }
+                9 => syscall_exit(
+                    SYS_MMAP,
+                    0,
+                    PAGE_SIZE * 2,
+                    PROT_RW,
+                    MAP_SHARED_ANON,
+                    u64::MAX,
+                    regs,
+                ),
+                10 => {
+                    vu.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                }
+                11 => syscall_exit(SYS_WAIT4, regs.rax, 0, 0, 0, 0, regs),
+                _ => {
+                    let m = vm.load(Ordering::SeqCst);
+                    let u = vu.load(Ordering::SeqCst);
+                    let mut b = [0u8; 4];
+                    mem.copy_from_user(asid, m, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 42);
+                    mem.copy_from_user(asid, m + PAGE_SIZE, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 43);
+                    mem.copy_from_user(asid, u, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 77);
+                    mem.copy_from_user(asid, u + PAGE_SIZE, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 88);
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                }
+            }
+        }),
+    );
+}

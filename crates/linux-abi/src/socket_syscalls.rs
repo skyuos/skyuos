@@ -565,6 +565,7 @@ pub struct SocketTable<S: SocketOps> {
     handle_to_obj: BTreeMap<u64, ObjectId>,
     queue_to_obj: BTreeMap<WaitQueueId, ObjectId>,
     wildcard_mirrors: BTreeMap<ObjectId, SocketHandleId>,
+    connected_peers: BTreeMap<ObjectId, SocketAddrV4>,
 }
 
 impl<S: SocketOps> SocketTable<S> {
@@ -579,6 +580,7 @@ impl<S: SocketOps> SocketTable<S> {
             handle_to_obj: BTreeMap::new(),
             queue_to_obj: BTreeMap::new(),
             wildcard_mirrors: BTreeMap::new(),
+            connected_peers: BTreeMap::new(),
         }
     }
 
@@ -671,8 +673,28 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<SocketReadiness, SocketError> {
         let mut sr = self.poll_readiness_any(handle)?;
         if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-            if let Ok(mr) = self.local.poll_readiness(mirror_h) {
-                sr |= mr;
+            let is_dgram = self
+                .entries
+                .get(&obj_id)
+                .is_some_and(|e| e.sock_type == SOCK_DGRAM);
+            if is_dgram {
+                let external_peer = self
+                    .connected_peers
+                    .get(&obj_id)
+                    .is_some_and(|p| p.ip != [127, 0, 0, 1]);
+                if !external_peer {
+                    if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                        sr |= mr;
+                    }
+                }
+            } else if self.local.is_listening(mirror_h) {
+                // For TCP, merge ONLY listener accept (READABLE) readiness from the mirror so
+                // outgoing nonblocking connects never receive a false WRITABLE completion.
+                if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                    if mr.contains(SocketReadiness::READABLE) {
+                        sr |= SocketReadiness::READABLE;
+                    }
+                }
             }
         }
         Ok(sr)
@@ -826,6 +848,7 @@ impl<S: SocketOps> SocketTable<S> {
         sched: Option<&mut Scheduler>,
         hook: &mut H,
     ) {
+        self.connected_peers.remove(&obj_id);
         if let Some(mirror_h) = self.wildcard_mirrors.remove(&obj_id) {
             self.handle_to_obj.remove(&mirror_h.to_u64());
             let _ = self.local.close(mirror_h);
@@ -1211,6 +1234,18 @@ impl<S: SocketOps> SocketTable<S> {
         } else {
             self.ops.connect(handle, addr)
         };
+        if matches!(res, Ok(()) | Err(SocketError::InProgress)) {
+            self.connected_peers.insert(obj_id, addr);
+            if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                let is_dgram = self
+                    .entries
+                    .get(&obj_id)
+                    .is_some_and(|e| e.sock_type == SOCK_DGRAM);
+                if is_dgram {
+                    self.local.set_connected_peer(mirror_h, Some(addr));
+                }
+            }
+        }
         match res {
             Ok(()) => {
                 if let Some(entry) = self.entries.get_mut(&obj_id) {
@@ -1361,10 +1396,18 @@ impl<S: SocketOps> SocketTable<S> {
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
         } else if is_dgram {
-            if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-                match self.local.recvfrom(mirror_h, buf, recv_flags) {
-                    Err(SocketError::WouldBlock) => self.ops.recvfrom(handle, buf, recv_flags),
-                    other => other,
+            let external_peer = self
+                .connected_peers
+                .get(&obj_id)
+                .is_some_and(|p| p.ip != [127, 0, 0, 1]);
+            if !external_peer {
+                if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                    match self.local.recvfrom(mirror_h, buf, recv_flags) {
+                        Err(SocketError::WouldBlock) => self.ops.recvfrom(handle, buf, recv_flags),
+                        other => other,
+                    }
+                } else {
+                    self.ops.recvfrom(handle, buf, recv_flags)
                 }
             } else {
                 self.ops.recvfrom(handle, buf, recv_flags)

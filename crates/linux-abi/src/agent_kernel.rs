@@ -5588,6 +5588,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_PWRITE64 => {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_pwrite64(
                     frame,
@@ -5595,8 +5599,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     fds,
                     self.fs,
                     fd,
-                    args.args[1],
-                    usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?,
+                    buf_va,
+                    len,
                     args.args[3] as i64,
                 )?;
                 self.invalidate_file_cache_for_fd(frame, fd_id, fd);
@@ -6046,8 +6050,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_MKDIR => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -6079,8 +6084,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_MKDIRAT => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
@@ -6226,6 +6232,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         },
                     )
                 };
+                let _ =
+                    self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
+                let _ =
+                    self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let root_h = self.fs_ctx.root();
                 let cwd_h = self.fs_ctx.cwd();
@@ -6668,11 +6678,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let dest_va = args.args[4];
                 let dest_len = args.args[5] as u32;
                 let dest = if dest_va != 0 {
+                    self.ensure_readable(frame, as_id, asid, dest_va, dest_len as usize)?;
                     Some(read_sockaddr_from_user(frame, asid, dest_va, dest_len)?)
                 } else {
                     None
                 };
                 let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                if chunk > 0 {
+                    self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
+                }
                 let mut kbuf = vec![0u8; chunk];
                 if chunk > 0 {
                     copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;

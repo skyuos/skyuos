@@ -6,7 +6,7 @@
 
 **Source:** [skyuos design document](skyuos-design.md), Draft v6
 
-This plan breaks the Draft v6 design into 167 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
+This plan breaks the Draft v6 design into 168 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
 
 The design document remains the specification. This plan decides only the order of the work and where each pull request begins and ends.
 
@@ -62,7 +62,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | CK | Checkpoint publication | `ckpt-types`, `partition0-io` | 3 | 14 |
 | KM | Attestation and keys | `partition0-io` | 3 | 5 |
 | NET | Guest networking | `net-core` | 3 | 4 |
-| LX | Linux ABI and agent kernel | `linux-abi` | 3 | 24 |
+| LX | Linux ABI and agent kernel | `linux-abi` | 3 | 25 |
 | IT | Integration and benchmarks | all | 2–3 | 12 |
 
 The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49): FS40 and HV40 feed M1 and M2, and the rest feed M7. §3 has every dependency.
@@ -114,7 +114,7 @@ Proofs do not wait for M7. The two Verus model tasks, FS40 and HV40, are gates f
 | **M1: SnapFS on host** | The SnapFS implementation and its Phase 1 test suites pass in userspace, and the Verus pool model exists. | FS28, FS31, FS32, FS34, FS40 | 36 |
 | **M2: Hypervisor conformance** | The conformance guest passes on `cvm-hv` under QEMU, the guest virtio drivers work against the Partition 0 backends on a host, and the Verus partition model exists. | HV30, HV40, IT01 | 31 |
 | **M3: First agent boot** | `cvm-hv` boots Partition 0 and one agent on a plain VM, and the agent runs a binary from its encrypted SnapFS root, with its output on the host console. | IT02 | 19 |
-| **M4: Agent workloads** | 64 agents run together; networking and durability hold under injected faults; Python, Node.js, and build workloads run. | IT03, IT04, IT05, LX32 | 20 |
+| **M4: Agent workloads** | 64 agents run together; networking and durability hold under injected faults; Python, Node.js, and build workloads run. | IT03, IT04, IT05, LX32 | 21 |
 | **M5: Checkpoint, restore, fork** | An agent is checkpointed, restored, resumed, and forked through the full publication protocol. | IT06, CK10, CK13, CK30 | 18 |
 | **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, DEKs are released only against attestation, and no agent output reaches the host. | IT07a, IT07b, IT08a, IT08b | 10 |
 | **M7: Verified and measured** | Every proof and model-checking task is complete, and the §7.2 workload matrix is measured on the 64-agent layout. | IT09a, IT09b and every other task in band 40–49 | 20 |
@@ -703,7 +703,8 @@ flowchart TD
     LX19["LX19<br/>Console, exit status"]
     LX30("LX30<br/>LTP subset")
     LX31a("LX31a<br/>Runtime ABI prereqs")
-    LX31b("LX31b<br/>Python and Node.js")
+    LX31b("LX31b<br/>Python & Node (glibc)")
+    LX31c("LX31c<br/>musl, net & fpstate")
     LX32("LX32<br/>Build workloads")
     LX40{{"LX40<br/>Verus: FD, task isolation"}}
     FR02 --> LX01
@@ -728,6 +729,7 @@ flowchart TD
     IT02 & LX11 & LX13 & LX16 --> LX30
     LX30 & LX12 & LX15 --> LX31a
     LX31a --> LX31b
+    LX31b --> LX31c
     LX31b & IT04 --> LX32
     LX08 & LX12 & LX14 & WS03 --> LX40
     classDef ext stroke-dasharray: 4 3
@@ -756,8 +758,9 @@ flowchart TD
 | `LX19-console-exit-status` | Standard streams backed by the console ring. `exit` and `exit_group` for a single task, with `init`'s exit status published to the ring exactly once; LX09 adds multi-task tear-down and `wait4`. | LX05 | S | M3 | §5 |
 | `LX30-ltp-subset` | An LTP subset, selected and running in CI under QEMU. | IT02, LX11, LX13, LX16 | M | M4 | §9 |
 | `LX31a-runtime-prereqs` | Runtime ABI prerequisites for Python 3.12 and Node.js 22: lazy zero-frame `PROT_NONE` reservations, startup/runtime syscalls (`getcwd`, `chdir`, `newfstatat`, `access`/`faccessat`/`faccessat2`, `readlink`/`readlinkat`, `ioctl`, `madvise`, `sched_getaffinity`, `sched_yield`, `prctl`, `capget`, `sigaltstack` with `SA_ONSTACK`, `getrusage`, `poll`/`ppoll`), `rseq` lifecycle wiring, host 5-domain suite, and bare-metal QEMU smoke suite. *(Split per §1.1, owner-approved (2026-12-25); does not complete unmodified runtime execution.)* | LX30, LX12, LX15 | M | M4 | §5, §9 |
-| `LX31b-runtime-python-node` | Unmodified `glibc` and `musl` builds of Python and Node.js pass smoke suites that cover files, processes, threads, timers, and sockets in QEMU (requires dynamic QEMU guest RAM/rootfs scaling, live `virtio-net-pci` + loopback, per-task XSAVE/`fpstate`, `MAP_SHARED`/SnapFS symlinks/`AF_UNIX`/`timerfd`, and glibc+musl runtime fixtures). | LX31a | L | M4 | §5, §9 |
-| `LX32-runtime-builds` | `cargo build`, `gcc`, `pip install`, and `npm install` complete, fetching packages over the network. | LX31b, IT04 | M | M4 | §9 |
+| `LX31b-runtime-python-node-glibc` | Unmodified `glibc` builds of Python 3.12 and Node.js 22 pass 5-domain smoke suites covering files, processes, threads, timers, and sockets in QEMU over encrypted FS28 SnapFS root images (unblocks `LX32`). *(Split per §1.1, owner approval **A6** (2026-12-26).)* | LX31a | L | M4 | §5, §9 |
+| `LX31c-runtime-musl-net-fpstate` | Unmodified `musl` builds of Python and Node.js, `timerfd_*`, `SigContext.fpstate` (`XSAVE`/`XRSTOR`) signal round-trip, formalizing `r9`/`r10`/`r8` XSAVE context tagging in `hv-abi`, single-page SMC `W^X` (`HV08`) tracking, and live QEMU `virtio-net-pci` runtime smoke (live QEMU `virtio-net-pci` is also wired in `LX32`). *(Owner approval **A6** (2026-12-26).)* | LX31b | M | M4 | §5, §9 |
+| `LX32-runtime-builds` | `cargo build`, `gcc`, `pip install`, and `npm install` complete, fetching packages over live QEMU `virtio-net-pci` against reproducible host-local HTTP PyPI/npm/Cargo registries *(owner approval **A7** (2026-12-26))*. | LX31b, IT04 | M | M4 | §9 |
 | `LX40-verus-fd-task` | Verus: FD capability isolation, deadlock-free `epoll` and `futex` wait queues, and ELF loader batch bounds. | LX08, LX12, LX14, WS03 | L | M7 | §4.3 |
 
 ### 3.11 IT: Integration and benchmarks
