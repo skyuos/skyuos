@@ -37,7 +37,7 @@ use frame_mock::{MockConfig, MockFrame};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, BootInfo, BounceIoComp, HvStatus, SnapAck, SnapAckStatus,
     SnapCommitAckNotice, SnapCtrlRingHeader, SnapRevokeReason, EV_VIRTIO_BLK, INIT_CMDLINE_MAX,
-    SNAP_CTRL_G2P_RING, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
+    SNAP_CTRL_G2P_RING, SNAP_CTRL_G2P_SLOT_SIZE, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
 };
 use linux_abi::agent_kernel::{AgentKernel, AgentKernelConfig};
 use linux_abi::misc_syscalls::{EntropyError, EntropyMode, EntropySource as LinuxEntropySource};
@@ -49,14 +49,14 @@ use partition0_io::{
     CoordinatorGrantSigner, CoordinatorSession, DeviceSplitRing, EntropySource, EvidencePolicy,
     FixedKeyTestProvider, HarvesterConfig, IdentityError, KmsClient, LaunchDigest, LineageId,
     MockCoordAttestationVerifier, MockCoordinator, MockKms, MockObjectStore, ObjectStore,
-    PinRootEntry, PinRootOutcome, RestoreConfig, SendMode, ServiceAgentConfig, TenantDekTable,
-    TenantId, TestEvidenceSigner, TestEvidenceVerifier, UpstreamBlkConfig, UpstreamBlkDriver,
-    VolumeCrypto, VolumeExtent, VolumeTable, DEFAULT_HARVESTER_READ_MAX_POLLS, PACKFILE_DEK_LEN,
+    PinRootEntry, PinRootOutcome, RestoreConfig, ServiceAgentConfig, TenantDekTable, TenantId,
+    TestEvidenceSigner, TestEvidenceVerifier, UpstreamBlkConfig, UpstreamBlkDriver, VolumeCrypto,
+    VolumeExtent, VolumeTable, DEFAULT_HARVESTER_READ_MAX_POLLS, PACKFILE_DEK_LEN,
     VIRTIO_BLK_F_CONFIG_WCE, VIRTIO_BLK_F_FLUSH,
 };
 use snapfs_core::{
-    BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, PoolLayout, SnapFs, BLOCK_SIZE,
-    SECTORS_PER_BLOCK, SECTOR_SIZE,
+    decode_g2p_slot, BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, G2pRecord,
+    PoolLayout, SnapFs, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE,
 };
 
 const TOTAL_BLOCKS: u64 = 512;
@@ -662,6 +662,33 @@ fn read_snapfs_file(fs: &mut SnapFs<MemIo>, name: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn assert_file_not_found(fs: &mut SnapFs<MemIo>, name: &[u8]) {
+    let root = fs.root();
+    assert!(
+        matches!(fs.lookup_at(root, name), Err(FsError::NotFound)),
+        "expected Err(FsError::NotFound) for {:?}",
+        core::str::from_utf8(name)
+    );
+}
+
+fn peek_g2p_records(arena: &MockArenaView) -> Vec<G2pRecord> {
+    let tail = arena.load_u32_acquire(G2P_TAIL_OFF).unwrap();
+    let head = arena.load_u32_acquire(G2P_HEAD_OFF).unwrap();
+    let count = head.wrapping_sub(tail);
+    assert!(
+        count <= SNAP_CTRL_G2P_SLOTS,
+        "G2P ring occupancy {count} exceeds {SNAP_CTRL_G2P_SLOTS}"
+    );
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let off = snap_ctrl_g2p_slot_offset(tail.wrapping_add(i));
+        let mut raw = [0u8; SNAP_CTRL_G2P_SLOT_SIZE];
+        arena.read_bytes(off, &mut raw).unwrap();
+        out.push(decode_g2p_slot(&raw).expect("valid queued G2P record"));
+    }
+    out
+}
+
 /// Complete Partition 0 host stack coupled to a live `AgentKernel` via shared
 /// DMA rings and shared XTS-encrypted upstream disk.
 struct LiveInstance {
@@ -990,14 +1017,27 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         Some(beta_v1.clone())
     );
 
-    // 4. AcquireWriter resume (epoch 1 -> 2) with a new identity; stale writer epoch 1 is fenced.
-    let id_new = BootIdentity::generate(&mut rng).unwrap();
-    let sess_new = env.open_coord_session(&id_new, &mut rng, [0x22u8; 32], 2_000);
+    // 4. AcquireWriter resume (epoch 1 -> 2) on a second LiveInstance; stale writer epoch 1 is fenced.
+    let mut inst2 = LiveInstance::new(
+        2,
+        102,
+        "tenant-a",
+        lin,
+        "tenants/a/agent-2",
+        manifest_prefix,
+        dek,
+        layout,
+        &mut env,
+        &mut coordinator,
+        &mut rng,
+        0x22,
+        Some(1),
+    );
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce).unwrap();
     let prepared = prepare_acquire_writer(
         &mut coordinator,
-        id_new.signing_key(),
+        inst2.identity.signing_key(),
         lin,
         Some(&m1_manifest),
         nonce,
@@ -1006,13 +1046,25 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     let lease2 = execute_signed_acquire_writer(
         &mut coordinator,
         &prepared.signed_request,
-        sess_new.instance_key(),
+        inst2.coord_session.instance_key(),
         &nonce,
         prepared.head_seq(),
         prepared.origin(),
     )
     .unwrap();
     assert_eq!(lease2.writer_epoch(), 2);
+
+    inst2
+        .service
+        .set_writer_epoch(AgentId(2), lease2.writer_epoch())
+        .expect("set resumed writer epoch 2");
+    assert_eq!(
+        inst2
+            .service
+            .reconcile_lineage(AgentId(2), &mut coordinator, &mut store)
+            .expect("reconcile resumed lineage"),
+        Some((m1_id, 1))
+    );
 
     // Stale writer (epoch 1) MUST be rejected with FencedEpoch { current_epoch: 2 }.
     let fenced = coordinator
@@ -1042,9 +1094,12 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     let mut ro_kernel = inst.boot_kernel(&restored_vol, lin, true, 0, 3);
     assert_eq!(
         read_guest_file(&mut ro_kernel, b"alpha.txt"),
-        Some(alpha_v2)
+        Some(alpha_v2.clone())
     );
-    assert_eq!(read_guest_file(&mut ro_kernel, b"beta.txt"), Some(beta_v1));
+    assert_eq!(
+        read_guest_file(&mut ro_kernel, b"beta.txt"),
+        Some(beta_v1.clone())
+    );
     let root = ro_kernel.fs_mut().root();
     let err = ro_kernel
         .fs_mut()
@@ -1053,6 +1108,46 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     assert_eq!(err, FsError::Io(BlockIoError::NotSupported));
     let ro_rep = ro_kernel.service_snap_doorbell();
     assert_eq!(ro_rep.ack_status, Some(SnapAckStatus::Skipped));
+
+    // 6. Boot the resumed writer instance from restored_vol, mutate, publish, pin (seq = 2, epoch = 2),
+    //    and restore from the coordinator's authoritative head.
+    let mut resumed_kernel = inst2.boot_kernel(&restored_vol, lin, false, 0, 4);
+    let resumed_marker = b"resumed-at-epoch-2-marker!".repeat(4);
+    write_guest_file(&mut resumed_kernel, b"resumed.txt", &resumed_marker, 5_000);
+    let r2 = resumed_kernel.service_snap_doorbell();
+    assert_eq!(r2.ack_status, Some(SnapAckStatus::Committed));
+
+    let rep2 = inst2.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 2_000);
+    assert!(rep2.agent_errors.is_empty(), "{:?}", rep2.agent_errors);
+    assert_eq!(rep2.published.len(), 1);
+    assert_eq!(rep2.confirmed_pins.len(), 1);
+    assert_eq!(rep2.published[0].manifest.seq, 2);
+    assert_eq!(rep2.published[0].manifest.writer_epoch, 2);
+    let m2_id = rep2.published[0].manifest_id;
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, Some(m2_id));
+
+    let mut final_vol = MemIo::new(layout.total_blocks());
+    restore_checkpoint(
+        &mut store,
+        manifest_prefix,
+        coordinator.get_lineage(lin).unwrap().head.unwrap(),
+        &dek,
+        &restore_cfg,
+        &mut final_vol,
+    )
+    .expect("restore resumed m2");
+    let mut fs_final = SnapFs::open(final_vol, layout, None, 64, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_snapfs_file(&mut fs_final, b"alpha.txt"),
+        Some(alpha_v2)
+    );
+    assert_eq!(read_snapfs_file(&mut fs_final, b"beta.txt"), Some(beta_v1));
+    assert_eq!(
+        read_snapfs_file(&mut fs_final, b"resumed.txt"),
+        Some(resumed_marker)
+    );
 }
 
 // ============================================================================
@@ -1326,8 +1421,8 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
         read_snapfs_file(&mut fs_p, b"parent_only.txt"),
         Some(parent_v1.clone())
     );
-    assert_eq!(read_snapfs_file(&mut fs_p, b"only_a.txt"), None);
-    assert_eq!(read_snapfs_file(&mut fs_p, b"only_b.txt"), None);
+    assert_file_not_found(&mut fs_p, b"only_a.txt");
+    assert_file_not_found(&mut fs_p, b"only_b.txt");
 
     let mut check_a = MemIo::new(layout.total_blocks());
     restore_checkpoint(
@@ -1353,7 +1448,7 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
         Some(parent_v1.clone())
     );
     assert_eq!(read_snapfs_file(&mut fs_a, b"only_a.txt"), Some(only_a));
-    assert_eq!(read_snapfs_file(&mut fs_a, b"only_b.txt"), None);
+    assert_file_not_found(&mut fs_a, b"only_b.txt");
 
     let mut check_b = MemIo::new(layout.total_blocks());
     restore_checkpoint(
@@ -1379,7 +1474,7 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
         Some(parent_v1)
     );
     assert_eq!(read_snapfs_file(&mut fs_b, b"only_b.txt"), Some(only_b));
-    assert_eq!(read_snapfs_file(&mut fs_b, b"only_a.txt"), None);
+    assert_file_not_found(&mut fs_b, b"only_a.txt");
 
     let _ = (pool_a.curr_txg(), pool_b.curr_txg());
 }
@@ -1484,10 +1579,22 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     //     real AgentKernel emits SnapRevoke(ReserveExceeded) on h1 strictly before ack h2!
     let rel0 = kernel.service_snap_doorbell();
     assert_eq!(rel0.releases_applied, 1);
+    let g2p_arena = inst.p0_frame.clone_agent_arena(inst.agent_id).unwrap();
+    let g2p_before_hold = peek_g2p_records(&g2p_arena).len();
     let held_data = vec![0xDDu8; BLOCK_SIZE * 3];
     write_guest_file(&mut kernel, b"big.bin", &held_data, 1_500);
     let r_hold = kernel.service_snap_doorbell();
     assert_eq!(r_hold.ack_status, Some(SnapAckStatus::Committed));
+
+    let queued_after_hold = peek_g2p_records(&g2p_arena);
+    assert_eq!(queued_after_hold.len(), g2p_before_hold + 1);
+    let h1 = match queued_after_hold[g2p_before_hold] {
+        G2pRecord::Ack(ack) => {
+            assert_eq!(ack.status, SnapAckStatus::Committed);
+            ack.hold_id
+        }
+        other => panic!("expected queued Ack for h1, got {other:?}"),
+    };
 
     let overwritten = vec![0xBBu8; BLOCK_SIZE * 3];
     write_guest_file(&mut kernel, b"big.bin", &overwritten, 2_000);
@@ -1497,7 +1604,19 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         r1.revokes_published >= 1,
         "overwriting 3 blocks with hold_reserve_blocks=1 while h1 is held must emit SnapRevoke(ReserveExceeded)"
     );
-    let _ = SnapRevokeReason::ReserveExceeded;
+    let queued_after_overwrite = peek_g2p_records(&g2p_arena);
+    assert_eq!(queued_after_overwrite.len(), g2p_before_hold + 3);
+    match queued_after_overwrite[g2p_before_hold + 1] {
+        G2pRecord::Revoke(rev) => {
+            assert_eq!(rev.reason, SnapRevokeReason::ReserveExceeded);
+            assert_eq!(rev.hold_id, h1);
+        }
+        other => panic!("expected SnapRevoke(ReserveExceeded) before ack h2, got {other:?}"),
+    }
+    match queued_after_overwrite[g2p_before_hold + 2] {
+        G2pRecord::Ack(ack) => assert_eq!(ack.status, SnapAckStatus::Committed),
+        other => panic!("expected committed Ack h2 after SnapRevoke, got {other:?}"),
+    }
 
     // Cooperative cancellation in CheckpointStreamer peeks Revoke(h1) while
     // streaming h1 and aborts h1 cleanly without publishing partial state.
@@ -1602,7 +1721,6 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         rep2.published[0].manifest.base.is_none(),
         "post base-clear send must fall back to Full"
     );
-    let _ = SendMode::Full;
     let m2_id = rep2.published[0].manifest_id;
 
     let mut final_vol = MemIo::new(layout.total_blocks());
