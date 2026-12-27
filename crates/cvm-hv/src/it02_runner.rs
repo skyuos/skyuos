@@ -97,41 +97,60 @@ const IT02_FIXTURE_VOLUME_ID: u64 = 1;
 // Physical/virtual layout for IT02 (fits comfortably inside QEMU `-m 256M`).
 const IT02_P0_RAM_LEN: usize = 32 * 1024 * 1024; // 32 MiB
 const IT02_P0_STAGING_GPA: u64 = 0x0100_0000; // 16 MiB
+#[cfg(not(feature = "lx32-build-guest"))]
 const IT02_P0_STAGING_LEN: u64 = 0x0010_0000; // 1 MiB
-const IT02_P0_STACK_TOP: u64 = 0x0118_0000; // 512 KiB stack at 0x0110_0000..0x0118_0000
-const IT02_P0_BOOT_INFO_GPA: u64 = 0x0118_0000;
-const IT02_P0_SHARED_GPA: u64 = 0x0118_1000;
+#[cfg(feature = "lx32-build-guest")]
+const IT02_P0_STAGING_LEN: u64 = 0x0020_0000; // 2 MiB
+const IT02_P0_STACK_TOP: u64 = 0x0128_0000; // 512 KiB stack at 0x0120_0000..0x0128_0000
+const IT02_P0_BOOT_INFO_GPA: u64 = 0x0128_0000;
+const IT02_P0_SHARED_GPA: u64 = 0x0128_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
+#[cfg(not(feature = "lx32-build-guest"))]
 const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(feature = "lx32-build-guest")]
+const IT02_AGENT_KERNEL_LEN: u64 = 48 * 1024 * 1024; // 48 MiB (32 MiB xl-heap + code + stack)
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
-#[cfg(feature = "lx31b-large-guest")]
+#[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 224 * 1024 * 1024; // 224 MiB for Python 3.12 / Node 22
+#[cfg(feature = "lx32-build-guest")]
+const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
-    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB default, 256 MiB large
+    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB default, 256 MiB large, 832 MiB build
 const IT02_AGENT_BOOT_INFO_GPA: u64 = 0x0000_2000;
 const IT02_AGENT_SHARED_GPA: u64 = 0x0000_1000;
-const IT02_AGENT_INITIAL_RSP: u64 = 0x0100_0000; // top of [KERNEL_TYPED_MEM]
+const IT02_AGENT_INITIAL_RSP: u64 = IT02_AGENT_KERNEL_LEN; // top of [KERNEL_TYPED_MEM]
 
 const IT02_SWIOTLB_LEN: usize = 4 * 1024 * 1024; // 4 MiB
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_PT_POOL_FRAMES: usize = 4096; // 16 MiB
-#[cfg(feature = "lx31b-large-guest")]
+#[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
 const IT02_PT_POOL_FRAMES: usize = 8192; // 32 MiB
+#[cfg(feature = "lx32-build-guest")]
+const IT02_PT_POOL_FRAMES: usize = 16384; // 64 MiB
 const IT02_PT_POOL_BYTES: usize = IT02_PT_POOL_FRAMES * (PAGE_SIZE as usize);
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_PT_QUOTA_FRAMES: u32 = 2048;
-#[cfg(feature = "lx31b-large-guest")]
+#[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
 const IT02_PT_QUOTA_FRAMES: u32 = 6144;
+#[cfg(feature = "lx32-build-guest")]
+const IT02_PT_QUOTA_FRAMES: u32 = 12288;
 
 const IT02_USER_XSAVE_SLOT_COUNT: usize = 64;
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
 const VIRTIO_PCI_VENDOR_ID: u16 = 0x1AF4;
+const VIRTIO_PCI_NET_MODERN_ID: u16 = 0x1041;
+const VIRTIO_PCI_NET_TRANSITIONAL_ID: u16 = 0x1000;
 const VIRTIO_PCI_BLK_MODERN_ID: u16 = 0x1042;
 const VIRTIO_PCI_BLK_TRANSITIONAL_ID: u16 = 0x1001;
+const IT02_NET_DEVICE_ID: u16 = 1;
+const IT02_NET_PREFIX_LEN: u8 = 24;
+const IT02_NET_EXT_MTU: u16 = 1500;
+const IT02_NET_IPV4: [u8; 4] = [192, 168, 76, 15];
+const IT02_NET_GATEWAY_IPV4: [u8; 4] = [192, 168, 76, 2];
 const PCI_MMIO_WINDOW_BASE: u64 = 0xC000_0000;
 const PCI_MMIO_WINDOW_LEN: u64 = 0x0020_0000; // 2 MiB
 const PTE_WRITE_THROUGH: u64 = 1 << 3;
@@ -261,7 +280,67 @@ impl PciConfigSpace for PioPciConfig {
     }
 }
 
-fn find_and_program_virtio_blk_pci(pci: &PioPciConfig) -> (PciBdf, [Option<PciBarWindow>; 6]) {
+struct VirtioPciMatch {
+    bdf: PciBdf,
+    bars: [Option<PciBarWindow>; 6],
+}
+
+fn program_pci_bars(
+    pci: &PioPciConfig,
+    bdf: PciBdf,
+    next_mmio: &mut u64,
+    window_end: u64,
+) -> [Option<PciBarWindow>; 6] {
+    let mut bars = [None; 6];
+    let mut bar_idx = 0usize;
+    while bar_idx < 6 {
+        let off = (0x10 + bar_idx * 4) as u16;
+        let orig_lo = pci.read_u32(bdf, off).unwrap_or(0);
+        if (orig_lo & 1) != 0 {
+            bar_idx += 1;
+            continue;
+        }
+        let is_64 = ((orig_lo >> 1) & 3) == 2;
+        pci.write_u32(bdf, off, 0xFFFF_FFFF);
+        let mask_lo = pci.read_u32(bdf, off).unwrap_or(0);
+        let size_mask = mask_lo & !0xFu32;
+        if size_mask == 0 {
+            pci.write_u32(bdf, off, orig_lo);
+            bar_idx += if is_64 { 2 } else { 1 };
+            continue;
+        }
+        let size = u64::from((!size_mask).wrapping_add(1));
+        let aligned_base = (*next_mmio + size - 1) & !(size - 1);
+        assert!(
+            aligned_base + size <= window_end,
+            "IT02: PCI BAR exceeds 2 MiB MMIO window"
+        );
+        pci.write_u32(bdf, off, aligned_base as u32);
+        if is_64 && bar_idx + 1 < 6 {
+            pci.write_u32(bdf, off + 4, (aligned_base >> 32) as u32);
+        }
+        bars[bar_idx] = Some(PciBarWindow {
+            base: aligned_base,
+            len: size,
+            is_io: false,
+        });
+        *next_mmio = aligned_base + size;
+        bar_idx += if is_64 { 2 } else { 1 };
+    }
+    // Enable Memory Space (bit 1) and Bus Master (bit 2).
+    let cmd = pci.read_u16(bdf, 0x04).unwrap_or(0);
+    pci.write_u16(bdf, 0x04, cmd | (1 << 1) | (1 << 2));
+    bars
+}
+
+fn find_and_program_virtio_pci_devices(
+    pci: &PioPciConfig,
+) -> (VirtioPciMatch, Option<VirtioPciMatch>) {
+    let mut blk: Option<VirtioPciMatch> = None;
+    let mut net: Option<VirtioPciMatch> = None;
+    let mut next_mmio = PCI_MMIO_WINDOW_BASE;
+    let window_end = PCI_MMIO_WINDOW_BASE + PCI_MMIO_WINDOW_LEN;
+
     for dev in 0..32u8 {
         let bdf = PciBdf {
             bus: 0,
@@ -273,55 +352,23 @@ fn find_and_program_virtio_blk_pci(pci: &PioPciConfig) -> (PciBdf, [Option<PciBa
             continue;
         }
         let dev_id = pci.read_u16(bdf, 0x02).unwrap_or(0xFFFF);
-        if dev_id != VIRTIO_PCI_BLK_MODERN_ID && dev_id != VIRTIO_PCI_BLK_TRANSITIONAL_ID {
-            continue;
+        if blk.is_none()
+            && (dev_id == VIRTIO_PCI_BLK_MODERN_ID || dev_id == VIRTIO_PCI_BLK_TRANSITIONAL_ID)
+        {
+            let bars = program_pci_bars(pci, bdf, &mut next_mmio, window_end);
+            blk = Some(VirtioPciMatch { bdf, bars });
+        } else if net.is_none()
+            && (dev_id == VIRTIO_PCI_NET_MODERN_ID || dev_id == VIRTIO_PCI_NET_TRANSITIONAL_ID)
+        {
+            let bars = program_pci_bars(pci, bdf, &mut next_mmio, window_end);
+            net = Some(VirtioPciMatch { bdf, bars });
         }
-
-        let mut bars = [None; 6];
-        let mut next_mmio = PCI_MMIO_WINDOW_BASE;
-        let window_end = PCI_MMIO_WINDOW_BASE + PCI_MMIO_WINDOW_LEN;
-        let mut bar_idx = 0usize;
-        while bar_idx < 6 {
-            let off = (0x10 + bar_idx * 4) as u16;
-            let orig_lo = pci.read_u32(bdf, off).unwrap_or(0);
-            if (orig_lo & 1) != 0 {
-                bar_idx += 1;
-                continue;
-            }
-            let is_64 = ((orig_lo >> 1) & 3) == 2;
-            pci.write_u32(bdf, off, 0xFFFF_FFFF);
-            let mask_lo = pci.read_u32(bdf, off).unwrap_or(0);
-            let size_mask = mask_lo & !0xFu32;
-            if size_mask == 0 {
-                pci.write_u32(bdf, off, orig_lo);
-                bar_idx += if is_64 { 2 } else { 1 };
-                continue;
-            }
-            let size = u64::from((!size_mask).wrapping_add(1));
-            let aligned_base = (next_mmio + size - 1) & !(size - 1);
-            assert!(
-                aligned_base + size <= window_end,
-                "IT02: PCI BAR exceeds 2 MiB MMIO window"
-            );
-            pci.write_u32(bdf, off, aligned_base as u32);
-            if is_64 && bar_idx + 1 < 6 {
-                pci.write_u32(bdf, off + 4, (aligned_base >> 32) as u32);
-            }
-            bars[bar_idx] = Some(PciBarWindow {
-                base: aligned_base,
-                len: size,
-                is_io: false,
-            });
-            next_mmio = aligned_base + size;
-            bar_idx += if is_64 { 2 } else { 1 };
+        if blk.is_some() && net.is_some() {
+            break;
         }
-
-        // Enable Memory Space (bit 1) and Bus Master (bit 2).
-        let cmd = pci.read_u16(bdf, 0x04).unwrap_or(0);
-        pci.write_u16(bdf, 0x04, cmd | (1 << 1) | (1 << 2));
-        return (bdf, bars);
     }
-    panic!("IT02: no virtio-blk-pci device found on PCI bus 0");
+    let blk = blk.expect("IT02: no virtio-blk-pci device found on PCI bus 0");
+    (blk, net)
 }
 
 fn map_pci_mmio_window(boot_pdpt_hpa: u64) {
@@ -799,11 +846,19 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
 
     map_pci_mmio_window(boot_pdpt_hpa);
     let pci = PioPciConfig;
-    let (bdf, bars) = find_and_program_virtio_blk_pci(&pci);
+    let (blk_pci, net_pci) = find_and_program_virtio_pci_devices(&pci);
+    let bdf = blk_pci.bdf;
+    let bars = blk_pci.bars;
     cvm_hv::serial::write_fmt(format_args!(
         "cvm-hv: IT02 virtio-blk-pci at {:02x}:{:02x}.{}\n",
         bdf.bus, bdf.dev, bdf.func
     ));
+    if let Some(ref np) = net_pci {
+        cvm_hv::serial::write_fmt(format_args!(
+            "cvm-hv: IT02 virtio-net-pci at {:02x}:{:02x}.{}\n",
+            np.bdf.bus, np.bdf.dev, np.bdf.func
+        ));
+    }
 
     let p0_hpa = IT02_P0_RAM.0.get() as u64;
     let agent_hpa = IT02_AGENT_RAM.0.get() as u64;
@@ -879,6 +934,27 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         "cvm-hv: IT02 virtio-blk capacity={capacity_sectors} sectors\n"
     ));
 
+    // Read optional virtio-net-pci MAC from modern DEVICE_CFG capability.
+    let mut net_mac = [0u8; 6];
+    if let Some(ref np) = net_pci {
+        let net_disc = discover_virtio_pci_device_for_map(&pci, np.bdf, &np.bars, map)
+            .expect("IT02: discover virtio-net-pci failed")
+            .expect("IT02: virtio-net-pci device not recognized");
+        let net_cfg_addr = match net_disc.transport {
+            DiscoveredVirtioTransport::PciModern { device_cfg, .. } => device_cfg.phys_addr,
+            _ => panic!("IT02: expected modern virtio-net-pci transport"),
+        };
+        for (i, b) in net_mac.iter_mut().enumerate() {
+            *b = mmio_bus
+                .read_u8(net_cfg_addr + i as u64)
+                .expect("IT02: read virtio-net MAC byte");
+        }
+        cvm_hv::serial::write_fmt(format_args!(
+            "cvm-hv: IT02 virtio-net mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+            net_mac[0], net_mac[1], net_mac[2], net_mac[3], net_mac[4], net_mac[5]
+        ));
+    }
+
     // Validate and stage both p0-kernel and agent-kernel ELF64 images.
     let p0_elf = validate_elf64(IT02_P0_ELF).expect("IT02: p0-kernel ELF64 invalid");
     let agent_elf = validate_elf64(IT02_AGENT_ELF).expect("IT02: agent-kernel ELF64 invalid");
@@ -906,29 +982,6 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         p0_ram
             .write_bytes(seg.vaddr, bytes)
             .expect("IT02: copy p0-kernel segment");
-    }
-
-    // Write P0BootInfo at IT02_P0_BOOT_INFO_GPA.
-    let p0_boot_info = P0BootInfo {
-        magic: P0_BOOT_INFO_MAGIC,
-        version: P0_BOOT_INFO_VERSION,
-        worker_id: 0,
-        agent_count: 1,
-        shared_state_gpa: IT02_P0_SHARED_GPA,
-        staging_base_gpa: IT02_P0_STAGING_GPA,
-        staging_len: IT02_P0_STAGING_LEN,
-        agent1_arena_va: IT02_P0_DMA_WINDOW_VA,
-        agent1_arena_len: AGENT_DMA_ARENA_SIZE,
-        blk_capacity_sectors: capacity_sectors,
-        blk_volume_id: IT02_FIXTURE_VOLUME_ID,
-        fixture_dek: IT02_FIXTURE_DEK,
-    };
-    // SAFETY: `p0_boot_info` is `#[repr(C)]` Copy inside P0 RAM bounds.
-    unsafe {
-        core::ptr::write(
-            (p0_hpa + IT02_P0_BOOT_INFO_GPA) as *mut P0BootInfo,
-            p0_boot_info,
-        );
     }
 
     // Build Agent 1 BootInfo and stage agent-kernel.
@@ -997,7 +1050,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         .kernel_root(0)
         .expect("IT02: agent 1 kernel root");
 
-    // Initialize BounceIoService and attach real virtio-blk-pci device.
+    // Initialize BounceIoService and attach real virtio-blk-pci (and optional virtio-net-pci).
     bounce_svc
         .init_from_partition_map(map, p0_rodata_end)
         .expect("IT02: BounceIoService init");
@@ -1017,6 +1070,64 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
             &mut bounce_mem,
         )
         .expect("IT02: attach_virtio_pci_device");
+
+    let mut net_features = 0u64;
+    if let Some(ref np) = net_pci {
+        bounce_svc
+            .attach_virtio_pci_device(
+                IT02_NET_DEVICE_ID,
+                0,
+                64,
+                &pci,
+                np.bdf,
+                &np.bars,
+                map,
+                &mut mmio_bus,
+                &mut bounce_mem,
+            )
+            .expect("IT02: attach virtio-net-pci");
+        net_features = bounce_svc
+            .device_negotiated_features(IT02_NET_DEVICE_ID)
+            .expect("IT02: virtio-net negotiated features");
+        cvm_hv::serial::write_fmt(format_args!(
+            "cvm-hv: IT02 virtio-net features={net_features:#x}\n"
+        ));
+    }
+
+    // Write P0BootInfo at IT02_P0_BOOT_INFO_GPA after attaching upstream devices.
+    let mut p0_boot_info = P0BootInfo {
+        magic: P0_BOOT_INFO_MAGIC,
+        version: P0_BOOT_INFO_VERSION,
+        worker_id: 0,
+        agent_count: 1,
+        shared_state_gpa: IT02_P0_SHARED_GPA,
+        staging_base_gpa: IT02_P0_STAGING_GPA,
+        staging_len: IT02_P0_STAGING_LEN,
+        agent1_arena_va: IT02_P0_DMA_WINDOW_VA,
+        agent1_arena_len: AGENT_DMA_ARENA_SIZE,
+        blk_capacity_sectors: capacity_sectors,
+        blk_volume_id: IT02_FIXTURE_VOLUME_ID,
+        fixture_dek: IT02_FIXTURE_DEK,
+        ..P0BootInfo::zeroed()
+    };
+    if net_pci.is_some() {
+        p0_boot_info.net_device_id = IT02_NET_DEVICE_ID;
+        p0_boot_info.net_enabled = 1;
+        p0_boot_info.net_prefix_len = IT02_NET_PREFIX_LEN;
+        p0_boot_info.net_ext_mtu = IT02_NET_EXT_MTU;
+        p0_boot_info.net_mac = net_mac;
+        p0_boot_info.net_ipv4 = IT02_NET_IPV4;
+        p0_boot_info.net_gateway_ipv4 = IT02_NET_GATEWAY_IPV4;
+        p0_boot_info.net_features = net_features;
+    }
+    p0_boot_info.validate().expect("IT02: P0BootInfo valid");
+    // SAFETY: `p0_boot_info` is `#[repr(C)]` Copy inside P0 RAM bounds.
+    unsafe {
+        core::ptr::write(
+            (p0_hpa + IT02_P0_BOOT_INFO_GPA) as *mut P0BootInfo,
+            p0_boot_info,
+        );
+    }
 
     // Initialize shared states and pv-clock.
     // SAFETY: both shared state pages reside in zeroed, aligned RAM slots.
@@ -1104,8 +1215,10 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     const MAX_SLICE_CALLS: usize = 32;
     #[cfg(not(feature = "lx31b-large-guest"))]
     const MAX_TOTAL_STEPS: usize = 200_000;
-    #[cfg(feature = "lx31b-large-guest")]
+    #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
     const MAX_TOTAL_STEPS: usize = 2_000_000;
+    #[cfg(feature = "lx32-build-guest")]
+    const MAX_TOTAL_STEPS: usize = 50_000_000;
 
     for _step in 0..MAX_TOTAL_STEPS {
         let (root, gprs, segs, xsave, out_xsave, caller_shared, caller_worker_id) =

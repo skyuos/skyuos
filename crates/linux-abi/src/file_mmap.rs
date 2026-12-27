@@ -186,6 +186,7 @@ pub struct FilePageCache {
     clock: u64,
     entries: BTreeMap<FileCacheKey, CacheEntry>,
     stats: FilePageCacheStats,
+    evict_skip_remaining: u32,
 }
 
 impl Default for FilePageCache {
@@ -204,6 +205,7 @@ impl FilePageCache {
             clock: 0,
             entries: BTreeMap::new(),
             stats: FilePageCacheStats::default(),
+            evict_skip_remaining: 0,
         }
     }
 
@@ -309,6 +311,7 @@ impl FilePageCache {
             self.stats.evictions = self.stats.evictions.saturating_add(1);
             evicted += 1;
         }
+        self.evict_skip_remaining = 0;
         Ok(evicted)
     }
 
@@ -509,11 +512,20 @@ impl FilePageCache {
         self.stats.bytes_read = self.stats.bytes_read.saturating_add(bytes_read as u64);
 
         let mut bypass_cache = self.capacity == 0 || stale_referenced;
-        if !bypass_cache
-            && self.entries.len() >= self.capacity
-            && self.evict_one_unreferenced(space, alloc)?.is_none()
-        {
-            bypass_cache = true;
+        if !bypass_cache && self.entries.len() >= self.capacity {
+            if self.evict_skip_remaining > 0 {
+                self.evict_skip_remaining -= 1;
+                bypass_cache = true;
+            } else if self.evict_one_unreferenced(space, alloc)?.is_none() {
+                if self.capacity > 256 {
+                    self.evict_skip_remaining = 512;
+                }
+                bypass_cache = true;
+            } else {
+                self.evict_skip_remaining = 0;
+            }
+        } else if self.entries.len() < self.capacity {
+            self.evict_skip_remaining = 0;
         }
 
         let frame = self.alloc_frame_with_reclaim(space, alloc)?;

@@ -365,6 +365,8 @@ pub struct TaskRuntimeState {
     pub exe_path: Option<Vec<u8>>,
     /// Stable monotonic context ID identifying this task lifetime for per-task XSAVE slots.
     pub xsave_ctx_id: u64,
+    /// Calling parent suspended in `CLONE_VFORK` waiting for this child to `execve` or exit.
+    pub vfork_parent: Option<TaskId>,
 }
 
 impl Default for TaskRuntimeState {
@@ -389,6 +391,7 @@ impl TaskRuntimeState {
             user_cpu_ns: 0,
             exe_path: None,
             xsave_ctx_id: 0,
+            vfork_parent: None,
         }
     }
 

@@ -17,6 +17,7 @@ test-console = ["hv-abi/test-console"]
 hv30-conformance = []
 it02-first-boot = ["test-console"]
 lx31b-large-guest = ["it02-first-boot"]
+lx32-build-guest = ["lx31b-large-guest"]
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }

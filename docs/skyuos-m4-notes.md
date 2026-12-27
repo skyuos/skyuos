@@ -453,3 +453,30 @@ _Pending._
 - Honest note on `StaleTxg`: Fable's `intent_log_replay.rs:324` `StaleTxg` defence-in-depth mutant is not directly targeted here (covered by `snapfs-core` unit tests); all 8 other review mutants (TXG Barrier #1 drop, Barrier #1/#2 flush errors, uberblock write error, `zero_free_ring` write/flush errors, flush-group late-flush piggyback, and harvester flush deferral) are directly exercised.
 
 
+
+## LX32
+
+- Branch: `gemini/LX32-runtime-builds` (live QEMU `virtio-net-pci` package builds under encrypted FS28 SnapFS).
+- **Part A — Live QEMU `virtio-net-pci` plumbing:**
+  - Extended `P0BootInfo` (`crates/hv-abi/src/p0.rs`) with `net_device_id`, `net_enabled`, `net_prefix_len`, `net_ext_mtu`, `net_mac`, `net_ipv4`, `net_gateway_ipv4`, `net_reserved`, and `net_features` (validated when `net_enabled != 0`; zeroed when `net_enabled == 0`).
+  - Added `BounceIoService::device_negotiated_features` (`crates/cvm-hv/src/bounce_io.rs`) and generalized PCI bus-0 scanning (`crates/cvm-hv/src/it02_runner.rs`) for required `virtio-blk-pci` plus optional `virtio-net-pci` (`device_id = 1`, `192.168.76.15/24` -> gateway `192.168.76.2`).
+  - Added opt-in `lx32-build-guest` feature (`crates/cvm-hv/Cargo.toml`) sizing agent kernel RAM (`48 MiB`, `32 MiB` `xl-heap` in `ostd-hv`), agent untyped RAM (`768 MiB`), PT pool/quota, and `2 MiB` P0 staging while keeping default `it02-first-boot` at `-m 256M` and `HV09 <= 16 MiB`.
+  - Added `HarvesterConfig::staging_limit` (`crates/partition0-io/src/harvester.rs`) so `BlockHarvester` `[0..512 KiB)` stays strictly disjoint from `UpstreamNetDriver` TX `[512 KiB..768 KiB)` and RX `[768 KiB..1024 KiB)` inside `p0-kernel.rs`, wired through `VirtioNetBackend` + `L3Forwarder` + `ArpCache` + fail-closed `EgressPolicy::deny_all()` allowing only TCP to `net_gateway_ipv4/32` + `GroTable`.
+- **Part B — Real Linux ABI / runtime fixes surfaced by unmodified toolchains:**
+  - `SYS_CHMOD`/`SYS_FCHMOD`/`SYS_FCHMODAT`, `SYS_CHOWN`/`SYS_FCHOWN`/`SYS_LCHOWN`/`SYS_FCHOWNAT`, `SYS_UTIMENSAT` backed by `SnapFs::setattr` (preserving file-type bits).
+  - `CLONE_VFORK` + `CLONE_CLEAR_SIGHAND` in `clone`/`clone3` with `PendingSyscall::VforkWait` and shared-AS detach/restore across `SYS_EXECVE` (fixes Rust `std::process::Command::spawn` / glibc `posix_spawn`).
+  - `SYS_SELECT` / `SYS_PSELECT6` reusing `eval_poll_fds` and `attach_poll_waiters` (fixes `cargo`/libcurl).
+  - `AF_UNIX` `SOCK_SEQPACKET` `socketpair` backed by connected `SOCK_STREAM` semantics so peer close wakes blocked `recv` with EOF (fixes Rust `Command::spawn` exec error pipe).
+  - `SYS_FCNTL` advisory locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_OFD_*`) and `SYS_FLOCK` (fixes `rustc` incremental session lock).
+  - `IPPROTO_TCP` `TCP_KEEPINTVL` / `TCP_KEEPCNT` in `sys_setsockopt`/`sys_getsockopt` (fixes Node.js 22 / `npm` HTTP keepalive).
+  - Scheduler quantum-expiration preemption on `StepOutcome::Syscall`/`PageFaultHandled` (`Scheduler::current_quantum_expired`) when `runnable_count() > 1` (fixes `libuv` main-thread starvation of worker threads during `npm install`).
+  - `FilePageCache` eviction scan backoff on large VMA-pinned caches (avoids quadratic `evict_one_unreferenced` scans while keeping `file_page_cache_capacity = 32768` under `xl-heap`).
+  - `SYS_FSTAT`/`SYS_STATX`/`SYS_GETDENTS64` lazy writable page faulting (`ensure_writable`); `clock_gettime` support for `CLOCK_REALTIME_COARSE` (`5`), `CLOCK_MONOTONIC_COARSE` (`6`), and `CLOCK_BOOTTIME` (`7`).
+- **Part C — Host-local HTTP registries & live QEMU runner:**
+  - `tests/lx32-builds/registry_server.py` (PyPI simple + wheel, npm packument + tarball, Cargo sparse HTTP index + `.crate` with exact SHA-256 digests and request logging).
+  - `tests/lx32-builds/init_launcher.c` and `scripts/run-qemu-lx32.sh` (`--release`, `--only gcc|pip|npm|cargo`) staging GCC 13 (incl. `lto-wrapper`), pyenv Python 3.12 + `pip`, Node.js 22 + `npm`, and Rust 1.100 (`sysroot/bin/{cargo,rustc}` + `rust-lld`/`gcc-ld/ld.lld`).
+  - Live QEMU `--release` results (TCG, `-m 1536M`, real `virtio-net-pci`):
+    - `gcc`: `LX32_C_APP_RESULT=5.0`, `LX32_GCC_PASS`, `exit=33`.
+    - `pip`: `Successfully installed skyu-pkg-0.1.0`, `LX32_PIP_IMPORT_OK`, `exit=33`, HTTP 200 verified for `/pypi/simple/skyu-pkg/` and `/pypi/packages/skyu_pkg-0.1.0-py3-none-any.whl`.
+    - `npm`: `added 1 package in 53s`, `LX32_NPM_REQUIRE_OK`, `exit=33`, HTTP 200 verified for `/npm/skyu-greet` and `/npm/skyu-greet/-/skyu-greet-0.1.0.tgz`.
+    - `cargo`: `Finished dev profile [unoptimized + debuginfo] target(s) in 6m 40s`, `LX32_RUN cargo-run`, `exit=33`, HTTP 200 verified for `/cargo/index/config.json`, `/cargo/index/sk/yu/skyu_dep`, and `/cargo/crates/skyu_dep/0.1.0/download`.

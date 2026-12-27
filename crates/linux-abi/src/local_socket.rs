@@ -668,18 +668,22 @@ impl LocalSocketState {
         Ok(h)
     }
 
-    /// Allocates a connected `AF_UNIX` socket pair (`SOCK_STREAM` or `SOCK_DGRAM`).
+    /// Allocates a connected `AF_UNIX` socket pair (`SOCK_STREAM`, `SOCK_DGRAM`,
+    /// or `SOCK_SEQPACKET`).
     pub fn create_unix_pair(
         &mut self,
         sock_type: i32,
     ) -> Result<(SocketHandleId, SocketHandleId), SocketError> {
-        if sock_type != SOCK_STREAM && sock_type != SOCK_DGRAM {
-            return Err(SocketError::ProtocolNotSupported);
-        }
+        const SOCK_SEQPACKET: i32 = 5;
+        let stored_type = match sock_type {
+            SOCK_STREAM | SOCK_SEQPACKET => SOCK_STREAM,
+            SOCK_DGRAM => SOCK_DGRAM,
+            _ => return Err(SocketError::ProtocolNotSupported),
+        };
         let a = self.alloc_handle();
         let b = self.alloc_handle();
-        let mut sa = LocalSock::new(AF_UNIX, sock_type);
-        let mut sb = LocalSock::new(AF_UNIX, sock_type);
+        let mut sa = LocalSock::new(AF_UNIX, stored_type);
+        let mut sb = LocalSock::new(AF_UNIX, stored_type);
         sa.peer_handle = Some(b);
         sb.peer_handle = Some(a);
         self.sockets.insert(LocalSock::key_of(a), sa);

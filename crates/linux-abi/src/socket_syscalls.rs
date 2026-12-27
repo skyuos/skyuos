@@ -1568,6 +1568,16 @@ impl<S: SocketOps> SocketTable<S> {
         raw_val: &[u8],
     ) -> Result<(), Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
+        if level == 6 && (optname == 5 || optname == 6) {
+            if raw_val.len() < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let v = i32::from_ne_bytes([raw_val[0], raw_val[1], raw_val[2], raw_val[3]]);
+            if v < 1 || (optname == 5 && v > 32767) || (optname == 6 && v > 127) {
+                return Err(Errno::EINVAL);
+            }
+            return Ok(());
+        }
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
         if is_local_handle(handle) {
@@ -1586,6 +1596,10 @@ impl<S: SocketOps> SocketTable<S> {
         optname: i32,
     ) -> Result<Vec<u8>, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
+        if level == 6 && (optname == 5 || optname == 6) {
+            let default_val: i32 = if optname == 5 { 75 } else { 9 };
+            return Ok(default_val.to_ne_bytes().to_vec());
+        }
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = if is_local_handle(handle) {
             self.local.getsockopt(handle, opt)
