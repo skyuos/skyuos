@@ -1202,26 +1202,22 @@ impl LocalSocketState {
                 .peer_handle
                 .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
                 .is_some_and(|p| p.shut_rd);
-            if peer_shut_rd {
-                r |= SocketReadiness::HUP | SocketReadiness::ERR;
-            }
             let needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
                 .copied()
                 .unwrap_or(1);
+            let peer_space = s
+                .peer_handle
+                .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                .is_none_or(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
             if !s.shut_wr
-                && !s.peer_closed
-                && !peer_shut_rd
-                && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
+                && (peer_shut_rd
+                    || (!s.peer_closed
+                        && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
+                        && peer_space))
             {
-                let peer_space = s
-                    .peer_handle
-                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                    .is_none_or(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
-                if peer_space {
-                    r |= SocketReadiness::WRITABLE;
-                }
+                r |= SocketReadiness::WRITABLE;
             }
         } else {
             let has_readable_dgram = if s.domain == AF_INET {
@@ -1240,9 +1236,6 @@ impl LocalSocketState {
                 && s.peer_handle
                     .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
                     .is_some_and(|p| p.shut_rd);
-            if s.peer_closed || peer_shut_rd {
-                r |= SocketReadiness::HUP | SocketReadiness::ERR;
-            }
             let min_needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
@@ -1258,10 +1251,10 @@ impl LocalSocketState {
                 true
             };
             if !s.shut_wr
-                && !s.peer_closed
-                && !peer_shut_rd
-                && self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP
-                && peer_dgram_space
+                && (s.peer_closed
+                    || peer_shut_rd
+                    || (self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP
+                        && peer_dgram_space))
             {
                 r |= SocketReadiness::WRITABLE;
             }

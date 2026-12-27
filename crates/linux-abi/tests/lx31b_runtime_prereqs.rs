@@ -3189,25 +3189,33 @@ fn lx31b_round6_astra_and_fable_regressions() {
         assert_eq!(ls.sendto(dg_tx, b"a", sf, None), Ok(1));
         let mut out = [0u8; 4];
         assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
-        // Tighten: with 128 B free, block a 1024 B send (1088 B charge), then succeed a 1 B send
-        // (65 B charge) on the same descriptor, drain 1100 B from a stream, and verify writer wakes.
+        // Tighten (PRRT_kwDOWXqvDs7JQgJO): start with 160 B free, block a 1024 B send (1088 B
+        // charge), succeed a 1 B send (65 B charge -> 95 B free, >= LOCAL_DGRAM_OVERHEAD so
+        // crossed_dgram_min does not fire), drain 1100 B, and assert only the waiter wakes (not an
+        // unrelated fresh AF_UNIX dgram pair).
         let (dg2_tx, _dg2_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
-        let mut drain32 = [0u8; 32];
-        assert_eq!(ls.recvfrom(streams[0].1, &mut drain32, rf), Ok((32, None))); // 128 B free
+        let (unrelated_tx, _unrelated_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let mut drain64b = [0u8; 64];
+        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64b, rf), Ok((64, None))); // 160 B free
         assert_eq!(
             ls.sendto(dg2_tx, &big, sf, None),
             Err(SocketError::WouldBlock)
         );
-        assert_eq!(ls.sendto(dg2_tx, b"x", sf, None), Ok(1)); // 63 B free
+        assert_eq!(ls.sendto(dg2_tx, b"x", sf, None), Ok(1)); // 95 B free
         let _ = ls.take_dirty();
         let mut drain1100 = vec![0u8; 1100];
         assert_eq!(
             ls.recvfrom(streams[0].1, &mut drain1100, rf),
             Ok((1100, None))
         );
+        let dirty2 = ls.take_dirty();
         assert!(
-            ls.take_dirty().contains(&dg2_tx),
+            dirty2.contains(&dg2_tx),
             "smaller send succeeding must not erase larger waiter on the same socket"
+        );
+        assert!(
+            !dirty2.contains(&unrelated_tx),
+            "unrelated fresh dgram pair must not be woken when free space was already >= LOCAL_DGRAM_OVERHEAD"
         );
     }
 
@@ -3547,5 +3555,56 @@ fn lx31b_round6_astra_and_fable_regressions() {
                 .unwrap(),
             SocketOpOutcome::Ready((0, None))
         ));
+    }
+
+    // 19. Astra PRRT_kwDOWXqvDs7JQgJL: EPOLLIN-only watchers stay idle on peer SHUT_RD (both
+    //     AF_UNIX SOCK_STREAM and SOCK_DGRAM), still receive data from B -> A, and stay idle on
+    //     empty AF_UNIX dgram pair after close(B).
+    for sock_type in [SOCK_STREAM, SOCK_DGRAM] {
+        use linux_abi::local_socket::NoNicSocketOps;
+        use linux_abi::wait_queue::NoopReadinessHook;
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
+        let (a, b) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
+        let mut hook = NoopReadinessHook;
+        tbl.sys_shutdown_with_hook(&fds, b, 0 /* SHUT_RD */, None, &mut hook)
+            .unwrap();
+        for _ in 0..2 {
+            let ev = tbl.readiness_for_fd(&fds, a).unwrap();
+            assert!(
+                !ev.contains(PollEvents::READABLE)
+                    && !ev.contains(PollEvents::ERR)
+                    && !ev.contains(PollEvents::HUP),
+                "EPOLLIN-only watcher ({sock_type}) must not wake on peer SHUT_RD, got {ev:?}"
+            );
+        }
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, b, b"k", 0, None, None)
+                .unwrap(),
+            SocketOpOutcome::Ready(1)
+        ));
+        assert!(tbl
+            .readiness_for_fd(&fds, a)
+            .unwrap()
+            .contains(PollEvents::READABLE));
+        let mut ch = [0u8; 4];
+        match tbl
+            .sys_recvfrom_for_task(&fds, a, &mut ch, 0, None)
+            .unwrap()
+        {
+            SocketOpOutcome::Ready((1, None)) => assert_eq!(ch[0], b'k'),
+            other => panic!("expected 1 byte from B->A, got {other:?}"),
+        }
+        if sock_type == SOCK_DGRAM {
+            tbl.close_fd_with_hook(&mut fds, b, None, &mut hook)
+                .unwrap();
+            let ev = tbl.readiness_for_fd(&fds, a).unwrap();
+            assert!(
+                !ev.contains(PollEvents::READABLE)
+                    && !ev.contains(PollEvents::ERR)
+                    && !ev.contains(PollEvents::HUP),
+                "empty AF_UNIX dgram EPOLLIN-only watcher must stay idle after close(B), got {ev:?}"
+            );
+        }
     }
 }
