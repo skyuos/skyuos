@@ -612,6 +612,17 @@ impl<S: SocketOps> SocketTable<S> {
         }
     }
 
+    /// Mutably borrows the [`WaitQueue`] associated with socket descriptor `fd`.
+    pub fn wait_queue_mut_for_fd(
+        &mut self,
+        fds: &FDTable,
+        fd: i32,
+    ) -> Result<&mut WaitQueue, Errno> {
+        let (id, _) = self.lookup_fd(fds, fd)?;
+        let entry = self.entries.get_mut(&id).ok_or(Errno::EBADF)?;
+        Ok(&mut entry.wait_queue)
+    }
+
     /// Looks up `(ObjectId, OpenFlags)` for socket descriptor `fd` (`EBADF` / `ENOTSOCK`).
     pub fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;

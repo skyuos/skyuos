@@ -213,8 +213,8 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
     - **Robust futex lists:** `RobustList`, `RobustListHead` (`ROBUST_LIST_HEAD_SIZE = 24`, LE codec), `ROBUST_LIST_LIMIT` (`2048`), `RobustWalkReport`, `sys_set_robust_list` (`273`, validates `len == 24`), `sys_get_robust_list` / `sys_get_robust_list_with_cow` / `sys_get_robust_list_from_table` (`274`, same thread group only else `EPERM`, `ESRCH`/`EFAULT` checks, validates both ranges and writes `len` before `head`), `walk_robust_list_on_exit` / `walk_robust_list_on_exit_with_resolver` / `walk_robust_list_on_exit_with_cow` (bounded walk, `BTreeSet` cycle detection, `pending` race handling waking 1 waiter when `list_op_pending` word is `0`, transitions held words to `(cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED`, wakes 1 waiter when prior `FUTEX_WAITERS` bit was set, aborts cleanly on corrupt user pointers).
     - **`rseq` (`334`):** `RseqAbi` (`32` B, 32-byte aligned), `RseqCs` (`32` B, LE codec), `RseqRegistration`, `RseqTable` (with `inherit(parent, child)` for `fork` without `CLONE_VM`; call `remove_task` on `CLONE_VM`, `execve`, and exit), `sys_rseq` / `sys_rseq_with_cow` (register / `RSEQ_FLAG_UNREGISTER`, Linux `EBUSY`/`EPERM`/`EINVAL` rules, writes `cpu_id_start = cpu_id = 0`), and `rseq_preempt_abort_if_in_cs` / `rseq_preempt_abort_if_in_cs_with_cow` (validates alignment, `version == 0`, `flags == 0`, `< USER_VA_LIMIT`, `abort_ip` outside CS; lazily clears `rseq_cs = 0` when `rip` is outside CS; aborts `RIP` to `abort_ip` and clears `rseq_cs = 0` when inside CS with matching signature).
     - **`arch_prctl` (`158`):** `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, `ARCH_GET_GS`, `sys_arch_prctl` / `sys_arch_prctl_with_cow` (rejects `addr >= USER_VA_LIMIT` with `Errno::EPERM`, CoW-safe user copy).
-- Pointers for `LX31` (agent runtime wiring) and `LX40` (Verus model):
-  - `LX31`: use the `*_with_cow` variants whenever `FrameAllocator` + `VmMapSet` are available so demand-zero and post-`fork` CoW pages resolve cleanly. Use `ProcessTable::set_tid_address` + `wake_cleared_child_tids_with_resolver` as the single owner of `clear_child_tid`. Call `rseq_preempt_abort_if_in_cs_with_cow` on **both** preemption and signal delivery (`LX11`), delivering `SIGSEGV` if it returns `Err(_)`; call `rseqs.inherit(parent, child)` on `fork` without `CLONE_VM` and `rseqs.remove_task(tid)` on `CLONE_VM`, `execve`, and exit. Call `futexes.interrupt_waiter(tid, &mut sched)` on interrupting signal delivery, `futexes.expire_timeouts(frame.monotonic_ns(), &mut sched)` to reap expired entries promptly, and `futexes.cancel_waiter_with_sched(tid, &mut sched)` on task exit.
+- Pointers for `LX31a` (agent runtime wiring) and `LX40` (Verus model):
+  - `LX31a`: use the `*_with_cow` variants whenever `FrameAllocator` + `VmMapSet` are available so demand-zero and post-`fork` CoW pages resolve cleanly. Use `ProcessTable::set_tid_address` + `wake_cleared_child_tids_with_resolver` as the single owner of `clear_child_tid`. Call `rseq_preempt_abort_if_in_cs_with_cow` on **both** preemption and signal delivery (`LX11`), delivering `SIGSEGV` if it returns `Err(_)`; call `rseqs.inherit(parent, child)` on `fork` without `CLONE_VM` and `rseqs.remove_task(tid)` on `CLONE_VM`, `execve`, and exit. Call `futexes.interrupt_waiter(tid, &mut sched)` on interrupting signal delivery, `futexes.expire_timeouts(frame.monotonic_ns(), &mut sched)` to reap expired entries promptly, and `futexes.cancel_waiter_with_sched(tid, &mut sched)` on task exit.
   - `LX40`: live waiters in `FutexTable` are bounded by live task count via `tid_to_key` (each task holds at most one slot; `total_waiters()`/`waiter_count()` also include unreaped stale entries until swept by `wake`, `requeue`, `interrupt_waiter`, or `expire_timeouts`); `Scheduler::sleep_meta` generation tokens guarantee no lost wakeups or stale `rax` on timeout or external enqueue; `walk_robust_list_on_exit*` terminates in at most `ROBUST_LIST_LIMIT` steps plus one `list_op_pending` check; `arch_prctl` enforces `fs_base`/`gs_base < USER_VA_LIMIT`.
 
 ## LX13
@@ -330,9 +330,43 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 
 
-## LX31
+## LX31a
 
-_Pending._
+- Branch: `gemini/LX31-runtime-python-node` (PR `#157`)
+- **Honest scope statement (split per §1.1, owner-approved (2026-12-25)):** Unmodified `glibc` and `musl` Python 3.12 and Node.js 22 binaries are **not** executed inside QEMU yet (tracked as `LX31b-runtime-python-node`). Zero `Cargo.toml`/`Cargo.lock` edits; preserves `#![no_std]`, `#![forbid(unsafe_code)]`, and `HV09 <= 16.00 MiB`.
+- Changes delivered:
+  - **Lazy zero-frame `PROT_NONE` reservations & `mmap` flags (`crates/linux-abi/src/vm_mappings.rs`, `page_fault.rs`, `agent_kernel.rs`):**
+    - Anonymous `PROT_NONE` reservations store `pages: Vec::new()` (**0 physical frames**, **0 PT frames**, **0 bytes of `PageSlot` heap**), allowing V8-style `512 MiB+` `PROT_NONE | MAP_NORESERVE` arenas inside `IT02`'s `16 MiB` guest RAM and `4 MiB` agent heap.
+    - `mprotect` splits sparse VMAs lazily; `page_fault::resolve_page_fault` calls `VmMapSet::ensure_dense_slot` before allocating/mapping so OOM fails cleanly with zero leaks; `VmMapSet::madvise_dontneed` unmaps, scrubs, releases frames, and collapses all-`DemandZero` anonymous VMAs back to sparse; `teardown_step` releases sparse VMAs in `O(1)`.
+    - Accepted `MAP_DENYWRITE` (`0x0800`), `MAP_NORESERVE` (`0x4000`), `MAP_POPULATE` (`0x8000`), and `MAP_STACK` (`0x20000`) (`MAP_SHARED` remains `ENOSYS` in `agent_kernel.rs` and `EINVAL` in `file_mmap.rs`, preserving existing tests).
+  - **Python 3.12 / Node.js 22 startup & runtime syscalls (`crates/linux-abi/src/runtime_syscalls.rs`, `errno.rs`, `syscall.rs`, `file_syscalls.rs`, `signals.rs`, `socket_syscalls.rs`, `agent_kernel.rs`):**
+    - Wired **18** syscalls:
+      - `getcwd` (`size == 0` → `ERANGE`) and `chdir` backed by refcounted per-process `FsInfoTable` (shared **only** via `CLONE_FS`, supporting pseudo-directories `/dev`, `/proc`, `/proc/self`, `/proc/self/fd`, lexical `.`/`..` normalization, and `ENOTDIR` check).
+      - `newfstatat`, `access`/`faccessat`/`faccessat2`, and `readlink`/`readlinkat` reusing `file_syscalls::resolve_base_dir` (accepting `OfdKind::Dir(handle)` as base directory and returning `ENOTDIR` for non-dir FDs), supporting `OfdKind::File | OfdKind::Dir` (plus `OfdKind::Custom` in `faccessat`) with `AT_EMPTY_PATH`, relative lookup against `pseudo_cwd`, and `ensure_user_writable_any` so unfaulted `MAP_PRIVATE` file-backed buffers work cleanly.
+      - `ioctl` (`TCGETS`/`TIOCGWINSZ` → `ENOTTY`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`), `madvise` (`verify_covered` returning `ENOMEM` on unmapped ranges for all valid advices; `MADV_DONTNEED` discard/zero-refill + hint-only advices).
+      - `sched_getaffinity` (1-vCPU mask `0x1`), `sched_yield`, `prctl` (`PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_SET_VMA`/`PR_SET_VMA_ANON_NAME`), `capget` (v1/v2/v3 zero caps; bad version writes v3 back with `EINVAL`).
+      - `sigaltstack` wired into `SA_ONSTACK` signal delivery (`deliver_pending_signal_with_options`), reporting `SS_ONSTACK` and returning `EPERM` when modifying while active, reset to `SS_DISABLE` on `CLONE_VM` and `execve`, inherited on `fork`.
+      - `getrusage` (`RUSAGE_SELF`/`RUSAGE_THREAD`/`RUSAGE_CHILDREN`) reporting accumulated per-task `user_cpu_ns` across `run_user` invocations (summed across thread group for `SELF`, reaped children for `CHILDREN`).
+      - `poll`/`ppoll` (immediate + blocking `PendingSyscall::Poll` across pipes, `eventfd2`, `epoll`, and sockets via `SocketTable::wait_queue_mut_for_fd`, writing **only** the 2-byte `revents` field per entry, checking immediately for already-pending deliverable signals under `ppoll`'s temp `sigmask`, and preserving `saved_sigmask` in `ucontext.uc_sigmask` across `-EINTR` so `rt_sigreturn` restores the original mask *after* the handler runs).
+    - Added `Errno::ENOTTY` (`25`).
+  - **`LX12` `rseq` runtime wiring (`crates/linux-abi/src/agent_kernel.rs`):**
+    - `rseqs.inherit(tid, child_tid)` on `fork` / non-`CLONE_VM` `clone`/`clone3`; `rseqs.remove_task(child_tid)` on `CLONE_VM` (and existing `execve`/exit cleanup).
+    - `rseq_preempt_abort_if_in_cs_with_cow` invoked on both `EventDisposition::Preempt` and deliverable signal entry (`try_deliver_pending_signal`), terminating with `SIGSEGV` on `Err(_)`.
+  - **Dual test coverage:**
+    - Host 5-domain integration suite (`crates/linux-abi/tests/lx31_runtime_smoke.rs`, `#![forbid(unsafe_code)]`).
+    - Bare-metal QEMU smoke suite (`tests/lx31-runtime/{CATALOG.md, runtime_smoke.c}`, `scripts/run-qemu-lx31.sh`, wired into `.github/workflows/qemu.yml` after `run-qemu-lx30.sh`).
+
+## LX31b
+
+_Pending (unmodified `glibc` / `musl` Python 3.12 and Node.js 22 execution in QEMU — see `docs/skyuos-task-pr-plan.md`). Remaining prerequisites:_
+1. **No `musl` toolchain or `musl` Python/Node binaries** on the VM or stock `ubuntu-latest` CI (only dynamically linked `glibc` builds exist: `/usr/bin/python3.12` 7.7 MiB + 25 MiB stdlib; `/opt/pyenv/.../python3.12` → 30 MiB `libpython3.12.so.1.0` + 693 MiB stdlib; `/opt/nvm/.../node` v22.23.5 120 MiB).
+2. **Guest RAM & rootfs budgets:** `crates/cvm-hv/src/it02_runner.rs` provisions `IT02_AGENT_USER_UNTYPED_LEN = 16 MiB` and `crates/snapfs-tools/src/fixture.rs` defaults to `16 MiB` total disk (8 MiB log ring), whereas `node` v22 peak RSS is `23.3 MiB` for `console.log('ok')` and stdlib/binaries span `25–120 MiB`.
+3. **Live `virtio-net-pci` & loopback:** `cvm-hv/src/it02_runner.rs` and `run-qemu-{it02,lx30,lx31}.sh` only attach `virtio-blk-pci` (`socket()` returns `-ENODEV` in QEMU), and `net-core` explicitly omits `127.0.0.1` loopback (`bind(127.0.0.1)` → `EADDRNOTAVAIL`).
+4. **Per-task FP/XSAVE & signal `fpstate`:** `crates/linux-abi/src/signals.rs` keeps `SigContext.fpstate = 0` (`LX11` hard prerequisite) and `cvm-hv/src/it02_runner.rs` holds a single shared `IT02_USER_XSAVE` buffer across user ASIDs.
+5. **Additional ABI items as needed by real interpreters:** `MAP_SHARED` (currently `ENOSYS`/`EINVAL`; used by `ld.so` for `/etc/ld.so.cache`), `AF_UNIX`/`socketpair`, `timerfd_*`, `select`/`pselect6`, and SnapFS symlink payload reading.
+6. **Minor follow-ups deferred from `LX31a`:** delivering multiple pending signals in sequence after a single `ppoll` wakeup (currently 1 handler per wakeup carries `uc_sigmask`), and faulting input pointers that reside in unfaulted `MAP_PRIVATE` file-backed mappings.
+7. **Shared parent-aware `..` resolution (`LX31b` follow-up):** unifying `..` traversal across `open`/`stat`/`rename`/`execve` (e.g. `execve("../prog")` from renamed directories) while continuing to route `execve` through `lookup_path_at(cwd_handle, raw)` so non-existent intermediate components (`nodir/..`) and trailing slashes on regular executables remain rejected.
+
 
 ## LX32
 

@@ -6,7 +6,7 @@
 
 **Source:** [skyuos design document](skyuos-design.md), Draft v6
 
-This plan breaks the Draft v6 design into 163 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
+This plan breaks the Draft v6 design into 164 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
 
 The design document remains the specification. This plan decides only the order of the work and where each pull request begins and ends.
 
@@ -62,7 +62,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | CK | Checkpoint publication | `ckpt-types`, `partition0-io` | 3 | 14 |
 | KM | Attestation and keys | `partition0-io` | 3 | 5 |
 | NET | Guest networking | `net-core` | 3 | 4 |
-| LX | Linux ABI and agent kernel | `linux-abi` | 3 | 23 |
+| LX | Linux ABI and agent kernel | `linux-abi` | 3 | 24 |
 | IT | Integration and benchmarks | all | 2–3 | 9 |
 
 The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49): FS40 and HV40 feed M1 and M2, and the rest feed M7. §3 has every dependency.
@@ -702,7 +702,8 @@ flowchart TD
     LX18["LX18<br/>Agent kernel binary"]
     LX19["LX19<br/>Console, exit status"]
     LX30("LX30<br/>LTP subset")
-    LX31("LX31<br/>Python and Node.js")
+    LX31a("LX31a<br/>Runtime ABI prereqs")
+    LX31b("LX31b<br/>Python and Node.js")
     LX32("LX32<br/>Build workloads")
     LX40{{"LX40<br/>Verus: FD, task isolation"}}
     FR02 --> LX01
@@ -725,8 +726,9 @@ flowchart TD
     LX08 & LX10 & LX19 & FR04 & FR05 & VG03 --> LX18
     LX05 --> LX19
     IT02 & LX11 & LX13 & LX16 --> LX30
-    LX30 & LX12 & LX15 --> LX31
-    LX31 & IT04 --> LX32
+    LX30 & LX12 & LX15 --> LX31a
+    LX31a --> LX31b
+    LX31b & IT04 --> LX32
     LX08 & LX12 & LX14 & WS03 --> LX40
     classDef ext stroke-dasharray: 4 3
 ```
@@ -753,8 +755,9 @@ flowchart TD
 | `LX18-agent-kernel` | The agent kernel ELF: `ostd-hv`, `virtio-guest` (block), `snapfs-core`, and `linux-abi` linked together, mounting the root volume and starting `init` from the boot-info command line. LX15 and LX17 add networking and checkpointing to this binary. | LX08, LX10, LX19, FR04, FR05, VG03 | M | M3 | §4, §5 |
 | `LX19-console-exit-status` | Standard streams backed by the console ring. `exit` and `exit_group` for a single task, with `init`'s exit status published to the ring exactly once; LX09 adds multi-task tear-down and `wait4`. | LX05 | S | M3 | §5 |
 | `LX30-ltp-subset` | An LTP subset, selected and running in CI under QEMU. | IT02, LX11, LX13, LX16 | M | M4 | §9 |
-| `LX31-runtime-python-node` | Unmodified `glibc` and `musl` builds of Python and Node.js pass smoke suites that cover files, processes, threads, timers, and sockets. | LX30, LX12, LX15 | M | M4 | §5, §9 |
-| `LX32-runtime-builds` | `cargo build`, `gcc`, `pip install`, and `npm install` complete, fetching packages over the network. | LX31, IT04 | M | M4 | §9 |
+| `LX31a-runtime-prereqs` | Runtime ABI prerequisites for Python 3.12 and Node.js 22: lazy zero-frame `PROT_NONE` reservations, startup/runtime syscalls (`getcwd`, `chdir`, `newfstatat`, `access`/`faccessat`/`faccessat2`, `readlink`/`readlinkat`, `ioctl`, `madvise`, `sched_getaffinity`, `sched_yield`, `prctl`, `capget`, `sigaltstack` with `SA_ONSTACK`, `getrusage`, `poll`/`ppoll`), `rseq` lifecycle wiring, host 5-domain suite, and bare-metal QEMU smoke suite. *(Split per §1.1, owner-approved (2026-12-25); does not complete unmodified runtime execution.)* | LX30, LX12, LX15 | M | M4 | §5, §9 |
+| `LX31b-runtime-python-node` | Unmodified `glibc` and `musl` builds of Python and Node.js pass smoke suites that cover files, processes, threads, timers, and sockets in QEMU (requires dynamic QEMU guest RAM/rootfs scaling, live `virtio-net-pci` + loopback, per-task XSAVE/`fpstate`, `MAP_SHARED`/SnapFS symlinks/`AF_UNIX`/`timerfd`, and glibc+musl runtime fixtures). | LX31a | L | M4 | §5, §9 |
+| `LX32-runtime-builds` | `cargo build`, `gcc`, `pip install`, and `npm install` complete, fetching packages over the network. | LX31b, IT04 | M | M4 | §9 |
 | `LX40-verus-fd-task` | Verus: FD capability isolation, deadlock-free `epoll` and `futex` wait queues, and ELF loader batch bounds. | LX08, LX12, LX14, WS03 | L | M7 | §4.3 |
 
 ### 3.11 IT: Integration and benchmarks

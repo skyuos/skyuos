@@ -1577,7 +1577,7 @@ fn rseq_preempt_abort_if_in_cs_inner<S: VmSpaceOps>(
 /// - Lazily clears `rseq_cs = 0` when `rip` is outside `[start_ip, end_ip)` (returning
 ///   `Ok(false)`), matching Linux `kernel/rseq.c: clear_rseq_cs`.
 /// - Returns `Err(_)` on corrupt/unaligned descriptors, nonzero `version`/`flags`, out-of-range
-///   IPs, `abort_ip` inside `[start_ip, end_ip)`, or signature mismatch; callers (`LX31`) must
+///   IPs, `abort_ip` inside `[start_ip, end_ip)`, or signature mismatch; callers (`LX31a`) must
 ///   deliver `SIGSEGV` on error.
 pub fn rseq_preempt_abort_if_in_cs<V: VmSpaceOps>(
     rseqs: &RseqTable,

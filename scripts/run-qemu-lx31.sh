@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
+EXPECTED_MARKER="IT02_FIRST_BOOT_MARKER"
+EXPECTED_BANNER="cvm-hv: IT02 first boot ok"
+EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
+EXPECTED_CASES=(
+  vm_prot_none_512m_and_madvise
+  fs_cwd_chdir_newfstatat_access
+  fs_readlink_pseudo_and_reg
+  startup_ioctl_capget_prctl_aff
+  proc_threads_futex_rseq
+  sig_altstack_and_timers
+  ipc_poll_and_ppoll
+)
+EXPECTED_SUITE_OK="LX31_SUITE_OK"
+EXPECTED_SUMMARY="LX31_RUNTIME_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS"
+
+# Fixed public test-only DEK matching snapfs-tools::fixture::IT02_FIXTURE_DEK.
+IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
+
+PROFILE="debug"
+CARGO_PROFILE_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release)
+      PROFILE="release"
+      CARGO_PROFILE_ARGS=(--release)
+      shift
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      echo "usage: $0 [--release]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
+  export CARGO_TARGET_DIR="${PWD}/${CARGO_TARGET_DIR}"
+fi
+
+cd "${REPO_ROOT}"
+
+TARGET_DIR="$(python3 - "${MANIFEST_PATH}" <<'PY'
+import json
+import subprocess
+import sys
+
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--manifest-path", sys.argv[1], "--no-deps", "--format-version", "1"],
+        text=True,
+    )
+)
+print(meta["target_directory"])
+PY
+)"
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+
+# 1. Compile static freestanding x86-64 C LX31 runtime smoke suite.
+echo "==> Compiling LX31 runtime smoke binary"
+CC="${CC:-gcc}"
+"${CC}" --version | head -n 1
+CFLAGS=(
+  -march=x86-64 -mtune=generic
+  -static -nostdlib -ffreestanding -fno-pic -fno-pie
+  -fno-stack-protector -fno-asynchronous-unwind-tables -fcf-protection=none
+  -mno-red-zone -mno-mmx -mno-sse -mno-sse2
+  -O2 -Wall -Wextra -Werror
+  -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
+  -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
+)
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+  CFLAGS+=(-fno-tree-loop-distribute-patterns)
+fi
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+  CFLAGS+=(-no-pie)
+fi
+"${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
+
+phdrs_file="${WORK_DIR}/init.phdrs"
+relocs_file="${WORK_DIR}/init.relocs"
+disasm_file="${WORK_DIR}/init.disasm"
+echo "==> ELF layout for init"
+readelf -h -l "${WORK_DIR}/init"
+readelf -l "${WORK_DIR}/init" > "${phdrs_file}"
+readelf -r "${WORK_DIR}/init" > "${relocs_file}"
+objdump -d "${WORK_DIR}/init" > "${disasm_file}"
+if grep -qE 'INTERP|RWE' "${phdrs_file}"; then
+  echo "error: forbidden INTERP or RWE segment in init" >&2
+  exit 1
+fi
+if ! grep -qF 'There are no relocations in this file.' "${relocs_file}"; then
+  echo "error: unexpected relocations in init" >&2
+  cat "${relocs_file}" >&2
+  exit 1
+fi
+if grep -qE 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' "${disasm_file}"; then
+  echo "error: unexpected SSE/AVX/CET instruction in init" >&2
+  grep -E 'xmm|ymm|zmm|endbr|movaps|movups|movdqa|movdqu' "${disasm_file}" | head -n 20 >&2
+  exit 1
+fi
+
+# 2. Package encrypted FS28 SnapFS root image via it02-fixture --init-bin.
+echo "==> Building LX31 encrypted FS28 SnapFS fixture"
+cargo run --locked \
+  --manifest-path "${MANIFEST_PATH}" \
+  -p snapfs-tools \
+  --features fixture \
+  --bin it02-fixture \
+  -- "${WORK_DIR}/lx31-root.img" \
+  --init-bin "${WORK_DIR}/init" \
+  --force
+
+# 3. Build bare-metal Partition 0 kernel (`p0-kernel`).
+echo "==> Building p0-kernel (${PROFILE}, x86_64-unknown-none)"
+RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft" --cfg polyval_backend="soft"' \
+  cargo rustc --locked \
+    --manifest-path "${MANIFEST_PATH}" \
+    -p p0-frame \
+    --target x86_64-unknown-none \
+    --features p0-kernel,test-console \
+    --bin p0-kernel \
+    "${CARGO_PROFILE_ARGS[@]}" \
+    -- \
+    -C relocation-model=static \
+    -C link-arg=-T"${REPO_ROOT}/crates/p0-frame/p0-kernel.ld" \
+    -C link-arg=-no-pie \
+    -C link-arg=--strip-debug
+
+# 4. Build bare-metal agent kernel (`agent-kernel`).
+echo "==> Building agent-kernel (${PROFILE}, x86_64-unknown-none)"
+cargo rustc --locked \
+  --manifest-path "${MANIFEST_PATH}" \
+  -p ostd-hv \
+  --target x86_64-unknown-none \
+  --features agent-kernel \
+  --bin agent-kernel \
+  "${CARGO_PROFILE_ARGS[@]}" \
+  -- \
+  -C relocation-model=static \
+  -C link-arg=-T"${REPO_ROOT}/crates/ostd-hv/agent-kernel.ld" \
+  -C link-arg=-no-pie \
+  -C link-arg=--strip-debug
+
+export IT02_P0_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/p0-kernel"
+export IT02_AGENT_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/agent-kernel"
+export IT02_DEK_HEX
+
+# 5. Build `cvm-hv` with `it02-first-boot`.
+echo "==> Building cvm-hv with it02-first-boot (${PROFILE}, x86_64-unknown-none)"
+cargo rustc --locked \
+  --manifest-path "${MANIFEST_PATH}" \
+  -p cvm-hv \
+  --target x86_64-unknown-none \
+  --features it02-first-boot \
+  --bin cvm-hv \
+  "${CARGO_PROFILE_ARGS[@]}" \
+  -- \
+  -C relocation-model=static \
+  -C link-arg=-T"${REPO_ROOT}/crates/cvm-hv/linker.ld" \
+  -C link-arg=-no-pie
+
+KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/cvm-hv"
+
+# 6. Run QEMU with KVM when accessible, otherwise TCG.
+ACCEL_ARGS=(-accel tcg)
+CPU_ARG=(-cpu max)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+  ACCEL_ARGS=(-accel kvm)
+  CPU_ARG=(-cpu host)
+  echo "==> Running QEMU with KVM acceleration"
+else
+  echo "==> /dev/kvm unavailable; falling back to TCG"
+fi
+
+OUT_FILE="${WORK_DIR}/qemu-com1.log"
+set +e
+timeout 240 qemu-system-x86_64 \
+  -machine q35 \
+  "${CPU_ARG[@]}" \
+  "${ACCEL_ARGS[@]}" \
+  -m 256M \
+  -nographic \
+  -no-reboot \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -drive "file=${WORK_DIR}/lx31-root.img,format=raw,if=none,id=hd0" \
+  -device virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off \
+  -kernel "${KERNEL_ELF}" \
+  < /dev/null > "${OUT_FILE}" 2>&1
+QEMU_EXIT=$?
+set -e
+
+echo "--- QEMU COM1 output (exit=${QEMU_EXIT}) ---"
+cat "${OUT_FILE}"
+echo "--- end QEMU COM1 output ---"
+
+CLEAN_OUT="${WORK_DIR}/qemu-com1-clean.log"
+tr -d '\r' < "${OUT_FILE}" > "${CLEAN_OUT}"
+
+if grep -qF ': TFAIL' "${CLEAN_OUT}"; then
+  echo "error: one or more LX31_CASE entries reported TFAIL" >&2
+  exit 1
+fi
+
+if [[ "${QEMU_EXIT}" -eq 124 ]]; then
+  echo "error: QEMU timed out after 240s" >&2
+  exit 1
+fi
+
+if [[ "${QEMU_EXIT}" -ne "${EXPECTED_EXIT}" ]]; then
+  echo "error: expected QEMU exit code ${EXPECTED_EXIT}, got ${QEMU_EXIT}" >&2
+  exit 1
+fi
+
+for case_name in "${EXPECTED_CASES[@]}"; do
+  expected_line="LX31_CASE ${case_name}: TPASS"
+  if ! grep -qxF "${expected_line}" "${CLEAN_OUT}"; then
+    echo "error: COM1 output missing expected line: ${expected_line}" >&2
+    exit 1
+  fi
+done
+
+if ! grep -qxF "${EXPECTED_SUMMARY}" "${CLEAN_OUT}"; then
+  echo "error: COM1 output missing expected summary: ${EXPECTED_SUMMARY}" >&2
+  exit 1
+fi
+
+if ! grep -qE 'exited with status 42$' "${CLEAN_OUT}"; then
+  echo "error: COM1 output missing anchored exit status line: exited with status 42" >&2
+  exit 1
+fi
+
+for needle in "${EXPECTED_SUITE_OK}" "${EXPECTED_MARKER}" "${EXPECTED_BANNER}"; do
+  if ! grep -qF "${needle}" "${CLEAN_OUT}"; then
+    echo "error: COM1 output missing expected text: ${needle}" >&2
+    exit 1
+  fi
+done
+
+echo "LX31-runtime-smoke passed (${PROFILE}, ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS, exit=${QEMU_EXIT})."
