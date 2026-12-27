@@ -358,6 +358,7 @@ struct LocalSock {
     so_error: i32,
     linger_onoff: bool,
     linger_secs: u32,
+    is_seqpacket: bool,
     set_options: Vec<(SocketOption, SocketOptionValue)>,
 }
 
@@ -391,6 +392,7 @@ impl LocalSock {
             so_error: 0,
             linger_onoff: false,
             linger_secs: 0,
+            is_seqpacket: false,
             set_options: Vec::new(),
         }
     }
@@ -675,9 +677,10 @@ impl LocalSocketState {
         sock_type: i32,
     ) -> Result<(SocketHandleId, SocketHandleId), SocketError> {
         const SOCK_SEQPACKET: i32 = 5;
-        let stored_type = match sock_type {
-            SOCK_STREAM | SOCK_SEQPACKET => SOCK_STREAM,
-            SOCK_DGRAM => SOCK_DGRAM,
+        let (stored_type, is_seqpacket) = match sock_type {
+            SOCK_STREAM => (SOCK_STREAM, false),
+            SOCK_DGRAM => (SOCK_DGRAM, false),
+            SOCK_SEQPACKET => (SOCK_DGRAM, true),
             _ => return Err(SocketError::ProtocolNotSupported),
         };
         let a = self.alloc_handle();
@@ -686,11 +689,20 @@ impl LocalSocketState {
         let mut sb = LocalSock::new(AF_UNIX, stored_type);
         sa.peer_handle = Some(b);
         sb.peer_handle = Some(a);
+        sa.is_seqpacket = is_seqpacket;
+        sb.is_seqpacket = is_seqpacket;
         self.sockets.insert(LocalSock::key_of(a), sa);
         self.sockets.insert(LocalSock::key_of(b), sb);
         self.mark_dirty(a);
         self.mark_dirty(b);
         Ok((a, b))
+    }
+
+    /// Returns `true` if `handle` refers to an `AF_UNIX` local socket.
+    pub fn is_unix(&self, handle: SocketHandleId) -> bool {
+        self.sockets
+            .get(&LocalSock::key_of(handle))
+            .is_some_and(|s| s.domain == AF_UNIX)
     }
 
     /// Returns `true` if `handle` is an unbound `AF_INET` socket eligible for promotion to an
@@ -1244,6 +1256,11 @@ impl LocalSocketState {
                     if wake_global {
                         self.notify_global_mem_available(was_full, crossed_dgram_min);
                     }
+                    if let Some(cur) = self.sockets.get(&key) {
+                        if cur.is_seqpacket && (cur.peer_closed || cur.peer_shut_wr) {
+                            return Ok((0, None));
+                        }
+                    }
                     return Err(SocketError::WouldBlock);
                 };
                 if wake_global {
@@ -1385,8 +1402,17 @@ impl LocalSocketState {
             } else {
                 !s.rx_dgram.is_empty()
             };
-            if has_readable_dgram || s.shut_rd {
+            if has_readable_dgram
+                || s.shut_rd
+                || (s.is_seqpacket && (s.peer_closed || s.peer_shut_wr))
+            {
                 r |= SocketReadiness::READABLE;
+            }
+            if s.is_seqpacket && (s.peer_closed || s.peer_shut_wr) {
+                r |= SocketReadiness::RDHUP;
+            }
+            if s.is_seqpacket && s.peer_closed {
+                r |= SocketReadiness::HUP;
             }
             let peer_shut_rd = s.domain == AF_UNIX
                 && s.peer_handle

@@ -553,6 +553,8 @@ struct SocketEntry {
     last_readiness: PollEvents,
     sock_type: i32,
     connecting: bool,
+    tcp_keepintvl: i32,
+    tcp_keepcnt: i32,
 }
 
 /// Table owning socket descriptors' [`WaitQueue`]s, refcounts, and underlying `S: SocketOps`.
@@ -835,6 +837,8 @@ impl<S: SocketOps> SocketTable<S> {
             last_readiness,
             sock_type,
             connecting: false,
+            tcp_keepintvl: 75,
+            tcp_keepcnt: 9,
         };
         self.handle_to_obj.insert(handle.to_u64(), obj_id);
         self.queue_to_obj.insert(queue_id, obj_id);
@@ -1567,8 +1571,15 @@ impl<S: SocketOps> SocketTable<S> {
         optname: i32,
         raw_val: &[u8],
     ) -> Result<(), Errno> {
-        let handle = self.handle_for_fd(fds, fd)?;
+        let (id, _) = self.lookup_fd(fds, fd)?;
         if level == 6 && (optname == 5 || optname == 6) {
+            let entry = self.entries.get_mut(&id).ok_or(Errno::EBADF)?;
+            if entry.sock_type != SOCK_STREAM {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            if is_local_handle(entry.handle) && self.local.is_unix(entry.handle) {
+                return Err(Errno::ENOPROTOOPT);
+            }
             if raw_val.len() < 4 {
                 return Err(Errno::EINVAL);
             }
@@ -1576,8 +1587,14 @@ impl<S: SocketOps> SocketTable<S> {
             if v < 1 || (optname == 5 && v > 32767) || (optname == 6 && v > 127) {
                 return Err(Errno::EINVAL);
             }
+            if optname == 5 {
+                entry.tcp_keepintvl = v;
+            } else {
+                entry.tcp_keepcnt = v;
+            }
             return Ok(());
         }
+        let handle = self.entries.get(&id).ok_or(Errno::EBADF)?.handle;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
         if is_local_handle(handle) {
@@ -1595,11 +1612,23 @@ impl<S: SocketOps> SocketTable<S> {
         level: i32,
         optname: i32,
     ) -> Result<Vec<u8>, Errno> {
-        let handle = self.handle_for_fd(fds, fd)?;
+        let (id, _) = self.lookup_fd(fds, fd)?;
         if level == 6 && (optname == 5 || optname == 6) {
-            let default_val: i32 = if optname == 5 { 75 } else { 9 };
-            return Ok(default_val.to_ne_bytes().to_vec());
+            let entry = self.entries.get(&id).ok_or(Errno::EBADF)?;
+            if entry.sock_type != SOCK_STREAM {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            if is_local_handle(entry.handle) && self.local.is_unix(entry.handle) {
+                return Err(Errno::ENOPROTOOPT);
+            }
+            let val: i32 = if optname == 5 {
+                entry.tcp_keepintvl
+            } else {
+                entry.tcp_keepcnt
+            };
+            return Ok(val.to_ne_bytes().to_vec());
         }
+        let handle = self.entries.get(&id).ok_or(Errno::EBADF)?.handle;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = if is_local_handle(handle) {
             self.local.getsockopt(handle, opt)

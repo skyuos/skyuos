@@ -41,6 +41,7 @@ use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS,
 use crate::fd_table::{
     FDTable, OfdKind, OpenFileDesc, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT, O_TRUNC,
 };
+use crate::file_locks::{flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, LockOwner};
 use crate::file_mmap::{
     mmap_file, munmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
@@ -582,6 +583,14 @@ enum PendingSyscall {
     VforkWait {
         child_tid: TaskId,
     },
+    FileLock {
+        handle: ObjHandle,
+        owner: LockOwner,
+        exclusive: bool,
+        start: u64,
+        end: u64,
+        is_flock: bool,
+    },
     PipeRead {
         fd: i32,
         buf_va: u64,
@@ -684,6 +693,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     console: ConsoleRingWriter,
     init_cmdline: ParsedCmdline,
     pending_syscall: BTreeMap<TaskId, PendingSyscall>,
+    file_locks: FileLockTable,
     deferred_events: EventMask,
     snap_lineage_id: [u8; SNAP_LINEAGE_ID_LEN],
     pending_snap_ack: Option<SnapAck>,
@@ -868,6 +878,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             console,
             init_cmdline: cmdline,
             pending_syscall: BTreeMap::new(),
+            file_locks: FileLockTable::new(),
             deferred_events: EventMask::EMPTY,
             snap_lineage_id: config.lineage_id,
             pending_snap_ack: None,
@@ -1924,6 +1935,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     Ok(Some(u64::from(child_tid.get())))
                 }
             }
+            PendingSyscall::FileLock {
+                handle,
+                owner,
+                exclusive,
+                start,
+                end,
+                is_flock,
+            } => {
+                let req = FileLockEntry {
+                    owner,
+                    exclusive,
+                    start,
+                    end,
+                    is_flock,
+                };
+                match self.file_locks.try_set_lock(handle, req) {
+                    Ok(woken) => {
+                        for wtid in woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        Ok(Some(0))
+                    }
+                    Err(_) => {
+                        self.file_locks.add_waiter(tid, handle);
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::FileLock {
+                                handle,
+                                owner,
+                                exclusive,
+                                start,
+                                end,
+                                is_flock,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
             PendingSyscall::Wait4 {
                 pid,
                 wstatus_ptr,
@@ -2970,6 +3021,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
+            file_locks: &mut self.file_locks,
         };
         let exit_outcome = if is_group {
             self.procs.exit_group_with_hooks(
@@ -3015,6 +3067,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         for exited_tid in &outcome.terminated_tids {
             let _ = self.sched.remove_task(*exited_tid);
             self.pending_syscall.remove(exited_tid);
+            self.file_locks.remove_waiter(*exited_tid);
             self.rseqs.remove_task(*exited_tid);
             if let Some(rt) = self.task_runtime.remove(exited_tid) {
                 if let Some(vfork_parent) = rt.vfork_parent {
@@ -3033,6 +3086,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             grp.exited_threads_cpu_ns = grp.exited_threads_cpu_ns.saturating_add(exited_cpu_ns);
         }
         if outcome.group_became_zombie {
+            for wtid in self.file_locks.release_all_pid(group_tgid) {
+                let _ = self.sched.enqueue(wtid);
+            }
             let _ = parent_tgid;
             let total_group_ns = self.tg_rusage.remove(&group_tgid).map_or(0, |g| {
                 g.exited_threads_cpu_ns
@@ -3150,6 +3206,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
+            file_locks: &mut self.file_locks,
         };
         let outcome = self.procs.terminate_by_signal(
             self.frame.user_space_mut(),
@@ -3505,6 +3562,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 epolls: &mut self.epolls,
                 sockets: self.sockets.as_mut(),
                 sched: &mut self.sched,
+                file_locks: &mut self.file_locks,
             };
             if let Ok(exit_outcome) = self.procs.terminate_by_signal(
                 self.frame.user_space_mut(),
@@ -3529,6 +3587,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
+            file_locks: &mut self.file_locks,
         };
         let delivered = deliver_pending_signal_with_options(
             &mut self.frame,
@@ -3577,6 +3636,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     file_cache: &mut self.file_cache,
                     procs: &mut self.procs,
                     sched: &mut self.sched,
+                    file_locks: &mut self.file_locks,
                     signals: &mut self.signals,
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
@@ -4178,6 +4238,7 @@ struct KernelOfdHook<'a> {
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     sched: &'a mut Scheduler,
+    file_locks: &'a mut FileLockTable,
 }
 
 impl OfdRefHook for KernelOfdHook<'_> {
@@ -4225,11 +4286,13 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 }
             }
             OfdKind::Custom(_) => self.pseudo_fs.release_ofd(ofd),
-            OfdKind::Stdin
-            | OfdKind::Stdout
-            | OfdKind::Stderr
-            | OfdKind::File(_)
-            | OfdKind::Dir(_) => {
+            OfdKind::File(handle) => {
+                for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
+                    let _ = self.sched.enqueue(wtid);
+                }
+                let _ = self.fs_ctx.tracked_dir_count();
+            }
+            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Dir(_) => {
                 let _ = self.fs_ctx.tracked_dir_count();
             }
         }
@@ -4610,6 +4673,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     file_cache: &'a mut FilePageCache,
     procs: &'a mut ProcessTable,
     sched: &'a mut Scheduler,
+    file_locks: &'a mut FileLockTable,
     signals: &'a mut SignalTable,
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
@@ -4814,6 +4878,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             epolls: self.epolls,
             sockets: self.sockets.as_deref_mut(),
             sched: self.sched,
+            file_locks: self.file_locks,
         };
         hook.release_ofd(ofd);
     }
@@ -4964,11 +5029,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(())
     }
 
-    fn close_fd_dispatch(&mut self, fd_id: FdTableId, fd: i32) -> Result<u64, Errno> {
+    fn close_fd_dispatch(&mut self, fd_id: FdTableId, tgid: TaskId, fd: i32) -> Result<u64, Errno> {
         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
         let kind = fds.get(fd)?.kind;
         match kind {
-            OfdKind::File(_) | OfdKind::Dir(_) => {
+            OfdKind::File(handle) => {
+                let closed = fds.close(fd)?;
+                for wtid in self.file_locks.release_pid(handle, tgid) {
+                    let _ = self.sched.enqueue(wtid);
+                }
+                if let Some(ofd) = closed {
+                    for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
+                }
+            }
+            OfdKind::Dir(_) => {
                 let _ = sys_close_file(fds, self.fs_ctx, fd)?;
             }
             OfdKind::Pipe(_) => {
@@ -5181,25 +5257,53 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         sys_read_stdin(fds, fd, buf_va, len)?
                     }
                     OfdKind::File(handle) => {
-                        if len > 0 {
-                            let off = self
-                                .procs
-                                .fd_table(fd_id)
-                                .ok_or(Errno::EBADF)?
-                                .0
-                                .get(fd)?
-                                .offset;
-                            if let Ok(attrs) = self.fs.getattr(handle) {
-                                let rem = usize::try_from(attrs.size.saturating_sub(off))
+                        let mut total = 0u64;
+                        let mut rem_len = len;
+                        if rem_len == 0 {
+                            let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                            sys_read_file(frame, task, fds, self.fs, fd, buf_va, 0)?
+                        } else {
+                            let file_size = self.fs.getattr(handle).map_or(0, |a| a.size);
+                            let mut cur_va = buf_va;
+                            while rem_len > 0 {
+                                let off = self
+                                    .procs
+                                    .fd_table(fd_id)
+                                    .ok_or(Errno::EBADF)?
+                                    .0
+                                    .get(fd)?
+                                    .offset;
+                                let avail = usize::try_from(file_size.saturating_sub(off))
                                     .unwrap_or(usize::MAX);
-                                let fault_len = len.min(rem);
-                                if fault_len > 0 {
-                                    self.ensure_writable(frame, as_id, asid, buf_va, fault_len)?;
+                                if avail == 0 {
+                                    break;
+                                }
+                                let chunk =
+                                    rem_len.min(avail).min(crate::file_syscalls::MAX_IO_CHUNK);
+                                if let Err(err) =
+                                    self.ensure_writable(frame, as_id, asid, cur_va, chunk)
+                                {
+                                    if total > 0 {
+                                        break;
+                                    }
+                                    return Err(err);
+                                }
+                                let (fds, _) =
+                                    self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                                let got =
+                                    sys_read_file(frame, task, fds, self.fs, fd, cur_va, chunk)?;
+                                if got == 0 {
+                                    break;
+                                }
+                                total = total.saturating_add(got);
+                                cur_va = cur_va.saturating_add(got);
+                                rem_len = rem_len.saturating_sub(got as usize);
+                                if (got as usize) < chunk {
+                                    break;
                                 }
                             }
+                            total
                         }
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        sys_read_file(frame, task, fds, self.fs, fd, buf_va, len)?
                     }
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
@@ -5379,24 +5483,87 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .0
                     .get(fd)?
                     .kind;
-                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
+                        self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                         sys_write_stdio(frame, task, fds, self.console, fd, buf_va, len)?
                     }
                     OfdKind::File(handle) => {
                         self.check_rw()?;
-                        if len > 0 {
-                            self.ensure_readable(frame, as_id, asid, buf_va, len)?;
+                        let (is_append, can_write) = {
+                            let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                            (
+                                ofd.flags.contains(crate::fd_table::OpenFlags::APPEND),
+                                ofd.flags.is_writable(),
+                            )
+                        };
+                        if !can_write {
+                            return Err(Errno::EBADF);
                         }
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let written = sys_write_file(frame, task, fds, self.fs, fd, buf_va, len)?;
-                        self.invalidate_file_cache_for_handle(frame, handle);
-                        written
+                        if len == 0 {
+                            0
+                        } else if is_append {
+                            let to_stage = len.min(crate::file_syscalls::MAX_APPEND_STAGE_BYTES);
+                            let mut off = 0usize;
+                            let mut valid_len = 0usize;
+                            while off < to_stage {
+                                let chunk =
+                                    (to_stage - off).min(crate::file_syscalls::MAX_IO_CHUNK);
+                                if let Err(err) = self.ensure_readable(
+                                    frame,
+                                    as_id,
+                                    asid,
+                                    buf_va.saturating_add(off as u64),
+                                    chunk,
+                                ) {
+                                    if valid_len > 0 {
+                                        break;
+                                    }
+                                    return Err(err);
+                                }
+                                valid_len += chunk;
+                                off += chunk;
+                            }
+                            let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                            let written =
+                                sys_write_file(frame, task, fds, self.fs, fd, buf_va, valid_len)?;
+                            self.invalidate_file_cache_for_handle(frame, handle);
+                            written
+                        } else {
+                            let mut total = 0u64;
+                            let mut rem = len;
+                            let mut cur_va = buf_va;
+                            while rem > 0 {
+                                let chunk = rem.min(crate::file_syscalls::MAX_IO_CHUNK);
+                                if let Err(err) =
+                                    self.ensure_readable(frame, as_id, asid, cur_va, chunk)
+                                {
+                                    if total > 0 {
+                                        break;
+                                    }
+                                    return Err(err);
+                                }
+                                let (fds, _) =
+                                    self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                                let w =
+                                    sys_write_file(frame, task, fds, self.fs, fd, cur_va, chunk)?;
+                                total = total.saturating_add(w);
+                                cur_va = cur_va.saturating_add(w);
+                                rem = rem.saturating_sub(w as usize);
+                                if (w as usize) < chunk {
+                                    break;
+                                }
+                            }
+                            if total > 0 {
+                                self.invalidate_file_cache_for_handle(frame, handle);
+                            }
+                            total
+                        }
                     }
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
+                        self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
                         let mut kbuf = vec![0u8; chunk];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                         let res = {
@@ -5432,11 +5599,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         if len < 8 {
                             return Err(Errno::EINVAL);
                         }
+                        self.ensure_readable(frame, as_id, asid, buf_va, 8)?;
                         let mut kbuf = [0u8; 8];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                         self.eventfd_write_wake(fd_id, fd, &kbuf)? as u64
                     }
                     OfdKind::Custom(_) => {
+                        self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                         self.pseudo_fs
                             .try_write_fd(fds, fd, buf_va, len)?
@@ -5444,6 +5613,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                        self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
                         let mut kbuf = vec![0u8; chunk];
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                         // P1-2: Poll BEFORE attempting/parking; never poll after parking.
@@ -5871,49 +6041,107 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let buf_va = args.args[1];
                 let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
                 let offset = args.args[3] as i64;
-                if len > 0 && offset >= 0 {
-                    let kind = self
-                        .procs
-                        .fd_table(fd_id)
-                        .ok_or(Errno::EBADF)?
-                        .0
-                        .get(fd)?
-                        .kind;
-                    if let OfdKind::File(handle) = kind {
-                        if let Ok(attrs) = self.fs.getattr(handle) {
-                            let rem = usize::try_from(attrs.size.saturating_sub(offset as u64))
-                                .unwrap_or(usize::MAX);
-                            let fault_len = len.min(rem);
-                            if fault_len > 0 {
-                                self.ensure_writable(frame, as_id, asid, buf_va, fault_len)?;
-                            }
+                if offset < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let kind = self
+                    .procs
+                    .fd_table(fd_id)
+                    .ok_or(Errno::EBADF)?
+                    .0
+                    .get(fd)?
+                    .kind;
+                let OfdKind::File(handle) = kind else {
+                    return Err(Errno::ESPIPE);
+                };
+                if len == 0 {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let n = sys_pread64(frame, task, fds, self.fs, fd, buf_va, 0, offset)?;
+                    return Ok(SyscallOutcome::Return(n));
+                }
+                let file_size = self.fs.getattr(handle).map_or(0, |a| a.size);
+                let mut total = 0u64;
+                let mut rem_len = len;
+                let mut cur_va = buf_va;
+                let mut cur_off = offset as u64;
+                while rem_len > 0 {
+                    let avail =
+                        usize::try_from(file_size.saturating_sub(cur_off)).unwrap_or(usize::MAX);
+                    if avail == 0 {
+                        break;
+                    }
+                    let chunk = rem_len.min(avail).min(crate::file_syscalls::MAX_IO_CHUNK);
+                    if let Err(err) = self.ensure_writable(frame, as_id, asid, cur_va, chunk) {
+                        if total > 0 {
+                            break;
                         }
+                        return Err(err);
+                    }
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let got =
+                        sys_pread64(frame, task, fds, self.fs, fd, cur_va, chunk, cur_off as i64)?;
+                    if got == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(got);
+                    cur_va = cur_va.saturating_add(got);
+                    cur_off = cur_off.saturating_add(got);
+                    rem_len = rem_len.saturating_sub(got as usize);
+                    if (got as usize) < chunk {
+                        break;
                     }
                 }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_pread64(frame, task, fds, self.fs, fd, buf_va, len, offset)?;
-                Ok(SyscallOutcome::Return(n))
+                Ok(SyscallOutcome::Return(total))
             }
             SYS_PWRITE64 => {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
                 let buf_va = args.args[1];
                 let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
-                let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_pwrite64(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    fd,
-                    buf_va,
-                    len,
-                    args.args[3] as i64,
-                )?;
-                self.invalidate_file_cache_for_fd(frame, fd_id, fd);
-                Ok(SyscallOutcome::Return(n))
+                let offset = args.args[3] as i64;
+                if offset < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let can_write = {
+                    let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                    if !matches!(ofd.kind, OfdKind::File(_)) {
+                        return Err(Errno::ESPIPE);
+                    }
+                    ofd.flags.is_writable()
+                };
+                if !can_write {
+                    return Err(Errno::EBADF);
+                }
+                if len == 0 {
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                let mut total = 0u64;
+                let mut rem = len;
+                let mut cur_va = buf_va;
+                let mut cur_off = offset as u64;
+                while rem > 0 {
+                    let chunk = rem.min(crate::file_syscalls::MAX_IO_CHUNK);
+                    if let Err(err) = self.ensure_readable(frame, as_id, asid, cur_va, chunk) {
+                        if total > 0 {
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let w =
+                        sys_pwrite64(frame, task, fds, self.fs, fd, cur_va, chunk, cur_off as i64)?;
+                    total = total.saturating_add(w);
+                    cur_va = cur_va.saturating_add(w);
+                    cur_off = cur_off.saturating_add(w);
+                    rem = rem.saturating_sub(w as usize);
+                    if (w as usize) < chunk {
+                        break;
+                    }
+                }
+                if total > 0 {
+                    self.invalidate_file_cache_for_fd(frame, fd_id, fd);
+                }
+                Ok(SyscallOutcome::Return(total))
             }
 
             // --- File / Directory operations ---
@@ -6002,7 +6230,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(fd))
             }
             SYS_CLOSE => {
-                let n = self.close_fd_dispatch(fd_id, args.args[0] as i32)?;
+                let n = self.close_fd_dispatch(fd_id, task.tgid, args.args[0] as i32)?;
                 Ok(SyscallOutcome::Return(n))
             }
             SYS_LSEEK => {
@@ -6652,31 +6880,108 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let cmd = args.args[1] as i32;
                 let arg = args.args[2];
                 match cmd {
-                    5 | 36 => {
-                        // F_GETLK / F_OFD_GETLK: validate fd and report unlocked (F_UNLCK = 2).
-                        let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                        self.ensure_readable(frame, as_id, asid, arg, 2)?;
-                        let mut ltype = [0u8; 2];
-                        copy_from_user_chunked(frame, asid, arg, &mut ltype, |_, _| Ok(()))?;
-                        let val = i16::from_le_bytes(ltype);
-                        if !(0..=2).contains(&val) {
+                    5 | 6 | 7 | 36 | 37 | 38 => {
+                        let is_ofd = matches!(cmd, 36..=38);
+                        let is_get = matches!(cmd, 5 | 36);
+                        let is_wait = matches!(cmd, 7 | 38);
+                        self.ensure_readable(frame, as_id, asid, arg, FlockArg::SIZE)?;
+                        let mut raw = [0u8; FlockArg::SIZE];
+                        copy_from_user_chunked(frame, asid, arg, &mut raw, |_, _| Ok(()))?;
+                        let fl = FlockArg::from_le_bytes(&raw)?;
+                        if is_ofd && fl.l_pid != 0 {
                             return Err(Errno::EINVAL);
                         }
-                        self.ensure_writable(frame, as_id, asid, arg, 2)?;
-                        copy_to_user_chunked(frame, asid, arg, &2i16.to_le_bytes(), |_, _| Ok(()))?;
-                        Ok(SyscallOutcome::Return(0))
-                    }
-                    6 | 7 | 37 | 38 => {
-                        // F_SETLK / F_SETLKW / F_OFD_SETLK / F_OFD_SETLKW (single-agent advisory).
-                        let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                        self.ensure_readable(frame, as_id, asid, arg, 2)?;
-                        let mut ltype = [0u8; 2];
-                        copy_from_user_chunked(frame, asid, arg, &mut ltype, |_, _| Ok(()))?;
-                        let val = i16::from_le_bytes(ltype);
-                        if !(0..=2).contains(&val) {
-                            return Err(Errno::EINVAL);
+                        let (handle, cur_off, can_read, can_write, lock_id) = {
+                            let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                            let ofd = fds.get_mut(fd)?;
+                            let OfdKind::File(h) = ofd.kind else {
+                                return Err(Errno::EBADF);
+                            };
+                            if is_ofd && ofd.lock_id == 0 {
+                                ofd.lock_id = self.file_locks.alloc_ofd_id();
+                            }
+                            (
+                                h,
+                                ofd.offset,
+                                ofd.flags.is_readable(),
+                                ofd.flags.is_writable(),
+                                ofd.lock_id,
+                            )
+                        };
+                        if !is_get {
+                            if fl.l_type == 0 && !can_read {
+                                return Err(Errno::EBADF);
+                            }
+                            if fl.l_type == 1 && !can_write {
+                                return Err(Errno::EBADF);
+                            }
                         }
-                        Ok(SyscallOutcome::Return(0))
+                        let file_size = self.fs.getattr(handle).map_or(0, |a| a.size);
+                        let (start, end) = fl.resolve_range(cur_off, file_size)?;
+                        let owner = if is_ofd {
+                            LockOwner::Ofd(lock_id)
+                        } else {
+                            LockOwner::Pid(task.tgid)
+                        };
+                        if is_get {
+                            if fl.l_type == 2 {
+                                return Err(Errno::EINVAL);
+                            }
+                            let probe = FileLockEntry {
+                                owner,
+                                exclusive: fl.l_type == 1,
+                                start,
+                                end,
+                                is_flock: false,
+                            };
+                            let out = match self.file_locks.get_conflict(handle, &probe) {
+                                Some(conflict) => flock_from_conflict(conflict),
+                                None => FlockArg { l_type: 2, ..fl },
+                            };
+                            self.ensure_writable(frame, as_id, asid, arg, FlockArg::SIZE)?;
+                            copy_to_user_chunked(frame, asid, arg, &out.to_le_bytes(), |_, _| {
+                                Ok(())
+                            })?;
+                            Ok(SyscallOutcome::Return(0))
+                        } else if fl.l_type == 2 {
+                            for wtid in self.file_locks.unlock(handle, owner, false, start, end) {
+                                let _ = self.sched.enqueue(wtid);
+                            }
+                            Ok(SyscallOutcome::Return(0))
+                        } else {
+                            let req = FileLockEntry {
+                                owner,
+                                exclusive: fl.l_type == 1,
+                                start,
+                                end,
+                                is_flock: false,
+                            };
+                            match self.file_locks.try_set_lock(handle, req) {
+                                Ok(woken) => {
+                                    for wtid in woken {
+                                        let _ = self.sched.enqueue(wtid);
+                                    }
+                                    Ok(SyscallOutcome::Return(0))
+                                }
+                                Err(_) if is_wait => {
+                                    self.file_locks.add_waiter(tid, handle);
+                                    self.pending_syscall.insert(
+                                        tid,
+                                        PendingSyscall::FileLock {
+                                            handle,
+                                            owner,
+                                            exclusive: req.exclusive,
+                                            start,
+                                            end,
+                                            is_flock: false,
+                                        },
+                                    );
+                                    task.state = TaskState::Blocked;
+                                    Ok(SyscallOutcome::Yield(0))
+                                }
+                                Err(_) => Err(Errno::EAGAIN),
+                            }
+                        }
                     }
                     _ => {
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
@@ -6688,13 +6993,62 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_FLOCK => {
                 let fd = args.args[0] as i32;
                 let op = args.args[1] as i32;
-                let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
                 // Accept LOCK_SH (1), LOCK_EX (2), LOCK_UN (8), with optional LOCK_NB (4).
+                let nonblock = (op & 4) != 0;
                 let base = op & !4;
                 if !matches!(base, 1 | 2 | 8) {
                     return Err(Errno::EINVAL);
                 }
-                Ok(SyscallOutcome::Return(0))
+                let (handle, lock_id) = {
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    let ofd = fds.get_mut(fd)?;
+                    let OfdKind::File(h) = ofd.kind else {
+                        return Err(Errno::EBADF);
+                    };
+                    if ofd.lock_id == 0 {
+                        ofd.lock_id = self.file_locks.alloc_ofd_id();
+                    }
+                    (h, ofd.lock_id)
+                };
+                let owner = LockOwner::Ofd(lock_id);
+                if base == 8 {
+                    for wtid in self.file_locks.unlock(handle, owner, true, 0, u64::MAX) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                let req = FileLockEntry {
+                    owner,
+                    exclusive: base == 2,
+                    start: 0,
+                    end: u64::MAX,
+                    is_flock: true,
+                };
+                match self.file_locks.try_set_lock(handle, req) {
+                    Ok(woken) => {
+                        for wtid in woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        Ok(SyscallOutcome::Return(0))
+                    }
+                    Err(_) if nonblock => Err(Errno::EAGAIN),
+                    Err(_) => {
+                        self.file_locks.add_waiter(tid, handle);
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::FileLock {
+                                handle,
+                                owner,
+                                exclusive: req.exclusive,
+                                start: 0,
+                                end: u64::MAX,
+                                is_flock: true,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
             }
 
             // --- IPC: pipe2 / eventfd2 / epoll ---
@@ -7452,7 +7806,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if self.task_runtime.len() >= 64 {
                     return Err(Errno::EAGAIN);
                 }
-                let clone_args = CloneArgs::fork();
+                let is_vfork = args.nr == SYS_VFORK;
+                let clone_args = if is_vfork {
+                    CloneArgs {
+                        flags: CLONE_VM | CLONE_VFORK,
+                        exit_signal: crate::process::SIGCHLD as u64,
+                        ..CloneArgs::fork()
+                    }
+                } else {
+                    CloneArgs::fork()
+                };
                 let mut hook = KernelOfdHook {
                     fs_ctx: self.fs_ctx,
                     pseudo_fs: self.pseudo_fs,
@@ -7461,6 +7824,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
+                    file_locks: self.file_locks,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
                     frame.user_space_mut(),
@@ -7474,8 +7838,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let child_sighand = child_rec.sighand;
                     let child_task = child_rec.task.clone();
                     self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
+                    if !is_vfork {
+                        self.rseqs.inherit(tid, child_tid);
+                    } else {
+                        self.rseqs.remove_task(child_tid);
+                    }
                     self.signals.fork_sighand(sighand_id, child_sighand);
-                    self.rseqs.inherit(tid, child_tid);
                     let child_fs = self.fs_infos.clone_entry(fs_info_id);
                     let mut rt = self
                         .task_runtime
@@ -7483,9 +7851,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         .cloned()
                         .unwrap_or_else(|| TaskRuntimeState::new(b"init", child_fs));
                     rt.fs_info = child_fs;
+                    if is_vfork {
+                        rt.alt_stack = disabled_sigstack();
+                    }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
-                    rt.vfork_parent = None;
+                    rt.vfork_parent = is_vfork.then_some(tid);
                     let parent_ctx_id = rt.xsave_ctx_id;
                     rt.xsave_ctx_id = *self.next_xsave_ctx_id;
                     *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
@@ -7495,7 +7866,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.task_runtime.insert(child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
-                Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
+                if is_vfork {
+                    self.pending_syscall
+                        .insert(tid, PendingSyscall::VforkWait { child_tid });
+                    task.state = TaskState::Blocked;
+                    Ok(SyscallOutcome::Yield(0))
+                } else {
+                    Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
+                }
             }
             SYS_CLONE => {
                 if self.task_runtime.len() >= 64 {
@@ -7530,6 +7908,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
+                    file_locks: self.file_locks,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
                     frame.user_space_mut(),
@@ -7607,6 +7986,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
+                    file_locks: self.file_locks,
                 };
                 let child_tid = self.procs.clone3_with_hooks(
                     frame.user_space_mut(),
@@ -7925,6 +8305,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
+                    file_locks: self.file_locks,
                 };
                 if let Some(exit_outcome) =
                     sys_rt_sigreturn_or_kill(frame, self.procs, tid, self.frame_alloc, &mut hook)?
@@ -8111,7 +8492,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     flags: None,
                     atime_ns: None,
                     mtime_ns: None,
-                    ctime_ns: Some(frame.monotonic_ns()),
+                    ctime_ns: Some(frame.wall_clock_ns()),
                 };
                 let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
                 Ok(SyscallOutcome::Return(0))
@@ -8151,7 +8532,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     flags: None,
                     atime_ns: None,
                     mtime_ns: None,
-                    ctime_ns: Some(frame.monotonic_ns()),
+                    ctime_ns: Some(frame.wall_clock_ns()),
                 };
                 let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
                 Ok(SyscallOutcome::Return(0))
@@ -8175,7 +8556,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     flags: None,
                     atime_ns: None,
                     mtime_ns: None,
-                    ctime_ns: Some(frame.monotonic_ns()),
+                    ctime_ns: Some(frame.wall_clock_ns()),
                 };
                 let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
                 Ok(SyscallOutcome::Return(0))
@@ -8245,7 +8626,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     flags: None,
                     atime_ns: None,
                     mtime_ns: None,
-                    ctime_ns: Some(frame.monotonic_ns()),
+                    ctime_ns: Some(frame.wall_clock_ns()),
                 };
                 let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
                 Ok(SyscallOutcome::Return(0))
@@ -8258,7 +8639,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let path_va = args.args[1];
                 let times_va = args.args[2];
                 let flags = args.args[3] as u32;
-                let now_ns = frame.monotonic_ns();
+                let now_ns = frame.wall_clock_ns();
                 let (atime_ns, mtime_ns) = if times_va == 0 {
                     (Some(now_ns), Some(now_ns))
                 } else {

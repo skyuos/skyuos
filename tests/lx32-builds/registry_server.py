@@ -68,12 +68,18 @@ def build_wheel_bytes() -> Tuple[bytes, str]:
     record_lines = []
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, data in files.items():
-            zf.writestr(name, data)
+            zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, data)
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
             record_lines.append(f"{name},sha256={digest},{len(data)}")
         rec_name = "skyu_pkg-0.1.0.dist-info/RECORD"
         record_lines.append(f"{rec_name},,")
-        zf.writestr(rec_name, ("\n".join(record_lines) + "\n").encode("utf-8"))
+        rec_zi = zipfile.ZipInfo(rec_name, date_time=(1980, 1, 1, 0, 0, 0))
+        rec_zi.compress_type = zipfile.ZIP_DEFLATED
+        rec_zi.external_attr = 0o644 << 16
+        zf.writestr(rec_zi, ("\n".join(record_lines) + "\n").encode("utf-8"))
 
     raw = buf.getvalue()
     return raw, hashlib.sha256(raw).hexdigest()
