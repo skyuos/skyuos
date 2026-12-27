@@ -328,9 +328,43 @@ impl LocalSocketState {
         core::mem::take(&mut self.dirty)
     }
 
+    /// Returns the currently allocated capacity (bytes) of `handle`'s stream receive buffer.
+    pub fn stream_rx_capacity(&self, handle: SocketHandleId) -> usize {
+        self.sockets
+            .get(&LocalSock::key_of(handle))
+            .map_or(0, |s| s.rx_stream.capacity())
+    }
+
     fn mark_dirty(&mut self, handle: SocketHandleId) {
         if !self.dirty.contains(&handle) {
             self.dirty.push(handle);
+        }
+    }
+
+    fn notify_global_mem_available(&mut self) {
+        let to_wake: Vec<SocketHandleId> = self
+            .sockets
+            .iter()
+            .filter_map(|(&k, s)| {
+                if s.sock_type != SOCK_STREAM || s.shut_wr || s.peer_closed || s.listening {
+                    return None;
+                }
+                let ph = s.peer_handle?;
+                let has_peer_space = self
+                    .sockets
+                    .get(&LocalSock::key_of(ph))
+                    .is_some_and(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
+                if has_peer_space {
+                    let slot = (k & 0xFFFF_FFFF) as u32;
+                    let gen = (k >> 32) as u32;
+                    Some(SocketHandleId::new(slot, gen))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for h in to_wake {
+            self.mark_dirty(h);
         }
     }
 
@@ -361,7 +395,7 @@ impl LocalSocketState {
                                     || addr_ip == [0, 0, 0, 0])
                                 && !(reuse_addr
                                     && !other.listening
-                                    && (other.reuse_addr || other.peer_handle.is_some()))
+                                    && (other.reuse_addr || other.is_connected_stream()))
                         })
                 })
         } else {
@@ -771,6 +805,7 @@ impl LocalSocketState {
                     return Err(SocketError::AddressNotAvailable);
                 }
                 let src = match local_addr {
+                    Some(a) if a.ip == UNSPEC_IP => SocketAddrV4::new(LOOPBACK_IP, a.port),
                     Some(a) => a,
                     None => {
                         let port = self.alloc_ephemeral_port(false, LOOPBACK_IP, key)?;
@@ -845,18 +880,30 @@ impl LocalSocketState {
                     return Err(SocketError::WouldBlock);
                 }
                 let n = buf.len().min(s.rx_stream.len());
-                if flags.peek {
+                let wake_global = if flags.peek {
                     for (i, slot) in buf[..n].iter_mut().enumerate() {
                         *slot = s.rx_stream[i];
                     }
+                    false
                 } else {
                     for slot in &mut buf[..n] {
                         *slot = s.rx_stream.pop_front().unwrap_or(0);
                     }
+                    if s.rx_stream.is_empty() {
+                        s.rx_stream = VecDeque::new();
+                    } else if s.rx_stream.capacity() > s.rx_stream.len().saturating_mul(2).max(4096)
+                    {
+                        s.rx_stream.shrink_to_fit();
+                    }
+                    let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
                     self.total_dgram_mem = self.total_dgram_mem.saturating_sub(n);
-                }
+                    was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP
+                };
                 let peer = s.peer_handle;
                 let peer_addr = s.peer_addr;
+                if wake_global {
+                    self.notify_global_mem_available();
+                }
                 if !flags.peek {
                     self.mark_dirty(handle);
                     if let Some(p) = peer {
@@ -871,6 +918,7 @@ impl LocalSocketState {
                 // Drop any already-queued datagrams from unrelated senders when AF_INET UDP is
                 // connected (handles packets arriving before connect/reconnect on both MSG_PEEK
                 // and ordinary recvfrom).
+                let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
                 if s.domain == AF_INET {
                     if let Some(expected_peer) = s.peer_addr {
                         while let Some((src, _)) = s.rx_dgram.front() {
@@ -886,7 +934,7 @@ impl LocalSocketState {
                         }
                     }
                 }
-                let Some((src, payload)) = (if flags.peek {
+                let popped_opt = if flags.peek {
                     s.rx_dgram.front().map(|(a, p)| (*a, p.clone()))
                 } else {
                     let popped = s.rx_dgram.pop_front();
@@ -897,14 +945,26 @@ impl LocalSocketState {
                             .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
                     }
                     popped
-                }) else {
+                };
+                let src_opt = if s.domain == AF_INET {
+                    popped_opt.as_ref().map(|(a, _)| *a)
+                } else {
+                    None
+                };
+                let peer = s.peer_handle;
+                let wake_global = was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP;
+                let Some((_, payload)) = popped_opt else {
+                    if wake_global {
+                        self.notify_global_mem_available();
+                    }
                     return Err(SocketError::WouldBlock);
                 };
+                if wake_global {
+                    self.notify_global_mem_available();
+                }
                 let copy_len = buf.len().min(payload.len());
                 buf[..copy_len].copy_from_slice(&payload[..copy_len]);
                 let ret_len = if flags.trunc { payload.len() } else { copy_len };
-                let src_opt = if s.domain == AF_INET { Some(src) } else { None };
-                let peer = s.peer_handle;
                 if !flags.peek {
                     self.mark_dirty(handle);
                     if let Some(p) = peer {
@@ -958,11 +1018,15 @@ impl LocalSocketState {
     /// Closes a local socket, unregisters any port binding, and notifies its peer with EOF/HUP.
     pub fn close(&mut self, handle: SocketHandleId) -> Option<SocketHandleId> {
         let s = self.sockets.remove(&LocalSock::key_of(handle))?;
+        let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
         self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
         for (_, p) in &s.rx_dgram {
             self.total_dgram_mem = self
                 .total_dgram_mem
                 .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
+        }
+        if was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP {
+            self.notify_global_mem_available();
         }
         if let Some(la) = s.local_addr {
             if s.sock_type == SOCK_DGRAM {
@@ -1011,7 +1075,7 @@ impl LocalSocketState {
             if s.peer_closed {
                 r |= SocketReadiness::HUP;
             }
-            if !s.shut_wr && !s.peer_closed {
+            if !s.shut_wr && !s.peer_closed && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP {
                 let peer_space = s
                     .peer_handle
                     .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))

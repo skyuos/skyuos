@@ -63,7 +63,7 @@ use core::fmt;
 use ckpt_types::ManifestId;
 use frame_api::{FrameError, P0Frame, UntypedSliceOps};
 use hv_abi::{SnapCommitAckNotice, EV_SNAP_DOORBELL};
-use snapfs_core::{BlockId, BlockIoError, PoolLayout};
+use snapfs_core::{AgentBaseState, BaseRecordError, BlkPtr, BlockId, BlockIoError, PoolLayout};
 use zeroize::Zeroize;
 
 use crate::coord_attest::CoordAttestError;
@@ -86,13 +86,14 @@ use crate::pin_batcher::{
 use crate::publisher::{
     CheckpointPublisher, PublishMetadata, PublishedCheckpoint, PublisherConfig, PublisherError,
 };
+use crate::restore::RestoreResult;
 use crate::runtime::{WorkerContext, WorkerTickHook};
 use crate::streamer::{
     AgentStreamConfig, CheckpointStreamer, FlushReleasesReport, G2pEvent, RestartReport, SendMode,
     StagedCheckpoint, StreamerError, ValidatedSnapAck, VolumeBlockReader,
 };
 use crate::volume_crypto::{VolumeCrypto, VolumeCryptoError, VolumeKeyTable};
-use crate::writer_epoch::WriterEpochError;
+use crate::writer_epoch::{WriterEpochError, WriterLease};
 
 /// Default maximum `SnapCommitAckNotice` entries drained per worker tick.
 pub const DEFAULT_MAX_ACK_NOTICES_PER_TICK: usize = 64;
@@ -1154,6 +1155,184 @@ impl CheckpointService {
         }
     }
 
+    /// Atomically rebinds `agent_id` inside this service (including both its
+    /// internal [`PinBatcher`] and [`CheckpointStreamer`]) to a forked
+    /// [`WriterLease`] per §6.5, clearing stale pending publish/enqueue state
+    /// and aligning `last_enqueued_seq` to the forked lineage head.
+    pub fn rebind_for_fork(
+        &mut self,
+        lease: &WriterLease,
+        agent_id: AgentId,
+        base_state: &mut AgentBaseState,
+        root_bp: BlkPtr,
+    ) -> Result<usize, CheckpointServiceError> {
+        let (old_lineage, old_epoch, old_fenced) = {
+            let state = self
+                .agents
+                .get(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            (state.lineage_id, state.writer_epoch, state.fenced)
+        };
+        let lineage_id = lease.lineage_id();
+        let lease_epoch = lease.writer_epoch();
+        let same_lineage = old_lineage == lineage_id;
+
+        // Never allow replaying an older lease on the same lineage to lower
+        // `writer_epoch` or clear local fencing state.
+        if same_lineage && lease_epoch < old_epoch {
+            return Err(CheckpointServiceError::StaleWriterEpoch {
+                agent_id,
+                current: old_epoch,
+                requested: lease_epoch,
+            });
+        }
+
+        // Distinguish an already-bound idempotent retry from an actual branch
+        // switch BEFORE calling `writer_epoch::rebind_for_fork` (both can return
+        // `Ok(0)`). An idempotent retry MUST preserve `pending_publish`,
+        // `pending_enqueue`, `last_enqueued_seq`, and (at equal epoch) `fenced`.
+        let already_bound = if same_lineage {
+            if let (Some(forked_manifest), Some(forked_seq)) = (lease.head(), lease.head_seq()) {
+                let base_bound = base_state.active_lineage() == Some(lineage_id)
+                    && base_state.manifest_id() == Some(forked_manifest);
+                let batcher_bound = self.pin_batcher.lineage_head(lineage_id)
+                    == Some((forked_manifest, forked_seq));
+                let streamer_bound = self.streamer.base_state(agent_id).ok().is_some_and(|s| {
+                    s.active_lineage() == Some(lineage_id)
+                        && s.manifest_id() == Some(forked_manifest)
+                }) && self.streamer.base_root_bp(agent_id).ok().flatten()
+                    == Some(root_bp);
+                base_bound && batcher_bound && streamer_bound
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let purged = crate::writer_epoch::rebind_for_fork(
+            lease,
+            agent_id,
+            base_state,
+            &mut self.pin_batcher,
+            &mut self.streamer,
+            root_bp,
+        )
+        .map_err(CheckpointServiceError::WriterEpoch)?;
+        let last_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
+        if same_lineage && already_bound {
+            if lease_epoch > old_epoch {
+                self.set_writer_epoch(agent_id, lease_epoch)?;
+            } else if let Some(state) = self.agents.get_mut(&agent_id) {
+                state.fenced = old_fenced;
+            }
+        } else if same_lineage {
+            if lease_epoch > old_epoch {
+                self.set_writer_epoch(agent_id, lease_epoch)?;
+            }
+            if let Some(state) = self.agents.get_mut(&agent_id) {
+                state.fenced = if lease_epoch > old_epoch {
+                    false
+                } else {
+                    old_fenced
+                };
+                state.pending_publish = None;
+                state.pending_enqueue = None;
+                state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
+            }
+        } else if let Some(state) = self.agents.get_mut(&agent_id) {
+            // Genuinely new fork lineage: allowed to start at epoch 1.
+            state.lineage_id = lineage_id;
+            state.writer_epoch = lease_epoch;
+            state.fenced = false;
+            state.pending_publish = None;
+            state.pending_enqueue = None;
+            state.last_enqueued_seq = last_seq;
+        }
+        Ok(purged)
+    }
+
+    /// Seeds `agent_id`'s fast-path incremental [`BaseRecord`] and sender-local
+    /// root [`BlkPtr`] from a verified `CK09` [`RestoreResult`] so the resumed
+    /// writer immediately chains incremental checkpoints off the restored head.
+    ///
+    /// Fails closed without mutating state unless [`PinBatcher`] already knows
+    /// a lineage head matching both `restore.target_manifest_id` and
+    /// `restore.target_manifest.seq`, and `agent_id` has no pending
+    /// publish/enqueue/pin work.
+    pub fn seed_base_from_restore(
+        &mut self,
+        agent_id: AgentId,
+        restore: &RestoreResult,
+    ) -> Result<(), CheckpointServiceError> {
+        let (lineage_id, has_pending_local) = {
+            let state = self
+                .agents
+                .get(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            (
+                state.lineage_id,
+                state.pending_publish.is_some() || state.pending_enqueue.is_some(),
+            )
+        };
+        if restore.base_record.lineage_id != lineage_id {
+            return Err(CheckpointServiceError::Streamer(
+                StreamerError::LineageMismatch {
+                    expected: lineage_id,
+                    actual: restore.base_record.lineage_id,
+                },
+            ));
+        }
+        let Some((head, head_seq)) = self.pin_batcher.lineage_head(lineage_id) else {
+            return Err(CheckpointServiceError::PinBatcher(
+                PinBatcherError::ChainMismatch {
+                    lineage_id,
+                    expected_base: None,
+                    actual_base: Some(restore.target_manifest_id),
+                    expected_seq: None,
+                    actual_seq: restore.target_manifest.seq,
+                },
+            ));
+        };
+        if head != restore.target_manifest_id || head_seq != restore.target_manifest.seq {
+            return Err(CheckpointServiceError::PinBatcher(
+                PinBatcherError::ChainMismatch {
+                    lineage_id,
+                    expected_base: Some(head),
+                    actual_base: Some(restore.target_manifest_id),
+                    expected_seq: Some(head_seq),
+                    actual_seq: restore.target_manifest.seq,
+                },
+            ));
+        }
+        if has_pending_local || self.pin_batcher.pending_for_agent(agent_id) > 0 {
+            return Err(CheckpointServiceError::InvalidConfig(
+                "pending checkpoint work must settle before seeding restore base",
+            ));
+        }
+        let root_bp = restore
+            .pool
+            .last_uberblock()
+            .ok_or(CheckpointServiceError::Streamer(StreamerError::BaseRecord(
+                BaseRecordError::NoBase,
+            )))?
+            .root_bp;
+        restore
+            .base_state
+            .check_for_incremental(lineage_id, &root_bp, &root_bp)
+            .map_err(|err| CheckpointServiceError::Streamer(StreamerError::BaseRecord(err)))?;
+        self.streamer
+            .confirm_pin(
+                agent_id,
+                restore.target_manifest_id,
+                restore.root_logical_blake3,
+                restore.local_commit_txg,
+                root_bp,
+                restore.base_record.lineage_id,
+            )
+            .map_err(CheckpointServiceError::Streamer)
+    }
+
     /// Reconciles `agent_id`'s lineage head from the coordinator and reads the
     /// canonical `head` manifest from `store` so `seq` is exact even for forked
     /// lineages (where `pinned_history.len() - 1` does not match `manifest.seq`).
@@ -2036,6 +2215,10 @@ impl CheckpointService {
 
         let mut staged = match stage_res {
             Ok(s) => {
+                if was_incremental && matches!(s.mode, SendMode::Full) {
+                    self.metrics.base_fallbacks_cleared =
+                        self.metrics.base_fallbacks_cleared.saturating_add(1);
+                }
                 self.metrics.checkpoints_staged = self.metrics.checkpoints_staged.saturating_add(1);
                 s
             }
@@ -2176,6 +2359,10 @@ impl CheckpointService {
 
         let mut staged = match stage_res {
             Ok(s) => {
+                if was_incremental && matches!(s.mode, SendMode::Full) {
+                    self.metrics.base_fallbacks_cleared =
+                        self.metrics.base_fallbacks_cleared.saturating_add(1);
+                }
                 self.metrics.checkpoints_staged = self.metrics.checkpoints_staged.saturating_add(1);
                 s
             }
@@ -2513,7 +2700,13 @@ impl CheckpointService {
             injector,
             || None,
         ) {
-            Ok(s) => s,
+            Ok(s) => {
+                if was_incremental && matches!(s.mode, SendMode::Full) {
+                    self.metrics.base_fallbacks_cleared =
+                        self.metrics.base_fallbacks_cleared.saturating_add(1);
+                }
+                s
+            }
             Err(err) => {
                 if was_incremental && matches!(err, StreamerError::SendFailed) {
                     self.clear_stale_incremental_base(agent_id);

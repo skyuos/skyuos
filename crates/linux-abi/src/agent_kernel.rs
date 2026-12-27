@@ -6118,8 +6118,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_UNLINK => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -6151,8 +6152,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_RMDIR => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -6184,8 +6186,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_UNLINKAT => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,

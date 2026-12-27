@@ -1235,14 +1235,19 @@ impl<S: SocketOps> SocketTable<S> {
             self.ops.connect(handle, addr)
         };
         if matches!(res, Ok(()) | Err(SocketError::InProgress)) {
-            self.connected_peers.insert(obj_id, addr);
+            let is_dgram = self
+                .entries
+                .get(&obj_id)
+                .is_some_and(|e| e.sock_type == SOCK_DGRAM);
+            let stored_peer = if is_dgram && addr.ip == [0, 0, 0, 0] {
+                SocketAddrV4::new([127, 0, 0, 1], addr.port)
+            } else {
+                addr
+            };
+            self.connected_peers.insert(obj_id, stored_peer);
             if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-                let is_dgram = self
-                    .entries
-                    .get(&obj_id)
-                    .is_some_and(|e| e.sock_type == SOCK_DGRAM);
                 if is_dgram {
-                    self.local.set_connected_peer(mirror_h, Some(addr));
+                    self.local.set_connected_peer(mirror_h, Some(stored_peer));
                 }
             }
         }
@@ -1340,12 +1345,13 @@ impl<S: SocketOps> SocketTable<S> {
         } else {
             handle
         };
+        let effective_dest = dest.or_else(|| self.connected_peers.get(&obj_id).copied());
         let res = if is_local_handle(handle) {
             self.local.sendto(handle, data, send_flags, dest)
         } else if let Some(&mirror_h) = self
             .wildcard_mirrors
             .get(&obj_id)
-            .filter(|_| dest.is_some_and(|d| d.ip == [127, 0, 0, 1]))
+            .filter(|_| effective_dest.is_some_and(|d| d.ip == [127, 0, 0, 1]))
         {
             self.local.sendto(mirror_h, data, send_flags, dest)
         } else {

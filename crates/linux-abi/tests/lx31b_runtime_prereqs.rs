@@ -2636,4 +2636,285 @@ fn lx31b_round6_astra_and_fable_regressions() {
             }
         }),
     );
+
+    // 7. Astra PRRT_kwDOWXqvDs7JPmvh: fill 32 socketpairs with 64 KiB each, verify an empty pair
+    //    returns WouldBlock AND is NOT WRITABLE, then reading 1 byte from another pair puts the
+    //    empty pair's writer in take_dirty(), restores WRITABLE, and lets its retry succeed.
+    {
+        let mut ls = LocalSocketState::new();
+        let chunk = vec![0x42u8; 64 * 1024];
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        let mut full_pairs = Vec::new();
+        for _ in 0..32 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
+            full_pairs.push((a, b));
+        }
+        let (empty_w, empty_r) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let _ = ls.take_dirty();
+        assert_eq!(
+            ls.sendto(empty_w, b"z", sf, None),
+            Err(SocketError::WouldBlock)
+        );
+        assert!(
+            !ls.poll_readiness(empty_w)
+                .unwrap()
+                .contains(SocketReadiness::WRITABLE),
+            "empty pair writer must NOT report WRITABLE when global budget is full"
+        );
+        let mut one = [0u8; 1];
+        assert_eq!(ls.recvfrom(full_pairs[0].1, &mut one, rf), Ok((1, None)));
+        let dirty = ls.take_dirty();
+        assert!(
+            dirty.contains(&empty_w),
+            "empty pair writer must be marked dirty after cross-pair read frees global budget"
+        );
+        assert!(ls
+            .poll_readiness(empty_w)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        assert_eq!(ls.sendto(empty_w, b"z", sf, None), Ok(1));
+        assert_eq!(ls.recvfrom(empty_r, &mut one, rf), Ok((1, None)));
+        assert_eq!(one[0], b'z');
+    }
+
+    // 8. UDP mirror polish: wildcard UDP connected to 0.0.0.0:9300 normalizes to 127.0.0.1:9300
+    //    and sendto(None) routes through the bound loopback mirror.
+    {
+        struct NoopNic;
+        impl SocketOps for NoopNic {
+            fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+                Ok(SocketHandleId::new(1, 1))
+            }
+            fn bind(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn listen(&mut self, _id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn accept(
+                &mut self,
+                _id: SocketHandleId,
+            ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn connect(
+                &mut self,
+                _id: SocketHandleId,
+                _a: SocketAddrV4,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn send(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &[u8],
+                _f: SendFlags,
+            ) -> Result<usize, SocketError> {
+                panic!("expected mirror route, not NIC send");
+            }
+            fn recv(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<usize, SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn sendto(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &[u8],
+                _f: SendFlags,
+                _d: Option<SocketAddrV4>,
+            ) -> Result<usize, SocketError> {
+                panic!("expected mirror route, not NIC sendto");
+            }
+            fn recvfrom(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn shutdown(
+                &mut self,
+                _id: SocketHandleId,
+                _h: ShutdownHow,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([0, 0, 0, 0], 9301))
+            }
+            fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Err(SocketError::NotConnected)
+            }
+            fn setsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+                _v: SocketOptionValue,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+            ) -> Result<SocketOptionValue, SocketError> {
+                Err(SocketError::NoProtocolOption)
+            }
+            fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+                Ok(SocketReadiness::EMPTY)
+            }
+            fn max_udp_payload_len(&self) -> usize {
+                1472
+            }
+        }
+        impl SocketPollOps for NoopNic {
+            fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+                PollOutcome::default()
+            }
+            fn open_socket_count(&self) -> usize {
+                1
+            }
+            fn pending_close_count(&self) -> usize {
+                0
+            }
+        }
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoopNic));
+        let srv = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, srv, SocketAddrV4::new([127, 0, 0, 1], 9300))
+            .unwrap();
+        let cli = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, cli, SocketAddrV4::new([0, 0, 0, 0], 9301))
+            .unwrap();
+        assert!(matches!(
+            tbl.sys_connect_for_task(&fds, cli, SocketAddrV4::new([0, 0, 0, 0], 9300), None)
+                .unwrap(),
+            SocketOpOutcome::Ready(())
+        ));
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, cli, b"hi", 0x40, None, None)
+                .unwrap(),
+            SocketOpOutcome::Ready(2)
+        ));
+        let mut rx = [0u8; 8];
+        match tbl
+            .sys_recvfrom_for_task(&fds, srv, &mut rx, 0x40, None)
+            .unwrap()
+        {
+            SocketOpOutcome::Ready((n, Some(from))) => {
+                assert_eq!(&rx[..n], b"hi");
+                assert_eq!(from, SocketAddrV4::new([127, 0, 0, 1], 9301));
+            }
+            _ => panic!("expected mirror sendto(None) datagram on 127.0.0.1:9300"),
+        }
+    }
+
+    // 9. Fable #1038 P1-1: fill & drain 64 open AF_UNIX stream pairs and verify capacity() == 0 when empty.
+    {
+        let mut ls = LocalSocketState::new();
+        let chunk = vec![0x5Au8; 64 * 1024];
+        let mut drain_buf = vec![0u8; 64 * 1024];
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        let mut pairs = Vec::new();
+        for _ in 0..64 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
+            assert_eq!(ls.recvfrom(b, &mut drain_buf, rf), Ok((chunk.len(), None)));
+            assert_eq!(
+                ls.stream_rx_capacity(b),
+                0,
+                "drained rx_stream must release its 64 KiB allocation"
+            );
+            pairs.push((a, b));
+        }
+        for (a, b) in pairs {
+            let _ = ls.close(a);
+            let _ = ls.close(b);
+        }
+    }
+
+    // 10. Fable #1038 P2-1: connected UDP client accepts reply from 0.0.0.0-bound local server.
+    {
+        let mut ls = LocalSocketState::new();
+        let srv = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(srv, SocketAddrV4::new([0, 0, 0, 0], 9400)).unwrap();
+        let cli = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(cli, SocketAddrV4::new([127, 0, 0, 1], 9401))
+            .unwrap();
+        ls.connect(cli, SocketAddrV4::new([127, 0, 0, 1], 9400))
+            .unwrap();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        assert_eq!(
+            ls.sendto(
+                srv,
+                b"reply",
+                sf,
+                Some(SocketAddrV4::new([127, 0, 0, 1], 9401))
+            ),
+            Ok(5)
+        );
+        let mut b = [0u8; 8];
+        let (n, from) = ls.recvfrom(cli, &mut b, rf).unwrap();
+        assert_eq!(&b[..n], b"reply");
+        assert_eq!(from, Some(SocketAddrV4::new([127, 0, 0, 1], 9400)));
+    }
+
+    // 11. Fable #1038 P2-2: SO_REUSEADDR rebind succeeds after client closes while accepted fd stays open.
+    {
+        let mut ls = LocalSocketState::new();
+        let srv = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.setsockopt(srv, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+            .unwrap();
+        ls.bind(srv, SocketAddrV4::new([127, 0, 0, 1], 9410))
+            .unwrap();
+        ls.listen(srv, 4).unwrap();
+        let cli = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.connect(cli, SocketAddrV4::new([127, 0, 0, 1], 9410))
+            .unwrap();
+        let (acc, _) = ls.accept(srv).unwrap();
+        let _ = ls.close(srv);
+        let _ = ls.close(cli); // peer closes while `acc` remains open on 9410
+        let srv2 = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.setsockopt(srv2, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+            .unwrap();
+        assert!(ls
+            .bind(srv2, SocketAddrV4::new([127, 0, 0, 1], 9410))
+            .is_ok());
+        assert!(ls.listen(srv2, 4).is_ok());
+        let _ = ls.close(acc);
+        let _ = ls.close(srv2);
+    }
 }

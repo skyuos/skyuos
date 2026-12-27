@@ -1538,22 +1538,22 @@ impl VmMapSet {
         // child mappings and MMU op buffers before touching hardware page tables or refcounts.
         let mut pending_incs: BTreeMap<u64, u32> = BTreeMap::new();
         let mut materialized: Vec<(u64, usize, PageFrame)> = Vec::new();
+        let mut was_sparse: Vec<u64> = Vec::new();
         let mut src_ops = Vec::new();
         let mut src_rollback = Vec::new();
         let mut dst_ops = Vec::new();
         let mut child_mappings: BTreeMap<u64, VmMapping> = BTreeMap::new();
 
-        // Pre-materialize DemandZero slots for anonymous MAP_SHARED VMAs so untouched pages
-        // share the exact same backing frame across fork (mixed or fully untouched).
-        // Roll back every newly allocated frame on any error before mutating state.
+        // Pre-materialize DemandZero slots for anonymous MAP_SHARED VMAs (including sparse
+        // PROT_NONE reservations) so untouched pages share the exact same backing frame across
+        // fork. Roll back every newly allocated frame and sparse expansion on any error.
         let shared_anon_keys: Vec<u64> = self
             .mappings
             .iter()
             .filter_map(|(&k, v)| {
                 if v.flags.contains(MmapFlags::SHARED)
                     && v.file_backing.is_none()
-                    && !v.is_sparse()
-                    && v.pages.iter().any(|s| matches!(s, PageSlot::DemandZero))
+                    && (v.is_sparse() || v.pages.iter().any(|s| matches!(s, PageSlot::DemandZero)))
                 {
                     Some(k)
                 } else {
@@ -1561,28 +1561,69 @@ impl VmMapSet {
                 }
             })
             .collect();
-        let rollback_materialized =
-            |mappings: &mut BTreeMap<u64, VmMapping>,
-             space: &mut S,
-             alloc: &mut FrameAllocator,
-             mats: Vec<(u64, usize, PageFrame)>| {
-                for (k, i, mf) in mats {
-                    if let Some(v) = mappings.get_mut(&k) {
-                        if v.is_mapped() {
-                            let va = v.start + (i as u64) * PAGE_SIZE;
-                            let _ = space.unmap(src_asid, va, PAGE_SIZE);
-                        }
-                        v.pages[i] = PageSlot::DemandZero;
+        let rollback_materialized = |mappings: &mut BTreeMap<u64, VmMapping>,
+                                     space: &mut S,
+                                     alloc: &mut FrameAllocator,
+                                     mats: Vec<(u64, usize, PageFrame)>,
+                                     sparse_keys: &[u64]| {
+            for (k, i, mf) in mats {
+                if let Some(v) = mappings.get_mut(&k) {
+                    if v.is_mapped() {
+                        let va = v.start + (i as u64) * PAGE_SIZE;
+                        let _ = space.unmap(src_asid, va, PAGE_SIZE);
                     }
-                    let _ = alloc.dec_ref(mf.gpa());
+                    v.pages[i] = PageSlot::DemandZero;
                 }
-            };
+                let _ = alloc.dec_ref(mf.gpa());
+            }
+            for &k in sparse_keys {
+                if let Some(v) = mappings.get_mut(&k) {
+                    v.pages.clear();
+                }
+            }
+        };
 
         for key in shared_anon_keys {
-            let (page_count, vma_start, vma_prot, vma_is_mapped) = match self.mappings.get(&key) {
-                Some(v) => (v.pages.len(), v.start, v.prot, v.is_mapped()),
-                None => continue,
-            };
+            let (page_count, vma_start, vma_prot, vma_is_mapped, is_sparse_vma) =
+                match self.mappings.get(&key) {
+                    Some(v) => {
+                        let count = if v.is_sparse() {
+                            match usize::try_from((v.end - v.start) / PAGE_SIZE) {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    rollback_materialized(
+                                        &mut self.mappings,
+                                        space,
+                                        alloc,
+                                        materialized,
+                                        &was_sparse,
+                                    );
+                                    return Err(Errno::ENOMEM);
+                                }
+                            }
+                        } else {
+                            v.pages.len()
+                        };
+                        (count, v.start, v.prot, v.is_mapped(), v.is_sparse())
+                    }
+                    None => continue,
+                };
+            if is_sparse_vma {
+                if let Some(v) = self.mappings.get_mut(&key) {
+                    if v.pages.try_reserve_exact(page_count).is_err() {
+                        rollback_materialized(
+                            &mut self.mappings,
+                            space,
+                            alloc,
+                            materialized,
+                            &was_sparse,
+                        );
+                        return Err(Errno::ENOMEM);
+                    }
+                    v.pages.resize(page_count, PageSlot::DemandZero);
+                    was_sparse.push(key);
+                }
+            }
             let src_eff = effective_pte_prot(vma_prot, false);
             for i in 0..page_count {
                 let is_dz = matches!(
@@ -1595,7 +1636,13 @@ impl VmMapSet {
                 let frame = match alloc.alloc_zeroed(space) {
                     Ok(f) => f,
                     Err(err) => {
-                        rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                        rollback_materialized(
+                            &mut self.mappings,
+                            space,
+                            alloc,
+                            materialized,
+                            &was_sparse,
+                        );
                         return Err(Errno::from(err));
                     }
                 };
@@ -1603,7 +1650,13 @@ impl VmMapSet {
                     let va = vma_start + (i as u64) * PAGE_SIZE;
                     if let Err(err) = space.map_untyped(src_asid, va, frame.gpa(), src_eff) {
                         let _ = alloc.dec_ref(frame.gpa());
-                        rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                        rollback_materialized(
+                            &mut self.mappings,
+                            space,
+                            alloc,
+                            materialized,
+                            &was_sparse,
+                        );
                         return Err(Errno::from(err));
                     }
                 }
@@ -1636,7 +1689,7 @@ impl VmMapSet {
             }
             let mut child_pages = Vec::new();
             if child_pages.try_reserve_exact(vma.pages.len()).is_err() {
-                rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                rollback_materialized(&mut self.mappings, space, alloc, materialized, &was_sparse);
                 return Err(Errno::ENOMEM);
             }
 
@@ -1654,21 +1707,40 @@ impl VmMapSet {
                                     space,
                                     alloc,
                                     materialized,
+                                    &was_sparse,
                                 );
                                 return Err(Errno::from(err));
                             }
                         };
                         if rc == 0 {
-                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                            rollback_materialized(
+                                &mut self.mappings,
+                                space,
+                                alloc,
+                                materialized,
+                                &was_sparse,
+                            );
                             return Err(Errno::EAGAIN);
                         }
                         let pending = pending_incs.get(&gpa).copied().unwrap_or(0);
                         let Some(next_pending) = pending.checked_add(1) else {
-                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                            rollback_materialized(
+                                &mut self.mappings,
+                                space,
+                                alloc,
+                                materialized,
+                                &was_sparse,
+                            );
                             return Err(Errno::EAGAIN);
                         };
                         if rc.checked_add(next_pending).is_none() {
-                            rollback_materialized(&mut self.mappings, space, alloc, materialized);
+                            rollback_materialized(
+                                &mut self.mappings,
+                                space,
+                                alloc,
+                                materialized,
+                                &was_sparse,
+                            );
                             return Err(Errno::EAGAIN);
                         }
                         pending_incs.insert(gpa, next_pending);
@@ -1685,6 +1757,7 @@ impl VmMapSet {
                                         space,
                                         alloc,
                                         materialized,
+                                        &was_sparse,
                                     );
                                     return Err(Errno::ENOMEM);
                                 }
@@ -1697,6 +1770,7 @@ impl VmMapSet {
                                     space,
                                     alloc,
                                     materialized,
+                                    &was_sparse,
                                 );
                                 return Err(Errno::ENOMEM);
                             }
@@ -1730,6 +1804,7 @@ impl VmMapSet {
                 if applied > 0 {
                     let _ = run_map_batch_resumable(space, src_asid, &src_rollback[..applied]);
                 }
+                rollback_materialized(&mut self.mappings, space, alloc, materialized, &was_sparse);
                 return Err(Errno::from(err));
             }
         }
@@ -1743,6 +1818,7 @@ impl VmMapSet {
                 if !src_rollback.is_empty() {
                     let _ = run_map_batch_resumable(space, src_asid, &src_rollback);
                 }
+                rollback_materialized(&mut self.mappings, space, alloc, materialized, &was_sparse);
                 return Err(Errno::from(err));
             }
         }
@@ -3583,5 +3659,210 @@ mod tests {
             span_vmas.find_free_range(USER_MMAP_MIN + PAGE_SIZE, DEFAULT_MMAP_BASE, PAGE_SIZE),
             None
         );
+    }
+
+    #[test]
+    fn shared_anon_fork_materialization_rolls_back_on_dst_batch_enomem() {
+        use std::cell::Cell;
+        struct EnomemAfterOneDstMap {
+            inner: MockUserSpace,
+            dst_asid: u16,
+            dst_maps_seen: Cell<usize>,
+        }
+        impl VmSpaceOps for EnomemAfterOneDstMap {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                self.inner.untyped_ram_range()
+            }
+            fn map_untyped(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                gpa: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.map_untyped(asid, vaddr, gpa, prot)
+            }
+            fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                if asid == self.dst_asid {
+                    let seen = self.dst_maps_seen.get();
+                    if seen == 0 && !ops.is_empty() {
+                        let _ = self.inner.map_batch(asid, &ops[..1])?;
+                        self.dst_maps_seen.set(1);
+                        return Ok(MmuProgress {
+                            done: 1,
+                            resume_vaddr: ops[0].vaddr + PAGE_SIZE,
+                            status: HvStatus::Enomem as u32,
+                        });
+                    }
+                    return Ok(MmuProgress {
+                        done: 0,
+                        resume_vaddr: 0,
+                        status: HvStatus::Enomem as u32,
+                    });
+                }
+                self.inner.map_batch(asid, ops)
+            }
+            fn unmap(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.unmap(asid, vaddr, len)
+            }
+            fn protect(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.protect(asid, vaddr, len, prot)
+            }
+            fn run_user(
+                &mut self,
+                asid: u16,
+                regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                self.inner.run_user(asid, regs)
+            }
+            fn copy_from_user(&self, asid: u16, va: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.copy_from_user(asid, va, dst)
+            }
+            fn copy_to_user(&mut self, asid: u16, va: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.copy_to_user(asid, va, src)
+            }
+            fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.read_untyped(gpa, dst)
+            }
+            fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.write_untyped(gpa, src)
+            }
+            fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+                self.inner.zero_untyped_page(gpa)
+            }
+            fn copy_untyped_page(&mut self, src: u64, dst: u64) -> Result<(), FrameError> {
+                self.inner.copy_untyped_page(src, dst)
+            }
+        }
+
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = EnomemAfterOneDstMap {
+            inner: MockUserSpace::new(base, len as usize, 64),
+            dst_asid: 2,
+            dst_maps_seen: Cell::new(0),
+        };
+        let mut parent = VmMapSet::new();
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                ASID,
+                0,
+                2 * PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(
+                &mut space,
+                ASID,
+                addr,
+                2 * PAGE_SIZE,
+                ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap(),
+            )
+            .unwrap();
+        // Fault only page 0 before fork.
+        assert!(matches!(
+            parent
+                .handle_page_fault(&mut space, &mut alloc, ASID, addr, 0x6)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        let free_before = alloc.free_pages();
+        let p0_before = parent.mappings.get(&addr).unwrap().pages[0];
+        assert!(matches!(p0_before, PageSlot::Present { .. }));
+        assert!(matches!(
+            parent.mappings.get(&addr).unwrap().pages[1],
+            PageSlot::DemandZero
+        ));
+
+        let mut child = VmMapSet::new();
+        assert_eq!(
+            parent.share_cow_into(&mut space, &mut alloc, ASID, 2, &mut child),
+            Err(Errno::ENOMEM)
+        );
+        assert!(child.is_empty());
+        assert_eq!(alloc.free_pages(), free_before);
+        let vma = parent.mappings.get(&addr).unwrap();
+        assert_eq!(vma.pages[0], p0_before);
+        assert!(matches!(vma.pages[1], PageSlot::DemandZero));
+        // Page 1 must remain unmapped in parent after rollback.
+        let mut tmp = [0u8; 4];
+        assert!(space
+            .copy_from_user(ASID, addr + PAGE_SIZE, &mut tmp)
+            .is_err());
+    }
+
+    #[test]
+    fn sparse_shared_anon_fork_shares_backing_in_both_orders() {
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = MockUserSpace::new(base, len as usize, 64);
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let rw = ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap();
+
+        // Order 1: mmap(PROT_NONE, MAP_SHARED_ANON) -> fork() -> mprotect(RW) in both -> child writes -> parent reads.
+        let mut parent = VmMapSet::new();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                1,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        assert!(parent.mappings.get(&addr).unwrap().is_sparse());
+        let mut child = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, 1, 2, &mut child)
+            .unwrap();
+        parent.mprotect(&mut space, 1, addr, PAGE_SIZE, rw).unwrap();
+        child.mprotect(&mut space, 2, addr, PAGE_SIZE, rw).unwrap();
+        space.copy_to_user(2, addr, &99u32.to_le_bytes()).unwrap();
+        let mut buf = [0u8; 4];
+        space.copy_from_user(1, addr, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 99);
+
+        // Order 2: mmap(PROT_NONE, MAP_SHARED_ANON) -> mprotect(RW) -> fork() (0 faults) -> child faults & writes 77 -> parent reads 77.
+        let addr2 = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                1,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(&mut space, 1, addr2, PAGE_SIZE, rw)
+            .unwrap();
+        let mut child2 = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, 1, 3, &mut child2)
+            .unwrap();
+        space.copy_to_user(3, addr2, &77u32.to_le_bytes()).unwrap();
+        space.copy_from_user(1, addr2, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 77);
     }
 }
