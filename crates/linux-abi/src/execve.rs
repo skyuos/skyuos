@@ -1989,11 +1989,36 @@ pub fn execve_elf<S: VmSpaceOps, F: FsOps>(
     main_path: &[u8],
     params: &ExecveParams<'_>,
 ) -> Result<ExecveResult, ExecveError> {
+    let root = fs.root();
+    execve_elf_at(
+        space, alloc, cache, fs, task, old_vmas, fds, new_asid, root, main_path, params,
+    )
+}
+
+/// Like [`execve_elf`], resolving `main_path` via `fs.lookup_path_at(base_dir, main_path)` so
+/// relative paths honor the calling process's `cwd_handle` (including renamed directories and
+/// rejecting non-existent intermediate `..` components or trailing slashes on regular files).
+#[allow(clippy::too_many_arguments)]
+pub fn execve_elf_at<S: VmSpaceOps, F: FsOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    cache: &mut FilePageCache,
+    fs: &mut F,
+    task: &mut Task,
+    old_vmas: &mut VmMapSet,
+    fds: &mut FDTable<OfdKind>,
+    new_asid: u16,
+    base_dir: ObjHandle,
+    main_path: &[u8],
+    params: &ExecveParams<'_>,
+) -> Result<ExecveResult, ExecveError> {
     if !is_valid_user_asid(new_asid) {
         return Err(ExecveError::Recoverable(Errno::EINVAL));
     }
     let old_asid = task.asid();
-    let dir_entry = fs.lookup_path(main_path).map_err(Errno::from)?;
+    let dir_entry = fs
+        .lookup_path_at(base_dir, main_path)
+        .map_err(Errno::from)?;
     let (staged, mut info) = stage_full_image(space, alloc, cache, fs, dir_entry.handle, params)?;
     let new_ops = match staged.vmas.collect_all_mapped_ops() {
         Ok(o) => o,

@@ -875,15 +875,16 @@ fn cli_duplicate_flags_end_of_flags_and_broken_stdout() {
     );
 
     // Broken stdout pipe returns exit code 1 cleanly (not panic exit 101).
-    let mut child = Command::new(bin_path())
+    // Close the read end before spawning so writes deterministically hit EPIPE
+    // without racing the child process or depending on /dev/full.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(bin_path())
         .args(["--help"])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::piped())
-        .spawn()
+        .status()
         .unwrap();
-    // Close the read end immediately so stdout writes get EPIPE.
-    drop(child.stdout.take());
-    let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(1));
 }
 
