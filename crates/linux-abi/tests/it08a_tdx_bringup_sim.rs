@@ -103,7 +103,8 @@ use partition0_io::{
     VolumeTable, WireReleaseDeksRequest, WorkerContext, XtsAes256, CONSOLE_RING_HEAD_OFFSET,
     CONSOLE_RING_TAIL_OFFSET, DEK_LEN, ETH_ADDR_LEN, ETH_HDR_LEN, GRANT_ID_LEN, GUEST_IPV4_ADDR,
     IP_PROTO_TCP, LAUNCH_DIGEST_LEN, REQUIRED_UPSTREAM_BLK_FEATURES, TCP_FLAG_ACK, TCP_FLAG_FIN,
-    TCP_FLAG_SYN, TDX_MR_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_DEBUG_BIT, TDX_TD_ATTR_DEFAULT_VALID,
+    TCP_FLAG_SYN, TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN, TDX_MR_LEN, TDX_QE_CERT_DATA_TYPE_QE_REPORT,
+    TDX_QUOTE_V4_MIN_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_DEBUG_BIT, TDX_TD_ATTR_DEFAULT_VALID,
     TDX_TD_ATTR_MIGRATABLE_BIT, TLS_EXPORTER_LEN, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM,
     VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_HDR_GSO_NONE,
     VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
@@ -377,6 +378,8 @@ struct SimTdxState {
     priv_mem: SimPrivateMem,
     bounce_mem: SimBounceMem,
     swiotlb_base: u64,
+    qe_auth_data: Vec<u8>,
+    nested_cert_data: Vec<u8>,
 }
 
 struct SharedTdcallBackend(Rc<RefCell<SimTdxState>>);
@@ -435,7 +438,15 @@ impl TdcallBackend for SharedTdcallBackend {
                     );
                     let mut params = TdxQuoteParams::new(st.mrtd, st.mrseam, st.tee_tcb_svn, rdata);
                     params.tdattributes = st.tdattributes;
-                    let quote = st.signer.sign_quote(&params).expect("sign TDX Quote v4");
+                    let quote = st
+                        .signer
+                        .sign_quote_with_tail(
+                            &params,
+                            &st.qe_auth_data,
+                            TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN,
+                            &st.nested_cert_data,
+                        )
+                        .expect("sign TDX Quote v4");
                     assert!(GET_QUOTE_HEADER_LEN + quote.len() <= buf_len);
                     let rsp_hdr = GetQuoteHeader {
                         version: GET_QUOTE_HEADER_VERSION,
@@ -527,6 +538,8 @@ impl HvTdxEvidenceProvider {
             priv_mem: SimPrivateMem::new(priv_base, priv_len),
             bounce_mem: SimBounceMem::new(map.swiotlb.len as usize),
             swiotlb_base: map.swiotlb.base,
+            qe_auth_data: Vec::new(),
+            nested_cert_data: Vec::new(),
         }));
         Self {
             map,
@@ -588,6 +601,13 @@ impl KmsWireEvidenceProvider for HvTdxEvidenceProvider {
             p0_rodata_end,
         };
 
+        let max_quote_len = cfg.swiotlb_buf_len - GET_QUOTE_HEADER_LEN;
+        let resp_cap = ATTESTATION_RESP_HEADER_LEN + max_quote_len;
+        assert!(
+            resp_gpa + (resp_cap as u64) <= self.p0_mem.bytes.len() as u64,
+            "P0 response buffer must hold ATTESTATION_RESP_HEADER_LEN + max quote payload"
+        );
+
         let mut backend = SharedTdcallBackend(Rc::clone(&self.tdx_state));
         let mut priv_mem = SharedPrivMem(Rc::clone(&self.tdx_state));
         let mut bounce_mem = SharedBounceMem(Rc::clone(&self.tdx_state));
@@ -606,7 +626,6 @@ impl KmsWireEvidenceProvider for HvTdxEvidenceProvider {
         let active = ActiveUserTracker::new();
         let ack_queues = SnapAckQueueTable::new();
         let mut ipi = NoopEventIpi;
-        let resp_cap = ATTESTATION_RESP_HEADER_LEN + 1024;
         let regs = HypercallRegs {
             rax: P0CallNumber::GetAttestationReport.as_u64(),
             rdi: req_gpa,
@@ -1733,7 +1752,7 @@ fn p0_gate_rejects_console_write_and_non_p0_attestation() {
         rax: P0CallNumber::GetAttestationReport.as_u64(),
         rdi: p0_base + 0x1000,
         rsi: p0_base + 0x2000,
-        rdx: (ATTESTATION_RESP_HEADER_LEN + 1024) as u64,
+        rdx: (ATTESTATION_RESP_HEADER_LEN + (QUOTE_SWIOTLB_LEN - GET_QUOTE_HEADER_LEN)) as u64,
         r10: 0,
         r8: 0,
         r9: 0,
@@ -1770,11 +1789,14 @@ fn p0_gate_rejects_console_write_and_non_p0_attestation() {
     let KmsWireEvidence::TdxQuote(quote) = prov.attest_wire(&req).unwrap() else {
         panic!("expected TdxQuote");
     };
-    assert_eq!(quote.len(), 770);
+    assert_eq!(quote.len(), TDX_QUOTE_V4_MIN_LEN);
     assert_eq!(prov.swiotlb_scrub_verified, 1);
     assert_eq!(prov.private_scrub_verified, 1);
     let parsed = TdxQuoteV4::parse(&quote).unwrap();
     assert_eq!(parsed.tee_type, 0x81);
+    assert_eq!(parsed.qe_cert_data_type, TDX_QE_CERT_DATA_TYPE_QE_REPORT);
+    assert_eq!(parsed.qe_auth_data_len, 0);
+    assert_eq!(parsed.nested_cert_data_len, 0);
 }
 
 #[test]
@@ -1994,6 +2016,12 @@ fn tdx_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
     let identity = BootIdentity::generate(&mut rng).unwrap();
     let server = make_tdx_kms_loopback(&qe_signer, &coord_signer, 0x88);
     let mut prov = HvTdxEvidenceProvider::new(Arc::clone(&qe_signer));
+    // Exercise nonempty variable-length type-6 tail (1226 + 32 + 256 = 1514 bytes > old 1024-byte budget).
+    {
+        let mut st = prov.tdx_state.borrow_mut();
+        st.qe_auth_data = vec![0xA5u8; 32];
+        st.nested_cert_data = vec![0x5Cu8; 256];
+    }
 
     let mut table = TenantDekTable::new();
     table.bind_volume(BLK_VOLUME_ID, TENANT_ID).unwrap();
@@ -2017,6 +2045,24 @@ fn tdx_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
     assert_eq!(server.deks_released(), 1);
     assert_eq!(prov.swiotlb_scrub_verified, 1);
     assert_eq!(prov.private_scrub_verified, 1);
+    let mut emitted_quote = vec![0u8; TDX_QUOTE_V4_MIN_LEN + 32 + 256];
+    prov.p0_mem
+        .read_p0_bytes(
+            0x2000 + ATTESTATION_RESP_HEADER_LEN as u64,
+            &mut emitted_quote,
+        )
+        .expect("read emitted quote with nonempty tail");
+    let parsed_allow = TdxQuoteV4::parse(&emitted_quote).expect("parse allow-path Quote v4");
+    assert_eq!(
+        parsed_allow.qe_cert_data_type,
+        TDX_QE_CERT_DATA_TYPE_QE_REPORT
+    );
+    assert_eq!(parsed_allow.qe_auth_data_len, 32);
+    assert_eq!(
+        parsed_allow.nested_cert_data_type,
+        TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN
+    );
+    assert_eq!(parsed_allow.nested_cert_data_len, 256);
     let live_exp = server.last_live_exporter().expect("live exporter");
     assert_ne!(live_exp, [0u8; TLS_EXPORTER_LEN]);
     assert_eq!(

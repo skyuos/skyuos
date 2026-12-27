@@ -7,9 +7,9 @@
 //!   (crate-level `#![forbid(unsafe_code)]`), validating every structural
 //!   invariant required by the Intel TDX DCAP Quoting Library API (Quote v4,
 //!   ECDSA-256-with-P-256 curve, TD Quote Body `584` bytes):
-//!   - total length in `700..=65536` bytes (structural minimum with
-//!     header + body + `signature_data_len` + `quote_signature` +
-//!     `attestation_pub_key` is `764` bytes)
+//!   - total wire length in `700..=65536` bytes (full DCAP Quote v4 with
+//!     required outer `cert_data_type == 6` QE Report Certification Data is at
+//!     least `1226` bytes: `632 + 4 + 64 + 64 + 6 + 384 + 64 + 2 + 6`)
 //!   - header `version == 4`
 //!   - header `att_key_type == 2` (ECDSA-256-with-P-256)
 //!   - header `tee_type == 0x0000_0081` (Intel TDX)
@@ -19,11 +19,14 @@
 //!     `tdattributes[8]`, `xfam[8]`, `mrtd[48]`, `mrconfigid[48]`,
 //!     `mrowner[48]`, `mrownerconfig[48]`, `rtmr[0..4][48]`, `reportdata[64]`
 //!   - exact `signature_data_len` framing (`bytes.len() == 632 + 4 + signature_data_len`)
-//!     and `signature_data_len >= 128` (`quote_signature[64]` +
-//!     `attestation_pub_key[64]`)
-//!   - if optional trailing `qe_certification_data` is present
-//!     (`signature_data_len > 128`), exact `type(2) || size(4) || data(size)`
-//!     framing with zero trailing bytes
+//!     and `signature_data_len >= 590` (`quote_signature[64]` +
+//!     `attestation_pub_key[64]` + outer type-6 envelope)
+//!   - required Intel DCAP Quote Library API §§A.3.8–A.3.12 outer
+//!     `qe_certification_data` with `cert_data_type == 6` (`QE Report
+//!     Certification Data`), containing exact `384`-byte `qe_report`,
+//!     `64`-byte `qe_report_sig`, `u16` LE `qe_auth_data_size` + `qe_auth_data`,
+//!     and nested certification data (`type(2) || size(4) || data(size)`) fitting
+//!     **exactly** to the end of the quote with zero trailing bytes
 //! - Host-side verification ([`TdxEvidencePolicy`], [`TdxEvidenceVerifier`]) uses
 //!   `aws-lc-rs` (`ECDSA_P256_SHA256_FIXED`) against a pinned QE attestation
 //!   public key (uncompressed SEC1 P-256, 65 bytes), checking:
@@ -41,10 +44,12 @@
 //!   - constant-time equality for `mrseam`, `mrtd`, and `reportdata`
 //! - **Simulated QE trust anchor (`IT08a`):** [`TestTdxQeSigner`] and
 //!   [`TdxKmsLoopback`] are **host-only test fixtures**
-//!   (`cfg(not(target_os = "none"))`). Full Intel PCS PCK / QE X.509
-//!   certificate-chain verification against the Intel Root CA, CRL/TCB-Info
-//!   collateral evaluation, and live TDX silicon quoting belong to
-//!   `IT08b-tdx-bringup-hw`.
+//!   (`cfg(not(target_os = "none"))`). `TestTdxQeSigner` emits valid type-6
+//!   structural framing with placeholder `qe_report`, `qe_report_sig`,
+//!   `qe_auth_data`, and nested PCK certification data contents. Full Intel PCS
+//!   PCK / QE X.509 certificate-chain verification against the Intel Root CA,
+//!   QE report/signature verification, CRL/TCB-Info collateral evaluation, and
+//!   live TDX silicon quoting belong to `IT08b-tdx-bringup-hw`.
 
 use core::fmt;
 
@@ -67,8 +72,9 @@ pub const TDX_OFF_SIG_DATA: usize = TDX_OFF_SIG_DATA_LEN + 4;
 
 /// Minimum wire length enforced for `EVIDENCE_KIND_TDX` (`700` bytes).
 ///
-/// Note that a structurally complete Quote v4 carrying `quote_signature` (`64` B)
-/// and `attestation_pub_key` (`64` B) is at least `764` bytes (`632 + 4 + 128`).
+/// Full DCAP Quote v4 structural parsing additionally requires
+/// [`TDX_QUOTE_V4_MIN_LEN`] (`1226` bytes) to carry the mandatory type-6 QE
+/// Report Certification Data envelope (Intel DCAP API §§A.3.8–A.3.12).
 pub const TDX_QUOTE_MIN_LEN: usize = 700;
 
 /// Maximum wire length enforced for `EVIDENCE_KIND_TDX` (`65_536` bytes).
@@ -109,11 +115,43 @@ pub const TDX_P256_RAW_PUBKEY_LEN: usize = 64;
 /// Byte length of an uncompressed SEC1 P-256 public key (`0x04 || X[32] || Y[32]`).
 pub const TDX_P256_SEC1_UNCOMPRESSED_LEN: usize = 65;
 
-/// Minimum byte length of `quote_signature_data` (`quote_signature[64] + attestation_pub_key[64]`).
+/// Byte length of `quote_signature[64] + attestation_pub_key[64]`.
 pub const TDX_MIN_SIG_DATA_LEN: usize = TDX_P256_FIXED_SIG_LEN + TDX_P256_RAW_PUBKEY_LEN;
 
-/// Byte length of the optional `qe_certification_data` header (`cert_data_type: u16 LE || size: u32 LE`).
+/// Byte length of a `qe_certification_data` header (`cert_data_type: u16 LE || size: u32 LE`).
 pub const TDX_QE_CERT_DATA_HDR_LEN: usize = 6;
+
+/// Required outer `qe_certification_data.cert_data_type` for TD Quote v4
+/// (`6` = `QE Report Certification Data`, Intel DCAP API §§A.3.8–A.3.12).
+pub const TDX_QE_CERT_DATA_TYPE_QE_REPORT: u16 = 6;
+
+/// Default nested certification data type emitted by [`TestTdxQeSigner`]
+/// (`5` = concatenated PEM PCK certificate chain; placeholder payload in `IT08a`).
+pub const TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN: u16 = 5;
+
+/// Byte length of the SGX QE Report inside type-6 `QE Report Certification Data` (`384` B).
+pub const TDX_QE_REPORT_LEN: usize = 384;
+
+/// Byte length of the ECDSA P-256 QE Report signature (`64` B).
+pub const TDX_QE_REPORT_SIG_LEN: usize = 64;
+
+/// Byte length of the `qe_auth_data_size` field (`u16` LE).
+pub const TDX_QE_AUTH_DATA_LEN_FIELD_LEN: usize = 2;
+
+/// Minimum byte length of `quote_signature_data` for a structurally complete
+/// Quote v4 carrying type-6 `QE Report Certification Data` (`590` B =
+/// `64 + 64 + 6 + 384 + 64 + 2 + 6`).
+pub const TDX_V4_MIN_SIG_DATA_LEN: usize = TDX_MIN_SIG_DATA_LEN
+    + TDX_QE_CERT_DATA_HDR_LEN
+    + TDX_QE_REPORT_LEN
+    + TDX_QE_REPORT_SIG_LEN
+    + TDX_QE_AUTH_DATA_LEN_FIELD_LEN
+    + TDX_QE_CERT_DATA_HDR_LEN;
+
+/// Minimum total byte length of a structurally complete Intel TDX DCAP Quote v4
+/// with zero-length `qe_auth_data` and nested certification data (`1226` B =
+/// `632 + 4 + 590`).
+pub const TDX_QUOTE_V4_MIN_LEN: usize = TDX_OFF_SIG_DATA + TDX_V4_MIN_SIG_DATA_LEN;
 
 // Quote header byte offsets (Intel DCAP Quoting Library API Appendix A.3.1).
 /// Byte offset of header `version` (`u16` LE).
@@ -171,7 +209,7 @@ pub const TDX_TD_ATTR_PERFMON_BIT: u64 = 1 << 63;
 /// Default valid production `TDATTRIBUTES` value (`SEPT_VE_DISABLE=1`, `DEBUG=0`, `MIGRATABLE=0`, `PERFMON=0`).
 pub const TDX_TD_ATTR_DEFAULT_VALID: u64 = TDX_TD_ATTR_SEPT_VE_DISABLE_BIT;
 
-// Compile-time layout assertions against Intel TDX DCAP Quote v4 spec.
+// Compile-time layout assertions against Intel TDX DCAP Quote v4 spec (§§A.3.1–A.3.12).
 const _: () = {
     assert!(TDX_OFF_VERSION == 0x000);
     assert!(TDX_OFF_ATT_KEY_TYPE == 0x002);
@@ -201,8 +239,10 @@ const _: () = {
     assert!(TDX_OFF_SIG_DATA == 0x27C);
     assert!(TDX_OFF_REPORTDATA + REPORT_DATA_LEN <= TDX_QUOTE_MIN_LEN);
     assert!(TDX_OFF_SIG_DATA + TDX_MIN_SIG_DATA_LEN == 764);
-    assert!(TDX_QUOTE_MIN_LEN <= 764);
-    assert!(TDX_QUOTE_MIN_LEN <= TDX_QUOTE_MAX_LEN);
+    assert!(TDX_V4_MIN_SIG_DATA_LEN == 590);
+    assert!(TDX_QUOTE_V4_MIN_LEN == 1226);
+    assert!(TDX_QUOTE_MIN_LEN <= TDX_QUOTE_V4_MIN_LEN);
+    assert!(TDX_QUOTE_V4_MIN_LEN <= TDX_QUOTE_MAX_LEN);
     assert!(TDX_P256_SEC1_UNCOMPRESSED_LEN == 1 + TDX_P256_RAW_PUBKEY_LEN);
 };
 
@@ -234,18 +274,38 @@ pub enum TdxEvidenceError {
         /// Remaining bytes available after `0x27C`.
         available: usize,
     },
-    /// `signature_data_len` was smaller than `128` bytes (`sig[64] + pubkey[64]`).
+    /// `signature_data_len` was smaller than [`TDX_V4_MIN_SIG_DATA_LEN`] (`590` bytes).
     SignatureDataTooShort {
         /// Actual `signature_data_len`.
         len: usize,
-        /// Minimum required length (`128`).
+        /// Minimum required length (`590`).
         min: usize,
     },
-    /// Optional trailing `qe_certification_data` header/size framing was malformed.
+    /// Mandatory outer `qe_certification_data` envelope was missing or truncated.
+    MissingQeCertData,
+    /// Outer `qe_certification_data.cert_data_type` was not `6`
+    /// ([`TDX_QE_CERT_DATA_TYPE_QE_REPORT`]).
+    UnsupportedQeCertDataType(u16),
+    /// Outer `qe_certification_data` header/size framing was malformed.
     InvalidCertDataLength {
         /// Declared `qe_certification_data.size`.
         declared: u32,
         /// Bytes available after the 6-byte cert data header.
+        available: usize,
+    },
+    /// `qe_auth_data_size` exceeded the bytes available inside the type-6 envelope
+    /// before the nested certification-data header.
+    InvalidQeAuthDataLength {
+        /// Declared `qe_auth_data_size`.
+        declared: u16,
+        /// Bytes available for `qe_auth_data`.
+        available: usize,
+    },
+    /// Nested certification data header/size framing inside type-6 envelope was malformed.
+    InvalidNestedCertDataLength {
+        /// Declared nested `cert_data_size`.
+        declared: u32,
+        /// Bytes available after the nested 6-byte header.
         available: usize,
     },
     /// Pinned QE attestation public key was not a valid 65-byte uncompressed SEC1 P-256 key.
@@ -307,7 +367,11 @@ impl TdxEvidenceError {
             | Self::NonZeroHeaderReserved
             | Self::InvalidSignatureDataLength { .. }
             | Self::SignatureDataTooShort { .. }
+            | Self::MissingQeCertData
+            | Self::UnsupportedQeCertDataType(_)
             | Self::InvalidCertDataLength { .. }
+            | Self::InvalidQeAuthDataLength { .. }
+            | Self::InvalidNestedCertDataLength { .. }
             | Self::InvalidQePublicKey
             | Self::AttestationPublicKeyMismatch
             | Self::InvalidSignature
@@ -355,12 +419,33 @@ impl fmt::Display for TdxEvidenceError {
                 f,
                 "TDX quote signature_data too short ({len} bytes, minimum {min})"
             ),
+            Self::MissingQeCertData => {
+                f.write_str("missing required outer TDX QE certification data envelope")
+            }
+            Self::UnsupportedQeCertDataType(t) => write!(
+                f,
+                "unsupported outer TDX QE certification data type {t} (expected 6 = QE report cert data)"
+            ),
             Self::InvalidCertDataLength {
                 declared,
                 available,
             } => write!(
                 f,
                 "invalid TDX QE certification data size {declared} (available {available})"
+            ),
+            Self::InvalidQeAuthDataLength {
+                declared,
+                available,
+            } => write!(
+                f,
+                "invalid TDX QE authentication data size {declared} (available {available})"
+            ),
+            Self::InvalidNestedCertDataLength {
+                declared,
+                available,
+            } => write!(
+                f,
+                "invalid TDX nested QE certification data size {declared} (available {available})"
             ),
             Self::InvalidQePublicKey => f.write_str(
                 "invalid QE attestation public key (expected 65-byte uncompressed SEC1 P-256)",
@@ -444,10 +529,21 @@ pub struct TdxQuoteV4 {
     pub quote_signature: [u8; TDX_P256_FIXED_SIG_LEN],
     /// Raw ECDSA P-256 attestation public key coordinates (`X[32] || Y[32]`).
     pub attestation_pub_key: [u8; TDX_P256_RAW_PUBKEY_LEN],
-    /// Optional `qe_certification_data.cert_data_type` if trailing cert data is present.
-    pub qe_cert_data_type: Option<u16>,
-    /// Byte length of trailing `qe_certification_data.data` payload (`0` if absent).
+    /// Outer `qe_certification_data.cert_data_type` (validated `== 6`,
+    /// `QE Report Certification Data`, Intel DCAP API §§A.3.8–A.3.12).
+    pub qe_cert_data_type: u16,
+    /// Byte length of outer `qe_certification_data.data` payload.
     pub qe_cert_data_len: u32,
+    /// 384-byte SGX QE Report inside type-6 certification data.
+    pub qe_report: [u8; TDX_QE_REPORT_LEN],
+    /// 64-byte ECDSA P-256 signature over `qe_report`.
+    pub qe_report_sig: [u8; TDX_QE_REPORT_SIG_LEN],
+    /// Byte length of `qe_auth_data` following `qe_report_sig`.
+    pub qe_auth_data_len: u16,
+    /// Nested certification data type inside the type-6 envelope (e.g. `5` = PCK chain).
+    pub nested_cert_data_type: u16,
+    /// Byte length of the nested certification data payload.
+    pub nested_cert_data_len: u32,
 }
 
 impl TdxQuoteV4 {
@@ -488,32 +584,85 @@ impl TdxQuoteV4 {
         if available < TDX_MIN_SIG_DATA_LEN {
             return Err(TdxEvidenceError::SignatureDataTooShort {
                 len: available,
-                min: TDX_MIN_SIG_DATA_LEN,
+                min: TDX_V4_MIN_SIG_DATA_LEN,
             });
         }
 
+        // Intel DCAP Quote Library API §§A.3.8–A.3.12: outer certification data
+        // envelope is mandatory for TD Quote v4 and must have type 6
+        // (`QE Report Certification Data`).
         let sig_data = &bytes[TDX_OFF_SIG_DATA..];
-        let (qe_cert_data_type, qe_cert_data_len) = if sig_data.len() == TDX_MIN_SIG_DATA_LEN {
-            (None, 0)
-        } else {
-            let tail = &sig_data[TDX_MIN_SIG_DATA_LEN..];
-            if tail.len() < TDX_QE_CERT_DATA_HDR_LEN {
-                return Err(TdxEvidenceError::InvalidCertDataLength {
-                    declared: 0,
-                    available: tail.len(),
-                });
-            }
-            let cert_type = read_u16_le(tail, 0);
-            let cert_size = read_u32_le(tail, 2);
-            let cert_avail = tail.len() - TDX_QE_CERT_DATA_HDR_LEN;
-            if (cert_size as usize) != cert_avail {
-                return Err(TdxEvidenceError::InvalidCertDataLength {
-                    declared: cert_size,
-                    available: cert_avail,
-                });
-            }
-            (Some(cert_type), cert_size)
-        };
+        let tail = &sig_data[TDX_MIN_SIG_DATA_LEN..];
+        if tail.is_empty() {
+            return Err(TdxEvidenceError::MissingQeCertData);
+        }
+        if tail.len() < TDX_QE_CERT_DATA_HDR_LEN {
+            return Err(TdxEvidenceError::InvalidCertDataLength {
+                declared: 0,
+                available: tail.len(),
+            });
+        }
+        let qe_cert_data_type = read_u16_le(tail, 0);
+        if qe_cert_data_type != TDX_QE_CERT_DATA_TYPE_QE_REPORT {
+            return Err(TdxEvidenceError::UnsupportedQeCertDataType(
+                qe_cert_data_type,
+            ));
+        }
+        let qe_cert_data_len = read_u32_le(tail, 2);
+        let cert_body = &tail[TDX_QE_CERT_DATA_HDR_LEN..];
+        if (qe_cert_data_len as usize) != cert_body.len() {
+            return Err(TdxEvidenceError::InvalidCertDataLength {
+                declared: qe_cert_data_len,
+                available: cert_body.len(),
+            });
+        }
+
+        let min_cert_body = TDX_QE_REPORT_LEN
+            + TDX_QE_REPORT_SIG_LEN
+            + TDX_QE_AUTH_DATA_LEN_FIELD_LEN
+            + TDX_QE_CERT_DATA_HDR_LEN;
+        if cert_body.len() < min_cert_body {
+            return Err(TdxEvidenceError::SignatureDataTooShort {
+                len: available,
+                min: TDX_V4_MIN_SIG_DATA_LEN,
+            });
+        }
+
+        let mut off = 0usize;
+        let mut qe_report = [0u8; TDX_QE_REPORT_LEN];
+        qe_report.copy_from_slice(&cert_body[off..off + TDX_QE_REPORT_LEN]);
+        off += TDX_QE_REPORT_LEN;
+
+        let mut qe_report_sig = [0u8; TDX_QE_REPORT_SIG_LEN];
+        qe_report_sig.copy_from_slice(&cert_body[off..off + TDX_QE_REPORT_SIG_LEN]);
+        off += TDX_QE_REPORT_SIG_LEN;
+
+        let qe_auth_data_len = read_u16_le(cert_body, off);
+        off += TDX_QE_AUTH_DATA_LEN_FIELD_LEN;
+        let auth_avail = cert_body.len() - off;
+        if (qe_auth_data_len as usize) > auth_avail {
+            return Err(TdxEvidenceError::InvalidQeAuthDataLength {
+                declared: qe_auth_data_len,
+                available: auth_avail,
+            });
+        }
+        let auth_end = off + (qe_auth_data_len as usize);
+        let nested = &cert_body[auth_end..];
+        if nested.len() < TDX_QE_CERT_DATA_HDR_LEN {
+            return Err(TdxEvidenceError::InvalidNestedCertDataLength {
+                declared: 0,
+                available: nested.len(),
+            });
+        }
+        let nested_cert_data_type = read_u16_le(nested, 0);
+        let nested_cert_data_len = read_u32_le(nested, 2);
+        let nested_avail = nested.len() - TDX_QE_CERT_DATA_HDR_LEN;
+        if (nested_cert_data_len as usize) != nested_avail {
+            return Err(TdxEvidenceError::InvalidNestedCertDataLength {
+                declared: nested_cert_data_len,
+                available: nested_avail,
+            });
+        }
 
         let mut qe_vendor_id = [0u8; 16];
         qe_vendor_id.copy_from_slice(&bytes[TDX_OFF_QE_VENDOR_ID..TDX_OFF_QE_VENDOR_ID + 16]);
@@ -591,6 +740,11 @@ impl TdxQuoteV4 {
             attestation_pub_key,
             qe_cert_data_type,
             qe_cert_data_len,
+            qe_report,
+            qe_report_sig,
+            qe_auth_data_len,
+            nested_cert_data_type,
+            nested_cert_data_len,
         })
     }
 
@@ -937,14 +1091,54 @@ mod host_verifier {
         }
 
         /// Signs an Intel TDX DCAP Quote v4 over `quote[0x000..0x278]` (`632` B)
-        /// and appends `quote_signature[64] || attestation_pub_key[64]` plus an
-        /// empty 6-byte `qe_certification_data` header (total `770` bytes).
+        /// and appends `quote_signature[64] || attestation_pub_key[64]` plus a
+        /// mandatory outer type-6 `QE Report Certification Data` envelope with
+        /// zero-length `qe_auth_data` and nested type-5 PCK cert-chain header
+        /// (total `1226` bytes; placeholder contents for `IT08a` sim).
         pub fn sign_quote(&self, params: &TdxQuoteParams) -> Result<Vec<u8>, TdxEvidenceError> {
+            self.sign_quote_with_tail(params, &[], super::TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN, &[])
+        }
+
+        /// Signs an Intel TDX DCAP Quote v4 with caller-supplied variable-length
+        /// `qe_auth_data` and nested certification data payload inside the
+        /// mandatory outer type-6 `QE Report Certification Data` envelope.
+        pub fn sign_quote_with_tail(
+            &self,
+            params: &TdxQuoteParams,
+            qe_auth_data: &[u8],
+            nested_cert_data_type: u16,
+            nested_cert_data: &[u8],
+        ) -> Result<Vec<u8>, TdxEvidenceError> {
             if self.public_key_sec1.len() != TDX_P256_SEC1_UNCOMPRESSED_LEN {
                 return Err(TdxEvidenceError::InvalidQePublicKey);
             }
-            let sig_data_len = super::TDX_MIN_SIG_DATA_LEN + super::TDX_QE_CERT_DATA_HDR_LEN;
-            let total_len = TDX_OFF_SIG_DATA + sig_data_len;
+            let auth_len_u16 =
+                u16::try_from(qe_auth_data.len()).map_err(|_| TdxEvidenceError::SigningFailed)?;
+            let nested_len_u32 = u32::try_from(nested_cert_data.len())
+                .map_err(|_| TdxEvidenceError::SigningFailed)?;
+            let outer_body_len = super::TDX_QE_REPORT_LEN
+                .checked_add(super::TDX_QE_REPORT_SIG_LEN)
+                .and_then(|n| n.checked_add(super::TDX_QE_AUTH_DATA_LEN_FIELD_LEN))
+                .and_then(|n| n.checked_add(qe_auth_data.len()))
+                .and_then(|n| n.checked_add(super::TDX_QE_CERT_DATA_HDR_LEN))
+                .and_then(|n| n.checked_add(nested_cert_data.len()))
+                .ok_or(TdxEvidenceError::SigningFailed)?;
+            let outer_body_len_u32 =
+                u32::try_from(outer_body_len).map_err(|_| TdxEvidenceError::SigningFailed)?;
+            let sig_data_len = super::TDX_MIN_SIG_DATA_LEN
+                .checked_add(super::TDX_QE_CERT_DATA_HDR_LEN)
+                .and_then(|n| n.checked_add(outer_body_len))
+                .ok_or(TdxEvidenceError::SigningFailed)?;
+            let total_len = TDX_OFF_SIG_DATA
+                .checked_add(sig_data_len)
+                .ok_or(TdxEvidenceError::SigningFailed)?;
+            if total_len > super::TDX_QUOTE_MAX_LEN {
+                return Err(TdxEvidenceError::InvalidLength {
+                    len: total_len,
+                    min: super::TDX_QUOTE_MIN_LEN,
+                    max: super::TDX_QUOTE_MAX_LEN,
+                });
+            }
             let mut quote = alloc::vec![0u8; total_len];
 
             quote[TDX_OFF_VERSION..TDX_OFF_VERSION + 2]
@@ -993,13 +1187,29 @@ mod host_verifier {
             if sig_bytes.len() != TDX_P256_FIXED_SIG_LEN {
                 return Err(TdxEvidenceError::SigningFailed);
             }
-            quote[TDX_OFF_SIG_DATA..TDX_OFF_SIG_DATA + TDX_P256_FIXED_SIG_LEN]
-                .copy_from_slice(sig_bytes);
+            let mut pos = TDX_OFF_SIG_DATA;
+            quote[pos..pos + TDX_P256_FIXED_SIG_LEN].copy_from_slice(sig_bytes);
+            pos += TDX_P256_FIXED_SIG_LEN;
             // Strip uncompressed SEC1 prefix byte `0x04` to store raw `X[32] || Y[32]`.
-            quote[TDX_OFF_SIG_DATA + TDX_P256_FIXED_SIG_LEN
-                ..TDX_OFF_SIG_DATA + super::TDX_MIN_SIG_DATA_LEN]
+            quote[pos..pos + super::TDX_P256_RAW_PUBKEY_LEN]
                 .copy_from_slice(&self.public_key_sec1[1..]);
-            // Empty simulated qe_certification_data header (type=0, size=0).
+            pos += super::TDX_P256_RAW_PUBKEY_LEN;
+
+            // Mandatory outer type-6 `QE Report Certification Data` envelope (simulated placeholders).
+            quote[pos..pos + 2]
+                .copy_from_slice(&super::TDX_QE_CERT_DATA_TYPE_QE_REPORT.to_le_bytes());
+            quote[pos + 2..pos + 6].copy_from_slice(&outer_body_len_u32.to_le_bytes());
+            pos += super::TDX_QE_CERT_DATA_HDR_LEN;
+            // Simulated 384-byte QE report & 64-byte QE report signature remain zeroed placeholders.
+            pos += super::TDX_QE_REPORT_LEN + super::TDX_QE_REPORT_SIG_LEN;
+            quote[pos..pos + 2].copy_from_slice(&auth_len_u16.to_le_bytes());
+            pos += super::TDX_QE_AUTH_DATA_LEN_FIELD_LEN;
+            quote[pos..pos + qe_auth_data.len()].copy_from_slice(qe_auth_data);
+            pos += qe_auth_data.len();
+            quote[pos..pos + 2].copy_from_slice(&nested_cert_data_type.to_le_bytes());
+            quote[pos + 2..pos + 6].copy_from_slice(&nested_len_u32.to_le_bytes());
+            pos += super::TDX_QE_CERT_DATA_HDR_LEN;
+            quote[pos..pos + nested_cert_data.len()].copy_from_slice(nested_cert_data);
             Ok(quote)
         }
     }
@@ -1711,15 +1921,19 @@ mod tests {
         assert_eq!(TDX_QUOTE_BODY_LEN, 584);
         assert_eq!(TDX_OFF_SIG_DATA_LEN, 0x278);
         assert_eq!(TDX_OFF_SIG_DATA, 0x27C);
+        assert_eq!(TDX_V4_MIN_SIG_DATA_LEN, 590);
+        assert_eq!(TDX_QUOTE_V4_MIN_LEN, 1226);
     }
 
     #[test]
-    fn valid_quote_v4_verifies_with_and_without_cert_data() {
+    fn valid_quote_v4_verifies_with_empty_and_nonempty_type6_tail() {
         let signer = TestTdxQeSigner::generate().unwrap();
         let verifier = make_verifier(&signer);
         let params = TdxQuoteParams::new(TEST_MRTD, TEST_MRSEAM, MIN_TCB_SVN, TEST_REPORT_DATA);
+
+        // Zero-length variable fields: 764 + 6 + 384 + 64 + 2 + 6 = 1226 bytes.
         let raw = signer.sign_quote(&params).unwrap();
-        assert_eq!(raw.len(), 770);
+        assert_eq!(raw.len(), TDX_QUOTE_V4_MIN_LEN);
         let parsed = verifier.verify(&raw, &TEST_REPORT_DATA).unwrap();
         assert_eq!(parsed.version, TDX_QUOTE_VERSION_V4);
         assert_eq!(parsed.att_key_type, TDX_ATT_KEY_TYPE_ECDSA_P256);
@@ -1734,8 +1948,39 @@ mod tests {
         assert!(parsed.sept_ve_disabled());
         assert!(!parsed.migratable_enabled());
         assert!(!parsed.perfmon_enabled());
-        assert_eq!(parsed.qe_cert_data_type, Some(0));
-        assert_eq!(parsed.qe_cert_data_len, 0);
+        assert_eq!(parsed.qe_cert_data_type, TDX_QE_CERT_DATA_TYPE_QE_REPORT);
+        assert_eq!(
+            parsed.qe_cert_data_len as usize,
+            TDX_QE_REPORT_LEN
+                + TDX_QE_REPORT_SIG_LEN
+                + TDX_QE_AUTH_DATA_LEN_FIELD_LEN
+                + TDX_QE_CERT_DATA_HDR_LEN
+        );
+        assert_eq!(parsed.qe_auth_data_len, 0);
+        assert_eq!(
+            parsed.nested_cert_data_type,
+            TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN
+        );
+        assert_eq!(parsed.nested_cert_data_len, 0);
+
+        // Nonempty variable-length qe_auth_data and nested PCK cert-chain payload.
+        let auth = vec![0xA5u8; 32];
+        let nested = vec![0x5Cu8; 256];
+        let raw_var = signer
+            .sign_quote_with_tail(&params, &auth, TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN, &nested)
+            .unwrap();
+        assert_eq!(raw_var.len(), TDX_QUOTE_V4_MIN_LEN + 32 + 256);
+        let parsed_var = verifier.verify(&raw_var, &TEST_REPORT_DATA).unwrap();
+        assert_eq!(
+            parsed_var.qe_cert_data_type,
+            TDX_QE_CERT_DATA_TYPE_QE_REPORT
+        );
+        assert_eq!(parsed_var.qe_auth_data_len, 32);
+        assert_eq!(
+            parsed_var.nested_cert_data_type,
+            TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN
+        );
+        assert_eq!(parsed_var.nested_cert_data_len, 256);
     }
 
     #[test]
@@ -1793,8 +2038,8 @@ mod tests {
         assert_eq!(
             verifier.verify(&trailing, &TEST_REPORT_DATA),
             Err(TdxEvidenceError::InvalidSignatureDataLength {
-                declared: (TDX_MIN_SIG_DATA_LEN + TDX_QE_CERT_DATA_HDR_LEN) as u32,
-                available: TDX_MIN_SIG_DATA_LEN + TDX_QE_CERT_DATA_HDR_LEN + 1,
+                declared: TDX_V4_MIN_SIG_DATA_LEN as u32,
+                available: TDX_V4_MIN_SIG_DATA_LEN + 1,
             })
         );
 
@@ -1802,26 +2047,134 @@ mod tests {
         let mut short_sig = base.clone();
         short_sig[TDX_OFF_SIG_DATA_LEN..TDX_OFF_SIG_DATA_LEN + 4]
             .copy_from_slice(&127u32.to_le_bytes());
-        let short_total = TDX_OFF_SIG_DATA + 127;
-        short_sig.truncate(short_total);
+        short_sig.truncate(TDX_OFF_SIG_DATA + 127);
         assert_eq!(
             verifier.verify(&short_sig, &TEST_REPORT_DATA),
             Err(TdxEvidenceError::SignatureDataTooShort {
                 len: 127,
-                min: TDX_MIN_SIG_DATA_LEN,
+                min: TDX_V4_MIN_SIG_DATA_LEN,
             })
         );
 
-        // Malformed cert_data size
-        let mut bad_cert = base.clone();
-        bad_cert[TDX_OFF_SIG_DATA + TDX_MIN_SIG_DATA_LEN + 2
-            ..TDX_OFF_SIG_DATA + TDX_MIN_SIG_DATA_LEN + 6]
+        // Missing outer qe_certification_data envelope (sig_data_len == 128, total 764 B)
+        let mut missing_cert = base.clone();
+        missing_cert[TDX_OFF_SIG_DATA_LEN..TDX_OFF_SIG_DATA_LEN + 4]
+            .copy_from_slice(&(TDX_MIN_SIG_DATA_LEN as u32).to_le_bytes());
+        missing_cert.truncate(TDX_OFF_SIG_DATA + TDX_MIN_SIG_DATA_LEN);
+        assert_eq!(
+            verifier.verify(&missing_cert, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MissingQeCertData)
+        );
+
+        // Truncated outer qe_certification_data header (< 6 B)
+        let mut trunc_outer_hdr = base.clone();
+        let trunc_sig_len = TDX_MIN_SIG_DATA_LEN + 4;
+        trunc_outer_hdr[TDX_OFF_SIG_DATA_LEN..TDX_OFF_SIG_DATA_LEN + 4]
+            .copy_from_slice(&(trunc_sig_len as u32).to_le_bytes());
+        trunc_outer_hdr.truncate(TDX_OFF_SIG_DATA + trunc_sig_len);
+        assert_eq!(
+            verifier.verify(&trunc_outer_hdr, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidCertDataLength {
+                declared: 0,
+                available: 4,
+            })
+        );
+
+        // Wrong outer qe_certification_data type (0 and 5 rejected; must be 6)
+        let outer_off = TDX_OFF_SIG_DATA + TDX_MIN_SIG_DATA_LEN;
+        for bad_type in [0u16, 5u16] {
+            let mut wrong_type = base.clone();
+            wrong_type[outer_off..outer_off + 2].copy_from_slice(&bad_type.to_le_bytes());
+            assert_eq!(
+                verifier.verify(&wrong_type, &TEST_REPORT_DATA),
+                Err(TdxEvidenceError::UnsupportedQeCertDataType(bad_type))
+            );
+        }
+
+        // Inconsistent outer qe_certification_data.size
+        let mut bad_outer_size = base.clone();
+        bad_outer_size[outer_off + 2..outer_off + 6].copy_from_slice(&123u32.to_le_bytes());
+        assert_eq!(
+            verifier.verify(&bad_outer_size, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidCertDataLength {
+                declared: 123,
+                available: TDX_V4_MIN_SIG_DATA_LEN
+                    - TDX_MIN_SIG_DATA_LEN
+                    - TDX_QE_CERT_DATA_HDR_LEN,
+            })
+        );
+
+        // Truncated type-6 body (e.g. missing nested header / truncated QE report or sig)
+        for short_body in [0usize, 383, 384, 384 + 63, 384 + 64, 384 + 64 + 2] {
+            let mut trunc_body = base.clone();
+            let new_sig_len = TDX_MIN_SIG_DATA_LEN + TDX_QE_CERT_DATA_HDR_LEN + short_body;
+            trunc_body[TDX_OFF_SIG_DATA_LEN..TDX_OFF_SIG_DATA_LEN + 4]
+                .copy_from_slice(&(new_sig_len as u32).to_le_bytes());
+            trunc_body[outer_off + 2..outer_off + 6]
+                .copy_from_slice(&(short_body as u32).to_le_bytes());
+            trunc_body.truncate(TDX_OFF_SIG_DATA + new_sig_len);
+            assert_eq!(
+                verifier.verify(&trunc_body, &TEST_REPORT_DATA),
+                Err(TdxEvidenceError::SignatureDataTooShort {
+                    len: new_sig_len,
+                    min: TDX_V4_MIN_SIG_DATA_LEN,
+                })
+            );
+        }
+
+        // qe_auth_data_size exceeds remaining bytes inside type-6 envelope
+        let auth_len_off =
+            outer_off + TDX_QE_CERT_DATA_HDR_LEN + TDX_QE_REPORT_LEN + TDX_QE_REPORT_SIG_LEN;
+        let mut bad_auth = base.clone();
+        bad_auth[auth_len_off..auth_len_off + 2].copy_from_slice(&10u16.to_le_bytes());
+        assert_eq!(
+            verifier.verify(&bad_auth, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidQeAuthDataLength {
+                declared: 10,
+                available: TDX_QE_CERT_DATA_HDR_LEN,
+            })
+        );
+
+        // qe_auth_data consumes bytes leaving truncated nested certification-data header
+        let mut trunc_nested_hdr = base.clone();
+        trunc_nested_hdr[auth_len_off..auth_len_off + 2].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(
+            verifier.verify(&trunc_nested_hdr, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidNestedCertDataLength {
+                declared: 0,
+                available: 2,
+            })
+        );
+
+        // Inconsistent nested certification-data size (declared > available)
+        let nested_hdr_off = auth_len_off + TDX_QE_AUTH_DATA_LEN_FIELD_LEN;
+        let mut bad_nested_size = base.clone();
+        bad_nested_size[nested_hdr_off + 2..nested_hdr_off + 6]
             .copy_from_slice(&4u32.to_le_bytes());
         assert_eq!(
-            verifier.verify(&bad_cert, &TEST_REPORT_DATA),
-            Err(TdxEvidenceError::InvalidCertDataLength {
+            verifier.verify(&bad_nested_size, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidNestedCertDataLength {
                 declared: 4,
                 available: 0,
+            })
+        );
+
+        // Inconsistent nested certification-data size (declared < available / trailing byte)
+        let mut raw_var = signer
+            .sign_quote_with_tail(
+                &params,
+                &[0x11; 8],
+                TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN,
+                &[0x22; 16],
+            )
+            .unwrap();
+        let var_nested_off = nested_hdr_off + 8;
+        raw_var[var_nested_off + 2..var_nested_off + 6].copy_from_slice(&15u32.to_le_bytes());
+        assert_eq!(
+            verifier.verify(&raw_var, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidNestedCertDataLength {
+                declared: 15,
+                available: 16,
             })
         );
     }
