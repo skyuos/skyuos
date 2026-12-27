@@ -36,13 +36,14 @@ mod p0_entry {
     use partition0_io::TenantDekTable;
     use partition0_io::{
         decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, AgentId, ArpCache,
-        ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester, ConsoleDrainer, DeviceSplitRing,
-        EgressPolicy, EgressRule, ForwarderConfig, GroConfig, GroTable, HarvesterConfig,
-        InboundOutcome, Ipv4Cidr, L3Forwarder, L4Proto, NetIoKind, OutboundArpOutcome,
-        TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig, UpstreamNetDriver,
-        VirtioNetBackend, VirtioNetHdr, VolumeCrypto, VolumeExtent, VolumeTable, WorkerContext,
-        ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, REQUIRED_UPSTREAM_BLK_FEATURES,
-        VIRTIO_NET_HDR_LEN,
+        ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester, ConsoleDrainer, CoordClock,
+        DemuxDestination, DeviceSplitRing, EgressPolicy, EgressRule, ForwarderConfig, GroConfig,
+        GroTable, HarvesterConfig, InboundOutcome, Ipv4Cidr, KmsClock, L3Forwarder, L4Proto,
+        NetIoKind, OutboundArpOutcome, P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport,
+        PortRange, TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig,
+        UpstreamNetDemux, UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr, VolumeCrypto,
+        VolumeExtent, VolumeTable, WorkerContext, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
+        REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_NET_HDR_LEN,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
@@ -486,12 +487,131 @@ mod p0_entry {
         },
     }
 
+    const MAX_P0_NET_QUEUE: usize = 64;
+    const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
+    /// Dedicated agent NAPT ephemeral port range in shared-IP mode so Partition 0's
+    /// own outbound TLS sockets (`P0NetEndpoint`) never collide with agent NAPT.
+    const AGENT_NAPT_PORT_MIN: u16 = 40000;
+    const AGENT_NAPT_PORT_MAX: u16 = 49999;
+
+    /// Bounded shared-queue L2 transport bridging `P0NetEndpoint` (`smoltcp` +
+    /// `rustls`) to `NetRuntime`'s `UpstreamNetDemux` over upstream `virtio-net`.
+    struct BareMetalP0NetTransport {
+        rx: VecDeque<Vec<u8>>,
+        rx_bytes: usize,
+        tx: VecDeque<Vec<u8>>,
+        tx_bytes: usize,
+    }
+
+    impl BareMetalP0NetTransport {
+        const fn new() -> Self {
+            Self {
+                rx: VecDeque::new(),
+                rx_bytes: 0,
+                tx: VecDeque::new(),
+                tx_bytes: 0,
+            }
+        }
+
+        fn push_rx(&mut self, frame: &[u8]) {
+            if self.rx.len() >= MAX_P0_NET_QUEUE
+                || self.rx_bytes.saturating_add(frame.len()) > MAX_P0_NET_QUEUE_BYTES
+            {
+                return;
+            }
+            self.rx_bytes += frame.len();
+            self.rx.push_back(frame.to_vec());
+        }
+
+        fn pop_tx(&mut self) -> Option<Vec<u8>> {
+            let f = self.tx.pop_front()?;
+            self.tx_bytes = self.tx_bytes.saturating_sub(f.len());
+            Some(f)
+        }
+    }
+
+    impl P0NetTransport for BareMetalP0NetTransport {
+        fn send_frame(&mut self, frame: &[u8]) -> Result<bool, P0NetError> {
+            if self.tx.len() >= MAX_P0_NET_QUEUE
+                || self.tx_bytes.saturating_add(frame.len()) > MAX_P0_NET_QUEUE_BYTES
+            {
+                return Ok(false);
+            }
+            self.tx_bytes += frame.len();
+            self.tx.push_back(frame.to_vec());
+            Ok(true)
+        }
+
+        fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, P0NetError> {
+            let Some(f) = self.rx.pop_front() else {
+                return Ok(None);
+            };
+            self.rx_bytes = self.rx_bytes.saturating_sub(f.len());
+            Ok(Some(f))
+        }
+    }
+
+    /// Hardware `RDRAND` seed helper for `P0NetConfig`; returns `None` if any
+    /// `RDRAND` draw fails so TLS/TCP never starts with predictable entropy.
+    fn rdrand_seed() -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        for chunk in out.as_chunks_mut::<8>().0 {
+            let mut val: u64 = 0;
+            let mut ok: u8 = 0;
+            for _ in 0..16 {
+                // SAFETY: `rdrand` is read-only CPU RNG instruction with no memory operands.
+                unsafe {
+                    core::arch::asm!(
+                        "rdrand {val}",
+                        "setc {ok}",
+                        val = out(reg) val,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                }
+                if ok != 0 {
+                    break;
+                }
+            }
+            if ok == 0 {
+                return None;
+            }
+            *chunk = val.to_le_bytes();
+        }
+        Some(out)
+    }
+
+    /// Monotonic clock adapter implementing `KmsClock` and `CoordClock` from
+    /// hypervisor `monotonic_ns()`.
+    #[allow(dead_code)]
+    struct P0MonotonicClock(u64);
+
+    impl KmsClock for P0MonotonicClock {
+        fn now_ns(&mut self) -> u64 {
+            self.0
+        }
+        fn now_unix_secs(&mut self) -> u64 {
+            self.0 / 1_000_000_000
+        }
+    }
+
+    impl CoordClock for P0MonotonicClock {
+        fn now_ns(&mut self) -> u64 {
+            self.0
+        }
+        fn now_unix_secs(&mut self) -> u64 {
+            self.0 / 1_000_000_000
+        }
+    }
+
     struct NetRuntime {
         backend: VirtioNetBackend,
         fwd: L3Forwarder,
         arp: ArpCache,
         driver: UpstreamNetDriver,
         gro: GroTable,
+        demux: Option<UpstreamNetDemux>,
+        p0_endpoint: Option<P0NetEndpoint<BareMetalP0NetTransport>>,
         local_mac: [u8; 6],
         rx_slot_busy: [bool; NET_RX_SLOTS],
         rx_slot_req: [u64; NET_RX_SLOTS],
@@ -546,12 +666,38 @@ mod p0_entry {
             let driver = UpstreamNetDriver::attach(drv_cfg).ok()?;
             let gro = GroTable::new(GroConfig::new(ext_mss).with_ext_mtu(ext_mtu)).ok()?;
 
+            let (demux, p0_endpoint) = if info.ckpt_enabled != 0 {
+                let d = UpstreamNetDemux::new(
+                    info.net_mac,
+                    info.net_ipv4,
+                    Some(info.net_gateway_ipv4),
+                    Some(info.net_mac),
+                    Some(info.net_ipv4),
+                )
+                .with_agent_napt_ports(PortRange::new(AGENT_NAPT_PORT_MIN, AGENT_NAPT_PORT_MAX)?);
+                let seed = rdrand_seed()?;
+                let net_cfg = P0NetConfig::new(
+                    info.net_mac,
+                    info.net_ipv4,
+                    info.net_prefix_len,
+                    info.net_gateway_ipv4,
+                    seed,
+                )
+                .ok()?;
+                let ep = P0NetEndpoint::new(net_cfg, BareMetalP0NetTransport::new()).ok()?;
+                (Some(d), Some(ep))
+            } else {
+                (None, None)
+            };
+
             Some(Self {
                 backend,
                 fwd,
                 arp,
                 driver,
                 gro,
+                demux,
+                p0_endpoint,
                 local_mac: info.net_mac,
                 rx_slot_busy: [false; NET_RX_SLOTS],
                 rx_slot_req: [0; NET_RX_SLOTS],
@@ -731,6 +877,21 @@ mod p0_entry {
                 }
             }
 
+            // 1b. Poll Partition 0's own TLS/TCP stack (when checkpoint runtime is enabled).
+            let mut p0_tx = Vec::new();
+            if let Some(ref mut ep) = self.p0_endpoint {
+                let _ = ep.poll(now_ns, now_ns / 1_000_000_000);
+                for _ in 0..16 {
+                    let Some(frame_bytes) = ep.transport_mut().pop_tx() else {
+                        break;
+                    };
+                    p0_tx.push(frame_bytes);
+                }
+            }
+            for frame_bytes in p0_tx {
+                self.enqueue_tx(PendingTxItem::RawEth(frame_bytes));
+            }
+
             // 2. Submit any pending outbound TX item if TX staging slot is free.
             let _ = self.driver.drain_pending(&mut DemuxFrame {
                 inner: frame,
@@ -781,6 +942,29 @@ mod p0_entry {
                             continue;
                         }
                         let eth = &self.raw_rx_buf[VIRTIO_NET_HDR_LEN..rx_len];
+                        let route_to_agent = if let Some(ref demux) = self.demux {
+                            match demux.demux_frame(eth) {
+                                DemuxDestination::Partition0 => {
+                                    if let Some(ref mut ep) = self.p0_endpoint {
+                                        ep.transport_mut().push_rx(eth);
+                                    }
+                                    false
+                                }
+                                DemuxDestination::BothArp => {
+                                    if let Some(ref mut ep) = self.p0_endpoint {
+                                        ep.transport_mut().push_rx(eth);
+                                    }
+                                    true
+                                }
+                                DemuxDestination::AgentForwarder => true,
+                                DemuxDestination::Drop(_) => false,
+                            }
+                        } else {
+                            true
+                        };
+                        if !route_to_agent {
+                            continue;
+                        }
                         let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
                         match ethertype {
                             ETH_TYPE_ARP => match self.arp.handle_frame(eth, now_ns) {
@@ -829,6 +1013,21 @@ mod p0_entry {
                         }
                     }
                 }
+            }
+
+            // 3b. Re-poll P0NetEndpoint after feeding newly received frames.
+            let mut p0_tx = Vec::new();
+            if let Some(ref mut ep) = self.p0_endpoint {
+                let _ = ep.poll(now_ns, now_ns / 1_000_000_000);
+                for _ in 0..16 {
+                    let Some(frame_bytes) = ep.transport_mut().pop_tx() else {
+                        break;
+                    };
+                    p0_tx.push(frame_bytes);
+                }
+            }
+            for frame_bytes in p0_tx {
+                self.enqueue_tx(PendingTxItem::RawEth(frame_bytes));
             }
 
             for pkt in self.gro.flush_all() {

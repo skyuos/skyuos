@@ -56,10 +56,11 @@ use hv_abi::{
     SNAP_RELEASE_LEN,
 };
 use snapfs_core::{
-    decode_g2p_slot, g2p_ring_is_full, send_full, send_incremental_with_base, validate_block_range,
-    AgentBaseState, BaseRecord, BaseRecordError, BaseSendError, BlkPtr, BlkPtrError, BlockCache,
-    BlockIo, BlockIoError, G2pRecord, LineageId, PoolLayout, RecvSummary, SendError, SendSummary,
-    StreamHeader, StreamRecord, StreamSink, Txg,
+    decode_g2p_slot, g2p_ring_is_full, read_verified_block, send_full,
+    send_incremental_from_base_record_with_next_gen, send_incremental_with_base,
+    validate_block_range, AgentBaseState, BaseRecord, BaseRecordError, BaseSendError, BlkPtr,
+    BlkPtrError, BlockCache, BlockIo, BlockIoError, G2pRecord, LineageId, ObjSetRoot, PoolLayout,
+    RecvSummary, SendError, SendSummary, StreamHeader, StreamRecord, StreamSink, Txg, BLOCK_SIZE,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -789,6 +790,12 @@ struct AgentStreamState {
     base_state: AgentBaseState,
     /// Sender-local root `BlkPtr` corresponding to `base_state.current()`.
     base_root_bp: Option<BlkPtr>,
+    /// Sender `ObjSetRoot::next_generation` corresponding to `base_root_bp`,
+    /// enabling exact target-only incremental `replace` classification without
+    /// reading old base blocks.
+    base_next_generation: Option<u64>,
+    /// Bounded cache mapping recently staged `root_bp`s to their `next_generation`.
+    staged_next_gens: VecDeque<(BlkPtr, u64)>,
     /// Set when a restart invalidated the previous base record; cleared on next pin/recv.
     base_invalidated_by_restart: bool,
     /// Ephemeral restart epoch incremented on every guest restart.
@@ -823,6 +830,8 @@ impl AgentStreamState {
             config,
             base_state: AgentBaseState::with_lineage(lineage_id),
             base_root_bp: None,
+            base_next_generation: None,
+            staged_next_gens: VecDeque::new(),
             base_invalidated_by_restart: false,
             epoch: 0,
             base_gen: 0,
@@ -1003,6 +1012,12 @@ impl CheckpointStreamer {
             .set_from_pin(manifest_id, base_logical_digest, local_txg, lineage_id)?;
         state.config.lineage_id = lineage_id;
         state.base_root_bp = Some(root_bp);
+        state.base_next_generation = state
+            .staged_next_gens
+            .iter()
+            .rev()
+            .find(|(bp, _)| *bp == root_bp)
+            .map(|(_, g)| *g);
         state.base_invalidated_by_restart = false;
         Ok(())
     }
@@ -1089,6 +1104,7 @@ impl CheckpointStreamer {
             .set_from_recv(received_manifest_id, summary)?;
         state.config.lineage_id = summary.header.lineage_id;
         state.base_root_bp = Some(root_bp);
+        state.base_next_generation = None;
         state.base_invalidated_by_restart = false;
         Ok(())
     }
@@ -1099,6 +1115,7 @@ impl CheckpointStreamer {
         let state = self.agent_mut(agent_id)?;
         state.base_state.clear_on_rollback();
         state.base_root_bp = None;
+        state.base_next_generation = None;
         state.base_invalidated_by_restart = false;
         state.base_gen = state.base_gen.wrapping_add(1);
         Ok(())
@@ -1111,6 +1128,7 @@ impl CheckpointStreamer {
         let state = self.agent_mut(agent_id)?;
         state.base_state.clear_on_rollback();
         state.base_root_bp = None;
+        state.base_next_generation = None;
         state.base_invalidated_by_restart = false;
         Ok(())
     }
@@ -1125,6 +1143,7 @@ impl CheckpointStreamer {
         state.base_state.clear_on_branch_switch(new_lineage);
         state.config.lineage_id = new_lineage;
         state.base_root_bp = None;
+        state.base_next_generation = None;
         state.base_invalidated_by_restart = false;
         state.base_gen = state.base_gen.wrapping_add(1);
         Ok(())
@@ -1493,7 +1512,7 @@ impl CheckpointStreamer {
 
         let (mut mode, mut fallback_reason) =
             self.choose_send_mode(agent_id, lineage_id, &root_bp)?;
-        let (config, base_state, base_root_bp, epoch, base_gen) = {
+        let (config, base_state, base_root_bp, base_next_generation, epoch, base_gen) = {
             let state = self.agent(agent_id)?;
             if lineage_id != state.config.lineage_id {
                 return Err(StreamerError::LineageMismatch {
@@ -1515,6 +1534,7 @@ impl CheckpointStreamer {
                 state.config.clone(),
                 state.base_state,
                 state.base_root_bp,
+                state.base_next_generation,
                 state.epoch,
                 state.base_gen,
             )
@@ -1569,7 +1589,18 @@ impl CheckpointStreamer {
                     &mut sink,
                 )
                 .map_err(map_send_error),
-                SendMode::Incremental { .. } => {
+                SendMode::Incremental { .. } => if let Some(next_gen) = base_next_generation {
+                    send_incremental_from_base_record_with_next_gen(
+                        &mut ro_io,
+                        &mut cache,
+                        &config.layout,
+                        &base_state,
+                        next_gen,
+                        &root_bp,
+                        lineage_id,
+                        &mut sink,
+                    )
+                } else {
                     let base_bp = base_root_bp.unwrap_or_else(BlkPtr::hole);
                     send_incremental_with_base(
                         &mut ro_io,
@@ -1581,19 +1612,19 @@ impl CheckpointStreamer {
                         lineage_id,
                         &mut sink,
                     )
-                    .map_err(|err| {
-                        if matches!(
-                            err,
-                            BaseSendError::Send(SendError::Tree(snapfs_core::TreeError::Io(_)))
-                        ) {
-                            incremental_io_err = true;
-                        }
-                        match err {
-                            BaseSendError::Base(b) => StreamerError::BaseRecord(b),
-                            BaseSendError::Send(s) => map_send_error(s),
-                        }
-                    })
                 }
+                .map_err(|err| {
+                    if matches!(
+                        err,
+                        BaseSendError::Send(SendError::Tree(snapfs_core::TreeError::Io(_)))
+                    ) {
+                        incremental_io_err = true;
+                    }
+                    match err {
+                        BaseSendError::Base(b) => StreamerError::BaseRecord(b),
+                        BaseSendError::Send(s) => map_send_error(s),
+                    }
+                }),
             };
 
             match send_res {
@@ -1614,6 +1645,7 @@ impl CheckpointStreamer {
             if let Some(state) = self.agents.get_mut(&agent_id) {
                 state.base_state.clear_on_rollback();
                 state.base_root_bp = None;
+                state.base_next_generation = None;
                 state.base_invalidated_by_restart = false;
                 if let Some(inf) = state.in_flight.as_mut() {
                     inf.mode = SendMode::Full;
@@ -1662,8 +1694,40 @@ impl CheckpointStreamer {
         // are recorded accurately.
         let (final_result, final_release) = match outcome {
             Ok(bundle) => {
+                // Capture `target_root.next_generation` from cache (hit; zero extra disk I/O)
+                // so the next target-only incremental send can classify new/reused slots
+                // without reading old base blocks or bumping receiver `dnode.generation`.
+                let target_next_gen = if root_bp.is_hole() {
+                    Some(ObjSetRoot::empty().next_generation)
+                } else {
+                    let mut root_plain = alloc::vec![0u8; BLOCK_SIZE];
+                    let mut scratch = alloc::vec![0u8; BLOCK_SIZE];
+                    let rp: Result<&mut [u8; BLOCK_SIZE], _> = (&mut root_plain[..]).try_into();
+                    let sc: Result<&mut [u8; BLOCK_SIZE], _> = (&mut scratch[..]).try_into();
+                    if let (Ok(rp), Ok(sc)) = (rp, sc) {
+                        read_verified_block(
+                            &mut ro_io,
+                            &mut cache,
+                            &config.layout,
+                            &root_bp,
+                            rp,
+                            sc,
+                        )
+                        .ok()
+                        .and_then(|()| ObjSetRoot::decode(rp).ok())
+                        .map(|r| r.next_generation)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(state) = self.agents.get_mut(&agent_id) {
                     state.in_flight = None;
+                    if let Some(next_gen) = target_next_gen {
+                        if state.staged_next_gens.len() >= 8 {
+                            state.staged_next_gens.pop_front();
+                        }
+                        state.staged_next_gens.push_back((root_bp, next_gen));
+                    }
                 }
                 match mode {
                     SendMode::Full => {
@@ -1910,10 +1974,12 @@ impl CheckpointStreamer {
         state.last_acked_hold_id = None;
         state.revoked_holds_order.clear();
         state.revoked_holds_set.clear();
+        state.staged_next_gens.clear();
 
         if invalidate_base {
             state.base_state.clear_on_rollback();
             state.base_root_bp = None;
+            state.base_next_generation = None;
             state.base_invalidated_by_restart = true;
             state.base_gen = state.base_gen.wrapping_add(1);
         }

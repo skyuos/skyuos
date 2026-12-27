@@ -507,8 +507,10 @@ mod kernel_entry {
                     dma: dma_region,
                     vcpu_state,
                 };
-                #[allow(unused_mut)]
-                let mut cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
+                let cfg = linux_abi::agent_kernel::AgentKernelConfig {
+                    lineage_id: boot_info.lineage_id,
+                    ..linux_abi::agent_kernel::AgentKernelConfig::default()
+                };
                 #[cfg(feature = "xl-heap")]
                 {
                     cfg.snapfs_cache_capacity = 1024;

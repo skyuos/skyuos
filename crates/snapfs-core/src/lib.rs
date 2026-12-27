@@ -121,7 +121,10 @@ pub use release::{
     HoldDecision, HoldHook, NoHoldHook, ReleaseError, ReleaseOutcome, ReleaseTracker, SnapshotGate,
 };
 pub use send::{send_full, EncodeSinkError, EncodedStreamSink, SendError, SendSummary, StreamSink};
-pub use send_inc::send_incremental;
+pub use send_inc::{
+    send_incremental, send_incremental_from_base, send_incremental_from_base_record,
+    send_incremental_from_base_record_with_next_gen, send_incremental_from_base_with_next_gen,
+};
 pub use snapshot::{
     append_to_deadlist, decode_deadlist_leaf, encode_deadlist_leaf, find_snapshot_by_id,
     find_snapshot_by_name, latest_snapshot_index, load_deadlist, load_deadlist_with_nodes,

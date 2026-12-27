@@ -1819,6 +1819,15 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         let device_id = extent.device_id;
         let volume_id = self.volume_id_for(partition_id);
 
+        // Fail fast before allocating any staging if this device already has an
+        // orphaned synchronous read so a hung device cannot accumulate staging.
+        if self.orphaned_read_staging_bytes_for(device_id) > 0 {
+            buf.zeroize();
+            return Err(HarvesterError::InvalidConfig(
+                "upstream block device has orphaned read staging",
+            ));
+        }
+
         // Verify the tenant DEK is present before issuing upstream bounce I/O.
         if let Err(err) = self.crypto.key_table().get_volume_dek(volume_id) {
             buf.zeroize();
@@ -1845,12 +1854,19 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             return Err(err);
         }
 
+        // Cap each synchronous read chunk so a single hung device can hold at
+        // most 25% of staging (and at most 64 KiB, rounded down to 4 KiB).
+        const MAX_SYNC_READ_CHUNK_BYTES: usize = 64 * 1024;
+        let fair_cap = (staging_len / 4).clamp(VIRTIO_BLK_BLOCK_SIZE, MAX_SYNC_READ_CHUNK_BYTES);
+        let fair_cap_aligned = (fair_cap / VIRTIO_BLK_BLOCK_SIZE) * VIRTIO_BLK_BLOCK_SIZE;
+
         let mut done_bytes = 0usize;
         while done_bytes < buf.len() {
             let max_chunk = self
                 .staging_alloc
                 .largest_free_block()
-                .min(buf.len() - done_bytes);
+                .min(buf.len() - done_bytes)
+                .min(fair_cap_aligned);
             let chunk_len = (max_chunk / VIRTIO_BLK_BLOCK_SIZE) * VIRTIO_BLK_BLOCK_SIZE;
             if chunk_len == 0 {
                 buf.zeroize();
@@ -6725,5 +6741,98 @@ mod tests {
                 "BlockHarvester descriptor [{start}..{end}) escaped staging_limit {limit}"
             );
         }
+    }
+
+    #[test]
+    fn read_volume_blocks_fails_fast_when_device_has_orphan() {
+        let ext0 = VolumeExtent::new(0, 0, 128).unwrap();
+        let ext1 = VolumeExtent::new(1, 0, 128).unwrap();
+        let vt = VolumeTable::new(vec![(1, ext0), (2, ext1)]).unwrap();
+        let mut harvester = BlockHarvester::new(
+            vt,
+            make_crypto(),
+            HarvesterConfig {
+                staging_limit: Some(32 * 1024),
+                ..HarvesterConfig::default()
+            },
+        )
+        .unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+        harvester.bind_volume(1, 1).unwrap();
+        harvester.bind_volume(2, 1).unwrap();
+
+        let mut frame = MockP0Frame::new(0, 2);
+        // First read on device 0 times out with max_polls = 1 -> leaves orphan.
+        let mut buf_a = [0u8; 4096];
+        let err1 = harvester
+            .read_volume_blocks(&mut frame, 1, 0, &mut buf_a, 1, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err1, HarvesterError::InvalidConfig(_)));
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(0), 4096);
+        let submits_after_first = frame.submitted_bounce_io.len();
+
+        // Second read on hung device 0 MUST fail fast before allocating or submitting I/O.
+        let err2 = harvester
+            .read_volume_blocks(&mut frame, 1, 1, &mut buf_a, 1, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err2, HarvesterError::InvalidConfig(_)));
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(0), 4096);
+        assert_eq!(frame.submitted_bounce_io.len(), submits_after_first);
+
+        // Reset moves orphaned_read_staging into quarantined_staging (never freeing early).
+        let mut backends = vec![make_backend(1, ext0), make_backend(2, ext1)];
+        let _ = harvester
+            .reset_device(0, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(0), 0);
+        assert_eq!(harvester.quarantined_staging_bytes_for(0), 4096);
+        harvester.mark_device_quiesced(0, frame.bounce_staging_view());
+        assert_eq!(harvester.quarantined_staging_bytes_for(0), 0);
+    }
+
+    #[test]
+    fn read_volume_blocks_caps_chunk_to_quarter_staging_and_64k() {
+        // staging_limit = 32 KiB -> quarter = 8 KiB (well under 64 KiB cap).
+        let ext = VolumeExtent::new(0, 0, 512).unwrap();
+        let vt = VolumeTable::new(vec![(1, ext)]).unwrap();
+        let mut harvester = BlockHarvester::new(
+            vt,
+            make_crypto(),
+            HarvesterConfig {
+                staging_limit: Some(32 * 1024),
+                ..HarvesterConfig::default()
+            },
+        )
+        .unwrap();
+        harvester.add_device(make_driver(0, 512)).unwrap();
+        harvester.bind_volume(1, 1).unwrap();
+
+        let mut frame = MockP0Frame::new(0, 1);
+        let mut buf = vec![0u8; 32 * 1024];
+        let _ = harvester.read_volume_blocks(&mut frame, 1, 0, &mut buf, 1, &mut |_| {});
+        assert_eq!(frame.submitted_bounce_io.len(), 1);
+        assert_eq!(frame.submitted_bounce_io[0].len, 8 * 1024);
+
+        // With staging >= 512 KiB, cap is 64 KiB.
+        let ext2 = VolumeExtent::new(0, 0, 1024).unwrap();
+        let vt2 = VolumeTable::new(vec![(1, ext2)]).unwrap();
+        let mut harvester2 = BlockHarvester::new(
+            vt2,
+            make_crypto(),
+            HarvesterConfig {
+                staging_limit: Some(512 * 1024),
+                ..HarvesterConfig::default()
+            },
+        )
+        .unwrap();
+        harvester2.add_device(make_driver(0, 1024)).unwrap();
+        harvester2.bind_volume(1, 1).unwrap();
+
+        let mut frame2 = MockP0Frame::new(0, 1);
+        let mut buf2 = vec![0u8; 128 * 1024];
+        let _ = harvester2.read_volume_blocks(&mut frame2, 1, 0, &mut buf2, 1, &mut |_| {});
+        assert_eq!(frame2.submitted_bounce_io.len(), 1);
+        assert_eq!(frame2.submitted_bounce_io[0].len, 64 * 1024);
     }
 }

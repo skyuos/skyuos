@@ -2129,6 +2129,7 @@ fn missed_pin_overwritten_base_falls_back_to_full_and_recovers() {
     let mut corrupted_enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
     corrupted_enc.blocks[base_bp_offset][0] ^= 0xFF;
 
+    let fallbacks_before = service.streamer().metrics().fallbacks_to_full;
     push_g2p_ack(&arena, 1, &a1);
     let rep1 = service
         .worker_tick(
@@ -2143,13 +2144,18 @@ fn missed_pin_overwritten_base_falls_back_to_full_and_recovers() {
             1_025,
         )
         .unwrap();
-    // P2-1: corrupting the unheld base root block recovers on the SAME hold via
-    // send_full fallback with zero lost checkpoints.
+    // Target-only incremental send (§6.3) reads zero blocks of the old base tree,
+    // so corrupting/overwriting the unheld base root block still streams
+    // incrementally from m0 with zero fallbacks and zero lost checkpoints.
     assert!(rep1.agent_errors.is_empty(), "{:?}", rep1.agent_errors);
     assert_eq!(rep1.published.len(), 1);
-    assert_eq!(rep1.published[0].manifest.base, None);
+    assert_eq!(rep1.published[0].manifest.base, Some(m0));
     assert_eq!(rep1.published[0].manifest.seq, 1);
-    assert_eq!(service.metrics().base_fallbacks_cleared, 1);
+    assert_eq!(service.metrics().base_fallbacks_cleared, 0);
+    assert_eq!(
+        service.streamer().metrics().fallbacks_to_full,
+        fallbacks_before
+    );
     assert_eq!(rep1.confirmed_pins[0].expected_head, Some(m0));
     for r in drain_p2g_releases(&arena, &mut tail) {
         assert_eq!(r.outcome, SnapReleaseOutcome::Staged);
@@ -4538,15 +4544,11 @@ fn live_snap_revoke_during_same_hold_send_full_retry_cancels_cleanly() {
     else {
         panic!();
     };
-    let base_bp_offset = service
-        .streamer()
-        .base_root_bp(AgentId(1))
-        .unwrap()
+    let target_bp_offset = snapfs_core::BlkPtr::decode(&a1.root_blkptr)
         .unwrap()
         .offset_blocks
         .get() as usize;
-    let mut corrupted_enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
-    corrupted_enc.blocks[base_bp_offset][0] ^= 0xFF;
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
 
     push_g2p_ack(&arena, 1, &a1);
     let rep = service
@@ -4556,11 +4558,11 @@ fn live_snap_revoke_during_same_hold_send_full_retry_cancels_cleanly() {
             &mut crypto,
             |_| {
                 Ok(RevokeOnRetryReader {
-                    inner: corrupted_enc.clone(),
+                    inner: enc1.clone(),
                     arena: arena.clone(),
                     revoke_slot: 2,
                     hold_id: a1.hold_id,
-                    trigger_lba: base_bp_offset as u64,
+                    trigger_lba: target_bp_offset as u64,
                     trigger_hits: 0,
                 })
             },
@@ -4582,4 +4584,318 @@ fn live_snap_revoke_during_same_hold_send_full_retry_cancels_cleanly() {
     assert_eq!(rels.len(), 1);
     assert_eq!(rels[0].outcome, SnapReleaseOutcome::Cancelled);
     step.apply_snap_release(rels[0], fs.pool_mut()).unwrap();
+}
+
+#[test]
+fn remove_tenant_dek_purges_already_submitted_pins() {
+    let mut rng = TestRng(0xC110_00F1);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x6Au8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0x91u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0x92u8; 32], 1_000);
+    let lin = [0x93u8; 16];
+    let ep = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x51u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    write_file(&mut fs, b"secret", b"destroy-me", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+
+    // Inject transient pin failure so the pin is submitted (attempts > 0) and
+    // remains ambiguous in PinBatcher.
+    coordinator.inject_fault(partition0_io::CoordinatorFault::FailNextPin(
+        partition0_io::CoordinatorError::TransportError,
+    ));
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(rep0.published.len(), 1);
+    assert!(service.pin_batcher().has_ambiguous_pending(AgentId(1)));
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, None);
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Destroying the tenant DEK MUST purge even already-submitted ambiguous pins.
+    assert!(service.remove_tenant_dek(&mut crypto, "tenant-a"));
+    assert!(!service.pin_batcher().has_ambiguous_pending(AgentId(1)));
+    assert_eq!(service.pin_batcher().pending_for_agent(AgentId(1)), 0);
+
+    // Subsequent ticks must NOT advance the coordinator head.
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            2_000,
+        )
+        .unwrap();
+    assert!(rep1.confirmed_pins.is_empty());
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, None);
+}
+
+#[test]
+fn head_mismatch_auto_reconciles_and_continues_cleanly() {
+    let mut rng = TestRng(0xC110_00F2);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x7Bu8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xA1u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xA2u8; 32], 1_000);
+    let lin = [0xA3u8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x61u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    // 1. Publish m0 and advance coordinator head directly (simulating another
+    //    writer or lost reply where coordinator head moved ahead of our local view).
+    write_file(&mut fs, b"doc", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, Some(m0));
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Acquire a higher writer epoch and publish an external m1 straight to the
+    // coordinator (without updating service's local PinBatcher head).
+    let mut nonce2 = [0u8; 32];
+    rng.fill_bytes(&mut nonce2).unwrap();
+    let prep2 = prepare_acquire_writer(
+        &mut coordinator,
+        identity.signing_key(),
+        lin,
+        Some(&rep0.published[0].manifest),
+        nonce2,
+    )
+    .unwrap();
+    let ep2 = execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep2.signed_request,
+        coord_session.instance_key(),
+        &nonce2,
+        prep2.head_seq(),
+        prep2.origin(),
+    )
+    .unwrap()
+    .writer_epoch();
+    assert!(ep2 > ep1);
+    let mut ext_manifest = rep0.published[0].manifest.clone();
+    ext_manifest.seq = 1;
+    ext_manifest.base = Some(m0);
+    let ext_bytes = ext_manifest.encode().unwrap();
+    let m1 = ManifestId::from_bytes(*blake3::hash(&ext_bytes).as_bytes());
+    let m1_key = partition0_io::manifest_object_key("tenants/a/manifests", &m1).unwrap();
+    store.put_object(&m1_key, &ext_bytes).unwrap();
+    coordinator
+        .pin_roots(
+            &coord_session,
+            &[partition0_io::PinRootEntry {
+                lineage_id: lin,
+                writer_epoch: ep2,
+                expected_head: Some(m0),
+                new_head: m1,
+            }],
+        )
+        .unwrap();
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, Some(m1));
+
+    // Update service to ep2 (keeping stale head m0 in PinBatcher by seeding m0).
+    service.set_writer_epoch(AgentId(1), ep2).unwrap();
+    service.pin_batcher_mut().seed_lineage_head(lin, m0, 0);
+
+    // 2. Next checkpoint triggers HeadMismatch against m0; run_pin_phase must
+    //    auto-reconcile to m1 (seq 1) and clear stale incremental base.
+    write_file(&mut fs, b"doc", b"v1-after-mismatch", 40);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 50, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(rep1.agent_errors.is_empty(), "{:?}", rep1.agent_errors);
+    assert_eq!(rep1.failed_pins.len(), 1);
+    assert!(matches!(
+        rep1.failed_pins[0].reason,
+        partition0_io::PinTerminalReason::HeadMismatch { .. }
+    ));
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // 3. Subsequent checkpoint must now pin cleanly on top of m1 (seq 2, Full).
+    write_file(&mut fs, b"doc", b"v2-reconciled", 60);
+    let CheckpointAck::Committed { ack: a2, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 70, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc2 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 2, &a2);
+    let rep2 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc2.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_100,
+        )
+        .unwrap();
+    assert!(rep2.agent_errors.is_empty(), "{:?}", rep2.agent_errors);
+    assert_eq!(rep2.published.len(), 1);
+    assert_eq!(rep2.published[0].manifest.seq, 2);
+    assert_eq!(rep2.published[0].manifest.base, None);
+    assert_eq!(rep2.confirmed_pins.len(), 1);
+    assert_eq!(rep2.confirmed_pins[0].expected_head, Some(m1));
+    assert_eq!(
+        coordinator.get_lineage(lin).unwrap().head,
+        Some(rep2.published[0].manifest_id)
+    );
 }

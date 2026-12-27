@@ -1010,6 +1010,10 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let cmd = b"/init\0";
     boot_info.init_cmdline_len = cmd.len() as u32;
     boot_info.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+    boot_info.lineage_id = [
+        0x53, 0x4B, 0x59, 0x55, 0x4C, 0x49, 0x4E, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ];
     boot_info.validate().expect("IT02: BootInfo valid");
 
     let mut agent_ram = DirectRam {

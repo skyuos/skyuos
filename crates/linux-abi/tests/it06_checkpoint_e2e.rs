@@ -2021,13 +2021,15 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
 
     // Real extra durable guest commit between ticks: drain m2's release, write and
     // sync an uncheckpointed TXG commit (`extra_mid.txt`) before the next checkpoint
-    // doorbell, then verify consecutive ticks preserve every file with zero loss.
-    // (Note: extra commits after SnapRelease can reclaim the unheld base block and
-    // trigger P2-1's full-send fallback — higher bandwidth, zero lost checkpoints.)
+    // doorbell, then verify consecutive ticks stream incrementally (target-only §6.3
+    // send reads zero blocks of the old base tree) with zero fallbacks and zero loss.
     let _ = kernel.service_snap_doorbell();
     let extra_mid_data = b"extra-commit-between-ticks".repeat(4);
     write_guest_file(&mut kernel, b"extra_mid.txt", &extra_mid_data, 3_050);
     kernel.fs_mut().sync(3_060).expect("extra durable TXG sync");
+
+    let fallbacks_before = inst.service.streamer().metrics().fallbacks_to_full;
+    let base_clears_before = inst.service.metrics().base_fallbacks_cleared;
 
     let tick_a_data = b"tick-a-consecutive".repeat(4);
     write_guest_file(&mut kernel, b"tick_a.txt", &tick_a_data, 3_100);
@@ -2043,6 +2045,7 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         rep_a.published[0].manifest.seq,
         rep2.published[0].manifest.seq + 1
     );
+    let tick_a_manifest = rep_a.published[0].manifest_id;
     let _ = m2_id;
 
     let _ = kernel.service_snap_doorbell();
@@ -2056,6 +2059,21 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     assert!(rep_b.agent_errors.is_empty(), "{:?}", rep_b.agent_errors);
     assert_eq!(rep_b.published.len(), 1);
     assert_eq!(rep_b.confirmed_pins.len(), 1);
+    assert_eq!(
+        rep_b.published[0].manifest.base,
+        Some(tick_a_manifest),
+        "tick_b must stream incrementally from tick_a without reading unheld base blocks"
+    );
+    assert_eq!(
+        inst.service.streamer().metrics().fallbacks_to_full,
+        fallbacks_before,
+        "target-only incremental send must not fall back to full"
+    );
+    assert_eq!(
+        inst.service.metrics().base_fallbacks_cleared,
+        base_clears_before,
+        "target-only incremental send must not clear base"
+    );
     let m_final_id = rep_b.published[0].manifest_id;
 
     let mut final_vol = MemIo::new(layout.total_blocks());

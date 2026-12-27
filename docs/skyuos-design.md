@@ -427,7 +427,8 @@ Defined in `crates/hv-abi` (`shared.rs`). `BootInfo::validate` requires `magic =
 | `128` | `init_cmdline_len` | `u32` | Valid bytes in `init_cmdline` (`0..=512`) |
 | `132` | `reserved0` | `u32` | Must be `0` |
 | `136` | `init_cmdline` | `[u8; 512]` | NUL-separated `argv` for `init` |
-| `648` | `reserved1` | `[u8; 3448]` | Must be `0` (pads page to 4,096 B) |
+| `648` | `lineage_id` | `[u8; 16]` | Snapshot lineage identifier (§6.3) |
+| `664` | `reserved1` | `[u8; 3432]` | Must be `0` (pads page to 4,096 B) |
 
 ## 6. SnapFS: Single-Device CoW Merkle Filesystem
 

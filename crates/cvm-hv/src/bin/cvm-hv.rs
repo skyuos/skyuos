@@ -563,6 +563,11 @@ mod boot {
                 .expect("install core 0 event IRQ stubs");
             let mut idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
             cvm_hv::p0_gate::arch::install_event_irq_gates(&mut idt);
+            idt.entries[usize::from(cvm_hv::partition_lifecycle::TLB_SHOOTDOWN_VECTOR)] =
+                cvm_hv::entry_area::IdtEntry::interrupt_gate(
+                    tlb_shootdown_isr as *const () as usize as u64,
+                    0,
+                );
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 0 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
@@ -667,7 +672,12 @@ mod boot {
                 .expect("install core 1 syscall trampoline");
             let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
                 .expect("install core 1 exception stubs");
-            let idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            let mut idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            idt.entries[usize::from(cvm_hv::partition_lifecycle::TLB_SHOOTDOWN_VECTOR)] =
+                cvm_hv::entry_area::IdtEntry::interrupt_gate(
+                    tlb_shootdown_isr as *const () as usize as u64,
+                    0,
+                );
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 1 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
@@ -974,8 +984,15 @@ mod boot {
         lapic.enable_svr(SVR_SPURIOUS_VECTOR);
         if ap_signal_online(core1_ref, hw_apic_id).is_err() {
             core1_ref.mark_failed();
+            cvm_hv::halt_loop();
         }
-        cvm_hv::halt_loop()
+        // Enable maskable interrupts so AP 1 services TLB_SHOOTDOWN_VECTOR IPIs.
+        // Safety: core 1 IDT is loaded with valid DPL=0 shootdown gate and LAPIC is enabled.
+        unsafe {
+            loop {
+                core::arch::asm!("sti; hlt", options(nomem, nostack));
+            }
+        }
     }
 
     fn init_core0_syscall() {
@@ -3251,6 +3268,7 @@ mod boot {
                     "{} (apic_id={ap1_apic_id}, bsp_apic_id={bsp_apic_id})\n",
                     cvm_hv::AP1_ONLINE_BANNER
                 ));
+                test_smp_partition_control_lifecycle(hv_cr3_0, entry_area_pdpt_hpa, &lapic);
             }
 
             cvm_hv::serial::write_str(cvm_hv::SMP_BANNER);
@@ -3268,6 +3286,780 @@ mod boot {
             }
             cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
         }
+    }
+
+    static CORE_TLB_MAILBOXES: [cvm_hv::partition_lifecycle::TlbShootdownMailbox; 2] = [
+        cvm_hv::partition_lifecycle::TlbShootdownMailbox::new(),
+        cvm_hv::partition_lifecycle::TlbShootdownMailbox::new(),
+    ];
+
+    core::arch::global_asm!(
+        r#"
+        .global tlb_shootdown_isr
+        tlb_shootdown_isr:
+            push rax
+            push rcx
+            push rdx
+            push rsi
+            push rdi
+            push r8
+            push r9
+            push r10
+            push r11
+            mov r11, rsp
+            and rsp, -16
+            push r11
+            sub rsp, 8
+            call {handler}
+            add rsp, 8
+            pop r11
+            mov rsp, r11
+            pop r11
+            pop r10
+            pop r9
+            pop r8
+            pop rdi
+            pop rsi
+            pop rdx
+            pop rcx
+            pop rax
+            iretq
+        "#,
+        handler = sym cvm_hv_tlb_shootdown_handler,
+    );
+
+    extern "C" {
+        fn tlb_shootdown_isr();
+    }
+
+    extern "C" fn cvm_hv_tlb_shootdown_handler() {
+        const META_CORE_ID_OFF: u64 = 24; // offset_of!(TrampolineMeta, core_id)
+                                          // Safety: called only from CPL0 interrupt gate with core ENTRY_AREA mapped.
+        let core_id = unsafe {
+            core::ptr::read_volatile((ENTRY_AREA_META_VA + META_CORE_ID_OFF) as *const u64)
+        } as usize;
+        if let Some(mb) = CORE_TLB_MAILBOXES.get(core_id) {
+            mb.handle_local_irq(|_pcid| {
+                // Reload CR3 to guarantee complete local TLB invalidation on QEMU TCG
+                // and CPUs without INVPCID enabled in CR4.PCIDE.
+                // Safety: running at CPL0 with active valid hypervisor CR3.
+                unsafe {
+                    let cr3 = gdt_idt::read_cr3();
+                    gdt_idt::write_cr3(cr3);
+                }
+            });
+        }
+        // Safety: LAPIC_DEFAULT_BASE is mapped RW- uncachable in core 0/1 hv_cr3.
+        unsafe {
+            let lapic = Lapic::from_mmio_base(LAPIC_DEFAULT_BASE);
+            lapic.send_eoi();
+        }
+    }
+
+    #[cfg(not(feature = "it02-first-boot"))]
+    fn test_smp_partition_control_lifecycle(
+        _hv_cr3_0: u64,
+        entry_area_pdpt_hpa: u64,
+        lapic: &Lapic,
+    ) {
+        use cvm_hv::address_space::{AddressSpaceSet, P0ProtLayout};
+        use cvm_hv::context_switch::{PartitionContext, XsaveConfig};
+        use cvm_hv::dma_notify::WorkerDoorbellTable;
+        use cvm_hv::events_timer::AtomicVcpuSharedState;
+        use cvm_hv::mmu_map::{InvpcidDescriptor, InvpcidKind, TlbInvalidator};
+        use cvm_hv::p0_gate::{
+            dispatch_p0_call, ActiveUserTracker, NoP0Extension, P0MemIo, SnapAckQueueTable,
+        };
+        use cvm_hv::page_table::{FrameId, PageTableMemory};
+        use cvm_hv::partition_lifecycle::{
+            BareMetalPartitionSlotMemory, LifecycleSlotState, NoBounceActivity,
+            PartitionLifecycleExtHandler, PartitionLifecycleTable, SlotLoadLayout,
+            SmpCoreTlbInvalidator, DEFAULT_TLB_SHOOTDOWN_MAX_SPINS,
+        };
+        use cvm_hv::partition_map::{
+            HpaRange, PartitionKind, PartitionSlice, PtFramePool, StaticPartitionMap,
+            AGENT_DMA_ARENA_SIZE, MAX_P0_WORKERS, MAX_PARTITIONS,
+        };
+        use cvm_hv::scheduler::CoreScheduler;
+        use cvm_hv::syscall::HypercallRegs;
+        use hv_abi::{
+            BootInfo, HvStatus, P0Call, PartitionLoadSpec, PartitionOp, PartitionState,
+            BOOT_INFO_MAGIC, BOOT_INFO_VERSION, PAGE_SIZE,
+        };
+
+        const LC_AGENT_RAM_LEN: usize = 24 * 1024 * 1024;
+        const LC_KERNEL_LEN: u64 = 4 * 1024 * 1024;
+        const LC_DMA_OFF: u64 = 4 * 1024 * 1024;
+        const LC_BOOT_INFO_GPA: u64 = 0x2000;
+        const LC_INITIAL_RSP: u64 = 0x8000;
+        const LC_PT_POOL_FRAMES: usize = 512;
+        const LC_PT_POOL_BYTES: usize = LC_PT_POOL_FRAMES * (PAGE_SIZE as usize);
+        const LC_P0_MEM_LEN: usize = 32 * 1024;
+        const LC_ELF_GPA: u64 = 0x2000;
+        const LC_P0_BOOT_INFO_GPA: u64 = 0x4000;
+        const LC_LOAD_SPEC_GPA: u64 = 0x5000;
+        const LC_CANARY: u8 = 0xA5;
+
+        #[repr(C, align(2097152))]
+        struct LcAligned2M<const N: usize>(UnsafeCell<[u8; N]>);
+        unsafe impl<const N: usize> Sync for LcAligned2M<N> {}
+
+        #[repr(C, align(4096))]
+        struct LcAligned4K<const N: usize>(UnsafeCell<[u8; N]>);
+        unsafe impl<const N: usize> Sync for LcAligned4K<N> {}
+
+        struct LcSlot<T>(UnsafeCell<T>);
+        unsafe impl<T> Sync for LcSlot<T> {}
+
+        static LC_AGENT_RAM: LcAligned2M<LC_AGENT_RAM_LEN> =
+            LcAligned2M(UnsafeCell::new([0u8; LC_AGENT_RAM_LEN]));
+        static LC_PT_POOL: LcAligned2M<LC_PT_POOL_BYTES> =
+            LcAligned2M(UnsafeCell::new([0u8; LC_PT_POOL_BYTES]));
+        static LC_P0_BUF: LcAligned2M<LC_P0_MEM_LEN> =
+            LcAligned2M(UnsafeCell::new([0u8; LC_P0_MEM_LEN]));
+        static LC_VCPU_BUF: LcAligned4K<4096> = LcAligned4K(UnsafeCell::new([0u8; 4096]));
+        static LC_ELF_BUF: LcAligned4K<0x1010> = LcAligned4K(UnsafeCell::new([0u8; 0x1010]));
+        static LC_ELF_SCRATCH: LcAligned4K<8192> = LcAligned4K(UnsafeCell::new([0u8; 8192]));
+        static LC_AGENT_SHARED: AtomicVcpuSharedState = AtomicVcpuSharedState::new();
+        static LC_DOORBELLS: WorkerDoorbellTable = WorkerDoorbellTable::new();
+        static LC_ACK_QUEUES: SnapAckQueueTable = SnapAckQueueTable::new();
+        static LC_ACTIVE_USERS: ActiveUserTracker = ActiveUserTracker::new();
+        static LC_ADDR_SPACES: LcSlot<AddressSpaceSet> =
+            LcSlot(UnsafeCell::new(AddressSpaceSet::new()));
+        static LC_SCHEDULER: LcSlot<CoreScheduler> = LcSlot(UnsafeCell::new(CoreScheduler::new(1)));
+        static LC_LIFECYCLE: LcSlot<PartitionLifecycleTable> =
+            LcSlot(UnsafeCell::new(PartitionLifecycleTable::new()));
+        static LC_MAP: LcSlot<StaticPartitionMap> = LcSlot(UnsafeCell::new(StaticPartitionMap {
+            hv_reserved: HpaRange::new(0, 0),
+            swiotlb: HpaRange::new(0, 0),
+            pt_pool: PtFramePool::new(HpaRange::new(0, 0)),
+            total_cores: 0,
+            p0_worker_count: 0,
+            p0_worker_cores: [0u16; MAX_P0_WORKERS],
+            partition_count: 0,
+            partitions: [None; MAX_PARTITIONS],
+        }));
+        static LC_CONTEXTS: LcSlot<core::mem::MaybeUninit<[PartitionContext; 2]>> =
+            LcSlot(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+        static LC_BOOT_INFO: LcSlot<BootInfo> = LcSlot(UnsafeCell::new(BootInfo::zeroed()));
+        static LC_PT_COUNTS: LcSlot<[u16; LC_PT_POOL_FRAMES]> =
+            LcSlot(UnsafeCell::new([0u16; LC_PT_POOL_FRAMES]));
+
+        struct LcPtMem<'a> {
+            base: u64,
+            next: usize,
+            total: usize,
+            counts: &'a mut [u16; LC_PT_POOL_FRAMES],
+        }
+        impl LcPtMem<'_> {
+            fn slot(&self, frame: FrameId) -> Option<usize> {
+                let off = frame.checked_sub(self.base)?;
+                if off % PAGE_SIZE != 0 {
+                    return None;
+                }
+                let idx = (off / PAGE_SIZE) as usize;
+                (idx < self.total).then_some(idx)
+            }
+        }
+        impl PageTableMemory for LcPtMem<'_> {
+            fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
+                if self.next >= self.total {
+                    return Err(HvStatus::Enomem);
+                }
+                let idx = self.next;
+                let hpa = self.base + (idx as u64) * PAGE_SIZE;
+                self.next += 1;
+                self.counts[idx] = 0;
+                // Safety: exclusive zero-init slice inside LC_PT_POOL.
+                unsafe {
+                    core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_SIZE as usize);
+                }
+                Ok(hpa)
+            }
+            fn free_frame(&mut self, _frame: FrameId) {}
+            fn read_entry(&self, table: FrameId, index: usize) -> u64 {
+                // Safety: valid aligned table frame.
+                unsafe { core::ptr::read_volatile((table as *const u64).add(index)) }
+            }
+            fn write_entry(&mut self, table: FrameId, index: usize, value: u64) {
+                // Safety: valid aligned table frame.
+                unsafe { core::ptr::write_volatile((table as *mut u64).add(index), value) }
+            }
+            fn live_count(&self, table: FrameId) -> u16 {
+                self.slot(table).map_or(0, |i| self.counts[i])
+            }
+            fn set_live_count(&mut self, table: FrameId, count: u16) {
+                if let Some(i) = self.slot(table) {
+                    self.counts[i] = count;
+                }
+            }
+        }
+
+        struct LcP0Mem {
+            base: *mut u8,
+            len: usize,
+        }
+        impl P0MemIo for LcP0Mem {
+            fn read_p0_bytes(&self, gpa: u64, dst: &mut [u8]) -> Result<(), HvStatus> {
+                let start = usize::try_from(gpa).map_err(|_| HvStatus::Einval)?;
+                let end = start.checked_add(dst.len()).ok_or(HvStatus::Einval)?;
+                if end > self.len {
+                    return Err(HvStatus::Einval);
+                }
+                // Safety: exclusive LC_P0_BUF bounds checked above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.base.add(start),
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                    );
+                }
+                Ok(())
+            }
+            fn write_p0_bytes(&mut self, gpa: u64, src: &[u8]) -> Result<(), HvStatus> {
+                let start = usize::try_from(gpa).map_err(|_| HvStatus::Einval)?;
+                let end = start.checked_add(src.len()).ok_or(HvStatus::Einval)?;
+                if end > self.len {
+                    return Err(HvStatus::Einval);
+                }
+                // Safety: exclusive LC_P0_BUF bounds checked above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(start), src.len());
+                }
+                Ok(())
+            }
+        }
+
+        struct LocalCr3Tlb;
+        impl TlbInvalidator for LocalCr3Tlb {
+            fn invpcid(&mut self, _kind: InvpcidKind, _desc: InvpcidDescriptor) {
+                // Safety: running at CPL0 on valid hv_cr3_0.
+                unsafe {
+                    let cr3 = gdt_idt::read_cr3();
+                    gdt_idt::write_cr3(cr3);
+                }
+            }
+        }
+
+        let agent_hpa = LC_AGENT_RAM.0.get() as u64;
+        let pt_pool_hpa = LC_PT_POOL.0.get() as u64;
+        let p0_buf_ptr = LC_P0_BUF.0.get() as *mut u8;
+        let vcpu_buf_ptr = LC_VCPU_BUF.0.get() as *mut u8;
+
+        // Build minimal valid static ET_EXEC ELF64 (1 PT_LOAD PF_R|PF_X at VA 0x1000).
+        const ELF_LEN: usize = 0x1010;
+        // Safety: exclusive single-core access on BSP.
+        let elf: &mut [u8; ELF_LEN] = unsafe { &mut *LC_ELF_BUF.0.get() };
+        elf.fill(0);
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+                                                          // PT_LOAD program header at offset 64:
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[72..80].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+        elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+        elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes()); // p_paddr
+        elf[96..104].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+        elf[104..112].copy_from_slice(&16u64.to_le_bytes()); // p_memsz
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        elf[0x1000] = 0xF4; // hlt
+
+        // Safety: exclusive single-core access on BSP.
+        let bi: &mut BootInfo = unsafe { &mut *LC_BOOT_INFO.0.get() };
+        *bi = BootInfo::zeroed();
+        bi.magic = BOOT_INFO_MAGIC;
+        bi.version = BOOT_INFO_VERSION;
+        bi.partition_id = 1;
+        bi.ram_len = LC_AGENT_RAM_LEN as u64;
+        bi.kernel_typed_base = 0;
+        bi.kernel_typed_len = LC_KERNEL_LEN;
+        bi.dma_arena_base = LC_DMA_OFF;
+        bi.dma_arena_len = AGENT_DMA_ARENA_SIZE;
+        bi.user_untyped_base = LC_DMA_OFF + AGENT_DMA_ARENA_SIZE;
+        bi.user_untyped_len = (LC_AGENT_RAM_LEN as u64) - bi.user_untyped_base;
+        bi.vcpu_shared_state_gpa = 0x4000;
+        bi.ipv4_addr = [10, 0, 2, 2];
+        bi.ipv4_prefix_len = 30;
+        bi.ipv4_gateway = [10, 0, 2, 1];
+        bi.ext_mtu = 1500;
+        bi.ext_mss = 1460;
+        bi.tsc_mult = 1_000_000;
+        bi.tsc_shift = 20;
+        bi.tsc_khz = 3_000_000;
+        let test_lineage = [0xC1u8; 16];
+        bi.lineage_id = test_lineage;
+        bi.validate().expect("lifecycle test BootInfo valid");
+
+        let spec = PartitionLoadSpec {
+            elf_gpa: LC_ELF_GPA,
+            elf_len: ELF_LEN as u64,
+            boot_info_gpa: LC_P0_BOOT_INFO_GPA,
+            ram_len: LC_AGENT_RAM_LEN as u64,
+        };
+        let spec_raw = cvm_hv::partition_lifecycle::encode_load_spec_le(&spec);
+
+        let mut p0_mem = LcP0Mem {
+            base: p0_buf_ptr,
+            len: LC_P0_MEM_LEN,
+        };
+        p0_mem.write_p0_bytes(LC_ELF_GPA, elf).unwrap();
+        // Safety: `BootInfo` is `#[repr(C)]` exact 4096-byte page matching `encode_boot_info_page`.
+        let bi_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(
+                bi as *const BootInfo as *const u8,
+                core::mem::size_of::<BootInfo>(),
+            )
+        };
+        p0_mem
+            .write_p0_bytes(LC_P0_BOOT_INFO_GPA, bi_bytes)
+            .unwrap();
+        p0_mem.write_p0_bytes(LC_LOAD_SPEC_GPA, &spec_raw).unwrap();
+
+        // Safety: exclusive single-core access on BSP.
+        let map: &mut StaticPartitionMap = unsafe { &mut *LC_MAP.0.get() };
+        map.hv_reserved = HpaRange::new(0x0020_0000, 0x0020_0000);
+        map.swiotlb = HpaRange::new(0x0040_0000, 0x0020_0000);
+        map.pt_pool = PtFramePool::new(HpaRange::new(pt_pool_hpa, LC_PT_POOL_BYTES as u64));
+        map.total_cores = 2;
+        map.p0_worker_count = 1;
+        map.p0_worker_cores = [0u16; MAX_P0_WORKERS];
+        map.partition_count = 2;
+        map.partitions = [None; MAX_PARTITIONS];
+        map.partitions[0] = Some(PartitionSlice {
+            partition_id: 0,
+            kind: PartitionKind::Partition0,
+            hpa: HpaRange::new(p0_buf_ptr as u64, 2 * 1024 * 1024),
+            dma_offset: 0,
+            kernel_typed_len: 0,
+            core_id: 0,
+            p0_worker_id: 0,
+            pt_quota_frames: 64,
+        });
+        map.partitions[1] = Some(PartitionSlice {
+            partition_id: 1,
+            kind: PartitionKind::Agent,
+            hpa: HpaRange::new(agent_hpa, LC_AGENT_RAM_LEN as u64),
+            dma_offset: LC_DMA_OFF,
+            kernel_typed_len: LC_KERNEL_LEN,
+            core_id: 1, // Pinned to AP 1 for real remote-core shootdown IPI!
+            p0_worker_id: 0,
+            pt_quota_frames: 256,
+        });
+        map.validate().expect("lifecycle test map valid");
+        let map: &StaticPartitionMap = map;
+
+        // Write canary bytes into RAM, DMA arena, and vcpu_state.
+        // Safety: exclusive LC_AGENT_RAM and LC_VCPU_BUF.
+        unsafe {
+            core::ptr::write_bytes(agent_hpa as *mut u8, LC_CANARY, LC_AGENT_RAM_LEN);
+            core::ptr::write_bytes(vcpu_buf_ptr, LC_CANARY, 64);
+        }
+
+        // Safety: exclusive single-core access on BSP.
+        let pt_counts = unsafe { &mut *LC_PT_COUNTS.0.get() };
+        pt_counts.fill(0);
+        let mut pt_mem = LcPtMem {
+            base: pt_pool_hpa,
+            next: 0,
+            total: LC_PT_POOL_FRAMES,
+            counts: pt_counts,
+        };
+        let address_spaces = unsafe { &mut *LC_ADDR_SPACES.0.get() };
+        let xsave_cfg = XsaveConfig::sse_default();
+        let scheduler = unsafe { &mut *LC_SCHEDULER.0.get() };
+        scheduler.register_halted(1).unwrap();
+        let contexts = unsafe {
+            let slot = &mut *LC_CONTEXTS.0.get();
+            let ptr = slot.as_mut_ptr() as *mut PartitionContext;
+            ptr.write(PartitionContext::new_clean(&xsave_cfg).unwrap());
+            ptr.add(1)
+                .write(PartitionContext::new_clean(&xsave_cfg).unwrap());
+            slot.assume_init_mut()
+        };
+        let mut vcpu_slots: [Option<(*mut u8, usize)>; 2] = [None, Some((vcpu_buf_ptr, 64))];
+        // Safety: exclusively owned static test buffers matching `map`.
+        let mut slot_mem = unsafe { BareMetalPartitionSlotMemory::new(map, &mut vcpu_slots) };
+        let table = unsafe { &mut *LC_LIFECYCLE.0.get() };
+        table
+            .configure_slot(
+                map,
+                1,
+                SlotLoadLayout {
+                    guest_boot_info_gpa: LC_BOOT_INFO_GPA,
+                    initial_rsp: LC_INITIAL_RSP,
+                    entry_area_pdpt_hpa,
+                },
+                LifecycleSlotState::ReadyToLoad,
+            )
+            .unwrap();
+
+        let core0_ref: &PerCoreState = unsafe { &*PER_CORE_STATES.0[0].get() };
+        let core1_ref: &PerCoreState = unsafe { &*PER_CORE_STATES.0[1].get() };
+        let core_refs: [Option<&PerCoreState>; 2] = [Some(core0_ref), Some(core1_ref)];
+        let mailboxes: [Option<&cvm_hv::partition_lifecycle::TlbShootdownMailbox>; 2] =
+            [Some(&CORE_TLB_MAILBOXES[0]), Some(&CORE_TLB_MAILBOXES[1])];
+        let mut local_tlb = LocalCr3Tlb;
+        let mut tlb = SmpCoreTlbInvalidator::new(
+            0,
+            lapic,
+            &core_refs,
+            &mailboxes,
+            &mut local_tlb,
+            DEFAULT_TLB_SHOOTDOWN_MAX_SPINS,
+        );
+        let agent_shared: [Option<&AtomicVcpuSharedState>; 2] = [None, Some(&LC_AGENT_SHARED)];
+        let bounce = NoBounceActivity;
+        let mut ipi = NoopEventIpi;
+        let mut ipi_gate = NoopEventIpi;
+        let mut p0_mem_gate = LcP0Mem {
+            base: p0_buf_ptr,
+            len: LC_P0_MEM_LEN,
+        };
+        let elf_scratch: &mut [u8; 8192] = unsafe { &mut *LC_ELF_SCRATCH.0.get() };
+        let mut inner = NoP0Extension;
+        let p0_prot = P0ProtLayout {
+            typed_len: 2 * 1024 * 1024,
+            text_end: 0x1000,
+            rodata_end: 0x2000,
+        };
+        let handled_before = CORE_TLB_MAILBOXES[1].handled_count();
+
+        let mut invoke = |caller_pid: u16, call: P0Call| {
+            let mut ext = PartitionLifecycleExtHandler {
+                table,
+                map,
+                p0_prot,
+                caller_core_id: 0,
+                address_spaces,
+                pt_mem: &mut pt_mem,
+                tlb: &mut tlb,
+                slot_mem: &mut slot_mem,
+                p0_mem: &mut p0_mem,
+                agent_shared: &agent_shared,
+                contexts,
+                scheduler,
+                active_users: &LC_ACTIVE_USERS,
+                doorbells: &LC_DOORBELLS,
+                ack_queues: &LC_ACK_QUEUES,
+                bounce_quiesce: &bounce,
+                event_ipi: &mut ipi,
+                xsave_config: &xsave_cfg,
+                elf_scratch,
+                inner: &mut inner,
+            };
+            let raw = call.to_raw_regs();
+            let regs = HypercallRegs {
+                rax: raw[0],
+                rdi: raw[1],
+                rsi: raw[2],
+                rdx: raw[3],
+                r10: raw[4],
+                ..HypercallRegs::default()
+            };
+            dispatch_p0_call(
+                map,
+                caller_pid,
+                0,
+                1,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &LC_ACTIVE_USERS,
+                &LC_ACK_QUEUES,
+                &mut p0_mem_gate,
+                &mut ipi_gate,
+                &mut ext,
+            )
+        };
+
+        // 1. Agent caller MUST be rejected with Eperm.
+        let denied = invoke(
+            1,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::QueryState,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(denied.rax, HvStatus::Eperm.as_u64());
+
+        // 2. LoadElf -> Ready (preserving BootInfo + non-zero lineage_id).
+        let ld0 = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::LoadElf,
+                arg_gpa: LC_LOAD_SPEC_GPA,
+            },
+        );
+        assert_eq!(ld0.rax, HvStatus::Ok.as_u64());
+
+        // 3. Start -> Running.
+        let st0 = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::Start,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(st0.rax, HvStatus::Ok.as_u64());
+
+        // Write canary bytes into RAM, DMA arena, and vcpu_state while Running.
+        // Safety: exclusive LC_AGENT_RAM and LC_VCPU_BUF.
+        unsafe {
+            core::ptr::write_bytes(agent_hpa as *mut u8, LC_CANARY, LC_AGENT_RAM_LEN);
+            core::ptr::write_bytes(vcpu_buf_ptr, LC_CANARY, 64);
+        }
+
+        // 4. QueryState -> Running.
+        let q1 = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::QueryState,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(q1.rax, HvStatus::Ok.as_u64());
+        assert_eq!(q1.rdx, PartitionState::Running.as_u32() as u64);
+
+        // 5. Stop -> first returns EBUSY (agent 1 is current on core 1), then core 1
+        //    parks it via scheduler.mark_halted(1), and retry Stop succeeds -> Stopped.
+        let st_busy = {
+            let mut ext = PartitionLifecycleExtHandler {
+                table,
+                map,
+                p0_prot,
+                caller_core_id: 0,
+                address_spaces,
+                pt_mem: &mut pt_mem,
+                tlb: &mut tlb,
+                slot_mem: &mut slot_mem,
+                p0_mem: &mut p0_mem,
+                agent_shared: &agent_shared,
+                contexts,
+                scheduler,
+                active_users: &LC_ACTIVE_USERS,
+                doorbells: &LC_DOORBELLS,
+                ack_queues: &LC_ACK_QUEUES,
+                bounce_quiesce: &bounce,
+                event_ipi: &mut ipi,
+                xsave_config: &xsave_cfg,
+                elf_scratch,
+                inner: &mut inner,
+            };
+            let raw = (P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::Stop,
+                arg_gpa: 0,
+            })
+            .to_raw_regs();
+            let regs = HypercallRegs {
+                rax: raw[0],
+                rdi: raw[1],
+                rsi: raw[2],
+                rdx: raw[3],
+                r10: raw[4],
+                ..HypercallRegs::default()
+            };
+            dispatch_p0_call(
+                map,
+                0,
+                0,
+                1,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &LC_ACTIVE_USERS,
+                &LC_ACK_QUEUES,
+                &mut p0_mem_gate,
+                &mut ipi_gate,
+                &mut ext,
+            )
+        };
+        assert_eq!(st_busy.rax, HvStatus::Ebusy.as_u64());
+        let _ = scheduler.mark_halted(1).unwrap();
+
+        let mut invoke = |caller_pid: u16, call: P0Call| {
+            let mut ext = PartitionLifecycleExtHandler {
+                table,
+                map,
+                p0_prot,
+                caller_core_id: 0,
+                address_spaces,
+                pt_mem: &mut pt_mem,
+                tlb: &mut tlb,
+                slot_mem: &mut slot_mem,
+                p0_mem: &mut p0_mem,
+                agent_shared: &agent_shared,
+                contexts,
+                scheduler,
+                active_users: &LC_ACTIVE_USERS,
+                doorbells: &LC_DOORBELLS,
+                ack_queues: &LC_ACK_QUEUES,
+                bounce_quiesce: &bounce,
+                event_ipi: &mut ipi,
+                xsave_config: &xsave_cfg,
+                elf_scratch,
+                inner: &mut inner,
+            };
+            let raw = call.to_raw_regs();
+            let regs = HypercallRegs {
+                rax: raw[0],
+                rdi: raw[1],
+                rsi: raw[2],
+                rdx: raw[3],
+                r10: raw[4],
+                ..HypercallRegs::default()
+            };
+            dispatch_p0_call(
+                map,
+                caller_pid,
+                0,
+                1,
+                0,
+                &regs,
+                &agent_shared,
+                None,
+                &LC_ACTIVE_USERS,
+                &LC_ACK_QUEUES,
+                &mut p0_mem_gate,
+                &mut ipi_gate,
+                &mut ext,
+            )
+        };
+
+        let st = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::Stop,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(st.rax, HvStatus::Ok.as_u64());
+        assert_eq!(
+            invoke(
+                0,
+                P0Call::PartitionControl {
+                    target_partition: 1,
+                    op: PartitionOp::QueryState,
+                    arg_gpa: 0,
+                },
+            )
+            .rdx,
+            PartitionState::Stopped.as_u32() as u64
+        );
+
+        // 6. Scrub -> live remote-core TLB shootdown IPI to AP 1 + volatile-zero all canaries!
+        let sc = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::Scrub,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(sc.rax, HvStatus::Ok.as_u64());
+        assert!(
+            CORE_TLB_MAILBOXES[1].handled_count() > handled_before,
+            "AP 1 must have handled remote TLB shootdown IPI"
+        );
+        // Safety: inspect exclusively owned static buffers.
+        unsafe {
+            let ram = core::slice::from_raw_parts(agent_hpa as *const u8, LC_AGENT_RAM_LEN);
+            assert!(ram.iter().all(|&b| b == 0), "agent RAM/DMA must be zeroed");
+            let vcpu = core::slice::from_raw_parts(vcpu_buf_ptr as *const u8, 64);
+            assert!(vcpu.iter().all(|&b| b == 0), "vcpu_state must be zeroed");
+        }
+        assert_eq!(
+            invoke(
+                0,
+                P0Call::PartitionControl {
+                    target_partition: 1,
+                    op: PartitionOp::QueryState,
+                    arg_gpa: 0,
+                },
+            )
+            .rdx,
+            PartitionState::Empty.as_u32() as u64
+        );
+
+        // 5. LoadElf -> Ready (preserving BootInfo + non-zero lineage_id).
+        let ld = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::LoadElf,
+                arg_gpa: LC_LOAD_SPEC_GPA,
+            },
+        );
+        assert_eq!(ld.rax, HvStatus::Ok.as_u64());
+        // Safety: inspect exclusively owned agent RAM BootInfo page.
+        unsafe {
+            let page = core::slice::from_raw_parts(
+                (agent_hpa + LC_BOOT_INFO_GPA) as *const u8,
+                core::mem::size_of::<BootInfo>(),
+            );
+            let mut arr = [0u8; 4096];
+            arr.copy_from_slice(page);
+            let decoded =
+                cvm_hv::elf_loader::decode_boot_info_page(&arr).expect("loaded BootInfo decodes");
+            assert_eq!(decoded.lineage_id, test_lineage);
+        }
+        assert_eq!(
+            invoke(
+                0,
+                P0Call::PartitionControl {
+                    target_partition: 1,
+                    op: PartitionOp::QueryState,
+                    arg_gpa: 0,
+                },
+            )
+            .rdx,
+            PartitionState::Ready.as_u32() as u64
+        );
+
+        // 6. Start -> Running.
+        let sr = invoke(
+            0,
+            P0Call::PartitionControl {
+                target_partition: 1,
+                op: PartitionOp::Start,
+                arg_gpa: 0,
+            },
+        );
+        assert_eq!(sr.rax, HvStatus::Ok.as_u64());
+        assert_eq!(
+            invoke(
+                0,
+                P0Call::PartitionControl {
+                    target_partition: 1,
+                    op: PartitionOp::QueryState,
+                    arg_gpa: 0,
+                },
+            )
+            .rdx,
+            PartitionState::Running.as_u32() as u64
+        );
+
+        cvm_hv::serial::write_fmt(format_args!(
+            "cvm-hv: partition lifecycle ok (ap1_shootdowns={})\n",
+            CORE_TLB_MAILBOXES[1].handled_count() - handled_before
+        ));
     }
 
     #[panic_handler]

@@ -23,7 +23,7 @@
 //! - **Lossless publish & pin queueing:** Deferred releases, latched doorbells,
 //!   retryable `ObjectStore` uploads (with exponential backoff, max retry cap,
 //!   terminal error classification, and per-tick publish fairness cap), and
-//!   failed `PinBatcher::enqueue` calls (`QueueFull`, `AgentQueueFull`, etc.)
+//!   failed `PinBatcher::enqueue` calls (`QueueFull`, `AgentQueueFull`)
 //!   retain exact sealed/published state without dropping checkpoints,
 //!   re-encrypting, or reusing `seq` numbers.
 //! - **Automatic recovery & fencing:** Incremental send failures reading an
@@ -947,7 +947,7 @@ impl CheckpointService {
                 .map(|(&id, _)| id)
                 .collect();
             for agent_id in agent_ids {
-                self.reset_agent_base_and_pending(agent_id);
+                self.reset_agent_base_and_pending(agent_id, true);
             }
         }
 
@@ -968,8 +968,9 @@ impl CheckpointService {
     /// Destroys and zeroizes the DEK for `tenant_id` in the shared `crypto`
     /// table, permanently retires its `key_id` in memory, clears affected
     /// agents' bases in both `CheckpointStreamer` and `PinBatcher`, and drops
-    /// any `pending_publish` / `pending_enqueue` so destroyed tenants never
-    /// upload or pin stale checkpoints.
+    /// any `pending_publish` / `pending_enqueue` plus all pending or
+    /// already-submitted pins so destroyed tenants never upload or pin stale
+    /// checkpoints.
     pub fn remove_tenant_dek(
         &mut self,
         crypto: &mut VolumeCrypto<TenantDekTable>,
@@ -982,7 +983,7 @@ impl CheckpointService {
             .map(|(&id, _)| id)
             .collect();
         for agent_id in affected {
-            self.reset_agent_base_and_pending(agent_id);
+            self.reset_agent_base_and_pending(agent_id, false);
         }
         crypto.key_table_mut().remove_tenant_dek(tenant_id)
     }
@@ -1021,7 +1022,7 @@ impl CheckpointService {
         self.metrics.base_fallbacks_cleared = self.metrics.base_fallbacks_cleared.saturating_add(1);
     }
 
-    fn reset_agent_base_and_pending(&mut self, agent_id: AgentId) {
+    fn reset_agent_base_and_pending(&mut self, agent_id: AgentId, keep_ambiguous: bool) {
         let lineage_id = if let Some(state) = self.agents.get_mut(&agent_id) {
             state.pending_publish = None;
             state.pending_enqueue = None;
@@ -1030,7 +1031,11 @@ impl CheckpointService {
             return;
         };
         let _ = self.streamer.clear_base_on_rollback(agent_id);
-        let _ = self.pin_batcher.clear_base_keeping_ambiguous(agent_id);
+        if keep_ambiguous {
+            let _ = self.pin_batcher.clear_base_keeping_ambiguous(agent_id);
+        } else {
+            let _ = self.pin_batcher.clear_base_on_rollback(agent_id);
+        }
         self.metrics.base_fallbacks_cleared = self.metrics.base_fallbacks_cleared.saturating_add(1);
         if let Some(state) = self.agents.get_mut(&agent_id) {
             state.last_enqueued_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
@@ -1600,7 +1605,14 @@ impl CheckpointService {
         }
 
         // 5. Batched coordinator pinning + base sync + publisher pruning.
-        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut report);
+        self.run_pin_phase(
+            ctx,
+            coordinator,
+            coord_session,
+            Some(store),
+            now_ms,
+            &mut report,
+        );
         Ok(report)
     }
 
@@ -1730,7 +1742,14 @@ impl CheckpointService {
         }
 
         // 5. Batched coordinator pinning + base sync + publisher pruning.
-        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut report);
+        self.run_pin_phase(
+            ctx,
+            coordinator,
+            coord_session,
+            Some(store),
+            now_ms,
+            &mut report,
+        );
         Ok(report)
     }
 
@@ -1870,6 +1889,7 @@ impl CheckpointService {
         ctx: &mut WorkerContext,
         coordinator: &mut dyn Coordinator,
         coord_session: &CoordinatorSession,
+        store: Option<&mut dyn ObjectStore>,
         now_ms: u64,
         report: &mut CheckpointTickReport,
     ) {
@@ -1899,9 +1919,15 @@ impl CheckpointService {
             self.metrics.pins_retried = self.metrics.pins_retried.saturating_add(1);
             report.retried_pins.push(retried.clone());
         }
+        let mut head_mismatch_agents: Vec<AgentId> = Vec::new();
         for failed in &pin_report.failed {
             self.metrics.pins_failed = self.metrics.pins_failed.saturating_add(1);
             let agent_id = failed.identity.agent_id;
+            if matches!(failed.reason, PinTerminalReason::HeadMismatch { .. })
+                && !head_mismatch_agents.contains(&agent_id)
+            {
+                head_mismatch_agents.push(agent_id);
+            }
             let should_fence = match failed.reason {
                 PinTerminalReason::FencedEpoch { current_epoch } => self
                     .agents
@@ -1930,6 +1956,20 @@ impl CheckpointService {
                     .last_known_seq_for_lineage(state.lineage_id);
             }
             report.failed_pins.push(failed.clone());
+        }
+        if let Some(store) = store {
+            for agent_id in head_mismatch_agents {
+                // Only auto-reconcile unfenced agents to avoid masking epoch fences.
+                let is_fenced = self.agents.get(&agent_id).is_some_and(|s| s.fenced);
+                if is_fenced {
+                    continue;
+                }
+                self.clear_stale_incremental_base(agent_id);
+                if let Err(err) = self.reconcile_lineage(agent_id, coordinator, store) {
+                    self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                    report.agent_errors.push((agent_id, err));
+                }
+            }
         }
         report.pin_report = Some(pin_report);
 
@@ -2641,7 +2681,8 @@ impl CheckpointService {
 
     /// Streams, releases hold, publishes, and enqueues pinning for a single
     /// validated `SnapAck` using a separately borrowed `arena` view and
-    /// `injector`. Preserves `pending_enqueue` on any `PinBatcher::enqueue` error.
+    /// `injector`. Preserves `pending_enqueue` only on transient
+    /// `PinBatcherError::QueueFull` / `PinBatcherError::AgentQueueFull`.
     #[allow(clippy::too_many_arguments)]
     pub fn process_ack_with_arena<R, E, I>(
         &mut self,
@@ -2679,6 +2720,15 @@ impl CheckpointService {
             }
             Err((None, _)) => return Ok(None),
         };
+
+        // If an earlier unconfirmed manifest is still queued in `PinBatcher`,
+        // `streamer`'s confirmed base lags behind `cas_expected_head`. Clear
+        // only the local base (keeping `base_gen` so queued pins confirm) so
+        // this checkpoint sends `Full` (`base: None`) instead of producing a
+        // `ChainMismatch` fork off the older confirmed base.
+        if self.pin_batcher.pending_for_agent(agent_id) > 0 {
+            let _ = self.streamer.clear_base_keep_gen(agent_id);
+        }
 
         let was_incremental = ack
             .root_bp()
@@ -2768,7 +2818,7 @@ impl CheckpointService {
             tick_ms: now_ms,
             ..CheckpointTickReport::default()
         };
-        self.run_pin_phase(ctx, coordinator, coord_session, now_ms, &mut dummy);
+        self.run_pin_phase(ctx, coordinator, coord_session, None, now_ms, &mut dummy);
         Ok(dummy.pin_report.expect("pin phase always populates report"))
     }
 
