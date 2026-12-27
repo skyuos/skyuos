@@ -1183,6 +1183,17 @@ impl CheckpointService {
                 err,
             })
         })?;
+        // Verify content-addressed ManifestId before decoding or consuming seq
+        // (mirrors restore.rs; do NOT require manifest.lineage_id == child because
+        // a fork may legitimately reference the parent's manifest).
+        let actual_id = ManifestId::from_bytes(*blake3::hash(&bytes).as_bytes());
+        if !ct_eq(actual_id.as_bytes(), head.as_bytes()) {
+            return Err(CheckpointServiceError::Publisher(
+                PublisherError::LocalDigestMismatch {
+                    phase: crate::publisher::PublishPhase::Manifest,
+                },
+            ));
+        }
         let manifest = ckpt_types::CheckpointManifest::decode(&bytes)
             .map_err(|err| CheckpointServiceError::Publisher(PublisherError::Manifest(err)))?;
         let seq = manifest.seq;

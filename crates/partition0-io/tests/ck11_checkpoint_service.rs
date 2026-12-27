@@ -3913,7 +3913,7 @@ fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
     let mut step = new_step(parent_lin, fs.pool().curr_txg());
     let arena = frame.clone_agent_arena(1).unwrap();
     let mut tail = 0u32;
-    let mut last_head = None;
+    let mut heads = Vec::new();
     for i in 0..3u32 {
         write_file(&mut fs, b"f", format!("v{i}").as_bytes(), 10 + i as u64);
         let CheckpointAck::Committed { ack, .. } = fs
@@ -3938,12 +3938,13 @@ fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
             )
             .unwrap();
         assert!(rep.agent_errors.is_empty());
-        last_head = Some(rep.published[0].manifest_id);
+        heads.push(rep.published[0].manifest_id);
         for r in drain_p2g_releases(&arena, &mut tail) {
             step.apply_snap_release(r, fs.pool_mut()).unwrap();
         }
     }
-    let m2 = last_head.unwrap();
+    let m0 = heads[0];
+    let m2 = heads[2];
 
     // Fork parent at m2 (seq = 2) -> child has pinned_history.len() == 1!
     coordinator
@@ -3958,7 +3959,7 @@ fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
         1
     );
 
-    // Register a fresh service on child_lin and reconcile: MUST return seq = 2 (NOT 0)!
+    // Register a fresh service on child_lin with a prior seeded head (prior, 7).
     let mut child_service = CheckpointService::from_identity(
         CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
         &identity,
@@ -3981,6 +3982,40 @@ fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
             .unwrap(),
         )
         .unwrap();
+    let prior_head = ManifestId::from_bytes([0x55u8; 32]);
+    child_service.seed_lineage_head(child_lin, prior_head, 7);
+
+    // Serve a different VALID manifest (m0) under m2's key: MUST fail with
+    // LocalDigestMismatch and leave prior batcher head & agent seq untouched!
+    let m0_key = partition0_io::manifest_object_key("tenants/a/manifests", &m0).unwrap();
+    let m2_key = partition0_io::manifest_object_key("tenants/a/manifests", &m2).unwrap();
+    let m0_bytes = store.get_object(&m0_key).unwrap();
+    let m2_bytes = store.get_object(&m2_key).unwrap();
+    store.delete_object(&m2_key).unwrap();
+    store.put_object(&m2_key, &m0_bytes).unwrap();
+    let err = child_service
+        .reconcile_lineage(AgentId(1), &mut coordinator, &mut store)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CheckpointServiceError::Publisher(PublisherError::LocalDigestMismatch {
+            phase: partition0_io::PublishPhase::Manifest
+        })
+    ));
+    assert_eq!(
+        child_service.pin_batcher().lineage_head(child_lin),
+        Some((prior_head, 7))
+    );
+    assert_eq!(
+        child_service
+            .pin_batcher()
+            .last_known_seq_for_lineage(child_lin),
+        Some(7)
+    );
+
+    // Restore the real m2 bytes: reconcile MUST now succeed with exact (m2, 2)!
+    store.delete_object(&m2_key).unwrap();
+    store.put_object(&m2_key, &m2_bytes).unwrap();
     let reconciled = child_service
         .reconcile_lineage(AgentId(1), &mut coordinator, &mut store)
         .unwrap();
