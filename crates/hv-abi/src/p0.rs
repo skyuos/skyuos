@@ -21,6 +21,7 @@
 //! must never enable `test-console`, because the host is untrusted (§8).
 
 use crate::hypercall::{HvStatus, PAGE_SIZE, USER_VA_LIMIT};
+use crate::shared::MIN_EXT_MTU;
 
 /// Base call number for the privileged Partition 0 interface.
 ///
@@ -866,6 +867,24 @@ pub struct P0BootInfo {
     pub blk_volume_id: u64,
     /// Test-only fixed DEK for `IT02`/`IT03`/`IT05`/`IT06` (`[0; 32]` in production/TEE).
     pub fixture_dek: [u8; 32],
+    /// Upstream `virtio-net` device selector in `BounceIoService` (`1` when enabled, `0` otherwise).
+    pub net_device_id: u16,
+    /// `0` = upstream networking disabled, `1` = enabled.
+    pub net_enabled: u8,
+    /// IPv4 prefix length for [`Self::net_ipv4`] (e.g., `24`).
+    pub net_prefix_len: u8,
+    /// External path MTU in bytes (e.g., `1500`; must be `>= MIN_EXT_MTU` when enabled).
+    pub net_ext_mtu: u16,
+    /// Upstream `virtio-net-pci` MAC address read from `device_cfg[0..6]`.
+    pub net_mac: [u8; 6],
+    /// Partition 0 external IPv4 address for NAPT (e.g., `[192, 168, 76, 15]`).
+    pub net_ipv4: [u8; 4],
+    /// Upstream gateway IPv4 address (e.g., `[192, 168, 76, 2]`).
+    pub net_gateway_ipv4: [u8; 4],
+    /// Explicit alignment padding; must be `0`.
+    pub net_reserved: u32,
+    /// Negotiated upstream `virtio-net` features from `BounceIoService`.
+    pub net_features: u64,
 }
 
 impl P0BootInfo {
@@ -884,10 +903,20 @@ impl P0BootInfo {
             blk_capacity_sectors: 0,
             blk_volume_id: 0,
             fixture_dek: [0; 32],
+            net_device_id: 0,
+            net_enabled: 0,
+            net_prefix_len: 0,
+            net_ext_mtu: 0,
+            net_mac: [0; 6],
+            net_ipv4: [0; 4],
+            net_gateway_ipv4: [0; 4],
+            net_reserved: 0,
+            net_features: 0,
         }
     }
 
-    /// Validates magic, version, and required nonzero geometry fields.
+    /// Validates magic, version, required nonzero geometry fields, and optional
+    /// upstream `virtio-net` configuration when `net_enabled != 0`.
     pub fn validate(&self) -> Result<(), HvStatus> {
         if self.magic != P0_BOOT_INFO_MAGIC || self.version != P0_BOOT_INFO_VERSION {
             return Err(HvStatus::Einval);
@@ -903,6 +932,18 @@ impl P0BootInfo {
             || self.agent1_arena_len == 0
             || self.blk_capacity_sectors == 0
             || self.blk_volume_id == 0
+        {
+            return Err(HvStatus::Einval);
+        }
+        if self.net_reserved != 0 || self.net_enabled > 1 {
+            return Err(HvStatus::Einval);
+        }
+        if self.net_enabled != 0
+            && (self.net_ext_mtu < MIN_EXT_MTU
+                || self.net_prefix_len == 0
+                || self.net_prefix_len > 32
+                || self.net_ipv4 == [0; 4]
+                || self.net_gateway_ipv4 == [0; 4])
         {
             return Err(HvStatus::Einval);
         }
@@ -1469,7 +1510,7 @@ mod tests {
 
     #[test]
     fn p0_boot_info_layout_and_validation() {
-        assert_eq!(size_of::<P0BootInfo>(), 104);
+        assert_eq!(size_of::<P0BootInfo>(), 136);
         assert_eq!(align_of::<P0BootInfo>(), 8);
         assert_eq!(offset_of!(P0BootInfo, magic), 0);
         assert_eq!(offset_of!(P0BootInfo, version), 8);
@@ -1483,6 +1524,15 @@ mod tests {
         assert_eq!(offset_of!(P0BootInfo, blk_capacity_sectors), 56);
         assert_eq!(offset_of!(P0BootInfo, blk_volume_id), 64);
         assert_eq!(offset_of!(P0BootInfo, fixture_dek), 72);
+        assert_eq!(offset_of!(P0BootInfo, net_device_id), 104);
+        assert_eq!(offset_of!(P0BootInfo, net_enabled), 106);
+        assert_eq!(offset_of!(P0BootInfo, net_prefix_len), 107);
+        assert_eq!(offset_of!(P0BootInfo, net_ext_mtu), 108);
+        assert_eq!(offset_of!(P0BootInfo, net_mac), 110);
+        assert_eq!(offset_of!(P0BootInfo, net_ipv4), 116);
+        assert_eq!(offset_of!(P0BootInfo, net_gateway_ipv4), 120);
+        assert_eq!(offset_of!(P0BootInfo, net_reserved), 124);
+        assert_eq!(offset_of!(P0BootInfo, net_features), 128);
 
         let valid = P0BootInfo {
             magic: P0_BOOT_INFO_MAGIC,
@@ -1497,6 +1547,15 @@ mod tests {
             blk_capacity_sectors: 32768,
             blk_volume_id: 1,
             fixture_dek: [0; 32],
+            net_device_id: 0,
+            net_enabled: 0,
+            net_prefix_len: 0,
+            net_ext_mtu: 0,
+            net_mac: [0; 6],
+            net_ipv4: [0; 4],
+            net_gateway_ipv4: [0; 4],
+            net_reserved: 0,
+            net_features: 0,
         };
         assert_eq!(valid.validate(), Ok(()));
 
@@ -1511,5 +1570,42 @@ mod tests {
         let mut zero_vol = valid;
         zero_vol.blk_volume_id = 0;
         assert_eq!(zero_vol.validate(), Err(HvStatus::Einval));
+
+        let mut bad_res = valid;
+        bad_res.net_reserved = 1;
+        assert_eq!(bad_res.validate(), Err(HvStatus::Einval));
+        let mut bad_en = valid;
+        bad_en.net_enabled = 2;
+        assert_eq!(bad_en.validate(), Err(HvStatus::Einval));
+
+        let net_ok = P0BootInfo {
+            net_device_id: 1,
+            net_enabled: 1,
+            net_prefix_len: 24,
+            net_ext_mtu: 1500,
+            net_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            net_ipv4: [192, 168, 76, 15],
+            net_gateway_ipv4: [192, 168, 76, 2],
+            net_reserved: 0,
+            net_features: 1 << 32,
+            ..valid
+        };
+        assert_eq!(net_ok.validate(), Ok(()));
+
+        let mut bad_mtu = net_ok;
+        bad_mtu.net_ext_mtu = MIN_EXT_MTU - 1;
+        assert_eq!(bad_mtu.validate(), Err(HvStatus::Einval));
+        let mut bad_prefix0 = net_ok;
+        bad_prefix0.net_prefix_len = 0;
+        assert_eq!(bad_prefix0.validate(), Err(HvStatus::Einval));
+        let mut bad_prefix33 = net_ok;
+        bad_prefix33.net_prefix_len = 33;
+        assert_eq!(bad_prefix33.validate(), Err(HvStatus::Einval));
+        let mut bad_ip = net_ok;
+        bad_ip.net_ipv4 = [0; 4];
+        assert_eq!(bad_ip.validate(), Err(HvStatus::Einval));
+        let mut bad_gw = net_ok;
+        bad_gw.net_gateway_ipv4 = [0; 4];
+        assert_eq!(bad_gw.validate(), Err(HvStatus::Einval));
     }
 }

@@ -150,8 +150,10 @@ impl TimeSpec {
 /// Any other clock identifier returns [`Errno::EINVAL`].
 pub fn clock_gettime<F: VerifiedFrame>(frame: &F, clock_id: i32) -> Result<TimeSpec, Errno> {
     match clock_id {
-        CLOCK_REALTIME => Ok(TimeSpec::from_ns(frame.wall_clock_ns())),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => Ok(TimeSpec::from_ns(frame.monotonic_ns())),
+        CLOCK_REALTIME | 5 => Ok(TimeSpec::from_ns(frame.wall_clock_ns())),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | 6 | 7 => {
+            Ok(TimeSpec::from_ns(frame.monotonic_ns()))
+        }
         _ => Err(Errno::EINVAL),
     }
 }
@@ -167,7 +169,7 @@ pub fn clock_gettime_with_offset<F: VerifiedFrame>(
     realtime_offset_ns: i64,
 ) -> Result<TimeSpec, Errno> {
     match clock_id {
-        CLOCK_REALTIME => {
+        CLOCK_REALTIME | 5 => {
             let sum = i128::from(frame.monotonic_ns()) + i128::from(realtime_offset_ns);
             if sum <= 0 {
                 Ok(TimeSpec::ZERO)
@@ -175,7 +177,9 @@ pub fn clock_gettime_with_offset<F: VerifiedFrame>(
                 TimeSpec::from_ns_u128(sum as u128)
             }
         }
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => Ok(TimeSpec::from_ns(frame.monotonic_ns())),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | 6 | 7 => {
+            Ok(TimeSpec::from_ns(frame.monotonic_ns()))
+        }
         _ => Err(Errno::EINVAL),
     }
 }
@@ -310,6 +314,11 @@ impl Scheduler {
             .filter(|tid| self.tasks.get(tid).is_some_and(Task::is_runnable))
             .count();
         queued_runnable + usize::from(cur_runnable)
+    }
+
+    /// Returns `true` when the currently selected task's monotonic quantum deadline has elapsed.
+    pub const fn current_quantum_expired(&self, now_ns: u64) -> bool {
+        matches!(self.current_deadline_ns, Some(dl) if now_ns >= dl)
     }
 
     /// Returns the number of tasks currently sleeping with a monotonic deadline.

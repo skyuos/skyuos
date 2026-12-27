@@ -12,6 +12,7 @@ pub mod errno;
 pub mod eventfd;
 pub mod execve;
 pub mod fd_table;
+pub mod file_locks;
 pub mod file_mmap;
 pub mod file_syscalls;
 pub mod frame_alloc;

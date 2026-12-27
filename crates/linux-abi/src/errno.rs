@@ -69,6 +69,8 @@ pub enum Errno {
     ERANGE = 34,
     /// File name too long.
     ENAMETOOLONG = 36,
+    /// No locks available.
+    ENOLCK = 37,
     /// Function not implemented.
     ENOSYS = 38,
     /// Directory not empty.

@@ -358,6 +358,7 @@ struct LocalSock {
     so_error: i32,
     linger_onoff: bool,
     linger_secs: u32,
+    is_seqpacket: bool,
     set_options: Vec<(SocketOption, SocketOptionValue)>,
 }
 
@@ -391,6 +392,7 @@ impl LocalSock {
             so_error: 0,
             linger_onoff: false,
             linger_secs: 0,
+            is_seqpacket: false,
             set_options: Vec::new(),
         }
     }
@@ -668,25 +670,39 @@ impl LocalSocketState {
         Ok(h)
     }
 
-    /// Allocates a connected `AF_UNIX` socket pair (`SOCK_STREAM` or `SOCK_DGRAM`).
+    /// Allocates a connected `AF_UNIX` socket pair (`SOCK_STREAM`, `SOCK_DGRAM`,
+    /// or `SOCK_SEQPACKET`).
     pub fn create_unix_pair(
         &mut self,
         sock_type: i32,
     ) -> Result<(SocketHandleId, SocketHandleId), SocketError> {
-        if sock_type != SOCK_STREAM && sock_type != SOCK_DGRAM {
-            return Err(SocketError::ProtocolNotSupported);
-        }
+        const SOCK_SEQPACKET: i32 = 5;
+        let (stored_type, is_seqpacket) = match sock_type {
+            SOCK_STREAM => (SOCK_STREAM, false),
+            SOCK_DGRAM => (SOCK_DGRAM, false),
+            SOCK_SEQPACKET => (SOCK_DGRAM, true),
+            _ => return Err(SocketError::ProtocolNotSupported),
+        };
         let a = self.alloc_handle();
         let b = self.alloc_handle();
-        let mut sa = LocalSock::new(AF_UNIX, sock_type);
-        let mut sb = LocalSock::new(AF_UNIX, sock_type);
+        let mut sa = LocalSock::new(AF_UNIX, stored_type);
+        let mut sb = LocalSock::new(AF_UNIX, stored_type);
         sa.peer_handle = Some(b);
         sb.peer_handle = Some(a);
+        sa.is_seqpacket = is_seqpacket;
+        sb.is_seqpacket = is_seqpacket;
         self.sockets.insert(LocalSock::key_of(a), sa);
         self.sockets.insert(LocalSock::key_of(b), sb);
         self.mark_dirty(a);
         self.mark_dirty(b);
         Ok((a, b))
+    }
+
+    /// Returns `true` if `handle` refers to an `AF_UNIX` local socket.
+    pub fn is_unix(&self, handle: SocketHandleId) -> bool {
+        self.sockets
+            .get(&LocalSock::key_of(handle))
+            .is_some_and(|s| s.domain == AF_UNIX)
     }
 
     /// Returns `true` if `handle` is an unbound `AF_INET` socket eligible for promotion to an
@@ -1240,6 +1256,11 @@ impl LocalSocketState {
                     if wake_global {
                         self.notify_global_mem_available(was_full, crossed_dgram_min);
                     }
+                    if let Some(cur) = self.sockets.get(&key) {
+                        if cur.is_seqpacket && (cur.peer_closed || cur.peer_shut_wr) {
+                            return Ok((0, None));
+                        }
+                    }
                     return Err(SocketError::WouldBlock);
                 };
                 if wake_global {
@@ -1381,8 +1402,17 @@ impl LocalSocketState {
             } else {
                 !s.rx_dgram.is_empty()
             };
-            if has_readable_dgram || s.shut_rd {
+            if has_readable_dgram
+                || s.shut_rd
+                || (s.is_seqpacket && (s.peer_closed || s.peer_shut_wr))
+            {
                 r |= SocketReadiness::READABLE;
+            }
+            if s.is_seqpacket && (s.peer_closed || s.peer_shut_wr) {
+                r |= SocketReadiness::RDHUP;
+            }
+            if s.is_seqpacket && s.peer_closed {
+                r |= SocketReadiness::HUP;
             }
             let peer_shut_rd = s.domain == AF_UNIX
                 && s.peer_handle
@@ -1502,6 +1532,24 @@ impl LocalSocketState {
                 }
                 s.tcp_keep_idle = n as u32;
             }
+            SocketOption::TcpKeepIntvl => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                let n = as_int(value)?;
+                if !(1..=32_767).contains(&n) {
+                    return Err(SocketError::InvalidArgument);
+                }
+            }
+            SocketOption::TcpKeepCnt => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                let n = as_int(value)?;
+                if !(1..=127).contains(&n) {
+                    return Err(SocketError::InvalidArgument);
+                }
+            }
             SocketOption::Linger => match value {
                 SocketOptionValue::Linger { onoff, linger_secs } => {
                     s.linger_onoff = onoff;
@@ -1541,8 +1589,28 @@ impl LocalSocketState {
             SocketOption::RecvBuf => SocketOptionValue::Int(s.rcvbuf),
             SocketOption::IpTtl => SocketOptionValue::U32(s.ip_ttl),
             SocketOption::TcpKeepIdle => SocketOptionValue::U32(s.tcp_keep_idle),
+            SocketOption::TcpKeepIntvl => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                s.set_options
+                    .iter()
+                    .find(|(o, _)| *o == SocketOption::TcpKeepIntvl)
+                    .map_or(SocketOptionValue::U32(75), |(_, v)| *v)
+            }
+            SocketOption::TcpKeepCnt => {
+                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                    return Err(SocketError::NoProtocolOption);
+                }
+                s.set_options
+                    .iter()
+                    .find(|(o, _)| *o == SocketOption::TcpKeepCnt)
+                    .map_or(SocketOptionValue::U32(9), |(_, v)| *v)
+            }
             SocketOption::TcpMaxSeg => SocketOptionValue::U32(1460),
-            SocketOption::Type => SocketOptionValue::Int(s.sock_type),
+            SocketOption::Type => {
+                SocketOptionValue::Int(if s.is_seqpacket { 5 } else { s.sock_type })
+            }
             SocketOption::Error => {
                 let e = s.so_error;
                 s.so_error = 0;

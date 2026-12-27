@@ -63,6 +63,8 @@ pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;
 /// Share file descriptor table (`FDTable`).
 pub const CLONE_FILES: u64 = 0x0000_0400;
+/// Suspend calling thread until child calls `execve` or exits (POSIX/Linux `vfork`).
+pub const CLONE_VFORK: u64 = 0x0000_4000;
 /// Share signal handler table (requires [`CLONE_VM`]).
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
 /// Create child in the same thread group (requires [`CLONE_SIGHAND`] and `exit_signal == 0`).
@@ -77,21 +79,25 @@ pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 /// Store child TID in child memory at `CloneArgs::child_tid`.
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+/// Reset all caught signal handlers to `SIG_DFL` in child (incompatible with [`CLONE_SIGHAND`]).
+pub const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 
-/// Bitmask of all `clone3` flags supported by `LX09`.
+/// Bitmask of all `clone3` flags supported by `LX09`/`LX32`.
 ///
 /// Any bit outside this mask (including legacy `CSIGNAL` bits `0..=0xFF`, namespaces, `pidfd`,
-/// `vfork`, `ptrace`, and cgroup flags) is rejected with [`Errno::EINVAL`].
+/// `ptrace`, and cgroup flags) is rejected with [`Errno::EINVAL`].
 pub const CLONE_SUPPORTED_FLAGS: u64 = CLONE_VM
     | CLONE_FS
     | CLONE_FILES
+    | CLONE_VFORK
     | CLONE_SIGHAND
     | CLONE_THREAD
     | CLONE_SYSVSEM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
-    | CLONE_CHILD_SETTID;
+    | CLONE_CHILD_SETTID
+    | CLONE_CLEAR_SIGHAND;
 
 /// `wait4` option: return immediately (`0`) if matching children exist but none have exited.
 pub const WNOHANG: u32 = 1;
@@ -312,6 +318,9 @@ impl CloneArgs {
             return Err(Errno::EINVAL);
         }
         if has_sighand && !has_vm {
+            return Err(Errno::EINVAL);
+        }
+        if has_sighand && (self.flags & CLONE_CLEAR_SIGHAND) != 0 {
             return Err(Errno::EINVAL);
         }
         if has_thread && self.exit_signal != 0 {
@@ -1003,6 +1012,70 @@ impl ProcessTable {
             .get_mut(id.0)
             .and_then(Option::as_mut)
             .map(|e| (e.asid, &mut e.vmas, e.refcount))
+    }
+
+    /// If `tid` shares its address space (`refcount > 1`, e.g., `CLONE_VM | CLONE_VFORK`),
+    /// detaches it onto a brand-new empty address space + ASID so `execve` never tears down
+    /// the parent's mappings. Returns `Ok(Some((old_as_id, old_asid, new_as_id, new_asid)))`
+    /// when detached, or `Ok(None)` when the address space is already exclusive.
+    pub fn detach_shared_addr_space(
+        &mut self,
+        tid: TaskId,
+    ) -> Result<Option<(AddrSpaceId, u16, AddrSpaceId, u16)>, Errno> {
+        let (old_as_id, old_asid, refcount) = {
+            let rec = self.tasks.get(&tid).ok_or(Errno::ESRCH)?;
+            let as_id = rec.addr_space;
+            let entry = self
+                .addr_spaces
+                .get(as_id.0)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EINVAL)?;
+            (as_id, entry.asid, entry.refcount)
+        };
+        if refcount <= 1 {
+            return Ok(None);
+        }
+        let new_asid = self.asids.alloc()?;
+        let new_as_id = self.insert_addr_space(new_asid, VmMapSet::new());
+        if let Some(old_entry) = self
+            .addr_spaces
+            .get_mut(old_as_id.0)
+            .and_then(Option::as_mut)
+        {
+            old_entry.refcount = old_entry.refcount.saturating_sub(1);
+        }
+        if let Some(rec) = self.tasks.get_mut(&tid) {
+            rec.addr_space = new_as_id;
+            let _ = rec.task.set_asid(new_asid);
+        }
+        Ok(Some((old_as_id, old_asid, new_as_id, new_asid)))
+    }
+
+    /// Re-attaches `tid` back to `old_as_id` after a failed `execve` on a freshly detached
+    /// address space so a `CLONE_VFORK` child can still report `errno` in shared memory.
+    pub fn restore_shared_addr_space(
+        &mut self,
+        tid: TaskId,
+        old_as_id: AddrSpaceId,
+        old_asid: u16,
+        new_as_id: AddrSpaceId,
+        new_asid: u16,
+    ) {
+        if let Some(old_entry) = self
+            .addr_spaces
+            .get_mut(old_as_id.0)
+            .and_then(Option::as_mut)
+        {
+            old_entry.refcount = old_entry.refcount.saturating_add(1);
+        }
+        if let Some(slot) = self.addr_spaces.get_mut(new_as_id.0) {
+            *slot = None;
+        }
+        let _ = self.asids.free(new_asid);
+        if let Some(rec) = self.tasks.get_mut(&tid) {
+            rec.addr_space = old_as_id;
+            let _ = rec.task.set_asid(old_asid);
+        }
     }
 
     /// Returns `(&FDTable, refcount)` for `id`.

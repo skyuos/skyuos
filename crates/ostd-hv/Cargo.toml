@@ -8,6 +8,7 @@ license.workspace = true
 test-util = []
 agent-kernel = ["dep:linux-abi", "dep:virtio-guest", "dep:snapfs-core", "dep:net-core"]
 large-heap = []
+xl-heap = ["large-heap"]
 hv30-guest = ["dep:frame-mock"]
 
 [dependencies]

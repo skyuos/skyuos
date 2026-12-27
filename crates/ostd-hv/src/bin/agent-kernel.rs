@@ -33,9 +33,12 @@ mod kernel_entry {
     #[global_allocator]
     static AGENT_HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> =
         BumpFreeListAllocator::new();
-    #[cfg(feature = "large-heap")]
+    #[cfg(all(feature = "large-heap", not(feature = "xl-heap")))]
     #[global_allocator]
     static AGENT_HEAP: BumpFreeListAllocator<{ 8 * 1024 * 1024 }> = BumpFreeListAllocator::new();
+    #[cfg(feature = "xl-heap")]
+    #[global_allocator]
+    static AGENT_HEAP: BumpFreeListAllocator<{ 32 * 1024 * 1024 }> = BumpFreeListAllocator::new();
 
     /// Recorded `[STATIC_DMA_ARENA]` base address for best-effort panic diagnostics.
     static DMA_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -504,7 +507,13 @@ mod kernel_entry {
                     dma: dma_region,
                     vcpu_state,
                 };
-                let cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
+                #[allow(unused_mut)]
+                let mut cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
+                #[cfg(feature = "xl-heap")]
+                {
+                    cfg.snapfs_cache_capacity = 1024;
+                    cfg.file_page_cache_capacity = 32768;
+                }
                 if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
                     wrapped, blk, cfg, entropy, net_stack,
                 ) {
@@ -526,8 +535,27 @@ mod kernel_entry {
     }
 
     #[panic_handler]
-    fn panic(_info: &PanicInfo) -> ! {
-        write_diag(b"agent-kernel: panic\n", Some(127));
+    fn panic(info: &PanicInfo) -> ! {
+        use core::fmt::Write;
+        struct Buf {
+            data: [u8; 256],
+            len: usize,
+        }
+        impl Write for Buf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let n = b.len().min(self.data.len().saturating_sub(self.len));
+                self.data[self.len..self.len + n].copy_from_slice(&b[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut buf = Buf {
+            data: [0u8; 256],
+            len: 0,
+        };
+        let _ = writeln!(buf, "agent-kernel: panic: {info}");
+        write_diag(&buf.data[..buf.len], Some(127));
         halt_forever()
     }
 }

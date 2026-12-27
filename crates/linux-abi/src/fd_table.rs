@@ -396,6 +396,8 @@ pub struct OpenFileDesc<H = OfdKind> {
     pub flags: OpenFlags,
     /// Shared byte offset for seekable files.
     pub offset: u64,
+    /// Lazily assigned unique owner ID for OFD-scoped advisory locks (`flock` / `F_OFD_*`).
+    pub lock_id: u64,
 }
 
 impl<H> OpenFileDesc<H> {
@@ -406,6 +408,7 @@ impl<H> OpenFileDesc<H> {
             kind,
             flags: flags.for_ofd(),
             offset: 0,
+            lock_id: 0,
         }
     }
 
@@ -415,6 +418,7 @@ impl<H> OpenFileDesc<H> {
             kind,
             flags: flags.for_ofd(),
             offset,
+            lock_id: 0,
         }
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! Wires [`BareMetalP0Frame`], [`BlockHarvester`] with
 //! `VolumeCrypto<FixedKeyTestProvider>`, [`UpstreamBlkDriver`], [`BlkBackend`],
-//! and [`ConsoleDrainer`] into a cooperative single-worker loop.
+//! optional upstream `virtio-net` forwarding (`VirtioNetBackend` ->
+//! `L3Forwarder` + `ArpCache` + `GroTable` + `UpstreamNetDriver`), and
+//! [`ConsoleDrainer`] into a cooperative single-worker loop.
 
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_std)]
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_main)]
@@ -11,7 +13,9 @@
 mod p0_entry {
     extern crate alloc;
 
+    use alloc::collections::VecDeque;
     use alloc::vec;
+    use alloc::vec::Vec;
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
     use core::mem::{align_of, size_of};
@@ -19,17 +23,26 @@ mod p0_entry {
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use frame_api::{AgentArenaSlot, BounceStagingRange, P0Frame};
-    use hv_abi::{P0BootInfo, VcpuSharedState, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING};
+    use frame_api::{AgentArenaSlot, BounceStagingRange, FrameError, P0Frame, UntypedSliceOps};
+    use hv_abi::{
+        AttestationReq, BounceIoComp, BounceIoDesc, P0BootInfo, PartitionLoadSpec, PartitionOp,
+        SnapCommitAckNotice, VcpuSharedState, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
+        VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
+    };
     use p0_frame::{BareMetalP0Frame, RawArenaView, RawBounceStagingView};
     #[cfg(feature = "test-console")]
     use partition0_io::FixedKeyTestProvider;
     #[cfg(not(feature = "test-console"))]
     use partition0_io::TenantDekTable;
     use partition0_io::{
-        read_agent_exit_status, BlkBackend, BlockHarvester, ConsoleDrainer, DeviceSplitRing,
-        HarvesterConfig, UpstreamBlkConfig, UpstreamBlkDriver, VolumeCrypto, VolumeExtent,
-        VolumeTable, WorkerContext, REQUIRED_UPSTREAM_BLK_FEATURES,
+        decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, AgentId, ArpCache,
+        ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester, ConsoleDrainer, DeviceSplitRing,
+        EgressPolicy, EgressRule, ForwarderConfig, GroConfig, GroTable, HarvesterConfig,
+        InboundOutcome, Ipv4Cidr, L3Forwarder, L4Proto, NetIoKind, OutboundArpOutcome,
+        TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig, UpstreamNetDriver,
+        VirtioNetBackend, VirtioNetHdr, VolumeCrypto, VolumeExtent, VolumeTable, WorkerContext,
+        ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, REQUIRED_UPSTREAM_BLK_FEATURES,
+        VIRTIO_NET_HDR_LEN,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
@@ -37,6 +50,23 @@ mod p0_entry {
 
     /// Static heap size for `p0-kernel` (4 MiB).
     const P0_HEAP_SIZE: usize = 4 * 1024 * 1024;
+
+    /// Disjoint staging layout used when `info.net_enabled != 0`.
+    const NET_MIN_STAGING_LEN: usize = 1024 * 1024;
+    const BLK_STAGING_LIMIT: usize = 512 * 1024;
+    const NET_TX_STAGING_OFF: usize = 512 * 1024;
+    const NET_TX_STAGING_LEN: usize = 256 * 1024;
+    const NET_RX_STAGING_OFF: usize = 768 * 1024;
+    const NET_RX_SLOT_LEN: usize = 4096;
+    const NET_RX_SLOTS: usize = 8;
+    const MAX_PENDING_TX_QUEUE: usize = 64;
+    const MAX_PENDING_TX_BYTES: usize = 256 * 1024;
+
+    const _: () = {
+        assert!(BLK_STAGING_LIMIT == NET_TX_STAGING_OFF);
+        assert!(NET_TX_STAGING_OFF + NET_TX_STAGING_LEN == NET_RX_STAGING_OFF);
+        assert!(NET_RX_STAGING_OFF + NET_RX_SLOTS * NET_RX_SLOT_LEN <= NET_MIN_STAGING_LEN);
+    };
 
     #[repr(C)]
     struct FreeBlock {
@@ -286,6 +316,536 @@ mod p0_entry {
         pos
     }
 
+    // ---- Completion demultiplexer so blk and net share BounceIoPoll cleanly ----
+
+    struct BounceDemuxQueues {
+        net_device_id: Option<u16>,
+        blk: VecDeque<BounceIoComp>,
+        net: VecDeque<BounceIoComp>,
+    }
+
+    impl BounceDemuxQueues {
+        const fn new(net_device_id: Option<u16>) -> Self {
+            Self {
+                net_device_id,
+                blk: VecDeque::new(),
+                net: VecDeque::new(),
+            }
+        }
+
+        fn refill_from(&mut self, inner: &mut BareMetalP0Frame<'_>) -> Result<(), FrameError> {
+            let mut tmp = [BounceIoComp::default(); 64];
+            loop {
+                let n = usize::from(inner.poll_bounce_io(&mut tmp)?).min(tmp.len());
+                if n == 0 {
+                    break;
+                }
+                for &comp in &tmp[..n] {
+                    if self.net_device_id == Some(desc_id_device(comp.req_id)) {
+                        self.net.push_back(comp);
+                    } else {
+                        self.blk.push_back(comp);
+                    }
+                }
+                if n < tmp.len() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DemuxTarget {
+        Blk,
+        Net,
+    }
+
+    struct DemuxFrame<'a, 'b> {
+        inner: &'a mut BareMetalP0Frame<'b>,
+        queues: &'a mut BounceDemuxQueues,
+        target: DemuxTarget,
+    }
+
+    impl<'b> P0Frame for DemuxFrame<'_, 'b> {
+        type ArenaView = RawArenaView;
+        type StagingView = RawBounceStagingView;
+
+        fn worker_id(&self) -> u16 {
+            self.inner.worker_id()
+        }
+
+        fn agent_count(&self) -> u16 {
+            self.inner.agent_count()
+        }
+
+        fn agent_ids(&self) -> &[u16] {
+            self.inner.agent_ids()
+        }
+
+        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
+            self.inner.agent_arena(partition_id)
+        }
+
+        fn bounce_staging_range(&self) -> BounceStagingRange {
+            self.inner.bounce_staging_range()
+        }
+
+        fn bounce_staging_view(&self) -> &Self::StagingView {
+            self.inner.bounce_staging_view()
+        }
+
+        fn take_pending_events(&mut self) -> u32 {
+            self.inner.take_pending_events()
+        }
+
+        fn set_poll_active(&mut self, active: bool) {
+            self.inner.set_poll_active(active);
+        }
+
+        fn inject_agent_event(
+            &mut self,
+            target_partition: u16,
+            event_mask: u32,
+        ) -> Result<(), FrameError> {
+            self.inner.inject_agent_event(target_partition, event_mask)
+        }
+
+        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
+            self.inner.submit_bounce_io(descs)
+        }
+
+        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+            self.queues.refill_from(self.inner)?;
+            let src = match self.target {
+                DemuxTarget::Blk => &mut self.queues.blk,
+                DemuxTarget::Net => &mut self.queues.net,
+            };
+            let mut n = 0usize;
+            while n < out.len() {
+                let Some(comp) = src.pop_front() else {
+                    break;
+                };
+                out[n] = comp;
+                n += 1;
+            }
+            Ok(n as u16)
+        }
+
+        fn poll_snap_commit_acks(
+            &mut self,
+            out: &mut [SnapCommitAckNotice],
+        ) -> Result<u16, FrameError> {
+            self.inner.poll_snap_commit_acks(out)
+        }
+
+        fn request_attestation(
+            &mut self,
+            req: &AttestationReq,
+            resp_buf: &mut [u8],
+        ) -> Result<usize, FrameError> {
+            self.inner.request_attestation(req, resp_buf)
+        }
+
+        fn partition_control(
+            &mut self,
+            target_partition: u16,
+            op: PartitionOp,
+            arg: Option<&PartitionLoadSpec>,
+        ) -> Result<u64, FrameError> {
+            self.inner.partition_control(target_partition, op, arg)
+        }
+
+        #[cfg(feature = "test-console")]
+        fn console_write(&mut self, agent_partition: u16, bytes: &[u8]) -> Result<(), FrameError> {
+            self.inner.console_write(agent_partition, bytes)
+        }
+
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns);
+        }
+
+        fn poll_or_halt(&mut self) {
+            self.inner.poll_or_halt();
+        }
+
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+    }
+
+    // ---- Optional upstream virtio-net forwarding pipeline ----
+
+    enum PendingTxItem {
+        RawEth(Vec<u8>),
+        Ipv4 {
+            eth_src: [u8; 6],
+            eth_dst: [u8; 6],
+            hdr: VirtioNetHdr,
+            l3_payload: Vec<u8>,
+        },
+    }
+
+    struct NetRuntime {
+        backend: VirtioNetBackend,
+        fwd: L3Forwarder,
+        arp: ArpCache,
+        driver: UpstreamNetDriver,
+        gro: GroTable,
+        local_mac: [u8; 6],
+        rx_slot_busy: [bool; NET_RX_SLOTS],
+        rx_slot_req: [u64; NET_RX_SLOTS],
+        tx_queue: VecDeque<PendingTxItem>,
+        tx_queue_bytes: usize,
+        tx_in_flight: usize,
+        raw_rx_buf: Vec<u8>,
+        l3_buf: Vec<u8>,
+    }
+
+    impl NetRuntime {
+        fn new(info: &P0BootInfo) -> Option<Self> {
+            let ext_mtu = info.net_ext_mtu;
+            let ext_mss = ext_mtu.checked_sub(40)?;
+            let backend = VirtioNetBackend::from_regions(
+                1,
+                VIRTIO_NET_TX_RING,
+                VIRTIO_NET_TX_DATA,
+                VIRTIO_NET_RX_RING,
+                VIRTIO_NET_RX_DATA,
+                ext_mss,
+            )
+            .ok()?
+            .with_ext_mtu(ext_mtu)
+            .ok()?;
+
+            let mut fwd = L3Forwarder::new(ForwarderConfig::napt(info.net_ipv4)).ok()?;
+            let mut policy = EgressPolicy::deny_all();
+            let gw_cidr = Ipv4Cidr::new(info.net_gateway_ipv4, 32)?;
+            policy
+                .allow_rules
+                .push(EgressRule::new(gw_cidr, Some(L4Proto::Tcp), None));
+            fwd.register_agent(AgentId(1), policy).ok()?;
+
+            let arp = ArpCache::new(ArpConfig::new(
+                info.net_ipv4,
+                info.net_mac,
+                info.net_gateway_ipv4,
+            ))
+            .ok()?;
+
+            let mut drv_cfg = UpstreamNetConfig::new(
+                info.net_device_id,
+                info.net_features,
+                ext_mss,
+                info.net_mac,
+                [0u8; 6],
+            )
+            .with_ext_mtu(ext_mtu);
+            drv_cfg.max_in_flight_descs = 32;
+            drv_cfg.max_batch_descs = 16;
+            let driver = UpstreamNetDriver::attach(drv_cfg).ok()?;
+            let gro = GroTable::new(GroConfig::new(ext_mss).with_ext_mtu(ext_mtu)).ok()?;
+
+            Some(Self {
+                backend,
+                fwd,
+                arp,
+                driver,
+                gro,
+                local_mac: info.net_mac,
+                rx_slot_busy: [false; NET_RX_SLOTS],
+                rx_slot_req: [0; NET_RX_SLOTS],
+                tx_queue: VecDeque::new(),
+                tx_queue_bytes: 0,
+                tx_in_flight: 0,
+                raw_rx_buf: vec![0u8; NET_RX_SLOT_LEN],
+                l3_buf: vec![0u8; 2048],
+            })
+        }
+
+        fn refill_rx(&mut self, frame: &mut BareMetalP0Frame<'_>, queues: &mut BounceDemuxQueues) {
+            let mut net_frame = DemuxFrame {
+                inner: frame,
+                queues,
+                target: DemuxTarget::Net,
+            };
+            for slot in 0..NET_RX_SLOTS {
+                if self.rx_slot_busy[slot] {
+                    continue;
+                }
+                let off = NET_RX_STAGING_OFF + slot * NET_RX_SLOT_LEN;
+                match self
+                    .driver
+                    .submit_rx(&mut net_frame, off, NET_RX_SLOT_LEN as u32)
+                {
+                    Ok(req_id) => {
+                        self.rx_slot_busy[slot] = true;
+                        self.rx_slot_req[slot] = req_id.0;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn tx_item_bytes(item: &PendingTxItem) -> usize {
+            match item {
+                PendingTxItem::RawEth(b) => b.len(),
+                PendingTxItem::Ipv4 { l3_payload, .. } => l3_payload.len(),
+            }
+        }
+
+        fn enqueue_tx(&mut self, item: PendingTxItem) {
+            let item_bytes = Self::tx_item_bytes(&item);
+            if item_bytes > MAX_PENDING_TX_BYTES {
+                return;
+            }
+            while self.tx_queue.len() >= MAX_PENDING_TX_QUEUE
+                || self.tx_queue_bytes.saturating_add(item_bytes) > MAX_PENDING_TX_BYTES
+            {
+                let Some(dropped) = self.tx_queue.pop_front() else {
+                    break;
+                };
+                self.tx_queue_bytes = self
+                    .tx_queue_bytes
+                    .saturating_sub(Self::tx_item_bytes(&dropped));
+            }
+            self.tx_queue_bytes = self.tx_queue_bytes.saturating_add(item_bytes);
+            self.tx_queue.push_back(item);
+        }
+
+        fn flush_tx_queue(
+            &mut self,
+            frame: &mut BareMetalP0Frame<'_>,
+            queues: &mut BounceDemuxQueues,
+        ) {
+            if self.tx_in_flight > 0 || self.driver.pending_submit_count() > 0 {
+                return;
+            }
+            let Some(item) = self.tx_queue.pop_front() else {
+                return;
+            };
+            self.tx_queue_bytes = self
+                .tx_queue_bytes
+                .saturating_sub(Self::tx_item_bytes(&item));
+            let mut net_frame = DemuxFrame {
+                inner: frame,
+                queues,
+                target: DemuxTarget::Net,
+            };
+            match item {
+                PendingTxItem::RawEth(eth_bytes) => {
+                    if self
+                        .driver
+                        .submit_raw_eth_tx(&mut net_frame, NET_TX_STAGING_OFF, &eth_bytes)
+                        .is_ok()
+                    {
+                        self.tx_in_flight = 1;
+                    }
+                }
+                PendingTxItem::Ipv4 {
+                    eth_src,
+                    eth_dst,
+                    hdr,
+                    l3_payload,
+                } => {
+                    match self.driver.submit_tx_frame_with_macs(
+                        &mut net_frame,
+                        NET_TX_STAGING_OFF,
+                        eth_dst,
+                        eth_src,
+                        hdr,
+                        &l3_payload,
+                    ) {
+                        Ok(summary) => {
+                            self.tx_in_flight = summary.req_ids.len();
+                        }
+                        Err(partition0_io::UpstreamNetError::PartialSubmit {
+                            accepted_descs,
+                            ..
+                        }) => {
+                            self.tx_in_flight = accepted_descs;
+                        }
+                        Err(_) => {
+                            // Drop on unrecoverable validation/staging error.
+                        }
+                    }
+                }
+            }
+        }
+
+        fn pump(
+            &mut self,
+            frame: &mut BareMetalP0Frame<'_>,
+            queues: &mut BounceDemuxQueues,
+            arena_va: u64,
+            arena_len: usize,
+        ) {
+            // Re-construct arena view without keeping borrow across `&mut frame`.
+            // SAFETY: `arena_va..arena_va+arena_len` is mapped exclusively for P0.
+            let arena = match unsafe { RawArenaView::new(arena_va as *mut u8, arena_len) } {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            let now_ns = frame.monotonic_ns();
+
+            // 1. Drain pending agent TX descriptors.
+            for _ in 0..16 {
+                let mut captured: Option<(VirtioNetHdr, Vec<u8>)> = None;
+                let res = self.backend.poll_tx_with_frame(&arena, frame, |hdr, l3| {
+                    captured = Some((hdr, l3.to_vec()));
+                });
+                match res {
+                    Ok(TxPollResult::Forwarded(_)) => {
+                        if let Some((hdr, l3)) = captured {
+                            match self.fwd.forward_outbound_with_arp(
+                                AgentId(1),
+                                hdr,
+                                &l3,
+                                now_ns,
+                                &mut self.arp,
+                            ) {
+                                OutboundArpOutcome::Send {
+                                    eth_src,
+                                    eth_dst,
+                                    hdr,
+                                    l3_payload,
+                                } => {
+                                    self.enqueue_tx(PendingTxItem::Ipv4 {
+                                        eth_src,
+                                        eth_dst,
+                                        hdr,
+                                        l3_payload,
+                                    });
+                                }
+                                OutboundArpOutcome::AwaitingArp { request_frame, .. } => {
+                                    if let Some(req) = request_frame {
+                                        self.enqueue_tx(PendingTxItem::RawEth(req.to_vec()));
+                                    }
+                                }
+                                OutboundArpOutcome::Dropped { .. } => {}
+                            }
+                        }
+                    }
+                    Ok(TxPollResult::Dropped(_)) => {}
+                    Ok(TxPollResult::Empty) | Err(_) => break,
+                }
+            }
+
+            // 2. Submit any pending outbound TX item if TX staging slot is free.
+            let _ = self.driver.drain_pending(&mut DemuxFrame {
+                inner: frame,
+                queues,
+                target: DemuxTarget::Net,
+            });
+            self.flush_tx_queue(frame, queues);
+
+            // 3. Poll upstream virtio-net completions.
+            let completed = {
+                let mut net_frame = DemuxFrame {
+                    inner: frame,
+                    queues,
+                    target: DemuxTarget::Net,
+                };
+                match self.driver.poll_completions(&mut net_frame, 32) {
+                    Ok(p) => p.completed,
+                    Err(_) => Vec::new(),
+                }
+            };
+
+            let mut deliver_list: Vec<(VirtioNetHdr, Vec<u8>)> = Vec::new();
+            for comp in completed {
+                match comp.kind {
+                    NetIoKind::Tx => {
+                        self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                    }
+                    NetIoKind::Rx => {
+                        for slot in 0..NET_RX_SLOTS {
+                            if self.rx_slot_busy[slot] && self.rx_slot_req[slot] == comp.req_id.0 {
+                                self.rx_slot_busy[slot] = false;
+                                self.rx_slot_req[slot] = 0;
+                                break;
+                            }
+                        }
+                        if comp.status != Some(hv_abi::HvStatus::Ok) {
+                            continue;
+                        }
+                        let rx_len = (comp.bytes_done as usize).min(self.raw_rx_buf.len());
+                        if rx_len < VIRTIO_NET_HDR_LEN + ETH_HDR_LEN {
+                            continue;
+                        }
+                        if frame
+                            .bounce_staging_view()
+                            .read_bytes(comp.staging_offset, &mut self.raw_rx_buf[..rx_len])
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let eth = &self.raw_rx_buf[VIRTIO_NET_HDR_LEN..rx_len];
+                        let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
+                        match ethertype {
+                            ETH_TYPE_ARP => match self.arp.handle_frame(eth, now_ns) {
+                                ArpProcessOutcome::Resolved { mac, drained, .. } => {
+                                    for pending in drained {
+                                        self.enqueue_tx(PendingTxItem::Ipv4 {
+                                            eth_src: self.local_mac,
+                                            eth_dst: mac,
+                                            hdr: pending.hdr,
+                                            l3_payload: pending.l3_payload,
+                                        });
+                                    }
+                                }
+                                ArpProcessOutcome::ReplyFrame(reply) => {
+                                    self.enqueue_tx(PendingTxItem::RawEth(reply.to_vec()));
+                                }
+                                ArpProcessOutcome::Dropped(_) => {}
+                            },
+                            ETH_TYPE_IPV4 => {
+                                let ext_mtu = self.driver.config().ext_mtu;
+                                let ext_mss = self.driver.config().ext_mss;
+                                let Ok((dec_hdr, _eth_hdr, l3_len)) = decode_rx_frame_into_with_mtu(
+                                    &self.raw_rx_buf[..rx_len],
+                                    ext_mtu,
+                                    ext_mss,
+                                    &mut self.l3_buf,
+                                ) else {
+                                    continue;
+                                };
+                                if let InboundOutcome::Deliver {
+                                    agent_id,
+                                    hdr,
+                                    l3_payload,
+                                } = self.fwd.forward_inbound(
+                                    dec_hdr,
+                                    &self.l3_buf[..l3_len],
+                                    now_ns,
+                                ) {
+                                    for pkt in self.gro.ingest(agent_id.0, hdr, &l3_payload, now_ns)
+                                    {
+                                        deliver_list.push((pkt.hdr, pkt.payload));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            for pkt in self.gro.flush_all() {
+                deliver_list.push((pkt.hdr, pkt.payload));
+            }
+            for (hdr, payload) in deliver_list {
+                let _ = self
+                    .backend
+                    .deliver_rx_with_frame(&arena, frame, hdr, &payload);
+            }
+
+            // 4. Flush any newly unlocked/ARP-resolved TX and refill RX descriptors.
+            self.flush_tx_queue(frame, queues);
+            self.refill_rx(frame, queues);
+        }
+    }
+
     /// Bare-metal Partition 0 entry point invoked by `cvm-hv`.
     #[link_section = ".text.entry"]
     #[no_mangle]
@@ -304,6 +864,10 @@ mod p0_entry {
     fn p0_main(info: P0BootInfo) -> ! {
         let arena_len = info.agent1_arena_len as usize;
         let staging_len = info.staging_len as usize;
+
+        if info.net_enabled != 0 && staging_len < NET_MIN_STAGING_LEN {
+            halt_forever();
+        }
 
         // SAFETY: `cvm-hv` maps agent 1's `[STATIC_DMA_ARENA]` at `agent1_arena_va`
         // and P0's dedicated untyped bounce-staging range at `staging_base_gpa`.
@@ -361,7 +925,15 @@ mod p0_entry {
         let volume_table =
             VolumeTable::new(vec![(1u16, extent)]).unwrap_or_else(|_| halt_with_frame(&mut frame));
 
-        let mut harvester = BlockHarvester::new(volume_table, crypto, HarvesterConfig::default())
+        let harvester_cfg = HarvesterConfig {
+            staging_limit: if info.net_enabled != 0 {
+                Some(BLK_STAGING_LIMIT)
+            } else {
+                None
+            },
+            ..HarvesterConfig::default()
+        };
+        let mut harvester = BlockHarvester::new(volume_table, crypto, harvester_cfg)
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
         let blk_cfg =
             UpstreamBlkConfig::new(0, REQUIRED_UPSTREAM_BLK_FEATURES, info.blk_capacity_sectors);
@@ -382,16 +954,44 @@ mod p0_entry {
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
         let mut drainer = ConsoleDrainer::new();
 
+        let mut queues = BounceDemuxQueues::new(if info.net_enabled != 0 {
+            Some(info.net_device_id)
+        } else {
+            None
+        });
+        let mut net_rt = if info.net_enabled != 0 {
+            let mut rt = NetRuntime::new(&info).unwrap_or_else(|| {
+                emit_p0_msg(&mut frame, b"p0-kernel: NetRuntime init failed\n");
+                halt_with_frame(&mut frame);
+            });
+            rt.refill_rx(&mut frame, &mut queues);
+            emit_p0_msg(&mut frame, b"p0-kernel: upstream virtio-net enabled\n");
+            Some(rt)
+        } else {
+            None
+        };
+
         emit_p0_msg(&mut frame, b"p0-kernel: starting worker loop\n");
 
         let mut reported_exit = false;
         loop {
-            if let Err(err) = harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends) {
+            let sweep_res = {
+                let mut blk_frame = DemuxFrame {
+                    inner: &mut frame,
+                    queues: &mut queues,
+                    target: DemuxTarget::Blk,
+                };
+                harvester.harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
+            };
+            if let Err(err) = sweep_res {
                 emit_p0_fmt(
                     &mut frame,
                     format_args!("p0-kernel: harvest_sweep error: {err}\n"),
                 );
                 halt_with_frame(&mut frame);
+            }
+            if let Some(ref mut rt) = net_rt {
+                rt.pump(&mut frame, &mut queues, info.agent1_arena_va, arena_len);
             }
             let summary = drainer.drain_all(&mut frame);
             if summary.errors > 0 {

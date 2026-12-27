@@ -85,6 +85,9 @@ pub struct HarvesterConfig {
     /// Optional explicit per-agent in-flight upstream descriptor quota (`None`
     /// uses dynamic fair share `max_in_flight_descs / active_agents`, floored at 1).
     pub per_agent_desc_quota: Option<usize>,
+    /// Optional upper bound (in bytes from staging offset `0`) confining
+    /// `BlockHarvester` bounce staging (`None` uses the full staging range).
+    pub staging_limit: Option<usize>,
 }
 
 impl Default for HarvesterConfig {
@@ -94,6 +97,7 @@ impl Default for HarvesterConfig {
             max_completions_per_sweep: DEFAULT_MAX_COMPLETIONS_PER_SWEEP,
             per_agent_staging_quota: None,
             per_agent_desc_quota: None,
+            staging_limit: None,
         }
     }
 }
@@ -122,6 +126,13 @@ impl HarvesterConfig {
             if descs == 0 {
                 return Err(HarvesterError::InvalidConfig(
                     "per_agent_desc_quota must be nonzero",
+                ));
+            }
+        }
+        if let Some(limit) = self.staging_limit {
+            if limit == 0 || !limit.is_multiple_of(VIRTIO_BLK_BLOCK_SIZE) {
+                return Err(HarvesterError::InvalidConfig(
+                    "staging_limit must be a nonzero multiple of 4096",
                 ));
             }
         }
@@ -1818,7 +1829,10 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         }
 
         let staging_range = frame.bounce_staging_range();
-        let staging_len = frame.bounce_staging_view().len();
+        let staging_len = frame
+            .bounce_staging_view()
+            .len()
+            .min(self.config.staging_limit.unwrap_or(usize::MAX));
         let has_live_staging = !self.in_flight_ops.is_empty()
             || !self.quarantined_staging.is_empty()
             || !self.orphaned_read_staging.is_empty()
@@ -2494,7 +2508,10 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         // Step 2: Validate worker routing, uniqueness, extents, and staging bounds.
         self.validate_backends(ctx, frame, backends)?;
         let staging_range = frame.bounce_staging_range();
-        let staging_len = frame.bounce_staging_view().len();
+        let staging_len = frame
+            .bounce_staging_view()
+            .len()
+            .min(self.config.staging_limit.unwrap_or(usize::MAX));
         let has_live_staging = !self.in_flight_ops.is_empty()
             || !self.quarantined_staging.is_empty()
             || !self.orphaned_read_staging.is_empty()
@@ -6648,5 +6665,65 @@ mod tests {
             harvester.staging_alloc.total_free_bytes(),
             harvester.staging_alloc.capacity
         );
+    }
+
+    #[test]
+    fn staging_limit_confines_block_harvester_below_upper_region() {
+        assert!(matches!(
+            HarvesterConfig {
+                staging_limit: Some(0),
+                ..HarvesterConfig::default()
+            }
+            .validate(),
+            Err(HarvesterError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            HarvesterConfig {
+                staging_limit: Some(4095),
+                ..HarvesterConfig::default()
+            }
+            .validate(),
+            Err(HarvesterError::InvalidConfig(_))
+        ));
+
+        let limit = 16 * 1024usize;
+        let ext = VolumeExtent::new(0, 0, 128).unwrap();
+        let vt = VolumeTable::new(vec![(1, ext)]).unwrap();
+        let mut harvester = BlockHarvester::new(
+            vt,
+            make_crypto(),
+            HarvesterConfig {
+                staging_limit: Some(limit),
+                ..HarvesterConfig::default()
+            },
+        )
+        .unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.bind_volume(1, 1).unwrap();
+
+        let mut frame = MockP0Frame::new(0, 1);
+        let arena = frame.clone_agent_arena(1).unwrap();
+        let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+        let mut backends = vec![make_backend(1, ext)];
+        let staging_base = frame.bounce_staging_range().base;
+        assert!(frame.bounce_staging_view().len() > limit);
+
+        let mut g1 = MockGuest::new();
+        for i in 0..6u64 {
+            let _ = g1.submit_write(&arena, i * 8, &vec![(i as u8) + 1; 4096]);
+        }
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert!(!frame.submitted_bounce_io.is_empty());
+        assert_eq!(harvester.staging_alloc.capacity, limit);
+        for desc in &frame.submitted_bounce_io {
+            let start = (desc.buf_gpa - staging_base) as usize;
+            let end = start + (desc.len as usize);
+            assert!(
+                end <= limit,
+                "BlockHarvester descriptor [{start}..{end}) escaped staging_limit {limit}"
+            );
+        }
     }
 }

@@ -1705,6 +1705,16 @@ impl BounceIoService {
             .any(|d| d.device_id == device_id && d.online)
     }
 
+    /// Returns the negotiated Virtio feature bitmask for `device_id`, if registered.
+    #[must_use]
+    pub fn device_negotiated_features(&self, device_id: u16) -> Option<u64> {
+        self.devices
+            .iter()
+            .flatten()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.negotiated_features)
+    }
+
     /// Returns the number of active in-flight requests.
     #[must_use]
     pub fn in_flight_count(&self) -> usize {

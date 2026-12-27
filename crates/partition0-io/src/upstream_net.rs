@@ -2494,6 +2494,98 @@ impl UpstreamNetDriver {
         })
     }
 
+    /// Submits a raw Ethernet frame (such as an ARP request or reply) prefixed
+    /// with a zeroed 12-byte `virtio_net_hdr` as a single `BounceIoOp::NetTx`
+    /// descriptor at `staging_offset`.
+    pub fn submit_raw_eth_tx<F: P0Frame>(
+        &mut self,
+        frame: &mut F,
+        staging_offset: usize,
+        raw_eth_frame: &[u8],
+    ) -> Result<UpstreamNetReqId, UpstreamNetError> {
+        self.ensure_ready()?;
+        let total_len = VIRTIO_NET_HDR_LEN
+            .checked_add(raw_eth_frame.len())
+            .ok_or(UpstreamNetError::SegmentLengthOverflow)?;
+        if raw_eth_frame.len() < ETH_HDR_LEN {
+            return Err(UpstreamNetError::TruncatedFrame { len: total_len });
+        }
+        if total_len > MAX_UPSTREAM_NET_FRAME_LEN {
+            return Err(UpstreamNetError::SegmentLengthOverflow);
+        }
+        let tracked = self.pending_descs.len() + self.in_flight_descs.len();
+        let available = self.config.max_in_flight_descs.saturating_sub(tracked);
+        if available == 0 {
+            return Err(UpstreamNetError::QueueFull {
+                needed: 1,
+                available: 0,
+            });
+        }
+        self.check_id_space(1)?;
+
+        let staging_range = frame.bounce_staging_range();
+        let staging_view_len = frame.bounce_staging_view().len() as u64;
+        let effective_staging_len = staging_range.len.min(staging_view_len);
+        let buf_gpa = validate_staging_slot(
+            staging_range,
+            effective_staging_len,
+            staging_offset,
+            total_len,
+        )?;
+        let total_u32 = total_len as u32;
+        let iv = StagingInterval {
+            kind: NetIoKind::Tx,
+            gpa: buf_gpa,
+            len: total_u32,
+        };
+        self.check_no_overlap(iv)?;
+
+        let mut raw = alloc::vec![0u8; total_len];
+        raw[VIRTIO_NET_HDR_LEN..].copy_from_slice(raw_eth_frame);
+        frame
+            .bounce_staging_view()
+            .write_bytes(staging_offset, &raw)
+            .map_err(UpstreamNetError::Frame)?;
+
+        let saved_next_req_id = self.next_req_id;
+        let saved_next_desc_seq = self.next_desc_seq;
+        let req_id = UpstreamNetReqId(self.next_req_id);
+        self.next_req_id += 1;
+        let desc_id = self.alloc_desc_id();
+        let desc = BounceIoDesc {
+            req_id: desc_id,
+            buf_gpa,
+            lba: 0,
+            op: BounceIoOp::NetTx.as_u16(),
+            device_id: self.config.device_id,
+            len: total_u32,
+            flags: 0,
+            reserved: 0,
+        };
+        staging_range
+            .validate_desc(&desc)
+            .map_err(UpstreamNetError::Frame)?;
+
+        let prior_pending = self.pending_descs.len();
+        self.pending_descs.push_back(PendingNetDesc {
+            req_id,
+            kind: NetIoKind::Tx,
+            staging_offset,
+            desc,
+        });
+
+        let (accepted_total, drain_err) = self.drain_pending_inner(frame);
+        if let Some(cause) = drain_err {
+            if accepted_total.saturating_sub(prior_pending) == 0 {
+                self.pending_descs.pop_back();
+                self.next_req_id = saved_next_req_id;
+                self.next_desc_seq = saved_next_desc_seq;
+                return Err(cause.into_error());
+            }
+        }
+        Ok(req_id)
+    }
+
     /// Submits one `BounceIoOp::NetRx` receive buffer at `staging_offset` with
     /// length `len`. Rejects overlaps against any pending or in-flight descriptor.
     pub fn submit_rx<F: P0Frame>(
