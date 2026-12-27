@@ -104,17 +104,28 @@ const IT02_P0_SHARED_GPA: u64 = 0x0118_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
 const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(feature = "lx31b-large-guest")]
+const IT02_AGENT_USER_UNTYPED_LEN: u64 = 224 * 1024 * 1024; // 224 MiB for Python 3.12 / Node 22
 const IT02_AGENT_RAM_LEN: usize =
-    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB
+    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB default, 256 MiB large
 const IT02_AGENT_BOOT_INFO_GPA: u64 = 0x0000_2000;
 const IT02_AGENT_SHARED_GPA: u64 = 0x0000_1000;
 const IT02_AGENT_INITIAL_RSP: u64 = 0x0100_0000; // top of [KERNEL_TYPED_MEM]
 
 const IT02_SWIOTLB_LEN: usize = 4 * 1024 * 1024; // 4 MiB
+#[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_PT_POOL_FRAMES: usize = 4096; // 16 MiB
+#[cfg(feature = "lx31b-large-guest")]
+const IT02_PT_POOL_FRAMES: usize = 8192; // 32 MiB
 const IT02_PT_POOL_BYTES: usize = IT02_PT_POOL_FRAMES * (PAGE_SIZE as usize);
+#[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_PT_QUOTA_FRAMES: u32 = 2048;
+#[cfg(feature = "lx31b-large-guest")]
+const IT02_PT_QUOTA_FRAMES: u32 = 6144;
+
+const IT02_USER_XSAVE_SLOT_COUNT: usize = 64;
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
@@ -155,7 +166,13 @@ static IT02_P0_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())
 static IT02_P0_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 static IT02_AGENT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 static IT02_AGENT_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
-static IT02_USER_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
+static IT02_USER_XSAVE_SLOTS: [XsaveBuf; IT02_USER_XSAVE_SLOT_COUNT] =
+    [const { XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())) }; IT02_USER_XSAVE_SLOT_COUNT];
+static IT02_USER_XSAVE_TABLE: Slot<
+    cvm_hv::context_switch::UserXsaveSlotTable<IT02_USER_XSAVE_SLOT_COUNT>,
+> = Slot(UnsafeCell::new(
+    cvm_hv::context_switch::UserXsaveSlotTable::new(),
+));
 static IT02_USER_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 
 static IT02_DOORBELLS: WorkerDoorbellTable = WorkerDoorbellTable::new();
@@ -823,7 +840,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         p0_worker_id: 0,
         kernel_typed_len: 0,
         dma_offset: 0,
-        pt_quota_frames: IT02_PT_QUOTA_FRAMES,
+        pt_quota_frames: 2048,
     });
     map.partitions[1] = Some(PartitionSlice {
         partition_id: 1,
@@ -1026,7 +1043,9 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let mut p0_out_xsave = init_clean_xsave(&IT02_P0_OUT_XSAVE);
     let mut agent_xsave = init_clean_xsave(&IT02_AGENT_XSAVE);
     let mut agent_out_xsave = init_clean_xsave(&IT02_AGENT_OUT_XSAVE);
-    let user_xsave_slot = init_clean_xsave(&IT02_USER_XSAVE);
+    let user_xsave_table = unsafe { &mut *IT02_USER_XSAVE_TABLE.0.get() };
+    user_xsave_table.clear();
+    let _ = init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0]);
     let user_out_xsave = init_clean_xsave(&IT02_USER_OUT_XSAVE);
     let scrub_buf = unsafe { &mut *IT02_SCRUB_BUF.0.get() };
     scrub_buf.fill(0);
@@ -1083,7 +1102,10 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let mut current_partition: u16 = 0;
     let mut slice_calls: usize = 0;
     const MAX_SLICE_CALLS: usize = 32;
+    #[cfg(not(feature = "lx31b-large-guest"))]
     const MAX_TOTAL_STEPS: usize = 200_000;
+    #[cfg(feature = "lx31b-large-guest")]
+    const MAX_TOTAL_STEPS: usize = 2_000_000;
 
     for _step in 0..MAX_TOTAL_STEPS {
         let (root, gprs, segs, xsave, out_xsave, caller_shared, caller_worker_id) =
@@ -1119,7 +1141,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
 
         match exit.reason {
             UserExitReason::Syscall => {
-                let regs = HypercallRegs {
+                let mut regs = HypercallRegs {
                     rax: exit.gprs.rax,
                     rdi: exit.gprs.rdi,
                     rsi: exit.gprs.rsi,
@@ -1129,6 +1151,53 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                     r11: exit.gprs.r11,
                     r8: exit.gprs.r8,
                     r9: exit.gprs.r9,
+                };
+                let user_xsave_slot = if regs.rax == HvCallNumber::RunUserAsid.as_u64() {
+                    const XSAVE_CTX_RESET_BIT: u64 = 1u64 << 63;
+                    let free_ctx_id = regs.r8;
+                    let raw_ctx = regs.r10;
+                    let clone_pair = regs.r9;
+                    regs.r10 = 0;
+                    regs.r8 = 0;
+                    regs.r9 = 0;
+                    let reset = (raw_ctx & XSAVE_CTX_RESET_BIT) != 0;
+                    let ctx_id = raw_ctx & !XSAVE_CTX_RESET_BIT;
+                    if ctx_id == 0 {
+                        // Legacy caller without per-task ctx_id: dedicated slot 0.
+                        init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0])
+                    } else {
+                        let Some((idx, needs_init)) = user_xsave_table.apply_run_user_tags(
+                            ctx_id,
+                            reset,
+                            free_ctx_id,
+                            clone_pair,
+                            |pidx, cidx| {
+                                // SAFETY: single-core IT02 runner; `pidx != cidx`, both are
+                                // distinct 64-byte-aligned `XsaveArea`s inside static BSS, and
+                                // `pidx` was initialized when allocated or reset.
+                                unsafe {
+                                    let src = (*IT02_USER_XSAVE_SLOTS[pidx].0.get()).as_ptr();
+                                    let dst = (*IT02_USER_XSAVE_SLOTS[cidx].0.get()).as_mut_ptr();
+                                    core::ptr::copy_nonoverlapping(src, dst, 1);
+                                }
+                            },
+                        ) else {
+                            gprs.rax = HvStatus::Enomem.as_u64();
+                            gprs.rdi = 0;
+                            gprs.rsi = 0;
+                            gprs.rdx = 0;
+                            continue;
+                        };
+                        if needs_init {
+                            init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
+                        } else {
+                            // SAFETY: single-core IT02 runner; slot initialized on alloc/reset/clone.
+                            unsafe { (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut() }
+                        }
+                    }
+                } else {
+                    // Non-RunUserAsid hypercalls do not touch user XSAVE state.
+                    unsafe { (*IT02_USER_XSAVE_SLOTS[0].0.get()).assume_init_mut() }
                 };
                 let res = {
                     let mut p0_mem_ext = DirectP0Mem {

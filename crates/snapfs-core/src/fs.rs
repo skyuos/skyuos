@@ -38,6 +38,7 @@
 //!   (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -66,6 +67,9 @@ use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
 
 /// Maximum accepted pathname length in bytes (Linux `PATH_MAX`).
 pub const MAX_PATH_LEN: usize = 4096;
+
+/// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
+pub const MAX_SYMLINK_DEPTH: usize = 40;
 
 /// Maximum addressable logical file size in bytes (`64 GiB`).
 pub const MAX_FILE_SIZE: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
@@ -200,6 +204,8 @@ pub enum FsError {
     InvalidArgument,
     /// Path exceeds [`MAX_PATH_LEN`] or a component exceeds [`MAX_DIR_NAME_LEN`] (`ENAMETOOLONG`).
     NameTooLong,
+    /// More than [`MAX_SYMLINK_DEPTH`] symbolic links were followed (`ELOOP`).
+    TooManySymlinks,
     /// Handle generation does not match the live object slot (`ENOENT` / stale handle).
     StaleHandle,
     /// Pool has insufficient free blocks to complete the operation (`ENOSPC`).
@@ -277,6 +283,7 @@ impl fmt::Display for FsError {
             Self::DirectoryNotEmpty => f.write_str("directory not empty"),
             Self::InvalidArgument => f.write_str("invalid argument"),
             Self::NameTooLong => f.write_str("file name or path too long"),
+            Self::TooManySymlinks => f.write_str("too many levels of symbolic links"),
             Self::StaleHandle => f.write_str("stale object handle"),
             Self::NoSpace => f.write_str("no space left on device"),
             Self::VolumeFailed => f.write_str("volume is permanently failed"),
@@ -497,6 +504,91 @@ fn split_parent_and_leaf(path: &[u8]) -> Result<SplitPath<'_>, FsError> {
     }
 }
 
+fn lookup_path_at_mode<F: FsOps + ?Sized>(
+    fs: &mut F,
+    base: ObjHandle,
+    path: &[u8],
+    follow_final: bool,
+) -> Result<DirEntry, FsError> {
+    let mut trailing_slash = validate_path_bytes(path)?;
+    let absolute = path[0] == b'/';
+    let root = fs.root();
+    let start = if absolute { root } else { base };
+    let mut start_is_root = absolute || base.id == root.id;
+
+    let start_attr = fs.getattr(start)?;
+    let start_kind =
+        DirEntryKind::from_object_type(start_attr.obj_type).ok_or(FsError::InvalidArgument)?;
+
+    let mut stack = vec![DirEntry {
+        name: Vec::new(),
+        handle: start,
+        kind: start_kind,
+    }];
+    let mut pending: Vec<Vec<u8>> = path
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_vec())
+        .collect();
+    pending.reverse();
+    let mut symlink_depth = 0usize;
+
+    while let Some(comp) = pending.pop() {
+        let is_last = pending.is_empty();
+        let current_kind = stack.last().map(|e| e.kind).unwrap_or(start_kind);
+        if current_kind != DirEntryKind::Directory {
+            return Err(FsError::NotDirectory);
+        }
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if stack.len() > 1 {
+                stack.pop();
+            } else if !start_is_root {
+                return Err(FsError::InvalidArgument);
+            }
+            continue;
+        }
+        if comp.len() > MAX_DIR_NAME_LEN {
+            return Err(FsError::NameTooLong);
+        }
+        let parent_handle = stack.last().map(|e| e.handle).unwrap_or(start);
+        let next = fs.lookup_at(parent_handle, &comp)?;
+        if next.kind == DirEntryKind::Symlink && (follow_final || !is_last || trailing_slash) {
+            symlink_depth += 1;
+            if symlink_depth > MAX_SYMLINK_DEPTH {
+                return Err(FsError::TooManySymlinks);
+            }
+            let target = fs.readlink(next.handle)?;
+            let target_trailing = validate_path_bytes(&target)?;
+            if target[0] == b'/' {
+                stack.clear();
+                stack.push(DirEntry {
+                    name: Vec::new(),
+                    handle: root,
+                    kind: DirEntryKind::Directory,
+                });
+                start_is_root = true;
+            }
+            if is_last && target_trailing {
+                trailing_slash = true;
+            }
+            for seg in target.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
+                pending.push(seg.to_vec());
+            }
+            continue;
+        }
+        stack.push(next);
+    }
+
+    let target = stack.pop().ok_or(FsError::NotFound)?;
+    if trailing_slash && target.kind != DirEntryKind::Directory {
+        return Err(FsError::NotDirectory);
+    }
+    Ok(target)
+}
+
 /// Value-passing filesystem surface over a single mounted SnapFS dataset.
 ///
 /// Consumed by `linux-abi` (`LX06`) without exposing [`BlockIo`] or internal
@@ -520,58 +612,31 @@ pub trait FsOps {
     }
 
     /// Resolves `path` starting at `base` (or the dataset root if `path` starts
-    /// with `/`).
+    /// with `/`), following symbolic links up to [`MAX_SYMLINK_DEPTH`].
     ///
     /// Components are resolved strictly left-to-right. `..` clamps at `/` when
     /// traversal begins at root; escaping above a non-root `base` returns
-    /// [`FsError::InvalidArgument`].
+    /// [`FsError::InvalidArgument`]. Exceeding [`MAX_SYMLINK_DEPTH`] returns
+    /// [`FsError::TooManySymlinks`].
     fn lookup_path_at(&mut self, base: ObjHandle, path: &[u8]) -> Result<DirEntry, FsError> {
-        let trailing_slash = validate_path_bytes(path)?;
-        let absolute = path[0] == b'/';
-        let root = self.root();
-        let start = if absolute { root } else { base };
-        let start_is_root = absolute || base.id == root.id;
+        lookup_path_at_mode(self, base, path, true)
+    }
 
-        let start_attr = self.getattr(start)?;
-        let start_kind =
-            DirEntryKind::from_object_type(start_attr.obj_type).ok_or(FsError::InvalidArgument)?;
+    /// Resolves `path` starting at `base` (or root if leading `/`), following
+    /// intermediate symlinks up to [`MAX_SYMLINK_DEPTH`] but NOT following a
+    /// final symlink component unless `path` ends with `/`.
+    fn lookup_path_at_nofollow(
+        &mut self,
+        base: ObjHandle,
+        path: &[u8],
+    ) -> Result<DirEntry, FsError> {
+        lookup_path_at_mode(self, base, path, false)
+    }
 
-        let mut stack = Vec::new();
-        stack.push(DirEntry {
-            name: Vec::new(),
-            handle: start,
-            kind: start_kind,
-        });
-
-        for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
-            let current_kind = stack.last().map(|e| e.kind).unwrap_or(start_kind);
-            if current_kind != DirEntryKind::Directory {
-                return Err(FsError::NotDirectory);
-            }
-            if comp == b"." {
-                continue;
-            }
-            if comp == b".." {
-                if stack.len() > 1 {
-                    stack.pop();
-                } else if !start_is_root {
-                    return Err(FsError::InvalidArgument);
-                }
-                continue;
-            }
-            if comp.len() > MAX_DIR_NAME_LEN {
-                return Err(FsError::NameTooLong);
-            }
-            let parent_handle = stack.last().map(|e| e.handle).unwrap_or(start);
-            let next = self.lookup_at(parent_handle, comp)?;
-            stack.push(next);
-        }
-
-        let target = stack.pop().ok_or(FsError::NotFound)?;
-        if trailing_slash && target.kind != DirEntryKind::Directory {
-            return Err(FsError::NotDirectory);
-        }
-        Ok(target)
+    /// Reads the raw target bytes of symbolic link `handle`.
+    fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
+        let _ = handle;
+        Err(FsError::InvalidArgument)
     }
 
     /// Returns metadata attributes for the live object identified by `handle`.
@@ -2004,6 +2069,35 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         }
         .map_err(FsError::from)?;
         found.ok_or(FsError::NotFound)
+    }
+
+    fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
+        let dnode = self.read_checked(handle)?;
+        if dnode.obj_type != ObjectType::Symlink {
+            return Err(FsError::InvalidArgument);
+        }
+        if dnode.size == 0 || dnode.size > MAX_PATH_LEN as u64 {
+            return Err(FsError::InvalidArgument);
+        }
+        let target_len = dnode.size as usize;
+        let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
+        let mut out = vec![0u8; target_len];
+        let mut block_buf = Box::new([0u8; BLOCK_SIZE]);
+        let mut copied = 0usize;
+
+        while copied < target_len {
+            let block_idx = (copied / BLOCK_SIZE) as u64;
+            let in_block = copied % BLOCK_SIZE;
+            let chunk = (BLOCK_SIZE - in_block).min(target_len - copied);
+            if dnode.root_bp.is_hole() || block_idx >= max_span_blocks {
+                out[copied..copied + chunk].fill(0);
+            } else {
+                self.read_block_raw(&dnode, block_idx, &mut block_buf)?;
+                out[copied..copied + chunk].copy_from_slice(&block_buf[in_block..in_block + chunk]);
+            }
+            copied += chunk;
+        }
+        Ok(out)
     }
 
     fn getattr(&mut self, handle: ObjHandle) -> Result<FileAttr, FsError> {

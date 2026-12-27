@@ -1401,6 +1401,128 @@ pub use arch::{
     iretq_restore_gprs, xrstor, xsave, xsaveopt, HardwareMsrBackend, HardwareXsaveBackend,
 };
 
+/// Fixed-capacity slot allocator keying per-task XSAVE buffers by monotonic task context ID
+/// (`ctx_id > 0`), supporting explicit reset (on `execve`) and reclaim (on task exit) without
+/// ever clobbering a live task's slot.
+pub struct UserXsaveSlotTable<const N: usize> {
+    keys: [u64; N],
+    used: [bool; N],
+}
+
+impl<const N: usize> Default for UserXsaveSlotTable<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> UserXsaveSlotTable<N> {
+    /// Creates an empty slot table with all `N` slots free.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            keys: [0; N],
+            used: [false; N],
+        }
+    }
+
+    /// Resets all slots to empty.
+    pub fn clear(&mut self) {
+        self.keys = [0; N];
+        self.used = [false; N];
+    }
+
+    /// Returns the number of currently occupied slots.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.used.iter().filter(|&&u| u).count()
+    }
+
+    /// Releases the slot owned by `ctx_id`, returning `true` if a slot was reclaimed.
+    pub fn release(&mut self, ctx_id: u64) -> bool {
+        if ctx_id == 0 {
+            return false;
+        }
+        if let Some(idx) = self
+            .used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+        {
+            self.used[idx] = false;
+            self.keys[idx] = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the slot currently owned by `ctx_id`, if any.
+    #[must_use]
+    pub fn slot_of(&self, ctx_id: u64) -> Option<usize> {
+        if ctx_id == 0 {
+            return None;
+        }
+        self.used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+    }
+
+    /// Applies packed hypercall XSAVE tags in strict order:
+    /// 1. Eager clone snapshot (`clone_pair = (parent << 32) | child`) **before** any release
+    ///    or resuming the parent/caller.
+    /// 2. Reclaim dead slot (`free_ctx_id`).
+    /// 3. Select/allocate caller's slot (`ctx_id`, `reset`).
+    ///
+    /// Returns `(caller_slot_idx, needs_clean_init)` or `None` if all `N` slots are occupied.
+    pub fn apply_run_user_tags(
+        &mut self,
+        ctx_id: u64,
+        reset: bool,
+        free_ctx_id: u64,
+        clone_pair: u64,
+        mut copy_slot: impl FnMut(usize, usize),
+    ) -> Option<(usize, bool)> {
+        if clone_pair != 0 {
+            let parent_id = clone_pair >> 32;
+            let child_id = clone_pair & 0xFFFF_FFFF;
+            if parent_id != 0 && child_id != 0 && parent_id != child_id {
+                if let Some(pidx) = self.slot_of(parent_id) {
+                    if self.slot_of(child_id).is_none() {
+                        if let Some((cidx, _)) = self.select_or_alloc(child_id, false) {
+                            if cidx != pidx {
+                                copy_slot(pidx, cidx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if free_ctx_id != 0 {
+            let _ = self.release(free_ctx_id);
+        }
+        self.select_or_alloc(ctx_id, reset)
+    }
+
+    /// Looks up or allocates a slot for `ctx_id`, returning `(slot_index, needs_clean_init)`.
+    ///
+    /// Returns `None` if all `N` slots are currently occupied by live tasks.
+    pub fn select_or_alloc(&mut self, ctx_id: u64, reset: bool) -> Option<(usize, bool)> {
+        if let Some(idx) = self
+            .used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+        {
+            return Some((idx, reset));
+        }
+        let idx = self.used.iter().position(|&u| !u)?;
+        self.used[idx] = true;
+        self.keys[idx] = ctx_id;
+        Some((idx, true))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
@@ -2239,5 +2361,98 @@ mod tests {
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[3], OFF_IST_DF_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[4], OFF_IST_MC_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[5], OFF_IST_VC_VE_STACK);
+    }
+
+    #[test]
+    fn user_xsave_slot_table_isolates_shared_asid_fs_resets_and_reclaims_over_64() {
+        // Two tasks sharing identical ASID and FS base receive distinct slots via unique ctx_id.
+        let mut tbl = UserXsaveSlotTable::<64>::new();
+        let (slot_a, init_a) = tbl.select_or_alloc(1, false).unwrap();
+        let (slot_b, init_b) = tbl.select_or_alloc(2, false).unwrap();
+        assert!(init_a && init_b);
+        assert_ne!(slot_a, slot_b);
+
+        // Simulated XMM buffers across alternating yields stay isolated.
+        let mut xmm_storage = [[0u8; 16]; 64];
+        xmm_storage[slot_a] = [0xAA; 16];
+        xmm_storage[slot_b] = [0xBB; 16];
+        let (slot_a2, init_a2) = tbl.select_or_alloc(1, false).unwrap();
+        assert!(!init_a2 && slot_a2 == slot_a);
+        assert_eq!(xmm_storage[slot_a2], [0xAA; 16]);
+        let (slot_b2, init_b2) = tbl.select_or_alloc(2, false).unwrap();
+        assert!(!init_b2 && slot_b2 == slot_b);
+        assert_eq!(xmm_storage[slot_b2], [0xBB; 16]);
+
+        // Exec reset re-initializes only the calling task's slot without disturbing siblings.
+        let (slot_a_exec, init_a_exec) = tbl.select_or_alloc(1, true).unwrap();
+        assert!(init_a_exec && slot_a_exec == slot_a);
+        xmm_storage[slot_a_exec] = [0u8; 16];
+        assert_eq!(xmm_storage[slot_b], [0xBB; 16]);
+
+        // Release both live tasks, then run 200 sequential task lifetimes (> 64 slot capacity).
+        assert!(tbl.release(1));
+        assert!(tbl.release(2));
+        for ctx_id in 3u64..=202 {
+            let (slot, needs_init) = tbl.select_or_alloc(ctx_id, false).unwrap();
+            assert!(needs_init);
+            assert!(slot < 64);
+            assert!(tbl.release(ctx_id));
+        }
+        assert_eq!(tbl.live_count(), 0);
+
+        // Ordering A: parent resumes and mutates MXCSR (0x5f80 -> 0x3f80) BEFORE child runs.
+        // Because apply_run_user_tags executes clone_pair = (parent << 32) | child FIRST,
+        // child retains the fork-time 0x5f80 snapshot.
+        let mut areas = [[0u8; 64]; 64];
+        let mut f_tbl = UserXsaveSlotTable::<64>::new();
+        let (p_idx, p_init) = f_tbl
+            .apply_run_user_tags(10, false, 0, 0, |_, _| {})
+            .unwrap();
+        assert!(p_init);
+        areas[p_idx][24..28].copy_from_slice(&0x5f80u32.to_le_bytes());
+        let pair_a = (10u64 << 32) | 11u64;
+        let (p_resume, p_resume_init) = f_tbl
+            .apply_run_user_tags(10, false, 0, pair_a, |src, dst| {
+                areas[dst] = areas[src];
+            })
+            .unwrap();
+        assert!(!p_resume_init && p_resume == p_idx);
+        areas[p_resume][24..28].copy_from_slice(&0x3f80u32.to_le_bytes());
+        let (c_idx, c_init) = f_tbl
+            .apply_run_user_tags(11, false, 0, 0, |_, _| {})
+            .unwrap();
+        assert!(!c_init);
+        assert_eq!(
+            u32::from_le_bytes(areas[c_idx][24..28].try_into().unwrap()),
+            0x5f80
+        );
+
+        // Ordering B: parent exits BEFORE child runs, with R8=parent and R9=(parent<<32)|child.
+        // Snapshot runs BEFORE R8 releases parent so child gets 0x3f80 (never clean 0x1f80),
+        // and parent's slot is reclaimed afterward.
+        let pair_b = (10u64 << 32) | 12u64;
+        let (c2_idx, c2_init) = f_tbl
+            .apply_run_user_tags(12, false, 10, pair_b, |src, dst| {
+                areas[dst] = areas[src];
+            })
+            .unwrap();
+        assert!(!c2_init);
+        assert_eq!(f_tbl.slot_of(10), None);
+        assert_eq!(
+            u32::from_le_bytes(areas[c2_idx][24..28].try_into().unwrap()),
+            0x3f80
+        );
+        areas[c2_idx][24..28].copy_from_slice(&0x7f80u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(areas[c_idx][24..28].try_into().unwrap()),
+            0x5f80
+        );
+
+        // Exhaustion refuses to clobber live slots (returns None instead of round-robin evict).
+        for ctx_id in 1000u64..1064 {
+            assert!(tbl.select_or_alloc(ctx_id, false).is_some());
+        }
+        assert_eq!(tbl.live_count(), 64);
+        assert!(tbl.select_or_alloc(2000, false).is_none());
     }
 }

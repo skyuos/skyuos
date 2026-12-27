@@ -16,6 +16,7 @@ pub mod file_mmap;
 pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod futex_rseq;
+pub mod local_socket;
 pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;

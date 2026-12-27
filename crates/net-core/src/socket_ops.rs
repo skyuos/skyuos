@@ -699,6 +699,11 @@ pub trait SocketOps {
 
     /// Returns the maximum UDP payload length enforced by this stack (`ext_mtu - 28`).
     fn max_udp_payload_len(&self) -> usize;
+
+    /// Returns `true` when this backend has no external NIC (loopback/local-only stub).
+    fn is_loopback_only(&self) -> bool {
+        false
+    }
 }
 
 /// Bounded resource and ring-buffer configuration for [`SmoltcpSocketTable`].

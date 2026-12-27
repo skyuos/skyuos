@@ -12,7 +12,9 @@
 //! `PROT_NONE` via `mprotect` are retained unmapped so they can be remapped without data loss.
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use frame_api::{FrameError, VmSpaceOps};
@@ -170,22 +172,184 @@ impl PageSlot {
 /// and per-page CoW flag `cow`.
 ///
 /// - When `vma_prot == ProtFlags::NONE`, returns `ProtFlags::NONE` (PTE remains unmapped).
-/// - When `cow == false`, returns `vma_prot`.
 /// - When `cow == true`, strips `ProtFlags::WRITE`; if `vma_prot` was write-only (stripping
 ///   `WRITE` yields `NONE`), returns `ProtFlags::READ` so the leaf PTE stays present and traps
 ///   writes for CoW (every present x86-64 leaf is hardware-readable).
+/// - Enforces strict hardware W^X (`HV08`): when `cow == false` and both `WRITE` and `EXEC` are
+///   set (e.g. V8 JIT pages), defaults the leaf PTE to `RW` (NX). Instruction fetches fault and
+///   flip the leaf to `RX` (and subsequent writes flip back to `RW`) in `page_fault.rs`.
 pub(crate) const fn effective_pte_prot(vma_prot: ProtFlags, cow: bool) -> ProtFlags {
-    if vma_prot.bits() == ProtFlags::NONE.bits() || !cow {
+    let raw = vma_prot.bits();
+    if raw == ProtFlags::NONE.bits() {
         return vma_prot;
     }
-    let stripped = vma_prot.bits() & !ProtFlags::WRITE.bits();
-    if stripped == 0 {
-        ProtFlags::READ
-    } else {
-        match ProtFlags::from_bits(stripped) {
-            Some(p) => p,
-            None => ProtFlags::READ,
+    let adjusted = if cow {
+        let stripped = raw & !ProtFlags::WRITE.bits();
+        if stripped == 0 {
+            ProtFlags::READ.bits()
+        } else {
+            stripped
         }
+    } else if (raw & ProtFlags::WRITE.bits()) != 0 && (raw & ProtFlags::EXEC.bits()) != 0 {
+        raw & !ProtFlags::EXEC.bits()
+    } else {
+        raw
+    };
+    match ProtFlags::from_bits(adjusted) {
+        Some(p) => p,
+        None => ProtFlags::READ,
+    }
+}
+
+#[derive(Debug)]
+struct SharedAnonInner {
+    next_slice_id: u64,
+    /// Maps live `slice_id -> (obj_start_page, obj_end_page)` (half-open).
+    slices: BTreeMap<u64, (u64, u64)>,
+    /// Lazily materialized pages keyed by `obj_page`. Each entry holds 1 `FrameAllocator` ref.
+    frames: BTreeMap<u64, PageFrame>,
+}
+
+/// Shared lazy backing object for `MAP_SHARED | MAP_ANONYMOUS` VMAs.
+///
+/// Tracks per-VMA slices so `PROT_NONE` reservations of arbitrary virtual size fork in O(1) with
+/// zero frame or `Vec<PageSlot>` allocation, and lazily materialized pages remain shared across
+/// `fork` even if a child exits before the parent faults the page.
+#[derive(Debug)]
+pub(crate) struct SharedAnonBacking {
+    inner: Rc<RefCell<SharedAnonInner>>,
+    pub(crate) obj_start_page: u64,
+    pub(crate) slice_id: u64,
+}
+
+impl PartialEq for SharedAnonBacking {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+            && self.obj_start_page == other.obj_start_page
+            && self.slice_id == other.slice_id
+    }
+}
+
+impl Eq for SharedAnonBacking {}
+
+impl SharedAnonBacking {
+    pub(crate) fn new(page_count: u64) -> Self {
+        let mut slices = BTreeMap::new();
+        slices.insert(1, (0, page_count));
+        Self {
+            inner: Rc::new(RefCell::new(SharedAnonInner {
+                next_slice_id: 2,
+                slices,
+                frames: BTreeMap::new(),
+            })),
+            obj_start_page: 0,
+            slice_id: 1,
+        }
+    }
+
+    pub(crate) fn fork_slice(&self, page_count: u64) -> Self {
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_slice_id;
+        inner.next_slice_id = inner.next_slice_id.wrapping_add(1).max(1);
+        inner
+            .slices
+            .insert(id, (self.obj_start_page, self.obj_start_page + page_count));
+        Self {
+            inner: Rc::clone(&self.inner),
+            obj_start_page: self.obj_start_page,
+            slice_id: id,
+        }
+    }
+
+    pub(crate) fn sub_slice(&self, offset_pages: u64, page_count: u64) -> Self {
+        let start = self.obj_start_page + offset_pages;
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_slice_id;
+        inner.next_slice_id = inner.next_slice_id.wrapping_add(1).max(1);
+        inner.slices.insert(id, (start, start + page_count));
+        Self {
+            inner: Rc::clone(&self.inner),
+            obj_start_page: start,
+            slice_id: id,
+        }
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            obj_start_page: self.obj_start_page,
+            slice_id: self.slice_id,
+        }
+    }
+
+    pub(crate) fn remove_slice(&self) {
+        if self.slice_id != 0 {
+            self.inner.borrow_mut().slices.remove(&self.slice_id);
+        }
+    }
+
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            obj_start_page: self.obj_start_page,
+            slice_id: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slice_count(&self) -> usize {
+        self.inner.borrow().slices.len()
+    }
+
+    pub(crate) fn get_frame(&self, obj_page: u64) -> Option<PageFrame> {
+        self.inner.borrow().frames.get(&obj_page).copied()
+    }
+
+    pub(crate) fn insert_frame(&self, obj_page: u64, frame: PageFrame) {
+        self.inner.borrow_mut().frames.insert(obj_page, frame);
+    }
+
+    /// Scrubs up to `max_frames` frames in `start_obj..end_obj` that are no longer covered by any
+    /// remaining slice in `inner.slices`. Returns `(scrubbed_or_skipped_done, has_more)`.
+    pub(crate) fn scrub_uncovered_in_range<S: VmSpaceOps>(
+        &self,
+        start_obj: u64,
+        end_obj: u64,
+        max_frames: usize,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+    ) -> Result<bool, Errno> {
+        let mut to_free: Vec<(u64, PageFrame)> = Vec::new();
+        let mut has_more = false;
+        {
+            let inner = self.inner.borrow();
+            for (&obj_page, &frame) in inner.frames.range(start_obj..end_obj) {
+                let covered = inner
+                    .slices
+                    .values()
+                    .any(|&(s, e)| obj_page >= s && obj_page < e);
+                if !covered {
+                    if to_free.len() >= max_frames {
+                        has_more = true;
+                        break;
+                    }
+                    to_free.push((obj_page, frame));
+                }
+            }
+        }
+        let mut first_err: Option<Errno> = None;
+        for (obj_page, frame) in to_free {
+            self.inner.borrow_mut().frames.remove(&obj_page);
+            if let Err(err) = alloc.dec_ref_and_scrub(frame.gpa(), space) {
+                if first_err.is_none() {
+                    first_err = Some(Errno::from(err));
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(has_more)
     }
 }
 
@@ -214,6 +378,8 @@ pub struct VmMapping {
     /// Optional SnapFS file-backing snapshot for `MAP_PRIVATE` file mappings (`None` for
     /// anonymous mappings). Offset always corresponds to `self.start`.
     pub file_backing: Option<FileMmapBacking>,
+    /// Optional lazy shared backing object for `MAP_SHARED | MAP_ANONYMOUS` mappings.
+    pub(crate) shared_anon: Option<SharedAnonBacking>,
     /// Per-page backing slots indexed by `(va - start) / PAGE_SIZE`.
     pub pages: Vec<PageSlot>,
 }
@@ -777,11 +943,10 @@ impl VmMapSet {
         }
         let page_count = usize::try_from(aligned_len / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
 
-        // Validate flag bits: only MAP_PRIVATE | MAP_ANONYMOUS is supported in LX03/LX04.
-        if !flags.contains(MmapFlags::PRIVATE)
-            || !flags.contains(MmapFlags::ANONYMOUS)
-            || flags.contains(MmapFlags::SHARED)
-        {
+        // Validate flag bits: anonymous MAP_PRIVATE or MAP_SHARED.
+        let is_shared = flags.contains(MmapFlags::SHARED);
+        let is_private = flags.contains(MmapFlags::PRIVATE);
+        if is_shared == is_private || !flags.contains(MmapFlags::ANONYMOUS) {
             return Err(Errno::EINVAL);
         }
         // Validate protection bits defensively via `ProtFlags::from_bits`.
@@ -806,7 +971,11 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
-        let stored_flags = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS;
+        let stored_flags = if is_shared {
+            MmapFlags::SHARED | MmapFlags::ANONYMOUS
+        } else {
+            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS
+        };
         let new_slots = if prot == ProtFlags::NONE {
             // Lazy PROT_NONE reservation: zero physical frames, zero PT frames, zero slot-array heap.
             if is_fixed {
@@ -871,6 +1040,11 @@ impl VmMapSet {
             let _ = self.remove_range_metadata_and_scrub(space, alloc, start, end);
         }
 
+        let shared_anon = if stored_flags.contains(MmapFlags::SHARED) {
+            Some(SharedAnonBacking::new(page_count as u64))
+        } else {
+            None
+        };
         self.mappings.insert(
             start,
             VmMapping {
@@ -879,6 +1053,7 @@ impl VmMapSet {
                 prot,
                 flags: stored_flags,
                 file_backing: None,
+                shared_anon,
                 pages: new_slots,
             },
         );
@@ -981,6 +1156,7 @@ impl VmMapSet {
                 prot,
                 flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
                 file_backing: None,
+                shared_anon: None,
                 pages: slots,
             },
         );
@@ -1056,6 +1232,7 @@ impl VmMapSet {
                 prot,
                 flags: backing.flags,
                 file_backing: Some(backing),
+                shared_anon: None,
                 pages: slots,
             },
         );
@@ -1164,6 +1341,19 @@ impl VmMapSet {
 
         // Verify complete VMA coverage across `[addr, end)` before staging any MMU operations.
         self.verify_covered(addr, end)?;
+        if prot.contains(ProtFlags::WRITE) {
+            for vma in self.mappings.values() {
+                if vma.end <= addr {
+                    continue;
+                }
+                if vma.start >= end {
+                    break;
+                }
+                if vma.file_backing.is_some() && vma.flags.contains(MmapFlags::SHARED) {
+                    return Err(Errno::EACCES);
+                }
+            }
+        }
 
         let mut ops = Vec::new();
         let mut saved = Vec::new();
@@ -1269,6 +1459,7 @@ impl VmMapSet {
                     prot,
                     flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
                     file_backing: None,
+                    shared_anon: None,
                     pages: new_slots,
                 },
             );
@@ -1422,20 +1613,22 @@ impl VmMapSet {
         let keys = self.overlapping_keys(addr, end);
         let mut first_err: Option<Errno> = None;
         for key in keys {
-            let (sub_start, sub_end, is_mapped, is_sparse) = match self.mappings.get(&key) {
-                Some(vma) => {
-                    let s = vma.start.max(addr);
-                    let e = vma.end.min(end);
-                    (
-                        s,
-                        e,
-                        vma.is_mapped() && vma.has_present_in_range(s, e),
-                        vma.is_sparse(),
-                    )
-                }
-                None => continue,
-            };
-            if is_sparse {
+            let (sub_start, sub_end, is_mapped, is_sparse, is_shared) =
+                match self.mappings.get(&key) {
+                    Some(vma) => {
+                        let s = vma.start.max(addr);
+                        let e = vma.end.min(end);
+                        (
+                            s,
+                            e,
+                            vma.is_mapped() && vma.has_present_in_range(s, e),
+                            vma.is_sparse(),
+                            vma.flags.contains(MmapFlags::SHARED),
+                        )
+                    }
+                    None => continue,
+                };
+            if is_sparse || is_shared {
                 continue;
             }
             let mut cleared_end = sub_end;
@@ -1509,16 +1702,30 @@ impl VmMapSet {
         // Pre-validate flags, refcount headroom (including duplicate GPAs), and pre-build all
         // child mappings and MMU op buffers before touching hardware page tables or refcounts.
         let mut pending_incs: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut forked_slices: Vec<SharedAnonBacking> = Vec::new();
         let mut src_ops = Vec::new();
         let mut src_rollback = Vec::new();
         let mut dst_ops = Vec::new();
         let mut child_mappings: BTreeMap<u64, VmMapping> = BTreeMap::new();
+        let rollback_slices = |slices: Vec<SharedAnonBacking>| {
+            for s in slices {
+                s.remove_slice();
+            }
+        };
 
         for (&start, vma) in &self.mappings {
-            if vma.flags.contains(MmapFlags::SHARED) {
-                return Err(Errno::EINVAL);
-            }
-            if vma.is_sparse() {
+            let is_shared = vma.flags.contains(MmapFlags::SHARED);
+            let page_count = (vma.end - vma.start) / PAGE_SIZE;
+            let child_shared_anon = vma.shared_anon.as_ref().map(|b| {
+                let s = b.fork_slice(page_count);
+                forked_slices.push(s.clone_handle());
+                s
+            });
+            let has_present = vma
+                .pages
+                .iter()
+                .any(|s| matches!(s, PageSlot::Present { .. }));
+            if vma.is_sparse() || (vma.file_backing.is_none() && !has_present) {
                 child_mappings.insert(
                     start,
                     VmMapping {
@@ -1526,46 +1733,71 @@ impl VmMapSet {
                         end: vma.end,
                         prot: vma.prot,
                         flags: vma.flags,
-                        file_backing: None,
+                        file_backing: vma.file_backing,
+                        shared_anon: child_shared_anon,
                         pages: Vec::new(),
                     },
                 );
                 continue;
             }
             let mut child_pages = Vec::new();
-            child_pages
-                .try_reserve_exact(vma.pages.len())
-                .map_err(|_| Errno::ENOMEM)?;
+            if child_pages.try_reserve_exact(vma.pages.len()).is_err() {
+                rollback_slices(forked_slices);
+                return Err(Errno::ENOMEM);
+            }
 
-            let shared_eff = effective_pte_prot(vma.prot, true);
+            let shared_eff = effective_pte_prot(vma.prot, !is_shared);
             for (i, &slot) in vma.pages.iter().enumerate() {
                 match slot {
                     PageSlot::DemandZero => child_pages.push(PageSlot::DemandZero),
                     PageSlot::Present { frame, cow } => {
                         let gpa = frame.gpa();
-                        let rc = alloc.ref_count(gpa).map_err(Errno::from)?;
+                        let rc = match alloc.ref_count(gpa) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                rollback_slices(forked_slices);
+                                return Err(Errno::from(err));
+                            }
+                        };
                         if rc == 0 {
+                            rollback_slices(forked_slices);
                             return Err(Errno::EAGAIN);
                         }
                         let pending = pending_incs.get(&gpa).copied().unwrap_or(0);
-                        let next_pending = pending.checked_add(1).ok_or(Errno::EAGAIN)?;
-                        rc.checked_add(next_pending).ok_or(Errno::EAGAIN)?;
+                        let Some(next_pending) = pending.checked_add(1) else {
+                            rollback_slices(forked_slices);
+                            return Err(Errno::EAGAIN);
+                        };
+                        if rc.checked_add(next_pending).is_none() {
+                            rollback_slices(forked_slices);
+                            return Err(Errno::EAGAIN);
+                        }
                         pending_incs.insert(gpa, next_pending);
 
                         if vma.is_mapped() {
                             let va = vma.start + (i as u64) * PAGE_SIZE;
                             let old_eff = effective_pte_prot(vma.prot, cow);
-                            if old_eff != shared_eff {
-                                src_ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-                                src_rollback.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                            if !is_shared && old_eff != shared_eff {
+                                if src_ops.try_reserve(1).is_err()
+                                    || src_rollback.try_reserve(1).is_err()
+                                {
+                                    rollback_slices(forked_slices);
+                                    return Err(Errno::ENOMEM);
+                                }
                                 src_ops.push(MmuOp::protect(va, gpa, shared_eff));
                                 src_rollback.push(MmuOp::protect(va, gpa, old_eff));
                             }
-                            dst_ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                            if dst_ops.try_reserve(1).is_err() {
+                                rollback_slices(forked_slices);
+                                return Err(Errno::ENOMEM);
+                            }
                             dst_ops.push(MmuOp::map(va, gpa, shared_eff));
                         }
 
-                        child_pages.push(PageSlot::Present { frame, cow: true });
+                        child_pages.push(PageSlot::Present {
+                            frame,
+                            cow: !is_shared,
+                        });
                     }
                 }
             }
@@ -1578,6 +1810,7 @@ impl VmMapSet {
                     prot: vma.prot,
                     flags: vma.flags,
                     file_backing: vma.file_backing,
+                    shared_anon: child_shared_anon,
                     pages: child_pages,
                 },
             );
@@ -1589,6 +1822,7 @@ impl VmMapSet {
                 if applied > 0 {
                     let _ = run_map_batch_resumable(space, src_asid, &src_rollback[..applied]);
                 }
+                rollback_slices(forked_slices);
                 return Err(Errno::from(err));
             }
         }
@@ -1602,6 +1836,7 @@ impl VmMapSet {
                 if !src_rollback.is_empty() {
                     let _ = run_map_batch_resumable(space, src_asid, &src_rollback);
                 }
+                rollback_slices(forked_slices);
                 return Err(Errno::from(err));
             }
         }
@@ -1613,6 +1848,9 @@ impl VmMapSet {
             }
         }
         for vma in self.mappings.values_mut() {
+            if vma.flags.contains(MmapFlags::SHARED) {
+                continue;
+            }
             for slot in &mut vma.pages {
                 if let PageSlot::Present { cow, .. } = slot {
                     *cow = true;
@@ -1685,8 +1923,29 @@ impl VmMapSet {
             return Ok(true);
         };
 
-        // Sparse reservations own zero PTEs and zero physical frames, so release in O(1).
+        // Sparse reservations own zero PTEs and zero per-VMA Present slots. If backed by a lazy
+        // SharedAnonBacking, detach its slice and scrub up to MMU_WORK_BUDGET uncovered frames per
+        // step before removing the VMA.
         if vma.is_sparse() {
+            if let Some(ref backing) = vma.shared_anon {
+                let obj_start = backing.obj_start_page;
+                let obj_end = obj_start + ((vma.end - vma.start) / PAGE_SIZE);
+                let detached = backing.detached();
+                backing.remove_slice();
+                let has_more = detached.scrub_uncovered_in_range(
+                    obj_start,
+                    obj_end,
+                    MMU_WORK_BUDGET as usize,
+                    space,
+                    alloc,
+                )?;
+                if has_more {
+                    if let Some(v) = self.mappings.get_mut(&start) {
+                        v.shared_anon = Some(detached);
+                    }
+                    return Ok(false);
+                }
+            }
             let _ = self.mappings.remove(&start);
             if self.mappings.is_empty() {
                 self.brk_base = 0;
@@ -1944,8 +2203,16 @@ impl VmMapSet {
             };
             let left_end = start.max(vma.start);
             let right_start = end.min(vma.end);
-            if vma.is_sparse() {
+            let is_sparse = vma.is_sparse();
+            let old_shared = vma.shared_anon;
+            if is_sparse {
                 if right_start < vma.end {
+                    let right_shared = old_shared.as_ref().map(|b| {
+                        b.sub_slice(
+                            (right_start - vma.start) / PAGE_SIZE,
+                            (vma.end - right_start) / PAGE_SIZE,
+                        )
+                    });
                     self.mappings.insert(
                         right_start,
                         VmMapping {
@@ -1954,11 +2221,15 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            shared_anon: right_shared,
                             pages: Vec::new(),
                         },
                     );
                 }
                 if vma.start < left_end {
+                    let left_shared = old_shared
+                        .as_ref()
+                        .map(|b| b.sub_slice(0, (left_end - vma.start) / PAGE_SIZE));
                     self.mappings.insert(
                         vma.start,
                         VmMapping {
@@ -1967,9 +2238,22 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            shared_anon: left_shared,
                             pages: Vec::new(),
                         },
                     );
+                }
+                if let Some(b) = old_shared {
+                    let rem_start = b.obj_start_page + (left_end - vma.start) / PAGE_SIZE;
+                    let rem_end = b.obj_start_page + (right_start - vma.start) / PAGE_SIZE;
+                    b.remove_slice();
+                    if let Err(err) =
+                        b.scrub_uncovered_in_range(rem_start, rem_end, usize::MAX, space, alloc)
+                    {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1994,6 +2278,7 @@ impl VmMapSet {
                                     prot: vma.prot,
                                     flags: vma.flags,
                                     file_backing: vma.file_backing,
+                                    shared_anon: old_shared,
                                     pages: {
                                         let mut restored = pages;
                                         restored.extend(right_pages);
@@ -2006,6 +2291,12 @@ impl VmMapSet {
                     },
                     None => None,
                 };
+                let right_shared = old_shared.as_ref().map(|b| {
+                    b.sub_slice(
+                        (right_start - vma.start) / PAGE_SIZE,
+                        (vma.end - right_start) / PAGE_SIZE,
+                    )
+                });
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -2014,6 +2305,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: right_backing,
+                        shared_anon: right_shared,
                         pages: right_pages,
                     },
                 );
@@ -2027,6 +2319,9 @@ impl VmMapSet {
             }
 
             if !pages.is_empty() {
+                let left_shared = old_shared
+                    .as_ref()
+                    .map(|b| b.sub_slice(0, (left_end - vma.start) / PAGE_SIZE));
                 self.mappings.insert(
                     vma.start,
                     VmMapping {
@@ -2035,9 +2330,22 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        shared_anon: left_shared,
                         pages,
                     },
                 );
+            }
+            if let Some(b) = old_shared {
+                let rem_start = b.obj_start_page + (left_end - vma.start) / PAGE_SIZE;
+                let rem_end = b.obj_start_page + (right_start - vma.start) / PAGE_SIZE;
+                b.remove_slice();
+                if let Err(err) =
+                    b.scrub_uncovered_in_range(rem_start, rem_end, usize::MAX, space, alloc)
+                {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
 
@@ -2157,8 +2465,32 @@ impl VmMapSet {
             }
             let left_end = start.max(vma.start);
             let right_start = end.min(vma.end);
-            if vma.is_sparse() {
+            let is_whole = left_end == vma.start && right_start == vma.end;
+            let is_sparse = vma.is_sparse();
+            let old_shared = vma.shared_anon;
+            if is_sparse {
+                if is_whole {
+                    self.mappings.insert(
+                        vma.start,
+                        VmMapping {
+                            start: vma.start,
+                            end: vma.end,
+                            prot: new_prot,
+                            flags: vma.flags,
+                            file_backing: None,
+                            shared_anon: old_shared,
+                            pages: Vec::new(),
+                        },
+                    );
+                    continue;
+                }
                 if right_start < vma.end {
+                    let right_shared = old_shared.as_ref().map(|b| {
+                        b.sub_slice(
+                            (right_start - vma.start) / PAGE_SIZE,
+                            (vma.end - right_start) / PAGE_SIZE,
+                        )
+                    });
                     self.mappings.insert(
                         right_start,
                         VmMapping {
@@ -2167,11 +2499,18 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            shared_anon: right_shared,
                             pages: Vec::new(),
                         },
                     );
                 }
                 if left_end < right_start {
+                    let mid_shared = old_shared.as_ref().map(|b| {
+                        b.sub_slice(
+                            (left_end - vma.start) / PAGE_SIZE,
+                            (right_start - left_end) / PAGE_SIZE,
+                        )
+                    });
                     self.mappings.insert(
                         left_end,
                         VmMapping {
@@ -2180,11 +2519,15 @@ impl VmMapSet {
                             prot: new_prot,
                             flags: vma.flags,
                             file_backing: None,
+                            shared_anon: mid_shared,
                             pages: Vec::new(),
                         },
                     );
                 }
                 if vma.start < left_end {
+                    let left_shared = old_shared
+                        .as_ref()
+                        .map(|b| b.sub_slice(0, (left_end - vma.start) / PAGE_SIZE));
                     self.mappings.insert(
                         vma.start,
                         VmMapping {
@@ -2193,10 +2536,29 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            shared_anon: left_shared,
                             pages: Vec::new(),
                         },
                     );
                 }
+                if let Some(b) = old_shared {
+                    b.remove_slice();
+                }
+                continue;
+            }
+            if is_whole {
+                self.mappings.insert(
+                    vma.start,
+                    VmMapping {
+                        start: vma.start,
+                        end: vma.end,
+                        prot: new_prot,
+                        flags: vma.flags,
+                        file_backing: vma.file_backing,
+                        shared_anon: old_shared,
+                        pages: vma.pages,
+                    },
+                );
                 continue;
             }
             let mut pages = vma.pages;
@@ -2209,6 +2571,12 @@ impl VmMapSet {
                     debug_assert!(b.checked_advance(right_start - vma.start).is_some());
                     b.checked_advance(right_start - vma.start).unwrap_or(b)
                 });
+                let right_shared = old_shared.as_ref().map(|b| {
+                    b.sub_slice(
+                        (right_start - vma.start) / PAGE_SIZE,
+                        (vma.end - right_start) / PAGE_SIZE,
+                    )
+                });
                 self.mappings.insert(
                     right_start,
                     VmMapping {
@@ -2217,6 +2585,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: right_backing,
+                        shared_anon: right_shared,
                         pages: right_pages,
                     },
                 );
@@ -2228,6 +2597,12 @@ impl VmMapSet {
                     debug_assert!(b.checked_advance(left_end - vma.start).is_some());
                     b.checked_advance(left_end - vma.start).unwrap_or(b)
                 });
+                let mid_shared = old_shared.as_ref().map(|b| {
+                    b.sub_slice(
+                        (left_end - vma.start) / PAGE_SIZE,
+                        (right_start - left_end) / PAGE_SIZE,
+                    )
+                });
                 self.mappings.insert(
                     left_end,
                     VmMapping {
@@ -2236,12 +2611,16 @@ impl VmMapSet {
                         prot: new_prot,
                         flags: vma.flags,
                         file_backing: mid_backing,
+                        shared_anon: mid_shared,
                         pages: mid_pages,
                     },
                 );
             }
 
             if !pages.is_empty() {
+                let left_shared = old_shared
+                    .as_ref()
+                    .map(|b| b.sub_slice(0, (left_end - vma.start) / PAGE_SIZE));
                 self.mappings.insert(
                     vma.start,
                     VmMapping {
@@ -2250,9 +2629,13 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        shared_anon: left_shared,
                         pages,
                     },
                 );
+            }
+            if let Some(b) = old_shared {
+                b.remove_slice();
             }
         }
         self.coalesce_touching(start, end);
@@ -2277,6 +2660,7 @@ impl VmMapSet {
             let cur_len = cur.len();
             let cur_backing = cur.file_backing;
             let cur_sparse = cur.is_sparse();
+            let cur_shared_anon = cur.shared_anon.is_some();
 
             let can_merge = self.mappings.get(&cur_end).is_some_and(|next| {
                 let backing_ok = match (cur_backing, next.file_backing) {
@@ -2288,6 +2672,8 @@ impl VmMapSet {
                     && next.prot == cur_prot
                     && next.flags == cur_flags
                     && next.is_sparse() == cur_sparse
+                    && !cur_shared_anon
+                    && next.shared_anon.is_none()
                     && backing_ok
             });
 
@@ -2546,6 +2932,17 @@ mod tests {
             vmas.mmap(vm, &mut alloc, ASID, 0, USER_VA_LIMIT, RW, ANON_PRIV),
             Err(Errno::ENOMEM)
         );
+        assert!(vmas
+            .mmap(
+                vm,
+                &mut alloc,
+                ASID,
+                0,
+                PAGE_SIZE,
+                RW,
+                MmapFlags::SHARED | MmapFlags::ANONYMOUS
+            )
+            .is_ok());
         assert_eq!(
             vmas.mmap(
                 vm,
@@ -2554,7 +2951,7 @@ mod tests {
                 0,
                 PAGE_SIZE,
                 RW,
-                MmapFlags::SHARED | MmapFlags::ANONYMOUS
+                MmapFlags::SHARED | MmapFlags::PRIVATE | MmapFlags::ANONYMOUS
             ),
             Err(Errno::EINVAL)
         );
@@ -3213,6 +3610,7 @@ mod tests {
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
                 file_backing: None,
+                shared_anon: None,
                 pages: Vec::new(),
             },
         );
@@ -3421,6 +3819,7 @@ mod tests {
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
                 file_backing: None,
+                shared_anon: None,
                 pages: Vec::new(),
             },
         );
@@ -3428,5 +3827,415 @@ mod tests {
             span_vmas.find_free_range(USER_MMAP_MIN + PAGE_SIZE, DEFAULT_MMAP_BASE, PAGE_SIZE),
             None
         );
+    }
+
+    #[test]
+    fn shared_anon_fork_materialization_rolls_back_on_dst_batch_enomem() {
+        use std::cell::Cell;
+        struct EnomemAfterOneDstMap {
+            inner: MockUserSpace,
+            dst_asid: u16,
+            dst_maps_seen: Cell<usize>,
+        }
+        impl VmSpaceOps for EnomemAfterOneDstMap {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                self.inner.untyped_ram_range()
+            }
+            fn map_untyped(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                gpa: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.map_untyped(asid, vaddr, gpa, prot)
+            }
+            fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                if asid == self.dst_asid {
+                    let seen = self.dst_maps_seen.get();
+                    if seen == 0 && !ops.is_empty() {
+                        let _ = self.inner.map_batch(asid, &ops[..1])?;
+                        self.dst_maps_seen.set(1);
+                        return Ok(MmuProgress {
+                            done: 1,
+                            resume_vaddr: ops[0].vaddr + PAGE_SIZE,
+                            status: HvStatus::Enomem as u32,
+                        });
+                    }
+                    return Ok(MmuProgress {
+                        done: 0,
+                        resume_vaddr: 0,
+                        status: HvStatus::Enomem as u32,
+                    });
+                }
+                self.inner.map_batch(asid, ops)
+            }
+            fn unmap(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.unmap(asid, vaddr, len)
+            }
+            fn protect(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.protect(asid, vaddr, len, prot)
+            }
+            fn run_user(
+                &mut self,
+                asid: u16,
+                regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                self.inner.run_user(asid, regs)
+            }
+            fn copy_from_user(&self, asid: u16, va: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.copy_from_user(asid, va, dst)
+            }
+            fn copy_to_user(&mut self, asid: u16, va: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.copy_to_user(asid, va, src)
+            }
+            fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.read_untyped(gpa, dst)
+            }
+            fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.write_untyped(gpa, src)
+            }
+            fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+                self.inner.zero_untyped_page(gpa)
+            }
+            fn copy_untyped_page(&mut self, src: u64, dst: u64) -> Result<(), FrameError> {
+                self.inner.copy_untyped_page(src, dst)
+            }
+        }
+
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = EnomemAfterOneDstMap {
+            inner: MockUserSpace::new(base, len as usize, 64),
+            dst_asid: 2,
+            dst_maps_seen: Cell::new(0),
+        };
+        let mut parent = VmMapSet::new();
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                ASID,
+                0,
+                2 * PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(
+                &mut space,
+                ASID,
+                addr,
+                2 * PAGE_SIZE,
+                ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap(),
+            )
+            .unwrap();
+        // Fault only page 0 before fork.
+        assert!(matches!(
+            parent
+                .handle_page_fault(&mut space, &mut alloc, ASID, addr, 0x6)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        let free_before = alloc.free_pages();
+        let p0_before = parent.mappings.get(&addr).unwrap().pages[0];
+        assert!(matches!(p0_before, PageSlot::Present { .. }));
+        assert!(matches!(
+            parent.mappings.get(&addr).unwrap().pages[1],
+            PageSlot::DemandZero
+        ));
+
+        let mut child = VmMapSet::new();
+        assert_eq!(
+            parent.share_cow_into(&mut space, &mut alloc, ASID, 2, &mut child),
+            Err(Errno::ENOMEM)
+        );
+        assert!(child.is_empty());
+        assert_eq!(alloc.free_pages(), free_before);
+        let vma = parent.mappings.get(&addr).unwrap();
+        assert_eq!(vma.pages[0], p0_before);
+        assert!(matches!(vma.pages[1], PageSlot::DemandZero));
+        assert_eq!(vma.shared_anon.as_ref().unwrap().slice_count(), 1);
+        // Page 1 must remain unmapped in parent after rollback.
+        let mut tmp = [0u8; 4];
+        assert!(space
+            .copy_from_user(ASID, addr + PAGE_SIZE, &mut tmp)
+            .is_err());
+    }
+
+    #[test]
+    fn sparse_shared_anon_fork_shares_backing_in_both_orders() {
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = MockUserSpace::new(base, len as usize, 64);
+        let free_start = alloc.free_pages();
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let rw = ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap();
+
+        // Order 1: mmap(PROT_NONE, MAP_SHARED_ANON) -> fork() -> mprotect(RW) in both -> child faults & writes 99 -> child exits -> parent faults & reads 99.
+        let mut parent = VmMapSet::new();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                1,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        assert!(parent.mappings.get(&addr).unwrap().is_sparse());
+        let mut child = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, 1, 2, &mut child)
+            .unwrap();
+        assert_eq!(alloc.free_pages(), free_start);
+        parent.mprotect(&mut space, 1, addr, PAGE_SIZE, rw).unwrap();
+        child.mprotect(&mut space, 2, addr, PAGE_SIZE, rw).unwrap();
+        assert!(matches!(
+            child
+                .handle_page_fault(&mut space, &mut alloc, 2, addr, 0x6)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        space.copy_to_user(2, addr, &99u32.to_le_bytes()).unwrap();
+        // Child exits BEFORE parent faults!
+        while !child.teardown_step(&mut space, &mut alloc, 2).unwrap() {}
+        assert!(matches!(
+            parent
+                .handle_page_fault(&mut space, &mut alloc, 1, addr, 0x4)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        let mut buf = [0u8; 4];
+        space.copy_from_user(1, addr, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 99);
+
+        // Order 2: mmap(PROT_NONE, MAP_SHARED_ANON) -> mprotect(RW) -> fork() (0 faults) -> child faults & writes 77 -> parent faults & reads 77.
+        let addr2 = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                1,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(&mut space, 1, addr2, PAGE_SIZE, rw)
+            .unwrap();
+        let mut child2 = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, 1, 3, &mut child2)
+            .unwrap();
+        assert!(matches!(
+            child2
+                .handle_page_fault(&mut space, &mut alloc, 3, addr2, 0x6)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        space.copy_to_user(3, addr2, &77u32.to_le_bytes()).unwrap();
+        while !child2.teardown_step(&mut space, &mut alloc, 3).unwrap() {}
+        assert!(matches!(
+            parent
+                .handle_page_fault(&mut space, &mut alloc, 1, addr2, 0x4)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        space.copy_from_user(1, addr2, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 77);
+
+        while !parent.teardown_step(&mut space, &mut alloc, 1).unwrap() {}
+        assert_eq!(alloc.free_pages(), free_start);
+    }
+
+    #[test]
+    fn sparse_shared_anon_map_untyped_zero_progress_rolls_back() {
+        struct ZeroProgressMapUntyped {
+            inner: MockUserSpace,
+        }
+        impl VmSpaceOps for ZeroProgressMapUntyped {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                self.inner.untyped_ram_range()
+            }
+            fn map_untyped(
+                &mut self,
+                _asid: u16,
+                vaddr: u64,
+                _gpa: u64,
+                _prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                Ok(MmuProgress {
+                    done: 0,
+                    resume_vaddr: vaddr,
+                    status: HvStatus::Enomem as u32,
+                })
+            }
+            fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                self.inner.map_batch(asid, ops)
+            }
+            fn unmap(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.unmap(asid, vaddr, len)
+            }
+            fn protect(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.protect(asid, vaddr, len, prot)
+            }
+            fn run_user(
+                &mut self,
+                asid: u16,
+                regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                self.inner.run_user(asid, regs)
+            }
+            fn copy_from_user(&self, asid: u16, va: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.copy_from_user(asid, va, dst)
+            }
+            fn copy_to_user(&mut self, asid: u16, va: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.copy_to_user(asid, va, src)
+            }
+            fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.read_untyped(gpa, dst)
+            }
+            fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.write_untyped(gpa, src)
+            }
+            fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+                self.inner.zero_untyped_page(gpa)
+            }
+            fn copy_untyped_page(&mut self, src: u64, dst: u64) -> Result<(), FrameError> {
+                self.inner.copy_untyped_page(src, dst)
+            }
+        }
+
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = ZeroProgressMapUntyped {
+            inner: MockUserSpace::new(base, len as usize, 64),
+        };
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let rw = ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap();
+        let mut parent = VmMapSet::new();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                ASID,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(&mut space, ASID, addr, PAGE_SIZE, rw)
+            .unwrap();
+        let free_before = alloc.free_pages();
+        // Lazy fork succeeds in O(1) with zero frame allocation.
+        let mut child = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, ASID, 2, &mut child)
+            .unwrap();
+        assert_eq!(alloc.free_pages(), free_before);
+        // Zero-progress on map_untyped during demand fault rolls back cleanly.
+        assert_eq!(
+            parent.handle_page_fault(&mut space, &mut alloc, ASID, addr, 0x6),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(alloc.free_pages(), free_before);
+        assert!(matches!(
+            parent.mappings.get(&addr).unwrap().pages[0],
+            PageSlot::DemandZero
+        ));
+    }
+
+    #[test]
+    fn shared_anon_1gib_prot_none_fork_child_exit_then_parent_fault() {
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = MockUserSpace::new(base, len as usize, 64);
+        let free_start = alloc.free_pages();
+        let one_gib = 1024u64 * 1024 * 1024;
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let rw = ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap();
+
+        let mut parent = VmMapSet::new();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                1,
+                0,
+                one_gib,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        assert!(parent.mappings.get(&addr).unwrap().is_sparse());
+        assert_eq!(alloc.free_pages(), free_start);
+
+        let mut child = VmMapSet::new();
+        parent
+            .share_cow_into(&mut space, &mut alloc, 1, 2, &mut child)
+            .unwrap();
+        assert_eq!(alloc.free_pages(), free_start);
+
+        // Promote only the first 4 KiB page in both processes.
+        parent.mprotect(&mut space, 1, addr, PAGE_SIZE, rw).unwrap();
+        child.mprotect(&mut space, 2, addr, PAGE_SIZE, rw).unwrap();
+        assert!(matches!(
+            child
+                .handle_page_fault(&mut space, &mut alloc, 2, addr, 0x6)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        space.copy_to_user(2, addr, &77u32.to_le_bytes()).unwrap();
+
+        // Child exits and tears down completely BEFORE parent faults that page.
+        while !child.teardown_step(&mut space, &mut alloc, 2).unwrap() {}
+        // Shared backing still holds the frame so parent sees 77.
+        assert!(matches!(
+            parent
+                .handle_page_fault(&mut space, &mut alloc, 1, addr, 0x4)
+                .unwrap(),
+            crate::PageFaultOutcome::DemandZero { .. }
+        ));
+        let mut buf = [0u8; 4];
+        space.copy_from_user(1, addr, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 77);
+
+        // Parent tears down completely: every single frame must be reclaimed.
+        while !parent.teardown_step(&mut space, &mut alloc, 1).unwrap() {}
+        assert_eq!(alloc.free_pages(), free_start);
     }
 }

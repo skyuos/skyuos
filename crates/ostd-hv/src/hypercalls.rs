@@ -12,6 +12,31 @@
 
 use hv_abi::{HvCall, HvStatus, MmuProgress, ProtFlags, UserExitInfo};
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Encodes `(ctx_id & 0x7FFF_FFFF_FFFF_FFFF) | (reset_flag << 63)` forwarded in `R10` on the
+/// next `HvCall::RunUserAsid` invocation.
+static NEXT_RUN_USER_CTX: AtomicU64 = AtomicU64::new(0);
+/// Encodes a dead `ctx_id` to reclaim (`0` = none) forwarded in `R8` on the next
+/// `HvCall::RunUserAsid` invocation.
+static NEXT_RUN_USER_FREE: AtomicU64 = AtomicU64::new(0);
+/// Encodes a parent `ctx_id` whose XSAVE image should be cloned into the entering child (`0` = none),
+/// forwarded in `R9` on the next `HvCall::RunUserAsid` invocation.
+static NEXT_RUN_USER_CLONE: AtomicU64 = AtomicU64::new(0);
+
+/// Configures the per-task XSAVE context tag (`r10`), optional reclaimed context ID (`r8`),
+/// and optional parent context ID to clone (`r9`) for the next `HvCall::RunUserAsid` hypercall.
+pub fn set_next_run_user_ctx(ctx_tag: u64, free_ctx_id: u64) {
+    set_next_run_user_ctx_with_clone(ctx_tag, free_ctx_id, 0);
+}
+
+/// Same as [`set_next_run_user_ctx`] with an explicit `clone_from_ctx_id` passed in `R9`.
+pub fn set_next_run_user_ctx_with_clone(ctx_tag: u64, free_ctx_id: u64, clone_from_ctx_id: u64) {
+    NEXT_RUN_USER_CTX.store(ctx_tag, Ordering::Release);
+    NEXT_RUN_USER_FREE.store(free_ctx_id, Ordering::Release);
+    NEXT_RUN_USER_CLONE.store(clone_from_ctx_id, Ordering::Release);
+}
+
 /// Invokes a raw hypercall via x86-64 `SYSCALL`.
 ///
 /// Takes input registers `[rax, rdi, rsi, rdx, r10]` and returns `cvm-hv`'s actual
@@ -37,7 +62,15 @@ pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
     let mut rdi = regs[1];
     let mut rsi = regs[2];
     let mut rdx = regs[3];
-    let r10 = regs[4];
+    let (r10, r8, r9) = if rax == hv_abi::HvCallNumber::RunUserAsid.as_u64() && regs[4] == 0 {
+        (
+            NEXT_RUN_USER_CTX.swap(0, Ordering::AcqRel),
+            NEXT_RUN_USER_FREE.swap(0, Ordering::AcqRel),
+            NEXT_RUN_USER_CLONE.swap(0, Ordering::AcqRel),
+        )
+    } else {
+        (regs[4], 0, 0)
+    };
 
     // SAFETY: Caller guarantees the ABI and memory-safety preconditions above.
     // All hardware-clobbered (`rcx`, `r11`) and caller-saved (`r8`, `r9`, `r10`)
@@ -51,9 +84,9 @@ pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
             inout("rsi") rsi,
             inout("rdx") rdx,
             inlateout("r10") r10 => _,
+            inlateout("r8") r8 => _,
+            inlateout("r9") r9 => _,
             lateout("rcx") _,
-            lateout("r8") _,
-            lateout("r9") _,
             lateout("r11") _,
             options(nostack),
         );

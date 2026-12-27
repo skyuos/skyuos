@@ -163,6 +163,25 @@ impl OstdUserFrame {
     pub const fn gpa_split(&self) -> &GpaSplit {
         &self.gpa_split
     }
+
+    /// Consumes `self` into its disjoint components so `agent-kernel` can wrap
+    /// [`OstdUserSpace`] with a heap-backed shadow translation map exceeding
+    /// [`crate::USER_SHADOW_MAP_CAPACITY`] (`256` pages).
+    pub fn into_parts(
+        self,
+    ) -> (
+        BootInfo,
+        OstdUserSpace<'static>,
+        OstdUserDmaRegion,
+        VcpuStateView<'static>,
+    ) {
+        (
+            self.boot_info,
+            self.user_space,
+            self.dma_region,
+            self.vcpu_state,
+        )
+    }
 }
 
 impl VerifiedFrame for OstdUserFrame {

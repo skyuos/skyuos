@@ -1277,6 +1277,7 @@ fn push_segment_vma(
         prot,
         flags: MmapFlags::PRIVATE,
         file_backing,
+        shared_anon: None,
         pages: slots,
     })
 }
@@ -1704,6 +1705,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         prot: ProtFlags::NONE,
         flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
         file_backing: None,
+        shared_anon: None,
         pages: alloc::vec![PageSlot::DemandZero],
     })?;
 
@@ -1713,6 +1715,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         prot: stack_prot,
         flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
         file_backing: None,
+        shared_anon: None,
         pages: slots,
     })?;
 

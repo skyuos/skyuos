@@ -55,8 +55,10 @@ use crate::futex_rseq::{
     read_user_timespec, read_user_u64, rseq_preempt_abort_if_in_cs_with_cow,
     sys_arch_prctl_with_cow, sys_futex_with_resolver, sys_get_robust_list_with_cow,
     sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address, wake_cleared_child_tids,
-    FutexTable, RseqTable, SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
+    walk_robust_list_on_exit_with_cow, FutexTable, RseqTable, SYS_GET_ROBUST_LIST,
+    SYS_SET_ROBUST_LIST,
 };
+use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
     generate_boot_id, resolve_pseudo_path, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid,
     sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid,
@@ -74,15 +76,15 @@ use crate::process::{
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
-    normalize_posix_path, on_alt_stack, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
-    sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoTable,
-    PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, MAX_POLL_FDS,
-    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-    SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    normalize_posix_path, on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat,
+    sys_getrusage, sys_ioctl, sys_newfstatat, sys_readlinkat, sys_sched_getaffinity,
+    validate_new_sigstack, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
+    ThreadGroupRusage, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE,
+    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
+    PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
-    clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_REALTIME,
+    clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
     DEFAULT_QUANTUM_NS, NSEC_PER_SEC,
 };
 use crate::signals::{
@@ -97,21 +99,22 @@ use crate::socket_syscalls::{
 };
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
-    SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CHDIR, SYS_CLOCK_GETTIME, SYS_CLONE,
-    SYS_CLONE3, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE1,
-    SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT,
-    SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCNTL, SYS_FDATASYNC, SYS_FORK, SYS_FSTAT,
-    SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID,
-    SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID,
-    SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID,
-    SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_IOCTL, SYS_KILL,
-    SYS_LISTEN, SYS_LSEEK, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP,
-    SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL,
-    SYS_PREAD64, SYS_PRLIMIT64, SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV,
-    SYS_RECVFROM, SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SET_TID_ADDRESS,
-    SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_STATX, SYS_SYSINFO, SYS_TGKILL, SYS_TRUNCATE,
+    SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CHDIR, SYS_CLOCK_GETTIME,
+    SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT, SYS_DUP, SYS_DUP2,
+    SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2,
+    SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCNTL, SYS_FDATASYNC,
+    SYS_FORK, SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD,
+    SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID,
+    SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID,
+    SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID,
+    SYS_GETTIMEOFDAY, SYS_GETUID, SYS_IOCTL, SYS_KILL, SYS_LISTEN, SYS_LSEEK, SYS_MADVISE,
+    SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT,
+    SYS_OPENAT, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64,
+    SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG,
+    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
+    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SENDMSG,
+    SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN,
+    SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX, SYS_SYSINFO, SYS_TGKILL, SYS_TRUNCATE,
     SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
@@ -624,6 +627,10 @@ enum PendingSyscall {
         iov_va: u64,
         iovcnt: i32,
     },
+    Sleep {
+        deadline_mono_ns: u64,
+        rem_va: u64,
+    },
 }
 
 /// Safe guest agent kernel managing the root `SnapFs` volume, processes,
@@ -670,6 +677,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     max_steps: Option<usize>,
     init_exit_code: Option<i32>,
     init_exit_published: bool,
+    next_xsave_ctx_id: u64,
 }
 
 impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
@@ -811,7 +819,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let (fs_infos, init_fs_info) = FsInfoTable::new(fs_ctx.root());
         let mut task_runtime = BTreeMap::new();
-        task_runtime.insert(init_tid, TaskRuntimeState::new(b"init", init_fs_info));
+        let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
+        init_rt.xsave_ctx_id = 1;
+        task_runtime.insert(init_tid, init_rt);
 
         Ok(Self {
             frame,
@@ -826,7 +836,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: PipeTable::new(),
             eventfds: EventFdTable::new(),
             epolls: EpollTable::new(),
-            sockets: None,
+            sockets: Some(SocketTable::new(BoxedSocketStack::new(NoNicSocketOps))),
             net_poll_deadline_ns: None,
             futexes: FutexTable::new(),
             rseqs: RseqTable::new(),
@@ -851,6 +861,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             max_steps: config.max_steps,
             init_exit_code: None,
             init_exit_published: false,
+            next_xsave_ctx_id: 2,
         })
     }
 
@@ -2615,6 +2626,52 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            PendingSyscall::Sleep {
+                deadline_mono_ns,
+                rem_va,
+            } => {
+                let now = self.frame.monotonic_ns();
+                if now >= deadline_mono_ns {
+                    self.sched.cancel_sleep(tid);
+                    return Ok(Some(0));
+                }
+                if has_signal {
+                    self.sched.cancel_sleep(tid);
+                    if rem_va != 0 {
+                        let rem = TimeSpec::from_ns(deadline_mono_ns.saturating_sub(now));
+                        let mut raw = [0u8; 16];
+                        raw[0..8].copy_from_slice(&rem.tv_sec.to_le_bytes());
+                        raw[8..16].copy_from_slice(&rem.tv_nsec.to_le_bytes());
+                        if let Some((_, vmas, _)) = self.procs.addr_space_mut(as_id) {
+                            let _ = ensure_user_writable_with_cow(
+                                self.frame.user_space_mut(),
+                                &mut self.frame_alloc,
+                                vmas,
+                                asid,
+                                rem_va,
+                                16,
+                            );
+                        }
+                        let _ = self.frame.user_space_mut().copy_to_user(asid, rem_va, &raw);
+                    }
+                    return Err(Errno::EINTR);
+                }
+                let rem = TimeSpec::from_ns(deadline_mono_ns.saturating_sub(now));
+                match self.sched.nanosleep(&mut self.frame, tid, rem)? {
+                    SleepOutcome::Immediate => Ok(Some(0)),
+                    SleepOutcome::Sleeping { .. } => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::Sleep {
+                                deadline_mono_ns,
+                                rem_va,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
         }
     }
 
@@ -2792,6 +2849,56 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.publish_init_exit_once(masked);
         }
 
+        // Perform bounded robust-futex wake while the exiting task's address space is still live.
+        let robust_tids: Vec<(TaskId, AddrSpaceId)> = if is_group {
+            self.procs
+                .thread_group(group_tgid)
+                .map(|g| {
+                    g.threads
+                        .iter()
+                        .filter_map(|&t| self.procs.process(t).map(|r| (t, r.addr_space)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.procs
+                .process(tid)
+                .map(|r| alloc::vec![(tid, r.addr_space)])
+                .unwrap_or_default()
+        };
+        for (rtid, ras_id) in robust_tids {
+            let Some(mut task_copy) = self
+                .procs
+                .process(rtid)
+                .filter(|r| r.task.robust_list_head != 0)
+                .map(|r| r.task.clone())
+            else {
+                continue;
+            };
+            let Some(mut tmp_vmas) = self
+                .procs
+                .addr_space_mut(ras_id)
+                .map(|(_, vmas, _)| core::mem::take(vmas))
+            else {
+                continue;
+            };
+            let _ = walk_robust_list_on_exit_with_cow(
+                &mut self.futexes,
+                self.frame.user_space_mut(),
+                &mut self.frame_alloc,
+                &mut tmp_vmas,
+                &mut self.sched,
+                &mut task_copy,
+                |_, _| None,
+            );
+            if let Some((_, vmas, _)) = self.procs.addr_space_mut(ras_id) {
+                *vmas = tmp_vmas;
+            }
+            if let Some(rec) = self.procs.process_mut(rtid) {
+                rec.task.robust_list_head = task_copy.robust_list_head;
+            }
+        }
+
         let mut hook = KernelOfdHook {
             fs_ctx: &mut self.fs_ctx,
             pseudo_fs: &mut self.pseudo_fs,
@@ -2833,6 +2940,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         group_tgid: TaskId,
     ) {
         let init_tid = init_pid();
+        let _ = self.epolls.flush_wakeups(&mut self.sched);
         if !outcome.cleared_child_tids.is_empty() {
             let _ = wake_cleared_child_tids(
                 &mut self.futexes,
@@ -2846,6 +2954,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.pending_syscall.remove(exited_tid);
             self.rseqs.remove_task(*exited_tid);
             if let Some(rt) = self.task_runtime.remove(exited_tid) {
+                self.frame
+                    .user_space_mut()
+                    .release_task_xsave(rt.xsave_ctx_id);
                 self.fs_infos.release(rt.fs_info);
                 exited_cpu_ns = exited_cpu_ns.saturating_add(rt.user_cpu_ns);
             }
@@ -2888,6 +2999,70 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                     }
                     let _ = self.sched.enqueue(waiter_tid);
+                }
+                if let Some(ppid) = parent_tgid {
+                    let (si_code, si_status) = match outcome.status {
+                        ExitStatus::Exited(c) => (1, c),                     // CLD_EXITED
+                        ExitStatus::Signaled { sig, .. } => (2, sig as i32), // CLD_KILLED
+                    };
+                    let info =
+                        crate::signals::SigInfo::for_child(group_tgid, 0, si_code, si_status);
+                    if let Ok(sig_out) = crate::signals::send_signal_group(
+                        &mut self.procs,
+                        &mut self.signals,
+                        ppid,
+                        crate::process::SIGCHLD,
+                        info,
+                    ) {
+                        for wtid in sig_out.wake_tids {
+                            let deliverable = self.procs.process(wtid).is_some_and(|rec| {
+                                let pending = self.signals.pending_mask(wtid, rec.task.tgid).bits();
+                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+                                (pending & (!rec.sigmask | uncatchable)) != 0
+                            });
+                            if !deliverable {
+                                continue;
+                            }
+                            if self.futexes.interrupt_waiter(wtid, &mut self.sched) {
+                                if let Some(rec) = self.procs.process_mut(wtid) {
+                                    rec.task.state = TaskState::Runnable;
+                                    rec.task.regs.rax = Errno::EINTR.to_linux_ret();
+                                }
+                                continue;
+                            }
+                            let is_pending_syscall = self.pending_syscall.contains_key(&wtid);
+                            let was_blocked = self
+                                .sched
+                                .task(wtid)
+                                .is_some_and(|st| st.state == TaskState::Blocked)
+                                || self
+                                    .procs
+                                    .process(wtid)
+                                    .is_some_and(|rec| rec.task.state == TaskState::Blocked);
+                            if was_blocked && !is_pending_syscall {
+                                self.sched.cancel_sleep(wtid);
+                            }
+                            if let Some(rec) = self.procs.process_mut(wtid) {
+                                if rec.task.state == TaskState::Blocked {
+                                    rec.task.state = TaskState::Runnable;
+                                    if !is_pending_syscall {
+                                        rec.task.regs.rax = Errno::EINTR.to_linux_ret();
+                                    }
+                                }
+                            }
+                            if let Some(st) = self.sched.task_mut(wtid) {
+                                if st.state == TaskState::Blocked {
+                                    st.state = TaskState::Runnable;
+                                    if !is_pending_syscall {
+                                        st.regs.rax = Errno::EINTR.to_linux_ret();
+                                    }
+                                }
+                            }
+                            if was_blocked {
+                                let _ = self.sched.enqueue(wtid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3177,6 +3352,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut pending_exit: Option<(ExitOutcome, Option<TaskId>, TaskId)> = None;
         let step_start_ns = self.frame.monotonic_ns();
         let step_tid = task.tid;
+        let ctx_id = self
+            .task_runtime
+            .get(&step_tid)
+            .map_or(0, |rt| rt.xsave_ctx_id);
+        self.frame.user_space_mut().set_current_task_ctx(ctx_id);
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -3208,6 +3388,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     pending_exit: &mut pending_exit,
                     read_only: self.read_only,
                     init_exit_published: &mut self.init_exit_published,
+                    next_xsave_ctx_id: &mut self.next_xsave_ctx_id,
                 },
                 CaptureFaultHandler(&captured_fault),
                 CaptureEventHandler(&captured_events),
@@ -3564,11 +3745,12 @@ fn parse_mmap_flags(raw: u32) -> Result<(MmapFlags, bool), Errno> {
     if is_shared == is_private {
         return Err(Errno::EINVAL);
     }
-    if is_shared {
-        return Err(Errno::ENOSYS);
-    }
     let is_anon = (raw & MAP_ANONYMOUS) != 0;
-    let mut flags = MmapFlags::PRIVATE;
+    let mut flags = if is_shared {
+        MmapFlags::SHARED
+    } else {
+        MmapFlags::PRIVATE
+    };
     if is_anon {
         flags |= MmapFlags::ANONYMOUS;
     }
@@ -3981,25 +4163,45 @@ fn ensure_user_writable_any<F: VerifiedFrame, B: BlockIo>(
     let last_page = last_byte & !(PAGE_SIZE - 1);
     let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EFAULT)?;
     while page_va <= last_page {
-        let (prot, has_file_backing) = {
+        let (prot, has_file_backing, slot) = {
             let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
-            (vma.prot, vma.file_backing.is_some())
+            let slot = vma.page_slot(page_va).ok_or(Errno::EFAULT)?;
+            (vma.prot, vma.file_backing.is_some(), slot)
         };
         if !prot.contains(ProtFlags::WRITE) {
             return Err(Errno::EFAULT);
         }
         if has_file_backing {
-            if let FileFaultOutcome::Sigbus { .. } = resolve_file_page_fault(
-                frame.user_space_mut(),
-                frame_alloc,
-                vmas,
-                file_cache,
-                fs,
-                asid,
-                page_va,
-                0x06, // write | user
-            )? {
-                return Err(Errno::EIO);
+            match slot {
+                crate::vm_mappings::PageSlot::Present { cow: false, .. } => {}
+                crate::vm_mappings::PageSlot::Present { cow: true, .. } => {
+                    if let FileFaultOutcome::Sigbus { .. } = resolve_file_page_fault(
+                        frame.user_space_mut(),
+                        frame_alloc,
+                        vmas,
+                        file_cache,
+                        fs,
+                        asid,
+                        page_va,
+                        0x07, // present | write | user
+                    )? {
+                        return Err(Errno::EIO);
+                    }
+                }
+                crate::vm_mappings::PageSlot::DemandZero => {
+                    if let FileFaultOutcome::Sigbus { .. } = resolve_file_page_fault(
+                        frame.user_space_mut(),
+                        frame_alloc,
+                        vmas,
+                        file_cache,
+                        fs,
+                        asid,
+                        page_va,
+                        0x06, // write | user
+                    )? {
+                        return Err(Errno::EIO);
+                    }
+                }
             }
         } else {
             ensure_user_writable_with_cow(
@@ -4017,6 +4219,115 @@ fn ensure_user_writable_any<F: VerifiedFrame, B: BlockIo>(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_user_readable_any<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    as_id: AddrSpaceId,
+    asid: u16,
+    user_va: u64,
+    len: usize,
+) -> Result<(), Errno> {
+    if len == 0 {
+        return Ok(());
+    }
+    validate_user_range(user_va, len)?;
+    let last_byte = user_va + (len as u64 - 1);
+    let mut page_va = user_va & !(PAGE_SIZE - 1);
+    let last_page = last_byte & !(PAGE_SIZE - 1);
+    let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EFAULT)?;
+    while page_va <= last_page {
+        let (prot, has_file_backing, slot) = {
+            let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
+            let slot = vma.page_slot(page_va).ok_or(Errno::EFAULT)?;
+            (vma.prot, vma.file_backing.is_some(), slot)
+        };
+        if !prot.contains(ProtFlags::READ) {
+            return Err(Errno::EFAULT);
+        }
+        if matches!(slot, crate::vm_mappings::PageSlot::DemandZero) {
+            if has_file_backing {
+                if let FileFaultOutcome::Sigbus { .. } = resolve_file_page_fault(
+                    frame.user_space_mut(),
+                    frame_alloc,
+                    vmas,
+                    file_cache,
+                    fs,
+                    asid,
+                    page_va,
+                    0x04, // read | user
+                )? {
+                    return Err(Errno::EFAULT);
+                }
+            } else {
+                resolve_page_fault(
+                    frame.user_space_mut(),
+                    frame_alloc,
+                    vmas,
+                    asid,
+                    page_va,
+                    0x04, // read | user
+                )?;
+            }
+        }
+        match page_va.checked_add(PAGE_SIZE) {
+            Some(next) => page_va = next,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_cstr_from_user_faulting<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    as_id: AddrSpaceId,
+    asid: u16,
+    user_va: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, Errno> {
+    if user_va == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let mut out = Vec::new();
+    let mut cur = user_va;
+    let mut buf = [0u8; 64];
+    while out.len() <= max_len {
+        let page_rem = (PAGE_SIZE - (cur & (PAGE_SIZE - 1))) as usize;
+        let max_rem = (max_len + 1) - out.len();
+        let take = page_rem.min(max_rem).min(buf.len());
+        ensure_user_readable_any(
+            frame,
+            procs,
+            frame_alloc,
+            file_cache,
+            fs,
+            as_id,
+            asid,
+            cur,
+            take,
+        )?;
+        frame
+            .user_space()
+            .copy_from_user(asid, cur, &mut buf[..take])
+            .map_err(Errno::from)?;
+        if let Some(nul) = buf[..take].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&buf[..nul]);
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..take]);
+        cur = cur.checked_add(take as u64).ok_or(Errno::EFAULT)?;
+    }
+    Err(Errno::ENAMETOOLONG)
 }
 
 struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
@@ -4047,6 +4358,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     pending_exit: &'a mut Option<(ExitOutcome, Option<TaskId>, TaskId)>,
     read_only: bool,
     init_exit_published: &'a mut bool,
+    next_xsave_ctx_id: &'a mut u64,
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
@@ -4068,6 +4380,48 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             asid,
             user_va,
             len,
+        )
+    }
+
+    fn ensure_readable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        user_va: u64,
+        len: usize,
+    ) -> Result<(), Errno> {
+        ensure_user_readable_any(
+            frame,
+            self.procs,
+            self.frame_alloc,
+            self.file_cache,
+            self.fs,
+            as_id,
+            asid,
+            user_va,
+            len,
+        )
+    }
+
+    fn copy_cstr_faulting<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        user_va: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, Errno> {
+        copy_cstr_from_user_faulting(
+            frame,
+            self.procs,
+            self.frame_alloc,
+            self.file_cache,
+            self.fs,
+            as_id,
+            asid,
+            user_va,
+            max_len,
         )
     }
 
@@ -4256,7 +4610,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn copy_str_vec<F: VerifiedFrame>(
-        frame: &F,
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
         asid: u16,
         arr_va: u64,
         max_items: usize,
@@ -4269,11 +4625,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             let entry_va = arr_va
                 .checked_add((i as u64).checked_mul(8).ok_or(Errno::EFAULT)?)
                 .ok_or(Errno::EFAULT)?;
+            self.ensure_readable(frame, as_id, asid, entry_va, 8)?;
             let ptr = read_user_u64(frame.user_space(), asid, entry_va)?;
             if ptr == 0 {
                 return Ok(out);
             }
-            let s = copy_cstr_from_user(frame.user_space(), asid, ptr, MAX_EXEC_PATH_LEN)?;
+            let s = self.copy_cstr_faulting(frame, as_id, asid, ptr, MAX_EXEC_PATH_LEN)?;
             out.push(s);
         }
         Err(Errno::E2BIG)
@@ -4733,6 +5090,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .0
                     .get(fd)?
                     .kind;
+                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5068,6 +5426,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .0
                     .get(fd)?
                     .kind;
+                if !(0..=1024).contains(&iovcnt) {
+                    return Err(Errno::EINVAL);
+                }
+                if iovcnt > 0 {
+                    let iov_bytes = (iovcnt as usize).saturating_mul(16);
+                    self.ensure_readable(frame, as_id, asid, iov_va, iov_bytes)?;
+                    let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                    for iov in &iovs {
+                        let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                        if l > 0 {
+                            self.ensure_readable(frame, as_id, asid, iov.iov_base, l)?;
+                        }
+                    }
+                }
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5219,6 +5591,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_PWRITE64 => {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
+                let buf_va = args.args[1];
+                let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
+                let _ = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_pwrite64(
                     frame,
@@ -5226,8 +5602,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     fds,
                     self.fs,
                     fd,
-                    args.args[1],
-                    usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?,
+                    buf_va,
+                    len,
                     args.args[3] as i64,
                 )?;
                 self.invalidate_file_cache_for_fd(frame, fd_id, fd);
@@ -5241,7 +5617,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let flags = args.args[2] as u32;
                 let mode = args.args[3] as u32;
                 let path =
-                    copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_EXEC_PATH_LEN)?;
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
                 match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &path)? {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
@@ -5401,6 +5777,24 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             .try_fstat_fd(frame, asid, fds, fd, stat_va, &snap)?
                             .ok_or(Errno::EBADF)?
                     }
+                    OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Pipe(_) => {
+                        let mode: u32 = match kind {
+                            OfdKind::Pipe(_) => 0o010_600,
+                            _ => 0o020_620,
+                        };
+                        let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
+                        st[16..24].copy_from_slice(&1u64.to_le_bytes());
+                        st[24..28].copy_from_slice(&mode.to_le_bytes());
+                        self.ensure_writable(
+                            frame,
+                            as_id,
+                            asid,
+                            stat_va,
+                            crate::file_syscalls::STAT_SIZE_BYTES,
+                        )?;
+                        copy_to_user_chunked(frame, asid, stat_va, &st, |_, _| Ok(()))?;
+                        0
+                    }
                     OfdKind::Socket(obj_id) => {
                         let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
                         // st_ino at offset 8, st_nlink at offset 16, st_mode at offset 24.
@@ -5429,8 +5823,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let stx_flags = args.args[2] as u32;
                 crate::file_syscalls::validate_statx_flags(stx_flags)?;
                 if stx_dirfd == AT_FDCWD {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
@@ -5453,11 +5848,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     }
                                     if pseudo_cwd != Some(crate::misc_syscalls::PseudoNode::DevDir)
                                     {
-                                        // Escaped `/proc` via `..` (e.g. `../dev/shm/x`): look up
-                                        // the normalized absolute path directly from root!
+                                        // Escaped `/proc` via `..` (e.g. `../dev/shm/x` or
+                                        // `../w7/nodir/../f`): preserve un-collapsed tail so
+                                        // missing intermediate components fail with ENOENT.
+                                        let escaped_path =
+                                            preserve_escape_snapfs_path(&cwd_path, &raw)?;
                                         let entry = self
                                             .fs
-                                            .lookup_path_at(self.fs_ctx.root(), &norm)
+                                            .lookup_path_at(self.fs_ctx.root(), &escaped_path)
                                             .map_err(Errno::from)?;
                                         let attr =
                                             self.fs.getattr(entry.handle).map_err(Errno::from)?;
@@ -5609,8 +6007,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_TRUNCATE => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -5655,8 +6054,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_MKDIR => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -5688,8 +6088,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_MKDIRAT => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
@@ -5721,8 +6122,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_UNLINK => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -5754,8 +6156,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_RMDIR => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -5787,8 +6190,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_UNLINKAT => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
@@ -5835,6 +6239,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         },
                     )
                 };
+                let _ =
+                    self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
+                let _ =
+                    self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let root_h = self.fs_ctx.root();
                 let cwd_h = self.fs_ctx.cwd();
@@ -5857,18 +6265,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 }
                                 if pseudo_cwd.is_some() && dfd == AT_FDCWD && !raw.starts_with(b"/")
                                 {
+                                    let escaped = preserve_escape_snapfs_path(&cwd_path, &raw)?;
                                     if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
                                         && norm.starts_with(b"/dev/")
+                                        && cwd_h == root_h
                                     {
-                                        if cwd_h == root_h {
-                                            return Err(Errno::ENOENT);
-                                        }
-                                        // Keep raw relative path anchored at real SnapFS `/dev`
-                                        // so invalid intermediate `nodir/..` fails with ENOENT.
-                                        Ok((cwd_h, raw))
-                                    } else {
-                                        Ok((root_h, norm))
+                                        return Err(Errno::ENOENT);
                                     }
+                                    Ok((root_h, escaped))
                                 } else {
                                     let base = crate::file_syscalls::resolve_base_dir(
                                         self.fs,
@@ -6147,6 +6551,32 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let fd = sockets.sys_socket(fds, domain, sock_type, protocol)?;
                 Ok(SyscallOutcome::Return(fd as u64))
             }
+            SYS_SOCKETPAIR => {
+                let domain = args.args[0] as i32;
+                let sock_type = args.args[1] as i32;
+                let protocol = args.args[2] as i32;
+                let sv_va = args.args[3];
+                validate_user_range(sv_va, 8)?;
+                self.ensure_writable(frame, as_id, asid, sv_va, 8)?;
+                let (fd0, fd1) = {
+                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    sockets.sys_socketpair(fds, domain, sock_type, protocol)?
+                };
+                let mut pair = [0u8; 8];
+                pair[0..4].copy_from_slice(&fd0.to_le_bytes());
+                pair[4..8].copy_from_slice(&fd1.to_le_bytes());
+                if let Err(err) = frame.user_space_mut().copy_to_user(asid, sv_va, &pair) {
+                    if let (Some(sockets), Some((fds, _))) =
+                        (self.sockets.as_deref_mut(), self.procs.fd_table_mut(fd_id))
+                    {
+                        let _ = sockets.close_fd_with_hook(fds, fd0, Some(self.sched), self.epolls);
+                        let _ = sockets.close_fd_with_hook(fds, fd1, Some(self.sched), self.epolls);
+                    }
+                    return Err(Errno::from(err));
+                }
+                Ok(SyscallOutcome::Return(0))
+            }
             SYS_BIND => {
                 let fd = args.args[0] as i32;
                 let addr_va = args.args[1];
@@ -6255,11 +6685,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let dest_va = args.args[4];
                 let dest_len = args.args[5] as u32;
                 let dest = if dest_va != 0 {
+                    self.ensure_readable(frame, as_id, asid, dest_va, dest_len as usize)?;
                     Some(read_sockaddr_from_user(frame, asid, dest_va, dest_len)?)
                 } else {
                     None
                 };
                 let chunk = len.min(MAX_SOCKET_IO_BYTES);
+                if chunk > 0 {
+                    self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
+                }
                 let mut kbuf = vec![0u8; chunk];
                 if chunk > 0 {
                     copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
@@ -6648,6 +7082,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
 
             // --- Process lifecycle: fork / clone / clone3 / execve / wait4 ---
             SYS_FORK => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let clone_args = CloneArgs::fork();
                 let mut hook = KernelOfdHook {
                     fs_ctx: self.fs_ctx,
@@ -6681,12 +7118,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     rt.fs_info = child_fs;
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
             SYS_CLONE => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let raw_flags = args.args[0];
                 let exit_signal = raw_flags & 0xFF;
                 let flags = raw_flags & !0xFF;
@@ -6751,6 +7197,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -6760,6 +7212,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
             SYS_CLONE3 => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let clone_args =
                     copy_clone_args_from_user(frame, asid, args.args[0], args.args[1], |_, _| {
                         Ok(())
@@ -6807,6 +7262,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -6817,7 +7278,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_EXECVE => {
                 let raw_path =
-                    copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
+                    self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let (base_dir, path) = if pseudo_cwd.is_some() && !raw_path.starts_with(b"/") {
                     match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
@@ -6834,8 +7295,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 } else {
                     (self.fs_ctx.cwd(), raw_path)
                 };
-                let argv = Self::copy_str_vec(frame, asid, args.args[1], MAX_ARGS)?;
-                let envp = Self::copy_str_vec(frame, asid, args.args[2], MAX_ARGS)?;
+                let argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
+                let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
                 let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
                 let mut random16 = [0u8; 16];
@@ -6884,6 +7345,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
+                    rt.exe_path = normalize_posix_path(&cwd_path, &path)
+                        .ok()
+                        .or_else(|| Some(path.clone()));
+                    frame.user_space_mut().reset_task_xsave(rt.xsave_ctx_id);
                 }
                 self.pending_syscall.remove(&tid);
                 if let Some(_err) = res.teardown_error {
@@ -7099,9 +7564,67 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_NANOSLEEP => {
                 let ts: TimeSpec = read_user_timespec(frame.user_space(), asid, args.args[0])?;
+                let rem_va = args.args[1];
+                let now = frame.monotonic_ns();
                 match self.sched.nanosleep(frame, tid, ts)? {
                     SleepOutcome::Immediate => Ok(SyscallOutcome::Return(0)),
-                    SleepOutcome::Sleeping { .. } => Ok(SyscallOutcome::Yield(0)),
+                    SleepOutcome::Sleeping { deadline_ns } => {
+                        let _ = now;
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::Sleep {
+                                deadline_mono_ns: deadline_ns,
+                                rem_va,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
+                }
+            }
+            SYS_CLOCK_NANOSLEEP => {
+                const TIMER_ABSTIME: u32 = 1;
+                let clock_id = args.args[0] as i32;
+                let flags = args.args[1] as u32;
+                let req_va = args.args[2];
+                let rem_va = args.args[3];
+                if clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC {
+                    return Err(Errno::EINVAL);
+                }
+                if (flags & !TIMER_ABSTIME) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let req: TimeSpec = read_user_timespec(frame.user_space(), asid, req_va)?;
+                let req_ns_u128 = req.to_ns_u128()?;
+                let is_abs = (flags & TIMER_ABSTIME) != 0;
+                let dur = if is_abs {
+                    let cur_ns = if clock_id == CLOCK_REALTIME {
+                        frame.wall_clock_ns()
+                    } else {
+                        frame.monotonic_ns()
+                    };
+                    if req_ns_u128 <= u128::from(cur_ns) {
+                        return Ok(SyscallOutcome::Return(0));
+                    }
+                    let delta = (req_ns_u128 - u128::from(cur_ns)).min(u128::from(u64::MAX)) as u64;
+                    TimeSpec::from_ns(delta)
+                } else {
+                    req
+                };
+                let saved_rem = if is_abs { 0 } else { rem_va };
+                match self.sched.nanosleep(frame, tid, dur)? {
+                    SleepOutcome::Immediate => Ok(SyscallOutcome::Return(0)),
+                    SleepOutcome::Sleeping { deadline_ns } => {
+                        self.pending_syscall.insert(
+                            tid,
+                            PendingSyscall::Sleep {
+                                deadline_mono_ns: deadline_ns,
+                                rem_va: saved_rem,
+                            },
+                        );
+                        task.state = TaskState::Blocked;
+                        Ok(SyscallOutcome::Yield(0))
+                    }
                 }
             }
 
@@ -7258,8 +7781,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(needed as u64))
             }
             SYS_CHDIR => {
-                let raw = copy_cstr_from_user(
-                    frame.user_space(),
+                let raw = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
                     asid,
                     args.args[0],
                     MAX_RUNTIME_PATH_LEN,
@@ -7332,6 +7856,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
                 validate_user_range(stat_va, crate::file_syscalls::STAT_SIZE_BYTES)?;
+                if path_va != 0 {
+                    let _ =
+                        self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
+                }
                 self.ensure_writable(
                     frame,
                     as_id,
@@ -7379,6 +7907,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_ACCESS => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[0],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7399,6 +7934,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_FACCESSAT => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[1],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7419,6 +7961,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_FACCESSAT2 => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[1],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7471,10 +8020,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
                 let raw_rl_path =
-                    copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
                 let ret = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)? {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(node, _) => {
+                        let exe_owned: Vec<u8> = self
+                            .task_runtime
+                            .get(&tid)
+                            .and_then(|rt| rt.exe_path.clone())
+                            .unwrap_or_else(|| self.init_cmdline.to_vec());
                         let target = {
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                             let snap = ProcSnapshot {
@@ -7487,7 +8041,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 comm: &comm_owned,
                                 cmdline: self.init_cmdline,
                                 environ: b"",
-                                exe_path: self.init_cmdline,
+                                exe_path: &exe_owned,
                                 vmas: None,
                                 fds: Some(fds),
                                 fd_targets: None,
@@ -7512,6 +8066,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         take as u64
                     }
                     ResolvedPathKind::SnapFs(_) => {
+                        let exe_owned: Vec<u8> = self
+                            .task_runtime
+                            .get(&tid)
+                            .and_then(|rt| rt.exe_path.clone())
+                            .unwrap_or_else(|| self.init_cmdline.to_vec());
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                         let snap = ProcSnapshot {
                             pid: task.tgid,
@@ -7523,7 +8082,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             comm: &comm_owned,
                             cmdline: self.init_cmdline,
                             environ: b"",
-                            exe_path: self.init_cmdline,
+                            exe_path: &exe_owned,
                             vmas: None,
                             fds: Some(fds),
                             fd_targets: None,
@@ -7654,7 +8213,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let arg5 = args.args[4];
                 match option {
                     PR_SET_NAME => {
-                        let name = copy_cstr_from_user(frame.user_space(), asid, arg2, 64)?;
+                        let name = self.copy_cstr_faulting(frame, as_id, asid, arg2, 64)?;
                         self.task_runtime
                             .entry(tid)
                             .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
@@ -10649,11 +11208,11 @@ mod tests {
             .user_space_mut()
             .set_run_user_callback(Some(Box::new(move |_, regs| {
                 match step_cb.fetch_add(1, Ordering::SeqCst) {
-                    // MAP_SHARED (0x01) rejected cleanly with ENOSYS.
-                    0 => syscall_exit(SYS_MMAP, scratch, PAGE_SIZE, 3, 0x21, 0, regs),
+                    // MAP_SHARED | MAP_ANONYMOUS (0x21) succeeds; MAP_SHARED | MAP_PRIVATE (0x23) fails with EINVAL.
+                    0 => syscall_exit(SYS_MMAP, scratch, PAGE_SIZE, 3, 0x23, 0, regs),
                     // pipe2 into unmapped user address returns EFAULT and leaks zero FDs.
                     1 => {
-                        assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                        assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
                         syscall_exit(SYS_PIPE2, 0x9000_0000, 0, 0, 0, 0, regs)
                     }
                     // Verify next pipe2 gets fd 3 & 4 (no leak from failed pipe2).

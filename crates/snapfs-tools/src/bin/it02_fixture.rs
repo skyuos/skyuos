@@ -1,7 +1,7 @@
 //! CLI wrapper building the reusable `IT02` encrypted SnapFS root fixture image.
 //!
 //! Usage:
-//! `it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]`
+//! `it02-fixture <output-image-path> [--size <SIZE>] [--size-bytes <N>] [--log-blocks <N>] [--volume-id <N>] [--root-dir <dir>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]`
 
 #![forbid(unsafe_code)]
 
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use snapfs_tools::fixture::{
-    build_encrypted_fixture_image, ExtraFixtureFile, FixtureOptions, IT02_EXPECTED_EXIT_STATUS,
-    IT02_FIRST_BOOT_MARKER,
+    build_encrypted_fixture_from_dir, build_encrypted_fixture_image, parse_size_bytes,
+    ExtraFixtureFile, FixtureOptions, IT02_EXPECTED_EXIT_STATUS, IT02_FIRST_BOOT_MARKER,
 };
 
 fn read_host_file(path: &Path) -> Result<(Vec<u8>, u32), String> {
@@ -32,6 +32,7 @@ fn read_host_file(path: &Path) -> Result<(Vec<u8>, u32), String> {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut output: Option<PathBuf> = None;
+    let mut root_dir: Option<PathBuf> = None;
     let mut opts = FixtureOptions::default();
     let mut positional_only = false;
 
@@ -46,6 +47,20 @@ fn main() -> ExitCode {
                     opts.force = true;
                     continue;
                 }
+                "--size" => {
+                    let Some(val) = args.next() else {
+                        eprintln!("error: --size requires an argument");
+                        return ExitCode::from(2);
+                    };
+                    match parse_size_bytes(&val) {
+                        Ok(n) => opts.size_bytes = n,
+                        Err(e) => {
+                            eprintln!("error: invalid --size '{val}': {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    continue;
+                }
                 "--size-bytes" => {
                     let Some(val) = args.next() else {
                         eprintln!("error: --size-bytes requires an argument");
@@ -58,6 +73,32 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     }
+                    continue;
+                }
+                "--log-blocks" => {
+                    let Some(val) = args.next() else {
+                        eprintln!("error: --log-blocks requires an argument");
+                        return ExitCode::from(2);
+                    };
+                    match val.parse::<u64>() {
+                        Ok(n) if n > 0 => opts.log_blocks = n,
+                        Ok(_) => {
+                            eprintln!("error: --log-blocks must be nonzero");
+                            return ExitCode::from(2);
+                        }
+                        Err(e) => {
+                            eprintln!("error: invalid --log-blocks '{val}': {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    continue;
+                }
+                "--root-dir" => {
+                    let Some(val) = args.next() else {
+                        eprintln!("error: --root-dir requires a directory path");
+                        return ExitCode::from(2);
+                    };
+                    root_dir = Some(PathBuf::from(val));
                     continue;
                 }
                 "--volume-id" => {
@@ -134,10 +175,35 @@ fn main() -> ExitCode {
 
     let Some(out_path) = output else {
         eprintln!(
-            "usage: it02-fixture <output-image-path> [--size-bytes <N>] [--volume-id <N>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]"
+            "usage: it02-fixture <output-image-path> [--size <SIZE>] [--size-bytes <N>] [--log-blocks <N>] [--volume-id <N>] [--root-dir <dir>] [--init-bin <path>] [--extra-file <guest_path>=<host_path>]... [--force]"
         );
         return ExitCode::from(2);
     };
+
+    if let Some(dir) = root_dir {
+        if opts.custom_init_elf.is_some() || !opts.extra_files.is_empty() {
+            eprintln!("error: --root-dir cannot be combined with --init-bin or --extra-file");
+            return ExitCode::from(2);
+        }
+        return match build_encrypted_fixture_from_dir(&dir, &out_path, &opts) {
+            Ok(summary) => {
+                println!(
+                    "built encrypted fixture from dir: {} ({} bytes, volume_id={}, files={}, dirs={}, symlinks={})",
+                    summary.image_path.display(),
+                    summary.total_image_bytes,
+                    opts.volume_id,
+                    summary.files,
+                    summary.dirs,
+                    summary.symlinks,
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     let has_custom_init = opts.custom_init_elf.is_some();
     let extra_count = opts.extra_files.len();

@@ -109,8 +109,11 @@ const NSEC_PER_SEC: u64 = 1_000_000_000;
 const ROOT_DEV_MAJOR: u32 = 0;
 const ROOT_DEV_MINOR: u32 = 1;
 
+/// Linux `AT_NO_AUTOMOUNT` flag (`0x800`, accepted as a no-op since SnapFS has no automounts).
+pub const AT_NO_AUTOMOUNT: u32 = 0x800;
+
 /// Supported `statx` flags.
-const STATX_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
+const STATX_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 
 /// Validates Linux `statx` flags against [`STATX_VALID_FLAGS`].
 pub(crate) const fn validate_statx_flags(flags: u32) -> Result<(), Errno> {
@@ -677,10 +680,12 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
     }
 
     let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
+    let path = collapse_dotdot_at_root(base, ctx.root(), path);
     let has_creat = (flags & O_CREAT) != 0;
     let has_excl = (flags & O_EXCL) != 0;
     let has_trunc = (flags & O_TRUNC) != 0;
     let has_dir = (flags & O_DIRECTORY) != 0;
+    let has_nofollow = (flags & crate::misc_syscalls::O_NOFOLLOW) != 0;
     let fd_flags = if (flags & O_CLOEXEC) != 0 {
         FdFlags::CLOEXEC
     } else {
@@ -688,6 +693,14 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
     };
     let ofd_flags = raw_flags.for_ofd();
     let now_ns = frame.wall_clock_ns();
+
+    if has_nofollow {
+        if let Ok(nofollow_entry) = fs.lookup_path_at_nofollow(base, &path) {
+            if nofollow_entry.kind == DirEntryKind::Symlink {
+                return Err(Errno::ELOOP);
+            }
+        }
+    }
 
     match fs.lookup_path_at(base, &path) {
         Ok(entry) => {
@@ -1646,7 +1659,13 @@ pub fn sys_statx<F: VerifiedFrame, S: FsOps>(
         }
     } else {
         let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
-        fs.lookup_path_at(base, &path).map_err(Errno::from)?.handle
+        if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+            fs.lookup_path_at_nofollow(base, &path)
+        } else {
+            fs.lookup_path_at(base, &path)
+        }
+        .map_err(Errno::from)?
+        .handle
     };
 
     let attr = fs.getattr(handle).map_err(Errno::from)?;
@@ -1807,6 +1826,29 @@ pub fn sys_fdatasync<F: VerifiedFrame, S: FsOps>(
     sys_fsync(frame, fds, fs, fd)
 }
 
+/// Collapses leading `..` components when resolving against the root directory `/`
+/// (POSIX requires `/..` to denote `/`, while keeping `nodir/..` as `ENOENT`).
+fn collapse_dotdot_at_root(base: ObjHandle, root: ObjHandle, path: Vec<u8>) -> Vec<u8> {
+    if base != root || (!path.starts_with(b"../") && path != b"..") {
+        return path;
+    }
+    let mut rest: &[u8] = &path;
+    while rest == b".." || rest.starts_with(b"../") {
+        if rest == b".." {
+            return b".".to_vec();
+        }
+        rest = &rest[3..];
+        while rest.starts_with(b"/") {
+            rest = &rest[1..];
+        }
+    }
+    if rest.is_empty() {
+        b".".to_vec()
+    } else {
+        rest.to_vec()
+    }
+}
+
 /// Handles Linux `mkdirat(dirfd, path_va, mode)` over [`FsOps::mkdir`].
 #[allow(clippy::too_many_arguments)]
 pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
@@ -1819,13 +1861,14 @@ pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
     path_va: u64,
     mode: u32,
 ) -> Result<u64, Errno> {
-    let path = copy_path_from_user(frame, task, path_va)?;
+    let raw_path = copy_path_from_user(frame, task, path_va)?;
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, &raw_path)?;
+    let path = collapse_dotdot_at_root(base, ctx.root(), raw_path);
     let split = split_parent_and_leaf(&path)?;
     let leaf = split.leaf.ok_or(Errno::EEXIST)?;
     if leaf == b"." || leaf == b".." {
         return Err(Errno::EEXIST);
     }
-    let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
     let parent = fs
         .lookup_path_at(base, split.parent_path)
         .map_err(Errno::from)?;
@@ -3481,6 +3524,10 @@ mod tests {
             name: &[u8],
         ) -> Result<snapfs_core::DirEntry, FsError> {
             self.0.borrow_mut().lookup_at(parent, name)
+        }
+
+        fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
+            self.0.borrow_mut().readlink(handle)
         }
 
         fn getattr(&mut self, handle: ObjHandle) -> Result<FileAttr, FsError> {

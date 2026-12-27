@@ -376,6 +376,22 @@ pub trait VmSpaceOps {
     /// [`untyped_ram_range`](Self::untyped_ram_range) (otherwise [`FrameError::OutOfBounds`]).
     /// Self-copies (`src_gpa == dst_gpa`) must succeed as a no-op.
     fn copy_untyped_page(&mut self, src_gpa: u64, dst_gpa: u64) -> Result<(), FrameError>;
+
+    /// Identifies the active task lifetime (`ctx_id > 0`) for the next [`Self::run_user`] call.
+    ///
+    /// Default no-op for mock and single-context implementations.
+    fn set_current_task_ctx(&mut self, _ctx_id: u64) {}
+
+    /// Marks `ctx_id`'s saved SIMD/XSAVE state to be reset to clean defaults on next entry
+    /// (called on successful `execve`).
+    fn reset_task_xsave(&mut self, _ctx_id: u64) {}
+
+    /// Records that `child_ctx_id` should inherit `parent_ctx_id`'s saved SIMD/XSAVE state
+    /// (including `MXCSR`) on its first [`Self::run_user`] entry instead of clean defaults.
+    fn clone_task_xsave(&mut self, _parent_ctx_id: u64, _child_ctx_id: u64) {}
+
+    /// Releases `ctx_id`'s saved SIMD/XSAVE slot after the task exits.
+    fn release_task_xsave(&mut self, _ctx_id: u64) {}
 }
 
 /// Core contract implemented by the trusted guest frame (`ostd-hv` or `frame-mock`).
