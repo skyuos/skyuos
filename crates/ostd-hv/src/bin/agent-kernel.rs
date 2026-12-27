@@ -134,16 +134,23 @@ mod kernel_entry {
     }
 
     extern crate alloc;
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::vec::Vec;
     use frame_api::{EventMask, FrameError, VmSpaceOps};
     use hv_abi::SnapAck;
     use hv_abi::{
         MmuOp, MmuOpKind, MmuProgress, ProtFlags, UserExitInfo, UserRegs, PAGE_SIZE, USER_VA_LIMIT,
     };
 
+    const XSAVE_CTX_RESET_BIT: u64 = 1u64 << 63;
+    const XSAVE_CTX_ID_MASK: u64 = !XSAVE_CTX_RESET_BIT;
+
     struct FullShadowUserSpace<S: VmSpaceOps> {
         inner: S,
         shadow: BTreeMap<(u16, u64), (u64, ProtFlags)>,
+        current_ctx_id: u64,
+        pending_resets: Vec<u64>,
+        pending_frees: VecDeque<u64>,
     }
 
     impl<S: VmSpaceOps> FullShadowUserSpace<S> {
@@ -151,6 +158,9 @@ mod kernel_entry {
             Self {
                 inner,
                 shadow: BTreeMap::new(),
+                current_ctx_id: 0,
+                pending_resets: Vec::new(),
+                pending_frees: VecDeque::new(),
             }
         }
 
@@ -257,7 +267,40 @@ mod kernel_entry {
         }
 
         fn run_user(&mut self, asid: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+            let ctx_id = self.current_ctx_id & XSAVE_CTX_ID_MASK;
+            let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
+                self.pending_resets.swap_remove(pos);
+                true
+            } else {
+                false
+            };
+            let ctx_tag = if reset {
+                ctx_id | XSAVE_CTX_RESET_BIT
+            } else {
+                ctx_id
+            };
+            let free_id = self.pending_frees.pop_front().unwrap_or(0);
+            ostd_hv::set_next_run_user_ctx(ctx_tag, free_id);
             self.inner.run_user(asid, regs)
+        }
+
+        fn set_current_task_ctx(&mut self, ctx_id: u64) {
+            self.current_ctx_id = ctx_id & XSAVE_CTX_ID_MASK;
+        }
+
+        fn reset_task_xsave(&mut self, ctx_id: u64) {
+            let id = ctx_id & XSAVE_CTX_ID_MASK;
+            if id != 0 && !self.pending_resets.contains(&id) {
+                self.pending_resets.push(id);
+            }
+        }
+
+        fn release_task_xsave(&mut self, ctx_id: u64) {
+            let id = ctx_id & XSAVE_CTX_ID_MASK;
+            if id != 0 {
+                self.pending_resets.retain(|&x| x != id);
+                self.pending_frees.push_back(id);
+            }
         }
 
         fn copy_from_user(

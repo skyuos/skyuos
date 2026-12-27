@@ -564,6 +564,7 @@ pub struct SocketTable<S: SocketOps> {
     entries: BTreeMap<ObjectId, SocketEntry>,
     handle_to_obj: BTreeMap<u64, ObjectId>,
     queue_to_obj: BTreeMap<WaitQueueId, ObjectId>,
+    wildcard_mirrors: BTreeMap<ObjectId, SocketHandleId>,
 }
 
 impl<S: SocketOps> SocketTable<S> {
@@ -577,6 +578,7 @@ impl<S: SocketOps> SocketTable<S> {
             entries: BTreeMap::new(),
             handle_to_obj: BTreeMap::new(),
             queue_to_obj: BTreeMap::new(),
+            wildcard_mirrors: BTreeMap::new(),
         }
     }
 
@@ -662,6 +664,20 @@ impl<S: SocketOps> SocketTable<S> {
         }
     }
 
+    fn poll_readiness_obj(
+        &self,
+        obj_id: ObjectId,
+        handle: SocketHandleId,
+    ) -> Result<SocketReadiness, SocketError> {
+        let mut sr = self.poll_readiness_any(handle)?;
+        if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+            if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                sr |= mr;
+            }
+        }
+        Ok(sr)
+    }
+
     /// Drains readiness transitions recorded by local sockets (`AF_UNIX` / `127.0.0.1`) and
     /// notifies wait queues and `epoll` watchers immediately.
     pub fn drain_local_dirty<H: ReadinessHook + ?Sized>(
@@ -675,7 +691,10 @@ impl<S: SocketOps> SocketTable<S> {
             let Some(&obj_id) = self.handle_to_obj.get(&handle.to_u64()) else {
                 continue;
             };
-            let Ok(sr) = self.local.poll_readiness(handle) else {
+            let Some(entry_handle) = self.entries.get(&obj_id).map(|e| e.handle) else {
+                continue;
+            };
+            let Ok(sr) = self.poll_readiness_obj(obj_id, entry_handle) else {
                 continue;
             };
             let new_ready = PollEvents::from_bits_truncate(sr.bits());
@@ -710,17 +729,28 @@ impl<S: SocketOps> SocketTable<S> {
         else {
             return Err(Errno::EBADF);
         };
+        // Reject a second explicit bind before allocating a replacement socket.
+        if override_bind.is_some() && local_addr.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let opts = self.local.options_for_promotion(old_handle);
         let new_handle = self
             .ops
             .socket(domain, sock_type, protocol)
             .map_err(Errno::from)?;
+        for (opt, val) in opts {
+            if let Err(err) = self.ops.setsockopt(new_handle, opt, val) {
+                let _ = self.ops.close(new_handle);
+                return Err(Errno::from(err));
+            }
+        }
         if let Some(la) = override_bind.or(local_addr) {
             if let Err(err) = self.ops.bind(new_handle, la) {
                 let _ = self.ops.close(new_handle);
                 return Err(Errno::from(err));
             }
         }
-        // Both socket creation and bind succeeded; now commit the swap and retire old local handle.
+        // Socket creation, option replay, and bind succeeded; commit swap and retire local handle.
         let _ = self.local.remove_for_promotion(old_handle);
         self.handle_to_obj.remove(&old_handle.to_u64());
         self.handle_to_obj.insert(new_handle.to_u64(), obj_id);
@@ -758,6 +788,10 @@ impl<S: SocketOps> SocketTable<S> {
         sched: Option<&mut Scheduler>,
         hook: &mut H,
     ) {
+        if let Some(mirror_h) = self.wildcard_mirrors.remove(&obj_id) {
+            self.handle_to_obj.remove(&mirror_h.to_u64());
+            let _ = self.local.close(mirror_h);
+        }
         if let Some(mut entry) = self.entries.remove(&obj_id) {
             self.handle_to_obj.remove(&entry.handle.to_u64());
             self.queue_to_obj.remove(&entry.queue_id);
@@ -1006,14 +1040,35 @@ impl<S: SocketOps> SocketTable<S> {
     /// Implements Linux `bind(fd, addr)`.
     pub fn sys_bind(&mut self, fds: &FDTable, fd: i32, addr: SocketAddrV4) -> Result<(), Errno> {
         let (obj_id, _) = self.lookup_fd(fds, fd)?;
-        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
+        let (handle, sock_type) = {
+            let e = self.entries.get(&obj_id).ok_or(Errno::EBADF)?;
+            (e.handle, e.sock_type)
+        };
         if is_local_handle(handle) {
             let keep_local = addr.ip == [127, 0, 0, 1]
                 || (addr.ip == [0, 0, 0, 0] && self.ops.is_loopback_only());
             if keep_local {
                 self.local.bind(handle, addr).map_err(Errno::from)
             } else {
-                let _ = self.promote_local_to_ops(obj_id, 0, Some(addr))?;
+                let net_h = self.promote_local_to_ops(obj_id, 0, Some(addr))?;
+                if addr.ip == [0, 0, 0, 0] {
+                    // Also mirror on 127.0.0.1:<actual_port> so local loopback clients reach
+                    // wildcard listeners bound on the external NIC.
+                    let actual_port = self
+                        .ops
+                        .getsockname(net_h)
+                        .map(|a| a.port)
+                        .unwrap_or(addr.port);
+                    if let Ok(mirror_h) = self.local.create_inet(sock_type) {
+                        let lo = SocketAddrV4::new([127, 0, 0, 1], actual_port);
+                        if self.local.bind(mirror_h, lo).is_ok() {
+                            self.handle_to_obj.insert(mirror_h.to_u64(), obj_id);
+                            self.wildcard_mirrors.insert(obj_id, mirror_h);
+                        } else {
+                            let _ = self.local.close(mirror_h);
+                        }
+                    }
+                }
                 Ok(())
             }
         } else {
@@ -1023,7 +1078,8 @@ impl<S: SocketOps> SocketTable<S> {
 
     /// Implements Linux `listen(fd, backlog)`.
     pub fn sys_listen(&mut self, fds: &FDTable, fd: i32, backlog: i32) -> Result<(), Errno> {
-        let handle = self.handle_for_fd(fds, fd)?;
+        let (obj_id, _) = self.lookup_fd(fds, fd)?;
+        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let capped = if backlog < 0 {
             0
         } else {
@@ -1032,7 +1088,11 @@ impl<S: SocketOps> SocketTable<S> {
         if is_local_handle(handle) {
             self.local.listen(handle, capped).map_err(Errno::from)
         } else {
-            self.ops.listen(handle, capped).map_err(Errno::from)
+            self.ops.listen(handle, capped).map_err(Errno::from)?;
+            if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                let _ = self.local.listen(mirror_h, capped);
+            }
+            Ok(())
         }
     }
 
@@ -1053,6 +1113,11 @@ impl<S: SocketOps> SocketTable<S> {
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let accept_res = if is_local_handle(handle) {
             self.local.accept(handle)
+        } else if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+            match self.local.accept(mirror_h) {
+                Err(SocketError::WouldBlock) => self.ops.accept(handle),
+                other => other,
+            }
         } else {
             self.ops.accept(handle)
         };
@@ -1495,7 +1560,9 @@ impl<S: SocketOps> EpollSource for SocketTable<S> {
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         let (id, _) = self.lookup_fd(fds, fd)?;
         let entry = self.entries.get(&id).ok_or(Errno::EBADF)?;
-        let sr = self.poll_readiness_any(entry.handle).map_err(Errno::from)?;
+        let sr = self
+            .poll_readiness_obj(id, entry.handle)
+            .map_err(Errno::from)?;
         Ok(PollEvents::from_bits_truncate(sr.bits()))
     }
 

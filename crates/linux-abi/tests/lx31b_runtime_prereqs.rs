@@ -1018,44 +1018,60 @@ fn lx31b_loopback_udp_and_clock_nanosleep_eintr_rem() {
 #[test]
 fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
     use linux_abi::fd_table::FDTable;
-    use linux_abi::socket_syscalls::{BoxedSocketStack, SocketPollOps, SocketTable};
+    use linux_abi::socket_syscalls::{
+        BoxedSocketStack, SocketOpOutcome, SocketPollOps, SocketTable,
+    };
+    use linux_abi::wait_queue::PollEvents;
+    use linux_abi::EpollSource;
     use net_core::{
         PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketError, SocketHandleId, SocketOps,
         SocketOption, SocketOptionValue, SocketReadiness,
     };
+    use std::cell::RefCell;
 
-    struct FakeNic {
+    struct RecordingNic {
         next_slot: u16,
         fail_bind: bool,
+        fail_setsockopt: bool,
+        events: Rc<RefCell<Vec<String>>>,
         bound: Vec<(SocketHandleId, SocketAddrV4)>,
         listened: Vec<SocketHandleId>,
     }
 
-    impl FakeNic {
-        fn new(fail_bind: bool) -> Self {
+    use std::rc::Rc;
+
+    impl RecordingNic {
+        fn new(fail_bind: bool, fail_setsockopt: bool, events: Rc<RefCell<Vec<String>>>) -> Self {
             Self {
                 next_slot: 1,
                 fail_bind,
+                fail_setsockopt,
+                events,
                 bound: Vec::new(),
                 listened: Vec::new(),
             }
         }
     }
 
-    impl SocketOps for FakeNic {
+    impl SocketOps for RecordingNic {
         fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
             let h = SocketHandleId::new(u32::from(self.next_slot), 1);
             self.next_slot += 1;
+            self.events.borrow_mut().push("socket".to_string());
             Ok(h)
         }
         fn bind(&mut self, id: SocketHandleId, addr: SocketAddrV4) -> Result<(), SocketError> {
+            self.events
+                .borrow_mut()
+                .push(format!("bind({:?}:{})", addr.ip, addr.port));
             if self.fail_bind {
                 return Err(SocketError::AddressNotAvailable);
             }
             self.bound.push((id, addr));
             Ok(())
         }
-        fn listen(&mut self, id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+        fn listen(&mut self, id: SocketHandleId, backlog: usize) -> Result<(), SocketError> {
+            self.events.borrow_mut().push(format!("listen({backlog})"));
             self.listened.push(id);
             Ok(())
         }
@@ -1105,10 +1121,15 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
             Ok(())
         }
         fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+            self.events.borrow_mut().push("close".to_string());
             Ok(())
         }
-        fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
-            Ok(SocketAddrV4::new([0, 0, 0, 0], 8080))
+        fn getsockname(&self, id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            self.bound
+                .iter()
+                .find(|(h, _)| *h == id)
+                .map(|(_, a)| *a)
+                .ok_or(SocketError::InvalidArgument)
         }
         fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
             Err(SocketError::NotConnected)
@@ -1116,9 +1137,15 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
         fn setsockopt(
             &mut self,
             _id: SocketHandleId,
-            _o: SocketOption,
-            _v: SocketOptionValue,
+            o: SocketOption,
+            v: SocketOptionValue,
         ) -> Result<(), SocketError> {
+            self.events
+                .borrow_mut()
+                .push(format!("setsockopt({o:?}={v:?})"));
+            if self.fail_setsockopt {
+                return Err(SocketError::InvalidArgument);
+            }
             Ok(())
         }
         fn getsockopt(
@@ -1136,7 +1163,7 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
         }
     }
 
-    impl SocketPollOps for FakeNic {
+    impl SocketPollOps for RecordingNic {
         fn poll(&mut self, _now_ns: u64) -> PollOutcome {
             PollOutcome::default()
         }
@@ -1148,50 +1175,106 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
         }
     }
 
-    // 1. Wildcard 0.0.0.0 bind with NIC present promotes to FakeNic (kills PRRT_kwDOWXqvDs7JON6W).
+    // 1. Wildcard 0.0.0.0 bind with NIC replays SO_REUSEADDR before bind, records actual NIC
+    //    bind/listen calls, AND accepts a 127.0.0.1 loopback client (kills PRRT_kwDOWXqvDs7JOcKR & PRRT_kwDOWXqvDs7JOcKU).
+    let log = Rc::new(RefCell::new(Vec::new()));
     let mut fds = FDTable::new(32);
-    let mut tbl = SocketTable::new(BoxedSocketStack::new(FakeNic::new(false)));
+    let mut tbl = SocketTable::new(BoxedSocketStack::new(RecordingNic::new(
+        false,
+        false,
+        log.clone(),
+    )));
     let srv = tbl.sys_socket(&mut fds, AF_INET, SOCK_STREAM, 0).unwrap();
+    tbl.sys_setsockopt(&fds, srv, 1, 2, &1i32.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        tbl.sys_getsockopt(&fds, srv, 1, 2).unwrap(),
+        1i32.to_le_bytes()
+    );
     tbl.sys_bind(&fds, srv, SocketAddrV4::new([0, 0, 0, 0], 8080))
         .unwrap();
     tbl.sys_listen(&fds, srv, 4).unwrap();
     assert_eq!(
-        tbl.sys_getsockname(&fds, srv).unwrap(),
-        SocketAddrV4::new([0, 0, 0, 0], 8080)
+        *log.borrow(),
+        vec![
+            "socket",
+            "setsockopt(ReuseAddr=Bool(true))",
+            "bind([0, 0, 0, 0]:8080)",
+            "listen(4)"
+        ]
     );
+    // Loopback client connects to 127.0.0.1:8080 and server readiness + accept4 succeed.
+    let cli = tbl.sys_socket(&mut fds, AF_INET, SOCK_STREAM, 0).unwrap();
+    let conn = tbl
+        .sys_connect_for_task(&fds, cli, SocketAddrV4::new([127, 0, 0, 1], 8080), None)
+        .unwrap();
+    assert!(matches!(conn, SocketOpOutcome::Ready(())));
+    assert!(tbl
+        .readiness_for_fd(&fds, srv)
+        .unwrap()
+        .contains(PollEvents::READABLE));
+    let acc = tbl.sys_accept4_for_task(&mut fds, srv, 0, None).unwrap();
+    assert!(matches!(acc, SocketOpOutcome::Ready((_new_fd, _peer))));
 
-    // 2. Failed promotion bind keeps local endpoint intact with address and local I/O (kills PRRT_kwDOWXqvDs7JON6Z).
+    // 2. Second explicit bind on an already-bound local UDP socket with a healthy NIC MUST fail
+    //    with EINVAL without calling backend socket/bind, keeping original port & queued datagram (kills PRRT_kwDOWXqvDs7JOcKT).
+    let log2 = Rc::new(RefCell::new(Vec::new()));
     let mut fds2 = FDTable::new(32);
-    let mut tbl2 = SocketTable::new(BoxedSocketStack::new(FakeNic::new(true)));
+    let mut tbl2 = SocketTable::new(BoxedSocketStack::new(RecordingNic::new(
+        false,
+        false,
+        log2.clone(),
+    )));
     let u = tbl2.sys_socket(&mut fds2, AF_INET, SOCK_DGRAM, 0).unwrap();
     tbl2.sys_bind(&fds2, u, SocketAddrV4::new([127, 0, 0, 1], 0))
         .unwrap();
     let local_addr = tbl2.sys_getsockname(&fds2, u).unwrap();
-    assert_eq!(local_addr.ip, [127, 0, 0, 1]);
-    assert!(local_addr.port >= 49152);
-    assert!(tbl2
-        .sys_bind(&fds2, u, SocketAddrV4::new([10, 0, 0, 5], 9000))
-        .is_err());
-    // Original local binding and local loopback I/O stay intact after failed promotion.
-    assert_eq!(tbl2.sys_getsockname(&fds2, u).unwrap(), local_addr);
     let peer = tbl2.sys_socket(&mut fds2, AF_INET, SOCK_DGRAM, 0).unwrap();
     tbl2.sys_bind(&fds2, peer, SocketAddrV4::new([127, 0, 0, 1], 0))
         .unwrap();
-    let n = tbl2
-        .sys_sendto_for_task(&fds2, peer, b"kept", 0, Some(local_addr), None)
-        .unwrap();
     assert!(matches!(
-        n,
-        linux_abi::socket_syscalls::SocketOpOutcome::Ready(4)
+        tbl2.sys_sendto_for_task(&fds2, peer, b"kept", 0, Some(local_addr), None)
+            .unwrap(),
+        SocketOpOutcome::Ready(4)
     ));
+    assert_eq!(
+        tbl2.sys_bind(&fds2, u, SocketAddrV4::new([0, 0, 0, 0], 8081)),
+        Err(Errno::EINVAL)
+    );
+    assert!(
+        log2.borrow().is_empty(),
+        "second bind must not allocate a replacement backend socket"
+    );
+    assert_eq!(tbl2.sys_getsockname(&fds2, u).unwrap(), local_addr);
     let mut rx = [0u8; 8];
-    let got = tbl2
+    match tbl2
         .sys_recvfrom_for_task(&fds2, u, &mut rx, 0, None)
-        .unwrap();
-    match got {
-        linux_abi::socket_syscalls::SocketOpOutcome::Ready((rn, _)) => {
-            assert_eq!(&rx[..rn], b"kept");
-        }
-        _ => panic!("expected Ready recvfrom on preserved local socket"),
+        .unwrap()
+    {
+        SocketOpOutcome::Ready((rn, _)) => assert_eq!(&rx[..rn], b"kept"),
+        _ => panic!("expected queued datagram to survive rejected second bind"),
     }
+
+    // 3. Option copy failure closes replacement and preserves local endpoint (kills PRRT_kwDOWXqvDs7JOcKU rollback).
+    let log3 = Rc::new(RefCell::new(Vec::new()));
+    let mut fds3 = FDTable::new(32);
+    let mut tbl3 = SocketTable::new(BoxedSocketStack::new(RecordingNic::new(
+        false,
+        true,
+        log3.clone(),
+    )));
+    let s3 = tbl3.sys_socket(&mut fds3, AF_INET, SOCK_STREAM, 0).unwrap();
+    tbl3.sys_setsockopt(&fds3, s3, 1, 2, &1i32.to_le_bytes())
+        .unwrap();
+    assert!(tbl3
+        .sys_bind(&fds3, s3, SocketAddrV4::new([0, 0, 0, 0], 9090))
+        .is_err());
+    assert_eq!(
+        *log3.borrow(),
+        vec!["socket", "setsockopt(ReuseAddr=Bool(true))", "close"]
+    );
+    assert_eq!(
+        tbl3.sys_getsockopt(&fds3, s3, 1, 2).unwrap(),
+        1i32.to_le_bytes()
+    );
 }

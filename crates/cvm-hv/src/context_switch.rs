@@ -1401,6 +1401,80 @@ pub use arch::{
     iretq_restore_gprs, xrstor, xsave, xsaveopt, HardwareMsrBackend, HardwareXsaveBackend,
 };
 
+/// Fixed-capacity slot allocator keying per-task XSAVE buffers by monotonic task context ID
+/// (`ctx_id > 0`), supporting explicit reset (on `execve`) and reclaim (on task exit) without
+/// ever clobbering a live task's slot.
+pub struct UserXsaveSlotTable<const N: usize> {
+    keys: [u64; N],
+    used: [bool; N],
+}
+
+impl<const N: usize> Default for UserXsaveSlotTable<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> UserXsaveSlotTable<N> {
+    /// Creates an empty slot table with all `N` slots free.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            keys: [0; N],
+            used: [false; N],
+        }
+    }
+
+    /// Resets all slots to empty.
+    pub fn clear(&mut self) {
+        self.keys = [0; N];
+        self.used = [false; N];
+    }
+
+    /// Returns the number of currently occupied slots.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.used.iter().filter(|&&u| u).count()
+    }
+
+    /// Releases the slot owned by `ctx_id`, returning `true` if a slot was reclaimed.
+    pub fn release(&mut self, ctx_id: u64) -> bool {
+        if ctx_id == 0 {
+            return false;
+        }
+        if let Some(idx) = self
+            .used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+        {
+            self.used[idx] = false;
+            self.keys[idx] = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Looks up or allocates a slot for `ctx_id`, returning `(slot_index, needs_clean_init)`.
+    ///
+    /// Returns `None` if all `N` slots are currently occupied by live tasks.
+    pub fn select_or_alloc(&mut self, ctx_id: u64, reset: bool) -> Option<(usize, bool)> {
+        if let Some(idx) = self
+            .used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+        {
+            return Some((idx, reset));
+        }
+        let idx = self.used.iter().position(|&u| !u)?;
+        self.used[idx] = true;
+        self.keys[idx] = ctx_id;
+        Some((idx, true))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
@@ -2239,5 +2313,50 @@ mod tests {
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[3], OFF_IST_DF_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[4], OFF_IST_MC_STACK);
         assert_eq!(ENTRY_AREA_CORE_STACK_OFFSETS[5], OFF_IST_VC_VE_STACK);
+    }
+
+    #[test]
+    fn user_xsave_slot_table_isolates_shared_asid_fs_resets_and_reclaims_over_64() {
+        // Two tasks sharing identical ASID and FS base receive distinct slots via unique ctx_id.
+        let mut tbl = UserXsaveSlotTable::<64>::new();
+        let (slot_a, init_a) = tbl.select_or_alloc(1, false).unwrap();
+        let (slot_b, init_b) = tbl.select_or_alloc(2, false).unwrap();
+        assert!(init_a && init_b);
+        assert_ne!(slot_a, slot_b);
+
+        // Simulated XMM buffers across alternating yields stay isolated.
+        let mut xmm_storage = [[0u8; 16]; 64];
+        xmm_storage[slot_a] = [0xAA; 16];
+        xmm_storage[slot_b] = [0xBB; 16];
+        let (slot_a2, init_a2) = tbl.select_or_alloc(1, false).unwrap();
+        assert!(!init_a2 && slot_a2 == slot_a);
+        assert_eq!(xmm_storage[slot_a2], [0xAA; 16]);
+        let (slot_b2, init_b2) = tbl.select_or_alloc(2, false).unwrap();
+        assert!(!init_b2 && slot_b2 == slot_b);
+        assert_eq!(xmm_storage[slot_b2], [0xBB; 16]);
+
+        // Exec reset re-initializes only the calling task's slot without disturbing siblings.
+        let (slot_a_exec, init_a_exec) = tbl.select_or_alloc(1, true).unwrap();
+        assert!(init_a_exec && slot_a_exec == slot_a);
+        xmm_storage[slot_a_exec] = [0u8; 16];
+        assert_eq!(xmm_storage[slot_b], [0xBB; 16]);
+
+        // Release both live tasks, then run 200 sequential task lifetimes (> 64 slot capacity).
+        assert!(tbl.release(1));
+        assert!(tbl.release(2));
+        for ctx_id in 3u64..=202 {
+            let (slot, needs_init) = tbl.select_or_alloc(ctx_id, false).unwrap();
+            assert!(needs_init);
+            assert!(slot < 64);
+            assert!(tbl.release(ctx_id));
+        }
+        assert_eq!(tbl.live_count(), 0);
+
+        // Exhaustion refuses to clobber live slots (returns None instead of round-robin evict).
+        for ctx_id in 1000u64..1064 {
+            assert!(tbl.select_or_alloc(ctx_id, false).is_some());
+        }
+        assert_eq!(tbl.live_count(), 64);
+        assert!(tbl.select_or_alloc(2000, false).is_none());
     }
 }

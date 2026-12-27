@@ -677,6 +677,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     max_steps: Option<usize>,
     init_exit_code: Option<i32>,
     init_exit_published: bool,
+    next_xsave_ctx_id: u64,
 }
 
 impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
@@ -818,7 +819,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let (fs_infos, init_fs_info) = FsInfoTable::new(fs_ctx.root());
         let mut task_runtime = BTreeMap::new();
-        task_runtime.insert(init_tid, TaskRuntimeState::new(b"init", init_fs_info));
+        let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
+        init_rt.xsave_ctx_id = 1;
+        task_runtime.insert(init_tid, init_rt);
 
         Ok(Self {
             frame,
@@ -858,6 +861,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             max_steps: config.max_steps,
             init_exit_code: None,
             init_exit_published: false,
+            next_xsave_ctx_id: 2,
         })
     }
 
@@ -2950,6 +2954,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.pending_syscall.remove(exited_tid);
             self.rseqs.remove_task(*exited_tid);
             if let Some(rt) = self.task_runtime.remove(exited_tid) {
+                self.frame
+                    .user_space_mut()
+                    .release_task_xsave(rt.xsave_ctx_id);
                 self.fs_infos.release(rt.fs_info);
                 exited_cpu_ns = exited_cpu_ns.saturating_add(rt.user_cpu_ns);
             }
@@ -3345,6 +3352,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut pending_exit: Option<(ExitOutcome, Option<TaskId>, TaskId)> = None;
         let step_start_ns = self.frame.monotonic_ns();
         let step_tid = task.tid;
+        let ctx_id = self
+            .task_runtime
+            .get(&step_tid)
+            .map_or(0, |rt| rt.xsave_ctx_id);
+        self.frame.user_space_mut().set_current_task_ctx(ctx_id);
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -3376,6 +3388,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     pending_exit: &mut pending_exit,
                     read_only: self.read_only,
                     init_exit_published: &mut self.init_exit_published,
+                    next_xsave_ctx_id: &mut self.next_xsave_ctx_id,
                 },
                 CaptureFaultHandler(&captured_fault),
                 CaptureEventHandler(&captured_events),
@@ -4345,6 +4358,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     pending_exit: &'a mut Option<(ExitOutcome, Option<TaskId>, TaskId)>,
     read_only: bool,
     init_exit_published: &'a mut bool,
+    next_xsave_ctx_id: &'a mut u64,
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
@@ -7065,6 +7079,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     rt.fs_info = child_fs;
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
                     self.task_runtime.insert(child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
@@ -7135,6 +7151,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -7191,6 +7209,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    rt.xsave_ctx_id = *self.next_xsave_ctx_id;
+                    *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -7271,6 +7291,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     rt.exe_path = normalize_posix_path(&cwd_path, &path)
                         .ok()
                         .or_else(|| Some(path.clone()));
+                    frame.user_space_mut().reset_task_xsave(rt.xsave_ctx_id);
                 }
                 self.pending_syscall.remove(&tid);
                 if let Some(_err) = res.teardown_error {

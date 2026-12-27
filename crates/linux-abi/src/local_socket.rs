@@ -223,6 +223,7 @@ struct LocalSock {
     so_error: i32,
     linger_onoff: bool,
     linger_secs: u32,
+    set_options: Vec<(SocketOption, SocketOptionValue)>,
 }
 
 impl LocalSock {
@@ -255,6 +256,7 @@ impl LocalSock {
             so_error: 0,
             linger_onoff: false,
             linger_secs: 0,
+            set_options: Vec::new(),
         }
     }
 
@@ -399,6 +401,18 @@ impl LocalSocketState {
     ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
         let s = self.sockets.get(&LocalSock::key_of(handle))?;
         Some((s.domain, s.sock_type, s.local_addr))
+    }
+
+    /// Returns socket options explicitly configured on `handle` (in insertion/update order)
+    /// so promotion to an external NIC backend can replay them before `bind`/`connect`.
+    pub fn options_for_promotion(
+        &self,
+        handle: SocketHandleId,
+    ) -> Vec<(SocketOption, SocketOptionValue)> {
+        self.sockets
+            .get(&LocalSock::key_of(handle))
+            .map(|s| s.set_options.clone())
+            .unwrap_or_default()
     }
 
     /// Removes and returns `(domain, sock_type, local_addr)` when promoting an `AF_INET` socket
@@ -1010,6 +1024,11 @@ impl LocalSocketState {
             SocketOption::Error | SocketOption::Type | SocketOption::TcpMaxSeg => {
                 return Err(SocketError::NoProtocolOption);
             }
+        }
+        if let Some(slot) = s.set_options.iter_mut().find(|(o, _)| *o == option) {
+            slot.1 = value;
+        } else {
+            s.set_options.push((option, value));
         }
         Ok(())
     }

@@ -363,6 +363,8 @@ pub struct TaskRuntimeState {
     pub user_cpu_ns: u64,
     /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
     pub exe_path: Option<Vec<u8>>,
+    /// Stable monotonic context ID identifying this task lifetime for per-task XSAVE slots.
+    pub xsave_ctx_id: u64,
 }
 
 impl Default for TaskRuntimeState {
@@ -386,6 +388,7 @@ impl TaskRuntimeState {
             pending_sigmask_restore: None,
             user_cpu_ns: 0,
             exe_path: None,
+            xsave_ctx_id: 0,
         }
     }
 
