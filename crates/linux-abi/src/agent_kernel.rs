@@ -1957,6 +1957,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 end,
                 is_flock,
             } => {
+                if matches!(owner, LockOwner::Ofd(id) if !self.file_locks.is_ofd_live(id)) {
+                    self.file_locks.remove_waiter(tid);
+                    return Err(Errno::EBADF);
+                }
                 let res: Result<Vec<TaskId>, (Vec<TaskId>, bool)> = if is_flock {
                     match self.file_locks.try_set_flock(handle, owner, exclusive) {
                         Ok(w) => Ok(w),

@@ -1656,3 +1656,243 @@ fn agent_kernel_flock_dir_and_blocked_waiter_eintr_on_signal() {
     assert_eq!(code, 0);
     assert!(child_got_eintr.load(Ordering::SeqCst) || handler_ran.load(Ordering::SeqCst));
 }
+
+#[test]
+fn file_lock_table_waiter_cap_and_dead_ofd_liveness() {
+    use linux_abi::file_locks::MAX_LOCK_WAITERS;
+    let mut table = FileLockTable::new();
+    let h = ObjHandle::new(snapfs_core::ObjectId(202), 1);
+
+    // 64 distinct waiters succeed; 65th fails with ENOLCK without changing waiter count.
+    for i in 1..=MAX_LOCK_WAITERS {
+        let tid = TaskId::new(i as u32).unwrap();
+        assert_eq!(table.add_waiter(tid, h), Ok(()));
+    }
+    assert_eq!(table.waiter_count(), MAX_LOCK_WAITERS);
+    assert_eq!(
+        table.add_waiter(TaskId::new(MAX_LOCK_WAITERS as u32 + 1).unwrap(), h),
+        Err(Errno::ENOLCK)
+    );
+    assert_eq!(table.waiter_count(), MAX_LOCK_WAITERS);
+
+    // is_ofd_live tracks live OFD references accurately across retain/release.
+    let id = table.alloc_ofd_id();
+    assert!(!table.is_ofd_live(0));
+    assert!(table.is_ofd_live(id));
+    table.retain_ofd(id);
+    assert!(table.release_ofd(h, id).is_empty());
+    assert!(table.is_ofd_live(id));
+    let _ = table.release_ofd(h, id);
+    assert!(!table.is_ofd_live(id));
+}
+
+#[test]
+fn agent_kernel_closed_ofd_waiter_returns_ebadf_without_leaking_lock() {
+    use linux_abi::process::{CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD};
+    use linux_abi::syscall::SYS_CLONE;
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let fd_p = Arc::new(AtomicUsize::new(0));
+    let fd_w = Arc::new(AtomicUsize::new(0));
+    let fd_check = Arc::new(AtomicUsize::new(0));
+    let worker_blocked = Arc::new(AtomicBool::new(false));
+    let worker_got_ebadf = Arc::new(AtomicBool::new(false));
+    let s = step.clone();
+    let fp = fd_p.clone();
+    let fw = fd_w.clone();
+    let fc = fd_check.clone();
+    let wb = worker_blocked.clone();
+    let we = worker_got_ebadf.clone();
+    let worker_stack = SCRATCH_VA + 0x2000;
+    let worker_step = Arc::new(AtomicUsize::new(0));
+    let ws = worker_step.clone();
+
+    let code = run_kernel(
+        &[("/d", b"x")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            // Worker thread runs on stack [SCRATCH_VA + 0x1000 ..= SCRATCH_VA + 0x2000].
+            if regs.rsp >= SCRATCH_VA + 0x1000 && regs.rsp <= worker_stack {
+                let wk = ws.fetch_add(1, Ordering::SeqCst);
+                return match wk {
+                    0 => {
+                        wb.store(true, Ordering::SeqCst);
+                        // Block on fd_w against parent's LOCK_EX on fd_p.
+                        syscall_exit(
+                            SYS_FLOCK,
+                            fw.load(Ordering::SeqCst) as u64,
+                            LOCK_EX,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    1 => {
+                        assert_eq!(regs.rax, Errno::EBADF.to_linux_ret());
+                        we.store(true, Ordering::SeqCst);
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT, 99, 0, 0, 0, regs),
+                };
+            }
+            let k = s.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE * 2,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                1 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/d\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                2 => {
+                    let fd = regs.rax;
+                    fp.store(fd as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_FLOCK, fd, LOCK_EX | LOCK_NB, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                4 => {
+                    fw.store(regs.rax as usize, Ordering::SeqCst);
+                    let flags = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+                    syscall_exit(SYS_CLONE, flags, worker_stack, 0, 0, regs)
+                }
+                5 => syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs),
+                _ => {
+                    if !wb.load(Ordering::SeqCst) {
+                        return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                    }
+                    static PHASE: AtomicUsize = AtomicUsize::new(0);
+                    match PHASE.load(Ordering::SeqCst) {
+                        0 => {
+                            PHASE.store(1, Ordering::SeqCst);
+                            // Close fd_w while worker is blocked on it (drops ofd_refs to 0).
+                            syscall_exit(SYS_CLOSE, fw.load(Ordering::SeqCst) as u64, 0, 0, 0, regs)
+                        }
+                        1 => {
+                            assert_eq!(regs.rax, 0);
+                            PHASE.store(2, Ordering::SeqCst);
+                            // Unlock fd_p so worker resumes and sees dead OFD -> -EBADF.
+                            syscall_exit(
+                                SYS_FLOCK,
+                                fp.load(Ordering::SeqCst) as u64,
+                                LOCK_UN,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        2 => {
+                            if !we.load(Ordering::SeqCst) {
+                                return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                            }
+                            PHASE.store(3, Ordering::SeqCst);
+                            // Fresh open must acquire LOCK_EX | LOCK_NB (no zombie lock leaked).
+                            syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                        }
+                        3 => {
+                            let fd = regs.rax;
+                            fc.store(fd as usize, Ordering::SeqCst);
+                            PHASE.store(4, Ordering::SeqCst);
+                            syscall_exit(SYS_FLOCK, fd, LOCK_EX | LOCK_NB, 0, 0, regs)
+                        }
+                        _ => {
+                            assert_eq!(regs.rax, 0);
+                            syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(worker_got_ebadf.load(Ordering::SeqCst));
+}
+
+#[test]
+fn agent_kernel_vfork_parent_terminated_by_sigkill_while_child_yields() {
+    use linux_abi::syscall::{SYS_FORK, SYS_KILL};
+    const SIGKILL: u64 = 9;
+    let init_step = Arc::new(AtomicUsize::new(0));
+    let mid_step = Arc::new(AtomicUsize::new(0));
+    let grandchild_sent_kill = Arc::new(AtomicBool::new(false));
+    let mid_pid = Arc::new(AtomicUsize::new(0));
+    let mid_resumed = Arc::new(AtomicBool::new(false));
+    let ist = init_step.clone();
+    let mst = mid_step.clone();
+    let gk = grandchild_sent_kill.clone();
+    let mp = mid_pid.clone();
+    let mr = mid_resumed.clone();
+
+    let code = run_kernel(
+        &[],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            // PID 1 (init) forks PID 2 (mid) and waits for PID 2 to be killed by SIGKILL.
+            if asid == 1 {
+                let k = ist.fetch_add(1, Ordering::SeqCst);
+                return match k {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIV_ANON_FIXED,
+                        regs,
+                    ),
+                    1 => syscall_exit(SYS_FORK, 0, 0, 0, 0, regs),
+                    2 => {
+                        let pid2 = regs.rax;
+                        assert!(pid2 >= 2);
+                        mp.store(pid2 as usize, Ordering::SeqCst);
+                        syscall_exit(SYS_WAIT4, pid2, SCRATCH_VA, 0, 0, regs)
+                    }
+                    3 => {
+                        let mut ws = [0u8; 4];
+                        mem.copy_from_user(asid, SCRATCH_VA, &mut ws).unwrap();
+                        let status = i32::from_le_bytes(ws);
+                        // WTERMSIG(status) == 9 (SIGKILL) and !WIFEXITED.
+                        assert_eq!(status & 0x7F, 9, "expected SIGKILL, got status={status:#x}");
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, regs),
+                };
+            }
+            // asid == 2 is shared between PID 2 (mid) and PID 3 (vfork child).
+            let m = mst.fetch_add(1, Ordering::SeqCst);
+            match m {
+                0 => syscall_exit(SYS_VFORK, 0, 0, 0, 0, regs),
+                1 => {
+                    // First return after vfork is PID 3 (rax == 0); send SIGKILL to PID 2 (mid).
+                    assert_eq!(regs.rax, 0);
+                    gk.store(true, Ordering::SeqCst);
+                    syscall_exit(
+                        SYS_KILL,
+                        mp.load(Ordering::SeqCst) as u64,
+                        SIGKILL,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                2 => {
+                    // PID 3 yields/exits cleanly after killing PID 2.
+                    syscall_exit(SYS_EXIT, 0, 0, 0, 0, regs)
+                }
+                _ => {
+                    mr.store(true, Ordering::SeqCst);
+                    syscall_exit(SYS_EXIT_GROUP, 98, 0, 0, 0, regs)
+                }
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(grandchild_sent_kill.load(Ordering::SeqCst));
+    assert!(!mid_resumed.load(Ordering::SeqCst));
+}

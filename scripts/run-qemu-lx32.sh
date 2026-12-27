@@ -196,12 +196,14 @@ CFLAGS=(
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
-if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+CC_PROBE="${WORK_DIR}/cc-probe"
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-fno-tree-loop-distribute-patterns)
 fi
-if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-no-pie)
 fi
+rm -f "${CC_PROBE}"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx32-builds/init_launcher.c" -o "${WORK_DIR}/init"
 
 # 2. Build p0-kernel, agent-kernel, cvm-hv (lx32-build-guest), and it02-fixture.
@@ -454,8 +456,10 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
       ! -path '*/__pycache__/*' ! -path './test/*' ! -path './site-packages/*' \
       -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python3.12/" \;
   )
-  # Stage pip package (+ dist-info) cleanly.
-  for item in "${PY_STDLIB}"/site-packages/pip "${PY_STDLIB}"/site-packages/pip-*.dist-info; do
+  # Stage pip package (+ dist-info) cleanly from its actual parent dir (supports dist-packages too).
+  PIP_DIR="$("${PY_BIN}" -c "import os, pip; print(os.path.dirname(pip.__file__))" 2>/dev/null || echo "${PY_STDLIB}/site-packages/pip")"
+  PIP_PARENT="$(dirname "${PIP_DIR}")"
+  for item in "${PIP_DIR}" "${PIP_PARENT}"/pip-*.dist-info; do
     if [[ -e "${item}" ]]; then
       cp -a "${item}" "${PY_STAGE}/usr/lib/python3.12/site-packages/"
     fi

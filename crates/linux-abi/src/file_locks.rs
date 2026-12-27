@@ -251,6 +251,11 @@ impl FileLockTable {
             .or_insert(1);
     }
 
+    /// Returns `true` if `lock_id` still has at least one live open file description reference.
+    pub fn is_ofd_live(&self, lock_id: u64) -> bool {
+        lock_id != 0 && self.ofd_refs.contains_key(&lock_id)
+    }
+
     /// Probes whether `probe` conflicts with any active lock on `handle`.
     pub fn get_conflict(&self, handle: ObjHandle, probe: &FileLockEntry) -> Option<FileLockEntry> {
         self.locks
@@ -275,7 +280,9 @@ impl FileLockTable {
         let existing_len = self.locks.get(&handle).map_or(0, Vec::len);
         let mut weakened = false;
         let mut merged = req;
-        let mut next = Vec::with_capacity(existing_len + 2);
+        let mut next = Vec::new();
+        next.try_reserve(existing_len.saturating_add(2))
+            .map_err(|_| SetLockError::NoLocks)?;
         if let Some(entries) = self.locks.get(&handle) {
             for &existing in entries {
                 if existing.owner == req.owner && existing.is_flock == req.is_flock {
@@ -391,7 +398,9 @@ impl FileLockTable {
         };
         let existing_len = entries.len();
         let mut removed = false;
-        let mut next = Vec::with_capacity(existing_len + 1);
+        let mut next = Vec::new();
+        next.try_reserve(existing_len.saturating_add(1))
+            .map_err(|_| Errno::ENOLCK)?;
         for &existing in entries {
             if existing.owner == owner
                 && existing.is_flock == is_flock
@@ -461,6 +470,28 @@ impl FileLockTable {
         };
         let existing_len = entries.len();
         let mut removed = false;
+        if start == 0 && end == u64::MAX {
+            entries.retain(|existing| {
+                let drop_it = existing.owner == owner && existing.is_flock == is_flock;
+                if drop_it {
+                    removed = true;
+                }
+                !drop_it
+            });
+            let new_len = entries.len();
+            self.total_locks = self
+                .total_locks
+                .saturating_sub(existing_len)
+                .saturating_add(new_len);
+            if new_len == 0 {
+                self.locks.remove(&handle);
+            }
+            return if removed {
+                self.drain_waiters_for(handle)
+            } else {
+                Vec::new()
+            };
+        }
         let mut next = Vec::with_capacity(existing_len);
         for existing in entries.drain(..) {
             if existing.owner == owner

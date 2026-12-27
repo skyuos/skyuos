@@ -2335,3 +2335,124 @@ fn tcp_keepintvl_and_keepcnt_responsive_peer_survives_and_exchanges_data() {
     let n = server.recv(conn, &mut rx, RecvFlags::default()).unwrap();
     assert_eq!(&rx[..n], b"still-alive");
 }
+
+#[test]
+fn tcp_keepalive_suspended_while_send_queue_nonempty_and_delayed_reply_survives() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let mut now = 0u64;
+
+    let listener = server.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    server
+        .bind(listener, SocketAddrV4::new(SERVER_IP, 9102))
+        .unwrap();
+    server.listen(listener, 4).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9102)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 20);
+    let (conn, _peer) = server.accept(listener).unwrap();
+
+    client
+        .setsockopt(cli, SocketOption::KeepAlive, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(6))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIntvl, SocketOptionValue::U32(1))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepCnt, SocketOptionValue::U32(3))
+        .unwrap();
+
+    wire.borrow_mut().a_to_b.clear();
+    let t0 = now;
+    let _ = client.poll(t0);
+    for sec in [6u64, 7, 8] {
+        let _ = client.poll(t0 + sec * 1_000_000_000);
+    }
+    assert_eq!(count_keepalive_probes(&wire), 3);
+
+    // Queue 13 bytes at 8.999s (while send_queue > 0, keepalive deadline MUST suspend).
+    assert_eq!(
+        client.send(cli, b"pending-bytes", SendFlags::default()),
+        Ok(13)
+    );
+    let _ = client.poll(t0 + 9_000_000_000);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error).unwrap(),
+        SocketOptionValue::Int(0),
+        "must not abort with ETIMEDOUT while send_queue > 0"
+    );
+
+    // Delayed peer reply drains data and keeps connection alive.
+    now = t0 + 9_100_000_000;
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let mut rx = [0u8; 32];
+    let n = server.recv(conn, &mut rx, RecvFlags::default()).unwrap();
+    assert_eq!(&rx[..n], b"pending-bytes");
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error).unwrap(),
+        SocketOptionValue::Int(0)
+    );
+}
+
+#[test]
+fn tcp_keepalive_local_recv_of_buffered_data_does_not_reset_timer() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let mut now = 0u64;
+
+    let listener = server.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    server
+        .bind(listener, SocketAddrV4::new(SERVER_IP, 9103))
+        .unwrap();
+    server.listen(listener, 4).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9103)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 20);
+    let (conn, _peer) = server.accept(listener).unwrap();
+
+    // Buffer "old data" on client BEFORE keepalive probes begin.
+    assert_eq!(server.send(conn, b"old data", SendFlags::default()), Ok(8));
+    pump_pair(&mut client, &mut server, &mut now, 10);
+
+    client
+        .setsockopt(cli, SocketOption::KeepAlive, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(6))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIntvl, SocketOptionValue::U32(1))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepCnt, SocketOptionValue::U32(3))
+        .unwrap();
+
+    wire.borrow_mut().a_to_b.clear();
+    let t0 = now;
+    let _ = client.poll(t0);
+    for sec in [6u64, 7, 8] {
+        let _ = client.poll(t0 + sec * 1_000_000_000);
+    }
+    assert_eq!(count_keepalive_probes(&wire), 3);
+
+    // Reading 1 byte of already-buffered data locally must NOT reset the idle timer.
+    let mut one = [0u8; 1];
+    assert_eq!(client.recv(cli, &mut one, RecvFlags::default()), Ok(1));
+    assert_eq!(&one, b"o");
+
+    // At t=9s client MUST still abort with ETIMEDOUT.
+    let _ = client.poll(t0 + 9_000_000_000);
+    assert_eq!(
+        client.getsockopt(cli, SocketOption::Error).unwrap(),
+        SocketOptionValue::Int(SocketError::TimedOut.to_errno())
+    );
+}

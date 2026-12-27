@@ -1158,7 +1158,7 @@ impl SmoltcpSocketTable {
         for entry in self.slots.iter().flatten() {
             match &entry.proto {
                 SocketProtocolState::Tcp {
-                    role: TcpRole::Active { .. },
+                    role: TcpRole::Active { handle },
                     last_state,
                     timeout_armed,
                     timeout_started_ns,
@@ -1171,7 +1171,9 @@ impl SmoltcpSocketTable {
                     }
                     if entry.options.keep_alive && *last_state == tcp::State::Established {
                         if let Some(due) = *keepalive_next_probe_ns {
-                            fold_delay(due);
+                            if self.sockets.get::<tcp::Socket<'_>>(*handle).send_queue() == 0 {
+                                fold_delay(due);
+                            }
                         }
                     }
                 }
@@ -3055,7 +3057,7 @@ impl SmoltcpSocketTable {
                                 .zip(local_ep)
                                 .is_some_and(|(rem, loc)| rx_tcp_peers.contains(&(rem, loc)));
                             let activity = *last_state != tcp::State::Established
-                                || cur_recv_q != *last_recv_queue
+                                || cur_recv_q > *last_recv_queue
                                 || cur_send_q < *last_send_queue
                                 || peer_rx;
                             if activity || keepalive_idle_since_ns.is_none() {
@@ -3063,6 +3065,9 @@ impl SmoltcpSocketTable {
                                 *keepalive_probes_sent = 0;
                                 *keepalive_last_probe_ns = None;
                                 *keepalive_next_probe_ns = Some(now_ns.saturating_add(idle_ns));
+                            } else if cur_send_q > 0 {
+                                // Do not abort or probe while outbound data awaits ACK; TCP's
+                                // progress timeout governs active TX, and idle restarts on ACK.
                             } else if *keepalive_probes_sent >= entry.options.keep_cnt {
                                 if keepalive_next_probe_ns.is_some_and(|due| now_ns >= due) {
                                     self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
