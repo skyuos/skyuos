@@ -410,12 +410,104 @@ mod host_verifier {
         diff == 0
     }
 
+    /// Supported `TCB_VERSION` bitfield layout pinned by verifier policy
+    /// (AMD SEV-SNP ABI §2.2 / `TCBPartsLE`).
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub enum SnpTcbLayout {
+        /// Simulated Milan/Genoa layout:
+        /// - bits `7:0` (byte 0): `boot_loader` SPL
+        /// - bits `15:8` (byte 1): `tee` / PSP OS SPL
+        /// - bits `47:16` (bytes 2..=5): reserved (not compared)
+        /// - bits `55:48` (byte 6): `snp` firmware SPL
+        /// - bits `63:56` (byte 7): `microcode` SPL
+        #[default]
+        MilanGenoaV1,
+    }
+
+    /// Decoded AMD SEV-SNP `TCB_VERSION` component SVNs (ABI §2.2 / `TCBPartsLE`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct SnpTcbParts {
+        /// Boot loader SVN (`TCB_VERSION[7:0]`).
+        pub boot_loader: u8,
+        /// TEE / PSP OS SVN (`TCB_VERSION[15:8]`).
+        pub tee: u8,
+        /// SNP firmware SVN (`TCB_VERSION[55:48]`).
+        pub snp: u8,
+        /// Microcode patch SVN (`TCB_VERSION[63:56]`).
+        pub microcode: u8,
+    }
+
+    impl SnpTcbParts {
+        /// Constructs explicit component SVNs.
+        #[inline]
+        #[must_use]
+        pub const fn new(boot_loader: u8, tee: u8, snp: u8, microcode: u8) -> Self {
+            Self {
+                boot_loader,
+                tee,
+                snp,
+                microcode,
+            }
+        }
+
+        /// Decodes a raw 64-bit `TCB_VERSION` under `layout`.
+        #[inline]
+        #[must_use]
+        pub const fn decode(raw: u64, layout: SnpTcbLayout) -> Self {
+            match layout {
+                SnpTcbLayout::MilanGenoaV1 => {
+                    let bytes = raw.to_le_bytes();
+                    Self {
+                        boot_loader: bytes[0],
+                        tee: bytes[1],
+                        snp: bytes[6],
+                        microcode: bytes[7],
+                    }
+                }
+            }
+        }
+
+        /// Encodes these component SVNs into a 64-bit `TCB_VERSION` word
+        /// (zeroing reserved bytes `2..=5`).
+        #[inline]
+        #[must_use]
+        pub const fn encode(self, layout: SnpTcbLayout) -> u64 {
+            match layout {
+                SnpTcbLayout::MilanGenoaV1 => u64::from_le_bytes([
+                    self.boot_loader,
+                    self.tee,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.snp,
+                    self.microcode,
+                ]),
+            }
+        }
+
+        /// Returns `true` iff **every** independent SVN component is `>=` the
+        /// corresponding floor component (preventing a higher byte such as
+        /// `microcode` from masking a lower-byte downgrade).
+        #[inline]
+        #[must_use]
+        pub const fn meets_floor(self, floor: Self) -> bool {
+            self.boot_loader >= floor.boot_loader
+                && self.tee >= floor.tee
+                && self.snp >= floor.snp
+                && self.microcode >= floor.microcode
+        }
+    }
+
     /// Verifier policy pinned for AMD SEV-SNP attestation report verification.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SnpEvidencePolicy {
         /// Exact expected 48-byte launch `MEASUREMENT` digest.
         pub allowed_launch_digest: LaunchDigest,
-        /// Minimum acceptable `reported_tcb` and `current_tcb` value.
+        /// Pinned `TCB_VERSION` bitfield layout for component-wise comparison.
+        pub tcb_layout: SnpTcbLayout,
+        /// Minimum acceptable `reported_tcb` and `current_tcb` component floors
+        /// (decoded according to `tcb_layout`).
         pub min_tcb: u64,
         /// Pinned VCEK public key in uncompressed SEC1 P-384 format (`0x04 || X || Y`, 97 bytes).
         pub vcek_public_key_sec1: Vec<u8>,
@@ -456,7 +548,8 @@ mod host_verifier {
         /// 3. `POLICY[SMT] == 0` (bit 16).
         /// 4. `POLICY[DEBUG] == 0` (bit 19).
         /// 5. `vmpl == 0`.
-        /// 6. `reported_tcb >= min_tcb && current_tcb >= min_tcb`.
+        /// 6. Component-wise `TCB_VERSION` floor check for both `reported_tcb`
+        ///    and `current_tcb` under `policy.tcb_layout`.
         /// 7. Constant-time `measurement == allowed_launch_digest`.
         /// 8. Constant-time `report_data == expected_report_data`.
         pub fn verify(
@@ -481,14 +574,17 @@ mod host_verifier {
             if report.vmpl != 0 {
                 return Err(SnpEvidenceError::InvalidVmpl(report.vmpl));
             }
-            if report.reported_tcb < self.policy.min_tcb {
+            let min_parts = SnpTcbParts::decode(self.policy.min_tcb, self.policy.tcb_layout);
+            let reported_parts = SnpTcbParts::decode(report.reported_tcb, self.policy.tcb_layout);
+            if !reported_parts.meets_floor(min_parts) {
                 return Err(SnpEvidenceError::TcbVersionTooLow {
                     field: "reported_tcb",
                     min_required: self.policy.min_tcb,
                     actual: report.reported_tcb,
                 });
             }
-            if report.current_tcb < self.policy.min_tcb {
+            let current_parts = SnpTcbParts::decode(report.current_tcb, self.policy.tcb_layout);
+            if !current_parts.meets_floor(min_parts) {
                 return Err(SnpEvidenceError::TcbVersionTooLow {
                     field: "current_tcb",
                     min_required: self.policy.min_tcb,
@@ -646,7 +742,10 @@ mod host_verifier {
 }
 
 #[cfg(not(target_os = "none"))]
-pub use host_verifier::{SnpEvidencePolicy, SnpEvidenceVerifier, SnpReportParams, TestVcekSigner};
+pub use host_verifier::{
+    SnpEvidencePolicy, SnpEvidenceVerifier, SnpReportParams, SnpTcbLayout, SnpTcbParts,
+    TestVcekSigner,
+};
 
 /// Host-only in-memory TLS 1.3 loopback server (`UnbufferedServerConnection` +
 /// `ExporterSecretSlot` + `KmsServerDispatcher` + `smoltcp` L2 Ethernet) so
@@ -1309,11 +1408,13 @@ mod tests {
 
     const TEST_MEASUREMENT: LaunchDigest = [0xAB; LAUNCH_DIGEST_LEN];
     const TEST_REPORT_DATA: [u8; REPORT_DATA_LEN] = [0xCD; REPORT_DATA_LEN];
-    const MIN_TCB: u64 = 10;
+    const MIN_TCB_PARTS: SnpTcbParts = SnpTcbParts::new(10, 4, 12, 100);
+    const MIN_TCB: u64 = MIN_TCB_PARTS.encode(SnpTcbLayout::MilanGenoaV1);
 
     fn make_verifier(signer: &TestVcekSigner) -> SnpEvidenceVerifier {
         SnpEvidenceVerifier::new(SnpEvidencePolicy {
             allowed_launch_digest: TEST_MEASUREMENT,
+            tcb_layout: SnpTcbLayout::MilanGenoaV1,
             min_tcb: MIN_TCB,
             vcek_public_key_sec1: signer.public_key_sec1().to_vec(),
         })
@@ -1510,11 +1611,72 @@ mod tests {
         assert_eq!(
             SnpEvidenceVerifier::new(SnpEvidencePolicy {
                 allowed_launch_digest: TEST_MEASUREMENT,
+                tcb_layout: SnpTcbLayout::MilanGenoaV1,
                 min_tcb: MIN_TCB,
                 vcek_public_key_sec1: vec![0x04; 32],
             })
             .unwrap_err(),
             SnpEvidenceError::InvalidVcekPublicKey
         );
+    }
+
+    #[test]
+    fn mixed_tcb_component_floor_enforced_independently() {
+        let signer = TestVcekSigner::generate().unwrap();
+        let verifier = make_verifier(&signer);
+        let base_params = SnpReportParams::new(TEST_MEASUREMENT, MIN_TCB, TEST_REPORT_DATA);
+
+        // Each case has all other fields strictly above the floor (so naive u64 `<`
+        // passes on boot_loader, tee, and snp when microcode = 255), yet one
+        // independent component sits 1 below its floor.
+        let bad_tcbs = [
+            // Low boot_loader masked by high microcode/snp/tee
+            SnpTcbParts::new(MIN_TCB_PARTS.boot_loader - 1, 255, 255, 255)
+                .encode(SnpTcbLayout::MilanGenoaV1),
+            // Low tee masked by high microcode/snp/boot_loader
+            SnpTcbParts::new(255, MIN_TCB_PARTS.tee - 1, 255, 255)
+                .encode(SnpTcbLayout::MilanGenoaV1),
+            // Low snp masked by high microcode/tee/boot_loader
+            SnpTcbParts::new(255, 255, MIN_TCB_PARTS.snp - 1, 255)
+                .encode(SnpTcbLayout::MilanGenoaV1),
+            // Low microcode with lower bytes maxed
+            SnpTcbParts::new(255, 255, 255, MIN_TCB_PARTS.microcode - 1)
+                .encode(SnpTcbLayout::MilanGenoaV1),
+        ];
+
+        for bad_tcb in bad_tcbs {
+            // Must fail when in reported_tcb.
+            let mut p_rep = base_params;
+            p_rep.reported_tcb = bad_tcb;
+            assert_eq!(
+                verifier.verify(&signer.sign_report(&p_rep).unwrap(), &TEST_REPORT_DATA),
+                Err(SnpEvidenceError::TcbVersionTooLow {
+                    field: "reported_tcb",
+                    min_required: MIN_TCB,
+                    actual: bad_tcb,
+                })
+            );
+
+            // Must fail when in current_tcb.
+            let mut p_cur = base_params;
+            p_cur.current_tcb = bad_tcb;
+            assert_eq!(
+                verifier.verify(&signer.sign_report(&p_cur).unwrap(), &TEST_REPORT_DATA),
+                Err(SnpEvidenceError::TcbVersionTooLow {
+                    field: "current_tcb",
+                    min_required: MIN_TCB,
+                    actual: bad_tcb,
+                })
+            );
+        }
+
+        // Reserved bytes 2..=5 are ignored, and all components >= floor passes.
+        let mut p_ok = base_params;
+        let ok_tcb = MIN_TCB | 0x0000_FFFF_0000_0000;
+        p_ok.reported_tcb = ok_tcb;
+        p_ok.current_tcb = ok_tcb;
+        assert!(verifier
+            .verify(&signer.sign_report(&p_ok).unwrap(), &TEST_REPORT_DATA)
+            .is_ok());
     }
 }

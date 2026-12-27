@@ -6,11 +6,64 @@ set -euo pipefail
 # `cvm-hv` (--features tee, NO test-console) compile and pass clippy with
 # `-D warnings` on `x86_64-unknown-none`, and that the resulting `p0-kernel`
 # ELF contains zero `console_write` or `FixedKeyTestProvider` symbols.
+#
+# Optional mode: `--check-elf <path>` runs only the symbol-table check against
+# an existing ELF (used for positive-control verification).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 P0_RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg aes_backend="soft" --cfg polyval_backend="soft"'
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+
+SYM_FILE=""
+trap 'if [[ -n "${SYM_FILE}" ]]; then rm -f "${SYM_FILE}"; fi' EXIT
+
+check_elf_symbols() {
+  local elf_path="$1"
+  if [[ ! -f "${elf_path}" ]]; then
+    echo "error: ELF not found at ${elf_path}" >&2
+    exit 1
+  fi
+
+  SYM_FILE="$(mktemp)"
+  if command -v nm >/dev/null 2>&1; then
+    nm -C "${elf_path}" >"${SYM_FILE}" 2>/dev/null || nm "${elf_path}" >"${SYM_FILE}"
+  elif command -v objdump >/dev/null 2>&1; then
+    objdump -t -C "${elf_path}" >"${SYM_FILE}" 2>/dev/null || objdump -t "${elf_path}" >"${SYM_FILE}"
+  else
+    echo "error: neither nm nor objdump found for symbol inspection" >&2
+    exit 1
+  fi
+
+  local found_any=0
+  local forbidden
+  for forbidden in "console_write" "FixedKeyTestProvider"; do
+    # Read from file directly (not piped to `grep -q` under `set -o pipefail`,
+    # which can hide matches via SIGPIPE on the upstream writer).
+    if grep -qF -- "${forbidden}" "${SYM_FILE}"; then
+      echo "error: forbidden symbol '${forbidden}' found in ${elf_path}!" >&2
+      grep -F -- "${forbidden}" "${SYM_FILE}" >&2 || true
+      found_any=1
+    fi
+  done
+
+  if [[ "${found_any}" -ne 0 ]]; then
+    exit 1
+  fi
+  echo "==> OK: zero console_write / FixedKeyTestProvider symbols in ${elf_path}"
+}
+
+if [[ "${1:-}" == "--check-elf" ]]; then
+  if [[ -z "${2:-}" || $# -ne 2 ]]; then
+    echo "usage: $0 [--check-elf <elf-path>]" >&2
+    exit 2
+  fi
+  check_elf_symbols "$2"
+  exit 0
+elif [[ $# -ne 0 ]]; then
+  echo "usage: $0 [--check-elf <elf-path>]" >&2
+  exit 2
+fi
 
 if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
   export CARGO_TARGET_DIR="${PWD}/${CARGO_TARGET_DIR}"
@@ -58,29 +111,8 @@ RUSTFLAGS="${P0_RUSTFLAGS}" \
     -C link-arg=--strip-debug
 
 P0_ELF="${TARGET_DIR}/x86_64-unknown-none/debug/p0-kernel"
-if [[ ! -f "${P0_ELF}" ]]; then
-  echo "error: built p0-kernel ELF not found at ${P0_ELF}" >&2
-  exit 1
-fi
-
 echo "==> Checking p0-kernel ELF symbols for forbidden test-only references"
-if command -v nm >/dev/null 2>&1; then
-  SYMS="$(nm -C "${P0_ELF}" 2>/dev/null || nm "${P0_ELF}")"
-elif command -v objdump >/dev/null 2>&1; then
-  SYMS="$(objdump -t -C "${P0_ELF}" 2>/dev/null || objdump -t "${P0_ELF}")"
-else
-  echo "error: neither nm nor objdump found for symbol inspection" >&2
-  exit 1
-fi
-
-for forbidden in "console_write" "FixedKeyTestProvider"; do
-  if printf '%s\n' "${SYMS}" | grep -qF "${forbidden}"; then
-    echo "error: forbidden symbol '${forbidden}' found in confidential p0-kernel ELF!" >&2
-    printf '%s\n' "${SYMS}" | grep -F "${forbidden}" >&2
-    exit 1
-  fi
-done
-echo "==> OK: zero console_write / FixedKeyTestProvider symbols in ${P0_ELF}"
+check_elf_symbols "${P0_ELF}"
 
 echo "==> Clippy cvm-hv (x86_64-unknown-none, --features tee, no test-console)"
 cargo clippy --locked \

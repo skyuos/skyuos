@@ -32,7 +32,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -68,9 +68,10 @@ use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use frame_mock::{MockConfig, MockDmaRegion, MockFrame, MockUserSpace};
 use hv_abi::{
     AttestationReq, BootInfo, BounceIoComp, BounceIoOp, HvStatus, MmuProgress, P0CallNumber,
-    ProtFlags, UserExitInfo, UserExitReason, UserRegs, EV_VIRTIO_BLK, INIT_CMDLINE_MAX, PAGE_SIZE,
-    STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA, VIRTIO_BLK_RING, VIRTIO_NET_RX_DATA,
-    VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
+    ProtFlags, UserExitInfo, UserExitReason, UserRegs, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
+    EV_VIRTIO_BLK, INIT_CMDLINE_MAX, PAGE_SIZE, STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA,
+    VIRTIO_BLK_RING, VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA,
+    VIRTIO_NET_TX_RING,
 };
 use linux_abi::{
     agent_socket_table_config, AgentKernel, AgentKernelConfig, EntropyError, EntropyMode,
@@ -83,17 +84,18 @@ use net_core::{
 };
 use partition0_io::{
     decode_kms_response_frame, derive_volume_xts_key, encode_kms_request_frame,
-    AttestationProtocolTag, BlkBackend, BlockHarvester, BootIdentity, CoordinatorGrantSigner,
-    DeviceSplitRing, EgressPolicy, EntropySource, ForwarderConfig, GroConfig, GroTable,
-    HarvesterConfig, IdentityError, InboundOutcome, KmsClient, KmsClientError, KmsClock,
-    KmsDispatchOutcome, KmsRpcRequest, KmsRpcResponse, KmsServerDispatcher, KmsServerErrorCode,
-    KmsTransportClient, KmsTransportError, KmsWireEvidence, KmsWireEvidenceProvider, L3Forwarder,
-    LaunchDigest, MockKms, OutboundArpOutcome, RxDeliverResult, SnpAttestationReport,
-    SnpEvidencePolicy, SnpEvidenceVerifier, SnpKmsLoopback, SnpReportParams, TenantDekTable,
-    TestVcekSigner, TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig,
-    UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr as P0NetHdr, VolumeCrypto, VolumeExtent,
-    VolumeTable, WireReleaseDeksRequest, WorkerContext, XtsAes256, DEK_LEN, ETH_ADDR_LEN,
-    ETH_HDR_LEN, GRANT_ID_LEN, GUEST_IPV4_ADDR, IP_PROTO_TCP, LAUNCH_DIGEST_LEN,
+    AttestationProtocolTag, BlkBackend, BlockHarvester, BootIdentity, ConsoleDrainer,
+    CoordinatorGrantSigner, DeviceSplitRing, EgressPolicy, EntropySource, ForwarderConfig,
+    GroConfig, GroTable, HarvesterConfig, IdentityError, InboundOutcome, KmsClient, KmsClientError,
+    KmsClock, KmsDispatchOutcome, KmsRpcRequest, KmsRpcResponse, KmsServerDispatcher,
+    KmsServerErrorCode, KmsTransportClient, KmsTransportError, KmsWireEvidence,
+    KmsWireEvidenceProvider, L3Forwarder, LaunchDigest, MockKms, OutboundArpOutcome,
+    RxDeliverResult, SnpAttestationReport, SnpEvidencePolicy, SnpEvidenceVerifier, SnpKmsLoopback,
+    SnpReportParams, SnpTcbLayout, SnpTcbParts, TenantDekTable, TestVcekSigner, TxPollResult,
+    UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig, UpstreamNetDriver, VirtioNetBackend,
+    VirtioNetHdr as P0NetHdr, VolumeCrypto, VolumeExtent, VolumeTable, WireReleaseDeksRequest,
+    WorkerContext, XtsAes256, CONSOLE_RING_HEAD_OFFSET, CONSOLE_RING_TAIL_OFFSET, DEK_LEN,
+    ETH_ADDR_LEN, ETH_HDR_LEN, GRANT_ID_LEN, GUEST_IPV4_ADDR, IP_PROTO_TCP, LAUNCH_DIGEST_LEN,
     REQUIRED_UPSTREAM_BLK_FEATURES, SNP_POLICY_DEBUG_BIT, SNP_POLICY_SMT_BIT, SNP_REPORT_LEN,
     TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN, TLS_EXPORTER_LEN, VIRTIO_BLK_S_IOERR,
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_HOST_TSO4,
@@ -115,7 +117,8 @@ const IT02_FIXTURE_DEK: [u8; DEK_LEN] = [
 const KMS_RELEASED_DEK: [u8; DEK_LEN] = [0x9E; DEK_LEN];
 
 const ALLOWED_MEASUREMENT: LaunchDigest = [0xC7; LAUNCH_DIGEST_LEN];
-const MIN_TCB: u64 = 12;
+const MIN_TCB_PARTS: SnpTcbParts = SnpTcbParts::new(3, 1, 12, 100);
+const MIN_TCB: u64 = MIN_TCB_PARTS.encode(SnpTcbLayout::MilanGenoaV1);
 const TENANT_ID: &str = "tenant-snp";
 const BLK_VOLUME_ID: u64 = 0x534E_5037;
 const SECRET_MARKER: &[u8] = b"IT07A_CONFIDENTIAL_MARKER_9F3A\n";
@@ -1503,6 +1506,7 @@ fn make_snp_kms_loopback(
 ) -> SnpKmsLoopback {
     let policy = SnpEvidencePolicy {
         allowed_launch_digest: ALLOWED_MEASUREMENT,
+        tcb_layout: SnpTcbLayout::MilanGenoaV1,
         min_tcb: MIN_TCB,
         vcek_public_key_sec1: vcek_signer.public_key_sec1().to_vec(),
     };
@@ -1840,8 +1844,12 @@ fn snp_e2e_deny_matrix_releases_zero_deks_and_blocks_encrypted_mount() {
             DenyCase::DebugEnabled => prov.ops.policy |= SNP_POLICY_DEBUG_BIT,
             DenyCase::NonZeroVmpl => prov.ops.vmpl = 1,
             DenyCase::LowTcb => {
-                prov.ops.reported_tcb = MIN_TCB - 1;
-                prov.ops.current_tcb = MIN_TCB - 1;
+                // High microcode (255) must NOT mask a lower SNP firmware SPL (11 < 12).
+                let mixed_low = SnpTcbParts::new(255, 255, MIN_TCB_PARTS.snp - 1, 255)
+                    .encode(SnpTcbLayout::MilanGenoaV1);
+                assert!(mixed_low > MIN_TCB);
+                prov.ops.reported_tcb = mixed_low;
+                prov.ops.current_tcb = mixed_low;
             }
             DenyCase::BadVcekSignature | DenyCase::MissingGrant => {}
         }
@@ -1884,6 +1892,7 @@ fn snp_e2e_deny_matrix_releases_zero_deks_and_blocks_encrypted_mount() {
     // Replayed nonce case verified directly against KmsServerDispatcher::new_with_wire_verifier.
     let policy = SnpEvidencePolicy {
         allowed_launch_digest: ALLOWED_MEASUREMENT,
+        tcb_layout: SnpTcbLayout::MilanGenoaV1,
         min_tcb: MIN_TCB,
         vcek_public_key_sec1: vcek_signer.public_key_sec1().to_vec(),
     };
@@ -2077,6 +2086,10 @@ fn snp_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
                         syscall_exit(SYS_WRITE, 1, buf_va, marker_len as u64, 0, 0, 0, regs)
                     }
                     4 => {
+                        assert_eq!(
+                            regs.rax as usize, marker_len,
+                            "SYS_WRITE(1) must return exact marker_len"
+                        );
                         phase = 5;
                         syscall_exit(
                             SYS_SOCKET,
@@ -2219,7 +2232,99 @@ fn snp_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
     let received = collector_check.lock().unwrap().received_bytes.clone();
     assert_eq!(received, SECRET_MARKER);
 
-    // Verify host console path is gated off (ConsoleWrite returns Enosys -> zero bytes captured).
+    // Observe the marker in the actual AgentFrame DMA CONSOLE_RING written by SYS_WRITE(1),
+    // then run the non-`test-console` ConsoleDrainer against that ring with a payload-read
+    // counter (matching `console_drain::discard_mode_tests::discards_bytes_and_advances_tail_without_reading_payload`).
+    struct CountingReadArena<'a> {
+        inner: &'a MockDmaRegion,
+        data_reads: Cell<usize>,
+    }
+    impl UntypedSliceOps for CountingReadArena<'_> {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), FrameError> {
+            let end = offset.saturating_add(dst.len());
+            if offset < CONSOLE_RING_DATA.end() && end > CONSOLE_RING_DATA.offset {
+                self.data_reads.set(self.data_reads.get() + 1);
+            }
+            self.inner.read_bytes(offset, dst)
+        }
+        fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), FrameError> {
+            self.inner.write_bytes(offset, src)
+        }
+        fn load_u32_acquire(&self, offset: usize) -> Result<u32, FrameError> {
+            self.inner.load_u32_acquire(offset)
+        }
+        fn store_u32_release(&self, offset: usize, val: u32) -> Result<(), FrameError> {
+            self.inner.store_u32_release(offset, val)
+        }
+        fn load_u16_acquire(&self, offset: usize) -> Result<u16, FrameError> {
+            self.inner.load_u16_acquire(offset)
+        }
+        fn store_u16_release(&self, offset: usize, val: u16) -> Result<(), FrameError> {
+            self.inner.store_u16_release(offset, val)
+        }
+        fn fence_seq_cst(&self) {
+            self.inner.fence_seq_cst();
+        }
+    }
+
+    let frame = kernel.into_frame();
+    let head = frame
+        .dma
+        .load_u32_acquire(CONSOLE_RING_HEAD_OFFSET)
+        .unwrap();
+    let tail = frame
+        .dma
+        .load_u32_acquire(CONSOLE_RING_TAIL_OFFSET)
+        .unwrap();
+    let avail = head.wrapping_sub(tail) as usize;
+    assert!(avail >= SECRET_MARKER.len() && avail <= CONSOLE_RING_DATA_LEN);
+    let mut ring_bytes = vec![0u8; avail];
+    let start = (tail as usize) & (CONSOLE_RING_DATA_LEN - 1);
+    let first = avail.min(CONSOLE_RING_DATA_LEN - start);
+    frame
+        .dma
+        .read_bytes(CONSOLE_RING_DATA.offset + start, &mut ring_bytes[..first])
+        .unwrap();
+    if first < avail {
+        frame
+            .dma
+            .read_bytes(CONSOLE_RING_DATA.offset, &mut ring_bytes[first..])
+            .unwrap();
+    }
+    assert!(
+        ring_bytes
+            .windows(SECRET_MARKER.len())
+            .any(|w| w == SECRET_MARKER),
+        "secret marker must have been written to AgentFrame DMA CONSOLE_RING by SYS_WRITE(1)"
+    );
+
+    let counting = CountingReadArena {
+        inner: &frame.dma,
+        data_reads: Cell::new(0),
+    };
+    let mut drainer = ConsoleDrainer::with_budget(1024).unwrap();
+    let drained = drainer.drain_agent(AGENT_ID, &counting).unwrap();
+    assert_eq!(drained, avail);
+    assert_eq!(
+        counting.data_reads.get(),
+        0,
+        "non-test-console ConsoleDrainer must discard CONSOLE_RING bytes without reading payload"
+    );
+    let head_after = frame
+        .dma
+        .load_u32_acquire(CONSOLE_RING_HEAD_OFFSET)
+        .unwrap();
+    let tail_after = frame
+        .dma
+        .load_u32_acquire(CONSOLE_RING_TAIL_OFFSET)
+        .unwrap();
+    assert_eq!(head_after, head);
+    assert_eq!(tail_after, head);
+
+    // Independent gate check: `P0Call::ConsoleWrite` (`0x0106`) returns `HvStatus::Enosys`.
     const CONSOLE_WRITE_NUM: u64 = 0x0106;
     let map = StaticPartitionMap::reference_64_agent_layout(MAP_BASE_HPA);
     let p0_base = map.p0_slice().unwrap().hpa.base;
@@ -2229,7 +2334,6 @@ fn snp_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
     let ack_queues = SnapAckQueueTable::new();
     let mut ipi = NoopEventIpi;
     let mut ext = NoP0Extension;
-    let host_console = String::new();
     let cw = dispatch_p0_call::<AtomicVcpuSharedState, _, _, _>(
         &map,
         0,
@@ -2256,6 +2360,4 @@ fn snp_e2e_allow_mounts_snapfs_and_reports_marker_over_network_only() {
         &mut ext,
     );
     assert_eq!(cw.rax, HvStatus::Enosys as u64);
-    assert!(!host_console.contains("IT07A_CONFIDENTIAL_MARKER_9F3A"));
-    assert!(host_console.is_empty());
 }

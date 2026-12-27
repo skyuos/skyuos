@@ -242,7 +242,7 @@ pub use snp_evidence::{
 #[cfg(not(target_os = "none"))]
 pub use snp_evidence::{
     SnpEvidencePolicy, SnpEvidenceVerifier, SnpKmsLoopback, SnpLoopbackTransport, SnpReportParams,
-    TestVcekSigner,
+    SnpTcbLayout, SnpTcbParts, TestVcekSigner,
 };
 pub use streamer::{
     is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,

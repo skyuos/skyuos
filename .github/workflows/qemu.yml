@@ -49,3 +49,6 @@ jobs:
             IT02_AGENT_ELF="${PWD}/target/x86_64-unknown-none/debug/agent-kernel" \
             IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e" \
             cargo clippy --locked -p cvm-hv --features it02-first-boot --target x86_64-unknown-none -- -D warnings
+
+      - name: IT07a confidential bare-metal build gate (no test-console)
+        run: ./scripts/verify-it07a-confidential-build.sh
