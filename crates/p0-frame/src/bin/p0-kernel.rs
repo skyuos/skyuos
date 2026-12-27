@@ -60,6 +60,7 @@ mod p0_entry {
     const NET_RX_SLOT_LEN: usize = 4096;
     const NET_RX_SLOTS: usize = 8;
     const MAX_PENDING_TX_QUEUE: usize = 64;
+    const MAX_PENDING_TX_BYTES: usize = 256 * 1024;
 
     const _: () = {
         assert!(BLK_STAGING_LIMIT == NET_TX_STAGING_OFF);
@@ -495,6 +496,7 @@ mod p0_entry {
         rx_slot_busy: [bool; NET_RX_SLOTS],
         rx_slot_req: [u64; NET_RX_SLOTS],
         tx_queue: VecDeque<PendingTxItem>,
+        tx_queue_bytes: usize,
         tx_in_flight: usize,
         raw_rx_buf: Vec<u8>,
         l3_buf: Vec<u8>,
@@ -554,6 +556,7 @@ mod p0_entry {
                 rx_slot_busy: [false; NET_RX_SLOTS],
                 rx_slot_req: [0; NET_RX_SLOTS],
                 tx_queue: VecDeque::new(),
+                tx_queue_bytes: 0,
                 tx_in_flight: 0,
                 raw_rx_buf: vec![0u8; NET_RX_SLOT_LEN],
                 l3_buf: vec![0u8; 2048],
@@ -584,10 +587,29 @@ mod p0_entry {
             }
         }
 
-        fn enqueue_tx(&mut self, item: PendingTxItem) {
-            if self.tx_queue.len() >= MAX_PENDING_TX_QUEUE {
-                self.tx_queue.pop_front();
+        fn tx_item_bytes(item: &PendingTxItem) -> usize {
+            match item {
+                PendingTxItem::RawEth(b) => b.len(),
+                PendingTxItem::Ipv4 { l3_payload, .. } => l3_payload.len(),
             }
+        }
+
+        fn enqueue_tx(&mut self, item: PendingTxItem) {
+            let item_bytes = Self::tx_item_bytes(&item);
+            if item_bytes > MAX_PENDING_TX_BYTES {
+                return;
+            }
+            while self.tx_queue.len() >= MAX_PENDING_TX_QUEUE
+                || self.tx_queue_bytes.saturating_add(item_bytes) > MAX_PENDING_TX_BYTES
+            {
+                let Some(dropped) = self.tx_queue.pop_front() else {
+                    break;
+                };
+                self.tx_queue_bytes = self
+                    .tx_queue_bytes
+                    .saturating_sub(Self::tx_item_bytes(&dropped));
+            }
+            self.tx_queue_bytes = self.tx_queue_bytes.saturating_add(item_bytes);
             self.tx_queue.push_back(item);
         }
 
@@ -602,6 +624,9 @@ mod p0_entry {
             let Some(item) = self.tx_queue.pop_front() else {
                 return;
             };
+            self.tx_queue_bytes = self
+                .tx_queue_bytes
+                .saturating_sub(Self::tx_item_bytes(&item));
             let mut net_frame = DemuxFrame {
                 inner: frame,
                 queues,

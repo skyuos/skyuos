@@ -943,6 +943,8 @@ enum SocketProtocolState {
         last_recv_queue: usize,
         keepalive_idle_since_ns: Option<u64>,
         keepalive_probes_sent: u32,
+        keepalive_last_probe_ns: Option<u64>,
+        keepalive_next_probe_ns: Option<u64>,
         local_addr: Option<SocketAddrV4>,
         last_peer: Option<SocketAddrV4>,
     },
@@ -1094,13 +1096,49 @@ impl SmoltcpSocketTable {
         now_ns: u64,
     ) -> PollOutcome {
         let now = instant_from_nanos(now_ns);
+        let mut armed_keepalive_slots = Vec::new();
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let Some(entry) = slot.as_ref() else {
+                continue;
+            };
+            if !entry.options.keep_alive {
+                continue;
+            }
+            if let SocketProtocolState::Tcp {
+                role: TcpRole::Active { handle },
+                last_state: tcp::State::Established,
+                keepalive_probes_sent,
+                keepalive_next_probe_ns: Some(due),
+                ..
+            } = entry.proto
+            {
+                if keepalive_probes_sent < entry.options.keep_cnt && now_ns >= due {
+                    let sock = self.sockets.get_mut::<tcp::Socket<'_>>(handle);
+                    if sock.state() == tcp::State::Established && sock.send_queue() == 0 {
+                        // One-shot smoltcp probe: line 1 sets keep_alive_at = Some(Instant(0));
+                        // line 2 clears keep_alive while preserving keep_alive_at so iface.poll
+                        // emits exactly one wire probe (cleared if an inbound ACK arrives first).
+                        sock.set_keep_alive(Some(Duration::from_secs(1)));
+                        sock.set_keep_alive(None);
+                        armed_keepalive_slots.push(slot_idx);
+                    }
+                }
+            }
+        }
         let poll_res = iface.poll(now, device, &mut self.sockets);
         let socket_state_changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
         let rx_notify = device.take_rx_notify();
         let tx_notify = device.take_tx_notify();
+        let rx_tcp_peers = device.take_rx_tcp_peers();
+        let tx_tcp_keepalives = device.take_tx_tcp_keepalives();
 
         self.reclaim_pending_close(now_ns);
-        let readiness_changes = self.sync_all_state_at(Some(now_ns));
+        let readiness_changes = self.sync_all_state_at(
+            Some(now_ns),
+            &rx_tcp_peers,
+            &tx_tcp_keepalives,
+            &armed_keepalive_slots,
+        );
 
         // Compute poll delay *after* state sync so a timing-out poll does not return a stale hint.
         let mut next_poll_delay_ns = iface
@@ -1121,12 +1159,21 @@ impl SmoltcpSocketTable {
             match &entry.proto {
                 SocketProtocolState::Tcp {
                     role: TcpRole::Active { .. },
-                    timeout_armed: true,
+                    last_state,
+                    timeout_armed,
                     timeout_started_ns,
+                    keepalive_next_probe_ns,
                     ..
                 } => {
-                    let start = timeout_started_ns.unwrap_or(now_ns);
-                    fold_delay(start.saturating_add(entry.options.tcp_timeout_ns));
+                    if *timeout_armed {
+                        let start = timeout_started_ns.unwrap_or(now_ns);
+                        fold_delay(start.saturating_add(entry.options.tcp_timeout_ns));
+                    }
+                    if entry.options.keep_alive && *last_state == tcp::State::Established {
+                        if let Some(due) = *keepalive_next_probe_ns {
+                            fold_delay(due);
+                        }
+                    }
                 }
                 SocketProtocolState::Tcp {
                     role: TcpRole::Listening { slots, .. },
@@ -1192,12 +1239,15 @@ impl SmoltcpSocketTable {
     /// Reconciles TCP state transitions, listener accept queues, and readiness deltas without
     /// polling the L3 device or stamping/evaluating timeouts.
     pub fn sync_all_state(&mut self) -> Vec<(SocketHandleId, SocketReadiness)> {
-        self.sync_all_state_at(None)
+        self.sync_all_state_at(None, &[], &[], &[])
     }
 
     fn sync_all_state_at(
         &mut self,
         poll_now_ns: Option<u64>,
+        rx_tcp_peers: &[(SocketAddrV4, SocketAddrV4)],
+        tx_tcp_keepalives: &[(SocketAddrV4, SocketAddrV4)],
+        armed_keepalive_slots: &[usize],
     ) -> Vec<(SocketHandleId, SocketReadiness)> {
         let mut changes = Vec::new();
         for slot_idx in 0..self.slots.len() {
@@ -1207,7 +1257,14 @@ impl SmoltcpSocketTable {
             else {
                 continue;
             };
-            self.sync_slot_state(slot_idx, poll_now_ns);
+            let armed = armed_keepalive_slots.contains(&slot_idx);
+            self.sync_slot_state_with_keepalive(
+                slot_idx,
+                poll_now_ns,
+                rx_tcp_peers,
+                tx_tcp_keepalives,
+                armed,
+            );
             let new_readiness = self.compute_readiness_slot(slot_idx);
             if let Some(entry) = self.slots[slot_idx].as_mut() {
                 if entry.last_readiness != new_readiness {
@@ -1278,6 +1335,8 @@ impl SmoltcpSocketTable {
                 last_recv_queue: 0,
                 keepalive_idle_since_ns: None,
                 keepalive_probes_sent: 0,
+                keepalive_last_probe_ns: None,
+                keepalive_next_probe_ns: None,
                 local_addr: None,
                 last_peer: None,
             }
@@ -1540,6 +1599,8 @@ impl SmoltcpSocketTable {
                 last_recv_queue: 0,
                 keepalive_idle_since_ns: None,
                 keepalive_probes_sent: 0,
+                keepalive_last_probe_ns: None,
+                keepalive_next_probe_ns: None,
                 local_addr: Some(endpoint),
                 last_peer: None,
             };
@@ -1653,6 +1714,8 @@ impl SmoltcpSocketTable {
                     last_recv_queue: 0,
                     keepalive_idle_since_ns: None,
                     keepalive_probes_sent: 0,
+                    keepalive_last_probe_ns: None,
+                    keepalive_next_probe_ns: None,
                     local_addr: Some(pending.local),
                     last_peer: Some(pending.peer),
                 },
@@ -2566,10 +2629,11 @@ impl SmoltcpSocketTable {
             .ok_or(SocketError::BadFileDescriptor)?
             .is_tcp();
 
-        let new_opts = {
+        let (new_opts, prev_keep_alive) = {
             let entry = self.slots[slot_idx]
                 .as_mut()
                 .ok_or(SocketError::BadFileDescriptor)?;
+            let prev_ka = entry.options.keep_alive;
             match opt {
                 SocketOption::ReuseAddr => entry.options.reuse_addr = value.as_bool()?,
                 SocketOption::ReusePort => entry.options.reuse_port = value.as_bool()?,
@@ -2634,8 +2698,47 @@ impl SmoltcpSocketTable {
                     return Err(SocketError::NoProtocolOption);
                 }
             }
-            entry.options
+            (entry.options, prev_ka)
         };
+
+        // Update active TCP keepalive timers when keepalive options change.
+        if matches!(
+            opt,
+            SocketOption::KeepAlive
+                | SocketOption::TcpKeepIdle
+                | SocketOption::TcpKeepIntvl
+                | SocketOption::TcpKeepCnt
+        ) {
+            if let Some(entry) = self.slots[slot_idx].as_mut() {
+                if let SocketProtocolState::Tcp {
+                    role: TcpRole::Active { .. },
+                    keepalive_idle_since_ns,
+                    keepalive_probes_sent,
+                    keepalive_last_probe_ns,
+                    keepalive_next_probe_ns,
+                    ..
+                } = &mut entry.proto
+                {
+                    if !new_opts.keep_alive || (opt == SocketOption::KeepAlive && !prev_keep_alive)
+                    {
+                        *keepalive_idle_since_ns = None;
+                        *keepalive_probes_sent = 0;
+                        *keepalive_last_probe_ns = None;
+                        *keepalive_next_probe_ns = None;
+                    } else if *keepalive_probes_sent == 0 {
+                        if let Some(s) = *keepalive_idle_since_ns {
+                            let idle_ns = u64::from(new_opts.keep_idle_secs.max(1))
+                                .saturating_mul(1_000_000_000);
+                            *keepalive_next_probe_ns = Some(s.saturating_add(idle_ns));
+                        }
+                    } else if let Some(lp) = *keepalive_last_probe_ns {
+                        let intvl_ns = u64::from(new_opts.keep_intvl_secs.max(1))
+                            .saturating_mul(1_000_000_000);
+                        *keepalive_next_probe_ns = Some(lp.saturating_add(intvl_ns));
+                    }
+                }
+            }
+        }
 
         // Propagate live options into the backing smoltcp socket(s).
         match self.slots[slot_idx].as_ref().map(|e| &e.proto) {
@@ -2792,6 +2895,17 @@ impl SmoltcpSocketTable {
     }
 
     fn sync_slot_state(&mut self, slot_idx: usize, poll_now_ns: Option<u64>) {
+        self.sync_slot_state_with_keepalive(slot_idx, poll_now_ns, &[], &[], false);
+    }
+
+    fn sync_slot_state_with_keepalive(
+        &mut self,
+        slot_idx: usize,
+        poll_now_ns: Option<u64>,
+        rx_tcp_peers: &[(SocketAddrV4, SocketAddrV4)],
+        tx_tcp_keepalives: &[(SocketAddrV4, SocketAddrV4)],
+        keepalive_armed: bool,
+    ) {
         enum ListenerAction {
             None,
             Refill {
@@ -2885,16 +2999,21 @@ impl SmoltcpSocketTable {
                     last_recv_queue,
                     keepalive_idle_since_ns,
                     keepalive_probes_sent,
+                    keepalive_last_probe_ns,
+                    keepalive_next_probe_ns,
+                    local_addr,
                     last_peer,
                     ..
                 } => {
-                    let (st, cur_send_q, cur_recv_q, remote_ep, tuple_cleared) = {
+                    let (st, cur_send_q, cur_recv_q, local_ep, remote_ep, tuple_cleared) = {
                         let sock = self.sockets.get::<tcp::Socket<'_>>(*handle);
+                        let lep = sock.local_endpoint();
                         let ep = sock.remote_endpoint();
                         (
                             sock.state(),
                             sock.send_queue(),
                             sock.recv_queue(),
+                            lep.and_then(SocketAddrV4::from_ip_endpoint).or(*local_addr),
                             ep.and_then(SocketAddrV4::from_ip_endpoint),
                             ep.is_none(),
                         )
@@ -2928,52 +3047,52 @@ impl SmoltcpSocketTable {
                     let mut keepalive_aborted = false;
                     if let Some(now_ns) = poll_now_ns {
                         if entry.options.keep_alive && st == tcp::State::Established {
+                            let idle_ns = u64::from(entry.options.keep_idle_secs.max(1))
+                                .saturating_mul(1_000_000_000);
+                            let intvl_ns = u64::from(entry.options.keep_intvl_secs.max(1))
+                                .saturating_mul(1_000_000_000);
+                            let peer_rx = remote_ep
+                                .zip(local_ep)
+                                .is_some_and(|(rem, loc)| rx_tcp_peers.contains(&(rem, loc)));
                             let activity = *last_state != tcp::State::Established
                                 || cur_recv_q != *last_recv_queue
-                                || cur_send_q < *last_send_queue;
+                                || cur_send_q < *last_send_queue
+                                || peer_rx;
                             if activity || keepalive_idle_since_ns.is_none() {
                                 *keepalive_idle_since_ns = Some(now_ns);
                                 *keepalive_probes_sent = 0;
-                                self.sockets
-                                    .get_mut::<tcp::Socket<'_>>(*handle)
-                                    .set_keep_alive(Some(Duration::from_secs(u64::from(
-                                        entry.options.keep_idle_secs.max(1),
-                                    ))));
-                            } else if let Some(since) = *keepalive_idle_since_ns {
-                                let idle_ns = u64::from(entry.options.keep_idle_secs.max(1))
-                                    .saturating_mul(1_000_000_000);
-                                let intvl_ns = u64::from(entry.options.keep_intvl_secs.max(1))
-                                    .saturating_mul(1_000_000_000);
-                                let next_probe_ns = since.saturating_add(idle_ns).saturating_add(
-                                    u64::from(*keepalive_probes_sent).saturating_mul(intvl_ns),
-                                );
-                                if now_ns >= next_probe_ns {
-                                    if *keepalive_probes_sent >= entry.options.keep_cnt {
-                                        self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
-                                        *reset_detected = true;
-                                        entry.pending_error = Some(SocketError::TimedOut);
-                                        *timeout_armed = false;
-                                        *timeout_started_ns = None;
-                                        *keepalive_idle_since_ns = None;
-                                        *keepalive_probes_sent = 0;
-                                        *last_send_queue = 0;
-                                        *last_recv_queue = 0;
-                                        *last_state = tcp::State::Closed;
-                                        keepalive_aborted = true;
-                                    } else {
-                                        *keepalive_probes_sent =
-                                            keepalive_probes_sent.saturating_add(1);
-                                        self.sockets
-                                            .get_mut::<tcp::Socket<'_>>(*handle)
-                                            .set_keep_alive(Some(Duration::from_secs(u64::from(
-                                                entry.options.keep_intvl_secs.max(1),
-                                            ))));
-                                    }
+                                *keepalive_last_probe_ns = None;
+                                *keepalive_next_probe_ns = Some(now_ns.saturating_add(idle_ns));
+                            } else if *keepalive_probes_sent >= entry.options.keep_cnt {
+                                if keepalive_next_probe_ns.is_some_and(|due| now_ns >= due) {
+                                    self.sockets.get_mut::<tcp::Socket<'_>>(*handle).abort();
+                                    *reset_detected = true;
+                                    entry.pending_error = Some(SocketError::TimedOut);
+                                    *timeout_armed = false;
+                                    *timeout_started_ns = None;
+                                    *keepalive_idle_since_ns = None;
+                                    *keepalive_probes_sent = 0;
+                                    *keepalive_last_probe_ns = None;
+                                    *keepalive_next_probe_ns = None;
+                                    *last_send_queue = 0;
+                                    *last_recv_queue = 0;
+                                    *last_state = tcp::State::Closed;
+                                    keepalive_aborted = true;
                                 }
+                            } else if keepalive_armed
+                                && local_ep.zip(remote_ep).is_some_and(|(loc, rem)| {
+                                    tx_tcp_keepalives.contains(&(loc, rem))
+                                })
+                            {
+                                *keepalive_probes_sent = keepalive_probes_sent.saturating_add(1);
+                                *keepalive_last_probe_ns = Some(now_ns);
+                                *keepalive_next_probe_ns = Some(now_ns.saturating_add(intvl_ns));
                             }
                         } else {
                             *keepalive_idle_since_ns = None;
                             *keepalive_probes_sent = 0;
+                            *keepalive_last_probe_ns = None;
+                            *keepalive_next_probe_ns = None;
                         }
                     }
 
@@ -3651,12 +3770,9 @@ fn apply_tcp_options(sock: &mut tcp::Socket<'_>, opts: SocketOptions) {
     // healthy idle Established connections. Progress timeouts are enforced in sync_slot_state
     // strictly for connecting, closing, and unacked-TX states.
     sock.set_timeout(None);
-    let keep_alive = if opts.keep_alive {
-        Some(Duration::from_secs(u64::from(opts.keep_idle_secs.max(1))))
-    } else {
-        None
-    };
-    sock.set_keep_alive(keep_alive);
+    // Keepalive probes are scheduled one-shot by SmoltcpSocketTable::poll so idle/intvl/cnt
+    // never emit spurious t=0 probes or disconnect responsive idle peers.
+    sock.set_keep_alive(None);
 }
 
 fn apply_tcp_listener_options(
@@ -3667,12 +3783,7 @@ fn apply_tcp_listener_options(
     sock.set_nagle_enabled(!opts.nodelay);
     sock.set_hop_limit(opts.hop_limit);
     sock.set_timeout(Some(timeout_duration(handshake_timeout_ns)));
-    let keep_alive = if opts.keep_alive {
-        Some(Duration::from_secs(u64::from(opts.keep_idle_secs.max(1))))
-    } else {
-        None
-    };
-    sock.set_keep_alive(keep_alive);
+    sock.set_keep_alive(None);
 }
 
 fn discard_mismatched_udp_head(sock: &mut udp::Socket<'_>, expected: SocketAddrV4) {

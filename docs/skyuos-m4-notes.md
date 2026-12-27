@@ -382,11 +382,8 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
   2. **Single-page self-modifying code under strict hardware `W^X` (`HV08`):** toggling `RW <-> RX` on page faults handles V8 JIT pages cleanly, but an instruction that writes directly into the same 4 KiB page containing the executing instruction itself can flip permissions without executing a separate write-then-exec boundary.
   3. **Opt-in QEMU harness:** `./scripts/run-qemu-lx31b.sh --release` is currently opt-in rather than wired into `.github/workflows/qemu.yml` because packing/booting the `256M` Node.js 22 image takes ~2–3 min under TCG.
   4. **Deferred to `LX31c-runtime-musl-net-fpstate`:** unmodified `musl` Python 3.12 / Node.js 22 builds, live QEMU `virtio-net-pci` runtime smoke (also wired in `LX32` against reproducible host-local HTTP PyPI/npm/Cargo registries per owner approval **A7**, 2026-12-26), `SigContext.fpstate` (`XSAVE`/`XRSTOR`) round-trip around signal handlers, `timerfd_*`, `select`/`pselect6`, `MADV_DONTFORK`/`MADV_DOFORK`, multi-signal `ppoll` sequence delivery, and shared parent-aware `..` traversal across `execve`.
-
-
-## LX32
-
-_Pending._
+  5. **PR `#164` (`LX31b`) follow-ups tracked in `LX31c`:** (1) coalescing adjacent `shared_anon` VMAs (`vm_mappings.rs`), (2) charging `StreamBuf` chunk capacity rather than queued byte count (`local_socket.rs`), (3) cross-process futex wakeups on `MAP_SHARED | MAP_ANONYMOUS`, (4) per-AS VMA mapping-count limit, (5) split-offset mutation test in `stream_buf_partial_commit_and_first_chunk_enobufs`, and (6) pre-existing pipes heap cap, opt-in `run-qemu-lx31b.sh` CI wiring, and investigating the transient `node22` `SIGBUS`.
+  6. **PR `#165` (`LX32`) follow-ups tracked in `LX31c`:** multithreaded `execve` sibling teardown, `run-qemu-lx32.sh` CI/toolchain pinning, `p0-kernel` >24-segment TSO support, and `flock`/`fcntl` AB-BA `EDEADLK` deadlock detection.
 
 ## IT03
 

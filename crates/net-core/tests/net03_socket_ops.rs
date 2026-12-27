@@ -2175,9 +2175,29 @@ fn pending_close_absolute_lifetime_caps_trickling_peer() {
     assert_eq!(client.table().pending_close_count(), 0);
 }
 
+fn count_keepalive_probes(wire: &Rc<RefCell<WireState>>) -> usize {
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
+    wire.borrow()
+        .a_to_b
+        .iter()
+        .filter(|(_, pkt)| {
+            let Ok(ip) = Ipv4Packet::new_checked(pkt.as_slice()) else {
+                return false;
+            };
+            if ip.next_header() != IpProtocol::Tcp {
+                return false;
+            }
+            let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                return false;
+            };
+            tcp.ack() && !tcp.syn() && !tcp.fin() && !tcp.rst() && tcp.payload() == [0]
+        })
+        .count()
+}
+
 #[test]
-fn tcp_keepintvl_and_keepcnt_enforce_timeout_on_silent_peer() {
-    let (mut client, mut server, _wire) = make_pair(1500, 1460, |_| {});
+fn tcp_keepintvl_and_keepcnt_silent_peer_exact_wire_probes_and_timeout() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
     let mut now = 0u64;
 
     let listener = server.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
@@ -2194,12 +2214,12 @@ fn tcp_keepintvl_and_keepcnt_enforce_timeout_on_silent_peer() {
     pump_pair(&mut client, &mut server, &mut now, 20);
     let (_conn, _peer) = server.accept(listener).unwrap();
 
-    // Enable keepalive with idle=2s, intvl=1s, cnt=3 -> silent timeout after 2 + 3*1 = 5s.
+    // Enable keepalive with idle=6s, intvl=1s, cnt=3 -> probes at 6s, 7s, 8s; timeout at 9s.
     client
         .setsockopt(cli, SocketOption::KeepAlive, SocketOptionValue::Bool(true))
         .unwrap();
     client
-        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(2))
+        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(6))
         .unwrap();
     client
         .setsockopt(cli, SocketOption::TcpKeepIntvl, SocketOptionValue::U32(1))
@@ -2216,24 +2236,102 @@ fn tcp_keepintvl_and_keepcnt_enforce_timeout_on_silent_peer() {
         SocketOptionValue::U32(3)
     );
 
-    // First poll stamps keepalive_idle_since_ns = now.
-    let _ = client.poll(now);
-    // Advance through idle (2s) and 3 silent probe intervals without pumping server.
-    for delta_s in [2u64, 1, 1] {
-        now += delta_s * 1_000_000_000;
-        let _ = client.poll(now);
+    wire.borrow_mut().a_to_b.clear();
+    let t0 = now;
+    let out0 = client.poll(t0);
+    assert_eq!(count_keepalive_probes(&wire), 0, "no spurious probe at t=0");
+    assert_eq!(out0.next_poll_delay_ns, Some(6_000_000_000));
+
+    // Before idle expires (5s): still 0 probes, delay = 1s.
+    let out5 = client.poll(t0 + 5_000_000_000);
+    assert_eq!(count_keepalive_probes(&wire), 0);
+    assert_eq!(out5.next_poll_delay_ns, Some(1_000_000_000));
+
+    // Probes #1, #2, #3 fire at exact t=6s, 7s, 8s while SO_ERROR stays 0.
+    for (idx, sec) in [(1usize, 6u64), (2, 7), (3, 8)] {
+        let out = client.poll(t0 + sec * 1_000_000_000);
+        assert_eq!(
+            count_keepalive_probes(&wire),
+            idx,
+            "expected {idx} probe(s) at t={sec}s"
+        );
         assert_eq!(
             client.getsockopt(cli, SocketOption::Error).unwrap(),
             SocketOptionValue::Int(0),
-            "should not time out before cnt probes expire (now={}s)",
-            now / 1_000_000_000
+            "should not time out before t=9s"
         );
+        assert_eq!(out.next_poll_delay_ns, Some(1_000_000_000));
     }
-    // At exact idle (2s) + cnt (3) * intvl (1s) = 5s, keepalive aborts with ETIMEDOUT.
-    now += 1_000_000_000;
-    let _ = client.poll(now);
+
+    // At t=9s: abort with ETIMEDOUT and emit NO 4th keepalive probe.
+    let _ = client.poll(t0 + 9_000_000_000);
+    assert_eq!(count_keepalive_probes(&wire), 3, "no 4th probe at t=9s");
     assert_eq!(
         client.getsockopt(cli, SocketOption::Error).unwrap(),
         SocketOptionValue::Int(SocketError::TimedOut.to_errno())
     );
+}
+
+#[test]
+fn tcp_keepintvl_and_keepcnt_responsive_peer_survives_and_exchanges_data() {
+    let (mut client, mut server, wire) = make_pair(1500, 1460, |_| {});
+    let mut now = 0u64;
+
+    let listener = server.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    server
+        .bind(listener, SocketAddrV4::new(SERVER_IP, 9101))
+        .unwrap();
+    server.listen(listener, 4).unwrap();
+
+    let cli = client.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+    assert_eq!(
+        client.connect(cli, SocketAddrV4::new(SERVER_IP, 9101)),
+        Err(SocketError::InProgress)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 20);
+    let (conn, _peer) = server.accept(listener).unwrap();
+
+    client
+        .setsockopt(cli, SocketOption::KeepAlive, SocketOptionValue::Bool(true))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIdle, SocketOptionValue::U32(2))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepIntvl, SocketOptionValue::U32(1))
+        .unwrap();
+    client
+        .setsockopt(cli, SocketOption::TcpKeepCnt, SocketOptionValue::U32(3))
+        .unwrap();
+
+    wire.borrow_mut().a_to_b.clear();
+    let mut seen_probes = 0usize;
+    // Advance 12s (more than two 5s timeout windows) pumping both peers every 500ms.
+    for _ in 0..24 {
+        now += 500_000_000;
+        let _ = client.poll(now);
+        seen_probes += count_keepalive_probes(&wire);
+        let _ = server.poll(now);
+        let _ = client.poll(now);
+        assert_eq!(
+            client.getsockopt(cli, SocketOption::Error).unwrap(),
+            SocketOptionValue::Int(0),
+            "responsive idle peer must never time out at now={}ms",
+            now / 1_000_000
+        );
+    }
+    assert!(
+        seen_probes >= 2,
+        "expected keepalive probes to fire during idle window (saw {seen_probes})"
+    );
+
+    // Exchange payload across the surviving connection.
+    assert_eq!(
+        client.send(cli, b"still-alive", SendFlags::default()),
+        Ok(11)
+    );
+    pump_pair(&mut client, &mut server, &mut now, 10);
+    let mut rx = [0u8; 32];
+    let n = server.recv(conn, &mut rx, RecvFlags::default()).unwrap();
+    assert_eq!(&rx[..n], b"still-alive");
 }

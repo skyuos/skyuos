@@ -22,6 +22,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::num::{NonZeroU16, NonZeroUsize};
 
 use smoltcp::phy::{
@@ -29,10 +30,13 @@ use smoltcp::phy::{
     SegmentationCapabilities,
 };
 use smoltcp::time::Instant;
+use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use virtio_guest::net::{
-    VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, NET_TX_SLOTS, VIRTIO_NET_HDR_F_NEEDS_CSUM,
     VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
 };
+
+use crate::socket_ops::SocketAddrV4;
 
 use crate::checksum::{
     clamp_tcp_mss_ipv4, complete_partial_checksum, fill_tcp_checksum_ipv4, tcp_payload_len,
@@ -131,6 +135,8 @@ pub struct NetDevice<T: NetTokenTransport> {
     last_rx_meta: Option<RxPacketMeta>,
     rx_notify_needed: bool,
     tx_notify_needed: bool,
+    rx_tcp_peers: Vec<(SocketAddrV4, SocketAddrV4)>,
+    tx_tcp_keepalives: Vec<(SocketAddrV4, SocketAddrV4)>,
 }
 
 impl<T: NetTokenTransport> NetDevice<T> {
@@ -152,6 +158,8 @@ impl<T: NetTokenTransport> NetDevice<T> {
             last_rx_meta: None,
             rx_notify_needed: false,
             tx_notify_needed: false,
+            rx_tcp_peers: Vec::new(),
+            tx_tcp_keepalives: Vec::new(),
         }
     }
 
@@ -248,6 +256,18 @@ impl<T: NetTokenTransport> NetDevice<T> {
         core::mem::replace(&mut self.tx_notify_needed, false)
     }
 
+    /// Drains `(remote, local)` endpoints for validated inbound TCP ACK/data packets received
+    /// since the previous call.
+    pub fn take_rx_tcp_peers(&mut self) -> Vec<(SocketAddrV4, SocketAddrV4)> {
+        core::mem::take(&mut self.rx_tcp_peers)
+    }
+
+    /// Drains `(local, remote)` endpoints for outbound 1-byte TCP keepalive probes submitted
+    /// successfully since the previous call.
+    pub fn take_tx_tcp_keepalives(&mut self) -> Vec<(SocketAddrV4, SocketAddrV4)> {
+        core::mem::take(&mut self.tx_tcp_keepalives)
+    }
+
     /// Unwraps and returns the underlying transport.
     pub fn into_transport(self) -> T {
         self.transport
@@ -318,6 +338,7 @@ pub struct NetTxToken<'a, T: NetTokenTransport> {
     ext_mss: u16,
     stats: &'a mut NetStats,
     tx_notify_needed: &'a mut bool,
+    tx_tcp_keepalives: &'a mut Vec<(SocketAddrV4, SocketAddrV4)>,
     meta: PacketMeta,
 }
 
@@ -385,6 +406,26 @@ impl<'a, T: NetTokenTransport> phy::TxToken for NetTxToken<'a, T> {
                 self.stats.tx_bytes += len as u64;
                 if should_notify {
                     *self.tx_notify_needed = true;
+                }
+                if !is_gso && self.tx_tcp_keepalives.len() < NET_TX_SLOTS {
+                    if let Ok(ip) = Ipv4Packet::new_checked(&*buf) {
+                        if ip.next_header() == IpProtocol::Tcp {
+                            if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                                if tcp.ack()
+                                    && !tcp.syn()
+                                    && !tcp.fin()
+                                    && !tcp.rst()
+                                    && tcp.payload() == [0]
+                                {
+                                    let src =
+                                        SocketAddrV4::new(ip.src_addr().octets(), tcp.src_port());
+                                    let dst =
+                                        SocketAddrV4::new(ip.dst_addr().octets(), tcp.dst_port());
+                                    self.tx_tcp_keepalives.push((src, dst));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Err(TransportError::TxBusy) => {
@@ -519,6 +560,24 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
         }
 
         let (hdr, payload_len, is_gso) = accepted?;
+        if self.rx_tcp_peers.len() < NET_RX_SLOTS {
+            if let Ok(ip) = Ipv4Packet::new_checked(&self.rx_buf[..payload_len]) {
+                if ip.verify_checksum() && ip.next_header() == IpProtocol::Tcp {
+                    let src_ip = ip.src_addr();
+                    let dst_ip = ip.dst_addr();
+                    if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                        if tcp.verify_checksum(&src_ip.into(), &dst_ip.into())
+                            && !tcp.rst()
+                            && (tcp.ack() || !tcp.payload().is_empty())
+                        {
+                            let src = SocketAddrV4::new(src_ip.octets(), tcp.src_port());
+                            let dst = SocketAddrV4::new(dst_ip.octets(), tcp.dst_port());
+                            self.rx_tcp_peers.push((src, dst));
+                        }
+                    }
+                }
+            }
+        }
         let meta = RxPacketMeta {
             header: hdr,
             payload_len,
@@ -541,6 +600,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
+            tx_tcp_keepalives: &mut self.tx_tcp_keepalives,
             meta: PacketMeta::default(),
         };
         Some((rx, tx))
@@ -559,6 +619,7 @@ impl<T: NetTokenTransport> Device for NetDevice<T> {
             ext_mss: self.ext_mss,
             stats: &mut self.stats,
             tx_notify_needed: &mut self.tx_notify_needed,
+            tx_tcp_keepalives: &mut self.tx_tcp_keepalives,
             meta: PacketMeta::default(),
         })
     }

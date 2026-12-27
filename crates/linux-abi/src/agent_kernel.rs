@@ -41,7 +41,10 @@ use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS,
 use crate::fd_table::{
     FDTable, OfdKind, OpenFileDesc, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT, O_TRUNC,
 };
-use crate::file_locks::{flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, LockOwner};
+use crate::file_locks::{
+    flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, FlockError, LockOwner,
+    SetLockError,
+};
 use crate::file_mmap::{
     mmap_file, munmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
@@ -1922,6 +1925,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::VforkWait { child_tid } => {
+                let sigkill_pending = (self.signals.pending_mask(tid, task.tgid).bits()
+                    & (1u64 << (crate::process::SIGKILL - 1)))
+                    != 0;
+                if sigkill_pending {
+                    if let Some(rt) = self.task_runtime.get_mut(&child_tid) {
+                        if rt.vfork_parent == Some(tid) {
+                            rt.vfork_parent = None;
+                        }
+                    }
+                    return Err(Errno::EINTR);
+                }
                 let still_waiting = self
                     .task_runtime
                     .get(&child_tid)
@@ -1943,26 +1957,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 end,
                 is_flock,
             } => {
-                let req = FileLockEntry {
-                    owner,
-                    exclusive,
-                    start,
-                    end,
-                    is_flock,
+                let res: Result<Vec<TaskId>, (Vec<TaskId>, bool)> = if is_flock {
+                    match self.file_locks.try_set_flock(handle, owner, exclusive) {
+                        Ok(w) => Ok(w),
+                        Err(FlockError::Conflict(_, w)) => Err((w, false)),
+                        Err(FlockError::NoLocks(w)) => Err((w, true)),
+                    }
+                } else {
+                    let req = FileLockEntry {
+                        owner,
+                        exclusive,
+                        start,
+                        end,
+                        is_flock: false,
+                    };
+                    match self.file_locks.try_set_lock(handle, req) {
+                        Ok(w) => Ok(w),
+                        Err(SetLockError::Conflict(_)) => Err((Vec::new(), false)),
+                        Err(SetLockError::NoLocks) => Err((Vec::new(), true)),
+                    }
                 };
-                match self.file_locks.try_set_lock(handle, req) {
+                match res {
                     Ok(woken) => {
                         for wtid in woken {
                             let _ = self.sched.enqueue(wtid);
                         }
                         Ok(Some(0))
                     }
-                    Err(_) => {
+                    Err((dropped_woken, is_nolock)) => {
+                        for wtid in dropped_woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        if is_nolock {
+                            self.file_locks.remove_waiter(tid);
+                            return Err(Errno::ENOLCK);
+                        }
                         if has_signal {
                             self.file_locks.remove_waiter(tid);
                             return Err(Errno::EINTR);
                         }
-                        self.file_locks.add_waiter(tid, handle);
+                        self.file_locks.add_waiter(tid, handle)?;
                         self.pending_syscall.insert(
                             tid,
                             PendingSyscall::FileLock {
@@ -4256,11 +4290,11 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 sockets.retain_ofd(ofd)
             }
             OfdKind::Custom(_) => self.pseudo_fs.retain_ofd(ofd),
-            OfdKind::File(_) => {
+            OfdKind::File(_) | OfdKind::Dir(_) => {
                 self.file_locks.retain_ofd(ofd.lock_id);
                 Ok(())
             }
-            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Dir(_) => Ok(()),
+            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => Ok(()),
         }
     }
 
@@ -4290,13 +4324,13 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 }
             }
             OfdKind::Custom(_) => self.pseudo_fs.release_ofd(ofd),
-            OfdKind::File(handle) => {
+            OfdKind::File(handle) | OfdKind::Dir(handle) => {
                 for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
                     let _ = self.sched.enqueue(wtid);
                 }
                 let _ = self.fs_ctx.tracked_dir_count();
             }
-            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Dir(_) => {
+            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {
                 let _ = self.fs_ctx.tracked_dir_count();
             }
         }
@@ -5048,8 +5082,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                 }
             }
-            OfdKind::Dir(_) => {
-                let _ = sys_close_file(fds, self.fs_ctx, fd)?;
+            OfdKind::Dir(handle) => {
+                let closed = sys_close_file(fds, self.fs_ctx, fd)?;
+                if let Some(ofd) = closed {
+                    for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
+                        let _ = self.sched.enqueue(wtid);
+                    }
+                }
             }
             OfdKind::Pipe(_) => {
                 let _ = self
@@ -6290,7 +6329,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     mode,
                 )?;
                 if let Ok(ofd) = fds.get_mut(fd as i32) {
-                    if matches!(ofd.kind, OfdKind::File(_)) && ofd.lock_id == 0 {
+                    if matches!(ofd.kind, OfdKind::File(_) | OfdKind::Dir(_)) && ofd.lock_id == 0 {
                         ofd.lock_id = self.file_locks.alloc_ofd_id();
                     }
                 }
@@ -7040,7 +7079,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             })?;
                             Ok(SyscallOutcome::Return(0))
                         } else if fl.l_type == 2 {
-                            for wtid in self.file_locks.unlock(handle, owner, false, start, end) {
+                            for wtid in self
+                                .file_locks
+                                .try_unlock(handle, owner, false, start, end)?
+                            {
                                 let _ = self.sched.enqueue(wtid);
                             }
                             Ok(SyscallOutcome::Return(0))
@@ -7059,8 +7101,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     }
                                     Ok(SyscallOutcome::Return(0))
                                 }
-                                Err(_) if is_wait => {
-                                    self.file_locks.add_waiter(tid, handle);
+                                Err(SetLockError::NoLocks) => Err(Errno::ENOLCK),
+                                Err(SetLockError::Conflict(_)) if is_wait => {
+                                    self.file_locks.add_waiter(tid, handle)?;
                                     self.pending_syscall.insert(
                                         tid,
                                         PendingSyscall::FileLock {
@@ -7075,7 +7118,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     task.state = TaskState::Blocked;
                                     Ok(SyscallOutcome::Yield(0))
                                 }
-                                Err(_) => Err(Errno::EAGAIN),
+                                Err(SetLockError::Conflict(_)) => Err(Errno::EAGAIN),
                             }
                         }
                     }
@@ -7098,7 +7141,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let (handle, lock_id) = {
                     let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                     let ofd = fds.get_mut(fd)?;
-                    let OfdKind::File(h) = ofd.kind else {
+                    let (OfdKind::File(h) | OfdKind::Dir(h)) = ofd.kind else {
                         return Err(Errno::EBADF);
                     };
                     if ofd.lock_id == 0 {
@@ -7113,29 +7156,37 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     return Ok(SyscallOutcome::Return(0));
                 }
-                let req = FileLockEntry {
-                    owner,
-                    exclusive: base == 2,
-                    start: 0,
-                    end: u64::MAX,
-                    is_flock: true,
-                };
-                match self.file_locks.try_set_lock(handle, req) {
+                let exclusive = base == 2;
+                match self.file_locks.try_set_flock(handle, owner, exclusive) {
                     Ok(woken) => {
                         for wtid in woken {
                             let _ = self.sched.enqueue(wtid);
                         }
                         Ok(SyscallOutcome::Return(0))
                     }
-                    Err(_) if nonblock => Err(Errno::EAGAIN),
-                    Err(_) => {
-                        self.file_locks.add_waiter(tid, handle);
+                    Err(FlockError::NoLocks(dropped_woken)) => {
+                        for wtid in dropped_woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        Err(Errno::ENOLCK)
+                    }
+                    Err(FlockError::Conflict(_, dropped_woken)) if nonblock => {
+                        for wtid in dropped_woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        Err(Errno::EAGAIN)
+                    }
+                    Err(FlockError::Conflict(_, dropped_woken)) => {
+                        for wtid in dropped_woken {
+                            let _ = self.sched.enqueue(wtid);
+                        }
+                        self.file_locks.add_waiter(tid, handle)?;
                         self.pending_syscall.insert(
                             tid,
                             PendingSyscall::FileLock {
                                 handle,
                                 owner,
-                                exclusive: req.exclusive,
+                                exclusive,
                                 start: 0,
                                 end: u64::MAX,
                                 is_flock: true,

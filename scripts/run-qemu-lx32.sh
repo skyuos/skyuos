@@ -104,7 +104,7 @@ copy_ldd_deps() {
   local bin="$1"
   local root="$2"
   local skip_prefix="${3:-}"
-  ldd "${bin}" 2>/dev/null | awk '/=> \// {print $3} /^\s*\// {print $1}' | sort -u | while read -r lib; do
+  ldd "${bin}" 2>/dev/null | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' | sort -u | while read -r lib; do
     if [[ -n "${skip_prefix}" && "${lib}" == "${skip_prefix}"* ]]; then
       continue
     fi

@@ -574,7 +574,7 @@ fn file_lock_table_conflicts_reports_holder_and_wakes_on_release() {
         is_flock: false,
     };
     assert_eq!(table.try_set_lock(h, l_ofd), Ok(vec![]));
-    let ofd_conflict = table
+    let linux_abi::file_locks::SetLockError::Conflict(ofd_conflict) = table
         .try_set_lock(
             h,
             FileLockEntry {
@@ -582,7 +582,10 @@ fn file_lock_table_conflicts_reports_holder_and_wakes_on_release() {
                 ..l_ofd
             },
         )
-        .unwrap_err();
+        .unwrap_err()
+    else {
+        panic!("expected SetLockError::Conflict");
+    };
     assert_eq!(flock_from_conflict(ofd_conflict).l_pid, -1);
 
     let fl1 = FileLockEntry {
@@ -596,7 +599,7 @@ fn file_lock_table_conflicts_reports_holder_and_wakes_on_release() {
     assert!(table
         .try_set_lock(h, FileLockEntry { owner: ofd2, ..fl1 },)
         .is_err());
-    table.add_waiter(wtid, h);
+    table.add_waiter(wtid, h).unwrap();
     assert_eq!(table.release_ofd(h, ofd1_id), vec![wtid]);
     assert!(table
         .try_set_lock(h, FileLockEntry { owner: ofd2, ..fl1 },)
@@ -1068,7 +1071,7 @@ fn file_lock_table_refcounts_ofd_across_fork() {
     };
     assert_eq!(table.try_set_lock(h, ex), Ok(vec![]));
     table.retain_ofd(ofd1_id);
-    table.add_waiter(waiter, h);
+    table.add_waiter(waiter, h).unwrap();
 
     // Child exiting drops refcount 2 -> 1; lock MUST still be held and waiter NOT woken.
     assert!(table.release_ofd(h, ofd1_id).is_empty());
@@ -1396,4 +1399,260 @@ fn unix_seqpacket_so_type_and_msg_trunc_via_socket_table() {
     };
     assert_eq!((r2.ret_len, r2.copy_len, r2.truncated), (6, 2, true));
     assert_eq!(&small, b"12");
+}
+
+#[test]
+fn file_lock_table_flock_conversion_coalescing_and_enolck_bounds() {
+    use linux_abi::file_locks::{FlockError, SetLockError, MAX_FILE_LOCKS};
+    let mut table = FileLockTable::new();
+    let h = ObjHandle::new(snapfs_core::ObjectId(99), 1);
+    let a = LockOwner::Ofd(table.alloc_ofd_id());
+    let b = LockOwner::Ofd(table.alloc_ofd_id());
+
+    // (a) A & B both hold LOCK_SH; A's LOCK_EX drops A's LOCK_SH even on Conflict.
+    assert_eq!(table.try_set_flock(h, a, false), Ok(vec![]));
+    assert_eq!(table.try_set_flock(h, b, false), Ok(vec![]));
+    assert!(matches!(
+        table.try_set_flock(h, a, true),
+        Err(FlockError::Conflict(_, _))
+    ));
+    // Because A's LOCK_SH was dropped, B's conversion to LOCK_EX succeeds immediately.
+    assert_eq!(table.try_set_flock(h, b, true), Ok(vec![]));
+
+    // (b) Reset and test two concurrent LOCK_SH holders both attempting blocking LOCK_EX.
+    let _ = table.unlock(h, b, true, 0, u64::MAX);
+    let ta = TaskId::new(1).unwrap();
+    assert_eq!(table.try_set_flock(h, a, false), Ok(vec![]));
+    assert_eq!(table.try_set_flock(h, b, false), Ok(vec![]));
+    // A attempts LOCK_EX -> drops A's SH, blocks behind B's SH.
+    assert!(matches!(
+        table.try_set_flock(h, a, true),
+        Err(FlockError::Conflict(_, _))
+    ));
+    table.add_waiter(ta, h).unwrap();
+    // B attempts LOCK_EX -> drops B's SH, wakes A, and acquires EX cleanly (no deadlock!).
+    let woken = table.try_set_flock(h, b, true).unwrap();
+    assert_eq!(woken, vec![ta]);
+    let _ = table.unlock(h, b, true, 0, u64::MAX);
+
+    // Adjacent same-mode locks coalesce into a single record.
+    let p = LockOwner::Pid(TaskId::new(5).unwrap());
+    let h2 = ObjHandle::new(snapfs_core::ObjectId(100), 1);
+    assert_eq!(
+        table.try_set_lock(
+            h2,
+            FileLockEntry {
+                owner: p,
+                exclusive: true,
+                start: 0,
+                end: 9,
+                is_flock: false,
+            }
+        ),
+        Ok(vec![])
+    );
+    assert_eq!(
+        table.try_set_lock(
+            h2,
+            FileLockEntry {
+                owner: p,
+                exclusive: true,
+                start: 10,
+                end: 19,
+                is_flock: false,
+            }
+        ),
+        Ok(vec![])
+    );
+    assert_eq!(table.total_locks(), 1);
+
+    // Fill to MAX_FILE_LOCKS with non-adjacent ranges and verify ENOLCK without mutation.
+    for i in 1..MAX_FILE_LOCKS {
+        let base = (i as u64) * 100;
+        table
+            .try_set_lock(
+                h2,
+                FileLockEntry {
+                    owner: p,
+                    exclusive: true,
+                    start: base,
+                    end: base + 1,
+                    is_flock: false,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(table.total_locks(), MAX_FILE_LOCKS);
+    assert_eq!(
+        table.try_set_lock(
+            h2,
+            FileLockEntry {
+                owner: p,
+                exclusive: true,
+                start: 999_999,
+                end: 999_999,
+                is_flock: false,
+            }
+        ),
+        Err(SetLockError::NoLocks)
+    );
+    assert_eq!(table.total_locks(), MAX_FILE_LOCKS);
+    // Partial unlock splitting [0, 19] into [0, 4] + [10, 19] would exceed cap -> ENOLCK.
+    assert_eq!(table.try_unlock(h2, p, false, 5, 9), Err(Errno::ENOLCK));
+    assert_eq!(table.total_locks(), MAX_FILE_LOCKS);
+}
+
+#[test]
+fn agent_kernel_flock_dir_and_blocked_waiter_eintr_on_signal() {
+    use linux_abi::syscall::{SYS_FORK, SYS_KILL, SYS_RT_SIGACTION};
+    const O_DIRECTORY: u64 = 0o200_000;
+    const SIGUSR1: u64 = 10;
+    let p_step = Arc::new(AtomicUsize::new(0));
+    let c_step = Arc::new(AtomicUsize::new(0));
+    let handler_ran = Arc::new(AtomicBool::new(false));
+    let child_got_eintr = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(AtomicUsize::new(0));
+    let child_blocked = Arc::new(AtomicBool::new(false));
+    let pfd1 = Arc::new(AtomicUsize::new(0));
+    let pfd2 = Arc::new(AtomicUsize::new(0));
+    let ps = p_step.clone();
+    let cs = c_step.clone();
+    let hr = handler_ran.clone();
+    let ce = child_got_eintr.clone();
+    let cp = child_pid.clone();
+    let cb = child_blocked.clone();
+    let f1 = pfd1.clone();
+    let f2 = pfd2.clone();
+    let handler_va = 0x0040_1008u64;
+
+    let code = run_kernel(
+        &[("/siglk", b"x")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                if regs.rip == handler_va {
+                    assert_eq!(regs.rdi, SIGUSR1);
+                    hr.store(true, Ordering::SeqCst);
+                    return syscall_exit(15, 0, 0, 0, 0, regs); // SYS_RT_SIGRETURN
+                }
+                let ck = cs.fetch_add(1, Ordering::SeqCst);
+                return match ck {
+                    0 => {
+                        // Install caught SIGUSR1 handler (no SA_RESTART; staged before fork).
+                        syscall_exit(SYS_RT_SIGACTION, SIGUSR1, SCRATCH_VA + 256, 0, 8, regs)
+                    }
+                    1 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                    }
+                    2 => {
+                        let cfd = regs.rax;
+                        cb.store(true, Ordering::SeqCst);
+                        // Blocking flock(LOCK_EX) against parent's held LOCK_EX.
+                        syscall_exit(SYS_FLOCK, cfd, LOCK_EX, 0, 0, regs)
+                    }
+                    3 => {
+                        assert_eq!(regs.rax, Errno::EINTR.to_linux_ret());
+                        ce.store(true, Ordering::SeqCst);
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 98, 0, 0, 0, regs),
+                };
+            }
+            let k = ps.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                // Verify flock works on OfdKind::Dir too, and stage sigaction before fork.
+                1 => {
+                    const SA_RESTORER: u64 = 0x0400_0000;
+                    let mut sa = [0u8; 32];
+                    sa[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                    sa[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+                    sa[16..24].copy_from_slice(&0x0040_1010u64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 256, &sa).unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, b"/\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 128, O_DIRECTORY, 0, regs)
+                }
+                2 => {
+                    let d1 = regs.rax;
+                    f1.store(d1 as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_FLOCK, d1, LOCK_EX | LOCK_NB, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 128, O_DIRECTORY, 0, regs)
+                }
+                4 => {
+                    let d2 = regs.rax;
+                    syscall_exit(SYS_FLOCK, d2, LOCK_EX | LOCK_NB, 0, 0, regs)
+                }
+                5 => {
+                    assert_eq!(regs.rax, Errno::EAGAIN.to_linux_ret());
+                    // Open /siglk on two independent fds and lock fd1 before forking child.
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/siglk\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                6 => {
+                    let fd = regs.rax;
+                    f1.store(fd as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_FLOCK, fd, LOCK_EX | LOCK_NB, 0, 0, regs)
+                }
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                8 => {
+                    f2.store(regs.rax as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, regs)
+                }
+                9 => {
+                    let pid = regs.rax;
+                    cp.store(pid as usize, Ordering::SeqCst);
+                    syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs)
+                }
+                _ => {
+                    if !cb.load(Ordering::SeqCst) {
+                        return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                    }
+                    if k == 10 {
+                        return syscall_exit(
+                            SYS_KILL,
+                            cp.load(Ordering::SeqCst) as u64,
+                            SIGUSR1,
+                            0,
+                            0,
+                            regs,
+                        );
+                    }
+                    if k > 40 {
+                        return syscall_exit(SYS_EXIT_GROUP, 96, 0, 0, 0, regs);
+                    }
+                    if !ce.load(Ordering::SeqCst) && !hr.load(Ordering::SeqCst) {
+                        return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                    }
+                    if regs.rax == Errno::EAGAIN.to_linux_ret() {
+                        return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs);
+                    }
+                    // After child woke with EINTR/handler, verify parent still holds LOCK_EX.
+                    syscall_exit(
+                        SYS_FLOCK,
+                        f2.load(Ordering::SeqCst) as u64,
+                        LOCK_EX | LOCK_NB,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(child_got_eintr.load(Ordering::SeqCst) || handler_ran.load(Ordering::SeqCst));
 }

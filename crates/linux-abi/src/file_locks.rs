@@ -1,12 +1,13 @@
 //! Advisory file locking (`flock(2)` and POSIX/OFD `fcntl(2)` record locks).
 //!
 //! Tracks lock ownership by:
-//! - [`LockOwner::Ofd`] (`OpenFileDesc::lock_id`, shared across `dup` and `fork`) for `flock` and
-//!   `F_OFD_*` locks;
+//! - [`LockOwner::Ofd`] (`OpenFileDesc::lock_id`, refcounted across `dup` and `fork`) for `flock`
+//!   and `F_OFD_*` locks;
 //! - [`LockOwner::Pid`] (thread group ID `tgid`) for POSIX `F_GETLK`/`F_SETLK`/`F_SETLKW` locks.
 //!
 //! `flock` locks and `fcntl` byte-range locks occupy separate domains (matching Linux), while
-//! POSIX and `F_OFD_*` locks conflict with each other when held by different owners.
+//! POSIX and `F_OFD_*` locks conflict with each other when held by different owners. Total lock
+//! records and waiters are strictly bounded by [`MAX_FILE_LOCKS`] and [`MAX_LOCK_WAITERS`].
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -15,10 +16,15 @@ use snapfs_core::ObjHandle;
 use crate::errno::Errno;
 use crate::task::TaskId;
 
+/// Global upper bound on active advisory lock records across all files.
+pub const MAX_FILE_LOCKS: usize = 1024;
+/// Global upper bound on concurrently blocked advisory lock waiters.
+pub const MAX_LOCK_WAITERS: usize = 64;
+
 /// Lock ownership domain: open file description (`flock` / `F_OFD_*`) or process (`tgid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockOwner {
-    /// Open file description lock ID (shared across `dup` and `fork`).
+    /// Open file description lock ID (shared and refcounted across `dup` and `fork`).
     Ofd(u64),
     /// Process thread group ID (`tgid`) for POSIX record locks.
     Pid(TaskId),
@@ -48,6 +54,27 @@ impl FileLockEntry {
             && self.start <= other.end
             && other.start <= self.end
     }
+}
+
+/// Error returned by [`FileLockTable::try_set_lock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetLockError {
+    /// A conflicting lock held by another owner blocks the request (table unchanged).
+    Conflict(FileLockEntry),
+    /// Applying the request would exceed [`MAX_FILE_LOCKS`] (table unchanged).
+    NoLocks,
+}
+
+/// Error returned by [`FileLockTable::try_set_flock`].
+///
+/// Carries any waiter TIDs woken because the caller's previous `flock` lock was dropped
+/// before evaluating the new mode (matching Linux `flock(2)` conversion semantics).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlockError {
+    /// A conflicting lock blocks the new mode; prior lock was already dropped.
+    Conflict(FileLockEntry, Vec<TaskId>),
+    /// Inserting the new lock would exceed [`MAX_FILE_LOCKS`]; prior lock was already dropped.
+    NoLocks(Vec<TaskId>),
 }
 
 /// Decoded Linux `struct flock` fields passed to `fcntl(F_GETLK/F_SETLK/F_SETLKW/F_OFD_*)`.
@@ -169,6 +196,7 @@ pub struct FileLockTable {
     next_ofd_id: u64,
     ofd_refs: BTreeMap<u64, usize>,
     locks: BTreeMap<ObjHandle, Vec<FileLockEntry>>,
+    total_locks: usize,
     waiters: Vec<LockWaiter>,
 }
 
@@ -178,6 +206,10 @@ impl Default for FileLockTable {
     }
 }
 
+fn ranges_touch_or_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_end.saturating_add(1) >= b_start && b_end.saturating_add(1) >= a_start
+}
+
 impl FileLockTable {
     /// Creates an empty advisory file lock table.
     pub const fn new() -> Self {
@@ -185,8 +217,19 @@ impl FileLockTable {
             next_ofd_id: 1,
             ofd_refs: BTreeMap::new(),
             locks: BTreeMap::new(),
+            total_locks: 0,
             waiters: Vec::new(),
         }
+    }
+
+    /// Returns the total number of active lock records across all files.
+    pub const fn total_locks(&self) -> usize {
+        self.total_locks
+    }
+
+    /// Returns the number of currently blocked lock waiters.
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.len()
     }
 
     /// Allocates a globally unique non-zero OFD lock owner ID with refcount `1`.
@@ -217,48 +260,72 @@ impl FileLockTable {
             .find(|existing| existing.conflicts_with(probe))
     }
 
-    /// Attempts to acquire or upgrade `req` on `handle`.
+    /// Atomically applies a POSIX/OFD `fcntl` byte-range lock request on `handle`.
     ///
-    /// On success returns any waiter TIDs that may now proceed (e.g., on downgrade).
-    /// On conflict returns `Err(conflicting_lock)` without mutating existing locks.
+    /// Coalesces overlapping/adjacent entries of the same `(owner, is_flock, exclusive)`.
+    /// Leaves state untouched on either conflict or [`MAX_FILE_LOCKS`] exhaustion.
     pub fn try_set_lock(
         &mut self,
         handle: ObjHandle,
         req: FileLockEntry,
-    ) -> Result<Vec<TaskId>, FileLockEntry> {
+    ) -> Result<Vec<TaskId>, SetLockError> {
         if let Some(conflict) = self.get_conflict(handle, &req) {
-            return Err(conflict);
+            return Err(SetLockError::Conflict(conflict));
         }
-        let entries = self.locks.entry(handle).or_default();
+        let existing_len = self.locks.get(&handle).map_or(0, Vec::len);
         let mut weakened = false;
-        let mut next = Vec::with_capacity(entries.len() + 2);
-        for existing in entries.drain(..) {
-            if existing.owner == req.owner
-                && existing.is_flock == req.is_flock
-                && existing.start <= req.end
-                && req.start <= existing.end
-            {
-                if existing.exclusive && !req.exclusive {
-                    weakened = true;
+        let mut merged = req;
+        let mut next = Vec::with_capacity(existing_len + 2);
+        if let Some(entries) = self.locks.get(&handle) {
+            for &existing in entries {
+                if existing.owner == req.owner && existing.is_flock == req.is_flock {
+                    if existing.exclusive == req.exclusive
+                        && ranges_touch_or_overlap(
+                            existing.start,
+                            existing.end,
+                            merged.start,
+                            merged.end,
+                        )
+                    {
+                        merged.start = merged.start.min(existing.start);
+                        merged.end = merged.end.max(existing.end);
+                        continue;
+                    }
+                    if existing.start <= req.end && req.start <= existing.end {
+                        if existing.exclusive && !req.exclusive {
+                            weakened = true;
+                        }
+                        if existing.start < req.start {
+                            next.push(FileLockEntry {
+                                end: req.start - 1,
+                                ..existing
+                            });
+                        }
+                        if existing.end > req.end {
+                            next.push(FileLockEntry {
+                                start: req.end + 1,
+                                ..existing
+                            });
+                        }
+                        continue;
+                    }
                 }
-                if existing.start < req.start {
-                    next.push(FileLockEntry {
-                        end: req.start - 1,
-                        ..existing
-                    });
-                }
-                if existing.end > req.end {
-                    next.push(FileLockEntry {
-                        start: req.end + 1,
-                        ..existing
-                    });
-                }
-            } else {
                 next.push(existing);
             }
         }
-        next.push(req);
-        *entries = next;
+        if next.try_reserve(1).is_err() {
+            return Err(SetLockError::NoLocks);
+        }
+        next.push(merged);
+        let new_total = self
+            .total_locks
+            .saturating_sub(existing_len)
+            .saturating_add(next.len());
+        if new_total > MAX_FILE_LOCKS {
+            return Err(SetLockError::NoLocks);
+        }
+        self.total_locks = new_total;
+        self.locks.insert(handle, next);
         Ok(if weakened {
             self.drain_waiters_for(handle)
         } else {
@@ -266,7 +333,110 @@ impl FileLockTable {
         })
     }
 
-    /// Unlocks `[start, end]` for `owner` in domain `is_flock` and returns woken waiter TIDs.
+    /// Applies a `flock(2)` lock acquisition or mode conversion on `handle`.
+    ///
+    /// Matches Linux `flock(2)` semantics:
+    /// - Re-acquiring the exact same mode is a no-op.
+    /// - Converting `LOCK_SH <-> LOCK_EX` drops the caller's existing `flock` lock and wakes
+    ///   eligible waiters *before* checking the new mode (preventing SH->EX deadlocks).
+    pub fn try_set_flock(
+        &mut self,
+        handle: ObjHandle,
+        owner: LockOwner,
+        exclusive: bool,
+    ) -> Result<Vec<TaskId>, FlockError> {
+        let already_same = self.locks.get(&handle).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.owner == owner && e.is_flock && e.exclusive == exclusive)
+        });
+        if already_same {
+            return Ok(Vec::new());
+        }
+        let dropped_woken = self.unlock_inner(handle, owner, true, 0, u64::MAX);
+        let req = FileLockEntry {
+            owner,
+            exclusive,
+            start: 0,
+            end: u64::MAX,
+            is_flock: true,
+        };
+        if let Some(conflict) = self.get_conflict(handle, &req) {
+            return Err(FlockError::Conflict(conflict, dropped_woken));
+        }
+        if self.total_locks >= MAX_FILE_LOCKS {
+            return Err(FlockError::NoLocks(dropped_woken));
+        }
+        let entries = self.locks.entry(handle).or_default();
+        if entries.try_reserve(1).is_err() {
+            return Err(FlockError::NoLocks(dropped_woken));
+        }
+        entries.push(req);
+        self.total_locks += 1;
+        Ok(dropped_woken)
+    }
+
+    /// Unlocks `[start, end]` for `owner` in domain `is_flock` (checked against [`MAX_FILE_LOCKS`]
+    /// when a partial unlock splits an existing lock into two).
+    pub fn try_unlock(
+        &mut self,
+        handle: ObjHandle,
+        owner: LockOwner,
+        is_flock: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<TaskId>, Errno> {
+        let Some(entries) = self.locks.get(&handle) else {
+            return Ok(Vec::new());
+        };
+        let existing_len = entries.len();
+        let mut removed = false;
+        let mut next = Vec::with_capacity(existing_len + 1);
+        for &existing in entries {
+            if existing.owner == owner
+                && existing.is_flock == is_flock
+                && existing.start <= end
+                && start <= existing.end
+            {
+                removed = true;
+                if existing.start < start {
+                    next.push(FileLockEntry {
+                        end: start - 1,
+                        ..existing
+                    });
+                }
+                if existing.end > end {
+                    next.push(FileLockEntry {
+                        start: end + 1,
+                        ..existing
+                    });
+                }
+            } else {
+                next.push(existing);
+            }
+        }
+        let new_total = self
+            .total_locks
+            .saturating_sub(existing_len)
+            .saturating_add(next.len());
+        if new_total > MAX_FILE_LOCKS {
+            return Err(Errno::ENOLCK);
+        }
+        self.total_locks = new_total;
+        if next.is_empty() {
+            self.locks.remove(&handle);
+        } else {
+            self.locks.insert(handle, next);
+        }
+        Ok(if removed {
+            self.drain_waiters_for(handle)
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Unconditionally unlocks `[start, end]` for `owner` in domain `is_flock` (used for close/exit
+    /// cleanup and full-file `flock` unlock, which never split locks).
     pub fn unlock(
         &mut self,
         handle: ObjHandle,
@@ -275,37 +445,53 @@ impl FileLockTable {
         start: u64,
         end: u64,
     ) -> Vec<TaskId> {
+        self.unlock_inner(handle, owner, is_flock, start, end)
+    }
+
+    fn unlock_inner(
+        &mut self,
+        handle: ObjHandle,
+        owner: LockOwner,
+        is_flock: bool,
+        start: u64,
+        end: u64,
+    ) -> Vec<TaskId> {
+        let Some(entries) = self.locks.get_mut(&handle) else {
+            return Vec::new();
+        };
+        let existing_len = entries.len();
         let mut removed = false;
-        let mut empty = false;
-        if let Some(entries) = self.locks.get_mut(&handle) {
-            let mut next = Vec::with_capacity(entries.len());
-            for existing in entries.drain(..) {
-                if existing.owner == owner
-                    && existing.is_flock == is_flock
-                    && existing.start <= end
-                    && start <= existing.end
-                {
-                    removed = true;
-                    if existing.start < start {
-                        next.push(FileLockEntry {
-                            end: start - 1,
-                            ..existing
-                        });
-                    }
-                    if existing.end > end {
-                        next.push(FileLockEntry {
-                            start: end + 1,
-                            ..existing
-                        });
-                    }
-                } else {
-                    next.push(existing);
+        let mut next = Vec::with_capacity(existing_len);
+        for existing in entries.drain(..) {
+            if existing.owner == owner
+                && existing.is_flock == is_flock
+                && existing.start <= end
+                && start <= existing.end
+            {
+                removed = true;
+                if existing.start < start {
+                    next.push(FileLockEntry {
+                        end: start - 1,
+                        ..existing
+                    });
                 }
+                if existing.end > end {
+                    next.push(FileLockEntry {
+                        start: end + 1,
+                        ..existing
+                    });
+                }
+            } else {
+                next.push(existing);
             }
-            empty = next.is_empty();
-            *entries = next;
         }
-        if empty {
+        let new_len = next.len();
+        self.total_locks = self
+            .total_locks
+            .saturating_sub(existing_len)
+            .saturating_add(new_len);
+        *entries = next;
+        if new_len == 0 {
             self.locks.remove(&handle);
         }
         if removed {
@@ -329,14 +515,14 @@ impl FileLockTable {
             self.ofd_refs.remove(&lock_id);
         }
         let owner = LockOwner::Ofd(lock_id);
-        let mut woken = self.unlock(handle, owner, true, 0, u64::MAX);
-        woken.extend(self.unlock(handle, owner, false, 0, u64::MAX));
+        let mut woken = self.unlock_inner(handle, owner, true, 0, u64::MAX);
+        woken.extend(self.unlock_inner(handle, owner, false, 0, u64::MAX));
         woken
     }
 
     /// Releases all POSIX process locks held by `pid` on `handle`.
     pub fn release_pid(&mut self, handle: ObjHandle, pid: TaskId) -> Vec<TaskId> {
-        self.unlock(handle, LockOwner::Pid(pid), false, 0, u64::MAX)
+        self.unlock_inner(handle, LockOwner::Pid(pid), false, 0, u64::MAX)
     }
 
     /// Releases all POSIX process locks held by `pid` across every file inode.
@@ -358,10 +544,15 @@ impl FileLockTable {
     }
 
     /// Registers `tid` as waiting for a lock release on `handle`.
-    pub fn add_waiter(&mut self, tid: TaskId, handle: ObjHandle) {
-        if !self.waiters.iter().any(|w| w.tid == tid) {
-            self.waiters.push(LockWaiter { tid, handle });
+    pub fn add_waiter(&mut self, tid: TaskId, handle: ObjHandle) -> Result<(), Errno> {
+        if self.waiters.iter().any(|w| w.tid == tid) {
+            return Ok(());
         }
+        if self.waiters.len() >= MAX_LOCK_WAITERS || self.waiters.try_reserve(1).is_err() {
+            return Err(Errno::ENOLCK);
+        }
+        self.waiters.push(LockWaiter { tid, handle });
+        Ok(())
     }
 
     /// Removes `tid` from the lock wait queue (e.g. on signal interrupt or exit).
