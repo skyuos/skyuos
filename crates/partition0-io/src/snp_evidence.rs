@@ -47,8 +47,17 @@ pub const SNP_SIG_ALGO_ECDSA_P384_SHA384: u32 = 1;
 /// `POLICY[SMT]` bit position (bit 16): `1` means SMT is allowed.
 pub const SNP_POLICY_SMT_BIT: u64 = 1 << 16;
 
+/// `POLICY[RESERVED]` bit position (bit 17): must be `1` per AMD SEV-SNP ABI §4.3.
+pub const SNP_POLICY_RESERVED_BIT_17: u64 = 1 << 17;
+
+/// `POLICY[MIGRATE_MA]` bit position (bit 18): `1` means migration agent association is allowed.
+pub const SNP_POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
+
 /// `POLICY[DEBUG]` bit position (bit 19): `1` means debugging is allowed.
 pub const SNP_POLICY_DEBUG_BIT: u64 = 1 << 19;
+
+/// Default valid guest policy flags (`SMT=0`, `RESERVED[17]=1`, `MIGRATE_MA=0`, `DEBUG=0`).
+pub const SNP_POLICY_DEFAULT_VALID: u64 = SNP_POLICY_RESERVED_BIT_17;
 
 /// Byte offset of `VERSION` (`u32` LE).
 pub const SNP_OFF_VERSION: usize = 0x000;
@@ -130,6 +139,10 @@ pub enum SnpEvidenceError {
     InvalidSignature,
     /// Report `POLICY[SMT]` (bit 16) is set.
     SmtEnabled,
+    /// Report `POLICY[RESERVED]` (bit 17) is not `1` (AMD SEV-SNP ABI §4.3).
+    InvalidPolicyReservedBit,
+    /// Report `POLICY[MIGRATE_MA]` (bit 18) is set.
+    MigrateMaEnabled,
     /// Report `POLICY[DEBUG]` (bit 19) is set.
     DebugEnabled,
     /// `reported_tcb` or `current_tcb` was strictly below policy `min_tcb`.
@@ -175,6 +188,8 @@ impl SnpEvidenceError {
             | Self::NonZeroReservedTail
             | Self::InvalidVcekPublicKey
             | Self::InvalidSignature
+            | Self::InvalidPolicyReservedBit
+            | Self::MigrateMaEnabled
             | Self::SigningFailed => VerificationError::InvalidEvidenceSignature,
         }
     }
@@ -214,6 +229,10 @@ impl fmt::Display for SnpEvidenceError {
                 f.write_str("invalid SEV-SNP ECDSA P-384 SHA-384 report signature")
             }
             Self::SmtEnabled => f.write_str("SEV-SNP POLICY[SMT] bit is enabled"),
+            Self::InvalidPolicyReservedBit => {
+                f.write_str("SEV-SNP POLICY[RESERVED] bit 17 must be 1")
+            }
+            Self::MigrateMaEnabled => f.write_str("SEV-SNP POLICY[MIGRATE_MA] bit 18 is enabled"),
             Self::DebugEnabled => f.write_str("SEV-SNP POLICY[DEBUG] bit is enabled"),
             Self::TcbVersionTooLow {
                 field,
@@ -335,6 +354,20 @@ impl SnpAttestationReport {
         (self.policy & SNP_POLICY_SMT_BIT) != 0
     }
 
+    /// Returns `true` if `POLICY[RESERVED]` (bit 17) is set to `1` per AMD ABI §4.3.
+    #[inline]
+    #[must_use]
+    pub const fn policy_reserved_bit17_set(&self) -> bool {
+        (self.policy & SNP_POLICY_RESERVED_BIT_17) != 0
+    }
+
+    /// Returns `true` if `POLICY[MIGRATE_MA]` (bit 18) is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn migrate_ma_enabled(&self) -> bool {
+        (self.policy & SNP_POLICY_MIGRATE_MA_BIT) != 0
+    }
+
     /// Returns `true` if `POLICY[DEBUG]` (bit 19) is enabled.
     #[inline]
     #[must_use]
@@ -392,9 +425,9 @@ mod host_verifier {
         SnpAttestationReport, SnpEvidenceError, SNP_OFF_CURRENT_TCB, SNP_OFF_GUEST_SVN,
         SNP_OFF_MEASUREMENT, SNP_OFF_POLICY, SNP_OFF_REPORTED_TCB, SNP_OFF_REPORT_DATA,
         SNP_OFF_SIG_ALGO, SNP_OFF_SIG_R, SNP_OFF_SIG_S, SNP_OFF_VERSION, SNP_OFF_VMPL,
-        SNP_P384_FIXED_SIG_LEN, SNP_P384_SEC1_UNCOMPRESSED_LEN, SNP_REPORT_LEN,
-        SNP_REPORT_VERSION_MIN, SNP_SIGNED_BODY_LEN, SNP_SIG_ALGO_ECDSA_P384_SHA384,
-        SNP_SIG_COMPONENT_LEN,
+        SNP_P384_FIXED_SIG_LEN, SNP_P384_SEC1_UNCOMPRESSED_LEN, SNP_POLICY_DEFAULT_VALID,
+        SNP_REPORT_LEN, SNP_REPORT_VERSION_MIN, SNP_SIGNED_BODY_LEN,
+        SNP_SIG_ALGO_ECDSA_P384_SHA384, SNP_SIG_COMPONENT_LEN,
     };
     use crate::identity::{LaunchDigest, LAUNCH_DIGEST_LEN, REPORT_DATA_LEN};
 
@@ -412,6 +445,9 @@ mod host_verifier {
 
     /// Supported `TCB_VERSION` bitfield layout pinned by verifier policy
     /// (AMD SEV-SNP ABI §2.2 / `TCBPartsLE`).
+    ///
+    /// Note: AMD EPYC Turin uses a different `TCB_VERSION` layout (e.g. FMC
+    /// byte); Turin layout support belongs to `IT07b-snp-bringup-hw`.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub enum SnpTcbLayout {
         /// Simulated Milan/Genoa layout:
@@ -568,6 +604,12 @@ mod host_verifier {
             if report.smt_enabled() {
                 return Err(SnpEvidenceError::SmtEnabled);
             }
+            if !report.policy_reserved_bit17_set() {
+                return Err(SnpEvidenceError::InvalidPolicyReservedBit);
+            }
+            if report.migrate_ma_enabled() {
+                return Err(SnpEvidenceError::MigrateMaEnabled);
+            }
             if report.debug_enabled() {
                 return Err(SnpEvidenceError::DebugEnabled);
             }
@@ -608,7 +650,7 @@ mod host_verifier {
         pub version: u32,
         /// Guest SVN.
         pub guest_svn: u32,
-        /// Guest policy flags (bit 16 = SMT, bit 19 = DEBUG).
+        /// Guest policy flags (bit 16 = SMT, bit 17 = reserved `1`, bit 18 = MIGRATE_MA, bit 19 = DEBUG).
         pub policy: u64,
         /// VMPL level (should be `0` for valid reports).
         pub vmpl: u32,
@@ -625,7 +667,7 @@ mod host_verifier {
     }
 
     impl SnpReportParams {
-        /// Builds default valid `VMPL0` report parameters with SMT and DEBUG disabled.
+        /// Builds default valid `VMPL0` report parameters (`SMT=0`, `RESERVED[17]=1`, `MIGRATE_MA=0`, `DEBUG=0`).
         #[must_use]
         pub const fn new(
             measurement: LaunchDigest,
@@ -635,7 +677,7 @@ mod host_verifier {
             Self {
                 version: SNP_REPORT_VERSION_MIN,
                 guest_svn: 1,
-                policy: 0,
+                policy: SNP_POLICY_DEFAULT_VALID,
                 vmpl: 0,
                 signature_algo: SNP_SIG_ALGO_ECDSA_P384_SHA384,
                 current_tcb: tcb,
@@ -646,7 +688,8 @@ mod host_verifier {
         }
     }
 
-    /// Test helper minting real ECDSA P-384 SHA-384 signed 1184-byte SEV-SNP reports.
+    /// Host-only test fixture (`cfg(not(target_os = "none"))`) minting real
+    /// ECDSA P-384 SHA-384 signed 1184-byte SEV-SNP reports for simulation tests.
     pub struct TestVcekSigner {
         key_pair: EcdsaKeyPair,
         public_key_sec1: Vec<u8>,
@@ -1218,8 +1261,9 @@ mod snp_kms_loopback {
         }
     }
 
-    /// Self-contained host-only TLS 1.3 KMS loopback server (`UnbufferedServerConnection`
-    /// + live RFC 8446 §7.5 exporter binding + [`KmsServerDispatcher`]).
+    /// Host-only test fixture (`cfg(not(target_os = "none"))`): self-contained
+    /// in-memory TLS 1.3 KMS loopback server (`UnbufferedServerConnection` +
+    /// live RFC 8446 §7.5 exporter binding + [`KmsServerDispatcher`]).
     pub struct SnpKmsLoopback {
         inner: Rc<RefCell<Inner>>,
         ca_cert: CertificateDer<'static>,
@@ -1553,15 +1597,31 @@ mod tests {
 
         // SMT enabled
         let mut p_smt = params;
-        p_smt.policy = SNP_POLICY_SMT_BIT;
+        p_smt.policy = SNP_POLICY_DEFAULT_VALID | SNP_POLICY_SMT_BIT;
         assert_eq!(
             verifier.verify(&signer.sign_report(&p_smt).unwrap(), &TEST_REPORT_DATA),
             Err(SnpEvidenceError::SmtEnabled)
         );
 
+        // Reserved bit 17 cleared (AMD SEV-SNP ABI §4.3 requires bit 17 == 1)
+        let mut p_rsv = params;
+        p_rsv.policy = 0;
+        assert_eq!(
+            verifier.verify(&signer.sign_report(&p_rsv).unwrap(), &TEST_REPORT_DATA),
+            Err(SnpEvidenceError::InvalidPolicyReservedBit)
+        );
+
+        // MIGRATE_MA enabled (bit 18 == 1)
+        let mut p_mig = params;
+        p_mig.policy = SNP_POLICY_DEFAULT_VALID | SNP_POLICY_MIGRATE_MA_BIT;
+        assert_eq!(
+            verifier.verify(&signer.sign_report(&p_mig).unwrap(), &TEST_REPORT_DATA),
+            Err(SnpEvidenceError::MigrateMaEnabled)
+        );
+
         // DEBUG enabled
         let mut p_dbg = params;
-        p_dbg.policy = SNP_POLICY_DEBUG_BIT;
+        p_dbg.policy = SNP_POLICY_DEFAULT_VALID | SNP_POLICY_DEBUG_BIT;
         assert_eq!(
             verifier.verify(&signer.sign_report(&p_dbg).unwrap(), &TEST_REPORT_DATA),
             Err(SnpEvidenceError::DebugEnabled)

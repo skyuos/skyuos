@@ -116,8 +116,8 @@ Proofs do not wait for M7. The two Verus model tasks, FS40 and HV40, are gates f
 | **M3: First agent boot** | `cvm-hv` boots Partition 0 and one agent on a plain VM, and the agent runs a binary from its encrypted SnapFS root, with its output on the host console. | IT02 | 19 |
 | **M4: Agent workloads** | 64 agents run together; networking and durability hold under injected faults; Python, Node.js, and build workloads run. | IT03, IT04, IT05, LX32 | 20 |
 | **M5: Checkpoint, restore, fork** | An agent is checkpointed, restored, resumed, and forked through the full publication protocol. | IT06, CK10, CK13, CK30 | 18 |
-| **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, DEKs are released only against attestation, and no agent output reaches the host. | IT07, IT08 | 8 |
-| **M7: Verified and measured** | Every proof and model-checking task is complete, and the §7.2 workload matrix is measured on the 64-agent layout. | IT09 and every other task in band 40–49 | 19 |
+| **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, DEKs are released only against attestation, and no agent output reaches the host. | IT07a, IT07b, IT08a, IT08b | 10 |
+| **M7: Verified and measured** | Every proof and model-checking task is complete, and the §7.2 workload matrix is measured on the 64-agent layout. | IT09a, IT09b and every other task in band 40–49 | 20 |
 | **M8: Bare metal** | `cvm-hv` boots on bare metal with a static IOMMU. | HV26 | 2 |
 
 ### 2.3 Where to start
@@ -129,7 +129,7 @@ Two chains of similar length lead to the first agent boot (M3), so work on both 
 * **SnapFS and the kernel** (14 tasks): WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS14 → LX06 → LX07 → LX08 → LX18 → IT02.
 * **The hypervisor** (13 tasks): WS01 → WS04 → WS05 → HV02 → HV04 → HV06 → HV07 → HV11 → HV15 → HV16 → HV17 → HV18 → IT02.
 
-The longest chain in the whole plan has 20 tasks and runs through the checkpoint pipeline: WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS12 → FS20 → FS21 → FS22 → CK05 → CK06 → CK07 → CK08 → CK12 → CK11 → IT06 → IT09.
+The longest chain in the whole plan has 20 tasks and runs through the checkpoint pipeline: WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS12 → FS20 → FS21 → FS22 → CK05 → CK06 → CK07 → CK08 → CK12 → CK11 → IT06 → IT09a (followed by silicon measurement in IT09b).
 
 ## 3. Task tracks
 
@@ -612,7 +612,7 @@ flowchart TD
 
 ### 3.8 KM: Attestation and keys
 
-These tasks bind DEK release to the measured Partition 0 (§8.1). KM01 owns the boot identity: the signing key that the KMS sees is the `instance_key` that the coordinator binds to a writer epoch (§6.5), so both clients take it from one place. KM01–KM03 run against a mock KMS. Real hardware evidence arrives with HV21 and HV23 and is exercised over the network in IT07 and IT08.
+These tasks bind DEK release to the measured Partition 0 (§8.1). KM01 owns the boot identity: the signing key that the KMS sees is the `instance_key` that the coordinator binds to a writer epoch (§6.5), so both clients take it from one place. KM01–KM03 run against a mock KMS. Real hardware evidence arrives with HV21 and HV23 and is exercised over the network in IT07a/IT07b and IT08a/IT08b.
 
 ```mermaid
 flowchart TD
@@ -827,9 +827,9 @@ flowchart TD
 | `IT05-durability-e2e` | Injected upstream write and flush errors, and a crash between write and flush completion. Every `fsync` acknowledged through the intent log survives. | IT02, FS19 | M | M4 | §7.1, §9 |
 | `IT06-checkpoint-e2e` | Checkpoint, restore, resume with `AcquireWriter`, and `Fork` across two instances, against the mock store and coordinator. | IT02, HV19, LX17, CK11 | L | M5 | §6.5, §9 |
 | `IT07a-snp-bringup-sim` | Software/QEMU-verifiable SEV-SNP bring-up without `test-console` (per owner approval A3, 2026-12-25): SEV-SNP Table 22 report parser/verifier + `TestVcekSigner`, wire v1 `EVIDENCE_KIND_SEV_SNP` KMS transport, confidential bare-metal build gate (`p0-kernel` + `cvm-hv` without `test-console`), and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV21, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
-| `IT07b-snp-bringup-hw` | Silicon follow-up on real AMD EPYC SEV-SNP hardware without `test-console`: live `PVALIDATE`/`VMGEXIT`/`#VC`, hardware `VMPCK0` secrets page, AMD ARK/ASK/VCEK certificate-chain verification, embedded `p0-kernel` attested KMS DEK release, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT07a | M | M6 | §2.2, §8, §8.1 |
+| `IT07b-snp-bringup-hw` | Silicon follow-up on real AMD EPYC SEV-SNP hardware without `test-console`: live `PVALIDATE`/`VMGEXIT`/`#VC`, hardware `VMPCK0` secrets page, AMD ARK/ASK/VCEK certificate-chain verification (plus Turin TCB layout), embedded `p0-kernel` attested KMS DEK release where the released key differs from the IT02 fixture key and the root volume stays unavailable when release is denied, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT07a | M | M6 | §2.2, §8, §8.1 |
 | `IT08a-tdx-bringup-sim` | Software/QEMU-verifiable TDX bring-up without `test-console` (per owner approval A3, 2026-12-25): TDX quote parser/verifier + test signer, wire v1 `EVIDENCE_KIND_TDX` KMS transport, confidential build checks, and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV23, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
-| `IT08b-tdx-bringup-hw` | Silicon follow-up on real Intel TDX hardware without `test-console`: live `TDG.MR.REPORT`/`GetQuote`, Intel DCAP collateral verification, embedded `p0-kernel` attested KMS DEK release, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT08a | M | M6 | §2.2, §8, §8.1 |
+| `IT08b-tdx-bringup-hw` | Silicon follow-up on real Intel TDX hardware without `test-console`: live `TDG.MR.REPORT`/`GetQuote`, Intel DCAP collateral verification, embedded `p0-kernel` attested KMS DEK release where the released key differs from the IT02 fixture key and the root volume stays unavailable when release is denied, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT08a | M | M6 | §2.2, §8, §8.1 |
 | `IT09a-benchmarks-plain-vm` | Plain-VM portion of the §7.2 workload matrix on the 64-agent layout (per owner approval A3, 2026-12-25), reporting TSO and no-TSO paths separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion separately (pin labeled as mock-coordinator measurement). | IT03, IT05, IT06, IT07a, LX32, IO08, CK10 | M | M7 | §7.2 |
 | `IT09b-benchmarks-snp` | Silicon follow-up measuring the §7.2 workload matrix on real AMD EPYC SEV-SNP hardware alongside plain-VM baselines from `IT09a`, with TSO and no-TSO paths reported separately. | IT07b, IT09a | M | M7 | §7.2 |
 

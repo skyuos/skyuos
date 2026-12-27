@@ -96,8 +96,8 @@ use partition0_io::{
     VirtioNetHdr as P0NetHdr, VolumeCrypto, VolumeExtent, VolumeTable, WireReleaseDeksRequest,
     WorkerContext, XtsAes256, CONSOLE_RING_HEAD_OFFSET, CONSOLE_RING_TAIL_OFFSET, DEK_LEN,
     ETH_ADDR_LEN, ETH_HDR_LEN, GRANT_ID_LEN, GUEST_IPV4_ADDR, IP_PROTO_TCP, LAUNCH_DIGEST_LEN,
-    REQUIRED_UPSTREAM_BLK_FEATURES, SNP_POLICY_DEBUG_BIT, SNP_POLICY_SMT_BIT, SNP_REPORT_LEN,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN, TLS_EXPORTER_LEN, VIRTIO_BLK_S_IOERR,
+    REQUIRED_UPSTREAM_BLK_FEATURES, SNP_POLICY_DEBUG_BIT, SNP_POLICY_DEFAULT_VALID,
+    SNP_POLICY_SMT_BIT, SNP_REPORT_LEN, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN, TLS_EXPORTER_LEN,
     VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_HOST_TSO4,
     VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
 };
@@ -418,7 +418,7 @@ impl SimSnpOps {
             signer,
             aead: SimVmpckAead::new(vmpck_key),
             shared,
-            policy: 0,
+            policy: SNP_POLICY_DEFAULT_VALID,
             vmpl: 0,
             current_tcb: MIN_TCB,
             reported_tcb: MIN_TCB,
@@ -802,7 +802,6 @@ struct BlkHarvesterRig {
     harvester: BlockHarvester<TenantDekTable>,
     ctx: WorkerContext,
     backing_disk: Arc<Mutex<Vec<u8>>>,
-    last_status: Option<u8>,
 }
 
 impl BlkHarvesterRig {
@@ -839,7 +838,6 @@ impl BlkHarvesterRig {
             harvester,
             ctx,
             backing_disk: Arc::new(Mutex::new(backing_disk)),
-            last_status: None,
         }
     }
 
@@ -920,11 +918,7 @@ impl BlkHarvesterRig {
         )
         .unwrap();
         let mut buf = vec![0u8; BLOCK_SIZE];
-        let res = blk.read_blocks(BlockId(block_idx), &mut buf);
-        if res.is_err() {
-            rig.borrow_mut().last_status = Some(VIRTIO_BLK_S_IOERR);
-        }
-        res.map(|()| buf)
+        blk.read_blocks(BlockId(block_idx), &mut buf).map(|()| buf)
     }
 }
 
@@ -1882,11 +1876,11 @@ fn snp_e2e_deny_matrix_releases_zero_deks_and_blocks_encrypted_mount() {
         assert_eq!(table.tenant_count(), 0);
         assert_eq!(server.deks_released(), 0);
 
-        // Encrypted SnapFS root volume MUST fail closed with VIRTIO_BLK_S_IOERR.
+        // Encrypted SnapFS root volume MUST fail closed with BlockIoError::IoError
+        // decoded directly from BlockHarvester's VIRTIO_BLK_S_IOERR status byte.
         let mut rig = BlkHarvesterRig::new(table, disk.clone());
         let read_err = rig.attempt_raw_block_read(0);
-        assert!(read_err.is_err());
-        assert_eq!(rig.last_status, Some(VIRTIO_BLK_S_IOERR));
+        assert_eq!(read_err, Err(BlockIoError::IoError));
     }
 
     // Replayed nonce case verified directly against KmsServerDispatcher::new_with_wire_verifier.

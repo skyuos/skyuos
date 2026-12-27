@@ -852,7 +852,7 @@ impl MockKms {
     /// verified and policy-checked by a wire-level verifier (e.g. SEV-SNP
     /// `SnpEvidenceVerifier`), yielding `attested_report_data`.
     #[allow(clippy::too_many_arguments)]
-    pub fn release_deks_hpke_with_verified_report_data<E: EntropySource + ?Sized>(
+    pub(crate) fn release_deks_hpke_with_verified_report_data<E: EntropySource + ?Sized>(
         &mut self,
         attested_report_data: &[u8; crate::identity::REPORT_DATA_LEN],
         hpke_pubkey: &[u8; X25519_KEY_LEN],
