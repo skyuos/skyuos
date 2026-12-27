@@ -642,6 +642,15 @@ impl UpstreamBlkDriver {
         self.active_reqs.len()
     }
 
+    /// Returns `true` if `desc_id` is currently tracked in flight as part of
+    /// logical request `req_id`.
+    #[must_use]
+    pub fn desc_belongs_to_req(&self, desc_id: u64, req_id: UpstreamReqId) -> bool {
+        self.in_flight_descs
+            .get(&desc_id)
+            .is_some_and(|entry| entry.req_id == req_id)
+    }
+
     /// Returns the number of descriptors queued locally awaiting bounce ring space.
     pub fn pending_submit_count(&self) -> usize {
         self.pending_descs.len()

@@ -1415,6 +1415,15 @@ pub struct BlockHarvester<K: VolumeKeyTable> {
     deferred_completions: Vec<DeferredCompletion>,
     /// Deduplicated per-partition `EVENT_IDX` notification bitmasks.
     pending_notifications: BTreeMap<u16, u32>,
+    /// Upstream bounce completions observed while waiting on a synchronous
+    /// `CK11` checkpoint read, drained on the next `harvest_sweep`.
+    stashed_bounce_comps: VecDeque<BounceIoComp>,
+    /// Staging ranges for synchronous `read_volume_blocks` reads that timed out
+    /// or hit a `poll_bounce_io` error after `submit_batch` admitted them.
+    /// Ownership stays held here (preventing reuse by other devices) until
+    /// either the late completion arrives or `reset_device` moves the range
+    /// into `quarantined_staging`.
+    orphaned_read_staging: BTreeMap<(u16, UpstreamReqId), (usize, usize)>,
     poll_cursor: usize,
     scratch: ZeroizingBytes,
     halted: Option<VolumeCryptoError>,
@@ -1450,6 +1459,8 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             flush_waiter_gens: BTreeMap::new(),
             deferred_completions: Vec::new(),
             pending_notifications: BTreeMap::new(),
+            stashed_bounce_comps: VecDeque::new(),
+            orphaned_read_staging: BTreeMap::new(),
             poll_cursor: 0,
             scratch: ZeroizingBytes::new(VIRTIO_BLK_BLOCK_SIZE),
             halted: None,
@@ -1660,6 +1671,26 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             .unwrap_or(0)
     }
 
+    /// Returns total staging bytes currently held by timed-out or poll-errored
+    /// synchronous `CK11` reads awaiting late completion or device reset.
+    #[must_use]
+    pub fn orphaned_read_staging_bytes(&self) -> usize {
+        self.orphaned_read_staging
+            .values()
+            .map(|&(_, len)| len)
+            .sum()
+    }
+
+    /// Returns staging bytes held by orphaned synchronous `CK11` reads on `device_id`.
+    #[must_use]
+    pub fn orphaned_read_staging_bytes_for(&self, device_id: u16) -> usize {
+        self.orphaned_read_staging
+            .iter()
+            .filter(|(&(dev, _), _)| dev == device_id)
+            .map(|(_, &(_, len))| len)
+            .sum()
+    }
+
     /// Releases bounce-staging ranges quarantined for `device_id` back to the
     /// free list after the caller/hypervisor confirms the upstream device is
     /// quiesced (no DMA in flight).
@@ -1706,6 +1737,289 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     /// Borrows the underlying [`VolumeCrypto`] engine.
     pub const fn crypto(&self) -> &VolumeCrypto<K> {
         &self.crypto
+    }
+
+    /// Mutably borrows the underlying [`VolumeCrypto`] engine so `CK11`
+    /// shares the exact same key table (e.g., `TenantDekTable`) as guest I/O.
+    pub const fn crypto_mut(&mut self) -> &mut VolumeCrypto<K> {
+        &mut self.crypto
+    }
+
+    /// Permanently latches this harvester halted and zeroizes all key material
+    /// in the underlying [`VolumeCrypto`] / [`VolumeKeyTable`].
+    pub fn halt_and_zeroize(&mut self) {
+        self.halted = Some(VolumeCryptoError::CryptoHalted);
+        self.crypto.halt_and_zeroize();
+        self.scratch.zeroize_bytes();
+    }
+
+    /// Synchronously reads and XTS-decrypts contiguous 4 KiB blocks for
+    /// `partition_id` through this harvester's [`VolumeTable`],
+    /// [`UpstreamBlkDriver`], `P0Frame` bounce-I/O path, and shared
+    /// [`VolumeCrypto`].
+    ///
+    /// Any unrelated bounce completions encountered while polling are stashed
+    /// in `stashed_bounce_comps` and drained on the next [`Self::harvest_sweep`].
+    /// On any error, `buf` and staging bytes are zeroized before returning.
+    pub fn read_volume_blocks<F: P0Frame, D: FnMut(&mut F)>(
+        &mut self,
+        frame: &mut F,
+        partition_id: u16,
+        start_block: u64,
+        buf: &mut [u8],
+        max_polls: usize,
+        drive: &mut D,
+    ) -> Result<(), HarvesterError> {
+        if self.is_halted() {
+            buf.zeroize();
+            return Err(HarvesterError::Crypto(VolumeCryptoError::CryptoHalted));
+        }
+        if !buf.len().is_multiple_of(VIRTIO_BLK_BLOCK_SIZE) {
+            buf.zeroize();
+            return Err(HarvesterError::InvalidConfig(
+                "read_volume_blocks buffer must be a multiple of 4096 bytes",
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let block_count = (buf.len() / VIRTIO_BLK_BLOCK_SIZE) as u64;
+        let extent = self
+            .volume_table
+            .extent(partition_id)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let sector_off = start_block
+            .checked_mul(VIRTIO_BLK_SECTORS_PER_BLOCK)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let sector_len = block_count
+            .checked_mul(VIRTIO_BLK_SECTORS_PER_BLOCK)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let rel_end = sector_off
+            .checked_add(sector_len)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        if rel_end > extent.num_sectors {
+            buf.zeroize();
+            return Err(HarvesterError::VolumeMismatch { partition_id });
+        }
+        let upstream_start = extent
+            .start_sector
+            .checked_add(sector_off)
+            .ok_or(HarvesterError::VolumeMismatch { partition_id })?;
+        let device_id = extent.device_id;
+        let volume_id = self.volume_id_for(partition_id);
+
+        // Verify the tenant DEK is present before issuing upstream bounce I/O.
+        if let Err(err) = self.crypto.key_table().get_volume_dek(volume_id) {
+            buf.zeroize();
+            if matches!(err, VolumeCryptoError::CryptoHalted) {
+                self.halt_and_zeroize();
+            }
+            return Err(HarvesterError::Crypto(err));
+        }
+
+        let staging_range = frame.bounce_staging_range();
+        let staging_len = frame.bounce_staging_view().len();
+        let has_live_staging = !self.in_flight_ops.is_empty()
+            || !self.quarantined_staging.is_empty()
+            || !self.orphaned_read_staging.is_empty()
+            || !self.pending_device_ops.is_empty();
+        if let Err(err) =
+            self.staging_alloc
+                .ensure_synced(staging_range, staging_len, has_live_staging)
+        {
+            buf.zeroize();
+            return Err(err);
+        }
+
+        let mut done_bytes = 0usize;
+        while done_bytes < buf.len() {
+            let max_chunk = self
+                .staging_alloc
+                .largest_free_block()
+                .min(buf.len() - done_bytes);
+            let chunk_len = (max_chunk / VIRTIO_BLK_BLOCK_SIZE) * VIRTIO_BLK_BLOCK_SIZE;
+            if chunk_len == 0 {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "insufficient bounce staging capacity for 4 KiB read",
+                ));
+            }
+            let Some(staging_off) = self.staging_alloc.alloc(chunk_len) else {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "failed to allocate bounce staging for read",
+                ));
+            };
+            let chunk_start_sector = upstream_start + (done_bytes / VIRTIO_BLK_SECTOR_SIZE) as u64;
+            let seg = [SgSegment {
+                buf_offset: staging_off,
+                len: chunk_len as u32,
+            }];
+            let req = UpstreamBlkReq::Read {
+                start_sector: chunk_start_sector,
+                segments: &seg,
+            };
+            let req_id = {
+                let Some(slot) = self.devices.get_mut(&device_id) else {
+                    let _ = self.staging_alloc.free(staging_off, chunk_len);
+                    buf.zeroize();
+                    return Err(HarvesterError::UnknownDevice { device_id });
+                };
+                match slot.driver.submit_batch(frame, &[req]) {
+                    Ok(ids) => ids[0],
+                    Err(UpstreamBlkError::PartialSubmit {
+                        admitted_req_ids, ..
+                    }) => {
+                        // At least one descriptor was accepted by the host: retain
+                        // staging ownership until late completion or reset_device.
+                        if let Some(&req_id) = admitted_req_ids.first() {
+                            self.orphaned_read_staging
+                                .insert((device_id, req_id), (staging_off, chunk_len));
+                        } else {
+                            let _ = self.staging_alloc.free(staging_off, chunk_len);
+                        }
+                        buf.zeroize();
+                        return Err(HarvesterError::InvalidConfig(
+                            "upstream bounce read partially submitted",
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = self.staging_alloc.free(staging_off, chunk_len);
+                        buf.zeroize();
+                        return Err(HarvesterError::InvalidConfig(match err {
+                            UpstreamBlkError::DeviceFailed(_) => "upstream block device failed",
+                            _ => "upstream bounce read submit failed",
+                        }));
+                    }
+                }
+            };
+
+            let mut completed: Option<UpstreamBlkCompletion> = None;
+            let mut comps = vec![BounceIoComp::default(); 32];
+            let mut polls = 0usize;
+            while completed.is_none() {
+                if polls >= max_polls {
+                    // Request is already admitted by submit_batch: retain staging
+                    // ownership by (device_id, req_id) until late completion or
+                    // reset_device quiescence so another device cannot reuse it.
+                    self.orphaned_read_staging
+                        .insert((device_id, req_id), (staging_off, chunk_len));
+                    buf.zeroize();
+                    return Err(HarvesterError::InvalidConfig(
+                        "upstream bounce read timed out",
+                    ));
+                }
+                if let Some(slot) = self.devices.get_mut(&device_id) {
+                    if slot.driver.pending_submit_count() > 0 {
+                        let _ = slot.driver.drain_pending(frame);
+                    }
+                }
+                drive(frame);
+                let n = match frame.poll_bounce_io(&mut comps) {
+                    Ok(c) => usize::from(c).min(comps.len()),
+                    Err(err) => {
+                        // Do not zeroize or free while host DMA may still write.
+                        self.orphaned_read_staging
+                            .insert((device_id, req_id), (staging_off, chunk_len));
+                        buf.zeroize();
+                        return Err(HarvesterError::Frame(err));
+                    }
+                };
+                for &comp in &comps[..n] {
+                    let comp_dev = desc_id_device(comp.req_id);
+                    if comp_dev != device_id {
+                        self.stashed_bounce_comps.push_back(comp);
+                        continue;
+                    }
+                    let is_ours = self
+                        .devices
+                        .get(&device_id)
+                        .is_some_and(|slot| slot.driver.desc_belongs_to_req(comp.req_id, req_id));
+                    if !is_ours {
+                        // Check if this completes a previously orphaned sync read.
+                        let orphan_match = self.devices.get_mut(&device_id).and_then(|slot| {
+                            let is_orphan = self.orphaned_read_staging.keys().any(|&(d, r)| {
+                                d == device_id && slot.driver.desc_belongs_to_req(comp.req_id, r)
+                            });
+                            if is_orphan {
+                                Some(slot.driver.handle_completion(comp))
+                            } else {
+                                None
+                            }
+                        });
+                        match orphan_match {
+                            Some(CompletionMatch::PendingSegments { .. }) => {}
+                            Some(CompletionMatch::Completed(done)) => {
+                                if let Some((off, len)) = self
+                                    .orphaned_read_staging
+                                    .remove(&(done.device_id, done.req_id))
+                                {
+                                    let wipe =
+                                        zeroize_staging(frame.bounce_staging_view(), off, len);
+                                    self.record_wipe(wipe);
+                                    let _ = self.staging_alloc.free(off, len);
+                                }
+                            }
+                            _ => {
+                                self.stashed_bounce_comps.push_back(comp);
+                            }
+                        }
+                        continue;
+                    }
+                    let matched = {
+                        let Some(slot) = self.devices.get_mut(&device_id) else {
+                            self.stashed_bounce_comps.push_back(comp);
+                            continue;
+                        };
+                        slot.driver.handle_completion(comp)
+                    };
+                    match matched {
+                        CompletionMatch::PendingSegments { .. } => {}
+                        CompletionMatch::Completed(done) if done.req_id == req_id => {
+                            completed = Some(done);
+                        }
+                        CompletionMatch::Completed(_other) => {
+                            self.stashed_bounce_comps.push_back(comp);
+                        }
+                        CompletionMatch::Unmatched(_) => {
+                            self.stashed_bounce_comps.push_back(comp);
+                        }
+                    }
+                }
+                polls += 1;
+            }
+
+            let done = completed.expect("loop exits only on completion");
+            let copy_ok =
+                if done.result == UpstreamResult::Ok && done.bytes_done == chunk_len as u64 {
+                    frame
+                        .bounce_staging_view()
+                        .read_bytes(staging_off, &mut buf[done_bytes..done_bytes + chunk_len])
+                        .is_ok()
+                } else {
+                    false
+                };
+            if zeroize_staging(frame.bounce_staging_view(), staging_off, chunk_len).is_err() {
+                self.stats.staging_wipe_errors = self.stats.staging_wipe_errors.saturating_add(1);
+            }
+            let _ = self.staging_alloc.free(staging_off, chunk_len);
+            if !copy_ok {
+                buf.zeroize();
+                return Err(HarvesterError::InvalidConfig(
+                    "upstream bounce read returned error or short read",
+                ));
+            }
+            done_bytes += chunk_len;
+        }
+
+        if let Err(err) = self.crypto.decrypt_blocks(volume_id, start_block, buf) {
+            buf.zeroize();
+            if matches!(err, VolumeCryptoError::CryptoHalted) {
+                self.halt_and_zeroize();
+            }
+            return Err(HarvesterError::Crypto(err));
+        }
+        Ok(())
     }
 
     /// Borrows the registered [`UpstreamBlkDriver`] for `device_id`.
@@ -1943,6 +2257,22 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
                 self.drain_in_flight_op(device_id, true, staging_view, op, completions);
             }
         }
+        let orphan_read_keys: Vec<(u16, UpstreamReqId)> = self
+            .orphaned_read_staging
+            .keys()
+            .copied()
+            .filter(|&(dev, _)| dev == device_id)
+            .collect();
+        for key in orphan_read_keys {
+            if let Some((off, len)) = self.orphaned_read_staging.remove(&key) {
+                let wipe = zeroize_staging(staging_view, off, len);
+                self.record_wipe(wipe);
+                self.quarantined_staging
+                    .entry(device_id)
+                    .or_default()
+                    .push((off, len));
+            }
+        }
         if let Some(pending) = self.pending_device_ops.remove(&device_id) {
             for item in pending {
                 self.fail_planned_item(staging_view, item, UpstreamResult::IoError, completions);
@@ -2167,6 +2497,7 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         let staging_len = frame.bounce_staging_view().len();
         let has_live_staging = !self.in_flight_ops.is_empty()
             || !self.quarantined_staging.is_empty()
+            || !self.orphaned_read_staging.is_empty()
             || !self.pending_device_ops.is_empty();
         self.staging_alloc
             .ensure_synced(staging_range, staging_len, has_live_staging)?;
@@ -2206,15 +2537,19 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             }
         }
 
-        // Step 3c: Poll upstream bounce completions once and route by device_id.
-        let mut comps = vec![BounceIoComp::default(); self.config.max_completions_per_sweep];
+        // Step 3c: Poll upstream bounce completions BEFORE draining stashed
+        // completions so a transient poll error never loses previously stashed
+        // guest completions.
+        let mut polled = vec![BounceIoComp::default(); self.config.max_completions_per_sweep];
         let count = frame
-            .poll_bounce_io(&mut comps)
+            .poll_bounce_io(&mut polled)
             .map_err(HarvesterError::Frame)?;
-        let count = usize::from(count).min(comps.len());
+        let count = usize::from(count).min(polled.len());
+        let mut comps: Vec<BounceIoComp> = self.stashed_bounce_comps.drain(..).collect();
+        comps.extend_from_slice(&polled[..count]);
 
         let mut finished_ops = Vec::new();
-        for &comp in &comps[..count] {
+        for &comp in &comps {
             let dev_id = desc_id_device(comp.req_id);
             let Some(slot) = self.devices.get_mut(&dev_id) else {
                 report.stale_completions += 1;
@@ -2237,6 +2572,15 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         let mut guest_comps = Vec::new();
         let mut finished_iter = finished_ops.into_iter();
         while let Some(done) = finished_iter.next() {
+            if let Some((off, len)) = self
+                .orphaned_read_staging
+                .remove(&(done.device_id, done.req_id))
+            {
+                let wipe = zeroize_staging(frame.bounce_staging_view(), off, len);
+                self.record_wipe(wipe);
+                let _ = self.staging_alloc.free(off, len);
+                continue;
+            }
             match self.process_upstream_completion(frame, &done, &mut key_cache, &mut guest_comps) {
                 Ok(()) => {}
                 Err(HarvesterError::Crypto(err)) => {
@@ -6059,6 +6403,247 @@ mod tests {
             g1.pop_used_status(&a1, sr_ok),
             Some((hr_ok, 4097, VIRTIO_BLK_S_OK))
         );
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+    }
+
+    struct FailNextPollFrame {
+        inner: MockP0Frame,
+        fail_polls: usize,
+    }
+
+    impl P0Frame for FailNextPollFrame {
+        type ArenaView = MockArenaView;
+        type StagingView = MockArenaView;
+
+        fn worker_id(&self) -> u16 {
+            self.inner.worker_id()
+        }
+        fn agent_count(&self) -> u16 {
+            self.inner.agent_count()
+        }
+        fn agent_ids(&self) -> &[u16] {
+            self.inner.agent_ids()
+        }
+        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
+            self.inner.agent_arena(partition_id)
+        }
+        fn bounce_staging_range(&self) -> BounceStagingRange {
+            self.inner.bounce_staging_range()
+        }
+        fn bounce_staging_view(&self) -> &Self::StagingView {
+            self.inner.bounce_staging_view()
+        }
+        fn take_pending_events(&mut self) -> u32 {
+            self.inner.take_pending_events()
+        }
+        fn set_poll_active(&mut self, active: bool) {
+            self.inner.set_poll_active(active);
+        }
+        fn inject_agent_event(
+            &mut self,
+            target_partition: u16,
+            event_mask: u32,
+        ) -> Result<(), FrameError> {
+            self.inner.inject_agent_event(target_partition, event_mask)
+        }
+        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
+            self.inner.submit_bounce_io(descs)
+        }
+        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+            if self.fail_polls > 0 {
+                self.fail_polls -= 1;
+                return Err(FrameError::InvalidState);
+            }
+            self.inner.poll_bounce_io(out)
+        }
+        fn poll_snap_commit_acks(
+            &mut self,
+            out: &mut [hv_abi::SnapCommitAckNotice],
+        ) -> Result<u16, FrameError> {
+            self.inner.poll_snap_commit_acks(out)
+        }
+        fn request_attestation(
+            &mut self,
+            req: &hv_abi::AttestationReq,
+            resp_buf: &mut [u8],
+        ) -> Result<usize, FrameError> {
+            self.inner.request_attestation(req, resp_buf)
+        }
+        fn partition_control(
+            &mut self,
+            target_partition: u16,
+            op: hv_abi::PartitionOp,
+            arg: Option<&hv_abi::PartitionLoadSpec>,
+        ) -> Result<u64, FrameError> {
+            self.inner.partition_control(target_partition, op, arg)
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.inner.arm_timer(deadline_ns);
+        }
+        fn poll_or_halt(&mut self) {
+            self.inner.poll_or_halt();
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.inner.monotonic_ns()
+        }
+    }
+
+    #[test]
+    fn delayed_sync_read_on_dev_a_holds_staging_from_dev_b_until_completion() {
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut inner = MockP0Frame::with_arena_size(0, 2, 0x10_000).unwrap();
+        // Single 4 KiB bounce-staging block shared across devices A (0) and B (1).
+        inner
+            .set_bounce_staging(BounceStagingRange::new(0x2000_0000, 4096).unwrap())
+            .unwrap();
+        let mut frame = FailNextPollFrame {
+            inner,
+            fail_polls: 0,
+        };
+        let ext_a = VolumeExtent::new(0, 0, 128).unwrap();
+        let ext_b = VolumeExtent::new(1, 0, 128).unwrap();
+        let table = VolumeTable::new(vec![(1, ext_a), (2, ext_b)]).unwrap();
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+        let mut backends = vec![make_backend(1, ext_a), make_backend(2, ext_b)];
+
+        // 1. Delayed read on device A times out after submit_batch -> staging MUST stay held.
+        let mut buf_a = [0xAAu8; 4096];
+        assert!(harvester
+            .read_volume_blocks(&mut frame, 1, 0, &mut buf_a, 1, &mut |_| {})
+            .is_err());
+        assert!(buf_a.iter().all(|&b| b == 0));
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(0), 4096);
+        assert_eq!(harvester.staging_alloc.total_free_bytes(), 0);
+        let desc_a = frame.inner.submitted_bounce_io.pop().unwrap();
+
+        // 2. Request on device B BEFORE device A completes MUST NOT reuse A's staging block.
+        let mut buf_b = [0xBBu8; 4096];
+        assert!(harvester
+            .read_volume_blocks(&mut frame, 2, 0, &mut buf_b, 1, &mut |_| {})
+            .is_err());
+        assert!(frame.inner.submitted_bounce_io.is_empty());
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(0), 4096);
+
+        // 3. Deliver A's late completion -> harvest_sweep reclaims staging cleanly.
+        complete_ok(&mut frame.inner, desc_a);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.orphaned_read_staging_bytes(), 0);
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+
+        // 4. poll_bounce_io Err on device B also retains ownership until late completion arrives.
+        frame.fail_polls = 1;
+        assert!(matches!(
+            harvester.read_volume_blocks(&mut frame, 2, 0, &mut buf_b, 2, &mut |_| {}),
+            Err(HarvesterError::Frame(FrameError::InvalidState))
+        ));
+        assert_eq!(harvester.orphaned_read_staging_bytes_for(1), 4096);
+        assert_eq!(harvester.staging_alloc.total_free_bytes(), 0);
+        let desc_b = frame.inner.submitted_bounce_io.pop().unwrap();
+        complete_ok(&mut frame.inner, desc_b);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.orphaned_read_staging_bytes(), 0);
+        assert_eq!(
+            harvester.staging_alloc.total_free_bytes(),
+            harvester.staging_alloc.capacity
+        );
+    }
+
+    #[test]
+    fn stashed_guest_completion_survives_poll_error_and_completes_once() {
+        let mut ctx = WorkerContext::new(0, vec![1, 2]).unwrap();
+        let mut inner = MockP0Frame::with_arena_size(0, 2, ARENA_LEN).unwrap();
+        inner
+            .set_bounce_staging(BounceStagingRange::new(0x2000_0000, 16 * 1024).unwrap())
+            .unwrap();
+        let a1 = inner.clone_agent_arena(1).unwrap();
+        let mut frame = FailNextPollFrame {
+            inner,
+            fail_polls: 0,
+        };
+        let ext_a = VolumeExtent::new(0, 0, 128).unwrap();
+        let ext_b = VolumeExtent::new(1, 0, 128).unwrap();
+        let table = VolumeTable::new(vec![(1, ext_a), (2, ext_b)]).unwrap();
+        let mut harvester =
+            BlockHarvester::new(table, make_crypto(), HarvesterConfig::default()).unwrap();
+        harvester.add_device(make_driver(0, 128)).unwrap();
+        harvester.add_device(make_driver(1, 128)).unwrap();
+        let mut backends = vec![make_backend(1, ext_a), make_backend(2, ext_b)];
+
+        // Submit a guest read on device A (partition 1) and leave it in flight.
+        let mut g1 = MockGuest::new();
+        let (hr1, data_off, sr1) = g1.submit_read(&a1, 0, 4096);
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        let desc_guest = frame.inner.submitted_bounce_io.pop().unwrap();
+        assert_eq!(harvester.in_flight_op_count(), 1);
+
+        // Encrypt a known plaintext block into device A's guest staging offset.
+        let plaintext = [0x5Au8; 4096];
+        let mut ct = plaintext;
+        harvester
+            .crypto_mut()
+            .encrypt_blocks(1, 0, &mut ct)
+            .unwrap();
+        let base = frame.bounce_staging_range().base;
+        frame
+            .inner
+            .clone_staging_view()
+            .write_bytes((desc_guest.buf_gpa - base) as usize, &ct)
+            .unwrap();
+
+        // Run a sync checkpoint read on device B during which device A's guest completion arrives!
+        let mut buf_b = [0u8; 4096];
+        let mut pushed_guest = false;
+        harvester
+            .read_volume_blocks(&mut frame, 2, 0, &mut buf_b, 4, &mut |f| {
+                if !pushed_guest {
+                    pushed_guest = true;
+                    complete_ok(&mut f.inner, desc_guest);
+                }
+                while let Some(d) = f.inner.submitted_bounce_io.pop() {
+                    complete_ok(&mut f.inner, d);
+                }
+            })
+            .unwrap();
+        assert_eq!(harvester.stashed_bounce_comps.len(), 1);
+
+        // Fail the next harvest_sweep poll once: stashed completion MUST NOT be lost!
+        frame.fail_polls = 1;
+        assert!(matches!(
+            harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends),
+            Err(HarvesterError::Frame(FrameError::InvalidState))
+        ));
+        assert_eq!(harvester.stashed_bounce_comps.len(), 1);
+        assert_eq!(harvester.in_flight_op_count(), 1);
+
+        // Next healthy sweep delivers the guest read EXACTLY ONCE and reclaims all staging.
+        harvester
+            .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            .unwrap();
+        assert_eq!(harvester.in_flight_op_count(), 0);
+        assert_eq!(harvester.stashed_bounce_comps.len(), 0);
+        assert_eq!(
+            g1.pop_used_status(&a1, sr1),
+            Some((hr1, 4097, VIRTIO_BLK_S_OK))
+        );
+        assert_eq!(g1.pop_used_status(&a1, sr1), None);
+        let mut got = [0u8; 4096];
+        a1.read_bytes(data_off, &mut got).unwrap();
+        assert_eq!(got, plaintext);
         assert_eq!(
             harvester.staging_alloc.total_free_bytes(),
             harvester.staging_alloc.capacity

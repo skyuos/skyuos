@@ -31,7 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{
     AttestationEvidence, AttestationProtocolTag, AttestationReq, BootIdentity, IdentityError,
-    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
+    ED25519_PUBKEY_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
 };
 use crate::mock_kms::{
     build_pop_transcript, unwrap_dek_hpke_with_handle, HpkeDekEnvelope, KmsError, PlacementGrant,
@@ -271,6 +271,26 @@ impl TenantDekTable {
             return None;
         }
         self.tenant_deks.get(tenant_id).map(|s| s.key_id.as_str())
+    }
+
+    /// Returns the live or evicted (non-retired) key identifier for `tenant_id`
+    /// without exposing key material.
+    ///
+    /// Used by `CK11` to detect a key rotation even if the previous key was
+    /// evicted via [`Self::evict_tenant_dek`] before the new key was installed.
+    #[must_use]
+    pub fn last_key_id(&self, tenant_id: &str) -> Option<&str> {
+        if self.halted {
+            return None;
+        }
+        self.tenant_deks
+            .get(tenant_id)
+            .map(|s| s.key_id.as_str())
+            .or_else(|| {
+                self.evicted_records
+                    .get(tenant_id)
+                    .map(|e| e.key_id.as_str())
+            })
     }
 
     /// Binds `volume_id` to `tenant_id` for `IO07` [`VolumeKeyTable`] lookups.
@@ -611,6 +631,14 @@ impl KmsSession<'_> {
     #[must_use]
     pub const fn nonce(&self) -> &[u8; NONCE_LEN] {
         &self.nonce
+    }
+
+    /// Returns the Ed25519 signing public key bound to this session's
+    /// [`BootIdentity`] (public key only; zero secret material).
+    #[inline]
+    #[must_use]
+    pub fn signing_pubkey(&self) -> &[u8; ED25519_PUBKEY_LEN] {
+        self.identity.signing_key().public_key()
     }
 
     /// Returns `true` if a single-use pending release is currently recorded on
