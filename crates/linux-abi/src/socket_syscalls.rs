@@ -28,6 +28,7 @@ pub use net_core::{
 use crate::epoll::EpollSource;
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
+use crate::local_socket::{is_local_handle, is_loopback_or_unspec, LocalSocketState, AF_UNIX};
 use crate::scheduler::Scheduler;
 use crate::task::TaskId;
 use crate::wait_queue::{
@@ -553,6 +554,7 @@ struct SocketEntry {
 /// Table owning socket descriptors' [`WaitQueue`]s, refcounts, and underlying `S: SocketOps`.
 pub struct SocketTable<S: SocketOps> {
     ops: S,
+    local: LocalSocketState,
     id_alloc: ObjectIdAlloc,
     queue_alloc: WaitQueueIdAlloc,
     entries: BTreeMap<ObjectId, SocketEntry>,
@@ -565,6 +567,7 @@ impl<S: SocketOps> SocketTable<S> {
     pub const fn new(ops: S) -> Self {
         Self {
             ops,
+            local: LocalSocketState::new(),
             id_alloc: ObjectIdAlloc::new(),
             queue_alloc: WaitQueueIdAlloc::for_kind(WaitQueueKind::Socket),
             entries: BTreeMap::new(),
@@ -647,12 +650,97 @@ impl<S: SocketOps> SocketTable<S> {
         Ok(self.entries.get(&id).ok_or(Errno::EBADF)?.queue_id)
     }
 
+    fn poll_readiness_any(&self, handle: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+        if is_local_handle(handle) {
+            self.local.poll_readiness(handle)
+        } else {
+            self.ops.poll_readiness(handle)
+        }
+    }
+
+    /// Drains readiness transitions recorded by local sockets (`AF_UNIX` / `127.0.0.1`) and
+    /// notifies wait queues and `epoll` watchers immediately.
+    pub fn drain_local_dirty<H: ReadinessHook + ?Sized>(
+        &mut self,
+        mut sched: Option<&mut Scheduler>,
+        hook: &mut H,
+    ) -> WakeSummary {
+        let mut summary = WakeSummary::empty();
+        let dirty = self.local.take_dirty();
+        for handle in dirty {
+            let Some(&obj_id) = self.handle_to_obj.get(&handle.to_u64()) else {
+                continue;
+            };
+            let Ok(sr) = self.local.poll_readiness(handle) else {
+                continue;
+            };
+            let new_ready = PollEvents::from_bits_truncate(sr.bits());
+            if let Some(entry) = self.entries.get_mut(&obj_id) {
+                entry.last_readiness = new_ready;
+                if let Some(sched) = sched.as_deref_mut() {
+                    if !new_ready.is_empty() {
+                        summary.extend(entry.wait_queue.notify_with_hook(sched, new_ready, hook));
+                    }
+                } else if !new_ready.is_empty() {
+                    hook.on_ready(entry.queue_id, new_ready);
+                }
+            }
+        }
+        summary
+    }
+
+    fn promote_local_to_ops(
+        &mut self,
+        obj_id: ObjectId,
+        protocol: i32,
+    ) -> Result<SocketHandleId, Errno> {
+        let old_handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
+        if !is_local_handle(old_handle) {
+            return Ok(old_handle);
+        }
+        if !self.local.is_promotable_inet(old_handle) {
+            return Err(Errno::EINVAL);
+        }
+        let Some((domain, sock_type, local_addr)) = self.local.remove_for_promotion(old_handle)
+        else {
+            return Err(Errno::EBADF);
+        };
+        let new_handle = match self.ops.socket(domain, sock_type, protocol) {
+            Ok(h) => h,
+            Err(err) => {
+                // Re-insert so the FD remains valid on failure.
+                if let Ok(rebuilt) = self.local.create_inet(sock_type) {
+                    if let Some(la) = local_addr {
+                        let _ = self.local.bind(rebuilt, la);
+                    }
+                    self.handle_to_obj.remove(&old_handle.to_u64());
+                    self.handle_to_obj.insert(rebuilt.to_u64(), obj_id);
+                    if let Some(entry) = self.entries.get_mut(&obj_id) {
+                        entry.handle = rebuilt;
+                    }
+                }
+                return Err(Errno::from(err));
+            }
+        };
+        if let Some(la) = local_addr {
+            if let Err(err) = self.ops.bind(new_handle, la) {
+                let _ = self.ops.close(new_handle);
+                return Err(Errno::from(err));
+            }
+        }
+        self.handle_to_obj.remove(&old_handle.to_u64());
+        self.handle_to_obj.insert(new_handle.to_u64(), obj_id);
+        if let Some(entry) = self.entries.get_mut(&obj_id) {
+            entry.handle = new_handle;
+        }
+        Ok(new_handle)
+    }
+
     fn insert_entry(&mut self, handle: SocketHandleId, sock_type: i32) -> Result<ObjectId, Errno> {
         let obj_id = self.id_alloc.next_id()?;
         let queue_id = self.queue_alloc.next_id()?;
         let last_readiness = self
-            .ops
-            .poll_readiness(handle)
+            .poll_readiness_any(handle)
             .map(|r| PollEvents::from_bits_truncate(r.bits()))
             .unwrap_or(PollEvents::EMPTY);
         let entry = SocketEntry {
@@ -679,14 +767,18 @@ impl<S: SocketOps> SocketTable<S> {
         if let Some(mut entry) = self.entries.remove(&obj_id) {
             self.handle_to_obj.remove(&entry.handle.to_u64());
             self.queue_to_obj.remove(&entry.queue_id);
-            if let Some(sched) = sched {
-                let _ = entry
-                    .wait_queue
-                    .notify_with_hook(sched, PollEvents::HUP, hook);
+            let mut sched_opt = sched;
+            if let Some(s) = sched_opt.as_deref_mut() {
+                let _ = entry.wait_queue.notify_with_hook(s, PollEvents::HUP, hook);
             } else {
                 hook.on_ready(entry.queue_id, PollEvents::HUP);
             }
-            let _ = self.ops.close(entry.handle);
+            if is_local_handle(entry.handle) {
+                let _ = self.local.close(entry.handle);
+                let _ = self.drain_local_dirty(sched_opt, hook);
+            } else {
+                let _ = self.ops.close(entry.handle);
+            }
         }
     }
 
@@ -789,7 +881,7 @@ impl<S: SocketOps> SocketTable<S> {
         let handles: Vec<(ObjectId, SocketHandleId)> =
             self.entries.iter().map(|(&id, e)| (id, e.handle)).collect();
         for (obj_id, handle) in handles {
-            let Ok(sr) = self.ops.poll_readiness(handle) else {
+            let Ok(sr) = self.poll_readiness_any(handle) else {
                 continue;
             };
             let new_ready = PollEvents::from_bits_truncate(sr.bits());
@@ -818,14 +910,26 @@ impl<S: SocketOps> SocketTable<S> {
         protocol: i32,
     ) -> Result<i32, Errno> {
         let (base_type, ofd_flags, fd_flags) = parse_socket_type_flags(raw_type)?;
-        let handle = self
-            .ops
-            .socket(domain, base_type, protocol)
-            .map_err(Errno::from)?;
+        let handle = if domain == AF_INET
+            && (base_type == SOCK_STREAM || base_type == SOCK_DGRAM)
+            && (protocol == 0
+                || (base_type == SOCK_STREAM && protocol == IPPROTO_TCP)
+                || (base_type == SOCK_DGRAM && protocol == IPPROTO_UDP))
+        {
+            self.local.create_inet(base_type).map_err(Errno::from)?
+        } else {
+            self.ops
+                .socket(domain, base_type, protocol)
+                .map_err(Errno::from)?
+        };
         let obj_id = match self.insert_entry(handle, base_type) {
             Ok(id) => id,
             Err(err) => {
-                let _ = self.ops.close(handle);
+                if is_local_handle(handle) {
+                    let _ = self.local.close(handle);
+                } else {
+                    let _ = self.ops.close(handle);
+                }
                 return Err(err);
             }
         };
@@ -840,10 +944,85 @@ impl<S: SocketOps> SocketTable<S> {
         }
     }
 
+    /// Implements Linux `socketpair(domain, type, protocol, sv)` for `AF_UNIX`.
+    pub fn sys_socketpair(
+        &mut self,
+        fds: &mut FDTable,
+        domain: i32,
+        raw_type: i32,
+        protocol: i32,
+    ) -> Result<(i32, i32), Errno> {
+        if domain != AF_UNIX {
+            return Err(Errno::EAFNOSUPPORT);
+        }
+        if protocol != 0 {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        let (base_type, ofd_flags, fd_flags) = parse_socket_type_flags(raw_type)?;
+        let (h0, h1) = self
+            .local
+            .create_unix_pair(base_type)
+            .map_err(Errno::from)?;
+        let obj0 = match self.insert_entry(h0, base_type) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.local.close(h0);
+                let _ = self.local.close(h1);
+                return Err(err);
+            }
+        };
+        let obj1 = match self.insert_entry(h1, base_type) {
+            Ok(id) => id,
+            Err(err) => {
+                let mut hook = NoopReadinessHook;
+                self.remove_and_close_entry(obj0, None, &mut hook);
+                let _ = self.local.close(h1);
+                return Err(err);
+            }
+        };
+        let fd0 = match fds.alloc(
+            OpenFileDesc::new(OfdKind::Socket(obj0), ofd_flags),
+            fd_flags,
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let mut hook = NoopReadinessHook;
+                self.remove_and_close_entry(obj0, None, &mut hook);
+                self.remove_and_close_entry(obj1, None, &mut hook);
+                return Err(err);
+            }
+        };
+        let fd1 = match fds.alloc(
+            OpenFileDesc::new(OfdKind::Socket(obj1), ofd_flags),
+            fd_flags,
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = fds.close(fd0);
+                let mut hook = NoopReadinessHook;
+                self.remove_and_close_entry(obj0, None, &mut hook);
+                self.remove_and_close_entry(obj1, None, &mut hook);
+                return Err(err);
+            }
+        };
+        let _ = self.local.take_dirty();
+        Ok((fd0, fd1))
+    }
+
     /// Implements Linux `bind(fd, addr)`.
     pub fn sys_bind(&mut self, fds: &FDTable, fd: i32, addr: SocketAddrV4) -> Result<(), Errno> {
-        let handle = self.handle_for_fd(fds, fd)?;
-        self.ops.bind(handle, addr).map_err(Errno::from)
+        let (obj_id, _) = self.lookup_fd(fds, fd)?;
+        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
+        if is_local_handle(handle) {
+            if is_loopback_or_unspec(addr) {
+                self.local.bind(handle, addr).map_err(Errno::from)
+            } else {
+                let net_h = self.promote_local_to_ops(obj_id, 0)?;
+                self.ops.bind(net_h, addr).map_err(Errno::from)
+            }
+        } else {
+            self.ops.bind(handle, addr).map_err(Errno::from)
+        }
     }
 
     /// Implements Linux `listen(fd, backlog)`.
@@ -854,7 +1033,11 @@ impl<S: SocketOps> SocketTable<S> {
         } else {
             (backlog as usize).min(MAX_LISTEN_BACKLOG_ARG)
         };
-        self.ops.listen(handle, capped).map_err(Errno::from)
+        if is_local_handle(handle) {
+            self.local.listen(handle, capped).map_err(Errno::from)
+        } else {
+            self.ops.listen(handle, capped).map_err(Errno::from)
+        }
     }
 
     /// Implements Linux `accept4(fd, flags)` returning `(new_fd, peer_addr)` or `Blocked`.
@@ -872,12 +1055,21 @@ impl<S: SocketOps> SocketTable<S> {
         }
         let nonblock = listen_flags.contains(OpenFlags::NONBLOCK);
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
-        match self.ops.accept(handle) {
+        let accept_res = if is_local_handle(handle) {
+            self.local.accept(handle)
+        } else {
+            self.ops.accept(handle)
+        };
+        match accept_res {
             Ok((child_handle, peer)) => {
                 let child_obj = match self.insert_entry(child_handle, SOCK_STREAM) {
                     Ok(id) => id,
                     Err(err) => {
-                        let _ = self.ops.close(child_handle);
+                        if is_local_handle(child_handle) {
+                            let _ = self.local.close(child_handle);
+                        } else {
+                            let _ = self.ops.close(child_handle);
+                        }
                         return Err(err);
                     }
                 };
@@ -931,7 +1123,17 @@ impl<S: SocketOps> SocketTable<S> {
         let (obj_id, flags) = self.lookup_fd(fds, fd)?;
         let nonblock = flags.contains(OpenFlags::NONBLOCK);
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
-        match self.ops.connect(handle, addr) {
+        let handle = if is_local_handle(handle) && !is_loopback_or_unspec(addr) {
+            self.promote_local_to_ops(obj_id, 0)?
+        } else {
+            handle
+        };
+        let res = if is_local_handle(handle) {
+            self.local.connect(handle, addr)
+        } else {
+            self.ops.connect(handle, addr)
+        };
+        match res {
             Ok(()) => {
                 if let Some(entry) = self.entries.get_mut(&obj_id) {
                     entry.connecting = false;
@@ -969,16 +1171,18 @@ impl<S: SocketOps> SocketTable<S> {
         let (obj_id, _) = self.lookup_fd(fds, fd)?;
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let ready = PollEvents::from_bits_truncate(
-            self.ops.poll_readiness(handle).map_err(Errno::from)?.bits(),
+            self.poll_readiness_any(handle).map_err(Errno::from)?.bits(),
         );
         if ready.intersects(PollEvents::OUT | PollEvents::ERR | PollEvents::HUP) {
             if let Some(entry) = self.entries.get_mut(&obj_id) {
                 entry.connecting = false;
             }
-            let so_err = self
-                .ops
-                .getsockopt(handle, SocketOption::Error)
-                .map_err(Errno::from)?;
+            let so_err = if is_local_handle(handle) {
+                self.local.getsockopt(handle, SocketOption::Error)
+            } else {
+                self.ops.getsockopt(handle, SocketOption::Error)
+            }
+            .map_err(Errno::from)?;
             if let SocketOptionValue::Int(code) = so_err {
                 if code != 0 {
                     return Err(errno_from_i32(code));
@@ -1018,7 +1222,17 @@ impl<S: SocketOps> SocketTable<S> {
             no_signal: (msg_flags & MSG_NOSIGNAL) != 0,
         };
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
-        match self.ops.sendto(handle, data, send_flags, dest) {
+        let handle = if is_local_handle(handle) && dest.is_some_and(|d| !is_loopback_or_unspec(d)) {
+            self.promote_local_to_ops(obj_id, 0)?
+        } else {
+            handle
+        };
+        let res = if is_local_handle(handle) {
+            self.local.sendto(handle, data, send_flags, dest)
+        } else {
+            self.ops.sendto(handle, data, send_flags, dest)
+        };
+        match res {
             Ok(n) => Ok(SocketOpOutcome::Ready(n)),
             Err(SocketError::WouldBlock) if !nonblock => {
                 if let Some(sched) = sched {
@@ -1060,7 +1274,12 @@ impl<S: SocketOps> SocketTable<S> {
             // even when the caller did not pass `MSG_TRUNC` as an input flag.
             trunc: is_dgram || caller_trunc,
         };
-        match self.ops.recvfrom(handle, buf, recv_flags) {
+        let res = if is_local_handle(handle) {
+            self.local.recvfrom(handle, buf, recv_flags)
+        } else {
+            self.ops.recvfrom(handle, buf, recv_flags)
+        };
+        match res {
             Ok((real_len, peer)) => {
                 let copy_len = real_len.min(buf.len());
                 let truncated = is_dgram && real_len > buf.len();
@@ -1129,10 +1348,13 @@ impl<S: SocketOps> SocketTable<S> {
         let (obj_id, _) = self.lookup_fd(fds, fd)?;
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let shut_how = ShutdownHow::from_linux(how).ok_or(Errno::EINVAL)?;
-        self.ops.shutdown(handle, shut_how).map_err(Errno::from)?;
+        if is_local_handle(handle) {
+            self.local.shutdown(handle, shut_how).map_err(Errno::from)?;
+        } else {
+            self.ops.shutdown(handle, shut_how).map_err(Errno::from)?;
+        }
         let mut wake_events = self
-            .ops
-            .poll_readiness(handle)
+            .poll_readiness_any(handle)
             .map(|r| PollEvents::from_bits_truncate(r.bits()))
             .unwrap_or(PollEvents::EMPTY);
         match shut_how {
@@ -1142,13 +1364,17 @@ impl<S: SocketOps> SocketTable<S> {
                 wake_events.insert(PollEvents::READABLE | PollEvents::WRITABLE | PollEvents::HUP);
             }
         }
+        let mut sched_opt = sched;
         if let Some(entry) = self.entries.get_mut(&obj_id) {
             entry.last_readiness = wake_events;
-            if let Some(sched) = sched {
-                let _ = entry.wait_queue.notify_with_hook(sched, wake_events, hook);
+            if let Some(s) = sched_opt.as_deref_mut() {
+                let _ = entry.wait_queue.notify_with_hook(s, wake_events, hook);
             } else {
                 hook.on_ready(entry.queue_id, wake_events);
             }
+        }
+        if is_local_handle(handle) {
+            let _ = self.drain_local_dirty(sched_opt, hook);
         }
         Ok(())
     }
@@ -1156,13 +1382,21 @@ impl<S: SocketOps> SocketTable<S> {
     /// Implements Linux `getsockname(fd)`.
     pub fn sys_getsockname(&self, fds: &FDTable, fd: i32) -> Result<SocketAddrV4, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
-        self.ops.getsockname(handle).map_err(Errno::from)
+        if is_local_handle(handle) {
+            self.local.getsockname(handle).map_err(Errno::from)
+        } else {
+            self.ops.getsockname(handle).map_err(Errno::from)
+        }
     }
 
     /// Implements Linux `getpeername(fd)`.
     pub fn sys_getpeername(&self, fds: &FDTable, fd: i32) -> Result<SocketAddrV4, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
-        self.ops.getpeername(handle).map_err(Errno::from)
+        if is_local_handle(handle) {
+            self.local.getpeername(handle).map_err(Errno::from)
+        } else {
+            self.ops.getpeername(handle).map_err(Errno::from)
+        }
     }
 
     /// Implements Linux `setsockopt(fd, level, optname, raw_val)`.
@@ -1177,7 +1411,11 @@ impl<S: SocketOps> SocketTable<S> {
         let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
-        self.ops.setsockopt(handle, opt, val).map_err(Errno::from)
+        if is_local_handle(handle) {
+            self.local.setsockopt(handle, opt, val).map_err(Errno::from)
+        } else {
+            self.ops.setsockopt(handle, opt, val).map_err(Errno::from)
+        }
     }
 
     /// Implements Linux `getsockopt(fd, level, optname)` returning encoded Linux option bytes.
@@ -1190,7 +1428,12 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<Vec<u8>, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
-        let val = self.ops.getsockopt(handle, opt).map_err(Errno::from)?;
+        let val = if is_local_handle(handle) {
+            self.local.getsockopt(handle, opt)
+        } else {
+            self.ops.getsockopt(handle, opt)
+        }
+        .map_err(Errno::from)?;
         Ok(encode_sockopt_value(val))
     }
 
@@ -1216,6 +1459,7 @@ impl<S: SocketPollOps> SocketTable<S> {
         sched: &mut Scheduler,
         hook: &mut H,
     ) -> PollOutcome {
+        let _ = self.drain_local_dirty(Some(sched), hook);
         let outcome = self.ops.poll(now_ns);
         if !outcome.readiness_changes.is_empty() {
             let _ = self.notify_readiness_changes(&outcome.readiness_changes, sched, hook);
@@ -1228,6 +1472,7 @@ impl<S: SocketPollOps> SocketTable<S> {
     /// Returns `true` if there are any open sockets or pending-close teardown sockets.
     pub fn has_active_sockets(&self) -> bool {
         !self.entries.is_empty()
+            || self.local.has_sockets()
             || self.ops.open_socket_count() > 0
             || self.ops.pending_close_count() > 0
     }
@@ -1254,7 +1499,7 @@ impl<S: SocketOps> EpollSource for SocketTable<S> {
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         let (id, _) = self.lookup_fd(fds, fd)?;
         let entry = self.entries.get(&id).ok_or(Errno::EBADF)?;
-        let sr = self.ops.poll_readiness(entry.handle).map_err(Errno::from)?;
+        let sr = self.poll_readiness_any(entry.handle).map_err(Errno::from)?;
         Ok(PollEvents::from_bits_truncate(sr.bits()))
     }
 

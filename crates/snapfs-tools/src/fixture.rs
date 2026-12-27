@@ -516,6 +516,58 @@ pub fn build_encrypted_fixture_image(
     Ok(summary)
 }
 
+/// Parses a human-friendly byte size such as `"64M"`, `"256MiB"`, `"16384K"`, or `"67108864"`.
+pub fn parse_size_bytes(raw: &str) -> Result<u64, ToolsError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(ToolsError::Cli("empty size string".to_string()));
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, suffix) = s.split_at(split);
+    if num_str.is_empty() {
+        return Err(ToolsError::Cli(format!("invalid size '{raw}'")));
+    }
+    let base = num_str
+        .parse::<u64>()
+        .map_err(|e| ToolsError::Cli(format!("invalid size '{raw}': {e}")))?;
+    let mult: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(ToolsError::Cli(format!("unknown size suffix in '{raw}'"))),
+    };
+    base.checked_mul(mult)
+        .ok_or_else(|| ToolsError::Cli(format!("size overflow in '{raw}'")))
+}
+
+/// Packs an existing host directory tree (regular files, subdirectories, and symlinks) into an
+/// encrypted `FS28` SnapFS root image using `IO07` [`VolumeCrypto<FixedKeyTestProvider>`].
+///
+/// The directory MUST contain an `/init` executable if booted directly by `cvm-hv`.
+pub fn build_encrypted_fixture_from_dir(
+    src_dir: &Path,
+    output_path: &Path,
+    options: &FixtureOptions,
+) -> Result<BuildImageSummary, ToolsError> {
+    if !options.force && output_path.exists() {
+        return Err(ToolsError::ImageAlreadyExists(output_path.to_path_buf()));
+    }
+    let tmp_img = unique_temp_sibling(output_path);
+    let mut tmp_img_guard = TempFileGuard::new(tmp_img.clone());
+
+    let mut build_opts = BuildImageOptions::new(options.size_bytes);
+    build_opts.log_blocks = options.log_blocks;
+    build_opts.force = false;
+    build_opts.try_lz4 = false;
+
+    let mut summary = build_image_from_dir(src_dir, &tmp_img, &build_opts)?;
+    encrypt_image_file(&tmp_img, &options.dek, options.volume_id)?;
+    commit_fixture_file(&tmp_img, output_path, options.force, &mut tmp_img_guard)?;
+    summary.image_path = output_path.to_path_buf();
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +854,88 @@ mod tests {
         let mut wrong_class = custom_init;
         wrong_class[4] = 1; // ELFCLASS32
         assert!(validate_custom_init_elf(&wrong_class).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_fixture_symlinks_readlink_eloop_and_size_parser() {
+        assert_eq!(parse_size_bytes("64M").unwrap(), 64 * 1024 * 1024);
+        assert_eq!(parse_size_bytes("256MiB").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_size_bytes("4096").unwrap(), 4096);
+        assert_eq!(parse_size_bytes("16K").unwrap(), 16 * 1024);
+        assert!(parse_size_bytes("").is_err());
+        assert!(parse_size_bytes("12Z").is_err());
+
+        let dir = create_unique_temp_dir("skyuos-lx31b-symlink-fixture").unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let root_src = dir.join("rootfs");
+        fs::create_dir_all(root_src.join("lib/x86_64-linux-gnu")).unwrap();
+        fs::create_dir_all(root_src.join("lib64")).unwrap();
+        fs::write(root_src.join("init"), b"INIT_BYTES").unwrap();
+        fs::write(
+            root_src.join("lib/x86_64-linux-gnu/libtest.so.1.0"),
+            b"LIB_DATA",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "libtest.so.1.0",
+            root_src.join("lib/x86_64-linux-gnu/libtest.so.1"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../lib/x86_64-linux-gnu/libtest.so.1",
+            root_src.join("lib64/libtest.so.1"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/lib/x86_64-linux-gnu/libtest.so.1.0",
+            root_src.join("abs_link"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("loop_b", root_src.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink("loop_a", root_src.join("loop_b")).unwrap();
+
+        let out_path = dir.join("rootfs.img");
+        let opts = FixtureOptions {
+            force: true,
+            ..FixtureOptions::default()
+        };
+        let summary = build_encrypted_fixture_from_dir(&root_src, &out_path, &opts).unwrap();
+        assert_eq!(summary.symlinks, 5);
+
+        let mut decrypted = fs::read(&out_path).unwrap();
+        decrypt_volume_inplace(&mut decrypted, &IT02_FIXTURE_DEK, IT02_FIXTURE_VOLUME_ID).unwrap();
+        let layout = PoolLayout::new(
+            IT02_DEFAULT_IMAGE_SIZE_BYTES / (BLOCK_SIZE as u64),
+            DEFAULT_LOG_BLOCKS,
+        )
+        .unwrap();
+        let mut fs = SnapFs::open(MemDev(decrypted), layout, None, 32, false)
+            .unwrap()
+            .expect("SnapFs mounts symlink fixture");
+
+        let root = fs.root();
+        // readlink on nofollow handle returns exact stored target.
+        let link_entry = fs
+            .lookup_path_at_nofollow(root, b"/lib64/libtest.so.1")
+            .unwrap();
+        assert_eq!(
+            fs.readlink(link_entry.handle).unwrap(),
+            b"../lib/x86_64-linux-gnu/libtest.so.1"
+        );
+        // Following chained relative + parent symlinks resolves to regular file.
+        let followed = fs.lookup_path_at(root, b"/lib64/libtest.so.1").unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.read(followed.handle, 0, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, b"LIB_DATA");
+        // Absolute symlink resolves from dataset root.
+        let abs_followed = fs.lookup_path_at(root, b"/abs_link").unwrap();
+        assert_eq!(fs.read(abs_followed.handle, 0, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, b"LIB_DATA");
+        // Symlink cycle returns TooManySymlinks (mapped to ELOOP).
+        assert_eq!(
+            fs.lookup_path_at(root, b"/loop_a"),
+            Err(snapfs_core::FsError::TooManySymlinks)
+        );
     }
 }

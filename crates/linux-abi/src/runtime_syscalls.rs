@@ -361,6 +361,8 @@ pub struct TaskRuntimeState {
     pub pending_sigmask_restore: Option<u64>,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
+    /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
+    pub exe_path: Option<Vec<u8>>,
 }
 
 impl Default for TaskRuntimeState {
@@ -383,6 +385,7 @@ impl TaskRuntimeState {
             fs_info,
             pending_sigmask_restore: None,
             user_cpu_ns: 0,
+            exe_path: None,
         }
     }
 
@@ -410,7 +413,19 @@ impl TaskRuntimeState {
 pub const fn classify_madvise(advice: i32) -> Result<bool, Errno> {
     match advice {
         MADV_DONTNEED => Ok(true),
-        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_FREE => Ok(false),
+        MADV_NORMAL
+        | MADV_RANDOM
+        | MADV_SEQUENTIAL
+        | MADV_WILLNEED
+        | MADV_FREE
+        | 10 // MADV_DONTFORK
+        | 11 // MADV_DOFORK
+        | 12 // MADV_MERGEABLE
+        | 13 // MADV_UNMERGEABLE
+        | 14 // MADV_HUGEPAGE
+        | 15 // MADV_NOHUGEPAGE
+        | 16 // MADV_DONTDUMP
+        | 17 => Ok(false), // MADV_DODUMP
         _ => Err(Errno::EINVAL),
     }
 }
@@ -449,6 +464,66 @@ pub fn normalize_posix_path(cwd_abs: &[u8], raw: &[u8]) -> Result<Vec<u8>, Errno
         }
         out.push(b'/');
         out.extend_from_slice(part);
+    }
+    Ok(out)
+}
+
+/// Converts a relative path evaluated from a pseudo-directory `cwd_path` (e.g. `/proc` or `/dev`)
+/// into an absolute SnapFS path rooted at `/` while preserving un-collapsed intermediate
+/// components (such as `nodir/..`) once traversal leaves the pseudo prefix.
+pub fn preserve_escape_snapfs_path(cwd_path: &[u8], raw: &[u8]) -> Result<Vec<u8>, Errno> {
+    if raw.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    if raw.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    if raw.len() > MAX_RUNTIME_PATH_LEN {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    if raw[0] == b'/' {
+        return Ok(raw.to_vec());
+    }
+    let trailing_slash = raw.len() > 1 && raw.ends_with(b"/");
+    let mut prefix: Vec<&[u8]> = cwd_path
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut tail: Vec<&[u8]> = Vec::new();
+    let mut escaped = false;
+    for comp in raw.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+        if !escaped {
+            match comp {
+                b"." => continue,
+                b".." => {
+                    prefix.pop();
+                    if prefix.is_empty() {
+                        escaped = true;
+                    }
+                    continue;
+                }
+                other => {
+                    escaped = true;
+                    tail.push(other);
+                }
+            }
+        } else {
+            tail.push(comp);
+        }
+    }
+    let mut out = Vec::new();
+    for part in prefix.into_iter().chain(tail) {
+        if out.len().saturating_add(1).saturating_add(part.len()) > MAX_RUNTIME_PATH_LEN {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        out.push(b'/');
+        out.extend_from_slice(part);
+    }
+    if out.is_empty() {
+        return Ok(vec![b'/']);
+    }
+    if trailing_slash && !out.ends_with(b"/") {
+        out.push(b'/');
     }
     Ok(out)
 }
@@ -726,7 +801,7 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
     flags: u32,
     mut ensure_writable: impl FnMut(&mut F, u64, usize) -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    let valid_flags = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
+    let valid_flags = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | crate::file_syscalls::AT_NO_AUTOMOUNT;
     if (flags & !valid_flags) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -771,7 +846,12 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(snap_path) => {
                 let base = resolve_base_dir(fs, fds, ctx, dirfd, &snap_path)?;
-                let entry = fs.lookup_path_at(base, &snap_path).map_err(Errno::from)?;
+                let entry = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                    fs.lookup_path_at_nofollow(base, &snap_path)
+                } else {
+                    fs.lookup_path_at(base, &snap_path)
+                }
+                .map_err(Errno::from)?;
                 let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
                 LinuxStat::from_file_attr(&attr)
             }
@@ -889,7 +969,12 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(snap_path) => {
                 let base = resolve_base_dir(fs, fds, ctx, dirfd, &snap_path)?;
-                let entry = fs.lookup_path_at(base, &snap_path).map_err(Errno::from)?;
+                let entry = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                    fs.lookup_path_at_nofollow(base, &snap_path)
+                } else {
+                    fs.lookup_path_at(base, &snap_path)
+                }
+                .map_err(Errno::from)?;
                 fs.getattr(entry.handle).map_err(Errno::from)?
             }
         }
@@ -908,8 +993,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
 }
 
 /// Implements `readlink` / `readlinkat` over `PseudoFs` (`/proc/self/exe`, `/proc/self/fd/<n>`)
-/// and `SnapFS` (returning `EINVAL` for non-symlinks, `ENOENT` if missing, `ENOSYS` if an
-/// `ObjectType::Symlink` dnode is encountered since `snapfs-core` lacks symlink payload read).
+/// and `SnapFS` (returning symlink target bytes, `EINVAL` for non-symlinks, `ENOENT` if missing).
 #[allow(clippy::too_many_arguments)]
 pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
     frame: &mut F,
@@ -948,10 +1032,24 @@ pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
         ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
         ResolvedPathKind::SnapFs(snap_path) => {
             let base = resolve_base_dir(fs, fds, ctx, dirfd, &snap_path)?;
-            let entry = fs.lookup_path_at(base, &snap_path).map_err(Errno::from)?;
+            let entry = fs
+                .lookup_path_at_nofollow(base, &snap_path)
+                .map_err(Errno::from)?;
             let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
             match attr.obj_type {
-                ObjectType::Symlink => Err(Errno::ENOSYS),
+                ObjectType::Symlink => {
+                    let target = fs.readlink(entry.handle).map_err(Errno::from)?;
+                    let take = target.len().min(buf_len);
+                    validate_user_range(buf_va, take)?;
+                    if take > 0 {
+                        ensure_writable(frame, buf_va, take)?;
+                        frame
+                            .user_space_mut()
+                            .copy_to_user(asid, buf_va, &target[..take])
+                            .map_err(Errno::from)?;
+                    }
+                    Ok(take as u64)
+                }
                 _ => Err(Errno::EINVAL),
             }
         }

@@ -170,22 +170,32 @@ impl PageSlot {
 /// and per-page CoW flag `cow`.
 ///
 /// - When `vma_prot == ProtFlags::NONE`, returns `ProtFlags::NONE` (PTE remains unmapped).
-/// - When `cow == false`, returns `vma_prot`.
 /// - When `cow == true`, strips `ProtFlags::WRITE`; if `vma_prot` was write-only (stripping
 ///   `WRITE` yields `NONE`), returns `ProtFlags::READ` so the leaf PTE stays present and traps
 ///   writes for CoW (every present x86-64 leaf is hardware-readable).
+/// - Enforces strict hardware W^X (`HV08`): when `cow == false` and both `WRITE` and `EXEC` are
+///   set (e.g. V8 JIT pages), defaults the leaf PTE to `RW` (NX). Instruction fetches fault and
+///   flip the leaf to `RX` (and subsequent writes flip back to `RW`) in `page_fault.rs`.
 pub(crate) const fn effective_pte_prot(vma_prot: ProtFlags, cow: bool) -> ProtFlags {
-    if vma_prot.bits() == ProtFlags::NONE.bits() || !cow {
+    let raw = vma_prot.bits();
+    if raw == ProtFlags::NONE.bits() {
         return vma_prot;
     }
-    let stripped = vma_prot.bits() & !ProtFlags::WRITE.bits();
-    if stripped == 0 {
-        ProtFlags::READ
-    } else {
-        match ProtFlags::from_bits(stripped) {
-            Some(p) => p,
-            None => ProtFlags::READ,
+    let adjusted = if cow {
+        let stripped = raw & !ProtFlags::WRITE.bits();
+        if stripped == 0 {
+            ProtFlags::READ.bits()
+        } else {
+            stripped
         }
+    } else if (raw & ProtFlags::WRITE.bits()) != 0 && (raw & ProtFlags::EXEC.bits()) != 0 {
+        raw & !ProtFlags::EXEC.bits()
+    } else {
+        raw
+    };
+    match ProtFlags::from_bits(adjusted) {
+        Some(p) => p,
+        None => ProtFlags::READ,
     }
 }
 
@@ -777,11 +787,10 @@ impl VmMapSet {
         }
         let page_count = usize::try_from(aligned_len / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
 
-        // Validate flag bits: only MAP_PRIVATE | MAP_ANONYMOUS is supported in LX03/LX04.
-        if !flags.contains(MmapFlags::PRIVATE)
-            || !flags.contains(MmapFlags::ANONYMOUS)
-            || flags.contains(MmapFlags::SHARED)
-        {
+        // Validate flag bits: anonymous MAP_PRIVATE or MAP_SHARED.
+        let is_shared = flags.contains(MmapFlags::SHARED);
+        let is_private = flags.contains(MmapFlags::PRIVATE);
+        if is_shared == is_private || !flags.contains(MmapFlags::ANONYMOUS) {
             return Err(Errno::EINVAL);
         }
         // Validate protection bits defensively via `ProtFlags::from_bits`.
@@ -806,7 +815,11 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
-        let stored_flags = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS;
+        let stored_flags = if is_shared {
+            MmapFlags::SHARED | MmapFlags::ANONYMOUS
+        } else {
+            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS
+        };
         let new_slots = if prot == ProtFlags::NONE {
             // Lazy PROT_NONE reservation: zero physical frames, zero PT frames, zero slot-array heap.
             if is_fixed {
@@ -1515,10 +1528,12 @@ impl VmMapSet {
         let mut child_mappings: BTreeMap<u64, VmMapping> = BTreeMap::new();
 
         for (&start, vma) in &self.mappings {
-            if vma.flags.contains(MmapFlags::SHARED) {
-                return Err(Errno::EINVAL);
-            }
-            if vma.is_sparse() {
+            let is_shared = vma.flags.contains(MmapFlags::SHARED);
+            let has_present = vma
+                .pages
+                .iter()
+                .any(|s| matches!(s, PageSlot::Present { .. }));
+            if vma.is_sparse() || !has_present {
                 child_mappings.insert(
                     start,
                     VmMapping {
@@ -1526,7 +1541,7 @@ impl VmMapSet {
                         end: vma.end,
                         prot: vma.prot,
                         flags: vma.flags,
-                        file_backing: None,
+                        file_backing: vma.file_backing,
                         pages: Vec::new(),
                     },
                 );
@@ -1537,7 +1552,7 @@ impl VmMapSet {
                 .try_reserve_exact(vma.pages.len())
                 .map_err(|_| Errno::ENOMEM)?;
 
-            let shared_eff = effective_pte_prot(vma.prot, true);
+            let shared_eff = effective_pte_prot(vma.prot, !is_shared);
             for (i, &slot) in vma.pages.iter().enumerate() {
                 match slot {
                     PageSlot::DemandZero => child_pages.push(PageSlot::DemandZero),
@@ -1555,7 +1570,7 @@ impl VmMapSet {
                         if vma.is_mapped() {
                             let va = vma.start + (i as u64) * PAGE_SIZE;
                             let old_eff = effective_pte_prot(vma.prot, cow);
-                            if old_eff != shared_eff {
+                            if !is_shared && old_eff != shared_eff {
                                 src_ops.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
                                 src_rollback.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
                                 src_ops.push(MmuOp::protect(va, gpa, shared_eff));
@@ -1565,7 +1580,10 @@ impl VmMapSet {
                             dst_ops.push(MmuOp::map(va, gpa, shared_eff));
                         }
 
-                        child_pages.push(PageSlot::Present { frame, cow: true });
+                        child_pages.push(PageSlot::Present {
+                            frame,
+                            cow: !is_shared,
+                        });
                     }
                 }
             }
@@ -1613,6 +1631,9 @@ impl VmMapSet {
             }
         }
         for vma in self.mappings.values_mut() {
+            if vma.flags.contains(MmapFlags::SHARED) {
+                continue;
+            }
             for slot in &mut vma.pages {
                 if let PageSlot::Present { cow, .. } = slot {
                     *cow = true;
@@ -2546,6 +2567,17 @@ mod tests {
             vmas.mmap(vm, &mut alloc, ASID, 0, USER_VA_LIMIT, RW, ANON_PRIV),
             Err(Errno::ENOMEM)
         );
+        assert!(vmas
+            .mmap(
+                vm,
+                &mut alloc,
+                ASID,
+                0,
+                PAGE_SIZE,
+                RW,
+                MmapFlags::SHARED | MmapFlags::ANONYMOUS
+            )
+            .is_ok());
         assert_eq!(
             vmas.mmap(
                 vm,
@@ -2554,7 +2586,7 @@ mod tests {
                 0,
                 PAGE_SIZE,
                 RW,
-                MmapFlags::SHARED | MmapFlags::ANONYMOUS
+                MmapFlags::SHARED | MmapFlags::PRIVATE | MmapFlags::ANONYMOUS
             ),
             Err(Errno::EINVAL)
         );

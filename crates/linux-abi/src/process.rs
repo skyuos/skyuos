@@ -296,7 +296,10 @@ impl CloneArgs {
         if (self.flags & !CLONE_SUPPORTED_FLAGS) != 0 {
             return Err(Errno::EINVAL);
         }
-        if self.pidfd != 0 || self.set_tid != 0 || self.set_tid_size != 0 || self.cgroup != 0 {
+        // Per Linux clone3(2), `pidfd` is ignored unless `CLONE_PIDFD` is set
+        // (which is already rejected above by `CLONE_SUPPORTED_FLAGS`). glibc 2.39
+        // populates `pidfd` with the thread's `tid` address even without `CLONE_PIDFD`.
+        if self.set_tid != 0 || self.set_tid_size != 0 || self.cgroup != 0 {
             return Err(Errno::EINVAL);
         }
         if self.exit_signal > MAX_SIGNAL as u64 {

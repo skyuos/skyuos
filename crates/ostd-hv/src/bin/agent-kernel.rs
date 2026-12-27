@@ -30,8 +30,7 @@ mod kernel_entry {
     const _: &str = include_str!("../../agent-kernel.ld");
 
     #[global_allocator]
-    static AGENT_HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> =
-        BumpFreeListAllocator::new();
+    static AGENT_HEAP: BumpFreeListAllocator<{ 8 * 1024 * 1024 }> = BumpFreeListAllocator::new();
 
     /// Recorded `[STATIC_DMA_ARENA]` base address for best-effort panic diagnostics.
     static DMA_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -129,6 +128,288 @@ mod kernel_entry {
         Some(stack)
     }
 
+    extern crate alloc;
+    use alloc::collections::BTreeMap;
+    use frame_api::{EventMask, FrameError, VmSpaceOps};
+    use hv_abi::SnapAck;
+    use hv_abi::{
+        MmuOp, MmuOpKind, MmuProgress, ProtFlags, UserExitInfo, UserRegs, PAGE_SIZE, USER_VA_LIMIT,
+    };
+
+    struct FullShadowUserSpace<S: VmSpaceOps> {
+        inner: S,
+        shadow: BTreeMap<(u16, u64), (u64, ProtFlags)>,
+    }
+
+    impl<S: VmSpaceOps> FullShadowUserSpace<S> {
+        fn new(inner: S) -> Self {
+            Self {
+                inner,
+                shadow: BTreeMap::new(),
+            }
+        }
+
+        fn apply_op(&mut self, asid: u16, op: MmuOp) {
+            let page_va = op.vaddr & !(PAGE_SIZE - 1);
+            let Ok((kind, prot)) = hv_abi::decode_mmu_op_flags(op.flags) else {
+                return;
+            };
+            match kind {
+                MmuOpKind::Map | MmuOpKind::Protect => {
+                    self.shadow.insert((asid, page_va), (op.gpa, prot));
+                }
+                MmuOpKind::Unmap => {
+                    self.shadow.remove(&(asid, page_va));
+                }
+            }
+        }
+
+        fn remove_range(&mut self, asid: u16, start: u64, end: u64) {
+            let mut cur = start & !(PAGE_SIZE - 1);
+            while cur < end {
+                self.shadow.remove(&(asid, cur));
+                match cur.checked_add(PAGE_SIZE) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+        }
+
+        fn protect_range(&mut self, asid: u16, start: u64, end: u64, prot: ProtFlags) {
+            let mut cur = start & !(PAGE_SIZE - 1);
+            while cur < end {
+                if let Some(entry) = self.shadow.get_mut(&(asid, cur)) {
+                    entry.1 = prot;
+                }
+                match cur.checked_add(PAGE_SIZE) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+        }
+
+        fn validate_range(
+            &self,
+            asid: u16,
+            va: u64,
+            len: usize,
+            write: bool,
+        ) -> Result<(), FrameError> {
+            if len == 0 {
+                return Ok(());
+            }
+            let end = va.checked_add(len as u64).ok_or(FrameError::Fault)?;
+            if end > USER_VA_LIMIT {
+                return Err(FrameError::Fault);
+            }
+            let req = if write {
+                ProtFlags::WRITE
+            } else {
+                ProtFlags::READ
+            };
+            let mut cur = va;
+            while cur < end {
+                let page_va = cur & !(PAGE_SIZE - 1);
+                let &(_, prot) = self.shadow.get(&(asid, page_va)).ok_or(FrameError::Fault)?;
+                if !prot.contains(req) {
+                    return Err(FrameError::Fault);
+                }
+                let page_off = cur - page_va;
+                let chunk = (PAGE_SIZE - page_off).min(end - cur);
+                cur = cur.checked_add(chunk).ok_or(FrameError::Fault)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<S: VmSpaceOps> VmSpaceOps for FullShadowUserSpace<S> {
+        fn untyped_ram_range(&self) -> (u64, u64) {
+            self.inner.untyped_ram_range()
+        }
+
+        fn map_untyped(
+            &mut self,
+            asid: u16,
+            vaddr: u64,
+            gpa: u64,
+            prot: ProtFlags,
+        ) -> Result<MmuProgress, FrameError> {
+            let p = self.inner.map_untyped(asid, vaddr, gpa, prot)?;
+            if p.done > 0 {
+                self.shadow
+                    .insert((asid, vaddr & !(PAGE_SIZE - 1)), (gpa, prot));
+            }
+            Ok(p)
+        }
+
+        fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+            let p = self.inner.map_batch(asid, ops)?;
+            let count = (p.done as usize).min(ops.len());
+            for &op in &ops[..count] {
+                self.apply_op(asid, op);
+            }
+            Ok(p)
+        }
+
+        fn unmap(&mut self, asid: u16, vaddr: u64, len: u64) -> Result<MmuProgress, FrameError> {
+            let p = self.inner.unmap(asid, vaddr, len)?;
+            let end = if p.resume_vaddr > vaddr {
+                p.resume_vaddr
+            } else if p.done > 0 {
+                vaddr.saturating_add(len)
+            } else {
+                vaddr
+            };
+            self.remove_range(asid, vaddr, end);
+            Ok(p)
+        }
+
+        fn run_user(&mut self, asid: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+            self.inner.run_user(asid, regs)
+        }
+
+        fn copy_from_user(
+            &self,
+            asid: u16,
+            user_vaddr: u64,
+            dst: &mut [u8],
+        ) -> Result<(), FrameError> {
+            if let Ok(()) = self.inner.copy_from_user(asid, user_vaddr, dst) {
+                return Ok(());
+            }
+            self.validate_range(asid, user_vaddr, dst.len(), false)?;
+            let end = user_vaddr + dst.len() as u64;
+            let mut cur = user_vaddr;
+            let mut pos = 0usize;
+            while cur < end {
+                let page_va = cur & !(PAGE_SIZE - 1);
+                let &(page_gpa, _) = self.shadow.get(&(asid, page_va)).ok_or(FrameError::Fault)?;
+                let page_off = (cur - page_va) as usize;
+                let chunk = ((PAGE_SIZE as usize) - page_off).min((end - cur) as usize);
+                self.inner
+                    .read_untyped(page_gpa + page_off as u64, &mut dst[pos..pos + chunk])?;
+                cur += chunk as u64;
+                pos += chunk;
+            }
+            Ok(())
+        }
+
+        fn copy_to_user(
+            &mut self,
+            asid: u16,
+            user_vaddr: u64,
+            src: &[u8],
+        ) -> Result<(), FrameError> {
+            if let Ok(()) = self.inner.copy_to_user(asid, user_vaddr, src) {
+                return Ok(());
+            }
+            self.validate_range(asid, user_vaddr, src.len(), true)?;
+            let end = user_vaddr + src.len() as u64;
+            let mut cur = user_vaddr;
+            let mut pos = 0usize;
+            while cur < end {
+                let page_va = cur & !(PAGE_SIZE - 1);
+                let &(page_gpa, _) = self.shadow.get(&(asid, page_va)).ok_or(FrameError::Fault)?;
+                let page_off = (cur - page_va) as usize;
+                let chunk = ((PAGE_SIZE as usize) - page_off).min((end - cur) as usize);
+                self.inner
+                    .write_untyped(page_gpa + page_off as u64, &src[pos..pos + chunk])?;
+                cur += chunk as u64;
+                pos += chunk;
+            }
+            Ok(())
+        }
+
+        fn protect(
+            &mut self,
+            asid: u16,
+            vaddr: u64,
+            len: u64,
+            prot: ProtFlags,
+        ) -> Result<MmuProgress, FrameError> {
+            let p = self.inner.protect(asid, vaddr, len, prot)?;
+            let end = if p.resume_vaddr > vaddr {
+                p.resume_vaddr
+            } else if p.done > 0 {
+                vaddr.saturating_add(len)
+            } else {
+                vaddr
+            };
+            self.protect_range(asid, vaddr, end, prot);
+            Ok(p)
+        }
+
+        fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+            self.inner.read_untyped(gpa, dst)
+        }
+
+        fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+            self.inner.write_untyped(gpa, src)
+        }
+
+        fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+            self.inner.zero_untyped_page(gpa)
+        }
+
+        fn copy_untyped_page(&mut self, src_gpa: u64, dst_gpa: u64) -> Result<(), FrameError> {
+            self.inner.copy_untyped_page(src_gpa, dst_gpa)
+        }
+    }
+
+    struct FullShadowFrame {
+        boot_info: BootInfo,
+        us: FullShadowUserSpace<ostd_hv::OstdUserSpace<'static>>,
+        dma: ostd_hv::OstdUserDmaRegion,
+        vcpu_state: ostd_hv::VcpuStateView<'static>,
+    }
+
+    impl VerifiedFrame for FullShadowFrame {
+        type UserSpace = FullShadowUserSpace<ostd_hv::OstdUserSpace<'static>>;
+        type DmaRegion = ostd_hv::OstdUserDmaRegion;
+
+        fn boot_info(&self) -> &BootInfo {
+            &self.boot_info
+        }
+        fn user_space(&self) -> &Self::UserSpace {
+            &self.us
+        }
+        fn user_space_mut(&mut self) -> &mut Self::UserSpace {
+            &mut self.us
+        }
+        fn dma_region(&self) -> &Self::DmaRegion {
+            &self.dma
+        }
+        fn dma_region_mut(&mut self) -> &mut Self::DmaRegion {
+            &mut self.dma
+        }
+        fn take_pending_events(&mut self) -> EventMask {
+            self.vcpu_state.take_pending_events()
+        }
+        fn set_events_masked(&mut self, masked: bool) {
+            self.vcpu_state.set_evt_masked(masked);
+        }
+        fn dma_notify(&mut self, dev_queue_mask: u32) {
+            let _ = ostd_hv::hv_dma_notify(dev_queue_mask);
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            let _ = ostd_hv::hv_set_timer(deadline_ns);
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.vcpu_state.monotonic_ns()
+        }
+        fn wall_clock_ns(&self) -> u64 {
+            self.vcpu_state.wall_clock_ns()
+        }
+        fn halt_until_event(&mut self) {
+            let _ = ostd_hv::halt_until_event(&self.vcpu_state);
+        }
+        fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
+            ostd_hv::ack_snapshot_commit(&self.dma, ack)
+                .map(|_| ())
+                .map_err(FrameError::from)
+        }
+    }
+
     fn agent_kernel_main(frame: OstdFrame) -> ! {
         let dma_base = frame.boot_info().dma_arena_base as usize;
         DMA_BASE.store(dma_base, Ordering::Release);
@@ -152,9 +433,16 @@ mod kernel_entry {
                     user_frame.monotonic_ns(),
                     &mut entropy,
                 );
+                let (boot_info, user_space, dma_region, vcpu_state) = user_frame.into_parts();
+                let wrapped = FullShadowFrame {
+                    boot_info,
+                    us: FullShadowUserSpace::new(user_space),
+                    dma: dma_region,
+                    vcpu_state,
+                };
                 let cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
                 if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
-                    user_frame, blk, cfg, entropy, net_stack,
+                    wrapped, blk, cfg, entropy, net_stack,
                 ) {
                     write_diag(b"agent-kernel: fatal boot or run error\n", Some(127));
                 }

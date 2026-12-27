@@ -205,6 +205,7 @@ impl From<FsError> for Errno {
             FsError::DirectoryNotEmpty => Self::ENOTEMPTY,
             FsError::InvalidArgument => Self::EINVAL,
             FsError::NameTooLong => Self::ENAMETOOLONG,
+            FsError::TooManySymlinks => Self::ELOOP,
             FsError::NoSpace => Self::ENOSPC,
             FsError::VolumeFailed
             | FsError::Io(_)

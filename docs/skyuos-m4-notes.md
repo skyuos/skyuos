@@ -437,3 +437,28 @@ _Pending._
 - Honest note on `StaleTxg`: Fable's `intent_log_replay.rs:324` `StaleTxg` defence-in-depth mutant is not directly targeted here (covered by `snapfs-core` unit tests); all 8 other review mutants (TXG Barrier #1 drop, Barrier #1/#2 flush errors, uberblock write error, `zero_free_ring` write/flush errors, flush-group late-flush piggyback, and harvester flush deferral) are directly exercised.
 
 
+
+## LX31b-runtime-python-node
+
+Runs unmodified Ubuntu x86-64 glibc `/usr/bin/python3.12` (7.7 MiB) and `/opt/nvm/current/bin/node` (Node.js 22, 124.9 MiB) on bare-metal SkyuOS in QEMU TCG over encrypted `FS28` SnapFS root images via `./scripts/run-qemu-lx31b.sh --release`.
+
+### Phase 1 Prerequisites & `LX31a` Follow-ups
+- **`snapfs-core` symlinks:** Added `FsError::TooManySymlinks` (`ELOOP`), `FsOps::readlink`, `SnapFs::readlink`, `FsOps::lookup_path_at_nofollow`, and shared bounded `lookup_path_at_mode` (`MAX_SYMLINK_DEPTH = 40`). Wired real SnapFS `readlink` into `sys_readlinkat` and `AT_SYMLINK_NOFOLLOW` into `statx`, `newfstatat`, and `faccessat`.
+- **`LX31a` `#157` follow-ups:** Accepted `AT_NO_AUTOMOUNT` (`0x800`) in `statx` and `newfstatat`; added `preserve_escape_snapfs_path` fixing `rename("../dev/shm/x", "../dev/shm/y")` from `/dev` and `statx("../w7/nodir/../f")` from `/proc`; wired `walk_robust_list_on_exit_with_cow` in `handle_task_exit`; added bare `SYS_MKDIR("/dev")` `EEXIST` regression test.
+- **In-kernel local sockets (`crates/linux-abi/src/local_socket.rs`):** `#![no_std]`, `#![forbid(unsafe_code)]` `AF_UNIX` `socketpair` (`SOCK_STREAM`/`SOCK_DGRAM`) and `127.0.0.1` loopback TCP/UDP integrated into `SocketTable` with immediate `wait_queue`/`epoll` wakeups, lazy promotion to external `net-core` NIC for non-loopback addresses, and `NoNicSocketOps` fallback when no `virtio-net` device is present. Wired `SYS_SOCKETPAIR` (`53`).
+- **Timers:** Wired `SYS_CLOCK_NANOSLEEP` (`230`) supporting `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `TIMER_ABSTIME`, and `PendingSyscall::Sleep` remaining-time writeback on `EINTR` (shared with `SYS_NANOSLEEP`).
+- **Shared mappings:** Enabled read-only file-backed `MAP_SHARED` (writable file `MAP_SHARED` returns `ENOSYS`) and `MAP_SHARED | MAP_ANONYMOUS` shared writable across `fork`.
+- **Fixture & large-guest harness:** Added `parse_size_bytes`, `build_encrypted_fixture_from_dir`, and `--size`/`--log-blocks`/`--root-dir` flags to `it02-fixture`. Added zero-new-dep `lx31b-large-guest` feature to `cvm-hv` (`224 MiB` agent untyped RAM, `32 MiB` PT pool with `2048` P0 + `6144` agent quota, `MAX_TOTAL_STEPS = 2_000_000`, and 64 per-`(asid, regs_gpa)` 64-byte-aligned 4 KiB XSAVE slots).
+
+### Real-World Bugs Caught & Fixed During Phase 2 QEMU Bring-up
+- **`ostd-hv` 256-page shadow cap:** `OstdUserSpace::shadow` is Verus-pinned to `USER_SHADOW_MAP_CAPACITY = 256` pages (1 MiB). Added `OstdUserFrame::into_parts` and wrapped `OstdUserSpace` with a heap-backed `BTreeMap` `FullShadowFrame` inside `crates/ostd-hv/src/bin/agent-kernel.rs` (8 MiB binary heap; `ostd-hv/src/userspace.rs` and `DEFAULT_AGENT_HEAP_SIZE = 4 MiB` untouched).
+- **Faulting user pointers:** Fixed `ensure_user_writable_any` to handle already-present `file_backing` pages (`cow: false` no-op, `cow: true` passes `0x07`), and added `ensure_user_readable_any` / `copy_cstr_from_user_faulting` for `SYS_WRITE` and `SYS_OPENAT` on unfaulted `.rodata`.
+- **`glibc 2.39` `clone3` & stdio `fstat`:** Ignored `clone_args.pidfd` when `CLONE_PIDFD` is not set (per Linux `clone3(2)` ABI); added `SYS_FSTAT` support for stdio (`Stdin`/`Stdout`/`Stderr`) and `Pipe` FDs.
+- **V8 JIT strict hardware W^X:** `effective_pte_prot` defaults `RWX` VMAs to `RW` (NX), and `resolve_page_fault` transparently toggles `RW <-> RX` on instruction-fetch / write faults while preserving `cvm-hv`'s `HV08` hardware W^X invariant. Accepted harmless V8 `madvise` hints `10..=17`.
+- **Sparse `DemandZero` fork:** `share_cow_into` keeps pure-`DemandZero` VMAs sparse instead of allocating empty `PageSlot` arrays for V8's 512 MiB cages.
+- **Per-task `/proc/self/exe`:** Recorded normalized `exe_path` in `TaskRuntimeState` on `SYS_EXECVE` and served it in `SYS_READLINK`/`SYS_READLINKAT` so `process.execPath` resolves to `/opt/nvm/current/bin/node`.
+- **Child-exit wakeups:** `AgentKernel::handle_exit_outcome` now flushes queued `epoll` wakeups and delivers `SIGCHLD` (`SigInfo::for_child`) to `parent_tgid`, waking deliverable blocked parent threads (unblocking `libuv` `child_process.spawnSync`).
+
+### QEMU Smoke Results (`./scripts/run-qemu-lx31b.sh --release`, TCG, `-m 512M`)
+- **Python 3.12 (`64M` encrypted FS28 image, 568 files, 49 dirs, 6 symlinks):** `5/5 TPASS` (`files_and_symlinks`, `fork_waitpid`, `threading_lock`, `timers_sleep`, `sockets_unix_and_loopback`), exit `42` (QEMU `33`).
+- **Node.js 22 (`256M` encrypted FS28 image):** `5/5 TPASS` (`files_fs`, `child_process`, `worker_threads`, `timers_settimeout`, `net_loopback_tcp`), exit `42` (QEMU `33`).

@@ -767,12 +767,14 @@ pub fn mmap_file<S: VmSpaceOps>(
     }
     let prot = ProtFlags::from_bits(args.prot.bits()).ok_or(Errno::EINVAL)?;
 
-    // Scope is strictly MAP_PRIVATE file mappings; reject MAP_SHARED and MAP_ANONYMOUS.
-    if args.flags.contains(MmapFlags::SHARED)
-        || !args.flags.contains(MmapFlags::PRIVATE)
-        || args.flags.contains(MmapFlags::ANONYMOUS)
-    {
+    // Scope: MAP_PRIVATE file mappings, plus read-only MAP_SHARED (used by ld.so / gconv caches).
+    let is_shared = args.flags.contains(MmapFlags::SHARED);
+    let is_private = args.flags.contains(MmapFlags::PRIVATE);
+    if is_shared == is_private || args.flags.contains(MmapFlags::ANONYMOUS) {
         return Err(Errno::EINVAL);
+    }
+    if is_shared && prot.contains(ProtFlags::WRITE) {
+        return Err(Errno::ENOSYS);
     }
 
     if !args.offset.is_multiple_of(PAGE_SIZE) || args.offset > i64::MAX as u64 {
@@ -2322,7 +2324,26 @@ mod tests {
             ),
             Err(Errno::EINVAL)
         );
-        // MAP_SHARED -> EINVAL.
+        // Read-only file-backed MAP_SHARED succeeds (used by ld.so / gconv cache).
+        let shared_ro_va = mmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &env.fds,
+            ASID_A,
+            &MmapArgs {
+                addr: base,
+                len: PAGE_SIZE,
+                prot: ProtFlags::READ,
+                flags: MmapFlags::SHARED,
+                fd: fd_ro,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, shared_ro_va, PAGE_SIZE)
+            .unwrap();
+        // Writable file-backed MAP_SHARED -> ENOSYS.
         assert_eq!(
             mmap_file(
                 &mut env.vm,
@@ -2331,15 +2352,16 @@ mod tests {
                 &env.fds,
                 ASID_A,
                 &MmapArgs {
-                    addr: base,
+                    addr: base + PAGE_SIZE,
                     len: PAGE_SIZE,
-                    prot: ProtFlags::READ,
+                    prot: ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits())
+                        .unwrap(),
                     flags: MmapFlags::SHARED,
                     fd: fd_ro,
                     offset: 0,
                 },
             ),
-            Err(Errno::EINVAL)
+            Err(Errno::ENOSYS)
         );
         // Overflowing positive offset + len past i64::MAX -> EOVERFLOW.
         assert_eq!(

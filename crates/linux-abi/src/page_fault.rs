@@ -166,7 +166,15 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
             }
             vmas.ensure_dense_slot(page_va)?;
             let new_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
-            let pte_prot = effective_pte_prot(vma_prot, false);
+            let pte_prot = if ec.is_instr_fetch()
+                && vma_prot.contains(ProtFlags::WRITE)
+                && vma_prot.contains(ProtFlags::EXEC)
+            {
+                ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::WRITE.bits())
+                    .unwrap_or(ProtFlags::EXEC)
+            } else {
+                effective_pte_prot(vma_prot, false)
+            };
             if let Err(err) = check_single_mmu_progress(space.map_untyped(
                 asid,
                 page_va,
@@ -253,7 +261,24 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
                 new_frame,
             })
         }
-        PageSlot::Present { cow: false, .. } => {
+        PageSlot::Present { frame, cow: false } => {
+            if ec.is_present()
+                && vma_prot.contains(ProtFlags::WRITE)
+                && vma_prot.contains(ProtFlags::EXEC)
+            {
+                let target_prot = if ec.is_instr_fetch() {
+                    ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::WRITE.bits())
+                        .unwrap_or(ProtFlags::EXEC)
+                } else if ec.is_write() {
+                    ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::EXEC.bits())
+                        .unwrap_or(ProtFlags::WRITE)
+                } else {
+                    return Err(Errno::EACCES);
+                };
+                check_single_mmu_progress(space.protect(asid, page_va, frame.gpa(), target_prot))
+                    .map_err(Errno::from)?;
+                return Ok(PageFaultOutcome::CowUpgraded { page_va, frame });
+            }
             if ec.is_present() {
                 Err(Errno::EACCES)
             } else {

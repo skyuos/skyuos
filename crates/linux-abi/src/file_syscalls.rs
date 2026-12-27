@@ -109,8 +109,11 @@ const NSEC_PER_SEC: u64 = 1_000_000_000;
 const ROOT_DEV_MAJOR: u32 = 0;
 const ROOT_DEV_MINOR: u32 = 1;
 
+/// Linux `AT_NO_AUTOMOUNT` flag (`0x800`, accepted as a no-op since SnapFS has no automounts).
+pub const AT_NO_AUTOMOUNT: u32 = 0x800;
+
 /// Supported `statx` flags.
-const STATX_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
+const STATX_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 
 /// Validates Linux `statx` flags against [`STATX_VALID_FLAGS`].
 pub(crate) const fn validate_statx_flags(flags: u32) -> Result<(), Errno> {
@@ -1646,7 +1649,13 @@ pub fn sys_statx<F: VerifiedFrame, S: FsOps>(
         }
     } else {
         let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
-        fs.lookup_path_at(base, &path).map_err(Errno::from)?.handle
+        if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+            fs.lookup_path_at_nofollow(base, &path)
+        } else {
+            fs.lookup_path_at(base, &path)
+        }
+        .map_err(Errno::from)?
+        .handle
     };
 
     let attr = fs.getattr(handle).map_err(Errno::from)?;
@@ -3481,6 +3490,10 @@ mod tests {
             name: &[u8],
         ) -> Result<snapfs_core::DirEntry, FsError> {
             self.0.borrow_mut().lookup_at(parent, name)
+        }
+
+        fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
+            self.0.borrow_mut().readlink(handle)
         }
 
         fn getattr(&mut self, handle: ObjHandle) -> Result<FileAttr, FsError> {
