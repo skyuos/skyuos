@@ -140,6 +140,12 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
     let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
     let vma_prot = vma.prot;
     let is_file_backed = vma.file_backing.is_some();
+    let shared_anon_obj = vma.shared_anon.as_ref().map(|b| {
+        (
+            b.clone_handle(),
+            b.obj_start_page + (page_va - vma.start) / hv_abi::PAGE_SIZE,
+        )
+    });
     let slot = vma.page_slot(page_va).ok_or(Errno::EFAULT)?;
 
     // Validate logical VMA permissions before touching frames or PTEs.
@@ -166,8 +172,6 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
             if ec.is_present() {
                 return Err(Errno::EFAULT);
             }
-            vmas.ensure_dense_slot(page_va)?;
-            let new_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
             let pte_prot = if ec.is_instr_fetch()
                 && vma_prot.contains(ProtFlags::WRITE)
                 && vma_prot.contains(ProtFlags::EXEC)
@@ -177,6 +181,64 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
             } else {
                 effective_pte_prot(vma_prot, false)
             };
+            if let Some((backing, obj_page)) = shared_anon_obj {
+                if let Some(existing) = backing.get_frame(obj_page) {
+                    let rc = alloc.ref_count(existing.gpa()).map_err(Errno::from)?;
+                    if rc == 0 || rc.checked_add(1).is_none() {
+                        return Err(Errno::EAGAIN);
+                    }
+                    vmas.ensure_dense_slot(page_va)?;
+                    check_single_mmu_progress(space.map_untyped(
+                        asid,
+                        page_va,
+                        existing.gpa(),
+                        pte_prot,
+                    ))
+                    .map_err(Errno::from)?;
+                    alloc.inc_ref(existing.gpa()).map_err(Errno::from)?;
+                    vmas.set_page_slot_unchecked(
+                        page_va,
+                        PageSlot::Present {
+                            frame: existing,
+                            cow: false,
+                        },
+                    )?;
+                    return Ok(PageFaultOutcome::DemandZero {
+                        page_va,
+                        frame: existing,
+                    });
+                }
+                vmas.ensure_dense_slot(page_va)?;
+                let new_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
+                if let Err(err) = check_single_mmu_progress(space.map_untyped(
+                    asid,
+                    page_va,
+                    new_frame.gpa(),
+                    pte_prot,
+                )) {
+                    let _ = alloc.dec_ref(new_frame.gpa());
+                    return Err(Errno::from(err));
+                }
+                if let Err(err) = alloc.inc_ref(new_frame.gpa()) {
+                    let _ = space.unmap(asid, page_va, hv_abi::PAGE_SIZE);
+                    let _ = alloc.dec_ref(new_frame.gpa());
+                    return Err(Errno::from(err));
+                }
+                backing.insert_frame(obj_page, new_frame);
+                vmas.set_page_slot_unchecked(
+                    page_va,
+                    PageSlot::Present {
+                        frame: new_frame,
+                        cow: false,
+                    },
+                )?;
+                return Ok(PageFaultOutcome::DemandZero {
+                    page_va,
+                    frame: new_frame,
+                });
+            }
+            vmas.ensure_dense_slot(page_va)?;
+            let new_frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
             if let Err(err) = check_single_mmu_progress(space.map_untyped(
                 asid,
                 page_va,

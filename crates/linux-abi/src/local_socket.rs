@@ -194,6 +194,109 @@ impl SocketPollOps for NoNicSocketOps {
     }
 }
 
+const STREAM_CHUNK_MAX: usize = 4096;
+
+#[derive(Debug)]
+struct StreamBuf {
+    chunks: VecDeque<Vec<u8>>,
+    front_off: usize,
+    len: usize,
+}
+
+impl StreamBuf {
+    const fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            front_off: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn heap_capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    fn try_extend_from_slice(&mut self, mut data: &[u8]) -> Result<(), SocketError> {
+        while !data.is_empty() {
+            let need_new = self
+                .chunks
+                .back()
+                .is_none_or(|c| c.len() >= STREAM_CHUNK_MAX);
+            if need_new {
+                let take = data.len().min(STREAM_CHUNK_MAX);
+                let mut v = Vec::new();
+                v.try_reserve_exact(take)
+                    .map_err(|_| SocketError::WouldBlock)?;
+                v.extend_from_slice(&data[..take]);
+                self.chunks
+                    .try_reserve(1)
+                    .map_err(|_| SocketError::WouldBlock)?;
+                self.chunks.push_back(v);
+                self.len = self.len.saturating_add(take);
+                data = &data[take..];
+            } else if let Some(back) = self.chunks.back_mut() {
+                let room = STREAM_CHUNK_MAX - back.len();
+                let take = data.len().min(room);
+                back.try_reserve_exact(take)
+                    .map_err(|_| SocketError::WouldBlock)?;
+                back.extend_from_slice(&data[..take]);
+                self.len = self.len.saturating_add(take);
+                data = &data[take..];
+            }
+        }
+        Ok(())
+    }
+
+    fn peek_into(&self, dst: &mut [u8]) -> usize {
+        let mut written = 0;
+        let want = dst.len().min(self.len);
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            if written >= want {
+                break;
+            }
+            let start = if idx == 0 { self.front_off } else { 0 };
+            let avail = chunk.len().saturating_sub(start);
+            let n = avail.min(want - written);
+            dst[written..written + n].copy_from_slice(&chunk[start..start + n]);
+            written += n;
+        }
+        written
+    }
+
+    fn pop_into(&mut self, dst: &mut [u8]) -> usize {
+        let mut written = 0;
+        let want = dst.len().min(self.len);
+        while written < want {
+            let Some(front) = self.chunks.front() else {
+                break;
+            };
+            let avail = front.len().saturating_sub(self.front_off);
+            let n = avail.min(want - written);
+            dst[written..written + n].copy_from_slice(&front[self.front_off..self.front_off + n]);
+            self.front_off += n;
+            self.len = self.len.saturating_sub(n);
+            written += n;
+            if self.front_off >= front.len() {
+                let _ = self.chunks.pop_front();
+                self.front_off = 0;
+            }
+        }
+        if self.len == 0 {
+            self.chunks = VecDeque::new();
+            self.front_off = 0;
+        }
+        written
+    }
+}
+
 #[derive(Debug)]
 struct LocalSock {
     domain: i32,
@@ -204,7 +307,7 @@ struct LocalSock {
     listening: bool,
     backlog: usize,
     accept_queue: VecDeque<SocketHandleId>,
-    rx_stream: VecDeque<u8>,
+    rx_stream: StreamBuf,
     rx_dgram: VecDeque<(SocketAddrV4, Vec<u8>)>,
     rx_bytes: usize,
     shut_rd: bool,
@@ -237,7 +340,7 @@ impl LocalSock {
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
-            rx_stream: VecDeque::new(),
+            rx_stream: StreamBuf::new(),
             rx_dgram: VecDeque::new(),
             rx_bytes: 0,
             shut_rd: false,
@@ -334,7 +437,28 @@ impl LocalSocketState {
     pub fn stream_rx_capacity(&self, handle: SocketHandleId) -> usize {
         self.sockets
             .get(&LocalSock::key_of(handle))
-            .map_or(0, |s| s.rx_stream.capacity())
+            .map_or(0, |s| s.rx_stream.heap_capacity())
+    }
+
+    fn reclaim_sock_mem(&mut self, key: u64, s: &LocalSock) {
+        self.global_mem_waiters.remove(&key);
+        let mem_before = self.total_dgram_mem;
+        let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
+        let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(mem_before);
+        self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
+        for (_, p) in &s.rx_dgram {
+            self.total_dgram_mem = self
+                .total_dgram_mem
+                .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
+        }
+        let free_after = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
+        let crossed_dgram_min =
+            free_before < LOCAL_DGRAM_OVERHEAD && free_after >= LOCAL_DGRAM_OVERHEAD;
+        if self.total_dgram_mem < mem_before
+            && (was_full || crossed_dgram_min || !self.global_mem_waiters.is_empty())
+        {
+            self.notify_global_mem_available(was_full, crossed_dgram_min);
+        }
     }
 
     fn mark_dirty(&mut self, handle: SocketHandleId) {
@@ -582,7 +706,9 @@ impl LocalSocketState {
         &mut self,
         handle: SocketHandleId,
     ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
-        let s = self.sockets.remove(&LocalSock::key_of(handle))?;
+        let key = LocalSock::key_of(handle);
+        let s = self.sockets.remove(&key)?;
+        self.reclaim_sock_mem(key, &s);
         if let Some(la) = s.local_addr {
             if s.sock_type == SOCK_DGRAM {
                 if self.udp_bindings.get(&la.port) == Some(&handle) {
@@ -849,6 +975,10 @@ impl LocalSocketState {
                 .get_mut(&LocalSock::key_of(target_h))
                 .ok_or(SocketError::BrokenPipe)?;
             if target.shut_rd {
+                if domain == AF_INET {
+                    // Linux TCP accepts and discards writes after peer SHUT_RD.
+                    return Ok(data.len());
+                }
                 return Err(SocketError::BrokenPipe);
             }
             let avail = LOCAL_BUF_CAP.saturating_sub(target.rx_stream.len());
@@ -864,7 +994,7 @@ impl LocalSocketState {
                 return Err(SocketError::WouldBlock);
             }
             let n = data.len().min(max_send);
-            target.rx_stream.extend(&data[..n]);
+            target.rx_stream.try_extend_from_slice(&data[..n])?;
             self.total_dgram_mem = self.total_dgram_mem.saturating_add(n);
             self.mark_dirty(target_h);
             self.mark_dirty(handle);
@@ -943,9 +1073,18 @@ impl LocalSocketState {
                 }
                 return Err(SocketError::WouldBlock);
             }
+            let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(data.len())
+                .map_err(|_| SocketError::WouldBlock)?;
+            payload.extend_from_slice(data);
+            target
+                .rx_dgram
+                .try_reserve(1)
+                .map_err(|_| SocketError::WouldBlock)?;
             target.rx_bytes = target.rx_bytes.saturating_add(data.len());
             self.total_dgram_mem = self.total_dgram_mem.saturating_add(charge);
-            target.rx_dgram.push_back((src_addr, data.to_vec()));
+            target.rx_dgram.push_back((src_addr, payload));
             self.mark_dirty(target_h);
             Ok(data.len())
         }
@@ -976,20 +1115,10 @@ impl LocalSocketState {
                 }
                 let n = buf.len().min(s.rx_stream.len());
                 let wake_global = if flags.peek {
-                    for (i, slot) in buf[..n].iter_mut().enumerate() {
-                        *slot = s.rx_stream[i];
-                    }
+                    let _ = s.rx_stream.peek_into(&mut buf[..n]);
                     None
                 } else {
-                    for slot in &mut buf[..n] {
-                        *slot = s.rx_stream.pop_front().unwrap_or(0);
-                    }
-                    if s.rx_stream.is_empty() {
-                        s.rx_stream = VecDeque::new();
-                    } else if s.rx_stream.capacity() > s.rx_stream.len().saturating_mul(2).max(4096)
-                    {
-                        s.rx_stream.shrink_to_fit();
-                    }
+                    let _ = s.rx_stream.pop_into(&mut buf[..n]);
                     let before = self.total_dgram_mem;
                     let was_full = before >= LOCAL_TOTAL_MEM_CAP;
                     let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(before);
@@ -1132,25 +1261,8 @@ impl LocalSocketState {
     /// Closes a local socket, unregisters any port binding, and notifies its peer with EOF/HUP.
     pub fn close(&mut self, handle: SocketHandleId) -> Option<SocketHandleId> {
         let key = LocalSock::key_of(handle);
-        self.global_mem_waiters.remove(&key);
         let s = self.sockets.remove(&key)?;
-        let mem_before = self.total_dgram_mem;
-        let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
-        let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(mem_before);
-        self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
-        for (_, p) in &s.rx_dgram {
-            self.total_dgram_mem = self
-                .total_dgram_mem
-                .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
-        }
-        let free_after = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
-        let crossed_dgram_min =
-            free_before < LOCAL_DGRAM_OVERHEAD && free_after >= LOCAL_DGRAM_OVERHEAD;
-        if self.total_dgram_mem < mem_before
-            && (was_full || crossed_dgram_min || !self.global_mem_waiters.is_empty())
-        {
-            self.notify_global_mem_available(was_full, crossed_dgram_min);
-        }
+        self.reclaim_sock_mem(key, &s);
         if let Some(la) = s.local_addr {
             if s.sock_type == SOCK_DGRAM {
                 if self.udp_bindings.get(&la.port) == Some(&handle) {
@@ -1198,10 +1310,10 @@ impl LocalSocketState {
             if s.peer_closed {
                 r |= SocketReadiness::HUP;
             }
-            let peer_shut_rd = s
-                .peer_handle
-                .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                .is_some_and(|p| p.shut_rd);
+            let peer_shut_rd = s.domain == AF_UNIX
+                && s.peer_handle
+                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                    .is_some_and(|p| p.shut_rd);
             let needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))

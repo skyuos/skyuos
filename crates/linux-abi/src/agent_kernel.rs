@@ -4610,7 +4610,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn copy_str_vec<F: VerifiedFrame>(
-        frame: &F,
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
         asid: u16,
         arr_va: u64,
         max_items: usize,
@@ -4623,11 +4625,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             let entry_va = arr_va
                 .checked_add((i as u64).checked_mul(8).ok_or(Errno::EFAULT)?)
                 .ok_or(Errno::EFAULT)?;
+            self.ensure_readable(frame, as_id, asid, entry_va, 8)?;
             let ptr = read_user_u64(frame.user_space(), asid, entry_va)?;
             if ptr == 0 {
                 return Ok(out);
             }
-            let s = copy_cstr_from_user(frame.user_space(), asid, ptr, MAX_EXEC_PATH_LEN)?;
+            let s = self.copy_cstr_faulting(frame, as_id, asid, ptr, MAX_EXEC_PATH_LEN)?;
             out.push(s);
         }
         Err(Errno::E2BIG)
@@ -6004,8 +6007,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             SYS_TRUNCATE => {
                 self.check_rw()?;
                 {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
@@ -7274,7 +7278,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_EXECVE => {
                 let raw_path =
-                    copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
+                    self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let (base_dir, path) = if pseudo_cwd.is_some() && !raw_path.starts_with(b"/") {
                     match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
@@ -7291,8 +7295,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 } else {
                     (self.fs_ctx.cwd(), raw_path)
                 };
-                let argv = Self::copy_str_vec(frame, asid, args.args[1], MAX_ARGS)?;
-                let envp = Self::copy_str_vec(frame, asid, args.args[2], MAX_ARGS)?;
+                let argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
+                let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
                 let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
                 let mut random16 = [0u8; 16];
@@ -7777,8 +7781,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(needed as u64))
             }
             SYS_CHDIR => {
-                let raw = copy_cstr_from_user(
-                    frame.user_space(),
+                let raw = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
                     asid,
                     args.args[0],
                     MAX_RUNTIME_PATH_LEN,
@@ -8208,7 +8213,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let arg5 = args.args[4];
                 match option {
                     PR_SET_NAME => {
-                        let name = copy_cstr_from_user(frame.user_space(), asid, arg2, 64)?;
+                        let name = self.copy_cstr_faulting(frame, as_id, asid, arg2, 64)?;
                         self.task_runtime
                             .entry(tid)
                             .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))

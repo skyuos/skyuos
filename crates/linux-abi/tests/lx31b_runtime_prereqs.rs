@@ -2525,12 +2525,23 @@ fn lx31b_round6_astra_and_fable_regressions() {
     let vu = va_untouched.clone();
     let rv = ro_va.clone();
 
+    let child_faulted = Arc::new(AtomicUsize::new(0));
+    let cf = child_faulted.clone();
+
     run_kernel(
         &[("/dir_name.txt", b"/p23dir\0"), ("/out.txt", b"")],
         Box::new(move |asid, regs, mem| {
             if asid != 1 {
                 let m = vm.load(Ordering::SeqCst);
                 let u = vu.load(Ordering::SeqCst);
+                if cf.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        fault_addr: m + PAGE_SIZE,
+                        error_code: 0x6,
+                        vector: 14,
+                    };
+                }
                 mem.copy_to_user(asid, m, &42u32.to_le_bytes()).unwrap();
                 mem.copy_to_user(asid, m + PAGE_SIZE, &43u32.to_le_bytes())
                     .unwrap();
@@ -2619,6 +2630,12 @@ fn lx31b_round6_astra_and_fable_regressions() {
                     syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
                 }
                 11 => syscall_exit(SYS_WAIT4, regs.rax, 0, 0, 0, 0, regs),
+                12 => UserExitInfo {
+                    reason: UserExitReason::PageFault as u32,
+                    fault_addr: vm.load(Ordering::SeqCst) + PAGE_SIZE,
+                    error_code: 0x4,
+                    vector: 14,
+                },
                 _ => {
                     let m = vm.load(Ordering::SeqCst);
                     let u = vu.load(Ordering::SeqCst);
@@ -3606,5 +3623,121 @@ fn lx31b_round6_astra_and_fable_regressions() {
                 "empty AF_UNIX dgram EPOLLIN-only watcher must stay idle after close(B), got {ev:?}"
             );
         }
+    }
+
+    // 20. Fable #1048 P1-2: chunked StreamBuf never doubles 64 KiB -> 128 KiB on 65535 + 1 writes;
+    //     total heap capacity across 32+ pairs stays <= LOCAL_TOTAL_MEM_CAP and drops to 0 on drain.
+    {
+        let mut ls = LocalSocketState::new();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        let big = vec![0xABu8; 65535];
+        let mut pairs = Vec::new();
+        let mut total_cap = 0usize;
+        for _ in 0..32 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            assert_eq!(ls.sendto(a, &big, sf, None), Ok(65535));
+            assert_eq!(ls.sendto(a, b"!", sf, None), Ok(1));
+            total_cap += ls.stream_rx_capacity(b);
+            pairs.push((a, b));
+        }
+        assert!(
+            total_cap <= LOCAL_TOTAL_MEM_CAP,
+            "total chunked StreamBuf heap capacity ({total_cap}) must not exceed LOCAL_TOTAL_MEM_CAP ({LOCAL_TOTAL_MEM_CAP})"
+        );
+        let mut drain = vec![0u8; 65536];
+        for (a, b) in pairs {
+            assert_eq!(ls.recvfrom(b, &mut drain, rf), Ok((65536, None)));
+            assert_eq!(drain[65535], b'!');
+            assert_eq!(ls.stream_rx_capacity(b), 0);
+            let _ = ls.close(a);
+            let _ = ls.close(b);
+        }
+    }
+
+    // 21. Fable #1048 P2-1: remove_for_promotion reclaims queued memory and waiters.
+    {
+        let mut ls = LocalSocketState::new();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let u_rx = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(u_rx, SocketAddrV4::new([127, 0, 0, 1], 9700))
+            .unwrap();
+        let u_tx = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(u_tx, SocketAddrV4::new([127, 0, 0, 1], 9701))
+            .unwrap();
+        let chunk = vec![0xCDu8; 64 * 1024];
+        // Fill streams almost to cap, then queue a datagram on u_rx and promote u_rx.
+        let mut streams = Vec::new();
+        for _ in 0..31 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
+            streams.push((a, b));
+        }
+        let payload = vec![0xEFu8; 4096];
+        assert_eq!(
+            ls.sendto(
+                u_tx,
+                &payload,
+                sf,
+                Some(SocketAddrV4::new([127, 0, 0, 1], 9700))
+            ),
+            Ok(4096)
+        );
+        let (waiter_a, _waiter_b) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let full_dgram = vec![0x11u8; 64 * 1024 - 1024];
+        assert_eq!(
+            ls.sendto(waiter_a, &full_dgram, sf, None),
+            Err(SocketError::WouldBlock)
+        );
+        let _ = ls.take_dirty();
+        assert!(ls.remove_for_promotion(u_rx).is_some());
+        assert!(
+            ls.take_dirty().contains(&waiter_a),
+            "promoting a socket with queued datagrams must reclaim memory and wake waiters"
+        );
+        for (a, b) in streams {
+            let _ = ls.close(a);
+            let _ = ls.close(b);
+        }
+    }
+
+    // 22. Fable #1048 P2-2: loopback TCP peer SHUT_RD accepts and discards writes (Ok(len))
+    //     without filling buffer or returning BrokenPipe (AF_UNIX keeps EPIPE per check #18).
+    {
+        let mut ls = LocalSocketState::new();
+        let srv = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.bind(srv, SocketAddrV4::new([127, 0, 0, 1], 9710))
+            .unwrap();
+        ls.listen(srv, 4).unwrap();
+        let cli = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.connect(cli, SocketAddrV4::new([127, 0, 0, 1], 9710))
+            .unwrap();
+        let (acc, _) = ls.accept(srv).unwrap();
+        ls.shutdown(acc, ShutdownHow::Read).unwrap();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        assert_eq!(ls.sendto(cli, b"discarded", sf, None), Ok(9));
+        let mut buf = [0u8; 16];
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        assert_eq!(ls.recvfrom(acc, &mut buf, rf), Ok((0, None)));
+        let _ = ls.close(acc);
+        let _ = ls.close(cli);
+        let _ = ls.close(srv);
     }
 }
