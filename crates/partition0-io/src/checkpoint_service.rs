@@ -1327,13 +1327,14 @@ impl CheckpointService {
             .check_for_incremental(lineage_id, &root_bp, &root_bp)
             .map_err(|err| CheckpointServiceError::Streamer(StreamerError::BaseRecord(err)))?;
         self.streamer
-            .confirm_pin(
+            .confirm_pin_with_next_gen(
                 agent_id,
                 restore.target_manifest_id,
                 restore.root_logical_blake3,
                 restore.local_commit_txg,
                 root_bp,
                 restore.base_record.lineage_id,
+                restore.base_record.next_generation,
             )
             .map_err(CheckpointServiceError::Streamer)
     }
@@ -1959,9 +1960,33 @@ impl CheckpointService {
         }
         if let Some(store) = store {
             for agent_id in head_mismatch_agents {
+                let Some((lineage_id, local_epoch, is_fenced)) = self
+                    .agents
+                    .get(&agent_id)
+                    .map(|s| (s.lineage_id, s.writer_epoch, s.fenced))
+                else {
+                    continue;
+                };
                 // Only auto-reconcile unfenced agents to avoid masking epoch fences.
-                let is_fenced = self.agents.get(&agent_id).is_some_and(|s| s.fenced);
                 if is_fenced {
+                    continue;
+                }
+                // Check coordinator writer_epoch first: if another writer holds a
+                // higher epoch, fence this agent instead of reconciling over it (§6.5).
+                let coord_epoch = match coordinator.get_lineage(lineage_id) {
+                    Some(snap) => snap.writer_epoch,
+                    None => continue,
+                };
+                if coord_epoch > local_epoch {
+                    if let Some(state) = self.agents.get_mut(&agent_id) {
+                        state.fenced = true;
+                        state.pending_publish = None;
+                        state.pending_enqueue = None;
+                    }
+                    self.metrics.lineages_fenced = self.metrics.lineages_fenced.saturating_add(1);
+                    continue;
+                }
+                if coord_epoch != local_epoch {
                     continue;
                 }
                 self.clear_stale_incremental_base(agent_id);

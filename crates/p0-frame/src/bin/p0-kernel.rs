@@ -30,10 +30,17 @@ mod p0_entry {
         VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     };
     use p0_frame::{BareMetalP0Frame, RawArenaView, RawBounceStagingView};
-    #[cfg(feature = "test-console")]
-    use partition0_io::FixedKeyTestProvider;
     #[cfg(not(feature = "test-console"))]
     use partition0_io::TenantDekTable;
+    #[cfg(feature = "test-console")]
+    use partition0_io::{
+        build_coord_attest_request, execute_signed_acquire_writer, prepare_acquire_writer,
+        prepare_coord_attestation_req, AttestationProtocolTag, BootIdentity, CheckpointService,
+        CheckpointServiceConfig, CoordinatorGrantSigner, CoordinatorSession, EntropySource,
+        EvidencePolicy, KmsClient, MockCoordAttestationVerifier, MockCoordinator, MockKms,
+        MockObjectStore, PoolLayout, ServiceAgentConfig, TenantDekTable, TenantId,
+        TestEvidenceSigner, TestEvidenceVerifier, DEFAULT_LOG_BLOCKS,
+    };
     use partition0_io::{
         decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, AgentId, ArpCache,
         ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester, ConsoleDrainer, CoordClock,
@@ -42,15 +49,16 @@ mod p0_entry {
         NetIoKind, OutboundArpOutcome, P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport,
         PortRange, TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig,
         UpstreamNetDemux, UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr, VolumeCrypto,
-        VolumeExtent, VolumeTable, WorkerContext, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
-        REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_NET_HDR_LEN,
+        VolumeExtent, VolumeTable, WorkerContext, DEFAULT_PORT_RANGE_END, DEFAULT_PORT_RANGE_START,
+        ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, REQUIRED_UPSTREAM_BLK_FEATURES,
+        VIRTIO_NET_HDR_LEN,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../p0-kernel.ld");
 
-    /// Static heap size for `p0-kernel` (4 MiB).
-    const P0_HEAP_SIZE: usize = 4 * 1024 * 1024;
+    /// Static heap size for `p0-kernel` (6 MiB).
+    const P0_HEAP_SIZE: usize = 6 * 1024 * 1024;
 
     /// Disjoint staging layout used when `info.net_enabled != 0`.
     const NET_MIN_STAGING_LEN: usize = 1024 * 1024;
@@ -489,10 +497,6 @@ mod p0_entry {
 
     const MAX_P0_NET_QUEUE: usize = 64;
     const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
-    /// Dedicated agent NAPT ephemeral port range in shared-IP mode so Partition 0's
-    /// own outbound TLS sockets (`P0NetEndpoint`) never collide with agent NAPT.
-    const AGENT_NAPT_PORT_MIN: u16 = 40000;
-    const AGENT_NAPT_PORT_MAX: u16 = 49999;
 
     /// Bounded shared-queue L2 transport bridging `P0NetEndpoint` (`smoltcp` +
     /// `rustls`) to `NetRuntime`'s `UpstreamNetDemux` over upstream `virtio-net`.
@@ -674,7 +678,10 @@ mod p0_entry {
                     Some(info.net_mac),
                     Some(info.net_ipv4),
                 )
-                .with_agent_napt_ports(PortRange::new(AGENT_NAPT_PORT_MIN, AGENT_NAPT_PORT_MAX)?);
+                .with_agent_napt_ports(PortRange::new(
+                    DEFAULT_PORT_RANGE_START,
+                    DEFAULT_PORT_RANGE_END,
+                )?);
                 let seed = rdrand_seed()?;
                 let net_cfg = P0NetConfig::new(
                     info.net_mac,
@@ -1097,27 +1104,350 @@ mod p0_entry {
 
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
-        // Configure IO07 VolumeCrypto:
-        // - `test-console` builds load `info.fixture_dek` into `FixedKeyTestProvider` (`IT02`/`LX30`/`LX31`).
-        // - Confidential builds NEVER load `info.fixture_dek` and start fail-closed with an empty
-        //   `TenantDekTable` until attested KMS DEK release completes (`IT07b`/`IT08b`).
         #[cfg(feature = "test-console")]
-        let crypto = {
-            let mut key_table = FixedKeyTestProvider::empty();
-            if key_table
-                .insert_volume(info.blk_volume_id, info.fixture_dek)
+        struct P0TestRng(u64);
+        #[cfg(feature = "test-console")]
+        impl P0TestRng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+        #[cfg(feature = "test-console")]
+        impl EntropySource for P0TestRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
+                for chunk in dest.chunks_mut(8) {
+                    let b = self.next_u64().to_le_bytes();
+                    let n = chunk.len();
+                    chunk.copy_from_slice(&b[..n]);
+                }
+                Ok(())
+            }
+        }
+
+        // Configure IO07 VolumeCrypto unified on TenantDekTable in BOTH builds:
+        // - `test-console`: bootstraps `info.fixture_dek` through real `MockKms::release_deks_hpke`
+        //   -> `KmsSession::unwrap_into_table` -> `CheckpointService::install_kms_deks`.
+        // - Confidential builds: NEVER read `info.fixture_dek` and start fail-closed with an
+        //   empty `TenantDekTable` until attested KMS DEK release completes (`IT07b`/`IT08b`).
+        #[cfg_attr(not(feature = "test-console"), allow(unused_mut))]
+        let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+        let mut ctx = WorkerContext::new(info.worker_id, vec![1u16])
+            .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+        #[cfg(feature = "test-console")]
+        struct It02CheckpointRuntime {
+            service: CheckpointService,
+            store: MockObjectStore,
+            coordinator: MockCoordinator,
+            coord_session: CoordinatorSession,
+            rng: P0TestRng,
+            pinned_once: bool,
+        }
+
+        #[cfg(feature = "test-console")]
+        let mut ckpt_rt: Option<It02CheckpointRuntime> = {
+            let seed = rdrand_seed()
+                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                .filter(|&v| v != 0)
+                .unwrap_or(0x534B_5955_4954_3032);
+            let mut rng = P0TestRng(seed);
+            let identity = BootIdentity::generate(&mut rng).unwrap_or_else(|e| {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: BootIdentity err: {e:?}\n"),
+                );
+                halt_with_frame(&mut frame);
+            });
+            let evidence_signer = TestEvidenceSigner::generate(&mut rng).unwrap_or_else(|e| {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: ev signer err: {e:?}\n"),
+                );
+                halt_with_frame(&mut frame);
+            });
+            let grant_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap_or_else(|e| {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: grant signer err: {e:?}\n"),
+                );
+                halt_with_frame(&mut frame);
+            });
+            let launch_digest = [0x42u8; 48];
+            let mut kms = MockKms::new(
+                TestEvidenceVerifier::new(
+                    *evidence_signer.public_key(),
+                    EvidencePolicy {
+                        expected_domain_tag: AttestationProtocolTag::P0KmsV1,
+                        expected_launch_digest: launch_digest,
+                        min_tcb_version: 2,
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms ver err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                }),
+                *grant_signer.public_key(),
+            )
+            .unwrap_or_else(|e| {
+                emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms new err: {e:?}\n"));
+                halt_with_frame(&mut frame);
+            });
+            let mut coord_verifier = MockCoordAttestationVerifier::new(
+                TestEvidenceVerifier::new(
+                    *evidence_signer.public_key(),
+                    EvidencePolicy {
+                        expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+                        expected_launch_digest: launch_digest,
+                        min_tcb_version: 2,
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: cv ver err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                }),
+            )
+            .unwrap_or_else(|e| {
+                emit_p0_fmt(&mut frame, format_args!("p0-kernel: cv new err: {e:?}\n"));
+                halt_with_frame(&mut frame);
+            });
+            if kms
+                .seed_dek("tenant-it02", "dek-v1", info.fixture_dek)
                 .is_err()
             {
                 emit_p0_msg(&mut frame, b"p0-kernel: invalid fixture DEK\n");
                 halt_with_frame(&mut frame);
             }
-            VolumeCrypto::new(key_table)
+            let mut service = CheckpointService::from_identity(
+                CheckpointServiceConfig::with_tick_interval_ms(10).unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: svc cfg err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                }),
+                &identity,
+            )
+            .unwrap_or_else(|e| {
+                emit_p0_fmt(&mut frame, format_args!("p0-kernel: svc new err: {e:?}\n"));
+                halt_with_frame(&mut frame);
+            });
+
+            // 1. KMS HPKE release into shared TenantDekTable.
+            let now_ns = frame.monotonic_ns();
+            let kms_exp = [0xA1u8; 32];
+            let kms_nonce = kms
+                .issue_nonce(&mut rng, now_ns, 60_000_000_000)
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: kms nonce err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+            let mut kms_session = KmsClient::new(&identity).start_session(kms_nonce.nonce, kms_exp);
+            let kms_rd = kms_session.report_data().unwrap_or_else(|e| {
+                emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms rd err: {e:?}\n"));
+                halt_with_frame(&mut frame);
+            });
+            let kms_ev = evidence_signer
+                .sign_evidence(
+                    AttestationProtocolTag::P0KmsV1,
+                    launch_digest,
+                    2,
+                    false,
+                    false,
+                    kms_rd,
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms ev err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                });
+            let tenants = vec![alloc::string::String::from("tenant-it02")];
+            let grant = grant_signer
+                .sign_grant(
+                    [0x19u8; 16],
+                    tenants.clone(),
+                    vec![],
+                    *identity.hpke_recipient().public_key(),
+                    *identity.signing_key().public_key(),
+                    now_ns,
+                    now_ns.saturating_add(60_000_000_000),
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: grant err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                });
+            let rel_req = kms_session
+                .build_release_request(kms_ev, tenants, Some(grant))
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: build_release err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+            let envelopes = kms
+                .release_deks_hpke(&rel_req, &kms_exp, now_ns, &mut rng)
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: release_hpke err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+            if let Err(e) =
+                service.install_kms_deks(&mut crypto, &mut kms_session, &envelopes, false)
+            {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: KMS HPKE DEK install err: {e:?}\n"),
+                );
+                halt_with_frame(&mut frame);
+            }
+            emit_p0_msg(&mut frame, b"p0-kernel: KMS HPKE DEK installed\n");
+
+            if info.ckpt_enabled != 0 {
+                // 2. Coordinator attestation & writer lease acquisition.
+                let coord_exp = [0xA2u8; 32];
+                let coord_nonce = coord_verifier
+                    .issue_nonce(&mut rng, now_ns, 60_000_000_000)
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(
+                            &mut frame,
+                            format_args!("p0-kernel: coord nonce err: {e:?}\n"),
+                        );
+                        halt_with_frame(&mut frame);
+                    });
+                let att_req =
+                    prepare_coord_attestation_req(&identity, coord_nonce.nonce, coord_exp)
+                        .unwrap_or_else(|e| {
+                            emit_p0_fmt(
+                                &mut frame,
+                                format_args!("p0-kernel: att_req err: {e:?}\n"),
+                            );
+                            halt_with_frame(&mut frame);
+                        });
+                let coord_rd = identity
+                    .report_data(
+                        AttestationProtocolTag::P0CoordV1,
+                        &att_req.nonce,
+                        &att_req.tls_exporter,
+                    )
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord rd err: {e:?}\n"));
+                        halt_with_frame(&mut frame);
+                    });
+                let coord_ev = evidence_signer
+                    .sign_evidence(
+                        AttestationProtocolTag::P0CoordV1,
+                        launch_digest,
+                        2,
+                        false,
+                        false,
+                        coord_rd,
+                    )
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord ev err: {e:?}\n"));
+                        halt_with_frame(&mut frame);
+                    });
+                let coord_req =
+                    build_coord_attest_request(&identity, coord_nonce.nonce, &coord_exp, coord_ev)
+                        .unwrap_or_else(|e| {
+                            emit_p0_fmt(
+                                &mut frame,
+                                format_args!("p0-kernel: coord_req err: {e:?}\n"),
+                            );
+                            halt_with_frame(&mut frame);
+                        });
+                let coord_session = coord_verifier
+                    .verify_and_open_session(&coord_req, &coord_exp, now_ns)
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(
+                            &mut frame,
+                            format_args!("p0-kernel: coord_session err: {e:?}\n"),
+                        );
+                        halt_with_frame(&mut frame);
+                    });
+                let mut coordinator = MockCoordinator::new();
+                let mut lease_nonce = [0u8; 32];
+                let _ = rng.fill_bytes(&mut lease_nonce);
+                let prep = prepare_acquire_writer(
+                    &mut coordinator,
+                    identity.signing_key(),
+                    info.ckpt_lineage_id,
+                    None,
+                    lease_nonce,
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: prep_acquire err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+                let lease = execute_signed_acquire_writer(
+                    &mut coordinator,
+                    &prep.signed_request,
+                    coord_session.instance_key(),
+                    &lease_nonce,
+                    prep.head_seq(),
+                    prep.origin(),
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: exec_acquire err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+                let layout = PoolLayout::new(info.blk_capacity_sectors / 8, DEFAULT_LOG_BLOCKS)
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: layout err: {e:?}\n"));
+                        halt_with_frame(&mut frame);
+                    });
+                let tenant =
+                    TenantId::new("tenant-it02").unwrap_or_else(|_| halt_with_frame(&mut frame));
+                let agent_cfg = ServiceAgentConfig::new(
+                    AgentId(1),
+                    tenant,
+                    info.ckpt_lineage_id,
+                    info.blk_volume_id,
+                    layout,
+                    "tenants/it02/agent-1",
+                    "tenants/it02/manifests",
+                    lease.writer_epoch(),
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: agent_cfg err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                });
+                if let Err(e) = service.register_agent(&ctx, &mut crypto, agent_cfg) {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: register_agent err: {e:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                }
+                emit_p0_msg(&mut frame, b"p0-kernel: CheckpointService enabled\n");
+                Some(It02CheckpointRuntime {
+                    service,
+                    store: MockObjectStore::new(),
+                    coordinator,
+                    coord_session,
+                    rng,
+                    pinned_once: false,
+                })
+            } else {
+                None
+            }
         };
         #[cfg(not(feature = "test-console"))]
-        let crypto = {
-            let _ = info.fixture_dek;
-            VolumeCrypto::new(TenantDekTable::new())
-        };
+        let _ = info.fixture_dek;
 
         let extent = VolumeExtent::new(0, 0, info.blk_capacity_sectors)
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
@@ -1149,8 +1479,6 @@ mod p0_entry {
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
         let backend = BlkBackend::new(ring, extent).unwrap_or_else(|_| halt_with_frame(&mut frame));
         let mut backends = [backend];
-        let mut ctx = WorkerContext::new(info.worker_id, vec![1u16])
-            .unwrap_or_else(|_| halt_with_frame(&mut frame));
         let mut drainer = ConsoleDrainer::new();
 
         let mut queues = BounceDemuxQueues::new(if info.net_enabled != 0 {
@@ -1173,14 +1501,83 @@ mod p0_entry {
         emit_p0_msg(&mut frame, b"p0-kernel: starting worker loop\n");
 
         let mut reported_exit = false;
+        let mut pending_exit_code: Option<i32> = None;
         loop {
+            #[cfg(feature = "test-console")]
+            let sweep_res = if let Some(ref mut ckpt) = ckpt_rt {
+                let mut blk_frame = DemuxFrame {
+                    inner: &mut frame,
+                    queues: &mut queues,
+                    target: DemuxTarget::Blk,
+                };
+                let now_ms = blk_frame.inner.monotonic_ns() / 1_000_000;
+                let res = harvester.harvest_sweep_with_checkpoints(
+                    &mut ctx,
+                    &mut blk_frame,
+                    &mut backends,
+                    &mut ckpt.service,
+                    |_f, agent_id| {
+                        if agent_id == 1 {
+                            // SAFETY: matches exclusive mapped agent 1 arena bounds from P0BootInfo.
+                            unsafe {
+                                RawArenaView::new(info.agent1_arena_va as *mut u8, arena_len).ok()
+                            }
+                        } else {
+                            None
+                        }
+                    },
+                    |f| f.inner.poll_or_halt(),
+                    64,
+                    &mut ckpt.store,
+                    &mut ckpt.coordinator,
+                    &ckpt.coord_session,
+                    &mut ckpt.rng,
+                    now_ms,
+                );
+                match res {
+                    Ok((_sweep, ckpt_rep)) => {
+                        if !ckpt.pinned_once && !ckpt_rep.confirmed_pins.is_empty() {
+                            ckpt.pinned_once = true;
+                            let pin = &ckpt_rep.confirmed_pins[0];
+                            emit_p0_fmt(
+                                &mut frame,
+                                format_args!(
+                                    "p0-kernel: checkpoint pinned (seq={}, expected_head={})\n",
+                                    pin.identity.seq,
+                                    pin.expected_head.is_some()
+                                ),
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        emit_p0_fmt(
+                            &mut frame,
+                            format_args!("p0-kernel: checkpoint tick error: {err:?}\n"),
+                        );
+                        Ok(())
+                    }
+                }
+            } else {
+                let mut blk_frame = DemuxFrame {
+                    inner: &mut frame,
+                    queues: &mut queues,
+                    target: DemuxTarget::Blk,
+                };
+                harvester
+                    .harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
+                    .map(|_| ())
+            };
+            #[cfg(not(feature = "test-console"))]
             let sweep_res = {
                 let mut blk_frame = DemuxFrame {
                     inner: &mut frame,
                     queues: &mut queues,
                     target: DemuxTarget::Blk,
                 };
-                harvester.harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
+                harvester
+                    .harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
+                    .map(|_| ())
             };
             if let Err(err) = sweep_res {
                 emit_p0_fmt(
@@ -1205,36 +1602,44 @@ mod p0_entry {
             }
 
             if !reported_exit {
-                let exit_status = frame
-                    .agent_arena(1)
-                    .and_then(|arena| read_agent_exit_status(arena).ok())
-                    .flatten();
-                if let Some(code) = exit_status {
-                    // Drain any trailing bytes published before exit_status_valid = 1.
-                    for _ in 0..16 {
-                        let tail = drainer.drain_all(&mut frame);
-                        if tail.errors > 0 {
-                            emit_p0_fmt(
-                                &mut frame,
-                                format_args!(
-                                    "p0-kernel: trailing console drain failed (errors={})\n",
-                                    tail.errors
-                                ),
-                            );
-                            halt_with_frame(&mut frame);
+                if pending_exit_code.is_none() {
+                    pending_exit_code = frame
+                        .agent_arena(1)
+                        .and_then(|arena| read_agent_exit_status(arena).ok())
+                        .flatten();
+                }
+                #[cfg(feature = "test-console")]
+                let ready_to_report_exit = ckpt_rt.as_ref().is_none_or(|c| c.pinned_once);
+                #[cfg(not(feature = "test-console"))]
+                let ready_to_report_exit = true;
+                if let Some(code) = pending_exit_code {
+                    if ready_to_report_exit {
+                        // Drain any trailing bytes published before exit_status_valid = 1.
+                        for _ in 0..16 {
+                            let tail = drainer.drain_all(&mut frame);
+                            if tail.errors > 0 {
+                                emit_p0_fmt(
+                                    &mut frame,
+                                    format_args!(
+                                        "p0-kernel: trailing console drain failed (errors={})\n",
+                                        tail.errors
+                                    ),
+                                );
+                                halt_with_frame(&mut frame);
+                            }
+                            if tail.bytes_drained == 0 {
+                                break;
+                            }
                         }
-                        if tail.bytes_drained == 0 {
-                            break;
+                        #[cfg(feature = "test-console")]
+                        {
+                            let mut line = [0u8; 64];
+                            let len = format_exit_line(code, &mut line);
+                            let _ = frame.console_write(1, &line[..len]);
                         }
+                        let _ = code;
+                        reported_exit = true;
                     }
-                    #[cfg(feature = "test-console")]
-                    {
-                        let mut line = [0u8; 64];
-                        let len = format_exit_line(code, &mut line);
-                        let _ = frame.console_write(1, &line[..len]);
-                    }
-                    let _ = code;
-                    reported_exit = true;
                 }
             }
 
@@ -1259,7 +1664,40 @@ mod p0_entry {
     }
 
     #[panic_handler]
-    fn panic(_info: &PanicInfo) -> ! {
+    fn panic(info: &PanicInfo) -> ! {
+        #[cfg(feature = "test-console")]
+        {
+            struct StackBuf {
+                buf: [u8; 256],
+                len: usize,
+            }
+            impl core::fmt::Write for StackBuf {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let b = s.as_bytes();
+                    let rem = self.buf.len().saturating_sub(self.len);
+                    let n = b.len().min(rem);
+                    self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+                    self.len += n;
+                    Ok(())
+                }
+            }
+            let mut sb = StackBuf {
+                buf: [0u8; 256],
+                len: 0,
+            };
+            let _ = core::fmt::write(&mut sb, format_args!("p0-kernel: PANIC: {info}\n"));
+            // SAFETY: stack buffer pointer valid for `sb.len` bytes during syscall.
+            unsafe {
+                let _ = p0_frame::p0_syscall([
+                    hv_abi::P0CallNumber::ConsoleWrite.as_u64(),
+                    1,
+                    sb.buf.as_ptr() as u64,
+                    sb.len as u64,
+                    0,
+                ]);
+            }
+        }
+        let _ = info;
         halt_forever()
     }
 }

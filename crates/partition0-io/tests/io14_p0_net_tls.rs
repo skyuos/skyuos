@@ -3332,3 +3332,63 @@ fn p2_2_large_256k_rx_buffer_drains_500k_body_with_close_notify_and_rst() {
     assert_eq!(received.len(), expected.len());
     assert_eq!(received, expected);
 }
+
+#[test]
+fn shared_ip_demux_routes_napt_ports_49999_50000_60000_and_p0_60001() {
+    use partition0_io::{
+        DemuxDestination, PortRange, UpstreamNetDemux, DEFAULT_PORT_RANGE_END,
+        DEFAULT_PORT_RANGE_START, ETH_TYPE_IPV4,
+    };
+
+    let p0_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let gw_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+    let shared_ip = [192, 168, 76, 15];
+    let gw_ip = [192, 168, 76, 2];
+
+    let demux = UpstreamNetDemux::new(
+        p0_mac,
+        shared_ip,
+        Some(gw_ip),
+        Some(p0_mac),
+        Some(shared_ip),
+    )
+    .with_agent_napt_ports(
+        PortRange::new(DEFAULT_PORT_RANGE_START, DEFAULT_PORT_RANGE_END).unwrap(),
+    );
+
+    let build_tcp_reply = |dst_port: u16| -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + 20 + 20];
+        frame[0..6].copy_from_slice(&p0_mac);
+        frame[6..12].copy_from_slice(&gw_mac);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        // Minimal valid IPv4 header (IHL=5, total_len=40, proto=TCP=6).
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&40u16.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = 6;
+        frame[26..30].copy_from_slice(&gw_ip);
+        frame[30..34].copy_from_slice(&shared_ip);
+        // TCP header: src_port=443, dst_port=dst_port.
+        frame[34..36].copy_from_slice(&443u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&dst_port.to_be_bytes());
+        frame[46] = 0x50; // data offset = 5 (20 bytes)
+        frame
+    };
+
+    assert_eq!(
+        demux.demux_frame(&build_tcp_reply(49_999)),
+        DemuxDestination::AgentForwarder
+    );
+    assert_eq!(
+        demux.demux_frame(&build_tcp_reply(50_000)),
+        DemuxDestination::AgentForwarder
+    );
+    assert_eq!(
+        demux.demux_frame(&build_tcp_reply(60_000)),
+        DemuxDestination::AgentForwarder
+    );
+    assert_eq!(
+        demux.demux_frame(&build_tcp_reply(60_001)),
+        DemuxDestination::Partition0
+    );
+}

@@ -56,11 +56,10 @@ use hv_abi::{
     SNAP_RELEASE_LEN,
 };
 use snapfs_core::{
-    decode_g2p_slot, g2p_ring_is_full, read_verified_block, send_full,
-    send_incremental_from_base_record_with_next_gen, send_incremental_with_base,
-    validate_block_range, AgentBaseState, BaseRecord, BaseRecordError, BaseSendError, BlkPtr,
-    BlkPtrError, BlockCache, BlockIo, BlockIoError, G2pRecord, LineageId, ObjSetRoot, PoolLayout,
-    RecvSummary, SendError, SendSummary, StreamHeader, StreamRecord, StreamSink, Txg, BLOCK_SIZE,
+    decode_g2p_slot, g2p_ring_is_full, send_full, send_incremental_from_base_record_with_next_gen,
+    send_incremental_with_base, validate_block_range, AgentBaseState, BaseRecord, BaseRecordError,
+    BaseSendError, BlkPtr, BlkPtrError, BlockCache, BlockIo, BlockIoError, G2pRecord, LineageId,
+    PoolLayout, RecvSummary, SendError, SendSummary, StreamHeader, StreamRecord, StreamSink, Txg,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1007,18 +1006,69 @@ impl CheckpointStreamer {
         lineage_id: LineageId,
     ) -> Result<(), StreamerError> {
         let state = self.agent_mut(agent_id)?;
-        state
-            .base_state
-            .set_from_pin(manifest_id, base_logical_digest, local_txg, lineage_id)?;
-        state.config.lineage_id = lineage_id;
-        state.base_root_bp = Some(root_bp);
-        state.base_next_generation = state
+        let next_gen = state
             .staged_next_gens
             .iter()
             .rev()
             .find(|(bp, _)| *bp == root_bp)
             .map(|(_, g)| *g);
+        if let Some(g) = next_gen {
+            state.base_state.set_from_pin_with_next_gen(
+                manifest_id,
+                base_logical_digest,
+                local_txg,
+                lineage_id,
+                g,
+            )?;
+        } else {
+            state.base_state.set_from_pin(
+                manifest_id,
+                base_logical_digest,
+                local_txg,
+                lineage_id,
+            )?;
+        }
+        state.config.lineage_id = lineage_id;
+        state.base_root_bp = Some(root_bp);
+        state.base_next_generation = state.base_state.next_generation();
         state.base_invalidated_by_restart = false;
+        Ok(())
+    }
+
+    /// Like [`Self::confirm_pin`], additionally recording the base root's
+    /// `ObjSetRoot::next_generation` directly inside [`BaseRecord`] (used by
+    /// `seed_base_from_restore` so the very first send after restore/fork runs
+    /// target-only incrementally with zero base block reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_pin_with_next_gen(
+        &mut self,
+        agent_id: AgentId,
+        manifest_id: ManifestId,
+        base_logical_digest: [u8; DIGEST_128_LEN],
+        local_txg: Txg,
+        root_bp: BlkPtr,
+        lineage_id: LineageId,
+        next_generation: Option<u64>,
+    ) -> Result<(), StreamerError> {
+        self.confirm_pin(
+            agent_id,
+            manifest_id,
+            base_logical_digest,
+            local_txg,
+            root_bp,
+            lineage_id,
+        )?;
+        if let Some(g) = next_generation {
+            let state = self.agent_mut(agent_id)?;
+            state.base_state.set_from_pin_with_next_gen(
+                manifest_id,
+                base_logical_digest,
+                local_txg,
+                lineage_id,
+                g,
+            )?;
+            state.base_next_generation = Some(g);
+        }
         Ok(())
     }
 
@@ -1104,7 +1154,7 @@ impl CheckpointStreamer {
             .set_from_recv(received_manifest_id, summary)?;
         state.config.lineage_id = summary.header.lineage_id;
         state.base_root_bp = Some(root_bp);
-        state.base_next_generation = None;
+        state.base_next_generation = state.base_state.next_generation();
         state.base_invalidated_by_restart = false;
         Ok(())
     }
@@ -1694,40 +1744,13 @@ impl CheckpointStreamer {
         // are recorded accurately.
         let (final_result, final_release) = match outcome {
             Ok(bundle) => {
-                // Capture `target_root.next_generation` from cache (hit; zero extra disk I/O)
-                // so the next target-only incremental send can classify new/reused slots
-                // without reading old base blocks or bumping receiver `dnode.generation`.
-                let target_next_gen = if root_bp.is_hole() {
-                    Some(ObjSetRoot::empty().next_generation)
-                } else {
-                    let mut root_plain = alloc::vec![0u8; BLOCK_SIZE];
-                    let mut scratch = alloc::vec![0u8; BLOCK_SIZE];
-                    let rp: Result<&mut [u8; BLOCK_SIZE], _> = (&mut root_plain[..]).try_into();
-                    let sc: Result<&mut [u8; BLOCK_SIZE], _> = (&mut scratch[..]).try_into();
-                    if let (Ok(rp), Ok(sc)) = (rp, sc) {
-                        read_verified_block(
-                            &mut ro_io,
-                            &mut cache,
-                            &config.layout,
-                            &root_bp,
-                            rp,
-                            sc,
-                        )
-                        .ok()
-                        .and_then(|()| ObjSetRoot::decode(rp).ok())
-                        .map(|r| r.next_generation)
-                    } else {
-                        None
-                    }
-                };
+                let target_next_gen = bundle.summary.target_next_generation;
                 if let Some(state) = self.agents.get_mut(&agent_id) {
                     state.in_flight = None;
-                    if let Some(next_gen) = target_next_gen {
-                        if state.staged_next_gens.len() >= 8 {
-                            state.staged_next_gens.pop_front();
-                        }
-                        state.staged_next_gens.push_back((root_bp, next_gen));
+                    if state.staged_next_gens.len() >= 8 {
+                        state.staged_next_gens.pop_front();
                     }
+                    state.staged_next_gens.push_back((root_bp, target_next_gen));
                 }
                 match mode {
                     SendMode::Full => {
@@ -4329,6 +4352,7 @@ mod tests {
             record_count: 0,
             object_count: 0,
             write_count: 0,
+            target_next_generation: 1,
         };
         let bundle = sink.finalize(summary).unwrap();
         assert_eq!(bundle.packs.len(), 2);

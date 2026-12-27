@@ -975,15 +975,24 @@ impl P0BootInfo {
         if self.ckpt_enabled > 1 || self.ckpt_pad != [0; 3] || self.ckpt_pad2 != 0 {
             return Err(HvStatus::Einval);
         }
-        if self.ckpt_enabled != 0
-            && (self.net_enabled == 0
-                || self.ckpt_s3_port == 0
-                || self.ckpt_coord_port == 0
-                || self.ckpt_kms_port == 0
-                || self.ckpt_server_ipv4 == [0; 4]
-                || self.ckpt_lineage_id == [0; 16])
-        {
-            return Err(HvStatus::Einval);
+        if self.ckpt_enabled != 0 {
+            if self.ckpt_lineage_id == [0; 16] {
+                return Err(HvStatus::Einval);
+            }
+            let all_endpoints_zero = self.ckpt_s3_port == 0
+                && self.ckpt_coord_port == 0
+                && self.ckpt_kms_port == 0
+                && self.ckpt_server_ipv4 == [0; 4];
+            let allow_mock_bringup = cfg!(feature = "test-console") && all_endpoints_zero;
+            if !allow_mock_bringup
+                && (self.net_enabled == 0
+                    || self.ckpt_s3_port == 0
+                    || self.ckpt_coord_port == 0
+                    || self.ckpt_kms_port == 0
+                    || self.ckpt_server_ipv4 == [0; 4])
+            {
+                return Err(HvStatus::Einval);
+            }
         }
         Ok(())
     }

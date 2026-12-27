@@ -430,6 +430,7 @@ pub fn send_incremental<D: BlockIo, S: StreamSink>(
         record_count,
         object_count,
         write_count,
+        target_next_generation: target_root.next_generation,
     })
 }
 
@@ -1202,44 +1203,6 @@ impl<D: BlockIo> DiffWalker<'_, D> {
     }
 }
 
-/// Streams an incremental SnapFS dataset delta from `(base_manifest_id,
-/// base_logical_digest, base_txg)` to `target_root_bp` **reading zero blocks of
-/// the old base tree** (`docs/skyuos-design.md` §6.3).
-///
-/// The caller must guarantee the §6.3 ancestry precondition: the sending pool's
-/// live dataset passed through the base manifest at local `base_txg` and reached
-/// `target_root_bp` by CoW alone. Rejects any `birth_txg` regression
-/// (`base_txg > target_root_bp.birth_txg`) before performing I/O.
-///
-/// Because this sender reads only `target_root_bp` and its rewritten subtrees
-/// (`birth_txg > base_txg`), old base blocks overwritten or freed after
-/// `SnapRelease` do not prevent incremental streaming.
-#[allow(clippy::too_many_arguments)]
-pub fn send_incremental_from_base<D: BlockIo, S: StreamSink>(
-    io: &mut D,
-    cache: &mut BlockCache,
-    layout: &PoolLayout,
-    base_manifest_id: ManifestId,
-    base_logical_digest: [u8; 16],
-    base_txg: Txg,
-    target_root_bp: &BlkPtr,
-    lineage_id: [u8; 16],
-    sink: &mut S,
-) -> Result<SendSummary, SendError<S::Error>> {
-    send_incremental_from_base_inner(
-        io,
-        cache,
-        layout,
-        base_manifest_id,
-        base_logical_digest,
-        base_txg,
-        None,
-        target_root_bp,
-        lineage_id,
-        sink,
-    )
-}
-
 /// Target-only incremental sender (`docs/skyuos-design.md` §6.3) using the
 /// base root's exact `next_generation` counter so rewritten pre-existing
 /// objects emit `replace: false` (preserving receiver `dnode.generation` for
@@ -1266,7 +1229,7 @@ pub fn send_incremental_from_base_with_next_gen<D: BlockIo, S: StreamSink>(
         base_manifest_id,
         base_logical_digest,
         base_txg,
-        Some(base_next_generation),
+        base_next_generation,
         target_root_bp,
         lineage_id,
         sink,
@@ -1281,7 +1244,7 @@ fn send_incremental_from_base_inner<D: BlockIo, S: StreamSink>(
     base_manifest_id: ManifestId,
     base_logical_digest: [u8; 16],
     base_txg: Txg,
-    base_next_generation: Option<u64>,
+    base_next_generation: u64,
     target_root_bp: &BlkPtr,
     lineage_id: [u8; 16],
     sink: &mut S,
@@ -1431,13 +1394,7 @@ fn send_incremental_from_base_inner<D: BlockIo, S: StreamSink>(
                         }
                         validate_dnode_root_canonical(&target_dnode)?;
 
-                        let is_replace = match base_next_generation {
-                            Some(next_gen) => target_dnode.generation >= next_gen,
-                            None => {
-                                target_dnode.root_bp.is_hole()
-                                    || target_dnode.root_bp.birth_txg > base_txg
-                            }
-                        };
+                        let is_replace = target_dnode.generation >= base_next_generation;
 
                         if is_replace {
                             free_objs.flush(sink, &mut record_count)?;
@@ -1580,33 +1537,8 @@ fn send_incremental_from_base_inner<D: BlockIo, S: StreamSink>(
         record_count,
         object_count,
         write_count,
+        target_next_generation: target_root.next_generation,
     })
-}
-
-/// Guarded target-only incremental sender validated against [`crate::AgentBaseState`].
-///
-/// Requires a recorded fast-path [`crate::BaseRecord`] matching `lineage_id`
-/// with `record.local_txg <= target_root_bp.birth_txg`, and reads **zero** blocks
-/// of the old base tree (`docs/skyuos-design.md` §6.3).
-pub fn send_incremental_from_base_record<D: BlockIo, S: StreamSink>(
-    io: &mut D,
-    cache: &mut BlockCache,
-    layout: &PoolLayout,
-    base_state: &crate::AgentBaseState,
-    target_root_bp: &BlkPtr,
-    lineage_id: crate::LineageId,
-    sink: &mut S,
-) -> Result<SendSummary, crate::BaseSendError<S::Error>> {
-    send_incremental_from_base_record_inner(
-        io,
-        cache,
-        layout,
-        base_state,
-        None,
-        target_root_bp,
-        lineage_id,
-        sink,
-    )
 }
 
 /// Guarded target-only incremental sender using the base root's exact
@@ -1628,7 +1560,7 @@ pub fn send_incremental_from_base_record_with_next_gen<D: BlockIo, S: StreamSink
         cache,
         layout,
         base_state,
-        Some(base_next_generation),
+        base_next_generation,
         target_root_bp,
         lineage_id,
         sink,
@@ -1641,7 +1573,7 @@ fn send_incremental_from_base_record_inner<D: BlockIo, S: StreamSink>(
     cache: &mut BlockCache,
     layout: &PoolLayout,
     base_state: &crate::AgentBaseState,
-    base_next_generation: Option<u64>,
+    base_next_generation: u64,
     target_root_bp: &BlkPtr,
     lineage_id: crate::LineageId,
     sink: &mut S,
@@ -3446,7 +3378,6 @@ mod tests {
     #[test]
     fn target_only_incremental_round_trips_with_base_blocks_zeroed() {
         use crate::base_record::AgentBaseState;
-        use crate::fs::{CreateAttrs, FsOps, SnapFs};
         use crate::recv::{recv_bytes, RecvOptions};
         use crate::txg::Pool;
 
@@ -3517,6 +3448,7 @@ mod tests {
             io: &mut MemBlockIo,
             layout: &PoolLayout,
             base_state: &AgentBaseState,
+            base_next_gen: u64,
             target_root_bp: &BlkPtr,
             lineage: [u8; 16],
         ) -> (Vec<u8>, SendSummary) {
@@ -3526,11 +3458,12 @@ mod tests {
                 wire.extend_from_slice(chunk);
                 Ok::<(), Infallible>(())
             });
-            let summary = send_incremental_from_base_record(
+            let summary = send_incremental_from_base_record_with_next_gen(
                 io,
                 &mut cache,
                 layout,
                 base_state,
+                base_next_gen,
                 target_root_bp,
                 lineage,
                 &mut sink,
@@ -3583,6 +3516,7 @@ mod tests {
 
             if let Some(prev_io) = base_snapshot {
                 let prev_base = *base_state.current().unwrap();
+                let prev_next_gen = prev_base.next_generation.unwrap();
                 let mut poisoned = MemBlockIo {
                     blocks: src_io.blocks.clone(),
                     read_blocks: BTreeSet::new(),
@@ -3599,6 +3533,7 @@ mod tests {
                     &mut poisoned,
                     &layout,
                     base_state,
+                    prev_next_gen,
                     &target_root,
                     lineage,
                 );
@@ -3624,11 +3559,12 @@ mod tests {
                     "{label}: logical digest mismatch"
                 );
                 base_state
-                    .set_from_pin(
+                    .set_from_pin_with_next_gen(
                         mid,
                         sum.header.target_root_logical,
                         target_root.birth_txg,
                         lineage,
+                        sum.target_next_generation,
                     )
                     .unwrap();
             } else {
@@ -3645,11 +3581,12 @@ mod tests {
                     "{label}"
                 );
                 base_state
-                    .set_from_pin(
+                    .set_from_pin_with_next_gen(
                         mid,
                         sum.header.target_root_logical,
                         target_root.birth_txg,
                         lineage,
+                        sum.target_next_generation,
                     )
                     .unwrap();
             }
@@ -3710,8 +3647,14 @@ mod tests {
         );
 
         // 2. Unchanged target_txg == base_txg (zero data edits).
-        let (same_bytes, same_sum) =
-            send_target_only_bytes(&mut src_io, &layout, &base_state, &last_root_bp, lineage);
+        let (same_bytes, same_sum) = send_target_only_bytes(
+            &mut src_io,
+            &layout,
+            &base_state,
+            base_state.next_generation().unwrap(),
+            &last_root_bp,
+            lineage,
+        );
         assert_eq!(same_sum.write_count, 0);
         let recv_same = recv_bytes(
             &mut dst,
@@ -3730,7 +3673,7 @@ mod tests {
             same_sum.header.target_root_logical
         );
 
-        // 3. Overwrite, setattr-only, punch-hole, height collapse 2->1, truncate.
+        // 3. Overwrite, setattr-only, punch-hole (indirect hole child -> FREE!), height collapse 2->1, truncate.
         let b0_new = pattern_block(0x40, 0);
         src.write_object_block(&mut src_io, h_a, 0, &b0_new, None, false)
             .unwrap();
@@ -3750,7 +3693,7 @@ mod tests {
             "overwrite+setattr+collapse-2->1+truncate",
         );
 
-        // 4. Re-grow 1 -> 2 (block 20) + punch hole in block 0 of h_a (root becomes hole).
+        // 4. Re-grow 1 -> 2 (block 20) + punch hole in block 0 of h_a (root becomes hole -> FREE(0,1)!).
         let b20 = pattern_block(0x50, 20);
         src.write_object_block(&mut src_io, h_b, 20, &b20, Some(21 * blk), false)
             .unwrap();
@@ -3764,10 +3707,83 @@ mod tests {
             Some(snap2),
             "regrow-1->2+root-hole",
         );
+        // Verify indirect-block hole child (h_b block 10 is zeroed, block 20 is b20).
+        let mut read_b = [0u8; BLOCK_SIZE];
+        let hb_dnode = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            os.read_dnode(h_b.id, &mut dst_io, ca, &l).unwrap().unwrap()
+        };
+        let hb_h = ObjHandle::new(h_b.id, hb_dnode.generation);
+        dst.read_object_block(&mut dst_io, hb_h, 10, &mut read_b)
+            .unwrap();
+        assert!(
+            read_b.iter().all(|&b| b == 0),
+            "indirect hole block 10 must be zero"
+        );
+        dst.read_object_block(&mut dst_io, hb_h, 20, &mut read_b)
+            .unwrap();
+        assert_eq!(read_b, b20, "block 20 must match b20");
+        // Verify root-hole FREE (h_a block 0 is zeroed).
+        let ha_dnode = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            os.read_dnode(h_a.id, &mut dst_io, ca, &l).unwrap().unwrap()
+        };
+        assert!(
+            ha_dnode.root_bp.is_hole(),
+            "h_a root_bp must be hole after FREE(0,1)"
+        );
+
+        // 4b. Re-verify indirect hole FREE directly without collapse (stay at nlevels == 2:
+        //     punch block 20 leaving block 0 and block 65 -> block 20 becomes a hole inside
+        //     the rewritten indirect block!).
+        let b65 = pattern_block(0x77, 65);
+        src.write_object_block(&mut src_io, h_b, 65, &b65, Some(66 * blk), false)
+            .unwrap();
+        let (snap3b, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap3),
+            "grow-block-65-for-indirect-hole",
+        );
+        src.punch_hole(&mut src_io, h_b, 20, 1, false).unwrap();
+        let (snap3c, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap3b),
+            "indirect-hole-child-FREE",
+        );
+        let hb_h2 = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            ObjHandle::new(
+                h_b.id,
+                os.read_dnode(h_b.id, &mut dst_io, ca, &l)
+                    .unwrap()
+                    .unwrap()
+                    .generation,
+            )
+        };
+        dst.read_object_block(&mut dst_io, hb_h2, 20, &mut read_b)
+            .unwrap();
+        assert!(
+            read_b.iter().all(|&b| b == 0),
+            "indirect hole child block 20 must be freed to zero"
+        );
+        dst.read_object_block(&mut dst_io, hb_h2, 65, &mut read_b)
+            .unwrap();
+        assert_eq!(read_b, b65, "block 65 must remain intact");
 
         // 5. Advance 20 empty TXGs so base_txg >> next_generation, then unlink h_c
         //    and reuse its slot with a DIFFERENT ObjectType (FileData -> Directory).
-        let mut snap_mid = snap3;
+        let mut snap_mid = snap3c;
         for _ in 0..20 {
             let (s, _) = step_verify(
                 &mut src,
@@ -3812,11 +3828,12 @@ mod tests {
 
         // Also sanity-check empty base_state error path.
         let mut sink = EncodedStreamSink::new(|_c: &[u8]| Ok::<(), Infallible>(()));
-        let err = send_incremental_from_base_record(
+        let err = send_incremental_from_base_record_with_next_gen(
             &mut src_io,
             &mut BlockCache::new(8).unwrap(),
             &layout,
             &AgentBaseState::new(),
+            1,
             &last_root_bp,
             lineage,
             &mut sink,
@@ -3826,15 +3843,190 @@ mod tests {
             err,
             crate::BaseSendError::Base(crate::BaseRecordError::NoBase)
         ));
-        let _ = (
-            CreateAttrs {
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                now_ns: 0,
+    }
+
+    #[test]
+    fn snapfs_reopen_and_read_transient_create_unlink_and_overwrite() {
+        use crate::base_record::AgentBaseState;
+        use crate::fs::{CreateAttrs, FsOps, SnapFs};
+        use crate::recv::{recv_bytes, RecvOptions};
+        use crate::txg::Pool;
+
+        let layout = make_layout(512);
+        let lineage = [0xCD; 16];
+        let file_attrs = CreateAttrs {
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            now_ns: 100,
+        };
+
+        let send_full_wire = |io: &mut MemBlockIo, root_bp: &BlkPtr| {
+            let mut cache = BlockCache::new(64).unwrap();
+            let mut wire = Vec::new();
+            let mut sink = EncodedStreamSink::new(|c: &[u8]| {
+                wire.extend_from_slice(c);
+                Ok::<(), Infallible>(())
+            });
+            let sum =
+                crate::send_full(io, &mut cache, &layout, root_bp, lineage, &mut sink).unwrap();
+            (wire, sum)
+        };
+        let send_inc_wire =
+            |io: &mut MemBlockIo, base: &AgentBaseState, base_next_gen: u64, root_bp: &BlkPtr| {
+                let mut cache = BlockCache::new(64).unwrap();
+                let mut wire = Vec::new();
+                let mut sink = EncodedStreamSink::new(|c: &[u8]| {
+                    wire.extend_from_slice(c);
+                    Ok::<(), Infallible>(())
+                });
+                let sum = send_incremental_from_base_record_with_next_gen(
+                    io,
+                    &mut cache,
+                    &layout,
+                    base,
+                    base_next_gen,
+                    root_bp,
+                    lineage,
+                    &mut sink,
+                )
+                .unwrap();
+                (wire, sum)
+            };
+        let read_all = |fs: &mut SnapFs<MemBlockIo>, path: &str| -> Vec<u8> {
+            let entry = fs.lookup_path(path.as_bytes()).unwrap();
+            let st = fs.getattr(entry.handle).unwrap();
+            let mut out = vec![0u8; st.size as usize];
+            if !out.is_empty() {
+                let n = fs.read(entry.handle, 0, &mut out).unwrap();
+                out.truncate(n);
+            }
+            out
+        };
+
+        // 1. Create /file and sync -> full send to BOTH dst_full and dst_inc.
+        let src_io = MemBlockIo::new(layout.total_blocks());
+        let mut src = SnapFs::format(src_io, layout, [0x11; 32], 16, 10, false).unwrap();
+        let root = src.root();
+        let e_file = src.create(root, b"file", file_attrs).unwrap();
+        src.write(e_file, 0, b"hello-v1", 101).unwrap();
+        src.sync(102).unwrap();
+        let bp0 = src.pool().last_uberblock().unwrap().root_bp;
+        let (full0_wire, full0_sum) = send_full_wire(src.io_mut(), &bp0);
+        let mut base = AgentBaseState::with_lineage(lineage);
+        base.set_from_pin_with_next_gen(
+            manifest_id(1),
+            full0_sum.header.target_root_logical,
+            bp0.birth_txg,
+            lineage,
+            full0_sum.target_next_generation,
+        )
+        .unwrap();
+
+        let mut dst_inc_io = MemBlockIo::new(layout.total_blocks());
+        let mut dst_inc = Pool::new_empty(layout, [0x22; 32], 64).unwrap();
+        let r0 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &full0_wire,
+            RecvOptions::full(Some(full0_sum.root_dir_id), false, 200),
+        )
+        .unwrap();
+        assert_eq!(r0.root_logical_blake3, full0_sum.header.target_root_logical);
+
+        // 2. Transient create & unlink /temp (consumes a sender generation unseen on dst!),
+        //    create /new, overwrite /file, sync -> target-only inc AND full send.
+        let e_tmp = src.create(root, b"temp", file_attrs).unwrap();
+        src.write(e_tmp, 0, b"gone", 110).unwrap();
+        src.unlink(root, b"temp", 111).unwrap();
+        let e_new = src.create(root, b"new", file_attrs).unwrap();
+        src.write(e_new, 0, b"brand-new-payload", 112).unwrap();
+        src.write(e_file, 0, b"hello-v2-overwritten", 113).unwrap();
+        src.sync(114).unwrap();
+        let bp1 = src.pool().last_uberblock().unwrap().root_bp;
+
+        // 2a. Target-only incremental send -> recv -> SnapFs::open -> lookup/getattr/read!
+        let (inc1_wire, inc1_sum) =
+            send_inc_wire(src.io_mut(), &base, base.next_generation().unwrap(), &bp1);
+        let r1 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &inc1_wire,
+            RecvOptions::incremental(manifest_id(1), Some(inc1_sum.root_dir_id), false, 201),
+        )
+        .unwrap();
+        assert_eq!(r1.root_logical_blake3, inc1_sum.header.target_root_logical);
+        let mut reopened_inc = SnapFs::open(
+            MemBlockIo {
+                blocks: dst_inc_io.blocks.clone(),
+                read_blocks: BTreeSet::new(),
+                reads: 0,
             },
-            core::any::type_name::<SnapFs<MemBlockIo>>(),
+            layout,
+            None,
+            16,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_all(&mut reopened_inc, "/new"), b"brand-new-payload");
+        assert_eq!(
+            read_all(&mut reopened_inc, "/file"),
+            b"hello-v2-overwritten"
         );
-        let _ = <SnapFs<MemBlockIo> as FsOps>::sync;
+        assert!(reopened_inc.lookup_path(b"/temp").is_err());
+
+        // 2b. Full send of the same transient-gen state -> recv -> SnapFs::open -> read!
+        let (full1_wire, full1_sum) = send_full_wire(src.io_mut(), &bp1);
+        let mut dst_full_io = MemBlockIo::new(layout.total_blocks());
+        let mut dst_full = Pool::new_empty(layout, [0x33; 32], 64).unwrap();
+        let rf = recv_bytes(
+            &mut dst_full,
+            &mut dst_full_io,
+            &full1_wire,
+            RecvOptions::full(Some(full1_sum.root_dir_id), false, 300),
+        )
+        .unwrap();
+        assert_eq!(rf.root_logical_blake3, full1_sum.header.target_root_logical);
+        let mut reopened_full = SnapFs::open(dst_full_io, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_all(&mut reopened_full, "/new"), b"brand-new-payload");
+        assert_eq!(
+            read_all(&mut reopened_full, "/file"),
+            b"hello-v2-overwritten"
+        );
+
+        // 2c. Plain overwrite of /file -> target-only inc -> recv -> reopen -> read!
+        base.set_from_pin_with_next_gen(
+            manifest_id(2),
+            inc1_sum.header.target_root_logical,
+            bp1.birth_txg,
+            lineage,
+            inc1_sum.target_next_generation,
+        )
+        .unwrap();
+        let e_file2 = src.lookup_path(b"/file").unwrap().handle;
+        src.write(e_file2, 0, b"hello-v3-overwritten", 120).unwrap();
+        src.sync(121).unwrap();
+        let bp2 = src.pool().last_uberblock().unwrap().root_bp;
+        let (inc2_wire, inc2_sum) =
+            send_inc_wire(src.io_mut(), &base, base.next_generation().unwrap(), &bp2);
+        let r2 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &inc2_wire,
+            RecvOptions::incremental(manifest_id(2), Some(inc2_sum.root_dir_id), false, 202),
+        )
+        .unwrap();
+        assert_eq!(r2.root_logical_blake3, inc2_sum.header.target_root_logical);
+        let mut reopened_inc2 = SnapFs::open(dst_inc_io, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_all(&mut reopened_inc2, "/file"),
+            b"hello-v3-overwritten"
+        );
+        assert_eq!(read_all(&mut reopened_inc2, "/new"), b"brand-new-payload");
     }
 }

@@ -1173,6 +1173,45 @@ impl ObjSet {
         Ok(())
     }
 
+    /// Returns the pending monotonic `next_generation` counter.
+    #[inline]
+    pub const fn pending_next_generation(&self) -> u64 {
+        self.pending_next_generation
+    }
+
+    /// Synchronizes a live user object's `generation` field during `recv` so
+    /// incoming directory entries referencing `(id, entry.generation)` remain
+    /// valid handles after commit. Advances `pending_next_generation` past
+    /// `generation` without altering `logical_blake3` (`DOMAIN_DNODE_BLOCK`
+    /// excludes `Dnode::generation`).
+    pub(crate) fn sync_dnode_generation<D: BlockIo>(
+        &mut self,
+        id: ObjectId,
+        generation: u64,
+        io: &mut D,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+    ) -> Result<(), ObjSetError> {
+        if id.is_meta_dnode() {
+            return Err(ObjSetError::MetaDnodeReserved);
+        }
+        if generation == 0 {
+            return Err(ObjSetError::InvalidNextGeneration(0));
+        }
+        let Some(mut dnode) = self.read_dnode(id, io, cache, layout)? else {
+            return Err(ObjSetError::ObjectNotFound(id));
+        };
+        if dnode.generation != generation {
+            dnode.generation = generation;
+            self.dirty_slots.insert(id, dnode);
+        }
+        let next = generation.saturating_add(1);
+        if next > self.pending_next_generation {
+            self.pending_next_generation = next;
+        }
+        Ok(())
+    }
+
     /// Sets the dataset root directory ID to a live [`ObjectType::Directory`]
     /// handle.
     pub fn set_root_dir<D: BlockIo>(

@@ -138,6 +138,8 @@ pub struct RecvSummary {
     /// Number of prior-TXG freed blocks enqueued into [`ReleaseTracker`]
     /// (`0` when no tracker was supplied).
     pub enqueued_frees: usize,
+    /// Receiving pool's `ObjSetRoot::next_generation` after commit.
+    pub local_next_generation: u64,
 }
 
 /// Errors returned by SnapFS `recv`.
@@ -194,6 +196,17 @@ pub enum RecvError {
     },
     /// Raw `WRITE` record targeted reserved [`ObjectId::META_DNODE`].
     MetaDnodeWriteForbidden,
+    /// Two directory entries referenced the same child object with different generations.
+    ConflictingDirectoryGeneration {
+        /// Child object ID referenced by multiple directory entries.
+        child_id: ObjectId,
+        /// First observed generation in directory entries.
+        expected: u64,
+        /// Conflicting generation in a subsequent directory entry.
+        found: u64,
+    },
+    /// Directory decode error while synchronizing restored child generations.
+    Dir(crate::DirError),
     /// Stream framing or per-record validation error.
     Stream(StreamError),
     /// Dnode height or validation error.
@@ -269,6 +282,16 @@ impl fmt::Display for RecvError {
             Self::MetaDnodeWriteForbidden => {
                 f.write_str("raw WRITE record targeting META_DNODE (0) is forbidden")
             }
+            Self::ConflictingDirectoryGeneration {
+                child_id,
+                expected,
+                found,
+            } => write!(
+                f,
+                "directory entries disagree on object {} generation: {expected} vs {found}",
+                child_id.get()
+            ),
+            Self::Dir(err) => write!(f, "recv directory decode error: {err}"),
             Self::Stream(err) => write!(f, "recv stream error: {err}"),
             Self::Dnode(err) => write!(f, "recv dnode error: {err}"),
             Self::ObjSet(err) => write!(f, "recv ObjSet error: {err}"),
@@ -471,6 +494,7 @@ fn recv_stream_inner(
         frees_applied: stats.frees_applied,
         commit,
         enqueued_frees,
+        local_next_generation: pool.objset().pending_next_generation(),
     })
 }
 
@@ -619,6 +643,8 @@ impl RecvApplier {
         }
 
         self.flush_writes(pool, io)?;
+
+        sync_directory_child_generations(pool, io)?;
 
         if let Some(root_dir_id) = self.opts.root_dir_id {
             set_root_dir_id(pool, io, root_dir_id)?;
@@ -805,6 +831,86 @@ fn live_handle(
         return Err(RecvError::ObjectNotFound(id));
     };
     Ok(ObjHandle::new(id, dnode.generation))
+}
+
+/// Aligns every live child dnode's `generation` field with the generation
+/// recorded in incoming `ObjectType::Directory` entries, advancing
+/// `pending_next_generation` past the maximum observed generation and rejecting
+/// conflicting generations for the same `child_id`.
+///
+/// Safe with respect to placement-independent verification because
+/// `DOMAIN_DNODE_BLOCK` excludes `Dnode::generation`.
+fn sync_directory_child_generations(
+    pool: &mut Pool,
+    io: &mut impl BlockIo,
+) -> Result<(), RecvError> {
+    let ids = live_object_ids_in_pool(pool, io, 1, MAX_OBJECT_COUNT)?;
+    let mut expected_gens: alloc::collections::BTreeMap<ObjectId, u64> =
+        alloc::collections::BTreeMap::new();
+    let mut blk_buf = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
+
+    for dir_id in ids {
+        let Some(dnode) = read_dnode_in_pool(pool, io, dir_id)? else {
+            continue;
+        };
+        if dnode.obj_type != ObjectType::Directory || dnode.size == 0 {
+            continue;
+        }
+        let dir_handle = ObjHandle::new(dir_id, dnode.generation);
+        let size = usize::try_from(dnode.size)
+            .map_err(|_| RecvError::ObjSet(ObjSetError::ObjectNotFound(dir_id)))?;
+        let mut dir_bytes = Vec::with_capacity(size);
+        let nblocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
+        for blk_idx in 0..nblocks {
+            pool.read_object_block(io, dir_handle, blk_idx, &mut blk_buf)?;
+            let remaining = size.saturating_sub(dir_bytes.len());
+            let take = remaining.min(BLOCK_SIZE);
+            dir_bytes.extend_from_slice(&blk_buf[..take]);
+        }
+        let entries = match crate::dir::decode_dir_entries(&dir_bytes) {
+            Ok(entries) => entries,
+            Err(crate::DirError::InvalidMagic(_)) => continue,
+            Err(err) => return Err(RecvError::Dir(err)),
+        };
+        for entry in entries {
+            let child_id = entry.handle.id;
+            let entry_gen = entry.handle.generation;
+            if child_id.is_meta_dnode() || entry_gen == 0 {
+                continue;
+            }
+            if let Some(&prev) = expected_gens.get(&child_id) {
+                if prev != entry_gen {
+                    return Err(RecvError::ConflictingDirectoryGeneration {
+                        child_id,
+                        expected: prev,
+                        found: entry_gen,
+                    });
+                }
+            } else {
+                expected_gens.insert(child_id, entry_gen);
+            }
+        }
+    }
+
+    for (child_id, target_gen) in expected_gens {
+        let Some(child_dnode) = read_dnode_in_pool(pool, io, child_id)? else {
+            continue;
+        };
+        if child_dnode.generation != target_gen {
+            let layout = *pool.layout();
+            let (objset, cache) = pool.objset_and_cache_mut();
+            objset
+                .sync_dnode_generation(child_id, target_gen, io, cache, &layout)
+                .map_err(|err| {
+                    let recv_err = RecvError::ObjSet(err);
+                    if recv_err.is_io_error() {
+                        pool.fail_volume();
+                    }
+                    recv_err
+                })?;
+        }
+    }
+    Ok(())
 }
 
 fn live_object_ids_in_pool(

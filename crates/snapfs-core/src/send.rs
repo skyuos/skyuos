@@ -145,6 +145,12 @@ pub struct SendSummary {
     pub object_count: u64,
     /// Number of non-hole `WRITE` data blocks emitted across all user objects.
     pub write_count: u64,
+    /// Sender `ObjSetRoot::next_generation` of the verified target root.
+    ///
+    /// Recorded by `streamer.rs` / callers into `BaseRecord::next_generation`
+    /// so target-only incremental sends (`§6.3`) classify new/reused slots
+    /// without an extra post-send root read.
+    pub target_next_generation: u64,
 }
 
 /// Errors returned by [`send_full`] when verifying or streaming an object set.
@@ -549,6 +555,7 @@ pub fn send_full<D: BlockIo, S: StreamSink>(
         record_count,
         object_count,
         write_count,
+        target_next_generation: root.next_generation,
     })
 }
 

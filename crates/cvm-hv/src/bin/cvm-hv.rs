@@ -562,12 +562,8 @@ mod boot {
             cvm_hv::p0_gate::arch::install_event_irq_stubs(frames.trampoline_hpa)
                 .expect("install core 0 event IRQ stubs");
             let mut idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
+            cvm_hv::p0_gate::arch::register_tlb_shootdown_hook(cvm_hv_tlb_shootdown_handler);
             cvm_hv::p0_gate::arch::install_event_irq_gates(&mut idt);
-            idt.entries[usize::from(cvm_hv::partition_lifecycle::TLB_SHOOTDOWN_VECTOR)] =
-                cvm_hv::entry_area::IdtEntry::interrupt_gate(
-                    tlb_shootdown_isr as *const () as usize as u64,
-                    0,
-                );
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 0 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
@@ -672,12 +668,10 @@ mod boot {
                 .expect("install core 1 syscall trampoline");
             let exc_handlers = cvm_hv::exceptions::install_exception_stubs(frames.trampoline_hpa)
                 .expect("install core 1 exception stubs");
+            cvm_hv::p0_gate::arch::install_event_irq_stubs(frames.trampoline_hpa)
+                .expect("install core 1 event IRQ stubs");
             let mut idt = cvm_hv::exceptions::build_core_idt(&exc_handlers, stub_va);
-            idt.entries[usize::from(cvm_hv::partition_lifecycle::TLB_SHOOTDOWN_VECTOR)] =
-                cvm_hv::entry_area::IdtEntry::interrupt_gate(
-                    tlb_shootdown_isr as *const () as usize as u64,
-                    0,
-                );
+            cvm_hv::p0_gate::arch::install_event_irq_gates(&mut idt);
             cvm_hv::exceptions::verify_entry_area_exception_idt(&idt)
                 .expect("verify core 1 exception IDT");
             core::ptr::write(gdt_direct_va as *mut Gdt, gdt);
@@ -2764,8 +2758,23 @@ mod boot {
             let dma_base_hpa = agent_hpa + HV30_AGENT_KERNEL_LEN;
             let dma_base_ptr = dma_base_hpa as *const u8;
 
-            // Choose disjoint synthetic 2 MiB-aligned metadata ranges well above HV30 buffers.
-            let p0_hpa = 0x0500_0000u64;
+            // Choose disjoint synthetic 2 MiB-aligned metadata ranges strictly above
+            // `__bss_end` (all linked static buffers in both debug and release ELFs).
+            extern "C" {
+                static __bss_end: u8;
+            }
+            let align_up_2m =
+                |v: u64| -> u64 { (v + LARGE_PAGE_SIZE - 1) & !(LARGE_PAGE_SIZE - 1) };
+            let bss_end = core::ptr::addr_of!(__bss_end) as u64;
+            let meta_base = align_up_2m(bss_end);
+            let hv_reserved_base = meta_base;
+            let swiotlb_base = hv_reserved_base + 0x0080_0000;
+            let p0_hpa = swiotlb_base + 0x0080_0000;
+            assert!(
+                p0_hpa + LARGE_PAGE_SIZE <= 256 * 1024 * 1024,
+                "HV30 synthetic regions exceed 256 MiB QEMU RAM (end={:#x})",
+                p0_hpa + LARGE_PAGE_SIZE
+            );
             // Safety: core 0 owns all HV30_* static slots exclusively during boot conformance check.
             let (map, boot_info, pt_mem, scheduler) = unsafe {
                 (
@@ -2775,8 +2784,8 @@ mod boot {
                     &mut *HV30_SCHEDULER.0.get(),
                 )
             };
-            map.hv_reserved = HpaRange::new(0x0400_0000, 0x0080_0000);
-            map.swiotlb = HpaRange::new(0x0480_0000, 0x0080_0000);
+            map.hv_reserved = HpaRange::new(hv_reserved_base, 0x0080_0000);
+            map.swiotlb = HpaRange::new(swiotlb_base, 0x0080_0000);
             map.pt_pool = PtFramePool::new(HpaRange::new(pt_pool_hpa, HV30_PT_POOL_BYTES as u64));
             map.p0_worker_cores = [0; MAX_P0_WORKERS];
             map.p0_worker_count = 1;
@@ -3293,59 +3302,46 @@ mod boot {
         cvm_hv::partition_lifecycle::TlbShootdownMailbox::new(),
     ];
 
-    core::arch::global_asm!(
-        r#"
-        .global tlb_shootdown_isr
-        tlb_shootdown_isr:
-            push rax
-            push rcx
-            push rdx
-            push rsi
-            push rdi
-            push r8
-            push r9
-            push r10
-            push r11
-            mov r11, rsp
-            and rsp, -16
-            push r11
-            sub rsp, 8
-            call {handler}
-            add rsp, 8
-            pop r11
-            mov rsp, r11
-            pop r11
-            pop r10
-            pop r9
-            pop r8
-            pop rdi
-            pop rsi
-            pop rdx
-            pop rcx
-            pop rax
-            iretq
-        "#,
-        handler = sym cvm_hv_tlb_shootdown_handler,
-    );
-
-    extern "C" {
-        fn tlb_shootdown_isr();
-    }
-
     extern "C" fn cvm_hv_tlb_shootdown_handler() {
         const META_CORE_ID_OFF: u64 = 24; // offset_of!(TrampolineMeta, core_id)
-                                          // Safety: called only from CPL0 interrupt gate with core ENTRY_AREA mapped.
+        const CR4_PCIDE_BIT: u64 = 1 << 17;
+        // Safety: called strictly via HV17 entry-area CR3-switching trampoline on hv_cr3[c].
         let core_id = unsafe {
             core::ptr::read_volatile((ENTRY_AREA_META_VA + META_CORE_ID_OFF) as *const u64)
         } as usize;
         if let Some(mb) = CORE_TLB_MAILBOXES.get(core_id) {
-            mb.handle_local_irq(|_pcid| {
-                // Reload CR3 to guarantee complete local TLB invalidation on QEMU TCG
-                // and CPUs without INVPCID enabled in CR4.PCIDE.
-                // Safety: running at CPL0 with active valid hypervisor CR3.
+            mb.handle_local_irq(|pcid| {
+                // Safety: running at CPL0 with valid hv_cr3[c].
+                let cr4: u64;
                 unsafe {
-                    let cr3 = gdt_idt::read_cr3();
-                    gdt_idt::write_cr3(cr3);
+                    core::arch::asm!("mov {cr4}, cr4", cr4 = out(reg) cr4, options(nomem, nostack));
+                }
+                if (cr4 & CR4_PCIDE_BIT) != 0 {
+                    // PCID enabled: MUST issue targeted SingleContext INVPCID (fail closed if absent).
+                    let leaf7 = cvm_hv::smp::cpuid_count(7, 0);
+                    assert!(
+                        (leaf7.ebx & (1 << 10)) != 0,
+                        "TLB shootdown requires INVPCID when CR4.PCIDE == 1"
+                    );
+                    let desc = cvm_hv::mmu_map::InvpcidDescriptor::for_context(pcid);
+                    let kind: u64 = 1; // INVPCID SingleContext
+                                       // Safety: INVPCID support checked above, CPL0, valid 128-bit descriptor.
+                    unsafe {
+                        core::arch::asm!(
+                            "invpcid {kind}, [{desc}]",
+                            kind = in(reg) kind,
+                            desc = in(reg) &desc,
+                            options(nostack, readonly),
+                        );
+                    }
+                } else {
+                    // Precondition: CR4.PCIDE == 0, so reloading CR3 invalidates all non-global TLB entries.
+                    assert_eq!(cr4 & CR4_PCIDE_BIT, 0);
+                    // Safety: running at CPL0 with active valid hypervisor CR3.
+                    unsafe {
+                        let cr3 = gdt_idt::read_cr3();
+                        gdt_idt::write_cr3(cr3);
+                    }
                 }
             });
         }
@@ -3978,12 +3974,20 @@ mod boot {
             CORE_TLB_MAILBOXES[1].handled_count() > handled_before,
             "AP 1 must have handled remote TLB shootdown IPI"
         );
-        // Safety: inspect exclusively owned static buffers.
+        // Safety: inspect exclusively owned 2 MiB-aligned static buffers.
         unsafe {
-            let ram = core::slice::from_raw_parts(agent_hpa as *const u8, LC_AGENT_RAM_LEN);
-            assert!(ram.iter().all(|&b| b == 0), "agent RAM/DMA must be zeroed");
-            let vcpu = core::slice::from_raw_parts(vcpu_buf_ptr as *const u8, 64);
-            assert!(vcpu.iter().all(|&b| b == 0), "vcpu_state must be zeroed");
+            let words = core::slice::from_raw_parts(agent_hpa as *const u64, LC_AGENT_RAM_LEN / 8);
+            let mut i = 0usize;
+            while i < words.len() {
+                assert_eq!(words[i], 0, "agent RAM/DMA must be zeroed");
+                i += 1;
+            }
+            let vcpu = core::slice::from_raw_parts(vcpu_buf_ptr as *const u64, 8);
+            let mut j = 0usize;
+            while j < vcpu.len() {
+                assert_eq!(vcpu[j], 0, "vcpu_state must be zeroed");
+                j += 1;
+            }
         }
         assert_eq!(
             invoke(
@@ -4056,9 +4060,21 @@ mod boot {
             PartitionState::Running.as_u32() as u64
         );
 
+        // Also exercise a non-current, nonzero PCID (pcid = 5) explicitly across cores.
+        cvm_hv::partition_lifecycle::CoreTlbInvalidator::invpcid_single_context_on_core(
+            &mut tlb, 1, 5,
+        )
+        .expect("AP 1 remote shootdown for nonzero PCID=5");
+        assert_eq!(CORE_TLB_MAILBOXES[1].last_pcid(), 5);
+        assert!(
+            CORE_TLB_MAILBOXES[1].handled_count() - handled_before >= 2,
+            "AP 1 must have handled at least 2 shootdowns (Scrub + PCID=5)"
+        );
+
         cvm_hv::serial::write_fmt(format_args!(
-            "cvm-hv: partition lifecycle ok (ap1_shootdowns={})\n",
-            CORE_TLB_MAILBOXES[1].handled_count() - handled_before
+            "cvm-hv: partition lifecycle ok (ap1_shootdowns={}, last_pcid={})\n",
+            CORE_TLB_MAILBOXES[1].handled_count() - handled_before,
+            CORE_TLB_MAILBOXES[1].last_pcid()
         ));
     }
 

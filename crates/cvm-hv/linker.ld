@@ -57,7 +57,7 @@ SECTIONS
         . += 4096;
         . = ALIGN(16);
         __boot_stack_bottom = .;
-        . += 131072;
+        . += 524288;
         __boot_stack_top = .;
         . = ALIGN(8);
         __bss_end = .;

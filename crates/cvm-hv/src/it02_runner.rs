@@ -1124,6 +1124,11 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         p0_boot_info.net_gateway_ipv4 = IT02_NET_GATEWAY_IPV4;
         p0_boot_info.net_features = net_features;
     }
+    #[cfg(feature = "test-console")]
+    {
+        p0_boot_info.ckpt_enabled = 1;
+        p0_boot_info.ckpt_lineage_id = boot_info.lineage_id;
+    }
     p0_boot_info.validate().expect("IT02: P0BootInfo valid");
     // SAFETY: `p0_boot_info` is `#[repr(C)]` Copy inside P0 RAM bounds.
     unsafe {
@@ -1167,7 +1172,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
 
     let mut p0_gprs = SavedGprs::new_user_entry(
         p0_elf.entry_point(),
-        IT02_P0_STACK_TOP,
+        IT02_P0_STACK_TOP - 8,
         RFLAGS_IF | RFLAGS_ALWAYS_1,
     );
     p0_gprs.rdi = IT02_P0_BOOT_INFO_GPA;

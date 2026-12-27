@@ -4899,3 +4899,214 @@ fn head_mismatch_auto_reconciles_and_continues_cleanly() {
         Some(rep2.published[0].manifest_id)
     );
 }
+
+#[test]
+fn head_mismatch_higher_coord_epoch_fences_and_fenced_agent_skips_reconcile() {
+    use partition0_io::{
+        Coordinator, CoordinatorError, LineageSnapshot, PinRootEntry, PinRootOutcome,
+    };
+
+    struct TakeoverRaceCoordinator<'a> {
+        inner: &'a mut MockCoordinator,
+        force_head_mismatch_to: Option<ManifestId>,
+        advertised_epoch: Option<u64>,
+    }
+
+    impl Coordinator for TakeoverRaceCoordinator<'_> {
+        fn pin_roots(
+            &mut self,
+            session: &CoordinatorSession,
+            entries: &[PinRootEntry],
+        ) -> Result<Vec<PinRootOutcome>, CoordinatorError> {
+            if let Some(head) = self.force_head_mismatch_to.take() {
+                return Ok(entries
+                    .iter()
+                    .map(|_| PinRootOutcome::HeadMismatch {
+                        current_head: Some(head),
+                    })
+                    .collect());
+            }
+            self.inner.pin_roots(session, entries)
+        }
+        fn acquire_writer(
+            &mut self,
+            session: &CoordinatorSession,
+            lineage_id: LineageId,
+            expected_head: Option<ManifestId>,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .acquire_writer(session, lineage_id, expected_head)
+        }
+        fn fork(
+            &mut self,
+            session: &CoordinatorSession,
+            source_lineage: LineageId,
+            forked_manifest: ManifestId,
+            new_lineage_id: LineageId,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .fork(session, source_lineage, forked_manifest, new_lineage_id)
+        }
+        fn get_lineage(&self, lineage_id: LineageId) -> Option<LineageSnapshot> {
+            let mut snap = self.inner.get_lineage(lineage_id)?;
+            if let Some(ep) = self.advertised_epoch {
+                snap.writer_epoch = ep;
+            }
+            Some(snap)
+        }
+        fn fetch_lineage(
+            &mut self,
+            lineage_id: LineageId,
+        ) -> Result<Option<LineageSnapshot>, CoordinatorError> {
+            Ok(self.get_lineage(lineage_id))
+        }
+    }
+
+    let mut rng = TestRng(0x16B0_0001);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x44u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xB1u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xB2u8; 32], 1_000);
+    let lin = [0x6Bu8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x61u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    // 1. Pin m0 at ep1.
+    write_file(&mut fs, b"doc", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // 2. HeadMismatch while coordinator advertises ep1 + 1 must fence instead of reconciling!
+    write_file(&mut fs, b"doc", b"v1", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let mut race_coord = TakeoverRaceCoordinator {
+        inner: &mut coordinator,
+        force_head_mismatch_to: Some(ManifestId::from_bytes([0xEE; 32])),
+        advertised_epoch: Some(ep1 + 1),
+    };
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut race_coord,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(
+        service.is_fenced(AgentId(1)),
+        "HeadMismatch under higher coordinator epoch must fence the agent"
+    );
+    assert_eq!(service.metrics().lineages_fenced, 1);
+    assert_eq!(
+        service.pin_batcher().lineage_head(lin),
+        Some((m0, 0)),
+        "must NOT reconcile head when coordinator epoch > local epoch"
+    );
+    assert_eq!(rep1.failed_pins.len(), 1);
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // 3. A fenced agent must never auto-reconcile even on subsequent equal-epoch HeadMismatch.
+    let mut fenced_coord = TakeoverRaceCoordinator {
+        inner: &mut coordinator,
+        force_head_mismatch_to: Some(ManifestId::from_bytes([0xDD; 32])),
+        advertised_epoch: Some(ep1),
+    };
+    service.pin_batcher_mut().seed_lineage_head(lin, m0, 0);
+    let rep_fenced = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut fenced_coord,
+            &coord_session,
+            &mut rng,
+            1_100,
+        )
+        .unwrap();
+    assert!(service.is_fenced(AgentId(1)));
+    assert_eq!(service.pin_batcher().lineage_head(lin), Some((m0, 0)));
+    assert!(rep_fenced.agent_errors.is_empty());
+}

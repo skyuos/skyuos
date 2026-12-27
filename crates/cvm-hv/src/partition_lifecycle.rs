@@ -511,6 +511,8 @@ pub struct TlbShootdownMailbox {
     pub ack_gen: AtomicU64,
     /// Total shootdown interrupts handled by the target core (telemetry/self-test).
     pub handled_count: AtomicU64,
+    /// Last PCID invalidated by the target core (telemetry/self-test).
+    pub last_pcid: AtomicU64,
 }
 
 impl Default for TlbShootdownMailbox {
@@ -528,6 +530,7 @@ impl TlbShootdownMailbox {
             pcid: AtomicU64::new(0),
             ack_gen: AtomicU64::new(0),
             handled_count: AtomicU64::new(0),
+            last_pcid: AtomicU64::new(0),
         }
     }
 
@@ -550,12 +553,19 @@ impl TlbShootdownMailbox {
         self.handled_count.load(Ordering::Acquire)
     }
 
-    /// Executes `invalidate(pcid)` for the latest published request, bumps
-    /// `handled_count`, and publishes `ack_gen = req_gen`.
+    /// Last PCID invalidated by this core.
+    #[must_use]
+    pub fn last_pcid(&self) -> u16 {
+        self.last_pcid.load(Ordering::Acquire) as u16
+    }
+
+    /// Executes `invalidate(pcid)` for the latest published request, records
+    /// `last_pcid`, bumps `handled_count`, and publishes `ack_gen = req_gen`.
     pub fn handle_local_irq<F: FnOnce(u16)>(&self, invalidate: F) {
         let req_gen = self.req_gen.load(Ordering::Acquire);
         let pcid = self.pcid.load(Ordering::Relaxed) as u16;
         invalidate(pcid);
+        self.last_pcid.store(u64::from(pcid), Ordering::Release);
         self.handled_count.fetch_add(1, Ordering::AcqRel);
         self.ack_gen.store(req_gen, Ordering::Release);
     }

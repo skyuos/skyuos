@@ -998,10 +998,28 @@ unsafe fn scrub_non_null_volatile(ptr: *mut u8, len: usize) {
     let remaining = len - offset;
     let words = remaining / 8;
     let word_ptr = ptr.add(offset) as *mut u64;
-    let mut w = 0usize;
-    while w < words {
-        core::ptr::write_volatile(word_ptr.add(w), 0u64);
-        w += 1;
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        // Safety: `[word_ptr, word_ptr + words)` is valid, aligned, writable,
+        // and exclusively owned. `cld; rep stosq` is opaque to LLVM so it
+        // cannot be dead-store-eliminated, and runs ~100x faster than scalar
+        // unoptimized `write_volatile` loops under QEMU TCG debug builds.
+        core::arch::asm!(
+            "cld",
+            "rep stosq",
+            inout("rdi") word_ptr => _,
+            inout("rcx") words => _,
+            in("rax") 0u64,
+            options(nostack),
+        );
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let mut w = 0usize;
+        while w < words {
+            core::ptr::write_volatile(word_ptr.add(w), 0u64);
+            w += 1;
+        }
     }
     offset += words * 8;
     while offset < len {
